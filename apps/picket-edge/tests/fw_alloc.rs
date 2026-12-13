@@ -112,15 +112,9 @@ impl Held {
         );
         tokio::spawn(Arc::clone(&c).run_control());
         tokio::spawn(Arc::clone(&c).run_fast());
-        // Exempt sources and static destinations as a real config has them: the predicate scans
-        // them (allocating nothing), so the time measured below would show it if the held path
-        // asked.
-        let nets = |a: u8| -> Vec<String> { (0..64).map(|i| format!("10.{a}.{i}.0/24")).collect() };
         let cfg: EdgeConfig = serde_json::from_value(serde_json::json!({
             "firewall": {
                 "interfaces": [{"name": "br0", "mode": "enforce"}],
-                "exempt_sources": nets(1),
-                "always_reachable": nets(2),
                 "ack_wait_ms": 2000,
             },
         }))

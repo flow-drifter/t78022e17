@@ -91,7 +91,7 @@ pub struct EdgeSettings {
     pub overlay_budget_mib: Option<u32>,
     /// The UI warns when the edge's sync lookup providers' `max_mib` total passes this.
     pub verdict_budget_mib: u32,
-    /// Firewall interfaces and modes, `always_reachable`, `exempt_sources`.
+    /// Firewall interfaces and modes, and how long an answer waits for its entries.
     pub firewall: EdgeFirewall,
     /// UniFi options (the port-53 redirect check).
     pub unifi: UnifiConfig,
@@ -127,19 +127,12 @@ impl EdgeSettings {
     }
 }
 
-/// An edge's firewall settings: the edge's `FirewallConfig`, with its address lists as references
-/// to networks. Rendering an edge's config expands them to the networks' address ranges
-/// (`config::networks`), so the edge receives the same strings as before.
+/// An edge's firewall settings (the edge's `FirewallConfig`). Permanent exceptions belong in
+/// UniFi: Picket keeps no list of destinations or sources its rules let through.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(default)]
 pub struct EdgeFirewall {
     pub interfaces: Vec<FwInterface>,
-    /// Networks every device may reach without a DNS answer, such as a local server reached by
-    /// address. Their address ranges apply; MAC addresses don't.
-    pub always_reachable: Vec<NetworkRef>,
-    /// Networks whose devices' connections the firewall lets through unchecked; their DNS
-    /// queries are still filtered. Their address ranges apply; MAC addresses don't.
-    pub exempt_sources: Vec<NetworkRef>,
     /// How long an answer waits for the firewall to let its addresses through, in ms (0–2000).
     pub ack_wait_ms: u32,
 }
@@ -148,8 +141,6 @@ impl Default for EdgeFirewall {
     fn default() -> Self {
         Self {
             interfaces: vec![],
-            always_reachable: vec![],
-            exempt_sources: vec![],
             ack_wait_ms: FirewallConfig::default().ack_wait_ms,
         }
     }
@@ -192,25 +183,6 @@ impl SourceRef {
     /// `{"network": "everyone"}`.
     pub fn everyone() -> Self {
         Self::Network(super::networks::EVERYONE.into())
-    }
-}
-
-/// One entry of a list of networks only, such as an allow list: `{"network": "<id>"}`.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct NetworkRef {
-    /// A network's id, built in or the admin's.
-    pub network: String,
-}
-
-impl NetworkRef {
-    pub fn new(id: impl Into<String>) -> Self {
-        Self { network: id.into() }
-    }
-
-    /// `{"network": "everyone"}`.
-    pub fn everyone() -> Self {
-        Self::new(super::networks::EVERYONE)
     }
 }
 

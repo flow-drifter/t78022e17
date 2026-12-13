@@ -6,9 +6,7 @@
 //! that deleting any object makes `unknown_*` errors only where `used_by` says it is named.
 //!
 //! Roles: `default_profile`, `core_resolver`, `crosscheck`, `dnssec` (settings: the upstream
-//! groups core's resolver, the cross-check and the DNSSEC audit ask, #11, #72); `always_reachable`,
-//! `firewall_exempt` (an edge's firewall
-//! networks); `verdict_servers` (a `dns`
+//! groups core's resolver, the cross-check and the DNSSEC audit ask, #11, #72); `verdict_servers` (a `dns`
 //! lookup provider's shared upstream group); `runs_on` (a listener's edges);
 //! `profile` (a client's); `allow`, `block`, `trial`, `forward_zone`, `lookup`, `lookup_scope`,
 //! `upstream_group`, `alert_lookup`, `admits` (a profile's); `member` (a group's upstreams, a
@@ -112,29 +110,6 @@ pub fn edges(m: &Model) -> Vec<Edge> {
         K::UpstreamGroup,
         &s.dnssec.group,
     );
-    for (id, e) in &m.edges {
-        let fw = &e.settings.firewall;
-        for r in &fw.always_reachable {
-            push(
-                K::Edge,
-                id,
-                "firewall.always_reachable",
-                "always_reachable",
-                K::Network,
-                &r.network,
-            );
-        }
-        for r in &fw.exempt_sources {
-            push(
-                K::Edge,
-                id,
-                "firewall.exempt_sources",
-                "firewall_exempt",
-                K::Network,
-                &r.network,
-            );
-        }
-    }
     for (id, l) in &m.listeners {
         for e in &l.edges {
             push(K::Listener, id, "edges", "runs_on", K::Edge, e);

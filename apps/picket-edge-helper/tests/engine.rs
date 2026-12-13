@@ -18,7 +18,7 @@ use std::time::Duration;
 
 use common::*;
 use picket_api::edge_config::FwMode;
-use picket_api::helper::{ApplyRequest, sets};
+use picket_api::helper::sets;
 use picket_edge_helper::backend::{Backend, SetOp};
 use picket_edge_helper::engine::{Engine, Mode, SETS};
 use picket_edge_helper::fake::FakeBackend;
@@ -26,7 +26,7 @@ use picket_edge_helper::ipset::Elem;
 use picket_edge_helper::iptables::layout::{DNS6, FWD, MON};
 use picket_edge_helper::iptables::plan::chain_rules;
 use picket_edge_helper::iptables::{ExecError, Family, Platform, TableName};
-use picket_edge_helper::rules::{RULES_FILE, RulesFile, STATIC_MAX};
+use picket_edge_helper::rules::{RULES_FILE, RulesFile};
 use picket_edge_helper::shared::Shared;
 use picket_edge_helper::snapshot::{self, SNAP_FILE};
 
@@ -41,7 +41,7 @@ fn ip(s: &str) -> std::net::IpAddr {
 #[test]
 fn startup_creates_sets_and_chains() {
     let g = unifi("filter-block-all-reject.rules");
-    assert_eq!(g.b.st().created.len(), 8);
+    assert_eq!(g.b.st().created.len(), 4);
     for d in &SETS {
         let h = g.b.ipset_header(d.name).unwrap().unwrap();
         assert_eq!(h.maxelem, Some(d.maxelem));
@@ -55,13 +55,12 @@ fn startup_creates_sets_and_chains() {
         g.b.ipset_header(sets::PICKET_G6).unwrap().unwrap().type_name,
         "hash:ip"
     );
-    assert_eq!(g.b.ipset_header(sets::STATIC4).unwrap().unwrap().timeout, None);
     for f in [Family::V4, Family::V6] {
         assert_eq!(g.chain(f, FWD), chain_rules(f, FWD));
         assert_eq!(g.chain(f, MON), chain_rules(f, MON));
     }
     assert_eq!(
-        g.chain(Family::V6, FWD)[4],
+        g.chain(Family::V6, FWD)[2],
         "-m set --match-set picket6 src,dst -j ACCEPT"
     );
 }
@@ -111,24 +110,21 @@ fn temporary_files_are_deleted_at_start() {
 #[test]
 fn oversized_rules_json_is_not_trusted() {
     let b = Arc::new(FakeBackend::new());
-    let statics: Vec<String> = (0..=STATIC_MAX)
-        .map(|i| format!("10.{}.{}.{}", i >> 16, (i >> 8) & 255, i & 255))
+    let many: Vec<(String, FwMode)> = (0..=picket_edge_helper::rules::MAX_INTERFACES)
+        .map(|i| (format!("br{i}"), FwMode::Enforce))
         .collect();
+    let many: Vec<(&str, FwMode)> = many.iter().map(|(n, m)| (n.as_str(), *m)).collect();
     let file = RulesFile {
         version: 1,
         disabled: false,
-        apply: Some(ApplyRequest {
-            always_reachable: statics,
-            ..lan()
-        }),
+        apply: Some(req(&many)),
     };
     b.st()
         .files
         .insert(RULES_FILE.into(), serde_json::to_vec(&file).unwrap());
     let mut e = Engine::new(b.clone(), Shared::new(), Platform::Debian);
     e.startup();
-    assert!(e.desired().static4.is_empty());
-    assert!(b.members(sets::STATIC4).is_empty());
+    assert!(e.desired().interfaces.is_empty());
 }
 
 // ---- snapshot ----------------------------------------------------------------------------------
@@ -368,187 +364,13 @@ fn shutdown_writes_remaining_timeouts() {
 // ---- apply ---------------------------------------------------------------------------------------
 
 #[test]
-fn apply_makes_static_and_exempt_sets_match_exactly() {
-    let mut g = unifi("filter-block-all-reject.rules");
-    let mut r = lan();
-    r.always_reachable = vec![
-        "192.168.1.5".into(),
-        "10.0.0.0/8".into(),
-        "0.0.0.0/0".into(),
-        "fd00::/8".into(),
-    ];
-    r.exempt = vec!["192.168.1.50/32".into()];
-    let resp = g.apply(&r);
-    assert!(resp.ok && resp.rules_ok, "{resp:?}");
-    let s4: Vec<String> =
-        g.b.members(sets::STATIC4)
-            .iter()
-            .map(|(e, _)| format!("{}/{}", e.ip, e.cidr.unwrap()))
-            .collect();
-    assert_eq!(
-        s4,
-        vec!["0.0.0.0/1", "10.0.0.0/8", "128.0.0.0/1", "192.168.1.5/32"]
-    );
-    assert_eq!(g.b.members(sets::STATIC6).len(), 1);
-    assert_eq!(g.b.members(sets::EXEMPT4).len(), 1);
-    // Unlisted entries are deleted.
-    r.always_reachable = vec!["10.0.0.0/8".into()];
-    r.exempt = vec![];
-    g.apply(&r);
-    assert_eq!(g.b.members(sets::STATIC4).len(), 1);
-    assert!(g.b.members(sets::STATIC6).is_empty());
-    assert!(g.b.members(sets::EXEMPT4).is_empty());
-    // Persisted in normalised form.
-    let file: RulesFile = serde_json::from_slice(&g.b.st().files[RULES_FILE]).unwrap();
-    assert_eq!(
-        file.apply.unwrap().always_reachable,
-        vec!["10.0.0.0/8".to_string()]
-    );
-}
-
-fn nets(b: &FakeBackend, set: &str) -> Vec<String> {
-    b.members(set)
-        .iter()
-        .map(|(e, _)| format!("{}/{}", e.ip, e.cidr.unwrap()))
-        .collect()
-}
-
-/// #175: an exemption replaced by another keeps the set's entry count. A read of the set that
-/// fails during that `apply` must not let the next pass take the matching count for matching
-/// members: the set stays pending, and is compared at every pass, until a comparison succeeds.
-#[test]
-fn a_failed_read_keeps_a_replaced_exemption_pending_until_the_members_are_compared() {
-    let mut g = unifi("filter-block-all-reject.rules");
-    let mut r = lan();
-    r.exempt = vec!["192.168.1.50/32".into()];
-    r.always_reachable = vec!["10.0.0.0/8".into()];
-    assert!(g.apply(&r).rules_ok);
-    assert_eq!(nets(&g.b, sets::EXEMPT4), ["192.168.1.50/32"]);
-
-    // The exemption is replaced by another (one member before, one after) while the set can't
-    // be read.
-    g.b.st().list_fail.push(sets::EXEMPT4.into());
-    r.exempt = vec!["192.168.1.60/32".into()];
-    let resp = g.apply(&r);
-    assert!(!resp.rules_ok, "{resp:?}");
-    assert!(
-        resp.pending
-            .iter()
-            .any(|p| p.starts_with("entries:picket-exempt4:")),
-        "{resp:?}"
-    );
-    assert_eq!(
-        nets(&g.b, sets::EXEMPT4),
-        ["192.168.1.50/32"],
-        "the old one is still in"
-    );
-
-    // The next re-assert still can't read it: not healthy, though the count matches.
-    g.b.advance(Duration::from_secs(2));
-    let rep = g.e.pass(Mode::Reassert);
-    assert!(!rep.rules_ok, "{rep:?}");
-    assert!(!g.shared.snapshot().rules_ok);
-
-    // Once the read works, the very next pass (not the next full check) replaces the member.
-    g.b.st().list_fail.clear();
-    g.b.advance(Duration::from_secs(2));
-    let rep = g.e.pass(Mode::Reassert);
-    assert_eq!(nets(&g.b, sets::EXEMPT4), ["192.168.1.60/32"]);
-    assert!(rep.rules_ok, "{rep:?}");
-    assert!(g.shared.snapshot().rules_ok);
-}
-
-/// #175, the write side: a replacement whose add and delete both fail leaves the count as it
-/// was. The set is compared again at the next pass.
-#[test]
-fn a_failed_write_keeps_a_replaced_static_entry_pending_until_it_lands() {
-    let mut g = unifi("filter-block-all-reject.rules");
-    let mut r = lan();
-    r.always_reachable = vec!["10.0.0.0/8".into()];
-    assert!(g.apply(&r).rules_ok);
-    g.b.st().ctl_write_fail.push(sets::STATIC4.into());
-    r.always_reachable = vec!["172.16.0.0/12".into()];
-    let resp = g.apply(&r);
-    assert!(!resp.rules_ok, "{resp:?}");
-    assert_eq!(nets(&g.b, sets::STATIC4), ["10.0.0.0/8"]);
-    g.b.st().ctl_write_fail.clear();
-    g.b.advance(Duration::from_secs(2));
-    let rep = g.e.pass(Mode::Reassert);
-    assert!(rep.rules_ok, "{rep:?}");
-    assert_eq!(nets(&g.b, sets::STATIC4), ["172.16.0.0/12"]);
-}
-
-/// The count shortcut still saves the listing once the members were compared: between full
-/// checks a set whose count matches isn't listed, and the full check comes a minute after the
-/// last comparison that succeeded.
-#[test]
-fn a_compared_set_is_listed_again_only_at_the_full_check() {
-    let mut g = unifi("filter-block-all-reject.rules");
-    let mut r = lan();
-    r.exempt = vec!["192.168.1.50/32".into()];
-    assert!(g.apply(&r).rules_ok);
-    // A member swapped behind the helper's back keeps the count: found at the full check.
-    g.b.st().sets.get_mut(sets::EXEMPT4).unwrap().members.clear();
-    g.b.ipset_add(&[SetOp {
-        set: sets::EXEMPT4,
-        elem: net("192.168.1.99/32"),
-        timeout: None,
-    }]);
-    g.b.advance(Duration::from_secs(2));
-    assert!(g.e.pass(Mode::Reassert).rules_ok);
-    assert_eq!(nets(&g.b, sets::EXEMPT4), ["192.168.1.99/32"], "not listed yet");
-    g.b.advance(Duration::from_secs(60));
-    assert!(g.e.pass(Mode::Reassert).rules_ok);
-    assert_eq!(nets(&g.b, sets::EXEMPT4), ["192.168.1.50/32"]);
-}
-
-/// #153: in a full static or exempt set the adds of a replacement are refused until its deletes
-/// free room. They are retried after the deletes, in the same `apply`.
-#[test]
-fn replacing_entries_in_full_static_and_exempt_sets_lands_in_one_apply() {
-    let mut g = unifi("filter-block-all-reject.rules");
-    let mut statics: Vec<String> = (0..STATIC_MAX)
-        .map(|i| format!("10.{}.{}.{}/32", (i >> 16) & 255, (i >> 8) & 255, i & 255))
-        .collect();
-    let mut exempts: Vec<String> = (0..STATIC_MAX)
-        .map(|i| format!("100.64.{}.{}/32", (i >> 8) & 255, i & 255))
-        .collect();
-    let mut r = lan();
-    r.always_reachable = statics.clone();
-    r.exempt = exempts.clone();
-    let resp = g.apply(&r);
-    assert!(resp.rules_ok && resp.pending.is_empty(), "{resp:?}");
-    assert_eq!(g.b.members(sets::STATIC4).len(), STATIC_MAX as usize);
-    assert_eq!(g.b.members(sets::EXEMPT4).len(), STATIC_MAX as usize);
-
-    statics[0] = "198.51.100.1/32".into();
-    for (i, e) in exempts.iter_mut().take(5).enumerate() {
-        *e = format!("203.0.113.{}/32", i + 1);
-    }
-    r.always_reachable = statics;
-    r.exempt = exempts;
-    let resp = g.apply(&r);
-    assert!(resp.rules_ok && resp.pending.is_empty(), "{resp:?}");
-    for (set, want) in [(sets::STATIC4, &r.always_reachable), (sets::EXEMPT4, &r.exempt)] {
-        let mut want: Vec<String> = want.clone();
-        want.sort_unstable();
-        let mut have = nets(&g.b, set);
-        have.sort_unstable();
-        assert_eq!(have, want, "{set}");
-    }
-}
-
-#[test]
 fn invalid_apply_is_rejected_and_not_persisted() {
     let mut g = unifi("filter-block-all-reject.rules");
     let before = g.b.st().files.get(RULES_FILE).cloned();
     for bad in [
         req(&[("br0+", FwMode::Enforce)]),
         req(&[("br0 -j ACCEPT", FwMode::Enforce)]),
-        ApplyRequest {
-            always_reachable: vec!["10.0.0.0/33".into()],
-            ..lan()
-        },
+        req(&[("br0", FwMode::Enforce), ("br0", FwMode::Monitor)]),
     ] {
         let e = g.e.apply(&bad).unwrap_err();
         assert_eq!(e.code, "invalid");
@@ -595,7 +417,7 @@ fn disable_removes_jumps_keeps_sets_and_chains_and_survives_restart() {
     assert!(!g.chain(Family::V4, WAN).iter().any(|x| x.contains("PICKET")));
     assert!(!g.chain(Family::V6, WAN).iter().any(|x| x.contains("PICKET")));
     assert_eq!(g.chain(Family::V4, FWD), chain_rules(Family::V4, FWD));
-    assert_eq!(g.b.st().sets.len(), 8);
+    assert_eq!(g.b.st().sets.len(), 4);
     assert!(
         g.take_events().conditions.unwrap().helper_disabled,
         "conditions sent on disable"
@@ -1178,10 +1000,7 @@ fn failed_rules_write_is_retried_at_each_reassert() {
 #[test]
 fn rules_json_is_applied_at_start_after_a_reboot() {
     let mut g = unifi("filter-block-all-reject.rules");
-    let mut r = lan();
-    r.always_reachable = vec!["192.0.2.10".into(), "0.0.0.0/0".into()];
-    r.exempt = vec!["fd00::5".into()];
-    g.apply(&r);
+    g.apply(&lan());
     let saved = g.b.st().files[RULES_FILE].clone();
     // A reboot: UniFi's tables without Picket's chains or jumps, and no sets.
     let b = Arc::new(FakeBackend::new());
@@ -1204,31 +1023,6 @@ fn rules_json_is_applied_at_start_after_a_reboot() {
         assert!(rules.contains(&"-i br0 -j PICKET-FWD".to_string()), "{rules:#?}");
         assert!(rules.contains(&"-i br10 -j PICKET-MON".to_string()));
     }
-    assert_eq!(b.members(sets::STATIC4).len(), 3);
-    assert_eq!(b.members(sets::EXEMPT6).len(), 1);
-}
-
-#[test]
-fn lost_static_set_is_recreated_and_refilled() {
-    let mut g = unifi("filter-block-all-reject.rules");
-    let mut r = lan();
-    r.always_reachable = vec!["10.0.0.0/8".into(), "192.0.2.10".into()];
-    g.apply(&r);
-    let _ = g.take_events();
-    g.b.destroy_behind_back(sets::STATIC4);
-    g.b.advance(Duration::from_secs(2));
-    g.e.pass(Mode::Reassert);
-    let ev = g.take_events().repaired.expect("rules_repaired");
-    assert!(ev.missing.contains(&"set:picket-static4".to_string()), "{ev:?}");
-    assert!(
-        ev.recreated_sets.is_empty(),
-        "only timed sets are re-sent by the edge"
-    );
-    assert_eq!(
-        g.b.members(sets::STATIC4).len(),
-        2,
-        "the helper refills it itself"
-    );
 }
 
 #[test]

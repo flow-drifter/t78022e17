@@ -38,44 +38,41 @@ impl Family {
             Family::V6 => '6',
         }
     }
-    /// `(exempt, static, per_device, global)` set names.
-    pub fn sets(self) -> (&'static str, &'static str, &'static str, &'static str) {
+    /// `(per_device, global)` set names.
+    pub fn sets(self) -> (&'static str, &'static str) {
         match self {
-            Family::V4 => (sets::EXEMPT4, sets::STATIC4, sets::PICKET4, sets::PICKET_G4),
-            Family::V6 => (sets::EXEMPT6, sets::STATIC6, sets::PICKET6, sets::PICKET_G6),
+            Family::V4 => (sets::PICKET4, sets::PICKET_G4),
+            Family::V6 => (sets::PICKET6, sets::PICKET_G6),
         }
     }
 }
 
 /// The rules of one of Picket's chains, as iptables-save prints them (edge-firewall.md §2).
 pub fn chain_rules(family: Family, chain: &str) -> Vec<String> {
-    let (ex, st, pn, g) = family.sets();
-    let six = |verdict: &str| {
+    let (pn, g) = family.sets();
+    let accepts = |verdict: &str| {
         vec![
             format!("-m conntrack --ctstate RELATED,ESTABLISHED -j {verdict}"),
             // INVALID or untracked: left to the Block All, as without Picket.
             "-m conntrack ! --ctstate NEW -j RETURN".to_string(),
-            format!("-m set --match-set {ex} src -j {verdict}"),
-            format!("-m set --match-set {st} dst -j {verdict}"),
             format!("-m set --match-set {pn} src,dst -j {verdict}"),
             format!("-m set --match-set {g} dst -j {verdict}"),
         ]
     };
     match chain {
         FWD => {
-            let mut v = six("ACCEPT");
+            let mut v = accepts("ACCEPT");
             // Counted (`rejects`); the Block All below refuses it.
             v.push("-j RETURN".into());
             v
         }
         MON => {
-            let mut v = six("RETURN");
+            let mut v = accepts("RETURN");
             // Its counter is the would-be-reject count (`mon_rejects`).
             v.push("-j RETURN".into());
             v
         }
         DNS6 => vec![
-            format!("-m set --match-set {} src -j RETURN", sets::EXEMPT6),
             "-p tcp -j REJECT --reject-with tcp-reset".into(),
             "-j REJECT --reject-with icmp6-adm-prohibited".into(),
         ],

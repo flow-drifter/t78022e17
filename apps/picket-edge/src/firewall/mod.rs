@@ -21,7 +21,7 @@
 //!   top of `grace_s`). A key the kernel is known to hold that long
 //!   ([`shadow::Entry::held`]) needs nothing; any other is sent and awaited, an extension
 //!   included, where other answers extend fire-and-forget. An address the client reaches
-//!   without an entry (`always_reachable`, a local network, the edge's own) is never waited for
+//!   without an entry (a local network, the edge's own) is never waited for
 //!   more than any other answer's. A key that isn't admitted,
 //!   that the helper refuses or can't be asked for, or that isn't acked within `ack_wait_ms`
 //!   refuses the answer ([`FwOutcome::refusal`]: SERVFAIL), whatever `on_full` says. Nothing is
@@ -103,7 +103,6 @@ use std::time::{Duration, Instant};
 
 use arc_swap::ArcSwap;
 use async_trait::async_trait;
-use ipnet::IpNet;
 use tokio::sync::{Notify, mpsc, oneshot, watch};
 
 use picket_api::edge_config::{EdgeConfig, FwGranularity, FwMode, ListenerProto, OnFull};
@@ -202,8 +201,6 @@ pub struct View {
     pub needed: bool,
     pub apply: ApplyRequest,
     pub modes: HashMap<String, FwMode>,
-    pub exempt: Vec<IpNet>,
-    pub always_reachable: Vec<IpNet>,
     /// The largest `ttl.max + grace_s` among the profiles: the cap on dumped expiries.
     pub cap_s: u64,
     /// The config is active (apply goes out).
@@ -211,13 +208,6 @@ pub struct View {
     pub redirect: bool,
     /// `firewall.ack_wait_ms`.
     pub ack_wait_ms: u32,
-}
-
-fn parse_nets(v: &[String]) -> Vec<IpNet> {
-    v.iter()
-        .take(picket_api::edge_limits::FIREWALL_NETS)
-        .filter_map(|s| crate::dns::profiles::parse_range(s))
-        .collect()
 }
 
 impl View {
@@ -264,8 +254,6 @@ impl View {
                         mode: i.mode,
                     })
                     .collect(),
-                always_reachable: cfg.firewall.always_reachable.clone(),
-                exempt: cfg.firewall.exempt_sources.clone(),
                 redirect,
             },
             modes: cfg
@@ -274,8 +262,6 @@ impl View {
                 .iter()
                 .map(|i| (i.name.clone(), i.mode))
                 .collect(),
-            exempt: parse_nets(&cfg.firewall.exempt_sources),
-            always_reachable: parse_nets(&cfg.firewall.always_reachable),
             cap_s,
             active: false,
             ack_wait_ms: cfg.firewall.ack_wait_ms,
@@ -1959,7 +1945,7 @@ impl FwClient {
     }
 
     /// Whether Picket's rules decide what `client` reaches (edge.md §12 "IP allow", #133): its
-    /// interface is in `enforce` and the client isn't exempt. `Some` then, holding the interface
+    /// interface is in `enforce`. `Some` then, holding the interface
     /// when it is known. It isn't for a client beyond another hop, nor for a link-local client
     /// (every interface has that network, so the address names none): the rules are then taken
     /// to decide whenever any protected interface enforces. That errs towards the check: an
@@ -1983,20 +1969,17 @@ impl FwClient {
             Some(name) => v.modes.get(&**name) == Some(&FwMode::Enforce),
             None => v.modes.values().any(|m| *m == FwMode::Enforce),
         };
-        (enforce && !v.exempt.iter().any(|n| n.contains(&client))).then_some(iface)
+        enforce.then_some(iface)
     }
 
-    /// Whether the rules let a client on `iface` reach `ip` without a timed entry: it is in
-    /// `always_reachable`, or in one of UniFi's local networks, which never reach Picket's jump
+    /// Whether the rules let a client on `iface` reach `ip` without a timed entry: it is in one
+    /// of UniFi's local networks, which never reach Picket's jump
     /// ([`local_dst`]): the interface's own snapshot decides; for an unknown interface, every
     /// enforcing interface's must agree. The snapshot counts while the helper is connected, or,
     /// with `stale`, for as long as the last one is held (until the next control session).
     /// Takes no lock.
     fn open_dst(&self, v: &View, iface: &Option<Arc<str>>, ip: IpAddr, stale: bool) -> bool {
         let ip = ip.to_canonical();
-        if v.always_reachable.iter().any(|n| n.contains(&ip)) {
-            return true;
-        }
         let st = self.state.load();
         if !(st.connected || stale) || st.local_dst.is_empty() {
             return false;
@@ -2540,9 +2523,9 @@ impl FwClient {
 
     /// Whether `ip` counts as blocked for a device with addresses `clients` (edge.md §12 "IP
     /// allow"): for one of its addresses in `ip`'s family (the ones an IP allow grants), its
-    /// interface is in `enforce`, it isn't exempt, the IP isn't in `always_reachable`, and the
-    /// shadow map has neither a (client, IP) nor a global entry for it. A device with no address
-    /// in `ip`'s family has nothing an allow could lift (#134 item 84).
+    /// interface is in `enforce`, the IP isn't in a local network, and the shadow map has neither
+    /// a (client, IP) nor a global entry for it. A device with no address in `ip`'s family has
+    /// nothing an allow could lift (#134 item 84).
     pub fn ip_blocked(&self, clients: &[IpAddr], ip: IpAddr) -> bool {
         let v = self.view.load();
         let ip = ip.to_canonical();
@@ -4872,6 +4855,8 @@ mod tests {
         events: Vec<mpsc::UnboundedSender<Frame>>,
         /// Set fill entries reported by `hello` and `status` (empty: omit).
         status_sets: Vec<picket_api::helper::SetStatus>,
+        /// UniFi's local networks reported by `hello`, `apply` and `status` conditions.
+        local_dst: Vec<picket_api::helper::LocalDst>,
     }
 
     /// A fake helper: answers `hello`, `dump` (the configured entries, paged), `apply` and
@@ -4984,6 +4969,7 @@ mod tests {
                                     "rules_ok": true,
                                     "helper_version": "0.0.9",
                                     "sets": g.status_sets,
+                                    "conditions": {"local_dst": g.local_dst},
                                 })
                             }
                             kind::DUMP => {
@@ -5003,20 +4989,28 @@ mod tests {
                             }
                             kind::APPLY => {
                                 let r: ApplyRequest = f.parse_data().unwrap();
-                                let (pause, ok) = {
+                                let (pause, ok, local) = {
                                     let mut g = st.lock().unwrap();
                                     let ok = !(g.refuse_empty_apply && r.interfaces.is_empty());
                                     g.applies.push(r);
-                                    (g.pause_apply.take(), ok)
+                                    (g.pause_apply.take(), ok, g.local_dst.clone())
                                 };
                                 if let Some(p) = pause {
                                     p.notified().await;
                                 }
-                                serde_json::json!({"ok": ok, "rules_ok": true})
+                                serde_json::json!({"ok": ok, "rules_ok": true, "conditions": {"local_dst": local}})
                             }
                             kind::STATUS => {
-                                let sets = st.lock().unwrap().status_sets.clone();
-                                serde_json::json!({"rules_ok": true, "rejects": 2, "sets": sets})
+                                let (sets, local) = {
+                                    let g = st.lock().unwrap();
+                                    (g.status_sets.clone(), g.local_dst.clone())
+                                };
+                                serde_json::json!({
+                                    "rules_ok": true,
+                                    "rejects": 2,
+                                    "sets": sets,
+                                    "conditions": {"local_dst": local},
+                                })
                             }
                             kind::ENSURE | kind::DELETE => {
                                 let r: EnsureRequest = f.parse_data().unwrap();
@@ -10708,17 +10702,23 @@ mod tests {
         );
     }
 
-    /// A non-refusing failure on a destination that does not require confirmation (e.g.
-    /// `always_reachable`) must NOT skip `recheck_confirmed_coverage` for required keys in the
+    /// A non-refusing failure on a destination that does not require confirmation (e.g. one of
+    /// UniFi's local networks) must NOT skip `recheck_confirmed_coverage` for required keys in the
     /// same answer: a stale required key is still refreshed or refused with `AckTimeout`.
     #[tokio::test]
     async fn nonrefusing_sibling_failure_does_not_skip_confirmed_coverage_recheck() {
         let f = fake(Duration::ZERO);
+        f.st().local_dst = vec![picket_api::helper::LocalDst {
+            interface: "br0".into(),
+            family: "ipv4".into(),
+            set: "UBIOS_ALL_NETv4_br0".into(),
+            nets: vec!["203.0.113.0/24".into()],
+            unavailable: None,
+        }];
         let c = client(&f.path);
         let open_cfg: EdgeConfig = serde_json::from_value(serde_json::json!({
             "firewall": {
                 "interfaces": [{"name": "br0", "mode": "enforce"}],
-                "always_reachable": ["203.0.113.0/24"],
                 "ack_wait_ms": 1000,
             }
         }))
@@ -10768,7 +10768,7 @@ mod tests {
         assert_eq!(pre.refusal, None);
         let req_ops_before = ops_on(&f, &k_req).len();
 
-        // Fail `dst_open` (non-refusing because it is in `always_reachable`) after a +3s skew so
+        // Fail `dst_open` (non-refusing because it is a local network) after a +3s skew so
         // `dst_req` drops below response-time coverage (`3s < 6s`) while `dst_open` is awaited.
         let pause_open = Arc::new(Notify::new());
         {
@@ -10812,7 +10812,7 @@ mod tests {
             until(Duration::from_secs(3), || ops_on(&f, &k_req).len()
                 > req_ops_before)
             .await,
-            "non-refusing failure on always_reachable sibling must not skip coverage recheck"
+            "non-refusing failure on a local-network sibling must not skip coverage recheck"
         );
         c.skew_s.fetch_add(7, Relaxed);
         pause_refresh.notify_one();

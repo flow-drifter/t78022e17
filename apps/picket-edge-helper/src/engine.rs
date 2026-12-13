@@ -20,14 +20,14 @@ use picket_api::helper::{
 };
 use tokio::sync::oneshot;
 
-use crate::backend::{Backend, SetOp};
-use crate::ipset::{CreateSpec, Elem, SetFamily, SetHeader, SetType};
+use crate::backend::Backend;
+use crate::ipset::{CreateSpec, SetFamily, SetHeader, SetType};
 use crate::iptables::layout::{self, CatchAll, DNS6, FWD, Found, MON, Platform, Scopes};
 use crate::iptables::model::Table;
 use crate::iptables::nat::{IfAddr, redirect_coverage};
 use crate::iptables::plan::{self, IfFinding, Obj, ObjState, Want};
 use crate::iptables::{Family, TableName};
-use crate::rules::{Desired, RULES_FILE, RULES_MAX, RulesFile, STATIC_MAX};
+use crate::rules::{Desired, RULES_FILE, RULES_MAX, RulesFile};
 use crate::shared::Shared;
 use crate::snapshot::{self, SNAP_FILE};
 
@@ -39,8 +39,6 @@ const MIN_GAP: Duration = Duration::from_millis(500);
 const MAX_LIST_SET_DEPTH: usize = 4;
 /// Most member sets inspected across a `list:set` expansion.
 const MAX_LIST_SET_MEMBERS: usize = 64;
-/// Full comparison of the static and exempt sets' contents at least this often.
-const STATIC_FULL_CHECK: Duration = Duration::from_secs(60);
 /// The DNSFILTER check reads the nat table at least this often even without a redirect
 /// (edge-unifi.md §7: "at start and every minute").
 const NAT_CHECK: Duration = Duration::from_secs(60);
@@ -80,29 +78,21 @@ impl SetDef {
     }
 }
 
-const fn def(name: &'static str, set_type: SetType, family: SetFamily, timed: bool) -> SetDef {
+const fn def(name: &'static str, set_type: SetType, family: SetFamily) -> SetDef {
     SetDef {
         name,
         set_type,
         family,
-        timeout: if timed {
-            Some(sets::DEFAULT_TIMEOUT_S)
-        } else {
-            None
-        },
-        maxelem: if timed { sets::MAXELEM } else { STATIC_MAX },
+        timeout: Some(sets::DEFAULT_TIMEOUT_S),
+        maxelem: sets::MAXELEM,
     }
 }
 
-pub const SETS: [SetDef; 8] = [
-    def(sets::PICKET4, SetType::HashNetNet, SetFamily::Inet, true),
-    def(sets::PICKET6, SetType::HashNetNet, SetFamily::Inet6, true),
-    def(sets::PICKET_G4, SetType::HashIp, SetFamily::Inet, true),
-    def(sets::PICKET_G6, SetType::HashIp, SetFamily::Inet6, true),
-    def(sets::STATIC4, SetType::HashNet, SetFamily::Inet, false),
-    def(sets::STATIC6, SetType::HashNet, SetFamily::Inet6, false),
-    def(sets::EXEMPT4, SetType::HashNet, SetFamily::Inet, false),
-    def(sets::EXEMPT6, SetType::HashNet, SetFamily::Inet6, false),
+pub const SETS: [SetDef; 4] = [
+    def(sets::PICKET4, SetType::HashNetNet, SetFamily::Inet),
+    def(sets::PICKET6, SetType::HashNetNet, SetFamily::Inet6),
+    def(sets::PICKET_G4, SetType::HashIp, SetFamily::Inet),
+    def(sets::PICKET_G6, SetType::HashIp, SetFamily::Inet6),
 ];
 
 pub fn set_def(name: &str) -> Option<&'static SetDef> {
@@ -177,10 +167,6 @@ pub struct Engine<B: Backend> {
     /// can't be read has none (they would be stale).
     local_dst: BTreeMap<Family, Vec<LocalDst>>,
     shadowed: BTreeMap<Family, bool>,
-    /// When each static or exempt set's members were last read, compared with the wanted ones
-    /// and left equal to them (#175). A set without a time here is compared at the next pass
-    /// whatever its entry count: after an `apply`, a failed read or a failed write.
-    static_checked: HashMap<&'static str, Duration>,
     last_nat_check: Option<Duration>,
     set_alarm: HashMap<&'static str, bool>,
     last_emitted: Option<Conditions>,
@@ -229,7 +215,6 @@ impl<B: Backend> Engine<B> {
             findings: BTreeMap::new(),
             local_dst: BTreeMap::new(),
             shadowed: BTreeMap::new(),
-            static_checked: HashMap::new(),
             last_nat_check: None,
             set_alarm: HashMap::new(),
             last_emitted: None,
@@ -524,93 +509,6 @@ impl<B: Backend> Engine<B> {
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
                 .add(add[0], add[1]);
-        }
-    }
-
-    /// Makes the static and exempt sets hold exactly the wanted members. A set whose members
-    /// were compared and left equal within [`STATIC_FULL_CHECK`] is skipped while its entry count
-    /// still matches; the count alone never stands in for a comparison that hasn't succeeded
-    /// (#175: members replaced one for one keep the count). `force` compares every set.
-    fn sync_static(
-        &mut self,
-        fills: &HashMap<&'static str, u64>,
-        now: Duration,
-        force: bool,
-        pending: &mut Vec<String>,
-    ) {
-        for set in [sets::STATIC4, sets::STATIC6, sets::EXEMPT4, sets::EXEMPT6] {
-            let want: BTreeSet<(IpAddr, u8)> = self
-                .desired
-                .members(set)
-                .iter()
-                .map(|n| (n.addr(), n.prefix_len()))
-                .collect();
-            let checked = self
-                .static_checked
-                .get(set)
-                .is_some_and(|t| now.saturating_sub(*t) < STATIC_FULL_CHECK);
-            if !force && checked && fills.get(set) == Some(&(want.len() as u64)) {
-                continue;
-            }
-            // Unchecked until this comparison succeeds: a failure below is retried at the next
-            // pass (2 s), not at the next full check.
-            self.static_checked.remove(set);
-            let mut have = BTreeSet::new();
-            let mut cut = false;
-            let host = |ip: &IpAddr| if ip.is_ipv4() { 32 } else { 128 };
-            let listed = self.b.ipset_list(set, &mut |m| {
-                if have.len() <= 2 * STATIC_MAX as usize {
-                    have.insert((m.elem.ip, m.elem.cidr.unwrap_or_else(|| host(&m.elem.ip))));
-                } else {
-                    cut = true;
-                }
-            });
-            if let Err(e) = listed {
-                pending.push(format!("entries:{set}:{}", e.reason()));
-                continue;
-            }
-            let adds: Vec<SetOp> = want
-                .difference(&have)
-                .map(|(ip, c)| SetOp {
-                    set,
-                    elem: Elem::net(*ip, *c),
-                    timeout: None,
-                })
-                .collect();
-            let dels: Vec<SetOp> = have
-                .difference(&want)
-                .map(|(ip, c)| SetOp {
-                    set,
-                    elem: Elem::net(*ip, *c),
-                    timeout: None,
-                })
-                .collect();
-            // Adds go first, so a replaced entry stays covered until its replacement is in. In a
-            // full set they are refused until the deletes free room, so those are retried after.
-            let mut failed = None;
-            let mut full = Vec::new();
-            for (op, r) in adds.iter().zip(self.b.ipset_add_ctl(&adds)) {
-                match r {
-                    Err(e) if e.is_set_full() && !dels.is_empty() => full.push(*op),
-                    Err(e) => failed = Some(e.reason()),
-                    Ok(()) => {}
-                }
-            }
-            let mut rest = self.b.ipset_del_ctl(&dels);
-            if !full.is_empty() {
-                rest.extend(self.b.ipset_add_ctl(&full));
-            }
-            for e in rest.into_iter().filter_map(Result::err) {
-                failed = Some(e.reason());
-            }
-            if let Some(r) = failed {
-                pending.push(format!("entries:{set}:{r}"));
-            } else if cut {
-                // More members than were read: the rest go at the next pass.
-                pending.push(format!("entries:{set}:too_many"));
-            } else {
-                self.static_checked.insert(set, now);
-            }
         }
     }
 
@@ -1106,9 +1004,6 @@ impl<B: Backend> Engine<B> {
                     max: d.maxelem as u64,
                 });
             }
-        }
-        if !self.disabled {
-            self.sync_static(&fills, now, mode != Mode::Reassert, &mut rep.pending);
         }
 
         // Chains and jumps, per family. Network blocks are verified against the interfaces'
