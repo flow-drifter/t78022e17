@@ -3,33 +3,38 @@
 //! [`super::profiles`]; on an integrated edge the default profile, client entries and
 //! `admitted_sources` don't apply, and neither do any address lists.
 //!
-//! - **Identity.** The source is the canonical address with the MAC the kernel's neighbour table
-//!   holds for it **on the ingress link** ([`NeighbourMap::mac_on`]): UDP's `IP_PKTINFO` names
-//!   that link. A stream (TCP, DoT, DoH) has none; its handshake proves the peer answers on the
-//!   route back, so the link is the one link the address has an entry on, and an address on two
-//!   links is unresolved. Loopback and the edge's own addresses never resolve: a local resolver
-//!   forwarding LAN queries looks the same, and nothing here verifies a local origin, so the
-//!   gateway's privileges are never given to them.
-//! - **Network.** The ingress link's networks are those whose gateway address is configured on
-//!   it (a fresh interface read); the one whose subnet holds the source decides, a link-local
-//!   source taking the link's only network. A link carrying no network admits only routed
-//!   clients without a MAC: the one routed (VPN) network whose subnets hold the address. A
-//!   stale interface table, a controller location or a listener address never decide.
-//! - **Choice** ([`select`]), in order: infrastructure (an adopted UniFi device's sole tag
-//!   profile; pending, unknown adoption and conflicting tags refuse), then the unknown-source
-//!   rule (unknown network, an on-link source without a verified MAC), then the client's mapped
-//!   groups against its network (the matrix of #729 §1). A named request (DoH path, DoT name)
-//!   may use only what the same row permits.
+//! - **Link.** The link a query came in on: UDP's `IP_PKTINFO`, or a link-local IPv6 peer's
+//!   scope. A stream (TCP, DoT, DoH) has neither; its handshake proved the peer answers on the
+//!   route back, so its link is the one connected subnet of a fresh interface read that holds
+//!   the address most specifically. Two links holding it equally (overlapping subnets) leave it
+//!   unresolved. A neighbour entry on another link (a device that roamed, a reused address)
+//!   never decides.
+//! - **Identity.** The source's MAC is the one the kernel's neighbour table holds for it **on
+//!   that link** ([`NeighbourMap::mac_on`]). Loopback and the edge's own addresses never
+//!   resolve: a local resolver forwarding LAN queries looks the same.
+//! - **Network.** The link's networks are those whose gateway address is configured on it (a
+//!   fresh interface read); the one whose subnet holds the source most specifically decides (two
+//!   at once refuse), a link-local source taking the link's only network. Without a network on
+//!   the link, only a routed client without a MAC is placed, and only where the route back is
+//!   proven: a stream's peer in the one routed network whose gateway is on no local link
+//!   (site-to-site). A datagram can carry any source address, so it is never placed by its
+//!   address alone. A stale interface table, a controller location or a listener address never
+//!   decide.
+//! - **Choice:** [`picket_api::unifi::rights`], the rules core previews and replays too, on
+//!   what was resolved here. The gateway's MAC gets nothing ([`Refusal::GatewayUnverified`]):
+//!   a resolver there forwards any client's query, and nothing here verifies that the gateway
+//!   itself asked.
 //! - **Device.** Limits, temporary allows and the log's `device` key a source by its verified
 //!   MAC, else its address; `$client` is that MAC (never a display name) and `$ctag` the
 //!   mapped tags of the applied assignment, so renames and unrelated memberships don't change
 //!   filtering.
 //!
-//! This is the edge's adapter onto the assignment types; core's replay of a record reads the
-//! same rules from the assignment the record names.
+//! An unresolved identity asks the neighbour watch for a re-read (and an unknown link the
+//! interface reader), rate-limited there; the query itself is refused, never given broader
+//! permissions while it waits.
 
 use std::collections::HashMap;
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 
 use arc_swap::ArcSwapOption;
@@ -37,23 +42,24 @@ use ipnet::IpNet;
 
 use picket_api::logs::{Refusal, Selected};
 use picket_api::session::condition_kind::UNIFI_ASSIGNMENT_CONFLICT;
-use picket_api::unifi::{Adoption, Assignment, NetworkAssignment};
+use picket_api::unifi::{Adoption, Assignment, Who, rights};
 
 use super::interfaces::Table;
 use super::profiles::{Choice, Device, DeviceKey};
 use super::runtime::DnsRuntime;
 use crate::assignment::{Held, refusal};
 use crate::edge::Edge;
-use crate::neighbours::{Mac, NeighbourMap, format_mac, parse_mac};
+use crate::neighbours::{Mac, NeighbourMap, parse_mac};
 
 /// An assignment compiled against one interface read: lookups by link and MAC.
 #[derive(Debug, Default)]
 pub struct Compiled {
     /// Ingress link → the subnets (with their network's index) whose gateway address is on it.
     links: HashMap<u32, Vec<(IpNet, u16)>>,
-    /// Routed (VPN) networks' subnets.
-    routed: Vec<(IpNet, u16)>,
-    /// Other networks' subnets: an address in one is an on-link client's.
+    /// Routed networks' subnets whose gateway is on no local link: reached through a route
+    /// (site-to-site).
+    remote: Vec<(IpNet, u16)>,
+    /// Other subnets of networks that aren't routed: an address in one is an on-link client's.
     lan: Vec<(IpNet, u16)>,
     clients: HashMap<Mac, u32>,
     devices: HashMap<Mac, u32>,
@@ -78,13 +84,10 @@ impl Compiled {
         let mut c = Compiled::default();
         for (i, n) in (0u16..).zip(a.networks.iter()) {
             for (gw, net) in n.subnets.iter().filter_map(|s| subnet(s)) {
-                if let Some(l) = local(gw) {
-                    c.links.entry(l).or_default().push((net, i));
-                }
-                if n.routed {
-                    c.routed.push((net, i));
-                } else {
-                    c.lan.push((net, i));
+                match (local(gw), n.routed) {
+                    (Some(l), _) => c.links.entry(l).or_default().push((net, i)),
+                    (None, true) => c.remote.push((net, i)),
+                    (None, false) => c.lan.push((net, i)),
                 }
             }
         }
@@ -107,45 +110,75 @@ impl Compiled {
 pub struct Source {
     /// Canonical (an IPv4-mapped IPv6 address as IPv4).
     pub ip: IpAddr,
-    /// The link it arrived on: UDP's ingress interface, else the one link the address has a
-    /// neighbour entry on.
+    /// The link it arrived on: the transport's ingress, else the route back's.
     pub link: Option<u32>,
     /// Its MAC on that link.
     pub mac: Option<Mac>,
-    /// The address has entries on several links and nothing tells which one sent it.
+    /// The link isn't the transport's: a stream's, whose handshake proved the route back.
+    pub routed_back: bool,
+    /// Two links hold the address equally and nothing tells which one sent it.
     pub ambiguous: bool,
     /// Loopback, or one of the edge's own addresses.
     pub local: bool,
 }
 
-/// The source of a query from `ip`, arrived on `ingress` when the transport knows it.
-pub fn identify(ip: IpAddr, ingress: Option<u32>, nb: &NeighbourMap, local: bool) -> Source {
+/// The ingress a stream's peer address carries itself: a link-local IPv6 peer's scope (the
+/// interface it was accepted on).
+pub fn peer_ingress(peer: &SocketAddr) -> Option<u32> {
+    match peer {
+        SocketAddr::V6(v6) if v6.ip().is_unicast_link_local() && v6.scope_id() != 0 => Some(v6.scope_id()),
+        _ => None,
+    }
+}
+
+/// The link the route back to `ip` leaves by: the connected subnet of `t` holding it most
+/// specifically. `Err` when two links hold it equally.
+fn route_link(t: &Table, ip: IpAddr) -> Result<Option<u32>, ()> {
+    let mut best: Option<(u8, u32)> = None;
+    let mut tied = false;
+    for (n, l) in &t.nets {
+        if !n.contains(&ip) {
+            continue;
+        }
+        match best {
+            Some((len, _)) if n.prefix_len() < len => {}
+            Some((len, bl)) if n.prefix_len() == len => tied |= bl != *l,
+            _ => {
+                best = Some((n.prefix_len(), *l));
+                tied = false;
+            }
+        }
+    }
+    if tied { Err(()) } else { Ok(best.map(|(_, l)| l)) }
+}
+
+/// The source of a query from `ip`, arrived on `ingress` when the transport knows it, under the
+/// interface read `t`.
+pub fn identify(ip: IpAddr, ingress: Option<u32>, nb: &NeighbourMap, t: &Table, local: bool) -> Source {
     let ip = ip.to_canonical();
     let local = local || ip.is_loopback();
     let mut s = Source {
         ip,
         link: None,
         mac: None,
+        routed_back: ingress.is_none(),
         ambiguous: false,
         local,
     };
     if local {
         return s;
     }
-    match ingress {
-        Some(l) => {
-            s.link = Some(l);
-            s.mac = nb.mac_on(l, &ip);
-        }
-        None => match nb.links_of(&ip) {
-            [] => {}
-            [(l, m)] => {
-                s.link = Some(*l);
-                s.mac = Some(*m);
+    s.link = match ingress {
+        Some(l) => Some(l),
+        None => match route_link(t, ip) {
+            Ok(l) => l,
+            Err(()) => {
+                s.ambiguous = true;
+                return s;
             }
-            _ => s.ambiguous = true,
         },
-    }
+    };
+    s.mac = s.link.and_then(|l| nb.mac_on(l, &ip));
     s
 }
 
@@ -173,12 +206,25 @@ fn is_link_local(ip: IpAddr) -> bool {
     }
 }
 
-/// The most specific subnet of `nets` holding `ip`.
-fn best(nets: &[(IpNet, u16)], ip: IpAddr) -> Option<u16> {
-    nets.iter()
-        .filter(|(n, _)| n.contains(&ip))
-        .max_by_key(|(n, _)| n.prefix_len())
-        .map(|(_, i)| *i)
+/// The network of `nets` whose subnet holds `ip` most specifically: `Ok(None)` for none, `Err`
+/// when two networks' subnets hold it equally.
+fn best(nets: &[(IpNet, u16)], ip: IpAddr) -> Result<Option<u16>, ()> {
+    let mut found: Option<(u8, u16)> = None;
+    let mut tied = false;
+    for (n, i) in nets {
+        if !n.contains(&ip) {
+            continue;
+        }
+        match found {
+            Some((len, _)) if n.prefix_len() < len => {}
+            Some((len, f)) if n.prefix_len() == len => tied |= f != *i,
+            _ => {
+                found = Some((n.prefix_len(), *i));
+                tied = false;
+            }
+        }
+    }
+    if tied { Err(()) } else { Ok(found.map(|(_, i)| i)) }
 }
 
 /// The one network of `nets` holding `ip`; `None` for none or several.
@@ -201,8 +247,10 @@ fn network(c: &Compiled, s: &Source) -> Result<u16, Refusal> {
     if let Some(l) = s.link
         && let Some(nets) = c.links.get(&l).filter(|v| !v.is_empty())
     {
-        if let Some(i) = best(nets, s.ip) {
-            return Ok(i);
+        match best(nets, s.ip) {
+            Ok(Some(i)) => return Ok(i),
+            Err(()) => return Err(Refusal::UnknownNetwork),
+            Ok(None) => {}
         }
         if is_link_local(s.ip) {
             let mut ids = nets.iter().map(|(_, i)| *i);
@@ -215,124 +263,67 @@ fn network(c: &Compiled, s: &Source) -> Result<u16, Refusal> {
         }
         return Err(Refusal::UnknownNetwork);
     }
-    // No network on the link (or no link): an on-link device here is on no network.
+    // No network on the link: an on-link device here is on no network.
     if s.mac.is_some() {
         return Err(Refusal::UnknownNetwork);
     }
-    // A source in a LAN subnet without a verified MAC is a client the table hasn't shown yet.
-    if s.link.is_none() && best(&c.lan, s.ip).is_some() {
+    // A LAN address arriving where its network isn't: a client the table hasn't placed yet.
+    if c.lan.iter().any(|(n, _)| n.contains(&s.ip)) {
         return Err(Refusal::UnresolvedIdentity);
     }
-    only(&c.routed, s.ip).ok_or(Refusal::UnknownNetwork)
+    // Off every connected subnet: only a stream's route back proves where it is.
+    if s.routed_back && s.link.is_none() {
+        return only(&c.remote, s.ip).ok_or(Refusal::UnknownNetwork);
+    }
+    Err(Refusal::UnknownNetwork)
 }
 
 /// The profile the assignment gives `s` (named: the profile in the DoH path or DoT name).
+/// Nothing allocated.
 pub fn select<'a>(c: &Compiled, a: &'a Assignment, s: &Source, named: Option<&str>) -> Selection<'a> {
-    let refuse = |network, r| Selection {
-        network,
-        result: Err(r),
-    };
     if s.local || s.ambiguous {
-        return refuse(None, Refusal::UnresolvedIdentity);
+        return Selection {
+            network: None,
+            result: Err(Refusal::UnresolvedIdentity),
+        };
     }
     let net = network(c, s);
-    let net_idx = net.ok();
-    // Infrastructure first: an adopted UniFi device (the gateway too) by its tags alone.
-    if let Some(d) = s
+    let device = s
         .mac
         .and_then(|m| c.devices.get(&m))
-        .and_then(|&i| a.devices.get(i as usize))
-    {
-        let r = if !a.adoption_known {
-            Err(Refusal::AdoptionUnknown)
-        } else {
-            match d.adoption {
-                Adoption::Pending => Err(Refusal::PendingAdoption),
-                Adoption::Unknown => Err(Refusal::AdoptionUnknown),
-                Adoption::Adopted => match d.profiles.as_slice() {
-                    [] => Err(Refusal::DeviceUntagged),
-                    [p] => match named {
-                        None => Ok((p.as_str(), Selected::DeviceTag)),
-                        Some(n) if n == p => Ok((p.as_str(), Selected::NamedTag)),
-                        Some(_) => Err(Refusal::NamedNotPermitted),
-                    },
-                    _ => Err(Refusal::TagConflict),
-                },
-            }
-        };
-        return Selection {
-            network: net_idx,
-            result: r.map(|(profile, selected)| Pick {
-                profile,
-                selected,
-                ctags: &d.ctags,
-            }),
-        };
-    }
-    // The unknown-source rule before any group or network permission.
-    let n = match net {
-        Ok(i) => i,
-        Err(r) => return refuse(None, r),
-    };
-    let Some(na) = a.networks.get(usize::from(n)) else {
-        return refuse(None, Refusal::UnknownNetwork);
-    };
-    let routed = s.mac.is_none();
-    if routed && !na.routed {
-        return refuse(Some(n), Refusal::UnresolvedIdentity);
-    }
+        .and_then(|&i| a.devices.get(i as usize));
     let client = s
         .mac
         .and_then(|m| c.clients.get(&m))
         .and_then(|&i| a.clients.get(i as usize));
-    let (groups, ctags): (&[String], &[String]) = client.map_or((&[], &[]), |c| (&c.profiles, &c.ctags));
-    let pick = |profile: &'a str, selected| {
-        Ok(Pick {
-            profile,
-            selected,
-            ctags,
-        })
-    };
-    let r = match (named, groups) {
-        (None, []) => match &na.profile {
-            Some(p) => pick(
-                p,
-                if routed {
-                    Selected::RoutedNetwork
-                } else {
-                    Selected::NetworkProfile
+    // Infrastructure first: a UniFi device by its tags alone, on whatever network. The gateway's
+    // MAC proves nothing (a resolver there forwards any client's query, a NAT hides many): its
+    // row needs a verified origin, which nothing here gives.
+    let (network, who, ctags): (Option<u16>, Who<'a>, &'a [String]) = match (device, net) {
+        (Some(d), net) if d.is_gateway => (net.ok(), Who::Refused(Refusal::GatewayUnverified), &[]),
+        (Some(d), net) => (net.ok(), Who::Device(d), &d.ctags),
+        (None, Err(r)) => (None, Who::Refused(r), &[]),
+        (None, Ok(i)) => match a.networks.get(usize::from(i)) {
+            Some(n) => (
+                Some(i),
+                Who::Client {
+                    network: n,
+                    groups: client.map_or(&[], |c| c.profiles.as_slice()),
+                    routed: s.mac.is_none(),
                 },
+                client.map_or(&[], |c| c.ctags.as_slice()),
             ),
-            None => Err(Refusal::NetworkUnassigned),
-        },
-        (None, [p]) => pick(p, Selected::GroupProfile),
-        (None, _) => match &na.profile {
-            Some(p) if groups.iter().any(|g| g == p) => pick(p, Selected::GroupsIncludeNetwork),
-            _ => Err(Refusal::GroupConflict),
-        },
-        (Some(x), []) => match network_permits(na, x) {
-            Some(p) => pick(p, Selected::NamedNetwork),
-            None => Err(Refusal::NamedNotPermitted),
-        },
-        (Some(x), _) => match groups.iter().find(|g| *g == x) {
-            Some(p) => pick(p, Selected::NamedGroup),
-            None => Err(Refusal::NamedNotPermitted),
+            None => (None, Who::Refused(Refusal::UnknownNetwork), &[]),
         },
     };
     Selection {
-        network: Some(n),
-        result: r,
+        network,
+        result: rights(a, who).choose(named).map(|(profile, selected)| Pick {
+            profile,
+            selected,
+            ctags,
+        }),
     }
-}
-
-/// The profile `x` when the network permits naming it: its profile or an additional one, and
-/// additional ones only beside a profile.
-fn network_permits<'a>(na: &'a NetworkAssignment, x: &str) -> Option<&'a str> {
-    let p = na.profile.as_deref()?;
-    if p == x {
-        return Some(p);
-    }
-    na.additional.iter().find(|a| *a == x).map(String::as_str)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -371,13 +362,19 @@ pub fn integrated(rt: &DnsRuntime) -> bool {
     rt.config.unifi.site.is_some()
 }
 
-/// The device a source is on an integrated edge: its verified MAC, else its address.
-pub fn identity(edge: &Edge, ip: IpAddr, ingress: Option<u32>) -> (Source, Device, DeviceKey) {
+/// The source of a query from `ip` (arrived on `ingress`) under one interface snapshot, with the
+/// device it is: its verified MAC, else its address.
+fn identity_in(
+    edge: &Edge,
+    snap: &super::interfaces::Snapshot,
+    ip: IpAddr,
+    ingress: Option<u32>,
+) -> (Source, Device, DeviceKey) {
     let ip = ip.to_canonical();
-    let snap = edge.dns.interfaces.snapshot();
     // A stale table still knows the edge's own addresses: they stay local.
-    let local = snap.last_table().addrs.contains_key(&ip);
-    let s = identify(ip, ingress, &edge.neighbours.snapshot(), local);
+    let table = snap.last_table();
+    let local = table.addrs.contains_key(&ip);
+    let s = identify(ip, ingress, &edge.neighbours.snapshot(), table, local);
     let device = Device {
         ip,
         mac: s.mac,
@@ -386,6 +383,13 @@ pub fn identity(edge: &Edge, ip: IpAddr, ingress: Option<u32>) -> (Source, Devic
     };
     let key = s.mac.map_or(DeviceKey::Addr(ip), DeviceKey::Mac);
     (s, device, key)
+}
+
+/// The device a source is on an integrated edge: its MAC verified on its link, else its address.
+/// `ingress`: the transport's ([`Inbound::ingress`](super::pipeline::Inbound), or
+/// [`peer_ingress`] for a stream).
+pub fn identity(edge: &Edge, ip: IpAddr, ingress: Option<u32>) -> (Source, Device, DeviceKey) {
+    identity_in(edge, &edge.dns.interfaces.snapshot(), ip, ingress)
 }
 
 /// A query's source and choice on an integrated edge, with what its record says of them.
@@ -438,8 +442,8 @@ fn now_s() -> i64 {
 
 /// The source of a query from `ip` (arrived on `ingress`) and the profile it gets, `named` in
 /// the DoH path or DoT name. Refusals of conflicting groups or tags raise
-/// `unifi_assignment_conflict`, which [`sweep_conflicts`] clears (nothing on the query path
-/// allocates to clear it).
+/// `unifi_assignment_conflict`, which [`sweep_conflicts`] clears. Nothing allocated, except
+/// raising that alert the first time.
 pub fn resolve(
     edge: &Edge,
     rt: &DnsRuntime,
@@ -447,7 +451,8 @@ pub fn resolve(
     ingress: Option<u32>,
     named: Option<&str>,
 ) -> Resolved {
-    let (s, device, key) = identity(edge, ip, ingress);
+    let snap = edge.dns.interfaces.snapshot();
+    let (s, device, key) = identity_in(edge, &snap, ip, ingress);
     let mut out = Resolved {
         device,
         key,
@@ -462,20 +467,23 @@ pub fn resolve(
         network: None,
         tags: Tags::None,
     };
-    let held = match edge.assignment.usable(edge.clock.synced(), now_s()) {
+    let site = rt.config.unifi.site.as_deref();
+    let held = match edge.assignment.usable(site, edge.clock.synced(), now_s()) {
         Ok(h) => h,
         Err(why) => {
-            out.refusal = Some(if why == refusal::EXPIRED {
+            let expired = why == refusal::EXPIRED;
+            out.refusal = Some(if expired {
                 Refusal::AssignmentExpired
             } else {
                 Refusal::AssignmentMissing
             });
-            out.held = edge.assignment.held();
+            // The record names the assignment whose lease ended (never another site's).
+            out.held = edge.assignment.held().filter(|_| expired);
             return out;
         }
     };
-    let snap = edge.dns.interfaces.snapshot();
     let Some(table) = snap.fresh_table() else {
+        edge.dns.interfaces.ask_refresh();
         out.refusal = Some(Refusal::UnknownNetwork);
         out.held = Some(held);
         return out;
@@ -510,36 +518,20 @@ pub fn resolve(
         }
         Err(r) => {
             out.refusal = Some(r);
-            if let (Some(m), Refusal::GroupConflict | Refusal::TagConflict) = (s.mac, r) {
-                let kind = if r == Refusal::GroupConflict {
-                    "group"
-                } else {
-                    "tag"
-                };
-                let profiles = match r {
-                    Refusal::TagConflict => c
-                        .devices
-                        .get(&m)
-                        .and_then(|&i| a.devices.get(i as usize))
-                        .map(|d| d.profiles.clone()),
-                    _ => c
-                        .clients
-                        .get(&m)
-                        .and_then(|&i| a.clients.get(i as usize))
-                        .map(|c| c.profiles.clone()),
-                };
-                let key = conflict_key(kind, &m);
-                if !edge.conditions.is_set(UNIFI_ASSIGNMENT_CONFLICT, Some(&key)) {
-                    edge.conditions.set(
-                        UNIFI_ASSIGNMENT_CONFLICT,
-                        Some(&key),
-                        Some(serde_json::json!({
-                            "assignment": held.lease.id,
-                            "network": sel.network.and_then(|i| a.networks.get(usize::from(i))).map(|n| n.id.clone()),
-                            "profiles": profiles.unwrap_or_default(),
-                        })),
-                    );
+            match r {
+                // Not verified yet: the tables are asked to look again (rate-limited there).
+                Refusal::UnresolvedIdentity if !s.local => {
+                    edge.neighbours.nudge();
+                    if s.link.is_some_and(|l| !table.names.contains_key(&l)) {
+                        edge.dns.interfaces.ask_refresh();
+                    }
                 }
+                Refusal::GroupConflict | Refusal::TagConflict => {
+                    if let Some(m) = s.mac {
+                        raise_conflict(edge, &c, &held, sel.network, r, &m);
+                    }
+                }
+                _ => {}
             }
         }
     }
@@ -547,8 +539,60 @@ pub fn resolve(
     out
 }
 
-fn conflict_key(kind: &str, m: &Mac) -> String {
-    format!("{kind}:{}", format_mac(m))
+/// Raises `unifi_assignment_conflict` for `m` once (the key is built on the stack: a device
+/// in conflict asks again and again).
+fn raise_conflict(edge: &Edge, c: &Compiled, held: &Held, network: Option<u16>, r: Refusal, m: &Mac) {
+    let tag = r == Refusal::TagConflict;
+    let key = ConflictKey::new(tag, m);
+    if edge
+        .conditions
+        .is_set(UNIFI_ASSIGNMENT_CONFLICT, Some(key.as_str()))
+    {
+        return;
+    }
+    let a = &held.assignment;
+    let profiles = if tag {
+        c.devices
+            .get(m)
+            .and_then(|&i| a.devices.get(i as usize))
+            .map(|d| d.profiles.clone())
+    } else {
+        c.clients
+            .get(m)
+            .and_then(|&i| a.clients.get(i as usize))
+            .map(|c| c.profiles.clone())
+    };
+    edge.conditions.set(
+        UNIFI_ASSIGNMENT_CONFLICT,
+        Some(key.as_str()),
+        Some(serde_json::json!({
+            "assignment": held.lease.id,
+            "network": network.and_then(|i| a.networks.get(usize::from(i))).map(|n| n.id.clone()),
+            "profiles": profiles.unwrap_or_default(),
+        })),
+    );
+}
+
+/// `group:<mac>` or `tag:<mac>`, on the stack.
+struct ConflictKey {
+    buf: [u8; 23],
+    len: usize,
+}
+
+impl ConflictKey {
+    fn new(tag: bool, m: &Mac) -> Self {
+        let prefix: &[u8] = if tag { b"tag:" } else { b"group:" };
+        let mut buf = [0u8; 23];
+        let mac = MacText::new(m);
+        let len = prefix.len() + mac.0.len();
+        buf[..prefix.len()].copy_from_slice(prefix);
+        buf[prefix.len()..len].copy_from_slice(&mac.0);
+        Self { buf, len }
+    }
+
+    fn as_str(&self) -> &str {
+        std::str::from_utf8(&self.buf[..self.len]).unwrap_or("")
+    }
 }
 
 /// Clears the conflicts the assignment usable now no longer has: a client whose mapped groups
@@ -560,11 +604,10 @@ pub fn sweep_conflicts(edge: &Edge, usable: Option<&Assignment>) {
         }
         let Some(key) = c.key.as_deref() else { continue };
         let still = usable.is_some_and(|a| match key.split_once(':') {
-            Some(("group", mac)) => a.clients.iter().any(|x| x.mac == mac && x.profiles.len() > 1),
+            Some(("group", mac)) => a.client(mac).is_some_and(|x| x.profiles.len() > 1),
             Some(("tag", mac)) => a
-                .devices
-                .iter()
-                .any(|x| x.mac == mac && x.adoption == Adoption::Adopted && x.profiles.len() > 1),
+                .device(mac)
+                .is_some_and(|x| x.adoption == Adoption::Adopted && !x.is_gateway && x.profiles.len() > 1),
             _ => false,
         });
         if !still {
@@ -574,7 +617,7 @@ pub fn sweep_conflicts(edge: &Edge, usable: Option<&Assignment>) {
 }
 
 /// The profile a device gets without a name in its request, on an integrated edge: for a
-/// temporary allow's governing profiles. Only a MAC verified at `ip` on one link counts (an
+/// temporary allow's governing profiles. Only a MAC verified at `ip` on its link counts (an
 /// address alone never carries an allow); `None` when it isn't, or the choice refuses.
 pub fn ordinary_profile(edge: &Edge, rt: &DnsRuntime, ip: IpAddr, mac: Mac) -> Option<Arc<str>> {
     let r = resolve(edge, rt, ip, None, None);
@@ -621,7 +664,8 @@ impl MacText {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use picket_api::unifi::{ClientAssignment, DeviceAssignment};
+    use crate::neighbours::{Change, Neighbours, format_mac};
+    use picket_api::unifi::{ClientAssignment, DeviceAssignment, NetworkAssignment};
 
     const LAN: u32 = 10;
     const IOT: u32 = 20;
@@ -630,6 +674,10 @@ mod tests {
 
     fn mac(n: u8) -> Mac {
         [0x02, 0, 0, 0, 0, n]
+    }
+
+    fn ip(s: &str) -> IpAddr {
+        s.parse().unwrap()
     }
 
     fn net(
@@ -667,7 +715,8 @@ mod tests {
     }
 
     /// Networks: lan (profile `home`, additional `adults`), iot (blocked), vpn routed (profile
-    /// `vpn`) and a site-to-site routed subnet with no local gateway (profile `remote`).
+    /// `vpn`) and a site-to-site routed subnet with no local gateway (profile `remote`). Device
+    /// 15 is the gateway.
     fn assignment() -> Assignment {
         Assignment {
             site: "s1".into(),
@@ -695,24 +744,46 @@ mod tests {
                 device(mac(12), Adoption::Adopted, &[]),
                 device(mac(13), Adoption::Pending, &["infra"]),
                 device(mac(14), Adoption::Unknown, &["infra"]),
+                DeviceAssignment {
+                    is_gateway: true,
+                    ..device(mac(15), Adoption::Adopted, &["infra"])
+                },
             ],
         }
     }
 
-    fn compiled(a: &Assignment) -> Compiled {
-        Compiled::build(a, |ip| match ip.to_string().as_str() {
-            "192.168.1.1" | "fd00:1::1" => Some(LAN),
-            "192.168.20.1" => Some(IOT),
-            "192.168.30.1" => Some(VPN),
-            _ => None,
-        })
+    /// The edge's interfaces: the gateway addresses of lan, iot and vpn, and a WAN address.
+    fn table() -> Table {
+        let mut t = Table::default();
+        for (a, l) in [
+            ("192.168.1.1/24", LAN),
+            ("fd00:1::1/64", LAN),
+            ("fe80::1/64", LAN),
+            ("192.168.20.1/24", IOT),
+            ("fe80::1/64", IOT),
+            ("192.168.30.1/24", VPN),
+            ("203.0.113.2/24", WAN),
+        ] {
+            let n: IpNet = a.parse().unwrap();
+            t.addrs.insert(n.addr(), l);
+            t.nets.push((n, l));
+            t.names.insert(l, format!("if{l}").into());
+        }
+        t
     }
 
+    fn compiled(a: &Assignment) -> Compiled {
+        let t = table();
+        Compiled::build(a, |ip| t.addrs.get(&ip).copied())
+    }
+
+    /// A datagram from `ip` on `link` whose neighbour entry there is `m`.
     fn on(link: u32, ip: &str, m: Option<Mac>) -> Source {
         Source {
             ip: ip.parse().unwrap(),
             link: Some(link),
             mac: m,
+            routed_back: false,
             ambiguous: false,
             local: false,
         }
@@ -777,7 +848,7 @@ mod tests {
         // An unassigned network permits none, additional or not.
         assert_eq!(
             sel(&a, on(IOT, "192.168.20.60", Some(mac(60))), Some("home")),
-            Err(Refusal::NamedNotPermitted)
+            Err(Refusal::NetworkUnassigned)
         );
         // Groups: only the group profiles, never the network's own.
         assert_eq!(
@@ -828,9 +899,31 @@ mod tests {
         assert_eq!(p.ctags, ["infra".to_string()]);
     }
 
+    /// A query whose link-layer source is the gateway (a resolver there forwarding a LAN
+    /// client's query, a shared NAT) gets nothing: not its tag profile, not a network's.
+    #[test]
+    fn the_gateways_mac_gets_no_privilege() {
+        let a = assignment();
+        for (link, src) in [
+            (LAN, "192.168.1.254"),
+            (IOT, "192.168.20.254"),
+            (WAN, "203.0.113.1"),
+        ] {
+            for named in [None, Some("infra"), Some("home")] {
+                assert_eq!(
+                    sel(&a, on(link, src, Some(mac(15))), named),
+                    Err(Refusal::GatewayUnverified),
+                    "{src} {named:?}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn unknown_sources_are_refused_before_any_permission() {
         let a = assignment();
+        let t = table();
+        let nb = NeighbourMap::default();
         // An on-link client without a verified MAC: pending verification, even in a group-free
         // network with a profile.
         assert_eq!(
@@ -848,67 +941,75 @@ mod tests {
             sel(&a, on(WAN, "203.0.113.5", Some(mac(1))), None),
             Err(Refusal::UnknownNetwork)
         );
-        // An address on two links, a loopback or own address: never resolved.
+        // An ambiguous source, a loopback or own address: never resolved.
         let mut s = on(LAN, "192.168.1.81", Some(mac(1)));
         s.ambiguous = true;
         assert_eq!(sel(&a, s, None), Err(Refusal::UnresolvedIdentity));
-        let lo = identify(
-            "127.0.0.1".parse().unwrap(),
-            Some(1),
-            &NeighbourMap::default(),
-            false,
-        );
+        let lo = identify(ip("127.0.0.1"), Some(1), &nb, &t, false);
         assert_eq!(sel(&a, lo, None), Err(Refusal::UnresolvedIdentity));
-        let own = identify(
-            "192.168.1.1".parse().unwrap(),
-            Some(LAN),
-            &NeighbourMap::default(),
-            true,
-        );
+        let own = identify(ip("192.168.1.1"), Some(LAN), &nb, &t, true);
         assert_eq!(
             sel(&a, own, Some("infra")),
             Err(Refusal::UnresolvedIdentity),
             "a forwarding resolver on the gateway never gets the gateway's tag"
         );
+        // Two networks claiming one subnet on one link: neither is chosen.
+        let mut b = assignment();
+        b.networks
+            .push(net("lan-b", &["192.168.1.1/24"], Some("kids"), &[], false));
+        assert_eq!(
+            sel(&b, on(LAN, "192.168.1.82", Some(mac(60))), None),
+            Err(Refusal::UnknownNetwork)
+        );
+        // The more specific subnet still decides.
+        b.networks[4].subnets = vec!["192.168.1.1/25".into()];
+        assert_eq!(
+            sel(&b, on(LAN, "192.168.1.82", Some(mac(60))), None),
+            Ok(("kids", Selected::NetworkProfile))
+        );
     }
 
+    /// A routed client (no link-layer identity) is placed only where the edge can trust the
+    /// route: on its network's own link, or, for a site-to-site subnet, by a stream's route
+    /// back. A datagram's source address alone never places it.
     #[test]
-    fn routed_clients_need_one_trusted_network() {
+    fn routed_clients_need_a_trusted_route() {
         let a = assignment();
-        // A VPN client on the VPN link (no neighbour entries on a tunnel).
+        let t = table();
+        let nb = NeighbourMap::default();
+        // A VPN client on the VPN link (no neighbour entries on a tunnel), over UDP or a stream.
         assert_eq!(
             sel(&a, on(VPN, "192.168.30.5", None), None),
             Ok(("vpn", Selected::RoutedNetwork))
         );
-        // A site-to-site source with no local gateway, arriving on a link carrying no network.
+        let s = identify(ip("192.168.30.5"), None, &nb, &t, false);
+        assert_eq!(s.link, Some(VPN));
+        assert_eq!(sel(&a, s, None), Ok(("vpn", Selected::RoutedNetwork)));
+        // The VPN's addresses spoofed in datagrams from the WAN or a LAN: refused.
         assert_eq!(
-            sel(&a, on(WAN, "10.50.3.4", None), None),
-            Ok(("remote", Selected::RoutedNetwork))
-        );
-        // The same source spoofed from a LAN link: that link's networks don't hold it.
-        assert_eq!(
-            sel(&a, on(LAN, "10.50.3.4", None), None),
+            sel(&a, on(WAN, "192.168.30.5", None), None),
             Err(Refusal::UnknownNetwork)
         );
-        // A stream with no ingress and no neighbour entry: routed only.
-        let s = identify(
-            "10.50.3.4".parse().unwrap(),
-            None,
-            &NeighbourMap::default(),
-            false,
-        );
-        assert_eq!(sel(&a, s, None), Ok(("remote", Selected::RoutedNetwork)));
-        let s = identify(
-            "192.168.1.90".parse().unwrap(),
-            None,
-            &NeighbourMap::default(),
-            false,
-        );
         assert_eq!(
-            sel(&a, s, None),
-            Err(Refusal::UnresolvedIdentity),
-            "a LAN address without its neighbour entry yet"
+            sel(&a, on(LAN, "192.168.30.5", None), None),
+            Err(Refusal::UnknownNetwork)
         );
+        // A site-to-site source: over a stream, off every connected subnet, the route back holds.
+        let s = identify(ip("10.50.3.4"), None, &nb, &t, false);
+        assert_eq!((s.link, s.routed_back), (None, true));
+        assert_eq!(sel(&a, s, None), Ok(("remote", Selected::RoutedNetwork)));
+        // In a datagram it can come from anywhere: refused on every link.
+        for link in [WAN, LAN, VPN] {
+            assert_eq!(
+                sel(&a, on(link, "10.50.3.4", None), None),
+                Err(Refusal::UnknownNetwork),
+                "{link}"
+            );
+        }
+        // A LAN address without its neighbour entry yet, over a stream: pending verification.
+        let s = identify(ip("192.168.1.90"), None, &nb, &t, false);
+        assert_eq!(s.link, Some(LAN));
+        assert_eq!(sel(&a, s, None), Err(Refusal::UnresolvedIdentity));
         // Named on a routed network: the network's permissions.
         assert_eq!(
             sel(&a, on(VPN, "192.168.30.5", None), Some("vpn")),
@@ -918,10 +1019,8 @@ mod tests {
         let mut b = assignment();
         b.networks
             .push(net("s2s-b", &["10.50.0.1/16"], Some("other"), &[], true));
-        assert_eq!(
-            sel(&b, on(WAN, "10.50.3.4", None), None),
-            Err(Refusal::UnknownNetwork)
-        );
+        let s = identify(ip("10.50.3.4"), None, &nb, &t, false);
+        assert_eq!(sel(&b, s, None), Err(Refusal::UnknownNetwork));
     }
 
     #[test]
@@ -946,39 +1045,82 @@ mod tests {
         });
         let s = on(LAN, "fe80::1234", Some(mac(70)));
         assert_eq!(select(&c, &b, &s, None).result, Err(Refusal::UnknownNetwork));
+        // A link-local stream peer: its scope is its ingress; without one, every link holds it.
+        let peer: SocketAddr = "[fe80::1234%20]:853".parse().unwrap();
+        assert_eq!(peer_ingress(&peer), Some(IOT));
+        let peer: SocketAddr = "[fe80::1234]:853".parse().unwrap();
+        assert_eq!(peer_ingress(&peer), None);
+        let s = identify(ip("fe80::1234"), None, &NeighbourMap::default(), &table(), false);
+        assert!(s.ambiguous);
+        assert_eq!(peer_ingress(&"192.168.1.5:853".parse().unwrap()), None);
     }
 
-    /// The neighbour entry on the ingress link decides who a source is: the same address on two
-    /// links is two devices, and without an ingress it resolves to neither.
+    /// The neighbour entry on the query's link decides who a source is: the same address on two
+    /// links is two devices, and a stream's link is its route back's, never the link of an
+    /// entry a roaming device or a reused address left elsewhere.
     #[test]
     fn neighbour_bindings_are_per_link() {
-        let n = crate::neighbours::Neighbours::new();
-        let ip: IpAddr = "192.168.1.5".parse().unwrap();
+        let n = Neighbours::new();
+        let t = table();
+        let a = assignment();
+        let addr = ip("192.168.1.5");
         n.apply_on(&[
-            (crate::neighbours::Change::Upsert { ip, mac: mac(1) }, LAN),
-            (crate::neighbours::Change::Upsert { ip, mac: mac(2) }, IOT),
+            (
+                Change::Upsert {
+                    ip: addr,
+                    mac: mac(1),
+                },
+                LAN,
+            ),
+            (
+                Change::Upsert {
+                    ip: addr,
+                    mac: mac(2),
+                },
+                IOT,
+            ),
         ]);
         let snap = n.snapshot();
-        assert_eq!(identify(ip, Some(LAN), &snap, false).mac, Some(mac(1)));
-        assert_eq!(identify(ip, Some(IOT), &snap, false).mac, Some(mac(2)));
-        assert_eq!(identify(ip, Some(VPN), &snap, false).mac, None);
-        let s = identify(ip, None, &snap, false);
-        assert!(s.ambiguous && s.mac.is_none());
-        // One link's entry goes: the other's stays, and a stream resolves to it.
-        n.apply_on(&[(crate::neighbours::Change::Remove { ip }, LAN)]);
+        assert_eq!(identify(addr, Some(LAN), &snap, &t, false).mac, Some(mac(1)));
+        assert_eq!(identify(addr, Some(IOT), &snap, &t, false).mac, Some(mac(2)));
+        assert_eq!(identify(addr, Some(VPN), &snap, &t, false).mac, None);
+        // A stream from it: the route back is LAN's, so LAN's device; IoT's entry never counts.
+        let s = identify(addr, None, &snap, &t, false);
+        assert_eq!((s.link, s.mac, s.ambiguous), (Some(LAN), Some(mac(1)), false));
+        assert_eq!(sel(&a, s, None), Ok(("kids", Selected::GroupProfile)));
+        // The device roamed to IoT: LAN's entry goes, the stale IoT one for its old address
+        // stays. A stream from that address is LAN's again, unverified until LAN has an entry.
+        n.apply_on(&[(Change::Remove { ip: addr }, LAN)]);
         let snap = n.snapshot();
-        assert_eq!(n.mac_of(&ip), Some(mac(2)));
-        let s = identify(ip, None, &snap, false);
-        assert_eq!((s.link, s.mac, s.ambiguous), (Some(IOT), Some(mac(2)), false));
+        assert_eq!(n.mac_of(&addr), Some(mac(2)));
+        let s = identify(addr, None, &snap, &t, false);
+        assert_eq!((s.link, s.mac), (Some(LAN), None));
+        assert_eq!(sel(&a, s, None), Err(Refusal::UnresolvedIdentity));
+        // The address reused on LAN by another device: that device, never the old one's groups.
+        n.apply_on(&[(
+            Change::Upsert {
+                ip: addr,
+                mac: mac(60),
+            },
+            LAN,
+        )]);
+        let s = identify(addr, None, &n.snapshot(), &t, false);
+        assert_eq!(s.mac, Some(mac(60)));
+        assert_eq!(sel(&a, s, None), Ok(("home", Selected::NetworkProfile)));
         // An IPv4-mapped source is its IPv4 address.
-        let mapped: IpAddr = "::ffff:192.168.1.5".parse().unwrap();
-        assert_eq!(identify(mapped, Some(IOT), &snap, false).mac, Some(mac(2)));
+        let mapped = ip("::ffff:192.168.1.5");
+        assert_eq!(identify(mapped, Some(IOT), &snap, &t, false).mac, Some(mac(2)));
+        // Two links holding one subnet equally: a stream can't tell which, refused.
+        let mut t2 = table();
+        t2.nets.push(("192.168.1.2/24".parse().unwrap(), IOT));
+        let s = identify(addr, None, &snap, &t2, false);
+        assert!(s.ambiguous);
+        assert_eq!(sel(&a, s, None), Err(Refusal::UnresolvedIdentity));
         // A dump replaces every link's entries.
-        n.replace_on(&[(ip, mac(3), LAN)]);
-        let snap = n.snapshot();
-        assert_eq!(snap.links_of(&ip), &[(LAN, mac(3))]);
-        n.apply(&[crate::neighbours::Change::Remove { ip }]);
-        assert!(n.snapshot().links_of(&ip).is_empty());
+        n.replace_on(&[(addr, mac(3), LAN)]);
+        assert_eq!(n.snapshot().links_of(&addr), &[(LAN, mac(3))]);
+        n.apply(&[Change::Remove { ip: addr }]);
+        assert!(n.snapshot().links_of(&addr).is_empty());
     }
 
     #[test]
@@ -996,5 +1138,10 @@ mod tests {
             MacText::new(&[0xaa, 0x0b, 0, 0xff, 1, 2]).as_str(),
             "aa:0b:00:ff:01:02"
         );
+        assert_eq!(
+            ConflictKey::new(false, &[0xaa, 0x0b, 0, 0xff, 1, 2]).as_str(),
+            "group:aa:0b:00:ff:01:02"
+        );
+        assert_eq!(ConflictKey::new(true, &mac(3)).as_str(), "tag:02:00:00:00:00:03");
     }
 }

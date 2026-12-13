@@ -9,13 +9,25 @@
 //!   fetch. A manifest naming another assignment stops the held one at once: what core built
 //!   since may take access away, so the edge refuses until the new one is in. A manifest with
 //!   none, or a config without a site, drops it.
-//! - **Use:** only while the clock is synchronised and before the lease's `expires_at`. A restart
-//!   never renews a lease: the stored one keeps its end. `unifi_assignment` says why integrated
-//!   access is refused: `missing`, `expired` or `unverifiable`.
+//! - **Use:** only for the site of the active config, while the clock is synchronised, no
+//!   earlier than the read the lease rests on ([`MAX_SKEW_S`] aside) and before the lease's
+//!   `expires_at`. Time only moves forward for a lease: the latest synchronised time it was
+//!   judged at is kept ([`Assignments::usable`]) and stored in `state.json` when the lease ends
+//!   and every [`FLOOR_EVERY`], so a clock set back, here or across a restart, never revives a
+//!   lease that ended. A restart never renews a lease: the stored one keeps its end, and a
+//!   manifest's older lease for the same assignment doesn't replace a newer one.
+//!   `unifi_assignment` says why integrated access is refused: `missing`, `expired` or
+//!   `unverifiable`.
+//! - **Applied:** `have.assignment` names the assignment only while it grants under the active
+//!   config and that config serves every profile it names: one that waits for its config, a
+//!   held config or a failed download is never reported as applied.
+//! - **Allows:** temporary allows are checked again whenever the assignment in use changes or
+//!   stops granting (its lease ends, the clock can't be trusted).
 //!
 //! Profile selection from the assignment is the DNS path's ([`Assignments::usable`]).
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicI64, Ordering::Relaxed};
 use std::time::Duration;
 
 use anyhow::{Result, anyhow};
@@ -36,6 +48,12 @@ use crate::state::State;
 pub const MAX_ASSIGNMENT: u64 = 16 << 20;
 /// How often the lease is checked against the clock.
 pub const CHECK_EVERY: Duration = Duration::from_secs(15);
+/// How far a synchronised clock may be behind the read a lease rests on (the read's time is the
+/// reading edge's): further, and the lease is refused as unverifiable.
+pub const MAX_SKEW_S: i64 = 60;
+/// How often, at most, the time a lease was last judged at is stored while it grants: a restart
+/// with a clock set back extends a lease by no more than this.
+pub const FLOOR_EVERY: i64 = 15 * 60;
 
 /// Why integrated access is refused (`unifi_assignment`'s key).
 pub mod refusal {
@@ -57,12 +75,16 @@ pub struct Assignments {
     held: ArcSwapOption<Held>,
     /// Wakes the lease check.
     pub changed: Notify,
+    /// The latest synchronised time (Unix seconds) a lease was judged at, here or by an earlier
+    /// run: a lease ends by it, whatever the clock says later.
+    floor: AtomicI64,
 }
 
 impl Assignments {
     /// From what the last run stored (verified), or none.
     pub fn load(layout: &DataLayout, state: &State) -> Arc<Self> {
         let s = Arc::new(Self::default());
+        s.floor.store(state.unifi_clock_floor.unwrap_or(0), Relaxed);
         if let Some(lease) = state.unifi_assignment.as_ref().filter(|l| lease_ok(l))
             && let Some(bytes) = load_file(layout, &lease.id)
         {
@@ -84,17 +106,39 @@ impl Assignments {
         self.held.load_full()
     }
 
-    /// The assignment if it may grant access now: the clock synchronised (`synced`) and `now`
-    /// (Unix seconds) before its lease ends. Otherwise why not ([`refusal`]).
-    pub fn usable(&self, synced: bool, now: i64) -> Result<Arc<Held>, &'static str> {
+    /// The assignment if it may grant access now: one for `site` (the active config's), the
+    /// clock synchronised (`synced`), `now` (Unix seconds) not before its read and, by the
+    /// latest synchronised time seen, before its lease ends. Otherwise why not ([`refusal`]).
+    /// On the query path: nothing allocated, no lock.
+    pub fn usable(&self, site: Option<&str>, synced: bool, now: i64) -> Result<Arc<Held>, &'static str> {
         let h = self.held().ok_or(refusal::MISSING)?;
-        if !synced {
+        if site != Some(h.assignment.site.as_str()) {
+            return Err(refusal::MISSING);
+        }
+        if !synced || now.saturating_add(MAX_SKEW_S) < h.lease.observed_at {
             return Err(refusal::UNVERIFIABLE);
         }
-        if now >= h.lease.expires_at {
+        if self.observe(now) >= h.lease.expires_at {
             return Err(refusal::EXPIRED);
         }
         Ok(h)
+    }
+
+    /// Notes synchronised time `now`: the latest one seen, never less than what was stored.
+    fn observe(&self, now: i64) -> i64 {
+        let f = self.floor.load(Relaxed);
+        if now > f {
+            // Once a second or so: a store, not a write per query.
+            self.floor.fetch_max(now, Relaxed);
+            now
+        } else {
+            f
+        }
+    }
+
+    /// The latest synchronised time a lease was judged at.
+    pub fn floor(&self) -> i64 {
+        self.floor.load(Relaxed)
     }
 
     fn store(&self, h: Option<Held>) {
@@ -193,10 +237,19 @@ pub async fn converge(
         && h.lease.id == lease.id
         && h.assignment.site == site
     {
+        // A lease older than the one held (a manifest replayed, or core's clock set back) never
+        // replaces it: the held one keeps its end.
+        if lease.observed_at < h.lease.observed_at {
+            return Err(anyhow!("the manifest's lease is older than the one held"));
+        }
         if h.lease != *lease {
             let l = lease.clone();
+            let floor = edge.assignment.floor();
             edge.state
-                .update_async(move |s| s.unifi_assignment = Some(l))
+                .update_async(move |s| {
+                    s.unifi_assignment = Some(l);
+                    s.unifi_clock_floor = Some(floor);
+                })
                 .await?;
             edge.assignment.store(Some(Held {
                 lease: lease.clone(),
@@ -229,8 +282,12 @@ pub async fn converge(
     })
     .await??;
     let l = lease.clone();
+    let floor = edge.assignment.floor();
     edge.state
-        .update_async(move |s| s.unifi_assignment = Some(l))
+        .update_async(move |s| {
+            s.unifi_assignment = Some(l);
+            s.unifi_clock_floor = Some(floor);
+        })
         .await?;
     let layout = edge.layout.clone();
     let keep = lease.id.clone();
@@ -239,24 +296,53 @@ pub async fn converge(
         lease: lease.clone(),
         assignment: Arc::new(a),
     }));
-    // Another assignment may take a profile away from a device: its temporary allows are
-    // checked again under it.
-    edge.bypass.recheck_all(edge).await;
     Ok(())
+}
+
+/// [`converge`], then the temporary allows again when the assignment in use changed: another
+/// one may take a profile away from a device, and none takes them all.
+pub async fn converge_and_recheck(
+    edge: &Edge,
+    client: &CoreClient,
+    lease: Option<&AssignmentLease>,
+    site: Option<&str>,
+) -> Result<()> {
+    let before = in_use(edge);
+    let r = converge(edge, client, lease, site).await;
+    if in_use(edge) != before {
+        edge.bypass.recheck_all(edge).await;
+    }
+    r
+}
+
+/// The assignment granting now (its id), as [`have`] without the profile check.
+fn in_use(edge: &Edge) -> Option<String> {
+    edge.assignment
+        .usable(active_site(edge).as_deref(), edge.clock.synced(), now())
+        .ok()
+        .map(|h| h.lease.id.clone())
+}
+
+/// The active config's UniFi site: the edge is integrated when it names one.
+pub fn active_site(edge: &Edge) -> Option<String> {
+    edge.active()
+        .config
+        .as_ref()
+        .and_then(|c| c.policy.unifi.site.clone())
 }
 
 /// Whether the active config makes this edge integrated (names its site).
 pub fn integrated(edge: &Edge) -> bool {
-    edge.active()
-        .config
-        .as_ref()
-        .is_some_and(|c| c.policy.unifi.site.is_some())
+    active_site(edge).is_some()
 }
 
-/// Holds or clears `unifi_assignment` for the state now.
-pub fn check(edge: &Edge) {
+/// Holds or clears `unifi_assignment` for the state now; true while the assignment grants.
+pub fn check(edge: &Edge) -> bool {
     let keys = [refusal::MISSING, refusal::EXPIRED, refusal::UNVERIFIABLE];
-    let state = integrated(edge).then(|| edge.assignment.usable(edge.clock.synced(), now()));
+    let site = active_site(edge);
+    let state = site
+        .as_deref()
+        .map(|s| edge.assignment.usable(Some(s), edge.clock.synced(), now()));
     let why = state.as_ref().and_then(|r| r.as_ref().err().copied());
     // Conflicts the assignment in use no longer has (or all, with none in use) clear.
     crate::dns::assigned::sweep_conflicts(
@@ -282,29 +368,77 @@ pub fn check(edge: &Edge) {
             })),
         );
     }
+    matches!(state, Some(Ok(_)))
 }
 
-/// `have.assignment`: the assignment the edge applies now.
+/// `have.assignment`: the assignment the edge applies now. Only one that grants under the
+/// active config, and only once that config serves every profile it names: an assignment that
+/// waits for its config isn't applied yet.
 pub fn have(edge: &Edge) -> Option<String> {
-    edge.assignment
-        .usable(edge.clock.synced(), now())
-        .ok()
-        .map(|h| h.lease.id.clone())
+    let active = edge.active();
+    let site = active.config.as_ref()?.policy.unifi.site.as_deref()?;
+    let rt = active.dns.as_ref()?;
+    let h = edge
+        .assignment
+        .usable(Some(site), edge.clock.synced(), now())
+        .ok()?;
+    let a = &h.assignment;
+    let served = a
+        .networks
+        .iter()
+        .flat_map(|n| n.profile.iter().chain(&n.additional))
+        .chain(a.clients.iter().flat_map(|c| &c.profiles))
+        .chain(a.devices.iter().flat_map(|d| &d.profiles))
+        .all(|p| rt.profile(p).is_some());
+    served.then(|| h.lease.id.clone())
 }
 
 fn now() -> i64 {
     jiff::Timestamp::now().as_second()
 }
 
-/// Keeps `unifi_assignment` current: on every change, clock change and every [`CHECK_EVERY`].
+/// Keeps `unifi_assignment` current: on every change, clock change, when the lease ends and
+/// every [`CHECK_EVERY`]. An assignment that stops granting while held (its lease ended, the
+/// clock can't be trusted, its site is no longer the active one) has its temporary allows
+/// checked again; a change of the assignment itself is [`converge_and_recheck`]'s. The time it
+/// was judged at is stored when the lease ends and every [`FLOOR_EVERY`].
 pub async fn run(edge: Arc<Edge>) -> Result<()> {
     let mut clock = edge.clock.subscribe();
+    let mut seen: Option<(String, bool)> = None;
+    let mut stored = edge.state.get().unifi_clock_floor.unwrap_or(0);
     loop {
-        check(&edge);
+        let grants = check(&edge);
+        let held = edge.assignment.held();
+        let now_seen = held.as_ref().map(|h| (h.lease.id.clone(), grants));
+        if let (Some((was, true)), Some((id, false))) = (&seen, &now_seen)
+            && was == id
+        {
+            edge.bypass.recheck_all(&edge).await;
+        }
+        seen = now_seen;
+        let floor = edge.assignment.floor();
+        let ended = held.as_ref().is_some_and(|h| floor >= h.lease.expires_at);
+        if held.is_some() && floor > stored && (ended || floor - stored >= FLOOR_EVERY) {
+            match edge
+                .state
+                .update_async(move |s| {
+                    s.unifi_clock_floor = Some(floor.max(s.unifi_clock_floor.unwrap_or(0)))
+                })
+                .await
+            {
+                Ok(()) => stored = floor,
+                Err(e) => tracing::warn!("writing state.json: {}", crate::diag::cap_chain(&e)),
+            }
+        }
+        // Wake when the lease ends, not up to a check later.
+        let wait = held
+            .filter(|_| grants)
+            .and_then(|h| u64::try_from(h.lease.expires_at.saturating_sub(now())).ok())
+            .map_or(CHECK_EVERY, |s| CHECK_EVERY.min(Duration::from_secs(s)));
         tokio::select! {
             () = edge.assignment.changed.notified() => {}
             r = clock.changed() => { if r.is_err() { tokio::time::sleep(CHECK_EVERY).await; } }
-            () = tokio::time::sleep(CHECK_EVERY) => {}
+            () = tokio::time::sleep(wait) => {}
         }
     }
 }
@@ -321,17 +455,73 @@ mod tests {
         }
     }
 
+    fn held(id: &str, site: &str, observed_at: i64, expires_at: i64) -> Option<Held> {
+        Some(Held {
+            lease: AssignmentLease {
+                id: id.into(),
+                observed_at,
+                expires_at,
+            },
+            assignment: Arc::new(Assignment {
+                site: site.into(),
+                ..Default::default()
+            }),
+        })
+    }
+
     #[test]
     fn an_assignment_grants_only_while_its_lease_holds_on_a_synced_clock() {
         let a = Assignments::default();
-        assert_eq!(a.usable(true, 100).unwrap_err(), refusal::MISSING);
-        a.store(Some(Held {
-            lease: lease(&"a".repeat(64), 1000),
-            assignment: Arc::default(),
-        }));
-        assert!(a.usable(true, 999).is_ok());
-        assert_eq!(a.usable(true, 1000).unwrap_err(), refusal::EXPIRED);
-        assert_eq!(a.usable(false, 999).unwrap_err(), refusal::UNVERIFIABLE);
+        let s1 = Some("s1");
+        assert_eq!(a.usable(s1, true, 100).unwrap_err(), refusal::MISSING);
+        a.store(held(&"a".repeat(64), "s1", 0, 1000));
+        assert!(a.usable(s1, true, 999).is_ok());
+        assert_eq!(a.usable(s1, false, 999).unwrap_err(), refusal::UNVERIFIABLE);
+        // Only for the active config's site.
+        assert_eq!(a.usable(Some("s2"), true, 999).unwrap_err(), refusal::MISSING);
+        assert_eq!(a.usable(None, true, 999).unwrap_err(), refusal::MISSING);
+        assert_eq!(a.usable(s1, true, 1000).unwrap_err(), refusal::EXPIRED);
+    }
+
+    /// A lease ends by the latest synchronised time seen: a clock set back, before or after a
+    /// restart, doesn't revive it, and a clock behind the read the lease rests on can't grant.
+    #[test]
+    fn time_only_moves_forward_for_a_lease() {
+        let a = Assignments::default();
+        let s1 = Some("s1");
+        a.store(held(&"a".repeat(64), "s1", 500, 1000));
+        assert!(a.usable(s1, true, 900).is_ok());
+        assert_eq!(a.usable(s1, true, 1000).unwrap_err(), refusal::EXPIRED);
+        assert_eq!(
+            a.usable(s1, true, 900).unwrap_err(),
+            refusal::EXPIRED,
+            "a clock set back doesn't revive it"
+        );
+        assert_eq!(a.floor(), 1000);
+        // Before its read (past the skew allowed): unverifiable.
+        let b = Assignments::default();
+        b.store(held(&"a".repeat(64), "s1", 500, 1000));
+        assert!(b.usable(s1, true, 500 - MAX_SKEW_S).is_ok());
+        assert_eq!(
+            b.usable(s1, true, 499 - MAX_SKEW_S).unwrap_err(),
+            refusal::UNVERIFIABLE
+        );
+        // An unsynchronised clock moves nothing.
+        assert_eq!(b.usable(s1, false, 5000).unwrap_err(), refusal::UNVERIFIABLE);
+        assert!(b.usable(s1, true, 600).is_ok());
+        // After a restart, from what was stored.
+        let tmp = tempfile::tempdir().unwrap();
+        let layout = DataLayout::new(tmp.path());
+        let state = State {
+            unifi_clock_floor: Some(1000),
+            ..Default::default()
+        };
+        let c = Assignments::load(&layout, &state);
+        c.store(held(&"a".repeat(64), "s1", 500, 1000));
+        assert_eq!(c.usable(s1, true, 900).unwrap_err(), refusal::EXPIRED);
+        // A later lease from a later read grants again.
+        c.store(held(&"a".repeat(64), "s1", 990, 2000));
+        assert!(c.usable(s1, true, 1001).is_ok());
     }
 
     #[test]

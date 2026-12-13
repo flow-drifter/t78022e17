@@ -306,6 +306,14 @@ fn least<P, R>(mut prep: impl FnMut() -> P, mut f: impl FnMut(P) -> R) -> usize 
 
 /// Starts an edge in process (no core) with its files under `dir`.
 async fn start_edge(dir: &std::path::Path) -> picket_edge::service::Running {
+    start_edge_with(dir, None).await
+}
+
+/// [`start_edge`] with the test's neighbour table (none: the kernel's).
+async fn start_edge_with(
+    dir: &std::path::Path,
+    neighbours: Option<Arc<picket_edge::neighbours::Neighbours>>,
+) -> picket_edge::service::Running {
     std::fs::create_dir_all(dir.join("dev")).unwrap();
     std::fs::write(dir.join("dev/edge.json"), br#"{"updates_enabled": false}"#).unwrap();
     picket_edge::service::start(
@@ -319,6 +327,7 @@ async fn start_edge(dir: &std::path::Path) -> picket_edge::service::Running {
             clock: Some(picket_edge::clock::Clock::fixed(true)),
             service: Some(false),
             firmware_file: dir.join("none"),
+            neighbours,
             ..Default::default()
         },
         |_| {},
@@ -594,5 +603,146 @@ fn waterfall_capture_cost() {
                 running.shutdown().await;
             }
         }
+    });
+}
+
+/// An integrated edge's profile choice (#729) adds nothing to the serving budget: identity on
+/// the ingress link (a datagram's) or the route back (a stream's), the network, the assignment's
+/// matrix, `$client` and `$ctag`, on a block reply and a cache hit with `query_log: none`. The
+/// assignment is the one the last run stored, as a start without core applies it.
+#[test]
+fn integrated_choice_allocates_nothing_after_decoding() {
+    use picket_api::unifi::{Assignment, ClientAssignment, NetworkAssignment};
+    const LAN: u32 = 10;
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("dev/edge");
+    let a = Assignment {
+        site: "s1".into(),
+        adoption_known: true,
+        networks: vec![NetworkAssignment {
+            id: "lan".into(),
+            subnets: vec!["192.168.1.1/24".into()],
+            profile: Some("home".into()),
+            ..Default::default()
+        }],
+        clients: vec![ClientAssignment {
+            mac: "02:00:00:00:00:01".into(),
+            profiles: vec!["kids".into()],
+            ctags: vec!["kid".into(), "school".into()],
+        }],
+        devices: vec![],
+    };
+    let bytes = serde_json::to_vec(&a).unwrap();
+    let id = picket_api::ids::object_id(&bytes);
+    std::fs::create_dir_all(data.join("assignments")).unwrap();
+    std::fs::write(data.join(format!("assignments/{id}.json")), &bytes).unwrap();
+    let now = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    std::fs::write(
+        data.join("state.json"),
+        serde_json::to_vec(&serde_json::json!({"unifi_assignment":
+            {"id": id, "observed_at": now - 10, "expires_at": now + 3600}}))
+        .unwrap(),
+    )
+    .unwrap();
+    rt.block_on(async {
+        let nb = picket_edge::neighbours::Neighbours::new();
+        let running = start_edge_with(dir.path(), Some(Arc::clone(&nb))).await;
+        let edge = Arc::clone(&running.edge);
+        let profile =
+            |block: &[&str]| serde_json::json!({"upstream_group": "g", "block": block, "query_log": "none"});
+        let cfg: picket_api::edge_config::EdgeConfig = serde_json::from_value(serde_json::json!({
+            "default_profile": "home",
+            "profiles": {"home": profile(&[]), "kids": profile(&["block-common"])},
+            "upstreams": {"up1": {"protocol": "udp", "ip": "127.0.0.1", "port": 9}},
+            "upstream_groups": {"g": {"upstreams": ["up1"]}},
+            "unifi": {"site": "s1"},
+        }))
+        .unwrap();
+        let oid = format!("{:064x}", 77);
+        let t = ActivationTarget {
+            object_id: oid.clone(),
+            config_version: oid.clone(),
+            config_hash: oid,
+            config: Arc::new(picket_edge::desired::Desired::from_policy(cfg)),
+            config_changed: true,
+            from_disk: false,
+            attempt_id: None,
+            cautious: false,
+        };
+        assert_eq!(
+            picket_edge::dns::activation::DnsActivator
+                .activate(&edge, &t)
+                .await,
+            Activation::Active
+        );
+        dnsh::set_bundles(
+            &edge,
+            vec![(
+                "block-common",
+                dnsh::bundle("block-common", BundlePurpose::Block, &["||ads.example.com^"]),
+            )],
+        );
+        warm_cache(&edge);
+        let client: SocketAddr = SocketAddr::from(([192, 168, 1, 140], 53000));
+        nb.apply_on(&[(
+            picket_edge::neighbours::Change::Upsert {
+                ip: client.ip(),
+                mac: [2, 0, 0, 0, 0, 1],
+            },
+            LAN,
+        )]);
+        let table = || {
+            let gw: ipnet::IpNet = "192.168.1.1/24".parse().unwrap();
+            picket_edge::dns::interfaces::Table {
+                names: std::collections::HashMap::from([(LAN, "br0".into())]),
+                addrs: std::collections::HashMap::from([(gw.addr(), LAN)]),
+                nets: vec![(gw, LAN)],
+                ..Default::default()
+            }
+        };
+        let block_msg = dnsh::Q::new("x.ads.example.com", 1).bytes();
+        let hit_msg = dnsh::Q::new("www.example.com", 1).bytes();
+        let lend = || Vec::with_capacity(4096);
+        for ingress in [Some(LAN), None] {
+            let ask = |msg: &[u8], b| {
+                let mut inb = inbound_from(msg, client);
+                inb.ingress = ingress;
+                serve_inbound(&edge, inb, b)
+            };
+            edge.dns.interfaces.set(table());
+            // Warm-up, and the choice is the group's (kids blocks, so the block reply is NOERROR).
+            for _ in 0..3 {
+                assert_eq!(ask(&block_msg, lend()).0, 0, "kids blocks: null_ip NOERROR");
+                assert_eq!(ask(&hit_msg, lend()).0, 0);
+            }
+            edge.dns.interfaces.set(table());
+            let decode_block = least(|| (), |_| picket_wire::check_query(&block_msg).unwrap());
+            let decode_hit = least(|| (), |_| picket_wire::check_query(&hit_msg).unwrap());
+            let block = least(lend, |b| ask(&block_msg, b));
+            let hit = least(lend, |b| ask(&hit_msg, b));
+            eprintln!("integrated, ingress {ingress:?}: block reply {block}, cache hit {hit}");
+            assert_eq!(
+                block, decode_block,
+                "{ingress:?}: a block reply after decoding allocates nothing"
+            );
+            assert_eq!(
+                hit, decode_hit,
+                "{ingress:?}: a hit after decoding allocates nothing"
+            );
+        }
+        assert_eq!(
+            picket_edge::assignment::have(&edge).as_deref(),
+            Some(id.as_str()),
+            "the stored assignment is the one in use"
+        );
+        drop(edge);
+        running.shutdown().await;
     });
 }

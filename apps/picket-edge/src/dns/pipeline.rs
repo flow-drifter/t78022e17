@@ -64,7 +64,9 @@ pub struct Inbound<'a> {
     pub msg: &'a [u8],
     pub client: SocketAddr,
     /// The interface (index) the query arrived on, where the transport says (UDP's
-    /// `IP_PKTINFO`): an integrated edge resolves the source's network and MAC on that link.
+    /// `IP_PKTINFO`, a link-local IPv6 stream peer's scope): an integrated edge resolves the
+    /// source's network and MAC on that link. `None` for any other stream, whose link is its
+    /// route back's ([`super::assigned`]).
     pub ingress: Option<u32>,
     pub listener: &'a str,
     pub udp_payload: u16,
@@ -105,7 +107,7 @@ pub fn admit_early(
     };
     let src = client.ip().to_canonical();
     let key = if super::assigned::integrated(rt) {
-        super::assigned::identity(edge, src, None).2
+        super::assigned::identity(edge, src, super::assigned::peer_ingress(&client)).2
     } else {
         rt.clients.key(&rt.device(src, edge.neighbours.mac_of(&src)))
     };
