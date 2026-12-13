@@ -9,7 +9,8 @@
 //!   already, nothing is made: core binds an existing object only on an operator's word.
 //! - After the controller accepts a write, the list it changed is read again: `verified` when the
 //!   read shows it, else `accepted` with `mismatch`. Later complete reads can still verify it
-//!   ([`confirms`]).
+//!   ([`confirms`]). A creation is verified only by the id the controller's reply gave: never by
+//!   finding an object of its name, which could be another's.
 
 use http::Method;
 use serde_json::{Value, json};
@@ -62,6 +63,23 @@ pub fn check(w: &ControllerWrite) -> Result<(), ControllerError> {
         }
     }
     Ok(())
+}
+
+/// Whether a controller with `caps` has what `op` changes.
+pub fn supported(op: &WriteOp, caps: &picket_api::unifi::Capabilities) -> bool {
+    match op {
+        WriteOp::RenameClient { .. } => true,
+        WriteOp::SetClientGroups { .. }
+        | WriteOp::CreateGroup {
+            kind: GroupKind::ClientGroup,
+            ..
+        } => caps.groups,
+        WriteOp::SetDeviceTags { .. }
+        | WriteOp::CreateGroup {
+            kind: GroupKind::DeviceTag,
+            ..
+        } => caps.tags,
+    }
 }
 
 /// Whether the site as read shows the write done. `created`: the id a creation returned.
@@ -135,11 +153,7 @@ async fn send(
     let v: Value = decode(path, &r)?;
     if let Some(meta) = v.get("meta") {
         let meta: Meta = serde_json::from_value(meta.clone()).unwrap_or_default();
-        Legacy::<Value> {
-            meta,
-            data: Vec::new(),
-        }
-        .ok(path)?;
+        meta.check(path)?;
     }
     Ok(v)
 }
@@ -353,8 +367,7 @@ async fn create(
                 .filter(|i| is_object_id(i))
                 .map(str::to_owned);
             let after = named(&raw_groups(client, site).await?);
-            // The id the reply gave, or the one object of that name the read-back shows.
-            let created = created.or_else(|| (after.len() == 1).then(|| after[0].clone()));
+            // Only the id the reply gave: an object of that name could be another's.
             let verified = created.as_ref().is_some_and(|c| after.contains(c));
             Ok(Done { created, verified })
         }
@@ -381,7 +394,6 @@ async fn create(
                 .filter(|i| is_object_id(i))
                 .map(str::to_owned);
             let after = named(&raw_tags(client, site).await?);
-            let created = created.or_else(|| (after.len() == 1).then(|| after[0].clone()));
             let verified = created.as_ref().is_some_and(|c| after.contains(c));
             Ok(Done { created, verified })
         }
@@ -395,6 +407,7 @@ mod tests {
     fn w(op: WriteOp) -> ControllerWrite {
         ControllerWrite {
             id: "w1".into(),
+            generation: "g1".into(),
             site: "s1".into(),
             op,
         }

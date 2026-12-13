@@ -14,14 +14,19 @@
 //! | client groups | `v2/api/site/<site>/network-members-groups` | `groups: false` |
 //! | device tags | `api/s/<site>/rest/tag` | `tags: false` |
 //!
-//! Group membership is read from both sides (a group's `members`, a client's
-//! `network_members_group_ids`) and joined, so each agrees with the other. A list over its bound
-//! is `truncated` and the read incomplete: a partial list is never sent as complete. Port
-//! history and NAT rules aren't read by this release (`port_history`, `nat`: false).
+//! Group membership is a group's `members`. A client record that lists its groups
+//! (`network_members_group_ids`) must agree with them: a disagreement (one side read before a
+//! change, the other after) makes the read `inconsistent`, so a stale side never grants a
+//! membership the other removed. A list over its bound, or a legacy reply whose `meta.count`
+//! differs from its `data`, is `truncated`, and the read incomplete: a partial list is never sent
+//! as complete. Port history and NAT rules aren't read by this release (`port_history`, `nat`:
+//! false).
 //!
-//! Text is cut to [`MAX_TEXT`] bytes and control characters dropped; MACs are lowercased; an
-//! object id the API couldn't have issued, or a subnet that doesn't parse, makes the read
-//! `incompatible`.
+//! Text is cut to [`MAX_TEXT`] bytes and control characters dropped; MACs are lowercased. A
+//! reply without its `data`, an object id the API couldn't have issued, a MAC that isn't one, an
+//! object listed twice or a subnet that doesn't parse makes the read `incompatible`: nothing is
+//! skipped, so a device is never mistaken for a client by leaving it out. A read that fails
+//! [`Inventory::check`] goes as incomplete, without its sites.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;
@@ -69,8 +74,8 @@ pub fn group_path(site: &str, id: Option<&str>) -> String {
 pub struct Legacy<T> {
     #[serde(default)]
     pub meta: Meta,
-    #[serde(default = "Vec::new")]
-    pub data: Vec<T>,
+    /// Absent is not empty: a reply without it is `incompatible`.
+    pub data: Option<Vec<T>>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -78,15 +83,47 @@ pub struct Legacy<T> {
 pub struct Meta {
     pub rc: String,
     pub msg: Option<String>,
+    /// The number of entries, when the controller says (a paged or cut list has fewer in
+    /// `data`).
+    pub count: Option<serde_json::Value>,
 }
 
 impl<T> Legacy<T> {
-    /// The data, when `rc` is `ok`.
+    /// The data, when `rc` is `ok`, `data` is there and holds every entry `meta.count` says.
     pub fn ok(self, path: &str) -> Result<Vec<T>, ControllerError> {
-        if self.meta.rc == "ok" {
-            return Ok(self.data);
+        self.meta.check(path)?;
+        let data = self.data.ok_or_else(|| {
+            ControllerError::new(
+                code::INCOMPATIBLE,
+                format!("{}: the reply has no data", super::client::endpoint(path)),
+            )
+        })?;
+        if let Some(count) = &self.meta.count {
+            let n = count
+                .as_u64()
+                .or_else(|| count.as_str().and_then(|s| s.trim().parse().ok()));
+            if n != u64::try_from(data.len()).ok() {
+                return Err(ControllerError::new(
+                    code::TRUNCATED,
+                    format!(
+                        "{}: the reply holds {} of {count} entries",
+                        super::client::endpoint(path),
+                        data.len()
+                    ),
+                ));
+            }
         }
-        let msg = clean(self.meta.msg.as_deref().unwrap_or(""));
+        Ok(data)
+    }
+}
+
+impl Meta {
+    /// `Ok` when `rc` is `ok`; else the error it names.
+    pub fn check(&self, path: &str) -> Result<(), ControllerError> {
+        if self.rc == "ok" {
+            return Ok(());
+        }
+        let msg = clean(self.msg.as_deref().unwrap_or(""));
         let code = match msg.as_str() {
             "api.err.LoginRequired" | "api.err.Invalid" => code::UNAUTHORIZED,
             "api.err.NoPermission" => code::FORBIDDEN,
@@ -153,7 +190,8 @@ pub struct WClient {
     pub ap_mac: Option<String>,
     pub essid: Option<String>,
     pub oui: Option<String>,
-    pub network_members_group_ids: Vec<String>,
+    /// The client groups the record says it is in, when it says.
+    pub network_members_group_ids: Option<Vec<String>>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -236,6 +274,20 @@ fn clean_opt(s: Option<&str>) -> Option<String> {
 pub fn mac(s: &str) -> Option<String> {
     let m = s.trim().to_ascii_lowercase();
     is_mac(&m).then_some(m)
+}
+
+/// A MAC the read needs: one that isn't fails it (`incompatible`).
+fn need_mac(what: &str, s: &str) -> Result<String, ControllerError> {
+    mac(s).ok_or_else(|| {
+        ControllerError::new(
+            code::INCOMPATIBLE,
+            format!("{what}: a MAC this release can't read"),
+        )
+    })
+}
+
+fn twice(what: &str) -> ControllerError {
+    ControllerError::new(code::INCOMPATIBLE, format!("{what}: an entry listed twice"))
 }
 
 fn object_id(what: &str, s: &str) -> Result<String, ControllerError> {
@@ -321,7 +373,11 @@ pub fn assemble(l: SiteLists) -> Result<(SiteInventory, bool), ControllerError> 
     bound("tags", l.tags.as_ref().map_or(0, Vec::len), MAX_SITE_GROUPS)?;
 
     let mut networks = Vec::with_capacity(l.networks.len());
+    let mut network_ids = BTreeSet::new();
     for n in &l.networks {
+        if !network_ids.insert(n.id.as_str()) {
+            return Err(twice("networks"));
+        }
         let mut subnets = Vec::new();
         for s in n.ip_subnet.iter().chain(
             n.ipv6_subnet
@@ -344,11 +400,20 @@ pub fn assemble(l: SiteLists) -> Result<(SiteInventory, bool), ControllerError> 
     }
     networks.sort_by(|a, b| a.id.cmp(&b.id));
 
-    // Groups and tags: only client groups (`CLIENTS`); members by MAC, joined below.
+    // Groups and tags: only client groups (`CLIENTS`); members by MAC.
     let mut groups: BTreeMap<String, Group> = BTreeMap::new();
     for g in l.groups.iter().flatten().filter(|g| g.kind == CLIENTS) {
         let id = object_id("group", &g.id)?;
-        let members = g.members.iter().filter_map(|m| mac(m)).collect::<BTreeSet<_>>();
+        bound("group members", g.members.len(), MAX_GROUP_MEMBERS)?;
+        let mut members = BTreeSet::new();
+        for m in &g.members {
+            if !members.insert(need_mac("group member", m)?) {
+                return Err(twice("group members"));
+            }
+        }
+        if groups.contains_key(&id) {
+            return Err(twice("groups"));
+        }
         groups.insert(
             id.clone(),
             Group {
@@ -359,78 +424,89 @@ pub fn assemble(l: SiteLists) -> Result<(SiteInventory, bool), ControllerError> 
         );
     }
     let mut tags = Vec::new();
+    let mut tag_ids = BTreeSet::new();
     for t in l.tags.iter().flatten() {
-        let members = t
-            .member_table
-            .iter()
-            .filter_map(|m| mac(m))
-            .collect::<BTreeSet<_>>();
-        bound("tag members", members.len(), MAX_GROUP_MEMBERS)?;
+        bound("tag members", t.member_table.len(), MAX_GROUP_MEMBERS)?;
+        let mut members = BTreeSet::new();
+        for m in &t.member_table {
+            if !members.insert(need_mac("tag member", m)?) {
+                return Err(twice("tag members"));
+            }
+        }
+        let id = object_id("tag", &t.id)?;
+        if !tag_ids.insert(id.clone()) {
+            return Err(twice("tags"));
+        }
         tags.push(Group {
-            id: object_id("tag", &t.id)?,
+            id,
             name: clean(&t.name),
             members: members.into_iter().collect(),
         });
     }
     tags.sort_by(|a, b| a.id.cmp(&b.id));
 
-    // Clients: known ones, then the active list over them (it has the live location).
-    let mut clients: BTreeMap<String, ClientInfo> = BTreeMap::new();
+    // Membership as the groups list it.
     let mut memberships: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-    for (c, active) in l
-        .known
-        .iter()
-        .map(|c| (c, false))
-        .chain(l.active.iter().map(|c| (c, true)))
-    {
-        let Some(m) = mac(&c.mac) else { continue };
-        let e = clients.entry(m.clone()).or_insert_with(|| ClientInfo {
-            mac: m.clone(),
-            ..Default::default()
-        });
-        merge_client(e, c, active)?;
-        memberships.entry(m).or_default().extend(
-            c.network_members_group_ids
-                .iter()
-                .filter(|g| groups.contains_key(*g))
-                .cloned(),
-        );
-        bound("clients", clients.len(), MAX_SITE_CLIENTS)?;
-    }
     for g in groups.values() {
         for m in &g.members {
             memberships.entry(m.clone()).or_default().insert(g.id.clone());
         }
     }
-    for (m, gs) in &memberships {
-        for g in gs {
-            if let Some(group) = groups.get_mut(g)
-                && let Err(i) = group.members.binary_search(m)
-            {
-                group.members.insert(i, m.clone());
+
+    // Clients: known ones, then the active list over them (it has the live location). A record
+    // that lists its groups must list the ones that list it.
+    let mut clients: BTreeMap<String, ClientInfo> = BTreeMap::new();
+    for (list, active) in [(&l.known, false), (&l.active, true)] {
+        let mut seen = BTreeSet::new();
+        for c in list {
+            let m = need_mac("client", &c.mac)?;
+            if !seen.insert(m.clone()) {
+                return Err(twice("clients"));
             }
-        }
-        // A member listed only by its group (no client record) is still a member.
-        if !gs.is_empty() {
+            if l.groups.is_some()
+                && let Some(ids) = &c.network_members_group_ids
+            {
+                let said: BTreeSet<&str> = ids
+                    .iter()
+                    .map(String::as_str)
+                    .filter(|g| groups.contains_key(*g))
+                    .collect();
+                let listed: BTreeSet<&str> = memberships
+                    .get(&m)
+                    .map(|s| s.iter().map(String::as_str).collect())
+                    .unwrap_or_default();
+                if said != listed {
+                    return Err(ControllerError::new(
+                        code::INCONSISTENT,
+                        "a client's groups and the groups' members disagree (changed during the read)",
+                    ));
+                }
+            }
             let e = clients.entry(m.clone()).or_insert_with(|| ClientInfo {
-                mac: m.clone(),
+                mac: m,
                 ..Default::default()
             });
-            e.groups = gs.iter().cloned().collect();
+            merge_client(e, c, active)?;
+            bound("clients", clients.len(), MAX_SITE_CLIENTS)?;
         }
     }
-    bound("clients", clients.len(), MAX_SITE_CLIENTS)?;
-    for g in groups.values() {
-        bound("group members", g.members.len(), MAX_GROUP_MEMBERS)?;
+    for (m, gs) in &memberships {
+        // A member listed only by its group (no client record) is still a member.
+        let e = clients.entry(m.clone()).or_insert_with(|| ClientInfo {
+            mac: m.clone(),
+            ..Default::default()
+        });
+        e.groups = gs.iter().cloned().collect();
     }
+    bound("clients", clients.len(), MAX_SITE_CLIENTS)?;
 
     let mut devices = Vec::with_capacity(l.devices.len());
     let mut adoption_reported = !l.devices.is_empty();
     let mut seen = BTreeSet::new();
     for d in &l.devices {
-        let Some(m) = mac(&d.mac) else { continue };
+        let m = need_mac("device", &d.mac)?;
         if !seen.insert(m.clone()) {
-            continue;
+            return Err(twice("devices"));
         }
         adoption_reported &= d.adopted.is_some();
         devices.push(DeviceInfo {
@@ -530,6 +606,7 @@ pub async fn read(client: &ControllerClient, cfg: &ControllerConfig, read_id: St
     let started_at = Timestamp::now();
     let mut inv = Inventory {
         read_id,
+        generation: cfg.generation.clone(),
         started_at,
         observed_at: started_at,
         ..Default::default()
@@ -545,6 +622,20 @@ pub async fn read(client: &ControllerClient, cfg: &ControllerConfig, read_id: St
         }
     }
     inv.observed_at = Timestamp::now().max(inv.started_at);
+    checked(inv)
+}
+
+/// `inv`, or, when it fails core's check, incomplete without its sites (core would refuse it
+/// whole, status and all).
+pub fn checked(mut inv: Inventory) -> Inventory {
+    if let Err(e) = inv.check() {
+        inv.sites.clear();
+        inv.complete = false;
+        inv.error = Some(ControllerError::new(
+            code::INCOMPATIBLE,
+            crate::diag::truncate(&e, 1024),
+        ));
+    }
     inv
 }
 
@@ -556,6 +647,10 @@ async fn read_sites(
     bound("configured sites", cfg.sites.len(), MAX_SITES)?;
     let path = sites_path();
     let listed: Vec<WSite> = legacy_list(client, &path, MAX_META_BYTES).await?;
+    let mut ids = BTreeSet::new();
+    if listed.iter().any(|s| !ids.insert(s.id.as_str())) {
+        return Err(twice("sites"));
+    }
     let mut roles = Vec::new();
     let mut groups_cap = true;
     let mut tags_cap = true;
@@ -630,14 +725,14 @@ mod tests {
     fn client(mac: &str, groups: &[&str]) -> WClient {
         WClient {
             mac: mac.into(),
-            network_members_group_ids: groups.iter().map(|g| (*g).to_owned()).collect(),
+            network_members_group_ids: Some(groups.iter().map(|g| (*g).to_owned()).collect()),
             ..Default::default()
         }
     }
 
     #[test]
-    fn membership_is_joined_from_both_sides() {
-        let lists = SiteLists {
+    fn membership_is_the_groups_and_both_sides_must_agree() {
+        let lists = || SiteLists {
             site: WSite {
                 id: "s1".into(),
                 name: "default".into(),
@@ -645,7 +740,7 @@ mod tests {
             },
             known: vec![
                 client("AA:BB:CC:DD:EE:01", &["g1", "gone"]),
-                client("aa:bb:cc:dd:ee:02", &[]),
+                client("aa:bb:cc:dd:ee:02", &["g1"]),
             ],
             active: vec![WClient {
                 mac: "aa:bb:cc:dd:ee:02".into(),
@@ -659,7 +754,11 @@ mod tests {
                     id: "g1".into(),
                     name: "Picket:Profile:kids".into(),
                     kind: CLIENTS.into(),
-                    members: vec!["aa:bb:cc:dd:ee:02".into(), "aa:bb:cc:dd:ee:03".into()],
+                    members: vec![
+                        "aa:bb:cc:dd:ee:01".into(),
+                        "aa:bb:cc:dd:ee:02".into(),
+                        "aa:bb:cc:dd:ee:03".into(),
+                    ],
                 },
                 WGroup {
                     id: "g2".into(),
@@ -670,7 +769,7 @@ mod tests {
             ]),
             ..Default::default()
         };
-        let (s, _) = assemble(lists).unwrap();
+        let (s, _) = assemble(lists()).unwrap();
         assert_eq!(s.groups.len(), 1, "only client groups");
         assert_eq!(
             s.groups[0].members,
@@ -694,6 +793,26 @@ mod tests {
             ["g1"],
             "a member only its group lists"
         );
+        // A record still naming a group that no longer lists it (or the reverse) is a change
+        // caught between two lists: the read is refused, never the union of the two.
+        let mut stale = lists();
+        stale.known[1].network_members_group_ids = Some(vec![]);
+        assert_eq!(assemble(stale).unwrap_err().code, code::INCONSISTENT);
+        let mut stale = lists();
+        stale.groups.as_mut().unwrap()[0]
+            .members
+            .retain(|m| m != "aa:bb:cc:dd:ee:01");
+        assert_eq!(assemble(stale).unwrap_err().code, code::INCONSISTENT);
+        // A device or client whose MAC isn't one, or listed twice, is refused, never skipped.
+        let mut bad = lists();
+        bad.devices.push(WDevice {
+            mac: "nope".into(),
+            ..Default::default()
+        });
+        assert_eq!(assemble(bad).unwrap_err().code, code::INCOMPATIBLE);
+        let mut twice = lists();
+        twice.known.push(client("aa:bb:cc:dd:ee:02", &["g1"]));
+        assert_eq!(assemble(twice).unwrap_err().code, code::INCOMPATIBLE);
     }
 
     #[test]

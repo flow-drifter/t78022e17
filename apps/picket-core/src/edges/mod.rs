@@ -871,6 +871,7 @@ fn load_requests(c: &rusqlite::Connection, edge: &str, clock: &Clock) -> CoreRes
     }
     out.granted_allows = grants::listed(c, edge, &clock.now_ts())?;
     out.controller_writes = crate::unifi::listed_writes(c, edge, clock.now())?;
+    out.controller_refresh = crate::unifi::store::refresh_request(c, edge, clock.now())?;
     Ok(out)
 }
 

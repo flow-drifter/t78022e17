@@ -79,6 +79,9 @@ pub struct ControllerView {
     pub api_key_secret: String,
     /// The secret has a value.
     pub api_key_set: bool,
+    /// Changes with the console, key, trust or designated edge: bindings made under another
+    /// generation don't apply until confirmed again. Opaque.
+    pub generation: String,
     pub trust_store: Option<String>,
     pub pin_sha256: Option<String>,
     pub writes: bool,
@@ -95,6 +98,7 @@ fn controller_view(c: &Controller, model: &Model) -> ControllerView {
         url: c.url.clone(),
         api_key_secret: c.api_key_secret.clone(),
         api_key_set: model.secrets.get(&c.api_key_secret).is_some_and(|s| s.has_value),
+        generation: c.generation.clone(),
         trust_store: c.trust_store.clone(),
         pin_sha256: c.pin_sha256.clone(),
         writes: c.writes,
@@ -134,6 +138,11 @@ pub fn check_controller(b: &ControllerBody, model: &Model, now: &str) -> CoreRes
             b.api_key_secret
         ));
     }
+    if b.pin_sha256.is_some() && b.trust_store.is_some() {
+        // The designated edge trusts a pinned certificate alone: with a store too, it couldn't
+        // connect at all.
+        return bad("pin_sha256: either a pin or a trust store, not both".into());
+    }
     if let Some(t) = &b.trust_store
         && !model.trust_stores.contains_key(t)
     {
@@ -157,6 +166,7 @@ pub fn check_controller(b: &ControllerBody, model: &Model, now: &str) -> CoreRes
         ));
     }
     Ok(Controller {
+        generation: String::new(),
         edge: b.edge.clone(),
         url: b.url.trim_end_matches('/').to_owned(),
         api_key_secret: b.api_key_secret.clone(),
@@ -184,9 +194,7 @@ async fn put_controller(
 ) -> ApiResult<Json<ControllerView>> {
     let model = s.config.model().await?;
     let c = check_controller(&body, &model, &s.clock.now_ts())?;
-    let stored = c.clone();
-    s.db.write(move |db| store::put_controller(db, &stored).map_err(CoreError::from))
-        .await?;
+    let c = s.db.write(move |db| store::put_controller(db, &c)).await?;
     s.edges.publisher.trigger(None);
     Ok(Json(controller_view(&c, &model)))
 }
@@ -337,13 +345,15 @@ async fn status(State(s): State<SharedState>) -> ApiResult<Json<StatusView>> {
         .map(|id| {
             let snap = inputs.snapshots.get(&id);
             let age_s = snap.map(|x| u64::try_from((now - x.observed_at).as_secs()).unwrap_or(0));
-            let freshness = match (age_s, c) {
-                (None, _) => Freshness::Missing,
-                (Some(a), Some(c)) if a >= c.max_age_s => Freshness::Expired,
-                (Some(a), Some(c)) if a >= u64::from(c.refresh_s) * super::STALE_REFRESHES => {
+            let freshness = match (snap, age_s, c) {
+                (None, _, _) => Freshness::Missing,
+                (Some(x), _, Some(c)) if x.ahead_of(now) || x.expires_at(c) <= now.as_second() => {
+                    Freshness::Expired
+                }
+                (Some(_), Some(a), Some(c)) if a >= u64::from(c.refresh_s) * super::STALE_REFRESHES => {
                     Freshness::Stale
                 }
-                (Some(_), None) => Freshness::Expired,
+                (Some(_), _, None) => Freshness::Expired,
                 _ => Freshness::Fresh,
             };
             SiteStatus {
@@ -352,13 +362,7 @@ async fn status(State(s): State<SharedState>) -> ApiResult<Json<StatusView>> {
                 read_id: snap.map(|x| x.read_id.clone()),
                 observed_at: snap.map(|x| crate::util::ts(&x.observed_at)),
                 age_s,
-                expires_at: snap.zip(c).map(|(x, c)| {
-                    ts_of(
-                        x.observed_at
-                            .as_second()
-                            .saturating_add(crate::util::sat_i64(c.max_age_s)),
-                    )
-                }),
+                expires_at: snap.zip(c).map(|(x, c)| ts_of(x.expires_at(c))),
                 freshness,
                 edges: model
                     .edges
@@ -460,7 +464,14 @@ fn binding_view(b: &Binding, model: &Model, inputs: &Inputs, all: &[Binding]) ->
         name_at_bind: b.name_at_bind.clone(),
         renamed: name.is_some_and(|n| n != b.name_at_bind),
         misleading_name: name.is_some_and(|n| super::misleading_name(n, &b.profile)),
-        state: super::binding_state(b, site, snap, model, all),
+        state: super::binding_state(
+            b,
+            site,
+            snap,
+            model,
+            all,
+            inputs.controller.as_ref().map(|c| c.generation.as_str()),
+        ),
         created_at: b.created_at.clone(),
         updated_at: b.updated_at.clone(),
     }
@@ -534,6 +545,12 @@ pub fn check_binding(
             format!("edge {:?} has no UniFi site (unifi.site)", b.edge),
         ));
     };
+    let Some(generation) = inputs.controller.as_ref().map(|c| c.generation.clone()) else {
+        return Err(CoreError::ConflictCode(
+            "no_controller",
+            "no UniFi controller is set".into(),
+        ));
+    };
     let Some(snap) = inputs.snapshots.get(site) else {
         return Err(CoreError::ConflictCode(
             "no_snapshot",
@@ -550,6 +567,15 @@ pub fn check_binding(
             ),
         ));
     };
+    if b.kind == BindingKind::Network && !super::network_usable(&snap.inventory, &b.object) {
+        return Err(CoreError::ConflictCode(
+            "network_disabled",
+            format!(
+                "network {:?} is disabled or a WAN: it serves no clients",
+                b.object
+            ),
+        ));
+    }
     let same = |x: &&Binding| x.edge == b.edge && x.kind == b.kind && x.object == b.object;
     if all
         .iter()
@@ -561,7 +587,12 @@ pub fn check_binding(
             "the object already maps to this profile, or already has its profile on this edge".into(),
         ));
     }
-    if b.additional && !all.iter().filter(same).any(|x| !x.additional) {
+    if b.additional
+        && !all
+            .iter()
+            .filter(same)
+            .any(|x| !x.additional && x.generation == generation && x.site == site)
+    {
         return Err(CoreError::ConflictCode(
             "needs_network_profile",
             "an additional profile needs the network's own profile first".into(),
@@ -575,6 +606,7 @@ pub fn check_binding(
     }
     Ok(Binding {
         id,
+        generation,
         edge: b.edge.clone(),
         site: site.to_owned(),
         kind: b.kind,
@@ -586,6 +618,76 @@ pub fn check_binding(
         created_at: now.to_owned(),
         updated_at: now.to_owned(),
     })
+}
+
+/// The read `site`'s snapshot is, as a check saw it.
+fn snapshot_read(inputs: &Inputs, site: &str) -> String {
+    inputs
+        .snapshots
+        .get(site)
+        .map(|x| x.read_id.clone())
+        .unwrap_or_default()
+}
+
+/// Checks `b` again in the transaction that stores it, against what that transaction sees: the
+/// controller generation, the snapshot it was checked against (`read_id`), its profile, and the
+/// other bindings of its object (without `replacing`). A change in between is refused, never
+/// stored half-checked.
+fn recheck(
+    tx: &rusqlite::Transaction<'_>,
+    b: &Binding,
+    read_id: &str,
+    replacing: Option<&str>,
+) -> CoreResult<()> {
+    if store::generation(tx)?.as_deref() != Some(b.generation.as_str()) {
+        return Err(CoreError::ConflictCode(
+            "controller_changed",
+            "the UniFi controller changed meanwhile: check the binding again".into(),
+        ));
+    }
+    let current: Option<String> = rusqlite::OptionalExtension::optional(tx.query_row(
+        "SELECT read_id FROM unifi_sites WHERE site_id = ?1",
+        [&b.site],
+        |r| r.get(0),
+    ))?;
+    if current.as_deref() != Some(read_id) {
+        return Err(CoreError::ConflictCode(
+            "snapshot_changed",
+            "a newer controller read arrived meanwhile: check the binding again".into(),
+        ));
+    }
+    let profile: bool = tx.query_row(
+        "SELECT EXISTS (SELECT 1 FROM profiles WHERE id = ?1)",
+        [&b.profile],
+        |r| r.get(0),
+    )?;
+    if !profile {
+        return Err(CoreError::Invalid(format!("profile: no profile {:?}", b.profile)));
+    }
+    let others: Vec<Binding> = store::bindings(tx, Some(&b.edge))?
+        .into_iter()
+        .filter(|x| x.kind == b.kind && x.object == b.object && Some(x.id.as_str()) != replacing)
+        .collect();
+    if others
+        .iter()
+        .any(|x| x.profile == b.profile || (!x.additional && !b.additional))
+    {
+        return Err(CoreError::ConflictCode(
+            "binding_exists",
+            "the object already has this binding".into(),
+        ));
+    }
+    if b.additional
+        && !others
+            .iter()
+            .any(|x| !x.additional && x.generation == b.generation && x.site == b.site)
+    {
+        return Err(CoreError::ConflictCode(
+            "needs_network_profile",
+            "an additional profile needs the network's own profile first".into(),
+        ));
+    }
+    Ok(())
 }
 
 fn new_binding_id() -> String {
@@ -625,22 +727,11 @@ async fn create_binding(
     let inputs = super::inputs(&s).await?;
     let now = s.clock.now_ts();
     let b = check_binding(&body, new_binding_id(), &model, &inputs, &inputs.bindings, &now)?;
+    let read_id = snapshot_read(&inputs, &b.site);
     let stored = b.clone();
     s.db.write(move |c| {
         let tx = c.transaction()?;
-        // Checked against what the write sees: a binding made meanwhile is refused alike.
-        let all = store::bindings(&tx, Some(&stored.edge))?;
-        let same = |x: &&Binding| x.kind == stored.kind && x.object == stored.object;
-        if all
-            .iter()
-            .filter(same)
-            .any(|x| x.profile == stored.profile || (!x.additional && !stored.additional))
-        {
-            return Err(CoreError::ConflictCode(
-                "binding_exists",
-                "the object already has this binding".into(),
-            ));
-        }
+        recheck(&tx, &stored, &read_id, None)?;
         store::insert_binding(&tx, &stored)?;
         tx.commit()?;
         Ok::<_, CoreError>(())
@@ -665,12 +756,6 @@ async fn update_binding(
         .find(|b| b.id == id)
         .cloned()
         .ok_or_else(|| ApiError::not_found("no such binding"))?;
-    if !model.profiles.contains_key(&body.profile) {
-        return Err(ApiError::unprocessable(format!(
-            "profile: no profile {:?}",
-            body.profile
-        )));
-    }
     match &body.ctag {
         Some(_) if old.kind == BindingKind::Network => {
             return Err(ApiError::unprocessable("ctag: groups and tags only"));
@@ -678,34 +763,61 @@ async fn update_binding(
         Some(t) if !is_ctag(t) => return Err(ApiError::unprocessable("ctag: 1 to 64 of a-z, 0-9, _ and -")),
         _ => {}
     }
-    if inputs.bindings.iter().any(|x| {
-        x.id != old.id
-            && x.edge == old.edge
-            && x.kind == old.kind
-            && x.object == old.object
-            && x.profile == body.profile
-    }) {
+    // Checked as a new binding of the same object: saving it confirms it under the controller in
+    // force, so the object must be in that controller's snapshot of the edge's site now.
+    let others: Vec<Binding> = inputs
+        .bindings
+        .iter()
+        .filter(|x| x.id != old.id)
+        .cloned()
+        .collect();
+    let checked = check_binding(
+        &BindingBody {
+            id: None,
+            edge: old.edge.clone(),
+            kind: old.kind,
+            object: old.object.clone(),
+            profile: body.profile,
+            additional: old.additional,
+            ctag: body.ctag,
+        },
+        old.id.clone(),
+        &model,
+        &inputs,
+        &others,
+        &s.clock.now_ts(),
+    )?;
+    if checked.site != old.site {
         return Err(CoreError::ConflictCode(
-            "binding_exists",
-            "the object already maps to this profile".into(),
+            "site_changed",
+            format!(
+                "the edge serves site {:?} now: bind the object there anew",
+                checked.site
+            ),
         )
         .into());
     }
     let b = Binding {
-        profile: body.profile,
-        ctag: body.ctag,
-        updated_at: s.clock.now_ts(),
-        ..old
+        created_at: old.created_at,
+        name_at_bind: old.name_at_bind,
+        ..checked
     };
+    let read_id = snapshot_read(&inputs, &b.site);
     let stored = b.clone();
-    s.db.write(move |c| store::update_binding(c, &stored).map_err(CoreError::from))
-        .await?;
+    s.db.write(move |c| {
+        let tx = c.transaction()?;
+        if store::binding(&tx, &stored.id)?.is_none() {
+            return Err(CoreError::NotFound("no such binding".into()));
+        }
+        recheck(&tx, &stored, &read_id, Some(&stored.id))?;
+        store::update_binding(&tx, &stored)?;
+        tx.commit()?;
+        Ok::<_, CoreError>(())
+    })
+    .await?;
     s.edges.publisher.trigger(Some(&b.edge));
-    let all: Vec<Binding> = inputs
-        .bindings
-        .iter()
-        .map(|x| if x.id == b.id { b.clone() } else { x.clone() })
-        .collect();
+    let mut all = others;
+    all.push(b.clone());
     Ok(Json(binding_view(&b, &model, &inputs, &all)))
 }
 
@@ -1151,7 +1263,7 @@ pub fn preview(body: &PreviewBody, model: &Model, inputs: &Inputs, now: &str) ->
             let subjects = inv
                 .networks
                 .iter()
-                .filter(|n| n.purpose != "wan")
+                .filter(|n| n.purpose != "wan" && n.enabled)
                 .map(|n| {
                     (
                         "network",
@@ -1302,7 +1414,9 @@ pub enum WriteViewState {
     Expired,
 }
 
-/// Whether an edge of the write's site applies an assignment from a read that shows it.
+/// Whether an edge of the write's site applies the change: the write is verified, and the edge
+/// applies the assignment issued now, whose lease holds and whose read is no older than the one
+/// that verified the write and still shows it.
 #[derive(Clone, Debug, Serialize, JsonSchema)]
 pub struct WriteActivation {
     pub edge: String,
@@ -1347,9 +1461,10 @@ pub struct WriteFilter {
 fn write_view(
     w: store::WriteRow,
     model: &Model,
+    inputs: &Inputs,
     states: &BTreeMap<String, store::EdgeStateRow>,
-    now: jiff::Timestamp,
 ) -> WriteView {
+    let now = inputs.now;
     let expired = w.state == "requested"
         && crate::util::parse_ts(&w.requested_at).is_none_or(|t| (now - t).as_secs() >= super::WRITE_TTL_S);
     let state = match w.state.as_str() {
@@ -1359,19 +1474,36 @@ fn write_view(
         "failed" => WriteViewState::Failed,
         _ => WriteViewState::Requested,
     };
+    // The evidence that verified it, as a time: compared as one, never as text.
+    let verified_at = w
+        .verified_observed_at
+        .as_deref()
+        .and_then(crate::util::parse_ts)
+        .filter(|_| w.verified_read.is_some());
+    let current = inputs
+        .controller
+        .as_ref()
+        .is_some_and(|c| c.generation == w.generation);
     let activation = model
         .edges
         .values()
         .filter(|e| super::edge_site(e) == Some(w.site.as_str()))
         .map(|e| WriteActivation {
             edge: e.id.clone(),
-            active: w.verified_observed_at.as_ref().is_some_and(|v| {
-                states
-                    .get(&e.id)
-                    .is_some_and(|(issued, _, observed, applied, _)| {
-                        issued.is_some() && issued == applied && observed.as_ref().is_some_and(|o| o >= v)
+            active: current
+                && verified_at.is_some_and(|v| {
+                    let snap = inputs.snapshots.get(&w.site);
+                    let applied = states.get(&e.id).and_then(|st| st.3.as_deref());
+                    super::issue(inputs, model, e).is_some_and(|i| {
+                        i.lease.expires_at > now.as_second()
+                            && applied == Some(i.lease.id.as_str())
+                            && i.observed_at >= v
+                            && snap.is_some_and(|x| {
+                                x.read_id == i.read_id
+                                    && store::shows(&x.inventory, &w.op, w.created.as_deref())
+                            })
                     })
-            }),
+                }),
         })
         .collect();
     WriteView {
@@ -1390,33 +1522,64 @@ fn write_view(
     }
 }
 
-/// Checks a write against the snapshot of its site and the model.
-pub fn check_write(b: &WriteBody, model: &Model, snap: &Snapshot) -> CoreResult<()> {
+/// Checks a write against the snapshot of its site, the read's capabilities, the bindings of the
+/// controller in force and the model. A membership write names an existing client or device and
+/// only groups or tags bound to a profile on the site: Picket edits the memberships it maps, and
+/// leaves others to UniFi.
+pub fn check_write(
+    b: &WriteBody,
+    model: &Model,
+    snap: &Snapshot,
+    caps: &Capabilities,
+    inputs: &Inputs,
+) -> CoreResult<()> {
     let bad = |m: String| Err(CoreError::Invalid(m));
     let inv = &snap.inventory;
     let text_ok = |s: &str| s.len() <= wire::MAX_TEXT && !s.chars().any(char::is_control);
-    let membership =
-        |add: &[String], remove: &[String], list: &[wire::Group], what: &str| -> CoreResult<()> {
-            if add.is_empty() && remove.is_empty() {
-                return Err(CoreError::Invalid(format!("{what}: add or remove at least one")));
+    let unsupported = |what: &str| {
+        Err(CoreError::ConflictCode(
+            "unsupported",
+            format!("the last complete read found no {what} on this controller"),
+        ))
+    };
+    let generation = inputs.controller.as_ref().map(|c| c.generation.as_str());
+    let mapped = |kind: BindingKind, id: &str| {
+        inputs.bindings.iter().any(|x| {
+            x.site == b.site && x.kind == kind && x.object == id && Some(x.generation.as_str()) == generation
+        })
+    };
+    let membership = |add: &[String],
+                      remove: &[String],
+                      list: &[wire::Group],
+                      kind: BindingKind,
+                      what: &str|
+     -> CoreResult<()> {
+        if add.is_empty() && remove.is_empty() {
+            return Err(CoreError::Invalid(format!("{what}: add or remove at least one")));
+        }
+        if add.len() + remove.len() > MAX_WRITE_GROUPS {
+            return Err(CoreError::Invalid(format!(
+                "{what}: at most {MAX_WRITE_GROUPS} at once"
+            )));
+        }
+        for g in add.iter().chain(remove) {
+            if !list.iter().any(|x| &x.id == g) {
+                return Err(CoreError::Invalid(format!("{what}: site has no {g:?}")));
             }
-            if add.len() + remove.len() > MAX_WRITE_GROUPS {
-                return Err(CoreError::Invalid(format!(
-                    "{what}: at most {MAX_WRITE_GROUPS} at once"
-                )));
+            if !mapped(kind, g) {
+                return Err(CoreError::ConflictCode(
+                    "not_mapped",
+                    format!("{g:?} is bound to no profile: Picket edits only the memberships it maps"),
+                ));
             }
-            for g in add.iter().chain(remove) {
-                if !list.iter().any(|x| &x.id == g) {
-                    return Err(CoreError::Invalid(format!("{what}: site has no {g:?}")));
-                }
-            }
-            if add.iter().any(|g| remove.contains(g)) {
-                return Err(CoreError::Invalid(format!(
-                    "{what}: one id both added and removed"
-                )));
-            }
-            Ok(())
-        };
+        }
+        if add.iter().any(|g| remove.contains(g)) {
+            return Err(CoreError::Invalid(format!(
+                "{what}: one id both added and removed"
+            )));
+        }
+        Ok(())
+    };
     match &b.op {
         WriteOp::RenameClient { mac, name } => {
             if !inv.clients.iter().any(|c| &c.mac == mac) {
@@ -1430,16 +1593,22 @@ pub fn check_write(b: &WriteBody, model: &Model, snap: &Snapshot) -> CoreResult<
             }
         }
         WriteOp::SetClientGroups { mac, add, remove } => {
-            if !wire::is_mac(mac) {
-                return bad("op.mac: a lowercase MAC".into());
+            if !caps.groups {
+                return unsupported("client groups");
             }
-            membership(add, remove, &inv.groups, "op")?;
+            if !inv.clients.iter().any(|c| &c.mac == mac) {
+                return bad(format!("op.mac: site has no client {mac:?}"));
+            }
+            membership(add, remove, &inv.groups, BindingKind::ClientGroup, "op")?;
         }
         WriteOp::SetDeviceTags { mac, add, remove } => {
+            if !caps.tags {
+                return unsupported("device tags");
+            }
             if !inv.devices.iter().any(|d| &d.mac == mac) {
                 return bad(format!("op.mac: site has no device {mac:?}"));
             }
-            membership(add, remove, &inv.tags, "op")?;
+            membership(add, remove, &inv.tags, BindingKind::DeviceTag, "op")?;
         }
         WriteOp::CreateGroup { kind, name } => {
             let Some(p) = name.strip_prefix(wire::PROFILE_OBJECT_PREFIX) else {
@@ -1448,10 +1617,16 @@ pub fn check_write(b: &WriteBody, model: &Model, snap: &Snapshot) -> CoreResult<
             if !model.profiles.contains_key(p) {
                 return bad(format!("op.name: no profile {p:?}"));
             }
-            let list = match kind {
-                GroupKind::ClientGroup => &inv.groups,
-                GroupKind::DeviceTag => &inv.tags,
+            let (list, can) = match kind {
+                GroupKind::ClientGroup => (&inv.groups, caps.groups),
+                GroupKind::DeviceTag => (&inv.tags, caps.tags),
             };
+            if !can {
+                return unsupported(match kind {
+                    GroupKind::ClientGroup => "client groups",
+                    GroupKind::DeviceTag => "device tags",
+                });
+            }
             if list.iter().any(|g| &g.name == name) {
                 return Err(CoreError::ConflictCode(
                     "exists",
@@ -1468,6 +1643,7 @@ async fn list_writes(
     ApiQuery(q): ApiQuery<WriteFilter>,
 ) -> ApiResult<Json<Vec<WriteView>>> {
     let model = s.config.model().await?;
+    let inputs = super::inputs(&s).await?;
     let (rows, states) =
         s.db.read(move |c| {
             Ok::<_, CoreError>((
@@ -1476,10 +1652,9 @@ async fn list_writes(
             ))
         })
         .await?;
-    let now = s.clock.now();
     Ok(Json(
         rows.into_iter()
-            .map(|w| write_view(w, &model, &states, now))
+            .map(|w| write_view(w, &model, &inputs, &states))
             .collect(),
     ))
 }
@@ -1498,10 +1673,28 @@ async fn create_write(
     let (_, complete) =
         s.db.read(|c| store::last_reads(c).map_err(CoreError::from))
             .await?;
-    if !complete.is_some_and(|r| r.capabilities.writes) {
+    // The role as a recent complete read of this controller found it: one from before a
+    // reconciliation stopped, or from another controller (its reads are gone), says nothing.
+    let now = inputs.now;
+    let fresh = |r: &store::ReadRow| {
+        crate::util::parse_ts(&r.received_at).is_some_and(|t| {
+            let age = (now - t).as_secs();
+            (0..crate::util::sat_i64(u64::from(c.refresh_s) * super::STALE_REFRESHES)).contains(&age)
+        })
+    };
+    let Some(complete) =
+        complete.filter(|r| r.capabilities.writes && r.capabilities.role == wire::Role::Admin)
+    else {
         return Err(CoreError::ConflictCode(
             "read_only",
             "the last complete read didn't find a key whose role permits writes".into(),
+        )
+        .into());
+    };
+    if !fresh(&complete) {
+        return Err(CoreError::ConflictCode(
+            "stale_read",
+            "no recent complete read confirms the key's role: wait for the next read".into(),
         )
         .into());
     }
@@ -1511,20 +1704,36 @@ async fn create_write(
             body.site
         )));
     }
-    let Some(snap) = inputs.snapshots.get(&body.site) else {
-        return Err(CoreError::ConflictCode("no_snapshot", "no complete read of the site yet".into()).into());
+    let Some(snap) = inputs
+        .snapshots
+        .get(&body.site)
+        .filter(|x| !x.ahead_of(now) && x.expires_at(&c) > now.as_second())
+    else {
+        return Err(CoreError::ConflictCode(
+            "no_snapshot",
+            "no complete read of the site within its maximum age".into(),
+        )
+        .into());
     };
-    check_write(&body, &model, snap)?;
+    check_write(&body, &model, snap, &complete.capabilities, &inputs)?;
     let w = ControllerWrite {
         id: format!("w-{:012x}", rand::random::<u64>() & 0xffff_ffff_ffff),
+        generation: c.generation.clone(),
         site: body.site,
         op: body.op,
     };
-    let now = s.clock.now();
     let (edge, w2, now_s) = (c.edge.clone(), w.clone(), crate::util::ts(&now));
     let (row, states) =
         s.db.write(move |db| {
             let tx = db.transaction()?;
+            // The controller as this transaction sees it: one replaced since the checks never
+            // gets the write. (The designated edge checks the key's role again before writing.)
+            if store::generation(&tx)?.as_deref() != Some(w2.generation.as_str()) {
+                return Err(CoreError::ConflictCode(
+                    "changed",
+                    "the controller changed meanwhile: try again".into(),
+                ));
+            }
             if store::waiting_writes(&tx, &edge, now)? >= wire::MAX_CONTROLLER_WRITES {
                 return Err(CoreError::ConflictCode(
                     "too_many_writes",
@@ -1545,7 +1754,10 @@ async fn create_write(
         })
         .await?;
     s.edges.publisher.trigger(Some(&c.edge));
-    Ok((StatusCode::ACCEPTED, Json(write_view(row, &model, &states, now))))
+    Ok((
+        StatusCode::ACCEPTED,
+        Json(write_view(row, &model, &inputs, &states)),
+    ))
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1563,19 +1775,19 @@ pub fn routes() -> Routes {
             Op::put(
                 "/unifi/controller",
                 "putUnifiController",
-                "Set the UniFi controller: the designated edge, the console URL, the secret holding the API key, how its certificate is trusted, writes, the refresh period and the assignments' maximum age",
+                "Set the UniFi controller: the designated edge, the console URL, the secret holding the API key, how its certificate is trusted, writes, the refresh period and the assignments' maximum age. Another edge, URL, key secret, trust store or pin starts a new generation: the old one's snapshots and reads go, and bindings and writes made under it don't apply until confirmed again",
                 T,
             )
             .body::<ControllerBody>()
             .ok::<ControllerView>()
-            .err("422", "`invalid`: an unknown edge, secret or trust store, a URL that isn't https://<host>[:port], or a period out of range. Nothing changed."),
+            .err("422", "`invalid`: an unknown edge, secret or trust store, both a pin and a trust store, a URL that isn't https://<host>[:port], or a period out of range. Nothing changed."),
             put_controller,
         )
         .route(
             Op::delete(
                 "/unifi/controller",
                 "deleteUnifiController",
-                "Remove the controller: no reads, and integrated edges get no assignment (they refuse integrated access)",
+                "Remove the controller and its snapshots and reads: integrated edges get no assignment (they refuse integrated access); bindings stay, applying again only once confirmed under a controller",
                 T,
             )
             .no_content(),
@@ -1631,15 +1843,20 @@ pub fn routes() -> Routes {
             .body::<BindingBody>()
             .ok::<BindingView>()
             .status("201")
-            .err("409", "`not_integrated` (the edge has no unifi.site), `no_snapshot`, `object_missing`, `binding_exists`, `needs_network_profile` (an additional profile before the network's own), `too_many_bindings`. Nothing changed.")
+            .err("409", "`not_integrated` (the edge has no unifi.site), `no_controller`, `no_snapshot`, `object_missing`, `network_disabled` (a disabled or WAN network), `binding_exists`, `needs_network_profile` (an additional profile before the network's own), `too_many_bindings`, `controller_changed` or `snapshot_changed` (the controller or its snapshot changed meanwhile: check again). Nothing changed.")
             .err("422", "`invalid`: an unknown edge or profile, `additional` on a group or tag, a `ctag` on a network or out of format. Nothing changed."),
             create_binding,
         )
         .route(
-            Op::put("/unifi/bindings/{id}", "updateUnifiBinding", "Change a binding's profile or ctag", T)
+            Op::put(
+                "/unifi/bindings/{id}",
+                "updateUnifiBinding",
+                "Change a binding's profile or ctag, and confirm it under the controller in force (a binding made under another generation applies only once confirmed)",
+                T,
+            )
                 .body::<BindingUpdate>()
                 .ok::<BindingView>()
-                .err("409", "`binding_exists`: the object already maps to that profile.")
+                .err("409", "`binding_exists`, `site_changed` (the edge serves another site now), and as `POST unifi/bindings` for the object in the current snapshot.")
                 .err("422", "`invalid`: an unknown profile or a ctag out of format."),
             update_binding,
         )
@@ -1683,13 +1900,13 @@ pub fn routes() -> Routes {
             Op::post(
                 "/unifi/writes",
                 "createUnifiWrite",
-                "Ask the designated edge to write to the controller: rename a client, change a client's groups or a device's tags (other memberships stay), or create a Picket:Profile:<profile> group or tag. Answered once queued (202); follow it in GET unifi/writes",
+                "Ask the designated edge to write to the controller: rename a client, change an existing client's groups or device's tags among those bound to a profile (other memberships stay), or create a Picket:Profile:<profile> group or tag. Needs a recent complete read whose key may write. Answered once queued (202); follow it in GET unifi/writes",
                 T,
             )
             .body::<WriteBody>()
             .ok::<WriteView>()
             .status("202")
-            .err("409", "`writes_disabled`, `read_only` (no complete read found a key that may write), `no_snapshot`, `exists` (a group or tag of that name: bind it explicitly), `too_many_writes`. Nothing changed.")
+            .err("409", "`writes_disabled`, `read_only` (no complete read found a key that may write), `stale_read` (no recent complete read), `no_snapshot` (none within its maximum age), `unsupported` (the controller lacks client groups or device tags), `not_mapped` (a group or tag bound to no profile), `exists` (a group or tag of that name: bind it explicitly), `too_many_writes`, `changed` (the controller changed meanwhile). Nothing changed.")
             .err("422", "`invalid`: an unknown site, client, device, group, tag or profile, or a malformed op. Nothing changed."),
             create_write,
         )

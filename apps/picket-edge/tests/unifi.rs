@@ -32,6 +32,28 @@ const KEY: &str = "fixture-api-key";
 // ---------------------------------------------------------------------------------------------
 // The controller fixture
 
+impl Site {
+    /// Each client record's `network_members_group_ids` as the groups list it, as the controller
+    /// keeps them after a membership change.
+    fn sync_memberships(&mut self) {
+        let groups = self.groups.clone();
+        for c in self.users.iter_mut().chain(self.sta.iter_mut()) {
+            let mac = c["mac"].as_str().unwrap_or("").to_ascii_lowercase();
+            let ids: Vec<Value> = groups
+                .iter()
+                .filter(|g| {
+                    g["members"].as_array().is_some_and(|m| {
+                        m.iter()
+                            .any(|x| x.as_str().is_some_and(|x| x.eq_ignore_ascii_case(&mac)))
+                    })
+                })
+                .map(|g| g["id"].clone())
+                .collect();
+            c["network_members_group_ids"] = Value::Array(ids);
+        }
+    }
+}
+
 /// A site's lists, as the controller holds them.
 #[derive(Clone, Default)]
 struct Site {
@@ -57,6 +79,8 @@ struct State {
     /// Requests without the right API key.
     unauthorised: usize,
     next_id: u32,
+    /// Creations answer without the new object's id.
+    anonymous_creates: bool,
 }
 
 struct Fixture {
@@ -175,6 +199,7 @@ impl Fixture {
 
     fn config(&self, sites: &[&str], writes: bool) -> ControllerConfig {
         ControllerConfig {
+            generation: "gen1".into(),
             url: self.url(),
             api_key: "${secret:unifi_key}".into(),
             pin_sha256: Some(self.leaf_sha256.clone()),
@@ -306,6 +331,9 @@ async fn handle(req: Request<Incoming>, st: &Mutex<State>) -> Response<Full<Byte
             let mut o = body.clone();
             o["id"] = next_id.into();
             site.groups.push(o.clone());
+            if s.anonymous_creates {
+                return reply(200, &json!({}));
+            }
             reply(200, &o)
         }
         (Method::PUT, true, r) if r.starts_with("network-members-group/") => {
@@ -313,6 +341,7 @@ async fn handle(req: Request<Incoming>, st: &Mutex<State>) -> Response<Full<Byte
             match site.groups.iter_mut().find(|g| g["id"] == id) {
                 Some(g) => {
                     *g = body.clone();
+                    site.sync_memberships();
                     reply(200, &body)
                 }
                 None => reply(404, &json!({})),
@@ -483,6 +512,7 @@ async fn controller_tls_is_verified_before_the_key_is_sent() {
 fn w(id: &str, op: WriteOp) -> ControllerWrite {
     ControllerWrite {
         id: id.into(),
+        generation: "gen1".into(),
         site: "s1".into(),
         op,
     }
@@ -600,6 +630,93 @@ async fn writes_change_only_what_they_name_and_are_read_back() {
         &inv.sites[0],
         done.created.as_deref()
     ));
+
+    // A creation the controller answers without the new id is accepted, never verified by
+    // finding an object of its name: that could be another's.
+    f.with(|s| s.anonymous_creates = true);
+    let anonymous = w(
+        "w6",
+        WriteOp::CreateGroup {
+            kind: GroupKind::ClientGroup,
+            name: "Picket:Profile:visitors".into(),
+        },
+    );
+    let done = write::apply(&c, "default", &anonymous).await.unwrap();
+    assert_eq!(
+        done,
+        write::Done {
+            created: None,
+            verified: false
+        }
+    );
+    let inv = read::read(&c, &cfg, "r2".into()).await;
+    assert!(
+        inv.sites[0]
+            .groups
+            .iter()
+            .any(|g| g.name == "Picket:Profile:visitors")
+    );
+    assert!(!write::confirms(&anonymous.op, &inv.sites[0], None));
+}
+
+/// What a read can't trust makes it incomplete, never a complete read with less in it: two
+/// sides of a membership that disagree, a legacy reply without its data or with fewer entries
+/// than it counts, a device whose MAC isn't one, an object listed twice.
+#[tokio::test]
+async fn untrustworthy_lists_leave_the_read_incomplete() {
+    let f = Fixture::start(vec![site("s1", "default", "admin")], Duration::ZERO).await;
+    let cfg = f.config(&["s1"], false);
+    let c = client(&cfg);
+    let base = f.with(|s| s.sites[0].clone());
+    type Change = fn(&mut Site);
+    let cases: [(&str, &str, Change); 5] = [
+        // The laptop was taken out of g1, but its record still says g1 (read before the change).
+        ("stale membership", code::INCONSISTENT, |s| {
+            s.groups[0]["members"] = json!(["aa:bb:cc:00:00:01"]);
+        }),
+        (
+            "a record naming a group that doesn't list it",
+            code::INCONSISTENT,
+            |s| {
+                s.users[1]["network_members_group_ids"] = json!(["g1", "g2"]);
+            },
+        ),
+        ("a device without a MAC", code::INCOMPATIBLE, |s| {
+            s.devices[1]["mac"] = json!("not-a-mac");
+        }),
+        ("a network twice", code::INCOMPATIBLE, |s| {
+            let n = s.networks[0].clone();
+            s.networks.push(n);
+        }),
+        ("a group member that isn't a MAC", code::INCOMPATIBLE, |s| {
+            s.groups[1]["members"] = json!(["aa:bb:cc:00:00:01", "x"]);
+        }),
+    ];
+    for (n, (what, want, change)) in cases.into_iter().enumerate() {
+        f.with(|s| {
+            s.sites[0] = base.clone();
+            change(&mut s.sites[0]);
+        });
+        let inv = read::read(&c, &cfg, format!("r{n}")).await;
+        assert!(!inv.complete, "{what}");
+        assert_eq!(inv.error.as_ref().unwrap().code, want, "{what}: {:?}", inv.error);
+    }
+    f.with(|s| s.sites[0] = base.clone());
+    assert!(read::read(&c, &cfg, "ok".into()).await.complete);
+
+    // The legacy envelope: `data` absent, or fewer entries than `meta.count`.
+    let none: read::Legacy<read::WClient> = serde_json::from_value(json!({"meta": {"rc": "ok"}})).unwrap();
+    assert_eq!(none.ok("/x").unwrap_err().code, code::INCOMPATIBLE);
+    let cut: read::Legacy<read::WClient> = serde_json::from_value(
+        json!({"meta": {"rc": "ok", "count": 3}, "data": [{"mac": "aa:bb:cc:00:00:01"}]}),
+    )
+    .unwrap();
+    assert_eq!(cut.ok("/x").unwrap_err().code, code::TRUNCATED);
+    let whole: read::Legacy<read::WClient> = serde_json::from_value(
+        json!({"meta": {"rc": "ok", "count": "1"}, "data": [{"mac": "aa:bb:cc:00:00:01"}]}),
+    )
+    .unwrap();
+    assert_eq!(whole.ok("/x").unwrap().len(), 1);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -700,9 +817,13 @@ async fn the_designated_edge_reads_writes_and_refreshes() {
 
     // Writes, and a refresh.
     let writes = json!([
-        {"id": "w1", "site": "s1", "op": {"set_client_groups": {"mac": "aa:bb:cc:00:00:02", "add": ["g2"]}}},
-        {"id": "w2", "site": "s1", "op": {"rename_client": {"mac": "aa:bb:cc:00:00:01", "name": "Kids tablet"}}},
-        {"id": "w3", "site": "s9", "op": {"rename_client": {"mac": "aa:bb:cc:00:00:01", "name": "x"}}}
+        {"id": "w1", "generation": "gen1", "site": "s1", "op": {"set_client_groups": {"mac": "aa:bb:cc:00:00:02", "add": ["g2"]}}},
+        {"id": "w2", "generation": "gen1", "site": "s1", "op": {"rename_client": {"mac": "aa:bb:cc:00:00:01", "name": "Kids tablet"}}},
+        {"id": "w3", "generation": "gen1", "site": "s9", "op": {"rename_client": {"mac": "aa:bb:cc:00:00:01", "name": "x"}}},
+        // Asked under another controller: never made with this one, nor reported.
+        {"id": "w4", "generation": "gen0", "site": "s1", "op": {"rename_client": {"mac": "aa:bb:cc:00:00:01", "name": "old"}}},
+        // The controller has no device tags: failed with nothing sent.
+        {"id": "w5", "generation": "gen1", "site": "s1", "op": {"set_device_tags": {"mac": "f0:00:00:00:00:01", "add": ["t1"]}}}
     ]);
     let controller = serde_json::to_value(f.config(&["s1"], true)).unwrap();
     let m = core.set_config(&doc(json!({
@@ -721,10 +842,20 @@ async fn the_designated_edge_reads_writes_and_refreshes() {
     assert!(
         wait_until(T, || state_of("w1") == Some(WriteState::Verified)
             && state_of("w2") == Some(WriteState::Verified)
-            && state_of("w3") == Some(WriteState::Failed))
+            && state_of("w3") == Some(WriteState::Failed)
+            && state_of("w5") == Some(WriteState::Failed))
         .await,
         "{:?}",
         edge.state.get().applied.controller_writes
+    );
+    assert_eq!(state_of("w4"), None, "another generation's write waits");
+    assert_eq!(
+        edge.state.get().applied.controller_writes["w5"]
+            .error
+            .as_ref()
+            .unwrap()
+            .code,
+        code::UNSUPPORTED
     );
     assert!(
         wait_until(T, || edge.state.get().applied.controller_refresh.as_deref()
@@ -738,7 +869,7 @@ async fn the_designated_edge_reads_writes_and_refreshes() {
             .applied
             .controller_writes
             .len()
-            == 3)))
+            == 4)))
         .await,
         "reported to core"
     );
@@ -776,6 +907,25 @@ async fn the_designated_edge_reads_writes_and_refreshes() {
         reads + 2,
         "the gains coalesce, and the retry happens once"
     );
+
+    // A known client at an IPv4 address the last read didn't give it (it moved, or took
+    // another's address): a read soon. Its IPv6 addresses aren't chased.
+    let reads = f.reads_of("/stat/sta");
+    let tablet = picket_edge::neighbours::parse_mac("aa:bb:cc:00:00:01").unwrap();
+    edge.neighbours.apply(&[picket_edge::neighbours::Change::Upsert {
+        ip: "fd00::1234".parse().unwrap(),
+        mac: tablet,
+    }]);
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    assert_eq!(f.reads_of("/stat/sta"), reads, "an IPv6 address alone");
+    edge.neighbours.apply(&[picket_edge::neighbours::Change::Upsert {
+        ip: "192.168.1.77".parse().unwrap(),
+        mac: tablet,
+    }]);
+    assert!(
+        wait_until(T, || f.reads_of("/stat/sta") > reads).await,
+        "a move is read soon"
+    );
     r.shutdown().await;
 }
 
@@ -794,8 +944,8 @@ async fn read_only_keys_and_disabled_writes_never_write() {
         let m = core.set_config(&doc(json!({
             "secrets": {"id": env}, "unifi": {"controller": controller},
             "controller_writes": [
-                {"id": "w1", "site": "s1", "op": {"set_client_groups": {"mac": "aa:bb:cc:00:00:02", "add": ["g2"]}}},
-                {"id": "w2", "site": "s1", "op": {"create_group": {"kind": "client_group", "name": "Picket:Profile:x"}}}
+                {"id": "w1", "generation": "gen1", "site": "s1", "op": {"set_client_groups": {"mac": "aa:bb:cc:00:00:02", "add": ["g2"]}}},
+                {"id": "w2", "generation": "gen1", "site": "s1", "op": {"create_group": {"kind": "client_group", "name": "Picket:Profile:x"}}}
             ]
         })));
         core.changed(&m);
