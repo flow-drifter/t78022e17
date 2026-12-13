@@ -31,6 +31,18 @@ a dropped DNS request.
 
 ## Initial measurement
 
-A single quick run of `tools/workload/baseline.sh` at `21160ec6` answered
-500 queries/s with a steady DNS p99 of 235 µs. This is a smoke test of the
-baseline harness. It cannot establish a regression or validate the limits.
+Three quick runs of the workload harness at `21160ec6` answered 500 queries/s
+each. The median steady DNS p99 was 127 µs (123–235 µs). The slowest run also
+started under considerably higher system load. Repeat under comparable load
+before attributing a change to the assignment code.
+
+| Baseline, median across runs | Core | Edge |
+| --- | ---: | ---: |
+| Steady mean CPU, cores | 0.02 | 0.02 |
+| Steady peak resident memory, MiB | 88.0 | 31.7 |
+
+The quick workload has no controller. It cannot validate the inventory budget
+or establish the cost of refreshing assignments.
+
+See the [controller capability checks](unifi-network-api.md) for the limits
+of the network observations.

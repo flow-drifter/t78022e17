@@ -622,9 +622,10 @@ contents() {
 	data="$work/data"
 	core_data=$data
 	web_port=$(free_port)
+	download_port=$(free_port)
 	edge_port=$(free_port)
 	check "core init on an empty data directory" "$work/root/usr/bin/picket-core" init --data-dir "$data" \
-		--web-port "$web_port" --edge-port "$edge_port"
+		--web-port "$web_port" --downloads-port "$download_port" --edge-port "$edge_port"
 	"$work/root/usr/bin/picket-core" run --data-dir "$data" > "$work/core.log" 2>&1 &
 	core_pid=$!
 	base="https://127.0.0.1:$web_port"
@@ -641,6 +642,10 @@ contents() {
 	check "GET /$asset is the built asset" same_body "$base/$asset" "$ui/$asset"
 	check "a missing asset is 404, not HTML" test "$(core_curl -sS -o /dev/null -w '%{http_code}' "$base/assets/missing-0000.js")" = 404
 	check "the UI API document is served to the session" api_document "$base"
+	downloads="https://127.0.0.1:$download_port"
+	check "downloads serve the LAN CA" same_body "$downloads/lanca/ca.pem" "$data/lanca/ca.crt"
+	check "downloads reject the administration API" test "$(core_curl -sS -o /dev/null -w '%{http_code}' "$downloads/api/ui/v1/session")" = 404
+	check "administration does not serve downloads" test "$(core_curl -sS -o /dev/null -w '%{http_code}' "$base/lanca/ca.pem")" = 404
 	kill "$core_pid"
 	wait "$core_pid" 2>/dev/null || true
 	core_pid=""
@@ -1497,7 +1502,7 @@ edge_install_dns() {
 	core_web_port=$(free_port)
 	core_edge_port=$(free_port)
 	check "local core init for edge DNS check" "$core_bin" init --data-dir "$work/core-data" \
-		--web-port "$core_web_port" --edge-port "$core_edge_port"
+		--web-port "$core_web_port" --downloads-port "$(free_port)" --edge-port "$core_edge_port"
 	"$core_bin" run --data-dir "$work/core-data" > "$work/core.log" 2>&1 &
 	edge_core_pid=$!
 	core_data="$work/core-data"

@@ -1,0 +1,54 @@
+# UniFi Network API capability checks
+
+The observations below apply to Network 11.1.61. They establish what the
+controller can expose. A Picket deployment must still verify the selected
+site, credentials, response shape and effective rules. The internal Network
+API can change independently of Picket. Never infer write access from a
+successful read.
+
+## What the controller exposed
+
+| Capability | Evidence | Limits |
+| --- | --- | --- |
+| Active and saved clients | Site reads of `stat/sta` and `rest/user` included group IDs. A saved client could exist without a current attachment. | A saved client alone cannot establish a current address binding. |
+| Group assignments | `network-members-groups` returned stable IDs and offline members. The same client could join two groups. Renaming a group preserved its ID. | A controller read has to cover every referenced object. A matching name is insufficient. |
+| Client rename and group writes | A saved client could have an alias. Empty client groups with a Picket prefix, membership edits and removal worked with write access. | Check the result by reading the object again. Avoid unrelated membership changes. |
+| Infrastructure | `stat/device` returned uplinks and port metadata. | This does not establish complete adoption state or tag write support. Check both separately. |
+| Wired movement | A site-wide `ports/history/timeline` read with millisecond bounds returned cable moves. Narrow overlapping windows also returned the events. | Topology could show the old switch port after a move. Use it for parent relationships, prefer port events for location, and show uncertainty. |
+| Network interception | The site NAT endpoint accepted a network-scoped rule per family and supported read, in-place port change, disable, re-enable and delete. | Test the resulting rules and listener. A successful API write alone cannot establish interception. |
+| Object Manager block | The generated policy referenced the object and source network. The effective rules used source sets and a drop before the zone default in each family. | Packet-flow checks for the block were IPv4 only. Verify IPv6 independently. |
+
+## Packet-flow observations
+
+A temporary responder received TCP and UDP queries for both the gateway and
+an off-network destination over IPv4 and IPv6. The original client address
+was visible. After the listener port changed, the two rule IDs stayed the
+same and all eight cases still reached the responder. Disabling the IPv6 rule
+removed IPv6 coverage alone. Deletion removed interception.
+
+With an Internet block, a permission at the zone default was never reached.
+The same permission immediately before the block and associated logging
+allowed the intended IPv4 traffic. An earlier administrator exception still
+worked. Multiple blocks, overlapping denies and stale source sets need
+separate tests.
+
+An ingress redirect left locally generated DNS on the gateway resolver.
+Local redirection preserved loopback addresses for both transports and
+families. That observation cannot distinguish a forwarded request from the
+gateway's own request. It provides no evidence for enabling gateway
+destination enforcement.
+
+## Access required for verification
+
+Use a protected key limited to the selected sites. Read access must cover site
+and network inventory, adoption, active and saved clients, membership, tags
+and the histories used for attribution. Verify historical coverage separately
+from current inventory. Missing history leaves a gap in location evidence.
+Missing policy-critical inventory prevents activation of a new snapshot.
+
+Leave writes disabled during discovery. Enable only operations the controller
+allows and the administrator has requested. Membership and alias writes require
+the corresponding client or device permissions. Redirect provisioning also
+requires site NAT management. Read-only operation must leave controller state
+unchanged. Treat missing endpoints, denied operations and incomplete lists as
+distinct outcomes. Never probe write support by changing a production object.
