@@ -180,7 +180,7 @@ fn read_table(b: &dyn Backend, f: Family) -> Result<Table, String> {
 /// One family's outcome of a pass.
 struct FamilyPass {
     status: GatewayFamily,
-    placed: bool,
+    may_be_placed: bool,
 }
 
 impl Driver {
@@ -225,7 +225,8 @@ impl Driver {
             st.reason = Some(why);
             FamilyPass {
                 status: st,
-                placed: false,
+                // Losing sight of the table does not remove an existing jump.
+                may_be_placed: true,
             }
         };
         let t = match read_table(b, f) {
@@ -237,11 +238,18 @@ impl Driver {
         } else {
             let uplinks = match b.uplinks(f) {
                 Ok(u) => u,
-                Err(e) => return unavailable(st, format!("reading the default routes: {e}")),
+                Err(e) => {
+                    return Self::off_then(
+                        b,
+                        f,
+                        &t,
+                        unavailable(st, format!("reading the default routes: {e}")),
+                    );
+                }
             };
             let rules = match plan::chain_rules(mode, f, &req.protect) {
                 Ok(r) => r,
-                Err(e) => return unavailable(st, e),
+                Err(e) => return Self::off_then(b, f, &t, unavailable(st, e)),
             };
             match layout::find(&t, &uplinks) {
                 Layout::Blocks(p) => {
@@ -289,17 +297,25 @@ impl Driver {
         if st.state == "verified" && !placed {
             st.state = "unavailable".into();
         }
-        FamilyPass { status: st, placed }
+        FamilyPass {
+            status: st,
+            may_be_placed: placed,
+        }
     }
 
     /// Takes Picket's rules out of `t` (an unverifiable layout must not keep an old jump), then
     /// reports `pass`.
-    fn off_then(b: &dyn Backend, f: Family, t: &Table, pass: FamilyPass) -> FamilyPass {
-        if let Some(text) = plan::render(t, &[], &[])
-            && let Err(e) = b.restore(f, &text)
-        {
-            tracing::warn!("gateway {}: removing Picket's rules: {e}", f.label());
+    fn off_then(b: &dyn Backend, f: Family, t: &Table, mut pass: FamilyPass) -> FamilyPass {
+        if let Some(text) = plan::render(t, &[], &[]) {
+            if let Err(e) = b.restore(f, &text) {
+                tracing::warn!("gateway {}: removing Picket's rules: {e}", f.label());
+                return pass;
+            }
+            if !read_table(b, f).is_ok_and(|after| plan::render(&after, &[], &[]).is_none()) {
+                return pass;
+            }
         }
+        pass.may_be_placed = false;
         pass
     }
 
@@ -351,7 +367,7 @@ impl Driver {
         let mut placed_any = false;
         for f in Family::BOTH {
             let fp = Self::family(b, f, mode, &req, allow);
-            placed_any |= fp.placed;
+            placed_any |= fp.may_be_placed;
             if let Some(r) = &fp.status.reason
                 && fp.status.state != "verified"
             {
@@ -370,7 +386,7 @@ impl Driver {
             }
         }
         // The watchdog, while Enforce is in place.
-        if mode == GatewayMode::Enforce && placed_any {
+        if mode == GatewayMode::Enforce && allow && placed_any {
             if !self.armed {
                 self.armed = true;
                 self.watchdog.reset();

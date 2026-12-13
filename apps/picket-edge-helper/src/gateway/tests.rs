@@ -224,6 +224,25 @@ fn a_reprovisioned_table_is_repaired() {
 }
 
 #[test]
+fn a_failed_table_read_cannot_disarm_the_management_watchdog() {
+    let b = backend();
+    let net = Net(AtomicBool::new(true));
+    let mut d = Driver::default();
+    let r = req(GatewayMode::Enforce);
+    assert_eq!(d.pass(&b, &net, Some(&r), false).state, state::ENFORCING);
+    net.0.store(false, Ordering::SeqCst);
+    b.st().save_fail = Family::BOTH.into_iter().map(|f| (f, TableName::Filter)).collect();
+    for _ in 0..3 {
+        b.advance(watchdog::EVERY);
+        d.pass(&b, &net, Some(&r), false);
+    }
+    b.st().save_fail.clear();
+    net.0.store(true, Ordering::SeqCst);
+    assert_eq!(d.pass(&b, &net, Some(&r), false).state, state::ROLLED_BACK);
+    assert!(Family::BOTH.into_iter().all(|f| no_picket(&b, f)));
+}
+
+#[test]
 fn enforce_needs_management_before_and_rolls_back_when_it_goes() {
     let b = backend();
     let net = Net(AtomicBool::new(false));

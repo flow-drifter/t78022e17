@@ -8,7 +8,7 @@
 //!   reaches it. A block of only some traffic would let a permission above it skip a deny below
 //!   it.
 //! - The way to it from `OUTPUT` leads to External: a dispatch by an outgoing interface, a
-//!   chain UniFi labels External, or a destination outside UniFi's own networks.
+//!   or an unconditional jump UniFi labels External.
 //! - Its chain carries only the gateway's own traffic: no chain reached from `FORWARD` or
 //!   `INPUT` reaches it, Picket's gateway chain or the gateway sets. Forwarded clients can then
 //!   never match a gateway grant.
@@ -62,18 +62,7 @@ pub enum Layout {
 struct Way {
     out_ifs: Option<Vec<String>>,
     external: bool,
-}
-
-fn leads_external(s: &Spec) -> bool {
-    s.comment().is_some_and(|c| c.contains("External"))
-        || s.modules.iter().any(|m| {
-            m.name == "set"
-                && m.opt("--match-set").is_some_and(|o| {
-                    o.neg
-                        && o.args.first().is_some_and(|n| n.ends_with("local_zoned_subnets"))
-                        && o.args.get(1).is_some_and(|d| d == "dst")
-                })
-        })
+    partial: bool,
 }
 
 /// Does the block match every packet: only comments besides its target?
@@ -149,6 +138,9 @@ impl Walk<'_> {
         for (i, s) in specs.iter().enumerate() {
             let target = s.target_name().unwrap_or("");
             if way.external && is_managed_block(&specs, i) {
+                if way.partial {
+                    return Err(format!("{name} is reached through a conditional dispatch"));
+                }
                 self.found.push(Place {
                     chain: name.to_owned(),
                     index: log_for(&specs, i).start,
@@ -161,6 +153,11 @@ impl Walk<'_> {
             }
             if self.t.has_chain(target) && target != GW {
                 let mut next = way.clone();
+                // Only a literal output interface can narrow the path without
+                // losing coverage of some traffic on that interface.
+                let mut dispatch = (*s).clone();
+                dispatch.out_if = None;
+                next.partial |= !dispatch.matches_everything();
                 if let Some(o) = &s.out_if {
                     if o.neg {
                         return Err(format!("{name} dispatches by a negated interface"));
@@ -168,10 +165,13 @@ impl Walk<'_> {
                     if o.val.ends_with('+') {
                         return Err(format!("{name} dispatches by an interface pattern {}", o.val));
                     }
+                    if way.out_ifs.as_ref().is_some_and(|ifs| !ifs.contains(&o.val)) {
+                        continue;
+                    }
                     next.out_ifs = Some(vec![o.val.clone()]);
                     next.external |= self.uplinks.contains(&o.val);
                 }
-                next.external |= leads_external(s);
+                next.external |= s.comment().is_some_and(|c| c.contains("External"));
                 self.chain(target, &next)?;
                 if s.target.as_ref().is_some_and(|t| t.goto) && s.matches_everything() {
                     break;
@@ -266,6 +266,23 @@ mod tests {
                 out_ifs: Some(vec!["eth4".into()]),
             }])
         );
+    }
+
+    #[test]
+    fn a_partial_dispatch_cannot_prove_coverage_of_an_uplink() {
+        for narrow in [
+            "-p tcp",
+            "-s 192.0.2.0/24",
+            "-m conntrack --ctstate NEW",
+            "-o other",
+        ] {
+            let partial = BASIC.replace("-A OUTPUT -j", &format!("-A OUTPUT {narrow} -j"));
+            assert_ne!(partial, BASIC);
+            assert!(
+                !matches!(find(&t(&partial), &up(&["eth4"])), Layout::Blocks(_)),
+                "{narrow}"
+            );
+        }
     }
 
     #[test]
