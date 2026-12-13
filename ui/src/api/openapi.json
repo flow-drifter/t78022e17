@@ -815,7 +815,7 @@
             "type": "boolean"
           },
           "keeps_evidence": {
-            "description": "Its alerts keep copies of the records they concern as evidence (`GET\nalerts/{id}/evidence`: the copied records with their answers, or `wire_mismatch`'s\nexamples) until the alert is deleted. A provider's `category_answered` alert keeps none\nwhen no profile alerting on the provider keeps query records (its\n`details.evidence_retained` is false).",
+            "description": "Its alerts keep copies of the records they concern as evidence (`GET\nalerts/{id}/evidence`: the copied records with their answers, or `wire_mismatch`'s\nexamples) until the alert is deleted. A provider's `category_answered` alert keeps none\nwhen no profile alerting on the provider keeps query records, nor for answers no query\nrecord holds (its `details.evidence_retained` is false).",
             "type": "boolean"
           },
           "kind": {
@@ -3279,7 +3279,7 @@
             ]
           },
           "reason": {
-            "description": "`client_mac`, `client_range`, `default`, `listener_endpoint`, `none` (refused),\nor `unknown_address` (preview needs the source address).",
+            "description": "`client_mac`, `client_range`, `default`, `listener_endpoint`, `none` (refused),\n`unknown_address` (preview needs the source address), or `unifi_assignment` (seen only on\nintegrated edges, whose UniFi assignment chooses: no profile is named here).",
             "type": "string"
           }
         },
@@ -4024,7 +4024,7 @@
             ]
           },
           "flags": {
-            "description": "`address_reused`, `clock_ambiguous`, `disconnected`, `neighbours_truncated`.",
+            "description": "`address_reused`, `clock_ambiguous`, `disconnected`, `neighbours_truncated`, and\n`ctags_truncated` (the record kept 16 tags, which may be cut, and the assignment it names\nno longer gives them exactly: `ctags` is not the complete set).",
             "items": {
               "type": "string"
             },
@@ -6642,6 +6642,10 @@
             },
             "type": "array"
           },
+          "ctags_complete": {
+            "description": "False when `ctags` may not be all of them: the record kept 16, the most it keeps, and\n(in a record's detail) the assignment it names can no longer give them exactly.",
+            "type": "boolean"
+          },
           "decision": {
             "description": "`allow`, `block`, `rewrite`, `refused` or `servfail`.",
             "type": "string"
@@ -6816,6 +6820,7 @@
           "proto",
           "source_addr",
           "ctags",
+          "ctags_complete",
           "qname",
           "qtype",
           "rcode",
@@ -6857,6 +6862,13 @@
           "domain": {
             "description": "Records whose query name is this name or under it (the registrable domain, or the full\nname for a name with none). The root, `.`, means its own records only.",
             "type": "string"
+          },
+          "edge": {
+            "description": "Only this edge's records (`category_answered` keys on the edge and device): the same\naddress or name on another edge is another network's device.",
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "ips": {
             "description": "Also records whose answer holds one of these addresses.",
@@ -10423,6 +10435,10 @@
             },
             "type": "array"
           },
+          "ctags_complete": {
+            "description": "False when `ctags` may not be all of them: the record kept 16, the most it keeps, and\n(in a record's detail) the assignment it names can no longer give them exactly.",
+            "type": "boolean"
+          },
           "decision": {
             "description": "`allow`, `block`, `rewrite`, `refused` or `servfail`.",
             "type": "string"
@@ -10605,6 +10621,7 @@
           "proto",
           "source_addr",
           "ctags",
+          "ctags_complete",
           "qname",
           "qtype",
           "rcode",
@@ -10709,6 +10726,10 @@
               "type": "string"
             },
             "type": "array"
+          },
+          "ctags_complete": {
+            "description": "False when `ctags` may not be all of them: the record kept 16, the most it keeps, and\n(in a record's detail) the assignment it names can no longer give them exactly.",
+            "type": "boolean"
           },
           "decision": {
             "description": "`allow`, `block`, `rewrite`, `refused` or `servfail`.",
@@ -10853,6 +10874,7 @@
           "proto",
           "source_addr",
           "ctags",
+          "ctags_complete",
           "qname",
           "qtype",
           "rcode",

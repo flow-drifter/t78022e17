@@ -83,6 +83,21 @@ timing samples exclude a simultaneous refresh and do not measure profile
 selection on an integrated edge or the cost of fetching port history and
 images. Repeat the comparison after integrating those paths.
 
+A repeat with the network policy and port history readers enabled used
+the same load, a simulated empty timeline and NAT list, and no icon downloads.
+The controller received 60 requests during the three idle refreshes and
+none during load. Concurrency peaked at one. The samples again exclude a
+simultaneous refresh.
+
+| Measurement | Collection off | Collection on |
+| --- | ---: | ---: |
+| Idle CPU, Core / collector in cores | 0.0015 / 0.0005 | 0.0016 / 0.0005 |
+| Loaded CPU, Core / collector in cores, median | 0.0500 / 0.0483 | 0.0493 / 0.0490 |
+| Peak RSS, Core / collector in MiB | 115.7 / 50.1 | 119.1 / 50.8 |
+| Loaded p99, median in µs | 195.4 | 193.8 |
+| Loaded p99, range in µs | 194.1–197.0 | 186.4–202.7 |
+| Successful replies during load | 45,000 | 45,000 |
+
 ## Integrated DNS over virtual Ethernet
 
 At `3d487523`, two simulated sites and three edge processes shared a Core

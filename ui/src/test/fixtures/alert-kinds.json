@@ -52,7 +52,7 @@
  {
   "kind": "category_answered",
   "title": "Answered name later found bad",
-  "description": "A name a device was answered was later marked bad by a feed entry or a lookup provider's Block.",
+  "description": "A name a device was answered was later marked bad by a feed entry or a lookup provider's Block. Each device on each edge gets its own alert; answers no query record holds share one that names no device.",
   "area": "traffic",
   "type": "security",
   "delay": {

@@ -161,6 +161,12 @@ lookup check has no address or device to locate.
 
 ## Investigating a query or a replayed alert
 
+Delayed feed and provider matches are grouped by device and serving edge.
+Each alert counts and retains only its own matches. Provider answers without
+a retained query stay separate and anonymous. A saved evidence copy can have
+an incomplete tag list even if the query detail can recover the full list
+from the original assignment. Picket marks those copies as incomplete.
+
 Start with the alert’s **Device at the first matching query** panel. Use the
 individual query details to investigate a later match. Check the edge, time,
 source, profile and assignment revision before looking up the device in the

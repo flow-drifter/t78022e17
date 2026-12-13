@@ -18,6 +18,15 @@ const context = {
   flags: ["neighbours_truncated"], resolved_at: at,
 };
 
+it("marks the retained tags as incomplete when the original assignment cannot confirm them", async () => {
+  const body = { ...recordDetail(2), assignment: context.assignment, ctags: context.ctags, ctags_complete: false,
+    device_context: { ...context, flags: ["ctags_truncated"] } };
+  mockApi([{ path: `/logs/${recordId(2)}`, body }]);
+  renderApp(`/queries/${recordId(2)}`);
+  expect(await screen.findByText(/Some policy tags may be missing/)).toBeVisible();
+  expect(screen.getByText("library").parentElement).toHaveTextContent("library (incomplete)");
+});
+
 it.each([
   { source: "block", seen: at, details: {} },
   { source: "feed replay", seen: "2026-03-11T12:00:00Z", details: { source: "feed", feed: "risk" } },
@@ -55,7 +64,7 @@ it("distinguishes a stale wireless observation from a proven location", async ()
     ...context, location: "stale", confidence: "stale", gap: "not_observed", flags: ["clock_ambiguous", "disconnected"],
     wired: false, switch_mac: null, port: null, port_name: null, membership: [], membership_at: null, ap_mac: "02:00:00:00:00:04", essid: "Guest Wi-Fi", parents: [], neighbours: [],
   };
-  const body = { ...recordDetail(2), assignment: context.assignment, selected: context.selected, ctags: context.ctags, device_context: wireless };
+  const body = { ...recordDetail(2), assignment: context.assignment, selected: context.selected, ctags: context.ctags, ctags_complete: true, device_context: wireless };
   mockApi([{ path: `/logs/${recordId(2)}`, body }]);
   renderApp(`/queries/${recordId(2)}`);
   const panel = (await screen.findByRole("heading", { name: "Device location at query time" })).closest("section")!;

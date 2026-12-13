@@ -133,6 +133,7 @@ function fallbackLogTemplate(s: DemoState, deviceKey: string, now: number): LogR
     source_addr: dev?.addresses[0] ?? "192.0.2.1",
     device: dev?.key ?? deviceKey,
     ctags: [],
+    ctags_complete: true,
     profile: "default",
     qname: "www.example.com",
     qtype: "A",

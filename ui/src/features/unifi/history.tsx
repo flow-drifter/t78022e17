@@ -19,6 +19,7 @@ const gaps = new Map([
   ["address_reused", "More than one device used the source address."],
   ["clock_ambiguous", "The clocks cannot establish whether the move happened before this query."],
   ["disconnected", "The device had disconnected by the time of this query."],
+  ["ctags_truncated", "Some policy tags may be missing. The original assignment could not confirm the complete list."],
   ["neighbours_truncated", "Only some devices sharing the port are shown."],
 ]);
 
@@ -74,7 +75,7 @@ export function DeviceHistory({ context: c, alert = false }: { context: DeviceCo
           ["Policy revision", text(c.assignment)],
           ["Profile", c.refusal ? "Refused" : text(c.profile)],
           ["Assignment reason", reason ? text(assignmentReason(reason)) : "Not recorded"],
-          ["Policy tags ($ctag)", text(c.ctags.join(", ") || "None")],
+          ["Policy tags ($ctag)", text(c.ctags.join(", ") || (c.flags.includes("ctags_truncated") ? "Unknown" : "None"))],
         ]} />}
       </div>
     </Panel>

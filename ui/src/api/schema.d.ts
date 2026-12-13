@@ -421,8 +421,8 @@ export type AlertKindView = {
      * Its alerts keep copies of the records they concern as evidence (`GET
      * alerts/{id}/evidence`: the copied records with their answers, or `wire_mismatch`'s
      * examples) until the alert is deleted. A provider's `category_answered` alert keeps none
-     * when no profile alerting on the provider keeps query records (its
-     * `details.evidence_retained` is false).
+     * when no profile alerting on the provider keeps query records, nor for answers no query
+     * record holds (its `details.evidence_retained` is false).
      */
     keeps_evidence: boolean;
     kind: string;
@@ -1628,7 +1628,8 @@ export type Configured = {
     profile?: string | null;
     /**
      * `client_mac`, `client_range`, `default`, `listener_endpoint`, `none` (refused),
-     * or `unknown_address` (preview needs the source address).
+     * `unknown_address` (preview needs the source address), or `unifi_assignment` (seen only on
+     * integrated edges, whose UniFi assignment chooses: no profile is named here).
      */
     reason: string;
 };
@@ -2020,7 +2021,9 @@ export type DeviceContext = {
     edge: string;
     essid?: string | null;
     /**
-     * `address_reused`, `clock_ambiguous`, `disconnected`, `neighbours_truncated`.
+     * `address_reused`, `clock_ambiguous`, `disconnected`, `neighbours_truncated`, and
+     * `ctags_truncated` (the record kept 16 tags, which may be cut, and the assignment it names
+     * no longer gives them exactly: `ctags` is not the complete set).
      */
     flags: Array<string>;
     /**
@@ -3294,6 +3297,11 @@ export type EvidenceRecord = {
      */
     ctags: Array<string>;
     /**
+     * False when `ctags` may not be all of them: the record kept 16, the most it keeps, and
+     * (in a record's detail) the assignment it names can no longer give them exactly.
+     */
+    ctags_complete: boolean;
+    /**
      * `allow`, `block`, `rewrite`, `refused` or `servfail`.
      */
     decision: string;
@@ -3422,6 +3430,11 @@ export type EvidenceRule = {
      * name for a name with none). The root, `.`, means its own records only.
      */
     domain: string;
+    /**
+     * Only this edge's records (`category_answered` keys on the edge and device): the same
+     * address or name on another edge is another network's device.
+     */
+    edge?: string | null;
     /**
      * Also records whose answer holds one of these addresses.
      */
@@ -5267,6 +5280,11 @@ export type LogDetail = {
      */
     ctags: Array<string>;
     /**
+     * False when `ctags` may not be all of them: the record kept 16, the most it keeps, and
+     * (in a record's detail) the assignment it names can no longer give them exactly.
+     */
+    ctags_complete: boolean;
+    /**
      * `allow`, `block`, `rewrite`, `refused` or `servfail`.
      */
     decision: string;
@@ -5408,6 +5426,11 @@ export type LogRecord = {
      * The `$ctag` values the applied assignment gave the device, sorted.
      */
     ctags: Array<string>;
+    /**
+     * False when `ctags` may not be all of them: the record kept 16, the most it keeps, and
+     * (in a record's detail) the assignment it names can no longer give them exactly.
+     */
+    ctags_complete: boolean;
     /**
      * `allow`, `block`, `rewrite`, `refused` or `servfail`.
      */

@@ -31,6 +31,7 @@ const link = "underline underline-offset-2";
 /** Which records an alert copies, in words (`EvidenceView.rule`). */
 function ruleText(rule: NonNullable<Evidence["rule"]>): string {
   const parts = [rule.domain === "." ? "records for the DNS root itself" : `records for ${rule.domain} and names under it`];
+  if (rule.edge) parts.push(`on edge ${rule.edge}`);
   if (rule.device) parts.push(`from ${rule.device}`);
   if (rule.profiles?.length) parts.push(`in profiles ${rule.profiles.join(", ")}`);
   if (rule.decisions?.length) parts.push(`decided ${rule.decisions.join(" or ")}`);
@@ -111,6 +112,7 @@ function CopyDetail({ copy: it, alertId }: { copy: Copy; alertId: number }) {
       ),
     ],
   ];
+  if (it.assignment) items.push(["Policy tags ($ctag)", <><SafeText>{it.ctags.join(", ") || (it.ctags_complete ? "None" : "Unknown")}</SafeText>{!it.ctags_complete && " (incomplete)"}</>]);
   if (it.device && it.source_addr) items.push(["Source address", <SafeText mono>{it.source_addr}</SafeText>]);
   if (it.profile)
     items.push([

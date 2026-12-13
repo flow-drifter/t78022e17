@@ -131,6 +131,7 @@ export type DevicesChanged = NonNullable<components["schemas"]["Affected"]["devi
 
 /** A configured profile in words: "profile p1 (client entry tablet)", "the default profile (p1)", "no profile". */
 export function configuredText(c: Configured): string {
+  if (c.reason === "unifi_assignment") return "the UniFi assignment on the serving edge";
   if (!c.profile) return "no profile";
   if (c.reason === "default") return `the default profile (${c.profile})`;
   return c.client ? `profile ${c.profile} (client entry ${c.client})` : `profile ${c.profile}`;

@@ -361,6 +361,7 @@ export function seed(fixtures: Fixtures, now = Date.now()): DemoState {
       source_addr: dev.addresses[0],
       device: dev.key,
       ctags: [],
+      ctags_complete: true,
       profile: prof,
       qname,
       qtype: rand() < 0.8 ? "A" : "AAAA",
