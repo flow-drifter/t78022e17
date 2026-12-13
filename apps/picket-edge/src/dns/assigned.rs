@@ -671,7 +671,6 @@ mod tests {
     fn assignment() -> Assignment {
         Assignment {
             site: "s1".into(),
-            read_id: "r1".into(),
             adoption_known: true,
             networks: vec![
                 net(

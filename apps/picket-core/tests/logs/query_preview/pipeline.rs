@@ -239,6 +239,7 @@ async fn published_policy_and_sample_agree_with_wire_replies() {
             pipeline::Inbound {
                 msg: &q.to_vec().unwrap(),
                 client: "192.0.2.20:55555".parse().unwrap(),
+                ingress: None,
                 listener: "lan-dns",
                 udp_payload: 1232,
                 proto: picket_api::logs::Proto::Udp,
