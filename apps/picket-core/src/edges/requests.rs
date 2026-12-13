@@ -140,7 +140,7 @@ pub async fn flush(state: &AppState, edge: &str, provider: Option<String>) -> Co
     Ok(id)
 }
 
-/// **Update** (core.md §5): sets `release.install_now` to a new id with the offered release's
+/// **Update** sets `release.install_now` to a new id with the offered release's
 /// version and BLAKE3 for the edge's architecture. Refused while core offers no release, or the
 /// edge's architecture isn't known yet (it reports it in `hello`); an unknown edge is
 /// `NotFound` first.
@@ -152,20 +152,13 @@ pub async fn flush(state: &AppState, edge: &str, provider: Option<String>) -> Co
 /// update request.
 pub async fn install_now(state: &AppState, edge: &str, downgrade: bool) -> CoreResult<String> {
     // An unknown edge is 404 before any release or architecture check (#344).
-    let edge_s = edge.to_string();
-    if !state
-        .db
-        .read(move |c| Ok::<_, CoreError>(edge_exists(c, &edge_s)?))
-        .await?
-    {
-        return Err(CoreError::NotFound(format!("no edge {edge:?}")));
-    }
+    let key = install_key(super::row_key_read(&state.db, edge).await?, edge)?;
     let offer = state
         .edges
         .releases
         .offer()
         .ok_or_else(|| CoreError::Conflict("core offers no edge release (see release_invalid)".into()))?;
-    let live = state.edges.hub.live(edge);
+    let live = state.edges.hub.live_with_hello_for(edge, &key);
     let arch = live.hello.as_ref().map(|h| h.arch.clone()).ok_or_else(|| {
         CoreError::Conflict("the edge hasn't connected yet, so its architecture is unknown".into())
     })?;
@@ -201,8 +194,8 @@ pub async fn install_now(state: &AppState, edge: &str, downgrade: bool) -> CoreR
         .db
         .write(move |c| {
             let tx = c.transaction()?;
-            if !edge_exists(&tx, &edge_s)? {
-                return Err(CoreError::NotFound(format!("no edge {edge_s:?}")));
+            if install_key(super::row_key(&tx, &edge_s)?, &edge_s)? != key {
+                return Err(CoreError::Conflict("the edge key changed before the install request was saved".into()));
             }
             let id = upsert(&tx, &edge_s, kind::INSTALL_NOW, "", Some(&version), Some(&blake3), &clock.now_ts())?;
             tx.execute(
@@ -215,6 +208,16 @@ pub async fn install_now(state: &AppState, edge: &str, downgrade: bool) -> CoreR
         .await?;
     state.edges.publisher.trigger(Some(edge));
     Ok(id)
+}
+
+fn install_key(row: super::RowKey, edge: &str) -> CoreResult<String> {
+    match row {
+        super::RowKey::Key(key) => Ok(key),
+        super::RowKey::NoRow => Err(CoreError::NotFound(format!("no edge {edge:?}"))),
+        super::RowKey::Undecodable => Err(CoreError::Unavailable(
+            "cannot read the registered edge key".into(),
+        )),
+    }
 }
 
 /// The pending revokes, bounded when admitted by [`revoke_allow`].

@@ -2087,7 +2087,7 @@ fn suspended_registrations_and_their_windows_stay_bounded_while_an_id_cant_be_re
 
 /// Holds every reader of core.db (once this returns) until the returned sender is dropped, 30 s at
 /// most: what reads it waits.
-async fn hold_readers(c: &common::Core) -> tokio::sync::watch::Sender<()> {
+pub(super) async fn hold_readers(c: &common::Core) -> tokio::sync::watch::Sender<()> {
     let readers = picket_core::db::DbOptions::core(c.dir.path()).readers;
     let (go, _) = tokio::sync::watch::channel(());
     let held = std::sync::Arc::new(tokio::sync::Semaphore::new(0));

@@ -97,6 +97,197 @@ async fn no_welcome_for_the_key(ws: &mut common::edge::Ws) {
     assert_eq!(e.close_code(), Some(1008), "closed for the key: {e:?}");
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_replacement_can_fetch_policy_before_its_first_hello() {
+    let (c, _dir, _) = super::super::release::core_with_releases(&[picket_api::VERSION]).await;
+    let old = FakeEdge::registered(&c, "edge-a").await;
+    let mut h = hello("below-floor");
+    h["edge_version"] = json!("0.0.0");
+    let (_ws, _) = old.session(h).await;
+    let publisher = &c.state.edges.publisher;
+    common::settled(&c).await;
+    assert_eq!(old.manifest(None).await.2["config"], Value::Null);
+
+    let new = FakeEdge::new(&c, "edge-a");
+    replace_key(&c, &old.id, &new.fingerprint).await;
+    // The previous withdrawal may still be cached while the key change is queued.
+    let (first, other) = tokio::join!(new.manifest(None), new.manifest(None));
+    assert_eq!(first, other);
+    let (status, _, policy) = first;
+    assert_eq!(status, 200);
+    assert!(policy["config"].is_string(), "{policy}");
+    assert!(policy["release"].is_null());
+    publisher.render(&c.state, None).await.unwrap();
+    assert_eq!(new.manifest(None).await.2["config"], policy["config"]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_replacement_needs_its_own_hello_for_an_install() {
+    use picket_core::edges::requests::install_now;
+
+    let (c, _dir, _) = super::super::release::core_with_releases(&[picket_api::VERSION]).await;
+    let old = FakeEdge::registered(&c, "edge-a").await;
+    let (_ws, _) = old.session(hello("original")).await;
+    c.state.edges.publisher.render(&c.state, None).await.unwrap();
+    let original = old.manifest(None).await.2;
+    assert!(original["release"].is_object());
+    let path = format!("/edges/{}/config", old.id);
+    assert_eq!(common::bundles::get(&c, &path).await.1["manifest"], original);
+
+    let new = FakeEdge::new(&c, "edge-a");
+    replace_key(&c, &old.id, &new.fingerprint).await;
+    // The preview may be empty or already refreshed, but the old offer is gone.
+    let (code, preview) = common::bundles::get(&c, &path).await;
+    assert_eq!(code, reqwest::StatusCode::OK);
+    assert!(preview["manifest"]["release"].is_null(), "{preview}");
+    let err = install_now(&c.state, &old.id, false).await.unwrap_err();
+    assert!(err.to_string().contains("architecture is unknown"), "{err}");
+    let status = picket_core::edges::status::view(&c.state, &old.id).await.unwrap();
+    assert!(status.hello.is_none() && status.release.is_none());
+    assert!(status.release_state.running.is_none() && status.release_state.offered.is_none());
+    assert!(new.manifest(None).await.2["release"].is_null());
+
+    let mut h = hello("replacement");
+    h["edge_version"] = json!("999.0.0");
+    let (_new_ws, _) = new.session(h).await;
+    assert!(matches!(
+        install_now(&c.state, &old.id, false).await,
+        Err(picket_core::error::CoreError::ConflictCode("would_downgrade", _))
+    ));
+    let id = install_now(&c.state, &old.id, true).await.unwrap();
+    c.state.edges.publisher.render(&c.state, None).await.unwrap();
+    let request = &new.manifest(None).await.2["requests"]["install_now"];
+    assert_eq!(request["id"], id);
+    assert_eq!(request["downgrade_from"], "999.0.0");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_replacement_install_survives_a_render_waiting_for_requests() {
+    use picket_core::edges::{publish::SharedInputs, render, requests::install_now};
+
+    let (c, _dir, _) = super::super::release::core_with_releases(&[picket_api::VERSION]).await;
+    let old = FakeEdge::registered(&c, "edge-a").await;
+    let mut h = hello("original");
+    h["arch"] = json!("aarch64");
+    let (_ws, _) = old.session(h).await;
+    common::settled(&c).await;
+    let model = c.state.config.model().await.unwrap();
+    let shared = SharedInputs::load(&c.state, &model).await.unwrap();
+    let publisher = &c.state.edges.publisher;
+
+    // Pause the old render at its request read. Only poll it again once the
+    // replacement has requested the x86_64 release.
+    let readers = super::csr::hold_readers(&c).await;
+    let inputs = publisher.edge_state(&c.state, &model.edges[&old.id], &shared);
+    tokio::pin!(inputs);
+    tokio::select! {
+        biased;
+        _ = &mut inputs => panic!("the request read should be waiting"),
+        () = std::future::ready(()) => {}
+    }
+    drop(readers);
+    let new = FakeEdge::new(&c, "edge-a");
+    replace_key(&c, &old.id, &new.fingerprint).await;
+    let (_new_ws, _) = new.session(hello("replacement")).await;
+    let id = install_now(&c.state, &old.id, false).await.unwrap();
+    let inputs = inputs.await.unwrap();
+    assert_eq!(inputs.requests.install_now.as_ref().unwrap().id, id);
+    let stale = render(&model, &old.id, &inputs).unwrap();
+    assert!(!stale.retire.iter().any(|r| r.request_id == id));
+    assert!(stale.manifest.requests.install_now.is_none());
+    publisher.render(&c.state, None).await.unwrap();
+    assert_eq!(new.manifest(None).await.2["requests"]["install_now"]["id"], id);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_replaced_key_cannot_publish_for_its_successor() {
+    use axum::extract::{Path, State};
+    use axum::http::{HeaderMap, Method, StatusCode};
+    use picket_core::edge_api::{EdgePeer, objects};
+
+    let c = common::start_core(plain()).await;
+    let old = FakeEdge::registered(&c, "edge-a").await;
+    let new = FakeEdge::new(&c, "edge-a");
+    replace_key(&c, &old.id, &new.fingerprint).await;
+    common::settled(&c).await;
+    let publisher = &c.state.edges.publisher;
+    let before = publisher.current(&old.id).unwrap();
+    // Add new work without triggering a render. Dispatch a request whose
+    // authentication completed before the key change, bypassing fresh admission.
+    let edge = old.id.clone();
+    c.state
+        .db
+        .write(move |db| {
+            db.execute(
+                "INSERT INTO edge_requests(edge_id, kind, request_id, requested_at)
+             VALUES (?1, 'flush_dns', '0123456789abcdef', ?2)",
+                [edge, picket_core::clock::host_now_ts()],
+            )?;
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
+        .unwrap();
+    let peer = EdgePeer {
+        edge_id: old.id.clone(),
+        edge_name: old.name,
+        fingerprint: old.fingerprint,
+        addr: "127.0.0.1:12345".parse().unwrap(),
+    };
+    let response = objects::handle(
+        State(c.state.clone()),
+        axum::Extension(peer),
+        Method::GET,
+        Path(format!("configs/{}.json", old.fp_path)),
+        HeaderMap::new(),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    assert_eq!(publisher.current(&old.id).unwrap().id, before.id);
+    publisher.render(&c.state, None).await.unwrap();
+    assert_ne!(publisher.current(&old.id).unwrap().id, before.id);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_replacement_cannot_inherit_an_install_waiting_for_the_writer() {
+    let (c, _dir, _) = super::super::release::core_with_releases(&[picket_api::VERSION]).await;
+    let old = FakeEdge::registered(&c, "edge-a").await;
+    let (_ws, _) = old.session(hello("original")).await;
+    // Drain the hello's publication before counting submissions to the writer.
+    common::settled(&c).await;
+    let key = FakeEdge::new(&c, "edge-a").fingerprint;
+    let id = old.id.clone();
+    // Queue the key change first. The install can still read the old key
+    // until we let the writer commit the replacement.
+    let (go, held) = common::hold_writer(&c).await;
+    let queued = c.state.db.pending_writes();
+    let change = c.state.db.write(move |db| {
+        let changed = db.execute("UPDATE edges SET key_sha256 = ?1 WHERE id = ?2", [key, id])?;
+        Ok::<_, anyhow::Error>(changed)
+    });
+    let install = picket_core::edges::requests::install_now(&c.state, &old.id, false);
+    let release = async {
+        common::wait::poll("both writes queued", || async {
+            c.state.db.pending_writes() >= queued + 2
+        })
+        .await;
+        go.send(()).unwrap();
+    };
+    let (changed, result, (), ()) = tokio::join!(biased; change, install, release, held);
+    assert_eq!(changed.unwrap(), 1);
+    let err = result.unwrap_err();
+    assert!(
+        matches!(&err, picket_core::error::CoreError::Conflict(message) if message.contains("edge key changed")),
+        "{err}"
+    );
+    let request: Option<String> = q1(
+        &c,
+        "SELECT request_id FROM edge_requests WHERE edge_id = ?1 AND kind = 'install_now'",
+        vec![old.id],
+    )
+    .await;
+    assert!(request.is_none());
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_key_change_or_a_deletion_ends_waiting_and_open_sessions() {
     // api.md §1 Key change (A1): the old key stops working at once, for a session already up and

@@ -777,12 +777,11 @@ async fn edge_config(
     ApiPath(id): ApiPath<String>,
 ) -> ApiResult<Json<ConfigPreview>> {
     let m = s.config.model().await?;
-    if !m.edges.contains_key(&id) {
+    let Some(edge) = m.edges.get(&id) else {
         return Err(ApiError::not_found(format!("no edge {id:?}")));
-    }
+    };
     let publisher = &s.edges.publisher;
-    // The manifest and the decision that explains it, read together (`Publisher::served`).
-    let (served, decision) = publisher.served(&id);
+    let (served, decision) = publisher.served_for(&id, &edge.key).unwrap_or_default();
     if served.is_none() && decision.held.is_none() {
         // A read asks the same background publisher as a config change. In particular, a
         // whole-pass render failure must leave this nothing-served view available.

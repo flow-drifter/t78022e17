@@ -1092,6 +1092,16 @@ impl Hub {
             .unwrap_or_default()
     }
 
+    /// A key replacement keeps the edge ID and its history. Only use the
+    /// last hello for device capabilities if it came from this registration.
+    pub(super) fn live_with_hello_for(&self, edge: &str, fingerprint: &str) -> EdgeLive {
+        let mut live = self.live(edge);
+        if live.hello_key.as_deref() != Some(fingerprint) {
+            live.hello = None;
+        }
+        live
+    }
+
     /// The root of the certificate `edge` last reported its managed listener `listener` serves
     /// ([`EdgeLive::cert_roots`]), read in place: the LAN CA's per-listener views and the DNSSEC
     /// validator's choice of listener ask for every listener they consider, so they don't copy

@@ -1923,10 +1923,14 @@ pub async fn view(state: &SharedState, edge: &str) -> CoreResult<EdgeStatusView>
         .get(edge)
         .ok_or_else(|| CoreError::NotFound(format!("no edge {edge:?}")))?
         .clone();
-    let live = state.edges.hub.live(edge);
+    let live = state.edges.hub.live_with_hello_for(edge, &def.key);
     let now = state.clock.now();
     let current = crate::edges::interfaces::current(&live);
-    let (published, decision) = state.edges.publisher.served(edge);
+    let (published, decision) = state
+        .edges
+        .publisher
+        .served_for(edge, &def.key)
+        .unwrap_or_default();
     let (e1, applied) = (edge.to_string(), live.applied.clone());
     let offered = state.edges.releases.offer().map(|o| o.version);
     let (named, requests, events) = state

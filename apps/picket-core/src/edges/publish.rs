@@ -330,6 +330,8 @@ impl UpdateOnly {
 /// The publisher's last decision for one edge, from its latest render of it.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Decision {
+    /// The registration used to decide the offer and any policy hold.
+    fingerprint: String,
     /// Set while core keeps serving the edge an older config.
     pub held: Option<Held>,
     /// Bundles its budgets keep on an older version or out (bundles.md §2 Budget).
@@ -371,7 +373,7 @@ impl Decision {
     /// The budgets' decision for an edge. While it holds, an edge core serves keeps its config
     /// and targets, and its secrets, release offer and requests still go out (decision record
     /// 0131); an edge core serves nothing yet waits for its first manifest.
-    fn of_budget(has_current: bool, r: &crate::compiler::budget::Resolved) -> Self {
+    fn of_budget(fingerprint: &str, has_current: bool, r: &crate::compiler::budget::Resolved) -> Self {
         let still = if has_current {
             " Secrets and requests still go out."
         } else {
@@ -413,6 +415,7 @@ impl Decision {
             })
             .collect();
         Decision {
+            fingerprint: fingerprint.to_owned(),
             held,
             kept,
             update: None,
@@ -578,6 +581,17 @@ impl Publisher {
         }
     }
 
+    /// A key replacement can precede the debounced render that clears the
+    /// previous device's withdrawal or architecture-specific offer.
+    pub(crate) fn served_for(
+        &self,
+        edge: &str,
+        fingerprint: &str,
+    ) -> Option<(Option<Arc<Published>>, Decision)> {
+        let (policy, decision) = self.served(edge);
+        (decision.fingerprint == fingerprint).then_some((policy, decision))
+    }
+
     /// Pair the update with the last usable policy when possible. Otherwise
     /// publish just the update and leave the stored policy intact.
     fn hold(
@@ -739,11 +753,12 @@ impl Publisher {
         shared: &SharedInputs,
     ) -> CoreResult<EdgeState> {
         let edge = &def.id;
-        let live = state.edges.hub.live(edge);
-        let hello = live
-            .hello
-            .as_ref()
-            .filter(|_| live.hello_key.as_ref() == Some(&def.key));
+        // An install requires a matching hello. Read requests first so a new
+        // install cannot be judged against a hello sampled before it existed.
+        // Retirement checks the request ID for writes after this read.
+        let requests = super::requests(&state.db, &state.clock, edge).await?;
+        let live = state.edges.hub.live_with_hello_for(edge, &def.key);
+        let hello = live.hello.as_ref();
         let bundle_heads = shared.bundle_heads.clone();
         Ok(EdgeState {
             lookup_modules: hello.map(|h| h.lookup_modules.clone()),
@@ -754,7 +769,7 @@ impl Publisher {
                 version: hello.map(|h| h.edge_version.clone()),
                 arch: hello.map(|h| h.arch.clone()),
             },
-            requests: crate::edges::requests(&state.db, &state.clock, edge).await?,
+            requests,
             secrets: shared.secrets.clone(),
             lanca_root: Some(shared.lanca_root.clone()),
         })
@@ -765,7 +780,16 @@ impl Publisher {
     /// failures loading shared inputs or committing the publication still fail the whole pass.
     pub async fn render(&self, state: &SharedState, only: Option<BTreeSet<String>>) -> CoreResult<()> {
         let _serial = self.render_lock.lock().await;
-        let (model, revision) = state.config.model_at_revision().await?;
+        self.render_locked(state, state.config.model_at_revision().await?, only)
+            .await
+    }
+
+    async fn render_locked(
+        &self,
+        state: &SharedState,
+        (model, revision): (crate::config::Model, i64),
+        only: Option<BTreeSet<String>>,
+    ) -> CoreResult<()> {
         let shared = SharedInputs::load(state, &model).await?;
         let mut failed = None;
         let mut changed: Vec<Candidate> = Vec::new();
@@ -794,6 +818,7 @@ impl Publisher {
                 .and_then(crate::instance::unsupported_release)
             {
                 let decision = Decision {
+                    fingerprint: def.key.clone(),
                     held: Some(Held {
                         reason: HeldReason::UnsupportedRelease,
                         message: format!(
@@ -825,18 +850,13 @@ impl Publisher {
                 &shared.overlay_parts,
             );
             for (b, parts) in &resolved.compact {
-                compact
-                    .entry(b.clone())
-                    .or_insert_with(|| (BTreeSet::new(), BTreeSet::new()))
-                    .0
-                    .extend(parts.iter().cloned());
-                if let Some(e) = compact.get_mut(b) {
-                    e.1.insert(def.name.clone());
-                }
+                let (requested, names) = compact.entry(b.clone()).or_default();
+                requested.extend(parts.iter().cloned());
+                names.insert(def.name.clone());
             }
             rebase_sets.extend(resolved.rebase_sets.iter().cloned());
             es.bundle_heads = resolved.heads.clone();
-            let decision = Decision::of_budget(current.is_some(), &resolved);
+            let decision = Decision::of_budget(&def.key, current.is_some(), &resolved);
             budgets.push((edge.clone(), resolved));
             let rendered = match (&decision.held, current.as_ref()) {
                 // Over its budgets (a bundle new to the edge, or the verdict directories): its
@@ -912,24 +932,8 @@ impl Publisher {
                     p.waiting_for_key,
                     p.config_revision,
                 );
-                if let Ok(mut cur) = self.current.lock() {
-                    if now != was {
-                        let mut q = (*p).clone();
-                        q.missing_heads.clone_from(&r.missing_heads);
-                        q.missing_verdict_sets.clone_from(&r.missing_verdict_sets);
-                        q.missing_secrets.clone_from(&r.missing_secrets);
-                        q.unavailable_secrets.clone_from(&r.unavailable_secrets);
-                        q.wanted_secrets.clone_from(&r.secrets);
-                        q.waiting_for_key = cand.waiting_for_key;
-                        q.config_revision = cand.config_revision;
-                        cur.objects.insert(edge.clone(), Arc::new(q));
-                    }
-                    // Returning to the same policy still replaces an update-only response.
-                    if cur.decisions.get(edge).is_some_and(|d| d.update.is_some()) {
-                        state.edges.hub.notify_changed(edge, &p.id);
-                    }
-                    cur.decisions.insert(edge.clone(), cand.decision);
-                }
+                let metadata_changed = now != was;
+                self.refresh_unchanged(state, &p, cand, metadata_changed);
                 continue;
             }
             // Its decision is recorded when the manifest is swapped in, after the commit.
@@ -977,6 +981,29 @@ impl Publisher {
             self.publish(state, changed, retire).await?;
         }
         failed.map_or(Ok(()), Err)
+    }
+
+    /// A fresh decision can belong to a new device even when the bytes match.
+    fn refresh_unchanged(&self, state: &AppState, p: &Published, cand: Candidate, metadata_changed: bool) {
+        let Ok(mut cur) = self.current.lock() else { return };
+        if metadata_changed {
+            let refreshed = Published {
+                missing_heads: cand.r.missing_heads,
+                missing_verdict_sets: cand.r.missing_verdict_sets,
+                missing_secrets: cand.r.missing_secrets,
+                unavailable_secrets: cand.r.unavailable_secrets,
+                wanted_secrets: cand.r.secrets,
+                waiting_for_key: cand.waiting_for_key,
+                config_revision: cand.config_revision,
+                ..p.clone()
+            };
+            cur.objects.insert(cand.edge.clone(), Arc::new(refreshed));
+        }
+        // Returning to the same policy still replaces an update-only response.
+        if cur.decisions.get(&cand.edge).is_some_and(|d| d.update.is_some()) {
+            state.edges.hub.notify_changed(&cand.edge, &p.id);
+        }
+        cur.decisions.insert(cand.edge, cand.decision);
     }
 
     /// Stores, swaps in and announces changed manifests, in one writer transaction (module
@@ -1112,15 +1139,28 @@ impl Publisher {
         &self,
         state: &SharedState,
         edge: &str,
+        fingerprint: &str,
     ) -> CoreResult<(Bytes, String, Option<String>, i64)> {
-        let (mut policy, mut decision) = self.served(edge);
-        if policy.is_none() && decision.update.is_none() {
-            self.render(state, Some(BTreeSet::from([edge.to_string()])))
-                .await?;
-            (policy, decision) = self.served(edge);
-        }
+        let (policy, decision) = match self.served_for(edge, fingerprint) {
+            Some(pair) => pair,
+            None => {
+                // A concurrent fetch or the publisher may have refreshed the
+                // registration while this request waited for the render lock.
+                let _serial = self.render_lock.lock().await;
+                if self.served_for(edge, fingerprint).is_none() {
+                    let (model, revision) = state.config.model_at_revision().await?;
+                    if model.edges.get(edge).is_none_or(|def| def.key != fingerprint) {
+                        return Err(CoreError::Forbidden("edge registration changed".into()));
+                    }
+                    self.render_locked(state, (model, revision), Some(BTreeSet::from([edge.to_string()])))
+                        .await?;
+                }
+                self.served_for(edge, fingerprint)
+                    .ok_or_else(|| CoreError::Forbidden("edge registration changed".into()))?
+            }
+        };
         // A new hello can arrive before the publisher has replaced its previous offer.
-        let live = state.edges.hub.live(edge);
+        let live = state.edges.hub.live_with_hello_for(edge, fingerprint);
         let update = if live
             .hello
             .as_ref()
@@ -1941,7 +1981,7 @@ mod tests {
             ..Default::default()
         };
         for has_current in [false, true] {
-            let held = Decision::of_budget(has_current, &resolved).held.unwrap();
+            let held = Decision::of_budget("key", has_current, &resolved).held.unwrap();
             assert_eq!(held.reason, HeldReason::OverBudget);
             assert!(
                 held.message.contains("9 MiB") && held.message.contains("budget of 8 MiB"),
