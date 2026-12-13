@@ -79,11 +79,11 @@ skip = [
     { crate = "getrandom@0.3.4", reason = "rand_core 0.9 under tungstenite 0.29" },
     { crate = "sha1@0.10.7", reason = "axum 0.8 and tungstenite 0.29; the workspace uses 0.11" },
     { crate = "base64@0.22.1", reason = "axum 0.8; the workspace uses 0.23" },
-    # The previous RustCrypto generation, from minisign 0.10's scrypt (a dev-dependency) and sha1 0.10.
-    { crate = "digest@0.10.7", reason = "sha1 0.10 and minisign 0.10 (dev) through scrypt" },
+    # The previous RustCrypto generation, from sha1 0.10 (axum 0.8 and tungstenite 0.29).
+    { crate = "digest@0.10.7", reason = "sha1 0.10" },
     { crate = "block-buffer@0.10.4", reason = "digest 0.10" },
-    { crate = "crypto-common@0.1.7", reason = "digest 0.10 and cipher 0.4 (scrypt, dev)" },
-    { crate = "cpufeatures@0.2.17", reason = "sha1 0.10 and sha2 0.10 (scrypt, dev)" },
+    { crate = "crypto-common@0.1.7", reason = "digest 0.10" },
+    { crate = "cpufeatures@0.2.17", reason = "sha1 0.10" },
     # Proc-macro crates are moving from syn 2 to syn 3 (build time only).
     { crate = "syn@2.0.119", reason = "proc-macros not yet on syn 3 (build time only)" },
     { crate = "synstructure@0.13.2", reason = "asn1-rs-derive, on syn 2 (build time only)" },

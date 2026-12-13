@@ -18,9 +18,9 @@ case "$tool:$platform" in
         url="https://github.com/EmbarkStudios/cargo-deny/releases/download/$version/cargo-deny-$version-x86_64-unknown-linux-musl.tar.gz"
         ;;
     cargo-zigbuild:Linux-x86_64)
-        version=0.24.1
+        version=0.25.0
         requested=${CARGO_ZIGBUILD_VERSION:-$version}
-        checksum=f09b180a517af0e4dd4bffc921bb88e5ab705452a9dd948c61e489b3020c68c2
+        checksum=f9cc0d0a3d055ff276f097bf5fe0c879c674f27f1bd815fced4bdb0937264cb8
         url="https://github.com/rust-cross/cargo-zigbuild/releases/download/v$version/cargo-zigbuild-x86_64-unknown-linux-musl.tar.xz"
         ;;
     cargo-nextest:Linux-x86_64)

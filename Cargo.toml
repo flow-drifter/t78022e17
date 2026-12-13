@@ -148,7 +148,7 @@ quick_cache = "0.7"
 arc-swap = "1.9"
 
 # storage
-rusqlite = { version = "0.43", features = ["bundled", "blob", "functions", "fallible_uint"] }
+rusqlite = { version = "0.44", features = ["bundled", "blob", "functions", "fallible_uint"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 # JSONPath (RFC 9535) for `json_match`; without `regex`, which the edge doesn't link
@@ -205,7 +205,7 @@ smallvec = "1.16"
 
 # dev
 tempfile = "3.27"
-minisign = "0.10"
+minisign = "0.11"
 # picket-wire allocation-budget tests (build-and-test.md §4): a counting global allocator
 stats_alloc = "0.1.10"
 allocation-counter = "0.8.1"

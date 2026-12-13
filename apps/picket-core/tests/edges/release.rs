@@ -51,7 +51,7 @@ fn write_release_of(
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_signed_release_is_offered_per_edge_and_served() {
-    let kp = minisign::KeyPair::generate_unencrypted_keypair().unwrap();
+    let kp = minisign::KeyPair::generate_unencrypted_keypair(minisign::KeyAlgorithm::Ed25519).unwrap();
     let rel = tempfile::tempdir().unwrap();
     let manifest = write_release(
         rel.path(),
@@ -250,8 +250,8 @@ async fn a_signed_release_is_offered_per_edge_and_served() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_bundled_release_failing_its_check_offers_nothing_and_alerts() {
-    let kp = minisign::KeyPair::generate_unencrypted_keypair().unwrap();
-    let other = minisign::KeyPair::generate_unencrypted_keypair().unwrap();
+    let kp = minisign::KeyPair::generate_unencrypted_keypair(minisign::KeyAlgorithm::Ed25519).unwrap();
+    let other = minisign::KeyPair::generate_unencrypted_keypair(minisign::KeyAlgorithm::Ed25519).unwrap();
     let rel = tempfile::tempdir().unwrap();
     // Signed by another key than core's release_keys.
     write_release(
@@ -357,7 +357,7 @@ async fn releases_nothing_offers_go_72_hours_after_they_stop_being_offered() {
     // every one a config core may still serve offers, drops the others' rows 72 h after
     // retention first found nothing offering them (never from `added_at`: a core rollback's own
     // release is old), then every blob nothing names. A blob another row still names stays.
-    let kp = minisign::KeyPair::generate_unencrypted_keypair().unwrap();
+    let kp = minisign::KeyPair::generate_unencrypted_keypair(minisign::KeyAlgorithm::Ed25519).unwrap();
     let rel = tempfile::tempdir().unwrap();
     let manifest = write_release(
         rel.path(),
@@ -476,7 +476,7 @@ async fn core_with_releases_on(
     versions: &[&str],
     time: Option<&picket_core::clock::ManualTime>,
 ) -> (common::Core, tempfile::TempDir, Vec<Vec<u8>>) {
-    let kp = minisign::KeyPair::generate_unencrypted_keypair().unwrap();
+    let kp = minisign::KeyPair::generate_unencrypted_keypair(minisign::KeyAlgorithm::Ed25519).unwrap();
     let rel = tempfile::tempdir().unwrap();
     let manifests = versions
         .iter()
@@ -827,8 +827,8 @@ async fn release_rows(c: &common::Core, version: &str) -> i64 {
 /// architecture at once; one the directory no longer holds goes.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_release_failing_on_one_architecture_registers_none_of_it() {
-    let kp = minisign::KeyPair::generate_unencrypted_keypair().unwrap();
-    let other = minisign::KeyPair::generate_unencrypted_keypair().unwrap();
+    let kp = minisign::KeyPair::generate_unencrypted_keypair(minisign::KeyAlgorithm::Ed25519).unwrap();
+    let other = minisign::KeyPair::generate_unencrypted_keypair(minisign::KeyAlgorithm::Ed25519).unwrap();
     let rel = tempfile::tempdir().unwrap();
     for arch in ["x86_64", "aarch64"] {
         write_release(
@@ -947,7 +947,7 @@ async fn a_release_failing_on_one_architecture_registers_none_of_it() {
 /// at the next registration.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_damaged_cached_release_blob_is_repaired_from_the_verified_manifest() {
-    let kp = minisign::KeyPair::generate_unencrypted_keypair().unwrap();
+    let kp = minisign::KeyPair::generate_unencrypted_keypair(minisign::KeyAlgorithm::Ed25519).unwrap();
     let rel = tempfile::tempdir().unwrap();
     let manifest = write_release(
         rel.path(),
@@ -996,7 +996,7 @@ async fn a_storage_failure_is_retried_until_the_release_is_offered_again() {
         eprintln!("skipped: root bypasses directory permissions");
         return;
     }
-    let kp = minisign::KeyPair::generate_unencrypted_keypair().unwrap();
+    let kp = minisign::KeyPair::generate_unencrypted_keypair(minisign::KeyAlgorithm::Ed25519).unwrap();
     let rel = tempfile::tempdir().unwrap();
     let manifest = write_release(
         rel.path(),
@@ -1085,7 +1085,7 @@ async fn a_storage_failure_is_retried_until_the_release_is_offered_again() {
     assert_eq!(restored["requests"]["install_now"]["id"], request);
 
     // A check's failure (another key's signature) is not a storage failure.
-    let other = minisign::KeyPair::generate_unencrypted_keypair().unwrap();
+    let other = minisign::KeyPair::generate_unencrypted_keypair(minisign::KeyAlgorithm::Ed25519).unwrap();
     write_release(
         rel.path(),
         "x86_64",
@@ -1104,8 +1104,8 @@ async fn a_storage_failure_is_retried_until_the_release_is_offered_again() {
 #[tokio::test(flavor = "multi_thread")]
 async fn failed_registrations_and_retention_leave_no_unnamed_release_files() {
     use picket_core::retention::RetentionHook as _;
-    let kp = minisign::KeyPair::generate_unencrypted_keypair().unwrap();
-    let other = minisign::KeyPair::generate_unencrypted_keypair().unwrap();
+    let kp = minisign::KeyPair::generate_unencrypted_keypair(minisign::KeyAlgorithm::Ed25519).unwrap();
+    let other = minisign::KeyPair::generate_unencrypted_keypair(minisign::KeyAlgorithm::Ed25519).unwrap();
     let rel = tempfile::tempdir().unwrap();
     let manifest = write_release(
         rel.path(),

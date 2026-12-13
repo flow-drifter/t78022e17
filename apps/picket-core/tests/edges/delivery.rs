@@ -790,7 +790,7 @@ async fn update_only_pin_ends_on_receipt_of_the_next_offer_without_releasing_pol
 async fn update_before_first_policy_survives_core_restart() {
     use picket_core::edges::publish::HeldReason;
 
-    let key = minisign::KeyPair::generate_unencrypted_keypair().unwrap();
+    let key = minisign::KeyPair::generate_unencrypted_keypair(minisign::KeyAlgorithm::Ed25519).unwrap();
     let dir = tempfile::tempdir().unwrap();
     super::release::write_release(
         dir.path(),

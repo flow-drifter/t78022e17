@@ -33,8 +33,8 @@ fn signed(keys: &KeyPair, bytes: &[u8]) -> io::Result<Manifest> {
 
 #[test]
 fn exact_bytes_determine_the_offer_across_signing_keys() {
-    let keys = KeyPair::generate_unencrypted_keypair().unwrap();
-    let other = KeyPair::generate_unencrypted_keypair().unwrap();
+    let keys = KeyPair::generate_unencrypted_keypair(minisign::KeyAlgorithm::Ed25519).unwrap();
+    let other = KeyPair::generate_unencrypted_keypair(minisign::KeyAlgorithm::Ed25519).unwrap();
     for arch in [ARCH, "x86_64"] {
         let doc = generate(VERSION, arch, payload).unwrap();
         assert_eq!(generate(VERSION, arch, payload).unwrap(), doc);
@@ -59,8 +59,8 @@ fn exact_bytes_determine_the_offer_across_signing_keys() {
 
 #[test]
 fn verify_bytes_and_signature_before_parsing_or_trusting_target() {
-    let keys = KeyPair::generate_unencrypted_keypair().unwrap();
-    let other = KeyPair::generate_unencrypted_keypair().unwrap();
+    let keys = KeyPair::generate_unencrypted_keypair(minisign::KeyAlgorithm::Ed25519).unwrap();
+    let other = KeyPair::generate_unencrypted_keypair(minisign::KeyAlgorithm::Ed25519).unwrap();
     let doc = generate(VERSION, ARCH, payload).unwrap();
     let sig = sign(&keys, &doc, COMMENT);
     let check = |doc: &[u8], sig: &str, keys: &[String], version: &str, arch: &str| {
@@ -86,7 +86,7 @@ fn verify_bytes_and_signature_before_parsing_or_trusting_target() {
 
 #[test]
 fn signed_but_invalid_documents_are_rejected() {
-    let keys = KeyPair::generate_unencrypted_keypair().unwrap();
+    let keys = KeyPair::generate_unencrypted_keypair(minisign::KeyAlgorithm::Ed25519).unwrap();
     let doc = generate(VERSION, ARCH, payload).unwrap();
     let original: Value = serde_json::from_slice(&doc).unwrap();
     let reject = |doc: Value| {
@@ -129,7 +129,7 @@ fn signed_but_invalid_documents_are_rejected() {
 
 #[test]
 fn files_are_bound_to_their_name_and_release_and_checked_through_eof() {
-    let keys = KeyPair::generate_unencrypted_keypair().unwrap();
+    let keys = KeyPair::generate_unencrypted_keypair(minisign::KeyAlgorithm::Ed25519).unwrap();
     let doc = generate(VERSION, ARCH, payload).unwrap();
     let manifest = signed(&keys, &doc).unwrap();
     for target in BINARIES {

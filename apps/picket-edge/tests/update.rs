@@ -41,7 +41,7 @@ fn payload(name: &str) -> Vec<u8> {
 }
 
 fn release(signed_as: &str) -> (Release, Vec<u8>) {
-    let kp = minisign::KeyPair::generate_unencrypted_keypair().unwrap();
+    let kp = minisign::KeyPair::generate_unencrypted_keypair(minisign::KeyAlgorithm::Ed25519).unwrap();
     let arch = std::env::consts::ARCH;
     let manifest =
         picket_release::generate(signed_as, arch, |name| Ok(std::io::Cursor::new(payload(name)))).unwrap();
