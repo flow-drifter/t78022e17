@@ -8,6 +8,8 @@
 //!   against the last batch core acknowledged ([`Tracker`]): an `observed` event for each MAC
 //!   that is new or moved, a `disconnected` one for each MAC no longer listed. After a restart
 //!   the base is empty, so every MAC is sent once; core drops events that repeat a MAC's state.
+//!   Without a base the batch also lists every MAC the read showed ([`snapshot_macs`]), so core
+//!   marks as departed those it still holds connected that left while no base was kept.
 //! - **History events**: the controller's event list (`api/s/<site>/stat/event`), newest first,
 //!   in pages of [`HISTORY_PAGE`], for wireless connects, roams and disconnects (event times in
 //!   milliseconds), and the wired port timeline ([`super::ports`]) for cable moves. The event
@@ -297,6 +299,15 @@ pub fn snapshot_events(
     out
 }
 
+/// Every MAC of a complete read's `now` when there is no `base` to diff against (module docs):
+/// held places included, since core keeps their port event's place rather than a departure.
+pub fn snapshot_macs(
+    base: Option<&BTreeMap<String, Place>>,
+    now: &BTreeMap<String, Place>,
+) -> Option<Vec<String>> {
+    base.is_none().then(|| now.keys().cloned().collect())
+}
+
 /// Where the next history read of a site starts, and the gap an absence longer than the
 /// backfill leaves (module docs).
 pub fn history_start(cursor: Option<crate::state::HistoryCursor>, now_ms: i64) -> (i64, Option<TopologyGap>) {
@@ -355,7 +366,7 @@ pub fn combine(since_ms: i64, now_ms: i64, list: Option<History>, ports: Ports) 
 }
 
 /// How long after a port event a snapshot place that contradicts it is held back.
-pub const PORT_LAG_MS: i64 = 15 * 60_000;
+pub use picket_api::unifi::PORT_LAG_MS;
 /// Most MACs whose latest port event a site remembers.
 const MAX_RECENT_PORTS: usize = 4096;
 
@@ -872,6 +883,17 @@ mod tests {
             ["aa:00:00:00:00:03"],
             "only what no port event contradicts"
         );
+        // Without a base the batch still names every MAC the read showed, held ones included,
+        // so core marks none of them departed; with one, the diff carries the departures.
+        assert_eq!(
+            snapshot_macs(None, &now).unwrap(),
+            ["aa:00:00:00:00:01", "aa:00:00:00:00:02", "aa:00:00:00:00:03"]
+        );
+        assert_eq!(snapshot_macs(Some(&base), &now), None);
+        let mut b = batch("b1".into(), "g1", "s1", Some(("r1", at, ev)), None, None);
+        b.snapshot_macs = snapshot_macs(None, &now);
+        assert_eq!(b.check(), Ok(()));
+        assert_eq!(b.snapshot_macs.as_ref().map(Vec::len), Some(3));
         t.acknowledged("g1", "s1", now.clone(), held);
         let b = t.base("g1", "s1").unwrap();
         assert_eq!(b["aa:00:00:00:00:01"].uplink.port, Some(4));

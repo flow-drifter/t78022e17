@@ -510,6 +510,9 @@ pub const MAX_HISTORY_PAGES: usize = 8;
 pub const SNAPSHOT_GAP_MS: i64 = 15 * 60_000;
 /// Events this close to a query (either way) can't be ordered against it: clocks differ.
 pub const CLOCK_TOLERANCE_MS: i64 = 5_000;
+/// How long the controller's active lists can lag its history: a read within this time after a
+/// port or connect event may still show the device's old place, or not show it yet.
+pub const PORT_LAG_MS: i64 = 15 * 60_000;
 /// Most devices an event-time context lists as sharing a port.
 pub const MAX_NEIGHBOURS: usize = 16;
 /// Most uplink hops an event-time context follows.
@@ -636,6 +639,14 @@ pub struct Topology {
     pub snapshot_read: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub snapshot_ms: Option<i64>,
+    /// Every MAC the snapshot's read listed as an active client or connected device, sorted,
+    /// when the edge has no acknowledged snapshot to diff against (after a restart or under a
+    /// new generation) and so can't send departures. Core marks as disconnected at
+    /// `snapshot_ms` each MAC it holds as connected that this list leaves out, except one whose
+    /// last change is a history event within [`PORT_LAG_MS`] before the read, which the read may
+    /// not show yet. `None` when the snapshot events are a diff (they carry the departures).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub snapshot_macs: Option<Vec<String>>,
     /// The interval the history in this batch covers in full: every change the controller
     /// recorded in it is here, or was in an earlier batch.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -677,6 +688,17 @@ impl Topology {
             && !is_object_id(r)
         {
             return Err("snapshot_read: not an id".into());
+        }
+        if let Some(macs) = &self.snapshot_macs {
+            if self.snapshot_ms.is_none() {
+                return Err("snapshot_macs: only with a snapshot".into());
+            }
+            if macs.len() > MAX_TOPOLOGY_EVENTS {
+                return Err(format!("snapshot_macs: over {MAX_TOPOLOGY_EVENTS}"));
+            }
+            if let Some(m) = macs.iter().find(|m| !is_mac(m)) {
+                return Err(format!("snapshot_macs: {m:?} is not a lowercase MAC"));
+            }
         }
         match (self.history_from_ms, self.history_to_ms) {
             (Some(f), Some(t)) if f > t => return Err("history: from after to".into()),

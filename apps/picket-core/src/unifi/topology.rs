@@ -5,10 +5,13 @@
 //!   attached, kept once by the edge's event key; an event that repeats the MAC's state at its
 //!   time adds nothing, so overlapping, repeated and resumed reads leave the same rows. The
 //!   intervals the history was read in full, and snapshots at most [`SNAPSHOT_GAP_MS`] apart,
-//!   are `unifi_topology_spans`; what the edge couldn't read is `unifi_topology_gaps`.
+//!   are `unifi_topology_spans`; what the edge couldn't read is `unifi_topology_gaps`. A
+//!   snapshot the edge couldn't diff (`snapshot_macs`) marks as departed each connected MAC the
+//!   read didn't list ([`departed`]).
 //! - **Retention** (`crate::retention`): rows older than the query-log window go, except each
-//!   MAC's last one before it, its state at the window's start. Nothing outlives the window but
-//!   that state and the contexts alerts keep.
+//!   MAC's last one before it (its state at the window's start) and last snapshot, while the
+//!   MAC is still in use: it has rows in the window, or it is connected and the site's topology
+//!   is still collected. Nothing else outlives the window but the contexts alerts keep.
 //! - **Generations**: a batch is stored only under the controller generation in force when it
 //!   arrives (checked in the storing transaction), and rows, spans and gaps keep it. Every join
 //!   stays within one generation, so a new controller reusing site and MAC ids never joins
@@ -48,8 +51,8 @@ use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use picket_api::unifi::{
-    CLOCK_TOLERANCE_MS, MAX_INVENTORY_BYTES, MAX_NEIGHBOURS, MAX_PARENTS, SNAPSHOT_GAP_MS, Topology,
-    TopologyAck, TopologyEvent, TopologyKind, TopologySource,
+    CLOCK_TOLERANCE_MS, MAX_INVENTORY_BYTES, MAX_NEIGHBOURS, MAX_PARENTS, PORT_LAG_MS, SNAPSHOT_GAP_MS,
+    Topology, TopologyAck, TopologyEvent, TopologyKind, TopologySource,
 };
 use rusqlite::{Connection, OptionalExtension, params};
 use schemars::JsonSchema;
@@ -374,6 +377,9 @@ pub fn store_batch(c: &Connection, t: &Topology, now_ms: i64) -> rusqlite::Resul
         }
         ack.stored += 1;
     }
+    if let (Some(read), Some(at), Some(macs)) = (&t.snapshot_read, t.snapshot_ms, &t.snapshot_macs) {
+        ack.stored += departed(c, scope, read, at, macs, &received)?;
+    }
     if let Some(at) = t.snapshot_ms {
         add_span(c, scope, "snapshot", at, at, SNAPSHOT_GAP_MS)?;
     }
@@ -403,6 +409,56 @@ pub fn store_batch(c: &Connection, t: &Topology, now_ms: i64) -> rusqlite::Resul
         }
     }
     Ok(ack)
+}
+
+/// Marks as disconnected at `at_ms` each MAC whose state then is connected but that the complete
+/// read `read` didn't list (`macs`, every MAC it listed): the edge had no snapshot to diff
+/// against, so it couldn't send their departures. A MAC whose last change is a history event
+/// within [`PORT_LAG_MS`] before the read is left as it is: the read may not show it yet.
+fn departed(
+    c: &Connection,
+    s: Scope<'_>,
+    read: &str,
+    at_ms: i64,
+    macs: &[String],
+    received: &str,
+) -> rusqlite::Result<u32> {
+    let listed: BTreeSet<&str> = macs.iter().map(String::as_str).collect();
+    let connected: Vec<(String, bool)> = c
+        .prepare_cached(
+            "SELECT t.mac, t.device FROM unifi_topology t WHERE t.generation = ?1 AND t.site_id = ?2 AND t.at_ms < ?3
+               AND t.kind != 'disconnected' AND NOT (t.source = 'history' AND t.at_ms >= ?3 - ?4)
+               AND NOT EXISTS (SELECT 1 FROM unifi_topology n WHERE n.generation = t.generation
+                 AND n.site_id = t.site_id AND n.mac = t.mac AND n.at_ms <= ?3
+                 AND (n.at_ms > t.at_ms OR (n.at_ms = t.at_ms AND n.id > t.id)))",
+        )?
+        .query_map(params![s.generation, s.site, at_ms, PORT_LAG_MS], |r| {
+            Ok((r.get(0)?, r.get::<_, i64>(1)? != 0))
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    let mut stored = 0;
+    for (mac, device) in connected {
+        if listed.contains(mac.as_str()) {
+            continue;
+        }
+        stored += c
+            .prepare_cached(
+                "INSERT OR IGNORE INTO unifi_topology(generation, site_id, event_key, at_ms, at, mac, kind, source,
+                    device, clock_ahead, received_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'disconnected', 'snapshot', ?7, 0, ?8)",
+            )?
+            .execute(params![
+                s.generation,
+                s.site,
+                format!("s:{read}:{mac}"),
+                at_ms,
+                ts_ms(at_ms),
+                mac,
+                device,
+                received
+            ])?;
+    }
+    Ok(u32::try_from(stored).unwrap_or(u32::MAX))
 }
 
 /// Adds `[from, to]` to the scope's spans of `kind`, merged with every span within `join` of it.
@@ -946,7 +1002,7 @@ pub fn store_membership(
         let mut g: Vec<&str> = cl.groups.iter().map(String::as_str).collect();
         g.sort_unstable();
         g.dedup();
-        now.insert(cl.mac.clone(), (g.join(" "), cl.icon.clone()));
+        now.insert(cl.mac.clone(), (g.join(" "), cl.icon.clone(), true));
     }
     let mut tags: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
     for t in &site.tags {
@@ -958,29 +1014,31 @@ pub fn store_membership(
         let mut t = tags.remove(d.mac.as_str()).unwrap_or_default();
         t.sort_unstable();
         t.dedup();
-        now.insert(d.mac.clone(), (t.join(" "), d.icon.clone()));
+        now.insert(d.mac.clone(), (t.join(" "), d.icon.clone(), true));
     }
-    let last: BTreeMap<String, (String, Option<String>)> = c
+    let last: BTreeMap<String, (String, Option<String>, bool)> = c
         .prepare_cached(
-            "SELECT mac, objects, icon FROM (SELECT mac, objects, icon, row_number() OVER (PARTITION BY mac
+            "SELECT mac, objects, icon, listed FROM (SELECT mac, objects, icon, listed, row_number() OVER (PARTITION BY mac
                  ORDER BY at_ms DESC, id DESC) AS n FROM unifi_membership WHERE generation = ?1 AND site_id = ?2)
              WHERE n = 1",
         )?
-        .query_map(params![generation, site.id], |r| Ok((r.get(0)?, (r.get(1)?,r.get(2)?))))?
+        .query_map(params![generation, site.id], |r| {
+            Ok((r.get(0)?, (r.get(1)?, r.get(2)?, r.get::<_, i64>(3)? != 0)))
+        })?
         .collect::<rusqlite::Result<_>>()?;
     for mac in last.keys() {
         now.entry(mac.clone()).or_default();
     }
     let at = ts_ms(at_ms);
     let mut insert = c.prepare_cached(
-        "INSERT INTO unifi_membership(generation, site_id, mac, at_ms, at, read_id, objects, icon)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        "INSERT INTO unifi_membership(generation, site_id, mac, at_ms, at, read_id, objects, icon, listed)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
     )?;
     let mut changed = 0;
     for (mac, value) in now {
         if last.get(&mac) != Some(&value) {
             changed += insert.execute(params![
-                generation, site.id, mac, at_ms, at, read_id, value.0, value.1
+                generation, site.id, mac, at_ms, at, read_id, value.0, value.1, value.2
             ])?;
         }
     }
