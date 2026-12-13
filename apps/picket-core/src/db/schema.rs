@@ -103,9 +103,13 @@ pub struct Schema {
 /// `last_nudge_message`), and `trigger_state_json` is gone.
 /// Version 35: `crosscheck_queue` and `crosscheck_seen` are keyed by check too (#273).
 /// Version 36: edge releases name the manifest and its three executable blobs.
+/// Version 37: the UniFi integration (#729): the controller (`unifi_controller`), its reads
+/// (`unifi_reads`), each site's last complete read (`unifi_sites`), bindings of networks, client
+/// groups and device tags to profiles (`unifi_bindings`), the assignments issued to edges
+/// (`unifi_assignments`, `unifi_edge_state`) and controller writes (`unifi_writes`).
 pub const CORE: Schema = Schema {
     name: "core.db",
-    version: 36,
+    version: 37,
     sql: CORE_SQL,
 };
 
@@ -2138,6 +2142,122 @@ CREATE TABLE preset_pending (
     detail TEXT,
     created_at TEXT NOT NULL
 ) STRICT;
+
+-- UniFi (#729) ---------------------------------------------------------------------------
+-- The controller the designated edge (edge_id) reads and writes; one row at most. The API key
+-- is the secret api_key_secret names: never stored here.
+CREATE TABLE unifi_controller (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    edge_id TEXT NOT NULL,
+    url TEXT NOT NULL,
+    api_key_secret TEXT NOT NULL,
+    trust_store_id TEXT,
+    pin_sha256 TEXT,
+    writes INTEGER NOT NULL,
+    refresh_s INTEGER NOT NULL,
+    max_age_s INTEGER NOT NULL,
+    updated_at TEXT NOT NULL
+) STRICT;
+
+-- The controller reads the designated edge sent: the newest, and each a site snapshot rests
+-- on, are kept. observed_at is the edge's time, never later than received_at.
+CREATE TABLE unifi_reads (
+    read_id TEXT PRIMARY KEY,
+    edge_id TEXT NOT NULL,
+    started_at TEXT NOT NULL,
+    observed_at TEXT NOT NULL,
+    received_at TEXT NOT NULL,
+    complete INTEGER NOT NULL,
+    version TEXT,
+    role TEXT NOT NULL,
+    cap_groups INTEGER NOT NULL,
+    cap_tags INTEGER NOT NULL,
+    cap_adoption INTEGER NOT NULL,
+    cap_port_history INTEGER NOT NULL,
+    cap_nat INTEGER NOT NULL,
+    cap_writes INTEGER NOT NULL,
+    error_code TEXT,
+    error_detail TEXT
+) STRICT;
+CREATE INDEX unifi_reads_received ON unifi_reads(received_at);
+
+-- Each site's last complete read: the snapshot assignments are built from. body_json is the
+-- site's lists as read (`unifi::SiteInventory`).
+CREATE TABLE unifi_sites (
+    site_id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    descr TEXT NOT NULL,
+    read_id TEXT NOT NULL,
+    observed_at TEXT NOT NULL,
+    body_json TEXT NOT NULL
+) STRICT;
+
+-- A network, client group or device tag of an edge's site mapped to a profile, by the object's
+-- controller id (a rename keeps it). name_at_bind: the object's name when bound. A network has
+-- one profile (additional = 0) and any number of additional ones; a group or tag one profile.
+CREATE TABLE unifi_bindings (
+    id TEXT PRIMARY KEY,
+    edge_id TEXT NOT NULL,
+    site_id TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    object_id TEXT NOT NULL,
+    profile_id TEXT NOT NULL,
+    additional INTEGER NOT NULL DEFAULT 0,
+    ctag TEXT,
+    name_at_bind TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+) STRICT;
+CREATE UNIQUE INDEX unifi_bindings_object ON unifi_bindings(edge_id, kind, object_id, profile_id);
+CREATE UNIQUE INDEX unifi_bindings_primary ON unifi_bindings(edge_id, kind, object_id) WHERE additional = 0;
+CREATE INDEX unifi_bindings_profile ON unifi_bindings(profile_id);
+
+-- The assignments core issued (`assignments/<fp>/<id>.json`), as served: assignment_id is the
+-- BLAKE3 of body_json. Kept while an edge may still fetch or report one (query-log retention
+-- after last use), for replay.
+CREATE TABLE unifi_assignments (
+    edge_id TEXT NOT NULL,
+    assignment_id TEXT NOT NULL,
+    site_id TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    last_used_at TEXT,
+    body_json TEXT NOT NULL,
+    PRIMARY KEY (edge_id, assignment_id)
+) STRICT, WITHOUT ROWID;
+
+-- Per integrated edge: the assignment issued now with the read its lease rests on, and the one
+-- the edge last reported applying (`have.assignment`).
+CREATE TABLE unifi_edge_state (
+    edge_id TEXT PRIMARY KEY,
+    assignment_id TEXT,
+    read_id TEXT,
+    observed_at TEXT,
+    issued_at TEXT,
+    applied_id TEXT,
+    applied_at TEXT
+) STRICT;
+
+-- Controller writes requested from the UI, listed in the designated edge's manifest while
+-- `requested` and younger than the write lifetime; then `accepted`, `verified` or `failed` as
+-- the edge reports, and `verified` once a complete read shows it. op_json: the `unifi::WriteOp`.
+CREATE TABLE unifi_writes (
+    write_id TEXT PRIMARY KEY,
+    site_id TEXT NOT NULL,
+    edge_id TEXT NOT NULL,
+    op_kind TEXT NOT NULL,
+    target TEXT NOT NULL,
+    op_json TEXT NOT NULL,
+    requested_at TEXT NOT NULL,
+    state TEXT NOT NULL,
+    error_code TEXT,
+    error_detail TEXT,
+    created_object TEXT,
+    reported_at TEXT,
+    -- The complete read that first showed the write's effect.
+    verified_read_id TEXT,
+    verified_observed_at TEXT
+) STRICT;
+CREATE INDEX unifi_writes_requested ON unifi_writes(requested_at);
 "#;
 
 /// `metrics.db`'s tables and indexes.
@@ -2294,6 +2414,13 @@ mod tests {
         "trial_pending",
         "trust_stores",
         "ui_account",
+        "unifi_assignments",
+        "unifi_bindings",
+        "unifi_controller",
+        "unifi_edge_state",
+        "unifi_reads",
+        "unifi_sites",
+        "unifi_writes",
         "upstream_groups",
         "upstreams",
         "verdict_set_blobs",

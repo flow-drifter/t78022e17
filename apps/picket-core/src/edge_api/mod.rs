@@ -241,6 +241,10 @@ pub fn router(state: SharedState) -> Router {
         .route(picket_api::edge_api::paths::SESSION, get(session::upgrade))
         .route(picket_api::edge_api::paths::LOGS, post(api::logs))
         .route(picket_api::edge_api::paths::CSR, post(api::csr))
+        .route(
+            picket_api::edge_api::paths::UNIFI_INVENTORY,
+            post(crate::unifi::ingest::inventory),
+        )
         .route("/objects/{*key}", any(objects::handle))
         .fallback(|| async { api::error(StatusCode::NOT_FOUND, "not_found", "no such edge API path") })
         .layer(axum::middleware::from_fn_with_state(state.clone(), still_pinned))

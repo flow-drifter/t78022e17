@@ -295,14 +295,14 @@ fn unavailable(edge: &str, e: &IngestError) -> Response {
 /// instead of a reset connection and splits the batch (edge.md §11).
 pub const DRAIN_MAX: usize = 64 << 20;
 
-enum BodyError {
+pub(crate) enum BodyError {
     TooLarge,
     Unreadable,
 }
 
 /// Reads a body of at most `max` bytes; past it, drains up to [`DRAIN_MAX`] and reports
 /// `TooLarge`.
-async fn read_capped(mut body: Body, max: usize) -> Result<bytes::Bytes, BodyError> {
+pub(crate) async fn read_capped(mut body: Body, max: usize) -> Result<bytes::Bytes, BodyError> {
     use http_body_util::BodyExt;
     let mut buf = bytes::BytesMut::new();
     let mut total = 0usize;

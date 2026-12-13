@@ -6,6 +6,7 @@
 //! | `configs/<fp>.json` | the edge's manifest (`edges::publish`) | edge `<fp>` only | `no-store` |
 //! | `configs/<fp>/<id>.json` | one of the edge's configs (`EdgeConfig`), as served and stored (`edge_configs`) | edge `<fp>` only | `no-store` |
 //! | `secrets/<fp>/<id>.json` | one of the edge's secrets envelopes, sealed to its key (`edge_envelopes`) | edge `<fp>` only | `no-store` |
+//! | `assignments/<fp>/<id>.json` | one of the edge's UniFi assignments, as issued (`unifi_assignments`) | edge `<fp>` only | `no-store` |
 //! | `bundles/<bundle>/heads/<id>.json` | a `bundle_versions` head, from the blob store | any pinned edge | immutable |
 //! | `verdict-sets/<provider>/heads/<id>.json` | a `verdict_sets` head, from the blob store | any pinned edge | immutable |
 //! | `blobs/<blake3>` | the blob store: bundle and verdict-set blobs only (their kind, or a version naming them) | any pinned edge | immutable |
@@ -245,6 +246,31 @@ async fn resolve(
             };
             Ok(Object {
                 source: Source::Memory(bytes),
+                etag: id.to_string(),
+                last_modified: Some(at),
+                cache_control: "no-store",
+                content_type: "application/json",
+            })
+        }
+        ["assignments", fp, file] => {
+            require_owner(peer, fp)?;
+            let Some(id) = file
+                .strip_suffix(".json")
+                .filter(|i| picket_api::ids::is_object_id(i))
+            else {
+                return Err(Miss::NotFound);
+            };
+            let (edge, i) = (peer.edge_id.clone(), id.to_string());
+            let row = state
+                .db
+                .read(move |c| {
+                    crate::unifi::store::assignment_body(c, &edge, &i).map_err(anyhow::Error::from)
+                })
+                .await
+                .map_err(|_| Miss::Internal)?;
+            let (b, at) = row.ok_or(Miss::NotFound)?;
+            Ok(Object {
+                source: Source::Memory(Bytes::from(b)),
                 etag: id.to_string(),
                 last_modified: Some(at),
                 cache_control: "no-store",
