@@ -1566,3 +1566,57 @@ async fn without_a_trusted_owner_no_local_query_is_the_gateways() {
     }
     env.r.shutdown().await;
 }
+
+/// A config whose upstream or forward zone leads back to the edge's own listener is refused
+/// before it activates: the running config and its assignment keep serving, and the refusal says
+/// which upstream and zone loop.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_config_that_loops_back_to_the_edge_never_activates() {
+    use Heard::*;
+    let env = start().await;
+    env.assign(&assignment(), 3600).await;
+    let running = env.edge().active().object_id.clone();
+    let port = std::net::UdpSocket::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let mut cfg = config(&env.up, None);
+    cfg["listeners"] = json!([
+        {"id": "lan-dns", "proto": "dns", "bind": "127.0.0.1:0"},
+        {"id": "own", "proto": "dns", "bind": format!("0.0.0.0:{port}")},
+    ]);
+    cfg["upstreams"]["self"] = json!({"protocol": "udp", "ip": "127.0.0.1", "port": port});
+    cfg["upstream_groups"]["loop"] = json!({"upstreams": ["self"], "strategy": "failover"});
+    cfg["forward_zones"] = json!({"corp": {"zone": "corp.example", "group": "loop"}});
+    cfg["profiles"]["home"]["forward_zones"] = json!(["corp"]);
+    let held = env.edge().assignment.held().unwrap();
+    cfg["assignment"] = serde_json::to_value(&held.lease).unwrap();
+    let m = env.core.set_config(&cfg);
+    env.core.changed(&m);
+    let edge = Arc::clone(env.edge());
+    let mut reason = String::new();
+    assert!(
+        wait_until(T, || {
+            let st = edge.convergence.load();
+            let f = st.activation.as_ref().and_then(|a| a.failure.as_ref());
+            if let Some(f) = f.filter(|f| f.stage == "resolver loop") {
+                reason = f.reason.clone();
+                true
+            } else {
+                false
+            }
+        })
+        .await,
+        "refused before activation"
+    );
+    assert!(reason.contains("upstream \"self\""), "{reason}");
+    assert!(reason.contains("forward zone \"corp\""), "{reason}");
+    assert_eq!(edge.active().object_id, running, "the running config stays");
+    assert_eq!(
+        env.ask("192.168.10.5", Some(LAN), Proto::Udp, None, "still.example")
+            .await,
+        Answered
+    );
+    env.r.shutdown().await;
+}
