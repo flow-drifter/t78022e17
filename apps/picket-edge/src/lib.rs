@@ -20,12 +20,14 @@
 
 pub mod admin;
 pub mod allows;
+pub mod assignment;
 pub mod bundles;
 pub mod bypass;
 pub mod cli;
 pub mod clock;
 pub mod commands;
 pub mod conditions;
+pub mod controller;
 pub mod convergence;
 pub mod core_client;
 pub mod desired;

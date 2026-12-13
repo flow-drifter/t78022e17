@@ -167,6 +167,8 @@ pub struct MockState {
     pub csr_fail: u32,
     /// `diag_reply` messages received.
     pub diag_replies: Vec<picket_api::diag::Reply>,
+    /// Controller reads the designated edge sent (`POST /v1/unifi/inventory`, #729).
+    pub inventories: Vec<picket_api::unifi::Inventory>,
 }
 
 /// A LAN CA stand-in for CSR tests.
@@ -617,6 +619,26 @@ async fn handle(
             None => resp(404, ""),
         });
     }
+    if path == picket_api::edge_api::paths::UNIFI_INVENTORY {
+        let body = req
+            .into_body()
+            .collect()
+            .await
+            .map(|b| b.to_bytes())
+            .unwrap_or_default();
+        let mut text = String::new();
+        if flate2::read::GzDecoder::new(&body[..])
+            .read_to_string(&mut text)
+            .is_err()
+        {
+            return Ok(resp(400, ""));
+        }
+        let Ok(inv) = serde_json::from_str::<picket_api::unifi::Inventory>(&text) else {
+            return Ok(resp(400, ""));
+        };
+        st.lock().unwrap().inventories.push(inv);
+        return Ok(resp(200, "{}"));
+    }
     if path == "/v1/csr" {
         let body = req
             .into_body()
@@ -705,14 +727,15 @@ async fn session(
 /// Splits a config written with its targets and requests beside it (the shape these tests
 /// build) into what core serves (decision record 0131): the manifest's bytes, and the id and
 /// bytes of the config it names. `bundles`, `verdict_sets`, `release` and `secrets` (a
-/// reference to an envelope) go to the manifest; `flush`, `revoked_allows`, `granted_allows`
-/// and `release.install_now` become its requests.
+/// reference to an envelope) and `assignment` (a UniFi lease) go to the manifest; `flush`,
+/// `revoked_allows`, `granted_allows`, `controller_writes`, `controller_refresh` and
+/// `release.install_now` become its requests.
 pub fn split_config(v: &serde_json::Value) -> (Vec<u8>, String, Vec<u8>) {
     use serde_json::{Map, Value};
     let mut policy = v.as_object().cloned().unwrap_or_default();
     let mut manifest = Map::new();
     let mut requests = Map::new();
-    for k in ["bundles", "verdict_sets", "secrets"] {
+    for k in ["bundles", "verdict_sets", "secrets", "assignment"] {
         if let Some(x) = policy.remove(k) {
             manifest.insert(k.into(), x);
         }
@@ -731,7 +754,12 @@ pub fn split_config(v: &serde_json::Value) -> (Vec<u8>, String, Vec<u8>) {
             requests.insert("flush_lookups".into(), l.clone());
         }
     }
-    for k in ["revoked_allows", "granted_allows"] {
+    for k in [
+        "revoked_allows",
+        "granted_allows",
+        "controller_writes",
+        "controller_refresh",
+    ] {
         if let Some(x) = policy.remove(k) {
             requests.insert(k.into(), x);
         }

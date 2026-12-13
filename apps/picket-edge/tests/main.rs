@@ -23,6 +23,7 @@ mod bypass;
 mod dns;
 mod edge;
 mod firewall;
+mod unifi;
 mod update;
 
 /// Every top-level `.rs` file under `tests/` is either declared here or listed as a standalone
