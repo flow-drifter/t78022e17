@@ -127,7 +127,8 @@ export function CollectionTable<R>({
   selectedRow?: string;
   /** Opens the row (its detail). The row's primary cell must still hold a link or button for the keyboard. */
   onRowClick?: (row: R) => void;
-  more?: { hasMore: boolean; loading: boolean; onMore: () => void; label: string };
+  /** For a complete local dataset, limit rendering after sorting so later rows remain searchable. */
+  more?: { limit?: number; hasMore: boolean; loading: boolean; onMore: () => void; label: string };
   className?: string;
 }) {
   const [ownSort, setOwnSort] = React.useState<Sort | null>(null);
@@ -141,7 +142,7 @@ export function CollectionTable<R>({
   // The disclosure is needed below the widest breakpoint any detail column waits for.
   const widest = details.reduce<Breakpoint | null>((m, c) => (m === null || ORDER.indexOf(c.from ?? "sm") > ORDER.indexOf(m) ? (c.from ?? "sm") : m), null);
 
-  const sorted = React.useMemo(() => {
+  const ordered = React.useMemo(() => {
     const col = sort && columns.find((c) => c.id === sort.id);
     if (!sort || !col?.sort) return rows;
     const by = col.sort;
@@ -151,6 +152,7 @@ export function CollectionTable<R>({
 
   if (rows.length === 0 && empty) return <>{empty}</>;
 
+  const sorted = more?.limit === undefined ? ordered : ordered.slice(0, more.limit);
   const selectable = selection ? sorted.filter((r) => !selection.disabled?.(r)) : [];
   const allSelected = selection !== undefined && selectable.length > 0 && selectable.every((r) => selection.selected.has(rowKey(r)));
   const someSelected = selection !== undefined && selection.selected.size > 0;
