@@ -1,7 +1,6 @@
-//! Serving browser lists (bundles.md §8 "Serving"; core.md §12): `GET /lists/<bundle>.txt`,
-//! `GET /lists/profiles/<profile>.txt` and `GET /lists/profiles/<profile>-all.txt` on the web port
-//! and the plain-HTTP port, behind `lists.allow_networks` (the protection layer checks it) and
-//! without a session. `ETag` is the BLAKE3 of the text, `Last-Modified` the write time, `304`
+//! Serving browser lists (bundles.md §8 "Serving"): `GET /lists/<bundle>.txt`,
+//! `GET /lists/profiles/<profile>.txt` and `GET /lists/profiles/<profile>-all.txt` on the
+//! downloads port and the plain-HTTP downloads port, without a session. `ETag` is the BLAKE3 of the text, `Last-Modified` the write time, `304`
 //! for a matching `If-None-Match`, and the gzip copy when the client accepts it. A list core
 //! doesn't serve (an unknown bundle or profile, a profile whose list is off) is `404`.
 //! `GET /lists/<bundle>.rules` is a bundle's Suricata rules file ([`super::rules`]).

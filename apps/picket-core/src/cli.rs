@@ -1,11 +1,13 @@
 //! The command line (core.md §13).
 //!
 //! ```text
-//! picket-core init [--data-dir DIR] [--web-port N] [--edge-port N] [--lanca-zones Z,…]
+//! picket-core init [--data-dir DIR] [--web-port N] [--downloads-port N] [--metrics-port N]
+//!                  [--edge-port N] [--lanca-zones Z,…]
 //! picket-core run [--data-dir DIR]
 //! picket-core identity [--data-dir DIR]
 //! picket-core probe URL --expect-identity SHA256:…
 //! picket-core passwd [--data-dir DIR] [--generate]
+//! picket-core reset-listeners [--data-dir DIR]
 //! picket-core edges add [--data-dir DIR] --name N --key SHA256:… [--platform unifi|debian]
 //! picket-core backup [--data-dir DIR] --output FILE
 //! picket-core recover [--data-dir DIR] --archive FILE
@@ -54,6 +56,12 @@ pub enum Cmd {
         /// Additional reachable IP literals, comma-separated (default none).
         #[arg(long, value_delimiter = ',')]
         web_addresses: Option<Vec<String>>,
+        /// `downloads.port` (default 8444).
+        #[arg(long)]
+        downloads_port: Option<u16>,
+        /// Turns the metrics export on, on this port (`metrics.port`; off by default).
+        #[arg(long)]
+        metrics_port: Option<u16>,
         /// `edge_api.port` (default 7443).
         #[arg(long)]
         edge_port: Option<u16>,
@@ -91,6 +99,13 @@ pub enum Cmd {
         /// Generate a random password and print it.
         #[arg(long)]
         generate: bool,
+    },
+    /// Put every HTTP port's setting back to its default, offline (recovery): the administration
+    /// port then listens on 8443 on every address with the LAN CA's certificate. The edge port
+    /// is left as it is, as the edges know it.
+    ResetListeners {
+        #[command(flatten)]
+        dir: DataDir,
     },
     /// Write a backup of the instance, offline (core stopped): a .tar.zst file holding key
     /// material, to keep as private as the data directory (decision record 0240).
@@ -169,6 +184,8 @@ fn dispatch_with_modules(cli: Cli, modules: crate::modules::Catalogues) -> Resul
             dir,
             web_port,
             web_addresses,
+            downloads_port,
+            metrics_port,
             edge_port,
             lanca_zones,
         } => {
@@ -176,6 +193,8 @@ fn dispatch_with_modules(cli: Cli, modules: crate::modules::Catalogues) -> Resul
                 data_dir: dir.data_dir.clone(),
                 web_port,
                 web_addresses,
+                downloads_port,
+                metrics_port,
                 edge_port,
                 lanca_zones,
             })?;
@@ -245,6 +264,7 @@ fn dispatch_with_modules(cli: Cli, modules: crate::modules::Catalogues) -> Resul
             }
         }
         Cmd::Passwd { dir, generate } => passwd(&dir.data_dir, generate),
+        Cmd::ResetListeners { dir } => reset_listeners(&dir.data_dir),
         Cmd::Backup { dir, output } => backup(&dir.data_dir, &output),
         Cmd::Recover { dir, archive } => recover(&dir.data_dir, &archive, &modules),
         Cmd::RetryUpgrade { dir } => retry_upgrade(&dir.data_dir),
@@ -480,6 +500,54 @@ fn passwd(data_dir: &Path, generate: bool) -> Result<(), ExitError> {
     } else {
         eprintln!("The admin password was changed.");
     }
+    Ok(())
+}
+
+/// The settings `reset-listeners` puts back to their defaults: every HTTP port's, `edge_api.port`
+/// excepted (edges are set up with it).
+pub const LISTENER_KEYS: &[&str] = &[
+    "web.port",
+    "web.bind",
+    "web.tls",
+    "web.cert_file",
+    "web.key_file",
+    "downloads.port",
+    "downloads.bind",
+    "downloads.http_port",
+    "metrics.enabled",
+    "metrics.port",
+    "metrics.bind",
+];
+
+/// `reset-listeners`: the stored rows of [`LISTENER_KEYS`] removed, so the next start listens as
+/// a fresh instance does, and the change journalled as the CLI's.
+fn reset_listeners(data_dir: &Path) -> Result<(), ExitError> {
+    let (_lock, _) = lock_offline(data_dir)?;
+    // core.db only, with the data directory as the last workspace, as for `passwd`.
+    crate::db::schema::check_core_using(data_dir, &[data_dir.to_path_buf()])?;
+    let opts = crate::db::DbOptions::core(data_dir);
+    let mut conn =
+        crate::db::open_connection(&opts, 2048).map_err(|e| ExitError::new(1, format!("{e:#}")))?;
+    let patch: serde_json::Map<String, serde_json::Value> = LISTENER_KEYS
+        .iter()
+        .map(|k| ((*k).to_string(), serde_json::Value::Null))
+        .collect();
+    crate::config::store::with_tx(&mut conn, |tx| {
+        crate::config::store::apply_settings(
+            tx,
+            crate::clock::host_now(),
+            &serde_json::Value::Object(patch),
+            &crate::config::Actor::cli(),
+            false,
+        )
+    })
+    .map_err(|e| ExitError::new(1, format!("cannot reset the listeners: {e}")))?;
+    let d = crate::settings::Settings::default();
+    println!(
+        "The HTTP ports are back to their defaults: administration on port {}, downloads on port {}, \
+         both on every address with the LAN CA's certificate; metrics off. Start core to apply.",
+        d.web.port, d.downloads.port
+    );
     Ok(())
 }
 

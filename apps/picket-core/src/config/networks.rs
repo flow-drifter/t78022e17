@@ -1,6 +1,6 @@
 //! Networks (decision record 0220, "Networks"): named sets of address ranges and MAC addresses
-//! that a profile's admitted sources, an edge's firewall lists and the web port's allow lists
-//! refer to, instead of typing addresses where they are used.
+//! that a profile's admitted sources and an edge's firewall lists refer to, instead of typing
+//! addresses where they are used.
 //!
 //! - **Built-in networks** come from code ([`builtins`]): `everyone`, `private` (what
 //!   [`crate::net`] counts as LAN or link-local, and carrier-grade NAT's shared space) and
@@ -8,17 +8,15 @@
 //!   can't be edited or deleted. Their ids are reserved.
 //! - **References stay references** in the model. Core expands them where they are used, with
 //!   the pure functions here: an edge's config gets a profile's admitted sources and its firewall
-//!   lists as the strings it always read (ranges, MACs and client names), and the web port's
-//!   allow lists are resolved with the shared references after every commit
-//!   (`shared::Refs::allow`). An edit to a network is therefore an edit to everything that names
-//!   it: the edges' configs change and the allow lists apply at once.
+//!   lists as the strings it always read (ranges, MACs and client names). An edit to a network
+//!   is therefore an edit to everything that names it: the edges' configs change.
 //! - **What applies where.** A profile's admitted sources take a network's ranges and MAC
 //!   addresses, and client entries (their names, which the edge reads as the entry's MACs and
-//!   ranges). The edge's firewall and the web port see addresses only: they take a network's
-//!   ranges, and a warning names a network whose MAC addresses they leave out. The firewall's
+//!   ranges). The edge's firewall sees addresses only: it takes a network's
+//!   ranges, and a warning names a network whose MAC addresses it leaves out. The firewall's
 //!   lists take no client entries: the edge reads only ranges there.
 //! - **Limits.** An expansion stays within what its consumer takes
-//!   ([`edge_limits::PROFILE_SOURCES`], [`edge_limits::FIREWALL_NETS`], [`ALLOW_LIST_NETS`]). One
+//!   ([`edge_limits::PROFILE_SOURCES`], [`edge_limits::FIREWALL_NETS`]). One
 //!   past it is refused against the consumer, naming the networks it expands.
 
 use std::collections::{BTreeSet, HashSet};
@@ -39,8 +37,6 @@ pub const THIS_MACHINE: &str = "this-machine";
 
 /// The most entries one network holds.
 pub const MAX_ENTRIES: usize = 256;
-/// The most address ranges one of the web port's allow lists expands to.
-pub const ALLOW_LIST_NETS: usize = 1024;
 
 static BUILTINS: LazyLock<Vec<NetworkDef>> = LazyLock::new(|| {
     let def = |id: &str, name: &str, entries: Vec<&str>| NetworkDef {
@@ -150,8 +146,8 @@ pub fn admitted_sources(m: &Model, p: &ProfileDef) -> Vec<String> {
     expand_sources(m, &p.admitted_sources)
 }
 
-/// A list of networks for a consumer that sees addresses only (the edge's firewall, the web
-/// port): the networks' address ranges, in order, each once. MAC addresses are left out.
+/// A list of networks for a consumer that sees addresses only (the edge's firewall): the
+/// networks' address ranges, in order, each once. MAC addresses are left out.
 pub fn expand_addresses(m: &Model, refs: &[NetworkRef]) -> Vec<String> {
     let mut out = Vec::new();
     let mut seen = HashSet::new();
@@ -179,31 +175,6 @@ pub fn address_nets(m: &Model, refs: &[NetworkRef]) -> Vec<IpNet> {
         }
     }
     out
-}
-
-/// The web port's allow lists as it enforces them: `web.allow_networks`,
-/// `lists.allow_networks` and `metrics.allow_networks`, expanded.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct AllowLists {
-    pub web: Vec<IpNet>,
-    pub lists: Vec<IpNet>,
-    pub metrics: Vec<IpNet>,
-}
-
-/// The allow lists of `m`'s settings ([`AllowLists`]). A list past [`ALLOW_LIST_NETS`] (which
-/// validation refuses) keeps its first ranges.
-pub fn allow_lists(m: &Model) -> AllowLists {
-    let nets = |refs: &[NetworkRef]| {
-        let mut v = address_nets(m, refs);
-        v.truncate(ALLOW_LIST_NETS);
-        v
-    };
-    let s = &m.settings;
-    AllowLists {
-        web: nets(&s.web.allow_networks),
-        lists: nets(&s.lists.allow_networks),
-        metrics: nets(&s.metrics.allow_networks),
-    }
 }
 
 /// Why a network can't be deleted: it is built in (`403`), or something still names it (`409`,
@@ -332,43 +303,6 @@ pub fn issues(m: &Model) -> Vec<Issue> {
             };
             address_list(m, &mut o, &at, list, edge_limits::FIREWALL_NETS);
         }
-    }
-    let s = &m.settings;
-    for (key, list, what) in [
-        (
-            "web.allow_networks",
-            &s.web.allow_networks,
-            "who may open the page",
-        ),
-        (
-            "lists.allow_networks",
-            &s.lists.allow_networks,
-            "who may download lists",
-        ),
-        (
-            "metrics.allow_networks",
-            &s.metrics.allow_networks,
-            "who may read the metrics export",
-        ),
-    ] {
-        let at = At {
-            entity: "settings",
-            id: key,
-            field: None,
-            what,
-        };
-        address_list(m, &mut o, &at, list, ALLOW_LIST_NETS);
-    }
-    // The page that changes these settings must stay reachable: a web allow list that admits no
-    // address (none named, or MAC addresses only) would lock every admin out, loopback included.
-    if expand_addresses(m, &s.web.allow_networks).is_empty() {
-        o.err(
-            "settings",
-            "web.allow_networks",
-            None,
-            "nobody_admitted",
-            "who may open the page must admit at least one address range (MAC addresses don't apply here), or nobody could change this setting again".into(),
-        );
     }
     o.0
 }

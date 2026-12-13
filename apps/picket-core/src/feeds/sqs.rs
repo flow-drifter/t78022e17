@@ -1498,10 +1498,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         crate::instance::init(&crate::instance::InitOptions {
             data_dir: dir.path().to_path_buf(),
-            web_port: None,
-            web_addresses: None,
-            edge_port: None,
-            lanca_zones: None,
+            ..Default::default()
         })
         .unwrap();
         let time = crate::clock::ManualTime::new();

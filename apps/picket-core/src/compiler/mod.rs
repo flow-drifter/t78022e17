@@ -1086,9 +1086,11 @@ pub struct BundleStatus {
     /// build has succeeded yet. Core keeps no publication history, so `version` does not say
     /// that edges run it.
     pub previous: store::Previous,
-    /// The browser list's URL path, when the bundle has one.
+    /// The browser list's URL path on the downloads port (`services` in GET identity), when the
+    /// bundle has one.
     pub browser_list: Option<String>,
-    /// The Suricata rules file's URL path, when the bundle has `suricata` feeds.
+    /// The Suricata rules file's URL path on the downloads port, when the bundle has `suricata`
+    /// feeds.
     pub rules_file: Option<String>,
     /// Open guardrail and build alerts of the bundle.
     pub open_alerts: i64,

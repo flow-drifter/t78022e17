@@ -1,11 +1,19 @@
-//! The web port (core.md §1, §12): UI assets, `/api/ui/v1`, the UI WebSocket, `/lists/*`, the
-//! LAN CA root, `/healthz`, `/metrics`, behind the mandatory protections ([`protect`]).
+//! Core's HTTP ports, one per audience, each behind the mandatory protections ([`protect`]):
 //!
-//! `web.tls`: `managed` serves a LAN-CA certificate for `web.names`, declared addresses and core's LAN IPs
-//! (`lanca/web.{crt,key}`, re-issued when its names change, or, on a synchronised clock, when its
-//! root changes, it nears expiry or starts in the future), `file` serves
-//! `web.cert_file`/`web.key_file`, `off` serves plain HTTP. `web.http_port`, when set, serves only
-//! `/lists/*` and the LAN CA root over plain HTTP.
+//! - administration (`web.port`, `web.bind`): UI assets, `/api/ui/v1`, the UI WebSocket and
+//!   `/healthz`;
+//! - downloads (`downloads.port`, `downloads.bind`): `/lists/*`, the LAN CA root and the browser
+//!   extension builds, which devices and browsers fetch without signing in;
+//! - plain-HTTP downloads (`downloads.http_port`, when set): `/lists/*` and the LAN CA root only;
+//! - metrics (`metrics.port`, `metrics.bind`, only while `metrics.enabled`): `/metrics` only.
+//!
+//! Each port answers `404` to every other audience's paths. Which networks reach a port is the
+//! network's to decide (a bind address, a firewall, a Core VLAN): core doesn't filter peers.
+//!
+//! `web.tls` applies to every port but the plain-HTTP one: `managed` serves a LAN-CA certificate
+//! for `web.names`, declared addresses and core's LAN IPs (`lanca/web.{crt,key}`, re-issued when
+//! its names change, or, on a synchronised clock, when its root changes, it nears expiry or starts
+//! in the future), `file` serves `web.cert_file`/`web.key_file`, `off` serves plain HTTP.
 
 pub mod api;
 pub mod assets;
@@ -94,8 +102,7 @@ async fn healthz(State(s): State<SharedState>, Query(q): Query<HealthQuery>) -> 
     (StatusCode::OK, [(header::CACHE_CONTROL, "no-store")], "ok\n").into_response()
 }
 
-/// `/metrics` (reached only when `metrics.allow_networks` admits the caller): the Prometheus
-/// export (api.md §7, core.md §10).
+/// `/metrics` on the metrics port (only while `metrics.enabled`): the Prometheus export.
 async fn metrics(State(s): State<SharedState>) -> Response {
     let body = crate::metrics::export::body(&s).await;
     (
@@ -134,36 +141,68 @@ async fn ca_pem(State(s): State<SharedState>) -> Response {
         .into_response()
 }
 
-/// The web port's router.
+/// One of core's HTTP ports ([module docs](self)).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Listener {
+    Admin,
+    Downloads,
+    DownloadsHttp,
+    Metrics,
+}
+
+/// Adds the protections every port shares: the audience check (`404` for another port's
+/// paths), then [`protect::guard`]; [`protect::headers`] outermost.
+fn protected(router: Router<SharedState>, state: SharedState, listener: Listener) -> Router {
+    router
+        .layer(from_fn_with_state(state.clone(), protect::guard))
+        .layer(from_fn_with_state(listener, protect::audience))
+        .layer(from_fn(protect::headers))
+        .with_state(state)
+}
+
+async fn not_found() -> Response {
+    (StatusCode::NOT_FOUND, "not found\n").into_response()
+}
+
+/// The administration port's router: the UI, its API and `/healthz`.
 pub fn router(state: SharedState) -> Router {
-    Router::new()
+    let r = Router::new()
         .nest(
             "/api/ui/v1",
             api::router().layer(DefaultBodyLimit::max(API_BODY_LIMIT)),
         )
         .route("/healthz", get(healthz))
-        .route("/metrics", get(metrics))
+        .fallback(assets::serve);
+    protected(r, state, Listener::Admin)
+}
+
+/// The downloads port's router: `/lists/*`, the LAN CA root and the browser extension builds.
+pub fn downloads_router(state: SharedState) -> Router {
+    let r = Router::new()
         .route("/lanca/ca.crt", get(ca_der))
         .route("/lanca/ca.pem", get(ca_pem))
         .route("/lists/{*path}", get(crate::lists::serve::get))
         .route("/browser-extension/{name}", get(browser_extension::download))
-        .fallback(assets::serve)
-        .layer(from_fn_with_state(state.clone(), protect::guard))
-        .layer(from_fn(protect::headers))
-        .with_state(state)
+        .fallback(not_found);
+    protected(r, state, Listener::Downloads)
 }
 
-/// The plain-HTTP port's router: `/lists/*` and the LAN CA root only.
+/// The plain-HTTP downloads port's router: `/lists/*` and the LAN CA root only.
 pub fn http_router(state: SharedState) -> Router {
-    Router::new()
+    let r = Router::new()
         .route("/lanca/ca.crt", get(ca_der))
         .route("/lanca/ca.pem", get(ca_pem))
         .route("/lists/{*path}", get(crate::lists::serve::get))
-        .fallback(|| async { (StatusCode::NOT_FOUND, "not found\n") })
-        .layer(from_fn_with_state(state.clone(), protect::guard))
-        .layer(from_fn(protect::lists_only))
-        .layer(from_fn(protect::headers))
-        .with_state(state)
+        .fallback(not_found);
+    protected(r, state, Listener::DownloadsHttp)
+}
+
+/// The metrics port's router: `/metrics` only.
+pub fn metrics_router(state: SharedState) -> Router {
+    let r = Router::new()
+        .route("/metrics", get(metrics))
+        .fallback(not_found);
+    protected(r, state, Listener::Metrics)
 }
 
 /// A server certificate that can be swapped at runtime (re-issue, renewal).
@@ -427,14 +466,26 @@ pub fn tls_config(state: &SharedState) -> Result<Option<(Arc<rustls::ServerConfi
     Ok(Some((Arc::new(cfg), swap)))
 }
 
-/// Binds `port` on every address (IPv6 dual-stack, else IPv4).
+/// Binds `port` on `addr`, or on every address (IPv6 dual-stack, else IPv4) without one.
 ///
-/// Every core port (web, plain-HTTP, and edge) intentionally listens on all interfaces with no
-/// bind-address setting so container host networking and multi-homed hosts work without extra
-/// configuration; `web.allow_networks`, `lists.allow_networks`, `metrics.allow_networks`, mTLS on the
-/// edge port, and the host firewall control who is served.
-pub fn bind(port: u16) -> Result<TcpListener> {
+/// Every port listens on all interfaces unless its bind address says otherwise, so container host
+/// networking and multi-homed hosts work without extra configuration; a bind address, the host
+/// firewall and the network (a Core VLAN) control who reaches a port, and mTLS who is served on
+/// the edge port.
+pub fn bind(addr: Option<IpAddr>, port: u16) -> Result<TcpListener> {
     use socket2::{Domain, Protocol, Socket, Type};
+    if let Some(ip) = addr {
+        let at = SocketAddr::new(ip, port);
+        let s = Socket::new(Domain::for_address(at), Type::STREAM, Some(Protocol::TCP))?;
+        if ip.is_ipv6() {
+            s.set_only_v6(true)?;
+        }
+        s.set_reuse_address(true)?;
+        s.bind(&at.into()).with_context(|| format!("bind {at}"))?;
+        s.listen(1024)?;
+        s.set_nonblocking(true)?;
+        return Ok(TcpListener::from_std(s.into())?);
+    }
     let try_v6 = || -> std::io::Result<std::net::TcpListener> {
         let s = Socket::new(Domain::IPV6, Type::STREAM, Some(Protocol::TCP))?;
         s.set_only_v6(false)?;
@@ -604,16 +655,43 @@ pub fn serve_with(
     })
 }
 
-/// Starts the web port (and the plain-HTTP port when set). Returns the bound addresses. With
-/// `any_port`, each binds port 0 instead (tests). Called inside the runtime (it spawns the
-/// servers).
-pub fn start(state: SharedState, any_port: bool) -> Result<(Vec<SocketAddr>, Vec<JoinHandle<()>>)> {
+/// The addresses core's HTTP ports listen on in this run ([`start`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Services {
+    pub admin: SocketAddr,
+    pub downloads: SocketAddr,
+    /// The plain-HTTP downloads port, when `downloads.http_port` was set at start.
+    pub downloads_http: Option<SocketAddr>,
+    /// The metrics port, when `metrics.enabled` was set at start.
+    pub metrics: Option<SocketAddr>,
+}
+
+/// Starts core's HTTP ports ([module docs](self)) and records them in the state
+/// ([`crate::state::State::services`]). With `any_port`, each binds port 0 instead (tests).
+/// Called inside the runtime (it spawns the servers).
+pub fn start(state: SharedState, any_port: bool) -> Result<Services> {
     let s = state.settings();
     let port = |p: u16| if any_port { 0 } else { p };
-    let mut addrs = Vec::new();
-    let mut handles = Vec::new();
-    let listener = bind(port(s.web.port))?;
-    addrs.push(listener.local_addr()?);
+    let shutdown = || state.shutdown.clone();
+    // Every port binds before any serves: a port that can't be bound stops the start whole.
+    let admin = bind(s.web.bind, port(s.web.port)).context("the administration port")?;
+    let downloads = bind(s.downloads.bind, port(s.downloads.port)).context("the downloads port")?;
+    let downloads_http = s
+        .downloads
+        .http_port
+        .map(|p| bind(s.downloads.bind, port(p)).context("the plain-HTTP downloads port"))
+        .transpose()?;
+    let metrics = s
+        .metrics
+        .enabled
+        .then(|| bind(s.metrics.bind, port(s.metrics.port)).context("the metrics port"))
+        .transpose()?;
+    let services = Services {
+        admin: admin.local_addr()?,
+        downloads: downloads.local_addr()?,
+        downloads_http: downloads_http.as_ref().map(TcpListener::local_addr).transpose()?,
+        metrics: metrics.as_ref().map(TcpListener::local_addr).transpose()?,
+    };
     let tls = tls_config(&state)?;
     match &tls {
         None => tracing::warn!("web.tls is off: the UI's credentials cross the network in clear"),
@@ -623,18 +701,65 @@ pub fn start(state: SharedState, any_port: bool) -> Result<(Vec<SocketAddr>, Vec
         }
         Some(_) => {}
     }
-    handles.push(serve(
-        listener,
-        tls.map(|(c, _)| c),
-        router(state.clone()),
-        state.shutdown.clone(),
-    ));
-    if let Some(p) = s.web.http_port {
-        let l = bind(port(p))?;
-        addrs.push(l.local_addr()?);
-        handles.push(serve(l, None, http_router(state.clone()), state.shutdown.clone()));
+    let tls = tls.map(|(c, _)| c);
+    serve(admin, tls.clone(), router(state.clone()), shutdown());
+    serve(downloads, tls.clone(), downloads_router(state.clone()), shutdown());
+    if let Some(l) = downloads_http {
+        serve(l, None, http_router(state.clone()), shutdown());
     }
-    Ok((addrs, handles))
+    if let Some(l) = metrics {
+        serve(l, tls, metrics_router(state.clone()), shutdown());
+    }
+    #[expect(clippy::let_underscore_must_use, reason = "OnceLock: one start per state")]
+    let _ = state.services.set(services);
+    Ok(services)
+}
+
+/// The base URLs of the service ports this run listens on, for the UI to link downloads and the
+/// metrics export (`GET identity`). Paths the API gives for downloads (`/lists/…`,
+/// `/lanca/ca.crt`, `/browser-extension/…`) are relative to `downloads` (lists and the LAN CA
+/// root also to `downloads_http`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, schemars::JsonSchema)]
+pub struct ServiceUrls {
+    /// The downloads port: `https://<host>:<downloads.port>` (`http://` while `web.tls` is off).
+    pub downloads: Option<String>,
+    /// The plain-HTTP downloads port, when `downloads.http_port` is set.
+    pub downloads_http: Option<String>,
+    /// The metrics export (`…/metrics`), when `metrics.enabled` is set.
+    pub metrics: Option<String>,
+}
+
+/// [`ServiceUrls`] for a browser that reached the administration port at `authority` (its
+/// `Host`), over TLS or not (`tls`: every port but the plain-HTTP one started with the same
+/// `web.tls`). A port bound to one address is named by that address; a port on every address by
+/// the host the browser used. Nothing before the ports start, or without a usable `Host`.
+pub fn service_urls(state: &SharedState, authority: Option<&str>, tls: bool) -> ServiceUrls {
+    let (Some(running), Some(host)) = (
+        state.services.get(),
+        authority.and_then(crate::net::host_without_port),
+    ) else {
+        return ServiceUrls::default();
+    };
+    let url = |scheme: &str, at: SocketAddr| {
+        let host = if picket_api::is_unspecified(at.ip()) {
+            match host.parse::<IpAddr>() {
+                Ok(IpAddr::V6(v6)) => format!("[{v6}]"),
+                _ => host.clone(),
+            }
+        } else {
+            match at.ip() {
+                IpAddr::V6(v6) => format!("[{v6}]"),
+                v4 => v4.to_string(),
+            }
+        };
+        format!("{scheme}://{host}:{}", at.port())
+    };
+    let scheme = if tls { "https" } else { "http" };
+    ServiceUrls {
+        downloads: Some(url(scheme, running.downloads)),
+        downloads_http: running.downloads_http.map(|a| url("http", a)),
+        metrics: running.metrics.map(|a| format!("{}/metrics", url(scheme, a))),
+    }
 }
 
 #[cfg(test)]
