@@ -33,8 +33,9 @@ socket on a resolver port. Trust owners in `edge.json`:
   even when it is trusted. Owners without a cgroup count as one owner per UID.
   Picket's own listeners count too, so trusting Picket's own user proves
   nothing.
-- The listening sockets are read again at most every two seconds. Keep
-  resolvers out of the trusted owners rather than relying on that read.
+- Before a query gets the gateway's profile, the listening sockets are read
+  again after it arrived, so the first query of a resolver that has just
+  started is already refused. Still keep resolvers out of the trusted owners.
 
 A trusted query gets the sole tag profile of the gateway's row in the
 assignment, as for any adopted UniFi device.
