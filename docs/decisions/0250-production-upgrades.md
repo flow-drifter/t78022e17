@@ -38,10 +38,11 @@ device. A supported hello resumes normal publication.
    SQLite side files and progress rows, in `recovery/previous/<id>`. An interruption while
    copying leaves the live state untouched. After the snapshot is durable core records
    `starting` and opens the live data. The dataset ID remains unchanged.
-4. Wait for HTTP 200 from `/healthz` on the new process. Both listeners must start, the
-   release marker and recovery journal must be durable and the database writer must answer.
-   Until confirmation the UI cannot change configuration and edge requests, including
-   requests for releases, get 503. A listening port alone is insufficient.
+4. Wait for HTTP 200 from `/healthz` on the new process. After both listeners bind, core
+   gives the database writer two seconds to answer. Only then does it persist the release
+   marker and complete the recovery journal. Until confirmation the UI cannot change
+   configuration and edge requests, including requests for releases, get 503. Each
+   `/healthz` request checks the writer again after confirmation.
 5. On a failed or interrupted trial, let core start once more. It restores the parked
    data before opening a database. An ordinary startup failure returns 1 to trigger that
    restart. The failed target then exits 78. Stop retrying and deploy the previous binary

@@ -90,7 +90,7 @@ impl Default for StartOptions {
     }
 }
 
-/// Opens everything and starts serving; returns once the ports are bound.
+/// Opens everything and returns after the listeners start and any pending install confirms.
 pub async fn start(
     data_dir: &Path,
     shutdown: CancellationToken,
@@ -380,14 +380,7 @@ pub async fn start_with(
     let started = start_opened(headless, shutdown, opts)
         .await
         .map_err(|e| crate::recovery::start_failed(data_dir, &state.recovery.at_start, e))?;
-    // The recovered instance started: the install is confirmed (decision record 0240).
-    let dir = data_dir.to_path_buf();
-    let at = state.recovery.at_start.clone();
-    tokio::task::spawn_blocking(move || crate::recovery::confirm_start(&dir, &at))
-        .await
-        .map_err(|e| failed(format!("cannot confirm the instance recovery: {e}")))?
-        .map_err(|e| failed(format!("cannot confirm the instance recovery: {e:#}")))?;
-    state.recovery.set_confirmed();
+    confirm_install(&state).await?;
     tracing::info!(
         version = picket_api::release_version(),
         fingerprint = %started.fingerprint,
@@ -401,6 +394,29 @@ pub async fn start_with(
         crate::recovery::api::spawn_validation(state.clone(), id);
     }
     Ok((state, started))
+}
+
+async fn confirm_install(state: &AppState) -> Result<(), ExitError> {
+    if state.recovery.confirmed() {
+        return Ok(());
+    }
+    // A stalled writer must leave the trial open for rollback, before the
+    // release marker advances or the UI and edges can change the instance.
+    if !state.db.writer_ready().await {
+        return Err(crate::recovery::start_failed(
+            &state.data_dir,
+            &state.recovery.at_start,
+            failed("the database writer failed its startup health check".into()),
+        ));
+    }
+    let dir = state.data_dir.clone();
+    let at = state.recovery.at_start.clone();
+    tokio::task::spawn_blocking(move || crate::recovery::confirm_start(&dir, &at))
+        .await
+        .map_err(|e| failed(format!("cannot confirm the instance recovery: {e}")))?
+        .map_err(|e| failed(format!("cannot confirm the instance recovery: {e:#}")))?;
+    state.recovery.set_confirmed();
+    Ok(())
 }
 
 async fn start_opened(
@@ -781,6 +797,46 @@ impl crate::compiler::publication::Publication for CorePublication {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_stalled_writer_keeps_the_upgrade_unconfirmed_for_rollback() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut marker = instance::init(&instance::InitOptions {
+            data_dir: dir.path().into(),
+            ..Default::default()
+        })
+        .unwrap()
+        .marker;
+        marker.confirmed_release = "999.0.0".into();
+        std::fs::write(
+            dir.path().join(instance::MARKER),
+            serde_json::to_vec(&marker).unwrap(),
+        )
+        .unwrap();
+        let state = open_headless(dir.path(), CancellationToken::new(), StartOptions::default())
+            .await
+            .unwrap();
+        let resume = state.db.pause_writer();
+        tokio::time::pause();
+        let err = confirm_install(&state).await.unwrap_err();
+        tokio::time::resume();
+        drop(resume);
+        assert_eq!(err.code, 1);
+        assert!(err.message.contains("database writer"));
+        assert!(!state.recovery.confirmed());
+        assert_eq!(instance::require_marker(dir.path()).unwrap(), marker);
+        let journal = crate::recovery::read_state(dir.path()).unwrap();
+        assert_eq!(journal.current.unwrap().phase, crate::recovery::Phase::Starting);
+        drop(state);
+
+        let lock = instance::lock_data_dir(dir.path()).unwrap();
+        let err = crate::recovery::upgrade::prepare(dir.path()).unwrap_err();
+        assert_eq!(err.code, crate::error::EXIT_CONFIG);
+        let journal = crate::recovery::read_state(dir.path()).unwrap();
+        assert_eq!(journal.recent[0].phase, crate::recovery::Phase::Failed);
+        assert_eq!(instance::require_marker(dir.path()).unwrap(), marker);
+        drop(lock);
+    }
 
     /// A start cancelled while the database check runs off the runtime keeps the data
     /// directory locked until that check (a `metrics.db` build and rename) has finished; one that

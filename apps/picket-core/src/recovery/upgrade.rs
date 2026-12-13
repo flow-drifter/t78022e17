@@ -1,6 +1,6 @@
 //! Upgrade a stopped instance in place. A normal backup deliberately drops log
 //! positions and progress. Keep the actual database files (including WALs) and
-//! everything they refer to until the new release has reached both listeners.
+//! everything they refer to until both listeners and the database writer are ready.
 
 use std::{fs, path::Path};
 

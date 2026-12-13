@@ -27,10 +27,10 @@
 //!    the candidate, the current state is parked in `recovery/previous/<op>`, the candidate is put
 //!    in its place, and a new dataset id is recorded. Each step is recorded first, so an
 //!    interrupted install finishes at the next start.
-//! 5. **Confirm or roll back:** the first start that reaches its ports confirms it (`completed`).
-//!    One that doesn't (a failure, or a stop before confirming) is followed by a start that rolls
-//!    back to the parked state (`failed`), once: a candidate that can't start never makes core
-//!    restart in a loop. The parked state is kept for [`WINDOW`] after a completed recovery.
+//! 5. **Confirm or roll back.** Both listeners bind and the writer answers before confirmation.
+//!    If core fails or stops before confirmation, the next start rolls back to the parked
+//!    state (`failed`) once, so a candidate that can't start never makes core restart in a loop.
+//!    The parked state is kept for [`WINDOW`] after a completed recovery.
 //!
 //! An operation outlives the cores that run it and parts of it run with none, so its times are the
 //! host's ([`crate::clock::host_now`]), never a core's clock.
@@ -539,7 +539,7 @@ fn expire(data_dir: &Path, st: &State) {
     }
 }
 
-/// After a start reached its ports: confirms the install it ran with (`completed`).
+/// Confirms the install after its listeners and database writer are ready.
 pub fn confirm_start(data_dir: &Path, at: &AtStart) -> Result<()> {
     let Some(id) = at.unconfirmed.as_deref() else {
         return Ok(());

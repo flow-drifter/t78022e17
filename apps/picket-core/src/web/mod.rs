@@ -82,7 +82,7 @@ async fn healthz(State(s): State<SharedState>, Query(q): Query<HealthQuery>) -> 
         )
             .into_response()
     };
-    if !s.recovery.confirmed() || !s.db.ping(Duration::from_secs(2)).await {
+    if !s.recovery.confirmed() || !s.db.writer_ready().await {
         return unavailable();
     }
     if q.edges.as_deref() == Some("1") {
