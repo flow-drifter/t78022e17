@@ -596,18 +596,7 @@ pub fn resolve_arrived(
     match sel.result {
         Ok(p) => {
             out.gateway = s.local && s.origin == Verdict::Gateway;
-            if s.local {
-                out.tags = (0u32..)
-                    .zip(&a.devices)
-                    .find(|(_, d)| d.is_gateway)
-                    .map_or(Tags::None, |(i, _)| Tags::Device(i));
-            } else if let Some(m) = s.mac {
-                out.tags = match (c.devices.get(&m), c.clients.get(&m)) {
-                    (Some(&i), _) => Tags::Device(i),
-                    (None, Some(&i)) => Tags::Client(i),
-                    _ => Tags::None,
-                };
-            }
+            out.tags = applied_tags(&s, &c, a);
             match rt.profile(p.profile) {
                 Some(pr) => {
                     out.choice = Choice::Profile(Arc::clone(&pr.id));
@@ -654,6 +643,21 @@ pub fn resolve_arrived(
     }
     out.held = Some(held);
     out
+}
+
+fn applied_tags(s: &Source, c: &Compiled, a: &Assignment) -> Tags {
+    if s.local {
+        return (0u32..)
+            .zip(&a.devices)
+            .find(|(_, d)| d.is_gateway)
+            .map_or(Tags::None, |(i, _)| Tags::Device(i));
+    }
+    let Some(mac) = s.mac else { return Tags::None };
+    match (c.devices.get(&mac), c.clients.get(&mac)) {
+        (Some(&i), _) => Tags::Device(i),
+        (None, Some(&i)) => Tags::Client(i),
+        _ => Tags::None,
+    }
 }
 
 /// Raises `unifi_assignment_conflict` for `m` once (the key is built on the stack: a device

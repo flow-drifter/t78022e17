@@ -34,9 +34,11 @@ class UnifiIcons(unittest.TestCase):
             data, "PNG", save_all=True,
             append_images=[Image.new("RGB", (32, 32), "white")],
         )
+        payload = data.getvalue()
         with self.assertRaises(ValueError):
-            self.thumbnail(data.getvalue())
+            self.thumbnail(payload)
         data = io.BytesIO()
         Image.new("RGB", (1025, 1)).save(data, "PNG")
+        payload = data.getvalue()
         with self.assertRaises(ValueError):
-            self.thumbnail(data.getvalue())
+            self.thumbnail(payload)

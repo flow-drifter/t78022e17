@@ -63,6 +63,30 @@ struct Way {
     partial: bool,
 }
 
+impl Way {
+    fn dispatch(&self, name: &str, s: &Spec) -> Result<Option<Self>, String> {
+        let mut next = self.clone();
+        // Only a literal output interface can narrow the path without
+        // losing coverage of some traffic on that interface.
+        let mut dispatch = s.clone();
+        dispatch.out_if = None;
+        next.partial |= !dispatch.matches_everything();
+        if let Some(o) = &s.out_if {
+            if o.neg {
+                return Err(format!("{name} dispatches by a negated interface"));
+            }
+            if o.val.ends_with('+') {
+                return Err(format!("{name} dispatches by an interface pattern {}", o.val));
+            }
+            if self.out_ifs.as_ref().is_some_and(|ifs| !ifs.contains(&o.val)) {
+                return Ok(None);
+            }
+            next.out_ifs = Some(vec![o.val.clone()]);
+        }
+        Ok(Some(next))
+    }
+}
+
 /// Does the block match every packet: only comments besides its target?
 fn unconditional(s: &Spec) -> bool {
     s.matches_everything()
@@ -159,24 +183,9 @@ impl Walk<'_> {
                 break;
             }
             if self.t.has_chain(target) && target != GW {
-                let mut next = way.clone();
-                // Only a literal output interface can narrow the path without
-                // losing coverage of some traffic on that interface.
-                let mut dispatch = (*s).clone();
-                dispatch.out_if = None;
-                next.partial |= !dispatch.matches_everything();
-                if let Some(o) = &s.out_if {
-                    if o.neg {
-                        return Err(format!("{name} dispatches by a negated interface"));
-                    }
-                    if o.val.ends_with('+') {
-                        return Err(format!("{name} dispatches by an interface pattern {}", o.val));
-                    }
-                    if way.out_ifs.as_ref().is_some_and(|ifs| !ifs.contains(&o.val)) {
-                        continue;
-                    }
-                    next.out_ifs = Some(vec![o.val.clone()]);
-                }
+                let Some(next) = way.dispatch(name, s)? else {
+                    continue;
+                };
                 self.chain(target, &next)?;
                 if s.target.as_ref().is_some_and(|t| t.goto) && s.matches_everything() {
                     break;

@@ -465,15 +465,7 @@ fn site_devices(l: &SiteLists) -> Result<(Vec<DeviceInfo>, bool), ControllerErro
     Ok((devices, adoption_reported))
 }
 
-/// Assembles one site: bounded, normalised, membership joined. Also says whether its devices
-/// report adoption.
-pub fn assemble(l: SiteLists) -> Result<(SiteInventory, bool), ControllerError> {
-    bound("networks", l.networks.len(), MAX_SITE_NETWORKS)?;
-    bound("devices", l.devices.len(), MAX_SITE_DEVICES)?;
-    bound("groups", l.groups.as_ref().map_or(0, Vec::len), MAX_SITE_GROUPS)?;
-    bound("tags", l.tags.as_ref().map_or(0, Vec::len), MAX_SITE_GROUPS)?;
-
-    let networks = site_networks(&l)?;
+fn site_groups(l: &SiteLists) -> Result<(BTreeMap<String, Group>, Vec<Group>), ControllerError> {
     // Groups and tags: only client groups (`CLIENTS`); members by MAC.
     let mut groups: BTreeMap<String, Group> = BTreeMap::new();
     for g in l.groups.iter().flatten().filter(|g| g.kind == CLIENTS) {
@@ -519,6 +511,19 @@ pub fn assemble(l: SiteLists) -> Result<(SiteInventory, bool), ControllerError> 
     }
     tags.sort_by(|a, b| a.id.cmp(&b.id));
 
+    Ok((groups, tags))
+}
+
+/// Assembles one site: bounded, normalised, membership joined. Also says whether its devices
+/// report adoption.
+pub fn assemble(l: SiteLists) -> Result<(SiteInventory, bool), ControllerError> {
+    bound("networks", l.networks.len(), MAX_SITE_NETWORKS)?;
+    bound("devices", l.devices.len(), MAX_SITE_DEVICES)?;
+    bound("groups", l.groups.as_ref().map_or(0, Vec::len), MAX_SITE_GROUPS)?;
+    bound("tags", l.tags.as_ref().map_or(0, Vec::len), MAX_SITE_GROUPS)?;
+
+    let networks = site_networks(&l)?;
+    let (groups, tags) = site_groups(&l)?;
     // Membership as the groups list it.
     let mut memberships: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     for g in groups.values() {

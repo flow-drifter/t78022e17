@@ -288,6 +288,22 @@ pub fn target(
     }
 }
 
+fn status_link<'a>(ing: &'a Ingress, policy: &NetworkPolicy, status: &mut NetworkStatus) -> Option<&'a Link> {
+    if !policy.needs_helper() {
+        return None;
+    }
+    match ing.verified(&policy.network) {
+        Ok(link) => {
+            status.interface = Some(link.interface.clone());
+            Some(link)
+        }
+        Err(reason) => {
+            status.ingress_reason = Some(reason);
+            None
+        }
+    }
+}
+
 /// Each policy's status, from the helper's last report. `connected`: the helper answers now.
 pub fn status(
     cfg: &EdgeConfig,
@@ -306,20 +322,7 @@ pub fn status(
             destination: p.destination,
             ..Default::default()
         };
-        let link = if p.needs_helper() {
-            match ing.verified(&p.network) {
-                Ok(l) => {
-                    s.interface = Some(l.interface.clone());
-                    Some(l)
-                }
-                Err(e) => {
-                    s.ingress_reason = Some(e);
-                    None
-                }
-            }
-        } else {
-            None
-        };
+        let link = status_link(ing, p, &mut s);
         // Why nothing can be proven for this network now, if so.
         let blocked = if !p.needs_helper() {
             None

@@ -4481,6 +4481,10 @@ fn choose_profile<'a>(
             None => ProfileChoice::Refused,
         };
     }
+    standalone_profile(cfg, r, client_ip)
+}
+
+fn standalone_profile<'a>(cfg: &'a PublishedConfig, r: &Rec, client_ip: IpAddr) -> ProfileChoice<'a> {
     let dev_mac = r.device.as_deref().filter(|d| is_mac(&d.to_ascii_lowercase()));
 
     let range_matches = matching_ranges(cfg, client_ip);

@@ -847,22 +847,7 @@ impl Publisher {
                 es.unifi_issued = None;
                 failed = Some(e);
             }
-            if let Some(why) = es
-                .running
-                .version
-                .as_deref()
-                .and_then(crate::instance::unsupported_release)
-            {
-                let decision = Decision {
-                    fingerprint: def.key.clone(),
-                    held: Some(Held {
-                        reason: HeldReason::UnsupportedRelease,
-                        message: format!(
-                            "Edge {why}. Reinstall a supported release on the device. Core is holding new policy and updates."
-                        ),
-                    }),
-                    ..Decision::default()
-                };
+            if let Some(decision) = unsupported_edge(&es, def) {
                 self.hold(state, def, &es, None, decision, &mut retire);
                 continue;
             }
@@ -1949,6 +1934,24 @@ async fn over_budget_alerts(
         .await?;
     state.alerts.announce(ch);
     Ok(())
+}
+
+fn unsupported_edge(es: &EdgeState, def: &crate::config::model::EdgeDef) -> Option<Decision> {
+    let why = es
+        .running
+        .version
+        .as_deref()
+        .and_then(crate::instance::unsupported_release)?;
+    Some(Decision {
+        fingerprint: def.key.clone(),
+        held: Some(Held {
+            reason: HeldReason::UnsupportedRelease,
+            message: format!(
+                "Edge {why}. Reinstall a supported release on the device. Core is holding new policy and updates."
+            ),
+        }),
+        ..Decision::default()
+    })
 }
 
 #[cfg(test)]
