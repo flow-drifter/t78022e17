@@ -290,28 +290,10 @@ pub fn bind(path: &Path, service: bool) -> Result<UnixListener> {
 const LISTEN_BACKLOG: u32 = 128;
 
 /// Serves the admin socket.
-pub async fn serve(edge: Arc<Edge>, listener: UnixListener, mut confirm_trial: bool) -> Result<()> {
-    let mut report_at = tokio::time::Instant::now();
+pub async fn serve(edge: Arc<Edge>, listener: UnixListener) -> Result<()> {
     let sem = Arc::new(Semaphore::new(MAX_CONNS));
     loop {
-        let (stream, _) = tokio::select! {
-            // A failed directory sync can leave a visible report. Keep the
-            // listener bound and serve commands between write attempts.
-            _ = tokio::time::sleep_until(report_at), if confirm_trial => {
-                let state = Arc::clone(&edge.state);
-                let report = move || state.mark_ready(picket_api::release_version());
-                if edge.fw.incompatible().is_none()
-                    && let Err(e) = tokio::task::spawn_blocking(report).await?
-                {
-                    tracing::warn!("writing ready_version: {}", crate::diag::cap_chain(&e));
-                    report_at = tokio::time::Instant::now() + edge.dns.tuning.rebind_every;
-                } else {
-                    confirm_trial = false;
-                }
-                continue;
-            }
-            incoming = listener.accept() => incoming?,
-        };
+        let (stream, _) = listener.accept().await?;
         let Ok(permit) = Arc::clone(&sem).try_acquire_owned() else {
             drop(stream); // over the connection cap
             continue;

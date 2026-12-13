@@ -126,6 +126,7 @@ async fn trial_waits_for_a_slow_ssd_before_loading_its_only_copy_of_the_filters(
             .await
             .is_err()
     );
+    assert_admin_waiting(&d).await;
     assert!(!d.data.join(READY_FILE).exists());
     drop(release);
     let candidate = tokio::time::timeout(T, startup).await.unwrap();
@@ -134,6 +135,18 @@ async fn trial_waits_for_a_slow_ssd_before_loading_its_only_copy_of_the_filters(
     assert!(wait_until(T, || d.data.join(READY_FILE).exists()).await);
     assert!(up.seen().iter().all(|q| !q.msg.qname.starts_with("blocked.")));
     candidate.shutdown().await;
+}
+
+async fn assert_admin_waiting(d: &Dirs) {
+    let socket = d.run.join(picket_edge::paths::ADMIN_SOCKET);
+    let status = tokio::time::timeout(
+        Duration::from_secs(3),
+        picket_edge::admin::call(&socket, "status", json!({})),
+    )
+    .await
+    .expect("admin must answer while trial readiness is pending")
+    .unwrap();
+    assert_eq!(status.get("ready_version"), Some(&Value::Null));
 }
 
 async fn answers(r: &Running) {
@@ -451,12 +464,26 @@ async fn listener_trial_serves_admin_while_the_ready_file_is_unwritable() {
     // Fail the rename after startup clears stale reports, before admin binds.
     let ready = d.data.join(READY_FILE);
     fs::create_dir(&ready).unwrap();
+    // Hold the state writer across the bind. Even a stalled readiness write
+    // must leave status available to diagnose the trial.
+    let (locked, acquired) = tokio::sync::oneshot::channel();
+    let (release, blocked) = std::sync::mpsc::channel::<()>();
+    let state = Arc::clone(&candidate.edge.state);
+    let writer = tokio::task::spawn_blocking(move || {
+        state.update(|_| {
+            locked.send(()).unwrap();
+            blocked.recv_timeout(T).unwrap();
+        })
+    });
+    acquired.await.unwrap();
     fs::remove_file(&socket).unwrap();
     assert!(wait_until(T, || socket.exists()).await);
-    picket_edge::admin::call(&socket, "status", json!({}))
-        .await
-        .unwrap();
-    assert!(candidate.edge.state.get().ready_version.is_none());
+    assert_admin_waiting(&d).await;
+    release.send(()).unwrap();
+    writer.await.unwrap().unwrap();
+    let reported = || candidate.edge.state.get().ready_version.is_some();
+    assert!(!wait_until(Duration::from_millis(250), reported).await);
+    assert_admin_waiting(&d).await;
     fs::remove_dir(&ready).unwrap();
     assert!(wait_until(T, || ready.is_file()).await);
     candidate.shutdown().await;

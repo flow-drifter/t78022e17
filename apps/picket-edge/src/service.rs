@@ -634,15 +634,7 @@ async fn finish_start(prepared: PreparedStart) -> Result<Running> {
             None
         }
     };
-
-    // A trial must prove the offline policy before binding DNS or reporting
-    // readiness. Ordinary starts can serve the admin socket during disk load.
-    if trial.is_some() {
-        convergence::start_from_disk(&edge).await;
-    }
-    let trial = trial.map(|t| t.check(&edge));
-    let admin_confirms = matches!(&trial, Some(Ok(t)) if t.bound_listeners == 0);
-
+    let (confirm_on_admin, verified) = watch::channel(false);
     let listener = Arc::new(tokio::sync::Mutex::new(listener));
     let runtime_dir = opts.runtime_dir.clone();
     {
@@ -653,6 +645,7 @@ async fn finish_start(prepared: PreparedStart) -> Result<Running> {
             let l = Arc::clone(&listener);
             let sock = sock.clone();
             let rd = runtime_dir.clone();
+            let verified = verified.clone();
             async move {
                 let taken = l.lock().await.take();
                 let listener = match taken {
@@ -662,14 +655,26 @@ async fn finish_start(prepared: PreparedStart) -> Result<Running> {
                         admin::bind(&sock, service)?
                     }
                 };
-                admin::serve(e, listener, admin_confirms).await
+                // Keep accepting commands during both policy load and readiness I/O.
+                tokio::try_join!(
+                    admin::serve(Arc::clone(&e), listener),
+                    report_admin_ready(&e, verified)
+                )?;
+                Ok(())
             }
         });
     }
 
-    if let Some(checked) = trial {
-        match checked {
+    // A trial must prove the offline policy before binding DNS or reporting readiness.
+    // No follower, garbage collection or core fetch can repair it for the test.
+    if trial.is_none() {
+        crate::dns::spawn(&edge, client.clone(), 0);
+    }
+    convergence::start_from_disk(&edge).await;
+    if let Some(t) = trial {
+        match t.check(&edge) {
             Ok(t) => {
+                confirm_on_admin.send_replace(t.bound_listeners == 0);
                 crate::dns::spawn(&edge, client.clone(), t.bound_listeners);
                 let e = Arc::clone(&edge);
                 sup.spawn("offline-handoff", Kind::Critical, move || {
@@ -689,8 +694,6 @@ async fn finish_start(prepared: PreparedStart) -> Result<Running> {
             Err(e) => tracing::error!("withholding DNS and readiness until rollback: {e}"),
         }
     } else {
-        crate::dns::spawn(&edge, client.clone(), 0);
-        convergence::start_from_disk(&edge).await;
         spawn_core(&edge, client, tuning.convergence, tuning.session);
     }
 
@@ -701,6 +704,24 @@ async fn finish_start(prepared: PreparedStart) -> Result<Running> {
         shipper: shipper_handle,
         socket,
     })
+}
+
+/// Only a bound admin task may confirm a verified trial that had no working
+/// DNS listeners. A later bind can still observe the decision after startup.
+async fn report_admin_ready(edge: &Edge, mut verified: watch::Receiver<bool>) -> Result<()> {
+    if verified.wait_for(|&ready| ready).await.is_err() {
+        return Ok(());
+    }
+    while edge.fw.incompatible().is_none()
+        && let Err(e) = edge
+            .state
+            .update_async(|s| s.ready_version = Some(picket_api::release_version().to_owned()))
+            .await
+    {
+        tracing::warn!("writing ready_version: {}", crate::diag::cap_chain(&e));
+        tokio::time::sleep(edge.dns.tuning.rebind_every).await;
+    }
+    Ok(())
 }
 
 /// Start the tasks that may replace or reclaim the previous policy.

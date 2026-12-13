@@ -128,10 +128,10 @@ The candidate must bind every listener that was bound at handoff. A listener
 that was already unavailable may remain down or recover. If none were bound,
 including when an enrolled edge has no assigned listeners, the candidate
 needs a bound admin socket to confirm the update. A recovered DNS port can
-serve the verified policy while the admin socket retries. The admin task holds
-the socket open while writing readiness. All candidates must reproduce the
-policy and have no known helper incompatibility before writing the version and run ID to
-`data_dir/.update-ready.json`.
+serve the verified policy while the admin socket retries. The admin task
+accepts commands during the offline policy load and the readiness write.
+All candidates must reproduce the policy and have no known helper
+incompatibility before writing the version and run ID to `data_dir/.update-ready.json`.
 The updater requires this run's report within 120 seconds. It checks that
 systemd reports the service active, then reads the report again. This excludes
 a dead process's report during the restart delay.
