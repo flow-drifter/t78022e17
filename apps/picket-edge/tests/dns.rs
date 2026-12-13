@@ -5402,6 +5402,7 @@ async fn records_carry_the_device_key_the_edge_counts_by() {
                 msg: &msg,
                 client: std::net::SocketAddr::new(from.parse().unwrap(), 53_000),
                 ingress: None,
+                local: None,
                 listener: "lan-dns",
                 udp_payload: 1232,
                 proto: Proto::Udp,

@@ -1010,7 +1010,12 @@ async fn failed_reads_hold_a_condition_and_are_retried() {
     );
     f.with(|s| s.fail.clear());
     assert!(wait_until(T, || !held("http_503")).await, "a retry clears it");
-    assert!(core.with(|s| s.inventories.last().is_some_and(|i| i.complete)));
+    // The controller condition clears before the recovered inventory reaches Core.
+    assert!(
+        wait_until(T, || core
+            .with(|s| s.inventories.last().is_some_and(|i| i.complete)))
+        .await
+    );
     r.shutdown().await;
 }
 
