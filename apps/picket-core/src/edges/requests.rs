@@ -158,33 +158,33 @@ pub async fn install_now(state: &AppState, edge: &str, downgrade: bool) -> CoreR
         .releases
         .offer()
         .ok_or_else(|| CoreError::Conflict("core offers no edge release (see release_invalid)".into()))?;
-    let live = state.edges.hub.live(edge);
-    let hello = live.hello_for(&key).ok_or_else(|| {
+    let live = state.edges.hub.live_with_hello_for(edge, &key);
+    let arch = live.hello.as_ref().map(|h| h.arch.clone()).ok_or_else(|| {
         CoreError::Conflict("the edge hasn't connected yet, so its architecture is unknown".into())
     })?;
-    let running = &hello.edge_version;
-    if let Some(why) = crate::instance::unsupported_release(running) {
+    let running = live.hello.as_ref().map(|h| h.edge_version.clone());
+    if let Some(why) = running.as_deref().and_then(crate::instance::unsupported_release) {
         return Err(CoreError::Conflict(format!(
             "edge {why}. Reinstall a supported release on the device."
         )));
     }
-    let newer = crate::edges::render::release_relation(Some(running), &offer.version)
+    let newer = crate::edges::render::release_relation(running.as_deref(), &offer.version)
         == crate::edges::render::ReleaseRelation::EdgeNewer;
     if newer && !downgrade {
         return Err(CoreError::ConflictCode(
             "would_downgrade",
             format!(
-                "the edge runs {running}, newer than the release core offers ({}). Installing the older release \
-                 is a downgrade and must be asked for as one (downgrade: true)",
+                "the edge runs {}, newer than the release core offers ({}); installing the older release \
+             is a downgrade and must be asked for as one (downgrade: true)",
+                running.as_deref().unwrap_or_default(),
                 offer.version
             ),
         ));
     }
-    let downgrade_from = newer.then(|| running.clone());
-    let arch = &hello.arch;
+    let downgrade_from = running.filter(|_| newer);
     let blake3 = offer
         .manifests
-        .get(arch)
+        .get(&arch)
         .cloned()
         .ok_or_else(|| CoreError::Conflict(format!("core has no {arch} release to offer")))?;
     let edge_s = edge.to_string();

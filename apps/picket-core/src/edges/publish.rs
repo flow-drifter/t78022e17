@@ -753,8 +753,12 @@ impl Publisher {
         shared: &SharedInputs,
     ) -> CoreResult<EdgeState> {
         let edge = &def.id;
-        let live = state.edges.hub.live(edge);
-        let hello = live.hello_for(&def.key);
+        // An install requires a matching hello. Read requests first so a new
+        // install cannot be judged against a hello sampled before it existed.
+        // Retirement checks the request ID for writes after this read.
+        let requests = super::requests(&state.db, &state.clock, edge).await?;
+        let live = state.edges.hub.live_with_hello_for(edge, &def.key);
+        let hello = live.hello.as_ref();
         let bundle_heads = shared.bundle_heads.clone();
         Ok(EdgeState {
             lookup_modules: hello.map(|h| h.lookup_modules.clone()),
@@ -765,7 +769,7 @@ impl Publisher {
                 version: hello.map(|h| h.edge_version.clone()),
                 arch: hello.map(|h| h.arch.clone()),
             },
-            requests: crate::edges::requests(&state.db, &state.clock, edge).await?,
+            requests,
             secrets: shared.secrets.clone(),
             lanca_root: Some(shared.lanca_root.clone()),
         })
@@ -776,11 +780,16 @@ impl Publisher {
     /// failures loading shared inputs or committing the publication still fail the whole pass.
     pub async fn render(&self, state: &SharedState, only: Option<BTreeSet<String>>) -> CoreResult<()> {
         let _serial = self.render_lock.lock().await;
-        self.render_locked(state, only).await
+        self.render_locked(state, state.config.model_at_revision().await?, only)
+            .await
     }
 
-    async fn render_locked(&self, state: &SharedState, only: Option<BTreeSet<String>>) -> CoreResult<()> {
-        let (model, revision) = state.config.model_at_revision().await?;
+    async fn render_locked(
+        &self,
+        state: &SharedState,
+        (model, revision): (crate::config::Model, i64),
+        only: Option<BTreeSet<String>>,
+    ) -> CoreResult<()> {
         let shared = SharedInputs::load(state, &model).await?;
         let mut failed = None;
         let mut changed: Vec<Candidate> = Vec::new();
@@ -1139,7 +1148,11 @@ impl Publisher {
                 // registration while this request waited for the render lock.
                 let _serial = self.render_lock.lock().await;
                 if self.served_for(edge, fingerprint).is_none() {
-                    self.render_locked(state, Some(BTreeSet::from([edge.to_string()])))
+                    let (model, revision) = state.config.model_at_revision().await?;
+                    if model.edges.get(edge).is_none_or(|def| def.key != fingerprint) {
+                        return Err(CoreError::Forbidden("edge registration changed".into()));
+                    }
+                    self.render_locked(state, (model, revision), Some(BTreeSet::from([edge.to_string()])))
                         .await?;
                 }
                 self.served_for(edge, fingerprint)
@@ -1147,9 +1160,10 @@ impl Publisher {
             }
         };
         // A new hello can arrive before the publisher has replaced its previous offer.
-        let live = state.edges.hub.live(edge);
+        let live = state.edges.hub.live_with_hello_for(edge, fingerprint);
         let update = if live
-            .hello_for(fingerprint)
+            .hello
+            .as_ref()
             .is_some_and(|h| crate::instance::unsupported_release(&h.edge_version).is_some())
         {
             // A policy hold must still let the administrator end temporary allows.

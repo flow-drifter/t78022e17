@@ -1923,10 +1923,9 @@ pub async fn view(state: &SharedState, edge: &str) -> CoreResult<EdgeStatusView>
         .get(edge)
         .ok_or_else(|| CoreError::NotFound(format!("no edge {edge:?}")))?
         .clone();
-    let live = state.edges.hub.live(edge);
+    let live = state.edges.hub.live_with_hello_for(edge, &def.key);
     let now = state.clock.now();
     let current = crate::edges::interfaces::current(&live);
-    let hello = live.hello_for(&def.key);
     let (published, decision) = state
         .edges
         .publisher
@@ -2039,7 +2038,7 @@ pub async fn view(state: &SharedState, edge: &str) -> CoreResult<EdgeStatusView>
         .map(|l| ListenerFlag {
             id: l.id.clone(),
             bind: l.bind.clone(),
-            allowed: hello.map(|h| h.bind_allowed(&l.bind)),
+            allowed: live.hello.as_ref().map(|h| h.bind_allowed(&l.bind)),
             fit: crate::edges::interfaces::check_listener(l, &live, current),
         })
         .collect();
@@ -2052,7 +2051,7 @@ pub async fn view(state: &SharedState, edge: &str) -> CoreResult<EdgeStatusView>
         offline_since: offline_since.map(|t| crate::util::ts(&t)),
         alert_after_s,
         session: state.edges.hub.session(edge),
-        hello: hello.cloned(),
+        hello: live.hello.clone(),
         heartbeat: live
             .heartbeat
             .as_ref()
@@ -2095,13 +2094,17 @@ pub async fn view(state: &SharedState, edge: &str) -> CoreResult<EdgeStatusView>
         }
         .and_then(|r| serde_json::to_value(r).ok()),
         release_state: release_state(
-            hello,
+            live.hello.as_ref(),
             // The release for this edge's architecture, as the offer would name it.
             state
                 .edges
                 .releases
                 .offer()
-                .filter(|o| hello.is_some_and(|h| o.manifests.contains_key(&h.arch)))
+                .filter(|o| {
+                    live.hello
+                        .as_ref()
+                        .is_some_and(|h| o.manifests.contains_key(&h.arch))
+                })
                 .map(|o| o.version)
                 .as_deref(),
             def.settings.auto_update,

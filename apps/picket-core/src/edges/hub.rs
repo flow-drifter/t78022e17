@@ -214,16 +214,6 @@ pub struct EdgeLive {
     pub cert_roots: Option<std::collections::BTreeMap<String, String>>,
 }
 
-impl EdgeLive {
-    /// Replacing a device keeps its edge ID. Its predecessor's hello can
-    /// remain in the hub until the new device opens its first session.
-    pub(super) fn hello_for(&self, fingerprint: &str) -> Option<&HelloInfo> {
-        self.hello
-            .as_ref()
-            .filter(|_| self.hello_key.as_deref() == Some(fingerprint))
-    }
-}
-
 struct Slot {
     id: u64,
     /// The key the session's connection presented.
@@ -1100,6 +1090,16 @@ impl Hub {
             .ok()
             .and_then(|l| l.get(edge).cloned())
             .unwrap_or_default()
+    }
+
+    /// A key replacement keeps the edge ID and its history. Only use the
+    /// last hello for device capabilities if it came from this registration.
+    pub(super) fn live_with_hello_for(&self, edge: &str, fingerprint: &str) -> EdgeLive {
+        let mut live = self.live(edge);
+        if live.hello_key.as_deref() != Some(fingerprint) {
+            live.hello = None;
+        }
+        live
     }
 
     /// The root of the certificate `edge` last reported its managed listener `listener` serves
