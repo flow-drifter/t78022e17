@@ -338,10 +338,21 @@ mod tests {
                 .filter(|l| classify(path).served_on(*l))
                 .collect::<Vec<_>>()
         };
-        for p in ["/", "/settings", "/browser-extension", "/healthz", "/api/ui/v1/identity"] {
+        for p in [
+            "/",
+            "/settings",
+            "/browser-extension",
+            "/healthz",
+            "/api/ui/v1/identity",
+        ] {
             assert_eq!(on(p), [Admin], "{p}");
         }
-        for p in ["/lists/block.txt", "/lanca/ca.crt", "/lanca/ca.pem", "/browser-extension/x.zip"] {
+        for p in [
+            "/lists/block.txt",
+            "/lanca/ca.crt",
+            "/lanca/ca.pem",
+            "/browser-extension/x.zip",
+        ] {
             assert_eq!(on(p), [Downloads, DownloadsHttp], "{p}");
         }
         assert_eq!(on("/metrics"), [Metrics]);
