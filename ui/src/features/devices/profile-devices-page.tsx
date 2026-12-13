@@ -4,7 +4,8 @@ import { Explain, PageHeader, Panel } from "@/components/patterns/page";
 import { useEntities, useSettings } from "@/api/queries";
 import { formatCompact } from "@/lib/format";
 import { Activity } from "./activity";
-import { useSeenDevices } from "./devices-page";
+import { ProfileAssignments } from "@/features/unifi/usage";
+import { useIntegratedEdges, useSeenDevices } from "./devices-page";
 import { deviceLabel } from "./mac";
 import { devicesUsingProfile } from "./protection";
 
@@ -14,9 +15,10 @@ export function ProfileDevicesPage() {
   const clients = useEntities("clients");
   const settings = useSettings();
   const devices = useSeenDevices();
+  const integrated = useIntegratedEdges();
   const def = settings.data?.settings.default_profile ?? null;
   const entries = (clients.data ?? []).filter((c) => c.profile === profileId);
-  const using = devices.data && clients.data && settings.data ? devicesUsingProfile(profileId, devices.data.items) : null;
+  const using = devices.data && clients.data && settings.data && integrated.ready ? devicesUsingProfile(profileId, devices.data.items.filter((d) => !integrated.has(d.edge))) : null;
   return (
     <div className="space-y-4">
       <PageHeader
@@ -26,9 +28,10 @@ export function ProfileDevicesPage() {
           </span>
         }
         crumbs={[{ label: "Profiles", to: "/profiles" }, { label: <SafeText mono>{profileId}</SafeText>, to: "/profiles/$profileId", params: { profileId } }, { label: "Devices" }]}
-        description="Which devices get this profile, through a client entry or as the default, and what they asked for."
+        description="Compare current assignments with recorded requests."
       />
-      <Panel title="Who gets this profile" description="From the client list and the default profile as they are now. A listener endpoint that names this profile adds the devices that use it; those show under Activity.">
+      <ProfileAssignments profile={profileId} />
+      <Panel title="Who gets this profile" description="On standalone edges, from the current client list and default profile. A listener endpoint that names this profile adds the devices that use it; those show under Activity.">
         <div className="space-y-2 text-body">
           <p>
             {def === profileId ? "It is the default profile: every device no client entry gives a profile gets it." : "It is not the default profile."}{" "}
