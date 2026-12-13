@@ -19,6 +19,13 @@ the binary can read. Until a production schema change needs a transformation, on
 current schemas are supported. The same checks protect an intentional package switch
 back to a build that reads the same schemas.
 
+Core rechecks an accepted backup against the running binary's floor before carrying
+over local data or moving the live instance. If the backup is below the floor,
+core exits 78 and leaves the restore pending for a release that supports both
+instances. If the switch was already underway, core rolls back to the supported
+original instance. During rollback the floor applies to the parked instance,
+even when the trial's marker has already replaced the live one.
+
 Core shows a hold for an edge reporting a version below the floor. It withdraws offers,
 refuses install requests and leaves the working policy in place. The withdrawal still
 carries pending temporary allow revocations. The edge applies and acknowledges them

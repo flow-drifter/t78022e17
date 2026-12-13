@@ -353,7 +353,7 @@ fn reexec_with_env(data_dir: &Path) -> Result<(), ExitError> {
         return Ok(());
     }
     // Without the marker there is nothing to re-execute for: report it now.
-    crate::instance::require_marker(data_dir)?;
+    crate::instance::require_instance(data_dir)?;
     let exe = std::env::current_exe().map_err(|e| ExitError::new(1, format!("current_exe: {e}")))?;
     let mut cmd = std::process::Command::new(exe);
     cmd.args(std::env::args_os().skip(1))

@@ -821,6 +821,42 @@ fn release_info_reports_the_compiled_upgrade_floor_without_an_instance() {
 }
 
 #[test]
+fn run_restores_the_supported_instance_after_a_below_floor_backup_trial() {
+    use picket_core::recovery;
+
+    let (d, init, _, _) = init_dir();
+    let dir = d.path();
+    let archive = dir.join("instance.tar.zst");
+    for (cmd, arg) in [("backup", "--output"), ("recover", "--archive")] {
+        let out = run_bin(&[
+            cmd,
+            "--data-dir",
+            dir.to_str().unwrap(),
+            arg,
+            archive.to_str().unwrap(),
+        ]);
+        assert!(out.status.success(), "{}", stderr(&out));
+    }
+    fs::write(dir.join("logs/probe"), b"before restore").unwrap();
+    // Simulate the accepting binary stopping after installation. Only the
+    // parked instance meets the next binary's floor.
+    {
+        let _lock = instance::lock_data_dir(dir).unwrap();
+        assert!(recovery::at_start(dir).unwrap().unconfirmed.is_some());
+        assert!(!dir.join("logs/probe").exists());
+        set_confirmed_release(dir, "0.0.0");
+    }
+    let (child, _) = spawn_run(dir);
+    kill(child);
+    assert_eq!(instance::require_marker(dir).unwrap(), init.marker);
+    assert_eq!(fs::read(dir.join("logs/probe")).unwrap(), b"before restore");
+    assert_eq!(
+        recovery::read_state(dir).unwrap().recent[0].phase,
+        recovery::Phase::Failed
+    );
+}
+
+#[test]
 fn upgrade_floor_refuses_before_cleanup_or_writes() {
     let (d, init, _, _) = init_dir();
     assert_eq!(init.marker.confirmed_release, picket_api::VERSION);

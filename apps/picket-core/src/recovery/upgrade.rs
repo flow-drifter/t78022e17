@@ -11,8 +11,6 @@ use crate::{error::ExitError, instance, util::fsync_dir};
 
 /// Called with the directory locked and all databases still closed.
 pub(crate) fn prepare(dir: &Path) -> Result<AtStart, ExitError> {
-    // Check under the lock before even recovery cleanup can change a refused instance.
-    instance::require_marker(dir)?;
     let mut at = super::at_start(dir)?;
     let marker = instance::require_marker(dir)?;
     let target = picket_api::release_version();

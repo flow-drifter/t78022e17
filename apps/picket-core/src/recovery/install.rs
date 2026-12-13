@@ -105,6 +105,24 @@ fn keep_marker(data_dir: &Path, to: &Path) -> Result<()> {
     crate::util::write_atomic(&to.join(MARKER), &bytes, 0o600)
 }
 
+/// The instance to protect before resuming recovery. During placement the
+/// live marker may already belong to the trial, even before Starting is recorded.
+pub(super) fn source_dir(data_dir: &Path, current: Option<&Operation>) -> Result<std::path::PathBuf> {
+    let Some(op) = current else {
+        return Ok(data_dir.to_owned());
+    };
+    let prev = previous_dir(data_dir, &op.id);
+    let parked = match (op.phase, op.step) {
+        (Phase::Installing, Some(Step::Place))
+        | (Phase::Starting, _)
+        | (Phase::RollingBack, Some(Step::Unplace)) => true,
+        // A failed Park can reach Unpark before it copied the marker or moved any files.
+        (Phase::RollingBack, Some(Step::Unpark)) => exists(&prev.join(MARKER))?,
+        _ => false,
+    };
+    Ok(if parked { prev } else { data_dir.to_owned() })
+}
+
 /// Installs `op`'s candidate (module docs), persisting each step through `persist`; `op` ends
 /// `starting`. On an error before [`Step::Park`] began, nothing moved.
 pub fn install(
