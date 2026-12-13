@@ -725,7 +725,7 @@ fn a_deny_a_copy_cant_reproduce_withholds_the_networks_grants() {
         ),
         (&|x| deny(x, "-m limit --limit 5/sec "), "the limit match"),
         (
-            &|x| deny(x, "-m recent --rcheck --seconds 60 --name x --rsource "),
+            &|x| deny(x, "-m recent --rcheck --seconds 60 --name x "),
             "the recent match",
         ),
     ];
