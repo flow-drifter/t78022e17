@@ -925,6 +925,29 @@ fn edge_rules(m: &Model, o: &mut Out) {
                 "ack_wait_ms must be at most 2000".into(),
             );
         }
+        if s.unifi
+            .site
+            .as_deref()
+            .is_some_and(|x| !picket_api::unifi::is_object_id(x))
+        {
+            o.err(
+                e,
+                id,
+                Some("unifi.site"),
+                "bad_site",
+                "a UniFi site id: 1 to 64 of A-Z, a-z, 0-9, _ and -".into(),
+            );
+        }
+        if s.unifi.controller.is_some() {
+            o.err(
+                e,
+                id,
+                Some("unifi.controller"),
+                "controller_managed",
+                "the controller is set with PUT unifi/controller; core gives it to the designated edge"
+                    .into(),
+            );
+        }
         if let Some(r) = &s.unifi.redirect {
             // edge.md §9: a redirect needs the helper, which needs firewall interfaces.
             if fw.interfaces.is_empty() {

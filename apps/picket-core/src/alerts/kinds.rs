@@ -110,6 +110,11 @@ delayed_kinds! {
     // A proxy a route names can't be reached from the edge (#66): a connection the proxy drops
     // once raises nothing, a wrong `reachable_from` holds it.
     EDGE_PROXY_UNREACHABLE = "edge_proxy_unreachable", 60, EDGE_CONDITION;
+    // UniFi (#729): an edge refusing integrated access is raised at once; a controller request
+    // that fails once and works on the retry ten seconds later raises nothing.
+    EDGE_UNIFI_ASSIGNMENT = "edge_unifi_assignment", 0, EDGE_CONDITION;
+    EDGE_UNIFI_CONTROLLER = "edge_unifi_controller", 60, EDGE_CONDITION;
+    EDGE_UNIFI_ASSIGNMENT_CONFLICT = "edge_unifi_assignment_conflict", 0, EDGE_CONDITION;
     UPSTREAM_INVALID_SPIKE = "upstream_invalid_spike", 300,
         "How long an edge's heartbeats must keep showing more than 1 % of its upstream answers invalid, counted from the first \
          such heartbeat, before the alert is raised.";
@@ -720,6 +725,66 @@ pub const KINDS: &[KindDef] = &[
             Some("oom_killed"),
             "Resolved when the edge has run for an hour since the kill, or reports without the condition.",
         ),
+        NotRaised,
+    ),
+    k(
+        "edge_unifi_assignment",
+        O,
+        H,
+        "Edge refuses UniFi-assigned access",
+        "An integrated edge has no UniFi assignment it can apply: none yet, its lease expired (no complete controller read of its site within the maximum age), or its clock isn't synchronised so the lease can't be checked. It refuses integrated access until one applies; it never falls back to broader permissions.",
+        Waits(delayed::EDGE_UNIFI_ASSIGNMENT),
+        edge("unifi_assignment"),
+        NotRaised,
+    ),
+    k(
+        "edge_unifi_controller",
+        O,
+        H,
+        "UniFi controller request failed",
+        "The designated edge's request to the UniFi controller failed: unreachable, an untrusted certificate, a key without permission, or an endpoint this release can't read. The detail names the error. The last complete snapshot stays in force until it expires.",
+        Waits(delayed::EDGE_UNIFI_CONTROLLER),
+        edge("unifi_controller"),
+        NotRaised,
+    ),
+    k(
+        "edge_unifi_assignment_conflict",
+        O,
+        H,
+        "UniFi assignment conflict",
+        "A client's mapped UniFi groups give several profiles, none of them its network's, or a UniFi device's tags give several profiles. The edge refuses its ordinary DNS until the memberships are fixed.",
+        Waits(delayed::EDGE_UNIFI_ASSIGNMENT_CONFLICT),
+        edge("unifi_assignment_conflict"),
+        NotRaised,
+    ),
+    k(
+        "unifi_read_failed",
+        O,
+        H,
+        "UniFi controller read failed",
+        "The designated edge sent a controller read that failed or was incomplete (a list over its bound, a permission or endpoint error). Core keeps the last complete snapshot; the detail names the error.",
+        Now("Raised by each failed or incomplete read the designated edge sends."),
+        Event("Resolved by the next complete read."),
+        NotRaised,
+    ),
+    k(
+        "unifi_snapshot_stale",
+        O,
+        H,
+        "UniFi reconciliation stopped",
+        "No complete controller read of a site an integrated edge serves arrived within three refresh periods. Its snapshot is still in force until it reaches the maximum age.",
+        Now("Raised by core's check every 15 seconds."),
+        Condition(None, "Resolved when a complete read of the site arrives."),
+        NotRaised,
+    ),
+    k(
+        "unifi_snapshot_expired",
+        O,
+        H,
+        "UniFi snapshot expired",
+        "A site's last complete controller read is older than the maximum age (or there is none): its integrated edges' assignments have expired and they refuse integrated access.",
+        Now("Raised by core's check every 15 seconds."),
+        Condition(None, "Resolved when a complete read of the site arrives."),
         NotRaised,
     ),
     k(
@@ -1371,10 +1436,11 @@ mod tests {
         // #127: the 14 kinds with a stated default and the 10 that default to at once, #160's
         // `lanca_listener_other_root` (10 min), #122's `edge_secrets_unavailable` and #56's
         // `edge_oom_killed` (at once), #248's `edge_diag_off_ssd` and `edge_spool_off_ssd`
-        // (10 min), #66's `edge_proxy_unreachable` (1 min).
+        // (10 min), #66's `edge_proxy_unreachable` (1 min), #729's `edge_unifi_controller` (1 min),
+        // `edge_unifi_assignment` and `edge_unifi_assignment_conflict` (at once).
         let (stated, immediate): (Vec<&Delayed>, Vec<&Delayed>) =
             delayed::ALL.iter().partition(|w| w.default_s() > 0);
-        assert_eq!((stated.len(), immediate.len()), (18, 12));
+        assert_eq!((stated.len(), immediate.len()), (19, 14));
     }
 
     /// A kind resolves by its condition exactly when an edge's condition or core's watch raises

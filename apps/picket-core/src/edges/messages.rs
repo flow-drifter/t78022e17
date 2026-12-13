@@ -158,7 +158,14 @@ pub fn sanitize_have(h: &mut Have) {
         activation,
         secrets,
         secrets_key,
+        assignment,
     } = h;
+    if assignment
+        .as_deref()
+        .is_some_and(|a| !picket_api::ids::is_object_id(a))
+    {
+        *assignment = None;
+    }
     ids(config);
     ids(secrets);
     id_map(bundles);
@@ -291,6 +298,8 @@ fn sanitize_applied(a: &mut Applied) {
         install_now,
         revoked_allows,
         grants,
+        controller_writes,
+        controller_refresh,
     } = a;
     let id = |o: &mut Option<String>| {
         if o.as_deref().is_some_and(|i| !picket_api::ids::is_id64(i)) {
@@ -321,6 +330,28 @@ fn sanitize_applied(a: &mut Applied) {
         }
     }
     *grants = bounded_grants;
+    // Controller writes (#729): ids as core makes them, bounded text.
+    let mut writes = BTreeMap::new();
+    for (k, mut v) in std::mem::take(controller_writes) {
+        if writes.len() >= picket_api::unifi::MAX_CONTROLLER_WRITES || k.is_empty() || k.len() > 64 {
+            continue;
+        }
+        if let Some(e) = &mut v.error {
+            cut(&mut e.code, 64);
+            cut(&mut e.detail, 512);
+        }
+        if v.created
+            .as_deref()
+            .is_some_and(|c| !picket_api::unifi::is_object_id(c))
+        {
+            v.created = None;
+        }
+        writes.insert(k, v);
+    }
+    *controller_writes = writes;
+    if controller_refresh.as_deref().is_some_and(|r| r.len() > 64) {
+        *controller_refresh = None;
+    }
 }
 
 /// `cert_roots` (api.md §3; core.md §11): listener ids that are labels, roots that are

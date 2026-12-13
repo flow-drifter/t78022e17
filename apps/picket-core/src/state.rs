@@ -145,6 +145,8 @@ pub struct AppState {
     /// Instance backups and recovery: the planned restart, the dataset id (decision record
     /// 0240).
     pub recovery: Arc<crate::recovery::Runtime>,
+    /// The UniFi integration's parsed snapshots (#729).
+    pub unifi: crate::unifi::Runtime,
     pub shutdown: CancellationToken,
 }
 

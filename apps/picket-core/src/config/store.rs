@@ -1458,6 +1458,11 @@ pub fn delete_secret(
             p.id
         )));
     }
+    if crate::unifi::store::secret_in_use(tx, name)? {
+        return Err(CoreError::Conflict(format!(
+            "the UniFi controller's API key is secret {name:?}"
+        )));
+    }
     if let Some(proxy) = m.proxies.values().find(|p| {
         p.authentication
             .as_ref()

@@ -623,6 +623,13 @@ impl Publisher {
                 .requests
                 .granted_allows
                 .retain(|g| es.requests.granted_allows.contains(g));
+            // The UniFi lease and writes don't wait for the held config (#729): a lease that
+            // isn't renewed expires on the edge.
+            manifest.assignment.clone_from(&es.requests.assignment);
+            manifest
+                .requests
+                .controller_writes
+                .clone_from(&es.requests.controller_writes);
             if manifest != p.manifest {
                 if let Some(c) = p.with_manifest(manifest, decision.clone()) {
                     return Some(c);
@@ -756,10 +763,12 @@ impl Publisher {
         // An install requires a matching hello. Read requests first so a new
         // install cannot be judged against a hello sampled before it existed.
         // Retirement checks the request ID for writes after this read.
-        let requests = super::requests(&state.db, &state.clock, edge).await?;
+        let mut requests = super::requests(&state.db, &state.clock, edge).await?;
         let live = state.edges.hub.live_with_hello_for(edge, &def.key);
         let hello = live.hello.as_ref();
         let bundle_heads = shared.bundle_heads.clone();
+        let (unifi_issued, unifi_controller) = crate::unifi::edge_inputs(&shared.unifi, &shared.model, def);
+        requests.assignment = unifi_issued.as_ref().map(|i| i.lease.clone());
         Ok(EdgeState {
             lookup_modules: hello.map(|h| h.lookup_modules.clone()),
             bundle_heads,
@@ -772,6 +781,8 @@ impl Publisher {
             requests,
             secrets: shared.secrets.clone(),
             lanca_root: Some(shared.lanca_root.clone()),
+            unifi_controller,
+            unifi_issued,
         })
     }
 
@@ -811,6 +822,15 @@ impl Publisher {
                     continue;
                 }
             };
+            // Stored before any manifest names it, so the edge can always fetch it (#729).
+            if let Some(i) = &es.unifi_issued
+                && let Err(e) = crate::unifi::keep_issued(state, edge, i).await
+            {
+                tracing::warn!(edge, error = %e, "storing the UniFi assignment failed");
+                es.requests.assignment = None;
+                es.unifi_issued = None;
+                failed = Some(e);
+            }
             if let Some(why) = es
                 .running
                 .version
@@ -1506,6 +1526,10 @@ pub struct SharedInputs {
     pub release: Option<crate::edges::render::ReleaseInput>,
     /// The LAN CA's current root (`EdgeConfig.lanca_root`, core.md §11).
     pub lanca_root: String,
+    /// The UniFi controller, snapshots and bindings (#729).
+    pub unifi: crate::unifi::Inputs,
+    /// The model the inputs were loaded for (the UniFi assignment reads its profiles).
+    pub model: Arc<crate::config::Model>,
 }
 
 impl SharedInputs {
@@ -1549,6 +1573,21 @@ impl SharedInputs {
                         .proxies
                         .values()
                         .flat_map(|px| px.secret_refs().map(str::to_owned).collect::<Vec<_>>()),
+                );
+            }
+        }
+        // The controller's API key, for the designated edge's envelope (#729), and the one a
+        // held config's controller names.
+        let unifi = crate::unifi::inputs(state).await?;
+        names.extend(unifi.controller.as_ref().map(|c| c.api_key_secret.clone()));
+        for e in model.edges.keys() {
+            if let Some(p) = state.edges.publisher.current(e) {
+                names.extend(
+                    p.config
+                        .unifi
+                        .controller
+                        .as_ref()
+                        .and_then(crate::unifi::controller_secret),
                 );
             }
         }
@@ -1612,6 +1651,8 @@ impl SharedInputs {
             verdict_directories,
             release: state.edges.releases.offer(),
             lanca_root: state.lanca.load().fingerprint(),
+            unifi,
+            model: Arc::new(model.clone()),
         })
     }
 }
