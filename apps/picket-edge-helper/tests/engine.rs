@@ -74,7 +74,7 @@ fn startup_while_disabled_creates_no_set_and_no_rule() {
         &fx("filter-block-all-reject.rules"),
     );
     let file = RulesFile {
-        version: 1,
+        version: RulesFile::VERSION,
         disabled: true,
         dns_bypass: false,
         apply: Some(lan()),
@@ -116,7 +116,7 @@ fn oversized_rules_json_is_not_trusted() {
         .collect();
     let many: Vec<(&str, FwMode)> = many.iter().map(|(n, m)| (n.as_str(), *m)).collect();
     let file = RulesFile {
-        version: 2,
+        version: RulesFile::VERSION,
         disabled: false,
         dns_bypass: false,
         apply: Some(req(&many)),
@@ -461,7 +461,7 @@ fn enable_after_disabled_boot_reports_created_sets() {
         &fx("filter-block-all-reject.rules"),
     );
     let file = RulesFile {
-        version: 1,
+        version: RulesFile::VERSION,
         disabled: true,
         dns_bypass: false,
         apply: Some(lan()),
