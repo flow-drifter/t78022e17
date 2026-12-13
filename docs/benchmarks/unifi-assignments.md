@@ -258,3 +258,52 @@ checks visibility after expiry, independently of physical deletion.
 The regression check requires three alerts, each with a count of one and
 the corresponding edge, device and port. A device-free lookup must remain
 separate from all three.
+
+## Gateway and controller recovery
+
+At `fe5f62f3` the helper ran in a private network namespace with a simulated
+UniFi gateway block, a LAN client and a separate uplink. Under Enforce the
+gateway reached the granted destination in each family. An administrator
+deny still blocked a second granted destination. A third destination
+without a grant stayed blocked. The forwarded client could not use the first
+gateway grant. After the management endpoint stopped responding, the
+watchdog removed Picket’s gateway rules. Restoring the endpoint and
+restarting the helper left both families rolled back.
+
+A separate test mapped a profile to the gateway tag on one of two edges.
+The trusted local owner received answers on that edge alone. The test then
+opened a DNS resolver socket under the same owner. All four immediate
+queries (TCP and UDP, IPv4 and IPv6) returned REFUSED, as did the next
+four after 2.5 seconds. A LAN client still received its own answer.
+All four local queries succeeded again after the resolver closed and the
+owner information refreshed.
+
+In a simulated controller, a NAT rule without an ID caused reads for both
+families to fail. Returning a valid administrator rule covering the same
+traffic then produced a conflict in both families. The controller saw no
+writes in either case or when redirection was switched off.
+
+A separate edge and helper ran under different user IDs in a private
+namespace. After both redirects were verified, eight DNS probes reached
+Picket over both transports and families, for gateway and external
+destinations. A second resolver answered with NXDOMAIN on the gateway’s
+port 53 so the test could distinguish it from Picket. The test killed the
+edge and stopped Core and the simulated controller.
+
+| Local recovery step | Four gateway probes across UDP, TCP, IPv4 and IPv6 |
+| --- | --- |
+| Before outage with both resolvers available | Four Picket answers |
+| Edge, Core and controller offline | All unreachable |
+| Local DNS bypass on | Four NXDOMAIN replies from the second resolver |
+| Restart helper | Four NXDOMAIN replies from the second resolver |
+| Local DNS bypass off | All unreachable |
+
+The existing redirects stayed in place. The helper reported both families
+uncovered during bypass. After bypass ended, the helper could verify the
+rules even though the listener was down. Check the edge’s availability
+separately from the firewall rules.
+
+With the same user separation and a wildcard listener, a second run
+moved the listener to a new port. The controller updated both rules by ID.
+All eight probes succeeded on each side of the move. Turning redirection
+off deleted both rules and cleared the outstanding cleanup in Core.
