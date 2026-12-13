@@ -9,11 +9,13 @@
 
 use std::collections::HashMap;
 
+use ipnet::IpNet;
 use picket_api::edge_config::FwMode;
 use picket_api::helper::sets;
 
-use super::layout::{self, CatchAll, DNS6, FWD, Found, MON, OUR_CHAINS, Platform, is_ours};
+use super::layout::{self, CatchAll, DNS6, FWD, Found, MON, NetPlace, OUR_CHAINS, Platform, Scopes, is_ours};
 use super::model::{Chain, Table, norm_text};
+use super::nat;
 
 /// Address family of an iptables table.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -83,11 +85,31 @@ pub fn chain_rules(family: Family, chain: &str) -> Vec<String> {
 
 /// The jump rule for one protected interface.
 pub fn jump_rule(iface: &str, mode: FwMode) -> Option<String> {
-    match mode {
-        FwMode::Enforce => Some(format!("-i {iface} -j {FWD}")),
-        FwMode::Monitor => Some(format!("-i {iface} -j {MON}")),
-        FwMode::Off => None,
-    }
+    network_jump(iface, mode, None, false)
+}
+
+/// The jump rule for one network: limited to its block's source matches (`scope`), and to its
+/// guard chain rather than `PICKET-FWD` when administrator denies below the block need
+/// re-checking first (`guarded`, enforce only).
+pub fn network_jump(iface: &str, mode: FwMode, scope: Option<&str>, guarded: bool) -> Option<String> {
+    let target = match mode {
+        FwMode::Enforce if guarded => layout::guard_chain(iface),
+        FwMode::Enforce => FWD.to_string(),
+        FwMode::Monitor => MON.to_string(),
+        FwMode::Off => return None,
+    };
+    Some(match scope {
+        Some(s) => format!("-i {iface} {s} -j {target}"),
+        None => format!("-i {iface} -j {target}"),
+    })
+}
+
+/// The rules of one network's guard chain: each administrator deny below its block as a
+/// `RETURN` (back to the block, which refuses), then `PICKET-FWD`.
+pub fn guard_rules(guards: &[String]) -> Vec<String> {
+    let mut v: Vec<String> = guards.iter().map(|g| format!("{g} -j RETURN")).collect();
+    v.push(format!("-j {FWD}"));
+    v
 }
 
 /// The `PICKET-DNS6` jumps for one redirect interface: port 53 to the gateway (INPUT hook), port
@@ -113,6 +135,8 @@ pub struct Want<'a> {
     pub dns6: &'a [String],
     /// `disable` in force: remove every jump, change nothing else.
     pub disabled: bool,
+    /// The networks' subnets and source sets, for network-specific blocks.
+    pub scopes: &'a Scopes,
 }
 
 /// A kernel object the plan tracks, for `rules_ok` and `rules_repaired`.
@@ -121,6 +145,8 @@ pub enum Obj {
     Chain(&'static str),
     Jump(String),
     Dns6(String),
+    /// A network's guard chain (`PICKET-G-<iface>`).
+    Guard(String),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -143,9 +169,49 @@ pub struct IfFinding {
     /// UniFi, `enforce` with a place for the jump: the `…local_zoned_subnets` set whose members
     /// never reach the jump ([`layout::unifi_local_set`]), or why none can be proven.
     pub local_set: Option<Result<String, String>>,
+    /// The network's block, scope, guards and safety ([`layout::place_network`]).
+    pub place: NetPlace,
+    /// Whether the jump is in place in this table (read before any repair).
+    pub jump_ok: bool,
 }
 
 impl IfFinding {
+    /// An `enforce` network whose accepting jump would skip an administrator rule it can't
+    /// re-check: no jump, and the reason.
+    pub fn withheld(&self) -> Option<&str> {
+        if self.mode != FwMode::Enforce || !matches!(self.catch_all, CatchAll::At { .. }) {
+            return None;
+        }
+        self.place.unsafe_reason.as_deref()
+    }
+    /// Why the network has no jump, if it has none.
+    pub fn reason(&self) -> Option<String> {
+        match &self.catch_all {
+            CatchAll::Unknown(r) => Some(r.clone()),
+            CatchAll::Partial { chain } if self.mode != FwMode::Enforce => {
+                Some(format!("the last policy in {chain} denies only some connection states"))
+            }
+            _ => self.withheld().map(str::to_string),
+        }
+    }
+    /// The network's state for `FwNetwork.state`: `active` (the jump in place above a verified
+    /// block), `no_block` (nothing refuses the network's traffic: UniFi decides), `unavailable`
+    /// (no jump, or not in place), or `partial` (a state-limited last policy).
+    pub fn state(&self) -> &'static str {
+        match &self.catch_all {
+            CatchAll::Unknown(_) => "unavailable",
+            CatchAll::Partial { .. } => "partial",
+            CatchAll::At { found, .. } => {
+                if self.withheld().is_some() || !self.jump_ok {
+                    "unavailable"
+                } else if *found == Some(Found::Allow) {
+                    "no_block"
+                } else {
+                    "active"
+                }
+            }
+        }
+    }
     /// The `fw_layout_unknown` finding: the interface's jump has no place. A state-limited last
     /// policy is reported as `fw_catch_all: partial` for an `enforce` interface; a `monitor`
     /// one, which has no `fw_catch_all`, is reported here.
@@ -153,7 +219,7 @@ impl IfFinding {
         match self.catch_all {
             CatchAll::Unknown(_) => true,
             CatchAll::Partial { .. } => self.mode != FwMode::Enforce,
-            CatchAll::At { .. } => false,
+            CatchAll::At { .. } => self.withheld().is_some(),
         }
     }
     /// The `fw_catch_all` finding: only for `enforce` interfaces.
@@ -178,6 +244,9 @@ pub struct Plan {
     pub states: Vec<(Obj, ObjState)>,
     /// Things that can't be fixed from here (e.g. a missing UniFi hook chain).
     pub problems: Vec<String>,
+    /// IPv6 DNS reject interfaces: whether their `PICKET-DNS6` jumps are in place and every
+    /// port-53 query arriving on them is proven to reach the hooks they sit in.
+    pub dns6_reached: Vec<(String, bool)>,
 }
 
 impl Plan {
@@ -189,7 +258,8 @@ impl Plan {
 #[derive(Default)]
 struct ChainWant {
     top: Vec<String>,
-    block: Option<(usize, Vec<String>)>,
+    /// Picket's jumps by insertion point: (index among the base rules, rules), one per block.
+    blocks: Vec<(usize, Vec<String>)>,
 }
 
 fn chain_content_ok(c: &Chain, expected: &[String]) -> bool {
@@ -247,12 +317,12 @@ fn chain_shape_ok(c: &Chain, want: Option<&ChainWant>) -> bool {
     if let Some(w) = want {
         des.extend(w.top.iter().map(|s| Some((true, norm_text(s)))));
     }
-    let block = want.and_then(|w| w.block.as_ref());
+    let blocks = want.map_or(&[][..], |w| w.blocks.as_slice());
     for i in 0..=base_len {
-        if let Some((idx, rules)) = block
-            && *idx == i
-        {
-            des.extend(rules.iter().map(|s| Some((false, norm_text(s)))));
+        for (idx, rules) in blocks {
+            if *idx == i {
+                des.extend(rules.iter().map(|s| Some((false, norm_text(s)))));
+            }
         }
         if i < base_len {
             des.push(None);
@@ -261,6 +331,23 @@ fn chain_shape_ok(c: &Chain, want: Option<&ChainWant>) -> bool {
     sort_runs(&mut obs);
     sort_runs(&mut des);
     obs == des
+}
+
+/// Is `rule` in `chain` with exactly `base_before` base rules above it?
+fn in_place(t: &Table, chain: &str, rule: &str, base_before: usize) -> bool {
+    let n = norm_text(rule);
+    let Some(c) = t.chain(chain) else { return false };
+    let mut base = 0;
+    for r in &c.rules {
+        if is_ours(r) {
+            if base == base_before && r.norm().is_some_and(|x| x == n) {
+                return true;
+            }
+        } else {
+            base += 1;
+        }
+    }
+    false
 }
 
 /// Builds the plan for one family's filter table.
@@ -300,36 +387,50 @@ pub fn plan(t: &Table, w: &Want<'_>) -> Plan {
         }
     }
 
-    // 2. Where each jump goes. The findings are reported while disabled too (they describe the
-    //    layout); only the jumps themselves wait for `enable`.
+    // 2. Where each jump goes, per network. The findings are reported while disabled too (they
+    //    describe the layout); only the jumps themselves wait for `enable`.
     let mut wants: HashMap<String, ChainWant> = HashMap::new();
-    let mut jump_place: Vec<(String, String, String)> = Vec::new(); // (iface, chain, rule)
+    // (iface, chain, rule, index among the base rules)
+    let mut jump_place: Vec<(String, String, String, usize)> = Vec::new();
+    let mut guards: Vec<(String, Vec<String>)> = Vec::new(); // (iface, guard chain rules)
     for (iface, mode) in w.interfaces {
-        let Some(rule) = jump_rule(iface, *mode) else {
+        if *mode == FwMode::Off {
             continue;
-        };
-        let (ca, shadowed) = layout::place(t, w.platform, iface);
-        p.shadowed |= shadowed;
-        if !w.disabled {
-            match &ca {
-                CatchAll::At { chain, index, .. } => {
+        }
+        let place = layout::place_network(t, w.platform, iface, w.scopes);
+        let ca = place.catch_all.clone();
+        p.shadowed |= place.shadowed;
+        let withheld = *mode == FwMode::Enforce && place.unsafe_reason.is_some();
+        let guarded = *mode == FwMode::Enforce && !place.guards.is_empty() && !withheld;
+        let mut jump_ok = false;
+        match &ca {
+            CatchAll::At { chain, index, .. } if !withheld => {
+                let Some(rule) = network_jump(iface, *mode, place.scope.as_deref(), guarded) else {
+                    continue;
+                };
+                if !w.disabled {
                     let cw = wants.entry(chain.clone()).or_default();
-                    let block = cw.block.get_or_insert_with(|| (*index, Vec::new()));
-                    if block.0 == *index {
-                        block.1.push(rule.clone());
-                        jump_place.push((iface.clone(), chain.clone(), rule));
-                    } else {
-                        // Cannot happen (one chain has one catch-all); fail closed if it does.
-                        p.states.push((Obj::Jump(iface.clone()), ObjState::NoPlace));
+                    match cw.blocks.iter_mut().find(|(i, _)| i == index) {
+                        Some((_, rules)) => rules.push(rule.clone()),
+                        None => cw.blocks.push((*index, vec![rule.clone()])),
+                    }
+                    if guarded {
+                        guards.push((iface.clone(), guard_rules(&place.guards)));
                     }
                 }
-                CatchAll::Partial { .. } | CatchAll::Unknown(_) => {
+                jump_ok = in_place(t, chain, &rule, *index);
+                if !w.disabled {
+                    jump_place.push((iface.clone(), chain.clone(), rule, *index));
+                }
+            }
+            _ => {
+                if !w.disabled {
                     p.states.push((Obj::Jump(iface.clone()), ObjState::NoPlace));
                 }
             }
         }
         let local_set = match (&ca, w.platform, *mode) {
-            (CatchAll::At { chain, .. }, Platform::Unifi, FwMode::Enforce) => {
+            (CatchAll::At { chain, .. }, Platform::Unifi, FwMode::Enforce) if !withheld => {
                 Some(layout::unifi_local_set(t, iface, chain))
             }
             _ => None,
@@ -339,6 +440,8 @@ pub fn plan(t: &Table, w: &Want<'_>) -> Plan {
             mode: *mode,
             catch_all: ca,
             local_set,
+            place,
+            jump_ok,
         });
     }
     if !w.disabled && w.family == Family::V6 {
@@ -358,9 +461,35 @@ pub fn plan(t: &Table, w: &Want<'_>) -> Plan {
         }
     }
 
-    // 3. Compare each chain and write deletions and insertions.
+    // 2b. The guard chains: written before the jumps that use them; one no network needs any
+    //     more is removed after its jumps (left alone while disabled, as Picket's chains are).
+    if !w.disabled {
+        for (iface, rules) in &guards {
+            let name = layout::guard_chain(iface);
+            match t.chain(&name) {
+                Some(c) if chain_content_ok(c, rules) => {
+                    p.states.push((Obj::Guard(iface.clone()), ObjState::Ok));
+                    continue;
+                }
+                Some(_) => p.states.push((Obj::Guard(iface.clone()), ObjState::Misplaced)),
+                None => p.states.push((Obj::Guard(iface.clone()), ObjState::Missing)),
+            }
+            body.push_str(&format!(":{name} - [0:0]\n-F {name}\n"));
+            for r in rules {
+                body.push_str(&format!("-A {name} {r}\n"));
+            }
+        }
+        for c in t.chains.iter().filter(|c| layout::is_guard_chain(&c.name)) {
+            if !guards.iter().any(|(i, _)| layout::guard_chain(i) == c.name) {
+                tail.push_str(&format!("-F {0}\n-X {0}\n", c.name));
+            }
+        }
+    }
+
+    // 3. Compare each chain and write deletions and insertions. Several insertion points in one
+    //    chain go in from the bottom up, so each position counts only base rules above it.
     for c in &t.chains {
-        if OUR_CHAINS.contains(&c.name.as_str()) {
+        if layout::is_our_chain(&c.name) {
             continue;
         }
         let want = wants.get(&c.name);
@@ -380,7 +509,9 @@ pub fn plan(t: &Table, w: &Want<'_>) -> Plan {
             for r in w.top.iter().rev() {
                 body.push_str(&format!("-I {} 1 {r}\n", c.name));
             }
-            if let Some((idx, rules)) = &w.block {
+            let mut blocks: Vec<&(usize, Vec<String>)> = w.blocks.iter().collect();
+            blocks.sort_by(|a, b| b.0.cmp(&a.0));
+            for (idx, rules) in blocks {
                 let pos = w.top.len() + idx + 1;
                 for r in rules.iter().rev() {
                     body.push_str(&format!("-I {} {pos} {r}\n", c.name));
@@ -390,27 +521,12 @@ pub fn plan(t: &Table, w: &Want<'_>) -> Plan {
     }
 
     // 4. Object states, each jump judged by its own position: in place when exactly as many base
-    //    rules sit above it as the catch-all's index (so a neighbour going missing doesn't make
-    //    it "moved", and a UniFi rule landing between it and the catch-all does).
+    //    rules sit above it as its block's index (so a neighbour going missing doesn't make
+    //    it "moved", and a UniFi rule landing between it and its block does).
     let present = |chain: &str, rule: &str| {
         let n = norm_text(rule);
         t.chain(chain)
             .is_some_and(|c| c.rules.iter().any(|r| r.norm().is_some_and(|x| x == n)))
-    };
-    let in_place = |chain: &str, rule: &str, base_before: usize| {
-        let n = norm_text(rule);
-        let Some(c) = t.chain(chain) else { return false };
-        let mut base = 0;
-        for r in &c.rules {
-            if is_ours(r) {
-                if base == base_before && r.norm().is_some_and(|x| x == n) {
-                    return true;
-                }
-            } else {
-                base += 1;
-            }
-        }
-        false
     };
     // A `PICKET-DNS6` jump is in place only within the run of them that opens its hook chain.
     let first_in = |chain: &str, rule: &str| {
@@ -421,12 +537,8 @@ pub fn plan(t: &Table, w: &Want<'_>) -> Plan {
             .take_while(|r| is_dns6_jump(r))
             .any(|r| r.norm().is_some_and(|x| x == n))
     };
-    for (iface, chain, rule) in &jump_place {
-        let idx = wants
-            .get(chain)
-            .and_then(|w| w.block.as_ref())
-            .map_or(usize::MAX, |b| b.0);
-        let state = if in_place(chain, rule, idx) {
+    for (iface, chain, rule, idx) in &jump_place {
+        let state = if in_place(t, chain, rule, *idx) {
             ObjState::Ok
         } else if present(chain, rule) {
             ObjState::Misplaced
@@ -453,6 +565,18 @@ pub fn plan(t: &Table, w: &Want<'_>) -> Plan {
                 ObjState::Missing
             };
             p.states.push((Obj::Dns6(iface.clone()), state));
+            // In place, but only a reject every query meets protects: nothing ahead of the hooks
+            // may accept the network's port-53 traffic.
+            let mut subnets = w.scopes.subnets.get(iface).cloned().unwrap_or_default();
+            subnets.push(IpNet::V6(ipnet::Ipv6Net::new_assert(
+                std::net::Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 0),
+                64,
+            )));
+            let reached = state == ObjState::Ok
+                && [("INPUT", input), ("FORWARD", forward)]
+                    .iter()
+                    .all(|(from, hook)| nat::hook_reached(t, Family::V6, iface, &subnets, from, hook));
+            p.dns6_reached.push((iface.clone(), reached));
         }
     }
 

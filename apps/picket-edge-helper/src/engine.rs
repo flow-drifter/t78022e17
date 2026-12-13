@@ -13,17 +13,18 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, TryRecvError, sync_channel};
 use std::time::{Duration, Instant};
 
 use picket_api::edge_config::FwMode;
+use ipnet::IpNet;
 use picket_api::helper::{
-    ApplyRequest, ApplyResponse, CatchAllFinding, Conditions, HelperError, LocalDst, MAX_LOCAL_DST_NETS,
-    MAX_LOCAL_DST_TOTAL, RedirectCheck, RulesRepaired, SetStatus, error_code, sets,
+    ApplyRequest, ApplyResponse, CatchAllFinding, Conditions, DnsCoverage, FwNetwork, HelperError, LocalDst,
+    MAX_LOCAL_DST_NETS, MAX_LOCAL_DST_TOTAL, RedirectCheck, RulesRepaired, SetStatus, error_code, sets,
 };
 use tokio::sync::oneshot;
 
 use crate::backend::{Backend, SetOp};
 use crate::ipset::{CreateSpec, Elem, SetFamily, SetHeader, SetType};
-use crate::iptables::layout::{self, DNS6, FWD, Found, MON, Platform};
+use crate::iptables::layout::{self, CatchAll, DNS6, FWD, Found, MON, Platform, Scopes};
 use crate::iptables::model::Table;
-use crate::iptables::nat::{IfAddr, redirect_present};
+use crate::iptables::nat::{IfAddr, redirect_coverage};
 use crate::iptables::plan::{self, IfFinding, Obj, ObjState, Want};
 use crate::iptables::{Family, TableName};
 use crate::rules::{Desired, RULES_FILE, RULES_MAX, RulesFile, STATIC_MAX};
@@ -157,7 +158,12 @@ pub struct Engine<B: Backend> {
     /// When each object (internal key) was last seen in place.
     last_ok: HashMap<String, Duration>,
     counter_last: HashMap<(Family, &'static str), u64>,
-    redirect_missing: BTreeMap<Family, bool>,
+    /// Per family checked: each redirect interface and whether its redirect is proven. A family
+    /// whose nat table can't be read keeps its last result.
+    redirect_cov: BTreeMap<Family, BTreeMap<String, bool>>,
+    /// IPv6 DNS reject interfaces: whether the reject is in place and every query meets it
+    /// (`plan::Plan::dns6_reached`), from the last IPv6 filter table read.
+    dns6_reached: BTreeMap<String, bool>,
     /// The gateway's addresses and when they were read.
     addrs: Option<(Duration, Vec<IfAddr>)>,
     dnsfilter_nat: bool,
@@ -180,6 +186,7 @@ fn internal_key(f: Family, o: &Obj, target: Option<&str>) -> String {
         Obj::Chain(c) => format!("chain{}:{c}", f.digit()),
         Obj::Jump(i) => format!("jump{}:{i}:{}", f.digit(), target.unwrap_or("")),
         Obj::Dns6(i) => format!("dns6:{i}"),
+        Obj::Guard(i) => format!("guard{}:{i}", f.digit()),
     }
 }
 
@@ -190,6 +197,7 @@ fn label(f: Family, o: &Obj, st: ObjState) -> String {
         (Obj::Jump(i), _) => format!("jump{}:{i}", f.digit()),
         (Obj::Dns6(i), ObjState::Misplaced) => format!("moved-dns6:{i}"),
         (Obj::Dns6(i), _) => format!("dns6:{i}"),
+        (Obj::Guard(i), _) => format!("guard{}:{i}", f.digit()),
     }
 }
 
@@ -211,7 +219,8 @@ impl<B: Backend> Engine<B> {
             disabled: false,
             last_ok: HashMap::new(),
             counter_last: HashMap::new(),
-            redirect_missing: BTreeMap::new(),
+            redirect_cov: BTreeMap::new(),
+            dns6_reached: BTreeMap::new(),
             addrs: None,
             dnsfilter_nat: false,
             findings: BTreeMap::new(),
@@ -361,7 +370,7 @@ impl<B: Backend> Engine<B> {
         // Jumps removed on purpose are not "seen in place" any more: re-adding them at `enable`
         // is not a repair.
         self.last_ok
-            .retain(|k, _| !(k.starts_with("jump") || k.starts_with("dns6")));
+            .retain(|k, _| !(k.starts_with("jump") || k.starts_with("dns6") || k.starts_with("guard")));
         self.last_emitted = None;
         let rep = self.pass(Mode::Apply);
         tracing::warn!("firewall disabled: Picket's jumps removed until enable");
@@ -426,9 +435,12 @@ impl<B: Backend> Engine<B> {
             for c in [FWD, MON] {
                 k.insert(internal_key(f, &Obj::Chain(c), None));
             }
-            for (i, _) in &self.desired.interfaces {
+            for (i, m) in &self.desired.interfaces {
                 if let Some(t) = self.mode_target(i) {
                     k.insert(internal_key(f, &Obj::Jump(i.clone()), Some(t)));
+                }
+                if *m == FwMode::Enforce {
+                    k.insert(internal_key(f, &Obj::Guard(i.clone()), None));
                 }
             }
         }
@@ -626,33 +638,40 @@ impl<B: Backend> Engine<B> {
         }
         self.dnsfilter_nat = dnsfilter;
         let Some(r) = redirect else {
-            self.redirect_missing.clear();
+            self.redirect_cov.clear();
             return;
         };
+        // Addresses read earlier in this pass (for the filter table's scopes) are fresh enough.
         let age = |a: &Option<(Duration, Vec<IfAddr>)>| a.as_ref().map(|(t, _)| now.saturating_sub(*t));
-        let read_now =
-            (force || age(&self.addrs).is_none_or(|a| a >= ADDR_TTL)) && self.read_addrs(now, pending);
-        let mut missing = self.redirect_check(&tables, &r);
+        let fresh = age(&self.addrs) == Some(Duration::ZERO);
+        let read_now = ((force && !fresh) || age(&self.addrs).is_none_or(|a| a >= ADDR_TTL))
+            && self.read_addrs(now, pending);
+        let mut cov = self.redirect_check(&tables, &r);
         if !read_now
-            && missing.values().any(|m| *m)
+            && !fresh
+            && cov.values().any(|m| m.values().any(|ok| !*ok))
             && age(&self.addrs).is_some_and(|a| a >= ADDR_RETRY)
             && self.read_addrs(now, pending)
         {
-            missing = self.redirect_check(&tables, &r);
+            cov = self.redirect_check(&tables, &r);
         }
         for f in Family::BOTH {
             if f == Family::V6 && !r.ipv6 {
-                self.redirect_missing.remove(&f);
+                self.redirect_cov.remove(&f);
                 continue;
             }
-            match missing.get(&f) {
+            match cov.remove(&f) {
                 Some(m) => {
-                    self.redirect_missing.insert(f, *m);
+                    self.redirect_cov.insert(f, m);
                 }
                 // Never checked successfully: missing until proven present. A failed read keeps
                 // the last result rather than flapping.
                 None => {
-                    self.redirect_missing.entry(f).or_insert(true);
+                    let e = self.redirect_cov.entry(f).or_default();
+                    e.retain(|i, _| r.interfaces.contains(i));
+                    for i in &r.interfaces {
+                        e.entry(i.clone()).or_insert(false);
+                    }
                 }
             }
         }
@@ -671,29 +690,100 @@ impl<B: Backend> Engine<B> {
         }
     }
 
-    /// Per family checked: whether the redirect is missing, by the cached addresses.
-    fn redirect_check(&self, tables: &[(Family, Table)], r: &RedirectCheck) -> BTreeMap<Family, bool> {
+    /// Per family checked: each redirect interface and whether its redirect is proven, by the
+    /// cached addresses.
+    fn redirect_check(&self, tables: &[(Family, Table)], r: &RedirectCheck) -> BTreeMap<Family, BTreeMap<String, bool>> {
         let Some((_, addrs)) = &self.addrs else {
             return BTreeMap::new();
         };
         tables
             .iter()
             .filter(|(f, _)| *f == Family::V4 || r.ipv6)
-            .map(|(f, t)| (*f, !redirect_present(t, *f, &r.interfaces, r.port, r.addr, addrs)))
+            .map(|(f, t)| {
+                (
+                    *f,
+                    redirect_coverage(t, *f, &r.interfaces, r.port, r.addr, addrs)
+                        .into_iter()
+                        .collect(),
+                )
+            })
             .collect()
+    }
+
+    /// Reads the gateway's addresses when the cached ones are older than [`ADDR_TTL`] (or
+    /// `force`, unless already read in this pass).
+    fn ensure_addrs(&mut self, now: Duration, force: bool, pending: &mut Vec<String>) {
+        let age = self.addrs.as_ref().map(|(t, _)| now.saturating_sub(*t));
+        if (force && age != Some(Duration::ZERO)) || age.is_none_or(|a| a >= ADDR_TTL) {
+            self.read_addrs(now, pending);
+        }
+    }
+
+    /// One family's network scopes for the filter plan: each protected interface's subnets
+    /// (link-local excluded) and the members of the source sets its chain's denies use.
+    fn scopes(&self, f: Family, table: &Table, cache: &mut HashMap<String, Result<Vec<IpNet>, String>>) -> Scopes {
+        let mut sc = Scopes::default();
+        let addrs = self.addrs.as_ref().map_or(&[][..], |(_, a)| a.as_slice());
+        for (iface, mode) in &self.desired.interfaces {
+            if *mode == FwMode::Off {
+                continue;
+            }
+            let subnets: Vec<IpNet> = crate::iptables::nat::client_subnets(addrs, f, iface)
+                .into_iter()
+                .filter(|n| !is_link_local(n))
+                .collect();
+            sc.subnets.insert(iface.clone(), subnets);
+            for name in layout::source_sets(table, self.platform, iface) {
+                let r = cache
+                    .entry(name.clone())
+                    .or_insert_with(|| {
+                        self.read_local_set(f, &name).map(|v| {
+                            v.iter()
+                                .filter_map(|n| n.parse::<IpNet>().ok())
+                                .collect()
+                        })
+                    })
+                    .clone();
+                sc.sets.insert(name, r);
+            }
+        }
+        sc
     }
 
     fn conditions(&self, dnsfilter_filter: bool) -> Conditions {
         let mut c = Conditions {
-            redirect_missing: self
-                .redirect_missing
-                .iter()
-                .filter(|(_, m)| **m)
-                .map(|(f, _)| f.label().to_string())
-                .collect(),
             helper_disabled: self.disabled,
             ..Default::default()
         };
+        if let Some(r) = &self.desired.redirect {
+            for f in Family::BOTH {
+                for iface in &r.interfaces {
+                    let coverage = if f == Family::V6 && !r.ipv6 {
+                        // No IPv6 redirect asked for: only a verified reject counts.
+                        if self.dns6_reached.get(iface) == Some(&true) {
+                            "reject"
+                        } else {
+                            "missing"
+                        }
+                    } else if self.redirect_cov.get(&f).and_then(|m| m.get(iface)) == Some(&true) {
+                        "redirect"
+                    } else {
+                        "missing"
+                    };
+                    c.dns_coverage.push(DnsCoverage {
+                        interface: iface.clone(),
+                        family: f.label().into(),
+                        coverage: coverage.into(),
+                    });
+                }
+                if c.dns_coverage
+                    .iter()
+                    .any(|d| d.family == f.label() && d.coverage == "missing")
+                {
+                    c.redirect_missing.push(f.label().into());
+                }
+            }
+        }
         if dnsfilter_filter || self.dnsfilter_nat {
             c.unifi_conflict.push("dnsfilter".into());
         }
@@ -714,6 +804,28 @@ impl<B: Backend> Engine<B> {
             }
         }
         c.fw_layout_unknown = unknown.into_iter().collect();
+        for (fam, fs) in &self.findings {
+            for x in fs {
+                let chain = match &x.catch_all {
+                    CatchAll::At { chain, .. } | CatchAll::Partial { chain } => Some(chain.clone()),
+                    CatchAll::Unknown(_) => None,
+                };
+                c.fw_networks.push(FwNetwork {
+                    interface: x.iface.clone(),
+                    family: fam.label().into(),
+                    mode: x.mode,
+                    state: if self.disabled { "unavailable" } else { x.state() }.into(),
+                    chain,
+                    block: x.place.block.clone(),
+                    guards: u32::try_from(x.place.guards.len()).unwrap_or(u32::MAX),
+                    reason: if self.disabled {
+                        Some("helper disabled".into())
+                    } else {
+                        x.reason()
+                    },
+                });
+            }
+        }
         c.fw_catch_all = found
             .into_iter()
             .map(|(interface, f)| CatchAllFinding {
@@ -969,18 +1081,15 @@ impl<B: Backend> Engine<B> {
             self.sync_static(&fills, now, mode != Mode::Reassert, &mut rep.pending);
         }
 
-        // Chains and jumps, per family.
+        // Chains and jumps, per family. Network blocks are verified against the interfaces'
+        // subnets, so the addresses come first.
         let dns6 = self.desired.dns6_interfaces();
         let mut dnsfilter_filter = false;
         let interfaces = self.desired.interfaces.clone();
+        if interfaces.iter().any(|(_, m)| *m != FwMode::Off) || !dns6.is_empty() {
+            self.ensure_addrs(now, mode != Mode::Reassert, &mut rep.pending);
+        }
         for f in Family::BOTH {
-            let want = Want {
-                family: f,
-                platform: self.platform,
-                interfaces: &interfaces,
-                dns6: if f == Family::V6 { &dns6 } else { &[] },
-                disabled: self.disabled,
-            };
             let table = match self.read(f, TableName::Filter) {
                 Ok(t) => t,
                 Err(code) => {
@@ -992,6 +1101,16 @@ impl<B: Backend> Engine<B> {
             };
             self.account_counters(f, &table);
             dnsfilter_filter |= layout::dnsfilter_active(&table);
+            let mut set_cache = HashMap::new();
+            let scopes = self.scopes(f, &table, &mut set_cache);
+            let want = Want {
+                family: f,
+                platform: self.platform,
+                interfaces: &interfaces,
+                dns6: if f == Family::V6 { &dns6 } else { &[] },
+                disabled: self.disabled,
+                scopes: &scopes,
+            };
             let first = plan::plan(&table, &want);
             let mut last = first.clone();
             // Whether `last` describes the table as it is: not after a write whose read-back failed.
@@ -1070,6 +1189,13 @@ impl<B: Backend> Engine<B> {
             }
             self.findings.insert(f, last.findings.clone());
             self.shadowed.insert(f, last.shadowed);
+            if f == Family::V6 {
+                self.dns6_reached = if verified {
+                    last.dns6_reached.iter().cloned().collect()
+                } else {
+                    BTreeMap::new()
+                };
+            }
         }
 
         // Picket's own objects decide rules_ok (rule presence, edge-firewall.md §4 `status`); a
@@ -1114,6 +1240,13 @@ impl<B: Backend> Engine<B> {
         }
         self.shared.beat(self.b.mono().as_secs());
         rep
+    }
+}
+
+fn is_link_local(n: &IpNet) -> bool {
+    match n {
+        IpNet::V4(n) => n.addr().is_link_local(),
+        IpNet::V6(n) => n.addr().is_unicast_link_local(),
     }
 }
 
