@@ -82,11 +82,28 @@ describe("UniFi assignments", () => {
     expect(calls.filter((c) => c.method === "POST").map((c) => c.body)).toEqual([{ site: scope.site, op }]);
   });
 
+  it("refuses to save a preview for a superseded assignment", async () => {
+    const user = userEvent.setup();
+    const { calls } = inventory(false, [{
+      path: "/unifi/preview", method: "POST",
+      body: { bindings: [], edges: [{ ...scope, before: "r1", after: "r3", truncated: false, changes: [] }] },
+    }]);
+    renderApp("/networks");
+    await user.click(await screen.findByRole("button", { name: network.name }, T));
+    const sheet = within(await screen.findByRole("dialog"));
+    await user.click(sheet.getByRole("combobox", { name: "DNS profile" }));
+    await user.click(await screen.findByRole("option", { name: "Default" }));
+    await user.click(sheet.getByRole("button", { name: "Preview assignment" }));
+    expect(await sheet.findByText(/assignment has changed/)).toBeVisible();
+    expect(sheet.queryByRole("button", { name: "Save assignment" })).toBeNull();
+    expect(calls.some((c) => c.method !== "GET" && c.path.startsWith("/unifi/bindings"))).toBe(false);
+  });
+
   it("previews a network assignment by stable ID, then invalidates the preview when access changes", async () => {
     const user = userEvent.setup();
     const { calls } = inventory(false, [{
       path: "/unifi/preview", method: "POST",
-      body: { bindings: [], edges: [{ ...scope, truncated: false, changes: [{ kind: "client", id: client.mac, name: "Lab guest", before: refused, after: granted }] }] },
+      body: { bindings: [], edges: [{ ...scope, before: "r2", after: "r3", truncated: false, changes: [{ kind: "client", id: client.mac, name: "Lab guest", before: refused, after: granted }] }] },
     }]);
     renderApp("/networks");
     await user.click(await screen.findByRole("button", { name: network.name }, T));
@@ -97,7 +114,7 @@ describe("UniFi assignments", () => {
     await user.click(sheet.getByRole("button", { name: "Preview assignment" }));
     expect(await sheet.findByText("Lab guest")).toBeVisible();
     expect(calls.find((c) => c.path === "/unifi/preview")?.body).toMatchObject({ upsert: [{ edge: scope.edge, kind: "network", object: network.id, profile: "default" }] });
-    expect(sheet.getByRole("button", { name: "Save assignment" })).toBeEnabled();
+    await waitFor(() => expect(sheet.getByRole("button", { name: "Save assignment" })).toBeEnabled());
     await user.click(sheet.getByRole("combobox", { name: "DNS profile" }));
     await user.click(await screen.findByRole("option", { name: "Blocked" }));
     await waitFor(() => expect(sheet.queryByRole("button", { name: "Save assignment" })).toBeNull());
@@ -137,7 +154,7 @@ describe("UniFi configuration", () => {
     const existing = { ...binding, renamed: true, name_at_bind: "Previous name", misleading_name: true };
     const { calls } = inventory(false, [
       { method: "GET", path: "/unifi/groups", body: [{ ...group, bindings: [existing] }] },
-      { method: "POST", path: "/unifi/preview", body: { bindings: [], edges: [{ ...scope, changes: [], truncated: false }] } },
+      { method: "POST", path: "/unifi/preview", body: { bindings: [], edges: [{ ...scope, before: "r2", after: "r3", changes: [], truncated: false }] } },
       { method: "PUT", path: "/unifi/bindings/b1", body: { ...existing, ctag: "campus" } },
     ]);
     renderApp("/networks");
@@ -147,7 +164,8 @@ describe("UniFi configuration", () => {
     const sheet = within(await screen.findByRole("dialog"));
     await user.type(sheet.getByLabelText("Policy tag ($ctag)"), "campus");
     await user.click(sheet.getByRole("button", { name: "Preview assignment" }));
-    await user.click(await sheet.findByRole("button", { name: "Save assignment" }));
+    await waitFor(() => expect(sheet.getByRole("button", { name: "Save assignment" })).toBeEnabled());
+    await user.click(sheet.getByRole("button", { name: "Save assignment" }));
     await waitFor(() => expect(calls.filter((c) => c.method === "PUT")).toHaveLength(1));
     expect(calls.find((c) => c.method === "PUT")).toMatchObject({ path: "/unifi/bindings/b1", body: { profile: "kids", ctag: "campus" } });
     expect(calls.find((c) => c.method === "POST")?.body).toMatchObject({ upsert: [{ id: "b1", ctag: "campus", object: group.id }] });

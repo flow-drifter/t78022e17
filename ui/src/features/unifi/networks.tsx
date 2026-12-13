@@ -136,6 +136,7 @@ type Change = { remove: string } | { upsert: BindingBody };
 function ChangeBinding({ change, close }: { change: Change; close?: () => void }) {
   const qc = useQueryClient();
   const remove = "remove" in change;
+  const status = useControllerStatus();
   const preview = useMutation({
     mutationFn: () => unwrap(client.POST("/api/ui/v1/unifi/preview", {
       body: remove ? { delete: [change.remove] } : { upsert: [change.upsert] },
@@ -157,11 +158,18 @@ function ChangeBinding({ change, close }: { change: Change; close?: () => void }
     },
   });
   const busy = save.isPending || preview.isPending;
+  // The affected clients may change while this sheet stays open. Compare the
+  // preview with the offered revision, even during an edge activation delay.
+  const stale = preview.data?.edges.some((e) => {
+    const current = status.data?.edges.find((edge) => edge.edge === e.edge && edge.site === e.site);
+    return (current?.assignment ?? null) !== (e.before ?? null);
+  });
   return (
     <div className="space-y-3">
       {(preview.error || save.error) && <p role="alert">{errorMessage(preview.error ?? save.error)}</p>}
-      <Button variant="outline" disabled={busy} onClick={() => preview.mutate()}>{remove ? "Preview removal" : "Preview assignment"}</Button>
-      {preview.data && <div aria-live="polite" className="space-y-3">
+      <Button variant="outline" disabled={busy} onClick={() => { void status.refetch(); preview.mutate(); }}>{remove ? "Preview removal" : "Preview assignment"}</Button>
+      {stale && <p role="alert">The assignment has changed. Preview again before saving.</p>}
+      {preview.data && !stale && <div aria-live="polite" className="space-y-3">
         {preview.data.edges.map((e) => <div key={e.edge}>
           <EdgeName edge={e.edge} />
           {!e.changes.length && <p>No known devices change access.</p>}
@@ -174,7 +182,7 @@ function ChangeBinding({ change, close }: { change: Change; close?: () => void }
           </div>)}
           {e.truncated && <p role="alert">Only the first changes are shown.</p>}
         </div>)}
-        <Button disabled={busy} onClick={() => save.mutate()}>{remove ? "Remove assignment" : "Save assignment"}</Button>
+        <Button disabled={busy || status.isError || status.isFetching} onClick={() => save.mutate()}>{remove ? "Remove assignment" : "Save assignment"}</Button>
       </div>}
     </div>
   );
