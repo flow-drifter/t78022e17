@@ -392,7 +392,7 @@ enum Confirm {
     /// Picket's rules don't decide what the client reaches: the answer is treated as any other.
     Open,
     /// They do; the client's interface, when it is known ([`FwClient::enforced_path`]).
-    Enforced(Option<Arc<str>>),
+    Enforced(Option<IfName>),
 }
 
 /// A key an answer waits on.
@@ -430,6 +430,8 @@ struct Answer<'a> {
     /// per key instead visits the source's flights once per answer address, quadratic in an
     /// answer with many address hints.
     observed: Observed,
+    /// Where the client's own address is verified ([`Answer::client_scope`]), once worked out.
+    client_scope: Option<Scope>,
 }
 
 /// How many sources' observations an answer's pass keeps inline.
@@ -482,12 +484,25 @@ impl Answer<'_> {
     /// Picket's rules decide what the client reaches.
     fn enforced(&mut self, c: &FwClient) -> bool {
         if matches!(self.confirm, Confirm::Unknown) {
-            self.confirm = match c.enforced_path(&c.view.load(), self.req.client) {
+            let v = c.view.load();
+            let scope = self.client_scope(c, &v);
+            self.confirm = match c.enforced_path(&v, scope) {
                 Some(iface) => Confirm::Enforced(iface),
                 None => Confirm::Open,
             };
         }
         matches!(self.confirm, Confirm::Enforced(_))
+    }
+
+    /// Where the client's own address is verified ([`FwClient::scope_of`], by its MAC and the
+    /// interface the query arrived on), worked out once per answer: its entries are placed there,
+    /// and whether they must be confirmed, and which destinations the rules let through without
+    /// one, are read for that same interface (#729). Reading the confirmation by the address
+    /// alone could name another network that holds the same subnet, one that only monitors.
+    fn client_scope(&mut self, c: &FwClient, v: &View) -> Scope {
+        *self
+            .client_scope
+            .get_or_insert_with(|| c.scope_of(v, self.req.client, self.mac, self.req.ingress))
     }
 
     /// How long the kernel must be known to hold a key for an answer served with `ttl`: the
@@ -666,10 +681,22 @@ impl Flight {
 /// ([`FwClient::revoke_moved`], [`FwClient::neighbour_event`], [`is_disputed`]).
 const DISPUTED: Mac = [0xff; 6];
 
-/// Whether an owner the firewall gives for an address ([`FwClient::owner_mac`],
+/// Whether an owner the firewall gives for an address ([`FwClient::owner_mac_on`],
 /// [`FwClient::owner_mac_in`]) is [`DISPUTED`] rather than a device.
 pub(crate) fn is_disputed(mac: &Mac) -> bool {
     *mac == DISPUTED
+}
+
+/// Where the neighbour table has `ip` on `link` (overlapping networks, #729): `Some` with the
+/// device it has it as there, or with `None` when it has the address on other links only. `None`
+/// with no link, or no link entries for the address: the address's owner decides.
+fn on_link(nb: &crate::neighbours::NeighbourMap, ip: &IpAddr, link: Option<u32>) -> Option<Option<Mac>> {
+    let l = link?;
+    let links = nb.links_of(ip);
+    if links.is_empty() {
+        return None;
+    }
+    Some(links.iter().find_map(|&(x, m)| (x == l).then_some(m)))
 }
 
 /// Room `last_seen` keeps spare for the query path's sightings ([`FwClient::observe`]).
@@ -976,7 +1003,7 @@ pub struct FwClient {
     /// `inflight`), and never with `last_seen`. Grants and accepted acks record owners too.
     addr_owner: Mutex<OwnerRecords>,
     /// The device each address was last seen with, kept while the address is out of the
-    /// neighbour table ([`Self::owner_mac`]): what the watch records, and every owner a lookup
+    /// neighbour table ([`Self::owner_mac_on`]): what the watch records, and every owner a lookup
     /// found in the table (a move the watch missed is then still known), each with the
     /// `sightings` count it made. Locked last, and never with `addr_owner`.
     last_seen: Mutex<HashMap<IpAddr, (Mac, u64)>>,
@@ -1742,11 +1769,10 @@ impl FwClient {
                 });
                 let mut dns_owner = flight.as_ref().map_or(r.dns_owner, |f| f.dns_owner);
                 let revoked = flight.as_ref().is_some_and(|f| f.revoked);
-                let (current, from_flight) = op
-                    .key
-                    .src
-                    .zip(held.as_mut())
-                    .map_or((None, false), |(ip, fl)| self.ack_owner(fl, &ip, seen));
+                let (current, from_flight) =
+                    op.key.src.zip(held.as_mut()).map_or((None, false), |(ip, fl)| {
+                        self.ack_owner(fl, &ip, self.key_link(&op.key), seen)
+                    });
                 let mut stale = revoked;
                 if let (Some(ip), Some(mac)) = (op.key.src, current) {
                     let owner = owner_of_mac(&mac);
@@ -2023,32 +2049,21 @@ impl FwClient {
         out
     }
 
-    /// Whether Picket's rules decide what `client` reaches (edge.md §12 "IP allow", #133): its
-    /// interface is in `enforce`. `Some` then, holding the interface
-    /// when it is known. It isn't for a client beyond another hop, nor for a link-local client
-    /// (every interface has that network, so the address names none): the rules are then taken
-    /// to decide whenever any protected interface enforces. That errs towards the check: an
-    /// allow for an IP that wasn't blocked only adds an entry, and an answer that waits for an
-    /// entry it didn't need is refused only when the entry fails. Takes no lock.
-    fn enforced_path(&self, v: &View, client: IpAddr) -> Option<Option<Arc<str>>> {
+    /// Whether Picket's rules decide what a client reaches (#133), given where its address is
+    /// verified (`scope`, [`Self::scope_of`]: the interface its entries go to): that interface
+    /// is in `enforce`. `Some` then, holding the interface. Where the interface can't be told,
+    /// the rules are taken to decide whenever any interface enforces. That errs towards the
+    /// check: an allow for an IP that wasn't blocked only adds an entry, and an answer that
+    /// waits for an entry it didn't need is refused only when the entry fails.
+    fn enforced_path(&self, v: &View, scope: Scope) -> Option<Option<IfName>> {
         if !v.needed || v.modes.is_empty() {
             return None;
         }
-        let client = client.to_canonical();
-        let link_local = match client {
-            IpAddr::V4(a) => a.is_link_local(),
-            IpAddr::V6(a) => a.is_unicast_link_local(),
-        };
-        let iface = if link_local {
-            None
-        } else {
-            self.interfaces.interface_for_client(client)
-        };
-        let enforce = match &iface {
-            Some(name) => v.modes.get(&**name) == Some(&FwMode::Enforce),
-            None => v.modes.values().any(|m| *m == FwMode::Enforce),
-        };
-        enforce.then_some(iface)
+        match scope {
+            Scope::On(name) => (v.modes.get(name.as_str()) == Some(&FwMode::Enforce)).then_some(Some(name)),
+            Scope::Unprotected => None,
+            Scope::Ambiguous => v.modes.values().any(|m| *m == FwMode::Enforce).then_some(None),
+        }
     }
 
     /// Whether the rules let a client on `iface` reach `ip` without a timed entry: it is in one
@@ -2057,14 +2072,14 @@ impl FwClient {
     /// enforcing interface's must agree. The snapshot counts while the helper is connected, or,
     /// with `stale`, for as long as the last one is held (until the next control session).
     /// Takes no lock.
-    fn open_dst(&self, v: &View, iface: &Option<Arc<str>>, ip: IpAddr, stale: bool) -> bool {
+    fn open_dst(&self, v: &View, iface: &Option<IfName>, ip: IpAddr, stale: bool) -> bool {
         let ip = ip.to_canonical();
         let st = self.state.load();
         if !(st.connected || stale) || st.local_dst.is_empty() {
             return false;
         }
         match iface {
-            Some(name) => st.local_dst.contains(name, ip),
+            Some(name) => st.local_dst.contains(name.as_str(), ip),
             None => v
                 .modes
                 .iter()
@@ -2075,11 +2090,13 @@ impl FwClient {
 
     /// The keys an answer address needs, and whether the client's own per-device one was
     /// withheld: its interface can't be told ([`Scope::Ambiguous`]).
-    fn keys(&self, req: &FwRequest<'_>, ip: IpAddr) -> (Vec<FwKey>, bool) {
+    fn keys(&self, a: &mut Answer<'_>, ip: IpAddr) -> (Vec<FwKey>, bool) {
+        let req = a.req;
         let v4 = ip.is_ipv4();
         match req.firewall.granularity {
             FwGranularity::PerDevice => {
                 let v = self.view.load();
+                let own = a.client_scope(self, &v);
                 let mac = match req.device {
                     crate::dns::profiles::DeviceKey::Mac(m) => Some(*m),
                     _ => None,
@@ -2088,8 +2105,12 @@ impl FwClient {
                 let mut withheld = false;
                 let mut keys = Vec::new();
                 for src in self.expand(req.client, req.device, v4) {
-                    let hint = if src == client { req.ingress } else { None };
-                    match self.scope_of(&v, src, mac, hint) {
+                    let scope = if src == client {
+                        own
+                    } else {
+                        self.scope_of(&v, src, mac, None)
+                    };
+                    match scope {
                         Scope::On(ingress) => keys.push(FwKey {
                             set: SetId::pair(v4),
                             src: Some(src),
@@ -2240,8 +2261,13 @@ impl FwClient {
         // another MAC still removes it (it's not adopted after a known move). The table is
         // read as one observation ([`Self::observe`]), which the address's other flights get;
         // one per source for the answer's pass ([`Answer::observed`]).
+        // An address on several links (overlapping networks, #729) is read on the key's own: each
+        // link's device owns what is placed there. Every key from one source in an answer has
+        // the same interface ([`Self::keys`]), so the pass's one observation fits them all.
         if let Some(src) = k.src
-            && let (Some(current), at) = a.observed.get_or(src, || self.observe(inf, src, false))
+            && let (Some(current), at) = a
+                .observed
+                .get_or(src, || self.observe(inf, src, self.key_link(&k), false))
         {
             if owner_of_mac(&current) != owner {
                 a.failed.push((ip, FwRefusal::AddressChanged));
@@ -2499,7 +2525,7 @@ impl FwClient {
             if picket_api::is_unspecified(ip) || ip.is_multicast() {
                 continue;
             }
-            for k in self.keys(req, ip).0 {
+            for k in self.keys(a, ip).0 {
                 if let Some(e) = sh.live(&k, now)
                     && !inf.contains_key(&k)
                     && !e.unconfirmed
@@ -2532,7 +2558,7 @@ impl FwClient {
                 continue;
             }
             let need_until = now + u64::from(addr.client_ttl) + 1;
-            for k in self.keys(req, ip).0 {
+            for k in self.keys(a, ip).0 {
                 if Self::confirmed_held_until(&sh, &a.confirmed, &k, now) >= need_until {
                     continue;
                 }
@@ -2575,6 +2601,7 @@ impl FwClient {
             added: 0,
             confirmed: HashMap::new(),
             observed: Observed::default(),
+            client_scope: None,
         };
         // Each op completes in the fast task whatever happens to this answer (edge-firewall.md
         // §3): its ack records the entry, so a dropped answer leaves nothing stuck in flight.
@@ -2589,7 +2616,7 @@ impl FwClient {
                 }
                 // The grant follows only entries the device may hold (its share, the set's room).
                 let mut granted = false;
-                let (keys, withheld) = self.keys(req, ip);
+                let (keys, withheld) = self.keys(&mut a, ip);
                 if withheld && a.requires(self, ip) {
                     // The source's interface can't be told: no entry is granted, and an answer
                     // that needs one isn't served.
@@ -2708,16 +2735,17 @@ impl FwClient {
             .map(IpAddr::to_canonical)
             .filter(|c| c.is_ipv4() == v4)
             .any(|client| {
-                let Some(iface) = self.enforced_path(&v, client) else {
+                // The interface the address is verified on decides both whether the rules apply
+                // and which entry counts; where that can't be told, any the address holds.
+                let scope = self.scope_of(&v, client, None, None);
+                let Some(iface) = self.enforced_path(&v, scope) else {
                     return false;
                 };
-                // The entry on the interface the address is verified on; where that can't be told,
-                // any the address holds.
                 let pair = FwKey {
                     set: SetId::pair(v4),
                     src: Some(client),
                     dst: ip,
-                    ingress: match self.scope_of(&v, client, None, None) {
+                    ingress: match scope {
                         Scope::On(i) => Some(i),
                         Scope::Unprotected | Scope::Ambiguous => None,
                     },
@@ -2852,10 +2880,7 @@ impl FwClient {
         let mut rxs = Vec::with_capacity(keys.len());
         let prev: Vec<Option<shadow::Entry>> = {
             let mut sh = self.shadow();
-            if keys
-                .iter()
-                .any(|k| k.src.is_some_and(|ip| !self.holds(owner, &ip)))
-            {
+            if keys.iter().any(|k| !self.holds(owner, k)) {
                 return Err(AllowGrantError::Permanent(
                     "the device's address changed owner".into(),
                 ));
@@ -2884,7 +2909,7 @@ impl FwClient {
             // address), and only where the table has the address as this device's: a grant
             // the helper then refuses leaves no owner the table never showed. Under the
             // shadow lock, as a move's cleanup records owners. (The ownership check above
-            // recorded the address as seen with this device: [`Self::owner_mac`].)
+            // recorded the address as seen with this device: [`Self::owner_mac_on`].)
             self.seed_grant_owners(device_mac, &keys);
             keys.iter()
                 .map(|k| {
@@ -2986,23 +3011,42 @@ impl FwClient {
     /// The device `ip` belongs to: the neighbour table's owner, else the one it was last seen
     /// with ([`Self::last_owner`], kept while the address is out of the table). An address that
     /// moved to another device and then aged out of the table is still that device's: nothing
-    /// may hand it back to the device it left (edge-firewall.md §1). An address never seen in the
+    /// may hand it back to the device it left. An address never seen in the
     /// table has no owner. Every answer the table gives is recorded as a sighting, so whichever
     /// path looks at an address while the table holds it (a grant, a replay, a re-time, a DNS
     /// answer's ack) keeps its owner known after it ages out, a move the watch missed included.
-    pub(crate) fn owner_mac(&self, ip: &IpAddr) -> Option<crate::neighbours::Mac> {
+    /// With `link`, read on that link while the table has the address there ([`Self::observe`]).
+    fn owner_mac_on(&self, ip: &IpAddr, link: Option<u32>) -> Option<crate::neighbours::Mac> {
         let ip = ip.to_canonical();
-        let (mac, _) = self.observe(&mut self.inflight(), ip, true);
+        let (mac, _) = self.observe(&mut self.inflight(), ip, link, true);
         mac.or_else(|| self.last_owner(&ip))
     }
 
-    /// The owner an answer's ack is checked against: [`Self::owner_mac`], except that for an
+    /// [`Self::owner_mac_on`] for the address alone (tests).
+    #[cfg(test)]
+    pub(crate) fn owner_mac(&self, ip: &IpAddr) -> Option<crate::neighbours::Mac> {
+        self.owner_mac_on(ip, None)
+    }
+
+    /// The device a per-device key's address belongs to where the key is placed: its owner on the
+    /// key's interface ([`Self::owner_mac_on`]). `None` for a key without a source.
+    fn key_owner(&self, k: &FwKey) -> Option<crate::neighbours::Mac> {
+        self.owner_mac_on(&k.src?, self.key_link(k))
+    }
+
+    /// The owner an answer's ack is checked against: [`Self::owner_mac_on`], except that for an
     /// address out of the table the owner its flights saw it with (`seen`, with that
     /// observation's order) goes ahead of a last-seen record made before it, and of the
     /// watch's record. Also says whether the flights' owner was taken.
-    fn ack_owner(&self, flights: &mut Flights, ip: &IpAddr, seen: Option<(Mac, u64)>) -> (Option<Mac>, bool) {
+    fn ack_owner(
+        &self,
+        flights: &mut Flights,
+        ip: &IpAddr,
+        link: Option<u32>,
+        seen: Option<(Mac, u64)>,
+    ) -> (Option<Mac>, bool) {
         let ip = ip.to_canonical();
-        if let (Some(mac), _) = self.observe(flights, ip, true) {
+        if let (Some(mac), _) = self.observe(flights, ip, link, true) {
             return (Some(mac), false);
         }
         // The owner it left the table with is newer than anything a flight saw while it was
@@ -3028,7 +3072,7 @@ impl FwClient {
         (owner, from_flight && owner == candidate)
     }
 
-    /// [`Self::owner_mac`] against a snapshot of the neighbour table (a caller deciding several
+    /// [`Self::owner_mac_on`] against a snapshot of the neighbour table (a caller deciding several
     /// things from one snapshot). Records no sighting: the snapshot can be older than the table.
     pub(crate) fn owner_mac_in(
         &self,
@@ -3073,11 +3117,12 @@ impl FwClient {
         }
     }
 
-    /// Whether the device with share `owner` may hold an allow on `ip`: no other device owns
-    /// the address ([`Self::owner_mac`]). The same for a device known by its MAC and one known
-    /// by an address or a client name: an address with a MAC owner is that device's.
-    fn holds(&self, owner: u64, ip: &IpAddr) -> bool {
-        self.owner_mac(ip).is_none_or(|mac| owner_of_mac(&mac) == owner)
+    /// Whether the device with share `owner` may hold an allow on `k`: no other device owns its
+    /// address where the key is placed ([`Self::key_owner`]). The same for a device known by its
+    /// MAC and one known by an address or a client name: an address with a MAC owner is that
+    /// device's.
+    fn holds(&self, owner: u64, k: &FwKey) -> bool {
+        self.key_owner(k).is_none_or(|mac| owner_of_mac(&mac) == owner)
     }
 
     /// Records that `ip` was seen with `mac` now (tests).
@@ -3109,13 +3154,34 @@ impl FwClient {
     /// decision does ([`Self::complete`]), so no ack is decided between the record and the
     /// sharing. Off the query path (`off_path`) the record may grow; on it, a new address takes
     /// only the room the map keeps spare ([`SIGHTING_ROOM`]), and isn't recorded with none left.
-    /// Returns the owner read, if any, and the observation's order.
-    fn observe(&self, flights: &mut Flights, ip: IpAddr, off_path: bool) -> (Option<Mac>, u64) {
-        let (mac, at) = {
+    /// Returns the owner read, if any, and the observation's order. With `link`, the owner is
+    /// the device the table has the address as on that link, when it has it there: one address
+    /// can be a different device on each of two links (overlapping networks, #729), and an
+    /// entry placed on one link serves only that link's device. Without an entry there, it is
+    /// the address's owner as above, so an address that left that link for another device's
+    /// is that device's. What is recorded and shared is always the address's owner.
+    fn observe(
+        &self,
+        flights: &mut Flights,
+        ip: IpAddr,
+        link: Option<u32>,
+        off_path: bool,
+    ) -> (Option<Mac>, u64) {
+        let (mac, on_link, at) = {
             let mut g = self.last_seen.lock().unwrap_or_else(|p| p.into_inner());
             let at = self.next_sighting();
             self.between_order_and_read();
-            let mac = self.neighbours.mac_of(&ip);
+            let (mac, on_link) = match link {
+                None => {
+                    let m = self.neighbours.mac_of(&ip);
+                    (m, m)
+                }
+                Some(l) => {
+                    let nb = self.neighbours.snapshot();
+                    let m = nb.by_ip.get(&ip.to_canonical()).copied();
+                    (m, on_link(&nb, &ip, Some(l)).flatten().or(m))
+                }
+            };
             if let Some(mac) = mac {
                 if off_path {
                     self.put_sighting(&mut g, ip, mac, at);
@@ -3125,12 +3191,23 @@ impl FwClient {
                     g.insert(ip, (mac, at));
                 }
             }
-            (mac, at)
+            (mac, on_link, at)
         };
         if let Some(mac) = mac {
             Self::share_sighting(flights, ip, mac, at);
         }
-        (mac, at)
+        (on_link, at)
+    }
+
+    /// The neighbour-table link (interface index) of a per-device key's interface, by the last
+    /// interface read: where its owner is read ([`Self::observe`]).
+    fn key_link(&self, k: &FwKey) -> Option<u32> {
+        let name = k.ingress?;
+        let snap = self.interfaces.snapshot();
+        snap.last_table()
+            .names
+            .iter()
+            .find_map(|(l, n)| (**n == *name.as_str()).then_some(*l))
     }
 
     /// Runs what a test put between an observation's order and its table read (under the
@@ -3246,9 +3323,8 @@ impl FwClient {
                 }
                 // A dispute is no proof of a move ([`DISPUTED`]): the saved expiry is restored
                 // as for an address with no known owner.
-                let current_owner = k
-                    .src
-                    .and_then(|ip| self.owner_mac(&ip))
+                let current_owner = self
+                    .key_owner(k)
                     .filter(|mac| !is_disputed(mac))
                     .map(|mac| owner_of_mac(&mac));
                 // A replacement can fail after maintenance has revoked the old device's
@@ -3316,33 +3392,40 @@ impl FwClient {
     }
 
     /// Re-times `device`'s IP allow on `keys` to `secs` from now (what is sent as for
-    /// [`Self::revoke_allow`]), but only on a key `device` still holds the allow on and whose address no other device owns
-    /// ([`Self::owner_mac`]), checked under the shadow lock with the write, so an address
-    /// move that lands meanwhile (its cleanup takes the same lock) can't leave the new owner's
-    /// key with this device's expiry (edge.md §12: allows are per device). Other keys are left
-    /// as they are: their move cleanup has run or is queued behind this.
+    /// [`Self::revoke_allow`]), but only on a key `device` still holds the allow on and whose
+    /// address no other device owns where the key is placed ([`Self::key_owner`]), checked under
+    /// the shadow lock with the write, so an address move that lands meanwhile (its cleanup takes
+    /// the same lock) can't leave the new owner's key with this device's expiry (allows are per
+    /// device). Other keys are left as they are: their move cleanup has run or is queued behind
+    /// this.
     pub fn retime_allow(&self, device: &str, keys: &[FwKey], secs: u64) {
         self.write_allow(keys, Some(secs), Some(device), true);
     }
 
-    /// Ends `device`'s IP allow on those of `keys` whose address another device owns now
-    /// ([`Self::owner_mac`]), checked under the shadow lock with the write, as a move's cleanup
-    /// checks, and returns them: a key whose address is `device`'s again is left as it is, and
-    /// so is one whose address is [`DISPUTED`] (no proof of a move). For a caller that picked
-    /// `keys` from a snapshot of the neighbour table, which can be older.
+    /// Ends `device`'s IP allow on those of `keys` whose address another device owns now where
+    /// the key is placed ([`Self::key_owner`]) and the table doesn't have as `device`'s on any
+    /// link, checked under the shadow lock with the write, as a move's cleanup checks, and
+    /// returns them: a key whose address is `device`'s again is left as it is, and so is one
+    /// whose address is [`DISPUTED`] (no proof of a move). For a caller that picked `keys` from a
+    /// snapshot of the neighbour table, which can be older.
     pub fn revoke_moved(&self, device: &str, keys: &[FwKey]) -> Vec<FwKey> {
         let owner = owner_of(device);
+        let mac = crate::neighbours::parse_mac(device);
         let mut out = Outbox::new(self);
         let moved = {
             let mut sh = self.shadow();
+            let nb = self.neighbours.snapshot();
+            // An address the table still has as the device's on a link of its own hasn't moved
+            // (overlapping networks, #729), whichever device has it on the other links.
+            let on_a_link = |ip: &IpAddr| mac.is_some_and(|m| nb.links_of(ip).iter().any(|&(_, x)| x == m));
             let moved: Vec<FwKey> = keys
                 .iter()
                 .flat_map(|k| Self::held_keys(&sh, k))
                 .filter(|k| {
-                    k.src.is_some_and(|ip| {
-                        self.owner_mac(&ip)
+                    k.src.is_some_and(|ip| !on_a_link(&ip))
+                        && self
+                            .key_owner(k)
                             .is_some_and(|mac| !is_disputed(&mac) && owner_of_mac(&mac) != owner)
-                    })
                 })
                 .collect();
             self.write_allow_in(&mut sh, &mut out, &moved, None, Some(device), false);
@@ -3392,7 +3475,7 @@ impl FwClient {
                 // device owns now (its move's cleanup takes the entry); one that ends it
                 // sooner only narrows the device's own allow, and always goes ahead.
                 let later = new_allow > e.allow_exp;
-                let moved = on_its_address && later && k.src.is_some_and(|ip| !self.holds(owner, &ip));
+                let moved = on_its_address && later && !self.holds(owner, k);
                 if e.allow_owner != Some(owner) || moved {
                     continue;
                 }
@@ -3497,11 +3580,8 @@ impl FwClient {
                 let mac = crate::neighbours::parse_mac(&a.device);
                 let v = self.view.load();
                 for k in crate::bypass::allow_keys(a) {
-                    if k.src.is_some_and(|ip| !self.holds(owner, &ip)) {
-                        continue;
-                    }
                     // Granted again on the interface the address is verified on now; nowhere if
-                    // that can't be told.
+                    // that can't be told, nor where another device owns it.
                     let Some(src) = k.src else { continue };
                     let Scope::On(ingress) = self.scope_of(&v, src, mac, None) else {
                         continue;
@@ -3510,6 +3590,9 @@ impl FwClient {
                         ingress: Some(ingress),
                         ..k
                     };
+                    if !self.holds(owner, &k) {
+                        continue;
+                    }
                     let cur = sh.live(&k, now).map(shadow::Entry::exp).unwrap_or(0);
                     sh.upsert(k, 0, Some(allow_exp), owner, now);
                     if cur < allow_exp {
@@ -3642,7 +3725,7 @@ impl FwClient {
             // past the bound), the records as they stand ([`Self::last_owner`], disputed when
             // they disagree) go ahead of the event, whose order is unknown, and the event isn't
             // written over the watch's record; only with no record at all is it taken.
-            let (now_mac, at) = self.observe(&mut self.inflight(), ip, true);
+            let (now_mac, at) = self.observe(&mut self.inflight(), ip, None, true);
             let live = now_mac.is_some();
             let known = now_mac.or_else(|| self.neighbours.departed(&ip));
             let recorded = known.is_none().then(|| self.last_owner(&ip)).flatten();
@@ -3658,16 +3741,36 @@ impl FwClient {
                 let mut g = self.addr_owner.lock().unwrap_or_else(|p| p.into_inner());
                 recorded.is_none() && g.insert(ip, mac).is_none_or(|old| old == mac)
             };
-            let moved_allows: Vec<crate::allows::StoredAllow> =
-                listing.into_iter().filter(|a| a.device != owner_text).collect();
+            // With the address in the table, each link's device keeps what is placed on its link
+            // (overlapping networks, #729): a key is reconciled to the device the table has the
+            // address as on the key's link, and to the address's owner where it has none there.
+            // Only the address's owner adopts unowned entries. A stored allow stays with a device
+            // that still holds the address on a link.
+            let nb = self.neighbours.snapshot();
+            // A key on a link the table no longer has the address on, while it has it on another,
+            // is nobody's: no device there to keep or adopt it.
+            let key_mac = |k: &FwKey| match on_link(&nb, &ip, self.key_link(k).filter(|_| live)) {
+                Some(on) => on,
+                None => Some(mac),
+            };
+            let holds_a_link = |device: &str| {
+                live && crate::neighbours::parse_mac(device)
+                    .is_some_and(|d| nb.links_of(&ip).iter().any(|&(_, m)| m == d))
+            };
+            let moved_allows: Vec<crate::allows::StoredAllow> = listing
+                .into_iter()
+                .filter(|a| a.device != owner_text && !holds_a_link(&a.device))
+                .collect();
             let mut keys: std::collections::HashSet<FwKey> = sh.keys_from(&ip).collect();
             let mut inflight = self.inflight();
             for (key, flight) in inflight.iter_mut().filter(|(k, _)| k.src == Some(ip)) {
                 keys.insert(*key);
-                if flight.dns_owner.is_none() && adopt && !flight.revoked {
-                    flight.dns_owner = Some(owner);
+                let on = key_mac(key);
+                let owner = on.map(|m| owner_of_mac(&m));
+                if flight.dns_owner.is_none() && adopt && on == Some(mac) && !flight.revoked {
+                    flight.dns_owner = owner;
                     flight.correct = true;
-                } else if flight.dns_owner != Some(owner) {
+                } else if owner.is_none() || flight.dns_owner != owner {
                     flight.revoked = true;
                     flight.correct = true;
                 }
@@ -3681,7 +3784,14 @@ impl FwClient {
             }
             for k in keys {
                 let force = inflight.get(&k).is_some_and(|f| f.revoked);
-                self.reconcile_key(&mut sh, &mut out, k, mac, adopt, force);
+                match key_mac(&k) {
+                    Some(on) => self.reconcile_key(&mut sh, &mut out, k, on, adopt && on == mac, force),
+                    None => {
+                        if sh.remove(&k).is_some() || force {
+                            out.delete(k);
+                        }
+                    }
+                }
             }
             drop(inflight);
             // The address follows the device's grants only on the interface it is verified on.
@@ -3739,10 +3849,20 @@ impl FwClient {
             .collect();
         let sh = self.shadow();
         let now = self.now_s();
+        // Each key against its own link's device, as the move handling reconciles it.
+        let key_mac = |key: &FwKey, ip: &IpAddr| match on_link(map, ip, self.key_link(key)) {
+            Some(on) => on,
+            None => map.by_ip.get(ip).copied(),
+        };
         for (key, entry) in &sh.map {
             if let Some(ip) = key.src
-                && let Some(mac) = map.by_ip.get(&ip)
+                && let Some(addr) = map.by_ip.get(&ip)
             {
+                // A key on a link without the address is nobody's: the move handling removes it.
+                let Some(mac) = &key_mac(key, &ip) else {
+                    changed.insert(ip, *addr);
+                    continue;
+                };
                 let owner = owner_of_mac(mac);
                 let adopt = known.get(&ip).is_none_or(|old| old == mac);
                 if (entry.allow_exp > 0 && entry.allow_owner != Some(owner))
@@ -3756,10 +3876,11 @@ impl FwClient {
         }
         for (key, flight) in self.inflight().iter() {
             if let Some(ip) = key.src
-                && let Some(mac) = map.by_ip.get(&ip)
-                && (flight.revoked || flight.dns_owner != Some(owner_of_mac(mac)))
+                && let Some(addr) = map.by_ip.get(&ip)
+                && (flight.revoked
+                    || key_mac(key, &ip).is_none_or(|mac| flight.dns_owner != Some(owner_of_mac(&mac))))
             {
-                changed.insert(ip, *mac);
+                changed.insert(ip, *addr);
             }
         }
         drop(sh);
@@ -11157,6 +11278,7 @@ mod tests {
             added: 0,
             confirmed: HashMap::from([(k, (older_exp, seq0))]),
             observed: Observed::default(),
+            client_scope: None,
         };
 
         {

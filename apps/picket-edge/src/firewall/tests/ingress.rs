@@ -5,6 +5,7 @@
 use super::*;
 
 use crate::dns::interfaces::Table;
+use picket_api::helper::LocalDst;
 
 const T: Duration = Duration::from_secs(5);
 const A: Mac = [0x02, 0, 0, 0, 0, 0x0a];
@@ -19,6 +20,17 @@ fn br(name: &str) -> Option<IfName> {
 
 /// A client without its tasks protecting br0 (192.168.1.0/24) and br10 (192.168.10.0/24).
 fn two_networks() -> (Arc<FwClient>, mpsc::Receiver<Op>, tempfile::TempDir) {
+    networks(
+        ("enforce", "enforce"),
+        &[("192.168.1.0/24", BR0), ("192.168.10.0/24", BR10)],
+    )
+}
+
+/// A client without its tasks with br0 and br10 in `modes`, holding `nets`.
+fn networks(
+    modes: (&str, &str),
+    nets: &[(&str, u32)],
+) -> (Arc<FwClient>, mpsc::Receiver<Op>, tempfile::TempDir) {
     let d = tempfile::tempdir().unwrap();
     let (logs, _rx) = LogProducer::new("b".into(), Arc::default());
     let c = FwClient::new(
@@ -33,7 +45,7 @@ fn two_networks() -> (Arc<FwClient>, mpsc::Receiver<Op>, tempfile::TempDir) {
     c.set_needed(true);
     let cfg: EdgeConfig = serde_json::from_value(serde_json::json!({
         "firewall": {
-            "interfaces": [{"name": "br0", "mode": "enforce"}, {"name": "br10", "mode": "enforce"}],
+            "interfaces": [{"name": "br0", "mode": modes.0}, {"name": "br10", "mode": modes.1}],
             "ack_wait_ms": 3000,
         },
     }))
@@ -43,10 +55,7 @@ fn two_networks() -> (Arc<FwClient>, mpsc::Receiver<Op>, tempfile::TempDir) {
         names: [(BR0, Arc::from("br0")), (BR10, Arc::from("br10"))]
             .into_iter()
             .collect(),
-        nets: vec![
-            ("192.168.1.0/24".parse().unwrap(), BR0),
-            ("192.168.10.0/24".parse().unwrap(), BR10),
-        ],
+        nets: nets.iter().map(|(n, i)| (n.parse().unwrap(), *i)).collect(),
         ..Table::default()
     });
     c.fast_up.store(true, Relaxed);
@@ -70,6 +79,19 @@ async fn answer(
     mac: Option<Mac>,
     hint: Option<u32>,
     dst: &str,
+) -> (FwOutcome, Vec<FwKey>) {
+    answer_with(c, rx, client, mac, hint, dst, &OpResult::Ok).await
+}
+
+/// [`answer`], every op it sends completed with `res`.
+async fn answer_with(
+    c: &Arc<FwClient>,
+    rx: &mut mpsc::Receiver<Op>,
+    client: &str,
+    mac: Option<Mac>,
+    hint: Option<u32>,
+    dst: &str,
+    res: &OpResult,
 ) -> (FwOutcome, Vec<FwKey>) {
     let client: IpAddr = client.parse().unwrap();
     let dst: IpAddr = dst.parse().unwrap();
@@ -96,15 +118,44 @@ async fn answer(
             r = &mut task => break r.unwrap(),
             Some(op) = rx.recv() => {
                 sent.push(op.key);
-                c.complete(op, &OpResult::Ok);
+                c.complete(op, res);
             }
         }
     };
     while let Ok(op) = rx.try_recv() {
         sent.push(op.key);
-        c.complete(op, &OpResult::Ok);
+        c.complete(op, res);
     }
     (out, sent)
+}
+
+/// Completes every op queued now with `Ok`; returns them.
+fn drain(c: &FwClient, rx: &mut mpsc::Receiver<Op>) -> Vec<(OpKind, FwKey)> {
+    let mut ops = Vec::new();
+    while let Ok(op) = rx.try_recv() {
+        ops.push((op.kind, op.key));
+        c.complete(op, &OpResult::Ok);
+    }
+    ops
+}
+
+/// Grants `mac`'s IP allow for `dst` on `ip`, acking what it sends.
+async fn grant(
+    c: &Arc<FwClient>,
+    rx: &mut mpsc::Receiver<Op>,
+    mac: Mac,
+    ip: IpAddr,
+    dst: IpAddr,
+) -> Result<Vec<FwKey>, String> {
+    let c2 = Arc::clone(c);
+    let device = crate::neighbours::format_mac(&mac);
+    let mut task = tokio::spawn(async move { c2.grant_allow(&device, &[ip], dst, 600).await });
+    loop {
+        tokio::select! {
+            r = &mut task => break r.unwrap(),
+            Some(op) = rx.recv() => c.complete(op, &OpResult::Ok),
+        }
+    }
 }
 
 fn key(src: &str, dst: &str, ingress: &str) -> FwKey {
@@ -179,31 +230,189 @@ async fn an_address_whose_interface_cant_be_told_gets_no_entry() {
 }
 
 /// The scenario of #729: two devices on separate networks hold the same additional address.
-/// Neither device's answers put an entry where the other one's traffic could use it.
+/// Each is that address's owner on its own link: both are served, each on its own interface, and
+/// neither device's answers put an entry where the other one's traffic could use it.
 #[tokio::test]
-async fn the_same_address_on_two_networks_never_shares_an_entry() {
+async fn the_same_address_on_two_networks_serves_each_owner_on_its_own_link() {
     let (c, mut rx, _d) = two_networks();
     let shared = "192.0.2.50";
-    c.neighbours.replace_on(&[
-        (shared.parse().unwrap(), A, BR0),
-        (shared.parse().unwrap(), B, BR10),
-    ]);
-    let mut all = Vec::new();
-    for (mac, hint) in [(A, BR0), (B, BR10)] {
-        let (_, sent) = answer(&c, &mut rx, shared, Some(mac), Some(hint), "203.0.113.5").await;
-        all.extend(sent);
+    let ip: IpAddr = shared.parse().unwrap();
+    c.neighbours.replace_on(&[(ip, A, BR0), (ip, B, BR10)]);
+    c.neighbour_event(NeighbourEvent::Gained { mac: A, ip });
+    c.neighbour_event(NeighbourEvent::Gained { mac: B, ip });
+    for (mac, hint, on) in [(A, BR0, "br0"), (B, BR10, "br10"), (A, BR0, "br0")] {
+        let (o, sent) = answer(&c, &mut rx, shared, Some(mac), Some(hint), "203.0.113.5").await;
+        assert_eq!(o.refusal, None, "{on}");
+        assert!(
+            sent.iter().all(|k| *k == key(shared, "203.0.113.5", on)),
+            "{on}: {sent:?}"
+        );
+        assert!(c.live_exp(&key(shared, "203.0.113.5", on)).is_some(), "{on}");
     }
-    // Whichever device the address's owner is now gets its entry on its own interface only; the
-    // other is refused as for an address that changed hands. Nothing is ever sent for both, or
-    // without an interface.
-    assert!(!all.is_empty());
-    assert!(all.iter().all(|k| k.ingress.is_some()), "{all:?}");
-    let owner = c.neighbours.mac_of(&shared.parse().unwrap()).unwrap();
-    let on = if owner == A { "br0" } else { "br10" };
-    assert!(
-        all.iter().all(|k| *k == key(shared, "203.0.113.5", on)),
-        "{all:?}"
+    // Another move event for either device leaves the other one's entry where it is.
+    c.neighbour_event(NeighbourEvent::Gained { mac: B, ip });
+    c.neighbour_event(NeighbourEvent::Gained { mac: A, ip });
+    c.neighbour_catch_up(&c.neighbours.snapshot());
+    assert_eq!(drain(&c, &mut rx), vec![]);
+    for on in ["br0", "br10"] {
+        assert!(c.live_exp(&key(shared, "203.0.113.5", on)).is_some(), "{on}");
+    }
+    // A device claiming the address on the other one's link is refused there, and gets nothing.
+    let (o, sent) = answer(&c, &mut rx, shared, Some(B), Some(BR0), "203.0.113.6").await;
+    assert_eq!((o.refusal, sent), (Some(FwRefusal::AddressChanged), vec![]));
+}
+
+/// One link's device changing leaves the other link's owner alone: the address reused by a new
+/// device on br10 takes B's entry there away, and A keeps its own on br0. B, gone from br10, is
+/// refused there; the new device gets entries only from its own answers.
+#[tokio::test]
+async fn reuse_on_one_link_takes_only_that_links_entries() {
+    const C: Mac = [0x02, 0, 0, 0, 0, 0x0c];
+    let (c, mut rx, _d) = two_networks();
+    let shared = "192.0.2.50";
+    let ip: IpAddr = shared.parse().unwrap();
+    c.neighbours.replace_on(&[(ip, A, BR0), (ip, B, BR10)]);
+    c.neighbour_event(NeighbourEvent::Gained { mac: B, ip });
+    for (mac, hint) in [(A, BR0), (B, BR10)] {
+        let (o, _) = answer(&c, &mut rx, shared, Some(mac), Some(hint), "203.0.113.5").await;
+        assert_eq!(o.refusal, None);
+    }
+    c.neighbours.replace_on(&[(ip, A, BR0), (ip, C, BR10)]);
+    c.neighbour_event(NeighbourEvent::Gained { mac: C, ip });
+    assert_eq!(
+        drain(&c, &mut rx),
+        vec![(OpKind::Delete, key(shared, "203.0.113.5", "br10"))]
     );
+    assert!(c.live_exp(&key(shared, "203.0.113.5", "br0")).is_some());
+    assert!(c.live_exp(&key(shared, "203.0.113.5", "br10")).is_none());
+    let (o, sent) = answer(&c, &mut rx, shared, Some(B), Some(BR10), "203.0.113.5").await;
+    assert_eq!((o.refusal, sent), (Some(FwRefusal::AddressChanged), vec![]));
+    let (o, sent) = answer(&c, &mut rx, shared, Some(C), Some(BR10), "203.0.113.5").await;
+    assert_eq!(
+        (o.refusal, sent),
+        (None, vec![key(shared, "203.0.113.5", "br10")])
+    );
+    // A leaving br0 altogether hands its entry to nobody: the address is C's (the only device
+    // the table has it as), so A's entry goes and A is refused.
+    c.neighbours.replace_on(&[(ip, C, BR10)]);
+    c.neighbour_event(NeighbourEvent::Gained { mac: C, ip });
+    assert_eq!(
+        drain(&c, &mut rx),
+        vec![(OpKind::Delete, key(shared, "203.0.113.5", "br0"))]
+    );
+    let (o, sent) = answer(&c, &mut rx, shared, Some(A), Some(BR0), "203.0.113.5").await;
+    assert_eq!((o.refusal, sent), (Some(FwRefusal::AddressChanged), vec![]));
+}
+
+/// Each device's IP allow on a shared address goes to its own link, and revoking one device's
+/// leaves the other's. A move event for one keeps the other's stored allow listing the address.
+#[tokio::test]
+async fn ip_allows_on_a_shared_address_are_granted_and_revoked_per_link() {
+    let (c, mut rx, _d) = two_networks();
+    let ip: IpAddr = "192.0.2.50".parse().unwrap();
+    let dst: IpAddr = "8.8.4.4".parse().unwrap();
+    c.neighbours.replace_on(&[(ip, A, BR0), (ip, B, BR10)]);
+    c.neighbour_event(NeighbourEvent::Gained { mac: B, ip });
+    let ka = grant(&c, &mut rx, A, ip, dst).await.unwrap();
+    let kb = grant(&c, &mut rx, B, ip, dst).await.unwrap();
+    assert_eq!(ka, vec![key("192.0.2.50", "8.8.4.4", "br0")]);
+    assert_eq!(kb, vec![key("192.0.2.50", "8.8.4.4", "br10")]);
+    let (da, db) = (
+        crate::neighbours::format_mac(&A),
+        crate::neighbours::format_mac(&B),
+    );
+    assert!(c.holds_allow(&da, &ka[0].unscoped()));
+    assert!(c.holds_allow(&db, &kb[0].unscoped()));
+    // Neither is taken as moved, nor by another device's event.
+    assert_eq!(c.revoke_moved(&da, &[ka[0].unscoped()]), vec![]);
+    assert_eq!(c.revoke_moved(&db, &[kb[0].unscoped()]), vec![]);
+    c.neighbour_event(NeighbourEvent::Gained { mac: A, ip });
+    assert_eq!(drain(&c, &mut rx), vec![]);
+    c.revoke_allow(&da, &[ka[0].unscoped()]);
+    assert_eq!(drain(&c, &mut rx), vec![(OpKind::Delete, ka[0])]);
+    assert!(!c.holds_allow(&da, &ka[0].unscoped()));
+    assert!(c.holds_allow(&db, &kb[0].unscoped()));
+    assert!(c.live_exp(&kb[0]).is_some());
+    // Once B leaves br10, A on br0 is the address's only device: B's allow is moved off.
+    c.neighbours.replace_on(&[(ip, A, BR0)]);
+    assert_eq!(c.revoke_moved(&db, &[kb[0].unscoped()]), vec![kb[0]]);
+    drain(&c, &mut rx);
+    assert!(!c.holds_allow(&db, &kb[0].unscoped()));
+}
+
+/// Whether an answer must be confirmed, and which destinations the rules let through without an
+/// entry, are read for the interface its entries go to: the one the query arrived on, not the
+/// first network holding the client's address. br0 and br10 hold the same subnet here.
+#[tokio::test]
+async fn confirmation_follows_the_interface_the_entries_go_to() {
+    let failed = OpResult::Failed("refused".into());
+    // br0 only monitors; a client arriving on br10, which enforces, is refused when its entry
+    // fails, while one on br0 is answered (the rules don't decide what it reaches).
+    let nets = [("192.168.1.0/24", BR10), ("192.168.1.0/24", BR0)];
+    let (c, mut rx, _d) = networks(("monitor", "enforce"), &nets);
+    let ip: IpAddr = "192.168.1.10".parse().unwrap();
+    c.neighbours.replace_on(&[(ip, A, BR0), (ip, B, BR10)]);
+    let (o, sent) = answer_with(
+        &c,
+        &mut rx,
+        "192.168.1.10",
+        Some(B),
+        Some(BR10),
+        "8.8.8.8",
+        &failed,
+    )
+    .await;
+    assert_eq!(sent, vec![key("192.168.1.10", "8.8.8.8", "br10")]);
+    assert!(o.refusal.is_some(), "{o:?}");
+    let (o, sent) = answer_with(
+        &c,
+        &mut rx,
+        "192.168.1.10",
+        Some(A),
+        Some(BR0),
+        "8.8.8.8",
+        &failed,
+    )
+    .await;
+    assert_eq!(sent, vec![key("192.168.1.10", "8.8.8.8", "br0")]);
+    assert_eq!(o.refusal, None);
+    // Both enforce, and UniFi lets br0's clients reach 198.51.100.0/24 without an entry, but not
+    // br10's: a br10 client's failed entry there refuses its answer.
+    let (c, mut rx, _d) = networks(("enforce", "enforce"), &nets);
+    c.neighbours.replace_on(&[(ip, A, BR0), (ip, B, BR10)]);
+    c.state.rcu(|cur| {
+        let mut st = HelperState::clone(cur);
+        st.local_dst = LocalNets::of(&[LocalDst {
+            interface: "br0".into(),
+            family: "ipv4".into(),
+            set: "UBIOS_ALL_NETv4_br0".into(),
+            nets: vec!["198.51.100.0/24".into()],
+            unavailable: None,
+        }]);
+        st
+    });
+    let (o, _) = answer_with(
+        &c,
+        &mut rx,
+        "192.168.1.10",
+        Some(B),
+        Some(BR10),
+        "198.51.100.7",
+        &failed,
+    )
+    .await;
+    assert!(o.refusal.is_some(), "{o:?}");
+    let (o, _) = answer_with(
+        &c,
+        &mut rx,
+        "192.168.1.10",
+        Some(A),
+        Some(BR0),
+        "198.51.100.7",
+        &failed,
+    )
+    .await;
+    assert_eq!(o.refusal, None);
 }
 
 /// An address that moves to a device on another network takes nothing with it: the old
