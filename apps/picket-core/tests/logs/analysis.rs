@@ -1588,12 +1588,13 @@ async fn integrated_blocks_keep_event_time_device_context() {
             .db
             .write(move |c| {
                 c.execute(
-                    "INSERT INTO unifi_assignments(edge_id, assignment_id, site_id, created_at, body_json)
-                     VALUES (?1, ?2, 's1', '2026-01-01T00:00:00Z', '{}')",
+                    "INSERT INTO unifi_assignments(edge_id, assignment_id, generation, site_id, created_at, body_json)
+                     VALUES (?1, ?2, 'g1', 's1', '2026-01-01T00:00:00Z', '{}')",
                     rusqlite::params![edge, a],
                 )?;
                 let t = Topology {
                     batch_id: "b1".into(),
+                    generation: "g1".into(),
                     site: "s1".into(),
                     history_from_ms: Some(at_ms - 3_600_000),
                     history_to_ms: Some(at_ms + 60_000),
@@ -1690,5 +1691,8 @@ async fn integrated_blocks_keep_event_time_device_context() {
         q["device_context"]["location"], "unknown",
         "the log's join has nothing left"
     );
-    assert_eq!(q["device_context"]["gap"], "no_site");
+    assert_eq!(
+        q["device_context"]["gap"], "assignment_unknown",
+        "the assignment the record names is gone with the history: an explicit gap"
+    );
 }

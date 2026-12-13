@@ -5331,3 +5331,64 @@ async fn an_answer_the_firewall_refuses_is_a_servfail_that_says_why() {
     );
     env.shutdown().await;
 }
+
+/// A standalone edge's kept records carry the key it counts each device's limits and holds its
+/// temporary allows by (#729): devices with their own MACs in one client's shared range stay
+/// distinct devices, and one without a MAC there is the client itself. Standalone records carry
+/// no `$ctag` values.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn records_carry_the_device_key_the_edge_counts_by() {
+    use picket_api::logs::Proto;
+    use picket_edge::dns::pipeline::{self, Admitted, Inbound};
+    use picket_edge::neighbours::Change;
+    let up = FakeUpstream::plain(ok_upstream()).await;
+    let mut cfg = one_upstream(&up, "udp");
+    cfg["clients"] = json!([{"name": "Shared lab", "source_ips": ["10.9.0.0/24"]}]);
+    let env = start_with_core(MockCore::start().await, cfg).await;
+    let edge = Arc::clone(env.edge());
+    edge.neighbours.apply(&[
+        Change::Upsert {
+            ip: "10.9.0.2".parse().unwrap(),
+            mac: [0x02, 0, 0, 0, 0, 0x31],
+        },
+        Change::Upsert {
+            ip: "10.9.0.3".parse().unwrap(),
+            mac: [0x02, 0, 0, 0, 0, 0x32],
+        },
+    ]);
+    for (from, name) in [
+        ("10.9.0.2", "first.example"),
+        ("10.9.0.3", "second.example"),
+        ("10.9.0.4", "bare.example"),
+    ] {
+        let msg = Q::new(name, 1).bytes();
+        let out = pipeline::serve(
+            &edge,
+            Inbound {
+                msg: &msg,
+                client: std::net::SocketAddr::new(from.parse().unwrap(), 53_000),
+                ingress: None,
+                listener: "lan-dns",
+                udp_payload: 1232,
+                proto: Proto::Udp,
+                named_profile: None,
+                extension: false,
+                internal: false,
+                admitted: Admitted::Here,
+            },
+        )
+        .await;
+        assert_eq!(parse(&out.reply.expect("a reply")).rcode, 0, "{name}");
+    }
+    let first = env.q_record("first.example").await;
+    let second = env.q_record("second.example").await;
+    let bare = env.q_record("bare.example").await;
+    assert_eq!(first["device_key"], "mac:02:00:00:00:00:31", "{first}");
+    assert_eq!(second["device_key"], "mac:02:00:00:00:00:32", "{second}");
+    assert_eq!(bare["device_key"], "client:Shared lab", "{bare}");
+    assert_eq!(first["device"], second["device"], "one client names both");
+    for r in [&first, &second, &bare] {
+        assert!(r.get("ctags").is_none(), "{r}");
+    }
+    env.shutdown().await;
+}

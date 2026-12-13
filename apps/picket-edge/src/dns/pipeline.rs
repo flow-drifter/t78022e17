@@ -218,8 +218,11 @@ struct QLog<'a> {
     /// The device, for the record's `device`.
     device: Option<(&'a DnsRuntime, &'a Device)>,
     /// An integrated edge's source and choice (#729), for the record's `mac`, `network`,
-    /// `assignment` and `refusal`.
+    /// `assignment`, `refusal` and `ctags`.
     assigned: Option<&'a Resolved>,
+    /// The key the edge counts the device's limits and holds its temporary allows by, for the
+    /// record's `device_key`.
+    dkey: Option<&'a DeviceKey>,
     profile: Option<Arc<str>>,
     /// The reply's rcode, if a reply was made.
     rcode: Option<u16>,
@@ -322,6 +325,7 @@ impl<'a> QLog<'a> {
             active,
             device: None,
             assigned: None,
+            dkey: None,
             profile: None,
             rcode: None,
             pass: None,
@@ -401,9 +405,9 @@ impl<'a> QLog<'a> {
 
     /// Fills the fields every kept record carries. The record names the versions of the active
     /// state the query loaded. On an integrated edge it names the
-    /// assignment the choice was made under and why it refused; the MAC and the network only
-    /// on a record its profile's `query_log` keeps (`kept`), never on a transition record kept
-    /// only for core's replay.
+    /// assignment the choice was made under and why it refused; the MAC, the network, the
+    /// device's key and its `$ctag` values only on a record its profile's `query_log` keeps
+    /// (`kept`), never on a transition record kept only for core's replay.
     fn fill(&mut self, kept: bool) {
         let r = &mut self.rec;
         r.listener = self.inb.listener.to_owned();
@@ -426,7 +430,11 @@ impl<'a> QLog<'a> {
             if kept {
                 r.mac = a.device.mac.map(|m| crate::neighbours::format_mac(&m));
                 r.network = a.network().map(str::to_owned);
+                r.ctags = a.ctags().to_vec();
             }
+        }
+        if kept {
+            r.device_key = self.dkey.map(record_key);
         }
         r.profile = self.profile.as_deref().map(str::to_owned);
         // A later step that decided (a block in the response checks) set its own reason.
@@ -461,6 +469,24 @@ impl<'a> QLog<'a> {
     fn response(&mut self, reply: &[u8]) {
         self.rec.response = Some(base64::engine::general_purpose::STANDARD.encode(reply));
     }
+}
+
+/// A record's `device_key`: the key the edge holds the device's limits and temporary allows by,
+/// as `mac:<mac>`, `client:<name>` or `addr:<address>`, so core groups alerts by the same
+/// device the edge counts.
+fn record_key(k: &DeviceKey) -> String {
+    let prefix = match k {
+        DeviceKey::Mac(_) => "mac:",
+        DeviceKey::Client(_) => "client:",
+        DeviceKey::Addr(_) => "addr:",
+    };
+    // One allocation: the text is written on the stack first.
+    k.with_text(|t| {
+        let mut s = String::with_capacity(prefix.len() + t.len());
+        s.push_str(prefix);
+        s.push_str(t);
+        s
+    })
 }
 
 /// Serves one query inside `catch_unwind` (edge.md §16).
@@ -677,6 +703,7 @@ async fn handle(edge: &Edge, inb: Inbound<'_>, buf: Vec<u8>, delivery: Option<&m
     let mut log = QLog::new(&inb, &q, &active);
     log.device = Some((&rt, &device));
     log.assigned = resolved.as_ref();
+    log.dkey = Some(&dkey);
 
     let pid = match choice {
         Choice::Profile(p) => p,

@@ -347,8 +347,8 @@ const RULES: &[Rule] = &[
         table: "unifi_topology",
         phase: "Expire UniFi topology history",
         key: "rowid",
-        condition: "at < ?1 AND EXISTS (SELECT 1 FROM unifi_topology n WHERE n.site_id = unifi_topology.site_id
-            AND n.mac = unifi_topology.mac AND n.at < ?1
+        condition: "at < ?1 AND EXISTS (SELECT 1 FROM unifi_topology n WHERE n.generation = unifi_topology.generation
+            AND n.site_id = unifi_topology.site_id AND n.mac = unifi_topology.mac AND n.at < ?1
             AND (n.at_ms > unifi_topology.at_ms OR (n.at_ms = unifi_topology.at_ms AND n.id > unifi_topology.id)))",
         window: |s| s.retention.query_logs.as_duration(),
     },
@@ -763,8 +763,8 @@ mod tests {
         crate::db::schema::create(&mut c, &crate::db::schema::CORE).unwrap();
         let ins = |id: i64, mac: &str, at: &str, at_ms: i64| {
             c.execute(
-                "INSERT INTO unifi_topology(id, site_id, event_key, at_ms, at, mac, kind, source, device, clock_ahead, received_at)
-                 VALUES (?1, 's1', ?2, ?3, ?4, ?5, 'observed', 'snapshot', 0, 0, ?4)",
+                "INSERT INTO unifi_topology(id, generation, site_id, event_key, at_ms, at, mac, kind, source, device, clock_ahead, received_at)
+                 VALUES (?1, 'g1', 's1', ?2, ?3, ?4, ?5, 'observed', 'snapshot', 0, 0, ?4)",
                 rusqlite::params![id, format!("k{id}"), at_ms, at, mac],
             )
             .unwrap();
@@ -779,8 +779,8 @@ mod tests {
         ins(3, "aa", "2026-12-05T00:00:00Z", 3);
         ins(4, "bb", "2026-12-01T00:00:00Z", 1); // bb's only row: its state
         c.execute_batch(
-            "INSERT INTO unifi_topology_spans(site_id, kind, from_ms, to_ms, to_at) VALUES ('s1', 'history', 0, 1, '2026-12-01T00:00:00Z'), ('s1', 'history', 2, 3, '2026-12-05T00:00:00Z');
-             INSERT INTO unifi_topology_gaps(site_id, from_ms, to_ms, to_at, reason) VALUES ('s1', 0, 1, '2026-12-01T00:00:00Z', 'truncated');",
+            "INSERT INTO unifi_topology_spans(generation, site_id, kind, from_ms, to_ms, to_at) VALUES ('g1', 's1', 'history', 0, 1, '2026-12-01T00:00:00Z'), ('g1', 's1', 'history', 2, 3, '2026-12-05T00:00:00Z');
+             INSERT INTO unifi_topology_gaps(generation, site_id, from_ms, to_ms, to_at, reason) VALUES ('g1', 's1', 0, 1, '2026-12-01T00:00:00Z', 'truncated');",
         )
         .unwrap();
         let cutoff = "2026-12-03T00:00:00Z";

@@ -717,15 +717,23 @@ impl Worker {
         bool,
     ) {
         let cursors = self.edge.state.get().unifi_topology_cursor.clone();
+        let generation = inv.generation.as_str();
         let at_ms = inv.observed_at.as_millisecond();
         let now_ms = jiff::Timestamp::now().as_millisecond().max(at_ms);
         let mut supported = !inv.sites.is_empty();
         let mut out = Vec::new();
         for site in &inv.sites {
             let places = topology::places(site);
-            let snapshot =
-                topology::snapshot_events(self.topology.base(&site.id), &places, &inv.read_id, at_ms);
-            let (since, gap) = topology::history_start(cursors.get(&site.id).copied(), now_ms);
+            let snapshot = topology::snapshot_events(
+                self.topology.base(generation, &site.id),
+                &places,
+                &inv.read_id,
+                at_ms,
+            );
+            let (since, gap) = topology::history_start(
+                crate::state::TopologyCursor::get(cursors.as_ref(), generation, &site.id),
+                now_ms,
+            );
             let history = match tokio::time::timeout(
                 self.t.read_deadline,
                 topology::read_history(client, &site.name, since, now_ms),
@@ -742,6 +750,7 @@ impl Worker {
             supported &= history.as_ref().is_some_and(|h| h.supported);
             let b = topology::batch(
                 format!("{:016x}", rand::random::<u64>()),
+                generation,
                 &site.id,
                 Some((&inv.read_id, at_ms, snapshot)),
                 history,
@@ -768,15 +777,19 @@ impl Worker {
             };
             match core.post_unifi_topology(body).await {
                 Ok(TopologyAck { batch_id, .. }) if batch_id == b.batch_id => {
-                    self.topology.acknowledged(&b.site, places);
+                    self.topology.acknowledged(&b.generation, &b.site, places);
                     if let Some(to) = b.history_to_ms {
-                        let site = b.site.clone();
+                        let (generation, site) = (b.generation.clone(), b.site.clone());
                         if let Err(e) = self
                             .edge
                             .state
                             .update_async(move |s| {
-                                let c = s.unifi_topology_cursor.entry(site).or_insert(to);
-                                *c = (*c).max(to);
+                                crate::state::TopologyCursor::advance(
+                                    &mut s.unifi_topology_cursor,
+                                    &generation,
+                                    &site,
+                                    to,
+                                );
                             })
                             .await
                         {

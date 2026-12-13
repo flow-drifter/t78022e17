@@ -305,6 +305,7 @@ pub fn history_start(cursor: Option<i64>, now_ms: i64) -> (i64, Option<TopologyG
 /// it the oldest history goes, and the interval it held becomes a `truncated` gap.
 pub fn batch(
     batch_id: String,
+    generation: &str,
     site: &str,
     snapshot: Option<(&str, i64, Vec<TopologyEvent>)>,
     history: Option<History>,
@@ -312,6 +313,7 @@ pub fn batch(
 ) -> Topology {
     let mut t = Topology {
         batch_id,
+        generation: generation.to_owned(),
         site: site.to_owned(),
         ..Default::default()
     };
@@ -347,19 +349,27 @@ pub fn batch(
     t
 }
 
-/// The snapshot base per site: the places of the last batch core acknowledged.
+/// The snapshot base per site: the places of the last batch core acknowledged, under one
+/// controller generation (another generation has no base).
 #[derive(Debug, Default)]
 pub struct Tracker {
+    generation: String,
     base: BTreeMap<String, BTreeMap<String, Place>>,
 }
 
 impl Tracker {
-    pub fn base(&self, site: &str) -> Option<&BTreeMap<String, Place>> {
-        self.base.get(site)
+    pub fn base(&self, generation: &str, site: &str) -> Option<&BTreeMap<String, Place>> {
+        (self.generation == generation)
+            .then(|| self.base.get(site))
+            .flatten()
     }
 
-    /// Core acknowledged `site`'s batch built from `places`.
-    pub fn acknowledged(&mut self, site: &str, places: BTreeMap<String, Place>) {
+    /// Core acknowledged `site`'s batch built from `places` under `generation`.
+    pub fn acknowledged(&mut self, generation: &str, site: &str, places: BTreeMap<String, Place>) {
+        if self.generation != generation {
+            self.base.clear();
+            generation.clone_into(&mut self.generation);
+        }
         self.base.insert(site.to_owned(), places);
     }
 
@@ -510,12 +520,51 @@ mod tests {
             gaps: vec![],
             supported: true,
         };
-        let t = batch("b1".into(), "s1", Some(("r", 5, snap)), Some(h), None);
+        let t = batch("b1".into(), "g1", "s1", Some(("r", 5, snap)), Some(h), None);
         assert_eq!(t.events.len(), MAX_TOPOLOGY_EVENTS);
         let kept_from = 1000 + 10;
         assert_eq!(t.history_from_ms, Some(kept_from));
         assert_eq!(t.gaps.len(), 1);
         assert_eq!((t.gaps[0].from_ms, t.gaps[0].to_ms), (500, kept_from));
         assert!(t.check().is_ok(), "{:?}", t.check());
+    }
+
+    /// A new controller generation reusing the site id starts from nothing: no snapshot base,
+    /// no history cursor, so nothing the old controller said is diffed against or resumed.
+    #[test]
+    fn another_generation_has_no_base_or_cursor() {
+        let mut t = Tracker::default();
+        let p = BTreeMap::from([(
+            "aa:00:00:00:00:01".to_string(),
+            Place {
+                device: false,
+                name: None,
+                network: None,
+                wired: Some(true),
+                uplink: Uplink::default(),
+                ips: vec![],
+            },
+        )]);
+        t.acknowledged("g1", "s1", p.clone());
+        assert_eq!(t.base("g1", "s1"), Some(&p));
+        assert_eq!(t.base("g2", "s1"), None);
+        t.acknowledged("g2", "s2", p.clone());
+        assert_eq!(t.base("g1", "s1"), None, "the old generation's bases go");
+
+        let mut c = None;
+        crate::state::TopologyCursor::advance(&mut c, "g1", "s1", 100);
+        crate::state::TopologyCursor::advance(&mut c, "g1", "s1", 50);
+        assert_eq!(
+            crate::state::TopologyCursor::get(c.as_ref(), "g1", "s1"),
+            Some(100),
+            "never back"
+        );
+        assert_eq!(crate::state::TopologyCursor::get(c.as_ref(), "g2", "s1"), None);
+        crate::state::TopologyCursor::advance(&mut c, "g2", "s1", 10);
+        assert_eq!(
+            crate::state::TopologyCursor::get(c.as_ref(), "g2", "s1"),
+            Some(10)
+        );
+        assert_eq!(crate::state::TopologyCursor::get(c.as_ref(), "g1", "s1"), None);
     }
 }

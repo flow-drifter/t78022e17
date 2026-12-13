@@ -71,15 +71,45 @@ pub struct State {
     /// [`crate::controller`]): found at start, they are reported `interrupted`, never resent.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub unifi_writes_started: Vec<String>,
-    /// Per site, the end of the controller history core acknowledged (Unix ms, #729,
-    /// [`crate::controller::topology`]): the next history read resumes there, overlapping a
-    /// little.
-    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
-    pub unifi_topology_cursor: std::collections::BTreeMap<String, i64>,
+    /// Per site, the end of the controller history core acknowledged, under one controller
+    /// generation (#729, [`crate::controller::topology`]): the next history read resumes there,
+    /// overlapping a little. Another generation starts afresh.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unifi_topology_cursor: Option<TopologyCursor>,
     /// Fields this release doesn't know, kept as they were: an edge rolled back to N−1 and
     /// forward again keeps what N wrote (README §2 Compatibility).
     #[serde(flatten)]
     pub extra: serde_json::Map<String, serde_json::Value>,
+}
+
+/// The ends of the controller history core acknowledged (Unix ms) by site, under the controller
+/// generation they were read under.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TopologyCursor {
+    pub generation: String,
+    pub sites: std::collections::BTreeMap<String, i64>,
+}
+
+impl TopologyCursor {
+    /// `site`'s cursor under `generation`; none under another generation.
+    pub fn get(c: Option<&Self>, generation: &str, site: &str) -> Option<i64> {
+        c.filter(|c| c.generation == generation)
+            .and_then(|c| c.sites.get(site).copied())
+    }
+
+    /// Moves `site`'s cursor under `generation` to `to` (never back); a cursor of another
+    /// generation is dropped first.
+    pub fn advance(c: &mut Option<Self>, generation: &str, site: &str, to: i64) {
+        let cur = match c {
+            Some(c) if c.generation == generation => c,
+            _ => c.insert(Self {
+                generation: generation.to_owned(),
+                sites: std::collections::BTreeMap::new(),
+            }),
+        };
+        let v = cur.sites.entry(site.to_owned()).or_insert(to);
+        *v = (*v).max(to);
+    }
 }
 
 /// How many earlier `install_now` ids `state.json` remembers.

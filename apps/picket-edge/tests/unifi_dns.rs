@@ -137,6 +137,7 @@ fn device(n: u8, adoption: Adoption, profiles: &[&str]) -> DeviceAssignment {
 fn assignment() -> Assignment {
     Assignment {
         site: "s1".into(),
+        generation: "g1".into(),
         adoption_known: true,
         networks: vec![
             net("lan", "192.168.10.1/24", Some("home"), &["adults"]),
@@ -497,6 +498,9 @@ async fn the_assignment_matrix_decides_every_source() {
     );
     assert_eq!(r["network"], "lan");
     assert_eq!(r["assignment"], id.as_str());
+    // The key the edge counts the device by, and no `$ctag` values for an ungrouped client.
+    assert_eq!(r["device_key"], format!("mac:{}", mac_text(50)));
+    assert!(r.get("ctags").is_none(), "{r}");
     // A blocked network refuses.
     assert_eq!(udp("192.168.20.8", IOT, "iot.example").await, Refused);
     let r = env.record("q", "iot.example").await;
@@ -687,8 +691,12 @@ async fn the_assignment_matrix_decides_every_source() {
         "unknown_network"
     );
 
-    // `$ctag` comes from the mapped groups, `$client` from the verified MAC.
+    // `$ctag` comes from the mapped groups, `$client` from the verified MAC; the kept record
+    // carries both as the edge applied them.
     assert_eq!(udp("192.168.10.5", LAN, "tagged.example").await, Blocked);
+    let r = env.record("q", "tagged.example").await;
+    assert_eq!(r["device_key"], format!("mac:{}", mac_text(1)));
+    assert_eq!(r["ctags"], json!(["kid"]));
     assert_eq!(udp("192.168.10.8", LAN, "tagged.example").await, Answered);
     assert_eq!(udp("192.168.10.8", LAN, "client.example").await, Blocked);
     assert_eq!(udp("192.168.10.6", LAN, "client.example").await, Answered);
@@ -713,7 +721,12 @@ async fn the_assignment_matrix_decides_every_source() {
     let t = env.record("transition", "replay.example").await;
     assert_eq!(t["assignment"], id.as_str());
     assert_eq!(t["profile"], "quiet");
-    assert!(t.get("mac").is_none() && t.get("network").is_none(), "{t}");
+    assert!(
+        ["mac", "network", "device_key", "ctags"]
+            .iter()
+            .all(|k| t.get(*k).is_none()),
+        "{t}"
+    );
     assert!(
         env.records("q")
             .iter()
