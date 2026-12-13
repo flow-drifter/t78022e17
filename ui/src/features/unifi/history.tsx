@@ -29,6 +29,7 @@ export function DeviceHistory({ context: c, alert = false }: { context: DeviceCo
   const notes = [...(c.gap ? [c.gap] : []), ...c.flags];
   const text = (value?: string | null) => <SafeText>{value || "Unknown"}</SafeText>;
   const attachment = [c.switch_mac, c.port != null && `Port ${c.port}`, c.port_name].filter(Boolean).join(" · ");
+  const clientKind = c.ap_mac ? "wireless" : "wired";
   return (
     <Panel title={alert ? "Device at the first matching query" : "Device location at query time"}
       description={alert ? "Saved with the alert. Later matches may involve another location." : "Location comes from observations available for this query time."}>
@@ -36,8 +37,8 @@ export function DeviceHistory({ context: c, alert = false }: { context: DeviceCo
         <Facts items={[
           ["Query time", formatTime(c.at)],
           ["Edge and site", <>{text(c.edge)} · {text(c.site)}</>],
-          ["Device", <span className="inline-flex items-center gap-2">
-            {c.icon && <DeviceIcon id={c.icon} kind={c.device ? "infrastructure" : c.ap_mac ? "wireless" : "wired"} />}
+          ["Device", <span key="device" className="inline-flex items-center gap-2">
+            {c.icon && <DeviceIcon id={c.icon} kind={c.device ? "infrastructure" : clientKind} />}
             {text(c.name)}
           </span>],
           ["Source address", text(c.source_addr)],

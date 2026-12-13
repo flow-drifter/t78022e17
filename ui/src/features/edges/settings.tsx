@@ -72,8 +72,8 @@ type EdgeValues = Record<NumberField, string> & {
   overlay_budget_mib: string;
   "firewall.interfaces": { name: string; mode: FwMode }[];
   "unifi.site": string | null;
-  networks?: NonNullable<EdgeDef["unifi"]>["networks"];
-  gateway?: NonNullable<EdgeDef["unifi"]>["gateway"];
+  networks: NonNullable<EdgeDef["unifi"]>["networks"];
+  gateway: NonNullable<EdgeDef["unifi"]>["gateway"];
   redirect: boolean;
   "unifi.redirect.interfaces": string[];
   redirect_ipv6: boolean;
@@ -726,14 +726,14 @@ function EdgeSettingsForm({ edge, view, status, statusLoading, active, guard, on
             <Button type="button" variant="outline" onClick={() => form.set("gateway", undefined)}>Clear gateway settings</Button>
           </div>}
           {edge.unifi?.site && v["unifi.site"] !== edge.unifi.site && (
-            <p role="status" className="text-small text-attention-foreground">
+            <output className="text-small text-attention-foreground">
               {v["unifi.site"] ? "Assignments stay with the original site. Check access on the new site before switching." : "Clearing the site switches this edge to its standalone assignments."}
-            </p>
+            </output>
           )}
           {status?.hello?.platform && status.hello.platform !== v.platform && (
-            <p role="status" className="text-small text-attention-foreground">
+            <output className="text-small text-attention-foreground">
               The edge itself reports the platform <SafeText mono>{status.hello.platform}</SafeText>.
-            </p>
+            </output>
           )}
           <SettingField
             label="Software updates"
@@ -868,9 +868,9 @@ function EdgeSettingsForm({ edge, view, status, statusLoading, active, guard, on
             }
           />
           {over && (
-            <p role="status" className="text-small text-attention-foreground">
+            <output className="text-small text-attention-foreground">
               The lookup providers checked before answering may take {total} MiB, above the {budget} MiB planned here. Raise this, or lower a provider&apos;s cache size.
-            </p>
+            </output>
           )}
         </FormSection>
 

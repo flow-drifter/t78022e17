@@ -19,6 +19,16 @@ import { TrustStorePicker } from "@/features/trust-stores/trust-store-picker";
 import { TimeAgo } from "@/components/patterns/time";
 import { RecentWrites } from "./memberships";
 
+function connectionLabel(configured: boolean, complete?: boolean) {
+  if (!configured) return "Not configured";
+  if (complete === undefined) return "Waiting for the first read";
+  return complete ? "Connected" : "Incomplete read";
+}
+
+function capability(value: boolean) {
+  return value ? "Available" : "Unavailable";
+}
+
 export function ControllerPage() {
   const status = useControllerStatus();
   const controller = status.data?.controller;
@@ -31,12 +41,12 @@ export function ControllerPage() {
       </QueryView>
       <QueryView query={status} what="Controller status">
         {(data) => (
-          <Panel title="Connection" description={!controller ? "Not configured" : data.last_read?.complete ? "Connected" : data.last_read ? "Incomplete read" : "Waiting for the first read"}>
+          <Panel title="Connection" description={connectionLabel(!!controller, data.last_read?.complete)}>
             {data.last_read?.error && <p role="alert"><SafeText>{data.last_read.error.detail ?? data.last_read.error.code}</SafeText></p>}
             {controller && <p className="text-small">Last successful read {data.last_complete_read?.observed_at ? <TimeAgo value={data.last_complete_read.observed_at} /> : "never"}</p>}
             {data.last_read && <ul className="space-y-1">
               {Object.entries(data.last_read.capabilities).map(([key, value]) => (
-                <li key={key}><SafeText>{key.replaceAll("_", " ")}</SafeText> · {typeof value === "boolean" ? value ? "Available" : "Unavailable" : <SafeText>{value}</SafeText>}</li>
+                <li key={key}><SafeText>{key.replaceAll("_", " ")}</SafeText> · {typeof value === "boolean" ? capability(value) : <SafeText>{value}</SafeText>}</li>
               ))}
             </ul>}
             {data.sites.map((site) => <p key={site.id}><SafeText>{site.desc ?? site.name}</SafeText> · <SafeText mono>{site.id}</SafeText></p>)}
@@ -140,7 +150,7 @@ function ControllerForm({ initial }: { initial?: ControllerView | null }) {
           </div>
         </fieldset>
         {(disconnect.error || save.error || edges.error) && <p role="alert">{errorMessage(disconnect.error ?? save.error ?? edges.error)}</p>}
-        {save.isSuccess && <p role="status">Configuration saved. Set the UniFi site ID in each edge’s settings, then check the connection and site list here.</p>}
+        {save.isSuccess && <output>Configuration saved. Set the UniFi site ID in each edge’s settings, then check the connection and site list here.</output>}
       </form>
     </Panel>
   );

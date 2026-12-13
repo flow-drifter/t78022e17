@@ -105,6 +105,11 @@ export function ProfileCell({ p, known }: { p: Protection; known: boolean }) {
   );
 }
 
+function profileCellFor(dev: SeenDevice, unifi: boolean, protection: Protection, known: boolean) {
+  if (unifi) return <Link className="underline" to="/networks" search={{ edge: dev.edge ?? undefined }}>UniFi assignments</Link>;
+  return <ProfileCell p={protection} known={known} />;
+}
+
 function SeenDevices() {
   const devices = useSeenDevices();
   const integrated = useIntegratedEdges();
@@ -114,6 +119,7 @@ function SeenDevices() {
   // Without the client list or the settings the profile column would be a guess: it says so.
   const known = integrated.ready && clients.data !== undefined && settings.data !== undefined;
   const of = (dev: SeenDevice) => protectionFor(dev, clients.data ?? [], profiles.data ?? [], settings.data?.settings.default_profile);
+  const usesUnifi = (dev: SeenDevice) => dev.configured.reason === "unifi_assignment" || integrated.has(dev.edge);
   const columns: Column<SeenDevice>[] = [
     {
       id: "device",
@@ -125,7 +131,7 @@ function SeenDevices() {
           <Link to="/devices/$deviceKey" params={{ deviceKey: dev.key }} className="font-medium hover:underline">
             <SafeText>{deviceLabel(dev)}</SafeText>
           </Link>
-          {known && !integrated.has(dev.edge) && of(dev).entry && (
+          {known && !usesUnifi(dev) && of(dev).entry && (
             <Badge variant="secondary" className="ml-2">
               client
             </Badge>
@@ -133,9 +139,7 @@ function SeenDevices() {
         </>
       ),
     },
-    { id: "profile", header: "Profile, by the current configuration", priority: "status", cell: (dev) => integrated.has(dev.edge)
-      ? <Link className="underline" to="/networks" search={{ edge: dev.edge ?? undefined }}>UniFi assignments</Link>
-      : <ProfileCell p={of(dev)} known={known} /> },
+    { id: "profile", header: "Profile, by the current configuration", priority: "status", cell: (dev) => profileCellFor(dev, usesUnifi(dev), of(dev), known) },
     { id: "last", header: "Last seen", priority: "detail", from: "sm", className: "whitespace-nowrap", sort: (a, b) => Date.parse(a.last_seen ?? "") - Date.parse(b.last_seen ?? ""), cell: (dev) => <TimeAgo value={dev.last_seen} /> },
     { id: "queries", header: "Queries", priority: "detail", from: "md", align: "right", className: "tabular-nums", sort: (a, b) => a.queries - b.queries, cell: (dev) => formatCompact(dev.queries) },
     { id: "macs", header: "MAC addresses", priority: "detail", from: "xl", cell: (dev) => <DeviceMacs device={dev} /> },
@@ -149,7 +153,7 @@ function SeenDevices() {
       className: "max-sm:w-14",
       align: "right",
       cell: (dev) =>
-        known && !integrated.has(dev.edge) && !dev.client && !of(dev).entry ? (
+        known && !usesUnifi(dev) && !dev.client && !of(dev).entry ? (
           <Button asChild size="sm" variant="outline">
             <Link to="/new/client" search={{ device: dev.key }} aria-label={`Add ${deviceLabel(dev)} as a client`}>
               <UserPlusIcon /> <span className="hidden md:inline">Add as client</span>

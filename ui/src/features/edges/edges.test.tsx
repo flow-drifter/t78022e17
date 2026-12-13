@@ -140,6 +140,8 @@ describe("an edge's settings, checked before saving", () => {
       "firewall.interfaces": [],
       "firewall.ack_wait_ms": "20",
       "unifi.site": null,
+      gateway: undefined,
+      networks: undefined,
       redirect: false,
       "unifi.redirect.interfaces": [],
       redirect_ipv6: true,

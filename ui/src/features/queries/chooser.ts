@@ -48,7 +48,8 @@ export function chooseProfile(
   defaultProfile: string | null | undefined,
 ): ProfileChoice {
   const { address } = source;
-  const identity = source.deviceKey ? (source.deviceKey.startsWith("mac:") ? source.deviceKey.slice(4) : null) : source.device;
+  let identity = source.device;
+  if (source.deviceKey) identity = source.deviceKey.startsWith("mac:") ? source.deviceKey.slice(4) : null;
   const loggedMac = identity ? normalizeMac(identity) : null;
   const named = !source.deviceKey && source.device && !loggedMac ? clients.find((c) => c.name === source.device) : undefined;
   // The entry that lists the device's MAC: by the MAC the edge logged, or the entry the edge named

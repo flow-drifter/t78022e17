@@ -159,6 +159,9 @@ describe("the page's own checks keep core's bounds (settings.rs `validate`)", ()
   it("requires a separate port for each active listener and one address per bind", () => {
     expect(problems({ "edge_api.bind": "0.0.0.0" })["edge_api.bind"]).toMatch(/one local IP/);
     expect(problems({ "edge_api.bind": "2001:db8::2" })).toEqual({});
+    for (const address of ["fe80::1", "febf::2", "::ffff:192.0.2.1", "0:0:0:0:0:ffff:c000:201"]) {
+      expect(problems({ "edge_api.bind": address })["edge_api.bind"]).toMatch(/one local IP/);
+    }
     expect(problems({ "web.bind": "192.0.2.1/24" })["web.bind"]).toMatch(/one local IP/);
     expect(problems({ "downloads.bind": "2001:db8::1", "metrics.bind": null })).toEqual({});
     expect(problems({ "downloads.port": 9000, "downloads.http_port": 9000 })["downloads.http_port"]).toMatch(/already used/);

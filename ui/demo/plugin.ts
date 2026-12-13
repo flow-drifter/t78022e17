@@ -32,7 +32,8 @@ function readBody(req: IncomingMessage): Promise<unknown> {
 
 function middleware(state: DemoState) {
   return (req: IncomingMessage, res: ServerResponse, next: () => void) => {
-    const url = new URL(req.url ?? "/", "http://demo.invalid");
+    const protocol = "encrypted" in req.socket && req.socket.encrypted ? "https" : "http";
+    const url = new URL(req.url ?? "/", `${protocol}://${req.headers.host ?? "demo.invalid"}`);
     // The LAN CA root, which core serves outside the UI API.
     const root = rootFile(state, url.pathname);
     if (root) {
@@ -65,7 +66,7 @@ function middleware(state: DemoState) {
         // The demo serves its sample downloads alongside the UI.
         if (url.pathname === PREFIX + "/identity" && a.status === 200) {
           const identity = a.body as { services: { downloads: string } };
-          identity.services.downloads = new URL("/", "http://" + req.headers.host).origin;
+          identity.services.downloads = url.origin;
         }
         res.end(JSON.stringify(a.body));
       })

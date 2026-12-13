@@ -23,7 +23,38 @@ const primary = (row: Row) => row.bindings.find((b) => !b.additional);
 const additional = (row: Row) => row.bindings.filter((b) => b.additional);
 const offered = (row: Row) => row.bindings.find((b) => !b.additional && b.state === "active");
 const keyOf = (row: Row) => inventoryKey(row.edge, row.site, "kind" in row ? row.kind : "network", row.id);
-const kindLabel = (r: Row) => "kind" in r ? r.kind === "device_tag" ? "Device tag" : "Client group" : "Network";
+function kindLabel(r: Row) {
+  if (!("kind" in r)) return "Network";
+  return r.kind === "device_tag" ? "Device tag" : "Client group";
+}
+
+function assignmentColumns(edge: string | undefined, change: ReturnType<typeof useScope>["change"]): Column<Row>[] {
+  return [
+    { id: "name", header: "Name", priority: "primary", sort: (a, b) => a.name.localeCompare(b.name), cell: (row) => (
+      <div>
+        <button type="button" className="font-medium underline underline-offset-2" onClick={() => change(edge, keyOf(row))}><SafeText>{row.name}</SafeText></button>
+        <div className="text-caption"><EdgeName edge={row.edge} /> · <SafeText>{row.site}</SafeText></div>
+        {row.bindings.map((b) => <div key={b.id} className="text-small">
+          {b.state === "controller_changed" && <span>Awaiting confirmation on this controller. </span>}
+          {b.renamed && <>Renamed from <SafeText>{b.name_at_bind}</SafeText>. </>}
+          {b.misleading_name && <span className="text-attention-foreground">Name conflicts with the bound profile.</span>}
+        </div>)}
+      </div>
+    ) },
+    { id: "profile", header: "DNS profile", priority: "status", cell: (r) => <SafeText>{offered(r)?.profile ?? ("kind" in r ? "Unmapped" : "Blocked")}</SafeText> },
+    { id: "type", header: "Scope", priority: "detail", cell: (r) => "kind" in r ? `${kindLabel(r)} · ${r.members.length} members` : <SafeText>{[r.vlan != null && `VLAN ${r.vlan}`, ...(r.subnets ?? []), r.ipv6_pd && "Delegated IPv6"].filter(Boolean).join(" · ")}</SafeText> },
+  ];
+}
+
+function networkColumns(columns: Column<Row>[], policyOf: (row: Row) => import("@/api/schema").PolicyRow | undefined, unavailable: boolean): Column<Row>[] {
+  return [...columns,
+              { id: "policy", header: "Redirection · destinations", priority: "detail", cell: (r) => {
+                const view = policyOf(r);
+                if (!view || unavailable) return "Unknown";
+                return view.suspended ? <span className="text-attention-foreground">Suspended · {policySummary(view.policy)}</span> : policySummary(view.policy);
+              } },
+              { id: "extra", header: "Additional DoH / DoT", priority: "detail", cell: (r) => <SafeText>{additional(r).filter((b) => b.state === "active").map((b) => b.profile).join(", ") || "None"}</SafeText> }];
+}
 
 export function SiteNetworksPage() {
   const { edge, record, change } = useScope();
@@ -50,21 +81,7 @@ export function SiteNetworksPage() {
   const groupRows = byEdge(groups.data ?? []);
   const current = [...networkRows, ...groupRows].find((row) => keyOf(row) === record);
   const policy = current && !("kind" in current) && !policies.isError ? policyOf(current) : undefined;
-  const columns: Column<Row>[] = [
-    { id: "name", header: "Name", priority: "primary", sort: (a, b) => a.name.localeCompare(b.name), cell: (row) => (
-      <div>
-        <button type="button" className="font-medium underline underline-offset-2" onClick={() => change(edge, keyOf(row))}><SafeText>{row.name}</SafeText></button>
-        <div className="text-caption"><EdgeName edge={row.edge} /> · <SafeText>{row.site}</SafeText></div>
-        {row.bindings.map((b) => <div key={b.id} className="text-small">
-          {b.state === "controller_changed" && <span>Awaiting confirmation on this controller. </span>}
-          {b.renamed && <>Renamed from <SafeText>{b.name_at_bind}</SafeText>. </>}
-          {b.misleading_name && <span className="text-attention-foreground">Name conflicts with the bound profile.</span>}
-        </div>)}
-      </div>
-    ) },
-    { id: "profile", header: "DNS profile", priority: "status", cell: (r) => <SafeText>{offered(r)?.profile ?? ("kind" in r ? "Unmapped" : "Blocked")}</SafeText> },
-    { id: "type", header: "Scope", priority: "detail", cell: (r) => "kind" in r ? `${kindLabel(r)} · ${r.members.length} members` : <SafeText>{[r.vlan != null && `VLAN ${r.vlan}`, ...(r.subnets ?? []), r.ipv6_pd && "Delegated IPv6"].filter(Boolean).join(" · ")}</SafeText> },
-  ];
+  const columns = assignmentColumns(edge, change);
   return (
     <div className="space-y-4">
       <InventoryHeader title="Networks" description="Networks start blocked. An explicit group can still grant access. Infrastructure uses device tags." />
@@ -77,16 +94,12 @@ export function SiteNetworksPage() {
             <Cleanup key={rule.marker ?? rule.key} view={p} rule={rule} />)}
         </React.Fragment>
       ))}
+      <QueryView query={status} what="UniFi status">
+        {() => <>
       <Panel title="Network defaults">
         <QueryView query={networks} what="Networks">
           {() => <CollectionTable<Row> label="Network defaults" rows={networkRows} rowKey={keyOf} rowLabel={(r) => r.name}
-            columns={[...columns,
-              { id: "policy", header: "Redirection · destinations", priority: "detail", cell: (r) => {
-                const view = policyOf(r);
-                if (!view || policies.isError) return "Unknown";
-                return view.suspended ? <span className="text-attention-foreground">Suspended · {policySummary(view.policy)}</span> : policySummary(view.policy);
-              } },
-              { id: "extra", header: "Additional DoH / DoT", priority: "detail", cell: (r) => <SafeText>{additional(r).filter((b) => b.state === "active").map((b) => b.profile).join(", ") || "None"}</SafeText> }]}
+            columns={networkColumns(columns, policyOf, policies.isError)}
             empty={<Empty title="No networks reported" />} />}
         </QueryView>
       </Panel>
@@ -96,6 +109,8 @@ export function SiteNetworksPage() {
           {() => <CollectionTable<Row> label="Groups and tags" rows={groupRows} rowKey={keyOf} rowLabel={(r) => r.name} columns={columns} empty={<Empty title="No groups or tags reported" />} />}
         </QueryView>
       </Panel>
+        </>}
+      </QueryView>
       {assignments.error && <p role="alert">{errorMessage(assignments.error)}</p>}
       {!!inactive?.length && <Panel title="Inactive assignments" description="A replacement with the same name does not inherit an assignment.">
         {inactive.map((b) => <div key={b.id} className="space-y-2">
@@ -139,21 +154,23 @@ function BindingEditor({ row, close }: { row: Row; close: () => void }) {
       {profiles.error && <p role="alert">{errorMessage(profiles.error)}</p>}
       {reconfirm && <p role="alert">This assignment came from a different controller connection. Check the site and object ID before confirming access.</p>}
       {(changed || reconfirm) && change && <ChangeBinding key={JSON.stringify(change)} change={change} close={close} />}
-      {kind === "network" && main?.state === "active" && !changed && <>
+      {kind === "network" && (extras.length > 0 || (main?.state === "active" && !changed)) && <>
         <h3 className="font-medium">Additional named DoH / DoT profiles</h3>
         {!!extras.length && <p className="text-small">Remove these before blocking the network.</p>}
         {extras.map((b) => <div key={b.id}>
           <SafeText>{b.profile}</SafeText>
-          {b.state === "controller_changed" && <>
+          {b.state === "controller_changed" && main?.state === "active" && !changed && <>
             <p>This named profile needs confirmation on the replacement controller.</p>
             <ChangeBinding change={{ upsert: { ...base, profile: b.profile, id: b.id, additional: true } }} close={close} />
           </>}
           <ChangeBinding change={{ remove: b.id }} close={close} />
         </div>)}
+        {main?.state === "active" && !changed && <>
         <Field label="Add a named profile">
           {(c) => <IdSelect {...c} nullable value={extra} options={options.filter((p) => p.value !== profile)} onChange={setExtra} />}
         </Field>
         {extra && <ChangeBinding key={extra} change={{ upsert: { ...base, profile: extra, additional: true } }} close={close} />}
+        </>}
       </>}
     </div>
   );

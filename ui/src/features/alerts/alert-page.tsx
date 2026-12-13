@@ -58,6 +58,20 @@ export const HISTORY_KEPT = 1000;
  * core groups it under (ads.tracker.example under example.com): lists are checked by the name
  * asked for, so that is the name shown and checked; the domain is a row of its own when it differs.
  */
+function assignmentFacts(d: ReturnType<typeof detailsOf>) {
+  const items: [React.ReactNode, React.ReactNode][] = [];
+  const assignment = text(d.assignment);
+  const refusal = text(d.refusal);
+  if (assignment) items.push(["Policy revision", <SafeText key="policy-revision" mono>{assignment}</SafeText>]);
+  if (assignment || refusal) {
+    const reason = refusal ?? text(d.selected);
+    if (reason) items.push(["Assignment reason", <SafeText key="assignment-reason">{assignmentReason(reason)}</SafeText>]);
+    if (text(d.network)) items.push(["Network ID", <SafeText key="network-id" mono>{text(d.network)}</SafeText>]);
+    if (text(d.mac)) items.push(["Observed MAC address", <SafeText key="observed-mac-address" mono>{text(d.mac)}</SafeText>]);
+  }
+  return items;
+}
+
 function Request({ alert: a }: { alert: Alert }) {
   const d = detailsOf(a);
   const device = text(d.device) ?? text(d.source_addr);
@@ -70,17 +84,9 @@ function Request({ alert: a }: { alert: Alert }) {
   const scope = requestScope(text(d.edge) ?? a.edge ?? undefined, text(d.answered_at) ?? undefined);
   if (!device && !profile && !name && !record) return null;
   const items: [React.ReactNode, React.ReactNode][] = [];
-  if (scope.edge) items.push(["Edge", <SafeText>{scope.edge}</SafeText>]);
+  if (scope.edge) items.push(["Edge", <SafeText key="edge">{scope.edge}</SafeText>]);
   if (scope.from) items.push(["Query time", formatTime(String(d.answered_at))]);
-  const assignment = text(d.assignment);
-  const refusal = text(d.refusal);
-  if (assignment) items.push(["Policy revision", <SafeText mono>{assignment}</SafeText>]);
-  if (assignment || refusal) {
-    const reason = refusal ?? text(d.selected);
-    if (reason) items.push(["Assignment reason", <SafeText>{assignmentReason(reason)}</SafeText>]);
-    if (text(d.network)) items.push(["Network ID", <SafeText mono>{text(d.network)}</SafeText>]);
-    if (text(d.mac)) items.push(["Observed MAC address", <SafeText mono>{text(d.mac)}</SafeText>]);
-  }
+  items.push(...assignmentFacts(d));
   if (device)
     items.push([
       "Device",

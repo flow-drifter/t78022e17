@@ -200,7 +200,7 @@ function SettingControl({ c, label, control, value, set }: { c: Control; label: 
     case "duration":
       return <DurationInput {...control} value={value as string | null} onChange={set} units={c.units} unitLabel={`${label}, unit`} />;
     case "bind":
-      return <Input {...control} className="max-w-md font-mono" value={(value as string | null) ?? ""} onChange={(e) => set(e.target.value || null)} placeholder="All addresses" spellCheck={false} />;
+      return <Input {...control} className="max-w-md font-mono" value={(value as string | null) ?? ""} onChange={(e) => set(e.target.value.trim() || null)} placeholder="All addresses" spellCheck={false} />;
     case "switch":
       return <Switch {...control} checked={value === true} onCheckedChange={set} />;
     case "names":

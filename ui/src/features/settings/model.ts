@@ -233,7 +233,10 @@ export function valueWords(key: string, value: unknown): string | undefined {
   if (c.kind === "int") return `${Number(value).toLocaleString("en-US")} ${c.unit}`;
   if (c.kind === "port") return typeof value === "number" || typeof value === "string" ? String(value) : "";
   if (c.kind === "optional-port") return value === null ? "no port" : typeof value === "number" || typeof value === "string" ? String(value) : "";
-  if (c.kind === "bind") return value == null ? "all addresses" : typeof value === "string" ? value : "";
+  if (c.kind === "bind") {
+    if (value == null) return "all addresses";
+    return typeof value === "string" ? value : "";
+  }
   if (c.kind === "addresses" || c.kind === "names") return Array.isArray(value) && value.length > 0 ? value.join(", ") : "none";
   if (c.kind === "path") return value === null ? "none" : typeof value === "string" ? value : "";
   if (typeof value === "boolean") return value ? "on" : "off";
@@ -351,6 +354,15 @@ export function settingsRefusal(e: unknown): unknown {
 const isPort = (v: unknown): v is number => typeof v === "number" && Number.isInteger(v) && v >= 1 && v <= 65_535;
 
 /** An IP address written out, not a range (core parses these as `IpAddr`). */
+function isBindAddress(value: string) {
+  const ip = value.trim();
+  if (!isAddress(ip) || !isUnicast(ip)) return false;
+  if (!ip.includes(":")) return true;
+  // URL normalizes expanded and embedded dotted-decimal IPv6 spellings.
+  const host = URL.parse("https://[" + ip + "]/")?.hostname;
+  return !!host && !/^\[(fe[89ab][0-9a-f]:|::ffff:[0-9a-f]+:[0-9a-f]+\])/.test(host);
+}
+
 export const isAddress = (text: string) => !text.includes("/") && isAddressOrRange(text);
 
 /** Whether core takes an address as one this server is reached at: a unicast address (settings.rs `normalize_web_addresses`). */
@@ -388,7 +400,7 @@ export function validate(v: Values): Record<string, string> {
       const secs = parseDuration(x as string);
       if (secs === null || secs < c.minS || (c.maxS !== null && secs > c.maxS)) bad[s.key] = `Enter a time ${c.range}.`;
     }
-    if (c.kind === "bind" && x != null && (typeof x !== "string" || !isAddress(x) || !isUnicast(x))) bad[s.key] = "Enter one local IP address or leave empty for all addresses.";
+    if (c.kind === "bind" && x != null && (typeof x !== "string" || !isBindAddress(x))) bad[s.key] = "Enter one local IP address or leave empty for all addresses.";
     if (c.kind === "addresses" && Array.isArray(x)) {
       const notAddress = x.map(String).filter((r) => !isAddress(r));
       const notUnicast = x.map(String).filter((r) => isAddress(r) && !isUnicast(r));

@@ -418,17 +418,17 @@ export function NetworkCoverage({ kind, details }: { kind: string; details: Reco
     return (
       <Panel title="Unverified DNS interception">
         <Facts items={[
-          ["Address family", <SafeText>{key === "ipv4" ? "IPv4" : key === "ipv6" ? "IPv6" : key}</SafeText>],
-          ["Interfaces", <SafeText mono>{missing.join(", ")}</SafeText>],
+          ["Address family", <SafeText key="address-family">{new Map([["ipv4", "IPv4"], ["ipv6", "IPv6"]]).get(key) ?? key}</SafeText>],
+          ["Interfaces", <SafeText key="interfaces" mono>{missing.join(", ")}</SafeText>],
         ]} />
       </Panel>
     );
   }
   if (kind !== "edge_fw_layout_unknown") return null;
-  const items: [string, React.ReactNode][] = [["Interface", <SafeText mono>{key}</SafeText>]];
+  const items: [string, React.ReactNode][] = [["Interface", <SafeText key="interface" mono>{key}</SafeText>]];
   for (const [family, label] of [["ipv4", "IPv4"], ["ipv6", "IPv6"]] as const) {
     const reason = text(fields[family]);
-    if (reason) items.push([label, <SafeText>{reason}</SafeText>]);
+    if (reason) items.push([label, <SafeText key={label}>{reason}</SafeText>]);
   }
   if (items.length === 1) return null;
   return (

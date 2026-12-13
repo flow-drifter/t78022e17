@@ -46,6 +46,37 @@ def download(name, limit):
         return response.read(limit + 1)
 
 
+def fetch_fingerprints(store):
+    # The request set comes from the public catalogue alone, independent of local inventory.
+    raw = download("devicelist.json", 8 << 20)
+    if len(raw) > 8 << 20:
+        raise ValueError("oversized fingerprint catalogue")
+    ids = json.loads(raw)["dev_ids"]
+    if not isinstance(ids, dict) or len(ids) > 20000:
+        raise ValueError("invalid fingerprint catalogue")
+    skipped = 0
+    for fid in ids:
+        if re.fullmatch("[0-9]{1,10}", fid):
+            try:
+                store("fingerprint/" + fid, download(fid + "_129x129.png", LIMIT))
+            except (ValueError, OSError, Image.DecompressionBombError):
+                skipped += 1
+    print(f"{skipped} public images unavailable or invalid")
+
+
+def import_images(directory, store):
+    for image in sorted(directory.rglob("*")):
+        if image.is_symlink() or not image.is_file():
+            continue
+        key = image.relative_to(directory).as_posix()
+        if re.fullmatch(r"(model/[\w.-]+|fingerprint/[0-9]+)\.(png|jpg|jpeg)", key):
+            key = key.rsplit(".", 1)[0]
+        elif not re.fullmatch(r"custom/[\w.-]+/[\w.-]+/[\w.-]{1,128}", key):
+            continue
+        with image.open("rb") as file:
+            store(key, file.read(LIMIT + 1))
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("directory", type=Path, help="Core's unifi-icons directory")
@@ -67,32 +98,9 @@ def main():
         index[key] = digest
 
     if args.fingerprints:
-        # The request set comes from the public catalogue alone, independent of local inventory.
-        raw = download("devicelist.json", 8 << 20)
-        if len(raw) > 8 << 20:
-            raise ValueError("oversized fingerprint catalogue")
-        ids = json.loads(raw)["dev_ids"]
-        if not isinstance(ids, dict) or len(ids) > 20000:
-            raise ValueError("invalid fingerprint catalogue")
-        skipped = 0
-        for fid in ids:
-            if re.fullmatch("[0-9]{1,10}", fid):
-                try:
-                    store("fingerprint/" + fid, download(fid + "_129x129.png", LIMIT))
-                except (ValueError, OSError, Image.DecompressionBombError):
-                    skipped += 1
-        print(f"{skipped} public images unavailable or invalid")
+        fetch_fingerprints(store)
     if args.import_dir:
-        for image in sorted(args.import_dir.rglob("*")):
-            if image.is_symlink() or not image.is_file():
-                continue
-            key = image.relative_to(args.import_dir).as_posix()
-            if re.fullmatch(r"(model/[\w.-]+|fingerprint/[0-9]+)\.(png|jpg|jpeg)", key):
-                key = key.rsplit(".", 1)[0]
-            elif not re.fullmatch(r"custom/[\w.-]+/[\w.-]+/[\w.-]{1,128}", key):
-                continue
-            with image.open("rb") as file:
-                store(key, file.read(LIMIT + 1))
+        import_images(args.import_dir, store)
     data = json.dumps(index, sort_keys=True).encode()
     if len(data) > 4 << 20:
         raise ValueError("icon index exceeds 4 MiB")

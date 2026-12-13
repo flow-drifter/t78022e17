@@ -19,6 +19,7 @@ import { ApiError, NO_SUCH_ENDPOINT } from "@/api/errors";
 import { client, unwrap } from "@/api/http";
 import type { ProfileDef, SeenDevice } from "@/api/types";
 import { formatNumber, formatRelative, formatSeconds } from "@/lib/format";
+import { assignmentReason } from "../unifi/reasons";
 import { LOOKUP_TIMING, PROFILE_REASON, QUERY_LOG, label } from "@/lib/terms";
 import type { components } from "@/api/schema";
 import { endFollow, followEffects } from "@/features/rollout/follow";
@@ -161,7 +162,7 @@ function Observed({ answer, p }: { answer: ProtectionAnswer; p?: Protection }) {
           const differs = p && (o.profile ?? null) !== p.profileId;
           return (
             <li key={i} className={differs ? "rounded-md border border-attention/50 bg-attention-surface p-2" : undefined}>
-              <SafeText mono>{o.profile ?? "no profile"}</SafeText>: {formatNumber(o.queries)} {o.queries === 1 ? "query" : "queries"}, last {formatRelative(o.last_seen)}, on <SafeText>{o.edge}</SafeText> through <SafeText mono>{o.listener}</SafeText>. How: {label(PROFILE_REASON, way).toLowerCase()}.
+              <SafeText mono>{o.profile ?? "no profile"}</SafeText>: {formatNumber(o.queries)} {o.queries === 1 ? "query" : "queries"}, last {formatRelative(o.last_seen)}, on <SafeText>{o.edge}</SafeText> through <SafeText mono>{o.listener}</SafeText>. How: {(way && assignmentReason(way) !== way ? assignmentReason(way) : label(PROFILE_REASON, way)).toLowerCase()}.
               {differs && (
                 <span className="block text-small">
                   {way === "listener_endpoint"
@@ -295,7 +296,7 @@ export function DevicePage() {
   const settings = useSettings();
   const seen = read.data;
   const integrated = useIntegratedEdges();
-  const edge = seen?.edge && integrated.has(seen.edge) ? seen.edge : undefined;
+  const edge = seen?.edge && (seen.configured.reason === "unifi_assignment" || integrated.has(seen.edge)) ? seen.edge : undefined;
   const prot = useProtection(deviceKey);
   // A device that is not in the retained log is still a subject: its key is all that is known.
   const device: SeenDevice = seen ?? { key: deviceKey, addresses: [], macs: [], queries: 0, blocked: 0, mac: normalizeMac(deviceKey), configured: prot.data?.configured ?? { reason: "none" } };
@@ -304,6 +305,15 @@ export function DevicePage() {
   // `/protection` reads the last day only: the device itself also knows an address from before it.
   const p = ready && !edge && prot.data ? protectionOf((seen ?? prot.data).configured, seen?.client ?? null, clients.data, profiles.data) : null;
   const name = deviceLabel(device);
+  const unifiProtection = edge && (
+          <div className="space-y-3">
+            <p>{integrated.has(edge) ? "UniFi manages this edge." : "This device used UniFi assignments."} Check <Link className="underline" to="/networks" search={{ edge }}>Networks</Link>,{" "}
+              <Link className="underline" to="/client-devices" search={{ edge }}>Client Devices</Link> or{" "}
+              <Link className="underline" to="/unifi-devices" search={{ edge }}>UniFi Devices</Link> for current assignments.</p>
+            {prot.error ? <RefetchError error={prot.error} onRetry={() => void prot.refetch()} /> : prot.data && <Observed answer={prot.data} />}
+          </div>
+  );
+  const standaloneEntry = p?.entry ? <ClientLink name={p.entry.name ?? ""} /> : "None";
   return (
     <div className="space-y-4">
       <PageHeader
@@ -334,14 +344,7 @@ export function DevicePage() {
         />
       )}
       <Panel title="Protection" description="Which profile this device's queries get, and why.">
-        {edge ? (
-          <div className="space-y-3">
-            <p>UniFi manages this edge. Check <Link className="underline" to="/networks" search={{ edge }}>Networks</Link>,{" "}
-              <Link className="underline" to="/client-devices" search={{ edge }}>Client Devices</Link> or{" "}
-              <Link className="underline" to="/unifi-devices" search={{ edge }}>UniFi Devices</Link> for current assignments.</p>
-            {prot.error ? <RefetchError error={prot.error} onRetry={() => void prot.refetch()} /> : prot.data && <Observed answer={prot.data} />}
-          </div>
-        ) : failed ? (
+        {unifiProtection ?? (failed ? (
           <RefetchError error={failed} onRetry={() => void Promise.all([clients.refetch(), profiles.refetch(), settings.refetch(), read.refetch(), prot.refetch(), integrated.refetch()])} />
         ) : !p ? (
           <LoadingState rows={3} />
@@ -358,7 +361,7 @@ export function DevicePage() {
               <ChangeProfile device={device} p={p} profiles={profiles.data ?? []} />
             </div>
           </div>
-        )}
+        ))}
       </Panel>
       {seen && (
         <Panel title="Identity" description="How the edges tell this device from others.">
@@ -366,7 +369,7 @@ export function DevicePage() {
             items={[
               ["MAC addresses", <DeviceMacs device={seen} />],
               ["Source addresses", seen.addresses.length ? <SafeText mono>{seen.addresses.join(", ")}</SafeText> : "—"],
-              ["Client entry", edge ? "Managed in UniFi" : p?.entry ? <ClientLink name={p.entry.name ?? ""} /> : "None"],
+              ["Client entry", edge ? "Managed in UniFi" : standaloneEntry],
               ["Seen by", seen.edge ? <SafeText>{seen.edge}</SafeText> : "—"],
             ]}
           />

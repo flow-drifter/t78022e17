@@ -20,7 +20,7 @@ const modes = { off: "Off", monitor: "Monitor", enforce: "Enforce" };
 const choices = ["off", "monitor", "enforce"] as const;
 
 function Preflight({ report }: { report?: GatewayStatus | null }) {
-  if (!report) return <p role="status">No current gateway preflight. Check the edge connection and helper.</p>;
+  if (!report) return <output>No current gateway preflight. Check the edge connection and helper.</output>;
   const watch = report.watchdog;
   return <div className="space-y-2 text-small">
     <p>Gateway preflight · <SafeText>{report.state?.replaceAll("_", " ") ?? "Unknown"}</SafeText></p>
@@ -30,7 +30,7 @@ function Preflight({ report }: { report?: GatewayStatus | null }) {
       <p>{f.family === "ipv4" ? "IPv4" : "IPv6"} · <SafeText>{f.state?.replaceAll("_", " ")}</SafeText> · {f.misses ?? 0} misses</p>
       <SafeText>{[f.chain, f.block, f.reason].filter(Boolean).join(" · ")}</SafeText>
     </div>)}
-    {report.reasons?.map((r, i) => <p key={i}><SafeText>{r}</SafeText></p>)}
+    {Array.from(new Set(report.reasons)).map((r) => <p key={r}><SafeText>{r}</SafeText></p>)}
     {watch && !!watch.endpoints?.length && <>
       <p>Management checks · <SafeText>{watch.endpoints.join(", ")}</SafeText></p>
       <p>Last success · {formatTime(watch.last_ok_ms)} · Consecutive failures · {watch.failures ?? 0}</p>
@@ -61,9 +61,10 @@ function GatewayEditor({ edge, view, ready }: { edge: string; view: ResolvedView
   const saved = (view.effective as EdgeDef).unifi?.gateway;
   const [mode, setMode] = useState<GatewayMode>(saved?.mode ?? "off");
   const [management, setManagement] = useState(saved?.management?.join("\n") ?? "");
-  const [protect, setProtect] = useState(saved?.protect ?? []);
+  const [rows, setRows] = useState(() => (saved?.protect ?? []).map((value, key) => ({ key, value })));
+  const protect = rows.map((row) => row.value);
   const update = (index: number, patch: Partial<Protected>) =>
-    setProtect(protect.map((p, i) => i === index ? { ...p, ...patch } : p));
+    setRows(rows.map((row) => row.key === index ? { ...row, value: { ...row.value, ...patch } } : row));
   const endpoints = management.split("\n").map((s) => s.trim()).filter(Boolean);
   const changed = mode !== (saved?.mode ?? "off") || !deepEqual(saved?.management ?? [], endpoints) || !deepEqual(saved?.protect ?? [], protect);
   const invalid = protect.some((p) => !p.net?.trim() || (p.port != null && (!Number.isInteger(p.port) || p.port < 1 || p.port > 65535)));
@@ -85,20 +86,20 @@ function GatewayEditor({ edge, view, ready }: { edge: string; view: ResolvedView
       {(c) => <Textarea {...c} value={management} rows={2} onChange={(e) => setManagement(e.target.value)} />}
     </Field>
     <p className="text-small">Protect any additional destinations needed for updates and remote management before switching to Enforce.</p>
-    {protect.map((p, i) => <fieldset key={i} className="space-y-2 rounded-md border p-3">
+    {rows.map(({ value: p, key }, i) => <fieldset key={key} className="space-y-2 rounded-md border p-3">
       <legend>Protected destination {i + 1}</legend>
-      <Field label="IP address or prefix">{(c) => <Input {...c} value={p.net ?? ""} onChange={(e) => update(i, { net: e.target.value.trim() })} />}</Field>
+      <Field label="IP address or prefix">{(c) => <Input {...c} value={p.net ?? ""} onChange={(e) => update(key, { net: e.target.value.trim() })} />}</Field>
       <div className="grid grid-cols-2 gap-2">
         <Field label="Protocol">{(c) => <IdSelect {...c} nullable noneLabel="Any" value={p.proto}
           options={[{ value: "tcp", label: "TCP" }, { value: "udp", label: "UDP" }]}
-          onChange={(v) => update(i, { proto: v ?? undefined })} />}</Field>
+          onChange={(v) => update(key, { proto: v ?? undefined })} />}</Field>
         <Field label="Port">{(c) => <Input {...c} type="number" placeholder="Any" min={1} max={65535} value={p.port ?? ""}
-          onChange={(e) => update(i, { port: e.target.value === "" ? undefined : Number(e.target.value) })} />}</Field>
+          onChange={(e) => update(key, { port: e.target.value === "" ? undefined : Number(e.target.value) })} />}</Field>
       </div>
-      <Field label="Purpose">{(c) => <Input {...c} value={p.why ?? ""} maxLength={64} onChange={(e) => update(i, { why: e.target.value })} />}</Field>
-      <Button variant="outline" onClick={() => setProtect(protect.filter((_, j) => i !== j))}>Remove destination</Button>
+      <Field label="Purpose">{(c) => <Input {...c} value={p.why ?? ""} maxLength={64} onChange={(e) => update(key, { why: e.target.value })} />}</Field>
+      <Button variant="outline" onClick={() => setRows(rows.filter((row) => row.key !== key))}>Remove destination</Button>
     </fieldset>)}
-    <Button variant="outline" disabled={protect.length >= 256} onClick={() => setProtect([...protect, { net: "" }])}>Add protected destination</Button>
+    <Button variant="outline" disabled={protect.length >= 256} onClick={() => setRows([...rows, { key: (rows.at(-1)?.key ?? -1) + 1, value: { net: "" } }])}>Add protected destination</Button>
     {invalid && <p role="alert">Enter an address and use a port from 1 to 65535 or leave the port empty.</p>}
     {changed && <div>{blocked ? <Button disabled>Review gateway changes</Button> : <Confirm
       title="Change gateway destination access?" confirmLabel="Apply gateway changes"

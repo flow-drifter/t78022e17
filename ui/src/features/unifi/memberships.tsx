@@ -32,12 +32,12 @@ function pendingWrite(write: WriteView) {
 
 function WriteStatus({ write }: { write: WriteView }) {
   return (
-    <div role="status">
+    <output>
       {WRITE_STATES[write.state]} <SafeText>{write.error?.detail ?? write.error?.code}</SafeText>
       {write.state === "verified" && write.activation.map((e) => (
-        <div key={e.edge}><SafeText>{e.edge}</SafeText> · {e.active ? "Active on the edge" : "Awaiting edge activation"}</div>
+        <span className="block" key={e.edge}><SafeText>{e.edge}</SafeText> · {e.active ? "Active on the edge" : "Awaiting edge activation"}</span>
       ))}
-    </div>
+    </output>
   );
 }
 
@@ -124,7 +124,7 @@ export function MembershipEditor({ device: d }: { device: (ClientView | DeviceVi
   const [edits, setEdits] = React.useState<Record<string, boolean>>({});
   // Keep write receipts visible across refreshes, but never offer to undo
   // an external rename or membership change using an old draft.
-  const source = JSON.stringify([d.name, [...memberships].sort()]);
+  const source = JSON.stringify([d.name, [...memberships].sort((a, b) => a.localeCompare(b))]);
   const [previous, setPrevious] = React.useState(source);
   if (source !== previous) {
     setPrevious(source);

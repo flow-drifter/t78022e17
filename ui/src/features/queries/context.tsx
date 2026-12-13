@@ -79,16 +79,53 @@ export function WhyProfile({ r }: { r: LogDetail }) {
   return (
     <Panel title="DNS assignment at query time">
       <Facts items={[
-        ["Outcome", <SafeText>{r.refusal ? "Refused" : r.profile ?? "Unknown"}</SafeText>],
-        ["Reason", <SafeText>{reason ? assignmentReason(reason) : "Not recorded"}</SafeText>],
-        ["Policy revision", <SafeText mono>{r.assignment ?? "Unavailable"}</SafeText>],
-        ["Network ID", <SafeText mono>{r.network ?? "Unknown"}</SafeText>],
-        ["Observed MAC address", <SafeText mono>{r.mac ?? "Unknown"}</SafeText>],
-        ["Device key", <SafeText mono>{r.device_key ?? "Not recorded"}</SafeText>],
+        ["Outcome", <SafeText key="outcome">{r.refusal ? "Refused" : r.profile ?? "Unknown"}</SafeText>],
+        ["Reason", <SafeText key="reason">{reason ? assignmentReason(reason) : "Not recorded"}</SafeText>],
+        ["Policy revision", <SafeText key="policy-revision" mono>{r.assignment ?? "Unavailable"}</SafeText>],
+        ["Network ID", <SafeText key="network-id" mono>{r.network ?? "Unknown"}</SafeText>],
+        ["Observed MAC address", <SafeText key="observed-mac-address" mono>{r.mac ?? "Unknown"}</SafeText>],
+        ["Device key", <SafeText key="device-key" mono>{r.device_key ?? "Not recorded"}</SafeText>],
         ["Policy tags ($ctag)", <><SafeText>{r.ctags.join(", ") || (r.ctags_complete ? "None" : "Unknown")}</SafeText>{!r.ctags_complete && " (incomplete)"}</>],
       ]} />
     </Panel>
   );
+}
+
+type CurrentChoice = ReturnType<typeof chooseProfile>;
+
+function defaultReason(now: CurrentChoice) {
+  if (now.defaultPassedOver === "not_admitted") return "The default profile does not admit it.";
+  if (now.defaultPassedOver === "profile_missing") return "The default profile does not exist.";
+  return now.passedOver.length > 0
+    ? "No client entry that names it gives it a profile, and no default profile is set."
+    : "No client entry names it, and no default profile is set.";
+}
+
+function currentChoice(now: CurrentChoice) {
+  if (now.dependsOnMac) return (
+    <span>
+      Depends on the device&apos;s MAC, which the record does not hold. The profile <SafeText mono>{now.dependsOnMac.profile}</SafeText> admits some of the MACs of the client entry{" "}
+      <SafeText mono>{now.dependsOnMac.entry}</SafeText>.
+    </span>
+  );
+  if (!now.profileId) return <span>No profile: the edge refuses queries from this source. {defaultReason(now)}</span>;
+  return <span><SafeText>{now.profileId}</SafeText>{choiceSource(now)}</span>;
+}
+
+function choiceSource({ through, passedOver }: CurrentChoice) {
+  if (through.kind === "mac_entry") return <>, through the client entry <SafeText mono>{through.entry}</SafeText> (it lists the device&apos;s MAC)</>;
+  if (through.kind === "range_entry") return <>, through the client entry <SafeText mono>{through.entry}</SafeText> (its source range <SafeText mono>{through.range}</SafeText> holds the address)</>;
+  return passedOver.length > 0
+    ? ", the default profile: no client entry that names this source gives it a profile"
+    : ", the default profile: no client entry names this source";
+}
+
+function recordedDevice(device: LogDetail["device"], entry: ClientDef | undefined, ready: boolean) {
+  if (!device) return "Not identified: only the source address is known";
+  let note = "";
+  if (entry) note = " (a client entry of that name exists now)";
+  else if (ready) note = " (no client entry has that name now: it is a MAC, or the entry was renamed or removed)";
+  return <span><SafeText>{device}</SafeText>{note}</span>;
 }
 
 function StandaloneProfile({ r }: { r: LogDetail }) {
@@ -115,54 +152,12 @@ function StandaloneProfile({ r }: { r: LogDetail }) {
           ],
           [
             "Device as the edge named it",
-            r.device ? (
-              <span>
-                <SafeText>{r.device}</SafeText>
-                {entryByName ? " (a client entry of that name exists now)" : ready ? " (no client entry has that name now: it is a MAC, or the entry was renamed or removed)" : ""}
-              </span>
-            ) : (
-              "Not identified: only the source address is known"
-            ),
+            recordedDevice(r.device, entryByName, !!ready),
           ],
-          ["Device key", <SafeText mono>{r.device_key ?? "Not recorded"}</SafeText>],
+          ["Device key", <SafeText key="device-key" mono>{r.device_key ?? "Not recorded"}</SafeText>],
           [
             "By the client list now",
-            !ready ? (
-              notReadyText
-            ) : now?.dependsOnMac ? (
-              <span>
-                Depends on the device&apos;s MAC, which the record does not hold: the profile <SafeText mono>{now.dependsOnMac.profile}</SafeText> admits some of the MACs of the client entry{" "}
-                <SafeText mono>{now.dependsOnMac.entry}</SafeText>, not all.
-              </span>
-            ) : now?.profileId ? (
-              <span>
-                <SafeText>{now.profileId}</SafeText>
-                {now.through.kind === "mac_entry" ? (
-                  <>
-                    , through the client entry <SafeText mono>{now.through.entry}</SafeText> (it lists the device&apos;s MAC)
-                  </>
-                ) : now.through.kind === "range_entry" ? (
-                  <>
-                    , through the client entry <SafeText mono>{now.through.entry}</SafeText> (its source range <SafeText mono>{now.through.range}</SafeText> holds the address)
-                  </>
-                ) : now.passedOver.length > 0 ? (
-                  ", the default profile: no client entry that names this source gives it a profile"
-                ) : (
-                  ", the default profile: no client entry names this source"
-                )}
-              </span>
-            ) : (
-              <span>
-                No profile: the edge refuses queries from this source.{" "}
-                {now?.defaultPassedOver === "not_admitted"
-                  ? "The default profile does not admit it."
-                  : now?.defaultPassedOver === "profile_missing"
-                    ? "The default profile does not exist."
-                    : now && now.passedOver.length > 0
-                      ? "No client entry that names it gives it a profile, and no default profile is set."
-                      : "No client entry names it, and no default profile is set."}
-              </span>
-            ),
+            now ? currentChoice(now) : notReadyText,
           ],
         ]}
       />

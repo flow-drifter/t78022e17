@@ -70,6 +70,43 @@ function Connection({ device: d, names }: { device: Device; names: Names }) {
   );
 }
 
+function deviceKind(d: Device) {
+  if ("tags" in d) return d.is_gateway ? "gateway" : "infrastructure";
+  return d.wired ? "wired" : "wireless";
+}
+
+function inventoryColumns(infrastructure: boolean, names: Names, status: ReturnType<typeof useControllerStatus>,
+  edge: string | undefined, change: ReturnType<typeof useScope>["change"]): Column<Device>[] {
+  return [
+    { id: "device", header: "Device", priority: "primary", sort: (a, b) => nameOf(a).localeCompare(nameOf(b)), cell: (d) => {
+      const connected = "tags" in d ? d.connected : d.active;
+      const kind = deviceKind(d);
+      const state = connected ? "Connected" : "Offline";
+      return (
+        <div className="flex items-start gap-2">
+          <DeviceIcon id={d.icon} kind={kind} />
+          <div>
+            <button type="button" className="text-left font-medium underline underline-offset-2" onClick={() => change(edge, keyOf(d))}><SafeText>{nameOf(d)}</SafeText></button>
+            <div className="text-caption"><EdgeName edge={d.edge} /></div>
+            <StatusText tone={connected ? "ok" : "neutral"}>{connected == null ? "Unknown" : state}</StatusText>
+          </div>
+        </div>
+      );
+    } },
+    { id: "access", header: "Offered DNS access", priority: "status", cell: (d) => {
+      const owner = status.data?.edges.find((e) => e.edge === d.edge && e.site === d.site);
+      return <>
+        <DnsAccess policy={d.policy} />
+        {status.isError || owner?.state !== "active" || owner.applied !== d.policy.assignment
+          ? <StatusText tone="attention">{owner?.state === "expired" ? "Expired" : "Activation unconfirmed"}</StatusText>
+          : <StatusText tone="ok">Applied</StatusText>}
+      </>;
+    } },
+    { id: "connection", header: infrastructure ? "Adoption" : "Connection", priority: "detail", cell: (d) => <Connection device={d} names={names} /> },
+    { id: "seen", header: "Last seen", priority: "detail", from: "lg", cell: (d) => lastSeen(d) },
+  ];
+}
+
 function Inventory({ infrastructure }: { infrastructure: boolean }) {
   const { edge, record, q, change } = useScope();
   const [limit, setLimit] = useState(100);
@@ -99,33 +136,7 @@ function Inventory({ infrastructure }: { infrastructure: boolean }) {
     ].some((field) => field?.toLowerCase().includes(query))) ?? [];
   }, [devices.data, q]);
   const current = devices.data?.find((d) => keyOf(d) === record);
-  const columns: Column<Device>[] = [
-    { id: "device", header: "Device", priority: "primary", sort: (a, b) => nameOf(a).localeCompare(nameOf(b)), cell: (d) => {
-      const connected = "tags" in d ? d.connected : d.active;
-      const kind = "tags" in d ? d.is_gateway ? "gateway" : "infrastructure" : d.wired ? "wired" : "wireless";
-      return (
-        <div className="flex items-start gap-2">
-          <DeviceIcon id={d.icon} kind={kind} />
-          <div>
-            <button type="button" className="text-left font-medium underline underline-offset-2" onClick={() => change(edge, keyOf(d))}><SafeText>{nameOf(d)}</SafeText></button>
-            <div className="text-caption"><EdgeName edge={d.edge} /></div>
-            <StatusText tone={connected ? "ok" : "neutral"}>{connected == null ? "Unknown" : connected ? "Connected" : "Offline"}</StatusText>
-          </div>
-        </div>
-      );
-    } },
-    { id: "access", header: "Offered DNS access", priority: "status", cell: (d) => {
-      const owner = status.data?.edges.find((e) => e.edge === d.edge && e.site === d.site);
-      return <>
-        <DnsAccess policy={d.policy} />
-        {status.isError || owner?.state !== "active" || owner.applied !== d.policy.assignment
-          ? <StatusText tone="attention">{owner?.state === "expired" ? "Expired" : "Activation unconfirmed"}</StatusText>
-          : <StatusText tone="ok">Applied</StatusText>}
-      </>;
-    } },
-    { id: "connection", header: infrastructure ? "Adoption" : "Connection", priority: "detail", cell: (d) => <Connection device={d} names={names} /> },
-    { id: "seen", header: "Last seen", priority: "detail", from: "lg", cell: (d) => lastSeen(d) },
-  ];
+  const columns = inventoryColumns(infrastructure, names, status, edge, change);
   return (
     <div className="space-y-4">
       <InventoryHeader title={title} description={infrastructure ? "Gateways, switches and access points require a single mapped tag profile." : "Review client group assignments and the network profile each device can use."} />
@@ -151,16 +162,16 @@ function Inventory({ infrastructure }: { infrastructure: boolean }) {
         {current && (
           <div className="space-y-5">
             <Facts items={[
-              ["Edge", <EdgeName edge={current.edge} />],
-              ["Site", <SafeText>{current.site}</SafeText>],
-              ["Device identity ($client)", <SafeText mono>{current.mac}</SafeText>],
-              ["Reported addresses", <SafeText mono>{current.ips?.join(", ") || "Unknown"}</SafeText>],
-              ["tags" in current ? "Model" : "Hostname", <SafeText>{"tags" in current ? current.model : current.hostname ?? "Unknown"}</SafeText>],
-              ["Connection", <Connection device={current} names={names} />],
+              ["Edge", <EdgeName key="edge" edge={current.edge} />],
+              ["Site", <SafeText key="site">{current.site}</SafeText>],
+              ["Device identity ($client)", <SafeText key="device-identity-client" mono>{current.mac}</SafeText>],
+              ["Reported addresses", <SafeText key="reported-addresses" mono>{current.ips?.join(", ") || "Unknown"}</SafeText>],
+              ["tags" in current ? "Model" : "Hostname", <SafeText key="hostname">{"tags" in current ? current.model : current.hostname ?? "Unknown"}</SafeText>],
+              ["Connection", <Connection key="connection" device={current} names={names} />],
               ["Last seen", lastSeen(current)],
-              ["Offered assignment", <SafeText mono>{current.policy.assignment}</SafeText>],
-              ["Policy tags ($ctag)", <SafeText>{current.policy.ctags.join(", ") || "None"}</SafeText>],
-              ["DNS access", <DnsAccess policy={current.policy} />],
+              ["Offered assignment", <SafeText key="offered-assignment" mono>{current.policy.assignment}</SafeText>],
+              ["Policy tags ($ctag)", <SafeText key="policy-tags-ctag">{current.policy.ctags.join(", ") || "None"}</SafeText>],
+              ["DNS access", <DnsAccess key="dns-access" policy={current.policy} />],
             ]} />
             <MembershipEditor key={JSON.stringify([current.generation, keyOf(current)])} device={current} />
             {"tags" in current && current.is_gateway && current.adoption === "adopted" && <GatewayPolicy edge={current.edge} site={current.site} />}
