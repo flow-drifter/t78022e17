@@ -209,15 +209,7 @@ fn dispatch_with_modules(cli: Cli, modules: crate::modules::Catalogues) -> Resul
         }
         Cmd::Run { dir, any_port } => {
             reexec_with_env(&dir.data_dir)?;
-            let rt = runtime()?;
-            let stopped = rt.block_on(crate::run::run_with_modules(dir.data_dir, any_port, modules))?;
-            // Every task and blocking job of this run ends (or is given up on) before a restart
-            // replaces the process.
-            rt.shutdown_timeout(RUNTIME_SHUTDOWN);
-            match stopped {
-                crate::run::Stopped::Signal => Ok(()),
-                crate::run::Stopped::Restart => Err(crate::run::reexec()),
-            }
+            run_service(crate::run::run_with_modules(dir.data_dir, any_port, modules))
         }
         Cmd::Identity { dir } => {
             let fp =
@@ -325,6 +317,20 @@ fn dispatch_with_modules(cli: Cli, modules: crate::modules::Catalogues) -> Resul
 
 /// How long a stopping run waits for its tasks and blocking jobs.
 const RUNTIME_SHUTDOWN: std::time::Duration = std::time::Duration::from_secs(10);
+
+pub(crate) fn run_service(
+    service: impl Future<Output = Result<crate::run::Stopped, ExitError>>,
+) -> Result<(), ExitError> {
+    let rt = runtime()?;
+    // A failed trial also needs a bounded shutdown so the supervisor can
+    // restart core for rollback, even if a blocking job never returns.
+    let stopped = rt.block_on(service);
+    rt.shutdown_timeout(RUNTIME_SHUTDOWN);
+    match stopped? {
+        crate::run::Stopped::Signal => Ok(()),
+        crate::run::Stopped::Restart => Err(crate::run::reexec()),
+    }
+}
 
 fn runtime() -> Result<tokio::runtime::Runtime, ExitError> {
     tokio::runtime::Builder::new_multi_thread()

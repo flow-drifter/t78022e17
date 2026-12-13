@@ -45,9 +45,11 @@ device. A supported hello resumes normal publication.
    `/healthz` request checks the writer again after confirmation.
 5. On a failed or interrupted trial, let core start once more. It restores the parked
    data before opening a database. An ordinary startup failure returns 1 to trigger that
-   restart. The failed target then exits 78. Stop retrying and deploy the previous binary
-   or a corrected release. A below-floor refusal also exits 78. Inspect the diagnostic
-   to distinguish these cases. The systemd unit stops on 78. The container entry point
+   restart. If the writer probe times out, core cancels background work and gives runtime
+   shutdown up to ten seconds before exiting. The failed target exits 78 after rollback.
+   Stop retrying and deploy the previous binary or a corrected release. A below-floor
+   refusal also exits 78. Inspect the diagnostic to distinguish these cases.
+   The systemd unit stops on 78. The container entry point
    reports the refusal and exits cleanly to stop on-failure restarts.
 6. To retry the same release after fixing a transient problem, such as a busy port,
    stop core and run `picket-core retry-upgrade --data-dir DIR` with the failed release's

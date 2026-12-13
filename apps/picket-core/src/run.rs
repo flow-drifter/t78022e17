@@ -380,7 +380,7 @@ pub async fn start_with(
     let started = start_opened(headless, shutdown, opts)
         .await
         .map_err(|e| crate::recovery::start_failed(data_dir, &state.recovery.at_start, e))?;
-    confirm_install(&state).await?;
+    let state = confirm_install(state).await?;
     tracing::info!(
         version = picket_api::release_version(),
         fingerprint = %started.fingerprint,
@@ -396,18 +396,23 @@ pub async fn start_with(
     Ok((state, started))
 }
 
-async fn confirm_install(state: &AppState) -> Result<(), ExitError> {
+async fn confirm_install(state: SharedState) -> Result<SharedState, ExitError> {
     if state.recovery.confirmed() {
-        return Ok(());
+        return Ok(state);
     }
     // A stalled writer must leave the trial open for rollback, before the
     // release marker advances or the UI and edges can change the instance.
     if !state.db.writer_ready().await {
-        return Err(crate::recovery::start_failed(
+        let error = crate::recovery::start_failed(
             &state.data_dir,
             &state.recovery.at_start,
             failed("the database writer failed its startup health check".into()),
-        ));
+        );
+        state.shutdown.cancel();
+        // The last Db handle joins the writer. Leave that work and the directory
+        // lock on the blocking pool so the CLI can enforce its shutdown deadline.
+        tokio::task::spawn_blocking(move || drop(state));
+        return Err(error);
     }
     let dir = state.data_dir.clone();
     let at = state.recovery.at_start.clone();
@@ -416,7 +421,7 @@ async fn confirm_install(state: &AppState) -> Result<(), ExitError> {
         .map_err(|e| failed(format!("cannot confirm the instance recovery: {e}")))?
         .map_err(|e| failed(format!("cannot confirm the instance recovery: {e:#}")))?;
     state.recovery.set_confirmed();
-    Ok(())
+    Ok(state)
 }
 
 async fn start_opened(
@@ -813,21 +818,31 @@ mod tests {
             serde_json::to_vec(&marker).unwrap(),
         )
         .unwrap();
-        let state = open_headless(dir.path(), CancellationToken::new(), StartOptions::default())
+        let mut child = tokio::process::Command::new(std::env::current_exe().unwrap());
+        child
+            .args([
+                "--exact",
+                "run::tests::stalled_writer_child",
+                "--ignored",
+                "--nocapture",
+            ])
+            .env("PICKET_STALLED_WRITER_DIR", dir.path())
+            .kill_on_drop(true);
+        let out = tokio::time::timeout(Duration::from_secs(30), child.output())
             .await
+            .expect("failed startup must exit even while the database writer is blocked")
             .unwrap();
-        let resume = state.db.pause_writer();
-        tokio::time::pause();
-        let err = confirm_install(&state).await.unwrap_err();
-        tokio::time::resume();
-        drop(resume);
-        assert_eq!(err.code, 1);
-        assert!(err.message.contains("database writer"));
-        assert!(!state.recovery.confirmed());
+        assert_eq!(
+            out.status.code(),
+            Some(1),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
         assert_eq!(instance::require_marker(dir.path()).unwrap(), marker);
         let journal = crate::recovery::read_state(dir.path()).unwrap();
-        assert_eq!(journal.current.unwrap().phase, crate::recovery::Phase::Starting);
-        drop(state);
+        let trial = journal.current.unwrap();
+        assert_eq!(trial.phase, crate::recovery::Phase::Starting);
+        assert!(trial.error.unwrap().contains("database writer"));
 
         let lock = instance::lock_data_dir(dir.path()).unwrap();
         let err = crate::recovery::upgrade::prepare(dir.path()).unwrap_err();
@@ -836,6 +851,38 @@ mod tests {
         assert_eq!(journal.recent[0].phase, crate::recovery::Phase::Failed);
         assert_eq!(instance::require_marker(dir.path()).unwrap(), marker);
         drop(lock);
+    }
+
+    #[test]
+    #[ignore = "run in a subprocess by a_stalled_writer_keeps_the_upgrade_unconfirmed_for_rollback"]
+    fn stalled_writer_child() {
+        let Some(dir) = std::env::var_os("PICKET_STALLED_WRITER_DIR") else {
+            return;
+        };
+        // Keep the writer blocked through runtime shutdown. Only process exit
+        // can release the data directory for the supervisor's next start.
+        let mut resume = None;
+        let shutdown = CancellationToken::new();
+        let err = crate::cli::run_service(async {
+            let headless = open_headless(Path::new(&dir), shutdown.clone(), StartOptions::default()).await?;
+            let state = headless.state().clone();
+            drop(headless);
+            let recovery = state.recovery.clone();
+            resume = Some(state.db.pause_writer());
+            let Err(err) = confirm_install(state).await else {
+                panic!("a blocked writer confirmed the upgrade");
+            };
+            assert!(!recovery.confirmed());
+            Err(err)
+        })
+        .unwrap_err();
+        assert!(resume.is_some());
+        assert!(shutdown.is_cancelled());
+        assert_eq!(
+            instance::lock_data_dir(Path::new(&dir)).unwrap_err().code,
+            crate::error::EXIT_IN_USE
+        );
+        std::process::exit(i32::from(err.code));
     }
 
     /// A start cancelled while the database check runs off the runtime keeps the data
