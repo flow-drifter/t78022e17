@@ -110,3 +110,33 @@ a space and the token. Limit inbound access to the controller. The edge drops
 the payload and schedules an authenticated API read. A 202 response means
 the hint was accepted. A 429 response means the rate limit was reached.
 Neither response changes membership or confirms policy activation.
+
+## Investigating a query or a replayed alert
+
+Start with the alert’s **Device at the first matching query** panel. Use the
+individual query details to investigate a later match. Check the edge, time,
+source, profile and assignment revision before looking up the device in the
+current inventory. The profile and policy tags describe the decision at the
+edge. Membership IDs describe what the controller last reported at or before
+that time. A change between reads can make these differ.
+
+A switch port identifies a place to investigate. Several bridged guests can
+appear there alongside their host. If the host translated the traffic, only
+the visible host can be identified. For a wireless client, distinguish its
+access point from the switch port serving that access point. The panel lists
+up to four reported parents and sixteen other devices sharing the port.
+
+| Evidence | How to interpret it |
+| --- | --- |
+| Observed | The edge saw the device identity, or a controller observation covers the query time. Check identity and location separately. |
+| Inferred | An address binding identified a single device in the historical network. Address reuse can prevent that inference. |
+| Stale | An earlier location exists, but a gap prevents confirming it at the time of the query. |
+| Unknown | There is insufficient evidence. A device’s current location cannot fill this gap. |
+
+Check for clock ambiguity around a move. Core keeps location changes through
+the query retention window and the last observation preceding it. After an
+interruption the edge looks back at most 72 hours. While evidence is missing,
+Core can update the saved alert context from earlier observations arriving
+within six hours of the query. The saved context stays with the alert when
+history expires. Suppressed queries and temporary transition checks do not
+gain an identity from this history.
