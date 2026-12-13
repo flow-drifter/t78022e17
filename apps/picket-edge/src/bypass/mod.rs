@@ -3305,7 +3305,8 @@ fn revoke_each(edge: &Edge, keys: &[(String, FwKey)]) {
 /// keeps listing it (an address that aged out of the neighbour table with no move seen stays
 /// listed, as does one whose records disagree: a dispute is no proof of a move). One another
 /// device holds, in the table or as the owner the firewall last saw for it once it aged out, is
-/// that device's (edge-firewall.md §1).
+/// that device's, unless the table also has it as `m`'s on a link of its own: on overlapping
+/// networks each link's device keeps the address there (#729).
 fn owned_by_or_unknown(edge: &Edge, x: &str, m: &crate::neighbours::Mac) -> bool {
     owned_by_or_unknown_in(edge, &edge.neighbours.snapshot(), x, m)
 }
@@ -3317,10 +3318,13 @@ fn owned_by_or_unknown_in(
     x: &str,
     m: &crate::neighbours::Mac,
 ) -> bool {
-    x.parse::<IpAddr>()
-        .ok()
-        .and_then(|ip| edge.fw.owner_mac_in(map, &ip))
-        .is_none_or(|o| o == *m || crate::firewall::is_disputed(&o))
+    x.parse::<IpAddr>().ok().is_none_or(|ip| {
+        map.links_of(&ip).iter().any(|(_, on)| on == m)
+            || edge
+                .fw
+                .owner_mac_in(map, &ip)
+                .is_none_or(|o| o == *m || crate::firewall::is_disputed(&o))
+    })
 }
 
 /// Takes an address that moved to another device after the ownership filter ran, but before the
@@ -4186,6 +4190,26 @@ pub(crate) mod tests {
         .await
         .unwrap_err();
         assert_eq!((err.code, err.index), ("not_blocked", Some(0)));
+    }
+
+    /// A stored IP allow keeps listing an address its device still holds on a link of its own,
+    /// whichever device the table names for the address last (overlapping networks, #729); one
+    /// the device holds on no link is another device's.
+    #[tokio::test]
+    async fn an_address_the_device_holds_on_its_own_link_stays_listed() {
+        let cfg = test_bypass_cfg(true, false);
+        let (_dir, edge, _bypass, _rt) = build_offline_test_edge(&cfg);
+        let mac1 = crate::neighbours::parse_mac("aa:bb:cc:dd:ee:01").unwrap();
+        let mac2 = crate::neighbours::parse_mac("aa:bb:cc:dd:ee:02").unwrap();
+        let mac3 = crate::neighbours::parse_mac("aa:bb:cc:dd:ee:03").unwrap();
+        let src = "192.168.1.10";
+        let ip: IpAddr = src.parse().unwrap();
+        edge.neighbours.replace_on(&[(ip, mac1, 2), (ip, mac2, 3)]);
+        assert!(owned_by_or_unknown(&edge, src, &mac1));
+        assert!(owned_by_or_unknown(&edge, src, &mac2));
+        assert!(!owned_by_or_unknown(&edge, src, &mac3));
+        edge.neighbours.replace_on(&[(ip, mac2, 3)]);
+        assert!(!owned_by_or_unknown(&edge, src, &mac1));
     }
 
     /// A device known by its address alone (a routed source without a MAC) keeps its allows only

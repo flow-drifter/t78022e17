@@ -949,12 +949,10 @@ async fn only_answers_on_a_path_the_rules_decide_must_be_confirmed() {
     // The same view decides IP allows, except that a local network counts there only while
     // the helper is connected.
     let v = c.view.load();
-    assert_eq!(
-        c.enforced_path(&v, "192.168.1.10".parse().unwrap()),
-        Some(Some(Arc::from("br0")))
-    );
-    assert_eq!(c.enforced_path(&v, "169.254.7.7".parse().unwrap()), Some(None));
-    assert_eq!(c.enforced_path(&v, "192.168.2.10".parse().unwrap()), None);
+    let path = |ip: &str| c.enforced_path(&v, c.scope_of(&v, ip.parse().unwrap(), None, None));
+    assert_eq!(path("192.168.1.10"), Some(IfName::new("br0")));
+    assert_eq!(path("169.254.7.7"), Some(None));
+    assert_eq!(path("192.168.2.10"), None);
     assert!(c.ip_blocked(
         &["192.168.1.10".parse().unwrap()],
         "192.168.50.9".parse().unwrap()
