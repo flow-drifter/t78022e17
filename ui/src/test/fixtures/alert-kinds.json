@@ -1041,6 +1041,31 @@
   "keeps_evidence": false
  },
  {
+  "kind": "edge_unifi_nat",
+  "title": "UniFi DNS redirect needs attention",
+  "description": "The designated edge's port-53 NAT work for a network's DNS redirection didn't reach its goal: an administrator's rule handles the same traffic (Picket writes nothing), a rule Picket owns couldn't be removed yet, a write failed or wasn't confirmed by a read-back, check mode found no redirect, or writes aren't allowed. The key says which; the detail names the intents. A redirect counts as protection only once the network's edge proves it.",
+  "area": "health",
+  "type": "operational",
+  "delay": {
+   "applicable": true,
+   "default_s": 60,
+   "effective_s": 60,
+   "overridden": false,
+   "min_s": 0,
+   "max_s": 604800,
+   "measures": "How long the edge must report the condition, counted from when it began on the edge, before the alert is raised.",
+   "reason": null
+  },
+  "boundary": null,
+  "resolves": {
+   "how": "condition",
+   "condition": "unifi_nat",
+   "when": "Resolved when the edge's hello or heartbeat no longer reports the condition."
+  },
+  "from_query_records": false,
+  "keeps_evidence": false
+ },
+ {
   "kind": "edge_unifi_controller",
   "title": "UniFi controller request failed",
   "description": "The designated edge's request to the UniFi controller failed: unreachable, an untrusted certificate, a key without permission, or an endpoint this release can't read. The detail names the error. The last complete snapshot stays in force until it expires.",
@@ -1759,7 +1784,7 @@
  {
   "kind": "lanca_listener_other_root",
   "title": "Listener certificate not from the current LAN CA root",
-  "description": "An online edge's managed listener serves a certificate from another root, or none, after a rotation: core can't reach it, and devices trusting the current root reject it. Often core's clock isn't synchronised (certificate requests are refused until it is).",
+  "description": "An online edge's managed listener serves a certificate from another root, or none, after a rotation: devices trusting the current root reject it. Often core's clock isn't synchronised (certificate requests are refused until it is).",
   "area": "health",
   "type": "operational",
   "delay": {
@@ -1776,7 +1801,7 @@
   "resolves": {
    "how": "condition",
    "condition": null,
-   "when": "Resolved when no online managed listener of the edge serves a certificate from another root, or the edge goes offline (edge_offline covers that)."
+   "when": "Resolved when no online managed listener of the edge has served a certificate from another root, or none, for the delay, or the edge goes offline (edge_offline covers that)."
   },
   "from_query_records": false,
   "keeps_evidence": false
@@ -1976,7 +2001,7 @@
    "series": "core_disk_free",
    "measures": "free space on the data directory's filesystem",
    "direction": "below",
-   "value": 27055317401.0,
+   "value": 84436257177.0,
    "unit": "bytes",
    "recovers_at": null,
    "source": "disk_size"

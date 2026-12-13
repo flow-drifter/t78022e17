@@ -121,6 +121,9 @@ function ControllerForm({ initial }: { initial?: ControllerView | null }) {
           <Field label="Allow controller writes" help="Requires a writable API key. Changes affect the controller and other applications using those objects.">
             {(c) => <Switch {...c} checked={draft.writes} onCheckedChange={(writes) => update({ writes })} />}
           </Field>
+          {initial?.writes && (!draft.writes || replaces) && (
+            <p className="text-small text-attention-foreground">Check Networks before changing write access. Managed redirects can keep sending DNS to an old listener until UniFi removes them.</p>
+          )}
           {replaces && (
             <label className="flex items-start gap-2 rounded-md border p-3">
               <input type="checkbox" required className="mt-1" />

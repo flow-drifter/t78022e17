@@ -37,6 +37,7 @@ function inventory(writes: boolean, extra: Route[] = []) {
     } },
     { path: "/unifi/clients", body: [client] },
     { path: "/unifi/networks", body: [network] },
+    { path: "/unifi/network-policies", body: [] },
     { path: "/unifi/groups", body: [group, { ...group, id: "unmapped", name: "Other", bindings: [] }] },
   ]);
 }
@@ -205,6 +206,14 @@ describe("UniFi configuration", () => {
     expect(await screen.findByText(/Configuration saved/)).toBeVisible();
   });
 
+  it("warns about remaining managed redirects before turning off writes", async () => {
+    const user = userEvent.setup();
+    inventory(true);
+    renderApp("/networks/controller");
+    await user.click(await screen.findByRole("switch", { name: "Allow controller writes" }, T));
+    expect(screen.getByText(/Managed redirects can keep sending DNS/)).toBeVisible();
+  });
+
   it("warns and requires explicit confirmation before replacing a controller", async () => {
     const user = userEvent.setup();
     const { calls } = inventory(false);
@@ -293,5 +302,131 @@ describe("Site-specific device details", () => {
     expect(await screen.findByText("Controller verified", {}, T)).toBeVisible();
     expect(screen.getByText(/Active on the edge/)).toHaveTextContent("north");
     expect(screen.getByText(/Awaiting edge activation/)).toHaveTextContent("south");
+  });
+});
+
+describe("Network policies", () => {
+  const path = "/unifi/network-policies";
+  const policy = { network: network.id, redirect: "check", ipv6: "redirect", destination: "enforce" };
+  const view = {
+    ...scope, generation: "current", network: network.id, name: network.name, editable: true, off_only: false, can_manage: true, status_at: seen, policy,
+    status: { ...policy, families: [
+      { family: "ipv4", dns: "redirect", destination: "active", target: "192.0.2.1:5340" },
+      { family: "ipv6", dns: "missing", dns_reason: "No IPv6 rule", destination: "unavailable", destination_reason: "Helper failed" },
+    ] },
+    nat: [{ family: "ipv6", state: "accepted", at: 1700000000 }],
+  };
+
+  it("marks the last successful checks as historical when the edge goes offline", async () => {
+    const user = userEvent.setup();
+    inventory(false, [{ path, body: [view] }, { path: "/edges/north/status", body: { online: false } }]);
+    renderApp("/networks?edge=north");
+    await user.click(await screen.findByRole("button", { name: network.name }, T));
+    const sheet = within(await screen.findByRole("dialog"));
+    expect(await sheet.findByText(/Edge offline. These results are historical/)).toBeVisible();
+    expect(sheet.getByText(/Last DNS check · redirect/)).toHaveTextContent("192.0.2.1:5340");
+    expect(sheet.getByText(/Last destination check · active/)).toBeVisible();
+  });
+
+  it("shows incomplete coverage even after controller acceptance and prevents managing rules with read-only keys", async () => {
+    const user = userEvent.setup();
+    const { calls } = inventory(false, [{ path, body: [{ ...view, can_manage: false }] }]);
+    renderApp("/networks?edge=north");
+    await user.click(await screen.findByRole("button", { name: network.name }, T));
+    const sheet = within(await screen.findByRole("dialog"));
+    expect(await sheet.findByText("No IPv6 rule")).toBeVisible();
+    expect(sheet.getByText("Helper failed")).toBeVisible();
+    expect(sheet.getByText(/Controller · accepted/)).toBeVisible();
+    expect(sheet.getByText("192.0.2.1:5340")).toBeVisible();
+    await user.click(sheet.getByRole("combobox", { name: "DNS redirection" }));
+    expect(await screen.findByRole("option", { name: "Manage" })).toHaveAttribute("aria-disabled", "true");
+    expect(calls.find((c) => c.path === path)?.query.get("edge")).toBe("north");
+    expect(calls.every((c) => c.method === "GET")).toBe(true);
+  });
+
+  it("requires review to reconfirm an unchanged policy under a replacement controller", async () => {
+    const user = userEvent.setup();
+    const { calls } = inventory(true, [{ path, body: [{ ...view, suspended: "Confirmed under another controller", status: null }] }, { path, method: "PUT", body: view }]);
+    renderApp("/networks");
+    expect(await screen.findByText("Suspended · Check · Enforce", {}, T)).toBeVisible();
+    await user.click(screen.getByRole("button", { name: network.name }));
+    const sheet = within(await screen.findByRole("dialog"));
+    expect(sheet.getByText("Network policy suspended")).toBeVisible();
+    await user.click(sheet.getByRole("button", { name: "Review network policy" }));
+    const review = within(await screen.findByRole("alertdialog"));
+    expect(review.getByText(/Confirm these settings/)).toHaveTextContent(network.id);
+    expect(calls.every((c) => c.method === "GET")).toBe(true);
+    await user.click(review.getByRole("button", { name: "Apply policy" }));
+    await waitFor(() => expect(calls.find((c) => c.method === "PUT" && c.path === path)?.body).toEqual({ ...scope, generation: "current", policy }));
+  });
+
+  it("confirms both independent choices with the UniFi block warning before switching to monitor", async () => {
+    const user = userEvent.setup();
+    const { calls } = inventory(true, [{ path, body: [view] }, { path, method: "PUT", body: view }]);
+    renderApp("/networks");
+    await user.click(await screen.findByRole("button", { name: network.name }, T));
+    const sheet = within(await screen.findByRole("dialog"));
+    for (const [name, option] of [["DNS redirection", "Manage"], ["IPv6 DNS", "Reject"], ["Destination access", "Monitor"]] as const) {
+      await user.click(await sheet.findByRole("combobox", { name }));
+      await user.click(await screen.findByRole("option", { name: option }));
+    }
+    await user.click(sheet.getByRole("button", { name: "Review network policy" }));
+    const review = within(await screen.findByRole("alertdialog"));
+    expect(review.getByText(/Existing UniFi blocks still apply/)).toBeVisible();
+    expect(review.getByText(/Stopping the edge/)).toBeVisible();
+    expect(calls.some((c) => c.method === "PUT")).toBe(false);
+    await user.click(review.getByRole("button", { name: "Apply policy" }));
+    await waitFor(() => expect(calls.find((c) => c.method === "PUT" && c.path === path)?.body).toEqual({
+      ...scope, generation: "current", policy: { network: network.id, redirect: "manage", ipv6: "reject", destination: "monitor" },
+    }));
+  });
+
+  it("keeps outstanding cleanup visible when the network disappears", async () => {
+    inventory(true, [{ path, body: [{ ...view, status: null, nat: [{ family: "ipv4", state: "cleanup_pending" }] }] },
+      { path: "/unifi/networks", body: [] }]);
+    renderApp("/networks");
+    expect(await screen.findByText(/Redirect cleanup pending/, {}, T)).toHaveTextContent(network.id);
+  });
+
+  it("requires confirmation before clearing a released rule and leaves owned rules for automatic cleanup", async () => {
+    const user = userEvent.setup();
+    const endpoint = path + "/cleanup/released-rule";
+    const nat = [
+      { family: "ipv6", marker: "released-rule", state: "cleanup_pending", error: { code: "released" }, rule_id: "manual" },
+      { family: "ipv4", marker: "owned-rule", state: "cleanup_pending", error: { code: "remove_pending" }, rule_id: "automatic" },
+    ];
+    const { calls } = inventory(true, [{ path, body: [{ ...view, nat }] }, { path: endpoint, method: "DELETE", status: 204 }]);
+    renderApp("/networks");
+    expect(await screen.findByText("manual", {}, T)).toBeVisible();
+    expect(screen.getByText("automatic")).toBeVisible();
+    await user.click(screen.getByRole("button", { name: "Review cleanup" }));
+    const review = within(await screen.findByRole("alertdialog"));
+    expect(review.getByText(/verify the rule in UniFi/)).toBeVisible();
+    expect(calls.every((c) => c.method === "GET")).toBe(true);
+    await user.click(review.getByRole("button", { name: "Dismiss reminder" }));
+    await waitFor(() => expect(calls.filter((c) => c.method === "DELETE").map((c) => c.path)).toEqual([endpoint]));
+  });
+
+  it("offers only removal for a disabled network with a saved policy", async () => {
+    const user = userEvent.setup();
+    inventory(true, [{ path, body: [{ ...view, off_only: true, can_manage: false, reason: "Network disabled" }] }]);
+    renderApp("/networks?edge=north");
+    await user.click(await screen.findByRole("button", { name: network.name }, T));
+    const sheet = within(await screen.findByRole("dialog"));
+    expect(await sheet.findByRole("button", { name: "Turn off policy" })).toBeEnabled();
+    expect(sheet.queryByRole("combobox", { name: "Destination access" })).toBeNull();
+    expect(sheet.queryByRole("combobox", { name: "DNS redirection" })).toBeNull();
+  });
+
+  it("offers only removal for a saved policy missing from the latest read", async () => {
+    const user = userEvent.setup();
+    const missing = { ...view, name: null, can_manage: false, status: null, nat: [] };
+    const off = { network: network.id, redirect: "off", ipv6: "reject", destination: "off" };
+    const { calls } = inventory(true, [{ path, body: [missing] }, { path, method: "PUT", body: { ...missing, policy: off } },
+      { path: "/unifi/networks", body: [] }]);
+    renderApp("/networks");
+    await user.click(await screen.findByRole("button", { name: "Turn off policy" }, T));
+    await user.click(within(await screen.findByRole("alertdialog")).getByRole("button", { name: "Turn off policy" }));
+    await waitFor(() => expect(calls.find((c) => c.method === "PUT")?.body).toEqual({ ...scope, generation: "current", policy: off }));
   });
 });

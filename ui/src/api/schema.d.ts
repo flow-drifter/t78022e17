@@ -450,7 +450,7 @@ export type AlertsSettings = {
      * (`delay.applicable` in GET alert-kinds); a delay for any other kind is refused (422).
      * Kinds not listed use these defaults: `edge_offline` 5 min; `edge_upstream_down`,
      * `edge_redirect_missing`, `edge_fw_layout_unknown` and `edge_fw_catch_all` 2 min;
-     * `edge_helper_unreachable`, `edge_proxy_unreachable` and `edge_unifi_controller` 1 min; `edge_ssd_unavailable`, `edge_diag_off_ssd`,
+     * `edge_helper_unreachable`, `edge_proxy_unreachable`, `edge_unifi_controller` and `edge_unifi_nat` 1 min; `edge_ssd_unavailable`, `edge_diag_off_ssd`,
      * `edge_spool_off_ssd` and `lanca_listener_other_root` 10 min; `edge_cold_unchecked` and `upstream_invalid_spike` 5 min; `feed_down`,
      * `feed_provider_down`, `sqs_queue_down` and `dnssec_unavailable` 60 min;
      * `lookup_provider_down` 15 min; any other kind at once.
@@ -1921,6 +1921,11 @@ export type DeliveryOutcome = 'sent' | 'failed' | 'cancelled' | 'http_handoff';
 export type DeliveryState = 'applied' | 'pending' | 'waiting_for_key' | 'source_unavailable' | 'no_value';
 
 /**
+ * One family of a network's destination access, as the edge's helper found it.
+ */
+export type DestinationState = 'off' | 'active' | 'no_block' | 'partial' | 'unavailable';
+
+/**
  * One device the edges have seen.
  */
 export type Device = {
@@ -2287,6 +2292,12 @@ export type Discoveries = {
      */
     skipped: SkippedCounts;
 };
+
+/**
+ * How one family of a network's DNS is intercepted, as the edge's helper proved it on its last
+ * pass.
+ */
+export type DnsState = 'off' | 'redirect' | 'reject' | 'missing' | 'unavailable';
 
 export type DnssecAudit = {
     enabled?: boolean;
@@ -3557,6 +3568,29 @@ export type ExportSize = {
 export type FailMode = 'open' | 'closed';
 
 /**
+ * An address family.
+ */
+export type Family = 'ipv4' | 'ipv6';
+
+/**
+ * One family of one network on an integrated edge.
+ */
+export type FamilyStatus = {
+    destination?: DestinationState;
+    destination_reason?: string | null;
+    dns?: DnsState;
+    dns_reason?: string | null;
+    family?: Family;
+    /**
+     * The address and port a redirect of this family must reach: the bound `dns` listener at
+     * the network's gateway address (a wildcard listener) or at its own address, once a probe
+     * over UDP and TCP to that address and port was answered. `None` while none is proven
+     * there; core then keeps the target it had.
+     */
+    target?: string | null;
+};
+
+/**
  * A feed definition. Core stores and validates it; checking and ingest are the
  * feeds module's.
  *
@@ -4615,6 +4649,11 @@ export type IpShardView = {
     overlay_entries: number;
     runs: number;
 };
+
+/**
+ * What happens to a network's IPv6 DNS while its IPv4 DNS is redirected.
+ */
+export type Ipv6Dns = 'reject' | 'redirect';
 
 /**
  * One problem found in the configuration.
@@ -6062,6 +6101,50 @@ export type NamedView = {
 };
 
 /**
+ * The designated edge's answer for one intent; core adds one per rule still to clean up.
+ */
+export type NatResult = {
+    /**
+     * Unix seconds of the pass that found this.
+     */
+    at?: number;
+    /**
+     * Administrators' rules on the same traffic, by id.
+     */
+    conflicts?: Array<string>;
+    /**
+     * Picket's own rule was changed or removed outside Picket since the last pass, and was put
+     * back.
+     */
+    drift?: boolean;
+    error?: ControllerError | null;
+    family?: Family;
+    generation?: string;
+    /**
+     * The intent's key and the generation it was answered under.
+     */
+    key?: string;
+    /**
+     * The marker of that rule (in its description): what a cleanup is dismissed by.
+     */
+    marker?: string | null;
+    /**
+     * The rule this result is about when it isn't Picket's own: the matching rule in `check`.
+     */
+    matched?: string | null;
+    /**
+     * The controller id of the rule Picket owns under this key.
+     */
+    rule_id?: string | null;
+    state?: NatState;
+};
+
+/**
+ * How far an intent got on the controller.
+ */
+export type NatState = 'verified' | 'accepted' | 'present' | 'missing' | 'conflict' | 'read_only' | 'writes_disabled' | 'unsupported' | 'no_target' | 'failed' | 'cleanup_pending';
+
+/**
  * A device sharing the port at the time.
  */
 export type Neighbour = {
@@ -6071,6 +6154,66 @@ export type Neighbour = {
     device: boolean;
     mac: string;
     name?: string | null;
+};
+
+/**
+ * One UniFi network's DNS redirection and destination access on an integrated edge.
+ */
+export type NetworkPolicy = {
+    /**
+     * Destination access: whether DNS answers open the network's UniFi block.
+     */
+    destination?: FwMode;
+    ipv6?: Ipv6Dns;
+    /**
+     * The network's controller id (`_id`): a rename keeps the policy.
+     */
+    network?: string;
+    redirect?: RedirectMode;
+};
+
+/**
+ * `PUT unifi/network-policies`: one network's policy on one integrated edge, composed from a
+ * `GET unifi/network-policies` row.
+ */
+export type NetworkPolicyBody = {
+    edge: string;
+    /**
+     * The controller generation, as the row named it.
+     */
+    generation: string;
+    /**
+     * The policy; `network` names the network. Every field off removes it. Any other policy is
+     * confirmed by this request for the site under the generation: only so does it apply
+     * (sending a suspended policy again confirms it again).
+     */
+    policy: NetworkPolicy;
+    /**
+     * The edge's site, as the row named it.
+     */
+    site: string;
+};
+
+/**
+ * One network policy of an integrated edge, as the edge applies it.
+ */
+export type NetworkStatus = {
+    destination?: FwMode;
+    families?: Array<FamilyStatus>;
+    /**
+     * The controller generation of the assignment the edge resolved the network from: core
+     * takes a redirect target only from a report under the generation in force.
+     */
+    generation?: string;
+    ingress_reason?: string | null;
+    /**
+     * The interface carrying the network: the one link holding its gateway address, from a
+     * fresh interface read. `None` with `ingress_reason`.
+     */
+    interface?: string | null;
+    ipv6?: Ipv6Dns;
+    network?: string;
+    redirect?: RedirectMode;
 };
 
 /**
@@ -6582,6 +6725,74 @@ export type PolicyLabel = {
 };
 
 export type PolicyOption = 'drop' | 'keep';
+
+/**
+ * One integrated edge's network, or a network with a rule still to clean up.
+ */
+export type PolicyRow = {
+    /**
+     * Whether `redirect: manage` is possible: writes on, a key that may write and a NAT rule
+     * endpoint the latest read found.
+     */
+    can_manage: boolean;
+    /**
+     * The integrated edge (for a cleanup row, the edge the rule was made for, which may be
+     * gone).
+     */
+    edge: string;
+    /**
+     * Whether `PUT unifi/network-policies` takes a change of it.
+     */
+    editable: boolean;
+    /**
+     * The controller generation in force (a `PUT` must name it); none without a controller.
+     */
+    generation?: string | null;
+    /**
+     * Its name in the site's latest read; none when the read doesn't have it.
+     */
+    name?: string | null;
+    /**
+     * Per family, the designated edge's result for the intent under the generation in force;
+     * and one `cleanup_pending` result per rule Picket created that is still to be removed, or
+     * can't be proven gone (`marker` dismisses it).
+     */
+    nat: Array<NatResult>;
+    /**
+     * The network's controller id.
+     */
+    network: string;
+    /**
+     * The saved policy can only be removed because the network is missing, disabled or routed.
+     */
+    off_only: boolean;
+    /**
+     * The policy set (every field off when none is set).
+     */
+    policy: NetworkPolicy;
+    /**
+     * Why it isn't editable, or what it can't do, when so.
+     */
+    reason?: string | null;
+    site: string;
+    /**
+     * What the edge last reported of it under the controller generation in force, while that
+     * report is of the policy as it applies now (`policy`, or every field off while
+     * suspended); none before then, or when its report is of another generation.
+     */
+    status?: NetworkStatus | null;
+    /**
+     * When that report arrived.
+     */
+    status_at?: string | null;
+    /**
+     * Why the policy doesn't apply now, when it doesn't: it wasn't confirmed through
+     * `PUT unifi/network-policies` as it is, for the edge's site, under the controller
+     * generation in force. The edge applies it off and Picket's rules stay as they are until
+     * a `PUT` of the policy confirms it again.
+     */
+    suspended?: string | null;
+};
 
 /**
  * A lookup module preset's parameters, as its params_schema describes them.
@@ -7731,6 +7942,11 @@ export type Redirect = {
 };
 
 /**
+ * How Picket handles a network's port-53 traffic.
+ */
+export type RedirectMode = 'off' | 'check' | 'manage';
+
+/**
  * The other end of a reference, as `GET references` lists it.
  */
 export type RefItem = {
@@ -8758,7 +8974,7 @@ export type SettingsPatch = {
          * (`delay.applicable` in GET alert-kinds); a delay for any other kind is refused (422).
          * Kinds not listed use these defaults: `edge_offline` 5 min; `edge_upstream_down`,
          * `edge_redirect_missing`, `edge_fw_layout_unknown` and `edge_fw_catch_all` 2 min;
-         * `edge_helper_unreachable`, `edge_proxy_unreachable` and `edge_unifi_controller` 1 min; `edge_ssd_unavailable`, `edge_diag_off_ssd`,
+         * `edge_helper_unreachable`, `edge_proxy_unreachable`, `edge_unifi_controller` and `edge_unifi_nat` 1 min; `edge_ssd_unavailable`, `edge_diag_off_ssd`,
          * `edge_spool_off_ssd` and `lanca_listener_other_root` 10 min; `edge_cold_unchecked` and `upstream_invalid_spike` 5 min; `feed_down`,
          * `feed_provider_down`, `sqs_queue_down` and `dnssec_unavailable` 60 min;
          * `lookup_provider_down` 15 min; any other kind at once.
@@ -9764,6 +9980,15 @@ export type UnifiConfig = {
      * The gateway's own destination access (#729): `off` unless set.
      */
     gateway?: GatewayDestination;
+    /**
+     * An integrated edge's UniFi networks (#729), by controller id: DNS redirection, IPv6
+     * DNS and destination access per network, each off unless set. With `site` set, a
+     * non-empty list replaces `redirect` and `firewall.interfaces` (core refuses both at once).
+     */
+    networks?: Array<NetworkPolicy>;
+    /**
+     * The port-53 redirect check by interface name, for an edge without `networks`.
+     */
     redirect?: Redirect | null;
     /**
      * The UniFi site (`_id`) this edge serves (#729). Set, the edge is integrated: its profile
@@ -10457,7 +10682,7 @@ export type ListAlertsData = {
         /**
          * An alert kind.
          */
-        kind?: 'dnssec_bogus' | 'upstream_disagrees' | 'category_answered' | 'category_blocked' | 'broad_allow' | 'upstream_invalid_spike' | 'edge_key_mismatch' | 'feed_rules_dropped' | 'feed_redirect_added' | 'ui_auth_failures' | 'edge_offline' | 'edge_update_failed' | 'edge_activation_failed' | 'recovery_unavailable' | 'edge_listener_rejected' | 'edge_listener_failed' | 'edge_upstream_down' | 'edge_spool_evicting' | 'edge_memory_low' | 'edge_fw_set_full' | 'edge_fw_repairs' | 'edge_fw_drift' | 'edge_helper_unreachable' | 'edge_ssd_unavailable' | 'edge_diag_off_ssd' | 'edge_spool_off_ssd' | 'edge_cold_unchecked' | 'edge_crash_loop' | 'edge_panic' | 'edge_redirect_missing' | 'edge_unifi_conflict' | 'edge_fw_layout_unknown' | 'edge_fw_catch_all' | 'edge_helper_disabled' | 'edge_page_file_refetched' | 'edge_tls_version_refused' | 'edge_firmware_unsupported' | 'edge_firmware_check_failed' | 'edge_secrets_unavailable' | 'edge_oom_killed' | 'edge_unifi_assignment' | 'edge_unifi_controller' | 'edge_unifi_assignment_conflict' | 'edge_gateway_destination' | 'unifi_read_failed' | 'unifi_snapshot_stale' | 'unifi_snapshot_expired' | 'edge_proxy_unreachable' | 'proxy_unreachable' | 'release_invalid' | 'feed_provider_down' | 'feed_down' | 'feed_stale' | 'feed_added' | 'sqs_queue_down' | 'feed_provider_listing_incomplete' | 'feed_limit_reached' | 'feed_held' | 'feed_rebuilt' | 'bundle_build_failed' | 'bundle_over_budget' | 'bundle_cold_share' | 'broad_block' | 'allow_override' | 'bundle_guardrail' | 'safety_finding' | 'lookup_provider_down' | 'lookup_self_test_failed' | 'dnssec_unavailable' | 'lanca_listener_other_root' | 'trust_store_certificate_expiring' | 'trust_store_certificate_expired' | 'attribution_mismatch' | 'attribution_unavailable' | 'wire_mismatch' | 'transition_false_block' | 'transition_false_allow' | 'core_disk_low' | 'alert_evidence_full';
+        kind?: 'dnssec_bogus' | 'upstream_disagrees' | 'category_answered' | 'category_blocked' | 'broad_allow' | 'upstream_invalid_spike' | 'edge_key_mismatch' | 'feed_rules_dropped' | 'feed_redirect_added' | 'ui_auth_failures' | 'edge_offline' | 'edge_update_failed' | 'edge_activation_failed' | 'recovery_unavailable' | 'edge_listener_rejected' | 'edge_listener_failed' | 'edge_upstream_down' | 'edge_spool_evicting' | 'edge_memory_low' | 'edge_fw_set_full' | 'edge_fw_repairs' | 'edge_fw_drift' | 'edge_helper_unreachable' | 'edge_ssd_unavailable' | 'edge_diag_off_ssd' | 'edge_spool_off_ssd' | 'edge_cold_unchecked' | 'edge_crash_loop' | 'edge_panic' | 'edge_redirect_missing' | 'edge_unifi_conflict' | 'edge_fw_layout_unknown' | 'edge_fw_catch_all' | 'edge_helper_disabled' | 'edge_page_file_refetched' | 'edge_tls_version_refused' | 'edge_firmware_unsupported' | 'edge_firmware_check_failed' | 'edge_secrets_unavailable' | 'edge_oom_killed' | 'edge_unifi_assignment' | 'edge_unifi_nat' | 'edge_unifi_controller' | 'edge_unifi_assignment_conflict' | 'edge_gateway_destination' | 'unifi_read_failed' | 'unifi_snapshot_stale' | 'unifi_snapshot_expired' | 'edge_proxy_unreachable' | 'proxy_unreachable' | 'release_invalid' | 'feed_provider_down' | 'feed_down' | 'feed_stale' | 'feed_added' | 'sqs_queue_down' | 'feed_provider_listing_incomplete' | 'feed_limit_reached' | 'feed_held' | 'feed_rebuilt' | 'bundle_build_failed' | 'bundle_over_budget' | 'bundle_cold_share' | 'broad_block' | 'allow_override' | 'bundle_guardrail' | 'safety_finding' | 'lookup_provider_down' | 'lookup_self_test_failed' | 'dnssec_unavailable' | 'lanca_listener_other_root' | 'trust_store_certificate_expiring' | 'trust_store_certificate_expired' | 'attribution_mismatch' | 'attribution_unavailable' | 'wire_mismatch' | 'transition_false_block' | 'transition_false_allow' | 'core_disk_low' | 'alert_evidence_full';
         /**
          * Items per page (default 100, 1 to 500; else 400).
          */
@@ -18872,6 +19097,139 @@ export type GetUnifiIconResponses = {
 
 export type GetUnifiIconResponse = GetUnifiIconResponses[keyof GetUnifiIconResponses];
 
+export type ListUnifiNetworkPoliciesData = {
+    body?: never;
+    path?: never;
+    query?: {
+        edge?: string;
+    };
+    url: '/api/ui/v1/unifi/network-policies';
+};
+
+export type ListUnifiNetworkPoliciesErrors = {
+    /**
+     * No current session, by `error.code`: `unauthenticated`: the request carried no session cookie. `session_expired`: its cookie names no current session (signed out, idle or lifetime expiry, a password change, a restart). Neither answer sets a cookie: a `session_expired` may answer a request sent before a sign-in or a password change gave the browser a new one, so only signing out (`DELETE session`) clears it. Sign in again (`POST session`).
+     */
+    401: Error;
+    /**
+     * No such edge.
+     */
+    404: Error;
+    /**
+     * Error
+     */
+    default: Error;
+};
+
+export type ListUnifiNetworkPoliciesError = ListUnifiNetworkPoliciesErrors[keyof ListUnifiNetworkPoliciesErrors];
+
+export type ListUnifiNetworkPoliciesResponses = {
+    /**
+     * Success
+     */
+    200: Array<PolicyRow>;
+};
+
+export type ListUnifiNetworkPoliciesResponse = ListUnifiNetworkPoliciesResponses[keyof ListUnifiNetworkPoliciesResponses];
+
+export type PutUnifiNetworkPolicyData = {
+    body: NetworkPolicyBody;
+    headers: {
+        'X-Picket-UI': '1';
+        /**
+         * The dataset the page read (`IdentityInfo.dataset`). When it isn't the one core serves, core refuses the change with 409 (`error.code` `dataset_replaced`) before the handler runs. Left out, no dataset is checked.
+         */
+        'X-Picket-Dataset'?: string;
+    };
+    path?: never;
+    query?: never;
+    url: '/api/ui/v1/unifi/network-policies';
+};
+
+export type PutUnifiNetworkPolicyErrors = {
+    /**
+     * No current session, by `error.code`: `unauthenticated`: the request carried no session cookie. `session_expired`: its cookie names no current session (signed out, idle or lifetime expiry, a password change, a restart). Neither answer sets a cookie: a `session_expired` may answer a request sent before a sign-in or a password change gave the browser a new one, so only signing out (`DELETE session`) clears it. Sign in again (`POST session`).
+     */
+    401: Error;
+    /**
+     * `not_integrated`, `site_changed`, `no_controller`, `controller_changed` (read again), `no_snapshot`, `object_missing` (only off is taken for a network gone from the read), `network_disabled`, `network_routed`, and for manage `writes_disabled`, `read_only` or `unsupported`. Nothing changed. `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again.
+     */
+    409: Error;
+    /**
+     * `invalid`: an unknown edge or a malformed network id; or the edge's config checks (`too_many_redirects`, `networks_replace_interfaces`, …). Nothing changed.
+     */
+    422: Error;
+    /**
+     * `starting`: core is finishing an instance recovery (decision record 0240); nothing changed. Try again in a moment.
+     */
+    503: Error;
+    /**
+     * Error
+     */
+    default: Error;
+};
+
+export type PutUnifiNetworkPolicyError = PutUnifiNetworkPolicyErrors[keyof PutUnifiNetworkPolicyErrors];
+
+export type PutUnifiNetworkPolicyResponses = {
+    /**
+     * Success
+     */
+    200: PolicyRow;
+};
+
+export type PutUnifiNetworkPolicyResponse = PutUnifiNetworkPolicyResponses[keyof PutUnifiNetworkPolicyResponses];
+
+export type DismissUnifiNatCleanupData = {
+    body?: never;
+    headers: {
+        'X-Picket-UI': '1';
+        /**
+         * The dataset the page read (`IdentityInfo.dataset`). When it isn't the one core serves, core refuses the change with 409 (`error.code` `dataset_replaced`) before the handler runs. Left out, no dataset is checked.
+         */
+        'X-Picket-Dataset'?: string;
+    };
+    path: {
+        marker: string;
+    };
+    query?: never;
+    url: '/api/ui/v1/unifi/network-policies/cleanup/{marker}';
+};
+
+export type DismissUnifiNatCleanupErrors = {
+    /**
+     * No current session, by `error.code`: `unauthenticated`: the request carried no session cookie. `session_expired`: its cookie names no current session (signed out, idle or lifetime expiry, a password change, a restart). Neither answer sets a cookie: a `session_expired` may answer a request sent before a sign-in or a password change gave the browser a new one, so only signing out (`DELETE session`) clears it. Sign in again (`POST session`).
+     */
+    401: Error;
+    /**
+     * No such rule to clean up.
+     */
+    404: Error;
+    /**
+     * `still_owned`: Picket proves it its own under the controller in force and removes it itself. `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again.
+     */
+    409: Error;
+    /**
+     * `starting`: core is finishing an instance recovery (decision record 0240); nothing changed. Try again in a moment.
+     */
+    503: Error;
+    /**
+     * Error
+     */
+    default: Error;
+};
+
+export type DismissUnifiNatCleanupError = DismissUnifiNatCleanupErrors[keyof DismissUnifiNatCleanupErrors];
+
+export type DismissUnifiNatCleanupResponses = {
+    /**
+     * Success
+     */
+    204: void;
+};
+
+export type DismissUnifiNatCleanupResponse = DismissUnifiNatCleanupResponses[keyof DismissUnifiNatCleanupResponses];
+
 export type ListUnifiNetworksData = {
     body?: never;
     path?: never;
@@ -19814,6 +20172,7 @@ export interface components {
     Deleted: Deleted;
     DeliveryOutcome: DeliveryOutcome;
     DeliveryState: DeliveryState;
+    DestinationState: DestinationState;
     Device: Device;
     DeviceChange: DeviceChange;
     DeviceContext: DeviceContext;
@@ -19829,6 +20188,7 @@ export interface components {
     DiagSeverity: DiagSeverity;
     DiagSource: DiagSource;
     Discoveries: Discoveries;
+    DnsState: DnsState;
     DnssecAudit: DnssecAudit;
     DnssecEvent: DnssecEvent;
     DnssecQueue: DnssecQueue;
@@ -19885,6 +20245,8 @@ export interface components {
     ExportSettings: ExportSettings;
     ExportSize: ExportSize;
     FailMode: FailMode;
+    Family: Family;
+    FamilyStatus: FamilyStatus;
     FeedDef: FeedDef;
     FeedDefPage: FeedDefPage;
     FeedDraft: FeedDraft;
@@ -19949,6 +20311,7 @@ export interface components {
     InterfacesView: InterfacesView;
     InventoryState: InventoryState;
     IpShardView: IpShardView;
+    Ipv6Dns: Ipv6Dns;
     Issue: Issue;
     IssuePage: IssuePage;
     IssueSeverity: IssueSeverity;
@@ -20027,7 +20390,12 @@ export interface components {
     NamedState: NamedState;
     NamedVersion: NamedVersion;
     NamedView: NamedView;
+    NatResult: NatResult;
+    NatState: NatState;
     Neighbour: Neighbour;
+    NetworkPolicy: NetworkPolicy;
+    NetworkPolicyBody: NetworkPolicyBody;
+    NetworkStatus: NetworkStatus;
     NetworkView: NetworkView;
     Next: Next;
     NotLoadedPart: NotLoadedPart;
@@ -20055,6 +20423,7 @@ export interface components {
     PolicyDropPage: PolicyDropPage;
     PolicyLabel: PolicyLabel;
     PolicyOption: PolicyOption;
+    PolicyRow: PolicyRow;
     PresetParams: PresetParams;
     PresetView: PresetView;
     PresetViewList: PresetViewList;
@@ -20123,6 +20492,7 @@ export interface components {
     Recovers: Recovers;
     RecoveryView: RecoveryView;
     Redirect: Redirect;
+    RedirectMode: RedirectMode;
     RefItem: RefItem;
     ReferenceSafetyFindings: ReferenceSafetyFindings;
     ReferenceSafetyFindingsList: ReferenceSafetyFindingsList;
@@ -20463,6 +20833,9 @@ export interface operations {
   listUnifiDevices: { method: "GET"; data: ListUnifiDevicesData; response: ListUnifiDevicesResponse };
   listUnifiGroups: { method: "GET"; data: ListUnifiGroupsData; response: ListUnifiGroupsResponse };
   getUnifiIcon: { method: "GET"; data: GetUnifiIconData; response: GetUnifiIconResponse };
+  listUnifiNetworkPolicies: { method: "GET"; data: ListUnifiNetworkPoliciesData; response: ListUnifiNetworkPoliciesResponse };
+  putUnifiNetworkPolicy: { method: "PUT"; data: PutUnifiNetworkPolicyData; response: PutUnifiNetworkPolicyResponse };
+  dismissUnifiNatCleanup: { method: "DELETE"; data: DismissUnifiNatCleanupData; response: DismissUnifiNatCleanupResponse };
   listUnifiNetworks: { method: "GET"; data: ListUnifiNetworksData; response: ListUnifiNetworksResponse };
   previewUnifiBindings: { method: "POST"; data: PreviewUnifiBindingsData; response: PreviewUnifiBindingsResponse };
   getUnifiProfileUsage: { method: "GET"; data: GetUnifiProfileUsageData; response: GetUnifiProfileUsageResponse };

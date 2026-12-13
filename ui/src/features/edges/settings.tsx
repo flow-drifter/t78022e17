@@ -72,6 +72,7 @@ type EdgeValues = Record<NumberField, string> & {
   overlay_budget_mib: string;
   "firewall.interfaces": { name: string; mode: FwMode }[];
   "unifi.site": string | null;
+  networks?: NonNullable<EdgeDef["unifi"]>["networks"];
   gateway?: NonNullable<EdgeDef["unifi"]>["gateway"];
   redirect: boolean;
   "unifi.redirect.interfaces": string[];
@@ -171,6 +172,7 @@ function valuesOf(e: EdgeView, overrides: readonly string[] = [], stored?: unkno
     "firewall.interfaces": (e.firewall?.interfaces ?? []).map((i) => ({ name: i.name ?? "", mode: i.mode ?? "monitor" })),
     "firewall.ack_wait_ms": num("firewall.ack_wait_ms", e.firewall?.ack_wait_ms),
     "unifi.site": e.unifi?.site ?? null,
+    networks: e.unifi?.networks,
     gateway: e.unifi?.gateway,
     redirect: !!e.unifi?.redirect,
     "unifi.redirect.interfaces": e.unifi?.redirect?.interfaces ?? [],
@@ -206,6 +208,9 @@ export function validateEdge(v: EdgeValues, edge: string, listeners: ListenerDef
   if (v.overlay_budget_mib.trim() !== "" && wholeNumber(v.overlay_budget_mib, 1, 4096) === null) out.overlay_budget_mib = `${rangeText(1, 4096, "MiB")} Leave it empty for the platform's default.`;
   if (v["logging.ssd_spool_max_mib"].trim() !== "" && wholeNumber(v["logging.ssd_spool_max_mib"], 1, 1_048_576) === null) out["logging.ssd_spool_max_mib"] = `${rangeText(1, 1_048_576, "MiB")} Leave it empty for no limit.`;
   const names = v["firewall.interfaces"].map((i) => i.name);
+  if (v["unifi.site"] && (names.length || (v.platform === "unifi" && v.redirect))) {
+    out["unifi.site"] = "Turn off the standalone redirect check and remove manual firewall interfaces before switching to per-network policies.";
+  }
   const bad = names.filter((n) => !isInterfaceName(n));
   if (names.length > MAX_INTERFACES_PER_SETTING) out["firewall.interfaces"] = TOO_MANY_INTERFACES;
   else if (bad.length > 0) out["firewall.interfaces"] = `Not an interface name: ${bad.join(", ")}. A name has 1 to 15 characters without spaces, / or :.`;
@@ -237,6 +242,7 @@ function bodyOf(v: EdgeValues): EdgeDef {
     // The redirect check exists on UniFi only; on another platform it is not sent.
     unifi: {
       ...(v["unifi.site"] ? { site: v["unifi.site"] } : {}),
+      ...(v.networks?.length ? { networks: v.networks } : {}),
       ...(v.gateway ? { gateway: v.gateway } : {}),
       redirect: v.platform === "unifi" && v.redirect ? { interfaces: v["unifi.redirect.interfaces"], ipv6: v.redirect_ipv6 } : null,
     },
@@ -481,7 +487,15 @@ function DeleteEdgeConfirm({ edge, open, onOpenChange, listeners, assigned, onCo
       open={open}
       onOpenChange={onOpenChange}
       title={`Delete the edge ${edge.name || (edge.id ?? "")}?`}
-      effect="Core forgets its key, so the machine can no longer connect and gets no more changes. The machine itself is not touched: while picket-edge keeps running there it answers from the last configuration it got. The edge is also removed from every listener that runs on it."
+      effect={[
+        "Core forgets its key, so the machine can no longer connect or receive changes. Core removes it from every assigned listener.",
+        edge.unifi?.site
+          ? "The running edge will refuse DNS when its assignment expires. Check Networks for outstanding redirect cleanup before stopping the edge."
+          : "The running edge keeps answering from its last configuration.",
+        edge.unifi?.networks?.some((p) => p.redirect === "manage")
+          ? "Managed redirects can still send DNS to this edge. Turn them off and verify removal in UniFi first."
+          : "",
+      ].filter(Boolean).join(" ")}
       consumers={listeners.data ? { state: "known", items: assigned } : listeners.error ? { state: "unknown", why: "the listeners could not be read" } : { state: "loading" }}
       none="No listener runs on this edge."
       confirmLabel="Delete edge"
@@ -553,7 +567,9 @@ function EdgeSettingsForm({ edge, view, status, statusLoading, active, guard, on
     source: snapshot,
     validate: (v) => {
       const errors = validateEdge(v, id, listeners.data);
-      if (v.gateway && (v.platform !== edge.platform || v["unifi.site"] !== (edge.unifi?.site ?? null))) {
+      if (v.networks?.length && (v.platform !== edge.platform || v["unifi.site"] !== (edge.unifi?.site ?? null))) {
+        errors["unifi.site"] = "Turn off redirection and destination access in Networks before moving these policies to another site or platform.";
+      } else if (v.gateway && (v.platform !== edge.platform || v["unifi.site"] !== (edge.unifi?.site ?? null))) {
         errors["unifi.site"] = "Clear gateway destination settings before switching the site or platform.";
       }
       return errors;
@@ -643,6 +659,7 @@ function EdgeSettingsForm({ edge, view, status, statusLoading, active, guard, on
   const v = form.values;
   const controller = useControllerStatus();
   const unifi = v.platform === "unifi";
+  const integrated = !!v["unifi.site"];
   const fw = v["firewall.interfaces"];
   const firewallNames = fw.map((i) => i.name);
   const { inventory, checkNames } = useSettingsInterfaceCheck(id, v, firewallNames, status, active && !statusLoading);
@@ -738,13 +755,20 @@ function EdgeSettingsForm({ edge, view, status, statusLoading, active, guard, on
           title="Destination firewall"
           description="Enforce opens destinations from eligible DNS answers. Monitor counts misses without opening destinations. Switching to Monitor or Off leaves any UniFi block in place."
         >
-          <Field
+          {integrated && (
+            <p className="text-small">
+              Manage DNS redirection and destination access per network in{" "}
+              <Link to="/networks" search={{ edge: id }} className="underline underline-offset-2">Networks</Link>.
+              Verify removal of managed redirects before switching sites or stopping this edge.
+            </p>
+          )}
+          {(!integrated || fw.length > 0) && <Field
             label={LABELS["firewall.interfaces"]}
             help="The interfaces of those networks on the edge, for example br0. Each has its own mode below."
             {...form.field("firewall.interfaces")}
           >
             {(control) => <InterfacePicker selectionCheck={checkNames(firewallNames)} value={firewallNames} onChange={setFw} sources={source} suggestions={known} control={control} />}
-          </Field>
+          </Field>}
           {fw.length > 0 && (
             <fieldset className="grid gap-1.5">
               <legend className="mb-1.5 text-body font-medium">Mode of each network</legend>
@@ -781,7 +805,7 @@ function EdgeSettingsForm({ edge, view, status, statusLoading, active, guard, on
           />
         </FormSection>
 
-        <When applies={unifi}>
+        <When applies={unifi && (!integrated || v.redirect)}>
           <FormSection title="Port-53 redirect check" description="A UniFi gateway can send every device's plain DNS traffic to this edge, whatever DNS server the device was told to use. Picket does not make that rule; it checks that all TCP and UDP port-53 traffic on the networks it covers (IPv6 only when that is on) is redirected to the DNS listener's port, at the address the listener is bound to or, for a listener bound to all addresses, at one of the gateway's own addresses, and reports when it can't verify that, for example when an earlier NAT rule sends some of it elsewhere.">
             <div className="grid gap-1.5">
               <div className="flex items-start gap-2.5">

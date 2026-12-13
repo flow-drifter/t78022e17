@@ -1,3 +1,4 @@
+import { Cleanup, MissingPolicy, NetworkPolicyEditor, policySummary, useNetworkPolicies } from "./network-policy";
 import { inventoryKey } from "./search";
 import * as React from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
@@ -31,6 +32,8 @@ export function SiteNetworksPage() {
     queryFn: ({ signal }) => unwrap(client.GET("/api/ui/v1/unifi/networks", { signal, params: { query: { edge } } })),
   });
   const groups = useGroups(edge);
+  const policies = useNetworkPolicies(edge);
+  const policyOf = (r: Row) => policies.data?.find((p) => p.generation === r.generation && p.edge === r.edge && p.site === r.site && p.network === r.id);
   const status = useControllerStatus();
   const assignments = useQuery({
     queryKey: ["unifi", "bindings", edge],
@@ -46,6 +49,7 @@ export function SiteNetworksPage() {
   const networkRows = byEdge(networks.data ?? []);
   const groupRows = byEdge(groups.data ?? []);
   const current = [...networkRows, ...groupRows].find((row) => keyOf(row) === record);
+  const policy = current && !("kind" in current) && !policies.isError ? policyOf(current) : undefined;
   const columns: Column<Row>[] = [
     { id: "name", header: "Name", priority: "primary", sort: (a, b) => a.name.localeCompare(b.name), cell: (row) => (
       <div>
@@ -64,10 +68,25 @@ export function SiteNetworksPage() {
   return (
     <div className="space-y-4">
       <InventoryHeader title="Networks" description="Networks start blocked. An explicit group can still grant access. Infrastructure uses device tags." />
+      {policies.error && <p role="alert">Network policies unavailable. {errorMessage(policies.error)}</p>}
+      {!policies.isError && policies.data?.map((p) => (
+        <React.Fragment key={inventoryKey(p.edge, p.site, p.network)}>
+          {!p.name && (p.policy.redirect && p.policy.redirect !== "off" || p.policy.destination && p.policy.destination !== "off") &&
+            <MissingPolicy view={p} />}
+          {p.nat.filter((r) => r.state === "cleanup_pending").map((rule) =>
+            <Cleanup key={rule.marker ?? rule.key} view={p} rule={rule} />)}
+        </React.Fragment>
+      ))}
       <Panel title="Network defaults">
         <QueryView query={networks} what="Networks">
           {() => <CollectionTable<Row> label="Network defaults" rows={networkRows} rowKey={keyOf} rowLabel={(r) => r.name}
-            columns={[...columns, { id: "extra", header: "Additional DoH / DoT", priority: "detail", cell: (r) => <SafeText>{additional(r).filter((b) => b.state === "active").map((b) => b.profile).join(", ") || "None"}</SafeText> }]}
+            columns={[...columns,
+              { id: "policy", header: "Redirection · destinations", priority: "detail", cell: (r) => {
+                const view = policyOf(r);
+                if (!view || policies.isError) return "Unknown";
+                return view.suspended ? <span className="text-attention-foreground">Suspended · {policySummary(view.policy)}</span> : policySummary(view.policy);
+              } },
+              { id: "extra", header: "Additional DoH / DoT", priority: "detail", cell: (r) => <SafeText>{additional(r).filter((b) => b.state === "active").map((b) => b.profile).join(", ") || "None"}</SafeText> }]}
             empty={<Empty title="No networks reported" />} />}
         </QueryView>
       </Panel>
@@ -86,6 +105,7 @@ export function SiteNetworksPage() {
       </Panel>}
       <DetailSheet open={!!current} title={current?.name ?? "Assignment"} onClose={() => change(edge)}>
         {current && <BindingEditor key={JSON.stringify([current.generation, keyOf(current), current.bindings])} row={current} close={() => change(edge)} />}
+        {policy && current && <NetworkPolicyEditor key={JSON.stringify([policy.generation, keyOf(current), policy.policy, policy.suspended])} view={policy} name={current.name} />}
       </DetailSheet>
     </div>
   );

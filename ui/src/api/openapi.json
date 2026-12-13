@@ -873,7 +873,7 @@
               "$ref": "#/components/schemas/Duration"
             },
             "default": {},
-            "description": "Alert kind → how long its condition must hold before it fires, 0 (at once)\nto 7d; 0 never disables an alert. Only kinds that wait on a condition take one\n(`delay.applicable` in GET alert-kinds); a delay for any other kind is refused (422).\nKinds not listed use these defaults: `edge_offline` 5 min; `edge_upstream_down`,\n`edge_redirect_missing`, `edge_fw_layout_unknown` and `edge_fw_catch_all` 2 min;\n`edge_helper_unreachable`, `edge_proxy_unreachable` and `edge_unifi_controller` 1 min; `edge_ssd_unavailable`, `edge_diag_off_ssd`,\n`edge_spool_off_ssd` and `lanca_listener_other_root` 10 min; `edge_cold_unchecked` and `upstream_invalid_spike` 5 min; `feed_down`,\n`feed_provider_down`, `sqs_queue_down` and `dnssec_unavailable` 60 min;\n`lookup_provider_down` 15 min; any other kind at once.",
+            "description": "Alert kind → how long its condition must hold before it fires, 0 (at once)\nto 7d; 0 never disables an alert. Only kinds that wait on a condition take one\n(`delay.applicable` in GET alert-kinds); a delay for any other kind is refused (422).\nKinds not listed use these defaults: `edge_offline` 5 min; `edge_upstream_down`,\n`edge_redirect_missing`, `edge_fw_layout_unknown` and `edge_fw_catch_all` 2 min;\n`edge_helper_unreachable`, `edge_proxy_unreachable`, `edge_unifi_controller` and `edge_unifi_nat` 1 min; `edge_ssd_unavailable`, `edge_diag_off_ssd`,\n`edge_spool_off_ssd` and `lanca_listener_other_root` 10 min; `edge_cold_unchecked` and `upstream_invalid_spike` 5 min; `feed_down`,\n`feed_provider_down`, `sqs_queue_down` and `dnssec_unavailable` 60 min;\n`lookup_provider_down` 15 min; any other kind at once.",
             "type": "object"
           },
           "evidence_per_alert": {
@@ -3827,6 +3827,37 @@
           }
         ]
       },
+      "DestinationState": {
+        "description": "One family of a network's destination access, as the edge's helper found it.",
+        "oneOf": [
+          {
+            "enum": [
+              "off"
+            ],
+            "type": "string"
+          },
+          {
+            "const": "active",
+            "description": "Enforce: Picket's jump sits directly above a verified UniFi block; DNS answers open\ndestinations. Monitor: misses are counted above a verified block, nothing is opened.",
+            "type": "string"
+          },
+          {
+            "const": "no_block",
+            "description": "Nothing refuses the network's traffic: UniFi decides, Picket opens nothing.",
+            "type": "string"
+          },
+          {
+            "const": "partial",
+            "description": "The last policy refuses only some connection states.",
+            "type": "string"
+          },
+          {
+            "const": "unavailable",
+            "description": "No verified place (`reason`): never reported as protection.",
+            "type": "string"
+          }
+        ]
+      },
       "Device": {
         "description": "One device the edges have seen.",
         "properties": {
@@ -4552,6 +4583,36 @@
           "reviewed"
         ],
         "type": "object"
+      },
+      "DnsState": {
+        "description": "How one family of a network's DNS is intercepted, as the edge's helper proved it on its last\npass.",
+        "oneOf": [
+          {
+            "const": "off",
+            "description": "Redirection is off for the network (IPv6 with `reject` reports `reject` instead).",
+            "type": "string"
+          },
+          {
+            "const": "redirect",
+            "description": "Every port-53 query is proven to reach the listener.",
+            "type": "string"
+          },
+          {
+            "const": "reject",
+            "description": "Every IPv6 port-53 query is proven to meet Picket's reject.",
+            "type": "string"
+          },
+          {
+            "const": "missing",
+            "description": "Neither is proven (a missing or wrong rule, or a table or address read that failed:\n`reason`).",
+            "type": "string"
+          },
+          {
+            "const": "unavailable",
+            "description": "Nothing can be checked: no helper, no verified ingress, or no assignment.",
+            "type": "string"
+          }
+        ]
       },
       "DnssecAudit": {
         "properties": {
@@ -7085,6 +7146,51 @@
         ],
         "type": "string"
       },
+      "Family": {
+        "description": "An address family.",
+        "enum": [
+          "ipv4",
+          "ipv6"
+        ],
+        "type": "string"
+      },
+      "FamilyStatus": {
+        "description": "One family of one network on an integrated edge.",
+        "properties": {
+          "destination": {
+            "$ref": "#/components/schemas/DestinationState",
+            "default": "off"
+          },
+          "destination_reason": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "dns": {
+            "$ref": "#/components/schemas/DnsState",
+            "default": "off"
+          },
+          "dns_reason": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "family": {
+            "$ref": "#/components/schemas/Family",
+            "default": "ipv4"
+          },
+          "target": {
+            "description": "The address and port a redirect of this family must reach: the bound `dns` listener at\nthe network's gateway address (a wildcard listener) or at its own address, once a probe\nover UDP and TCP to that address and port was answered. `None` while none is proven\nthere; core then keeps the target it had.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
       "FeedDef": {
         "description": "A feed definition. Core stores and validates it; checking and ingest are the\nfeeds module's.\n\nRead, it is the effective definition. Saved (`POST`, `PUT`), the body is its intent (#70,\n`config::feed_live`): its own fields (`id`, `name`, `category`, `safety_check_against`,\n`enabled`, `format`; `provider` and `file` are read-only) and only the parsing settings and\nupdate gates set on it (`format_options`, `rule_policy`, `modes`, `update_gates`, key by\nkey; each rule type's `modes` entry is replaced whole). What it leaves out inherits the\nrelease's code defaults; what it sends is set here, even when it equals the default. `GET\nfeeds/{id}/resolved` shows what it stores, inherits and runs with.",
         "properties": {
@@ -9087,6 +9193,21 @@
           "mem_bytes"
         ],
         "type": "object"
+      },
+      "Ipv6Dns": {
+        "description": "What happens to a network's IPv6 DNS while its IPv4 DNS is redirected.",
+        "oneOf": [
+          {
+            "const": "reject",
+            "description": "The helper rejects IPv6 port-53 traffic on the network (no IPv6 redirect needed).",
+            "type": "string"
+          },
+          {
+            "const": "redirect",
+            "description": "IPv6 port-53 traffic is redirected too; without an IPv6 gateway address on the network,\ncoverage stays incomplete and is reported so.",
+            "type": "string"
+          }
+        ]
       },
       "Issue": {
         "description": "One problem found in the configuration.",
@@ -13298,6 +13419,137 @@
         ],
         "type": "object"
       },
+      "NatResult": {
+        "description": "The designated edge's answer for one intent; core adds one per rule still to clean up.",
+        "properties": {
+          "at": {
+            "default": 0,
+            "description": "Unix seconds of the pass that found this.",
+            "format": "int64",
+            "type": "integer"
+          },
+          "conflicts": {
+            "description": "Administrators' rules on the same traffic, by id.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "drift": {
+            "description": "Picket's own rule was changed or removed outside Picket since the last pass, and was put\nback.",
+            "type": "boolean"
+          },
+          "error": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ControllerError"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "family": {
+            "$ref": "#/components/schemas/Family",
+            "default": "ipv4"
+          },
+          "generation": {
+            "default": "",
+            "type": "string"
+          },
+          "key": {
+            "default": "",
+            "description": "The intent's key and the generation it was answered under.",
+            "type": "string"
+          },
+          "marker": {
+            "description": "The marker of that rule (in its description): what a cleanup is dismissed by.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "matched": {
+            "description": "The rule this result is about when it isn't Picket's own: the matching rule in `check`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "rule_id": {
+            "description": "The controller id of the rule Picket owns under this key.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "state": {
+            "$ref": "#/components/schemas/NatState",
+            "default": "failed"
+          }
+        },
+        "type": "object"
+      },
+      "NatState": {
+        "description": "How far an intent got on the controller.",
+        "oneOf": [
+          {
+            "const": "verified",
+            "description": "`manage`: Picket's rule is in place and a read-back shows exactly the wanted rule.",
+            "type": "string"
+          },
+          {
+            "const": "accepted",
+            "description": "`manage`: the controller accepted a write; its read-back doesn't show it (yet).",
+            "type": "string"
+          },
+          {
+            "const": "present",
+            "description": "`check`: an enabled rule of the controller redirects the network's port-53 traffic to\nthe target. A rule Picket doesn't own is never adopted.",
+            "type": "string"
+          },
+          {
+            "const": "missing",
+            "description": "No rule redirects the network's port-53 traffic to the target.",
+            "type": "string"
+          },
+          {
+            "const": "conflict",
+            "description": "An administrator's rule also redirects or excludes the network's port-53 traffic\n(`conflicts`): Picket writes nothing, and its own rule, if any, stays.",
+            "type": "string"
+          },
+          {
+            "const": "read_only",
+            "description": "The key's role is read-only: nothing was written.",
+            "type": "string"
+          },
+          {
+            "const": "writes_disabled",
+            "description": "Controller writes are off in Picket: nothing was written.",
+            "type": "string"
+          },
+          {
+            "const": "unsupported",
+            "description": "The controller has no NAT endpoint this release can read.",
+            "type": "string"
+          },
+          {
+            "const": "no_target",
+            "description": "No target yet (no proven listener): nothing created, an owned rule left as it is.",
+            "type": "string"
+          },
+          {
+            "const": "failed",
+            "description": "A step failed (`error`); retried.",
+            "type": "string"
+          },
+          {
+            "const": "cleanup_pending",
+            "description": "A rule Picket created that no intent wants any more is still on the controller, or may\nbe (unproven under this controller, or released to an administrator): `error` says why\nand what to do.",
+            "type": "string"
+          }
+        ]
+      },
       "Neighbour": {
         "description": "A device sharing the port at the time.",
         "properties": {
@@ -13319,6 +13571,106 @@
           "mac",
           "device"
         ],
+        "type": "object"
+      },
+      "NetworkPolicy": {
+        "additionalProperties": false,
+        "description": "One UniFi network's DNS redirection and destination access on an integrated edge.",
+        "properties": {
+          "destination": {
+            "$ref": "#/components/schemas/FwMode",
+            "default": "off",
+            "description": "Destination access: whether DNS answers open the network's UniFi block."
+          },
+          "ipv6": {
+            "$ref": "#/components/schemas/Ipv6Dns",
+            "default": "reject"
+          },
+          "network": {
+            "default": "",
+            "description": "The network's controller id (`_id`): a rename keeps the policy.",
+            "type": "string"
+          },
+          "redirect": {
+            "$ref": "#/components/schemas/RedirectMode",
+            "default": "off"
+          }
+        },
+        "type": "object"
+      },
+      "NetworkPolicyBody": {
+        "additionalProperties": false,
+        "description": "`PUT unifi/network-policies`: one network's policy on one integrated edge, composed from a\n`GET unifi/network-policies` row.",
+        "properties": {
+          "edge": {
+            "type": "string"
+          },
+          "generation": {
+            "description": "The controller generation, as the row named it.",
+            "type": "string"
+          },
+          "policy": {
+            "$ref": "#/components/schemas/NetworkPolicy",
+            "description": "The policy; `network` names the network. Every field off removes it. Any other policy is\nconfirmed by this request for the site under the generation: only so does it apply\n(sending a suspended policy again confirms it again)."
+          },
+          "site": {
+            "description": "The edge's site, as the row named it.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "edge",
+          "site",
+          "generation",
+          "policy"
+        ],
+        "type": "object"
+      },
+      "NetworkStatus": {
+        "description": "One network policy of an integrated edge, as the edge applies it.",
+        "properties": {
+          "destination": {
+            "$ref": "#/components/schemas/FwMode",
+            "default": "monitor"
+          },
+          "families": {
+            "default": [],
+            "items": {
+              "$ref": "#/components/schemas/FamilyStatus"
+            },
+            "type": "array"
+          },
+          "generation": {
+            "default": "",
+            "description": "The controller generation of the assignment the edge resolved the network from: core\ntakes a redirect target only from a report under the generation in force.",
+            "type": "string"
+          },
+          "ingress_reason": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "interface": {
+            "description": "The interface carrying the network: the one link holding its gateway address, from a\nfresh interface read. `None` with `ingress_reason`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "ipv6": {
+            "$ref": "#/components/schemas/Ipv6Dns",
+            "default": "reject"
+          },
+          "network": {
+            "default": "",
+            "type": "string"
+          },
+          "redirect": {
+            "$ref": "#/components/schemas/RedirectMode",
+            "default": "off"
+          }
+        },
         "type": "object"
       },
       "NetworkView": {
@@ -14363,6 +14715,102 @@
           "keep"
         ],
         "type": "string"
+      },
+      "PolicyRow": {
+        "description": "One integrated edge's network, or a network with a rule still to clean up.",
+        "properties": {
+          "can_manage": {
+            "description": "Whether `redirect: manage` is possible: writes on, a key that may write and a NAT rule\nendpoint the latest read found.",
+            "type": "boolean"
+          },
+          "edge": {
+            "description": "The integrated edge (for a cleanup row, the edge the rule was made for, which may be\ngone).",
+            "type": "string"
+          },
+          "editable": {
+            "description": "Whether `PUT unifi/network-policies` takes a change of it.",
+            "type": "boolean"
+          },
+          "generation": {
+            "description": "The controller generation in force (a `PUT` must name it); none without a controller.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "name": {
+            "description": "Its name in the site's latest read; none when the read doesn't have it.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "nat": {
+            "description": "Per family, the designated edge's result for the intent under the generation in force;\nand one `cleanup_pending` result per rule Picket created that is still to be removed, or\ncan't be proven gone (`marker` dismisses it).",
+            "items": {
+              "$ref": "#/components/schemas/NatResult"
+            },
+            "type": "array"
+          },
+          "network": {
+            "description": "The network's controller id.",
+            "type": "string"
+          },
+          "off_only": {
+            "description": "The saved policy can only be removed because the network is missing, disabled or routed.",
+            "type": "boolean"
+          },
+          "policy": {
+            "$ref": "#/components/schemas/NetworkPolicy",
+            "description": "The policy set (every field off when none is set)."
+          },
+          "reason": {
+            "description": "Why it isn't editable, or what it can't do, when so.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "site": {
+            "type": "string"
+          },
+          "status": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/NetworkStatus"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "What the edge last reported of it under the controller generation in force, while that\nreport is of the policy as it applies now (`policy`, or every field off while\nsuspended); none before then, or when its report is of another generation."
+          },
+          "status_at": {
+            "description": "When that report arrived.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "suspended": {
+            "description": "Why the policy doesn't apply now, when it doesn't: it wasn't confirmed through\n`PUT unifi/network-policies` as it is, for the edge's site, under the controller\ngeneration in force. The edge applies it off and Picket's rules stay as they are until\na `PUT` of the policy confirms it again.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "edge",
+          "site",
+          "network",
+          "policy",
+          "nat",
+          "editable",
+          "off_only",
+          "can_manage"
+        ],
+        "type": "object"
       },
       "PresetParams": {
         "description": "A lookup module preset's parameters, as its params_schema describes them.",
@@ -17106,6 +17554,26 @@
         },
         "type": "object"
       },
+      "RedirectMode": {
+        "description": "How Picket handles a network's port-53 traffic.",
+        "oneOf": [
+          {
+            "const": "off",
+            "description": "Not checked, not changed.",
+            "type": "string"
+          },
+          {
+            "const": "check",
+            "description": "Verified, read-only: the edge proves coverage from the gateway's nat table and the\ndesignated edge reports matching or conflicting controller rules. Nothing is written.",
+            "type": "string"
+          },
+          {
+            "const": "manage",
+            "description": "Verified, and Picket keeps its own network-scoped DNAT rule per family in UniFi.",
+            "type": "string"
+          }
+        ]
+      },
       "RefItem": {
         "description": "The other end of a reference, as `GET references` lists it.",
         "properties": {
@@ -19308,14 +19776,14 @@
                       "$ref": "#/components/schemas/Duration"
                     },
                     "default": {},
-                    "description": "Alert kind → how long its condition must hold before it fires, 0 (at once)\nto 7d; 0 never disables an alert. Only kinds that wait on a condition take one\n(`delay.applicable` in GET alert-kinds); a delay for any other kind is refused (422).\nKinds not listed use these defaults: `edge_offline` 5 min; `edge_upstream_down`,\n`edge_redirect_missing`, `edge_fw_layout_unknown` and `edge_fw_catch_all` 2 min;\n`edge_helper_unreachable`, `edge_proxy_unreachable` and `edge_unifi_controller` 1 min; `edge_ssd_unavailable`, `edge_diag_off_ssd`,\n`edge_spool_off_ssd` and `lanca_listener_other_root` 10 min; `edge_cold_unchecked` and `upstream_invalid_spike` 5 min; `feed_down`,\n`feed_provider_down`, `sqs_queue_down` and `dnssec_unavailable` 60 min;\n`lookup_provider_down` 15 min; any other kind at once.",
+                    "description": "Alert kind → how long its condition must hold before it fires, 0 (at once)\nto 7d; 0 never disables an alert. Only kinds that wait on a condition take one\n(`delay.applicable` in GET alert-kinds); a delay for any other kind is refused (422).\nKinds not listed use these defaults: `edge_offline` 5 min; `edge_upstream_down`,\n`edge_redirect_missing`, `edge_fw_layout_unknown` and `edge_fw_catch_all` 2 min;\n`edge_helper_unreachable`, `edge_proxy_unreachable`, `edge_unifi_controller` and `edge_unifi_nat` 1 min; `edge_ssd_unavailable`, `edge_diag_off_ssd`,\n`edge_spool_off_ssd` and `lanca_listener_other_root` 10 min; `edge_cold_unchecked` and `upstream_invalid_spike` 5 min; `feed_down`,\n`feed_provider_down`, `sqs_queue_down` and `dnssec_unavailable` 60 min;\n`lookup_provider_down` 15 min; any other kind at once.",
                     "type": "object"
                   },
                   {
                     "type": "null"
                   }
                 ],
-                "description": "Alert kind → how long its condition must hold before it fires, 0 (at once)\nto 7d; 0 never disables an alert. Only kinds that wait on a condition take one\n(`delay.applicable` in GET alert-kinds); a delay for any other kind is refused (422).\nKinds not listed use these defaults: `edge_offline` 5 min; `edge_upstream_down`,\n`edge_redirect_missing`, `edge_fw_layout_unknown` and `edge_fw_catch_all` 2 min;\n`edge_helper_unreachable`, `edge_proxy_unreachable` and `edge_unifi_controller` 1 min; `edge_ssd_unavailable`, `edge_diag_off_ssd`,\n`edge_spool_off_ssd` and `lanca_listener_other_root` 10 min; `edge_cold_unchecked` and `upstream_invalid_spike` 5 min; `feed_down`,\n`feed_provider_down`, `sqs_queue_down` and `dnssec_unavailable` 60 min;\n`lookup_provider_down` 15 min; any other kind at once."
+                "description": "Alert kind → how long its condition must hold before it fires, 0 (at once)\nto 7d; 0 never disables an alert. Only kinds that wait on a condition take one\n(`delay.applicable` in GET alert-kinds); a delay for any other kind is refused (422).\nKinds not listed use these defaults: `edge_offline` 5 min; `edge_upstream_down`,\n`edge_redirect_missing`, `edge_fw_layout_unknown` and `edge_fw_catch_all` 2 min;\n`edge_helper_unreachable`, `edge_proxy_unreachable`, `edge_unifi_controller` and `edge_unifi_nat` 1 min; `edge_ssd_unavailable`, `edge_diag_off_ssd`,\n`edge_spool_off_ssd` and `lanca_listener_other_root` 10 min; `edge_cold_unchecked` and `upstream_invalid_spike` 5 min; `feed_down`,\n`feed_provider_down`, `sqs_queue_down` and `dnssec_unavailable` 60 min;\n`lookup_provider_down` 15 min; any other kind at once."
               },
               "evidence_per_alert": {
                 "anyOf": [
@@ -21881,6 +22349,13 @@
             "$ref": "#/components/schemas/GatewayDestination",
             "description": "The gateway's own destination access (#729): `off` unless set."
           },
+          "networks": {
+            "description": "An integrated edge's UniFi networks (#729), by controller id: DNS redirection, IPv6\nDNS and destination access per network, each off unless set. With `site` set, a\nnon-empty list replaces `redirect` and `firewall.interfaces` (core refuses both at once).",
+            "items": {
+              "$ref": "#/components/schemas/NetworkPolicy"
+            },
+            "type": "array"
+          },
           "redirect": {
             "anyOf": [
               {
@@ -21890,7 +22365,8 @@
                 "type": "null"
               }
             ],
-            "default": null
+            "default": null,
+            "description": "The port-53 redirect check by interface name, for an edge without `networks`."
           },
           "site": {
             "description": "The UniFi site (`_id`) this edge serves (#729). Set, the edge is integrated: its profile\nchoice follows the site's assignment (networks, client groups, device tags), and the\ndefault profile, client entries and `admitted_sources` don't apply. Unset: standalone.",
@@ -23411,6 +23887,7 @@
                 "edge_secrets_unavailable",
                 "edge_oom_killed",
                 "edge_unifi_assignment",
+                "edge_unifi_nat",
                 "edge_unifi_controller",
                 "edge_unifi_assignment_conflict",
                 "edge_gateway_destination",
@@ -36801,6 +37278,222 @@
           }
         },
         "summary": "A cached UniFi device thumbnail",
+        "tags": [
+          "unifi"
+        ]
+      }
+    },
+    "/api/ui/v1/unifi/network-policies": {
+      "get": {
+        "operationId": "listUnifiNetworkPolicies",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "edge",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/PolicyRow"
+                  },
+                  "type": "array"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "No such edge."
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "summary": "Every integrated edge's networks (one edge's with edge) with their DNS redirection and destination access policy, what the edge last proved of them, the designated edge's NAT results and the NAT rules still to clean up; and a row for each network whose rules are left over from an edge, site or network gone",
+        "tags": [
+          "unifi"
+        ]
+      },
+      "put": {
+        "operationId": "putUnifiNetworkPolicy",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/UiMutationHeader"
+          },
+          {
+            "$ref": "#/components/parameters/DatasetHeader"
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/NetworkPolicyBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PolicyRow"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "`not_integrated`, `site_changed`, `no_controller`, `controller_changed` (read again), `no_snapshot`, `object_missing` (only off is taken for a network gone from the read), `network_disabled`, `network_routed`, and for manage `writes_disabled`, `read_only` or `unsupported`. Nothing changed. `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "`invalid`: an unknown edge or a malformed network id; or the edge's config checks (`too_many_redirects`, `networks_replace_interfaces`, …). Nothing changed."
+          },
+          "503": {
+            "$ref": "#/components/responses/Starting"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "security": [
+          {
+            "session": [],
+            "ui": []
+          },
+          {
+            "sessionPlain": [],
+            "ui": []
+          }
+        ],
+        "summary": "Change one network's policy on one integrated edge, as read from GET unifi/network-policies (its site and controller generation): checked against the site's latest read and the controller, then saved as an edge change with the usual config checks. Every field off removes the policy. Any other policy is confirmed by this request for the site under the generation: a policy applies only as confirmed here, so one saved any other way, or left from another controller generation or site, stays suspended (the row's suspended says why) until it is sent here again",
+        "tags": [
+          "unifi"
+        ]
+      }
+    },
+    "/api/ui/v1/unifi/network-policies/cleanup/{marker}": {
+      "delete": {
+        "operationId": "dismissUnifiNatCleanup",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "marker",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "$ref": "#/components/parameters/UiMutationHeader"
+          },
+          {
+            "$ref": "#/components/parameters/DatasetHeader"
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Success"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "No such rule to clean up."
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "`still_owned`: Picket proves it its own under the controller in force and removes it itself. `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again."
+          },
+          "503": {
+            "$ref": "#/components/responses/Starting"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "security": [
+          {
+            "session": [],
+            "ui": []
+          },
+          {
+            "sessionPlain": [],
+            "ui": []
+          }
+        ],
+        "summary": "Forget a NAT rule Picket created that it can't prove gone (unproven under this controller, released by an administrator, or of another controller generation), once it was removed in UniFi by hand",
         "tags": [
           "unifi"
         ]
