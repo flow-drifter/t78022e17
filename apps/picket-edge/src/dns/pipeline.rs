@@ -2182,27 +2182,7 @@ pub async fn self_test(edge: &Edge) -> bool {
         tracing::debug!("watchdog test: listener {id}'s loop has stopped");
         return false;
     }
-    let name = edge
-        .active()
-        .dns
-        .as_ref()
-        .and_then(|rt| rt.managed.first().map(|m| m.name.clone()))
-        .or_else(|| WireName::from_text("picket-watchdog.home.arpa").ok());
-    let Some(name) = name else { return false };
-    let id = picket_wire::upstream::random_query_id();
-    let mut buf = [0u8; 512];
-    let Ok(n) = picket_wire::upstream::write_query(
-        &mut buf,
-        name.as_name(),
-        rtype::A,
-        class::IN,
-        &picket_wire::upstream::QueryParams {
-            id,
-            cd: false,
-            do_bit: false,
-            pad: false,
-        },
-    ) else {
+    let Some((buf, n, id)) = test_query(edge) else {
         return false;
     };
     let run = async {
@@ -2218,6 +2198,50 @@ pub async fn self_test(edge: &Edge) -> bool {
     tokio::time::timeout(SELF_TEST_TIMEOUT, run)
         .await
         .unwrap_or(false)
+}
+
+/// The internal test query: its bytes, length and id.
+fn test_query(edge: &Edge) -> Option<([u8; 512], usize, u16)> {
+    let name = edge
+        .active()
+        .dns
+        .as_ref()
+        .and_then(|rt| rt.managed.first().map(|m| m.name.clone()))
+        .or_else(|| WireName::from_text("picket-watchdog.home.arpa").ok())?;
+    let id = picket_wire::upstream::random_query_id();
+    let mut buf = [0u8; 512];
+    let n = picket_wire::upstream::write_query(
+        &mut buf,
+        name.as_name(),
+        rtype::A,
+        class::IN,
+        &picket_wire::upstream::QueryParams {
+            id,
+            cd: false,
+            do_bit: false,
+            pad: false,
+        },
+    )
+    .ok()?;
+    Some((buf, n, id))
+}
+
+/// Whether a `dns` listener works at `to`, the address a port-53 redirect would send a
+/// network's queries to (#729, [`crate::network_dns`]): the internal test query sent there over
+/// UDP is answered (never logged, as the watchdog's), and a TCP connection there is accepted.
+/// Bound alone proves neither.
+pub async fn probe_listener(edge: &Edge, to: SocketAddr) -> bool {
+    let Some((buf, n, id)) = test_query(edge) else {
+        return false;
+    };
+    let udp = tokio::time::timeout(SELF_TEST_TIMEOUT, udp_self_test(edge, to, &buf[..n], id)).await;
+    if !matches!(udp, Ok(Some(true))) {
+        return false;
+    }
+    matches!(
+        tokio::time::timeout(SELF_TEST_TIMEOUT, tokio::net::TcpStream::connect(to)).await,
+        Ok(Ok(_))
+    )
 }
 
 /// The test query as a loopback datagram to the listener at `to`, from a fresh socket (a new

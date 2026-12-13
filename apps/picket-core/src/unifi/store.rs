@@ -1,4 +1,4 @@
-//! The integration's rows in `core.db` (`db::schema`, version 38).
+//! The integration's rows in `core.db` (`db::schema`, version 40).
 
 use std::collections::BTreeMap;
 
@@ -29,6 +29,7 @@ pub struct InputRows {
     pub snapshots: Vec<SnapshotRow>,
     pub bindings: Vec<Binding>,
     pub nat_targets: super::nat::Targets,
+    pub nat_rules: Vec<super::nat::RuleRow>,
 }
 
 /// Everything a render pass reads, from one snapshot of the database.
@@ -39,6 +40,7 @@ pub fn load_inputs(c: &Connection) -> CoreResult<InputRows> {
         snapshots: snapshots(&tx)?,
         bindings: bindings(&tx, None)?,
         nat_targets: super::nat::load_targets(&tx)?,
+        nat_rules: super::nat::load_rules(&tx)?,
     };
     tx.commit()?;
     Ok(out)
@@ -524,7 +526,7 @@ pub fn put_site(
 }
 
 /// The capabilities of the read `site`'s snapshot rests on.
-pub fn site_capabilities(tx: &Transaction<'_>, site: &str) -> rusqlite::Result<Option<Capabilities>> {
+pub fn site_capabilities(tx: &Connection, site: &str) -> rusqlite::Result<Option<Capabilities>> {
     tx.query_row(
         &format!(
             "SELECT {READ_COLUMNS} FROM unifi_reads WHERE read_id = (SELECT read_id FROM unifi_sites WHERE site_id = ?1)"

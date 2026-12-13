@@ -27,10 +27,10 @@
 //!   controller history since the end core acknowledged, and the read's moves, go to core as one
 //!   timestamped batch per site (`POST /v1/unifi/topology`), separately from the inventory.
 //! - **NAT** ([`nat`]): core's port-53 redirect intents (`requests.controller_nat`) are desired
-//!   state. A pass runs after each complete read, when the intents change, and soon again after
-//!   a failure; each intent's result goes to `applied.controller_nat`. Rules Picket owns are
-//!   kept in `state.json` (`unifi_nat`); one whose key no manifest lists any more is removed,
-//!   but only once a manifest whose intents all parsed has been seen.
+//!   state. A pass runs after each complete read, when the intents or the rules core lists
+//!   change, and soon again after a failure; each intent's result goes to
+//!   `applied.controller_nat`, each rule Picket created to `applied.controller_nat_rules`. A
+//!   rule is removed only when core asks for it by marker, and only once proven Picket's.
 //! - **Conditions:** `unifi_controller`, keyed by the last read's error code, until a complete
 //!   read; `unifi_nat`, keyed by each NAT state that needs attention.
 
@@ -59,7 +59,7 @@ use picket_api::unifi::{
     MAX_INVENTORY_BYTES, RETRY_S, Role, WriteResult, WriteState,
 };
 use picket_api::unifi::{Topology, TopologyAck};
-use picket_api::unifi_nat::{NatIntent, NatResult, NatState};
+use picket_api::unifi_nat::{NatIntent, NatResult, NatRule, NatState, RuleState};
 
 use crate::core_client::ClientError;
 use crate::edge::{CoreState, Edge};
@@ -75,9 +75,8 @@ pub struct ControllerRequests {
     pub refresh: Option<String>,
     /// The NAT intents, each that parsed.
     pub nat: Vec<NatIntent>,
-    /// Every NAT intent parsed, within its bound: only then may a key's absence decommission
-    /// the rule Picket owns under it.
-    pub nat_complete: bool,
+    /// The rules Picket created that core knows of, each that parsed.
+    pub nat_rules: Vec<NatRule>,
 }
 
 /// What the convergence loop and the webhook share with the worker.
@@ -216,7 +215,7 @@ pub struct Worker {
     topology: topology::Tracker,
     /// When the next NAT pass is due, the intents the last one served, and its retry delay.
     nat_due: Option<Instant>,
-    nat_seen: Option<Vec<NatIntent>>,
+    nat_seen: Option<(Vec<NatIntent>, Vec<NatRule>)>,
     nat_backoff: Duration,
     /// The `unifi_nat` keys held.
     nat_held: BTreeSet<String>,
@@ -401,24 +400,25 @@ impl Worker {
         }
         if !designated {
             self.set_condition(None);
-            // Rules Picket still owns can't be removed without the controller: say so.
-            let owned = self.edge.state.get().unifi_nat.clone();
-            let pending: BTreeMap<String, NatResult> = owned
-                .into_iter()
-                .map(|(k, o)| {
-                    let r = NatResult {
-                        state: NatState::CleanupPending,
-                        rule_id: o.rule_id,
-                        error: Some(ControllerError::new(
-                            code::NOT_FOUND,
-                            "this edge no longer reaches the controller",
-                        )),
-                        ..Default::default()
-                    };
-                    (k, r)
-                })
-                .collect();
-            self.set_nat_condition(&pending);
+            // Core keeps every rule Picket created and shows what is left to clean up; this
+            // edge only reports, with every heartbeat, the creates core may not have heard of.
+            self.set_nat_condition(&BTreeMap::new(), &BTreeMap::new());
+            let st = self.edge.state.get();
+            if !st.applied.controller_nat.is_empty() || st.applied.controller_nat_rules != st.unifi_nat {
+                let wal = st.unifi_nat.clone();
+                if let Err(e) = self
+                    .edge
+                    .state
+                    .update_async(move |s| {
+                        s.applied.controller_nat.clear();
+                        s.applied.controller_nat_rules = wal;
+                    })
+                    .await
+                {
+                    tracing::warn!("writing state.json: {}", crate::diag::cap_chain(&e));
+                }
+            }
+            self.nat_seen = None;
             return;
         }
         // A core (re)connect: read again so core has a current inventory.
@@ -443,7 +443,11 @@ impl Worker {
         if self.next_read.is_some_and(|n| Instant::now() >= n) {
             self.read_and_send().await;
         }
-        if self.nat_seen.as_ref() != Some(&req.nat) {
+        if self
+            .nat_seen
+            .as_ref()
+            .is_none_or(|(i, r)| *i != req.nat || *r != req.nat_rules)
+        {
             self.nat_due = Some(Instant::now());
         }
         if self.nat_due.is_some_and(|n| Instant::now() >= n) {
@@ -452,13 +456,18 @@ impl Worker {
         self.prune(&req).await;
     }
 
-    /// One pass over core's NAT intents and the rules Picket owns ([`nat`]).
+    /// One pass over core's NAT intents and the rules Picket created ([`nat`]).
     async fn nat_pass(&mut self, req: &ControllerRequests) {
         let st = self.edge.state.get();
-        if req.nat.is_empty() && st.unifi_nat.is_empty() && st.applied.controller_nat.is_empty() {
-            self.nat_seen = Some(Vec::new());
+        if req.nat.is_empty()
+            && req.nat_rules.is_empty()
+            && st.unifi_nat.is_empty()
+            && st.applied.controller_nat.is_empty()
+            && st.applied.controller_nat_rules.is_empty()
+        {
+            self.nat_seen = Some((Vec::new(), Vec::new()));
             self.nat_due = None;
-            self.set_nat_condition(&BTreeMap::new());
+            self.set_nat_condition(&BTreeMap::new(), &BTreeMap::new());
             return;
         }
         let (Some(client), Some((cfg, _))) = (self.client.clone(), self.built.clone()) else {
@@ -478,30 +487,25 @@ impl Worker {
                 .collect(),
             writes: cfg.writes,
             role: last.capabilities.role,
+            generation: cfg.generation.clone(),
             now: jiff::Timestamp::now().as_second(),
         };
-        let decommission = self.edge.controller.requests_known.load(SeqCst) && req.nat_complete;
         let store = StateStore(Arc::clone(&self.edge));
-        let out = nat::reconcile(
-            &client,
-            &ctx,
-            &req.nat,
-            st.unifi_nat.clone(),
-            decommission,
-            &store,
-        )
-        .await;
-        self.set_nat_condition(&out.results);
-        let results = out.results;
+        let out = nat::reconcile(&client, &ctx, &req.nat, &req.nat_rules, &st.unifi_nat, &store).await;
+        self.set_nat_condition(&out.results, &out.rules);
+        let (results, rules) = (out.results, out.rules);
         if let Err(e) = self
             .edge
             .state
-            .update_async(move |s| s.applied.controller_nat = results)
+            .update_async(move |s| {
+                s.applied.controller_nat = results;
+                s.applied.controller_nat_rules = rules;
+            })
             .await
         {
             tracing::warn!("writing state.json: {}", crate::diag::cap_chain(&e));
         }
-        self.nat_seen = Some(req.nat.clone());
+        self.nat_seen = Some((req.nat.clone(), req.nat_rules.clone()));
         let every = Duration::from_secs(u64::from(cfg.refresh_s)).max(self.t.min_refresh);
         let now = Instant::now();
         if out.retry {
@@ -513,8 +517,13 @@ impl Worker {
         }
     }
 
-    /// `unifi_nat`, keyed by each state that needs attention, naming its keys.
-    fn set_nat_condition(&mut self, results: &BTreeMap<String, NatResult>) {
+    /// `unifi_nat`, keyed by each state that needs attention, naming its intent keys or rule
+    /// markers.
+    fn set_nat_condition(
+        &mut self,
+        results: &BTreeMap<String, NatResult>,
+        rules: &BTreeMap<String, NatRule>,
+    ) {
         let mut by: BTreeMap<&'static str, Vec<&str>> = BTreeMap::new();
         for (k, r) in results {
             let key = match r.state {
@@ -529,6 +538,17 @@ impl Worker {
                 NatState::Verified | NatState::Present | NatState::NoTarget => continue,
             };
             by.entry(key).or_default().push(k.as_str());
+        }
+        // A rule to remove that isn't gone yet, or one Picket can't prove gone.
+        for (m, r) in rules {
+            let stuck = match r.state {
+                RuleState::Owned | RuleState::Unknown => r.remove,
+                RuleState::Unproven | RuleState::Released => true,
+                RuleState::Creating | RuleState::Removed => false,
+            };
+            if stuck {
+                by.entry("cleanup_pending").or_default().push(m.as_str());
+            }
         }
         for k in std::mem::take(&mut self.nat_held) {
             if !by.contains_key(k.as_str()) {
@@ -951,16 +971,16 @@ fn encode_json<T: serde::Serialize>(v: &T) -> std::io::Result<Bytes> {
     Ok(Bytes::from(gz.finish()?))
 }
 
-/// The owned NAT rules in `state.json`.
+/// The NAT rules core hasn't acknowledged, in `state.json`.
 struct StateStore(Arc<Edge>);
 
 #[async_trait::async_trait]
 impl nat::Store for StateStore {
-    async fn save(&self, owned: &BTreeMap<String, nat::Owned>) -> Result<(), String> {
-        let owned = owned.clone();
+    async fn save(&self, local: &BTreeMap<String, NatRule>) -> Result<(), String> {
+        let local = local.clone();
         self.0
             .state
-            .update_async(move |s| s.unifi_nat = owned)
+            .update_async(move |s| s.unifi_nat = local)
             .await
             .map_err(|e| crate::diag::cap_chain(&e))
     }
