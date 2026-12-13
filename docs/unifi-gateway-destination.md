@@ -93,6 +93,12 @@ then looks for it from `OUTPUT` and verifies these, per address family:
 - Every uplink, meaning each interface with a default route in any routing
   table, has such a block.
 
+A family with no default route is shown as Off once its old jumps are gone.
+Preflight requires at least one routed family and a verified block for every
+routed family. A failed route lookup or an unidentified egress interface
+leaves verification unavailable. A gateway with only one routed family
+can therefore pass Monitor and recover from rollback.
+
 Picket's jump goes directly above the block and its log rule. Earlier UniFi
 exceptions keep working. Because the block matches everything, nothing below
 it is reachable, so a grant cannot skip a later deny. A failover to an uplink

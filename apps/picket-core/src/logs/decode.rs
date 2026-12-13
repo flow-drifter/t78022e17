@@ -1012,6 +1012,7 @@ mod tests {
             panic!()
         };
         let row = crate::logs::ingest::event_row("e1", q);
+        assert!(row.device.is_some());
         assert_eq!(row.mac.as_deref(), Some("aa:00:00:00:00:01"));
         assert_eq!(row.network.as_deref(), Some("n1"));
         assert_eq!(row.device_key.as_deref(), Some("addr:192.0.2.7"));
@@ -1024,8 +1025,8 @@ mod tests {
         };
         let row = crate::logs::ingest::event_row("e1", q);
         assert_eq!(
-            (row.mac, row.network, row.device_key, row.ctags),
-            (None, None, None, None)
+            (row.device, row.mac, row.network, row.device_key, row.ctags),
+            (None, None, None, None, None)
         );
     }
 }

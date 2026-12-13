@@ -425,7 +425,11 @@ impl<'a> QLog<'a> {
         if let Some(rc) = self.rcode {
             r.rcode = picket_wire::types::RcodeText(rc).to_string();
         }
-        if let Some((rt, d)) = self.device {
+        // On integrated edges the display name is the MAC too. Transition replay uses the
+        // recorded choice and must not recover a device hidden by the logging policy.
+        if (kept || self.assigned.is_none())
+            && let Some((rt, d)) = self.device
+        {
             r.device = rt.clients.log_name(d);
         }
         if let Some(a) = self.assigned {

@@ -771,7 +771,7 @@ async fn the_assignment_matrix_decides_every_source() {
     assert_eq!(t["assignment"], id.as_str());
     assert_eq!(t["profile"], "quiet");
     assert!(
-        ["mac", "network", "device_key", "ctags"]
+        ["device", "mac", "network", "device_key", "ctags"]
             .iter()
             .all(|k| t.get(*k).is_none()),
         "{t}"

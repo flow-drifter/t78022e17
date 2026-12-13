@@ -1138,6 +1138,11 @@ pub fn event_row(edge: &str, q: decode::Query) -> EventRow {
     // network, key or tags, whatever the edge sent.
     let who = asker_of(&q);
     let device = |v: Option<String>| v.filter(|_| !transition_only);
+    let integrated = q.assignment.is_some()
+        || q.refusal.is_some()
+        || q.mac.is_some()
+        || q.network.is_some()
+        || !q.ctags.is_empty();
     let r = q.reason.as_ref();
     EventRow {
         edge_id: edge.to_string(),
@@ -1149,7 +1154,7 @@ pub fn event_row(edge: &str, q: decode::Query) -> EventRow {
         listener: q.listener.clone(),
         proto: enum_str(&q.proto),
         client_ip: q.source_addr.clone(),
-        device: q.device.clone(),
+        device: who.device.filter(|_| !transition_only || !integrated),
         profile: q.profile.clone(),
         qname: q.qname.clone(),
         qtype: q.qtype.clone(),
