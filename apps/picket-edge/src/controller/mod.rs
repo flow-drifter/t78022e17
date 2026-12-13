@@ -7,16 +7,20 @@
 //!
 //! - **Reads** ([`read`]): on start, after each core (re)connect, every `refresh_s` (5 minutes
 //!   by default), on core's `controller_refresh` request, on a webhook hint ([`webhook`]), and
-//!   shortly after the neighbour table shows an address for a MAC the last read didn't know.
+//!   shortly after the neighbour table shows a MAC the last read didn't know, or an IPv4 address
+//!   for a known MAC that the last read didn't give it (a move, or an address reused).
 //!   Hints are coalesced: a read starts no sooner than [`Timing::coalesce`] after the hint and
 //!   [`Timing::min_gap`] after the last read. A failed read is retried after about ten seconds,
-//!   backing off to `refresh_s`; a MAC still unknown after a read is retried once.
+//!   backing off to `refresh_s`; a MAC still unresolved after a read is retried once.
 //! - **Inventory** goes to core whole (`POST /v1/unifi/inventory`, gzip JSON) over the edge's
 //!   own session client, complete or not: core builds assignments only from complete reads, and
 //!   takes an incomplete one for status. `applied.controller_refresh` names a refresh request once
 //!   a read it started was sent.
 //! - **Writes** ([`write`]) are made once each, in manifest order, and reported in
-//!   `applied.controller_writes` until the manifest drops them. A write is marked as started in
+//!   `applied.controller_writes` until the manifest drops them. A write asked under another
+//!   controller generation than the config in force waits (core's manifest can run ahead of the
+//!   config); one needing a capability or role the last complete read didn't find fails without
+//!   a request. A write is marked as started in
 //!   `state.json` before its request goes out: one the edge stopped during is reported
 //!   `interrupted`, never sent again.
 //! - **Conditions:** `unifi_controller`, keyed by the last read's error code, until a complete
@@ -27,7 +31,7 @@ pub mod read;
 pub mod webhook;
 pub mod write;
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io::Write as _;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
@@ -178,7 +182,11 @@ pub struct Worker {
     backoff: Duration,
     /// The last complete read.
     last: Option<Arc<Inventory>>,
+    /// When `last` was read.
+    last_at: Option<Instant>,
     known_macs: HashSet<String>,
+    /// The IPv4 addresses the last complete read gave each client.
+    known_v4: HashMap<String, BTreeSet<std::net::Ipv4Addr>>,
     /// MACs the neighbour table showed that the last read didn't know.
     pending_macs: BTreeSet<String>,
     retried_macs: HashSet<String>,
@@ -202,7 +210,9 @@ impl Worker {
             last_read: None,
             backoff: t.retry,
             last: None,
+            last_at: None,
             known_macs: HashSet::new(),
+            known_v4: HashMap::new(),
             pending_macs: BTreeSet::new(),
             retried_macs: HashSet::new(),
             refresh: None,
@@ -258,12 +268,18 @@ impl Worker {
             return;
         }
         match ev {
-            Ok(NeighbourEvent::Gained { mac, .. }) => {
+            Ok(NeighbourEvent::Gained { mac, ip }) => {
                 let m = format_mac(&mac);
-                if self.last.is_some()
-                    && !self.known_macs.contains(&m)
-                    && self.pending_macs.len() < MAX_PENDING_MACS
-                {
+                // Unknown, or a known client at an IPv4 address the read didn't give it (it
+                // moved, or took another's). IPv6 addresses come and go too often to chase.
+                let changed = !self.known_macs.contains(&m)
+                    || match ip {
+                        std::net::IpAddr::V4(v4) => {
+                            self.known_v4.get(&m).is_some_and(|known| !known.contains(&v4))
+                        }
+                        std::net::IpAddr::V6(_) => false,
+                    };
+                if self.last.is_some() && changed && self.pending_macs.len() < MAX_PENDING_MACS {
                     self.pending_macs.insert(m);
                     self.soon();
                 }
@@ -317,6 +333,7 @@ impl Worker {
         }
         self.client = None;
         self.last = None;
+        self.last_at = None;
         let c = ControllerClient::new(&cfg, key)?;
         self.client = Some(Arc::new(c));
         self.built = Some((cfg, hash));
@@ -388,9 +405,17 @@ impl Worker {
             return;
         };
         let mut wrote = false;
+        // The role and capabilities as a recent complete read of this controller found them.
+        let every = Duration::from_secs(u64::from(cfg.refresh_s)).max(self.t.min_refresh);
+        let recent = self.last_at.is_some_and(|at| at.elapsed() < every * 3);
         for w in req.writes.iter().take(MAX_CONTROLLER_WRITES) {
             let st = self.edge.state.get();
             if st.applied.controller_writes.contains_key(&w.id) || st.unifi_writes_started.contains(&w.id) {
+                continue;
+            }
+            // Asked under another controller: never made with this one. The config catches up
+            // (or the manifest drops it).
+            if w.generation != cfg.generation {
                 continue;
             }
             // Gates first, with nothing sent: Picket's switch, then the key's role.
@@ -408,9 +433,16 @@ impl Worker {
                         self.soon();
                         return;
                     }
+                    // Reads have been failing for a while: the role it found may be gone. Wait
+                    // for the retries already due to succeed.
+                    Some(_) if !recent => return,
                     Some(l) if l.capabilities.role != Role::Admin => Some(ControllerError::new(
                         code::READ_ONLY,
                         "the API key's role doesn't permit writes",
+                    )),
+                    Some(l) if !write::supported(&w.op, &l.capabilities) => Some(ControllerError::new(
+                        code::UNSUPPORTED,
+                        "the controller has no client groups or device tags for this write",
                     )),
                     Some(l) if !l.sites.iter().any(|s| s.id == w.site) => Some(ControllerError::new(
                         code::NOT_FOUND,
@@ -579,8 +611,25 @@ impl Worker {
                         .chain(s.devices.iter().map(|d| d.mac.clone()))
                 })
                 .collect();
+            self.known_v4 = inv
+                .sites
+                .iter()
+                .flat_map(|s| &s.clients)
+                .map(|c| {
+                    let v4 = c
+                        .ips
+                        .iter()
+                        .filter_map(|a| match a {
+                            std::net::IpAddr::V4(v) => Some(*v),
+                            std::net::IpAddr::V6(_) => None,
+                        })
+                        .collect();
+                    (c.mac.clone(), v4)
+                })
+                .collect();
             self.reverify(&inv).await;
             self.last = Some(Arc::new(inv.clone()));
+            self.last_at = Some(Instant::now());
         }
         let sent = match encode(&inv) {
             Ok(body) => match core.post_unifi_inventory(body).await {

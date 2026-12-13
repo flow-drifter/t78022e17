@@ -20,6 +20,7 @@ pub struct SnapshotRow {
     pub read_id: String,
     pub observed_at: Timestamp,
     pub adoption: bool,
+    pub max_age_s: u64,
     pub body: String,
 }
 
@@ -43,34 +44,67 @@ pub fn load_inputs(c: &Connection) -> CoreResult<InputRows> {
 
 pub fn controller(c: &Connection) -> rusqlite::Result<Option<Controller>> {
     c.query_row(
-        "SELECT edge_id, url, api_key_secret, trust_store_id, pin_sha256, writes, refresh_s, max_age_s, updated_at
+        "SELECT generation, edge_id, url, api_key_secret, trust_store_id, pin_sha256, writes, refresh_s, max_age_s,
+            updated_at
          FROM unifi_controller WHERE id = 1",
         [],
         |r| {
             Ok(Controller {
-                edge: r.get(0)?,
-                url: r.get(1)?,
-                api_key_secret: r.get(2)?,
-                trust_store: r.get(3)?,
-                pin_sha256: r.get(4)?,
-                writes: r.get(5)?,
-                refresh_s: r.get(6)?,
-                max_age_s: r.get::<_, i64>(7)?.try_into().unwrap_or(0),
-                updated_at: r.get(8)?,
+                generation: r.get(0)?,
+                edge: r.get(1)?,
+                url: r.get(2)?,
+                api_key_secret: r.get(3)?,
+                trust_store: r.get(4)?,
+                pin_sha256: r.get(5)?,
+                writes: r.get(6)?,
+                refresh_s: r.get(7)?,
+                max_age_s: r.get::<_, i64>(8)?.try_into().unwrap_or(0),
+                updated_at: r.get(9)?,
             })
         },
     )
     .optional()
 }
 
-pub fn put_controller(c: &Connection, v: &Controller) -> rusqlite::Result<()> {
-    c.execute(
-        "INSERT INTO unifi_controller(id, edge_id, url, api_key_secret, trust_store_id, pin_sha256, writes, refresh_s,
-            max_age_s, updated_at)
-         VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
-         ON CONFLICT(id) DO UPDATE SET edge_id = ?1, url = ?2, api_key_secret = ?3, trust_store_id = ?4,
-            pin_sha256 = ?5, writes = ?6, refresh_s = ?7, max_age_s = ?8, updated_at = ?9",
+/// Whether `a` and `b` reach the same console, with the same key, trust and designated edge:
+/// anything else is another controller as far as what it said can be believed.
+fn same_controller(a: &Controller, b: &Controller) -> bool {
+    (&a.edge, &a.url, &a.api_key_secret, &a.trust_store, &a.pin_sha256)
+        == (&b.edge, &b.url, &b.api_key_secret, &b.trust_store, &b.pin_sha256)
+}
+
+/// Forgets what the controller said: its snapshots and reads. Bindings and writes stay, under
+/// their generation (they no longer apply), and so do issued assignments (replay evidence).
+fn forget_controller(tx: &Transaction<'_>) -> rusqlite::Result<()> {
+    tx.execute("DELETE FROM unifi_sites", [])?;
+    tx.execute("DELETE FROM unifi_reads", [])?;
+    Ok(())
+}
+
+/// Sets the controller (`v.generation` is ignored): the generation stays when `v` is the same
+/// controller ([`same_controller`]), else a new one starts and the old one's snapshots and reads
+/// go, in one transaction. Returns the controller as stored.
+pub fn put_controller(c: &mut Connection, v: &Controller) -> CoreResult<Controller> {
+    let tx = c.transaction()?;
+    let generation = match controller(&tx)? {
+        Some(old) if same_controller(&old, v) => old.generation,
+        _ => {
+            forget_controller(&tx)?;
+            format!("{:016x}", rand::random::<u64>())
+        }
+    };
+    let v = Controller {
+        generation,
+        ..v.clone()
+    };
+    tx.execute(
+        "INSERT INTO unifi_controller(id, generation, edge_id, url, api_key_secret, trust_store_id, pin_sha256, writes,
+            refresh_s, max_age_s, updated_at)
+         VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+         ON CONFLICT(id) DO UPDATE SET generation = ?1, edge_id = ?2, url = ?3, api_key_secret = ?4,
+            trust_store_id = ?5, pin_sha256 = ?6, writes = ?7, refresh_s = ?8, max_age_s = ?9, updated_at = ?10",
         params![
+            v.generation,
             v.edge,
             v.url,
             v.api_key_secret,
@@ -82,16 +116,31 @@ pub fn put_controller(c: &Connection, v: &Controller) -> rusqlite::Result<()> {
             v.updated_at
         ],
     )?;
-    Ok(())
+    tx.commit()?;
+    Ok(v)
 }
 
-pub fn delete_controller(c: &Connection) -> rusqlite::Result<bool> {
-    Ok(c.execute("DELETE FROM unifi_controller", [])? > 0)
+/// Removes the controller and what it said, in one transaction.
+pub fn delete_controller(c: &mut Connection) -> rusqlite::Result<bool> {
+    let tx = c.transaction()?;
+    let gone = tx.execute("DELETE FROM unifi_controller", [])? > 0;
+    forget_controller(&tx)?;
+    tx.commit()?;
+    Ok(gone)
+}
+
+/// The current generation, in a transaction.
+pub fn generation(c: &Connection) -> rusqlite::Result<Option<String>> {
+    c.query_row("SELECT generation FROM unifi_controller WHERE id = 1", [], |r| {
+        r.get(0)
+    })
+    .optional()
 }
 
 fn snapshots(c: &Connection) -> rusqlite::Result<Vec<SnapshotRow>> {
     let mut st = c.prepare(
-        "SELECT s.site_id, s.name, s.descr, s.read_id, s.observed_at, coalesce(r.cap_adoption, 0), s.body_json
+        "SELECT s.site_id, s.name, s.descr, s.read_id, s.observed_at, coalesce(r.cap_adoption, 0), s.body_json,
+            s.max_age_s
          FROM unifi_sites s LEFT JOIN unifi_reads r ON r.read_id = s.read_id ORDER BY s.site_id",
     )?;
     st.query_map([], |r| {
@@ -103,12 +152,13 @@ fn snapshots(c: &Connection) -> rusqlite::Result<Vec<SnapshotRow>> {
             observed_at: crate::util::parse_ts(&r.get::<_, String>(4)?).unwrap_or_default(),
             adoption: r.get(5)?,
             body: r.get(6)?,
+            max_age_s: r.get::<_, i64>(7)?.try_into().unwrap_or(0),
         })
     })?
     .collect()
 }
 
-const BINDING_COLUMNS: &str = "id, edge_id, site_id, kind, object_id, profile_id, additional, ctag, name_at_bind, created_at, updated_at";
+const BINDING_COLUMNS: &str = "id, edge_id, site_id, kind, object_id, profile_id, additional, ctag, name_at_bind, created_at, updated_at, generation";
 
 fn binding_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Binding> {
     Ok(Binding {
@@ -123,6 +173,7 @@ fn binding_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Binding> {
         name_at_bind: r.get(8)?,
         created_at: r.get(9)?,
         updated_at: r.get(10)?,
+        generation: r.get(11)?,
     })
 }
 
@@ -146,7 +197,9 @@ pub fn binding(c: &Connection, id: &str) -> rusqlite::Result<Option<Binding>> {
 
 pub fn insert_binding(c: &Connection, b: &Binding) -> rusqlite::Result<()> {
     c.execute(
-        &format!("INSERT INTO unifi_bindings({BINDING_COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)"),
+        &format!(
+            "INSERT INTO unifi_bindings({BINDING_COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)"
+        ),
         params![
             b.id,
             b.edge,
@@ -158,7 +211,8 @@ pub fn insert_binding(c: &Connection, b: &Binding) -> rusqlite::Result<()> {
             b.ctag,
             b.name_at_bind,
             b.created_at,
-            b.updated_at
+            b.updated_at,
+            b.generation
         ],
     )?;
     Ok(())
@@ -166,8 +220,8 @@ pub fn insert_binding(c: &Connection, b: &Binding) -> rusqlite::Result<()> {
 
 pub fn update_binding(c: &Connection, b: &Binding) -> rusqlite::Result<()> {
     c.execute(
-        "UPDATE unifi_bindings SET profile_id = ?2, ctag = ?3, updated_at = ?4 WHERE id = ?1",
-        params![b.id, b.profile, b.ctag, b.updated_at],
+        "UPDATE unifi_bindings SET profile_id = ?2, ctag = ?3, updated_at = ?4, generation = ?5 WHERE id = ?1",
+        params![b.id, b.profile, b.ctag, b.updated_at, b.generation],
     )?;
     Ok(())
 }
@@ -222,7 +276,7 @@ pub fn keep_issued(c: &mut Connection, edge: &str, issued: &Issued, now: &str) -
          VALUES (?1, ?2, ?3, ?4, ?5) ON CONFLICT DO NOTHING",
         params![edge, issued.lease.id, issued.assignment.site, now, body],
     )?;
-    let observed = crate::util::ts(&Timestamp::from_second(issued.lease.observed_at).unwrap_or_default());
+    let observed = crate::util::ts(&issued.observed_at);
     tx.execute(
         "INSERT INTO unifi_edge_state(edge_id, assignment_id, read_id, observed_at, issued_at)
          VALUES (?1, ?2, ?3, ?4, ?5)
@@ -434,25 +488,54 @@ pub fn site_observed(tx: &Transaction<'_>, site: &str) -> rusqlite::Result<Optio
     .optional()
 }
 
-pub fn put_site(tx: &Transaction<'_>, s: &SiteInventory, read_id: &str, observed_at: &str) -> CoreResult<()> {
+pub fn put_site(
+    tx: &Transaction<'_>,
+    s: &SiteInventory,
+    read_id: &str,
+    observed_at: &str,
+    max_age_s: u64,
+) -> CoreResult<()> {
     let body = serde_json::to_string(s).map_err(anyhow::Error::from)?;
     tx.execute(
-        "INSERT INTO unifi_sites(site_id, name, descr, read_id, observed_at, body_json) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
-         ON CONFLICT(site_id) DO UPDATE SET name = ?2, descr = ?3, read_id = ?4, observed_at = ?5, body_json = ?6",
-        params![s.id, s.name, s.desc, read_id, observed_at, body],
+        "INSERT INTO unifi_sites(site_id, name, descr, read_id, observed_at, max_age_s, body_json)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+         ON CONFLICT(site_id) DO UPDATE SET name = ?2, descr = ?3, read_id = ?4, observed_at = ?5, max_age_s = ?6,
+            body_json = ?7",
+        params![s.id, s.name, s.desc, read_id, observed_at, crate::util::sat_i64(max_age_s), body],
     )?;
     Ok(())
 }
 
-/// When each site's snapshot was read.
-pub fn site_times(c: &Connection) -> rusqlite::Result<BTreeMap<String, Timestamp>> {
-    let mut st = c.prepare("SELECT site_id, observed_at FROM unifi_sites")?;
-    st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
-        .filter_map(|r| match r {
-            Ok((site, at)) => crate::util::parse_ts(&at).map(|t| Ok((site, t))),
-            Err(e) => Some(Err(e)),
-        })
-        .collect()
+/// The capabilities of the read `site`'s snapshot rests on.
+pub fn site_capabilities(tx: &Transaction<'_>, site: &str) -> rusqlite::Result<Option<Capabilities>> {
+    tx.query_row(
+        &format!(
+            "SELECT {READ_COLUMNS} FROM unifi_reads WHERE read_id = (SELECT read_id FROM unifi_sites WHERE site_id = ?1)"
+        ),
+        [site],
+        read_row,
+    )
+    .optional()
+    .map(|r| r.map(|r| r.capabilities))
+}
+
+/// When each site's snapshot was read, with the lifetime it was stored with.
+pub fn site_times(c: &Connection) -> rusqlite::Result<BTreeMap<String, (Timestamp, u64)>> {
+    let mut st = c.prepare("SELECT site_id, observed_at, max_age_s FROM unifi_sites")?;
+    st.query_map([], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, i64>(2)?,
+        ))
+    })?
+    .filter_map(|r| match r {
+        Ok((site, at, max_age)) => {
+            crate::util::parse_ts(&at).map(|t| Ok((site, (t, u64::try_from(max_age).unwrap_or(0)))))
+        }
+        Err(e) => Some(Err(e)),
+    })
+    .collect()
 }
 
 pub fn open_snapshot_alerts(c: &Connection) -> CoreResult<Vec<String>> {
@@ -470,6 +553,7 @@ pub fn open_snapshot_alerts(c: &Connection) -> CoreResult<Vec<String>> {
 #[derive(Clone, Debug)]
 pub struct WriteRow {
     pub id: String,
+    pub generation: String,
     pub site: String,
     pub edge: String,
     pub op: WriteOp,
@@ -478,13 +562,15 @@ pub struct WriteRow {
     pub error: Option<ControllerError>,
     pub created: Option<String>,
     pub reported_at: Option<String>,
+    /// When the edge made it, by its clock (Unix seconds).
+    pub written_at: Option<i64>,
     pub verified_read: Option<String>,
     pub verified_observed_at: Option<String>,
 }
 
 const WRITE_COLUMNS: &str =
     "write_id, site_id, edge_id, op_json, requested_at, state, error_code, error_detail,
-    created_object, reported_at, verified_read_id, verified_observed_at";
+    created_object, reported_at, verified_read_id, verified_observed_at, generation, written_at";
 
 fn write_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Option<WriteRow>> {
     let Ok(op) = serde_json::from_str::<WriteOp>(&r.get::<_, String>(3)?) else {
@@ -506,6 +592,8 @@ fn write_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Option<WriteRow>> {
         reported_at: r.get(9)?,
         verified_read: r.get(10)?,
         verified_observed_at: r.get(11)?,
+        generation: r.get(12)?,
+        written_at: r.get(13)?,
     }))
 }
 
@@ -523,9 +611,9 @@ pub fn insert_write(c: &Connection, w: &ControllerWrite, edge: &str, now: &str) 
     let (kind, target) = op_kind(&w.op);
     let op = serde_json::to_string(&w.op).map_err(anyhow::Error::from)?;
     c.execute(
-        "INSERT INTO unifi_writes(write_id, site_id, edge_id, op_kind, target, op_json, requested_at, state)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'requested')",
-        params![w.id, w.site, edge, kind, target, op, now],
+        "INSERT INTO unifi_writes(write_id, generation, site_id, edge_id, op_kind, target, op_json, requested_at, state)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'requested')",
+        params![w.id, w.generation, w.site, edge, kind, target, op, now],
     )?;
     Ok(())
 }
@@ -534,15 +622,21 @@ fn ttl_cutoff(now: Timestamp) -> String {
     crate::util::ts(&(now - jiff::SignedDuration::from_secs(WRITE_TTL_S)))
 }
 
+/// SQL: the write is of the controller in force: its designated edge, its generation, with
+/// writes enabled.
+const CURRENT: &str = "EXISTS (SELECT 1 FROM unifi_controller u WHERE u.edge_id = w.edge_id AND u.writes = 1
+    AND u.generation = w.generation)";
+
 /// SQL: the write is listed in its edge's manifest (`?cutoff`: now less [`WRITE_TTL_S`]): still
-/// `requested`, young enough, for the designated edge with writes enabled.
-const LISTED: &str = "w.state = 'requested' AND w.requested_at > ?cutoff
-    AND EXISTS (SELECT 1 FROM unifi_controller u WHERE u.edge_id = w.edge_id AND u.writes = 1)";
+/// `requested`, young enough, of the controller in force ([`CURRENT`]).
+fn listed_sql(cutoff: &str) -> String {
+    format!("w.state = 'requested' AND w.requested_at > {cutoff} AND {CURRENT}")
+}
 
 pub fn listed_writes(c: &Connection, edge: &str, now: Timestamp) -> rusqlite::Result<Vec<ControllerWrite>> {
     let mut st = c.prepare(&format!(
         "SELECT {WRITE_COLUMNS} FROM unifi_writes w WHERE w.edge_id = ?1 AND {} ORDER BY w.requested_at, w.write_id LIMIT ?3",
-        LISTED.replace("?cutoff", "?2")
+        listed_sql("?2")
     ))?;
     let rows = st.query_map(
         params![
@@ -557,6 +651,7 @@ pub fn listed_writes(c: &Connection, edge: &str, now: Timestamp) -> rusqlite::Re
         if let Some(w) = r? {
             out.push(ControllerWrite {
                 id: w.id,
+                generation: w.generation,
                 site: w.site,
                 op: w.op,
             });
@@ -570,7 +665,7 @@ pub fn waiting_writes(c: &Connection, edge: &str, now: Timestamp) -> rusqlite::R
     let n: i64 = c.query_row(
         &format!(
             "SELECT count(*) FROM unifi_writes w WHERE w.edge_id = ?1 AND {}",
-            LISTED.replace("?cutoff", "?2")
+            listed_sql("?2")
         ),
         params![edge, ttl_cutoff(now)],
         |r| r.get(0),
@@ -578,8 +673,26 @@ pub fn waiting_writes(c: &Connection, edge: &str, now: Timestamp) -> rusqlite::R
     Ok(usize::try_from(n).unwrap_or(0))
 }
 
+/// The refresh core asks the designated edge for (`requests.controller_refresh`): the oldest
+/// write of the controller in force that the edge made, within the write lifetime, that no
+/// complete read started after it has shown yet. The edge reads once per id it is asked.
+pub fn refresh_request(c: &Connection, edge: &str, now: Timestamp) -> rusqlite::Result<Option<String>> {
+    c.query_row(
+        &format!(
+            "SELECT w.write_id FROM unifi_writes w WHERE w.edge_id = ?1 AND w.state IN ('accepted', 'verified')
+               AND w.verified_read_id IS NULL AND w.requested_at > ?2 AND {CURRENT}
+             ORDER BY w.requested_at, w.write_id LIMIT 1"
+        ),
+        params![edge, ttl_cutoff(now)],
+        |r| r.get(0),
+    )
+    .optional()
+}
+
 /// What the designated edge reported of its writes (`applied.controller_writes`): each still
-/// `requested` takes the edge's state. True when any changed.
+/// `requested` takes the edge's state, and one the controller accepted is verified at once when
+/// the site's snapshot rests on a read that started after it and shows it (the read can reach
+/// core before the report). True when any changed.
 pub fn ack_writes(
     tx: &Transaction<'_>,
     edge: &str,
@@ -587,14 +700,16 @@ pub fn ack_writes(
     now: &str,
 ) -> rusqlite::Result<bool> {
     let mut changed = false;
+    let mut made = Vec::new();
     for (id, r) in reported.iter().take(picket_api::unifi::MAX_CONTROLLER_WRITES) {
         let state = match r.state {
             WriteState::Accepted => "accepted",
             WriteState::Verified => "verified",
             WriteState::Failed => "failed",
         };
-        changed |= tx.execute(
-            "UPDATE unifi_writes SET state = ?3, error_code = ?4, error_detail = ?5, created_object = ?6, reported_at = ?7
+        let n = tx.execute(
+            "UPDATE unifi_writes SET state = ?3, error_code = ?4, error_detail = ?5, created_object = ?6, reported_at = ?7,
+                written_at = ?8
              WHERE write_id = ?1 AND edge_id = ?2 AND state = 'requested'",
             params![
                 id,
@@ -603,70 +718,128 @@ pub fn ack_writes(
                 r.error.as_ref().map(|e| e.code.clone()),
                 r.error.as_ref().map(|e| e.detail.clone()),
                 r.created,
-                now
+                now,
+                r.at
             ],
-        )? > 0;
+        )?;
+        changed |= n > 0;
+        if n > 0 && r.state != WriteState::Failed {
+            made.push(id.clone());
+        }
+    }
+    for id in made {
+        verify_by_snapshot(tx, &id)?;
     }
     Ok(changed)
 }
 
-/// Whether `inv` shows the effect of `op`.
+/// Verifies write `id` by its site's snapshot, when that rests on a read of the write's
+/// generation that started after the write was made and shows it.
+fn verify_by_snapshot(tx: &Transaction<'_>, id: &str) -> rusqlite::Result<()> {
+    let Some(w) = tx
+        .query_row(
+            &format!("SELECT {WRITE_COLUMNS} FROM unifi_writes WHERE write_id = ?1"),
+            [id],
+            write_row,
+        )
+        .optional()?
+        .flatten()
+    else {
+        return Ok(());
+    };
+    if generation(tx)?.as_deref() != Some(w.generation.as_str()) {
+        return Ok(());
+    }
+    let snap: Option<(String, String, String, String)> = tx
+        .query_row(
+            "SELECT s.read_id, s.observed_at, r.started_at, s.body_json FROM unifi_sites s
+               JOIN unifi_reads r ON r.read_id = s.read_id WHERE s.site_id = ?1",
+            [&w.site],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .optional()?;
+    let Some((read_id, observed_at, started_at, body)) = snap else {
+        return Ok(());
+    };
+    let Some(started) = crate::util::parse_ts(&started_at) else {
+        return Ok(());
+    };
+    if !made_before(w.written_at, started) {
+        return Ok(());
+    }
+    let Ok(inv) = serde_json::from_str::<SiteInventory>(&body) else {
+        return Ok(());
+    };
+    if shows(&inv, &w.op, w.created.as_deref()) {
+        tx.execute(
+            "UPDATE unifi_writes SET state = 'verified', verified_read_id = ?2, verified_observed_at = ?3
+             WHERE write_id = ?1 AND verified_read_id IS NULL",
+            params![w.id, read_id, observed_at],
+        )?;
+    }
+    Ok(())
+}
+
+/// Whether a write the edge made at `written_at` (its clock, whole seconds, taken once the
+/// write returned) certainly came before a read that started at `started` (the same clock): a
+/// read that started within that second may have come first.
+fn made_before(written_at: Option<i64>, started: Timestamp) -> bool {
+    written_at.is_some_and(|w| started.as_second() > w)
+}
+
+/// Whether `inv` shows the effect of `op`. A group or tag created shows only by the id the
+/// controller returned: never by its name.
 pub fn shows(inv: &SiteInventory, op: &WriteOp, created: Option<&str>) -> bool {
-    let member =
-        |groups: &[picket_api::unifi::Group], g: &str, mac: &str, client_groups: Option<&[String]>| {
-            groups
-                .iter()
-                .any(|x| x.id == g && x.members.iter().any(|m| m == mac))
-                || client_groups.is_some_and(|cg| cg.iter().any(|x| x == g))
-        };
+    let member = |groups: &[picket_api::unifi::Group], g: &str, mac: &str| {
+        groups
+            .iter()
+            .any(|x| x.id == g && x.members.iter().any(|m| m == mac))
+    };
     match op {
         WriteOp::RenameClient { mac, name } => inv
             .clients
             .iter()
             .any(|c| &c.mac == mac && c.name.as_deref().unwrap_or("") == name),
         WriteOp::SetClientGroups { mac, add, remove } => {
-            let cg = inv
-                .clients
-                .iter()
-                .find(|c| &c.mac == mac)
-                .map(|c| c.groups.as_slice());
-            add.iter().all(|g| member(&inv.groups, g, mac, cg))
-                && !remove.iter().any(|g| member(&inv.groups, g, mac, cg))
+            add.iter().all(|g| member(&inv.groups, g, mac))
+                && !remove.iter().any(|g| member(&inv.groups, g, mac))
         }
         WriteOp::SetDeviceTags { mac, add, remove } => {
-            add.iter().all(|g| member(&inv.tags, g, mac, None))
-                && !remove.iter().any(|g| member(&inv.tags, g, mac, None))
+            add.iter().all(|g| member(&inv.tags, g, mac)) && !remove.iter().any(|g| member(&inv.tags, g, mac))
         }
         WriteOp::CreateGroup { kind, name } => {
             let list = match kind {
                 picket_api::unifi::GroupKind::ClientGroup => &inv.groups,
                 picket_api::unifi::GroupKind::DeviceTag => &inv.tags,
             };
-            list.iter()
-                .any(|g| &g.name == name && created.is_none_or(|id| g.id == id))
+            created.is_some_and(|id| list.iter().any(|g| &g.name == name && g.id == id))
         }
     }
 }
 
-/// A complete read of `site`: accepted (or edge-verified) writes it shows are `verified` by it.
+/// A complete read of `site` under `generation`, started at `started_at` (the edge's clock):
+/// writes of that generation the edge made before it started, and that it shows, are verified
+/// by it.
 pub fn verify_writes(
     tx: &Transaction<'_>,
     inv: &SiteInventory,
+    generation: &str,
     read_id: &str,
     observed_at: &str,
+    started_at: Timestamp,
 ) -> rusqlite::Result<usize> {
     let rows: Vec<WriteRow> = {
         let mut st = tx.prepare(&format!(
-            "SELECT {WRITE_COLUMNS} FROM unifi_writes WHERE site_id = ?1 AND state IN ('accepted', 'verified')
-               AND verified_read_id IS NULL"
+            "SELECT {WRITE_COLUMNS} FROM unifi_writes WHERE site_id = ?1 AND generation = ?2
+               AND state IN ('accepted', 'verified') AND verified_read_id IS NULL"
         ))?;
-        st.query_map([&inv.id], write_row)?
+        st.query_map(params![inv.id, generation], write_row)?
             .filter_map(Result::transpose)
             .collect::<rusqlite::Result<_>>()?
     };
     let mut n = 0;
     for w in rows {
-        if shows(inv, &w.op, w.created.as_deref()) {
+        if made_before(w.written_at, started_at) && shows(inv, &w.op, w.created.as_deref()) {
             n += tx.execute(
                 "UPDATE unifi_writes SET state = 'verified', verified_read_id = ?2, verified_observed_at = ?3
                  WHERE write_id = ?1",

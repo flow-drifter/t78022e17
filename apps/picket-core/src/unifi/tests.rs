@@ -74,7 +74,7 @@ fn site() -> SiteInventory {
             ClientInfo {
                 mac: mac(1),
                 network_id: Some("lan".into()),
-                groups: vec!["g-kids".into(), "g-unrelated".into()],
+                groups: vec!["g-adults".into(), "g-kids".into(), "g-unrelated".into()],
                 ..ClientInfo::default()
             },
             ClientInfo {
@@ -85,6 +85,12 @@ fn site() -> SiteInventory {
             ClientInfo {
                 mac: mac(3),
                 network_id: Some("iot".into()),
+                ..ClientInfo::default()
+            },
+            // An offline member, known only from the group.
+            ClientInfo {
+                mac: mac(9),
+                groups: vec!["g-kids".into()],
                 ..ClientInfo::default()
             },
         ],
@@ -100,13 +106,12 @@ fn site() -> SiteInventory {
             Group {
                 id: "g-kids".into(),
                 name: "Kids".into(),
-                // An offline member, known only from the group.
-                members: vec![mac(9)],
+                members: vec![mac(1), mac(9)],
             },
             Group {
                 id: "g-unrelated".into(),
                 name: "Printers".into(),
-                members: vec![],
+                members: vec![mac(1)],
             },
             Group {
                 id: "g-adults".into(),
@@ -126,7 +131,9 @@ fn site() -> SiteInventory {
 fn inputs(bindings: Vec<Binding>) -> Inputs {
     let inv = site();
     Inputs {
+        now: Timestamp::from_second(1_800_000_100).unwrap(),
         controller: Some(Controller {
+            generation: "gen1".into(),
             edge: "e1".into(),
             url: "https://unifi.example".into(),
             api_key_secret: "unifi_key".into(),
@@ -144,6 +151,7 @@ fn inputs(bindings: Vec<Binding>) -> Inputs {
                 read_id: "r1".into(),
                 observed_at: Timestamp::from_second(1_800_000_000).unwrap(),
                 adoption: true,
+                max_age_s: 3600,
                 inventory: Arc::new(inv),
             },
         )]
@@ -155,6 +163,7 @@ fn inputs(bindings: Vec<Binding>) -> Inputs {
 fn bind(id: &str, edge: &str, kind: BindingKind, object: &str, profile: &str, additional: bool) -> Binding {
     Binding {
         id: id.into(),
+        generation: "gen1".into(),
         edge: edge.into(),
         site: "s1".into(),
         kind,
@@ -225,11 +234,13 @@ fn renames_and_unrelated_memberships_keep_the_assignment() {
     inv.networks[0].name = "Home LAN".into();
     inv.clients[0].name = Some("Emma's tablet".into());
     inv.clients[1].groups.push("g-unrelated".into());
+    inv.groups[1].members.push(mac(2));
     i.snapshots.get_mut("s1").unwrap().inventory = Arc::new(inv);
     let after = issue(&i, &m, &m.edges["e1"]).unwrap();
     assert_eq!(before.lease.id, after.lease.id);
     // A newer read of the same content renews the lease and keeps the id.
     i.snapshots.get_mut("s1").unwrap().observed_at = Timestamp::from_second(1_800_000_600).unwrap();
+    i.now = Timestamp::from_second(1_800_000_700).unwrap();
     let renewed = issue(&i, &m, &m.edges["e1"]).unwrap();
     assert_eq!(renewed.lease.id, before.lease.id);
     assert_eq!(renewed.lease.expires_at, 1_800_000_600 + 3600);
@@ -242,23 +253,23 @@ fn a_replaced_object_is_never_bound_by_its_name() {
     let mut inv = site();
     // The group is deleted and another made under the same name.
     inv.groups[0].id = "g-kids-2".into();
-    inv.clients[0].groups = vec!["g-kids-2".into()];
+    inv.clients[0].groups = vec!["g-adults".into(), "g-kids-2".into(), "g-unrelated".into()];
     i.snapshots.get_mut("s1").unwrap().inventory = Arc::new(inv);
     let a = issue(&i, &m, &m.edges["e1"]).unwrap().assignment;
     assert!(a.clients.is_empty(), "{a:?}");
     let s1 = i.snapshots.get("s1");
     assert_eq!(
-        binding_state(&i.bindings[2], Some("s1"), s1, &m, &i.bindings),
+        binding_state(&i.bindings[2], Some("s1"), s1, &m, &i.bindings, Some("gen1")),
         BindingState::ObjectMissing
     );
     // An additional profile without the network's own doesn't apply.
     let lone = vec![bind("b2", "e1", BindingKind::Network, "lan", "kids", true)];
     assert_eq!(
-        binding_state(&lone[0], Some("s1"), s1, &m, &lone),
+        binding_state(&lone[0], Some("s1"), s1, &m, &lone, Some("gen1")),
         BindingState::NeedsNetworkProfile
     );
     assert_eq!(
-        binding_state(&lone[0], None, s1, &m, &lone),
+        binding_state(&lone[0], None, s1, &m, &lone, Some("gen1")),
         BindingState::SiteMismatch
     );
     assert!(misleading_name("Picket:Profile:kids", "home"));
@@ -395,6 +406,19 @@ fn bindings_are_checked() {
         check(body("e3", BindingKind::Network, "lan", "kids", false)),
         "not_integrated"
     );
+    let mut none = inputs(standard());
+    none.controller = None;
+    assert_eq!(
+        code(check_binding(
+            &body("e1", BindingKind::Network, "iot", "kids", false),
+            "x".into(),
+            &m,
+            &none,
+            &none.bindings,
+            "now"
+        )),
+        "no_controller"
+    );
     let mut with_ctag = body("e1", BindingKind::Network, "iot", "kids", false);
     with_ctag.ctag = Some("x".into());
     assert_eq!(check(with_ctag), "invalid");
@@ -503,6 +527,11 @@ fn controller_bodies_are_checked() {
             ..ok.clone()
         },
         ControllerBody {
+            pin_sha256: Some("ab".repeat(32)),
+            trust_store: Some("lan".into()),
+            ..ok.clone()
+        },
+        ControllerBody {
             refresh_s: Some(10),
             ..ok.clone()
         },
@@ -535,8 +564,11 @@ fn reads_show_writes() {
         add: vec!["g-kids".into()],
         remove: vec!["g-unrelated".into()],
     };
+    inv.groups[1].members.push(mac(2));
     assert!(!store::shows(&inv, &join, None));
     inv.groups[0].members.push(mac(2));
+    assert!(!store::shows(&inv, &join, None), "still in g-unrelated");
+    inv.groups[1].members.clear();
     assert!(store::shows(&inv, &join, None));
     let create = WriteOp::CreateGroup {
         kind: picket_api::unifi::GroupKind::DeviceTag,
@@ -549,4 +581,125 @@ fn reads_show_writes() {
         members: vec![],
     });
     assert!(store::shows(&inv, &create, Some("t-new")));
+    // Without the id the controller returned, a name proves nothing.
+    assert!(!store::shows(&inv, &create, None));
+}
+
+#[test]
+fn bindings_of_another_controller_generation_grant_nothing() {
+    let m = model();
+    let mut i = inputs(standard());
+    // The same site and object ids on a console put in place of the old one.
+    i.controller.as_mut().unwrap().generation = "gen2".into();
+    let a = issue(&i, &m, &m.edges["e1"]).unwrap().assignment;
+    assert!(a.networks.iter().all(|n| n.profile.is_none()), "{a:?}");
+    assert!(a.clients.is_empty() && a.devices.iter().all(|d| d.profiles.is_empty()));
+    assert_eq!(
+        binding_state(
+            &i.bindings[0],
+            Some("s1"),
+            i.snapshots.get("s1"),
+            &m,
+            &i.bindings,
+            Some("gen2")
+        ),
+        BindingState::ControllerChanged
+    );
+    assert_eq!(
+        binding_state(
+            &i.bindings[0],
+            Some("s1"),
+            i.snapshots.get("s1"),
+            &m,
+            &i.bindings,
+            None
+        ),
+        BindingState::ControllerChanged,
+        "nor with no controller"
+    );
+    // A binding confirmed under the new generation applies; its additional profiles still need
+    // the network's own profile of that generation.
+    i.bindings[1].generation = "gen2".into();
+    let a = issue(&i, &m, &m.edges["e1"]).unwrap().assignment;
+    assert!(a.networks[0].additional.is_empty(), "{a:?}");
+    i.bindings[0].generation = "gen2".into();
+    let a = issue(&i, &m, &m.edges["e1"]).unwrap().assignment;
+    assert_eq!(a.networks[0].profile.as_deref(), Some("home"));
+    assert_eq!(a.networks[0].additional, ["kids"]);
+}
+
+#[test]
+fn a_lease_is_never_renewed_by_a_longer_age_or_a_clock_set_back() {
+    let m = model();
+    let mut i = inputs(standard());
+    let first = issue(&i, &m, &m.edges["e1"]).unwrap();
+    assert_eq!(first.lease.expires_at, 1_800_000_000 + 3600);
+    // A longer maximum age applies to later reads, never to the snapshot in force.
+    i.controller.as_mut().unwrap().max_age_s = 86_400;
+    assert_eq!(
+        issue(&i, &m, &m.edges["e1"]).unwrap().lease.expires_at,
+        1_800_000_000 + 3600
+    );
+    // A shorter one applies at once.
+    i.controller.as_mut().unwrap().max_age_s = 900;
+    assert_eq!(
+        issue(&i, &m, &m.edges["e1"]).unwrap().lease.expires_at,
+        1_800_000_000 + 900
+    );
+    // Core's clock set back behind the snapshot: its age can't be told, so nothing is issued.
+    i.now = Timestamp::from_second(1_800_000_000 - 3600).unwrap();
+    assert!(issue(&i, &m, &m.edges["e1"]).is_none());
+    // The lease keeps the read's full time for activation.
+    assert_eq!(first.observed_at, Timestamp::from_second(1_800_000_000).unwrap());
+}
+
+#[test]
+fn disabled_networks_are_neither_offered_nor_assigned() {
+    let m = model();
+    let mut i = inputs(standard());
+    let mut inv = site();
+    inv.networks[1].enabled = false;
+    i.snapshots.get_mut("s1").unwrap().inventory = Arc::new(inv);
+    let a = issue(&i, &m, &m.edges["e1"]).unwrap().assignment;
+    let ids: Vec<&str> = a.networks.iter().map(|n| n.id.as_str()).collect();
+    assert_eq!(ids, ["lan"]);
+    let body = BindingBody {
+        id: None,
+        edge: "e1".into(),
+        kind: BindingKind::Network,
+        object: "iot".into(),
+        profile: "kids".into(),
+        additional: false,
+        ctag: None,
+    };
+    for object in ["iot", "wan1"] {
+        let r = check_binding(
+            &BindingBody {
+                object: object.into(),
+                ..body.clone()
+            },
+            "x".into(),
+            &m,
+            &i,
+            &i.bindings,
+            "now",
+        );
+        assert!(
+            matches!(r, Err(CoreError::ConflictCode("network_disabled", _))),
+            "{object}: {r:?}"
+        );
+    }
+    let mut b = bind("b9", "e1", BindingKind::Network, "iot", "kids", false);
+    b.generation = "gen1".into();
+    assert_eq!(
+        binding_state(
+            &b,
+            Some("s1"),
+            i.snapshots.get("s1"),
+            &m,
+            &i.bindings,
+            Some("gen1")
+        ),
+        BindingState::ObjectDisabled
+    );
 }

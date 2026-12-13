@@ -41,14 +41,35 @@ to that client. A later observation cannot establish an earlier location.
 Enable writes only when the API key has the required role on every configured
 site. If a read times out or a write is interrupted, inspect the object in
 UniFi and check the next complete read before retrying. Membership changes
-must preserve unrelated groups. A new object with the old name needs an
-explicit binding to its own ID. See the
+must preserve unrelated groups, and Picket changes only existing clients and
+devices, and only groups and tags bound to a profile. A new object with the
+old name needs an explicit binding to its own ID. A group or tag Picket creates
+counts as verified only by the ID the controller returned for it.
+
+A write is verified by a complete read that started after the edge made it,
+even when that read reaches Core before the edge reports the write. It is
+active on an edge only while that edge applies the current, unexpired
+assignment from a read that still shows it.
+
+## Replacing the controller
+
+Changing the designated edge, console URL, API key secret, trust store or pin
+starts a new controller generation, and so does removing the controller.
+Picket discards the old generation's snapshots and reads and refuses any read
+or write made under it. Bindings remain but grant nothing until you confirm
+each one again (`PUT unifi/bindings/{id}`) against the new console's
+snapshot, even when its site and object IDs match the old ones. Changing only
+writes, the refresh period or the maximum age keeps the generation. See the
 [capability checks](benchmarks/unifi-network-api.md) for version and permission
 limits.
 
 The normal reconciliation interval is five minutes. The proposed default
 maximum age for a complete assignment is 24 hours. A failed read must not
-extend that lifetime. A longer interval delays the response to access changes.
+extend that lifetime, and neither does a longer maximum age: it applies from
+the next complete read. A read that loses client groups, device tags or
+adoption state that the snapshot had leaves that snapshot in force until it
+expires. Core refuses a read dated ahead of its clock, and issues nothing from
+a snapshot dated ahead of it after its clock is set back. A longer interval delays the response to access changes.
 Use a shorter lifetime when prompt revocation is more important than
 continuity during an outage. A temporary permission has its own expiry.
 

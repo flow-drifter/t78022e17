@@ -630,6 +630,10 @@ impl Publisher {
                 .requests
                 .controller_writes
                 .clone_from(&es.requests.controller_writes);
+            manifest
+                .requests
+                .controller_refresh
+                .clone_from(&es.requests.controller_refresh);
             if manifest != p.manifest {
                 if let Some(c) = p.with_manifest(manifest, decision.clone()) {
                     return Some(c);
