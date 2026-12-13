@@ -81,6 +81,17 @@ fn forget_controller(tx: &Transaction<'_>) -> rusqlite::Result<()> {
     Ok(())
 }
 
+/// An in-place change of credentials or trust can point at another inventory even
+/// when the controller settings still name the same secret and trust store.
+pub fn credentials_changed(tx: &Transaction<'_>) -> rusqlite::Result<()> {
+    forget_controller(tx)?;
+    tx.execute(
+        "UPDATE unifi_controller SET generation = ?1 WHERE id = 1",
+        [format!("{:016x}", rand::random::<u64>())],
+    )?;
+    Ok(())
+}
+
 /// Sets the controller (`v.generation` is ignored): the generation stays when `v` is the same
 /// controller ([`same_controller`]), else a new one starts and the old one's snapshots and reads
 /// go, in one transaction. Returns the controller as stored.

@@ -55,6 +55,11 @@ assignment from a read that still shows it.
 
 Changing the designated edge, console URL, API key secret, trust store or pin
 starts a new controller generation, and so does removing the controller.
+Replacing the key value in Secrets has the same effect, even if the name
+stays the same. Changing the trust store's certificates or Mozilla roots also
+starts a new generation. Renaming the store keeps its existing approvals.
+Plan for DNS refusals while you confirm assignments and network policies.
+
 Picket discards the old generation's snapshots and reads and refuses any read
 or write made under it. Bindings remain but grant nothing until you confirm
 each one against the new console's snapshot, even when its site and object

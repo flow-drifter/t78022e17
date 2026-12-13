@@ -957,3 +957,46 @@ async fn thumbnails_use_local_content_and_ignore_supplied_urls() {
     assert_eq!(get(&c, &path).await.0, StatusCode::NOT_FOUND);
     assert_eq!(get(&c, "/unifi/icons/bad").await.0, StatusCode::NOT_FOUND);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn replacing_credentials_in_place_suspends_controller_approvals() {
+    let (c, e, _) = setup(json!({})).await;
+    let store = |name: &str, pem: &str| json!({"id":"private", "name":name, "pem":pem, "mozilla_roots":true});
+    put_entity(&c, "trust-stores", "private", store("A", "")).await;
+    let (st, v) = send_ui(&c, Method::PUT, "/unifi/controller",
+        Some(json!({"edge": e.id, "url": "https://console.example", "api_key_secret": "unifi_key", "trust_store":"private"}))).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    let old = generation(&c).await;
+    post_read(&c, &e, &read("r1", Timestamp::now(), true, true, "Emma")).await;
+    bind(
+        &c,
+        json!({"edge": e.id, "kind":"network","object":"lan","profile":"home"}),
+    )
+    .await;
+    put_entity(&c, "trust-stores", "private", store("B", "")).await;
+    assert_eq!(old, generation(&c).await);
+    let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+    let cert = rcgen::CertificateParams::new(vec!["console.example".to_owned()])
+        .unwrap()
+        .self_signed(&key)
+        .unwrap();
+    put_entity(&c, "trust-stores", "private", store("B", &cert.pem())).await;
+    let new = generation(&c).await;
+    assert_ne!(old, new);
+    assert!(get(&c, "/unifi/networks").await.1.as_array().unwrap().is_empty());
+    post_read(&c, &e, &read("r2", Timestamp::now(), true, true, "Emma")).await;
+    assert_eq!(
+        get(&c, "/unifi/bindings").await.1[0]["state"],
+        "controller_changed"
+    );
+    let (st, _) = send_ui(
+        &c,
+        Method::PUT,
+        "/secrets/unifi_key",
+        Some(json!({"value":"replacement"})),
+    )
+    .await;
+    assert!(st.is_success());
+    assert_ne!(new, generation(&c).await);
+    assert!(get(&c, "/unifi/networks").await.1.as_array().unwrap().is_empty());
+}

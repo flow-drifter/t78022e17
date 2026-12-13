@@ -919,6 +919,15 @@ pub fn write_sqs_queue(tx: &Transaction<'_>, q: &SqsQueueDef) -> Result<()> {
 }
 
 pub fn write_trust_store(tx: &Transaction<'_>, t: &TrustStoreDef) -> Result<()> {
+    let changes_controller_trust: bool = tx.query_row(
+        "SELECT EXISTS (SELECT 1 FROM trust_stores t JOIN unifi_controller u ON u.trust_store_id = t.id
+          WHERE t.id = ?1 AND (t.pem != ?2 OR t.mozilla_roots != ?3))",
+        params![t.id, t.pem, t.mozilla_roots],
+        |r| r.get(0),
+    )?;
+    if changes_controller_trust {
+        crate::unifi::store::credentials_changed(tx)?;
+    }
     tx.execute(
         "INSERT INTO trust_stores(id, name, pem, mozilla_roots) VALUES (?1, ?2, ?3, ?4)
          ON CONFLICT(id) DO UPDATE SET name = excluded.name, pem = excluded.pem,
@@ -1378,6 +1387,9 @@ pub fn set_secret(
             updated_at = excluded.updated_at",
         params![name, sealed, picket_api::ids::new_id64(), crate::util::ts(&now)],
     )?;
+    if crate::unifi::store::secret_in_use(tx, name)? {
+        crate::unifi::store::credentials_changed(tx)?;
+    }
     // Retire the affected feed providers' pools without resetting feed validators, and restart
     // the SQS polls whose proxy authenticates with it.
     let proxy_uses = "SELECT id FROM proxies

@@ -260,7 +260,7 @@ export function SecretsPage() {
       setName("");
       setValue("");
       setTried(false);
-      await Promise.all([qc.invalidateQueries({ queryKey: qk.secrets }), qc.invalidateQueries({ queryKey: qk.issues })]);
+      await Promise.all([qc.invalidateQueries({ queryKey: qk.secrets }), qc.invalidateQueries({ queryKey: qk.issues }), qc.invalidateQueries({ queryKey: ["unifi"] })]);
     });
   };
   const remove = (row: Row) => {
@@ -287,6 +287,9 @@ export function SecretsPage() {
             <Field label="Value" help="It cannot be read back once it is stored." error={tried ? problems.value : null} required>
               {(c) => <Input {...c} ref={valueInput} type="password" autoComplete="new-password" value={value} onChange={(e) => setValue(e.target.value)} />}
             </Field>
+            {replacing && status.data?.controller?.api_key_secret === name && (
+              <StatusText tone="attention">Replacing this UniFi key suspends DNS assignments and network policies. Confirm them in Networks after the next complete read.</StatusText>
+            )}
             <Button type="submit" disabled={busy}>
               {replacing ? "Replace value" : "Store secret"}
             </Button>
