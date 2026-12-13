@@ -79,8 +79,10 @@ that answers DNS, and it was working. The edge passes the approved
 The [live transfer](../edge-release.md) starts when the edge writes `pending.json`.
 A pending file alone cannot retire an install request. The updater acknowledges
 handoff after verifying and syncing every executable, publishing the version
-directory and storing the source's offline policy fingerprint. This happens
-before generating units or restarting. The edge records the request
+directory, storing the source's offline policy fingerprint, generating the
+new units and saving the rollback snapshot. A snapshot fault closes the
+socket without a receipt, so the edge backs off even for an explicit core
+request. The edge records the request
 on acknowledgement or on a terminal updater result. A restart during download
 leaves the request eligible for another attempt. If activation is interrupted
 after handoff, socket closure lets the serving edge change policy. The updater
@@ -111,14 +113,18 @@ the same release again.
   before asking the updater to authenticate anything.
 - A timeout, short transfer, corrupt payload, full disk or local I/O error during
   staging fails at `stage`. The same applies if the serving policy cannot yet
-  restart from disk. The edge retries with backoff, keeping the request ID.
+  restart from disk or the updater cannot capture the installed units and
+  save their rollback snapshot. No switch takes place. The edge retries with
+  backoff, keeping the request ID.
   The updater rechecks all retained executables and restarts an incomplete
   file from byte zero.
 - Only the installation lock owner writes results or retires requests. On a
   lock timeout the updater exits unsuccessfully and systemd retries. This keeps
   the previous run's confirmation visible to the candidate.
-- A unit or readiness failure rolls back locally. A duplicate request with a
-  terminal result leaves that result in place and does no work.
+- A failed unit generator or invalid unit output is a terminal `units` failure.
+  A failure while applying units or checking readiness rolls back locally.
+  A duplicate request with a terminal result leaves that result in place and
+  does no work.
 
 ## 3. Offline readiness (#684)
 

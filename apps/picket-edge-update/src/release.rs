@@ -111,14 +111,17 @@ fn receive(stream: &mut UnixStream, out: &mut File, mut remaining: u64, deadline
 pub(crate) fn restage(bin: &Dir, version: &str) -> io::Result<()> {
     if bin.lstat(version)?.is_some() {
         let dir = bin.subdir(version)?;
-        dir.file().set_permissions(Permissions::from_mode(0o700))?;
+        // If the rename fails, a later handoff can still reuse the published
+        // directory with its installed permissions.
         bin.rename(version, INCOMING)?;
+        dir.file().set_permissions(Permissions::from_mode(0o700))?;
         bin.sync()?;
     }
     Ok(())
 }
 
-/// Keep the socket open until restart so the source holds activation steady.
+/// The caller acknowledges over the returned socket once it has saved the
+/// rollback snapshot, then keeps it open until restart to hold activation steady.
 pub fn stage(
     bin: &Dir,
     sys: &dyn System,
@@ -167,7 +170,6 @@ pub fn stage(
         bin.sync()?;
     }
     bin.write_atomic(sys, HANDOFF, &serde_json::to_vec(&handoff)?, 0o640, (0, gid))?;
-    stream.write_all(&[u8::MAX])?;
     Ok((!existed, stream))
 }
 
