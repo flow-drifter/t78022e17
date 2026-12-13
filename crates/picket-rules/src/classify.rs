@@ -248,7 +248,8 @@ pub(crate) fn classify_adblock_with(line: &str, in_conditional: bool, strict: bo
 
 /// A network rule without its end-of-line comment: whitespace, `#`, then the rest of the line
 /// (`||x^$badfilter  # note` is `||x^$badfilter`). A `#` with no whitespace before it is rule text
-/// (`||x^#y`). urlfilter rejects such lines; Picket reads them as uBlock Origin does (PARITY.md §1).
+/// (`||x^#y`). urlfilter rejects such lines; Picket reads them as uBlock Origin does
+/// (`crates/picket-rules/PARITY.md`).
 fn strip_end_comment(line: &str) -> &str {
     line.match_indices('#')
         .map(|(i, _)| line.get(..i).unwrap_or(line))
