@@ -432,6 +432,7 @@ pub fn build(
     devices.dedup_by(|a, b| a.mac == b.mac);
     Assignment {
         site: snapshot.site.clone(),
+        generation: generation.to_owned(),
         adoption_known: snapshot.adoption,
         networks,
         clients: by_client

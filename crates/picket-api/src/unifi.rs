@@ -321,6 +321,10 @@ pub struct Group {
 #[serde(default)]
 pub struct Assignment {
     pub site: String,
+    /// The controller generation it was built under ([`ControllerConfig::generation`]): a new
+    /// controller reusing the site and object ids still issues another id, so a record's
+    /// assignment never names a revision of another controller.
+    pub generation: String,
     /// Devices report adoption ([`Capabilities::adoption`]); without it an adopted-looking
     /// device's assignment is refused.
     pub adoption_known: bool,
@@ -589,6 +593,11 @@ pub struct TopologyGap {
 pub struct Topology {
     /// Random per batch; compares for equality only.
     pub batch_id: String,
+    /// The controller generation the batch was read under ([`ControllerConfig::generation`]).
+    /// Core stores a batch only under the generation in force when it arrives, and keeps each
+    /// generation's history apart, so a new controller reusing site and MAC ids never joins
+    /// another's.
+    pub generation: String,
     pub site: String,
     /// The complete read whose active lists this batch's snapshot events come from, and its
     /// time: every client and device the read listed is as its last event says. `None` for a
@@ -624,6 +633,9 @@ impl Topology {
     pub fn check(&self) -> Result<(), String> {
         if !is_object_id(&self.batch_id) {
             return Err("batch_id: not an id".into());
+        }
+        if !is_object_id(&self.generation) {
+            return Err("generation: not an id".into());
         }
         if !is_object_id(&self.site) {
             return Err("site: not a controller id".into());
@@ -1255,6 +1267,7 @@ mod tests {
         };
         Assignment {
             site: "s1".into(),
+            generation: "g1".into(),
             adoption_known: true,
             networks: vec![
                 net("lan", "192.168.1.1/24", Some("home"), &["kids", "home"]),

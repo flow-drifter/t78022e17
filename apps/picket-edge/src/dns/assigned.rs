@@ -720,6 +720,7 @@ mod tests {
     fn assignment() -> Assignment {
         Assignment {
             site: "s1".into(),
+            generation: "g1".into(),
             adoption_known: true,
             networks: vec![
                 net(

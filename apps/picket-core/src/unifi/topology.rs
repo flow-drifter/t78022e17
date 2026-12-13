@@ -9,8 +9,13 @@
 //! - **Retention** (`crate::retention`): rows older than the query-log window go, except each
 //!   MAC's last one before it, its state at the window's start. Nothing outlives the window but
 //!   that state and the contexts alerts keep.
-//! - **Join** ([`context_at`]): on the record's edge (its site from the assignment it names,
-//!   else the one in force at its time), its MAC and its time. Only rows at or before the
+//! - **Generations**: a batch is stored only under the controller generation in force when it
+//!   arrives (checked in the storing transaction), and rows, spans and gaps keep it. Every join
+//!   stays within one generation, so a new controller reusing site and MAC ids never joins
+//!   another's history.
+//! - **Join** ([`context_at`]): on the record's edge, the generation and site of the assignment
+//!   it names (never one guessed from its time: a record without a stored assignment has the
+//!   explicit gap `no_assignment` or `assignment_unknown`), its MAC and its time. Only rows at or before the
 //!   record's time count: a later position never establishes an earlier location. The MAC is
 //!   the one the edge saw on ingress (`identity: observed`), else the one MAC whose snapshot at
 //!   the time held the source address on the record's network (`inferred`); an address several
@@ -161,14 +166,23 @@ pub async fn ingest(
         .db
         .write(move |c| {
             let tx = c.transaction()?;
+            // Read under a controller since replaced: the edge reads again under the new one.
+            if super::store::generation(&tx)?.as_deref() != Some(t.generation.as_str()) {
+                return Ok::<_, CoreError>(None);
+            }
             let ack = store_batch(&tx, &t, now.as_millisecond())?;
-            enrich_in(&tx, &t.site, now.as_millisecond())?;
+            enrich_in(&tx, &t.generation, &t.site, now.as_millisecond())?;
             tx.commit()?;
-            Ok::<_, CoreError>(ack)
+            Ok(Some(ack))
         })
         .await
     {
-        Ok(ack) => (StatusCode::OK, Json(ack)).into_response(),
+        Ok(Some(ack)) => (StatusCode::OK, Json(ack)).into_response(),
+        Ok(None) => error(
+            StatusCode::CONFLICT,
+            "stale_generation",
+            "the topology was read under a UniFi controller since replaced",
+        ),
         Err(e) => {
             tracing::warn!(edge = %peer.edge_id, error = %e, "a UniFi topology batch wasn't stored; the edge sends it again");
             error(StatusCode::SERVICE_UNAVAILABLE, "unavailable", e.to_string())
@@ -242,13 +256,21 @@ impl Row {
     }
 }
 
+/// A controller generation and one of its sites: what every topology row, span and gap
+/// belongs to.
+#[derive(Clone, Copy, Debug)]
+pub struct Scope<'a> {
+    pub generation: &'a str,
+    pub site: &'a str,
+}
+
 /// `mac`'s last row at or before `at_ms` (the later of two at one time).
-pub fn state_at(c: &Connection, site: &str, mac: &str, at_ms: i64) -> rusqlite::Result<Option<Row>> {
+pub fn state_at(c: &Connection, s: Scope<'_>, mac: &str, at_ms: i64) -> rusqlite::Result<Option<Row>> {
     c.prepare_cached(&format!(
-        "SELECT {ROW_COLS} FROM unifi_topology WHERE site_id = ?1 AND mac = ?2 AND at_ms <= ?3
+        "SELECT {ROW_COLS} FROM unifi_topology WHERE generation = ?1 AND site_id = ?2 AND mac = ?3 AND at_ms <= ?4
          ORDER BY at_ms DESC, id DESC LIMIT 1"
     ))?
-    .query_row(params![site, mac, at_ms], row)
+    .query_row(params![s.generation, s.site, mac, at_ms], row)
     .optional()
 }
 
@@ -265,12 +287,18 @@ pub fn store_batch(c: &Connection, t: &Topology, now_ms: i64) -> rusqlite::Resul
         ..Default::default()
     };
     let received = ts_ms(now_ms);
+    let scope = Scope {
+        generation: &t.generation,
+        site: &t.site,
+    };
     let mut events: Vec<&TopologyEvent> = t.events.iter().collect();
     events.sort_by_key(|e| e.at_ms);
     for e in events {
         let known = c
-            .prepare_cached("SELECT 1 FROM unifi_topology WHERE site_id = ?1 AND event_key = ?2")?
-            .exists(params![t.site, e.key])?;
+            .prepare_cached(
+                "SELECT 1 FROM unifi_topology WHERE generation = ?1 AND site_id = ?2 AND event_key = ?3",
+            )?
+            .exists(params![t.generation, t.site, e.key])?;
         if known {
             ack.duplicates += 1;
             continue;
@@ -295,7 +323,7 @@ pub fn store_batch(c: &Connection, t: &Topology, now_ms: i64) -> rusqlite::Resul
             .iter()
             .map(|ip| picket_rules::ip::canonical_ip(*ip).to_string())
             .collect();
-        if let Some(prev) = state_at(c, &t.site, &e.mac, e.at_ms)?
+        if let Some(prev) = state_at(c, scope, &e.mac, e.at_ms)?
             && prev.same_place(&new)
             && (ips.is_empty() || ips_of(c, prev.id)? == ips)
             && !e.clock_ahead
@@ -304,11 +332,12 @@ pub fn store_batch(c: &Connection, t: &Topology, now_ms: i64) -> rusqlite::Resul
             continue;
         }
         c.prepare_cached(
-            "INSERT INTO unifi_topology(site_id, event_key, at_ms, at, mac, kind, source, device, name,
+            "INSERT INTO unifi_topology(generation, site_id, event_key, at_ms, at, mac, kind, source, device, name,
                 network_id, wired, switch_mac, port, ap_mac, essid, clock_ahead, received_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)",
         )?
         .execute(params![
+            t.generation,
             t.site,
             e.key,
             e.at_ms,
@@ -335,35 +364,44 @@ pub fn store_batch(c: &Connection, t: &Topology, now_ms: i64) -> rusqlite::Resul
         ack.stored += 1;
     }
     if let Some(at) = t.snapshot_ms {
-        add_span(c, &t.site, "snapshot", at, at, SNAPSHOT_GAP_MS)?;
+        add_span(c, scope, "snapshot", at, at, SNAPSHOT_GAP_MS)?;
     }
     if let (Some(from), Some(to)) = (t.history_from_ms, t.history_to_ms) {
-        add_span(c, &t.site, "history", from, to, 0)?;
+        add_span(c, scope, "history", from, to, 0)?;
     }
     for g in &t.gaps {
         let exists = c
             .prepare_cached(
-                "SELECT 1 FROM unifi_topology_gaps WHERE site_id = ?1 AND from_ms = ?2 AND to_ms = ?3 AND reason = ?4",
+                "SELECT 1 FROM unifi_topology_gaps WHERE generation = ?1 AND site_id = ?2 AND from_ms = ?3 AND to_ms = ?4
+                   AND reason = ?5",
             )?
-            .exists(params![t.site, g.from_ms, g.to_ms, g.reason])?;
+            .exists(params![t.generation, t.site, g.from_ms, g.to_ms, g.reason])?;
         if !exists {
             c.prepare_cached(
-                "INSERT INTO unifi_topology_gaps(site_id, from_ms, to_ms, to_at, reason) VALUES (?1, ?2, ?3, ?4, ?5)",
+                "INSERT INTO unifi_topology_gaps(generation, site_id, from_ms, to_ms, to_at, reason)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
             )?
-            .execute(params![t.site, g.from_ms, g.to_ms, ts_ms(g.to_ms), g.reason])?;
+            .execute(params![
+                t.generation,
+                t.site,
+                g.from_ms,
+                g.to_ms,
+                ts_ms(g.to_ms),
+                g.reason
+            ])?;
         }
     }
     Ok(ack)
 }
 
-/// Adds `[from, to]` to `site`'s spans of `kind`, merged with every span within `join` of it.
-fn add_span(c: &Connection, site: &str, kind: &str, from: i64, to: i64, join: i64) -> rusqlite::Result<()> {
+/// Adds `[from, to]` to the scope's spans of `kind`, merged with every span within `join` of it.
+fn add_span(c: &Connection, s: Scope<'_>, kind: &str, from: i64, to: i64, join: i64) -> rusqlite::Result<()> {
     let near: Vec<(i64, i64, i64)> = c
         .prepare_cached(
             "SELECT id, from_ms, to_ms FROM unifi_topology_spans
-             WHERE site_id = ?1 AND kind = ?2 AND to_ms >= ?3 - ?5 AND from_ms <= ?4 + ?5",
+             WHERE generation = ?1 AND site_id = ?2 AND kind = ?3 AND to_ms >= ?4 - ?6 AND from_ms <= ?5 + ?6",
         )?
-        .query_map(params![site, kind, from, to, join], |r| {
+        .query_map(params![s.generation, s.site, kind, from, to, join], |r| {
             Ok((r.get(0)?, r.get(1)?, r.get(2)?))
         })?
         .collect::<rusqlite::Result<_>>()?;
@@ -375,25 +413,27 @@ fn add_span(c: &Connection, site: &str, kind: &str, from: i64, to: i64, join: i6
             .execute([id])?;
     }
     c.prepare_cached(
-        "INSERT INTO unifi_topology_spans(site_id, kind, from_ms, to_ms, to_at) VALUES (?1, ?2, ?3, ?4, ?5)",
+        "INSERT INTO unifi_topology_spans(generation, site_id, kind, from_ms, to_ms, to_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
     )?
-    .execute(params![site, kind, lo, hi, ts_ms(hi)])?;
+    .execute(params![s.generation, s.site, kind, lo, hi, ts_ms(hi)])?;
     Ok(())
 }
 
-fn covered(c: &Connection, site: &str, at_ms: i64) -> rusqlite::Result<bool> {
+fn covered(c: &Connection, s: Scope<'_>, at_ms: i64) -> rusqlite::Result<bool> {
     c.prepare_cached(
-        "SELECT 1 FROM unifi_topology_spans WHERE site_id = ?1 AND from_ms <= ?2 AND to_ms >= ?2",
+        "SELECT 1 FROM unifi_topology_spans WHERE generation = ?1 AND site_id = ?2 AND from_ms <= ?3 AND to_ms >= ?3",
     )?
-    .exists(params![site, at_ms])
+    .exists(params![s.generation, s.site, at_ms])
 }
 
-fn gap_at(c: &Connection, site: &str, at_ms: i64) -> rusqlite::Result<Option<String>> {
+fn gap_at(c: &Connection, s: Scope<'_>, at_ms: i64) -> rusqlite::Result<Option<String>> {
     c.prepare_cached(
-        "SELECT reason FROM unifi_topology_gaps WHERE site_id = ?1 AND from_ms <= ?2 AND to_ms >= ?2
+        "SELECT reason FROM unifi_topology_gaps WHERE generation = ?1 AND site_id = ?2 AND from_ms <= ?3
+           AND to_ms >= ?3
          ORDER BY to_ms - from_ms DESC LIMIT 1",
     )?
-    .query_row(params![site, at_ms], |r| r.get(0))
+    .query_row(params![s.generation, s.site, at_ms], |r| r.get(0))
     .optional()
 }
 
@@ -459,6 +499,10 @@ pub struct Hop {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, JsonSchema)]
 pub struct DeviceContext {
     pub edge: String,
+    /// The controller generation of the assignment the record names: what the join stayed in.
+    #[serde(skip)]
+    #[schemars(skip)]
+    pub generation: Option<String>,
     /// The UniFi site (controller id) the edge served; null when it served none.
     pub site: Option<String>,
     /// The record's time.
@@ -494,7 +538,8 @@ pub struct DeviceContext {
     /// Others on its wired port then, at most `unifi::MAX_NEIGHBOURS`.
     pub neighbours: Vec<Neighbour>,
     /// Why the time isn't covered: `truncated`, `unsupported`, `backfill_bound` (the edge's
-    /// reasons), `not_observed` (no read covers it), `no_site`, `no_identity`.
+    /// reasons), `not_observed` (no read covers it), `no_assignment` (the record names no
+    /// assignment), `assignment_unknown` (core no longer keeps the one it names), `no_identity`.
     pub gap: Option<String>,
     /// `address_reused`, `clock_ambiguous`, `disconnected`, `neighbours_truncated`.
     pub flags: Vec<String>,
@@ -555,32 +600,27 @@ impl Facts {
     }
 }
 
-/// The site the record's edge served at its time: the one of the assignment it names, else the
-/// last assignment issued to the edge at or before then.
-pub fn site_of(c: &Connection, f: &Facts) -> rusqlite::Result<Option<String>> {
-    if let Some(a) = &f.assignment
-        && let Some(s) = c
-            .prepare_cached(
-                "SELECT site_id FROM unifi_assignments WHERE edge_id = ?1 AND assignment_id = ?2",
-            )?
-            .query_row(params![f.edge, a], |r| r.get(0))
-            .optional()?
-    {
-        return Ok(Some(s));
-    }
-    c.prepare_cached(
-        "SELECT site_id FROM unifi_assignments WHERE edge_id = ?1 AND created_at <= ?2
-         ORDER BY created_at DESC LIMIT 1",
+/// The controller generation and site of the assignment the record names, on its edge; else
+/// the gap: `no_assignment` (it names none) or `assignment_unknown` (core doesn't keep it). The
+/// site is never guessed from the record's time: an assignment issued near it may be another
+/// controller's, or not the one the edge applied.
+pub fn scope_of(c: &Connection, f: &Facts) -> rusqlite::Result<Result<(String, String), &'static str>> {
+    let Some(a) = &f.assignment else {
+        return Ok(Err("no_assignment"));
+    };
+    Ok(c.prepare_cached(
+        "SELECT generation, site_id FROM unifi_assignments WHERE edge_id = ?1 AND assignment_id = ?2",
     )?
-    .query_row(params![f.edge, f.at], |r| r.get(0))
-    .optional()
+    .query_row(params![f.edge, a], |r| Ok((r.get(0)?, r.get(1)?)))
+    .optional()?
+    .ok_or("assignment_unknown"))
 }
 
 /// The one MAC whose snapshot at `at_ms` held `ip` (on `network`, when known); `Err(())` when
 /// several did.
 fn mac_for_addr(
     c: &Connection,
-    site: &str,
+    s: Scope<'_>,
     ip: &str,
     network: Option<&str>,
     at_ms: i64,
@@ -588,19 +628,21 @@ fn mac_for_addr(
     let candidates: Vec<String> = c
         .prepare_cached(
             "SELECT DISTINCT t.mac FROM unifi_topology_ips i JOIN unifi_topology t ON t.id = i.topology_id
-             WHERE i.ip = ?1 AND t.site_id = ?2 AND t.at_ms <= ?3 LIMIT ?4",
+             WHERE i.ip = ?1 AND t.generation = ?2 AND t.site_id = ?3 AND t.at_ms <= ?4 LIMIT ?5",
         )?
-        .query_map(params![ip, site, at_ms, MAX_CANDIDATES], |r| r.get(0))?
+        .query_map(params![ip, s.generation, s.site, at_ms, MAX_CANDIDATES], |r| {
+            r.get(0)
+        })?
         .collect::<rusqlite::Result<_>>()?;
     let mut found = Vec::new();
     for m in candidates {
         // Its last snapshot at the time, and nothing after it saying it left.
         let snap = c
             .prepare_cached(&format!(
-                "SELECT {ROW_COLS} FROM unifi_topology WHERE site_id = ?1 AND mac = ?2 AND at_ms <= ?3
-                 AND source = 'snapshot' ORDER BY at_ms DESC, id DESC LIMIT 1"
+                "SELECT {ROW_COLS} FROM unifi_topology WHERE generation = ?1 AND site_id = ?2 AND mac = ?3
+                 AND at_ms <= ?4 AND source = 'snapshot' ORDER BY at_ms DESC, id DESC LIMIT 1"
             ))?
-            .query_row(params![site, m, at_ms], row)
+            .query_row(params![s.generation, s.site, m, at_ms], row)
             .optional()?;
         let Some(snap) = snap else { continue };
         if !snap.connected() || !ips_of(c, snap.id)?.contains(ip) {
@@ -609,7 +651,7 @@ fn mac_for_addr(
         if network.is_some() && snap.network.as_deref().is_some_and(|n| Some(n) != network) {
             continue;
         }
-        if state_at(c, site, &m, at_ms)?.is_some_and(|s| !s.connected()) {
+        if state_at(c, s, &m, at_ms)?.is_some_and(|s| !s.connected()) {
             continue;
         }
         found.push(m);
@@ -623,10 +665,11 @@ fn mac_for_addr(
 
 /// The record's device context at its time (module docs).
 pub fn context_at(c: &Connection, f: &Facts, now: &str) -> rusqlite::Result<DeviceContext> {
-    let site = site_of(c, f)?;
+    let scope = scope_of(c, f)?;
     let mut ctx = DeviceContext {
         edge: f.edge.clone(),
-        site: site.clone(),
+        generation: scope.as_ref().ok().map(|(g, _)| g.clone()),
+        site: scope.as_ref().ok().map(|(_, s)| s.clone()),
         at: f.at.clone(),
         record: f.record.clone(),
         source_addr: f.source_addr.clone(),
@@ -654,14 +697,21 @@ pub fn context_at(c: &Connection, f: &Facts, now: &str) -> rusqlite::Result<Devi
         }
         (None, None) => None,
     };
-    let Some(site) = site else {
-        ctx.gap = Some("no_site".into());
-        ctx.confidence = confidence(ctx.identity, ctx.location);
-        return Ok(ctx);
+    let (generation, site) = match scope {
+        Ok(s) => s,
+        Err(gap) => {
+            ctx.gap = Some(gap.into());
+            ctx.confidence = confidence(ctx.identity, ctx.location);
+            return Ok(ctx);
+        }
+    };
+    let sc = Scope {
+        generation: &generation,
+        site: &site,
     };
     let mac = match mac {
         Some(m) => Some(m),
-        None => match mac_for_addr(c, &site, &f.source_addr, f.network.as_deref(), f.at_ms)? {
+        None => match mac_for_addr(c, sc, &f.source_addr, f.network.as_deref(), f.at_ms)? {
             Ok(Some(m)) => {
                 ctx.identity = Identity::Inferred;
                 Some(m)
@@ -679,13 +729,14 @@ pub fn context_at(c: &Connection, f: &Facts, now: &str) -> rusqlite::Result<Devi
         ctx.flags = flags.into_iter().map(str::to_owned).collect();
         return Ok(ctx);
     };
-    let now_row = state_at(c, &site, &mac, f.at_ms)?;
+    let now_row = state_at(c, sc, &mac, f.at_ms)?;
     // Disagreeing events too close to the record to order against it.
     let close: Vec<Row> = c
         .prepare_cached(&format!(
-            "SELECT {ROW_COLS} FROM unifi_topology WHERE site_id = ?1 AND mac = ?2 AND at_ms > ?3 - ?4 AND at_ms <= ?3 + ?4"
+            "SELECT {ROW_COLS} FROM unifi_topology WHERE generation = ?1 AND site_id = ?2 AND mac = ?3
+               AND at_ms > ?4 - ?5 AND at_ms <= ?4 + ?5"
         ))?
-        .query_map(params![site, mac, f.at_ms, CLOCK_TOLERANCE_MS], row)?
+        .query_map(params![generation, site, mac, f.at_ms, CLOCK_TOLERANCE_MS], row)?
         .collect::<rusqlite::Result<_>>()?;
     if close
         .iter()
@@ -695,7 +746,7 @@ pub fn context_at(c: &Connection, f: &Facts, now: &str) -> rusqlite::Result<Devi
         flags.insert("clock_ambiguous");
     }
     let Some(mut at) = now_row else {
-        ctx.gap = Some(gap_at(c, &site, f.at_ms)?.unwrap_or_else(|| "not_observed".into()));
+        ctx.gap = Some(gap_at(c, sc, f.at_ms)?.unwrap_or_else(|| "not_observed".into()));
         ctx.flags = flags.into_iter().map(str::to_owned).collect();
         ctx.confidence = confidence(ctx.identity, ctx.location);
         return Ok(ctx);
@@ -706,19 +757,19 @@ pub fn context_at(c: &Connection, f: &Facts, now: &str) -> rusqlite::Result<Devi
         // Its last place before it left.
         if let Some(before) = c
             .prepare_cached(&format!(
-                "SELECT {ROW_COLS} FROM unifi_topology WHERE site_id = ?1 AND mac = ?2 AND at_ms <= ?3
-                 AND kind != 'disconnected' ORDER BY at_ms DESC, id DESC LIMIT 1"
+                "SELECT {ROW_COLS} FROM unifi_topology WHERE generation = ?1 AND site_id = ?2 AND mac = ?3
+                 AND at_ms <= ?4 AND kind != 'disconnected' ORDER BY at_ms DESC, id DESC LIMIT 1"
             ))?
-            .query_row(params![site, mac, f.at_ms], row)
+            .query_row(params![generation, site, mac, f.at_ms], row)
             .optional()?
         {
             at = before;
         }
-    } else if covered(c, &site, f.at_ms)? {
+    } else if covered(c, sc, f.at_ms)? {
         ctx.location = Location::Observed;
     } else {
         ctx.location = Location::Stale;
-        ctx.gap = Some(gap_at(c, &site, f.at_ms)?.unwrap_or_else(|| "not_observed".into()));
+        ctx.gap = Some(gap_at(c, sc, f.at_ms)?.unwrap_or_else(|| "not_observed".into()));
     }
     ctx.name = at.name.clone();
     ctx.device = Some(at.device);
@@ -735,10 +786,10 @@ pub fn context_at(c: &Connection, f: &Facts, now: &str) -> rusqlite::Result<Devi
     if let (Some(sw), Some(port)) = (&at.switch_mac, at.port) {
         let candidates: Vec<String> = c
             .prepare_cached(
-                "SELECT DISTINCT mac FROM unifi_topology WHERE site_id = ?1 AND switch_mac = ?2 AND port = ?3
-                 AND at_ms <= ?4 AND mac != ?5 ORDER BY mac LIMIT ?6",
+                "SELECT DISTINCT mac FROM unifi_topology WHERE generation = ?1 AND site_id = ?2 AND switch_mac = ?3
+                 AND port = ?4 AND at_ms <= ?5 AND mac != ?6 ORDER BY mac LIMIT ?7",
             )?
-            .query_map(params![site, sw, port, f.at_ms, mac, MAX_CANDIDATES], |r| {
+            .query_map(params![generation, site, sw, port, f.at_ms, mac, MAX_CANDIDATES], |r| {
                 r.get(0)
             })?
             .collect::<rusqlite::Result<_>>()?;
@@ -746,7 +797,7 @@ pub fn context_at(c: &Connection, f: &Facts, now: &str) -> rusqlite::Result<Devi
             flags.insert("neighbours_truncated");
         }
         for m in candidates {
-            let Some(s) = state_at(c, &site, &m, f.at_ms)? else {
+            let Some(s) = state_at(c, sc, &m, f.at_ms)? else {
                 continue;
             };
             if s.connected() && s.switch_mac.as_deref() == Some(sw.as_str()) && s.port == Some(port) {
@@ -773,7 +824,7 @@ pub fn context_at(c: &Connection, f: &Facts, now: &str) -> rusqlite::Result<Devi
         if ctx.parents.len() >= MAX_PARENTS || !seen.insert(m.clone()) {
             break;
         }
-        let s = state_at(c, &site, &m, f.at_ms)?;
+        let s = state_at(c, sc, &m, f.at_ms)?;
         ctx.parents.push(Hop {
             mac: m,
             name: s.as_ref().and_then(|s| s.name.clone()),
@@ -840,9 +891,9 @@ fn save(c: &Connection, alert_id: i64, f: &Facts, ctx: &DeviceContext) -> rusqli
         "INSERT OR REPLACE INTO alert_device_context(alert_id, edge_id, site_id, at, at_ms, record_id, source_addr,
             mac, device_key, network_id, assignment_id, profile_id, selected, refusal, ctags, identity, location,
             name, device, wired, switch_mac, port, ap_mac, essid, located_at_ms, gap_reason, flags,
-            enrich_until_ms, resolved_at)
+            enrich_until_ms, resolved_at, generation)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20,
-            ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29)",
+            ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30)",
     )?
     .execute(params![
         alert_id,
@@ -874,6 +925,7 @@ fn save(c: &Connection, alert_id: i64, f: &Facts, ctx: &DeviceContext) -> rusqli
         join_list(&ctx.flags),
         enrich,
         ctx.resolved_at,
+        ctx.generation,
     ])?;
     c.prepare_cached("DELETE FROM alert_device_neighbours WHERE alert_id = ?1")?
         .execute([alert_id])?;
@@ -921,7 +973,7 @@ pub fn load(c: &Connection, alert_id: i64) -> rusqlite::Result<Option<DeviceCont
         .prepare_cached(
             "SELECT edge_id, site_id, at, record_id, source_addr, mac, device_key, network_id, assignment_id,
                 profile_id, selected, refusal, ctags, identity, location, name, device, wired, switch_mac, port,
-                ap_mac, essid, located_at_ms, gap_reason, flags, resolved_at
+                ap_mac, essid, located_at_ms, gap_reason, flags, resolved_at, generation
              FROM alert_device_context WHERE alert_id = ?1",
         )?
         .query_row([alert_id], |r| {
@@ -963,6 +1015,7 @@ pub fn load(c: &Connection, alert_id: i64) -> rusqlite::Result<Option<DeviceCont
                 gap: r.get(23)?,
                 flags: split_list(r.get(24)?),
                 resolved_at: r.get(25)?,
+                generation: r.get(26)?,
                 ..Default::default()
             })
         })
@@ -995,23 +1048,24 @@ pub fn load(c: &Connection, alert_id: i64) -> rusqlite::Result<Option<DeviceCont
     Ok(Some(ctx))
 }
 
-/// Late enrichment (module docs): alerts of `site` whose context isn't `observed` yet are worked
-/// out again from evidence at or before their time, at most [`ENRICH_BATCH`] per call; past
-/// [`ENRICH_MS`] they keep what they have.
-pub fn enrich_in(c: &Connection, site: &str, now_ms: i64) -> rusqlite::Result<usize> {
+/// Late enrichment (module docs): alerts of `site` under `generation` whose context isn't
+/// `observed` yet are worked out again from evidence at or before their time, at most
+/// [`ENRICH_BATCH`] per call; past [`ENRICH_MS`] they keep what they have.
+pub fn enrich_in(c: &Connection, generation: &str, site: &str, now_ms: i64) -> rusqlite::Result<usize> {
     let now = ts_ms(now_ms);
     c.prepare_cached(
-        "UPDATE alert_device_context SET enrich_until_ms = NULL WHERE site_id = ?1 AND enrich_until_ms < ?2",
+        "UPDATE alert_device_context SET enrich_until_ms = NULL
+         WHERE generation = ?1 AND site_id = ?2 AND enrich_until_ms < ?3",
     )?
-    .execute(params![site, now_ms])?;
+    .execute(params![generation, site, now_ms])?;
     let rows: Vec<(i64, Facts, String)> = c
         .prepare_cached(
             "SELECT alert_id, edge_id, at, at_ms, record_id, source_addr, mac, device_key, network_id,
                 assignment_id, profile_id, selected, refusal, ctags, identity
-             FROM alert_device_context WHERE site_id = ?1 AND enrich_until_ms IS NOT NULL
-             ORDER BY at_ms LIMIT ?2",
+             FROM alert_device_context WHERE generation = ?1 AND site_id = ?2 AND enrich_until_ms IS NOT NULL
+             ORDER BY at_ms LIMIT ?3",
         )?
-        .query_map(params![site, ENRICH_BATCH], |r| {
+        .query_map(params![generation, site, ENRICH_BATCH], |r| {
             Ok((
                 r.get(0)?,
                 Facts {
