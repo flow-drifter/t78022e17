@@ -703,6 +703,38 @@ fn labelled(others: &[&Rule]) -> Option<ControllerError> {
     })
 }
 
+/// Report the matching rule and conflicts without adopting or changing any rule.
+fn check_only(intent: &NatIntent, own: Option<&Rule>, others: &[&Rule], mut res: NatResult) -> NatResult {
+    let matched = intent.target.and_then(|t| {
+        others
+            .iter()
+            .find(|r| r.is_wanted(intent, t))
+            .map(|r| r.id.clone())
+    });
+
+    let conflicting: Vec<&Rule> = others
+        .iter()
+        .copied()
+        .filter(|r| Some(&r.id) != matched.as_ref())
+        .collect();
+    res.conflicts = conflicting.iter().map(|r| r.id.clone()).collect();
+    res.error = labelled(&conflicting);
+    let own_ok = matches!((own, intent.target), (Some(r), Some(t)) if r.is_wanted(intent, t));
+    res.state = if !res.conflicts.is_empty() {
+        NatState::Conflict
+    } else if own_ok {
+        NatState::Verified
+    } else if matched.is_some() {
+        NatState::Present
+    } else if intent.target.is_none() {
+        NatState::NoTarget
+    } else {
+        NatState::Missing
+    };
+    res.matched = matched;
+    res
+}
+
 /// One intent against its site's rules (`name`: the site's path name). `rules` is refreshed by
 /// a write's read-back.
 async fn one(
@@ -754,36 +786,8 @@ async fn one(
         .iter()
         .filter(|r| !ours.contains(&r.id) && r.touches(&intent.network, intent.family))
         .collect();
-    let matched = intent.target.and_then(|t| {
-        others
-            .iter()
-            .find(|r| r.is_wanted(intent, t))
-            .map(|r| r.id.clone())
-    });
-
     if intent.mode != RedirectMode::Manage {
-        // Check: read only. A rule Picket owns is reported, never changed or adopted further.
-        let conflicting: Vec<&Rule> = others
-            .iter()
-            .copied()
-            .filter(|r| Some(&r.id) != matched.as_ref())
-            .collect();
-        res.conflicts = conflicting.iter().map(|r| r.id.clone()).collect();
-        res.error = labelled(&conflicting);
-        let own_ok = matches!((&own, intent.target), (Some((_, r)), Some(t)) if r.is_wanted(intent, t));
-        res.matched.clone_from(&matched);
-        res.state = if !res.conflicts.is_empty() {
-            NatState::Conflict
-        } else if own_ok {
-            NatState::Verified
-        } else if matched.is_some() {
-            NatState::Present
-        } else if intent.target.is_none() {
-            NatState::NoTarget
-        } else {
-            NatState::Missing
-        };
-        return res;
+        return check_only(intent, own.as_ref().map(|(_, rule)| rule), &others, res);
     }
 
     res.conflicts = others.iter().map(|r| r.id.clone()).collect();
