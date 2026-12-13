@@ -29,6 +29,8 @@ pub const MAX_ADDRESSES: usize = 65_536;
 const RESYNC: Duration = Duration::from_secs(300);
 /// How long a full dump may take.
 const DUMP_TIMEOUT: Duration = Duration::from_secs(30);
+/// Fewest seconds between re-reads asked for by [`Neighbours::nudge`].
+pub const REREAD_EVERY: Duration = Duration::from_secs(2);
 
 /// `aa:bb:cc:dd:ee:ff`.
 pub fn format_mac(m: &Mac) -> String {
@@ -107,6 +109,8 @@ pub struct Neighbours {
     /// table record their departures and store the new table under this lock, so a read under
     /// it sees the two agree.
     departed: std::sync::Mutex<Departed>,
+    /// A re-read asked for ([`Self::nudge`]).
+    reread: tokio::sync::Notify,
 }
 
 /// The owners of addresses that left the table, each with the order it left in, bounded as the
@@ -150,6 +154,7 @@ impl Neighbours {
             events: broadcast::channel(1024).0,
             available: AtomicBool::new(false),
             departed: std::sync::Mutex::new(Departed::default()),
+            reread: tokio::sync::Notify::new(),
         })
     }
 
@@ -185,6 +190,13 @@ impl Neighbours {
             .get(mac)
             .map(|s| s.iter().copied().collect())
             .unwrap_or_default()
+    }
+
+    /// Asks the watch to re-read the table soon: a source the query path couldn't verify may
+    /// have an entry a missed message left out. At most one re-read per [`REREAD_EVERY`]; the
+    /// call itself takes no lock and allocates nothing.
+    pub fn nudge(&self) {
+        self.reread.notify_one();
     }
 
     /// Whether the netlink watch is running.
@@ -320,8 +332,15 @@ impl Neighbours {
         self.dump(&handle).await?;
         self.available.store(true, Relaxed);
         let mut resync = tokio::time::interval_at(tokio::time::Instant::now() + RESYNC, RESYNC);
+        let mut last_dump = tokio::time::Instant::now();
         loop {
             tokio::select! {
+                () = self.reread.notified() => {
+                    // Asked for: at most one re-read per REREAD_EVERY, the rest coalesce.
+                    tokio::time::sleep_until(last_dump + REREAD_EVERY).await;
+                    self.dump(&handle).await?;
+                    last_dump = tokio::time::Instant::now();
+                }
                 m = messages.next() => {
                     let Some((msg, _)) = m else { anyhow::bail!("netlink connection closed") };
                     let mut changes: Vec<(Change, u32)> = vec![];
@@ -335,7 +354,10 @@ impl Neighbours {
                     }
                     self.apply_on(&changes);
                 }
-                _ = resync.tick() => self.dump(&handle).await?,
+                _ = resync.tick() => {
+                    self.dump(&handle).await?;
+                    last_dump = tokio::time::Instant::now();
+                }
             }
         }
     }

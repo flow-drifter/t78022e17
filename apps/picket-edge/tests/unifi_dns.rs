@@ -129,8 +129,9 @@ fn device(n: u8, adoption: Adoption, profiles: &[&str]) -> DeviceAssignment {
     }
 }
 
-/// lan (home, may name adults) and iot (blocked); clients 1 kids, 2 home+kids, 3 adults+kids,
-/// 4 quiet; devices 10 adopted infra, 11 conflicting tags, 13 pending.
+/// lan (home, may name adults), iot (blocked) and a site-to-site subnet (adults, routed, no
+/// local gateway); clients 1 kids, 2 home+kids, 3 adults+kids, 4 quiet; devices 10 adopted
+/// infra, 11 conflicting tags, 13 pending, 15 the gateway (tagged infra).
 fn assignment() -> Assignment {
     Assignment {
         site: "s1".into(),
@@ -138,6 +139,10 @@ fn assignment() -> Assignment {
         networks: vec![
             net("lan", "192.168.10.1/24", Some("home"), &["adults"]),
             net("iot", "192.168.20.1/24", None, &[]),
+            NetworkAssignment {
+                routed: true,
+                ..net("s2s", "10.50.0.1/16", Some("adults"), &[])
+            },
         ],
         clients: vec![
             client(1, &["kids"], &["kid"]),
@@ -149,6 +154,10 @@ fn assignment() -> Assignment {
             device(10, Adoption::Adopted, &["infra"]),
             device(11, Adoption::Adopted, &["infra", "home"]),
             device(13, Adoption::Pending, &["infra"]),
+            DeviceAssignment {
+                is_gateway: true,
+                ..device(15, Adoption::Adopted, &["infra"])
+            },
         ],
     }
 }
@@ -342,6 +351,7 @@ async fn start() -> Env {
         up_on("192.168.20.10", 10, IOT),
         up_on("192.168.20.11", 11, IOT),
         up_on("192.168.20.13", 13, IOT),
+        up_on("192.168.10.254", 15, LAN),
         // One address, a different device on each link.
         up_on("192.168.10.9", 52, LAN),
         up_on("192.168.10.9", 53, IOT),
@@ -435,7 +445,7 @@ async fn the_assignment_matrix_decides_every_source() {
         "pending_adoption"
     );
 
-    // Named requests: DoT and DoH carry no ingress; the neighbour entry's one link decides.
+    // Named requests: DoT and DoH carry no ingress; the link of the route back decides.
     assert_eq!(
         env.ask("192.168.10.8", None, Proto::Dot, Some("adults"), "named.example")
             .await,
@@ -507,7 +517,8 @@ async fn the_assignment_matrix_decides_every_source() {
         Refused,
         "a loopback source never gets the gateway's privileges"
     );
-    // One address on two links: each link's own device, and a stream can't tell.
+    // One address on two links: each link's own device. A stream's is the route back's (lan's),
+    // never the entry another link holds for the address (a roamed device, a reused address).
     assert_eq!(udp("192.168.10.9", LAN, "overlap-lan.example").await, Answered);
     assert_eq!(env.record("q", "overlap-lan.example").await["mac"], mac_text(52));
     assert_eq!(udp("192.168.10.9", IOT, "overlap-iot.example").await, Refused);
@@ -519,11 +530,62 @@ async fn the_assignment_matrix_decides_every_source() {
     assert_eq!(
         env.ask("192.168.10.9", None, Proto::Dot, None, "overlap-tcp.example")
             .await,
+        Answered
+    );
+    assert_eq!(env.record("q", "overlap-tcp.example").await["mac"], mac_text(52));
+    // Without lan's entry, the stream waits for verification; iot's entry never stands in.
+    edge.neighbours.apply_on(&[(
+        Change::Remove {
+            ip: "192.168.10.9".parse().unwrap(),
+        },
+        LAN,
+    )]);
+    assert_eq!(
+        env.ask("192.168.10.9", None, Proto::Dot, None, "roamed-tcp.example")
+            .await,
         Refused
     );
+    let r = env.record("q", "roamed-tcp.example").await;
+    assert_eq!(r["refusal"], "unresolved_identity");
+    assert!(r.get("mac").is_none_or(Value::is_null), "{r}");
+
+    // The gateway's MAC gets nothing: a resolver there forwards any client's query.
+    assert_eq!(udp("192.168.10.254", LAN, "gateway.example").await, Refused);
     assert_eq!(
-        env.record("q", "overlap-tcp.example").await["refusal"],
-        "unresolved_identity"
+        env.record("q", "gateway.example").await["refusal"],
+        "gateway_unverified"
+    );
+    assert_eq!(
+        env.ask(
+            "192.168.10.254",
+            None,
+            Proto::Doh,
+            Some("infra"),
+            "gateway-doh.example"
+        )
+        .await,
+        Forbidden
+    );
+    // A site-to-site client: over a stream its route back places it; a datagram's source
+    // address alone never does.
+    assert_eq!(
+        env.ask("10.50.3.4", None, Proto::Dot, None, "s2s-tcp.example")
+            .await,
+        Answered
+    );
+    let r = env.record("q", "s2s-tcp.example").await;
+    assert_eq!(
+        (
+            r["profile"].as_str(),
+            r["selected"].as_str(),
+            r["network"].as_str()
+        ),
+        (Some("adults"), Some("routed_network"), Some("s2s"))
+    );
+    assert_eq!(udp("10.50.3.4", IOT, "s2s-udp.example").await, Refused);
+    assert_eq!(
+        env.record("q", "s2s-udp.example").await["refusal"],
+        "unknown_network"
     );
 
     // `$ctag` comes from the mapped groups, `$client` from the verified MAC.
@@ -629,19 +691,111 @@ async fn temporary_allows_hold_per_device_and_authorised_profile() {
         "the record names the allow"
     );
 
-    // A new assignment takes kids from the device: kids' allow ends, home's (now its network
-    // profile) stays.
+    // A new assignment takes kids from devices 1 and 2: their kids allows end, device 2's
+    // home allow (its ordinary profile before and after) stays.
+    edge.allows
+        .upsert(allow("home-2", 2, "home", "192.168.10.6"))
+        .unwrap();
     let mut next = assignment();
     next.clients.retain(|c| c.mac != mac_text(1));
+    next.clients[0].profiles = vec!["home".into()];
+    assert_eq!(next.clients[0].mac, mac_text(2));
     env.assign(&next, 3600).await;
     assert!(
         wait_until(T, || {
             let ids: Vec<String> = edge.allows.list().into_iter().map(|a| a.allow_id).collect();
-            !ids.contains(&"own".to_string()) && ids.contains(&"other-profile".to_string())
+            !ids.contains(&"own".to_string())
+                && !ids.contains(&"other-device".to_string())
+                && ids.contains(&"home-2".to_string())
         })
         .await,
         "{:?}",
         edge.allows.list().iter().map(|a| &a.allow_id).collect::<Vec<_>>()
     );
+    env.r.shutdown().await;
+}
+
+/// What stops granting ends what it granted: a lease that lapses while held revokes the
+/// device's allows and clears conflicts (without a new manifest), an assignment the active
+/// config's site doesn't match grants nothing, and an assignment whose profiles the running
+/// config doesn't serve yet is never reported as applied.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn assignments_that_stop_granting_end_their_allows() {
+    use Heard::*;
+    let env = start().await;
+    let edge = Arc::clone(env.edge());
+    let ask = |from: &'static str, name: &'static str| {
+        let env = &env;
+        async move { env.ask(from, Some(LAN), Proto::Udp, None, name).await }
+    };
+    let held = |id: &str| {
+        let ids: Vec<String> = edge.allows.list().into_iter().map(|a| a.allow_id).collect();
+        ids.iter().any(|i| i == id)
+    };
+
+    // A lease that lapses while held: refused at its end, allows revoked, conflicts cleared.
+    let id = env.assign(&assignment(), 8).await;
+    assert_eq!(picket_edge::assignment::have(&edge).as_deref(), Some(id.as_str()));
+    edge.allows
+        .upsert(allow("own", 1, "kids", "192.168.10.5"))
+        .unwrap();
+    assert_eq!(ask("192.168.10.5", "blocked.example").await, Answered);
+    assert_eq!(ask("192.168.10.7", "conflict.example").await, Refused);
+    let key = format!("group:{}", mac_text(3));
+    assert!(edge.conditions.is_set(CONFLICT, Some(&key)));
+    assert!(
+        wait_until(T, || !held("own")).await,
+        "the lapsed lease's allow is revoked"
+    );
+    assert!(wait_until(T, || !edge.conditions.is_set(CONFLICT, Some(&key))).await);
+    assert!(picket_edge::assignment::have(&edge).is_none());
+    assert_eq!(ask("192.168.10.5", "lapsed.example").await, Refused);
+    assert_eq!(
+        env.record("q", "lapsed.example").await["refusal"],
+        "assignment_expired"
+    );
+
+    // Renewed by a later read: grants again; the allow stays revoked.
+    env.assign(&assignment(), 3600).await;
+    assert_eq!(ask("192.168.10.5", "blocked.example").await, Blocked);
+
+    // The same assignment under a config for another site: nothing granted, the allow made
+    // meanwhile revoked.
+    edge.allows
+        .upsert(allow("own-2", 1, "kids", "192.168.10.5"))
+        .unwrap();
+    assert_eq!(ask("192.168.10.5", "blocked.example").await, Answered);
+    let now = jiff::Timestamp::now().as_second();
+    let mut other = config(
+        &env.up,
+        Some(json!({"id": id, "observed_at": now - 5, "expires_at": now + 3600})),
+    );
+    other["unifi"]["site"] = "s2".into();
+    let m = env.core.set_config(&other);
+    env.core.changed(&m);
+    assert!(
+        wait_until(T, || edge.active().object_id.as_deref() == Some(m.as_str())).await,
+        "config goes live"
+    );
+    env.bundles();
+    assert!(
+        wait_until(T, || !held("own-2")).await,
+        "revoked on the site change"
+    );
+    assert_eq!(ask("192.168.10.5", "other-site.example").await, Refused);
+    assert_eq!(
+        env.record("q", "other-site.example").await["refusal"],
+        "assignment_missing"
+    );
+    assert!(picket_edge::assignment::have(&edge).is_none());
+
+    // Back on s1 with an assignment naming a profile the config doesn't serve: it grants what
+    // the config serves, but isn't reported applied.
+    let mut ahead = assignment();
+    ahead.clients.push(client(60, &["teens"], &[]));
+    let ahead_id = env.assign(&ahead, 3600).await;
+    assert!(edge.assignment.held().is_some_and(|h| h.lease.id == ahead_id));
+    assert_eq!(ask("192.168.10.8", "ahead.example").await, Answered);
+    assert!(picket_edge::assignment::have(&edge).is_none());
     env.r.shutdown().await;
 }

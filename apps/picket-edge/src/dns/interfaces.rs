@@ -675,7 +675,8 @@ impl Interfaces {
         })
     }
 
-    fn ask_refresh(&self) {
+    /// Asks the reader for an early refresh (rate-limited).
+    pub(crate) fn ask_refresh(&self) {
         if self.on_demand_ready() {
             self.refresh_now.notify_one();
         }

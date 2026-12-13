@@ -957,25 +957,35 @@ impl Convergence {
         }
         let Some(f) = self.latest.clone() else { return };
         self.apply_secrets(&f).await;
-        self.apply_unifi(&f).await;
+        self.edge.controller.set_requests(f.requests.controller.clone());
+        self.converge_config(&f).await;
+        // After the activation attempt: the assignment is checked against the config that runs
+        // now, whatever became of the one at hand.
+        if let Some(f) = self.latest.clone() {
+            self.apply_assignment(&f).await;
+        }
+    }
+
+    /// The config at hand, when an attempt is due.
+    async fn converge_config(&mut self, f: &Fetched) {
         if self.retry_at.is_none_or(|t| Instant::now() >= t) {
             // Targets the edge didn't live through are held back before their config is even
             // fetched or parsed (#56).
-            if self.hold_if_killed(&f).await {
+            if self.hold_if_killed(f).await {
                 return;
             }
             // An attempt is marked under way from before its config is fetched and parsed (a
             // parse can be what runs out of memory) until its status is out (#56).
-            let mark = self.attempts(&f).then(|| self.targets_key(&f)).flatten();
+            let mark = self.attempts(f).then(|| self.targets_key(f)).flatten();
             if let Some(key) = &mark {
-                let served = self.serves(&f);
+                let served = self.serves(f);
                 crate::oom::begin(
                     &self.edge,
                     crate::oom::AttemptMark::now(key, &f.id, &f.hash, served),
                 )
                 .await;
             }
-            let done = self.fetch_and_converge(&f).await;
+            let done = self.fetch_and_converge(f).await;
             if let Some(key) = &mark {
                 crate::oom::end(&self.edge, key, done).await;
             }
@@ -1303,26 +1313,30 @@ impl Convergence {
         Ok(())
     }
 
-    /// The UniFi side of a policy manifest (#729), apart from activation: the controller
-    /// requests go to the controller worker, and an integrated edge brings its assignment to the
-    /// one the manifest leases. The site is the config's at hand, else the one running.
-    async fn apply_unifi(&self, f: &Fetched) {
-        self.edge.controller.set_requests(f.requests.controller.clone());
+    /// An integrated edge brings its assignment to the one the manifest leases (#729), for the
+    /// site of the config that runs: an assignment for a config not active yet (one held back,
+    /// still downloading or failed) is fetched once that config runs, and the one held stops
+    /// granting meanwhile ([`crate::assignment`]).
+    async fn apply_assignment(&self, f: &Fetched) {
+        let active = crate::assignment::active_site(&self.edge);
+        // The manifest's config names another site than the one running: its lease is for that
+        // config, so none applies until it runs (nothing fetched for it meanwhile).
         let site = match &f.config {
-            Some(Ok(c)) => c.policy.unifi.site.clone(),
-            _ => self
-                .edge
-                .active()
-                .config
-                .as_ref()
-                .and_then(|c| c.policy.unifi.site.clone()),
+            Some(Ok(c)) if c.policy.unifi.site != active => None,
+            _ => active,
         };
-        if let Err(e) =
-            crate::assignment::converge(&self.edge, &self.client, f.assignment.as_ref(), site.as_deref())
-                .await
+        if let Err(e) = crate::assignment::converge_and_recheck(
+            &self.edge,
+            &self.client,
+            f.assignment.as_ref(),
+            site.as_deref(),
+        )
+        .await
         {
             tracing::warn!("UniFi assignment: {}", crate::diag::cap_chain(&e));
         }
+        // The lease check looks again now: the active config (its site) may have changed too.
+        self.edge.assignment.changed.notify_one();
     }
 
     fn current_requests(&self) -> Option<Arc<Requests>> {

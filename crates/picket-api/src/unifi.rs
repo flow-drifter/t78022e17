@@ -476,13 +476,13 @@ impl Assignment {
             .map(|i| &self.devices[i])
     }
 
-    /// The one network whose subnets hold `addr` (a routed client's trusted mapping); `None` when
-    /// none or several do.
+    /// The one routed network whose subnets hold `addr` (a routed client's trusted mapping);
+    /// `None` when none or several do.
     pub fn network_for_addr(&self, addr: IpAddr) -> Option<&NetworkAssignment> {
         let mut found = self
             .networks
             .iter()
-            .filter(|n| n.subnets.iter().any(|s| subnet_contains(s, addr)));
+            .filter(|n| n.routed && n.subnets.iter().any(|s| subnet_contains(s, addr)));
         let one = found.next()?;
         found.next().is_none().then_some(one)
     }
@@ -627,9 +627,217 @@ pub enum Source<'a> {
     /// A client on a local link, with its verified link-layer address. `network`: the
     /// assignment's network of the ingress link; `None` when the link is none of them.
     Local { network: Option<&'a str>, mac: &'a str },
-    /// A routed (or VPN) client without a device match. `network`: the one network whose subnets
-    /// hold its address ([`Assignment::network_for_addr`]); `None` when none or several do.
+    /// A routed (or VPN) client without a device match. `network`: the one routed network whose
+    /// subnets hold its address; `None` when none or several do.
     Routed { network: Option<&'a str> },
+}
+
+/// Who a source is under one assignment, borrowed from it: what [`rights`] decides on. The edge
+/// builds it from its own lookups on the query path, core from [`Source`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Who<'a> {
+    /// Refused before any permission: no verified identity, or no one network.
+    Refused(crate::logs::Refusal),
+    /// A UniFi device, matched by its verified MAC (on any network).
+    Device(&'a DeviceAssignment),
+    /// A client on `network`; `groups` the profiles of its mapped groups (empty without any).
+    /// `routed`: a client without a link-layer identity, admitted only on a routed network.
+    Client {
+        network: &'a NetworkAssignment,
+        groups: &'a [String],
+        routed: bool,
+    },
+}
+
+/// The profiles a source may name in a DoH path or DoT name.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Named<'a> {
+    /// Only this one (a device's sole tag profile, a client's sole group profile).
+    One(&'a str, crate::logs::Selected),
+    /// The client's group profiles.
+    Groups(&'a [String]),
+    /// The network's profile and its additional ones.
+    Network(&'a str, &'a [String]),
+}
+
+impl<'a> Named<'a> {
+    /// `want` when it is one of them, with why.
+    pub fn permits(&self, want: &str) -> Option<(&'a str, crate::logs::Selected)> {
+        use crate::logs::Selected as S;
+        match *self {
+            Named::One(p, s) => (p == want).then_some((p, s)),
+            Named::Groups(g) => g.iter().find(|p| *p == want).map(|p| (p.as_str(), S::NamedGroup)),
+            Named::Network(p, add) => {
+                if p == want {
+                    return Some((p, S::NamedNetwork));
+                }
+                add.iter()
+                    .find(|p| *p == want)
+                    .map(|p| (p.as_str(), S::NamedNetwork))
+            }
+        }
+    }
+
+    /// Why a named request it permits is.
+    pub fn selected(&self) -> crate::logs::Selected {
+        use crate::logs::Selected as S;
+        match *self {
+            Named::One(_, s) => s,
+            Named::Groups(_) => S::NamedGroup,
+            Named::Network(..) => S::NamedNetwork,
+        }
+    }
+
+    /// Every profile it permits, sorted and distinct (for previews; allocates).
+    pub fn list(&self) -> Vec<String> {
+        let mut v: Vec<String> = match *self {
+            Named::One(p, _) => vec![p.to_owned()],
+            Named::Groups(g) => g.to_vec(),
+            Named::Network(p, add) => std::iter::once(p)
+                .chain(add.iter().map(String::as_str))
+                .map(str::to_owned)
+                .collect(),
+        };
+        v.sort();
+        v.dedup();
+        v
+    }
+}
+
+/// What a source may use, borrowed from the assignment: its ordinary DNS (and unnamed encrypted
+/// DNS) profile and the profiles it may name.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Rights<'a> {
+    pub ordinary: Result<(&'a str, crate::logs::Selected), crate::logs::Refusal>,
+    pub named: Result<Named<'a>, crate::logs::Refusal>,
+}
+
+impl<'a> Rights<'a> {
+    fn refused(r: crate::logs::Refusal) -> Self {
+        Self {
+            ordinary: Err(r),
+            named: Err(r),
+        }
+    }
+
+    /// The profile for one query: `named` the one a DoH path or DoT name asks for, `None` for
+    /// ordinary DNS and unnamed encrypted DNS.
+    pub fn choose(
+        &self,
+        named: Option<&str>,
+    ) -> Result<(&'a str, crate::logs::Selected), crate::logs::Refusal> {
+        match named {
+            None => self.ordinary,
+            Some(want) => self
+                .named?
+                .permits(want)
+                .ok_or(crate::logs::Refusal::NamedNotPermitted),
+        }
+    }
+}
+
+/// The selection rules (#729), the one place they are written: the edge applies them on the
+/// query path (nothing allocated) and core previews and replays them.
+///
+/// | Source | Ordinary DNS | Named DoH or DoT |
+/// |---|---|---|
+/// | unresolved identity, unknown network | refused | refused |
+/// | adopted UniFi device, the gateway too | its sole tag profile, or refused | only that profile |
+/// | pending adoption, unknown adoption, conflicting tags | refused | refused |
+/// | client with one mapped group profile | that profile | only that profile |
+/// | client with several | the network's if among them, else refused | only the group profiles |
+/// | client without mapped groups | the network's, or refused | the network's and its additional ones |
+/// | routed client without a device match | a routed network's, as above; on another network refused | the same |
+///
+/// Unresolved sources are refused before anything else, and UniFi devices are matched before
+/// client rules apply. Unrelated memberships never reach an assignment, so they can't change the
+/// result. The gateway's row is for a query the gateway itself sent: a resolver there may
+/// forward any LAN client's query, so a source is the gateway only once its origin is verified
+/// (until then the edge refuses it as [`Refusal::GatewayUnverified`](crate::logs::Refusal)).
+pub fn rights<'a>(a: &Assignment, who: Who<'a>) -> Rights<'a> {
+    use crate::logs::{Refusal as R, Selected as S};
+    match who {
+        Who::Refused(r) => Rights::refused(r),
+        Who::Device(d) => {
+            if !a.adoption_known || d.adoption == Adoption::Unknown {
+                return Rights::refused(R::AdoptionUnknown);
+            }
+            if d.adoption == Adoption::Pending {
+                return Rights::refused(R::PendingAdoption);
+            }
+            match d.profiles.as_slice() {
+                [] => Rights::refused(R::DeviceUntagged),
+                [p] => Rights {
+                    ordinary: Ok((p.as_str(), S::DeviceTag)),
+                    named: Ok(Named::One(p.as_str(), S::NamedTag)),
+                },
+                _ => Rights::refused(R::TagConflict),
+            }
+        }
+        Who::Client {
+            network: n, routed, ..
+        } if routed && !n.routed => Rights::refused(R::UnresolvedIdentity),
+        Who::Client {
+            network: n,
+            groups,
+            routed,
+        } => match groups {
+            [] => match n.profile.as_deref() {
+                None => Rights::refused(R::NetworkUnassigned),
+                Some(p) => Rights {
+                    ordinary: Ok((
+                        p,
+                        if routed {
+                            S::RoutedNetwork
+                        } else {
+                            S::NetworkProfile
+                        },
+                    )),
+                    named: Ok(Named::Network(p, &n.additional)),
+                },
+            },
+            [p] => Rights {
+                ordinary: Ok((p.as_str(), S::GroupProfile)),
+                named: Ok(Named::One(p.as_str(), S::NamedGroup)),
+            },
+            several => Rights {
+                ordinary: match n.profile.as_deref() {
+                    Some(p) if several.iter().any(|g| g == p) => Ok((p, S::GroupsIncludeNetwork)),
+                    _ => Err(R::GroupConflict),
+                },
+                named: Ok(Named::Groups(several)),
+            },
+        },
+    }
+}
+
+/// [`Who`] from core's view of a source.
+pub fn who<'a>(a: &'a Assignment, source: Source<'_>) -> Who<'a> {
+    use crate::logs::Refusal as R;
+    match source {
+        Source::Unresolved => Who::Refused(R::UnresolvedIdentity),
+        Source::Routed { network } => match network.and_then(|i| a.network(i)) {
+            Some(n) => Who::Client {
+                network: n,
+                groups: &[],
+                routed: true,
+            },
+            None => Who::Refused(R::UnknownNetwork),
+        },
+        Source::Local { network, mac } => {
+            if let Some(d) = a.device(mac) {
+                return Who::Device(d);
+            }
+            match network.and_then(|i| a.network(i)) {
+                Some(n) => Who::Client {
+                    network: n,
+                    groups: a.client(mac).map_or(&[], |c| c.profiles.as_slice()),
+                    routed: false,
+                },
+                None => Who::Refused(R::UnknownNetwork),
+            }
+        }
+    }
 }
 
 /// The profile chosen and why.
@@ -639,8 +847,7 @@ pub struct Choice {
     pub selected: crate::logs::Selected,
 }
 
-/// What a source may use: its ordinary DNS (and unnamed encrypted DNS) profile, and the profiles
-/// it may name in a DoH path or DoT name.
+/// What a source may use, owned (core's previews): [`Rights`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Effective {
     pub ordinary: Result<Choice, crate::logs::Refusal>,
@@ -648,124 +855,31 @@ pub struct Effective {
     pub named: Result<(Vec<String>, crate::logs::Selected), crate::logs::Refusal>,
 }
 
-impl Effective {
-    fn refused(r: crate::logs::Refusal) -> Self {
-        Self {
-            ordinary: Err(r),
-            named: Err(r),
-        }
-    }
-
-    fn one(profile: &str, ordinary: crate::logs::Selected, named: crate::logs::Selected) -> Self {
-        Self {
-            ordinary: Ok(Choice {
-                profile: profile.to_owned(),
-                selected: ordinary,
-            }),
-            named: Ok((vec![profile.to_owned()], named)),
-        }
-    }
-}
-
-/// The selection rules (#729):
-///
-/// | Source | Ordinary DNS | Named DoH or DoT |
-/// |---|---|---|
-/// | unresolved identity | refused | refused |
-/// | adopted UniFi device (the gateway too) | its sole tag profile, or refused | only that profile |
-/// | pending adoption, unknown adoption, conflicting tags | refused | refused |
-/// | unknown network | refused | refused |
-/// | client with one mapped group profile | that profile | only that profile |
-/// | client with several | the network's if among them, else refused | only the group profiles |
-/// | client without mapped groups, routed client | the network's, or refused | the network's and its additional ones |
-///
-/// Unresolved sources are refused before anything else, and UniFi devices are matched before
-/// client rules apply. Unrelated memberships never reach an assignment, so they can't change the
-/// result.
+/// [`rights`] for `source`, owned.
 pub fn effective(a: &Assignment, source: Source<'_>) -> Effective {
-    use crate::logs::{Refusal as R, Selected as S};
-    let network = |id: Option<&str>| id.and_then(|i| a.network(i));
-    let by_network = |n: &NetworkAssignment, sel: S| match &n.profile {
-        None => Effective::refused(R::NetworkUnassigned),
-        Some(p) => {
-            let mut named: Vec<String> = std::iter::once(p.clone())
-                .chain(n.additional.iter().cloned())
-                .collect();
-            named.sort();
-            named.dedup();
-            Effective {
-                ordinary: Ok(Choice {
-                    profile: p.clone(),
-                    selected: sel,
-                }),
-                named: Ok((named, S::NamedNetwork)),
-            }
-        }
-    };
-    match source {
-        Source::Unresolved => Effective::refused(R::UnresolvedIdentity),
-        Source::Routed { network: id } => match network(id) {
-            Some(n) => by_network(n, S::RoutedNetwork),
-            None => Effective::refused(R::UnknownNetwork),
-        },
-        Source::Local { network: id, mac } => {
-            if let Some(d) = a.device(mac) {
-                if !a.adoption_known || d.adoption == Adoption::Unknown {
-                    return Effective::refused(R::AdoptionUnknown);
-                }
-                if d.adoption == Adoption::Pending {
-                    return Effective::refused(R::PendingAdoption);
-                }
-                return match d.profiles.as_slice() {
-                    [] => Effective::refused(R::DeviceUntagged),
-                    [p] => Effective::one(p, S::DeviceTag, S::NamedTag),
-                    _ => Effective::refused(R::TagConflict),
-                };
-            }
-            let Some(n) = network(id) else {
-                return Effective::refused(R::UnknownNetwork);
-            };
-            match a.client(mac).map(|c| c.profiles.as_slice()) {
-                None | Some([]) => by_network(n, S::NetworkProfile),
-                Some([p]) => Effective::one(p, S::GroupProfile, S::NamedGroup),
-                Some(several) => Effective {
-                    ordinary: match &n.profile {
-                        Some(p) if several.contains(p) => Ok(Choice {
-                            profile: p.clone(),
-                            selected: S::GroupsIncludeNetwork,
-                        }),
-                        _ => Err(R::GroupConflict),
-                    },
-                    named: Ok((several.to_vec(), S::NamedGroup)),
-                },
-            }
-        }
+    let r = rights(a, who(a, source));
+    Effective {
+        ordinary: r.ordinary.map(|(p, selected)| Choice {
+            profile: p.to_owned(),
+            selected,
+        }),
+        named: r.named.map(|n| (n.list(), n.selected())),
     }
 }
 
-/// The profile for one query: `named` is the profile a DoH path or DoT name asks for, `None` for
-/// ordinary DNS and unnamed encrypted DNS. A refusal answers REFUSED (ordinary DNS, DoT) or HTTP
-/// 403 (named DoH).
+/// The profile for one query ([`Rights::choose`]). A refusal answers REFUSED (ordinary DNS,
+/// DoT) or HTTP 403 (named DoH).
 pub fn select(
     a: &Assignment,
     source: Source<'_>,
     named: Option<&str>,
 ) -> Result<Choice, crate::logs::Refusal> {
-    let e = effective(a, source);
-    match named {
-        None => e.ordinary,
-        Some(want) => {
-            let (list, selected) = e.named?;
-            if list.iter().any(|p| p == want) {
-                Ok(Choice {
-                    profile: want.to_owned(),
-                    selected,
-                })
-            } else {
-                Err(crate::logs::Refusal::NamedNotPermitted)
-            }
-        }
-    }
+    rights(a, who(a, source))
+        .choose(named)
+        .map(|(p, selected)| Choice {
+            profile: p.to_owned(),
+            selected,
+        })
 }
 
 /// Whether `s` is a lowercase colon MAC (`aa:bb:cc:dd:ee:ff`).
@@ -823,7 +937,7 @@ mod tests {
         let net = |id: &str, subnet: &str, profile: Option<&str>, additional: &[&str]| NetworkAssignment {
             id: id.into(),
             subnets: vec![subnet.into()],
-            routed: false,
+            routed: id != "lan" && id != "iot",
             profile: profile.map(Into::into),
             additional: additional.iter().map(|s| (*s).into()).collect(),
         };
@@ -859,6 +973,10 @@ mod tests {
                 device("dd:00:00:00:00:03", Adoption::Adopted, &[]),
                 device("dd:00:00:00:00:04", Adoption::Pending, &["infra"]),
                 device("dd:00:00:00:00:05", Adoption::Unknown, &["infra"]),
+                DeviceAssignment {
+                    is_gateway: true,
+                    ..device("dd:00:00:00:00:06", Adoption::Adopted, &["infra"])
+                },
             ],
         }
     }
@@ -957,12 +1075,12 @@ mod tests {
         );
         assert_eq!(pick(Source::Unresolved, None), Err(R::UnresolvedIdentity));
         assert_eq!(pick(Source::Unresolved, Some("home")), Err(R::UnresolvedIdentity));
-        // Routed clients: the network that alone holds the address.
+        // Routed clients: the routed network that alone holds the address.
         let routed = |ip: &str| Source::Routed {
             network: a.network_for_addr(ip.parse().unwrap()).map(|n| n.id.as_str()),
         };
         assert_eq!(
-            pick(routed("192.168.1.77"), None),
+            pick(routed("10.8.9.5"), None),
             Ok(("home".into(), S::RoutedNetwork))
         );
         assert_eq!(
@@ -970,7 +1088,28 @@ mod tests {
             Err(R::UnknownNetwork),
             "two networks hold it"
         );
+        assert_eq!(
+            pick(routed("192.168.1.77"), None),
+            Err(R::UnknownNetwork),
+            "a LAN address is no routed client's"
+        );
+        assert_eq!(
+            pick(Source::Routed { network: Some("lan") }, None),
+            Err(R::UnresolvedIdentity),
+            "a LAN client needs its link-layer identity"
+        );
         assert_eq!(pick(routed("172.16.0.1"), None), Err(R::UnknownNetwork));
+        // The gateway, for a query it sent itself: its tag profile, like any device.
+        assert_eq!(
+            pick(local("lan", "dd:00:00:00:00:06"), Some("infra")),
+            Ok(("infra".into(), S::NamedTag))
+        );
+        // Previews list what a named request may use.
+        let e = effective(&a, local("lan", "cc:00:00:00:00:09"));
+        assert_eq!(e.named, Ok((vec!["home".into(), "kids".into()], S::NamedNetwork)));
+        let e = effective(&a, local("lan", "aa:00:00:00:00:03"));
+        assert_eq!(e.ordinary, Err(R::GroupConflict));
+        assert_eq!(e.named, Ok((vec!["adults".into(), "kids".into()], S::NamedGroup)));
         // Without adoption reports, every device is refused.
         let mut no_adoption = a.clone();
         no_adoption.adoption_known = false;

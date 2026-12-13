@@ -421,7 +421,7 @@ async fn handle(
         Inbound {
             msg: &msg,
             client: peer,
-            ingress: None,
+            ingress: crate::dns::assigned::peer_ingress(&peer),
             listener: &sp.id,
             udp_payload: sp.limits.udp_payload,
             proto: Proto::Doh,
