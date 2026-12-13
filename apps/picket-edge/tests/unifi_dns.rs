@@ -1546,26 +1546,17 @@ async fn only_a_proven_local_origin_gets_the_gateways_profile() {
         "gateway_unverified"
     );
 
-    // The same owner starts serving DNS: from then on its queries may be someone else's.
+    // The same owner starts serving DNS: from its very next query on, though the last read of
+    // bound sockets is only a moment old, its queries may be someone else's.
+    let (_s, peer, ours) = Sender::open("127.0.0.1", Proto::Udp);
+    assert_eq!(
+        env.ask_at(peer, Some(ours), None, Proto::Udp, None, "before.example")
+            .await,
+        Answered
+    );
     let _resolver = std::net::UdpSocket::bind(("127.0.0.1", resolver_port)).unwrap();
-    for (i, (host, proto)) in [("127.0.0.1", Proto::Udp), ("::1", Proto::Tcp)]
-        .into_iter()
-        .enumerate()
-    {
+    for (i, (host, proto)) in cases.into_iter().enumerate() {
         let (_s, peer, ours) = Sender::open(host, proto);
-        // Bound sockets are read again at most every two seconds.
-        let deadline = std::time::Instant::now() + T;
-        for n in 0.. {
-            let name = format!("shared{n}-{i}.example");
-            if env.ask_at(peer, Some(ours), None, proto, None, &name).await == Refused {
-                break;
-            }
-            assert!(
-                std::time::Instant::now() < deadline,
-                "{host} {proto:?}: refused once the owner serves DNS"
-            );
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
         let name = format!("shared-{i}.example");
         assert_eq!(
             env.ask_at(peer, Some(ours), None, proto, None, &name).await,
