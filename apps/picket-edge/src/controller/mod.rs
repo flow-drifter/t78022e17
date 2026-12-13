@@ -741,6 +741,7 @@ impl Worker {
         let pending: Vec<String> = std::mem::take(&mut self.pending_macs).into_iter().collect();
         self.last_read = Some(Instant::now());
         let read_id = format!("{:016x}", rand::random::<u64>());
+        let started_at = Timestamp::now();
         let mut inv = match tokio::time::timeout(
             self.t.read_deadline,
             read::read(&client, &cfg, read_id.clone()),
@@ -750,8 +751,9 @@ impl Worker {
             Ok(inv) => inv,
             Err(_) => Inventory {
                 read_id,
-                started_at: Timestamp::now(),
-                observed_at: Timestamp::now(),
+                generation: cfg.generation.clone(),
+                started_at,
+                observed_at: Timestamp::now().max(started_at),
                 error: Some(ControllerError::new(code::TIMEOUT, "the read took too long")),
                 ..Default::default()
             },
@@ -877,13 +879,20 @@ impl Worker {
         let now_ms = jiff::Timestamp::now().as_millisecond().max(at_ms);
         let mut supported = !inv.sites.is_empty();
         let mut out = Vec::new();
-        for site in &inv.sites {
+        // History is optional. A slow controller must not delay a completed inventory
+        // for a full read deadline per endpoint per site. Share ten seconds across
+        // all sites, carrying unused time to the next one.
+        let deadline = Instant::now() + self.t.read_deadline.min(Duration::from_secs(10));
+        for (index, site) in inv.sites.iter().enumerate() {
+            let remaining = u32::try_from(inv.sites.len() - index).unwrap_or(u32::MAX);
+            let budget = deadline.saturating_duration_since(Instant::now()) / remaining;
+            let end = Instant::now() + budget;
             let (since, gap) = topology::history_start(
                 crate::state::TopologyCursor::get(cursors.as_ref(), generation, &site.id),
                 now_ms,
             );
             let list = match tokio::time::timeout(
-                self.t.read_deadline,
+                budget / 2,
                 topology::read_history(client, &site.name, since, now_ms),
             )
             .await
@@ -896,8 +905,8 @@ impl Worker {
                 Err(_) => None,
             };
             let devices = site.devices.iter().map(|d| d.mac.clone()).collect();
-            let ports = tokio::time::timeout(
-                self.t.read_deadline,
+            let ports = tokio::time::timeout_at(
+                end,
                 ports::read_ports(client, &site.name, since, now_ms, &devices),
             )
             .await

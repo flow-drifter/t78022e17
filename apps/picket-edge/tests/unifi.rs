@@ -835,8 +835,8 @@ fn doc(extra: Value) -> Value {
 }
 
 /// Starts an edge whose config makes it the designated edge for `f`, with the key sealed in its
-/// envelope. Returns once its first complete read reached core.
-async fn designated(core: &MockCore, d: &Dirs, f: &Fixture, writes: bool, t: Tuning) -> (Running, String) {
+/// envelope, without waiting for a successful read.
+async fn designate(core: &MockCore, d: &Dirs, f: &Fixture, writes: bool, t: Tuning) -> (Running, String) {
     write_edge_json(&d.config, Some(core), json!({}));
     core.set_config(&doc(json!({})));
     let r = start(d, t).await;
@@ -847,6 +847,11 @@ async fn designated(core: &MockCore, d: &Dirs, f: &Fixture, writes: bool, t: Tun
         json!({"secrets": {"id": env}, "unifi": {"controller": controller}}),
     ));
     core.changed(&m);
+    (r, env)
+}
+
+async fn designated(core: &MockCore, d: &Dirs, f: &Fixture, writes: bool, t: Tuning) -> (Running, String) {
+    let (r, env) = designate(core, d, f, writes, t).await;
     assert!(
         wait_until(T, || core.with(|s| s.inventories.iter().any(|i| i.complete))).await,
         "a complete read reaches core: {:?} {:?}",
@@ -1033,6 +1038,25 @@ async fn read_only_keys_and_disabled_writes_never_write() {
         assert!(f.writes_seen().is_empty(), "{role}: {:?}", f.writes_seen());
         r.shutdown().await;
     }
+}
+
+/// Core rejects an inventory for a different generation, including a failed read.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_controller_timeout_reports_the_generation_that_started_the_read() {
+    let core = MockCore::start().await;
+    let d = dirs();
+    let f = Fixture::start(vec![site("s1", "default", "admin")], Duration::from_secs(1)).await;
+    let mut t = tuning(&d);
+    t.controller.read_deadline = Duration::from_millis(50);
+    let (r, _) = designate(&core, &d, &f, false, t).await;
+    assert!(
+        wait_until(T, || core.with(|s| s.inventories.iter().any(|i| !i.complete
+            && i.generation == "gen1"
+            && i.started_at < i.observed_at
+            && i.error.as_ref().is_some_and(|e| e.code == code::TIMEOUT))))
+        .await
+    );
+    r.shutdown().await;
 }
 
 /// A controller that fails holds `unifi_controller` (keyed by the error) and still tells core

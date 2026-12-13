@@ -60,7 +60,8 @@ fn is_picket(ctx: &Context, own: &[SocketAddr], to: SocketAddr) -> bool {
         let addr = bind.ip().to_canonical();
         bind.port() != 0
             && bind.port() == to.port()
-            && (addr == ip || (addr.is_unspecified() && (addr.is_ipv6() || ip.is_ipv4()) && ctx.is_local(ip)))
+            && (addr == ip
+                || (picket_api::is_unspecified(addr) && (addr.is_ipv6() || ip.is_ipv4()) && ctx.is_local(ip)))
     })
 }
 
