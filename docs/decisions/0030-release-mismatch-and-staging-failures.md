@@ -139,8 +139,9 @@ stored state or reclaiming policy files. If the updater cannot record success,
 it keeps the snapshot and request for interrupted-run recovery. After recording
 the result, it keeps the snapshot until the request is durably removed or
 replaced. This lets a cleanup retry preserve the trial's result ID even for
-automatic updates without a core request ID. If rollback
-cannot restore the link or restart the edge, the updater keeps the request
-and snapshot. Systemd retries recovery even across a reboot. A persistent
+automatic updates without a core request ID. If rollback cannot restore the
+link or restart the unmasked helper and edge services, the updater keeps the
+request and snapshot. Failed recovery attempts preserve the original result
+and any pending request. Systemd retries even across a reboot. A persistent
 local failure requires operator repair. The [release protocol](../edge-release.md)
 describes the checks and the two socket acknowledgements.

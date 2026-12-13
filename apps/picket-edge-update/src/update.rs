@@ -59,7 +59,7 @@ pub enum RunEnd {
     /// A result was due but couldn't be written, even after retries: the run kept
     /// `pending.json`, so a later run records the outcome once the write works.
     Unrecorded(UpdateResult),
-    /// The rollback result was recorded, but the previous edge still needs restoring.
+    /// The rollback result was recorded, but the previous services still need restoring.
     RestorePending(UpdateResult),
 }
 
@@ -122,7 +122,7 @@ struct Run<'a> {
     gid: u32,
     /// The result couldn't be written: `pending.json` stays (see [`Run::write_result`]).
     unrecorded: Cell<bool>,
-    /// Keep the path trigger until the previous edge is back, even across a reboot.
+    /// Keep the path trigger until both required services are back, even across a reboot.
     restore_pending: Cell<bool>,
 }
 
@@ -719,23 +719,10 @@ impl Run<'_> {
                 " (recorded in another boot)"
             }
         ));
-        if let Err(e) = self.roll_back(snap, same_boot) {
-            if self.restore_pending.get() {
-                // Preserve the original result and trigger through repeated attempts.
-                crate::bail!("still restoring from {}: {e}", snapshot::NAME);
-            }
-            log(&format!("recovery from {} failed: {e}", snapshot::NAME));
-            let pending = self.open_data().map(|d| read_pending(&d));
-            // The result is this run's: for its pending.json, or with none, for the
-            // interrupted update.
-            let (request_id, version) = match &pending {
-                Some(p) if !matches!(p.state, PendingState::Missing) => p.ids(),
-                _ => (m.request_id.clone(), m.version.clone()),
-            };
-            let r = self.write_result(Outcome::Failed, Some(stage::ROLLBACK), request_id, version);
-            self.delete_pending(pending.as_ref())?;
-            return Ok(Some(RunEnd::Result(r)));
-        }
+        // Recovery belongs to the interrupted run. A failed attempt must neither
+        // replace its result ID nor consume a new request waiting behind it.
+        self.roll_back(snap, same_boot)
+            .with_context(|| format!("still restoring from {}", snapshot::NAME))?;
         if recorded.is_some() {
             return self.finish_recorded(snap);
         }
@@ -885,13 +872,18 @@ impl Run<'_> {
         }
         self.restore_pending.set(false);
         for u in [HELPER, EDGE] {
-            if m.units.contains_key(u) && !is_mask(u) {
-                let restart = sd.retry(&format!("restart {u}"), || sd.restart(u));
-                if u == EDGE && restart.is_err() {
-                    self.restore_pending.set(true);
-                }
-                step(format!("restart {u}"), restart);
+            if !m.units.contains_key(u) || is_mask(u) {
+                continue;
             }
+            // A runtime mask lives outside the snapshot and expires on reboot.
+            if sd.is_enabled(u).is_ok_and(|state| state.starts_with("masked")) {
+                continue;
+            }
+            let restart = sd.retry(&format!("restart {u}"), || sd.restart(u));
+            if restart.is_err() {
+                self.restore_pending.set(true);
+            }
+            step(format!("restart {u}"), restart);
         }
         for name in m.units.keys() {
             if [HELPER, EDGE, UPDATE_SERVICE].contains(&name.as_str()) || !active(name) || is_mask(name) {
@@ -993,7 +985,7 @@ impl Run<'_> {
     }
 
     /// Keep the boot trigger until the result is durable and rollback has
-    /// restored the edge. Delete only the entry this run read, then sync it.
+    /// restored the services. Delete only the entry this run read, then sync it.
     fn delete_pending(&self, pending: Option<&PendingFile>) -> Result<()> {
         if self.unrecorded.get() || self.restore_pending.get() {
             return Ok(());
