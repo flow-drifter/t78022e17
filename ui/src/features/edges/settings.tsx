@@ -127,7 +127,7 @@ const LABELS: Record<string, string> = {
   verdict_budget_mib: "Memory planned for lookup verdicts",
   "firewall.interfaces": "Networks the destination firewall covers",
   "firewall.ack_wait_ms": "Wait for the firewall before answering",
-  "unifi.site": "UniFi site",
+  "unifi.site": "UniFi site ID",
   "unifi.redirect": "Port-53 redirect check",
   "unifi.redirect.interfaces": "Networks the redirect covers",
   cache: "Answer cache",
@@ -684,13 +684,23 @@ function EdgeSettingsForm({ edge, view, status, statusLoading, active, guard, on
             onChange={(p) => form.set("platform", p)}
             field={form.field("platform")}
           />
-          <Field label={LABELS["unifi.site"]} help="Assignments belong to this edge and site. Connecting a site blocks DNS until the edge verifies its first policy. Changing sites does not transfer assignments." {...form.field("unifi.site")}>
+          <Field label={LABELS["unifi.site"]} help="Enter the controller’s stable site ID or choose a reported site. Leave empty for standalone operation. DNS starts blocked until the edge verifies the site’s assignments." {...form.field("unifi.site")}>
             {(control) => (
-              <IdSelect {...control} value={v["unifi.site"]} nullable noneLabel="Standalone" onChange={(value) => form.set("unifi.site", value)}
-                optionsReady={!!controller.data} options={(controller.data?.sites ?? []).map((s) => ({ value: s.site, label: `${s.name} (${s.site})` }))} />
+              <>
+                <Input {...control} value={v["unifi.site"] ?? ""} list={`${control.id}-sites`} autoComplete="off" spellCheck={false}
+                  placeholder="Standalone" className="max-w-md font-mono" onChange={(event) => form.set("unifi.site", event.target.value.trim() || null)} />
+                <datalist id={`${control.id}-sites`}>
+                  {controller.data?.sites.map((s) => <option key={s.site} value={s.site} label={s.name} />)}
+                </datalist>
+              </>
             )}
           </Field>
-          {controller.error && <p role="alert">UniFi sites are unavailable. The saved site is unchanged.</p>}
+          {controller.error && <p role="alert">The controller’s site list is unavailable. Check the site ID before saving.</p>}
+          {edge.unifi?.site && v["unifi.site"] !== edge.unifi.site && (
+            <p role="status" className="text-small text-attention-foreground">
+              {v["unifi.site"] ? "Assignments stay with the original site. Check access on the new site before switching." : "Clearing the site switches this edge to its standalone assignments."}
+            </p>
+          )}
           {status?.hello?.platform && status.hello.platform !== v.platform && (
             <p role="status" className="text-small text-attention-foreground">
               The edge itself reports the platform <SafeText mono>{status.hello.platform}</SafeText>.
