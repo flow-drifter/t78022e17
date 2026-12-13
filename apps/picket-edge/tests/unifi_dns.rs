@@ -770,8 +770,9 @@ async fn the_assignment_matrix_decides_every_source() {
     let t = env.record("transition", "replay.example").await;
     assert_eq!(t["assignment"], id.as_str());
     assert_eq!(t["profile"], "quiet");
+    assert!(t["device"].is_null(), "{t}");
     assert!(
-        ["device", "mac", "network", "device_key", "ctags"]
+        ["mac", "network", "device_key", "ctags"]
             .iter()
             .all(|k| t.get(*k).is_none()),
         "{t}"
