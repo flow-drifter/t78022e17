@@ -238,3 +238,23 @@ got datagrams from **both** interfaces. The experiment reproduced the
 problem independently over IPv4 and IPv6. The helper grant identified
 the address pair only. Isolation requires proving that only the authorised
 link can use a grant, or withholding it when the source is ambiguous.
+
+## Delayed feed alerts
+
+With Core at `436619d5` and the edge at `8aaa5cf5`, two clients asked for
+the same name on the first edge. One also asked on the second edge. Each
+query had a different pair of edge and device keys. After stopping the
+edges, the test restarted Core with its clock advanced and added the name
+to the profile’s manual block feed.
+
+At both 24 and 48 hours, the three records produced **one** alert with a
+count of three. Its saved context described just one device. The 48-hour
+test used two labelled switch ports. The alert showed only the first
+port, marked stale because collection stopped before a later observation
+could confirm coverage. At 96 hours the three queries were outside the
+log API’s window and the alert still returned the same context. This
+checks visibility after expiry, independently of physical deletion.
+
+The regression check requires three alerts, each with a count of one and
+the corresponding edge, device and port. A device-free lookup must remain
+separate from all three.
