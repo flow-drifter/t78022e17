@@ -841,14 +841,9 @@ impl Publisher {
                 &shared.overlay_parts,
             );
             for (b, parts) in &resolved.compact {
-                compact
-                    .entry(b.clone())
-                    .or_insert_with(|| (BTreeSet::new(), BTreeSet::new()))
-                    .0
-                    .extend(parts.iter().cloned());
-                if let Some(e) = compact.get_mut(b) {
-                    e.1.insert(def.name.clone());
-                }
+                let (requested, names) = compact.entry(b.clone()).or_default();
+                requested.extend(parts.iter().cloned());
+                names.insert(def.name.clone());
             }
             rebase_sets.extend(resolved.rebase_sets.iter().cloned());
             es.bundle_heads = resolved.heads.clone();
@@ -928,24 +923,8 @@ impl Publisher {
                     p.waiting_for_key,
                     p.config_revision,
                 );
-                if let Ok(mut cur) = self.current.lock() {
-                    if now != was {
-                        let mut q = (*p).clone();
-                        q.missing_heads.clone_from(&r.missing_heads);
-                        q.missing_verdict_sets.clone_from(&r.missing_verdict_sets);
-                        q.missing_secrets.clone_from(&r.missing_secrets);
-                        q.unavailable_secrets.clone_from(&r.unavailable_secrets);
-                        q.wanted_secrets.clone_from(&r.secrets);
-                        q.waiting_for_key = cand.waiting_for_key;
-                        q.config_revision = cand.config_revision;
-                        cur.objects.insert(edge.clone(), Arc::new(q));
-                    }
-                    // Returning to the same policy still replaces an update-only response.
-                    if cur.decisions.get(edge).is_some_and(|d| d.update.is_some()) {
-                        state.edges.hub.notify_changed(edge, &p.id);
-                    }
-                    cur.decisions.insert(edge.clone(), cand.decision);
-                }
+                let metadata_changed = now != was;
+                self.refresh_unchanged(state, &p, cand, metadata_changed);
                 continue;
             }
             // Its decision is recorded when the manifest is swapped in, after the commit.
@@ -993,6 +972,29 @@ impl Publisher {
             self.publish(state, changed, retire).await?;
         }
         failed.map_or(Ok(()), Err)
+    }
+
+    /// A fresh decision can belong to a new device even when the bytes match.
+    fn refresh_unchanged(&self, state: &AppState, p: &Published, cand: Candidate, metadata_changed: bool) {
+        let Ok(mut cur) = self.current.lock() else { return };
+        if metadata_changed {
+            let refreshed = Published {
+                missing_heads: cand.r.missing_heads,
+                missing_verdict_sets: cand.r.missing_verdict_sets,
+                missing_secrets: cand.r.missing_secrets,
+                unavailable_secrets: cand.r.unavailable_secrets,
+                wanted_secrets: cand.r.secrets,
+                waiting_for_key: cand.waiting_for_key,
+                config_revision: cand.config_revision,
+                ..p.clone()
+            };
+            cur.objects.insert(cand.edge.clone(), Arc::new(refreshed));
+        }
+        // Returning to the same policy still replaces an update-only response.
+        if cur.decisions.get(&cand.edge).is_some_and(|d| d.update.is_some()) {
+            state.edges.hub.notify_changed(&cand.edge, &p.id);
+        }
+        cur.decisions.insert(cand.edge, cand.decision);
     }
 
     /// Stores, swaps in and announces changed manifests, in one writer transaction (module
