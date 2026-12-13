@@ -184,7 +184,11 @@ async fn every_port_serves_its_own_paths_only() {
         ("metrics", w.metrics.unwrap().port()),
     ];
     assert_eq!(
-        ports.iter().map(|(_, p)| *p).collect::<std::collections::BTreeSet<_>>().len(),
+        ports
+            .iter()
+            .map(|(_, p)| *p)
+            .collect::<std::collections::BTreeSet<_>>()
+            .len(),
         4,
         "a port each: {ports:?}"
     );
@@ -196,7 +200,10 @@ async fn every_port_serves_its_own_paths_only() {
         ("/healthz", &["admin"]),
         ("/lanca/ca.crt", &["downloads", "downloads_http"]),
         ("/lanca/ca.pem", &["downloads", "downloads_http"]),
-        ("/lists/profiles/default-all.txt", &["downloads", "downloads_http"]),
+        (
+            "/lists/profiles/default-all.txt",
+            &["downloads", "downloads_http"],
+        ),
         ("/browser-extension/picket-browser-extension-1.0.0-brave.zip", &[]),
         ("/metrics", &["metrics"]),
     ];
@@ -209,7 +216,11 @@ async fn every_port_serves_its_own_paths_only() {
                 .await
                 .unwrap();
             assert!(r.headers().get("set-cookie").is_none(), "{name} {path}");
-            assert_eq!(r.headers().get("content-security-policy").unwrap(), CSP, "{name} {path}");
+            assert_eq!(
+                r.headers().get("content-security-policy").unwrap(),
+                CSP,
+                "{name} {path}"
+            );
             if served.contains(&name) {
                 // A profile list may not be built yet: anything but 404 from the guard.
                 assert!(
@@ -253,7 +264,10 @@ async fn every_port_serves_its_own_paths_only() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn identity_names_the_service_ports_running_now() {
-    let c = start_core(Some(json!({"web": {"tls": "off"}, "downloads": {"http_port": 1}}))).await;
+    let c = start_core(Some(
+        json!({"web": {"tls": "off"}, "downloads": {"http_port": 1}}),
+    ))
+    .await;
     let id: Value = client()
         .get(format!("{}/api/ui/v1/identity", c.base("http")))
         .header("cookie", c.cookie())
@@ -264,7 +278,10 @@ async fn identity_names_the_service_ports_running_now() {
         .await
         .unwrap();
     let w = c.info.web;
-    assert_eq!(id["services"]["downloads"], format!("http://127.0.0.1:{}", w.downloads.port()));
+    assert_eq!(
+        id["services"]["downloads"],
+        format!("http://127.0.0.1:{}", w.downloads.port())
+    );
     assert_eq!(
         id["services"]["downloads_http"],
         format!("http://127.0.0.1:{}", w.downloads_http.unwrap().port())
@@ -272,7 +289,10 @@ async fn identity_names_the_service_ports_running_now() {
     assert_eq!(id["services"]["metrics"], Value::Null);
     assert_eq!(id["lanca_download"], "/lanca/ca.crt");
     // The host the browser used names the ports that listen on every address.
-    c.state.core_ips.store(std::sync::Arc::new(vec!["127.0.0.1".parse().unwrap(), "fd00::5".parse().unwrap()]));
+    c.state.core_ips.store(std::sync::Arc::new(vec![
+        "127.0.0.1".parse().unwrap(),
+        "fd00::5".parse().unwrap(),
+    ]));
     let id: Value = client()
         .get(format!("{}/api/ui/v1/identity", c.base("http")))
         .header("cookie", c.cookie())
@@ -283,7 +303,10 @@ async fn identity_names_the_service_ports_running_now() {
         .json()
         .await
         .unwrap();
-    assert_eq!(id["services"]["downloads"], format!("http://[fd00::5]:{}", w.downloads.port()));
+    assert_eq!(
+        id["services"]["downloads"],
+        format!("http://[fd00::5]:{}", w.downloads.port())
+    );
     // A saved port applies at the next start: the URLs keep naming the running ports.
     let r = ui(&c, reqwest::Method::PUT, "/api/ui/v1/settings")
         .json(&json!({"downloads": {"port": 18444}, "metrics": {"enabled": true}}))
@@ -300,7 +323,10 @@ async fn identity_names_the_service_ports_running_now() {
         .json()
         .await
         .unwrap();
-    assert_eq!(id["services"]["downloads"], format!("http://127.0.0.1:{}", w.downloads.port()));
+    assert_eq!(
+        id["services"]["downloads"],
+        format!("http://127.0.0.1:{}", w.downloads.port())
+    );
     assert_eq!(id["services"]["metrics"], Value::Null);
 }
 
@@ -408,15 +434,40 @@ async fn the_web_ports_speak_only_tls_1_3() {
 #[tokio::test(flavor = "multi_thread")]
 async fn metrics_are_served_on_their_own_port_when_enabled() {
     let c = start_core(Some(json!({"web": {"tls": "off"}, "metrics": {"enabled": true}}))).await;
-    let r = client()
-        .get(c.metrics_url("http").unwrap())
-        .send()
-        .await
-        .unwrap();
+    let r = client().get(c.metrics_url("http").unwrap()).send().await.unwrap();
     assert_eq!(r.status(), StatusCode::OK);
     let scrape = common::prom::parse(&r.text().await.unwrap());
     assert_eq!(scrape.value("picket_up", &[]), Some(1.0));
     assert_eq!(get(&c, "/metrics", None).await.status(), StatusCode::NOT_FOUND);
+}
+
+/// Each port, the edge port included, listens on its bind address, or on every address without
+/// one.
+#[tokio::test(flavor = "multi_thread")]
+async fn every_port_listens_on_its_bind_address() {
+    let lo = "127.0.0.1";
+    let c = start_core(Some(json!({
+        "web": {"tls": "off", "bind": lo},
+        "downloads": {"bind": lo, "http_port": 1},
+        "metrics": {"enabled": true, "bind": lo},
+        "edge_api": {"bind": lo},
+    })))
+    .await;
+    let w = c.info.web;
+    for a in [
+        w.admin,
+        w.downloads,
+        w.downloads_http.unwrap(),
+        w.metrics.unwrap(),
+        c.info.edge,
+    ] {
+        assert_eq!(a.ip().to_string(), lo, "{a}");
+    }
+    assert_eq!(get(&c, "/healthz", None).await.status(), StatusCode::OK);
+    let c = start_core(plain()).await;
+    for a in [c.info.web.admin, c.info.web.downloads, c.info.edge] {
+        assert!(a.ip().is_unspecified(), "{a}");
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]

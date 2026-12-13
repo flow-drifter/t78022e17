@@ -47,6 +47,7 @@ pub const KEYS: &[&str] = &[
     "metrics.port",
     "metrics.bind",
     "edge_api.port",
+    "edge_api.bind",
     "lanca.zones",
     "retention.query_logs",
     "retention.metrics",
@@ -256,12 +257,16 @@ pub struct EdgeApiSettings {
     /// The edge API port (mTLS).
     #[schemars(extend("x-picket" = {"applies": "restart"}))]
     pub port: u16,
+    /// The address the edge API port listens on; none (the default) listens on every address.
+    #[schemars(extend("x-picket" = {"applies": "restart"}))]
+    pub bind: Option<IpAddr>,
 }
 
 impl Default for EdgeApiSettings {
     fn default() -> Self {
         Self {
             port: picket_api::edge_api::DEFAULT_EDGE_PORT,
+            bind: None,
         }
     }
 }
@@ -916,7 +921,9 @@ pub fn normalize_web_addresses(addresses: &[String]) -> Result<Vec<String>> {
 /// interface, which an address alone doesn't name.
 pub fn check_bind(ip: IpAddr) -> std::result::Result<(), String> {
     if picket_api::is_unspecified(ip) {
-        return Err(format!("{ip} is every address: leave the bind address empty instead"));
+        return Err(format!(
+            "{ip} is every address: leave the bind address empty instead"
+        ));
     }
     if ip.is_multicast() || matches!(ip, IpAddr::V4(v4) if v4.is_broadcast()) {
         return Err(format!("{ip} is not a unicast address"));
@@ -964,6 +971,7 @@ pub fn validate(s: &Settings) -> Vec<SettingIssue> {
     }
     for (key, bind) in [
         ("web.bind", s.web.bind),
+        ("edge_api.bind", s.edge_api.bind),
         ("downloads.bind", s.downloads.bind),
         ("metrics.bind", s.metrics.bind),
     ] {
@@ -1361,7 +1369,10 @@ mod tests {
             keys(serde_json::json!({"downloads": {"http_port": 0}})),
             ["downloads.http_port"]
         );
-        assert!(keys(serde_json::json!({"downloads": {"http_port": 8080}, "metrics": {"enabled": true}})).is_empty());
+        assert!(
+            keys(serde_json::json!({"downloads": {"http_port": 8080}, "metrics": {"enabled": true}}))
+                .is_empty()
+        );
         // The retired keys are gone.
         for retired in [
             serde_json::json!({"web": {"allow_networks": []}}),
@@ -1380,13 +1391,37 @@ mod tests {
             validate(&s).into_iter().map(|(k, _)| k).collect::<Vec<_>>()
         };
         for ok in ["127.0.0.1", "192.168.10.2", "::1", "fd00::2"] {
-            assert!(keys(serde_json::json!({"web": {"bind": ok}, "downloads": {"bind": ok}, "metrics": {"bind": ok}})).is_empty(), "{ok}");
+            assert!(keys(serde_json::json!({"web": {"bind": ok}, "edge_api": {"bind": ok}, "downloads": {"bind": ok}, "metrics": {"bind": ok}})).is_empty(), "{ok}");
         }
-        for bad in ["0.0.0.0", "::", "224.0.0.1", "255.255.255.255", "::ffff:10.0.0.1", "fe80::1"] {
-            assert_eq!(keys(serde_json::json!({"downloads": {"bind": bad}})), ["downloads.bind"], "{bad}");
+        for bad in [
+            "0.0.0.0",
+            "::",
+            "224.0.0.1",
+            "255.255.255.255",
+            "::ffff:10.0.0.1",
+            "fe80::1",
+        ] {
+            assert_eq!(
+                keys(serde_json::json!({"downloads": {"bind": bad}})),
+                ["downloads.bind"],
+                "{bad}"
+            );
+            assert_eq!(
+                keys(serde_json::json!({"edge_api": {"bind": bad}})),
+                ["edge_api.bind"],
+                "{bad}"
+            );
         }
         for bad in ["core.home.arpa", "10.0.0.1:8443", "10.0.0.0/24"] {
-            assert!(apply_patch(&Settings::default(), &serde_json::json!({"web": {"bind": bad}}), false).is_err(), "{bad}");
+            assert!(
+                apply_patch(
+                    &Settings::default(),
+                    &serde_json::json!({"web": {"bind": bad}}),
+                    false
+                )
+                .is_err(),
+                "{bad}"
+            );
         }
     }
 

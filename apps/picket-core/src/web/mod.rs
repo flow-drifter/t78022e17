@@ -199,9 +199,7 @@ pub fn http_router(state: SharedState) -> Router {
 
 /// The metrics port's router: `/metrics` only.
 pub fn metrics_router(state: SharedState) -> Router {
-    let r = Router::new()
-        .route("/metrics", get(metrics))
-        .fallback(not_found);
+    let r = Router::new().route("/metrics", get(metrics)).fallback(not_found);
     protected(r, state, Listener::Metrics)
 }
 
@@ -703,7 +701,12 @@ pub fn start(state: SharedState, any_port: bool) -> Result<Services> {
     }
     let tls = tls.map(|(c, _)| c);
     serve(admin, tls.clone(), router(state.clone()), shutdown());
-    serve(downloads, tls.clone(), downloads_router(state.clone()), shutdown());
+    serve(
+        downloads,
+        tls.clone(),
+        downloads_router(state.clone()),
+        shutdown(),
+    );
     if let Some(l) = downloads_http {
         serve(l, None, http_router(state.clone()), shutdown());
     }

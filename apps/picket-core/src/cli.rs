@@ -102,7 +102,8 @@ pub enum Cmd {
     },
     /// Put every HTTP port's setting back to its default, offline (recovery): the administration
     /// port then listens on 8443 on every address with the LAN CA's certificate. The edge port
-    /// is left as it is, as the edges know it.
+    /// is left as it is, as the edges know it, but listens on every address again; an HTTP port
+    /// whose default it holds takes the next free port instead. Prints the ports it set.
     ResetListeners {
         #[command(flatten)]
         dir: DataDir,
@@ -503,8 +504,8 @@ fn passwd(data_dir: &Path, generate: bool) -> Result<(), ExitError> {
     Ok(())
 }
 
-/// The settings `reset-listeners` puts back to their defaults: every HTTP port's, `edge_api.port`
-/// excepted (edges are set up with it).
+/// The settings `reset-listeners` puts back to their defaults: every HTTP port's, and the edge
+/// port's bind address. `edge_api.port` stays (edges are set up with it).
 pub const LISTENER_KEYS: &[&str] = &[
     "web.port",
     "web.bind",
@@ -517,10 +518,36 @@ pub const LISTENER_KEYS: &[&str] = &[
     "metrics.enabled",
     "metrics.port",
     "metrics.bind",
+    "edge_api.bind",
 ];
 
+/// The administration and downloads ports `reset-listeners` sets next to the kept edge port:
+/// their defaults, but for one the edge port holds, which takes the first port above its default
+/// that no other listener has.
+fn recovery_ports(edge: u16) -> (u16, u16) {
+    let defaults = [
+        picket_api::edge_api::DEFAULT_WEB_PORT,
+        crate::settings::DEFAULT_DOWNLOADS_PORT,
+    ];
+    let mut taken = vec![edge];
+    taken.extend(defaults);
+    let mut pick = |default: u16| {
+        if default != edge {
+            return default;
+        }
+        let mut p = default;
+        while taken.contains(&p) {
+            p = p.checked_add(1).unwrap_or(1024);
+        }
+        taken.push(p);
+        p
+    };
+    (pick(defaults[0]), pick(defaults[1]))
+}
+
 /// `reset-listeners`: the stored rows of [`LISTENER_KEYS`] removed, so the next start listens as
-/// a fresh instance does, and the change journalled as the CLI's.
+/// a fresh instance does but on the edge port it had ([`recovery_ports`]), and the change
+/// journalled as the CLI's.
 fn reset_listeners(data_dir: &Path) -> Result<(), ExitError> {
     let (_lock, _) = lock_offline(data_dir)?;
     // core.db only, with the data directory as the last workspace, as for `passwd`.
@@ -528,11 +555,23 @@ fn reset_listeners(data_dir: &Path) -> Result<(), ExitError> {
     let opts = crate::db::DbOptions::core(data_dir);
     let mut conn =
         crate::db::open_connection(&opts, 2048).map_err(|e| ExitError::new(1, format!("{e:#}")))?;
-    let patch: serde_json::Map<String, serde_json::Value> = LISTENER_KEYS
-        .iter()
-        .map(|k| ((*k).to_string(), serde_json::Value::Null))
-        .collect();
-    crate::config::store::with_tx(&mut conn, |tx| {
+    let s = crate::config::store::with_tx(&mut conn, |tx| {
+        let edge = crate::settings::load(tx)
+            .map_err(crate::error::CoreError::Other)?
+            .edge_api
+            .port;
+        let (web, downloads) = recovery_ports(edge);
+        let defaults = crate::settings::Settings::default();
+        let mut patch: serde_json::Map<String, serde_json::Value> = LISTENER_KEYS
+            .iter()
+            .map(|k| ((*k).to_string(), serde_json::Value::Null))
+            .collect();
+        if web != defaults.web.port {
+            patch.insert("web.port".into(), web.into());
+        }
+        if downloads != defaults.downloads.port {
+            patch.insert("downloads.port".into(), downloads.into());
+        }
         crate::config::store::apply_settings(
             tx,
             crate::clock::host_now(),
@@ -542,11 +581,11 @@ fn reset_listeners(data_dir: &Path) -> Result<(), ExitError> {
         )
     })
     .map_err(|e| ExitError::new(1, format!("cannot reset the listeners: {e}")))?;
-    let d = crate::settings::Settings::default();
     println!(
-        "The HTTP ports are back to their defaults: administration on port {}, downloads on port {}, \
-         both on every address with the LAN CA's certificate; metrics off. Start core to apply.",
-        d.web.port, d.downloads.port
+        "The listeners are reset: administration on port {}, downloads on port {}, \
+         both on every address with the LAN CA's certificate; metrics off; the edge API on port {} \
+         (kept) on every address. Start core to apply.",
+        s.web.port, s.downloads.port, s.edge_api.port
     );
     Ok(())
 }
@@ -757,5 +796,13 @@ mod tests {
             err.to_string(),
             format!("picket-core {}\n", picket_api::release_version())
         );
+    }
+
+    /// The kept edge port never collides with the HTTP ports `reset-listeners` sets.
+    #[test]
+    fn recovery_ports_step_around_the_edge_port() {
+        assert_eq!(recovery_ports(7443), (8443, 8444));
+        assert_eq!(recovery_ports(8443), (8445, 8444));
+        assert_eq!(recovery_ports(8444), (8443, 8445));
     }
 }

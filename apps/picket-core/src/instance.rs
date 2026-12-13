@@ -448,7 +448,10 @@ fn create_databases(dir: &Path, settings: &crate::settings::Settings, hash: &str
     ];
     if settings.metrics.enabled {
         rows.push(("metrics.enabled".into(), Some(serde_json::json!(true))));
-        rows.push(("metrics.port".into(), Some(serde_json::json!(settings.metrics.port))));
+        rows.push((
+            "metrics.port".into(),
+            Some(serde_json::json!(settings.metrics.port)),
+        ));
     }
     crate::config::system::ensure(&tx, now, dir)?;
     crate::config::store::write_profile(&tx, &crate::config::system::default_profile())?;
