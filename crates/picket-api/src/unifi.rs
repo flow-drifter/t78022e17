@@ -240,6 +240,10 @@ pub struct Uplink {
     pub ap_mac: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub essid: Option<String>,
+    /// The switch port's label as the switch's port table named it at the read (an operator's
+    /// name, else the controller's default); controller history events carry none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub port_name: Option<String>,
 }
 
 /// A client (active, or known and saved).
@@ -678,7 +682,7 @@ impl Topology {
             if e.at_ms <= 0 {
                 return Err("event.at_ms: not a time".into());
             }
-            if !text(&e.name) || !text(&e.uplink.essid) {
+            if !text(&e.name) || !text(&e.uplink.essid) || !text(&e.uplink.port_name) {
                 return Err(format!("event text: at most {MAX_TEXT} bytes"));
             }
             if e.network.as_deref().is_some_and(|n| !is_object_id(n)) {
@@ -865,7 +869,14 @@ impl Inventory {
             }
             for c in &s.clients {
                 mac("client.mac", &c.mac)?;
-                for t in [&c.name, &c.hostname, &c.oui, &c.network_id, &c.uplink.essid] {
+                for t in [
+                    &c.name,
+                    &c.hostname,
+                    &c.oui,
+                    &c.network_id,
+                    &c.uplink.essid,
+                    &c.uplink.port_name,
+                ] {
                     text("client text", t.as_deref().unwrap_or(""))?;
                 }
                 bound("client.ips", c.ips.len(), MAX_ADDRESSES)?;
@@ -882,6 +893,7 @@ impl Inventory {
                 text("device.name", &d.name)?;
                 text("device.model", &d.model)?;
                 text("device.type", &d.kind)?;
+                text("device.port_name", d.uplink.port_name.as_deref().unwrap_or(""))?;
                 bound("device.ips", d.ips.len(), MAX_ADDRESSES)?;
             }
             for g in s.groups.iter().chain(&s.tags) {

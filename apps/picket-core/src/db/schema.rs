@@ -114,7 +114,10 @@ pub struct Schema {
 /// Version 39: UniFi evidence is kept per controller generation (#729): issued assignments
 /// (`unifi_assignments.generation`), topology rows, spans and gaps, and alert device contexts
 /// name the generation they came from, so a new controller reusing site and object ids never
-/// joins another's.
+/// joins another's. Each complete read's memberships are kept as history (`unifi_membership`),
+/// topology rows and alert contexts keep switch port labels, and the controller keeps the
+/// refresh core asks for while an edge reports an assignment conflict
+/// (`unifi_controller.refresh_id`).
 pub const CORE: Schema = Schema {
     name: "core.db",
     version: 39,
@@ -2167,7 +2170,12 @@ CREATE TABLE unifi_controller (
     writes INTEGER NOT NULL,
     refresh_s INTEGER NOT NULL,
     max_age_s INTEGER NOT NULL,
-    updated_at TEXT NOT NULL
+    updated_at TEXT NOT NULL,
+    -- The refresh core asks the designated edge for while an integrated edge reports an
+    -- assignment conflict (one for every edge, at most one new id per unifi::CONFLICT_REFRESH_S),
+    -- and when it was set.
+    refresh_id TEXT,
+    refresh_at TEXT
 ) STRICT;
 
 -- The controller reads the designated edge sent: the newest, and each a site snapshot rests
@@ -2305,7 +2313,9 @@ CREATE TABLE unifi_topology (
     ap_mac TEXT,
     essid TEXT,
     clock_ahead INTEGER NOT NULL,
-    received_at TEXT NOT NULL
+    received_at TEXT NOT NULL,
+    -- The switch port's label the read gave (snapshots only).
+    port_name TEXT
 ) STRICT;
 CREATE UNIQUE INDEX unifi_topology_key ON unifi_topology(generation, site_id, event_key);
 CREATE INDEX unifi_topology_mac ON unifi_topology(generation, site_id, mac, at_ms);
@@ -2319,6 +2329,23 @@ CREATE TABLE unifi_topology_ips (
     PRIMARY KEY (topology_id, ip)
 ) STRICT, WITHOUT ROWID;
 CREATE INDEX unifi_topology_ips_ip ON unifi_topology_ips(ip);
+
+-- Each client's client groups and each UniFi device's tags as a site's complete reads listed
+-- them (#729), one row per change by MAC and generation, kept apart from the topology. objects:
+-- the ids, sorted, space-separated; empty when in none or no longer listed. at: at_ms as a
+-- timestamp, for retention, which keeps each MAC's last row before the query-log window.
+CREATE TABLE unifi_membership (
+    id INTEGER PRIMARY KEY,
+    generation TEXT NOT NULL,
+    site_id TEXT NOT NULL,
+    mac TEXT NOT NULL,
+    at_ms INTEGER NOT NULL,
+    at TEXT NOT NULL,
+    read_id TEXT NOT NULL,
+    objects TEXT NOT NULL
+) STRICT;
+CREATE INDEX unifi_membership_mac ON unifi_membership(generation, site_id, mac, at_ms);
+CREATE INDEX unifi_membership_at ON unifi_membership(at);
 
 -- Times a site's topology is complete for: the controller history read in full, and snapshots
 -- at most unifi::SNAPSHOT_GAP_MS apart. to_at: to_ms as a timestamp, for retention.
@@ -2376,13 +2403,17 @@ CREATE TABLE alert_device_context (
     wired INTEGER,
     switch_mac TEXT,
     port INTEGER,
+    port_name TEXT,
     ap_mac TEXT,
     essid TEXT,
     located_at_ms INTEGER,
     gap_reason TEXT,
     flags TEXT NOT NULL,
     enrich_until_ms INTEGER,
-    resolved_at TEXT NOT NULL
+    resolved_at TEXT NOT NULL,
+    -- The device's client groups (or tags) at the time, space-separated, and the read's time.
+    membership TEXT NOT NULL DEFAULT '',
+    membership_at_ms INTEGER
 ) STRICT;
 CREATE INDEX alert_device_context_enrich ON alert_device_context(generation, site_id, enrich_until_ms) WHERE enrich_until_ms IS NOT NULL;
 
@@ -2403,6 +2434,7 @@ CREATE TABLE alert_device_parents (
     mac TEXT NOT NULL,
     name TEXT,
     port INTEGER,
+    port_name TEXT,
     PRIMARY KEY (alert_id, depth)
 ) STRICT, WITHOUT ROWID;
 "#;
@@ -2568,6 +2600,7 @@ mod tests {
         "unifi_bindings",
         "unifi_controller",
         "unifi_edge_state",
+        "unifi_membership",
         "unifi_reads",
         "unifi_sites",
         "unifi_topology",
