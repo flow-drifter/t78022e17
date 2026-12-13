@@ -15,12 +15,13 @@ use std::time::{Duration, Instant};
 use ipnet::IpNet;
 use picket_api::edge_config::FwMode;
 use picket_api::helper::{
-    ApplyRequest, ApplyResponse, CatchAllFinding, Conditions, DnsCoverage, FwNetwork, HelperError, LocalDst,
-    MAX_LOCAL_DST_NETS, MAX_LOCAL_DST_TOTAL, RedirectCheck, RulesRepaired, SetStatus, error_code, sets,
+    ApplyRequest, ApplyResponse, CatchAllFinding, Conditions, DnsCoverage, FwNetwork, HelperError, IfName,
+    LocalDst, MAX_LOCAL_DST_NETS, MAX_LOCAL_DST_TOTAL, RedirectCheck, RulesRepaired, SetStatus, error_code,
+    sets,
 };
 use tokio::sync::oneshot;
 
-use crate::backend::Backend;
+use crate::backend::{Backend, kernel_set};
 use crate::ipset::{CreateSpec, SetFamily, SetHeader, SetType};
 use crate::iptables::layout::{self, CatchAll, DNS6, FWD, Found, MON, Platform, Scopes};
 use crate::iptables::model::{Rule, Table};
@@ -101,6 +102,26 @@ pub fn set_def(name: &str) -> Option<&'static SetDef> {
     SETS.iter().find(|d| d.name == name)
 }
 
+/// Whether `d` holds per-device entries: one kernel set per protected interface
+/// ([`sets::pair_set`]), never one for every interface.
+pub fn per_interface(d: &SetDef) -> bool {
+    d.name == sets::PICKET4 || d.name == sets::PICKET6
+}
+
+/// Every kernel set of Picket's timed and global sets for these protected interfaces: the global
+/// sets once, the per-device ones once per interface.
+pub fn kernel_sets(pairs: &[IfName]) -> Vec<(&'static SetDef, Option<IfName>)> {
+    let mut v = Vec::new();
+    for d in &SETS {
+        if per_interface(d) {
+            v.extend(pairs.iter().map(|i| (d, Some(*i))));
+        } else {
+            v.push((d, None));
+        }
+    }
+    v
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode {
     Startup,
@@ -177,6 +198,10 @@ pub struct Engine<B: Backend> {
     last_nat_check: Option<Duration>,
     set_alarm: HashMap<&'static str, bool>,
     last_emitted: Option<Conditions>,
+    /// Per-device kernel sets this helper has had in place: one no longer wanted (its interface
+    /// left the rules or went `off`) is destroyed once no rule refers to it, so its entries
+    /// can't come back with the interface.
+    pair_sets: BTreeSet<String>,
 }
 
 fn internal_key(f: Family, o: &Obj, target: Option<&str>) -> String {
@@ -227,6 +252,7 @@ impl<B: Backend> Engine<B> {
             last_nat_check: None,
             set_alarm: HashMap::new(),
             last_emitted: None,
+            pair_sets: BTreeSet::new(),
             persisted: None,
             persist_due: false,
             persist_logged: false,
@@ -265,15 +291,15 @@ impl<B: Backend> Engine<B> {
         self.load_rules();
         if !self.disabled {
             let mut created = Vec::new();
-            for d in &SETS {
-                if let SetCheck::Created = self.check_set(d) {
-                    created.push(d.name);
+            for (d, ingress) in kernel_sets(&self.desired.pair_interfaces()) {
+                if let SetCheck::Created = self.check_set(d, ingress.as_ref()) {
+                    created.push((d.name, ingress));
                 }
             }
-            let timed: Vec<&'static str> = created
+            let timed: Vec<(&'static str, Option<IfName>)> = created
                 .iter()
                 .copied()
-                .filter(|n| sets::TIMED.contains(n))
+                .filter(|(n, _)| sets::TIMED.contains(n))
                 .collect();
             if !timed.is_empty() {
                 match snapshot::restore(&*self.b, &timed) {
@@ -499,7 +525,7 @@ impl<B: Backend> Engine<B> {
     /// At SIGTERM: write the snapshot (edge-firewall.md §4 "Persistence").
     pub fn shutdown(&mut self) {
         self.persist_if_due();
-        match snapshot::write(&*self.b) {
+        match snapshot::write(&*self.b, &self.desired.pair_interfaces()) {
             Ok(n) => tracing::info!(entries = n, "snapshot written"),
             Err(e) => tracing::error!(error = %e, "cannot write the snapshot"),
         }
@@ -507,7 +533,10 @@ impl<B: Backend> Engine<B> {
 
     /// Keys of every object the current rules want.
     fn desired_keys(&self) -> HashSet<String> {
-        let mut k: HashSet<String> = SETS.iter().map(|d| format!("set:{}", d.name)).collect();
+        let mut k: HashSet<String> = kernel_sets(&self.desired.pair_interfaces())
+            .into_iter()
+            .map(|(d, i)| format!("set:{}", kernel_set(d.name, i.as_ref())))
+            .collect();
         let dns6 = self.desired.dns6_interfaces();
         for f in Family::BOTH {
             for c in [FWD, MON] {
@@ -533,17 +562,26 @@ impl<B: Backend> Engine<B> {
         self.last_ok.retain(|k, _| keep.contains(k));
     }
 
-    fn check_set(&mut self, d: &SetDef) -> SetCheck {
-        match self.b.ipset_header(d.name) {
+    /// Checks (and creates or replaces) `d`'s kernel set for `ingress`.
+    fn check_set(&mut self, d: &SetDef, ingress: Option<&IfName>) -> SetCheck {
+        let name = kernel_set(d.name, ingress);
+        let spec = CreateSpec {
+            name: name.to_string(),
+            ..d.spec()
+        };
+        if per_interface(d) {
+            self.pair_sets.insert(name.to_string());
+        }
+        match self.b.ipset_header(&name) {
             Ok(Some(h)) if compatible(&h, d) => SetCheck::Ok(h),
             Ok(Some(h)) => {
                 // Ours by name but created differently (an older helper, or by hand). It can be
                 // replaced only while no rule references it.
                 if h.references == Some(0) {
-                    if let Err(e) = self.b.ipset_destroy(d.name) {
+                    if let Err(e) = self.b.ipset_destroy(&name) {
                         return SetCheck::Failed(format!("incompatible:{}", e.reason()));
                     }
-                    match self.b.ipset_create(&d.spec()) {
+                    match self.b.ipset_create(&spec) {
                         Ok(()) => SetCheck::Created,
                         Err(e) => SetCheck::Failed(e.reason()),
                     }
@@ -551,11 +589,37 @@ impl<B: Backend> Engine<B> {
                     SetCheck::Failed("incompatible".into())
                 }
             }
-            Ok(None) => match self.b.ipset_create(&d.spec()) {
+            Ok(None) => match self.b.ipset_create(&spec) {
                 Ok(()) => SetCheck::Created,
                 Err(e) => SetCheck::Failed(e.reason()),
             },
             Err(e) => SetCheck::Failed(e.reason()),
+        }
+    }
+
+    /// Destroys the per-device kernel sets of interfaces no longer protected, now that the
+    /// chains no longer refer to them. One still referred to (the chain write failed) is tried
+    /// again at the next pass.
+    fn drop_stale_pair_sets(&mut self, pairs: &[IfName]) {
+        let want: BTreeSet<String> = kernel_sets(pairs)
+            .into_iter()
+            .filter(|(d, _)| per_interface(d))
+            .map(|(d, i)| kernel_set(d.name, i.as_ref()).into_owned())
+            .collect();
+        let stale: Vec<String> = self.pair_sets.difference(&want).cloned().collect();
+        for name in stale {
+            match self.b.ipset_destroy(&name) {
+                Ok(()) => {
+                    self.pair_sets.remove(&name);
+                    self.last_ok.remove(&format!("set:{name}"));
+                }
+                Err(e) if e.is_no_set() => {
+                    self.pair_sets.remove(&name);
+                }
+                Err(e) => {
+                    tracing::debug!(set = %name, error = %e, "a per-device set no longer wanted can't be destroyed yet")
+                }
+            }
         }
     }
 
@@ -581,8 +645,9 @@ impl<B: Backend> Engine<B> {
 
     fn account_counters(&mut self, f: Family, t: &Table) {
         let mut add = [0u64; 2];
+        let pairs = self.desired.pair_interfaces();
         for (i, chain) in [FWD, MON].into_iter().enumerate() {
-            if let Some(p) = plan::final_return_packets(t, f, chain) {
+            if let Some(p) = plan::final_return_packets(t, f, chain, &pairs) {
                 let growth = match self.counter_last.insert((f, chain), p) {
                     Some(last) if p >= last => p - last,
                     // The rule was re-added: it counts from zero.
@@ -1084,22 +1149,25 @@ impl<B: Backend> Engine<B> {
         let mut fills: HashMap<&'static str, u64> = HashMap::new();
         let mut timed_status = Vec::new();
 
-        // Sets: created when missing unless disabled; their fill either way.
-        for d in &SETS {
-            let key = format!("set:{}", d.name);
+        // Sets: created when missing unless disabled; their fill either way (a per-device set's
+        // fill is all its interfaces' together, the room the edge accounts for).
+        let pairs = self.desired.pair_interfaces();
+        for (d, ingress) in kernel_sets(&pairs) {
+            let name = kernel_set(d.name, ingress.as_ref());
+            let key = format!("set:{name}");
             if self.disabled {
-                if let Ok(Some(h)) = self.b.ipset_header(d.name) {
-                    fills.insert(d.name, h.elements.unwrap_or(0) as u64);
+                if let Ok(Some(h)) = self.b.ipset_header(&name) {
+                    *fills.entry(d.name).or_default() += h.elements.unwrap_or(0) as u64;
                 }
                 continue;
             }
-            match self.check_set(d) {
+            match self.check_set(d, ingress.as_ref()) {
                 SetCheck::Ok(h) => {
-                    fills.insert(d.name, h.elements.unwrap_or(0) as u64);
+                    *fills.entry(d.name).or_default() += h.elements.unwrap_or(0) as u64;
                     self.last_ok.insert(key, now);
                 }
                 SetCheck::Created => {
-                    fills.insert(d.name, 0);
+                    fills.entry(d.name).or_default();
                     let seen = self.last_ok.get(&key).copied();
                     if let Some(t) = seen {
                         rep.repaired.push(key.clone());
@@ -1110,19 +1178,30 @@ impl<B: Backend> Engine<B> {
                     // place too (its creation failed at start-up, or `enable` after a disabled
                     // boot); only start-up step 1 needs no notice, as the edge connects after it
                     // and seeds itself from `dump`.
-                    if d.timed() && mode != Mode::Startup {
+                    // A newly protected interface's first set held nothing the edge must re-send.
+                    let added = per_interface(d) && seen.is_none() && mode == Mode::Apply;
+                    if d.timed()
+                        && mode != Mode::Startup
+                        && !added
+                        && !rep.recreated.iter().any(|r| r == d.name)
+                    {
                         rep.recreated.push(d.name.to_string());
                     }
                     self.last_ok.insert(key, now);
                 }
                 SetCheck::Failed(r) => {
                     all_ok = false;
-                    rep.pending.push(format!("set:{}:{r}", d.name));
+                    rep.pending.push(format!("set:{name}:{r}"));
                 }
             }
         }
         for d in SETS.iter().filter(|d| d.timed()) {
-            if let Some(&n) = fills.get(d.name) {
+            // Without a protected interface a per-device set has no kernel set and holds nothing.
+            let fill = fills
+                .get(d.name)
+                .copied()
+                .or_else(|| per_interface(d).then_some(0));
+            if let Some(n) = fill {
                 self.alarm(d.name, n, d.maxelem as u64);
                 timed_status.push(SetStatus {
                     name: d.name.into(),
@@ -1255,6 +1334,10 @@ impl<B: Backend> Engine<B> {
             if f == Family::V6 {
                 self.dns6_reached = Ok(last.dns6_reached.iter().cloned().collect());
             }
+        }
+
+        if !self.disabled {
+            self.drop_stale_pair_sets(&pairs);
         }
 
         // Picket's own objects decide rules_ok (rule presence, edge-firewall.md §4 `status`); a

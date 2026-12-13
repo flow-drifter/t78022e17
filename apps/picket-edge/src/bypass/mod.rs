@@ -740,7 +740,9 @@ fn retime_to(edge: &Edge, device: &str, keys: &[FwKey], end: Timestamp, now: Tim
 
 /// The firewall keys of a stored IP allow: a pair per device address it lists (its source
 /// address among them at creation; an address that moved to another device is dropped from the
-/// list, edge-firewall.md §1).
+/// list, edge-firewall.md §1). Each names its pair on whichever interface it was granted
+/// (`ingress: None`): the firewall applies a revoke or re-time to the entries it holds for it,
+/// and a replay grants it again where the address is verified now.
 pub fn allow_keys(a: &StoredAllow) -> Vec<FwKey> {
     let Ok(ip) = a.target.parse::<IpAddr>() else {
         return vec![];
@@ -754,6 +756,7 @@ pub fn allow_keys(a: &StoredAllow) -> Vec<FwKey> {
             set: SetId::pair(ip.is_ipv4()),
             src: Some(s),
             dst: ip,
+            ingress: None,
         })
         .collect()
 }
@@ -1767,7 +1770,7 @@ impl Bypass {
                 .flatten()
                 .collect();
             for g in &mut granted {
-                let moved = g.undo.retain_keys(|k| listed.contains(k));
+                let moved = g.undo.retain_keys(|k| listed.contains(&k.unscoped()));
                 edge.fw.revoke_allow(&text, &moved);
             }
         }
@@ -2268,6 +2271,7 @@ impl Bypass {
                     set: SetId::pair(ip.is_ipv4()),
                     src: Some(x.to_canonical()),
                     dst: ip,
+                    ingress: None,
                 };
                 in_use && !edge.fw.holds_allow(&allow.device, &k)
             })
@@ -2773,7 +2777,7 @@ impl Bypass {
             .collect();
         let (granted, moved): (DeviceKeys, DeviceKeys) = granted
             .into_iter()
-            .partition(|(d, k)| listed.contains(&(d.as_str(), *k)));
+            .partition(|(d, k)| listed.contains(&(d.as_str(), k.unscoped())));
         revoke_each(edge, &moved);
         // Every change takes effect whether or not allows.json takes it, address expansions
         // included (their kernel entries exist already): the memory stays authoritative, so a
@@ -3015,7 +3019,7 @@ impl Bypass {
                 .flat_map(allow_keys)
                 .collect();
             let mut keys = Self::device_keys_of(&a.device, &outcomes.newly_granted);
-            keys.retain(|(_, k)| !listed.contains(k));
+            keys.retain(|(_, k)| !listed.contains(&k.unscoped()));
             revoke_each(edge, &keys);
             return true;
         };
@@ -4423,6 +4427,7 @@ pub(crate) mod tests {
         let new_ip2: IpAddr = "93.184.216.35".parse().unwrap();
         let pair_key = |dst: IpAddr| FwKey {
             set: SetId::P4,
+            ingress: picket_api::helper::IfName::new("br0"),
             src: Some(src1),
             dst,
         };
@@ -4769,6 +4774,7 @@ pub(crate) mod tests {
         let dst2: IpAddr = "93.184.216.42".parse().unwrap();
         let pair_key = |src: IpAddr, dst: IpAddr| FwKey {
             set: SetId::P4,
+            ingress: picket_api::helper::IfName::new("br0"),
             src: Some(src),
             dst,
         };
@@ -5063,6 +5069,7 @@ pub(crate) mod tests {
             let dst1: IpAddr = "93.184.216.61".parse().unwrap();
             let pair_key = |src: IpAddr| FwKey {
                 set: SetId::P4,
+                ingress: picket_api::helper::IfName::new("br0"),
                 src: Some(src),
                 dst: dst1,
             };
@@ -5200,6 +5207,7 @@ pub(crate) mod tests {
         let dst_now_local: IpAddr = "93.184.216.72".parse().unwrap();
         let pair_key = |src: IpAddr, dst: IpAddr| FwKey {
             set: SetId::P4,
+            ingress: picket_api::helper::IfName::new("br0"),
             src: Some(src),
             dst,
         };
@@ -5453,6 +5461,7 @@ pub(crate) mod tests {
         let dst1: IpAddr = "93.184.216.81".parse().unwrap();
         let pair_key = |src: IpAddr| FwKey {
             set: SetId::P4,
+            ingress: picket_api::helper::IfName::new("br0"),
             src: Some(src),
             dst: dst1,
         };
@@ -5651,6 +5660,7 @@ pub(crate) mod tests {
         let dst2: IpAddr = "93.184.216.92".parse().unwrap();
         let pair_key = |src: IpAddr, dst: IpAddr| FwKey {
             set: SetId::P4,
+            ingress: picket_api::helper::IfName::new("br0"),
             src: Some(src),
             dst,
         };
@@ -6031,6 +6041,7 @@ pub(crate) mod tests {
     fn v4_pair_key(src: IpAddr, dst: IpAddr) -> FwKey {
         FwKey {
             set: SetId::P4,
+            ingress: picket_api::helper::IfName::new("br0"),
             src: Some(src),
             dst,
         }
@@ -6662,6 +6673,7 @@ pub(crate) mod tests {
         let dst1: IpAddr = "93.184.216.151".parse().unwrap();
         let pair_key = |src: IpAddr, dst: IpAddr| FwKey {
             set: SetId::P4,
+            ingress: picket_api::helper::IfName::new("br0"),
             src: Some(src),
             dst,
         };
@@ -6982,6 +6994,7 @@ pub(crate) mod tests {
         let dst2: IpAddr = "93.184.216.142".parse().unwrap();
         let pair_key = |src: IpAddr, dst: IpAddr| FwKey {
             set: SetId::P4,
+            ingress: picket_api::helper::IfName::new("br0"),
             src: Some(src),
             dst,
         };
@@ -7234,6 +7247,7 @@ pub(crate) mod tests {
         let dst_sib: IpAddr = "93.184.216.152".parse().unwrap();
         let pair_key = |src: IpAddr, dst: IpAddr| FwKey {
             set: SetId::P4,
+            ingress: picket_api::helper::IfName::new("br0"),
             src: Some(src),
             dst,
         };
@@ -7638,6 +7652,7 @@ pub(crate) mod tests {
         let dst2: IpAddr = "93.184.216.162".parse().unwrap();
         let pair_key = |dst: IpAddr| FwKey {
             set: SetId::P4,
+            ingress: picket_api::helper::IfName::new("br0"),
             src: Some(src1),
             dst,
         };
@@ -8040,6 +8055,7 @@ pub(crate) mod tests {
         ];
         let pair_key = |dst: IpAddr| FwKey {
             set: SetId::P4,
+            ingress: picket_api::helper::IfName::new("br0"),
             src: Some(src1),
             dst,
         };
@@ -9072,6 +9088,7 @@ pub(crate) mod tests {
             async move {
                 fw.ensure(&FwRequest {
                     client: src1,
+                    ingress: None,
                     device: &k,
                     profile: "lan",
                     firewall: &fw_cfg,

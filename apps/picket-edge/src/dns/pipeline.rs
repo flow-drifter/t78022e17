@@ -764,6 +764,7 @@ async fn handle(edge: &Edge, inb: Inbound<'_>, buf: Vec<u8>, delivery: Option<&m
         to,
         device: &device,
         dkey: &dkey,
+        ingress: inb.ingress,
         tstart,
         buf: &rb,
         trace,
@@ -879,6 +880,8 @@ struct Ctx<'a> {
     to: ReplyTo<'a>,
     device: &'a Device,
     dkey: &'a DeviceKey,
+    /// The interface (index) the query arrived on, where known ([`Inbound::ingress`]).
+    ingress: Option<u32>,
     tstart: tokio::time::Instant,
     /// The listener's reply buffer.
     buf: &'a ReplyBuf,
@@ -1420,6 +1423,7 @@ impl<'a> Ctx<'a> {
         }
         let req = FwRequest {
             client: self.device.ip,
+            ingress: self.ingress,
             device: self.dkey,
             profile: &self.profile.id,
             firewall: &self.profile.cfg.firewall,

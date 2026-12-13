@@ -159,6 +159,7 @@ impl Held {
     fn req<'a>(&'a self, firewall: &'a ProfileFirewall) -> FwRequest<'a> {
         FwRequest {
             client: self.client,
+            ingress: None,
             device: &self.device,
             profile: "p",
             firewall,

@@ -5,9 +5,12 @@
 //!
 //! ```json
 //! {"version":1,"written_at_ms":1763700000000,"sets":[
-//!   {"set":"picket4","entries":[["192.168.1.10","93.184.216.34",250], …]},
+//!   {"set":"picket4","ingress":"br0","entries":[["192.168.1.10","93.184.216.34",250], …]},
 //!   {"set":"picket-g4","entries":[[null,"1.1.1.1",30], …]}, …]}
 //! ```
+//!
+//! A per-device set is written once per protected interface, with the interface it is granted
+//! on (`ingress`), and restored only into that interface's set.
 //!
 //! Each entry is `[src | null, dst, remaining seconds]`. Up to four sets of 262,144 entries is
 //! tens of MB of JSON, more than the helper's `MemoryMax=64M` could hold at once, so both the
@@ -32,10 +35,10 @@ use std::io::{self, Read};
 use std::net::IpAddr;
 use std::time::Duration;
 
-use picket_api::helper::{MAX_TIMEOUT_S, sets};
+use picket_api::helper::{IfName, MAX_TIMEOUT_S, sets};
 use serde::de::{self, DeserializeSeed, IgnoredAny, MapAccess, SeqAccess, Visitor};
 
-use crate::backend::{Backend, SetOp};
+use crate::backend::{Backend, SetOp, kernel_set};
 use crate::ipset::Elem;
 
 pub const SNAP_FILE: &str = "snap.json";
@@ -43,21 +46,31 @@ pub const SNAP_FILE: &str = "snap.json";
 pub const SNAP_MAX: u64 = 256 << 20;
 const BATCH: usize = 512;
 
-/// Writes the four timed sets with their remaining timeouts. A set that is missing is written
-/// empty. Returns the number of entries written.
-pub fn write<B: Backend + ?Sized>(b: &B) -> io::Result<usize> {
+/// Writes the timed sets with their remaining timeouts, the per-device ones of each of `pairs`
+/// (the protected interfaces). A set that is missing is written empty. Returns the number of
+/// entries written.
+pub fn write<B: Backend + ?Sized>(b: &B, pairs: &[IfName]) -> io::Result<usize> {
     let written_at = b.wall_ms();
     let mut total = 0usize;
+    let targets: Vec<(&'static str, Option<IfName>)> = crate::engine::kernel_sets(pairs)
+        .into_iter()
+        .filter(|(d, _)| d.timed())
+        .map(|(d, i)| (d.name, i))
+        .collect();
     b.write_file(SNAP_FILE, &mut |w| {
         write!(w, "{{\"version\":1,\"written_at_ms\":{written_at},\"sets\":[")?;
-        for (i, set) in sets::TIMED.iter().enumerate() {
+        for (i, (set, ingress)) in targets.iter().enumerate() {
             if i > 0 {
                 w.write_all(b",")?;
             }
-            write!(w, "{{\"set\":\"{set}\",\"entries\":[")?;
+            match ingress {
+                Some(n) => write!(w, "{{\"set\":\"{set}\",\"ingress\":\"{n}\",\"entries\":[")?,
+                None => write!(w, "{{\"set\":\"{set}\",\"entries\":[")?,
+            }
+            let kernel = kernel_set(set, ingress.as_ref());
             let mut first = true;
             let mut err: Option<io::Error> = None;
-            let listed = b.ipset_list(set, &mut |m| {
+            let listed = b.ipset_list(&kernel, &mut |m| {
                 if err.is_some() {
                     return;
                 }
@@ -93,7 +106,7 @@ pub fn write<B: Backend + ?Sized>(b: &B) -> io::Result<usize> {
             if let Err(e) = listed
                 && !e.is_no_set()
             {
-                tracing::warn!(set, error = %e, "snapshot: could not list set");
+                tracing::warn!(set = %kernel, error = %e, "snapshot: could not list set");
             }
             w.write_all(b"]}")?;
         }
@@ -113,12 +126,14 @@ pub struct RestoreReport {
     pub clock_earlier: bool,
 }
 
-/// An entry to add: its set, its element and what it had left at stop (ms).
-type Pending = (&'static str, Elem, i64);
+/// An entry to add: its set and interface, its element and what it had left at stop (ms).
+type Pending = (&'static str, Option<IfName>, Elem, i64);
+/// A kernel set to restore into: a set, and the interface for a per-device one.
+pub type Target = (&'static str, Option<IfName>);
 
 struct Ctx<'a, B: Backend + ?Sized> {
     b: &'a B,
-    targets: &'a [&'static str],
+    targets: &'a [Target],
     now_ms: i64,
     uptime_ms: i64,
     /// Elapsed time from writing to the start of the restore.
@@ -175,7 +190,7 @@ impl<B: Backend + ?Sized> Ctx<'_, B> {
         let elapsed = self.elapsed_now(start);
         let mut sent = Vec::new();
         let mut ops = Vec::new();
-        for (set, elem, t_ms) in entries {
+        for (set, ingress, elem, t_ms) in entries {
             let left_ms = t_ms - elapsed;
             if left_ms < 1000 {
                 // Ran out while the restore was reading or adding earlier entries.
@@ -183,11 +198,12 @@ impl<B: Backend + ?Sized> Ctx<'_, B> {
                 continue;
             }
             ops.push(SetOp {
+                ingress,
                 set,
                 elem,
                 timeout: Some(u32::try_from(left_ms / 1000).unwrap_or(MAX_TIMEOUT_S)),
             });
-            sent.push((set, elem, t_ms));
+            sent.push((set, ingress, elem, t_ms));
         }
         if ops.is_empty() {
             return Vec::new();
@@ -203,7 +219,7 @@ impl<B: Backend + ?Sized> Ctx<'_, B> {
         unsent
     }
 
-    fn entry(&mut self, set: &'static str, src: Option<IpAddr>, dst: IpAddr, t: u64) {
+    fn entry(&mut self, (set, ingress): Target, src: Option<IpAddr>, dst: IpAddr, t: u64) {
         let Some(elapsed) = self.elapsed_ms else { return };
         if self.per_set >= sets::MAXELEM as usize {
             self.report.skipped += 1;
@@ -226,7 +242,7 @@ impl<B: Backend + ?Sized> Ctx<'_, B> {
             }
         };
         self.per_set += 1;
-        self.batch.push((set, elem, t_ms));
+        self.batch.push((set, ingress, elem, t_ms));
         if self.batch.len() >= BATCH {
             self.flush();
         }
@@ -236,7 +252,7 @@ impl<B: Backend + ?Sized> Ctx<'_, B> {
 struct Top<'c, 'a, B: Backend + ?Sized>(&'c mut Ctx<'a, B>);
 struct SetsSeed<'c, 'a, B: Backend + ?Sized>(&'c mut Ctx<'a, B>);
 struct SetSeed<'c, 'a, B: Backend + ?Sized>(&'c mut Ctx<'a, B>);
-struct EntriesSeed<'c, 'a, B: Backend + ?Sized>(&'c mut Ctx<'a, B>, &'static str);
+struct EntriesSeed<'c, 'a, B: Backend + ?Sized>(&'c mut Ctx<'a, B>, Target);
 
 /// Aborts the parse without an error once the clock is found to be earlier than the snapshot.
 const CLOCK_EARLIER: &str = "picket: clock earlier than snapshot";
@@ -317,12 +333,29 @@ impl<'de, B: Backend + ?Sized> Visitor<'de> for SetSeed<'_, '_, B> {
         f.write_str("a set object")
     }
     fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
-        let mut target: Option<&'static str> = None;
+        // Written in this order: `set`, then `ingress` for a per-device set, then `entries`.
+        let mut name: Option<String> = None;
+        let mut ingress: Option<IfName> = None;
+        let mut target: Option<Target> = None;
         while let Some(key) = map.next_key::<String>()? {
             match key.as_str() {
                 "set" => {
-                    let name = map.next_value::<String>()?;
-                    target = self.0.targets.iter().copied().find(|t| *t == name);
+                    name = Some(map.next_value::<String>()?);
+                    target = self
+                        .0
+                        .targets
+                        .iter()
+                        .copied()
+                        .find(|(t, i)| name.as_deref() == Some(*t) && *i == ingress);
+                }
+                "ingress" => {
+                    ingress = Some(map.next_value::<IfName>()?);
+                    target = self
+                        .0
+                        .targets
+                        .iter()
+                        .copied()
+                        .find(|(t, i)| name.as_deref() == Some(*t) && *i == ingress);
                 }
                 "entries" => match target {
                     Some(set) => {
@@ -365,9 +398,9 @@ impl<'de, B: Backend + ?Sized> Visitor<'de> for EntriesSeed<'_, '_, B> {
     }
 }
 
-/// Restores the snapshot into `targets` (the timed sets created at this start). Doesn't delete
-/// the file.
-pub fn restore<B: Backend + ?Sized>(b: &B, targets: &[&'static str]) -> io::Result<RestoreReport> {
+/// Restores the snapshot into `targets` (the timed kernel sets created at this start). Doesn't
+/// delete the file.
+pub fn restore<B: Backend + ?Sized>(b: &B, targets: &[Target]) -> io::Result<RestoreReport> {
     let Some(reader) = b.open_file(SNAP_FILE)? else {
         return Ok(RestoreReport::default());
     };

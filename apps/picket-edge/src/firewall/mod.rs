@@ -109,7 +109,7 @@ use tokio::sync::{Notify, mpsc, oneshot, watch};
 use picket_api::edge_config::{EdgeConfig, FwGranularity, FwMode, ListenerProto, OnFull};
 use picket_api::helper::{
     ApplyRequest, ApplyResponse, Conditions as HelperConditions, DeleteRequest, DumpRequest, DumpResponse,
-    EnsureRequest, EnsureResponse, Frame, HelloRequest, HelloResponse, InterfaceMode, MAX_DUMP_LIMIT,
+    EnsureRequest, EnsureResponse, Frame, HelloRequest, HelloResponse, IfName, InterfaceMode, MAX_DUMP_LIMIT,
     MAX_TIMEOUT_S, PROTO_VERSION, RedirectCheck, RulesRepaired, SetFull, StatusResponse, error_code, kind,
     sets,
 };
@@ -194,6 +194,17 @@ impl Default for FwTuning {
             drop_reconcile_every: Duration::from_secs(30),
         }
     }
+}
+
+/// Where a per-device entry for one source address goes ([`FwClient::scope_of`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Scope {
+    /// The protected interface the address is verified on.
+    On(IfName),
+    /// Its interface isn't protected: Picket's rules never see its traffic.
+    Unprotected,
+    /// Its interface can't be told: no entry.
+    Ambiguous,
 }
 
 /// What the active config asks of the firewall.
@@ -1265,13 +1276,29 @@ impl FwClient {
         self.shadow().live(k, now).map(|e| e.exp())
     }
 
-    /// Whether the device with key text `device` holds a live IP allow on `k`.
+    /// Whether the device with key text `device` holds a live IP allow on `k` (on any interface,
+    /// for a key that names none).
     pub fn holds_allow(&self, device: &str, k: &FwKey) -> bool {
         let now = self.now_s();
         let owner = owner_of(device);
-        self.shadow()
-            .live(k, now)
-            .is_some_and(|e| e.allow_owner == Some(owner) && e.allow_exp > now)
+        let sh = self.shadow();
+        Self::held_keys(&sh, k).into_iter().any(|k| {
+            sh.live(&k, now)
+                .is_some_and(|e| e.allow_owner == Some(owner) && e.allow_exp > now)
+        })
+    }
+
+    /// The map's keys `k` names: itself, or for a per-device key without an interface
+    /// ([`crate::bypass::allow_keys`]) the source's keys to that destination on every interface
+    /// (itself while the map holds none).
+    fn held_keys(sh: &Shadow, k: &FwKey) -> Vec<FwKey> {
+        match (k.ingress, k.src) {
+            (None, Some(src)) if k.set.is_pair() => {
+                let v: Vec<FwKey> = sh.keys_from(&src).filter(|x| k.covers(x)).collect();
+                if v.is_empty() { vec![*k] } else { v }
+            }
+            _ => vec![*k],
+        }
     }
 
     /// Live keys in the shadow map (tests, `status`).
@@ -2046,24 +2073,101 @@ impl FwClient {
         }
     }
 
-    /// The keys an answer address needs.
-    fn keys(&self, req: &FwRequest<'_>, ip: IpAddr) -> Vec<FwKey> {
+    /// The keys an answer address needs, and whether the client's own per-device one was
+    /// withheld: its interface can't be told ([`Scope::Ambiguous`]).
+    fn keys(&self, req: &FwRequest<'_>, ip: IpAddr) -> (Vec<FwKey>, bool) {
         let v4 = ip.is_ipv4();
         match req.firewall.granularity {
-            FwGranularity::PerDevice => self
-                .expand(req.client, req.device, v4)
-                .into_iter()
-                .map(|src| FwKey {
-                    set: SetId::pair(v4),
-                    src: Some(src),
+            FwGranularity::PerDevice => {
+                let v = self.view.load();
+                let mac = match req.device {
+                    crate::dns::profiles::DeviceKey::Mac(m) => Some(*m),
+                    _ => None,
+                };
+                let client = req.client.to_canonical();
+                let mut withheld = false;
+                let mut keys = Vec::new();
+                for src in self.expand(req.client, req.device, v4) {
+                    let hint = if src == client { req.ingress } else { None };
+                    match self.scope_of(&v, src, mac, hint) {
+                        Scope::On(ingress) => keys.push(FwKey {
+                            set: SetId::pair(v4),
+                            src: Some(src),
+                            dst: ip,
+                            ingress: Some(ingress),
+                        }),
+                        Scope::Unprotected => {}
+                        // The device's other addresses only follow where they can be placed.
+                        Scope::Ambiguous => withheld |= src == client,
+                    }
+                }
+                (keys, withheld)
+            }
+            FwGranularity::Global => (
+                vec![FwKey {
+                    set: SetId::global(v4),
+                    src: None,
                     dst: ip,
-                })
-                .collect(),
-            FwGranularity::Global => vec![FwKey {
-                set: SetId::global(v4),
-                src: None,
-                dst: ip,
-            }],
+                    ingress: None,
+                }],
+                false,
+            ),
+        }
+    }
+
+    /// Where a per-device entry for `src` goes: the protected interface it is verified on
+    /// (#729). A device's MAC places the address on the link the neighbour table holds it on
+    /// for that MAC; otherwise the interface the query arrived on (`hint`), else the one
+    /// connected subnet holding it (never for a link-local address). An address the neighbour
+    /// table has for that MAC on two links, or on another link than the query came in on, or in
+    /// two links' subnets equally, is ambiguous: the entry is withheld rather than granted where
+    /// another device may use it. So is one whose link is unknown while several interfaces are
+    /// protected (with just one, that is the only place its traffic meets Picket's rules). An
+    /// address on an interface that isn't protected needs no entry.
+    fn scope_of(&self, v: &View, src: IpAddr, mac: Option<Mac>, hint: Option<u32>) -> Scope {
+        let src = src.to_canonical();
+        let snap = self.interfaces.snapshot();
+        let mut link = None;
+        if let Some(m) = mac {
+            let nb = self.neighbours.snapshot();
+            let mut on = nb.links_of(&src).iter().filter(|(_, x)| *x == m).map(|(l, _)| *l);
+            if let Some(l) = on.next() {
+                if on.any(|x| x != l) {
+                    return Scope::Ambiguous;
+                }
+                link = Some(l);
+            }
+        }
+        match (link, hint) {
+            (Some(l), Some(h)) if l != h => return Scope::Ambiguous,
+            (None, Some(h)) => link = Some(h),
+            _ => {}
+        }
+        // A link-local address names no link: every one has that network.
+        let link_local = match src {
+            IpAddr::V4(a) => a.is_link_local(),
+            IpAddr::V6(a) => a.is_unicast_link_local(),
+        };
+        if link.is_none() && !link_local {
+            match crate::dns::assigned::route_link(snap.last_table(), src) {
+                Ok(l) => link = l,
+                Err(()) => return Scope::Ambiguous,
+            }
+        }
+        let scope = |name: &str| match v.modes.get(name) {
+            Some(m) if *m != FwMode::Off => IfName::new(name).map_or(Scope::Ambiguous, Scope::On),
+            _ => Scope::Unprotected,
+        };
+        // The last table read names it, as it places the client's address (a failed re-read
+        // keeps it).
+        if let Some(name) = link.and_then(|l| snap.last_table().names.get(&l).cloned()) {
+            return scope(&name);
+        }
+        let mut protected = v.modes.iter().filter(|(_, m)| **m != FwMode::Off);
+        match (protected.next(), protected.next()) {
+            (None, _) => Scope::Unprotected,
+            (Some((name, _)), None) => scope(name),
+            _ => Scope::Ambiguous,
         }
     }
 
@@ -2395,7 +2499,7 @@ impl FwClient {
             if picket_api::is_unspecified(ip) || ip.is_multicast() {
                 continue;
             }
-            for k in self.keys(req, ip) {
+            for k in self.keys(req, ip).0 {
                 if let Some(e) = sh.live(&k, now)
                     && !inf.contains_key(&k)
                     && !e.unconfirmed
@@ -2428,7 +2532,7 @@ impl FwClient {
                 continue;
             }
             let need_until = now + u64::from(addr.client_ttl) + 1;
-            for k in self.keys(req, ip) {
+            for k in self.keys(req, ip).0 {
                 if Self::confirmed_held_until(&sh, &a.confirmed, &k, now) >= need_until {
                     continue;
                 }
@@ -2485,7 +2589,13 @@ impl FwClient {
                 }
                 // The grant follows only entries the device may hold (its share, the set's room).
                 let mut granted = false;
-                for k in self.keys(req, ip) {
+                let (keys, withheld) = self.keys(req, ip);
+                if withheld && a.requires(self, ip) {
+                    // The source's interface can't be told: no entry is granted, and an answer
+                    // that needs one isn't served.
+                    a.failed.push((ip, FwRefusal::AddressChanged));
+                }
+                for k in keys {
                     granted |= self.key_step(&mut sh, &mut inf, &mut q, &mut a, k, ip, addr.client_ttl);
                 }
                 if granted && let (Some(m), FwGranularity::PerDevice) = (a.mac, req.firewall.granularity) {
@@ -2587,6 +2697,7 @@ impl FwClient {
             set: SetId::global(v4),
             src: None,
             dst: ip,
+            ingress: None,
         };
         let sh = self.shadow();
         if sh.live(&global, now).is_some() {
@@ -2600,12 +2711,21 @@ impl FwClient {
                 let Some(iface) = self.enforced_path(&v, client) else {
                     return false;
                 };
+                // The entry on the interface the address is verified on; where that can't be told,
+                // any the address holds.
                 let pair = FwKey {
                     set: SetId::pair(v4),
                     src: Some(client),
                     dst: ip,
+                    ingress: match self.scope_of(&v, client, None, None) {
+                        Scope::On(i) => Some(i),
+                        Scope::Unprotected | Scope::Ambiguous => None,
+                    },
                 };
-                !self.open_dst(&v, &iface, ip, false) && sh.live(&pair, now).is_none()
+                let held = sh
+                    .keys_from(&client)
+                    .any(|k| pair.covers(&k) && sh.live(&k, now).is_some());
+                !self.open_dst(&v, &iface, ip, false) && !held
             })
     }
 
@@ -2691,22 +2811,36 @@ impl FwClient {
         }
         let ip = ip.to_canonical();
         let v4 = ip.is_ipv4();
-        let keys: Vec<FwKey> = addrs
+        let device_mac = crate::neighbours::parse_mac(owner_text);
+        // Each address's pair goes to the interface it is verified on (#729); one whose interface
+        // can't be told gets none.
+        let v = self.view.load();
+        let mut withheld = false;
+        let mut keys: Vec<FwKey> = Vec::new();
+        for a in addrs
             .iter()
             .map(IpAddr::to_canonical)
             .filter(|a| a.is_ipv4() == v4)
-            .map(|a| FwKey {
-                set: SetId::pair(v4),
-                src: Some(a),
-                dst: ip,
-            })
-            .collect();
-        if keys.is_empty() {
-            return Err(AllowGrantError::Permanent(
-                "the device has no address in the IP's family".into(),
-            ));
+        {
+            match self.scope_of(&v, a, device_mac, None) {
+                Scope::On(i) => keys.push(FwKey {
+                    set: SetId::pair(v4),
+                    src: Some(a),
+                    dst: ip,
+                    ingress: Some(i),
+                }),
+                Scope::Unprotected => {}
+                Scope::Ambiguous => withheld = true,
+            }
         }
-        let device_mac = crate::neighbours::parse_mac(owner_text);
+        drop(v);
+        if keys.is_empty() {
+            return Err(AllowGrantError::Permanent(if withheld {
+                "the device's network can't be verified".into()
+            } else {
+                "the device has no address in the IP's family".into()
+            }));
+        }
         let now = self.now_s();
         let allow_exp = now + secs;
         let owner = owner_of(owner_text);
@@ -3203,13 +3337,13 @@ impl FwClient {
             let mut sh = self.shadow();
             let moved: Vec<FwKey> = keys
                 .iter()
+                .flat_map(|k| Self::held_keys(&sh, k))
                 .filter(|k| {
                     k.src.is_some_and(|ip| {
                         self.owner_mac(&ip)
                             .is_some_and(|mac| !is_disputed(&mac) && owner_of_mac(&mac) != owner)
                     })
                 })
-                .copied()
                 .collect();
             self.write_allow_in(&mut sh, &mut out, &moved, None, Some(device), false);
             moved
@@ -3250,7 +3384,8 @@ impl FwClient {
         let now = self.now_s();
         let new_allow = secs.map(|s| now + s).unwrap_or(0);
         let guard = device.map(owner_of);
-        for k in keys {
+        let keys: Vec<FwKey> = keys.iter().flat_map(|k| Self::held_keys(sh, k)).collect();
+        for k in &keys {
             let Some(e) = sh.get(k).copied() else { continue };
             if let Some(owner) = guard {
                 // A re-time that would keep the allow on longer skips an address another
@@ -3359,10 +3494,22 @@ impl FwClient {
                 }
                 let allow_exp = now + left;
                 let owner = owner_of(&a.device);
+                let mac = crate::neighbours::parse_mac(&a.device);
+                let v = self.view.load();
                 for k in crate::bypass::allow_keys(a) {
                     if k.src.is_some_and(|ip| !self.holds(owner, &ip)) {
                         continue;
                     }
+                    // Granted again on the interface the address is verified on now; nowhere if
+                    // that can't be told.
+                    let Some(src) = k.src else { continue };
+                    let Scope::On(ingress) = self.scope_of(&v, src, mac, None) else {
+                        continue;
+                    };
+                    let k = FwKey {
+                        ingress: Some(ingress),
+                        ..k
+                    };
                     let cur = sh.live(&k, now).map(shadow::Entry::exp).unwrap_or(0);
                     sh.upsert(k, 0, Some(allow_exp), owner, now);
                     if cur < allow_exp {
@@ -3537,7 +3684,10 @@ impl FwClient {
                 self.reconcile_key(&mut sh, &mut out, k, mac, adopt, force);
             }
             drop(inflight);
+            // The address follows the device's grants only on the interface it is verified on.
+            let scope = self.scope_of(&self.view.load(), ip, Some(mac), None);
             for (set, dst, exp) in sh.grants_of(&mac, now).into_iter().filter(|_| live) {
+                let Scope::On(ingress) = scope else { break };
                 if dst.is_ipv4() != v4 {
                     continue;
                 }
@@ -3545,6 +3695,7 @@ impl FwClient {
                     set,
                     src: Some(ip),
                     dst,
+                    ingress: Some(ingress),
                 };
                 let cur = sh.live(&k, now).copied();
                 if cur.is_some_and(|e| e.exp() >= exp) {
@@ -3914,6 +4065,7 @@ impl FwClient {
                     let fam_ok = |a: &IpAddr| a.is_ipv4() == matches!(set, SetId::P4 | SetId::G4);
                     let ok = fam_ok(&e.dst)
                         && (set.is_pair() == e.src.is_some())
+                        && (set.is_pair() == e.ingress.is_some())
                         && e.src.as_ref().is_none_or(fam_ok);
                     if ok && out.len() < 4 * sets::MAXELEM as usize {
                         out.push((
@@ -3921,6 +4073,7 @@ impl FwClient {
                                 set,
                                 src: e.src.map(|s| s.to_canonical()),
                                 dst: e.dst.to_canonical(),
+                                ingress: e.ingress,
                             },
                             e.timeout_s,
                         ));
@@ -4769,6 +4922,7 @@ mod tests {
 
     mod acks;
     mod confirm;
+    mod ingress;
 
     #[test]
     fn helper_conditions_name_each_family_and_network_without_coverage() {
@@ -5248,6 +5402,7 @@ mod tests {
         }];
         c.ensure(&FwRequest {
             client: "192.168.1.10".parse().unwrap(),
+            ingress: None,
             device: &dev,
             profile: "p",
             firewall: fw,
@@ -5265,6 +5420,7 @@ mod tests {
         }];
         c.ensure(&FwRequest {
             client,
+            ingress: None,
             device: &device,
             profile: "p",
             firewall: &firewall,
@@ -5490,6 +5646,7 @@ mod tests {
         c.set_needed(true);
         c.view.store(Arc::new(View {
             ack_wait_ms: 3000,
+            modes: [("br0".to_string(), FwMode::Enforce)].into_iter().collect(),
             ..View::default()
         }));
         let mut rx = c.fast_rx.lock().unwrap().take().unwrap();
@@ -5580,6 +5737,7 @@ mod tests {
         c.set_needed(true);
         c.view.store(Arc::new(View {
             ack_wait_ms: 3000,
+            modes: [("br0".to_string(), FwMode::Enforce)].into_iter().collect(),
             ..View::default()
         }));
         let mut rx = c.fast_rx.lock().unwrap().take().unwrap();
@@ -5601,6 +5759,7 @@ mod tests {
             }];
             c.ensure(&FwRequest {
                 client: ip,
+                ingress: None,
                 device: &device,
                 profile: "p",
                 firewall: &firewall,
@@ -5709,6 +5868,7 @@ mod tests {
             }];
             let req = FwRequest {
                 client: ip,
+                ingress: None,
                 device: &device,
                 profile: "p",
                 firewall: &firewall,
@@ -5776,6 +5936,7 @@ mod tests {
             for i in 0..SHARE {
                 let other = FwKey {
                     set: k.set,
+                    ingress: k.ingress,
                     src: Some("192.168.1.60".parse().unwrap()),
                     dst: ip4(0x0a00_0000 + i),
                 };
@@ -5834,6 +5995,7 @@ mod tests {
                 sh.upsert_dns(
                     FwKey {
                         set: k.set,
+                        ingress: k.ingress,
                         src: Some("192.168.1.60".parse().unwrap()),
                         dst: ip4(0x0a00_0000 + i),
                     },
@@ -5863,6 +6025,7 @@ mod tests {
             let denied = c
                 .ensure(&FwRequest {
                     client: ip,
+                    ingress: None,
                     device: &device,
                     profile: "p",
                     firewall: &firewall,
@@ -5944,6 +6107,7 @@ mod tests {
         assert_eq!((o.added, o.late, o.servfail()), (1, false, false));
         let k = FwKey {
             set: SetId::P4,
+            ingress: IfName::new("br0"),
             src: Some("192.168.1.10".parse().unwrap()),
             dst: "1.1.1.1".parse().unwrap(),
         };
@@ -6001,6 +6165,7 @@ mod tests {
     fn pkey(src: &str, dst: &str) -> FwKey {
         FwKey {
             set: SetId::P4,
+            ingress: IfName::new("br0"),
             src: Some(src.parse().unwrap()),
             dst: dst.parse().unwrap(),
         }
@@ -6057,6 +6222,7 @@ mod tests {
             for i in 0..n {
                 let k = FwKey {
                     set: SetId::P4,
+                    ingress: IfName::new("br0"),
                     src: Some("192.168.1.10".parse().unwrap()),
                     dst: IpAddr::from(std::net::Ipv4Addr::from(0x0b00_0000 + i)),
                 };
@@ -6236,6 +6402,7 @@ mod tests {
         );
         let key = |src, dst| FwKey {
             set: SetId::pair(true),
+            ingress: IfName::new("br0"),
             src: Some(src),
             dst,
         };
@@ -6868,6 +7035,7 @@ mod tests {
                     .collect();
                 c.ensure(&FwRequest {
                     client: ip,
+                    ingress: None,
                     device: &device,
                     profile: "p",
                     firewall: &firewall,
@@ -7688,6 +7856,7 @@ mod tests {
         ensure_mac(&c, x, b, d2, 300).await;
         let k2 = FwKey {
             set: SetId::pair(true),
+            ingress: IfName::new("br0"),
             src: Some(x),
             dst: d2,
         };
@@ -7777,6 +7946,7 @@ mod tests {
                 let x: IpAddr = "192.168.1.50".parse().unwrap();
                 let k = FwKey {
                     set: SetId::P4,
+                    ingress: IfName::new("br0"),
                     src: Some(x),
                     dst: "100.100.100.100".parse().unwrap(),
                 };
@@ -7835,6 +8005,7 @@ mod tests {
             let x: IpAddr = "192.168.1.50".parse().unwrap();
             let k = FwKey {
                 set: SetId::P4,
+                ingress: IfName::new("br0"),
                 src: Some(x),
                 dst: "100.100.100.100".parse().unwrap(),
             };
@@ -7884,6 +8055,7 @@ mod tests {
                 let x: IpAddr = "192.168.1.50".parse().unwrap();
                 let k = FwKey {
                     set: SetId::P4,
+                    ingress: IfName::new("br0"),
                     src: Some(x),
                     dst: "100.100.100.100".parse().unwrap(),
                 };
@@ -7952,6 +8124,7 @@ mod tests {
                 let x: IpAddr = "192.168.1.50".parse().unwrap();
                 let k = FwKey {
                     set: SetId::P4,
+                    ingress: IfName::new("br0"),
                     src: Some(x),
                     dst: "100.100.100.101".parse().unwrap(),
                 };
@@ -7966,6 +8139,7 @@ mod tests {
                 let outcome = c
                     .ensure(&FwRequest {
                         client: x,
+                        ingress: None,
                         device: &device,
                         profile: "p",
                         firewall: &ProfileFirewall::default(),
@@ -8024,6 +8198,7 @@ mod tests {
                 let other: IpAddr = "192.168.1.51".parse().unwrap();
                 let k = FwKey {
                     set: SetId::P4,
+                    ingress: IfName::new("br0"),
                     src: Some(x),
                     dst: "100.100.100.100".parse().unwrap(),
                 };
@@ -8120,6 +8295,7 @@ mod tests {
             for i in 0..SHARE {
                 let k = FwKey {
                     set: SetId::P4,
+                    ingress: IfName::new("br0"),
                     src: Some(x),
                     dst: IpAddr::from(std::net::Ipv4Addr::from(0x0c00_0000 + i)),
                 };
@@ -8134,6 +8310,7 @@ mod tests {
         }];
         c.ensure(&FwRequest {
             client: x,
+            ingress: None,
             device: &dev,
             profile: "p",
             firewall: &fw,
@@ -8173,6 +8350,7 @@ mod tests {
         let d = |i: u32| IpAddr::from(std::net::Ipv4Addr::from(0x0c00_0000 + i));
         let key = |src, i| FwKey {
             set: SetId::P4,
+            ingress: IfName::new("br0"),
             src: Some(src),
             dst: d(i),
         };
@@ -8576,6 +8754,7 @@ mod tests {
         f.st().delay = Duration::from_secs(3);
         let filler = |i: u32| FwKey {
             set: SetId::P4,
+            ingress: IfName::new("br0"),
             src: Some("10.255.0.1".parse().unwrap()),
             dst: ip4(0x0d00_0000 + i),
         };
@@ -8729,6 +8908,7 @@ mod tests {
         );
         let k = FwKey {
             set: SetId::P4,
+            ingress: IfName::new("br0"),
             src: Some(y),
             dst: "100.64.0.3".parse().unwrap(),
         };
@@ -8749,6 +8929,7 @@ mod tests {
             for i in 0..3000u32 {
                 let k = FwKey {
                     set: SetId::P4,
+                    ingress: IfName::new("br0"),
                     src: Some("192.168.1.10".parse().unwrap()),
                     dst: ip4(0x0b00_0000 + i),
                 };
@@ -8793,6 +8974,7 @@ mod tests {
         let keys: Vec<FwKey> = (0..n)
             .map(|i| FwKey {
                 set: SetId::P4,
+                ingress: IfName::new("br0"),
                 src: Some("192.168.1.10".parse().unwrap()),
                 dst: ip4(0x0c00_0000 + i),
             })
@@ -8828,6 +9010,7 @@ mod tests {
             for i in 0..3000u32 {
                 let k = FwKey {
                     set: SetId::P4,
+                    ingress: IfName::new("br0"),
                     src: Some("192.168.1.10".parse().unwrap()),
                     dst: ip4(0x0e00_0000 + i),
                 };
@@ -8956,6 +9139,7 @@ mod tests {
             for i in 0..SHARE - 1 {
                 let k = FwKey {
                     set: SetId::P4,
+                    ingress: IfName::new("br0"),
                     src: Some(client_ip),
                     dst: ip4(0x0f00_0000 + i),
                 };
@@ -8973,6 +9157,7 @@ mod tests {
         let o = c
             .ensure(&FwRequest {
                 client: client_ip,
+                ingress: None,
                 device: &dev,
                 profile: "p",
                 firewall: &fw,
@@ -9806,6 +9991,7 @@ mod tests {
             let high_dump: Vec<SetEntry> = (0..95u32)
                 .map(|i| SetEntry {
                     set: "picket4".into(),
+                    ingress: IfName::new("br0"),
                     src: Some(IpAddr::from((0x0a50_0000 | i).to_be_bytes())),
                     dst: "198.51.100.200".parse().unwrap(),
                     timeout_s: 300,
@@ -9940,6 +10126,7 @@ mod tests {
         };
         let key = |x: IpAddr, dst: IpAddr| FwKey {
             set: SetId::P4,
+            ingress: IfName::new("br0"),
             src: Some(x),
             dst,
         };
@@ -10039,11 +10226,13 @@ mod tests {
         };
         let key_of = |d: IpAddr| FwKey {
             set: SetId::P4,
+            ingress: IfName::new("br0"),
             src: Some(src),
             dst: d,
         };
         let blocker_key = FwKey {
             set: SetId::P4,
+            ingress: IfName::new("br0"),
             src: Some(blocker_src),
             dst: blocker_dst,
         };
@@ -10059,6 +10248,7 @@ mod tests {
         let out = c
             .ensure(&FwRequest {
                 client: src,
+                ingress: None,
                 device: &dev_key,
                 profile: "p",
                 firewall: &short_fw,
@@ -10103,6 +10293,7 @@ mod tests {
         let out2 = c
             .ensure(&FwRequest {
                 client: src,
+                ingress: None,
                 device: &dev_key,
                 profile: "p",
                 firewall: &short_fw,
@@ -10180,11 +10371,13 @@ mod tests {
         };
         let key_of = |dst: IpAddr| FwKey {
             set: SetId::P4,
+            ingress: IfName::new("br0"),
             src: Some(src),
             dst,
         };
         let blocker_key = FwKey {
             set: SetId::P4,
+            ingress: IfName::new("br0"),
             src: Some(blocker_src),
             dst: blocker_dst,
         };
@@ -10211,6 +10404,7 @@ mod tests {
                 }];
                 c.ensure(&FwRequest {
                     client: src,
+                    ingress: None,
                     device: &dk,
                     profile: "p",
                     firewall: &fw_cfg,
@@ -10231,6 +10425,7 @@ mod tests {
                 }];
                 c.ensure(&FwRequest {
                     client: src,
+                    ingress: None,
                     device: &dk,
                     profile: "p",
                     firewall: &fw_cfg,
@@ -10276,6 +10471,7 @@ mod tests {
                 }];
                 c.ensure(&FwRequest {
                     client: src,
+                    ingress: None,
                     device: &dk,
                     profile: "p",
                     firewall: &fw_cfg,
@@ -10312,6 +10508,7 @@ mod tests {
                 }];
                 c.ensure(&FwRequest {
                     client: src,
+                    ingress: None,
                     device: &dk,
                     profile: "p",
                     firewall: &fw_cfg,
@@ -10356,16 +10553,19 @@ mod tests {
         c.neighbours.replace(&[(src, m), (blocker_src, m)]);
         let k_shorten = FwKey {
             set: SetId::P4,
+            ingress: IfName::new("br0"),
             src: Some(src),
             dst: dst_shorten,
         };
         let k_resend = FwKey {
             set: SetId::P4,
+            ingress: IfName::new("br0"),
             src: Some(src),
             dst: dst_resend,
         };
         let blocker_key = FwKey {
             set: SetId::P4,
+            ingress: IfName::new("br0"),
             src: Some(blocker_src),
             dst: blocker_dst,
         };
@@ -10382,6 +10582,7 @@ mod tests {
             "picket4".into(),
             vec![SetEntry {
                 set: "picket4".into(),
+                ingress: IfName::new("br0"),
                 src: Some(src),
                 dst: dst_shorten,
                 timeout_s: 90,
@@ -10504,6 +10705,7 @@ mod tests {
             for i in 0..(SHARE - 1) {
                 let k = FwKey {
                     set: SetId::P4,
+                    ingress: IfName::new("br0"),
                     src: Some(src),
                     dst: IpAddr::from((0xc633_0000u32 + i).to_be_bytes()),
                 };
@@ -10619,6 +10821,7 @@ mod tests {
         };
         let key_of = |dst: IpAddr| FwKey {
             set: SetId::P4,
+            ingress: IfName::new("br0"),
             src: Some(src),
             dst,
         };
@@ -10632,6 +10835,7 @@ mod tests {
         let pre = c
             .ensure(&FwRequest {
                 client: src,
+                ingress: None,
                 device: &dk,
                 profile: "p",
                 firewall: &fw_cfg,
@@ -10662,6 +10866,7 @@ mod tests {
                 ];
                 c.ensure(&FwRequest {
                     client: src,
+                    ingress: None,
                     device: &dk,
                     profile: "p",
                     firewall: &fw_cfg,
@@ -10694,6 +10899,7 @@ mod tests {
                 let dk = DeviceKey::Mac(m);
                 c.ensure(&FwRequest {
                     client: src,
+                    ingress: None,
                     device: &dk,
                     profile: "p",
                     firewall: &fw_cfg,
@@ -10725,6 +10931,7 @@ mod tests {
                 ];
                 c.ensure(&FwRequest {
                     client: src,
+                    ingress: None,
                     device: &dk,
                     profile: "p",
                     firewall: &fw_cfg,
@@ -10795,11 +11002,13 @@ mod tests {
         };
         let k_req = FwKey {
             set: SetId::P4,
+            ingress: IfName::new("br0"),
             src: Some(src),
             dst: dst_req,
         };
         let k_open = FwKey {
             set: SetId::P4,
+            ingress: IfName::new("br0"),
             src: Some(src),
             dst: dst_open,
         };
@@ -10809,6 +11018,7 @@ mod tests {
         let pre = c
             .ensure(&FwRequest {
                 client: src,
+                ingress: None,
                 device: &dk,
                 profile: "p",
                 firewall: &fw_cfg,
@@ -10845,6 +11055,7 @@ mod tests {
                 ];
                 c.ensure(&FwRequest {
                     client: src,
+                    ingress: None,
                     device: &dk,
                     profile: "p",
                     firewall: &fw_cfg,
@@ -10905,6 +11116,7 @@ mod tests {
         }];
         let req = FwRequest {
             client: src,
+            ingress: None,
             device: &dk,
             profile: "p",
             firewall: &fw_cfg,
@@ -10912,6 +11124,7 @@ mod tests {
         };
         let k = FwKey {
             set: SetId::P4,
+            ingress: IfName::new("br0"),
             src: Some(src),
             dst,
         };
@@ -10961,6 +11174,7 @@ mod tests {
         // saved confirmation when a concurrent background extension tags `k`.
         let k_other = FwKey {
             set: SetId::P4,
+            ingress: IfName::new("br0"),
             src: Some(src),
             dst: "100.100.100.192".parse().unwrap(),
         };
@@ -11119,6 +11333,7 @@ mod tests {
             sh.upsert(
                 FwKey {
                     set: SetId::P4,
+                    ingress: IfName::new("br0"),
                     src: Some(src_a1),
                     dst,
                 },
@@ -11130,6 +11345,7 @@ mod tests {
             for i in 1..SHARE {
                 let k = FwKey {
                     set: SetId::P4,
+                    ingress: IfName::new("br0"),
                     src: Some(src_a1),
                     dst: IpAddr::from((0xc633_0000 | i).to_be_bytes()),
                 };
@@ -11166,6 +11382,7 @@ mod tests {
             let mut sh = edge.fw.shadow();
             let b_key = FwKey {
                 set: SetId::P4,
+                ingress: IfName::new("br0"),
                 src: Some(src_b),
                 dst: "198.51.100.250".parse().unwrap(),
             };

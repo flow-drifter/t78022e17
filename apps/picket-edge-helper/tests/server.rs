@@ -151,9 +151,9 @@ async fn hello_subscribes_to_events() {
         ..admin_cfg()
     });
     let mut edge = Client::connect(&h).await;
-    let r = edge.call("hello", json!({"proto_version": 2})).await;
+    let r = edge.call("hello", json!({"proto_version": 3})).await;
     assert_eq!(r["type"], "hello");
-    assert_eq!(r["data"]["proto_version"], 2);
+    assert_eq!(r["data"]["proto_version"], 3);
     assert_eq!(r["data"]["helper_version"], picket_api::VERSION);
     // The CLI disables; the subscribed connection hears about it.
     let mut cli = Client::connect(&h).await;
@@ -167,7 +167,7 @@ async fn hello_subscribes_to_events() {
     // A connection that opted out gets no events.
     let mut quiet = Client::connect(&h).await;
     quiet
-        .call("hello", json!({"proto_version": 2, "events": false}))
+        .call("hello", json!({"proto_version": 3, "events": false}))
         .await;
     cli.call("enable", json!({})).await;
     let ev = edge.recv().await.unwrap();
@@ -182,22 +182,49 @@ async fn ensure_delete_dump_status() {
     let mut c = Client::connect(&h).await;
     let r = c
         .call(
+            "apply",
+            json!({"interfaces": [{"name": "br0", "mode": "enforce"}, {"name": "br10", "mode": "enforce"}]}),
+        )
+        .await;
+    assert_eq!(r["data"]["ok"], true, "{r}");
+    let r = c
+        .call(
             "ensure",
             json!({"entries": [
-                {"set": "picket4", "src": "192.168.1.10", "dst": "93.184.216.34", "timeout_s": 0},
+                {"set": "picket4", "src": "192.168.1.10", "dst": "93.184.216.34", "timeout_s": 0, "ingress": "br0"},
                 {"set": "UBIOS_ADDRv4_br0", "dst": "1.1.1.1", "timeout_s": 60},
                 {"set": "picket-g4", "dst": "1.1.1.1", "timeout_s": 4000000000u64},
+                {"set": "picket4", "src": "192.168.1.10", "dst": "93.184.216.35", "timeout_s": 60},
+                {"set": "picket4", "src": "192.168.1.10", "dst": "93.184.216.35", "timeout_s": 60, "ingress": "br20"},
+                {"set": "picket-g4", "dst": "1.1.1.2", "timeout_s": 60, "ingress": "br0"},
             ]}),
         )
         .await;
     assert_eq!(r["type"], "ensure");
     assert_eq!(r["data"]["ok"], false);
+    // A per-device entry names the interface it is for, one that has a set; a global one none.
+    let failed = r["data"]["failed"].as_array().unwrap();
     assert_eq!(
-        r["data"]["failed"],
-        json!([{"index": 1, "reason": "invalid_set"}])
+        failed
+            .iter()
+            .map(|f| f["index"].as_u64().unwrap())
+            .collect::<Vec<_>>(),
+        [1, 3, 4, 5]
     );
-    let m = h.b.members("picket4");
+    assert_eq!(failed[0]["reason"], "invalid_set");
+    assert_eq!(failed[1]["reason"], "missing_ingress");
+    assert_eq!(failed[3]["reason"], "unexpected_ingress");
+    let m = h.b.members("picket4-br0");
     assert_eq!(m[0].1, Some(1), "timeout 0 clamped to 1");
+    assert!(
+        h.b.members("picket4-br10").is_empty(),
+        "only the interface it was granted on"
+    );
+    let r = c.call("dump", json!({"set": "picket4", "limit": 10})).await;
+    assert_eq!(
+        r["data"]["entries"],
+        json!([{"src": "192.168.1.10", "dst": "93.184.216.34", "timeout_s": 1, "ingress": "br0"}])
+    );
     assert_eq!(
         h.b.members("picket-g4")[0].1,
         Some(2_147_483),
@@ -489,7 +516,7 @@ async fn disable_and_enable_need_root() {
 async fn ensure_into_a_full_set_fails_and_sends_set_full() {
     let h = harness(admin_cfg());
     let mut events = Client::connect(&h).await;
-    events.call("hello", json!({"proto_version": 2})).await;
+    events.call("hello", json!({"proto_version": 3})).await;
     // Shrink picket-g4 to two entries and fill it.
     h.b.st().sets.get_mut("picket-g4").unwrap().maxelem = 2;
     let mut c = Client::connect(&h).await;
@@ -520,6 +547,12 @@ async fn dump_pages_a_large_set_within_the_frame_limit() {
     use picket_edge_helper::backend::{Backend, SetOp};
     use picket_edge_helper::ipset::Elem;
     let h = harness(admin_cfg());
+    let mut c = Client::connect(&h).await;
+    c.call(
+        "apply",
+        json!({"interfaces": [{"name": "br0", "mode": "enforce"}]}),
+    )
+    .await;
     // The widest entries there are: IPv6 pairs with full-length addresses, the longest timeout.
     let ops: Vec<SetOp> = (0..10_000u32)
         .map(|i| {
@@ -528,6 +561,7 @@ async fn dump_pages_a_large_set_within_the_frame_limit() {
                 .unwrap();
             let dst: std::net::Ipv6Addr = "2001:db8:ffff:ffff:ffff:ffff:ffff:ffff".parse().unwrap();
             SetOp {
+                ingress: picket_api::helper::IfName::new("br0"),
                 set: "picket6",
                 elem: Elem::host_pair(src.into(), dst.into()),
                 timeout: Some(picket_api::helper::MAX_TIMEOUT_S),
@@ -535,7 +569,6 @@ async fn dump_pages_a_large_set_within_the_frame_limit() {
         })
         .collect();
     assert!(h.b.ipset_add(&ops).iter().all(|r| r.is_ok()));
-    let mut c = Client::connect(&h).await;
     let mut cursor: Option<String> = None;
     let mut pages = Vec::new();
     loop {

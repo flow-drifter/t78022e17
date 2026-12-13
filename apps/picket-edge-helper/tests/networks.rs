@@ -258,7 +258,7 @@ impl Eval<'_> {
 /// set (a DNS answer seen for them).
 fn verdict(g: &Env, x: &Fam, granted: &[&str], iface: &str, src: &str, dst: &str, dport: u16) -> Verdict {
     let t = Table::parse(&g.b.table(x.f, TableName::Filter).render("filter", false)).unwrap();
-    let (_, global) = x.f.sets();
+    let global = x.f.global_set();
     let mut sets: HashMap<String, Vec<IpNet>> = HashMap::new();
     sets.insert(x.set.into(), vec![x.br0_net.parse().unwrap()]);
     sets.insert(
@@ -314,7 +314,7 @@ fn two_networks_in_one_zone_get_their_own_jumps_and_keep_the_exception_and_the_l
             fwd.contains(&format!("-s {} -i br0 -j RETURN", x.br10_net)),
             "{fwd:#?}"
         );
-        assert_eq!(fwd[3..], chain_rules(x.f, FWD)[..], "{fwd:#?}");
+        assert_eq!(fwd[3..], chain_rules(x.f, FWD, &lan_pairs())[..], "{fwd:#?}");
 
         for (iface, client) in [("br0", x.br0_client), ("br10", x.br10_client)] {
             // The exception works without any grant.
@@ -378,13 +378,13 @@ fn a_monitor_network_gets_no_guards_and_off_removes_them() {
         let fwd = g.chain(x.f, FWD);
         assert_eq!(fwd, {
             let mut v = vec![format!("-d {} -i br10 -j RETURN", x.denied_net)];
-            v.extend(chain_rules(x.f, FWD));
+            v.extend(chain_rules(x.f, FWD, &lan_pairs()));
             v
         });
     }
     g.apply(&req(&[("br0", FwMode::Monitor), ("br10", FwMode::Off)]));
     for x in [&V4, &V6] {
-        assert_eq!(g.chain(x.f, FWD), chain_rules(x.f, FWD));
+        assert_eq!(g.chain(x.f, FWD), chain_rules(x.f, FWD, &[ifn("br0")]));
         assert!(!g.chain(x.f, WAN).iter().any(|r| r.contains("br10")));
     }
 }
@@ -404,7 +404,12 @@ fn an_unprovable_rule_below_a_block_withholds_only_that_networks_grants() {
             rules.iter().any(|r| r.contains("-i br10 -j PICKET-FWD")),
             "{rules:#?}"
         );
-        assert!(!g.chain(x.f, FWD).iter().any(|r| r.contains("br0")));
+        // No guard for br0 (its per-device set's rule is only ever reached by br0's traffic).
+        assert!(
+            !g.chain(x.f, FWD)
+                .iter()
+                .any(|r| r.contains("br0") && r.ends_with("-j RETURN"))
+        );
         let n = net(&r.conditions, "br0", x.f);
         assert_eq!(n.state, "unavailable");
         assert!(n.reason.as_deref().is_some_and(|w| w.contains("RETURN")), "{n:?}");
@@ -686,7 +691,11 @@ fn assert_br0_withheld(g: &Env, r: &picket_api::helper::ApplyResponse, needle: &
                 .any(|r| r.contains("-i br0") && r.contains("-j PICKET")),
             "{rules:#?}"
         );
-        assert!(!g.chain(x.f, FWD).iter().any(|r| r.contains("-i br0")));
+        assert!(
+            !g.chain(x.f, FWD)
+                .iter()
+                .any(|r| r.contains("-i br0") && r.ends_with("-j RETURN"))
+        );
         assert_eq!(net(&r.conditions, "br10", x.f).state, "active");
     }
     assert!(r.conditions.fw_layout_unknown.contains(&"br0".to_string()));

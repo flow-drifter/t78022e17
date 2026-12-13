@@ -449,6 +449,7 @@ pub fn grant(
         .map(|e| {
             let dst = e.dst.to_canonical();
             crate::backend::SetOp {
+                ingress: None,
                 set: if dst.is_ipv4() {
                     sets::PICKET_GW4
                 } else {

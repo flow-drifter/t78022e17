@@ -239,6 +239,15 @@ problem independently over IPv4 and IPv6. The helper grant identified
 the address pair only. Isolation requires proving that only the authorised
 link can use a grant, or withholding it when the source is ambiguous.
 
+Each per-device entry now names the interface it is granted on, and each
+protected interface has its own kernel set, matched only on traffic that
+interface receives. The helper refuses an entry without an interface. The
+helper's kernel test (`apps/picket-edge-helper/tests/kernel.rs`,
+`kernel_grants`) repeats this experiment with Debian-style rules. A grant on
+one client's interface lets only that client reach the blocked destination,
+over IPv4 and IPv6, and nothing remains for it after the address moves or the
+interface stops being protected.
+
 ## A move ahead of the inventory
 
 A simulated controller reported a wired move only in the port timeline.

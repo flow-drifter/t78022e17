@@ -42,7 +42,7 @@ use tokio::time::{Instant, sleep_until, timeout};
 use tokio_util::codec::{Decoder, Encoder, LengthDelimitedCodec};
 
 use crate::apply::Apply;
-use crate::backend::Backend;
+use crate::backend::{Backend, kernel_set};
 use crate::dump::{self, DumpStore};
 use crate::engine::Cmd;
 use crate::fast::{FastHandle, Job, MAX_ENTRIES};
@@ -510,7 +510,8 @@ impl<B: Backend> Server<B> {
             }
             Request::Dump(req) => {
                 let (b, store) = (self.b.clone(), self.dumps.clone());
-                match tokio::task::spawn_blocking(move || dump::page(&store, &*b, &req)).await {
+                let ifaces = protected(&self.shared.snapshot().interfaces);
+                match tokio::task::spawn_blocking(move || dump::page(&store, &*b, &req, &ifaces)).await {
                     Ok(Ok(r)) => frame(kind::DUMP, id, &r),
                     Ok(Err(e)) => frame(kind::ERROR, id, &e),
                     Err(_) => err_frame(id, error_code::INTERNAL, "dump failed"),
@@ -536,16 +537,23 @@ impl<B: Backend> Server<B> {
                     .unwrap_or_else(|p| p.into_inner())
                     .take_growth(uid);
                 let b = self.b.clone();
+                let ifaces = protected(&s.interfaces);
                 let fresh = tokio::task::spawn_blocking(move || {
+                    // A per-device set's fill is all its interfaces' kernel sets together.
+                    let kernel = crate::engine::kernel_sets(&ifaces);
                     sets::TIMED
                         .iter()
-                        .map(|n| match b.ipset_header(n) {
-                            Ok(Some(h)) => Some(SetStatus {
+                        .map(|n| {
+                            let mut entries = 0u64;
+                            for (d, i) in kernel.iter().filter(|(d, _)| d.name == *n) {
+                                let h = b.ipset_header(&kernel_set(d.name, i.as_ref())).ok()??;
+                                entries += h.elements.unwrap_or(0) as u64;
+                            }
+                            Some(SetStatus {
                                 name: (*n).into(),
-                                entries: h.elements.unwrap_or(0) as u64,
-                                max: h.maxelem.unwrap_or(sets::MAXELEM) as u64,
-                            }),
-                            _ => None,
+                                entries,
+                                max: sets::MAXELEM as u64,
+                            })
                         })
                         .collect::<Option<Vec<_>>>()
                 })
@@ -718,6 +726,11 @@ pub async fn feed_watchdog<B: Backend + ?Sized>(
         tracing::error!(fast_path = alive, engine, "watchdog not fed");
     }
     alive && engine
+}
+
+/// The interfaces with per-device sets among `interfaces` (the rules in force).
+fn protected(interfaces: &[picket_api::helper::InterfaceMode]) -> Vec<picket_api::helper::IfName> {
+    crate::rules::pair_interfaces(interfaces.iter().map(|i| (i.name.as_str(), i.mode)))
 }
 
 #[cfg(test)]

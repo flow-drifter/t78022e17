@@ -79,6 +79,9 @@ pub struct FwAddr {
 #[derive(Debug)]
 pub struct FwRequest<'a> {
     pub client: IpAddr,
+    /// The interface (index) the query arrived on, where the transport says
+    /// ([`pipeline::Inbound::ingress`]): the client's per-device entries are granted there.
+    pub ingress: Option<u32>,
     pub device: &'a DeviceKey,
     pub profile: &'a str,
     pub firewall: &'a ProfileFirewall,

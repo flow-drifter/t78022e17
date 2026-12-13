@@ -172,7 +172,7 @@ fn object_rules_below_block_all_are_shadowed() {
         fwd[0],
         "-i br0 -m set --match-set GEN_BLK_FP_6741a2f0 src -j RETURN"
     );
-    assert_eq!(fwd[1..], chain_rules(Family::V4, "PICKET-FWD")[..]);
+    assert_eq!(fwd[1..], chain_rules(Family::V4, "PICKET-FWD", &lan_pairs())[..]);
 }
 
 #[test]

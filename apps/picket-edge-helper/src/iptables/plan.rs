@@ -11,7 +11,7 @@ use std::collections::HashMap;
 
 use ipnet::IpNet;
 use picket_api::edge_config::FwMode;
-use picket_api::helper::sets;
+use picket_api::helper::{IfName, sets};
 
 use super::layout::{self, CatchAll, DNS6, FWD, Found, MON, NetPlace, OUR_CHAINS, Platform, Scopes, is_ours};
 use super::model::{Chain, Table, norm_text};
@@ -38,26 +38,37 @@ impl Family {
             Family::V6 => '6',
         }
     }
-    /// `(per_device, global)` set names.
-    pub fn sets(self) -> (&'static str, &'static str) {
+    /// The global set's name.
+    pub fn global_set(self) -> &'static str {
         match self {
-            Family::V4 => (sets::PICKET4, sets::PICKET_G4),
-            Family::V6 => (sets::PICKET6, sets::PICKET_G6),
+            Family::V4 => sets::PICKET_G4,
+            Family::V6 => sets::PICKET_G6,
         }
     }
 }
 
 /// The rules of one of Picket's chains, as iptables-save prints them (edge-firewall.md §2).
-pub fn chain_rules(family: Family, chain: &str) -> Vec<String> {
-    let (pn, g) = family.sets();
+///
+/// `pairs`: the interfaces with per-device sets ([`crate::rules::pair_interfaces`]). Each one's
+/// entries are matched only on traffic that interface receives: an entry granted to a device on
+/// one network never lets the same source address through on another.
+pub fn chain_rules(family: Family, chain: &str, pairs: &[IfName]) -> Vec<String> {
+    let g = family.global_set();
+    let v4 = family == Family::V4;
     let accepts = |verdict: &str| {
-        vec![
+        let mut v = vec![
             format!("-m conntrack --ctstate RELATED,ESTABLISHED -j {verdict}"),
             // INVALID or untracked: left to the Block All, as without Picket.
             "-m conntrack ! --ctstate NEW -j RETURN".to_string(),
-            format!("-m set --match-set {pn} src,dst -j {verdict}"),
-            format!("-m set --match-set {g} dst -j {verdict}"),
-        ]
+        ];
+        for i in pairs {
+            v.push(format!(
+                "-i {i} -m set --match-set {} src,dst -j {verdict}",
+                sets::pair_set(v4, i)
+            ));
+        }
+        v.push(format!("-m set --match-set {g} dst -j {verdict}"));
+        v
     };
     match chain {
         FWD => {
@@ -98,9 +109,9 @@ pub fn network_jump(matches: &str, mode: FwMode) -> Option<String> {
 /// deny below a network's block as a `RETURN` (back to the block, which refuses) before anything
 /// can accept. Each guard names its network's interface, so one network's guards never touch
 /// another's traffic.
-pub fn fwd_rules(family: Family, guards: &[String]) -> Vec<String> {
+pub fn fwd_rules(family: Family, guards: &[String], pairs: &[IfName]) -> Vec<String> {
     let mut v: Vec<String> = guards.iter().map(|g| format!("{g} -j RETURN")).collect();
-    v.extend(chain_rules(family, FWD));
+    v.extend(chain_rules(family, FWD, pairs));
     v
 }
 
@@ -465,14 +476,15 @@ pub fn plan(t: &Table, w: &Want<'_>) -> Plan {
 
     // 2. Picket's chains, `PICKET-FWD` with the guards (left alone while disabled: "sets and
     //    chains stay").
+    let pairs = crate::rules::pair_interfaces(w.interfaces.iter().map(|(n, m)| (n.as_str(), *m)));
     if !w.disabled {
         let dns6_needed = w.family == Family::V6 && !w.dns6.is_empty();
         for name in OUR_CHAINS {
             let needed = name != DNS6 || dns6_needed;
             let expected = if name == FWD {
-                fwd_rules(w.family, &guards)
+                fwd_rules(w.family, &guards, &pairs)
             } else {
-                chain_rules(w.family, name)
+                chain_rules(w.family, name, &pairs)
             };
             match t.chain(name) {
                 Some(c) if needed => {
@@ -504,7 +516,7 @@ pub fn plan(t: &Table, w: &Want<'_>) -> Plan {
     // a grant may skip an administrator deny.
     let fwd_ok = t
         .chain(FWD)
-        .is_some_and(|c| chain_content_ok(c, &fwd_rules(w.family, &guards)));
+        .is_some_and(|c| chain_content_ok(c, &fwd_rules(w.family, &guards, &pairs)));
     for f in p.findings.iter_mut().filter(|f| f.mode == FwMode::Enforce) {
         f.jump_ok &= fwd_ok;
     }
@@ -612,9 +624,9 @@ pub fn plan(t: &Table, w: &Want<'_>) -> Plan {
 
 /// The packet counter of the final `RETURN` of one of Picket's chains, if the chain is intact
 /// (edge-firewall.md §4 `status`).
-pub fn final_return_packets(t: &Table, family: Family, chain: &str) -> Option<u64> {
+pub fn final_return_packets(t: &Table, family: Family, chain: &str, pairs: &[IfName]) -> Option<u64> {
     let c = t.chain(chain)?;
-    let expected = chain_rules(family, chain);
+    let expected = chain_rules(family, chain, pairs);
     // `PICKET-FWD`'s guards (`RETURN`s with an interface match) come first.
     let guards = c.rules.len().checked_sub(expected.len())?;
     if (chain != FWD && guards > 0)
@@ -633,11 +645,15 @@ pub fn final_return_packets(t: &Table, family: Family, chain: &str) -> Option<u6
 mod tests {
     use super::*;
 
+    fn eth1() -> Vec<IfName> {
+        vec![IfName::new("eth1").unwrap()]
+    }
+
     fn picket_chains(f: Family) -> String {
         let mut s = String::new();
         for c in [FWD, MON] {
             s.push_str(&format!("-N {c}\n"));
-            for r in chain_rules(f, c) {
+            for r in chain_rules(f, c, &eth1()) {
                 s.push_str(&format!("-A {c} {r}\n"));
             }
         }
@@ -705,7 +721,8 @@ mod tests {
         let p = plan(&t, &w);
         let r = p.restore.unwrap();
         assert!(r.contains(":PICKET-FWD - [0:0]\n-F PICKET-FWD\n-A PICKET-FWD -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT\n"));
-        assert!(r.contains("-A PICKET-FWD -m set --match-set picket6 src,dst -j ACCEPT\n"));
+        // No protected interface: no per-device set is matched.
+        assert!(!r.contains("src,dst"));
         assert!(r.contains("-A PICKET-MON -m set --match-set picket-g6 dst -j RETURN\n"));
         assert!(!r.contains("PICKET-DNS6"));
     }
@@ -716,7 +733,7 @@ mod tests {
         // it would accept DNS to a granted or static destination before the reject.
         let mut chains = picket_chains(Family::V6);
         chains.push_str(&format!("-N {DNS6}\n"));
-        for r in chain_rules(Family::V6, DNS6) {
+        for r in chain_rules(Family::V6, DNS6, &[]) {
             chains.push_str(&format!("-A {DNS6} {r}\n"));
         }
         let ifs = vec![("eth1".to_string(), FwMode::Enforce)];
@@ -773,7 +790,7 @@ mod tests {
     fn counters_of_final_return() {
         let mut s = String::from("*filter\n:PICKET-FWD - [0:0]\n:PICKET-MON - [0:0]\n");
         for c in [FWD, MON] {
-            let rules = chain_rules(Family::V4, c);
+            let rules = chain_rules(Family::V4, c, &eth1());
             for (i, r) in rules.iter().enumerate() {
                 let n = if i + 1 == rules.len() {
                     if c == FWD { 42 } else { 7 }
@@ -785,8 +802,33 @@ mod tests {
         }
         s.push_str("COMMIT\n");
         let t = Table::parse(&s).unwrap();
-        assert_eq!(final_return_packets(&t, Family::V4, FWD), Some(42));
-        assert_eq!(final_return_packets(&t, Family::V4, MON), Some(7));
-        assert_eq!(final_return_packets(&t, Family::V6, FWD), None); // wrong family's sets
+        assert_eq!(final_return_packets(&t, Family::V4, FWD, &eth1()), Some(42));
+        assert_eq!(final_return_packets(&t, Family::V4, MON, &eth1()), Some(7));
+        assert_eq!(final_return_packets(&t, Family::V6, FWD, &eth1()), None); // wrong family's sets
+        // Another interface's per-device set: not the chain as wanted.
+        assert_eq!(
+            final_return_packets(&t, Family::V4, FWD, &[IfName::new("br0").unwrap()]),
+            None
+        );
+    }
+
+    #[test]
+    fn each_interface_matches_only_its_own_per_device_set() {
+        let pairs = [IfName::new("br0").unwrap(), IfName::new("br10").unwrap()];
+        assert_eq!(
+            chain_rules(Family::V4, FWD, &pairs),
+            [
+                "-m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT",
+                "-m conntrack ! --ctstate NEW -j RETURN",
+                "-i br0 -m set --match-set picket4-br0 src,dst -j ACCEPT",
+                "-i br10 -m set --match-set picket4-br10 src,dst -j ACCEPT",
+                "-m set --match-set picket-g4 dst -j ACCEPT",
+                "-j RETURN",
+            ]
+        );
+        assert_eq!(
+            chain_rules(Family::V6, MON, &pairs)[2],
+            "-i br0 -m set --match-set picket6-br0 src,dst -j RETURN"
+        );
     }
 }
