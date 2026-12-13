@@ -884,6 +884,7 @@ fn evaluate(
             ip,
             names: client.into_iter().collect(),
             tags,
+            identity_known: true,
         },
     );
     if is_proposed {
@@ -936,14 +937,22 @@ fn evaluate(
             "Source address is unknown: supply address for source-dependent selection and modifiers".into(),
         );
     }
-    if admission_unknown {
+    // An integrated edge chooses the profile, `$client` and `$ctag` by its UniFi assignment from
+    // the network and MAC it verifies on ingress, which an offline preview can't establish; its
+    // client entries, default profile and admitted sources don't apply.
+    let integrated = cfg.unifi.site.is_some();
+    if admission_unknown || integrated {
         out.selection.profile = None;
         out.selection.reason = "unknown_address".into();
         out.selection.client = None;
         out.outcome = PreviewOutcome::Unknown;
         out.response = PreviewResponse::UnknownAdmission;
         out.sample_returned = None;
-        ev.unknown("The missing source address can admit an earlier profile; profile selection and its decision are unknown");
+        ev.unknown(if integrated {
+            "This edge chooses profiles from its UniFi assignment by the network and MAC it verifies on ingress; profile selection and its decision are unknown"
+        } else {
+            "The missing source address can admit an earlier profile; profile selection and its decision are unknown"
+        });
         return Ok(ev.finish(out));
     }
     let Some(p) = out.selection.profile.as_ref().and_then(|id| cfg.profiles.get(id)) else {
@@ -1372,6 +1381,7 @@ mod tests {
             ip: "192.0.2.20".parse().ok(),
             names: vec![],
             tags: vec![],
+            identity_known: true,
         };
         let mut ev = Evaluator::new(&c, &entries, &caches, &model, BTreeMap::new(), true, ctx);
         let profile = picket_api::edge_config::Profile {

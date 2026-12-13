@@ -1737,3 +1737,34 @@ async fn preview_separates_same_text_query_name_and_answer_address() {
     );
     c.stop.cancel();
 }
+
+/// An integrated edge (#729) chooses the profile, `$client` and `$ctag` by its UniFi assignment
+/// from what it verifies on ingress: the preview says it can't tell, and never falls back to the
+/// default profile or a client entry, which that edge doesn't use.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_integrated_edge_preview_never_takes_standalone_selection() {
+    let (c, edge) = setup().await;
+    put_entity(&c,"clients","preview-range",json!({"name":"preview-range","source_ips":["192.0.2.0/24"],"tags":["child"],"profile":"preview-profile"})).await;
+    common::settled(&c).await;
+    let r = preview(&c, body(&edge, "tagged.preview.demo")).await;
+    assert_eq!(r["before"]["selection"]["reason"], "client_range", "{r}");
+    let mut ed = serde_json::to_value(&c.state.config.model().await.unwrap().edges[&edge.id]).unwrap();
+    ed["unifi"]["site"] = json!("s1");
+    put_entity(&c, "edges", &edge.id, ed).await;
+    common::settled(&c).await;
+    let r = preview(&c, body(&edge, "tagged.preview.demo")).await;
+    let before = &r["before"];
+    assert_eq!(before["outcome"], "unknown", "{r}");
+    assert!(before["selection"]["profile"].is_null(), "{r}");
+    assert!(before["selection"]["client"].is_null(), "{r}");
+    assert!(before["winning_rule"].is_null(), "{r}");
+    assert!(
+        before["unknowns"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|u| u.as_str().is_some_and(|u| u.contains("UniFi assignment"))),
+        "{r}"
+    );
+    c.stop.cancel();
+}

@@ -264,6 +264,7 @@ async fn publish_verdict_set(s: &Setup, provider: &str, entries: &[(&str, Option
 }
 
 mod bounds;
+mod integrated;
 mod ordering;
 mod unlogged_records;
 mod verdicts;

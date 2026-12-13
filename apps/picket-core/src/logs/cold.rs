@@ -488,9 +488,14 @@ pub fn check(
         .filter(|b| !profile.block.iter().any(|x| x == **b))
         .map(|b| (*b).clone())
         .collect();
+    // Who the client was decides `$client` and `$ctag` rules: without it no ladder is told.
+    let client = ClientCtx::of(env.c, Some(&cfg), r)?;
+    if !client.identity_known {
+        return unavailable();
+    }
     let walk = Walk {
         env,
-        client: ClientCtx::of(Some(&cfg), &r.client_ip, r.device.as_deref()),
+        client,
         qtype: r.qtype_num(),
         vkey: if r.versions_blake3.is_empty() {
             blake3::hash(r.versions_json.as_bytes()).to_hex().to_string()
