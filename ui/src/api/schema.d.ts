@@ -733,7 +733,7 @@ export type BindingKind = 'network' | 'client_group' | 'device_tag';
 /**
  * Why a binding doesn't apply now, or `None` when it does.
  */
-export type BindingState = 'active' | 'site_mismatch' | 'no_snapshot' | 'object_missing' | 'profile_missing' | 'needs_network_profile';
+export type BindingState = 'active' | 'site_mismatch' | 'no_snapshot' | 'object_missing' | 'profile_missing' | 'needs_network_profile' | 'controller_changed' | 'object_disabled';
 
 /**
  * `PUT unifi/bindings/{id}`.
@@ -1667,6 +1667,11 @@ export type ControllerView = {
      */
     api_key_set: boolean;
     edge: string;
+    /**
+     * Changes with the console, key, trust or designated edge: bindings made under another
+     * generation don't apply until confirmed again. Opaque.
+     */
+    generation: string;
     max_age_s: number;
     pin_sha256?: string | null;
     refresh_s: number;
@@ -9867,7 +9872,9 @@ export type WouldBlockView = {
 };
 
 /**
- * Whether an edge of the write's site applies an assignment from a read that shows it.
+ * Whether an edge of the write's site applies the change: the write is verified, and the edge
+ * applies the assignment issued now, whose lease holds and whose read is no older than the one
+ * that verified the write and still shows it.
  */
 export type WriteActivation = {
     active: boolean;
@@ -18363,7 +18370,7 @@ export type CreateUnifiBindingErrors = {
      */
     401: Error;
     /**
-     * `not_integrated` (the edge has no unifi.site), `no_snapshot`, `object_missing`, `binding_exists`, `needs_network_profile` (an additional profile before the network's own), `too_many_bindings`. Nothing changed. `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again.
+     * `not_integrated` (the edge has no unifi.site), `no_controller`, `no_snapshot`, `object_missing`, `network_disabled` (a disabled or WAN network), `binding_exists`, `needs_network_profile` (an additional profile before the network's own), `too_many_bindings`, `controller_changed` or `snapshot_changed` (the controller or its snapshot changed meanwhile: check again). Nothing changed. `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again.
      */
     409: Error;
     /**
@@ -18459,7 +18466,7 @@ export type UpdateUnifiBindingErrors = {
      */
     401: Error;
     /**
-     * `binding_exists`: the object already maps to that profile. `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again.
+     * `binding_exists`, `site_changed` (the edge serves another site now), and as `POST unifi/bindings` for the object in the current snapshot. `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again.
      */
     409: Error;
     /**
@@ -18615,7 +18622,7 @@ export type PutUnifiControllerErrors = {
      */
     409: Error;
     /**
-     * `invalid`: an unknown edge, secret or trust store, a URL that isn't https://<host>[:port], or a period out of range. Nothing changed.
+     * `invalid`: an unknown edge, secret or trust store, both a pin and a trust store, a URL that isn't https://<host>[:port], or a period out of range. Nothing changed.
      */
     422: Error;
     /**
@@ -18891,7 +18898,7 @@ export type CreateUnifiWriteErrors = {
      */
     401: Error;
     /**
-     * `writes_disabled`, `read_only` (no complete read found a key that may write), `no_snapshot`, `exists` (a group or tag of that name: bind it explicitly), `too_many_writes`. Nothing changed. `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again.
+     * `writes_disabled`, `read_only` (no complete read found a key that may write), `stale_read` (no recent complete read), `no_snapshot` (none within its maximum age), `unsupported` (the controller lacks client groups or device tags), `not_mapped` (a group or tag bound to no profile), `exists` (a group or tag of that name: bind it explicitly), `too_many_writes`, `changed` (the controller changed meanwhile). Nothing changed. `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again.
      */
     409: Error;
     /**

@@ -27,7 +27,7 @@ export function ControllerPage() {
       <PageHeader title="UniFi controller" crumbs={[{ label: "Networks", to: "/networks" }, { label: "Controller" }]}
         description="One edge connects to UniFi for every site. Start with read-only access and verify the controller before allowing changes." />
       <QueryView query={status} what="Controller configuration">
-        {(config) => <ControllerForm initial={config.controller} />}
+        {(config) => <ControllerForm key={config.controller?.generation} initial={config.controller} />}
       </QueryView>
       <QueryView query={status} what="Controller status">
         {(data) => (
@@ -74,6 +74,9 @@ function ControllerForm({ initial }: { initial?: ControllerView | null }) {
       setPinned(false);
     },
   });
+  const replaces = initial && (draft.edge !== initial.edge || draft.url !== initial.url ||
+    draft.api_key_secret !== initial.api_key_secret || (draft.trust_store ?? null) !== (initial.trust_store ?? null) ||
+    (draft.pin_sha256 ?? null) !== (initial.pin_sha256 ?? null));
   const update = (fields: Partial<ControllerBody>) => { disconnect.reset(); save.reset(); setDraft({ ...draft, ...fields }); };
   return (
     <Panel title="Controller access">
@@ -118,6 +121,12 @@ function ControllerForm({ initial }: { initial?: ControllerView | null }) {
           <Field label="Allow controller writes" help="Requires a writable API key. Changes affect the controller and other applications using those objects.">
             {(c) => <Switch {...c} checked={draft.writes} onCheckedChange={(writes) => update({ writes })} />}
           </Field>
+          {replaces && (
+            <label className="flex items-start gap-2 rounded-md border p-3">
+              <input type="checkbox" required className="mt-1" />
+              <span>Replace the controller connection and suspend existing assignments. Integrated edges will refuse DNS until a complete read succeeds and I confirm each assignment in Networks.</span>
+            </label>
+          )}
           <div className="flex flex-wrap gap-2">
             <Button type="submit" disabled={!draft.edge || !draft.api_key_secret}>Save controller</Button>
             {initial && <Confirm title="Disconnect UniFi?" destructive confirmLabel="Disconnect"
