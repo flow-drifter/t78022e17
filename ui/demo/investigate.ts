@@ -132,6 +132,7 @@ function fallbackLogTemplate(s: DemoState, deviceKey: string, now: number): LogR
     proto: edgeId === "e-office" ? "udp" : "doh",
     source_addr: dev?.addresses[0] ?? "192.0.2.1",
     device: dev?.key ?? deviceKey,
+    ctags: [],
     profile: "default",
     qname: "www.example.com",
     qtype: "A",

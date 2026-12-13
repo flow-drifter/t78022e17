@@ -84,6 +84,8 @@ export function WhyProfile({ r }: { r: LogDetail }) {
         ["Policy revision", <SafeText mono>{r.assignment ?? "Unavailable"}</SafeText>],
         ["Network ID", <SafeText mono>{r.network ?? "Unknown"}</SafeText>],
         ["Observed MAC address", <SafeText mono>{r.mac ?? "Unknown"}</SafeText>],
+        ["Device key", <SafeText mono>{r.device_key ?? "Not recorded"}</SafeText>],
+        ["Policy tags ($ctag)", <SafeText>{r.ctags.join(", ") || "None"}</SafeText>],
       ]} />
     </Panel>
   );

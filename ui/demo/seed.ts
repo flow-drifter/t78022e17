@@ -371,6 +371,7 @@ export function seed(fixtures: Fixtures, now = Date.now()): DemoState {
       proto: edgeId === "e-office" ? "udp" : "doh",
       source_addr: dev.addresses[0],
       device: dev.key,
+      ctags: [],
       profile: prof,
       qname,
       qtype: rand() < 0.8 ? "A" : "AAAA",
