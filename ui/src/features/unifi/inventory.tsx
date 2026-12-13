@@ -1,3 +1,4 @@
+import { useControllerStatus } from "@/api/queries";
 import { useMemo } from "react";
 import { inventoryKey } from "./search";
 import { Link } from "@tanstack/react-router";
@@ -12,7 +13,7 @@ import { QueryView } from "@/components/patterns/states";
 import { StatusText } from "@/components/patterns/status";
 import { SafeText } from "@/components/patterns/text";
 import { TimeAgo } from "@/components/patterns/time";
-import { DnsAccess, EdgeName, InventoryHeader, useControllerStatus, useScope } from "./shared";
+import { DnsAccess, EdgeName, InventoryHeader, useScope } from "./shared";
 import { MembershipEditor } from "./memberships";
 
 type Report = ClientView | DeviceView;

@@ -2,7 +2,7 @@ import { inventoryKey } from "./search";
 import * as React from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { client, unwrap } from "@/api/http";
-import { useEntities } from "@/api/queries";
+import { useControllerStatus, useEntities } from "@/api/queries";
 import type { BindingBody, NetworkView, GroupView } from "@/api/schema";
 import { errorMessage } from "@/api/errors";
 import { CollectionTable, type Column } from "@/components/patterns/collection";
@@ -14,7 +14,7 @@ import { QueryView } from "@/components/patterns/states";
 import { SafeText } from "@/components/patterns/text";
 import { Input } from "@/components/ui/input";
 import { Button } from "@/components/ui/button";
-import { DnsAccess, EdgeName, InventoryHeader, useControllerStatus, useScope } from "./shared";
+import { DnsAccess, EdgeName, InventoryHeader, useScope } from "./shared";
 import { ControllerWrite, useGroups } from "./memberships";
 
 type Row = (NetworkView | GroupView) & { edge: string; id: string; name: string };

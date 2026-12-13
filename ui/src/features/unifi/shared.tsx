@@ -1,8 +1,8 @@
 import { useEffect, useRef } from "react";
 import { assignmentReason } from "./reasons";
 import { Link, useNavigate, useSearch } from "@tanstack/react-router";
-import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { client, unwrap } from "@/api/http";
+import { useQueryClient } from "@tanstack/react-query";
+import { useControllerStatus } from "@/api/queries";
 import type { EffectiveView } from "@/api/schema";
 import { PageHeader, Panel } from "@/components/patterns/page";
 import { EdgeSelector } from "@/components/patterns/scope";
@@ -12,14 +12,6 @@ import { TimeAgo } from "@/components/patterns/time";
 import { Button } from "@/components/ui/button";
 import { formatTime } from "@/lib/format";
 import { errorMessage } from "@/api/errors";
-
-export function useControllerStatus() {
-  return useQuery({
-    queryKey: ["unifi", "status"],
-    queryFn: ({ signal }) => unwrap(client.GET("/api/ui/v1/unifi/status", { signal })),
-    refetchInterval: 30_000,
-  });
-}
 
 export function useScope() {
   const search: { edge?: string; record?: string } = useSearch({ strict: false });

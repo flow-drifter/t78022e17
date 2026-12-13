@@ -1,3 +1,4 @@
+import { useControllerStatus } from "@/api/queries";
 import * as React from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { client, unwrap } from "@/api/http";
@@ -10,7 +11,6 @@ import { QueryView } from "@/components/patterns/states";
 import { SafeText } from "@/components/patterns/text";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
-import { useControllerStatus } from "./shared";
 
 export function useGroups(edge?: string) {
   return useQuery({
