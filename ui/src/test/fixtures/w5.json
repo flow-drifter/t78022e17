@@ -28,6 +28,7 @@
    "downloads": {"port": 8444, "bind": null, "http_port": null},
    "metrics": {"enabled": false, "port": 9464, "bind": null},
    "edge_api": {
+    "bind": null,
     "port": 18964
    },
    "lanca": {
@@ -26514,6 +26515,7 @@
     "downloads": {"port": 8444, "bind": null, "http_port": null},
     "metrics": {"enabled": false, "port": 9464, "bind": null},
     "edge_api": {
+     "bind": null,
      "port": 18964
     },
     "lanca": {
@@ -26627,6 +26629,7 @@
    "downloads": {"port": 8444, "bind": null, "http_port": null},
    "metrics": {"enabled": false, "port": 9464, "bind": null},
    "edge_api": {
+    "bind": null,
     "port": 18964
    },
    "lanca": {
@@ -26749,6 +26752,7 @@
    "downloads": {"port": 8444, "bind": null, "http_port": null},
    "metrics": {"enabled": false, "port": 9464, "bind": null},
    "edge_api": {
+    "bind": null,
     "port": 18964
    },
    "lanca": {
@@ -26854,6 +26858,7 @@
    "downloads": {"port": 8444, "bind": null, "http_port": null},
    "metrics": {"enabled": false, "port": 9464, "bind": null},
    "edge_api": {
+    "bind": null,
     "port": 18964
    },
    "lanca": {
@@ -26973,6 +26978,7 @@
    "downloads": {"port": 8444, "bind": null, "http_port": null},
    "metrics": {"enabled": false, "port": 9464, "bind": null},
    "edge_api": {
+    "bind": null,
     "port": 18964
    },
    "lanca": {
@@ -28628,6 +28634,7 @@
    "downloads": {"port": 8444, "bind": null, "http_port": null},
    "metrics": {"enabled": false, "port": 9464, "bind": null},
    "edge_api": {
+    "bind": null,
     "port": 18966
    },
    "lanca": {

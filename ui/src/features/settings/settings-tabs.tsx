@@ -96,6 +96,7 @@ export function AccessTab({ api }: { api: SettingsFormApi }) {
       </FormSection>
       <FormSection title="Edge API" description="Requires a trusted edge certificate.">
         <Setting api={api} k="edge_api.port" />
+        <Setting api={api} k="edge_api.bind" />
       </FormSection>
     </>
   );

@@ -93,10 +93,13 @@ then restart Core. Give each service a distinct port and update client URLs
 when changing a port. When a service binds to a specific address, check that
 its TLS certificate covers the IP address in the generated download or metrics URL.
 
-To recover from an unreachable administration listener,
-stop Core, run `picket-core reset-listeners` with the same data directory
-and start Core again. Check host firewall rules first. This restores managed
-TLS and administration on port 8443 on all addresses.
+For local recovery, check the host firewall before broadening the bind
+addresses. Stop Core and run `picket-core reset-listeners --data-dir /path/to/data`.
+It restores managed TLS, disables metrics and plain HTTP downloads, and
+binds administration, downloads and the edge API on all addresses. The
+edge API keeps its port. If it already uses 8443 or 8444, the conflicting
+service moves to 8445. Check the printed ports before restarting Core.
+Sign in locally and restore any narrower bind addresses.
 
 Downloads and metrics require no administration session. Keep metrics disabled
 unless a collector needs them. Verify the LAN CA fingerprint over a trusted

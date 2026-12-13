@@ -501,6 +501,16 @@ describe("the tabs", () => {
     expect(within(panel).getByRole("link", { name: "LAN CA" })).toHaveAttribute("href", "/lan-ca");
   });
 
+  it("can bind only the edge API without changing other audiences", async () => {
+    const user = userEvent.setup();
+    const { calls } = mockApi([{ method: "PUT", path: "/settings", body: VIEW }]);
+    renderApp("/settings?tab=web");
+    await user.type(await screen.findByLabelText("Edge API bind address", undefined, T), "2001:db8::2");
+    await save(user);
+    await waitFor(() => expect(puts(calls)).toHaveLength(1), T);
+    expect(puts(calls)[0]!.body).toEqual({ edge_api: { bind: "2001:db8::2" } });
+  });
+
   it("Access edits the extra addresses of this server, and sends the list whole", async () => {
     const user = userEvent.setup();
     const { calls } = mockApi([{ method: "PUT", path: "/settings", body: VIEW }]);
