@@ -939,6 +939,8 @@ async fn upgrade_confirms_the_release_only_after_startup() {
 
 #[test]
 fn upgrade_failure_restores_the_stopped_instance_and_requires_an_explicit_retry() {
+    use picket_core::recovery;
+
     let (d, _, _, _) = init_dir();
     let dir = d.path();
     let busy = std::net::TcpListener::bind("0.0.0.0:0").unwrap();
@@ -954,19 +956,21 @@ fn upgrade_failure_restores_the_stopped_instance_and_requires_an_explicit_retry(
     let first = run();
     assert_eq!(first.status.code(), Some(1), "{}", stderr(&first));
     assert!(stderr(&first).contains("web port"), "{}", stderr(&first));
-    let journal = picket_core::recovery::read_state(dir).unwrap();
-    assert_eq!(
-        journal.latest().unwrap().phase,
-        picket_core::recovery::Phase::Starting
-    );
+    let journal = recovery::read_state(dir).unwrap();
+    let trial = journal.latest().unwrap();
+    assert_eq!(trial.phase, recovery::Phase::Starting);
+    let parked = recovery::previous_dir(dir, &trial.id);
     let passwd = run_bin(&["passwd", "--generate", "--data-dir", dir.to_str().unwrap()]);
     assert_eq!(passwd.status.code(), Some(78), "{}", stderr(&passwd));
     assert_eq!(retry().status.code(), Some(78), "rollback is still pending");
     fs::write(dir.join("logs/probe"), b"changed").unwrap();
+    assert_eq!(fs::read(parked.join("logs/probe")).unwrap(), b"old");
     for _ in 0..2 {
         let again = run();
         assert_eq!(again.status.code(), Some(78), "{}", stderr(&again));
         assert!(stderr(&again).contains("rolled back"), "{}", stderr(&again));
+        assert!(!parked.exists());
+        assert!(!recovery::failed_dir(dir, &trial.id).exists());
         for (name, bytes) in &original {
             assert_eq!(&fs::read(dir.join(name)).unwrap(), bytes, "{name}");
         }
@@ -981,7 +985,11 @@ fn upgrade_failure_restores_the_stopped_instance_and_requires_an_explicit_retry(
         archive.to_str().unwrap(),
     ]);
     assert!(backup.status.success(), "{}", stderr(&backup));
-    let before = picket_core::recovery::read_state(dir).unwrap();
+    let before = recovery::read_state(dir).unwrap();
+    let failure = before.latest().unwrap();
+    assert_eq!(failure.id, trial.id);
+    assert!(failure.error.as_deref().unwrap().contains("web port"));
+    assert!(before.blocked_upgrades.contains(picket_api::VERSION));
     let rejected = run_bin(&[
         "recover",
         "--data-dir",
@@ -991,27 +999,35 @@ fn upgrade_failure_restores_the_stopped_instance_and_requires_an_explicit_retry(
     ]);
     assert_eq!(rejected.status.code(), Some(78), "{}", stderr(&rejected));
     assert!(stderr(&rejected).contains("retry-upgrade"));
-    assert_eq!(picket_core::recovery::read_state(dir).unwrap(), before);
+    assert_eq!(recovery::read_state(dir).unwrap(), before);
     assert_eq!(run().status.code(), Some(78));
     assert!(retry().status.success());
     assert_eq!(run().status.code(), Some(1), "the port is still busy");
     assert_eq!(run().status.code(), Some(78), "the retry also rolled back");
     drop(busy);
-    // Recreate the durable journal just after Unpark, before at_start settles it.
-    let mut interrupted = picket_core::recovery::read_state(dir).unwrap();
+    let mut interrupted = recovery::read_state(dir).unwrap();
+    let second = interrupted.latest().unwrap();
+    assert_ne!(second.id, trial.id);
+    let leftover = recovery::failed_dir(dir, &second.id);
+    assert!(!leftover.exists());
+    // Recreate a stop just after Unpark, before at_start settles the journal and cleans up.
+    fs::create_dir_all(&leftover).unwrap();
+    fs::write(leftover.join("core.db"), b"failed trial").unwrap();
     interrupted.current = Some(interrupted.recent.remove(0));
     // A different release had already rolled back. Settling this failure and
     // authorizing a retry must both preserve the earlier release's block.
     let earlier = std::collections::BTreeSet::from(["0.0.1".to_owned()]);
     interrupted.blocked_upgrades.clone_from(&earlier);
-    picket_core::recovery::write_state(dir, &interrupted).unwrap();
+    recovery::write_state(dir, &interrupted).unwrap();
     assert!(retry().status.success());
     let (child, _) = spawn_run(dir);
     kill(child);
-    let state = picket_core::recovery::read_state(dir).unwrap();
+    assert!(!leftover.exists());
+    let state = recovery::read_state(dir).unwrap();
     assert_eq!(state.blocked_upgrades, earlier);
-    assert_eq!(state.recent[0].phase, picket_core::recovery::Phase::Completed);
-    assert_eq!(state.recent[1].phase, picket_core::recovery::Phase::Failed);
+    assert_eq!(state.recent[0].phase, recovery::Phase::Completed);
+    assert_eq!(state.recent[1].phase, recovery::Phase::Failed);
+    assert!(state.recent.contains(failure));
     assert_eq!(
         instance::require_marker(dir).unwrap().confirmed_release,
         picket_api::VERSION

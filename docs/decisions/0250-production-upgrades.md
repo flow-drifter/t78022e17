@@ -74,9 +74,16 @@ device. A supported hello resumes normal publication.
    finish the restore with that release first. A failed retry blocks the release again.
    Keep this command out of the service's automatic restart sequence.
 
-The deployment system owns all binary and image changes. The previous upgrade snapshot
-is eligible for cleanup on a start after 72 hours or when the next replacement confirms.
-An ordinary archive restore still keeps its own previous state for seven days.
+The deployment system owns all binary and image changes. After a successful upgrade,
+the previous snapshot is eligible for cleanup on a start after 72 hours or when the
+next replacement confirms.
+
+During rollback, core moves the failed trial to `recovery/failed/<id>` while it
+restores the original files. Once the restored state and journal are durable, core
+removes the failed upgrade copy before another attempt needs space for a snapshot.
+If cleanup fails, core tries again on the next start. The diagnostic and retry block
+survive cleanup. Archive restores retain their separate [seven-day
+window](0240-instance-backup-and-restart-recovery.md) for failed and replaced instances.
 
 ## After confirmation
 
