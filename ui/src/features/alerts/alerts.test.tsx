@@ -752,6 +752,13 @@ describe("an alert's page", () => {
     expect(within(who).getByRole("link", { name: "The request that last raised this alert, explained" })).toHaveAttribute("href", `/queries/${(detail.alert.details as { record: string }).record}`);
   });
 
+  it("explains a gateway refusal without granting a forwarded request the gateway tag", async () => {
+    const details = { ...(detail.alert.details as object), refusal: "gateway_unverified", assignment: "r1", selected: null };
+    mockApi([{ method: "GET", path: `/alerts/${id}`, body: { ...detail, alert: { ...detail.alert, details } } }]);
+    renderApp(`/alerts/${id}`);
+    expect(await screen.findByText("Could not verify that the gateway originated this query", {}, T)).toBeVisible();
+  });
+
   it("opens a replay on the recorded edge around the original query, even across midnight", async () => {
     const details = { ...(detail.alert.details as object), edge: "east", answered_at: "2026-11-21T23:58:10.500Z", assignment: "rev-at-answer", selected: "group_profile", network: "lab-at-answer" };
     mockApi([{ method: "GET", path: `/alerts/${id}`, body: { ...detail, alert: { ...detail.alert, edge: null, details } } }]);
