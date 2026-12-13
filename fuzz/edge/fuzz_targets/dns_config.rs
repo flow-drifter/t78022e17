@@ -28,7 +28,7 @@ fuzz_target!(|data: &[u8]| {
     };
     let mac = (rest.len() >= 23).then(|| <[u8; 6]>::try_from(&rest[17..23]).unwrap());
     let d = rt.device(ip, mac);
-    let _ = rt.clients.key(&d);
+    let _ = d.key();
     let _ = rt.clients.log_name(&d);
     let named = std::str::from_utf8(rest).ok().filter(|s| s.len() < 64);
     let _ = rt.choose(None, &d);

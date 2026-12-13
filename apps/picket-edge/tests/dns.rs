@@ -2422,6 +2422,38 @@ async fn rate_limits_refuse_without_logging() {
     env.shutdown().await;
 }
 
+/// Two routed sources without a MAC in one client's range keep their own limits: the first
+/// spending its burst leaves the second's whole.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn routed_sources_in_one_range_are_limited_apart() {
+    let up = FakeUpstream::plain(ok_upstream()).await;
+    let mut cfg = one_upstream(&up, "udp");
+    cfg["clients"] = json!([{"name": "Branch", "source_ips": ["10.20.0.0/16"]}]);
+    cfg["limits"] = json!({"client_qps": 1, "client_inflight": 64});
+    let env = start(cfg, |_| {}).await;
+    let edge = env.edge();
+    let a: std::net::SocketAddr = "10.20.1.5:53000".parse().unwrap();
+    let b: std::net::SocketAddr = "10.20.2.5:53000".parse().unwrap();
+    // Burst = max(5 × qps, 300) = 300.
+    for i in 0..300 {
+        assert!(
+            picket_edge::dns::pipeline::admit_early(edge, a).is_ok(),
+            "query {i}"
+        );
+    }
+    assert!(
+        picket_edge::dns::pipeline::admit_early(edge, a).is_err(),
+        "a's burst is spent"
+    );
+    for i in 0..8 {
+        assert!(
+            picket_edge::dns::pipeline::admit_early(edge, b).is_ok(),
+            "b's query {i}"
+        );
+    }
+    env.shutdown().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn panics_in_a_query_task_answer_servfail() {
     struct Boom;
@@ -5334,8 +5366,9 @@ async fn an_answer_the_firewall_refuses_is_a_servfail_that_says_why() {
 
 /// A standalone edge's kept records carry the key it counts each device's limits and holds its
 /// temporary allows by (#729): devices with their own MACs in one client's shared range stay
-/// distinct devices, and one without a MAC there is the client itself. Standalone records carry
-/// no `$ctag` values.
+/// distinct devices, and so do routed sources without a MAC there: the range names them and
+/// chooses their profile but never makes them one device. Standalone records carry no `$ctag`
+/// values.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn records_carry_the_device_key_the_edge_counts_by() {
     use picket_api::logs::Proto;
@@ -5360,6 +5393,7 @@ async fn records_carry_the_device_key_the_edge_counts_by() {
         ("10.9.0.2", "first.example"),
         ("10.9.0.3", "second.example"),
         ("10.9.0.4", "bare.example"),
+        ("10.9.0.5", "other.example"),
     ] {
         let msg = Q::new(name, 1).bytes();
         let out = pipeline::serve(
@@ -5383,11 +5417,15 @@ async fn records_carry_the_device_key_the_edge_counts_by() {
     let first = env.q_record("first.example").await;
     let second = env.q_record("second.example").await;
     let bare = env.q_record("bare.example").await;
+    let other = env.q_record("other.example").await;
     assert_eq!(first["device_key"], "mac:02:00:00:00:00:31", "{first}");
     assert_eq!(second["device_key"], "mac:02:00:00:00:00:32", "{second}");
-    assert_eq!(bare["device_key"], "client:Shared lab", "{bare}");
+    assert_eq!(bare["device_key"], "addr:10.9.0.4", "{bare}");
+    assert_eq!(other["device_key"], "addr:10.9.0.5", "{other}");
     assert_eq!(first["device"], second["device"], "one client names both");
-    for r in [&first, &second, &bare] {
+    assert_eq!(bare["device"], "Shared lab", "{bare}");
+    assert_eq!(other["device"], "Shared lab", "{other}");
+    for r in [&first, &second, &bare, &other] {
         assert!(r.get("ctags").is_none(), "{r}");
     }
     env.shutdown().await;
