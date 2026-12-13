@@ -437,6 +437,9 @@ pub struct Resolved {
     pub refusal: Option<Refusal>,
     /// The assignment in use (none when it is missing or its lease can't grant).
     pub held: Option<Arc<Held>>,
+    /// The query is the gateway's own, proven, and got its profile: its answers become the
+    /// gateway's grants, never a client's.
+    pub gateway: bool,
     network: Option<u16>,
     tags: Tags,
 }
@@ -524,6 +527,7 @@ pub fn resolve_arrived(
         selected: None,
         refusal: None,
         held: None,
+        gateway: false,
         network: None,
         tags: Tags::None,
     };
@@ -560,6 +564,7 @@ pub fn resolve_arrived(
     out.network = sel.network;
     match sel.result {
         Ok(p) => {
+            out.gateway = s.local && s.origin == Verdict::Gateway;
             if s.local {
                 out.tags = (0u32..)
                     .zip(&a.devices)

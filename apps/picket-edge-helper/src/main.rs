@@ -334,6 +334,23 @@ fn run(
         .name("engine".into())
         .spawn(move || engine::run(engine, erx))?;
     let fast = fast::spawn(b.clone(), shared.clone(), etx.clone()).context("cannot start fast worker")?;
+    // The gateway's own traffic (#729): its own thread, so a slow engine pass never delays the
+    // management watchdog, and the reverse.
+    {
+        let gb: Arc<dyn picket_edge_helper::backend::Backend> = b.clone();
+        let gs = shared.clone();
+        std::thread::Builder::new()
+            .name("gateway".into())
+            .spawn(move || {
+                picket_edge_helper::gateway::run(
+                    gb,
+                    gs,
+                    Box::new(picket_edge_helper::gateway::watchdog::TcpProber {
+                        timeout: std::time::Duration::from_secs(3),
+                    }),
+                );
+            })?;
+    }
 
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)

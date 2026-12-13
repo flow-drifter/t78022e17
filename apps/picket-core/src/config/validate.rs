@@ -635,6 +635,80 @@ fn check_len<T>(o: &mut Out, entity: &str, id: &str, field: &str, list: &[T]) {
 
 /// A list longer than one edge uses ([`edge_limits`]): the edge would cut it, so it is refused
 /// here (#172).
+/// The gateway's destination access (#729): UniFi only, with protected destinations and
+/// management endpoints the helper can use.
+fn check_gateway(
+    o: &mut Out,
+    e: &str,
+    id: &str,
+    platform: Platform,
+    g: &picket_api::gateway::GatewayDestination,
+) {
+    use picket_api::gateway::{GatewayMode, MAX_MANAGEMENT, MAX_PROTECTED};
+    if g.mode != GatewayMode::Off && platform != Platform::Unifi {
+        o.err(
+            e,
+            id,
+            Some("unifi.gateway.mode"),
+            "gateway_not_unifi",
+            "the gateway's destination access applies only to platform unifi".into(),
+        );
+    }
+    check_edge_len(o, e, id, "unifi.gateway.protect", g.protect.len(), MAX_PROTECTED);
+    check_edge_len(
+        o,
+        e,
+        id,
+        "unifi.gateway.management",
+        g.management.len(),
+        MAX_MANAGEMENT,
+    );
+    for p in &g.protect {
+        let net = p.net.trim();
+        if net.parse::<ipnet::IpNet>().is_err() && net.parse::<IpAddr>().is_err() {
+            o.err(
+                e,
+                id,
+                Some("unifi.gateway.protect"),
+                "bad_protected",
+                format!(
+                    "{:?} is not an address or CIDR",
+                    crate::util::sanitize_for_message(&p.net, 64)
+                ),
+            );
+        }
+        if p.proto.as_deref().is_some_and(|x| x != "tcp" && x != "udp") || p.port == Some(0) {
+            o.err(
+                e,
+                id,
+                Some("unifi.gateway.protect"),
+                "bad_protected",
+                "a protected destination's protocol is tcp or udp, and its port 1–65535".into(),
+            );
+        }
+        if p.why.len() > 64 || p.why.chars().any(|c| c.is_control() || c == '"') {
+            o.err(
+                e,
+                id,
+                Some("unifi.gateway.protect"),
+                "bad_protected",
+                "a protected destination's label is at most 64 printable characters without quotes".into(),
+            );
+        }
+    }
+    for m in &g.management {
+        if m.parse::<SocketAddr>().is_err() {
+            o.err(
+                e,
+                id,
+                Some("unifi.gateway.management"),
+                "bad_management",
+                format!("{:?} is not ip:port", crate::util::sanitize_for_message(m, 64)),
+            );
+        }
+    }
+}
+
 fn check_edge_len(o: &mut Out, entity: &str, id: &str, field: &str, len: usize, max: usize) {
     if len > max {
         o.err(
@@ -948,6 +1022,7 @@ fn edge_rules(m: &Model, o: &mut Out) {
                     .into(),
             );
         }
+        check_gateway(o, e, id, edge.platform, &s.unifi.gateway);
         if let Some(r) = &s.unifi.redirect {
             // edge.md §9: a redirect needs the helper, which needs firewall interfaces.
             if fw.interfaces.is_empty() {

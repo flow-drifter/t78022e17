@@ -1,0 +1,366 @@
+//! Where the gateway's own rules go (#729): directly above a UniFi-managed block of the
+//! gateway's traffic to External, found by walking the filter table from `OUTPUT`.
+//!
+//! A block counts when all of these hold, or nothing is placed:
+//!
+//! - It is a `REJECT` or `DROP` that UniFi manages (a Firewall Policy: its `FIREWALL_POLICY`
+//!   tag, or UniFi's numeric comment in the user policy range) and matches every packet that
+//!   reaches it. A block of only some traffic would let a permission above it skip a deny below
+//!   it.
+//! - The way to it from `OUTPUT` leads to External: a dispatch by an outgoing interface, a
+//!   chain UniFi labels External, or a destination outside UniFi's own networks.
+//! - Its chain carries only the gateway's own traffic: no chain reached from `FORWARD` or
+//!   `INPUT` reaches it, Picket's gateway chain or the gateway sets. Forwarded clients can then
+//!   never match a gateway grant.
+//! - The blocks found cover every uplink (each interface with a default route): an uplink
+//!   without one would carry the gateway's traffic past Picket's rules unverified.
+//!
+//! Anything this can't read (an over-long rule on the way, a negated interface, a chain loop)
+//! leaves the family unavailable. Every step fails closed.
+
+use std::collections::HashSet;
+
+use picket_api::helper::sets;
+
+use crate::iptables::layout::{is_log, is_tagged_policy, is_unifi_user_policy_comment, log_for};
+use crate::iptables::model::{Rule, Spec, Table};
+
+/// Picket's chain for the gateway's own traffic.
+pub const GW: &str = "PICKET-GW";
+/// How deep the walk from `OUTPUT` goes.
+const MAX_DEPTH: usize = 8;
+const TERMINAL: [&str; 4] = ["ACCEPT", "DROP", "REJECT", "RETURN"];
+
+/// Is `r` Picket's jump to [`GW`]?
+pub fn is_gw_jump(r: &Rule) -> bool {
+    r.target_name() == Some(GW)
+}
+
+/// One place for the jump: directly above the block at `block` (and its log rules) in `chain`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Place {
+    pub chain: String,
+    /// Index (0-based) in the chain without Picket's gateway jumps where the jump goes.
+    pub index: usize,
+    /// The block: its comment, or its rule text.
+    pub block: String,
+    /// The outgoing interfaces the way to it is limited to; `None`: any.
+    pub out_ifs: Option<Vec<String>>,
+}
+
+/// What a family's table shows.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Layout {
+    Blocks(Vec<Place>),
+    /// No UniFi-managed block of the gateway's traffic to External: UniFi decides.
+    NoBlock,
+    Unavailable(String),
+}
+
+/// The way from `OUTPUT` to a chain: its interface limit and whether it leads to External.
+#[derive(Clone, Debug, Default)]
+struct Way {
+    out_ifs: Option<Vec<String>>,
+    external: bool,
+}
+
+fn leads_external(s: &Spec) -> bool {
+    s.comment().is_some_and(|c| c.contains("External"))
+        || s.modules.iter().any(|m| {
+            m.name == "set"
+                && m.opt("--match-set").is_some_and(|o| {
+                    o.neg
+                        && o.args.first().is_some_and(|n| n.ends_with("local_zoned_subnets"))
+                        && o.args.get(1).is_some_and(|d| d == "dst")
+                })
+        })
+}
+
+/// Does the block match every packet: only comments besides its target?
+fn unconditional(s: &Spec) -> bool {
+    s.matches_everything()
+}
+
+fn is_managed_block(specs: &[&Spec], i: usize) -> bool {
+    let s = specs[i];
+    matches!(s.target_name(), Some("REJECT" | "DROP"))
+        && unconditional(s)
+        && (is_tagged_policy(specs, i) || is_unifi_user_policy_comment(s))
+}
+
+/// The chains reached (by jump or goto) from `start`, `start` included.
+fn reached(t: &Table, start: &str) -> HashSet<String> {
+    let mut seen = HashSet::new();
+    let mut todo = vec![start.to_owned()];
+    while let Some(c) = todo.pop() {
+        if !seen.insert(c.clone()) {
+            continue;
+        }
+        let Some(ch) = t.chain(&c) else { continue };
+        for r in &ch.rules {
+            if let Some(n) = r.target_name()
+                && t.has_chain(n)
+            {
+                todo.push(n.to_owned());
+            }
+        }
+    }
+    seen
+}
+
+fn uses_gw_set(r: &Rule) -> bool {
+    r.spec().is_some_and(|s| {
+        s.modules.iter().any(|m| {
+            m.name == "set"
+                && m.opt("--match-set")
+                    .and_then(|o| o.args.first())
+                    .is_some_and(|n| n == sets::PICKET_GW4 || n == sets::PICKET_GW6)
+        })
+    })
+}
+
+struct Walk<'a> {
+    t: &'a Table,
+    uplinks: &'a [String],
+    found: Vec<Place>,
+    stack: Vec<String>,
+}
+
+impl Walk<'_> {
+    fn chain(&mut self, name: &str, way: &Way) -> Result<(), String> {
+        if self.stack.len() >= MAX_DEPTH {
+            return Err(format!("the way to {name} is deeper than {MAX_DEPTH} chains"));
+        }
+        if self.stack.iter().any(|c| c == name) {
+            return Err(format!("{name} jumps back into itself"));
+        }
+        let Some(ch) = self.t.chain(name) else {
+            return Ok(());
+        };
+        self.stack.push(name.to_owned());
+        let rules: Vec<&Rule> = ch.rules.iter().filter(|r| !is_gw_jump(r)).collect();
+        let mut specs = Vec::with_capacity(rules.len());
+        for r in &rules {
+            match r.spec() {
+                Some(s) => specs.push(s),
+                None => return Err(format!("{name} holds a rule too long to read")),
+            }
+        }
+        for (i, s) in specs.iter().enumerate() {
+            let target = s.target_name().unwrap_or("");
+            if way.external && is_managed_block(&specs, i) {
+                self.found.push(Place {
+                    chain: name.to_owned(),
+                    index: log_for(&specs, i).start,
+                    block: s
+                        .comment()
+                        .map_or_else(|| rules[i].args_text().unwrap_or_default(), str::to_owned),
+                    out_ifs: way.out_ifs.clone(),
+                });
+                break;
+            }
+            if self.t.has_chain(target) && target != GW {
+                let mut next = way.clone();
+                if let Some(o) = &s.out_if {
+                    if o.neg {
+                        return Err(format!("{name} dispatches by a negated interface"));
+                    }
+                    if o.val.ends_with('+') {
+                        return Err(format!("{name} dispatches by an interface pattern {}", o.val));
+                    }
+                    next.out_ifs = Some(vec![o.val.clone()]);
+                    next.external |= self.uplinks.contains(&o.val);
+                }
+                next.external |= leads_external(s);
+                self.chain(target, &next)?;
+                if s.target.as_ref().is_some_and(|t| t.goto) && s.matches_everything() {
+                    break;
+                }
+                continue;
+            }
+            if TERMINAL.contains(&target) && unconditional(s) && !is_log(s) {
+                break;
+            }
+        }
+        self.stack.pop();
+        Ok(())
+    }
+}
+
+/// Where the gateway's jumps go in this family's filter table, with `uplinks` the interfaces
+/// carrying its default routes.
+pub fn find(t: &Table, uplinks: &[String]) -> Layout {
+    if uplinks.is_empty() {
+        return Layout::Unavailable("no default route: the gateway's uplinks are unknown".into());
+    }
+    let mut w = Walk {
+        t,
+        uplinks,
+        found: Vec::new(),
+        stack: Vec::new(),
+    };
+    if let Err(e) = w.chain("OUTPUT", &Way::default()) {
+        return Layout::Unavailable(e);
+    }
+    if w.found.is_empty() {
+        return Layout::NoBlock;
+    }
+    // Only the gateway's own traffic may reach the blocks' chains, Picket's chain and sets.
+    let mut others = reached(t, "FORWARD");
+    others.extend(reached(t, "INPUT"));
+    for p in &w.found {
+        if others.contains(&p.chain) {
+            return Layout::Unavailable(format!("{} also carries forwarded or inbound traffic", p.chain));
+        }
+    }
+    if others.contains(GW) {
+        return Layout::Unavailable(format!("forwarded or inbound traffic reaches {GW}"));
+    }
+    for c in &others {
+        if t.chain(c).is_some_and(|ch| ch.rules.iter().any(uses_gw_set)) {
+            return Layout::Unavailable(format!(
+                "{c} matches the gateway's grants on forwarded or inbound traffic"
+            ));
+        }
+    }
+    // Every uplink behind a block.
+    for u in uplinks {
+        let covered = w
+            .found
+            .iter()
+            .any(|p| p.out_ifs.as_ref().is_none_or(|ifs| ifs.contains(u)));
+        if !covered {
+            return Layout::Unavailable(format!("uplink {u} has no verified block"));
+        }
+    }
+    Layout::Blocks(w.found)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn t(text: &str) -> Table {
+        Table::parse(text).unwrap()
+    }
+
+    fn up(names: &[&str]) -> Vec<String> {
+        names.iter().map(|s| (*s).to_owned()).collect()
+    }
+
+    /// A synthetic gateway path (written for these tests, not recorded from a gateway):
+    /// `OUTPUT` → `UBIOS_OUTPUT_JUMP` → by uplink → the Gateway→External chain ending in a
+    /// Block All.
+    pub(crate) const BASIC: &str =
+        include_str!("../../../../fixtures/unifi/filter-gateway-output-block-all.rules");
+
+    #[test]
+    fn the_block_of_the_gateways_external_traffic_is_found() {
+        let l = find(&t(BASIC), &up(&["eth4"]));
+        assert_eq!(
+            l,
+            Layout::Blocks(vec![Place {
+                chain: "UBIOS_LOCAL_WAN_USER".into(),
+                index: 3,
+                block: "FIREWALL_POLICY 30000 Block All".into(),
+                out_ifs: Some(vec!["eth4".into()]),
+            }])
+        );
+    }
+
+    #[test]
+    fn every_uplink_needs_a_block() {
+        assert_eq!(
+            find(&t(BASIC), &up(&["eth4", "ppp0"])),
+            Layout::Unavailable("uplink ppp0 has no verified block".into())
+        );
+        assert!(matches!(find(&t(BASIC), &[]), Layout::Unavailable(_)));
+        // A second uplink with its own chain and block: two places.
+        let two = BASIC
+            .replace(
+                ":UBIOS_LAN_WAN_USER - [0:0]\n",
+                ":UBIOS_LAN_WAN_USER - [0:0]\n:UBIOS_LOCAL_WAN2_USER - [0:0]\n",
+            )
+            .replace(
+                "-A UBIOS_LAN_WAN_USER -m comment",
+                "-A UBIOS_OUTPUT_USER -o ppp0 -m comment --comment \"UBIOS zone External\" -j UBIOS_LOCAL_WAN2_USER\n-A UBIOS_LOCAL_WAN2_USER -m comment --comment \"FIREWALL_POLICY 30002 Block All\" -j DROP\n-A UBIOS_LAN_WAN_USER -m comment",
+            );
+        match find(&t(&two), &up(&["eth4", "ppp0"])) {
+            Layout::Blocks(p) => {
+                assert_eq!(p.len(), 2);
+                assert_eq!(p[1].chain, "UBIOS_LOCAL_WAN2_USER");
+                assert_eq!(p[1].index, 0);
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn without_a_managed_unconditional_block_nothing_is_placed() {
+        let none = BASIC
+            .replace("FIREWALL_POLICY 30000 Block All", "my own block")
+            .replace("[FIREWALL_POLICY-R-30000]", "mine");
+        assert_eq!(find(&t(&none), &up(&["eth4"])), Layout::NoBlock);
+        // A block of only some traffic is no block.
+        let partial = BASIC.replace(
+            "-A UBIOS_LOCAL_WAN_USER -m comment --comment \"FIREWALL_POLICY 30000 Block All\" -j REJECT",
+            "-A UBIOS_LOCAL_WAN_USER -p tcp -m comment --comment \"FIREWALL_POLICY 30000 Block All\" -j REJECT",
+        );
+        assert_eq!(find(&t(&partial), &up(&["eth4"])), Layout::NoBlock);
+        // A block on the way to internal networks isn't one of External.
+        let internal = BASIC.replace(
+            "-o eth4 -m comment --comment \"UBIOS zone External\"",
+            "-o br0 -m comment --comment \"UBIOS zone Internal\"",
+        );
+        assert_eq!(find(&t(&internal), &up(&["eth4"])), Layout::NoBlock);
+    }
+
+    #[test]
+    fn a_chain_shared_with_forwarded_traffic_is_refused() {
+        let shared = BASIC.replace(
+            "-A FORWARD -j UBIOS_LAN_WAN_USER",
+            "-A FORWARD -j UBIOS_LAN_WAN_USER\n-A FORWARD -o eth4 -j UBIOS_LOCAL_WAN_USER",
+        );
+        assert_eq!(
+            find(&t(&shared), &up(&["eth4"])),
+            Layout::Unavailable("UBIOS_LOCAL_WAN_USER also carries forwarded or inbound traffic".into())
+        );
+        let set = BASIC.replace(
+            "-A UBIOS_LAN_WAN_USER -m comment",
+            "-A UBIOS_LAN_WAN_USER -m set --match-set picket-gw4 dst -j ACCEPT\n-A UBIOS_LAN_WAN_USER -m comment",
+        );
+        assert!(
+            matches!(find(&t(&set), &up(&["eth4"])), Layout::Unavailable(r) if r.contains("gateway's grants"))
+        );
+    }
+
+    #[test]
+    fn what_cant_be_read_fails_closed() {
+        let neg = BASIC.replace("-o eth4 -m comment", "! -o br0 -m comment");
+        assert!(matches!(find(&t(&neg), &up(&["eth4"])), Layout::Unavailable(r) if r.contains("negated")));
+        let wild = BASIC.replace("-o eth4 -m comment", "-o eth+ -m comment");
+        assert!(matches!(find(&t(&wild), &up(&["eth4"])), Layout::Unavailable(r) if r.contains("pattern")));
+        let looped = BASIC.replace(
+            "-A UBIOS_LOCAL_WAN_USER -m conntrack --ctstate RELATED",
+            "-A UBIOS_LOCAL_WAN_USER -j UBIOS_OUTPUT_USER\n-A UBIOS_LOCAL_WAN_USER -m conntrack --ctstate RELATED",
+        );
+        assert!(matches!(find(&t(&looped), &up(&["eth4"])), Layout::Unavailable(r) if r.contains("itself")));
+    }
+
+    #[test]
+    fn picket_own_jump_doesnt_move_the_place() {
+        let placed = BASIC
+            .replace(
+                "-A UBIOS_LOCAL_WAN_USER -m conntrack --ctstate NEW",
+                "-A UBIOS_LOCAL_WAN_USER -j PICKET-GW\n-A UBIOS_LOCAL_WAN_USER -m conntrack --ctstate NEW",
+            )
+            .replace(
+                ":UBIOS_LAN_WAN_USER - [0:0]\n",
+                ":UBIOS_LAN_WAN_USER - [0:0]\n:PICKET-GW - [0:0]\n",
+            );
+        match find(&t(&placed), &up(&["eth4"])) {
+            Layout::Blocks(p) => assert_eq!(p[0].index, 3),
+            other => panic!("{other:?}"),
+        }
+    }
+}

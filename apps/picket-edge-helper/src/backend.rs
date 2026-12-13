@@ -46,6 +46,9 @@ pub trait Backend: Send + Sync + 'static {
     /// Runs `iptables-restore --noflush` on `text`, escapes undone ([`exec::restore_bytes`]).
     fn restore(&self, family: Family, text: &str) -> Result<(), ExecError>;
     fn addresses(&self) -> Result<Vec<IfAddr>, ExecError>;
+    /// The interfaces carrying a default route of `family` in any routing table: the gateway's
+    /// uplinks (#729, [`crate::gateway`]).
+    fn uplinks(&self, family: Family) -> Result<Vec<String>, ExecError>;
 
     // clocks
     /// Wall clock, Unix milliseconds.
@@ -206,6 +209,21 @@ impl Backend for RealBackend {
     fn addresses(&self) -> Result<Vec<IfAddr>, ExecError> {
         let out = exec::run("ip", &["-j", "addr", "show"], None, IP_TIMEOUT, IP_MAX)?;
         exec::parse_ip_addr_json(&out.stdout)
+    }
+
+    fn uplinks(&self, family: Family) -> Result<Vec<String>, ExecError> {
+        let fam = match family {
+            Family::V4 => "-4",
+            Family::V6 => "-6",
+        };
+        let out = exec::run(
+            "ip",
+            &["-j", fam, "route", "show", "default", "table", "all"],
+            None,
+            IP_TIMEOUT,
+            IP_MAX,
+        )?;
+        crate::gateway::parse_default_routes(&out.stdout)
     }
 
     #[expect(

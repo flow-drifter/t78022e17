@@ -115,6 +115,8 @@ delayed_kinds! {
     EDGE_UNIFI_ASSIGNMENT = "edge_unifi_assignment", 0, EDGE_CONDITION;
     EDGE_UNIFI_CONTROLLER = "edge_unifi_controller", 60, EDGE_CONDITION;
     EDGE_UNIFI_ASSIGNMENT_CONFLICT = "edge_unifi_assignment_conflict", 0, EDGE_CONDITION;
+    // The gateway's destination mode isn't in place (#729): raised at once, never claimed active.
+    EDGE_GATEWAY_DESTINATION = "edge_gateway_destination", 0, EDGE_CONDITION;
     UPSTREAM_INVALID_SPIKE = "upstream_invalid_spike", 300,
         "How long an edge's heartbeats must keep showing more than 1 % of its upstream answers invalid, counted from the first \
          such heartbeat, before the alert is raised.";
@@ -755,6 +757,16 @@ pub const KINDS: &[KindDef] = &[
         "A client's mapped UniFi groups give several profiles, none of them its network's, or a UniFi device's tags give several profiles. The edge refuses its ordinary DNS until the memberships are fixed.",
         Waits(delayed::EDGE_UNIFI_ASSIGNMENT_CONFLICT),
         edge("unifi_assignment_conflict"),
+        NotRaised,
+    ),
+    k(
+        "edge_gateway_destination",
+        O,
+        H,
+        "Gateway destination mode not in place",
+        "The UniFi gateway's destination access is set to Enforce, but the edge's helper can't put it in place: no verified UniFi block of the gateway's traffic to External, an uplink no block covers, management unreachable before Enforce, an unreadable firewall table or an unsupported host. Or the watchdog lost management after a change and took Picket's rules out again (rolled back); they stay out until the setting changes. UniFi alone decides the gateway's traffic meanwhile. The detail lists the reasons.",
+        Waits(delayed::EDGE_GATEWAY_DESTINATION),
+        edge("gateway_destination"),
         NotRaised,
     ),
     k(
@@ -1437,10 +1449,11 @@ mod tests {
         // `lanca_listener_other_root` (10 min), #122's `edge_secrets_unavailable` and #56's
         // `edge_oom_killed` (at once), #248's `edge_diag_off_ssd` and `edge_spool_off_ssd`
         // (10 min), #66's `edge_proxy_unreachable` (1 min), #729's `edge_unifi_controller` (1 min),
-        // `edge_unifi_assignment` and `edge_unifi_assignment_conflict` (at once).
+        // `edge_unifi_assignment`, `edge_unifi_assignment_conflict` and
+        // `edge_gateway_destination` (at once).
         let (stated, immediate): (Vec<&Delayed>, Vec<&Delayed>) =
             delayed::ALL.iter().partition(|w| w.default_s() > 0);
-        assert_eq!((stated.len(), immediate.len()), (19, 14));
+        assert_eq!((stated.len(), immediate.len()), (19, 15));
     }
 
     /// A kind resolves by its condition exactly when an edge's condition or core's watch raises
