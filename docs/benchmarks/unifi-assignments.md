@@ -378,3 +378,38 @@ wildcard and back. After each change the kernel showed the requested TCP
 bind and all eight redirected probes passed across both address families.
 The test checked each completed change and did not measure the interval
 between closing and reopening the overlapping sockets.
+
+## History expiry under load
+
+A disposable SQLite database used the schema and five retention rules from
+`7e2c48b4`. The synthetic history included devices that left and returned,
+replaced controller generations and sites where collection had stopped.
+The cutoff was seven days. Each statement removed at most 5,000 rows.
+
+| Topology rows | Address rows | Membership rows | First pass | Second pass |
+| ---: | ---: | ---: | ---: | ---: |
+| 160,000 | 113,000 | 48,000 | 3.8 s | 0.07 s |
+| 540,000 | 377,000 | 163,000 | 21.9 s | 0.08 s |
+
+With 160,000 topology rows, the final rows matched an independent model.
+A repeat with 997 rows per statement checked every deletion. Rows at the
+cutoff survived. So did the starting state and the last address snapshot
+of each device still in use, even when a newer port event preceded the
+cutoff. The larger run measured time only.
+
+The final row for a departed device can survive until the next hourly
+pass when the preceding rows disappear in the last batch. Subsequent
+passes deleted nothing. The larger run averaged about 175 ms per topology
+delete statement. Total cleanup time spans many separate transactions.
+
+## Controller write revocation
+
+At `7e2c48b4`, a fixture held the first of two membership updates in flight
+while the edge activated a configuration that either disabled writes or
+changed the controller endpoint. Core's separate write grant stayed on.
+In both cases the first request completed, the second never went out and
+the operation reported `writes_disabled`. No write reached the replacement
+endpoint. Removing the permission check in a disposable build made the
+second request reach the original controller. This exercise covered
+membership updates. A configuration change between the final permission
+check and sending a request was not simulated.
