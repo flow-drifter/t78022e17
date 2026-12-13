@@ -290,7 +290,11 @@ pub fn bind(path: &Path, service: bool) -> Result<UnixListener> {
 const LISTEN_BACKLOG: u32 = 128;
 
 /// Serves the admin socket.
-pub async fn serve(edge: Arc<Edge>, listener: UnixListener) -> Result<()> {
+pub async fn serve(edge: Arc<Edge>, listener: UnixListener, confirm_trial: bool) -> Result<()> {
+    if confirm_trial {
+        // Keep the socket bound through the readiness write, even if the first accept fails.
+        crate::dns::listeners::publish_readiness(&edge, 0).await?;
+    }
     let sem = Arc::new(Semaphore::new(MAX_CONNS));
     loop {
         let (stream, _) = listener.accept().await?;

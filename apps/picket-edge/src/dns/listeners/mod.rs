@@ -648,7 +648,11 @@ pub async fn reconcile(edge: &Arc<Edge>, required_listeners: u64) -> bool {
         if !edge.watchdog.in_pipeline_mode() {
             edge.watchdog.use_pipeline();
         }
-        if let Err(e) = publish_readiness(edge, required_listeners).await {
+        // A recovered port cannot replace the admin check for a trial
+        // that started with no working listeners.
+        if (required_listeners != 0 || !edge.bundles.in_trial())
+            && let Err(e) = publish_readiness(edge, required_listeners).await
+        {
             tracing::warn!("writing ready_version: {}", crate::diag::cap_chain(&e));
             retry = true;
         }

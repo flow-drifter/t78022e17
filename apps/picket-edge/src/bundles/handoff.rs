@@ -252,7 +252,7 @@ impl Trial {
         }))
     }
 
-    pub(crate) fn check(&self, edge: &Edge) -> Result<()> {
+    pub(crate) fn check(self, edge: &Edge) -> Result<Self> {
         ensure!(
             self.version == picket_api::release_version(),
             "wrong candidate version"
@@ -261,7 +261,7 @@ impl Trial {
             policy(edge, false)? == self.policy,
             "offline filtering changed during update"
         );
-        Ok(())
+        Ok(self)
     }
 
     pub(crate) async fn wait(&self, edge: &Edge) -> Result<()> {

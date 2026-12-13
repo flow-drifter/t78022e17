@@ -624,7 +624,7 @@ async fn finish_start(prepared: PreparedStart) -> Result<Running> {
     // Step 3.
     systemd::notify_ready("started; waiting for a config, core or the SSD");
 
-    // The admin socket. A failure here doesn't stop DNS: the task retries with backoff.
+    // The admin socket retries with backoff independently of DNS.
     let service = tuning.service.unwrap_or_else(users::is_service);
     let first = admin::ensure_runtime_dir(&opts.runtime_dir).and_then(|()| admin::bind(&socket, service));
     let listener = match first {
@@ -634,7 +634,15 @@ async fn finish_start(prepared: PreparedStart) -> Result<Running> {
             None
         }
     };
-    let (bound, admin_bound) = watch::channel(false);
+
+    // A trial must prove the offline policy before binding DNS or reporting
+    // readiness. Ordinary starts can serve the admin socket during disk load.
+    if trial.is_some() {
+        convergence::start_from_disk(&edge).await;
+    }
+    let trial = trial.map(|t| t.check(&edge));
+    let admin_confirms = matches!(&trial, Some(Ok(t)) if t.bound_listeners == 0);
+
     let listener = Arc::new(tokio::sync::Mutex::new(listener));
     let runtime_dir = opts.runtime_dir.clone();
     {
@@ -645,7 +653,6 @@ async fn finish_start(prepared: PreparedStart) -> Result<Running> {
             let l = Arc::clone(&listener);
             let sock = sock.clone();
             let rd = runtime_dir.clone();
-            let bound = bound.clone();
             async move {
                 let taken = l.lock().await.take();
                 let listener = match taken {
@@ -655,32 +662,22 @@ async fn finish_start(prepared: PreparedStart) -> Result<Running> {
                         admin::bind(&sock, service)?
                     }
                 };
-                bound.send_replace(true);
-                let result = admin::serve(e, listener).await;
-                bound.send_replace(false);
-                result
+                admin::serve(e, listener, admin_confirms).await
             }
         });
     }
 
-    // A trial must prove the offline policy before even the first bind.
-    // No follower, garbage collection or core fetch can repair it for the test.
-    if trial.is_none() {
-        crate::dns::spawn(&edge, client.clone(), 0);
-    }
-    convergence::start_from_disk(&edge).await;
-    if let Some(t) = trial {
-        match t.check(&edge) {
-            Ok(()) => {
+    if let Some(checked) = trial {
+        match checked {
+            Ok(t) => {
+                crate::dns::spawn(&edge, client.clone(), t.bound_listeners);
                 let e = Arc::clone(&edge);
                 sup.spawn("offline-handoff", Kind::Critical, move || {
                     let edge = Arc::clone(&e);
                     let trial = t.clone();
                     let client = client.clone();
                     let result = tuning.update_result.clone();
-                    let admin_bound = admin_bound.clone();
                     async move {
-                        start_trial_dns(&edge, client.clone(), trial.bound_listeners, admin_bound).await?;
                         trial.wait(&edge).await?;
                         edge.core.store(client.clone());
                         spawn_followers(&edge, result, tuning.import_every);
@@ -692,6 +689,8 @@ async fn finish_start(prepared: PreparedStart) -> Result<Running> {
             Err(e) => tracing::error!("withholding DNS and readiness until rollback: {e}"),
         }
     } else {
+        crate::dns::spawn(&edge, client.clone(), 0);
+        convergence::start_from_disk(&edge).await;
         spawn_core(&edge, client, tuning.convergence, tuning.session);
     }
 
@@ -702,22 +701,6 @@ async fn finish_start(prepared: PreparedStart) -> Result<Running> {
         shipper: shipper_handle,
         socket,
     })
-}
-
-/// With no working source listeners, the admin socket must prove readiness
-/// before a newly available DNS listener can signal it instead.
-async fn start_trial_dns(
-    edge: &Arc<Edge>,
-    client: Option<Arc<CoreClient>>,
-    required_listeners: u64,
-    mut admin_bound: watch::Receiver<bool>,
-) -> Result<()> {
-    if required_listeners == 0 {
-        admin_bound.wait_for(|bound| *bound).await?;
-        crate::dns::listeners::publish_readiness(edge, 0).await?;
-    }
-    crate::dns::spawn(edge, client, required_listeners);
-    Ok(())
 }
 
 /// Start the tasks that may replace or reclaim the previous policy.

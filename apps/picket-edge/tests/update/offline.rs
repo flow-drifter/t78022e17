@@ -419,14 +419,18 @@ async fn listener_trial_accepts_enrolled_policy_before_listener_assignment() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn listener_trial_waits_for_the_admin_socket_to_recover() {
     let d = dirs();
-    listener_handoff(&d, json!([]), &[]).await;
+    let lan = "127.0.0.1:0";
+    listener_handoff(&d, json!([{"id":"lan","proto":"dns","bind":lan}]), &[]).await;
+    // The candidate can now bind a port that the source could not use.
+    write_edge_json(&d.config, None, json!({"allowed_binds":[lan]}));
     let socket = d.run.join(picket_edge::paths::ADMIN_SOCKET);
     // A regular file at the socket path makes the first bind fail.
     fs::write(&socket, b"occupied").unwrap();
     let mut settings = tuning(&d);
     settings.supervisor.min = Duration::from_millis(50);
     let candidate = restart_with(&d, None, settings).await;
-    assert!(!d.data.join(READY_FILE).exists());
+    assert!(wait_until(T, || candidate.edge.dns.listeners.all_bound()).await);
+    assert!(!wait_until(Duration::from_millis(250), || d.data.join(READY_FILE).exists()).await);
     fs::remove_file(&socket).unwrap();
     assert!(wait_until(T, || picket_edge::admin::edge_answers(&socket)).await);
     assert!(wait_until(T, || d.data.join(READY_FILE).exists()).await);
