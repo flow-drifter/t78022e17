@@ -1112,6 +1112,9 @@ pub mod event_kind {
     /// exits before it binds a listener or says ready, so the record usually reaches core from
     /// the spool once a compatible edge runs again (an update rolled back, a repaired install).
     pub const HELPER_PROTOCOL_MISMATCH: &str = "helper_protocol_mismatch";
+    /// An integrated edge stopped cleanly while Picket's managed DNS redirects point at it
+    /// (#729 §5): those networks' DNS fails until it returns. `{networks}`: the controller ids.
+    pub const UNIFI_REDIRECT_STOP: &str = "unifi_redirect_stop";
     /// A DoT or DoH listener refused a client that can't make a TLS 1.3 handshake with it
     /// (listeners speak only TLS 1.3): `{listener, transport, client, device, mac?, sni?,
     /// offered, refused, unlogged?}`, at most one per listener and device an hour. `device` is

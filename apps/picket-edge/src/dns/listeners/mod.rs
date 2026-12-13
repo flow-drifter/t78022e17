@@ -231,6 +231,12 @@ pub struct ListenerManager {
     /// Queries the UDP receive loops sent to tasks because their socket had a backlog
     /// ([`udp`], #155).
     pub(crate) udp_backlog: AtomicU64,
+    /// Ports a proven port-53 redirect reaches ([`crate::network_dns`]): a `dns` listener the
+    /// config moves off one of them keeps serving it ([`Self::retained`]) until the redirect is
+    /// proven to reach its replacement.
+    held_ports: ArcSwap<Vec<u16>>,
+    /// `dns` listeners kept past their config on a held port, by their old id.
+    retained: tokio::sync::Mutex<Vec<(Arc<str>, Bound)>>,
 }
 
 /// Holds a test query's source registered ([`ListenerManager::mark_self_test`]).
@@ -260,7 +266,35 @@ impl ListenerManager {
             self_test_src: Mutex::new(None),
             self_test_lock: tokio::sync::Mutex::new(()),
             udp_backlog: AtomicU64::new(0),
+            held_ports: ArcSwap::from_pointee(Vec::new()),
+            retained: tokio::sync::Mutex::new(Vec::new()),
         })
+    }
+
+    /// The ports proven redirects reach now ([`crate::network_dns`]).
+    pub fn hold_ports(&self, ports: Vec<u16>) {
+        if **self.held_ports.load() != ports {
+            self.held_ports.store(Arc::new(ports));
+        }
+    }
+
+    /// Closes the retained listeners on ports no longer held; returns how many.
+    pub async fn release_unheld(&self) -> usize {
+        let held = self.held_ports.load_full();
+        let mut r = self.retained.lock().await;
+        let before = r.len();
+        r.retain(|(_, b)| b.local.iter().any(|a| held.contains(&a.port())));
+        before - r.len()
+    }
+
+    /// The retained listeners' local addresses (status).
+    pub async fn retained(&self) -> Vec<(String, Vec<SocketAddr>)> {
+        self.retained
+            .lock()
+            .await
+            .iter()
+            .map(|(id, b)| (id.to_string(), b.local.clone()))
+            .collect()
     }
 
     /// Queries the UDP receive loops have sent straight to tasks because their socket had a
@@ -524,7 +558,27 @@ pub async fn reconcile(edge: &Arc<Edge>, required_listeners: u64) -> bool {
         .filter(|s| bound.get(&s.id).is_some_and(|b| b.spec.load().same_sockets(s)))
         .map(|s| Arc::clone(&s.id))
         .collect();
-    bound.retain(|id, _| keep.contains(id));
+    // A `dns` listener leaving a port a proven redirect still reaches keeps serving it until the
+    // redirect reaches its replacement (`network_dns`); one whose port the config wants again
+    // gives it up.
+    let wanted_ports: HashSet<u16> = desired.iter().filter_map(|s| s.bind.map(|a| a.port())).collect();
+    let held = mgr.held_ports.load_full();
+    let mut retained = mgr.retained.lock().await;
+    retained.retain(|(_, b)| !b.local.iter().any(|a| wanted_ports.contains(&a.port())));
+    let leaving: Vec<Arc<str>> = bound.keys().filter(|id| !keep.contains(*id)).cloned().collect();
+    for id in leaving {
+        let Some(b) = bound.remove(&id) else { continue };
+        if b.spec.load().proto == ListenerProto::Dns
+            && b.local
+                .iter()
+                .any(|a| held.contains(&a.port()) && !wanted_ports.contains(&a.port()))
+            && retained.len() < super::runtime::bounds::MAX_LISTENERS
+        {
+            tracing::info!(listener = %id, local = ?b.local, "a redirect still reaches this listener: kept until it reaches the replacement");
+            retained.push((id, b));
+        }
+    }
+    drop(retained);
 
     for spec in &desired {
         want_ids.insert(Arc::clone(&spec.id));

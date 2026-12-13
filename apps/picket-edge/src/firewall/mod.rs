@@ -71,9 +71,10 @@
 //! - **Address moves** (edge-firewall.md §1, edge.md §12): an address that moves to another MAC
 //!   loses the old device's DNS grants and IP allows (the stored allow stops listing it) before
 //!   the new owner's grants are backfilled, within its share and the set's room.
-//! - **No helper:** a config with no firewall interfaces and no `unifi.redirect` runs without the
-//!   helper: no connection, entries, seeding, reconcile or helper conditions. It replaces a config
-//!   that used the helper only once the helper acks an `apply` with no interfaces. From the moment
+//! - **No helper:** a config with no firewall interfaces, no `unifi.redirect` and no UniFi
+//!   network policy that checks DNS or destination access runs without the helper: no
+//!   connection, entries, seeding, reconcile or helper conditions. It replaces a config that
+//!   used the helper only once the helper acks an `apply` with no interfaces. From the moment
 //!   that `apply` is asked for, the running config's rules are held back ([`ReleaseHold`]): a
 //!   re-apply still due (a wake taken late, a reconnect) can't put the jumps back behind it. If
 //!   the empty `apply` fails, the running config's rules go out again.
@@ -208,6 +209,7 @@ pub struct View {
     pub cap_s: u64,
     /// The config is active (apply goes out).
     pub active: bool,
+    /// Any port-53 redirect check.
     pub redirect: bool,
     /// `firewall.ack_wait_ms`.
     pub ack_wait_ms: u32,
@@ -221,25 +223,49 @@ fn parse_nets(v: &[String]) -> Vec<IpNet> {
 }
 
 impl View {
+    /// The view of `cfg` with no network resolved: a standalone config's whole view.
     pub fn of(cfg: &EdgeConfig) -> View {
-        let redirect = cfg.unifi.redirect.as_ref().map(|r| {
-            // The `dns` listener covering the redirect interfaces gives the port, and the address
-            // when it binds a specific one.
-            let bind = cfg
-                .listeners
+        View::with(cfg, &crate::network_dns::Ingress::default())
+    }
+
+    /// The view of `cfg`. An integrated config with network policies takes its interfaces and
+    /// redirect checks from them, on the networks `ingress` resolves ([`crate::network_dns`]);
+    /// any other config from `firewall.interfaces` and `unifi.redirect`.
+    pub fn with(cfg: &EdgeConfig, ingress: &crate::network_dns::Ingress) -> View {
+        let (interfaces, redirect) = if cfg.unifi.site.is_some() && !cfg.unifi.networks.is_empty() {
+            crate::network_dns::apply_parts(cfg, ingress)
+        } else {
+            let redirect = cfg.unifi.redirect.as_ref().map(|r| {
+                // The `dns` listener covering the redirect interfaces gives the port, and the
+                // address when it binds a specific one.
+                let bind = cfg
+                    .listeners
+                    .iter()
+                    .filter(|l| l.proto == ListenerProto::Dns)
+                    .filter(|l| {
+                        l.interfaces.is_empty() || r.interfaces.iter().all(|i| l.interfaces.contains(i))
+                    })
+                    .find_map(|l| l.bind.parse::<std::net::SocketAddr>().ok());
+                RedirectCheck {
+                    interfaces: r.interfaces.clone(),
+                    port: bind.map_or(53, |a| a.port()),
+                    addr: bind
+                        .map(|a| a.ip().to_canonical())
+                        .filter(|ip| !picket_api::is_unspecified(*ip)),
+                    ipv6: r.ipv6,
+                }
+            });
+            let interfaces = cfg
+                .firewall
+                .interfaces
                 .iter()
-                .filter(|l| l.proto == ListenerProto::Dns)
-                .filter(|l| l.interfaces.is_empty() || r.interfaces.iter().all(|i| l.interfaces.contains(i)))
-                .find_map(|l| l.bind.parse::<std::net::SocketAddr>().ok());
-            RedirectCheck {
-                interfaces: r.interfaces.clone(),
-                port: bind.map_or(53, |a| a.port()),
-                addr: bind
-                    .map(|a| a.ip().to_canonical())
-                    .filter(|ip| !picket_api::is_unspecified(*ip)),
-                ipv6: r.ipv6,
-            }
-        });
+                .map(|i| InterfaceMode {
+                    name: i.name.clone(),
+                    mode: i.mode,
+                })
+                .collect();
+            (interfaces, redirect.into_iter().collect())
+        };
         let cap_s = cfg
             .profiles
             .values()
@@ -253,27 +279,17 @@ impl View {
             .unwrap_or(300 + 120);
         View {
             needed: cfg.needs_helper(),
-            redirect: redirect.is_some(),
+            redirect: !redirect.is_empty(),
+            modes: interfaces
+                .iter()
+                .map(|i: &InterfaceMode| (i.name.clone(), i.mode))
+                .collect(),
             apply: ApplyRequest {
-                interfaces: cfg
-                    .firewall
-                    .interfaces
-                    .iter()
-                    .map(|i| InterfaceMode {
-                        name: i.name.clone(),
-                        mode: i.mode,
-                    })
-                    .collect(),
+                interfaces,
                 always_reachable: cfg.firewall.always_reachable.clone(),
                 exempt: cfg.firewall.exempt_sources.clone(),
                 redirect,
             },
-            modes: cfg
-                .firewall
-                .interfaces
-                .iter()
-                .map(|i| (i.name.clone(), i.mode))
-                .collect(),
             exempt: parse_nets(&cfg.firewall.exempt_sources),
             always_reachable: parse_nets(&cfg.firewall.always_reachable),
             cap_s,
@@ -987,6 +1003,10 @@ pub struct FwClient {
     mismatch: AtomicBool,
     /// Why, as the first connection to see it put it.
     mismatch_reason: Mutex<Option<String>>,
+    /// An integrated config's networks, as last resolved ([`crate::network_dns`]).
+    ingress: ArcSwap<crate::network_dns::Ingress>,
+    /// The config whose rules are live, for re-deriving its view when `ingress` changes.
+    live_cfg: arc_swap::ArcSwapOption<EdgeConfig>,
 }
 
 /// What waiting for the shadow map's seed came to.
@@ -1131,6 +1151,8 @@ impl FwClient {
             shadow: Mutex::new(Shadow::default()),
             inflight: Mutex::new(Flights::default()),
             view: ArcSwap::from_pointee(View::default()),
+            ingress: ArcSwap::from_pointee(crate::network_dns::Ingress::default()),
+            live_cfg: arc_swap::ArcSwapOption::empty(),
             needed: AtomicBool::new(false),
             wake: Notify::new(),
             fast_tx: ftx,
@@ -1221,6 +1243,36 @@ impl FwClient {
 
     pub fn view(&self) -> Arc<View> {
         self.view.load_full()
+    }
+
+    /// The networks as last resolved ([`crate::network_dns`]).
+    pub fn ingress(&self) -> Arc<crate::network_dns::Ingress> {
+        self.ingress.load_full()
+    }
+
+    /// A new resolution of the integrated config's networks: when it changes what the helper
+    /// enforces, the live config's rules go out again with it.
+    pub fn set_ingress(&self, ing: crate::network_dns::Ingress) {
+        if **self.ingress.load() == ing {
+            return;
+        }
+        self.ingress.store(Arc::new(ing));
+        let Some(cfg) = self.live_cfg.load_full() else {
+            return;
+        };
+        let cur = self.view.load_full();
+        if !cur.active {
+            return;
+        }
+        let mut v = View::with(&cfg, &self.ingress.load());
+        v.active = true;
+        if v.apply == cur.apply {
+            return;
+        }
+        self.view.store(Arc::new(v));
+        if self.needed() {
+            self.apply_now.notify_one();
+        }
     }
 
     /// The shadow map's live expiry for `k`, if any (tests, the extension's PTR probe).
@@ -1461,7 +1513,7 @@ impl FwClient {
             // The running config's rules stay in force (and are what a reconnect re-applies)
             // until this one is active; with none running, this config's view serves seeding.
             if !self.view.load().active || !self.needed() {
-                self.view.store(Arc::new(View::of(cfg)));
+                self.view.store(Arc::new(View::with(cfg, &self.ingress.load())));
             }
             self.set_needed(true);
             return match self.wait_seeded().await {
@@ -1470,7 +1522,7 @@ impl FwClient {
             };
         }
         if !self.needed() {
-            self.view.store(Arc::new(View::of(cfg)));
+            self.view.store(Arc::new(View::with(cfg, &self.ingress.load())));
             return Ok(());
         }
         // From a helper config to one without: the helper must ack an `apply` with no
@@ -1491,7 +1543,8 @@ impl FwClient {
                 if !r.ok {
                     return Err("the helper didn't take the apply with no interfaces".into());
                 }
-                self.view.store(Arc::new(View::of(cfg)));
+                self.view.store(Arc::new(View::with(cfg, &self.ingress.load())));
+                self.live_cfg.store(Some(Arc::new(cfg.clone())));
                 self.set_needed(false);
                 hold.done();
                 Ok(())
@@ -1502,8 +1555,9 @@ impl FwClient {
 
     /// Once a config is active: its rules go to the helper (`apply`), now and after reconnects.
     pub fn config_active(&self, cfg: &EdgeConfig) {
-        let mut v = View::of(cfg);
+        let mut v = View::with(cfg, &self.ingress.load());
         v.active = true;
+        self.live_cfg.store(Some(Arc::new(cfg.clone())));
         let needed = v.needed;
         self.view.store(Arc::new(v));
         self.set_needed(needed);
@@ -5184,7 +5238,7 @@ mod tests {
                 "unifi": {"redirect": {"interfaces": ["br0"]}},
             }))
             .unwrap();
-            View::of(&c).apply.redirect.unwrap()
+            View::of(&c).apply.redirect[0].clone()
         };
         let r = view("10.20.1.1:5335");
         assert_eq!((r.port, r.addr), (5335, Some("10.20.1.1".parse().unwrap())));

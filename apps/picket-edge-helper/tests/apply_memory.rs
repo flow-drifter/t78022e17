@@ -105,12 +105,12 @@ fn bounded_apply_decode_and_semantic_parity() {
             .collect(),
         always_reachable: vec![" 0.0.0.0/0 ".into(), "::/0".into(), "2001:db8::7/64".into()],
         exempt: vec!["::".into(), " 192.0.2.1 ".into()],
-        redirect: Some(RedirectCheck {
+        redirect: vec![RedirectCheck {
             interfaces: (0..MAX_INTERFACES).map(|i| format!("br{i}")).collect(),
             port: 5335,
             addr: None,
             ipv6: true,
-        }),
+        }],
     };
     for mode in [FwMode::Enforce, FwMode::Monitor, FwMode::Off] {
         request.interfaces[0].mode = mode;

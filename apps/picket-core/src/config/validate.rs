@@ -938,6 +938,59 @@ fn edge_rules(m: &Model, o: &mut Out) {
                 "a UniFi site id: 1 to 64 of A-Z, a-z, 0-9, _ and -".into(),
             );
         }
+        // UniFi networks (#729 §5): by controller id, each once, on an integrated UniFi edge.
+        if !s.unifi.networks.is_empty() {
+            if s.unifi.site.is_none() {
+                o.err(
+                    e,
+                    id,
+                    Some("unifi.networks"),
+                    "networks_need_site",
+                    "network DNS redirection and destination access need the edge's UniFi site".into(),
+                );
+            }
+            if edge.platform != Platform::Unifi {
+                o.err(
+                    e,
+                    id,
+                    Some("unifi.networks"),
+                    "networks_not_unifi",
+                    "UniFi options apply only to platform unifi".into(),
+                );
+            }
+            if s.unifi.redirect.is_some() || !fw.interfaces.is_empty() {
+                o.err(e, id, Some("unifi.networks"), "networks_replace_interfaces",
+                    "an edge with UniFi networks sets redirection and destination access per network, not by interface; remove unifi.redirect and firewall.interfaces".into());
+            }
+            check_edge_len(
+                o,
+                e,
+                id,
+                "unifi.networks",
+                s.unifi.networks.len(),
+                picket_api::unifi_nat::MAX_NETWORK_POLICIES,
+            );
+            let mut seen = std::collections::BTreeSet::new();
+            for p in &s.unifi.networks {
+                if !picket_api::unifi::is_object_id(&p.network) {
+                    o.err(
+                        e,
+                        id,
+                        Some("unifi.networks"),
+                        "bad_network",
+                        "a UniFi network id: 1 to 64 of A-Z, a-z, 0-9, _ and -".into(),
+                    );
+                } else if !seen.insert(p.network.as_str()) {
+                    o.err(
+                        e,
+                        id,
+                        Some("unifi.networks"),
+                        "duplicate_network",
+                        format!("network {} is listed twice", p.network),
+                    );
+                }
+            }
+        }
         if s.unifi.controller.is_some() {
             o.err(
                 e,

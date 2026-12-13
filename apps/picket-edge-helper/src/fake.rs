@@ -763,7 +763,13 @@ impl Backend for FakeBackend {
         }
         let sets = st.sets.clone();
         let list_sets = st.list_sets.clone();
-        let table = st.tables.entry((f, TableName::Filter)).or_default();
+        // The table its `*table` line names, as iptables-restore reads it.
+        let name = if text.lines().any(|l| l.trim() == "*nat") {
+            TableName::Nat
+        } else {
+            TableName::Filter
+        };
+        let table = st.tables.entry((f, name)).or_default();
         table
             .apply(text, &sets, &list_sets)
             .map_err(|stderr| ExecError::Failed {

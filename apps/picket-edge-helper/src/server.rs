@@ -473,11 +473,25 @@ impl<B: Backend> Server<B> {
             }
             // The emergency switch is the CLI's alone (edge.md §15): an edge can neither lift an
             // admin's `disable` nor set one.
-            Request::Disable | Request::Enable if uid != self.cfg.admin_uid => err_frame(
-                id,
-                error_code::FORBIDDEN,
-                "disable and enable are for root (picket-edge-helper disable | enable)",
-            ),
+            Request::Disable | Request::Enable | Request::DnsBypass(_) if uid != self.cfg.admin_uid => {
+                err_frame(
+                    id,
+                    error_code::FORBIDDEN,
+                    "disable, enable and dns-bypass are for root (picket-edge-helper disable | enable | dns-bypass)",
+                )
+            }
+            Request::DnsBypass(on) => match self.engine_call(id, |tx| Cmd::DnsBypass(on, tx)).await {
+                Ok(r) => frame(
+                    if on {
+                        kind::DNS_BYPASS_ON
+                    } else {
+                        kind::DNS_BYPASS_OFF
+                    },
+                    id,
+                    &r,
+                ),
+                Err(f) => f,
+            },
             Request::Disable => match self.engine_call(id, Cmd::Disable).await {
                 Ok(r) => frame(kind::DISABLE, id, &r),
                 Err(f) => f,
@@ -552,6 +566,8 @@ pub enum Request {
     Apply(Box<Desired>),
     Disable,
     Enable,
+    /// The local DNS bypass on (`true`) or off.
+    DnsBypass(bool),
     Ensure(EnsureRequest),
     Delete(DeleteRequest),
     Dump(DumpRequest),
@@ -584,6 +600,8 @@ pub fn parse_request(f: &[u8]) -> Result<(Option<u64>, Request), (Option<u64>, H
         kind::APPLY => Request::Apply(Box::new(parse!(Apply).desired().map_err(|e| invalid(id, e))?)),
         kind::DISABLE => Request::Disable,
         kind::ENABLE => Request::Enable,
+        kind::DNS_BYPASS_ON => Request::DnsBypass(true),
+        kind::DNS_BYPASS_OFF => Request::DnsBypass(false),
         kind::ENSURE => {
             let r = parse!(EnsureRequest);
             if r.entries.len() > MAX_ENTRIES {

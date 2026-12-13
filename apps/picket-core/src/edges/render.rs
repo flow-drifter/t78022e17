@@ -70,6 +70,8 @@ pub struct Requests {
     pub assignment: Option<picket_api::unifi::AssignmentLease>,
     /// Controller writes for the designated edge (`crate::unifi::listed_writes`).
     pub controller_writes: Vec<picket_api::unifi::ControllerWrite>,
+    /// The designated edge's port-53 NAT intents (`crate::unifi::nat::intents`).
+    pub controller_nat: Vec<picket_api::unifi_nat::NatIntent>,
 }
 
 /// Whether an edge may run a synchronous lookup provider of `module`: only once the edge has
@@ -780,6 +782,7 @@ fn finish(
             granted_allows: state.requests.granted_allows.clone(),
             controller_writes: state.requests.controller_writes.clone(),
             controller_refresh: None,
+            controller_nat: state.requests.controller_nat.clone(),
         },
         assignment: state.requests.assignment.clone(),
     };
