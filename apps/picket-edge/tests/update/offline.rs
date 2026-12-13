@@ -305,14 +305,27 @@ async fn restart_selection_rejects_stale_verdict_set_references() {
     let core = MockCore::start().await;
     let (rel, sig) = release("9.9.9");
     serve(&core, "9.9.9", &rel, &sig);
-    let mut cfg = config(json!({"auto_update":false,"version":"9.9.9","blake3":rel.blake3}));
+    let offer = json!({"auto_update":false,"version":"9.9.9","blake3":rel.blake3});
+    let mut cfg = config(offer.clone());
+    core.set_config(&cfg);
+    let older = core.config_id();
+    let source = start(&d, &core, &rel.pk).await;
+    wait_saved(&source).await;
+
     cfg["profiles"] = json!({"default":{"lookup_providers":[{"provider":"vp","timing":"before_answer"}]}});
     cfg["lookup_providers"] =
         json!({"vp":{"module":"dns","cache_generation":"0123456789abcdef","config":{}}});
-    core.set_config(&cfg);
-    let source = start(&d, &core, &rel.pk).await;
+    let next = core.set_config(&cfg);
+    let newer = core.config_id();
+    core.changed(&next);
     let edge = &source.edge;
-    wait_saved(&source).await;
+    assert!(
+        wait_until(T, || {
+            let state = edge.state.get();
+            state.configs[0].hash == newer && state.attempt.is_none()
+        })
+        .await
+    );
     let root = edge.layout.bundles_dir();
     let mut stale = Record::load(&root).unwrap();
     stale.configs[0].verdict_sets.insert("vp".into(), "0".repeat(64));
@@ -321,6 +334,26 @@ async fn restart_selection_rejects_stale_verdict_set_references() {
     assert!(format!("{error:#}").contains("filter references"), "{error:#}");
     assert!(!d.data.join("complete").exists());
     source.shutdown().await;
+    fs::remove_file(d.data.join("releases/pending.json")).unwrap();
+
+    // On restart the newer config now fails to load that set. The older
+    // config works and must be eligible for an offline update.
+    core.update_only(offer, Value::Null);
+    let fallback = restart(&d, None).await;
+    assert!(wait_until(T, || fallback.edge.convergence.load().release.is_some()).await);
+    assert_eq!(fallback.edge.state.get().configs[0].hash, newer);
+    assert_eq!(fallback.edge.active().config_hash.as_ref(), Some(&older));
+    assert_eq!(
+        update_command(&fallback.edge, true).await.unwrap()["handed_off"],
+        true
+    );
+    fallback.shutdown().await;
+    drop(core);
+    trial(&d, fs::read(d.data.join("complete")).unwrap().try_into().unwrap());
+    let candidate = restart(&d, None).await;
+    assert!(wait_until(T, || d.data.join(READY_FILE).exists()).await);
+    assert_eq!(candidate.edge.active().config_hash.as_ref(), Some(&older));
+    candidate.shutdown().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

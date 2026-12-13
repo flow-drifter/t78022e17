@@ -86,6 +86,13 @@ fn check_restart(edge: &Edge, active: &ActiveState) -> Result<()> {
             if sc.hash != *config {
                 edge.dns.lookups.check_availability(&cfg).ok()?;
                 DnsRuntime::build(Arc::clone(&target.policy)).ok()?;
+                // prepare_set skips sets without a usable store. With one,
+                // a missing required set rejects this config on offline boot.
+                if let Some(root) = store::verdicts_root(edge) {
+                    for (name, id) in &target.verdict_sets {
+                        stored_set(&root, name, id).ok()?;
+                    }
+                }
             }
             Some((sc.hash, target))
         });
@@ -158,9 +165,10 @@ pub(crate) fn policy(edge: &Edge, check_disk: bool) -> Result<[u8; 32]> {
         heads.insert(name.as_ref(), (bundle.head(), cold));
     }
     let sets = edge.bundles.sets.load();
-    if check_disk {
+    if check_disk && !sets.is_empty() {
+        let root = store::verdicts_root(edge).context("verdict store unavailable")?;
         for (name, set) in sets.iter() {
-            stored_set(edge, name, &set.head)?;
+            stored_set(&root, name, &set.head)?;
         }
     }
     let verdicts: BTreeMap<_, _> = sets.iter().map(|(name, set)| (name, set.head.as_ref())).collect();
@@ -172,17 +180,17 @@ fn stored(path: &Path) -> bool {
     path.symlink_metadata().is_ok_and(|m| m.is_file())
 }
 
-fn stored_set(edge: &Edge, name: &str, id: &str) -> Result<()> {
-    let root = store::verdicts_root(edge).context("verdict store unavailable")?;
-    let bytes = read_nofollow_bounded(&store::head_path(&root, name, id), store::MAX_HEAD)?;
+fn stored_set(root: &Path, name: &str, id: &str) -> Result<()> {
+    let bytes = read_nofollow_bounded(&store::head_path(root, name, id), store::MAX_HEAD)?;
     ensure!(picket_api::ids::object_id(&bytes) == id, "wrong verdict head");
     let head = picket_bundle::verdict::VerdictHead::from_bytes(&bytes).map_err(|e| anyhow::anyhow!("{e}"))?;
+    ensure!(head.provider == name, "wrong verdict provider");
     for blob in [&head.base, &head.manifest.base_idx.blake3]
         .into_iter()
         .chain(head.deltas.iter().map(|d| &d.blake3))
     {
         ensure!(
-            stored(&store::blob_path(&root, Tree::Verdicts, name, blob)),
+            stored(&store::blob_path(root, Tree::Verdicts, name, blob)),
             "missing verdict file {blob}"
         );
     }
