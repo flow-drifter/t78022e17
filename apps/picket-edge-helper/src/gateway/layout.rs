@@ -7,8 +7,7 @@
 //!   tag, or UniFi's numeric comment in the user policy range) and matches every packet that
 //!   reaches it. A block of only some traffic would let a permission above it skip a deny below
 //!   it.
-//! - The way to it from `OUTPUT` leads to External: a dispatch by an outgoing interface, a
-//!   or an unconditional jump UniFi labels External.
+//! - Every path from `OUTPUT` to it selects a verified uplink by outgoing interface.
 //! - Its chain carries only the gateway's own traffic: no chain reached from `FORWARD` or
 //!   `INPUT` reaches it, Picket's gateway chain or the gateway sets. Forwarded clients can then
 //!   never match a gateway grant.
@@ -61,7 +60,6 @@ pub enum Layout {
 #[derive(Clone, Debug, Default)]
 struct Way {
     out_ifs: Option<Vec<String>>,
-    external: bool,
     partial: bool,
 }
 
@@ -112,6 +110,7 @@ struct Walk<'a> {
     t: &'a Table,
     uplinks: &'a [String],
     found: Vec<Place>,
+    other_paths: HashSet<String>,
     stack: Vec<String>,
 }
 
@@ -137,7 +136,15 @@ impl Walk<'_> {
         }
         for (i, s) in specs.iter().enumerate() {
             let target = s.target_name().unwrap_or("");
-            if way.external && is_managed_block(&specs, i) {
+            if is_managed_block(&specs, i) {
+                if !way
+                    .out_ifs
+                    .as_ref()
+                    .is_some_and(|ifs| ifs.iter().all(|o| self.uplinks.contains(o)))
+                {
+                    self.other_paths.insert(name.to_owned());
+                    break;
+                }
                 if way.partial {
                     return Err(format!("{name} is reached through a conditional dispatch"));
                 }
@@ -169,9 +176,7 @@ impl Walk<'_> {
                         continue;
                     }
                     next.out_ifs = Some(vec![o.val.clone()]);
-                    next.external |= self.uplinks.contains(&o.val);
                 }
-                next.external |= s.comment().is_some_and(|c| c.contains("External"));
                 self.chain(target, &next)?;
                 if s.target.as_ref().is_some_and(|t| t.goto) && s.matches_everything() {
                     break;
@@ -197,6 +202,7 @@ pub fn find(t: &Table, uplinks: &[String]) -> Layout {
         t,
         uplinks,
         found: Vec::new(),
+        other_paths: HashSet::new(),
         stack: Vec::new(),
     };
     if let Err(e) = w.chain("OUTPUT", &Way::default()) {
@@ -209,6 +215,9 @@ pub fn find(t: &Table, uplinks: &[String]) -> Layout {
     let mut others = reached(t, "FORWARD");
     others.extend(reached(t, "INPUT"));
     for p in &w.found {
+        if w.other_paths.contains(&p.chain) {
+            return Layout::Unavailable(format!("{} is reachable without a verified uplink", p.chain));
+        }
         if others.contains(&p.chain) {
             return Layout::Unavailable(format!("{} also carries forwarded or inbound traffic", p.chain));
         }
@@ -233,6 +242,9 @@ pub fn find(t: &Table, uplinks: &[String]) -> Layout {
             return Layout::Unavailable(format!("uplink {u} has no verified block"));
         }
     }
+    // Several uplinks can share the very same block. Place its jump only once.
+    let mut placed = HashSet::new();
+    w.found.retain(|p| placed.insert(p.chain.clone()));
     Layout::Blocks(w.found)
 }
 
@@ -283,6 +295,21 @@ mod tests {
                 "{narrow}"
             );
         }
+    }
+
+    #[test]
+    fn a_label_cannot_prove_egress_or_exclude_a_second_path() {
+        let label = BASIC.replace("-o eth4 ", "");
+        assert_eq!(find(&t(&label), &up(&["eth4"])), Layout::NoBlock);
+        let shared = BASIC.replace(
+            "-A UBIOS_OUTPUT_USER -o eth4",
+            "-A UBIOS_OUTPUT_USER -o br0 -j UBIOS_LOCAL_WAN_USER\n-A UBIOS_OUTPUT_USER -o eth4",
+        );
+        assert!(matches!(
+            find(&t(&shared), &up(&["eth4"])),
+            Layout::Unavailable(_)
+        ));
+        assert!(matches!(find(&t(&shared), &up(&["eth4", "br0"])), Layout::Blocks(p) if p.len() == 1));
     }
 
     #[test]

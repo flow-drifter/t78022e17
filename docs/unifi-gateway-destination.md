@@ -84,8 +84,9 @@ External, with action Block or Reject and nothing else to match. The helper
 then looks for it from `OUTPUT` and verifies these, per address family:
 
 - UniFi manages it and it matches every packet that reaches it.
-- The way to it leads to External: an uplink dispatch, a chain UniFi labels
-  External, or a destination outside UniFi's own networks.
+- Every path from `OUTPUT` to the block names an actual uplink by outgoing
+  interface. A comment alone cannot prove that. A dispatch that covers
+  only one protocol or address range leaves enforcement unavailable.
 - No chain that forwarded or inbound traffic reaches leads to it, to
   `PICKET-GW` or to the gateway sets. Forwarded clients therefore never match a
   gateway grant.

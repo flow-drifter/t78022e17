@@ -260,9 +260,10 @@ impl Driver {
                 }
                 Layout::NoBlock => {
                     st.state = "no_block".into();
-                    st.reason = Some(
-                        "no UniFi-managed block of the gateway's traffic to External: UniFi decides".into(),
-                    );
+                    st.reason = Some(format!(
+                        "no UniFi-managed block of the gateway's traffic to External on uplink {}. UniFi decides",
+                        uplinks.join(", ")
+                    ));
                     (Vec::new(), Vec::new())
                 }
                 Layout::Unavailable(why) => return Self::off_then(b, f, &t, unavailable(st, why)),
