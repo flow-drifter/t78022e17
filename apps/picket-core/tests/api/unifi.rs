@@ -182,7 +182,9 @@ async fn assignment(edge: &FakeEdge, id: &str) -> Value {
     serde_json::from_slice(&bytes).unwrap()
 }
 
-async fn bind(c: &common::Core, body: Value) -> Value {
+async fn bind(c: &common::Core, mut body: Value) -> Value {
+    body["generation"] = json!(generation(c).await);
+    body["site"] = json!("s1");
     let (st, v) = send_ui(c, Method::POST, "/unifi/bindings", Some(body)).await;
     assert_eq!(st, StatusCode::CREATED, "{v}");
     v
@@ -269,7 +271,7 @@ async fn complete_reads_lease_each_edge_its_own_assignment() {
         &c,
         Method::POST,
         "/unifi/bindings",
-        Some(json!({"edge": e1.id, "kind": "client_group", "object": "g-missing", "profile": "kids"})),
+        Some(json!({"generation": generation(&c).await, "site":"s1", "edge": e1.id, "kind": "client_group", "object": "g-missing", "profile": "kids"})),
     )
     .await;
     assert_eq!(
@@ -469,7 +471,7 @@ async fn an_old_snapshot_expires() {
 async fn writes_are_accepted_by_the_controller_then_verified_by_a_read() {
     let (c, e1, e2) = setup(json!({})).await;
     post_read(&c, &e1, &read("r1", Timestamp::now(), true, true, "Emma")).await;
-    let rename = json!({"site": "s1", "op": {"rename_client": {"mac": MAC2, "name": "Printer"}}});
+    let rename = json!({"generation": generation(&c).await, "site": "s1", "op": {"rename_client": {"mac": MAC2, "name": "Printer"}}});
     let (st, v) = send_ui(&c, Method::POST, "/unifi/writes", Some(rename.clone())).await;
     assert_eq!(
         (st, &v["error"]["code"]),
@@ -495,7 +497,7 @@ async fn writes_are_accepted_by_the_controller_then_verified_by_a_read() {
         &c,
         Method::POST,
         "/unifi/writes",
-        Some(json!({"site": "s1", "op": {"create_group": {"kind": "client_group", "name": "Picket:Profile:nope"}}})),
+        Some(json!({"generation": generation(&c).await, "site": "s1", "op": {"create_group": {"kind": "client_group", "name": "Picket:Profile:nope"}}})),
     )
     .await;
     assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY, "{v}");
@@ -596,7 +598,7 @@ async fn a_replaced_controller_inherits_nothing() {
         &c,
         Method::POST,
         "/unifi/writes",
-        Some(json!({"site": "s1", "op": {"rename_client": {"mac": MAC2, "name": "Printer"}}})),
+        Some(json!({"generation": generation(&c).await, "site": "s1", "op": {"rename_client": {"mac": MAC2, "name": "Printer"}}})),
     )
     .await;
     assert_eq!(st, StatusCode::ACCEPTED, "{w}");
@@ -651,12 +653,32 @@ async fn a_replaced_controller_inherits_nothing() {
             .all(|b| b["state"] == "controller_changed"),
         "{bindings}"
     );
+    // A form opened on the previous console cannot authorise the replacement.
+    for (method, path, body) in [
+        (
+            Method::PUT,
+            format!("/unifi/bindings/{}", lan["id"].as_str().unwrap()),
+            json!({"site":"s1","generation":old,"profile":"home"}),
+        ),
+        (
+            Method::POST,
+            "/unifi/writes".into(),
+            json!({"generation":old,"site":"s1","op":{"rename_client":{"mac":MAC2,"name":"Printer"}}}),
+        ),
+    ] {
+        let (st, v) = send_ui(&c, method, &path, Some(body)).await;
+        assert_eq!(
+            (st, &v["error"]["code"]),
+            (StatusCode::CONFLICT, &json!("controller_changed")),
+            "{v}"
+        );
+    }
     // An operator confirms the network's binding: it applies again.
     let (st, v) = send_ui(
         &c,
         Method::PUT,
         &format!("/unifi/bindings/{}", lan["id"].as_str().unwrap()),
-        Some(json!({"profile": "home"})),
+        Some(json!({"generation":generation(&c).await, "site":"s1", "profile": "home"})),
     )
     .await;
     assert_eq!((st, &v["state"]), (StatusCode::OK, &json!("active")), "{v}");
@@ -685,8 +707,8 @@ async fn a_replaced_controller_inherits_nothing() {
 async fn a_read_before_the_report_verifies_the_write_and_activation_is_proven() {
     let (c, e1, e2) = setup(json!({"writes": true})).await;
     post_read(&c, &e1, &read("r1", Timestamp::now(), true, true, "Emma")).await;
-    let rename =
-        |mac: &str, name: &str| json!({"site": "s1", "op": {"rename_client": {"mac": mac, "name": name}}});
+    let current = generation(&c).await;
+    let rename = |mac: &str, name: &str| json!({"generation": current, "site": "s1", "op": {"rename_client": {"mac": mac, "name": name}}});
     let (st, w) = send_ui(&c, Method::POST, "/unifi/writes", Some(rename(MAC2, "Printer"))).await;
     assert_eq!(st, StatusCode::ACCEPTED, "{w}");
     let id = w["id"].as_str().unwrap().to_owned();
@@ -781,7 +803,7 @@ async fn writes_are_limited_to_mapped_objects_and_existing_clients() {
                 c,
                 Method::POST,
                 "/unifi/writes",
-                Some(json!({"site": "s1", "op": op})),
+                Some(json!({"generation": generation(c).await, "site": "s1", "op": op})),
             )
             .await
         }

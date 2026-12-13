@@ -10,15 +10,15 @@ const seen = "2026-03-10T12:00:00Z";
 const refused = { ordinary: { refusal: "network_unassigned" }, named: { profiles: [], refusal: "network_unassigned" } };
 const granted = { ordinary: { profile: "kids", selected: "group_profile" }, named: { profiles: ["kids"], selected: "named_group" } };
 const network = {
-  site: scope.site, id: "net1", name: "Classroom", vlan: 21, subnets: ["192.0.2.1/24"], purpose: "corporate", enabled: true, bindings: [],
+  generation: "current", site: scope.site, id: "net1", name: "Classroom", vlan: 21, subnets: ["192.0.2.1/24"], purpose: "corporate", enabled: true, bindings: [],
 };
 const binding = {
   ...scope, id: "b1", profile: "kids", kind: "client_group", object: "group-a", name: "Pupils", name_at_bind: "Pupils",
   additional: false, state: "active", created_at: seen, updated_at: seen, renamed: false, misleading_name: false,
 };
-const group = { site: scope.site, kind: "client_group", id: "group-a", name: "Pupils", members: [], bindings: [binding] };
+const group = { generation: "current", site: scope.site, kind: "client_group", id: "group-a", name: "Pupils", members: [], bindings: [binding] };
 const client = {
-  site: scope.site, mac: "02:00:00:00:00:01", name: "Lab guest", hostname: "guest", ips: ["192.0.2.44"],
+  generation: "current", site: scope.site, mac: "02:00:00:00:00:01", name: "Lab guest", hostname: "guest", ips: ["192.0.2.44"],
   network_id: network.id, active: true, wired: true, last_seen: Date.parse(seen) / 1000,
   uplink: { switch_mac: "02:00:00:00:00:02", port: 3, port_name: "Lab bench" },
   groups: ["unmapped"], oui: null, effective: [{ ...refused, assignment: "r2", edge: scope.edge, ctags: [] }],
@@ -118,7 +118,7 @@ describe("UniFi assignments", () => {
     await user.click(review.getByRole("button", { name: "Send to UniFi" }));
     expect(await screen.findByText(/Controller accepted, awaiting readback/)).toBeVisible();
     expect(screen.getByRole("button", { name: "Update membership in UniFi" })).toBeDisabled();
-    expect(calls.filter((c) => c.method === "POST").map((c) => c.body)).toEqual([{ site: scope.site, op }]);
+    expect(calls.filter((c) => c.method === "POST").map((c) => c.body)).toEqual([{ generation: "current", site: scope.site, op }]);
   });
 
   it("refuses to save a preview for a superseded assignment", async () => {
@@ -252,7 +252,7 @@ describe("Site-specific device details", () => {
   it("keeps a gateway separate from the client list and shows a refused adoption state", async () => {
     const user = userEvent.setup();
     inventory(false, [{ path: "/unifi/devices", body: [{
-      site: scope.site, name: "Gateway A", model: "Test model", mac: client.uplink.switch_mac, type: "udm", connected: true,
+      generation: "current", site: scope.site, name: "Gateway A", model: "Test model", mac: client.uplink.switch_mac, type: "udm", connected: true,
       adoption: "pending", tags: [], is_gateway: true, ips: ["192.0.2.1"], last_seen: client.last_seen,
       effective: [{ edge: scope.edge, assignment: "r2", ctags: [], ordinary: { refusal: "pending_adoption" }, named: { profiles: [], refusal: "pending_adoption" } }],
     }] }]);

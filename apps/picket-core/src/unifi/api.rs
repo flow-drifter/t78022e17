@@ -481,6 +481,10 @@ fn binding_view(b: &Binding, model: &Model, inputs: &Inputs, all: &[Binding]) ->
 #[derive(Clone, Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct BindingBody {
+    /// Controller generation that supplied the inventory row.
+    pub generation: String,
+    /// Site that supplied the object.
+    pub site: String,
     /// In a preview: the binding this one replaces. Not taken by `POST bindings`.
     #[serde(default)]
     pub id: Option<String>,
@@ -502,6 +506,10 @@ pub struct BindingBody {
 #[derive(Clone, Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct BindingUpdate {
+    /// Controller generation that supplied the inventory row.
+    pub generation: String,
+    /// Site that supplied the object.
+    pub site: String,
     pub profile: String,
     #[serde(default)]
     pub ctag: Option<String>,
@@ -551,6 +559,18 @@ pub fn check_binding(
             "no UniFi controller is set".into(),
         ));
     };
+    if b.generation != generation {
+        return Err(CoreError::ConflictCode(
+            "controller_changed",
+            "Reload the inventory and check the object on the current controller.".into(),
+        ));
+    }
+    if b.site != site {
+        return Err(CoreError::ConflictCode(
+            "site_changed",
+            "The edge now serves a different site. Reload the inventory.".into(),
+        ));
+    }
     let Some(snap) = inputs.snapshots.get(site) else {
         return Err(CoreError::ConflictCode(
             "no_snapshot",
@@ -773,6 +793,8 @@ async fn update_binding(
         .collect();
     let checked = check_binding(
         &BindingBody {
+            generation: body.generation,
+            site: body.site,
             id: None,
             edge: old.edge.clone(),
             kind: old.kind,
@@ -964,6 +986,8 @@ fn selected_snapshots<'a>(
 /// A network of a site.
 #[derive(Clone, Debug, Serialize, JsonSchema)]
 pub struct NetworkView {
+    /// Controller generation that supplied the inventory row.
+    pub generation: String,
     pub site: String,
     #[serde(flatten)]
     pub network: Network,
@@ -974,6 +998,8 @@ pub struct NetworkView {
 /// A client of a site.
 #[derive(Clone, Debug, Serialize, JsonSchema)]
 pub struct ClientView {
+    /// Controller generation that supplied the inventory row.
+    pub generation: String,
     pub site: String,
     #[serde(flatten)]
     pub client: ClientInfo,
@@ -984,6 +1010,8 @@ pub struct ClientView {
 /// A UniFi device (gateways included).
 #[derive(Clone, Debug, Serialize, JsonSchema)]
 pub struct DeviceView {
+    /// Controller generation that supplied the inventory row.
+    pub generation: String,
     pub site: String,
     #[serde(flatten)]
     pub device: DeviceInfo,
@@ -995,6 +1023,8 @@ pub struct DeviceView {
 /// A client group or a device tag.
 #[derive(Clone, Debug, Serialize, JsonSchema)]
 pub struct GroupView {
+    /// Controller generation that supplied the inventory row.
+    pub generation: String,
     pub site: String,
     pub kind: GroupKind,
     pub id: String,
@@ -1006,6 +1036,16 @@ pub struct GroupView {
 struct Lists {
     model: std::sync::Arc<Model>,
     inputs: Inputs,
+}
+
+impl Lists {
+    fn generation(&self) -> String {
+        self.inputs
+            .controller
+            .as_ref()
+            .map(|c| c.generation.clone())
+            .unwrap_or_default()
+    }
 }
 
 async fn lists(s: &AppState) -> CoreResult<Lists> {
@@ -1033,6 +1073,7 @@ async fn networks(
     for snap in selected_snapshots(&l.inputs, &l.model, q.edge.as_deref())? {
         for n in &snap.inventory.networks {
             out.push(NetworkView {
+                generation: l.generation(),
                 site: snap.site.clone(),
                 network: n.clone(),
                 bindings: bindings_of(&l, &snap.site, BindingKind::Network, &n.id),
@@ -1063,6 +1104,7 @@ async fn clients(
                 })
                 .collect();
             out.push(ClientView {
+                generation: l.generation(),
                 site: snap.site.clone(),
                 client: c.clone(),
                 effective,
@@ -1098,6 +1140,7 @@ async fn devices(
                 })
                 .collect();
             out.push(DeviceView {
+                generation: l.generation(),
                 site: snap.site.clone(),
                 device: d.clone(),
                 tags: snap
@@ -1131,6 +1174,7 @@ async fn groups(
         ] {
             for g in list {
                 out.push(GroupView {
+                    generation: l.generation(),
                     site: snap.site.clone(),
                     kind,
                     id: g.id.clone(),
@@ -1448,6 +1492,8 @@ pub struct WriteView {
 #[derive(Clone, Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct WriteBody {
+    /// Controller generation that supplied the inventory row.
+    pub generation: String,
     /// The site's id.
     pub site: String,
     pub op: WriteOp,
@@ -1670,6 +1716,13 @@ async fn create_write(
             CoreError::ConflictCode("writes_disabled", "controller writes are turned off".into()).into(),
         );
     };
+    if body.generation != c.generation {
+        return Err(CoreError::ConflictCode(
+            "controller_changed",
+            "The controller changed. Reload the inventory before requesting a write.".into(),
+        )
+        .into());
+    }
     let (_, complete) =
         s.db.read(|c| store::last_reads(c).map_err(CoreError::from))
             .await?;
@@ -1849,7 +1902,7 @@ pub fn routes() -> Routes {
             .body::<BindingBody>()
             .ok::<BindingView>()
             .status("201")
-            .err("409", "`not_integrated` (the edge has no unifi.site), `no_controller`, `no_snapshot`, `object_missing`, `network_disabled` (a disabled or WAN network), `binding_exists`, `needs_network_profile` (an additional profile before the network's own), `too_many_bindings`, `controller_changed` or `snapshot_changed` (the controller or its snapshot changed meanwhile: check again). Nothing changed.")
+            .err("409", "`not_integrated` (the edge has no unifi.site), `site_changed`, `no_controller`, `no_snapshot`, `object_missing`, `network_disabled` (a disabled or WAN network), `binding_exists`, `needs_network_profile` (an additional profile before the network's own), `too_many_bindings`, `controller_changed` or `snapshot_changed` (the controller or its snapshot changed meanwhile: check again). Nothing changed.")
             .err("422", "`invalid`: an unknown edge or profile, `additional` on a group or tag, a `ctag` on a network or out of format. Nothing changed."),
             create_binding,
         )
@@ -1912,7 +1965,7 @@ pub fn routes() -> Routes {
             .body::<WriteBody>()
             .ok::<WriteView>()
             .status("202")
-            .err("409", "`writes_disabled`, `read_only` (no complete read found a key that may write), `stale_read` (no recent complete read), `no_snapshot` (none within its maximum age), `unsupported` (the controller lacks client groups or device tags), `not_mapped` (a group or tag bound to no profile), `exists` (a group or tag of that name: bind it explicitly), `too_many_writes`, `changed` (the controller changed meanwhile). Nothing changed.")
+            .err("409", "`controller_changed` (reload the inventory), `writes_disabled`, `read_only` (no complete read found a key that may write), `stale_read` (no recent complete read), `no_snapshot` (none within its maximum age), `unsupported` (the controller lacks client groups or device tags), `not_mapped` (a group or tag bound to no profile), `exists` (a group or tag of that name: bind it explicitly), `too_many_writes`, `changed` (the controller changed meanwhile). Nothing changed.")
             .err("422", "`invalid`: an unknown site, client, device, group, tag or profile, or a malformed op. Nothing changed."),
             create_write,
         )

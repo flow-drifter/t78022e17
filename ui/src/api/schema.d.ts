@@ -719,6 +719,10 @@ export type BindingBody = {
      */
     edge: string;
     /**
+     * Controller generation that supplied the inventory row.
+     */
+    generation: string;
+    /**
      * In a preview: the binding this one replaces. Not taken by `POST bindings`.
      */
     id?: string | null;
@@ -728,6 +732,10 @@ export type BindingBody = {
      */
     object: string;
     profile: string;
+    /**
+     * Site that supplied the object.
+     */
+    site: string;
 };
 
 /**
@@ -745,7 +753,15 @@ export type BindingState = 'active' | 'site_mismatch' | 'no_snapshot' | 'object_
  */
 export type BindingUpdate = {
     ctag?: string | null;
+    /**
+     * Controller generation that supplied the inventory row.
+     */
+    generation: string;
     profile: string;
+    /**
+     * Site that supplied the object.
+     */
+    site: string;
 };
 
 /**
@@ -1478,6 +1494,10 @@ export type ClientView = {
      */
     effective: Array<EffectiveView>;
     /**
+     * Controller generation that supplied the inventory row.
+     */
+    generation: string;
+    /**
      * Ids of the client groups it is a member of (all of them, mapped or not).
      */
     groups?: Array<string>;
@@ -1999,7 +2019,8 @@ export type DeviceContext = {
      */
     flags: Array<string>;
     /**
-     * Why the time isn't covered: `truncated`, `unsupported`, `backfill_bound` (the edge's
+     * A gap may reflect `ports_unsupported`, `ports_forbidden`, `ports_unrecognised`,
+     * `truncated`, `unsupported`, `backfill_bound` (the edge's
      * reasons), `not_observed` (no read covers it), `no_assignment` (the record names no
      * assignment), `assignment_unknown` (core no longer keeps the one it names), `no_identity`.
      */
@@ -2095,6 +2116,10 @@ export type DeviceView = {
     adoption?: Adoption;
     connected?: boolean;
     effective: Array<EffectiveView>;
+    /**
+     * Controller generation that supplied the inventory row.
+     */
+    generation: string;
     /**
      * SHA-256 of the local thumbnail, when available.
      */
@@ -4255,6 +4280,10 @@ export type GroupStrategy = 'fastest' | 'failover';
  */
 export type GroupView = {
     bindings: Array<BindingView>;
+    /**
+     * Controller generation that supplied the inventory row.
+     */
+    generation: string;
     id: string;
     kind: GroupKind;
     members: Array<string>;
@@ -6053,6 +6082,10 @@ export type NetworkView = {
      */
     bindings: Array<BindingView>;
     enabled?: boolean;
+    /**
+     * Controller generation that supplied the inventory row.
+     */
+    generation: string;
     id?: string;
     name?: string;
     /**
@@ -10182,6 +10215,10 @@ export type WriteActivation = {
  * `POST unifi/writes`.
  */
 export type WriteBody = {
+    /**
+     * Controller generation that supplied the inventory row.
+     */
+    generation: string;
     op: WriteOp;
     /**
      * The site's id.
@@ -18462,7 +18499,7 @@ export type CreateUnifiBindingErrors = {
      */
     401: Error;
     /**
-     * `not_integrated` (the edge has no unifi.site), `no_controller`, `no_snapshot`, `object_missing`, `network_disabled` (a disabled or WAN network), `binding_exists`, `needs_network_profile` (an additional profile before the network's own), `too_many_bindings`, `controller_changed` or `snapshot_changed` (the controller or its snapshot changed meanwhile: check again). Nothing changed. `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again.
+     * `not_integrated` (the edge has no unifi.site), `site_changed`, `no_controller`, `no_snapshot`, `object_missing`, `network_disabled` (a disabled or WAN network), `binding_exists`, `needs_network_profile` (an additional profile before the network's own), `too_many_bindings`, `controller_changed` or `snapshot_changed` (the controller or its snapshot changed meanwhile: check again). Nothing changed. `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again.
      */
     409: Error;
     /**
@@ -19025,7 +19062,7 @@ export type CreateUnifiWriteErrors = {
      */
     401: Error;
     /**
-     * `writes_disabled`, `read_only` (no complete read found a key that may write), `stale_read` (no recent complete read), `no_snapshot` (none within its maximum age), `unsupported` (the controller lacks client groups or device tags), `not_mapped` (a group or tag bound to no profile), `exists` (a group or tag of that name: bind it explicitly), `too_many_writes`, `changed` (the controller changed meanwhile). Nothing changed. `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again.
+     * `controller_changed` (reload the inventory), `writes_disabled`, `read_only` (no complete read found a key that may write), `stale_read` (no recent complete read), `no_snapshot` (none within its maximum age), `unsupported` (the controller lacks client groups or device tags), `not_mapped` (a group or tag bound to no profile), `exists` (a group or tag of that name: bind it explicitly), `too_many_writes`, `changed` (the controller changed meanwhile). Nothing changed. `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again.
      */
     409: Error;
     /**

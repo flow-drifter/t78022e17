@@ -99,7 +99,7 @@ function BindingEditor({ row, close }: { row: Row; close: () => void }) {
   const [tag, setTag] = React.useState(main?.ctag ?? "");
   const [extra, setExtra] = React.useState<string | null>(null);
   const kind = "kind" in row ? row.kind : "network";
-  const base = { edge: row.edge, kind, object: row.id } as const;
+  const base = { generation: row.generation, site: row.site, edge: row.edge, kind, object: row.id } as const;
   const options = (profiles.data ?? []).filter((p) => !extras.some((b) => b.profile === p.id))
     .map((p) => ({ value: p.id ?? "", label: p.name || p.id }));
   const change = profile ? { upsert: { ...base, profile, ctag: tag || null, id: main?.id } } : main && { remove: main.id };
@@ -155,8 +155,8 @@ function ChangeBinding({ change, close }: { change: Change; close?: () => void }
       if (remove) {
         await unwrap(client.DELETE("/api/ui/v1/unifi/bindings/{id}", { params: { path: { id: change.remove } } }));
       } else {
-        const { id, profile, ctag } = change.upsert;
-        if (id) await unwrap(client.PUT("/api/ui/v1/unifi/bindings/{id}", { params: { path: { id } }, body: { profile, ctag } }));
+        const { id, generation, site, profile, ctag } = change.upsert;
+        if (id) await unwrap(client.PUT("/api/ui/v1/unifi/bindings/{id}", { params: { path: { id } }, body: { generation, site, profile, ctag } }));
         else await unwrap(client.POST("/api/ui/v1/unifi/bindings", { body: change.upsert }));
       }
     },
@@ -208,7 +208,7 @@ function CreateGroup({ edge }: { edge?: string }) {
   const [site, setSite] = React.useState<string | null>(null);
   const [profile, setProfile] = React.useState<string | null>(null);
   const [kind, setKind] = React.useState<"client_group" | "device_tag">("client_group");
-  if (!status.data?.writes_enabled || status.error) return null;
+  if (!status.data?.writes_enabled || !status.data.controller || status.error) return null;
   const caps = status.data.last_complete_read?.capabilities;
   const supported = kind === "client_group" ? caps?.groups : caps?.tags;
   const sites = status.data.sites.filter((s) => status.data.edges.some((e) => (!edge || e.edge === edge) && e.site === s.id));
@@ -227,7 +227,7 @@ function CreateGroup({ edge }: { edge?: string }) {
       {profiles.error && <p role="alert">{errorMessage(profiles.error)}</p>}
       {!supported && <p>The controller did not report support for this object type.</p>}
       {profile && current && <ControllerWrite label={"Create Picket:Profile:" + profile} disabled={profiles.isError || !supported}
-        body={{ site: current, op: { create_group: { kind, name: "Picket:Profile:" + profile } } }} />}
+        body={{ generation: status.data.controller.generation, site: current, op: { create_group: { kind, name: "Picket:Profile:" + profile } } }} />}
     </details>
   );
 }

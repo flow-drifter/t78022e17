@@ -355,6 +355,8 @@ fn bindings_are_checked() {
     let m = model();
     let i = inputs(standard());
     let body = |edge: &str, kind, object: &str, profile: &str, additional| BindingBody {
+        site: "s1".into(),
+        generation: "gen1".into(),
         id: None,
         edge: edge.into(),
         kind,
@@ -441,6 +443,8 @@ fn a_preview_lists_what_would_change_on_the_edges_touched() {
     let p = preview(
         &PreviewBody {
             upsert: vec![BindingBody {
+                site: "s1".into(),
+                generation: "gen1".into(),
                 id: Some("b1".into()),
                 edge: "e1".into(),
                 kind: BindingKind::Network,
@@ -664,6 +668,8 @@ fn disabled_networks_are_neither_offered_nor_assigned() {
     let ids: Vec<&str> = a.networks.iter().map(|n| n.id.as_str()).collect();
     assert_eq!(ids, ["lan"]);
     let body = BindingBody {
+        site: "s1".into(),
+        generation: "gen1".into(),
         id: None,
         edge: "e1".into(),
         kind: BindingKind::Network,

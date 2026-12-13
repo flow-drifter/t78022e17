@@ -89,7 +89,7 @@ export function ControllerWrite({ body, label, disabled, preview }: {
   });
   const status = result.data?.find((w) => w.id === write.data?.id) ?? write.data;
   const pending = !!status && pendingWrite(status);
-  const blocked = disabled || pending || write.isPending || !controller.data?.writes_enabled || controller.isError;
+  const blocked = controller.data?.controller?.generation !== body.generation || disabled || pending || write.isPending || !controller.data?.writes_enabled || controller.isError;
   React.useEffect(() => {
     if (status?.state === "verified") void qc.invalidateQueries({ queryKey: ["unifi"], predicate: (q) => q.queryKey[1] !== "writes" });
   }, [qc, status?.state, pending]);
@@ -149,7 +149,7 @@ export function MembershipEditor({ device: d }: { device: (ClientView | DeviceVi
         <>
           <Field label="Client alias">{(control) => <Input {...control} disabled={!writable} value={alias} onChange={(e) => setAlias(e.target.value)} />}</Field>
           <ControllerWrite disabled={!writable || alias.trim() === (d.name ?? "")} label="Rename in UniFi"
-            preview={<p><SafeText>{d.name || d.mac}</SafeText> → <SafeText>{alias.trim() || "Remove alias"}</SafeText></p>} body={{ site: d.site, op: { rename_client: { mac: d.mac, name: alias.trim() } } }} />
+            preview={<p><SafeText>{d.name || d.mac}</SafeText> → <SafeText>{alias.trim() || "Remove alias"}</SafeText></p>} body={{ generation: d.generation, site: d.site, op: { rename_client: { mac: d.mac, name: alias.trim() } } }} />
         </>
       )}
       <QueryView query={groups} what="Memberships">
@@ -172,7 +172,7 @@ export function MembershipEditor({ device: d }: { device: (ClientView | DeviceVi
                   <p key={g.id}>{member(g.id) ? "Leave" : "Join"} <SafeText>{g.name}</SafeText> · <SafeText>{g.profile}</SafeText> on <SafeText>{d.edge}</SafeText></p>
                 ))}
               </>}
-              body={{ site: d.site, op: clientDevice ? { set_client_groups: changes } : { set_device_tags: changes } }} />
+              body={{ generation: d.generation, site: d.site, op: clientDevice ? { set_client_groups: changes } : { set_device_tags: changes } }} />
           </fieldset>
         )}
       </QueryView>

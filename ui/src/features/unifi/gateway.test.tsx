@@ -7,7 +7,7 @@ import { EDGE, EDGE_ID, edgeStatus, networkCore } from "@/features/network/testi
 
 const site = "campus-a";
 const gateway = {
-  connected: true, name: "Campus gateway", site, adoption: "adopted", is_gateway: true, tags: [], mac: "02:00:00:00:00:08",
+  generation: "current", connected: true, name: "Campus gateway", site, adoption: "adopted", is_gateway: true, tags: [], mac: "02:00:00:00:00:08",
   effective: [{ edge: EDGE_ID, assignment: "rev", ctags: [], ordinary: { profile: "infra", selected: "device_tag" },
     named: { profiles: ["infra"], selected: "named_tag" } }],
 };

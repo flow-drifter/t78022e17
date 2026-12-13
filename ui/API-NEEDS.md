@@ -324,7 +324,10 @@ providers and HTTPS proxies whose `trust_store` names the store; core's referenc
 
 For UniFi assignments, `GET /unifi/profile-usage` lists the edges and bindings that
 use a shared profile. `POST /unifi/preview` reports affected clients and infrastructure
-before saving. Membership changes apply to the whole site. `GET /unifi/writes`
+before saving. Pass the inventory row’s `generation` and `site` to previews,
+binding saves and controller writes. A stale form must reload the inventory and
+ask the operator to review the new object before saving. Membership changes
+apply to the whole site. `GET /unifi/writes`
 reports verification and per-edge activation separately. The UI uses Core’s decisions
 for ordinary DNS and named profiles. A retained query carries its own decision.
 

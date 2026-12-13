@@ -1518,6 +1518,10 @@
             "description": "The integrated edge that owns it; the object is of its site.",
             "type": "string"
           },
+          "generation": {
+            "description": "Controller generation that supplied the inventory row.",
+            "type": "string"
+          },
           "id": {
             "default": null,
             "description": "In a preview: the binding this one replaces. Not taken by `POST bindings`.",
@@ -1535,9 +1539,15 @@
           },
           "profile": {
             "type": "string"
+          },
+          "site": {
+            "description": "Site that supplied the object.",
+            "type": "string"
           }
         },
         "required": [
+          "generation",
+          "site",
           "edge",
           "kind",
           "object",
@@ -1610,11 +1620,21 @@
               "null"
             ]
           },
+          "generation": {
+            "description": "Controller generation that supplied the inventory row.",
+            "type": "string"
+          },
           "profile": {
+            "type": "string"
+          },
+          "site": {
+            "description": "Site that supplied the object.",
             "type": "string"
           }
         },
         "required": [
+          "generation",
+          "site",
           "profile"
         ],
         "type": "object"
@@ -2993,6 +3013,10 @@
             },
             "type": "array"
           },
+          "generation": {
+            "description": "Controller generation that supplied the inventory row.",
+            "type": "string"
+          },
           "groups": {
             "default": [],
             "description": "Ids of the client groups it is a member of (all of them, mapped or not).",
@@ -3067,6 +3091,7 @@
           }
         },
         "required": [
+          "generation",
           "site",
           "effective"
         ],
@@ -3975,7 +4000,7 @@
             "type": "array"
           },
           "gap": {
-            "description": "Why the time isn't covered: `truncated`, `unsupported`, `backfill_bound` (the edge's\nreasons), `not_observed` (no read covers it), `no_assignment` (the record names no\nassignment), `assignment_unknown` (core no longer keeps the one it names), `no_identity`.",
+            "description": "A gap may reflect `ports_unsupported`, `ports_forbidden`, `ports_unrecognised`,\n`truncated`, `unsupported`, `backfill_bound` (the edge's\nreasons), `not_observed` (no read covers it), `no_assignment` (the record names no\nassignment), `assignment_unknown` (core no longer keeps the one it names), `no_identity`.",
             "type": [
               "string",
               "null"
@@ -4212,6 +4237,10 @@
             },
             "type": "array"
           },
+          "generation": {
+            "description": "Controller generation that supplied the inventory row.",
+            "type": "string"
+          },
           "icon": {
             "description": "SHA-256 of the local thumbnail, when available.",
             "type": [
@@ -4272,6 +4301,7 @@
           }
         },
         "required": [
+          "generation",
           "site",
           "tags",
           "effective"
@@ -8392,6 +8422,10 @@
             },
             "type": "array"
           },
+          "generation": {
+            "description": "Controller generation that supplied the inventory row.",
+            "type": "string"
+          },
           "id": {
             "type": "string"
           },
@@ -8412,6 +8446,7 @@
           }
         },
         "required": [
+          "generation",
           "site",
           "kind",
           "id",
@@ -13300,6 +13335,10 @@
             "default": false,
             "type": "boolean"
           },
+          "generation": {
+            "description": "Controller generation that supplied the inventory row.",
+            "type": "string"
+          },
           "id": {
             "default": "",
             "type": "string"
@@ -13336,6 +13375,7 @@
           }
         },
         "required": [
+          "generation",
           "site",
           "bindings"
         ],
@@ -22766,6 +22806,10 @@
         "additionalProperties": false,
         "description": "`POST unifi/writes`.",
         "properties": {
+          "generation": {
+            "description": "Controller generation that supplied the inventory row.",
+            "type": "string"
+          },
           "op": {
             "$ref": "#/components/schemas/WriteOp"
           },
@@ -22775,6 +22819,7 @@
           }
         },
         "required": [
+          "generation",
           "site",
           "op"
         ],
@@ -36207,7 +36252,7 @@
                 }
               }
             },
-            "description": "`not_integrated` (the edge has no unifi.site), `no_controller`, `no_snapshot`, `object_missing`, `network_disabled` (a disabled or WAN network), `binding_exists`, `needs_network_profile` (an additional profile before the network's own), `too_many_bindings`, `controller_changed` or `snapshot_changed` (the controller or its snapshot changed meanwhile: check again). Nothing changed. `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again."
+            "description": "`not_integrated` (the edge has no unifi.site), `site_changed`, `no_controller`, `no_snapshot`, `object_missing`, `network_disabled` (a disabled or WAN network), `binding_exists`, `needs_network_profile` (an additional profile before the network's own), `too_many_bindings`, `controller_changed` or `snapshot_changed` (the controller or its snapshot changed meanwhile: check again). Nothing changed. `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again."
           },
           "422": {
             "content": {
@@ -37062,7 +37107,7 @@
                 }
               }
             },
-            "description": "`writes_disabled`, `read_only` (no complete read found a key that may write), `stale_read` (no recent complete read), `no_snapshot` (none within its maximum age), `unsupported` (the controller lacks client groups or device tags), `not_mapped` (a group or tag bound to no profile), `exists` (a group or tag of that name: bind it explicitly), `too_many_writes`, `changed` (the controller changed meanwhile). Nothing changed. `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again."
+            "description": "`controller_changed` (reload the inventory), `writes_disabled`, `read_only` (no complete read found a key that may write), `stale_read` (no recent complete read), `no_snapshot` (none within its maximum age), `unsupported` (the controller lacks client groups or device tags), `not_mapped` (a group or tag bound to no profile), `exists` (a group or tag of that name: bind it explicitly), `too_many_writes`, `changed` (the controller changed meanwhile). Nothing changed. `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again."
           },
           "422": {
             "content": {
