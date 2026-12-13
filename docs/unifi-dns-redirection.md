@@ -13,6 +13,23 @@ A non-empty list replaces `firewall.interfaces` and `unifi.redirect` on that edg
 both at once. All integrated edges together redirect at most 256 network families (one NAT
 intent each, in the designated edge's manifest); core refuses a config over that.
 
+## API
+
+- `GET /api/ui/v1/unifi/network-policies?edge=` (edge optional) lists one row per network of
+  each integrated edge's site (WAN networks left out), plus a row for each network whose policy
+  names a network gone from the read, and for each network with Picket rules left over from an
+  edge, site or network gone. A row carries `edge`, `site`, `network`, `name`, `policy`,
+  `status` (what the edge last reported under the controller generation in force, or null),
+  `status_at`, `nat` (the designated edge's result per family, and a `cleanup_pending` result
+  per rule still to clean up), `generation`, `editable`, `can_manage` and `reason`.
+- `PUT /api/ui/v1/unifi/network-policies` takes `{edge, site, generation, policy}` from a row.
+  Core checks the site and generation are still those, the network is in the site's latest read,
+  enabled, not routed, and for `manage` that writes are on, the key may write and the read found
+  a NAT endpoint. It then saves the edge with that one policy changed, through the edge's usual
+  config checks. A policy with every field off is removed. It answers with the row.
+- `DELETE /api/ui/v1/unifi/network-policies/cleanup/{marker}` dismisses a rule Picket can't
+  prove gone (see Lifecycle), once a person removed it in UniFi.
+
 ## How a network is found
 
 The edge resolves a network to the one interface that holds its gateway address in a fresh

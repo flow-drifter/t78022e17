@@ -9,6 +9,8 @@
 //! | `POST preview` | what binding changes would change, without saving them |
 //! | `GET profile-usage` (`?profile=`) | the bindings and edges each profile serves |
 //! | `GET writes`, `POST writes` (`202`) | controller writes and how far each got |
+//! | `GET network-policies` (`?edge=`), `PUT network-policies` | each integrated network's DNS redirection and destination access, with what the edges proved and the NAT work; one policy changed |
+//! | `DELETE network-policies/cleanup/{marker}` | dismiss a NAT rule Picket can't prove gone |
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -1761,6 +1763,266 @@ async fn create_write(
 }
 
 // ---------------------------------------------------------------------------------------------
+// Network policies (DNS redirection and destination access per network)
+
+/// `PUT unifi/network-policies`: one network's policy on one integrated edge, composed from a
+/// `GET unifi/network-policies` row.
+#[derive(Clone, Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct NetworkPolicyBody {
+    pub edge: String,
+    /// The edge's site, as the row named it.
+    pub site: String,
+    /// The controller generation, as the row named it.
+    pub generation: String,
+    /// The policy; `network` names the network. Every field off removes it.
+    pub policy: picket_api::unifi_nat::NetworkPolicy,
+}
+
+async fn policy_rows(s: &AppState, edge: Option<&str>) -> CoreResult<Vec<super::nat::PolicyRow>> {
+    let model = s.config.model().await?;
+    if let Some(e) = edge
+        && !model.edges.contains_key(e)
+    {
+        return Err(CoreError::NotFound(format!("no edge {e:?}")));
+    }
+    let inputs = super::inputs(s).await?;
+    let sites: Vec<String> = inputs.snapshots.keys().cloned().collect();
+    let reports =
+        s.db.read(move |c| super::nat::load_reports(c, &sites).map_err(CoreError::from))
+            .await?;
+    Ok(super::nat::rows(&inputs, &model, &reports, edge))
+}
+
+async fn list_network_policies(
+    State(s): State<SharedState>,
+    ApiQuery(q): ApiQuery<EdgeFilter>,
+) -> ApiResult<Json<Vec<super::nat::PolicyRow>>> {
+    Ok(Json(policy_rows(&s, q.edge.as_deref()).await?))
+}
+
+/// Checks `b` against the edge, the controller in force and the site's latest read.
+fn check_policy(
+    b: &NetworkPolicyBody,
+    model: &Model,
+    inputs: &Inputs,
+    caps: Option<&Capabilities>,
+) -> CoreResult<()> {
+    use picket_api::unifi_nat::RedirectMode;
+    let conflict = |code: &'static str, m: String| Err(CoreError::ConflictCode(code, m));
+    let Some(def) = model.edges.get(&b.edge) else {
+        return Err(CoreError::Invalid(format!("edge: no edge {:?}", b.edge)));
+    };
+    if !wire::is_object_id(&b.policy.network) {
+        return Err(CoreError::Invalid(
+            "policy.network: a UniFi network id: 1 to 64 of A-Z, a-z, 0-9, _ and -".into(),
+        ));
+    }
+    let Some(site) = super::edge_site(def) else {
+        return conflict(
+            "not_integrated",
+            format!("edge {:?} has no UniFi site (unifi.site)", b.edge),
+        );
+    };
+    if site != b.site {
+        return conflict(
+            "site_changed",
+            format!("edge {:?} serves site {site:?} now", b.edge),
+        );
+    }
+    let Some(c) = inputs.controller.as_ref() else {
+        return conflict("no_controller", "no UniFi controller is set".into());
+    };
+    if c.generation != b.generation {
+        return conflict(
+            "controller_changed",
+            "the controller changed since the policy was read: read it again".into(),
+        );
+    }
+    let Some(snap) = inputs.snapshots.get(site) else {
+        return conflict(
+            "no_snapshot",
+            format!("no complete controller read of site {site:?} yet"),
+        );
+    };
+    let off = b.policy
+        == picket_api::unifi_nat::NetworkPolicy {
+            network: b.policy.network.clone(),
+            ..Default::default()
+        };
+    let Some(n) = snap.inventory.networks.iter().find(|n| n.id == b.policy.network) else {
+        if off {
+            return Ok(());
+        }
+        return conflict(
+            "object_missing",
+            format!(
+                "site {site:?} has no network {:?}: its policy can only be turned off",
+                b.policy.network
+            ),
+        );
+    };
+    if off {
+        return Ok(());
+    }
+    if !super::network_usable(&snap.inventory, &n.id) {
+        return conflict(
+            "network_disabled",
+            format!("network {:?} is disabled or a WAN: it serves no clients", n.id),
+        );
+    }
+    if super::routed(&n.purpose) {
+        return conflict(
+            "network_routed",
+            format!(
+                "network {:?} is routed (VPN): it has no local ingress to redirect or filter",
+                n.id
+            ),
+        );
+    }
+    if b.policy.redirect == RedirectMode::Manage {
+        if !c.writes {
+            return conflict("writes_disabled", "Manage needs controller writes on".into());
+        }
+        if caps.is_none_or(|k| k.role != wire::Role::Admin) {
+            return conflict("read_only", "Manage needs an API key whose role may write".into());
+        }
+        if caps.is_none_or(|k| !k.nat) {
+            return conflict(
+                "unsupported",
+                "Manage needs a NAT rule endpoint, and the latest read of the site found none".into(),
+            );
+        }
+    }
+    Ok(())
+}
+
+/// `edge`'s intent with its network policies as `f` leaves them.
+fn edge_body(
+    def: &crate::config::model::EdgeDef,
+    policy: &picket_api::unifi_nat::NetworkPolicy,
+) -> serde_json::Value {
+    let mut body = def.stored.clone().unwrap_or_else(|| serde_json::json!({}));
+    if let (Some(b), serde_json::Value::Object(m)) =
+        (body.as_object_mut(), crate::config::edge_live::managed_of(def))
+    {
+        b.extend(m);
+    }
+    let mut list = def.settings.unifi.networks.clone();
+    let off = *policy
+        == picket_api::unifi_nat::NetworkPolicy {
+            network: policy.network.clone(),
+            ..Default::default()
+        };
+    match list.iter().position(|p| p.network == policy.network) {
+        Some(i) if off => {
+            list.remove(i);
+        }
+        Some(i) => list[i] = policy.clone(),
+        None if off => {}
+        None => list.push(policy.clone()),
+    }
+    if !body.get("unifi").is_some_and(serde_json::Value::is_object) {
+        body["unifi"] = serde_json::json!({});
+    }
+    body["unifi"]["networks"] = serde_json::to_value(&list).unwrap_or_default();
+    body
+}
+
+async fn put_network_policy(
+    State(s): State<SharedState>,
+    peer: Option<axum::Extension<crate::web::protect::PeerAddr>>,
+    ApiJson(b): ApiJson<NetworkPolicyBody>,
+) -> ApiResult<Json<super::nat::PolicyRow>> {
+    let model = s.config.model().await?;
+    let inputs = super::inputs(&s).await?;
+    let site = b.site.clone();
+    let caps =
+        s.db.read(move |c| store::site_capabilities(c, &site).map_err(CoreError::from))
+            .await?;
+    check_policy(&b, &model, &inputs, caps.as_ref())?;
+    let actor = crate::config::Actor::ui(peer.map(|p| crate::net::canonical_ip(p.0.0.ip()).to_string()));
+    let (edge, site, policy, generation) = (
+        b.edge.clone(),
+        b.site.clone(),
+        b.policy.clone(),
+        b.generation.clone(),
+    );
+    s.config
+        .apply_reading(
+            crate::config::EntityKind::Edge,
+            actor,
+            crate::config::SaveOpts::default(),
+            move |m| {
+                // As locked for the save: the edge still serves the site the body names.
+                let def = m
+                    .edges
+                    .get(&edge)
+                    .filter(|d| super::edge_site(d) == Some(site.as_str()))
+                    .ok_or_else(|| {
+                        CoreError::ConflictCode(
+                            "site_changed",
+                            "the edge's site changed meanwhile: read it again".into(),
+                        )
+                    })?;
+                Ok(crate::config::Op::Update(edge.clone(), edge_body(def, &policy)))
+            },
+            move |tx, _| {
+                // In the same transaction: the controller is still the one the body was read under.
+                if store::generation(tx)?.as_deref() != Some(generation.as_str()) {
+                    return Err(CoreError::ConflictCode(
+                        "controller_changed",
+                        "the controller changed meanwhile: read it again".into(),
+                    ));
+                }
+                Ok(())
+            },
+        )
+        .await?;
+    policy_rows(&s, Some(&b.edge))
+        .await?
+        .into_iter()
+        .find(|r| r.site == b.site && r.network == b.policy.network)
+        .map(Json)
+        .ok_or_else(|| ApiError::not_found("the network's row is gone"))
+}
+
+async fn dismiss_cleanup(
+    State(s): State<SharedState>,
+    ApiPath(marker): ApiPath<String>,
+) -> ApiResult<StatusCode> {
+    if !picket_api::unifi_nat::is_marker(&marker) {
+        return Err(ApiError::not_found("no such rule"));
+    }
+    let now = crate::util::ts(&s.clock.now());
+    let designated = s
+        .db
+        .write(move |c| {
+            let tx = c.transaction()?;
+            match super::nat::dismiss(&tx, &marker, &now)? {
+                Ok(_) => {}
+                Err(super::nat::DismissError::NotFound) => {
+                    return Err(CoreError::NotFound("no such rule to clean up".into()));
+                }
+                Err(super::nat::DismissError::StillOwned) => {
+                    return Err(CoreError::ConflictCode(
+                        "still_owned",
+                        "Picket proves this rule its own under the controller in force: turn its policy off and the designated edge removes it (or delete it in UniFi)".into(),
+                    ));
+                }
+            }
+            let d = super::nat::designated(&tx)?;
+            tx.commit()?;
+            Ok::<_, CoreError>(d)
+        })
+        .await?;
+    if let Some(d) = designated {
+        s.edges.publisher.trigger(Some(&d));
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
+// ---------------------------------------------------------------------------------------------
 
 /// The routes, with their operations (`web::openapi`).
 pub fn routes() -> Routes {
@@ -1909,5 +2171,42 @@ pub fn routes() -> Routes {
             .err("409", "`writes_disabled`, `read_only` (no complete read found a key that may write), `stale_read` (no recent complete read), `no_snapshot` (none within its maximum age), `unsupported` (the controller lacks client groups or device tags), `not_mapped` (a group or tag bound to no profile), `exists` (a group or tag of that name: bind it explicitly), `too_many_writes`, `changed` (the controller changed meanwhile). Nothing changed.")
             .err("422", "`invalid`: an unknown site, client, device, group, tag or profile, or a malformed op. Nothing changed."),
             create_write,
+        )
+        .route(
+            Op::get(
+                "/unifi/network-policies",
+                "listUnifiNetworkPolicies",
+                "Every integrated edge's networks (one edge's with edge) with their DNS redirection and destination access policy, what the edge last proved of them, the designated edge's NAT results and the NAT rules still to clean up; and a row for each network whose rules are left over from an edge, site or network gone",
+                T,
+            )
+            .query::<EdgeFilter>()
+            .ok::<Vec<super::nat::PolicyRow>>()
+            .err("404", "No such edge."),
+            list_network_policies,
+        )
+        .route(
+            Op::put(
+                "/unifi/network-policies",
+                "putUnifiNetworkPolicy",
+                "Change one network's policy on one integrated edge, as read from GET unifi/network-policies (its site and controller generation): checked against the site's latest read and the controller, then saved as an edge change with the usual config checks. Every field off removes the policy",
+                T,
+            )
+            .body::<NetworkPolicyBody>()
+            .ok::<super::nat::PolicyRow>()
+            .err("409", "`not_integrated`, `site_changed`, `no_controller`, `controller_changed` (read again), `no_snapshot`, `object_missing` (only off is taken for a network gone from the read), `network_disabled`, `network_routed`, and for manage `writes_disabled`, `read_only` or `unsupported`. Nothing changed.")
+            .err("422", "`invalid`: an unknown edge or a malformed network id; or the edge's config checks (`too_many_redirects`, `networks_replace_interfaces`, …). Nothing changed."),
+            put_network_policy,
+        )
+        .route(
+            Op::delete(
+                "/unifi/network-policies/cleanup/{marker}",
+                "dismissUnifiNatCleanup",
+                "Forget a NAT rule Picket created that it can't prove gone (unproven under this controller, released by an administrator, or of another controller generation), once it was removed in UniFi by hand",
+                T,
+            )
+            .no_content()
+            .err("404", "No such rule to clean up.")
+            .err("409", "`still_owned`: Picket proves it its own under the controller in force and removes it itself."),
+            dismiss_cleanup,
         )
 }
