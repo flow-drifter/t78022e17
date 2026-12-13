@@ -134,7 +134,6 @@ fn device(n: u8, adoption: Adoption, profiles: &[&str]) -> DeviceAssignment {
 fn assignment() -> Assignment {
     Assignment {
         site: "s1".into(),
-        read_id: "r1".into(),
         adoption_known: true,
         networks: vec![
             net("lan", "192.168.10.1/24", Some("home"), &["adults"]),
