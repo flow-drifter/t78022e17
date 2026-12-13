@@ -223,6 +223,17 @@ async fn complete_reads_lease_each_edge_its_own_assignment() {
         wanted.contains_key("unifi_key"),
         "the key goes in e1's envelope: {wanted:?}"
     );
+    // The config is bound to the key's revision it was made for, and writes follow core's grant
+    // in the requests, apart from the config.
+    assert_eq!(
+        cfg1["unifi"]["controller"]["api_key_revision"].as_str(),
+        Some(wanted["unifi_key"].as_str())
+    );
+    assert_eq!(
+        e1.manifest(None).await.2["requests"]["controller_authority"],
+        json!({"generation": generation(&c).await, "writes": false})
+    );
+    assert!(e2.manifest(None).await.2["requests"]["controller_authority"].is_null());
     let wanted = c
         .state
         .edges
@@ -485,6 +496,10 @@ async fn writes_are_accepted_by_the_controller_then_verified_by_a_read() {
     )
     .await;
     assert_eq!(st, StatusCode::OK, "{v}");
+    until("writes granted in e1's requests", || async {
+        e1.manifest(None).await.2["requests"]["controller_authority"]["writes"] == true
+    })
+    .await;
     post_read(&c, &e1, &read("r2", Timestamp::now(), true, false, "Emma")).await;
     let (st, v) = send_ui(&c, Method::POST, "/unifi/writes", Some(rename.clone())).await;
     assert_eq!(

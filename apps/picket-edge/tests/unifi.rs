@@ -19,7 +19,9 @@ use rustls_pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
 
-use picket_api::unifi::{ControllerConfig, ControllerWrite, GroupKind, Role, WriteOp, WriteState};
+use picket_api::unifi::{
+    ControllerConfig, ControllerError, ControllerWrite, GroupKind, Role, WriteOp, WriteState,
+};
 use picket_edge::controller::client::{ControllerClient, code};
 use picket_edge::controller::{read, write};
 use picket_edge::service::{self, Options, Running, Tuning};
@@ -95,6 +97,11 @@ struct State {
     lose_nat_create: bool,
     /// NAT rules are stored with their destination filter rewritten to any port.
     nat_rewrite: bool,
+    /// A NAT create is answered with the new rule's id, but what is listed is a copy of it
+    /// under another id (an administrator copied it and deleted the original).
+    copy_nat_create: bool,
+    /// The next list read after a create fails (500).
+    fail_read_after_create: bool,
 }
 
 struct Fixture {
@@ -216,6 +223,7 @@ impl Fixture {
             generation: "gen1".into(),
             url: self.url(),
             api_key: "${secret:unifi_key}".into(),
+            api_key_revision: "r1".into(),
             pin_sha256: Some(self.leaf_sha256.clone()),
             writes,
             refresh_s: 300,
@@ -281,6 +289,17 @@ async fn handle(req: Request<Incoming>, st: &Mutex<State>) -> Response<Full<Byte
     if let Some((_, code)) = s.fail.iter().find(|(k, _)| path.ends_with(k.as_str())) {
         return reply(*code, &json!({}));
     }
+    if method == Method::GET
+        && s.fail_read_after_create
+        && s.requests
+            .iter()
+            .rev()
+            .nth(1)
+            .is_some_and(|(m, _)| *m == Method::POST)
+    {
+        s.fail_read_after_create = false;
+        return reply(500, &json!({}));
+    }
     if path == "/proxy/network/api/self/sites" {
         let data: Vec<Value> = s
             .sites
@@ -296,6 +315,7 @@ async fn handle(req: Request<Incoming>, st: &Mutex<State>) -> Response<Full<Byte
     let nat_id = format!("{:024x}", 0xa000 + s.next_id);
     let lose = method == Method::POST && path.ends_with("/nat") && std::mem::take(&mut s.lose_nat_create);
     let rewrite = s.nat_rewrite;
+    let copy_id = s.copy_nat_create.then(|| format!("{:024x}", 0xb000 + s.next_id));
     let legacy_prefix = "/proxy/network/api/s/";
     let v2_prefix = "/proxy/network/v2/api/site/";
     let (site_name, rest, v2) = if let Some(r) = path.strip_prefix(legacy_prefix) {
@@ -402,7 +422,14 @@ async fn handle(req: Request<Incoming>, st: &Mutex<State>) -> Response<Full<Byte
                 if rewrite {
                     o["destination_filter"]["filter_type"] = "NONE".into();
                 }
-                n.push(o.clone());
+                match copy_id {
+                    Some(c) => {
+                        let mut copy = o.clone();
+                        copy["_id"] = c.into();
+                        n.push(copy);
+                    }
+                    None => n.push(o.clone()),
+                }
                 if lose {
                     reply(502, &json!({}))
                 } else {
@@ -494,6 +521,11 @@ fn site(id: &str, name: &str, role: &str) -> Site {
 
 fn client(cfg: &ControllerConfig) -> ControllerClient {
     ControllerClient::new(cfg, KEY).unwrap()
+}
+
+/// A write gate that always allows.
+fn open() -> Result<(), ControllerError> {
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -673,6 +705,7 @@ async fn writes_change_only_what_they_name_and_are_read_back() {
                 remove: vec!["g1".into()],
             },
         ),
+        &open,
     )
     .await
     .unwrap();
@@ -699,6 +732,7 @@ async fn writes_change_only_what_they_name_and_are_read_back() {
                 name: "Homework".into(),
             },
         ),
+        &open,
     )
     .await
     .unwrap();
@@ -715,6 +749,7 @@ async fn writes_change_only_what_they_name_and_are_read_back() {
                 remove: vec![],
             },
         ),
+        &open,
     )
     .await
     .unwrap();
@@ -731,11 +766,11 @@ async fn writes_change_only_what_they_name_and_are_read_back() {
             name: "Picket:Profile:guests".into(),
         },
     );
-    let done = write::apply(&c, "default", &create).await.unwrap();
+    let done = write::apply(&c, "default", &create, &open).await.unwrap();
     assert!(done.verified && done.created.is_some());
     // The same name again: nothing is made, nothing bound by name.
     let before = f.writes_seen().len();
-    let e = write::apply(&c, "default", &create).await.unwrap_err();
+    let e = write::apply(&c, "default", &create, &open).await.unwrap_err();
     assert_eq!(e.code, code::INVALID);
     assert_eq!(f.writes_seen().len(), before);
 
@@ -751,6 +786,7 @@ async fn writes_change_only_what_they_name_and_are_read_back() {
                 remove: vec![],
             },
         ),
+        &open,
     )
     .await
     .unwrap_err();
@@ -775,12 +811,13 @@ async fn writes_change_only_what_they_name_and_are_read_back() {
             name: "Picket:Profile:visitors".into(),
         },
     );
-    let done = write::apply(&c, "default", &anonymous).await.unwrap();
+    let done = write::apply(&c, "default", &anonymous, &open).await.unwrap();
     assert_eq!(
         done,
         write::Done {
             created: None,
-            verified: false
+            verified: false,
+            error: None,
         }
     );
     let inv = read::read(&c, &cfg, "r2".into()).await;
@@ -920,11 +957,17 @@ async fn designate(core: &MockCore, d: &Dirs, f: &Fixture, writes: bool, t: Tuni
     assert!(wait_until(T, || core.edge_secrets_key().is_some()).await);
     let env = core.seal_secrets(&core.edge_secrets_key().unwrap(), &[("unifi_key", "r1", KEY)]);
     let controller = serde_json::to_value(f.config(&["s1"], writes)).unwrap();
-    let m = core.set_config(&doc(
-        json!({"secrets": {"id": env}, "unifi": {"controller": controller}}),
-    ));
+    let m = core.set_config(&doc(json!({
+        "secrets": {"id": env}, "unifi": {"controller": controller},
+        "controller_authority": grant(writes),
+    })));
     core.changed(&m);
     (r, env)
+}
+
+/// Core's grant of writes under `gen1` (`requests.controller_authority`).
+fn grant(writes: bool) -> Value {
+    json!({"generation": "gen1", "writes": writes})
 }
 
 async fn designated(core: &MockCore, d: &Dirs, f: &Fixture, writes: bool, t: Tuning) -> (Running, String) {
@@ -967,7 +1010,8 @@ async fn the_designated_edge_reads_writes_and_refreshes() {
     let controller = serde_json::to_value(f.config(&["s1"], true)).unwrap();
     let m = core.set_config(&doc(json!({
         "secrets": {"id": env}, "unifi": {"controller": controller.clone()},
-        "controller_writes": writes, "controller_refresh": "0123456789abcdef"
+        "controller_writes": writes, "controller_refresh": "0123456789abcdef",
+        "controller_authority": grant(true),
     })));
     core.changed(&m);
     let state_of = |id: &str| {
@@ -1092,6 +1136,7 @@ async fn read_only_keys_and_disabled_writes_never_write() {
         let controller = serde_json::to_value(f.config(&["s1"], writes)).unwrap();
         let m = core.set_config(&doc(json!({
             "secrets": {"id": env}, "unifi": {"controller": controller},
+            "controller_authority": grant(writes),
             "controller_writes": [
                 {"id": "w1", "generation": "gen1", "site": "s1", "op": {"set_client_groups": {"mac": "aa:bb:cc:00:00:02", "add": ["g2"]}}},
                 {"id": "w2", "generation": "gen1", "site": "s1", "op": {"create_group": {"kind": "client_group", "name": "Picket:Profile:x"}}}
@@ -1581,6 +1626,214 @@ async fn other_integrated_edges_hint_a_read() {
     r.shutdown().await;
 }
 
+/// A member list the write didn't read whole is never put back, and a group listed twice is
+/// refused: either would drop members the write never named. Nothing is sent.
+#[tokio::test]
+async fn memberships_change_only_from_whole_reads() {
+    let mut s = site("s1", "default", "admin");
+    s.tags = Some(vec![json!({"_id": "t1", "name": "iot"})]);
+    let f = Fixture::start(vec![s], Duration::ZERO).await;
+    let c = client(&f.config(&["s1"], true));
+    let groups = |mac: &str| {
+        w(
+            "w1",
+            WriteOp::SetClientGroups {
+                mac: mac.into(),
+                add: vec!["g2".into()],
+                remove: vec![],
+            },
+        )
+    };
+    type Change = fn(&mut Site);
+    let cases: [(&str, &str, Change); 3] = [
+        ("no members", code::INCOMPATIBLE, |s| {
+            s.groups[1].as_object_mut().unwrap().remove("members");
+        }),
+        ("a member that isn't a MAC", code::INCOMPATIBLE, |s| {
+            s.groups[1]["members"] = json!(["aa:bb:cc:00:00:01", 7]);
+        }),
+        ("the group twice", code::INCOMPATIBLE, |s| {
+            let g = s.groups[1].clone();
+            s.groups.push(g);
+        }),
+    ];
+    let base = f.with(|s| s.sites[0].clone());
+    for (what, want, change) in cases {
+        f.with(|s| {
+            s.sites[0] = base.clone();
+            change(&mut s.sites[0]);
+        });
+        let e = write::apply(&c, "default", &groups("aa:bb:cc:00:00:02"), &open)
+            .await
+            .unwrap_err();
+        assert_eq!(e.code, want, "{what}: {e:?}");
+    }
+    let e = write::apply(
+        &c,
+        "default",
+        &w(
+            "w2",
+            WriteOp::SetDeviceTags {
+                mac: "f0:00:00:00:00:01".into(),
+                add: vec!["t1".into()],
+                remove: vec![],
+            },
+        ),
+        &open,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(e.code, code::INCOMPATIBLE, "a tag without its member table");
+    assert!(f.writes_seen().is_empty(), "{:?}", f.writes_seen());
+    // A read is refused alike: a group without its member list isn't one without members.
+    f.with(|s| s.sites[0].groups[1].as_object_mut().unwrap().remove("members"));
+    let inv = read::read(&c, &f.config(&["s1"], true), "r1".into()).await;
+    assert!(!inv.complete);
+    assert_eq!(inv.error.unwrap().code, code::INCOMPATIBLE);
+}
+
+/// The gate is asked before each request a write makes: one that closes stops it before the
+/// next.
+#[tokio::test]
+async fn a_closed_gate_stops_a_write_between_requests() {
+    let f = Fixture::start(vec![site("s1", "default", "admin")], Duration::ZERO).await;
+    let c = client(&f.config(&["s1"], true));
+    let both = w(
+        "w1",
+        WriteOp::SetClientGroups {
+            mac: "aa:bb:cc:00:00:02".into(),
+            add: vec!["g2".into()],
+            remove: vec!["g1".into()],
+        },
+    );
+    let closed = || Err(ControllerError::new(code::WRITES_DISABLED, "revoked"));
+    let e = write::apply(&c, "default", &both, &closed).await.unwrap_err();
+    assert_eq!(e.code, code::WRITES_DISABLED);
+    assert!(f.writes_seen().is_empty());
+    let left = AtomicUsize::new(1);
+    let once = || {
+        if left.fetch_sub(1, SeqCst) == 1 {
+            Ok(())
+        } else {
+            Err(ControllerError::new(code::WRITES_DISABLED, "revoked"))
+        }
+    };
+    let e = write::apply(&c, "default", &both, &once).await.unwrap_err();
+    assert_eq!(e.code, code::WRITES_DISABLED);
+    assert_eq!(f.writes_seen().len(), 1, "{:?}", f.writes_seen());
+}
+
+/// A creation the controller accepted keeps the id its reply gave when the read-back fails, so
+/// a later read verifies it.
+#[tokio::test]
+async fn a_created_groups_id_outlives_a_failed_read_back() {
+    let f = Fixture::start(vec![site("s1", "default", "admin")], Duration::ZERO).await;
+    let cfg = f.config(&["s1"], true);
+    let c = client(&cfg);
+    f.with(|s| s.fail_read_after_create = true);
+    let create = w(
+        "w1",
+        WriteOp::CreateGroup {
+            kind: GroupKind::ClientGroup,
+            name: "Picket:Profile:guests".into(),
+        },
+    );
+    let done = write::apply(&c, "default", &create, &open).await.unwrap();
+    assert!(!done.verified);
+    assert!(done.error.is_some());
+    let id = done.created.clone().expect("the reply's id is kept");
+    let inv = read::read(&c, &cfg, "r1".into()).await;
+    assert!(write::confirms(&create.op, &inv.sites[0], Some(&id)));
+}
+
+/// The API key goes only with the config made for its revision: an envelope newer than the
+/// config in force (a config held back, or one that failed to activate) stops the worker, and
+/// the new key reaches the controller only once a config made for it is in force.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_key_newer_than_the_config_is_never_sent() {
+    let core = MockCore::start().await;
+    let d = dirs();
+    let f = Fixture::start(vec![site("s1", "default", "admin")], Duration::ZERO).await;
+    let (r, _) = designated(&core, &d, &f, false, tuning(&d)).await;
+    let edge = Arc::clone(&r.edge);
+    let env = core.seal_secrets(
+        &core.edge_secrets_key().unwrap(),
+        &[("unifi_key", "r2", "rotated-key")],
+    );
+    let old = serde_json::to_value(f.config(&["s1"], false)).unwrap();
+    let m = core.set_config(&doc(json!({
+        "secrets": {"id": env}, "unifi": {"controller": old}, "controller_authority": grant(false),
+    })));
+    core.changed(&m);
+    let refused = || {
+        edge.conditions.snapshot().iter().any(|c| {
+            c.kind == picket_api::session::condition_kind::UNIFI_CONTROLLER
+                && c.key.as_deref() == Some(code::NO_SECRET)
+        })
+    };
+    assert!(wait_until(T, refused).await, "{:?}", edge.conditions.snapshot());
+    let n = f.with(|s| s.requests.len());
+    edge.controller.hint();
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    assert_eq!(f.with(|s| s.requests.len()), n, "nothing more is sent");
+    assert_eq!(f.with(|s| s.unauthorised), 0, "the new key never went out");
+    // A config made for the new revision: the new key goes with it.
+    let mut new = f.config(&["s1"], false);
+    new.api_key_revision = "r2".into();
+    let m = core.set_config(&doc(json!({
+        "secrets": {"id": env}, "unifi": {"controller": serde_json::to_value(new).unwrap()},
+        "controller_authority": grant(false),
+    })));
+    core.changed(&m);
+    assert!(wait_until(T, || f.with(|s| s.unauthorised) > 0).await);
+    r.shutdown().await;
+}
+
+/// Writes follow core's grant in the requests, not only the config: a grant that is off fails
+/// them with nothing sent, a missing one keeps them waiting, and a grant makes them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn writes_follow_cores_grant_not_only_the_config() {
+    let core = MockCore::start().await;
+    let d = dirs();
+    let f = Fixture::start(vec![site("s1", "default", "admin")], Duration::ZERO).await;
+    let (r, env) = designated(&core, &d, &f, true, tuning(&d)).await;
+    let edge = Arc::clone(&r.edge);
+    let controller = serde_json::to_value(f.config(&["s1"], true)).unwrap();
+    let write = |id: &str| json!({"id": id, "generation": "gen1", "site": "s1", "op": {"rename_client": {"mac": "aa:bb:cc:00:00:01", "name": id}}});
+    let serve = |extra: Value| {
+        let mut v = json!({"secrets": {"id": env}, "unifi": {"controller": controller.clone()}});
+        v.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        let m = core.set_config(&doc(v));
+        core.changed(&m);
+    };
+    let result = |id: &str| edge.state.get().applied.controller_writes.get(id).cloned();
+    serve(json!({"controller_writes": [write("w1")], "controller_authority": grant(false)}));
+    assert!(
+        wait_until(T, || result("w1").is_some_and(
+            |r| r.state == WriteState::Failed && r.error.as_ref().unwrap().code == code::WRITES_DISABLED
+        ))
+        .await,
+        "{:?}",
+        result("w1")
+    );
+    serve(json!({"controller_writes": [write("w2")]}));
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    assert!(result("w2").is_none(), "no grant: the write waits");
+    assert!(f.writes_seen().is_empty(), "{:?}", f.writes_seen());
+    serve(json!({"controller_writes": [write("w2")], "controller_authority": grant(true)}));
+    assert!(
+        wait_until(T, || result("w2")
+            .is_some_and(|r| r.state == WriteState::Verified))
+        .await,
+        "{:?}",
+        result("w2")
+    );
+    assert_eq!(f.writes_seen().len(), 1);
+    r.shutdown().await;
+}
+
 // Port-53 NAT rules (#729)
 
 mod nat_rules {
@@ -1588,9 +1841,14 @@ mod nat_rules {
     use picket_api::unifi_nat::{Family, NatIntent, NatRule, NatState, RedirectMode, RuleState};
     use picket_edge::controller::nat;
 
-    /// What `state.json` keeps, in memory.
+    /// What `state.json` keeps, in memory, and how many more times writing is allowed (`None`:
+    /// always).
     #[derive(Default)]
-    struct Mem(Mutex<BTreeMap<String, NatRule>>, AtomicUsize);
+    struct Mem(
+        Mutex<BTreeMap<String, NatRule>>,
+        AtomicUsize,
+        Mutex<Option<usize>>,
+    );
 
     #[async_trait::async_trait]
     impl nat::Store for Mem {
@@ -1598,6 +1856,17 @@ mod nat_rules {
             *self.0.lock().unwrap() = local.clone();
             self.1.fetch_add(1, SeqCst);
             Ok(())
+        }
+
+        fn may_write(&self) -> Result<(), ControllerError> {
+            match &mut *self.2.lock().unwrap() {
+                Some(0) => Err(ControllerError::new(code::WRITES_DISABLED, "revoked")),
+                Some(n) => {
+                    *n -= 1;
+                    Ok(())
+                }
+                None => Ok(()),
+            }
         }
     }
 
@@ -2316,5 +2585,118 @@ mod nat_rules {
             sim.owned().contains_key("k"),
             "owned, so it can be fixed or removed"
         );
+    }
+
+    /// The id a create's reply gives is saved at once and is the only way to the rule from then
+    /// on: a copy carrying its marker under another id is an administrator's, never adopted.
+    #[tokio::test]
+    async fn a_created_rules_id_is_kept_and_a_copy_never_adopted() {
+        let f = with_nat(vec![]).await;
+        f.with(|s| s.copy_nat_create = true);
+        let cfg = f.config(&["s1"], true);
+        let c = client(&cfg);
+        let store = Mem::default();
+        let x = ctx(true, Role::Admin);
+        let i = managed("k", "192.168.20.1:53");
+        let out = nat::reconcile(&c, &x, std::slice::from_ref(&i), &[], &BTreeMap::new(), &store).await;
+        let listed = rules(&f);
+        let copy = listed[0]["_id"].as_str().unwrap().to_owned();
+        assert_eq!(
+            out.results["k"].state,
+            NatState::Accepted,
+            "{:?}",
+            out.results["k"]
+        );
+        assert_ne!(out.results["k"].rule_id.as_deref(), Some(copy.as_str()));
+        let saved = store.0.lock().unwrap().clone();
+        let rec = saved.values().next().unwrap();
+        let id = rec.rule_id.clone().expect("the reply's id was saved");
+        assert_ne!(id, copy);
+        // The next pass (after a restart, too): the rule is gone under its id, and the copy is
+        // someone else's, carrying Picket's label.
+        f.with(|s| s.copy_nat_create = false);
+        let out = nat::reconcile(&c, &x, std::slice::from_ref(&i), &[], &saved, &store).await;
+        assert_eq!(
+            out.results["k"].state,
+            NatState::Conflict,
+            "{:?}",
+            out.results["k"]
+        );
+        assert_eq!(out.results["k"].conflicts, vec![copy.clone()]);
+        assert!(
+            out.rules
+                .values()
+                .all(|r| r.rule_id.as_deref() != Some(copy.as_str()))
+        );
+        assert_eq!(count(&f, Method::POST), 1);
+        assert_eq!(rules(&f).len(), 1, "the copy is never changed or removed");
+    }
+
+    /// A create whose read-back fails keeps the id its reply gave, so the next pass proves the
+    /// rule by it.
+    #[tokio::test]
+    async fn a_failed_read_back_keeps_the_created_id() {
+        let f = with_nat(vec![]).await;
+        f.with(|s| s.fail_read_after_create = true);
+        let cfg = f.config(&["s1"], true);
+        let c = client(&cfg);
+        let store = Mem::default();
+        let x = ctx(true, Role::Admin);
+        let i = managed("k", "192.168.20.1:53");
+        let out = nat::reconcile(&c, &x, std::slice::from_ref(&i), &[], &BTreeMap::new(), &store).await;
+        assert_eq!(out.results["k"].state, NatState::Accepted);
+        let id = rules(&f)[0]["_id"].as_str().unwrap().to_owned();
+        let saved = store.0.lock().unwrap().clone();
+        assert_eq!(
+            saved.values().next().unwrap().rule_id.as_deref(),
+            Some(id.as_str())
+        );
+        let out = nat::reconcile(&c, &x, std::slice::from_ref(&i), &[], &saved, &store).await;
+        assert_eq!(out.results["k"].state, NatState::Verified);
+        assert_eq!(out.results["k"].rule_id.as_deref(), Some(id.as_str()));
+        assert_eq!(count(&f, Method::POST), 1);
+    }
+
+    /// Writing is asked for again before each request: a grant revoked during a pass stops
+    /// what is left of it.
+    #[tokio::test]
+    async fn a_revoked_grant_stops_the_pass_in_flight() {
+        let f = with_nat(vec![]).await;
+        let cfg = f.config(&["s1"], true);
+        let c = client(&cfg);
+        let store = Mem::default();
+        // One create asks twice (before its marker is saved, and before the request).
+        *store.2.lock().unwrap() = Some(2);
+        let x = ctx(true, Role::Admin);
+        let a = managed("a", "192.168.20.1:53");
+        let b = intent(
+            "b",
+            "s1n1",
+            Family::Ipv4,
+            RedirectMode::Manage,
+            Some("192.168.1.1:53"),
+        );
+        let out = nat::reconcile(&c, &x, &[a, b], &[], &BTreeMap::new(), &store).await;
+        assert_eq!(out.results["a"].state, NatState::Verified);
+        assert_eq!(
+            out.results["b"].state,
+            NatState::WritesDisabled,
+            "{:?}",
+            out.results["b"]
+        );
+        assert_eq!(count(&f, Method::POST), 1);
+        // A removal core asks for is held back too.
+        let known: Vec<NatRule> = out
+            .rules
+            .values()
+            .map(|r| NatRule {
+                remove: true,
+                ..r.clone()
+            })
+            .collect();
+        let out = nat::reconcile(&c, &x, &[], &known, &BTreeMap::new(), &store).await;
+        assert!(out.rules.values().all(|r| r.state == RuleState::Owned));
+        assert_eq!(count(&f, Method::DELETE), 0);
+        assert_eq!(rules(&f).len(), 1);
     }
 }

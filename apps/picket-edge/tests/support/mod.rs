@@ -789,6 +789,7 @@ pub fn split_config(v: &serde_json::Value) -> (Vec<u8>, String, Vec<u8>) {
         "granted_allows",
         "controller_writes",
         "controller_refresh",
+        "controller_authority",
     ] {
         if let Some(x) = policy.remove(k) {
             requests.insert(k.into(), x);

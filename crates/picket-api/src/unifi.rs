@@ -80,6 +80,12 @@ pub struct ControllerConfig {
     pub url: String,
     /// Always a `${secret:name}` reference to the API key.
     pub api_key: String,
+    /// The revision of the API key's secret this config was made for. Secrets reach the edge
+    /// apart from its config, so the edge uses the key only while the envelope it holds carries
+    /// this revision: a key meant for a newer config is never sent to the controller an older
+    /// one names (a config core holds back, or one the edge failed to activate). Empty: the key
+    /// had no value when the config was made, and the edge uses none.
+    pub api_key_revision: String,
     /// PEM certificates the controller's certificate chains to (a private CA), alone or beside
     /// Mozilla's with `mozilla_roots`. With neither this nor `pin_sha256`, the Mozilla roots.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -448,6 +454,19 @@ pub enum WriteOp {
     },
     /// Create an empty group or tag with this name (`Picket:Profile:<profile>`).
     CreateGroup { kind: GroupKind, name: String },
+}
+
+/// What core lets the designated edge do to its controller now (`requests.controller_authority`).
+/// It travels with the requests, apart from the config: a config core holds back, or one the
+/// edge fails to activate, keeps the controller it names, but never the right to write to it.
+/// The edge writes only while this names the generation of the config it runs, with `writes`
+/// on in both.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ControllerAuthority {
+    /// The controller generation in force ([`ControllerConfig::generation`]).
+    pub generation: String,
+    /// Picket's writes are on for that controller now.
+    pub writes: bool,
 }
 
 /// A write core asks the designated edge to make. The id is the idempotency key: the edge makes

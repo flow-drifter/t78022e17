@@ -63,8 +63,8 @@ use tokio::time::Instant;
 use picket_api::session::condition_kind::{UNIFI_CONTROLLER, UNIFI_NAT};
 use picket_api::time::Timestamp;
 use picket_api::unifi::{
-    ControllerConfig, ControllerError, ControllerWrite, Inventory, MAX_CONTROLLER_WRITES,
-    MAX_INVENTORY_BYTES, RETRY_S, Role, WriteResult, WriteState,
+    ControllerAuthority, ControllerConfig, ControllerError, ControllerWrite, Inventory,
+    MAX_CONTROLLER_WRITES, MAX_INVENTORY_BYTES, RETRY_S, Role, WriteResult, WriteState,
 };
 use picket_api::unifi::{Topology, TopologyAck};
 use picket_api::unifi_nat::{NatIntent, NatResult, NatRule, NatState, RuleState};
@@ -81,6 +81,9 @@ pub struct ControllerRequests {
     /// At most [`MAX_CONTROLLER_WRITES`], each that parsed.
     pub writes: Vec<ControllerWrite>,
     pub refresh: Option<String>,
+    /// Core's grant of writes to the controller in force (`requests.controller_authority`):
+    /// `None` when the manifest carries none, or one that doesn't parse.
+    pub authority: Option<ControllerAuthority>,
     /// The NAT intents, each that parsed.
     pub nat: Vec<NatIntent>,
     /// The rules Picket created that core knows of, each that parsed.
@@ -193,6 +196,32 @@ fn failed(e: ControllerError) -> WriteResult {
     result(WriteState::Failed, Some(e), None)
 }
 
+/// Whether `authority` lets the edge write to the controller of `cfg`.
+fn granted(cfg: &ControllerConfig, authority: Option<&ControllerAuthority>) -> bool {
+    cfg.writes && authority.is_some_and(|a| a.writes && a.generation == cfg.generation)
+}
+
+/// Whether the edge may still write to the controller `built` names, checked right before each
+/// write request goes out: the config in force still names that controller, as `built` has it,
+/// and core's latest requests still grant writes to it. A config activated, or a grant revoked,
+/// while a pass is under way stops what is left of the pass.
+pub fn may_write(edge: &Edge, built: &ControllerConfig) -> Result<(), ControllerError> {
+    let active = edge.active();
+    let same = active
+        .config
+        .as_ref()
+        .and_then(|c| c.policy.unifi.controller.as_ref())
+        == Some(built);
+    if same && granted(built, edge.controller.requests().authority.as_ref()) {
+        Ok(())
+    } else {
+        Err(ControllerError::new(
+            code::WRITES_DISABLED,
+            "writes to this controller aren't granted now",
+        ))
+    }
+}
+
 /// Gzip JSON of the inventory, within core's bound: one over it goes without its sites,
 /// incomplete and `truncated`.
 pub fn encode(inv: &Inventory) -> std::io::Result<Bytes> {
@@ -249,7 +278,7 @@ pub struct Worker {
     topology: topology::Tracker,
     /// When the next NAT pass is due, the intents the last one served, and its retry delay.
     nat_due: Option<Instant>,
-    nat_seen: Option<(Vec<NatIntent>, Vec<NatRule>)>,
+    nat_seen: Option<(Vec<NatIntent>, Vec<NatRule>, Option<ControllerAuthority>)>,
     nat_backoff: Duration,
     /// The `unifi_nat` keys held.
     nat_held: BTreeSet<String>,
@@ -489,6 +518,13 @@ impl Worker {
         let name = secret_name(&cfg.api_key)
             .ok_or_else(|| ControllerError::new(code::NO_SECRET, "the API key must be a secret reference"))?;
         let held = self.edge.secrets.held();
+        // The key only with the config it was sealed for: the envelope travels apart.
+        if cfg.api_key_revision.is_empty() || held.revisions.get(name) != Some(&cfg.api_key_revision) {
+            return Err(ControllerError::new(
+                code::NO_SECRET,
+                "the API key's secret on this edge isn't the revision this config was made for",
+            ));
+        }
         let key = held.values.get(name).ok_or_else(|| {
             ControllerError::new(code::NO_SECRET, "the API key's secret has no value on this edge")
         })?;
@@ -592,7 +628,7 @@ impl Worker {
         if self
             .nat_seen
             .as_ref()
-            .is_none_or(|(i, r)| *i != req.nat || *r != req.nat_rules)
+            .is_none_or(|(i, r, a)| *i != req.nat || *r != req.nat_rules || *a != req.authority)
         {
             self.nat_due = Some(Instant::now());
         }
@@ -611,7 +647,7 @@ impl Worker {
             && st.applied.controller_nat.is_empty()
             && st.applied.controller_nat_rules.is_empty()
         {
-            self.nat_seen = Some((Vec::new(), Vec::new()));
+            self.nat_seen = Some((Vec::new(), Vec::new(), req.authority.clone()));
             self.nat_due = None;
             self.set_nat_condition(&BTreeMap::new(), &BTreeMap::new());
             return;
@@ -631,12 +667,12 @@ impl Worker {
                 .iter()
                 .map(|s| (s.id.clone(), s.name.clone()))
                 .collect(),
-            writes: cfg.writes,
+            writes: granted(&cfg, req.authority.as_ref()),
             role: last.capabilities.role,
             generation: cfg.generation.clone(),
             now: jiff::Timestamp::now().as_second(),
         };
-        let store = StateStore(Arc::clone(&self.edge));
+        let store = StateStore(Arc::clone(&self.edge), cfg.clone());
         let out = nat::reconcile(&client, &ctx, &req.nat, &req.nat_rules, &st.unifi_nat, &store).await;
         self.set_nat_condition(&out.results, &out.rules);
         let (results, rules) = (out.results, out.rules);
@@ -651,7 +687,7 @@ impl Worker {
         {
             tracing::warn!("writing state.json: {}", crate::diag::cap_chain(&e));
         }
-        self.nat_seen = Some((req.nat.clone(), req.nat_rules.clone()));
+        self.nat_seen = Some((req.nat.clone(), req.nat_rules.clone(), req.authority.clone()));
         let every = Duration::from_secs(u64::from(cfg.refresh_s)).max(self.t.min_refresh);
         let now = Instant::now();
         if out.retry {
@@ -731,8 +767,14 @@ impl Worker {
             if w.generation != cfg.generation {
                 continue;
             }
+            // Core's grant names another controller, or none (its requests can run ahead of the
+            // config, or behind it): wait as for another generation.
+            let authority = req.authority.as_ref();
+            if authority.is_none_or(|a| a.generation != cfg.generation) {
+                continue;
+            }
             // Gates first, with nothing sent: Picket's switch, then the key's role.
-            let gate = if !cfg.writes {
+            let gate = if !granted(&cfg, authority) {
                 Some(ControllerError::new(
                     code::WRITES_DISABLED,
                     "writes are off for this controller",
@@ -784,14 +826,16 @@ impl Worker {
                         continue;
                     }
                     wrote = true;
-                    match write::apply(&client, &name, w).await {
+                    let edge = &self.edge;
+                    let gate = || may_write(edge, &cfg);
+                    match write::apply(&client, &name, w, &gate).await {
                         Ok(d) if d.verified => result(WriteState::Verified, None, d.created),
+                        // Accepted, kept with what it created so a later read can verify it.
                         Ok(d) => result(
                             WriteState::Accepted,
-                            Some(ControllerError::new(
-                                code::MISMATCH,
-                                "the read-back doesn't show it yet",
-                            )),
+                            Some(d.error.unwrap_or_else(|| {
+                                ControllerError::new(code::MISMATCH, "the read-back doesn't show it yet")
+                            })),
                             d.created,
                         ),
                         Err(e) => failed(e),
@@ -1175,7 +1219,8 @@ fn encode_json<T: serde::Serialize>(v: &T) -> std::io::Result<Bytes> {
 }
 
 /// The NAT rules core hasn't acknowledged, in `state.json`.
-struct StateStore(Arc<Edge>);
+/// `state.json`, and the controller the pass was started for ([`may_write`]).
+struct StateStore(Arc<Edge>, ControllerConfig);
 
 #[async_trait::async_trait]
 impl nat::Store for StateStore {
@@ -1186,6 +1231,10 @@ impl nat::Store for StateStore {
             .update_async(move |s| s.unifi_nat = local)
             .await
             .map_err(|e| crate::diag::cap_chain(&e))
+    }
+
+    fn may_write(&self) -> Result<(), ControllerError> {
+        may_write(&self.0, &self.1)
     }
 }
 

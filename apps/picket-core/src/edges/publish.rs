@@ -636,6 +636,10 @@ impl Publisher {
                 .clone_from(&es.requests.controller_refresh);
             manifest
                 .requests
+                .controller_authority
+                .clone_from(&es.requests.controller_authority);
+            manifest
+                .requests
                 .controller_nat
                 .clone_from(&es.requests.controller_nat);
             manifest
@@ -781,6 +785,7 @@ impl Publisher {
         let bundle_heads = shared.bundle_heads.clone();
         let (unifi_issued, unifi_controller) = crate::unifi::edge_inputs(&shared.unifi, &shared.model, def);
         requests.assignment = unifi_issued.as_ref().map(|i| i.lease.clone());
+        requests.controller_authority = crate::unifi::authority(&shared.unifi, def);
         (requests.controller_nat, requests.controller_nat_rules) =
             crate::unifi::nat::requests(&shared.unifi, &shared.model, def);
         Ok(EdgeState {

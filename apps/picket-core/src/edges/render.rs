@@ -72,6 +72,9 @@ pub struct Requests {
     pub controller_writes: Vec<picket_api::unifi::ControllerWrite>,
     /// A read core asks the designated edge for (`crate::unifi::store::refresh_request`).
     pub controller_refresh: Option<String>,
+    /// The designated edge's right to write to the controller in force
+    /// (`crate::unifi::authority`).
+    pub controller_authority: Option<picket_api::unifi::ControllerAuthority>,
     /// The designated edge's port-53 NAT intents and the rules Picket created
     /// (`crate::unifi::nat::requests`).
     pub controller_nat: Vec<picket_api::unifi_nat::NatIntent>,
@@ -632,6 +635,16 @@ pub fn render(model: &Model, edge_id: &str, state: &EdgeState) -> Result<Rendere
     cfg.unifi = s.unifi.clone();
     // Never from the edge's settings: only the designated edge gets the controller (#729).
     cfg.unifi.controller = state.unifi_controller.clone();
+    // The key's revision binds it to this config: the envelope travels apart, and a newer key
+    // must not reach the controller an older config names.
+    if let Some(c) = cfg.unifi.controller.as_mut() {
+        c.api_key_revision = crate::unifi::controller_secret(c)
+            .and_then(|n| match state.secrets.get(&n) {
+                Some(Read::Value { revision, .. }) => Some(revision.clone()),
+                _ => None,
+            })
+            .unwrap_or_default();
+    }
     for p in cfg
         .unifi
         .networks
@@ -801,6 +814,7 @@ fn finish(
             granted_allows: state.requests.granted_allows.clone(),
             controller_writes: state.requests.controller_writes.clone(),
             controller_refresh: state.requests.controller_refresh.clone(),
+            controller_authority: state.requests.controller_authority.clone(),
             controller_nat: state.requests.controller_nat.clone(),
             controller_nat_rules: state.requests.controller_nat_rules.clone(),
         },

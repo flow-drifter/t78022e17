@@ -144,6 +144,10 @@ pub struct Requests {
     /// `applied.controller_refresh` once the read it started has been sent.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub controller_refresh: Option<String>,
+    /// The designated edge's right to write to its controller now (#729): writes, NAT rules
+    /// and their removal need it as well as the config's `writes`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub controller_authority: Option<crate::unifi::ControllerAuthority>,
     /// The designated edge's NAT work (#729), at most [`crate::unifi_nat::MAX_NAT_INTENTS`]:
     /// the port-53 redirect of every integrated edge's network that checks or manages one, each
     /// reported in `applied.controller_nat`. Desired state, not one-shot commands; a missing
