@@ -4,7 +4,7 @@
 // read-only and its id taken, an entry must be an address, a range or a MAC address, and a
 // network something still names can't be deleted. It wraps the rest of the demo's API (`inner`).
 import { isIPv6 } from "node:net";
-import type { EdgeView, NetworkDef, ProfileDef, Settings } from "../src/api/types";
+import type { NetworkDef, ProfileDef } from "../src/api/types";
 import type { DemoState } from "./seed";
 
 interface Answer {
@@ -36,23 +36,11 @@ const isEntry = (e: string) => {
 /** The networks core builds in: from its captured answer. */
 const builtIns = (s: DemoState) => (s.fixtures["/networks"] as { items: NetworkDef[] }).items;
 
-/** What names a network, as core's references say it (profiles, edges' firewalls, Settings' allow lists). */
+/** What names a network, as core's references say it (profile admissions). */
 function users(s: DemoState, inner: Inner, id: string, now: number): string[] {
   const read = <T>(path: string) => inner(s, "GET", path, new URLSearchParams(), undefined, now).body as T;
   const out: string[] = [];
   for (const p of read<{ items: ProfileDef[] }>("/profiles").items) if ((p.admitted_sources ?? []).some((r) => "network" in r && r.network === id)) out.push(`profile "${p.id}" (admitted_sources)`);
-  for (const e of read<{ items: EdgeView[] }>("/edges").items) {
-    if ((e.firewall?.always_reachable ?? []).some((r) => r.network === id)) out.push(`edge "${e.id}" (firewall.always_reachable)`);
-    if ((e.firewall?.exempt_sources ?? []).some((r) => r.network === id)) out.push(`edge "${e.id}" (firewall.exempt_sources)`);
-  }
-  const settings = read<{ settings: Settings }>("/settings").settings;
-  for (const [key, list] of [
-    ["web.allow_networks", settings.web?.allow_networks],
-    ["lists.allow_networks", settings.lists?.allow_networks],
-    ["metrics.allow_networks", settings.metrics?.allow_networks],
-  ] as const) {
-    if ((list ?? []).some((r) => r.network === id)) out.push(`setting ${key}`);
-  }
   return out;
 }
 

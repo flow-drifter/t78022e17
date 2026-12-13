@@ -1686,7 +1686,7 @@
             "type": "string"
           },
           "path": {
-            "description": "Where to download it: `/browser-extension/<file>` (open, no session).",
+            "description": "Where to download it on the downloads port (`services.downloads` in GET identity):\n`/browser-extension/<file>` (open, no session).",
             "type": "string"
           },
           "sha256": {
@@ -1868,7 +1868,7 @@
             "type": "integer"
           },
           "browser_list": {
-            "description": "The browser list's URL path, when the bundle has one.",
+            "description": "The browser list's URL path on the downloads port (`services` in GET identity), when the\nbundle has one.",
             "type": [
               "string",
               "null"
@@ -1952,7 +1952,7 @@
             "type": "string"
           },
           "rules_file": {
-            "description": "The Suricata rules file's URL path, when the bundle has `suricata` feeds.",
+            "description": "The Suricata rules file's URL path on the downloads port, when the bundle has `suricata`\nfeeds.",
             "type": [
               "string",
               "null"
@@ -2150,7 +2150,7 @@
             "type": "integer"
           },
           "browser_list": {
-            "description": "The browser list's URL path, when the bundle has one.",
+            "description": "The browser list's URL path on the downloads port (`services` in GET identity), when the\nbundle has one.",
             "type": [
               "string",
               "null"
@@ -2210,7 +2210,7 @@
             "type": "string"
           },
           "rules_file": {
-            "description": "The Suricata rules file's URL path, when the bundle has `suricata` feeds.",
+            "description": "The Suricata rules file's URL path on the downloads port, when the bundle has `suricata`\nfeeds.",
             "type": [
               "string",
               "null"
@@ -4077,6 +4077,49 @@
             "type": "string"
           }
         ]
+      },
+      "DownloadsSettings": {
+        "description": "The downloads port: what devices and browsers fetch without signing in.",
+        "properties": {
+          "bind": {
+            "default": null,
+            "description": "The address the downloads ports listen on; none (the default) listens on every address.",
+            "format": "ip",
+            "type": [
+              "string",
+              "null"
+            ],
+            "x-picket": {
+              "applies": "restart"
+            }
+          },
+          "http_port": {
+            "default": null,
+            "description": "Optional plain-HTTP port for `/lists/*` and the LAN CA root only, for devices that don't\ntrust the LAN CA yet.",
+            "format": "uint16",
+            "maximum": 65535,
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ],
+            "x-picket": {
+              "applies": "restart"
+            }
+          },
+          "port": {
+            "default": 8444,
+            "description": "The downloads port (`web.tls`): browser lists, the LAN CA root and the browser extension.",
+            "format": "uint16",
+            "maximum": 65535,
+            "minimum": 0,
+            "type": "integer",
+            "x-picket": {
+              "applies": "restart"
+            }
+          }
+        },
+        "type": "object"
       },
       "Dropped": {
         "properties": {
@@ -7305,7 +7348,7 @@
             "type": "string"
           },
           "lanca_download": {
-            "description": "The current root's download path (also on the plain-HTTP port when set).",
+            "description": "The current root's download path on the downloads port (`services.downloads`; also on\n`services.downloads_http` when set).",
             "type": "string"
           },
           "lanca_fingerprint": {
@@ -7322,6 +7365,10 @@
           "plain_http": {
             "description": "True when this request came over plain HTTP (`web.tls` `off` when core started; a saved\nchange applies at the next start): credentials cross the network in clear.",
             "type": "boolean"
+          },
+          "services": {
+            "$ref": "#/components/schemas/ServiceUrls",
+            "description": "The service ports this run listens on, to link downloads and the metrics export."
           },
           "started_at": {
             "description": "When this core process started (A-51): no delay that core counts itself (an edge\noffline, a condition it watches) is counted from before it.",
@@ -7342,6 +7389,7 @@
           "lanca_zones",
           "lanca_fingerprint",
           "lanca_download",
+          "services",
           "ui_embedded",
           "plain_http",
           "started_at",
@@ -8176,7 +8224,7 @@
             ]
           },
           "download": {
-            "description": "The current root's download path (also on the plain-HTTP port when set).",
+            "description": "The current root's download path on the downloads port (`services.downloads` in GET\nidentity; also on `services.downloads_http` when set).",
             "type": "string"
           },
           "fingerprint": {
@@ -8190,6 +8238,10 @@
             },
             "type": "array"
           },
+          "pem": {
+            "description": "The current root's certificate, PEM: the page that rotates the root takes the new one from\nthe answer to its change, the administration port serving no download.",
+            "type": "string"
+          },
           "zones": {
             "description": "`lanca.zones`: the zones the current root signs names under.",
             "items": {
@@ -8202,6 +8254,7 @@
           "zones",
           "fingerprint",
           "download",
+          "pem",
           "listeners",
           "clock_synced"
         ],
@@ -8785,18 +8838,6 @@
       },
       "ListsSettings": {
         "properties": {
-          "allow_networks": {
-            "default": [
-              {
-                "network": "everyone"
-              }
-            ],
-            "description": "Networks that may fetch browser lists, the LAN CA root and the extension downloads. Their\naddress ranges apply (MAC addresses don't). Default: everyone.",
-            "items": {
-              "$ref": "#/components/schemas/NetworkRef"
-            },
-            "type": "array"
-          },
           "profile_recheck_interval": {
             "$ref": "#/components/schemas/Duration",
             "default": "30m",
@@ -11530,14 +11571,38 @@
         }
       },
       "MetricsSettings": {
+        "description": "The Prometheus export (`GET /metrics`) on a port of its own.",
         "properties": {
-          "allow_networks": {
-            "default": [],
-            "description": "Networks that may read `GET /metrics`; none (the default) turns the export off. Their\naddress ranges apply (MAC addresses don't).",
-            "items": {
-              "$ref": "#/components/schemas/NetworkRef"
-            },
-            "type": "array"
+          "bind": {
+            "default": null,
+            "description": "The address the metrics port listens on; none (the default) listens on every address.",
+            "format": "ip",
+            "type": [
+              "string",
+              "null"
+            ],
+            "x-picket": {
+              "applies": "restart"
+            }
+          },
+          "enabled": {
+            "default": false,
+            "description": "Off (the default): no metrics port listens at all.",
+            "type": "boolean",
+            "x-picket": {
+              "applies": "restart"
+            }
+          },
+          "port": {
+            "default": 9464,
+            "description": "The metrics port (`web.tls`), serving `/metrics` only.",
+            "format": "uint16",
+            "maximum": 65535,
+            "minimum": 0,
+            "type": "integer",
+            "x-picket": {
+              "applies": "restart"
+            }
           }
         },
         "type": "object"
@@ -17260,6 +17325,33 @@
         ],
         "type": "object"
       },
+      "ServiceUrls": {
+        "description": "The base URLs of the service ports this run listens on, for the UI to link downloads and the\nmetrics export (`GET identity`). Paths the API gives for downloads (`/lists/…`,\n`/lanca/ca.crt`, `/browser-extension/…`) are relative to `downloads` (lists and the LAN CA\nroot also to `downloads_http`).",
+        "properties": {
+          "downloads": {
+            "description": "The downloads port: `https://<host>:<downloads.port>` (`http://` while `web.tls` is off).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "downloads_http": {
+            "description": "The plain-HTTP downloads port, when `downloads.http_port` is set.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "metrics": {
+            "description": "The metrics export (`…/metrics`), when `metrics.enabled` is set.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
       "SessionInfo": {
         "description": "A connected session, for display.",
         "properties": {
@@ -17362,6 +17454,14 @@
               "max_per_minute": 120
             }
           },
+          "downloads": {
+            "$ref": "#/components/schemas/DownloadsSettings",
+            "default": {
+              "bind": null,
+              "http_port": null,
+              "port": 8444
+            }
+          },
           "edge_api": {
             "$ref": "#/components/schemas/EdgeApiSettings",
             "default": {
@@ -17397,11 +17497,6 @@
           "lists": {
             "$ref": "#/components/schemas/ListsSettings",
             "default": {
-              "allow_networks": [
-                {
-                  "network": "everyone"
-                }
-              ],
               "profile_recheck_interval": "30m"
             }
           },
@@ -17414,7 +17509,9 @@
           "metrics": {
             "$ref": "#/components/schemas/MetricsSettings",
             "default": {
-              "allow_networks": []
+              "bind": null,
+              "enabled": false,
+              "port": 9464
             }
           },
           "resolver": {
@@ -17445,13 +17542,8 @@
             "$ref": "#/components/schemas/WebSettings",
             "default": {
               "addresses": [],
-              "allow_networks": [
-                {
-                  "network": "everyone"
-                }
-              ],
+              "bind": null,
               "cert_file": null,
-              "http_port": null,
               "key_file": null,
               "names": [],
               "port": 8443,
@@ -17695,6 +17787,73 @@
             },
             "type": "object"
           },
+          "downloads": {
+            "description": "The downloads port: what devices and browsers fetch without signing in.",
+            "properties": {
+              "bind": {
+                "anyOf": [
+                  {
+                    "default": null,
+                    "description": "The address the downloads ports listen on; none (the default) listens on every address.",
+                    "format": "ip",
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "x-picket": {
+                      "applies": "restart"
+                    }
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "The address the downloads ports listen on; none (the default) listens on every address."
+              },
+              "http_port": {
+                "anyOf": [
+                  {
+                    "default": null,
+                    "description": "Optional plain-HTTP port for `/lists/*` and the LAN CA root only, for devices that don't\ntrust the LAN CA yet.",
+                    "format": "uint16",
+                    "maximum": 65535,
+                    "minimum": 0,
+                    "type": [
+                      "integer",
+                      "null"
+                    ],
+                    "x-picket": {
+                      "applies": "restart"
+                    }
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "Optional plain-HTTP port for `/lists/*` and the LAN CA root only, for devices that don't\ntrust the LAN CA yet."
+              },
+              "port": {
+                "anyOf": [
+                  {
+                    "default": 8444,
+                    "description": "The downloads port (`web.tls`): browser lists, the LAN CA root and the browser extension.",
+                    "format": "uint16",
+                    "maximum": 65535,
+                    "minimum": 0,
+                    "type": "integer",
+                    "x-picket": {
+                      "applies": "restart"
+                    }
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "The downloads port (`web.tls`): browser lists, the LAN CA root and the browser extension."
+              }
+            },
+            "type": "object"
+          },
           "edge_api": {
             "properties": {
               "port": {
@@ -17812,26 +17971,6 @@
           },
           "lists": {
             "properties": {
-              "allow_networks": {
-                "anyOf": [
-                  {
-                    "default": [
-                      {
-                        "network": "everyone"
-                      }
-                    ],
-                    "description": "Networks that may fetch browser lists, the LAN CA root and the extension downloads. Their\naddress ranges apply (MAC addresses don't). Default: everyone.",
-                    "items": {
-                      "$ref": "#/components/schemas/NetworkRef"
-                    },
-                    "type": "array"
-                  },
-                  {
-                    "type": "null"
-                  }
-                ],
-                "description": "Networks that may fetch browser lists, the LAN CA root and the extension downloads. Their\naddress ranges apply (MAC addresses don't). Default: everyone."
-              },
               "profile_recheck_interval": {
                 "anyOf": [
                   {
@@ -17869,22 +18008,62 @@
             "type": "object"
           },
           "metrics": {
+            "description": "The Prometheus export (`GET /metrics`) on a port of its own.",
             "properties": {
-              "allow_networks": {
+              "bind": {
                 "anyOf": [
                   {
-                    "default": [],
-                    "description": "Networks that may read `GET /metrics`; none (the default) turns the export off. Their\naddress ranges apply (MAC addresses don't).",
-                    "items": {
-                      "$ref": "#/components/schemas/NetworkRef"
-                    },
-                    "type": "array"
+                    "default": null,
+                    "description": "The address the metrics port listens on; none (the default) listens on every address.",
+                    "format": "ip",
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "x-picket": {
+                      "applies": "restart"
+                    }
                   },
                   {
                     "type": "null"
                   }
                 ],
-                "description": "Networks that may read `GET /metrics`; none (the default) turns the export off. Their\naddress ranges apply (MAC addresses don't)."
+                "description": "The address the metrics port listens on; none (the default) listens on every address."
+              },
+              "enabled": {
+                "anyOf": [
+                  {
+                    "default": false,
+                    "description": "Off (the default): no metrics port listens at all.",
+                    "type": "boolean",
+                    "x-picket": {
+                      "applies": "restart"
+                    }
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "Off (the default): no metrics port listens at all."
+              },
+              "port": {
+                "anyOf": [
+                  {
+                    "default": 9464,
+                    "description": "The metrics port (`web.tls`), serving `/metrics` only.",
+                    "format": "uint16",
+                    "maximum": 65535,
+                    "minimum": 0,
+                    "type": "integer",
+                    "x-picket": {
+                      "applies": "restart"
+                    }
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "The metrics port (`web.tls`), serving `/metrics` only."
               }
             },
             "type": "object"
@@ -18103,25 +18282,25 @@
                 ],
                 "description": "Additional reachable IP literals for the Host allowlist. RFC1918/ULA addresses also enter\nthe managed certificate; other addresses need a file certificate or a configured DNS name\nfor verified HTTPS. This does not change binding or client access."
               },
-              "allow_networks": {
+              "bind": {
                 "anyOf": [
                   {
-                    "default": [
-                      {
-                        "network": "everyone"
-                      }
+                    "default": null,
+                    "description": "The address the administration port listens on; none (the default) listens on every\naddress. Who may reach it is the network's to decide (a firewall, a Core VLAN).",
+                    "format": "ip",
+                    "type": [
+                      "string",
+                      "null"
                     ],
-                    "description": "Networks that may reach the UI, the UI API and `/healthz`; everything else is refused.\nTheir address ranges apply (MAC addresses don't). Default: everyone.",
-                    "items": {
-                      "$ref": "#/components/schemas/NetworkRef"
-                    },
-                    "type": "array"
+                    "x-picket": {
+                      "applies": "restart"
+                    }
                   },
                   {
                     "type": "null"
                   }
                 ],
-                "description": "Networks that may reach the UI, the UI API and `/healthz`; everything else is refused.\nTheir address ranges apply (MAC addresses don't). Default: everyone."
+                "description": "The address the administration port listens on; none (the default) listens on every\naddress. Who may reach it is the network's to decide (a firewall, a Core VLAN)."
               },
               "cert_file": {
                 "anyOf": [
@@ -18141,28 +18320,6 @@
                   }
                 ],
                 "description": "PEM certificate chain for `web.tls = file`."
-              },
-              "http_port": {
-                "anyOf": [
-                  {
-                    "default": null,
-                    "description": "Optional plain-HTTP port for `/lists/*` and the LAN CA root.",
-                    "format": "uint16",
-                    "maximum": 65535,
-                    "minimum": 0,
-                    "type": [
-                      "integer",
-                      "null"
-                    ],
-                    "x-picket": {
-                      "applies": "restart"
-                    }
-                  },
-                  {
-                    "type": "null"
-                  }
-                ],
-                "description": "Optional plain-HTTP port for `/lists/*` and the LAN CA root."
               },
               "key_file": {
                 "anyOf": [
@@ -18203,7 +18360,7 @@
                 "anyOf": [
                   {
                     "default": 8443,
-                    "description": "The web port (UI, UI API, lists, `/healthz`, `/metrics`).",
+                    "description": "The administration port: the UI, the UI API and `/healthz`.",
                     "format": "uint16",
                     "maximum": 65535,
                     "minimum": 0,
@@ -18216,7 +18373,7 @@
                     "type": "null"
                   }
                 ],
-                "description": "The web port (UI, UI API, lists, `/healthz`, `/metrics`)."
+                "description": "The administration port: the UI, the UI API and `/healthz`."
               },
               "session_idle": {
                 "anyOf": [
@@ -18249,6 +18406,7 @@
                   {
                     "$ref": "#/components/schemas/WebTls",
                     "default": "managed",
+                    "description": "TLS of every HTTPS port: administration, downloads and metrics.",
                     "x-picket": {
                       "applies": "restart"
                     }
@@ -20568,21 +20726,10 @@
             },
             "type": "array"
           },
-          "allow_networks": {
-            "default": [
-              {
-                "network": "everyone"
-              }
-            ],
-            "description": "Networks that may reach the UI, the UI API and `/healthz`; everything else is refused.\nTheir address ranges apply (MAC addresses don't). Default: everyone.",
-            "items": {
-              "$ref": "#/components/schemas/NetworkRef"
-            },
-            "type": "array"
-          },
-          "cert_file": {
+          "bind": {
             "default": null,
-            "description": "PEM certificate chain for `web.tls = file`.",
+            "description": "The address the administration port listens on; none (the default) listens on every\naddress. Who may reach it is the network's to decide (a firewall, a Core VLAN).",
+            "format": "ip",
             "type": [
               "string",
               "null"
@@ -20591,14 +20738,11 @@
               "applies": "restart"
             }
           },
-          "http_port": {
+          "cert_file": {
             "default": null,
-            "description": "Optional plain-HTTP port for `/lists/*` and the LAN CA root.",
-            "format": "uint16",
-            "maximum": 65535,
-            "minimum": 0,
+            "description": "PEM certificate chain for `web.tls = file`.",
             "type": [
-              "integer",
+              "string",
               "null"
             ],
             "x-picket": {
@@ -20626,7 +20770,7 @@
           },
           "port": {
             "default": 8443,
-            "description": "The web port (UI, UI API, lists, `/healthz`, `/metrics`).",
+            "description": "The administration port: the UI, the UI API and `/healthz`.",
             "format": "uint16",
             "maximum": 65535,
             "minimum": 0,
@@ -20648,6 +20792,7 @@
           "tls": {
             "$ref": "#/components/schemas/WebTls",
             "default": "managed",
+            "description": "TLS of every HTTPS port: administration, downloads and metrics.",
             "x-picket": {
               "applies": "restart"
             }

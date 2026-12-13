@@ -387,6 +387,7 @@ function lancaView(s: DemoState, n: Network, now: number) {
     clock_synced: true,
     created_at: iso(n.root.createdAt),
     download: "/lanca/ca.crt",
+    pem: n.root.pem,
     fingerprint: n.root.fingerprint,
     zones: n.root.zones,
     listeners: listenerCerts(s, n, now),

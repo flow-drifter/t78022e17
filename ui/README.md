@@ -174,7 +174,7 @@ shows up in the UI after this step without UI code.
   this browser gets the new root; a `200` naming the same root says nothing changed. The warning
   and the done alert say devices fail as soon as their edge re-issues, and, with `web.tls`
   managed, that this browser loses the page on its next connection (install the root now, or get
-  it over `web.http_port`). No other settings form sends the zones, and "Keep my changes" never
+  it over `downloads.http_port`). No other settings form sends the zones, and "Keep my changes" never
   merges them.
 - Config export and restore: one export and one restore at a time (`409`), a document of at most
   1 GiB (`413`; a larger file is refused before it is sent), room on the data disk (`507`), and

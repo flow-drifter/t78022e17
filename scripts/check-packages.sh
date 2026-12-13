@@ -818,7 +818,7 @@ core_lifecycle() {
 	as_root systemctl restart picket-core.service
 	check "core back after placing the extension builds" wait_core 60
 	xpi=$(basename "$(ls "$out"/extension/*.xpi)")
-	check "GET /browser-extension/$xpi is the packaged build" same_body "https://127.0.0.1:8443/browser-extension/$xpi" "$out/extension/$xpi"
+	check "GET /browser-extension/$xpi is the packaged build" same_body "https://127.0.0.1:8444/browser-extension/$xpi" "$out/extension/$xpi"
 
 	identity=$(as_root /usr/bin/picket-core identity --data-dir /var/lib/picket-core)
 	check "core identity readable" test -n "$identity"

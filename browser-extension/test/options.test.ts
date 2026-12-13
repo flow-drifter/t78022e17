@@ -33,7 +33,7 @@ describe('setup', () => {
     });
     expect($<HTMLInputElement>('core-url').value).toBe('https://core.home.arpa:8443/');
     expect($<HTMLInputElement>('detection').checked).toBe(true);
-    expect($<HTMLInputElement>('list-base').value).toBe('https://core.home.arpa:8443');
+    expect($<HTMLInputElement>('list-base').value).toBe('https://core.home.arpa:8444');
     expect($('update-link-row').hidden).toBe(false);
     expect($('update-none').hidden).toBe(true);
     expect($<HTMLAnchorElement>('update-link').href).toBe('https://core.home.arpa:8443/browser-extension');
@@ -219,9 +219,9 @@ describe('blocked sub-resource detection', () => {
 
 describe('browser lists', () => {
   it('builds the list URLs core serves', () => {
-    const base = 'https://core.home.arpa:8443/ui';
-    expect(listUrl('not_covered_by_dns', 'kids', base)).toEqual({ ok: true, url: 'https://core.home.arpa:8443/lists/profiles/kids.txt' });
-    expect(listUrl('all', 'kids', base)).toEqual({ ok: true, url: 'https://core.home.arpa:8443/lists/profiles/kids-all.txt' });
+    const base = 'https://core.home.arpa:8444/ui';
+    expect(listUrl('not_covered_by_dns', 'kids', base)).toEqual({ ok: true, url: 'https://core.home.arpa:8444/lists/profiles/kids.txt' });
+    expect(listUrl('all', 'kids', base)).toEqual({ ok: true, url: 'https://core.home.arpa:8444/lists/profiles/kids-all.txt' });
     expect(listUrl('bundle', 'block-common', 'http://core.home.arpa:8080')).toEqual({ ok: true, url: 'http://core.home.arpa:8080/lists/block-common.txt' });
     expect(listUrl('all', 'kids-all', base).ok).toBe(false);
     expect(listUrl('bundle', 'x-all', base).ok).toBe(true);
@@ -236,7 +236,7 @@ describe('browser lists', () => {
     const e = env();
     startOptions(e);
     await vi.waitFor(() => {
-      expect($<HTMLInputElement>('list-base').value).toBe('https://core.home.arpa:8443');
+      expect($<HTMLInputElement>('list-base').value).toBe('https://core.home.arpa:8444');
     });
     const id = $<HTMLInputElement>('list-id');
     id.value = 'kids';
@@ -245,16 +245,16 @@ describe('browser lists', () => {
     expect($<HTMLSelectElement>('list-kind').value).toBe('all');
     expect($('list-kind-hint').textContent).toBe(LIST_HINTS.all);
     expect($('list-kind-hint').textContent).toContain('only by DNS');
-    expect($<HTMLInputElement>('list-url').value).toBe('https://core.home.arpa:8443/lists/profiles/kids-all.txt');
+    expect($<HTMLInputElement>('list-url').value).toBe('https://core.home.arpa:8444/lists/profiles/kids-all.txt');
     const kind = $<HTMLSelectElement>('list-kind');
     kind.value = 'not_covered_by_dns';
     kind.dispatchEvent(new Event('change'));
-    expect($<HTMLInputElement>('list-url').value).toBe('https://core.home.arpa:8443/lists/profiles/kids.txt');
+    expect($<HTMLInputElement>('list-url').value).toBe('https://core.home.arpa:8444/lists/profiles/kids.txt');
     expect($('list-kind-hint').textContent).toContain('behind core');
     kind.value = 'all';
     kind.dispatchEvent(new Event('change'));
     $('copy-url').click();
-    expect(e.copy).toHaveBeenCalledWith('https://core.home.arpa:8443/lists/profiles/kids-all.txt');
+    expect(e.copy).toHaveBeenCalledWith('https://core.home.arpa:8444/lists/profiles/kids-all.txt');
     id.value = 'kids-all';
     id.dispatchEvent(new Event('input'));
     expect($<HTMLInputElement>('list-url').value).toBe('');

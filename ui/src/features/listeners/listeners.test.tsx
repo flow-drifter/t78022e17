@@ -452,7 +452,7 @@ describe("a listener's page", () => {
     };
     const edge = {
       ...EDGE,
-      firewall: { ack_wait_ms: 20, always_reachable: [], exempt_sources: [], interfaces: [{ name: "br0", mode: "monitor" }, { name: "br50", mode: "monitor" }] },
+      firewall: { ack_wait_ms: 20, interfaces: [{ name: "br0", mode: "monitor" }, { name: "br50", mode: "monitor" }] },
     };
     networkCore({ edges: [edge], statuses: { [EDGE_ID]: edgeStatus({ interfaces: many }) } });
     renderApp("/listeners/doh-lan");

@@ -810,7 +810,8 @@ export type BrowserExtensionBuild = {
      */
     file: string;
     /**
-     * Where to download it: `/browser-extension/<file>` (open, no session).
+     * Where to download it on the downloads port (`services.downloads` in GET identity):
+     * `/browser-extension/<file>` (open, no session).
      */
     path: string;
     /**
@@ -898,7 +899,8 @@ export type BundleDetail = {
      */
     attempt: number;
     /**
-     * The browser list's URL path, when the bundle has one.
+     * The browser list's URL path on the downloads port (`services` in GET identity), when the
+     * bundle has one.
      */
     browser_list?: string | null;
     /**
@@ -949,7 +951,8 @@ export type BundleDetail = {
     previous: Previous;
     purpose: string;
     /**
-     * The Suricata rules file's URL path, when the bundle has `suricata` feeds.
+     * The Suricata rules file's URL path on the downloads port, when the bundle has `suricata`
+     * feeds.
      */
     rules_file?: string | null;
     /**
@@ -1050,7 +1053,8 @@ export type BundleStatus = {
      */
     attempt: number;
     /**
-     * The browser list's URL path, when the bundle has one.
+     * The browser list's URL path on the downloads port (`services` in GET identity), when the
+     * bundle has one.
      */
     browser_list?: string | null;
     /**
@@ -1087,7 +1091,8 @@ export type BundleStatus = {
     previous: Previous;
     purpose: string;
     /**
-     * The Suricata rules file's URL path, when the bundle has `suricata` feeds.
+     * The Suricata rules file's URL path on the downloads port, when the bundle has `suricata`
+     * feeds.
      */
     rules_file?: string | null;
     /**
@@ -2056,6 +2061,25 @@ export type DnssecSettings = {
 };
 
 export type DomainsAs = 'exact' | 'subdomains';
+
+/**
+ * The downloads port: what devices and browsers fetch without signing in.
+ */
+export type DownloadsSettings = {
+    /**
+     * The address the downloads ports listen on; none (the default) listens on every address.
+     */
+    bind?: string | null;
+    /**
+     * Optional plain-HTTP port for `/lists*` and the LAN CA root only, for devices that don't
+     * trust the LAN CA yet.
+     */
+    http_port?: number | null;
+    /**
+     * The downloads port (`web.tls`): browser lists, the LAN CA root and the browser extension.
+     */
+    port?: number;
+};
 
 export type Dropped = {
     /**
@@ -3720,7 +3744,8 @@ export type IdentityInfo = {
     fingerprint: string;
     instance_id: string;
     /**
-     * The current root's download path (also on the plain-HTTP port when set).
+     * The current root's download path on the downloads port (`services.downloads`; also on
+     * `services.downloads_http` when set).
      */
     lanca_download: string;
     /**
@@ -3737,6 +3762,10 @@ export type IdentityInfo = {
      * change applies at the next start): credentials cross the network in clear.
      */
     plain_http: boolean;
+    /**
+     * The service ports this run listens on, to link downloads and the metrics export.
+     */
+    services: ServiceUrls;
     /**
      * When this core process started (A-51): no delay that core counts itself (an edge
      * offline, a condition it watches) is counted from before it.
@@ -4204,7 +4233,8 @@ export type LancaView = {
      */
     created_at?: string | null;
     /**
-     * The current root's download path (also on the plain-HTTP port when set).
+     * The current root's download path on the downloads port (`services.downloads` in GET
+     * identity; also on `services.downloads_http` when set).
      */
     download: string;
     /**
@@ -4219,6 +4249,11 @@ export type LancaView = {
      * doesn't wait for these: an offline edge re-issues when it reconnects.
      */
     listeners: Array<ListenerCertView>;
+    /**
+     * The current root's certificate, PEM: the page that rotates the root takes the new one from
+     * the answer to its change, the administration port serving no download.
+     */
+    pem: string;
     /**
      * `lanca.zones`: the zones the current root signs names under.
      */
@@ -4490,11 +4525,6 @@ export type ListingSummary = {
 };
 
 export type ListsSettings = {
-    /**
-     * Networks that may fetch browser lists, the LAN CA root and the extension downloads. Their
-     * address ranges apply (MAC addresses don't). Default: everyone.
-     */
-    allow_networks?: Array<NetworkRef>;
     /**
      * The most often a DNS change rebuilds a profile's pruned browser list.
      */
@@ -5182,12 +5212,22 @@ export type MatcherStage = {
  */
 export type MetricSeries = 'queries' | 'by_decision.allow' | 'by_decision.block' | 'by_decision.rewrite' | 'by_decision.refused' | 'by_decision.servfail' | 'rejected' | 'refused' | 'cache_hits' | 'cache_misses' | 'stale_served' | 'latency_us' | 'panics' | 'fw_ack_late' | 'fw_servfail' | 'upstream.queries' | 'upstream.hedges' | 'upstream.rtt_ms' | 'upstream.errors' | 'upstream.invalid' | 'upstream.scrubbed' | 'lookups.calls' | 'lookups.call_ms' | 'lookups.timeouts' | 'lookups.late' | 'lookups.errors' | 'lookups.rejected' | 'lookups.breaker_open' | 'lookups.paused' | 'lookups.cache_hits' | 'lookups.set_hits' | 'lookups.cache_misses' | 'lookups.evictions' | 'lookups.entries' | 'lookups.bytes' | 'lookups.inflight' | 'cold.blocks' | 'cold.unchecked' | 'cold.page_reads' | 'spool.bytes' | 'spool.oldest_ts' | 'logs.dropped' | 'rss' | 'bundle_mem' | 'mem_available' | 'cpu_ms.edge' | 'cpu_ms.helper' | 'cgroup_mem.unit' | 'cgroup_mem.helper_rss' | 'disk.data_dir.used' | 'disk.data_dir.free' | 'disk.ssd_dir.used' | 'disk.ssd_dir.free' | 'disk.data_dir.size' | 'disk.data_dir.reserved' | 'disk.ssd_dir.size' | 'disk.ssd_dir.reserved' | 'disk.data_dir.floor' | 'disk.ssd_dir.floor' | 'disk.ssd_dir.parts' | 'host_mem_size' | 'host_swap_size' | 'host_swap_used' | 'host_zram_mem_used' | 'host_cpu_busy_ratio' | 'host_cpu_count' | 'cgroup_mem_limit' | 'cgroup_cpu_throttled_ms' | 'fw.entries' | 'fw.max' | 'fw.rejects' | 'fw.mon_rejects' | 'log_records' | 'log_dropped' | 'log_answer_missing' | 'log_checks' | 'queries_by_transport' | 'activations_failed' | 'fw_repairs' | 'tls_refused_unlogged' | 'fw_drift' | 'convergence_lag_s' | 'feed_checks' | 'feed_records_added' | 'feed_records_deleted' | 'feed_records' | 'feed_parse_errors' | 'feed_held_runs' | 'lookup_calls' | 'lookup_timeouts' | 'lookup_errors' | 'lookup_rejected' | 'lookup_verdicts' | 'lookup_dropped' | 'lookup_queue' | 'lookup_breaker_open' | 'lookup_paused' | 'rechecks' | 'recheck_blocks' | 'lookup_call_ms' | 'queue_depth' | 'queue_dropped' | 'verdict_set_deltas' | 'verdict_set_bases' | 'verdict_set_records' | 'verdict_set_overlay_bytes' | 'feed_hits' | 'trial_would_block' | 'retro_hits' | 'wire_mismatch' | 'cold_missed_blocks' | 'attribution_self_checks' | 'evidence_bytes' | 'analysis_skipped' | 'dnssec_results' | 'dnssec_fallback' | 'dnssec_answers' | 'dnssec_coverage' | 'dnssec_dropped' | 'crosscheck' | 'core_rss' | 'core_cpu_ms' | 'core_disk_used' | 'core_disk_free' | 'core_disk_size' | 'core_host_mem_size' | 'core_host_mem_available' | 'core_host_swap_size' | 'core_host_swap_used' | 'core_host_zram_mem_used' | 'core_host_cpu_busy_ratio' | 'core_host_cpu_count' | 'core_cgroup_mem_limit' | 'db_bytes' | 'store_bytes' | 'core_db_maintenance' | 'job_ms';
 
+/**
+ * The Prometheus export (`GET /metrics`) on a port of its own.
+ */
 export type MetricsSettings = {
     /**
-     * Networks that may read `GET /metrics`; none (the default) turns the export off. Their
-     * address ranges apply (MAC addresses don't).
+     * The address the metrics port listens on; none (the default) listens on every address.
      */
-    allow_networks?: Array<NetworkRef>;
+    bind?: string | null;
+    /**
+     * Off (the default): no metrics port listens at all.
+     */
+    enabled?: boolean;
+    /**
+     * The metrics port (`web.tls`), serving `/metrics` only.
+     */
+    port?: number;
 };
 
 /**
@@ -7773,6 +7813,27 @@ export type SelfTestView = {
 };
 
 /**
+ * The base URLs of the service ports this run listens on, for the UI to link downloads and the
+ * metrics export (`GET identity`). Paths the API gives for downloads (`/lists/…`,
+ * `/lanca/ca.crt`, `/browser-extension/…`) are relative to `downloads` (lists and the LAN CA
+ * root also to `downloads_http`).
+ */
+export type ServiceUrls = {
+    /**
+     * The downloads port: `https://<host>:<downloads.port>` (`http://` while `web.tls` is off).
+     */
+    downloads?: string | null;
+    /**
+     * The plain-HTTP downloads port, when `downloads.http_port` is set.
+     */
+    downloads_http?: string | null;
+    /**
+     * The metrics export (`…/metrics`), when `metrics.enabled` is set.
+     */
+    metrics?: string | null;
+};
+
+/**
  * A connected session, for display.
  */
 export type SessionInfo = {
@@ -7824,6 +7885,7 @@ export type Settings = {
      */
     default_profile?: string | null;
     dnssec?: DnssecSettings;
+    downloads?: DownloadsSettings;
     edge_api?: EdgeApiSettings;
     edges?: EdgesSettings;
     feeds?: FeedsSettings;
@@ -7910,6 +7972,24 @@ export type SettingsPatch = {
          */
         max_per_minute?: number | null;
     };
+    /**
+     * The downloads port: what devices and browsers fetch without signing in.
+     */
+    downloads?: {
+        /**
+         * The address the downloads ports listen on; none (the default) listens on every address.
+         */
+        bind?: string | null | null;
+        /**
+         * Optional plain-HTTP port for `/lists*` and the LAN CA root only, for devices that don't
+         * trust the LAN CA yet.
+         */
+        http_port?: number | null | null;
+        /**
+         * The downloads port (`web.tls`): browser lists, the LAN CA root and the browser extension.
+         */
+        port?: number | null;
+    };
     edge_api?: {
         /**
          * The edge API port (mTLS).
@@ -7948,11 +8028,6 @@ export type SettingsPatch = {
     };
     lists?: {
         /**
-         * Networks that may fetch browser lists, the LAN CA root and the extension downloads. Their
-         * address ranges apply (MAC addresses don't). Default: everyone.
-         */
-        allow_networks?: Array<NetworkRef> | null;
-        /**
          * A duration such as 30s, 2m, 24h, 7d or 1w
          */
         profile_recheck_interval?: Duration | null;
@@ -7963,12 +8038,22 @@ export type SettingsPatch = {
          */
         verdict_delta_s?: number | null;
     };
+    /**
+     * The Prometheus export (`GET /metrics`) on a port of its own.
+     */
     metrics?: {
         /**
-         * Networks that may read `GET /metrics`; none (the default) turns the export off. Their
-         * address ranges apply (MAC addresses don't).
+         * The address the metrics port listens on; none (the default) listens on every address.
          */
-        allow_networks?: Array<NetworkRef> | null;
+        bind?: string | null | null;
+        /**
+         * Off (the default): no metrics port listens at all.
+         */
+        enabled?: boolean | null;
+        /**
+         * The metrics port (`web.tls`), serving `/metrics` only.
+         */
+        port?: number | null;
     };
     resolver?: Resolver | null;
     /**
@@ -8040,18 +8125,14 @@ export type SettingsPatch = {
          */
         addresses?: Array<string> | null;
         /**
-         * Networks that may reach the UI, the UI API and `/healthz`; everything else is refused.
-         * Their address ranges apply (MAC addresses don't). Default: everyone.
+         * The address the administration port listens on; none (the default) listens on every
+         * address. Who may reach it is the network's to decide (a firewall, a Core VLAN).
          */
-        allow_networks?: Array<NetworkRef> | null;
+        bind?: string | null | null;
         /**
          * PEM certificate chain for `web.tls = file`.
          */
         cert_file?: string | null | null;
-        /**
-         * Optional plain-HTTP port for `/lists*` and the LAN CA root.
-         */
-        http_port?: number | null | null;
         /**
          * PEM private key for `web.tls = file`.
          */
@@ -8061,7 +8142,7 @@ export type SettingsPatch = {
          */
         names?: Array<string> | null;
         /**
-         * The web port (UI, UI API, lists, `/healthz`, `/metrics`).
+         * The administration port: the UI, the UI API and `/healthz`.
          */
         port?: number | null;
         /**
@@ -9158,18 +9239,14 @@ export type WebSettings = {
      */
     addresses?: Array<string>;
     /**
-     * Networks that may reach the UI, the UI API and `/healthz`; everything else is refused.
-     * Their address ranges apply (MAC addresses don't). Default: everyone.
+     * The address the administration port listens on; none (the default) listens on every
+     * address. Who may reach it is the network's to decide (a firewall, a Core VLAN).
      */
-    allow_networks?: Array<NetworkRef>;
+    bind?: string | null;
     /**
      * PEM certificate chain for `web.tls = file`.
      */
     cert_file?: string | null;
-    /**
-     * Optional plain-HTTP port for `/lists*` and the LAN CA root.
-     */
-    http_port?: number | null;
     /**
      * PEM private key for `web.tls = file`.
      */
@@ -9179,7 +9256,7 @@ export type WebSettings = {
      */
     names?: Array<string>;
     /**
-     * The web port (UI, UI API, lists, `/healthz`, `/metrics`).
+     * The administration port: the UI, the UI API and `/healthz`.
      */
     port?: number;
     /**
@@ -9193,6 +9270,9 @@ export type WebSettings = {
      * it out at its next request.
      */
     session_lifetime?: Duration;
+    /**
+     * TLS of every HTTPS port: administration, downloads and metrics.
+     */
     tls?: WebTls;
 };
 
@@ -18318,6 +18398,7 @@ export interface components {
     DnssecResultPage: DnssecResultPage;
     DnssecSettings: DnssecSettings;
     DomainsAs: DomainsAs;
+    DownloadsSettings: DownloadsSettings;
     Dropped: Dropped;
     DryRun: DryRun;
     Duration: Duration;
@@ -18635,6 +18716,7 @@ export interface components {
     SecretView: SecretView;
     SecretViewPage: SecretViewPage;
     SelfTestView: SelfTestView;
+    ServiceUrls: ServiceUrls;
     SessionInfo: SessionInfo;
     SessionView: SessionView;
     Settings: Settings;

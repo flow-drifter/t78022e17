@@ -18,7 +18,7 @@ describe("browser extension builds (GET browser-extension)", () => {
     expect(await screen.findAllByText("Version 0.1.0, 50.0 KiB", undefined, T)).toHaveLength(2);
     const links = screen.getAllByRole("link", { name: /Download/ });
     expect(links).toHaveLength(1);
-    expect(links[0]).toHaveAttribute("href", build.path);
+    expect(links[0]).toHaveAttribute("href", "https://core.example:8444" + build.path);
     expect(safePath("/browser-extension/a.zip", "a.zip")).toBe("/browser-extension/a.zip");
     expect(safePath("/browser-extension/../a.zip", "../a.zip")).toBeNull();
     expect(safePath("/browser-extension/b.zip", "a.zip")).toBeNull();

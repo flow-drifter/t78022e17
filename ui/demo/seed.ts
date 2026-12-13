@@ -2,7 +2,7 @@
 // review the UI without a core: three edges (one offline), profiles and clients, devices, a day of
 // queries, a held feed update, new feeds to review and open alerts. Times are relative to the
 // moment the demo starts, so ranges and "last seen" read naturally.
-import type { Alert, BundleDef, ClientDef, EdgeView, FeedDef, LogRecord, NetworkDef, NetworkRef, ProfileDef, SeenDevice } from "../src/api/types";
+import type { Alert, BundleDef, ClientDef, EdgeView, FeedDef, LogRecord, NetworkDef, ProfileDef, SeenDevice } from "../src/api/types";
 import { placeholderBuilds, type DemoBuild } from "./extension";
 import { initInvestigate } from "./investigate";
 
@@ -228,9 +228,9 @@ function edge(template: EdgeView, id: string, name: string, platform: "unifi" | 
 }
 
 /** What an edge's own settings cover, by interface name: the destination firewall and, on UniFi, the port-53 redirect. */
-function covers(fw: [string, "enforce" | "monitor" | "off"][], redirect: string[] | null, reach: NetworkRef[] = [], exempt: NetworkRef[] = []): Partial<EdgeView> {
+function covers(fw: [string, "enforce" | "monitor" | "off"][], redirect: string[] | null): Partial<EdgeView> {
   return {
-    firewall: { ack_wait_ms: 20, always_reachable: reach, exempt_sources: exempt, interfaces: fw.map(([name, mode]) => ({ name, mode })) },
+    firewall: { ack_wait_ms: 20, interfaces: fw.map(([name, mode]) => ({ name, mode })) },
     unifi: { redirect: redirect ? { interfaces: redirect, ipv6: true } : null },
   } as Partial<EdgeView>;
 }
@@ -253,7 +253,7 @@ export function seed(fixtures: Fixtures, now = Date.now()): DemoState {
   const edges = [
     // Home's firewall covers a network it no longer reports (br40).
     // Its firewall lets everyone reach the NAS and printers, and doesn't check the IoT devices.
-    edge(edgeT, "e-home", "Home gateway", "unifi", true, now - 20_000, covers([["br0", "enforce"], ["br20", "monitor"], ["br40", "monitor"]], ["br0", "br20"], [{ network: "nas-printers" }], [{ network: "iot" }])),
+    edge(edgeT, "e-home", "Home gateway", "unifi", true, now - 20_000, covers([["br0", "enforce"], ["br20", "monitor"], ["br40", "monitor"]], ["br0", "br20"])),
     edge(edgeT, "e-office", "Office", "debian", true, now - 35_000, covers([["eth0", "monitor"]], null)),
     edge(edgeT, "e-cabin", "Cabin", "unifi", false, now - 3 * HOUR - 12 * MIN, covers([["br0", "enforce"]], ["br0"])),
   ];

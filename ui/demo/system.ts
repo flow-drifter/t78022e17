@@ -235,7 +235,7 @@ function patched(st: SystemState, path: string, current: Rec | undefined, fresh:
 /** What core refuses of a settings patch, as far as the demo checks: a port out of range. */
 function settingsIssues(patch: Rec) {
   const issues: unknown[] = [];
-  for (const key of ["web.port", "web.http_redirect_port", "edge_api.port"]) {
+  for (const key of ["web.port", "downloads.port", "downloads.http_port", "metrics.port", "edge_api.port"]) {
     const [section, field] = key.split(".");
     const v = (patch[section] as Rec | null | undefined)?.[field];
     if (v === undefined || v === null) continue;

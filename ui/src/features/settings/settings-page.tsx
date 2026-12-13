@@ -31,7 +31,7 @@ const MOVED = new Map<string, "/lan-ca" | "/secrets" | "/history">([
 const OWN_TABS: readonly SettingsTab[] = ["password", "export"];
 
 /** Changes to these can cut this browser off from the page: the save asks first. */
-const LOCK_OUT_KEYS = ["web.names", "web.addresses", "web.tls", "web.cert_file", "web.key_file", "web.port", "web.allow_networks"];
+const LOCK_OUT_KEYS = ["web.names", "web.addresses", "web.tls", "web.cert_file", "web.key_file", "web.port", "web.bind"];
 
 function useSettingsTab(): { tab: SettingsTab; moved: "/lan-ca" | "/secrets" | "/history" | null } {
   const search: { tab?: unknown } = useSearch({ strict: false });
@@ -261,7 +261,7 @@ function SettingsBody({ settings, tab }: { settings: ReturnType<typeof useSettin
             <AlertDialogDescription asChild>
               <div className="space-y-2 text-body text-foreground">
                 <p>You changed: {risky.map((k) => LABELS[k]).join(", ")}.</p>
-                <p>If a value is wrong, this browser can lose access to Picket: by a name or address that is no longer accepted, from an address that is no longer allowed, or after the restart that applies a new port or certificate. The settings can then only be corrected from a browser that still gets in, or on the machine picket-core runs on.</p>
+                <p>If a value is wrong, this browser can lose access to Picket: by a name or address that is no longer accepted, or after the restart that applies a new bind address, port or certificate. The settings can then only be corrected from a browser that still gets in, or on the machine picket-core runs on.</p>
               </div>
             </AlertDialogDescription>
           </AlertDialogHeader>

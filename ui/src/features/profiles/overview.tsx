@@ -7,7 +7,7 @@ import { Explain, Facts, Panel } from "@/components/patterns/page";
 import { SafeText } from "@/components/patterns/text";
 import { TimeAgo } from "@/components/patterns/time";
 import { Button } from "@/components/ui/button";
-import { useBrowserLists, useConfigIssues, useEntities } from "@/api/queries";
+import { useIdentity, useBrowserLists, useConfigIssues, useEntities } from "@/api/queries";
 import type { BrowserListView, ProfileDef } from "@/api/types";
 import { formatCompact, formatNumber } from "@/lib/format";
 import { BROWSER_LIST_NOTE, BROWSER_LIST_VARIANTS, PROFILE_REASON } from "@/lib/terms";
@@ -193,6 +193,7 @@ function listCounts(l: BrowserListView): string | null {
 }
 
 function BrowserLists({ profile }: { profile: ProfileDef }) {
+  const downloads = useIdentity().data?.services.downloads;
   const lists = useBrowserLists();
   if (!profile.browser_list?.enabled) return null;
   return (
@@ -210,7 +211,7 @@ function BrowserLists({ profile }: { profile: ProfileDef }) {
                 <p className="text-small text-muted-foreground">{variant.who}</p>
                 {l ? (
                   <>
-                    <CopyValue value={`${window.location.origin}${l.url}`} label={`Copy the address of the list ${variant.name}`} />
+                    {downloads ? <CopyValue value={`${downloads}${l.url}`} label={`Copy the address of the list ${variant.name}`} /> : "Download address unavailable"}
                     <p className="text-small text-muted-foreground">
                       Written <TimeAgo value={l.written_at} />
                       {counts ? ` · ${counts}` : ""}
