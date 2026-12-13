@@ -325,15 +325,19 @@ impl Driver {
         disabled: bool,
     ) -> GatewayStatus {
         self.load(b);
+        // Before the edge's first request (a restarted helper) nothing is placed, but a
+        // rollback isn't forgotten: only a request with another setting ends it.
+        if let Some(r) = req
+            && self.latch.as_ref().is_some_and(|l| !l.holds_for(r))
+        {
+            self.latch = None;
+            self.store_latch(b);
+        }
         let req = req.cloned().unwrap_or_default();
         let mut status = GatewayStatus {
             mode: req.mode,
             ..Default::default()
         };
-        if self.latch.as_ref().is_some_and(|l| !l.holds_for(&req)) {
-            self.latch = None;
-            self.store_latch(b);
-        }
         let mut mode = req.mode;
         let mut allow = true;
         if disabled && mode != GatewayMode::Off {
