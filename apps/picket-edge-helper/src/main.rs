@@ -72,6 +72,21 @@ enum Command {
         #[arg(long, default_value = DEFAULT_SOCKET)]
         socket: PathBuf,
     },
+    /// Local DNS recovery without core or the UniFi controller: `on` lets port-53 traffic skip
+    /// every nat rule (UniFi's and Picket's DNS redirects included) until `off` (kept across
+    /// restarts).
+    DnsBypass {
+        #[arg(value_enum)]
+        state: OnOff,
+        #[arg(long, default_value = DEFAULT_SOCKET)]
+        socket: PathBuf,
+    },
+}
+
+#[derive(Clone, Copy, Debug, clap::ValueEnum)]
+enum OnOff {
+    On,
+    Off,
 }
 
 /// Where `run`'s diagnostic lines go when stderr isn't a terminal: the edge's relay socket, else
@@ -165,6 +180,13 @@ fn main() -> ExitCode {
         } => run(&state_dir, &socket, &edge_user, socket_group.as_deref(), platform),
         Command::Disable { socket } => control(&socket, "disable"),
         Command::Enable { socket } => control(&socket, "enable"),
+        Command::DnsBypass { state, socket } => control(
+            &socket,
+            match state {
+                OnOff::On => picket_api::helper::kind::DNS_BYPASS_ON,
+                OnOff::Off => picket_api::helper::kind::DNS_BYPASS_OFF,
+            },
+        ),
     };
     match res {
         Ok(()) => ExitCode::SUCCESS,
@@ -188,7 +210,11 @@ fn control(socket: &Path, what: &str) -> anyhow::Result<()> {
     } else {
         "enabled"
     };
-    println!("firewall {state}; rules_ok={}", r.rules_ok);
+    println!(
+        "firewall {state}; dns bypass {}; rules_ok={}",
+        if r.conditions.dns_bypass { "on" } else { "off" },
+        r.rules_ok
+    );
     if !r.pending.is_empty() {
         println!("pending (retried every 2 s): {}", r.pending.join(", "));
     }

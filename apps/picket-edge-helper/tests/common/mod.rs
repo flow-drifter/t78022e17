@@ -147,7 +147,7 @@ pub fn req(list: &[(&str, FwMode)]) -> ApplyRequest {
         interfaces: ifs(list),
         always_reachable: vec![],
         exempt: vec![],
-        redirect: None,
+        redirect: vec![],
     }
 }
 

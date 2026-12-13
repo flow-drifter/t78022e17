@@ -76,6 +76,10 @@ pub struct State {
     /// overlapping a little. Another generation starts afresh.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub unifi_topology_cursor: Option<TopologyCursor>,
+    /// The port-53 NAT rules Picket owns on the controller (#729 §5, [`crate::controller::nat`]),
+    /// by intent key: the rule's id, or the marker of a create that may be under way.
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub unifi_nat: std::collections::BTreeMap<String, crate::controller::nat::Owned>,
     /// Fields this release doesn't know, kept as they were: an edge rolled back to N−1 and
     /// forward again keeps what N wrote (README §2 Compatibility).
     #[serde(flatten)]

@@ -69,6 +69,8 @@ struct Site {
     tags: Option<Vec<Value>>,
     /// The event list (`stat/event`), newest first; `None`: none (404).
     events: Option<Vec<Value>>,
+    /// `None`: no v2 `nat` (404).
+    nat: Option<Vec<Value>>,
 }
 
 #[derive(Default)]
@@ -83,6 +85,10 @@ struct State {
     next_id: u32,
     /// Creations answer without the new object's id.
     anonymous_creates: bool,
+    /// The next NAT create is made but answered 502 (an answer lost on the way).
+    lose_nat_create: bool,
+    /// NAT rules are stored with their destination filter rewritten to any port.
+    nat_rewrite: bool,
 }
 
 struct Fixture {
@@ -269,6 +275,9 @@ async fn handle(req: Request<Incoming>, st: &Mutex<State>) -> Response<Full<Byte
         s.next_id += 1;
         format!("new{}", s.next_id)
     };
+    let nat_id = format!("{:024x}", 0xa000 + s.next_id);
+    let lose = method == Method::POST && path.ends_with("/nat") && std::mem::take(&mut s.lose_nat_create);
+    let rewrite = s.nat_rewrite;
     let legacy_prefix = "/proxy/network/api/s/";
     let v2_prefix = "/proxy/network/v2/api/site/";
     let (site_name, rest, v2) = if let Some(r) = path.strip_prefix(legacy_prefix) {
@@ -343,6 +352,47 @@ async fn handle(req: Request<Incoming>, st: &Mutex<State>) -> Response<Full<Byte
                 None => reply(404, &json!({})),
             }
         }
+        (Method::GET, true, "nat") => match &site.nat {
+            Some(n) => reply(200, &Value::Array(n.clone())),
+            None => reply(404, &json!({})),
+        },
+        (Method::POST, true, "nat") => match &mut site.nat {
+            Some(n) => {
+                let mut o = body.clone();
+                o["_id"] = nat_id.into();
+                o["rule_index"] = n.len().into();
+                if rewrite {
+                    o["destination_filter"]["filter_type"] = "NONE".into();
+                }
+                n.push(o.clone());
+                if lose {
+                    reply(502, &json!({}))
+                } else {
+                    reply(200, &o)
+                }
+            }
+            None => reply(404, &json!({})),
+        },
+        (Method::PUT, true, r) if r.starts_with("nat/") => {
+            let id = r.trim_start_matches("nat/");
+            match site.nat.iter_mut().flatten().find(|x| x["_id"] == id) {
+                Some(x) => {
+                    *x = body.clone();
+                    reply(200, &body)
+                }
+                None => reply(404, &json!({})),
+            }
+        }
+        (Method::DELETE, true, r) if r.starts_with("nat/") => {
+            let id = r.trim_start_matches("nat/").to_owned();
+            match &mut site.nat {
+                Some(n) if n.iter().any(|x| x["_id"] == id.as_str()) => {
+                    n.retain(|x| x["_id"] != id.as_str());
+                    reply(200, &json!({}))
+                }
+                _ => reply(404, &json!({})),
+            }
+        }
         (Method::GET, true, "network-members-groups") => reply(200, &Value::Array(site.groups.clone())),
         (Method::POST, true, "network-members-group") => {
             let mut o = body.clone();
@@ -399,6 +449,7 @@ fn site(id: &str, name: &str, role: &str) -> Site {
         ],
         tags: None,
         events: None,
+        nat: None,
     }
 }
 
@@ -1182,4 +1233,486 @@ async fn topology_follows_each_complete_read_and_resumes() {
         "one request at a time"
     );
     r.shutdown().await;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Port-53 NAT rules (#729 §5)
+
+mod nat_rules {
+    use super::*;
+    use picket_api::unifi_nat::{Family, NatIntent, NatState, RedirectMode};
+    use picket_edge::controller::nat::{self, Owned};
+
+    /// Owned rules kept in memory, as `state.json` keeps them.
+    #[derive(Default)]
+    struct Mem(Mutex<BTreeMap<String, Owned>>, AtomicUsize);
+
+    #[async_trait::async_trait]
+    impl nat::Store for Mem {
+        async fn save(&self, owned: &BTreeMap<String, Owned>) -> Result<(), String> {
+            *self.0.lock().unwrap() = owned.clone();
+            self.1.fetch_add(1, SeqCst);
+            Ok(())
+        }
+    }
+
+    fn ctx(writes: bool, role: Role) -> nat::Context {
+        nat::Context {
+            sites: BTreeMap::from([("s1".to_owned(), "default".to_owned())]),
+            writes,
+            role,
+            now: 1_800_000_000,
+        }
+    }
+
+    fn intent(
+        key: &str,
+        network: &str,
+        family: Family,
+        mode: RedirectMode,
+        target: Option<&str>,
+    ) -> NatIntent {
+        NatIntent {
+            key: key.into(),
+            site: "s1".into(),
+            network: network.into(),
+            family,
+            mode,
+            target: target.map(|t| t.parse().unwrap()),
+        }
+    }
+
+    /// An administrator's rule: port 443 of the Default network to a server.
+    fn admin_rule() -> Value {
+        json!({
+            "_id": "admin1", "type": "DNAT", "description": "web server", "enabled": true,
+            "in_interface": "s1n1", "ip_version": "IPV4", "protocol": "tcp", "ip_address": "192.168.1.50",
+            "port": "443", "destination_filter": {"filter_type": "ADDRESS_AND_PORT", "address": "", "port": "443"},
+            "source_filter": {"filter_type": "NONE"}
+        })
+    }
+
+    async fn with_nat(rules: Vec<Value>) -> Fixture {
+        let mut s = site("s1", "default", "admin");
+        s.nat = Some(rules);
+        Fixture::start(vec![s], Duration::ZERO).await
+    }
+
+    fn rules(f: &Fixture) -> Vec<Value> {
+        f.with(|s| s.sites[0].nat.clone().unwrap_or_default())
+    }
+
+    /// A managed redirect is created, read back, updated in place, left alone when it is right,
+    /// and removed on decommission; the administrator's rule is never touched.
+    #[tokio::test]
+    async fn managed_rules_live_through_create_update_and_decommission() {
+        let f = with_nat(vec![admin_rule()]).await;
+        let cfg = f.config(&["s1"], true);
+        let c = client(&cfg);
+        let store = Mem::default();
+        let v4 = intent(
+            "k4",
+            "s1n2",
+            Family::Ipv4,
+            RedirectMode::Manage,
+            Some("192.168.20.1:53"),
+        );
+        let v6 = intent(
+            "k6",
+            "s1n2",
+            Family::Ipv6,
+            RedirectMode::Manage,
+            Some("[fd20::1]:53"),
+        );
+        let x = ctx(true, Role::Admin);
+
+        let out = nat::reconcile(&c, &x, &[v4.clone(), v6.clone()], BTreeMap::new(), true, &store).await;
+        assert!(!out.retry);
+        for k in ["k4", "k6"] {
+            assert_eq!(
+                out.results[k].state,
+                NatState::Verified,
+                "{k}: {:?}",
+                out.results[k]
+            );
+            assert!(out.results[k].conflicts.is_empty());
+        }
+        let id4 = out.owned["k4"].rule_id.clone().unwrap();
+        assert!(out.owned.values().all(|o| o.marker.is_none()));
+        assert_eq!(*store.0.lock().unwrap(), out.owned, "persisted");
+        let r = rules(&f);
+        assert_eq!(r.len(), 3);
+        assert_eq!(r[0], admin_rule());
+        let mine = r.iter().find(|x| x["_id"] == id4.as_str()).unwrap();
+        assert_eq!(mine["in_interface"], "s1n2");
+        assert_eq!(mine["ip_version"], "IPV4");
+        assert_eq!(mine["protocol"], "tcp_udp");
+        assert_eq!(mine["destination_filter"]["port"], "53");
+        assert_eq!(
+            (mine["ip_address"].as_str(), mine["port"].as_str()),
+            (Some("192.168.20.1"), Some("53"))
+        );
+
+        // Nothing to do: reads only.
+        let before = f.writes_seen().len();
+        let out = nat::reconcile(&c, &x, &[v4.clone(), v6.clone()], out.owned, true, &store).await;
+        assert_eq!(f.writes_seen().len(), before);
+        assert_eq!(out.results["k4"].state, NatState::Verified);
+
+        // A replacement listener on 5353: the same rule, updated in place.
+        let moved = NatIntent {
+            target: Some("192.168.20.1:5353".parse().unwrap()),
+            ..v4.clone()
+        };
+        let out = nat::reconcile(&c, &x, &[moved, v6.clone()], out.owned, true, &store).await;
+        assert_eq!(out.results["k4"].state, NatState::Verified);
+        assert_eq!(out.owned["k4"].rule_id.as_deref(), Some(id4.as_str()));
+        let w = f.writes_seen();
+        assert_eq!(w.last().unwrap().0, Method::PUT);
+        assert!(w.last().unwrap().1.ends_with(&format!("/nat/{id4}")));
+        let r = rules(&f);
+        assert_eq!(r.len(), 3);
+        assert_eq!(
+            r.iter().find(|x| x["_id"] == id4.as_str()).unwrap()["port"],
+            "5353"
+        );
+
+        // Decommission: IPv6 off. Its rule goes, the rest stays.
+        let moved = NatIntent {
+            target: Some("192.168.20.1:5353".parse().unwrap()),
+            ..v4.clone()
+        };
+        let out = nat::reconcile(&c, &x, std::slice::from_ref(&moved), out.owned, true, &store).await;
+        assert!(!out.owned.contains_key("k6"));
+        assert!(!out.results.contains_key("k6"));
+        assert_eq!(rules(&f).len(), 2);
+        assert_eq!(f.writes_seen().last().unwrap().0, Method::DELETE);
+
+        // Every network off: Picket's rules are gone, the administrator's stays as it was.
+        let out = nat::reconcile(&c, &x, &[], out.owned, true, &store).await;
+        assert!(out.owned.is_empty() && out.results.is_empty());
+        assert_eq!(rules(&f), vec![admin_rule()]);
+        assert!(f.writes_seen().iter().all(|(_, p)| !p.contains("admin1")));
+        assert_eq!(f.max_inflight.load(SeqCst), 1, "one request at a time");
+    }
+
+    /// Check mode, writes off and a read-only key read and report but never write.
+    #[tokio::test]
+    async fn check_mode_and_read_only_keys_never_write() {
+        let theirs = json!({
+            "_id": "theirs", "type": "DNAT", "enabled": true, "in_interface": "s1n1", "ip_version": "IPV4",
+            "protocol": "tcp_udp", "ip_address": "192.168.1.1", "port": "53",
+            "destination_filter": {"filter_type": "ADDRESS_AND_PORT", "address": "", "port": "53"},
+            "source_filter": {"filter_type": "NONE"}, "description": "DNS to gateway"
+        });
+        let f = with_nat(vec![admin_rule(), theirs.clone()]).await;
+        let cfg = f.config(&["s1"], true);
+        let c = client(&cfg);
+        let store = Mem::default();
+        let present = intent(
+            "a",
+            "s1n1",
+            Family::Ipv4,
+            RedirectMode::Check,
+            Some("192.168.1.1:53"),
+        );
+        let missing = intent(
+            "b",
+            "s1n2",
+            Family::Ipv4,
+            RedirectMode::Check,
+            Some("192.168.20.1:53"),
+        );
+        let wrong_port = intent(
+            "c",
+            "s1n1",
+            Family::Ipv4,
+            RedirectMode::Check,
+            Some("192.168.1.1:5353"),
+        );
+        let out = nat::reconcile(
+            &c,
+            &ctx(true, Role::Admin),
+            &[present, missing, wrong_port],
+            BTreeMap::new(),
+            true,
+            &store,
+        )
+        .await;
+        assert_eq!(out.results["a"].state, NatState::Present);
+        assert_eq!(out.results["a"].matched.as_deref(), Some("theirs"));
+        assert!(out.owned.is_empty(), "a match is never adopted");
+        assert_eq!(out.results["b"].state, NatState::Missing);
+        assert_eq!(out.results["c"].state, NatState::Conflict);
+        assert_eq!(out.results["c"].conflicts, ["theirs"]);
+
+        let m = intent(
+            "m",
+            "s1n2",
+            Family::Ipv4,
+            RedirectMode::Manage,
+            Some("192.168.20.1:53"),
+        );
+        let out = nat::reconcile(
+            &c,
+            &ctx(false, Role::Admin),
+            std::slice::from_ref(&m),
+            BTreeMap::new(),
+            true,
+            &store,
+        )
+        .await;
+        assert_eq!(out.results["m"].state, NatState::WritesDisabled);
+        let out = nat::reconcile(
+            &c,
+            &ctx(true, Role::ReadOnly),
+            std::slice::from_ref(&m),
+            BTreeMap::new(),
+            true,
+            &store,
+        )
+        .await;
+        assert_eq!(out.results["m"].state, NatState::ReadOnly);
+        assert!(f.writes_seen().is_empty(), "{:?}", f.writes_seen());
+        assert_eq!(store.1.load(SeqCst), 0, "nothing to own");
+        assert_eq!(rules(&f), vec![admin_rule(), theirs]);
+    }
+
+    /// An administrator's rule on the same traffic blocks Picket's writes; one elsewhere doesn't.
+    #[tokio::test]
+    async fn conflicting_rules_block_writes_and_keep_what_picket_owns() {
+        let exclude = json!({
+            "_id": "excl", "type": "DNAT", "exclude": true, "enabled": true, "in_interface": "s1n2",
+            "protocol": "udp", "destination_filter": {"port": "53"}
+        });
+        let f = with_nat(vec![admin_rule(), exclude]).await;
+        let cfg = f.config(&["s1"], true);
+        let c = client(&cfg);
+        let store = Mem::default();
+        let x = ctx(true, Role::Admin);
+        let blocked = intent(
+            "k",
+            "s1n2",
+            Family::Ipv4,
+            RedirectMode::Manage,
+            Some("192.168.20.1:53"),
+        );
+        let free = intent(
+            "j",
+            "s1n1",
+            Family::Ipv4,
+            RedirectMode::Manage,
+            Some("192.168.1.1:53"),
+        );
+        let out = nat::reconcile(&c, &x, &[blocked.clone(), free], BTreeMap::new(), true, &store).await;
+        assert_eq!(out.results["k"].state, NatState::Conflict);
+        assert_eq!(out.results["k"].conflicts, ["excl"]);
+        assert_eq!(
+            out.results["j"].state,
+            NatState::Verified,
+            "port 443 elsewhere is no conflict"
+        );
+        assert_eq!(f.writes_seen().len(), 1);
+
+        // A rule Picket owned before the conflict appeared stays as it is.
+        f.with(|s| s.sites[0].nat.as_mut().unwrap().retain(|r| r["_id"] != "excl"));
+        let out = nat::reconcile(&c, &x, std::slice::from_ref(&blocked), out.owned, true, &store).await;
+        assert_eq!(out.results["k"].state, NatState::Verified);
+        let id = out.owned["k"].rule_id.clone().unwrap();
+        f.with(|s| {
+            s.sites[0].nat.as_mut().unwrap().push(json!({
+                "_id": "later", "type": "DNAT", "enabled": true, "in_interface": "s1n2", "ip_version": "IPV4",
+                "protocol": "tcp_udp", "ip_address": "10.0.0.53", "port": "53", "destination_filter": {"port": "53"}
+            }));
+        });
+        let n = f.writes_seen().len();
+        let out = nat::reconcile(&c, &x, std::slice::from_ref(&blocked), out.owned, true, &store).await;
+        assert_eq!(out.results["k"].state, NatState::Conflict);
+        assert_eq!(out.results["k"].rule_id.as_deref(), Some(id.as_str()));
+        assert_eq!(f.writes_seen().len(), n, "nothing written, nothing removed");
+        assert!(rules(&f).iter().any(|r| r["_id"] == id.as_str()));
+    }
+
+    /// A create whose answer is lost is found by its marker at the next pass, not created twice;
+    /// a rule merely named like Picket's is never taken for it.
+    #[tokio::test]
+    async fn an_interrupted_create_is_found_by_its_marker_never_by_name() {
+        let lookalike = json!({
+            "_id": "lookalike", "type": "DNAT", "enabled": false, "description": "Picket DNS redirect [0000]",
+            "in_interface": "s1n2", "ip_version": "IPV4", "protocol": "tcp_udp", "ip_address": "192.168.20.1",
+            "port": "53", "destination_filter": {"port": "53"}
+        });
+        let f = with_nat(vec![lookalike.clone()]).await;
+        f.with(|s| s.lose_nat_create = true);
+        let cfg = f.config(&["s1"], true);
+        let c = client(&cfg);
+        let store = Mem::default();
+        let x = ctx(true, Role::Admin);
+        let i = intent(
+            "k",
+            "s1n2",
+            Family::Ipv4,
+            RedirectMode::Manage,
+            Some("192.168.20.1:53"),
+        );
+        let out = nat::reconcile(&c, &x, std::slice::from_ref(&i), BTreeMap::new(), true, &store).await;
+        assert_eq!(out.results["k"].state, NatState::Failed);
+        assert!(out.retry);
+        let o = store.0.lock().unwrap()["k"].clone();
+        assert!(
+            o.rule_id.is_none() && o.marker.is_some(),
+            "the marker was saved before the create"
+        );
+        assert_eq!(rules(&f).len(), 2, "the controller made it anyway");
+
+        // A restart: the owned rules come back from the store.
+        let owned = store.0.lock().unwrap().clone();
+        let out = nat::reconcile(&c, &x, std::slice::from_ref(&i), owned, true, &store).await;
+        assert_eq!(
+            out.results["k"].state,
+            NatState::Verified,
+            "{:?}",
+            out.results["k"]
+        );
+        assert_eq!(
+            f.writes_seen().iter().filter(|(m, _)| *m == Method::POST).count(),
+            1
+        );
+        assert_ne!(out.owned["k"].rule_id.as_deref(), Some("lookalike"));
+        assert_eq!(rules(&f)[0], lookalike, "never adopted, never changed");
+    }
+
+    /// A rule Picket owns that was edited or removed outside Picket is put back, in place when it
+    /// still exists.
+    #[tokio::test]
+    async fn drift_is_put_back() {
+        let f = with_nat(vec![]).await;
+        let cfg = f.config(&["s1"], true);
+        let c = client(&cfg);
+        let store = Mem::default();
+        let x = ctx(true, Role::Admin);
+        let i = intent(
+            "k",
+            "s1n2",
+            Family::Ipv4,
+            RedirectMode::Manage,
+            Some("192.168.20.1:53"),
+        );
+        let out = nat::reconcile(&c, &x, std::slice::from_ref(&i), BTreeMap::new(), true, &store).await;
+        let id = out.owned["k"].rule_id.clone().unwrap();
+        f.with(|s| s.sites[0].nat.as_mut().unwrap()[0]["protocol"] = "udp".into());
+        let out = nat::reconcile(&c, &x, std::slice::from_ref(&i), out.owned, true, &store).await;
+        assert_eq!(out.results["k"].state, NatState::Verified);
+        assert!(out.results["k"].drift);
+        assert_eq!(out.owned["k"].rule_id.as_deref(), Some(id.as_str()));
+        assert_eq!(rules(&f)[0]["protocol"], "tcp_udp");
+        f.with(|s| s.sites[0].nat.as_mut().unwrap().clear());
+        let out = nat::reconcile(&c, &x, std::slice::from_ref(&i), out.owned, true, &store).await;
+        assert_eq!(out.results["k"].state, NatState::Verified);
+        assert!(out.results["k"].drift);
+        assert_ne!(out.owned["k"].rule_id.as_deref(), Some(id.as_str()), "recreated");
+    }
+
+    /// An outage keeps the redirect: an intent without a target, or a manifest that didn't parse
+    /// whole, never removes a rule Picket owns.
+    #[tokio::test]
+    async fn outages_and_partial_manifests_keep_owned_rules() {
+        let f = with_nat(vec![]).await;
+        let cfg = f.config(&["s1"], true);
+        let c = client(&cfg);
+        let store = Mem::default();
+        let x = ctx(true, Role::Admin);
+        let i = intent(
+            "k",
+            "s1n2",
+            Family::Ipv4,
+            RedirectMode::Manage,
+            Some("192.168.20.1:53"),
+        );
+        let out = nat::reconcile(&c, &x, std::slice::from_ref(&i), BTreeMap::new(), true, &store).await;
+        let owned = out.owned;
+        let no_target = NatIntent {
+            target: None,
+            ..i.clone()
+        };
+        let out = nat::reconcile(
+            &c,
+            &x,
+            std::slice::from_ref(&no_target),
+            owned.clone(),
+            true,
+            &store,
+        )
+        .await;
+        assert_eq!(out.results["k"].state, NatState::NoTarget);
+        assert_eq!(out.owned, owned);
+        let out = nat::reconcile(&c, &x, &[], owned.clone(), false, &store).await;
+        assert_eq!(out.owned, owned, "no decommission without a whole manifest");
+        // A read-only key can't remove it: cleanup stays pending and says why.
+        let out = nat::reconcile(&c, &ctx(true, Role::ReadOnly), &[], owned.clone(), true, &store).await;
+        assert_eq!(out.results["k"].state, NatState::CleanupPending);
+        assert_eq!(out.owned, owned);
+        assert_eq!(rules(&f).len(), 1);
+        assert_eq!(
+            f.writes_seen()
+                .iter()
+                .filter(|(m, _)| *m == Method::DELETE)
+                .count(),
+            0
+        );
+        // A failed read leaves it too, and is retried.
+        f.with(|s| s.fail.insert("/nat".into(), 500));
+        let out = nat::reconcile(&c, &x, &[], owned.clone(), true, &store).await;
+        assert_eq!(out.results["k"].state, NatState::CleanupPending);
+        assert!(out.retry);
+        assert_eq!(out.owned, owned);
+    }
+
+    /// A controller without the endpoint, and one that stores the rule with another meaning, are
+    /// never reported as protection.
+    #[tokio::test]
+    async fn unsupported_and_rewritten_rules_are_never_verified() {
+        let f = Fixture::start(vec![site("s1", "default", "admin")], Duration::ZERO).await;
+        let cfg = f.config(&["s1"], true);
+        let store = Mem::default();
+        let x = ctx(true, Role::Admin);
+        let i = intent(
+            "k",
+            "s1n2",
+            Family::Ipv4,
+            RedirectMode::Manage,
+            Some("192.168.20.1:53"),
+        );
+        let out = nat::reconcile(
+            &client(&cfg),
+            &x,
+            std::slice::from_ref(&i),
+            BTreeMap::new(),
+            true,
+            &store,
+        )
+        .await;
+        assert_eq!(out.results["k"].state, NatState::Unsupported);
+        assert!(f.writes_seen().is_empty());
+
+        let f = with_nat(vec![]).await;
+        f.with(|s| s.nat_rewrite = true);
+        let cfg = f.config(&["s1"], true);
+        let out = nat::reconcile(
+            &client(&cfg),
+            &x,
+            std::slice::from_ref(&i),
+            BTreeMap::new(),
+            true,
+            &store,
+        )
+        .await;
+        assert_eq!(out.results["k"].state, NatState::Accepted);
+        assert_eq!(out.results["k"].error.as_ref().unwrap().code, code::MISMATCH);
+        assert!(out.retry);
+        assert!(
+            out.owned["k"].rule_id.is_some(),
+            "owned, so it can be fixed or removed"
+        );
+    }
 }

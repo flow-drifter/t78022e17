@@ -23,7 +23,7 @@ use tokio::sync::oneshot;
 use crate::backend::{Backend, SetOp};
 use crate::ipset::{CreateSpec, Elem, SetFamily, SetHeader, SetType};
 use crate::iptables::layout::{self, CatchAll, DNS6, FWD, Found, MON, Platform, Scopes};
-use crate::iptables::model::Table;
+use crate::iptables::model::{Rule, Table};
 use crate::iptables::nat::{IfAddr, redirect_coverage};
 use crate::iptables::plan::{self, IfFinding, Obj, ObjState, Want};
 use crate::iptables::{Family, TableName};
@@ -41,6 +41,8 @@ const MAX_LIST_SET_DEPTH: usize = 4;
 const MAX_LIST_SET_MEMBERS: usize = 64;
 /// Full comparison of the static and exempt sets' contents at least this often.
 const STATIC_FULL_CHECK: Duration = Duration::from_secs(60);
+/// The nat chain of the local DNS bypass ([`Engine::dns_bypass`]).
+pub const BYPASS: &str = "PICKET-DNSBYPASS";
 /// The DNSFILTER check reads the nat table at least this often even without a redirect
 /// (edge-unifi.md §7: "at start and every minute").
 const NAT_CHECK: Duration = Duration::from_secs(60);
@@ -158,6 +160,8 @@ pub struct Engine<B: Backend> {
     /// The current failure has been logged.
     persist_logged: bool,
     disabled: bool,
+    /// The local DNS bypass is wanted ([`Engine::dns_bypass`]).
+    dns_bypass: bool,
     /// When each object (internal key) was last seen in place.
     last_ok: HashMap<String, Duration>,
     counter_last: HashMap<(Family, &'static str), u64>,
@@ -171,7 +175,10 @@ pub struct Engine<B: Backend> {
     dns6_reached: Result<BTreeMap<String, bool>, String>,
     /// The gateway's addresses and when they were read.
     addrs: Option<(Duration, Vec<IfAddr>)>,
-    dnsfilter_nat: bool,
+    /// Per family, whether its last readable nat table, and its last readable filter table,
+    /// showed UniFi's DNSFILTER. A family whose read fails keeps its last finding.
+    dnsfilter_nat: BTreeMap<Family, bool>,
+    dnsfilter_filter: BTreeMap<Family, bool>,
     findings: BTreeMap<Family, Vec<IfFinding>>,
     /// Each family's local destinations, read on every pass with its table; a family whose table
     /// can't be read has none (they would be stale).
@@ -220,12 +227,14 @@ impl<B: Backend> Engine<B> {
             desired: Desired::default(),
             has_rules: false,
             disabled: false,
+            dns_bypass: false,
             last_ok: HashMap::new(),
             counter_last: HashMap::new(),
             redirect_cov: BTreeMap::new(),
             dns6_reached: Ok(BTreeMap::new()),
             addrs: None,
-            dnsfilter_nat: false,
+            dnsfilter_nat: BTreeMap::new(),
+            dnsfilter_filter: BTreeMap::new(),
             findings: BTreeMap::new(),
             local_dst: BTreeMap::new(),
             shadowed: BTreeMap::new(),
@@ -319,6 +328,7 @@ impl<B: Backend> Engine<B> {
             }
         };
         self.disabled = file.disabled;
+        self.dns_bypass = file.dns_bypass;
         if let Some(req) = file.apply {
             match Desired::from_request(&req) {
                 Ok(d) => {
@@ -334,6 +344,7 @@ impl<B: Backend> Engine<B> {
         let f = RulesFile {
             version: RulesFile::VERSION,
             disabled: self.disabled,
+            dns_bypass: self.dns_bypass,
             apply: self.has_rules.then(|| self.desired.to_request()),
         };
         let bytes = serde_json::to_vec(&f).map_err(|e| e.to_string())?;
@@ -378,6 +389,85 @@ impl<B: Backend> Engine<B> {
         let rep = self.pass(Mode::Apply);
         tracing::warn!("firewall disabled: Picket's jumps removed until enable");
         self.response(rep)
+    }
+
+    /// `dns-bypass on|off` (local recovery, root only): with it on, every port-53 packet skips
+    /// the nat table's `PREROUTING` rules (UniFi's DNS redirects, Picket's managed ones
+    /// included) through `PICKET-DNSBYPASS`, kept first in both families; off removes it. Needs
+    /// neither core nor the controller, and no redirect check passes while it is on.
+    pub fn dns_bypass(&mut self, on: bool) -> ApplyResponse {
+        self.dns_bypass = on;
+        self.persist_due = true;
+        self.last_emitted = None;
+        let rep = self.pass(Mode::Apply);
+        if on {
+            tracing::warn!("DNS bypass on: port-53 traffic skips every nat rule until `dns-bypass off`");
+        } else {
+            tracing::info!("DNS bypass off");
+        }
+        self.response(rep)
+    }
+
+    /// Keeps `PICKET-DNSBYPASS` first in `f`'s nat `PREROUTING` while the bypass is on, and gone
+    /// while it is off. `t`: the table as just read. Returns whether it changed the table.
+    fn sync_bypass(&mut self, f: Family, t: &Table, pending: &mut Vec<String>) -> bool {
+        let jump = format!("-j {BYPASS}");
+        let pre = t.chain("PREROUTING");
+        // Every jump to the chain, by the text that deletes it.
+        let jumps: Vec<String> = pre
+            .map(|c| {
+                c.rules
+                    .iter()
+                    .filter(|r| r.target_name() == Some(BYPASS))
+                    .filter_map(Rule::args_text)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let first = pre
+            .and_then(|c| c.rules.first())
+            .and_then(Rule::args_text)
+            .is_some_and(|r| r.trim() == jump);
+        let has_chain = t.chain(BYPASS).is_some();
+        let want_rules = [
+            "-p udp -m udp --dport 53 -j ACCEPT",
+            "-p tcp -m tcp --dport 53 -j ACCEPT",
+        ];
+        let chain_ok = t.chain(BYPASS).is_some_and(|c| {
+            c.rules.len() == want_rules.len()
+                && c.rules
+                    .iter()
+                    .zip(want_rules)
+                    .all(|(r, w)| r.args_text().is_some_and(|a| a.trim() == w))
+        });
+        let mut text = String::from("*nat\n");
+        if self.dns_bypass {
+            if first && jumps.len() == 1 && chain_ok {
+                return false;
+            }
+            text.push_str(&format!(":{BYPASS} - [0:0]\n"));
+            for r in want_rules {
+                text.push_str(&format!("-A {BYPASS} {r}\n"));
+            }
+            for j in &jumps {
+                text.push_str(&format!("-D PREROUTING {j}\n"));
+            }
+            text.push_str(&format!("-I PREROUTING 1 {jump}\n"));
+        } else {
+            if !has_chain && jumps.is_empty() {
+                return false;
+            }
+            for j in &jumps {
+                text.push_str(&format!("-D PREROUTING {j}\n"));
+            }
+            if has_chain {
+                text.push_str(&format!(":{BYPASS} - [0:0]\n-X {BYPASS}\n"));
+            }
+        }
+        text.push_str("COMMIT\n");
+        if let Err(e) = self.b.restore(f, &text) {
+            pending.push(format!("bypass{}:{}", f.digit(), e.code()));
+        }
+        true
     }
 
     /// `enable`: clear the flag and re-add everything.
@@ -615,9 +705,10 @@ impl<B: Backend> Engine<B> {
     }
 
     fn check_nat(&mut self, now: Duration, force: bool, pending: &mut Vec<String>) {
-        let redirect = self.desired.redirect.clone();
+        let checks = self.desired.redirect.clone();
         if !force
-            && redirect.is_none()
+            && checks.is_empty()
+            && !self.dns_bypass
             && self
                 .last_nat_check
                 .is_some_and(|t| now.saturating_sub(t) < NAT_CHECK)
@@ -626,41 +717,46 @@ impl<B: Backend> Engine<B> {
         }
         self.last_nat_check = Some(now);
         let mut tables = Vec::with_capacity(2);
-        let mut dnsfilter = false;
         let mut failed = BTreeMap::new();
         for f in Family::BOTH {
-            match self.read(f, TableName::Nat) {
+            let read = match self.read(f, TableName::Nat) {
+                Ok(t) if self.sync_bypass(f, &t, pending) => self.read(f, TableName::Nat),
+                r => r,
+            };
+            match read {
                 Ok(t) => {
-                    dnsfilter |= layout::dnsfilter_active(&t);
+                    self.dnsfilter_nat.insert(f, layout::dnsfilter_active(&t));
                     tables.push((f, t));
                 }
                 Err(code) => {
+                    // A family whose table can't be read keeps what its last read found: a
+                    // failed read never clears a conflict.
                     pending.push(format!("nat{}:{code}", f.digit()));
                     failed.insert(f, format!("the {} nat table can't be read ({code})", f.label()));
                 }
             }
         }
-        self.dnsfilter_nat = dnsfilter;
-        let Some(r) = redirect else {
+        if checks.is_empty() {
             self.redirect_cov.clear();
             return;
-        };
+        }
         // Addresses read earlier in this pass (for the filter table's scopes) are fresh enough.
         let age = |a: &Option<(Duration, Vec<IfAddr>)>| a.as_ref().map(|(t, _)| now.saturating_sub(*t));
         let fresh = age(&self.addrs) == Some(Duration::ZERO);
         let read_now = ((force && !fresh) || age(&self.addrs).is_none_or(|a| a >= ADDR_TTL))
             && self.read_addrs(now, pending);
-        let mut cov = self.redirect_check(&tables, &r, now);
+        let mut cov = self.redirect_check(&tables, &checks, now);
         if !read_now
             && !fresh
             && cov.values().any(|m| m.values().any(|ok| !*ok))
             && age(&self.addrs).is_some_and(|a| a >= ADDR_RETRY)
             && self.read_addrs(now, pending)
         {
-            cov = self.redirect_check(&tables, &r, now);
+            cov = self.redirect_check(&tables, &checks, now);
         }
+        let any_v6 = checks.iter().any(|r| r.ipv6);
         for f in Family::BOTH {
-            if f == Family::V6 && !r.ipv6 {
+            if f == Family::V6 && !any_v6 {
                 self.redirect_cov.remove(&f);
                 continue;
             }
@@ -699,28 +795,35 @@ impl<B: Backend> Engine<B> {
     fn redirect_check(
         &self,
         tables: &[(Family, Table)],
-        r: &RedirectCheck,
+        checks: &[RedirectCheck],
         now: Duration,
     ) -> BTreeMap<Family, BTreeMap<String, bool>> {
-        let Some((_, addrs)) = self
-            .addrs
-            .as_ref()
-            .filter(|(t, _)| now.saturating_sub(*t) <= ADDR_MAX_AGE)
-        else {
+        let Some(addrs) = self.fresh_addrs(now) else {
             return BTreeMap::new();
         };
-        tables
-            .iter()
-            .filter(|(f, _)| *f == Family::V4 || r.ipv6)
-            .map(|(f, t)| {
-                (
+        let mut out: BTreeMap<Family, BTreeMap<String, bool>> = BTreeMap::new();
+        for (f, t) in tables {
+            for r in checks.iter().filter(|r| *f == Family::V4 || r.ipv6) {
+                out.entry(*f).or_default().extend(redirect_coverage(
+                    t,
                     *f,
-                    redirect_coverage(t, *f, &r.interfaces, r.port, r.addr, addrs)
-                        .into_iter()
-                        .collect(),
-                )
-            })
-            .collect()
+                    &r.interfaces,
+                    r.port,
+                    r.addr,
+                    addrs,
+                ));
+            }
+        }
+        out
+    }
+
+    /// The gateway's addresses, unless unknown or older than [`ADDR_MAX_AGE`] (every read since
+    /// failed: the gateway may have been renumbered).
+    fn fresh_addrs(&self, now: Duration) -> Option<&[IfAddr]> {
+        self.addrs
+            .as_ref()
+            .filter(|(t, _)| now.saturating_sub(*t) <= ADDR_MAX_AGE)
+            .map(|(_, a)| a.as_slice())
     }
 
     /// Reads the gateway's addresses when the cached ones are older than [`ADDR_TTL`] (or
@@ -734,9 +837,23 @@ impl<B: Backend> Engine<B> {
 
     /// One family's network scopes for the filter plan: each protected interface's subnets
     /// (link-local excluded) and the members of the source sets its chain's denies use.
-    fn scopes(&self, f: Family, table: &Table) -> Scopes {
+    /// Addresses older than [`ADDR_MAX_AGE`] are never used: a source-scoped rule then can't be
+    /// verified against them ([`Scopes::unverified`]).
+    fn scopes(&self, f: Family, table: &Table, now: Duration) -> Scopes {
         let mut sc = Scopes::default();
-        let addrs = self.addrs.as_ref().map_or(&[][..], |(_, a)| a.as_slice());
+        let addrs = match self.fresh_addrs(now) {
+            Some(a) => a,
+            None => {
+                sc.unverified = Some(match &self.addrs {
+                    None => "the gateway's addresses can't be read".to_string(),
+                    Some((t, _)) => format!(
+                        "the gateway's addresses can't be read (the last read is {} s old)",
+                        now.saturating_sub(*t).as_secs()
+                    ),
+                });
+                &[][..]
+            }
+        };
         for (iface, mode) in &self.desired.interfaces {
             if *mode == FwMode::Off {
                 continue;
@@ -778,14 +895,15 @@ impl<B: Backend> Engine<B> {
         }
     }
 
-    fn conditions(&self, dnsfilter_filter: bool) -> Conditions {
+    fn conditions(&self) -> Conditions {
         static NONE_PROVEN: BTreeMap<String, bool> = BTreeMap::new();
         let mut c = Conditions {
             helper_disabled: self.disabled,
+            dns_bypass: self.dns_bypass,
             ..Default::default()
         };
-        if let Some(r) = &self.desired.redirect {
-            for f in Family::BOTH {
+        for f in Family::BOTH {
+            for r in &self.desired.redirect {
                 for iface in &r.interfaces {
                     let (proven, kind) = if f == Family::V6 && !r.ipv6 {
                         // No IPv6 redirect asked for: only a verified reject counts.
@@ -796,6 +914,12 @@ impl<B: Backend> Engine<B> {
                     };
                     let (coverage, reason) = match proven {
                         Ok(m) if m.get(iface) == Some(&true) => (kind, None),
+                        Ok(_) if self.dns_bypass && kind == "redirect" => (
+                            "missing",
+                            Some(
+                                "the local DNS bypass is on (picket-edge-helper dns-bypass off)".to_string(),
+                            ),
+                        ),
                         Ok(_) => ("missing", None),
                         Err(e) => ("missing", Some(e.clone())),
                     };
@@ -806,15 +930,15 @@ impl<B: Backend> Engine<B> {
                         reason,
                     });
                 }
-                if c.dns_coverage
-                    .iter()
-                    .any(|d| d.family == f.label() && d.coverage == "missing")
-                {
-                    c.redirect_missing.push(f.label().into());
-                }
+            }
+            if c.dns_coverage
+                .iter()
+                .any(|d| d.family == f.label() && d.coverage == "missing")
+            {
+                c.redirect_missing.push(f.label().into());
             }
         }
-        if dnsfilter_filter || self.dnsfilter_nat {
+        if self.dnsfilter_filter.values().any(|d| *d) || self.dnsfilter_nat.values().any(|d| *d) {
             c.unifi_conflict.push("dnsfilter".into());
         }
         if self.shadowed.values().any(|s| *s) {
@@ -1114,7 +1238,6 @@ impl<B: Backend> Engine<B> {
         // Chains and jumps, per family. Network blocks are verified against the interfaces'
         // subnets, so the addresses come first.
         let dns6 = self.desired.dns6_interfaces();
-        let mut dnsfilter_filter = false;
         let interfaces = self.desired.interfaces.clone();
         if interfaces.iter().any(|(_, m)| *m != FwMode::Off) || !dns6.is_empty() {
             self.ensure_addrs(now, mode != Mode::Reassert, &mut rep.pending);
@@ -1133,8 +1256,8 @@ impl<B: Backend> Engine<B> {
                 }
             };
             self.account_counters(f, &table);
-            dnsfilter_filter |= layout::dnsfilter_active(&table);
-            let scopes = self.scopes(f, &table);
+            self.dnsfilter_filter.insert(f, layout::dnsfilter_active(&table));
+            let scopes = self.scopes(f, &table, now);
             let want = Want {
                 family: f,
                 platform: self.platform,
@@ -1245,7 +1368,7 @@ impl<B: Backend> Engine<B> {
             rep.pending.push("persist".into());
         }
         self.check_nat(now, mode != Mode::Reassert, &mut rep.pending);
-        let cond = self.conditions(dnsfilter_filter);
+        let cond = self.conditions();
         rep.conditions = cond.clone();
 
         let repaired = mode != Mode::Startup && (!rep.repaired.is_empty() || !rep.recreated.is_empty());
@@ -1296,6 +1419,7 @@ pub enum Cmd {
     ApplyPending,
     Disable(oneshot::Sender<ApplyResponse>),
     Enable(oneshot::Sender<ApplyResponse>),
+    DnsBypass(bool, oneshot::Sender<ApplyResponse>),
     /// Run a pass soon (inotify on UniFi's state file, or an `ensure` that found no set).
     Trigger,
     Shutdown(oneshot::Sender<()>),
@@ -1374,6 +1498,15 @@ pub fn run<B: Backend>(mut engine: Engine<B>, rx: Receiver<Cmd>) {
                     reason = "best-effort channel send; receiver may have dropped"
                 )]
                 let _ = tx.send(engine.enable());
+                last_end = Instant::now();
+                next = last_end + REASSERT;
+            }
+            Ok(Cmd::DnsBypass(on, tx)) => {
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "best-effort channel send; receiver may have dropped"
+                )]
+                let _ = tx.send(engine.dns_bypass(on));
                 last_end = Instant::now();
                 next = last_end + REASSERT;
             }

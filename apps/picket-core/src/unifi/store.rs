@@ -1,4 +1,4 @@
-//! The integration's rows in `core.db` (`db::schema`, version 37).
+//! The integration's rows in `core.db` (`db::schema`, version 38).
 
 use std::collections::BTreeMap;
 
@@ -28,6 +28,7 @@ pub struct InputRows {
     pub controller: Option<Controller>,
     pub snapshots: Vec<SnapshotRow>,
     pub bindings: Vec<Binding>,
+    pub nat_targets: super::nat::Targets,
 }
 
 /// Everything a render pass reads, from one snapshot of the database.
@@ -37,6 +38,7 @@ pub fn load_inputs(c: &Connection) -> CoreResult<InputRows> {
         controller: controller(&tx)?,
         snapshots: snapshots(&tx)?,
         bindings: bindings(&tx, None)?,
+        nat_targets: super::nat::load_targets(&tx)?,
     };
     tx.commit()?;
     Ok(out)
@@ -254,6 +256,7 @@ pub fn check_delete(tx: &Transaction<'_>, kind: crate::config::EntityKind, id: &
     if kind == K::Edge {
         tx.execute("DELETE FROM unifi_bindings WHERE edge_id = ?1", [id])?;
         tx.execute("DELETE FROM unifi_edge_state WHERE edge_id = ?1", [id])?;
+        super::nat::forget_edge(tx, id)?;
     }
     Ok(())
 }

@@ -455,7 +455,30 @@ pub fn requests_of(v: &serde_json::Value) -> Requests {
             .and_then(serde_json::Value::as_str)
             .filter(|id| picket_api::unifi::is_object_id(id))
             .map(str::to_owned),
+        nat: Vec::new(),
+        nat_complete: true,
     };
+    // NAT intents are desired state: one that doesn't parse keeps every owned rule (none is
+    // decommissioned on its account).
+    let mut controller = controller;
+    if let Some(a) = r
+        .and_then(|f| f.get("controller_nat"))
+        .and_then(serde_json::Value::as_array)
+    {
+        controller.nat_complete = a.len() <= picket_api::unifi_nat::MAX_NAT_INTENTS;
+        for i in a.iter().take(picket_api::unifi_nat::MAX_NAT_INTENTS) {
+            match picket_api::unifi_nat::NatIntent::deserialize(i) {
+                Ok(n)
+                    if picket_api::unifi::is_object_id(&n.key)
+                        && picket_api::unifi::is_object_id(&n.site)
+                        && picket_api::unifi::is_object_id(&n.network) =>
+                {
+                    controller.nat.push(n);
+                }
+                _ => controller.nat_complete = false,
+            }
+        }
+    }
     Requests {
         flush: Flush { dns, lookups },
         revoked_allows,

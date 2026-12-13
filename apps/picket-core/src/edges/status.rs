@@ -109,6 +109,7 @@ pub fn condition_alert(kind: &str) -> Option<(crate::alerts::Delayed, Severity)>
         c::UNIFI_ASSIGNMENT => (delayed::EDGE_UNIFI_ASSIGNMENT, Severity::Critical),
         c::UNIFI_CONTROLLER => (delayed::EDGE_UNIFI_CONTROLLER, Severity::Warning),
         c::UNIFI_ASSIGNMENT_CONFLICT => (delayed::EDGE_UNIFI_ASSIGNMENT_CONFLICT, Severity::Warning),
+        c::UNIFI_NAT => (delayed::EDGE_UNIFI_NAT, Severity::Warning),
         _ => return None,
     })
 }
@@ -159,6 +160,14 @@ fn condition_title(c: &Condition, name: &str) -> String {
             Some(("tag", mac)) => format!("UniFi device {mac}'s tags map to several profiles; it is refused"),
             Some((_, mac)) => format!("client {mac}'s UniFi groups map to several profiles, none its network's; it is refused"),
             None => format!("a UniFi assignment conflicts ({key})"),
+        },
+        "unifi_nat" => match key {
+            "conflict" => "an administrator's UniFi NAT rule handles a network's port-53 traffic; Picket writes nothing".into(),
+            "cleanup_pending" => "a DNS redirect rule Picket owns in UniFi is still to be removed".into(),
+            "missing" => "UniFi has no port-53 redirect for a network in check mode".into(),
+            "read_only" | "writes_disabled" => "Picket may not write the UniFi DNS redirect a network needs".into(),
+            "unsupported" => "this UniFi controller has no NAT rule endpoint Picket can read".into(),
+            _ => format!("a UniFi DNS redirect rule isn't confirmed ({key})"),
         },
         "listener_failed" => format!("listener {key} failed"),
         "ssd_unavailable" => "the SSD is unavailable".into(),
@@ -340,6 +349,7 @@ pub const CONDITION_ALERT_KINDS: &[&str] = &[
     "edge_unifi_assignment",
     "edge_unifi_controller",
     "edge_unifi_assignment_conflict",
+    "edge_unifi_nat",
 ];
 
 /// A held condition's alert: what to raise once it has held for `threshold` since `since`.
@@ -682,6 +692,8 @@ struct Effects {
     new_boot: bool,
     recent_boots: i64,
     windows_closed: bool,
+    /// A redirect target changed (#729 §5): the designated edge's NAT intents follow.
+    nat_designated: Option<String>,
 }
 
 /// Processes a `hello` from session `sid`. Returns false when the session is no longer the
@@ -786,6 +798,7 @@ pub async fn on_hello(
             fx.grants = crate::edges::grants::ack(&tx, &edge_id, &h.applied.grants, &acked_at)?;
             fx.rerender = fx.acked.changed || fx.grants;
             fx.rerender |= crate::unifi::store::ack_writes(&tx, &edge_id, &h.applied.controller_writes, &acked_at)?;
+            crate::unifi::nat::note_results(&tx, &edge_id, &h.applied.controller_nat, &now_s)?;
             crate::unifi::store::applied(&tx, &edge_id, h.have.assignment.as_deref(), &now_s)?;
             // The edge's secrets key, reported over this authenticated session: a new one has
             // its envelope sealed to it (decision record 0131).
@@ -1031,6 +1044,10 @@ pub async fn on_heartbeat(
             fx.rerender = fx.acked.changed || fx.grants;
             fx.rerender |=
                 crate::unifi::store::ack_writes(&tx, &edge_id, &hb2.applied.controller_writes, &acked_at)?;
+            crate::unifi::nat::note_results(&tx, &edge_id, &hb2.applied.controller_nat, &now_s)?;
+            if crate::unifi::nat::note_networks(&tx, &edge_id, &hb2.unifi_networks, &now_s)? {
+                fx.nat_designated = crate::unifi::nat::designated(&tx)?;
+            }
             crate::unifi::store::applied(&tx, &edge_id, hb2.have.assignment.as_deref(), &now_s)?;
             fx.rerender |= enroll_key(&tx, &edge_id, hb2.have.secrets_key.as_ref(), &now_s)?;
             crate::edges::publish::end_pins(&tx, &edge_id, &hb2.have, &now_s)?;
@@ -1110,6 +1127,9 @@ pub async fn on_heartbeat(
     }
     if fx.rerender {
         state.edges.publisher.trigger(Some(&edge.id));
+    }
+    if let Some(d) = &fx.nat_designated {
+        state.edges.publisher.trigger(Some(d));
     }
     // Metrics: stored as received (core.md §10).
     let ts_ms = hb.ts.as_millisecond();
@@ -2383,6 +2403,7 @@ mod tests {
             "unifi_assignment",
             "unifi_controller",
             "unifi_assignment_conflict",
+            "unifi_nat",
         ] {
             let alert = condition_alert(k).unwrap().0.kind();
             assert!(crate::alerts::is_known_kind(alert), "{alert}");
@@ -2390,6 +2411,6 @@ mod tests {
             assert!(CONDITION_ALERT_KINDS.contains(&alert), "{alert}");
         }
         assert!(condition_alert("future_kind").is_none());
-        assert_eq!(CONDITION_ALERT_KINDS.len(), 23);
+        assert_eq!(CONDITION_ALERT_KINDS.len(), 24);
     }
 }

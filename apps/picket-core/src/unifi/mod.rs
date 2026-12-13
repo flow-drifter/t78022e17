@@ -33,6 +33,7 @@
 
 pub mod api;
 pub mod ingest;
+pub mod nat;
 pub mod store;
 pub mod topology;
 
@@ -204,6 +205,8 @@ pub struct Inputs {
     /// By site.
     pub snapshots: BTreeMap<String, Snapshot>,
     pub bindings: Vec<Binding>,
+    /// The listeners integrated edges reported for their redirects ([`nat::note_networks`]).
+    pub nat_targets: nat::Targets,
 }
 
 /// An assignment issued to an edge.
@@ -552,6 +555,7 @@ pub async fn inputs(state: &AppState) -> CoreResult<Inputs> {
         controller: rows.controller,
         snapshots,
         bindings: rows.bindings,
+        nat_targets: rows.nat_targets,
     })
 }
 

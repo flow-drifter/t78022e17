@@ -730,12 +730,12 @@ fn ids_redirect(nat4: &str, nat6: &str, interfaces: &[&str], ipv6: bool, port: u
     g.b.set_table(Family::V4, TableName::Nat, &fx(&format!("id-tags/{nat4}")));
     g.b.set_table(Family::V6, TableName::Nat, &fx(&format!("id-tags/{nat6}")));
     let r = ApplyRequest {
-        redirect: Some(RedirectCheck {
+        redirect: vec![RedirectCheck {
             interfaces: interfaces.iter().map(|s| s.to_string()).collect(),
             port,
             addr: None,
             ipv6,
-        }),
+        }],
         ..req(&[("br0", FwMode::Enforce)])
     };
     g.apply(&r).conditions.redirect_missing
@@ -781,12 +781,12 @@ fn ucgf_6019_block_all_reject_all_three_logging_modes() {
     );
     load_ipset_save(&g.b, &fx("ucgf-6.0.19/ipset-save.txt"));
     let mut with_dns6 = both_zones.clone();
-    with_dns6.redirect = Some(RedirectCheck {
+    with_dns6.redirect = vec![RedirectCheck {
         interfaces: vec!["br0".into(), "br99".into()],
         port: 5335,
         addr: None,
         ipv6: false,
-    });
+    }];
     g.b.set_table(
         Family::V4,
         TableName::Nat,
@@ -983,12 +983,12 @@ fn ucgf_6019_nat_prerouting_order_and_dnsfilter() {
         &fx("ucgf-6.0.19/nat6-redirect-present.rules"),
     );
     let r = ApplyRequest {
-        redirect: Some(RedirectCheck {
+        redirect: vec![RedirectCheck {
             interfaces: vec!["br0".into(), "br99".into()],
             port: 5335,
             addr: None,
             ipv6: true,
-        }),
+        }],
         ..req(&[("br0", FwMode::Enforce), ("br99", FwMode::Enforce)])
     };
     let resp = g.apply(&r);
