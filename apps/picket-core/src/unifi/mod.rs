@@ -25,12 +25,16 @@
 //! - **Writes** ([`store`]): listed in the designated edge's manifest until it reports them, then
 //!   verified by core when a complete read shows their effect.
 //!
+//! - **Topology** ([`topology`]): the designated edge's timestamped moves, joined with a
+//!   record on its edge, device and time for queries and alerts.
+//!
 //! Profile selection from an assignment is `picket_api::unifi::effective`, which the edge applies
 //! and core's views and previews call.
 
 pub mod api;
 pub mod ingest;
 pub mod store;
+pub mod topology;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;

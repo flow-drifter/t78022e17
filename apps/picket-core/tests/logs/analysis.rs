@@ -1564,3 +1564,131 @@ async fn waterfall_batch_cost() {
         }
     }
 }
+
+/// #729: a block an integrated edge logged raises `category_blocked` keyed on the device's
+/// edge-scoped key, so two devices behind one name stay apart; the alert carries the record's
+/// time (`answered_at`) and UniFi evidence for the original query link, and keeps the device's
+/// context at the record's time (its port and switch) after the topology history is purged. The
+/// query log shows the same evidence and context.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn integrated_blocks_keep_event_time_device_context() {
+    use picket_api::unifi::{Topology, TopologyEvent, TopologyKind, TopologySource, Uplink};
+    const MAC1: &str = "aa:00:00:00:00:01";
+    const MAC2: &str = "aa:00:00:00:00:02";
+    const SW: &str = "dd:00:00:00:00:01";
+    let s = Setup::new(None).await;
+    let now = Timestamp::now() - jiff::SignedDuration::from_secs(30);
+    let at_ms = now.as_millisecond();
+    let assignment = "ab".repeat(32);
+    let edge = s.edge.id.clone();
+    // The edge served site s1 under that assignment; the laptop has been on port 3 for an hour.
+    {
+        let (edge, a) = (edge.clone(), assignment.clone());
+        s.c.state
+            .db
+            .write(move |c| {
+                c.execute(
+                    "INSERT INTO unifi_assignments(edge_id, assignment_id, site_id, created_at, body_json)
+                     VALUES (?1, ?2, 's1', '2026-01-01T00:00:00Z', '{}')",
+                    rusqlite::params![edge, a],
+                )?;
+                let t = Topology {
+                    batch_id: "b1".into(),
+                    site: "s1".into(),
+                    history_from_ms: Some(at_ms - 3_600_000),
+                    history_to_ms: Some(at_ms + 60_000),
+                    events: vec![TopologyEvent {
+                        key: "h:1".into(),
+                        at_ms: at_ms - 3_600_000,
+                        mac: MAC1.into(),
+                        kind: TopologyKind::Connected,
+                        source: TopologySource::History,
+                        wired: Some(true),
+                        uplink: Uplink {
+                            switch_mac: Some(SW.into()),
+                            port: Some(3),
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                };
+                picket_core::unifi::topology::store_batch(c, &t, at_ms + 60_000)?;
+                Ok::<_, anyhow::Error>(())
+            })
+            .await
+            .unwrap();
+    }
+    let integrated = |seq: u64, mac: &str| {
+        let mut r = s.block("b-u", seq, now, "ads.example", "ads.example");
+        r["mac"] = json!(mac);
+        r["network"] = json!("n1");
+        r["assignment"] = json!(assignment);
+        r["selected"] = json!("group_profile");
+        r["device_key"] = json!(format!("mac:{mac}"));
+        r["ctags"] = json!(["kids", "Not A Tag"]);
+        r
+    };
+    s.post(vec![integrated(1, MAC1), integrated(2, MAC2)]).await;
+    assert_eq!(s.drain().await, 2);
+
+    let key =
+        |mac: &str| picket_core::alerts::category_blocked_key(&format!("{edge}/mac:{mac}"), "ads.example");
+    let a = s.alert(&key(MAC1)).await.expect("the laptop's alert");
+    assert!(
+        s.alert(&key(MAC2)).await.is_some(),
+        "another device behind the same name keeps its own alert"
+    );
+    let d = &a["details"];
+    assert_eq!(d["answered_at"], json!(ts(now)), "{d}");
+    assert_eq!(d["edge"], json!(edge));
+    assert_eq!(d["assignment"], json!(assignment));
+    assert_eq!(d["mac"], MAC1);
+    assert_eq!(d["network"], "n1");
+    assert_eq!(d["selected"], "group_profile");
+    assert_eq!(d["device"], "tablet", "the name stays the display");
+    let id = a["id"].as_i64().unwrap();
+    let (st, detail) = get(&s.c, &format!("/alerts/{id}")).await;
+    assert_eq!(st, 200, "{detail}");
+    let ctx = detail["device_context"].clone();
+    assert_eq!(ctx["mac"], MAC1, "{ctx}");
+    assert_eq!(ctx["switch_mac"], SW);
+    assert_eq!(ctx["port"], 3);
+    assert_eq!(ctx["location"], "observed");
+    assert_eq!(ctx["identity"], "observed");
+    assert_eq!(ctx["confidence"], "observed");
+    assert_eq!(ctx["site"], "s1");
+    assert_eq!(ctx["ctags"], json!(["kids"]), "only tags are kept");
+    assert_eq!(ctx["record"], d["record"]);
+
+    // The query log keeps the evidence, and joins the topology at the record's time.
+    let record = d["record"].as_str().unwrap();
+    let (st, q) = get(&s.c, &format!("/logs/{record}")).await;
+    assert_eq!(st, 200, "{q}");
+    assert_eq!(q["mac"], MAC1);
+    assert_eq!(q["assignment"], json!(assignment));
+    assert_eq!(q["device_key"], json!(format!("mac:{MAC1}")));
+    assert_eq!(q["ctags"], json!(["kids"]));
+    assert_eq!(q["device_context"]["port"], 3, "{q}");
+
+    // Purged history: the alert keeps what it saw.
+    s.c.state
+        .db
+        .write(|c| {
+            c.execute_batch(
+                "DELETE FROM unifi_topology; DELETE FROM unifi_topology_ips; DELETE FROM unifi_topology_spans;
+                 DELETE FROM unifi_assignments;",
+            )?;
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
+        .unwrap();
+    let (_, after) = get(&s.c, &format!("/alerts/{id}")).await;
+    assert_eq!(after["device_context"], ctx);
+    let (_, q) = get(&s.c, &format!("/logs/{record}")).await;
+    assert_eq!(
+        q["device_context"]["location"], "unknown",
+        "the log's join has nothing left"
+    );
+    assert_eq!(q["device_context"]["gap"], "no_site");
+}

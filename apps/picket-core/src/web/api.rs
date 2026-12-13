@@ -1644,14 +1644,21 @@ pub struct AlertDetail {
     /// History rows core dropped between the first row and the kept newest (A-61): 0 when
     /// `history` is whole, else the gap after its first row.
     pub history_dropped: i64,
+    /// The device context of the integrated edge's record that raised the alert first, worked
+    /// out at that record's time and kept with the alert (#729); null otherwise.
+    pub device_context: Option<crate::unifi::topology::DeviceContext>,
 }
 
 async fn get_alert(State(s): State<SharedState>, ApiPath(id): ApiPath<i64>) -> ApiResult<Json<AlertDetail>> {
     let (alert, history, history_dropped) = s.alerts.get(id).await?;
+    let device_context =
+        s.db.read(move |c| crate::unifi::topology::load(c, id).map_err(crate::error::CoreError::from))
+            .await?;
     Ok(Json(AlertDetail {
         alert,
         history,
         history_dropped,
+        device_context,
     }))
 }
 

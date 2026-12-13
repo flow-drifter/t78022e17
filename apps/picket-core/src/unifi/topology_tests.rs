@@ -1,0 +1,571 @@
+//! Event-time topology: a controlled clock replays a site's moves over the query window and
+//! checks each record's context at its own time.
+
+use super::*;
+use picket_api::unifi::{TopologyGap, Uplink};
+
+const H: i64 = 3_600_000;
+/// The window's start: everything below is at `T0 + n * H`.
+const T0: i64 = 1_780_000_000_000;
+const SITE: &str = "s1";
+const EDGE: &str = "e1";
+const ASSIGNMENT: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+
+const LAPTOP: &str = "aa:00:00:00:00:01";
+const PHONE: &str = "aa:00:00:00:00:02";
+const HOST: &str = "aa:00:00:00:00:03";
+const GUEST1: &str = "aa:00:00:00:00:04";
+const GUEST2: &str = "aa:00:00:00:00:05";
+const SW1: &str = "dd:00:00:00:00:01";
+const GW: &str = "dd:00:00:00:00:09";
+const AP1: &str = "dd:00:00:00:00:11";
+const AP2: &str = "dd:00:00:00:00:12";
+
+fn ts(ms: i64) -> String {
+    ts_ms(ms)
+}
+
+fn db() -> Connection {
+    let mut c = Connection::open_in_memory().unwrap();
+    crate::db::schema::create(&mut c, &crate::db::schema::CORE).unwrap();
+    c.execute(
+        "INSERT INTO unifi_assignments(edge_id, assignment_id, site_id, created_at, body_json) VALUES (?1, ?2, ?3, ?4, '{}')",
+        params![EDGE, ASSIGNMENT, SITE, ts(T0 - 100 * H)],
+    )
+    .unwrap();
+    c
+}
+
+fn ev(
+    key: &str,
+    at: i64,
+    mac: &str,
+    kind: TopologyKind,
+    source: TopologySource,
+    uplink: Uplink,
+) -> TopologyEvent {
+    TopologyEvent {
+        key: key.into(),
+        at_ms: at,
+        mac: mac.into(),
+        kind,
+        source,
+        wired: Some(uplink.switch_mac.is_some()),
+        uplink,
+        network: Some("n1".into()),
+        ..Default::default()
+    }
+}
+
+fn port(sw: &str, p: u16) -> Uplink {
+    Uplink {
+        switch_mac: Some(sw.into()),
+        port: Some(p),
+        ..Default::default()
+    }
+}
+
+fn ap(a: &str) -> Uplink {
+    Uplink {
+        ap_mac: Some(a.into()),
+        essid: Some("Home".into()),
+        ..Default::default()
+    }
+}
+
+fn connected(key: &str, at: i64, mac: &str, u: Uplink) -> TopologyEvent {
+    ev(key, at, mac, TopologyKind::Connected, TopologySource::History, u)
+}
+
+fn observed(key: &str, at: i64, mac: &str, u: Uplink, ips: &[&str]) -> TopologyEvent {
+    TopologyEvent {
+        ips: ips.iter().map(|i| i.parse().unwrap()).collect(),
+        ..ev(key, at, mac, TopologyKind::Observed, TopologySource::Snapshot, u)
+    }
+}
+
+fn left(key: &str, at: i64, mac: &str, source: TopologySource) -> TopologyEvent {
+    TopologyEvent {
+        network: None,
+        wired: None,
+        ..ev(
+            key,
+            at,
+            mac,
+            TopologyKind::Disconnected,
+            source,
+            Uplink::default(),
+        )
+    }
+}
+
+fn device(key: &str, at: i64, mac: &str, name: &str, u: Uplink) -> TopologyEvent {
+    TopologyEvent {
+        device: true,
+        name: Some(name.into()),
+        network: None,
+        wired: None,
+        ..ev(key, at, mac, TopologyKind::Observed, TopologySource::Snapshot, u)
+    }
+}
+
+fn history(id: &str, from: i64, to: i64, events: Vec<TopologyEvent>) -> Topology {
+    Topology {
+        batch_id: id.into(),
+        site: SITE.into(),
+        history_from_ms: Some(from),
+        history_to_ms: Some(to),
+        events,
+        ..Default::default()
+    }
+}
+
+fn snapshot(id: &str, at: i64, events: Vec<TopologyEvent>) -> Topology {
+    Topology {
+        batch_id: id.into(),
+        site: SITE.into(),
+        snapshot_read: Some(format!("r{id}")),
+        snapshot_ms: Some(at),
+        events,
+        ..Default::default()
+    }
+}
+
+fn rec(at: i64, mac: Option<&str>, ip: &str) -> Rec {
+    Rec {
+        edge: EDGE.into(),
+        boot: "b1".into(),
+        seq: at,
+        ts: ts(at),
+        client_ip: ip.into(),
+        mac: mac.map(str::to_owned),
+        network: Some("n1".into()),
+        assignment: Some(ASSIGNMENT.into()),
+        selected: Some("network_profile".into()),
+        profile: Some("home".into()),
+        device_key: mac.map(|m| format!("mac:{m}")),
+        ctags: Some("kids school".into()),
+        ..Default::default()
+    }
+}
+
+fn at(c: &Connection, r: &Rec) -> DeviceContext {
+    context_at(c, &Facts::of(r), &ts(T0 + 100 * H)).unwrap()
+}
+
+fn store(c: &Connection, t: &Topology) -> TopologyAck {
+    t.check().unwrap();
+    store_batch(c, t, T0 + 72 * H).unwrap()
+}
+
+/// Moves over 72 hours, history read in full: each record gets where its device was at its own
+/// time, at 24 h, 48 h and near 72 h; never a later position for an earlier time.
+#[test]
+fn replays_at_24_48_and_near_72_hours() {
+    let c = db();
+    store(
+        &c,
+        &history(
+            "b1",
+            T0,
+            T0 + 72 * H,
+            vec![
+                connected("h:1", T0 + H, LAPTOP, port(SW1, 3)),
+                connected("h:2", T0 + 30 * H, LAPTOP, port(SW1, 5)),
+                connected("h:3", T0 + 2 * H, PHONE, ap(AP1)),
+                ev(
+                    "h:4",
+                    T0 + 40 * H,
+                    PHONE,
+                    TopologyKind::Roamed,
+                    TopologySource::History,
+                    ap(AP2),
+                ),
+                left("h:5", T0 + 60 * H, PHONE, TopologySource::History),
+            ],
+        ),
+    );
+
+    let l24 = at(&c, &rec(T0 + 24 * H, Some(LAPTOP), "192.168.1.10"));
+    assert_eq!((l24.switch_mac.as_deref(), l24.port), (Some(SW1), Some(3)));
+    assert_eq!(l24.location, Location::Observed);
+    assert_eq!(l24.identity, Identity::Observed);
+    assert_eq!(l24.confidence, Confidence::Observed);
+    assert_eq!(l24.site.as_deref(), Some(SITE));
+    assert_eq!(l24.ctags, ["kids", "school"]);
+    assert_eq!(l24.assignment.as_deref(), Some(ASSIGNMENT));
+    assert_eq!(l24.located_at, Some(ts(T0 + H)));
+    let l48 = at(&c, &rec(T0 + 48 * H, Some(LAPTOP), "192.168.1.10"));
+    assert_eq!(l48.port, Some(5), "the move at 30 h");
+
+    let p24 = at(&c, &rec(T0 + 24 * H, Some(PHONE), "192.168.1.11"));
+    assert_eq!((p24.ap_mac.as_deref(), p24.wired), (Some(AP1), Some(false)));
+    assert_eq!(p24.essid.as_deref(), Some("Home"));
+    let p48 = at(&c, &rec(T0 + 48 * H, Some(PHONE), "192.168.1.11"));
+    assert_eq!(p48.ap_mac.as_deref(), Some(AP2), "the roam at 40 h");
+    // Near the window's end the phone had left: its last place, stale.
+    let p72 = at(&c, &rec(T0 + 72 * H - 60_000, Some(PHONE), "192.168.1.11"));
+    assert_eq!(p72.location, Location::Stale);
+    assert_eq!(p72.ap_mac.as_deref(), Some(AP2));
+    assert!(p72.flags.contains(&"disconnected".to_string()), "{:?}", p72.flags);
+
+    // A device first seen at 20 h has no location at 10 h: a later position never establishes
+    // an earlier one.
+    store(
+        &c,
+        &history(
+            "b2",
+            T0 + 72 * H,
+            T0 + 72 * H,
+            vec![connected("h:6", T0 + 20 * H, HOST, port(SW1, 7))],
+        ),
+    );
+    let early = at(&c, &rec(T0 + 10 * H, Some(HOST), "192.168.1.12"));
+    assert_eq!(early.location, Location::Unknown);
+    assert_eq!(early.confidence, Confidence::Unknown);
+    assert_eq!(early.gap.as_deref(), Some("not_observed"));
+    assert_eq!(early.port, None);
+}
+
+/// Bridged guests share their host's port: each is its own device, listed as the others'
+/// neighbours, under the switch and the gateway above it. A translating host shows only itself.
+#[test]
+fn shared_ports_bridges_and_nested_guests() {
+    let c = db();
+    store(
+        &c,
+        &snapshot(
+            "b1",
+            T0 + H,
+            vec![
+                device("s:1:sw", T0 + H, SW1, "Office switch", port(GW, 1)),
+                device("s:1:gw", T0 + H, GW, "Gateway", Uplink::default()),
+                observed("s:1:h", T0 + H, HOST, port(SW1, 7), &["192.168.1.20"]),
+                observed("s:1:g1", T0 + H, GUEST1, port(SW1, 7), &["192.168.1.21"]),
+                observed("s:1:g2", T0 + H, GUEST2, port(SW1, 7), &["192.168.1.22"]),
+                observed("s:1:l", T0 + H, LAPTOP, port(SW1, 3), &["192.168.1.10"]),
+            ],
+        ),
+    );
+    store(&c, &snapshot("b2", T0 + H + 5 * 60_000, vec![]));
+    let g1 = at(&c, &rec(T0 + H + 60_000, Some(GUEST1), "192.168.1.21"));
+    assert_eq!(g1.mac.as_deref(), Some(GUEST1), "a guest stays its own device");
+    assert_eq!(g1.location, Location::Observed, "two snapshots cover the time");
+    let n: Vec<&str> = g1.neighbours.iter().map(|n| n.mac.as_str()).collect();
+    assert_eq!(
+        n,
+        [HOST, GUEST2],
+        "the others on port 7, not the laptop on port 3"
+    );
+    let parents: Vec<(&str, Option<u16>)> = g1.parents.iter().map(|h| (h.mac.as_str(), h.port)).collect();
+    assert_eq!(parents, [(SW1, Some(7)), (GW, Some(1))]);
+    assert_eq!(g1.parents[0].name.as_deref(), Some("Office switch"));
+
+    // The host's own records name the host: no hidden guest is invented behind it.
+    let host = at(&c, &rec(T0 + H + 60_000, Some(HOST), "192.168.1.20"));
+    assert_eq!(host.mac.as_deref(), Some(HOST));
+    assert_eq!(host.neighbours.len(), 2);
+
+    // A crowded port is capped.
+    let crowd: Vec<TopologyEvent> = (0..MAX_NEIGHBOURS + 3)
+        .map(|i| {
+            observed(
+                &format!("s:3:{i}"),
+                T0 + 2 * H,
+                &format!("bb:00:00:00:00:{i:02x}"),
+                port(SW1, 9),
+                &[],
+            )
+        })
+        .collect();
+    store(&c, &snapshot("b3", T0 + 2 * H, crowd));
+    let one = at(
+        &c,
+        &rec(T0 + 2 * H + 1, Some("bb:00:00:00:00:00"), "192.168.1.30"),
+    );
+    assert_eq!(one.neighbours.len(), MAX_NEIGHBOURS);
+    assert!(one.flags.contains(&"neighbours_truncated".to_string()));
+}
+
+/// Without a MAC on the record, the source address names the one device whose snapshot held it
+/// at the time; an address two devices held names none, and a reused address never carries a
+/// device over.
+#[test]
+fn addresses_are_inferred_only_when_one_device_held_them() {
+    let c = db();
+    let ip = "192.168.1.50";
+    store(
+        &c,
+        &snapshot(
+            "b1",
+            T0 + H,
+            vec![observed("s:1:l", T0 + H, LAPTOP, port(SW1, 3), &[ip])],
+        ),
+    );
+    store(
+        &c,
+        &snapshot(
+            "b2",
+            T0 + 5 * H,
+            vec![left("s:2:l", T0 + 5 * H, LAPTOP, TopologySource::Snapshot)],
+        ),
+    );
+    store(
+        &c,
+        &snapshot(
+            "b3",
+            T0 + 6 * H,
+            vec![observed("s:3:p", T0 + 6 * H, PHONE, ap(AP1), &[ip])],
+        ),
+    );
+
+    let a = at(&c, &rec(T0 + 2 * H, None, ip));
+    assert_eq!((a.mac.as_deref(), a.identity), (Some(LAPTOP), Identity::Inferred));
+    assert_eq!(a.confidence, Confidence::Stale, "no snapshot covers 2 h");
+    let b = at(&c, &rec(T0 + 6 * H + 1, None, ip));
+    assert_eq!((b.mac.as_deref(), b.identity), (Some(PHONE), Identity::Inferred));
+    assert_eq!(b.ap_mac.as_deref(), Some(AP1));
+    let gone = at(&c, &rec(T0 + 5 * H + 1, None, ip));
+    assert_eq!(gone.mac, None, "between the two holders the address names no one");
+
+    // Both hold it at once: reused, so neither.
+    store(
+        &c,
+        &snapshot(
+            "b4",
+            T0 + 7 * H,
+            vec![observed("s:4:l", T0 + 7 * H, LAPTOP, port(SW1, 3), &[ip])],
+        ),
+    );
+    let both = at(&c, &rec(T0 + 7 * H + 1, None, ip));
+    assert_eq!(both.mac, None);
+    assert_eq!(both.identity, Identity::Unknown);
+    assert!(both.flags.contains(&"address_reused".to_string()));
+    assert_eq!(both.gap.as_deref(), Some("no_identity"));
+    // Another network's address is never this one's.
+    let mut other = rec(T0 + 6 * H + 1, None, ip);
+    other.network = Some("n2".into());
+    assert_eq!(at(&c, &other).mac, None);
+}
+
+/// Times the edge couldn't read stay gaps with their reason, and missing evidence stays unknown.
+#[test]
+fn missing_evidence_and_gaps_are_explicit() {
+    let c = db();
+    let mut t = history(
+        "b1",
+        T0 + 10 * H,
+        T0 + 20 * H,
+        vec![connected("h:1", T0 + H, LAPTOP, port(SW1, 3))],
+    );
+    t.gaps.push(TopologyGap {
+        from_ms: T0,
+        to_ms: T0 + 10 * H,
+        reason: "truncated".into(),
+    });
+    store(&c, &t);
+    let in_gap = at(&c, &rec(T0 + 5 * H, Some(LAPTOP), "192.168.1.10"));
+    assert_eq!(in_gap.location, Location::Stale);
+    assert_eq!(in_gap.gap.as_deref(), Some("truncated"));
+    assert_eq!(in_gap.port, Some(3), "the last place it had, marked stale");
+    let after = at(&c, &rec(T0 + 30 * H, Some(LAPTOP), "192.168.1.10"));
+    assert_eq!(
+        (after.location, after.gap.as_deref()),
+        (Location::Stale, Some("not_observed"))
+    );
+    let never = at(&c, &rec(T0 + 15 * H, Some(PHONE), "192.168.1.11"));
+    assert_eq!(never.location, Location::Unknown);
+
+    // An edge that served no site then: identity only.
+    let mut standalone = rec(T0 + 15 * H, Some(PHONE), "192.168.1.11");
+    standalone.edge = "e2".into();
+    standalone.assignment = None;
+    let s = at(&c, &standalone);
+    assert_eq!((s.site.as_deref(), s.gap.as_deref()), (None, Some("no_site")));
+    assert_eq!(s.location, Location::Unknown);
+}
+
+/// Resumed, overlapping and repeated batches store each change once.
+#[test]
+fn overlapping_and_repeated_batches_store_once() {
+    let c = db();
+    let first = history(
+        "b1",
+        T0,
+        T0 + 2 * H,
+        vec![
+            connected("h:1", T0 + H, LAPTOP, port(SW1, 3)),
+            connected("h:2", T0 + H + 1, PHONE, ap(AP1)),
+        ],
+    );
+    assert_eq!(store(&c, &first).stored, 2);
+    let again = store(&c, &first);
+    assert_eq!(
+        (again.stored, again.duplicates),
+        (0, 2),
+        "sent again after a lost ack"
+    );
+    // The next read overlaps the last ten minutes and adds one move.
+    let next = history(
+        "b2",
+        T0 + 2 * H - 10 * 60_000,
+        T0 + 3 * H,
+        vec![
+            connected("h:2", T0 + H + 1, PHONE, ap(AP1)),
+            connected("h:3", T0 + 2 * H + 1, LAPTOP, port(SW1, 4)),
+        ],
+    );
+    let a = store(&c, &next);
+    assert_eq!((a.stored, a.duplicates), (1, 1));
+    // A snapshot repeating a device's state adds nothing; spans merge into one.
+    let s = store(
+        &c,
+        &snapshot(
+            "b3",
+            T0 + 3 * H,
+            vec![observed("s:3:l", T0 + 3 * H, LAPTOP, port(SW1, 4), &[])],
+        ),
+    );
+    assert_eq!((s.stored, s.duplicates), (0, 1));
+    let rows: i64 = c
+        .query_row("SELECT count(*) FROM unifi_topology", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(rows, 3);
+    let spans: Vec<(i64, i64)> = c
+        .prepare("SELECT from_ms, to_ms FROM unifi_topology_spans WHERE kind = 'history'")
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    assert_eq!(spans, [(T0, T0 + 3 * H)]);
+}
+
+/// Events too close to the record to order against it, or from a controller clock ahead, are
+/// flagged.
+#[test]
+fn clock_ambiguous_observations_are_flagged() {
+    let c = db();
+    store(
+        &c,
+        &history(
+            "b1",
+            T0,
+            T0 + 2 * H,
+            vec![
+                connected("h:1", T0 + H, LAPTOP, port(SW1, 3)),
+                connected("h:2", T0 + H + 2_000, LAPTOP, port(SW1, 4)),
+            ],
+        ),
+    );
+    let r = at(&c, &rec(T0 + H + 1_000, Some(LAPTOP), "192.168.1.10"));
+    assert_eq!(r.port, Some(3));
+    assert!(r.flags.contains(&"clock_ambiguous".to_string()), "{:?}", r.flags);
+    let clear = at(&c, &rec(T0 + H + 30_000, Some(LAPTOP), "192.168.1.10"));
+    assert!(clear.flags.is_empty(), "{:?}", clear.flags);
+    let mut ahead = connected("h:3", T0 + H + 60_000, PHONE, ap(AP1));
+    ahead.clock_ahead = true;
+    store(&c, &history("b2", T0, T0 + 2 * H, vec![ahead]));
+    let p = at(&c, &rec(T0 + H + 70_000, Some(PHONE), "192.168.1.11"));
+    assert!(p.flags.contains(&"clock_ambiguous".to_string()));
+}
+
+fn alert(c: &Connection, key: &str) -> i64 {
+    c.execute(
+        "INSERT INTO alerts(type, severity, kind, dedupe_key, title, details_json, first_seen, last_seen, count, state)
+         VALUES ('security', 'warning', 'category_blocked', ?1, 't', '{}', '2026-12-02T00:00:00Z', '2026-12-02T00:00:00Z', 1, 'open')",
+        [key],
+    )
+    .unwrap();
+    c.last_insert_rowid()
+}
+
+/// An alert keeps the context of its first record, filled late from event-time evidence while
+/// it may be, and keeps it once the history is purged.
+#[test]
+fn alert_context_is_enriched_late_and_survives_purge() {
+    let c = db();
+    let a = alert(&c, "k1");
+    let r = rec(T0 + 3 * H, Some(LAPTOP), "192.168.1.10");
+    capture_in(&c, a, &r, &ts(T0 + 3 * H)).unwrap();
+    let first = load(&c, a).unwrap().unwrap();
+    assert_eq!(first.location, Location::Unknown);
+    assert_eq!(first.record, r.api_id());
+    // Its first record's context stays: a later record doesn't replace it.
+    capture_in(
+        &c,
+        a,
+        &rec(T0 + 4 * H, Some(PHONE), "192.168.1.11"),
+        &ts(T0 + 4 * H),
+    )
+    .unwrap();
+    assert_eq!(load(&c, a).unwrap().unwrap().mac.as_deref(), Some(LAPTOP));
+
+    // The history arrives late (the edge was away), covering the record's time.
+    store(
+        &c,
+        &history(
+            "b1",
+            T0,
+            T0 + 5 * H,
+            vec![connected("h:1", T0 + H, LAPTOP, port(SW1, 3))],
+        ),
+    );
+    assert_eq!(enrich_in(&c, SITE, T0 + 5 * H).unwrap(), 1);
+    let filled = load(&c, a).unwrap().unwrap();
+    assert_eq!((filled.location, filled.port), (Location::Observed, Some(3)));
+    assert_eq!(filled.confidence, Confidence::Observed);
+
+    // Past the bound, nothing changes any more.
+    let b = alert(&c, "k2");
+    capture_in(
+        &c,
+        b,
+        &rec(T0 + 10 * H, Some(PHONE), "192.168.1.11"),
+        &ts(T0 + 10 * H),
+    )
+    .unwrap();
+    store(
+        &c,
+        &history(
+            "b2",
+            T0 + 5 * H,
+            T0 + 20 * H,
+            vec![connected("h:2", T0 + 9 * H, PHONE, ap(AP1))],
+        ),
+    );
+    assert_eq!(enrich_in(&c, SITE, T0 + 10 * H + ENRICH_MS + 1).unwrap(), 0);
+    assert_eq!(load(&c, b).unwrap().unwrap().location, Location::Unknown);
+
+    // History purged: the alerts keep what they saw.
+    c.execute_batch("DELETE FROM unifi_topology; DELETE FROM unifi_topology_ips; DELETE FROM unifi_topology_spans; DELETE FROM unifi_assignments;")
+        .unwrap();
+    let kept = load(&c, a).unwrap().unwrap();
+    assert_eq!(kept, filled);
+    assert_eq!(kept.ctags, ["kids", "school"]);
+}
+
+/// A standalone edge's record (no UniFi evidence) gets no context: topology never names a
+/// device for it, nor for a record the query log keeps without one.
+#[test]
+fn records_without_unifi_evidence_get_no_context() {
+    let c = db();
+    store(
+        &c,
+        &snapshot(
+            "b1",
+            T0 + H,
+            vec![observed("s:1:l", T0 + H, LAPTOP, port(SW1, 3), &["192.168.1.10"])],
+        ),
+    );
+    let a = alert(&c, "k1");
+    let plain = Rec {
+        edge: EDGE.into(),
+        ts: ts(T0 + H + 1),
+        client_ip: "192.168.1.10".into(),
+        ..Default::default()
+    };
+    assert!(!Facts::of(&plain).integrated());
+    capture_in(&c, a, &plain, &ts(T0 + H)).unwrap();
+    assert!(load(&c, a).unwrap().is_none());
+}

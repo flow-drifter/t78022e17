@@ -23,11 +23,15 @@
 //!   a request. A write is marked as started in
 //!   `state.json` before its request goes out: one the edge stopped during is reported
 //!   `interrupted`, never sent again.
+//! - **Topology** ([`topology`]): after a complete read, in the same pass, each site's
+//!   controller history since the end core acknowledged, and the read's moves, go to core as one
+//!   timestamped batch per site (`POST /v1/unifi/topology`), separately from the inventory.
 //! - **Conditions:** `unifi_controller`, keyed by the last read's error code, until a complete
 //!   read.
 
 pub mod client;
 pub mod read;
+pub mod topology;
 pub mod webhook;
 pub mod write;
 
@@ -48,6 +52,7 @@ use picket_api::unifi::{
     ControllerConfig, ControllerError, ControllerWrite, Inventory, MAX_CONTROLLER_WRITES,
     MAX_INVENTORY_BYTES, RETRY_S, Role, WriteResult, WriteState,
 };
+use picket_api::unifi::{Topology, TopologyAck};
 
 use crate::core_client::ClientError;
 use crate::edge::{CoreState, Edge};
@@ -196,6 +201,7 @@ pub struct Worker {
     held: BTreeSet<String>,
     session_since: Option<Timestamp>,
     neighbours: broadcast::Receiver<NeighbourEvent>,
+    topology: topology::Tracker,
 }
 
 impl Worker {
@@ -219,6 +225,7 @@ impl Worker {
             held: BTreeSet::new(),
             session_since: None,
             neighbours,
+            topology: topology::Tracker::default(),
         }
     }
 
@@ -334,6 +341,7 @@ impl Worker {
         self.client = None;
         self.last = None;
         self.last_at = None;
+        self.topology.clear();
         let c = ControllerClient::new(&cfg, key)?;
         self.client = Some(Arc::new(c));
         self.built = Some((cfg, hash));
@@ -587,8 +595,11 @@ impl Worker {
         let pending: Vec<String> = std::mem::take(&mut self.pending_macs).into_iter().collect();
         self.last_read = Some(Instant::now());
         let read_id = format!("{:016x}", rand::random::<u64>());
-        let inv = match tokio::time::timeout(self.t.read_deadline, read::read(&client, &cfg, read_id.clone()))
-            .await
+        let mut inv = match tokio::time::timeout(
+            self.t.read_deadline,
+            read::read(&client, &cfg, read_id.clone()),
+        )
+        .await
         {
             Ok(inv) => inv,
             Err(_) => Inventory {
@@ -600,6 +611,13 @@ impl Worker {
             },
         };
         self.set_condition(inv.error.as_ref());
+        let batches = if inv.complete {
+            let (batches, history) = self.topology_batches(&client, &inv).await;
+            inv.capabilities.port_history = history;
+            batches
+        } else {
+            Vec::new()
+        };
         if inv.complete {
             self.known_macs = inv
                 .sites
@@ -651,6 +669,7 @@ impl Worker {
         let now = Instant::now();
         let every = Duration::from_secs(u64::from(cfg.refresh_s)).max(self.t.min_refresh);
         if inv.complete && sent {
+            self.send_topology(&core, batches).await;
             self.backoff = self.t.retry;
             self.next_read = Some(now + every);
             if let Some(r) = refresh {
@@ -684,6 +703,100 @@ impl Worker {
             self.backoff = (self.backoff * 2).min(every);
         }
     }
+}
+
+impl Worker {
+    /// Each site's topology batch from a complete read (module docs of [`topology`]), with the
+    /// places it acknowledges; and whether every site's controller has a readable history.
+    async fn topology_batches(
+        &self,
+        client: &ControllerClient,
+        inv: &Inventory,
+    ) -> (
+        Vec<(Topology, std::collections::BTreeMap<String, topology::Place>)>,
+        bool,
+    ) {
+        let cursors = self.edge.state.get().unifi_topology_cursor.clone();
+        let at_ms = inv.observed_at.as_millisecond();
+        let now_ms = jiff::Timestamp::now().as_millisecond().max(at_ms);
+        let mut supported = !inv.sites.is_empty();
+        let mut out = Vec::new();
+        for site in &inv.sites {
+            let places = topology::places(site);
+            let snapshot =
+                topology::snapshot_events(self.topology.base(&site.id), &places, &inv.read_id, at_ms);
+            let (since, gap) = topology::history_start(cursors.get(&site.id).copied(), now_ms);
+            let history = match tokio::time::timeout(
+                self.t.read_deadline,
+                topology::read_history(client, &site.name, since, now_ms),
+            )
+            .await
+            {
+                Ok(Ok(h)) => Some(h),
+                Ok(Err(e)) => {
+                    tracing::debug!(code = %e.code, "reading the controller history; read again next time");
+                    None
+                }
+                Err(_) => None,
+            };
+            supported &= history.as_ref().is_some_and(|h| h.supported);
+            let b = topology::batch(
+                format!("{:016x}", rand::random::<u64>()),
+                &site.id,
+                Some((&inv.read_id, at_ms, snapshot)),
+                history,
+                gap,
+            );
+            out.push((b, places));
+        }
+        (out, supported)
+    }
+
+    /// Sends each batch; one core acknowledged moves its site's snapshot base and history cursor.
+    async fn send_topology(
+        &mut self,
+        core: &crate::core_client::CoreClient,
+        batches: Vec<(Topology, std::collections::BTreeMap<String, topology::Place>)>,
+    ) {
+        for (b, places) in batches {
+            let body = match encode_json(&b) {
+                Ok(b) => b,
+                Err(e) => {
+                    tracing::warn!("encoding the topology: {}", crate::diag::cap(e));
+                    continue;
+                }
+            };
+            match core.post_unifi_topology(body).await {
+                Ok(TopologyAck { batch_id, .. }) if batch_id == b.batch_id => {
+                    self.topology.acknowledged(&b.site, places);
+                    if let Some(to) = b.history_to_ms {
+                        let site = b.site.clone();
+                        if let Err(e) = self
+                            .edge
+                            .state
+                            .update_async(move |s| {
+                                let c = s.unifi_topology_cursor.entry(site).or_insert(to);
+                                *c = (*c).max(to);
+                            })
+                            .await
+                        {
+                            tracing::warn!("writing state.json: {}", crate::diag::cap_chain(&e));
+                        }
+                    }
+                }
+                Ok(_) => tracing::warn!("core acknowledged another topology batch; sending again later"),
+                Err(e) => tracing::debug!("sending the topology: {e}"),
+            }
+        }
+    }
+}
+
+/// Gzip JSON of `v`.
+fn encode_json<T: serde::Serialize>(v: &T) -> std::io::Result<Bytes> {
+    let json = serde_json::to_vec(v).map_err(std::io::Error::other)?;
+    let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    gz.write_all(&json)?;
+    Ok(Bytes::from(gz.finish()?))
 }
 
 /// Runs the worker. The webhook listener, when `edge.json` enables one, is its own task

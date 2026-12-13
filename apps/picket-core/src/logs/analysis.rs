@@ -1610,6 +1610,52 @@ pub(crate) fn raise_security(
     Ok(())
 }
 
+/// [`raise_security`] for an alert record `r` raised: the alert also keeps `r`'s device context
+/// at its time (`crate::unifi::topology::capture_in`), unless it has one.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "one record's alert, raised in the caller's transaction"
+)]
+pub(crate) fn raise_record_security(
+    alerts: &crate::alerts::Alerts,
+    tx: &rusqlite::Transaction<'_>,
+    spec: &RaiseSpec,
+    rule: EvidenceRule,
+    r: &Rec,
+    now: &str,
+    ch: &mut Changes,
+    new: &mut Vec<(i64, EvidenceRule)>,
+) -> rusqlite::Result<()> {
+    raise_security(alerts, tx, spec, rule, ch, new)?;
+    let id: Option<i64> = tx
+        .prepare_cached("SELECT id FROM alerts WHERE dedupe_key = ?1")?
+        .query_row([&spec.dedupe_key], |row| row.get(0))
+        .optional()?;
+    if let Some(id) = id {
+        crate::unifi::topology::capture_in(tx, id, r, now)?;
+    }
+    Ok(())
+}
+
+/// What an alert raised by record `r` names of it for the original query link (the edge and
+/// time) and its UniFi evidence (#729), added to the alert's details.
+pub(crate) fn record_details(r: &Rec, details: &mut serde_json::Value) {
+    let Some(o) = details.as_object_mut() else { return };
+    o.insert("answered_at".into(), json!(r.ts));
+    for (k, v) in [
+        ("selected", &r.selected),
+        ("refusal", &r.refusal),
+        ("assignment", &r.assignment),
+        ("network", &r.network),
+        ("mac", &r.mac),
+        ("device_key", &r.device_key),
+    ] {
+        if let Some(v) = v {
+            o.insert(k.into(), json!(v));
+        }
+    }
+}
+
 /// The alert effects of one record's attribution.
 #[expect(
     clippy::too_many_arguments,
@@ -1811,10 +1857,13 @@ fn lookup_blocked_in(
     Ok(())
 }
 
-/// Raises `category_blocked` for record `r` (core.md §9): keyed on (device, registrable domain)
-/// (Grouping), warning when a `security` feed or provider blocked it, else info; `by` names the
-/// source in the title and `source` lists them in the details. The evidence rule copies that
-/// device's records under the domain; the alert's `edge` is the record's (core.md §9 record).
+/// Raises `category_blocked` for record `r`: keyed on (device, registrable domain), the device
+/// being [`evidence::group_of`] the record (an integrated edge's stable key on its edge),
+/// warning when a `security` feed or provider blocked it, else info; `by` names the source in
+/// the title and `source` lists them in the details, with the record's time (`answered_at`) and
+/// UniFi evidence for the original query link. The evidence rule copies that device's records
+/// under the domain; the alert's `edge` is the record's, and it keeps the record's device context
+/// at its time.
 #[expect(
     clippy::too_many_arguments,
     reason = "one record's alert, raised in the caller's transaction"
@@ -1830,6 +1879,7 @@ fn raise_category_blocked_in(
     new: &mut Vec<(i64, EvidenceRule)>,
 ) -> rusqlite::Result<()> {
     let device = evidence::device_of(r);
+    let group = evidence::group_of(r);
     let domain = crate::psl::grouping_key(&r.qname);
     let mut details = json!({
         "device": device, "source_addr": r.client_ip, "domain": domain, "name": r.qname,
@@ -1837,6 +1887,7 @@ fn raise_category_blocked_in(
         "record": record::record_id(&r.ts, &r.edge, &r.boot, r.seq),
     });
     details[source.0] = serde_json::Value::Array(source.1);
+    record_details(r, &mut details);
     let spec = RaiseSpec::new(
         "category_blocked",
         if security {
@@ -1844,7 +1895,7 @@ fn raise_category_blocked_in(
         } else {
             Severity::Info
         },
-        alerts_mod::category_blocked_key(&device, &r.qname),
+        alerts_mod::category_blocked_key(&group, &r.qname),
         format!(
             "{} was blocked from {} by {by} its profile alerts on",
             crate::util::sanitize_for_message(&device, 128),
@@ -1856,10 +1907,11 @@ fn raise_category_blocked_in(
     .seen_on_edge(&r.edge);
     let rule = EvidenceRule {
         domain,
-        device: Some(device),
+        device: Some(group),
         ..Default::default()
     };
-    raise_security(alerts, tx, &spec, rule, ch, new)
+    let now = alerts.now_ts();
+    raise_record_security(alerts, tx, &spec, rule, r, &now, ch, new)
 }
 
 /// `wire_mismatch` (core.md §6): keyed on the edge and the release that logged the record (the
