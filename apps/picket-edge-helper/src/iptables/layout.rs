@@ -953,7 +953,7 @@ pub struct NetPlace {
 }
 
 impl NetPlace {
-    fn plain(catch_all: CatchAll, shadowed: bool, iface: &str) -> Self {
+    pub fn plain(catch_all: CatchAll, shadowed: bool, iface: &str) -> Self {
         NetPlace {
             catch_all,
             shadowed,
@@ -1165,10 +1165,70 @@ fn guard_text(r: &Rule, iface: &str) -> Option<String> {
     Some(super::model::join_toks(&kept))
 }
 
-/// Targets that let a packet go on to the next rule.
-const CONTINUE_TARGETS: [&str; 9] = [
-    "LOG", "NFLOG", "MARK", "CONNMARK", "TCPMSS", "AUDIT", "TRACE", "DSCP", "CLASSIFY",
+/// Targets that only record a packet and let it go on to the next rule.
+const LOG_TARGETS: [&str; 4] = ["LOG", "NFLOG", "AUDIT", "TRACE"];
+
+/// Match modules whose result depends only on the packet, its connection and the sets' members
+/// when it is checked, so a copy in `PICKET-FWD` matches exactly what the original would.
+/// Anything else (`limit`, `hashlimit`, `statistic`, `recent`, `quota`, `connlimit`, an unknown
+/// module) keeps state of its own per rule or changes it: a copy can't stand in for it.
+const PURE_MODULES: [&str; 23] = [
+    "comment",
+    "conntrack",
+    "state",
+    "tcp",
+    "udp",
+    "icmp",
+    "icmp6",
+    "sctp",
+    "multiport",
+    "iprange",
+    "set",
+    "mark",
+    "connmark",
+    "mac",
+    "addrtype",
+    "pkttype",
+    "length",
+    "dscp",
+    "tos",
+    "ttl",
+    "hl",
+    "time",
+    "policy",
 ];
+
+/// A rule only for connection states `PICKET-FWD` never accepts (it returns every packet that is
+/// neither NEW nor established or related).
+fn never_accepted(s: &Spec) -> bool {
+    s.modules
+        .iter()
+        .filter(|m| m.name == "conntrack" || m.name == "state")
+        .flat_map(|m| m.opts.iter())
+        .filter(|o| o.name == "--ctstate" || o.name == "--state")
+        .any(|o| {
+            !o.neg
+                && o.args.first().is_some_and(|a| {
+                    a.split(',')
+                        .all(|x| x.eq_ignore_ascii_case("INVALID") || x.eq_ignore_ascii_case("UNTRACKED"))
+                })
+        })
+}
+
+/// Why a copy of this deny's matches can't re-check it, if it can't.
+fn uncopyable(s: &Spec) -> Option<String> {
+    if s.unknown > 0 {
+        return Some("matches Picket can't read".into());
+    }
+    s.modules.iter().find_map(|m| {
+        let pure = PURE_MODULES.contains(&m.name.as_str())
+            && (m.name != "set"
+                || m.opts
+                    .iter()
+                    .all(|o| o.name == "--match-set" || o.name == "--return-nomatch"));
+        (!pure).then(|| format!("the {} match", m.name))
+    })
+}
 
 fn label_of(r: &Rule, s: &Spec) -> String {
     s.comment()
@@ -1179,12 +1239,17 @@ fn label_of(r: &Rule, s: &Spec) -> String {
 }
 
 /// The administrator denies below `specs[block]` in `c` that may see `iface`'s traffic, as guard
-/// match text, or why an accept above the block can't be made safe. A deny on every destination
-/// for the whole network (another block, such as the Block All below a network's own) is what
-/// Picket stands in for and needs none. Accepts need none either: without Picket the block
-/// refuses that traffic before it gets there.
+/// match text, or why an accept above the block can't be made safe. Every such deny is copied,
+/// those below the Block All and those limited to established or related connections too
+/// (`PICKET-FWD` accepts those first); only denies of states `PICKET-FWD` never accepts
+/// (`INVALID`, `UNTRACKED`) and further blocks for the whole network need none. Accepts need none
+/// either: without Picket the block refuses that traffic before it gets there. Withheld, because
+/// no copy can re-check them in `PICKET-FWD`: a deny with a rate limit, counter or other stateful
+/// match; a rule that changes what later rules match (`MARK`, `CONNMARK`, …); on UniFi, a deny of
+/// all of the network's traffic that is no policy; a `RETURN` or a jump.
 fn guards_below(
     t: &Table,
+    platform: Platform,
     c: &Chain,
     base: &Base<'_>,
     block: usize,
@@ -1197,16 +1262,32 @@ fn guards_below(
             return Err(format!("an unparseable rule below the block in {}", c.name));
         }
         let s = base.specs[j];
-        if is_log(s) || !may_see(s.in_if.as_ref(), iface) || excludes_new(s) {
+        if is_log(s) || !may_see(s.in_if.as_ref(), iface) || never_accepted(s) {
             continue;
         }
+        let label = label_of(base.rules[j], s);
         match s.target_name() {
             Some("ACCEPT") => {}
             Some("DROP" | "REJECT") => {
-                if blanket_deny(s) && cover(s, iface, scopes) == Cover::Full {
-                    // Another block for the whole network: nothing below it sees a new
-                    // connection from the network.
-                    break;
+                if broad_deny(s) || (blanket_deny(s) && cover(s, iface, scopes) == Cover::Full) {
+                    // Another block for the whole network (the Block All, or UniFi's default
+                    // deny, below a network's own block): Picket stands in for it as for the
+                    // block, with nothing to re-check. On UniFi a deny scoped to the network by
+                    // interface or source must prove itself a policy: any other might be meant
+                    // to hold against every grant.
+                    if platform == Platform::Unifi && !broad_deny(s) && !proven_block(base, j) {
+                        return Err(format!(
+                            "a deny for all of {iface}'s traffic below its block in {} is not a UniFi policy ({label})",
+                            c.name
+                        ));
+                    }
+                    continue;
+                }
+                if let Some(why) = uncopyable(s) {
+                    return Err(format!(
+                        "a deny below the block in {} uses {why}, which Picket can't re-check ({label})",
+                        c.name
+                    ));
                 }
                 let Some(m) = guard_text(base.rules[j], iface) else {
                     return Err(format!("an unparseable rule below the block in {}", c.name));
@@ -1221,12 +1302,12 @@ fn guards_below(
                     ));
                 }
             }
-            Some(n) if CONTINUE_TARGETS.contains(&n) => {}
+            Some(n) if LOG_TARGETS.contains(&n) => {}
             Some("RETURN") => return Err(format!("a RETURN rule below the block in {}", c.name)),
             Some(n) if t.has_chain(n) => return Err(format!("a jump to {n} below the block in {}", c.name)),
             other => {
                 return Err(format!(
-                    "a rule with target {} below the block in {}",
+                    "a rule with target {} below the block in {} ({label})",
                     other.unwrap_or("none"),
                     c.name
                 ));
@@ -1236,10 +1317,25 @@ fn guards_below(
     Ok(out)
 }
 
+/// UniFi: does `specs[i]` prove itself an administrator's network block? A user Firewall Policy
+/// (tagged, or with UniFi's numeric user-policy comment) or an Object Manager block
+/// (`GEN_BLK_FP`), not a predefined rule. A deny without such proof may be anything (a script's
+/// rule, a quarantine): Picket never takes it for the network's block.
+fn proven_block(base: &Base<'_>, i: usize) -> bool {
+    let specs = &base.specs;
+    !base.opaque[i]
+        && !is_predef(specs, i)
+        && (is_tagged_policy(specs, i)
+            || is_unifi_user_policy_comment(specs[i])
+            || specs[i].comment().is_some_and(|c| c.contains("GEN_BLK_FP")))
+}
+
 /// Where `iface`'s jump goes in this family, per network: directly above the first deny on
 /// every destination that covers the network's whole source scope (a network-specific Object
-/// Manager block, verified against the interface's subnets and the members of its source set),
-/// else above the chain's catch-all ([`place`]). Several networks sharing a zone chain each get
+/// Manager block, verified against the interface's subnets and the members of its source set;
+/// on UniFi only a deny proven to be a policy, [`proven_block`]), else above the chain's
+/// catch-all ([`place`]). A UniFi deny for the whole network without that proof leaves the
+/// network without a place. Several networks sharing a zone chain each get
 /// their own insertion point. Administrator rules above the block run first, as without Picket;
 /// administrator denies below it are listed as guards. A block whose source set can't be read
 /// leaves the network without a place: which rule is its block would be a guess.
@@ -1268,6 +1364,16 @@ pub fn place_network(t: &Table, platform: Platform, iface: &str, scopes: &Scopes
             continue;
         }
         match cover(s, iface, scopes) {
+            Cover::Full if platform == Platform::Unifi && !proven_block(&base, i) => {
+                return NetPlace::plain(
+                    CatchAll::Unknown(format!(
+                        "a deny for all of {iface}'s traffic in {chain} is not a UniFi policy, so it can't be taken for the network's block ({})",
+                        label_of(base.rules[i], s)
+                    )),
+                    shadowed,
+                    iface,
+                );
+            }
             Cover::Full => {
                 own = Some(i);
                 break;
@@ -1305,7 +1411,7 @@ pub fn place_network(t: &Table, platform: Platform, iface: &str, scopes: &Scopes
         if own.is_some() {
             p.matches = scope_text(specs[b], iface);
         }
-        match guards_below(t, c, &base, b, iface, scopes) {
+        match guards_below(t, platform, c, &base, b, iface, scopes) {
             Ok(g) => p.guards = g,
             Err(e) => p.unsafe_reason = Some(e),
         }

@@ -273,6 +273,8 @@ pub struct FakeState {
     pub write_fail: bool,
     /// How often the gateway's addresses were read.
     pub addr_reads: usize,
+    /// While set, reading the gateway's addresses fails.
+    pub addr_fail: bool,
     /// Time each control-path add batch takes, failed or not: the clocks move on by this after it
     /// (a slow restore).
     pub add_ctl_delay: Duration,
@@ -335,6 +337,7 @@ impl FakeBackend {
                 created: Vec::new(),
                 write_fail: false,
                 addr_reads: 0,
+                addr_fail: false,
                 add_ctl_delay: Duration::ZERO,
                 list_delay: Duration::ZERO,
                 create_fail: Vec::new(),
@@ -772,6 +775,9 @@ impl Backend for FakeBackend {
     fn addresses(&self) -> Result<Vec<IfAddr>, ExecError> {
         let mut st = self.st();
         st.addr_reads += 1;
+        if st.addr_fail {
+            return Err(ExecError::Timeout);
+        }
         Ok(st.addrs.clone())
     }
 
