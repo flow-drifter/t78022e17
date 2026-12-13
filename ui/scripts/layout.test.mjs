@@ -644,7 +644,7 @@ test("phone actions, badges and provider timestamps stay in their own table cell
     ]) {
       await open(page, path);
       const table = page.getByRole("table", { name, exact: true });
-      const targets = table.locator(selector);
+      const targets = table.locator(selector).filter({ visible: true });
       await targets.first().waitFor();
       if (name === "Keys waiting for approval") {
         const action = table.getByRole("link", { name: /^Review and approve key / }).first();
@@ -658,6 +658,9 @@ test("phone actions, badges and provider timestamps stay in their own table cell
       if (name === "Profiles") {
         const duplicate = table.getByRole("link", { name: "Duplicate Default", exact: true });
         assert.ok((await duplicate.boundingBox()).height >= 36);
+        // On phones the trial badge moves into the expanded row.
+        await table.getByRole("button", { name: "More about Default", exact: true }).click();
+        await table.locator('tr[data-slot="row-detail"] [data-tone="observing"]').waitFor();
       }
       if (name === "Provider checks") {
         const failed = table.getByRole("row").filter({ has: page.getByText("Failed", { exact: true }) }).first();
