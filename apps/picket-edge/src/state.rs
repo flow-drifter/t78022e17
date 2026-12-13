@@ -86,24 +86,32 @@ pub struct State {
     pub extra: serde_json::Map<String, serde_json::Value>,
 }
 
+/// Only overlap a completed read. A limited read may cover less than the
+/// overlap, in which case rewinding it would keep reading the same events.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HistoryCursor {
+    pub through_ms: i64,
+    pub caught_up: bool,
+}
+
 /// The ends of the controller history core acknowledged (Unix ms) by site, under the controller
 /// generation they were read under.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TopologyCursor {
     pub generation: String,
-    pub sites: std::collections::BTreeMap<String, i64>,
+    pub sites: std::collections::BTreeMap<String, HistoryCursor>,
 }
 
 impl TopologyCursor {
     /// `site`'s cursor under `generation`; none under another generation.
-    pub fn get(c: Option<&Self>, generation: &str, site: &str) -> Option<i64> {
+    pub fn get(c: Option<&Self>, generation: &str, site: &str) -> Option<HistoryCursor> {
         c.filter(|c| c.generation == generation)
             .and_then(|c| c.sites.get(site).copied())
     }
 
     /// Moves `site`'s cursor under `generation` to `to` (never back); a cursor of another
     /// generation is dropped first.
-    pub fn advance(c: &mut Option<Self>, generation: &str, site: &str, to: i64) {
+    pub fn advance(c: &mut Option<Self>, generation: &str, site: &str, to: HistoryCursor) {
         let cur = match c {
             Some(c) if c.generation == generation => c,
             _ => c.insert(Self {
@@ -112,7 +120,9 @@ impl TopologyCursor {
             }),
         };
         let v = cur.sites.entry(site.to_owned()).or_insert(to);
-        *v = (*v).max(to);
+        if to.through_ms >= v.through_ms {
+            *v = to;
+        }
     }
 }
 

@@ -930,7 +930,10 @@ impl Worker {
                 topology: b,
                 places,
                 held,
-                cursor,
+                cursor: cursor.map(|through_ms| crate::state::HistoryCursor {
+                    through_ms,
+                    caught_up: through_ms >= now_ms,
+                }),
             });
         }
         (out, supported)
@@ -987,7 +990,7 @@ struct Batch {
     topology: Topology,
     places: std::collections::BTreeMap<String, topology::Place>,
     held: std::collections::BTreeMap<String, Option<topology::Place>>,
-    cursor: Option<i64>,
+    cursor: Option<crate::state::HistoryCursor>,
 }
 
 /// `fe80::/10`: a link's own, never one a read lists.

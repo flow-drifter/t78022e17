@@ -1224,7 +1224,10 @@ async fn topology_follows_each_complete_read_and_resumes() {
             edge.state.get().unifi_topology_cursor.as_ref(),
             &first.generation,
             "s1"
-        ) == Some(to))
+        ) == Some(picket_edge::state::HistoryCursor {
+            through_ms: to,
+            caught_up: true
+        }))
         .await,
         "the acknowledged end is kept"
     );

@@ -12,7 +12,8 @@
 //!   in pages of [`HISTORY_PAGE`], for wireless connects, roams and disconnects (event times in
 //!   milliseconds), and the wired port timeline ([`super::ports`]) for cable moves. The event
 //!   list's wired connects and disconnects are used only while the timeline can't be read. Each
-//!   read resumes at the site's cursor (`state.json`), [`TOPOLOGY_OVERLAP_MS`] earlier, and
+//!   read resumes at the site's cursor (`state.json`), overlapping completed reads by
+//!   [`TOPOLOGY_OVERLAP_MS`]. It
 //!   reaches back at most [`TOPOLOGY_BACKFILL_MS`]; core drops repeated events by key.
 //! - **Coverage** ([`combine`]): a batch claims one interval both lists read in full (after the
 //!   last timeline window that wasn't), and only that. The cursor moves, once core acknowledges the batch, to the end the timeline reached
@@ -298,19 +299,20 @@ pub fn snapshot_events(
 
 /// Where the next history read of a site starts, and the gap an absence longer than the
 /// backfill leaves (module docs).
-pub fn history_start(cursor: Option<i64>, now_ms: i64) -> (i64, Option<TopologyGap>) {
+pub fn history_start(cursor: Option<crate::state::HistoryCursor>, now_ms: i64) -> (i64, Option<TopologyGap>) {
     let floor = now_ms - TOPOLOGY_BACKFILL_MS;
     match cursor {
         None => (floor, None),
-        Some(c) if c < floor => (
+        Some(c) if c.through_ms < floor => (
             floor,
             Some(TopologyGap {
-                from_ms: c,
+                from_ms: c.through_ms,
                 to_ms: floor,
                 reason: "backfill_bound".into(),
             }),
         ),
-        Some(c) => ((c - TOPOLOGY_OVERLAP_MS).max(floor), None),
+        Some(c) if c.caught_up => ((c.through_ms - TOPOLOGY_OVERLAP_MS).max(floor), None),
+        Some(c) => (c.through_ms, None),
     }
 }
 
@@ -635,14 +637,42 @@ mod tests {
             && e.key == "s:r3:dd:00:00:00:00:01"));
     }
 
+    fn complete(through_ms: i64) -> crate::state::HistoryCursor {
+        crate::state::HistoryCursor {
+            through_ms,
+            caught_up: true,
+        }
+    }
+
     #[test]
     fn history_resumes_with_overlap_and_flags_long_absences() {
         let now = 100 * 3_600_000;
         assert_eq!(history_start(None, now), (now - TOPOLOGY_BACKFILL_MS, None));
         let c = now - 3_600_000;
-        assert_eq!(history_start(Some(c), now), (c - TOPOLOGY_OVERLAP_MS, None));
+        assert_eq!(
+            history_start(Some(complete(c)), now),
+            (c - TOPOLOGY_OVERLAP_MS, None)
+        );
+        // Dense history exhausts the request limit after only one minute.
+        // Even across a restart the next batch starts where that one ended.
+        let mut cursor = None;
+        for minute in 1..=12 {
+            let through_ms = c + minute * 60_000;
+            crate::state::TopologyCursor::advance(
+                &mut cursor,
+                "g",
+                "s",
+                crate::state::HistoryCursor {
+                    through_ms,
+                    caught_up: false,
+                },
+            );
+            cursor = serde_json::from_slice(&serde_json::to_vec(&cursor).unwrap()).unwrap();
+            let saved = crate::state::TopologyCursor::get(cursor.as_ref(), "g", "s");
+            assert_eq!(history_start(saved, now), (through_ms, None));
+        }
         let old = now - TOPOLOGY_BACKFILL_MS - 5;
-        let (since, gap) = history_start(Some(old), now);
+        let (since, gap) = history_start(Some(complete(old)), now);
         assert_eq!(since, now - TOPOLOGY_BACKFILL_MS);
         let g = gap.unwrap();
         assert_eq!(
@@ -886,18 +916,18 @@ mod tests {
         assert_eq!(t.base("g1", "s1"), None, "the old generation's bases go");
 
         let mut c = None;
-        crate::state::TopologyCursor::advance(&mut c, "g1", "s1", 100);
-        crate::state::TopologyCursor::advance(&mut c, "g1", "s1", 50);
+        crate::state::TopologyCursor::advance(&mut c, "g1", "s1", complete(100));
+        crate::state::TopologyCursor::advance(&mut c, "g1", "s1", complete(50));
         assert_eq!(
             crate::state::TopologyCursor::get(c.as_ref(), "g1", "s1"),
-            Some(100),
+            Some(complete(100)),
             "never back"
         );
         assert_eq!(crate::state::TopologyCursor::get(c.as_ref(), "g2", "s1"), None);
-        crate::state::TopologyCursor::advance(&mut c, "g2", "s1", 10);
+        crate::state::TopologyCursor::advance(&mut c, "g2", "s1", complete(10));
         assert_eq!(
             crate::state::TopologyCursor::get(c.as_ref(), "g2", "s1"),
-            Some(10)
+            Some(complete(10))
         );
         assert_eq!(crate::state::TopologyCursor::get(c.as_ref(), "g1", "s1"), None);
     }
