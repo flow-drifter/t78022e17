@@ -824,8 +824,10 @@ impl<'a> Rights<'a> {
 /// Unresolved sources are refused before anything else, and UniFi devices are matched before
 /// client rules apply. Unrelated memberships never reach an assignment, so they can't change the
 /// result. The gateway's row is for a query the gateway itself sent: a resolver there may
-/// forward any LAN client's query, so a source is the gateway only once its origin is verified
-/// (until then the edge refuses it as [`Refusal::GatewayUnverified`](crate::logs::Refusal)).
+/// forward any LAN client's query, so a source is the gateway only once the edge has verified
+/// its origin from the sending socket's owner (otherwise it refuses it as
+/// [`Refusal::GatewayUnverified`](crate::logs::Refusal), or as `SharedResolver` when that owner
+/// serves DNS itself).
 pub fn rights<'a>(a: &Assignment, who: Who<'a>) -> Rights<'a> {
     use crate::logs::{Refusal as R, Selected as S};
     match who {

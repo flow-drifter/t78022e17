@@ -747,6 +747,7 @@ pub async fn evaluate(edge: &Edge, queries: &[ObjectQuery]) -> Vec<Seen> {
             msg: &msg,
             client: SocketAddr::new(q.client, 53_000),
             ingress: None,
+            local: None,
             listener: "lan-dns",
             udp_payload: 1232,
             proto: Proto::Udp,

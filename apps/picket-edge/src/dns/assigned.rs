@@ -11,7 +11,10 @@
 //!   never decides.
 //! - **Identity.** The source's MAC is the one the kernel's neighbour table holds for it **on
 //!   that link** ([`NeighbourMap::mac_on`]). Loopback and the edge's own addresses never
-//!   resolve: a local resolver forwarding LAN queries looks the same.
+//!   resolve to a client: a local resolver forwarding LAN queries looks the same. Such a query
+//!   is the gateway's own only when the kernel names its socket's owner and that owner is
+//!   trusted and serves no DNS ([`crate::gateway::origin`]); a resolver's is refused
+//!   ([`Refusal::SharedResolver`]), any other unproven one too.
 //! - **Network.** The link's networks are those whose gateway address is configured on it (a
 //!   fresh interface read); the one whose subnet holds the source most specifically decides (two
 //!   at once refuse), a link-local source taking the link's only network. Without a network on
@@ -22,8 +25,8 @@
 //!   decide.
 //! - **Choice:** [`picket_api::unifi::rights`], the rules core previews and replays too, on
 //!   what was resolved here. The gateway's MAC gets nothing ([`Refusal::GatewayUnverified`]):
-//!   a resolver there forwards any client's query, and nothing here verifies that the gateway
-//!   itself asked.
+//!   a resolver there forwards any client's query, and a MAC can't tell who asked. Only a
+//!   verified local origin gets the gateway's row: its sole tag profile.
 //! - **Device.** Limits, temporary allows and the log's `device` key a source by its verified
 //!   MAC, else its address; `$client` is that MAC (never a display name) and `$ctag` the
 //!   mapped tags of the applied assignment, so renames and unrelated memberships don't change
@@ -49,6 +52,8 @@ use super::profiles::{Choice, Device, DeviceKey};
 use super::runtime::DnsRuntime;
 use crate::assignment::{Held, refusal};
 use crate::edge::Edge;
+use crate::gateway::origin::Verdict;
+use crate::gateway::sockdiag::Transport;
 use crate::neighbours::{Mac, NeighbourMap, parse_mac};
 
 /// An assignment compiled against one interface read: lookups by link and MAC.
@@ -120,6 +125,9 @@ pub struct Source {
     pub ambiguous: bool,
     /// Loopback, or one of the edge's own addresses.
     pub local: bool,
+    /// For a local source, what its socket's owner proves ([`crate::gateway::origin`]):
+    /// unproven until judged.
+    pub origin: Verdict,
 }
 
 /// The ingress a stream's peer address carries itself: a link-local IPv6 peer's scope (the
@@ -164,6 +172,7 @@ pub fn identify(ip: IpAddr, ingress: Option<u32>, nb: &NeighbourMap, t: &Table, 
         routed_back: ingress.is_none(),
         ambiguous: false,
         local,
+        origin: Verdict::Unproven,
     };
     if local {
         return s;
@@ -278,10 +287,37 @@ fn network(c: &Compiled, s: &Source) -> Result<u16, Refusal> {
     Err(Refusal::UnknownNetwork)
 }
 
+/// The assignment's one gateway row: none when it lists none or several.
+fn gateway(a: &Assignment) -> Option<&picket_api::unifi::DeviceAssignment> {
+    let mut rows = a.devices.iter().filter(|d| d.is_gateway);
+    let first = rows.next()?;
+    rows.next().is_none().then_some(first)
+}
+
 /// The profile the assignment gives `s` (named: the profile in the DoH path or DoT name).
 /// Nothing allocated.
 pub fn select<'a>(c: &Compiled, a: &'a Assignment, s: &Source, named: Option<&str>) -> Selection<'a> {
-    if s.local || s.ambiguous {
+    if s.local {
+        // The gateway's own query gets the gateway's row; nothing else local gets anything.
+        let who = match s.origin {
+            Verdict::Gateway => gateway(a).map_or(Who::Refused(Refusal::GatewayUnverified), Who::Device),
+            Verdict::Shared => Who::Refused(Refusal::SharedResolver),
+            Verdict::Unproven => Who::Refused(Refusal::GatewayUnverified),
+        };
+        let ctags: &'a [String] = match who {
+            Who::Device(d) => &d.ctags,
+            _ => &[],
+        };
+        return Selection {
+            network: None,
+            result: rights(a, who).choose(named).map(|(profile, selected)| Pick {
+                profile,
+                selected,
+                ctags,
+            }),
+        };
+    }
+    if s.ambiguous {
         return Selection {
             network: None,
             result: Err(Refusal::UnresolvedIdentity),
@@ -436,10 +472,20 @@ impl Resolved {
     }
 }
 
+/// How a query reached the edge, for judging a local sender ([`crate::gateway::origin`]): its
+/// transport, the sender's address and the address it arrived at.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Arrival {
+    pub transport: Transport,
+    pub peer: SocketAddr,
+    pub ours: SocketAddr,
+}
+
 /// The source of a query from `ip` (arrived on `ingress`) and the profile it gets, `named` in
 /// the DoH path or DoT name. Refusals of conflicting groups or tags raise
 /// `unifi_assignment_conflict`, which [`sweep_conflicts`] clears. Nothing allocated, except
-/// raising that alert the first time.
+/// raising that alert the first time. A local source is never judged here: its query is
+/// refused ([`resolve_arrived`] judges it).
 pub fn resolve(
     edge: &Edge,
     rt: &DnsRuntime,
@@ -447,8 +493,26 @@ pub fn resolve(
     ingress: Option<u32>,
     named: Option<&str>,
 ) -> Resolved {
+    resolve_arrived(edge, rt, ip, ingress, named, None)
+}
+
+/// [`resolve`] for a query that arrived as `arrival` says: a local sender is judged by its
+/// socket's owner.
+pub fn resolve_arrived(
+    edge: &Edge,
+    rt: &DnsRuntime,
+    ip: IpAddr,
+    ingress: Option<u32>,
+    named: Option<&str>,
+    arrival: Option<Arrival>,
+) -> Resolved {
     let snap = edge.dns.interfaces.snapshot();
-    let (s, device, key) = identity_in(edge, &snap, ip, ingress);
+    let (mut s, device, key) = identity_in(edge, &snap, ip, ingress);
+    if s.local
+        && let Some(a) = arrival
+    {
+        s.origin = edge.origins.judge(a.transport, a.peer, a.ours);
+    }
     let mut out = Resolved {
         device,
         key,
@@ -496,7 +560,12 @@ pub fn resolve(
     out.network = sel.network;
     match sel.result {
         Ok(p) => {
-            if let Some(m) = s.mac {
+            if s.local {
+                out.tags = (0u32..)
+                    .zip(&a.devices)
+                    .find(|(_, d)| d.is_gateway)
+                    .map_or(Tags::None, |(i, _)| Tags::Device(i));
+            } else if let Some(m) = s.mac {
                 out.tags = match (c.devices.get(&m), c.clients.get(&m)) {
                     (Some(&i), _) => Tags::Device(i),
                     (None, Some(&i)) => Tags::Client(i),
@@ -802,6 +871,7 @@ mod tests {
             routed_back: false,
             ambiguous: false,
             local: false,
+            origin: Verdict::Unproven,
         }
     }
 
@@ -962,12 +1032,12 @@ mod tests {
         s.ambiguous = true;
         assert_eq!(sel(&a, s, None), Err(Refusal::UnresolvedIdentity));
         let lo = identify(ip("127.0.0.1"), Some(1), &nb, &t, false);
-        assert_eq!(sel(&a, lo, None), Err(Refusal::UnresolvedIdentity));
+        assert_eq!(sel(&a, lo, None), Err(Refusal::GatewayUnverified));
         let own = identify(ip("192.168.1.1"), Some(LAN), &nb, &t, true);
         assert_eq!(
             sel(&a, own, Some("infra")),
-            Err(Refusal::UnresolvedIdentity),
-            "a forwarding resolver on the gateway never gets the gateway's tag"
+            Err(Refusal::GatewayUnverified),
+            "an unproven local sender never gets the gateway's tag"
         );
         // Two networks claiming one subnet on one link: neither is chosen.
         let mut b = assignment();

@@ -283,14 +283,29 @@ impl Env {
         named: Option<&str>,
         name: &str,
     ) -> Heard {
+        let client = SocketAddr::new(from.parse().unwrap(), 53_000);
+        self.ask_at(client, None, ingress, proto, named, name).await
+    }
+
+    /// [`Self::ask`] from `client` to `local`, the address the query arrived at.
+    async fn ask_at(
+        &self,
+        client: SocketAddr,
+        local: Option<SocketAddr>,
+        ingress: Option<u32>,
+        proto: Proto,
+        named: Option<&str>,
+        name: &str,
+    ) -> Heard {
         self.edge().dns.interfaces.set(table());
         let msg = Q::new(name, 1).bytes();
         let out = pipeline::serve(
             self.edge(),
             Inbound {
                 msg: &msg,
-                client: SocketAddr::new(from.parse().unwrap(), 53_000),
+                client,
                 ingress,
+                local,
                 listener: "lan-dns",
                 udp_payload: 1232,
                 proto,
@@ -333,6 +348,7 @@ impl Env {
                 msg: &msg,
                 client: SocketAddr::new(from.parse().unwrap(), 53_000),
                 ingress,
+                local: None,
                 listener: "lan-dns",
                 udp_payload: 1232,
                 proto,
@@ -406,10 +422,15 @@ enum Heard {
 }
 
 async fn start() -> Env {
+    start_with(json!({})).await
+}
+
+/// [`start`] with `extra` in `edge.json`.
+async fn start_with(extra: Value) -> Env {
     let up = FakeUpstream::plain(ok_upstream()).await;
     let core = MockCore::start().await;
     let d = dirs();
-    write_edge_json(&d.config, Some(&core), json!({}));
+    write_edge_json(&d.config, Some(&core), extra);
     let id = core.set_config(&config(&up, None));
     let r = service::start(
         Options {
@@ -1364,4 +1385,171 @@ fn on_lan(edge: &Edge) {
         },
         LAN,
     )]);
+}
+
+/// A local sender as a listener would see it: its socket, kept open, and its address and the
+/// address it reached.
+enum Sender {
+    Udp {
+        _server: std::net::UdpSocket,
+        _client: std::net::UdpSocket,
+    },
+    Tcp {
+        _conn: std::net::TcpStream,
+        _client: std::net::TcpStream,
+    },
+}
+
+impl Sender {
+    fn open(host: &str, proto: Proto) -> (Self, SocketAddr, SocketAddr) {
+        if proto == Proto::Udp {
+            let server = std::net::UdpSocket::bind((host, 0)).unwrap();
+            let client = std::net::UdpSocket::bind((host, 0)).unwrap();
+            let (peer, ours) = (client.local_addr().unwrap(), server.local_addr().unwrap());
+            (
+                Self::Udp {
+                    _server: server,
+                    _client: client,
+                },
+                peer,
+                ours,
+            )
+        } else {
+            let listener = std::net::TcpListener::bind((host, 0)).unwrap();
+            let ours = listener.local_addr().unwrap();
+            let client = std::net::TcpStream::connect(ours).unwrap();
+            let (conn, peer) = listener.accept().unwrap();
+            (
+                Self::Tcp {
+                    _conn: conn,
+                    _client: client,
+                },
+                peer,
+                ours,
+            )
+        }
+    }
+}
+
+/// The gateway's own queries get its sole tag profile only when the kernel names their socket's
+/// owner, that owner is trusted and serves no DNS: over UDP and TCP (DoT, DoH), from IPv4 and
+/// IPv6 loopback. A loopback address alone, a sender whose socket is gone and a trusted owner
+/// that also serves DNS (a resolver forwarding a client's query) get nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn only_a_proven_local_origin_gets_the_gateways_profile() {
+    use Heard::*;
+    let me = rustix::process::geteuid().as_raw();
+    // A port no resolver holds yet: reserved, freed, bound again below as a "resolver".
+    let resolver_port = std::net::UdpSocket::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let env = start_with(json!({"gateway_origin": {
+        "trusted": [{"uid": me}],
+        "resolver_ports": [resolver_port],
+    }}))
+    .await;
+    env.assign(&assignment(), 3600).await;
+    let cases = [
+        ("127.0.0.1", Proto::Udp),
+        ("127.0.0.1", Proto::Tcp),
+        ("127.0.0.1", Proto::Dot),
+        ("::1", Proto::Udp),
+        ("::1", Proto::Tcp),
+        ("::1", Proto::Doh),
+    ];
+    for (i, (host, proto)) in cases.into_iter().enumerate() {
+        let (_s, peer, ours) = Sender::open(host, proto);
+        let name = format!("gw{i}.example");
+        assert_eq!(
+            env.ask_at(peer, Some(ours), None, proto, None, &name).await,
+            Answered,
+            "{host} {proto:?}"
+        );
+        let r = env.record("q", &name).await;
+        assert_eq!(r["profile"], "infra", "{host} {proto:?}: {r}");
+        assert!(r["refusal"].is_null(), "{r}");
+        if proto != Proto::Udp {
+            // Named: only the gateway's own profile.
+            assert_eq!(
+                env.ask_at(peer, Some(ours), None, proto, Some("infra"), &format!("n{name}"))
+                    .await,
+                Answered
+            );
+            let other = env
+                .ask_at(peer, Some(ours), None, proto, Some("home"), &format!("o{name}"))
+                .await;
+            assert!(matches!(other, Refused | Forbidden), "{other:?}");
+        }
+    }
+
+    // A loopback address with nothing to look up, or whose socket is gone: unproven.
+    assert_eq!(
+        env.ask("127.0.0.1", None, Proto::Udp, None, "nolookup.example")
+            .await,
+        Refused
+    );
+    assert_eq!(
+        env.record("q", "nolookup.example").await["refusal"],
+        "gateway_unverified"
+    );
+    let (s, peer, ours) = Sender::open("127.0.0.1", Proto::Udp);
+    drop(s);
+    assert_eq!(
+        env.ask_at(peer, Some(ours), None, Proto::Udp, None, "gone.example")
+            .await,
+        Refused
+    );
+    assert_eq!(
+        env.record("q", "gone.example").await["refusal"],
+        "gateway_unverified"
+    );
+
+    // The same owner starts serving DNS: from then on its queries may be someone else's.
+    let _resolver = std::net::UdpSocket::bind(("127.0.0.1", resolver_port)).unwrap();
+    for (i, (host, proto)) in [("127.0.0.1", Proto::Udp), ("::1", Proto::Tcp)]
+        .into_iter()
+        .enumerate()
+    {
+        let (_s, peer, ours) = Sender::open(host, proto);
+        // Bound sockets are read again at most every two seconds.
+        let deadline = std::time::Instant::now() + T;
+        for n in 0.. {
+            let name = format!("shared{n}-{i}.example");
+            if env.ask_at(peer, Some(ours), None, proto, None, &name).await == Refused {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "{host} {proto:?}: refused once the owner serves DNS"
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let name = format!("shared-{i}.example");
+        assert_eq!(
+            env.ask_at(peer, Some(ours), None, proto, None, &name).await,
+            Refused
+        );
+        assert_eq!(env.record("q", &name).await["refusal"], "shared_resolver");
+    }
+    env.r.shutdown().await;
+}
+
+/// Without `gateway_origin` nothing local is the gateway's, whatever the kernel says.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn without_a_trusted_owner_no_local_query_is_the_gateways() {
+    use Heard::*;
+    let env = start().await;
+    env.assign(&assignment(), 3600).await;
+    for (host, proto) in [("127.0.0.1", Proto::Udp), ("::1", Proto::Tcp)] {
+        let (_s, peer, ours) = Sender::open(host, proto);
+        let name = format!("untrusted-{}.example", proto as u8);
+        assert_eq!(
+            env.ask_at(peer, Some(ours), None, proto, None, &name).await,
+            Refused
+        );
+        assert_eq!(env.record("q", &name).await["refusal"], "gateway_unverified");
+    }
+    env.r.shutdown().await;
 }
