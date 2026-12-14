@@ -269,6 +269,7 @@ describe("UniFi configuration", () => {
     await waitFor(() => expect(editor.getByRole("button", { name: "Save assignment" })).toBeEnabled());
     await user.click(editor.getByRole("button", { name: "Save assignment" }));
     await waitFor(() => expect(calls.filter((c) => c.method === "PUT")).toHaveLength(1));
+    expect(calls.find((c) => c.method === "PUT")?.query.get("read_id")).toBe("sample");
     expect(calls.find((c) => c.method === "PUT")).toMatchObject({ path: "/unifi/bindings/b1", body: { profile: "kids", ctag: "campus" } });
     expect(calls.find((c) => c.method === "POST")?.body).toMatchObject({ upsert: [{ id: "b1", ctag: "campus", object: group.id }] });
   });

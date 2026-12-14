@@ -375,7 +375,10 @@ export function uniFi(s: DemoState, method: string, seg: string[], q: URLSearchP
   if (resource === "writes") return write(u, body as WriteBody, status, now);
   if (resource === "network-policies" && method === "PUT") return savePolicy(s, body as NetworkPolicyBody, status, now);
   if (resource === "preview") return previewBindings(u, body as PreviewBody2, now);
-  if (resource === "bindings" && q.has("read_id") && q.get("read_id") !== assignment(u)) return refuse("Preview again after the inventory change.");
-  if (resource === "bindings") return saveBinding(u, method, id, body, now);
+  if (resource === "bindings") {
+    if (!q.has("read_id")) return ok({ error: { code: "bad_request", message: "A preview read is required." } }, 400);
+    if (q.get("read_id") !== assignment(u)) return ok({ error: { code: "snapshot_changed", message: "Preview again after the inventory change." } }, 409);
+    return saveBinding(u, method, id, body, now);
+  }
   return refuse("Unavailable in this demo.");
 }

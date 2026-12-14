@@ -18761,11 +18761,11 @@ export type CreateUnifiBindingData = {
         'X-Picket-Dataset'?: string;
     };
     path?: never;
-    query?: {
+    query: {
         /**
-         * Site read shown in the preview. Reject a changed inventory before editing.
+         * Site read from the preview. Use an empty value only for removal without a current snapshot.
          */
-        read_id?: string;
+        read_id: string;
     };
     url: '/api/ui/v1/unifi/bindings';
 };
@@ -18816,11 +18816,11 @@ export type DeleteUnifiBindingData = {
     path: {
         id: string;
     };
-    query?: {
+    query: {
         /**
-         * Site read shown in the preview. Reject a changed inventory before editing.
+         * Site read from the preview. Use an empty value only for removal without a current snapshot.
          */
-        read_id?: string;
+        read_id: string;
     };
     url: '/api/ui/v1/unifi/bindings/{id}';
 };
@@ -18831,7 +18831,7 @@ export type DeleteUnifiBindingErrors = {
      */
     401: Error;
     /**
-     * `has_additional`: a network's own profile while it has additional ones. `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again.
+     * `snapshot_changed` (preview again) or `has_additional` (remove additional profiles first). `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again.
      */
     409: Error;
     /**
@@ -18867,11 +18867,11 @@ export type UpdateUnifiBindingData = {
     path: {
         id: string;
     };
-    query?: {
+    query: {
         /**
-         * Site read shown in the preview. Reject a changed inventory before editing.
+         * Site read from the preview. Use an empty value only for removal without a current snapshot.
          */
-        read_id?: string;
+        read_id: string;
     };
     url: '/api/ui/v1/unifi/bindings/{id}';
 };

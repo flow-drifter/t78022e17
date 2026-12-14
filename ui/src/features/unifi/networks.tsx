@@ -242,7 +242,12 @@ function ChangeBinding({ change }: { change: Change }) {
   });
   const save = useMutation({
     mutationFn: async () => {
-      const query = { read_id: preview.data?.edges[0]?.read_id };
+      // Removing a binding after its edge left UniFi has no site inventory.
+      const read = preview.data?.edges[0]?.read_id;
+      if (read === undefined && !(remove && preview.data?.edges.length === 0)) {
+        throw new Error("Preview the assignment before saving.");
+      }
+      const query = { read_id: read ?? "" };
       if (remove) {
         await unwrap(client.DELETE("/api/ui/v1/unifi/bindings/{id}", { params: { path: { id: change.remove }, query } }));
       } else {

@@ -36764,10 +36764,10 @@
         "operationId": "createUnifiBinding",
         "parameters": [
           {
-            "description": "Site read shown in the preview. Reject a changed inventory before editing.",
+            "description": "Site read from the preview. Use an empty value only for removal without a current snapshot.",
             "in": "query",
             "name": "read_id",
-            "required": false,
+            "required": true,
             "schema": {
               "type": "string"
             }
@@ -36866,10 +36866,10 @@
             }
           },
           {
-            "description": "Site read shown in the preview. Reject a changed inventory before editing.",
+            "description": "Site read from the preview. Use an empty value only for removal without a current snapshot.",
             "in": "query",
             "name": "read_id",
-            "required": false,
+            "required": true,
             "schema": {
               "type": "string"
             }
@@ -36896,7 +36896,7 @@
                 }
               }
             },
-            "description": "`has_additional`: a network's own profile while it has additional ones. `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again."
+            "description": "`snapshot_changed` (preview again) or `has_additional` (remove additional profiles first). `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again."
           },
           "503": {
             "$ref": "#/components/responses/Starting"
@@ -36939,10 +36939,10 @@
             }
           },
           {
-            "description": "Site read shown in the preview. Reject a changed inventory before editing.",
+            "description": "Site read from the preview. Use an empty value only for removal without a current snapshot.",
             "in": "query",
             "name": "read_id",
-            "required": false,
+            "required": true,
             "schema": {
               "type": "string"
             }

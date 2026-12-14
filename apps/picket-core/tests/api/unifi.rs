@@ -185,9 +185,85 @@ async fn assignment(edge: &FakeEdge, id: &str) -> Value {
 async fn bind(c: &common::Core, mut body: Value) -> Value {
     body["generation"] = json!(generation(c).await);
     body["site"] = json!("s1");
-    let (st, v) = send_ui(c, Method::POST, "/unifi/bindings", Some(body)).await;
+    let (st, preview) = send_ui(c, Method::POST, "/unifi/preview", Some(json!({"upsert":[body]}))).await;
+    assert_eq!(st, StatusCode::OK, "{preview}");
+    let read = preview["edges"][0]["read_id"].as_str().unwrap();
+    let (st, v) = send_ui(
+        c,
+        Method::POST,
+        &format!("/unifi/bindings?read_id={read}"),
+        Some(body),
+    )
+    .await;
     assert_eq!(st, StatusCode::CREATED, "{v}");
     v
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn binding_saves_require_the_preview_read() {
+    let (c, edge, _) = setup(json!({})).await;
+    post_read(&c, &edge, &read("r1", Timestamp::now(), true, false, "Test")).await;
+    let create = json!({"generation":generation(&c).await, "site":"s1", "edge":edge.id,
+        "kind":"network", "object":"lan", "profile":"home"});
+    let binding = bind(&c, create.clone()).await;
+    let path = format!("/unifi/bindings/{}", binding["id"].as_str().unwrap());
+    let update = json!({"generation":create["generation"],"site":"s1","profile":"kids"});
+    let (_, preview) = send_ui(
+        &c,
+        Method::POST,
+        "/unifi/preview",
+        Some(json!({"delete":[binding["id"]]})),
+    )
+    .await;
+    assert_eq!(preview["edges"][0]["read_id"], "r1");
+    let (_, next) = post_read(&c, &edge, &read("r2", Timestamp::now(), true, false, "Next")).await;
+    assert_eq!(next["stored"], json!(["s1"]));
+    let mut other = create;
+    other["object"] = json!("iot");
+    for (method, url, body) in [
+        (Method::POST, "/unifi/bindings", Some(other)),
+        (Method::PUT, path.as_str(), Some(update)),
+        (Method::DELETE, path.as_str(), None),
+    ] {
+        let (st, _) = send_ui(&c, method.clone(), url, body.clone()).await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{url}");
+        for revision in ["", "r1"] {
+            let (st, error) = send_ui(
+                &c,
+                method.clone(),
+                &format!("{url}?read_id={revision}"),
+                body.clone(),
+            )
+            .await;
+            assert_eq!(st, StatusCode::CONFLICT, "{error}");
+            assert_eq!(error["error"]["code"], "snapshot_changed");
+        }
+    }
+    let (_, remaining) = get(&c, "/unifi/bindings").await;
+    assert_eq!(remaining.as_array().unwrap().len(), 1);
+    assert_eq!(remaining[0]["profile"], "home");
+    // The binding remains removable when the edge stops using this site.
+    integrate(&c, &edge, "other").await;
+    let (_, inactive) = send_ui(
+        &c,
+        Method::POST,
+        "/unifi/preview",
+        Some(json!({"delete":[binding["id"]]})),
+    )
+    .await;
+    assert_eq!(inactive["edges"][0]["read_id"], "");
+    assert_eq!(
+        send_ui(&c, Method::DELETE, &format!("{path}?read_id=r2"), None)
+            .await
+            .0,
+        StatusCode::CONFLICT
+    );
+    assert_eq!(
+        send_ui(&c, Method::DELETE, &format!("{path}?read_id="), None)
+            .await
+            .0,
+        StatusCode::NO_CONTENT
+    );
 }
 
 /// Acceptance (#729): only the designated edge reads and gets the controller; a complete read
@@ -294,7 +370,7 @@ async fn complete_reads_lease_each_edge_its_own_assignment() {
     let (st, v) = send_ui(
         &c,
         Method::POST,
-        "/unifi/bindings",
+        "/unifi/bindings?read_id=r1",
         Some(json!({"generation": generation(&c).await, "site":"s1", "edge": e1.id, "kind": "client_group", "object": "g-missing", "profile": "kids"})),
     )
     .await;
@@ -402,7 +478,7 @@ async fn complete_reads_lease_each_edge_its_own_assignment() {
     let (st, _) = send_ui(
         &c,
         Method::DELETE,
-        &format!("/unifi/bindings/{}", group["id"].as_str().unwrap()),
+        &format!("/unifi/bindings/{}?read_id=r1", group["id"].as_str().unwrap()),
         None,
     )
     .await;
@@ -555,6 +631,59 @@ async fn a_stale_controller_edit_cannot_restore_writes_or_requeue_requests() {
     assert_eq!(st, StatusCode::OK);
     let (_, writes) = get(&c, "/unifi/writes").await;
     assert_eq!(writes[0]["state"], "expired", "{writes}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_late_controller_result_is_kept_without_reissuing_the_write() {
+    let (c, edge, _) = setup(json!({"writes":true, "url":"https://console.example"})).await;
+    post_read(&c, &edge, &read("r1", Timestamp::now(), true, true, "Before")).await;
+    let (st, w) = send_ui(
+        &c,
+        Method::POST,
+        "/unifi/writes",
+        Some(json!({
+            "generation":generation(&c).await, "site":"s1", "op":{"rename_client":{"mac":MAC1,"name":"After"}}
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::ACCEPTED);
+    let id = w["id"].as_str().unwrap();
+    until("the write offered to the edge", || async {
+        edge.manifest(None).await.2["requests"]["controller_writes"][0]["id"] == id
+    })
+    .await;
+    let settings = |writes: bool| {
+        json!({"edge":edge.id, "url":"https://console.example",
+        "api_key_secret":"unifi_key","writes":writes})
+    };
+    assert_eq!(
+        send_ui(&c, Method::PUT, "/unifi/controller", Some(settings(false)))
+            .await
+            .0,
+        StatusCode::OK
+    );
+    assert_eq!(get(&c, "/unifi/writes").await.1[0]["state"], "expired");
+    let (mut ws, _) = edge.session(hello("b1")).await;
+    let mut hb = heartbeat("b1", Timestamp::now(), 1000, 0);
+    hb["applied"] =
+        json!({"controller_writes":{(id):{"state":"accepted","at":Timestamp::now().as_second()-2}}});
+    stored_heartbeat(&c, &edge, &mut ws, json!({"type":"heartbeat","data":hb})).await;
+    assert_eq!(get(&c, "/unifi/writes").await.1[0]["state"], "accepted");
+    assert_eq!(
+        send_ui(&c, Method::PUT, "/unifi/controller", Some(settings(true)))
+            .await
+            .0,
+        StatusCode::OK
+    );
+    until("write authority restored", || async {
+        edge.manifest(None).await.2["requests"]["controller_authority"]["writes"] == true
+    })
+    .await;
+    assert!(edge.manifest(None).await.2["requests"]["controller_writes"].is_null());
+    post_read(&c, &edge, &read("r2", Timestamp::now(), true, true, "After")).await;
+    let (_, result) = get(&c, "/unifi/writes").await;
+    assert_eq!(result[0]["state"], "verified");
+    assert_eq!(result[0]["verified_read"], "r2");
 }
 
 /// Changing write authority must reach the edge even if its new configuration cannot be sealed.
@@ -795,7 +924,7 @@ async fn a_replaced_controller_inherits_nothing() {
     for (method, path, body) in [
         (
             Method::PUT,
-            format!("/unifi/bindings/{}", lan["id"].as_str().unwrap()),
+            format!("/unifi/bindings/{}?read_id=r3", lan["id"].as_str().unwrap()),
             json!({"site":"s1","generation":old,"profile":"home"}),
         ),
         (
@@ -815,7 +944,7 @@ async fn a_replaced_controller_inherits_nothing() {
     let (st, v) = send_ui(
         &c,
         Method::PUT,
-        &format!("/unifi/bindings/{}", lan["id"].as_str().unwrap()),
+        &format!("/unifi/bindings/{}?read_id=r3", lan["id"].as_str().unwrap()),
         Some(json!({"generation":generation(&c).await, "site":"s1", "profile": "home"})),
     )
     .await;

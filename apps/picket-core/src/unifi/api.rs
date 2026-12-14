@@ -781,21 +781,16 @@ async fn list_bindings(
     ))
 }
 
-/// Precondition for a save made from the preview. Direct API edits have no
-/// preview and still undergo all binding and snapshot checks.
+/// Every binding edit must name the inventory shown in the preview.
 #[derive(Deserialize, JsonSchema)]
 struct Reviewed {
-    /// Site read shown in the preview. Reject a changed inventory before editing.
-    read_id: Option<String>,
+    /// Site read from the preview. Use an empty value only for removal without a current snapshot.
+    read_id: String,
 }
 
 impl Reviewed {
     fn check(&self, read_id: &str) -> CoreResult<()> {
-        if self
-            .read_id
-            .as_deref()
-            .is_some_and(|expected| expected != read_id)
-        {
+        if self.read_id != read_id {
             return Err(CoreError::ConflictCode(
                 "snapshot_changed",
                 "The inventory has changed. Preview again before saving.".into(),
@@ -927,14 +922,16 @@ async fn delete_binding(
             let Some(b) = store::binding(&tx, &id)? else {
                 return Err(CoreError::NotFound("no such binding".into()));
             };
-            if reviewed.read_id.is_some() {
-                let current = rusqlite::OptionalExtension::optional(tx.query_row(
-                    "SELECT read_id FROM unifi_sites WHERE site_id = ?1",
-                    [&b.site],
-                    |r| r.get::<_, String>(0),
-                ))?;
-                reviewed.check(current.as_deref().unwrap_or_default())?;
-            }
+            // Preview evaluates the edge's current site. An inactive binding
+            // can outlive its old site, or the edge's integration altogether.
+            let model = crate::config::store::load_kind(&tx, crate::config::EntityKind::Edge)?;
+            let site = model.edges.get(&b.edge).and_then(super::edge_site);
+            let current = rusqlite::OptionalExtension::optional(tx.query_row(
+                "SELECT read_id FROM unifi_sites WHERE site_id = ?1",
+                [site],
+                |r| r.get::<_, String>(0),
+            ))?;
+            reviewed.check(current.as_deref().unwrap_or_default())?;
             // A network's own profile goes last: additional ones need it.
             if b.kind == BindingKind::Network && !b.additional {
                 let others = store::bindings(&tx, Some(&b.edge))?;
@@ -2329,7 +2326,7 @@ pub fn routes() -> Routes {
             Op::delete("/unifi/bindings/{id}", "deleteUnifiBinding", "Remove a binding", T)
                 .query::<Reviewed>()
                 .no_content()
-                .err("409", "`has_additional`: a network's own profile while it has additional ones."),
+                .err("409", "`snapshot_changed` (preview again) or `has_additional` (remove additional profiles first)."),
             delete_binding,
         )
         .route(

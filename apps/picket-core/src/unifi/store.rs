@@ -763,8 +763,9 @@ pub fn request_conflict_refresh(
     .optional()
 }
 
-/// What the designated edge reported of its writes (`applied.controller_writes`): each still
-/// `requested` takes the edge's state, and one the controller accepted is verified at once when
+/// Accept the first result from the assigned edge even if disabling writes
+/// expired an in-flight request. Only requested rows are eligible for delivery.
+/// A write the controller accepted is verified at once when
 /// the site's snapshot rests on a read that started after it and shows it (the read can reach
 /// core before the report). True when any changed.
 pub fn ack_writes(
@@ -784,7 +785,7 @@ pub fn ack_writes(
         let n = tx.execute(
             "UPDATE unifi_writes SET state = ?3, error_code = ?4, error_detail = ?5, created_object = ?6, reported_at = ?7,
                 written_at = ?8
-             WHERE write_id = ?1 AND edge_id = ?2 AND state = 'requested'",
+             WHERE write_id = ?1 AND edge_id = ?2 AND state IN ('requested', 'expired')",
             params![
                 id,
                 edge,

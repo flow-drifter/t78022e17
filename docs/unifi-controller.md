@@ -65,7 +65,9 @@ assignment from a read that still shows it.
 
 Core can withdraw write permission while the edge is still running an older
 configuration. The edge checks permission again before each change. A request
-already sent may still finish. If the API key changes, collection pauses
+already sent may still finish. Core records the first result the edge reports
+for that request, even after it expires. Re-enabling writes never requeues it.
+If the API key changes, collection pauses
 until the active configuration and the secret refer to the same key revision.
 
 ## Replacing the controller
@@ -163,7 +165,12 @@ Neither response changes membership or confirms policy activation.
 ## Preview and replay
 
 Use **Networks** to preview a change against the controller’s reported
-memberships. A query preview with a source address alone cannot prove
+memberships. When using the API, send the preview's `read_id` as a query
+parameter when creating, updating or removing a binding. If the inventory
+changes, preview again before saving. A removal with no current site snapshot
+uses `read_id=` to confirm that absence.
+
+A query preview with a source address alone cannot prove
 which interface or device sent a request. On a UniFi edge it reports
 **Source identity unverified**. Use a retained query to see what the
 edge actually decided.
