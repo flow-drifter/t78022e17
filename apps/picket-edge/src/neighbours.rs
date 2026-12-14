@@ -342,10 +342,12 @@ impl Neighbours {
     }
 
     /// Dumps and follows the neighbour table; retries every 5 minutes where netlink isn't
-    /// available. The warning repeats only after the watch had worked in between.
+    /// available, and after [`REREAD_EVERY`] when a watch that worked fails: until it is back,
+    /// clients can't be told apart. The warning repeats only after the watch had worked in between.
     pub async fn run(self: Arc<Self>) -> anyhow::Result<()> {
         let mut warned = false;
         loop {
+            let mut wait = RESYNC;
             match self.watch().await {
                 Ok(()) => {}
                 Err(e) => {
@@ -353,6 +355,7 @@ impl Neighbours {
                     // Publish departures before retrying, including to firewall subscribers.
                     self.replace_on(&[]);
                     if self.available.swap(false, Relaxed) {
+                        wait = REREAD_EVERY;
                         warned = false;
                     }
                     if !warned {
@@ -364,7 +367,7 @@ impl Neighbours {
                     }
                 }
             }
-            tokio::time::sleep(RESYNC).await;
+            tokio::time::sleep(wait).await;
         }
     }
 

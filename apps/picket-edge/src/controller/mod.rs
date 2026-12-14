@@ -113,9 +113,11 @@ impl Controller {
 
     /// The requests of the latest manifest (the convergence loop, on each fetch).
     pub fn set_requests(&self, r: ControllerRequests) {
-        let first = !self.requests_known.swap(true, SeqCst);
+        let first = !self.requests_known.load(SeqCst);
         if first || **self.requests.load() != r {
             self.requests.store(Arc::new(r));
+            // Known only once stored: results are pruned against them.
+            self.requests_known.store(true, SeqCst);
             self.wake.notify_one();
         }
     }
@@ -716,7 +718,7 @@ impl Worker {
         if self.nat_due.is_some_and(|n| Instant::now() >= n) {
             self.nat_pass(&req).await;
         }
-        self.prune(&req).await;
+        self.prune().await;
     }
 
     /// One pass over core's NAT intents and the rules Picket created ([`nat`]).
@@ -984,10 +986,13 @@ impl Worker {
     }
 
     /// Drops results of writes the manifest no longer carries.
-    async fn prune(&self, req: &ControllerRequests) {
+    async fn prune(&self) {
         if !self.edge.controller.requests_known.load(SeqCst) {
             return;
         }
+        // The latest manifest's: one may have come while this pass read the controller, and a
+        // write whose result goes would be made again.
+        let req = self.edge.controller.requests();
         let ids: HashSet<&str> = req.writes.iter().map(|w| w.id.as_str()).collect();
         let st = self.edge.state.get();
         if st
@@ -1018,7 +1023,8 @@ impl Worker {
             let Some(r) = st.applied.controller_writes.get(&w.id) else {
                 continue;
             };
-            if r.state != WriteState::Accepted {
+            // A list the controller didn't give shows no membership gone.
+            if r.state != WriteState::Accepted || !write::supported(&w.op, &inv.capabilities) {
                 continue;
             }
             if inv

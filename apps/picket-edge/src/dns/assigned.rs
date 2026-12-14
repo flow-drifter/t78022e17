@@ -94,6 +94,14 @@ impl Compiled {
                 .filter(|_| !table.shared.contains(&ip))
                 .copied()
         });
+        // A gateway on several links is here, on a link nothing tells: not behind a route.
+        compiled.remote.retain(|&(net, id)| {
+            !a.networks[usize::from(id)]
+                .subnets
+                .iter()
+                .filter_map(|s| subnet(s))
+                .any(|(gw, n)| n == net && table.shared.contains(&gw))
+        });
         for &(net, link) in &table.nets {
             let IpNet::V6(v6) = net else { continue };
             // Global unicast (2000::/3) on a SLAAC LAN.
@@ -1178,6 +1186,29 @@ mod tests {
             .push(net("s2s-b", &["10.50.0.1/16"], Some("other"), &[], true));
         let s = identify(ip("10.50.3.4"), None, &nb, &t, false);
         assert_eq!(sel(&b, s, None), Err(Refusal::UnknownNetwork));
+    }
+
+    /// A routed network is behind a route only while its gateway is on no local link: one on two
+    /// links places nobody.
+    #[test]
+    fn a_gateway_on_two_links_is_not_remote() {
+        let a = assignment();
+        let mut t = table();
+        let s = Source {
+            link: None,
+            routed_back: true,
+            ..on(WAN, "10.50.3.4", None)
+        };
+        let pick = |t: &Table| {
+            select(&Compiled::on_links(&a, t), &a, &s, None)
+                .result
+                .map(|p| p.selected)
+        };
+        assert_eq!(pick(&t), Ok(Selected::RoutedNetwork));
+        let gw = "10.50.0.1".parse().unwrap();
+        t.addrs.insert(gw, VPN);
+        t.shared.insert(gw);
+        assert_eq!(pick(&t), Err(Refusal::UnknownNetwork));
     }
 
     #[test]

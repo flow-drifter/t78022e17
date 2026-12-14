@@ -59,7 +59,7 @@ use schemars::JsonSchema;
 use serde::Serialize;
 
 use crate::edge_api::EdgePeer;
-use crate::edge_api::api::{BODY_DEADLINE, BodyError, error, read_capped};
+use crate::edge_api::api::{BODY_DEADLINE, BodyError, error, read_capped, refused_since};
 use crate::error::CoreError;
 use crate::logs::record::Rec;
 use crate::state::SharedState;
@@ -129,6 +129,9 @@ pub async fn ingest(
         }
         Ok(Ok(b)) => b,
     };
+    if let Some(r) = refused_since(&state, &peer).await {
+        return r;
+    }
     let parsed =
         tokio::task::spawn_blocking(move || -> Result<Topology, (StatusCode, &'static str, String)> {
             let raw = if gzip {

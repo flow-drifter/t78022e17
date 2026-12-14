@@ -123,6 +123,15 @@ pub async fn logs(
     }
 }
 
+/// The refusal of a request whose key was replaced, or its edge deleted, while its body arrived.
+pub(crate) async fn refused_since(state: &SharedState, peer: &super::EdgePeer) -> Option<Response> {
+    match super::pinned(state, peer, false).await {
+        super::Pin::Held => None,
+        super::Pin::Gone => Some(key_gone()),
+        super::Pin::Unknown => Some(registration_unknown()),
+    }
+}
+
 /// `403`: the request's key was replaced, or its edge deleted, after the request began.
 fn key_gone() -> Response {
     error(
