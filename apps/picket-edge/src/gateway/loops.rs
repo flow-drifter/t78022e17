@@ -244,6 +244,19 @@ pub fn check(edge: &crate::edge::Edge, cfg: &EdgeConfig, config: &str) -> Result
     check_with(edge, cfg, assignment)
 }
 
+/// An explicit self-reference needs a config edit. A loop that depends on the
+/// current addresses, resolver files or gateway can disappear on the next read.
+pub fn activation_failure(cfg: &EdgeConfig, reason: String) -> crate::hooks::Activation {
+    use crate::hooks::{Activation, Component};
+    let at = Box::new(Component::config());
+    let stage = "resolver loop".into();
+    if find(cfg, &Context::default()).is_empty() {
+        Activation::Retry { at, stage, reason }
+    } else {
+        Activation::Failed { at, stage, reason }
+    }
+}
+
 /// The first assignment and a site network change can introduce a gateway
 /// that was absent when the resolver configuration was activated.
 pub fn check_with(
@@ -342,6 +355,28 @@ mod tests {
             &[("lo", "127.0.0.1", 53), ("z", "::1", 0)],
         );
         assert!(find(&c, &ctx()).is_empty());
+    }
+
+    #[test]
+    fn a_loop_caused_by_a_local_address_is_retried_when_the_address_moves() {
+        use crate::hooks::Activation;
+        let to = [("out", "192.0.2.1", 53)];
+        let c = cfg(&["0.0.0.0:53"], &to);
+        let mut x = Context::default();
+        x.local.insert(ip("192.0.2.1"));
+        let reasons = find(&c, &x);
+        assert_eq!(reasons.len(), 1);
+        assert!(matches!(
+            activation_failure(&c, reasons[0].clone()),
+            Activation::Retry { .. }
+        ));
+        x.local.clear();
+        assert!(find(&c, &x).is_empty());
+        let c = cfg(&["192.0.2.1:53"], &to);
+        assert!(matches!(
+            activation_failure(&c, find(&c, &x)[0].clone()),
+            Activation::Failed { .. }
+        ));
     }
 
     #[test]
