@@ -1321,6 +1321,22 @@ fn edge_rules(m: &Model, o: &mut Out) {
                 format!("this edge's sync lookup providers take {total} MiB of RAM tier, above its verdict_budget_mib ({})", s.verdict_budget_mib));
         }
     }
+    // The designated edge reads every integrated edge's site, and refuses a longer list whole.
+    let sites = crate::unifi::controller_sites(m).len();
+    if sites > picket_api::unifi::MAX_SITES {
+        for (id, _) in m.edges.iter().filter(|(_, d)| d.settings.unifi.site.is_some()) {
+            o.err(
+                e,
+                id,
+                Some("unifi.site"),
+                "too_many_sites",
+                format!(
+                    "the integrated edges together serve {sites} UniFi sites; the designated edge reads at most {}",
+                    picket_api::unifi::MAX_SITES
+                ),
+            );
+        }
+    }
     // Every integrated edge's redirected networks share the designated edge's manifest: one NAT
     // intent per redirected family, all edges together. Over the bound, the edges that redirect
     // are named, as a change to any of them brings the total back.
@@ -4560,6 +4576,28 @@ mod tests {
             m.edges.insert("e1".into(), edge);
             assert_eq!(issues(&m), usize::from(refused), "{v}");
         }
+    }
+
+    /// The designated edge reads every integrated edge's site, at most `MAX_SITES` of them.
+    #[test]
+    fn integrated_sites_are_bounded() {
+        let mut m = Model::default();
+        let mut refused = |i: usize, site: usize| {
+            let mut e = EdgeDef {
+                id: format!("e{i}"),
+                name: format!("e{i}"),
+                ..Default::default()
+            };
+            e.settings.unifi.site = Some(format!("site-{site}"));
+            m.edges.insert(e.id.clone(), e);
+            validate(&m, Timestamp::now())
+                .iter()
+                .any(|i| i.code == "too_many_sites")
+        };
+        let max = picket_api::unifi::MAX_SITES;
+        assert!(!(0..max).any(|i| refused(i, i)));
+        assert!(!refused(max, 0), "a site another edge serves");
+        assert!(refused(max + 1, max));
     }
 
     /// ER6 (edge.md §16 "Not an open resolver"): a listener on a wildcard address with no

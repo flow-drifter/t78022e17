@@ -97,7 +97,8 @@ pub enum Change {
 /// What subscribers hear.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NeighbourEvent {
-    /// The same MAC and address appeared on a new link.
+    /// The same MAC and address appeared on a new link, or left one link of several without the
+    /// address changing owner.
     LinkChanged {
         mac: Mac,
         ip: IpAddr,
@@ -302,6 +303,19 @@ impl Neighbours {
             for &(link, m) in entries {
                 let e = NeighbourEvent::LinkChanged { mac: m, ip: *ip };
                 if next.by_ip.get(ip) != Some(&m) && cur.mac_on(link, ip) != Some(m) && !events.contains(&e) {
+                    events.push(e);
+                }
+            }
+        }
+        // An entry gone from one link while the address stays its owner's.
+        for (ip, entries) in &cur.links {
+            for &(link, m) in entries {
+                let e = NeighbourEvent::LinkChanged { mac: m, ip: *ip };
+                if next.mac_on(link, ip).is_none()
+                    && next.by_ip.contains_key(ip)
+                    && next.by_ip.get(ip) == cur.by_ip.get(ip)
+                    && !events.contains(&e)
+                {
                     events.push(e);
                 }
             }
@@ -518,12 +532,14 @@ fn apply_one(map: &mut NeighbourMap, c: Change, link: Option<u32>, events: &mut 
             // Removed on one link while another still holds it: the address stays, its owner's
             // while that owner still has an entry (a removal on a link without one changes
             // nothing), else the last remaining link's device's.
+            let owner = map.by_ip.get(&ip).copied();
             let mut left = None;
+            let mut gone = None;
             match link {
                 Some(l) => {
                     if let Some(v) = map.links.get_mut(&ip) {
+                        gone = v.iter().find_map(|e| (e.0 == l).then_some(e.1));
                         v.retain(|e| e.0 != l);
-                        let owner = map.by_ip.get(&ip).copied();
                         left = owner
                             .filter(|o| v.iter().any(|e| e.1 == *o))
                             .or_else(|| v.last().map(|e| e.1));
@@ -538,6 +554,11 @@ fn apply_one(map: &mut NeighbourMap, c: Change, link: Option<u32>, events: &mut 
             }
             if let Some(mac) = left {
                 apply_one(map, Change::Upsert { ip, mac }, None, events);
+                if owner == Some(mac)
+                    && let Some(mac) = gone
+                {
+                    events.push(NeighbourEvent::LinkChanged { mac, ip });
+                }
             } else if let Some(old) = map.by_ip.remove(&ip) {
                 remove_from_mac(map, &old, &ip);
                 events.push(NeighbourEvent::Lost { mac: old, ip });
@@ -620,7 +641,7 @@ mod tests {
     }
 
     #[test]
-    fn a_new_link_with_the_same_address_and_mac_is_announced_once() {
+    fn a_link_added_or_lost_with_the_same_address_and_mac_is_announced_once() {
         let n = Neighbours::new();
         let ip = "192.0.2.1".parse().unwrap();
         let mac = [2, 0, 0, 0, 0, 1];
@@ -629,9 +650,16 @@ mod tests {
         n.apply_on(&[(Change::Upsert { ip, mac }, 2)]);
         assert_eq!(rx.try_recv().unwrap(), NeighbourEvent::LinkChanged { mac, ip });
         n.apply_on(&[(Change::Upsert { ip, mac }, 2)]);
+        assert!(rx.try_recv().is_err());
         n.replace_on(&[(ip, mac, 2)]);
+        assert_eq!(rx.try_recv().unwrap(), NeighbourEvent::LinkChanged { mac, ip });
         assert!(rx.try_recv().is_err());
         n.replace_on(&[(ip, mac, 1)]);
+        assert_eq!(rx.try_recv().unwrap(), NeighbourEvent::LinkChanged { mac, ip });
+        assert!(rx.try_recv().is_err());
+        n.apply_on(&[(Change::Upsert { ip, mac }, 2)]);
+        assert_eq!(rx.try_recv().unwrap(), NeighbourEvent::LinkChanged { mac, ip });
+        n.apply_on(&[(Change::Remove { ip }, 1)]);
         assert_eq!(rx.try_recv().unwrap(), NeighbourEvent::LinkChanged { mac, ip });
         assert!(rx.try_recv().is_err());
     }
@@ -677,6 +705,7 @@ mod tests {
         while rx.try_recv().is_ok() {}
         n.apply_on(&[(Change::Remove { ip }, 2)]);
         assert_eq!(n.mac_of(&ip), Some(a), "a's entry on link 1 stays");
+        assert_eq!(rx.try_recv().unwrap(), NeighbourEvent::LinkChanged { mac: b, ip });
         assert!(rx.try_recv().is_err());
         // The owner's own entry going hands the address to the remaining one.
         n.apply_on(&[(Change::Remove { ip }, 1)]);

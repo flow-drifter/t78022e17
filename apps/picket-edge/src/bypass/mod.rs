@@ -1315,6 +1315,12 @@ impl Bypass {
             // The block a `block_id` names in the device's ring.
             let ring_block: Option<Entry> = e.block_id.as_ref().and_then(|bid| self.ring.find_id(key, bid));
             let block_target = ring_block.as_ref().and_then(|b| wire_text(&b.name));
+            // On an integrated edge an allow lifts only its own profile's blocks: one made under
+            // another profile isn't this block's, whatever its target.
+            let block_profile = ring_block
+                .as_ref()
+                .filter(|_| crate::dns::assigned::integrated(rt))
+                .map(|b| &*b.profile);
             // Which allow it names: by id, or by target (api.md §6).
             let existing: Option<&StoredAllow> = if let Some(id) = &e.allow_id {
                 let found = mine.iter().find(|a| a.allow_id == *id);
@@ -1331,7 +1337,8 @@ impl Bypass {
                 mine.iter().find(|a| {
                     a.kind == AllowKind::Dns
                         && (a.block_id.as_deref() == Some(bid.as_str())
-                            || block_target.as_deref().is_some_and(|t| a.target == t))
+                            || (block_target.as_deref().is_some_and(|t| a.target == t)
+                                && block_profile.is_none_or(|p| a.profile.as_deref() == Some(p))))
                 })
             } else if let Some(ip) = &e.ip {
                 let ip: IpAddr = ip
@@ -1353,7 +1360,7 @@ impl Bypass {
                 (Some(x), ..) => format!("id:{}", x.allow_id),
                 (None, Some(id), ..) => format!("id:{id}"),
                 (None, None, Some(bid), _) => match &block_target {
-                    Some(t) => format!("dns:{t}"),
+                    Some(t) => format!("dns:{}:{t}", block_profile.unwrap_or_default()),
                     None => format!("block:{bid}"),
                 },
                 (None, None, None, Some(ip)) => match ip.parse::<IpAddr>() {
@@ -2852,6 +2859,12 @@ impl Bypass {
         let held = edge.assignment.held();
         let (current, lim) = evaluate_allow_policy(edge, &rt, &a, &key, mac, src, &snap);
         let Some(l) = lim else {
+            // An integrated edge judges a device by its MAC on its link. With no neighbour known
+            // at all (a restart, or the watch failed) it can't: the allow waits for the device's
+            // own neighbour event, or its end. Its queries are refused meanwhile.
+            if mac.is_some() && snap.by_ip.is_empty() && crate::dns::assigned::integrated(&rt) {
+                return true;
+            }
             acc.revoke.push(a);
             return true;
         };

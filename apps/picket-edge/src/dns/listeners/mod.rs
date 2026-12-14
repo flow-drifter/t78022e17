@@ -866,10 +866,14 @@ pub async fn reconcile(edge: &Arc<Edge>, required_listeners: u64) -> bool {
         }
     }
     let n_bound = bound.len();
+    // A retained listener still answers redirected queries: it is watched as the others are.
+    let retained = mgr.retained.lock().await;
     let lives: Vec<(Arc<str>, Arc<Live>)> = bound
         .iter()
+        .chain(retained.live.iter().map(|(id, b)| (id, b)))
         .flat_map(|(id, b)| b.lives.iter().map(|l| (Arc::clone(id), Arc::clone(l))))
         .collect();
+    drop(retained);
     let primary = desired
         .iter()
         .filter(|s| s.proto == ListenerProto::Dns)

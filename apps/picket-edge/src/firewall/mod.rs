@@ -3716,9 +3716,10 @@ impl FwClient {
     /// A new address for a known MAC gets the live entries backfilled, within the device's share
     /// and the set's room; an address that moved to another MAC first loses the entries expanded
     /// to it from the old device's grants and IP allows (allows are per device, edge.md §12), and
-    /// the old device's stored IP allows stop listing it.
+    /// the old device's stored IP allows stop listing it. A change of one link's entry is
+    /// reconciled the same way: each entry to the device its own link has the address as.
     pub fn neighbour_event(&self, ev: NeighbourEvent) {
-        let NeighbourEvent::Gained { mac, ip } = ev else {
+        let (NeighbourEvent::Gained { mac, ip } | NeighbourEvent::LinkChanged { mac, ip }) = ev else {
             return;
         };
         if !self.needed() {

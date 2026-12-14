@@ -1092,6 +1092,36 @@ async fn a_replaced_assignment_grants_without_a_gap() {
     env.r.shutdown().await;
 }
 
+/// An earlier end holds as soon as a manifest names it, even while `state.json` can't be written;
+/// it is saved once it can.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_earlier_lease_end_holds_before_it_is_saved() {
+    use std::os::unix::fs::PermissionsExt;
+    let env = start().await;
+    let edge = Arc::clone(env.edge());
+    env.assign(&assignment(), 3600).await;
+    let root = edge.layout.root.clone();
+    let mode = |m: u32| std::fs::set_permissions(&root, std::fs::Permissions::from_mode(m)).unwrap();
+    let before = std::fs::metadata(&root).unwrap().permissions().mode();
+    mode(0o555);
+    if std::fs::write(root.join("probe"), b"").is_ok() {
+        // Root writes whatever the mode says.
+        mode(before);
+        env.r.shutdown().await;
+        return;
+    }
+    let (_, now, _) = env.publish(&assignment(), 600, config(&env.up, None), None);
+    let ends = || edge.assignment.held().map(|h| h.lease.expires_at);
+    let stored = || edge.state.get().unifi_assignment.as_ref().map(|l| l.expires_at);
+    let early = wait_until(T, || ends() == Some(now + 600)).await;
+    let unsaved = stored();
+    mode(before);
+    assert!(early, "{:?}", ends());
+    assert_ne!(unsaved, Some(now + 600));
+    assert!(wait_until(T, || stored() == Some(now + 600)).await, "saved later");
+    env.r.shutdown().await;
+}
+
 /// The assignment in use bridges its replacement's fetch only under the config it was confirmed
 /// with, and never past a failed fetch or a restart: a new config with a new assignment refuses
 /// until that assignment is in, a fetch that fails refuses (and ends the allows) rather than
@@ -1290,7 +1320,15 @@ async fn temporary_allows_keep_the_device_and_its_link() {
         .await;
     let err = env.lift(1, "fe80::5", None, &block).await.unwrap_err();
     assert!(err.contains("another device"), "no link, no device: {err}");
+    // An allow of the same name under another profile isn't this block's.
+    edge.allows
+        .upsert(StoredAllow {
+            block_id: Some("k3j9q3".into()),
+            ..allow("other-profile", 1, "home", "192.168.10.5")
+        })
+        .unwrap();
     let own = env.lift(1, "fe80::5", Some(LAN), &block).await.unwrap();
+    assert_ne!(own, "other-profile");
     assert_eq!(
         env.ask("192.168.10.5", Some(LAN), Proto::Udp, None, "blocked.example")
             .await,
@@ -1362,6 +1400,28 @@ async fn temporary_allows_keep_the_device_and_its_link() {
     env.assign(&only_adults, 3600).await;
     assert!(wait_until(T, || !held(&named)).await, "kids withdrawn ends it");
     assert!(held(&own));
+
+    // With no neighbour known (a restart, before the first read) no device can be judged: its
+    // allow waits, and ends only once the device is seen and may no longer use kids.
+    edge.neighbours.replace_on(&[]);
+    let mut without = only_adults.clone();
+    without.clients.retain(|c| c.mac != mac_text(1));
+    env.assign(&without, 3600).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(held(&own));
+    assert_eq!(
+        env.ask("192.168.10.5", Some(LAN), Proto::Udp, None, "blocked.example")
+            .await,
+        Refused
+    );
+    edge.neighbours.apply_on(&[(
+        Change::Upsert {
+            ip: ip("192.168.10.5"),
+            mac: mac(1),
+        },
+        LAN,
+    )]);
+    assert!(wait_until(T, || !held(&own)).await, "seen, and kids withdrawn");
     env.r.shutdown().await;
 }
 

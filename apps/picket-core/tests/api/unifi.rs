@@ -1087,15 +1087,32 @@ async fn writes_are_limited_to_mapped_objects_and_existing_clients() {
         (StatusCode::CONFLICT, &json!("not_mapped")),
         "{v}"
     );
-    bind(
-        &c,
-        json!({"edge": e1.id, "kind": "client_group", "object": "g-kids", "profile": "kids"}),
-    )
-    .await;
+    let kids = json!({"edge": e1.id, "kind": "client_group", "object": "g-kids", "profile": "kids"});
+    let group = bind(&c, kids.clone()).await;
     let (st, v) = write(json!({"set_client_groups": {"mac": "aa:00:00:00:00:77", "add": ["g-kids"]}})).await;
     assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY, "an unknown client: {v}");
     let (st, v) = write(json!({"set_client_groups": {"mac": MAC2, "add": ["g-kids"]}})).await;
     assert_eq!(st, StatusCode::ACCEPTED, "{v}");
+    // It waits for the edge only while the group is mapped.
+    let listed = || async {
+        let edge = e1.id.clone();
+        c.state
+            .db
+            .read(move |t| {
+                Ok::<_, picket_core::CoreError>(
+                    picket_core::unifi::listed_writes(t, &edge, Timestamp::now())?.len(),
+                )
+            })
+            .await
+            .unwrap()
+    };
+    assert_eq!(listed().await, 1);
+    let path = format!("/unifi/bindings/{}?read_id=r1", group["id"].as_str().unwrap());
+    let (st, v) = send_ui(&c, Method::DELETE, &path, None).await;
+    assert!(st.is_success(), "{v}");
+    assert_eq!(listed().await, 0, "the group lost its last binding");
+    bind(&c, kids).await;
+    assert_eq!(listed().await, 1);
     // A read without client groups: the snapshot that had them stays, and group writes wait.
     let mut no_groups = read("r2", Timestamp::now(), true, true, "Emma");
     no_groups["capabilities"]["groups"] = json!(false);

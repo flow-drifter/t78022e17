@@ -640,12 +640,7 @@ pub fn render(model: &Model, edge_id: &str, state: &EdgeState) -> Result<Rendere
     // The key's revision binds it to this config: the envelope travels apart, and a newer key
     // must not reach the controller an older config names.
     if let Some(c) = cfg.unifi.controller.as_mut() {
-        c.api_key_revision = crate::unifi::controller_secret(c)
-            .and_then(|n| match state.secrets.get(&n) {
-                Some(Read::Value { revision, .. }) => Some(revision.clone()),
-                _ => None,
-            })
-            .unwrap_or_default();
+        c.api_key_revision = api_key_revision(c, state).unwrap_or_default();
     }
     suspend_networks(&mut cfg, edge, state);
     cfg.logging = s.logging;
@@ -697,7 +692,29 @@ pub fn keep(
         .ok_or_else(|| RenderError::UnknownEdge(edge_id.into()))?;
     let mut config = config;
     suspend_networks(&mut config, edge, state);
+    // A key rotated meanwhile goes out with this config: its revision with it, while the config
+    // still names the controller in force as it is.
+    if let Some(held) = config.unifi.controller.as_mut()
+        && let Some(revision) = api_key_revision(held, state)
+        && state.unifi_controller.as_ref().is_some_and(|now| {
+            *held
+                == picket_api::unifi::ControllerConfig {
+                    api_key_revision: held.api_key_revision.clone(),
+                    ..now.clone()
+                }
+        })
+    {
+        held.api_key_revision = revision;
+    }
     finish(edge, config, targets, state)
+}
+
+/// The revision of the secret holding `c`'s API key, when its value can be read now.
+fn api_key_revision(c: &picket_api::unifi::ControllerConfig, state: &EdgeState) -> Option<String> {
+    match state.secrets.get(&crate::unifi::controller_secret(c)?) {
+        Some(Read::Value { revision, .. }) => Some(revision.clone()),
+        _ => None,
+    }
 }
 
 /// A budget hold can retain old bundles, but never authority over a withdrawn,
@@ -1705,6 +1722,38 @@ mod tests {
         assert!(!held.config.unifi.networks[0].needs_helper());
         assert!(held.config.dns_cleanup_pending);
         assert_ne!(old.config_id, held.manifest.config);
+    }
+
+    /// A controller key rotated while a config is held goes out with the held config, unless it
+    /// names another controller than the one in force.
+    #[test]
+    fn a_held_config_takes_the_rotated_controller_key() {
+        let (m, mut s) = (model(), state());
+        let value = |revision: &str| Read::Value {
+            value: "controller-key".into(),
+            revision: revision.into(),
+        };
+        let controller = picket_api::unifi::ControllerConfig {
+            generation: "g1".into(),
+            url: "https://192.0.2.1".into(),
+            api_key: format!("{}unifi}}", picket_lookup::secrets::SECRET_PREFIX),
+            ..Default::default()
+        };
+        s.unifi_controller = Some(controller.clone());
+        s.secrets.insert("unifi".into(), value("r1"));
+        let old = render(&m, "e-01", &s).unwrap();
+        let revision = |s: &EdgeState| {
+            let held = keep(&m, "e-01", old.config.clone(), Targets::default(), s).unwrap();
+            assert_eq!(held.secrets["unifi"], "r2");
+            held.config.unifi.controller.unwrap().api_key_revision
+        };
+        s.secrets.insert("unifi".into(), value("r2"));
+        assert_eq!(revision(&s), "r2");
+        s.unifi_controller = Some(picket_api::unifi::ControllerConfig {
+            generation: "g2".into(),
+            ..controller
+        });
+        assert_eq!(revision(&s), "r1", "another controller's key");
     }
 
     #[test]

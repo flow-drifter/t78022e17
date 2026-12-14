@@ -239,6 +239,9 @@ fn take<B: Backend + ?Sized>(
         .min(cap);
     let mut rows = Rows::new(set, expect);
     let mut over = 0usize;
+    // The last kernel set that doesn't exist, and whether any does: one interface's missing set
+    // hides only its own entries.
+    let (mut missing, mut listed) = (None, false);
     for (ingress, f) in lists {
         let name = kernel_set(set, ingress.as_ref());
         let skew = secs(b.mono().saturating_sub(taken));
@@ -289,13 +292,8 @@ fn take<B: Backend + ?Sized>(
             );
         }
         match res {
-            Ok(_) => {}
-            Err(e) if e.is_no_set() => {
-                return Err(HelperError {
-                    code: error_code::NO_SET.into(),
-                    message: format!("no set {name}"),
-                });
-            }
+            Ok(_) => listed = true,
+            Err(e) if e.is_no_set() => missing = Some(name),
             Err(e) => {
                 return Err(HelperError {
                     code: error_code::INTERNAL.into(),
@@ -303,6 +301,15 @@ fn take<B: Backend + ?Sized>(
                 });
             }
         }
+    }
+    if let Some(name) = missing {
+        if !listed {
+            return Err(HelperError {
+                code: error_code::NO_SET.into(),
+                message: format!("no set {name}"),
+            });
+        }
+        tracing::warn!(set = %name, "dump: the set doesn't exist; the other interfaces' entries are listed");
     }
     if over > 0 {
         tracing::warn!(
@@ -569,6 +576,19 @@ mod tests {
         assert_eq!(page(&store, &b, &bad, &br0()).unwrap_err().code, "invalid");
         let p = page(&store, &b, &req(Some("999.0".into()), 10), &br0()).unwrap_err();
         assert_eq!(p.code, "cursor_expired");
+    }
+
+    /// One interface's missing set hides only its own entries; with none there is no set.
+    #[test]
+    fn a_missing_interface_set_keeps_the_others_entries() {
+        let b = setup(3);
+        let store = Mutex::new(DumpStore::default());
+        let ifaces =
+            |names: &[&str]| -> Vec<IfName> { names.iter().filter_map(|n| IfName::new(n)).collect() };
+        let p = page(&store, &b, &req(None, 100), &ifaces(&["br0", "br10"])).unwrap();
+        assert_eq!(p.entries.len(), 3);
+        let e = page(&store, &b, &req(None, 100), &ifaces(&["br10"])).unwrap_err();
+        assert_eq!(e.code, "no_set");
     }
 
     #[test]

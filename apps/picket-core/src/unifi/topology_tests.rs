@@ -1160,3 +1160,105 @@ fn a_restart_snapshot_marks_unlisted_macs_departed() {
     bad.snapshot_macs = Some(vec!["AA:00:00:00:00:01".into()]);
     assert!(bad.check().is_err());
 }
+
+/// A renamed device that stays where it is takes its new name from the read that shows it.
+#[test]
+fn a_rename_in_place_is_kept() {
+    let c = db();
+    let named = |key: &str, at: i64, name: &str| TopologyEvent {
+        name: Some(name.into()),
+        ..observed(key, at, LAPTOP, port(SW1, 3), &["192.168.1.10"])
+    };
+    store(&c, &snapshot("b1", T0, vec![named("s:1", T0, "old")]));
+    store(
+        &c,
+        &snapshot("b2", T0 + 2 * H, vec![named("s:2", T0 + 2 * H, "new")]),
+    );
+    let name = |t: i64| at(&c, &rec(t, Some(LAPTOP), "192.168.1.10")).name;
+    assert_eq!(name(T0 + H).as_deref(), Some("old"));
+    assert_eq!(name(T0 + 3 * H).as_deref(), Some("new"));
+}
+
+/// A device that left keeps its last place, without whoever took the port after it.
+#[test]
+fn a_departed_device_has_no_neighbours() {
+    let c = db();
+    store(
+        &c,
+        &history(
+            "b1",
+            T0,
+            T0 + 4 * H,
+            vec![
+                connected("h:1", T0, LAPTOP, port(SW1, 3)),
+                left("h:2", T0 + H, LAPTOP, TopologySource::History),
+                connected("h:3", T0 + 2 * H, PHONE, port(SW1, 3)),
+            ],
+        ),
+    );
+    let ctx = at(&c, &rec(T0 + 3 * H, Some(LAPTOP), "192.168.1.10"));
+    assert_eq!((ctx.port, ctx.location), (Some(3), Location::Stale));
+    assert!(ctx.neighbours.is_empty(), "{:?}", ctx.neighbours);
+}
+
+/// Records can reach an alert out of order: it keeps the earliest one's context.
+#[test]
+fn an_earlier_record_replaces_the_kept_context() {
+    let c = db();
+    store(
+        &c,
+        &history(
+            "b1",
+            T0,
+            T0 + 4 * H,
+            vec![
+                connected("h:1", T0, LAPTOP, port(SW1, 3)),
+                connected("h:2", T0, GUEST1, port(SW1, 3)),
+                connected("h:3", T0 + 2 * H, LAPTOP, port(SW1, 8)),
+                connected("h:4", T0 + 2 * H, GUEST2, port(SW1, 8)),
+            ],
+        ),
+    );
+    let a = alert(&c, "k1");
+    let kept = |hours: i64| {
+        let r = rec(T0 + hours * H, Some(LAPTOP), "192.168.1.10");
+        capture_in(&c, a, &r, &ts(T0 + 4 * H)).unwrap();
+        let ctx = load(&c, a).unwrap().unwrap();
+        (
+            ctx.port,
+            ctx.neighbours.iter().map(|n| n.mac.clone()).collect::<Vec<_>>(),
+        )
+    };
+    assert_eq!(kept(3), (Some(8), vec![GUEST2.to_owned()]));
+    assert_eq!(kept(1), (Some(3), vec![GUEST1.to_owned()]));
+    assert_eq!(kept(3), (Some(3), vec![GUEST1.to_owned()]), "a later one doesn't");
+}
+
+/// Late history that still doesn't cover the record moves the alert to the later place it shows.
+#[test]
+fn enrichment_takes_a_more_recent_stale_place() {
+    let c = db();
+    store(
+        &c,
+        &history("b1", T0, T0 + 1, vec![connected("h:1", T0, LAPTOP, port(SW1, 3))]),
+    );
+    let a = alert(&c, "k1");
+    let r = rec(T0 + 3 * H, Some(LAPTOP), "192.168.1.10");
+    capture_in(&c, a, &r, &ts(T0 + 3 * H)).unwrap();
+    let place = || {
+        let ctx = load(&c, a).unwrap().unwrap();
+        (ctx.location, ctx.port)
+    };
+    assert_eq!(place(), (Location::Stale, Some(3)));
+    store(
+        &c,
+        &history(
+            "b2",
+            T0 + H,
+            T0 + 2 * H,
+            vec![connected("h:2", T0 + H, LAPTOP, port(SW1, 7))],
+        ),
+    );
+    assert_eq!(enrich_in(&c, GEN, SITE, T0 + 3 * H).unwrap(), 1);
+    assert_eq!(place(), (Location::Stale, Some(7)));
+}

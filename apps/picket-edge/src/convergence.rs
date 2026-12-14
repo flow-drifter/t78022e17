@@ -1477,6 +1477,10 @@ impl Convergence {
                     applied
                         .controller_refresh
                         .clone_from(&s.applied.controller_refresh);
+                    applied.controller_nat.clone_from(&s.applied.controller_nat);
+                    applied
+                        .controller_nat_rules
+                        .clone_from(&s.applied.controller_nat_rules);
                     s.set_applied(applied);
                 })
                 .await?;

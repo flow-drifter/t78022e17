@@ -107,9 +107,9 @@ struct State {
     nat_list_reply: Option<Value>,
     /// One response per window, with a missing response simulating a stalled request.
     timeline_replies: std::collections::VecDeque<Option<Value>>,
-    /// The next NAT create also takes Picket's marker out of the rule with this id (an
-    /// administrator's edit landing during a pass).
-    strip_on_nat_create: Option<String>,
+    /// The next NAT write of this method also takes Picket's marker out of the rule with this id
+    /// (an administrator's edit landing during a pass).
+    strip_on_nat: Option<(Method, String)>,
 }
 
 struct Fixture {
@@ -295,9 +295,8 @@ fn fixture_response(
     {
         return Some(reply(200, v));
     }
-    if method == Method::POST
-        && path.ends_with("/nat")
-        && let Some(id) = s.strip_on_nat_create.take()
+    if path.contains("/nat")
+        && let Some((_, id)) = s.strip_on_nat.take_if(|(m, _)| m == method)
     {
         for r in s.sites.iter_mut().flat_map(|x| x.nat.iter_mut().flatten()) {
             if r["_id"] == id.as_str() {
@@ -1644,6 +1643,39 @@ async fn the_port_timeline_is_read_in_bounded_windows() {
     assert_eq!((p.gaps[0].from_ms, p.gaps[0].to_ms), (since, now));
     assert_eq!(p.events.len(), 1);
     assert_eq!(p.events[0].at_ms, since + 1);
+}
+
+/// A reply in an unknown format after windows read in full: their moves stand, and only the rest
+/// is a gap.
+#[tokio::test]
+async fn an_unknown_timeline_reply_keeps_the_windows_read_before_it() {
+    use picket_edge::controller::ports::{self, Status};
+    let now = jiff::Timestamp::now().as_millisecond();
+    let since = now - 4 * 60_000;
+    let early = port_entry(since + 30_000, "aa:bb:cc:00:00:05", 1, "early");
+    let f = Fixture::start(vec![site("s1", "default", "admin")], Duration::ZERO).await;
+    f.with(|s| {
+        s.timeline_replies = [
+            // Cut short: read again in halves.
+            Some(json!({"meta": {"rc": "ok", "count": 2}, "data": [early]})),
+            Some(json!([early])),
+            Some(json!({"unknown": true})),
+        ]
+        .into();
+    });
+    let c = client(&f.config(&["s1"], false));
+    let devices = std::collections::BTreeMap::new();
+    let end = tokio::time::Instant::now() + T;
+    let p = ports::read_ports(&c, "default", since, now, &devices, end).await;
+    assert_eq!(p.status, Status::Unavailable("ports_unrecognised"));
+    assert_eq!(p.reached, now);
+    assert_eq!(p.events.len(), 1);
+    let gaps: Vec<_> = p
+        .gaps
+        .iter()
+        .map(|g| (g.from_ms, g.to_ms, g.reason.as_str()))
+        .collect();
+    assert_eq!(gaps, [(since + 2 * 60_000, now, "ports_unrecognised")]);
 }
 
 /// Even a short page can be incomplete. If the second half stalls, the next
@@ -3141,7 +3173,7 @@ mod nat_rules {
         let first = sim.owned()["k1"].clone();
         // k1 goes (core asks for its rule's removal) and k2 comes: k2's create lands with the
         // administrator's edit of k1's rule.
-        f.with(|s| s.strip_on_nat_create = Some(first.clone()));
+        f.with(|s| s.strip_on_nat = Some((Method::POST, first.clone())));
         let k2 = intent(
             "k2",
             "s1n1",
@@ -3155,6 +3187,39 @@ mod nat_rules {
         assert!(rules(&f).iter().any(|r| r["_id"] == first.as_str()));
         let r = out.rules.values().find(|r| r.key == "k1").unwrap();
         assert_eq!(r.state, RuleState::Released, "{r:?}");
+    }
+
+    /// Two rules to remove in one pass: one an administrator takes over while the other is
+    /// deleted is released at that deletion's read-back, and never deleted.
+    #[tokio::test]
+    async fn a_rule_taken_over_during_another_removal_is_kept() {
+        let f = with_nat(vec![]).await;
+        let cfg = f.config(&["s1"], true);
+        let c = client(&cfg);
+        let mut sim = Sim::default();
+        let x = ctx(true, Role::Admin);
+        let k2 = intent(
+            "k2",
+            "s1n1",
+            Family::Ipv4,
+            RedirectMode::Manage,
+            Some("192.168.1.1:53"),
+        );
+        sim.pass(&c, &x, &[managed("k1", "192.168.20.1:53"), k2]).await;
+        // The markers are random: whichever rule goes second is the one taken over.
+        let second = sim.core.values().last().unwrap().rule_id.clone().unwrap();
+        f.with(|s| s.strip_on_nat = Some((Method::DELETE, second.clone())));
+        let out = sim.pass(&c, &x, &[]).await;
+        assert_eq!(count(&f, Method::DELETE), 1, "{:?}", f.writes_seen());
+        let left: Vec<_> = rules(&f).iter().map(|r| r["_id"].clone()).collect();
+        assert_eq!(left, [second.as_str()]);
+        let state = |id: &str| {
+            out.rules
+                .values()
+                .find(|r| r.rule_id.as_deref() == Some(id))
+                .map(|r| r.state)
+        };
+        assert_eq!(state(&second), Some(RuleState::Released));
     }
 
     /// Writing is asked for again before each request: a grant revoked during a pass stops

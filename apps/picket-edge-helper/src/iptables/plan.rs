@@ -612,13 +612,19 @@ pub fn plan(t: &Table, w: &Want<'_>) -> Plan {
                 std::net::Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 0),
                 64,
             )));
+            // What [`dns6_rules`] rejects at each hook.
+            let dns = [
+                (nat::Proto::Udp, 53),
+                (nat::Proto::Tcp, 53),
+                (nat::Proto::Tcp, 853),
+            ];
             let reached = state == ObjState::Ok
                 && dns6_chain_ok
                 && w.scopes.unverified.is_none()
                 && w.scopes.subnets.contains_key(iface.as_str())
-                && [("INPUT", input), ("FORWARD", forward)]
+                && [("INPUT", input, &dns[..2]), ("FORWARD", forward, &dns[..])]
                     .iter()
-                    .all(|(from, hook)| nat::hook_reached(t, Family::V6, iface, &subnets, from, hook));
+                    .all(|(from, hook, q)| nat::hook_reached(t, Family::V6, iface, &subnets, from, hook, q));
             p.dns6_reached.push((iface.clone(), reached));
         }
     }

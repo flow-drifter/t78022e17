@@ -286,13 +286,12 @@ pub async fn read_ports(
             }
         };
         match reply {
+            // What was read in full stands; the rest is a gap.
             Err(Some(reason)) => {
-                return Ports {
-                    events: vec![],
-                    reached: now_ms.max(since_ms),
-                    gaps: vec![gap(since_ms, now_ms.max(since_ms), reason)],
-                    status: Status::Unavailable(reason),
-                };
+                out.reached = now_ms.max(since_ms);
+                out.gaps.push(gap(a, out.reached, reason));
+                out.status = Status::Unavailable(reason);
+                break;
             }
             // Transient: what was read in full stands; the rest is read next time.
             Err(None) => break,

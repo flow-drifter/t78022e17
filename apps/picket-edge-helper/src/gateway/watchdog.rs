@@ -92,10 +92,18 @@ pub fn any_reachable(p: &dyn Prober, endpoints: &[SocketAddr]) -> bool {
         _ => std::thread::scope(|s| {
             let probes: Vec<_> = endpoints
                 .iter()
-                .map(|e| s.spawn(move || p.reachable(*e)))
+                .map(|e| {
+                    std::thread::Builder::new()
+                        .spawn_scoped(s, move || p.reachable(*e))
+                        .map_err(|_| *e)
+                })
                 .collect();
-            // A panicking probe counts as unreachable; the scope joins every probe.
-            probes.into_iter().any(|h| h.join().unwrap_or(false))
+            // A panicking probe counts as unreachable; the scope joins every probe. One without
+            // a thread is tried here.
+            probes.into_iter().any(|h| match h {
+                Ok(h) => h.join().unwrap_or(false),
+                Err(e) => p.reachable(e),
+            })
         }),
     }
 }

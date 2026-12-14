@@ -678,9 +678,12 @@ async fn remove(
     out: &mut Outcome,
     store: &dyn Store,
 ) {
+    // Proven again since the pass chose it: an earlier removal's read-back may have found that an
+    // administrator changed the rule.
     let Some((id, site)) = out
         .rules
         .get(marker)
+        .filter(|r| r.state == RuleState::Owned)
         .and_then(|r| Some((r.rule_id.clone()?, r.site.clone())))
     else {
         return;
@@ -712,7 +715,7 @@ async fn remove(
             *rules = after;
             set(out, RuleState::Removed, None);
         }
-        Ok(_) => {
+        Ok(after) => {
             set(
                 out,
                 RuleState::Owned,
@@ -721,6 +724,10 @@ async fn remove(
                     "the rule is still listed after its deletion",
                 )),
             );
+            if let Some(after) = after {
+                reprove(ctx, &site, &after, &mut out.rules, marker);
+                *rules = after;
+            }
             out.retry = true;
         }
         Err(e) => {

@@ -103,6 +103,9 @@ struct Class<'a> {
     family: Family,
     iface: &'a str,
     proto: Proto,
+    /// The packets' destination port.
+    dport: u16,
+    /// The listener's port.
     port: u16,
     /// The interface's on-link subnets in this family (clients' sources).
     subnets: Vec<IpNet>,
@@ -196,7 +199,7 @@ impl Class<'_> {
                     (p, p)
                 }
             };
-            any |= a <= DNS_PORT && DNS_PORT <= b;
+            any |= a <= self.dport && self.dport <= b;
         }
         Some(any)
     }
@@ -252,10 +255,21 @@ impl Class<'_> {
             "conntrack" | "state" => {
                 for o in &m.opts {
                     let ot = match o.name.as_str() {
-                        // The nat table sees a connection's first packet: NEW.
+                        // A connection's first packet: NEW. In the filter table it can be
+                        // translated as well.
                         "--ctstate" | "--state" => {
-                            let has_new = o.args.first().is_some_and(|a| a.split(',').any(|s| s == "NEW"));
-                            if has_new { Tri::Always } else { Tri::Never }
+                            let has = |states: &[&str]| {
+                                o.args
+                                    .first()
+                                    .is_some_and(|a| a.split(',').any(|s| states.contains(&s)))
+                            };
+                            if has(&["NEW"]) {
+                                Tri::Always
+                            } else if has(&["DNAT", "SNAT"]) {
+                                Tri::Maybe
+                            } else {
+                                Tri::Never
+                            }
                         }
                         _ => Tri::Maybe,
                     };
@@ -628,6 +642,7 @@ fn redirect_coverage_within(
                 family,
                 iface,
                 proto,
+                dport: DNS_PORT,
                 port,
                 subnets: subnets.clone(),
                 own: own.clone(),
@@ -648,8 +663,9 @@ fn redirect_coverage_within(
     out
 }
 
-/// Does every NEW port-53 packet (UDP and TCP) arriving on `iface` from its clients reach
-/// `hook` from the built-in chain `from` of a filter table, or meet a DROP or REJECT on the way?
+/// Does every NEW packet of `queries` (protocol and destination port) arriving on `iface` from its
+/// clients reach `hook` from the built-in chain `from` of a filter table, or meet a DROP or REJECT
+/// on the way?
 /// Where the IPv6 DNS reject sits first in a UniFi hook chain, this proves that nothing ahead of
 /// the hook accepts the query instead. The walk is the redirect check's: conservative, memoised
 /// and bounded; Picket's own jumps are skipped, except one to `PICKET-FWD` that may match (it
@@ -661,16 +677,18 @@ pub fn hook_reached(
     subnets: &[IpNet],
     from: &str,
     hook: &str,
+    queries: &[(Proto, u16)],
 ) -> bool {
     if from == hook {
         return t.has_chain(hook);
     }
-    for proto in [Proto::Udp, Proto::Tcp] {
+    for &(proto, dport) in queries {
         let class = Class {
             family,
             iface,
             proto,
-            port: DNS_PORT,
+            port: dport,
+            dport,
             subnets: subnets.to_vec(),
             own: Vec::new(),
             redirect_reaches: false,
@@ -1024,10 +1042,21 @@ mod tests {
             .unwrap()
         };
         let subnets: Vec<IpNet> = vec!["2001:db8:10::/64".parse().unwrap(), "fe80::/64".parse().unwrap()];
-        let reached = |t: &Table| hook_reached(t, Family::V6, "br10", &subnets, "FORWARD", "HOOK");
+        let queries = [(Proto::Udp, 53), (Proto::Tcp, 53), (Proto::Tcp, 853)];
+        let reached = |t: &Table| hook_reached(t, Family::V6, "br10", &subnets, "FORWARD", "HOOK", &queries);
         assert!(reached(&table("")));
         assert!(!reached(&table("-A FORWARD -i br10 -j PICKET-FWD\n")));
         assert!(reached(&table("-A FORWARD -i br0 -j PICKET-FWD\n")));
         assert!(reached(&table("-A FORWARD -i br10 -j PICKET-DNS6\n")));
+        // DNS over TLS is rejected there too: accepted earlier, it isn't.
+        let accept = |m: &str| format!("-A FORWARD -i br10 {m} -j ACCEPT\n");
+        assert!(!reached(&table(&accept("-p tcp -m tcp --dport 853"))));
+        assert!(reached(&table(&accept("-p udp -m udp --dport 853"))));
+        assert!(reached(&table(&accept("-p tcp -m tcp --dport 443"))));
+        // A translated connection's first packet can match a DNAT state.
+        assert!(!reached(&table(&accept("-m conntrack --ctstate DNAT"))));
+        assert!(reached(&table(&accept(
+            "-m conntrack --ctstate RELATED,ESTABLISHED"
+        ))));
     }
 }

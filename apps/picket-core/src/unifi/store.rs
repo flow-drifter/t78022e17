@@ -682,7 +682,22 @@ fn listed_sql(cutoff: &str) -> String {
     format!("w.state = 'requested' AND w.requested_at > {cutoff} AND {CURRENT}")
 }
 
+/// The writes `edge` is asked to make now. A membership change whose groups or tags lost their
+/// last binding since it was asked for isn't: Picket changes only the memberships it maps.
 pub fn listed_writes(c: &Connection, edge: &str, now: Timestamp) -> rusqlite::Result<Vec<ControllerWrite>> {
+    let bindings = bindings(c, None)?;
+    let mapped = |w: &WriteRow| {
+        let (kind, add, remove) = match &w.op {
+            WriteOp::SetClientGroups { add, remove, .. } => (BindingKind::ClientGroup, add, remove),
+            WriteOp::SetDeviceTags { add, remove, .. } => (BindingKind::DeviceTag, add, remove),
+            WriteOp::RenameClient { .. } | WriteOp::CreateGroup { .. } => return true,
+        };
+        add.iter().chain(remove).all(|id| {
+            bindings.iter().any(|b| {
+                b.kind == kind && b.site == w.site && b.object == *id && b.generation == w.generation
+            })
+        })
+    };
     let mut st = c.prepare(&format!(
         "SELECT {WRITE_COLUMNS} FROM unifi_writes w WHERE w.edge_id = ?1 AND {} ORDER BY w.requested_at, w.write_id LIMIT ?3",
         listed_sql("?2")
@@ -697,7 +712,7 @@ pub fn listed_writes(c: &Connection, edge: &str, now: Timestamp) -> rusqlite::Re
     )?;
     let mut out = Vec::new();
     for r in rows {
-        if let Some(w) = r? {
+        if let Some(w) = r?.filter(mapped) {
             out.push(ControllerWrite {
                 id: w.id,
                 generation: w.generation,

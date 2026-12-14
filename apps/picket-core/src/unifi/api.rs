@@ -1672,6 +1672,7 @@ fn write_view(
 
 fn check_membership(
     b: &WriteBody,
+    model: &Model,
     inputs: &Inputs,
     add: &[String],
     remove: &[String],
@@ -1680,9 +1681,14 @@ fn check_membership(
 ) -> CoreResult<()> {
     let what = "op";
     let generation = inputs.controller.as_ref().map(|c| c.generation.as_str());
+    // By a binding whose edge still serves the site.
     let mapped = |kind: BindingKind, id: &str| {
         inputs.bindings.iter().any(|x| {
-            x.site == b.site && x.kind == kind && x.object == id && Some(x.generation.as_str()) == generation
+            x.site == b.site
+                && x.kind == kind
+                && x.object == id
+                && Some(x.generation.as_str()) == generation
+                && model.edges.get(&x.edge).and_then(super::edge_site) == Some(b.site.as_str())
         })
     };
     if add.is_empty() && remove.is_empty() {
@@ -1751,7 +1757,15 @@ pub fn check_write(
             if !inv.clients.iter().any(|c| &c.mac == mac) {
                 return bad(format!("op.mac: site has no client {mac:?}"));
             }
-            check_membership(b, inputs, add, remove, &inv.groups, BindingKind::ClientGroup)?;
+            check_membership(
+                b,
+                model,
+                inputs,
+                add,
+                remove,
+                &inv.groups,
+                BindingKind::ClientGroup,
+            )?;
         }
         WriteOp::SetDeviceTags { mac, add, remove } => {
             if !caps.tags {
@@ -1760,7 +1774,7 @@ pub fn check_write(
             if !inv.devices.iter().any(|d| &d.mac == mac) {
                 return bad(format!("op.mac: site has no device {mac:?}"));
             }
-            check_membership(b, inputs, add, remove, &inv.tags, BindingKind::DeviceTag)?;
+            check_membership(b, model, inputs, add, remove, &inv.tags, BindingKind::DeviceTag)?;
         }
         WriteOp::CreateGroup { kind, name } => {
             let Some(p) = name.strip_prefix(wire::PROFILE_OBJECT_PREFIX) else {

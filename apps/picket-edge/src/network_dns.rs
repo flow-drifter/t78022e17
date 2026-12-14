@@ -186,20 +186,26 @@ fn serves(bind: SocketAddr, family: Family) -> bool {
     }
 }
 
-/// The `dns` listener that serves `family` on `iface`, and its bind: the first in config order
-/// whose bind takes the family.
-fn dns_listener<'a>(cfg: &'a EdgeConfig, iface: &str, family: Family) -> Option<(&'a Listener, SocketAddr)> {
-    cfg.listeners
-        .iter()
-        .filter(|l| l.proto == ListenerProto::Dns)
-        .filter(|l| l.interfaces.is_empty() || l.interfaces.iter().any(|i| i == iface))
-        .filter_map(|l| l.bind.parse::<SocketAddr>().ok().map(|b| (l, b)))
-        .find(|(_, b)| serves(*b, family))
+/// The `dns` listener that serves `family` on `link`, and its bind: the first in config order
+/// whose bind takes the family, one bound to every address or to the network's own gateway
+/// address before one bound to another network's.
+fn dns_listener<'a>(cfg: &'a EdgeConfig, link: &Link, family: Family) -> Option<(&'a Listener, SocketAddr)> {
+    let serving = || {
+        cfg.listeners
+            .iter()
+            .filter(|l| l.proto == ListenerProto::Dns)
+            .filter(|l| l.interfaces.is_empty() || l.interfaces.contains(&link.interface))
+            .filter_map(|l| l.bind.parse::<SocketAddr>().ok().map(|b| (l, b)))
+            .filter(|(_, b)| serves(*b, family))
+    };
+    serving()
+        .find(|(_, b)| specific(*b).is_none_or(|ip| link.gateways.contains(&ip)))
+        .or_else(|| serving().next())
 }
 
-/// The listener a redirect of `family` on `iface` must target, as the config names it.
-fn listener_target(cfg: &EdgeConfig, iface: &str, family: Family) -> Option<ListenerTarget> {
-    dns_listener(cfg, iface, family).map(|(_, b)| ListenerTarget {
+/// The listener a redirect of `family` on `link` must target, as the config names it.
+fn listener_target(cfg: &EdgeConfig, link: &Link, family: Family) -> Option<ListenerTarget> {
+    dns_listener(cfg, link, family).map(|(_, b)| ListenerTarget {
         port: b.port(),
         addr: specific(b),
     })
@@ -213,11 +219,11 @@ fn coverage<'a>(helper: &'a HelperConditions, iface: &str, family: Family) -> Op
         .find(|d| d.interface == iface && d.family == family.as_str())
 }
 
-/// Whether the helper's last report proves `family`'s redirect on `iface` reaching the listener
+/// Whether the helper's last report proves `family`'s redirect on `link` reaching the listener
 /// the config names now (a proof of an earlier check names another).
-fn redirect_proven(cfg: &EdgeConfig, helper: &HelperConditions, iface: &str, family: Family) -> bool {
-    let want = listener_target(cfg, iface, family);
-    coverage(helper, iface, family)
+fn redirect_proven(cfg: &EdgeConfig, helper: &HelperConditions, link: &Link, family: Family) -> bool {
+    let want = listener_target(cfg, link, family);
+    coverage(helper, &link.interface, family)
         .is_some_and(|d| d.coverage == "redirect" && want.is_some() && d.listener == want)
 }
 
@@ -235,13 +241,13 @@ pub fn apply_parts(cfg: &EdgeConfig, ing: &Ingress) -> (Vec<InterfaceMode>, Vec<
             });
         }
         if p.redirect != RedirectMode::Off
-            && let Some(v4) = listener_target(cfg, &link.interface, Family::Ipv4)
+            && let Some(v4) = listener_target(cfg, link, Family::Ipv4)
         {
             let ipv6 = p.ipv6 == Ipv6Dns::Redirect;
             // IPv6's own listener when it isn't IPv4's. With none serving IPv6 the check names
             // IPv4's, and the status never takes its coverage for IPv6 ([`redirect_proven`]).
             let v6 = ipv6
-                .then(|| listener_target(cfg, &link.interface, Family::Ipv6))
+                .then(|| listener_target(cfg, link, Family::Ipv6))
                 .flatten()
                 .filter(|l| *l != v4);
             checks
@@ -272,7 +278,7 @@ pub fn target(
     link: &Link,
     family: Family,
 ) -> Option<SocketAddr> {
-    let (l, _) = dns_listener(cfg, &link.interface, family)?;
+    let (l, _) = dns_listener(cfg, link, family)?;
     let st = listeners
         .iter()
         .find(|s| s.id == l.id && s.bind == l.bind && s.state == ListenerState::Bound)?;
@@ -378,7 +384,7 @@ fn dns_status(
     let f = fs.family;
     let redirected = p.redirected().contains(&f);
     match coverage(helper, &l.interface, f) {
-        Some(d) if redirected && d.reason.is_none() && listener_target(cfg, &l.interface, f).is_none() => {
+        Some(d) if redirected && d.reason.is_none() && listener_target(cfg, l, f).is_none() => {
             fs.dns = DnsState::Missing;
             fs.dns_reason = Some(format!(
                 "no dns listener serves {} on the network's interface",
@@ -387,9 +393,7 @@ fn dns_status(
         }
         Some(d) => {
             fs.dns = match d.coverage.as_str() {
-                "redirect" if redirected && redirect_proven(cfg, helper, &l.interface, f) => {
-                    DnsState::Redirect
-                }
+                "redirect" if redirected && redirect_proven(cfg, helper, l, f) => DnsState::Redirect,
                 "redirect" => {
                     fs.dns_reason =
                         Some("the redirect isn't proven to reach the current listener yet".into());
@@ -402,7 +406,7 @@ fn dns_status(
                 fs.dns_reason.clone_from(&d.reason);
             }
         }
-        None if listener_target(cfg, &l.interface, Family::Ipv4).is_none() => {
+        None if listener_target(cfg, l, Family::Ipv4).is_none() => {
             fs.dns = DnsState::Missing;
             fs.dns_reason = Some("no dns listener serves the network's interface".into());
         }
@@ -511,7 +515,7 @@ pub fn proven_redirects(
         };
         for f in p.redirected() {
             match target(cfg, listeners, l, *f) {
-                Some(t) if probed.contains(&t) && redirect_proven(cfg, helper, &l.interface, *f) => {
+                Some(t) if probed.contains(&t) && redirect_proven(cfg, helper, l, *f) => {
                     endpoints.insert(t);
                 }
                 _ => all = false,
@@ -990,6 +994,35 @@ mod tests {
             dns_coverage,
             ..Default::default()
         }
+    }
+
+    /// Each network with a listener of its own at its gateway address redirects to that one,
+    /// whatever their order.
+    #[test]
+    fn a_network_takes_the_listener_at_its_own_gateway() {
+        let mut c = cfg(vec![], "192.168.20.1:53");
+        let mut own = c.listeners[0].clone();
+        own.id = "dns10".into();
+        own.bind = "192.168.10.1:53".into();
+        c.listeners.push(own);
+        let l = [
+            bound("192.168.20.1:53", "192.168.20.1:53"),
+            bound_as("dns10", "192.168.10.1:53", "192.168.10.1:53"),
+        ];
+        let at = |gateway: &str| {
+            let link = Link {
+                interface: "br".into(),
+                gateways: vec![gateway.parse().unwrap()],
+            };
+            target(&c, &l, &link, Family::Ipv4).map(|t| t.to_string())
+        };
+        assert_eq!(at("192.168.10.1").as_deref(), Some("192.168.10.1:53"));
+        assert_eq!(at("192.168.20.1").as_deref(), Some("192.168.20.1:53"));
+        assert_eq!(
+            at("192.168.30.1").as_deref(),
+            Some("192.168.20.1:53"),
+            "none of its own"
+        );
     }
 
     /// A dual-stack listener moves from port 53 to 5353. IPv4's redirect reaches the new port,

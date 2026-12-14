@@ -34,8 +34,8 @@
 //!   never a later one), and none when no read before it listed the device.
 //! - **Port labels**: a snapshot's uplink names its switch port's label; a history row, which
 //!   carries none, takes the label the latest snapshot at or before it gave that port.
-//! - **Alerts** ([`capture_in`]): a record-raised alert keeps the context of the record that
-//!   raised it first (`alert_device_context`), so it outlives the history. While its location
+//! - **Alerts** ([`capture_in`]): a record-raised alert keeps the context of its earliest record
+//!   (`alert_device_context`), so it outlives the history. While its location
 //!   isn't `observed`, a later batch may still fill it from evidence at or before its time, for
 //!   [`ENRICH_MS`] ([`enrich_in`]).
 //!
@@ -171,12 +171,16 @@ pub async fn ingest(
         );
     }
     let now = state.clock.now();
+    let edge = peer.edge_id.clone();
     match state
         .db
         .write(move |c| {
             let tx = c.transaction()?;
             // Read under a controller since replaced: the edge reads again under the new one.
-            if super::store::generation(&tx)?.as_deref() != Some(t.generation.as_str()) {
+            // So does one that stopped being the designated edge while it was sending.
+            if super::store::generation(&tx)?.as_deref() != Some(t.generation.as_str())
+                || super::store::controller(&tx)?.is_none_or(|c| c.edge != edge)
+            {
                 return Ok::<_, CoreError>(None);
             }
             let ack = store_batch(&tx, &t, now.as_millisecond())?;
@@ -338,7 +342,8 @@ pub fn store_batch(c: &Connection, t: &Topology, now_ms: i64) -> rusqlite::Resul
             .collect();
         if let Some(prev) = state_at(c, scope, &e.mac, e.at_ms)?
             && prev.same_place(&new)
-            && (e.source == TopologySource::History || ips_of(c, prev.id)? == ips)
+            && (e.source == TopologySource::History
+                || (prev.name == new.name && prev.device == new.device && ips_of(c, prev.id)? == ips))
             && !e.clock_ahead
         {
             ack.duplicates += 1;
@@ -888,7 +893,10 @@ pub fn context_at(c: &Connection, f: &Facts, now: &str) -> rusqlite::Result<Devi
     if ctx.network.is_none() {
         ctx.network = at.network.clone();
     }
-    port_neighbours(c, sc, &at, f.at_ms, &mut ctx, &mut flags)?;
+    // Who is on the port now never shared it with a device that had left it.
+    if !flags.contains("disconnected") {
+        port_neighbours(c, sc, &at, f.at_ms, &mut ctx, &mut flags)?;
+    }
     // Uplinks.
     let mut seen = BTreeSet::from([mac.clone()]);
     // The hop above a row: its switch and port (with the port's label), or its access point.
@@ -1180,16 +1188,17 @@ fn save(c: &Connection, alert_id: i64, f: &Facts, ctx: &DeviceContext) -> rusqli
     Ok(())
 }
 
-/// Keeps the context of record `r` with alert `alert_id`, unless the alert has one (the record
-/// that raised it first). Only an integrated edge's records get one.
+/// Keeps the context of record `r` with alert `alert_id`, unless the alert has one of a record
+/// at or before `r`'s time: records can arrive out of order, and the alert shows its earliest.
+/// Only an integrated edge's records get one.
 pub fn capture_in(c: &Connection, alert_id: i64, r: &Rec, now: &str) -> rusqlite::Result<()> {
     let f = Facts::exact(c, r)?;
     if !f.integrated() {
         return Ok(());
     }
     let has = c
-        .prepare_cached("SELECT 1 FROM alert_device_context WHERE alert_id = ?1")?
-        .exists([alert_id])?;
+        .prepare_cached("SELECT 1 FROM alert_device_context WHERE alert_id = ?1 AND at_ms <= ?2")?
+        .exists(params![alert_id, f.at_ms])?;
     if has {
         return Ok(());
     }
@@ -1336,7 +1345,11 @@ pub fn enrich_in(c: &Connection, generation: &str, site: &str, now_ms: i64) -> r
         let new = context_at(c, &f, &now)?;
         let contradicted = old.identity == Identity::Inferred
             && (new.flags.iter().any(|x| x == "address_reused") || new.mac != old.mac);
-        if contradicted || (new.location, new.identity) > (old.location, old.identity) {
+        // As sure as before, but of a later place at or before the record's time.
+        let moved = (new.location, new.identity) == (old.location, old.identity)
+            && new.mac == old.mac
+            && new.located_at > old.located_at;
+        if contradicted || moved || (new.location, new.identity) > (old.location, old.identity) {
             save(c, id, &f, &new)?;
             n += 1;
         }

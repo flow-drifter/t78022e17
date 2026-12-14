@@ -530,3 +530,29 @@ async fn an_ip_allow_follows_the_device_to_its_interface_and_is_revoked_there() 
     let r = c.grant_allow("10.9.9.9", &[unknown], dst, 600).await;
     assert_eq!(r, Err("the device's network can't be verified".to_string()));
 }
+
+/// An address that leaves one of its device's two links takes its entry there away, on the
+/// event the neighbour table sends for it; the entry on the link it stays on is kept.
+#[tokio::test]
+async fn an_address_leaving_one_link_loses_that_links_entries() {
+    let (c, mut rx, _d) = two_networks();
+    let shared = "192.0.2.50";
+    let ip: IpAddr = shared.parse().unwrap();
+    c.neighbours.replace_on(&[(ip, A, BR0), (ip, B, BR10)]);
+    c.neighbour_event(NeighbourEvent::Gained { mac: B, ip });
+    for (mac, hint) in [(A, BR0), (B, BR10)] {
+        let (o, _) = answer(&c, &mut rx, shared, Some(mac), Some(hint), "203.0.113.5").await;
+        assert_eq!(o.refusal, None);
+    }
+    let mut events = c.neighbours.subscribe();
+    c.neighbours
+        .apply_on(&[(crate::neighbours::Change::Remove { ip }, BR0)]);
+    let e = events.try_recv().unwrap();
+    assert_eq!(e, NeighbourEvent::LinkChanged { mac: A, ip });
+    c.neighbour_event(e);
+    assert_eq!(
+        drain(&c, &mut rx),
+        vec![(OpKind::Delete, key(shared, "203.0.113.5", "br0"))]
+    );
+    assert!(c.live_exp(&key(shared, "203.0.113.5", "br10")).is_some());
+}

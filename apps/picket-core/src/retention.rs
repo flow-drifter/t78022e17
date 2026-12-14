@@ -427,10 +427,11 @@ const RULES: &[Rule] = &[
     },
 ];
 
-/// The UniFi topology window: the query-log window, but at least as long as an alert's device
+/// The UniFi topology window: the query-log window and an hour (the oldest partition goes whole,
+/// so a query up to an hour older can still be opened), but at least as long as an alert's device
 /// context may still be filled from the evidence at its record's time.
 fn unifi_window(s: &crate::settings::Settings) -> Duration {
-    s.retention.query_logs.as_duration().max(Duration::from_millis(
+    (s.retention.query_logs.as_duration() + Duration::from_secs(3600)).max(Duration::from_millis(
         crate::unifi::topology::ENRICH_MS.unsigned_abs(),
     ))
 }
@@ -982,6 +983,6 @@ mod tests {
             Duration::from_millis(crate::unifi::topology::ENRICH_MS.unsigned_abs())
         );
         s.retention.query_logs = picket_api::DurationStr::hours(72);
-        assert_eq!(unifi_window(&s), Duration::from_secs(72 * 3600));
+        assert_eq!(unifi_window(&s), Duration::from_secs(73 * 3600));
     }
 }
