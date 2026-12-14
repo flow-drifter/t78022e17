@@ -1,0 +1,692 @@
+use std::collections::BTreeSet;
+use std::env;
+use std::fs;
+use std::io::{ErrorKind, Write as _};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream, UdpSocket};
+use std::os::unix::fs::PermissionsExt;
+use std::os::unix::process::CommandExt;
+use std::path::Path;
+use std::process::{Command, Stdio};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use anyhow::{Context, Result, bail};
+use serde::{Deserialize, Serialize};
+
+use crate::config::{
+    GuardConfig, Mode, ProbeTarget, ResolvedUids, iface_pattern_matches, lookup_system_user,
+};
+use crate::iptables::{apply_rules, verify_applied_rules};
+
+pub const HEALTH_STATUS_VERSION: u32 = 1;
+pub const HEALTH_CHECK_NAME: &str = "picket-unifi-guard";
+/// 3x the default 10-minute timer interval; reports older than this are treated as stale.
+pub const HEALTH_MAX_AGE_SECS: u64 = 1800;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ProbeOutcome {
+    /// Local kernel drop (`EPERM` on `OUTPUT`), directly proving Layer 1 enforcement.
+    BlockedLocal(String),
+    /// Packet escaped local `OUTPUT` (TCP connected, remote RST/refused, or UDP send accepted).
+    Leaked(String),
+    /// Route / network unreachable (WAN down or no route; does not prove blocking).
+    Inconclusive(String),
+    /// Unexpected local execution error.
+    Error(String),
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct HealthStatusReport {
+    pub version: u32,
+    pub name: String,
+    pub status: String,
+    pub checked_at_unix: u64,
+    pub max_age_secs: u64,
+    pub mode: String,
+    pub summary: String,
+    pub repaired: bool,
+    pub last_repair_at_unix: Option<u64>,
+    pub repair_count: u64,
+    pub repaired_issues: Vec<String>,
+    pub failures: Vec<String>,
+}
+
+fn is_unreachable(err: &std::io::Error) -> bool {
+    matches!(
+        err.kind(),
+        ErrorKind::NetworkUnreachable | ErrorKind::HostUnreachable
+    )
+}
+
+fn bind_addr_for(host: IpAddr) -> SocketAddr {
+    match host {
+        IpAddr::V4(_) => SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0),
+        IpAddr::V6(_) => SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0),
+    }
+}
+
+pub fn run_probe_connect(target: &ProbeTarget, timeout_ms: u64) -> ProbeOutcome {
+    let addr = SocketAddr::new(target.host, target.port);
+    let timeout = Duration::from_millis(timeout_ms.max(1));
+
+    // Step 1: UDP send() directly distinguishes a local *raw OUTPUT DROP (EPERM) from a Layer 2
+    // SNAT blackhole or silent remote drop (where UDP send succeeds cleanly).
+    let sock = match UdpSocket::bind(bind_addr_for(target.host)) {
+        Ok(s) => s,
+        Err(err) => return ProbeOutcome::Error(format!("UDP bind failed: {err}")),
+    };
+    if let Err(err) = sock.connect(addr) {
+        if is_unreachable(&err) {
+            return ProbeOutcome::Inconclusive(format!("UDP connect unreachable: {err}"));
+        }
+        if err.kind() == ErrorKind::PermissionDenied {
+            return ProbeOutcome::BlockedLocal(format!("UDP connect EPERM: {err}"));
+        }
+        return ProbeOutcome::Error(format!("UDP connect failed: {err}"));
+    }
+
+    let udp_passed_output = match sock.send(&[0_u8]) {
+        Ok(_) => true,
+        Err(err) if err.kind() == ErrorKind::PermissionDenied => false,
+        Err(err) if is_unreachable(&err) => {
+            return ProbeOutcome::Inconclusive(format!("UDP send unreachable: {err}"));
+        }
+        Err(err) => return ProbeOutcome::Error(format!("UDP send failed: {err}")),
+    };
+
+    // Step 2: TCP connect verifies TCP path and provides full diagnostic detail.
+    match TcpStream::connect_timeout(&addr, timeout) {
+        Ok(stream) => {
+            drop(stream);
+            if udp_passed_output {
+                ProbeOutcome::Leaked("UDP send passed OUTPUT; TCP connected".to_string())
+            } else {
+                ProbeOutcome::Leaked("UDP EPERM, but TCP connected".to_string())
+            }
+        }
+        Err(err) if err.kind() == ErrorKind::ConnectionRefused => {
+            if udp_passed_output {
+                ProbeOutcome::Leaked(format!(
+                    "UDP send passed OUTPUT; TCP connection refused (remote reachable): {err}"
+                ))
+            } else {
+                ProbeOutcome::Leaked(format!(
+                    "UDP EPERM, but TCP connection refused (remote reachable): {err}"
+                ))
+            }
+        }
+        Err(err) if is_unreachable(&err) => {
+            if udp_passed_output {
+                ProbeOutcome::Leaked(format!("UDP send passed OUTPUT; TCP unreachable: {err}"))
+            } else {
+                ProbeOutcome::Inconclusive(format!("TCP unreachable: {err}"))
+            }
+        }
+        Err(err) if err.kind() == ErrorKind::PermissionDenied => {
+            if udp_passed_output {
+                ProbeOutcome::Leaked(format!("UDP send passed OUTPUT; TCP EPERM ({err})"))
+            } else {
+                ProbeOutcome::BlockedLocal("UDP+TCP EPERM".to_string())
+            }
+        }
+        Err(err) if err.kind() == ErrorKind::TimedOut => {
+            if udp_passed_output {
+                ProbeOutcome::Leaked(
+                    "UDP send passed OUTPUT (Layer 1 did not drop); TCP timed out".to_string(),
+                )
+            } else {
+                ProbeOutcome::BlockedLocal("UDP EPERM + TCP timed out".to_string())
+            }
+        }
+        Err(err) => {
+            if udp_passed_output {
+                ProbeOutcome::Leaked(format!("UDP send passed OUTPUT; TCP error: {err}"))
+            } else {
+                ProbeOutcome::Error(format!("TCP connect error after UDP EPERM: {err}"))
+            }
+        }
+    }
+}
+
+pub fn format_probe_outcome_line(outcome: &ProbeOutcome) -> String {
+    match outcome {
+        ProbeOutcome::BlockedLocal(msg) => format!("BLOCKED_LOCAL:{msg}"),
+        ProbeOutcome::Leaked(msg) => format!("LEAKED:{msg}"),
+        ProbeOutcome::Inconclusive(msg) => format!("INCONCLUSIVE:{msg}"),
+        ProbeOutcome::Error(msg) => format!("ERROR:{msg}"),
+    }
+}
+
+pub fn parse_probe_outcome_line(line: &str) -> Option<ProbeOutcome> {
+    if let Some(rest) = line.strip_prefix("BLOCKED_LOCAL:") {
+        Some(ProbeOutcome::BlockedLocal(rest.to_string()))
+    } else if let Some(rest) = line.strip_prefix("LEAKED:") {
+        Some(ProbeOutcome::Leaked(rest.to_string()))
+    } else if let Some(rest) = line.strip_prefix("INCONCLUSIVE:") {
+        Some(ProbeOutcome::Inconclusive(rest.to_string()))
+    } else {
+        line.strip_prefix("ERROR:")
+            .map(|rest| ProbeOutcome::Error(rest.to_string()))
+    }
+}
+
+fn spawn_probe_as_uid(uid: u32, gid: u32, target: &ProbeTarget, timeout_secs: f64) -> ProbeOutcome {
+    let Ok(exe) = env::current_exe() else {
+        return ProbeOutcome::Error("cannot locate current executable".to_string());
+    };
+    let target_arg = match target.host {
+        IpAddr::V4(v4) => format!("{v4}:{}", target.port),
+        IpAddr::V6(v6) => format!("[{v6}]:{}", target.port),
+    };
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "probe_timeout_secs is validated to be in (0.0, 60.0], so millis fit safely in u64"
+    )]
+    let timeout_ms = ((timeout_secs * 1000.0).round() as u64).max(1);
+    let timeout_arg = timeout_ms.to_string();
+
+    let mut cmd = Command::new(exe);
+    cmd.args([
+        "probe-connect",
+        "--target",
+        &target_arg,
+        "--timeout-ms",
+        &timeout_arg,
+    ])
+    .stdin(Stdio::null())
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped())
+    .uid(uid)
+    .gid(gid);
+
+    let out = match cmd.output() {
+        Ok(o) => o,
+        Err(err) => return ProbeOutcome::Error(format!("spawn failed: {err}")),
+    };
+    let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+    if out.status.success()
+        && let Some(parsed) = parse_probe_outcome_line(&stdout)
+    {
+        parsed
+    } else {
+        ProbeOutcome::Error(format!("exit={} stdout={stdout:?} stderr={stderr:?}", out.status))
+    }
+}
+
+/// Parses `ip -4 route show table all` or `ip -6 route show table all` output to collect every
+/// default-route output interface across main and policy routing tables (e.g. UniFi tables 201+).
+pub fn parse_ip_route_default_ifaces(ip_route_stdout: &str) -> Vec<String> {
+    let mut ifaces = BTreeSet::new();
+    for line in ip_route_stdout.lines() {
+        let trimmed = line.trim();
+        if !trimmed.starts_with("default ") {
+            continue;
+        }
+        // Skip unreachable / blackhole / prohibit default routes that carry no output device.
+        let tokens: Vec<&str> = trimmed.split_whitespace().collect();
+        for pair in tokens.windows(2) {
+            if pair[0] == "dev" && pair[1] != "lo" {
+                ifaces.insert(pair[1].to_string());
+            }
+        }
+    }
+    ifaces.into_iter().collect()
+}
+
+fn read_default_route_ifaces(v6: bool) -> Result<Vec<String>> {
+    let flag = if v6 { "-6" } else { "-4" };
+    let out = Command::new("ip")
+        .args([flag, "route", "show", "table", "all"])
+        .stdin(Stdio::null())
+        .output()
+        .with_context(|| format!("failed executing `ip {flag} route show table all`"))?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        bail!(
+            "`ip {flag} route show table all` failed ({}): {}",
+            out.status,
+            stderr.trim()
+        );
+    }
+    Ok(parse_ip_route_default_ifaces(&String::from_utf8_lossy(
+        &out.stdout,
+    )))
+}
+
+pub fn check_default_routes_against_lan(
+    lan_interfaces: &[String],
+    v4_default_ifaces: &[String],
+    v6_default_ifaces: &[String],
+) -> Vec<String> {
+    let mut failures = Vec::new();
+    for (family, ifaces) in [("IPv4", v4_default_ifaces), ("IPv6", v6_default_ifaces)] {
+        for iface in ifaces {
+            for pat in lan_interfaces {
+                if iface_pattern_matches(pat, iface) {
+                    failures.push(format!(
+                        "{family} default-route interface '{iface}' matches lan_interfaces pattern '{pat}' (would bypass Layer 1)"
+                    ));
+                }
+            }
+        }
+    }
+    failures
+}
+
+pub fn evaluate_check_results(
+    mode: Mode,
+    rule_failures: &[String],
+    route_failures: &[String],
+    probes: &[(&ProbeTarget, &ProbeOutcome)],
+) -> Vec<String> {
+    let mut failures = Vec::new();
+    failures.extend(rule_failures.iter().cloned());
+    failures.extend(route_failures.iter().cloned());
+
+    if mode == Mode::Enforce {
+        for (target, outcome) in probes {
+            match outcome {
+                ProbeOutcome::BlockedLocal(_) => {}
+                ProbeOutcome::Leaked(detail) => {
+                    failures.push(format!(
+                        "LEAK DETECTED: non-Picket probe to {}:{}: {detail}",
+                        target.host, target.port
+                    ));
+                }
+                ProbeOutcome::Inconclusive(detail) => {
+                    failures.push(format!(
+                        "probe inconclusive for {}:{}: {detail}",
+                        target.host, target.port
+                    ));
+                }
+                ProbeOutcome::Error(err) => {
+                    failures.push(format!("probe error for {}:{}: {err}", target.host, target.port));
+                }
+            }
+        }
+    }
+    failures
+}
+
+#[expect(
+    clippy::disallowed_methods,
+    reason = "standalone CLI outside picket-core; timestamps health status JSON using wall clock"
+)]
+fn unix_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+pub fn write_status_file(
+    path: &Path,
+    mode: Mode,
+    repaired: bool,
+    repaired_issues: &[String],
+    failures: &[String],
+) -> Result<()> {
+    let prev: Option<HealthStatusReport> = fs::read_to_string(path)
+        .ok()
+        .and_then(|text| serde_json::from_str(&text).ok());
+
+    let now = unix_now();
+    let (last_repair_at_unix, repair_count) = if repaired {
+        (Some(now), prev.as_ref().map_or(0, |p| p.repair_count) + 1)
+    } else {
+        (
+            prev.as_ref().and_then(|p| p.last_repair_at_unix),
+            prev.as_ref().map_or(0, |p| p.repair_count),
+        )
+    };
+
+    let (status, summary) = if !failures.is_empty() {
+        (
+            "failed".to_string(),
+            failures
+                .first()
+                .cloned()
+                .unwrap_or_else(|| "egress guard check failed".to_string()),
+        )
+    } else if repaired {
+        (
+            "repaired".to_string(),
+            format!(
+                "egress guard repaired {} firewall drift issue(s) and passed verification",
+                repaired_issues.len()
+            ),
+        )
+    } else {
+        (
+            "ok".to_string(),
+            format!("egress guard check passed (mode={})", mode.as_str()),
+        )
+    };
+
+    let report = HealthStatusReport {
+        version: HEALTH_STATUS_VERSION,
+        name: HEALTH_CHECK_NAME.to_string(),
+        status,
+        checked_at_unix: now,
+        max_age_secs: HEALTH_MAX_AGE_SECS,
+        mode: mode.as_str().to_string(),
+        summary,
+        repaired,
+        last_repair_at_unix,
+        repair_count,
+        repaired_issues: repaired_issues.to_vec(),
+        failures: failures.to_vec(),
+    };
+
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+        && !parent.try_exists()?
+    {
+        fs::create_dir_all(parent)
+            .with_context(|| format!("cannot create status directory {}", parent.display()))?;
+        // Only chmod a directory we actually created; never alter permissions of an existing
+        // shared directory such as /tmp or /run.
+        fs::set_permissions(parent, fs::Permissions::from_mode(0o755))
+            .with_context(|| format!("cannot chmod {}", parent.display()))?;
+    }
+
+    let tmp = path.with_extension("json.tmp");
+    let data = serde_json::to_vec_pretty(&report).context("failed serializing status JSON")?;
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(&tmp)
+        .with_context(|| format!("cannot create {}", tmp.display()))?;
+    fs::set_permissions(&tmp, fs::Permissions::from_mode(0o644))
+        .with_context(|| format!("cannot chmod {}", tmp.display()))?;
+    file.write_all(&data)
+        .with_context(|| format!("cannot write {}", tmp.display()))?;
+    file.write_all(b"\n")
+        .with_context(|| format!("cannot write {}", tmp.display()))?;
+    file.sync_all()
+        .with_context(|| format!("cannot fsync {}", tmp.display()))?;
+    drop(file);
+    fs::rename(&tmp, path)
+        .with_context(|| format!("cannot rename {} to {}", tmp.display(), path.display()))?;
+    Ok(())
+}
+
+pub fn write_startup_failure_status(path: &Path, mode: Mode, message: &str) {
+    let failures = [message.to_string()];
+    if let Err(err) = write_status_file(path, mode, false, &[], &failures) {
+        eprintln!(
+            "WARNING: failed writing failure status to {}: {err:#}",
+            path.display()
+        );
+    }
+}
+
+fn persist_status_best_effort(
+    cfg: &GuardConfig,
+    repaired: bool,
+    repaired_issues: &[String],
+    failures: &[String],
+) {
+    if let Some(status_path) = &cfg.check.status_file
+        && let Err(err) = write_status_file(
+            Path::new(status_path),
+            cfg.mode,
+            repaired,
+            repaired_issues,
+            failures,
+        )
+    {
+        eprintln!("WARNING: failed writing status file {status_path}: {err:#}");
+    }
+}
+
+pub fn run_check(cfg: &GuardConfig, uids: &ResolvedUids, repair: bool) -> Result<bool> {
+    let (probe_uid, probe_gid) = match lookup_system_user(&cfg.check.probe_user)? {
+        Some(pair) => pair,
+        None => {
+            let msg = format!(
+                "check.probe_user {:?} does not exist in /etc/passwd",
+                cfg.check.probe_user
+            );
+            persist_status_best_effort(cfg, false, &[], std::slice::from_ref(&msg));
+            bail!("{msg}");
+        }
+    };
+    if probe_uid == uids.picket_uid {
+        let msg = format!(
+            "check.probe_user ({}) has the same UID ({}) as picket",
+            cfg.check.probe_user, uids.picket_uid
+        );
+        persist_status_best_effort(cfg, false, &[], std::slice::from_ref(&msg));
+        bail!("{msg}");
+    }
+
+    let mut rule_failures = verify_applied_rules(cfg, uids);
+    let mut repaired = false;
+    let mut repaired_issues = Vec::new();
+    if repair && !rule_failures.is_empty() {
+        eprintln!(
+            "WARNING: detected {} firewall hook/chain drift issue(s); re-applying rules...",
+            rule_failures.len()
+        );
+        for issue in &rule_failures {
+            eprintln!("  drift: {issue}");
+        }
+        repaired_issues = rule_failures.clone();
+        if let Err(err) = apply_rules(cfg, uids, false) {
+            let msg = format!("repair apply failed: {err:#}");
+            let mut all_failures = rule_failures;
+            all_failures.push(msg.clone());
+            persist_status_best_effort(cfg, false, &[], &all_failures);
+            bail!("{msg}");
+        }
+        repaired = true;
+        rule_failures = verify_applied_rules(cfg, uids);
+    }
+
+    let mut route_failures = Vec::new();
+    let v4_default_ifaces = match read_default_route_ifaces(false) {
+        Ok(ifaces) => ifaces,
+        Err(err) => {
+            route_failures.push(format!("cannot inspect IPv4 routing tables: {err:#}"));
+            Vec::new()
+        }
+    };
+    let v6_default_ifaces = match read_default_route_ifaces(true) {
+        Ok(ifaces) => ifaces,
+        Err(err) => {
+            route_failures.push(format!("cannot inspect IPv6 routing tables: {err:#}"));
+            Vec::new()
+        }
+    };
+    route_failures.extend(check_default_routes_against_lan(
+        &cfg.lan_interfaces,
+        &v4_default_ifaces,
+        &v6_default_ifaces,
+    ));
+
+    let mut targets = cfg.check.probe_targets.clone();
+    if !v6_default_ifaces.is_empty() && !targets.iter().any(|t| t.host.is_ipv6()) {
+        targets.push(ProbeTarget {
+            host: IpAddr::V6(Ipv6Addr::new(0x2606, 0x4700, 0x4700, 0, 0, 0, 0, 0x1111)),
+            port: 443,
+        });
+    }
+
+    let mut outcomes: Vec<ProbeOutcome> = Vec::with_capacity(targets.len());
+    for target in &targets {
+        let outcome = spawn_probe_as_uid(probe_uid, probe_gid, target, cfg.check.probe_timeout_secs);
+        match &outcome {
+            ProbeOutcome::BlockedLocal(detail) => println!(
+                "probe uid={probe_uid} ({}) -> {}:{}: BLOCKED locally ({detail})",
+                cfg.check.probe_user, target.host, target.port
+            ),
+            ProbeOutcome::Leaked(detail) => println!(
+                "probe uid={probe_uid} ({}) -> {}:{}: LEAKED ({detail})",
+                cfg.check.probe_user, target.host, target.port
+            ),
+            ProbeOutcome::Inconclusive(detail) => println!(
+                "probe uid={probe_uid} ({}) -> {}:{}: INCONCLUSIVE ({detail})",
+                cfg.check.probe_user, target.host, target.port
+            ),
+            ProbeOutcome::Error(err) => println!(
+                "probe uid={probe_uid} ({}) -> {}:{}: ERROR ({err})",
+                cfg.check.probe_user, target.host, target.port
+            ),
+        }
+        outcomes.push(outcome);
+    }
+
+    if rule_failures.is_empty() {
+        println!("chains & hooks: OK");
+    } else {
+        for f in &rule_failures {
+            println!("chains & hooks: FAIL ({f})");
+        }
+    }
+
+    let paired: Vec<(&ProbeTarget, &ProbeOutcome)> = targets.iter().zip(outcomes.iter()).collect();
+    let failures = evaluate_check_results(cfg.mode, &rule_failures, &route_failures, &paired);
+
+    persist_status_best_effort(cfg, repaired, &repaired_issues, &failures);
+
+    if failures.is_empty() {
+        if repaired {
+            println!(
+                "OK: egress guard repaired drift and passed check (mode={}).",
+                cfg.mode.as_str()
+            );
+        } else {
+            println!("OK: egress guard check passed (mode={}).", cfg.mode.as_str());
+        }
+        Ok(true)
+    } else {
+        for msg in &failures {
+            eprintln!("FAIL: {msg}");
+        }
+        Ok(false)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn evaluates_enforce_and_monitor_verdicts_strictly() {
+        let target = ProbeTarget {
+            host: IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)),
+            port: 443,
+        };
+        let blocked_local = ProbeOutcome::BlockedLocal("UDP+TCP EPERM".to_string());
+        let leaked = ProbeOutcome::Leaked("TCP connection refused".to_string());
+        let inconclusive = ProbeOutcome::Inconclusive("network unreachable".to_string());
+
+        assert!(evaluate_check_results(Mode::Enforce, &[], &[], &[(&target, &blocked_local)]).is_empty());
+
+        let leak_fails = evaluate_check_results(Mode::Enforce, &[], &[], &[(&target, &leaked)]);
+        assert_eq!(leak_fails.len(), 1);
+        assert!(leak_fails[0].contains("LEAK DETECTED"));
+
+        let inc_fails = evaluate_check_results(Mode::Enforce, &[], &[], &[(&target, &inconclusive)]);
+        assert_eq!(inc_fails.len(), 1);
+        assert!(inc_fails[0].contains("inconclusive"));
+
+        let rule_fails = evaluate_check_results(
+            Mode::Enforce,
+            &["IPv4 *raw: missing DROP".to_string()],
+            &[],
+            &[(&target, &blocked_local)],
+        );
+        assert_eq!(rule_fails.len(), 1);
+
+        // Monitor mode allows leaked probes while still enforcing chain/route checks
+        assert!(evaluate_check_results(Mode::Monitor, &[], &[], &[(&target, &leaked)]).is_empty());
+        assert_eq!(
+            evaluate_check_results(
+                Mode::Monitor,
+                &[],
+                &["default route overlaps lan".to_string()],
+                &[(&target, &leaked)],
+            )
+            .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn ip_route_table_all_parsing_catches_policy_table_lan_overlap() {
+        let v4 = "\
+default via 198.51.100.1 dev eth4 proto dhcp metric 100
+default via 203.0.113.1 dev br0 table 201 proto static
+198.51.100.0/24 dev eth4 proto kernel scope link src 198.51.100.2
+";
+        let v6 = "\
+default via fe80::1 dev eth4 table 201 proto ra metric 1024
+2001:db8::/64 dev br0 proto kernel metric 256
+";
+        let v4_ifaces = parse_ip_route_default_ifaces(v4);
+        let v6_ifaces = parse_ip_route_default_ifaces(v6);
+        assert_eq!(v4_ifaces, vec!["br0".to_string(), "eth4".to_string()]);
+        assert_eq!(v6_ifaces, vec!["eth4".to_string()]);
+
+        // Must catch policy-table default route on br0 matching lan_interfaces ["br+"]
+        let fails = check_default_routes_against_lan(&["br+".to_string()], &v4_ifaces, &v6_ifaces);
+        assert_eq!(fails.len(), 1);
+        assert!(fails[0].contains("br0"));
+    }
+
+    #[test]
+    fn writes_status_json_and_never_chmods_existing_parent_dir() {
+        let tmp = tempfile::tempdir().unwrap();
+        let existing_dir = tmp.path().join("sticky");
+        fs::create_dir(&existing_dir).unwrap();
+        fs::set_permissions(&existing_dir, fs::Permissions::from_mode(0o1777)).unwrap();
+        let existing_status = existing_dir.join("guard.json");
+
+        write_status_file(
+            &existing_status,
+            Mode::Enforce,
+            true,
+            &["IPv4 *raw: displaced hook".to_string()],
+            &[],
+        )
+        .unwrap();
+        let mode_after = fs::metadata(&existing_dir).unwrap().permissions().mode() & 0o7777;
+        assert_eq!(
+            mode_after, 0o1777,
+            "existing parent directory mode must not change"
+        );
+
+        let r1: HealthStatusReport =
+            serde_json::from_str(&fs::read_to_string(&existing_status).unwrap()).unwrap();
+        assert_eq!(r1.status, "repaired");
+        assert!(r1.repaired);
+        assert_eq!(r1.repair_count, 1);
+        assert!(r1.last_repair_at_unix.is_some());
+
+        // Subsequent clean run transitions status back to "ok" while retaining repair history
+        write_status_file(&existing_status, Mode::Enforce, false, &[], &[]).unwrap();
+        let r2: HealthStatusReport =
+            serde_json::from_str(&fs::read_to_string(&existing_status).unwrap()).unwrap();
+        assert_eq!(r2.status, "ok");
+        assert!(!r2.repaired);
+        assert_eq!(r2.repair_count, 1);
+        assert_eq!(r2.last_repair_at_unix, r1.last_repair_at_unix);
+    }
+
+    #[test]
+    fn roundtrips_probe_outcome_wire_format() {
+        let cases = [
+            ProbeOutcome::BlockedLocal("UDP+TCP EPERM".to_string()),
+            ProbeOutcome::Leaked("refused".to_string()),
+            ProbeOutcome::Inconclusive("no route".to_string()),
+            ProbeOutcome::Error("boom".to_string()),
+        ];
+        for case in cases {
+            let line = format_probe_outcome_line(&case);
+            assert_eq!(parse_probe_outcome_line(&line), Some(case));
+        }
+    }
+}

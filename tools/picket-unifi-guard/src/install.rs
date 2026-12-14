@@ -1,0 +1,355 @@
+use std::env;
+use std::fs;
+use std::io;
+use std::net::Ipv4Addr;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Component, Path, PathBuf};
+use std::process::Command;
+
+use anyhow::{Context, Result, bail};
+
+use crate::iptables::remove_rules;
+
+const EXAMPLE_CONFIG: &str = include_str!("../egress.example.json");
+const BIN_NAME: &str = "picket-unifi-guard";
+const GUARD_UNIT: &str = "picket-unifi-guard.service";
+const CHECK_UNIT: &str = "picket-unifi-guard-check.service";
+const CHECK_TIMER: &str = "picket-unifi-guard-check.timer";
+
+fn normalize_absolute(path: &Path) -> Result<PathBuf> {
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        env::current_dir()
+            .context("cannot determine current working directory")?
+            .join(path)
+    };
+    let mut clean = PathBuf::new();
+    for comp in abs.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !clean.pop() {
+                    bail!("path escapes root directory: {}", path.display());
+                }
+            }
+            other => clean.push(other),
+        }
+    }
+    Ok(clean)
+}
+
+fn validate_systemd_path(path: &Path, label: &str) -> Result<String> {
+    let s = path
+        .to_str()
+        .with_context(|| format!("{label} is not valid UTF-8: {}", path.display()))?;
+    if !path.is_absolute() || s.is_empty() {
+        bail!("{label} must be an absolute path: {s:?}");
+    }
+    if s.chars()
+        .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '%' | '"' | '\'' | '\\' | ';'))
+    {
+        bail!(
+            "{label} contains characters not permitted in systemd unit paths (whitespace, control chars, %, quotes, backslash, semicolon): {s:?}"
+        );
+    }
+    Ok(s.to_string())
+}
+
+fn mounts_for(install_dir: &Path, config_path: &Path) -> Result<String> {
+    let inst = validate_systemd_path(install_dir, "install_dir")?;
+    let mut mounts = vec![inst];
+    if let Some(cfg_parent) = config_path.parent()
+        && !cfg_parent.as_os_str().is_empty()
+    {
+        let parent_s = validate_systemd_path(cfg_parent, "config parent directory")?;
+        if !mounts.contains(&parent_s) {
+            mounts.push(parent_s);
+        }
+    }
+    Ok(mounts.join(" "))
+}
+
+pub fn render_unit_guard(install_dir: &Path, config_path: &Path) -> Result<String> {
+    let bin = validate_systemd_path(&install_dir.join(BIN_NAME), "binary path")?;
+    let cfg = validate_systemd_path(config_path, "config path")?;
+    let mounts = mounts_for(install_dir, config_path)?;
+    Ok(format!(
+        "[Unit]\n\
+         Description=UniFi gateway egress guard for Picket\n\
+         DefaultDependencies=no\n\
+         After=local-fs.target\n\
+         RequiresMountsFor={mounts}\n\
+         Before=sysinit.target network-init.service udapi-server.service\n\
+         \n\
+         [Service]\n\
+         Type=oneshot\n\
+         RemainAfterExit=yes\n\
+         Restart=on-failure\n\
+         RestartSec=5\n\
+         ExecStart={bin} --config {cfg} apply\n\
+         ExecReload={bin} --config {cfg} apply\n\
+         \n\
+         [Install]\n\
+         WantedBy=sysinit.target\n"
+    ))
+}
+
+pub fn render_unit_check_service(install_dir: &Path, config_path: &Path) -> Result<String> {
+    let bin = validate_systemd_path(&install_dir.join(BIN_NAME), "binary path")?;
+    let cfg = validate_systemd_path(config_path, "config path")?;
+    let mounts = mounts_for(install_dir, config_path)?;
+    Ok(format!(
+        "[Unit]\n\
+         Description=UniFi gateway egress guard leak self-test and repair\n\
+         After={GUARD_UNIT} network-online.target\n\
+         RequiresMountsFor={mounts}\n\
+         \n\
+         [Service]\n\
+         Type=oneshot\n\
+         ExecStart={bin} --config {cfg} check --repair\n"
+    ))
+}
+
+pub fn render_unit_check_timer() -> &'static str {
+    "[Unit]\n\
+     Description=Periodic UniFi gateway egress leak self-test and repair\n\
+     \n\
+     [Timer]\n\
+     OnBootSec=2min\n\
+     OnUnitActiveSec=10min\n\
+     RandomizedDelaySec=30s\n\
+     Persistent=false\n\
+     \n\
+     [Install]\n\
+     WantedBy=timers.target\n"
+}
+
+fn copy_if_different(src: &Path, dst: &Path) -> Result<()> {
+    let same = match (fs::canonicalize(src), fs::canonicalize(dst)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    };
+    if !same {
+        let tmp = dst.with_extension("tmp");
+        let mut reader =
+            fs::File::open(src).with_context(|| format!("failed opening {} for copy", src.display()))?;
+        let mut writer = fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&tmp)
+            .with_context(|| format!("failed creating temp binary {}", tmp.display()))?;
+        let _ = io::copy(&mut reader, &mut writer)
+            .with_context(|| format!("failed copying {} to {}", src.display(), tmp.display()))?;
+        writer
+            .sync_all()
+            .with_context(|| format!("failed fsync on {}", tmp.display()))?;
+        drop(writer);
+        fs::set_permissions(&tmp, fs::Permissions::from_mode(0o755))
+            .with_context(|| format!("failed chmod 755 on {}", tmp.display()))?;
+        fs::rename(&tmp, dst).with_context(|| format!("failed installing {}", dst.display()))?;
+    }
+    Ok(())
+}
+
+pub fn run_install(install_dir: &Path, config_path: &Path, systemd_dir: &Path, enable: bool) -> Result<()> {
+    let abs_install = normalize_absolute(install_dir)?;
+    let abs_config = normalize_absolute(config_path)?;
+    let abs_systemd = normalize_absolute(systemd_dir)?;
+
+    let guard_unit = render_unit_guard(&abs_install, &abs_config)?;
+    let check_unit = render_unit_check_service(&abs_install, &abs_config)?;
+
+    fs::create_dir_all(&abs_install).with_context(|| format!("cannot create {}", abs_install.display()))?;
+    let exe = env::current_exe().context("cannot determine current executable path")?;
+    let dst_bin = abs_install.join(BIN_NAME);
+    copy_if_different(&exe, &dst_bin)?;
+
+    let example_dst = abs_install.join("egress.example.json");
+    fs::write(&example_dst, EXAMPLE_CONFIG)
+        .with_context(|| format!("cannot write {}", example_dst.display()))?;
+
+    if !abs_config.try_exists()? {
+        if let Some(parent) = abs_config.parent() {
+            fs::create_dir_all(parent).with_context(|| format!("cannot create {}", parent.display()))?;
+        }
+        fs::write(&abs_config, EXAMPLE_CONFIG)
+            .with_context(|| format!("cannot write {}", abs_config.display()))?;
+        fs::set_permissions(&abs_config, fs::Permissions::from_mode(0o640))
+            .with_context(|| format!("cannot chmod {}", abs_config.display()))?;
+        println!("Created default config at {}", abs_config.display());
+    }
+
+    fs::create_dir_all(&abs_systemd).with_context(|| format!("cannot create {}", abs_systemd.display()))?;
+    fs::write(abs_systemd.join(GUARD_UNIT), guard_unit)?;
+    fs::write(abs_systemd.join(CHECK_UNIT), check_unit)?;
+    fs::write(abs_systemd.join(CHECK_TIMER), render_unit_check_timer())?;
+    println!(
+        "Installed binary and systemd units into {}",
+        abs_systemd.display()
+    );
+
+    if enable {
+        let status = Command::new("systemctl")
+            .arg("daemon-reload")
+            .status()
+            .context("failed running systemctl daemon-reload")?;
+        if !status.success() {
+            bail!("systemctl daemon-reload failed ({status})");
+        }
+        let status2 = Command::new("systemctl")
+            .args(["enable", GUARD_UNIT, CHECK_TIMER])
+            .status()
+            .context("failed enabling systemd units")?;
+        if !status2.success() {
+            bail!("systemctl enable failed ({status2})");
+        }
+        println!("Enabled {GUARD_UNIT} and {CHECK_TIMER}.");
+    }
+
+    Ok(())
+}
+
+pub fn run_uninstall(
+    systemd_dir: &Path,
+    status_file: Option<&Path>,
+    blackhole_ipv4: Option<Ipv4Addr>,
+) -> Result<()> {
+    let mut errors = Vec::new();
+
+    // Stop timer, any in-flight check service, and the guard service before deleting the status
+    // drop-in and iptables chains so an active check --repair cannot race uninstall.
+    for args in [
+        &["disable", "--now", CHECK_TIMER, GUARD_UNIT][..],
+        &["stop", CHECK_UNIT][..],
+    ] {
+        match Command::new("systemctl").args(args).output() {
+            Ok(out) if out.status.success() => {}
+            Ok(out) => {
+                let stderr = String::from_utf8_lossy(&out.stderr);
+                let benign = stderr.to_ascii_lowercase().contains("does not exist")
+                    || stderr.to_ascii_lowercase().contains("not loaded");
+                if !benign {
+                    errors.push(format!(
+                        "systemctl {} failed ({}): {}",
+                        args.join(" "),
+                        out.status,
+                        stderr.trim()
+                    ));
+                }
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                eprintln!("WARNING: systemctl not found; skipping unit stop/disable.");
+                break;
+            }
+            Err(err) => errors.push(format!("failed running systemctl {}: {err}", args.join(" "))),
+        }
+    }
+
+    for unit in [GUARD_UNIT, CHECK_UNIT, CHECK_TIMER] {
+        let path = systemd_dir.join(unit);
+        if path.try_exists()? {
+            fs::remove_file(&path).with_context(|| format!("failed removing {}", path.display()))?;
+        }
+    }
+
+    match Command::new("systemctl").arg("daemon-reload").output() {
+        Ok(out) if out.status.success() => {}
+        Ok(out) => {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            errors.push(format!(
+                "systemctl daemon-reload failed ({}): {}",
+                out.status,
+                stderr.trim()
+            ));
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        Err(err) => errors.push(format!("failed running systemctl daemon-reload: {err}")),
+    }
+
+    if let Some(status_path) = status_file {
+        match fs::remove_file(status_path) {
+            Ok(()) => {}
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => errors.push(format!(
+                "failed removing status file {}: {err}",
+                status_path.display()
+            )),
+        }
+    }
+
+    if let Err(err) = remove_rules(blackhole_ipv4) {
+        errors.push(format!("{err:#}"));
+    }
+
+    if !errors.is_empty() {
+        bail!("uninstall encountered errors:\n- {}", errors.join("\n- "));
+    }
+
+    println!(
+        "Uninstalled systemd units from {} (config files preserved).",
+        systemd_dir.display()
+    );
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{DEFAULT_CONFIG_PATH, DEFAULT_INSTALL_DIR};
+
+    #[test]
+    fn install_writes_units_with_restart_and_preserves_existing_config() {
+        let tmp = tempfile::tempdir().unwrap();
+        let inst_dir = tmp.path().join("install");
+        let sysd_dir = tmp.path().join("systemd");
+        let cfg_path = inst_dir.join("egress.json");
+
+        run_install(&inst_dir, &cfg_path, &sysd_dir, false).unwrap();
+        assert!(inst_dir.join(BIN_NAME).try_exists().unwrap());
+        assert!(cfg_path.try_exists().unwrap());
+
+        let guard_unit = fs::read_to_string(sysd_dir.join(GUARD_UNIT)).unwrap();
+        assert!(guard_unit.contains("Before=sysinit.target network-init.service udapi-server.service"));
+        assert!(guard_unit.contains("Restart=on-failure"));
+        assert!(guard_unit.contains("RestartSec=5"));
+        assert!(guard_unit.contains("RequiresMountsFor="));
+        assert!(!guard_unit.contains("ExecStop="));
+
+        let check_unit = fs::read_to_string(sysd_dir.join(CHECK_UNIT)).unwrap();
+        assert!(check_unit.contains("check --repair"));
+
+        // Re-install must preserve customized config
+        fs::write(&cfg_path, r#"{"mode":"monitor"}"#).unwrap();
+        run_install(&inst_dir, &cfg_path, &sysd_dir, false).unwrap();
+        assert_eq!(fs::read_to_string(&cfg_path).unwrap(), r#"{"mode":"monitor"}"#);
+    }
+
+    #[test]
+    fn rejects_unsafe_systemd_paths() {
+        assert!(render_unit_guard(Path::new("/data/my guard"), Path::new("/data/egress.json")).is_err());
+        assert!(render_unit_guard(Path::new("/data/guard"), Path::new("/data/%i.json")).is_err());
+        assert!(render_unit_guard(Path::new("relative/dir"), Path::new("/data/egress.json")).is_err());
+    }
+
+    #[test]
+    fn committed_systemd_units_match_rendered_defaults_verbatim() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("systemd");
+        let default_dir = Path::new(DEFAULT_INSTALL_DIR);
+        let default_cfg = Path::new(DEFAULT_CONFIG_PATH);
+
+        assert_eq!(
+            fs::read_to_string(root.join(GUARD_UNIT)).unwrap(),
+            render_unit_guard(default_dir, default_cfg).unwrap()
+        );
+        assert_eq!(
+            fs::read_to_string(root.join(CHECK_UNIT)).unwrap(),
+            render_unit_check_service(default_dir, default_cfg).unwrap()
+        );
+        assert_eq!(
+            fs::read_to_string(root.join(CHECK_TIMER)).unwrap(),
+            render_unit_check_timer()
+        );
+    }
+}

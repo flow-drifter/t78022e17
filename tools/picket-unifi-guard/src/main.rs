@@ -1,0 +1,273 @@
+mod check;
+mod config;
+mod install;
+mod iptables;
+mod unifi;
+
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+
+use anyhow::Result;
+use clap::{Parser, Subcommand};
+
+use crate::check::{format_probe_outcome_line, run_check, run_probe_connect, write_startup_failure_status};
+use crate::config::{
+    DEFAULT_CONFIG_PATH, DEFAULT_INSTALL_DIR, DEFAULT_STATUS_FILE, DEFAULT_SYSTEMD_DIR, Mode, load_config,
+    parse_probe_target, resolve_uids,
+};
+use crate::install::{run_install, run_uninstall};
+use crate::iptables::{apply_rules, nat_exemption_active, print_status, remove_rules};
+use crate::unifi::{HttpUnifiClient, ProvisionOptions, provision_unifi, read_api_key, unprovision_unifi};
+
+#[derive(Debug, Parser)]
+#[command(
+    name = "picket-unifi-guard",
+    about = "Standalone two-layer egress guard for UniFi OS gateways running Picket."
+)]
+struct Cli {
+    /// Path to egress.json configuration file.
+    #[arg(long, default_value = DEFAULT_CONFIG_PATH)]
+    config: PathBuf,
+
+    #[command(subcommand)]
+    command: Commands,
+}
+
+#[derive(Debug, Subcommand)]
+enum Commands {
+    /// Apply IPv4/IPv6 *raw OUTPUT and IPv4 *nat POSTROUTING rules atomically.
+    Apply {
+        /// Print rendered iptables-restore rules without applying them.
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Remove PICKET-EGRESS* (*raw) and PICKET-EGRESS-NAT (*nat) chains.
+    Remove,
+    /// Show active chains, counters, and last health check status.
+    Status,
+    /// Verify firewall chains/hooks, routes, and run the non-Picket outbound leak self-test.
+    Check {
+        /// Automatically re-apply rules if hook/chain drift is detected before probing.
+        #[arg(long)]
+        repair: bool,
+    },
+    /// Provision Layer 2 UniFi SNAT backstop, Custom WAN SLA, and NTP via X-API-KEY.
+    ProvisionUnifi {
+        /// Override backstop.api_key_file from config.
+        #[arg(long)]
+        api_key_file: Option<PathBuf>,
+        /// Print planned API changes without modifying the controller.
+        #[arg(long)]
+        dry_run: bool,
+        /// Only configure Custom WAN SLA and manual NTP; skip SNAT backstop rules.
+        #[arg(long)]
+        prep_only: bool,
+        /// Provision SNAT backstop rules even if PICKET-EGRESS-NAT is not yet active locally.
+        #[arg(long)]
+        force: bool,
+    },
+    /// Remove managed UniFi SNAT backstop rules and Custom WAN SLA.
+    UnprovisionUnifi {
+        /// Override backstop.api_key_file from config.
+        #[arg(long)]
+        api_key_file: Option<PathBuf>,
+        /// Also restore prior UniFi NTP settings (or "auto" if no prior state was recorded).
+        #[arg(long)]
+        restore_ntp: bool,
+    },
+    /// Install binary, default config, and systemd units on the gateway.
+    Install {
+        /// Target installation directory.
+        #[arg(long, default_value = DEFAULT_INSTALL_DIR)]
+        dir: PathBuf,
+        /// Target systemd unit directory.
+        #[arg(long, default_value = DEFAULT_SYSTEMD_DIR)]
+        systemd_dir: PathBuf,
+        /// Write unit files without running systemctl daemon-reload / enable.
+        #[arg(long)]
+        no_enable: bool,
+    },
+    /// Disable systemd units, remove health status drop-in, and remove iptables rules.
+    Uninstall {
+        /// Target systemd unit directory.
+        #[arg(long, default_value = DEFAULT_SYSTEMD_DIR)]
+        systemd_dir: PathBuf,
+    },
+    /// Internal helper invoked with dropped privileges by `check`.
+    #[command(hide = true)]
+    ProbeConnect {
+        #[arg(long)]
+        target: String,
+        #[arg(long)]
+        timeout_ms: u64,
+    },
+}
+
+fn prior_state_path_for(config_path: &Path) -> PathBuf {
+    config_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new(DEFAULT_INSTALL_DIR))
+        .join("prior-unifi-state.json")
+}
+
+fn run(cli: Cli) -> Result<bool> {
+    match cli.command {
+        Commands::Remove => {
+            let blackhole_v4 = load_config(&cli.config).ok().map(|c| c.backstop.blackhole_ipv4);
+            remove_rules(blackhole_v4)?;
+            Ok(true)
+        }
+        Commands::Install {
+            dir,
+            systemd_dir,
+            no_enable,
+        } => {
+            run_install(&dir, &cli.config, &systemd_dir, !no_enable)?;
+            Ok(true)
+        }
+        Commands::Uninstall { systemd_dir } => {
+            let cfg_opt = load_config(&cli.config).ok();
+            let status_path = cfg_opt
+                .as_ref()
+                .and_then(|c| c.check.status_file.clone())
+                .map(PathBuf::from)
+                .or_else(|| Some(PathBuf::from(DEFAULT_STATUS_FILE)));
+            let blackhole_v4 = cfg_opt.map(|c| c.backstop.blackhole_ipv4);
+            run_uninstall(&systemd_dir, status_path.as_deref(), blackhole_v4)?;
+            Ok(true)
+        }
+        Commands::ProbeConnect { target, timeout_ms } => {
+            let parsed = parse_probe_target(&target, "probe-connect --target")?;
+            let outcome = run_probe_connect(&parsed, timeout_ms);
+            println!("{}", format_probe_outcome_line(&outcome));
+            Ok(true)
+        }
+        Commands::Apply { dry_run } => {
+            let cfg = match load_config(&cli.config) {
+                Ok(c) => c,
+                Err(err) => {
+                    if !dry_run {
+                        write_startup_failure_status(
+                            Path::new(DEFAULT_STATUS_FILE),
+                            Mode::Enforce,
+                            &format!("apply failed loading config: {err:#}"),
+                        );
+                    }
+                    return Err(err);
+                }
+            };
+            let uids = match resolve_uids(&cfg) {
+                Ok(u) => u,
+                Err(err) => {
+                    if !dry_run && let Some(sp) = &cfg.check.status_file {
+                        write_startup_failure_status(
+                            Path::new(sp),
+                            cfg.mode,
+                            &format!("apply failed resolving UIDs: {err:#}"),
+                        );
+                    }
+                    return Err(err);
+                }
+            };
+            if let Err(err) = apply_rules(&cfg, &uids, dry_run) {
+                if !dry_run && let Some(sp) = &cfg.check.status_file {
+                    write_startup_failure_status(Path::new(sp), cfg.mode, &format!("apply failed: {err:#}"));
+                }
+                return Err(err);
+            }
+            Ok(true)
+        }
+        Commands::Status => {
+            let cfg = load_config(&cli.config)?;
+            let uids = resolve_uids(&cfg)?;
+            print_status(&cfg, &uids);
+            if let Some(status_path) = &cfg.check.status_file
+                && let Ok(text) = std::fs::read_to_string(status_path)
+            {
+                println!("\n=== Last Health Status ({status_path}) ===\n{}", text.trim());
+            }
+            Ok(true)
+        }
+        Commands::Check { repair } => {
+            let cfg = match load_config(&cli.config) {
+                Ok(c) => c,
+                Err(err) => {
+                    write_startup_failure_status(
+                        Path::new(DEFAULT_STATUS_FILE),
+                        Mode::Enforce,
+                        &format!("check failed loading config: {err:#}"),
+                    );
+                    return Err(err);
+                }
+            };
+            let uids = match resolve_uids(&cfg) {
+                Ok(u) => u,
+                Err(err) => {
+                    if let Some(sp) = &cfg.check.status_file {
+                        write_startup_failure_status(
+                            Path::new(sp),
+                            cfg.mode,
+                            &format!("check failed resolving UIDs: {err:#}"),
+                        );
+                    }
+                    return Err(err);
+                }
+            };
+            run_check(&cfg, &uids, repair)
+        }
+        Commands::ProvisionUnifi {
+            api_key_file,
+            dry_run,
+            prep_only,
+            force,
+        } => {
+            let cfg = load_config(&cli.config)?;
+            let key_path = api_key_file.unwrap_or_else(|| PathBuf::from(&cfg.backstop.api_key_file));
+            let api_key = read_api_key(&key_path)?;
+            let mut client =
+                HttpUnifiClient::new(&cfg.backstop.controller_url, api_key, cfg.backstop.insecure_tls)?;
+            let nat_exemption_ready = if cfg.backstop.enabled && !prep_only && !dry_run && !force {
+                resolve_uids(&cfg)
+                    .map(|uids| nat_exemption_active(&cfg, &uids))
+                    .unwrap_or(false)
+            } else {
+                true
+            };
+            let opts = ProvisionOptions {
+                dry_run,
+                prep_only,
+                force,
+                nat_exemption_ready,
+            };
+            let prior_path = prior_state_path_for(&cli.config);
+            provision_unifi(&cfg, &mut client, opts, Some(&prior_path))?;
+            Ok(true)
+        }
+        Commands::UnprovisionUnifi {
+            api_key_file,
+            restore_ntp,
+        } => {
+            let cfg = load_config(&cli.config)?;
+            let key_path = api_key_file.unwrap_or_else(|| PathBuf::from(&cfg.backstop.api_key_file));
+            let api_key = read_api_key(&key_path)?;
+            let mut client =
+                HttpUnifiClient::new(&cfg.backstop.controller_url, api_key, cfg.backstop.insecure_tls)?;
+            let prior_path = prior_state_path_for(&cli.config);
+            unprovision_unifi(&cfg, &mut client, restore_ntp, Some(&prior_path))?;
+            Ok(true)
+        }
+    }
+}
+
+fn main() -> ExitCode {
+    let cli = Cli::parse();
+    match run(cli) {
+        Ok(true) => ExitCode::SUCCESS,
+        Ok(false) => ExitCode::FAILURE,
+        Err(err) => {
+            eprintln!("ERROR: {err:#}");
+            ExitCode::FAILURE
+        }
+    }
+}

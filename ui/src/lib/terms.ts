@@ -414,6 +414,8 @@ export const EDGE_CONDITION: Terms = {
   diag_off_ssd: { label: "Diagnostics cannot be written to the SSD", help: "Filtering continues. The edge's diagnostics go to the gateway's own storage instead, which wears it out." },
   spool_off_ssd: { label: "Waiting log records cannot be written to the SSD", help: "Filtering continues. The records go to the gateway's own storage instead, which wears it out." },
   oom_killed: { label: "The edge was killed for lack of memory", help: "It answered nothing until it restarted. After three such kills during the same configuration and bundle versions it stops trying them and keeps filtering with what it ran before." },
+  external_health_failed: { label: "An external health check failed", help: "A local external health check drop-in reported a failure, stopped reporting, or could not be read." },
+  external_health_repaired: { label: "An external health check repaired drift", help: "A local external health check drop-in detected drift and repaired it automatically." },
 };
 
 /** Why an edge cannot use its secrets (`secrets_unavailable`'s `reason`). */
@@ -616,6 +618,8 @@ export const ALERT_KIND: Record<string, string> = {
   edge_secrets_unavailable: "An edge cannot use its secrets",
   edge_oom_killed: "An edge ran out of memory",
   edge_proxy_unreachable: "An edge cannot reach a proxy",
+  edge_external_health_failed: "An edge's external health check failed",
+  edge_external_health_repaired: "An edge's external health check repaired drift",
   proxy_unreachable: "Core cannot reach a proxy",
   edge_ssd_unavailable: "An edge's disk is unavailable",
   edge_diag_off_ssd: "An edge's diagnostics are off its SSD",

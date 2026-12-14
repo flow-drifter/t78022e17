@@ -1,0 +1,512 @@
+//! Generic local external health drop-in reader.
+//!
+//! External host tools (kept outside `picket-edge`) can atomically write a small JSON report into
+//! [`DEFAULT_DIR`] (`/run/picket-health/*.json`, mode `0644`). When the directory does not exist
+//! or holds no `*.json` files, this check is completely silent and raises no conditions.
+//!
+//! Each report uses schema `version: 1`:
+//! ```json
+//! {
+//!   "version": 1,
+//!   "name": "example-guard",
+//!   "status": "ok" | "repaired" | "failed",
+//!   "checked_at_unix": 1700000000,
+//!   "max_age_secs": 1800,
+//!   "summary": "...",
+//!   "last_repair_at_unix": null,
+//!   "repair_count": 0,
+//!   "repaired_issues": [],
+//!   "failures": []
+//! }
+//! ```
+//!
+//! Reads are bounded (at most [`MAX_DIR_ENTRIES`] files and [`MAX_FILE_BYTES`] per file) and
+//! symlinks are refused.
+
+use std::collections::{BTreeMap, HashSet};
+use std::io::{ErrorKind, Read};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+use picket_api::session::condition_kind::{EXTERNAL_HEALTH_FAILED, EXTERNAL_HEALTH_REPAIRED};
+use picket_api::time::Timestamp;
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+use crate::clock::Clock;
+use crate::conditions::{Conditions, Source};
+
+/// Default drop-in directory for external health reports.
+pub const DEFAULT_DIR: &str = "/run/picket-health";
+/// Supported report schema version.
+pub const SCHEMA_VERSION: u32 = 1;
+/// Most JSON report files inspected in the drop-in directory per scan.
+pub const MAX_DIR_ENTRIES: usize = 64;
+/// Upper bound on total raw directory entries scanned before filtering `*.json`.
+const MAX_RAW_DIR_ENTRIES: usize = 1024;
+/// Maximum byte length of a single drop-in JSON file.
+pub const MAX_FILE_BYTES: u64 = 64 * 1024;
+const MAX_NAME_CHARS: usize = 64;
+const MAX_SUMMARY_CHARS: usize = 256;
+const MAX_DETAIL_ITEMS: usize = 8;
+const MAX_ITEM_CHARS: usize = 200;
+
+/// Where the watcher reads external health reports, and how often.
+#[derive(Clone, Debug)]
+pub struct ExternalHealthTuning {
+    pub dir: PathBuf,
+    pub every: Duration,
+}
+
+impl Default for ExternalHealthTuning {
+    fn default() -> Self {
+        Self {
+            dir: PathBuf::from(DEFAULT_DIR),
+            every: Duration::from_secs(60),
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct ReportFile {
+    version: u32,
+    #[serde(default)]
+    name: Option<String>,
+    status: String,
+    checked_at_unix: u64,
+    #[serde(default)]
+    max_age_secs: Option<u64>,
+    #[serde(default)]
+    summary: Option<String>,
+    #[serde(default)]
+    last_repair_at_unix: Option<u64>,
+    #[serde(default)]
+    repair_count: Option<u64>,
+    #[serde(default)]
+    repaired_issues: Vec<String>,
+    #[serde(default)]
+    failures: Vec<String>,
+}
+
+fn absent(e: &std::io::Error) -> bool {
+    matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory)
+}
+
+fn sanitize_name(raw: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+        .take(MAX_NAME_CHARS)
+        .collect();
+    if cleaned.is_empty() {
+        "unknown".to_owned()
+    } else {
+        cleaned
+    }
+}
+
+fn cap_text(raw: &str, max_chars: usize) -> String {
+    raw.chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .take(max_chars)
+        .collect::<String>()
+        .trim()
+        .to_owned()
+}
+
+fn cap_list(items: &[String]) -> Vec<String> {
+    items
+        .iter()
+        .take(MAX_DETAIL_ITEMS)
+        .map(|s| cap_text(s, MAX_ITEM_CHARS))
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
+type Finding = (String, Option<String>, Option<Value>);
+
+fn insert_finding(
+    by_key: &mut BTreeMap<String, (&'static str, Value)>,
+    name: String,
+    kind: &'static str,
+    detail: Value,
+) {
+    match by_key.get(&name) {
+        // Never let a repaired entry overwrite a failure for the same check name.
+        Some((existing_kind, _)) if *existing_kind == EXTERNAL_HEALTH_FAILED => {}
+        _ => {
+            by_key.insert(name, (kind, detail));
+        }
+    }
+}
+
+/// Scans `t.dir` for `*.json` health reports and returns `Some(findings)` when the directory
+/// was absent or readable, or `None` when the directory itself could not be read (so callers
+/// preserve existing conditions instead of silently clearing them).
+pub fn findings(
+    t: &ExternalHealthTuning,
+    now_unix: u64,
+    clock_synced: bool,
+    warnings: &mut Vec<(PathBuf, String)>,
+) -> Option<Vec<Finding>> {
+    let rd = match std::fs::read_dir(&t.dir) {
+        Ok(rd) => rd,
+        Err(e) if absent(&e) => return Some(Vec::new()),
+        Err(e) => {
+            warnings.push((t.dir.clone(), e.to_string()));
+            return None;
+        }
+    };
+
+    let mut entries: Vec<PathBuf> = Vec::new();
+    for entry in rd.take(MAX_RAW_DIR_ENTRIES) {
+        match entry {
+            Ok(ent) => {
+                let p = ent.path();
+                if p.extension().and_then(|e| e.to_str()) == Some("json") {
+                    entries.push(p);
+                    if entries.len() >= MAX_DIR_ENTRIES {
+                        break;
+                    }
+                }
+            }
+            Err(e) => warnings.push((t.dir.clone(), e.to_string())),
+        }
+    }
+    entries.sort();
+
+    let mut by_key: BTreeMap<String, (&'static str, Value)> = BTreeMap::new();
+    for path in entries {
+        let stem = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .map(sanitize_name)
+            .unwrap_or_else(|| "unknown".to_owned());
+
+        let meta = match std::fs::symlink_metadata(&path) {
+            Ok(m) => m,
+            Err(e) if absent(&e) => continue,
+            Err(e) => {
+                warnings.push((path.clone(), e.to_string()));
+                continue;
+            }
+        };
+        if meta.file_type().is_symlink() {
+            warnings.push((path.clone(), "ignoring symlink in external health dir".to_owned()));
+            continue;
+        }
+        if !meta.file_type().is_file() {
+            continue;
+        }
+        if meta.len() > MAX_FILE_BYTES {
+            insert_finding(
+                &mut by_key,
+                stem,
+                EXTERNAL_HEALTH_FAILED,
+                json!({
+                    "status": "invalid",
+                    "summary": "health report exceeds size limit",
+                }),
+            );
+            continue;
+        }
+
+        let mut bytes = Vec::new();
+        let read =
+            std::fs::File::open(&path).and_then(|f| f.take(MAX_FILE_BYTES + 1).read_to_end(&mut bytes));
+        match read {
+            Ok(_) => {}
+            Err(e) if absent(&e) => continue,
+            Err(e) => {
+                warnings.push((path.clone(), e.to_string()));
+                insert_finding(
+                    &mut by_key,
+                    stem,
+                    EXTERNAL_HEALTH_FAILED,
+                    json!({
+                        "status": "invalid",
+                        "summary": cap_text(&format!("cannot read health report: {e}"), MAX_SUMMARY_CHARS),
+                    }),
+                );
+                continue;
+            }
+        }
+        if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > MAX_FILE_BYTES {
+            insert_finding(
+                &mut by_key,
+                stem,
+                EXTERNAL_HEALTH_FAILED,
+                json!({
+                    "status": "invalid",
+                    "summary": "health report exceeds size limit",
+                }),
+            );
+            continue;
+        }
+
+        let report: ReportFile = match serde_json::from_slice(&bytes) {
+            Ok(r) => r,
+            Err(e) => {
+                insert_finding(
+                    &mut by_key,
+                    stem,
+                    EXTERNAL_HEALTH_FAILED,
+                    json!({
+                        "status": "invalid",
+                        "summary": cap_text(&format!("invalid health report JSON: {e}"), MAX_SUMMARY_CHARS),
+                    }),
+                );
+                continue;
+            }
+        };
+
+        let name = report
+            .name
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .map(sanitize_name)
+            .unwrap_or(stem);
+
+        if report.version != SCHEMA_VERSION {
+            insert_finding(
+                &mut by_key,
+                name,
+                EXTERNAL_HEALTH_FAILED,
+                json!({
+                    "status": "invalid",
+                    "summary": format!("unsupported health report version {}", report.version),
+                }),
+            );
+            continue;
+        }
+
+        if clock_synced
+            && let Some(max_age) = report.max_age_secs
+            && max_age > 0
+            && now_unix > report.checked_at_unix.saturating_add(max_age)
+        {
+            // Keep detail stable across scans (no ticking age_secs) so Conditions::set does not
+            // emit a fresh `appeared` record on every minute tick while a report remains stale.
+            insert_finding(
+                &mut by_key,
+                name,
+                EXTERNAL_HEALTH_FAILED,
+                json!({
+                    "status": "stale",
+                    "summary": format!("health check report is stale (max age {max_age}s)"),
+                    "max_age_secs": max_age,
+                }),
+            );
+            continue;
+        }
+
+        match report.status.as_str() {
+            "ok" => {}
+            "repaired" => {
+                let summary = report
+                    .summary
+                    .as_deref()
+                    .map(|s| cap_text(s, MAX_SUMMARY_CHARS))
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| "external health check repaired drift".to_owned());
+                insert_finding(
+                    &mut by_key,
+                    name,
+                    EXTERNAL_HEALTH_REPAIRED,
+                    json!({
+                        "summary": summary,
+                        "repaired_issues": cap_list(&report.repaired_issues),
+                        "repair_count": report.repair_count.unwrap_or(1),
+                        "last_repair_at_unix": report.last_repair_at_unix.unwrap_or(report.checked_at_unix),
+                    }),
+                );
+            }
+            "failed" => {
+                let summary = report
+                    .summary
+                    .as_deref()
+                    .map(|s| cap_text(s, MAX_SUMMARY_CHARS))
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| "external health check failed".to_owned());
+                // Omit checked_at_unix so repeated failing runs with identical failures do not
+                // churn condition records on every check interval.
+                insert_finding(
+                    &mut by_key,
+                    name,
+                    EXTERNAL_HEALTH_FAILED,
+                    json!({
+                        "status": "failed",
+                        "summary": summary,
+                        "failures": cap_list(&report.failures),
+                    }),
+                );
+            }
+            other => {
+                insert_finding(
+                    &mut by_key,
+                    name,
+                    EXTERNAL_HEALTH_FAILED,
+                    json!({
+                        "status": "invalid",
+                        "summary": cap_text(&format!("unknown health status {other:?}"), MAX_SUMMARY_CHARS),
+                    }),
+                );
+            }
+        }
+    }
+
+    Some(
+        by_key
+            .into_iter()
+            .map(|(name, (kind, detail))| (kind.to_owned(), Some(name), Some(detail)))
+            .collect(),
+    )
+}
+
+/// Runs one scan and syncs [`EXTERNAL_HEALTH_FAILED`] and [`EXTERNAL_HEALTH_REPAIRED`].
+pub fn check(
+    conditions: &Conditions,
+    t: &ExternalHealthTuning,
+    now_unix: u64,
+    clock_synced: bool,
+    warned: &mut HashSet<PathBuf>,
+) {
+    let mut warnings = Vec::new();
+    if let Some(current) = findings(t, now_unix, clock_synced, &mut warnings) {
+        conditions.sync_kinds(
+            Source::ExternalHealth,
+            &[EXTERNAL_HEALTH_FAILED, EXTERNAL_HEALTH_REPAIRED],
+            &current,
+        );
+    }
+    warned.retain(|p| warnings.iter().any(|(w, _)| w == p));
+    for (path, msg) in warnings {
+        if warned.insert(path.clone()) {
+            tracing::warn!("external health check ({}): {msg}", path.display());
+        }
+    }
+}
+
+/// Scans at start and every `t.every`.
+pub async fn run(
+    conditions: Arc<Conditions>,
+    clock: Arc<Clock>,
+    t: ExternalHealthTuning,
+) -> anyhow::Result<()> {
+    let mut warned = HashSet::new();
+    loop {
+        let now_unix = u64::try_from(Timestamp::now().as_second()).unwrap_or(0);
+        let synced = clock.synced();
+        let (c, tt) = (Arc::clone(&conditions), t.clone());
+        warned = tokio::task::spawn_blocking(move || {
+            check(&c, &tt, now_unix, synced, &mut warned);
+            warned
+        })
+        .await?;
+        tokio::time::sleep(t.every).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use super::*;
+    use crate::logs::LogProducer;
+
+    fn test_conditions() -> Arc<Conditions> {
+        Conditions::new(LogProducer::new("b".into(), Arc::default()).0)
+    }
+
+    fn tuning(dir: &Path) -> ExternalHealthTuning {
+        ExternalHealthTuning {
+            dir: dir.to_path_buf(),
+            every: Duration::from_secs(60),
+        }
+    }
+
+    #[test]
+    fn missing_or_empty_dir_is_silent_and_clears_prior_conditions() {
+        let tmp = tempfile::tempdir().unwrap();
+        let missing = tmp.path().join("does-not-exist");
+        let c = test_conditions();
+        let mut warned = HashSet::new();
+
+        check(&c, &tuning(&missing), 2_000, true, &mut warned);
+        assert!(c.snapshot().is_empty());
+
+        // Create a failing drop-in, verify alert appears, then remove file (uninstall) -> clears
+        std::fs::create_dir_all(&missing).unwrap();
+        let file = missing.join("guard.json");
+        std::fs::write(
+            &file,
+            r#"{"version":1,"name":"guard","status":"failed","checked_at_unix":1990,"max_age_secs":1800,"summary":"probe leaked","failures":["LEAK DETECTED"]}"#,
+        )
+        .unwrap();
+        check(&c, &tuning(&missing), 2_000, true, &mut warned);
+        assert!(c.is_set(EXTERNAL_HEALTH_FAILED, Some("guard")));
+        assert!(!c.is_set(EXTERNAL_HEALTH_REPAIRED, Some("guard")));
+
+        std::fs::remove_file(&file).unwrap();
+        check(&c, &tuning(&missing), 2_010, true, &mut warned);
+        assert!(c.snapshot().is_empty());
+    }
+
+    #[test]
+    fn ok_repaired_stale_and_invalid_reports() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let c = test_conditions();
+        let mut warned = HashSet::new();
+
+        // OK report produces no conditions
+        std::fs::write(
+            dir.join("a.json"),
+            r#"{"version":1,"name":"svc-ok","status":"ok","checked_at_unix":1900,"max_age_secs":1800,"summary":"all good"}"#,
+        )
+        .unwrap();
+        // Repaired report sets EXTERNAL_HEALTH_REPAIRED
+        std::fs::write(
+            dir.join("b.json"),
+            r#"{"version":1,"name":"svc-rep","status":"repaired","checked_at_unix":1950,"max_age_secs":1800,"summary":"repaired hook","repaired_issues":["hook displaced"],"repair_count":2}"#,
+        )
+        .unwrap();
+        // Stale OK report sets EXTERNAL_HEALTH_FAILED when clock is synced
+        std::fs::write(
+            dir.join("c.json"),
+            r#"{"version":1,"name":"svc-stale","status":"ok","checked_at_unix":100,"max_age_secs":600}"#,
+        )
+        .unwrap();
+        // Corrupt JSON sets EXTERNAL_HEALTH_FAILED keyed by file stem
+        std::fs::write(dir.join("bad.json"), "{not-json").unwrap();
+        // Atomic .tmp files must be ignored
+        std::fs::write(dir.join("ignored.json.tmp"), "{not-json").unwrap();
+
+        check(&c, &tuning(dir), 2_000, true, &mut warned);
+        assert!(!c.is_set(EXTERNAL_HEALTH_FAILED, Some("svc-ok")));
+        assert!(!c.is_set(EXTERNAL_HEALTH_REPAIRED, Some("svc-ok")));
+        assert!(c.is_set(EXTERNAL_HEALTH_REPAIRED, Some("svc-rep")));
+        assert!(c.is_set(EXTERNAL_HEALTH_FAILED, Some("svc-stale")));
+        assert!(c.is_set(EXTERNAL_HEALTH_FAILED, Some("bad")));
+        assert!(!c.is_set(EXTERNAL_HEALTH_FAILED, Some("ignored")));
+
+        // When clock is NOT yet synced, staleness is not flagged
+        check(&c, &tuning(dir), 2_000, false, &mut warned);
+        assert!(!c.is_set(EXTERNAL_HEALTH_FAILED, Some("svc-stale")));
+
+        // Symlinks are ignored cleanly
+        let target = dir.join("a.json");
+        std::os::unix::fs::symlink(&target, dir.join("link.json")).unwrap();
+        check(&c, &tuning(dir), 2_000, true, &mut warned);
+        assert!(!c.is_set(EXTERNAL_HEALTH_FAILED, Some("link")));
+        assert!(warned.contains(&dir.join("link.json")));
+
+        // Repeated scans while stale must keep identical detail (no churn)
+        let mut w1 = Vec::new();
+        let mut w2 = Vec::new();
+        let f1 = findings(&tuning(dir), 2_000, true, &mut w1).unwrap();
+        let f2 = findings(&tuning(dir), 2_060, true, &mut w2).unwrap();
+        assert_eq!(f1, f2);
+    }
+}
