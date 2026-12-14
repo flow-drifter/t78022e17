@@ -360,26 +360,36 @@ async fn handle(req: Request<Incoming>, st: &Mutex<State>) -> Response<Full<Byte
         .ok()
         .and_then(|b| serde_json::from_slice(&b.to_bytes()).ok())
         .unwrap_or(Value::Null);
-    if authorised && method == Method::GET && path.ends_with("/ports/history/timeline") {
-        let next = {
-            let mut s = st.lock().unwrap();
-            let next = s.timeline_replies.pop_front();
-            if next.is_some() {
-                s.requests.push((method.clone(), path.clone()));
-                s.queries.push((path.clone(), query.clone()));
-            }
-            next
-        };
-        match next {
-            Some(Some(v)) => return reply(200, &v),
-            Some(None) => return std::future::pending().await,
-            None => {}
+    let response = {
+        let mut s = st.lock().unwrap();
+        s.requests.push((method.clone(), path.clone()));
+        s.queries.push((path.clone(), query.clone()));
+        if authorised
+            && method == Method::GET
+            && path.ends_with("/ports/history/timeline")
+            && let Some(next) = s.timeline_replies.pop_front()
+        {
+            next.map(|v| reply(200, &v))
+        } else {
+            Some(controller_reply(&mut s, method, &path, &query, authorised, body))
         }
+    };
+    // A scripted stall must leave the controller free to answer the retry.
+    match response {
+        Some(r) => r,
+        None => std::future::pending().await,
     }
-    let mut s = st.lock().unwrap();
-    s.requests.push((method.clone(), path.clone()));
-    s.queries.push((path.clone(), query.clone()));
-    if let Some(response) = fixture_response(&method, &path, authorised, &mut s) {
+}
+
+fn controller_reply(
+    s: &mut State,
+    method: Method,
+    path: &str,
+    query: &str,
+    authorised: bool,
+    body: Value,
+) -> Response<Full<Bytes>> {
+    if let Some(response) = fixture_response(&method, path, authorised, s) {
         return response;
     }
     let next_id = {
