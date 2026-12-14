@@ -16,7 +16,7 @@ use tokio::sync::oneshot;
 use crate::backend::{Backend, SetOp};
 use crate::engine::Cmd;
 use crate::ipset::{Elem, IpsetError};
-use crate::shared::Shared;
+use crate::shared::{Shared, WAKE_FAST};
 
 /// Most entries in one `ensure` or `delete` (the edge coalesces ≤ 64; a re-send after a
 /// recreated set may be larger). A frame of this many entries stays far below 1 MiB.
@@ -144,13 +144,9 @@ impl<B: Backend> Worker<B> {
             });
         }
         if no_set && self.last_trigger.is_none_or(|t| t.elapsed() >= NO_SET_EVERY) {
-            // A set vanished: let the engine recreate it now rather than in ≤ 2 s.
+            // A set vanished: let the engine recreate it now rather than waiting for the next tick.
             self.last_trigger = Some(Instant::now());
-            #[expect(
-                clippy::let_underscore_must_use,
-                reason = "best-effort channel send; receiver may have dropped"
-            )]
-            let _ = self.engine.try_send(Cmd::Trigger);
+            crate::watch::wake(&self.shared, &self.engine, WAKE_FAST);
         }
         failed.sort_by_key(|f| f.index);
         EnsureResponse {

@@ -267,6 +267,8 @@ pub struct FakeState {
     /// read-back).
     pub fail_reads_after_restore: Vec<Family>,
     pub restores: Vec<(Family, String)>,
+    /// Every table read, in order.
+    pub saves: Vec<(Family, TableName)>,
     /// Every set created, in order.
     pub created: Vec<String>,
     /// While set, file writes fail (a full or read-only disk).
@@ -336,6 +338,7 @@ impl FakeBackend {
                 save_fail: Vec::new(),
                 fail_reads_after_restore: Vec::new(),
                 restores: Vec::new(),
+                saves: Vec::new(),
                 created: Vec::new(),
                 write_fail: false,
                 addr_reads: 0,
@@ -732,6 +735,7 @@ impl Backend for FakeBackend {
 
     fn save(&self, f: Family, t: TableName) -> Result<String, ExecError> {
         let mut st = self.st();
+        st.saves.push((f, t));
         if let Some(e) = st.save_errors.pop_front() {
             return Err(e);
         }

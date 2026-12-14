@@ -3,25 +3,23 @@
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::sync::mpsc::{SyncSender, sync_channel};
+use std::sync::mpsc::sync_channel;
 use std::sync::{Arc, OnceLock};
 
 use anyhow::{Context, bail};
 use clap::{Parser, Subcommand, ValueEnum};
-use notify::{RecursiveMode, Watcher};
 use picket_api::diag_relay::{self, Relay};
 use picket_api::helper::DEFAULT_SOCKET;
 use picket_edge_helper::backend::RealBackend;
 use picket_edge_helper::engine::{self, Cmd, Engine};
-use picket_edge_helper::iptables::Platform;
+use picket_edge_helper::iptables::{self, Platform};
 use picket_edge_helper::server::{self, Server, ServerConfig};
 use picket_edge_helper::shared::Shared;
+use picket_edge_helper::watch::{self, LockWatch};
 use picket_edge_helper::{cli, fast, users};
 use tokio::signal::unix::{SignalKind, signal};
-use tokio::sync::{oneshot, watch};
+use tokio::sync::{oneshot, watch as tokio_watch};
 
-/// UniFi's udapi state file: re-provisioning writes it (edge-unifi.md §4).
-const UDAPI_STATE: &str = "/data/udapi-config/ubios-udapi-server/ubios-udapi-server.state";
 /// Present on UniFi OS (as for `picket-edge-update install`'s platform default, edge-unifi.md §2).
 const UDAPI_DIR: &str = "/data/udapi-config/ubios-udapi-server";
 
@@ -267,33 +265,6 @@ fn private_dir_problem(uid: u32, mode: u32, euid: u32) -> Option<String> {
     None
 }
 
-/// inotify on UniFi's state file (watching its directory, as UniFi may replace the file).
-fn watch_udapi(etx: SyncSender<Cmd>) -> Option<notify::RecommendedWatcher> {
-    let path = Path::new(UDAPI_STATE);
-    let dir = path.parent()?;
-    if !std::fs::metadata(dir).is_ok_and(|m| m.is_dir()) {
-        return None;
-    }
-    let name = path.file_name()?.to_owned();
-    let mut w = notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
-        if let Ok(ev) = res
-            && ev.paths.iter().any(|p| p.file_name() == Some(name.as_os_str()))
-        {
-            #[expect(
-                clippy::let_underscore_must_use,
-                reason = "best-effort channel send; receiver may have dropped"
-            )]
-            let _ = etx.try_send(Cmd::Trigger);
-        }
-    })
-    .map_err(|e| tracing::warn!(error = %e, "inotify unavailable; relying on the 2 s check"))
-    .ok()?;
-    w.watch(dir, RecursiveMode::NonRecursive)
-        .map_err(|e| tracing::warn!(error = %e, "cannot watch UniFi's state file"))
-        .ok()?;
-    Some(w)
-}
-
 /// Resolves the firewall placement platform from an explicit `--platform` override or by probing
 /// the UniFi marker directory. Treats only `NotFound`, `NotADirectory`, or a non-directory entry
 /// as absence (selecting Debian); propagates permission or I/O errors so a UniFi host never
@@ -351,7 +322,26 @@ fn run(
     let shared = Shared::new();
     let listener = server::bind(socket, gid).with_context(|| format!("cannot bind {}", socket.display()))?;
 
-    // Start-up step 1 (edge-firewall.md §5), before READY=1.
+    // Arm firewall change watchers before start-up so no external rewrite between startup() and
+    // entering the engine loop is missed.
+    let (etx, erx) = sync_channel::<Cmd>(engine::CMD_QUEUE);
+    let udapi_watcher = if platform == Platform::Unifi {
+        watch::watch_udapi(Path::new(watch::UDAPI_STATE), shared.clone(), etx.clone())
+    } else {
+        None
+    };
+    let lock_watcher = if iptables::exec::iptables_uses_legacy() {
+        Some(LockWatch::new(
+            PathBuf::from(watch::XTABLES_LOCK),
+            shared.clone(),
+            etx.clone(),
+        ))
+    } else {
+        tracing::info!("iptables-restore does not use the legacy backend; relying on 2 s re-assert");
+        None
+    };
+
+    // Start-up pass, before READY=1.
     let mut engine = Engine::new(b.clone(), shared.clone(), platform);
     let rep = engine.startup();
     tracing::info!(
@@ -359,12 +349,12 @@ fn run(
         rules_ok = rep.rules_ok,
         disabled = engine.disabled(),
         pending = ?rep.pending,
+        lock_watch = lock_watcher.as_ref().is_some_and(LockWatch::is_healthy),
         "start-up done"
     );
-    let (etx, erx) = sync_channel::<Cmd>(engine::CMD_QUEUE);
     let engine_thread = std::thread::Builder::new()
         .name("engine".into())
-        .spawn(move || engine::run(engine, erx))?;
+        .spawn(move || engine::run_with_watcher(engine, erx, lock_watcher))?;
     let fast = fast::spawn(b.clone(), shared.clone(), etx.clone()).context("cannot start fast worker")?;
     // The gateway's own traffic (#729): its own thread, so a slow engine pass never delays the
     // management watchdog, and the reverse.
@@ -391,12 +381,7 @@ fn run(
         .build()?;
     rt.block_on(async {
         let listener = tokio::net::UnixListener::from_std(listener)?;
-        let (stop_tx, stop_rx) = watch::channel(false);
-        let _watcher = if platform == Platform::Unifi {
-            watch_udapi(etx.clone())
-        } else {
-            None
-        };
+        let (stop_tx, stop_rx) = tokio_watch::channel(false);
         let cfg = ServerConfig {
             edge_user: Some(edge_user.to_string()),
             edge_uid,
@@ -441,6 +426,7 @@ fn run(
         let _ = rx.await;
         anyhow::Ok(())
     })?;
+    drop(udapi_watcher);
     drop(etx);
     #[expect(
         clippy::let_underscore_must_use,

@@ -29,13 +29,29 @@ use crate::iptables::nat::{IfAddr, redirect_coverage};
 use crate::iptables::plan::{self, IfFinding, Obj, ObjState, Want};
 use crate::iptables::{Family, TableName};
 use crate::rules::{Desired, RULES_FILE, RULES_MAX, RulesFile};
-use crate::shared::Shared;
+use crate::shared::{Shared, WAKE_FAST, WAKE_LOCK, WAKE_STATE, WAKE_WATCH_EVENT};
 use crate::snapshot::{self, SNAP_FILE};
+use crate::watch::LockWatch;
 
-/// The re-assert backstop (edge-firewall.md §4 "Re-assert").
+/// Fast interval for netlink set checks, and the full table re-assert interval when no lock watch
+/// is active or the engine has pending or unverified work.
 pub const REASSERT: Duration = Duration::from_secs(2);
-/// Shortest pause between two passes, however often inotify fires.
+/// Full table re-assert backstop while the xtables lock watcher is healthy and rules are settled.
+pub const HEALTHY_REASSERT: Duration = Duration::from_secs(10);
+/// Shortest pause between two full passes, however often triggers arrive.
 const MIN_GAP: Duration = Duration::from_millis(500);
+/// Trailing debounce on xtables lock close bursts (UniFi rewrites span ~50–170 ms per group).
+const LOCK_DEBOUNCE: Duration = Duration::from_millis(250);
+/// Maximum wait from the first lock close in a continuous burst before running a pass.
+const LOCK_MAX_WAIT: Duration = Duration::from_millis(500);
+/// Delay after UniFi's state file changes before checking tables, plus a follow-up check in case
+/// UniFi writes the state file before rewriting the chains.
+const STATE_DEBOUNCE: Duration = Duration::from_millis(100);
+const STATE_FOLLOW_UP: Duration = Duration::from_secs(1);
+/// Grace window after a pass that itself called `iptables-restore`: lock closes arriving within
+/// this window schedule a verification pass at [`REASSERT`] instead of immediate debouncing,
+/// avoiding self-trigger loops without deferring concurrent foreign writes to [`HEALTHY_REASSERT`].
+const SELF_RESTORE_WINDOW: Duration = Duration::from_millis(100);
 /// Deepest `list:set` nesting resolved when reading UniFi's `…local_zoned_subnets`.
 const MAX_LIST_SET_DEPTH: usize = 4;
 /// Most member sets inspected across a `list:set` expansion.
@@ -199,6 +215,10 @@ pub struct Engine<B: Backend> {
     /// left the rules or went `off`) is destroyed once no rule refers to it, so its entries
     /// can't come back with the interface.
     pair_sets: BTreeSet<String>,
+    /// True after a full pass finishes with no pending work and rules verified (or cleanly disabled).
+    last_settled: bool,
+    /// True if the last full pass called `iptables-restore` (filter or nat).
+    last_pass_restored: bool,
 }
 
 fn internal_key(f: Family, o: &Obj, target: Option<&str>) -> String {
@@ -254,11 +274,21 @@ impl<B: Backend> Engine<B> {
             persisted: None,
             persist_due: false,
             persist_logged: false,
+            last_settled: false,
+            last_pass_restored: false,
         }
     }
 
     pub fn disabled(&self) -> bool {
         self.disabled
+    }
+
+    pub fn settled(&self) -> bool {
+        self.last_settled
+    }
+
+    pub fn last_pass_restored(&self) -> bool {
+        self.last_pass_restored
     }
 
     pub fn desired(&self) -> &Desired {
@@ -367,17 +397,19 @@ impl<B: Backend> Engine<B> {
         Ok(())
     }
 
-    /// `apply` (edge-firewall.md §4).
+    /// `apply`.
     pub fn apply(&mut self, req: &ApplyRequest) -> Result<ApplyResponse, HelperError> {
         let d = Desired::from_request(req).map_err(|message| HelperError {
             code: error_code::INVALID.into(),
             message,
         })?;
-        Ok(self.apply_desired(d))
+        Ok(self.apply_desired(d).0)
     }
 
     /// Socket requests have already been validated, without retaining their decoded strings.
-    fn apply_desired(&mut self, d: Desired) -> ApplyResponse {
+    /// Returns the response and whether a full pass ran (`false` if resetting a newly protected
+    /// interface's set failed before modifying state).
+    fn apply_desired(&mut self, d: Desired) -> (ApplyResponse, bool) {
         // A crash after persisting a removal can strand the interface's sets in
         // the kernel. Never attach those permissions to a newly protected link.
         // Clear them before persisting the new policy so a restart retries this
@@ -389,10 +421,13 @@ impl<B: Backend> Engine<B> {
                 if let Err(e) = self.b.ipset_destroy(&name)
                     && !e.is_no_set()
                 {
-                    return ApplyResponse {
-                        pending: vec![format!("reset:{name}:{}", e.reason())],
-                        ..Default::default()
-                    };
+                    return (
+                        ApplyResponse {
+                            pending: vec![format!("reset:{name}:{}", e.reason())],
+                            ..Default::default()
+                        },
+                        false,
+                    );
                 }
             }
         }
@@ -401,7 +436,7 @@ impl<B: Backend> Engine<B> {
         self.persist_due = true;
         self.prune();
         let rep = self.pass(Mode::Apply);
-        self.response(rep)
+        (self.response(rep), true)
     }
 
     /// `disable`: save the flag, remove the jumps; sets and chains stay.
@@ -691,7 +726,13 @@ impl<B: Backend> Engine<B> {
         }
     }
 
-    fn check_nat(&mut self, now: Duration, force: bool, addresses_read: bool, pending: &mut Vec<String>) {
+    fn check_nat(
+        &mut self,
+        now: Duration,
+        force: bool,
+        addresses_read: bool,
+        pending: &mut Vec<String>,
+    ) -> bool {
         let checks = self.desired.redirect.clone();
         if !force
             && checks.is_empty()
@@ -701,7 +742,7 @@ impl<B: Backend> Engine<B> {
                 .last_nat_check
                 .is_some_and(|t| now.saturating_sub(t) < NAT_CHECK)
         {
-            return;
+            return false;
         }
         self.last_nat_check = Some(now);
         let mut tables = Vec::with_capacity(2);
@@ -709,9 +750,11 @@ impl<B: Backend> Engine<B> {
         // Until both tables read back the bypass as wanted (its removal included), the next
         // pass checks again rather than waiting for [`NAT_CHECK`].
         let mut unsettled = false;
+        let mut restored = false;
         for f in Family::BOTH {
             let read = match self.read(f, TableName::Nat) {
                 Ok(t) if self.sync_bypass(f, &t, pending) => {
+                    restored = true;
                     let again = self.read(f, TableName::Nat);
                     if again.as_ref().is_ok_and(|t| self.bypass_fix(t).is_some()) {
                         unsettled = true;
@@ -741,7 +784,7 @@ impl<B: Backend> Engine<B> {
         self.bypass_unsettled = unsettled;
         if checks.is_empty() {
             self.redirect_cov.clear();
-            return;
+            return restored;
         }
         // A positive result can retire a working listener. Never use the
         // filter cache to prove a wildcard DNAT target is still local.
@@ -771,6 +814,7 @@ impl<B: Backend> Engine<B> {
             };
             self.redirect_cov.insert(f, v);
         }
+        restored
     }
 
     fn read_addrs(&mut self, now: Duration, pending: &mut Vec<String>) -> bool {
@@ -1185,14 +1229,60 @@ impl<B: Backend> Engine<B> {
         Ok(())
     }
 
-    /// One pass: sets, static contents, both families' chains and jumps (repaired and
-    /// verified), the redirect and DNSFILTER checks, conditions and events.
+    /// Read-only 2 s netlink set check used between full table passes while the xtables lock
+    /// watcher is healthy. Updates timed set fills, 80 % fill alarms and `engine_beat`. Returns
+    /// `false` if any desired set is missing, incompatible or unreadable so the caller runs a
+    /// full pass to recreate it and verify the referencing tables.
+    fn sets_tick(&mut self) -> bool {
+        let now = self.b.mono();
+        let pairs = self.desired.pair_interfaces();
+        let mut fills: HashMap<&'static str, u64> = HashMap::new();
+        for (d, ingress) in kernel_sets(&pairs) {
+            let name = kernel_set(d.name, ingress.as_ref());
+            match self.b.ipset_header(&name) {
+                Ok(Some(h)) if self.disabled || compatible(&h, d) => {
+                    *fills.entry(d.name).or_default() += h.elements.unwrap_or(0) as u64;
+                    if !self.disabled {
+                        self.last_ok.insert(format!("set:{name}"), now);
+                    }
+                }
+                _ if self.disabled => {}
+                _ => return false,
+            }
+        }
+        let mut timed_status = Vec::new();
+        for d in SETS.iter().filter(|d| d.timed()) {
+            let fill = fills
+                .get(d.name)
+                .copied()
+                .or_else(|| per_interface(d).then_some(0));
+            if let Some(n) = fill {
+                self.alarm(d.name, n, d.maxelem as u64);
+                timed_status.push(SetStatus {
+                    name: d.name.into(),
+                    entries: n,
+                    max: d.maxelem as u64,
+                });
+            }
+        }
+        self.shared.update(|s| s.sets = timed_status);
+        self.shared.beat(self.b.mono().as_secs());
+        true
+    }
+
+    /// One full pass: sets, both families' chains and jumps (repaired and verified), the redirect
+    /// and DNSFILTER checks, conditions and events.
     pub fn pass(&mut self, mode: Mode) -> PassReport {
+        self.pass_with_nat(mode, mode != Mode::Reassert)
+    }
+
+    fn pass_with_nat(&mut self, mode: Mode, force_nat: bool) -> PassReport {
         // The rules (and the `disable` flag) are saved before the kernel is changed.
         self.persist_if_due();
         let now = self.b.mono();
         let mut rep = PassReport::default();
-        let mut all_ok = !self.disabled;
+        let mut tables_ok = true;
+        let mut restored = false;
         let mut fills: HashMap<&'static str, u64> = HashMap::new();
         let mut timed_status = Vec::new();
 
@@ -1220,11 +1310,10 @@ impl<B: Backend> Engine<B> {
                         rep.repaired.push(key.clone());
                         rep.gap = rep.gap.max(now.saturating_sub(t));
                     }
-                    // A recreated set starts empty: the edge re-sends its entries for it
-                    // (edge-firewall.md §4 "Re-assert"). That holds for a set never seen in
-                    // place too (its creation failed at start-up, or `enable` after a disabled
-                    // boot); only start-up step 1 needs no notice, as the edge connects after it
-                    // and seeds itself from `dump`.
+                    // A recreated set starts empty: the edge re-sends its entries for it. That
+                    // holds for a set never seen in place too (its creation failed at start-up,
+                    // or `enable` after a disabled boot); only start-up step 1 needs no notice,
+                    // as the edge connects after it and seeds itself from `dump`.
                     // A newly protected interface's first set held nothing the edge must re-send.
                     let added = per_interface(d) && seen.is_none() && mode == Mode::Apply;
                     if d.timed()
@@ -1237,7 +1326,7 @@ impl<B: Backend> Engine<B> {
                     self.last_ok.insert(key, now);
                 }
                 SetCheck::Failed(r) => {
-                    all_ok = false;
+                    tables_ok = false;
                     rep.pending.push(format!("set:{name}:{r}"));
                 }
             }
@@ -1266,7 +1355,7 @@ impl<B: Backend> Engine<B> {
         // not advanced. The filter can still use its bounded subnet cache.
         let addresses_read = if self.desired.redirect.is_empty() {
             if interfaces.iter().any(|(_, m)| *m != FwMode::Off) || !dns6.is_empty() {
-                self.ensure_addrs(now, mode != Mode::Reassert, &mut rep.pending);
+                self.ensure_addrs(now, force_nat, &mut rep.pending);
             }
             false
         } else {
@@ -1276,7 +1365,7 @@ impl<B: Backend> Engine<B> {
             let table = match self.read(f, TableName::Filter) {
                 Ok(t) => t,
                 Err(code) => {
-                    all_ok = false;
+                    tables_ok = false;
                     rep.pending.push(format!("save{}:{code}", f.digit()));
                     self.unverified(
                         f,
@@ -1303,6 +1392,7 @@ impl<B: Backend> Engine<B> {
             // Write, then read back to verify: UniFi may have changed the chain in between.
             for _ in 0..2 {
                 let Some(text) = last.restore.clone() else { break };
+                restored = true;
                 if let Err(e) = self.b.restore(f, &text) {
                     rep.pending.push(format!("restore{}:{}", f.digit(), e.code()));
                     // A failed restore (a timeout, say) may still have committed: the layout is
@@ -1334,7 +1424,7 @@ impl<B: Backend> Engine<B> {
                 }
             }
             if !last.all_ok() || last.restore.is_some() {
-                all_ok = false;
+                tables_ok = false;
             }
             rep.pending.extend(last.problems.iter().cloned());
             let final_state: HashMap<&Obj, ObjState> = last.states.iter().map(|(o, s)| (o, *s)).collect();
@@ -1366,7 +1456,7 @@ impl<B: Backend> Engine<B> {
             if let Some(why) = unverified {
                 // Nothing read in this pass describes the table any more: none of it is reported,
                 // only that the family is unverified, until a read succeeds.
-                all_ok = false;
+                tables_ok = false;
                 self.unverified(f, why);
                 continue;
             }
@@ -1394,14 +1484,18 @@ impl<B: Backend> Engine<B> {
             self.drop_stale_pair_sets(&pairs);
         }
 
-        // Picket's own objects decide rules_ok (rule presence, edge-firewall.md §4 `status`); a
-        // pending `persist` and the redirect and DNSFILTER reads only add pending steps and
-        // conditions (picket_api::helper::ApplyResponse::rules_ok).
-        rep.rules_ok = all_ok && rep.pending.is_empty();
+        // Picket's own objects decide rules_ok (rule presence in `status`); a pending `persist` and
+        // the redirect and DNSFILTER reads only add pending steps and conditions.
+        rep.rules_ok = !self.disabled && tables_ok && rep.pending.is_empty();
         if self.persist_due {
             rep.pending.push("persist".into());
         }
-        self.check_nat(now, mode != Mode::Reassert, addresses_read, &mut rep.pending);
+        restored |= self.check_nat(now, force_nat, addresses_read, &mut rep.pending);
+        self.last_pass_restored = restored;
+        // An incomplete `disable` (jumps still seen on read-back) clears `tables_ok` even when
+        // `pending` is empty, keeping the 2 s retry interval until removal is confirmed.
+        self.last_settled =
+            tables_ok && rep.pending.is_empty() && !self.persist_due && !self.bypass_unsettled;
         let cond = self.conditions();
         rep.conditions = cond.clone();
 
@@ -1454,25 +1548,223 @@ pub enum Cmd {
     Disable(oneshot::Sender<ApplyResponse>),
     Enable(oneshot::Sender<ApplyResponse>),
     DnsBypass(bool, oneshot::Sender<ApplyResponse>),
-    /// Run a pass soon (inotify on UniFi's state file, or an `ensure` that found no set).
+    /// Coalesced wake for external triggers stored in [`Shared::take_wake`].
     Trigger,
     Shutdown(oneshot::Sender<()>),
 }
 
-/// The engine thread: commands, triggers and the 2 s re-assert. Runs until `Shutdown` or until
-/// every sender is gone; writes the snapshot on the way out.
-pub fn run<B: Backend>(mut engine: Engine<B>, rx: Receiver<Cmd>) {
+fn table_interval(watch_healthy: bool, settled: bool) -> Duration {
+    if watch_healthy && settled {
+        HEALTHY_REASSERT
+    } else {
+        REASSERT
+    }
+}
+
+/// Pure deadline schedule for the engine thread: separates fast 2 s netlink set checks from
+/// full table passes (10 s healthy backstop when the lock watcher is active, 2 s fallback
+/// otherwise), debounces xtables lock bursts, keeps UniFi state-file follow-ups, and prevents
+/// self-restore spin loops without dropping concurrent writes.
+#[derive(Debug)]
+struct Schedule {
+    next_sets: Instant,
+    next_table: Instant,
+    lock_first: Option<Instant>,
+    lock_due: Option<Instant>,
+    state_due: Option<Instant>,
+    state_follow_up: Option<Instant>,
+    immediate_due: Option<Instant>,
+    last_table_end: Instant,
+    last_self_restore: Option<Instant>,
+}
+
+impl Schedule {
+    fn new(now: Instant, watch_healthy: bool, settled: bool, startup_restored: bool) -> Self {
+        let table_period = table_interval(watch_healthy, settled);
+        Self {
+            next_sets: now + REASSERT,
+            next_table: now + table_period,
+            lock_first: None,
+            lock_due: None,
+            state_due: None,
+            state_follow_up: None,
+            immediate_due: None,
+            last_table_end: now,
+            last_self_restore: startup_restored.then_some(now),
+        }
+    }
+
+    fn apply_wake(&mut self, bits: u8, now: Instant) {
+        if bits == 0 {
+            return;
+        }
+        let min_next = self.last_table_end + MIN_GAP;
+        if bits & (WAKE_FAST | WAKE_WATCH_EVENT) != 0 {
+            let due = now.max(min_next);
+            self.immediate_due = Some(self.immediate_due.map_or(due, |d| d.min(due)));
+        }
+        if bits & WAKE_STATE != 0 {
+            let soon = (now + STATE_DEBOUNCE).max(min_next);
+            self.state_due = Some(self.state_due.map_or(soon, |d| d.min(soon)));
+            self.state_follow_up = Some(soon + STATE_FOLLOW_UP);
+        }
+        if bits & WAKE_LOCK != 0 {
+            if self
+                .last_self_restore
+                .is_some_and(|t| now.saturating_duration_since(t) <= SELF_RESTORE_WINDOW)
+            {
+                // Our own restore just released the lock: verify at REASSERT (2 s) rather than
+                // spinning on immediate debounces or deferring a concurrent foreign write to 10 s.
+                self.next_table = self.next_table.min(self.next_sets.max(min_next));
+            } else {
+                let first = *self.lock_first.get_or_insert(now);
+                let debounced = (now + LOCK_DEBOUNCE).min(first + LOCK_MAX_WAIT);
+                self.lock_due = Some(debounced.max(min_next));
+            }
+        }
+    }
+
+    fn has_due_trigger(&self, now: Instant) -> bool {
+        self.next_trigger_due().is_some_and(|d| d <= now)
+    }
+
+    fn table_due(&self, now: Instant) -> bool {
+        now >= self.next_table
+    }
+
+    fn next_trigger_due(&self) -> Option<Instant> {
+        [
+            self.lock_due,
+            self.state_due,
+            self.state_follow_up,
+            self.immediate_due,
+        ]
+        .into_iter()
+        .flatten()
+        .min()
+    }
+
+    fn next_deadline(&self) -> Instant {
+        let periodic = self.next_sets.min(self.next_table);
+        self.next_trigger_due().map_or(periodic, |t| periodic.min(t))
+    }
+
+    fn on_table_pass_done(
+        &mut self,
+        start: Instant,
+        end: Instant,
+        restored: bool,
+        settled: bool,
+        watch_healthy: bool,
+        from_command: bool,
+    ) {
+        self.last_table_end = end;
+        self.last_self_restore = restored.then_some(end);
+        let min_next = end + MIN_GAP;
+        if self.lock_due.is_some_and(|d| d <= start) {
+            self.lock_first = None;
+            self.lock_due = None;
+        } else if let Some(d) = self.lock_due.as_mut() {
+            *d = (*d).max(min_next);
+        }
+        if self.state_due.is_some_and(|d| d <= start) {
+            self.state_due = None;
+        } else if let Some(d) = self.state_due.as_mut() {
+            *d = (*d).max(min_next);
+        }
+        if self.state_follow_up.is_some_and(|d| d <= start) {
+            self.state_follow_up = None;
+        } else if let Some(d) = self.state_follow_up.as_mut() {
+            *d = (*d).max(min_next);
+        }
+        if self.immediate_due.is_some_and(|d| d <= start) {
+            self.immediate_due = None;
+        } else if let Some(d) = self.immediate_due.as_mut() {
+            *d = (*d).max(min_next);
+        }
+        let period = table_interval(watch_healthy, settled);
+        self.next_sets = if from_command {
+            end + REASSERT
+        } else {
+            (start + REASSERT).max(min_next)
+        };
+        self.next_table = if from_command {
+            end + period
+        } else {
+            (start + period).max(min_next)
+        };
+    }
+
+    fn on_sets_tick_done(&mut self, start: Instant, end: Instant) {
+        self.next_sets = (start + REASSERT).max(end + MIN_GAP);
+    }
+}
+
+/// Runs a command that may execute a full table pass. Re-arms any unhealthy lock watcher *before*
+/// the pass so a write between the table read and re-arming is never hidden for 10 s, and leaves
+/// `sched` untouched if the command returned early without running a pass (e.g. a refused `apply`).
+fn run_command_pass<B: Backend>(
+    engine: &mut Engine<B>,
+    watcher: &mut Option<LockWatch>,
+    sched: &mut Schedule,
+    run: impl FnOnce(&mut Engine<B>) -> (ApplyResponse, bool),
+) -> ApplyResponse {
+    let start = Instant::now();
+    let armed_before = watcher.as_mut().is_some_and(LockWatch::maintain);
+    let (resp, ran_pass) = run(engine);
+    if ran_pass {
+        let end = Instant::now();
+        let watch_healthy = armed_before && watcher.as_ref().is_some_and(LockWatch::is_healthy);
+        sched.on_table_pass_done(
+            start,
+            end,
+            engine.last_pass_restored(),
+            engine.settled(),
+            watch_healthy,
+            true,
+        );
+    }
+    resp
+}
+
+/// The engine thread without a lock watcher (2 s table re-asserts). Runs until `Shutdown` or
+/// until every sender is gone; writes the snapshot on the way out.
+pub fn run<B: Backend>(engine: Engine<B>, rx: Receiver<Cmd>) {
+    run_with_watcher(engine, rx, None);
+}
+
+/// The engine thread: commands, coalesced watcher triggers, 2 s set checks and the periodic table
+/// backstop (10 s while `watcher` is healthy and rules are settled, 2 s otherwise).
+///
+/// Stops on `Cmd::Shutdown`, or on channel disconnect when `watcher` is `None` (a live
+/// [`LockWatch`] retains a sender clone for inotify callbacks, so callers with a watcher stop
+/// the loop via `Cmd::Shutdown`).
+pub fn run_with_watcher<B: Backend>(
+    mut engine: Engine<B>,
+    rx: Receiver<Cmd>,
+    mut watcher: Option<LockWatch>,
+) {
     let close = CloseOnExit::new(rx, engine.shared.clone());
     let rx = &close.rx;
-    let mut next = Instant::now() + REASSERT;
-    let mut follow_up: Option<Instant> = None;
-    let mut last_end = Instant::now();
+    let init_healthy = watcher.as_ref().is_some_and(LockWatch::is_healthy);
+    let mut sched = Schedule::new(
+        Instant::now(),
+        init_healthy,
+        engine.settled(),
+        engine.last_pass_restored(),
+    );
     loop {
+        let bits = engine.shared.take_wake();
+        if bits != 0 {
+            sched.apply_wake(bits, Instant::now());
+        }
         // The newest socket apply, ahead of the next command: when the queue was full its wake
         // was dropped, and the commands still queued bring the engine back here.
         let applied = match engine.shared.take_apply() {
             Some(p) => {
-                let response = engine.apply_desired(*p.desired);
+                let response = run_command_pass(&mut engine, &mut watcher, &mut sched, |e| {
+                    e.apply_desired(*p.desired)
+                });
                 for w in p.waiters {
                     #[expect(
                         clippy::let_underscore_must_use,
@@ -1480,8 +1772,6 @@ pub fn run<B: Backend>(mut engine: Engine<B>, rx: Receiver<Cmd>) {
                     )]
                     let _ = w.send(response.clone());
                 }
-                last_end = Instant::now();
-                next = last_end + REASSERT;
                 true
             }
             None => false,
@@ -1494,7 +1784,12 @@ pub fn run<B: Backend>(mut engine: Engine<B>, rx: Receiver<Cmd>) {
             for _ in 0..=CMD_QUEUE {
                 match rx.try_recv() {
                     Ok(Cmd::ApplyPending) => {}
-                    Ok(Cmd::Trigger) => on_trigger(&mut next, &mut follow_up, last_end),
+                    Ok(Cmd::Trigger) => {
+                        let bits = engine.shared.take_wake();
+                        if bits != 0 {
+                            sched.apply_wake(bits, Instant::now());
+                        }
+                    }
                     Ok(cmd) => {
                         got = Ok(cmd);
                         break;
@@ -1508,43 +1803,37 @@ pub fn run<B: Backend>(mut engine: Engine<B>, rx: Receiver<Cmd>) {
             }
             got
         } else {
-            rx.recv_timeout(
-                follow_up
-                    .map_or(next, |f| f.min(next))
-                    .saturating_duration_since(Instant::now()),
-            )
+            rx.recv_timeout(sched.next_deadline().saturating_duration_since(Instant::now()))
         };
         match got {
-            Ok(Cmd::ApplyPending) => {}
+            Ok(Cmd::ApplyPending) | Ok(Cmd::Trigger) => {}
             Err(RecvTimeoutError::Timeout) if applied => {}
             Ok(Cmd::Disable(tx)) => {
+                let resp = run_command_pass(&mut engine, &mut watcher, &mut sched, |e| (e.disable(), true));
                 #[expect(
                     clippy::let_underscore_must_use,
                     reason = "best-effort channel send; receiver may have dropped"
                 )]
-                let _ = tx.send(engine.disable());
-                last_end = Instant::now();
-                next = last_end + REASSERT;
+                let _ = tx.send(resp);
             }
             Ok(Cmd::Enable(tx)) => {
+                let resp = run_command_pass(&mut engine, &mut watcher, &mut sched, |e| (e.enable(), true));
                 #[expect(
                     clippy::let_underscore_must_use,
                     reason = "best-effort channel send; receiver may have dropped"
                 )]
-                let _ = tx.send(engine.enable());
-                last_end = Instant::now();
-                next = last_end + REASSERT;
+                let _ = tx.send(resp);
             }
             Ok(Cmd::DnsBypass(on, tx)) => {
+                let resp = run_command_pass(&mut engine, &mut watcher, &mut sched, |e| {
+                    (e.dns_bypass(on), true)
+                });
                 #[expect(
                     clippy::let_underscore_must_use,
                     reason = "best-effort channel send; receiver may have dropped"
                 )]
-                let _ = tx.send(engine.dns_bypass(on));
-                last_end = Instant::now();
-                next = last_end + REASSERT;
+                let _ = tx.send(resp);
             }
-            Ok(Cmd::Trigger) => on_trigger(&mut next, &mut follow_up, last_end),
             Ok(Cmd::Shutdown(tx)) => {
                 engine.shutdown();
                 #[expect(
@@ -1556,12 +1845,32 @@ pub fn run<B: Backend>(mut engine: Engine<B>, rx: Receiver<Cmd>) {
             }
             Err(RecvTimeoutError::Timeout) => {
                 let start = Instant::now();
-                if follow_up.is_some_and(|f| f <= start) {
-                    follow_up = None;
+                let trigger_due = sched.has_due_trigger(start);
+                let table_due = sched.table_due(start);
+                let watch_healthy = watcher.as_mut().is_some_and(|w| {
+                    if trigger_due || table_due || !w.is_healthy() {
+                        w.maintain()
+                    } else {
+                        w.is_healthy()
+                    }
+                });
+                let need_full =
+                    trigger_due || table_due || !watch_healthy || !engine.settled() || !engine.sets_tick();
+                if need_full {
+                    let _ = engine.pass_with_nat(Mode::Reassert, trigger_due);
+                    let end = Instant::now();
+                    let still_healthy = watch_healthy && watcher.as_ref().is_some_and(LockWatch::is_healthy);
+                    sched.on_table_pass_done(
+                        start,
+                        end,
+                        engine.last_pass_restored(),
+                        engine.settled(),
+                        still_healthy,
+                        false,
+                    );
+                } else {
+                    sched.on_sets_tick_done(start, Instant::now());
                 }
-                engine.pass(Mode::Reassert);
-                last_end = Instant::now();
-                next = (start + REASSERT).max(last_end + MIN_GAP);
             }
             Err(RecvTimeoutError::Disconnected) => {
                 engine.shutdown();
@@ -1573,14 +1882,6 @@ pub fn run<B: Backend>(mut engine: Engine<B>, rx: Receiver<Cmd>) {
 
 /// The engine's command queue (`sync_channel` in main).
 pub const CMD_QUEUE: usize = 16;
-
-/// UniFi may write its state file before or after it rewrites the chains: look now and again a
-/// second later.
-fn on_trigger(next: &mut Instant, follow_up: &mut Option<Instant>, last_end: Instant) {
-    let soon = (Instant::now() + Duration::from_millis(100)).max(last_end + MIN_GAP);
-    *next = (*next).min(soon);
-    *follow_up = Some(soon + Duration::from_secs(1));
-}
 
 /// However the engine thread ends (shutdown, every sender gone, or a panic): close the queue
 /// first, then free a waiting apply. A socket apply arriving after that finds the queue closed
@@ -1677,5 +1978,83 @@ mod tests {
         c.local_dst = v4.into_iter().chain(v6).collect();
         let bytes = serde_json::to_vec(&c).unwrap().len();
         assert!(bytes < picket_api::helper::MAX_FRAME / 2, "{bytes} bytes");
+    }
+
+    #[test]
+    fn schedule_separates_set_ticks_and_healthy_table_backstop() {
+        let t0 = Instant::now();
+        let mut s = Schedule::new(t0, true, true, false);
+        assert_eq!(s.next_sets, t0 + REASSERT);
+        assert_eq!(s.next_table, t0 + HEALTHY_REASSERT);
+        assert_eq!(s.next_deadline(), t0 + REASSERT);
+        assert!(!s.table_due(t0 + REASSERT));
+        s.on_sets_tick_done(t0 + REASSERT, t0 + REASSERT + Duration::from_millis(1));
+        assert_eq!(s.next_sets, t0 + REASSERT * 2);
+        assert!(!s.table_due(t0 + REASSERT * 4));
+        assert!(s.table_due(t0 + HEALTHY_REASSERT));
+        // Unhealthy watch or unsettled rules drop immediately to 2 s.
+        let degraded = Schedule::new(t0, false, true, false);
+        assert_eq!(degraded.next_table, t0 + REASSERT);
+        let unsettled = Schedule::new(t0, true, false, false);
+        assert_eq!(unsettled.next_table, t0 + REASSERT);
+    }
+
+    #[test]
+    fn schedule_debounces_lock_bursts_and_caps_wait() {
+        let t0 = Instant::now();
+        let mut s = Schedule::new(t0, true, true, false);
+        let burst_start = t0 + Duration::from_secs(3);
+        s.apply_wake(WAKE_LOCK, burst_start);
+        assert_eq!(s.lock_due, Some(burst_start + LOCK_DEBOUNCE));
+        // Further closes push the deadline forward...
+        s.apply_wake(WAKE_LOCK, burst_start + Duration::from_millis(100));
+        assert_eq!(
+            s.lock_due,
+            Some(burst_start + Duration::from_millis(100) + LOCK_DEBOUNCE)
+        );
+        // ...but never past LOCK_MAX_WAIT from the first close in the burst.
+        s.apply_wake(WAKE_LOCK, burst_start + Duration::from_millis(400));
+        assert_eq!(s.lock_due, Some(burst_start + LOCK_MAX_WAIT));
+        assert!(!s.has_due_trigger(burst_start + Duration::from_millis(499)));
+        assert!(s.has_due_trigger(burst_start + LOCK_MAX_WAIT));
+        let pass_start = burst_start + LOCK_MAX_WAIT;
+        let pass_end = pass_start + Duration::from_millis(20);
+        s.on_table_pass_done(pass_start, pass_end, false, true, true, false);
+        assert_eq!(s.lock_due, None);
+        assert_eq!(s.lock_first, None);
+    }
+
+    #[test]
+    fn schedule_handles_self_restore_without_spinning_or_ten_second_deferral() {
+        let t0 = Instant::now();
+        let mut s = Schedule::new(t0, true, true, true);
+        // Lock close right after our own restore: schedules verification at REASSERT (2 s), not
+        // an immediate debounced pass and not deferred to HEALTHY_REASSERT (10 s).
+        s.apply_wake(WAKE_LOCK, t0 + Duration::from_millis(5));
+        assert_eq!(s.lock_due, None);
+        assert_eq!(s.next_table, t0 + REASSERT);
+        // A lock close past SELF_RESTORE_WINDOW debounces normally (still respecting MIN_GAP).
+        let foreign = t0 + SELF_RESTORE_WINDOW + Duration::from_millis(50);
+        s.apply_wake(WAKE_LOCK, foreign);
+        assert_eq!(s.lock_due, Some((foreign + LOCK_DEBOUNCE).max(t0 + MIN_GAP)));
+        // Watch-loss/overflow events never get deferred by SELF_RESTORE_WINDOW.
+        let mut s2 = Schedule::new(t0, true, true, true);
+        s2.apply_wake(WAKE_WATCH_EVENT, t0 + Duration::from_millis(5));
+        assert_eq!(s2.immediate_due, Some(t0 + MIN_GAP));
+    }
+
+    #[test]
+    fn schedule_preserves_state_follow_up_and_enforces_min_gap() {
+        let t0 = Instant::now();
+        let mut s = Schedule::new(t0, true, true, false);
+        let at = t0 + Duration::from_secs(3);
+        s.apply_wake(WAKE_STATE, at);
+        assert_eq!(s.state_due, Some(at + STATE_DEBOUNCE));
+        assert_eq!(s.state_follow_up, Some(at + STATE_DEBOUNCE + STATE_FOLLOW_UP));
+        // Running the initial pass clears state_due but keeps the +1 s follow-up.
+        let start = at + STATE_DEBOUNCE;
+        s.on_table_pass_done(start, start + Duration::from_millis(10), false, true, true, false);
+        assert_eq!(s.state_due, None);
+        assert_eq!(s.state_follow_up, Some(at + STATE_DEBOUNCE + STATE_FOLLOW_UP));
     }
 }
