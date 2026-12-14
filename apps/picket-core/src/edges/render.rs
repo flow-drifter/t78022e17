@@ -692,18 +692,19 @@ pub fn keep(
         .ok_or_else(|| RenderError::UnknownEdge(edge_id.into()))?;
     let mut config = config;
     suspend_networks(&mut config, edge, state);
-    // A key rotated meanwhile goes out with this config: its revision with it, while the config
-    // still names the controller in force as it is.
+    // A key rotated meanwhile goes out with this config, and gives the controller a new
+    // generation: both go into it, while it still names the controller in force as it is.
     if let Some(held) = config.unifi.controller.as_mut()
+        && let Some(now) = state.unifi_controller.as_ref()
         && let Some(revision) = api_key_revision(held, state)
-        && state.unifi_controller.as_ref().is_some_and(|now| {
-            *held
-                == picket_api::unifi::ControllerConfig {
-                    api_key_revision: held.api_key_revision.clone(),
-                    ..now.clone()
-                }
-        })
+        && *held
+            == (picket_api::unifi::ControllerConfig {
+                generation: held.generation.clone(),
+                api_key_revision: held.api_key_revision.clone(),
+                ..now.clone()
+            })
     {
+        held.generation.clone_from(&now.generation);
         held.api_key_revision = revision;
     }
     finish(edge, config, targets, state)
@@ -1742,18 +1743,25 @@ mod tests {
         s.unifi_controller = Some(controller.clone());
         s.secrets.insert("unifi".into(), value("r1"));
         let old = render(&m, "e-01", &s).unwrap();
-        let revision = |s: &EdgeState| {
+        let held = |s: &EdgeState| {
             let held = keep(&m, "e-01", old.config.clone(), Targets::default(), s).unwrap();
             assert_eq!(held.secrets["unifi"], "r2");
-            held.config.unifi.controller.unwrap().api_key_revision
+            let c = held.config.unifi.controller.unwrap();
+            (c.generation, c.api_key_revision)
         };
-        s.secrets.insert("unifi".into(), value("r2"));
-        assert_eq!(revision(&s), "r2");
-        s.unifi_controller = Some(picket_api::unifi::ControllerConfig {
+        // Setting the key's secret also gives the controller a new generation.
+        let rotated = picket_api::unifi::ControllerConfig {
             generation: "g2".into(),
             ..controller
+        };
+        s.secrets.insert("unifi".into(), value("r2"));
+        s.unifi_controller = Some(rotated.clone());
+        assert_eq!(held(&s), ("g2".into(), "r2".into()));
+        s.unifi_controller = Some(picket_api::unifi::ControllerConfig {
+            url: "https://192.0.2.2".into(),
+            ..rotated
         });
-        assert_eq!(revision(&s), "r1", "another controller's key");
+        assert_eq!(held(&s), ("g1".into(), "r1".into()), "another controller's key");
     }
 
     #[test]

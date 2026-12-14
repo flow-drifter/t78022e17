@@ -186,11 +186,7 @@ fn protect(net: impl Into<String>, proto: Option<&str>, port: Option<u16>, why: 
 
 /// The controller's address when its URL names one: `https://<ip>[:port]`.
 fn controller_addr(url: &str) -> Option<SocketAddr> {
-    // The scheme is case-insensitive, as the controller client reads it.
-    let (scheme, rest) = url.trim().split_once("://")?;
-    if !scheme.eq_ignore_ascii_case("https") {
-        return None;
-    }
+    let rest = url.strip_prefix("https://")?;
     let authority = rest.split(['/', '?', '#']).next()?;
     if let Ok(a) = authority.parse::<SocketAddr>() {
         return Some(a);
@@ -355,13 +351,6 @@ mod tests {
         );
         assert!(has("203.0.113.0/24", Some("tcp"), 443), "the setting's own");
         assert_eq!(r.management, vec![core, "192.0.2.50:22".parse().unwrap()]);
-        // The scheme's case doesn't matter, as to the controller client.
-        for (url, addr) in [
-            ("HTTPS://192.0.2.1:8443", "192.0.2.1:8443"),
-            ("https://[2001:db8::1]/", "[2001:db8::1]:443"),
-        ] {
-            assert_eq!(controller_addr(url), Some(addr.parse().unwrap()), "{url}");
-        }
         // A controller by name isn't an address to protect.
         cfg.unifi.controller = Some(crate::unifi::ControllerConfig {
             url: "https://unifi.example".into(),

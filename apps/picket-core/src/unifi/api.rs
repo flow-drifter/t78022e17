@@ -123,7 +123,8 @@ pub fn check_controller(b: &ControllerBody, model: &Model, now: &str) -> CoreRes
     if !model.edges.contains_key(&b.edge) {
         return bad(format!("edge: no edge {:?}", b.edge));
     }
-    match url::Url::parse(&b.url) {
+    // Kept as the parser writes it: every reader of it then sees the same host and port.
+    let url = match url::Url::parse(&b.url) {
         Ok(u)
             if u.scheme() == "https"
                 && u.host_str().is_some_and(|h| !h.is_empty())
@@ -131,9 +132,12 @@ pub fn check_controller(b: &ControllerBody, model: &Model, now: &str) -> CoreRes
                 && u.password().is_none()
                 && u.query().is_none()
                 && u.fragment().is_none()
-                && matches!(u.path(), "" | "/") => {}
+                && matches!(u.path(), "" | "/") =>
+        {
+            u.as_str().trim_end_matches('/').to_owned()
+        }
         _ => return bad("url: https://<host>[:port], without a path, credentials or query".into()),
-    }
+    };
     if !model.secrets.contains_key(&b.api_key_secret) {
         return bad(format!(
             "api_key_secret: no secret {:?} (set it with PUT secrets/{{name}} first)",
@@ -170,7 +174,7 @@ pub fn check_controller(b: &ControllerBody, model: &Model, now: &str) -> CoreRes
     Ok(Controller {
         generation: String::new(),
         edge: b.edge.clone(),
-        url: b.url.trim_end_matches('/').to_owned(),
+        url,
         api_key_secret: b.api_key_secret.clone(),
         trust_store: b.trust_store.clone(),
         pin_sha256: b.pin_sha256.clone(),

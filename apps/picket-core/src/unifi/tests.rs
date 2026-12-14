@@ -515,6 +515,18 @@ fn controller_bodies_are_checked() {
     };
     let c = check_controller(&ok, &m, "now").unwrap();
     assert_eq!((c.refresh_s, c.max_age_s), (300, 86_400));
+    for (url, kept) in [
+        ("https://192.0.2.1/", "https://192.0.2.1"),
+        ("HTTPS://192.0.2.1.:8443", "https://192.0.2.1:8443"),
+        ("https://[2001:DB8::1]:443", "https://[2001:db8::1]"),
+        ("https://Console.example", "https://console.example"),
+    ] {
+        let b = ControllerBody {
+            url: url.into(),
+            ..ok.clone()
+        };
+        assert_eq!(check_controller(&b, &m, "now").unwrap().url, kept);
+    }
     for bad in [
         ControllerBody {
             url: "http://192.168.1.1".into(),
