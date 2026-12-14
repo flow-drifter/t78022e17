@@ -44,7 +44,7 @@ function columns(usage: ReturnType<typeof useProfileUsage>["data"], edge?: strin
             <ShieldCheckIcon className="size-5" aria-hidden />
           </span>
           <span>
-            <Link to="/profiles/$profileId" params={{ profileId: p.id ?? "" }} search={{ tab: "protection" }}
+            <Link to="/profiles/$profileId" params={{ profileId: p.id ?? "" }} search={{}}
               className="font-semibold hover:underline" onClick={e => e.stopPropagation()}>
               <SafeText>{p.name || p.id}</SafeText>
             </Link>
@@ -153,7 +153,7 @@ export function ProfilesPage() {
               label="Profiles"
               columns={columns(usage.data, edge)}
               rows={list}
-              onRowClick={p => void navigate({ to: "/profiles/$profileId", params: { profileId: p.id ?? "" }, search: { tab: "protection" } })}
+              onRowClick={p => void navigate({ to: "/profiles/$profileId", params: { profileId: p.id ?? "" }, search: {} })}
               rowKey={(p) => p.id ?? ""}
               rowLabel={(p) => p.name || p.id || ""}
               empty={

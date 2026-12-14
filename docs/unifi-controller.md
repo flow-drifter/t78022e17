@@ -1,6 +1,11 @@
 # Connecting UniFi Network
 
-Use one designated Picket edge for the controller. Other edges receive their
+If your UniFi gateway runs both Picket Edge and UniFi Network, choose that
+gateway as the designated edge and use its existing console URL. The UniFi
+connection lets Picket read inventory and, if enabled, send changes through
+the UniFi API. Both applications can run on the same gateway.
+
+Other edges receive their
 own assignments over their authenticated connections to Core. Changing the
 profile itself affects every edge using it. Changing a binding affects the
 selected edge and site. Changing a membership in UniFi affects every consumer
@@ -12,7 +17,7 @@ of that object, including other applications.
    resolve its hostname while local DNS is unavailable. Avoid a resolver that
    depends on this integration starting first.
 2. Use a read-only API key for initial setup. Save the key in Picket’s secret
-   store. In **Networks → Controller settings**, select the designated edge,
+   store. In **Networks → UniFi connection**, select the designated edge,
    provide the console URL and select the saved key.
 3. Verify the console certificate. Use a trust store for a private CA or a
    SHA-256 fingerprint for a specific certificate. Check the fingerprint

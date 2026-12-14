@@ -34,6 +34,7 @@ describe("the profiles collection", () => {
     const kids = within(table).getByRole("link", { name: "Kids" }).closest("tr")!;
     await waitFor(() => expect(kids).toHaveTextContent("2 assignments"), T);
     expect(kids).toHaveTextContent("2 edges");
+    expect(within(kids).getByRole("link", { name: "Kids" })).toHaveAttribute("href", "/profiles/kids");
     await userEvent.setup().click(within(kids).getByRole("button", { name: "More about Kids" }));
     const detail = kids.nextElementSibling as HTMLElement;
     expect(detail).toHaveTextContent("north · Classroom, south · Tablets");

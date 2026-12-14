@@ -884,6 +884,9 @@ test("Protect lists and their editors fit a phone and keep the chosen device in 
   }
   await open(page, "/profiles");
   await page.getByRole("link", { name: "Default", exact: true }).click();
+  await page.getByRole("heading", { name: "Who gets this profile", exact: true }).waitFor();
+  await fits();
+  await page.getByRole("tab", { name: "Protection", exact: true }).click();
   await page.getByRole("heading", { name: "Block bundles", exact: true }).waitFor();
   await page.getByRole("combobox", { name: "Blocked reply", exact: true }).waitFor();
   await page.getByRole("heading", { name: "Used on 2 edges" }).waitFor();

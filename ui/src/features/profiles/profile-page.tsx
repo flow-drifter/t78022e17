@@ -286,7 +286,7 @@ export function NewProfilePage() {
       <PageHeader
         title="New profile"
         crumbs={[{ label: "Profiles", to: "/profiles" }, { label: "New profile" }]}
-        description="A profile is the protection a set of devices gets. It reaches no device until a client entry assigns it, it is made the default, or a device uses its DoH URL or DoT name."
+        description="Choose how this profile handles DNS. Assign it in Networks through a UniFi network, client group or device tag. Standalone edges use their own assignments."
       />
       {search.from ? (
         <QueryView query={{ data: source ?? (copy.error ? undefined : copy.data), isPending: copy.isPending, error: source ? null : copy.error, refetch: copy.refetch }} what="The profile to copy" rows={6}>

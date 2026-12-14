@@ -34,8 +34,8 @@ export function ControllerPage() {
   const controller = status.data?.controller;
   return (
     <div className="space-y-4">
-      <PageHeader title="UniFi controller" crumbs={[{ label: "Networks", to: "/networks" }, { label: "Controller" }]}
-        description="One edge connects to UniFi for every site. Start with read-only access and verify the controller before allowing changes." />
+      <PageHeader title="UniFi connection" crumbs={[{ label: "Networks", to: "/networks" }, { label: "UniFi connection" }]}
+        description="Picket reads networks, devices and groups from UniFi Network. If it runs on the same gateway as Picket Edge, select that edge and use the gateway’s console URL." />
       <QueryView query={status} what="Controller status">
         {(data) => (
           <Panel title="Connection" description={connectionLabel(!!controller, data.last_read?.complete)}>
@@ -89,11 +89,11 @@ function ControllerForm({ initial }: { initial?: ControllerView | null }) {
     (draft.pin_sha256 ?? null) !== (initial.pin_sha256 ?? null));
   const update = (fields: Partial<ControllerBody>) => { disconnect.reset(); save.reset(); setDraft({ ...draft, ...fields }); };
   return (
-    <Panel title="Controller access">
+    <Panel title="Access to UniFi Network">
       <form className="space-y-4" onSubmit={(event) => { event.preventDefault(); save.mutate(); }}>
         <fieldset disabled={save.isPending || disconnect.isPending} className="space-y-4">
           <FieldGrid>
-            <Field label="Designated edge" required>
+            <Field label="Designated edge" help="One edge reads UniFi for all sites and sends any changes you allow." required>
               {(c) => <IdSelect {...c} value={draft.edge || null} onChange={(edge) => update({ edge: edge ?? "" })}
                 options={(edges.data ?? []).map((e) => ({ value: e.id ?? "", label: e.name || e.id }))} />}
             </Field>

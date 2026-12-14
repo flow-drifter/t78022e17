@@ -54,11 +54,11 @@ export function InventoryHeader({ title, description }: { title: string; descrip
       <PageHeader title={title} description={description} actions={
         <>
           <EdgeSelector className="w-40" value={edge ?? "all"} onChange={(value) => change(value === "all" ? undefined : value)} />
-          <Button variant="ghost" asChild><Link to="/networks/controller">Controller settings</Link></Button>
+          <Button variant="ghost" asChild><Link to="/networks/controller">UniFi connection</Link></Button>
         </>
       } />
       {status.error && <p role="alert">Cannot verify controller status. {errorMessage(status.error)}</p>}
-      {status.data && !controller && <p>No controller configured. Connect a controller to read UniFi inventory.</p>}
+      {status.data && !controller && <p>Set up the UniFi connection to read networks and devices from your console.</p>}
       {error && <p role="alert"><SafeText>{error.detail ?? error.code}</SafeText></p>}
       {controller && !status.isError && (
         <details className="space-y-2 text-small">
