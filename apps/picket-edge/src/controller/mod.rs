@@ -22,7 +22,8 @@
 //!   `applied.controller_writes` until the manifest drops them. A write asked under another
 //!   controller generation than the config in force waits (core's manifest can run ahead of the
 //!   config); one needing a capability or role the last complete read didn't find fails without
-//!   a request. A write is marked as started in
+//!   a request. Core's grant is confirmed afresh right before each write request ([`may_write`]).
+//!   A write is marked as started in
 //!   `state.json` before its request goes out: one the edge stopped during is reported
 //!   `interrupted`, never sent again.
 //! - **Topology** ([`topology`]): after a complete read, in the same pass, each site's
@@ -123,6 +124,18 @@ impl Controller {
         self.requests.load_full()
     }
 
+    /// A reply without policy (release-only) supersedes the last manifest: its grant goes, the
+    /// rest stays as it was.
+    pub fn withdraw(&self) {
+        let r = self.requests.load_full();
+        if r.authority.is_some() {
+            self.set_requests(ControllerRequests {
+                authority: None,
+                ..ControllerRequests::clone(&r)
+            });
+        }
+    }
+
     /// A hint that the controller changed (a webhook): read soon.
     pub fn hint(&self) {
         self.hinted.store(true, SeqCst);
@@ -203,38 +216,91 @@ fn granted(cfg: &ControllerConfig, authority: Option<&ControllerAuthority>) -> b
 
 /// Whether the edge may still write to the controller `built` names, checked right before each
 /// write request goes out: the config in force still names that controller, as `built` has it,
-/// and core's latest requests still grant writes to it. A config activated, or a grant revoked,
-/// while a pass is under way stops what is left of the pass.
-pub fn may_write(edge: &Edge, built: &ControllerConfig) -> Result<(), ControllerError> {
+/// core's latest requests still grant writes to it, and core confirms that grant now, and still
+/// asks for `write` when one is named ([`current_requests`]). A config activated, or a grant
+/// revoked, while a pass is under way stops what is left of the pass. A grant from a manifest
+/// fetched earlier is never enough on its own: an edge cut off from core, whose designation
+/// moved meanwhile, writes nothing more. A request already sent may still finish.
+pub async fn may_write(
+    edge: &Edge,
+    built: &ControllerConfig,
+    write: Option<&ControllerWrite>,
+) -> Result<(), ControllerError> {
+    let refused = |m: &str| ControllerError::new(code::WRITES_DISABLED, m);
     let active = edge.active();
     let same = active
         .config
         .as_ref()
         .and_then(|c| c.policy.unifi.controller.as_ref())
         == Some(built);
-    if same && granted(built, edge.controller.requests().authority.as_ref()) {
-        Ok(())
-    } else {
-        Err(ControllerError::new(
-            code::WRITES_DISABLED,
-            "writes to this controller aren't granted now",
-        ))
+    if !same || !granted(built, edge.controller.requests().authority.as_ref()) {
+        return Err(refused("writes to this controller aren't granted now"));
+    }
+    let now = current_requests(edge).await?;
+    if !granted(built, now.authority.as_ref()) {
+        return Err(refused("core no longer grants writes to this controller"));
+    }
+    if write.is_some_and(|w| !now.writes.contains(w)) {
+        return Err(refused("core no longer asks for this write"));
+    }
+    Ok(())
+}
+
+/// Core's controller requests as its manifest has them now, fetched for a write about to go
+/// out. A release-only reply names no config and grants nothing. No answer is `unconfirmed`.
+async fn current_requests(edge: &Edge) -> Result<ControllerRequests, ControllerError> {
+    let unconfirmed = |m: String| ControllerError::new(code::UNCONFIRMED, m);
+    let core = edge
+        .core
+        .load_full()
+        .ok_or_else(|| unconfirmed("core isn't set up".into()))?;
+    let key = picket_api::edge_api::keys::config(&edge.identity.fp_path());
+    let reply = core
+        .get_with_receipt(&key, None, crate::convergence::MAX_CONFIG)
+        .await
+        .map_err(|e| {
+            unconfirmed(format!(
+                "core couldn't confirm the grant: {}",
+                crate::diag::cap(e)
+            ))
+        })?;
+    let crate::core_client::ObjectReply::Body { bytes, .. } = reply.0 else {
+        return Err(unconfirmed("core sent no manifest".into()));
+    };
+    let v: serde_json::Value = serde_json::from_slice(&bytes)
+        .map_err(|e| unconfirmed(format!("core's manifest isn't JSON: {}", crate::diag::cap(e))))?;
+    if v.get("config").is_none_or(serde_json::Value::is_null) {
+        return Ok(ControllerRequests::default());
+    }
+    Ok(crate::convergence::requests_of(&v).controller)
+}
+
+/// [`may_write`] as the gate of one controller write.
+struct Fence<'a> {
+    edge: &'a Edge,
+    cfg: &'a ControllerConfig,
+    write: &'a ControllerWrite,
+}
+
+#[async_trait::async_trait]
+impl write::Gate for Fence<'_> {
+    async fn check(&self) -> Result<(), ControllerError> {
+        may_write(self.edge, self.cfg, Some(self.write)).await
     }
 }
 
 /// Gzip JSON of the inventory, within core's bound: one over it goes without its sites,
-/// incomplete and `truncated`.
-pub fn encode(inv: &Inventory) -> std::io::Result<Bytes> {
-    let mut json = serde_json::to_vec(inv).map_err(std::io::Error::other)?;
+/// incomplete and `truncated`, and `inv` becomes what was sent.
+pub fn encode(inv: &mut Inventory) -> std::io::Result<Bytes> {
+    let mut json = serde_json::to_vec(&*inv).map_err(std::io::Error::other)?;
     if json.len() > MAX_INVENTORY_BYTES {
-        let mut small = inv.clone();
-        small.sites.clear();
-        small.complete = false;
-        small.error = Some(ControllerError::new(
+        inv.sites.clear();
+        inv.complete = false;
+        inv.error = Some(ControllerError::new(
             code::TRUNCATED,
             format!("the read is over {MAX_INVENTORY_BYTES} bytes"),
         ));
-        json = serde_json::to_vec(&small).map_err(std::io::Error::other)?;
+        json = serde_json::to_vec(&*inv).map_err(std::io::Error::other)?;
     }
     let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
     gz.write_all(&json)?;
@@ -282,6 +348,8 @@ pub struct Worker {
     nat_backoff: Duration,
     /// The `unifi_nat` keys held.
     nat_held: BTreeSet<String>,
+    /// Write results not yet in `state.json` (a save failed): saved before any other write.
+    unsaved: BTreeMap<String, WriteResult>,
 }
 
 impl Worker {
@@ -314,6 +382,7 @@ impl Worker {
             nat_seen: None,
             nat_backoff: t.retry,
             nat_held: BTreeSet::new(),
+            unsaved: BTreeMap::new(),
         }
     }
 
@@ -475,7 +544,9 @@ impl Worker {
             self.hints.schedule(hints::Change::Mapping, now, self.t.coalesce);
         }
         let held = self.edge.assignment.held();
-        let answered = |sent_s: i64| held.as_ref().is_some_and(|h| h.lease.observed_at >= sent_s);
+        // A read in the hint's own second may have finished before the hint went: it counts
+        // only from the next second.
+        let answered = |sent_s: i64| held.as_ref().is_some_and(|h| h.lease.observed_at > sent_s);
         if self
             .hints
             .fire(now, jiff::Timestamp::now().as_second(), answered, self.t.retry)
@@ -659,6 +730,8 @@ impl Worker {
         let Some(last) = self.last.clone() else {
             self.soon();
             self.nat_due = None;
+            // Due again once a complete read is at hand, even with nothing else changed.
+            self.nat_seen = None;
             return;
         };
         let ctx = nat::Context {
@@ -747,8 +820,40 @@ impl Worker {
         }
     }
 
+    /// Saves the write results a failed save left over. True when none is left.
+    async fn save_results(&mut self) -> bool {
+        if self.unsaved.is_empty() {
+            return true;
+        }
+        let results = self.unsaved.clone();
+        let r = self
+            .edge
+            .state
+            .update_async(move |s| {
+                for (id, res) in results {
+                    s.unifi_writes_started.retain(|x| *x != id);
+                    s.applied.controller_writes.insert(id, res);
+                }
+            })
+            .await;
+        match r {
+            Ok(()) => {
+                self.unsaved.clear();
+                true
+            }
+            Err(e) => {
+                tracing::warn!("writing state.json: {}", crate::diag::cap_chain(&e));
+                false
+            }
+        }
+    }
+
     /// Makes the manifest's writes not yet acted on.
     async fn writes(&mut self, req: &ControllerRequests) {
+        // A result the controller gave is kept until it is saved, and is never made again.
+        if !self.save_results().await {
+            return;
+        }
         let Some(client) = self.client.clone() else { return };
         let Some((cfg, _)) = self.built.clone() else {
             return;
@@ -815,6 +920,12 @@ impl Worker {
                         .and_then(|l| l.sites.iter().find(|s| s.id == w.site))
                         .map(|s| s.name.clone())
                         .unwrap_or_default();
+                    // Core confirms now that it grants writes and still asks for this one;
+                    // otherwise the write waits, unmarked, for the next pass.
+                    if let Err(e) = may_write(&self.edge, &cfg, Some(w)).await {
+                        tracing::debug!(code = %e.code, "a controller write waits: {}", e.detail);
+                        break;
+                    }
                     let id = w.id.clone();
                     if let Err(e) = self
                         .edge
@@ -826,8 +937,11 @@ impl Worker {
                         continue;
                     }
                     wrote = true;
-                    let edge = &self.edge;
-                    let gate = || may_write(edge, &cfg);
+                    let gate = Fence {
+                        edge: &self.edge,
+                        cfg: &cfg,
+                        write: w,
+                    };
                     match write::apply(&client, &name, w, &gate).await {
                         Ok(d) if d.verified => result(WriteState::Verified, None, d.created),
                         // Accepted, kept with what it created so a later read can verify it.
@@ -842,17 +956,9 @@ impl Worker {
                     }
                 }
             };
-            let id = w.id.clone();
-            if let Err(e) = self
-                .edge
-                .state
-                .update_async(move |s| {
-                    s.unifi_writes_started.retain(|x| *x != id);
-                    s.applied.controller_writes.insert(id, res);
-                })
-                .await
-            {
-                tracing::warn!("writing state.json: {}", crate::diag::cap_chain(&e));
+            self.unsaved.insert(w.id.clone(), res);
+            if !self.save_results().await {
+                break;
             }
         }
         if wrote {
@@ -961,21 +1067,26 @@ impl Worker {
                 ..Default::default()
             },
         };
-        self.set_condition(inv.error.as_ref());
-        let batches = if inv.complete {
+        let mut batches = if inv.complete {
             let (batches, history) = self.topology_batches(&client, &inv).await;
             inv.capabilities.port_history = history;
             batches
         } else {
             Vec::new()
         };
+        // What core is sent decides: a read cut to fit is an incomplete one here too.
+        let body = encode(&mut inv);
+        if !inv.complete {
+            batches.clear();
+        }
+        self.set_condition(inv.error.as_ref());
         if inv.complete {
             self.remember_devices(&inv);
             self.reverify(&inv).await;
             self.last = Some(Arc::new(inv.clone()));
             self.last_at = Some(Instant::now());
         }
-        let sent = match encode(&inv) {
+        let sent = match body {
             Ok(body) => match core.post_unifi_inventory(body).await {
                 Ok(()) => true,
                 Err(ClientError::Status(s @ (400 | 413))) => {
@@ -1237,8 +1348,8 @@ impl nat::Store for StateStore {
             .map_err(|e| crate::diag::cap_chain(&e))
     }
 
-    fn may_write(&self) -> Result<(), ControllerError> {
-        may_write(&self.0, &self.1)
+    async fn may_write(&self) -> Result<(), ControllerError> {
+        may_write(&self.0, &self.1, None).await
     }
 }
 

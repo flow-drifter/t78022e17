@@ -13,7 +13,8 @@
 //! - **Authority.** Only intents of the controller generation the config is in are acted on (the
 //!   manifest can run ahead of the config, or behind it). Writes need Picket's switch on in both
 //!   the config and core's grant ([`super::may_write`]), checked again right before each write
-//!   request: a pass that loses its grant stops before its next one.
+//!   request: a pass that loses its grant stops before its next one. Core not answering to
+//!   confirm the grant fails the write unsent, and the pass is retried soon.
 //! - **Ownership** is proven on every pass, never assumed: a rule is Picket's only while it is
 //!   listed under the id Picket recorded *and* its description carries the random marker Picket
 //!   put there when it created it ([`NatRule`]). A rule is never adopted by its name or by a
@@ -66,13 +67,25 @@ pub trait Store: Send + Sync {
     async fn save(&self, local: &BTreeMap<String, NatRule>) -> Result<(), String>;
     /// Whether the edge may still write to the controller, asked right before each write
     /// request ([`super::may_write`]).
-    fn may_write(&self) -> Result<(), ControllerError>;
+    async fn may_write(&self) -> Result<(), ControllerError>;
+}
+
+/// The state a refused write leaves: `writes_disabled` for a grant that is gone, else failed
+/// (core didn't confirm it), to be retried.
+fn refused(e: &ControllerError) -> NatState {
+    if e.code == code::WRITES_DISABLED {
+        NatState::WritesDisabled
+    } else {
+        NatState::Failed
+    }
 }
 
 /// The pass's gates before a write: [`Context::write_gate`], then the store's grant.
-fn gate(ctx: &Context, store: &dyn Store) -> Option<(NatState, ControllerError)> {
-    ctx.write_gate()
-        .or_else(|| store.may_write().err().map(|e| (NatState::WritesDisabled, e)))
+async fn gate(ctx: &Context, store: &dyn Store) -> Option<(NatState, ControllerError)> {
+    if let Some(g) = ctx.write_gate() {
+        return Some(g);
+    }
+    store.may_write().await.err().map(|e| (refused(&e), e))
 }
 
 /// What a pass may do.
@@ -302,7 +315,7 @@ async fn list(client: &ControllerClient, site: &str) -> Result<Option<Vec<Rule>>
 /// without an id the API could have issued, or an id listed twice, fails it. Leaving a rule out
 /// could hide an administrator's conflicting rule, or Picket's own one that a create would
 /// then duplicate.
-fn parse_list(p: &str, v: Value) -> Result<Vec<Rule>, ControllerError> {
+pub(super) fn parse_list(p: &str, v: Value) -> Result<Vec<Rule>, ControllerError> {
     let incompatible = |what: String| {
         ControllerError::new(
             code::INCOMPATIBLE,
@@ -355,7 +368,7 @@ async fn send(
     path: &str,
     body: Option<&Value>,
 ) -> Result<Value, ControllerError> {
-    store.may_write()?;
+    store.may_write().await?;
     let r = client.call(method, path, body, MAX_SMALL).await?;
     if r.status.is_success() && r.body.is_empty() {
         return Ok(Value::Null);
@@ -628,6 +641,22 @@ fn prove(ctx: &Context, site: &str, rules: &[Rule], recorded: &mut BTreeMap<Stri
     }
 }
 
+/// [`prove`] against a read-back, for every rule but `written` (the one just written, which
+/// the read-back itself decides): one whose marker went meanwhile is never written to again.
+fn reprove(
+    ctx: &Context,
+    site: &str,
+    rules: &[Rule],
+    recorded: &mut BTreeMap<String, NatRule>,
+    written: &str,
+) {
+    let kept = recorded.remove(written);
+    prove(ctx, site, rules, recorded);
+    if let Some(k) = kept {
+        recorded.insert(written.to_owned(), k);
+    }
+}
+
 /// Removes the owned rule `marker` and reads the removal back.
 async fn remove(
     client: &ControllerClient,
@@ -638,7 +667,11 @@ async fn remove(
     out: &mut Outcome,
     store: &dyn Store,
 ) {
-    let Some(id) = out.rules.get(marker).and_then(|r| r.rule_id.clone()) else {
+    let Some((id, site)) = out
+        .rules
+        .get(marker)
+        .and_then(|r| Some((r.rule_id.clone()?, r.site.clone())))
+    else {
         return;
     };
     let set = |out: &mut Outcome, state: RuleState, e: Option<ControllerError>| {
@@ -647,8 +680,9 @@ async fn remove(
             r.error = e;
         }
     };
-    if let Some((_, e)) = gate(ctx, store) {
+    if let Some((state, e)) = gate(ctx, store).await {
         set(out, RuleState::Owned, Some(e));
+        out.retry |= state == NatState::Failed;
         return;
     }
     match send(client, store, Method::DELETE, &nat_path(name, Some(&id)), None).await {
@@ -663,6 +697,7 @@ async fn remove(
     // Read back: the deletion counts only once the rule is no longer listed.
     match list(client, name).await {
         Ok(Some(after)) if !after.iter().any(|r| r.id == id) => {
+            reprove(ctx, &site, &after, &mut out.rules, marker);
             *rules = after;
             set(out, RuleState::Removed, None);
         }
@@ -808,7 +843,7 @@ async fn one(
     }
     // A write is needed: Picket's own rule changed or gone, a new target, or no rule yet.
     res.drift = own.is_some();
-    if let Some((state, e)) = gate(ctx, store) {
+    if let Some((state, e)) = gate(ctx, store).await {
         res.state = state;
         res.error = Some(e);
         return res;
@@ -877,11 +912,7 @@ async fn one(
         Err(e) => {
             // A create whose answer was lost keeps its marker: the next pass finds the rule by
             // it, or creates anew.
-            res.state = if e.code == code::WRITES_DISABLED {
-                NatState::WritesDisabled
-            } else {
-                NatState::Failed
-            };
+            res.state = refused(&e);
             res.error = Some(e);
             return res;
         }
@@ -897,10 +928,11 @@ async fn one(
         let mut local = out.local.clone();
         if let Some(l) = local.get_mut(&marker) {
             l.rule_id = Some(i.clone());
-            if let Err(e) = store.save(&local).await {
-                tracing::warn!("saving a NAT rule's id: {e}");
+            // Saved, or left for the pass's last save to try again.
+            match store.save(&local).await {
+                Ok(()) => out.local = local,
+                Err(e) => tracing::warn!("saving a NAT rule's id: {e}"),
             }
-            out.local = local;
         }
     }
     // Read back: only a listed rule with the wanted meaning, and Picket's marker, counts.
@@ -928,6 +960,7 @@ async fn one(
     }
     .filter(|r| r.description().contains(&t))
     .cloned();
+    reprove(ctx, &intent.site, &after, &mut out.rules, &marker);
     if let Some(m) = &made
         && let Some(rec) = out.rules.get_mut(&marker)
     {

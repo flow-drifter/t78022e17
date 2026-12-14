@@ -102,6 +102,11 @@ struct State {
     copy_nat_create: bool,
     /// The next list read after a create fails (500).
     fail_read_after_create: bool,
+    /// Every NAT list read is answered with this, 200.
+    nat_list_reply: Option<Value>,
+    /// The next NAT create also takes Picket's marker out of the rule with this id (an
+    /// administrator's edit landing during a pass).
+    strip_on_nat_create: Option<String>,
 }
 
 struct Fixture {
@@ -288,6 +293,22 @@ async fn handle(req: Request<Incoming>, st: &Mutex<State>) -> Response<Full<Byte
     }
     if let Some((_, code)) = s.fail.iter().find(|(k, _)| path.ends_with(k.as_str())) {
         return reply(*code, &json!({}));
+    }
+    if method == Method::GET
+        && path.ends_with("/nat")
+        && let Some(v) = &s.nat_list_reply
+    {
+        return reply(200, v);
+    }
+    if method == Method::POST
+        && path.ends_with("/nat")
+        && let Some(id) = s.strip_on_nat_create.take()
+    {
+        for r in s.sites.iter_mut().flat_map(|x| x.nat.iter_mut().flatten()) {
+            if r["_id"] == id.as_str() {
+                r["description"] = "edited by an administrator".into();
+            }
+        }
     }
     if method == Method::GET
         && s.fail_read_after_create
@@ -623,6 +644,20 @@ async fn the_nat_capability_is_read_from_the_controller() {
     let inv = read::read(&client(&cfg), &cfg, "r3".into()).await;
     assert!(inv.complete, "{:?}", inv.error);
     assert!(!inv.capabilities.nat);
+    // A reply the NAT work would refuse proves nothing, even with an empty list.
+    f.with(|s| {
+        s.fail.clear();
+        s.nat_list_reply = Some(json!({"meta": {"rc": "error", "msg": "api.err.NoPermission"}, "data": []}));
+    });
+    let inv = read::read(&client(&cfg), &cfg, "r4".into()).await;
+    assert!(inv.complete, "{:?}", inv.error);
+    assert!(!inv.capabilities.nat);
+    f.with(|s| s.nat_list_reply = Some(json!({"meta": {"rc": "ok"}, "data": []})));
+    let inv = read::read(&client(&cfg), &cfg, "r5".into()).await;
+    assert!(
+        inv.complete && inv.capabilities.nat,
+        "a valid empty list proves it"
+    );
 }
 
 /// A list that fails part-way leaves the read incomplete with the reason; a role short of admin
@@ -1738,8 +1773,10 @@ async fn a_closed_gate_stops_a_write_between_requests() {
             Err(ControllerError::new(code::WRITES_DISABLED, "revoked"))
         }
     };
-    let e = write::apply(&c, "default", &both, &once).await.unwrap_err();
-    assert_eq!(e.code, code::WRITES_DISABLED);
+    // Stopped after one change went through: accepted with why it stopped, never verified.
+    let done = write::apply(&c, "default", &both, &once).await.unwrap();
+    assert!(!done.verified);
+    assert_eq!(done.error.unwrap().code, code::WRITES_DISABLED);
     assert_eq!(f.writes_seen().len(), 1, "{:?}", f.writes_seen());
 }
 
@@ -1854,6 +1891,126 @@ async fn writes_follow_cores_grant_not_only_the_config() {
     r.shutdown().await;
 }
 
+/// Serves `extra` beside the controller config (and `env`'s secrets), lets the edge's own
+/// manifest fetch take it, and runs `meanwhile` before core answers the first fetch that
+/// confirms a write (one without `If-None-Match`).
+async fn confirming(core: &MockCore, f: &Fixture, env: &str, extra: Value, meanwhile: impl FnOnce()) {
+    let mut steps = core.step_config_fetches();
+    let controller = serde_json::to_value(f.config(&["s1"], true)).unwrap();
+    let mut v = json!({"secrets": {"id": env}, "unifi": {"controller": controller}});
+    v.as_object_mut()
+        .unwrap()
+        .extend(extra.as_object().unwrap().clone());
+    let m = core.set_config(&doc(v));
+    core.changed(&m);
+    let mut meanwhile = Some(meanwhile);
+    while let Ok(Some((inm, permit))) = tokio::time::timeout(T, steps.recv()).await {
+        if inm.is_none()
+            && let Some(m) = meanwhile.take()
+        {
+            m();
+            #[expect(clippy::let_underscore_must_use, reason = "the fetch may have given up")]
+            let _ = permit.send(());
+            break;
+        }
+        #[expect(clippy::let_underscore_must_use, reason = "the fetch may have given up")]
+        let _ = permit.send(());
+    }
+    assert!(meanwhile.is_none(), "a write asked core to confirm it");
+    core.resume_config_fetches();
+}
+
+fn rename(id: &str) -> Value {
+    json!({"id": id, "generation": "gen1", "site": "s1", "op": {"rename_client": {"mac": "aa:bb:cc:00:00:01", "name": id}}})
+}
+
+/// Core's manifest decides at the moment a write goes out: a write it no longer lists is never
+/// sent, though the manifest the edge holds still asks for it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_write_core_withdrew_is_never_sent() {
+    let core = MockCore::start().await;
+    let d = dirs();
+    let f = Fixture::start(vec![site("s1", "default", "admin")], Duration::ZERO).await;
+    let (r, env) = designated(&core, &d, &f, true, tuning(&d)).await;
+    let edge = Arc::clone(&r.edge);
+    let controller = serde_json::to_value(f.config(&["s1"], true)).unwrap();
+    confirming(
+        &core,
+        &f,
+        &env,
+        json!({"controller_writes": [rename("w1")], "controller_authority": grant(true)}),
+        || {
+            core.set_config(&doc(json!({
+                "secrets": {"id": env}, "unifi": {"controller": controller},
+                "controller_authority": grant(true),
+            })));
+        },
+    )
+    .await;
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    assert!(
+        edge.controller.requests().writes.iter().any(|w| w.id == "w1"),
+        "the edge still holds the manifest that asked for it"
+    );
+    assert!(f.writes_seen().is_empty(), "{:?}", f.writes_seen());
+    assert!(!edge.state.get().applied.controller_writes.contains_key("w1"));
+    assert!(edge.state.get().unifi_writes_started.is_empty());
+    r.shutdown().await;
+}
+
+/// An edge cut off from core writes nothing under the grant it holds (its designation may have
+/// moved meanwhile); the write waits, unmarked, and goes once core confirms the grant again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_grant_core_cant_confirm_writes_nothing() {
+    let core = MockCore::start().await;
+    let d = dirs();
+    let f = Fixture::start(vec![site("s1", "default", "admin")], Duration::ZERO).await;
+    let (r, env) = designated(&core, &d, &f, true, tuning(&d)).await;
+    let edge = Arc::clone(&r.edge);
+    confirming(
+        &core,
+        &f,
+        &env,
+        json!({"controller_writes": [rename("w1")], "controller_authority": grant(true)}),
+        || core.with(|s| s.forbid_config = true),
+    )
+    .await;
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    assert!(edge.controller.requests().authority.is_some(), "the grant held");
+    assert!(f.writes_seen().is_empty(), "{:?}", f.writes_seen());
+    assert!(!edge.state.get().applied.controller_writes.contains_key("w1"));
+    assert!(edge.state.get().unifi_writes_started.is_empty());
+    core.with(|s| s.forbid_config = false);
+    assert!(
+        wait_until(T, || edge
+            .state
+            .get()
+            .applied
+            .controller_writes
+            .get("w1")
+            .is_some_and(|r| r.state == WriteState::Verified))
+        .await,
+        "{:?}",
+        edge.state.get().applied.controller_writes
+    );
+    assert_eq!(f.writes_seen().len(), 1);
+    r.shutdown().await;
+}
+
+/// A release-only reply supersedes the last manifest: the controller grant it carried goes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_release_only_reply_withdraws_the_grant() {
+    let core = MockCore::start().await;
+    let d = dirs();
+    let f = Fixture::start(vec![site("s1", "default", "admin")], Duration::ZERO).await;
+    let (r, _) = designated(&core, &d, &f, true, tuning(&d)).await;
+    let edge = Arc::clone(&r.edge);
+    assert!(edge.controller.requests().authority.is_some());
+    core.update_only(Value::Null, Value::Null);
+    assert!(wait_until(T, || edge.controller.requests().authority.is_none()).await);
+    r.shutdown().await;
+}
+
 // Port-53 NAT rules (#729)
 
 mod nat_rules {
@@ -1868,17 +2025,22 @@ mod nat_rules {
         Mutex<BTreeMap<String, NatRule>>,
         AtomicUsize,
         Mutex<Option<usize>>,
+        /// Whether each next save fails, in turn (then they succeed).
+        Mutex<std::collections::VecDeque<bool>>,
     );
 
     #[async_trait::async_trait]
     impl nat::Store for Mem {
         async fn save(&self, local: &BTreeMap<String, NatRule>) -> Result<(), String> {
+            if self.3.lock().unwrap().pop_front() == Some(true) {
+                return Err("disk full".into());
+            }
             *self.0.lock().unwrap() = local.clone();
             self.1.fetch_add(1, SeqCst);
             Ok(())
         }
 
-        fn may_write(&self) -> Result<(), ControllerError> {
+        async fn may_write(&self) -> Result<(), ControllerError> {
             match &mut *self.2.lock().unwrap() {
                 Some(0) => Err(ControllerError::new(code::WRITES_DISABLED, "revoked")),
                 Some(n) => {
@@ -2675,6 +2837,59 @@ mod nat_rules {
         assert_eq!(out.results["k"].state, NatState::Verified);
         assert_eq!(out.results["k"].rule_id.as_deref(), Some(id.as_str()));
         assert_eq!(count(&f, Method::POST), 1);
+    }
+
+    /// The created id's own save fails and so does the read-back: the pass's last save keeps
+    /// the id, so a restart never has to find the rule by its marker.
+    #[tokio::test]
+    async fn a_created_id_whose_save_failed_is_saved_again() {
+        let f = with_nat(vec![]).await;
+        f.with(|s| s.fail_read_after_create = true);
+        let cfg = f.config(&["s1"], true);
+        let c = client(&cfg);
+        let store = Mem::default();
+        // The marker's save, then the id's.
+        *store.3.lock().unwrap() = [false, true].into();
+        let x = ctx(true, Role::Admin);
+        let i = managed("k", "192.168.20.1:53");
+        let out = nat::reconcile(&c, &x, std::slice::from_ref(&i), &[], &BTreeMap::new(), &store).await;
+        assert_eq!(out.results["k"].state, NatState::Accepted);
+        let id = rules(&f)[0]["_id"].as_str().unwrap().to_owned();
+        let saved = store.0.lock().unwrap().clone();
+        assert_eq!(
+            saved.values().next().unwrap().rule_id.as_deref(),
+            Some(id.as_str()),
+            "{saved:?}"
+        );
+    }
+
+    /// A rule Picket owned whose marker an administrator removes during a pass is released at
+    /// the next read-back, never written to again in that pass.
+    #[tokio::test]
+    async fn a_marker_removed_during_a_pass_releases_the_rule_at_once() {
+        let f = with_nat(vec![]).await;
+        let cfg = f.config(&["s1"], true);
+        let c = client(&cfg);
+        let mut sim = Sim::default();
+        let x = ctx(true, Role::Admin);
+        sim.pass(&c, &x, &[managed("k1", "192.168.20.1:53")]).await;
+        let first = sim.owned()["k1"].clone();
+        // k1 goes (core asks for its rule's removal) and k2 comes: k2's create lands with the
+        // administrator's edit of k1's rule.
+        f.with(|s| s.strip_on_nat_create = Some(first.clone()));
+        let k2 = intent(
+            "k2",
+            "s1n1",
+            Family::Ipv4,
+            RedirectMode::Manage,
+            Some("192.168.1.1:53"),
+        );
+        let out = sim.pass(&c, &x, &[k2]).await;
+        assert_eq!(out.results["k2"].state, NatState::Verified);
+        assert_eq!(count(&f, Method::DELETE), 0, "{:?}", f.writes_seen());
+        assert!(rules(&f).iter().any(|r| r["_id"] == first.as_str()));
+        let r = out.rules.values().find(|r| r.key == "k1").unwrap();
+        assert_eq!(r.state, RuleState::Released, "{r:?}");
     }
 
     /// Writing is asked for again before each request: a grant revoked during a pass stops

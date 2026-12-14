@@ -7,7 +7,11 @@
 //!   twice, or whose member list is missing or holds anything but MACs, is refused with nothing
 //!   sent: putting back what wasn't read whole would drop the members it left out.
 //! - Each write request is preceded by a check that the edge may still write
-//!   ([`super::may_write`]): a pass that loses its grant stops before its next request.
+//!   ([`super::may_write`]): a pass that loses its grant stops before its next request. A
+//!   membership change stopped (or failed) after one of its requests went through is
+//!   `accepted` with the error: the read-back and later reads say what took effect.
+//! - A member is never added to a group (or tag) at [`MAX_GROUP_MEMBERS`]: no read could take
+//!   it whole after that.
 //! - A client's alias is set on its known-client record (`rest/user/<_id>`).
 //! - A group Picket creates is named `Picket:Profile:<profile>`; when one of that name exists
 //!   already, nothing is made: core binds an existing object only on an operator's word.
@@ -133,7 +137,19 @@ pub struct Done {
 
 impl Done {
     /// The read-back after an accepted write: `Ok(verified)`, or the error that stopped it.
-    fn read_back(created: Option<String>, r: Result<bool, ControllerError>) -> Self {
+    /// `partial`: why a write stopped after some of its requests went through; never verified.
+    fn read_back(
+        created: Option<String>,
+        r: Result<bool, ControllerError>,
+        partial: Option<ControllerError>,
+    ) -> Self {
+        if let Some(e) = partial {
+            return Self {
+                created,
+                verified: false,
+                error: Some(e),
+            };
+        }
         match r {
             Ok(verified) => Self {
                 created,
@@ -149,15 +165,25 @@ impl Done {
     }
 }
 
-/// Whether the edge may still write (checked before each write request).
-pub type Gate<'a> = &'a (dyn Fn() -> Result<(), ControllerError> + Sync);
+/// Whether the edge may still write, asked right before each write request.
+#[async_trait::async_trait]
+pub trait Gate: Sync {
+    async fn check(&self) -> Result<(), ControllerError>;
+}
+
+#[async_trait::async_trait]
+impl<F: Fn() -> Result<(), ControllerError> + Sync> Gate for F {
+    async fn check(&self) -> Result<(), ControllerError> {
+        self()
+    }
+}
 
 /// Makes `w` on site `name` (the site's API name) and reads it back.
 pub async fn apply(
     client: &ControllerClient,
     name: &str,
     w: &ControllerWrite,
-    gate: Gate<'_>,
+    gate: &dyn Gate,
 ) -> Result<Done, ControllerError> {
     match &w.op {
         WriteOp::RenameClient { mac, name: alias } => rename(client, gate, name, mac, alias).await,
@@ -175,12 +201,12 @@ pub async fn apply(
 /// `ok`.
 async fn send(
     client: &ControllerClient,
-    gate: Gate<'_>,
+    gate: &dyn Gate,
     method: Method,
     path: &str,
     body: &Value,
 ) -> Result<Value, ControllerError> {
-    gate()?;
+    gate.check().await?;
     let r = client.call(method, path, Some(body), MAX_SMALL).await?;
     if r.status.is_success() && r.body.is_empty() {
         return Ok(Value::Null);
@@ -200,7 +226,7 @@ async fn known_clients(client: &ControllerClient, site: &str) -> Result<Vec<WCli
 
 async fn rename(
     client: &ControllerClient,
-    gate: Gate<'_>,
+    gate: &dyn Gate,
     site: &str,
     target: &str,
     alias: &str,
@@ -227,7 +253,7 @@ async fn rename(
             .find(|c| mac(&c.mac).as_deref() == Some(target))
             .is_some_and(|c| clean(c.name.as_deref().unwrap_or("")) == clean(alias))
     });
-    Ok(Done::read_back(None, after))
+    Ok(Done::read_back(None, after, None))
 }
 
 /// The client groups as raw objects (a put sends back what it read).
@@ -284,6 +310,12 @@ fn delta(obj: &Value, field: &str, target: &str, add: bool) -> Result<Option<Val
     if read.iter().any(|m| m == target) == add {
         return Ok(None);
     }
+    if add && read.len() >= MAX_GROUP_MEMBERS {
+        return Err(ControllerError::new(
+            code::INVALID,
+            format!("a member list ({field}) is full at {MAX_GROUP_MEMBERS} entries"),
+        ));
+    }
     let mut next: Vec<Value> = obj[field]
         .as_array()
         .into_iter()
@@ -300,7 +332,8 @@ fn delta(obj: &Value, field: &str, target: &str, add: bool) -> Result<Option<Val
 }
 
 /// Whether `target` is in every group of `add` and none of `remove`, by their `id_key` and
-/// `field` as `list` gives them; a member list not read whole fails it.
+/// `field` as `list` gives them; a member list not read whole, or a group listed twice, fails
+/// it. A group not listed holds no one.
 fn shows(
     list: &[Value],
     id_key: &str,
@@ -310,12 +343,10 @@ fn shows(
     remove: &[String],
 ) -> Result<bool, ControllerError> {
     let member = |id: &String| -> Result<bool, ControllerError> {
-        match list
-            .iter()
-            .find(|o| o.get(id_key).and_then(Value::as_str) == Some(id))
-        {
-            Some(o) => Ok(members(o, field)?.iter().any(|m| m == target)),
-            None => Ok(false),
+        match only(list, id_key, id, "group") {
+            Ok(o) => Ok(members(o, field)?.iter().any(|m| m == target)),
+            Err(e) if e.code == code::NOT_FOUND => Ok(false),
+            Err(e) => Err(e),
         }
     };
     for id in add {
@@ -331,9 +362,25 @@ fn shows(
     Ok(true)
 }
 
+/// Sends each membership put in turn. `Ok(Some(e))`: `e` stopped them after at least one went
+/// through.
+async fn put_all(
+    client: &ControllerClient,
+    gate: &dyn Gate,
+    puts: &[(String, Value)],
+    path: impl Fn(&str) -> String,
+) -> Result<Option<ControllerError>, ControllerError> {
+    for (i, (id, body)) in puts.iter().enumerate() {
+        if let Err(e) = send(client, gate, Method::PUT, &path(id), body).await {
+            return if i == 0 { Err(e) } else { Ok(Some(e)) };
+        }
+    }
+    Ok(None)
+}
+
 async fn client_groups(
     client: &ControllerClient,
-    gate: Gate<'_>,
+    gate: &dyn Gate,
     site: &str,
     target: &str,
     add: &[String],
@@ -351,13 +398,11 @@ async fn client_groups(
             }
         }
     }
-    for (id, body) in &puts {
-        send(client, gate, Method::PUT, &group_path(site, Some(id)), body).await?;
-    }
+    let partial = put_all(client, gate, &puts, |id| group_path(site, Some(id))).await?;
     let after = raw_groups(client, site)
         .await
         .and_then(|after| shows(&after, "id", "members", target, add, remove));
-    Ok(Done::read_back(None, after))
+    Ok(Done::read_back(None, after, partial))
 }
 
 async fn raw_tags(client: &ControllerClient, site: &str) -> Result<Vec<Value>, ControllerError> {
@@ -374,7 +419,7 @@ async fn raw_tags(client: &ControllerClient, site: &str) -> Result<Vec<Value>, C
 
 async fn device_tags(
     client: &ControllerClient,
-    gate: Gate<'_>,
+    gate: &dyn Gate,
     site: &str,
     target: &str,
     add: &[String],
@@ -390,25 +435,16 @@ async fn device_tags(
             }
         }
     }
-    for (id, body) in &puts {
-        send(
-            client,
-            gate,
-            Method::PUT,
-            &legacy(site, &format!("rest/tag/{id}")),
-            body,
-        )
-        .await?;
-    }
+    let partial = put_all(client, gate, &puts, |id| legacy(site, &format!("rest/tag/{id}"))).await?;
     let after = raw_tags(client, site)
         .await
         .and_then(|after| shows(&after, "_id", "member_table", target, add, remove));
-    Ok(Done::read_back(None, after))
+    Ok(Done::read_back(None, after, partial))
 }
 
 async fn create(
     client: &ControllerClient,
-    gate: Gate<'_>,
+    gate: &dyn Gate,
     site: &str,
     kind: GroupKind,
     name: &str,
@@ -447,7 +483,7 @@ async fn create(
             let after = raw_groups(client, site)
                 .await
                 .map(|gs| created.as_ref().is_some_and(|c| named(&gs).contains(c)));
-            Ok(Done::read_back(created, after))
+            Ok(Done::read_back(created, after, None))
         }
         GroupKind::DeviceTag => {
             let named = |ts: &[Value]| {
@@ -475,7 +511,7 @@ async fn create(
             let after = raw_tags(client, site)
                 .await
                 .map(|ts| created.as_ref().is_some_and(|c| named(&ts).contains(c)));
-            Ok(Done::read_back(created, after))
+            Ok(Done::read_back(created, after, None))
         }
     }
 }
@@ -584,5 +620,41 @@ mod tests {
         // A read-back that can't show the member list can't verify a removal.
         let after = [json!({"id": "g1"})];
         assert!(shows(&after, "id", "members", mac, &[], &["g1".into()]).is_err());
+    }
+
+    /// A read-back that lists a group twice verifies nothing, whichever copy comes first; one
+    /// that doesn't list it shows it without the member.
+    #[test]
+    fn a_group_listed_twice_verifies_nothing() {
+        let mac = "aa:bb:cc:dd:ee:01";
+        let twice = [
+            json!({"id": "g1", "members": [mac]}),
+            json!({"id": "g1", "members": []}),
+        ];
+        assert!(shows(&twice, "id", "members", mac, &["g1".into()], &[]).is_err());
+        assert!(shows(&twice, "id", "members", mac, &[], &["g1".into()]).is_err());
+        assert!(shows(&[], "id", "members", mac, &[], &["g1".into()]).unwrap());
+        assert!(!shows(&[], "id", "members", mac, &["g1".into()], &[]).unwrap());
+    }
+
+    /// A full group takes no one more; removing, or adding one already there, still works.
+    #[test]
+    fn a_full_group_takes_no_one_more() {
+        let full: Vec<String> = (0..MAX_GROUP_MEMBERS)
+            .map(|i| {
+                format!(
+                    "aa:bb:cc:{:02x}:{:02x}:{:02x}",
+                    i >> 16 & 0xff,
+                    i >> 8 & 0xff,
+                    i & 0xff
+                )
+            })
+            .collect();
+        let g = json!({"id": "g1", "members": full});
+        let e = delta(&g, "members", "ff:ff:ff:ff:ff:ff", true).unwrap_err();
+        assert_eq!(e.code, code::INVALID);
+        assert!(delta(&g, "members", &full[0], true).unwrap().is_none());
+        let less = delta(&g, "members", &full[0], false).unwrap().unwrap();
+        assert_eq!(less["members"].as_array().unwrap().len(), MAX_GROUP_MEMBERS - 1);
     }
 }
