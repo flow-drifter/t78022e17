@@ -8,7 +8,7 @@
 //! KiB whatever happens.
 
 use std::collections::{BTreeSet, HashMap};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use picket_api::helper::{ApplyResponse, Conditions, InterfaceMode, RulesRepaired, SetStatus};
@@ -126,13 +126,24 @@ impl Counters {
     }
 }
 
+/// Coalesced wake flags for [`Shared::request_wake`] and [`Shared::take_wake`].
+///
+/// External triggers (xtables lock closes, UniFi state updates, fast-path missing sets, watcher
+/// health/overflow events) set bits here so bursts occupy at most one slot in the engine's bounded
+/// command queue and never block emergency `disable`/`enable`/`dns-bypass` requests.
+pub const WAKE_LOCK: u8 = 1 << 0;
+pub const WAKE_STATE: u8 = 1 << 1;
+pub const WAKE_FAST: u8 = 1 << 2;
+pub const WAKE_WATCH_EVENT: u8 = 1 << 3;
+
 #[derive(Debug, Default)]
 pub struct Shared {
     snapshot: Mutex<Snapshot>,
     subscribers: Mutex<Vec<Arc<Mailbox>>>,
     pub counters: Mutex<Counters>,
-    /// Monotonic seconds (backend clock) at which the engine last finished a pass.
+    /// Monotonic seconds (backend clock) at which the engine last finished a pass or set check.
     pub engine_beat: AtomicU64,
+    wake_flags: AtomicU8,
     pending_apply: Mutex<Option<PendingApply>>,
     /// The gateway's own traffic (#729): the edge's request and the gateway thread's status.
     pub gateway: crate::gateway::Handle,
@@ -229,6 +240,18 @@ impl Shared {
     pub fn beat(&self, mono_secs: u64) {
         self.engine_beat.store(mono_secs, Ordering::Relaxed);
     }
+
+    /// Records `bits` in the coalesced wake mask. Returns `true` only when transitioning from
+    /// zero to non-zero, meaning the caller should send one `Cmd::Trigger` to wake the engine.
+    pub fn request_wake(&self, bits: u8) -> bool {
+        debug_assert!(bits != 0);
+        self.wake_flags.fetch_or(bits, Ordering::AcqRel) == 0
+    }
+
+    /// Drains and returns all pending wake bits.
+    pub fn take_wake(&self) -> u8 {
+        self.wake_flags.swap(0, Ordering::AcqRel)
+    }
 }
 
 #[cfg(test)]
@@ -268,5 +291,19 @@ mod tests {
         assert_eq!(c.take_growth(1000), (5, 0));
         assert_eq!(c.take_growth(0), (15, 1)); // root's first status: since start
         assert_eq!(c.take_growth(1000), (0, 0));
+    }
+
+    #[test]
+    fn wake_flags_coalesce_until_taken() {
+        let s = Shared::new();
+        assert_eq!(s.take_wake(), 0);
+        assert!(s.request_wake(WAKE_LOCK));
+        assert!(!s.request_wake(WAKE_LOCK));
+        assert!(!s.request_wake(WAKE_STATE));
+        assert!(!s.request_wake(WAKE_FAST));
+        assert_eq!(s.take_wake(), WAKE_LOCK | WAKE_STATE | WAKE_FAST);
+        assert_eq!(s.take_wake(), 0);
+        assert!(s.request_wake(WAKE_WATCH_EVENT));
+        assert_eq!(s.take_wake(), WAKE_WATCH_EVENT);
     }
 }

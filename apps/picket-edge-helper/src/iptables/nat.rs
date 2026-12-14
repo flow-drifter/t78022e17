@@ -17,8 +17,9 @@
 //!   matches breaks the proof: an earlier rule that shadows the redirect is caught, and a later
 //!   wrong rule shadowed by a correct one doesn't count.
 //!
-//! The nat table is untrusted input (README "Untrusted input", "Bounded"), and the check runs in
-//! every 2 s re-assert and in the start-up pass before `READY=1`: a run of conditional `RETURN`s
+//! The nat table is untrusted input, and the check runs on re-assert passes (triggered by
+//! firewall changes, every 10 s while the lock watch is healthy, or every 2 s otherwise) and in
+//! the start-up pass before `READY=1`: a run of conditional `RETURN`s
 //! is walked in a loop, not by recursion; each chain is walked once per packet class and its
 //! outcome reused wherever it is reached from; jumps nest at most [`MAX_DEPTH`] deep, a cycle is
 //! never covered, and the whole check looks at no more than [`MAX_WALK_STEPS`] rules per family.

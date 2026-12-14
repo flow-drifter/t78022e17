@@ -30,3 +30,4 @@ pub mod server;
 pub mod shared;
 pub mod snapshot;
 pub mod users;
+pub mod watch;

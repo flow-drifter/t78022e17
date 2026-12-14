@@ -268,6 +268,20 @@ pub fn parse_ip_addr_json(out: &[u8]) -> Result<Vec<IfAddr>, ExecError> {
     Ok(v)
 }
 
+/// Whether both `iptables-restore` and `ip6tables-restore` use the legacy xtables backend
+/// (which serializes writes through `/run/xtables.lock`). Returns `false` for `nf_tables` or
+/// when the backend cannot be determined, so callers safely stay on 2 s polling.
+pub fn iptables_uses_legacy() -> bool {
+    ["iptables-restore", "ip6tables-restore"].into_iter().all(|cmd| {
+        run(cmd, &["--version"], None, Duration::from_secs(2), 1024)
+            .is_ok_and(|out| version_is_legacy(&out.stdout))
+    })
+}
+
+fn version_is_legacy(stdout: &[u8]) -> bool {
+    std::str::from_utf8(stdout).is_ok_and(|s| s.contains("(legacy)"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -394,5 +408,14 @@ mod tests {
             }
         );
         assert!(parse_ip_addr_json(b"{").is_err());
+    }
+
+    #[test]
+    fn legacy_version_detection_distinguishes_backends() {
+        assert!(version_is_legacy(b"iptables-restore v1.8.7 (legacy)\n"));
+        assert!(version_is_legacy(b"ip6tables-restore v1.8.7 (legacy)\n"));
+        assert!(!version_is_legacy(b"iptables-restore v1.8.10 (nf_tables)\n"));
+        assert!(!version_is_legacy(b"iptables-restore v1.6.2\n"));
+        assert!(!version_is_legacy(b"\xff\xfe"));
     }
 }

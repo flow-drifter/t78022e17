@@ -32,7 +32,10 @@ destination block is active.
 
 ## Editing rules safely
 
-The helper checks the tables every two seconds. A new deny below a block
+On legacy `iptables` hosts the helper watches `/run/xtables.lock` and normally
+checks the tables within about a second of a firewall change, with a 10-second
+backstop if a notification is missed; when the watch is unavailable, unhealthy,
+or on `nf_tables` hosts, it checks every two seconds. A new deny below a block
 can be skipped by an existing permission until the next successful repair.
 An edit made during a repair can also shift the jump. There is no fixed
 upper bound on this interval if reads or updates keep failing.
