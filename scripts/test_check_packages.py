@@ -383,6 +383,10 @@ sign_in "https://127.0.0.1:8443" "{pw_file}"
         self.assertEqual(res.returncode, 0, res.stderr)
         (release,) = (out / "unifi-guard").glob("*.tar.gz")
         self.assertEqual(release.name, "picket-unifi-guard-1.2.4-aarch64.tar.gz")
+        self.assertTrue((out / "unifi-guard" / f"{release.name}.sha256").is_file())
+        self.assertTrue(
+            (out / "unifi-guard-dbgsym" / "picket-unifi-guard-1.2.4-aarch64-dbgsym.tar.gz.sha256").is_file()
+        )
         subprocess.run(["tar", "-xzf", str(release), "-C", str(self.root)], check=True)
         unpacked_dir = self.root / "picket-unifi-guard-1.2.4-aarch64"
         shipped = unpacked_dir / "picket-unifi-guard"

@@ -430,8 +430,9 @@ build_unifi_guard() {
 # Standalone UniFi OS gateway egress guard tarball (aarch64 only; decoupled from picket-edge's
 # signed release manifest). Ships the stripped binary, example config, README and systemd units.
 unifi_guard_release() ( # version, output_dir
-	name="picket-unifi-guard-$1-aarch64"
+	guard_version=$1
 	output_dir=$2
+	name="picket-unifi-guard-$guard_version-aarch64"
 	stagedir=$(mktemp -d) || return 1
 	trap 'rm -rf "$stagedir"' EXIT
 	mkdir -m 0755 "$stagedir/$name" "$stagedir/$name/systemd" || return 1
@@ -442,24 +443,30 @@ unifi_guard_release() ( # version, output_dir
 	for u in $UNIFI_GUARD_UNITS; do
 		install -m 0644 "$root/apps/picket-unifi-guard/systemd/$u" "$stagedir/$name/systemd/$u" || return 1
 	done
-	tar_gz "$stagedir" "$name" "$output_dir"
+	tar_gz "$stagedir" "$name" "$output_dir" || return 1
+	(cd "$output_dir" && sha256sum "$name.tar.gz" > "$name.tar.gz.sha256")
 )
 
 # Debug symbols for picket-unifi-guard (aarch64), matching edge_symbols.
 unifi_guard_symbols() ( # version
-	name="picket-unifi-guard-$1-aarch64-dbgsym"
+	guard_version=$1
+	name="picket-unifi-guard-$guard_version-aarch64-dbgsym"
 	stagedir=$(mktemp -d) || return 1
 	trap 'rm -rf "$stagedir"' EXIT
 	mkdir -m 0755 "$stagedir/$name" || return 1
 	"${objcopy_tool:-objcopy}" --only-keep-debug "$tdir/picket-unifi-guard" "$stagedir/$name/picket-unifi-guard.debug" || return 1
 	chmod 0644 "$stagedir/$name/picket-unifi-guard.debug" || return 1
-	tar_gz "$stagedir" "$name" "$out/unifi-guard-dbgsym"
+	tar_gz "$stagedir" "$name" "$out/unifi-guard-dbgsym" || return 1
+	(cd "$out/unifi-guard-dbgsym" && sha256sum "$name.tar.gz" > "$name.tar.gz.sha256")
 )
 
 unifi_guard_symbols_match() ( # version
+	guard_version=$1
 	unpacked=$(mktemp -d) || return 1
 	trap 'rm -rf "$unpacked"' EXIT
-	n="picket-unifi-guard-$1-aarch64"
+	n="picket-unifi-guard-$guard_version-aarch64"
+	(cd "$out/unifi-guard" && sha256sum --check --strict --quiet "$n.tar.gz.sha256") || return 1
+	(cd "$out/unifi-guard-dbgsym" && sha256sum --check --strict --quiet "$n-dbgsym.tar.gz.sha256") || return 1
 	tar -xzf "$out/unifi-guard/$n.tar.gz" -C "$unpacked" || return 1
 	tar -xzf "$out/unifi-guard-dbgsym/$n-dbgsym.tar.gz" -C "$unpacked" || return 1
 	p="$unpacked/$n/picket-unifi-guard"
@@ -484,9 +491,11 @@ unifi_guard_symbols_match() ( # version
 )
 
 unifi_guard_dbgsym_matches() ( # packaged binary, version
-	id=$(build_id "$1")
+	packaged_bin=$1
+	guard_version=$2
+	id=$(build_id "$packaged_bin")
 	[ -n "$id" ] || return 1
-	n="picket-unifi-guard-$2-aarch64-dbgsym"
+	n="picket-unifi-guard-$guard_version-aarch64-dbgsym"
 	archive="$out/unifi-guard-dbgsym/$n.tar.gz"
 	[ -f "$archive" ] || return 1
 	unpacked=$(mktemp -d) || return 1
@@ -494,6 +503,38 @@ unifi_guard_dbgsym_matches() ( # packaged binary, version
 	tar -xzf "$archive" -C "$unpacked" || return 1
 	d="$unpacked/$n/picket-unifi-guard.debug"
 	has_debug_info "$d" && [ "$(build_id "$d")" = "$id" ]
+)
+
+verify_unifi_guard_contents() ( # version
+	guard_v=$1
+	work=$(mktemp -d) || return 1
+	trap 'rm -rf "$work"' EXIT
+	guard_archive="$out/unifi-guard/picket-unifi-guard-$guard_v-aarch64.tar.gz"
+	guard_dir="$work/unifi-guard/picket-unifi-guard-$guard_v-aarch64"
+	mkdir "$work/unifi-guard" "$work/guard-units"
+	check "picket-unifi-guard archives match their .sha256" sh -c "
+		(cd '$out/unifi-guard' && sha256sum --check --strict --quiet ./*.sha256) &&
+		(cd '$out/unifi-guard-dbgsym' && sha256sum --check --strict --quiet ./*.sha256)"
+	check "picket-unifi-guard archive unpacks cleanly" tar -xzf "$guard_archive" -C "$work/unifi-guard"
+	check "picket-unifi-guard (aarch64): ELF, glibc <= 2.41, NEEDED allowlist" \
+		check_elf_binaries "$guard_dir" aarch64 picket-unifi-guard
+	check "picket-unifi-guard binary is stripped and mode 0755" sh -c "
+		[ \"\$(stat -c '%a' '$guard_dir/picket-unifi-guard')\" = 755 ] &&
+		! readelf -S --wide '$guard_dir/picket-unifi-guard' | grep -Eq '\.debug_(info|line) '"
+	check "picket-unifi-guard debug symbols match by build ID" \
+		unifi_guard_dbgsym_matches "$guard_dir/picket-unifi-guard" "$guard_v"
+	check "picket-unifi-guard egress.example.json is valid JSON" \
+		python3 -c 'import json, sys; json.load(open(sys.argv[1], encoding="utf-8"))' "$guard_dir/egress.example.json"
+	for n in $UNIFI_GUARD_UNITS; do
+		[ -f "$guard_dir/systemd/$n" ] || die "$n isn't in $guard_archive"
+		sed "s#/data/picket-unifi-guard/picket-unifi-guard#$guard_dir/picket-unifi-guard#g" \
+			"$guard_dir/systemd/$n" > "$work/guard-units/$n"
+	done
+	check "picket-unifi-guard units pass systemd-analyze verify" verify_units \
+		"$work/guard-units/picket-unifi-guard.service" \
+		"$work/guard-units/picket-unifi-guard-check.service" \
+		"$work/guard-units/picket-unifi-guard-check.timer" \
+		"$work/guard-units/picket-unifi-guard-watch.service"
 )
 
 run_with_guard_env() ( # dir, strip_tool, objcopy_tool, fn, args...
@@ -738,29 +779,7 @@ contents() {
 		sed "s#/usr/bin/picket-core#$work/root/usr/bin/picket-core#g" "$u" > "$work/units/$n"
 	done
 	check "units pass systemd-analyze verify" verify_units "$work/units/picket-core.service" "$work/units/picket-core-init.service"
-	guard_archive="$out/unifi-guard/picket-unifi-guard-$v-aarch64.tar.gz"
-	guard_dir="$work/unifi-guard/picket-unifi-guard-$v-aarch64"
-	mkdir "$work/unifi-guard" "$work/guard-units"
-	check "picket-unifi-guard archive unpacks cleanly" tar -xzf "$guard_archive" -C "$work/unifi-guard"
-	check "picket-unifi-guard (aarch64): ELF, glibc <= 2.41, NEEDED allowlist" \
-		check_elf_binaries "$guard_dir" aarch64 picket-unifi-guard
-	check "picket-unifi-guard binary is stripped and mode 0755" sh -c "
-		[ \"\$(stat -c '%a' '$guard_dir/picket-unifi-guard')\" = 755 ] &&
-		! readelf -S --wide '$guard_dir/picket-unifi-guard' | grep -Eq '\.debug_(info|line) '"
-	check "picket-unifi-guard debug symbols match by build ID" \
-		unifi_guard_dbgsym_matches "$guard_dir/picket-unifi-guard" "$v"
-	check "picket-unifi-guard egress.example.json is valid JSON" \
-		python3 -c 'import json, sys; json.load(open(sys.argv[1], encoding="utf-8"))' "$guard_dir/egress.example.json"
-	for n in $UNIFI_GUARD_UNITS; do
-		[ -f "$guard_dir/systemd/$n" ] || die "$n isn't in $guard_archive"
-		sed "s#/data/picket-unifi-guard/picket-unifi-guard#$guard_dir/picket-unifi-guard#g" \
-			"$guard_dir/systemd/$n" > "$work/guard-units/$n"
-	done
-	check "picket-unifi-guard units pass systemd-analyze verify" verify_units \
-		"$work/guard-units/picket-unifi-guard.service" \
-		"$work/guard-units/picket-unifi-guard-check.service" \
-		"$work/guard-units/picket-unifi-guard-check.timer" \
-		"$work/guard-units/picket-unifi-guard-watch.service"
+	verify_unifi_guard_contents "$v"
 	check "extension archives match their .sha256" sh -c "cd '$out/extension' && sha256sum --check --strict --quiet ./*.sha256"
 
 	# The release binary must serve this UI, not the placeholder (which also answers 200).
@@ -1607,7 +1626,9 @@ check_elf_binaries() { # dir, expected_arch, binary...
 }
 
 check_edge_elf() { # dir, expected_arch
-	check_elf_binaries "$1" "$2" picket-edge picket-edge-helper picket-edge-update
+	edge_elf_dir=$1
+	edge_elf_arch=$2
+	check_elf_binaries "$edge_elf_dir" "$edge_elf_arch" picket-edge picket-edge-helper picket-edge-update
 }
 
 # Waits until <state.json> reports ready_version == <version>.
@@ -1727,6 +1748,7 @@ assemble_edge() {
 	edge_symbols "$v"
 	check "edge release is stripped; its code and debug symbols are the build's" edge_symbols_match "$v"
 	package_unifi_guard "$v"
+	verify_unifi_guard_contents "$v"
 	check "edge release $v ($arch) signed with the run's key" sign_release "$v" "$out/edge"
 	check "build and sign the other architecture" cross_releases "$v"
 	check "bundle both signed releases in core $v" bundle_releases "$v" "$(deb_file)" "$out/edge"
