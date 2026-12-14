@@ -63,7 +63,28 @@ UniFi's `Gateway IPs` group in sync on DHCP WAN IP or VLAN changes without polli
      and operators must update that list and re-run `provision-unifi`).
    - Layer 2 is **IPv4-only**; IPv6 enforcement relies on Layer 1 (`ip6tables *raw OUTPUT`).
 
-3. **Health Status Drop-in (Optional Picket Ops Alerts):**
+3. **Local Console CSP (`console_csp`) — Blocking non-local browser requests from the UniFi UI:**
+   - Even when gateway egress is blocked, opening the local UniFi console in a browser still makes
+     client-side requests to Ubiquiti/third-party hosts such as `images.svc.ui.com`, `static.ui.com`,
+     `fonts.googleapis.com`, `api.maptiler.com`, and `statsigapi.net`. Both UniFi OS and UniFi
+     Network already bundle local fallback device icons and switch to them automatically on error.
+   - `picket-unifi-guard` writes a standalone nginx snippet into UniFi OS's existing wildcard include
+     at `/data/unifi-core/config/http/shared-runnable-picket-csp.conf` using
+     `add_header_inherit merge;` (requires `nginx >= 1.29.3`, shipped with UniFi OS 6.x) plus a
+     strict `'self'` `Content-Security-Policy` header—without modifying any Ubiquiti-owned file.
+   - Because `unifi-core.service`'s `hooks/pre-start` wipes `/data/unifi-core/config/http/*` on
+     every start/reboot, `install` adds `/etc/systemd/system/unifi-core.service.d/picket-unifi-guard-csp.conf`
+     with `ExecStartPre=+-... apply-console-csp --no-reload` so the snippet is recreated immediately
+     after the wipe and picked up on `unifi-core`'s first `nginx -s reload`. The `+-` prefix ensures
+     a config error never prevents `unifi-core.service` from booting.
+   - `apply` (and `systemctl reload picket-unifi-guard.service`) reconciles the snippet live when
+     nginx is running (testing with `nginx -t` and rolling back automatically on failure), and
+     `check --repair` detects and restores missing or drifted snippets. Set
+     `"console_csp": { "report_only": true }` to audit blocks in browser DevTools first, or
+     `"console_csp": { "enabled": false }` to disable (e.g. if you need MapTiler maps or run an
+     older UniFi OS release with `nginx < 1.29.3`).
+
+4. **Health Status Drop-in (Optional Picket Ops Alerts):**
    - Each `check` run atomically writes `/run/picket-health/picket-unifi-guard.json` (`0644`),
      recording `status` (`ok`, `repaired`, or `failed`), timestamps, and any failures or repaired
      drift.
@@ -121,9 +142,10 @@ Copy the built `picket-unifi-guard` binary to the gateway and run:
 ```
 
 This installs `/data/picket-unifi-guard/picket-unifi-guard`, creates
-`/data/picket-unifi-guard/egress.json` (preserving any existing file), writes systemd units into
-`/etc/systemd/system/`, and enables `picket-unifi-guard.service`,
-`picket-unifi-guard-check.timer`, and `picket-unifi-guard-watch.service`.
+`/data/picket-unifi-guard/egress.json` (preserving any existing file), writes systemd units and the
+`unifi-core.service.d/picket-unifi-guard-csp.conf` drop-in into `/etc/systemd/system/`, and enables
+`picket-unifi-guard.service`, `picket-unifi-guard-check.timer`, and
+`picket-unifi-guard-watch.service`.
 
 1. Store a local UniFi admin API key (only needed for `provision-unifi`):
 
@@ -188,10 +210,12 @@ This installs `/data/picket-unifi-guard/picket-unifi-guard`, creates
 
 ## Rollback / Removal
 
-Use `uninstall` (not plain `remove`) to disable the periodic timer and stop any in-flight
-`check --repair` run; plain `remove` only clears active iptables chains until the next 10-minute
-timer tick re-applies them. Stop the check timer first so it cannot re-provision Layer 2 SNAT
-between `unprovision-unifi` and `uninstall`:
+Use `uninstall` (not plain `remove`) to disable the periodic timer, remove the
+`unifi-core.service.d/picket-unifi-guard-csp.conf` drop-in and nginx CSP snippet, and stop any
+in-flight `check --repair` run; plain `remove` only clears active iptables chains and the current
+nginx CSP snippet until the next 10-minute timer tick or `unifi-core` restart re-applies them. Stop
+the check timer first so it cannot re-provision Layer 2 SNAT between `unprovision-unifi` and
+`uninstall`:
 
 ```sh
 systemctl stop picket-unifi-guard-check.timer picket-unifi-guard-check.service picket-unifi-guard-watch.service

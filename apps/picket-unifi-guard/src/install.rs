@@ -8,6 +8,7 @@ use std::process::Command;
 
 use anyhow::{Context, Result, bail};
 
+use crate::csp::remove_console_csp;
 use crate::iptables::{ensure_safe_to_remove_nat, remove_rules};
 
 const EXAMPLE_CONFIG: &str = include_str!("../egress.example.json");
@@ -16,6 +17,8 @@ const GUARD_UNIT: &str = "picket-unifi-guard.service";
 const CHECK_UNIT: &str = "picket-unifi-guard-check.service";
 const CHECK_TIMER: &str = "picket-unifi-guard-check.timer";
 const WATCH_UNIT: &str = "picket-unifi-guard-watch.service";
+const UNIFI_CORE_DROPIN_DIR: &str = "unifi-core.service.d";
+const UNIFI_CORE_CSP_DROPIN: &str = "picket-unifi-guard-csp.conf";
 
 fn normalize_absolute(path: &Path) -> Result<PathBuf> {
     let abs = if path.is_absolute() {
@@ -147,6 +150,19 @@ pub fn render_unit_watch_service(install_dir: &Path, config_path: &Path) -> Resu
     ))
 }
 
+pub fn render_unifi_core_csp_dropin(install_dir: &Path, config_path: &Path) -> Result<String> {
+    let bin = validate_systemd_path(&install_dir.join(BIN_NAME), "binary path")?;
+    let cfg = validate_systemd_path(config_path, "config path")?;
+    let mounts = mounts_for(install_dir, config_path)?;
+    Ok(format!(
+        "[Unit]\n\
+         RequiresMountsFor={mounts}\n\
+         \n\
+         [Service]\n\
+         ExecStartPre=+-{bin} --config {cfg} apply-console-csp --no-reload\n"
+    ))
+}
+
 fn copy_if_different(src: &Path, dst: &Path) -> Result<()> {
     let same = match (fs::canonicalize(src), fs::canonicalize(dst)) {
         (Ok(a), Ok(b)) => a == b,
@@ -183,6 +199,7 @@ pub fn run_install(install_dir: &Path, config_path: &Path, systemd_dir: &Path, e
     let guard_unit = render_unit_guard(&abs_install, &abs_config)?;
     let check_unit = render_unit_check_service(&abs_install, &abs_config)?;
     let watch_unit = render_unit_watch_service(&abs_install, &abs_config)?;
+    let csp_dropin = render_unifi_core_csp_dropin(&abs_install, &abs_config)?;
 
     let created_install_dir = !abs_install.try_exists()?;
     fs::create_dir_all(&abs_install).with_context(|| format!("cannot create {}", abs_install.display()))?;
@@ -214,8 +231,11 @@ pub fn run_install(install_dir: &Path, config_path: &Path, systemd_dir: &Path, e
     fs::write(abs_systemd.join(CHECK_UNIT), check_unit)?;
     fs::write(abs_systemd.join(CHECK_TIMER), render_unit_check_timer())?;
     fs::write(abs_systemd.join(WATCH_UNIT), watch_unit)?;
+    let dropin_dir = abs_systemd.join(UNIFI_CORE_DROPIN_DIR);
+    fs::create_dir_all(&dropin_dir).with_context(|| format!("cannot create {}", dropin_dir.display()))?;
+    fs::write(dropin_dir.join(UNIFI_CORE_CSP_DROPIN), csp_dropin)?;
     println!(
-        "Installed binary and systemd units into {}",
+        "Installed binary, systemd units, and unifi-core CSP drop-in into {}",
         abs_systemd.display()
     );
 
@@ -287,6 +307,7 @@ pub fn run_uninstall(
             fs::remove_file(&path).with_context(|| format!("failed removing {}", path.display()))?;
         }
     }
+    remove_unifi_core_csp_dropin(systemd_dir)?;
 
     match Command::new("systemctl").arg("daemon-reload").output() {
         Ok(out) if out.status.success() => {}
@@ -317,6 +338,10 @@ pub fn run_uninstall(
         errors.push(format!("{err:#}"));
     }
 
+    if let Err(err) = remove_console_csp() {
+        errors.push(format!("failed removing console CSP config: {err:#}"));
+    }
+
     if !errors.is_empty() {
         bail!("uninstall encountered errors:\n- {}", errors.join("\n- "));
     }
@@ -325,6 +350,25 @@ pub fn run_uninstall(
         "Uninstalled systemd units from {} (config files preserved).",
         systemd_dir.display()
     );
+    Ok(())
+}
+
+fn remove_unifi_core_csp_dropin(systemd_dir: &Path) -> Result<()> {
+    let dropin_dir = systemd_dir.join(UNIFI_CORE_DROPIN_DIR);
+    let dropin_path = dropin_dir.join(UNIFI_CORE_CSP_DROPIN);
+    if dropin_path.try_exists()? {
+        fs::remove_file(&dropin_path)
+            .with_context(|| format!("failed removing {}", dropin_path.display()))?;
+    }
+    // Remove the drop-in directory only if it is now empty; leave sibling drop-ins untouched.
+    if let Err(err) = fs::remove_dir(&dropin_dir)
+        && !matches!(
+            err.kind(),
+            io::ErrorKind::NotFound | io::ErrorKind::DirectoryNotEmpty
+        )
+    {
+        return Err(err).with_context(|| format!("failed removing empty {}", dropin_dir.display()));
+    }
     Ok(())
 }
 
@@ -358,6 +402,12 @@ mod tests {
         assert!(watch_unit.contains(" watch\n"));
         assert!(watch_unit.contains("Restart=on-failure"));
         assert!(watch_unit.contains("RequiresMountsFor="));
+
+        let csp_dropin =
+            fs::read_to_string(sysd_dir.join(UNIFI_CORE_DROPIN_DIR).join(UNIFI_CORE_CSP_DROPIN)).unwrap();
+        assert!(csp_dropin.contains("ExecStartPre=+-"));
+        assert!(csp_dropin.contains("apply-console-csp --no-reload"));
+        assert!(csp_dropin.contains("RequiresMountsFor="));
 
         // Re-install must preserve customized config
         fs::write(&cfg_path, r#"{"mode":"monitor"}"#).unwrap();
@@ -394,5 +444,30 @@ mod tests {
             fs::read_to_string(root.join(WATCH_UNIT)).unwrap(),
             render_unit_watch_service(default_dir, default_cfg).unwrap()
         );
+        assert_eq!(
+            fs::read_to_string(root.join(UNIFI_CORE_DROPIN_DIR).join(UNIFI_CORE_CSP_DROPIN)).unwrap(),
+            render_unifi_core_csp_dropin(default_dir, default_cfg).unwrap()
+        );
+    }
+
+    #[test]
+    fn remove_csp_dropin_cleans_empty_dir_and_preserves_siblings() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sysd = tmp.path();
+        let dir = sysd.join(UNIFI_CORE_DROPIN_DIR);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join(UNIFI_CORE_CSP_DROPIN), "[Service]\n").unwrap();
+
+        remove_unifi_core_csp_dropin(sysd).unwrap();
+        assert!(!dir.try_exists().unwrap());
+
+        // When another drop-in exists in the same directory, only ours is removed.
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join(UNIFI_CORE_CSP_DROPIN), "[Service]\n").unwrap();
+        fs::write(dir.join("other.conf"), "[Service]\n").unwrap();
+
+        remove_unifi_core_csp_dropin(sysd).unwrap();
+        assert!(!dir.join(UNIFI_CORE_CSP_DROPIN).try_exists().unwrap());
+        assert!(dir.join("other.conf").try_exists().unwrap());
     }
 }

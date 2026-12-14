@@ -16,6 +16,9 @@ use crate::config::{
     DEFAULT_STATUS_FILE, GuardConfig, Mode, ProbeTarget, ResolvedUids, iface_pattern_matches,
     lookup_system_user,
 };
+use crate::csp::{
+    DEFAULT_UNIFI_HTTP_CONFIG_DIR, NginxControl, SystemNginx, apply_console_csp_with, verify_console_csp_with,
+};
 use crate::iptables::{
     active_backstop_snat_sources, apply_rules, detect_local_gateway_ipv4s, verify_applied_rules,
 };
@@ -383,7 +386,7 @@ pub fn write_status_file(
         (
             "repaired".to_string(),
             format!(
-                "egress guard repaired {} firewall drift issue(s) and passed verification",
+                "egress guard repaired {} drift issue(s) and passed verification",
                 repaired_issues.len()
             ),
         )
@@ -665,6 +668,66 @@ fn check_and_repair_backstop_snat(
     }
 }
 
+fn check_and_repair_console_csp_with(
+    cfg: &GuardConfig,
+    repair: bool,
+    http_config_dir: &Path,
+    nginx: &dyn NginxControl,
+    rule_failures: &mut Vec<String>,
+    repaired: &mut bool,
+    repaired_issues: &mut Vec<String>,
+) {
+    let csp_failures = verify_console_csp_with(&cfg.console_csp, http_config_dir, nginx);
+    if csp_failures.is_empty() {
+        return;
+    }
+    if !repair {
+        rule_failures.extend(csp_failures);
+        return;
+    }
+
+    eprintln!(
+        "WARNING: detected {} console CSP drift issue(s); reconciling nginx drop-in...",
+        csp_failures.len()
+    );
+    for issue in &csp_failures {
+        eprintln!("  drift: {issue}");
+    }
+    match apply_console_csp_with(&cfg.console_csp, http_config_dir, nginx, false, true) {
+        Ok(_) => {
+            let after = verify_console_csp_with(&cfg.console_csp, http_config_dir, nginx);
+            if after.is_empty() {
+                *repaired = true;
+                repaired_issues.extend(csp_failures);
+            } else {
+                rule_failures.extend(after);
+            }
+        }
+        Err(err) => {
+            rule_failures.push(format!("console CSP repair failed: {err:#}"));
+        }
+    }
+}
+
+fn check_and_repair_console_csp(
+    cfg: &GuardConfig,
+    repair: bool,
+    rule_failures: &mut Vec<String>,
+    repaired: &mut bool,
+    repaired_issues: &mut Vec<String>,
+) {
+    let nginx = SystemNginx::default();
+    check_and_repair_console_csp_with(
+        cfg,
+        repair,
+        Path::new(DEFAULT_UNIFI_HTTP_CONFIG_DIR),
+        &nginx,
+        rule_failures,
+        repaired,
+        repaired_issues,
+    );
+}
+
 fn collect_route_failures(cfg: &GuardConfig) -> (Vec<String>, bool) {
     let mut route_failures = Vec::new();
     let v4_default_ifaces = match read_default_route_ifaces(false) {
@@ -733,6 +796,13 @@ pub fn run_check(
         cfg,
         repair,
         prior_state_path,
+        &mut rule_failures,
+        &mut repaired,
+        &mut repaired_issues,
+    );
+    check_and_repair_console_csp(
+        cfg,
+        repair,
         &mut rule_failures,
         &mut repaired,
         &mut repaired_issues,
@@ -893,5 +963,74 @@ default via fe80::1 dev eth4 table 201 proto ra metric 1024
             let line = format_probe_outcome_line(&case);
             assert_eq!(parse_probe_outcome_line(&line), Some(case));
         }
+    }
+
+    #[test]
+    fn check_and_repair_console_csp_detects_and_heals_drift() {
+        struct MockNginx;
+        impl NginxControl for MockNginx {
+            fn is_running(&self) -> bool {
+                true
+            }
+            fn version(&self) -> Result<(u32, u32, u32)> {
+                Ok((1, 30, 7))
+            }
+            fn test_config(&self) -> Result<()> {
+                Ok(())
+            }
+            fn reload(&self) -> Result<()> {
+                Ok(())
+            }
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = crate::config::parse_config_str("{}").unwrap();
+        let nginx = MockNginx;
+
+        // Without --repair: reports missing CSP config
+        let mut failures = Vec::new();
+        let mut repaired = false;
+        let mut repaired_issues = Vec::new();
+        check_and_repair_console_csp_with(
+            &cfg,
+            false,
+            tmp.path(),
+            &nginx,
+            &mut failures,
+            &mut repaired,
+            &mut repaired_issues,
+        );
+        assert_eq!(failures.len(), 1);
+        assert!(!repaired);
+
+        // With --repair: restores config and records drift in repaired_issues
+        failures.clear();
+        check_and_repair_console_csp_with(
+            &cfg,
+            true,
+            tmp.path(),
+            &nginx,
+            &mut failures,
+            &mut repaired,
+            &mut repaired_issues,
+        );
+        assert!(failures.is_empty(), "unexpected failures: {failures:?}");
+        assert!(repaired);
+        assert_eq!(repaired_issues.len(), 1);
+
+        // Subsequent check passes cleanly with zero repair
+        repaired = false;
+        repaired_issues.clear();
+        check_and_repair_console_csp_with(
+            &cfg,
+            true,
+            tmp.path(),
+            &nginx,
+            &mut failures,
+            &mut repaired,
+            &mut repaired_issues,
+        );
+        assert!(failures.is_empty());
+        assert!(!repaired);
     }
 }

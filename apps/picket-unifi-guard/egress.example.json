@@ -27,6 +27,10 @@
     "manage_ntp": true,
     "gateway_ips": []
   },
+  "console_csp": {
+    "enabled": true,
+    "report_only": false
+  },
   "check": {
     "probe_user": "nobody",
     "probe_targets": ["1.1.1.1:443", "8.8.8.8:443"],
