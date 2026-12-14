@@ -154,6 +154,14 @@ pub struct Edge {
     pub fw: Arc<crate::firewall::FwClient>,
     /// Temporary allows and the recent-blocks ring (edge.md §12).
     pub bypass: Arc<crate::bypass::Bypass>,
+    /// Core's controller requests and hints for the designated edge's UniFi worker (#729).
+    pub controller: Arc<crate::controller::Controller>,
+    /// The UniFi assignment an integrated edge holds, with its lease (#729).
+    pub assignment: Arc<crate::assignment::Assignments>,
+    /// Which local DNS queries are the gateway's own (#729).
+    pub origins: Arc<crate::gateway::origin::Origins>,
+    /// The gateway's destination access (#729).
+    pub gateway: Arc<crate::gateway::client::GatewayClient>,
     pub admin: Arc<AdminRegistry>,
     pub hooks: Hooks,
     /// The DNS data path (edge.md §4–§10).

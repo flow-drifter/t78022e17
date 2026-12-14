@@ -1,3 +1,5 @@
+import { DeviceHistory } from "@/features/unifi/history";
+import { assignmentReason } from "@/features/unifi/reasons";
 // One alert (an object page, DESIGN §3): what it means and where it comes from first, then what
 // was found, the evidence, the history, and the record as core stored it last.
 import * as React from "react";
@@ -22,9 +24,9 @@ import { ALERT_AREA } from "@/lib/terms";
 import { useEvidence } from "./evidence-data";
 import { EvidencePanel, WireExamples } from "./evidence";
 import { leaveNote } from "./flash";
-import { BlockedBy, ColdShare, PublicSuffixes, TlsVersionRefused } from "./findings";
+import { BlockedBy, ColdShare, NetworkCoverage, PublicSuffixes, TlsVersionRefused } from "./findings";
 import { areaOfAlert, detailsOf, keepsEvidence, num, originOf, text, useKindCatalogue } from "./kinds";
-import { areaSearch, kindSearch } from "./search";
+import { areaSearch, kindSearch, requestScope } from "./search";
 import { AlertStateBadge, SeverityBadge } from "./severity";
 import { AlertSubjects } from "./subjects";
 
@@ -56,6 +58,20 @@ export const HISTORY_KEPT = 1000;
  * core groups it under (ads.tracker.example under example.com): lists are checked by the name
  * asked for, so that is the name shown and checked; the domain is a row of its own when it differs.
  */
+function assignmentFacts(d: ReturnType<typeof detailsOf>) {
+  const items: [React.ReactNode, React.ReactNode][] = [];
+  const assignment = text(d.assignment);
+  const refusal = text(d.refusal);
+  if (assignment) items.push(["Policy revision", <SafeText key="policy-revision" mono>{assignment}</SafeText>]);
+  if (assignment || refusal) {
+    const reason = refusal ?? text(d.selected);
+    if (reason) items.push(["Assignment reason", <SafeText key="assignment-reason">{assignmentReason(reason)}</SafeText>]);
+    if (text(d.network)) items.push(["Network ID", <SafeText key="network-id" mono>{text(d.network)}</SafeText>]);
+    if (text(d.mac)) items.push(["Observed MAC address", <SafeText key="observed-mac-address" mono>{text(d.mac)}</SafeText>]);
+  }
+  return items;
+}
+
 function Request({ alert: a }: { alert: Alert }) {
   const d = detailsOf(a);
   const device = text(d.device) ?? text(d.source_addr);
@@ -65,18 +81,22 @@ function Request({ alert: a }: { alert: Alert }) {
   const plain = (n: string) => n.replace(/\.$/, "").toLowerCase();
   const under = name && domain && plain(domain) !== plain(name) ? domain : null;
   const record = text(d.record);
+  const scope = requestScope(text(d.edge) ?? a.edge ?? undefined, text(d.answered_at) ?? undefined);
   if (!device && !profile && !name && !record) return null;
   const items: [React.ReactNode, React.ReactNode][] = [];
+  if (scope.edge) items.push(["Edge", <SafeText key="edge">{scope.edge}</SafeText>]);
+  if (scope.from) items.push(["Query time", formatTime(String(d.answered_at))]);
+  items.push(...assignmentFacts(d));
   if (device)
     items.push([
       "Device",
       <span className="flex flex-wrap items-baseline gap-x-3">
-        <Link to="/devices/$deviceKey" params={{ deviceKey: device }} className={link}>
+        <Link to="/devices/$deviceKey" params={{ deviceKey: device }} search={scope} className={link}>
           <SafeText>{device}</SafeText>
         </Link>
         {/* By the device's key, an address key included: core matches the key `/devices` lists (A-60). */}
-        <Link to="/queries" search={{ device }} className={`text-small ${link}`}>
-          Its queries
+        <Link to="/queries" search={{ ...scope, device }} className={`text-small ${link}`}>
+          {scope.from ? "View surrounding queries" : "Its queries"}
         </Link>
       </span>,
     ]);
@@ -92,7 +112,7 @@ function Request({ alert: a }: { alert: Alert }) {
       "Name",
       <span className="flex flex-wrap items-baseline gap-x-3">
         <SafeText mono>{name}</SafeText>
-        <Link to="/queries" search={{ name, match: "suffix" }} className={`text-small ${link}`}>
+        <Link to="/queries" search={{ ...scope, name, match: "suffix" }} className={`text-small ${link}`}>
           Queries for this name
         </Link>
         <Link to="/check" search={{ name, ...(profile ? { profile } : {}) }} className={`text-small ${link}`}>
@@ -105,7 +125,7 @@ function Request({ alert: a }: { alert: Alert }) {
       "Domain",
       <span className="flex flex-wrap items-baseline gap-x-3">
         <SafeText mono>{under}</SafeText>
-        <Link to="/queries" search={{ name: under, match: "suffix" }} className={`text-small ${link}`}>
+        <Link to="/queries" search={{ ...scope, name: under, match: "suffix" }} className={`text-small ${link}`}>
           Queries under this domain
         </Link>
       </span>,
@@ -307,6 +327,8 @@ export function AlertDetailPage() {
       {a.kind === "category_blocked" && <BlockedBy details={details} />}
       {a.kind === "bundle_cold_share" && <ColdShare details={details} />}
       {a.kind === "bundle_guardrail" && details.warning === "public_suffix" && <PublicSuffixes details={details} />}
+      {q.data.device_context && <DeviceHistory context={q.data.device_context} alert />}
+      <NetworkCoverage kind={a.kind} details={details} />
       {a.kind === "edge_tls_version_refused" && <TlsVersionRefused details={details} />}
       {a.kind === "wire_mismatch" && <WireExamples alert={a} evidence={evidence} />}
       {keeps ? (

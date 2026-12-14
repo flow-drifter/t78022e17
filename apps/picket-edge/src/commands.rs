@@ -175,6 +175,7 @@ pub fn status(edge: &Edge) -> Value {
             json!({
                 "connected": st.connected,
                 "rules_ok": st.rules_ok,
+                "apply_error": st.apply_error,
                 "helper_version": st.helper_version,
                 "entries": edge.fw.live_count(),
             })

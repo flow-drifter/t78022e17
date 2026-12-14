@@ -123,6 +123,15 @@ pub async fn logs(
     }
 }
 
+/// The refusal of a request whose key was replaced, or its edge deleted, while its body arrived.
+pub(crate) async fn refused_since(state: &SharedState, peer: &super::EdgePeer) -> Option<Response> {
+    match super::pinned(state, peer, false).await {
+        super::Pin::Held => None,
+        super::Pin::Gone => Some(key_gone()),
+        super::Pin::Unknown => Some(registration_unknown()),
+    }
+}
+
 /// `403`: the request's key was replaced, or its edge deleted, after the request began.
 fn key_gone() -> Response {
     error(
@@ -295,14 +304,14 @@ fn unavailable(edge: &str, e: &IngestError) -> Response {
 /// instead of a reset connection and splits the batch (edge.md §11).
 pub const DRAIN_MAX: usize = 64 << 20;
 
-enum BodyError {
+pub(crate) enum BodyError {
     TooLarge,
     Unreadable,
 }
 
 /// Reads a body of at most `max` bytes; past it, drains up to [`DRAIN_MAX`] and reports
 /// `TooLarge`.
-async fn read_capped(mut body: Body, max: usize) -> Result<bytes::Bytes, BodyError> {
+pub(crate) async fn read_capped(mut body: Body, max: usize) -> Result<bytes::Bytes, BodyError> {
     use http_body_util::BodyExt;
     let mut buf = bytes::BytesMut::new();
     let mut total = 0usize;

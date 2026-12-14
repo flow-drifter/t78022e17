@@ -53,6 +53,12 @@ pub struct EdgeConfig {
     pub lookup_providers: BTreeMap<String, LookupProviderConfig>,
     pub firewall: FirewallConfig,
     pub unifi: UnifiConfig,
+    /// A managed rule for a withdrawn network or family can still reach a held DNS listener.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub dns_cleanup_pending: bool,
+    /// A known limitation of the controller's gateway policy support.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gateway_unavailable: Option<String>,
     pub logging: LoggingConfig,
     pub limits: Limits,
     pub memory: MemoryConfig,
@@ -64,9 +70,15 @@ pub struct EdgeConfig {
 
 impl EdgeConfig {
     /// True when this config needs picket-edge-helper (edge.md §9): any firewall interface or a
-    /// UniFi redirect.
+    /// UniFi redirect, or a UniFi network policy that checks DNS or destination access.
     pub fn needs_helper(&self) -> bool {
-        !self.firewall.interfaces.is_empty() || self.unifi.redirect.is_some()
+        !self.firewall.interfaces.is_empty()
+            || self.unifi.redirect.is_some()
+            || self
+                .unifi
+                .networks
+                .iter()
+                .any(crate::unifi_nat::NetworkPolicy::needs_helper)
     }
 }
 
@@ -91,6 +103,12 @@ pub struct Manifest {
     /// (`requests.install_now`), never part of the offer.
     pub release: Option<ReleaseOffer>,
     pub requests: Requests,
+    /// The UniFi assignment an integrated edge applies (#729), fetched by id from
+    /// `assignments/<fp>/<id>.json`, with the lease that bounds how long it may grant access.
+    /// `None`: no complete controller read for the edge's site yet (or the edge isn't
+    /// integrated); an integrated edge then refuses integrated access.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub assignment: Option<crate::unifi::AssignmentLease>,
 }
 
 /// The secrets envelope a manifest names.
@@ -124,6 +142,28 @@ pub struct Requests {
     /// expires or it is revoked. Left out when empty.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub granted_allows: Vec<GrantedAllow>,
+    /// Controller writes for the designated edge to make (#729), at most
+    /// [`crate::unifi::MAX_CONTROLLER_WRITES`]; each reported in `applied.controller_writes`.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub controller_writes: Vec<crate::unifi::ControllerWrite>,
+    /// Read the controller now (the designated edge): an id the edge reports in
+    /// `applied.controller_refresh` once the read it started has been sent.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub controller_refresh: Option<String>,
+    /// The designated edge's right to write to its controller now (#729): writes, NAT rules
+    /// and their removal need it as well as the config's `writes`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub controller_authority: Option<crate::unifi::ControllerAuthority>,
+    /// The designated edge's NAT work (#729), at most [`crate::unifi_nat::MAX_NAT_INTENTS`]:
+    /// the port-53 redirect of every integrated edge's network that checks or manages one, each
+    /// reported in `applied.controller_nat`. Desired state, not one-shot commands; a missing
+    /// intent removes nothing.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub controller_nat: Vec<crate::unifi_nat::NatIntent>,
+    /// Every NAT rule Picket created that core knows of, at most
+    /// [`crate::unifi_nat::MAX_NAT_RULES`], with those no intent wants marked `remove`.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub controller_nat_rules: Vec<crate::unifi_nat::NatRule>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -223,7 +263,7 @@ pub struct Client {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(default)]
 pub struct Profile {
-    /// Address ranges, MACs and client names admitted; default everyone.
+    /// Address ranges, addresses and MACs admitted on a standalone edge; default everyone.
     pub admitted_sources: Vec<String>,
     /// Allow bundles, in order (ladder step 2).
     pub allow: Vec<String>,
@@ -922,8 +962,6 @@ pub struct FwInterface {
 #[serde(default)]
 pub struct FirewallConfig {
     pub interfaces: Vec<FwInterface>,
-    pub always_reachable: Vec<String>,
-    pub exempt_sources: Vec<String>,
     pub ack_wait_ms: u32,
 }
 
@@ -931,8 +969,6 @@ impl Default for FirewallConfig {
     fn default() -> Self {
         Self {
             interfaces: vec![],
-            always_reachable: vec![],
-            exempt_sources: vec![],
             ack_wait_ms: 20,
         }
     }
@@ -941,7 +977,25 @@ impl Default for FirewallConfig {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(default)]
 pub struct UnifiConfig {
+    /// The port-53 redirect check by interface name, for an edge without `networks`.
     pub redirect: Option<Redirect>,
+    /// An integrated edge's UniFi networks (#729), by controller id: DNS redirection, IPv6
+    /// DNS and destination access per network, each off unless set. With `site` set, a
+    /// non-empty list replaces `redirect` and `firewall.interfaces` (core refuses both at once).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub networks: Vec<crate::unifi_nat::NetworkPolicy>,
+    /// The UniFi site (`_id`) this edge serves (#729). Set, the edge is integrated: its profile
+    /// choice follows the site's assignment (networks, client groups, device tags), and the
+    /// default profile, client entries and `admitted_sources` don't apply. Unset: standalone.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub site: Option<String>,
+    /// The controller, on the designated edge only: core renders it into no other edge's config.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(skip)]
+    pub controller: Option<crate::unifi::ControllerConfig>,
+    /// The gateway's own destination access (#729): `off` unless set.
+    #[serde(skip_serializing_if = "crate::gateway::GatewayDestination::is_default")]
+    pub gateway: crate::gateway::GatewayDestination,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]

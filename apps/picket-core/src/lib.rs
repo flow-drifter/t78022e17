@@ -74,6 +74,7 @@ pub mod scheduler;
 pub mod settings;
 pub mod state;
 pub mod store;
+pub mod unifi;
 pub mod util;
 pub mod web;
 

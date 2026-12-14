@@ -2,14 +2,14 @@
 // look at Retention, and one save sends every changed setting, each as the key core stores.
 import * as React from "react";
 import { StaleEntity, StaleSettings, useSaveSettings } from "@/api/queries";
-import type { NetworkRef, SettingsView } from "@/api/types";
+import type { SettingsView } from "@/api/types";
 import { useFormState, type FormApi } from "@/components/patterns/form-shell";
 import type { ControlProps } from "@/components/patterns/field";
 import { DurationInput } from "@/components/patterns/inputs";
 import { SettingField, type Provenance } from "@/components/patterns/setting-field";
 import { TagInput } from "@/components/patterns/tag-input";
 import { Input } from "@/components/ui/input";
-import { NetworkPicker } from "@/features/networks/network-picker";
+import { Switch } from "@/components/ui/switch";
 import { APPLIES_TEXT, RESET, SETTING, SETTINGS, changedKeys, changesOf, defaultOf, defaultWords, movedKeys, patchOf, pinMoves, resetKeys, sameValue, settingsRefusal, storedOf, undoesPins, validate, valueWords, valuesOf, type Control, type Settings, type Values } from "./model";
 
 /** A setting another tab or admin changed, pinned or unpinned since the draft was started. */
@@ -199,14 +199,17 @@ function SettingControl({ c, label, control, value, set }: { c: Control; label: 
       return <NumberInput {...control} value={value as number | null} onChange={set} unit={c.unit} min={c.min} max={c.max} />;
     case "duration":
       return <DurationInput {...control} value={value as string | null} onChange={set} units={c.units} unitLabel={`${label}, unit`} />;
-    case "networks":
-      return <NetworkPicker {...control} addressOnly title={label} label={label} purpose={c.purpose} empty={c.empty} value={(value as NetworkRef[] | null) ?? []} onChange={set} />;
+    case "bind":
+      return <Input {...control} className="max-w-md font-mono" value={(value as string | null) ?? ""} onChange={(e) => set(e.target.value.trim() || null)} placeholder="All addresses" spellCheck={false} />;
+    case "switch":
+      return <Switch {...control} checked={value === true} onCheckedChange={set} />;
     case "names":
     case "addresses":
       // An address that is not one is named by the form's own check, under the field.
       return <TagInput id={control.id} aria-describedby={control["aria-describedby"]} invalid={control["aria-invalid"]} value={(value as string[] | null) ?? []} onChange={set} placeholder={c.placeholder} />;
+    case "origin":
     case "path":
-      return <Input {...control} className="max-w-xl font-mono" value={(value as string | null) ?? ""} onChange={(e) => set(e.target.value === "" ? null : e.target.value)} placeholder="/etc/picket/…" />;
+      return <Input {...control} className="max-w-xl font-mono" value={(value as string | null) ?? ""} onChange={(e) => set(e.target.value === "" ? null : e.target.value)} placeholder={c.kind === "origin" ? "https://files.example" : "/etc/picket/…"} />;
     case "custom":
       return null;
   }

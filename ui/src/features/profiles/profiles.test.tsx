@@ -16,22 +16,58 @@ import { DEFAULT, KIDS, T, VALIDATOR, core, impact, puts, tab } from "./testing"
 afterEach(() => clearFollows());
 
 
+const activeBinding = {
+  profile: "kids", additional: false, state: "active", renamed: false, misleading_name: false,
+  created_at: "2026-03-10T12:00:00Z", updated_at: "2026-03-10T12:00:00Z",
+};
+
 describe("the profiles collection", () => {
   it("lists each profile with who gets it, what it blocks with and what is on trial", async () => {
-    core();
+    core(undefined, [{ path: "/unifi/profile-usage", body: [
+      { profile: "kids", edges: ["north", "south"], bindings: [
+        { ...activeBinding, id: "b-north", name_at_bind: "Classroom", edge: "north", site: "campus", kind: "network", object: "n1", name: "Classroom" },
+        { ...activeBinding, id: "b-south", name_at_bind: "Tablets", edge: "south", site: "annex", kind: "client_group", object: "g2", name: "Tablets" },
+      ] },
+    ] }]);
     renderApp("/profiles");
     const table = await screen.findByRole("table", { name: "Profiles" }, T);
     const kids = within(table).getByRole("link", { name: "Kids" }).closest("tr")!;
-    await waitFor(() => expect(kids).toHaveTextContent(/1 client entry: \d+ seen device/), T);
-    expect(within(kids).getByRole("link", { name: "block-common" })).toHaveAttribute("href", "/bundles/block-common");
+    await waitFor(() => expect(kids).toHaveTextContent("2 assignments"), T);
+    expect(kids).toHaveTextContent("2 edges");
+    expect(within(kids).getByRole("link", { name: "Kids" })).toHaveAttribute("href", "/profiles/kids");
+    await userEvent.setup().click(within(kids).getByRole("button", { name: "More about Kids" }));
+    const detail = kids.nextElementSibling as HTMLElement;
+    expect(detail).toHaveTextContent("north · Classroom, south · Tablets");
+    expect(within(detail).getByRole("link", { name: "block-common" })).toHaveAttribute("href", "/bundles/block-common");
     // A trial observes: its link leads to what it would have blocked.
-    expect(within(kids).getByRole("link", { name: "block-new" })).toHaveAttribute("href", "/profiles/kids/trials/block-new");
-    expect(kids).toHaveTextContent("Observing");
+    expect(within(detail).getByRole("link", { name: "block-new" })).toHaveAttribute("href", "/profiles/kids/trials/block-new");
+    expect(detail).toHaveTextContent("Observing");
     const def = within(table).getByRole("link", { name: "Default" }).closest("tr")!;
-    expect(def).toHaveTextContent("Default profile");
-    expect(def).toHaveTextContent(/The default profile: \d+ seen device/);
+    expect(def).toHaveTextContent("Unassigned");
     expect(screen.getByRole("link", { name: "New profile" })).toHaveAttribute("href", "/new/profile");
     expect(within(kids).getByRole("link", { name: "Duplicate Kids" })).toHaveAttribute("href", "/new/profile?from=kids");
+  });
+});
+
+describe("shared assignments", () => {
+  it("lists every edge affected by an edit and links the binding by site and stable object ID", async () => {
+    core(undefined, [{ path: "/unifi/profile-usage", body: [
+      { profile: "kids", edges: ["east", "west"], bindings: [
+        { ...activeBinding, id: "b-east", name_at_bind: "Classes", edge: "east", site: "campus", kind: "network", object: "room-a", name: "Classes" },
+        { ...activeBinding, id: "b-west", name_at_bind: "Classes", edge: "west", site: "annex", kind: "network", object: "room-b", name: "Classes" },
+      ] },
+    ] }]);
+    renderApp("/profiles/kids");
+    const summary = (await screen.findByRole("heading", { name: "Used on 2 edges" }, T)).closest("section")!;
+    const links = within(summary).getAllByRole("link", { name: "Classes" });
+    expect(links.map((link) => {
+      const url = new URL(link.getAttribute("href")!, location.href);
+      return [url.pathname, url.searchParams.get("edge"), url.searchParams.get("record")];
+    })).toEqual([
+      ["/networks", "east", "east/campus/network/room-a"],
+      ["/networks", "west", "west/annex/network/room-b"],
+    ]);
+    expect(screen.queryByText("No assignments use this profile")).toBeNull();
   });
 });
 
@@ -55,7 +91,7 @@ describe("creating a profile", () => {
     await user.type(id, "tablets");
     await user.type(name, "!");
     expect(id).toHaveValue("tablets");
-    expect(document.querySelector("[data-slot=impact]")).toHaveTextContent("It reaches no device until a client entry assigns it");
+    expect(document.querySelector("[data-slot=impact]")).toHaveTextContent("Assign the new profile in Networks");
     await user.click(screen.getByRole("button", { name: "Create profile" }));
     await waitFor(() => expect(router.state.location.pathname).toBe("/profiles/tablets"), T);
     const post = mutations(calls).find((c) => c.path === "/profiles")!;
@@ -234,7 +270,7 @@ describe("a profile's page: one draft across its tabs", () => {
     expect(tab(/^Overview/)).toHaveAttribute("aria-selected", "true");
     const entries = await screen.findByRole("list", { name: "Client entries that assign this profile" }, T);
     expect(within(entries).getByRole("link", { name: "tablet" })).toHaveAttribute("href", "/clients/tablet");
-    // The addresses that select the profile, whatever the client list says.
+    // Addresses clients can use to request the named profile.
     const addresses = await screen.findByRole("list", { name: "Addresses that select this profile" }, T);
     expect(addresses).toHaveTextContent("https://dns.home.arpa/dns-query/kids");
     expect(within(addresses).getByRole("button", { name: "Copy the DoH URL of DoH LAN" })).toBeInTheDocument();
@@ -251,8 +287,8 @@ describe("a profile's page: one draft across its tabs", () => {
     core([DEFAULT, VALIDATOR, { ...KIDS, id: "spare", name: "Spare", block: [], trial_bundles: [] }]);
     renderApp("/profiles/spare");
     expect(await screen.findByText("This profile blocks nothing", undefined, T)).toBeInTheDocument();
-    expect(await screen.findByText("No device gets this profile by the client list or the default", undefined, T)).toBeInTheDocument();
-    expect(screen.getByRole("link", { name: "Assign it to a new client" })).toHaveAttribute("href", "/new/client?profile=spare");
+    expect(await screen.findByText("No assignments use this profile", undefined, T)).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: "Assign it in Networks" })).toHaveAttribute("href", "/networks");
     expect(screen.getAllByRole("link", { name: "Open Protection" })[0]).toHaveAttribute("href", "/profiles/spare?tab=protection");
   });
 
@@ -314,8 +350,6 @@ describe("a profile's page: one draft across its tabs", () => {
     ]);
     renderApp("/profiles/kids?tab=settings");
     await user.type(await screen.findByLabelText("Name", undefined, T), " two");
-    await user.click(tab(/^Protection/));
-    await screen.findByRole("group", { name: "Block bundles" }, T);
     await user.click(screen.getByRole("button", { name: "Save profile" }));
     const summary = await waitFor(() => {
       const el = document.querySelector("[data-slot=error-summary]");
@@ -324,9 +358,9 @@ describe("a profile's page: one draft across its tabs", () => {
     }, T);
     // Core's path is named by the field's label, and the tab that holds it says so.
     expect(summary).toHaveTextContent("Blocked reply lifetime: block_response.ttl is at most 86400");
-    expect(tab(/^Settings/)).toHaveAccessibleName("Settings · 1 problem");
+    expect(tab(/^Protection/)).toHaveAccessibleName("Protection · 1 problem");
     await user.click(within(summary).getByRole("link", { name: "Blocked reply lifetime" }));
-    // The tab opens, the closed section opens for its problem, and the field has the focus.
+    // The tab opens with focus on the invalid field.
     const field = await screen.findByLabelText("Blocked reply lifetime", undefined, T);
     await waitFor(() => expect(field).toHaveFocus(), T);
     expect(field).toHaveAttribute("aria-invalid", "true");

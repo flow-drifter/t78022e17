@@ -1,12 +1,12 @@
 import { WaypointsIcon } from "lucide-react";
 import type { NavEntry } from "@/nav/types";
+import { parseInventorySearch } from "@/features/unifi/search";
 import { page } from "./route";
 
-/** Networks: named sets of addresses that profiles, edges and Settings refer to (decision record 0220). */
+/** Network assignments are scoped to an edge and site. */
 export const routes = [
-  page("/networks", () => import("@/features/networks/networks-page"), "NetworksPage"),
-  page("/networks/$networkId", () => import("@/features/networks/network-page"), "NetworkPage"),
-  page("/new/network", () => import("@/features/networks/network-page"), "NewNetworkPage"),
+  page("/networks", () => import("@/features/unifi/networks"), "SiteNetworksPage", parseInventorySearch),
+  page("/networks/controller", () => import("@/features/unifi/controller"), "ControllerPage"),
 ];
 
-export const nav: NavEntry[] = [{ group: "network", order: 25, to: "/networks", label: "Networks", icon: WaypointsIcon, owns: ["/new/network"] }];
+export const nav: NavEntry[] = [{ group: "protect", order: 8, to: "/networks", label: "Networks", icon: WaypointsIcon }];

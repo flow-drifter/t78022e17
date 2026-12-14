@@ -1,3 +1,4 @@
+import { useIdentity } from "@/api/queries";
 import { DownloadIcon } from "lucide-react";
 import { PageHeader, Panel } from "@/components/patterns/page";
 import { QueryView } from "@/components/common/states";
@@ -42,6 +43,7 @@ const FIREFOX_RISK =
 
 /** Browser extension: the Brave and Firefox builds, with SHA-256 sums and install steps. */
 export function BrowserExtensionPage() {
+  const downloads = useIdentity().data?.services.downloads;
   const builds = useQuery({ queryKey: ["browser-extension"], queryFn: ({ signal }) => unwrap(client.GET("/api/ui/v1/browser-extension", { signal })), staleTime: Infinity });
   return (
     <div className="space-y-4">
@@ -53,7 +55,8 @@ export function BrowserExtensionPage() {
         {(d) => (
           <div className="grid gap-4 lg:grid-cols-2">
             {d.items.map((b) => {
-              const href = safePath(b.path, b.file);
+              const path = safePath(b.path, b.file);
+              const href = downloads && path ? downloads + path : null;
               return (
                 <Panel key={b.path} title={<span className="capitalize">{b.browser}</span>} description={`Version ${b.version}, ${formatBytes(b.size)}`}>
                   <div className="space-y-3">

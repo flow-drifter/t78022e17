@@ -1,3 +1,4 @@
+import { isIpAddress } from "@/lib/ip";
 import * as React from "react";
 import { Input } from "@/components/ui/input";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
@@ -14,16 +15,9 @@ import { TagInput } from "./tag-input";
 export function isAddressOrRange(text: string): boolean {
   const [addr, prefix, extra] = text.trim().split("/");
   if (extra !== undefined || !addr) return false;
-  const v4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(addr);
-  const max = v4 ? 32 : 128;
+  const max = addr.includes(":") ? 128 : 32;
   if (prefix !== undefined && (!/^\d{1,3}$/.test(prefix) || Number(prefix) > max)) return false;
-  if (v4) return v4.slice(1).every((p) => Number(p) <= 255);
-  if (!addr.includes(":") || !/^[0-9a-f:.]+$/i.test(addr)) return false;
-  const halves = addr.split("::");
-  if (halves.length > 2) return false;
-  const groups = halves.flatMap((h) => (h ? h.split(":") : []));
-  if (groups.some((g) => !/^[0-9a-f]{1,4}$/i.test(g))) return false;
-  return halves.length === 2 ? groups.length <= 7 : groups.length === 8;
+  return isIpAddress(addr);
 }
 
 /**

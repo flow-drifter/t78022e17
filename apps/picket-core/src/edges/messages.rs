@@ -158,7 +158,14 @@ pub fn sanitize_have(h: &mut Have) {
         activation,
         secrets,
         secrets_key,
+        assignment,
     } = h;
+    if assignment
+        .as_deref()
+        .is_some_and(|a| !picket_api::ids::is_object_id(a))
+    {
+        *assignment = None;
+    }
     ids(config);
     ids(secrets);
     id_map(bundles);
@@ -291,6 +298,10 @@ fn sanitize_applied(a: &mut Applied) {
         install_now,
         revoked_allows,
         grants,
+        controller_writes,
+        controller_refresh,
+        controller_nat,
+        controller_nat_rules,
     } = a;
     let id = |o: &mut Option<String>| {
         if o.as_deref().is_some_and(|i| !picket_api::ids::is_id64(i)) {
@@ -321,6 +332,111 @@ fn sanitize_applied(a: &mut Applied) {
         }
     }
     *grants = bounded_grants;
+    // Controller writes (#729): ids as core makes them, bounded text.
+    let mut writes = BTreeMap::new();
+    for (k, mut v) in std::mem::take(controller_writes) {
+        if writes.len() >= picket_api::unifi::MAX_CONTROLLER_WRITES || k.is_empty() || k.len() > 64 {
+            continue;
+        }
+        if let Some(e) = &mut v.error {
+            cut(&mut e.code, 64);
+            cut(&mut e.detail, 512);
+        }
+        if v.created
+            .as_deref()
+            .is_some_and(|c| !picket_api::unifi::is_object_id(c))
+        {
+            v.created = None;
+        }
+        writes.insert(k, v);
+    }
+    *controller_writes = writes;
+    if controller_refresh.as_deref().is_some_and(|r| r.len() > 64) {
+        *controller_refresh = None;
+    }
+    sanitize_nat(controller_nat, controller_nat_rules);
+}
+
+fn sanitize_nat(
+    controller_nat: &mut BTreeMap<String, picket_api::unifi_nat::NatResult>,
+    controller_nat_rules: &mut BTreeMap<String, picket_api::unifi_nat::NatRule>,
+) {
+    // Bound NAT results and rules to the expected keys and markers, controller
+    // ids, bounded text.
+    let id_ok = |o: &Option<String>| o.as_deref().is_none_or(picket_api::unifi::is_object_id);
+    let mut nat = BTreeMap::new();
+    for (k, mut v) in std::mem::take(controller_nat) {
+        if nat.len() >= picket_api::unifi_nat::MAX_NAT_INTENTS || !picket_api::unifi::is_object_id(&k) {
+            continue;
+        }
+        if !id_ok(&v.rule_id) {
+            v.rule_id = None;
+        }
+        if !id_ok(&v.matched) {
+            v.matched = None;
+        }
+        if v.marker
+            .as_deref()
+            .is_some_and(|m| !picket_api::unifi_nat::is_marker(m))
+        {
+            v.marker = None;
+        }
+        cut(&mut v.key, 64);
+        cut(&mut v.generation, 64);
+        v.conflicts.retain(|c| picket_api::unifi::is_object_id(c));
+        v.conflicts.truncate(16);
+        if let Some(e) = &mut v.error {
+            cut(&mut e.code, 64);
+            cut(&mut e.detail, 512);
+        }
+        nat.insert(k, v);
+    }
+    *controller_nat = nat;
+    let mut rules = BTreeMap::new();
+    for (k, mut v) in std::mem::take(controller_nat_rules) {
+        if rules.len() >= picket_api::unifi_nat::MAX_NAT_RULES
+            || !picket_api::unifi_nat::is_marker(&k)
+            || !id_ok(&v.rule_id)
+            || ![&v.key, &v.edge, &v.site, &v.network, &v.generation]
+                .iter()
+                .all(|s| !s.is_empty() && s.len() <= 64)
+        {
+            continue;
+        }
+        if let Some(e) = &mut v.error {
+            cut(&mut e.code, 64);
+            cut(&mut e.detail, 512);
+        }
+        rules.insert(k, v);
+    }
+    *controller_nat_rules = rules;
+}
+
+/// `unifi_networks` (#729): at most one entry per policy an edge may carry, ids as the
+/// controller makes them, two families each, bounded text.
+fn sanitize_networks(list: &mut Vec<picket_api::unifi_nat::NetworkStatus>) {
+    let mut seen = std::collections::BTreeSet::new();
+    list.retain(|n| picket_api::unifi::is_object_id(&n.network) && seen.insert(n.network.clone()));
+    list.truncate(picket_api::unifi_nat::MAX_NETWORK_POLICIES);
+    for n in list.iter_mut() {
+        cut(&mut n.generation, 64);
+        if let Some(i) = &mut n.interface {
+            cut(i, 32);
+        }
+        if let Some(r) = &mut n.ingress_reason {
+            cut(r, 256);
+        }
+        let mut fams = std::collections::BTreeSet::new();
+        n.families.retain(|f| fams.insert(f.family));
+        for f in &mut n.families {
+            for r in [&mut f.dns_reason, &mut f.destination_reason]
+                .into_iter()
+                .flatten()
+            {
+                cut(r, 256);
+            }
+        }
+    }
 }
 
 /// `cert_roots` (api.md §3; core.md §11): listener ids that are labels, roots that are
@@ -486,6 +602,28 @@ pub fn sanitize_hello(h: &mut Hello) -> Result<(), MessageError> {
     Ok(())
 }
 
+/// Bounds the gateway's preflight (#729): a few families, uplinks and endpoints, short texts.
+fn sanitize_gateway(g: &mut picket_api::gateway::GatewayStatus) {
+    const MAX_ITEMS: usize = 16;
+    const MAX_TEXT: usize = 512;
+    let cut = |s: &mut String| cut(s, MAX_TEXT);
+    g.families.truncate(4);
+    g.uplinks.truncate(MAX_ITEMS);
+    g.reasons.truncate(MAX_ITEMS);
+    g.watchdog.endpoints.truncate(MAX_ITEMS);
+    cut(&mut g.state);
+    g.uplinks.iter_mut().for_each(cut);
+    g.reasons.iter_mut().for_each(cut);
+    g.watchdog.endpoints.iter_mut().for_each(cut);
+    for f in &mut g.families {
+        cut(&mut f.family);
+        cut(&mut f.state);
+        for o in [&mut f.chain, &mut f.block, &mut f.reason].into_iter().flatten() {
+            cut(o);
+        }
+    }
+}
+
 /// Bounds a `heartbeat`; refuses one whose boot is malformed.
 pub fn sanitize_heartbeat(hb: &mut Heartbeat) -> Result<(), MessageError> {
     let Heartbeat {
@@ -512,8 +650,12 @@ pub fn sanitize_heartbeat(hb: &mut Heartbeat) -> Result<(), MessageError> {
         interfaces,
         host: _,
         diag_log,
+        gateway,
+        unifi_hint,
+        unifi_networks,
     } = hb;
     check_boot(boot)?;
+    sanitize_networks(unifi_networks);
     sanitize_metrics(metrics);
     bounded_map(dropped, MAX_REASONS);
     if let Some(v) = versions
@@ -529,6 +671,15 @@ pub fn sanitize_heartbeat(hb: &mut Heartbeat) -> Result<(), MessageError> {
     sanitize_cert_roots(cert_roots);
     if let Some(r) = interfaces {
         crate::edges::interfaces::sanitize(r);
+    }
+    if let Some(g) = gateway {
+        sanitize_gateway(g);
+    }
+    if unifi_hint
+        .as_deref()
+        .is_some_and(|h| !picket_api::unifi::is_object_id(h))
+    {
+        *unifi_hint = None;
     }
     if let Some(d) = diag_log {
         // A reason is a short code (`picket_api::session::DiagLog`); anything else isn't kept.

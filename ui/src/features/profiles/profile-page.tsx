@@ -1,3 +1,4 @@
+import { ProfileAssignments, useProfileUsage } from "@/features/unifi/usage";
 import { QueryPreview } from "@/features/preview/query-preview";
 // One profile (DESIGN §3 object page): Overview, Protection, Settings and History. Protection and
 // Settings edit one draft, held above the tabs, so a tab switch keeps it; while it holds unsaved
@@ -63,10 +64,15 @@ function DeleteProfile({ profile, allowNext }: { profile: ProfileDef; allowNext:
   const { reach, failed, defaultProfile } = useReach(id);
   const edges = useEdgeStatuses();
   const remove = useDeleteEntity("profiles");
+  const assignments = useProfileUsage();
+  const bound = assignments.data?.find((row) => row.profile === id)?.bindings.length;
   const removal = useOutcome();
   const [confirming, setConfirming] = React.useState(false);
   let body: React.ReactNode;
   if (profile.system) body = <Explain>Picket made this profile and needs it: a system profile cannot be deleted.</Explain>;
+  else if (assignments.isPending) body = <Explain>Checking profile assignments…</Explain>;
+  else if (assignments.isError) body = <Explain>Cannot check the assignments that use this profile.</Explain>;
+  else if (bound) body = <Explain>Remove this profile’s assignments in <Link className="underline" to="/networks">Networks</Link> before deleting it.</Explain>;
   else if (!reach) body = <Explain>{failed ? "Whether anything still uses this profile could not be read. Core refuses the delete if a client entry assigns it or it is the default." : "Checking what uses this profile…"}</Explain>;
   else if (reach.isDefault || reach.entries.length > 0)
     body = (
@@ -97,7 +103,7 @@ function DeleteProfile({ profile, allowNext }: { profile: ProfileDef; allowNext:
   else
     body = (
       <div className="space-y-2">
-        <Explain>No client entry assigns this profile and it is not the default, so core accepts deleting it.</Explain>
+        <Explain>No assignment uses this profile. Core checks again when you delete it.</Explain>
         <Button type="button" variant="outline" className="text-critical-foreground" onClick={() => setConfirming(true)} disabled={removal.busy}>
           <Trash2Icon /> Delete profile
         </Button>
@@ -218,7 +224,7 @@ export function ProfilePage() {
             {p?.system && <StatusBadge title="Picket made this profile and needs it. It can be edited in part, not deleted.">System</StatusBadge>}
           </PairBadges>
         }
-        description="The protection its devices get: what it blocks and allows with, what is on trial, which lookups it asks, and how it answers."
+        description="Shared profile · Changes apply across all edges that use this profile."
         actions={
           <Button asChild variant="outline">
             <Link to="/new/profile" search={{ from: profileId }}>
@@ -227,6 +233,7 @@ export function ProfilePage() {
           </Button>
         }
       />
+      {p && <ProfileAssignments profile={profileId} />}
       {/* The profile and where its settings come from are read together: a refresh that fails says so once, and Retry reads both. */}
       <QueryView query={{ data: profile.data, isPending: profile.isPending, error: profile.error ?? (profile.data === undefined ? null : resolved.error), refetch: () => Promise.all([profile.refetch(), resolved.refetch()]) }} what="The profile" rows={8}>
         {(saved) => (
@@ -279,7 +286,7 @@ export function NewProfilePage() {
       <PageHeader
         title="New profile"
         crumbs={[{ label: "Profiles", to: "/profiles" }, { label: "New profile" }]}
-        description="A profile is the protection a set of devices gets. It reaches no device until a client entry assigns it, it is made the default, or a device uses its DoH URL or DoT name."
+        description="Choose how this profile handles DNS. Assign it in Networks through a UniFi network, client group or device tag. Standalone edges use their own assignments."
       />
       {search.from ? (
         <QueryView query={{ data: source ?? (copy.error ? undefined : copy.data), isPending: copy.isPending, error: source ? null : copy.error, refetch: copy.refetch }} what="The profile to copy" rows={6}>

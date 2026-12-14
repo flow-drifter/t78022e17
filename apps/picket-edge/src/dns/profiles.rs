@@ -4,16 +4,16 @@
 //!   profile-id table, all immutable; the neighbour map (rtnetlink) supplies each source
 //!   address's MAC.
 //! - **Device:** one MAC with every address the neighbour table holds for it; an address with no
-//!   MAC belongs to the client whose `source_ips` hold it (most specific range first, ties to the
-//!   first listed), else is a device of its own. Rate limits, temporary allows and the log's
-//!   `device` are per device.
+//!   MAC is a device of its own, even when a client's `source_ips` hold it: a range chooses a
+//!   profile and names the device in the log, but routed sources behind one range are distinct
+//!   devices. Rate limits, temporary allows and the record's `device_key` are per device.
 //! - **Profile choice,** first match wins: (1) the profile named in the DoH path or DoT name,
 //!   which must exist and admit the client (else DoH 403, DoT REFUSED with EDE 18); (2) the
 //!   client listing the device's MAC, then the clients whose `source_ips` hold the source address,
 //!   most specific first; (3) `default_profile`. In 2 and 3 a profile that doesn't admit the
 //!   client is skipped; none left → REFUSED with EDE 18.
-//! - **`admitted_sources`:** address ranges admit the source address, MACs that device, client
-//!   names that client's devices (its MACs and its source ranges).
+//! - **`admitted_sources`:** address ranges admit the source address, MACs that device. Nothing
+//!   else: an entry never names a client or another list.
 
 use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
@@ -113,6 +113,22 @@ pub struct Admission {
 }
 
 impl Admission {
+    /// Compiles `admitted_sources`; an entry that is neither a range nor a MAC is skipped and
+    /// counted in `skipped`.
+    pub fn of(sources: &[String], skipped: &mut usize) -> Self {
+        let mut a = Self::default();
+        for s in sources.iter().take(picket_api::edge_limits::PROFILE_SOURCES) {
+            if let Some(n) = parse_range(s) {
+                a.ranges.insert(n);
+            } else if let Some(m) = parse_mac(s) {
+                a.macs.insert(m);
+            } else {
+                *skipped += 1;
+            }
+        }
+        a
+    }
+
     pub fn admits(&self, dev: &Device) -> bool {
         self.ranges.contains(dev.ip) || dev.mac.is_some_and(|m| self.macs.contains(&m))
     }
@@ -130,23 +146,38 @@ pub struct Device {
     pub range_client: Option<u32>,
 }
 
-/// What rate limits, temporary allows and the recent-blocks ring key a device by.
+impl Device {
+    /// The device's key: its MAC, else its address. A client range only chooses the profile, so
+    /// two routed sources it holds keep their own limits, allows and alerts.
+    pub fn key(&self) -> DeviceKey {
+        self.mac.map_or(DeviceKey::Addr(self.ip), DeviceKey::Mac)
+    }
+}
+
+/// What rate limits, temporary allows and the recent-blocks ring key a device by: its observed
+/// MAC, else its address. Never a client entry: a range may hold many devices.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum DeviceKey {
     Mac(Mac),
-    Client(Arc<str>),
     Addr(IpAddr),
 }
 
 impl DeviceKey {
-    /// The form `allows.json` stores (`StoredAllow::device`): the MAC, the client name or the
-    /// address.
+    /// The form `allows.json` stores (`StoredAllow::device`): the MAC or the address.
     pub fn text(&self) -> String {
         match self {
             Self::Mac(m) => format_mac(m),
-            Self::Client(c) => c.to_string(),
             Self::Addr(ip) => ip.to_string(),
         }
+    }
+
+    /// The key a stored device text names ([`Self::text`]); `None` for anything else.
+    pub fn parse(text: &str) -> Option<Self> {
+        parse_mac(text).map(Self::Mac).or_else(|| {
+            text.parse::<IpAddr>()
+                .ok()
+                .map(|ip| Self::Addr(ip.to_canonical()))
+        })
     }
 
     /// Calls `f` with [`Self::text`] written into a stack buffer: no allocation on the query
@@ -154,7 +185,6 @@ impl DeviceKey {
     pub fn with_text<R>(&self, f: impl FnOnce(&str) -> R) -> R {
         use std::fmt::Write as _;
         match self {
-            Self::Client(c) => f(c),
             Self::Mac(m) => {
                 let mut b = StackText::default();
                 #[expect(
@@ -232,8 +262,6 @@ pub struct Clients {
     /// Prefix → the first client listing it.
     v4: PrefixMap<Ipv4Net, u32>,
     v6: PrefixMap<Ipv6Net, u32>,
-    /// Per client name: its MACs and ranges (for `admitted_sources` naming a client).
-    members: HashMap<Arc<str>, (Vec<Mac>, Vec<IpNet>)>,
 }
 
 impl std::fmt::Debug for Clients {
@@ -255,13 +283,10 @@ impl Clients {
                 profile: c.profile.as_deref().map(Into::into),
                 tags: c.tags.iter().take(MAX_TAGS).map(|t| t.as_str().into()).collect(),
             });
-            let mut macs = vec![];
-            let mut nets = vec![];
             for m in c.macs.iter().take(MAX_SOURCES) {
                 match parse_mac(m) {
                     Some(mac) => {
                         out.by_mac.entry(mac).or_insert(idx);
-                        macs.push(mac);
                     }
                     None => *skipped += 1,
                 }
@@ -272,20 +297,15 @@ impl Clients {
                         if out.v4.get(&n).is_none() {
                             out.v4.insert(n, idx);
                         }
-                        nets.push(IpNet::V4(n));
                     }
                     Some(IpNet::V6(n)) => {
                         if out.v6.get(&n).is_none() {
                             out.v6.insert(n, idx);
                         }
-                        nets.push(IpNet::V6(n));
                     }
                     None => *skipped += 1,
                 }
             }
-            let e = out.members.entry(name).or_default();
-            e.0.extend(macs);
-            e.1.extend(nets);
         }
         out
     }
@@ -325,45 +345,12 @@ impl Clients {
         d.mac_client.or(d.range_client).and_then(|i| self.get(i))
     }
 
-    /// The device's key (edge.md §5): its MAC; with none, the client whose `source_ips` hold the
-    /// address; else the address.
-    pub fn key(&self, d: &Device) -> DeviceKey {
-        if let Some(m) = d.mac {
-            return DeviceKey::Mac(m);
-        }
-        match d.range_client.and_then(|i| self.get(i)) {
-            Some(c) => DeviceKey::Client(Arc::clone(&c.name)),
-            None => DeviceKey::Addr(d.ip),
-        }
-    }
-
     /// The log's `device` (api.md §5): the client's name, else the MAC, else none.
     pub fn log_name(&self, d: &Device) -> Option<String> {
         if let Some(c) = self.naming_client(d) {
             return Some(c.name.to_string());
         }
         d.mac.map(|m| format_mac(&m))
-    }
-
-    /// Compiles `admitted_sources`.
-    pub fn admission(&self, sources: &[String], skipped: &mut usize) -> Admission {
-        let mut a = Admission::default();
-        for s in sources.iter().take(picket_api::edge_limits::PROFILE_SOURCES) {
-            if let Some(n) = parse_range(s) {
-                a.ranges.insert(n);
-            } else if let Some(m) = parse_mac(s) {
-                a.macs.insert(m);
-            } else if let Some((macs, nets)) = self.members.get(s.as_str()) {
-                a.macs.extend(macs.iter().copied());
-                for n in nets {
-                    a.ranges.insert(*n);
-                }
-            } else {
-                // An unknown client name admits nobody (the client may have been removed).
-                *skipped += 1;
-            }
-        }
-        a
     }
 }
 
@@ -450,13 +437,14 @@ mod tests {
     fn device_text_on_the_stack_equals_text() {
         for k in [
             DeviceKey::Mac([0xaa, 0x0b, 0, 0xff, 1, 2]),
-            DeviceKey::Client("Kids tablet".into()),
             DeviceKey::Addr("192.168.1.140".parse().unwrap()),
             DeviceKey::Addr("ffff:ffff:ffff:ffff:ffff:ffff:255.255.255.255".parse().unwrap()),
             DeviceKey::Addr("2001:db8::1".parse().unwrap()),
         ] {
             assert_eq!(k.with_text(str::to_owned), k.text());
+            assert_eq!(DeviceKey::parse(&k.text()).map(|p| p.text()), Some(k.text()));
         }
+        assert_eq!(DeviceKey::parse("Kids tablet"), None);
     }
 
     fn client(name: &str, macs: &[&str], ips: &[&str], profile: Option<&str>) -> Client {
@@ -483,7 +471,7 @@ mod tests {
                 .iter()
                 .map(|(p, src)| {
                     let s: Vec<String> = src.iter().map(|x| x.to_string()).collect();
-                    (p.to_string(), clients.admission(&s, &mut skipped))
+                    (p.to_string(), Admission::of(&s, &mut skipped))
                 })
                 .collect();
             Fixture {
@@ -522,7 +510,7 @@ mod tests {
                 client("named-only", &["aa:bb:cc:dd:ee:09"], &[], None),
             ],
             &[
-                ("adults", &["office-pc", "aa:bb:cc:dd:ee:03"]),
+                ("adults", &["aa:bb:cc:dd:ee:01", "aa:bb:cc:dd:ee:03"]),
                 ("kids", ALL),
                 ("tv", &["10.0.0.0/8"]),
                 ("strict", ALL),
@@ -562,7 +550,7 @@ mod tests {
             Choice::NamedRefused
         );
         assert_eq!(f.choose(Some("nope"), "192.168.1.11", None), Choice::NamedRefused);
-        // By client name: office-pc's MAC is admitted to adults.
+        // By MAC: office-pc's is admitted to adults.
         assert_eq!(
             f.choose(Some("adults"), "192.168.1.12", Some("aa:bb:cc:dd:ee:01")),
             p("adults")
@@ -626,18 +614,19 @@ mod tests {
         );
         assert_eq!(skipped, 1);
         let d = c.device("192.168.1.9".parse().unwrap(), None);
-        assert_eq!(
-            c.key(&d),
-            DeviceKey::Client("narrow".into()),
-            "ties go to the first listed"
-        );
+        // The range names it (ties go to the first listed) but never keys it: two routed
+        // sources behind one range are two devices.
+        assert_eq!(d.key(), DeviceKey::Addr("192.168.1.9".parse().unwrap()));
         assert_eq!(c.log_name(&d).as_deref(), Some("narrow"));
+        let other = c.device("192.168.1.10".parse().unwrap(), None);
+        assert_eq!(c.log_name(&other).as_deref(), Some("narrow"));
+        assert_ne!(other.key(), d.key());
         let d = c.device("10.1.1.1".parse().unwrap(), None);
-        assert_eq!(c.key(&d), DeviceKey::Addr("10.1.1.1".parse().unwrap()));
+        assert_eq!(d.key(), DeviceKey::Addr("10.1.1.1".parse().unwrap()));
         assert_eq!(c.log_name(&d), None);
         let mac = parse_mac("aa:bb:cc:dd:ee:01").unwrap();
         let d = c.device("192.168.1.9".parse().unwrap(), Some(mac));
-        assert_eq!(c.key(&d), DeviceKey::Mac(mac));
+        assert_eq!(d.key(), DeviceKey::Mac(mac));
         assert_eq!(c.log_name(&d).as_deref(), Some("pc"));
         let unknown = parse_mac("aa:bb:cc:dd:ee:77").unwrap();
         let d = c.device("10.0.0.1".parse().unwrap(), Some(unknown));

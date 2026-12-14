@@ -21,8 +21,6 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::config::model::NetworkRef;
-
 // Compiled-in release public keys (`release_keys`, core.md §11; build-and-test.md §1),
 // populated at build time from `PICKET_RELEASE_PUB` / `PICKET_RELEASE_PUB_FILE`.
 include!(concat!(env!("OUT_DIR"), "/release_keys.rs"));
@@ -38,14 +36,19 @@ pub const KEYS: &[&str] = &[
     "web.key_file",
     "web.names",
     "web.addresses",
-    "web.http_port",
-    "web.allow_networks",
+    "web.bind",
     "web.session_idle",
     "web.session_lifetime",
-    "lists.allow_networks",
+    "downloads.port",
+    "downloads.bind",
+    "downloads.http_port",
+    "downloads.public_url",
     "lists.profile_recheck_interval",
-    "metrics.allow_networks",
+    "metrics.enabled",
+    "metrics.port",
+    "metrics.bind",
     "edge_api.port",
+    "edge_api.bind",
     "lanca.zones",
     "retention.query_logs",
     "retention.metrics",
@@ -97,6 +100,7 @@ pub const READ_ONLY_KEYS: &[&str] = &["lanca.zones"];
 #[serde(default)]
 pub struct Settings {
     pub web: WebSettings,
+    pub downloads: DownloadsSettings,
     pub lists: ListsSettings,
     pub metrics: MetricsSettings,
     pub edge_api: EdgeApiSettings,
@@ -130,9 +134,14 @@ pub enum WebTls {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(default)]
 pub struct WebSettings {
-    /// The web port (UI, UI API, lists, `/healthz`, `/metrics`).
+    /// The administration port: the UI, the UI API and `/healthz`.
     #[schemars(extend("x-picket" = {"applies": "restart"}))]
     pub port: u16,
+    /// The address the administration port listens on; none (the default) listens on every
+    /// address. Who may reach it is the network's to decide (a firewall, a Core VLAN).
+    #[schemars(extend("x-picket" = {"applies": "restart"}))]
+    pub bind: Option<IpAddr>,
+    /// TLS of every HTTPS port: administration, downloads and metrics.
     #[schemars(extend("x-picket" = {"applies": "restart"}))]
     pub tls: WebTls,
     /// PEM certificate chain for `web.tls = file`.
@@ -147,12 +156,6 @@ pub struct WebSettings {
     /// the managed certificate; other addresses need a file certificate or a configured DNS name
     /// for verified HTTPS. This does not change binding or client access.
     pub addresses: Vec<String>,
-    /// Optional plain-HTTP port for `/lists/*` and the LAN CA root.
-    #[schemars(extend("x-picket" = {"applies": "restart"}))]
-    pub http_port: Option<u16>,
-    /// Networks that may reach the UI, the UI API and `/healthz`; everything else is refused.
-    /// Their address ranges apply (MAC addresses don't). Default: everyone.
-    pub allow_networks: Vec<NetworkRef>,
     /// A UI sign-in ends this long after the last request it made, from any open tab (the UI's
     /// live updates don't count): 5m to 7d. Applies at once, to current sessions too.
     pub session_idle: DurationStr,
@@ -169,26 +172,52 @@ impl Default for WebSettings {
             tls: WebTls::Managed,
             cert_file: None,
             key_file: None,
+            bind: None,
             names: vec![],
             addresses: vec![],
-            http_port: None,
-            allow_networks: everyone(),
             session_idle: DurationStr::hours(1),
             session_lifetime: DurationStr::hours(12),
         }
     }
 }
 
-fn everyone() -> Vec<NetworkRef> {
-    vec![NetworkRef::everyone()]
+/// The downloads port's default.
+pub const DEFAULT_DOWNLOADS_PORT: u16 = 8444;
+/// The metrics port's default.
+pub const DEFAULT_METRICS_PORT: u16 = 9464;
+
+/// The downloads port: what devices and browsers fetch without signing in.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(default)]
+pub struct DownloadsSettings {
+    /// The downloads port (`web.tls`): browser lists, the LAN CA root and the browser extension.
+    #[schemars(extend("x-picket" = {"applies": "restart"}))]
+    pub port: u16,
+    /// The address the downloads ports listen on; none (the default) listens on every address.
+    #[schemars(extend("x-picket" = {"applies": "restart"}))]
+    pub bind: Option<IpAddr>,
+    /// Optional plain-HTTP port for `/lists/*` and the LAN CA root only, for devices that don't
+    /// trust the LAN CA yet.
+    #[schemars(extend("x-picket" = {"applies": "restart"}))]
+    pub http_port: Option<u16>,
+    /// HTTPS origin advertised for downloads behind a reverse proxy. Does not change the listener.
+    pub public_url: Option<String>,
+}
+
+impl Default for DownloadsSettings {
+    fn default() -> Self {
+        Self {
+            port: DEFAULT_DOWNLOADS_PORT,
+            bind: None,
+            http_port: None,
+            public_url: None,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(default)]
 pub struct ListsSettings {
-    /// Networks that may fetch browser lists, the LAN CA root and the extension downloads. Their
-    /// address ranges apply (MAC addresses don't). Default: everyone.
-    pub allow_networks: Vec<NetworkRef>,
     /// The most often a DNS change rebuilds a profile's pruned browser list.
     pub profile_recheck_interval: DurationStr,
 }
@@ -196,18 +225,34 @@ pub struct ListsSettings {
 impl Default for ListsSettings {
     fn default() -> Self {
         Self {
-            allow_networks: everyone(),
             profile_recheck_interval: DurationStr::minutes(30),
         }
     }
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+/// The Prometheus export (`GET /metrics`) on a port of its own.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(default)]
 pub struct MetricsSettings {
-    /// Networks that may read `GET /metrics`; none (the default) turns the export off. Their
-    /// address ranges apply (MAC addresses don't).
-    pub allow_networks: Vec<NetworkRef>,
+    /// Off (the default): no metrics port listens at all.
+    #[schemars(extend("x-picket" = {"applies": "restart"}))]
+    pub enabled: bool,
+    /// The metrics port (`web.tls`), serving `/metrics` only.
+    #[schemars(extend("x-picket" = {"applies": "restart"}))]
+    pub port: u16,
+    /// The address the metrics port listens on; none (the default) listens on every address.
+    #[schemars(extend("x-picket" = {"applies": "restart"}))]
+    pub bind: Option<IpAddr>,
+}
+
+impl Default for MetricsSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            port: DEFAULT_METRICS_PORT,
+            bind: None,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -216,12 +261,16 @@ pub struct EdgeApiSettings {
     /// The edge API port (mTLS).
     #[schemars(extend("x-picket" = {"applies": "restart"}))]
     pub port: u16,
+    /// The address the edge API port listens on; none (the default) listens on every address.
+    #[schemars(extend("x-picket" = {"applies": "restart"}))]
+    pub bind: Option<IpAddr>,
 }
 
 impl Default for EdgeApiSettings {
     fn default() -> Self {
         Self {
             port: picket_api::edge_api::DEFAULT_EDGE_PORT,
+            bind: None,
         }
     }
 }
@@ -449,7 +498,7 @@ pub struct AlertsSettings {
     /// (`delay.applicable` in GET alert-kinds); a delay for any other kind is refused (422).
     /// Kinds not listed use these defaults: `edge_offline` 5 min; `edge_upstream_down`,
     /// `edge_redirect_missing`, `edge_fw_layout_unknown` and `edge_fw_catch_all` 2 min;
-    /// `edge_helper_unreachable` and `edge_proxy_unreachable` 1 min; `edge_ssd_unavailable`, `edge_diag_off_ssd`,
+    /// `edge_helper_unreachable`, `edge_proxy_unreachable`, `edge_unifi_controller` and `edge_unifi_nat` 1 min; `edge_ssd_unavailable`, `edge_diag_off_ssd`,
     /// `edge_spool_off_ssd` and `lanca_listener_other_root` 10 min; `edge_cold_unchecked` and `upstream_invalid_spike` 5 min; `feed_down`,
     /// `feed_provider_down`, `sqs_queue_down` and `dnssec_unavailable` 60 min;
     /// `lookup_provider_down` 15 min; any other kind at once.
@@ -554,22 +603,15 @@ pub fn release_keys() -> Vec<String> {
 // ---------------------------------------------------------------------------------------------
 // Storage
 
-/// Settings whose default is more open than what an admin may have set: who may reach the web
-/// port, the lists and the metrics export, the resolver core asks (system DNS), and the group the
-/// DNSSEC audit sends every audited name to (#72: Cloudflare's by default, where an admin may have
-/// chosen a resolver of their own to keep those names). A stored row of one that can't be read
-/// must never fall back to its default: [`unreadable_fail_closed`].
-pub const FAIL_CLOSED: &[&str] = &[
-    "web.allow_networks",
-    "lists.allow_networks",
-    "metrics.allow_networks",
-    "resolver",
-    "dnssec.group",
-];
+/// Settings whose default is more open than what an admin may have set: the resolver core asks
+/// (system DNS), and the group the DNSSEC audit sends every audited name to (#72: Cloudflare's by
+/// default, where an admin may have chosen a resolver of their own to keep those names). A stored
+/// row of one that can't be read must never fall back to its default: [`unreadable_fail_closed`].
+pub const FAIL_CLOSED: &[&str] = &["resolver", "dnssec.group"];
 
 /// The [`FAIL_CLOSED`] settings whose stored row can't be read (not JSON, or not a value of its
-/// type): the shared references refuse to load while any is, so the web guard answers 503 and
-/// core's resolver builds no client rather than using the open default (decision record 0220).
+/// type): the shared references refuse to load while any is, so core's resolver builds no client
+/// rather than using the open default (decision record 0220).
 pub fn unreadable_fail_closed(conn: &Connection) -> Result<Vec<String>> {
     let mut st = conn.prepare("SELECT key, value_json FROM settings")?;
     let rows = st
@@ -597,24 +639,20 @@ pub fn unreadable_fail_closed(conn: &Connection) -> Result<Vec<String>> {
 mod fail_closed_tests {
     use super::*;
 
-    /// A stored access list, resolver or DNSSEC audit group that can't be read is reported, never
-    /// its open default.
+    /// A stored resolver or DNSSEC audit group that can't be read is reported, never its open
+    /// default.
     #[test]
-    fn unreadable_access_lists_and_resolvers_are_reported() {
+    fn unreadable_resolvers_are_reported() {
         let c = Connection::open_in_memory().unwrap();
         c.execute_batch("CREATE TABLE settings (key TEXT PRIMARY KEY, value_json TEXT NOT NULL)")
             .unwrap();
         assert!(unreadable_fail_closed(&c).unwrap().is_empty());
         c.execute_batch(
-            "INSERT INTO settings VALUES ('web.allow_networks', '{oops'), ('resolver', '42'),
-             ('lists.allow_networks', '[{\"network\": \"private\"}]'), ('dnssec.audit.enabled', 'nope'),
-             ('dnssec.group', '42')",
+            "INSERT INTO settings VALUES ('web.bind', '{oops'), ('resolver', '42'),
+             ('dnssec.audit.enabled', 'nope'), ('dnssec.group', '42')",
         )
         .unwrap();
-        assert_eq!(
-            unreadable_fail_closed(&c).unwrap(),
-            ["dnssec.group", "resolver", "web.allow_networks"]
-        );
+        assert_eq!(unreadable_fail_closed(&c).unwrap(), ["dnssec.group", "resolver"]);
     }
 }
 
@@ -882,6 +920,31 @@ pub fn normalize_web_addresses(addresses: &[String]) -> Result<Vec<String>> {
     Ok(out)
 }
 
+/// Whether a port's bind address can be bound as written: one unicast address of this host's.
+/// Every address is `null`, not `0.0.0.0` or `::`; an IPv6 link-local address would need an
+/// interface, which an address alone doesn't name.
+pub fn check_bind(ip: IpAddr) -> std::result::Result<(), String> {
+    if picket_api::is_unspecified(ip) {
+        return Err(format!(
+            "{ip} is every address: leave the bind address empty instead"
+        ));
+    }
+    if ip.is_multicast() || matches!(ip, IpAddr::V4(v4) if v4.is_broadcast()) {
+        return Err(format!("{ip} is not a unicast address"));
+    }
+    if let IpAddr::V6(v6) = ip {
+        if v6.to_ipv4_mapped().is_some() {
+            return Err(format!("write {ip} as its IPv4 address"));
+        }
+        if v6.is_unicast_link_local() {
+            return Err(format!(
+                "{ip} is link-local, which needs an interface: use another of core's addresses"
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// A settings problem: the key and a message.
 pub type SettingIssue = (String, String);
 
@@ -890,25 +953,44 @@ pub fn validate(s: &Settings) -> Vec<SettingIssue> {
     let mut out: Vec<SettingIssue> = Vec::new();
     let mut err = |k: &str, m: String| out.push((k.to_string(), m));
 
-    if s.web.port == 0 {
-        err("web.port", "the web port can't be 0".into());
+    // Every port core listens on: each set and each its own. A port is checked against the ones
+    // listed before it, so the later key carries the message.
+    let mut ports: Vec<(&str, &str, u16)> = vec![
+        ("web.port", "the administration port", s.web.port),
+        ("edge_api.port", "the edge API port", s.edge_api.port),
+        ("downloads.port", "the downloads port", s.downloads.port),
+    ];
+    if let Some(p) = s.downloads.http_port {
+        ports.push(("downloads.http_port", "the plain-HTTP downloads port", p));
     }
-    if s.edge_api.port == 0 {
-        err("edge_api.port", "the edge API port can't be 0".into());
+    if s.metrics.enabled {
+        ports.push(("metrics.port", "the metrics port", s.metrics.port));
     }
-    if s.web.port == s.edge_api.port {
-        err(
-            "edge_api.port",
-            "the edge API port must differ from the web port".into(),
-        );
+    for (i, (key, what, port)) in ports.iter().enumerate() {
+        if *port == 0 {
+            err(key, format!("{what} can't be 0"));
+        } else if let Some((_, other, _)) = ports[..i].iter().find(|(_, _, p)| p == port) {
+            err(key, format!("{what} must differ from {other}"));
+        }
     }
-    if let Some(p) = s.web.http_port
-        && (p == 0 || p == s.web.port || p == s.edge_api.port)
+    for (key, bind) in [
+        ("web.bind", s.web.bind),
+        ("edge_api.bind", s.edge_api.bind),
+        ("downloads.bind", s.downloads.bind),
+        ("metrics.bind", s.metrics.bind),
+    ] {
+        if let Some(ip) = bind
+            && let Err(e) = check_bind(ip)
+        {
+            err(key, e);
+        }
+    }
+    if let Some(origin) = &s.downloads.public_url
+        && !reqwest::Url::parse(origin).is_ok_and(|url| {
+            url.scheme() == "https" && url.origin().ascii_serialization() == origin.trim_end_matches('/')
+        })
     {
-        err(
-            "web.http_port",
-            "the plain-HTTP port must be set and differ from the web and edge API ports".into(),
-        );
+        err("downloads.public_url", "Use a canonical HTTPS origin such as https://downloads.example without a path, credentials, query or fragment.".into());
     }
     if s.web.tls == WebTls::File {
         for (k, v) in [
@@ -1267,6 +1349,104 @@ mod tests {
             "edges.min_firmware",
         ] {
             assert!(keys.contains(&k), "{k} in {issues:?}");
+        }
+    }
+
+    #[test]
+    fn every_listener_has_a_port_of_its_own() {
+        let keys = |patch: Value| {
+            let (s, _) = apply_patch(&Settings::default(), &patch, false).unwrap();
+            validate(&s).into_iter().map(|(k, _)| k).collect::<Vec<_>>()
+        };
+        let d = Settings::default();
+        assert_eq!(d.downloads.port, DEFAULT_DOWNLOADS_PORT);
+        assert!(
+            keys(serde_json::json!({"downloads":{"public_url":"https://files.example:8080/"}})).is_empty()
+        );
+        for invalid in [
+            "https://x.example/list",
+            "http://x.example",
+            "https://x.example?q",
+            "https://user@x.example",
+        ] {
+            assert_eq!(
+                keys(serde_json::json!({"downloads":{"public_url":invalid}})),
+                ["downloads.public_url"]
+            );
+        }
+        assert!(!d.metrics.enabled, "metrics are off by default");
+        assert_eq!(d.web.bind, None);
+        // A disabled metrics port may share a number; an enabled one may not.
+        assert!(keys(serde_json::json!({"metrics": {"port": 8443}})).is_empty());
+        assert_eq!(
+            keys(serde_json::json!({"metrics": {"enabled": true, "port": 8443}})),
+            ["metrics.port"]
+        );
+        assert_eq!(
+            keys(serde_json::json!({"downloads": {"port": 7443}})),
+            ["downloads.port"]
+        );
+        assert_eq!(
+            keys(serde_json::json!({"downloads": {"http_port": 8444}})),
+            ["downloads.http_port"]
+        );
+        assert_eq!(
+            keys(serde_json::json!({"downloads": {"http_port": 0}})),
+            ["downloads.http_port"]
+        );
+        assert!(
+            keys(serde_json::json!({"downloads": {"http_port": 8080}, "metrics": {"enabled": true}}))
+                .is_empty()
+        );
+        // The retired keys are gone.
+        for retired in [
+            serde_json::json!({"web": {"allow_networks": []}}),
+            serde_json::json!({"web": {"http_port": 8080}}),
+            serde_json::json!({"lists": {"allow_networks": []}}),
+            serde_json::json!({"metrics": {"allow_networks": []}}),
+        ] {
+            assert!(apply_patch(&d, &retired, false).is_err(), "{retired}");
+        }
+    }
+
+    #[test]
+    fn bind_addresses_are_one_unicast_address() {
+        let keys = |patch: Value| {
+            let (s, _) = apply_patch(&Settings::default(), &patch, false).unwrap();
+            validate(&s).into_iter().map(|(k, _)| k).collect::<Vec<_>>()
+        };
+        for ok in ["127.0.0.1", "192.168.10.2", "::1", "fd00::2"] {
+            assert!(keys(serde_json::json!({"web": {"bind": ok}, "edge_api": {"bind": ok}, "downloads": {"bind": ok}, "metrics": {"bind": ok}})).is_empty(), "{ok}");
+        }
+        for bad in [
+            "0.0.0.0",
+            "::",
+            "224.0.0.1",
+            "255.255.255.255",
+            "::ffff:10.0.0.1",
+            "fe80::1",
+        ] {
+            assert_eq!(
+                keys(serde_json::json!({"downloads": {"bind": bad}})),
+                ["downloads.bind"],
+                "{bad}"
+            );
+            assert_eq!(
+                keys(serde_json::json!({"edge_api": {"bind": bad}})),
+                ["edge_api.bind"],
+                "{bad}"
+            );
+        }
+        for bad in ["core.home.arpa", "10.0.0.1:8443", "10.0.0.0/24"] {
+            assert!(
+                apply_patch(
+                    &Settings::default(),
+                    &serde_json::json!({"web": {"bind": bad}}),
+                    false
+                )
+                .is_err(),
+                "{bad}"
+            );
         }
     }
 

@@ -56,11 +56,14 @@ export const LIST_HINTS: Record<ListKind, string> = {
 /** Core's list path segment rule (apps/picket-core lists::serve). */
 const SEGMENT = /^[A-Za-z0-9_-][A-Za-z0-9._-]{0,127}$/;
 
-/**
- * A browser list's URL (bundles.md §8 "Serving"): `/lists/profiles/<profile>-all.txt` (all),
- * `/lists/profiles/<profile>.txt` (not covered by DNS) or `/lists/<bundle>.txt`, on core's web
- * port or its plain-HTTP port. The paths are core's current ones (0002 R20 renames them).
- */
+/** Suggest the default downloads port. Users can supply a separate host or published port. */
+function downloadsOrigin(coreUrl: string): string {
+  const url = new URL(coreUrl);
+  url.port = '8444';
+  return url.origin;
+}
+
+/** List paths are relative to Core's downloads listener. */
 export function listUrl(kind: ListKind, rawId: string, rawBase: string): UrlCheck {
   const id = rawId.trim();
   const what = kind === 'bundle' ? 'bundle' : 'profile';
@@ -175,7 +178,7 @@ export function startOptions(env: OptionsEnv = defaultEnv()): void {
       savedEdge = r.value.edgeUrl;
       showUpdateLink(r.value.coreUrl);
       if (listBase.value.trim() === '' && r.value.coreUrl !== null) {
-        listBase.value = new URL(r.value.coreUrl).origin;
+        listBase.value = downloadsOrigin(r.value.coreUrl);
         refreshList();
       }
       show(settingsStatus, 'Saved. Testing the edge…');
@@ -261,7 +264,7 @@ export function startOptions(env: OptionsEnv = defaultEnv()): void {
     coreInput.value = s.value.coreUrl ?? '';
     detection.checked = s.value.detection;
     if (s.value.coreUrl !== null) {
-      listBase.value = new URL(s.value.coreUrl).origin;
+      listBase.value = downloadsOrigin(s.value.coreUrl);
     }
     refreshList();
     if (s.value.edgeUrl === null) {

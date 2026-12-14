@@ -111,6 +111,20 @@ function core(extra: Route[] = []) {
 const row = (table: HTMLElement, device: string) => within(table).getByRole("link", { name: device }).closest("tr")!;
 
 describe("seen devices", () => {
+  it("keeps standalone defaults and manual profile changes off integrated devices", async () => {
+    const edge = (W5["/devices"] as { items: { edge: string; key: string }[] }).items.find((d) => d.key === "tablet")!.edge;
+    core([{ method: "GET", path: "/edges", body: { items: [{ ...fx["/edges"]!.items[0], id: edge, unifi: { site: "campus" } }], next_cursor: null } }]);
+    const { router } = renderApp("/devices");
+    const table = await screen.findByRole("table", { name: "Seen devices" }, T);
+    const tablet = table.querySelector<HTMLAnchorElement>('a[href="/devices/tablet"]')!.closest("tr")!;
+    expect(await within(tablet).findByRole("link", { name: "UniFi assignments" })).toHaveAttribute("href", "/networks?edge=" + edge);
+    expect(within(tablet).queryByText(/from the client entry/)).toBeNull();
+    await act(() => router.navigate({ to: "/devices/$deviceKey", params: { deviceKey: "tablet" } }));
+    expect(await screen.findByText(/UniFi manages this edge/, {}, T)).toBeVisible();
+    expect(screen.queryByRole("heading", { name: "Change the profile" })).toBeNull();
+    expect(await screen.findByText("What its queries got")).toBeVisible();
+  });
+
   it("lists each device with the profile it gets and how: a client entry, or the default", async () => {
     core();
     renderApp("/devices");

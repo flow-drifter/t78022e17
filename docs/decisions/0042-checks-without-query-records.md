@@ -9,9 +9,29 @@ which of its queries core keeps as records, and the edge sends no `q` record cor
 to cut the traffic from edge to core. Core's after-answer checks learned names only from the `q`
 records it ingests, so logging fewer queries also turned off, without saying so, the checks that need
 those names: async lookups (an `after_answer` attachment), re-checks, retries of failed sync lookups, and
-`category_answered` for answers a provider's Block marks bad. Privacy is not the concern here:
-traffic is. An operator expects every query to be checked whatever the profile logs; what crosses
-to core should be what core uses, not records it would drop.
+`category_answered` for answers a provider's Block marks bad.
+
+### Internal processing and external privacy
+
+Inside Picket, `query_log` controls how much work the edge and Core do to
+send, index and store query records. Its purpose is performance. Send Core
+only what it will use. Turning down logging leaves configured checks running,
+including [replay during a rule update](0043-transition-replay-without-query-records.md).
+
+Privacy still applies whenever data leaves Picket. Choose upstream resolvers,
+forwarders and lookup providers with care. A resolver can see the name and
+type it resolves, and a lookup provider can receive a name in its configured
+scope, even with `query_log: none`. A name can itself contain sensitive
+information. Encrypted transport protects the connection but the recipient
+can still read its request.
+
+Do not forward internal records as external requests. The
+[DNS query writer](../../crates/picket-wire/src/upstream.rs) builds a new
+question without the client's EDNS Client Subnet. The
+[lookup client](../../crates/picket-lookup/src/client/mod.rs) passes the
+name to the provider module. Neither needs the requesting device's address,
+MAC, alias, switch port, group membership or policy tags. Review any new
+outbound integration separately for what it sends, to whom and why.
 
 ## Options
 

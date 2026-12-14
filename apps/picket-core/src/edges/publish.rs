@@ -165,15 +165,23 @@ impl Published {
 
     /// A replacement edge may need to fetch the previous policy from scratch.
     /// Keep its exact targets and sealed envelope when updating the manifest.
-    fn with_manifest(&self, manifest: Manifest, decision: Decision) -> Option<Candidate> {
+    fn with_manifest(
+        &self,
+        mut manifest: Manifest,
+        decision: Decision,
+        config: EdgeConfig,
+    ) -> Option<Candidate> {
+        let config_bytes = picket_api::ids::canonical_json(&serde_json::to_value(&config).ok()?);
+        picket_api::edge_limits::check_object(&config_bytes).ok()?;
+        manifest.config = picket_api::ids::object_id(&config_bytes);
         let (manifest_bytes, manifest_id) = manifest_bytes(&manifest).ok()?;
         picket_api::edge_limits::check_object(&manifest_bytes).ok()?;
         Some(Candidate {
             edge: self.edge.clone(),
             r: Rendered {
-                config: (*self.config).clone(),
-                config_bytes: self.config_bytes.to_vec(),
-                config_id: self.config_id.clone(),
+                config,
+                config_bytes,
+                config_id: manifest.config.clone(),
                 manifest,
                 secrets: self.wanted_secrets.clone(),
                 missing_heads: self.missing_heads.clone(),
@@ -623,8 +631,32 @@ impl Publisher {
                 .requests
                 .granted_allows
                 .retain(|g| es.requests.granted_allows.contains(g));
-            if manifest != p.manifest {
-                if let Some(c) = p.with_manifest(manifest, decision.clone()) {
+            // The UniFi lease and writes don't wait for the held config (#729): a lease that
+            // isn't renewed expires on the edge.
+            manifest.assignment.clone_from(&es.requests.assignment);
+            manifest
+                .requests
+                .controller_writes
+                .clone_from(&es.requests.controller_writes);
+            manifest
+                .requests
+                .controller_refresh
+                .clone_from(&es.requests.controller_refresh);
+            manifest
+                .requests
+                .controller_authority
+                .clone_from(&es.requests.controller_authority);
+            manifest
+                .requests
+                .controller_nat
+                .clone_from(&es.requests.controller_nat);
+            manifest
+                .requests
+                .controller_nat_rules
+                .clone_from(&es.requests.controller_nat_rules);
+            let mut config = (*p.config).clone();
+            if super::render::suspend_networks(&mut config, def, es) || manifest != p.manifest {
+                if let Some(c) = p.with_manifest(manifest, decision.clone(), config) {
                     return Some(c);
                 }
                 // The new requests no longer fit alongside the cached policy.
@@ -756,10 +788,15 @@ impl Publisher {
         // An install requires a matching hello. Read requests first so a new
         // install cannot be judged against a hello sampled before it existed.
         // Retirement checks the request ID for writes after this read.
-        let requests = super::requests(&state.db, &state.clock, edge).await?;
+        let mut requests = super::requests(&state.db, &state.clock, edge).await?;
         let live = state.edges.hub.live_with_hello_for(edge, &def.key);
         let hello = live.hello.as_ref();
         let bundle_heads = shared.bundle_heads.clone();
+        let (unifi_issued, unifi_controller) = crate::unifi::edge_inputs(&shared.unifi, &shared.model, def);
+        requests.assignment = unifi_issued.as_ref().map(|i| i.lease.clone());
+        requests.controller_authority = crate::unifi::authority(&shared.unifi, def);
+        (requests.controller_nat, requests.controller_nat_rules) =
+            crate::unifi::nat::requests(&shared.unifi, &shared.model, def);
         Ok(EdgeState {
             lookup_modules: hello.map(|h| h.lookup_modules.clone()),
             bundle_heads,
@@ -772,6 +809,11 @@ impl Publisher {
             requests,
             secrets: shared.secrets.clone(),
             lanca_root: Some(shared.lanca_root.clone()),
+            unifi_controller,
+            unifi_issued,
+            unifi_suspended: crate::unifi::nat::suspended_networks(&shared.unifi, def),
+            dns_cleanup_pending: crate::unifi::nat::cleanup_pending(&shared.unifi, def),
+            gateway_unavailable: crate::unifi::edge_site(def).and(shared.unifi.gateway_unavailable.clone()),
         })
     }
 
@@ -799,10 +841,11 @@ impl Publisher {
         let mut compact: BTreeMap<String, (BTreeSet<String>, BTreeSet<String>)> = BTreeMap::new();
         // Verdict sets whose new base the overlay budgets ask for (bundles.md §5).
         let mut rebase_sets: BTreeSet<String> = BTreeSet::new();
-        for (edge, def) in &model.edges {
-            if only.as_ref().is_some_and(|o| !o.contains(edge)) {
-                continue;
-            }
+        for (edge, def) in model
+            .edges
+            .iter()
+            .filter(|(edge, _)| only.as_ref().is_none_or(|o| o.contains(*edge)))
+        {
             let mut es = match self.edge_state(state, def, &shared).await {
                 Ok(es) => es,
                 Err(e) => {
@@ -811,22 +854,11 @@ impl Publisher {
                     continue;
                 }
             };
-            if let Some(why) = es
-                .running
-                .version
-                .as_deref()
-                .and_then(crate::instance::unsupported_release)
-            {
-                let decision = Decision {
-                    fingerprint: def.key.clone(),
-                    held: Some(Held {
-                        reason: HeldReason::UnsupportedRelease,
-                        message: format!(
-                            "Edge {why}. Reinstall a supported release on the device. Core is holding new policy and updates."
-                        ),
-                    }),
-                    ..Decision::default()
-                };
+            if let Err(e) = store_assignment(state, edge, &mut es).await {
+                tracing::warn!(edge, error = %e, "storing the UniFi assignment failed");
+                failed = Some(e);
+            }
+            if let Some(decision) = unsupported_edge(&es, def) {
                 self.hold(state, def, &es, None, decision, &mut retire);
                 continue;
             }
@@ -1506,6 +1538,10 @@ pub struct SharedInputs {
     pub release: Option<crate::edges::render::ReleaseInput>,
     /// The LAN CA's current root (`EdgeConfig.lanca_root`, core.md §11).
     pub lanca_root: String,
+    /// The UniFi controller, snapshots and bindings (#729).
+    pub unifi: crate::unifi::Inputs,
+    /// The model the inputs were loaded for (the UniFi assignment reads its profiles).
+    pub model: Arc<crate::config::Model>,
 }
 
 impl SharedInputs {
@@ -1549,6 +1585,21 @@ impl SharedInputs {
                         .proxies
                         .values()
                         .flat_map(|px| px.secret_refs().map(str::to_owned).collect::<Vec<_>>()),
+                );
+            }
+        }
+        // The controller's API key, for the designated edge's envelope (#729), and the one a
+        // held config's controller names.
+        let unifi = crate::unifi::inputs(state).await?;
+        names.extend(unifi.controller.as_ref().map(|c| c.api_key_secret.clone()));
+        for e in model.edges.keys() {
+            if let Some(p) = state.edges.publisher.current(e) {
+                names.extend(
+                    p.config
+                        .unifi
+                        .controller
+                        .as_ref()
+                        .and_then(crate::unifi::controller_secret),
                 );
             }
         }
@@ -1612,6 +1663,8 @@ impl SharedInputs {
             verdict_directories,
             release: state.edges.releases.offer(),
             lanca_root: state.lanca.load().fingerprint(),
+            unifi,
+            model: Arc::new(model.clone()),
         })
     }
 }
@@ -1892,6 +1945,35 @@ async fn over_budget_alerts(
         .await?;
     state.alerts.announce(ch);
     Ok(())
+}
+
+/// Publish a lease only if its assignment is available for download.
+async fn store_assignment(state: &AppState, edge: &str, es: &mut EdgeState) -> CoreResult<()> {
+    let Some(i) = &es.unifi_issued else { return Ok(()) };
+    if let Err(e) = crate::unifi::keep_issued(state, edge, i).await {
+        es.requests.assignment = None;
+        es.unifi_issued = None;
+        return Err(e);
+    }
+    Ok(())
+}
+
+fn unsupported_edge(es: &EdgeState, def: &crate::config::model::EdgeDef) -> Option<Decision> {
+    let why = es
+        .running
+        .version
+        .as_deref()
+        .and_then(crate::instance::unsupported_release)?;
+    Some(Decision {
+        fingerprint: def.key.clone(),
+        held: Some(Held {
+            reason: HeldReason::UnsupportedRelease,
+            message: format!(
+                "Edge {why}. Reinstall a supported release on the device. Core is holding new policy and updates."
+            ),
+        }),
+        ..Decision::default()
+    })
 }
 
 #[cfg(test)]

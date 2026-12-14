@@ -72,6 +72,21 @@ enum Command {
         #[arg(long, default_value = DEFAULT_SOCKET)]
         socket: PathBuf,
     },
+    /// Local DNS recovery without core or the UniFi controller: `on` lets port-53 traffic skip
+    /// every nat rule (UniFi's and Picket's DNS redirects included) until `off` (kept across
+    /// restarts).
+    DnsBypass {
+        #[arg(value_enum)]
+        state: OnOff,
+        #[arg(long, default_value = DEFAULT_SOCKET)]
+        socket: PathBuf,
+    },
+}
+
+#[derive(Clone, Copy, Debug, clap::ValueEnum)]
+enum OnOff {
+    On,
+    Off,
 }
 
 /// Where `run`'s diagnostic lines go when stderr isn't a terminal: the edge's relay socket, else
@@ -165,6 +180,13 @@ fn main() -> ExitCode {
         } => run(&state_dir, &socket, &edge_user, socket_group.as_deref(), platform),
         Command::Disable { socket } => control(&socket, "disable"),
         Command::Enable { socket } => control(&socket, "enable"),
+        Command::DnsBypass { state, socket } => control(
+            &socket,
+            match state {
+                OnOff::On => picket_api::helper::kind::DNS_BYPASS_ON,
+                OnOff::Off => picket_api::helper::kind::DNS_BYPASS_OFF,
+            },
+        ),
     };
     match res {
         Ok(()) => ExitCode::SUCCESS,
@@ -183,16 +205,26 @@ fn control(socket: &Path, what: &str) -> anyhow::Result<()> {
         .enable_all()
         .build()?;
     let r = rt.block_on(cli::control(socket, what))?;
-    let state = if r.conditions.helper_disabled {
+    let pending_disable = what == "disable" && !r.pending.is_empty();
+    let state = if pending_disable {
+        "disable pending"
+    } else if r.conditions.helper_disabled {
         "disabled"
     } else {
         "enabled"
     };
-    println!("firewall {state}; rules_ok={}", r.rules_ok);
+    println!(
+        "firewall {state}; dns bypass {}; rules_ok={}",
+        if r.conditions.dns_bypass { "on" } else { "off" },
+        r.rules_ok
+    );
     if !r.pending.is_empty() {
         println!("pending (retried every 2 s): {}", r.pending.join(", "));
     }
     println!("{}", serde_json::to_string_pretty(&r.conditions)?);
+    if pending_disable {
+        bail!("Firewall cleanup is unconfirmed. Keep the helper running and retry disable.");
+    }
     Ok(())
 }
 
@@ -334,6 +366,23 @@ fn run(
         .name("engine".into())
         .spawn(move || engine::run(engine, erx))?;
     let fast = fast::spawn(b.clone(), shared.clone(), etx.clone()).context("cannot start fast worker")?;
+    // The gateway's own traffic (#729): its own thread, so a slow engine pass never delays the
+    // management watchdog, and the reverse.
+    {
+        let gb: Arc<dyn picket_edge_helper::backend::Backend> = b.clone();
+        let gs = shared.clone();
+        std::thread::Builder::new()
+            .name("gateway".into())
+            .spawn(move || {
+                picket_edge_helper::gateway::run(
+                    gb,
+                    gs,
+                    Box::new(picket_edge_helper::gateway::watchdog::TcpProber {
+                        timeout: std::time::Duration::from_secs(3),
+                    }),
+                );
+            })?;
+    }
 
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)

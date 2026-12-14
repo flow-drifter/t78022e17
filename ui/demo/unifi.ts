@@ -1,0 +1,384 @@
+// A simulated controller. All writes, including policy previews, stay in this demo instance.
+import type {
+  BindingBody, BindingUpdate, BindingView, ClientView, ControllerBody, ControllerView,
+  DeviceContext, DeviceView, EffectiveView, GroupView, NetworkPolicy, NetworkPolicyBody,
+  NetworkView, PolicyRow, PreviewBody2, PreviewView, StatusView, WriteBody, WriteView,
+} from "../src/api/schema";
+import type { SeenDevice } from "../src/api/types";
+import type { Answer } from "./api";
+import { intents } from "./intents";
+import type { DemoState } from "./seed";
+
+const home = "e-home";
+const site = "home";
+const sites = [site, "cabin"];
+const mac = (n: number) => "02:00:00:00:00:" + n.toString(16).padStart(2, "0");
+const port = (n: number, label: string) => ({ switch_mac: mac(2), port: n, port_name: label });
+const desk = port(7, "Office desk");
+const iso = (ms: number) => new Date(ms).toISOString();
+const ok = (body: unknown, status = 200): Answer => ({ body, status });
+const refuse = (message: string): Answer => ({ status: 409, body: { error: { code: "conflict", message } } });
+
+export const homePolicies: NetworkPolicy[] = [
+  { network: "main", redirect: "check", ipv6: "reject", destination: "enforce" },
+  { network: "guests", redirect: "check", ipv6: "reject", destination: "monitor" },
+];
+
+type Station = (ClientView | DeviceView) & { mac: string; name: string };
+
+export function seedUniFi(devices: SeenDevice[], now: number, consoleIcon?: string) {
+  const generation = "demo-1";
+  const base = { site, generation };
+  const seen = Math.floor(now / 1000) - 30;
+  const controller: ControllerView = {
+    generation, edge: home, sites: [...sites], url: "https://console.example", api_key_secret: "unifi_key",
+    api_key_set: true, writes: true, refresh_s: 300, max_age_s: 86400, updated_at: iso(now),
+  };
+  const networks: NetworkView[] = [
+    { ...base, id: "main", name: "Home", vlan: 1, subnets: ["192.0.2.1/24"], ipv6_pd: true, enabled: true, bindings: [] },
+    { ...base, id: "guests", name: "Guest Wi-Fi", vlan: 20, subnets: ["198.51.100.1/24"], enabled: true, bindings: [] },
+    { ...base, id: "lab", name: "Lab", vlan: 40, subnets: ["203.0.113.1/24"], enabled: true, bindings: [] },
+  ];
+  const groups: GroupView[] = [
+    { ...base, id: "family", name: "Family devices", kind: "client_group", members: [], bindings: [] },
+    { ...base, id: "work", name: "Work", kind: "client_group", members: [], bindings: [] },
+    { ...base, id: "infra", name: "Network infrastructure", kind: "device_tag", members: [], bindings: [] },
+  ];
+  networks.push({ site: "cabin", generation, id: "cabin-lan", name: "Cabin LAN", vlan: 1, enabled: true, bindings: [] });
+  groups.push({ site: "cabin", generation, kind: "device_tag", id: "cabin-tag", name: "Gateway", members: [], bindings: [] });
+  const bindings: BindingView[] = [];
+  function bind(object: string, profile: string, additional = false, ctag?: string) {
+    const row = [...networks, ...groups].find(r => r.id === object)!;
+    bindings.push({
+      id: "binding-" + bindings.length, site: row.site, edge: row.site === site ? home : "e-cabin", object, name: row.name, name_at_bind: row.name ?? object,
+      kind: "kind" in row ? row.kind : "network", profile, ctag, additional, state: "active",
+      created_at: iso(now), updated_at: iso(now), misleading_name: false, renamed: false,
+    });
+  }
+  bind("main", "default");
+  bind("main", "guests", true);
+  bind("guests", "guests");
+  bind("family", "kids", false, "family");
+  bind("work", "guests");
+  bind("infra", "default", false, "infrastructure");
+
+  bind("cabin-lan", "default");
+  bind("cabin-tag", "default");
+  const stations: Station[] = [];
+  const prefixes = { main: "192.0.2.", lab: "203.0.113.", guests: "198.51.100." };
+  function client(n: number, name: string, network: keyof typeof prefixes, uplink: ClientView["uplink"], groups: string[] = [], device?: SeenDevice) {
+    stations.push({
+      ...base, name, icon: device?.key === "kids-console" ? consoleIcon : undefined, mac: device?.mac ?? mac(n), hostname: device?.key ?? name.toLowerCase().replaceAll(" ", "-"),
+      ips: device?.addresses ?? [prefixes[network] + n],
+      groups, network_id: network, active: n !== 25, wired: !!uplink?.switch_mac, uplink,
+      last_seen: n === 25 ? seen - 3600 : seen, effective: [],
+    });
+  }
+  client(20, "Office workstation", "main", desk);
+  client(21, "Build VM", "main", desk);
+  client(22, "Test VM", "main", desk);
+  client(23, "Kids console", "main", port(5, "Living room"), ["family"], devices.find(d => d.key === "kids-console"));
+  client(24, "Family tablet", "main", { ap_mac: mac(3), essid: "Home" }, ["family"], devices.find(d => d.key === "emma-tablet"));
+  client(25, "Guest laptop", "guests", { ap_mac: mac(3), essid: "Guest" });
+  client(26, "Lab sensor", "lab", port(8, "Workbench"));
+  client(27, "Living room TV", "main", port(4, "TV cabinet"), [], devices.find(d => d.dhcp_name === "living-room-tv"));
+  client(28, "Family laptop", "main", { ap_mac: mac(3), essid: "Home" }, ["family", "work"]);
+  const infrastructure = [
+    { name: "Home gateway", model: "Gateway" },
+    { name: "Office switch", model: "Switch", uplink: { switch_mac: mac(1), port: 1 } },
+    { name: "Hall access point", model: "Access point", uplink: port(3, "Hall access point") },
+    { name: "New access point", model: "Access point", uplink: port(4, "New access point"), pending: true },
+  ];
+  for (const [i, { name, model, uplink, pending }] of infrastructure.entries()) {
+    stations.push({
+      ...base, mac: mac(i + 1), name, model, uplink,
+      is_gateway: model === "Gateway", adoption: pending ? "pending" : "adopted", tags: pending ? [] : ["infra"],
+      connected: true, ips: ["192.0.2." + (i + 1)], last_seen: seen, effective: [],
+    });
+  }
+  stations.push(
+    { site: "cabin", generation, name: "Cabin gateway", mac: mac(50), is_gateway: true, adoption: "adopted",
+      tags: ["cabin-tag"], connected: false, last_seen: seen - 11520, effective: [] },
+    { site: "cabin", generation, name: "Weather station", mac: mac(51), network_id: "cabin-lan",
+      active: false, groups: [], wired: true, uplink: { switch_mac: mac(50), port: 2 }, last_seen: seen - 11520, effective: [] },
+  );
+  return {
+    controller: controller as ControllerView | null, networks, groups, bindings, stations, revision: 42,
+    suspended: new Set<string>(), writes: [] as WriteView[], contexts: new Map<string, DeviceContext>(), alerts: new Map<number, DeviceContext>(),
+  };
+}
+
+type Inventory = ReturnType<typeof seedUniFi>;
+const memberships = (d: Station) => "tags" in d ? d.tags : d.groups ?? [];
+const assignment = (u: Inventory) => "demo-" + u.revision;
+
+function groupAccess(profiles: string[], networkProfile?: string): EffectiveView["ordinary"] {
+  if (profiles.length === 1) return { profile: profiles[0], selected: "group_profile" };
+  if (networkProfile && profiles.includes(networkProfile)) return { profile: networkProfile, selected: "groups_include_network" };
+  return { refusal: "group_conflict" };
+}
+
+function access(d: Station, bindings: BindingView[], revision: string, edge = home): EffectiveView {
+  const member = bindings.filter(b => b.state === "active" && memberships(d).includes(b.object));
+  const profiles = [...new Set(member.map(b => b.profile))];
+  const base = { edge, assignment: revision, ctags: member.flatMap(b => b.ctag ? [b.ctag] : []) };
+  const blocked = (refusal: string) => ({ ...base, ordinary: { refusal }, named: { profiles: [], refusal } });
+  if ("tags" in d) {
+    if (d.adoption === "pending") return blocked("pending_adoption");
+    if (profiles.length !== 1) return blocked(profiles.length ? "tag_conflict" : "device_untagged");
+    return { ...base, ordinary: { profile: profiles[0], selected: "device_tag" }, named: { profiles, selected: "named_tag" } };
+  }
+  const network = bindings.filter(b => b.state === "active" && b.object === d.network_id);
+  const profile = network.find(b => !b.additional)?.profile;
+  if (profiles.length) {
+    return { ...base, ordinary: groupAccess(profiles, profile), named: { profiles, selected: "named_group" } };
+  }
+  if (!profile) return blocked("network_unassigned");
+  return { ...base, ordinary: { profile, selected: "network_profile" }, named: { profiles: network.map(b => b.profile), selected: "named_network" } };
+}
+
+// Keep a snapshot for each retained query. The console moved from the office to the
+// living room an hour ago, after the answers that the delayed feed alert reports.
+export function captureQueries(s: DemoState) {
+  const u = s.unifi;
+  for (const r of s.logs) {
+    if (r.edge !== home || !r.device) continue;
+    const d = u.stations.find(d => d.site === site && (d.mac === r.device || ("hostname" in d && d.hostname === r.device)));
+    if (!d || "tags" in d) continue;
+    const earlier = d.hostname === "kids-console" && Date.parse(r.ts) < s.startedAt - 3600000;
+    const link: ClientView["uplink"] = earlier ? desk : d.uplink;
+    const policy = access(d, u.bindings, earlier ? "home-41" : assignment(u));
+    const facts = { mac: d.mac, device_key: "mac:" + d.mac, assignment: policy.assignment, network: d.network_id,
+      ctags: policy.ctags, selected: policy.ordinary.selected };
+    Object.assign(r, facts);
+    const neighbours = u.stations.filter(other => other !== d && link?.port != null &&
+      other.uplink?.port === link.port && other.uplink.switch_mac === link.switch_mac)
+      .map(other => ({ name: other.name, mac: other.mac, device: "tags" in other }));
+    u.contexts.set(r.id, {
+      ...facts, ...link, site, edge: r.edge, record: r.id, at: r.ts, source_addr: r.source_addr, profile: r.profile,
+      name: d.name, icon: d.icon, wired: d.wired, identity: "observed", location: "observed", confidence: "observed",
+      located_at: r.ts, resolved_at: r.ts, membership: [...memberships(d)], membership_at: r.ts, flags: [], neighbours,
+      parents: [
+        ...(link?.ap_mac ? [{ mac: link.ap_mac, name: "Hall access point" }] : []),
+        { mac: mac(2), name: "Office switch", port: link?.port ?? 3, port_name: link?.port_name ?? "Hall" },
+        { mac: mac(1), name: "Home gateway", port: 1 },
+      ],
+    });
+  }
+}
+
+function delivery(s: DemoState, now: number): StatusView {
+  const u = s.unifi, controller = u.controller;
+  if (!controller) return { controller, edges: [], sites: [], writes_enabled: false };
+  const observed = iso(now - 30000);
+  const read = {
+    edge: controller.edge, complete: true, started_at: observed, observed_at: observed, received_at: observed,
+    read_id: assignment(u), capabilities: { role: "admin" as const, groups: true, tags: true, writes: true, port_history: true, nat: true, adoption: true },
+  };
+  const edges: StatusView["edges"] = s.edges.flatMap(({def, online}) => {
+    const site = def.unifi?.site;
+    if (!def.id || !site || !sites.includes(site)) return [];
+    return [{ edge: def.id, name: def.name || def.id, site, designated: def.id === controller.edge,
+      assignment: assignment(u), applied: online ? assignment(u) : null, state: online ? "active" : "pending",
+      lease_observed_at: observed, lease_expires_at: iso(now - 30000 + 1000 * controller.max_age_s) }];
+  });
+  return { controller, last_read: read, last_complete_read: read, writes_enabled: controller.writes, edges,
+    sites: sites.map(id => ({ id, name: id === site ? "Home" : "Cabin", freshness: "fresh",
+      observed_at: observed, edges: edges.filter(e => e.site === id).map(e => e.edge) })) };
+}
+
+function policyKey(edge: string, siteId: string, generation: string, network: string) {
+  return JSON.stringify([edge, siteId, generation, network]);
+}
+
+function policies(s: DemoState, status: StatusView, now: number): PolicyRow[] {
+  return status.edges.flatMap(e => {
+    const settings = s.edges.find(x => x.def.id === e.edge)?.def.unifi;
+    return s.unifi.networks.filter(n => n.site === e.site).map(n => {
+      const policy: NetworkPolicy = settings?.networks?.find(p => p.network === n.id) ??
+        { network: n.id ?? "", redirect: "off", destination: "off", ipv6: "reject" };
+      const redirect = (policy.redirect ?? "off") !== "off";
+      const dns = redirect ? "redirect" : "off";
+      const suspended = s.unifi.suspended.has(policyKey(e.edge, e.site, n.generation, policy.network)) && settings?.networks?.some(p => p.network === n.id);
+      return {
+        edge: e.edge, site: e.site, generation: n.generation, network: n.id ?? "", name: n.name, policy,
+        editable: true, off_only: false, can_manage: status.writes_enabled, status_at: iso(now - 30000),
+        suspended: suspended ? "Confirm this policy on the replacement controller." : null,
+        nat: !suspended && policy.redirect === "manage" ? [{ family: "ipv4", state: "verified", at: now / 1000 }] : [],
+        status: suspended || e.state !== "active" ? null : { ...policy, families: (["ipv4","ipv6"] as const).map(family => ({
+          family, destination: policy.destination === "off" ? "off" : "active",
+          dns: redirect && family === "ipv6" && policy.ipv6 === "reject" ? "reject" : dns,
+          target: redirect && family === "ipv4" ? n.subnets?.[0].split("/")[0] + ":5340" : null,
+        })) },
+      } satisfies PolicyRow;
+    });
+  });
+}
+
+function editBindings(u: Inventory, change: PreviewBody2, now: number) {
+  const next = u.bindings.filter(b => !change.delete?.includes(b.id));
+  for (const edit of change.upsert ?? []) {
+    const row = [...u.networks, ...u.groups].find(r => r.id === edit.object && r.site === edit.site);
+    if (!row || edit.generation !== u.controller?.generation || edit.site !== row.site) return null;
+    const old = next.findIndex(b => b.id === edit.id);
+    const binding: BindingView = {
+      ...edit, id: edit.id ?? "new-" + u.revision, state: "active", additional: !!edit.additional,
+      name: row.name, name_at_bind: row.name ?? edit.object, renamed: false, misleading_name: false,
+      created_at: next[old]?.created_at ?? iso(now), updated_at: iso(now),
+    };
+    if (old < 0 && edit.id) return null;
+    if (next.some((b, i) => i !== old && b.edge === binding.edge && b.site === binding.site &&
+      b.kind === binding.kind && b.object === binding.object &&
+      ((!b.additional && !binding.additional) || b.profile === binding.profile))) return null;
+    if (old < 0) next.push(binding);
+    else next[old] = binding;
+  }
+  if (next.some(b => b.additional && !next.some(parent => parent.edge === b.edge && parent.object === b.object && !parent.additional))) return null;
+  return next;
+}
+
+function preview(u: Inventory, bindings: BindingView[], edge: string, site: string): PreviewView {
+  const before = assignment(u);
+  const old = u.bindings.filter(b => b.edge === edge);
+  const next = bindings.filter(b => b.edge === edge);
+  const changes = u.stations.filter(d => d.site === site).flatMap(d => {
+    const a = access(d, old, before, edge), b = access(d, next, before, edge);
+    if (JSON.stringify(a) === JSON.stringify(b)) return [];
+    return [{ kind: "tags" in d ? "device" : "client", id: d.mac, name: d.name, before: a, after: b }];
+  });
+  return { bindings, edges: [{ edge, site, read_id: before, before, changes, truncated: false }] };
+}
+
+function write(u: Inventory, { op, generation, site }: WriteBody, status: StatusView, now: number): Answer {
+  if (!u.controller?.writes || generation !== u.controller.generation) return refuse("Controller writes unavailable.");
+  const id = "change-" + u.revision;
+  if ("create_group" in op) {
+    u.groups.push({ ...op.create_group, site, generation, id, members: [], bindings: [] });
+  } else if ("rename_client" in op) {
+    const client = u.stations.find(d => d.site === site && d.mac === op.rename_client.mac);
+    if (!client || "tags" in client) return refuse("Client unavailable.");
+    client.name = op.rename_client.name || client.hostname || client.mac;
+  } else {
+    const delta = "set_client_groups" in op ? op.set_client_groups : op.set_device_tags;
+    const d = u.stations.find(d => d.site === site && d.mac === delta.mac);
+    if (!d || ("tags" in d) !== ("set_device_tags" in op)) return refuse("Device unavailable.");
+    const keep = memberships(d).filter(k => !delta.remove?.includes(k));
+    const next = [...new Set([...keep, ...(delta.add ?? [])])];
+    if ("tags" in d) d.tags = next;
+    else d.groups = next;
+  }
+  u.revision++;
+  const receipt: WriteView = { id, site, edge: u.controller.edge, op, state: "verified", requested_at: iso(now),
+    created: "create_group" in op ? id : null, verified_at: iso(now), activation: status.edges.filter(e => e.site === site).map(e => ({edge: e.edge, active: e.state === "active"})) };
+  u.writes.unshift(receipt);
+  return ok(receipt, 202);
+}
+
+function readInventory(s: DemoState, resource: string, q: URLSearchParams, status: StatusView, now: number): Answer {
+  const u = s.unifi;
+  const edge = q.get("edge");
+  const selected = status.edges.filter(e => !edge || e.edge === edge);
+  const bindings = u.bindings.filter(b => selected.some(e => e.edge === b.edge && e.site === b.site));
+  const inScope = (row: { site: string }) => selected.some(e => e.site === row.site);
+  const bound = (object?: string) => bindings.filter(b => b.object === object);
+  switch (resource) {
+    case "controller": return ok(u.controller);
+    case "status": return ok(status);
+    case "writes": return ok(u.writes.filter(w => !q.has("site") || w.site === q.get("site")));
+    case "bindings": return ok(bindings);
+    case "profile-usage": return ok(s.profiles.map(p => {
+      const rows = bindings.filter(b => b.profile === p.id);
+      return { profile: p.id, name: p.name, bindings: rows, edges: [...new Set(rows.map(b => b.edge))] };
+    }));
+    case "network-policies": return ok(policies(s, status, now).filter(row => !edge || row.edge === edge));
+    case "networks": return ok(u.networks.filter(inScope).map(n => ({ ...n, bindings: bound(n.id) })));
+    case "groups": return ok(u.groups.filter(inScope).map(g => ({
+      ...g, bindings: bound(g.id), members: u.stations.filter(d => memberships(d).includes(g.id)).map(d => d.mac),
+    })));
+    case "clients":
+    case "devices": return ok(u.stations.filter(inScope).filter(d => ("tags" in d) === (resource === "devices")).map(d => ({
+      ...d, effective: selected.filter(e => e.site === d.site).map(e => access(d, bindings.filter(b => b.edge === e.edge), assignment(u), e.edge)),
+    })));
+    default: return refuse("Unavailable in this demo.");
+  }
+}
+
+function configureController(s: DemoState, method: string, body: unknown, now: number, revision: string | null): Answer {
+  const u = s.unifi;
+  if (method === "DELETE") {
+    u.controller = null;
+    return ok(undefined, 204);
+  }
+  if (method !== "PUT") return refuse("Invalid controller change.");
+  const c = body as ControllerBody;
+  const previous = u.controller;
+  const current = previous ? previous.generation + "@" + previous.updated_at : "new";
+  if (revision && revision !== current) return refuse("Reload the controller settings before saving.");
+  const sameController = previous?.url === c.url && previous.edge === c.edge &&
+    previous.api_key_secret === c.api_key_secret && (previous.pin_sha256 ?? null) === (c.pin_sha256 ?? null) &&
+    (previous.trust_store ?? null) === (c.trust_store ?? null);
+  const generation = sameController ? previous.generation : "demo-" + ++u.revision;
+  if (!sameController) {
+    for (const item of [...u.networks, ...u.groups, ...u.stations]) item.generation = generation;
+    u.bindings = u.bindings.map(b => ({ ...b, state: "controller_changed" }));
+    u.suspended = new Set(s.edges.flatMap(({ def }) => (def.unifi?.networks ?? []).map(p =>
+      policyKey(def.id ?? "", def.unifi?.site ?? "", generation, p.network))));
+    u.writes = [];
+  }
+  u.controller = { ...c, generation, refresh_s: c.refresh_s ?? 300, max_age_s: c.max_age_s ?? 86400,
+    sites: [...sites], writes: !!c.writes, api_key_set: true, updated_at: iso(now) };
+  return ok(u.controller);
+}
+
+function savePolicy(s: DemoState, request: NetworkPolicyBody, status: StatusView, now: number): Answer {
+  const settings = s.edges.find(e => e.def.id === request.edge)?.def.unifi;
+  if (settings?.site !== request.site || request.generation !== status.controller?.generation ||
+    !s.unifi.networks.some(n => n.id === request.policy.network && n.site === request.site)) return refuse("Refresh the network.");
+  if (request.policy.redirect === "manage" && !status.writes_enabled) return refuse("Controller writes unavailable.");
+  s.unifi.suspended.delete(policyKey(request.edge, request.site, request.generation, request.policy.network));
+  settings.networks = [...(settings.networks ?? []).filter(p => p.network !== request.policy.network), request.policy];
+  const intent = intents(s, "edges").get(request.edge);
+  if (intent) intent.unifi = structuredClone(settings);
+  return ok(policies(s, status, now).find(p => p.edge === request.edge && p.network === request.policy.network));
+}
+
+function previewBindings(u: Inventory, change: PreviewBody2, now: number): Answer {
+  const target = change.upsert?.[0] ?? u.bindings.find(b => b.id === change.delete?.[0]);
+  const next = editBindings(u, change, now);
+  return next && target ? ok(preview(u, next, target.edge, target.site)) : refuse("Refresh the assignment.");
+}
+
+function saveBinding(u: Inventory, method: string, id: string | undefined, body: unknown, now: number): Answer {
+  const existing = u.bindings.find(b => b.id === id);
+  if (id && !existing) return refuse("Assignment no longer exists.");
+  let change: PreviewBody2;
+  if (method === "DELETE") {
+    if (!existing) return refuse("Assignment no longer exists.");
+    change = { delete: [existing.id] };
+  } else {
+    change = { upsert: [existing ? { ...existing, ...body as BindingUpdate } : body as BindingBody] };
+  }
+  const next = editBindings(u, change, now);
+  if (!next) return refuse("Refresh the assignment.");
+  u.bindings = next;
+  u.revision++;
+  if (method === "DELETE") return ok(undefined, 204);
+  return id ? ok(next.find(b => b.id === id)) : ok(next.at(-1), 201);
+}
+
+export function uniFi(s: DemoState, method: string, seg: string[], q: URLSearchParams, body: unknown, now: number): Answer {
+  const u = s.unifi, [, resource, id] = seg;
+  const status = delivery(s, now);
+  if (method === "GET") return readInventory(s, resource, q, status, now);
+  if (resource === "controller") return configureController(s, method, body, now, q.get("revision"));
+  if (!u.controller) return refuse("No controller configured.");
+  if (resource === "writes") return write(u, body as WriteBody, status, now);
+  if (resource === "network-policies" && method === "PUT") return savePolicy(s, body as NetworkPolicyBody, status, now);
+  if (resource === "preview") return previewBindings(u, body as PreviewBody2, now);
+  if (resource === "bindings") {
+    if (!q.has("read_id")) return ok({ error: { code: "bad_request", message: "A preview read is required." } }, 400);
+    if (q.get("read_id") !== assignment(u)) return ok({ error: { code: "snapshot_changed", message: "Preview again after the inventory change." } }, 409);
+    return saveBinding(u, method, id, body, now);
+  }
+  return refuse("Unavailable in this demo.");
+}

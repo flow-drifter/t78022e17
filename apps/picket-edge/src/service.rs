@@ -90,6 +90,8 @@ pub struct Tuning {
     pub storage: crate::storage::StorageTuning,
     /// The check for UniFi features that fight Picket (edge-unifi.md §7).
     pub unifi: crate::unifi::UnifiTuning,
+    /// The designated edge's controller worker's pacing (#729).
+    pub controller: crate::controller::Timing,
     /// Local external health drop-in directory (`/run/picket-health`).
     pub external_health: crate::external_health::ExternalHealthTuning,
     /// Send this process's diagnostics to the SSD while it passes ([`crate::diag_log`]): the
@@ -120,6 +122,7 @@ impl Default for Tuning {
             firewall: Default::default(),
             storage: Default::default(),
             unifi: Default::default(),
+            controller: Default::default(),
             external_health: Default::default(),
             diag_on_ssd: false,
         }
@@ -354,7 +357,10 @@ fn prepare_start(opts: Options, mut tuning: Tuning) -> Result<PreparedStart> {
     let log_control = Arc::new(LogControl::default());
 
     let core_ready = local.core_url.is_some() && local.core_key.is_some();
+    // The UniFi assignment the last run stored applies from the start, under its own lease.
+    let assignment = crate::assignment::Assignments::load(&layout, &state.get());
     let local_core_url = local.core_url.as_ref().map(|u| u.text.clone());
+    let origins = Arc::new(crate::gateway::origin::Origins::new(local.gateway_origin.clone()));
     let edge = Arc::new(Edge {
         boot,
         started,
@@ -378,6 +384,10 @@ fn prepare_start(opts: Options, mut tuning: Tuning) -> Result<PreparedStart> {
         bundles,
         fw,
         bypass,
+        controller: crate::controller::Controller::new(),
+        assignment,
+        origins,
+        gateway: Default::default(),
         admin: admin_reg,
         hooks,
         dns,
@@ -565,6 +575,32 @@ async fn finish_start(prepared: PreparedStart) -> Result<Running> {
                 crate::unifi::run(Arc::clone(&c), t.clone())
             });
         }
+        // The UniFi assignment's lease, and the designated edge's controller worker (#729).
+        let e = Arc::clone(&edge);
+        sup.spawn("unifi-assignment", Kind::Background, move || {
+            crate::assignment::run(Arc::clone(&e))
+        });
+        let e = Arc::clone(&edge);
+        let t = tuning.controller;
+        sup.spawn("unifi-controller", Kind::Background, move || {
+            crate::controller::run(Arc::clone(&e), t)
+        });
+        // UniFi network policies: ingress, the helper's networks, listener replacement (#729 §5).
+        let e = Arc::clone(&edge);
+        sup.spawn("unifi-networks", Kind::Background, move || {
+            crate::network_dns::run(Arc::clone(&e))
+        });
+        if let Some(w) = edge.local.unifi_webhook.clone() {
+            let c = Arc::clone(&edge.controller);
+            sup.spawn("unifi-webhook", Kind::Background, move || {
+                crate::controller::webhook::run(Arc::clone(&c), w.clone())
+            });
+        }
+        // The gateway's destination access (#729): the helper does the work and the watching.
+        let e = Arc::clone(&edge);
+        sup.spawn("gateway", Kind::Background, move || {
+            crate::gateway::client::run(Arc::clone(&e))
+        });
         {
             let c = Arc::clone(&edge.conditions);
             let clk = Arc::clone(&edge.clock);
@@ -782,6 +818,8 @@ impl Running {
         systemd::notify_stopping();
         // An attempt this stop cuts short wasn't killed (#56).
         crate::oom::stop(&self.edge);
+        // Managed DNS redirects stay in place, so their networks' queries fail closed (#729 §5).
+        crate::network_dns::warn_stop(&self.edge);
         // Pending `tls_version_refused` counts go out with the buffer (listeners::handshake).
         self.edge.dns.listeners.tls_refusals.drain_and_log(&self.edge);
         #[expect(

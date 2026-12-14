@@ -106,6 +106,16 @@ describe("what uses a secret", () => {
 });
 
 describe("Secrets", () => {
+  it("links the designated edge and protects its controller key", async () => {
+    core([{ method: "GET", path: "/unifi/controller", body: { edge: "north", url: "https://console.example", api_key_secret: "spare", api_key_set: true, writes: false,
+        sites: [], updated_at: "2026-03-10T12:00:00Z", refresh_s: 300, max_age_s: 86400,
+    } }]);
+    renderApp("/secrets");
+    const key = within(await row("spare"));
+    expect(await key.findByRole("link", { name: "north" })).toHaveAttribute("href", "/networks/controller");
+    expect(key.getByRole("button", { name: "Delete spare" })).toBeDisabled();
+  });
+
   it("lists each secret with whether it has a value and what uses it, and the names used but not stored", async () => {
     core();
     renderApp("/secrets");
@@ -210,15 +220,15 @@ describe("Secrets", () => {
     await waitFor(async () => expect(await row("vt_key")).toHaveTextContent("Has a value"), T);
   });
 
-  it.each(["/lookup-providers", "/proxies"])("shows unknown usage when %s cannot be read and explains it before Delete", async (path) => {
+  it.each(["/lookup-providers", "/proxies", "/unifi/controller"])("shows unknown usage when %s cannot be read and explains it before Delete", async (path) => {
     const user = userEvent.setup();
     core([{ method: "GET", path, refuses: true, body: () => reply(503, { error: { code: "unavailable", message: "core is busy" } }) }]);
     renderApp("/secrets");
-    expect(await screen.findByText("The providers, proxies or SQS queues could not be read, so what uses each secret is not known, and names that are used but not stored cannot be listed.", undefined, T)).toBeInTheDocument();
+    expect(await screen.findByText("Some settings could not be read. Secret usage and missing credentials may be incomplete.", undefined, T)).toBeInTheDocument();
     expect(await row("gh_token")).toHaveTextContent("Not known");
     expect(within(screen.getByRole("table", { name: "Secrets" })).queryByText("hook_secret")).toBeNull();
     await user.click(screen.getByRole("button", { name: "Delete gh_token" }));
-    expect(await screen.findByRole("alertdialog", undefined, T)).toHaveTextContent("the providers, proxies or SQS queues could not be read");
+    expect(await screen.findByRole("alertdialog", undefined, T)).toHaveTextContent("some settings could not be read");
   });
 
   it("says where each value comes from, never the reference syntax, and leaves a read-only source's secrets to it", async () => {

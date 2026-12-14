@@ -58,10 +58,84 @@ pub struct State {
     /// The last kill for memory the edge found (#56).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub oom_kill: Option<crate::oom::OomKill>,
+    /// The lease of the UniFi assignment stored in `assignments/` (#729,
+    /// [`crate::assignment`]): a start without core applies it until the lease ends.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unifi_assignment: Option<picket_api::unifi::AssignmentLease>,
+    /// The configs that lease may grant under ([`crate::assignment::Paired`]): none, and it
+    /// grants under none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unifi_assignment_paired: Option<crate::assignment::Paired>,
+    /// The latest synchronised time a UniFi assignment lease was judged at, with the boot clock
+    /// then ([`crate::assignment::Assignments::usable`]): no lease grants again at or past its
+    /// end by this, whatever the clock says after a restart.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unifi_clock_floor: Option<crate::assignment::ClockFloor>,
+    /// Controller writes whose request went out without a result recorded yet (#729,
+    /// [`crate::controller`]): found at start, they are reported `interrupted`, never resent.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub unifi_writes_started: Vec<String>,
+    /// Per site, the end of the controller history core acknowledged, under one controller
+    /// generation (#729, [`crate::controller::topology`]): the next history read resumes there,
+    /// overlapping a little. Another generation starts afresh.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unifi_topology_cursor: Option<TopologyCursor>,
+    /// The port-53 NAT rules Picket created that core hasn't acknowledged yet (#729,
+    /// [`crate::controller::nat`]), by marker: a create's marker is written here before the
+    /// create goes out.
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub unifi_nat: std::collections::BTreeMap<String, picket_api::unifi_nat::NatRule>,
+    /// The socket addresses proven port-53 redirects reach (#729, [`crate::network_dns`]), and the
+    /// `dns` listeners kept past their config on them: a restart binds those again, so a redirect
+    /// not yet moved to a replacement listener keeps reaching one.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub dns_held_targets: Vec<std::net::SocketAddr>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub dns_retained: Vec<crate::dns::listeners::RetainedDns>,
     /// Fields this release doesn't know, kept as they were: an edge rolled back to N−1 and
     /// forward again keeps what N wrote (README §2 Compatibility).
     #[serde(flatten)]
     pub extra: serde_json::Map<String, serde_json::Value>,
+}
+
+/// Only overlap a completed read. A limited read may cover less than the
+/// overlap, in which case rewinding it would keep reading the same events.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HistoryCursor {
+    pub through_ms: i64,
+    pub caught_up: bool,
+}
+
+/// The ends of the controller history core acknowledged (Unix ms) by site, under the controller
+/// generation they were read under.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TopologyCursor {
+    pub generation: String,
+    pub sites: std::collections::BTreeMap<String, HistoryCursor>,
+}
+
+impl TopologyCursor {
+    /// `site`'s cursor under `generation`; none under another generation.
+    pub fn get(c: Option<&Self>, generation: &str, site: &str) -> Option<HistoryCursor> {
+        c.filter(|c| c.generation == generation)
+            .and_then(|c| c.sites.get(site).copied())
+    }
+
+    /// Moves `site`'s cursor under `generation` to `to` (never back); a cursor of another
+    /// generation is dropped first.
+    pub fn advance(c: &mut Option<Self>, generation: &str, site: &str, to: HistoryCursor) {
+        let cur = match c {
+            Some(c) if c.generation == generation => c,
+            _ => c.insert(Self {
+                generation: generation.to_owned(),
+                sites: std::collections::BTreeMap::new(),
+            }),
+        };
+        let v = cur.sites.entry(site.to_owned()).or_insert(to);
+        if to.through_ms >= v.through_ms {
+            *v = to;
+        }
+    }
 }
 
 /// How many earlier `install_now` ids `state.json` remembers.

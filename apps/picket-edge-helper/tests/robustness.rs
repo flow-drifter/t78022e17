@@ -18,11 +18,12 @@ mod common;
 
 use common::fx;
 use picket_api::edge_config::FwMode;
-use picket_api::helper::sets;
-use picket_edge_helper::backend::Backend;
-use picket_edge_helper::engine::SETS;
+use picket_api::helper::IfName;
+use picket_edge_helper::backend::{Backend, kernel_set};
+use picket_edge_helper::engine::kernel_sets;
 use picket_edge_helper::fake::FakeBackend;
 use picket_edge_helper::fast::to_op;
+use picket_edge_helper::ipset::CreateSpec;
 use picket_edge_helper::ipset::proto::{self, Reply, SetHeader};
 use picket_edge_helper::iptables::exec::{parse_ip_addr_json, restore_bytes, save_text};
 use picket_edge_helper::iptables::layout::{self, Platform};
@@ -117,6 +118,25 @@ const TABLES: [&str; 22] = [
     "id-tags/nat-redirect-present.rules",
 ];
 
+fn network_scopes(t: &Table, platform: Platform) -> layout::Scopes {
+    // The networks' subnets, and every source set the blocks name read as covering
+    // br0's: network-specific placement is walked as well as the chain catch-all.
+    let mut scopes = layout::Scopes::default();
+    scopes.subnets.insert(
+        "br0".into(),
+        vec!["192.168.1.0/24".parse().unwrap(), "fd00::/64".parse().unwrap()],
+    );
+    scopes
+        .subnets
+        .insert("br10".into(), vec!["10.0.10.0/24".parse().unwrap()]);
+    for i in ["br0", "br10"] {
+        for n in layout::source_sets(t, platform, i) {
+            scopes.sets.insert(n, Ok(vec!["192.168.0.0/16".parse().unwrap()]));
+        }
+    }
+    scopes
+}
+
 #[test]
 fn iptables_text_and_everything_on_it() {
     let mut rng = Rng(0x5eed_0001);
@@ -135,6 +155,7 @@ fn iptables_text_and_everything_on_it() {
             assert_eq!(restore_bytes(&text), bytes);
             let Ok(t) = Table::parse(&text) else { continue };
             for platform in [Platform::Unifi, Platform::Debian] {
+                let scopes = network_scopes(&t, platform);
                 for (family, d) in [(Family::V4, &[][..]), (Family::V6, &dns6[..])] {
                     let p = plan(
                         &t,
@@ -144,14 +165,23 @@ fn iptables_text_and_everything_on_it() {
                             interfaces: &ifs,
                             dns6: d,
                             disabled: false,
+                            scopes: &scopes,
                         },
                     );
                     for l in p.restore.iter().flat_map(|r| r.lines()) {
-                        // Only Picket's chains are ever declared (a declaration flushes).
-                        assert!(!l.starts_with(':') || l.starts_with(":PICKET-"), "{l}");
+                        // Only Picket's own chains are ever declared, flushed or deleted.
+                        if let Some(c) = l
+                            .strip_prefix(':')
+                            .or_else(|| l.strip_prefix("-F "))
+                            .or_else(|| l.strip_prefix("-X "))
+                        {
+                            let name = c.split(' ').next().unwrap_or_default();
+                            assert!(layout::OUR_CHAINS.contains(&name), "{l}");
+                        }
                     }
                 }
                 let _ = layout::place(&t, platform, "br0");
+                let _ = layout::place_network(&t, platform, "br0", &scopes);
             }
             for f in [Family::V4, Family::V6] {
                 let _ = redirect_present(
@@ -222,11 +252,16 @@ fn netlink_replies() {
 fn socket_requests_and_ip_addr_json() {
     let mut rng = Rng(0x5eed_0003);
     let frames: [&[u8]; 4] = [
-        br#"{"type":"apply","id":1,"data":{"interfaces":[{"name":"br0","mode":"enforce"}],"static":["10.0.0.0/8","::/0"],"exempt":["192.0.2.1"],"redirect":{"interfaces":["br0"],"port":5335,"ipv6":false}}}"#,
+        br#"{"type":"apply","id":1,"data":{"interfaces":[{"name":"br0","mode":"enforce"}],"redirect":[{"interfaces":["br0"],"port":5335,"ipv6":false}]}}"#,
         br#"{"type":"ensure","id":2,"data":{"entries":[{"set":"picket4","src":"192.168.1.10","dst":"1.1.1.1","timeout_s":300},{"set":"picket-g6","dst":"2001:db8::1","timeout_s":0}]}}"#,
         br#"{"type":"dump","id":3,"data":{"set":"picket6","cursor":"1.4096","limit":4096}}"#,
         br#"{"type":"hello","id":4,"data":{"proto_version":1,"events":false}}"#,
     ];
+    // Every seed parses as it stands, so mutations exercise the current shapes.
+    match parse_request(frames[0]) {
+        Ok((_, Request::Apply(r))) => assert!(!r.redirect.is_empty()),
+        other => panic!("the apply seed must parse: {other:?}"),
+    }
     for _ in 0..3000 {
         let seed = frames[rng.below(frames.len())];
         let f = mutate(&mut rng, seed);
@@ -255,29 +290,43 @@ fn socket_requests_and_ip_addr_json() {
     }
 }
 
+/// The timed kernel sets with br0 protected: what a restore after a reboot fills.
+fn timed_targets() -> Vec<(&'static str, Option<IfName>)> {
+    kernel_sets(&[IfName::new("br0").unwrap()])
+        .into_iter()
+        .filter(|(d, _)| d.timed())
+        .map(|(d, i)| (d.name, i))
+        .collect()
+}
+
 #[test]
 fn snapshot_files() {
     let mut rng = Rng(0x5eed_0004);
     let wall = FakeBackend::new().wall_ms();
     let base = format!(
-        r#"{{"version":1,"written_at_ms":{wall},"sets":[{{"set":"picket4","entries":[["192.168.1.10","93.184.216.34",250],["192.168.1.11","1.1.1.1",9]]}},{{"set":"picket-g6","entries":[[null,"2001:db8::1",30]]}}]}}"#
+        r#"{{"version":1,"written_at_ms":{wall},"sets":[{{"set":"picket4","ingress":"br0","entries":[["192.168.1.10","93.184.216.34",250],["192.168.1.11","1.1.1.1",9]]}},{{"set":"picket-g6","entries":[[null,"2001:db8::1",30]]}}]}}"#
     )
     .into_bytes();
     for _ in 0..1000 {
         let b = FakeBackend::new();
-        for d in &SETS {
-            b.ipset_create(&d.spec()).unwrap();
+        for (d, i) in kernel_sets(&[IfName::new("br0").unwrap()]) {
+            b.ipset_create(&CreateSpec {
+                name: kernel_set(d.name, i.as_ref()).into_owned(),
+                ..d.spec()
+            })
+            .unwrap();
         }
         b.st().files.insert(SNAP_FILE.into(), mutate(&mut rng, &base));
         #[expect(
             clippy::let_underscore_must_use,
             reason = "fuzz/robustness test checks no-panic behavior; parse outcome is irrelevant"
         )]
-        let _ = snapshot::restore(&b, &sets::TIMED);
-        for s in sets::TIMED {
-            for (_, t) in b.members(s) {
+        let _ = snapshot::restore(&b, &timed_targets());
+        for (s, i) in timed_targets() {
+            let name = kernel_set(s, i.as_ref());
+            for (_, t) in b.members(&name) {
                 // Never more than an entry had at stop, never permanent.
-                assert!(t.is_some_and(|t| (1..=250).contains(&t)), "{s}: {t:?}");
+                assert!(t.is_some_and(|t| (1..=250).contains(&t)), "{name}: {t:?}");
             }
         }
     }

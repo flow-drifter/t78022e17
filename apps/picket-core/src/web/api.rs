@@ -71,7 +71,6 @@ pub const ENTITY_ROUTES: &[EntityRoute] = &[
     entity::<model::ProxyDef>(EntityKind::Proxy, "proxies", "Proxies"),
     entity::<model::SqsQueueDef>(EntityKind::SqsQueue, "sqs-queues", "SQS queues"),
     entity::<model::TrustStoreDef>(EntityKind::TrustStore, "trust-stores", "Trust stores"),
-    entity::<model::NetworkDef>(EntityKind::Network, "networks", "Networks"),
     entity::<model::UpstreamDef>(EntityKind::Upstream, "upstreams", "Upstreams"),
     entity::<model::UpstreamGroupDef>(EntityKind::UpstreamGroup, "upstream-groups", "Upstream groups"),
     entity::<model::ForwardZoneDef>(EntityKind::ForwardZone, "forward-zones", "Forward zones"),
@@ -1323,8 +1322,11 @@ pub struct IdentityInfo {
     /// The current LAN CA root's fingerprint (`SHA256:` and the hex SHA-256 of its certificate,
     /// as `lanca.fingerprint` in `GET settings`); a rotation replaces it (a `lanca` UI event).
     pub lanca_fingerprint: String,
-    /// The current root's download path (also on the plain-HTTP port when set).
+    /// The current root's download path on the downloads port (`services.downloads`; also on
+    /// `services.downloads_http` when set).
     pub lanca_download: String,
+    /// The service ports this run listens on, to link downloads and the metrics export.
+    pub services: super::ServiceUrls,
     /// False while no UI is embedded in this build.
     pub ui_embedded: bool,
     /// True when this request came over plain HTTP (`web.tls` `off` when core started; a saved
@@ -1342,9 +1344,12 @@ pub struct IdentityInfo {
 async fn identity(
     State(s): State<SharedState>,
     conn: Option<axum::Extension<super::ConnTls>>,
+    uri: axum::http::Uri,
+    headers: axum::http::HeaderMap,
 ) -> Json<IdentityInfo> {
     // The connection's own scheme: a saved `web.tls` changes the port only at the next start.
     let tls = session::conn_tls(&s, conn.as_ref().map(|c| &c.0));
+    let authority = super::protect::request_authority(&uri, &headers);
     Json(IdentityInfo {
         fingerprint: s.identity.fingerprint.clone(),
         instance_id: s.marker.instance_id.clone(),
@@ -1353,6 +1358,7 @@ async fn identity(
         lanca_fingerprint: s.lanca.load().fingerprint(),
         started_at: crate::util::ts(&s.edges.core_started_at(&s.clock)),
         lanca_download: "/lanca/ca.crt".into(),
+        services: super::service_urls(&s, authority.as_deref(), tls),
         ui_embedded: super::assets::embedded(),
         plain_http: !tls,
         dataset: s.recovery.dataset.clone(),
@@ -1637,14 +1643,21 @@ pub struct AlertDetail {
     /// History rows core dropped between the first row and the kept newest (A-61): 0 when
     /// `history` is whole, else the gap after its first row.
     pub history_dropped: i64,
+    /// The device context of the integrated edge's record that raised the alert first, worked
+    /// out at that record's time and kept with the alert (#729); null otherwise.
+    pub device_context: Option<crate::unifi::topology::DeviceContext>,
 }
 
 async fn get_alert(State(s): State<SharedState>, ApiPath(id): ApiPath<i64>) -> ApiResult<Json<AlertDetail>> {
     let (alert, history, history_dropped) = s.alerts.get(id).await?;
+    let device_context =
+        s.db.read(move |c| crate::unifi::topology::load(c, id).map_err(crate::error::CoreError::from))
+            .await?;
     Ok(Json(AlertDetail {
         alert,
         history,
         history_dropped,
+        device_context,
     }))
 }
 
@@ -2357,6 +2370,7 @@ pub fn routes() -> Routes {
         .merge(crate::web::local_live::routes())
         .merge(crate::dnssec::api::routes())
         .merge(crate::alerts::kinds::routes())
+        .merge(crate::unifi::api::routes())
 }
 
 /// `IssuePage`: every current problem at once (`GET config/issues` takes no cursor or limit).

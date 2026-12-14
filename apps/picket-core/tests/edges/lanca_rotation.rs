@@ -479,7 +479,7 @@ async fn a_rotation_reaches_the_real_edge_and_lan_clients_keep_reaching_it() {
         .load_full();
     assert!(c.state.lanca.load().signed(served.cert[0].as_ref()));
     let der = common::client()
-        .get(format!("{}/lanca/ca.crt", c.base("https")))
+        .get(format!("{}/lanca/ca.crt", c.downloads("https")))
         .send()
         .await
         .unwrap()

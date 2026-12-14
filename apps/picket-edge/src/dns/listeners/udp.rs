@@ -137,6 +137,8 @@ struct Shared {
     edge: Arc<Edge>,
     sock: UdpSocket,
     state: UdpSocketState,
+    /// The socket's own address (its port with a datagram's destination is where it arrived).
+    local: Option<SocketAddr>,
 }
 
 /// Starts one socket's receive loop.
@@ -149,7 +151,13 @@ pub fn spawn(
 ) -> Result<tokio::task::JoinHandle<()>> {
     let sock = UdpSocket::from_std(sock)?;
     let state = UdpSocketState::new((&sock).into())?;
-    let shared = Arc::new(Shared { edge, sock, state });
+    let local = sock.local_addr().ok();
+    let shared = Arc::new(Shared {
+        edge,
+        sock,
+        state,
+        local,
+    });
     Ok(tokio::spawn(recv_loop(shared, spec, shutdown, live)))
 }
 
@@ -161,6 +169,8 @@ struct Datagram {
     client: SocketAddr,
     /// The address the query was sent to, which the reply leaves from.
     dst_ip: Option<IpAddr>,
+    /// The interface it arrived on.
+    ingress: Option<u32>,
     internal: bool,
     /// The query's in-flight slot (its socket's, or the test query's lane), held until it is
     /// answered.
@@ -184,6 +194,7 @@ async fn query(d: Datagram) -> Spent {
         spec,
         client,
         dst_ip,
+        ingress,
         internal,
         permit,
         msg,
@@ -195,6 +206,10 @@ async fn query(d: Datagram) -> Spent {
         Inbound {
             msg: &msg,
             client,
+            ingress,
+            local: shared
+                .local
+                .map(|l| SocketAddr::new(dst_ip.unwrap_or(l.ip()), l.port())),
             listener: &spec.id,
             udp_payload: spec.limits.udp_payload,
             proto: Proto::Udp,
@@ -412,6 +427,7 @@ async fn recv_loop(
                     spec: Arc::clone(&sp),
                     client: m.addr,
                     dst_ip: m.dst_ip,
+                    ingress: m.interface_index,
                     internal,
                     permit,
                     msg: seg.to_vec(),
@@ -426,6 +442,7 @@ async fn recv_loop(
                 spec: Arc::clone(&sp),
                 client: m.addr,
                 dst_ip: m.dst_ip,
+                ingress: m.interface_index,
                 internal,
                 permit,
                 msg,

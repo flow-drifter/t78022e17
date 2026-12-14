@@ -40,6 +40,7 @@ use picket_wire::reply::{self, NegativeKind, RecordData, RecordSpec};
 use picket_wire::types::{class, rcode, rtype};
 use picket_wire::{EdeOption, NameRef, QName, Query, ReplyTo, ServeParams, StaleServe, Transport, WireName};
 
+use super::assigned::{MacText, Resolved};
 use super::cache::{Entry, KeyRef, Lookup};
 use super::cold::ColdBudget;
 use super::filter::{self, BundleHit, LadderOut, Target, TempAllowHit, Verdict, Who};
@@ -62,6 +63,15 @@ pub const ANY_TTL: u32 = 3600;
 pub struct Inbound<'a> {
     pub msg: &'a [u8],
     pub client: SocketAddr,
+    /// The interface (index) the query arrived on, where the transport says (UDP's
+    /// `IP_PKTINFO`, a link-local IPv6 stream peer's scope): an integrated edge resolves the
+    /// source's network and MAC on that link. `None` for any other stream, whose link is its
+    /// route back's ([`super::assigned`]).
+    pub ingress: Option<u32>,
+    /// The address the query arrived at (the listener's port, and for UDP the datagram's
+    /// destination): with the transport and `client`, how a local sender's socket is found
+    /// ([`origin_of`]). `None` where unknown: a local sender is then unproven.
+    pub local: Option<SocketAddr>,
     pub listener: &'a str,
     pub udp_payload: u16,
     pub proto: Proto,
@@ -100,8 +110,11 @@ pub fn admit_early(
         return Ok(None);
     };
     let src = client.ip().to_canonical();
-    let device = rt.device(src, edge.neighbours.mac_of(&src));
-    let key = rt.clients.key(&device);
+    let key = if super::assigned::integrated(rt) {
+        super::assigned::identity(edge, src, super::assigned::peer_ingress(&client)).2
+    } else {
+        rt.device(src, edge.neighbours.mac_of(&src)).key()
+    };
     edge.dns
         .limiter
         .admit(
@@ -208,6 +221,12 @@ struct QLog<'a> {
     active: &'a ActiveState,
     /// The device, for the record's `device`.
     device: Option<(&'a DnsRuntime, &'a Device)>,
+    /// An integrated edge's source and choice (#729), for the record's `mac`, `network`,
+    /// `assignment`, `refusal` and `ctags`.
+    assigned: Option<&'a Resolved>,
+    /// The key the edge counts the device's limits and holds its temporary allows by, for the
+    /// record's `device_key`.
+    dkey: Option<&'a DeviceKey>,
     profile: Option<Arc<str>>,
     /// The reply's rcode, if a reply was made.
     rcode: Option<u16>,
@@ -267,6 +286,12 @@ impl<'a> QLog<'a> {
             device: None,
             profile: None,
             selected: None,
+            mac: None,
+            network: None,
+            assignment: None,
+            refusal: None,
+            device_key: None,
+            ctags: vec![],
             qname: String::new(),
             qtype: String::new(),
             dnssec_ok: q.do_bit(),
@@ -303,6 +328,8 @@ impl<'a> QLog<'a> {
             q,
             active,
             device: None,
+            assigned: None,
+            dkey: None,
             profile: None,
             rcode: None,
             pass: None,
@@ -381,8 +408,9 @@ impl<'a> QLog<'a> {
     }
 
     /// Fills the fields every kept record carries. The record names the versions of the active
-    /// state the query loaded (edge.md §11 Versions).
-    fn fill(&mut self) {
+    /// state the query loaded. A UniFi transition check needs the assignment, device key
+    /// and tags for replay. The query log also shows the network and separate MAC.
+    fn fill(&mut self, kept: bool) {
         let r = &mut self.rec;
         r.listener = self.inb.listener.to_owned();
         r.source_addr = picket_wire::log::ip_text(self.inb.client.ip());
@@ -395,8 +423,23 @@ impl<'a> QLog<'a> {
         if let Some(rc) = self.rcode {
             r.rcode = picket_wire::types::RcodeText(rc).to_string();
         }
-        if let Some((rt, d)) = self.device {
+        // The integrated device key already names the MAC. Only the log needs a display name.
+        if (kept || self.assigned.is_none())
+            && let Some((rt, d)) = self.device
+        {
             r.device = rt.clients.log_name(d);
+        }
+        if let Some(a) = self.assigned {
+            r.assignment = a.assignment().map(str::to_owned);
+            r.refusal = a.refusal;
+            if kept {
+                r.mac = a.device.mac.map(|m| crate::neighbours::format_mac(&m));
+                r.network = a.network().map(str::to_owned);
+            }
+            r.ctags = a.ctags().to_vec();
+        }
+        if kept || self.assigned.is_some() {
+            r.device_key = self.dkey.map(record_key);
         }
         r.profile = self.profile.as_deref().map(str::to_owned);
         // A later step that decided (a block in the response checks) set its own reason.
@@ -431,6 +474,22 @@ impl<'a> QLog<'a> {
     fn response(&mut self, reply: &[u8]) {
         self.rec.response = Some(base64::engine::general_purpose::STANDARD.encode(reply));
     }
+}
+
+/// A record's `device_key`: the key the edge holds the device's limits and temporary allows by,
+/// as `mac:<mac>` or `addr:<address>`, so core groups alerts by the same device the edge counts.
+fn record_key(k: &DeviceKey) -> String {
+    let prefix = match k {
+        DeviceKey::Mac(_) => "mac:",
+        DeviceKey::Addr(_) => "addr:",
+    };
+    // One allocation: the text is written on the stack first.
+    k.with_text(|t| {
+        let mut s = String::with_capacity(prefix.len() + t.len());
+        s.push_str(prefix);
+        s.push_str(t);
+        s
+    })
 }
 
 /// Serves one query inside `catch_unwind` (edge.md §16).
@@ -539,6 +598,27 @@ fn profile_refusal(named: bool, proto: Proto, to: &ReplyTo<'_>, rb: &ReplyBuf, t
     out
 }
 
+async fn origin_of(edge: &Edge, inb: &Inbound<'_>) -> crate::gateway::origin::Verdict {
+    use crate::gateway::{origin::Verdict, sockdiag::Transport};
+    let Some(ours) = inb.local else {
+        return Verdict::Unproven;
+    };
+    let peer = inb.client;
+    let ip = peer.ip().to_canonical();
+    if !edge.origins.enabled() || !(ip.is_loopback() || edge.dns.interfaces.is_local(ip)) {
+        return Verdict::Unproven;
+    }
+    let transport = if inb.proto == Proto::Udp {
+        Transport::Udp
+    } else {
+        Transport::Tcp
+    };
+    let origins = Arc::clone(&edge.origins);
+    tokio::task::spawn_blocking(move || origins.judge(transport, peer, ours))
+        .await
+        .unwrap_or(Verdict::Unproven)
+}
+
 /// Handles one query, writing its reply into `buf`.
 async fn handle(edge: &Edge, inb: Inbound<'_>, buf: Vec<u8>, delivery: Option<&mut Delivery>) -> Outbound {
     let start = Instant::now();
@@ -593,8 +673,30 @@ async fn handle(edge: &Edge, inb: Inbound<'_>, buf: Vec<u8>, delivery: Option<&m
     };
     let dns = &edge.dns;
     let src = inb.client.ip().to_canonical();
-    let device = rt.device(src, edge.neighbours.mac_of(&src));
-    let dkey = rt.clients.key(&device);
+    // An integrated edge's choice follows the applied UniFi assignment (#729).
+    let resolved = if super::assigned::integrated(&rt) {
+        let origin = origin_of(edge, &inb).await;
+        let config = active.config_version.as_deref();
+        Some(super::assigned::resolve_arrived(
+            edge,
+            &rt,
+            config,
+            src,
+            inb.ingress,
+            inb.named_profile,
+            Some(origin),
+        ))
+    } else {
+        None
+    };
+    let (device, dkey) = match &resolved {
+        Some(r) => (r.device.clone(), r.key.clone()),
+        None => {
+            let d = rt.device(src, edge.neighbours.mac_of(&src));
+            let k = d.key();
+            (d, k)
+        }
+    };
     let _slot = match inb.admitted {
         Admitted::Here => match dns.limiter.admit(
             dkey.clone(),
@@ -612,7 +714,10 @@ async fn handle(edge: &Edge, inb: Inbound<'_>, buf: Vec<u8>, delivery: Option<&m
         },
         Admitted::Held => None,
     };
-    let (choice, selected) = rt.choose_why(inb.named_profile, &device);
+    let (choice, selected) = match &resolved {
+        Some(r) => (r.choice.clone(), r.selected),
+        None => rt.choose_why(inb.named_profile, &device),
+    };
     if inb.internal {
         // edge.md §16: past the listener, the limiter and the profile choice, the test query is
         // for a name the edge answers itself, whatever profile its own address gets.
@@ -634,6 +739,8 @@ async fn handle(edge: &Edge, inb: Inbound<'_>, buf: Vec<u8>, delivery: Option<&m
     });
     let mut log = QLog::new(&inb, &q, &active);
     log.device = Some((&rt, &device));
+    log.assigned = resolved.as_ref();
+    log.dkey = Some(&dkey);
 
     let pid = match choice {
         Choice::Profile(p) => p,
@@ -661,11 +768,13 @@ async fn handle(edge: &Edge, inb: Inbound<'_>, buf: Vec<u8>, delivery: Option<&m
 
     // The extension's recent-blocks probe (edge.md §12).
     if inb.extension
-        && let Some(r) = dns
-            .hooks
-            .recent_blocks
-            .load()
-            .extension_probe(&dkey, src, &q, inb.msg)
+        && let Some(r) = dns.hooks.recent_blocks.load().extension_probe(
+            &dkey,
+            src,
+            &q,
+            inb.msg,
+            resolved.as_ref().map(|_| &*profile.id),
+        )
     {
         return Outbound {
             reply: Some(r),
@@ -682,10 +791,16 @@ async fn handle(edge: &Edge, inb: Inbound<'_>, buf: Vec<u8>, delivery: Option<&m
         to,
         device: &device,
         dkey: &dkey,
+        ingress: inb.ingress,
         tstart,
         buf: &rb,
         trace,
         cold: ColdBudget::new(&edge.dns.cold),
+        integrated: resolved.as_ref().map(|r| Integrated {
+            client: r.device.mac.as_ref().map(MacText::new),
+            ctags: r.ctags(),
+            gateway: r.gateway,
+        }),
     };
     let out = ctx.run(&mut log).await;
     finish(
@@ -739,7 +854,7 @@ fn finish(
     }
     if keeps {
         log.rec.us.trace = recorder.map(|r| Box::new(r.take()));
-        log.fill();
+        log.fill(true);
         let delivery = delivery.filter(|_| log.rec.us.trace.is_some());
         let query = edge.logs.emit_query_identified(log.rec, log.slot);
         if let (Some(d), Some(query)) = (delivery, query) {
@@ -754,7 +869,7 @@ fn finish(
         // Served during an activation attempt: the record goes, as a `transition` record, for
         // core's transition replay only (decision record 0043), with no waterfall (nothing shows
         // it).
-        log.fill();
+        log.fill(false);
         edge.logs.emit_transition(log.rec, log.slot);
     }
 }
@@ -792,12 +907,25 @@ struct Ctx<'a> {
     to: ReplyTo<'a>,
     device: &'a Device,
     dkey: &'a DeviceKey,
+    /// The interface (index) the query arrived on, where known ([`Inbound::ingress`]).
+    ingress: Option<u32>,
     tstart: tokio::time::Instant,
     /// The listener's reply buffer.
     buf: &'a ReplyBuf,
     trace: Trace<'a>,
     /// What this query may still wait on cold reads, over all its ladder passes (#120).
     cold: ColdBudget<'a>,
+    /// An integrated edge's `$client` and `$ctag` (#729); its temporary allows hold only under
+    /// the profile they were made for.
+    integrated: Option<Integrated<'a>>,
+}
+
+/// `$client` (the verified MAC) and `$ctag` (the mapped tags) on an integrated edge.
+struct Integrated<'a> {
+    client: Option<MacText>,
+    ctags: &'a [String],
+    /// The gateway's own query (#729): its answers are the gateway's grants.
+    gateway: bool,
 }
 
 impl<'a> Ctx<'a> {
@@ -813,11 +941,26 @@ impl<'a> Ctx<'a> {
         out
     }
 
+    /// The temporary allows this query may use: on an integrated edge only those made under
+    /// its profile.
+    fn allows<'b>(&'b self, all: &'b dyn filter::TempAllows) -> filter::Scoped<'b> {
+        filter::Scoped {
+            inner: all,
+            profile: self.integrated.as_ref().map(|_| &*self.profile.id),
+        }
+    }
+
     fn ttl(&self, t: u32) -> u32 {
         self.profile.cfg.ttl.clamp(t)
     }
 
     fn who_names(&self) -> (smallvec::SmallVec<[&str; 2]>, smallvec::SmallVec<[&str; 8]>) {
+        if let Some(i) = &self.integrated {
+            return (
+                i.client.iter().map(MacText::as_str).collect(),
+                i.ctags.iter().map(String::as_str).collect(),
+            );
+        }
         match self.rt.clients.naming_client(self.device) {
             Some(c) => (
                 smallvec::smallvec![&*c.name],
@@ -906,7 +1049,8 @@ impl<'a> Ctx<'a> {
             names: &names,
             tags: &tags,
         };
-        let allows = self.edge.dns.temp_allows(self.edge);
+        let all = self.edge.dns.temp_allows(self.edge);
+        let allows = self.allows(&*all);
         let filter = self.trace.begin("query_filter", None);
         let fstart = Instant::now();
         let lad = filter::ladder(
@@ -914,7 +1058,7 @@ impl<'a> Ctx<'a> {
             profile,
             &who,
             self.dkey,
-            &*allows,
+            &allows,
             Target::Name(q.qname()),
             q.qtype,
             &self.cold,
@@ -1269,7 +1413,14 @@ impl<'a> Ctx<'a> {
     /// True when answers' addresses go to the firewall: the profile adds entries and a firewall
     /// client is installed. Callers check it before working out the addresses.
     fn wants_firewall(&self) -> bool {
-        self.profile.cfg.firewall.add_entries && self.edge.dns.hooks.firewall.load().enabled()
+        self.gateway_grants()
+            || (self.profile.cfg.firewall.add_entries && self.edge.dns.hooks.firewall.load().enabled())
+    }
+
+    /// The gateway's own query while its mode is Monitor or Enforce (#729): the answer's
+    /// addresses become the gateway's grants instead of any client's entries.
+    fn gateway_grants(&self) -> bool {
+        self.integrated.as_ref().is_some_and(|i| i.gateway) && self.edge.gateway.granting()
     }
 
     /// The firewall ensure point (edge.md §9, edge-firewall.md §3): each address with the
@@ -1280,6 +1431,16 @@ impl<'a> Ctx<'a> {
     /// mapped answers all come through here. The record's `fw` says what happened; a refused
     /// answer's record is kept at `query_log: blocked_and_problems` too.
     async fn firewall(&self, log: &mut QLog<'_>, addrs: &[FwAddr]) -> Option<FwRefusal> {
+        if self.integrated.as_ref().is_some_and(|i| i.gateway) {
+            // The gateway's own answer: its grants, best effort (UniFi's block decides what a
+            // missed one means); never a client entry.
+            if self.gateway_grants() && !addrs.is_empty() {
+                let span = self.trace.begin("gateway grant", None);
+                let ok = self.edge.gateway.grant(self.edge, addrs).await;
+                span.end(if ok { "granted" } else { "not confirmed" });
+            }
+            return None;
+        }
         if addrs.is_empty() || !self.profile.cfg.firewall.add_entries {
             return None;
         }
@@ -1289,6 +1450,7 @@ impl<'a> Ctx<'a> {
         }
         let req = FwRequest {
             client: self.device.ip,
+            ingress: self.ingress,
             device: self.dkey,
             profile: &self.profile.id,
             firewall: &self.profile.cfg.firewall,
@@ -1757,7 +1919,8 @@ impl<'a> Ctx<'a> {
     ) -> Option<Outbound> {
         let span = self.trace.begin("response_checks", None);
         let facts = entry.value.facts();
-        let allows = self.edge.dns.temp_allows(self.edge);
+        let all = self.edge.dns.temp_allows(self.edge);
+        let allows = self.allows(&*all);
         let bundles = &self.active.bundles;
         let profile = self.profile;
         for name in &facts.chain {
@@ -1769,7 +1932,7 @@ impl<'a> Ctx<'a> {
                 profile,
                 who,
                 self.dkey,
-                &*allows,
+                &allows,
                 Target::Name(&qn),
                 rtype::CNAME,
                 &self.cold,
@@ -1806,7 +1969,7 @@ impl<'a> Ctx<'a> {
                 profile,
                 who,
                 self.dkey,
-                &*allows,
+                &allows,
                 Target::Addr(ip),
                 rt,
                 &self.cold,
@@ -1840,7 +2003,7 @@ impl<'a> Ctx<'a> {
                 profile,
                 who,
                 self.dkey,
-                &*allows,
+                &allows,
                 Target::Name(&qn),
                 self.q.qtype,
                 &self.cold,
@@ -2048,27 +2211,7 @@ pub async fn self_test(edge: &Edge) -> bool {
         tracing::debug!("watchdog test: listener {id}'s loop has stopped");
         return false;
     }
-    let name = edge
-        .active()
-        .dns
-        .as_ref()
-        .and_then(|rt| rt.managed.first().map(|m| m.name.clone()))
-        .or_else(|| WireName::from_text("picket-watchdog.home.arpa").ok());
-    let Some(name) = name else { return false };
-    let id = picket_wire::upstream::random_query_id();
-    let mut buf = [0u8; 512];
-    let Ok(n) = picket_wire::upstream::write_query(
-        &mut buf,
-        name.as_name(),
-        rtype::A,
-        class::IN,
-        &picket_wire::upstream::QueryParams {
-            id,
-            cd: false,
-            do_bit: false,
-            pad: false,
-        },
-    ) else {
+    let Some((buf, n, id)) = test_query(edge) else {
         return false;
     };
     let run = async {
@@ -2084,6 +2227,101 @@ pub async fn self_test(edge: &Edge) -> bool {
     tokio::time::timeout(SELF_TEST_TIMEOUT, run)
         .await
         .unwrap_or(false)
+}
+
+/// The internal test query: its bytes, length and id.
+fn test_query(edge: &Edge) -> Option<([u8; 512], usize, u16)> {
+    let name = edge
+        .active()
+        .dns
+        .as_ref()
+        .and_then(|rt| rt.managed.first().map(|m| m.name.clone()))
+        .or_else(|| WireName::from_text("picket-watchdog.home.arpa").ok())?;
+    let id = picket_wire::upstream::random_query_id();
+    let mut buf = [0u8; 512];
+    let n = picket_wire::upstream::write_query(
+        &mut buf,
+        name.as_name(),
+        rtype::A,
+        class::IN,
+        &picket_wire::upstream::QueryParams {
+            id,
+            cd: false,
+            do_bit: false,
+            pad: false,
+        },
+    )
+    .ok()?;
+    Some((buf, n, id))
+}
+
+/// Whether a `dns` listener works at `to`, the address a port-53 redirect would send a
+/// network's queries to (#729, [`crate::network_dns`]): the internal test query sent there is
+/// answered over UDP and over TCP (never logged, as the watchdog's). Bound alone proves neither,
+/// and an accepted connection doesn't prove the listener admits it: a redirected connection
+/// arrives at `to` as this one does, and the listener's `interfaces` are checked against that
+/// address only after the accept.
+pub async fn probe_listener(edge: &Edge, to: SocketAddr) -> bool {
+    let Some((buf, n, id)) = test_query(edge) else {
+        return false;
+    };
+    let udp = tokio::time::timeout(SELF_TEST_TIMEOUT, udp_self_test(edge, to, &buf[..n], id)).await;
+    if !matches!(udp, Ok(Some(true))) {
+        return false;
+    }
+    tokio::time::timeout(SELF_TEST_TIMEOUT, tcp_self_test(edge, to, &buf[..n], id))
+        .await
+        .unwrap_or(false)
+}
+
+/// The test query over TCP to the listener at `to`, from its own address, as
+/// [`udp_self_test`] sends it: true when it is answered.
+async fn tcp_self_test(edge: &Edge, to: SocketAddr, query: &[u8], id: u16) -> bool {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mgr = &edge.dns.listeners;
+    let _one = mgr.self_test_lock.lock().await;
+    let sock = match to {
+        SocketAddr::V4(_) => tokio::net::TcpSocket::new_v4(),
+        SocketAddr::V6(_) => tokio::net::TcpSocket::new_v6(),
+    };
+    let Ok(sock) = sock else { return false };
+    if sock.bind(SocketAddr::new(to.ip(), 0)).is_err() {
+        return false;
+    }
+    let Ok(mut tcp) = sock.connect(to).await else {
+        return false;
+    };
+    let Ok(src) = tcp.local_addr() else {
+        return false;
+    };
+    let _mark = mgr.mark_self_test(src);
+    let Ok(len) = u16::try_from(query.len()) else {
+        return false;
+    };
+    let mut frame = Vec::with_capacity(query.len() + 2);
+    frame.extend_from_slice(&len.to_be_bytes());
+    frame.extend_from_slice(query);
+    if tcp.write_all(&frame).await.is_err() {
+        return false;
+    }
+    let mut reply = [0u8; 1232];
+    loop {
+        let mut len = [0u8; 2];
+        if tcp.read_exact(&mut len).await.is_err() {
+            return false;
+        }
+        let n = usize::from(u16::from_be_bytes(len));
+        if n > reply.len() {
+            return false;
+        }
+        let r = &mut reply[..n];
+        if tcp.read_exact(r).await.is_err() {
+            return false;
+        }
+        if n >= 12 && u16::from_be_bytes([r[0], r[1]]) == id {
+            return reply_rcode(r) != rcode::SERVFAIL;
+        }
+    }
 }
 
 /// The test query as a loopback datagram to the listener at `to`, from a fresh socket (a new
@@ -2159,6 +2397,8 @@ async fn in_process_self_test(edge: &Edge, query: &[u8]) -> bool {
         Inbound {
             msg: query,
             client: SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+            ingress: None,
+            local: None,
             listener: "internal",
             udp_payload: picket_wire::EDGE_UDP_PAYLOAD,
             proto: Proto::Udp,

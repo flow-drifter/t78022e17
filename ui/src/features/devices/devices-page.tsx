@@ -15,7 +15,7 @@ import { Mono, SafeText } from "@/components/patterns/text";
 import { TimeAgo } from "@/components/patterns/time";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import { qk, useConfigImpact, useEntities, useSaveSettings, useSettings } from "@/api/queries";
+import { qk, useConfigImpact, useEdges, useEntities, useSaveSettings, useSettings } from "@/api/queries";
 import { client, request, unwrap } from "@/api/http";
 import type { ChangeEffects, ClientDef, SeenDevice } from "@/api/types";
 import { formatCompact } from "@/lib/format";
@@ -38,6 +38,13 @@ export function useDeviceLabel(enabled = true): (key: string) => string {
   };
 }
 
+/** A standalone client entry cannot predict access on an integrated edge. */
+export function useIntegratedEdges() {
+  const edges = useEdges();
+  const ids = React.useMemo(() => new Set(edges.data?.filter((e) => e.unifi?.site).map((e) => e.id)), [edges.data]);
+  return { has: (edge?: string | null) => !!edge && ids.has(edge), ready: !!edges.data && !edges.error, error: edges.error, refetch: edges.refetch };
+}
+
 const TABS = [
   { id: "seen", label: "Seen devices" },
   { id: "clients", label: "Clients" },
@@ -49,7 +56,7 @@ export function DevicesPage() {
     <div className="space-y-4">
       <PageHeader
         title="Devices"
-        description="A device is something an edge saw asking DNS questions. A client entry names devices by MAC address or source range, and can give them a profile; devices no entry names get the default profile."
+        description="Review retained DNS activity here. Client entries and the default profile apply only to standalone edges. Manage UniFi assignments in Networks."
         actions={
           <Button asChild>
             <Link to="/new/client">
@@ -98,14 +105,21 @@ export function ProfileCell({ p, known }: { p: Protection; known: boolean }) {
   );
 }
 
+function profileCellFor(dev: SeenDevice, unifi: boolean, protection: Protection, known: boolean) {
+  if (unifi) return <Link className="underline" to="/networks" search={{ edge: dev.edge ?? undefined }}>UniFi assignments</Link>;
+  return <ProfileCell p={protection} known={known} />;
+}
+
 function SeenDevices() {
   const devices = useSeenDevices();
+  const integrated = useIntegratedEdges();
   const clients = useEntities("clients");
   const profiles = useEntities("profiles");
   const settings = useSettings();
   // Without the client list or the settings the profile column would be a guess: it says so.
-  const known = clients.data !== undefined && settings.data !== undefined;
+  const known = integrated.ready && clients.data !== undefined && settings.data !== undefined;
   const of = (dev: SeenDevice) => protectionFor(dev, clients.data ?? [], profiles.data ?? [], settings.data?.settings.default_profile);
+  const usesUnifi = (dev: SeenDevice) => dev.configured.reason === "unifi_assignment" || integrated.has(dev.edge);
   const columns: Column<SeenDevice>[] = [
     {
       id: "device",
@@ -117,7 +131,7 @@ function SeenDevices() {
           <Link to="/devices/$deviceKey" params={{ deviceKey: dev.key }} className="font-medium hover:underline">
             <SafeText>{deviceLabel(dev)}</SafeText>
           </Link>
-          {of(dev).entry && (
+          {known && !usesUnifi(dev) && of(dev).entry && (
             <Badge variant="secondary" className="ml-2">
               client
             </Badge>
@@ -125,7 +139,7 @@ function SeenDevices() {
         </>
       ),
     },
-    { id: "profile", header: "Profile, by the current configuration", priority: "status", cell: (dev) => <ProfileCell p={of(dev)} known={known} /> },
+    { id: "profile", header: "Profile, by the current configuration", priority: "status", cell: (dev) => profileCellFor(dev, usesUnifi(dev), of(dev), known) },
     { id: "last", header: "Last seen", priority: "detail", from: "sm", className: "whitespace-nowrap", sort: (a, b) => Date.parse(a.last_seen ?? "") - Date.parse(b.last_seen ?? ""), cell: (dev) => <TimeAgo value={dev.last_seen} /> },
     { id: "queries", header: "Queries", priority: "detail", from: "md", align: "right", className: "tabular-nums", sort: (a, b) => a.queries - b.queries, cell: (dev) => formatCompact(dev.queries) },
     { id: "macs", header: "MAC addresses", priority: "detail", from: "xl", cell: (dev) => <DeviceMacs device={dev} /> },
@@ -139,7 +153,7 @@ function SeenDevices() {
       className: "max-sm:w-14",
       align: "right",
       cell: (dev) =>
-        !dev.client && !of(dev).entry ? (
+        known && !usesUnifi(dev) && !dev.client && !of(dev).entry ? (
           <Button asChild size="sm" variant="outline">
             <Link to="/new/client" search={{ device: dev.key }} aria-label={`Add ${deviceLabel(dev)} as a client`}>
               <UserPlusIcon /> <span className="hidden md:inline">Add as client</span>
@@ -151,8 +165,9 @@ function SeenDevices() {
   return (
     <Panel
       title="Devices the edges have seen"
-      description="From the logged queries still retained: each device by its client name, else its MAC address, else its source address. A device that has not asked anything in that time is not listed. The profile is worked out from the client list and the default as they are now."
+      description="A device appears here while its queries are retained. Check the query record for the profile applied at the time."
     >
+      {integrated.error && <p role="alert">Unable to check which edges use UniFi.</p>}
       <QueryView
         query={devices}
         what="Seen devices"
@@ -225,7 +240,7 @@ function DefaultProfile() {
       })
       .then((ok) => ok !== undefined && setChoice(undefined));
   return (
-    <Panel title="Default profile" description="For devices that no listener endpoint and no client entry gives a profile. With none, their queries are refused.">
+    <Panel title="Default profile" description="Standalone edges use this when neither a listener nor a client entry supplies a profile. Without a default, those requests are refused.">
       <div className="max-w-xl space-y-3">
         <Field label="Default profile" id="default-profile">
           {(control) => (
@@ -250,7 +265,7 @@ function DefaultProfile() {
                 impactLine(impact, label),
                 `It also changes any device no client entry gives a profile that connects later${next === null ? ": its queries will be refused" : ""}.`,
                 "Devices a client entry gives a profile keep it.",
-                "Edges use it once they apply the change; an offline edge follows when it reconnects.",
+                "Standalone edges use it once they apply the change. Offline edges follow when they reconnect.",
               ]}
             />
             <div className="flex flex-wrap gap-2">
@@ -273,6 +288,7 @@ function DefaultProfile() {
 function ClientTable({ clients }: { clients: ClientDef[] }) {
   const qc = useQueryClient();
   const devices = useSeenDevices();
+  const integrated = useIntegratedEdges();
   const settings = useSettings();
   const edges = useEdgeStatuses();
   const action = useOutcome();
@@ -390,11 +406,11 @@ function ClientTable({ clients }: { clients: ClientDef[] }) {
       />
       <OutcomeNote outcome={action.outcome} onDismiss={action.clear} />
       <ConfigRollout followKey={CLIENTS_FOLLOW} title="The client list's way to the edges" />
-      {devices.data && settings.data && clients.length > 0 && (
+      {devices.data && settings.data && integrated.ready && clients.length > 0 && (
         <Explain>
           {clients.filter((c) => c.profile).length} of {clients.length} entries assign a profile.{" "}
           {settings.data.settings.default_profile
-            ? `${devicesUsingProfile(settings.data.settings.default_profile, devices.data.items).length} seen devices get the default profile.`
+            ? `${devicesUsingProfile(settings.data.settings.default_profile, devices.data.items.filter((d) => !integrated.has(d.edge))).length} seen devices get the default profile.`
             : "No default profile is set."}
         </Explain>
       )}

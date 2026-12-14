@@ -1,5 +1,5 @@
-//! The Prometheus export (api.md §7; build-and-test.md §5 Metrics: "`/metrics` read by a
-//! Prometheus text parser, and off while `metrics.allow_networks` is empty"): every series core
+//! The Prometheus export, read by a Prometheus text parser from the metrics port, which listens
+//! only while `metrics.enabled` is set: every series core
 //! records or receives (`metrics::HEARTBEAT_SERIES`, `metrics::CORE_SERIES`, and the export's own
 //! `export_only`, bundle statistics included) appears in `/metrics` under its name, type and
 //! labels. A series added to either list, or a heartbeat field added to picket-api, without being
@@ -300,6 +300,14 @@ const NOT_METRICS: &[&str] = &[
     // Where the edge's diagnostics go and the lines lost since it started (#248): shown in the
     // edge's status (`EdgeStatusView.diag_log`), not a series.
     "diag_log",
+    // The gateway's destination preflight (#729): shown in the edge's status
+    // (`EdgeStatusView.gateway`), not a series.
+    "gateway",
+    // A read hint for the UniFi controller (#729): an opaque id core acts on, not a series.
+    "unifi_hint",
+    // UniFi network policies as applied (#729 §5): stored per network and family
+    // (`unifi_network_status`), not a series.
+    "unifi_networks",
 ];
 
 /// Heartbeat fields core records under a series name of its own (A-15): the host's values, the
@@ -606,7 +614,7 @@ async fn wait_current_bundle(c: &common::Core) -> (String, String, Value) {
 
 async fn scrape(c: &common::Core) -> (String, prom::Scrape) {
     let r = common::client()
-        .get(format!("{}/metrics", c.base("http")))
+        .get(c.metrics_url("http").unwrap())
         .send()
         .await
         .unwrap();
@@ -617,7 +625,7 @@ async fn scrape(c: &common::Core) -> (String, prom::Scrape) {
 }
 
 fn exporting() -> Option<Value> {
-    Some(json!({"web": {"tls": "off"}, "metrics": {"allow_networks": [{"network": "this-machine"}]}}))
+    Some(json!({"web": {"tls": "off"}, "metrics": {"enabled": true}}))
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -712,8 +720,9 @@ async fn deleted_providers_and_feeds_leave_the_export() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn metrics_is_off_without_allow_networks() {
+async fn metrics_is_off_by_default() {
     let c = common::start_core(Some(json!({"web": {"tls": "off"}}))).await;
+    assert_eq!(c.info.web.metrics, None, "no metrics port listens");
     let r = common::client()
         .get(format!("{}/metrics", c.base("http")))
         .send()
@@ -767,7 +776,7 @@ async fn every_series_is_exported_with_its_type_and_labels() {
             k => panic!("{}: a core series of heartbeat kind {k:?}", s.name),
         }
     }
-    let url = format!("{}/metrics", c.base("http"));
+    let url = c.metrics_url("http").unwrap();
     let fetch = || async {
         let r = common::client().get(&url).send().await.unwrap();
         assert_eq!(r.status(), StatusCode::OK);

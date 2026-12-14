@@ -26,7 +26,6 @@ mod feed_provider;
 mod forward_zone;
 mod listener;
 mod lookup_provider;
-mod network;
 mod profile;
 mod proxy;
 mod sqs_queue;
@@ -355,10 +354,6 @@ macro_rules! by_kind {
                 type $h = trust_store::TrustStore;
                 $body
             }
-            EntityKind::Network => {
-                type $h = network::Network;
-                $body
-            }
             EntityKind::ForwardZone => {
                 type $h = forward_zone::ForwardZone;
                 $body
@@ -662,6 +657,8 @@ fn apply_kind<H: Handler>(
     let id = match op {
         Op::Delete(id) => {
             check_delete::<H>(&before, &id)?;
+            // What the UniFi integration names (#729): kept outside the model.
+            crate::unifi::store::check_delete(tx, kind, &id)?;
             H::remove(&mut after, &id, &mut cascade);
             id
         }

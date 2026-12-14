@@ -466,8 +466,6 @@ pub struct Refs {
     pub upstreams: BTreeMap<String, Identity>,
     /// Every upstream's block page addresses ([`block_page_ips`]).
     pub block_page_ips: Vec<std::net::IpAddr>,
-    /// The web port's allow lists, expanded from the networks they name (`config::networks`).
-    pub allow: super::networks::AllowLists,
     /// Every proxy as core dials it (#66): what a routed connection reads when it opens.
     pub proxies: BTreeMap<String, ProxyRef>,
     /// Read from core.db. Until then (`Refs::default()`) core's resolver is a group with no
@@ -481,7 +479,6 @@ pub fn refs(m: &Model) -> Refs {
         core_resolver: core_resolver(m),
         crosscheck: crosscheck(m),
         dnssec: Some(dnssec(m)),
-        allow: super::networks::allow_lists(m),
         loaded: true,
         upstreams: m
             .upstreams
@@ -514,15 +511,14 @@ pub fn refs(m: &Model) -> Refs {
     }
 }
 
-/// Reads what [`refs`] needs (settings, upstreams, groups, trust stores, networks, proxies and
-/// secrets' revisions only).
+/// Reads what [`refs`] needs (settings, upstreams, groups, trust stores, proxies and secrets'
+/// revisions only).
 pub fn load_refs(c: &rusqlite::Connection) -> anyhow::Result<Refs> {
     use super::model::EntityKind;
-    // A stored access list or resolver that can't be read never becomes its open default: the
-    // references stay unread (the web guard answers 503, core's resolver builds no client) and
-    // are read again until the row is fixed.
+    // A stored resolver that can't be read never becomes its open default: the references stay
+    // unread (core's resolver builds no client) and are read again until the row is fixed.
     // One read transaction: the settings, upstreams (with their groups and owned members), trust
-    // stores and networks all as of the same commit.
+    // stores and proxies all as of the same commit.
     let tx = c.unchecked_transaction()?;
     let unreadable = crate::settings::unreadable_fail_closed(&tx)?;
     anyhow::ensure!(
@@ -533,7 +529,6 @@ pub fn load_refs(c: &rusqlite::Connection) -> anyhow::Result<Refs> {
     let mut m = super::store::load_selected(&tx, Some(EntityKind::Upstream), &Default::default())?;
     m.trust_stores =
         super::store::load_selected(&tx, Some(EntityKind::TrustStore), &Default::default())?.trust_stores;
-    m.networks = super::store::load_selected(&tx, Some(EntityKind::Network), &Default::default())?.networks;
     m.proxies = super::store::load_selected(&tx, Some(EntityKind::Proxy), &Default::default())?.proxies;
     m.secrets = super::store::load_selected(&tx, Some(EntityKind::Secret), &Default::default())?.secrets;
     drop(tx);

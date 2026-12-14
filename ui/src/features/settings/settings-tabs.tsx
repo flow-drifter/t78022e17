@@ -2,7 +2,7 @@
 // Downloads and lookups, Edges. Each setting says what it does, where its value comes from and
 // when a change takes effect; a control that does not apply to the other choices is not shown.
 import { Link } from "@tanstack/react-router";
-import { useEntities, useSessionDetails } from "@/api/queries";
+import { useEntities, useIdentity, useSessionDetails } from "@/api/queries";
 import type { ControlProps } from "@/components/patterns/field";
 import { Field } from "@/components/patterns/field";
 import { FormSection, When } from "@/components/patterns/form";
@@ -20,7 +20,7 @@ import { formatSeconds, parseDuration, parseTime } from "@/lib/format";
 import { schemaDefault } from "@/lib/provenance";
 import { delayRows } from "./alert-delays";
 import { NumberInput, Setting, type SettingsFormApi } from "./settings-form";
-import { SETTING, firmwareVersion, isDefault, valueWords, type Crosscheck, type FirmwareMin, type ResolverGroup, type ResolverValue } from "./model";
+import { SETTING, firmwareVersion, type Crosscheck, type FirmwareMin, type ResolverGroup, type ResolverValue } from "./model";
 import { MAX_ASKED_MEMBERS, crosscheckConflicts, encryptedGroupProblem, forwardingUpstreams } from "@/features/network/references";
 import { GroupPicker } from "@/features/upstreams/group-picker";
 
@@ -54,16 +54,10 @@ function useLifetimeWarning(lifetime: unknown): string | null {
 }
 
 
-/** A setting's value in words, for a closed section's notes: a list joined, a scalar as it is, else none. */
-function noteWords(val: unknown): string {
-  if (Array.isArray(val)) return val.join(", ") || "none";
-  if (typeof val === "string" || typeof val === "number" || typeof val === "boolean") return String(val);
-  return "none";
-}
 export function AccessTab({ api }: { api: SettingsFormApi }) {
   const tls = String(api.v["web.tls"]);
+  const services = useIdentity().data?.services;
   const lifetime = useLifetimeWarning(api.v["web.session_lifetime"]);
-  const advanced = ["lists.allow_networks", "web.http_port", "metrics.allow_networks", "edge_api.port"];
   return (
     <>
       <FormSection title="This page" description="How this page and the API are reached and secured. A wrong value here can cut this browser off: the save asks before it sends such a change.">
@@ -80,29 +74,30 @@ export function AccessTab({ api }: { api: SettingsFormApi }) {
           <Setting api={api} k="web.key_file" />
         </When>
         <Setting api={api} k="web.port" />
-        <Setting api={api} k="web.allow_networks" />
+        <Setting api={api} k="web.bind" />
       </FormSection>
       <FormSection title="Sign-in" description="How long a sign-in lasts. Core also ends every sign-in when the password changes and when it restarts.">
         <Setting api={api} k="web.session_idle" />
         <Setting api={api} k="web.session_lifetime" />
         {lifetime && <AttentionCallout item={{ tone: "attention", title: "Saving this signs this browser out", effect: lifetime }} />}
       </FormSection>
-      <FormSection
-        title="Other services"
-        description="Who may download lists, the plain HTTP port, the metrics export and the port edges connect to."
-        advanced
-        errors={advanced.filter((k) => api.field(k).error).length}
-        notes={advanced
-          .filter((k) => !isDefault(k, api.v[k]))
-          .map((k) => {
-            const val = api.v[k];
-            const words = SETTING[k]?.control.kind === "networks" ? valueWords(k, val) : undefined;
-            return { label: SETTING[k]?.label ?? k, value: words ?? noteWords(val) };
-          })}
-      >
-        {advanced.map((k) => (
-          <Setting key={k} api={api} k={k} />
-        ))}
+      <FormSection title="Downloads" description="Restrict unauthenticated downloads at the firewall. Peers on the same VLAN can bypass a routed firewall.">
+        {services?.downloads && <p className="text-small">Download address <code>{services.downloads}</code></p>}
+        {services?.downloads_http && <p className="text-small">Plain HTTP <code>{services.downloads_http}</code></p>}
+        <Setting api={api} k="downloads.port" />
+        <Setting api={api} k="downloads.bind" />
+        <Setting api={api} k="downloads.http_port" />
+        <Setting api={api} k="downloads.public_url" />
+      </FormSection>
+      <FormSection title="Monitoring">
+        {services && <p className="text-small">Running export <code>{services.metrics ?? "Off"}</code></p>}
+        <Setting api={api} k="metrics.enabled" />
+        <Setting api={api} k="metrics.port" />
+        <Setting api={api} k="metrics.bind" />
+      </FormSection>
+      <FormSection title="Edge API" description="Requires a trusted edge certificate.">
+        <Setting api={api} k="edge_api.port" />
+        <Setting api={api} k="edge_api.bind" />
       </FormSection>
     </>
   );

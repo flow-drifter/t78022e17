@@ -340,6 +340,83 @@ const RULES: &[Rule] = &[
         condition: "at < ?1",
         window: |s| s.crosscheck.dedupe_window.as_duration(),
     },
+    // UniFi topology (#729), past the query-log window (at least as long as an alert's device
+    // context may still be filled, `unifi::topology::ENRICH_MS`). A MAC keeps its last row
+    // before the window (its state at the window's start), and its last snapshot (the addresses
+    // it held), while it is still in use there: it has rows in the window, or it was connected
+    // and its site's topology is still collected (spans reach into the window; a replaced
+    // generation's or an unserved site's never do again). While it has rows in the window it
+    // also keeps its last connected row before the window, the place a departure there left
+    // (a context in the window shows it). Otherwise those rows go too, the last
+    // one only once it is the MAC's only row, so a run that stops between chunks decides the
+    // same. Alerts keep their own copy of a context.
+    Rule {
+        table: "unifi_topology",
+        phase: "Expire UniFi topology history",
+        key: "rowid",
+        condition: "at < ?1 AND (
+            EXISTS (SELECT 1 FROM unifi_topology n WHERE n.generation = unifi_topology.generation
+              AND n.site_id = unifi_topology.site_id AND n.mac = unifi_topology.mac AND n.at < ?1
+              AND (n.at_ms > unifi_topology.at_ms OR (n.at_ms = unifi_topology.at_ms AND n.id > unifi_topology.id))
+              AND (unifi_topology.source != 'snapshot' OR n.source = 'snapshot' OR NOT (
+                EXISTS (SELECT 1 FROM unifi_topology l WHERE l.generation = unifi_topology.generation
+                  AND l.site_id = unifi_topology.site_id AND l.mac = unifi_topology.mac AND l.at >= ?1)
+                OR (EXISTS (SELECT 1 FROM unifi_topology_spans s WHERE s.generation = unifi_topology.generation
+                      AND s.site_id = unifi_topology.site_id AND s.to_at >= ?1)
+                  AND (SELECT l.kind FROM unifi_topology l WHERE l.generation = unifi_topology.generation
+                      AND l.site_id = unifi_topology.site_id AND l.mac = unifi_topology.mac AND l.at < ?1
+                      ORDER BY l.at_ms DESC, l.id DESC LIMIT 1) != 'disconnected'))))
+              AND NOT (kind != 'disconnected'
+                AND EXISTS (SELECT 1 FROM unifi_topology l WHERE l.generation = unifi_topology.generation
+                  AND l.site_id = unifi_topology.site_id AND l.mac = unifi_topology.mac AND l.at >= ?1)
+                AND NOT EXISTS (SELECT 1 FROM unifi_topology n WHERE n.generation = unifi_topology.generation
+                  AND n.site_id = unifi_topology.site_id AND n.mac = unifi_topology.mac AND n.at < ?1
+                  AND n.kind != 'disconnected'
+                  AND (n.at_ms > unifi_topology.at_ms OR (n.at_ms = unifi_topology.at_ms AND n.id > unifi_topology.id))))
+            OR (NOT EXISTS (SELECT 1 FROM unifi_topology o WHERE o.generation = unifi_topology.generation
+                  AND o.site_id = unifi_topology.site_id AND o.mac = unifi_topology.mac AND o.id != unifi_topology.id)
+              AND (kind = 'disconnected' OR NOT EXISTS (SELECT 1 FROM unifi_topology_spans s
+                  WHERE s.generation = unifi_topology.generation AND s.site_id = unifi_topology.site_id AND s.to_at >= ?1))))",
+        window: unifi_window,
+    },
+    // Memberships likewise: each MAC's last row before the window while the reads still list
+    // it and its site is still collected, or it has rows in the window.
+    Rule {
+        table: "unifi_membership",
+        phase: "Expire UniFi topology history",
+        key: "rowid",
+        condition: "at < ?1 AND (
+            EXISTS (SELECT 1 FROM unifi_membership n WHERE n.generation = unifi_membership.generation
+              AND n.site_id = unifi_membership.site_id AND n.mac = unifi_membership.mac AND n.at < ?1
+              AND (n.at_ms > unifi_membership.at_ms OR (n.at_ms = unifi_membership.at_ms AND n.id > unifi_membership.id)))
+            OR (NOT EXISTS (SELECT 1 FROM unifi_membership o WHERE o.generation = unifi_membership.generation
+                  AND o.site_id = unifi_membership.site_id AND o.mac = unifi_membership.mac AND o.id != unifi_membership.id)
+              AND (listed = 0 OR NOT EXISTS (SELECT 1 FROM unifi_topology_spans s
+                  WHERE s.generation = unifi_membership.generation AND s.site_id = unifi_membership.site_id
+                    AND s.to_at >= ?1))))",
+        window: unifi_window,
+    },
+    Rule {
+        table: "unifi_topology_ips",
+        phase: "Expire UniFi topology history",
+        key: "(topology_id, ip)",
+        condition: "?1 IS NOT NULL AND NOT EXISTS (SELECT 1 FROM unifi_topology t WHERE t.id = topology_id)",
+        window: unifi_window,
+    },
+    Rule {
+        table: "unifi_topology_spans",
+        phase: "Expire UniFi topology history",
+        key: "rowid",
+        condition: "to_at < ?1",
+        window: unifi_window,
+    },
+    Rule {
+        table: "unifi_topology_gaps",
+        phase: "Expire UniFi topology history",
+        key: "rowid",
+        condition: "to_at < ?1",
+        window: unifi_window,
+    },
     // Unknown keys that stopped trying (Edges → Pending stays a list of live attempts).
     Rule {
         table: "edge_pending",
@@ -349,6 +426,15 @@ const RULES: &[Rule] = &[
         window: |_| PENDING_MAX_AGE,
     },
 ];
+
+/// The UniFi topology window: the query-log window and an hour (the oldest partition goes whole,
+/// so a query up to an hour older can still be opened), but at least as long as an alert's device
+/// context may still be filled from the evidence at its record's time.
+fn unifi_window(s: &crate::settings::Settings) -> Duration {
+    (s.retention.query_logs.as_duration() + Duration::from_secs(3600)).max(Duration::from_millis(
+        crate::unifi::topology::ENRICH_MS.unsigned_abs(),
+    ))
+}
 
 /// Pending edge keys not seen for this long are forgotten.
 pub const PENDING_MAX_AGE: Duration = Duration::from_secs(30 * 86_400);
@@ -706,5 +792,197 @@ mod tests {
             "the first is a day old"
         );
         assert_eq!(r.build_work_peak(t0 + 2 * BUILD_WORK_WINDOW), 0);
+    }
+
+    /// Runs every rule on `table` to its end with `cutoff`, as a run does.
+    fn run_rules(c: &rusqlite::Connection, table: &str, cutoff: &str) {
+        for rule in RULES.iter().filter(|r| r.table == table) {
+            let sql = format!(
+                "DELETE FROM {t} WHERE {k} IN (SELECT {cols} FROM {t} WHERE {c} LIMIT {CHUNK})",
+                t = rule.table,
+                k = rule.key,
+                cols = rule.key.trim_start_matches('(').trim_end_matches(')'),
+                c = rule.condition
+            );
+            while c.execute(&sql, [cutoff]).unwrap() > 0 {}
+        }
+    }
+
+    /// UniFi topology past the query-log window goes, except each MAC's state at the window's
+    /// start; the addresses of deleted rows, and spans and gaps that ended before it, go too.
+    #[test]
+    fn topology_keeps_the_state_at_the_window_start() {
+        let mut c = rusqlite::Connection::open_in_memory().unwrap();
+        crate::db::schema::create(&mut c, &crate::db::schema::CORE).unwrap();
+        let ins = |id: i64, mac: &str, at: &str, at_ms: i64| {
+            c.execute(
+                "INSERT INTO unifi_topology(id, generation, site_id, event_key, at_ms, at, mac, kind, source, device, clock_ahead, received_at)
+                 VALUES (?1, 'g1', 's1', ?2, ?3, ?4, ?5, 'observed', 'snapshot', 0, 0, ?4)",
+                rusqlite::params![id, format!("k{id}"), at_ms, at, mac],
+            )
+            .unwrap();
+            c.execute(
+                "INSERT INTO unifi_topology_ips(topology_id, ip) VALUES (?1, '10.0.0.1')",
+                [id],
+            )
+            .unwrap();
+        };
+        ins(1, "aa", "2026-12-01T00:00:00Z", 1);
+        ins(2, "aa", "2026-12-02T00:00:00Z", 2); // aa's state at the cutoff
+        ins(3, "aa", "2026-12-05T00:00:00Z", 3);
+        ins(4, "bb", "2026-12-01T00:00:00Z", 1); // bb's only row: its state
+        c.execute_batch(
+            "INSERT INTO unifi_topology_spans(generation, site_id, kind, from_ms, to_ms, to_at) VALUES ('g1', 's1', 'history', 0, 1, '2026-12-01T00:00:00Z'), ('g1', 's1', 'history', 2, 3, '2026-12-05T00:00:00Z');
+             INSERT INTO unifi_topology_gaps(generation, site_id, from_ms, to_ms, to_at, reason) VALUES ('g1', 's1', 0, 1, '2026-12-01T00:00:00Z', 'truncated');",
+        )
+        .unwrap();
+        let cutoff = "2026-12-03T00:00:00Z";
+        for t in [
+            "unifi_topology",
+            "unifi_topology_ips",
+            "unifi_topology_spans",
+            "unifi_topology_gaps",
+        ] {
+            run_rules(&c, t, cutoff);
+        }
+        let ids: Vec<i64> = c
+            .prepare("SELECT id FROM unifi_topology ORDER BY id")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(ids, [2, 3, 4]);
+        let ips: i64 = c
+            .query_row("SELECT count(*) FROM unifi_topology_ips", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(ips, 3);
+        let spans: i64 = c
+            .query_row("SELECT count(*) FROM unifi_topology_spans", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(spans, 1);
+        let gaps: i64 = c
+            .query_row("SELECT count(*) FROM unifi_topology_gaps", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(gaps, 0);
+    }
+
+    /// Past the window a MAC keeps its state at the window's start, and its last snapshot, only
+    /// while it is still in use there: a departed MAC, a replaced generation and a MAC the reads
+    /// stopped listing leave nothing, a stable connected client stays.
+    #[test]
+    fn topology_and_membership_expire_what_is_no_longer_in_use() {
+        let mut c = rusqlite::Connection::open_in_memory().unwrap();
+        crate::db::schema::create(&mut c, &crate::db::schema::CORE).unwrap();
+        let topo = |id: i64, g: &str, mac: &str, at: &str, kind: &str, source: &str| {
+            c.execute(
+                "INSERT INTO unifi_topology(id, generation, site_id, event_key, at_ms, at, mac, kind, source, device, clock_ahead, received_at)
+                 VALUES (?1, ?2, 's1', ?3, ?1, ?4, ?5, ?6, ?7, 0, 0, ?4)",
+                rusqlite::params![id, g, format!("k{id}"), at, mac, kind, source],
+            )
+            .unwrap();
+            if kind != "disconnected" && source == "snapshot" {
+                c.execute(
+                    "INSERT INTO unifi_topology_ips(topology_id, ip) VALUES (?1, '10.0.0.1')",
+                    [id],
+                )
+                .unwrap();
+            }
+        };
+        let (old, before, after) = (
+            "2026-12-01T00:00:00Z",
+            "2026-12-02T00:00:00Z",
+            "2026-12-04T00:00:00Z",
+        );
+        // Stable: connected since long before the window.
+        topo(10, "g1", "st", old, "observed", "snapshot");
+        // Departed before the window, never back.
+        topo(20, "g1", "dp", old, "observed", "snapshot");
+        topo(21, "g1", "dp", before, "disconnected", "snapshot");
+        // Departed, back in the window: its departure is its state at the window's start, and
+        // the place it left (a context between the window's start and its return shows it) stays.
+        topo(30, "g1", "rt", old, "observed", "snapshot");
+        // Likewise, after an earlier place: only the place it left stays.
+        topo(33, "g1", "r2", "2026-11-30T00:00:00Z", "connected", "history");
+        topo(34, "g1", "r2", old, "connected", "history");
+        topo(35, "g1", "r2", before, "disconnected", "snapshot");
+        topo(36, "g1", "r2", after, "connected", "history");
+        topo(31, "g1", "rt", before, "disconnected", "snapshot");
+        topo(32, "g1", "rt", after, "connected", "history");
+        // Roamed after its snapshot: the snapshot keeps its address.
+        topo(40, "g1", "rm", old, "observed", "snapshot");
+        topo(41, "g1", "rm", before, "roamed", "history");
+        // A replaced generation, collected until before the window.
+        topo(50, "g0", "og", old, "observed", "snapshot");
+        let member = |id: i64, g: &str, mac: &str, at: &str, listed: bool| {
+            c.execute(
+                "INSERT INTO unifi_membership(id, generation, site_id, mac, at_ms, at, read_id, objects, icon, listed)
+                 VALUES (?1, ?2, 's1', ?3, ?1, ?4, 'r', '', NULL, ?5)",
+                rusqlite::params![id, g, mac, at, listed],
+            )
+            .unwrap();
+        };
+        member(10, "g1", "st", old, true);
+        member(20, "g1", "dp", old, true);
+        member(21, "g1", "dp", before, false);
+        member(30, "g1", "rt", old, true);
+        member(31, "g1", "rt", before, false);
+        member(32, "g1", "rt", after, true);
+        member(50, "g0", "og", old, true);
+        c.execute_batch(
+            "INSERT INTO unifi_topology_spans(generation, site_id, kind, from_ms, to_ms, to_at) VALUES
+               ('g1', 's1', 'snapshot', 0, 5, '2026-12-05T00:00:00Z'), ('g0', 's1', 'snapshot', 0, 1, '2026-12-01T00:00:00Z');",
+        )
+        .unwrap();
+        let cutoff = "2026-12-03T00:00:00Z";
+        for t in [
+            "unifi_topology",
+            "unifi_membership",
+            "unifi_topology_ips",
+            "unifi_topology_spans",
+        ] {
+            run_rules(&c, t, cutoff);
+        }
+        let ids = |sql: &str| -> Vec<i64> {
+            c.prepare(sql)
+                .unwrap()
+                .query_map([], |r| r.get(0))
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap()
+        };
+        assert_eq!(
+            ids("SELECT id FROM unifi_topology ORDER BY id"),
+            [10, 30, 31, 32, 34, 35, 36, 40, 41]
+        );
+        assert_eq!(
+            ids("SELECT topology_id FROM unifi_topology_ips ORDER BY 1"),
+            [10, 30, 40]
+        );
+        assert_eq!(ids("SELECT id FROM unifi_membership ORDER BY id"), [10, 31, 32]);
+
+        // Once the generation's collection stops reaching into the window, the rest goes too.
+        c.execute("DELETE FROM unifi_topology_spans", []).unwrap();
+        let later = "2026-12-06T00:00:00Z";
+        for t in ["unifi_topology", "unifi_membership", "unifi_topology_ips"] {
+            run_rules(&c, t, later);
+        }
+        assert!(ids("SELECT id FROM unifi_topology").is_empty());
+        assert!(ids("SELECT topology_id FROM unifi_topology_ips").is_empty());
+        assert!(ids("SELECT id FROM unifi_membership").is_empty());
+    }
+
+    /// The topology outlasts a short query-log window while an alert's context may still be
+    /// filled from it.
+    #[test]
+    fn topology_window_covers_alert_enrichment() {
+        let mut s = crate::settings::Settings::default();
+        s.retention.query_logs = picket_api::DurationStr::hours(1);
+        assert_eq!(
+            unifi_window(&s),
+            Duration::from_millis(crate::unifi::topology::ENRICH_MS.unsigned_abs())
+        );
+        s.retention.query_logs = picket_api::DurationStr::hours(72);
+        assert_eq!(unifi_window(&s), Duration::from_secs(73 * 3600));
     }
 }

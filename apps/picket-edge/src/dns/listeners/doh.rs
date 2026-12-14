@@ -200,7 +200,7 @@ async fn serve_conn<S>(
                 if !interface_ok(&edge, &spec.load(), local) {
                     return Ok::<_, Infallible>(status(StatusCode::FORBIDDEN, ""));
                 }
-                Ok::<_, Infallible>(handle(&edge, req, peer, &spec).await)
+                Ok::<_, Infallible>(handle(&edge, req, peer, local, &spec).await)
             }
         })
     };
@@ -344,6 +344,7 @@ async fn handle(
     edge: &Arc<Edge>,
     req: Request<Incoming>,
     peer: SocketAddr,
+    local: SocketAddr,
     spec: &SharedSpec,
 ) -> Response<ReplyBody> {
     let path = req.uri().path().to_owned();
@@ -421,6 +422,8 @@ async fn handle(
         Inbound {
             msg: &msg,
             client: peer,
+            ingress: crate::dns::assigned::peer_ingress(&peer),
+            local: Some(local),
             listener: &sp.id,
             udp_payload: sp.limits.udp_payload,
             proto: Proto::Doh,
@@ -479,7 +482,7 @@ async fn read_body(edge: &Edge, req: Request<Incoming>, peer: SocketAddr) -> Res
     if declared.is_some_and(|n| n > MAX_MSG as u64) {
         return Err(StatusCode::PAYLOAD_TOO_LARGE);
     }
-    let key = super::share::source_key(edge, peer.ip());
+    let key = super::share::source_key(edge, peer);
     let mut charge = edge.dns.listeners.shares.body(key);
     let mut msg = match declared {
         Some(n) => {

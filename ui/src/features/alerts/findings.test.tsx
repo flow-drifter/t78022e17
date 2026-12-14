@@ -353,3 +353,33 @@ describe("a refused TLS version", () => {
     });
   });
 });
+
+describe("network coverage at the time of the alert", () => {
+  function show(kind: string, key: string, detail: unknown) {
+    const base = W5["/alerts/{category_blocked}"] as { alert: Alert };
+    const alert = {
+      ...base.alert, id: 411, type: "operational", severity: "warning", area: "health", edge: "east",
+      title: "Network policy requires attention", kind, dedupe_key: [kind, "east", key].join(":"),
+      details: { edge: "east", condition: kind.slice(5), key, detail },
+    };
+    mockApi([{ path: "/alerts/411", body: { alert, history: [] } }]);
+    renderApp("/alerts/411");
+  }
+
+  it("shows the missing family and only the interfaces reported by the edge", async () => {
+    show("edge_redirect_missing", "ipv6", { interfaces: ["br30", "br40"] });
+    const panel = (await screen.findByRole("heading", { name: "Unverified DNS interception" })).closest("section")!;
+    expect(panel).toHaveTextContent("IPv6");
+    expect(panel).toHaveTextContent("br30, br40");
+    expect(panel).not.toHaveTextContent("IPv4");
+  });
+
+  it("shows the reason on the affected family without assuming the other family works", async () => {
+    show("edge_fw_layout_unknown", "br10", { ipv4: "Cannot verify source set" });
+    const panel = (await screen.findByRole("heading", { name: "Destination enforcement unavailable" })).closest("section")!;
+    expect(panel).toHaveTextContent("br10");
+    expect(panel).toHaveTextContent("IPv4");
+    expect(panel).toHaveTextContent("Cannot verify source set");
+    expect(panel).not.toHaveTextContent("IPv6");
+  });
+});

@@ -97,12 +97,17 @@ struct InitState {
     identity_preplaced: bool,
 }
 
-/// `init`'s options (`--web-port`, `--edge-port`, `--lanca-zones`).
+/// `init`'s options (`--web-port`, `--downloads-port`, `--metrics-port`, `--edge-port`,
+/// `--lanca-zones`).
 #[derive(Clone, Debug, Default)]
 pub struct InitOptions {
     pub data_dir: PathBuf,
     pub web_port: Option<u16>,
     pub web_addresses: Option<Vec<String>>,
+    /// `downloads.port`.
+    pub downloads_port: Option<u16>,
+    /// `metrics.port`, with `metrics.enabled`: the export is off unless asked for.
+    pub metrics_port: Option<u16>,
     pub edge_port: Option<u16>,
     pub lanca_zones: Option<Vec<String>>,
 }
@@ -160,6 +165,13 @@ fn validate_init_settings(opts: &InitOptions) -> Result<crate::settings::Setting
     if let Some(addresses) = &opts.web_addresses {
         settings.web.addresses = crate::settings::normalize_web_addresses(addresses)
             .map_err(|e| fail(format!("--web-addresses: {e}")))?;
+    }
+    if let Some(p) = opts.downloads_port {
+        settings.downloads.port = p;
+    }
+    if let Some(p) = opts.metrics_port {
+        settings.metrics.enabled = true;
+        settings.metrics.port = p;
     }
     if let Some(p) = opts.edge_port {
         settings.edge_api.port = p;
@@ -411,8 +423,12 @@ fn create_databases(dir: &Path, settings: &crate::settings::Settings, hash: &str
     let mut conn = crate::db::open_connection(&core, 4096)?;
     let tx = conn.transaction()?;
     let now = crate::clock::host_now();
-    let rows: Vec<crate::settings::RowChange> = vec![
+    let mut rows: Vec<crate::settings::RowChange> = vec![
         ("web.port".into(), Some(serde_json::json!(settings.web.port))),
+        (
+            "downloads.port".into(),
+            Some(serde_json::json!(settings.downloads.port)),
+        ),
         (
             "web.addresses".into(),
             Some(serde_json::json!(settings.web.addresses)),
@@ -430,6 +446,13 @@ fn create_databases(dir: &Path, settings: &crate::settings::Settings, hash: &str
             Some(serde_json::json!(crate::config::system::DEFAULT_PROFILE)),
         ),
     ];
+    if settings.metrics.enabled {
+        rows.push(("metrics.enabled".into(), Some(serde_json::json!(true))));
+        rows.push((
+            "metrics.port".into(),
+            Some(serde_json::json!(settings.metrics.port)),
+        ));
+    }
     crate::config::system::ensure(&tx, now, dir)?;
     crate::config::store::write_profile(&tx, &crate::config::system::default_profile())?;
     crate::settings::write_rows(&tx, &rows)?;

@@ -1,0 +1,54 @@
+# Changing UniFi firewall rules on an Enforce network
+
+The helper verifies IPv4 and IPv6 independently. In Enforce it places a jump
+to `PICKET-FWD` just before the network’s block and its logging rules. Inside
+that chain it checks applicable administrator denies before accepting a
+temporary destination permission. A matching deny sends the packet back to
+the network’s block.
+
+## Reading the result
+
+Check `fw_networks` for each network and address family.
+
+- `active` in Enforce means the helper verified the placement and the required
+  checks on the last pass.
+- `no_block` means there was no matching block. The helper leaves destination
+  access to UniFi and plans no accepting jump.
+- `unavailable` means the helper could not establish safe placement. Inspect
+  the reason. A failed table read or an unverified update can leave earlier
+  rules in the kernel. The last successful report cannot establish current
+  coverage.
+
+An unrecognised deny covering the entire network can make placement
+ambiguous. So can a later rule that changes a packet mark, consults a rate
+limit or address history, samples packets, returns to the calling chain or
+jumps to another chain. The helper withholds a new accepting jump in these
+cases. Monitor can count misses without granting access. An existing UniFi
+block still applies in Monitor and Off.
+
+Check DNS interception separately. An unreadable NAT table or missing
+current gateway addresses can leave a family unverified even when its
+destination block is active.
+
+## Editing rules safely
+
+The helper checks the tables every two seconds. A new deny below a block
+can be skipped by an existing permission until the next successful repair.
+An edit made during a repair can also shift the jump. There is no fixed
+upper bound on this interval if reads or updates keep failing.
+
+When a deny must take effect immediately, arrange local management access
+and complete the following steps.
+
+1. Run `picket-edge-helper disable` on the edge. This affects every network.
+   Confirm the helper reports disabled, there are no pending removals and
+   the jumps have been removed in both families. Leave the UniFi blocks in
+   place.
+2. Make the firewall change in UniFi. Check both address families.
+3. Run `picket-edge-helper enable`. Check for pending repairs, then check
+   `fw_networks` for each expected block, state and guard count. Investigate
+   any unavailable family before relying on enforcement.
+
+For a change affecting only selected networks, switch those networks to
+Monitor first. Wait until the edge confirms the change and verify the
+accepting jumps are gone. Restore Enforce after updating UniFi.

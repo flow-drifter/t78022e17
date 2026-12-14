@@ -51,6 +51,8 @@ use crate::compiler::source::{OrderKey, Row, View};
 use crate::compiler::spec::{self, Member, Runs, Spec};
 use crate::config::model::{BundlePurpose, Model, Tier};
 use crate::entries::{Entries, EntrySource, HEAD};
+use crate::logs::ingest::MAX_RECORD_CTAGS;
+use crate::logs::record::Rec;
 
 /// The memory every compiled pattern regex replay holds may take (core.md §6: "compiled lazily,
 /// LRU-cached per feed run, 32 MB cap"), whichever feed run or matcher uses it.
@@ -187,6 +189,16 @@ pub struct PublishedConfig {
     pub verdict_sets: BTreeMap<String, String>,
     #[serde(default)]
     pub cache: Option<PublishedCache>,
+    #[serde(default)]
+    pub unifi: PublishedUnifi,
+}
+
+/// The UniFi part of a published config: a site makes the edge integrated, choosing profiles
+/// and `$client`/`$ctag` from its assignment instead of its client entries.
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct PublishedUnifi {
+    #[serde(default)]
+    pub site: Option<String>,
 }
 
 /// One published edge revision: its manifest id, config, bundle heads and verdict-set heads
@@ -209,6 +221,17 @@ impl PublishedConfig {
         let d = device?;
         self.clients.iter().find(|c| c.name == d)
     }
+}
+
+/// Whether an integrated edge served `r`: the config it names has a UniFi site, or it carries
+/// an integrated edge's evidence.
+pub fn integrated(cfg: Option<&PublishedConfig>, r: &Rec) -> bool {
+    cfg.is_some_and(|c| c.unifi.site.is_some())
+        || r.assignment.is_some()
+        || r.refusal.is_some()
+        || r.mac.is_some()
+        || r.network.is_some()
+        || r.ctags.is_some()
 }
 
 /// The published config `short` (the record's `versions.config`) of `edge`.
@@ -1782,29 +1805,134 @@ pub fn candidates(
     Ok(cands)
 }
 
-/// A record's client context for rule conditions (core.md §6 step 2: `$client` against the
-/// record's `client` and `device`, `$ctag` against that device's tags).
+/// The `$ctag` values record `r` kept, as stored.
+pub fn recorded_ctags(r: &Rec) -> Vec<String> {
+    r.ctags
+        .as_deref()
+        .unwrap_or_default()
+        .split(' ')
+        .filter(|t| !t.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+/// Record `r`'s `$ctag` values exactly: its own when it kept fewer than [`MAX_RECORD_CTAGS`],
+/// else (ingest may have cut them) those the assignment it names maps to the MAC the edge
+/// verified on ingress (its `mac:` key), while core keeps that assignment. `None` when they
+/// can't be told: never another assignment's, a client entry's or the topology's.
+pub fn exact_ctags(c: &Connection, r: &Rec) -> rusqlite::Result<Option<Vec<String>>> {
+    let recorded = recorded_ctags(r);
+    if recorded.len() < MAX_RECORD_CTAGS {
+        return Ok(Some(recorded));
+    }
+    let mac = match (
+        r.device_key.as_deref().and_then(|k| k.split_once(':')),
+        r.mac.as_deref(),
+    ) {
+        (Some(("mac", k)), Some(m)) if k == m => m,
+        _ => return Ok(None),
+    };
+    let Some(id) = r.assignment.as_deref() else {
+        return Ok(None);
+    };
+    let Some((body, _)) = crate::unifi::store::assignment_body(c, &r.edge, id)? else {
+        return Ok(None);
+    };
+    let Ok(a) = serde_json::from_slice::<picket_api::unifi::Assignment>(&body) else {
+        return Ok(None);
+    };
+    Ok(a.device(mac)
+        .map(|d| d.ctags.clone())
+        .or_else(|| a.client(mac).map(|c| c.ctags.clone())))
+}
+
+/// A record's client context for rule conditions: `$client` against its names and address,
+/// `$ctag` against its tags.
 pub struct ClientCtx {
     pub ip: Option<IpAddr>,
     pub names: Vec<String>,
     pub tags: Vec<String>,
+    /// False when the record doesn't keep who the client was, so a rule with a `$client` name
+    /// or a `$ctag` can't be decided for it ([`ClientCtx::undetermined`]).
+    pub identity_known: bool,
+    /// A complete tag list may be unavailable even when the ingress MAC is known.
+    pub tags_known: bool,
 }
 
 impl ClientCtx {
-    pub fn of(cfg: Option<&PublishedConfig>, client_ip: &str, device: Option<&str>) -> ClientCtx {
-        let mut names: Vec<String> = Vec::new();
-        if let Some(d) = device {
-            names.push(d.to_string());
+    /// Record `r`'s context under `cfg`, the config it names. A standalone edge's: the record's
+    /// device as a name, and the tags of the client entry that name gives in `cfg`. An integrated
+    /// edge's: [`ClientCtx::integrated`], never a client entry's.
+    pub fn of(c: &Connection, cfg: Option<&PublishedConfig>, r: &Rec) -> Result<ClientCtx> {
+        if integrated(cfg, r) {
+            return Self::integrated(c, r);
         }
+        let device = r.device.as_deref();
         let tags = cfg
             .and_then(|c| c.client(device))
             .map(|c| c.tags.clone())
             .unwrap_or_default();
-        ClientCtx {
-            ip: client_ip.parse().ok(),
+        Ok(ClientCtx {
+            ip: r.client_ip.parse().ok(),
+            names: device.map(str::to_string).into_iter().collect(),
+            tags,
+            identity_known: true,
+            tags_known: true,
+        })
+    }
+
+    /// An integrated edge's record, as the edge matched it: `$client` the MAC it verified on
+    /// ingress (none for a source without one), `$ctag` the tags the assignment the record names
+    /// maps to that MAC. The tags are the record's own, or, where it may have cut them
+    /// ([`MAX_RECORD_CTAGS`]), that exact assignment's while core keeps it. Unknown for a record
+    /// that lacks a verified key or whose tags cannot be established: never
+    /// another assignment's, a client entry's or the topology's.
+    pub fn integrated(c: &Connection, r: &Rec) -> Result<ClientCtx> {
+        let ip = r.client_ip.parse().ok();
+        let known = |names: Vec<String>, tags: Vec<String>| ClientCtx {
+            ip,
             names,
             tags,
-        }
+            identity_known: true,
+            tags_known: true,
+        };
+        let unknown = ClientCtx {
+            ip,
+            names: Vec::new(),
+            tags: Vec::new(),
+            identity_known: false,
+            tags_known: false,
+        };
+        let names = match (
+            r.device_key.as_deref().and_then(|k| k.split_once(':')),
+            r.mac.as_deref(),
+        ) {
+            (Some(("mac", k)), Some(m)) if k == m => vec![m.to_owned()],
+            // A routed source can have a verified address without a MAC.
+            (Some(("addr", _)), None) => Vec::new(),
+            _ => return Ok(unknown),
+        };
+        Ok(match exact_ctags(c, r)? {
+            Some(t) => known(names, t),
+            None => ClientCtx {
+                tags_known: false,
+                ..known(names, Vec::new())
+            },
+        })
+    }
+
+    /// True when the client's identity is unknown and one of `cands` has a `$client` name or a
+    /// `$ctag`, which it could decide either way.
+    pub fn undetermined(&self, cands: &Candidates) -> bool {
+        cands.rows.iter().any(|r| {
+            (!self.tags_known && r.rule.spec.ctag.is_some())
+                || !self.identity_known
+                    && r.rule
+                        .spec
+                        .client
+                        .as_ref()
+                        .is_some_and(|c| !c.permitted.names.is_empty() || !c.restricted.names.is_empty())
+        })
     }
 
     /// Matches `value` against `cands` for this client and record type.
@@ -2149,6 +2277,8 @@ mod tests {
             ip: Some("192.0.2.10".parse().unwrap()),
             names: Vec::new(),
             tags: Vec::new(),
+            identity_known: true,
+            tags_known: true,
         };
         let at_cidr = BundleAt {
             bundle: "b-cidr".into(),
@@ -2206,6 +2336,8 @@ mod tests {
             ip: Some("192.0.2.10".parse().unwrap()),
             names: Vec::new(),
             tags: Vec::new(),
+            identity_known: true,
+            tags_known: true,
         };
 
         // Plain IP range bundle: name must not receive IP range rows from the address entry.

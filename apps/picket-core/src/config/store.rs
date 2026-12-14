@@ -528,13 +528,6 @@ fn load_parts(conn: &Connection, only: Option<EntityKind>) -> Result<Model> {
             m.trust_stores.insert(t.id.clone(), t);
         }
     }
-    if want(EntityKind::Network) {
-        let mut st = conn.prepare("SELECT body_json FROM networks")?;
-        for row in st.query_map([], |r| r.get::<_, String>(0))? {
-            let n: NetworkDef = serde_json::from_str(&row?)?;
-            m.networks.insert(n.id.clone(), n);
-        }
-    }
     if want(EntityKind::UpstreamGroup) {
         let mut st =
             conn.prepare("SELECT id, name, strategy, optimistic, members_json, preset_json, exclude_json, intent_json, owned_json, proxy_id FROM upstream_groups")?;
@@ -762,6 +755,7 @@ fn load_parts(conn: &Connection, only: Option<EntityKind>) -> Result<Model> {
 /// can't be read is kept as it is, with the last settings. `created_at` is set by the save that
 /// creates the edge.
 pub fn write_edge(tx: &Transaction<'_>, e: &EdgeDef) -> Result<()> {
+    crate::unifi::nat::retain_approvals(tx, e)?;
     tx.execute(
         "INSERT INTO edges(id, name, key_sha256, platform, settings_json, created_at, intent_json) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
          ON CONFLICT(id) DO UPDATE SET name = excluded.name, key_sha256 = excluded.key_sha256,
@@ -926,21 +920,20 @@ pub fn write_sqs_queue(tx: &Transaction<'_>, q: &SqsQueueDef) -> Result<()> {
 }
 
 pub fn write_trust_store(tx: &Transaction<'_>, t: &TrustStoreDef) -> Result<()> {
+    let changes_controller_trust: bool = tx.query_row(
+        "SELECT EXISTS (SELECT 1 FROM trust_stores t JOIN unifi_controller u ON u.trust_store_id = t.id
+          WHERE t.id = ?1 AND (t.pem != ?2 OR t.mozilla_roots != ?3))",
+        params![t.id, t.pem, t.mozilla_roots],
+        |r| r.get(0),
+    )?;
+    if changes_controller_trust {
+        crate::unifi::store::credentials_changed(tx)?;
+    }
     tx.execute(
         "INSERT INTO trust_stores(id, name, pem, mozilla_roots) VALUES (?1, ?2, ?3, ?4)
          ON CONFLICT(id) DO UPDATE SET name = excluded.name, pem = excluded.pem,
              mozilla_roots = excluded.mozilla_roots",
         params![t.id, t.name, t.pem, i64::from(t.mozilla_roots)],
-    )?;
-    Ok(())
-}
-
-/// Stores one of the admin's networks (the built-in ones are never stored).
-pub fn write_network(tx: &Transaction<'_>, n: &NetworkDef) -> Result<()> {
-    tx.execute(
-        "INSERT INTO networks(id, body_json) VALUES (?1, ?2)
-         ON CONFLICT(id) DO UPDATE SET body_json = excluded.body_json",
-        params![n.id, to_json(n)?],
     )?;
     Ok(())
 }
@@ -1395,6 +1388,9 @@ pub fn set_secret(
             updated_at = excluded.updated_at",
         params![name, sealed, picket_api::ids::new_id64(), crate::util::ts(&now)],
     )?;
+    if crate::unifi::store::secret_in_use(tx, name)? {
+        crate::unifi::store::credentials_changed(tx)?;
+    }
     // Retire the affected feed providers' pools without resetting feed validators, and restart
     // the SQS polls whose proxy authenticates with it.
     let proxy_uses = "SELECT id FROM proxies
@@ -1458,6 +1454,11 @@ pub fn delete_secret(
             p.id
         )));
     }
+    if crate::unifi::store::secret_in_use(tx, name)? {
+        return Err(CoreError::Conflict(format!(
+            "the UniFi controller's API key is secret {name:?}"
+        )));
+    }
     if let Some(proxy) = m.proxies.values().find(|p| {
         p.authentication
             .as_ref()
@@ -1519,9 +1520,6 @@ fn entity_values(m: &Model, kind: EntityKind) -> Vec<(String, Value)> {
         EntityKind::Proxy => vals(&m.proxies),
         EntityKind::SqsQueue => vals(&m.sqs_queues),
         EntityKind::TrustStore => vals(&m.trust_stores),
-        EntityKind::Network => super::networks::all(m)
-            .filter_map(|n| serde_json::to_value(n).ok().map(|v| (n.id.clone(), v)))
-            .collect(),
         EntityKind::UpstreamGroup => vals(&m.upstream_groups),
         EntityKind::ForwardZone => vals(&m.forward_zones),
         EntityKind::FeedProvider => vals(&m.feed_providers),

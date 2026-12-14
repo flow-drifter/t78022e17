@@ -29,6 +29,8 @@ pub const MAX_ADDRESSES: usize = 65_536;
 const RESYNC: Duration = Duration::from_secs(300);
 /// How long a full dump may take.
 const DUMP_TIMEOUT: Duration = Duration::from_secs(30);
+/// Fewest seconds between re-reads asked for by [`Neighbours::nudge`].
+pub const REREAD_EVERY: Duration = Duration::from_secs(2);
 
 /// `aa:bb:cc:dd:ee:ff`.
 pub fn format_mac(m: &Mac) -> String {
@@ -56,6 +58,33 @@ pub fn parse_mac(s: &str) -> Option<Mac> {
 pub struct NeighbourMap {
     pub by_mac: HashMap<Mac, BTreeSet<IpAddr>>,
     pub by_ip: HashMap<IpAddr, Mac>,
+    /// Each address's entries by the link (interface index) the kernel holds them on, from the
+    /// netlink watch ([`Neighbours::apply_on`], [`Neighbours::replace_on`]). One address can be a
+    /// different device on each of two links (overlapping subnets, #729); `by_ip` keeps only the
+    /// last. Changes without a link ([`Neighbours::apply`]) leave this map alone, except that a
+    /// removal drops the address on every link.
+    pub links: HashMap<IpAddr, LinkEntries>,
+}
+
+/// One address's entries, by link: (interface index, MAC).
+pub type LinkEntries = smallvec::SmallVec<[(u32, Mac); 1]>;
+
+/// Most links one address is tracked on.
+pub const MAX_LINKS_PER_ADDRESS: usize = 4;
+
+impl NeighbourMap {
+    /// The MAC `ip` has on link `link`.
+    pub fn mac_on(&self, link: u32, ip: &IpAddr) -> Option<Mac> {
+        self.links
+            .get(&ip.to_canonical())?
+            .iter()
+            .find_map(|&(l, m)| (l == link).then_some(m))
+    }
+
+    /// Every link `ip` has an entry on, with its MAC there.
+    pub fn links_of(&self, ip: &IpAddr) -> &[(u32, Mac)] {
+        self.links.get(&ip.to_canonical()).map_or(&[], |v| v.as_slice())
+    }
 }
 
 /// One change to apply.
@@ -68,8 +97,20 @@ pub enum Change {
 /// What subscribers hear.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NeighbourEvent {
-    Gained { mac: Mac, ip: IpAddr },
-    Lost { mac: Mac, ip: IpAddr },
+    /// The same MAC and address appeared on a new link, or left one link of several without the
+    /// address changing owner.
+    LinkChanged {
+        mac: Mac,
+        ip: IpAddr,
+    },
+    Gained {
+        mac: Mac,
+        ip: IpAddr,
+    },
+    Lost {
+        mac: Mac,
+        ip: IpAddr,
+    },
 }
 
 pub struct Neighbours {
@@ -80,6 +121,8 @@ pub struct Neighbours {
     /// table record their departures and store the new table under this lock, so a read under
     /// it sees the two agree.
     departed: std::sync::Mutex<Departed>,
+    /// A re-read asked for ([`Self::nudge`]).
+    reread: tokio::sync::Notify,
 }
 
 /// The owners of addresses that left the table, each with the order it left in, bounded as the
@@ -103,7 +146,7 @@ impl Departed {
                 NeighbourEvent::Gained { ip, .. } => {
                     self.by_ip.remove(&ip);
                 }
-                NeighbourEvent::Lost { .. } => {}
+                NeighbourEvent::Lost { .. } | NeighbourEvent::LinkChanged { .. } => {}
             }
         }
         if self.by_ip.len() > MAX_ADDRESSES {
@@ -123,6 +166,7 @@ impl Neighbours {
             events: broadcast::channel(1024).0,
             available: AtomicBool::new(false),
             departed: std::sync::Mutex::new(Departed::default()),
+            reread: tokio::sync::Notify::new(),
         })
     }
 
@@ -160,6 +204,13 @@ impl Neighbours {
             .unwrap_or_default()
     }
 
+    /// Asks the watch to re-read the table soon: a source the query path couldn't verify may
+    /// have an entry a missed message left out. At most one re-read per [`REREAD_EVERY`]; the
+    /// call itself takes no lock and allocates nothing.
+    pub fn nudge(&self) {
+        self.reread.notify_one();
+    }
+
     /// Whether the netlink watch is running.
     pub fn available(&self) -> bool {
         self.available.load(Relaxed)
@@ -172,13 +223,23 @@ impl Neighbours {
 
     /// Applies incremental changes.
     pub fn apply(&self, changes: &[Change]) {
-        if changes.is_empty() {
+        self.apply_links(changes.iter().map(|c| (*c, None)));
+    }
+
+    /// Applies incremental changes, each with the link (interface index) the kernel reported it
+    /// on: a removal there drops only that link's entry.
+    pub fn apply_on(&self, changes: &[(Change, u32)]) {
+        self.apply_links(changes.iter().map(|&(c, l)| (c, Some(l))));
+    }
+
+    fn apply_links(&self, changes: impl ExactSizeIterator<Item = (Change, Option<u32>)>) {
+        if changes.len() == 0 {
             return;
         }
         let mut next = NeighbourMap::clone(&self.map.load());
         let mut events = vec![];
-        for c in changes {
-            apply_one(&mut next, *c, &mut events);
+        for (c, link) in changes {
+            apply_one(&mut next, c, link, &mut events);
         }
         let mut d = self
             .departed
@@ -201,21 +262,62 @@ impl Neighbours {
     /// IPv4-mapped form) is the last one's, as a later change would make it: the owners it names
     /// before don't keep it.
     pub fn replace(&self, entries: &[(IpAddr, Mac)]) {
+        self.replace_links(entries.iter().map(|&(ip, mac)| (ip, mac, None)));
+    }
+
+    /// [`Self::replace`] with each entry's link (interface index), as a dump gives them.
+    pub fn replace_on(&self, entries: &[(IpAddr, Mac, u32)]) {
+        self.replace_links(entries.iter().map(|&(ip, mac, l)| (ip, mac, Some(l))));
+    }
+
+    fn replace_links(&self, entries: impl Iterator<Item = (IpAddr, Mac, Option<u32>)>) {
         let cur = self.map.load_full();
         let mut next = NeighbourMap::default();
         let mut events = vec![];
-        for (ip, mac) in entries.iter().take(MAX_ADDRESSES) {
+        for (ip, mac, link) in entries.take(MAX_ADDRESSES) {
             let ip = ip.to_canonical();
-            if let Some(old) = next.by_ip.insert(ip, *mac)
-                && old != *mac
+            if let Some(old) = next.by_ip.insert(ip, mac)
+                && old != mac
             {
                 remove_from_mac(&mut next, &old, &ip);
             }
-            next.by_mac.entry(*mac).or_default().insert(ip);
+            next.by_mac.entry(mac).or_default().insert(ip);
+            if let Some(l) = link {
+                set_link(&mut next, ip, l, mac);
+            }
         }
         for (ip, mac) in &next.by_ip {
             if cur.by_ip.get(ip) != Some(mac) {
                 events.push(NeighbourEvent::Gained { mac: *mac, ip: *ip });
+            } else if next
+                .links_of(ip)
+                .iter()
+                .any(|(link, m)| m == mac && cur.mac_on(*link, ip) != Some(*m))
+            {
+                events.push(NeighbourEvent::LinkChanged { mac: *mac, ip: *ip });
+            }
+        }
+        // A new entry on one link of an address another link's device owns: its own device's
+        // sighting, announced as one.
+        for (ip, entries) in &next.links {
+            for &(link, m) in entries {
+                let e = NeighbourEvent::LinkChanged { mac: m, ip: *ip };
+                if next.by_ip.get(ip) != Some(&m) && cur.mac_on(link, ip) != Some(m) && !events.contains(&e) {
+                    events.push(e);
+                }
+            }
+        }
+        // An entry gone from one link while the address stays its owner's.
+        for (ip, entries) in &cur.links {
+            for &(link, m) in entries {
+                let e = NeighbourEvent::LinkChanged { mac: m, ip: *ip };
+                if next.mac_on(link, ip).is_none()
+                    && next.by_ip.contains_key(ip)
+                    && next.by_ip.get(ip) == cur.by_ip.get(ip)
+                    && !events.contains(&e)
+                {
+                    events.push(e);
+                }
             }
         }
         for (ip, mac) in &cur.by_ip {
@@ -240,14 +342,20 @@ impl Neighbours {
     }
 
     /// Dumps and follows the neighbour table; retries every 5 minutes where netlink isn't
-    /// available. The warning repeats only after the watch had worked in between.
+    /// available, and after [`REREAD_EVERY`] when a watch that worked fails: until it is back,
+    /// clients can't be told apart. The warning repeats only after the watch had worked in between.
     pub async fn run(self: Arc<Self>) -> anyhow::Result<()> {
         let mut warned = false;
+        let mut wait = RESYNC;
         loop {
             match self.watch().await {
                 Ok(()) => {}
                 Err(e) => {
+                    // The previous dump can no longer prove who holds a reused address.
+                    // Publish departures before retrying, including to firewall subscribers.
+                    self.replace_on(&[]);
                     if self.available.swap(false, Relaxed) {
+                        wait = REREAD_EVERY;
                         warned = false;
                     }
                     if !warned {
@@ -259,7 +367,7 @@ impl Neighbours {
                     }
                 }
             }
-            tokio::time::sleep(RESYNC).await;
+            tokio::time::sleep(wait).await;
         }
     }
 
@@ -271,11 +379,20 @@ impl Neighbours {
         self.dump(&handle).await?;
         self.available.store(true, Relaxed);
         let mut resync = tokio::time::interval_at(tokio::time::Instant::now() + RESYNC, RESYNC);
+        let mut last_dump = tokio::time::Instant::now();
+        let mut pending = false;
         loop {
             tokio::select! {
+                // Rate-limit full dumps without delaying multicast updates.
+                () = self.reread.notified(), if !pending => pending = true,
+                () = tokio::time::sleep_until(last_dump + REREAD_EVERY), if pending => {
+                    pending = false;
+                    self.dump(&handle).await?;
+                    last_dump = tokio::time::Instant::now();
+                }
                 m = messages.next() => {
                     let Some((msg, _)) = m else { anyhow::bail!("netlink connection closed") };
-                    let mut changes = vec![];
+                    let mut changes: Vec<(Change, u32)> = vec![];
                     push_change(&mut changes, msg.payload);
                     // Batch whatever else is queued, then swap once.
                     while changes.len() < 4096 {
@@ -284,9 +401,13 @@ impl Neighbours {
                             _ => break,
                         }
                     }
-                    self.apply(&changes);
+                    self.apply_on(&changes);
                 }
-                _ = resync.tick() => self.dump(&handle).await?,
+                _ = resync.tick() => {
+                    pending = false;
+                    self.dump(&handle).await?;
+                    last_dump = tokio::time::Instant::now();
+                }
             }
         }
     }
@@ -300,14 +421,14 @@ impl Neighbours {
             .map_err(|_| anyhow::anyhow!("neighbour dump timed out"))?
         {
             let m = m?;
-            if let Some(Change::Upsert { ip, mac }) = parse(&m, true) {
-                entries.push((ip, mac));
+            if let Some((Change::Upsert { ip, mac }, link)) = parse_link(&m, true) {
+                entries.push((ip, mac, link));
             }
             if entries.len() >= MAX_ADDRESSES {
                 break;
             }
         }
-        self.replace(&entries);
+        self.replace_on(&entries);
         Ok(())
     }
 }
@@ -320,10 +441,14 @@ impl Drop for AbortOnDrop {
     }
 }
 
-fn push_change(out: &mut Vec<Change>, payload: NetlinkPayload<RouteNetlinkMessage>) {
+fn push_change(out: &mut Vec<(Change, u32)>, payload: NetlinkPayload<RouteNetlinkMessage>) {
     match payload {
-        NetlinkPayload::InnerMessage(RouteNetlinkMessage::NewNeighbour(m)) => out.extend(parse(&m, true)),
-        NetlinkPayload::InnerMessage(RouteNetlinkMessage::DelNeighbour(m)) => out.extend(parse(&m, false)),
+        NetlinkPayload::InnerMessage(RouteNetlinkMessage::NewNeighbour(m)) => {
+            out.extend(parse_link(&m, true))
+        }
+        NetlinkPayload::InnerMessage(RouteNetlinkMessage::DelNeighbour(m)) => {
+            out.extend(parse_link(&m, false))
+        }
         _ => {}
     }
 }
@@ -334,6 +459,16 @@ fn push_change(out: &mut Vec<Change>, payload: NetlinkPayload<RouteNetlinkMessag
 /// loopback, multicast or unspecified addresses are no device's. IPv4-mapped IPv6 addresses are
 /// stored as IPv4.
 pub fn parse(m: &NeighbourMessage, new: bool) -> Option<Change> {
+    parse_link(m, new).map(|(c, _)| c)
+}
+
+/// [`parse`], with the link (interface index) the entry is on.
+pub fn parse_link(m: &NeighbourMessage, new: bool) -> Option<(Change, u32)> {
+    let link = m.header.ifindex;
+    parse_entry(m, new).map(|c| (c, link))
+}
+
+fn parse_entry(m: &NeighbourMessage, new: bool) -> Option<Change> {
     if m.header.flags.contains(NeighbourFlags::Proxy) {
         return None;
     }
@@ -370,14 +505,22 @@ pub fn parse(m: &NeighbourMessage, new: bool) -> Option<Change> {
     }
 }
 
-fn apply_one(map: &mut NeighbourMap, c: Change, events: &mut Vec<NeighbourEvent>) {
+fn apply_one(map: &mut NeighbourMap, c: Change, link: Option<u32>, events: &mut Vec<NeighbourEvent>) {
     match c {
         Change::Upsert { ip, mac } => {
             let ip = ip.to_canonical();
-            if map.by_ip.get(&ip) == Some(&mac) {
+            if map.by_ip.len() >= MAX_ADDRESSES && !map.by_ip.contains_key(&ip) {
                 return;
             }
-            if map.by_ip.len() >= MAX_ADDRESSES && !map.by_ip.contains_key(&ip) {
+            let linked = link.is_some_and(|l| {
+                let changed = map.mac_on(l, &ip) != Some(mac);
+                set_link(map, ip, l, mac);
+                changed && map.mac_on(l, &ip) == Some(mac)
+            });
+            if map.by_ip.get(&ip) == Some(&mac) {
+                if linked {
+                    events.push(NeighbourEvent::LinkChanged { mac, ip });
+                }
                 return;
             }
             if let Some(old) = map.by_ip.insert(ip, mac) {
@@ -389,11 +532,51 @@ fn apply_one(map: &mut NeighbourMap, c: Change, events: &mut Vec<NeighbourEvent>
         }
         Change::Remove { ip } => {
             let ip = ip.to_canonical();
-            if let Some(old) = map.by_ip.remove(&ip) {
+            // Removed on one link while another still holds it: the address stays, its owner's
+            // while that owner still has an entry (a removal on a link without one changes
+            // nothing), else the last remaining link's device's.
+            let owner = map.by_ip.get(&ip).copied();
+            let mut left = None;
+            let mut gone = None;
+            match link {
+                Some(l) => {
+                    if let Some(v) = map.links.get_mut(&ip) {
+                        gone = v.iter().find_map(|e| (e.0 == l).then_some(e.1));
+                        v.retain(|e| e.0 != l);
+                        left = owner
+                            .filter(|o| v.iter().any(|e| e.1 == *o))
+                            .or_else(|| v.last().map(|e| e.1));
+                        if v.is_empty() {
+                            map.links.remove(&ip);
+                        }
+                    }
+                }
+                None => {
+                    map.links.remove(&ip);
+                }
+            }
+            if let Some(mac) = left {
+                apply_one(map, Change::Upsert { ip, mac }, None, events);
+                if owner == Some(mac)
+                    && let Some(mac) = gone
+                {
+                    events.push(NeighbourEvent::LinkChanged { mac, ip });
+                }
+            } else if let Some(old) = map.by_ip.remove(&ip) {
                 remove_from_mac(map, &old, &ip);
                 events.push(NeighbourEvent::Lost { mac: old, ip });
             }
         }
+    }
+}
+
+/// Records `ip`'s entry on `link` as `mac`, within [`MAX_LINKS_PER_ADDRESS`].
+fn set_link(map: &mut NeighbourMap, ip: IpAddr, link: u32, mac: Mac) {
+    let v = map.links.entry(ip).or_default();
+    if let Some(e) = v.iter_mut().find(|e| e.0 == link) {
+        e.1 = mac;
+    } else if v.len() < MAX_LINKS_PER_ADDRESS {
+        v.push((link, mac));
     }
 }
 
@@ -458,6 +641,80 @@ mod tests {
                 .push(NeighbourAttribute::LinkLayerAddress(mac.to_vec()));
         }
         m
+    }
+
+    #[test]
+    fn a_link_added_or_lost_with_the_same_address_and_mac_is_announced_once() {
+        let n = Neighbours::new();
+        let ip = "192.0.2.1".parse().unwrap();
+        let mac = [2, 0, 0, 0, 0, 1];
+        n.replace_on(&[(ip, mac, 1)]);
+        let mut rx = n.subscribe();
+        n.apply_on(&[(Change::Upsert { ip, mac }, 2)]);
+        assert_eq!(rx.try_recv().unwrap(), NeighbourEvent::LinkChanged { mac, ip });
+        n.apply_on(&[(Change::Upsert { ip, mac }, 2)]);
+        assert!(rx.try_recv().is_err());
+        n.replace_on(&[(ip, mac, 2)]);
+        assert_eq!(rx.try_recv().unwrap(), NeighbourEvent::LinkChanged { mac, ip });
+        assert!(rx.try_recv().is_err());
+        n.replace_on(&[(ip, mac, 1)]);
+        assert_eq!(rx.try_recv().unwrap(), NeighbourEvent::LinkChanged { mac, ip });
+        assert!(rx.try_recv().is_err());
+        n.apply_on(&[(Change::Upsert { ip, mac }, 2)]);
+        assert_eq!(rx.try_recv().unwrap(), NeighbourEvent::LinkChanged { mac, ip });
+        n.apply_on(&[(Change::Remove { ip }, 1)]);
+        assert_eq!(rx.try_recv().unwrap(), NeighbourEvent::LinkChanged { mac, ip });
+        assert!(rx.try_recv().is_err());
+    }
+
+    /// A dump that adds an entry on another link for an address it still gives its owner
+    /// announces the new entry's device, and the same dump again announces nothing.
+    #[test]
+    fn a_dump_announces_a_new_entry_on_another_link_without_a_new_owner() {
+        let n = Neighbours::new();
+        let ip = "192.0.2.1".parse().unwrap();
+        let (a, b): (Mac, Mac) = ([2, 0, 0, 0, 0, 1], [2, 0, 0, 0, 0, 2]);
+        n.replace_on(&[(ip, b, 2)]);
+        let mut rx = n.subscribe();
+        n.replace_on(&[(ip, a, 1), (ip, b, 2)]);
+        assert_eq!(n.mac_of(&ip), Some(b));
+        assert_eq!(rx.try_recv().unwrap(), NeighbourEvent::LinkChanged { mac: a, ip });
+        assert!(rx.try_recv().is_err());
+        n.replace_on(&[(ip, a, 1), (ip, b, 2)]);
+        assert!(rx.try_recv().is_err());
+    }
+
+    /// A removal on a link the address has no entry on changes nothing; one that leaves the
+    /// owner an entry keeps it the owner.
+    #[test]
+    fn a_removal_keeps_the_owner_while_its_entry_stays() {
+        let n = Neighbours::new();
+        let ip: IpAddr = "192.0.2.1".parse().unwrap();
+        let (a, b): (Mac, Mac) = ([2, 0, 0, 0, 0, 1], [2, 0, 0, 0, 0, 2]);
+        // a is on link 1 and b on link 2; a's later update makes it the owner without moving
+        // its entry last.
+        n.apply_on(&[
+            (Change::Upsert { ip, mac: a }, 1),
+            (Change::Upsert { ip, mac: b }, 2),
+        ]);
+        n.apply_on(&[(Change::Upsert { ip, mac: a }, 1)]);
+        assert_eq!(n.mac_of(&ip), Some(a));
+        let mut rx = n.subscribe();
+        n.apply_on(&[(Change::Remove { ip }, 3)]);
+        assert_eq!(n.mac_of(&ip), Some(a), "no entry on link 3");
+        assert!(rx.try_recv().is_err());
+        n.apply_on(&[(Change::Upsert { ip, mac: b }, 3)]);
+        n.apply_on(&[(Change::Upsert { ip, mac: a }, 1)]);
+        while rx.try_recv().is_ok() {}
+        n.apply_on(&[(Change::Remove { ip }, 2)]);
+        assert_eq!(n.mac_of(&ip), Some(a), "a's entry on link 1 stays");
+        assert_eq!(rx.try_recv().unwrap(), NeighbourEvent::LinkChanged { mac: b, ip });
+        assert!(rx.try_recv().is_err());
+        // The owner's own entry going hands the address to the remaining one.
+        n.apply_on(&[(Change::Remove { ip }, 1)]);
+        assert_eq!(n.mac_of(&ip), Some(b));
+        assert_eq!(rx.try_recv().unwrap(), NeighbourEvent::Lost { mac: a, ip });
+        assert_eq!(rx.try_recv().unwrap(), NeighbourEvent::Gained { mac: b, ip });
     }
 
     #[test]

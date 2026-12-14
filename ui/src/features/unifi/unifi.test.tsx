@@ -1,0 +1,433 @@
+import { describe, expect, it } from "vitest";
+import { act, screen, waitFor, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { mockApi, type Route } from "@/test/mock-api";
+import { renderApp } from "@/test/render";
+
+const T = { timeout: 5000 };
+const scope = { site: "site-a", edge: "north" };
+const seen = "2026-03-10T12:00:00Z";
+const refused = { ordinary: { refusal: "network_unassigned" }, named: { profiles: [], refusal: "network_unassigned" } };
+const granted = { ordinary: { profile: "kids", selected: "group_profile" }, named: { profiles: ["kids"], selected: "named_group" } };
+const network = {
+  generation: "current", site: scope.site, id: "net1", name: "Classroom", vlan: 21, subnets: ["192.0.2.1/24"], purpose: "corporate", enabled: true, bindings: [],
+};
+const binding = {
+  ...scope, id: "b1", profile: "kids", kind: "client_group", object: "group-a", name: "Pupils", name_at_bind: "Pupils",
+  additional: false, state: "active", created_at: seen, updated_at: seen, renamed: false, misleading_name: false,
+};
+const group = { generation: "current", site: scope.site, kind: "client_group", id: "group-a", name: "Pupils", members: [], bindings: [binding] };
+const client = {
+  generation: "current", site: scope.site, mac: "02:00:00:00:00:01", name: "Lab guest", hostname: "guest", ips: ["192.0.2.44"],
+  network_id: network.id, active: true, wired: true, last_seen: Date.parse(seen) / 1000,
+  uplink: { switch_mac: "02:00:00:00:00:02", port: 3, port_name: "Lab bench" },
+  groups: ["unmapped"], oui: null, effective: [{ ...refused, assignment: "r2", edge: scope.edge, ctags: [] }],
+};
+function inventory(writes: boolean, extra: Route[] = []) {
+  const read = { edge: scope.edge, complete: true, observed_at: seen, read_id: "sample", received_at: seen, started_at: seen,
+    capabilities: { groups: true, tags: true, port_history: true, nat: true, role: writes ? "admin" : "readonly", writes } };
+  return mockApi([
+    ...extra,
+    { path: "/unifi/status", body: {
+      controller: { generation: "current", edge: scope.edge, url: "https://console.example", api_key_secret: "key", api_key_set: true, writes,
+        sites: [scope.site], updated_at: seen, refresh_s: 300, max_age_s: 86400 },
+      last_read: read, last_complete_read: read, writes_enabled: writes,
+      sites: [{ id: scope.site, name: "Campus", observed_at: seen, edges: [scope.edge], freshness: "fresh" }],
+      edges: [{ ...scope, name: "North", designated: true, assignment: "r2", applied: "r1", lease_observed_at: seen, lease_expires_at: "2026-03-11T12:00:00Z", state: "pending" }],
+    } },
+    { path: "/unifi/clients", body: [client] },
+    { path: "/unifi/networks", body: [network] },
+    { path: "/unifi/network-policies", body: [] },
+    { path: "/unifi/groups", body: [group, { ...group, id: "unmapped", name: "Other", bindings: [] }] },
+  ]);
+}
+
+describe("UniFi assignments", () => {
+  it("keeps reads scoped to the selected edge and shows controller permissions separately from activation", async () => {
+    const user = userEvent.setup();
+    const { calls } = inventory(false);
+    renderApp("/client-devices?edge=north");
+    const open = await screen.findByRole("button", { name: client.name }, T);
+    expect(calls.find((c) => c.path === "/unifi/clients")?.query.get("edge")).toBe("north");
+    expect(screen.getByText("Awaiting activation")).toBeVisible();
+    expect(screen.getByText("02:00:00:00:00:02 · Port 3 · Lab bench")).toBeVisible();
+    expect(screen.getByText("No network profile")).toBeVisible();
+    await user.click(open);
+    const editor = within(await screen.findByRole("region", { name: client.name }));
+    expect(editor.getByLabelText("Client alias")).toBeDisabled();
+    expect(await editor.findByRole("checkbox", { name: /Pupils/ })).toBeDisabled();
+    expect(editor.queryByRole("checkbox", { name: /Other/ })).toBeNull();
+    expect(calls.filter((c) => c.method !== "GET")).toEqual([]);
+  });
+
+  it("finds a device by address beyond the first page and preserves the filter in details", async () => {
+    const user = userEvent.setup();
+    const clients = Array.from({ length: 100 }, (_, index) => ({
+      ...client, name: "Station " + String(index), ips: [], mac: "02:00:00:00:01:" + index.toString(16).padStart(2, "0"),
+    }));
+    inventory(false, [{ path: "/unifi/clients", body: [...clients, client] }]);
+    const { router } = renderApp("/client-devices?edge=north");
+    expect(await screen.findByRole("button", { name: "Load more" }, T)).toBeVisible();
+    expect(screen.queryByRole("button", { name: client.name })).toBeNull();
+    await user.type(screen.getByRole("searchbox"), "192.0.2.44{Enter}");
+    await user.click(await screen.findByRole("button", { name: client.name }, T));
+    expect(await screen.findByRole("region", { name: client.name })).toBeVisible();
+    expect(router.state.location.search).toMatchObject({ edge: scope.edge, q: "192.0.2.44" });
+  });
+
+  it("discards a draft when a replacement controller reuses the client and site", async () => {
+    const user = userEvent.setup();
+    const { calls } = inventory(true);
+    const { queryClient } = renderApp("/client-devices?edge=north");
+    await user.click(await screen.findByRole("button", { name: client.name }, T));
+    await user.type(await screen.findByLabelText("Client alias"), " draft");
+    await user.click(screen.getByRole("button", { name: "Rename in UniFi" }));
+    expect(await screen.findByRole("alertdialog")).toBeVisible();
+    act(() => {
+      queryClient.setQueryData(["unifi", "clients", scope.edge], [{ ...client, generation: "replacement" }]);
+    });
+    await waitFor(() => expect(screen.queryByRole("alertdialog")).toBeNull());
+    expect(screen.getByLabelText("Client alias")).toHaveValue(client.name);
+    expect(screen.getByRole("button", { name: "Rename in UniFi" })).toBeDisabled();
+    expect(calls.some((c) => c.method !== "GET")).toBe(false);
+  });
+
+  it("drops obsolete client edits when the controller reports new values", async () => {
+    const user = userEvent.setup();
+    const { calls } = inventory(true);
+    const { queryClient } = renderApp("/client-devices?edge=north");
+    await user.click(await screen.findByRole("button", { name: client.name }, T));
+    const alias = await screen.findByLabelText("Client alias");
+    await user.type(alias, " draft");
+    await user.click(await screen.findByRole("checkbox", { name: /Pupils/ }));
+    await user.click(screen.getByRole("button", { name: "Update membership in UniFi" }));
+    expect(await screen.findByRole("alertdialog")).toBeVisible();
+    act(() => {
+      queryClient.setQueryData(["unifi", "clients", scope.edge], [{ ...client, name: "New alias", groups: [group.id] }]);
+    });
+    await waitFor(() => expect(screen.queryByRole("alertdialog")).toBeNull());
+    expect(screen.getByLabelText("Client alias")).toHaveValue("New alias");
+    expect(screen.getByRole("button", { name: "Rename in UniFi" })).toBeDisabled();
+    act(() => {
+      queryClient.setQueryData(["unifi", "clients", scope.edge], [client]);
+    });
+    await waitFor(() => expect(screen.getByRole("checkbox", { name: /Pupils/ })).not.toBeChecked());
+    expect(screen.getByRole("button", { name: "Update membership in UniFi" })).toBeDisabled();
+    expect(calls.some((c) => c.method !== "GET")).toBe(false);
+  });
+
+  it("writes only mapped membership deltas and distinguishes accepted from activated", async () => {
+    const user = userEvent.setup();
+    const op = { set_client_groups: { mac: client.mac, add: [group.id], remove: [] } };
+    const accepted = { ...scope, id: "command1", requested_at: seen, op, state: "accepted", error: null, created: null, activation: [{ edge: scope.edge, active: false }] };
+    const { calls } = inventory(true, [
+      { method: "POST", path: "/unifi/writes", status: 202, body: accepted },
+      { path: "/unifi/writes", body: [accepted] },
+    ]);
+    renderApp("/client-devices");
+    await user.click(await screen.findByRole("button", { name: client.name }, T));
+    await user.click(await screen.findByRole("checkbox", { name: /Pupils/ }));
+    const save = screen.getByRole("button", { name: "Update membership in UniFi" });
+    await user.click(save);
+    const review = within(await screen.findByRole("alertdialog"));
+    expect(review.getByText(/Edges using this site/)).toHaveTextContent(scope.edge);
+    expect(review.getByText(/Join/)).toHaveTextContent(group.name);
+    expect(calls.some((c) => c.method === "POST")).toBe(false);
+    await user.click(review.getByRole("button", { name: "Send to UniFi" }));
+    expect(await screen.findByText(/Controller accepted, awaiting readback/)).toBeVisible();
+    expect(screen.getByRole("button", { name: "Update membership in UniFi" })).toBeDisabled();
+    expect(calls.filter((c) => c.method === "POST").map((c) => c.body)).toEqual([{ generation: "current", site: scope.site, op }]);
+  });
+
+  it("refuses to save a preview for a superseded assignment", async () => {
+    const user = userEvent.setup();
+    const { calls } = inventory(false, [{
+      path: "/unifi/preview", method: "POST",
+      body: { bindings: [], edges: [{ ...scope, read_id: "sample", before: "r1", after: "r3", truncated: false, changes: [] }] },
+    }]);
+    renderApp("/networks");
+    await user.click(await screen.findByRole("button", { name: network.name }, T));
+    const editor = within(await screen.findByRole("region", { name: network.name }));
+    await user.click(editor.getByRole("combobox", { name: "DNS profile" }));
+    await user.click(await screen.findByRole("option", { name: "Default" }));
+    await user.click(editor.getByRole("button", { name: "Preview assignment" }));
+    expect(await editor.findByText(/assignment has changed/)).toBeVisible();
+    expect(editor.queryByRole("button", { name: "Save assignment" })).toBeNull();
+    expect(calls.some((c) => c.method !== "GET" && c.path.startsWith("/unifi/bindings"))).toBe(false);
+  });
+
+  it("previews a network assignment by stable ID, then invalidates the preview when access changes", async () => {
+    const user = userEvent.setup();
+    const { calls } = inventory(false, [{
+      path: "/unifi/preview", method: "POST",
+      body: { bindings: [], edges: [{ ...scope, read_id: "sample", before: "r2", after: "r3", truncated: false, changes: [{ kind: "client", id: client.mac, name: "Lab guest", before: refused, after: granted }] }] },
+    }]);
+    renderApp("/networks");
+    await user.click(await screen.findByRole("button", { name: network.name }, T));
+    const editor = within(await screen.findByRole("region", { name: network.name }));
+    expect(editor.queryByRole("button", { name: "Save assignment" })).toBeNull();
+    await user.click(editor.getByRole("combobox", { name: "DNS profile" }));
+    await user.click(await screen.findByRole("option", { name: "Default" }));
+    await user.click(editor.getByRole("button", { name: "Preview assignment" }));
+    expect(await editor.findByText("Lab guest")).toBeVisible();
+    expect(calls.find((c) => c.path === "/unifi/preview")?.body).toMatchObject({ upsert: [{ edge: scope.edge, kind: "network", object: network.id, profile: "default" }] });
+    await waitFor(() => expect(editor.getByRole("button", { name: "Save assignment" })).toBeEnabled());
+    await user.click(editor.getByRole("combobox", { name: "DNS profile" }));
+    await user.click(await screen.findByRole("option", { name: "Blocked" }));
+    await waitFor(() => expect(editor.queryByRole("button", { name: "Save assignment" })).toBeNull());
+    expect(calls.some((c) => c.method !== "GET" && c.path.startsWith("/unifi/bindings"))).toBe(false);
+  });
+});
+
+describe("UniFi configuration", () => {
+  it("does not fetch a missing controller or expose write actions during first setup", async () => {
+    const { calls } = mockApi();
+    renderApp("/networks/controller");
+    expect(await screen.findByRole("button", { name: "Save controller" }, T)).toBeDisabled();
+    expect(screen.getByRole("switch", { name: "Allow controller writes" })).not.toBeChecked();
+    expect(screen.getByLabelText("Refresh interval (seconds)")).toHaveValue(300);
+    expect(screen.getByLabelText("Maximum assignment age (seconds)")).toHaveValue(86400);
+    expect(calls.some((c) => c.path === "/unifi/controller")).toBe(false);
+  });
+
+  it("updates the protected key by name and omits read-only configuration fields", async () => {
+    const user = userEvent.setup();
+    const { calls } = inventory(false, [{
+      method: "PUT", path: "/unifi/controller", body: {
+        edge: scope.edge, url: "https://console.example", api_key_secret: "key", api_key_set: true, writes: false,
+        sites: [scope.site], updated_at: seen, refresh_s: 300, max_age_s: 86400,
+      },
+    }]);
+    renderApp("/networks/controller");
+    await user.click(await screen.findByRole("button", { name: "Save controller" }, T));
+    await waitFor(() => expect(calls.find((c) => c.method === "PUT")?.body).toEqual({
+      edge: scope.edge, url: "https://console.example", api_key_secret: "key", writes: false, refresh_s: 300, max_age_s: 86400,
+    }));
+    expect(await screen.findByText(/Configuration saved/)).toBeVisible();
+  });
+
+  it("warns about remaining managed redirects before turning off writes", async () => {
+    const user = userEvent.setup();
+    inventory(true);
+    renderApp("/networks/controller");
+    await user.click(await screen.findByRole("switch", { name: "Allow controller writes" }, T));
+    expect(screen.getByText(/Managed redirects can keep sending DNS/)).toBeVisible();
+  });
+
+  it("warns and requires explicit confirmation before replacing a controller", async () => {
+    const user = userEvent.setup();
+    const { calls } = inventory(false);
+    renderApp("/networks/controller");
+    const url = await screen.findByLabelText("Console URL", {}, T);
+    await user.clear(url);
+    await user.type(url, "https://replacement.example");
+    const confirm = screen.getByRole("checkbox", { name: /suspend existing assignments/ });
+    expect(confirm).toBeRequired();
+    await user.click(screen.getByRole("button", { name: "Save controller" }));
+    expect(calls.some((c) => c.method === "PUT")).toBe(false);
+  });
+
+  it("withholds old assignments until an explicit preview and confirmation on the new controller", async () => {
+    const user = userEvent.setup();
+    const old = { ...binding, state: "controller_changed" };
+    const { calls } = inventory(false, [
+      { path: "/unifi/groups", body: [{ ...group, bindings: [old] }] },
+      { method: "POST", path: "/unifi/preview", body: { bindings: [binding], edges: [{ ...scope, read_id: "sample", before: "r2", after: "r3", changes: [], truncated: false }] } },
+      { method: "PUT", path: "/unifi/bindings/b1", body: binding },
+    ]);
+    renderApp("/networks");
+    const button = await screen.findByRole("button", { name: group.name }, T);
+    expect(button.closest("tr")).toHaveTextContent("Awaiting confirmation");
+    expect(button.closest("tr")).toHaveTextContent("Unmapped");
+    await user.click(button);
+    const editor = within(await screen.findByRole("region", { name: group.name }));
+    expect(editor.getByRole("alert")).toHaveTextContent("different controller");
+    await user.click(editor.getByRole("button", { name: "Preview assignment" }));
+    await waitFor(() => expect(editor.getByRole("button", { name: "Save assignment" })).toBeEnabled());
+    expect(calls.some((c) => c.method === "PUT")).toBe(false);
+    await user.click(editor.getByRole("button", { name: "Save assignment" }));
+    await waitFor(() => expect(calls.find((c) => c.method === "PUT")).toMatchObject({
+      path: "/unifi/bindings/b1", body: { profile: "kids", ctag: null },
+    }));
+  });
+
+  it("updates a binding with the previewed tag and retains its stable ID after a rename", async () => {
+    const user = userEvent.setup();
+    const existing = { ...binding, renamed: true, name_at_bind: "Previous name", misleading_name: true };
+    const { calls } = inventory(false, [
+      { method: "GET", path: "/unifi/groups", body: [{ ...group, bindings: [existing] }] },
+      { method: "POST", path: "/unifi/preview", body: { bindings: [], edges: [{ ...scope, read_id: "sample", before: "r2", after: "r3", changes: [], truncated: false }] } },
+      { method: "PUT", path: "/unifi/bindings/b1", body: { ...existing, ctag: "campus" } },
+    ]);
+    renderApp("/networks");
+    expect(await screen.findByText("Previous name", {}, T)).toBeVisible();
+    expect(screen.getByText(/Name conflicts/)).toBeVisible();
+    await user.click(screen.getByRole("button", { name: group.name }));
+    const editor = within(await screen.findByRole("region", { name: group.name }));
+    await user.type(editor.getByLabelText("Policy tag ($ctag)"), "campus");
+    await user.click(editor.getByRole("button", { name: "Preview assignment" }));
+    await waitFor(() => expect(editor.getByRole("button", { name: "Save assignment" })).toBeEnabled());
+    await user.click(editor.getByRole("button", { name: "Save assignment" }));
+    await waitFor(() => expect(calls.filter((c) => c.method === "PUT")).toHaveLength(1));
+    expect(calls.find((c) => c.method === "PUT")?.query.get("read_id")).toBe("sample");
+    expect(calls.find((c) => c.method === "PUT")).toMatchObject({ path: "/unifi/bindings/b1", body: { profile: "kids", ctag: "campus" } });
+    expect(calls.find((c) => c.method === "POST")?.body).toMatchObject({ upsert: [{ id: "b1", ctag: "campus", object: group.id }] });
+  });
+});
+
+describe("Site-specific device details", () => {
+  it("keeps a gateway separate from the client list and shows a refused adoption state", async () => {
+    const user = userEvent.setup();
+    inventory(false, [{ path: "/unifi/devices", body: [{
+      generation: "current", site: scope.site, name: "Gateway A", model: "Test model", mac: client.uplink.switch_mac, type: "udm", connected: true,
+      adoption: "pending", tags: [], is_gateway: true, ips: ["192.0.2.1"], last_seen: client.last_seen,
+      effective: [{ edge: scope.edge, assignment: "r2", ctags: [], ordinary: { refusal: "pending_adoption" }, named: { profiles: [], refusal: "pending_adoption" } }],
+    }] }]);
+    renderApp("/unifi-devices?edge=north");
+    expect(await screen.findByText("Gateway · Test model · pending", {}, T)).toBeVisible();
+    expect(screen.getByText("Pending adoption")).toBeVisible();
+    expect(screen.getByText("Activation unconfirmed")).toBeVisible();
+    await user.click(screen.getByRole("button", { name: "Gateway A" }));
+    const editor = within(await screen.findByRole("region", { name: "Gateway A" }));
+    expect(editor.getByText(client.uplink.switch_mac)).toBeVisible();
+    expect(editor.queryByLabelText("Client alias")).toBeNull();
+  });
+
+  it("reports activation for each edge after reopening the controller page", async () => {
+    inventory(true, [{ path: "/unifi/writes", body: [{
+      ...scope, id: "write1", state: "verified", requested_at: seen, verified_at: seen,
+      op: { rename_client: { mac: client.mac, name: "New name" } },
+      activation: [{ edge: "north", active: true }, { edge: "south", active: false }],
+    }] }]);
+    renderApp("/networks/controller");
+    expect(await screen.findByText("Controller verified", {}, T)).toBeVisible();
+    expect(screen.getByText(/Active on the edge/)).toHaveTextContent("north");
+    expect(screen.getByText(/Awaiting edge activation/)).toHaveTextContent("south");
+  });
+});
+
+describe("Network policies", () => {
+  const path = "/unifi/network-policies";
+  const policy = { network: network.id, redirect: "check", ipv6: "redirect", destination: "enforce" };
+  const view = {
+    ...scope, generation: "current", network: network.id, name: network.name, editable: true, off_only: false, can_manage: true, status_at: seen, policy,
+    status: { ...policy, families: [
+      { family: "ipv4", dns: "redirect", destination: "active", target: "192.0.2.1:5340" },
+      { family: "ipv6", dns: "missing", dns_reason: "No IPv6 rule", destination: "unavailable", destination_reason: "Helper failed" },
+    ] },
+    nat: [{ family: "ipv6", state: "accepted", at: 1700000000 }],
+  };
+
+  it("marks the last successful checks as historical when the edge goes offline", async () => {
+    const user = userEvent.setup();
+    inventory(false, [{ path, body: [view] }, { path: "/edges/north/status", body: { online: false } }]);
+    renderApp("/networks?edge=north");
+    await user.click(await screen.findByRole("button", { name: network.name }, T));
+    const editor = within(await screen.findByRole("region", { name: network.name }));
+    expect(await editor.findByText(/Edge offline. These results are historical/)).toBeVisible();
+    expect(editor.getByText(/Last DNS check · redirect/)).toHaveTextContent("192.0.2.1:5340");
+    expect(editor.getByText(/Last destination check · active/)).toBeVisible();
+  });
+
+  it("shows incomplete coverage even after controller acceptance and prevents managing rules with read-only keys", async () => {
+    const user = userEvent.setup();
+    const { calls } = inventory(false, [{ path, body: [{ ...view, can_manage: false }] }]);
+    renderApp("/networks?edge=north");
+    await user.click(await screen.findByRole("button", { name: network.name }, T));
+    const editor = within(await screen.findByRole("region", { name: network.name }));
+    expect(await editor.findByText("No IPv6 rule")).toBeVisible();
+    expect(editor.getByText("Helper failed")).toBeVisible();
+    expect(editor.getByText(/Controller · accepted/)).toBeVisible();
+    expect(editor.getByText("192.0.2.1:5340")).toBeVisible();
+    await user.click(editor.getByRole("combobox", { name: "DNS redirection" }));
+    expect(await screen.findByRole("option", { name: "Manage" })).toHaveAttribute("aria-disabled", "true");
+    expect(calls.find((c) => c.path === path)?.query.get("edge")).toBe("north");
+    expect(calls.every((c) => c.method === "GET")).toBe(true);
+  });
+
+  it("requires review to reconfirm an unchanged policy under a replacement controller", async () => {
+    const user = userEvent.setup();
+    const { calls } = inventory(true, [{ path, body: [{ ...view, suspended: "Confirmed under another controller", status: null }] }, { path, method: "PUT", body: view }]);
+    renderApp("/networks");
+    expect(await screen.findByText("Suspended · Check · Enforce", {}, T)).toBeVisible();
+    await user.click(screen.getByRole("button", { name: network.name }));
+    const editor = within(await screen.findByRole("region", { name: network.name }));
+    expect(editor.getByText("Network policy suspended")).toBeVisible();
+    await user.click(editor.getByRole("button", { name: "Review network policy" }));
+    const review = within(await screen.findByRole("alertdialog"));
+    expect(review.getByText(/Confirm these settings/)).toHaveTextContent(network.id);
+    expect(calls.every((c) => c.method === "GET")).toBe(true);
+    await user.click(review.getByRole("button", { name: "Apply policy" }));
+    await waitFor(() => expect(calls.find((c) => c.method === "PUT" && c.path === path)?.body).toEqual({ ...scope, generation: "current", policy }));
+  });
+
+  it("confirms both independent choices with the UniFi block warning before switching to monitor", async () => {
+    const user = userEvent.setup();
+    const { calls } = inventory(true, [{ path, body: [view] }, { path, method: "PUT", body: view }]);
+    renderApp("/networks");
+    await user.click(await screen.findByRole("button", { name: network.name }, T));
+    const editor = within(await screen.findByRole("region", { name: network.name }));
+    for (const [name, option] of [["DNS redirection", "Manage"], ["IPv6 DNS", "Reject"], ["Destination access", "Monitor"]] as const) {
+      await user.click(await editor.findByRole("combobox", { name }));
+      await user.click(await screen.findByRole("option", { name: option }));
+    }
+    await user.click(editor.getByRole("button", { name: "Review network policy" }));
+    const review = within(await screen.findByRole("alertdialog"));
+    expect(review.getByText(/Existing UniFi blocks still apply/)).toBeVisible();
+    expect(review.getByText(/Stopping the edge/)).toBeVisible();
+    expect(calls.some((c) => c.method === "PUT")).toBe(false);
+    await user.click(review.getByRole("button", { name: "Apply policy" }));
+    await waitFor(() => expect(calls.find((c) => c.method === "PUT" && c.path === path)?.body).toEqual({
+      ...scope, generation: "current", policy: { network: network.id, redirect: "manage", ipv6: "reject", destination: "monitor" },
+    }));
+  });
+
+  it("keeps outstanding cleanup visible when the network disappears", async () => {
+    inventory(true, [{ path, body: [{ ...view, status: null, nat: [{ family: "ipv4", state: "cleanup_pending" }] }] },
+      { path: "/unifi/networks", body: [] }]);
+    renderApp("/networks");
+    expect(await screen.findByText(/Redirect cleanup pending/, {}, T)).toHaveTextContent(network.id);
+  });
+
+  it("requires confirmation before clearing a released rule and leaves owned rules for automatic cleanup", async () => {
+    const user = userEvent.setup();
+    const endpoint = path + "/cleanup/released-rule";
+    const nat = [
+      { family: "ipv6", marker: "released-rule", state: "cleanup_pending", error: { code: "released" }, rule_id: "manual" },
+      { family: "ipv4", marker: "owned-rule", state: "cleanup_pending", error: { code: "remove_pending" }, rule_id: "automatic" },
+    ];
+    const { calls } = inventory(true, [{ path, body: [{ ...view, nat }] }, { path: endpoint, method: "DELETE", status: 204 }]);
+    renderApp("/networks");
+    expect(await screen.findByText("manual", {}, T)).toBeVisible();
+    expect(screen.getByText("automatic")).toBeVisible();
+    await user.click(screen.getByRole("button", { name: "Review cleanup" }));
+    const review = within(await screen.findByRole("alertdialog"));
+    expect(review.getByText(/verify the rule in UniFi/)).toBeVisible();
+    expect(calls.every((c) => c.method === "GET")).toBe(true);
+    await user.click(review.getByRole("button", { name: "Dismiss reminder" }));
+    await waitFor(() => expect(calls.filter((c) => c.method === "DELETE").map((c) => c.path)).toEqual([endpoint]));
+  });
+
+  it("offers only removal for a disabled network with a saved policy", async () => {
+    const user = userEvent.setup();
+    inventory(true, [{ path, body: [{ ...view, off_only: true, can_manage: false, reason: "Network disabled" }] }]);
+    renderApp("/networks?edge=north");
+    await user.click(await screen.findByRole("button", { name: network.name }, T));
+    const editor = within(await screen.findByRole("region", { name: network.name }));
+    expect(await editor.findByRole("button", { name: "Turn off policy" })).toBeEnabled();
+    expect(editor.queryByRole("combobox", { name: "Destination access" })).toBeNull();
+    expect(editor.queryByRole("combobox", { name: "DNS redirection" })).toBeNull();
+  });
+
+  it("offers only removal for a saved policy missing from the latest read", async () => {
+    const user = userEvent.setup();
+    const missing = { ...view, name: null, can_manage: false, status: null, nat: [] };
+    const off = { network: network.id, redirect: "off", ipv6: "reject", destination: "off" };
+    const { calls } = inventory(true, [{ path, body: [missing] }, { path, method: "PUT", body: { ...missing, policy: off } },
+      { path: "/unifi/networks", body: [] }]);
+    renderApp("/networks");
+    await user.click(await screen.findByRole("button", { name: "Turn off policy" }, T));
+    await user.click(within(await screen.findByRole("alertdialog")).getByRole("button", { name: "Turn off policy" }));
+    await waitFor(() => expect(calls.find((c) => c.method === "PUT")?.body).toEqual({ ...scope, generation: "current", policy: off }));
+  });
+});

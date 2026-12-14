@@ -96,6 +96,12 @@ describe("trust store helpers", () => {
 });
 
 describe("the Trust stores page", () => {
+  it("includes the designated controller in the trust store impact", () => {
+    const c = { edge: "north", trust_store: "home-ca" };
+    expect(trustStoreUsers("home-ca", [], [], [], [], c)).toMatchObject([{ kind: "UniFi controller", label: "north", to: "/networks/controller" }]);
+    expect(trustStoreUsers("lab-ca", [], [], [], [], c)).toEqual([]);
+  });
+
   it("lists each store with what it trusts, first expiry and what uses it, under Network", async () => {
     mockApi([
       ...stores([HOME, LAB, { id: "public", name: "Public only", pem: "", mozilla_roots: true, certificates: [] }]).routes,

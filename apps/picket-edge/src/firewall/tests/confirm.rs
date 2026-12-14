@@ -89,6 +89,7 @@ async fn ensure_from(c: &FwClient, client: &str, fw: &ProfileFirewall, dst: &str
     }];
     c.ensure(&FwRequest {
         client,
+        ingress: None,
         device: &dev,
         profile: "p",
         firewall: fw,
@@ -136,6 +137,7 @@ fn fill_queue(c: &FwClient) {
             OpKind::Delete,
             FwKey {
                 set: SetId::P4,
+                ingress: IfName::new("br0"),
                 src: Some("10.255.0.1".parse().unwrap()),
                 dst: ip4(0x0d00_0000 + i),
             },
@@ -236,6 +238,7 @@ async fn an_entry_the_helper_refuses_or_the_set_cant_take_refuses_the_confirmed_
         for i in 0..SHARE {
             let other = FwKey {
                 set: SetId::P4,
+                ingress: IfName::new("br0"),
                 src: Some("192.168.1.10".parse().unwrap()),
                 dst: ip4(0x0a00_0000 + i),
             };
@@ -304,6 +307,7 @@ async fn one_address_of_several_that_isnt_confirmed_refuses_the_answer() {
         async move {
             c.ensure(&FwRequest {
                 client,
+                ingress: None,
                 device: &dev,
                 profile: "p",
                 firewall: &fw,
@@ -631,6 +635,7 @@ async fn an_address_that_moves_mid_wait_refuses_the_confirmed_answer() {
     }];
     let req = FwRequest {
         client: ip,
+        ingress: None,
         device: &device,
         profile: "p",
         firewall: &fw,
@@ -856,8 +861,6 @@ fn matrix_cfg() -> EdgeConfig {
                 {"name": "br1", "mode": "monitor"},
                 {"name": "br2", "mode": "off"},
             ],
-            "exempt_sources": ["192.168.1.200/32"],
-            "always_reachable": ["203.0.113.0/24"],
             "ack_wait_ms": 30,
         },
     }))
@@ -888,53 +891,72 @@ async fn only_answers_on_a_path_the_rules_decide_must_be_confirmed() {
     });
     assert!(!c.state.load().connected);
     let refused = Some(FwRefusal::HelperUnreachable);
-    let cases: &[(&str, &str, &str, Option<FwRefusal>)] = &[
-        ("an enforcing interface", "192.168.1.10", "8.8.0.1", refused),
-        ("a monitoring interface", "192.168.2.10", "8.8.0.2", None),
-        ("an interface that is off", "192.168.3.10", "8.8.0.3", None),
-        ("an interface without rules", "192.168.4.10", "8.8.0.4", None),
-        ("an unknown interface", "10.9.9.9", "8.8.0.5", refused),
-        ("a link-local client", "169.254.7.7", "8.8.0.6", refused),
-        ("a link-local IPv6 client", "fe80::7", "2001:db8::6", refused),
-        ("an exempt client", "192.168.1.200", "8.8.0.7", None),
+    // A client whose interface can't be told (two are protected) gets no entry: one that must
+    // be confirmed is refused for that, whatever the helper does.
+    let withheld = Some(FwRefusal::AddressChanged);
+    // The last field: whether an entry is sent at all. It goes to the protected interface the
+    // client is on (br0 or br1); a client on one that isn't protected needs none.
+    let cases: &[(&str, &str, &str, Option<FwRefusal>, bool)] = &[
+        ("an enforcing interface", "192.168.1.10", "8.8.0.1", refused, true),
+        ("a monitoring interface", "192.168.2.10", "8.8.0.2", None, true),
+        ("an interface that is off", "192.168.3.10", "8.8.0.3", None, false),
         (
-            "a always_reachable destination",
-            "192.168.1.10",
-            "203.0.113.9",
+            "an interface without rules",
+            "192.168.4.10",
+            "8.8.0.4",
             None,
+            false,
         ),
-        ("a local destination", "192.168.1.10", "192.168.50.9", None),
+        ("an unknown interface", "10.9.9.9", "8.8.0.5", withheld, false),
+        ("a link-local client", "169.254.7.7", "8.8.0.6", withheld, false),
+        (
+            "a link-local IPv6 client",
+            "fe80::7",
+            "2001:db8::6",
+            withheld,
+            false,
+        ),
+        ("a local destination", "192.168.1.10", "192.168.50.9", None, true),
         (
             "a local destination, unknown interface",
             "10.9.9.9",
             "192.168.50.9",
             None,
+            false,
         ),
-        ("the edge's own address", "192.168.1.10", "192.168.1.1", None),
-        ("loopback", "192.168.1.10", "127.0.0.1", None),
+        (
+            "the edge's own address",
+            "192.168.1.10",
+            "192.168.1.1",
+            None,
+            true,
+        ),
+        ("loopback", "192.168.1.10", "127.0.0.1", None, true),
     ];
-    for (what, client, dst, want) in cases {
+    for (what, client, dst, want, sent) in cases {
         let o = ensure_from(&c, client, &strict(), dst, 300).await;
         assert_eq!(o.refusal, *want, "{what}");
-        assert_eq!(o.late, want.is_none(), "{what}: it leaves without the ack");
-        // A profile that doesn't ask for confirmation never refuses for it.
+        assert_eq!(
+            o.late,
+            want.is_none() && *sent,
+            "{what}: it leaves without the ack"
+        );
+        // A profile that doesn't ask for confirmation never refuses for it; an entry not sent
+        // has no ack to be late for.
         let o = ensure_from(&c, client, &plain(), dst, 300).await;
-        assert_eq!(got(&o), (0, true, None), "{what}, no confirmation");
+        assert_eq!(got(&o), (0, *sent, None), "{what}, no confirmation");
     }
     // The same view decides IP allows, except that a local network counts there only while
     // the helper is connected.
     let v = c.view.load();
-    assert_eq!(
-        c.enforced_path(&v, "192.168.1.10".parse().unwrap()),
-        Some(Some(Arc::from("br0")))
-    );
-    assert_eq!(c.enforced_path(&v, "169.254.7.7".parse().unwrap()), Some(None));
-    assert_eq!(c.enforced_path(&v, "192.168.2.10".parse().unwrap()), None);
+    let path = |ip: &str| c.enforced_path(&v, c.scope_of(&v, ip.parse().unwrap(), None, None));
+    assert_eq!(path("192.168.1.10"), Some(IfName::new("br0")));
+    assert_eq!(path("169.254.7.7"), Some(None));
+    assert_eq!(path("192.168.2.10"), None);
     assert!(c.ip_blocked(
         &["192.168.1.10".parse().unwrap()],
         "192.168.50.9".parse().unwrap()
     ));
-    assert!(!c.ip_blocked(&["192.168.1.10".parse().unwrap()], "203.0.113.9".parse().unwrap()));
     // A dual-stack device: its addresses in the destination's family decide, and one with none
     // there has nothing to lift (#134 item 84).
     let (v4c, v6c): (IpAddr, IpAddr) = ("192.168.1.10".parse().unwrap(), "fe80::10".parse().unwrap());
@@ -969,8 +991,10 @@ async fn refresh_failure_preserves_known_firewall_classification_and_recovers() 
     let f = fake(Duration::ZERO);
     f.stop();
     let refused = Some(FwRefusal::HelperUnreachable);
+    let withheld = Some(FwRefusal::AddressChanged);
 
-    // Before the first successful interface read, unknown-client fallback applies everywhere.
+    // Before the first successful interface read, unknown-client fallback applies everywhere:
+    // with two interfaces protected, no client's entry can be placed.
     let never_read = client(&f.path);
     never_read.prepare(&matrix_cfg()).await.unwrap();
     never_read.config_active(&matrix_cfg());
@@ -978,7 +1002,7 @@ async fn refresh_failure_preserves_known_firewall_classification_and_recovers() 
         ensure_from(&never_read, "192.168.2.10", &strict(), "8.8.0.2", 300)
             .await
             .refusal,
-        refused
+        withheld
     );
 
     // After a successful read, populate local_dst for br0 and simulate a failed refresh.
@@ -1031,13 +1055,13 @@ async fn refresh_failure_preserves_known_firewall_classification_and_recovers() 
             "unknown client fallback stays enforced",
             "10.9.9.9",
             "8.8.0.5",
-            refused,
+            withheld,
         ),
         (
             "link-local fallback stays enforced",
             "169.254.7.7",
             "8.8.0.6",
-            refused,
+            withheld,
         ),
     ];
     for (what, src, dst, want) in during_failure {
@@ -1091,10 +1115,17 @@ async fn refresh_failure_preserves_known_firewall_classification_and_recovers() 
 // was recreated.
 
 /// A confirming answer waits only for entries the client depends on: an address the rules let
-/// it reach anyway (`always_reachable` here) is extended as for any other answer.
+/// it reach anyway (one of UniFi's local networks here) is extended as for any other answer.
 #[tokio::test]
 async fn a_confirming_answer_doesnt_wait_for_an_entry_the_client_doesnt_depend_on() {
     let f = fake(Duration::ZERO);
+    f.st().local_dst = vec![LocalDst {
+        interface: "br0".into(),
+        family: "ipv4".into(),
+        set: "UBIOS_ALL_NETv4_br0".into(),
+        nets: vec!["203.0.113.0/24".into()],
+        unavailable: None,
+    }];
     let c = client(&f.path);
     c.interfaces.set(table());
     let mut cfg = matrix_cfg();
@@ -1110,7 +1141,7 @@ async fn a_confirming_answer_doesnt_wait_for_an_entry_the_client_doesnt_depend_o
     f.st().pause_ensure = Some(Arc::clone(&pause));
     let o = ensure(&c, &strict(), "203.0.113.9", 3000)
         .now_or_never()
-        .expect("no wait for an address in always_reachable");
+        .expect("no wait for an address in a local network");
     assert_eq!(got(&o), (0, false, None));
     let k = pkey("192.168.1.10", "8.8.1.1");
     let ans = spawn_ensure(&c, strict(), "8.8.1.1", 3000);
@@ -1138,6 +1169,7 @@ async fn reconciles_for_refused_ops_keep_their_distance() {
         let (tx, rx) = oneshot::channel();
         let key = FwKey {
             set: SetId::P4,
+            ingress: IfName::new("br0"),
             src: Some("10.255.0.1".parse().unwrap()),
             dst: ip4(0x0d00_0000 + n),
         };

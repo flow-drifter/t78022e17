@@ -2,5 +2,4 @@
 //! providers, upstreams and upstream groups inherit.
 
 mod live_defaults;
-mod networks;
 mod validation;

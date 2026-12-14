@@ -19,8 +19,8 @@ function useNarrow(): boolean {
   );
 }
 
-/** The widths a detail column can first appear as a column at (Tailwind's breakpoints). */
-export type Breakpoint = "sm" | "md" | "lg" | "xl";
+/** The widths a detail column can first appear as a column at. `more` keeps it in the disclosure at every width. */
+export type Breakpoint = "sm" | "md" | "lg" | "xl" | "more";
 
 export interface Column<R> {
   id: string;
@@ -76,14 +76,14 @@ const SORT_HEADING = {
   none: { aria: "none", icon: ChevronsUpDownIcon },
 } as const;
 
-const ORDER: Breakpoint[] = ["sm", "md", "lg", "xl"];
+const ORDER: Breakpoint[] = ["sm", "md", "lg", "xl", "more"];
 // Written out in full: Tailwind finds class names by reading the source.
-const COLUMN_FROM: Record<Breakpoint, string> = { sm: "hidden sm:table-cell", md: "hidden md:table-cell", lg: "hidden lg:table-cell", xl: "hidden xl:table-cell" };
+const COLUMN_FROM: Record<Breakpoint, string> = { sm: "hidden sm:table-cell", md: "hidden md:table-cell", lg: "hidden lg:table-cell", xl: "hidden xl:table-cell", more: "hidden" };
 // Once all detail columns are visible the disclosure disappears and the last data cell
 // becomes the outside edge of the table.
-const END_GUTTER_FROM: Record<Breakpoint, string> = { sm: "sm:pe-4", md: "md:pe-4", lg: "lg:pe-4", xl: "xl:pe-4" };
-const CELL_BELOW: Record<Breakpoint, string> = { sm: "sm:hidden", md: "md:hidden", lg: "lg:hidden", xl: "xl:hidden" };
-const ROW_BELOW: Record<Breakpoint, string> = { sm: "sm:hidden", md: "md:hidden", lg: "lg:hidden", xl: "xl:hidden" };
+const END_GUTTER_FROM: Record<Breakpoint, string> = { sm: "sm:pe-4", md: "md:pe-4", lg: "lg:pe-4", xl: "xl:pe-4", more: "" };
+const CELL_BELOW: Record<Breakpoint, string> = { sm: "sm:hidden", md: "md:hidden", lg: "lg:hidden", xl: "xl:hidden", more: "" };
+const ROW_BELOW: Record<Breakpoint, string> = { sm: "sm:hidden", md: "md:hidden", lg: "lg:hidden", xl: "xl:hidden", more: "" };
 
 /**
  * The table every collection uses (DESIGN §6.12). One table in the document at every width: the
@@ -127,7 +127,8 @@ export function CollectionTable<R>({
   selectedRow?: string;
   /** Opens the row (its detail). The row's primary cell must still hold a link or button for the keyboard. */
   onRowClick?: (row: R) => void;
-  more?: { hasMore: boolean; loading: boolean; onMore: () => void; label: string };
+  /** For a complete local dataset, limit rendering after sorting so later rows remain searchable. */
+  more?: { limit?: number; hasMore: boolean; loading: boolean; onMore: () => void; label: string };
   className?: string;
 }) {
   const [ownSort, setOwnSort] = React.useState<Sort | null>(null);
@@ -141,7 +142,7 @@ export function CollectionTable<R>({
   // The disclosure is needed below the widest breakpoint any detail column waits for.
   const widest = details.reduce<Breakpoint | null>((m, c) => (m === null || ORDER.indexOf(c.from ?? "sm") > ORDER.indexOf(m) ? (c.from ?? "sm") : m), null);
 
-  const sorted = React.useMemo(() => {
+  const ordered = React.useMemo(() => {
     const col = sort && columns.find((c) => c.id === sort.id);
     if (!sort || !col?.sort) return rows;
     const by = col.sort;
@@ -151,6 +152,7 @@ export function CollectionTable<R>({
 
   if (rows.length === 0 && empty) return <>{empty}</>;
 
+  const sorted = more?.limit === undefined ? ordered : ordered.slice(0, more.limit);
   const selectable = selection ? sorted.filter((r) => !selection.disabled?.(r)) : [];
   const allSelected = selection !== undefined && selectable.length > 0 && selectable.every((r) => selection.selected.has(rowKey(r)));
   const someSelected = selection !== undefined && selection.selected.size > 0;

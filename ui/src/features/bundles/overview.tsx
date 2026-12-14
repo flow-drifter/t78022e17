@@ -14,7 +14,7 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { client, unwrap } from "@/api/http";
 import { errorMessage } from "@/api/errors";
-import { useEntities, useModifyEntity } from "@/api/queries";
+import { useIdentity, useEntities, useModifyEntity } from "@/api/queries";
 import type { BundleDef, BundleDetail, Explanation } from "@/api/types";
 import { formatBytes, formatNumber, formatSeconds, formatTime } from "@/lib/format";
 import { BROWSER_LIST_NOTE } from "@/lib/terms";
@@ -74,6 +74,7 @@ export function BuildNote({ build }: { build: ReturnType<typeof useBundleBuild> 
 
 /** What the built bundle holds, and the address of its browser list. */
 export function BundleHolds({ bundle, d }: { bundle: BundleDef; d: BundleDetail }) {
+  const downloads = useIdentity().data?.services.downloads;
   const s = d.stats;
   const block = (bundle.purpose ?? "block") === "block";
   const built = d.status !== "never" && !!d.built_at;
@@ -96,7 +97,7 @@ export function BundleHolds({ bundle, d }: { bundle: BundleDef; d: BundleDetail 
                   [
                     "Browser list",
                     <span className="space-y-1">
-                      <CopyValue value={`${window.location.origin}${d.browser_list}`} label={`Copy the browser-list address of ${bundle.id}`} />
+                      {downloads ? <CopyValue value={`${downloads}${d.browser_list}`} label={`Copy the browser-list address of ${bundle.id}`} /> : "Download address unavailable"}
                       <span className="block text-small text-muted-foreground">The bundle's browser rules, for a content blocker. {BROWSER_LIST_NOTE}</span>
                     </span>,
                   ],
@@ -107,7 +108,7 @@ export function BundleHolds({ bundle, d }: { bundle: BundleDef; d: BundleDetail 
                   [
                     "Suricata rules",
                     <span key="rules-file" className="space-y-1">
-                      <CopyValue value={`${window.location.origin}${d.rules_file}`} label={`Copy the Suricata rules address of ${bundle.id}`} />
+                      {downloads ? <CopyValue value={`${downloads}${d.rules_file}`} label={`Copy the Suricata rules address of ${bundle.id}`} /> : "Download address unavailable"}
                       <span className="block text-small text-muted-foreground">The rules of the bundle's Suricata feeds as written, for an IDS. Some rules only fire after a rule in another bundle's file, so the IDS may need both.</span>
                     </span>,
                   ],

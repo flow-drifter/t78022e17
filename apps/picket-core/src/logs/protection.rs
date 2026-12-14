@@ -1,8 +1,10 @@
 //! A device's effective protection and a profile's reach (UI need A-4).
 //!
-//! - **Configured:** the profile the current configuration gives a plain request from the
-//!   device, chosen as the edge chooses (edge.md §5 "Profile choice",
-//!   `picket-edge` `dns::profiles::Chooser`): the client entry listing its MAC, then the entries
+//! - **Configured:** for a device seen only on integrated edges, `unifi_assignment` and no
+//!   profile: their UniFi assignment chooses, never this configuration's client entries, default
+//!   or admitted sources (the records' `selected` says how). Otherwise the profile the current
+//!   configuration gives a plain request from the device, chosen as a standalone edge chooses
+//!   (`picket-edge` `dns::profiles::Chooser`): the client entry listing its MAC, then the entries
 //!   whose `source_ips` hold its address, most specific first, then `settings.default_profile`,
 //!   passing over a profile that doesn't exist or whose `admitted_sources` don't admit the device.
 //!   A listener endpoint (a DoH path, a DoT name) can name another profile before any of this:
@@ -39,7 +41,8 @@ pub struct Configured {
     /// Null when no profile admits the device or preview admission depends on a missing address.
     pub profile: Option<String>,
     /// `client_mac`, `client_range`, `default`, `listener_endpoint`, `none` (refused),
-    /// or `unknown_address` (preview needs the source address).
+    /// `unknown_address` (preview needs the source address), or `unifi_assignment` (seen only on
+    /// integrated edges, whose UniFi assignment chooses: no profile is named here).
     pub reason: String,
     /// The client entry that gives it, for `client_mac` and `client_range`.
     pub client: Option<String>,
@@ -125,28 +128,15 @@ fn net_of(s: &str) -> Option<IpNet> {
 }
 
 /// `profile`'s `admitted_sources` admit the device (its MAC or address), as the edge compiles
-/// them: ranges, MACs, and client names standing for their entries' MACs and ranges.
+/// them: address ranges and MACs.
 fn admits(model: &Model, profile: &str, mac: Option<&str>, ip: Option<IpAddr>) -> bool {
     let Some(p) = model.profiles.get(profile) else {
         return false;
     };
-    let mac_ok = |m: &str| mac.is_some_and(|x| x.eq_ignore_ascii_case(m));
-    let ip_ok = |n: &str| net_of(n).zip(ip).is_some_and(|(n, ip)| n.contains(&ip));
-    crate::config::networks::admitted_sources(model, p)
-        .iter()
-        .any(|s| {
-            if net_of(s).is_some() {
-                return ip_ok(s);
-            }
-            if s.len() == 17 && s.contains(':') {
-                return mac_ok(s);
-            }
-            model
-                .clients
-                .iter()
-                .filter(|c| c.name == *s)
-                .any(|c| c.macs.iter().any(|m| mac_ok(m)) || c.source_ips.iter().any(|n| ip_ok(n)))
-        })
+    p.edge.admitted_sources.iter().any(|s| match net_of(s) {
+        Some(n) => ip.is_some_and(|ip| n.contains(&ip)),
+        None => mac.is_some_and(|x| x.eq_ignore_ascii_case(s)),
+    })
 }
 
 /// The client entries whose `source_ips` hold `ip`, most specific range first (ties in list
@@ -187,6 +177,21 @@ pub(crate) fn naming_client<'a>(
             .find(|c| c.macs.iter().any(|x| x.eq_ignore_ascii_case(m)))
     })
     .or_else(|| ip.and_then(|ip| range_clients(&model.clients, ip).into_iter().next()))
+}
+
+/// An integrated edge's record: it carries the evidence of the UniFi assignment it was chosen
+/// under (or refused by), in SQL over `events`.
+pub const INTEGRATED_SQL: &str =
+    "(assignment IS NOT NULL OR refusal IS NOT NULL OR mac IS NOT NULL OR network IS NOT NULL)";
+
+/// What `configured` says of a device whose records come only from integrated edges: their UniFi
+/// assignment chooses, so no client entry, default or admitted source of this configuration does.
+pub fn by_unifi_assignment() -> Configured {
+    Configured {
+        profile: None,
+        reason: "unifi_assignment".into(),
+        client: None,
+    }
 }
 
 /// The profile the configuration gives a plain request from a device with `mac` and `ip` now.
@@ -255,16 +260,10 @@ pub(crate) fn missing_address_can_change_profile(
                     .iter()
                     .any(|r| r.contains(&net.network()) || net.contains(&r.network()))
         };
-        crate::config::networks::admitted_sources(model, p)
+        p.edge
+            .admitted_sources
             .iter()
-            .any(|s| {
-                net_of(s).is_some_and(&intersects)
-                    || model
-                        .clients
-                        .iter()
-                        .filter(|c| c.name == *s)
-                        .any(|c| c.source_ips.iter().filter_map(|r| net_of(r)).any(&intersects))
-            })
+            .any(|s| net_of(s).is_some_and(&intersects))
     };
     if let Some(p) = named {
         return !admits(model, p, mac, None) && may_admit(p, None);
@@ -333,20 +332,34 @@ pub fn last_address(store: &LogStore, key: &str, scope: &Scope) -> Result<Option
     Ok(None)
 }
 
-/// The device's records in `scope`, grouped by profile, way, edge and listener (newest first),
-/// with the address it was last seen with; false when cut at [`MAX_ROWS`].
-pub fn observed(store: &LogStore, key: &str, scope: &Scope) -> Result<(Vec<Observed>, Option<String>, bool)> {
+/// The device's records in `scope`, grouped by profile, way, edge and listener (newest first).
+#[derive(Debug, Default)]
+pub struct Seen {
+    pub observed: Vec<Observed>,
+    /// The address it was last seen with.
+    pub last_ip: Option<String>,
+    /// False when cut at [`MAX_ROWS`].
+    pub complete: bool,
+    /// Some of its records are an integrated edge's ([`INTEGRATED_SQL`]), and none a
+    /// standalone edge's.
+    pub only_integrated: bool,
+}
+
+/// The device's records in `scope` ([`Seen`]).
+pub fn observed(store: &LogStore, key: &str, scope: &Scope) -> Result<Seen> {
     let (from, to) = bounds(scope);
     let mut acc: Groups = HashMap::new();
     let mut last: Option<String> = None;
     let mut complete = true;
+    let (mut integrated, mut standalone) = (false, false);
     for hour in partitions_between(store, scope.from, scope.to)? {
         let Some(p) = store.open(&hour, false)? else {
             continue;
         };
         let sql = format!(
-            "SELECT profile, selected, edge_id, listener, count(*), max(ts), newest_ip FROM (
-               SELECT profile, {} AS selected, edge_id, listener, ts,
+            "SELECT profile, selected, edge_id, listener, count(*), max(ts), newest_ip,
+                    max(integrated), min(integrated) FROM (
+               SELECT profile, {} AS selected, edge_id, listener, ts, {INTEGRATED_SQL} AS integrated,
                       first_value(client_ip) OVER (
                         ORDER BY client_ip IS NULL, ts DESC, edge_id DESC, boot DESC, seq DESC
                       ) AS newest_ip
@@ -369,6 +382,8 @@ pub fn observed(store: &LogStore, key: &str, scope: &Scope) -> Result<(Vec<Obser
             if last.is_none() {
                 last = r.get(6)?;
             }
+            integrated |= r.get::<_, i64>(7)? != 0;
+            standalone |= r.get::<_, i64>(8)? == 0;
             if !acc.contains_key(&k) && acc.len() >= MAX_ROWS {
                 complete = false;
                 continue;
@@ -394,7 +409,12 @@ pub fn observed(store: &LogStore, key: &str, scope: &Scope) -> Result<(Vec<Obser
         )
         .collect();
     v.sort_by(|a, b| b.last_seen.cmp(&a.last_seen).then(b.queries.cmp(&a.queries)));
-    Ok((v, last, complete))
+    Ok(Seen {
+        observed: v,
+        last_ip: last,
+        complete,
+        only_integrated: integrated && !standalone,
+    })
 }
 
 /// The devices whose records name `profile` in `scope`, by way.
@@ -522,16 +542,7 @@ mod tests {
                 name: id.into(),
                 ..Default::default()
             };
-            m.networks.insert(
-                id.into(),
-                crate::config::model::NetworkDef {
-                    id: id.into(),
-                    name: id.into(),
-                    entries: sources.into_iter().map(str::to_string).collect(),
-                    system: false,
-                },
-            );
-            p.admitted_sources = vec![crate::config::model::SourceRef::Network(id.into())];
+            p.edge.admitted_sources = sources.into_iter().map(str::to_string).collect();
             m.profiles.insert(id.into(), p);
         }
         m.clients = vec![

@@ -53,8 +53,12 @@ impl FastHandle {
 }
 
 /// Checks one entry against the rules the helper enforces (edge-firewall.md §4): only the four
-/// timed sets, the set's family, a source for `per_device` sets and none for `global` ones,
-/// and `timeout_s` clamped to whole seconds in 1–2,147,483 (0 would make an entry permanent).
+/// timed sets, the set's family, a source and the interface it is granted on for `per_device`
+/// sets and neither for `global` ones, and `timeout_s` clamped to whole seconds in
+/// 1–2,147,483 (0 would make an entry permanent). An entry is granted on one interface only:
+/// its kernel set is matched on that interface's traffic alone, so the same source address on
+/// another network never gets it. An interface without such a set (not protected) has no
+/// entries: the add fails `no_set`.
 pub fn to_op(e: &SetEntry, with_timeout: bool) -> Result<SetOp, &'static str> {
     let (set, pair, v4) = match e.set.as_str() {
         sets::PICKET4 => (sets::PICKET4, true, true),
@@ -74,8 +78,18 @@ pub fn to_op(e: &SetEntry, with_timeout: bool) -> Result<SetOp, &'static str> {
         (false, None) => Elem::ip(e.dst),
         (false, Some(_)) => return Err("unexpected_src"),
     };
+    match (pair, e.ingress) {
+        (true, None) => return Err("missing_ingress"),
+        (false, Some(_)) => return Err("unexpected_ingress"),
+        _ => {}
+    }
     let timeout = with_timeout.then(|| e.timeout_s.clamp(1, MAX_TIMEOUT_S));
-    Ok(SetOp { set, elem, timeout })
+    Ok(SetOp {
+        set,
+        ingress: e.ingress,
+        elem,
+        timeout,
+    })
 }
 
 struct Worker<B: Backend> {
@@ -194,6 +208,7 @@ pub fn spawn<B: Backend>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use picket_api::helper::IfName;
 
     fn entry(set: &str, src: Option<&str>, dst: &str, t: u32) -> SetEntry {
         SetEntry {
@@ -201,6 +216,7 @@ mod tests {
             src: src.map(|s| s.parse().unwrap()),
             dst: dst.parse().unwrap(),
             timeout_s: t,
+            ingress: src.and(IfName::new("br0")),
         }
     }
 
@@ -245,5 +261,14 @@ mod tests {
         let g6 = to_op(&entry("picket-g6", None, "2001:db8::1", 5), false).unwrap();
         assert_eq!(g6.timeout, None);
         assert_eq!(g6.elem, Elem::ip("2001:db8::1".parse().unwrap()));
+        // A per-device entry names the interface it is granted on, and goes to that one's set.
+        let p4 = to_op(&entry("picket4", Some("10.0.0.1"), "1.1.1.1", 5), true).unwrap();
+        assert_eq!(p4.kernel_set(), "picket4-br0");
+        let mut unscoped = entry("picket4", Some("10.0.0.1"), "1.1.1.1", 5);
+        unscoped.ingress = None;
+        assert_eq!(to_op(&unscoped, true), Err("missing_ingress"));
+        let mut scoped_global = entry("picket-g4", None, "1.1.1.1", 5);
+        scoped_global.ingress = IfName::new("br0");
+        assert_eq!(to_op(&scoped_global, true), Err("unexpected_ingress"));
     }
 }

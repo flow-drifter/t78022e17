@@ -1134,6 +1134,15 @@ pub fn event_row(edge: &str, q: decode::Query) -> EventRow {
     // record keeps no waterfall: nothing shows it (decision record 0043).
     let trace = q.us.trace.take();
     let trace_json = if transition_only { None } else { json_opt(&trace) };
+    // Integrated replay needs the key and tags. The network and duplicate MAC are only
+    // for the query log. Standalone replay uses the original device name.
+    let who = asker_of(&q);
+    let device = |v: Option<String>| v.filter(|_| !transition_only);
+    let integrated = q.assignment.is_some()
+        || q.refusal.is_some()
+        || q.mac.is_some()
+        || q.network.is_some()
+        || !q.ctags.is_empty();
     let r = q.reason.as_ref();
     EventRow {
         edge_id: edge.to_string(),
@@ -1145,7 +1154,7 @@ pub fn event_row(edge: &str, q: decode::Query) -> EventRow {
         listener: q.listener.clone(),
         proto: enum_str(&q.proto),
         client_ip: q.source_addr.clone(),
-        device: q.device.clone(),
+        device: who.device.filter(|_| !transition_only || !integrated),
         profile: q.profile.clone(),
         qname: q.qname.clone(),
         qtype: q.qtype.clone(),
@@ -1175,12 +1184,65 @@ pub fn event_row(edge: &str, q: decode::Query) -> EventRow {
         timings_json: json_str(&q.us),
         trace_json,
         edns_json: json_opt(&q.edns),
-        selected: q.selected.map(|s| s.as_str().to_string()),
+        selected: who.selected,
         attempt_id: q.attempt_id.clone(),
         publication_id: q.publication_id.and_then(|p| i64::try_from(p).ok()),
         temp_allowed: q.temp_allowed,
+        mac: device(who.mac),
+        network: device(who.network),
+        assignment: who.assignment,
+        refusal: who.refusal,
+        device_key: who.device_key,
+        ctags: who.ctags,
         transition_only,
     }
+}
+
+/// Who asked, as the `events` row of `q` keeps it: its source address and device name, how the
+/// edge chose its profile, and an integrated edge's evidence, each checked here (a value that
+/// isn't one is left out). Nothing is added from elsewhere.
+pub fn asker_of(q: &picket_api::logs::QueryRecord) -> crate::lookups::answered::Asker {
+    crate::lookups::answered::Asker {
+        client: Some(q.source_addr.clone()),
+        device: q.device.clone(),
+        selected: q.selected.map(|s| s.as_str().to_string()),
+        mac: q.mac.clone().filter(|m| picket_api::unifi::is_mac(m)),
+        network: q.network.clone().filter(|n| picket_api::unifi::is_object_id(n)),
+        assignment: q.assignment.clone().filter(|a| crate::unifi::api::is_hex64(a)),
+        refusal: q.refusal.map(|r| r.as_str().to_string()),
+        device_key: q.device_key.clone().filter(|k| valid_device_key(k)),
+        ctags: ctags_text(&q.ctags),
+    }
+}
+
+/// An edge-scoped device key as a record may carry one: `mac:` or `addr:` and a value, at most
+/// 160 bytes without control characters or surrounding whitespace.
+pub fn valid_device_key(k: &str) -> bool {
+    k.len() <= 160
+        && !k.chars().any(char::is_control)
+        && ["mac:", "addr:"]
+            .iter()
+            .any(|p| k.strip_prefix(p).is_some_and(|v| !v.is_empty() && v.trim() == v))
+}
+
+/// Most `$ctag` values a record keeps.
+pub const MAX_RECORD_CTAGS: usize = 16;
+
+/// A record's `$ctag` values as stored: sorted, distinct, space-separated; values that aren't
+/// tags (lowercase letters, digits, `_` and `-`, at most 64 bytes) are left out.
+pub fn ctags_text(tags: &[String]) -> Option<String> {
+    let set: std::collections::BTreeSet<&str> = tags
+        .iter()
+        .map(String::as_str)
+        .filter(|t| {
+            !t.is_empty()
+                && t.len() <= 64
+                && t.bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
+        })
+        .take(MAX_RECORD_CTAGS)
+        .collect();
+    (!set.is_empty()).then(|| set.into_iter().collect::<Vec<_>>().join(" "))
 }
 
 /// What storing the non-query records did.
@@ -1311,6 +1373,7 @@ fn known_event(kind: &str) -> bool {
             | event_kind::TLS_VERSION_REFUSED
             | event_kind::TLS_REFUSALS_UNLOGGED
             | event_kind::HELPER_PROTOCOL_MISMATCH
+            | event_kind::UNIFI_REDIRECT_STOP
     )
 }
 

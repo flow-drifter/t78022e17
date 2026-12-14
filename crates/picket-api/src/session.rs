@@ -180,6 +180,9 @@ pub struct Have {
     /// so core takes it as the approved edge's own; `None` while the edge has no usable key.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub secrets_key: Option<EdgeSecretsKey>,
+    /// The UniFi assignment the edge applies now (#729), by id; `None` while it applies none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub assignment: Option<String>,
 }
 
 /// An edge's secrets key, public half (decision record 0131).
@@ -364,6 +367,20 @@ pub struct Heartbeat {
     /// edge that doesn't report it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub diag_log: Option<DiagLog>,
+    /// The gateway's destination access as the helper last found it (#729); left out while
+    /// its mode is off and nothing is reported.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gateway: Option<crate::gateway::GatewayStatus>,
+    /// An integrated edge without the UniFi controller asks for a controller read (#729): a new
+    /// random id each time (at most 64 id characters; compared for equality only). It names no
+    /// device. Core asks the designated edge for a read when the id differs from the last
+    /// heartbeat's.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unifi_hint: Option<String>,
+    /// An integrated edge's UniFi network policies as applied (#729): ingress, DNS
+    /// interception and destination access per family, and each redirect's target.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub unifi_networks: Vec<crate::unifi_nat::NetworkStatus>,
 }
 
 /// Where the edge's diagnostic lines go (heartbeat `diag_log`, #248): its own, and those
@@ -666,6 +683,28 @@ pub mod condition_kind {
     /// SSD, once the spool holds none of the class's records on `data_dir` (checked each minute),
     /// or while the SSD doesn't pass (`ssd_unavailable` says so).
     pub const SPOOL_OFF_SSD: &str = "spool_off_ssd";
+    /// An integrated edge can't grant integrated access (#729): key `missing` (no assignment
+    /// yet), `expired` (its lease ended) or `unverifiable` (the clock isn't synchronised, so the
+    /// lease can't be checked). Detail `{"assignment": id?, "expires_at": s?}`.
+    pub const UNIFI_ASSIGNMENT: &str = "unifi_assignment";
+    /// The gateway's destination mode isn't in place (#729): key `unavailable` (Enforce, and the
+    /// preflight failed: no verified block, an uplink it doesn't cover, management unreachable,
+    /// the helper unreachable, an unsupported host) or `rolled_back` (management was lost under
+    /// Enforce and Picket's rules were taken out). Detail `{"mode": …, "reasons": [...]}`.
+    pub const GATEWAY_DESTINATION: &str = "gateway_destination";
+    /// The designated edge's controller read or write failed (#729): key the error code
+    /// (`unauthorized`, `tls_untrusted`, …); detail `{"detail": …}`.
+    pub const UNIFI_CONTROLLER: &str = "unifi_controller";
+    /// A client's assignment conflicts (#729): key `group:<mac>` (groups map to several
+    /// profiles, none the network's) or `tag:<mac>` (a device's tags do).
+    pub const UNIFI_ASSIGNMENT_CONFLICT: &str = "unifi_assignment_conflict";
+    /// The designated edge's port-53 NAT work needs attention (#729): key `conflict` (an
+    /// administrator's rule also handles the network's port 53), `cleanup_pending` (a rule
+    /// Picket created couldn't be removed yet, or can't be proven gone), `failed`, `unverified`
+    /// (accepted, read-back differs), `missing` (check mode found no redirect), `read_only`,
+    /// `writes_disabled` or `unsupported`. Detail `{"keys": [...]}`: the intent keys or rule
+    /// markers, at most 16.
+    pub const UNIFI_NAT: &str = "unifi_nat";
     /// A local external health drop-in file under `/run/picket-health/*.json` reported a failure,
     /// became stale past its `max_age_secs`, or could not be parsed. Key is the drop-in check name;
     /// cleared once the drop-in reports `"ok"` or is removed.
@@ -693,6 +732,21 @@ pub struct Applied {
     /// `bypass_off`, `unknown_device`, `invalid`). Only grants the object still carries.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub grants: BTreeMap<String, String>,
+    /// Each controller write of the manifest the edge acted on (#729), by write id. Only writes
+    /// the manifest still carries.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub controller_writes: BTreeMap<String, crate::unifi::WriteResult>,
+    /// The last `controller_refresh` request whose read was sent.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub controller_refresh: Option<String>,
+    /// The designated edge's NAT work (#729), by intent key: each intent of the manifest whose
+    /// generation is the config's.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub controller_nat: BTreeMap<String, crate::unifi_nat::NatResult>,
+    /// Each NAT rule Picket created that this edge found or still holds, by marker: those the
+    /// manifest listed and those not yet in it (a create core hasn't heard of).
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub controller_nat_rules: BTreeMap<String, crate::unifi_nat::NatRule>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]

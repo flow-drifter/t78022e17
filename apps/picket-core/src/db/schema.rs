@@ -77,8 +77,7 @@ pub struct Schema {
 /// Version 25 stores a lookup provider's intent (`lookup_providers.intent_json`): its typed
 /// columns hold the effective definition, refreshed at each start (#12, decision record 0220).
 /// It also stores named trust stores (`trust_stores`), which upstreams, feed providers and lookup
-/// providers reference by id (`trust_store_id`) instead of holding PEM text (#11), and the
-/// admin's networks (`networks`), which profiles, edges and settings refer to.
+/// providers reference by id (`trust_store_id`) instead of holding PEM text (#11).
 /// Version 26: a trust store records whether Mozilla's roots are trusted beside its certificates
 /// (`trust_stores.mozilla_roots`, #73), and a DNSSEC row waits for a member of the audit's group
 /// rather than an edge (`dnssec_queue.waiting_upstream`, #72).
@@ -103,9 +102,40 @@ pub struct Schema {
 /// `last_nudge_message`), and `trigger_state_json` is gone.
 /// Version 35: `crosscheck_queue` and `crosscheck_seen` are keyed by check too (#273).
 /// Version 36: edge releases name the manifest and its three executable blobs.
+/// Version 37: the UniFi integration (#729): the controller (`unifi_controller`), its reads
+/// (`unifi_reads`), each site's last complete read (`unifi_sites`), bindings of networks, client
+/// groups and device tags to profiles (`unifi_bindings`), the assignments issued to edges
+/// (`unifi_assignments`, `unifi_edge_state`) and controller writes (`unifi_writes`).
+/// Version 38: UniFi event-time topology (#729): timestamped moves (`unifi_topology`, with their
+/// addresses in `unifi_topology_ips`), the times they cover (`unifi_topology_spans`) and those
+/// they can't (`unifi_topology_gaps`), and each alert's device context at its event time
+/// (`alert_device_context`, `alert_device_neighbours`, `alert_device_parents`).
+/// Version 39: UniFi evidence is kept per controller generation (#729): issued assignments
+/// (`unifi_assignments.generation`), topology rows, spans and gaps, and alert device contexts
+/// name the generation they came from, so a new controller reusing site and object ids never
+/// joins another's. Each complete read's memberships are kept as history (`unifi_membership`),
+/// topology rows and alert contexts keep switch port labels, and the controller keeps the
+/// refresh core asks for while an edge reports an assignment conflict
+/// (`unifi_controller.refresh_id`).
+/// Version 40 retires Network Lists (#729): `networks` is gone, and a profile's
+/// `admitted_sources` hold address ranges, addresses and MACs rather than references.
+/// Version 41 keeps the device artwork digest with memberships and saved alert evidence.
+/// Version 42: UniFi network DNS redirection (#729): what integrated edges report of each
+/// network and family (`unifi_network_status`), the designated edge's port-53 NAT results
+/// (`unifi_nat_results`) and every NAT rule Picket created (`unifi_nat_rules`).
+/// Version 43: a UniFi network policy applies only as an operator confirmed it for the edge's
+/// site under the controller generation in force (`unifi_network_approvals`), and each network
+/// status row names the policy the edge reported it under (`unifi_network_status.redirect`,
+/// `ipv6`, `destination`).
+/// Version 44 tracks attempts to enrich alert context.
+/// Version 45: a membership row says whether the read listed the MAC
+/// (`unifi_membership.listed`), so retention can tell a departure from a device in no group.
+/// Version 46 records which listener each NAT verification checked.
+/// Version 47 prevents topology row ID reuse and keeps the record's original
+/// network separately from the network inferred for an alert.
 pub const CORE: Schema = Schema {
     name: "core.db",
-    version: 36,
+    version: 47,
     sql: CORE_SQL,
 };
 
@@ -629,11 +659,6 @@ CREATE TABLE trust_stores (
     name TEXT NOT NULL,
     pem TEXT NOT NULL,
     mozilla_roots INTEGER NOT NULL DEFAULT 1
-) STRICT;
-
-CREATE TABLE networks (
-    id TEXT PRIMARY KEY,
-    body_json TEXT NOT NULL
 ) STRICT;
 
 CREATE TABLE upstream_groups (
@@ -2138,6 +2163,389 @@ CREATE TABLE preset_pending (
     detail TEXT,
     created_at TEXT NOT NULL
 ) STRICT;
+
+-- UniFi (#729) ---------------------------------------------------------------------------
+-- The controller the designated edge (edge_id) reads and writes; one row at most. The API key
+-- is the secret api_key_secret names: never stored here. generation: random, new whenever the
+-- console, key, trust or designated edge changes (compared for equality only); snapshots and
+-- reads go with the old one, and bindings and writes of another generation don't apply.
+CREATE TABLE unifi_controller (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    generation TEXT NOT NULL,
+    edge_id TEXT NOT NULL,
+    url TEXT NOT NULL,
+    api_key_secret TEXT NOT NULL,
+    trust_store_id TEXT,
+    pin_sha256 TEXT,
+    writes INTEGER NOT NULL,
+    refresh_s INTEGER NOT NULL,
+    max_age_s INTEGER NOT NULL,
+    updated_at TEXT NOT NULL,
+    -- The refresh core asks the designated edge for while an integrated edge reports an
+    -- assignment conflict (one for every edge, at most one new id per unifi::CONFLICT_REFRESH_S),
+    -- and when it was set.
+    refresh_id TEXT,
+    refresh_at TEXT
+) STRICT;
+
+-- The controller reads the designated edge sent: the newest, and each a site snapshot rests
+-- on, are kept. observed_at is the edge's time, never later than received_at.
+CREATE TABLE unifi_reads (
+    read_id TEXT PRIMARY KEY,
+    edge_id TEXT NOT NULL,
+    started_at TEXT NOT NULL,
+    observed_at TEXT NOT NULL,
+    received_at TEXT NOT NULL,
+    complete INTEGER NOT NULL,
+    version TEXT,
+    role TEXT NOT NULL,
+    cap_groups INTEGER NOT NULL,
+    cap_tags INTEGER NOT NULL,
+    cap_adoption INTEGER NOT NULL,
+    cap_port_history INTEGER NOT NULL,
+    cap_nat INTEGER NOT NULL,
+    cap_writes INTEGER NOT NULL,
+    error_code TEXT,
+    error_detail TEXT
+) STRICT;
+CREATE INDEX unifi_reads_received ON unifi_reads(received_at);
+
+-- Each site's last complete read: the snapshot assignments are built from. body_json is the
+-- site's lists as read (`unifi::SiteInventory`).
+CREATE TABLE unifi_sites (
+    site_id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    descr TEXT NOT NULL,
+    read_id TEXT NOT NULL,
+    observed_at TEXT NOT NULL,
+    -- The controller's max_age_s when the read was stored: a later, longer one never revives it.
+    max_age_s INTEGER NOT NULL,
+    body_json TEXT NOT NULL
+) STRICT;
+
+-- A network, client group or device tag of an edge's site mapped to a profile, by the object's
+-- controller id (a rename keeps it). name_at_bind: the object's name when bound. A network has
+-- one profile (additional = 0) and any number of additional ones; a group or tag one profile.
+-- generation: the controller's when the binding was made or last confirmed; under another
+-- controller it doesn't apply until an operator confirms it again.
+CREATE TABLE unifi_bindings (
+    id TEXT PRIMARY KEY,
+    generation TEXT NOT NULL,
+    edge_id TEXT NOT NULL,
+    site_id TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    object_id TEXT NOT NULL,
+    profile_id TEXT NOT NULL,
+    additional INTEGER NOT NULL DEFAULT 0,
+    ctag TEXT,
+    name_at_bind TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+) STRICT;
+CREATE UNIQUE INDEX unifi_bindings_object ON unifi_bindings(edge_id, kind, object_id, profile_id);
+CREATE UNIQUE INDEX unifi_bindings_primary ON unifi_bindings(edge_id, kind, object_id) WHERE additional = 0;
+CREATE INDEX unifi_bindings_profile ON unifi_bindings(profile_id);
+
+-- The assignments core issued (`assignments/<fp>/<id>.json`), as served: assignment_id is the
+-- BLAKE3 of body_json. Kept while an edge may still fetch or report one (query-log retention
+-- after last use), for replay. generation: the controller's it was built under (the body names
+-- it too, so ids never repeat across controllers); a record joins topology only of that one.
+CREATE TABLE unifi_assignments (
+    edge_id TEXT NOT NULL,
+    assignment_id TEXT NOT NULL,
+    generation TEXT NOT NULL,
+    site_id TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    last_used_at TEXT,
+    body_json TEXT NOT NULL,
+    PRIMARY KEY (edge_id, assignment_id)
+) STRICT, WITHOUT ROWID;
+
+-- Per integrated edge: the assignment issued now with the read its lease rests on, and the one
+-- the edge last reported applying (`have.assignment`).
+CREATE TABLE unifi_edge_state (
+    edge_id TEXT PRIMARY KEY,
+    assignment_id TEXT,
+    read_id TEXT,
+    observed_at TEXT,
+    issued_at TEXT,
+    applied_id TEXT,
+    applied_at TEXT
+) STRICT;
+
+-- Per integrated edge, network and family, what the edge last reported of its network policy
+-- (#729). generation: the controller generation of the assignment the edge resolved the network
+-- from. target: the listener a redirect must reach (`ip:port`), proven answering by the edge, kept
+-- from the last report that named one, so an edge's outage keeps its NAT intent's target (queries
+-- fail closed); core uses it only under the generation in force.
+CREATE TABLE unifi_network_status (
+    edge_id TEXT NOT NULL,
+    network_id TEXT NOT NULL,
+    family TEXT NOT NULL,
+    generation TEXT NOT NULL,
+    interface TEXT,
+    ingress_reason TEXT,
+    dns_state TEXT NOT NULL,
+    dns_reason TEXT,
+    destination_state TEXT NOT NULL,
+    destination_reason TEXT,
+    target TEXT,
+    target_at TEXT,
+    reported_at TEXT NOT NULL,
+    -- The policy the edge applied when it reported this (`unifi_nat::RedirectMode`, `Ipv6Dns`,
+    -- `FwMode` as text): a report of another policy is never shown as the current one's.
+    redirect TEXT NOT NULL,
+    ipv6 TEXT NOT NULL,
+    destination TEXT NOT NULL,
+    PRIMARY KEY (edge_id, network_id, family)
+) STRICT, WITHOUT ROWID;
+
+-- Per integrated edge and network, the policy an operator confirmed through
+-- `PUT unifi/network-policies` (#729), for the site and under the controller generation it was
+-- confirmed for. The policy in the edge's settings applies only while it equals this one and the
+-- edge's site and the generation in force are these; otherwise it is suspended (the edge gets it
+-- off, and core asks the designated edge for nothing and removes none of its rules) until it is
+-- confirmed again. Only that request writes it: no other save of the edge confirms anything.
+CREATE TABLE unifi_network_approvals (
+    edge_id TEXT NOT NULL,
+    network_id TEXT NOT NULL,
+    site_id TEXT NOT NULL,
+    generation TEXT NOT NULL,
+    redirect TEXT NOT NULL,
+    ipv6 TEXT NOT NULL,
+    destination TEXT NOT NULL,
+    approved_at TEXT NOT NULL,
+    PRIMARY KEY (edge_id, network_id)
+) STRICT, WITHOUT ROWID;
+
+-- The designated edge's result for each port-53 NAT intent (`applied.controller_nat`), by the
+-- intent's key (`unifi_nat::nat_key`), with the generation it was answered under. conflicts:
+-- administrators' rule ids, space-separated.
+CREATE TABLE unifi_nat_results (
+    target TEXT,
+    intent_key TEXT PRIMARY KEY,
+    edge_id TEXT NOT NULL,
+    generation TEXT NOT NULL,
+    family TEXT NOT NULL,
+    state TEXT NOT NULL,
+    rule_id TEXT,
+    marker TEXT,
+    matched TEXT,
+    conflicts TEXT NOT NULL,
+    drift INTEGER NOT NULL,
+    error_code TEXT,
+    error_detail TEXT,
+    checked_at INTEGER NOT NULL,
+    reported_at TEXT NOT NULL
+) STRICT;
+
+-- Every port-53 NAT rule Picket created (#729), by the random marker in its description, until
+-- the designated edge reads it back as gone (`state` removed) or a person dismisses one it can't
+-- prove gone. Listed to the designated edge whatever edge reported it, so a new designated edge
+-- or a lost `state.json` orphans none. owner_edge, site_id, network_id, family: the intent it was
+-- made for (intent_key). generation: the controller generation that last proved it Picket's.
+-- reported_by: the edge that last reported it.
+CREATE TABLE unifi_nat_rules (
+    marker TEXT PRIMARY KEY,
+    intent_key TEXT NOT NULL,
+    owner_edge TEXT NOT NULL,
+    site_id TEXT NOT NULL,
+    network_id TEXT NOT NULL,
+    family TEXT NOT NULL,
+    generation TEXT NOT NULL,
+    rule_id TEXT,
+    state TEXT NOT NULL,
+    error_code TEXT,
+    error_detail TEXT,
+    reported_by TEXT NOT NULL,
+    first_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+) STRICT;
+
+-- Controller writes requested from the UI, listed in the designated edge's manifest while
+-- `requested` and younger than the write lifetime; then `accepted`, `verified` or `failed` as
+-- the edge reports, and `verified` once a complete read shows it. op_json: the `unifi::WriteOp`.
+CREATE TABLE unifi_writes (
+    write_id TEXT PRIMARY KEY,
+    -- The controller generation it was asked under: listed and verified only under that one.
+    generation TEXT NOT NULL,
+    site_id TEXT NOT NULL,
+    edge_id TEXT NOT NULL,
+    op_kind TEXT NOT NULL,
+    target TEXT NOT NULL,
+    op_json TEXT NOT NULL,
+    requested_at TEXT NOT NULL,
+    state TEXT NOT NULL,
+    error_code TEXT,
+    error_detail TEXT,
+    created_object TEXT,
+    reported_at TEXT,
+    -- When the edge made it, by the edge's clock (the clock its reads are dated by), Unix seconds.
+    written_at INTEGER,
+    -- The complete read that first showed the write's effect, started after it was made.
+    verified_read_id TEXT,
+    verified_observed_at TEXT
+) STRICT;
+CREATE INDEX unifi_writes_requested ON unifi_writes(requested_at);
+
+-- Where each client and UniFi device of a site was attached, and from when (#729): one row per
+-- change, from the designated edge's snapshots and the controller's history. at: at_ms as a
+-- timestamp, for retention, which keeps each MAC's last row and last snapshot before the
+-- query-log window (its state at the window's start) while it is still in use there.
+-- event_key: the edge's key, unique per site. generation: the controller's the batch was read
+-- under; every join and retention pass stays within one.
+-- id: never reused, so addresses retention has yet to remove with their row never join a new one.
+CREATE TABLE unifi_topology (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    generation TEXT NOT NULL,
+    site_id TEXT NOT NULL,
+    event_key TEXT NOT NULL,
+    at_ms INTEGER NOT NULL,
+    at TEXT NOT NULL,
+    mac TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    source TEXT NOT NULL,
+    device INTEGER NOT NULL,
+    name TEXT,
+    network_id TEXT,
+    wired INTEGER,
+    switch_mac TEXT,
+    port INTEGER,
+    ap_mac TEXT,
+    essid TEXT,
+    clock_ahead INTEGER NOT NULL,
+    received_at TEXT NOT NULL,
+    -- The switch port's label the read gave (snapshots only).
+    port_name TEXT
+) STRICT;
+CREATE UNIQUE INDEX unifi_topology_key ON unifi_topology(generation, site_id, event_key);
+CREATE INDEX unifi_topology_mac ON unifi_topology(generation, site_id, mac, at_ms);
+CREATE INDEX unifi_topology_port ON unifi_topology(generation, site_id, switch_mac, port, at_ms) WHERE switch_mac IS NOT NULL;
+CREATE INDEX unifi_topology_at ON unifi_topology(at);
+
+-- The addresses a snapshot row saw the MAC use (deleted with their row).
+CREATE TABLE unifi_topology_ips (
+    topology_id INTEGER NOT NULL,
+    ip TEXT NOT NULL,
+    PRIMARY KEY (topology_id, ip)
+) STRICT, WITHOUT ROWID;
+CREATE INDEX unifi_topology_ips_ip ON unifi_topology_ips(ip);
+
+-- Each client's client groups and each UniFi device's tags as a site's complete reads listed
+-- them (#729), one row per change by MAC and generation, kept apart from the topology. objects:
+-- the ids, sorted, space-separated; empty when in none or no longer listed. listed: 0 when the
+-- read no longer listed the MAC. at: at_ms as a timestamp, for retention, which keeps each
+-- MAC's last row before the query-log window while it is still listed or changes in it.
+CREATE TABLE unifi_membership (
+    id INTEGER PRIMARY KEY,
+    generation TEXT NOT NULL,
+    site_id TEXT NOT NULL,
+    mac TEXT NOT NULL,
+    at_ms INTEGER NOT NULL,
+    at TEXT NOT NULL,
+    read_id TEXT NOT NULL,
+    objects TEXT NOT NULL,
+    icon TEXT,
+    listed INTEGER NOT NULL
+) STRICT;
+CREATE INDEX unifi_membership_mac ON unifi_membership(generation, site_id, mac, at_ms);
+CREATE INDEX unifi_membership_at ON unifi_membership(at);
+
+-- Times a site's topology is complete for: the controller history read in full, and snapshots
+-- at most unifi::SNAPSHOT_GAP_MS apart. to_at: to_ms as a timestamp, for retention.
+CREATE TABLE unifi_topology_spans (
+    id INTEGER PRIMARY KEY,
+    generation TEXT NOT NULL,
+    site_id TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    from_ms INTEGER NOT NULL,
+    to_ms INTEGER NOT NULL,
+    to_at TEXT NOT NULL
+) STRICT;
+CREATE INDEX unifi_topology_spans_site ON unifi_topology_spans(generation, site_id, kind, to_ms);
+
+-- Times the designated edge reported it couldn't read (truncated, unsupported, backfill_bound).
+CREATE TABLE unifi_topology_gaps (
+    id INTEGER PRIMARY KEY,
+    generation TEXT NOT NULL,
+    site_id TEXT NOT NULL,
+    from_ms INTEGER NOT NULL,
+    to_ms INTEGER NOT NULL,
+    to_at TEXT NOT NULL,
+    reason TEXT NOT NULL
+) STRICT;
+CREATE INDEX unifi_topology_gaps_site ON unifi_topology_gaps(generation, site_id, to_ms);
+
+-- The device context of the record that raised an alert, worked out at the record's time and
+-- kept with the alert, so it outlives the topology history. identity: how the MAC is known
+-- (observed on ingress, inferred from an address, unknown); location: observed, stale or
+-- unknown; flags: space-separated (gap, address_reused, clock_ambiguous, disconnected,
+-- neighbours_truncated). enrich_until: while the location is unknown or stale, a later topology
+-- batch may still fill it from evidence at or before at_ms.
+CREATE TABLE alert_device_context (
+    alert_id INTEGER PRIMARY KEY,
+    edge_id TEXT NOT NULL,
+    -- The controller generation of the assignment the record names; null with site_id.
+    generation TEXT,
+    site_id TEXT,
+    at TEXT NOT NULL,
+    at_ms INTEGER NOT NULL,
+    record_id TEXT NOT NULL,
+    source_addr TEXT NOT NULL,
+    mac TEXT,
+    device_key TEXT,
+    -- The network shown: the record's, else the located row's.
+    network_id TEXT,
+    -- The record's own network, which a later re-check of an inferred identity filters by.
+    record_network_id TEXT,
+    assignment_id TEXT,
+    profile_id TEXT,
+    selected TEXT,
+    refusal TEXT,
+    ctags TEXT,
+    identity TEXT NOT NULL,
+    location TEXT NOT NULL,
+    name TEXT,
+    device INTEGER,
+    wired INTEGER,
+    switch_mac TEXT,
+    port INTEGER,
+    port_name TEXT,
+    ap_mac TEXT,
+    essid TEXT,
+    located_at_ms INTEGER,
+    gap_reason TEXT,
+    flags TEXT NOT NULL,
+    enrich_until_ms INTEGER,
+    enrich_attempts INTEGER NOT NULL DEFAULT 0,
+    resolved_at TEXT NOT NULL,
+    -- The device's client groups (or tags) at the time, space-separated, and the read's time.
+    membership TEXT NOT NULL DEFAULT '',
+    membership_at_ms INTEGER,
+    icon TEXT
+) STRICT;
+CREATE INDEX alert_device_context_enrich ON alert_device_context(generation, site_id, enrich_attempts, at_ms) WHERE enrich_until_ms IS NOT NULL;
+
+-- The devices that shared the alert device's port at its time, at most unifi::MAX_NEIGHBOURS.
+CREATE TABLE alert_device_neighbours (
+    alert_id INTEGER NOT NULL,
+    mac TEXT NOT NULL,
+    name TEXT,
+    device INTEGER NOT NULL,
+    PRIMARY KEY (alert_id, mac)
+) STRICT, WITHOUT ROWID;
+
+-- The controller-reported uplinks above it at its time, nearest first (depth 1), at most
+-- unifi::MAX_PARENTS.
+CREATE TABLE alert_device_parents (
+    alert_id INTEGER NOT NULL,
+    depth INTEGER NOT NULL,
+    mac TEXT NOT NULL,
+    name TEXT,
+    port INTEGER,
+    port_name TEXT,
+    PRIMARY KEY (alert_id, depth)
+) STRICT, WITHOUT ROWID;
 "#;
 
 /// `metrics.db`'s tables and indexes.
@@ -2197,6 +2605,9 @@ mod tests {
     const CORE_TABLES: &[&str] = &[
         "activation_query_bounds",
         "activation_windows",
+        "alert_device_context",
+        "alert_device_neighbours",
+        "alert_device_parents",
         "alert_evidence",
         "alert_evidence_answers",
         "alert_evidence_counts",
@@ -2274,7 +2685,6 @@ mod tests {
         "lookup_verdicts",
         "manual_files",
         "metric_outbox",
-        "networks",
         "policy_drops",
         "preset_pending",
         "profiles",
@@ -2294,6 +2704,22 @@ mod tests {
         "trial_pending",
         "trust_stores",
         "ui_account",
+        "unifi_assignments",
+        "unifi_bindings",
+        "unifi_controller",
+        "unifi_edge_state",
+        "unifi_membership",
+        "unifi_nat_results",
+        "unifi_nat_rules",
+        "unifi_network_approvals",
+        "unifi_network_status",
+        "unifi_reads",
+        "unifi_sites",
+        "unifi_topology",
+        "unifi_topology_gaps",
+        "unifi_topology_ips",
+        "unifi_topology_spans",
+        "unifi_writes",
         "upstream_groups",
         "upstreams",
         "verdict_set_blobs",

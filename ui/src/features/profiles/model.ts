@@ -4,7 +4,7 @@
 // list, who a profile reaches, and how far a trial's figures can be trusted.
 import type { Provenance } from "@/components/patterns/setting-field";
 import type { DataValue } from "@/components/patterns/data-state";
-import type { BundleDef, BundleStatus, ClientDef, ConfigChange, ListenerDef, LookupProviderDef, ProfileDef, ResolvedView, SeenDevice, SourceRef } from "@/api/types";
+import type { BundleDef, BundleStatus, ClientDef, ConfigChange, ListenerDef, LookupProviderDef, ProfileDef, ResolvedView, SeenDevice } from "@/api/types";
 import { formatNumber, parseDuration } from "@/lib/format";
 import { isProfileId, profileIdFromName } from "@/lib/ids";
 import { deepEqual } from "@/lib/merge";
@@ -12,7 +12,6 @@ import { schemaDefault } from "@/lib/provenance";
 import { BLOCK_RESPONSE, CATEGORY, FW_GRANULARITY, FW_CONFIRM, FW_ON_FULL, LOOKUP_TIMING, PRIVATE_REVERSE, QUERY_LOG, RESPONSE_CHECKS, label } from "@/lib/terms";
 import { escapeControl } from "@/lib/text";
 import { devicesUsingProfile } from "@/features/devices/protection";
-import { isClientRef } from "@/features/networks/model";
 import { isIpv4Address, isIpv6Address } from "@/features/network/addresses";
 
 export const PROFILE_SCHEMA = "ProfileDef";
@@ -46,8 +45,7 @@ export interface ProfileValues {
   private_reverse: string;
   response_checks: string;
   ttl: { min: number | null; max: number | null };
-  /** Networks and client entries, as references (decision record 0220, "Networks"). */
-  admitted_sources: SourceRef[];
+  admitted_sources: string[];
   browser_list: { enabled: boolean };
   /**
    * The behaviour the profile sets here (#71, core's `config::profile_live`), by intent path
@@ -184,7 +182,7 @@ export function valuesOf(p: Partial<ProfileDef> | undefined, overrides: readonly
     private_reverse: p?.private_reverse ?? d.private_reverse,
     response_checks: p?.response_checks ?? d.response_checks,
     ttl: { min: ttl.min ?? 0, max: ttl.max ?? 300 },
-    admitted_sources: (p?.admitted_sources ?? d.admitted_sources).map((r) => ({ ...r })),
+    admitted_sources: [...(p?.admitted_sources ?? d.admitted_sources)],
     browser_list: { enabled: p?.browser_list?.enabled ?? false },
     $overrides: [...overrides].sort((a, b) => a.localeCompare(b)),
   };
@@ -253,10 +251,10 @@ export const FIELDS = {
   trial_bundles: { label: "Bundles on trial", tab: "protection", section: "trial" },
   lookup_providers: { label: "Lookup providers", tab: "protection", section: "lookups" },
   before_answer_budget_ms: { label: "Lookup time budget", tab: "protection", section: "lookups" },
-  "block_response.type": { label: "Blocked reply", tab: "settings", section: "blocked" },
-  "block_response.ipv4": { label: "IPv4 address", tab: "settings", section: "blocked" },
-  "block_response.ipv6": { label: "IPv6 address", tab: "settings", section: "blocked" },
-  "block_response.ttl": { label: "Blocked reply lifetime", tab: "settings", section: "blocked" },
+  "block_response.type": { label: "Blocked reply", tab: "protection", section: "blocked" },
+  "block_response.ipv4": { label: "IPv4 address", tab: "protection", section: "blocked" },
+  "block_response.ipv6": { label: "IPv6 address", tab: "protection", section: "blocked" },
+  "block_response.ttl": { label: "Blocked reply lifetime", tab: "protection", section: "blocked" },
   "temporary_allows.self_service": { label: "Temporary allows", tab: "settings", section: "allows" },
   "temporary_allows.ips": { label: "Allow addresses too", tab: "settings", section: "allows" },
   "temporary_allows.max_duration": { label: "Longest allow", tab: "settings", section: "allows" },
@@ -348,16 +346,6 @@ const SAY: Record<string, (def: never) => string> = {
   "browser_list.enabled": (d: boolean) => onOff(d),
 };
 
-/** The built-in networks' names, for a reference read without the networks at hand. */
-const BUILT_IN_NAMES: Record<string, string> = { everyone: "Everyone", private: "Private networks", "this-machine": "This machine" };
-
-/** A reference in words: a built-in network by its name, another network by its id, a client entry as such. */
-export function refWords(r: SourceRef): string {
-  if (isClientRef(r)) return `client ${escapeControl(r.client)}`;
-  const builtIn = Object.hasOwn(BUILT_IN_NAMES, r.network) ? BUILT_IN_NAMES[r.network] : undefined;
-  return builtIn ?? escapeControl(r.network);
-}
-
 /** A duration as core writes it (`1d`, `90m`), in words. */
 export function durationWords(d: string | null | undefined): string {
   const m = /^(\d+)([smhd])$/.exec(d ?? "");
@@ -396,7 +384,7 @@ export function valueWords(path: string, v: ProfileValues): string {
   const say = SAY[path];
   if (path === "traffic_alerts.lookup_providers") return value === null ? "every security lookup provider" : (value as string[]).length ? (value as string[]).map(escapeControl).join(", ") : "none";
   if (path === "forward_zones") return (value as string[]).length ? (value as string[]).map(escapeControl).join(", ") : "no forward zone";
-  if (path === "admitted_sources") return (value as SourceRef[]).length ? (value as SourceRef[]).map(refWords).join(", ") : "no one";
+  if (path === "admitted_sources") return (value as string[]).length ? (value as string[]).map(escapeControl).join(", ") : "no one";
   if (value === null || value === undefined) return "—";
   if (say) return say(value as never);
   return typeof value === "string" || typeof value === "number" || typeof value === "boolean" ? String(value) : JSON.stringify(value);
@@ -542,9 +530,9 @@ export function validateProfile(v: ProfileValues, ctx: CheckContext): Record<str
 /** What core would warn about, said beside the setting before saving. */
 export function profileWarnings(v: ProfileValues): Record<string, string> {
   const out: Record<string, string> = {};
-  if (v.admitted_sources.length === 0) out.sources = "No source is admitted: this profile answers no one.";
+  if (v.admitted_sources.length === 0) out.sources = "This profile admits no sources on standalone edges.";
   if (v.block_response.type === "custom_ip" && v.firewall.add_entries)
-    out.blocked = "Blocked answers open no firewall entry. Where an edge's firewall enforces, devices reach the block page's host only if it is on their own subnet or in the edge's static allow list.";
+    out.blocked = "Blocked answers open no firewall entry. Check that clients can reach the block page locally or through a permanent exception in the network firewall.";
   else if ((v.block_response.ttl ?? 0) > 890) out.blocked = "Edges hold a blocked reply for at most 890 seconds: a longer lifetime is cut to that.";
   // An entry is confirmed until the answer's lifetime plus the grace. A device asks again as the
   // lifetime runs out, for an answer it may keep up to the longest lifetime: the entry covers

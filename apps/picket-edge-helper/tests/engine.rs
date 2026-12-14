@@ -18,15 +18,15 @@ use std::time::Duration;
 
 use common::*;
 use picket_api::edge_config::FwMode;
-use picket_api::helper::{ApplyRequest, sets};
-use picket_edge_helper::backend::{Backend, SetOp};
-use picket_edge_helper::engine::{Engine, Mode, SETS};
+use picket_api::helper::{IfName, sets};
+use picket_edge_helper::backend::{Backend, SetOp, kernel_set};
+use picket_edge_helper::engine::{Engine, Mode, kernel_sets};
 use picket_edge_helper::fake::FakeBackend;
-use picket_edge_helper::ipset::Elem;
+use picket_edge_helper::ipset::{CreateSpec, Elem};
 use picket_edge_helper::iptables::layout::{DNS6, FWD, MON};
 use picket_edge_helper::iptables::plan::chain_rules;
 use picket_edge_helper::iptables::{ExecError, Family, Platform, TableName};
-use picket_edge_helper::rules::{RULES_FILE, RulesFile, STATIC_MAX};
+use picket_edge_helper::rules::{RULES_FILE, RulesFile};
 use picket_edge_helper::shared::Shared;
 use picket_edge_helper::snapshot::{self, SNAP_FILE};
 
@@ -40,30 +40,124 @@ fn ip(s: &str) -> std::net::IpAddr {
 
 #[test]
 fn startup_creates_sets_and_chains() {
-    let g = unifi("filter-block-all-reject.rules");
-    assert_eq!(g.b.st().created.len(), 8);
-    for d in &SETS {
+    let mut g = unifi("filter-block-all-reject.rules");
+    // Without rules only the global sets: per-device ones belong to protected interfaces.
+    assert_eq!(g.b.st().created.len(), 2);
+    for (d, i) in kernel_sets(&[]) {
+        assert!(i.is_none());
         let h = g.b.ipset_header(d.name).unwrap().unwrap();
         assert_eq!(h.maxelem, Some(d.maxelem));
     }
-    let h = g.b.ipset_header(sets::PICKET4).unwrap().unwrap();
-    assert_eq!(
-        (h.type_name.as_str(), h.timeout, h.maxelem),
-        ("hash:net,net", Some(300), Some(262_144))
-    );
+    assert!(g.b.ipset_header(sets::PICKET4).unwrap().is_none());
     assert_eq!(
         g.b.ipset_header(sets::PICKET_G6).unwrap().unwrap().type_name,
         "hash:ip"
     );
-    assert_eq!(g.b.ipset_header(sets::STATIC4).unwrap().unwrap().timeout, None);
+    g.apply(&lan());
+    // One per-device set per protected interface and family.
+    for iface in ["br0", "br10"] {
+        for v4 in [true, false] {
+            let h = g.b.ipset_header(&pair(v4, iface)).unwrap().unwrap();
+            assert_eq!(
+                (h.type_name.as_str(), h.timeout, h.maxelem),
+                ("hash:net,net", Some(300), Some(262_144))
+            );
+        }
+    }
+    assert!(
+        g.b.ipset_header(sets::PICKET4).unwrap().is_none(),
+        "no set for every interface"
+    );
     for f in [Family::V4, Family::V6] {
-        assert_eq!(g.chain(f, FWD), chain_rules(f, FWD));
-        assert_eq!(g.chain(f, MON), chain_rules(f, MON));
+        assert_eq!(g.chain(f, FWD), chain_rules(f, FWD, &lan_pairs()));
+        assert_eq!(g.chain(f, MON), chain_rules(f, MON, &lan_pairs()));
     }
     assert_eq!(
-        g.chain(Family::V6, FWD)[4],
-        "-m set --match-set picket6 src,dst -j ACCEPT"
+        g.chain(Family::V6, FWD)[2..4],
+        [
+            "-i br0 -m set --match-set picket6-br0 src,dst -j ACCEPT",
+            "-i br10 -m set --match-set picket6-br10 src,dst -j ACCEPT",
+        ]
     );
+}
+
+#[test]
+fn per_device_sets_follow_the_protected_interfaces() {
+    let mut g = unifi("filter-block-all-reject.rules");
+    g.apply(&lan());
+    g.b.ipset_add(&[SetOp {
+        ingress: Some(ifn("br10")),
+        set: sets::PICKET4,
+        elem: Elem::host_pair(ip("192.168.10.5"), ip("1.1.1.1")),
+        timeout: Some(100),
+    }]);
+    assert_eq!(g.b.members(&pair(true, "br10")).len(), 1);
+    assert!(
+        g.b.members(&pair(true, "br0")).is_empty(),
+        "only br10's set holds it"
+    );
+    // br10 goes off: its chain rules go, then its sets with whatever they held.
+    let r = g.apply(&req(&[("br0", FwMode::Enforce), ("br10", FwMode::Off)]));
+    assert!(r.rules_ok, "{r:?}");
+    for v4 in [true, false] {
+        assert!(g.b.ipset_header(&pair(v4, "br10")).unwrap().is_none());
+        assert!(g.b.ipset_header(&pair(v4, "br0")).unwrap().is_some());
+    }
+    assert_eq!(
+        g.chain(Family::V4, FWD),
+        chain_rules(Family::V4, FWD, &[ifn("br0")])
+    );
+    // Back to monitor: a fresh, empty set; the entry it had doesn't come back. A newly
+    // protected interface's set isn't a recreated one: the edge has nothing to re-send for it.
+    let _ = g.take_events();
+    g.apply(&lan());
+    assert!(g.b.members(&pair(true, "br10")).is_empty());
+    assert!(
+        g.take_events()
+            .repaired
+            .is_none_or(|r| r.recreated_sets.is_empty())
+    );
+    // An entry for an interface without a set is refused, never put in another one's.
+    let r = g.b.ipset_add(&[SetOp {
+        ingress: Some(ifn("br20")),
+        set: sets::PICKET4,
+        elem: Elem::host_pair(ip("192.168.10.5"), ip("1.1.1.1")),
+        timeout: Some(100),
+    }]);
+    assert!(r[0].as_ref().is_err_and(|e| e.is_no_set()));
+}
+
+#[test]
+fn reactivating_an_interface_after_interrupted_cleanup_starts_empty() {
+    let mut g = unifi("filter-block-all-reject.rules");
+    assert!(g.apply(&lan()).rules_ok);
+    for iface in ["br0", "br10"] {
+        assert!(
+            g.b.ipset_add(&[SetOp {
+                ingress: Some(ifn(iface)),
+                set: sets::PICKET4,
+                elem: Elem::host_pair(ip("192.0.2.8"), ip("203.0.113.1")),
+                timeout: Some(100),
+            }])[0]
+                .is_ok()
+        );
+    }
+
+    // A crash after saving the new policy but before removing the old kernel sets.
+    let file = RulesFile {
+        version: RulesFile::VERSION,
+        disabled: false,
+        dns_bypass: false,
+        apply: Some(req(&[("br0", FwMode::Enforce)])),
+    };
+    g.b.st()
+        .files
+        .insert(RULES_FILE.into(), serde_json::to_vec(&file).unwrap());
+    let mut restarted = Engine::new(g.b.clone(), Shared::new(), Platform::Unifi);
+    restarted.startup();
+    assert!(restarted.apply(&lan()).unwrap().rules_ok);
+    assert_eq!(g.b.members(&pair(true, "br0")).len(), 1);
+    assert!(g.b.members(&pair(true, "br10")).is_empty());
 }
 
 #[test]
@@ -75,8 +169,9 @@ fn startup_while_disabled_creates_no_set_and_no_rule() {
         &fx("filter-block-all-reject.rules"),
     );
     let file = RulesFile {
-        version: 1,
+        version: RulesFile::VERSION,
         disabled: true,
+        dns_bypass: false,
         apply: Some(lan()),
     };
     b.st()
@@ -111,34 +206,31 @@ fn temporary_files_are_deleted_at_start() {
 #[test]
 fn oversized_rules_json_is_not_trusted() {
     let b = Arc::new(FakeBackend::new());
-    let statics: Vec<String> = (0..=STATIC_MAX)
-        .map(|i| format!("10.{}.{}.{}", i >> 16, (i >> 8) & 255, i & 255))
+    let many: Vec<(String, FwMode)> = (0..=picket_edge_helper::rules::MAX_INTERFACES)
+        .map(|i| (format!("br{i}"), FwMode::Enforce))
         .collect();
+    let many: Vec<(&str, FwMode)> = many.iter().map(|(n, m)| (n.as_str(), *m)).collect();
     let file = RulesFile {
-        version: 1,
+        version: RulesFile::VERSION,
         disabled: false,
-        apply: Some(ApplyRequest {
-            always_reachable: statics,
-            ..lan()
-        }),
+        dns_bypass: false,
+        apply: Some(req(&many)),
     };
     b.st()
         .files
         .insert(RULES_FILE.into(), serde_json::to_vec(&file).unwrap());
     let mut e = Engine::new(b.clone(), Shared::new(), Platform::Debian);
     e.startup();
-    assert!(e.desired().static4.is_empty());
-    assert!(b.members(sets::STATIC4).is_empty());
+    assert!(e.desired().interfaces.is_empty());
 }
 
 // ---- snapshot ----------------------------------------------------------------------------------
 
 /// Writes a snapshot at the backend's current time holding these entries.
+/// Writes a snapshot holding these entries; the per-device ones as granted on br0.
 fn snapshot_with(b: &Arc<FakeBackend>, entries: &[(&'static str, Option<&str>, &str, u32)]) {
     let tmp = FakeBackend::new();
-    for d in &SETS {
-        tmp.ipset_create(&d.spec()).unwrap();
-    }
+    create_sets(&tmp, &[ifn("br0")]);
     for (set, src, dst, t) in entries {
         let elem = match src {
             Some(s) => Elem::host_pair(ip(s), ip(dst)),
@@ -146,6 +238,7 @@ fn snapshot_with(b: &Arc<FakeBackend>, entries: &[(&'static str, Option<&str>, &
         };
         assert!(
             tmp.ipset_add(&[SetOp {
+                ingress: src.map(|_| ifn("br0")),
                 set,
                 elem,
                 timeout: Some(*t)
@@ -154,9 +247,33 @@ fn snapshot_with(b: &Arc<FakeBackend>, entries: &[(&'static str, Option<&str>, &
         );
     }
     tmp.st().wall_ms = b.st().wall_ms;
-    snapshot::write(&tmp).unwrap();
+    snapshot::write(&tmp, &[ifn("br0")]).unwrap();
     let bytes = tmp.st().files[SNAP_FILE].clone();
     b.st().files.insert(SNAP_FILE.into(), bytes);
+}
+
+/// Creates every kernel set of Picket's for these protected interfaces.
+fn create_sets(b: &FakeBackend, pairs: &[IfName]) {
+    for (d, i) in kernel_sets(pairs) {
+        b.ipset_create(&CreateSpec {
+            name: kernel_set(d.name, i.as_ref()).into_owned(),
+            ..d.spec()
+        })
+        .unwrap();
+    }
+}
+
+/// Saved rules protecting br0, as before a reboot.
+fn rules_on_br0(b: &Arc<FakeBackend>) {
+    let file = RulesFile {
+        version: RulesFile::VERSION,
+        disabled: false,
+        dns_bypass: false,
+        apply: Some(req(&[("br0", FwMode::Enforce)])),
+    };
+    b.st()
+        .files
+        .insert(RULES_FILE.into(), serde_json::to_vec(&file).unwrap());
 }
 
 fn boot(b: &Arc<FakeBackend>) -> Engine<FakeBackend> {
@@ -180,9 +297,10 @@ fn snapshot_restored_after_reboot_with_elapsed_time() {
     // 20 s of downtime by the clock, uptime 35 s (the larger counts), as after a reboot.
     b.st().wall_ms += 20_000;
     b.st().uptime = Some(Duration::from_secs(35));
+    rules_on_br0(&b);
     boot(&b);
     assert_eq!(
-        b.members(sets::PICKET4),
+        b.members(&pair(true, "br0")),
         vec![(
             Elem::host_pair(ip("192.168.1.10"), ip("93.184.216.34")),
             Some(265)
@@ -193,7 +311,7 @@ fn snapshot_restored_after_reboot_with_elapsed_time() {
         vec![(Elem::ip(ip("1.1.1.1")), Some(65))]
     );
     assert_eq!(
-        b.members(sets::PICKET6),
+        b.members(&pair(false, "br0")),
         vec![(Elem::host_pair(ip("fd00::10"), ip("2001:db8::1")), Some(5))]
     );
     assert!(
@@ -239,9 +357,7 @@ fn snapshot_not_restored_when_clock_is_earlier() {
 fn snapshot_not_restored_after_a_helper_restart() {
     // The kernel's sets survived (a helper restart, not a reboot): they are newer.
     let b = Arc::new(FakeBackend::new());
-    for d in &SETS {
-        b.ipset_create(&d.spec()).unwrap();
-    }
+    create_sets(&b, &[ifn("br0")]);
     snapshot_with(&b, &[(sets::PICKET_G4, None, "1.1.1.1", 100)]);
     boot(&b);
     assert!(b.members(sets::PICKET_G4).is_empty());
@@ -285,9 +401,7 @@ fn restore_env(n: u32, t: u32, uptime: u64) -> Arc<FakeBackend> {
         .map(|d| (sets::PICKET_G4, None, d.as_str(), t))
         .collect();
     snapshot_with(&b, &entries);
-    for d in &SETS {
-        b.ipset_create(&d.spec()).unwrap();
-    }
+    create_sets(&b, &[ifn("br0")]);
     b.st().uptime = Some(Duration::from_secs(uptime));
     b
 }
@@ -298,7 +412,7 @@ fn snapshot_retries_entries_a_transport_failure_left_unsent() {
     // on the retry.
     let b = restore_env(600, 30, 0);
     b.st().add_ctl_cuts.push_back(100);
-    let r = snapshot::restore(&*b, &[sets::PICKET_G4]).unwrap();
+    let r = snapshot::restore(&*b, &[(sets::PICKET_G4, None)]).unwrap();
     assert_eq!((r.restored, r.skipped, r.failed), (600, 0, 0));
     assert_eq!(b.members(sets::PICKET_G4).len(), 600);
 }
@@ -315,13 +429,11 @@ fn snapshot_retry_skips_entries_that_ran_out_meanwhile() {
             (sets::PICKET_G4, None, "2.2.2.2", 12),
         ],
     );
-    for d in &SETS {
-        b.ipset_create(&d.spec()).unwrap();
-    }
+    create_sets(&b, &[ifn("br0")]);
     b.st().uptime = Some(Duration::from_secs(5));
     b.st().add_ctl_delay = Duration::from_secs(8);
     b.st().add_ctl_cuts.push_back(0);
-    let r = snapshot::restore(&*b, &[sets::PICKET_G4]).unwrap();
+    let r = snapshot::restore(&*b, &[(sets::PICKET_G4, None)]).unwrap();
     assert_eq!((r.restored, r.skipped, r.failed), (1, 1, 0));
     assert_eq!(
         b.members(sets::PICKET_G4),
@@ -337,7 +449,7 @@ fn snapshot_persistent_transport_failure_is_reported_once() {
     b.st().ctl_write_fail.push(sets::PICKET_G4.into());
     b.st().add_ctl_delay = Duration::from_secs(1);
     let start = b.mono();
-    let r = snapshot::restore(&*b, &[sets::PICKET_G4]).unwrap();
+    let r = snapshot::restore(&*b, &[(sets::PICKET_G4, None)]).unwrap();
     assert_eq!((r.restored, r.skipped, r.failed), (0, 0, 600));
     assert_eq!(b.mono() - start, Duration::from_secs(3), "three add calls");
     assert!(b.members(sets::PICKET_G4).is_empty());
@@ -347,6 +459,7 @@ fn snapshot_persistent_transport_failure_is_reported_once() {
 fn shutdown_writes_remaining_timeouts() {
     let mut g = unifi("filter-block-all-reject.rules");
     g.b.ipset_add(&[SetOp {
+        ingress: None,
         set: sets::PICKET_G4,
         elem: Elem::ip(ip("9.9.9.9")),
         timeout: Some(120),
@@ -368,187 +481,13 @@ fn shutdown_writes_remaining_timeouts() {
 // ---- apply ---------------------------------------------------------------------------------------
 
 #[test]
-fn apply_makes_static_and_exempt_sets_match_exactly() {
-    let mut g = unifi("filter-block-all-reject.rules");
-    let mut r = lan();
-    r.always_reachable = vec![
-        "192.168.1.5".into(),
-        "10.0.0.0/8".into(),
-        "0.0.0.0/0".into(),
-        "fd00::/8".into(),
-    ];
-    r.exempt = vec!["192.168.1.50/32".into()];
-    let resp = g.apply(&r);
-    assert!(resp.ok && resp.rules_ok, "{resp:?}");
-    let s4: Vec<String> =
-        g.b.members(sets::STATIC4)
-            .iter()
-            .map(|(e, _)| format!("{}/{}", e.ip, e.cidr.unwrap()))
-            .collect();
-    assert_eq!(
-        s4,
-        vec!["0.0.0.0/1", "10.0.0.0/8", "128.0.0.0/1", "192.168.1.5/32"]
-    );
-    assert_eq!(g.b.members(sets::STATIC6).len(), 1);
-    assert_eq!(g.b.members(sets::EXEMPT4).len(), 1);
-    // Unlisted entries are deleted.
-    r.always_reachable = vec!["10.0.0.0/8".into()];
-    r.exempt = vec![];
-    g.apply(&r);
-    assert_eq!(g.b.members(sets::STATIC4).len(), 1);
-    assert!(g.b.members(sets::STATIC6).is_empty());
-    assert!(g.b.members(sets::EXEMPT4).is_empty());
-    // Persisted in normalised form.
-    let file: RulesFile = serde_json::from_slice(&g.b.st().files[RULES_FILE]).unwrap();
-    assert_eq!(
-        file.apply.unwrap().always_reachable,
-        vec!["10.0.0.0/8".to_string()]
-    );
-}
-
-fn nets(b: &FakeBackend, set: &str) -> Vec<String> {
-    b.members(set)
-        .iter()
-        .map(|(e, _)| format!("{}/{}", e.ip, e.cidr.unwrap()))
-        .collect()
-}
-
-/// #175: an exemption replaced by another keeps the set's entry count. A read of the set that
-/// fails during that `apply` must not let the next pass take the matching count for matching
-/// members: the set stays pending, and is compared at every pass, until a comparison succeeds.
-#[test]
-fn a_failed_read_keeps_a_replaced_exemption_pending_until_the_members_are_compared() {
-    let mut g = unifi("filter-block-all-reject.rules");
-    let mut r = lan();
-    r.exempt = vec!["192.168.1.50/32".into()];
-    r.always_reachable = vec!["10.0.0.0/8".into()];
-    assert!(g.apply(&r).rules_ok);
-    assert_eq!(nets(&g.b, sets::EXEMPT4), ["192.168.1.50/32"]);
-
-    // The exemption is replaced by another (one member before, one after) while the set can't
-    // be read.
-    g.b.st().list_fail.push(sets::EXEMPT4.into());
-    r.exempt = vec!["192.168.1.60/32".into()];
-    let resp = g.apply(&r);
-    assert!(!resp.rules_ok, "{resp:?}");
-    assert!(
-        resp.pending
-            .iter()
-            .any(|p| p.starts_with("entries:picket-exempt4:")),
-        "{resp:?}"
-    );
-    assert_eq!(
-        nets(&g.b, sets::EXEMPT4),
-        ["192.168.1.50/32"],
-        "the old one is still in"
-    );
-
-    // The next re-assert still can't read it: not healthy, though the count matches.
-    g.b.advance(Duration::from_secs(2));
-    let rep = g.e.pass(Mode::Reassert);
-    assert!(!rep.rules_ok, "{rep:?}");
-    assert!(!g.shared.snapshot().rules_ok);
-
-    // Once the read works, the very next pass (not the next full check) replaces the member.
-    g.b.st().list_fail.clear();
-    g.b.advance(Duration::from_secs(2));
-    let rep = g.e.pass(Mode::Reassert);
-    assert_eq!(nets(&g.b, sets::EXEMPT4), ["192.168.1.60/32"]);
-    assert!(rep.rules_ok, "{rep:?}");
-    assert!(g.shared.snapshot().rules_ok);
-}
-
-/// #175, the write side: a replacement whose add and delete both fail leaves the count as it
-/// was. The set is compared again at the next pass.
-#[test]
-fn a_failed_write_keeps_a_replaced_static_entry_pending_until_it_lands() {
-    let mut g = unifi("filter-block-all-reject.rules");
-    let mut r = lan();
-    r.always_reachable = vec!["10.0.0.0/8".into()];
-    assert!(g.apply(&r).rules_ok);
-    g.b.st().ctl_write_fail.push(sets::STATIC4.into());
-    r.always_reachable = vec!["172.16.0.0/12".into()];
-    let resp = g.apply(&r);
-    assert!(!resp.rules_ok, "{resp:?}");
-    assert_eq!(nets(&g.b, sets::STATIC4), ["10.0.0.0/8"]);
-    g.b.st().ctl_write_fail.clear();
-    g.b.advance(Duration::from_secs(2));
-    let rep = g.e.pass(Mode::Reassert);
-    assert!(rep.rules_ok, "{rep:?}");
-    assert_eq!(nets(&g.b, sets::STATIC4), ["172.16.0.0/12"]);
-}
-
-/// The count shortcut still saves the listing once the members were compared: between full
-/// checks a set whose count matches isn't listed, and the full check comes a minute after the
-/// last comparison that succeeded.
-#[test]
-fn a_compared_set_is_listed_again_only_at_the_full_check() {
-    let mut g = unifi("filter-block-all-reject.rules");
-    let mut r = lan();
-    r.exempt = vec!["192.168.1.50/32".into()];
-    assert!(g.apply(&r).rules_ok);
-    // A member swapped behind the helper's back keeps the count: found at the full check.
-    g.b.st().sets.get_mut(sets::EXEMPT4).unwrap().members.clear();
-    g.b.ipset_add(&[SetOp {
-        set: sets::EXEMPT4,
-        elem: net("192.168.1.99/32"),
-        timeout: None,
-    }]);
-    g.b.advance(Duration::from_secs(2));
-    assert!(g.e.pass(Mode::Reassert).rules_ok);
-    assert_eq!(nets(&g.b, sets::EXEMPT4), ["192.168.1.99/32"], "not listed yet");
-    g.b.advance(Duration::from_secs(60));
-    assert!(g.e.pass(Mode::Reassert).rules_ok);
-    assert_eq!(nets(&g.b, sets::EXEMPT4), ["192.168.1.50/32"]);
-}
-
-/// #153: in a full static or exempt set the adds of a replacement are refused until its deletes
-/// free room. They are retried after the deletes, in the same `apply`.
-#[test]
-fn replacing_entries_in_full_static_and_exempt_sets_lands_in_one_apply() {
-    let mut g = unifi("filter-block-all-reject.rules");
-    let mut statics: Vec<String> = (0..STATIC_MAX)
-        .map(|i| format!("10.{}.{}.{}/32", (i >> 16) & 255, (i >> 8) & 255, i & 255))
-        .collect();
-    let mut exempts: Vec<String> = (0..STATIC_MAX)
-        .map(|i| format!("100.64.{}.{}/32", (i >> 8) & 255, i & 255))
-        .collect();
-    let mut r = lan();
-    r.always_reachable = statics.clone();
-    r.exempt = exempts.clone();
-    let resp = g.apply(&r);
-    assert!(resp.rules_ok && resp.pending.is_empty(), "{resp:?}");
-    assert_eq!(g.b.members(sets::STATIC4).len(), STATIC_MAX as usize);
-    assert_eq!(g.b.members(sets::EXEMPT4).len(), STATIC_MAX as usize);
-
-    statics[0] = "198.51.100.1/32".into();
-    for (i, e) in exempts.iter_mut().take(5).enumerate() {
-        *e = format!("203.0.113.{}/32", i + 1);
-    }
-    r.always_reachable = statics;
-    r.exempt = exempts;
-    let resp = g.apply(&r);
-    assert!(resp.rules_ok && resp.pending.is_empty(), "{resp:?}");
-    for (set, want) in [(sets::STATIC4, &r.always_reachable), (sets::EXEMPT4, &r.exempt)] {
-        let mut want: Vec<String> = want.clone();
-        want.sort_unstable();
-        let mut have = nets(&g.b, set);
-        have.sort_unstable();
-        assert_eq!(have, want, "{set}");
-    }
-}
-
-#[test]
 fn invalid_apply_is_rejected_and_not_persisted() {
     let mut g = unifi("filter-block-all-reject.rules");
     let before = g.b.st().files.get(RULES_FILE).cloned();
     for bad in [
         req(&[("br0+", FwMode::Enforce)]),
         req(&[("br0 -j ACCEPT", FwMode::Enforce)]),
-        ApplyRequest {
-            always_reachable: vec!["10.0.0.0/33".into()],
-            ..lan()
-        },
+        req(&[("br0", FwMode::Enforce), ("br0", FwMode::Monitor)]),
     ] {
         let e = g.e.apply(&bad).unwrap_err();
         assert_eq!(e.code, "invalid");
@@ -594,8 +533,11 @@ fn disable_removes_jumps_keeps_sets_and_chains_and_survives_restart() {
     assert!(r.conditions.helper_disabled && !r.rules_ok);
     assert!(!g.chain(Family::V4, WAN).iter().any(|x| x.contains("PICKET")));
     assert!(!g.chain(Family::V6, WAN).iter().any(|x| x.contains("PICKET")));
-    assert_eq!(g.chain(Family::V4, FWD), chain_rules(Family::V4, FWD));
-    assert_eq!(g.b.st().sets.len(), 8);
+    assert_eq!(
+        g.chain(Family::V4, FWD),
+        chain_rules(Family::V4, FWD, &lan_pairs())
+    );
+    assert_eq!(g.b.st().sets.len(), 6);
     assert!(
         g.take_events().conditions.unwrap().helper_disabled,
         "conditions sent on disable"
@@ -637,8 +579,9 @@ fn enable_after_disabled_boot_reports_created_sets() {
         &fx("filter-block-all-reject.rules"),
     );
     let file = RulesFile {
-        version: 1,
+        version: RulesFile::VERSION,
         disabled: true,
+        dns_bypass: false,
         apply: Some(lan()),
     };
     b.st()
@@ -652,7 +595,11 @@ fn enable_after_disabled_boot_reports_created_sets() {
     let ev = m.take().repaired.expect("rules_repaired");
     let mut sets_: Vec<String> = ev.recreated_sets.clone();
     sets_.sort();
-    assert_eq!(sets_, vec!["picket-g4", "picket-g6", "picket4", "picket6"]);
+    assert_eq!(
+        sets_,
+        vec!["picket-g4", "picket-g6", "picket4", "picket6"],
+        "each once"
+    );
 }
 
 // ---- re-assert -----------------------------------------------------------------------------------
@@ -692,25 +639,29 @@ fn wiped_table_and_lost_set_are_recreated() {
         &fx("filter-block-all-reject.rules"),
     );
     g.b.ipset_add(&[SetOp {
+        ingress: Some(ifn("br0")),
         set: sets::PICKET4,
         elem: Elem::host_pair(ip("192.168.1.2"), ip("1.1.1.1")),
         timeout: Some(100),
     }]);
-    g.b.destroy_behind_back(sets::PICKET4);
+    g.b.destroy_behind_back(&pair(true, "br0"));
     g.b.advance(Duration::from_secs(2));
     g.e.pass(Mode::Reassert);
     let ev = g.take_events().repaired.expect("rules_repaired");
     assert_eq!(ev.recreated_sets, vec!["picket4".to_string()]);
     for x in [
-        "set:picket4",
+        "set:picket4-br0",
         "chain4:PICKET-FWD",
         "chain4:PICKET-MON",
         "jump4:br0",
     ] {
         assert!(ev.missing.contains(&x.to_string()), "{x} in {:?}", ev.missing);
     }
-    assert!(g.b.members(sets::PICKET4).is_empty(), "recreated empty");
-    assert_eq!(g.chain(Family::V4, FWD), chain_rules(Family::V4, FWD));
+    assert!(g.b.members(&pair(true, "br0")).is_empty(), "recreated empty");
+    assert_eq!(
+        g.chain(Family::V4, FWD),
+        chain_rules(Family::V4, FWD, &lan_pairs())
+    );
 }
 
 #[test]
@@ -761,9 +712,14 @@ fn lock_permission_error_is_not_a_timeout() {
 fn reject_counters_grow_per_client_and_restart_from_zero() {
     let mut g = unifi("filter-block-all-reject.rules");
     g.apply(&lan());
-    let last = chain_rules(Family::V4, FWD).len() - 1;
+    let last = chain_rules(Family::V4, FWD, &lan_pairs()).len() - 1;
     g.b.set_counter(Family::V4, FWD, last, 10);
-    g.b.set_counter(Family::V6, MON, chain_rules(Family::V6, MON).len() - 1, 3);
+    g.b.set_counter(
+        Family::V6,
+        MON,
+        chain_rules(Family::V6, MON, &lan_pairs()).len() - 1,
+        3,
+    );
     g.e.pass(Mode::Reassert);
     let take = |g: &Env, uid| g.shared.counters.lock().unwrap().take_growth(uid);
     assert_eq!(take(&g, 1000), (10, 3));
@@ -791,6 +747,7 @@ fn set_at_eighty_percent_raises_set_full() {
     g.b.st().sets.get_mut(sets::PICKET_G4).unwrap().maxelem = 10;
     let ops: Vec<SetOp> = (1..=8)
         .map(|i| SetOp {
+            ingress: None,
             set: sets::PICKET_G4,
             elem: Elem::ip(ip(&format!("1.1.1.{i}"))),
             timeout: Some(100),
@@ -817,6 +774,7 @@ fn set_full_event_from_fill() {
     let n = (sets::MAXELEM as u64 * 4).div_ceil(5) as u32; // 80 %, rounded up
     let ops: Vec<SetOp> = (0..n)
         .map(|i| SetOp {
+            ingress: None,
             set: sets::PICKET_G4,
             elem: Elem::ip(std::net::Ipv4Addr::from(0x0b00_0000 + i).into()),
             timeout: Some(100),
@@ -843,7 +801,7 @@ fn with_nat(nat4: &str, nat6: &str, ipv6: bool) -> Vec<String> {
     g.b.set_table(Family::V4, TableName::Nat, &fx(nat4));
     g.b.set_table(Family::V6, TableName::Nat, &fx(nat6));
     let mut r = lan();
-    r.redirect = Some(redirect(ipv6));
+    r.redirect = vec![redirect(ipv6)];
     g.apply(&r).conditions.redirect_missing
 }
 
@@ -946,10 +904,10 @@ fn ipv6_dns_reject_installed_with_ipv6_false() {
     g.b.set_table(Family::V6, TableName::Filter, &six);
     g.b.set_table(Family::V4, TableName::Nat, &fx("nat-redirect-present.rules"));
     let mut r = lan();
-    r.redirect = Some(redirect(false));
+    r.redirect = vec![redirect(false)];
     let resp = g.apply(&r);
     assert!(resp.rules_ok, "{resp:?}");
-    assert_eq!(g.chain(Family::V6, DNS6), chain_rules(Family::V6, DNS6));
+    assert_eq!(g.chain(Family::V6, DNS6), chain_rules(Family::V6, DNS6, &[]));
     let input = g.chain(Family::V6, "UBIOS_INPUT_USER_HOOK");
     assert_eq!(input.len(), 5);
     assert!(
@@ -981,7 +939,7 @@ fn ipv6_dns_reject_installed_with_ipv6_false() {
         "{input:#?}"
     );
     // Back to ipv6: true: the reject and its chain go.
-    r.redirect = Some(redirect(true));
+    r.redirect = vec![redirect(true)];
     g.apply(&r);
     assert!(
         !g.b.table(Family::V6, TableName::Filter)
@@ -1014,12 +972,13 @@ fn dns6_reject_stays_above_the_firewall_jump_on_debian() {
     let mut e = Engine::new(b.clone(), shared, Platform::Debian);
     e.startup();
     let mut r = req(&[("eth1", FwMode::Enforce)]);
-    r.redirect = Some(picket_api::helper::RedirectCheck {
+    r.redirect = vec![picket_api::helper::RedirectCheck {
         interfaces: vec!["eth1".into()],
         port: 5335,
         addr: None,
         ipv6: false,
-    });
+        ipv6_listener: None,
+    }];
     assert!(e.apply(&r).unwrap().rules_ok);
     let fwd = b.rules(Family::V6, "FORWARD");
     assert!(fwd[..3].iter().all(|x| x.ends_with("-j PICKET-DNS6")), "{fwd:#?}");
@@ -1063,7 +1022,7 @@ fn nat_read_failure_is_pending_but_not_a_rules_problem() {
     g.b.set_table(Family::V4, TableName::Nat, &fx("nat-redirect-present.rules"));
     g.b.set_table(Family::V6, TableName::Nat, &fx("nat6-redirect-present.rules"));
     let mut r = lan();
-    r.redirect = Some(redirect(true));
+    r.redirect = vec![redirect(true)];
     assert!(g.apply(&r).conditions.redirect_missing.is_empty());
     g.b.st().save_fail = vec![(Family::V4, TableName::Nat), (Family::V6, TableName::Nat)];
     let rep = g.e.pass(Mode::Reassert);
@@ -1073,8 +1032,66 @@ fn nat_read_failure_is_pending_but_not_a_rules_problem() {
         "{:?}",
         rep.pending
     );
-    // The last known redirect state holds rather than flapping.
-    assert!(rep.conditions.redirect_missing.is_empty());
+    // Nothing read in this pass proves a redirect: each family is reported missing, with why,
+    // never with its last result.
+    assert_eq!(rep.conditions.redirect_missing, vec!["ipv4", "ipv6"]);
+    for d in &rep.conditions.dns_coverage {
+        assert_eq!(d.coverage, "missing", "{d:?}");
+        let why = format!("the {} nat table can't be read (exec_timeout)", d.family);
+        assert_eq!(d.reason.as_deref(), Some(why.as_str()), "{d:?}");
+    }
+    // Only IPv6 failing: IPv4 is proven again, IPv6 stays unverified.
+    g.b.st().save_fail = vec![(Family::V6, TableName::Nat)];
+    let rep = g.e.pass(Mode::Reassert);
+    assert_eq!(rep.conditions.redirect_missing, vec!["ipv6"]);
+    assert!(
+        rep.conditions
+            .dns_coverage
+            .iter()
+            .all(|d| (d.family == "ipv4") == (d.coverage == "redirect")
+                && (d.family == "ipv4") == d.reason.is_none()),
+        "{:?}",
+        rep.conditions.dns_coverage
+    );
+    // A new listener while the nat table can't be read is never taken as verified.
+    g.b.st().save_fail = vec![(Family::V4, TableName::Nat), (Family::V6, TableName::Nat)];
+    let mut moved = r.clone();
+    moved.redirect[0].port = 5353;
+    assert_eq!(g.apply(&moved).conditions.redirect_missing, vec!["ipv4", "ipv6"]);
+    // Recovery: readable again, the redirect (to the old port) is proven for the old listener.
+    g.b.st().save_fail.clear();
+    assert!(g.apply(&r).conditions.redirect_missing.is_empty());
+    assert!(
+        g.apply(&r)
+            .conditions
+            .dns_coverage
+            .iter()
+            .all(|d| d.coverage == "redirect" && d.reason.is_none())
+    );
+}
+
+#[test]
+fn a_failed_address_read_immediately_withholds_redirect_proof() {
+    let mut g = unifi("filter-block-all-reject.rules");
+    g.b.set_table(Family::V4, TableName::Nat, &fx("nat-redirect-present.rules"));
+    g.b.set_table(Family::V6, TableName::Nat, &fx("nat6-redirect-present.rules"));
+    let mut r = lan();
+    r.redirect = vec![redirect(true)];
+    assert!(g.apply(&r).conditions.redirect_missing.is_empty());
+    g.b.st().addr_fail = true;
+    // Keep the same clock tick: freshness requires a successful read.
+    let rep = g.e.pass(Mode::Reassert);
+    assert!(rep.pending.contains(&"addresses:exec_timeout".to_string()));
+    assert_eq!(rep.conditions.redirect_missing, vec!["ipv4", "ipv6"]);
+    for d in &rep.conditions.dns_coverage {
+        assert_eq!(
+            d.reason.as_deref(),
+            Some("the gateway's addresses can't be read (the last read is 0 s old)")
+        );
+    }
+    g.b.st().addr_fail = false;
+    g.b.advance(Duration::from_secs(10));
+    assert!(g.e.pass(Mode::Reassert).conditions.redirect_missing.is_empty());
 }
 
 // ---- persistence, restarts and the redirect check's addresses ------------------------------------
@@ -1110,10 +1127,7 @@ fn failed_rules_write_is_retried_at_each_reassert() {
 #[test]
 fn rules_json_is_applied_at_start_after_a_reboot() {
     let mut g = unifi("filter-block-all-reject.rules");
-    let mut r = lan();
-    r.always_reachable = vec!["192.0.2.10".into(), "0.0.0.0/0".into()];
-    r.exempt = vec!["fd00::5".into()];
-    g.apply(&r);
+    g.apply(&lan());
     let saved = g.b.st().files[RULES_FILE].clone();
     // A reboot: UniFi's tables without Picket's chains or jumps, and no sets.
     let b = Arc::new(FakeBackend::new());
@@ -1136,31 +1150,6 @@ fn rules_json_is_applied_at_start_after_a_reboot() {
         assert!(rules.contains(&"-i br0 -j PICKET-FWD".to_string()), "{rules:#?}");
         assert!(rules.contains(&"-i br10 -j PICKET-MON".to_string()));
     }
-    assert_eq!(b.members(sets::STATIC4).len(), 3);
-    assert_eq!(b.members(sets::EXEMPT6).len(), 1);
-}
-
-#[test]
-fn lost_static_set_is_recreated_and_refilled() {
-    let mut g = unifi("filter-block-all-reject.rules");
-    let mut r = lan();
-    r.always_reachable = vec!["10.0.0.0/8".into(), "192.0.2.10".into()];
-    g.apply(&r);
-    let _ = g.take_events();
-    g.b.destroy_behind_back(sets::STATIC4);
-    g.b.advance(Duration::from_secs(2));
-    g.e.pass(Mode::Reassert);
-    let ev = g.take_events().repaired.expect("rules_repaired");
-    assert!(ev.missing.contains(&"set:picket-static4".to_string()), "{ev:?}");
-    assert!(
-        ev.recreated_sets.is_empty(),
-        "only timed sets are re-sent by the edge"
-    );
-    assert_eq!(
-        g.b.members(sets::STATIC4).len(),
-        2,
-        "the helper refills it itself"
-    );
 }
 
 #[test]
@@ -1169,13 +1158,15 @@ fn timed_set_first_created_after_startup_is_named_in_recreated_sets() {
     // `recreated_sets`, also when creating it failed at start-up, so the edge re-sends its
     // entries for it now rather than at its 10-minute reconcile.
     let b = Arc::new(FakeBackend::new());
-    b.st().create_fail = vec![sets::PICKET4.into()];
+    rules_on_br0(&b);
+    b.st().create_fail = vec![pair(true, "br0")];
     let shared = Shared::new();
     let events = shared.subscribe();
     let mut e = Engine::new(b.clone(), shared, Platform::Debian);
     let rep = e.startup();
     assert!(
-        rep.pending.contains(&"set:picket4:netlink_timeout".to_string()),
+        rep.pending
+            .contains(&"set:picket4-br0:netlink_timeout".to_string()),
         "{:?}",
         rep.pending
     );
@@ -1201,7 +1192,7 @@ fn corrupt_rules_and_snapshot_files_are_survived() {
     b.st().files.insert(RULES_FILE.into(), b"{not json".to_vec());
     let wall = b.st().wall_ms;
     let snap = format!(
-        r#"{{"version":1,"written_at_ms":{wall},"sets":[{{"set":"picket4","entries":[["192.168.1.10","1.1.1.1",300],[null,5]]}}]}}"#
+        r#"{{"version":1,"written_at_ms":{wall},"sets":[{{"set":"picket-g4","entries":[[null,"1.1.1.1",300],[null,5]]}}]}}"#
     );
     b.st().files.insert(SNAP_FILE.into(), snap.into_bytes());
     let mut e = Engine::new(b.clone(), Shared::new(), Platform::Unifi);
@@ -1212,13 +1203,14 @@ fn corrupt_rules_and_snapshot_files_are_survived() {
     );
     assert!(rep.rules_ok, "{:?}", rep.pending);
     // What parsed before the malformed entry is restored; the snapshot is deleted either way.
-    assert_eq!(b.members(sets::PICKET4).len(), 1);
+    assert_eq!(b.members(sets::PICKET_G4).len(), 1);
     assert!(!b.st().files.contains_key(SNAP_FILE));
 }
 
 #[test]
 fn snapshot_leaves_out_members_picket_never_adds() {
     let mut g = unifi("filter-block-all-reject.rules");
+    g.apply(&lan());
     let wide = Elem {
         ip: ip("10.9.0.0"),
         cidr: Some(24),
@@ -1228,6 +1220,7 @@ fn snapshot_leaves_out_members_picket_never_adds() {
     for elem in [wide, Elem::host_pair(ip("192.168.1.10"), ip("1.1.1.1"))] {
         assert!(
             g.b.ipset_add(&[SetOp {
+                ingress: Some(ifn("br0")),
                 set: sets::PICKET4,
                 elem,
                 timeout: Some(100)
@@ -1241,7 +1234,7 @@ fn snapshot_leaves_out_members_picket_never_adds() {
         .as_array()
         .unwrap()
         .iter()
-        .find(|s| s["set"] == "picket4")
+        .find(|s| s["set"] == "picket4" && s["ingress"] == "br0")
         .unwrap();
     assert_eq!(
         p4["entries"],
@@ -1254,7 +1247,7 @@ fn disable_removes_the_ipv6_dns_reject_too() {
     let mut g = unifi("filter-block-all-reject.rules");
     g.b.set_table(Family::V4, TableName::Nat, &fx("nat-redirect-present.rules"));
     let mut r = lan();
-    r.redirect = Some(redirect(false));
+    r.redirect = vec![redirect(false)];
     g.apply(&r);
     let hooks = ["UBIOS_INPUT_USER_HOOK", "UBIOS_FORWARD_USER_HOOK"];
     for h in hooks {
@@ -1273,7 +1266,7 @@ fn disable_removes_the_ipv6_dns_reject_too() {
     }
     assert_eq!(
         g.chain(Family::V6, DNS6),
-        chain_rules(Family::V6, DNS6),
+        chain_rules(Family::V6, DNS6, &[]),
         "the chain stays"
     );
     g.e.enable();
@@ -1287,42 +1280,26 @@ fn disable_removes_the_ipv6_dns_reject_too() {
 }
 
 #[test]
-fn gateway_addresses_are_cached_between_redirect_checks() {
+fn a_wildcard_redirect_loses_coverage_when_its_target_leaves_the_gateway() {
     let mut g = unifi("filter-block-all-reject.rules");
     g.b.set_table(Family::V4, TableName::Nat, &fx("nat-redirect-present.rules"));
     g.b.set_table(Family::V6, TableName::Nat, &fx("nat6-redirect-present.rules"));
     let mut r = lan();
-    r.redirect = Some(redirect(true));
+    r.redirect = vec![redirect(true)];
     assert!(g.apply(&r).conditions.redirect_missing.is_empty());
     let reads = g.b.st().addr_reads;
-    // The 2 s checks reuse the addresses for a minute.
-    for _ in 0..20 {
-        g.b.advance(Duration::from_secs(2));
-        assert!(g.e.pass(Mode::Reassert).conditions.redirect_missing.is_empty());
-    }
-    assert_eq!(g.b.st().addr_reads, reads);
-    g.b.advance(Duration::from_secs(25));
-    g.e.pass(Mode::Reassert);
-    assert_eq!(g.b.st().addr_reads, reads + 1, "re-read after a minute");
-    // The gateway is renumbered and the rule follows: the stale addresses would call it
-    // missing, so they are read again before the redirect is reported.
-    let nat = fx("nat-redirect-present.rules").replace("192.0.2.1:", "192.0.2.254:");
-    g.b.set_table(Family::V4, TableName::Nat, &nat);
     for a in g.b.st().addrs.iter_mut() {
         if a.addr == ip("192.0.2.1") {
             a.addr = ip("192.0.2.254");
         }
     }
-    g.b.advance(Duration::from_secs(12));
-    let rep = g.e.pass(Mode::Reassert);
-    assert!(rep.conditions.redirect_missing.is_empty(), "{:?}", rep.conditions);
-    assert_eq!(g.b.st().addr_reads, reads + 2);
-    // A rule that is really gone doesn't make every 2 s check re-read them.
-    g.b.set_table(Family::V4, TableName::Nat, &fx("nat-redirect-missing.rules"));
-    for _ in 0..4 {
-        g.b.advance(Duration::from_secs(2));
-        assert_eq!(g.e.pass(Mode::Reassert).conditions.redirect_missing, vec!["ipv4"]);
-    }
+    g.b.advance(Duration::from_secs(2));
+    assert_eq!(g.e.pass(Mode::Reassert).conditions.redirect_missing, vec!["ipv4"]);
+    assert_eq!(g.b.st().addr_reads, reads + 1);
+    let nat = fx("nat-redirect-present.rules").replace("192.0.2.1:", "192.0.2.254:");
+    g.b.set_table(Family::V4, TableName::Nat, &nat);
+    g.b.advance(Duration::from_secs(2));
+    assert!(g.e.pass(Mode::Reassert).conditions.redirect_missing.is_empty());
     assert_eq!(g.b.st().addr_reads, reads + 2);
 }
 
@@ -1853,4 +1830,254 @@ fn list_set_local_networks_fail_closed_on_unusable_children_cycles_and_limits() 
         local_of(&c, "br0", "ipv4").unavailable.as_deref(),
         Some("set_type:hash:net")
     );
+}
+
+// ---- per-network checks, DNSFILTER reads and the local DNS bypass (#729 §5) -------------------
+
+/// Two networks with their own IPv6 choice: br0 redirects IPv6, br10 rejects it. Each interface
+/// reports its own coverage, and only br10 gets the IPv6 reject.
+#[test]
+fn each_network_has_its_own_check_and_ipv6_choice() {
+    let mut g = unifi("filter-block-all-reject.rules");
+    let mut six = fx("filter6-block-all-reject.rules");
+    six.push_str("-A UBIOS_INPUT_USER_HOOK -p udp -m udp --dport 67 -j ACCEPT\n");
+    g.b.set_table(Family::V6, TableName::Filter, &six);
+    g.b.set_table(Family::V4, TableName::Nat, &fx("nat-redirect-present.rules"));
+    g.b.set_table(Family::V6, TableName::Nat, &fx("nat6-redirect-present.rules"));
+    let mut r = lan();
+    let one = |i: &str, ipv6: bool| picket_api::helper::RedirectCheck {
+        interfaces: vec![i.into()],
+        ..redirect(ipv6)
+    };
+    r.redirect = vec![one("br0", true), one("br10", false)];
+    let c = g.apply(&r).conditions;
+    let cov = |i: &str, f: &str| {
+        c.dns_coverage
+            .iter()
+            .find(|d| d.interface == i && d.family == f)
+            .map(|d| d.coverage.clone())
+            .unwrap()
+    };
+    assert_eq!(cov("br0", "ipv4"), "redirect");
+    assert_eq!(cov("br10", "ipv4"), "redirect");
+    assert_eq!(cov("br0", "ipv6"), "redirect");
+    assert_eq!(cov("br10", "ipv6"), "reject");
+    let fwd = g.chain(Family::V6, "UBIOS_FORWARD_USER_HOOK");
+    assert!(
+        fwd.iter()
+            .any(|x| x.starts_with("-i br10 ") && x.ends_with("-j PICKET-DNS6"))
+    );
+    assert!(!fwd.iter().any(|x| x.starts_with("-i br0 ")), "{fwd:#?}");
+    // A proven redirect names the listener it reaches, so the edge never takes it for another.
+    let l = picket_api::helper::ListenerTarget {
+        port: 5335,
+        addr: None,
+    };
+    let proven = |c: &picket_api::helper::Conditions, i: &str, f: &str| {
+        c.dns_coverage
+            .iter()
+            .find(|d| d.interface == i && d.family == f)
+            .and_then(|d| d.listener)
+    };
+    assert_eq!(proven(&c, "br0", "ipv6"), Some(l));
+    assert_eq!(proven(&c, "br10", "ipv6"), None, "a reject names none");
+    // IPv6's own listener on another port: IPv6 is checked against it alone.
+    r.redirect = vec![picket_api::helper::RedirectCheck {
+        ipv6_listener: Some(picket_api::helper::ListenerTarget {
+            port: 5300,
+            addr: None,
+        }),
+        ..one("br0", true)
+    }];
+    let c = g.apply(&r).conditions;
+    assert_eq!(proven(&c, "br0", "ipv4"), Some(l));
+    assert_eq!(proven(&c, "br0", "ipv6"), None);
+    assert!(
+        c.dns_coverage
+            .iter()
+            .any(|d| d.interface == "br0" && d.family == "ipv6" && d.coverage == "missing")
+    );
+    // An interface in two checks is refused whole.
+    r.redirect = vec![one("br0", true), one("br0", false)];
+    assert!(g.e.apply(&r).is_err());
+}
+
+/// A nat table that can't be read keeps what its last read found: a DNSFILTER conflict is not
+/// cleared, and the family's coverage says why it is unverified.
+#[test]
+fn a_failed_nat_read_keeps_the_dnsfilter_finding() {
+    let mut g = unifi("filter-block-all-reject.rules");
+    g.b.set_table(Family::V4, TableName::Nat, &fx("nat-dnsfilter.rules"));
+    let mut r = lan();
+    r.redirect = vec![redirect(false)];
+    let c = g.apply(&r).conditions;
+    assert!(c.unifi_conflict.contains(&"dnsfilter".to_string()), "{c:?}");
+    g.b.st().save_fail.push((Family::V4, TableName::Nat));
+    g.e.pass(Mode::Reassert);
+    let c = g.shared.snapshot().conditions;
+    assert!(c.unifi_conflict.contains(&"dnsfilter".to_string()), "kept: {c:?}");
+    let d = c
+        .dns_coverage
+        .iter()
+        .find(|d| d.family == "ipv4" && d.interface == "br0")
+        .unwrap();
+    assert_eq!(d.coverage, "missing");
+    assert!(
+        d.reason.as_deref().is_some_and(|w| w.contains("nat table")),
+        "{d:?}"
+    );
+    // Read again, and DNSFILTER gone: cleared.
+    g.b.st().save_fail.clear();
+    g.b.set_table(Family::V4, TableName::Nat, &fx("nat-redirect-present.rules"));
+    g.e.pass(Mode::Reassert);
+    assert!(
+        !g.shared
+            .snapshot()
+            .conditions
+            .unifi_conflict
+            .contains(&"dnsfilter".to_string())
+    );
+}
+
+/// `dns-bypass on` puts port-53 traffic past every nat rule in both families, so no redirect is
+/// proven, and stays across a restart; `off` removes it and the redirect is proven again.
+#[test]
+fn the_local_dns_bypass_skips_every_redirect_until_off() {
+    let mut g = unifi("filter-block-all-reject.rules");
+    g.b.set_table(Family::V4, TableName::Nat, &fx("nat-redirect-present.rules"));
+    g.b.set_table(Family::V6, TableName::Nat, &fx("nat6-redirect-present.rules"));
+    let mut r = lan();
+    r.redirect = vec![redirect(true)];
+    assert!(g.apply(&r).conditions.redirect_missing.is_empty());
+    let a = g.e.dns_bypass(true);
+    assert!(a.conditions.dns_bypass);
+    assert_eq!(a.conditions.redirect_missing, vec!["ipv4", "ipv6"]);
+    assert!(
+        a.conditions
+            .dns_coverage
+            .iter()
+            .all(|d| d.reason.as_deref().is_some_and(|w| w.contains("bypass"))),
+        "{:?}",
+        a.conditions.dns_coverage
+    );
+    for f in [Family::V4, Family::V6] {
+        let t = g.b.table(f, TableName::Nat);
+        let pre = t.chains.iter().find(|c| c.name == "PREROUTING").unwrap();
+        assert_eq!(pre.rules[0].0, "-j PICKET-DNSBYPASS", "first in {f:?}");
+        let bypass = t.chains.iter().find(|c| c.name == "PICKET-DNSBYPASS").unwrap();
+        assert_eq!(bypass.rules.len(), 2);
+    }
+    // Something put above it moves it back to the top; nothing is duplicated.
+    let mut t = g.b.table(Family::V4, TableName::Nat);
+    t.chains
+        .iter_mut()
+        .find(|c| c.name == "PREROUTING")
+        .unwrap()
+        .rules
+        .insert(0, ("-j UBIOS_PREROUTING_JUMP".into(), 0));
+    g.b.st().tables.insert((Family::V4, TableName::Nat), t);
+    g.e.pass(Mode::Reassert);
+    let t = g.b.table(Family::V4, TableName::Nat);
+    let pre = t.chains.iter().find(|c| c.name == "PREROUTING").unwrap();
+    assert_eq!(pre.rules[0].0, "-j PICKET-DNSBYPASS");
+    assert_eq!(pre.rules.iter().filter(|r| r.0.contains("DNSBYPASS")).count(), 1);
+    // Persisted: a restarted helper keeps it.
+    let file: RulesFile = serde_json::from_slice(&g.b.st().files.get(RULES_FILE).cloned().unwrap()).unwrap();
+    assert!(file.dns_bypass);
+    let a = g.e.dns_bypass(false);
+    assert!(!a.conditions.dns_bypass);
+    assert!(a.conditions.redirect_missing.is_empty(), "{:?}", a.conditions);
+    for f in [Family::V4, Family::V6] {
+        assert!(
+            !g.b.table(f, TableName::Nat)
+                .chains
+                .iter()
+                .any(|c| c.name == "PICKET-DNSBYPASS" || c.rules.iter().any(|r| r.0.contains("DNSBYPASS")))
+        );
+    }
+}
+
+/// `dns-bypass off` whose removal fails in one family is retried at the very next pass, not a
+/// minute later, even with no redirect to check.
+#[test]
+fn a_failed_bypass_removal_is_retried_at_the_next_pass() {
+    let mut g = unifi("filter-block-all-reject.rules");
+    g.b.set_table(Family::V4, TableName::Nat, &fx("nat-redirect-present.rules"));
+    g.b.set_table(Family::V6, TableName::Nat, &fx("nat6-redirect-present.rules"));
+    g.apply(&lan());
+    g.e.dns_bypass(true);
+    let has_bypass = |g: &Env, f: Family| {
+        g.b.table(f, TableName::Nat)
+            .chains
+            .iter()
+            .any(|c| c.name == "PICKET-DNSBYPASS" || c.rules.iter().any(|r| r.0.contains("DNSBYPASS")))
+    };
+    assert!(has_bypass(&g, Family::V4) && has_bypass(&g, Family::V6));
+    // Every nat restore of this pass fails.
+    for _ in 0..2 {
+        g.b.st().restore_errors.push_back(ExecError::Timeout);
+    }
+    let a = g.e.dns_bypass(false);
+    assert!(
+        a.pending.iter().any(|p| p.starts_with("bypass")),
+        "{:?}",
+        a.pending
+    );
+    assert!(has_bypass(&g, Family::V4) || has_bypass(&g, Family::V6));
+    g.e.pass(Mode::Reassert);
+    assert!(!has_bypass(&g, Family::V4) && !has_bypass(&g, Family::V6));
+}
+
+/// While the bypass is wanted, a redirect read back in place (the bypass couldn't be put first)
+/// is never reported as coverage.
+#[test]
+fn no_redirect_is_reported_while_the_bypass_is_wanted() {
+    let mut g = unifi("filter-block-all-reject.rules");
+    g.b.set_table(Family::V4, TableName::Nat, &fx("nat-redirect-present.rules"));
+    g.b.set_table(Family::V6, TableName::Nat, &fx("nat6-redirect-present.rules"));
+    let mut r = lan();
+    r.redirect = vec![redirect(true)];
+    assert!(g.apply(&r).conditions.redirect_missing.is_empty());
+    for _ in 0..2 {
+        g.b.st().restore_errors.push_back(ExecError::Timeout);
+    }
+    let a = g.e.dns_bypass(true);
+    assert!(
+        a.pending.iter().any(|p| p.starts_with("bypass")),
+        "{:?}",
+        a.pending
+    );
+    assert!(
+        a.conditions
+            .dns_coverage
+            .iter()
+            .all(|d| d.coverage == "missing" && d.reason.as_deref().is_some_and(|w| w.contains("bypass"))),
+        "{:?}",
+        a.conditions.dns_coverage
+    );
+}
+
+/// A network with a redirect but no destination mode still gets its IPv6 DNS reject proven
+/// against its own sources: the scopes the proof walks hold its subnets too.
+#[test]
+fn a_redirect_only_network_gets_its_ipv6_reject_proven() {
+    let mut g = unifi("filter-block-all-reject.rules");
+    g.b.set_table(
+        Family::V6,
+        TableName::Filter,
+        &fx("filter6-block-all-reject.rules"),
+    );
+    g.b.set_table(Family::V4, TableName::Nat, &fx("nat-redirect-present.rules"));
+    let mut r = req(&[("br0", FwMode::Enforce)]);
+    r.redirect = vec![picket_api::helper::RedirectCheck {
+        interfaces: vec!["br10".into()],
+        ..redirect(false)
+    }];
+    let c = g.apply(&r).conditions;
+    let d = c
+        .dns_coverage
+        .iter()
+        .find(|d| d.interface == "br10" && d.family == "ipv6")
+        .unwrap();
+    assert_eq!(d.coverage, "reject", "{d:?}");
 }

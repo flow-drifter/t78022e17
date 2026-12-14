@@ -1,0 +1,1982 @@
+//! The UniFi integration on core (#729): the controller and its designated edge, complete
+//! snapshots and their leases, bindings, previews, and controller writes, through the UI API and
+//! the edge API as a fake designated edge sends reads.
+
+use crate::common;
+
+use std::time::Duration;
+
+use common::bundles::{get, put_entity, ui};
+use common::edge::{FakeEdge, gzip, heartbeat, hello, send};
+use jiff::Timestamp;
+use picket_core::config::model::EntityKind;
+use picket_core::config::{Actor, Op};
+use reqwest::{Method, StatusCode};
+use serde_json::{Value, json};
+
+const MAC1: &str = "aa:00:00:00:00:01";
+const MAC2: &str = "aa:00:00:00:00:02";
+
+async fn until<F, Fut>(what: &str, f: F)
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = bool>,
+{
+    assert!(
+        common::wait::poll_within(Duration::from_secs(60), f).await,
+        "timed out waiting for {what}"
+    );
+}
+
+async fn send_ui(c: &common::Core, method: Method, path: &str, body: Option<Value>) -> (StatusCode, Value) {
+    let mut r = ui(c, method, path);
+    if let Some(b) = body {
+        r = r.json(&b);
+    }
+    let r = r.send().await.unwrap();
+    let st = r.status();
+    (st, r.json().await.unwrap_or(Value::Null))
+}
+
+/// Puts `edge` on UniFi site `site`.
+async fn integrate(c: &common::Core, edge: &FakeEdge, site: &str) {
+    let mut def = c.state.config.model().await.unwrap().edges[&edge.id].clone();
+    def.settings.unifi.site = Some(site.into());
+    c.state
+        .config
+        .apply(
+            EntityKind::Edge,
+            Op::Update(edge.id.clone(), serde_json::to_value(&def).unwrap()),
+            Actor::cli(),
+            None,
+        )
+        .await
+        .unwrap();
+}
+
+/// A read of site `s1` with `read_id`, completed `at`, client 1's alias `alias`.
+fn read(read_id: &str, at: Timestamp, complete: bool, writes: bool, alias: &str) -> Value {
+    let t = picket_api::time::format_micros(&at);
+    json!({
+        "read_id": read_id, "started_at": t, "observed_at": t, "complete": complete,
+        "capabilities": {"groups": true, "tags": true, "adoption": true, "role": if writes {"admin"} else {"readonly"},
+                         "writes": writes},
+        "error": if complete { Value::Null } else { json!({"code": "truncated", "detail": "clients over the bound"}) },
+        "sites": [{
+            "id": "s1", "name": "default", "desc": "Home",
+            "networks": [
+                {"id": "lan", "name": "LAN", "purpose": "corporate", "subnets": ["192.168.1.1/24"], "enabled": true},
+                {"id": "iot", "name": "IoT", "purpose": "corporate", "subnets": ["192.168.20.1/24"], "enabled": true}
+            ],
+            "clients": [
+                {"mac": MAC1, "name": alias, "network_id": "lan", "groups": ["g-kids"], "active": true},
+                {"mac": MAC2, "network_id": "lan", "active": true}
+            ],
+            "devices": [{"mac": "dd:00:00:00:00:01", "name": "Gateway", "type": "udm", "adoption": "adopted",
+                         "is_gateway": true, "connected": true}],
+            "groups": [{"id": "g-kids", "name": "Kids", "members": [MAC1]}],
+            "tags": [{"id": "t-infra", "name": "Infra", "members": ["dd:00:00:00:00:01"]}]
+        }]
+    })
+}
+
+/// The controller's generation now.
+async fn generation(c: &common::Core) -> String {
+    let (_, v) = get(c, "/unifi/controller").await;
+    v["generation"].as_str().unwrap_or_default().to_owned()
+}
+
+/// Posts `body` as `edge`'s read, under the controller's generation now unless it names one.
+async fn post_read(c: &common::Core, edge: &FakeEdge, body: &Value) -> (StatusCode, Value) {
+    let mut body = body.clone();
+    if body.get("generation").is_none() {
+        body["generation"] = json!(generation(c).await);
+    }
+    post_read_as(edge, &body).await
+}
+
+async fn post_read_as(edge: &FakeEdge, body: &Value) -> (StatusCode, Value) {
+    let r = edge
+        .http
+        .post(edge.url(picket_api::edge_api::paths::UNIFI_INVENTORY))
+        .header("Content-Encoding", "gzip")
+        .header("Content-Type", "application/json")
+        .body(gzip(body.to_string().as_bytes()))
+        .send()
+        .await
+        .unwrap();
+    let st = r.status();
+    (st, r.json().await.unwrap_or(Value::Null))
+}
+
+/// A core with profiles `home` and `kids`, the API key secret, edges `e1` (designated) and `e2`
+/// on site `s1`, and the controller set.
+async fn setup(controller: Value) -> (common::Core, FakeEdge, FakeEdge) {
+    let c = common::views::core().await;
+    for p in ["home", "kids"] {
+        put_entity(&c, "profiles", p, json!({"id": p, "name": p})).await;
+    }
+    let (st, _) = send_ui(
+        &c,
+        Method::PUT,
+        "/secrets/unifi_key",
+        Some(json!({"value": "k-123"})),
+    )
+    .await;
+    assert!(st.is_success(), "{st}");
+    let e1 = FakeEdge::registered(&c, "e1").await;
+    let e2 = FakeEdge::registered(&c, "e2").await;
+    integrate(&c, &e1, "s1").await;
+    integrate(&c, &e2, "s1").await;
+    let mut body = json!({"edge": e1.id, "url": "https://192.168.1.1", "api_key_secret": "unifi_key"});
+    body.as_object_mut()
+        .unwrap()
+        .extend(controller.as_object().unwrap().clone());
+    let (st, v) = send_ui(&c, Method::PUT, "/unifi/controller", Some(body)).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    (c, e1, e2)
+}
+
+/// The stored heartbeat event follows the status transaction. Wait for the matching
+/// edge before asserting that the report did not change its manifest.
+async fn stored_heartbeat(c: &common::Core, edge: &FakeEdge, ws: &mut common::edge::Ws, message: Value) {
+    let mut events = c.state.events.subscribe();
+    send(ws, message).await;
+    tokio::time::timeout(Duration::from_secs(60), async {
+        loop {
+            let ev = events.recv().await.unwrap();
+            if ev.kind == "edge_status" && ev.data["event"] == "heartbeat" && ev.data["edge"] == edge.id {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("the heartbeat was processed");
+    common::wait::settled(c).await;
+}
+
+/// The lease in `edge`'s manifest, once it names one other than `not`.
+async fn lease(edge: &FakeEdge, not: Option<&str>) -> Value {
+    let mut retry = common::wait::Retry::new(
+        Duration::from_secs(60),
+        Duration::from_millis(10),
+        Duration::from_millis(100),
+    );
+    loop {
+        let (_, _, m) = edge.manifest(None).await;
+        let id = m["assignment"]["id"].as_str();
+        if id.is_some() && id != not {
+            return m["assignment"].clone();
+        }
+        assert!(retry.again().await, "no new lease in the manifest: {m}");
+    }
+}
+
+async fn assignment(edge: &FakeEdge, id: &str) -> Value {
+    let r = edge
+        .get(&format!("/objects/assignments/{}/{id}.json", edge.fp_path))
+        .await;
+    assert_eq!(r.status(), 200);
+    let bytes = r.bytes().await.unwrap();
+    assert_eq!(picket_api::ids::object_id(&bytes), id, "its id is its BLAKE3");
+    serde_json::from_slice(&bytes).unwrap()
+}
+
+async fn bind(c: &common::Core, mut body: Value) -> Value {
+    body["generation"] = json!(generation(c).await);
+    body["site"] = json!("s1");
+    let (st, preview) = send_ui(c, Method::POST, "/unifi/preview", Some(json!({"upsert":[body]}))).await;
+    assert_eq!(st, StatusCode::OK, "{preview}");
+    let read = preview["edges"][0]["read_id"].as_str().unwrap();
+    let (st, v) = send_ui(
+        c,
+        Method::POST,
+        &format!("/unifi/bindings?read_id={read}"),
+        Some(body),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{v}");
+    v
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn binding_saves_require_the_preview_read() {
+    let (c, edge, _) = setup(json!({})).await;
+    post_read(&c, &edge, &read("r1", Timestamp::now(), true, false, "Test")).await;
+    let create = json!({"generation":generation(&c).await, "site":"s1", "edge":edge.id,
+        "kind":"network", "object":"lan", "profile":"home"});
+    let binding = bind(&c, create.clone()).await;
+    let path = format!("/unifi/bindings/{}", binding["id"].as_str().unwrap());
+    let update = json!({"generation":create["generation"],"site":"s1","profile":"kids"});
+    let (_, preview) = send_ui(
+        &c,
+        Method::POST,
+        "/unifi/preview",
+        Some(json!({"delete":[binding["id"]]})),
+    )
+    .await;
+    assert_eq!(preview["edges"][0]["read_id"], "r1");
+    let (_, next) = post_read(&c, &edge, &read("r2", Timestamp::now(), true, false, "Next")).await;
+    assert_eq!(next["stored"], json!(["s1"]));
+    let mut other = create;
+    other["object"] = json!("iot");
+    for (method, url, body) in [
+        (Method::POST, "/unifi/bindings", Some(other)),
+        (Method::PUT, path.as_str(), Some(update)),
+        (Method::DELETE, path.as_str(), None),
+    ] {
+        let (st, _) = send_ui(&c, method.clone(), url, body.clone()).await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{url}");
+        for revision in ["", "r1"] {
+            let (st, error) = send_ui(
+                &c,
+                method.clone(),
+                &format!("{url}?read_id={revision}"),
+                body.clone(),
+            )
+            .await;
+            assert_eq!(st, StatusCode::CONFLICT, "{error}");
+            assert_eq!(error["error"]["code"], "snapshot_changed");
+        }
+    }
+    let (_, remaining) = get(&c, "/unifi/bindings").await;
+    assert_eq!(remaining.as_array().unwrap().len(), 1);
+    assert_eq!(remaining[0]["profile"], "home");
+    // The binding remains removable when the edge stops using this site.
+    integrate(&c, &edge, "other").await;
+    let (_, inactive) = send_ui(
+        &c,
+        Method::POST,
+        "/unifi/preview",
+        Some(json!({"delete":[binding["id"]]})),
+    )
+    .await;
+    assert_eq!(inactive["edges"][0]["read_id"], "");
+    assert_eq!(
+        send_ui(&c, Method::DELETE, &format!("{path}?read_id=r2"), None)
+            .await
+            .0,
+        StatusCode::CONFLICT
+    );
+    assert_eq!(
+        send_ui(&c, Method::DELETE, &format!("{path}?read_id="), None)
+            .await
+            .0,
+        StatusCode::NO_CONTENT
+    );
+}
+
+/// Acceptance (#729): only the designated edge reads and gets the controller; a complete read
+/// leases each integrated edge its own assignment; changing one edge's bindings changes only that
+/// edge's; failed, repeated and older reads never replace the snapshot or renew a lease.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn complete_reads_lease_each_edge_its_own_assignment() {
+    let (c, e1, e2) = setup(json!({})).await;
+    // Only the designated edge's config carries the controller, its key by reference.
+    until("the controller in e1's config", || async {
+        let (_, _, cfg) = e1.config(None).await;
+        cfg["unifi"]["controller"]["api_key"] == "${secret:unifi_key}"
+    })
+    .await;
+    // e2's integrated config is published too before its publication is read.
+    until("e2's integrated config published", || async {
+        let (_, _, cfg) = e2.config(None).await;
+        cfg["unifi"]["site"] == "s1" && c.state.edges.publisher.current(&e2.id).is_some()
+    })
+    .await;
+    let (_, _, cfg1) = e1.config(None).await;
+    assert!(!cfg1.to_string().contains("k-123"), "no secret value in a config");
+    assert_eq!(cfg1["unifi"]["controller"]["sites"], json!(["s1"]));
+    let wanted = c
+        .state
+        .edges
+        .publisher
+        .current(&e1.id)
+        .unwrap()
+        .wanted_secrets
+        .clone();
+    assert!(
+        wanted.contains_key("unifi_key"),
+        "the key goes in e1's envelope: {wanted:?}"
+    );
+    // The config is bound to the key's revision it was made for, and writes follow core's grant
+    // in the requests, apart from the config.
+    assert_eq!(
+        cfg1["unifi"]["controller"]["api_key_revision"].as_str(),
+        Some(wanted["unifi_key"].as_str())
+    );
+    assert_eq!(
+        e1.manifest(None).await.2["requests"]["controller_authority"],
+        json!({"generation": generation(&c).await, "writes": false})
+    );
+    assert!(e2.manifest(None).await.2["requests"]["controller_authority"].is_null());
+    let wanted = c
+        .state
+        .edges
+        .publisher
+        .current(&e2.id)
+        .unwrap()
+        .wanted_secrets
+        .clone();
+    assert!(wanted.is_empty(), "and only e1's: {wanted:?}");
+    let (_, _, cfg2) = e2.config(None).await;
+    assert!(cfg2["unifi"]["controller"].is_null(), "{cfg2}");
+    // No read yet: no lease.
+    assert!(e1.manifest(None).await.2["assignment"].is_null());
+
+    let now = Timestamp::now();
+    let (st, v) = post_read(&c, &e2, &read("r1", now, true, false, "Emma")).await;
+    assert_eq!(
+        (st, &v["error"]["code"]),
+        (StatusCode::FORBIDDEN, &json!("not_designated"))
+    );
+    let mut first = read("r1", now, true, false, "Emma");
+    first["version"] = json!("11.1.61");
+    let (st, v) = post_read(&c, &e1, &first).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    assert_eq!(v["stored"], json!(["s1"]));
+    let (_, status) = get(&c, "/unifi/status").await;
+    assert!(
+        status["gateway_unavailable"]
+            .as_str()
+            .unwrap()
+            .contains("11.1.61")
+    );
+    until("gateway limitation reaches the integrated edge", || async {
+        e2.config(None).await.2["gateway_unavailable"] == status["gateway_unavailable"]
+    })
+    .await;
+
+    // Bindings: by id, on each edge.
+    let (_, nets) = get(&c, &format!("/unifi/networks?edge={}", e1.id)).await;
+    assert_eq!(nets.as_array().unwrap().len(), 2, "{nets}");
+    bind(
+        &c,
+        json!({"edge": e1.id, "kind": "network", "object": "lan", "profile": "home"}),
+    )
+    .await;
+    let group = bind(
+        &c,
+        json!({"edge": e1.id, "kind": "client_group", "object": "g-kids", "profile": "kids", "ctag": "school"}),
+    )
+    .await;
+    assert_eq!(group["state"], "active", "{group}");
+    assert_eq!(group["name_at_bind"], "Kids");
+    bind(
+        &c,
+        json!({"edge": e2.id, "kind": "network", "object": "lan", "profile": "home"}),
+    )
+    .await;
+    let (st, v) = send_ui(
+        &c,
+        Method::POST,
+        "/unifi/bindings?read_id=r1",
+        Some(json!({"generation": generation(&c).await, "site":"s1", "edge": e1.id, "kind": "client_group", "object": "g-missing", "profile": "kids"})),
+    )
+    .await;
+    assert_eq!(
+        (st, &v["error"]["code"]),
+        (StatusCode::CONFLICT, &json!("object_missing"))
+    );
+
+    // Each edge's lease once its assignment holds its bindings: a lease issued before them may
+    // still be in its manifest.
+    let (l1, _) = assigned(&e1, |a| {
+        a["networks"][0]["profile"] == "home" && a["clients"][0]["ctags"] == json!(["school"])
+    })
+    .await;
+    let (l2, _) = assigned(&e2, |a| {
+        a["networks"]
+            .as_array()
+            .is_some_and(|n| n.iter().any(|n| n["id"] == "lan" && n["profile"] == "home"))
+    })
+    .await;
+    let max_age = 86_400;
+    assert_eq!(
+        l1["expires_at"].as_i64().unwrap() - l1["observed_at"].as_i64().unwrap(),
+        max_age
+    );
+    assert!(l1["observed_at"].as_i64().unwrap() <= Timestamp::now().as_second());
+    let a1 = assignment(&e1, l1["id"].as_str().unwrap()).await;
+    assert_eq!(a1["networks"][0]["profile"], "home", "{a1}");
+    assert_eq!(
+        a1["clients"],
+        json!([{"mac": MAC1, "profiles": ["kids"], "ctags": ["school"]}])
+    );
+    let a2 = assignment(&e2, l2["id"].as_str().unwrap()).await;
+    assert_eq!(a2["clients"], json!([]), "e2 maps no group: {a2}");
+    // Another edge's assignment is its own.
+    let r = e2
+        .get(&format!(
+            "/objects/assignments/{}/{}.json",
+            e1.fp_path,
+            l1["id"].as_str().unwrap()
+        ))
+        .await;
+    assert_eq!(r.status(), 403);
+
+    // What each client gets, and why.
+    let (_, clients) = get(&c, &format!("/unifi/clients?edge={}", e1.id)).await;
+    let eff = |mac: &str| {
+        clients
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|x| x["mac"] == mac)
+            .unwrap()["effective"][0]
+            .clone()
+    };
+    assert_eq!(
+        eff(MAC1)["ordinary"],
+        json!({"profile": "kids", "selected": "group_profile", "refusal": null})
+    );
+    assert_eq!(eff(MAC1)["ctags"], json!(["school"]));
+    assert_eq!(eff(MAC2)["ordinary"]["selected"], "network_profile");
+    let (_, devices) = get(&c, "/unifi/devices").await;
+    assert_eq!(
+        devices[0]["effective"][0]["ordinary"]["refusal"], "device_untagged",
+        "{devices}"
+    );
+
+    // A preview changes nothing, and names what would change.
+    let (st, p) = send_ui(
+        &c,
+        Method::POST,
+        "/unifi/preview",
+        Some(json!({"delete": [group["id"]]})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{p}");
+    assert_eq!(p["edges"].as_array().unwrap().len(), 1);
+    assert_eq!(p["edges"][0]["read_id"], "r1");
+    let (st, _) = send_ui(
+        &c,
+        Method::DELETE,
+        &format!(
+            "/unifi/bindings/{}?read_id=outdated",
+            group["id"].as_str().unwrap()
+        ),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT);
+    assert_eq!(p["edges"][0]["changes"][0]["id"], MAC1, "{p}");
+    assert_eq!(
+        p["edges"][0]["changes"][0]["after"]["ordinary"]["profile"],
+        "home"
+    );
+    let (_, usage) = get(&c, "/unifi/profile-usage?profile=home").await;
+    assert_eq!(usage[0]["edges"].as_array().unwrap().len(), 2, "{usage}");
+
+    // A profile a binding maps to isn't deleted; nor is the API key's secret.
+    let (st, _) = send_ui(&c, Method::DELETE, "/profiles/kids", None).await;
+    assert_eq!(st, StatusCode::CONFLICT);
+    let (st, _) = send_ui(&c, Method::DELETE, "/secrets/unifi_key", None).await;
+    assert_eq!(st, StatusCode::CONFLICT);
+
+    // Changing e1's membership mapping changes only e1's assignment.
+    let (st, _) = send_ui(
+        &c,
+        Method::DELETE,
+        &format!("/unifi/bindings/{}?read_id=r1", group["id"].as_str().unwrap()),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::NO_CONTENT);
+    let l1b = lease(&e1, l1["id"].as_str()).await;
+    assert_ne!(l1b["id"], l1["id"]);
+    assert_eq!(e2.manifest(None).await.2["assignment"]["id"], l2["id"]);
+
+    // An incomplete read keeps the snapshot and raises an alert; the next complete read
+    // resolves it. A read core has, or one older than the snapshot, renews nothing.
+    let (st, v) = post_read(&c, &e1, &read("r2", Timestamp::now(), false, false, "Changed")).await;
+    assert_eq!((st, v["stored"].clone()), (StatusCode::OK, json!([])), "{v}");
+    let (_, status) = get(&c, "/unifi/status").await;
+    assert_eq!(status["last_read"]["complete"], false, "{status}");
+    assert_eq!(status["last_complete_read"]["read_id"], "r1");
+    assert_eq!(status["sites"][0]["read_id"], "r1");
+    let (_, alerts) = get(&c, "/alerts?kind=unifi_read_failed&state=open").await;
+    assert_eq!(alerts["items"].as_array().map(Vec::len), Some(1), "{alerts}");
+    let (_, v) = post_read(&c, &e1, &read("r1", Timestamp::now(), true, false, "Emma")).await;
+    assert_eq!(v["stored"], json!([]), "a read core has is stored once");
+    let older = now - jiff::SignedDuration::from_secs(60);
+    let (_, v) = post_read(&c, &e1, &read("r0", older, true, false, "Emma")).await;
+    assert_eq!(
+        v["stored"],
+        json!([]),
+        "an older read never replaces the snapshot"
+    );
+    // A read dated ahead of core is refused: it could never be aged.
+    let ahead = Timestamp::now() + jiff::SignedDuration::from_hours(48);
+    let (st, v) = post_read(&c, &e1, &read("r3", ahead, true, false, "Emma")).await;
+    assert_eq!(
+        (st, &v["error"]["code"]),
+        (StatusCode::UNPROCESSABLE_ENTITY, &json!("future")),
+        "{v}"
+    );
+    let (_, v) = post_read(&c, &e1, &read("r4", Timestamp::now(), true, false, "Emma")).await;
+    assert_eq!(v["stored"], json!(["s1"]));
+    let (_, status) = get(&c, "/unifi/status").await;
+    let observed: Timestamp = status["sites"][0]["observed_at"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!(observed <= Timestamp::now(), "{status}");
+    let e1_status = status["edges"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["edge"] == e1.id.as_str())
+        .unwrap()
+        .clone();
+    assert_eq!(e1_status["designated"], true);
+    assert_eq!(
+        e1_status["state"], "pending",
+        "the fake edge reports applying nothing: {status}"
+    );
+    let (_, alerts) = get(&c, "/alerts?kind=unifi_read_failed&state=open").await;
+    assert_eq!(alerts["items"], json!([]), "{alerts}");
+}
+
+/// A snapshot past the maximum age leaves its edges' leases expired, says so, and alerts; a
+/// complete read clears it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_old_snapshot_expires() {
+    let (c, e1, _e2) = setup(json!({"refresh_s": 60, "max_age_s": 86400})).await;
+    let old = Timestamp::now() - jiff::SignedDuration::from_secs(1000);
+    let (st, v) = post_read(&c, &e1, &read("r1", old, true, false, "Emma")).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    let initial = lease(&e1, None).await;
+    assert!(initial["expires_at"].as_i64().unwrap() > Timestamp::now().as_second());
+    let (_, controller) = get(&c, "/unifi/controller").await;
+    for age in [900, 86400] {
+        let body = json!({"edge": e1.id, "url": controller["url"], "api_key_secret": "unifi_key", "refresh_s": 60, "max_age_s": age});
+        let (st, v) = send_ui(&c, Method::PUT, "/unifi/controller", Some(body)).await;
+        assert_eq!(st, StatusCode::OK, "{v}");
+        let (_, status) = get(&c, "/unifi/status").await;
+        assert_eq!(status["sites"][0]["freshness"], "expired", "{status}");
+    }
+    let mut retry = common::wait::Retry::new(
+        Duration::from_secs(60),
+        Duration::from_millis(10),
+        Duration::from_millis(100),
+    );
+    loop {
+        let l = lease(&e1, None).await;
+        assert_eq!(l["id"], initial["id"]);
+        if l["expires_at"].as_i64().unwrap() < Timestamp::now().as_second() {
+            break;
+        }
+        assert!(retry.again().await, "lease not shortened: {l}");
+    }
+    let (_, status) = get(&c, "/unifi/status").await;
+    assert_eq!(status["sites"][0]["freshness"], "expired", "{status}");
+    assert!(
+        status["edges"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|e| e["state"] == "expired"),
+        "{status}"
+    );
+    picket_core::edges::status::watch_once(&c.state).await.unwrap();
+    let (_, alerts) = get(&c, "/alerts?kind=unifi_snapshot_expired&state=open").await;
+    assert_eq!(
+        alerts["items"][0]["dedupe_key"], "unifi_snapshot_expired:s1",
+        "{alerts}"
+    );
+
+    post_read(&c, &e1, &read("r2", Timestamp::now(), true, false, "Emma")).await;
+    let (_, status) = get(&c, "/unifi/status").await;
+    assert_eq!(status["sites"][0]["freshness"], "fresh", "{status}");
+    picket_core::edges::status::watch_once(&c.state).await.unwrap();
+    let (_, alerts) = get(&c, "/alerts?kind=unifi_snapshot_expired&state=open").await;
+    assert_eq!(alerts["items"], json!([]), "{alerts}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stale_controller_edit_cannot_restore_writes_or_requeue_requests() {
+    let (c, edge, _) = setup(json!({"writes":true, "url":"https://console.example"})).await;
+    post_read(&c, &edge, &read("r1", Timestamp::now(), true, true, "Emma")).await;
+    let (_, old) = get(&c, "/unifi/controller").await;
+    let (st, _) = send_ui(
+        &c,
+        Method::POST,
+        "/unifi/writes",
+        Some(json!({
+            "generation": old["generation"], "site":"s1", "op":{"rename_client":{"mac": MAC1,"name":"Ella"}}
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::ACCEPTED);
+    let settings = |writes: bool| {
+        json!({"edge":edge.id, "url":"https://console.example",
+        "api_key_secret":"unifi_key","writes":writes})
+    };
+    let mut path = reqwest::Url::parse("https://example.org/unifi/controller").unwrap();
+    let revision = format!(
+        "{}@{}",
+        old["generation"].as_str().unwrap(),
+        old["updated_at"].as_str().unwrap()
+    );
+    path.query_pairs_mut().append_pair("revision", &revision);
+    let checked = &format!("/unifi/controller?{}", path.query().unwrap());
+    let (st, saved) = send_ui(&c, Method::PUT, checked, Some(settings(false))).await;
+    assert_eq!(st, StatusCode::OK, "{saved}");
+    assert_eq!(saved["generation"], old["generation"]);
+    let (st, _) = send_ui(&c, Method::PUT, checked, Some(settings(true))).await;
+    assert_eq!(st, StatusCode::CONFLICT);
+    let (st, _) = send_ui(&c, Method::PUT, "/unifi/controller", Some(settings(true))).await;
+    assert_eq!(st, StatusCode::OK);
+    let (_, writes) = get(&c, "/unifi/writes").await;
+    assert_eq!(writes[0]["state"], "expired", "{writes}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_late_controller_result_is_kept_without_reissuing_the_write() {
+    let (c, edge, _) = setup(json!({"writes":true, "url":"https://console.example"})).await;
+    post_read(&c, &edge, &read("r1", Timestamp::now(), true, true, "Before")).await;
+    let (st, w) = send_ui(
+        &c,
+        Method::POST,
+        "/unifi/writes",
+        Some(json!({
+            "generation":generation(&c).await, "site":"s1", "op":{"rename_client":{"mac":MAC1,"name":"After"}}
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::ACCEPTED);
+    let id = w["id"].as_str().unwrap();
+    until("the write offered to the edge", || async {
+        edge.manifest(None).await.2["requests"]["controller_writes"][0]["id"] == id
+    })
+    .await;
+    let settings = |writes: bool| {
+        json!({"edge":edge.id, "url":"https://console.example",
+        "api_key_secret":"unifi_key","writes":writes})
+    };
+    assert_eq!(
+        send_ui(&c, Method::PUT, "/unifi/controller", Some(settings(false)))
+            .await
+            .0,
+        StatusCode::OK
+    );
+    assert_eq!(get(&c, "/unifi/writes").await.1[0]["state"], "expired");
+    let (mut ws, _) = edge.session(hello("b1")).await;
+    let mut hb = heartbeat("b1", Timestamp::now(), 1000, 0);
+    hb["applied"] =
+        json!({"controller_writes":{(id):{"state":"accepted","at":Timestamp::now().as_second()-2}}});
+    stored_heartbeat(&c, &edge, &mut ws, json!({"type":"heartbeat","data":hb})).await;
+    assert_eq!(get(&c, "/unifi/writes").await.1[0]["state"], "accepted");
+    assert_eq!(
+        send_ui(&c, Method::PUT, "/unifi/controller", Some(settings(true)))
+            .await
+            .0,
+        StatusCode::OK
+    );
+    until("write authority restored", || async {
+        edge.manifest(None).await.2["requests"]["controller_authority"]["writes"] == true
+    })
+    .await;
+    assert!(edge.manifest(None).await.2["requests"]["controller_writes"].is_null());
+    post_read(&c, &edge, &read("r2", Timestamp::now(), true, true, "After")).await;
+    let (_, result) = get(&c, "/unifi/writes").await;
+    assert_eq!(result[0]["state"], "verified");
+    assert_eq!(result[0]["verified_read"], "r2");
+}
+
+/// Changing write authority must reach the edge even if its new configuration cannot be sealed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_held_config_still_revokes_controller_writes() {
+    use picket_api::envelope::{self, KeyPair};
+    use picket_core::edges::publish::HeldReason;
+
+    let (c, edge, _) = setup(json!({"writes":true, "url":"https://console.example"})).await;
+    let publisher = &c.state.edges.publisher;
+    let mut h = hello("initial");
+    h["have"]["secrets_key"] = json!(KeyPair::generate().unwrap().report());
+    let (ws, _) = edge.session(h).await;
+    common::settled(&c).await;
+    publisher.render(&c.state, None).await.unwrap();
+    let initial = edge.manifest(None).await.2;
+    assert_eq!(initial["requests"]["controller_authority"]["writes"], true);
+    assert!(initial["secrets"]["id"].is_string());
+    drop(ws);
+
+    let mut h = hello("unsealable");
+    h["have"]["secrets_key"] = json!({"id":envelope::key_id(&[0;32]), "public":"A".repeat(43)});
+    let (_ws, _) = edge.session(h).await;
+    let (st, v) = send_ui(
+        &c,
+        Method::PUT,
+        "/unifi/controller",
+        Some(json!({
+            "edge": edge.id, "url": "https://console.example", "api_key_secret": "unifi_key", "writes": false
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    publisher.render(&c.state, None).await.unwrap();
+    assert_eq!(
+        publisher.served(&edge.id).1.held.unwrap().reason,
+        HeldReason::CannotSeal
+    );
+    let held = edge.manifest(None).await.2;
+    assert_eq!(held["requests"]["controller_authority"]["writes"], false);
+    assert_eq!(held["secrets"], initial["secrets"]);
+    assert_eq!(edge.config(None).await.2["unifi"]["controller"]["writes"], true);
+}
+
+/// Writes need writes turned on and a key that may write; they go to the designated edge alone,
+/// leave its manifest once it reports them, and are verified by a read that shows them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn writes_are_accepted_by_the_controller_then_verified_by_a_read() {
+    let (c, e1, e2) = setup(json!({})).await;
+    post_read(&c, &e1, &read("r1", Timestamp::now(), true, true, "Emma")).await;
+    let rename = json!({"generation": generation(&c).await, "site": "s1", "op": {"rename_client": {"mac": MAC2, "name": "Printer"}}});
+    let (st, v) = send_ui(&c, Method::POST, "/unifi/writes", Some(rename.clone())).await;
+    assert_eq!(
+        (st, &v["error"]["code"]),
+        (StatusCode::CONFLICT, &json!("writes_disabled"))
+    );
+    let (st, v) = send_ui(
+        &c,
+        Method::PUT,
+        "/unifi/controller",
+        Some(json!({"edge": e1.id, "url": "https://192.168.1.1", "api_key_secret": "unifi_key", "writes": true})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    until("writes granted in e1's requests", || async {
+        e1.manifest(None).await.2["requests"]["controller_authority"]["writes"] == true
+    })
+    .await;
+    post_read(&c, &e1, &read("r2", Timestamp::now(), true, false, "Emma")).await;
+    let (st, v) = send_ui(&c, Method::POST, "/unifi/writes", Some(rename.clone())).await;
+    assert_eq!(
+        (st, &v["error"]["code"]),
+        (StatusCode::CONFLICT, &json!("read_only")),
+        "{v}"
+    );
+    post_read(&c, &e1, &read("r3", Timestamp::now(), true, true, "Emma")).await;
+    let (st, v) = send_ui(
+        &c,
+        Method::POST,
+        "/unifi/writes",
+        Some(json!({"generation": generation(&c).await, "site": "s1", "op": {"create_group": {"kind": "client_group", "name": "Picket:Profile:nope"}}})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY, "{v}");
+    let (st, w) = send_ui(&c, Method::POST, "/unifi/writes", Some(rename)).await;
+    assert_eq!(st, StatusCode::ACCEPTED, "{w}");
+    assert_eq!(w["state"], "requested");
+    let id = w["id"].as_str().unwrap().to_owned();
+    until("the write in e1's manifest", || async {
+        e1.manifest(None).await.2["requests"]["controller_writes"][0]["id"] == id.as_str()
+    })
+    .await;
+    assert!(e2.manifest(None).await.2["requests"]["controller_writes"].is_null());
+
+    // The edge reports the controller accepted it: it leaves the manifest.
+    let (mut ws, _) = e1.session(hello("b1")).await;
+    let mut hb = heartbeat("b1", Timestamp::now(), 1000, 0);
+    // Made two seconds ago by the edge's clock: the read below started after it.
+    hb["applied"] = json!({"controller_writes": {id.clone(): {"state": "accepted", "at": Timestamp::now().as_second() - 2}}});
+    send(&mut ws, json!({"type": "heartbeat", "data": hb})).await;
+    until("the write accepted", || async {
+        let (_, l) = get(&c, "/unifi/writes").await;
+        l[0]["state"] == "accepted"
+    })
+    .await;
+    until("the write gone from the manifest", || async {
+        e1.manifest(None).await.2["requests"]["controller_writes"].is_null()
+    })
+    .await;
+
+    // The next complete read shows the rename: verified.
+    let mut r = read("r4", Timestamp::now(), true, true, "Emma");
+    r["sites"][0]["clients"][1]["name"] = json!("Printer");
+    post_read(&c, &e1, &r).await;
+    let (_, l) = get(&c, "/unifi/writes").await;
+    assert_eq!(l[0]["state"], "verified", "{l}");
+    assert_eq!(l[0]["verified_read"], "r4");
+    assert_eq!(l[0]["activation"].as_array().unwrap().len(), 2, "{l}");
+}
+
+/// The lease in `edge`'s manifest now, if any.
+async fn lease_now(edge: &FakeEdge) -> Value {
+    edge.manifest(None).await.2["assignment"].clone()
+}
+
+/// The lease in `edge`'s manifest and its assignment, once that assignment satisfies `f`.
+async fn assigned(edge: &FakeEdge, f: impl Fn(&Value) -> bool) -> (Value, Value) {
+    let mut retry = common::wait::Retry::new(
+        Duration::from_secs(60),
+        Duration::from_millis(10),
+        Duration::from_millis(100),
+    );
+    loop {
+        let l = lease_now(edge).await;
+        if let Some(id) = l["id"].as_str() {
+            let a = assignment(edge, id).await;
+            if f(&a) {
+                return (l, a);
+            }
+        }
+        assert!(retry.again().await, "no such assignment: {l}");
+    }
+}
+
+/// Waits until `edge`'s manifest names no lease.
+async fn no_lease(edge: &FakeEdge) {
+    until("the lease to leave the manifest", || async {
+        lease_now(edge).await.is_null()
+    })
+    .await;
+}
+
+/// Acceptance (#729): removing the controller and putting another console in its place, with
+/// the same site and object ids, never reissues the old assignment or its permissions: the
+/// snapshots go with the old controller, a read made under it is refused, and a binding made
+/// under it grants nothing until an operator confirms it again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_replaced_controller_inherits_nothing() {
+    let (c, e1, _e2) = setup(json!({"writes": true})).await;
+    let old = generation(&c).await;
+    post_read(&c, &e1, &read("r1", Timestamp::now(), true, true, "Emma")).await;
+    let lan = bind(
+        &c,
+        json!({"edge": e1.id, "kind": "network", "object": "lan", "profile": "home"}),
+    )
+    .await;
+    bind(
+        &c,
+        json!({"edge": e1.id, "kind": "client_group", "object": "g-kids", "profile": "kids"}),
+    )
+    .await;
+    let (l1, _) = assigned(&e1, |a| {
+        a["networks"][0]["profile"] == "home" && a["clients"].as_array().is_some_and(|c| !c.is_empty())
+    })
+    .await;
+    assert!(!l1.is_null());
+    // A write asked under the old controller.
+    let (st, w) = send_ui(
+        &c,
+        Method::POST,
+        "/unifi/writes",
+        Some(json!({"generation": generation(&c).await, "site": "s1", "op": {"rename_client": {"mac": MAC2, "name": "Printer"}}})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::ACCEPTED, "{w}");
+
+    let (st, _) = send_ui(&c, Method::DELETE, "/unifi/controller", None).await;
+    assert_eq!(st, StatusCode::NO_CONTENT);
+    no_lease(&e1).await;
+    // Another console, the same site and object ids.
+    let (st, v) = send_ui(
+        &c,
+        Method::PUT,
+        "/unifi/controller",
+        Some(json!({"edge": e1.id, "url": "https://192.168.1.2", "api_key_secret": "unifi_key", "writes": true})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    let new = generation(&c).await;
+    assert_ne!(new, old);
+    // Check after the new console configuration has reached the designated edge.
+    until("the new controller generation", || async {
+        e1.config(None).await.2["unifi"]["controller"]["generation"] == new
+    })
+    .await;
+    assert!(lease_now(&e1).await.is_null());
+    let (_, status) = get(&c, "/unifi/status").await;
+    assert_eq!(status["sites"][0]["freshness"], "missing", "{status}");
+    assert!(status["last_read"].is_null(), "{status}");
+    // The old write isn't sent to the new console.
+    assert!(e1.manifest(None).await.2["requests"]["controller_writes"].is_null());
+    // A read made under the old controller, arriving late, is refused.
+    let mut late = read("r2", Timestamp::now(), true, true, "Emma");
+    late["generation"] = json!(old);
+    let (st, v) = post_read_as(&e1, &late).await;
+    assert_eq!(
+        (st, &v["error"]["code"]),
+        (StatusCode::CONFLICT, &json!("stale_generation")),
+        "{v}"
+    );
+    // The new console's read: the old bindings grant nothing.
+    let (st, v) = post_read(&c, &e1, &read("r3", Timestamp::now(), true, true, "Emma")).await;
+    assert_eq!((st, &v["stored"]), (StatusCode::OK, &json!(["s1"])), "{v}");
+    let l2 = lease(&e1, None).await;
+    let a2 = assignment(&e1, l2["id"].as_str().unwrap()).await;
+    assert!(a2["networks"][0]["profile"].is_null(), "{a2}");
+    assert_eq!(a2["clients"], json!([]), "{a2}");
+    let (_, bindings) = get(&c, &format!("/unifi/bindings?edge={}", e1.id)).await;
+    assert!(
+        bindings
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|b| b["state"] == "controller_changed"),
+        "{bindings}"
+    );
+    // A form opened on the previous console cannot authorise the replacement.
+    for (method, path, body) in [
+        (
+            Method::PUT,
+            format!("/unifi/bindings/{}?read_id=r3", lan["id"].as_str().unwrap()),
+            json!({"site":"s1","generation":old,"profile":"home"}),
+        ),
+        (
+            Method::POST,
+            "/unifi/writes".into(),
+            json!({"generation":old,"site":"s1","op":{"rename_client":{"mac":MAC2,"name":"Printer"}}}),
+        ),
+    ] {
+        let (st, v) = send_ui(&c, method, &path, Some(body)).await;
+        assert_eq!(
+            (st, &v["error"]["code"]),
+            (StatusCode::CONFLICT, &json!("controller_changed")),
+            "{v}"
+        );
+    }
+    // An operator confirms the network's binding: it applies again.
+    let (st, v) = send_ui(
+        &c,
+        Method::PUT,
+        &format!("/unifi/bindings/{}?read_id=r3", lan["id"].as_str().unwrap()),
+        Some(json!({"generation":generation(&c).await, "site":"s1", "profile": "home"})),
+    )
+    .await;
+    assert_eq!((st, &v["state"]), (StatusCode::OK, &json!("active")), "{v}");
+    let (l3, a3) = assigned(&e1, |a| a["networks"][0]["profile"] == "home").await;
+    assert_eq!(a3["clients"], json!([]), "the group isn't confirmed: {a3}");
+    // Changing only the refresh period keeps the controller and what it said.
+    let (st, _) = send_ui(
+        &c,
+        Method::PUT,
+        "/unifi/controller",
+        Some(
+            json!({"edge": e1.id, "url": "https://192.168.1.2", "api_key_secret": "unifi_key", "writes": true,
+                    "refresh_s": 120}),
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(generation(&c).await, new);
+    assert_eq!(lease_now(&e1).await["id"], l3["id"]);
+}
+
+/// A read that reaches core before the edge reports its write still verifies it once the report
+/// comes (no wait for the next periodic read), and a write shows active on an edge only while it
+/// applies an unexpired assignment from a read that still shows it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_read_before_the_report_verifies_the_write_and_activation_is_proven() {
+    let (c, e1, e2) = setup(json!({"writes": true})).await;
+    let earlier = Timestamp::from_second(Timestamp::now().as_second() - 30).unwrap();
+    post_read(&c, &e1, &read("r1", earlier, true, true, "Emma")).await;
+    let current = generation(&c).await;
+    let rename = |mac: &str, name: &str| json!({"generation": current, "site": "s1", "op": {"rename_client": {"mac": mac, "name": name}}});
+    let (st, w) = send_ui(&c, Method::POST, "/unifi/writes", Some(rename(MAC2, "Printer"))).await;
+    assert_eq!(st, StatusCode::ACCEPTED, "{w}");
+    let id = w["id"].as_str().unwrap().to_owned();
+    let (st, w) = send_ui(&c, Method::POST, "/unifi/writes", Some(rename(MAC1, "Ella"))).await;
+    assert_eq!(st, StatusCode::ACCEPTED, "{w}");
+    let id2 = w["id"].as_str().unwrap().to_owned();
+    // The edge made the first write two seconds ago and read straight after: the read reaches
+    // core before the report. The second it reports made after that read started: the read
+    // shows the name, but can't prove the write.
+    let now = Timestamp::now().as_second();
+    let observed = Timestamp::now();
+    let mut r = read("r2", observed, true, true, "Ella");
+    r["sites"][0]["clients"][1]["name"] = json!("Printer");
+    post_read(&c, &e1, &r).await;
+    let (_, l) = get(&c, "/unifi/writes").await;
+    assert!(
+        l.as_array().unwrap().iter().all(|w| w["state"] == "requested"),
+        "not reported yet: {l}"
+    );
+    let (mut ws, _) = e1.session(hello("b1")).await;
+    let mut hb = heartbeat("b1", Timestamp::now(), 1000, 0);
+    hb["applied"] = json!({"controller_writes": {
+        id.clone(): {"state": "accepted", "at": now - 2},
+        id2.clone(): {"state": "accepted", "at": now + 5}
+    }});
+    send(&mut ws, json!({"type": "heartbeat", "data": hb})).await;
+    let write = |l: &Value, id: &str| {
+        l.as_array()
+            .unwrap()
+            .iter()
+            .find(|w| w["id"] == id)
+            .cloned()
+            .unwrap_or_default()
+    };
+    until("the write verified by the read that came first", || async {
+        let (_, l) = get(&c, "/unifi/writes").await;
+        write(&l, &id)["state"] == "verified" && write(&l, &id)["verified_read"] == "r2"
+    })
+    .await;
+    let (_, l) = get(&c, "/unifi/writes").await;
+    assert_eq!(write(&l, &id2)["state"], "accepted", "{l}");
+    assert!(
+        write(&l, &id)["activation"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|a| a["active"] == false),
+        "no edge applies it yet: {l}"
+    );
+    // Core asks the designated edge for a read to prove the second.
+    until("a refresh request for the second write", || async {
+        e1.manifest(None).await.2["requests"]["controller_refresh"] == id2.as_str()
+    })
+    .await;
+    // e2 applies the assignment issued now, from the read that verified the first: active there.
+    until("e2 receives the lease from r2", || async {
+        lease_now(&e2).await["observed_at"] == observed.as_second()
+    })
+    .await;
+    let l2 = lease_now(&e2).await;
+    let (mut ws2, _) = e2.session(hello("b2")).await;
+    let mut hb2 = heartbeat("b2", Timestamp::now(), 1000, 0);
+    hb2["have"] = json!({"assignment": l2["id"]});
+    send(&mut ws2, json!({"type": "heartbeat", "data": hb2})).await;
+    let active = |l: &Value, edge: &str| {
+        write(l, &id)["activation"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|a| a["edge"] == edge && a["active"] == true)
+    };
+    until("active on e2", || async {
+        let (_, l) = get(&c, "/unifi/writes").await;
+        active(&l, &e2.id)
+    })
+    .await;
+    // A later read that no longer shows it (renamed back in UniFi): not active, though still
+    // verified by the read that did.
+    let mut back = read("r3", Timestamp::now(), true, true, "Ella");
+    back["sites"][0]["clients"][1]["name"] = json!("Old");
+    post_read(&c, &e1, &back).await;
+    let (_, l) = get(&c, "/unifi/writes").await;
+    assert_eq!(write(&l, &id)["state"], "verified");
+    assert!(!active(&l, &e2.id), "{l}");
+}
+
+/// Writes go only to existing clients and to groups bound to a profile, and only on a recent
+/// read's role and capabilities.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn writes_are_limited_to_mapped_objects_and_existing_clients() {
+    let (c, e1, _e2) = setup(json!({"writes": true})).await;
+    post_read(&c, &e1, &read("r1", Timestamp::now(), true, true, "Emma")).await;
+    let write = |op: Value| {
+        let c = &c;
+        async move {
+            send_ui(
+                c,
+                Method::POST,
+                "/unifi/writes",
+                Some(json!({"generation": generation(c).await, "site": "s1", "op": op})),
+            )
+            .await
+        }
+    };
+    let (st, v) = write(json!({"set_client_groups": {"mac": MAC2, "add": ["g-kids"]}})).await;
+    assert_eq!(
+        (st, &v["error"]["code"]),
+        (StatusCode::CONFLICT, &json!("not_mapped")),
+        "{v}"
+    );
+    let kids = json!({"edge": e1.id, "kind": "client_group", "object": "g-kids", "profile": "kids"});
+    let group = bind(&c, kids.clone()).await;
+    let (st, v) = write(json!({"set_client_groups": {"mac": "aa:00:00:00:00:77", "add": ["g-kids"]}})).await;
+    assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY, "an unknown client: {v}");
+    let (st, v) = write(json!({"set_client_groups": {"mac": MAC2, "add": ["g-kids"]}})).await;
+    assert_eq!(st, StatusCode::ACCEPTED, "{v}");
+    // It waits for the edge only while the group is mapped.
+    let listed = || async {
+        let edge = e1.id.clone();
+        c.state
+            .db
+            .read(move |t| {
+                Ok::<_, picket_core::CoreError>(
+                    picket_core::unifi::listed_writes(t, &edge, Timestamp::now())?.len(),
+                )
+            })
+            .await
+            .unwrap()
+    };
+    assert_eq!(listed().await, 1);
+    let path = format!("/unifi/bindings/{}?read_id=r1", group["id"].as_str().unwrap());
+    let (st, v) = send_ui(&c, Method::DELETE, &path, None).await;
+    assert!(st.is_success(), "{v}");
+    assert_eq!(listed().await, 0, "the group lost its last binding");
+    bind(&c, kids).await;
+    assert_eq!(listed().await, 1);
+    // A read without client groups: the snapshot that had them stays, and group writes wait.
+    let mut no_groups = read("r2", Timestamp::now(), true, true, "Emma");
+    no_groups["capabilities"]["groups"] = json!(false);
+    no_groups["sites"][0]["groups"] = json!([]);
+    no_groups["sites"][0]["clients"][0]["groups"] = json!([]);
+    let (st, v) = post_read(&c, &e1, &no_groups).await;
+    assert_eq!((st, &v["stored"]), (StatusCode::OK, &json!([])), "{v}");
+    let (_, alerts) = get(&c, "/alerts?kind=unifi_read_failed&state=open").await;
+    assert_eq!(
+        alerts["items"][0]["details"]["code"], "capability_lost",
+        "{alerts}"
+    );
+    let (st, v) = write(json!({"set_client_groups": {"mac": MAC2, "remove": ["g-kids"]}})).await;
+    assert_eq!(
+        (st, &v["error"]["code"]),
+        (StatusCode::CONFLICT, &json!("unsupported")),
+        "{v}"
+    );
+}
+
+/// Reads whose two sides of a membership disagree, or that list an object twice, are refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn inconsistent_reads_are_refused() {
+    let (c, e1, _e2) = setup(json!({})).await;
+    let mut stale = read("r1", Timestamp::now(), true, false, "Emma");
+    stale["sites"][0]["groups"][0]["members"] = json!([]);
+    let (st, v) = post_read(&c, &e1, &stale).await;
+    assert_eq!(
+        (st, &v["error"]["code"]),
+        (StatusCode::UNPROCESSABLE_ENTITY, &json!("invalid")),
+        "{v}"
+    );
+    let mut twice = read("r2", Timestamp::now(), true, false, "Emma");
+    let n = twice["sites"][0]["networks"][0].clone();
+    twice["sites"][0]["networks"].as_array_mut().unwrap().push(n);
+    let (st, _) = post_read(&c, &e1, &twice).await;
+    assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY);
+    let (_, status) = get(&c, "/unifi/status").await;
+    assert_eq!(status["sites"][0]["freshness"], "missing", "{status}");
+}
+
+/// An integrated edge's read hint (a heartbeat's new `unifi_hint`) makes core ask the designated
+/// edge for a read; a malformed hint asks nothing, and another hint moments later, from any
+/// edge, shares the request.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_read_hint_asks_the_designated_edge_for_one_refresh() {
+    let (c, e1, e2) = setup(json!({})).await;
+    c.state.edges.hub.set_heartbeat_interval(Duration::ZERO);
+    post_read(&c, &e1, &read("r1", Timestamp::now(), true, false, "Emma")).await;
+    let (mut ws2, _) = e2.session(hello("b2")).await;
+    let mut hb = heartbeat("b2", Timestamp::now(), 1000, 0);
+    hb["unifi_hint"] = json!("not an id!");
+    stored_heartbeat(&c, &e2, &mut ws2, json!({"type": "heartbeat", "data": hb})).await;
+    assert!(e1.manifest(None).await.2["requests"]["controller_refresh"].is_null());
+
+    let mut hb = heartbeat("b2", Timestamp::now(), 1000, 0);
+    hb["unifi_hint"] = json!("0123456789abcdef");
+    stored_heartbeat(&c, &e2, &mut ws2, json!({"type": "heartbeat", "data": hb})).await;
+    until("a refresh request on the designated edge", || async {
+        e1.manifest(None).await.2["requests"]["controller_refresh"].is_string()
+    })
+    .await;
+    let asked = e1.manifest(None).await.2["requests"]["controller_refresh"].clone();
+    let mut hb = heartbeat("b2", Timestamp::now(), 1000, 0);
+    hb["unifi_hint"] = json!("fedcba9876543210");
+    stored_heartbeat(&c, &e2, &mut ws2, json!({"type": "heartbeat", "data": hb})).await;
+    assert_eq!(e1.manifest(None).await.2["requests"]["controller_refresh"], asked);
+    assert!(e2.manifest(None).await.2["requests"]["controller_refresh"].is_null());
+}
+
+/// An integrated edge that reports an assignment conflict makes core ask the designated edge for
+/// a read (`requests.controller_refresh`), so a membership change that resolves it is seen soon;
+/// a conflict on another edge moments later shares that request.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_assignment_conflict_on_any_edge_asks_for_one_refresh() {
+    let (c, e1, e2) = setup(json!({})).await;
+    post_read(&c, &e1, &read("r1", Timestamp::now(), true, false, "Emma")).await;
+    assert!(e1.manifest(None).await.2["requests"]["controller_refresh"].is_null());
+    let conflict = |mac: &str| {
+        json!([{"kind": "unifi_assignment_conflict", "key": format!("group:{mac}"),
+                "since": common::logs::ts(Timestamp::now())}])
+    };
+    let (mut ws2, _) = e2.session(hello("b2")).await;
+    let mut hb = heartbeat("b2", Timestamp::now(), 1000, 0);
+    hb["conditions"] = conflict(MAC1);
+    send(&mut ws2, json!({"type": "heartbeat", "data": hb})).await;
+    until("a refresh request on the designated edge", || async {
+        e1.manifest(None).await.2["requests"]["controller_refresh"].is_string()
+    })
+    .await;
+    let asked = e1.manifest(None).await.2["requests"]["controller_refresh"].clone();
+    // The designated edge, reporting a conflict of its own just after, shares it.
+    let (mut ws1, _) = e1.session(hello("b1")).await;
+    let mut hb = heartbeat("b1", Timestamp::now(), 1000, 0);
+    hb["conditions"] = conflict(MAC2);
+    stored_heartbeat(&c, &e1, &mut ws1, json!({"type": "heartbeat", "data": hb})).await;
+    assert_eq!(e1.manifest(None).await.2["requests"]["controller_refresh"], asked);
+    assert!(e2.manifest(None).await.2["requests"]["controller_refresh"].is_null());
+}
+
+/// A selector from a controller can choose local artwork, never a path or a server to fetch.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn thumbnails_use_local_content_and_ignore_supplied_urls() {
+    use sha2::{Digest, Sha256};
+    let (c, e, _) = setup(json!({})).await;
+    let dir = c.state.data_dir.join("unifi-icons");
+    std::fs::create_dir(&dir).unwrap();
+    // A one pixel PNG.
+    let png = hex::decode(concat!(
+        "89504e470d0a1a0a0000000d4948445200000001000000010804000000b51c0c02",
+        "0000000b4944415478da6364f80f00010501012718e3660000000049454e44ae426082"
+    ))
+    .unwrap();
+    let hash = hex::encode(Sha256::digest(&png));
+    let file = dir.join(format!("{hash}.png"));
+    std::fs::write(&file, &png).unwrap();
+    let generation = generation(&c).await;
+    let manual = "b".repeat(64);
+    let detected = "c".repeat(64);
+    let index = json!({
+        (format!("custom/{generation}/s1/guest.png")): hash,
+        "model/Lab": hash, "fingerprint/7": manual, "fingerprint/9": detected
+    });
+    std::fs::write(dir.join("index.json"), index.to_string()).unwrap();
+    let mut body = read("images", c.state.clock.now(), true, false, "Guest");
+    let site = &mut body["sites"][0];
+    site["clients"][0]["artwork"] = json!({"custom":"guest.png","manual":7,"detected":9});
+    site["clients"][1]["artwork"] = json!({"custom":"https://example.test/guest","manual":7,"detected":9});
+    site["clients"][1]["icon"] = json!("https://example.test/guest");
+    site["devices"][0]["model"] = json!("Lab");
+    assert_eq!(post_read(&c, &e, &body).await.0, StatusCode::OK);
+    let clients = get(&c, "/unifi/clients").await.1;
+    assert_eq!(clients[0]["icon"], hash);
+    assert!(clients[0].get("artwork").is_none());
+    assert_eq!(clients[1]["icon"], manual);
+    assert_eq!(get(&c, "/unifi/devices").await.1[0]["icon"], hash);
+    let path = format!("/unifi/icons/{hash}");
+    let image = || common::client().get(format!("{}/api/ui/v1{path}", c.base("http")));
+    assert_eq!(image().send().await.unwrap().status(), StatusCode::UNAUTHORIZED);
+    // A browser image request has the session cookie but no custom UI header.
+    let r = image().header("cookie", c.cookie()).send().await.unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    assert_eq!(r.headers()["content-type"], "image/png");
+    assert_eq!(r.bytes().await.unwrap(), png);
+    let mut oversized = png.clone();
+    oversized[19] = 130;
+    let digest = hex::encode(Sha256::digest(&oversized));
+    std::fs::write(dir.join(format!("{digest}.png")), oversized).unwrap();
+    assert_eq!(
+        get(&c, &format!("/unifi/icons/{digest}")).await.0,
+        StatusCode::NOT_FOUND
+    );
+    std::fs::write(&file, b"<svg/>").unwrap();
+    assert_eq!(get(&c, &path).await.0, StatusCode::NOT_FOUND);
+    assert_eq!(get(&c, "/unifi/icons/bad").await.0, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn replacing_credentials_in_place_suspends_controller_approvals() {
+    let (c, e, _) = setup(json!({})).await;
+    let store = |name: &str, pem: &str| json!({"id":"private", "name":name, "pem":pem, "mozilla_roots":true});
+    put_entity(&c, "trust-stores", "private", store("A", "")).await;
+    let (st, v) = send_ui(&c, Method::PUT, "/unifi/controller",
+        Some(json!({"edge": e.id, "url": "https://console.example", "api_key_secret": "unifi_key", "trust_store":"private"}))).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    let old = generation(&c).await;
+    post_read(&c, &e, &read("r1", Timestamp::now(), true, true, "Emma")).await;
+    bind(
+        &c,
+        json!({"edge": e.id, "kind":"network","object":"lan","profile":"home"}),
+    )
+    .await;
+    put_entity(&c, "trust-stores", "private", store("B", "")).await;
+    assert_eq!(old, generation(&c).await);
+    let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+    let cert = rcgen::CertificateParams::new(vec!["console.example".to_owned()])
+        .unwrap()
+        .self_signed(&key)
+        .unwrap();
+    put_entity(&c, "trust-stores", "private", store("B", &cert.pem())).await;
+    let new = generation(&c).await;
+    assert_ne!(old, new);
+    assert!(get(&c, "/unifi/networks").await.1.as_array().unwrap().is_empty());
+    post_read(&c, &e, &read("r2", Timestamp::now(), true, true, "Emma")).await;
+    assert_eq!(
+        get(&c, "/unifi/bindings").await.1[0]["state"],
+        "controller_changed"
+    );
+    let (st, _) = send_ui(
+        &c,
+        Method::PUT,
+        "/secrets/unifi_key",
+        Some(json!({"value":"replacement"})),
+    )
+    .await;
+    assert!(st.is_success());
+    assert_ne!(new, generation(&c).await);
+    assert!(get(&c, "/unifi/networks").await.1.as_array().unwrap().is_empty());
+}
+
+// ---------------------------------------------------------------------------------------------
+// Network policies: DNS redirection and destination access per network
+
+/// Puts `edge` on `platform`: network policies apply only on UniFi gateways.
+async fn set_platform(c: &common::Core, edge: &FakeEdge, platform: picket_api::edge_config::Platform) {
+    let mut def = c.state.config.model().await.unwrap().edges[&edge.id].clone();
+    def.platform = platform;
+    c.state
+        .config
+        .apply(
+            EntityKind::Edge,
+            Op::Update(edge.id.clone(), serde_json::to_value(&def).unwrap()),
+            Actor::cli(),
+            None,
+        )
+        .await
+        .unwrap();
+}
+
+async fn policies(c: &common::Core, q: &str) -> Vec<Value> {
+    let (st, v) = get(c, &format!("/unifi/network-policies{q}")).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    v.as_array().unwrap().clone()
+}
+
+fn row<'a>(rows: &'a [Value], edge: &str, network: &str) -> &'a Value {
+    rows.iter()
+        .find(|r| r["edge"] == edge && r["network"] == network)
+        .unwrap_or_else(|| panic!("no row {edge}/{network}: {rows:?}"))
+}
+
+/// The designated edge's NAT requests now.
+async fn nat_requests(e: &FakeEdge) -> (Vec<Value>, Vec<Value>) {
+    let m = e.manifest(None).await.2;
+    let list = |k: &str| m["requests"][k].as_array().cloned().unwrap_or_default();
+    (list("controller_nat"), list("controller_nat_rules"))
+}
+
+/// The network-policies API end to end: every integrated network listed with what it can take;
+/// one policy changed on one edge through the edge's config checks, leaving the other edge's
+/// alone; the designated edge's intents following only reports of the generation in force that
+/// name the network's gateway address; NAT results and outstanding cleanup shown and
+/// dismissed as allowed; stale or wrong requests refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn network_policies_are_listed_changed_and_followed() {
+    let (c, e1, e2) = setup(json!({"writes": true})).await;
+    let (id1, id2) = (e1.id.clone(), e2.id.clone());
+    // Every heartbeat stored: this test sends several in a row.
+    c.state.edges.hub.set_heartbeat_interval(Duration::ZERO);
+    set_platform(&c, &e1, picket_api::edge_config::Platform::Debian).await;
+    // Before any read: rows of no use yet.
+    let rows = policies(&c, &format!("?edge={id2}")).await;
+    assert!(rows.is_empty(), "no snapshot, no networks: {rows:?}");
+    let mut r = read("r1", Timestamp::now(), true, true, "Emma");
+    r["capabilities"]["nat"] = json!(true);
+    post_read(&c, &e1, &r).await;
+    let g = generation(&c).await;
+
+    let rows = policies(&c, "").await;
+    assert_eq!(rows.len(), 4, "lan and iot on both edges: {rows:?}");
+    let lan2 = row(&rows, &id2, "lan");
+    assert_eq!(lan2["site"], "s1");
+    assert_eq!(lan2["name"], "LAN");
+    assert_eq!(lan2["generation"], g.as_str());
+    assert_eq!(lan2["policy"]["redirect"], "off");
+    assert_eq!(
+        (lan2["editable"].as_bool(), lan2["can_manage"].as_bool()),
+        (Some(true), Some(true))
+    );
+    assert!(lan2["status"].is_null() && lan2["nat"].as_array().unwrap().is_empty());
+    assert_eq!(policies(&c, &format!("?edge={id1}")).await.len(), 2);
+    let (st, _) = get(&c, "/unifi/network-policies?edge=nope").await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+
+    // Stale or wrong requests change nothing.
+    let put = |edge: &str, site: &str, generation: &str, policy: Value| json!({"edge": edge, "site": site, "generation": generation, "policy": policy});
+    let manage = json!({"network": "lan", "redirect": "manage", "ipv6": "reject", "destination": "off"});
+    for (body, code) in [
+        (
+            put(&id2, "s1", "0000000000000000", manage.clone()),
+            "controller_changed",
+        ),
+        (put(&id2, "s9", &g, manage.clone()), "site_changed"),
+        (
+            put(&id2, "s1", &g, json!({"network": "gone", "redirect": "check"})),
+            "object_missing",
+        ),
+    ] {
+        let (st, v) = send_ui(&c, Method::PUT, "/unifi/network-policies", Some(body)).await;
+        assert_eq!(st, StatusCode::CONFLICT, "{v}");
+        assert_eq!(v["error"]["code"], code, "{v}");
+    }
+    // e1 is a Debian edge: the edge's config checks refuse it.
+    let (st, v) = send_ui(
+        &c,
+        Method::PUT,
+        "/unifi/network-policies",
+        Some(put(&id1, "s1", &g, manage.clone())),
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY, "{v}");
+    assert!(v.to_string().contains("networks_not_unifi"), "{v}");
+
+    // e2's LAN managed: only e2's config changes; the designated edge gets the intent.
+    let (st, v) = send_ui(
+        &c,
+        Method::PUT,
+        "/unifi/network-policies",
+        Some(put(&id2, "s1", &g, manage.clone())),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    assert_eq!(v["policy"]["redirect"], "manage");
+    let m = c.state.config.model().await.unwrap();
+    assert_eq!(m.edges[&id2].settings.unifi.networks.len(), 1);
+    assert!(
+        m.edges[&id1].settings.unifi.networks.is_empty(),
+        "the other edge is untouched"
+    );
+    until("the intent in e1's manifest", || async {
+        nat_requests(&e1).await.0.len() == 1
+    })
+    .await;
+    let (intents, rules) = nat_requests(&e1).await;
+    let key = picket_api::unifi_nat::nat_key(&id2, "s1", "lan", picket_api::unifi_nat::Family::Ipv4);
+    assert_eq!(intents[0]["key"], key.as_str());
+    assert_eq!(intents[0]["generation"], g.as_str());
+    assert_eq!(intents[0]["edge"], id2.as_str());
+    assert!(intents[0]["target"].is_null(), "no proven listener yet");
+    assert!(rules.is_empty());
+    assert!(nat_requests(&e2).await.0.is_empty(), "only the designated edge");
+
+    // e2 reports its LAN: a target of another generation, then one that isn't the gateway
+    // address, are never used; the proven gateway listener is.
+    let (mut ws2, _) = e2.session(hello("b2")).await;
+    let report = |generation: &str, target: &str, dns: &str| {
+        let mut hb = heartbeat("b2", Timestamp::now(), 1000, 0);
+        hb["unifi_networks"] = json!([{"network": "lan", "generation": generation, "redirect": "manage", "destination": "off",
+            "interface": "br0", "families": [{"family": "ipv4", "dns": dns, "target": target,
+            "destination": "off"}]}]);
+        json!({"type": "heartbeat", "data": hb})
+    };
+    stored_heartbeat(
+        &c,
+        &e2,
+        &mut ws2,
+        report("0000000000000000", "192.168.1.1:53", "redirect"),
+    )
+    .await;
+    stored_heartbeat(&c, &e2, &mut ws2, report(&g, "192.168.1.9:53", "redirect")).await;
+    assert!(nat_requests(&e1).await.0[0]["target"].is_null());
+    send(&mut ws2, report(&g, "192.168.1.1:5353", "redirect")).await;
+    until("the proven target", || async {
+        nat_requests(&e1).await.0[0]["target"] == "192.168.1.1:5353"
+    })
+    .await;
+    let rows = policies(&c, &format!("?edge={id2}")).await;
+    let lan2 = row(&rows, &id2, "lan");
+    assert_eq!(lan2["status"]["families"][0]["dns"], "redirect", "{lan2}");
+    assert_eq!(lan2["status"]["interface"], "br0");
+
+    // The helper goes away: e2 says so, and the target stays (the redirect fails closed).
+    let mut hb = heartbeat("b2", Timestamp::now(), 1000, 0);
+    hb["unifi_networks"] = json!([{"network": "lan", "generation": g, "redirect": "manage", "destination": "off",
+        "families": [{"family": "ipv4", "dns": "unavailable",
+        "dns_reason": "the firewall helper is unreachable", "destination": "off"}]}]);
+    stored_heartbeat(&c, &e2, &mut ws2, json!({"type": "heartbeat", "data": hb})).await;
+    until("the helper's absence shown", || async {
+        row(&policies(&c, &format!("?edge={id2}")).await, &id2, "lan")["status"]["families"][0]["dns"]
+            == "unavailable"
+    })
+    .await;
+    assert_eq!(nat_requests(&e1).await.0[0]["target"], "192.168.1.1:5353");
+
+    // The designated edge reports the rule it made, and an older one it can't prove gone.
+    let (mut ws1, _) = e1.session(hello("b1")).await;
+    let now = Timestamp::now().as_second();
+    let mut hb = heartbeat("b1", Timestamp::now(), 1000, 0);
+    hb["applied"] = json!({
+        "controller_nat": {key.clone(): {"state": "verified", "key": key, "generation": g, "family": "ipv4",
+            "target": nat_requests(&e1).await.0[0]["target"], "rule_id": "aaaaaaaaaaaaaaaaaaaaaaaa", "marker": "0123456789abcdef", "at": now}},
+        "controller_nat_rules": {
+            "0123456789abcdef": {"marker": "0123456789abcdef", "key": key, "generation": g, "edge": id2,
+                "site": "s1", "network": "lan", "family": "ipv4", "rule_id": "aaaaaaaaaaaaaaaaaaaaaaaa",
+                "state": "owned", "at": now},
+            "fedcba9876543210": {"marker": "fedcba9876543210", "key": "k-old", "generation": "g-old", "edge": "e9",
+                "site": "s1", "network": "lan", "family": "ipv4", "rule_id": "bbbbbbbbbbbbbbbbbbbbbbbb",
+                "state": "unproven", "error": {"code": "unproven", "detail": "not on this controller"}, "at": now}
+        }
+    });
+    send(&mut ws1, json!({"type": "heartbeat", "data": hb})).await;
+    until("both rules listed to the designated edge", || async {
+        nat_requests(&e1).await.1.len() == 2
+    })
+    .await;
+    let (_, rules) = nat_requests(&e1).await;
+    let flag = |m: &str| {
+        rules.iter().find(|r| r["marker"] == m).unwrap()["remove"]
+            .as_bool()
+            .unwrap_or(false)
+    };
+    assert!(!flag("0123456789abcdef"), "its intent wants it");
+    assert!(flag("fedcba9876543210"), "no intent wants it");
+    let rows = policies(&c, "").await;
+    let lan2 = row(&rows, &id2, "lan");
+    let nat = lan2["nat"].as_array().unwrap();
+    assert_eq!(nat.len(), 1, "{lan2}");
+    assert_eq!(nat[0]["state"], "verified");
+    let left = row(&rows, "e9", "lan");
+    assert_eq!(left["editable"], false);
+    assert_eq!(left["nat"][0]["state"], "cleanup_pending");
+    assert_eq!(left["nat"][0]["marker"], "fedcba9876543210");
+
+    // Verification of the same rule key at a different port says nothing about this listener.
+    let moved = nat[0]["target"].as_str().unwrap().replace(":5353", ":5354");
+    stored_heartbeat(&c, &e2, &mut ws2, report(&g, &moved, "missing")).await;
+    let changed = policies(&c, "").await;
+    assert_eq!(row(&changed, &id2, "lan")["nat"], json!([]));
+
+    // Dismissing: Picket's own rule is refused, the unproven one goes.
+    let (st, v) = send_ui(
+        &c,
+        Method::DELETE,
+        "/unifi/network-policies/cleanup/0123456789abcdef",
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{v}");
+    assert_eq!(v["error"]["code"], "still_owned");
+    let (st, _) = send_ui(
+        &c,
+        Method::DELETE,
+        "/unifi/network-policies/cleanup/fedcba9876543210",
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::NO_CONTENT);
+    until("the dismissed rule gone", || async {
+        nat_requests(&e1).await.1.len() == 1
+    })
+    .await;
+    assert!(!policies(&c, "").await.iter().any(|r| r["edge"] == "e9"));
+
+    // Off: the intent goes and the rule is marked for removal, shown as cleanup until the
+    // designated edge reads it back as gone.
+    let off = json!({"network": "lan"});
+    let (st, v) = send_ui(
+        &c,
+        Method::PUT,
+        "/unifi/network-policies",
+        Some(put(&id2, "s1", &g, off)),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    assert!(
+        c.state.config.model().await.unwrap().edges[&id2]
+            .settings
+            .unifi
+            .networks
+            .is_empty()
+    );
+    until("the removal asked for", || async {
+        let (i, r) = nat_requests(&e1).await;
+        i.is_empty() && r.len() == 1 && r[0]["remove"] == true
+    })
+    .await;
+    let lan2 = row(&policies(&c, &format!("?edge={id2}")).await, &id2, "lan").clone();
+    assert_eq!(lan2["nat"].as_array().unwrap().len(), 1, "{lan2}");
+    assert_eq!(lan2["nat"][0]["state"], "cleanup_pending");
+    let mut hb = heartbeat("b1", Timestamp::now(), 1000, 0);
+    hb["applied"] = json!({"controller_nat_rules": {"0123456789abcdef": {"marker": "0123456789abcdef", "key": key,
+        "generation": g, "edge": id2, "site": "s1", "network": "lan", "family": "ipv4",
+        "rule_id": "aaaaaaaaaaaaaaaaaaaaaaaa", "state": "removed", "at": now}}});
+    send(&mut ws1, json!({"type": "heartbeat", "data": hb})).await;
+    until("the rule forgotten", || async {
+        nat_requests(&e1).await.1.is_empty()
+    })
+    .await;
+    assert!(
+        row(&policies(&c, &format!("?edge={id2}")).await, &id2, "lan")["nat"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    // A stale report from another edge never brings it back.
+    let mut hb = heartbeat("b2", Timestamp::now(), 1000, 0);
+    hb["applied"] = json!({"controller_nat_rules": {"0123456789abcdef": {"marker": "0123456789abcdef", "key": key,
+        "generation": g, "edge": id2, "site": "s1", "network": "lan", "family": "ipv4",
+        "rule_id": "aaaaaaaaaaaaaaaaaaaaaaaa", "state": "owned", "at": now}}});
+    stored_heartbeat(&c, &e2, &mut ws2, json!({"type": "heartbeat", "data": hb})).await;
+    assert!(nat_requests(&e1).await.1.is_empty());
+
+    // Writes off: manage is refused, check still taken.
+    let (st, v) = send_ui(
+        &c,
+        Method::PUT,
+        "/unifi/controller",
+        Some(json!({"edge": id1, "url": "https://192.168.1.1", "api_key_secret": "unifi_key", "writes": false})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    assert_eq!(generation(&c).await, g, "the same controller");
+    let rows = policies(&c, &format!("?edge={id2}")).await;
+    assert_eq!(row(&rows, &id2, "lan")["can_manage"], false);
+    let (st, v) = send_ui(
+        &c,
+        Method::PUT,
+        "/unifi/network-policies",
+        Some(put(&id2, "s1", &g, manage)),
+    )
+    .await;
+    assert_eq!(
+        (st, v["error"]["code"].as_str()),
+        (StatusCode::CONFLICT, Some("writes_disabled")),
+        "{v}"
+    );
+    let check = json!({"network": "iot", "redirect": "check", "destination": "monitor"});
+    let (st, v) = send_ui(
+        &c,
+        Method::PUT,
+        "/unifi/network-policies",
+        Some(put(&id2, "s1", &g, check)),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+}
+
+/// All integrated edges together redirect at most as many network families as one manifest
+/// carries: past that, the change is refused, naming the total.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn redirected_families_are_bounded_across_edges() {
+    use picket_api::unifi_nat::{Ipv6Dns, MAX_NETWORK_POLICIES, NetworkPolicy, RedirectMode};
+    let (c, _e1, e2) = setup(json!({})).await;
+    let e3 = FakeEdge::registered(&c, "e3").await;
+    let e4 = FakeEdge::registered(&c, "e4").await;
+    for e in [&e2, &e3, &e4] {
+        integrate(&c, e, "s1").await;
+    }
+    let set = |id: &FakeEdge, n: usize, ipv6: Ipv6Dns| {
+        let id = id.id.clone();
+        let c = &c;
+        async move {
+            let mut def = c.state.config.model().await.unwrap().edges[&id].clone();
+            def.settings.unifi.networks = (0..n)
+                .map(|i| NetworkPolicy {
+                    network: format!("n{i}"),
+                    redirect: RedirectMode::Check,
+                    ipv6,
+                    ..Default::default()
+                })
+                .collect();
+            c.state
+                .config
+                .apply(
+                    EntityKind::Edge,
+                    Op::Update(id, serde_json::to_value(&def).unwrap()),
+                    Actor::cli(),
+                    None,
+                )
+                .await
+        }
+    };
+    // Each edge within its own bound; two of them, both families: the manifest's bound.
+    set(&e2, MAX_NETWORK_POLICIES, Ipv6Dns::Redirect).await.unwrap();
+    set(&e3, MAX_NETWORK_POLICIES, Ipv6Dns::Redirect).await.unwrap();
+    let total = 2 * 2 * MAX_NETWORK_POLICIES;
+    assert_eq!(total, picket_api::unifi_nat::MAX_NAT_INTENTS);
+    // One more family on a third edge is refused, and nothing changed.
+    let e = format!("{:?}", set(&e4, 1, Ipv6Dns::Reject).await.unwrap_err());
+    assert!(e.contains("too_many_redirects") && e.contains("257"), "{e}");
+    assert!(
+        c.state.config.model().await.unwrap().edges[&e4.id]
+            .settings
+            .unifi
+            .networks
+            .is_empty()
+    );
+    // Fewer elsewhere makes room.
+    set(&e3, MAX_NETWORK_POLICIES - 1, Ipv6Dns::Redirect)
+        .await
+        .unwrap();
+    set(&e4, 1, Ipv6Dns::Redirect).await.unwrap();
+}
+
+/// `PUT unifi/network-policies` as a test sends it.
+fn policy_put(edge: &str, generation: &str, policy: Value) -> Value {
+    json!({"edge": edge, "site": "s1", "generation": generation, "policy": policy})
+}
+
+async fn put_policy(c: &common::Core, edge: &str, generation: &str, policy: Value) -> Value {
+    let (st, v) = send_ui(
+        c,
+        Method::PUT,
+        "/unifi/network-policies",
+        Some(policy_put(edge, generation, policy)),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    v
+}
+
+/// A new controller generation (here the API key's secret reference changing) suspends every
+/// network policy, DNS and destination alike, until an operator confirms it again through the
+/// network policies API: the edge gets it off, no NAT intent is sent (even once a fresh read
+/// shows the same networks and the edge proves a target), and Picket's rule stays listed, not
+/// removed. Neither an unrelated save of the edge nor its settings saved directly confirm
+/// anything; a `PUT` of the policy under the new generation does, for that network alone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_new_controller_suspends_network_policies_until_confirmed() {
+    let (c, e1, e2) = setup(json!({"writes": true})).await;
+    let id2 = e2.id.clone();
+    c.state.edges.hub.set_heartbeat_interval(Duration::ZERO);
+    let mut r = read("r1", Timestamp::now(), true, true, "Emma");
+    r["capabilities"]["nat"] = json!(true);
+    post_read(&c, &e1, &r).await;
+    let g = generation(&c).await;
+    let manage = json!({"network": "lan", "redirect": "manage", "ipv6": "reject", "destination": "off"});
+    let check = json!({"network": "iot", "redirect": "check", "ipv6": "reject", "destination": "monitor"});
+    let v = put_policy(&c, &id2, &g, manage.clone()).await;
+    assert!(v["suspended"].is_null(), "{v}");
+    put_policy(&c, &id2, &g, check.clone()).await;
+    until("both intents", || async { nat_requests(&e1).await.0.len() == 2 }).await;
+    // The designated edge reports the rule it made for the LAN.
+    let key = picket_api::unifi_nat::nat_key(&id2, "s1", "lan", picket_api::unifi_nat::Family::Ipv4);
+    let (mut ws1, _) = e1.session(hello("b1")).await;
+    let mut hb = heartbeat("b1", Timestamp::now(), 1000, 0);
+    hb["applied"] = json!({"controller_nat_rules": {"0123456789abcdef": {"marker": "0123456789abcdef",
+        "key": key, "generation": g, "edge": id2, "site": "s1", "network": "lan", "family": "ipv4",
+        "rule_id": "aaaaaaaaaaaaaaaaaaaaaaaa", "state": "owned", "at": Timestamp::now().as_second()}}});
+    send(&mut ws1, json!({"type": "heartbeat", "data": hb})).await;
+    until("the rule listed", || async {
+        nat_requests(&e1).await.1.len() == 1
+    })
+    .await;
+
+    // The key's secret reference changes: a new generation, and a fresh read of the same ids.
+    let (st, _) = send_ui(
+        &c,
+        Method::PUT,
+        "/secrets/unifi_key2",
+        Some(json!({"value": "k-456"})),
+    )
+    .await;
+    assert!(st.is_success(), "{st}");
+    let (st, v) = send_ui(
+        &c,
+        Method::PUT,
+        "/unifi/controller",
+        Some(json!({"edge": e1.id, "url": "https://192.168.1.1", "api_key_secret": "unifi_key2", "writes": true})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    let g2 = generation(&c).await;
+    assert_ne!(g2, g);
+    let mut r = read("r2", Timestamp::now(), true, true, "Emma");
+    r["capabilities"]["nat"] = json!(true);
+    post_read(&c, &e1, &r).await;
+    let suspended = |rows: &[Value], n: &str| row(rows, &id2, n)["suspended"].as_str().map(str::to_owned);
+    until("both policies suspended", || async {
+        let rows = policies(&c, &format!("?edge={id2}")).await;
+        ["lan", "iot"]
+            .iter()
+            .all(|n| suspended(&rows, n).is_some_and(|s| s.contains("another controller")))
+            && rows.iter().all(|r| r["generation"] == g2.as_str())
+    })
+    .await;
+    let rows = policies(&c, &format!("?edge={id2}")).await;
+    assert_eq!(
+        row(&rows, &id2, "lan")["policy"]["redirect"],
+        "manage",
+        "kept as set"
+    );
+    let all_off = |cfg: &Value| {
+        let n = cfg["unifi"]["networks"].as_array().cloned().unwrap_or_default();
+        n.len() == 2
+            && n.iter()
+                .all(|p| p["redirect"] == "off" && p["destination"] == "off")
+    };
+    until("the edge gets them off", || async {
+        all_off(&e2.config(None).await.2)
+    })
+    .await;
+    let unchanged = || async {
+        let (intents, rules) = nat_requests(&e1).await;
+        intents.is_empty() && rules.len() == 1 && rules[0]["remove"] != true
+    };
+    until("no intent, the rule kept", unchanged).await;
+    // The edge proves a target under the new generation: still nothing is sent.
+    let (mut ws2, _) = e2.session(hello("b2")).await;
+    let mut hb = heartbeat("b2", Timestamp::now(), 1000, 0);
+    hb["unifi_networks"] = json!([{"network": "lan", "generation": g2, "redirect": "manage",
+        "destination": "off", "interface": "br0", "families": [{"family": "ipv4", "dns": "redirect",
+        "target": "192.168.1.1:53", "destination": "off"}]}]);
+    stored_heartbeat(&c, &e2, &mut ws2, json!({"type": "heartbeat", "data": hb})).await;
+    // An unrelated save of the edge, then its settings saved directly with a policy changed.
+    let mut def = c.state.config.model().await.unwrap().edges[&id2].clone();
+    for d in [def.clone(), {
+        def.settings.unifi.networks[0].ipv6 = picket_api::unifi_nat::Ipv6Dns::Redirect;
+        def.clone()
+    }] {
+        c.state
+            .config
+            .apply(
+                EntityKind::Edge,
+                Op::Update(id2.clone(), serde_json::to_value(&d).unwrap()),
+                Actor::cli(),
+                None,
+            )
+            .await
+            .unwrap();
+    }
+    common::wait::settled(&c).await;
+    assert!(unchanged().await, "{:?}", nat_requests(&e1).await);
+    assert!(all_off(&e2.config(None).await.2));
+    let rows = policies(&c, &format!("?edge={id2}")).await;
+    assert!(suspended(&rows, "lan").is_some() && suspended(&rows, "iot").is_some());
+
+    // Confirmed again through the API, under the new generation: the LAN alone applies.
+    let v = put_policy(&c, &id2, &g2, manage).await;
+    assert!(v["suspended"].is_null(), "{v}");
+    until("the LAN's intent under the new generation", || async {
+        let (i, r) = nat_requests(&e1).await;
+        i.len() == 1
+            && i[0]["key"] == key.as_str()
+            && i[0]["generation"] == g2.as_str()
+            && r[0]["remove"] != true
+    })
+    .await;
+    until("the edge gets the LAN's policy", || async {
+        let cfg = e2.config(None).await.2;
+        let n = cfg["unifi"]["networks"].as_array().cloned().unwrap_or_default();
+        n.iter()
+            .any(|p| p["network"] == "lan" && p["redirect"] == "manage")
+            && n.iter()
+                .any(|p| p["network"] == "iot" && p["redirect"] == "off" && p["destination"] == "off")
+    })
+    .await;
+    let rows = policies(&c, &format!("?edge={id2}")).await;
+    assert!(suspended(&rows, "lan").is_none());
+    assert!(suspended(&rows, "iot").is_some());
+    // Sending a policy unchanged confirms it all the same.
+    let v = put_policy(&c, &id2, &g2, check).await;
+    assert!(v["suspended"].is_null(), "{v}");
+    until("both intents again", || async {
+        nat_requests(&e1).await.0.len() == 2
+    })
+    .await;
+
+    // Restoring a previous edge settings document must not re-authorise a removed policy.
+    let original = c.state.config.model().await.unwrap().edges[&id2].clone();
+    let mut changed = original.clone();
+    changed.settings.unifi.networks.retain(|p| p.network != "lan");
+    for def in [changed, original] {
+        c.state
+            .config
+            .apply(
+                EntityKind::Edge,
+                Op::Update(id2.clone(), serde_json::to_value(&def).unwrap()),
+                Actor::cli(),
+                None,
+            )
+            .await
+            .unwrap();
+    }
+    let rows = policies(&c, &format!("?edge={id2}")).await;
+    assert!(suspended(&rows, "lan").is_some());
+    assert!(suspended(&rows, "iot").is_none());
+}
+
+/// A policy can always be turned off: of a network gone from the read (success, not 404), one
+/// disabled in UniFi, or one now routed. A report the edge made under an earlier policy is never
+/// shown as the status of the current one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_policy_is_turned_off_whatever_became_of_its_network() {
+    let (c, e1, e2) = setup(json!({"writes": true})).await;
+    let id2 = e2.id.clone();
+    c.state.edges.hub.set_heartbeat_interval(Duration::ZERO);
+    let vpn = json!({"id": "vpn", "name": "VPN", "purpose": "corporate", "subnets": ["192.168.30.1/24"], "enabled": true});
+    let mut r = read("r1", Timestamp::now(), true, true, "Emma");
+    r["capabilities"]["nat"] = json!(true);
+    r["sites"][0]["networks"]
+        .as_array_mut()
+        .unwrap()
+        .push(vpn.clone());
+    post_read(&c, &e1, &r).await;
+    let g = generation(&c).await;
+    for n in ["lan", "iot", "vpn"] {
+        put_policy(&c, &id2, &g, json!({"network": n, "redirect": "check"})).await;
+    }
+    // The edge reports the LAN under check; once the policy changes, that report is no status.
+    let (mut ws2, _) = e2.session(hello("b2")).await;
+    let mut hb = heartbeat("b2", Timestamp::now(), 1000, 0);
+    hb["unifi_networks"] = json!([{"network": "lan", "generation": g, "redirect": "check",
+        "destination": "off", "interface": "br0", "families": [{"family": "ipv4", "dns": "redirect", "destination": "off"}]}]);
+    send(&mut ws2, json!({"type": "heartbeat", "data": hb})).await;
+    until("the LAN's status", || async {
+        row(&policies(&c, &format!("?edge={id2}")).await, &id2, "lan")["status"]["families"][0]["dns"]
+            == "redirect"
+    })
+    .await;
+    let v = put_policy(
+        &c,
+        &id2,
+        &g,
+        json!({"network": "lan", "redirect": "check", "destination": "monitor"}),
+    )
+    .await;
+    assert!(
+        v["status"].is_null() && v["status_at"].is_null(),
+        "an older policy's report: {v}"
+    );
+
+    // The next read: the LAN disabled, IoT gone, the VPN routed.
+    let mut r = read("r2", Timestamp::now(), true, true, "Emma");
+    r["capabilities"]["nat"] = json!(true);
+    let nets = r["sites"][0]["networks"].as_array_mut().unwrap();
+    nets[0]["enabled"] = json!(false);
+    nets.remove(1);
+    let mut vpn = vpn;
+    vpn["purpose"] = json!("site-vpn");
+    nets.push(vpn);
+    post_read(&c, &e1, &r).await;
+    until("the new read's rows", || async {
+        let rows = policies(&c, &format!("?edge={id2}")).await;
+        row(&rows, &id2, "iot")["name"].is_null()
+    })
+    .await;
+    let rows = policies(&c, &format!("?edge={id2}")).await;
+    for n in ["lan", "iot", "vpn"] {
+        let r = row(&rows, &id2, n);
+        assert_eq!(r["editable"], true, "{r}");
+        assert_eq!(r["off_only"], true, "{r}");
+        assert!(r["reason"].as_str().unwrap().contains("turned off"), "{r}");
+    }
+    // Nothing but off is taken for them.
+    let (st, v) = send_ui(
+        &c,
+        Method::PUT,
+        "/unifi/network-policies",
+        Some(policy_put(
+            &id2,
+            &g,
+            json!({"network": "lan", "redirect": "check"}),
+        )),
+    )
+    .await;
+    assert_eq!(
+        (st, v["error"]["code"].as_str()),
+        (StatusCode::CONFLICT, Some("network_disabled")),
+        "{v}"
+    );
+    for n in ["iot", "lan", "vpn"] {
+        let v = put_policy(&c, &id2, &g, json!({"network": n, "ipv6": "redirect"})).await;
+        assert_eq!(
+            (v["network"].as_str(), v["policy"]["redirect"].as_str()),
+            (Some(n), Some("off")),
+            "{v}"
+        );
+    }
+    assert!(
+        c.state.config.model().await.unwrap().edges[&id2]
+            .settings
+            .unifi
+            .networks
+            .is_empty()
+    );
+}

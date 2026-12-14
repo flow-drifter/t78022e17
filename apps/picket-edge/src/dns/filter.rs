@@ -180,6 +180,31 @@ pub enum Target<'a> {
 pub trait TempAllows: Send + Sync {
     /// The allow covering `name` for `device`, if any.
     fn find(&self, device: &DeviceKey, name: NameRef<'_>) -> Option<TempAllowHit>;
+
+    /// The allow covering `name` for `device` made under `profile` (the profile of the block it
+    /// lifts): an integrated edge's allows hold only under the profile they were made for, so
+    /// a device whose assignment moves it to another profile (or that names another one) isn't
+    /// carried past that profile's blocks (#729).
+    fn find_for(&self, device: &DeviceKey, profile: &str, name: NameRef<'_>) -> Option<TempAllowHit>;
+}
+
+/// Temporary allows, held to one profile when `profile` is set ([`TempAllows::find_for`]).
+pub struct Scoped<'a> {
+    pub inner: &'a dyn TempAllows,
+    pub profile: Option<&'a str>,
+}
+
+impl TempAllows for Scoped<'_> {
+    fn find(&self, device: &DeviceKey, name: NameRef<'_>) -> Option<TempAllowHit> {
+        match self.profile {
+            Some(p) => self.inner.find_for(device, p, name),
+            None => self.inner.find(device, name),
+        }
+    }
+
+    fn find_for(&self, device: &DeviceKey, profile: &str, name: NameRef<'_>) -> Option<TempAllowHit> {
+        self.inner.find_for(device, profile, name)
+    }
 }
 
 /// No temporary allows.
@@ -189,11 +214,24 @@ impl TempAllows for NoTempAllows {
     fn find(&self, _: &DeviceKey, _: NameRef<'_>) -> Option<TempAllowHit> {
         None
     }
+
+    fn find_for(&self, _: &DeviceKey, _: &str, _: NameRef<'_>) -> Option<TempAllowHit> {
+        None
+    }
 }
 
-/// An index over a snapshot of `allows.json`: device → (name, subdomains, expiry, allow id).
+/// One indexed allow: name, subdomains, expiry, allow id and the profile of its block.
+type Indexed = (
+    WireName,
+    bool,
+    picket_api::time::Timestamp,
+    String,
+    Option<Arc<str>>,
+);
+
+/// An index over a snapshot of `allows.json`: device → its DNS allows.
 pub struct AllowIndex {
-    by_device: HashMap<String, Vec<(WireName, bool, picket_api::time::Timestamp, String)>>,
+    by_device: HashMap<String, Vec<Indexed>>,
     /// Expiry is judged only on a synchronised clock (README §2 Clocks).
     clock: Option<Arc<crate::clock::Clock>>,
 }
@@ -213,6 +251,7 @@ impl AllowIndex {
                 a.subdomains.unwrap_or(false),
                 a.expires_at,
                 a.allow_id.clone(),
+                a.profile.as_deref().map(Arc::from),
             ));
         }
         Self { by_device, clock }
@@ -225,6 +264,16 @@ impl AllowIndex {
 
 impl TempAllows for AllowIndex {
     fn find(&self, device: &DeviceKey, name: NameRef<'_>) -> Option<TempAllowHit> {
+        self.find_in(device, None, name)
+    }
+
+    fn find_for(&self, device: &DeviceKey, profile: &str, name: NameRef<'_>) -> Option<TempAllowHit> {
+        self.find_in(device, Some(profile), name)
+    }
+}
+
+impl AllowIndex {
+    fn find_in(&self, device: &DeviceKey, profile: Option<&str>, name: NameRef<'_>) -> Option<TempAllowHit> {
         if self.by_device.is_empty() {
             return None;
         }
@@ -234,8 +283,13 @@ impl TempAllows for AllowIndex {
             .as_ref()
             .filter(|c| c.synced())
             .map(|_| Timestamp::now());
-        list.iter().find_map(|(t, subs, exp, id)| {
+        list.iter().find_map(|(t, subs, exp, id, p)| {
             if now.is_some_and(|n| *exp <= n) {
+                return None;
+            }
+            if let Some(want) = profile
+                && p.as_deref() != Some(want)
+            {
                 return None;
             }
             let hit = if *subs {
@@ -596,6 +650,28 @@ mod tests {
         assert!(idx.find(&dev, q("ads.example.com").as_name()).is_some());
         assert!(idx.find(&other, q("ads.example.com").as_name()).is_none());
         assert!(idx.find(&dev, q("expired.example.com").as_name()).is_none());
+        // Held to a profile, an allow holds only under the profile of its block (kids).
+        assert!(
+            idx.find_for(&dev, "kids", q("ads.example.com").as_name())
+                .is_some()
+        );
+        assert!(
+            idx.find_for(&dev, "adults", q("ads.example.com").as_name())
+                .is_none()
+        );
+        let scoped = Scoped {
+            inner: &idx,
+            profile: Some("adults"),
+        };
+        assert!(scoped.find(&dev, q("ads.example.com").as_name()).is_none());
+        let open = Scoped {
+            inner: &idx,
+            profile: None,
+        };
+        assert!(
+            open.find(&dev, q("ads.example.com").as_name()).is_some(),
+            "a standalone edge's"
+        );
         // Without a synchronised clock nothing counts as expired.
         let idx = AllowIndex::build(&f, Some(crate::clock::Clock::fixed(false)));
         assert!(idx.find(&dev, q("expired.example.com").as_name()).is_some());

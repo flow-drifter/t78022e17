@@ -86,6 +86,12 @@ pub struct LocalConfig {
     pub release_keys: Vec<String>,
     /// `data_dir` from the file, if set (`--data-dir` and the platform default come on top).
     pub data_dir: Option<PathBuf>,
+    /// The designated edge's UniFi webhook listener (#729), off unless set:
+    /// `{"listen": "ip:port", "token": "<32–128 of A-Za-z0-9_->"}`.
+    pub unifi_webhook: Option<crate::controller::webhook::WebhookConfig>,
+    /// Which local processes' DNS queries are the gateway's own (#729,
+    /// [`crate::gateway::origin`]): none by default.
+    pub gateway_origin: crate::gateway::origin::OriginConfig,
 }
 
 impl Default for LocalConfig {
@@ -98,6 +104,8 @@ impl Default for LocalConfig {
             updates_enabled: true,
             release_keys: default_release_keys(),
             data_dir: None,
+            unifi_webhook: None,
+            gateway_origin: Default::default(),
         }
     }
 }
@@ -200,6 +208,14 @@ struct Raw {
     updates_enabled: Option<bool>,
     release_keys: Option<Vec<String>>,
     data_dir: Option<PathBuf>,
+    unifi_webhook: Option<RawWebhook>,
+    gateway_origin: Option<crate::gateway::origin::OriginConfig>,
+}
+
+#[derive(Deserialize)]
+struct RawWebhook {
+    listen: String,
+    token: String,
 }
 
 /// Parses and validates `edge.json` text.
@@ -266,7 +282,35 @@ pub fn parse(text: &[u8]) -> Result<LocalConfig> {
         c.release_keys = keys.into_iter().map(|k| k.trim().to_owned()).collect();
     }
     c.data_dir = raw.data_dir;
+    c.unifi_webhook = raw.unifi_webhook.map(parse_webhook).transpose()?;
+    if let Some(g) = raw.gateway_origin {
+        g.validate().map_err(|e| anyhow!("edge.json: {e}"))?;
+        c.gateway_origin = g;
+    }
     Ok(c)
+}
+
+fn parse_webhook(w: RawWebhook) -> Result<crate::controller::webhook::WebhookConfig> {
+    let listen = w
+        .listen
+        .parse::<SocketAddr>()
+        .map_err(|_| anyhow!("edge.json: unifi_webhook.listen isn't ip:port"))?;
+    if !crate::controller::webhook::WebhookConfig::listen_ok(&listen) {
+        bail!(
+            "edge.json: unifi_webhook.listen must be a loopback address (front it with a local HTTPS proxy)"
+        );
+    }
+    // Port 0 would bind a port nobody is told: the proxy in front could never reach it.
+    if listen.port() == 0 {
+        bail!("edge.json: unifi_webhook.listen needs a fixed port");
+    }
+    if !crate::controller::webhook::WebhookConfig::token_ok(&w.token) {
+        bail!("edge.json: unifi_webhook.token must be 32–128 of A-Z, a-z, 0-9, - and _");
+    }
+    Ok(crate::controller::webhook::WebhookConfig {
+        listen,
+        token: w.token,
+    })
 }
 
 /// Loads `edge.json`. A missing file is an empty config (a first start before `setup`, or a
@@ -437,6 +481,30 @@ mod tests {
         }
         let e = parse(br#"{"core_url": "https://core.lan:7443"}"#).unwrap_err();
         assert!(e.to_string().contains("IP literal"), "{e}");
+    }
+
+    #[test]
+    fn the_unifi_hint_listener_is_loopback_only() {
+        let token = "t".repeat(40);
+        let c = parse(
+            format!(r#"{{"unifi_webhook": {{"listen": "127.0.0.1:8099", "token": "{token}"}}}}"#).as_bytes(),
+        )
+        .unwrap();
+        assert_eq!(c.unifi_webhook.unwrap().listen, "127.0.0.1:8099".parse().unwrap());
+        for listen in ["0.0.0.0:8099", "192.168.1.2:8099", "[::]:8099"] {
+            let e = parse(
+                format!(r#"{{"unifi_webhook": {{"listen": "{listen}", "token": "{token}"}}}}"#).as_bytes(),
+            )
+            .unwrap_err();
+            assert!(e.to_string().contains("loopback"), "{listen}: {e}");
+        }
+        for listen in ["127.0.0.1:0", "[::1]:0"] {
+            let e = parse(
+                format!(r#"{{"unifi_webhook": {{"listen": "{listen}", "token": "{token}"}}}}"#).as_bytes(),
+            )
+            .unwrap_err();
+            assert!(e.to_string().contains("fixed port"), "{listen}: {e}");
+        }
     }
 
     #[test]

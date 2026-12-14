@@ -106,6 +106,11 @@ pub fn condition_alert(kind: &str) -> Option<(crate::alerts::Delayed, Severity)>
         c::DIAG_OFF_SSD => (delayed::EDGE_DIAG_OFF_SSD, Severity::Warning),
         c::SPOOL_OFF_SSD => (delayed::EDGE_SPOOL_OFF_SSD, Severity::Warning),
         c::PROXY_UNREACHABLE => (delayed::EDGE_PROXY_UNREACHABLE, Severity::Warning),
+        c::UNIFI_ASSIGNMENT => (delayed::EDGE_UNIFI_ASSIGNMENT, Severity::Critical),
+        c::UNIFI_CONTROLLER => (delayed::EDGE_UNIFI_CONTROLLER, Severity::Warning),
+        c::UNIFI_ASSIGNMENT_CONFLICT => (delayed::EDGE_UNIFI_ASSIGNMENT_CONFLICT, Severity::Warning),
+        c::GATEWAY_DESTINATION => (delayed::EDGE_GATEWAY_DESTINATION, Severity::Critical),
+        c::UNIFI_NAT => (delayed::EDGE_UNIFI_NAT, Severity::Warning),
         c::EXTERNAL_HEALTH_FAILED => (delayed::EDGE_EXTERNAL_HEALTH_FAILED, Severity::Warning),
         c::EXTERNAL_HEALTH_REPAIRED => (delayed::EDGE_EXTERNAL_HEALTH_REPAIRED, Severity::Warning),
         _ => return None,
@@ -125,19 +130,101 @@ fn condition_title(c: &Condition, name: &str) -> String {
     let what = match c.kind.as_str() {
         "upstream_down" => format!("every upstream of group {key} is down"),
         "redirect_missing" => {
+            let d = c.detail.as_ref();
+            let nets: Vec<String> = d
+                .and_then(|d| d["interfaces"].as_array())
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .map(|i| crate::util::sanitize_for_message(i, 32))
+                .collect();
+            let on = if nets.is_empty() {
+                String::new()
+            } else {
+                format!(" on {}", nets.join(", "))
+            };
+            let why = d
+                .and_then(|d| d["reason"].as_str())
+                .map(|r| format!(" ({})", crate::util::sanitize_for_message(r, 160)))
+                .unwrap_or_default();
             format!(
-                "Picket can't verify the port-53 redirect for {key}; some queries on monitor and off networks may be unfiltered"
+                "Picket can't verify that every {key} DNS query{on} is intercepted{why}; clients there may use another resolver and bypass its DNS filtering"
             )
         }
         "helper_unreachable" => "picket-edge-helper is unreachable".into(),
         "unifi_conflict" => format!("a UniFi setting conflicts with Picket ({key})"),
+        "unifi_assignment" => match key {
+            "expired" => "its UniFi assignment expired; it refuses integrated access".into(),
+            "unverifiable" => "its clock isn't synchronised, so it can't check its UniFi assignment; it refuses integrated access".into(),
+            _ => "it has no UniFi assignment yet; it refuses integrated access".into(),
+        },
+        "unifi_controller" => format!("its UniFi controller request failed ({key})"),
+        "gateway_destination" => {
+            let d = c.detail.as_ref();
+            let mode = d
+                .and_then(|d| d["mode"].as_str())
+                .map_or_else(|| "its".into(), |m| crate::util::sanitize_for_message(m, 16));
+            let why: Vec<String> = d
+                .and_then(|d| d["reasons"].as_array())
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .take(4)
+                .map(|r| crate::util::sanitize_for_message(r, 160))
+                .collect();
+            let why = if why.is_empty() {
+                String::new()
+            } else {
+                format!(" ({})", why.join("; "))
+            };
+            match key {
+                "rolled_back" => format!(
+                    "the UniFi gateway lost management with {mode} destination access, so Picket's gateway rules were rolled back{why}"
+                ),
+                _ => format!("the UniFi gateway's {mode} destination access isn't in place; UniFi alone decides{why}"),
+            }
+        }
+        "unifi_assignment_conflict" => match key.split_once(':') {
+            Some(("tag", mac)) => format!("UniFi device {mac}'s tags map to several profiles; it is refused"),
+            Some((_, mac)) => format!("client {mac}'s UniFi groups map to several profiles, none its network's; it is refused"),
+            None => format!("a UniFi assignment conflicts ({key})"),
+        },
+        "unifi_nat" => match key {
+            "conflict" => "an administrator's UniFi NAT rule handles a network's port-53 traffic; Picket writes nothing".into(),
+            "cleanup_pending" => "a DNS redirect rule Picket created in UniFi is still to be removed, or can't be proven gone".into(),
+            "missing" => "UniFi has no port-53 redirect for a network in check mode".into(),
+            "read_only" | "writes_disabled" => "Picket may not write the UniFi DNS redirect a network needs".into(),
+            "unsupported" => "this UniFi controller has no NAT rule endpoint Picket can read".into(),
+            _ => format!("a UniFi DNS redirect rule isn't confirmed ({key})"),
+        },
         "listener_failed" => format!("listener {key} failed"),
         "ssd_unavailable" => "the SSD is unavailable".into(),
         "memory_low" => "memory is low".into(),
         "fw_set_full" => format!("firewall set {key} is nearly full"),
         "spool_evicting" => "the log spool is evicting records".into(),
         "helper_disabled" => "Picket's firewall rules are disabled (picket-edge-helper disable)".into(),
-        "fw_layout_unknown" => format!("no place for the firewall check on {key}"),
+        "fw_layout_unknown" => {
+            // Per family, why it has no place (a table that can't be read, say).
+            let why: Vec<String> = c
+                .detail
+                .as_ref()
+                .and_then(Value::as_object)
+                .into_iter()
+                .flatten()
+                .filter_map(|(f, r)| {
+                    Some(format!(
+                        "{}: {}",
+                        crate::util::sanitize_for_message(f, 8),
+                        crate::util::sanitize_for_message(r.as_str()?, 160)
+                    ))
+                })
+                .collect();
+            if why.is_empty() {
+                format!("no place for the firewall check on {key}")
+            } else {
+                format!("no place for the firewall check on {key} ({})", why.join("; "))
+            }
+        }
         "fw_catch_all" => format!("{key}'s catch-all isn't a Block All policy with action Reject"),
         "fw_drift" => "kernel firewall entries differ from the edge's own".into(),
         "firmware_check_failed" => "the self-check after a firmware change failed".into(),
@@ -205,7 +292,18 @@ fn condition_title(c: &Condition, name: &str) -> String {
     format!("Edge {name}: {what}")
 }
 
-/// Steps for the admin, where the alert gives them (core.md §9).
+fn reported_links(c: &Condition, field: &str) -> Vec<String> {
+    c.detail
+        .as_ref()
+        .and_then(|d| d[field].as_array())
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(|i| crate::util::sanitize_for_message(i, 32))
+        .collect()
+}
+
+/// Recovery steps for the administrator.
 fn condition_steps(
     c: &Condition,
     edge: Option<&crate::config::model::EdgeDef>,
@@ -215,7 +313,41 @@ fn condition_steps(
         "redirect_missing" => {
             let family = c.key.as_deref().unwrap_or("ipv4");
             let redirect = edge.and_then(|e| e.settings.unifi.redirect.as_ref());
-            let nets = redirect.map(|r| r.interfaces.join(", ")).unwrap_or_default();
+            let links = reported_links(c, "interfaces");
+            let nets = redirect
+                .map(|r| r.interfaces.join(", "))
+                .unwrap_or_else(|| links.join(", "));
+            let bypass =
+                "so clients on these networks may use another resolver and bypass Picket's DNS filtering";
+            if c.detail.as_ref().is_some_and(|d| d["reason"].is_string()) {
+                return Some(format!(
+                    "Picket couldn't check {family} DNS interception on the redirected networks ({nets}) at all, {bypass}. \
+                     It checks again every few seconds; if this persists, see picket-edge-helper's log on the edge."
+                ));
+            }
+            let rejects = reported_links(c, "reject_interfaces");
+            if family == "ipv6" && !rejects.is_empty() {
+                let redirects: Vec<_> = links.into_iter().filter(|i| !rejects.contains(i)).collect();
+                let mut steps = format!(
+                    "Verify the IPv6 DNS reject on {}. Check that no firewall policy accepts port 53 or DNS-over-TLS ahead of the gateway's user hooks.",
+                    rejects.join(", ")
+                );
+                if !redirects.is_empty() {
+                    steps.push_str(&format!(
+                        " Check the IPv6 Destination NAT rule on {}.",
+                        redirects.join(", ")
+                    ));
+                }
+                return Some(steps);
+            }
+            if family == "ipv6" && redirect.is_some_and(|r| !r.ipv6) {
+                // No IPv6 redirect: the edge's helper rejects IPv6 DNS instead.
+                return Some(format!(
+                    "Picket couldn't verify that every IPv6 port-53 query and DNS-over-TLS connection on the \
+                     redirected networks ({nets}) meets its IPv6 DNS reject, {bypass}. In the UniFi Network app, \
+                     check that no firewall policy accepts that traffic ahead of the gateway's user hooks."
+                ));
+            }
             // The listener the edge checks against: the first `dns` one covering the redirect's
             // interfaces.
             let bind = model.zip(edge).zip(redirect).and_then(|((m, e), r)| {
@@ -237,8 +369,7 @@ fn condition_steps(
                 Some(ip) if ip.is_ipv6() != (family == "ipv6") => {
                     return Some(format!(
                         "The dns listener the redirected networks ({nets}) use is bound to {ip} only, so \
-                         it can't receive {family} queries, and some queries on monitor and off networks \
-                         may be unfiltered."
+                         it can't receive {family} queries, {bypass}."
                     ));
                 }
                 Some(ip) => format!("{ip}, the address the dns listener is bound to,"),
@@ -246,8 +377,7 @@ fn condition_steps(
             };
             Some(format!(
                 "Picket couldn't verify that every TCP and UDP port-53 flow on the redirected networks ({nets}) \
-                 reaches {target} port {port}, so some queries on \
-                 monitor and off networks may be unfiltered. In the UniFi Network app, under Settings → Policy \
+                 reaches {target} port {port}, {bypass}. In the UniFi Network app, under Settings → Policy \
                  Table, check that each of these networks has a Destination NAT rule for both TCP and UDP port \
                  53 to that address and port, and that no earlier NAT rule sends some port-53 traffic \
                  elsewhere. Picket checks a limited number of NAT rules, so a long chain of earlier rules can \
@@ -285,6 +415,11 @@ pub const CONDITION_ALERT_KINDS: &[&str] = &[
     "edge_diag_off_ssd",
     "edge_spool_off_ssd",
     "edge_proxy_unreachable",
+    "edge_unifi_assignment",
+    "edge_unifi_controller",
+    "edge_unifi_assignment_conflict",
+    "edge_gateway_destination",
+    "edge_unifi_nat",
     "edge_external_health_failed",
     "edge_external_health_repaired",
 ];
@@ -629,6 +764,9 @@ struct Effects {
     new_boot: bool,
     recent_boots: i64,
     windows_closed: bool,
+    /// A redirect target or a rule Picket created changed (#729): the designated edge's NAT
+    /// requests follow.
+    nat_designated: Option<String>,
 }
 
 /// Processes a `hello` from session `sid`. Returns false when the session is no longer the
@@ -732,6 +870,17 @@ pub async fn on_hello(
             fx.acked = crate::edges::requests::ack_revoke_list(&tx, &edge_id, h.applied.revoked_allows.as_deref(), &acked_at)?;
             fx.grants = crate::edges::grants::ack(&tx, &edge_id, &h.applied.grants, &acked_at)?;
             fx.rerender = fx.acked.changed || fx.grants;
+            fx.rerender |= crate::unifi::store::ack_writes(&tx, &edge_id, &h.applied.controller_writes, &acked_at)?;
+            if crate::unifi::nat::note_reports(
+                &tx,
+                &edge_id,
+                &h.applied.controller_nat,
+                &h.applied.controller_nat_rules,
+                &now_s,
+            )? {
+                fx.nat_designated = crate::unifi::nat::designated(&tx)?;
+            }
+            crate::unifi::store::applied(&tx, &edge_id, h.have.assignment.as_deref(), &now_s)?;
             // The edge's secrets key, reported over this authenticated session: a new one has
             // its envelope sealed to it (decision record 0131).
             fx.rerender |= enroll_key(&tx, &edge_id, h.have.secrets_key.as_ref(), &now_s)?;
@@ -803,6 +952,9 @@ pub async fn on_hello(
     if running_changed || fx.rerender {
         state.edges.publisher.trigger(Some(&edge.id));
     }
+    if let Some(d) = &fx.nat_designated {
+        state.edges.publisher.trigger(Some(d));
+    }
     if let Ok(m) = state.config.model_of(crate::config::EntityKind::Edge).await
         && let Some(def) = m.edges.get(&edge.id)
     {
@@ -871,6 +1023,25 @@ pub async fn on_heartbeat(
     let now_s = crate::util::ts(&now);
     hb.ts = picket_api::time::clamp_to_now(hb.ts, now);
     clamp_conditions(&mut hb.conditions, now);
+    if hb
+        .conditions
+        .iter()
+        .any(|c| c.kind == crate::unifi::CONFLICT_CONDITION)
+    {
+        let had = state.edges.hub.live(&edge.id).conditions;
+        crate::unifi::conflict_refresh(state, &had, &hb.conditions).await;
+    }
+    if let Some(h) = hb.unifi_hint.as_deref()
+        && state
+            .edges
+            .hub
+            .live(&edge.id)
+            .heartbeat
+            .as_ref()
+            .is_none_or(|last| last.unifi_hint.as_deref() != Some(h))
+    {
+        crate::unifi::hint_refresh(state).await;
+    }
     // The interface report, when this heartbeat carries one, is merged into its own field: the
     // heartbeat replaces the last one whole, and most say nothing about interfaces.
     let interfaces = take_interfaces(&mut hb.interfaces, now);
@@ -966,6 +1137,19 @@ pub async fn on_heartbeat(
             )?;
             fx.grants = crate::edges::grants::ack(&tx, &edge_id, &hb2.applied.grants, &acked_at)?;
             fx.rerender = fx.acked.changed || fx.grants;
+            fx.rerender |=
+                crate::unifi::store::ack_writes(&tx, &edge_id, &hb2.applied.controller_writes, &acked_at)?;
+            let rules = crate::unifi::nat::note_reports(
+                &tx,
+                &edge_id,
+                &hb2.applied.controller_nat,
+                &hb2.applied.controller_nat_rules,
+                &now_s,
+            )?;
+            if crate::unifi::nat::note_networks(&tx, &edge_id, &hb2.unifi_networks, &now_s)? || rules {
+                fx.nat_designated = crate::unifi::nat::designated(&tx)?;
+            }
+            crate::unifi::store::applied(&tx, &edge_id, hb2.have.assignment.as_deref(), &now_s)?;
             fx.rerender |= enroll_key(&tx, &edge_id, hb2.have.secrets_key.as_ref(), &now_s)?;
             crate::edges::publish::end_pins(&tx, &edge_id, &hb2.have, &now_s)?;
             fx.lags = converge(&tx, &edge_id, hb2.versions.as_ref(), &hb2.have, now)?;
@@ -1044,6 +1228,9 @@ pub async fn on_heartbeat(
     }
     if fx.rerender {
         state.edges.publisher.trigger(Some(&edge.id));
+    }
+    if let Some(d) = &fx.nat_designated {
+        state.edges.publisher.trigger(Some(d));
     }
     // Metrics: stored as received (core.md §10).
     let ts_ms = hb.ts.as_millisecond();
@@ -1403,6 +1590,9 @@ pub async fn watch_once(state: &SharedState) -> CoreResult<()> {
         if let Err(e) = crate::lanca::rotation::other_root_tick(state, &model, id, &def.name).await {
             tracing::warn!(edge = %id, error = %e, "lanca_listener_other_root check failed");
         }
+    }
+    if let Err(e) = crate::unifi::watch(state, &model).await {
+        tracing::warn!(error = %e, "UniFi snapshot check failed");
     }
     crate::lanca::rotation::forget_deleted_edges(state, &model);
     state.metrics.retain_cpu(|e| model.edges.contains_key(e));
@@ -1881,6 +2071,10 @@ pub struct EdgeStatusView {
     /// Where the edge's diagnostic lines go, why not its SSD, and how many were lost, as its
     /// last heartbeat says (#248); null before one that says.
     pub diag_log: Option<picket_api::session::DiagLog>,
+    /// The UniFi gateway's destination access as the edge's helper last found it (#729): mode,
+    /// state, each family's verified block or why it has none, the uplinks, the reasons and
+    /// the management watchdog. Null while the mode is off.
+    pub gateway: Option<picket_api::gateway::GatewayStatus>,
     pub conditions: Vec<Value>,
     /// The config core serves the edge now (its id: what the edge reports running).
     pub config: Option<String>,
@@ -2073,6 +2267,7 @@ pub async fn view(state: &SharedState, edge: &str) -> CoreResult<EdgeStatusView>
             .as_ref()
             .and_then(|h| serde_json::to_value(&**h).ok()),
         diag_log: live.heartbeat.as_ref().and_then(|h| h.diag_log.clone()),
+        gateway: live.heartbeat.as_ref().and_then(|h| h.gateway.clone()),
         conditions: live
             .conditions
             .iter()
@@ -2177,6 +2372,82 @@ mod tests {
     }
 
     #[test]
+    fn redirect_and_layout_titles_name_the_networks_and_why() {
+        let cond = |kind: &str, key: &str, detail: Option<Value>| Condition {
+            kind: kind.into(),
+            key: Some(key.into()),
+            since: Timestamp::UNIX_EPOCH,
+            detail,
+        };
+        let t = condition_title(&cond("redirect_missing", "ipv6", None), "gw");
+        assert_eq!(
+            t,
+            "Edge gw: Picket can't verify that every ipv6 DNS query is intercepted; clients there may use \
+             another resolver and bypass its DNS filtering"
+        );
+        assert!(!t.contains("monitor and off"), "{t}");
+        let t = condition_title(
+            &cond(
+                "redirect_missing",
+                "ipv4",
+                Some(
+                    json!({"interfaces": ["br0", "br10"], "reason": "the ipv4 nat table can't be read (exec_timeout)"}),
+                ),
+            ),
+            "gw",
+        );
+        assert!(
+            t.contains("every ipv4 DNS query on br0, br10 is intercepted (the ipv4 nat table can't be read (exec_timeout))"),
+            "{t}"
+        );
+        let t = condition_title(
+            &cond(
+                "fw_layout_unknown",
+                "br0",
+                Some(json!({"ipv6": "the ipv6 filter table can't be read (exec_timeout)"})),
+            ),
+            "gw",
+        );
+        assert_eq!(
+            t,
+            "Edge gw: no place for the firewall check on br0 (ipv6: the ipv6 filter table can't be read (exec_timeout))"
+        );
+    }
+
+    #[test]
+    fn redirect_steps_for_the_ipv6_reject_and_an_unreadable_table() {
+        let edge: crate::config::model::EdgeDef = serde_json::from_value(serde_json::json!({
+            "id": "e1", "unifi": {"redirect": {"interfaces": ["br0"], "ipv6": false}},
+        }))
+        .unwrap();
+        let c = |key: &str, detail: Option<Value>| Condition {
+            kind: "redirect_missing".into(),
+            key: Some(key.into()),
+            since: Timestamp::UNIX_EPOCH,
+            detail,
+        };
+        let s = condition_steps(&c("ipv6", None), Some(&edge), None).unwrap();
+        assert!(s.contains("meets its IPv6 DNS reject"), "{s}");
+        let detail = json!({"interfaces":["br0","br1"], "reject_interfaces":["br0"]});
+        let mixed = condition_steps(&c("ipv6", Some(detail)), None, None).unwrap();
+        assert!(
+            mixed.contains("reject on br0") && mixed.contains("NAT rule on br1"),
+            "{mixed}"
+        );
+        assert!(!s.contains("Destination NAT"), "{s}");
+        let s = condition_steps(
+            &c("ipv4", Some(json!({"interfaces": ["br0"], "reason": "x"}))),
+            Some(&edge),
+            None,
+        )
+        .unwrap();
+        assert!(s.contains("couldn't check ipv4 DNS interception"), "{s}");
+        let s = condition_steps(&c("ipv4", None), Some(&edge), None).unwrap();
+        assert!(s.contains("Destination NAT rule"), "{s}");
+        assert!(!s.contains("monitor and off"), "{s}");
+    }
+
+    #[test]
     fn redirect_steps_name_a_specific_listener_address() {
         let steps = |bind: &str, family: &str| {
             let edge: crate::config::model::EdgeDef = serde_json::from_value(serde_json::json!({
@@ -2241,6 +2512,11 @@ mod tests {
             "diag_off_ssd",
             "spool_off_ssd",
             "proxy_unreachable",
+            "unifi_assignment",
+            "unifi_controller",
+            "unifi_assignment_conflict",
+            "gateway_destination",
+            "unifi_nat",
             "external_health_failed",
             "external_health_repaired",
         ] {
@@ -2250,6 +2526,6 @@ mod tests {
             assert!(CONDITION_ALERT_KINDS.contains(&alert), "{alert}");
         }
         assert!(condition_alert("future_kind").is_none());
-        assert_eq!(CONDITION_ALERT_KINDS.len(), 22);
+        assert_eq!(CONDITION_ALERT_KINDS.len(), 27);
     }
 }

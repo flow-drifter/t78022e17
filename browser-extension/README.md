@@ -77,6 +77,11 @@ Same-URL navigations: Firefox starts a load from an extension page (the block pa
 
 Then, in the options page: the edge API URL (e.g. `https://dns.home.arpa:9853`) and optionally core's UI URL; *Save and test* grants access to the edge and checks `GET /v1/temporary-allows`. The browser must trust the LAN CA root.
 
+The extension uses Core’s administration URL for the update page. Browser
+lists come from the downloads service. The options page suggests the same host
+on port 8444. If Core uses a different bind address or published port, use the
+downloads URL shown under Settings → Access.
+
 Blocked sub-resource detection on Brave may work only from the browser's next start: some Chromium builds pass `webRequest` events for access granted at run time only after a restart (Playwright's Chrome for Testing; an extension reload doesn't help), others at once (real Brave 1.100 with *Load unpacked*). The options page says to restart if nothing is listed; the popup lists whatever was detected, and shows that hint only while the list is empty and no request has been seen since the grant. Firefox starts at once.
 
 ## Real-browser tests

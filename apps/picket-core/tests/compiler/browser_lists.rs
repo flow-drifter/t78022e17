@@ -24,7 +24,7 @@ async fn browser_feed(c: &Core, id: &str) {
 }
 
 async fn fetch(c: &Core, path: &str, headers: &[(&str, &str)]) -> reqwest::Response {
-    let mut r = client().get(format!("{}{path}", c.base("http")));
+    let mut r = client().get(format!("{}{path}", c.downloads("http")));
     for (k, v) in headers {
         r = r.header(*k, *v);
     }
@@ -95,7 +95,7 @@ async fn bundle_and_profile_lists() {
         .build()
         .unwrap();
     let r = raw
-        .get(format!("{}/lists/bl.txt", c.base("http")))
+        .get(format!("{}/lists/bl.txt", c.downloads("http")))
         .header("Accept-Encoding", "gzip")
         .send()
         .await

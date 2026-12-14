@@ -16,7 +16,7 @@ import { inventoryWords } from "@/features/network/interface-inventory";
 import { cpuPercent, firewallFill, spoolAge } from "./charts";
 import { KEY_RE, conditionTone, conditionWords, conditionsOf, connectionWords, detailText, diagLogWords, eventWords, overlayDefault, verdictTotal } from "./facts";
 import { parseEdgeSearch, parseEdgesSearch, parseNewEdgeSearch } from "./search";
-import { EDGE_LAYERS, edgeProvenance, redirectCovered, validateEdge, withFirewallLists, withoutUnchangedUnifi } from "./settings";
+import { EDGE_LAYERS, edgeProvenance, redirectCovered, validateEdge, withFirewallInterfaces, withoutUnchangedUnifi } from "./settings";
 import { mergeIntents, overlapsOf } from "@/features/lists/inherit";
 
 const T = { timeout: 8000 };
@@ -138,9 +138,10 @@ describe("an edge's settings, checked before saving", () => {
       overlay_budget_mib: "",
       verdict_budget_mib: "16",
       "firewall.interfaces": [],
-      "firewall.always_reachable": [],
-      "firewall.exempt_sources": [],
       "firewall.ack_wait_ms": "20",
+      "unifi.site": null,
+      gateway: undefined,
+      networks: undefined,
       redirect: false,
       "unifi.redirect.interfaces": [],
       redirect_ipv6: true,
@@ -169,8 +170,6 @@ describe("an edge's settings, checked before saving", () => {
     expect(bad["logging.batch_max"]).toBe("A whole number from 1 to 1,000 records.");
     expect(Object.keys(bad).sort()).toEqual(["bundle_budget_mib", "cache.size_mib", "firewall.ack_wait_ms", "key", "limits.client_qps", "logging.batch_max", "name", "overlay_budget_mib"]);
     expect(validateEdge(values({ "firewall.interfaces": [{ name: "br0", mode: "enforce" }, { name: "br0", mode: "off" }] }), EDGE_ID, [])["firewall.interfaces"]).toBe("An interface is listed twice.");
-    // The firewall's lists name networks: what they hold is checked on the network (core refuses a name of nothing).
-    expect(validateEdge(values({ "firewall.always_reachable": [{ network: "private" }] }), EDGE_ID, [])).toEqual({});
   });
 
   it("the port-53 redirect check needs a firewall network and a plain-DNS listener that accepts its networks", () => {
@@ -503,7 +502,7 @@ describe("an edge's page", () => {
     // The edge's own settings cover br0, and two networks it does not report (br40, br41).
     const edge = {
       ...EDGE,
-      firewall: { ack_wait_ms: 20, always_reachable: [], exempt_sources: [], interfaces: [{ name: "br0", mode: "enforce" }, { name: "br40", mode: "monitor" }] },
+      firewall: { ack_wait_ms: 20, interfaces: [{ name: "br0", mode: "enforce" }, { name: "br40", mode: "monitor" }] },
       unifi: { redirect: { interfaces: ["br0", "br41"], ipv6: true } },
     };
     const bound = { ...LISTENER, id: "by-ip", name: "Bound DNS", bind: "[2001:0db8::2]:53", interfaces: [] };
@@ -544,7 +543,7 @@ describe("an edge's page", () => {
     };
     const edge = {
       ...EDGE,
-      firewall: { ack_wait_ms: 20, always_reachable: [], exempt_sources: [], interfaces: [{ name: "br0", mode: "off" }, { name: "br40", mode: "monitor" }] },
+      firewall: { ack_wait_ms: 20, interfaces: [{ name: "br0", mode: "off" }, { name: "br40", mode: "monitor" }] },
       unifi: { redirect: null },
     };
     let resolveListeners!: (v: unknown) => void;
@@ -588,7 +587,7 @@ describe("an edge's page", () => {
   });
 
   it("does not call a settings network missing when the report is stale or cut short (#7)", async () => {
-    const edge = { ...EDGE, firewall: { ack_wait_ms: 20, always_reachable: [], exempt_sources: [], interfaces: [{ name: "br40", mode: "monitor" }] }, unifi: { redirect: null } };
+    const edge = { ...EDGE, firewall: { ack_wait_ms: 20, interfaces: [{ name: "br40", mode: "monitor" }] }, unifi: { redirect: null } };
     const cut = { ...INTERFACES_OK, truncated: true };
     networkCore({ edges: [edge], statuses: { [EDGE_ID]: edgeStatus({ interfaces: cut }) } });
     const view = renderApp(`/edges/${EDGE_ID}`);
@@ -698,7 +697,7 @@ describe("an edge's page", () => {
     const user = userEvent.setup();
     const edge = {
       ...EDGE,
-      firewall: { ack_wait_ms: 20, always_reachable: [], exempt_sources: [], interfaces: [{ name: "br40", mode: "monitor" }] },
+      firewall: { ack_wait_ms: 20, interfaces: [{ name: "br40", mode: "monitor" }] },
       unifi: { redirect: null },
     };
     let resolveStatus!: (v: unknown) => void;
@@ -723,7 +722,7 @@ describe("an edge's page", () => {
     // Typing an uncommitted draft while status is still loading keeps the input mounted and text intact once status lands.
     let resolveSecond!: (v: unknown) => void;
     networkCore(
-      { edges: [{ ...EDGE, firewall: { ack_wait_ms: 20, always_reachable: [], exempt_sources: [], interfaces: [] }, unifi: { redirect: null } }] },
+      { edges: [{ ...EDGE, firewall: { ack_wait_ms: 20, interfaces: [] }, unifi: { redirect: null } }] },
       [{ method: "GET", path: `/edges/${EDGE_ID}/status`, body: () => new Promise((r) => (resolveSecond = r)) }],
     );
     renderApp(`/edges/${EDGE_ID}?tab=settings`);
@@ -1129,6 +1128,66 @@ describe("an edge's settings", () => {
     expect(within(debian).getByText("4 MiB, the default on Debian.")).toBeInTheDocument();
   });
 
+  it("retains network policies on unrelated edits and prevents moving them to a different site", async () => {
+    const user = userEvent.setup();
+    const networks = [{ network: "office", redirect: "manage" as const, destination: "monitor" as const }];
+    const { calls } = networkCore({ edges: [{ ...EDGE, unifi: { site: "campus-a", networks } }], statuses: { [EDGE_ID]: edgeStatus() } });
+    renderApp(`/edges/${EDGE_ID}?tab=settings`);
+    const form = within(await screen.findByRole("form", { name: "Edge settings" }, T));
+    await user.type(form.getByLabelText("Name"), " updated");
+    await user.click(form.getByRole("button", { name: "Save settings" }));
+    await waitFor(() => expect(mutations(calls)).toHaveLength(1), T);
+    expect(mutations(calls)[0]?.body).toMatchObject({ unifi: { site: "campus-a", networks } });
+    await user.type(await screen.findByLabelText("UniFi site ID"), "-other");
+    await user.click(screen.getByRole("button", { name: "Save settings" }));
+    expect((await screen.findAllByText(/Turn off redirection and destination access/)).length).toBeGreaterThan(0);
+    expect(mutations(calls)).toHaveLength(1);
+  });
+
+  it("retains gateway protections when editing the name and blocks moving them to another site", async () => {
+    const user = userEvent.setup();
+    const gateway = { mode: "monitor", protect: [{ net: "192.0.2.7", port: 443, why: "Updates" }] };
+    const { calls } = networkCore({ edges: [{ ...EDGE, unifi: { site: "campus-a", gateway } }], statuses: { [EDGE_ID]: edgeStatus() } });
+    renderApp(`/edges/${EDGE_ID}?tab=settings`);
+    const form = within(await screen.findByRole("form", { name: "Edge settings" }, T));
+    await user.type(form.getByLabelText("Name"), " updated");
+    await user.click(form.getByRole("button", { name: "Save settings" }));
+    await waitFor(() => expect(mutations(calls)).toHaveLength(1), T);
+    expect(mutations(calls)[0]?.body).toMatchObject({ unifi: { site: "campus-a", gateway } });
+    const site = await screen.findByLabelText("UniFi site ID");
+    await user.clear(site);
+    await user.type(site, "campus-b");
+    await user.click(screen.getByRole("button", { name: "Save settings" }));
+    expect((await screen.findAllByText(/Clear gateway destination settings/)).length).toBeGreaterThan(0);
+    expect(mutations(calls)).toHaveLength(1);
+    await user.click(screen.getByRole("button", { name: "Clear gateway settings" }));
+    await user.click(screen.getByRole("button", { name: "Save settings" }));
+    await waitFor(() => expect(mutations(calls)).toHaveLength(2), T);
+    expect(mutations(calls)[1]?.body).toMatchObject({ unifi: { site: "campus-b" } });
+    expect(mutations(calls)[1]?.body).not.toHaveProperty("unifi.gateway");
+  });
+
+  it("accepts the first stable site ID before inventory is available and keeps it on unrelated edits", async () => {
+    const user = userEvent.setup();
+    const { calls } = networkCore({ statuses: { [EDGE_ID]: edgeStatus() } });
+    renderApp(`/edges/${EDGE_ID}?tab=settings`);
+    const form = within(await screen.findByRole("form", { name: "Edge settings" }, T));
+    const site = form.getByLabelText("UniFi site ID");
+    expect(site).toHaveValue("");
+    await user.type(site, "campus-a");
+    expect(form.queryByText("Port-53 redirect check")).toBeNull();
+    expect(form.queryByText("Networks the destination firewall covers")).toBeNull();
+    expect(form.getByRole("link", { name: "Networks" }).getAttribute("href")).toContain("edge=" + EDGE_ID);
+    await user.click(form.getByRole("button", { name: "Save settings" }));
+    await waitFor(() => expect(mutations(calls)).toHaveLength(1), T);
+    expect(mutations(calls)[0]?.body).toMatchObject({ unifi: { site: "campus-a" } });
+    await waitFor(() => expect(screen.getByLabelText("UniFi site ID")).toHaveValue("campus-a"), T);
+    await user.type(screen.getByLabelText("Name"), " updated");
+    await user.click(screen.getByRole("button", { name: "Save settings" }));
+    await waitFor(() => expect(mutations(calls)).toHaveLength(2), T);
+    expect(mutations(calls)[1]?.body).toMatchObject({ unifi: { site: "campus-a" } });
+  });
+
   it("save what was changed and follow it to the edge", async () => {
     const user = userEvent.setup();
     const { calls } = networkCore({ statuses: { [EDGE_ID]: edgeStatus() } });
@@ -1164,7 +1223,7 @@ describe("an edge's settings", () => {
       key: EDGE.key,
       platform: "unifi",
       bundle_budget_mib: 512,
-      firewall: { interfaces: [{ name: "br0", mode: "monitor" }], always_reachable: [], exempt_sources: [] },
+      firewall: { interfaces: [{ name: "br0", mode: "monitor" }] },
       unifi: { redirect: null },
       logging: { query_waterfall: true },
     });
@@ -1324,9 +1383,9 @@ describe("an edge's settings", () => {
     expect(mergeIntents(fw, redirected, dropped, EDGE_LAYERS)).toEqual(redirected);
     // Firewall lists a stored intent leaves out are the empty lists a save sends: a rename
     // elsewhere does not make a firewall change here an overlap.
-    const sent = { name: "e", platform: "unifi", firewall: { interfaces: [], always_reachable: [], exempt_sources: [] } };
+    const sent = { name: "e", platform: "unifi", firewall: { interfaces: [] } };
     const acked = { ...sent, firewall: { ...sent.firewall, ack_wait_ms: 500 } };
-    const renamed = withFirewallLists({ name: "f", platform: "unifi" });
+    const renamed = withFirewallInterfaces({ name: "f", platform: "unifi" });
     expect(overlapsOf(sent, acked, renamed, EDGE_LAYERS)).toEqual([]);
     expect(mergeIntents(sent, acked, renamed, EDGE_LAYERS)).toEqual({ ...acked, name: "f" });
     // An edge stored without `unifi`: the form's `redirect: null` is not a change elsewhere.
@@ -1509,11 +1568,13 @@ describe("an edge's settings", () => {
   it("deleting says which listeners lose the edge, then deletes it", async () => {
     const user = userEvent.setup();
     const both = { ...LISTENER, id: "lan-dns", name: "LAN DNS", proto: "dns", bind: "192.168.1.1:53", tls: null, api: false, edges: [EDGE_ID, "e-b"] };
-    const { calls, state } = networkCore({ edges: [EDGE, EDGE_B], listeners: [LISTENER, both] });
+    const unifi = { site: "campus", networks: [{ network: "lab", redirect: "manage" as const }] };
+    const { calls, state } = networkCore({ edges: [{ ...EDGE, unifi }, EDGE_B], listeners: [LISTENER, both] });
     const { router, queryClient } = renderApp(`/edges/${EDGE_ID}?tab=settings`);
     const form = await screen.findByRole("form", { name: "Edge settings" }, T);
     await user.click(within(form).getByRole("button", { name: "Delete edge" }));
     const dialog = await screen.findByRole("alertdialog", { name: `Delete the edge ${NAME}?` }, T);
+    expect(dialog).toHaveTextContent("Managed redirects can still send DNS to this edge");
     expect(dialog).toHaveTextContent("Core forgets its key, so the machine can no longer connect");
     const affected = await within(dialog).findByRole("list", { name: "Affected objects" }, T);
     expect(within(affected).getByRole("link", { name: "DoH LAN" }).closest("li")).toHaveTextContent("no edge runs it afterwards");

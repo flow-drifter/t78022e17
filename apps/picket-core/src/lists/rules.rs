@@ -6,7 +6,7 @@
 //! express are also the feeds' `dns` and `ip` entries (picket-rules `suricata`); this file keeps
 //! every rule for a Suricata engine to load.
 //!
-//! Like the browser lists (and behind the same `lists.allow_networks` rule), a bundle that isn't
+//! Like the browser lists (and on the same downloads ports), a bundle that isn't
 //! a reference or lookup-scope bundle has a file when one of its feeds is a `suricata` feed;
 //! other paths are `404`. The file is read from the stored downloads on each request: `ETag` is
 //! the BLAKE3 of the feeds and downloads it names, so a matching `If-None-Match` is `304`

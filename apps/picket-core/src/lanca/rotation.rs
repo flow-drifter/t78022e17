@@ -865,8 +865,12 @@ pub struct LancaView {
     pub fingerprint: String,
     /// When the current root was made (at `init`, or by the last `lanca.zones` change).
     pub created_at: Option<String>,
-    /// The current root's download path (also on the plain-HTTP port when set).
+    /// The current root's download path on the downloads port (`services.downloads` in GET
+    /// identity; also on `services.downloads_http` when set).
     pub download: String,
+    /// The current root's certificate, PEM: the page that rotates the root takes the new one from
+    /// the answer to its change, the administration port serving no download.
+    pub pem: String,
     /// Each assigned managed listener's certificate as its edge reports it now (`lanca_served`
     /// UI events tell of changes). Edge certificates only: it says nothing of the devices that
     /// trust the root, which each need the current root installed after a rotation. A rotation
@@ -901,6 +905,7 @@ pub async fn view(state: &SharedState) -> CoreResult<LancaView> {
         fingerprint: fp,
         created_at,
         download: "/lanca/ca.crt".into(),
+        pem: ca.cert_pem.clone(),
         listeners: listener_certs(&model, state),
         clock_synced: state.clock.synced(),
     })

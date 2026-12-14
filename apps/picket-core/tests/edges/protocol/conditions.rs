@@ -6,10 +6,7 @@ use super::*;
 
 #[tokio::test(flavor = "multi_thread")]
 async fn heartbeat_metrics_take_deltas_within_a_boot_and_restart_from_zero() {
-    let c = common::start_core(Some(
-        json!({"web": {"tls": "off"}, "metrics": {"allow_networks": [{"network": "this-machine"}]}}),
-    ))
-    .await;
+    let c = common::start_core(Some(json!({"web": {"tls": "off"}, "metrics": {"enabled": true}}))).await;
     // Several heartbeats in a row: store each (core stores one per 20 s otherwise).
     c.state.edges.hub.set_heartbeat_interval(Duration::ZERO);
     let a = FakeEdge::registered(&c, "edge-a").await;
@@ -122,7 +119,7 @@ async fn heartbeat_metrics_take_deltas_within_a_boot_and_restart_from_zero() {
 
     // The Prometheus export carries the last heartbeat, labelled `edge`.
     let text = common::client()
-        .get(format!("{}/metrics", c.base("http")))
+        .get(c.metrics_url("http").unwrap())
         .send()
         .await
         .unwrap()
@@ -1275,4 +1272,63 @@ async fn the_status_shows_where_an_edges_diagnostics_go() {
     send(&mut ws, json!({"type": "heartbeat", "data": hb})).await;
     assert!(eventually(|| async { status().await["diag_log"]["lost"] == 4 }).await);
     assert_eq!(status().await["diag_log"]["reason"], Value::Null);
+}
+
+/// The status the UI reads carries the gateway's destination preflight from the last heartbeat
+/// (#729), bounded; its condition raises `edge_gateway_destination` with the reasons.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_status_shows_the_gateways_destination_preflight() {
+    let c = common::start_core(plain()).await;
+    c.state.edges.hub.set_heartbeat_interval(Duration::ZERO);
+    let a = FakeEdge::registered(&c, "edge-a").await;
+    let status = || async {
+        let r = common::feeds::ui(&c, reqwest::Method::GET, &format!("/edges/{}/status", a.id))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), reqwest::StatusCode::OK);
+        r.json::<Value>().await.unwrap()
+    };
+    assert_eq!(status().await["gateway"], Value::Null, "no heartbeat yet");
+    let (mut ws, _) = a.session(hello("b1")).await;
+    let mut hb = heartbeat("b1", Timestamp::now(), 1000, 0);
+    let reasons: Vec<String> = (0..40)
+        .map(|i| format!("ipv6: reason {i} {}", "x".repeat(600)))
+        .collect();
+    hb["gateway"] = json!({
+        "mode": "enforce",
+        "state": "unavailable",
+        "families": [
+            {"family": "ipv4", "state": "verified", "chain": "UBIOS_LOCAL_WAN_USER", "block": "Block All", "misses": 3},
+            {"family": "ipv6", "state": "no_block", "reason": "no UniFi-managed block", "misses": 0},
+        ],
+        "uplinks": ["eth4"],
+        "reasons": reasons,
+        "watchdog": {"endpoints": ["192.0.2.10:8443"], "failures": 0, "last_ok_ms": 1},
+    });
+    hb["conditions"] = json!([{
+        "kind": "gateway_destination", "key": "unavailable", "since": ts(Timestamp::now()),
+        "detail": {"mode": "enforce", "reasons": ["ipv6: no UniFi-managed block"]},
+    }]);
+    send(&mut ws, json!({"type": "heartbeat", "data": hb})).await;
+    assert!(eventually(|| async { !status().await["gateway"].is_null() }).await);
+    let g = status().await["gateway"].clone();
+    assert_eq!(g["mode"], "enforce");
+    assert_eq!(g["state"], "unavailable");
+    assert_eq!(g["families"][0]["state"], "verified");
+    assert_eq!(g["families"][1]["reason"], "no UniFi-managed block");
+    assert_eq!(g["uplinks"], json!(["eth4"]));
+    let kept = g["reasons"].as_array().unwrap();
+    assert_eq!(kept.len(), 16, "bounded");
+    assert!(kept.iter().all(|r| r.as_str().unwrap().len() <= 512));
+    picket_core::edges::status::watch_once(&c.state).await.unwrap();
+    let key = format!("edge_gateway_destination:{}:unavailable", a.id);
+    assert!(eventually(|| async { alert_open(&c, &key).await }).await);
+    let al = c.state.alerts.get_by_key(&key).await.unwrap().unwrap();
+    assert!(
+        al.title.contains("destination access isn't in place"),
+        "{}",
+        al.title
+    );
+    assert!(al.title.contains("no UniFi-managed block"), "{}", al.title);
 }

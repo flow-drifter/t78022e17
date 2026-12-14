@@ -51,10 +51,32 @@ pub struct LogRecord {
     /// The client's name, else the device's MAC, else null.
     pub device: Option<String>,
     pub profile: Option<String>,
-    /// How the edge chose `profile`: `listener_endpoint` (a DoH path or DoT name),
-    /// `client_mac`, `client_range` or `default`; null when not recorded (an older edge or
-    /// partition, or a record without a profile).
+    /// How the edge chose `profile`: a standalone edge's `listener_endpoint` (a DoH path or
+    /// DoT name), `client_mac`, `client_range` or `default`, or an integrated edge's
+    /// `network_profile`, `group_profile`, `groups_include_network`, `device_tag`,
+    /// `routed_network`, `named_network`, `named_group` or `named_tag`; null when not recorded
+    /// (a record without a profile).
     pub selected: Option<String>,
+    /// Why an integrated edge refused to choose a profile (`network_unassigned`,
+    /// `group_conflict`, `tag_conflict`, `device_untagged`, `pending_adoption`,
+    /// `adoption_unknown`, `unknown_network`, `unresolved_identity`, `assignment_expired`,
+    /// `assignment_missing`, `named_not_permitted`); null otherwise.
+    pub refusal: Option<String>,
+    /// The link-layer address an integrated edge saw for the source on its ingress link.
+    pub mac: Option<String>,
+    /// The UniFi network (its controller id) the query arrived from.
+    pub network: Option<String>,
+    /// The UniFi assignment (its id) the profile was chosen under: the exact revision replay
+    /// reads.
+    pub assignment: Option<String>,
+    /// The device's edge-scoped stable key (`mac:…`, `client:…` or `addr:…`): limits,
+    /// temporary allows and alert grouping use it.
+    pub device_key: Option<String>,
+    /// The `$ctag` values the applied assignment gave the device, sorted.
+    pub ctags: Vec<String>,
+    /// False when `ctags` may not be all of them: the record kept 16, the most it keeps, and
+    /// (in a record's detail) the assignment it names can no longer give them exactly.
+    pub ctags_complete: bool,
     pub qname: String,
     pub qtype: String,
     pub rcode: String,
@@ -113,6 +135,7 @@ pub fn record_view(r: &Rec) -> LogRecord {
 }
 
 fn record_with_timings(r: &Rec, us: Option<Json>) -> LogRecord {
+    let ctags = super::replay::recorded_ctags(r);
     LogRecord {
         id: r.api_id(),
         ts: r.ts.clone(),
@@ -125,6 +148,13 @@ fn record_with_timings(r: &Rec, us: Option<Json>) -> LogRecord {
         device: r.device.clone(),
         profile: r.profile.clone(),
         selected: r.selected.clone(),
+        refusal: r.refusal.clone(),
+        mac: r.mac.clone(),
+        network: r.network.clone(),
+        assignment: r.assignment.clone(),
+        device_key: r.device_key.clone(),
+        ctags_complete: ctags.len() < super::ingest::MAX_RECORD_CTAGS,
+        ctags,
         qname: r.qname.clone(),
         qtype: r.qtype.clone(),
         rcode: r.rcode.clone(),
@@ -688,6 +718,9 @@ pub struct LogDetail {
     pub would_blocks: Vec<WouldBlockView>,
     /// What the record was decided with and what changed since (A-17), typed, with whole ids.
     pub context: RecordContext,
+    /// An integrated edge's record (#729): its device and where it was at the record's time,
+    /// from the UniFi topology core still keeps; null for a standalone edge's record.
+    pub device_context: Option<crate::unifi::topology::DeviceContext>,
 }
 
 /// How the edge chose the record's profile (A-4's `selected`).
@@ -753,14 +786,17 @@ pub fn context(
     rec: &LogRecord,
     versions_json: &str,
 ) -> Result<RecordContext> {
-    let client = rec
-        .device
-        .as_deref()
-        .filter(|d| model.clients.iter().any(|c| c.name == *d))
-        .map(str::to_string);
     let mut policy = Policy::default();
+    // An integrated edge chose by its UniFi assignment: no client entry names the device there.
+    let mut integrated = rec.assignment.is_some()
+        || rec.refusal.is_some()
+        || rec.mac.is_some()
+        || rec.network.is_some()
+        || !rec.ctags.is_empty();
     if let Some(v) = super::replay::parse_versions(versions_json) {
-        policy.edge_config = super::replay::load_config(core, &rec.edge, &v.config)?.map(|c| c.id);
+        let cfg = super::replay::load_config(core, &rec.edge, &v.config)?;
+        integrated |= cfg.as_ref().is_some_and(|c| c.unifi.site.is_some());
+        policy.edge_config = cfg.map(|c| c.id);
         policy.edge_config_recorded = Some(v.config.clone());
         for (bundle, bv) in &v.bundles {
             let (short, partial) = match bv {
@@ -790,6 +826,29 @@ pub fn context(
             );
         }
     }
+    let client = rec
+        .device
+        .as_deref()
+        .filter(|d| !integrated && model.clients.iter().any(|c| c.name == *d))
+        .map(str::to_string);
+    let since = changes_since(core, model, rec, &policy)?;
+    Ok(RecordContext {
+        profile_selection: ProfileSelection {
+            reason: rec.selected.clone(),
+            listener: rec.listener.clone(),
+            client,
+        },
+        policy,
+        since,
+    })
+}
+
+fn changes_since(
+    core: &Connection,
+    model: &crate::config::Model,
+    rec: &LogRecord,
+    policy: &Policy,
+) -> Result<SinceRecord> {
     let mut since = SinceRecord::default();
     let oldest: Option<String> = core.query_row("SELECT min(at) FROM config_changes", [], |r| r.get(0))?;
     since.complete = oldest.as_deref().is_some_and(|o| o <= rec.ts.as_str());
@@ -827,15 +886,7 @@ pub fn context(
             }
         }
     }
-    Ok(RecordContext {
-        profile_selection: ProfileSelection {
-            reason: rec.selected.clone(),
-            listener: rec.listener.clone(),
-            client,
-        },
-        policy,
-        since,
-    })
+    Ok(since)
 }
 
 /// The records of a message in presentation format (decoded with `domain`; bounded).
@@ -1204,7 +1255,7 @@ pub fn reply_of(r: &Rec, cfg: Option<&super::replay::PublishedConfig>) -> Reply 
 }
 
 /// `GET logs/{id}`.
-pub fn detail(store: &LogStore, core: &Connection, id: &str) -> Result<Option<LogDetail>> {
+pub fn detail(store: &LogStore, core: &Connection, id: &str, now: &str) -> Result<Option<LogDetail>> {
     let Some((hour, edge, boot, seq)) = record::parse_record_id(id) else {
         return Err(bad("id: a record id from the log search"));
     };
@@ -1317,9 +1368,18 @@ pub fn detail(store: &LogStore, core: &Connection, id: &str) -> Result<Option<Lo
     };
     let trace = value
         .and_then(|v| picket_api::logs::RequestTrace::from_json(v, us.as_ref()?.get("total")?.as_u64()?));
-    let record = record_with_timings(&r, us);
+    let mut record = record_with_timings(&r, us);
+    let facts = crate::unifi::topology::Facts::exact(core, &r)?;
+    // The exact tags, from the assignment the record names, where it may have cut them.
+    record.ctags.clone_from(&facts.ctags);
+    record.ctags_complete = facts.ctags_complete;
     let model = crate::config::store::load_model(core)?;
     let context = context(core, &model, &record, &r.versions_json)?;
+    let device_context = if facts.integrated() {
+        Some(crate::unifi::topology::context_at(core, &facts, now)?)
+    } else {
+        None
+    };
     let async_waterfall = if trace.is_some() {
         crate::lookups::waterfall::best_effort(crate::lookups::waterfall::read(core, &edge, &boot, seq))
             .flatten()
@@ -1337,6 +1397,7 @@ pub fn detail(store: &LogStore, core: &Connection, id: &str) -> Result<Option<Lo
         response: reply,
         would_blocks,
         context,
+        device_context,
     }))
 }
 
@@ -1635,6 +1696,10 @@ pub fn devices(
         last_addr: Option<String>,
         n: i64,
         blocked: i64,
+        /// Seen on an integrated edge, and on a standalone one
+        /// ([`super::protection::INTEGRATED_SQL`]).
+        integrated: bool,
+        standalone: bool,
     }
     let mut complete = true;
     let hours: Vec<Timestamp> = match (f.from, f.to) {
@@ -1694,8 +1759,9 @@ pub fn devices(
         };
         let mut st = p.conn.prepare(&format!(
             "SELECT coalesce(device, client_ip), client_ip, edge_id, max(ts), count(*),
-                    sum(decision = 'block') FROM events {clause}
-             GROUP BY coalesce(device, client_ip), client_ip, edge_id"
+                    sum(decision = 'block'), max({i}), min({i}) FROM events {clause}
+             GROUP BY coalesce(device, client_ip), client_ip, edge_id",
+            i = super::protection::INTEGRATED_SQL
         ))?;
         let params: Vec<&dyn rusqlite::ToSql> = args.iter().map(|x| x as &dyn rusqlite::ToSql).collect();
         let mut rows = st.query(params.as_slice())?;
@@ -1707,6 +1773,8 @@ pub fn devices(
             let last: String = r.get(3)?;
             let n: i64 = r.get(4)?;
             let blocked: i64 = r.get::<_, Option<i64>>(5)?.unwrap_or(0);
+            let integrated = r.get::<_, i64>(6)? != 0;
+            let standalone = r.get::<_, i64>(7)? == 0;
             if profile_keys.as_ref().is_some_and(|k| !k.contains(&key)) {
                 continue;
             }
@@ -1737,7 +1805,11 @@ pub fn devices(
                 last_addr: None,
                 n: 0,
                 blocked: 0,
+                integrated: false,
+                standalone: false,
             });
+            a.integrated |= integrated;
+            a.standalone |= standalone;
             a.n += n;
             a.blocked += blocked;
             if last > a.last {
@@ -1760,9 +1832,14 @@ pub fn devices(
         .into_iter()
         .map(|(key, mut a)| {
             a.addrs.sort_by(|x, y| y.1.cmp(&x.1));
-            // The entry that has the key as its name now, else the first that covers the device.
-            let named = clients.iter().find(|c| c.name == key);
+            // The entry that has the key as its name now, else the first that covers the device;
+            // none for a device seen only on integrated edges, which apply no client entries.
+            let only_integrated = a.integrated && !a.standalone;
+            let named = clients.iter().find(|c| c.name == key && !only_integrated);
             let entry = named.or_else(|| {
+                if only_integrated {
+                    return None;
+                }
                 clients.iter().find(|c| {
                     c.macs.iter().any(|m| m.eq_ignore_ascii_case(&key))
                         || a.addrs.iter().any(|(ip, _)| {
@@ -1799,8 +1876,14 @@ pub fn devices(
                 }
                 v
             };
-            let (cmac, cip, _) = super::protection::identity(model, &key, a.last_addr.as_deref());
-            let configured = super::protection::configured(model, cmac.as_deref(), cip);
+            // Seen only on integrated edges: their UniFi assignment chooses, not this
+            // configuration's client entries, default or admitted sources.
+            let configured = if only_integrated {
+                super::protection::by_unifi_assignment()
+            } else {
+                let (cmac, cip, _) = super::protection::identity(model, &key, a.last_addr.as_deref());
+                super::protection::configured(model, cmac.as_deref(), cip)
+            };
             Device {
                 configured,
                 blocked: a.blocked,

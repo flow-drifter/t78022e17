@@ -8,7 +8,7 @@ import { CheckIcon, LockIcon, PlusIcon } from "lucide-react";
 import { useQueryClient } from "@tanstack/react-query";
 import { errorMessage } from "@/api/errors";
 import { client, unwrap } from "@/api/http";
-import { qk, useEntities, useSecrets } from "@/api/queries";
+import { useControllerReference, qk, useEntities, useSecrets } from "@/api/queries";
 import type { ControlProps } from "@/components/patterns/field";
 import { Field } from "@/components/patterns/field";
 import { ErrorState } from "@/components/patterns/states";
@@ -27,10 +27,11 @@ export function useSecretUses(): Map<string, number> | null {
   const lookups = useEntities("lookup-providers");
   const proxies = useEntities("proxies");
   const queues = useEntities("sqs-queues");
+  const status = useControllerReference();
   return React.useMemo(() => {
-    if (!feeds.data || !lookups.data || !proxies.data || !queues.data) return null;
-    return new Map([...secretUsers(feeds.data, lookups.data, proxies.data, queues.data)].map(([n, users]) => [n, users.length]));
-  }, [feeds.data, lookups.data, proxies.data, queues.data]);
+    if (!feeds.data || !lookups.data || !proxies.data || !queues.data || !status.data) return null;
+    return new Map([...secretUsers(feeds.data, lookups.data, proxies.data, queues.data, status.data.controller)].map(([n, users]) => [n, users.length]));
+  }, [feeds.data, lookups.data, proxies.data, queues.data, status.data]);
 }
 
 function usesWords(n: number): string {

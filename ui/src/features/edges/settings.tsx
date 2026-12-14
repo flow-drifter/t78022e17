@@ -14,14 +14,14 @@ import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Input } from "@/components/ui/input";
 import { client, unwrap } from "@/api/http";
-import { qk, saveEdgeComposed, useEdgeInterfaceCheck, useEdgeMutation, useEntities } from "@/api/queries";
+import { useControllerStatus, qk, saveEdgeComposed, useEdgeInterfaceCheck, useEdgeMutation, useEntities } from "@/api/queries";
 import { StaleEntity } from "@/api/errors";
 import type { Composed } from "@/api/queries/entities";
 import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle } from "@/components/ui/alert-dialog";
 import { deepEqual } from "@/lib/merge";
 import { at, mergeIntents, overlapsOf, sameJson } from "@/features/lists/inherit";
 import { usableIntent } from "@/features/profiles/data";
-import type { EdgeDef, EdgeStatusView, EdgeView, ListenerDef, NetworkRef, ResolvedView } from "@/api/types";
+import type { EdgeDef, EdgeStatusView, EdgeView, ListenerDef, ResolvedView } from "@/api/types";
 import { QueryView } from "@/components/patterns/states";
 import { useQuery } from "@tanstack/react-query";
 import { schemaDefault } from "@/lib/provenance";
@@ -34,7 +34,6 @@ import { SettingsInterfaceCheck } from "@/features/network/interface-inventory";
 import { InterfacePicker, type InterfaceSource } from "@/features/network/interface-picker";
 import { inventoryOf, isInterfaceName } from "@/features/network/inventory";
 import { UnitInput, rangeText, wholeNumber } from "@/features/network/unit-input";
-import { NetworkPicker } from "@/features/networks/network-picker";
 import { KEY_RE, overlayDefault, verdictTotal } from "./facts";
 import { edgeFollowKey } from "./search";
 
@@ -72,9 +71,9 @@ type EdgeValues = Record<NumberField, string> & {
   /** Empty: the platform's own default. */
   overlay_budget_mib: string;
   "firewall.interfaces": { name: string; mode: FwMode }[];
-  /** References to networks (decision record 0220, "Networks"). */
-  "firewall.always_reachable": NetworkRef[];
-  "firewall.exempt_sources": NetworkRef[];
+  "unifi.site": string | null;
+  networks: NonNullable<EdgeDef["unifi"]>["networks"];
+  gateway: NonNullable<EdgeDef["unifi"]>["gateway"];
   redirect: boolean;
   "unifi.redirect.interfaces": string[];
   redirect_ipv6: boolean;
@@ -128,9 +127,8 @@ const LABELS: Record<string, string> = {
   overlay_budget_mib: "Memory for recent changes",
   verdict_budget_mib: "Memory planned for lookup verdicts",
   "firewall.interfaces": "Networks the destination firewall covers",
-  "firewall.always_reachable": "Destinations always reachable",
-  "firewall.exempt_sources": "Devices the firewall does not check",
   "firewall.ack_wait_ms": "Wait for the firewall before answering",
+  "unifi.site": "UniFi site ID",
   "unifi.redirect": "Port-53 redirect check",
   "unifi.redirect.interfaces": "Networks the redirect covers",
   cache: "Answer cache",
@@ -172,9 +170,10 @@ function valuesOf(e: EdgeView, overrides: readonly string[] = [], stored?: unkno
     overlay_budget_mib: overrides.includes("overlay_budget_mib") && !budgetNull && typeof e.overlay_budget_mib === "number" ? String(e.overlay_budget_mib) : "",
     verdict_budget_mib: num("verdict_budget_mib", e.verdict_budget_mib),
     "firewall.interfaces": (e.firewall?.interfaces ?? []).map((i) => ({ name: i.name ?? "", mode: i.mode ?? "monitor" })),
-    "firewall.always_reachable": (e.firewall?.always_reachable ?? []).map((r) => ({ network: r.network })),
-    "firewall.exempt_sources": (e.firewall?.exempt_sources ?? []).map((r) => ({ network: r.network })),
     "firewall.ack_wait_ms": num("firewall.ack_wait_ms", e.firewall?.ack_wait_ms),
+    "unifi.site": e.unifi?.site ?? null,
+    networks: e.unifi?.networks,
+    gateway: e.unifi?.gateway,
     redirect: !!e.unifi?.redirect,
     "unifi.redirect.interfaces": e.unifi?.redirect?.interfaces ?? [],
     redirect_ipv6: e.unifi?.redirect?.ipv6 ?? true,
@@ -209,6 +208,9 @@ export function validateEdge(v: EdgeValues, edge: string, listeners: ListenerDef
   if (v.overlay_budget_mib.trim() !== "" && wholeNumber(v.overlay_budget_mib, 1, 4096) === null) out.overlay_budget_mib = `${rangeText(1, 4096, "MiB")} Leave it empty for the platform's default.`;
   if (v["logging.ssd_spool_max_mib"].trim() !== "" && wholeNumber(v["logging.ssd_spool_max_mib"], 1, 1_048_576) === null) out["logging.ssd_spool_max_mib"] = `${rangeText(1, 1_048_576, "MiB")} Leave it empty for no limit.`;
   const names = v["firewall.interfaces"].map((i) => i.name);
+  if (v["unifi.site"] && (names.length || (v.platform === "unifi" && v.redirect))) {
+    out["unifi.site"] = "Turn off the standalone redirect check and remove manual firewall interfaces before switching to per-network policies.";
+  }
   const bad = names.filter((n) => !isInterfaceName(n));
   if (names.length > MAX_INTERFACES_PER_SETTING) out["firewall.interfaces"] = TOO_MANY_INTERFACES;
   else if (bad.length > 0) out["firewall.interfaces"] = `Not an interface name: ${bad.join(", ")}. A name has 1 to 15 characters without spaces, / or :.`;
@@ -236,9 +238,14 @@ function bodyOf(v: EdgeValues): EdgeDef {
     name: v.name.trim(),
     key: v.key.trim(),
     platform: v.platform,
-    firewall: { interfaces: v["firewall.interfaces"], always_reachable: v["firewall.always_reachable"], exempt_sources: v["firewall.exempt_sources"] },
+    firewall: { interfaces: v["firewall.interfaces"] },
     // The redirect check exists on UniFi only; on another platform it is not sent.
-    unifi: { redirect: v.platform === "unifi" && v.redirect ? { interfaces: v["unifi.redirect.interfaces"], ipv6: v.redirect_ipv6 } : null },
+    unifi: {
+      ...(v["unifi.site"] ? { site: v["unifi.site"] } : {}),
+      ...(v.networks?.length ? { networks: v.networks } : {}),
+      ...(v.gateway ? { gateway: v.gateway } : {}),
+      redirect: v.platform === "unifi" && v.redirect ? { interfaces: v["unifi.redirect.interfaces"], ipv6: v.redirect_ipv6 } : null,
+    },
   };
   for (const f of v.$overrides.filter(isInherited)) {
     const [top, sub] = f.split(".") as [string, string | undefined];
@@ -275,11 +282,11 @@ export function edgeProvenance(path: InheritedField, v: Pick<EdgeValues, "$overr
   return { source: "override", inherited: typeof x === "number" ? withUnit(x, NUMBERS[path].unit) : undefined };
 }
 
-/** The edge's firewall lists a stored intent leaves out, as the empty lists a save sends (`bodyOf`). */
-export function withFirewallLists(stored: unknown): Record<string, unknown> {
+/** An omitted interface list is equivalent to the empty list a save sends. */
+export function withFirewallInterfaces(stored: unknown): Record<string, unknown> {
   const intent = stored !== null && typeof stored === "object" && !Array.isArray(stored) ? (stored as Record<string, unknown>) : {};
   const fw = intent.firewall !== null && typeof intent.firewall === "object" && !Array.isArray(intent.firewall) ? (intent.firewall as Record<string, unknown>) : {};
-  return { ...intent, firewall: { interfaces: [], always_reachable: [], exempt_sources: [], ...fw } };
+  return { ...intent, firewall: { interfaces: [], ...fw } };
 }
 
 /**
@@ -480,7 +487,15 @@ function DeleteEdgeConfirm({ edge, open, onOpenChange, listeners, assigned, onCo
       open={open}
       onOpenChange={onOpenChange}
       title={`Delete the edge ${edge.name || (edge.id ?? "")}?`}
-      effect="Core forgets its key, so the machine can no longer connect and gets no more changes. The machine itself is not touched: while picket-edge keeps running there it answers from the last configuration it got. The edge is also removed from every listener that runs on it."
+      effect={[
+        "Core forgets its key, so the machine can no longer connect or receive changes. Core removes it from every assigned listener.",
+        edge.unifi?.site
+          ? "The running edge will refuse DNS when its assignment expires. Check Networks for outstanding redirect cleanup before stopping the edge."
+          : "The running edge keeps answering from its last configuration.",
+        edge.unifi?.networks?.some((p) => p.redirect === "manage")
+          ? "Managed redirects can still send DNS to this edge. Turn them off and verify removal in UniFi first."
+          : "",
+      ].filter(Boolean).join(" ")}
       consumers={listeners.data ? { state: "known", items: assigned } : listeners.error ? { state: "unknown", why: "the listeners could not be read" } : { state: "loading" }}
       none="No listener runs on this edge."
       confirmLabel="Delete edge"
@@ -550,7 +565,15 @@ function EdgeSettingsForm({ edge, view, status, statusLoading, active, guard, on
     // elsewhere, one that only sets a value equal to its default included, is asked about instead
     // of written over.
     source: snapshot,
-    validate: (v) => validateEdge(v, id, listeners.data),
+    validate: (v) => {
+      const errors = validateEdge(v, id, listeners.data);
+      if (v.networks?.length && (v.platform !== edge.platform || v["unifi.site"] !== (edge.unifi?.site ?? null))) {
+        errors["unifi.site"] = "Turn off redirection and destination access in Networks before moving these policies to another site or platform.";
+      } else if (v.gateway && (v.platform !== edge.platform || v["unifi.site"] !== (edge.unifi?.site ?? null))) {
+        errors["unifi.site"] = "Clear gateway destination settings before switching the site or platform.";
+      }
+      return errors;
+    },
     paths: PATHS,
     save: async (v, { overwrite, base }) => {
       const key = edgeFollowKey(id);
@@ -578,7 +601,7 @@ function EdgeSettingsForm({ edge, view, status, statusLoading, active, guard, on
         // A firewall list the stored intent leaves out is empty, as a save sends it: only a list
         // changed there is a change made elsewhere. An edge stored without `unifi` keeps it out
         // of the comparison while the draft did not change it.
-        const theirs = withFirewallLists(now.stored);
+        const theirs = withFirewallInterfaces(now.stored);
         const [ancestor, mineBody] = withoutUnchangedUnifi(bodyOf(valuesOf(from.edge, edgeOverridesOf(from.view.stored), from.view.stored)), mine, from.view.stored);
         const overlap = overlapsOf(ancestor, mineBody, theirs, EDGE_LAYERS);
         const signature = overlap.map((p): [string, string] => [p, JSON.stringify({ theirs: at(theirs, p), mine: at(mineBody, p) })]);
@@ -634,7 +657,10 @@ function EdgeSettingsForm({ edge, view, status, statusLoading, active, guard, on
     },
   };
   const v = form.values;
+  const controller = useControllerStatus();
   const unifi = v.platform === "unifi";
+  const integrated = !!v["unifi.site"];
+  const [clearPolicies, setClearPolicies] = React.useState(false);
   const fw = v["firewall.interfaces"];
   const firewallNames = fw.map((i) => i.name);
   const { inventory, checkNames } = useSettingsInterfaceCheck(id, v, firewallNames, status, active && !statusLoading);
@@ -684,10 +710,42 @@ function EdgeSettingsForm({ edge, view, status, statusLoading, active, guard, on
             onChange={(p) => form.set("platform", p)}
             field={form.field("platform")}
           />
+          <Field label={LABELS["unifi.site"]} help="Enter the controller’s stable site ID or choose a reported site. Leave empty for standalone operation. DNS starts blocked until the edge verifies the site’s assignments." {...form.field("unifi.site")}>
+            {(control) => (
+              <>
+                <Input {...control} value={v["unifi.site"] ?? ""} list={`${control.id}-sites`} autoComplete="off" spellCheck={false}
+                  placeholder="Standalone" className="max-w-md font-mono" onChange={(event) => form.set("unifi.site", event.target.value.trim() || null)} />
+                <datalist id={`${control.id}-sites`}>
+                  {controller.data?.sites.map((s) => <option key={s.id} value={s.id} label={s.desc ?? s.name ?? s.id} />)}
+                </datalist>
+              </>
+            )}
+          </Field>
+          {controller.error && <p role="alert">The controller’s site list is unavailable. Check the site ID before saving.</p>}
+          {!!v.networks?.length && <div>
+            <Button type="button" variant="outline" onClick={() => setClearPolicies(true)}>Clear network policies</Button>
+            <ConfirmImpact
+              open={clearPolicies} onOpenChange={setClearPolicies}
+              title="Clear all network policies for this edge?"
+              effect="Saving removes DNS redirection and destination settings. Picket will request cleanup of managed redirects. If the controller is disconnected, check UniFi and remove leftover redirects before stopping the edge. UniFi blocks remain in place."
+              consumers={{ state: "known", items: v.networks.map((p) => ({ kind: "Network", label: p.network })) }}
+              none="No network policies." confirmLabel="Clear network policies" destructive
+              onConfirm={() => { form.set("networks", []); setClearPolicies(false); }}
+            />
+          </div>}
+          {v.gateway && <div className="space-y-2 text-small">
+            <p>Gateway destination mode · {v.gateway.mode ?? "off"}. Clearing these settings turns it off and removes the additional protected destinations and management checks when saved. UniFi blocks remain in place.</p>
+            <Button type="button" variant="outline" onClick={() => form.set("gateway", undefined)}>Clear gateway settings</Button>
+          </div>}
+          {edge.unifi?.site && v["unifi.site"] !== edge.unifi.site && (
+            <output className="text-small text-attention-foreground">
+              {v["unifi.site"] ? "Assignments stay with the original site. Check access on the new site before switching." : "Clearing the site switches this edge to its standalone assignments."}
+            </output>
+          )}
           {status?.hello?.platform && status.hello.platform !== v.platform && (
-            <p role="status" className="text-small text-attention-foreground">
+            <output className="text-small text-attention-foreground">
               The edge itself reports the platform <SafeText mono>{status.hello.platform}</SafeText>.
-            </p>
+            </output>
           )}
           <SettingField
             label="Software updates"
@@ -707,15 +765,22 @@ function EdgeSettingsForm({ edge, view, status, statusLoading, active, guard, on
 
         <FormSection
           title="Destination firewall"
-          description="On the networks listed here the edge lets a device connect only to addresses a DNS answer gave it, for profiles that use the destination firewall. With no network listed the edge runs without its firewall helper."
+          description="Enforce opens destinations from eligible DNS answers. Monitor counts misses without opening destinations. Switching to Monitor or Off leaves any UniFi block in place."
         >
-          <Field
+          {integrated && (
+            <p className="text-small">
+              Manage DNS redirection and destination access per network in{" "}
+              <Link to="/networks" search={{ edge: id }} className="underline underline-offset-2">Networks</Link>.
+              Verify removal of managed redirects before switching sites or stopping this edge.
+            </p>
+          )}
+          {(!integrated || fw.length > 0) && <Field
             label={LABELS["firewall.interfaces"]}
             help="The interfaces of those networks on the edge, for example br0. Each has its own mode below."
             {...form.field("firewall.interfaces")}
           >
             {(control) => <InterfacePicker selectionCheck={checkNames(firewallNames)} value={firewallNames} onChange={setFw} sources={source} suggestions={known} control={control} />}
-          </Field>
+          </Field>}
           {fw.length > 0 && (
             <fieldset className="grid gap-1.5">
               <legend className="mb-1.5 text-body font-medium">Mode of each network</legend>
@@ -738,32 +803,12 @@ function EdgeSettingsForm({ edge, view, status, statusLoading, active, guard, on
               </ul>
             </fieldset>
           )}
-          <Field label={LABELS["firewall.always_reachable"]} help="Networks every device may reach without a DNS answer, such as a local server reached by address." {...form.field("firewall.always_reachable")}>
-            {(control) => (
-              <NetworkPicker
-                {...control}
-                addressOnly
-                label={LABELS["firewall.always_reachable"]}
-                title="Destinations always reachable"
-                purpose="Devices may connect to the addresses of these networks without a DNS answer opening the firewall for them."
-                value={v["firewall.always_reachable"]}
-                onChange={(x) => form.set("firewall.always_reachable", x as NetworkRef[])}
-              />
-            )}
-          </Field>
-          <Field label={LABELS["firewall.exempt_sources"]} help="Networks whose devices' connections the destination firewall lets through unchecked. Their DNS queries are still filtered. The edge matches them by address, so client entries are not offered here." {...form.field("firewall.exempt_sources")}>
-            {(control) => (
-              <NetworkPicker
-                {...control}
-                addressOnly
-                label={LABELS["firewall.exempt_sources"]}
-                title="Devices the firewall does not check"
-                purpose="Connections from devices on these networks pass the destination firewall unchecked. Their DNS queries are still filtered."
-                value={v["firewall.exempt_sources"]}
-                onChange={(x) => form.set("firewall.exempt_sources", x as NetworkRef[])}
-              />
-            )}
-          </Field>
+          {unifi && (
+            <p className="text-small text-muted-foreground">
+              Set permanent exceptions in UniFi. They do not bypass DNS interception or strict firewall confirmation.
+              With strict confirmation enabled, an unconfirmed entry can cause SERVFAIL even if UniFi permits the connection.
+            </p>
+          )}
           <NumberSetting
             form={form}
             name="firewall.ack_wait_ms"
@@ -772,7 +817,7 @@ function EdgeSettingsForm({ edge, view, status, statusLoading, active, guard, on
           />
         </FormSection>
 
-        <When applies={unifi}>
+        <When applies={unifi && (!integrated || v.redirect)}>
           <FormSection title="Port-53 redirect check" description="A UniFi gateway can send every device's plain DNS traffic to this edge, whatever DNS server the device was told to use. Picket does not make that rule; it checks that all TCP and UDP port-53 traffic on the networks it covers (IPv6 only when that is on) is redirected to the DNS listener's port, at the address the listener is bound to or, for a listener bound to all addresses, at one of the gateway's own addresses, and reports when it can't verify that, for example when an earlier NAT rule sends some of it elsewhere.">
             <div className="grid gap-1.5">
               <div className="flex items-start gap-2.5">
@@ -835,9 +880,9 @@ function EdgeSettingsForm({ edge, view, status, statusLoading, active, guard, on
             }
           />
           {over && (
-            <p role="status" className="text-small text-attention-foreground">
+            <output className="text-small text-attention-foreground">
               The lookup providers checked before answering may take {total} MiB, above the {budget} MiB planned here. Raise this, or lower a provider&apos;s cache size.
-            </p>
+            </output>
           )}
         </FormSection>
 

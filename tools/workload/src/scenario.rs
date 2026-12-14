@@ -1024,7 +1024,16 @@ async fn run_cmd(bin: &Path, args: &[&str]) -> Result<String> {
 /// starts the edges.
 async fn setup(args: &RunArgs, p: &Profile, work: &Path, sampler: &Sampler) -> Result<Instance> {
     let core_dir = work.join("core");
-    let (web, edge_api) = (free_port()?, free_port()?);
+    // Keep all four sockets reserved until the kernel has assigned distinct ports.
+    let [web, edge_api, downloads, metrics] = {
+        let bind = || std::net::TcpListener::bind("127.0.0.1:0");
+        let sockets = [bind()?, bind()?, bind()?, bind()?];
+        let mut ports = [0; 4];
+        for (port, socket) in ports.iter_mut().zip(&sockets) {
+            *port = socket.local_addr()?.port();
+        }
+        ports
+    };
     let upstream = Upstream::start(p.upstream_ttl)?;
     let core_dir_s = core_dir.display().to_string();
     let out = run_cmd(
@@ -1037,6 +1046,10 @@ async fn setup(args: &RunArgs, p: &Profile, work: &Path, sampler: &Sampler) -> R
             &web.to_string(),
             "--edge-port",
             &edge_api.to_string(),
+            "--downloads-port",
+            &downloads.to_string(),
+            "--metrics-port",
+            &metrics.to_string(),
         ],
     )
     .await?;
@@ -1125,7 +1138,7 @@ async fn setup(args: &RunArgs, p: &Profile, work: &Path, sampler: &Sampler) -> R
         core_guard: ProcessGroupGuard::new(None),
         core_target_pid: None,
         core_started_at_ms: None,
-        api: Core::new(web, &password)?,
+        api: Core::new(web, metrics, &password)?,
         edges,
         edge_id,
         dns,
@@ -1172,15 +1185,6 @@ fn compatible_field(entity: &Value, current: &'static str, previous: &'static st
 /// two bundles over them, the default profile, and each edge's limits and listener.
 async fn configure(inst: &Instance) -> Result<()> {
     let a = &inst.api;
-    // Builds before shared networks (decision record 0220) take address ranges instead; the
-    // harness also measures those baselines.
-    if a.put_settings(json!({"metrics": {"allow_networks": [{"network": "this-machine"}]}}))
-        .await
-        .is_err()
-    {
-        a.put_settings(json!({"metrics": {"allow_cidrs": ["127.0.0.0/8"]}}))
-            .await?;
-    }
     a.put_entity(
         "upstreams",
         "bench-up",
@@ -5006,7 +5010,7 @@ mod tests {
                     core_guard: ProcessGroupGuard::new(Some(pg3)),
                     core_target_pid: procstat::proc_start_ticks(pg3).map(|t| (pg3, t)),
                     core_started_at_ms: None,
-                    api: Core::new(free_port().unwrap(), "test").unwrap(),
+                    api: Core::new(free_port().unwrap(), free_port().unwrap(), "test").unwrap(),
                     edges: Vec::new(),
                     edge_id: "edge-1".into(),
                     dns: SocketAddr::from(([127, 0, 0, 1], free_port().unwrap())),
@@ -5039,7 +5043,7 @@ mod tests {
                 core_guard: ProcessGroupGuard::new(Some(pg4)),
                 core_target_pid: procstat::proc_start_ticks(pg4).map(|t| (pg4, t)),
                 core_started_at_ms: None,
-                api: Core::new(free_port().unwrap(), "test").unwrap(),
+                api: Core::new(free_port().unwrap(), free_port().unwrap(), "test").unwrap(),
                 edges: Vec::new(),
                 edge_id: "edge-1".into(),
                 dns: SocketAddr::from(([127, 0, 0, 1], free_port().unwrap())),

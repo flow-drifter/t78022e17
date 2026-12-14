@@ -16,7 +16,7 @@ type Rec = Record<string, unknown>;
 const PROFILE_MANAGED = ["id", "name", "system", "admitted_sources", "allow", "block", "upstream_group", "forward_zones", "lookup_providers", "trial_bundles"];
 const PROFILE_LEAVES = ["block_response", "ttl"];
 const EDGE_MANAGED = ["id", "name", "key", "platform", "created_at", "unifi"];
-const EDGE_MANAGED_PATHS = [["firewall", "interfaces"], ["firewall", "always_reachable"], ["firewall", "exempt_sources"], ["logging", "retention_h"]];
+const EDGE_MANAGED_PATHS = [["firewall", "interfaces"], ["logging", "retention_h"]];
 
 function without(v: unknown, keys: string[]): Rec {
   const out: Rec = {};
@@ -149,7 +149,7 @@ export function edgeIntentView(stored: Rec, retentionH: number = edgeRetentionH(
   };
   // What it runs with has every field the definition reads: the edge's own fields it leaves out
   // are their defaults (no interface covered, no redirect check).
-  const ownDefaults: Rec = { platform: "unifi", unifi: { redirect: null }, firewall: { interfaces: [], always_reachable: [], exempt_sources: [] } };
+  const ownDefaults: Rec = { platform: "unifi", unifi: { redirect: null }, firewall: { interfaces: [] } };
   const effective = merge(v.effective);
   for (const [k, d] of Object.entries(ownDefaults)) effective[k] = isPlain(d) && isPlain(effective[k]) ? { ...d, ...effective[k] } : (effective[k] ?? d);
   return { ...v, stored: merge(v.stored), effective };

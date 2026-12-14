@@ -241,6 +241,14 @@ pub fn router(state: SharedState) -> Router {
         .route(picket_api::edge_api::paths::SESSION, get(session::upgrade))
         .route(picket_api::edge_api::paths::LOGS, post(api::logs))
         .route(picket_api::edge_api::paths::CSR, post(api::csr))
+        .route(
+            picket_api::edge_api::paths::UNIFI_INVENTORY,
+            post(crate::unifi::ingest::inventory),
+        )
+        .route(
+            picket_api::edge_api::paths::UNIFI_TOPOLOGY,
+            post(crate::unifi::topology::ingest),
+        )
         .route("/objects/{*key}", any(objects::handle))
         .fallback(|| async { api::error(StatusCode::NOT_FOUND, "not_found", "no such edge API path") })
         .layer(axum::middleware::from_fn_with_state(state.clone(), still_pinned))
@@ -482,15 +490,12 @@ async fn admit(
     }
 }
 
-/// Starts the edge port. Returns its bound address. With `any_port`, it binds port 0 instead
-/// (tests). Called inside the runtime (it spawns the server).
+/// Starts the edge port on `edge_api.bind`, or on every address. Returns its bound address. With
+/// `any_port`, it binds port 0 instead (tests). Called inside the runtime (it spawns the server).
 pub fn start(state: SharedState, any_port: bool) -> Result<(SocketAddr, JoinHandle<()>)> {
-    let port = if any_port {
-        0
-    } else {
-        state.settings().edge_api.port
-    };
-    let listener: TcpListener = crate::web::bind(port)?;
+    let s = state.settings();
+    let port = if any_port { 0 } else { s.edge_api.port };
+    let listener: TcpListener = crate::web::bind(s.edge_api.bind, port)?;
     let addr = listener.local_addr()?;
     let acceptor = tokio_rustls::TlsAcceptor::from(tls_config(&state)?);
     let permits = Arc::new(Semaphore::new(MAX_CONNECTIONS));

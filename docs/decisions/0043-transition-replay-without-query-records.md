@@ -105,10 +105,12 @@ it only for the check.
 
 What the operator is told, in the choices' help (decision record 0002):
 
-- **Client address.** Unlike a `check` record (name, type and profile only), a transition-only
-  record carries the client address and the device, as a kept record does: the replay uses them
-  to choose the profile and to evaluate `$client` and `$ctag` rules (`choose_profile`,
-  `build_client_ctx`).
+- **Client identity.** A lookup `check` needs only a name, type and profile. Replay also
+  needs the client address and enough identity to reproduce the original decision.
+  Standalone edges send the original device name. Integrated edges send the device key,
+  assignment revision and applied tags for `$client` and `$ctag`. They omit the duplicate
+  MAC, display name and network. These fields serve internal replay only. See
+  [what external services can receive](0042-checks-without-query-records.md#internal-processing-and-external-privacy).
 - **Retention.** Held until the window is checked, at most for `query_logs` retention (a window with
   false blocks keeps its blocked records that long, for a late mixed-state reclassification), where
   nothing else reads them. The keys (edge, boot, seq) stay with their partition.

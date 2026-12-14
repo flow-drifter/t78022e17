@@ -1,4 +1,12 @@
 {
+ "/unifi/bindings": [],
+ "/unifi/status": { "controller": null, "last_read": null, "last_complete_read": null, "writes_enabled": false, "edges": [], "sites": [] },
+ "/unifi/profile-usage": [],
+ "/unifi/networks": [],
+ "/unifi/clients": [],
+ "/unifi/devices": [],
+ "/unifi/groups": [],
+ "/unifi/writes": [],
  "/alerts": {
   "items": [],
   "next_cursor": null
@@ -887,9 +895,7 @@
     "created_at": "2026-11-23T10:40:16.325971Z",
     "firewall": {
      "ack_wait_ms": 20,
-     "exempt_sources": [],
-     "interfaces": [],
-     "always_reachable": []
+     "interfaces": []
     },
     "id": "e-cacc845b",
     "key": "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
@@ -936,9 +942,7 @@
   "created_at": "2026-11-23T10:40:16.325971Z",
   "firewall": {
    "ack_wait_ms": 20,
-   "exempt_sources": [],
-   "interfaces": [],
-   "always_reachable": []
+   "interfaces": []
   },
   "id": "e-cacc845b",
   "key": "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
@@ -1002,9 +1006,7 @@
    },
    "firewall": {
     "ack_wait_ms": 20,
-    "exempt_sources": [],
-    "interfaces": [],
-    "always_reachable": []
+    "interfaces": []
    },
    "forward_zones": {},
    "limits": {
@@ -2501,6 +2503,7 @@
   "dataset": "d-0000000000000001",
   "fingerprint": "SHA256:pkPxy81t28AJItfPCK+UKSmlBhqHAqb9NNFsN6vJTu4",
   "instance_id": "ae2acedc72d5fa31ce5f5bae0aef5901",
+  "services": {"downloads": "https://core.example:8444", "downloads_http": null, "metrics": null},
   "lanca_download": "/lanca/ca.crt",
   "lanca_fingerprint": "SHA256:5b23f5292fe850ed0bc91cddd56f43034ab8e2e4d4921baff9530c3442953f9c",
   "lanca_zones": [
@@ -2556,14 +2559,6 @@
   "items": [],
   "next_cursor": null
  },
- "/networks": {
-  "items": [
-   {"entries": ["0.0.0.0/0", "::/0"], "id": "everyone", "name": "Everyone", "system": true},
-   {"entries": ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "100.64.0.0/10", "169.254.0.0/16", "fc00::/7", "fe80::/10"], "id": "private", "name": "Private networks", "system": true},
-   {"entries": ["127.0.0.0/8", "::1/128"], "id": "this-machine", "name": "This machine", "system": true}
-  ],
-  "next_cursor": null
- },
  "/profiles": {
   "items": [
    {
@@ -2576,7 +2571,7 @@
     "allow": [
      "allow-common"
     ],
-    "admitted_sources": [{"network": "everyone"}],
+    "admitted_sources": ["0.0.0.0/0", "::/0"],
     "block": [
      "block-common"
     ],
@@ -2629,7 +2624,7 @@
   "allow": [
    "allow-common"
   ],
-  "admitted_sources": [{"network": "everyone"}],
+  "admitted_sources": ["0.0.0.0/0", "::/0"],
   "block": [
    "block-common"
   ],
@@ -2689,6 +2684,7 @@
   "lanca": {
    "clock_synced": true,
    "created_at": "2026-11-23T08:00:00.000000Z",
+   "pem": "-----BEGIN CERTIFICATE-----\nYWJj\n-----END CERTIFICATE-----\n",
    "download": "/lanca/ca.crt",
    "fingerprint": "SHA256:5b23f5292fe850ed0bc91cddd56f43034ab8e2e4d4921baff9530c3442953f9c",
    "listeners": [
@@ -2731,6 +2727,7 @@
     "max_per_minute": 120
    },
    "edge_api": {
+    "bind": null,
     "port": 17443
    },
    "edges": {
@@ -2751,15 +2748,13 @@
     ]
    },
    "lists": {
-    "allow_networks": [{"network": "everyone"}],
     "profile_recheck_interval": "30m"
    },
    "lookups": {
     "verdict_delta_s": 300
    },
-   "metrics": {
-    "allow_networks": []
-   },
+   "downloads": {"port": 8444, "bind": null, "http_port": null, "public_url": null},
+   "metrics": {"enabled": false, "port": 9464, "bind": null},
    "resolver": "system",
    "retention": {
     "bundle_versions": "3d",
@@ -2777,9 +2772,8 @@
     "safety_findings": "3d"
    },
    "web": {
-    "allow_networks": [{"network": "everyone"}],
     "cert_file": null,
-    "http_port": null,
+    "bind": null,
     "key_file": null,
     "names": [],
     "port": 18443,

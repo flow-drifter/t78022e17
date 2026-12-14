@@ -138,7 +138,7 @@ pub fn admit_conn(
     if !interface_ok(edge, &sp, local) {
         return None;
     }
-    let key = super::share::source_key(edge, peer.ip());
+    let key = super::share::source_key(edge, peer);
     let Some(share) = edge.dns.listeners.shares.connect(key) else {
         edge.metrics.rejected.fetch_add(1, Relaxed);
         return None;
@@ -443,12 +443,16 @@ pub async fn serve_stream<S>(
                     Inbound {
                         msg: &msg,
                         client: peer,
+                        ingress: crate::dns::assigned::peer_ingress(&peer),
+                        local: Some(local),
                         listener: &sp.id,
                         udp_payload: sp.limits.udp_payload,
                         proto,
                         named_profile: named.as_deref(),
                         extension: false,
-                        internal: false,
+                        // The test query of a listener probe: admitted as any connection to
+                        // its address is, then answered without being logged.
+                        internal: edge.dns.listeners.is_self_test(peer),
                         admitted: Admitted::Here,
                     },
                     pool.take(),

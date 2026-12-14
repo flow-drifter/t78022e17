@@ -6,7 +6,7 @@
 use std::sync::Arc;
 
 use picket_api::edge_config::FwMode;
-use picket_api::helper::{ApplyRequest, ApplyResponse, InterfaceMode, RedirectCheck};
+use picket_api::helper::{ApplyRequest, ApplyResponse, IfName, InterfaceMode, RedirectCheck};
 use picket_edge_helper::engine::Engine;
 use picket_edge_helper::fake::FakeBackend;
 use picket_edge_helper::iptables::exec::parse_ip_addr_json;
@@ -145,14 +145,26 @@ pub fn ifs(list: &[(&str, FwMode)]) -> Vec<InterfaceMode> {
 pub fn req(list: &[(&str, FwMode)]) -> ApplyRequest {
     ApplyRequest {
         interfaces: ifs(list),
-        always_reachable: vec![],
-        exempt: vec![],
-        redirect: None,
+        redirect: vec![],
     }
 }
 
 pub fn lan() -> ApplyRequest {
     req(&[("br0", FwMode::Enforce), ("br10", FwMode::Monitor)])
+}
+
+pub fn ifn(s: &str) -> IfName {
+    IfName::new(s).unwrap()
+}
+
+/// The interfaces [`lan`] gives per-device sets.
+pub fn lan_pairs() -> Vec<IfName> {
+    vec![ifn("br0"), ifn("br10")]
+}
+
+/// The kernel set of `picket4`/`picket6` entries granted on `iface`.
+pub fn pair(v4: bool, iface: &str) -> String {
+    picket_api::helper::sets::pair_set(v4, &ifn(iface))
 }
 
 pub fn redirect(ipv6: bool) -> RedirectCheck {
@@ -161,6 +173,7 @@ pub fn redirect(ipv6: bool) -> RedirectCheck {
         port: 5335,
         addr: None,
         ipv6,
+        ipv6_listener: None,
     }
 }
 

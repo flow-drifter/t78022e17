@@ -1,0 +1,840 @@
+use std::sync::Arc;
+
+use picket_api::logs::{Refusal, Selected};
+use picket_api::unifi::{
+    Adoption, ClientInfo, DeviceInfo, Group, Network, SiteInventory, Source, WriteOp, effective, select,
+};
+
+use super::api::{BindingBody, ControllerBody, PreviewBody, check_binding, check_controller, preview};
+use super::*;
+use crate::error::CoreError;
+
+fn profile(id: &str) -> crate::config::model::ProfileDef {
+    serde_json::from_value(serde_json::json!({"id": id, "name": id})).unwrap()
+}
+
+fn model() -> Model {
+    let mut m = Model::default();
+    for p in ["home", "kids", "adults", "infra"] {
+        m.profiles.insert(p.into(), profile(p));
+    }
+    for (id, site) in [("e1", Some("s1")), ("e2", Some("s1")), ("e3", None)] {
+        let mut def = EdgeDef {
+            id: id.into(),
+            name: id.into(),
+            ..EdgeDef::default()
+        };
+        def.settings.unifi.site = site.map(Into::into);
+        m.edges.insert(id.into(), def);
+    }
+    m.secrets.insert(
+        "unifi_key".into(),
+        crate::config::model::SecretMeta {
+            name: "unifi_key".into(),
+            has_value: true,
+            ..Default::default()
+        },
+    );
+    m
+}
+
+fn mac(n: u8) -> String {
+    format!("aa:00:00:00:00:{n:02x}")
+}
+
+fn site() -> SiteInventory {
+    SiteInventory {
+        id: "s1".into(),
+        name: "default".into(),
+        networks: vec![
+            Network {
+                id: "lan".into(),
+                name: "LAN".into(),
+                purpose: "corporate".into(),
+                subnets: vec!["192.168.1.1/24".into()],
+                enabled: true,
+                ..Network::default()
+            },
+            Network {
+                id: "iot".into(),
+                name: "IoT".into(),
+                purpose: "corporate".into(),
+                subnets: vec!["192.168.20.1/24".into()],
+                enabled: true,
+                ..Network::default()
+            },
+            Network {
+                id: "wan1".into(),
+                name: "Internet".into(),
+                purpose: "wan".into(),
+                ..Network::default()
+            },
+        ],
+        clients: vec![
+            ClientInfo {
+                mac: mac(1),
+                network_id: Some("lan".into()),
+                groups: vec!["g-adults".into(), "g-kids".into(), "g-unrelated".into()],
+                ..ClientInfo::default()
+            },
+            ClientInfo {
+                mac: mac(2),
+                network_id: Some("lan".into()),
+                ..ClientInfo::default()
+            },
+            ClientInfo {
+                mac: mac(3),
+                network_id: Some("iot".into()),
+                ..ClientInfo::default()
+            },
+            // An offline member, known only from the group.
+            ClientInfo {
+                mac: mac(9),
+                groups: vec!["g-kids".into()],
+                ..ClientInfo::default()
+            },
+        ],
+        devices: vec![DeviceInfo {
+            mac: "dd:00:00:00:00:01".into(),
+            name: "Gateway".into(),
+            kind: "udm".into(),
+            adoption: Adoption::Adopted,
+            is_gateway: true,
+            ..DeviceInfo::default()
+        }],
+        groups: vec![
+            Group {
+                id: "g-kids".into(),
+                name: "Kids".into(),
+                members: vec![mac(1), mac(9)],
+            },
+            Group {
+                id: "g-unrelated".into(),
+                name: "Printers".into(),
+                members: vec![mac(1)],
+            },
+            Group {
+                id: "g-adults".into(),
+                name: "Picket:Profile:kids".into(),
+                members: vec![mac(1)],
+            },
+        ],
+        tags: vec![Group {
+            id: "t-infra".into(),
+            name: "Infra".into(),
+            members: vec!["dd:00:00:00:00:01".into()],
+        }],
+        ..SiteInventory::default()
+    }
+}
+
+fn inputs(bindings: Vec<Binding>) -> Inputs {
+    let inv = site();
+    Inputs {
+        now: Timestamp::from_second(1_800_000_100).unwrap(),
+        controller: Some(Controller {
+            generation: "gen1".into(),
+            edge: "e1".into(),
+            url: "https://unifi.example".into(),
+            api_key_secret: "unifi_key".into(),
+            trust_store: None,
+            pin_sha256: None,
+            writes: false,
+            refresh_s: 300,
+            max_age_s: 3600,
+            updated_at: String::new(),
+        }),
+        snapshots: [(
+            "s1".to_owned(),
+            Snapshot {
+                site: "s1".into(),
+                read_id: "r1".into(),
+                observed_at: Timestamp::from_second(1_800_000_000).unwrap(),
+                adoption: true,
+                max_age_s: 3600,
+                inventory: Arc::new(inv),
+            },
+        )]
+        .into(),
+        bindings,
+        nat_targets: Default::default(),
+        nat_rules: Vec::new(),
+        gateway_unavailable: None,
+        approvals: Default::default(),
+    }
+}
+
+fn bind(id: &str, edge: &str, kind: BindingKind, object: &str, profile: &str, additional: bool) -> Binding {
+    Binding {
+        id: id.into(),
+        generation: "gen1".into(),
+        edge: edge.into(),
+        site: "s1".into(),
+        kind,
+        object: object.into(),
+        profile: profile.into(),
+        additional,
+        ctag: (kind != BindingKind::Network).then(|| format!("{profile}-tag")),
+        name_at_bind: "old name".into(),
+        created_at: String::new(),
+        updated_at: String::new(),
+    }
+}
+
+fn standard() -> Vec<Binding> {
+    vec![
+        bind("b1", "e1", BindingKind::Network, "lan", "home", false),
+        bind("b2", "e1", BindingKind::Network, "lan", "kids", true),
+        bind("b3", "e1", BindingKind::ClientGroup, "g-kids", "kids", false),
+        bind("b4", "e1", BindingKind::DeviceTag, "t-infra", "infra", false),
+        bind("b5", "e2", BindingKind::Network, "lan", "adults", false),
+    ]
+}
+
+#[test]
+fn an_assignment_holds_only_what_is_bound() {
+    let m = model();
+    let i = inputs(standard());
+    let a = issue(&i, &m, &m.edges["e1"]).unwrap();
+    let a = &a.assignment;
+    // Every network but the WAN; IoT unbound, so blocked.
+    let ids: Vec<&str> = a.networks.iter().map(|n| n.id.as_str()).collect();
+    assert_eq!(ids, ["lan", "iot"]);
+    assert_eq!(a.networks[0].profile.as_deref(), Some("home"));
+    assert_eq!(a.networks[0].additional, ["kids"]);
+    assert_eq!(a.networks[1].profile, None);
+    // The client's own groups and the group's offline member; the unrelated group and the
+    // unbound one named like a Picket group are left out.
+    let clients: Vec<(&str, &[String])> = a
+        .clients
+        .iter()
+        .map(|c| (c.mac.as_str(), c.profiles.as_slice()))
+        .collect();
+    assert_eq!(
+        clients,
+        [
+            (mac(1).as_str(), &["kids".to_owned()][..]),
+            (mac(9).as_str(), &["kids".to_owned()][..])
+        ]
+    );
+    assert_eq!(a.clients[0].ctags, ["kids-tag"]);
+    assert_eq!(a.devices[0].profiles, ["infra"]);
+    // e2 shares the site but has its own bindings only.
+    let b = issue(&i, &m, &m.edges["e2"]).unwrap().assignment;
+    assert_eq!(b.networks[0].profile.as_deref(), Some("adults"));
+    assert!(b.clients.is_empty());
+    assert!(b.devices[0].profiles.is_empty());
+    // Not integrated: nothing to issue.
+    assert!(issue(&i, &m, &m.edges["e3"]).is_none());
+}
+
+#[test]
+fn renames_and_unrelated_memberships_keep_the_assignment() {
+    let m = model();
+    let before = issue(&inputs(standard()), &m, &m.edges["e1"]).unwrap();
+    let mut i = inputs(standard());
+    let mut inv = site();
+    inv.groups[0].name = "Children".into();
+    inv.networks[0].name = "Home LAN".into();
+    inv.clients[0].name = Some("Emma's tablet".into());
+    inv.clients[1].groups.push("g-unrelated".into());
+    inv.groups[1].members.push(mac(2));
+    i.snapshots.get_mut("s1").unwrap().inventory = Arc::new(inv);
+    let after = issue(&i, &m, &m.edges["e1"]).unwrap();
+    assert_eq!(before.lease.id, after.lease.id);
+    // A newer read of the same content renews the lease and keeps the id.
+    i.snapshots.get_mut("s1").unwrap().observed_at = Timestamp::from_second(1_800_000_600).unwrap();
+    i.now = Timestamp::from_second(1_800_000_700).unwrap();
+    let renewed = issue(&i, &m, &m.edges["e1"]).unwrap();
+    assert_eq!(renewed.lease.id, before.lease.id);
+    assert_eq!(renewed.lease.expires_at, 1_800_000_600 + 3600);
+}
+
+#[test]
+fn a_replaced_object_is_never_bound_by_its_name() {
+    let m = model();
+    let mut i = inputs(standard());
+    let mut inv = site();
+    // The group is deleted and another made under the same name.
+    inv.groups[0].id = "g-kids-2".into();
+    inv.clients[0].groups = vec!["g-adults".into(), "g-kids-2".into(), "g-unrelated".into()];
+    i.snapshots.get_mut("s1").unwrap().inventory = Arc::new(inv);
+    let a = issue(&i, &m, &m.edges["e1"]).unwrap().assignment;
+    assert!(a.clients.is_empty(), "{a:?}");
+    let s1 = i.snapshots.get("s1");
+    assert_eq!(
+        binding_state(&i.bindings[2], Some("s1"), s1, &m, &i.bindings, Some("gen1")),
+        BindingState::ObjectMissing
+    );
+    // An additional profile without the network's own doesn't apply.
+    let lone = vec![bind("b2", "e1", BindingKind::Network, "lan", "kids", true)];
+    assert_eq!(
+        binding_state(&lone[0], Some("s1"), s1, &m, &lone, Some("gen1")),
+        BindingState::NeedsNetworkProfile
+    );
+    assert_eq!(
+        binding_state(&lone[0], None, s1, &m, &lone, Some("gen1")),
+        BindingState::SiteMismatch
+    );
+    assert!(misleading_name("Picket:Profile:kids", "home"));
+    assert!(!misleading_name("Picket:Profile:kids", "kids"));
+    assert!(!misleading_name("Kids", "home"));
+}
+
+#[test]
+fn selection_from_a_built_assignment() {
+    let m = model();
+    let a = issue(&inputs(standard()), &m, &m.edges["e1"]).unwrap().assignment;
+    let local = |network: &'static str, mac: &str| {
+        select(
+            &a,
+            Source::Local {
+                network: Some(network),
+                mac,
+            },
+            None,
+        )
+    };
+    assert_eq!(local("lan", &mac(2)).unwrap().profile, "home");
+    assert_eq!(local("lan", &mac(1)).unwrap().selected, Selected::GroupProfile);
+    assert_eq!(local("iot", &mac(3)), Err(Refusal::NetworkUnassigned));
+    assert_eq!(local("iot", "dd:00:00:00:00:01").unwrap().profile, "infra");
+    let e = effective(
+        &a,
+        Source::Local {
+            network: Some("lan"),
+            mac: &mac(2),
+        },
+    );
+    assert_eq!(e.named.unwrap().0, ["home", "kids"]);
+}
+
+#[test]
+fn without_adoption_reports_devices_are_refused() {
+    let m = model();
+    let mut i = inputs(standard());
+    i.snapshots.get_mut("s1").unwrap().adoption = false;
+    let a = issue(&i, &m, &m.edges["e1"]).unwrap().assignment;
+    assert!(!a.adoption_known);
+    assert_eq!(a.devices[0].adoption, Adoption::Unknown);
+    assert_eq!(
+        select(
+            &a,
+            Source::Local {
+                network: Some("lan"),
+                mac: "dd:00:00:00:00:01"
+            },
+            None
+        ),
+        Err(Refusal::AdoptionUnknown)
+    );
+}
+
+#[test]
+fn nothing_is_issued_without_a_controller_or_snapshot() {
+    let m = model();
+    let mut i = inputs(standard());
+    i.controller = None;
+    assert!(issue(&i, &m, &m.edges["e1"]).is_none());
+    let mut i = inputs(standard());
+    i.snapshots.clear();
+    assert!(issue(&i, &m, &m.edges["e1"]).is_none());
+}
+
+#[test]
+fn only_the_designated_edge_gets_the_controller() {
+    let m = model();
+    let i = inputs(vec![]);
+    let (_, c1) = edge_inputs(&i, &m, &m.edges["e1"]);
+    let (_, c2) = edge_inputs(&i, &m, &m.edges["e2"]);
+    let c1 = c1.unwrap();
+    assert!(c2.is_none());
+    assert_eq!(c1.api_key, "${secret:unifi_key}");
+    assert_eq!(controller_secret(&c1).as_deref(), Some("unifi_key"));
+    assert_eq!(c1.sites, ["s1"]);
+}
+
+#[test]
+fn bindings_are_checked() {
+    let m = model();
+    let i = inputs(standard());
+    let body = |edge: &str, kind, object: &str, profile: &str, additional| BindingBody {
+        site: "s1".into(),
+        generation: "gen1".into(),
+        id: None,
+        edge: edge.into(),
+        kind,
+        object: object.into(),
+        profile: profile.into(),
+        additional,
+        ctag: None,
+    };
+    let code = |r: CoreResult<Binding>| match r {
+        Err(CoreError::ConflictCode(c, _)) => c.to_string(),
+        Err(CoreError::Invalid(_)) => "invalid".into(),
+        Err(e) => e.to_string(),
+        Ok(_) => "ok".into(),
+    };
+    let check = |b: BindingBody| code(check_binding(&b, "x".into(), &m, &i, &i.bindings, "now"));
+    assert_eq!(
+        check(body("e1", BindingKind::Network, "iot", "kids", false)),
+        "ok"
+    );
+    assert_eq!(
+        check(body("e1", BindingKind::Network, "iot", "kids", true)),
+        "needs_network_profile"
+    );
+    assert_eq!(
+        check(body("e1", BindingKind::Network, "lan", "adults", false)),
+        "binding_exists"
+    );
+    assert_eq!(
+        check(body("e1", BindingKind::Network, "lan", "kids", true)),
+        "binding_exists"
+    );
+    assert_eq!(
+        check(body("e1", BindingKind::Network, "lan", "adults", true)),
+        "ok"
+    );
+    assert_eq!(
+        check(body("e1", BindingKind::ClientGroup, "g-nope", "kids", false)),
+        "object_missing"
+    );
+    assert_eq!(
+        check(body("e1", BindingKind::ClientGroup, "g-adults", "kids", true)),
+        "invalid"
+    );
+    assert_eq!(
+        check(body("e1", BindingKind::ClientGroup, "g-adults", "nope", false)),
+        "invalid"
+    );
+    assert_eq!(
+        check(body("e3", BindingKind::Network, "lan", "kids", false)),
+        "not_integrated"
+    );
+    let mut none = inputs(standard());
+    none.controller = None;
+    assert_eq!(
+        code(check_binding(
+            &body("e1", BindingKind::Network, "iot", "kids", false),
+            "x".into(),
+            &m,
+            &none,
+            &none.bindings,
+            "now"
+        )),
+        "no_controller"
+    );
+    let mut with_ctag = body("e1", BindingKind::Network, "iot", "kids", false);
+    with_ctag.ctag = Some("x".into());
+    assert_eq!(check(with_ctag), "invalid");
+    let ok = check_binding(
+        &body("e1", BindingKind::ClientGroup, "g-adults", "adults", false),
+        "x".into(),
+        &m,
+        &i,
+        &i.bindings,
+        "now",
+    )
+    .unwrap();
+    assert_eq!(ok.name_at_bind, "Picket:Profile:kids");
+}
+
+#[test]
+fn a_preview_lists_what_would_change_on_the_edges_touched() {
+    let m = model();
+    let i = inputs(standard());
+    let p = preview(
+        &PreviewBody {
+            upsert: vec![BindingBody {
+                site: "s1".into(),
+                generation: "gen1".into(),
+                id: Some("b1".into()),
+                edge: "e1".into(),
+                kind: BindingKind::Network,
+                object: "lan".into(),
+                profile: "adults".into(),
+                additional: false,
+                ctag: None,
+            }],
+            delete: vec![],
+        },
+        &m,
+        &i,
+        "now",
+    )
+    .unwrap();
+    assert_eq!(p.edges.len(), 1, "only e1 is touched");
+    let e = &p.edges[0];
+    assert_ne!(e.before, e.after);
+    let changed: Vec<(&str, &str)> = e
+        .changes
+        .iter()
+        .map(|c| (c.kind.as_str(), c.id.as_str()))
+        .collect();
+    // The network and its ungrouped client; the grouped client and the gateway keep theirs.
+    assert_eq!(changed, [("network", "lan"), ("client", mac(2).as_str())]);
+    assert_eq!(e.changes[0].after.ordinary.profile.as_deref(), Some("adults"));
+    // Nothing stored: the inputs are as they were.
+    assert_eq!(i.bindings, standard());
+    // Deleting the network's own profile first is refused like the API refuses it.
+    let mut changes = PreviewBody {
+        upsert: vec![],
+        delete: vec!["b1".into()],
+    };
+    assert!(matches!(
+        preview(&changes, &m, &i, "now"),
+        Err(CoreError::ConflictCode("has_additional", _))
+    ));
+    changes.delete.push("b2".into());
+    assert!(preview(&changes, &m, &i, "now").is_ok());
+    let bad = preview(
+        &PreviewBody {
+            upsert: vec![],
+            delete: vec!["nope".into()],
+        },
+        &m,
+        &i,
+        "now",
+    );
+    assert!(matches!(bad, Err(CoreError::Invalid(_))));
+}
+
+#[test]
+fn controller_bodies_are_checked() {
+    let m = model();
+    let ok = ControllerBody {
+        edge: "e1".into(),
+        url: "https://192.168.1.1".into(),
+        api_key_secret: "unifi_key".into(),
+        trust_store: None,
+        pin_sha256: None,
+        writes: false,
+        refresh_s: None,
+        max_age_s: None,
+    };
+    let c = check_controller(&ok, &m, "now").unwrap();
+    assert_eq!((c.refresh_s, c.max_age_s), (300, 86_400));
+    for (url, kept) in [
+        ("https://192.0.2.1/", "https://192.0.2.1"),
+        ("HTTPS://192.0.2.1.:8443", "https://192.0.2.1:8443"),
+        ("https://[2001:DB8::1]:443", "https://[2001:db8::1]"),
+        ("https://Console.example", "https://console.example"),
+    ] {
+        let b = ControllerBody {
+            url: url.into(),
+            ..ok.clone()
+        };
+        assert_eq!(check_controller(&b, &m, "now").unwrap().url, kept);
+    }
+    for bad in [
+        ControllerBody {
+            url: "http://192.168.1.1".into(),
+            ..ok.clone()
+        },
+        ControllerBody {
+            url: "https://user:pw@192.168.1.1".into(),
+            ..ok.clone()
+        },
+        ControllerBody {
+            url: "https://192.168.1.1/proxy/network".into(),
+            ..ok.clone()
+        },
+        ControllerBody {
+            edge: "nope".into(),
+            ..ok.clone()
+        },
+        ControllerBody {
+            api_key_secret: "nope".into(),
+            ..ok.clone()
+        },
+        ControllerBody {
+            trust_store: Some("nope".into()),
+            ..ok.clone()
+        },
+        ControllerBody {
+            pin_sha256: Some("AB".repeat(32)),
+            ..ok.clone()
+        },
+        ControllerBody {
+            pin_sha256: Some("ab".repeat(32)),
+            trust_store: Some("lan".into()),
+            ..ok.clone()
+        },
+        ControllerBody {
+            refresh_s: Some(10),
+            ..ok.clone()
+        },
+        ControllerBody {
+            max_age_s: Some(60),
+            ..ok.clone()
+        },
+        ControllerBody {
+            refresh_s: Some(3600),
+            max_age_s: Some(3600),
+            ..ok.clone()
+        },
+    ] {
+        assert!(check_controller(&bad, &m, "now").is_err(), "{bad:?}");
+    }
+}
+
+#[test]
+fn reads_show_writes() {
+    let mut inv = site();
+    let rename = WriteOp::RenameClient {
+        mac: mac(2),
+        name: "Printer".into(),
+    };
+    assert!(!store::shows(&inv, &rename, None));
+    inv.clients[1].name = Some("Printer".into());
+    assert!(store::shows(&inv, &rename, None));
+    let join = WriteOp::SetClientGroups {
+        mac: mac(2),
+        add: vec!["g-kids".into()],
+        remove: vec!["g-unrelated".into()],
+    };
+    inv.groups[1].members.push(mac(2));
+    assert!(!store::shows(&inv, &join, None));
+    inv.groups[0].members.push(mac(2));
+    assert!(!store::shows(&inv, &join, None), "still in g-unrelated");
+    inv.groups[1].members.clear();
+    assert!(store::shows(&inv, &join, None));
+    let create = WriteOp::CreateGroup {
+        kind: picket_api::unifi::GroupKind::DeviceTag,
+        name: "Picket:Profile:kids".into(),
+    };
+    assert!(!store::shows(&inv, &create, Some("t-new")));
+    inv.tags.push(Group {
+        id: "t-new".into(),
+        name: "Picket:Profile:kids".into(),
+        members: vec![],
+    });
+    assert!(store::shows(&inv, &create, Some("t-new")));
+    // Without the id the controller returned, a name proves nothing.
+    assert!(!store::shows(&inv, &create, None));
+}
+
+#[test]
+fn bindings_of_another_controller_generation_grant_nothing() {
+    let m = model();
+    let mut i = inputs(standard());
+    // The same site and object ids on a console put in place of the old one.
+    i.controller.as_mut().unwrap().generation = "gen2".into();
+    let a = issue(&i, &m, &m.edges["e1"]).unwrap().assignment;
+    assert!(a.networks.iter().all(|n| n.profile.is_none()), "{a:?}");
+    assert!(a.clients.is_empty() && a.devices.iter().all(|d| d.profiles.is_empty()));
+    assert_eq!(
+        binding_state(
+            &i.bindings[0],
+            Some("s1"),
+            i.snapshots.get("s1"),
+            &m,
+            &i.bindings,
+            Some("gen2")
+        ),
+        BindingState::ControllerChanged
+    );
+    assert_eq!(
+        binding_state(
+            &i.bindings[0],
+            Some("s1"),
+            i.snapshots.get("s1"),
+            &m,
+            &i.bindings,
+            None
+        ),
+        BindingState::ControllerChanged,
+        "nor with no controller"
+    );
+    // A binding confirmed under the new generation applies; its additional profiles still need
+    // the network's own profile of that generation.
+    i.bindings[1].generation = "gen2".into();
+    let a = issue(&i, &m, &m.edges["e1"]).unwrap().assignment;
+    assert!(a.networks[0].additional.is_empty(), "{a:?}");
+    i.bindings[0].generation = "gen2".into();
+    let a = issue(&i, &m, &m.edges["e1"]).unwrap().assignment;
+    assert_eq!(a.networks[0].profile.as_deref(), Some("home"));
+    assert_eq!(a.networks[0].additional, ["kids"]);
+}
+
+#[test]
+fn a_lease_is_never_renewed_by_a_longer_age_or_a_clock_set_back() {
+    let m = model();
+    let mut i = inputs(standard());
+    let first = issue(&i, &m, &m.edges["e1"]).unwrap();
+    assert_eq!(first.lease.expires_at, 1_800_000_000 + 3600);
+    // A longer maximum age applies to later reads, never to the snapshot in force.
+    i.controller.as_mut().unwrap().max_age_s = 86_400;
+    assert_eq!(
+        issue(&i, &m, &m.edges["e1"]).unwrap().lease.expires_at,
+        1_800_000_000 + 3600
+    );
+    // A shorter one applies at once.
+    i.controller.as_mut().unwrap().max_age_s = 900;
+    assert_eq!(
+        issue(&i, &m, &m.edges["e1"]).unwrap().lease.expires_at,
+        1_800_000_000 + 900
+    );
+    // Core's clock set back behind the snapshot: its age can't be told, so nothing is issued.
+    i.now = Timestamp::from_second(1_800_000_000 - 3600).unwrap();
+    assert!(issue(&i, &m, &m.edges["e1"]).is_none());
+    // The lease keeps the read's full time for activation.
+    assert_eq!(first.observed_at, Timestamp::from_second(1_800_000_000).unwrap());
+}
+
+#[test]
+fn disabled_networks_are_neither_offered_nor_assigned() {
+    let m = model();
+    let mut i = inputs(standard());
+    let mut inv = site();
+    inv.networks[1].enabled = false;
+    i.snapshots.get_mut("s1").unwrap().inventory = Arc::new(inv);
+    let a = issue(&i, &m, &m.edges["e1"]).unwrap().assignment;
+    let ids: Vec<&str> = a.networks.iter().map(|n| n.id.as_str()).collect();
+    assert_eq!(ids, ["lan"]);
+    let body = BindingBody {
+        site: "s1".into(),
+        generation: "gen1".into(),
+        id: None,
+        edge: "e1".into(),
+        kind: BindingKind::Network,
+        object: "iot".into(),
+        profile: "kids".into(),
+        additional: false,
+        ctag: None,
+    };
+    for object in ["iot", "wan1"] {
+        let r = check_binding(
+            &BindingBody {
+                object: object.into(),
+                ..body.clone()
+            },
+            "x".into(),
+            &m,
+            &i,
+            &i.bindings,
+            "now",
+        );
+        assert!(
+            matches!(r, Err(CoreError::ConflictCode("network_disabled", _))),
+            "{object}: {r:?}"
+        );
+    }
+    let mut b = bind("b9", "e1", BindingKind::Network, "iot", "kids", false);
+    b.generation = "gen1".into();
+    assert_eq!(
+        binding_state(
+            &b,
+            Some("s1"),
+            i.snapshots.get("s1"),
+            &m,
+            &i.bindings,
+            Some("gen1")
+        ),
+        BindingState::ObjectDisabled
+    );
+}
+
+/// A new controller reusing the site and object ids, with every binding confirmed under it,
+/// still issues another assignment id: a record's assignment never names the old controller's
+/// revision, and core keeps an assignment only under the generation in force.
+#[test]
+fn a_new_generation_issues_another_assignment_id() {
+    let m = model();
+    let mut i = inputs(standard());
+    let old = issue(&i, &m, &m.edges["e1"]).unwrap();
+    i.controller.as_mut().unwrap().generation = "gen2".into();
+    for b in &mut i.bindings {
+        b.generation = "gen2".into();
+    }
+    let new = issue(&i, &m, &m.edges["e1"]).unwrap();
+    assert_eq!(
+        (old.assignment.networks.clone(), old.assignment.clients.clone()),
+        (new.assignment.networks.clone(), new.assignment.clients.clone()),
+        "the same policy"
+    );
+    assert_ne!(old.lease.id, new.lease.id, "another revision");
+
+    let mut c = rusqlite::Connection::open_in_memory().unwrap();
+    crate::db::schema::create(&mut c, &crate::db::schema::CORE).unwrap();
+    let mut ctl = i.controller.clone().unwrap();
+    let tx = c.transaction().unwrap();
+    ctl = store::put_controller(&tx, &ctl).unwrap();
+    tx.commit().unwrap();
+    let mut stale = new.clone();
+    stale.assignment.generation = "gen-old".into();
+    assert!(matches!(
+        store::keep_issued(&mut c, "e1", &stale, "2026-12-01T00:00:00Z"),
+        Err(crate::error::CoreError::Conflict(_))
+    ));
+    let mut current = new.clone();
+    current.assignment.generation.clone_from(&ctl.generation);
+    store::keep_issued(&mut c, "e1", &current, "2026-12-01T00:00:00Z").unwrap();
+    let kept: String = c
+        .query_row("SELECT generation FROM unifi_assignments", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(kept, ctl.generation);
+}
+
+/// Assignment conflicts on any number of edges ask the designated edge for one read at a
+/// time; a write waiting for its proof comes first; the request lapses.
+#[test]
+fn conflict_refreshes_are_coalesced() {
+    let mut c = rusqlite::Connection::open_in_memory().unwrap();
+    crate::db::schema::create(&mut c, &crate::db::schema::CORE).unwrap();
+    let t0 = Timestamp::from_second(1_800_000_000).unwrap();
+    let after = |s: i64| t0 + jiff::SignedDuration::from_secs(s);
+    assert_eq!(
+        store::request_conflict_refresh(&c, t0, CONFLICT_RETRY_S).unwrap(),
+        None,
+        "no controller"
+    );
+    let tx = c.transaction().unwrap();
+    store::put_controller(&tx, &inputs(vec![]).controller.unwrap()).unwrap();
+    tx.commit().unwrap();
+    assert_eq!(
+        store::request_conflict_refresh(&c, t0, CONFLICT_RETRY_S)
+            .unwrap()
+            .as_deref(),
+        Some("e1")
+    );
+    let first = store::refresh_request(&c, "e1", t0).unwrap().expect("asked");
+    assert_eq!(
+        store::refresh_request(&c, "e2", t0).unwrap(),
+        None,
+        "only the designated edge"
+    );
+    // Another edge's conflict moments later shares it.
+    assert_eq!(
+        store::request_conflict_refresh(&c, after(3), CONFLICT_RETRY_S).unwrap(),
+        None
+    );
+    assert_eq!(
+        store::refresh_request(&c, "e1", after(3)).unwrap().as_ref(),
+        Some(&first)
+    );
+    // A standing conflict asks again only after the longer period.
+    assert_eq!(
+        store::request_conflict_refresh(&c, after(30), CONFLICT_REFRESH_S).unwrap(),
+        None
+    );
+    assert!(
+        store::request_conflict_refresh(&c, after(61), CONFLICT_REFRESH_S)
+            .unwrap()
+            .is_some()
+    );
+    let second = store::refresh_request(&c, "e1", after(61)).unwrap().unwrap();
+    assert_ne!(second, first);
+    // A clock set back never holds a request off.
+    assert!(
+        store::request_conflict_refresh(&c, t0, CONFLICT_REFRESH_S)
+            .unwrap()
+            .is_some()
+    );
+    // It lapses.
+    assert_eq!(
+        store::refresh_request(&c, "e1", after(CONFLICT_REFRESH_KEEP_S + 1)).unwrap(),
+        None
+    );
+}

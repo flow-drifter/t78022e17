@@ -1029,13 +1029,13 @@ async fn a_recovered_instance_that_fails_to_start_is_rolled_back() {
 #[tokio::test(flavor = "multi_thread")]
 async fn the_process_restarts_in_place() {
     let dir = tempfile::tempdir().unwrap();
-    let (web, edge) = ports_below_ephemeral_range();
+    let (web, edge, downloads) = ports_below_ephemeral_range();
     let init = picket_core::instance::init(&picket_core::instance::InitOptions {
         data_dir: dir.path().to_path_buf(),
         web_port: Some(web),
-        web_addresses: None,
+        downloads_port: Some(downloads),
         edge_port: Some(edge),
-        lanca_zones: None,
+        ..Default::default()
     })
     .unwrap();
     common::set_settings(dir.path(), json!({"web": {"tls": "off"}}));
@@ -1138,7 +1138,7 @@ async fn the_process_restarts_in_place() {
 /// Two distinct free ports below the kernel's ephemeral range (#326). Core's ports are unbound
 /// while it restarts in place, and a port from that range can meanwhile become the local port
 /// of any outgoing connection on the machine, which makes core's bind fail; these never do.
-fn ports_below_ephemeral_range() -> (u16, u16) {
+fn ports_below_ephemeral_range() -> (u16, u16, u16) {
     let low = std::fs::read_to_string("/proc/sys/net/ipv4/ip_local_port_range")
         .ok()
         .and_then(|r| r.split_whitespace().next()?.parse::<u16>().ok())
@@ -1150,9 +1150,9 @@ fn ports_below_ephemeral_range() -> (u16, u16) {
         }
     };
     loop {
-        let (a, b) = (free(), free());
-        if a != b {
-            return (a, b);
+        let (a, b, c) = (free(), free(), free());
+        if a != b && b != c && a != c {
+            return (a, b, c);
         }
     }
 }

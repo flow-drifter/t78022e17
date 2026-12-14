@@ -322,11 +322,14 @@ Trust stores (#11) do too (`features/trust-stores/usage.ts`): the upstreams, fee
 providers and HTTPS proxies whose `trust_store` names the store; core's references list the same
 (role `trust`), refuse the delete while any does (409, naming them), and the page names them first.
 
-Networks (decision record 0220, "Networks") work out "used by" the same way
-(`features/networks/model.ts` `networkUsers`): the profiles that admit a network, the edges whose
-firewall lists name it, and Settings' allow lists. Core's references carry the same roles
-(`admits`, `always_reachable`, `firewall_exempt`, `allow_list`) and core refuses (`409`) to delete
-a network any of them names, so the page names them first instead of offering the delete.
+For UniFi assignments, `GET /unifi/profile-usage` lists the edges and bindings that
+use a shared profile. `POST /unifi/preview` reports affected clients and infrastructure
+before saving. Pass the inventory row’s `generation` and `site` to previews,
+binding saves and controller writes. A stale form must reload the inventory and
+ask the operator to review the new object before saving. Membership changes
+apply to the whole site. `GET /unifi/writes`
+reports verification and per-edge activation separately. The UI uses Core’s decisions
+for ordinary DNS and named profiles. A retained query carries its own decision.
 
 The Lists pages work out "used by" the same way (`features/lists/delete.tsx`,
 `features/bundles/delivery.tsx`): the bundles a feed is in, the profiles that block with, allow
@@ -732,8 +735,9 @@ The UI reads these before `lib/terms.ts`; the CLI and extension can read the sam
 
 **Settings, until then:** when a setting takes effect is read from its schema description where
 the description says so (`web.session_idle`, `web.session_lifetime`); for the settings core reads
-only at start (`web.port`, `web.tls`, `web.cert_file`, `web.key_file`, `web.http_port`,
-`edge_api.port`) the page states "takes effect when picket-core is
+only at start (`web.port`, `web.bind`, `web.tls`, `web.cert_file`, `web.key_file`,
+`downloads.port`, `downloads.bind`, `downloads.http_port`, `metrics.enabled`, `metrics.port`, `metrics.bind`,
+`edge_api.port`, `edge_api.bind`) the page states "takes effect when picket-core is
 restarted" from a list in `features/settings/model.ts`. Wanted in the schema:
 `x-picket.applies: "now" | "restart" | "new_sessions"` per settings property, so that list goes.
 
@@ -1422,7 +1426,7 @@ new root before its next TLS handshake with core, and nothing can be installed b
 - Until then the UI fetches `/lanca/ca.pem` the moment the answer arrives, which works only while
   the browser keeps the connection the answer came on. When the answer itself is lost (a proxy
   timeout, a dropped connection) there is nothing to fetch with; the page then lists the ways back
-  in (the certificate warning, `web.http_port`, `lanca/ca.crt` on core's host).
+  in (the certificate warning, `downloads.http_port`, `lanca/ca.crt` on core's host).
 - Related, smaller: the names a zones change would orphan are known to core alone when the UI
   cannot read the listeners. A dry run (`POST /settings/validate` with the patch, answering the
   422's names as a list) would let the page list them without sending the change. Covered by

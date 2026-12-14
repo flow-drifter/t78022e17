@@ -14,7 +14,7 @@ import { nameInZones } from "@/features/network/addresses";
 export { answerLost } from "@/api/queries";
 
 /** Core's web settings as far as a rotation concerns this browser: its certificate, the plain-HTTP port and core's names. */
-export type WebTls = { tls?: string | null; http_port?: number | null; names?: string[] | null } | undefined;
+export type WebTls = { tls?: string | null; downloads_http?: string | null; downloads?: string | null; names?: string[] | null } | undefined;
 
 /** Where core's web certificate comes from: the LAN CA (`managed`, core's default), files, or none (plain HTTP). */
 export function webCertificate(web: WebTls): "managed" | "file" | "off" {
@@ -25,9 +25,9 @@ export function webCertificate(web: WebTls): "managed" | "file" | "off" {
 /** True when core's web certificate comes from the LAN CA (`web.tls` managed, the default): a rotation re-issues it at once. */
 const managedWeb = (web: WebTls) => webCertificate(web) === "managed";
 
-/** The root's URL on core's plain-HTTP port (`web.http_port`, for browsers that don't trust the root yet: core.md §11), when set. */
+/** Use the running bootstrap listener, even if a saved change is awaiting restart. */
 export function plainRootUrl(web: WebTls, download: string): string | null {
-  return web?.http_port ? `http://${window.location.hostname}:${web.http_port}${download}` : null;
+  return web?.downloads_http ? web.downloads_http + download : null;
 }
 
 /**
@@ -42,7 +42,7 @@ export function rotationSteps(web: WebTls): string[] {
   ];
   if (managedWeb(web))
     steps.push(
-      `Core's web certificate is re-issued from the new root at once: this browser loses this page on its next connection to core. The new root can't be installed beforehand, since core makes it with this change: this page fetches it the moment core answers and keeps it for you to save and install${web?.http_port ? `; it is also served over the plain-HTTP port ${web.http_port}` : ""}.`,
+      `Core's web certificate is re-issued from the new root at once: this browser loses this page on its next connection to core. The new root can't be installed beforehand, since core makes it with this change: this page keeps the new root from the response for you to save and install${web?.downloads_http ? `; it is also served over the plain-HTTP port ${new URL(web.downloads_http).port || "80"}` : ""}.`,
     );
   steps.push(
     "Core stops trusting the old root at once. Until an edge has re-issued, devices that trust only the new root reject its listeners. Edge certificates on this page shows what each listener serves. Nothing waits for the edges: the zones can change again at any time.",
@@ -79,7 +79,7 @@ export interface WayBack {
  * How to get back to Picket when this browser no longer trusts core's certificate after a zones
  * change, in the order to try. Core sends no HSTS header (web/protect.rs: it would take away the
  * click-through and break the root's download over plain HTTP), so the browser's certificate
- * warning can be accepted; `web.http_port`, when set, serves the root without TLS; core keeps the
+ * warning can be accepted; `downloads.http_port`, when set, serves the root without TLS; core keeps the
  * root as `lanca/ca.crt` (PEM text) in its data directory. Empty when the browser isn't affected.
  */
 export function recoverySteps(web: WebTls, download: string): WayBack[] {
@@ -88,8 +88,8 @@ export function recoverySteps(web: WebTls, download: string): WayBack[] {
   return [
     { text: "Open Picket again and accept the browser's certificate warning once. Picket sends no HSTS header, so the browser offers to continue. Then download the root on this page and install it." },
     plain
-      ? { text: "Or get the root without TLS, over the ", link: { href: plain, label: `plain-HTTP port ${web?.http_port}` }, rest: ` (${plain}): that port serves only the lists and this root.` }
-      : { text: "Core's plain-HTTP port is not set (web.http_port), so no address serves the root without TLS." },
+      ? { text: "Or get the root without TLS, over the ", link: { href: plain, label: `plain-HTTP port ${new URL(plain).port || "80"}` }, rest: ` (${plain}): that port serves only the lists and this root.` }
+      : { text: "Core's plain-HTTP port is not set (downloads.http_port), so no address serves the root without TLS." },
     { text: "Or read the root on core's host: the file lanca/ca.crt in core's data directory (PEM text)." },
   ];
 }

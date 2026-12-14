@@ -72,11 +72,14 @@ async function checkFieldRows(surface, expected, width, state) {
 }
 
 test("side-by-side fields align their labels and controls and stack on phones", async t => {
+  // Query preview is available on standalone edges only.
+  const devices = await (await fetch(new URL("/api/ui/v1/devices", baseURL))).json();
+  const printer = devices.items.find(d => d.client === "office-printers");
   const forms = [
     { path: "/sqs-queues", button: "New queue", name: "New SQS queue", pairs: [["Name", "ID"]] },
     { path: "/proxies", button: "New proxy", name: "New proxy", pairs: [["Name", "ID"], ["Protocol", "Proxy address"]] },
     { path: "/new/upstream", name: "New upstream", pairs: [["IP address", "Port"]] },
-    { path: "/devices/emma-tablet", button: "Preview a query", name: "Preview a query", pairs: [["Edge", "Device"], ["Source address", "Name"], ["Query type", "Compare with"]] },
+    { path: "/devices/" + encodeURIComponent(printer.key), button: "Preview a query", name: "Preview a query", pairs: [["Edge", "Device"], ["Source address", "Name"], ["Query type", "Compare with"]] },
   ];
   for (const width of [1440, 640, 390]) {
     const page = await browser.newPage({ baseURL, isMobile: width === 390, viewport: { width, height: 900 } });
@@ -141,7 +144,6 @@ test("registered pages and their linked tabs share the desktop shell gutters and
     "/forward-zones/$zoneId": "/forward-zones/layout-zone",
     "/listeners/$listenerId": "/listeners/lan-dns",
     "/lookup-providers/$providerId": "/lookup-providers/q9",
-    "/networks/$networkId": "/networks/home-lan",
     "/profiles/$profileId": "/profiles/kids",
     "/profiles/$profileId/devices": "/profiles/kids/devices",
     "/profiles/$profileId/trials/$bundleId": "/profiles/default/trials/block-social-trial",
@@ -645,7 +647,7 @@ test("phone actions, badges and provider timestamps stay in their own table cell
     ]) {
       await open(page, path);
       const table = page.getByRole("table", { name, exact: true });
-      const targets = table.locator(selector);
+      const targets = table.locator(selector).filter({ visible: true });
       await targets.first().waitFor();
       if (name === "Keys waiting for approval") {
         const action = table.getByRole("link", { name: /^Review and approve key / }).first();
@@ -659,6 +661,9 @@ test("phone actions, badges and provider timestamps stay in their own table cell
       if (name === "Profiles") {
         const duplicate = table.getByRole("link", { name: "Duplicate Default", exact: true });
         assert.ok((await duplicate.boundingBox()).height >= 36);
+        // On phones the trial badge moves into the expanded row.
+        await table.getByRole("button", { name: "More about Default", exact: true }).click();
+        await table.locator('tr[data-slot="row-detail"] [data-tone="observing"]').waitFor();
       }
       if (name === "Provider checks") {
         const failed = table.getByRole("row").filter({ has: page.getByText("Failed", { exact: true }) }).first();
@@ -824,4 +829,66 @@ test("the lookup provider edge selector and Theme leave the page scrollbar usabl
   await page.keyboard.press("Enter");
   await edge.and(page.locator(":focus")).waitFor();
   assert.equal(await edge.innerText(), "Only the edge Home gateway");
+});
+
+test("UniFi demo shows the moved console at its current port and keeps the earlier port with the alert", async t => {
+  const page = await browser.newPage({ baseURL });
+  t.after(() => page.close());
+  await open(page, "/client-devices");
+  const consoleRow = page.getByRole("button", { name: "Kids console", exact: true });
+  await consoleRow.click();
+  await page.getByText(/Office switch · Port 5 · Living room/).filter({ visible: true }).first().waitFor();
+  const activity = page.getByRole("link", { name: "Activity and temporary allows" });
+  await activity.waitFor();
+  assert.equal(await activity.getAttribute("href"), "/devices/kids-console");
+  const { items } = await (await page.request.get("/api/ui/v1/alerts")).json();
+  const replay = items.find(a => a.kind === "category_answered" && a.details.device === "kids-console");
+  await open(page, "/alerts/" + replay.id);
+  const context = page.getByRole("region", { name: "Device at the first matching query" });
+  await context.getByText(/Port 7 · Office desk/).first().waitFor();
+  await context.getByText("Build VM", { exact: true }).waitFor();
+  await context.getByRole("button", { name: "Compare current location" }).click();
+  await context.getByText(/Office switch · Port 5 · Living room/).waitFor();
+  assert.ok(await context.getByText(/Port 7 · Office desk/).first().isVisible());
+  const icon = context.locator("img");
+  await icon.evaluate(el => el.decode());
+  assert.ok((await icon.getAttribute("src")).startsWith("/api/ui/v1/unifi/icons/"));
+
+  await open(page, "/unifi-devices");
+  await page.getByRole("button", { name: "Home gateway", exact: true }).click();
+  await page.getByText(/Gateway preflight · monitoring/).waitFor();
+  await open(page, "/networks");
+  await page.getByRole("button", { name: "Home", exact: true }).click();
+  await page.getByText(/Last DNS check · redirect/).waitFor();
+  await page.getByText(/Last DNS check · reject/).waitFor();
+});
+
+test("Protect lists and their editors fit a phone and keep the chosen device in scope", async t => {
+  const page = await browser.newPage({ baseURL, viewport: { width: 320, height: 800 } });
+  t.after(() => page.close());
+  const fits = async () => assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), page.url());
+  for (const [path, title, item] of [
+    ["/networks", "Networks", "Home"],
+    ["/client-devices", "Client Devices", "Kids console"],
+    ["/unifi-devices", "UniFi Devices", "Home gateway"],
+  ]) {
+    await open(page, path);
+    const entry = page.getByRole("button", { name: item, exact: true });
+    await entry.waitFor();
+    await fits();
+    await entry.click();
+    await page.getByRole("heading", { name: item, exact: true }).waitFor();
+    await fits();
+    await page.getByRole("button", { name: title, exact: true }).click();
+    await entry.waitFor();
+  }
+  await open(page, "/profiles");
+  await page.getByRole("link", { name: "Default", exact: true }).click();
+  await page.getByRole("heading", { name: "Who gets this profile", exact: true }).waitFor();
+  await fits();
+  await page.getByRole("tab", { name: "Protection", exact: true }).click();
+  await page.getByRole("heading", { name: "Block bundles", exact: true }).waitFor();
+  await page.getByRole("combobox", { name: "Blocked reply", exact: true }).waitFor();
+  await page.getByRole("heading", { name: "Used on 2 edges" }).waitFor();
+  await fits();
 });

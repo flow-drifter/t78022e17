@@ -1,0 +1,108 @@
+import { describe, expect, it } from "vitest";
+import type { BindingView, ClientView, DeviceView, PolicyRow, PreviewView, StatusView } from "../src/api/schema";
+import core from "../src/test/fixtures/core.json";
+import wave5 from "../src/test/fixtures/w5.json";
+import { handle } from "./api";
+import { seed } from "./seed";
+
+function demo() {
+  const state = seed({ ...wave5, ...core });
+  const request = (method: string, path: string, body?: unknown) => {
+    const [route, query] = path.split("?");
+    return handle(state, method, route, new URLSearchParams(query), body);
+  };
+  const get = <T,>(path: string) => request("GET", "/unifi/" + path).body as T;
+  const status = () => get<StatusView>("status");
+  const clients = () => get<ClientView[]>("clients?edge=e-home");
+  return { state, request, status, get, clients };
+}
+
+describe("UniFi demo", () => {
+  it("separates live, offline and standalone edges and includes named, refused and pending access", () => {
+    const { status, get, clients } = demo();
+    expect(status().edges.map(e => e.state)).toEqual(["active", "pending"]);
+    expect(get("clients?edge=e-office")).toEqual([]);
+    expect(get("clients?edge=e-cabin")).toMatchObject([{ name: "Weather station", effective: [{ edge: "e-cabin" }] }]);
+    const byName = (name: string) => clients().find(d => d.name === name)!.effective[0];
+    expect(byName("Build VM").named.profiles).toEqual(["default", "guests"]);
+    expect(byName("Lab sensor").ordinary.refusal).toBe("network_unassigned");
+    expect(byName("Family laptop")).toMatchObject({ ordinary: { refusal: "group_conflict" }, named: { profiles: ["kids", "guests"] } });
+    const pending = get<DeviceView[]>("devices").find(d => d.adoption === "pending")!;
+    expect(pending.effective[0].ordinary.refusal).toBe("pending_adoption");
+    expect(get("profile-usage")).toContainEqual(expect.objectContaining({ profile: "default", edges: ["e-home", "e-cabin"] }));
+  });
+
+  it("previews a change without saving, then updates only the intended clients", () => {
+    const { get, request, status, clients } = demo();
+    const binding = get<BindingView[]>("bindings").find(b => b.object === "main" && !b.additional)!;
+    const change = { ...binding, generation: status().controller!.generation, profile: "kids" };
+    const before = clients();
+    const duplicate = { ...change, id: undefined };
+    expect(request("POST", "/unifi/preview", { upsert: [duplicate] }).status).toBe(409);
+    expect(request("POST", "/unifi/bindings", duplicate).status).toBe(400);
+    const result = request("POST", "/unifi/preview", { upsert: [change] }).body as PreviewView;
+    const names = result.edges[0].changes.map(c => c.name);
+    expect(names).toContain("Build VM");
+    expect(names).not.toContain("Kids console");
+    expect(clients()).toEqual(before);
+    const url = "/unifi/bindings/" + binding.id;
+    const reviewed = "?read_id=" + encodeURIComponent(result.edges[0].read_id);
+    expect(request("POST", "/unifi/bindings" + reviewed, duplicate).status).toBe(409);
+    expect(request("PUT", url, change).status).toBe(400);
+    expect(request("PUT", url + reviewed, change).status).toBe(200);
+    expect(request("DELETE", url + reviewed).status).toBe(409);
+    expect(clients().find(d => d.name === "Build VM")!.effective[0].ordinary.profile).toBe("kids");
+    expect(request("DELETE", "/profiles/guests").status).toBe(409);
+  });
+
+  it("keeps historical evidence when the client moves, is renamed and the record expires", () => {
+    const { request, status, clients, state } = demo();
+    const device = clients().find(d => d.name === "Kids console")!;
+    const alert = state.alerts.find(a => a.kind === "category_answered" && a.title.includes("kids-console"))!;
+    const context = state.unifi.alerts.get(alert.id)!;
+    expect(Date.parse(alert.first_seen) - Date.parse(context.at)).toBeGreaterThanOrEqual(48 * 3600000);
+    expect(alert.details).toMatchObject({ record: context.record, answered_at: context.at });
+    expect(context.port).toBe(7);
+    expect(context.neighbours.map(d => d.name)).toContain("Build VM");
+    expect(device.uplink?.port).toBe(5);
+    expect(request("GET", "/logs/" + context.record).body).toMatchObject({ device_context: context });
+    const write = { generation: status().controller!.generation, site: device.site, op: { rename_client: { mac: device.mac, name: "Moved console" } } };
+    expect(request("POST", "/unifi/writes", write)).toMatchObject({ status: 202, body: { state: "verified" } });
+    expect(clients().find(d => d.mac === device.mac)?.name).toBe("Moved console");
+    state.logs = [];
+    expect(request("GET", "/alerts/" + alert.id + "/evidence").body).toMatchObject({ total: 2 });
+    expect(request("GET", "/alerts/" + alert.id).body).toMatchObject({ device_context: { name: "Kids console", port: 7 } });
+  });
+
+  it("applies membership changes in memory and revokes writes independently of profile assignments", () => {
+    const { request, status, clients } = demo();
+    const d = clients().find(d => d.name === "Family laptop")!;
+    const config = status().controller!;
+    const write = { generation: config.generation, site: d.site, op: { set_client_groups: { mac: d.mac, remove: ["work"] } } };
+    expect(request("POST", "/unifi/writes", write).status).toBe(202);
+    expect(clients().find(c => c.mac === d.mac)?.effective[0].ordinary.profile).toBe("kids");
+    expect(request("PUT", "/unifi/controller", { ...config, writes: false }).status).toBe(200);
+    expect(status().writes_enabled).toBe(false);
+    expect(request("POST", "/unifi/writes", write).status).toBe(409);
+    expect(clients().find(c => c.mac === d.mac)?.effective[0].ordinary.profile).toBe("kids");
+    expect(demo().status().writes_enabled).toBe(true);
+  });
+
+  it("shows family coverage and gateway preflight, suspending network policy on controller replacement", () => {
+    const { request, get, status } = demo();
+    const read = () => get<PolicyRow[]>("network-policies?edge=e-home").find(n => n.network === "main")!;
+    expect(read().status?.families?.map(f => f.dns)).toEqual(["redirect", "reject"]);
+    expect(request("GET", "/edges/e-home/status").body).toMatchObject({
+      gateway: { state: "monitoring", families: [{ state: "verified" }, { state: "verified" }] },
+    });
+    const row = read();
+    const change = { ...row, policy: { ...row.policy, redirect: "manage" } };
+    expect(request("PUT", "/unifi/network-policies", change).status).toBe(200);
+    expect(read().nat[0].state).toBe("verified");
+    request("PUT", "/unifi/controller", { ...status().controller, url: "https://other.example" });
+    expect(read().suspended).toBeTruthy();
+    expect(read().status).toBeNull();
+    expect(request("PUT", "/unifi/network-policies", change).status).toBe(409);
+    expect(get<BindingView[]>("bindings").every(b => b.state === "controller_changed")).toBe(true);
+  });
+});

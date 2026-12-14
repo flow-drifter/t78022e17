@@ -102,11 +102,7 @@ pub fn max_entities(kind: EntityKind) -> usize {
     match kind {
         EntityKind::Edge => MAX_ENTITIES,
         EntityKind::Client => edge_limits::CLIENTS,
-        EntityKind::Proxy
-        | EntityKind::Network
-        | EntityKind::Listener
-        | EntityKind::Profile
-        | EntityKind::UpstreamGroup => 256,
+        EntityKind::Proxy | EntityKind::Listener | EntityKind::Profile | EntityKind::UpstreamGroup => 256,
         EntityKind::Upstream | EntityKind::Bundle | EntityKind::Secret => 512,
         EntityKind::ForwardZone | EntityKind::Feed => 1024,
         // 256, plus one per feed (1,024): an `http` provider is one URL, so each feed of its
@@ -148,7 +144,6 @@ const ALL_KINDS: &[EntityKind] = &[
     EntityKind::Proxy,
     EntityKind::SqsQueue,
     EntityKind::TrustStore,
-    EntityKind::Network,
     EntityKind::UpstreamGroup,
     EntityKind::ForwardZone,
     EntityKind::FeedProvider,
@@ -219,7 +214,7 @@ fn size_rules(m: &Model, o: &mut Out) {
         .iter()
         .map(|(id, f)| (id, super::feed_live::stored_of_feed(f)))
         .collect();
-    let parts: [&dyn erased::Json; 20] = [
+    let parts: [&dyn erased::Json; 19] = [
         &m.settings.settings,
         &m.edges,
         &m.listeners,
@@ -228,7 +223,6 @@ fn size_rules(m: &Model, o: &mut Out) {
         &m.upstreams,
         &m.proxies,
         &m.trust_stores,
-        &m.networks,
         &m.upstream_groups,
         &m.forward_zones,
         &m.feed_providers,
@@ -338,7 +332,6 @@ pub fn preset_issues(m: &Model, kind: EntityKind, id: &str) -> Vec<Issue> {
         | EntityKind::Proxy
         | EntityKind::SqsQueue
         | EntityKind::TrustStore
-        | EntityKind::Network
         | EntityKind::ForwardZone
         | EntityKind::Feed
         | EntityKind::Bundle
@@ -382,7 +375,6 @@ pub fn credential_issues(m: &Model, kind: EntityKind, id: &str) -> Vec<Issue> {
         | EntityKind::Proxy
         | EntityKind::SqsQueue
         | EntityKind::TrustStore
-        | EntityKind::Network
         | EntityKind::UpstreamGroup
         | EntityKind::ForwardZone
         | EntityKind::Feed
@@ -418,7 +410,6 @@ pub(crate) fn model_issues(m: &Model, now: Timestamp) -> Vec<Issue> {
 pub fn change_errors(before: &Model, after: &Model, now: Timestamp) -> Vec<Issue> {
     let shared_changed = before.clients != after.clients
         || before.profiles != after.profiles
-        || before.networks != after.networks
         || before.upstreams != after.upstreams
         || before.trust_stores != after.trust_stores
         || before.upstream_groups != after.upstream_groups
@@ -478,7 +469,6 @@ fn validate_edges<'a>(m: &Model, edges: impl IntoIterator<Item = &'a str>, now: 
     provider_rules(m, &mut o);
     secret_rules(m, &mut o);
     trial_scope_rules(m, &mut o);
-    o.0.extend(super::networks::issues(m));
     edge_object_rules(m, edges, &mut o);
     let mut v = o.0;
     v.sort();
@@ -539,18 +529,58 @@ fn is_ifname(s: &str) -> bool {
     !s.is_empty() && s.len() <= 15 && s.bytes().all(|b| b.is_ascii_graphic() && b != b'/' && b != b':')
 }
 
-/// A client name must not read as an address range or a MAC: `admitted_sources` mixes all three
-/// (core.md §2). It also has no leading or trailing whitespace.
+/// A client name must not read as an address range or a MAC: a record's `device` names a client
+/// or a MAC, and nothing could tell the two apart. It also has no leading or trailing whitespace.
 pub fn client_name_problem(name: &str) -> Option<&'static str> {
     if name.trim() != name {
         return Some("a client name can't start or end with whitespace");
     }
     if crate::net::parse_net(name).is_some() || crate::net::normalize_mac(name).is_some() {
-        return Some(
-            "a client name can't look like an address, a range or a MAC (admitted_sources would read it as one)",
-        );
+        return Some("a client name can't look like an address, a range or a MAC");
     }
     None
+}
+
+/// One `admitted_sources` entry as a standalone edge reads it: an address range (CIDR), a single
+/// address, or a MAC address written `aa:bb:cc:dd:ee:ff`. Nothing else, so no entry names
+/// another object.
+pub fn is_admitted_source(s: &str) -> bool {
+    s.trim() == s
+        && (crate::net::parse_net(s).is_some()
+            || (s.split(':').count() == 6 && crate::net::normalize_mac(s).is_some()))
+}
+
+/// A profile's `admitted_sources`: within what an edge takes, each an address range, an address
+/// or a MAC, each once.
+fn admitted_source_rules(o: &mut Out, id: &str, list: &[String]) {
+    let (e, f) = ("profile", Some("admitted_sources"));
+    if list.len() > edge_limits::PROFILE_SOURCES {
+        o.err(
+            e,
+            id,
+            f,
+            "too_many",
+            format!(
+                "admitted_sources holds more than the {} entries an edge takes",
+                edge_limits::PROFILE_SOURCES
+            ),
+        );
+    }
+    for s in list.iter().filter(|s| !is_admitted_source(s)) {
+        o.err(
+            e,
+            id,
+            f,
+            "bad_source",
+            format!(
+                "{:?} is not an address range, an address or a MAC address (aa:bb:cc:dd:ee:ff)",
+                s.chars().take(64).collect::<String>()
+            ),
+        );
+    }
+    for d in dupes(list) {
+        o.err(e, id, f, "duplicate", format!("{d:?} is listed twice"));
+    }
 }
 
 /// An operator name: 1–64 of letters, digits, `.`, `_` and `-` (`cloudflare`, `quad9`, …).
@@ -635,6 +665,117 @@ fn check_len<T>(o: &mut Out, entity: &str, id: &str, field: &str, list: &[T]) {
 
 /// A list longer than one edge uses ([`edge_limits`]): the edge would cut it, so it is refused
 /// here (#172).
+/// The gateway's destination access (#729): UniFi only, with protected destinations and
+/// management endpoints the helper can use.
+fn check_gateway(
+    o: &mut Out,
+    e: &str,
+    id: &str,
+    platform: Platform,
+    g: &picket_api::gateway::GatewayDestination,
+) {
+    use picket_api::gateway::{GatewayMode, MAX_MANAGEMENT, MAX_PROTECTED};
+    if g.mode != GatewayMode::Off && platform != Platform::Unifi {
+        o.err(
+            e,
+            id,
+            Some("unifi.gateway.mode"),
+            "gateway_not_unifi",
+            "the gateway's destination access applies only to platform unifi".into(),
+        );
+    }
+    check_edge_len(o, e, id, "unifi.gateway.protect", g.protect.len(), MAX_PROTECTED);
+    check_edge_len(
+        o,
+        e,
+        id,
+        "unifi.gateway.management",
+        g.management.len(),
+        MAX_MANAGEMENT,
+    );
+    for p in &g.protect {
+        let net = p.net.trim();
+        if net.parse::<ipnet::IpNet>().is_err() && net.parse::<IpAddr>().is_err() {
+            o.err(
+                e,
+                id,
+                Some("unifi.gateway.protect"),
+                "bad_protected",
+                format!(
+                    "{:?} is not an address or CIDR",
+                    crate::util::sanitize_for_message(&p.net, 64)
+                ),
+            );
+        }
+        if p.proto.as_deref().is_some_and(|x| x != "tcp" && x != "udp") || p.port == Some(0) {
+            o.err(
+                e,
+                id,
+                Some("unifi.gateway.protect"),
+                "bad_protected",
+                "a protected destination's protocol is tcp or udp, and its port 1–65535".into(),
+            );
+        }
+        if p.why.len() > 64 || p.why.chars().any(|c| c.is_control() || c == '"') {
+            o.err(
+                e,
+                id,
+                Some("unifi.gateway.protect"),
+                "bad_protected",
+                "a protected destination's label is at most 64 printable characters without quotes".into(),
+            );
+        }
+    }
+    for m in &g.management {
+        if m.parse::<SocketAddr>().is_err() {
+            o.err(
+                e,
+                id,
+                Some("unifi.gateway.management"),
+                "bad_management",
+                format!("{:?} is not ip:port", crate::util::sanitize_for_message(m, 64)),
+            );
+        }
+    }
+}
+
+/// The request the edge builds from the setting must fit the helper whole, with what the edge
+/// adds itself (Core, the edge's upstreams and proxies, the controller and time); the edge would
+/// otherwise ask for off and report Enforce unavailable. Checked against the edge's rendered
+/// config by the edge's own builder, with Core and the controller (which only the designated
+/// edge gets) counted as addresses.
+fn check_gateway_request(
+    m: &Model,
+    o: &mut Out,
+    e: &str,
+    id: &str,
+    g: &picket_api::gateway::GatewayDestination,
+) {
+    use picket_api::gateway::{GatewayMode, MAX_MANAGEMENT, MAX_PROTECTED};
+    if g.mode == GatewayMode::Off || g.protect.len() > MAX_PROTECTED || g.management.len() > MAX_MANAGEMENT {
+        return;
+    }
+    // A config that doesn't render is reported by the checks of what it holds.
+    let Ok(r) = crate::edges::render::render(m, id, &crate::edges::render::EdgeState::default()) else {
+        return;
+    };
+    let mut cfg = r.config;
+    cfg.unifi.gateway = g.clone();
+    cfg.unifi.controller = Some(picket_api::unifi::ControllerConfig {
+        url: "https://192.0.2.1".into(),
+        ..Default::default()
+    });
+    let core = SocketAddr::from(([192, 0, 2, 2], 443));
+    if let Err(why) = picket_api::gateway::request(&cfg, Some(core)) {
+        let field = if why.contains("management") {
+            "unifi.gateway.management"
+        } else {
+            "unifi.gateway.protect"
+        };
+        o.err(e, id, Some(field), "too_many", why);
+    }
+}
+
 fn check_edge_len(o: &mut Out, entity: &str, id: &str, field: &str, len: usize, max: usize) {
     if len > max {
         o.err(
@@ -925,6 +1066,84 @@ fn edge_rules(m: &Model, o: &mut Out) {
                 "ack_wait_ms must be at most 2000".into(),
             );
         }
+        if s.unifi
+            .site
+            .as_deref()
+            .is_some_and(|x| !picket_api::unifi::is_object_id(x))
+        {
+            o.err(
+                e,
+                id,
+                Some("unifi.site"),
+                "bad_site",
+                "a UniFi site id: 1 to 64 of A-Z, a-z, 0-9, _ and -".into(),
+            );
+        }
+        // UniFi networks (#729): by controller id, each once, on an integrated UniFi edge.
+        if !s.unifi.networks.is_empty() {
+            if s.unifi.site.is_none() {
+                o.err(
+                    e,
+                    id,
+                    Some("unifi.networks"),
+                    "networks_need_site",
+                    "network DNS redirection and destination access need the edge's UniFi site".into(),
+                );
+            }
+            if edge.platform != Platform::Unifi {
+                o.err(
+                    e,
+                    id,
+                    Some("unifi.networks"),
+                    "networks_not_unifi",
+                    "UniFi options apply only to platform unifi".into(),
+                );
+            }
+            if s.unifi.redirect.is_some() || !fw.interfaces.is_empty() {
+                o.err(e, id, Some("unifi.networks"), "networks_replace_interfaces",
+                    "an edge with UniFi networks sets redirection and destination access per network, not by interface; remove unifi.redirect and firewall.interfaces".into());
+            }
+            check_edge_len(
+                o,
+                e,
+                id,
+                "unifi.networks",
+                s.unifi.networks.len(),
+                picket_api::unifi_nat::MAX_NETWORK_POLICIES,
+            );
+            let mut seen = std::collections::BTreeSet::new();
+            for p in &s.unifi.networks {
+                if !picket_api::unifi::is_object_id(&p.network) {
+                    o.err(
+                        e,
+                        id,
+                        Some("unifi.networks"),
+                        "bad_network",
+                        "a UniFi network id: 1 to 64 of A-Z, a-z, 0-9, _ and -".into(),
+                    );
+                } else if !seen.insert(p.network.as_str()) {
+                    o.err(
+                        e,
+                        id,
+                        Some("unifi.networks"),
+                        "duplicate_network",
+                        format!("network {} is listed twice", p.network),
+                    );
+                }
+            }
+        }
+        if s.unifi.controller.is_some() {
+            o.err(
+                e,
+                id,
+                Some("unifi.controller"),
+                "controller_managed",
+                "the controller is set with PUT unifi/controller; core gives it to the designated edge"
+                    .into(),
+            );
+        }
+        check_gateway(o, e, id, edge.platform, &s.unifi.gateway);
+        check_gateway_request(m, o, e, id, &s.unifi.gateway);
         if let Some(r) = &s.unifi.redirect {
             // edge.md §9: a redirect needs the helper, which needs firewall interfaces.
             if fw.interfaces.is_empty() {
@@ -1100,6 +1319,47 @@ fn edge_rules(m: &Model, o: &mut Out) {
         if total > u64::from(s.verdict_budget_mib) {
             o.warn(e, id, Some("verdict_budget_mib"), "verdict_budget",
                 format!("this edge's sync lookup providers take {total} MiB of RAM tier, above its verdict_budget_mib ({})", s.verdict_budget_mib));
+        }
+    }
+    // The designated edge reads every integrated edge's site, and refuses a longer list whole.
+    let sites = crate::unifi::controller_sites(m).len();
+    if sites > picket_api::unifi::MAX_SITES {
+        for (id, _) in m.edges.iter().filter(|(_, d)| d.settings.unifi.site.is_some()) {
+            o.err(
+                e,
+                id,
+                Some("unifi.site"),
+                "too_many_sites",
+                format!(
+                    "the integrated edges together serve {sites} UniFi sites; the designated edge reads at most {}",
+                    picket_api::unifi::MAX_SITES
+                ),
+            );
+        }
+    }
+    // Every integrated edge's redirected networks share the designated edge's manifest: one NAT
+    // intent per redirected family, all edges together. Over the bound, the edges that redirect
+    // are named, as a change to any of them brings the total back.
+    let total = crate::unifi::nat::intent_count(m);
+    if total > picket_api::unifi_nat::MAX_NAT_INTENTS {
+        for (id, _) in m.edges.iter().filter(|(_, d)| {
+            d.settings.unifi.site.is_some()
+                && d.settings
+                    .unifi
+                    .networks
+                    .iter()
+                    .any(|p| p.redirect != picket_api::unifi_nat::RedirectMode::Off)
+        }) {
+            o.err(
+                e,
+                id,
+                Some("unifi.networks"),
+                "too_many_redirects",
+                format!(
+                    "all integrated edges together redirect {total} network families; the designated edge manages at most {}",
+                    picket_api::unifi_nat::MAX_NAT_INTENTS
+                ),
+            );
         }
     }
 }
@@ -1521,8 +1781,8 @@ fn profile_rules(m: &Model, o: &mut Out) {
                 format!("{id:?} is not a profile id: a DNS label (lowercase letters, digits, hyphens) not ending in -all"));
         }
         check_name(o, e, id, &p.name);
-        // `admitted_sources`: `config::networks`.
         let ep = &p.edge;
+        admitted_source_rules(o, id, &ep.admitted_sources);
         for (field, list, want) in [
             ("allow", &ep.allow, BundlePurpose::Allow),
             ("block", &ep.block, BundlePurpose::Block),
@@ -1830,7 +2090,7 @@ fn profile_rules(m: &Model, o: &mut Out) {
                 }
             }
         }
-        if p.admitted_sources.is_empty() {
+        if ep.admitted_sources.is_empty() {
             o.warn(
                 e,
                 id,
@@ -1842,7 +2102,7 @@ fn profile_rules(m: &Model, o: &mut Out) {
         if br.kind == BlockResponseType::CustomIp && ep.firewall.add_entries {
             // core.md §12: block answers open no firewall entries.
             o.warn(e, id, Some("block_response"), "custom_ip_firewall",
-                "under firewall enforce, clients reach the block-page host only if it is on their own subnet or in the edge's always_reachable".into());
+                "under firewall enforce, clients reach the block-page host only if it is on one of UniFi's local networks or allowed in UniFi".into());
         }
     }
 }
@@ -4316,6 +4576,28 @@ mod tests {
             m.edges.insert("e1".into(), edge);
             assert_eq!(issues(&m), usize::from(refused), "{v}");
         }
+    }
+
+    /// The designated edge reads every integrated edge's site, at most `MAX_SITES` of them.
+    #[test]
+    fn integrated_sites_are_bounded() {
+        let mut m = Model::default();
+        let mut refused = |i: usize, site: usize| {
+            let mut e = EdgeDef {
+                id: format!("e{i}"),
+                name: format!("e{i}"),
+                ..Default::default()
+            };
+            e.settings.unifi.site = Some(format!("site-{site}"));
+            m.edges.insert(e.id.clone(), e);
+            validate(&m, Timestamp::now())
+                .iter()
+                .any(|i| i.code == "too_many_sites")
+        };
+        let max = picket_api::unifi::MAX_SITES;
+        assert!(!(0..max).any(|i| refused(i, i)));
+        assert!(!refused(max, 0), "a site another edge serves");
+        assert!(refused(max + 1, max));
     }
 
     /// ER6 (edge.md §16 "Not an open resolver"): a listener on a wildcard address with no

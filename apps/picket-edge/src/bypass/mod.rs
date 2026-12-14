@@ -222,11 +222,22 @@ struct ProvisionalExpansion {
 }
 
 /// Cached governing-policy evaluation for one allow expansion pass, reused across per-source
-/// checks as long as neither the active DNS runtime nor the neighbour table snapshot changed.
+/// checks as long as neither the active DNS runtime, the neighbour table snapshot nor an
+/// integrated edge's UniFi assignment (#729) changed.
 struct CachedPolicy<'a> {
     rt: &'a Arc<DnsRuntime>,
     snap: &'a Arc<crate::neighbours::NeighbourMap>,
+    held: Option<Arc<crate::assignment::Held>>,
     lim: Limits,
+}
+
+/// The same assignment (or none) both times.
+fn same_held(a: Option<&Arc<crate::assignment::Held>>, b: Option<&Arc<crate::assignment::Held>>) -> bool {
+    match (a, b) {
+        (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+        (None, None) => true,
+        _ => false,
+    }
 }
 
 /// Accumulated state across one `recheck_with_source_hook` scan.
@@ -457,7 +468,8 @@ pub fn reverse_ip(labels: &[&[u8]]) -> Option<IpAddr> {
     None
 }
 
-/// The device's addresses: every address its MAC holds, plus the source address.
+/// The device's addresses: every address its MAC holds, plus the source address, without one
+/// another device holds too ([`held_by_other`]).
 fn device_addrs(neighbours: &Neighbours, key: &DeviceKey, src: IpAddr) -> Vec<IpAddr> {
     let mut v = match key {
         DeviceKey::Mac(m) => neighbours.addresses_of(m),
@@ -467,20 +479,98 @@ fn device_addrs(neighbours: &Neighbours, key: &DeviceKey, src: IpAddr) -> Vec<Ip
     if !v.contains(&s) {
         v.push(s);
     }
+    let snap = neighbours.snapshot();
+    v.retain(|ip| !held_by_other(&snap, key, *ip));
     v
 }
 
-/// The governing profiles of a device's allows (edge.md §12): the profile each of its addresses
-/// gets without a profile in the URL (steps 2 and 3 of §5). `None` when no profile admits one.
-fn governing(rt: &DnsRuntime, key: &DeviceKey, addrs: &[IpAddr]) -> Option<Vec<Arc<ProfileRt>>> {
+/// An IP grant is scoped to the device's unique link. A different MAC
+/// on another link does not own that grant. Without a verified MAC we
+/// cannot grant access to an address held by any neighbour.
+fn held_by_other(snap: &crate::neighbours::NeighbourMap, key: &DeviceKey, ip: IpAddr) -> bool {
+    let mine = match key {
+        DeviceKey::Mac(m) => Some(*m),
+        DeviceKey::Addr(_) => None,
+    };
+    let ip = ip.to_canonical();
+    let links = snap.links_of(&ip);
+    if links.is_empty() {
+        return snap.by_ip.get(&ip).is_some_and(|m| Some(*m) != mine);
+    }
+    links.iter().filter(|(_, m)| Some(*m) == mine).count() != 1
+}
+
+/// The device `src` is under `rt`: on an integrated edge (#729) only its MAC verified on its
+/// link names it, never a client entry. `ingress`: the link the request came in on, when the
+/// transport knows it ([`crate::dns::assigned::peer_ingress`]).
+fn source_device(
+    edge: &Edge,
+    rt: &DnsRuntime,
+    src: IpAddr,
+    ingress: Option<u32>,
+) -> crate::dns::profiles::Device {
+    if crate::dns::assigned::integrated(rt) {
+        crate::dns::assigned::identity(edge, src, ingress).1
+    } else {
+        rt.device(src, edge.neighbours.mac_of(&src))
+    }
+}
+
+/// An address with the link it is the device's on, where known.
+type Scoped = (IpAddr, Option<u32>);
+
+/// The addresses a device's profiles are judged at: each its MAC holds, on every link the
+/// neighbour table holds it there (an address can be another device on another link, and a
+/// link-local one is on every link), plus the source on the link it came in on.
+fn policy_addrs(snap: &crate::neighbours::NeighbourMap, key: &DeviceKey, src: Option<Scoped>) -> Vec<Scoped> {
+    let mut v: Vec<Scoped> = Vec::new();
+    if let DeviceKey::Mac(m) = key
+        && let Some(ips) = snap.by_mac.get(m)
+    {
+        for ip in ips {
+            let before = v.len();
+            v.extend(
+                snap.links_of(ip)
+                    .iter()
+                    .filter(|(_, x)| x == m)
+                    .map(|&(l, _)| (*ip, Some(l))),
+            );
+            if v.len() == before {
+                v.push((*ip, None));
+            }
+        }
+    }
+    if let Some((ip, l)) = src {
+        let ip = ip.to_canonical();
+        if !v.iter().any(|(x, _)| *x == ip) {
+            v.push((ip, l));
+        }
+    }
+    v
+}
+
+/// The governing profiles of a device's allows: the profile each of its addresses gets without
+/// a profile in the URL (its client entry or the default profile). `None` when no profile
+/// admits one. On an integrated edge (#729) the applied UniFi assignment chooses, and only a device with a
+/// MAC verified at each address (on its link) has any: an address alone never carries an allow, so none
+/// passes to the next device to hold it.
+fn governing(edge: &Edge, rt: &DnsRuntime, key: &DeviceKey, addrs: &[Scoped]) -> Option<Vec<Arc<ProfileRt>>> {
     let mac = match key {
         DeviceKey::Mac(m) => Some(*m),
         _ => None,
     };
+    let integrated = crate::dns::assigned::integrated(rt);
     let mut out: Vec<Arc<ProfileRt>> = Vec::new();
-    for a in addrs {
-        let d = rt.device(*a, mac);
-        match rt.choose(None, &d) {
+    for &(a, link) in addrs {
+        let choice = if integrated {
+            match mac.and_then(|m| crate::dns::assigned::ordinary_profile(edge, rt, a, link, m)) {
+                Some(p) => Choice::Profile(p),
+                None => Choice::Refused,
+            }
+        } else {
+            rt.choose(None, &rt.device(a, mac))
+        };
+        match choice {
             Choice::Profile(p) => {
                 let pr = rt.profile(&p)?;
                 if !out.iter().any(|x| x.id == pr.id) {
@@ -491,6 +581,49 @@ fn governing(rt: &DnsRuntime, key: &DeviceKey, addrs: &[IpAddr]) -> Option<Vec<A
         }
     }
     Some(out)
+}
+
+/// The profiles governing allow `kind` of device `key` (its ordinary profiles at `addrs`, `gov`)
+/// and, for a DNS allow, the profile whose block it lifts. On an integrated edge (#729) a DNS
+/// allow needs its device (its MAC, at one of `addrs` on its link) authorised for that profile
+/// now, as its ordinary profile or by name; one the device may only name (its groups conflict,
+/// so ordinary DNS is refused) is governed by that profile alone. `Err`: why none governs.
+fn allow_profiles(
+    edge: &Edge,
+    rt: &DnsRuntime,
+    key: &DeviceKey,
+    addrs: &[Scoped],
+    gov: Option<&[Arc<ProfileRt>]>,
+    kind: AllowKind,
+    profile: Option<&str>,
+) -> Result<Vec<Arc<ProfileRt>>, &'static str> {
+    let profile = profile.filter(|_| kind == AllowKind::Dns);
+    let lifted = match profile {
+        Some(p) => Some(rt.profile(p).ok_or("the block's profile no longer exists")?),
+        None => None,
+    };
+    let integrated = crate::dns::assigned::integrated(rt);
+    if integrated && let Some(p) = profile {
+        let ok = matches!(key, DeviceKey::Mac(m)
+            if addrs.iter().any(|&(ip, l)| crate::dns::assigned::authorised(edge, rt, ip, l, *m, p)));
+        if !ok {
+            return Err("this device may not use the block's profile");
+        }
+    }
+    let mut out: Vec<Arc<ProfileRt>> = match gov {
+        Some(g) => g.to_vec(),
+        None if integrated && lifted.is_some() => Vec::new(),
+        None => return Err("no profile admits this device"),
+    };
+    if let Some(p) = lifted
+        && !out.iter().any(|x| x.id == p.id)
+    {
+        out.push(Arc::clone(p));
+    }
+    if out.is_empty() {
+        return Err("no profile admits this device");
+    }
+    Ok(out)
 }
 
 /// The limits governing profiles allow: the smallest of each.
@@ -540,6 +673,7 @@ fn secs_left(end: Timestamp, now: Timestamp) -> Option<u64> {
 /// Evaluates the current governing profiles and limits for `a` against a live runtime and
 /// neighbour snapshot, returning `(current_device_addrs, governing_limits)`.
 fn evaluate_allow_policy(
+    edge: &Edge,
     rt: &DnsRuntime,
     a: &StoredAllow,
     key: &DeviceKey,
@@ -551,35 +685,48 @@ fn evaluate_allow_policy(
         Some(m) => snap
             .by_mac
             .get(&m)
-            .map(|s| s.iter().copied().collect())
+            .map(|s| {
+                s.iter()
+                    .copied()
+                    .filter(|ip| !held_by_other(snap, key, *ip))
+                    .collect()
+            })
             .unwrap_or_default(),
         None => src.into_iter().collect(),
     };
-    let listed: Vec<IpAddr> = a.addresses.iter().filter_map(|x| x.parse().ok()).collect();
-    let gov_addrs: Vec<IpAddr> = if !current.is_empty() {
-        current.clone()
+    // A device known by its address alone keeps nothing once another device holds the address:
+    // its allows never pass to the next device there.
+    if mac.is_none() && src.is_some_and(|ip| held_by_other(snap, key, ip)) {
+        return (current, None);
+    }
+    let listed: Vec<Scoped> = a
+        .addresses
+        .iter()
+        .filter_map(|x| Some((x.parse().ok()?, None)))
+        .collect();
+    let gov_addrs: Vec<Scoped> = if mac.is_some() && !current.is_empty() {
+        policy_addrs(snap, key, None)
+    } else if !current.is_empty() {
+        current.iter().map(|&ip| (ip, None)).collect()
     } else if !listed.is_empty() {
         listed
     } else {
-        src.into_iter().collect()
+        src.map(|ip| (ip, None)).into_iter().collect()
     };
-    let gov = governing(rt, key, &gov_addrs);
-    let mut profs: Vec<Arc<ProfileRt>> = gov.unwrap_or_default();
-    let mut ok = !profs.is_empty();
-    if a.kind == AllowKind::Dns
-        && let Some(p) = &a.profile
-    {
-        match rt.profile(p) {
-            Some(pr) => {
-                if !profs.iter().any(|x| x.id == pr.id) {
-                    profs.push(Arc::clone(pr));
-                }
-            }
-            None => ok = false,
-        }
-    }
-    let refs: Vec<&ProfileRt> = profs.iter().map(|p| &**p).collect();
-    let lim = if ok { limits(&refs, a.kind) } else { None };
+    let gov = governing(edge, rt, key, &gov_addrs);
+    // On an integrated edge a DNS allow holds only while its device may still use the profile
+    // it was made under, at one of its addresses (#729).
+    let lim = allow_profiles(
+        edge,
+        rt,
+        key,
+        &gov_addrs,
+        gov.as_deref(),
+        a.kind,
+        a.profile.as_deref(),
+    )
+    .ok()
+    .and_then(|profs| limits(&profs.iter().map(|p| &**p).collect::<Vec<_>>(), a.kind));
     (current, lim)
 }
 
@@ -593,24 +740,24 @@ fn retime_to(edge: &Edge, device: &str, keys: &[FwKey], end: Timestamp, now: Tim
     }
 }
 
-/// The firewall keys of a stored IP allow: a pair per device address it lists (its source
-/// address among them at creation; an address that moved to another device is dropped from the
-/// list, edge-firewall.md §1).
+/// Stored allows follow the device. The firewall finds the actual interfaces
+/// when revoking or re-timing their keys, and verifies placement on replay.
 pub fn allow_keys(a: &StoredAllow) -> Vec<FwKey> {
-    let Ok(ip) = a.target.parse::<IpAddr>() else {
+    let Ok(dst) = a.target.parse::<IpAddr>() else {
         return vec![];
     };
-    let ip = ip.to_canonical();
-    let srcs: Vec<IpAddr> = a.addresses.iter().filter_map(|s| s.parse().ok()).collect();
-    srcs.into_iter()
-        .map(|s: IpAddr| s.to_canonical())
-        .filter(|s| s.is_ipv4() == ip.is_ipv4())
-        .map(|s| FwKey {
-            set: SetId::pair(ip.is_ipv4()),
-            src: Some(s),
-            dst: ip,
-        })
-        .collect()
+    a.addresses.iter().filter_map(|src| allow_key(src, dst)).collect()
+}
+
+fn allow_key(src: &str, dst: IpAddr) -> Option<FwKey> {
+    let src = src.parse::<IpAddr>().ok()?.to_canonical();
+    let dst = dst.to_canonical();
+    (src.is_ipv4() == dst.is_ipv4()).then_some(FwKey {
+        set: SetId::pair(dst.is_ipv4()),
+        src: Some(src),
+        dst,
+        ingress: None,
+    })
 }
 
 fn new_allow_id() -> String {
@@ -784,8 +931,10 @@ impl Bypass {
             ));
         };
         let src = peer.ip().to_canonical();
-        let device = rt.device(src, edge.neighbours.mac_of(&src));
-        let key = rt.clients.key(&device);
+        // A link-local peer is only itself on the link it came in on.
+        let ingress = crate::dns::assigned::peer_ingress(&peer);
+        let device = source_device(edge, &rt, src, ingress);
+        let key = device.key();
         match *req.method() {
             Method::GET => {
                 let now = Timestamp::now();
@@ -819,11 +968,7 @@ impl Bypass {
                         return r;
                     }
                 };
-                let charge = edge
-                    .dns
-                    .listeners
-                    .shares
-                    .body(crate::dns::listeners::share::source_key(edge, src));
+                let charge = edge.dns.listeners.shares.body(key.clone());
                 let (body, charge) = match read_body(req, charge).await {
                     Ok(b) => b,
                     Err(r) => return refusal_response(&r),
@@ -845,7 +990,9 @@ impl Bypass {
                 // allow is recorded with its firewall entries, or neither).
                 let (me, edge2) = (Arc::clone(self), Arc::clone(edge));
                 let job = tokio::spawn(async move {
-                    let r = me.change(&edge2, &rt, &key, src, entries, put, "extension").await;
+                    let r = me
+                        .change(&edge2, &rt, &key, (src, ingress), entries, put, "extension")
+                        .await;
                     drop((place, charge, slot));
                     r
                 });
@@ -875,37 +1022,25 @@ impl Bypass {
     }
 
     fn resolve_plan_limits(
+        edge: &Edge,
         live_rt: &DnsRuntime,
+        key: &DeviceKey,
+        live_addrs: &[Scoped],
         live_gov: Option<&[Arc<ProfileRt>]>,
         a: &StoredAllow,
         entry: Option<usize>,
     ) -> Result<Limits, Refusal> {
-        let gov = live_gov.ok_or_else(|| {
-            Refusal::new(
-                StatusCode::FORBIDDEN,
-                "forbidden",
-                "no profile admits this device",
-                entry,
-            )
-        })?;
-        let mut profs: Vec<&ProfileRt> = gov.iter().map(|p| &**p).collect();
-        let stored_prof;
-        if a.kind == AllowKind::Dns
-            && let Some(bp) = &a.profile
-        {
-            stored_prof = live_rt.profile(bp).cloned();
-            let Some(pr) = &stored_prof else {
-                return Err(Refusal::new(
-                    StatusCode::FORBIDDEN,
-                    "forbidden",
-                    "the block's profile no longer exists",
-                    entry,
-                ));
-            };
-            if !profs.iter().any(|x| x.id == pr.id) {
-                profs.push(pr);
-            }
-        }
+        let profs = allow_profiles(
+            edge,
+            live_rt,
+            key,
+            live_addrs,
+            live_gov,
+            a.kind,
+            a.profile.as_deref(),
+        )
+        .map_err(|why| Refusal::new(StatusCode::FORBIDDEN, "forbidden", why, entry))?;
+        let profs: Vec<&ProfileRt> = profs.iter().map(|p| &**p).collect();
         limits(&profs, a.kind).ok_or_else(|| {
             Refusal::new(
                 StatusCode::FORBIDDEN,
@@ -1053,7 +1188,7 @@ impl Bypass {
         edge: &Edge,
         key: &DeviceKey,
         text: &str,
-        src: IpAddr,
+        src: Scoped,
         plans: &mut [Plan],
         plan_entries: &[Option<usize>],
         granted: &[BatchGrant],
@@ -1078,8 +1213,8 @@ impl Bypass {
             ));
         };
         let check_now = self.now();
-        let live_addrs = device_addrs(&edge.neighbours, key, src);
-        let live_gov = governing(&live_rt, key, &live_addrs);
+        let live_addrs = policy_addrs(&edge.neighbours.snapshot(), key, Some(src));
+        let live_gov = governing(edge, &live_rt, key, &live_addrs);
         let mut live_lim_all: Option<Limits> = None;
         for (p, &entry) in plans.iter_mut().zip(plan_entries) {
             let (a, prev): (&mut StoredAllow, Option<&StoredAllow>) = match p {
@@ -1087,7 +1222,8 @@ impl Bypass {
                 Plan::Retime { old, new } => (new, Some(old)),
                 Plan::Revoke(_) => continue,
             };
-            let lim = Self::resolve_plan_limits(&live_rt, live_gov.as_deref(), a, entry)?;
+            let lim =
+                Self::resolve_plan_limits(edge, &live_rt, key, &live_addrs, live_gov.as_deref(), a, entry)?;
             live_lim_all = Some(match live_lim_all {
                 None => lim,
                 Some(l) => Limits {
@@ -1120,7 +1256,7 @@ impl Bypass {
         edge: &Edge,
         _rt: &DnsRuntime,
         key: &DeviceKey,
-        src: IpAddr,
+        (src, ingress): Scoped,
         entries: Vec<AllowEntry>,
         put: bool,
         via: &str,
@@ -1146,8 +1282,8 @@ impl Bypass {
             ));
         };
         let rt = &*active_rt;
-        let device = rt.device(src, edge.neighbours.mac_of(&src));
-        if rt.clients.key(&device) != *key {
+        let device = source_device(edge, rt, src, ingress);
+        if device.key() != *key {
             return Err(Refusal::new(
                 StatusCode::FORBIDDEN,
                 "forbidden",
@@ -1164,7 +1300,8 @@ impl Bypass {
             .into_iter()
             .filter(|a| a.device == text && a.expires_at > now)
             .collect();
-        let gov = governing(rt, key, &addrs);
+        let gov_addrs = policy_addrs(&edge.neighbours.snapshot(), key, Some((src, ingress)));
+        let gov = governing(edge, rt, key, &gov_addrs);
         let device_name = rt.clients.log_name(&device);
         let mut plans: Vec<Plan> = Vec::new();
         let mut plan_entries: Vec<Option<usize>> = Vec::new();
@@ -1178,6 +1315,12 @@ impl Bypass {
             // The block a `block_id` names in the device's ring.
             let ring_block: Option<Entry> = e.block_id.as_ref().and_then(|bid| self.ring.find_id(key, bid));
             let block_target = ring_block.as_ref().and_then(|b| wire_text(&b.name));
+            // On an integrated edge an allow lifts only its own profile's blocks: one made under
+            // another profile isn't this block's, whatever its target.
+            let block_profile = ring_block
+                .as_ref()
+                .filter(|_| crate::dns::assigned::integrated(rt))
+                .map(|b| &*b.profile);
             // Which allow it names: by id, or by target (api.md §6).
             let existing: Option<&StoredAllow> = if let Some(id) = &e.allow_id {
                 let found = mine.iter().find(|a| a.allow_id == *id);
@@ -1194,7 +1337,8 @@ impl Bypass {
                 mine.iter().find(|a| {
                     a.kind == AllowKind::Dns
                         && (a.block_id.as_deref() == Some(bid.as_str())
-                            || block_target.as_deref().is_some_and(|t| a.target == t))
+                            || (block_target.as_deref().is_some_and(|t| a.target == t)
+                                && block_profile.is_none_or(|p| a.profile.as_deref() == Some(p))))
                 })
             } else if let Some(ip) = &e.ip {
                 let ip: IpAddr = ip
@@ -1216,7 +1360,7 @@ impl Bypass {
                 (Some(x), ..) => format!("id:{}", x.allow_id),
                 (None, Some(id), ..) => format!("id:{id}"),
                 (None, None, Some(bid), _) => match &block_target {
-                    Some(t) => format!("dns:{t}"),
+                    Some(t) => format!("dns:{}:{t}", block_profile.unwrap_or_default()),
                     None => format!("block:{bid}"),
                 },
                 (None, None, None, Some(ip)) => match ip.parse::<IpAddr>() {
@@ -1272,40 +1416,21 @@ impl Bypass {
                 })?),
                 _ => None,
             };
-            let gov = gov.as_ref().ok_or_else(|| {
-                Refusal::new(
-                    StatusCode::FORBIDDEN,
-                    "forbidden",
-                    "no profile admits this device",
-                    Some(i),
-                )
-            })?;
-            let mut profs: Vec<&ProfileRt> = gov.iter().map(|p| &**p).collect();
             let block_profile = block
                 .as_ref()
                 .map(|b| b.profile.to_string())
                 .or_else(|| existing.and_then(|x| x.profile.clone()));
-            let stored_prof;
-            if kind_ == AllowKind::Dns
-                && let Some(bp) = &block_profile
-            {
-                stored_prof = rt.profile(bp).cloned();
-                match &stored_prof {
-                    Some(p) => {
-                        if !profs.iter().any(|x| x.id == p.id) {
-                            profs.push(p);
-                        }
-                    }
-                    None => {
-                        return Err(Refusal::new(
-                            StatusCode::FORBIDDEN,
-                            "forbidden",
-                            "the block's profile no longer exists",
-                            Some(i),
-                        ));
-                    }
-                }
-            }
+            let profs = allow_profiles(
+                edge,
+                rt,
+                key,
+                &gov_addrs,
+                gov.as_deref(),
+                kind_,
+                block_profile.as_deref(),
+            )
+            .map_err(|why| Refusal::new(StatusCode::FORBIDDEN, "forbidden", why, Some(i)))?;
+            let profs: Vec<&ProfileRt> = profs.iter().map(|p| &**p).collect();
             let lim = limits(&profs, kind_).ok_or_else(|| {
                 Refusal::new(
                     StatusCode::FORBIDDEN,
@@ -1431,7 +1556,20 @@ impl Bypass {
                                     Some(i),
                                 ));
                             }
-                            if !edge.fw.ip_blocked(&addrs, ip) {
+                            // Standalone identification can use the aggregate neighbour
+                            // entry. Only a verified ingress can disambiguate a shared address.
+                            let shared = edge.neighbours.snapshot().links_of(&src.to_canonical()).len() > 1;
+                            if !addrs.contains(&src.to_canonical())
+                                || (shared && !crate::dns::assigned::integrated(rt))
+                            {
+                                return Err(Refusal::new(
+                                    StatusCode::FORBIDDEN,
+                                    "forbidden",
+                                    "another device holds this address too",
+                                    Some(i),
+                                ));
+                            }
+                            if !edge.fw.ip_blocked_for(&addrs, ip, device.mac) {
                                 return Err(Refusal::new(
                                     StatusCode::CONFLICT,
                                     "not_blocked",
@@ -1528,7 +1666,7 @@ impl Bypass {
                 edge,
                 key,
                 &text,
-                src,
+                (src, ingress),
                 &mut plans,
                 &plan_entries,
                 &granted,
@@ -1605,7 +1743,7 @@ impl Bypass {
                 edge,
                 key,
                 &text,
-                src,
+                (src, ingress),
                 &mut plans,
                 &plan_entries,
                 &granted,
@@ -1638,7 +1776,7 @@ impl Bypass {
                 .flatten()
                 .collect();
             for g in &mut granted {
-                let moved = g.undo.retain_keys(|k| listed.contains(k));
+                let moved = g.undo.retain_keys(|k| listed.contains(&k.unscoped()));
                 edge.fw.revoke_allow(&text, &moved);
             }
         }
@@ -1801,30 +1939,28 @@ impl Bypass {
                     continue;
                 }
             };
-            let device = rt.device(src, edge.neighbours.mac_of(&src));
-            let key = rt.clients.key(&device);
+            let device = source_device(edge, &rt, src, None);
+            let key = device.key();
             let name = rt.clients.log_name(&device);
             if g.device.as_ref().is_some_and(|d| name.as_ref() != Some(d)) {
                 out.push(refuse("unknown_device"));
                 continue;
             }
             let text = key.text();
-            let addrs = device_addrs(&edge.neighbours, &key, src);
-            let Some(gov) = governing(&rt, &key, &addrs) else {
+            let addrs = policy_addrs(&edge.neighbours.snapshot(), &key, Some((src, None)));
+            let gov = governing(edge, &rt, &key, &addrs);
+            let Ok(profs) = allow_profiles(
+                edge,
+                &rt,
+                &key,
+                &addrs,
+                gov.as_deref(),
+                AllowKind::Dns,
+                g.profile.as_deref(),
+            ) else {
                 out.push(refuse("bypass_off"));
                 continue;
             };
-            let mut profs: Vec<Arc<ProfileRt>> = gov;
-            if let Some(bp) = &g.profile {
-                match rt.profile(bp) {
-                    Some(p) if profs.iter().any(|x| x.id == p.id) => {}
-                    Some(p) => profs.push(Arc::clone(p)),
-                    None => {
-                        out.push(refuse("bypass_off"));
-                        continue;
-                    }
-                }
-            }
             let refs: Vec<&ProfileRt> = profs.iter().map(|p| &**p).collect();
             let Some(lim) = limits(&refs, AllowKind::Dns) else {
                 out.push(refuse("bypass_off"));
@@ -2101,14 +2237,15 @@ impl Bypass {
         self.recheck_with_source_hook(edge, scope, |_, _| {}).await;
     }
 
-    fn device_key_and_mac(device: &str) -> (DeviceKey, Option<crate::neighbours::Mac>) {
-        if let Some(m) = crate::neighbours::parse_mac(device) {
-            return (DeviceKey::Mac(m), Some(m));
-        }
-        match device.parse::<IpAddr>() {
-            Ok(ip) => (DeviceKey::Addr(ip), None),
-            Err(_) => (DeviceKey::Client(device.into()), None),
-        }
+    /// A stored allow's device: its key and MAC. `None` for a text naming neither a MAC nor an
+    /// address: no device holds such an allow.
+    fn device_key_and_mac(device: &str) -> Option<(DeviceKey, Option<crate::neighbours::Mac>)> {
+        let key = DeviceKey::parse(device)?;
+        let mac = match key {
+            DeviceKey::Mac(m) => Some(m),
+            DeviceKey::Addr(_) => None,
+        };
+        Some((key, mac))
     }
 
     fn ensure_clock_synced_or_mark_skipped(&self, edge: &Edge) -> bool {
@@ -2140,6 +2277,7 @@ impl Bypass {
                     set: SetId::pair(ip.is_ipv4()),
                     src: Some(x.to_canonical()),
                     dst: ip,
+                    ingress: None,
                 };
                 in_use && !edge.fw.holds_allow(&allow.device, &k)
             })
@@ -2174,10 +2312,14 @@ impl Bypass {
         if !live_snap.by_mac.get(&mac).is_some_and(|s| s.contains(&x)) {
             return SourceGrantOutcome::Refused("the device's address changed owner".to_owned());
         }
-        let live_lim = if Arc::ptr_eq(&live_rt, cached.rt) && Arc::ptr_eq(&live_snap, cached.snap) {
+        let live_lim = if Arc::ptr_eq(&live_rt, cached.rt)
+            && Arc::ptr_eq(&live_snap, cached.snap)
+            && same_held(edge.assignment.held().as_ref(), cached.held.as_ref())
+        {
             cached.lim
         } else {
-            let (_, Some(lim)) = evaluate_allow_policy(&live_rt, allow, key, Some(mac), src, &live_snap)
+            let (_, Some(lim)) =
+                evaluate_allow_policy(edge, &live_rt, allow, key, Some(mac), src, &live_snap)
             else {
                 return SourceGrantOutcome::PolicyDisabled;
             };
@@ -2357,7 +2499,7 @@ impl Bypass {
         };
         let post_snap = edge.neighbours.snapshot();
         let revoked = outcomes.policy_disabled
-            || match evaluate_allow_policy(&post_rt, n, key, Some(mac), src, &post_snap).1 {
+            || match evaluate_allow_policy(edge, &post_rt, n, key, Some(mac), src, &post_snap).1 {
                 None => true,
                 Some(post_lim) => {
                     let post_max_end = ends_by(self.now(), post_lim.max_duration);
@@ -2544,9 +2686,10 @@ impl Bypass {
         let Some(pos) = changes.iter().position(|(n, _)| n.allow_id == p.allow_id) else {
             return;
         };
-        let (key, mac) = Self::device_key_and_mac(&changes[pos].0.device);
         let src = changes[pos].0.source_addr.parse::<IpAddr>().ok();
-        let (_, lim) = evaluate_allow_policy(live_rt, &changes[pos].0, &key, mac, src, snap);
+        let lim = Self::device_key_and_mac(&changes[pos].0.device).and_then(|(key, mac)| {
+            evaluate_allow_policy(edge, live_rt, &changes[pos].0, &key, mac, src, snap).1
+        });
         let Some(lim) = lim else {
             Self::drop_invalidated_provisional(edge, p, changes, granted);
             if let Some(cur_pos) = changes.iter().position(|(n, _)| n.allow_id == p.allow_id) {
@@ -2640,7 +2783,7 @@ impl Bypass {
             .collect();
         let (granted, moved): (DeviceKeys, DeviceKeys) = granted
             .into_iter()
-            .partition(|(d, k)| listed.contains(&(d.as_str(), *k)));
+            .partition(|(d, k)| listed.contains(&(d.as_str(), k.unscoped())));
         revoke_each(edge, &moved);
         // Every change takes effect whether or not allows.json takes it, address expansions
         // included (their kernel entries exist already): the memory stays authoritative, so a
@@ -2707,11 +2850,26 @@ impl Bypass {
         if a.expires_at <= now {
             return true;
         }
-        let (key, mac) = Self::device_key_and_mac(&a.device);
+        let Some((key, mac)) = Self::device_key_and_mac(&a.device) else {
+            acc.revoke.push(a);
+            return true;
+        };
         let src = a.source_addr.parse::<IpAddr>().ok();
         let snap = edge.neighbours.snapshot();
-        let (current, lim) = evaluate_allow_policy(&rt, &a, &key, mac, src, &snap);
+        let held = edge.assignment.held();
+        let (current, lim) = evaluate_allow_policy(edge, &rt, &a, &key, mac, src, &snap);
         let Some(l) = lim else {
+            // An integrated edge judges a device by its MAC on its link. With no neighbour known
+            // at all (a restart, or the watch failed) it can't: the allow waits for the device's
+            // own neighbour event, or its end. Its queries are refused meanwhile. Without an
+            // assignment that grants, every allow ends.
+            if mac.is_some()
+                && snap.by_ip.is_empty()
+                && crate::dns::assigned::integrated(&rt)
+                && crate::assignment::in_use(edge).is_some()
+            {
+                return true;
+            }
             acc.revoke.push(a);
             return true;
         };
@@ -2730,6 +2888,7 @@ impl Bypass {
             let cached = CachedPolicy {
                 rt: &rt,
                 snap: &snap,
+                held,
                 lim: l,
             };
             match self
@@ -2837,11 +2996,12 @@ impl Bypass {
             self.record_deferred_expansion(edge);
             return false;
         };
-        let (key, _) = Self::device_key_and_mac(&a.device);
+        let key = DeviceKey::Mac(mac);
         let src = a.source_addr.parse::<IpAddr>().ok();
         let snap = edge.neighbours.snapshot();
+        let held = edge.assignment.held();
         // An allow the policy no longer permits is left to the re-check that follows the change.
-        let (current, Some(lim)) = evaluate_allow_policy(&rt, &a, &key, Some(mac), src, &snap) else {
+        let (current, Some(lim)) = evaluate_allow_policy(edge, &rt, &a, &key, Some(mac), src, &snap) else {
             return true;
         };
         let ip = match expand_ip_allow_eligibility(&a.target, &edge.dns.interfaces) {
@@ -2855,6 +3015,7 @@ impl Bypass {
         let cached = CachedPolicy {
             rt: &rt,
             snap: &snap,
+            held,
             lim,
         };
         let Some(outcomes) = self
@@ -2875,7 +3036,7 @@ impl Bypass {
                 .flat_map(allow_keys)
                 .collect();
             let mut keys = Self::device_keys_of(&a.device, &outcomes.newly_granted);
-            keys.retain(|(_, k)| !listed.contains(k));
+            keys.retain(|(_, k)| !listed.contains(&k.unscoped()));
             revoke_each(edge, &keys);
             return true;
         };
@@ -2974,10 +3135,18 @@ impl Bypass {
         use tokio::sync::broadcast::error::RecvError;
 
         match r {
-            Ok(crate::neighbours::NeighbourEvent::Gained { mac, .. }) => {
+            Ok(
+                crate::neighbours::NeighbourEvent::Gained { mac, ip }
+                | crate::neighbours::NeighbourEvent::LinkChanged { mac, ip },
+            ) => {
                 let text = crate::neighbours::format_mac(&mac);
                 if edge.allows.list().iter().any(|a| a.device == text) {
                     self.recheck_device(edge, &text).await;
+                }
+                // A device known by its address alone loses its allows to the device there now.
+                let addr = ip.to_canonical().to_string();
+                if edge.allows.list().iter().any(|a| a.device == addr) {
+                    self.recheck_device(edge, &addr).await;
                 }
                 false
             }
@@ -3093,46 +3262,23 @@ impl Bypass {
     }
 }
 
-/// Drops from the IP allow `n` (of the device `m`) the addresses another device owns, and ends
-/// `n`'s device's allow on them: the move's own cleanup may not have run (its event lost), and a
-/// later revoke of the allow, which no longer lists them, would not find their entries. The
-/// revoke touches only that device's own allow (edge.md §12).
+/// The stored allow follows the device. Its firewall entries are tied to links.
+/// Check those entries even if the address is still valid on a different link.
 fn drop_others_addresses(
     edge: &Edge,
     n: &mut StoredAllow,
     m: &crate::neighbours::Mac,
     map: &crate::neighbours::NeighbourMap,
 ) {
-    let gone: Vec<String> = n
-        .addresses
-        .iter()
-        .filter(|x| !owned_by_or_unknown_in(edge, map, x, m))
-        .cloned()
-        .collect();
-    if gone.is_empty() {
-        return;
-    }
-    // The snapshot only picks the candidates: the firewall checks each again as it revokes it
-    // (under its lock, as a move's cleanup checks), and one that is the device's again by then
-    // stays listed and covered. One without a key (another family) is checked on the table now.
-    let keys = allow_keys(&StoredAllow {
-        addresses: gone.clone(),
-        ..n.clone()
+    edge.fw.revoke_moved(&n.device, &allow_keys(n));
+    let dst = n.target.parse::<IpAddr>().ok();
+    n.addresses.retain(|x| {
+        owned_by_or_unknown_in(edge, map, x, m)
+            || owned_by_or_unknown(edge, x, m)
+            || dst
+                .and_then(|ip| allow_key(x, ip))
+                .is_some_and(|k| edge.fw.holds_allow(&n.device, &k))
     });
-    let moved: Vec<IpAddr> = edge
-        .fw
-        .revoke_moved(&n.device, &keys)
-        .iter()
-        .filter_map(|k| k.src)
-        .collect();
-    let dropped: std::collections::HashSet<String> = gone
-        .into_iter()
-        .filter(|x| match x.parse::<IpAddr>().map(|ip| ip.to_canonical()) {
-            Ok(ip) if keys.iter().any(|k| k.src == Some(ip)) => moved.contains(&ip),
-            _ => !owned_by_or_unknown(edge, x, m),
-        })
-        .collect();
-    n.addresses.retain(|x| !dropped.contains(x));
 }
 
 /// Keys, each with the device (its allow's `device`) it was granted to.
@@ -3153,7 +3299,8 @@ fn revoke_each(edge: &Edge, keys: &[(String, FwKey)]) {
 /// keeps listing it (an address that aged out of the neighbour table with no move seen stays
 /// listed, as does one whose records disagree: a dispute is no proof of a move). One another
 /// device holds, in the table or as the owner the firewall last saw for it once it aged out, is
-/// that device's (edge-firewall.md §1).
+/// that device's, unless the table also has it as `m`'s on a link of its own: on overlapping
+/// networks each link's device keeps the address there (#729).
 fn owned_by_or_unknown(edge: &Edge, x: &str, m: &crate::neighbours::Mac) -> bool {
     owned_by_or_unknown_in(edge, &edge.neighbours.snapshot(), x, m)
 }
@@ -3165,10 +3312,13 @@ fn owned_by_or_unknown_in(
     x: &str,
     m: &crate::neighbours::Mac,
 ) -> bool {
-    x.parse::<IpAddr>()
-        .ok()
-        .and_then(|ip| edge.fw.owner_mac_in(map, &ip))
-        .is_none_or(|o| o == *m || crate::firewall::is_disputed(&o))
+    x.parse::<IpAddr>().ok().is_none_or(|ip| {
+        map.links_of(&ip).iter().any(|(_, on)| on == m)
+            || edge
+                .fw
+                .owner_mac_in(map, &ip)
+                .is_none_or(|o| o == *m || crate::firewall::is_disputed(&o))
+    })
 }
 
 /// Takes an address that moved to another device after the ownership filter ran, but before the
@@ -3414,9 +3564,13 @@ pub struct RingHook {
 }
 
 impl RingHook {
-    fn allowed(&self, device: &DeviceKey, name: NameRef<'_>) -> bool {
+    fn allowed(&self, device: &DeviceKey, profile: Option<&str>, name: NameRef<'_>) -> bool {
         let idx = self.allow_index.get(&self.allows, &self.clock);
-        crate::dns::filter::TempAllows::find(&*idx, device, name).is_some()
+        let scoped = crate::dns::filter::Scoped {
+            inner: &*idx,
+            profile,
+        };
+        crate::dns::filter::TempAllows::find(&scoped, device, name).is_some()
     }
 }
 
@@ -3427,6 +3581,7 @@ impl RecentBlocks for RingHook {
         client: IpAddr,
         query: &Query,
         _msg: &[u8],
+        profile: Option<&str>,
     ) -> Option<Vec<u8>> {
         let to = query.reply_to(Transport::of_proto(Proto::Doh), u16::MAX);
         let qn = query.qname();
@@ -3436,7 +3591,7 @@ impl RecentBlocks for RingHook {
             .ring
             .find_name(device, qn.wire())
             .filter(|e| e.at.elapsed() < Duration::from_secs(e.hold_s()))
-            .filter(|_| !self.allowed(device, qn.as_name()));
+            .filter(|_| !self.allowed(device, profile, qn.as_name()));
         let r = if let Some(e) = hit {
             // A hit answers as that block did: EDE 15 with its EXTRA-TEXT.
             match &e.source {
@@ -3453,9 +3608,14 @@ impl RecentBlocks for RingHook {
         } else if query.qtype == rtype::PTR
             && let Some(ip) = reverse_ip(&qn.labels().collect::<Vec<_>>())
             && allowable_ip(ip, &self.interfaces)
-            && self
-                .fw
-                .ip_blocked(&device_addrs(&self.neighbours, device, client), ip)
+            && self.fw.ip_blocked_for(
+                &device_addrs(&self.neighbours, device, client),
+                ip,
+                match device {
+                    DeviceKey::Mac(m) => Some(*m),
+                    _ => None,
+                },
+            )
         {
             // Only an IP a `PATCH` would accept (edge.md §12): the extension then never shows a
             // firewall block page for a loopback, multicast or edge address it can't lift.
@@ -3749,7 +3909,9 @@ pub(crate) mod tests {
         entries: Vec<AllowEntry>,
         put: bool,
     ) -> Result<Vec<AllowView>, Refusal> {
-        bypass.change(edge, rt, key, src, entries, put, "extension").await
+        bypass
+            .change(edge, rt, key, (src, None), entries, put, "extension")
+            .await
     }
 
     fn test_bypass_cfg(bypass_enabled: bool, enforce_br0: bool) -> picket_api::edge_config::EdgeConfig {
@@ -3892,6 +4054,10 @@ pub(crate) mod tests {
             bundles,
             fw,
             bypass: Arc::clone(&bypass),
+            controller: crate::controller::Controller::new(),
+            assignment: Default::default(),
+            origins: Default::default(),
+            gateway: Default::default(),
             admin: crate::admin::AdminRegistry::new(),
             hooks,
             dns,
@@ -3978,6 +4144,101 @@ pub(crate) mod tests {
         .await
         .unwrap_err();
         assert_eq!((err.code, err.index), ("not_blocked", Some(0)));
+    }
+
+    /// Standalone requests without verified ingress cannot distinguish overlapping addresses.
+    #[tokio::test]
+    async fn an_address_another_device_holds_on_another_link_gets_no_ip_allow() {
+        let cfg = test_bypass_cfg(true, false);
+        let (_dir, edge, bypass, rt) = build_offline_test_edge(&cfg);
+        let mac1 = crate::neighbours::parse_mac("aa:bb:cc:dd:ee:01").unwrap();
+        let mac2 = crate::neighbours::parse_mac("aa:bb:cc:dd:ee:02").unwrap();
+        let src: IpAddr = "192.168.1.10".parse().unwrap();
+        edge.dns.interfaces.set_with_local_uncertainty(br0_table(), false);
+        edge.neighbours.replace_on(&[(src, mac2, 3), (src, mac1, 2)]);
+        let entry = AllowEntry {
+            allow_id: None,
+            block_id: None,
+            ip: Some("93.184.216.34".into()),
+            subdomains: None,
+            expires_at: Timestamp::now().as_second() + 600,
+        };
+        let err = apply_change(
+            &bypass,
+            &edge,
+            &rt,
+            &DeviceKey::Mac(mac1),
+            src,
+            vec![entry.clone()],
+            false,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            (err.status, err.code, err.index),
+            (StatusCode::FORBIDDEN, "forbidden", Some(0))
+        );
+        assert!(edge.allows.list().is_empty());
+        // Alone on its link, the same device gets past that check (nothing to lift here).
+        edge.neighbours.replace_on(&[(src, mac1, 2)]);
+        let err = apply_change(
+            &bypass,
+            &edge,
+            &rt,
+            &DeviceKey::Mac(mac1),
+            src,
+            vec![entry],
+            false,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!((err.code, err.index), ("not_blocked", Some(0)));
+    }
+
+    /// A stored IP allow keeps listing an address its device still holds on a link of its own,
+    /// whichever device the table names for the address last (overlapping networks, #729); one
+    /// the device holds on no link is another device's.
+    #[tokio::test]
+    async fn an_address_the_device_holds_on_its_own_link_stays_listed() {
+        let cfg = test_bypass_cfg(true, false);
+        let (_dir, edge, _bypass, _rt) = build_offline_test_edge(&cfg);
+        let mac1 = crate::neighbours::parse_mac("aa:bb:cc:dd:ee:01").unwrap();
+        let mac2 = crate::neighbours::parse_mac("aa:bb:cc:dd:ee:02").unwrap();
+        let mac3 = crate::neighbours::parse_mac("aa:bb:cc:dd:ee:03").unwrap();
+        let src = "192.168.1.10";
+        let ip: IpAddr = src.parse().unwrap();
+        edge.neighbours.replace_on(&[(ip, mac1, 2), (ip, mac2, 3)]);
+        assert!(owned_by_or_unknown(&edge, src, &mac1));
+        assert!(owned_by_or_unknown(&edge, src, &mac2));
+        assert!(!owned_by_or_unknown(&edge, src, &mac3));
+        edge.neighbours.replace_on(&[(ip, mac2, 3)]);
+        assert!(!owned_by_or_unknown(&edge, src, &mac1));
+    }
+
+    /// A device known by its address alone (a routed source without a MAC) keeps its allows only
+    /// while no MAC holds the address: they never pass to the device there next.
+    #[tokio::test]
+    async fn an_address_only_allow_ends_when_a_device_takes_the_address() {
+        let cfg = test_bypass_cfg(true, false);
+        let (_dir, edge, bypass, _rt) = build_offline_test_edge(&cfg);
+        edge.dns.interfaces.set_with_local_uncertainty(br0_table(), false);
+        let src = "10.20.1.5";
+        let mut a = crate::allows::tests::allow("a1", AllowKind::Dns, 600);
+        a.device = src.into();
+        a.device_name = Some("Branch".into());
+        a.source_addr = src.into();
+        a.profile = Some("lan".into());
+        edge.allows.upsert(a).unwrap();
+        bypass.recheck_device(&edge, src).await;
+        assert_eq!(
+            edge.allows.list().len(),
+            1,
+            "kept while the address is nobody else's"
+        );
+        let mac = crate::neighbours::parse_mac("aa:bb:cc:dd:ee:03").unwrap();
+        edge.neighbours.replace(&[(src.parse().unwrap(), mac)]);
+        bypass.recheck_device(&edge, src).await;
+        assert!(edge.allows.list().is_empty(), "{:?}", edge.allows.list());
     }
 
     #[tokio::test]
@@ -4193,6 +4454,7 @@ pub(crate) mod tests {
         let new_ip2: IpAddr = "93.184.216.35".parse().unwrap();
         let pair_key = |dst: IpAddr| FwKey {
             set: SetId::P4,
+            ingress: picket_api::helper::IfName::new("br0"),
             src: Some(src1),
             dst,
         };
@@ -4539,6 +4801,7 @@ pub(crate) mod tests {
         let dst2: IpAddr = "93.184.216.42".parse().unwrap();
         let pair_key = |src: IpAddr, dst: IpAddr| FwKey {
             set: SetId::P4,
+            ingress: picket_api::helper::IfName::new("br0"),
             src: Some(src),
             dst,
         };
@@ -4833,6 +5096,7 @@ pub(crate) mod tests {
             let dst1: IpAddr = "93.184.216.61".parse().unwrap();
             let pair_key = |src: IpAddr| FwKey {
                 set: SetId::P4,
+                ingress: picket_api::helper::IfName::new("br0"),
                 src: Some(src),
                 dst: dst1,
             };
@@ -4970,6 +5234,7 @@ pub(crate) mod tests {
         let dst_now_local: IpAddr = "93.184.216.72".parse().unwrap();
         let pair_key = |src: IpAddr, dst: IpAddr| FwKey {
             set: SetId::P4,
+            ingress: picket_api::helper::IfName::new("br0"),
             src: Some(src),
             dst,
         };
@@ -5223,6 +5488,7 @@ pub(crate) mod tests {
         let dst1: IpAddr = "93.184.216.81".parse().unwrap();
         let pair_key = |src: IpAddr| FwKey {
             set: SetId::P4,
+            ingress: picket_api::helper::IfName::new("br0"),
             src: Some(src),
             dst: dst1,
         };
@@ -5421,6 +5687,7 @@ pub(crate) mod tests {
         let dst2: IpAddr = "93.184.216.92".parse().unwrap();
         let pair_key = |src: IpAddr, dst: IpAddr| FwKey {
             set: SetId::P4,
+            ingress: picket_api::helper::IfName::new("br0"),
             src: Some(src),
             dst,
         };
@@ -5801,6 +6068,7 @@ pub(crate) mod tests {
     fn v4_pair_key(src: IpAddr, dst: IpAddr) -> FwKey {
         FwKey {
             set: SetId::P4,
+            ingress: picket_api::helper::IfName::new("br0"),
             src: Some(src),
             dst,
         }
@@ -6432,6 +6700,7 @@ pub(crate) mod tests {
         let dst1: IpAddr = "93.184.216.151".parse().unwrap();
         let pair_key = |src: IpAddr, dst: IpAddr| FwKey {
             set: SetId::P4,
+            ingress: picket_api::helper::IfName::new("br0"),
             src: Some(src),
             dst,
         };
@@ -6752,6 +7021,7 @@ pub(crate) mod tests {
         let dst2: IpAddr = "93.184.216.142".parse().unwrap();
         let pair_key = |src: IpAddr, dst: IpAddr| FwKey {
             set: SetId::P4,
+            ingress: picket_api::helper::IfName::new("br0"),
             src: Some(src),
             dst,
         };
@@ -7004,6 +7274,7 @@ pub(crate) mod tests {
         let dst_sib: IpAddr = "93.184.216.152".parse().unwrap();
         let pair_key = |src: IpAddr, dst: IpAddr| FwKey {
             set: SetId::P4,
+            ingress: picket_api::helper::IfName::new("br0"),
             src: Some(src),
             dst,
         };
@@ -7408,6 +7679,7 @@ pub(crate) mod tests {
         let dst2: IpAddr = "93.184.216.162".parse().unwrap();
         let pair_key = |dst: IpAddr| FwKey {
             set: SetId::P4,
+            ingress: picket_api::helper::IfName::new("br0"),
             src: Some(src1),
             dst,
         };
@@ -7453,7 +7725,7 @@ pub(crate) mod tests {
                     &e,
                     &rt,
                     &k,
-                    src1,
+                    (src1, None),
                     vec![ip_entry(dst1, end_s), ip_entry(dst2, end_s)],
                     false,
                     "extension",
@@ -7527,7 +7799,7 @@ pub(crate) mod tests {
                     &e,
                     &rt,
                     &k,
-                    src1,
+                    (src1, None),
                     vec![ip_entry(dst1, end_s), ip_entry(dst2, end_s)],
                     false,
                     "extension",
@@ -7619,7 +7891,7 @@ pub(crate) mod tests {
                     &e,
                     &rt,
                     &k,
-                    src1,
+                    (src1, None),
                     vec![ip_entry(dst1, end_s), ip_entry(dst2, end_s)],
                     false,
                     "extension",
@@ -7717,8 +7989,16 @@ pub(crate) mod tests {
                 key.clone(),
             );
             let req = tokio::spawn(async move {
-                b.change(&e, &rt, &k, src1, vec![ip_entry(dst1, end_s)], false, "extension")
-                    .await
+                b.change(
+                    &e,
+                    &rt,
+                    &k,
+                    (src1, None),
+                    vec![ip_entry(dst1, end_s)],
+                    false,
+                    "extension",
+                )
+                .await
             });
             let op0 = tokio::time::timeout(Duration::from_secs(2), backend.recv())
                 .await
@@ -7802,6 +8082,7 @@ pub(crate) mod tests {
         ];
         let pair_key = |dst: IpAddr| FwKey {
             set: SetId::P4,
+            ingress: picket_api::helper::IfName::new("br0"),
             src: Some(src1),
             dst,
         };
@@ -7827,7 +8108,10 @@ pub(crate) mod tests {
             .collect();
 
         let (b, e, rt, k) = (Arc::clone(&bypass), Arc::clone(&edge), Arc::clone(&rt_on), key);
-        let req = tokio::spawn(async move { b.change(&e, &rt, &k, src1, entries, false, "extension").await });
+        let req = tokio::spawn(async move {
+            b.change(&e, &rt, &k, (src1, None), entries, false, "extension")
+                .await
+        });
         let mut recv = async || {
             tokio::time::timeout(Duration::from_secs(2), backend.recv())
                 .await
@@ -7954,7 +8238,10 @@ pub(crate) mod tests {
             Arc::clone(&rt_on),
             key.clone(),
         );
-        let req = tokio::spawn(async move { b.change(&e, &rt, &k, src1, entries, false, "extension").await });
+        let req = tokio::spawn(async move {
+            b.change(&e, &rt, &k, (src1, None), entries, false, "extension")
+                .await
+        });
 
         let op0 = tokio::time::timeout(Duration::from_secs(2), backend.recv())
             .await
@@ -8037,10 +8324,10 @@ pub(crate) mod tests {
                 Arc::clone(&rt_on),
                 key.clone(),
             );
-            let req =
-                tokio::spawn(
-                    async move { b.change(&e, &rt, &k, src1, vec![entry], false, "extension").await },
-                );
+            let req = tokio::spawn(async move {
+                b.change(&e, &rt, &k, (src1, None), vec![entry], false, "extension")
+                    .await
+            });
 
             let op = tokio::time::timeout(Duration::from_secs(2), backend.recv())
                 .await
@@ -8092,10 +8379,10 @@ pub(crate) mod tests {
                 Arc::clone(&rt_on),
                 key.clone(),
             );
-            let req =
-                tokio::spawn(
-                    async move { b.change(&e, &rt, &k, src1, vec![entry], false, "extension").await },
-                );
+            let req = tokio::spawn(async move {
+                b.change(&e, &rt, &k, (src1, None), vec![entry], false, "extension")
+                    .await
+            });
 
             let op = tokio::time::timeout(Duration::from_secs(2), backend.recv())
                 .await
@@ -8323,7 +8610,7 @@ pub(crate) mod tests {
                 &edge,
                 &rt_on,
                 &DeviceKey::Mac(mac_b),
-                src_b,
+                (src_b, None),
                 vec![],
                 true,
                 "extension",
@@ -8411,7 +8698,7 @@ pub(crate) mod tests {
                 &e,
                 &rt,
                 &DeviceKey::Mac(mac),
-                src,
+                (src, None),
                 vec![entry],
                 false,
                 "extension",
@@ -8629,8 +8916,10 @@ pub(crate) mod tests {
                 Arc::clone(&rt_on),
                 key.clone(),
             );
-            let req =
-                tokio::spawn(async move { b.change(&e, &rt, &k, src1, entries, false, "extension").await });
+            let req = tokio::spawn(async move {
+                b.change(&e, &rt, &k, (src1, None), entries, false, "extension")
+                    .await
+            });
 
             let op = tokio::time::timeout(Duration::from_secs(2), backend.recv())
                 .await
@@ -8747,8 +9036,10 @@ pub(crate) mod tests {
             Arc::clone(&rt_on),
             key.clone(),
         );
-        let req =
-            tokio::spawn(async move { b.change(&e, &rt, &k, src1, vec![entry], false, "extension").await });
+        let req = tokio::spawn(async move {
+            b.change(&e, &rt, &k, (src1, None), vec![entry], false, "extension")
+                .await
+        });
 
         let op = tokio::time::timeout(Duration::from_secs(2), backend.recv())
             .await
@@ -8824,6 +9115,7 @@ pub(crate) mod tests {
             async move {
                 fw.ensure(&FwRequest {
                     client: src1,
+                    ingress: None,
                     device: &k,
                     profile: "lan",
                     firewall: &fw_cfg,
@@ -8864,7 +9156,7 @@ pub(crate) mod tests {
                 key.clone(),
             );
             async move {
-                b.change(&e, &rt, &k, src1, vec![entry1], false, "extension")
+                b.change(&e, &rt, &k, (src1, None), vec![entry1], false, "extension")
                     .await
             }
         });
@@ -8939,7 +9231,7 @@ pub(crate) mod tests {
                 key.clone(),
             );
             async move {
-                b.change(&e, &rt, &k, src1, vec![entry2], false, "extension")
+                b.change(&e, &rt, &k, (src1, None), vec![entry2], false, "extension")
                     .await
             }
         });

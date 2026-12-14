@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use crate::edge_config::FwMode;
 
 /// Protocol version checked at `hello`; a mismatch makes the edge refuse to start.
-pub const PROTO_VERSION: u32 = 1;
+pub const PROTO_VERSION: u32 = 3;
 /// Largest frame on either side.
 pub const MAX_FRAME: usize = 1 << 20;
 /// Largest `dump` page.
@@ -26,19 +26,108 @@ pub const MAX_LOCAL_DST_NETS: usize = 1024;
 /// reported `too_large`.
 pub const MAX_LOCAL_DST_TOTAL: usize = 4096;
 
-/// The four timed sets `ensure` and `delete` may touch.
+/// A kernel interface name as Picket puts it in a rule or a set name: 1–15 bytes of ASCII
+/// letters, digits, `.`, `_` and `-`, not starting with `-`, and neither `.` nor `..` (no `+`
+/// wildcard, quotes or spaces). Held inline, so a key carrying one stays `Copy`.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub struct IfName {
+    len: u8,
+    buf: [u8; IfName::MAX],
+}
+
+impl IfName {
+    /// `IFNAMSIZ` - 1.
+    pub const MAX: usize = 15;
+
+    /// Whether `s` is such a name.
+    pub fn valid(s: &str) -> bool {
+        !s.is_empty()
+            && s.len() <= Self::MAX
+            && s != "."
+            && s != ".."
+            && !s.starts_with('-')
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    }
+
+    pub fn new(s: &str) -> Option<IfName> {
+        if !Self::valid(s) {
+            return None;
+        }
+        let mut buf = [0u8; Self::MAX];
+        buf[..s.len()].copy_from_slice(s.as_bytes());
+        Some(IfName {
+            len: u8::try_from(s.len()).ok()?,
+            buf,
+        })
+    }
+
+    pub fn as_str(&self) -> &str {
+        // Only ever built from a valid (ASCII) name.
+        std::str::from_utf8(&self.buf[..usize::from(self.len)]).unwrap_or_default()
+    }
+}
+
+impl Ord for IfName {
+    /// By name.
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.as_str().cmp(other.as_str())
+    }
+}
+
+impl PartialOrd for IfName {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl std::fmt::Debug for IfName {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Debug::fmt(self.as_str(), f)
+    }
+}
+
+impl std::fmt::Display for IfName {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl Serialize for IfName {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(self.as_str())
+    }
+}
+
+impl<'de> Deserialize<'de> for IfName {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let s = <std::borrow::Cow<'de, str>>::deserialize(d)?;
+        IfName::new(&s).ok_or_else(|| serde::de::Error::custom("invalid interface name"))
+    }
+}
+
+/// The four timed sets `ensure` and `delete` may touch. `picket4` and `picket6` name a family's
+/// per-device entries; each protected interface has its own kernel set of them
+/// ([`sets::pair_set`]), matched only on traffic that interface receives, so an entry carries the
+/// interface it was granted on (`ingress`).
 pub mod sets {
     pub const PICKET4: &str = "picket4";
     pub const PICKET6: &str = "picket6";
     pub const PICKET_G4: &str = "picket-g4";
     pub const PICKET_G6: &str = "picket-g6";
-    pub const STATIC4: &str = "picket-static4";
-    pub const STATIC6: &str = "picket-static6";
-    pub const EXEMPT4: &str = "picket-exempt4";
-    pub const EXEMPT6: &str = "picket-exempt6";
     pub const TIMED: [&str; 4] = [PICKET4, PICKET6, PICKET_G4, PICKET_G6];
+    /// The gateway's own destinations (#729), filled only by `gateway_grant` and matched only
+    /// on the gateway's own traffic.
+    pub const PICKET_GW4: &str = "picket-gw4";
+    pub const PICKET_GW6: &str = "picket-gw6";
     pub const MAXELEM: u32 = 262_144;
     pub const DEFAULT_TIMEOUT_S: u32 = 300;
+
+    /// The kernel set holding `picket4` (`v4`) or `picket6` entries granted on `ingress`:
+    /// `picket4-<ingress>` (at most 23 bytes, within ipset's 31).
+    pub fn pair_set(v4: bool, ingress: &super::IfName) -> String {
+        format!("{}-{ingress}", if v4 { PICKET4 } else { PICKET6 })
+    }
 }
 
 /// One frame on the helper socket.
@@ -58,10 +147,19 @@ pub mod kind {
     pub const APPLY: &str = "apply";
     pub const DISABLE: &str = "disable";
     pub const ENABLE: &str = "enable";
+    /// Local recovery (root only, `picket-edge-helper dns-bypass on|off`): port-53 traffic skips
+    /// every nat rule, UniFi's DNS redirects included, and reaches what it was sent to.
+    pub const DNS_BYPASS_ON: &str = "dns_bypass_on";
+    pub const DNS_BYPASS_OFF: &str = "dns_bypass_off";
     pub const ENSURE: &str = "ensure";
     pub const DELETE: &str = "delete";
     pub const DUMP: &str = "dump";
     pub const STATUS: &str = "status";
+    /// The gateway's own traffic (#729): [`crate::gateway::GatewayRequest`] in,
+    /// [`crate::gateway::GatewayStatus`] out.
+    pub const GATEWAY: &str = "gateway";
+    /// [`crate::gateway::GatewayGrants`] in, [`super::EnsureResponse`] out.
+    pub const GATEWAY_GRANT: &str = "gateway_grant";
     pub const ERROR: &str = "error";
     // events
     pub const RULES_REPAIRED: &str = "rules_repaired";
@@ -112,11 +210,10 @@ pub struct InterfaceMode {
 #[serde(default)]
 pub struct ApplyRequest {
     pub interfaces: Vec<InterfaceMode>,
-    #[serde(rename = "static")]
-    pub always_reachable: Vec<String>,
-    pub exempt: Vec<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub redirect: Option<RedirectCheck>,
+    /// The port-53 checks: one per listener target and IPv6 choice (a standalone edge's
+    /// `unifi.redirect`, or an integrated edge's networks). An interface is in at most one.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub redirect: Vec<RedirectCheck>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -130,6 +227,33 @@ pub struct RedirectCheck {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub addr: Option<IpAddr>,
     pub ipv6: bool,
+    /// With `ipv6`: the listener IPv6's redirect must target when it isn't `port` and `addr`
+    /// (separate `dns` listeners per family).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ipv6_listener: Option<ListenerTarget>,
+}
+
+/// A `dns` listener a redirect must target.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ListenerTarget {
+    pub port: u16,
+    /// Its address when it binds a specific one; `None` for a wildcard bind.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub addr: Option<IpAddr>,
+}
+
+impl RedirectCheck {
+    /// The listener the redirect of IPv4 (`v6` false) or IPv6 must target.
+    pub fn listener(&self, v6: bool) -> ListenerTarget {
+        match self.ipv6_listener {
+            Some(l) if v6 => l,
+            _ => ListenerTarget {
+                port: self.port,
+                addr: self.addr,
+            },
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -140,6 +264,10 @@ pub struct SetEntry {
     pub dst: IpAddr,
     #[serde(default)]
     pub timeout_s: u32,
+    /// The interface a `picket4`/`picket6` entry is granted on: only traffic arriving there
+    /// matches it. Required for those sets, refused for the global ones.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ingress: Option<IfName>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -178,16 +306,16 @@ pub struct DumpRequest {
     pub limit: u32,
 }
 
-/// The response to `apply`, `disable` and `enable` (edge-firewall.md §4).
+/// The response to `apply`, `disable` and `enable`.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ApplyResponse {
-    /// The request was valid and is in force; the helper keeps converging on it at every
-    /// re-assert even if a step failed now. It is persisted in `rules.json` (while that write
+    /// False when the helper could not reset a newly protected interface. Retry the request.
+    /// Once accepted, the helper keeps converging on the request at each re-assert even if
+    /// a later step fails. It is persisted in `rules.json` (while that write
     /// fails, `pending` holds `persist`, retried at every re-assert).
     pub ok: bool,
-    /// Every set, chain and jump is in place right now, with the static and exempt sets' contents
-    /// (false while `disable` is in force, while a protected interface has no place for its
+    /// Every set, chain and jump is in place right now (false while `disable` is in force, while a protected interface has no place for its
     /// jump, or while a step on those objects is pending). Rule presence only (edge-firewall.md
     /// §4 `status`): the steps that don't change Picket's kernel objects — `persist` (writing
     /// `rules.json`), and reading the nat tables and the gateway's addresses for the redirect
@@ -235,6 +363,9 @@ pub struct DumpEntry {
     /// timeout (permanent, so not Picket's own).
     #[serde(default)]
     pub timeout_s: u32,
+    /// The interface a `picket4`/`picket6` entry is granted on (its kernel set's).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ingress: Option<IfName>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -274,10 +405,64 @@ pub struct Conditions {
     pub fw_layout_unknown: Vec<String>,
     pub fw_catch_all: Vec<CatchAllFinding>,
     pub helper_disabled: bool,
+    /// The local DNS bypass is on (`picket-edge-helper dns-bypass on`): no redirect is in force.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub dns_bypass: bool,
     /// UniFi: per `enforce` interface and family, the destinations whose traffic never reaches
     /// Picket's jump. Not a condition the edge raises:
     /// `FwClient::ip_blocked` uses it.
     pub local_dst: Vec<LocalDst>,
+    /// Per `enforce` or `monitor` interface and family: the block its jump sits above and
+    /// whether destination enforcement is active there. Report only: the edge forwards the
+    /// unavailable ones as `fw_layout_unknown` details.
+    pub fw_networks: Vec<FwNetwork>,
+    /// Per redirect interface and family: how its port-53 traffic is intercepted.
+    pub dns_coverage: Vec<DnsCoverage>,
+}
+
+/// One network's destination enforcement in one family.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FwNetwork {
+    pub interface: String,
+    /// `ipv4` or `ipv6`.
+    pub family: String,
+    pub mode: FwMode,
+    /// `active`: the jump is in place directly above a verified block (the network's own
+    /// Object Manager block, or its zone's Block All or default deny). `no_block`: nothing
+    /// refuses the network's traffic, UniFi decides. `partial`: the last policy denies only some
+    /// connection states. `unavailable`: no jump, or not in place (`reason`).
+    pub state: String,
+    /// The chain holding the block.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub chain: Option<String>,
+    /// The block: its comment, or its rule text when it has none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub block: Option<String>,
+    /// Administrator denies below the block that the network's accepts re-check first.
+    pub guards: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+/// How one network's port-53 traffic is intercepted in one family.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DnsCoverage {
+    pub interface: String,
+    /// `ipv4` or `ipv6`.
+    pub family: String,
+    /// `redirect`: every query is proven to reach the listener; `reject`: every IPv6 query is
+    /// proven to meet Picket's reject; `missing`: neither (a family whose read failed included).
+    pub coverage: String,
+    /// With `redirect`: the listener the redirect was proven to reach, so a proof of an earlier
+    /// check is never taken for the current one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub listener: Option<ListenerTarget>,
+    /// Why coverage can't be checked at all (a table or the gateway's addresses can't be read),
+    /// when that is why it is `missing`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
 }
 
 /// UniFi's own networks for one interface and family: the members of the
@@ -377,5 +562,49 @@ mod tests {
         assert_eq!(s.rejects, 3);
         let a: ApplyResponse = serde_json::from_str(r#"{"ok":true,"unknown_field":1}"#).unwrap();
         assert!(a.ok && !a.rules_ok && a.pending.is_empty());
+    }
+
+    #[test]
+    fn interface_names_are_plain_kernel_names() {
+        for bad in [
+            "",
+            "br+",
+            "a b",
+            "br0\"",
+            "-x",
+            "verylonginterface0",
+            "br0;",
+            ".",
+            "..",
+            "eth\n0",
+        ] {
+            assert!(IfName::new(bad).is_none(), "{bad:?}");
+            assert!(serde_json::from_value::<IfName>(serde_json::json!(bad)).is_err());
+        }
+        for good in [
+            "br0",
+            "eth4",
+            "br10",
+            "switch0.10",
+            "wg_0",
+            "vlan-1",
+            "abcdefghijklmno",
+        ] {
+            let n = IfName::new(good).unwrap();
+            assert_eq!(n.as_str(), good);
+            assert_eq!(serde_json::to_value(n).unwrap(), serde_json::json!(good));
+        }
+        let e: SetEntry =
+            serde_json::from_str(r#"{"set":"picket4","src":"10.0.0.1","dst":"1.1.1.1","ingress":"br10"}"#)
+                .unwrap();
+        assert_eq!(e.ingress, IfName::new("br10"));
+        assert_eq!(
+            sets::pair_set(true, &IfName::new("br10").unwrap()),
+            "picket4-br10"
+        );
+        assert_eq!(
+            sets::pair_set(false, &IfName::new("abcdefghijklmno").unwrap()).len(),
+            23
+        );
     }
 }

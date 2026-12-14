@@ -31,6 +31,7 @@ fn ack_all(one_source: bool) -> Duration {
         let answer = c
             .ensure(&FwRequest {
                 client: source(i),
+                ingress: None,
                 device: &DeviceKey::Mac(mac(i)),
                 profile: "p",
                 firewall: &firewall,

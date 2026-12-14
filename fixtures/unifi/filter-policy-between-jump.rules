@@ -32,16 +32,14 @@
 -N PICKET-MON
 -A PICKET-FWD -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT
 -A PICKET-FWD -m conntrack ! --ctstate NEW -j RETURN
--A PICKET-FWD -m set --match-set picket-exempt4 src -j ACCEPT
--A PICKET-FWD -m set --match-set picket-static4 dst -j ACCEPT
--A PICKET-FWD -m set --match-set picket4 src,dst -j ACCEPT
+-A PICKET-FWD -i br0 -m set --match-set picket4-br0 src,dst -j ACCEPT
+-A PICKET-FWD -i br10 -m set --match-set picket4-br10 src,dst -j ACCEPT
 -A PICKET-FWD -m set --match-set picket-g4 dst -j ACCEPT
 -A PICKET-FWD -j RETURN
 -A PICKET-MON -m conntrack --ctstate RELATED,ESTABLISHED -j RETURN
 -A PICKET-MON -m conntrack ! --ctstate NEW -j RETURN
--A PICKET-MON -m set --match-set picket-exempt4 src -j RETURN
--A PICKET-MON -m set --match-set picket-static4 dst -j RETURN
--A PICKET-MON -m set --match-set picket4 src,dst -j RETURN
+-A PICKET-MON -i br0 -m set --match-set picket4-br0 src,dst -j RETURN
+-A PICKET-MON -i br10 -m set --match-set picket4-br10 src,dst -j RETURN
 -A PICKET-MON -m set --match-set picket-g4 dst -j RETURN
 -A PICKET-MON -j RETURN
 -A UBIOS_LAN_WAN_USER -p udp -m udp --dport 123 -m comment --comment "FIREWALL_POLICY 10000 Allow NTP" -j ACCEPT

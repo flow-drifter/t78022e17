@@ -2,28 +2,8 @@
 // brackets. Core is the authority on what it accepts; these save a round trip and let a form show
 // an address and a port as two fields.
 
-function isIpv4(s: string): boolean {
-  const m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(s);
-  return m !== null && m.slice(1).every((o) => Number(o) <= 255 && (o === "0" || !o.startsWith("0")));
-}
-
-function isIpv6(s: string): boolean {
-  if (!s.includes(":") || /[^0-9a-fA-F:.]/.test(s)) return false;
-  try {
-    // The URL parser knows every written form of an IPv6 address.
-    return new URL(`http://[${s}]/`).hostname.length > 2;
-  } catch {
-    return false;
-  }
-}
-
-/** An IPv4 or IPv6 address, written without brackets, zone or prefix. */
-export function isIpAddress(s: string): boolean {
-  return isIpv4(s) || isIpv6(s);
-}
-
-export const isIpv4Address = isIpv4;
-export const isIpv6Address = isIpv6;
+import { isIpv4Address as isIpv4, isIpv6Address as isIpv6 } from "../../lib/ip";
+export { isIpAddress, isIpv4Address, isIpv6Address } from "../../lib/ip";
 
 /** `0.0.0.0` or `::` in any spelling, `::ffff:0.0.0.0` included (core's `is_unspecified`): every address of the machine. */
 export function isUnspecified(ip: string): boolean {

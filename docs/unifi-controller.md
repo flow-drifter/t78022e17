@@ -1,0 +1,278 @@
+# Connecting UniFi Network
+
+If your UniFi gateway runs both Picket Edge and UniFi Network, choose that
+gateway as the designated edge and use its existing console URL. The UniFi
+connection lets Picket read inventory and, if enabled, send changes through
+the UniFi API. Both applications can run on the same gateway.
+
+Other edges receive their
+own assignments over their authenticated connections to Core. Changing the
+profile itself affects every edge using it. Changing a binding affects the
+selected edge and site. Changing a membership in UniFi affects every consumer
+of that object, including other applications.
+
+## First connection
+
+1. Give the designated edge a route to the console HTTPS address and a way to
+   resolve its hostname while local DNS is unavailable. Avoid a resolver that
+   depends on this integration starting first.
+2. Use a read-only API key for initial setup. Save the key in Picket’s secret
+   store. In **Networks → UniFi connection**, select the designated edge,
+   provide the console URL and select the saved key.
+
+   Network 11.1.61 may prevent a view-only account from creating an API key.
+   If your role policy permits it, create the key with a dedicated account
+   temporarily allowed to administer Network, then reduce that account to
+   view-only before connecting Picket. Role changes can take several minutes.
+   Leave Picket writes off and confirm a fresh read reports read-only access.
+   If it still reports admin access, treat the key as privileged.
+3. Verify the console certificate. Use a trust store for a private CA or a
+   SHA-256 fingerprint for a specific certificate. Check the fingerprint
+   independently. After certificate replacement, verify the new fingerprint
+   before updating it. Keep controller writes off during setup.
+4. In each participating edge’s settings, enter the stable UniFi site ID.
+   A site name, Wi-Fi name or VLAN number cannot identify the site. Confirm
+   the reported site, controller status, permissions and last successful read.
+   Expect DNS to be refused until a valid assignment grants access. Plan this
+   change with local management access available.
+5. In **Networks**, select the edge, assign an ordinary DNS profile and
+   preview the effect before saving. Add named profiles only where needed.
+   Leave networks blocked if only a specific group should use DNS. Review
+   **Client Devices** and **UniFi Devices** separately. Infrastructure,
+   including the gateway, needs a single distinct mapped tag profile.
+6. Compare the offered revision with the revision the edge reports as applied.
+   An accepted write still needs a matching controller read and activation on
+   the affected edge. Check the applied revision again after a reconnect.
+
+Use the [assignment rules](decisions/0260-network-assignments.md) to interpret
+a refusal. A known client is not proof that a current source address belongs
+to that client. A later observation cannot establish an earlier location.
+
+## Controller changes
+
+Enable writes only when the API key has the required role on every configured
+site. If a read times out or a write is interrupted, inspect the object in
+UniFi and check the next complete read before retrying. Membership changes
+must preserve unrelated groups, and Picket changes only existing clients and
+devices, and only groups and tags bound to a profile. A new object with the
+old name needs an explicit binding to its own ID. A group or tag Picket creates
+counts as verified only by the ID the controller returned for it.
+
+A write is verified by a complete read that started after the edge made it,
+even when that read reaches Core before the edge reports the write. It is
+active on an edge only while that edge applies the current, unexpired
+assignment from a read that still shows it.
+
+Core can withdraw write permission while the edge is still running an older
+configuration. The edge checks permission again before each change. A request
+already sent may still finish. Core records the first result the edge reports
+for that request, even after it expires. Re-enabling writes never requeues it.
+If the API key changes, collection pauses
+until the active configuration and the secret refer to the same key revision.
+
+## Replacing the controller
+
+Changing the designated edge, console URL, API key secret, trust store or pin
+starts a new controller generation, and so does removing the controller.
+Replacing the key value in Secrets has the same effect, even if the name
+stays the same. Changing the trust store's certificates or Mozilla roots also
+starts a new generation. Renaming the store keeps its existing approvals.
+Plan for DNS refusals while you confirm assignments and network policies.
+
+Picket discards the old generation's snapshots and reads and refuses any read
+or write made under it. Bindings remain but grant nothing until you confirm
+each one against the new console's snapshot, even when its site and object
+IDs match the old ones. In **Networks**, check the edge, site, object ID and
+previous name. Preview the assignment and save it to confirm. For networks,
+confirm the ordinary profile before reviewing each additional named profile.
+Remove obsolete assignments in **Inactive assignments**. Changing only
+writes, the refresh period or the maximum age keeps the generation. See the
+[capability checks](benchmarks/unifi-network-api.md) for version and permission
+limits.
+
+## Assignment lifetime and recovery
+
+By default the controller is read every five minutes and each complete read
+can authorise access for up to 24 hours. Choose a shorter maximum age when
+prompt revocation matters more than continuity during an outage. A longer
+maximum age applies from the next complete read. Temporary permissions have
+their own expiry and still require access to the authorised profile.
+
+If a read fails, is truncated, or loses a previously available group, tag or
+adoption capability, Picket retains the last complete snapshot until its
+original deadline. Check the last successful read and the expiry shown in
+**Networks**. Core refuses future-dated reads and withholds snapshots that
+appear to come from the future after a clock correction.
+
+The edge checks both its synchronised wall clock and elapsed time since
+boot, including time suspended. A service restart in the same boot keeps
+that elapsed time. After a reboot or when the boot identity is unknown,
+the edge allows for up to 15 minutes and 15 seconds of unsaved elapsed
+time. Access can expire that much earlier. Restore time synchronisation
+and check for a new complete read before assuming a new expiry.
+
+A controller outage differs from a failed assignment download. When Core
+offers a replacement for the same site and running configuration, the edge
+can serve the unexpired assignment while it verifies the replacement. A
+failed download or verification stops access and triggers a review of
+temporary permissions. A restart during the download cannot restore the
+superseded assignment. Check connectivity to Core and the applied revision
+on the affected edge before creating a new temporary permission.
+
+## Movement and inventory refreshes
+
+An integrated edge can request another inventory read when it learns a
+device address or sees the device on another link. The hint to Core carries
+a random request ID without the address or device identity. A second hint
+follows after about ten seconds if a newer assignment read has not arrived.
+New IPv6 addresses on their own and unresolved adoption or network
+decisions are paced so that a burst does not cause a read per query.
+
+The designated edge reads the wired port timeline separately from the
+client event list. It spends at most 16 timeline requests per site per
+pass, splitting large windows until they fit or reach one minute. After
+Core acknowledges a partial batch, the next read resumes at the last
+processed boundary. Complete reads overlap by ten minutes to catch late
+events. A still-full minute is marked as a gap.
+
+Port events take precedence over contradictory wired snapshot locations
+for 15 minutes. This allowance is an estimate for delayed controller
+updates. Unsupported or forbidden timelines, unrecognised replies and
+partial results leave explicit gaps. A working inventory alone cannot
+prove that a device was on a particular port at query time.
+
+On restart and on the first complete read at least an hour after the last
+full snapshot, the edge sends Core the full list of connected devices.
+Between these snapshots it sends changes. This rechecks departures that a
+recent port move may have hidden. It uses the same controller reads.
+
+## Optional refresh hints
+
+Periodic reconciliation works without a webhook. To request an earlier read,
+configure `unifi_webhook` in the designated edge’s `edge.json` with a `listen`
+address and a random `token` of 32–128 letters, digits, hyphens or underscores.
+Use a separate token for this purpose. Protect the configuration file and
+exclude the token from logs.
+
+The hint listener speaks HTTP. Bind it to loopback and terminate HTTPS at a
+trusted local reverse proxy if the sender is remote. Forward only
+`POST /unifi/hint` and set the `Authorization` header to `Bearer` followed by
+a space and the token. Limit inbound access to the controller. The edge drops
+the payload and schedules an authenticated API read. A 202 response means
+the hint was accepted. A 429 response means the rate limit was reached.
+Neither response changes membership or confirms policy activation.
+
+## Preview and replay
+
+Use **Networks** to preview a change against the controller’s reported
+memberships. When using the API, send the preview's `read_id` as a query
+parameter when creating, updating or removing a binding. If the inventory
+changes, preview again before saving. A removal with no current site snapshot
+uses `read_id=` to confirm that absence.
+
+A query preview with a source address alone cannot prove
+which interface or device sent a request. On a UniFi edge it reports
+**Source identity unverified**. Use a retained query to see what the
+edge actually decided.
+
+Replay uses the MAC and policy tags from the query. A record holds up to
+16 tags. At that limit Core checks the complete set against the assignment
+revision named in the query. If that revision is unavailable, Core cannot
+verify a match that depends on the missing identity information. Renaming a
+client or changing its group today cannot supply yesterday’s identity.
+
+### What logging changes
+
+**Query log** limits internal traffic, processing and storage. Choosing
+**None** stops ordinary query records for that profile. Configured checks
+still run. A lookup check sends Core the name, type and profile without
+identifying the device.
+
+During a rule update, Core also checks queries that the log skips. An
+integrated edge sends the device key once, along with the applied policy
+tags, assignment revision and DNS decision. This lets Core evaluate
+`$client` and `$ctag` without a second MAC field or a topology lookup.
+These records follow the [temporary replay retention rules](decisions/0043-transition-replay-without-query-records.md).
+A replay alert can keep a copy as evidence.
+
+**External privacy** applies independently of logging. An upstream resolver
+or lookup service may learn a queried name even when the log is off.
+Review the configured destinations and lookup scopes before enabling them.
+Picket keeps UniFi device identity and topology out of those requests.
+See [what leaves Picket](decisions/0042-checks-without-query-records.md#internal-processing-and-external-privacy).
+
+## Investigating a query or a replayed alert
+
+Delayed feed and provider matches are grouped by device and serving edge.
+Each alert counts and retains only its own matches. Provider answers without
+a retained query stay separate and anonymous. A saved evidence copy can have
+an incomplete tag list even if the query detail can recover the full list
+from the original assignment. Picket marks those copies as incomplete.
+
+Start with the alert’s **Device at the first matching query** panel. Use the
+individual query details to investigate a later match. Check the edge, time,
+source, profile and assignment revision before looking up the device in the
+current inventory. The profile and policy tags describe the decision at the
+edge. Membership IDs describe what the controller last reported at or before
+that time. A change between reads can make these differ.
+
+A switch port identifies a place to investigate. Several bridged guests can
+appear there alongside their host. If the host translated the traffic, only
+the visible host can be identified. For a wireless client, distinguish its
+access point from the switch port serving that access point. The panel lists
+up to four reported parents and sixteen other devices sharing the port.
+
+| Evidence | How to interpret it |
+| --- | --- |
+| Observed | The edge saw the device identity, or a controller observation covers the query time. Check identity and location separately. |
+| Inferred | An address binding identified a single device in the historical network. Address reuse can prevent that inference. |
+| Stale | An earlier location exists, but a gap prevents confirming it at the time of the query. |
+| Unknown | There is insufficient evidence. A device’s current location cannot fill this gap. |
+
+Check for clock ambiguity around a move. Core keeps location changes for
+the query retention window or six hours, whichever is longer. For devices
+still present or seen during that window, it also keeps the starting location
+and address snapshot. Departed devices and old controller generations age
+out once their history no longer covers that window. After an
+interruption the edge looks back at most 72 hours. While evidence is missing,
+Core can update the saved alert context from earlier observations arriving
+within six hours of the query. The saved context stays with the alert when
+history expires. Suppressed queries and temporary transition checks do not
+gain an identity from this history.
+
+## Local device images
+
+The UI uses generic icons until Core has matching thumbnails. A missing
+image has no effect on policy. Browsers request images only from the
+authenticated Picket UI. The edge sends artwork hints with inventory and
+never fetches an image while processing a query.
+
+Run the optional importer as the Core service user with Python 3 and Pillow.
+Use Core’s data directory in place of `DATA` and an operator-controlled
+directory in place of `SOURCE`.
+
+```sh
+python3 scripts/unifi-icons.py DATA/unifi-icons --import-dir SOURCE
+```
+
+Place a custom upload under `custom/<generation>/<site>/<icon_filename>`.
+Use the controller generation and site ID from `GET /api/ui/v1/unifi/status`
+and the exact filename the controller reports. Re-import for a replacement
+controller. Automatic retrieval of custom uploads is unavailable. For a
+fingerprint or infrastructure model, use `fingerprint/<number>.png` or
+`model/<model>.png`. JPEG works too. The importer accepts still images up
+to 256 KiB and 1024 pixels per side, strips metadata and creates PNG files
+up to 129 pixels per side.
+
+Alternatively, run the importer with `--fingerprints` to download the
+[public fingerprint catalogue](https://static.ui.com/fingerprint/0/devicelist.json)
+and its thumbnails. This can make thousands of requests. The request list
+comes entirely from the public catalogue. No local inventory is sent.
+Use the local import option on isolated systems.
+
+On the next complete read, a matching custom icon takes precedence over
+a manual fingerprint, then an automatically detected fingerprint or model.
+Core saves the content hash for historical queries and alerts. Keep earlier
+images in the private cache with the database for as long as those alerts
+may be needed. Replacing a file in the source directory and running the
+import again changes future observations only.

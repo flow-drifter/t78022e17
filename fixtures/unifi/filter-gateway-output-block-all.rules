@@ -1,0 +1,22 @@
+*filter
+:INPUT ACCEPT [0:0]
+:FORWARD ACCEPT [0:0]
+:OUTPUT ACCEPT [0:0]
+:UBIOS_OUTPUT_JUMP - [0:0]
+:UBIOS_OUTPUT_USER - [0:0]
+:UBIOS_LOCAL_WAN_USER - [0:0]
+:UBIOS_FORWARD_JUMP - [0:0]
+:UBIOS_LAN_WAN_USER - [0:0]
+-A FORWARD -j UBIOS_FORWARD_JUMP
+-A FORWARD -j UBIOS_LAN_WAN_USER
+-A OUTPUT -j UBIOS_OUTPUT_JUMP
+-A UBIOS_OUTPUT_JUMP -j UBIOS_OUTPUT_USER
+-A UBIOS_OUTPUT_USER -o eth4 -m comment --comment "UBIOS zone External" -j UBIOS_LOCAL_WAN_USER
+-A UBIOS_LOCAL_WAN_USER -m conntrack --ctstate RELATED,ESTABLISHED -m comment --comment "UBIOS return traffic" -j ACCEPT
+-A UBIOS_LOCAL_WAN_USER -p udp -m udp --dport 123 -m comment --comment "FIREWALL_POLICY 20000 Allow NTP" -j ACCEPT
+-A UBIOS_LOCAL_WAN_USER -d 198.51.100.7/32 -m comment --comment "FIREWALL_POLICY 20001 Deny bad" -j REJECT --reject-with icmp-port-unreachable
+-A UBIOS_LOCAL_WAN_USER -m conntrack --ctstate NEW -m limit --limit 50/sec -m comment --comment "FIREWALL_POLICY 30000 Block All" -j NFLOG --nflog-prefix "[FIREWALL_POLICY-R-30000]" --nflog-group 1
+-A UBIOS_LOCAL_WAN_USER -m comment --comment "FIREWALL_POLICY 30000 Block All" -j REJECT --reject-with icmp-port-unreachable
+-A UBIOS_LOCAL_WAN_USER -m comment --comment "UBIOS default Gateway-External allow" -j ACCEPT
+-A UBIOS_LAN_WAN_USER -m comment --comment "FIREWALL_POLICY 30001 Block All" -j REJECT
+COMMIT

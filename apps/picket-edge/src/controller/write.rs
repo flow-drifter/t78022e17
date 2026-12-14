@@ -1,0 +1,681 @@
+//! Controller writes core asks for: each made once, then read back.
+//!
+//! - A write needs `writes` on in Picket and the admin role on every site read; otherwise it
+//!   fails (`writes_disabled`, `read_only`) without a request to the controller.
+//! - Memberships change by delta: the group (or tag) is read, the one MAC added or removed, and
+//!   the object put back with every other field and member as it was read. A group listed
+//!   twice, or whose member list is missing or holds anything but MACs, is refused with nothing
+//!   sent: putting back what wasn't read whole would drop the members it left out.
+//! - Each write request is preceded by a check that the edge may still write
+//!   ([`super::may_write`]): a pass that loses its grant stops before its next request. A
+//!   membership change stopped (or failed) after one of its requests went through is
+//!   `accepted` with the error: the read-back and later reads say what took effect.
+//! - A member is never added to a group (or tag) at [`MAX_GROUP_MEMBERS`]: no read could take
+//!   it whole after that.
+//! - A client's alias is set on its known-client record (`rest/user/<_id>`).
+//! - A group Picket creates is named `Picket:Profile:<profile>`; when one of that name exists
+//!   already, nothing is made: core binds an existing object only on an operator's word.
+//! - After the controller accepts a write, the list it changed is read again: `verified` when the
+//!   read shows it, else `accepted` with `mismatch` (or the read's error, when it fails). Later
+//!   complete reads can still verify it ([`confirms`]), a creation by the id its reply gave. A creation is verified only by the id the controller's reply gave: never by
+//!   finding an object of its name, which could be another's.
+
+use http::Method;
+use serde_json::{Value, json};
+
+use picket_api::unifi::{
+    ControllerError, ControllerWrite, GroupKind, MAX_GROUP_MEMBERS, MAX_TEXT, PROFILE_OBJECT_PREFIX,
+    SiteInventory, WriteOp, is_mac, is_object_id,
+};
+
+use super::client::{ControllerClient, MAX_SMALL, code, decode};
+use super::read::{
+    CLIENTS, Legacy, MAX_LIST_BYTES, MAX_META_BYTES, Meta, WClient, clean, group_path, groups_path, legacy,
+    mac,
+};
+
+/// Checks a write's own fields.
+pub fn check(w: &ControllerWrite) -> Result<(), ControllerError> {
+    let bad = |m: &str| Err(ControllerError::new(code::INVALID, m));
+    if !is_object_id(&w.id) || !is_object_id(&w.site) {
+        return bad("the write's id or site isn't an id");
+    }
+    match &w.op {
+        WriteOp::RenameClient { mac, name } => {
+            if !is_mac(mac) {
+                return bad("not a lowercase MAC");
+            }
+            if name.len() > MAX_TEXT || name.chars().any(char::is_control) {
+                return bad("a name is at most 128 bytes without control characters");
+            }
+        }
+        WriteOp::SetClientGroups { mac, add, remove } | WriteOp::SetDeviceTags { mac, add, remove } => {
+            if !is_mac(mac) {
+                return bad("not a lowercase MAC");
+            }
+            if add.is_empty() && remove.is_empty() {
+                return bad("nothing to add or remove");
+            }
+            if add.len() + remove.len() > 64 || !add.iter().chain(remove).all(|g| is_object_id(g)) {
+                return bad("group ids aren't ids");
+            }
+            if add.iter().any(|g| remove.contains(g)) {
+                return bad("a group is both added and removed");
+            }
+        }
+        WriteOp::CreateGroup { name, .. } => {
+            let profile = name.strip_prefix(PROFILE_OBJECT_PREFIX).unwrap_or("");
+            if profile.is_empty() || name.len() > MAX_TEXT || name.chars().any(char::is_control) {
+                return bad("a group Picket creates is named Picket:Profile:<profile>");
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Whether a controller with `caps` has what `op` changes.
+pub fn supported(op: &WriteOp, caps: &picket_api::unifi::Capabilities) -> bool {
+    match op {
+        WriteOp::RenameClient { .. } => true,
+        WriteOp::SetClientGroups { .. }
+        | WriteOp::CreateGroup {
+            kind: GroupKind::ClientGroup,
+            ..
+        } => caps.groups,
+        WriteOp::SetDeviceTags { .. }
+        | WriteOp::CreateGroup {
+            kind: GroupKind::DeviceTag,
+            ..
+        } => caps.tags,
+    }
+}
+
+/// Whether the site as read shows the write done. `created`: the id a creation returned.
+pub fn confirms(op: &WriteOp, site: &SiteInventory, created: Option<&str>) -> bool {
+    match op {
+        WriteOp::RenameClient { mac, name } => site
+            .clients
+            .iter()
+            .find(|c| c.mac == *mac)
+            .is_some_and(|c| c.name.as_deref().unwrap_or("") == clean(name)),
+        WriteOp::SetClientGroups { mac, add, remove } => {
+            let member = |g: &String| {
+                site.groups
+                    .iter()
+                    .find(|x| x.id == *g)
+                    .map(|x| x.members.binary_search(mac).is_ok())
+            };
+            add.iter().all(|g| member(g) == Some(true)) && remove.iter().all(|g| member(g) != Some(true))
+        }
+        WriteOp::SetDeviceTags { mac, add, remove } => {
+            let member = |g: &String| {
+                site.tags
+                    .iter()
+                    .find(|x| x.id == *g)
+                    .map(|x| x.members.binary_search(mac).is_ok())
+            };
+            add.iter().all(|g| member(g) == Some(true)) && remove.iter().all(|g| member(g) != Some(true))
+        }
+        WriteOp::CreateGroup { kind, name } => {
+            let list = match kind {
+                GroupKind::ClientGroup => &site.groups,
+                GroupKind::DeviceTag => &site.tags,
+            };
+            created.is_some_and(|id| list.iter().any(|g| g.id == id && g.name == clean(name)))
+        }
+    }
+}
+
+/// What an accepted write did: the id of what it created, and whether the read-back shows it.
+/// `error`: why the read-back couldn't tell (the write stands; a later read can verify it).
+#[derive(Debug, PartialEq, Eq)]
+pub struct Done {
+    pub created: Option<String>,
+    pub verified: bool,
+    pub error: Option<ControllerError>,
+}
+
+impl Done {
+    /// The read-back after an accepted write: `Ok(verified)`, or the error that stopped it.
+    /// `partial`: why a write stopped after some of its requests went through; never verified.
+    fn read_back(
+        created: Option<String>,
+        r: Result<bool, ControllerError>,
+        partial: Option<ControllerError>,
+    ) -> Self {
+        if let Some(e) = partial {
+            return Self {
+                created,
+                verified: false,
+                error: Some(e),
+            };
+        }
+        match r {
+            Ok(verified) => Self {
+                created,
+                verified,
+                error: None,
+            },
+            Err(e) => Self {
+                created,
+                verified: false,
+                error: Some(e),
+            },
+        }
+    }
+}
+
+/// Whether the edge may still write, asked right before each write request.
+#[async_trait::async_trait]
+pub trait Gate: Sync {
+    async fn check(&self) -> Result<(), ControllerError>;
+}
+
+#[async_trait::async_trait]
+impl<F: Fn() -> Result<(), ControllerError> + Sync> Gate for F {
+    async fn check(&self) -> Result<(), ControllerError> {
+        self()
+    }
+}
+
+/// Makes `w` on site `name` (the site's API name) and reads it back.
+pub async fn apply(
+    client: &ControllerClient,
+    name: &str,
+    w: &ControllerWrite,
+    gate: &dyn Gate,
+) -> Result<Done, ControllerError> {
+    match &w.op {
+        WriteOp::RenameClient { mac, name: alias } => rename(client, gate, name, mac, alias).await,
+        WriteOp::SetClientGroups { mac, add, remove } => {
+            client_groups(client, gate, name, mac, add, remove).await
+        }
+        WriteOp::SetDeviceTags { mac, add, remove } => {
+            device_tags(client, gate, name, mac, add, remove).await
+        }
+        WriteOp::CreateGroup { kind, name: g } => create(client, gate, name, *kind, g).await,
+    }
+}
+
+/// Sends a write, once `gate` allows it; any 2xx is acceptance. A legacy reply's `rc` must be
+/// `ok`.
+async fn send(
+    client: &ControllerClient,
+    gate: &dyn Gate,
+    method: Method,
+    path: &str,
+    body: &Value,
+) -> Result<Value, ControllerError> {
+    gate.check().await?;
+    let r = client.call(method, path, Some(body), MAX_SMALL).await?;
+    // A successful response head is acceptance. If the body was cut,
+    // require independent read-back and never infer the new object's id.
+    if r.status.is_success() && !r.body.as_ref().is_ok_and(|b| !b.is_empty()) {
+        return Ok(Value::Null);
+    }
+    let v: Value = decode(path, &r)?;
+    if let Some(meta) = v.get("meta") {
+        let meta: Meta = serde_json::from_value(meta.clone()).unwrap_or_default();
+        meta.check(path)?;
+    }
+    Ok(v)
+}
+
+async fn known_clients(client: &ControllerClient, site: &str) -> Result<Vec<WClient>, ControllerError> {
+    let p = legacy(site, "rest/user");
+    client.get::<Legacy<WClient>>(&p, MAX_LIST_BYTES).await?.ok(&p)
+}
+
+async fn rename(
+    client: &ControllerClient,
+    gate: &dyn Gate,
+    site: &str,
+    target: &str,
+    alias: &str,
+) -> Result<Done, ControllerError> {
+    let record = known_clients(client, site)
+        .await?
+        .into_iter()
+        .find(|c| mac(&c.mac).as_deref() == Some(target))
+        .ok_or_else(|| ControllerError::new(code::NOT_FOUND, "the client has no known-client record"))?;
+    let id = record
+        .id
+        .filter(|i| is_object_id(i))
+        .ok_or_else(|| ControllerError::new(code::INCOMPATIBLE, "the client record has no usable id"))?;
+    send(
+        client,
+        gate,
+        Method::PUT,
+        &legacy(site, &format!("rest/user/{id}")),
+        &json!({ "name": alias }),
+    )
+    .await?;
+    let after = known_clients(client, site).await.map(|l| {
+        l.into_iter()
+            .find(|c| mac(&c.mac).as_deref() == Some(target))
+            .is_some_and(|c| clean(c.name.as_deref().unwrap_or("")) == clean(alias))
+    });
+    Ok(Done::read_back(None, after, None))
+}
+
+/// The client groups as raw objects (a put sends back what it read).
+async fn raw_groups(client: &ControllerClient, site: &str) -> Result<Vec<Value>, ControllerError> {
+    let groups: Option<Vec<Value>> = match client.get(&groups_path(site), MAX_META_BYTES).await {
+        Ok(v) => Some(v),
+        Err(e) if e.code == code::NOT_FOUND => None,
+        Err(e) => return Err(e),
+    };
+    groups.ok_or_else(|| ControllerError::new(code::INCOMPATIBLE, "this controller has no client groups"))
+}
+
+/// The one object of `list` whose `key` is `id`: none is `not_found`, several `incompatible`.
+fn only<'a>(list: &'a [Value], key: &str, id: &str, what: &str) -> Result<&'a Value, ControllerError> {
+    let mut it = list
+        .iter()
+        .filter(|o| o.get(key).and_then(Value::as_str) == Some(id));
+    let first = it
+        .next()
+        .ok_or_else(|| ControllerError::new(code::NOT_FOUND, format!("a {what} isn't there")))?;
+    if it.next().is_some() {
+        return Err(ControllerError::new(
+            code::INCOMPATIBLE,
+            format!("a {what} is listed twice"),
+        ));
+    }
+    Ok(first)
+}
+
+/// The members `obj[field]` lists, when it lists them whole: an array of MACs, within bound.
+fn members(obj: &Value, field: &str) -> Result<Vec<String>, ControllerError> {
+    let bad = || {
+        ControllerError::new(
+            code::INCOMPATIBLE,
+            format!("a member list ({field}) this release can't read"),
+        )
+    };
+    let list = obj.get(field).and_then(Value::as_array).ok_or_else(bad)?;
+    if list.len() > MAX_GROUP_MEMBERS {
+        return Err(ControllerError::new(
+            code::TRUNCATED,
+            format!("a member list ({field}) is over {MAX_GROUP_MEMBERS} entries"),
+        ));
+    }
+    list.iter()
+        .map(|m| m.as_str().and_then(mac).ok_or_else(bad))
+        .collect()
+}
+
+/// The members `obj[field]` with `target` added or removed; `None` when nothing changes. A
+/// member list not read whole is refused ([`members`]).
+fn delta(obj: &Value, field: &str, target: &str, add: bool) -> Result<Option<Value>, ControllerError> {
+    let read = members(obj, field)?;
+    if read.iter().any(|m| m == target) == add {
+        return Ok(None);
+    }
+    if add && read.len() >= MAX_GROUP_MEMBERS {
+        return Err(ControllerError::new(
+            code::INVALID,
+            format!("a member list ({field}) is full at {MAX_GROUP_MEMBERS} entries"),
+        ));
+    }
+    let mut next: Vec<Value> = obj[field]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|m| m.as_str().and_then(mac).as_deref() != Some(target))
+        .cloned()
+        .collect();
+    if add {
+        next.push(Value::String(target.to_owned()));
+    }
+    let mut out = obj.clone();
+    out[field] = Value::Array(next);
+    Ok(Some(out))
+}
+
+/// Whether `target` is in every group of `add` and none of `remove`, by their `id_key` and
+/// `field` as `list` gives them; a member list not read whole, or a group listed twice, fails
+/// it. A group not listed holds no one.
+fn shows(
+    list: &[Value],
+    id_key: &str,
+    field: &str,
+    target: &str,
+    add: &[String],
+    remove: &[String],
+) -> Result<bool, ControllerError> {
+    let member = |id: &String| -> Result<bool, ControllerError> {
+        match only(list, id_key, id, "group") {
+            Ok(o) => Ok(members(o, field)?.iter().any(|m| m == target)),
+            Err(e) if e.code == code::NOT_FOUND => Ok(false),
+            Err(e) => Err(e),
+        }
+    };
+    for id in add {
+        if !member(id)? {
+            return Ok(false);
+        }
+    }
+    for id in remove {
+        if member(id)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// Sends each membership put in turn. `Ok(Some(e))`: `e` stopped them after at least one went
+/// through.
+async fn put_all(
+    client: &ControllerClient,
+    gate: &dyn Gate,
+    puts: &[(String, Value)],
+    path: impl Fn(&str) -> String,
+) -> Result<Option<ControllerError>, ControllerError> {
+    for (i, (id, body)) in puts.iter().enumerate() {
+        if let Err(e) = send(client, gate, Method::PUT, &path(id), body).await {
+            return if i == 0 { Err(e) } else { Ok(Some(e)) };
+        }
+    }
+    Ok(None)
+}
+
+async fn client_groups(
+    client: &ControllerClient,
+    gate: &dyn Gate,
+    site: &str,
+    target: &str,
+    add: &[String],
+    remove: &[String],
+) -> Result<Done, ControllerError> {
+    let groups = raw_groups(client, site).await?;
+    let mut puts = Vec::new();
+    for (ids, adding) in [(add, true), (remove, false)] {
+        for id in ids {
+            let g = Some(only(&groups, "id", id, "client group")?)
+                .filter(|g| g.get("type").and_then(Value::as_str) == Some(CLIENTS))
+                .ok_or_else(|| ControllerError::new(code::NOT_FOUND, "a client group isn't there"))?;
+            if let Some(next) = delta(g, "members", target, adding)? {
+                puts.push((id.clone(), next));
+            }
+        }
+    }
+    let partial = put_all(client, gate, &puts, |id| group_path(site, Some(id))).await?;
+    let after = raw_groups(client, site)
+        .await
+        .and_then(|after| shows(&after, "id", "members", target, add, remove));
+    Ok(Done::read_back(None, after, partial))
+}
+
+async fn raw_tags(client: &ControllerClient, site: &str) -> Result<Vec<Value>, ControllerError> {
+    let p = super::read::tags_path(site, None);
+    match client.get::<Vec<Value>>(&p, MAX_META_BYTES).await {
+        Ok(l) => Ok(l),
+        Err(e) if e.code == code::NOT_FOUND => Err(ControllerError::new(
+            code::INCOMPATIBLE,
+            "this controller has no device tags",
+        )),
+        Err(e) => Err(e),
+    }
+}
+
+async fn device_tags(
+    client: &ControllerClient,
+    gate: &dyn Gate,
+    site: &str,
+    target: &str,
+    add: &[String],
+    remove: &[String],
+) -> Result<Done, ControllerError> {
+    let tags = raw_tags(client, site).await?;
+    let mut puts = Vec::new();
+    for (ids, adding) in [(add, true), (remove, false)] {
+        for id in ids {
+            let t = only(&tags, "_id", id, "device tag")?;
+            let current = members(t, "member_device_macs")?;
+            if current.iter().any(|m| m == target) != adding {
+                if adding && current.len() >= MAX_GROUP_MEMBERS {
+                    return Err(ControllerError::new(
+                        code::INVALID,
+                        "device tag membership is full",
+                    ));
+                }
+                let name = t["name"]
+                    .as_str()
+                    .filter(|n| !n.is_empty())
+                    .ok_or_else(|| ControllerError::new(code::INCOMPATIBLE, "device tag has no name"))?;
+                let (a, r) = if adding {
+                    (vec![target], vec![])
+                } else {
+                    (vec![], vec![target])
+                };
+                puts.push((
+                    id.clone(),
+                    json!({"name": name, "device_mac_additions": a, "device_mac_removals": r}),
+                ));
+            }
+        }
+    }
+    let partial = put_all(client, gate, &puts, |id| super::read::tags_path(site, Some(id))).await?;
+    let after = raw_tags(client, site)
+        .await
+        .and_then(|after| shows(&after, "_id", "member_device_macs", target, add, remove));
+    Ok(Done::read_back(None, after, partial))
+}
+
+async fn create(
+    client: &ControllerClient,
+    gate: &dyn Gate,
+    site: &str,
+    kind: GroupKind,
+    name: &str,
+) -> Result<Done, ControllerError> {
+    let exists = || {
+        ControllerError::new(
+            code::INVALID,
+            "an object of this name exists; bind it explicitly instead",
+        )
+    };
+    match kind {
+        GroupKind::ClientGroup => {
+            let named = |gs: &[Value]| {
+                gs.iter()
+                    .filter(|g| g.get("name").and_then(Value::as_str) == Some(name))
+                    .filter_map(|g| g.get("id").and_then(Value::as_str).map(str::to_owned))
+                    .collect::<Vec<_>>()
+            };
+            if !named(&raw_groups(client, site).await?).is_empty() {
+                return Err(exists());
+            }
+            let r = send(
+                client,
+                gate,
+                Method::POST,
+                &group_path(site, None),
+                &json!({ "name": name, "type": CLIENTS, "members": [] }),
+            )
+            .await?;
+            let created = r
+                .get("id")
+                .and_then(Value::as_str)
+                .filter(|i| is_object_id(i))
+                .map(str::to_owned);
+            // Only the id the reply gave: an object of that name could be another's.
+            let after = raw_groups(client, site)
+                .await
+                .map(|gs| created.as_ref().is_some_and(|c| named(&gs).contains(c)));
+            Ok(Done::read_back(created, after, None))
+        }
+        GroupKind::DeviceTag => {
+            let named = |ts: &[Value]| {
+                ts.iter()
+                    .filter(|t| t.get("name").and_then(Value::as_str) == Some(name))
+                    .filter_map(|t| t.get("_id").and_then(Value::as_str).map(str::to_owned))
+                    .collect::<Vec<_>>()
+            };
+            if !named(&raw_tags(client, site).await?).is_empty() {
+                return Err(exists());
+            }
+            let r = send(
+                client,
+                gate,
+                Method::POST,
+                &super::read::tags_path(site, None),
+                &json!({ "name": name, "member_device_macs": [] }),
+            )
+            .await?;
+            let created = r
+                .get("_id")
+                .and_then(Value::as_str)
+                .filter(|i| is_object_id(i))
+                .map(str::to_owned);
+            let after = raw_tags(client, site)
+                .await
+                .map(|ts| created.as_ref().is_some_and(|c| named(&ts).contains(c)));
+            Ok(Done::read_back(created, after, None))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn w(op: WriteOp) -> ControllerWrite {
+        ControllerWrite {
+            id: "w1".into(),
+            generation: "g1".into(),
+            site: "s1".into(),
+            op,
+        }
+    }
+
+    #[test]
+    fn writes_are_checked_before_anything_is_sent() {
+        let ok = w(WriteOp::SetClientGroups {
+            mac: "aa:bb:cc:dd:ee:01".into(),
+            add: vec!["g1".into()],
+            remove: vec![],
+        });
+        assert!(check(&ok).is_ok());
+        for bad in [
+            WriteOp::SetClientGroups {
+                mac: "AA:bb:cc:dd:ee:01".into(),
+                add: vec!["g1".into()],
+                remove: vec![],
+            },
+            WriteOp::SetClientGroups {
+                mac: "aa:bb:cc:dd:ee:01".into(),
+                add: vec!["g1".into()],
+                remove: vec!["g1".into()],
+            },
+            WriteOp::SetDeviceTags {
+                mac: "aa:bb:cc:dd:ee:01".into(),
+                add: vec![],
+                remove: vec![],
+            },
+            WriteOp::CreateGroup {
+                kind: GroupKind::ClientGroup,
+                name: "Kids".into(),
+            },
+            WriteOp::RenameClient {
+                mac: "aa:bb:cc:dd:ee:01".into(),
+                name: "a\nb".into(),
+            },
+        ] {
+            assert_eq!(check(&w(bad.clone())).unwrap_err().code, code::INVALID, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn deltas_keep_other_members_and_fields() {
+        let g =
+            json!({"id": "g1", "name": "x", "type": "CLIENTS", "members": ["AA:BB:CC:DD:EE:02"], "extra": 1});
+        let next = delta(&g, "members", "aa:bb:cc:dd:ee:01", true).unwrap().unwrap();
+        assert_eq!(next["members"], json!(["AA:BB:CC:DD:EE:02", "aa:bb:cc:dd:ee:01"]));
+        assert_eq!(next["extra"], 1);
+        assert!(
+            delta(&next, "members", "aa:bb:cc:dd:ee:01", true)
+                .unwrap()
+                .is_none(),
+            "already a member"
+        );
+        let back = delta(&next, "members", "aa:bb:cc:dd:ee:02", false)
+            .unwrap()
+            .unwrap();
+        assert_eq!(back["members"], json!(["aa:bb:cc:dd:ee:01"]));
+    }
+
+    /// A member list that isn't read whole is never put back: adding to a missing or malformed
+    /// one would drop every member it failed to show.
+    #[test]
+    fn deltas_need_the_whole_member_list() {
+        let mac = "aa:bb:cc:dd:ee:01";
+        for g in [
+            json!({"id": "g1"}),
+            json!({"id": "g1", "members": null}),
+            json!({"id": "g1", "members": "aa:bb:cc:dd:ee:02"}),
+            json!({"id": "g1", "members": ["aa:bb:cc:dd:ee:02", 7]}),
+            json!({"id": "g1", "members": ["aa:bb:cc:dd:ee:02", "not-a-mac"]}),
+        ] {
+            for add in [true, false] {
+                assert_eq!(
+                    delta(&g, "members", mac, add).unwrap_err().code,
+                    code::INCOMPATIBLE,
+                    "{g} {add}"
+                );
+            }
+        }
+        let list = [
+            json!({"id": "g1", "members": []}),
+            json!({"id": "g1", "members": []}),
+        ];
+        assert_eq!(
+            only(&list, "id", "g1", "client group").unwrap_err().code,
+            code::INCOMPATIBLE
+        );
+        assert_eq!(
+            only(&list, "id", "g2", "client group").unwrap_err().code,
+            code::NOT_FOUND
+        );
+        // A read-back that can't show the member list can't verify a removal.
+        let after = [json!({"id": "g1"})];
+        assert!(shows(&after, "id", "members", mac, &[], &["g1".into()]).is_err());
+    }
+
+    /// A read-back that lists a group twice verifies nothing, whichever copy comes first; one
+    /// that doesn't list it shows it without the member.
+    #[test]
+    fn a_group_listed_twice_verifies_nothing() {
+        let mac = "aa:bb:cc:dd:ee:01";
+        let twice = [
+            json!({"id": "g1", "members": [mac]}),
+            json!({"id": "g1", "members": []}),
+        ];
+        assert!(shows(&twice, "id", "members", mac, &["g1".into()], &[]).is_err());
+        assert!(shows(&twice, "id", "members", mac, &[], &["g1".into()]).is_err());
+        assert!(shows(&[], "id", "members", mac, &[], &["g1".into()]).unwrap());
+        assert!(!shows(&[], "id", "members", mac, &["g1".into()], &[]).unwrap());
+    }
+
+    /// A full group takes no one more; removing, or adding one already there, still works.
+    #[test]
+    fn a_full_group_takes_no_one_more() {
+        let full: Vec<String> = (0..MAX_GROUP_MEMBERS)
+            .map(|i| {
+                format!(
+                    "aa:bb:cc:{:02x}:{:02x}:{:02x}",
+                    i >> 16 & 0xff,
+                    i >> 8 & 0xff,
+                    i & 0xff
+                )
+            })
+            .collect();
+        let g = json!({"id": "g1", "members": full});
+        let e = delta(&g, "members", "ff:ff:ff:ff:ff:ff", true).unwrap_err();
+        assert_eq!(e.code, code::INVALID);
+        assert!(delta(&g, "members", &full[0], true).unwrap().is_none());
+        let less = delta(&g, "members", &full[0], false).unwrap().unwrap();
+        assert_eq!(less["members"].as_array().unwrap().len(), MAX_GROUP_MEMBERS - 1);
+    }
+}

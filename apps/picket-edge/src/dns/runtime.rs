@@ -135,16 +135,6 @@ pub fn limit_warnings(cfg: &EdgeConfig) -> Vec<String> {
             shared::GROUP_UPSTREAMS,
         );
     }
-    count(
-        "firewall.always_reachable".into(),
-        cfg.firewall.always_reachable.len(),
-        shared::FIREWALL_NETS,
-    );
-    count(
-        "firewall.exempt_sources".into(),
-        cfg.firewall.exempt_sources.len(),
-        shared::FIREWALL_NETS,
-    );
     // The helper refuses more interfaces outright (`picket-edge-helper` rules).
     for (what, n) in [
         ("firewall.interfaces", cfg.firewall.interfaces.len()),
@@ -316,6 +306,27 @@ fn clamp_u32(v: u32, r: RangeInclusive<u32>) -> u32 {
 }
 
 /// The listener limits, clamped into range.
+/// A `dns` listener kept past its config on a held port, bound again at `at` after a restart
+/// (`listeners::RetainedDns`): plain DNS, default limits.
+pub fn retained_spec(id: &str, bind_text: &str, at: SocketAddr, interfaces: &[String]) -> ListenerSpec {
+    ListenerSpec {
+        id: id.into(),
+        proto: ListenerProto::Dns,
+        bind: Some(at),
+        bind_text: bind_text.to_owned(),
+        interfaces: interfaces
+            .iter()
+            .take(bounds::MAX_LISTENER_INTERFACES)
+            .cloned()
+            .collect(),
+        tls: None,
+        api: false,
+        ips: Vec::new(),
+        limits: sane_limits(&ListenerLimits::default()),
+        managed: None,
+    }
+}
+
 pub fn sane_limits(l: &ListenerLimits) -> ListenerLimits {
     let d = ListenerLimits::default();
     ListenerLimits {
@@ -482,10 +493,10 @@ impl DnsRuntime {
         let mut profiles = HashMap::new();
         for (id, p) in &cfg.profiles {
             let mut sk = 0usize;
-            let admission = clients.admission(&p.admitted_sources, &mut sk);
+            let admission = super::profiles::Admission::of(&p.admitted_sources, &mut sk);
             if sk > 0 {
                 warnings.push(format!(
-                    "profile {id}: {sk} admitted_sources entr(ies) name no range, MAC or client"
+                    "profile {id}: {sk} admitted_sources entr(ies) are neither a range nor a MAC"
                 ));
             }
             let mut zones = ZoneTrie::default();

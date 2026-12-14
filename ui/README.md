@@ -174,7 +174,7 @@ shows up in the UI after this step without UI code.
   this browser gets the new root; a `200` naming the same root says nothing changed. The warning
   and the done alert say devices fail as soon as their edge re-issues, and, with `web.tls`
   managed, that this browser loses the page on its next connection (install the root now, or get
-  it over `web.http_port`). No other settings form sends the zones, and "Keep my changes" never
+  it over `downloads.http_port`). No other settings form sends the zones, and "Keep my changes" never
   merges them.
 - Config export and restore: one export and one restore at a time (`409`), a document of at most
   1 GiB (`413`; a larger file is refused before it is sent), room on the data disk (`507`), and
@@ -267,3 +267,27 @@ mocked as intents, resolved from those captured layers, in `src/test/lookup-core
 and feeds (#70) in `src/test/feed-core.ts`, from this release's defaults, the captured download
 modules and the feed presets. Tests of the "not available yet" mechanism register
 endpoints and series for themselves (`src/test/registry.ts`).
+
+## Explore UniFi in the demo
+
+Run `npm run demo` from `ui/`. The demo simulates the controller and keeps
+edits in memory until the server restarts. Use sample values only.
+
+- In **Client Devices**, compare the workstation and VMs on port 7 with
+  the Kids console on port 5. The Family laptop has conflicting groups.
+  Remove Work to see the effect on its DNS access.
+- In **Alerts**, open the security alert for the console and
+  `telemetry.badcdn.example`. Its first matching query was 48 hours before
+  the alert. Select **Compare current location** to see the saved port
+  beside the latest report for that MAC. The original port stays with the
+  alert even if the controller reports a different location.
+- In **Networks**, try assigning a profile to Lab, preview the affected
+  sensor, then check the Home network's IPv4 and IPv6 results.
+- In **UniFi Devices**, compare the new access point awaiting adoption
+  with the gateway's tag and destination checks.
+- In **Profiles**, open Default to review block bundles, blocked replies
+  and assignments across both edges. The edge filter limits the list
+  counts. Edits still affect every assignment of the shared profile.
+  Cabin is offline and has not confirmed activation. Office is a standalone edge.
+- In **Controller settings**, turn writes off to try read-only access.
+  Demo writes simulate immediate verification. They never reach UniFi.

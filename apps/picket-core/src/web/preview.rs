@@ -113,56 +113,17 @@ fn selection_model(current: &Model, cfg: &EdgeConfig) -> Model {
         })
         .collect();
     m.profiles.clear();
-    m.networks.clear();
     for (id, p) in &cfg.profiles {
-        let admitted_sources = published_sources(&mut m, id, &p.admitted_sources);
         m.profiles.insert(
             id.clone(),
             crate::config::model::ProfileDef {
                 id: id.clone(),
-                admitted_sources,
                 edge: p.clone(),
                 ..Default::default()
             },
         );
     }
     m
-}
-
-/// A published profile's admitted sources as references again, as far as the edge reads them
-/// (`Clients::admission`, at most [`picket_api::edge_limits::PROFILE_SOURCES`]): its ranges and
-/// MACs as a network of its own (an id no stored network can have), its client names as client
-/// entries, and anything else left out, as the edge leaves it out.
-fn published_sources(
-    m: &mut Model,
-    profile: &str,
-    sources: &[String],
-) -> Vec<crate::config::model::SourceRef> {
-    use crate::config::model::{NetworkDef, SourceRef};
-    let sources = &sources[..sources.len().min(picket_api::edge_limits::PROFILE_SOURCES)];
-    let id = format!("published:{profile}");
-    let mut refs = Vec::new();
-    let mut entries = Vec::new();
-    for s in sources {
-        if crate::config::networks::parse_entry(s).is_some() {
-            entries.push(s.clone());
-        } else if m.clients.iter().any(|c| &c.name == s) {
-            refs.push(SourceRef::Client(s.clone()));
-        }
-    }
-    if !entries.is_empty() {
-        m.networks.insert(
-            id.clone(),
-            NetworkDef {
-                id: id.clone(),
-                name: id.clone(),
-                entries,
-                system: false,
-            },
-        );
-        refs.insert(0, SourceRef::Network(id));
-    }
-    refs
 }
 
 fn unavailable(message: impl Into<String>) -> ApiError {
@@ -923,6 +884,8 @@ fn evaluate(
             ip,
             names: client.into_iter().collect(),
             tags,
+            identity_known: true,
+            tags_known: true,
         },
     );
     if is_proposed {
@@ -975,14 +938,27 @@ fn evaluate(
             "Source address is unknown: supply address for source-dependent selection and modifiers".into(),
         );
     }
-    if admission_unknown {
+    // An integrated edge chooses the profile, `$client` and `$ctag` by its UniFi assignment from
+    // the network and MAC it verifies on ingress, which an offline preview can't establish; its
+    // client entries, default profile and admitted sources don't apply.
+    let integrated = cfg.unifi.site.is_some();
+    if admission_unknown || integrated {
         out.selection.profile = None;
-        out.selection.reason = "unknown_address".into();
+        out.selection.reason = if integrated {
+            "unifi_assignment"
+        } else {
+            "unknown_address"
+        }
+        .into();
         out.selection.client = None;
         out.outcome = PreviewOutcome::Unknown;
         out.response = PreviewResponse::UnknownAdmission;
         out.sample_returned = None;
-        ev.unknown("The missing source address can admit an earlier profile; profile selection and its decision are unknown");
+        ev.unknown(if integrated {
+            "This edge chooses profiles from its UniFi assignment by the network and MAC it verifies on ingress; profile selection and its decision are unknown"
+        } else {
+            "The missing source address can admit an earlier profile; profile selection and its decision are unknown"
+        });
         return Ok(ev.finish(out));
     }
     let Some(p) = out.selection.profile.as_ref().and_then(|id| cfg.profiles.get(id)) else {
@@ -1411,6 +1387,8 @@ mod tests {
             ip: "192.0.2.20".parse().ok(),
             names: vec![],
             tags: vec![],
+            identity_known: true,
+            tags_known: true,
         };
         let mut ev = Evaluator::new(&c, &entries, &caches, &model, BTreeMap::new(), true, ctx);
         let profile = picket_api::edge_config::Profile {

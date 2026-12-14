@@ -2422,6 +2422,38 @@ async fn rate_limits_refuse_without_logging() {
     env.shutdown().await;
 }
 
+/// Two routed sources without a MAC in one client's range keep their own limits: the first
+/// spending its burst leaves the second's whole.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn routed_sources_in_one_range_are_limited_apart() {
+    let up = FakeUpstream::plain(ok_upstream()).await;
+    let mut cfg = one_upstream(&up, "udp");
+    cfg["clients"] = json!([{"name": "Branch", "source_ips": ["10.20.0.0/16"]}]);
+    cfg["limits"] = json!({"client_qps": 1, "client_inflight": 64});
+    let env = start(cfg, |_| {}).await;
+    let edge = env.edge();
+    let a: std::net::SocketAddr = "10.20.1.5:53000".parse().unwrap();
+    let b: std::net::SocketAddr = "10.20.2.5:53000".parse().unwrap();
+    // Burst = max(5 × qps, 300) = 300.
+    for i in 0..300 {
+        assert!(
+            picket_edge::dns::pipeline::admit_early(edge, a).is_ok(),
+            "query {i}"
+        );
+    }
+    assert!(
+        picket_edge::dns::pipeline::admit_early(edge, a).is_err(),
+        "a's burst is spent"
+    );
+    for i in 0..8 {
+        assert!(
+            picket_edge::dns::pipeline::admit_early(edge, b).is_ok(),
+            "b's query {i}"
+        );
+    }
+    env.shutdown().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn panics_in_a_query_task_answer_servfail() {
     struct Boom;
@@ -2889,6 +2921,35 @@ async fn interfaces_drop_udp_from_other_interfaces() {
     assert!(udp(env.dns(), &Q::new("x.example", 1).bytes()).await.is_none());
     assert!(env.edge().metrics.snapshot().rejected >= 1);
     assert_eq!(up.count(), 0);
+    env.shutdown().await;
+}
+
+/// A listener probe proves TCP as a redirected client meets it: a listener whose `interfaces`
+/// refuse connections to its address answers the probe's UDP test query (that one is let through
+/// whatever is listed) and accepts the TCP connection, yet isn't proven.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_listener_probe_needs_a_tcp_answer_not_just_a_connection() {
+    let up = FakeUpstream::plain(ok_upstream()).await;
+    let mut cfg = one_upstream(&up, "udp");
+    cfg["listeners"] = json!([
+        {"id": "lan-dns", "proto": "dns", "bind": "127.0.0.1:0", "interfaces": ["no-such-if0"]},
+        {"id": "open", "proto": "dns", "bind": "127.0.0.1:0"},
+    ]);
+    let env = start(cfg, |_| {}).await;
+    let edge = Arc::clone(env.edge());
+    assert!(wait_until(T, || !edge.dns.listeners.local_addrs("open").is_empty()).await);
+    let open = env.addr("open");
+    let mut proven = false;
+    let end = std::time::Instant::now() + T;
+    while !proven && std::time::Instant::now() < end {
+        proven = picket_edge::dns::pipeline::probe_listener(&edge, open).await;
+        if !proven {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    }
+    assert!(proven, "the unrestricted listener answers over UDP and TCP");
+    assert!(!picket_edge::dns::pipeline::probe_listener(&edge, env.addr("lan-dns")).await);
+    assert_eq!(up.count(), 0, "the test query is answered by the edge itself");
     env.shutdown().await;
 }
 
@@ -5329,5 +5390,218 @@ async fn an_answer_the_firewall_refuses_is_a_servfail_that_says_why() {
         "{:?}",
         env.q_records()
     );
+    env.shutdown().await;
+}
+
+/// A standalone edge's kept records carry the key it counts each device's limits and holds its
+/// temporary allows by (#729): devices with their own MACs in one client's shared range stay
+/// distinct devices, and so do routed sources without a MAC there: the range names them and
+/// chooses their profile but never makes them one device. Standalone records carry no `$ctag`
+/// values.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn records_carry_the_device_key_the_edge_counts_by() {
+    use picket_api::logs::Proto;
+    use picket_edge::dns::pipeline::{self, Admitted, Inbound};
+    use picket_edge::neighbours::Change;
+    let up = FakeUpstream::plain(ok_upstream()).await;
+    let mut cfg = one_upstream(&up, "udp");
+    cfg["clients"] = json!([{"name": "Shared lab", "source_ips": ["10.9.0.0/24"]}]);
+    let env = start_with_core(MockCore::start().await, cfg).await;
+    let edge = Arc::clone(env.edge());
+    edge.neighbours.apply(&[
+        Change::Upsert {
+            ip: "10.9.0.2".parse().unwrap(),
+            mac: [0x02, 0, 0, 0, 0, 0x31],
+        },
+        Change::Upsert {
+            ip: "10.9.0.3".parse().unwrap(),
+            mac: [0x02, 0, 0, 0, 0, 0x32],
+        },
+    ]);
+    for (from, name) in [
+        ("10.9.0.2", "first.example"),
+        ("10.9.0.3", "second.example"),
+        ("10.9.0.4", "bare.example"),
+        ("10.9.0.5", "other.example"),
+    ] {
+        let msg = Q::new(name, 1).bytes();
+        let out = pipeline::serve(
+            &edge,
+            Inbound {
+                msg: &msg,
+                client: std::net::SocketAddr::new(from.parse().unwrap(), 53_000),
+                ingress: None,
+                local: None,
+                listener: "lan-dns",
+                udp_payload: 1232,
+                proto: Proto::Udp,
+                named_profile: None,
+                extension: false,
+                internal: false,
+                admitted: Admitted::Here,
+            },
+        )
+        .await;
+        assert_eq!(parse(&out.reply.expect("a reply")).rcode, 0, "{name}");
+    }
+    let first = env.q_record("first.example").await;
+    let second = env.q_record("second.example").await;
+    let bare = env.q_record("bare.example").await;
+    let other = env.q_record("other.example").await;
+    assert_eq!(first["device_key"], "mac:02:00:00:00:00:31", "{first}");
+    assert_eq!(second["device_key"], "mac:02:00:00:00:00:32", "{second}");
+    assert_eq!(bare["device_key"], "addr:10.9.0.4", "{bare}");
+    assert_eq!(other["device_key"], "addr:10.9.0.5", "{other}");
+    assert_eq!(first["device"], second["device"], "one client names both");
+    assert_eq!(bare["device"], "Shared lab", "{bare}");
+    assert_eq!(other["device"], "Shared lab", "{other}");
+    for r in [&first, &second, &bare, &other] {
+        assert!(r.get("ctags").is_none(), "{r}");
+    }
+    env.shutdown().await;
+}
+
+/// A listener kept on a held port survives a restart: `state.json` keeps the held ports and the
+/// listeners kept on them, and the edge binds them again at start, so a port-53 redirect that
+/// still reaches the old port keeps getting answers until it reaches the replacement. While no
+/// helper can prove the replacement reached, the old port stays held.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_retained_listener_is_bound_again_after_a_restart() {
+    let up = FakeUpstream::plain(ok_upstream()).await;
+    // Hold the old listener's port through the first bind attempt.
+    let blocker = {
+        let b: [u8; 3] = rand::random();
+        let ip = std::net::Ipv4Addr::new(127, b[0].max(1), b[1], b[2].max(2));
+        std::net::UdpSocket::bind((ip, 0)).unwrap()
+    };
+    let old = blocker.local_addr().unwrap();
+    let core = MockCore::start().await;
+    let d = dirs();
+    std::fs::create_dir_all(&d.data).unwrap();
+    std::fs::write(
+        d.data.join("state.json"),
+        serde_json::to_vec(&json!({
+            "dns_held_targets": [old],
+            "dns_retained": [{"id": "old-dns", "bind": "127.0.0.1:0", "local": [old.to_string()], "interfaces": []}],
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    write_edge_json(&d.config, Some(&core), json!({}));
+    // An integrated config whose network checks its redirect, with the replacement listener.
+    let mut cfg = one_upstream(&up, "udp");
+    cfg["listeners"] = json!([{"id": "lan-dns", "proto": "dns", "bind": "127.0.0.1:0"}]);
+    cfg["unifi"] = json!({"site": "s1", "networks": [{"network": "n1", "redirect": "check"}]});
+    core.set_config(&cfg);
+    let r = service::start(
+        Options {
+            config: Some(d.config.clone()),
+            data_dir: Some(d.data.clone()),
+            runtime_dir: d.run.clone(),
+        },
+        tuning(&d),
+        |_| {},
+    )
+    .await
+    .unwrap();
+    let edge = Arc::clone(&r.edge);
+    assert!(
+        wait_until(T, || edge.state.get().ready_version.is_some()).await,
+        "the config went live"
+    );
+    assert!(edge.dns.listeners.retained().await.is_empty());
+    assert_eq!(edge.state.get().dns_retained.len(), 1);
+    drop(blocker);
+    edge.dns.listeners.wake.notify_one();
+    tokio::time::timeout(T, async {
+        while edge.dns.listeners.retained().await.is_empty() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        edge.dns.listeners.retained().await,
+        vec![("old-dns".to_owned(), vec![old])],
+        "bound again on its port"
+    );
+    assert!(
+        udp(old, &Q::new("x.example", 1).bytes()).await.is_some(),
+        "the old port answers"
+    );
+    let new = edge.dns.listeners.local_addrs("lan-dns")[0];
+    assert_ne!(new.port(), old.port());
+    // No helper proves the redirect reaches the replacement: the old port stays held.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(edge.dns.listeners.held_targets(), vec![old]);
+    assert_eq!(edge.state.get().dns_held_targets, vec![old]);
+    assert!(udp(old, &Q::new("x.example", 1).bytes()).await.is_some());
+    r.shutdown().await;
+}
+
+/// A `dns` listener a config moves off a port a proven redirect still reaches keeps answering
+/// there until the redirect reaches its replacement (#729 §5); then it closes. A port no
+/// redirect holds closes with its config as before.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_moved_listener_serves_its_held_port_until_the_replacement_is_proven() {
+    let up = FakeUpstream::plain(ok_upstream()).await;
+    let mut cfg = one_upstream(&up, "udp");
+    cfg["listeners"] = json!([{"id": "lan-dns", "proto": "dns", "bind": "127.0.0.1:0"}]);
+    let env = start(cfg.clone(), |_| {}).await;
+    let edge = Arc::clone(env.edge());
+    let old = env.addr("lan-dns");
+    assert!(wait_until(T, || edge.state.get().ready_version.is_some()).await);
+    // The redirect is proven to reach the old port.
+    edge.dns.listeners.hold_targets(vec![old]);
+    let mut c = cfg.clone();
+    c["listeners"] = json!([
+        {"id": "lan-dns2", "proto": "dns", "bind": "127.0.0.1:0"},
+        {"id": "dns-v6", "proto": "dns", "bind": format!("[::1]:{}", old.port())}
+    ]);
+    env.set_config(&c).await;
+    assert!(
+        wait_until(T, || edge
+            .dns
+            .listeners
+            .status()
+            .iter()
+            .any(|s| s.id == "lan-dns2"))
+        .await
+    );
+    let new = env.addr("lan-dns2");
+    assert_ne!(new, old);
+    assert_eq!(udp_q(new, &Q::new("x.example", 1)).await.rcode, 0);
+    assert_eq!(
+        udp_q(old, &Q::new("x.example", 1)).await.rcode,
+        0,
+        "the old port still answers"
+    );
+    assert_eq!(edge.dns.listeners.retained().await.len(), 1);
+    // Still held: nothing to release.
+    assert_eq!(edge.dns.listeners.release_unheld().await, 0);
+    // The redirect now reaches the new port: the old listener closes.
+    edge.dns.listeners.hold_targets(vec![new]);
+    assert_eq!(edge.dns.listeners.release_unheld().await, 1);
+    assert!(
+        udp(old, &Q::new("x.example", 1).bytes()).await.is_none(),
+        "retired"
+    );
+    assert_eq!(udp_q(new, &Q::new("x.example", 1)).await.rcode, 0);
+    // Unheld: a move closes the old listener with its config.
+    let mut c2 = cfg.clone();
+    c2["listeners"] = json!([{"id": "lan-dns3", "proto": "dns", "bind": "127.0.0.1:0"}]);
+    edge.dns.listeners.hold_targets(vec![]);
+    env.set_config(&c2).await;
+    assert!(
+        wait_until(T, || edge
+            .dns
+            .listeners
+            .status()
+            .iter()
+            .any(|s| s.id == "lan-dns3"))
+        .await
+    );
+    assert!(udp(new, &Q::new("x.example", 1).bytes()).await.is_none());
+    assert!(edge.dns.listeners.retained().await.is_empty());
     env.shutdown().await;
 }

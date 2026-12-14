@@ -30,7 +30,7 @@
 use std::collections::HashMap;
 use std::net::IpAddr;
 
-use picket_api::helper::sets;
+use picket_api::helper::{IfName, sets};
 
 use crate::neighbours::Mac;
 
@@ -84,6 +84,11 @@ pub struct FwKey {
     pub set: SetId,
     pub src: Option<IpAddr>,
     pub dst: IpAddr,
+    /// For a per-device key: the protected interface the source is verified on. Only traffic
+    /// arriving there matches the entry, so the same address on another network never gets it.
+    /// `None` on a per-device key only names "on whichever interface it was granted"
+    /// ([`crate::bypass::allow_keys`]): such a key is never sent.
+    pub ingress: Option<IfName>,
 }
 
 impl FwKey {
@@ -93,7 +98,24 @@ impl FwKey {
             src: self.src,
             dst: self.dst,
             timeout_s,
+            ingress: self.ingress,
         }
+    }
+
+    /// The key without its interface, as [`crate::bypass::allow_keys`] names it.
+    pub fn unscoped(&self) -> FwKey {
+        FwKey {
+            ingress: None,
+            ..*self
+        }
+    }
+
+    /// Whether `self` is `k`, or names it without an interface.
+    pub fn covers(&self, k: &FwKey) -> bool {
+        self.set == k.set
+            && self.src == k.src
+            && self.dst == k.dst
+            && self.ingress.is_none_or(|i| k.ingress == Some(i))
     }
 }
 
@@ -618,6 +640,7 @@ mod tests {
         let src: IpAddr = "192.168.1.5".parse().unwrap();
         let pair = |dst: &str| FwKey {
             set: SetId::P4,
+            ingress: IfName::new("br0"),
             src: Some(src),
             dst: dst.parse().unwrap(),
         };
@@ -646,6 +669,7 @@ mod tests {
     fn k(dst: &str) -> FwKey {
         FwKey {
             set: SetId::P4,
+            ingress: IfName::new("br0"),
             src: Some("192.168.1.10".parse().unwrap()),
             dst: dst.parse().unwrap(),
         }

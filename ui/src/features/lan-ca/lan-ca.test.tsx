@@ -9,11 +9,10 @@ import { act, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { mockApi, mutations } from "@/test/mock-api";
 import { renderApp } from "@/test/render";
-import { capturedSettings } from "@/test/core-w5";
 import { captureDownloads } from "@/test/downloads";
 import type { SettingsView } from "@/api/types";
 import { browserEffect, pemFingerprint, recoverySteps, rootCertificate, rotationSteps, uncoveredNames, wayBackText, webCertificate } from "./rotation";
-import { FRESH, ROTATING, T, lancaEvent, socket, withWeb, type Rec } from "./testing";
+import { bootstrap, FRESH, ROTATING, T, lancaEvent, socket, withWeb, type Rec } from "./testing";
 
 /** A certificate as PEM (its bytes needn't parse: the page takes the fingerprint of what the PEM holds). */
 const DER = Buffer.from("a root certificate, for the test's purposes");
@@ -23,24 +22,25 @@ const PEM_FINGERPRINT = `SHA256:${createHash("sha256").update(DER).digest("hex")
 const OTHER_PEM = `-----BEGIN CERTIFICATE-----\n${Buffer.from("another root").toString("base64")}\n-----END CERTIFICATE-----\n`;
 
 /** Core after the change: the captured rotating view, its root the one `PEM` is. */
-const rotatedTo = (web: Rec = {}): SettingsView => withWeb({ ...ROTATING, lanca: { ...ROTATING.lanca, fingerprint: PEM_FINGERPRINT } }, web);
+const rotatedTo = (web: Rec = {}): SettingsView => withWeb({ ...ROTATING, lanca: { ...ROTATING.lanca, pem: PEM, fingerprint: PEM_FINGERPRINT } }, web);
 
-/** A core that rotates on PUT and serves its root as PEM (`pem`: what `/lanca/ca.pem` answers; null for no answer). */
+/** A core that rotates on PUT and serves its root as PEM in the settings response. */
 function rotatingCore({ web = {}, pem = PEM }: { web?: Rec; pem?: string | null } = {}) {
   let state: SettingsView = withWeb(FRESH, web);
   const served = { pem };
+  const answer = () => ({ ...state, lanca: { ...state.lanca, pem: served.pem ?? "" } });
   const api = mockApi([
-    { method: "GET", path: "/settings", pure: true, body: () => state },
+    bootstrap,
+    { method: "GET", path: "/settings", pure: true, body: answer },
     {
       method: "PUT",
       path: "/settings",
       refuses: true,
       body: () => {
         state = rotatedTo(web);
-        return state;
+        return answer();
       },
     },
-    { method: "GET", path: "/lanca/ca.pem", body: () => served.pem ?? "" },
   ]);
   return { ...api, served };
 }
@@ -66,7 +66,7 @@ describe("what a zones change does to this browser, by core's web certificate", 
   it("the new root can't be installed beforehand, and the steps say so instead of promising a download", () => {
     const steps = rotationSteps(FRESH.settings.web).join(" ");
     expect(steps).toMatch(/can't be installed beforehand, since core makes it with this change/);
-    expect(steps).toMatch(/this page fetches it the moment core answers and keeps it/);
+    expect(steps).toMatch(/this page keeps the new root from the response for you to save and install/);
     expect(steps).not.toMatch(/download it on this page/);
   });
 
@@ -75,25 +75,25 @@ describe("what a zones change does to this browser, by core's web certificate", 
     expect(none).toHaveLength(3);
     expect(none[0]).toMatch(/accept the browser's certificate warning once/);
     expect(none[0]).toMatch(/no HSTS header/);
-    expect(none[1]).toMatch(/plain-HTTP port is not set \(web\.http_port\)/);
+    expect(none[1]).toMatch(/plain-HTTP port is not set \(downloads\.http_port\)/);
     expect(none[2]).toMatch(/lanca\/ca\.crt in core's data directory/);
-    const set = recoverySteps({ tls: "managed", http_port: 8080 }, "/lanca/ca.crt");
-    expect(set[1]!.link).toEqual({ href: `http://${window.location.hostname}:8080/lanca/ca.crt`, label: "plain-HTTP port 8080" });
+    const set = recoverySteps({ tls: "managed", downloads_http: "http://downloads.example:8080" }, "/lanca/ca.crt");
+    expect(set[1]!.link).toEqual({ href: `http://downloads.example:8080/lanca/ca.crt`, label: "plain-HTTP port 8080" });
     // Not affected: nothing to recover from.
     expect(recoverySteps({ tls: "file" }, "/lanca/ca.crt")).toEqual([]);
-    expect(recoverySteps({ tls: "off", http_port: 8080 }, "/lanca/ca.crt")).toEqual([]);
+    expect(recoverySteps({ tls: "off", downloads_http: "http://downloads.example:8080" }, "/lanca/ca.crt")).toEqual([]);
   });
 
   it("the page states the effect and the ways back before anything is confirmed, and again in the confirmation", async () => {
     const user = userEvent.setup();
-    const { calls } = rotatingCore({ web: { http_port: 8080 } });
+    const { calls } = rotatingCore();
     renderApp("/lan-ca");
     const note = await screen.findByTestId("lanca-browser", undefined, T);
     expect(note).toHaveTextContent("If this browser loses this page");
     expect(note).toHaveTextContent(/web\.tls is managed/);
     const ways = within(note).getByRole("list", { name: "Ways back in" });
     expect(within(ways).getAllByRole("listitem")).toHaveLength(3);
-    expect(within(ways).getByRole("link", { name: "plain-HTTP port 8080" })).toHaveAttribute("href", `http://${window.location.hostname}:8080/lanca/ca.crt`);
+    expect(within(ways).getByRole("link", { name: "plain-HTTP port 8080" })).toHaveAttribute("href", `http://downloads.example:8080/lanca/ca.crt`);
     await user.type(screen.getByLabelText("Zones"), "lan.example{Enter}");
     await user.click(screen.getByRole("button", { name: /Change zones/ }));
     const dialog = await screen.findByRole("alertdialog", { name: "Make a new LAN CA root?" }, T);
@@ -128,19 +128,19 @@ describe("what a rotation does to this browser and the devices", () => {
     expect(steps).toMatch(/next connection/);
     expect(steps).toMatch(/as soon as/);
     expect(steps).not.toMatch(/until then/i);
-    expect(rotationSteps(withWeb(FRESH, { http_port: 8080 }).settings.web).join(" ")).toMatch(/plain-HTTP port 8080/);
+    expect(rotationSteps(bootstrap.body.services).join(" ")).toMatch(/plain-HTTP port 8080/);
     expect(rotationSteps(FRESH.settings.web).join(" ")).not.toMatch(/plain-HTTP/);
     // Core's web certificate from a file, or plain HTTP: this page isn't affected.
     expect(rotationSteps(withWeb(FRESH, { tls: "file" }).settings.web).join(" ")).not.toMatch(/this browser loses/);
     expect(rotationSteps(withWeb(FRESH, { tls: "off" }).settings.web).join(" ")).not.toMatch(/this browser loses/);
     // Left out, web.tls is managed (core's default).
     expect(rotationSteps(undefined).join(" ")).toMatch(/this browser loses this page on its next connection/);
-    expect(rotationSteps({ http_port: null }).join(" ")).toMatch(/this browser loses/);
+    expect(rotationSteps({ downloads_http: null }).join(" ")).toMatch(/this browser loses/);
   });
 
   it("the confirmation and the warning list the steps for core's own web settings", async () => {
     const user = userEvent.setup();
-    const start = withWeb(FRESH, { http_port: 8080 });
+    const start = FRESH;
     mockApi([{ method: "GET", path: "/settings", body: start }]);
     renderApp("/lan-ca");
     const warning = await screen.findByRole("list", { name: "What a zones change does" }, T);
@@ -153,15 +153,16 @@ describe("what a rotation does to this browser and the devices", () => {
 
   it("the done alert says to install the root on this browser now, with the plain-HTTP link when set", async () => {
     const user = userEvent.setup();
-    let state: SettingsView = withWeb(FRESH, { http_port: 8080 });
+    let state: SettingsView = FRESH;
     mockApi([
+      bootstrap,
       { method: "GET", path: "/settings", pure: true, body: () => state },
       {
         method: "PUT",
         path: "/settings",
         refuses: true,
         body: () => {
-          state = withWeb(ROTATING, { http_port: 8080 });
+          state = ROTATING;
           return state;
         },
       },
@@ -172,7 +173,7 @@ describe("what a rotation does to this browser and the devices", () => {
     expect(done).toHaveTextContent(/trust it on every device/);
     expect(done).toHaveTextContent(/this browser now/);
     expect(done).toHaveTextContent(/as soon as its edge re-issues/);
-    expect(within(done).getByRole("link", { name: /plain-HTTP port 8080/ })).toHaveAttribute("href", `http://${window.location.hostname}:8080${ROTATING.lanca.download}`);
+    expect(within(done).getByRole("link", { name: /plain-HTTP port 8080/ })).toHaveAttribute("href", `http://downloads.example:8080${ROTATING.lanca.download}`);
   });
 });
 
@@ -226,7 +227,7 @@ describe("the new root, fetched and held when the change is made", () => {
     await waitFor(() => expect(done).toHaveFocus(), T);
     const root = within(done).getByTestId("lanca-new-root");
     await waitFor(() => expect(root).toHaveTextContent("This page holds the new root's certificate. Its fingerprint is the one core reported."), T);
-    expect(calls.filter((c) => c.path === "/lanca/ca.pem")).toHaveLength(1);
+    expect(calls.filter((c) => c.path === "/lanca/ca.pem")).toHaveLength(0);
     // The ways back are with it, for when it is too late to read them elsewhere.
     expect(within(within(done).getByRole("list", { name: "Ways back in after the change" })).getAllByRole("listitem")).toHaveLength(3);
     await user.click(within(root).getByRole("button", { name: /Copy the new root/ }));
@@ -292,7 +293,7 @@ describe("the new root, fetched and held when the change is made", () => {
     served.pem = PEM;
     await user.click(within(root).getByRole("button", { name: "Fetch it again" }));
     await within(root).findByRole("button", { name: /Save the new root/ }, T);
-    expect(calls.filter((c) => c.path === "/lanca/ca.pem")).toHaveLength(2);
+    expect(calls.filter((c) => c.path === "/lanca/ca.pem")).toHaveLength(0);
   });
 
   it("warns when the certificate fetched is not the root core reported", async () => {
@@ -342,7 +343,7 @@ describe("the new root, fetched and held when the change is made", () => {
     await waitFor(() => expect(root).toHaveTextContent("Its fingerprint is the one core reported."), T);
     expect(within(root).queryByRole("alert")).toBeNull();
     expect(within(root).queryByText("Copied.")).toBeNull();
-    expect(calls.filter((c) => c.path === "/lanca/ca.pem")).toHaveLength(2);
+    expect(calls.filter((c) => c.path === "/lanca/ca.pem")).toHaveLength(0);
     // The save asked for the certificate fetched before isn't this one's: nothing to confirm yet.
     expect(within(root).queryByRole("button", { name: "I saved the file" })).toBeNull();
     expect(root).toHaveTextContent("Leaving this page asks first until the root is copied, or saved and the save confirmed.");
@@ -466,13 +467,12 @@ describe("the new root, fetched and held when the change is made", () => {
     let state: SettingsView = FRESH;
     const { calls } = mockApi([
       { method: "GET", path: "/settings", body: () => state },
-      { method: "GET", path: "/lanca/ca.pem", body: PEM },
     ]);
     renderApp("/lan-ca");
     await screen.findByRole("region", { name: "Current root" }, T);
     expect(screen.queryByTestId("lanca-replaced")).toBeNull();
     expect(calls.filter((c) => c.path === "/lanca/ca.pem")).toHaveLength(0);
-    state = capturedSettings("/settings (rotated)");
+    state = rotatedTo();
     act(() => socket().open());
     act(() => socket().emit(lancaEvent("rotated")));
     const replaced = await screen.findByTestId("lanca-replaced", undefined, T);

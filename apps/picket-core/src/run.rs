@@ -30,7 +30,8 @@ use crate::state::{AppState, SharedState, UiEvents};
 /// What a started core bound.
 #[derive(Clone, Debug)]
 pub struct RunInfo {
-    pub web: Vec<SocketAddr>,
+    /// The HTTP ports: administration, downloads and the optional ones.
+    pub web: crate::web::Services,
     pub edge: SocketAddr,
     pub fingerprint: String,
 }
@@ -332,6 +333,7 @@ async fn open_after_recovery(
             lanca_rt: Default::default(),
             core_ips: ArcSwap::from_pointee(crate::net::local_ips()),
             web_cert: std::sync::OnceLock::new(),
+            services: std::sync::OnceLock::new(),
             clock: clock.clone(),
             dir_lock: Arc::new(
                 dir_lock.take().ok_or_else(|| {
@@ -360,6 +362,7 @@ async fn open_after_recovery(
                 opts.browser_extension_dir.clone(),
             )),
             recovery: Arc::new(crate::recovery::Runtime::new(dataset, at)),
+            unifi: crate::unifi::Runtime::default(),
             shutdown,
             metrics_db,
             db,
@@ -531,8 +534,8 @@ async fn start_opened(
         .map_err(|e| failed(format!("cannot start async lookups: {e:#}")))?;
     crate::dnssec::start(&state, &opts.feed_http);
 
-    let (web, _) = crate::web::start(state.clone(), opts.any_port)
-        .map_err(|e| failed(format!("cannot start the web port: {e:#}")))?;
+    let web = crate::web::start(state.clone(), opts.any_port)
+        .map_err(|e| failed(format!("cannot start the web ports: {e:#}")))?;
     let (edge, _) = crate::edge_api::start(state.clone(), opts.any_port)
         .map_err(|e| failed(format!("cannot start the edge port: {e:#}")))?;
     let info = RunInfo {

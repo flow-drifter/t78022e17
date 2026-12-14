@@ -103,6 +103,9 @@ struct Class<'a> {
     family: Family,
     iface: &'a str,
     proto: Proto,
+    /// The packets' destination port.
+    dport: u16,
+    /// The listener's port.
     port: u16,
     /// The interface's on-link subnets in this family (clients' sources).
     subnets: Vec<IpNet>,
@@ -196,7 +199,7 @@ impl Class<'_> {
                     (p, p)
                 }
             };
-            any |= a <= DNS_PORT && DNS_PORT <= b;
+            any |= a <= self.dport && self.dport <= b;
         }
         Some(any)
     }
@@ -252,10 +255,21 @@ impl Class<'_> {
             "conntrack" | "state" => {
                 for o in &m.opts {
                     let ot = match o.name.as_str() {
-                        // The nat table sees a connection's first packet: NEW.
+                        // A connection's first packet: NEW. In the filter table it can be
+                        // translated as well.
                         "--ctstate" | "--state" => {
-                            let has_new = o.args.first().is_some_and(|a| a.split(',').any(|s| s == "NEW"));
-                            if has_new { Tri::Always } else { Tri::Never }
+                            let has = |states: &[&str]| {
+                                o.args
+                                    .first()
+                                    .is_some_and(|a| a.split(',').any(|s| states.contains(&s)))
+                            };
+                            if has(&["NEW"]) {
+                                Tri::Always
+                            } else if has(&["DNAT", "SNAT"]) {
+                                Tri::Maybe
+                            } else {
+                                Tri::Never
+                            }
                         }
                         _ => Tri::Maybe,
                     };
@@ -442,6 +456,92 @@ impl Class<'_> {
         }
         Outcome::Falls
     }
+
+    /// [`hook_reached`]'s walk of `chain`, walked once and then reused.
+    fn reach<'t>(&self, t: &'t Table, chain: &'t str, hook: &str, w: &mut Walk<'t>) -> Outcome {
+        if let Some(&o) = w.memo.get(chain) {
+            return o;
+        }
+        if w.stack.len() > MAX_DEPTH || w.stack.contains(&chain) {
+            return Outcome::NotCovered;
+        }
+        let Some(c) = t.chain(chain) else {
+            return Outcome::NotCovered;
+        };
+        w.stack.push(chain);
+        let out = self.reach_rules(t, &c.rules, hook, w);
+        w.stack.pop();
+        w.memo.insert(chain, out);
+        out
+    }
+
+    fn reach_rules<'t>(&self, t: &'t Table, rules: &'t [Rule], hook: &str, w: &mut Walk<'t>) -> Outcome {
+        let mut some_fell = false;
+        let covered = |some_fell: bool| {
+            if some_fell {
+                Outcome::Falls
+            } else {
+                Outcome::Covered
+            }
+        };
+        for r in rules {
+            if w.steps == 0 {
+                return Outcome::NotCovered;
+            }
+            w.steps -= 1;
+            let Some(s) = r.spec() else {
+                return Outcome::NotCovered;
+            };
+            let m = self.rule_match(s);
+            if super::layout::is_ours(r) {
+                // `PICKET-FWD` accepts granted destinations, a query to one among them: ahead
+                // of the hook, it may let the query skip it. The other chains only return or
+                // reject.
+                if r.target_name() == Some(super::layout::FWD) && m != Tri::Never {
+                    return Outcome::NotCovered;
+                }
+                continue;
+            }
+            if m == Tri::Never {
+                continue;
+            }
+            let Some(target) = s.target_name() else { continue };
+            match target {
+                // The packets it matches meet the hook (or are refused anyway); the rest go on.
+                name if name == hook => {
+                    if m == Tri::Always {
+                        return covered(some_fell);
+                    }
+                }
+                "DROP" | "REJECT" => {
+                    if m == Tri::Always {
+                        return covered(some_fell);
+                    }
+                }
+                "LOG" | "NFLOG" | "MARK" | "CONNMARK" | "TRACE" | "AUDIT" => {}
+                "RETURN" => {
+                    if m == Tri::Always {
+                        return Outcome::Falls;
+                    }
+                    some_fell = true;
+                }
+                name if t.has_chain(name) => {
+                    let sub = self.reach(t, name, hook, w);
+                    let goto = s.target.as_ref().is_some_and(|tg| tg.goto);
+                    match (sub, m) {
+                        (Outcome::NotCovered, _) => return Outcome::NotCovered,
+                        (Outcome::Covered, Tri::Always) => return covered(some_fell),
+                        (Outcome::Falls, Tri::Always) if goto => return Outcome::Falls,
+                        (Outcome::Falls, _) if goto => some_fell = true,
+                        _ => {}
+                    }
+                }
+                // ACCEPT, or a target whose effect is unknown: the query may skip the hook.
+                _ => return Outcome::NotCovered,
+            }
+        }
+        Outcome::Falls
+    }
 }
 
 /// One class's walk: outcomes of the chains walked so far, the chains being walked, and the
@@ -462,11 +562,56 @@ pub fn redirect_present(
     bind: Option<IpAddr>,
     addrs: &[IfAddr],
 ) -> bool {
-    redirect_present_within(nat, family, interfaces, port, bind, addrs, MAX_WALK_STEPS)
+    redirect_coverage(nat, family, interfaces, port, bind, addrs)
+        .iter()
+        .all(|(_, ok)| *ok)
 }
 
-/// [`redirect_present`] with `steps` per walk.
-fn redirect_present_within(
+/// [`redirect_present`] per interface, in the order given: each network's coverage is reported
+/// on its own, so one network's gap never hides behind another's redirect.
+pub fn redirect_coverage(
+    nat: &Table,
+    family: Family,
+    interfaces: &[String],
+    port: u16,
+    bind: Option<IpAddr>,
+    addrs: &[IfAddr],
+) -> Vec<(String, bool)> {
+    redirect_coverage_within(nat, family, interfaces, port, bind, addrs, MAX_WALK_STEPS)
+}
+
+/// The sources a client on `iface` may send from in `family`: its on-link subnets and, for IPv6,
+/// the link-local prefix, which every IPv6 client holds whether or not the gateway lists an
+/// address in it (a query to the gateway's link-local address comes from the client's own).
+pub fn client_subnets(addrs: &[IfAddr], family: Family, iface: &str) -> Vec<IpNet> {
+    let mut v: Vec<IpNet> = addrs
+        .iter()
+        .filter(|a| a.ifname == iface && fam_ok(family, &a.addr))
+        .filter_map(|a| IpNet::new(a.addr, a.prefix).ok().map(|n| n.trunc()))
+        .collect();
+    if family == Family::V6 {
+        let ll = IpNet::V6(ipnet::Ipv6Net::new_assert(
+            std::net::Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 0),
+            64,
+        ));
+        if !v.contains(&ll) {
+            v.push(ll);
+        }
+    }
+    v.sort();
+    v.dedup();
+    v
+}
+
+fn fam_ok(family: Family, a: &IpAddr) -> bool {
+    matches!(
+        (family, a),
+        (Family::V4, IpAddr::V4(_)) | (Family::V6, IpAddr::V6(_))
+    )
+}
+
+/// [`redirect_coverage`] with `steps` per walk.
+fn redirect_coverage_within(
     nat: &Table,
     family: Family,
     interfaces: &[String],
@@ -474,39 +619,30 @@ fn redirect_present_within(
     bind: Option<IpAddr>,
     addrs: &[IfAddr],
     steps: usize,
-) -> bool {
-    if interfaces.is_empty() {
-        return true;
-    }
-    let fam_ok = |a: &IpAddr| {
-        matches!(
-            (family, a),
-            (Family::V4, IpAddr::V4(_)) | (Family::V6, IpAddr::V6(_))
-        )
-    };
+) -> Vec<(String, bool)> {
     let own: Vec<IpAddr> = addrs
         .iter()
         .map(|a| a.addr)
-        .filter(|a| fam_ok(a) && !a.is_loopback() && bind.is_none_or(|b| b == *a))
+        .filter(|a| fam_ok(family, a) && !a.is_loopback() && bind.is_none_or(|b| b == *a))
         .collect();
+    let mut out = Vec::with_capacity(interfaces.len());
     for iface in interfaces {
         let on_iface: Vec<&IfAddr> = addrs
             .iter()
-            .filter(|a| &a.ifname == iface && fam_ok(&a.addr))
+            .filter(|a| &a.ifname == iface && fam_ok(family, &a.addr))
             .collect();
-        let subnets: Vec<IpNet> = on_iface
-            .iter()
-            .filter_map(|a| IpNet::new(a.addr, a.prefix).ok().map(|n| n.trunc()))
-            .collect();
+        let subnets = client_subnets(addrs, family, iface);
         // Which of the interface's addresses a REDIRECT picks depends on the packet, so it
         // reaches a listener on a specific address only when that is the interface's only one.
         let redirect_reaches =
             !on_iface.is_empty() && bind.is_none_or(|b| on_iface.iter().all(|a| a.addr == b));
+        let mut ok = true;
         for proto in [Proto::Udp, Proto::Tcp] {
             let class = Class {
                 family,
                 iface,
                 proto,
+                dport: DNS_PORT,
                 port,
                 subnets: subnets.clone(),
                 own: own.clone(),
@@ -518,8 +654,52 @@ fn redirect_present_within(
                 steps,
             };
             if class.walk(nat, "PREROUTING", &mut w) != Outcome::Covered {
-                return false;
+                ok = false;
+                break;
             }
+        }
+        out.push((iface.clone(), ok));
+    }
+    out
+}
+
+/// Does every NEW packet of `queries` (protocol and destination port) arriving on `iface` from its
+/// clients reach `hook` from the built-in chain `from` of a filter table, or meet a DROP or REJECT
+/// on the way?
+/// Where the IPv6 DNS reject sits first in a UniFi hook chain, this proves that nothing ahead of
+/// the hook accepts the query instead. The walk is the redirect check's: conservative, memoised
+/// and bounded; Picket's own jumps are skipped, except one to `PICKET-FWD` that may match (it
+/// accepts granted destinations); an `ACCEPT` or unknown target that may match breaks the proof, and falling off the built-in chain (its policy) is not reaching the hook.
+pub fn hook_reached(
+    t: &Table,
+    family: Family,
+    iface: &str,
+    subnets: &[IpNet],
+    from: &str,
+    hook: &str,
+    queries: &[(Proto, u16)],
+) -> bool {
+    if from == hook {
+        return t.has_chain(hook);
+    }
+    for &(proto, dport) in queries {
+        let class = Class {
+            family,
+            iface,
+            proto,
+            port: dport,
+            dport,
+            subnets: subnets.to_vec(),
+            own: Vec::new(),
+            redirect_reaches: false,
+        };
+        let mut w = Walk {
+            memo: HashMap::new(),
+            stack: Vec::new(),
+            steps: MAX_WALK_STEPS,
+        };
+        if class.reach(t, from, hook, &mut w) != Outcome::Covered {
+            return false;
         }
     }
     true
@@ -718,25 +898,14 @@ mod tests {
         rules.push_str(OK);
         let t = nat(&rules);
         let ifs = ["br0".to_string()];
-        assert!(!redirect_present_within(
-            &t,
-            Family::V4,
-            &ifs,
-            5335,
-            None,
-            &addrs(),
-            1_000
-        ));
+        let within = |steps| {
+            redirect_coverage_within(&t, Family::V4, &ifs, 5335, None, &addrs(), steps)
+                .iter()
+                .all(|(_, ok)| *ok)
+        };
+        assert!(!within(1_000));
         // Within it, the same table is proven.
-        assert!(redirect_present_within(
-            &t,
-            Family::V4,
-            &ifs,
-            5335,
-            None,
-            &addrs(),
-            1_010
-        ));
+        assert!(within(1_010));
     }
 
     #[test]
@@ -857,5 +1026,37 @@ mod tests {
             "192.168.1.1",
             &a
         ));
+    }
+
+    /// A `PICKET-FWD` jump that may take a network's query ahead of the IPv6 DNS reject's hook
+    /// can accept it (a granted destination): the hook isn't proven reached. One for another
+    /// network, or a jump to the reject itself, doesn't matter.
+    #[test]
+    fn an_accepting_picket_jump_ahead_of_the_hook_breaks_the_proof() {
+        let table = |first: &str| {
+            Table::parse(&format!(
+                "-P FORWARD ACCEPT\n-N PICKET-FWD\n-N PICKET-DNS6\n-N HOOK\n{first}-A FORWARD -j HOOK\n\
+-A HOOK -i br10 -j PICKET-DNS6\n-A PICKET-FWD -m set --match-set picket-g6 dst -j ACCEPT\n\
+-A PICKET-FWD -j RETURN\n-A PICKET-DNS6 -j REJECT\n"
+            ))
+            .unwrap()
+        };
+        let subnets: Vec<IpNet> = vec!["2001:db8:10::/64".parse().unwrap(), "fe80::/64".parse().unwrap()];
+        let queries = [(Proto::Udp, 53), (Proto::Tcp, 53), (Proto::Tcp, 853)];
+        let reached = |t: &Table| hook_reached(t, Family::V6, "br10", &subnets, "FORWARD", "HOOK", &queries);
+        assert!(reached(&table("")));
+        assert!(!reached(&table("-A FORWARD -i br10 -j PICKET-FWD\n")));
+        assert!(reached(&table("-A FORWARD -i br0 -j PICKET-FWD\n")));
+        assert!(reached(&table("-A FORWARD -i br10 -j PICKET-DNS6\n")));
+        // DNS over TLS is rejected there too: accepted earlier, it isn't.
+        let accept = |m: &str| format!("-A FORWARD -i br10 {m} -j ACCEPT\n");
+        assert!(!reached(&table(&accept("-p tcp -m tcp --dport 853"))));
+        assert!(reached(&table(&accept("-p udp -m udp --dport 853"))));
+        assert!(reached(&table(&accept("-p tcp -m tcp --dport 443"))));
+        // A translated connection's first packet can match a DNAT state.
+        assert!(!reached(&table(&accept("-m conntrack --ctstate DNAT"))));
+        assert!(reached(&table(&accept(
+            "-m conntrack --ctstate RELATED,ESTABLISHED"
+        ))));
     }
 }

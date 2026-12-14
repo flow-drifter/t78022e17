@@ -353,6 +353,10 @@ impl crate::retention::RetentionHook for EdgesRetention {
                            LIMIT 5000)",
                         params![cutoff, current],
                     )?;
+                    // UniFi assignments, for replay (#729): those no edge uses now go with the
+                    // configs.
+                    n += crate::unifi::store::prune_assignments(&tx, &cutoff)?;
+                    n += crate::unifi::store::prune_writes(&tx, &cutoff)?;
                     // An envelope holds secret values (sealed): kept no longer than an edge may
                     // still fetch it or report it.
                     n += tx.execute(
@@ -866,6 +870,8 @@ fn load_requests(c: &rusqlite::Connection, edge: &str, clock: &Clock) -> CoreRes
         }
     }
     out.granted_allows = grants::listed(c, edge, &clock.now_ts())?;
+    out.controller_writes = crate::unifi::listed_writes(c, edge, clock.now())?;
+    out.controller_refresh = crate::unifi::store::refresh_request(c, edge, clock.now())?;
     Ok(out)
 }
 

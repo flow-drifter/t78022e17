@@ -1,19 +1,19 @@
-// Profiles (DESIGN §5, §11 area 2): which protection exists, who gets each, and what each does.
-import { Link } from "@tanstack/react-router";
-import { CopyIcon, PlusIcon } from "lucide-react";
+import { EdgeSelector } from "@/components/patterns/scope";
+import { useScope } from "@/features/unifi/shared";
+import { useProfileUsage } from "@/features/unifi/usage";
+import { Link, useNavigate } from "@tanstack/react-router";
+import { CopyIcon, PlusIcon, ShieldCheckIcon, CircleHelpIcon } from "lucide-react";
 import { CollectionTable, type Column } from "@/components/patterns/collection";
 import { Empty, PageHeader, Panel } from "@/components/patterns/page";
 import { QueryView } from "@/components/patterns/states";
 import { ModeBadge, StatusBadge, StatusText } from "@/components/patterns/status";
 import { SafeText } from "@/components/patterns/text";
 import { Button } from "@/components/ui/button";
-import { useEntities, useSettings } from "@/api/queries";
-import type { ClientDef, ProfileDef, SeenDevice } from "@/api/types";
+import { useEntities } from "@/api/queries";
+import type { ProfileDef } from "@/api/types";
 import { QUERY_LOG, label } from "@/lib/terms";
 import { escapeControl } from "@/lib/text";
-import { useSeenDevices } from "@/features/devices/devices-page";
 import { ConfigRollout } from "@/features/rollout/rollout";
-import { reachOf, reachWords } from "./model";
 
 /** The key a change to the profile list as a whole (a deleted profile) is followed under. */
 export const PROFILES_FOLLOW = "profiles:list";
@@ -31,7 +31,7 @@ function BundleIds({ ids, none }: { ids: string[]; none: React.ReactNode }) {
   );
 }
 
-function columns(known: { clients: ClientDef[]; devices: SeenDevice[]; defaultProfile: string | null } | null): Column<ProfileDef>[] {
+function columns(usage: ReturnType<typeof useProfileUsage>["data"], edge?: string): Column<ProfileDef>[] {
   return [
     {
       id: "profile",
@@ -39,29 +39,49 @@ function columns(known: { clients: ClientDef[]; devices: SeenDevice[]; defaultPr
       priority: "primary",
       sort: (a, b) => (a.name ?? "").localeCompare(b.name ?? ""),
       cell: (p) => (
-        <span className="flex min-w-0 flex-col gap-0.5">
-          <span className="flex flex-wrap items-center gap-x-2 gap-y-0.5">
-            <Link to="/profiles/$profileId" params={{ profileId: p.id ?? "" }} className="font-medium underline underline-offset-2">
+        <div className="flex items-center gap-3">
+          <span className="hidden size-9 shrink-0 items-center justify-center rounded-lg border bg-info-surface text-info-foreground sm:flex">
+            <ShieldCheckIcon className="size-5" aria-hidden />
+          </span>
+          <span>
+            <Link to="/profiles/$profileId" params={{ profileId: p.id ?? "" }} search={{}}
+              className="font-semibold hover:underline" onClick={e => e.stopPropagation()}>
               <SafeText>{p.name || p.id}</SafeText>
             </Link>
-            {known?.defaultProfile === p.id && <StatusBadge tone="info">Default profile</StatusBadge>}
-            {p.system && <StatusBadge title="Picket made this profile and needs it. It can be edited in part, not deleted.">System</StatusBadge>}
+            {p.system && <StatusBadge title="Picket requires this profile. Some settings are fixed.">System</StatusBadge>}
+            <span className="block text-caption text-muted-foreground">{p.block?.length ?? 0} blocking {p.block?.length === 1 ? "bundle" : "bundles"}</span>
           </span>
-          <span className="font-mono text-caption text-muted-foreground">{escapeControl(p.id ?? "")}</span>
-        </span>
+        </div>
       ),
     },
     {
-      id: "reach",
-      header: "Who gets it",
-      priority: "status",
-      cell: (p) => (known ? reachWords(reachOf(p.id ?? "", known.clients, known.devices, known.defaultProfile)) : <span className="text-muted-foreground">Not known yet</span>),
+      id: "reach", header: "Usage", priority: "status", className: "sm:w-1/3",
+      cell: (p) => {
+        if (!usage) return <span className="text-muted-foreground">Unknown</span>;
+        const rows = usage.find(u => u.profile === p.id)?.bindings.filter(b => !edge || edge === b.edge);
+        if (!rows?.length) return edge ? "None on this edge" : "Unassigned";
+        const count = new Set(rows.map(b => b.edge)).size;
+        const inactive = rows.filter(b => b.state !== "active").length;
+        return <>
+          <div className="font-medium">{rows.length} <span className="max-sm:sr-only">{rows.length === 1 ? "assignment" : "assignments"}</span></div>
+          <span className="text-caption text-muted-foreground">{count} {count === 1 ? "edge" : "edges"}</span>
+          {inactive > 0 && <span className="text-caption text-attention-foreground"> · {inactive} inactive</span>}
+        </>;
+      },
     },
+    {
+      id: "locations", header: "Assigned to", priority: "detail", from: "more",
+      cell: (p) => {
+        const rows = usage?.find(u => u.profile === p.id)?.bindings.filter(b => !edge || edge === b.edge);
+        return <SafeText>{rows?.map(b => [b.edge, b.name || b.object].join(" · ")).join(", ")}</SafeText>;
+      },
+    },
+    { id: "key", header: "Profile ID", priority: "detail", from: "more", cell: p => <SafeText mono>{p.id}</SafeText> },
     {
       id: "blocks",
       header: "Blocks with",
       priority: "detail",
-      from: "md",
+      from: "more",
       cell: (p) => (
         <BundleIds
           ids={p.block ?? []}
@@ -73,7 +93,7 @@ function columns(known: { clients: ClientDef[]; devices: SeenDevice[]; defaultPr
       id: "trial",
       header: "On trial",
       priority: "detail",
-      from: "lg",
+      from: "more",
       cell: (p) =>
         (p.trial_bundles ?? []).length === 0 ? (
           <span className="text-muted-foreground">None</span>
@@ -88,17 +108,17 @@ function columns(known: { clients: ClientDef[]; devices: SeenDevice[]; defaultPr
           </span>
         ),
     },
-    { id: "query_log", header: "Query log", priority: "detail", from: "lg", cell: (p) => label(QUERY_LOG, p.query_log ?? "all") },
+    { id: "query_log", header: "Query log", priority: "detail", from: "more", cell: (p) => label(QUERY_LOG, p.query_log ?? "all") },
     {
       id: "copy",
       header: "Duplicate",
-      className: "max-sm:w-14",
+      className: "w-14",
       headerHidden: true,
       priority: "action",
       cell: (p) => (
-        <Button asChild variant="ghost" size="sm">
+        <Button asChild variant="ghost" size="icon-sm">
           <Link to="/new/profile" search={{ from: p.id ?? "" }} aria-label={`Duplicate ${escapeControl(p.name || p.id || "")}`}>
-            <CopyIcon /> <span className="hidden sm:inline">Duplicate</span>
+            <CopyIcon />
           </Link>
         </Button>
       ),
@@ -107,11 +127,10 @@ function columns(known: { clients: ClientDef[]; devices: SeenDevice[]; defaultPr
 }
 
 export function ProfilesPage() {
+  const navigate = useNavigate();
   const profiles = useEntities("profiles");
-  const clients = useEntities("clients");
-  const devices = useSeenDevices();
-  const settings = useSettings();
-  const known = clients.data && devices.data && settings.data ? { clients: clients.data, devices: devices.data.items, defaultProfile: settings.data.settings.default_profile ?? null } : null;
+  const { edge, change } = useScope();
+  const usage = useProfileUsage();
   const create = (
     <Button asChild>
       <Link to="/new/profile">
@@ -123,8 +142,8 @@ export function ProfilesPage() {
     <div className="space-y-4">
       <PageHeader
         title="Profiles"
-        description="A profile is the protection a set of devices gets: the bundles it blocks and allows with, the lookups it asks, and how it answers. A device gets a profile through an endpoint that names it, a client entry, or the default."
-        actions={create}
+        description="Edit a profile once to update every edge that uses it."
+        actions={<><EdgeSelector className="w-40" value={edge ?? "all"} onChange={(value) => change(value === "all" ? undefined : value)} />{create}</>}
       />
       <ConfigRollout followKey={PROFILES_FOLLOW} title="The profile list's way to the edges" />
       <Panel>
@@ -132,22 +151,25 @@ export function ProfilesPage() {
           {(list) => (
             <CollectionTable
               label="Profiles"
-              columns={columns(known)}
+              columns={columns(usage.data, edge)}
               rows={list}
+              onRowClick={p => void navigate({ to: "/profiles/$profileId", params: { profileId: p.id ?? "" }, search: {} })}
               rowKey={(p) => p.id ?? ""}
               rowLabel={(p) => p.name || p.id || ""}
               empty={
                 <Empty title="No profiles yet." action={create}>
-                  Without a profile no query is answered. Create one, then make it the default or assign it to a client.
+                  Create a profile and assign it to a network, client group or device tag.
                 </Empty>
               }
             />
           )}
         </QueryView>
       </Panel>
-      {(clients.error || devices.error || settings.error) && !known && (
-        <p className="text-small text-muted-foreground">Who gets each profile could not be read: the client list, the seen devices or the settings did not load.</p>
-      )}
+      <p className="flex items-start gap-2 text-small text-muted-foreground">
+        <CircleHelpIcon className="mt-0.5 size-4 shrink-0" aria-hidden />
+        Select a profile to see all assignments. The edge filter only changes the counts and details in this list.
+      </p>
+      {usage.error && <p role="alert">Profile assignments could not be verified.</p>}
     </div>
   );
 }

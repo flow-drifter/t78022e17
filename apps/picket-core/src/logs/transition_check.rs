@@ -3119,6 +3119,19 @@ fn window_hour_bounds(w: &WindowRow) -> (Option<Timestamp>, Option<Timestamp>) {
     (lo, hi)
 }
 
+fn restore_transition_identity(r: &mut Rec, transition: bool) {
+    if transition && r.assignment.is_some() {
+        // The edge sends the verified identity once, in the key. Never look it
+        // up by address or use current membership for this historical check.
+        r.mac = r
+            .device_key
+            .as_deref()
+            .and_then(|k| k.strip_prefix("mac:"))
+            .filter(|m| picket_api::unifi::is_mac(m))
+            .map(str::to_owned);
+    }
+}
+
 /// Loads up to `limit` unevaluated query records tagged with `(w.edge_id, w.attempt_id)` across
 /// at most `max_partitions` retained hourly partitions bounded by `w`'s time window (plus any hour
 /// already in `w.cursor`), reusing `cache`'s bounded LRU of opened partitions.
@@ -3183,11 +3196,12 @@ fn load_window_page(
                 "WHERE e.edge_id = ?1 AND e.attempt_id = ?2 AND e.rowid > ?3 ORDER BY e.rowid LIMIT ?4",
                 params![w.edge_id, w.attempt_id, after_rowid, fetch],
             )?;
-            for r in rows {
+            for mut r in rows {
                 if out.len() >= limit {
                     has_more = true;
                     break 'hours;
                 }
+                restore_transition_identity(&mut r, transition);
                 out.push((key.clone(), r));
             }
         }
@@ -3630,12 +3644,22 @@ fn replay_endpoint(
         return Ok(EndpointOutcome::IndeterminateEarly("bad_client_ip"));
     };
 
-    // 1. Choose profile in this revision (respecting admitted_sources, clients, default_profile).
-    let (profile_id, profile, matched_client) = match choose_profile(&rev.config, r, client_ip) {
-        ProfileChoice::Chosen(pid, prof, client) => (pid, prof, client),
-        ProfileChoice::Refused => return Ok(EndpointOutcome::IndeterminateEarly("profile_refused")),
-        ProfileChoice::Indeterminate(why) => return Ok(EndpointOutcome::IndeterminateEarly(why)),
-    };
+    // Whether an integrated edge served the record: its own config says, or its evidence.
+    let record_cfg = super::replay::parse_versions(&r.versions_json)
+        .map(|v| env.caches.config(env.c, &r.edge, &v.config))
+        .transpose()?
+        .flatten();
+    let served_integrated = super::replay::integrated(record_cfg.as_deref(), r);
+    let served_site = record_cfg.as_ref().and_then(|cfg| cfg.unifi.site.as_deref());
+
+    // 1. Choose profile in this revision (respecting admitted_sources, clients, default_profile;
+    // on an integrated edge, the record's own choice under its assignment).
+    let (profile_id, profile, matched_client) =
+        match choose_profile(&rev.config, r, client_ip, served_integrated, served_site) {
+            ProfileChoice::Chosen(pid, prof, client) => (pid, prof, client),
+            ProfileChoice::Refused => return Ok(EndpointOutcome::IndeterminateEarly("profile_refused")),
+            ProfileChoice::Indeterminate(why) => return Ok(EndpointOutcome::IndeterminateEarly(why)),
+        };
 
     // 2. Non-bundle special names and forward zones in this revision.
     let qlabels = match &qval {
@@ -3672,8 +3696,13 @@ fn replay_endpoint(
     }
 
     // Build client context for rich rules ($client, $ctag) strictly from this revision's matched
-    // client (mirroring the edge's `who_names()`).
-    let client_ctx = build_client_ctx(client_ip, matched_client);
+    // client (mirroring the edge's `who_names()`); an integrated edge's from the record and the
+    // assignment it names.
+    let client_ctx = if served_integrated {
+        ClientCtx::integrated(env.c, r)?
+    } else {
+        build_client_ctx(client_ip, matched_client)
+    };
 
     // Resolve all allow & block bundles named by this profile at this revision's heads. A bundle
     // omitted from `manifest.bundles` (`missing_heads` in `edges/render.rs`) is skipped as no
@@ -3725,8 +3754,8 @@ fn replay_endpoint(
     let mut allowed = false;
     for (_head_id, at) in &allow_bundles {
         let cands = gather_for_bundle(env, at, profile_id, &qval, qtype)?;
-        if cands.partial {
-            return Ok(EndpointOutcome::IndeterminateEarly("partial_candidates"));
+        if let Some(why) = unreplayable(&cands, &client_ctx) {
+            return Ok(EndpointOutcome::IndeterminateEarly(why));
         }
         let res = client_ctx.eval(&cands, &qval, qtype);
         if res.outcome == Outcome::Allow {
@@ -3741,8 +3770,8 @@ fn replay_endpoint(
         let mut step3_indet: Option<&'static str> = None;
         for (head_id, at) in &block_bundles {
             let cands = gather_for_bundle(env, at, profile_id, &qval, qtype)?;
-            if cands.partial {
-                step3_indet = Some("partial_candidates");
+            if let Some(why) = unreplayable(&cands, &client_ctx) {
+                step3_indet = Some(why);
                 break;
             }
             let res = client_ctx.eval(&cands, &qval, qtype);
@@ -3900,7 +3929,9 @@ fn replay_endpoint(
                 // Corroborate with the paired revision using its own resolved profile and client
                 // context; missing data in this probe leaves execution unconfirmed rather than
                 // aborting replay before the paired endpoint runs.
-                Ok(match choose_profile(&other.config, r, client_ip) {
+                let other_choice =
+                    choose_profile(&other.config, r, client_ip, served_integrated, served_site);
+                Ok(match other_choice {
                     ProfileChoice::Chosen(other_pid, other_prof, other_client) if other_pid == profile_id => {
                         let other_att = other_prof.lookup_providers.iter().find(|oa| {
                             oa.provider == att.provider && oa.timing == LookupTiming::BeforeAnswer
@@ -3912,7 +3943,11 @@ fn replay_endpoint(
                             .filter(|opc| opc.cache_generation == pcfg.cache_generation);
                         match (other_att, other_pcfg) {
                             (Some(oa), Some(opc)) => {
-                                let other_client_ctx = build_client_ctx(client_ip, other_client);
+                                let other_client_ctx = if served_integrated {
+                                    ClientCtx::integrated(env.c, r)?
+                                } else {
+                                    build_client_ctx(client_ip, other_client)
+                                };
                                 matches!(
                                     provider_in_scope(
                                         env,
@@ -4039,8 +4074,8 @@ fn replay_endpoint(
         let mut val_allowed = false;
         for (_head_id, at) in &allow_bundles {
             let cands = gather_for_bundle(env, at, profile_id, val, vt)?;
-            if cands.partial {
-                step5_indet.get_or_insert("partial_candidates");
+            if let Some(why) = unreplayable(&cands, &client_ctx) {
+                step5_indet.get_or_insert(why);
                 val_allowed = true; // stop checking this value's blocks, indeterminate wins
                 break;
             }
@@ -4055,8 +4090,8 @@ fn replay_endpoint(
         }
         for (head_id, at) in &block_bundles {
             let cands = gather_for_bundle(env, at, profile_id, val, vt)?;
-            if cands.partial {
-                step5_indet.get_or_insert("partial_candidates");
+            if let Some(why) = unreplayable(&cands, &client_ctx) {
+                step5_indet.get_or_insert(why);
                 break;
             }
             let res = client_ctx.eval(&cands, val, vt);
@@ -4247,7 +4282,7 @@ fn in_scope_bundle(
         )));
     }
     let cands = gather_for_bundle(env, &at, profile_id, qval, qtype)?;
-    if cands.partial {
+    if unreplayable(&cands, client_ctx).is_some() {
         return Ok(ScopeBundleMatch::Partial);
     }
     let res = client_ctx.eval(&cands, qval, qtype);
@@ -4255,6 +4290,18 @@ fn in_scope_bundle(
         Ok(ScopeBundleMatch::Miss)
     } else {
         Ok(ScopeBundleMatch::Hit)
+    }
+}
+
+/// Why `cands` can't decide the query for `client`: rules core couldn't read, or one that turns
+/// on who the client was where the record doesn't keep it.
+fn unreplayable(cands: &super::replay::Candidates, client: &ClientCtx) -> Option<&'static str> {
+    if cands.partial {
+        Some("partial_candidates")
+    } else if client.undetermined(cands) {
+        Some("identity_unavailable")
+    } else {
+        None
     }
 }
 
@@ -4355,11 +4402,10 @@ enum ProfileChoice<'a> {
     Indeterminate(&'static str),
 }
 
-/// Evaluates `profile.admitted_sources` exactly like the edge's `Clients::admission` (ranges, raw
-/// MACs, and named clients expanded to their `source_ips` and `macs`). Returns `Admit::UnknownMac`
-/// when `mac` is unavailable (`None`), no IP range admitted `ip`, and at least one MAC-based
-/// admission entry exists on `profile`.
-fn profile_admits(cfg: &PublishedConfig, profile: &Profile, ip: IpAddr, mac: Option<&str>) -> Admit {
+/// Evaluates `profile.admitted_sources` exactly like the edge's `Clients::admission` (ranges and
+/// MACs). Returns `Admit::UnknownMac` when `mac` is unavailable (`None`), no IP range admitted
+/// `ip`, and at least one MAC entry exists on `profile`.
+fn profile_admits(profile: &Profile, ip: IpAddr, mac: Option<&str>) -> Admit {
     let ip = ip.to_canonical();
     let mut has_mac_entry = false;
     for entry in &profile.admitted_sources {
@@ -4372,20 +4418,6 @@ fn profile_admits(cfg: &PublishedConfig, profile: &Profile, ip: IpAddr, mac: Opt
             if mac.is_some_and(|m| m.eq_ignore_ascii_case(entry)) {
                 return Admit::Yes;
             }
-        } else if let Some(c) = cfg.clients.iter().find(|c| c.name == *entry) {
-            if !c.macs.is_empty() {
-                has_mac_entry = true;
-            }
-            if mac.is_some_and(|m| c.macs.iter().any(|cm| cm.eq_ignore_ascii_case(m))) {
-                return Admit::Yes;
-            }
-            if c.source_ips
-                .iter()
-                .filter_map(|s| parse_range(s))
-                .any(|n| net_contains(n, ip))
-            {
-                return Admit::Yes;
-            }
         }
     }
     if mac.is_none() && has_mac_entry {
@@ -4395,13 +4427,7 @@ fn profile_admits(cfg: &PublishedConfig, profile: &Profile, ip: IpAddr, mac: Opt
     }
 }
 
-/// Chooses the profile and matching client entry in `cfg` for `r` (edge.md §5 "Profile choice").
-/// Returns `ProfileChoice::Indeterminate` whenever profile selection or admission depends on a
-/// device MAC that the log record does not carry (the edge logs a known client's name instead of
-/// its raw MAC).
-fn choose_profile<'a>(cfg: &'a PublishedConfig, r: &Rec, client_ip: IpAddr) -> ProfileChoice<'a> {
-    let dev_mac = r.device.as_deref().filter(|d| is_mac(&d.to_ascii_lowercase()));
-
+fn matching_ranges(cfg: &PublishedConfig, client_ip: IpAddr) -> Vec<(u8, usize, &Client)> {
     // First-client-per-prefix mapping matching `Clients::build` + `Clients::range_clients` in
     // `apps/picket-edge/src/dns/profiles.rs`: each normalized CIDR belongs solely to the first
     // client that lists it, and `range_matches` iterates every matching prefix in that map,
@@ -4432,6 +4458,43 @@ fn choose_profile<'a>(cfg: &'a PublishedConfig, r: &Rec, client_ip: IpAddr) -> P
         .collect();
     range_matches.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
 
+    range_matches
+}
+
+/// Chooses the profile and matching client entry in `cfg` for `r`.
+/// Returns `ProfileChoice::Indeterminate` whenever profile selection or admission depends on a
+/// device MAC that the log record does not carry (the edge logs a known client's name instead of
+/// its raw MAC).
+fn choose_profile<'a>(
+    cfg: &'a PublishedConfig,
+    r: &Rec,
+    client_ip: IpAddr,
+    served_integrated: bool,
+    served_site: Option<&str>,
+) -> ProfileChoice<'a> {
+    // An integrated edge chooses from its UniFi assignment, never from client entries, the
+    // default profile or `admitted_sources`. The record keeps the choice the assignment it was
+    // served under made; a revision that serves that profile serves it the same, and one that
+    // doesn't refuses it. A revision of the other kind chooses in a way the record can't replay.
+    if served_integrated != cfg.unifi.site.is_some() || served_site != cfg.unifi.site.as_deref() {
+        return ProfileChoice::Indeterminate("integration_changed");
+    }
+    if served_integrated {
+        if r.refusal.is_some() {
+            return ProfileChoice::Refused;
+        }
+        return match r.profile.as_deref().and_then(|p| cfg.profiles.get_key_value(p)) {
+            Some((k, p)) => ProfileChoice::Chosen(k.as_str(), p, None),
+            None => ProfileChoice::Refused,
+        };
+    }
+    standalone_profile(cfg, r, client_ip)
+}
+
+fn standalone_profile<'a>(cfg: &'a PublishedConfig, r: &Rec, client_ip: IpAddr) -> ProfileChoice<'a> {
+    let dev_mac = r.device.as_deref().filter(|d| is_mac(&d.to_ascii_lowercase()));
+
+    let range_matches = matching_ranges(cfg, client_ip);
     let mac_client = dev_mac.and_then(|m| {
         cfg.clients
             .iter()
@@ -4456,7 +4519,7 @@ fn choose_profile<'a>(cfg: &'a PublishedConfig, r: &Rec, client_ip: IpAddr) -> P
         let Some((k, p)) = cfg.profiles.get_key_value(pid) else {
             return TryProfile::Rejected;
         };
-        match profile_admits(cfg, p, client_ip, dev_mac) {
+        match profile_admits(p, client_ip, dev_mac) {
             Admit::Yes => TryProfile::Admitted(k.as_str(), p),
             Admit::No => TryProfile::Rejected,
             Admit::UnknownMac => TryProfile::UnknownMac,
@@ -4554,6 +4617,8 @@ fn build_client_ctx(ip: IpAddr, client: Option<&Client>) -> ClientCtx {
         ip: Some(ip),
         names,
         tags,
+        identity_known: true,
+        tags_known: true,
     }
 }
 

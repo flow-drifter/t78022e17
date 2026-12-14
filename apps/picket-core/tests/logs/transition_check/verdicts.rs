@@ -118,7 +118,7 @@ async fn mac_based_admission_and_mac_reassignment_return_indeterminate_not_false
             "id": "p-mac-strict",
             "name": "p-mac-strict",
             "block": ["b1"],
-            "admitted_sources": network(&s.c, "mac-01", &["aa:bb:cc:dd:ee:01"]).await
+            "admitted_sources": serde_json::json!(["aa:bb:cc:dd:ee:01"])
         }),
     )
     .await;

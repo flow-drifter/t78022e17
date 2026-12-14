@@ -10,7 +10,7 @@ import { qk } from "@/api/queries";
 import { ApiError } from "@/api/errors";
 import type { SettingsView } from "@/api/types";
 import { answerLost, rotationSteps, zonesRefusal } from "./rotation";
-import { FRESH, ROTATED, ROTATING, T, bodyOf, lancaEvent, pause, rotate, settingsNow, socket, withWeb } from "./testing";
+import { bootstrap, FRESH, ROTATED, ROTATING, T, bodyOf, lancaEvent, pause, rotate, settingsNow, socket, withWeb } from "./testing";
 
 describe("the current root and a zones change", () => {
   it("shows the current root: fingerprint, zones, when it was made and its downloads", async () => {
@@ -19,8 +19,8 @@ describe("the current root and a zones change", () => {
     const root = await screen.findByRole("region", { name: "Current root" }, T);
     expect(within(root).getByText(FRESH.lanca.fingerprint)).toBeInTheDocument();
     expect(within(root).getByText("home.arpa")).toBeInTheDocument();
-    expect(within(root).getByRole("link", { name: /DER/ })).toHaveAttribute("href", FRESH.lanca.download);
-    expect(within(root).getByRole("link", { name: /PEM/ })).toHaveAttribute("href", "/lanca/ca.pem");
+    expect(within(root).getByRole("link", { name: /DER/ })).toHaveAttribute("href", "https://core.example:8444" + FRESH.lanca.download);
+    expect(within(root).getByRole("link", { name: /PEM/ })).toHaveAttribute("href", "https://core.example:8444/lanca/ca.pem");
     expect(within(root).queryByText("—")).toBeNull();
     // Its listener serves a certificate from this root: nothing is behind.
     const edges = screen.getByRole("region", { name: "Edge certificates" });
@@ -438,7 +438,7 @@ describe("a rotation whose answer is lost is judged by the root core has afterwa
 
   it("with core's own web certificate file, a lost answer and a new root say nothing about this browser", async () => {
     const user = userEvent.setup();
-    let state: SettingsView = withWeb(FRESH, { tls: "file", http_port: 8080 });
+    let state: SettingsView = withWeb(FRESH, { tls: "file" });
     let broken = false;
     mockApi([
       { method: "GET", path: "/settings", refuses: true, body: () => (broken ? Promise.reject(new TypeError("Failed to fetch")) : state) },
@@ -465,7 +465,7 @@ describe("a rotation whose answer is lost is judged by the root core has afterwa
         method: "PUT",
         path: "/settings",
         refuses: true,
-        body: () => (state = withWeb(ROTATING, { tls: "file", http_port: 8080 })),
+        body: () => (state = withWeb(ROTATING, { tls: "file" })),
       },
     ]);
     renderApp("/lan-ca");
@@ -478,8 +478,9 @@ describe("a rotation whose answer is lost is judged by the root core has afterwa
   it("an answer lost and the settings unreadable: says so, and how this browser gets the new root over the plain-HTTP port", async () => {
     const user = userEvent.setup();
     let broken = false;
-    const start = withWeb(FRESH, { http_port: 8080 });
+    const start = FRESH;
     mockApi([
+      bootstrap,
       { method: "GET", path: "/settings", refuses: true, body: () => (broken ? Promise.reject(new TypeError("Failed to fetch")) : start) },
       {
         method: "PUT",
@@ -497,7 +498,7 @@ describe("a rotation whose answer is lost is judged by the root core has afterwa
     expect(unknown).toHaveTextContent(/can't be read/);
     expect(unknown).toHaveTextContent(/this browser/);
     const link = within(unknown).getByRole("link", { name: /plain-HTTP port 8080/ });
-    expect(link).toHaveAttribute("href", `http://${window.location.hostname}:8080${FRESH.lanca.download}`);
+    expect(link).toHaveAttribute("href", `http://downloads.example:8080${FRESH.lanca.download}`);
     expect(screen.queryByTestId("lanca-refusal")).toBeNull();
     // Readable again, still the old root: not made (yet).
     broken = false;

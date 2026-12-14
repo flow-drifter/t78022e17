@@ -133,6 +133,9 @@ pub struct Fetched {
     pub config: Option<Result<Arc<Desired>, String>>,
     /// The config's bytes as core served them (what `config/<id>.json` stores).
     pub canonical: Arc<Vec<u8>>,
+    /// The UniFi assignment it leases (#729; `None` when it names none or the reference
+    /// doesn't parse: an integrated edge then holds none).
+    pub assignment: Option<picket_api::unifi::AssignmentLease>,
 }
 
 /// Verifies `bytes` as the object `id` (when known) with `etag`, bounded and shape-checked.
@@ -224,6 +227,11 @@ impl Fetched {
         };
         let requests = requests_of(value);
         let targets = targets_of(value);
+        let assignment = value.get("assignment").and_then(|a| {
+            Option::<picket_api::unifi::AssignmentLease>::deserialize(a)
+                .ok()
+                .flatten()
+        });
         Ok(Self {
             id,
             requests: Arc::new(requests),
@@ -232,6 +240,7 @@ impl Fetched {
             targets,
             config: None,
             canonical: Arc::new(Vec::new()),
+            assignment,
         })
     }
 
@@ -371,6 +380,8 @@ pub struct Requests {
     /// The lookup providers the config runs, once it is at hand (`applied.flush_lookups` keeps
     /// their ids).
     pub lookup_providers: Vec<String>,
+    /// The designated edge's controller writes and refresh request (#729).
+    pub controller: crate::controller::ControllerRequests,
 }
 
 pub fn requests_of(v: &serde_json::Value) -> Requests {
@@ -427,12 +438,73 @@ pub fn requests_of(v: &serde_json::Value) -> Requests {
             o.install_now = install_now.filter(|i| i.version == o.version && i.blake3 == o.blake3);
             o
         });
+    // Controller writes one by one, like grants: a malformed one costs only itself.
+    let controller = crate::controller::ControllerRequests {
+        writes: r
+            .and_then(|f| f.get("controller_writes"))
+            .and_then(serde_json::Value::as_array)
+            .map(|a| {
+                a.iter()
+                    .take(picket_api::unifi::MAX_CONTROLLER_WRITES)
+                    .filter_map(|w| picket_api::unifi::ControllerWrite::deserialize(w).ok())
+                    .collect()
+            })
+            .unwrap_or_default(),
+        refresh: r
+            .and_then(|f| f.get("controller_refresh"))
+            .and_then(serde_json::Value::as_str)
+            .filter(|id| picket_api::unifi::is_object_id(id))
+            .map(str::to_owned),
+        // Missing or malformed: no right to write.
+        authority: r
+            .and_then(|f| f.get("controller_authority"))
+            .and_then(|a| picket_api::unifi::ControllerAuthority::deserialize(a).ok()),
+        nat: Vec::new(),
+        nat_rules: Vec::new(),
+    };
+    // NAT intents and rules are desired state; one that doesn't parse is left out. Nothing is
+    // removed for its absence: core asks for each removal by marker.
+    let mut controller = controller;
+    let list = |k: &str| {
+        r.and_then(|f| f.get(k))
+            .and_then(serde_json::Value::as_array)
+            .cloned()
+            .unwrap_or_default()
+    };
+    let ids_ok = |site: &str, network: &str| {
+        picket_api::unifi::is_object_id(site) && picket_api::unifi::is_object_id(network)
+    };
+    for i in list("controller_nat")
+        .iter()
+        .take(picket_api::unifi_nat::MAX_NAT_INTENTS)
+    {
+        if let Ok(n) = picket_api::unifi_nat::NatIntent::deserialize(i)
+            && picket_api::unifi::is_object_id(&n.key)
+            && !n.generation.is_empty()
+            && ids_ok(&n.site, &n.network)
+        {
+            controller.nat.push(n);
+        }
+    }
+    for i in list("controller_nat_rules")
+        .iter()
+        .take(picket_api::unifi_nat::MAX_NAT_RULES)
+    {
+        if let Ok(n) = picket_api::unifi_nat::NatRule::deserialize(i)
+            && picket_api::unifi_nat::is_marker(&n.marker)
+            && ids_ok(&n.site, &n.network)
+            && n.rule_id.as_deref().is_none_or(picket_api::unifi::is_object_id)
+        {
+            controller.nat_rules.push(n);
+        }
+    }
     Requests {
         flush: Flush { dns, lookups },
         revoked_allows,
         granted_allows,
         release,
         lookup_providers: Vec::new(),
+        controller,
     }
 }
 
@@ -925,26 +997,44 @@ impl Convergence {
         if let Err(e) = self.apply_requests().await {
             tracing::warn!("applying requests: {}", crate::diag::cap_chain(&e));
         }
-        let Some(f) = self.latest.clone() else { return };
+        let Some(f) = self.latest.clone() else {
+            // A release-only reply superseded the last manifest: no write under its grant.
+            self.edge.controller.withdraw();
+            return;
+        };
         self.apply_secrets(&f).await;
+        self.edge.controller.set_requests(f.requests.controller.clone());
+        // Before the attempt too: the assignment in use is paired with the config at hand, so it
+        // keeps granting the moment that config runs.
+        self.apply_assignment(&f).await;
+        self.converge_config(&f).await;
+        // After the activation attempt: the assignment is checked against the config that runs
+        // now, whatever became of the one at hand.
+        if let Some(f) = self.latest.clone() {
+            self.apply_assignment(&f).await;
+        }
+    }
+
+    /// The config at hand, when an attempt is due.
+    async fn converge_config(&mut self, f: &Fetched) {
         if self.retry_at.is_none_or(|t| Instant::now() >= t) {
             // Targets the edge didn't live through are held back before their config is even
             // fetched or parsed (#56).
-            if self.hold_if_killed(&f).await {
+            if self.hold_if_killed(f).await {
                 return;
             }
             // An attempt is marked under way from before its config is fetched and parsed (a
             // parse can be what runs out of memory) until its status is out (#56).
-            let mark = self.attempts(&f).then(|| self.targets_key(&f)).flatten();
+            let mark = self.attempts(f).then(|| self.targets_key(f)).flatten();
             if let Some(key) = &mark {
-                let served = self.serves(&f);
+                let served = self.serves(f);
                 crate::oom::begin(
                     &self.edge,
                     crate::oom::AttemptMark::now(key, &f.id, &f.hash, served),
                 )
                 .await;
             }
-            let done = self.fetch_and_converge(&f).await;
+            let done = self.fetch_and_converge(f).await;
             if let Some(key) = &mark {
                 crate::oom::end(&self.edge, key, done).await;
             }
@@ -1272,6 +1362,40 @@ impl Convergence {
         Ok(())
     }
 
+    /// An integrated edge brings its assignment to the one the manifest leases (#729), for the
+    /// site of the config that runs, paired with the config the manifest names: an assignment
+    /// for a config not active yet (one held back, still downloading or failed) is fetched once
+    /// that config runs and never grants under another; the one held keeps granting only under
+    /// the config it was paired with, and stops once the manifest's config fails to activate
+    /// ([`crate::assignment`]).
+    async fn apply_assignment(&self, f: &Fetched) {
+        let active = crate::assignment::active_site(&self.edge);
+        // The manifest's config names another site than the one running: its lease is for that
+        // config, so none applies until it runs (nothing fetched for it meanwhile).
+        let site = match &f.config {
+            Some(Ok(c)) if c.policy.unifi.site != active => None,
+            _ => active,
+        };
+        let failed = matches!(f.config, Some(Err(_)))
+            || (self.status.target.as_deref() == Some(f.id.as_str())
+                && matches!(
+                    self.status.state,
+                    ActivationState::Retrying | ActivationState::Blocked | ActivationState::Reverting
+                ));
+        let offer = f.assignment.as_ref().map(|lease| crate::assignment::Offer {
+            lease,
+            config: &f.hash,
+            failed,
+        });
+        if let Err(e) =
+            crate::assignment::converge_and_recheck(&self.edge, &self.client, offer, site.as_deref()).await
+        {
+            tracing::warn!("UniFi assignment: {}", crate::diag::cap_chain(&e));
+        }
+        // The lease check looks again now: the active config (its site) may have changed too.
+        self.edge.assignment.changed.notify_one();
+    }
+
     fn current_requests(&self) -> Option<Arc<Requests>> {
         let Some(f) = &self.latest else {
             return self.held_revocations.clone();
@@ -1346,8 +1470,17 @@ impl Convergence {
         if applied != state.applied {
             edge.state
                 .update_async(move |s| {
-                    // A transfer or result import can finish during a flush or grant.
+                    // A transfer or result import can finish during a flush or grant, and the
+                    // controller worker records its own results (#729).
                     applied.install_now.clone_from(&s.applied.install_now);
+                    applied.controller_writes.clone_from(&s.applied.controller_writes);
+                    applied
+                        .controller_refresh
+                        .clone_from(&s.applied.controller_refresh);
+                    applied.controller_nat.clone_from(&s.applied.controller_nat);
+                    applied
+                        .controller_nat_rules
+                        .clone_from(&s.applied.controller_nat_rules);
                     s.set_applied(applied);
                 })
                 .await?;

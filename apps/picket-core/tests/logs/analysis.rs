@@ -528,6 +528,7 @@ async fn retro_match_raises_category_answered_for_the_enforcing_profile() {
     assert_eq!(s.metric_total("retro_hits", "\"feed\":\"f-sec\"").await, 2.0);
     let key = picket_core::alerts::category_answered_key(
         picket_core::alerts::AnsweredBy::Feed("f-sec"),
+        Some((&s.edge.id, "tablet")),
         "later.example",
     );
     let a = s.alert(&key).await.expect("category_answered");
@@ -1562,5 +1563,268 @@ async fn waterfall_batch_cost() {
                 lines.len()
             );
         }
+    }
+}
+
+/// #729: a block an integrated edge logged raises `category_blocked` keyed on the device's
+/// edge-scoped key, so two devices behind one name stay apart; the alert carries the record's
+/// time (`answered_at`) and UniFi evidence for the original query link, and keeps the device's
+/// context at the record's time (its port and switch) after the topology history is purged. The
+/// query log shows the same evidence and context.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn integrated_blocks_keep_event_time_device_context() {
+    use picket_api::unifi::{Topology, TopologyEvent, TopologyKind, TopologySource, Uplink};
+    const MAC1: &str = "aa:00:00:00:00:01";
+    const MAC2: &str = "aa:00:00:00:00:02";
+    const SW: &str = "dd:00:00:00:00:01";
+    let s = Setup::new(None).await;
+    let now = Timestamp::now() - jiff::SignedDuration::from_secs(30);
+    let at_ms = now.as_millisecond();
+    let assignment = "ab".repeat(32);
+    let edge = s.edge.id.clone();
+    // The edge served site s1 under that assignment; the laptop has been on port 3 for an hour.
+    {
+        let (edge, a) = (edge.clone(), assignment.clone());
+        s.c.state
+            .db
+            .write(move |c| {
+                c.execute(
+                    "INSERT INTO unifi_assignments(edge_id, assignment_id, generation, site_id, created_at, body_json)
+                     VALUES (?1, ?2, 'g1', 's1', '2026-01-01T00:00:00Z', '{}')",
+                    rusqlite::params![edge, a],
+                )?;
+                let t = Topology {
+                    batch_id: "b1".into(),
+                    generation: "g1".into(),
+                    site: "s1".into(),
+                    history_from_ms: Some(at_ms - 3_600_000),
+                    history_to_ms: Some(at_ms + 60_000),
+                    events: vec![TopologyEvent {
+                        key: "h:1".into(),
+                        at_ms: at_ms - 3_600_000,
+                        mac: MAC1.into(),
+                        kind: TopologyKind::Connected,
+                        source: TopologySource::History,
+                        wired: Some(true),
+                        uplink: Uplink {
+                            switch_mac: Some(SW.into()),
+                            port: Some(3),
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                };
+                picket_core::unifi::topology::store_batch(c, &t, at_ms + 60_000)?;
+                Ok::<_, anyhow::Error>(())
+            })
+            .await
+            .unwrap();
+    }
+    let integrated = |seq: u64, mac: &str| {
+        let mut r = s.block("b-u", seq, now, "ads.example", "ads.example");
+        r["mac"] = json!(mac);
+        r["network"] = json!("n1");
+        r["assignment"] = json!(assignment);
+        r["selected"] = json!("group_profile");
+        r["device_key"] = json!(format!("mac:{mac}"));
+        r["ctags"] = json!(["kids", "Not A Tag"]);
+        r
+    };
+    s.post(vec![integrated(1, MAC1), integrated(2, MAC2)]).await;
+    assert_eq!(s.drain().await, 2);
+
+    let key =
+        |mac: &str| picket_core::alerts::category_blocked_key(&format!("{edge}/mac:{mac}"), "ads.example");
+    let a = s.alert(&key(MAC1)).await.expect("the laptop's alert");
+    assert!(
+        s.alert(&key(MAC2)).await.is_some(),
+        "another device behind the same name keeps its own alert"
+    );
+    let d = &a["details"];
+    assert_eq!(d["answered_at"], json!(ts(now)), "{d}");
+    assert_eq!(d["edge"], json!(edge));
+    assert_eq!(d["assignment"], json!(assignment));
+    assert_eq!(d["mac"], MAC1);
+    assert_eq!(d["network"], "n1");
+    assert_eq!(d["selected"], "group_profile");
+    assert_eq!(d["device"], "tablet", "the name stays the display");
+    let id = a["id"].as_i64().unwrap();
+    let (st, detail) = get(&s.c, &format!("/alerts/{id}")).await;
+    assert_eq!(st, 200, "{detail}");
+    let ctx = detail["device_context"].clone();
+    assert_eq!(ctx["mac"], MAC1, "{ctx}");
+    assert_eq!(ctx["switch_mac"], SW);
+    assert_eq!(ctx["port"], 3);
+    assert_eq!(ctx["location"], "observed");
+    assert_eq!(ctx["identity"], "observed");
+    assert_eq!(ctx["confidence"], "observed");
+    assert_eq!(ctx["site"], "s1");
+    assert_eq!(ctx["ctags"], json!(["kids"]), "only tags are kept");
+    assert_eq!(ctx["record"], d["record"]);
+
+    // The query log keeps the evidence, and joins the topology at the record's time.
+    let record = d["record"].as_str().unwrap();
+    let (st, q) = get(&s.c, &format!("/logs/{record}")).await;
+    assert_eq!(st, 200, "{q}");
+    assert_eq!(q["mac"], MAC1);
+    assert_eq!(q["assignment"], json!(assignment));
+    assert_eq!(q["device_key"], json!(format!("mac:{MAC1}")));
+    assert_eq!(q["ctags"], json!(["kids"]));
+    assert_eq!(q["device_context"]["port"], 3, "{q}");
+
+    // Purged history: the alert keeps what it saw.
+    s.c.state
+        .db
+        .write(|c| {
+            c.execute_batch(
+                "DELETE FROM unifi_topology; DELETE FROM unifi_topology_ips; DELETE FROM unifi_topology_spans;
+                 DELETE FROM unifi_assignments;",
+            )?;
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
+        .unwrap();
+    let (_, after) = get(&s.c, &format!("/alerts/{id}")).await;
+    assert_eq!(after["device_context"], ctx);
+    let (_, q) = get(&s.c, &format!("/logs/{record}")).await;
+    assert_eq!(
+        q["device_context"]["location"], "unknown",
+        "the log's join has nothing left"
+    );
+    assert_eq!(
+        q["device_context"]["gap"], "assignment_unknown",
+        "the assignment the record names is gone with the history: an explicit gap"
+    );
+}
+
+/// #729 delayed feed alerts: two devices on the first edge, sharing one display name, and the
+/// first device also on a second edge, ask for one name; a device-free record (no key, no name)
+/// asks too. A later feed entry raises one `category_answered` per (edge, device), each counting
+/// its own answer, naming its own record (`answered_at`, edge, device key) and keeping that
+/// record's device context and only that device's evidence on that edge, after the logs are gone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn retro_match_alerts_each_device_on_its_edge() {
+    let s = Setup::new(None).await;
+    let e2 = common::edge::FakeEdge::registered(&s.c, "e2").await;
+    s.c.state.edges.publisher.render(&s.c.state, None).await.unwrap();
+    let mut config2 = String::new();
+    wait("the second edge's config", || {
+        let cur = s.c.state.edges.publisher.current(&e2.id);
+        if let Some(p) = &cur {
+            config2 = p.config_id.clone();
+        }
+        let ok = cur.is_some();
+        async move { ok }
+    })
+    .await;
+    let then = Timestamp::now() - jiff::SignedDuration::from_mins(150);
+    // An integrated edge's record of `mac` from `addr`, its device named `tablet` on both.
+    let integrated = |seq: u64, mac: &str, addr: &str| {
+        let mut r = s.q(
+            "b-d",
+            seq,
+            then + jiff::SignedDuration::from_secs(seq as i64),
+            "late.example",
+            "allow",
+            Value::Null,
+        );
+        r["source_addr"] = json!(addr);
+        r["mac"] = json!(mac);
+        r["network"] = json!("lan");
+        r["selected"] = json!("network_profile");
+        r["device_key"] = json!(format!("mac:{mac}"));
+        r
+    };
+    let first = integrated(1, "aa:00:00:00:00:01", "192.0.2.10");
+    let second = integrated(2, "aa:00:00:00:00:02", "192.0.2.11");
+    let mut anonymous = s.q(
+        "b-d",
+        3,
+        then + jiff::SignedDuration::from_secs(3),
+        "late.example",
+        "allow",
+        Value::Null,
+    );
+    anonymous["source_addr"] = json!("192.0.2.99");
+    anonymous.as_object_mut().unwrap().remove("device");
+    let mut elsewhere = integrated(4, "aa:00:00:00:00:01", "192.0.2.10");
+    elsewhere["versions"]["config"] = json!(short(&config2));
+    s.post(vec![first, second, anonymous]).await;
+    let r = e2.post_logs(&[elsewhere]).await;
+    assert_eq!(r.status(), 200, "{}", r.text().await.unwrap());
+    s.drain().await;
+    picket_core::logs::analysis::drain_retro(&s.c.state)
+        .await
+        .unwrap();
+    save(
+        &s.c,
+        "f-sec",
+        "||ads.example^\n||tracker.example^\n||198.51.100.7^\n||late.example^\n",
+    )
+    .await;
+    let hits = picket_core::logs::analysis::drain_retro(&s.c.state)
+        .await
+        .unwrap();
+    assert_eq!(hits, 4);
+    let e1 = s.edge.id.clone();
+    let expected = [
+        (e1.clone(), format!("{e1}/mac:aa:00:00:00:00:01"), 1),
+        (e1.clone(), format!("{e1}/mac:aa:00:00:00:00:02"), 2),
+        (e1.clone(), "192.0.2.99".to_string(), 3),
+        (e2.id.clone(), format!("{}/mac:aa:00:00:00:00:01", e2.id), 4),
+    ];
+    let n: i64 = s
+        .scalar_core("SELECT count(*) FROM alerts WHERE kind = 'category_answered'")
+        .await;
+    assert_eq!(n, 4, "one alert per edge and device");
+    let mut ids = Vec::new();
+    for (edge, device, seq) in &expected {
+        let key = picket_core::alerts::category_answered_key(
+            picket_core::alerts::AnsweredBy::Feed("f-sec"),
+            Some((edge, device)),
+            "late.example",
+        );
+        let a = s.alert(&key).await.unwrap_or_else(|| panic!("{key}"));
+        assert_eq!(a["count"], 1, "{key}");
+        assert_eq!(a["edge"], json!(edge));
+        assert_eq!(a["details"]["edge"], json!(edge));
+        let at = ts(then + jiff::SignedDuration::from_secs(*seq));
+        assert_eq!(a["details"]["answered_at"], json!(at), "{key}");
+        let id = a["id"].as_i64().unwrap();
+        picket_core::logs::evidence::run_backfill(&s.c.state, id)
+            .await
+            .unwrap();
+        ids.push((id, *seq, edge.clone(), device.clone()));
+    }
+    // Each alert's evidence is its own device's record on its edge, nothing else.
+    for (id, seq, edge, _) in &ids {
+        let copies: String = s
+            .scalar_core(&format!(
+                "SELECT group_concat(json_extract(record_json, '$.edge') || '#' || json_extract(record_json, '$.seq'))
+                 FROM alert_evidence WHERE alert_id = {id}"
+            ))
+            .await;
+        assert_eq!(copies, format!("{edge}#{seq}"), "alert {id}");
+    }
+    // The logs go: each alert keeps its own record's context; the device-free one has none.
+    for (hour, path) in picket_core::logs::LogStore::new(&s.c.state.data_dir)
+        .list()
+        .unwrap()
+    {
+        let _ = hour;
+        std::fs::remove_file(path).unwrap();
+    }
+    for (id, seq, edge, device) in &ids {
+        let (st, v) = get(&s.c, &format!("/alerts/{id}")).await;
+        assert_eq!(st, 200, "{v}");
+        let ctx = &v["device_context"];
+        if *seq == 3 {
+            assert!(ctx.is_null(), "{v}");
+            continue;
+        }
+        assert_eq!(ctx["edge"], json!(edge));
+        assert_eq!(ctx["at"], json!(ts(then + jiff::SignedDuration::from_secs(*seq))));
+        assert_eq!(format!("{edge}/{}", ctx["device_key"].as_str().unwrap()), *device);
     }
 }

@@ -75,7 +75,7 @@ pub fn free_port() -> u16 {
 pub fn free_ports() -> (u16, u16) {
     loop {
         let (a, b) = (free_port(), free_port());
-        if a != b {
+        if a != b && ![a, b].contains(&picket_core::settings::DEFAULT_DOWNLOADS_PORT) {
             return (a, b);
         }
     }
@@ -88,9 +88,8 @@ pub fn init_dir() -> (tempfile::TempDir, InitOutcome, u16, u16) {
     let out = picket_core::instance::init(&InitOptions {
         data_dir: d.path().to_path_buf(),
         web_port: Some(web),
-        web_addresses: None,
         edge_port: Some(edge),
-        lanca_zones: None,
+        ..Default::default()
     })
     .unwrap();
     (d, out, web, edge)
@@ -191,11 +190,23 @@ pub struct Core {
 }
 
 impl Core {
+    /// The administration port.
     pub fn web(&self) -> SocketAddr {
-        SocketAddr::from(([127, 0, 0, 1], self.info.web[0].port()))
+        SocketAddr::from(([127, 0, 0, 1], self.info.web.admin.port()))
     }
     pub fn base(&self, scheme: &str) -> String {
-        format!("{scheme}://127.0.0.1:{}", self.info.web[0].port())
+        format!("{scheme}://127.0.0.1:{}", self.info.web.admin.port())
+    }
+    /// The downloads port's base URL: lists, the LAN CA root and the extension builds.
+    pub fn downloads(&self, scheme: &str) -> String {
+        format!("{scheme}://127.0.0.1:{}", self.info.web.downloads.port())
+    }
+    /// The metrics export's URL, when `metrics.enabled` was set at start.
+    pub fn metrics_url(&self, scheme: &str) -> Option<String> {
+        self.info
+            .web
+            .metrics
+            .map(|a| format!("{scheme}://127.0.0.1:{}/metrics", a.port()))
     }
     /// The `Cookie` header that presents [`Core::session`].
     pub fn cookie(&self) -> String {

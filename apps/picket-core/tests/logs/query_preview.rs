@@ -3,7 +3,7 @@
 mod pipeline;
 
 use crate::common;
-use common::bundles::{get, load, manual_feed, network, put_entity, ui};
+use common::bundles::{get, load, manual_feed, put_entity, ui};
 use common::edge::FakeEdge;
 use common::{Core, FileSave};
 use picket_core::clock::ManualTime;
@@ -673,7 +673,7 @@ async fn source_overrides_and_unknown_admission_do_not_claim_a_refusal() {
         "{r}"
     );
     let mut p = profile();
-    p["admitted_sources"] = network(&c, "doc-net", &["192.0.2.0/24"]).await;
+    p["admitted_sources"] = serde_json::json!(["192.0.2.0/24"]);
     put_entity(&c, "profiles", "preview-profile", p).await;
     common::settled(&c).await;
     let mut b = body(&edge, "clean.preview.demo");
@@ -985,7 +985,7 @@ async fn sample_grants_use_the_first_scrubbed_duplicate_ttl() {
 async fn inferred_source_belongs_to_the_newest_observed_event() {
     let (c, edge) = setup().await;
     let mut p = profile();
-    p["admitted_sources"] = network(&c, "one-host", &["192.0.2.10/32"]).await;
+    p["admitted_sources"] = serde_json::json!(["192.0.2.10/32"]);
     put_entity(&c, "profiles", "preview-profile", p).await;
     common::settled(&c).await;
     let now = c.state.clock.now();
@@ -1046,9 +1046,9 @@ async fn missing_address_cannot_make_a_skipped_mac_profile_look_definitive() {
     let (c, edge) = setup().await;
     let mac = "02:00:00:00:00:9b";
     let mut assigned = profile();
-    assigned["admitted_sources"] = network(&c, "doc-net", &["192.0.2.0/24"]).await;
+    assigned["admitted_sources"] = serde_json::json!(["192.0.2.0/24"]);
     put_entity(&c, "profiles", "preview-profile", assigned).await;
-    let by_mac = network(&c, "by-mac", &[mac]).await;
+    let by_mac = serde_json::json!([mac]);
     put_entity(
         &c,
         "profiles",
@@ -1102,7 +1102,7 @@ async fn missing_address_leaves_client_range_rules_undecided() {
     let (c, edge) = setup().await;
     let mac = "02:00:00:00:00:99";
     let mut p = profile();
-    p["admitted_sources"] = network(&c, "by-mac", &[mac]).await;
+    p["admitted_sources"] = serde_json::json!([mac]);
     put_entity(&c, "profiles", "preview-profile", p).await;
     let client_rules =
         "||client.preview.demo^$client=192.0.2.0/24\n||notclient.preview.demo^$client=~192.0.2.0/24\n";
@@ -1654,7 +1654,7 @@ async fn duplicate_source_prefixes_keep_the_edges_first_owner() {
         &c,
         "profiles",
         "preview-denied",
-        json!({"id":"preview-denied","name":"Denied","admitted_sources":network(&c, "test-net-2", &["198.51.100.0/24"]).await}),
+        json!({"id":"preview-denied","name":"Denied","admitted_sources":serde_json::json!(["198.51.100.0/24"])}),
     )
     .await;
     let response = ui(&c, Method::PUT, "/settings")
@@ -1733,6 +1733,38 @@ async fn preview_separates_same_text_query_name_and_answer_address() {
     assert_eq!(r["before"]["winning_rule"]["bundle"], "preview-block", "{r}");
     assert_eq!(
         r["before"]["winning_rule"]["matches"][0]["rule"], "1.2.3.0/24",
+        "{r}"
+    );
+    c.stop.cancel();
+}
+
+/// An integrated edge (#729) chooses the profile, `$client` and `$ctag` by its UniFi assignment
+/// from what it verifies on ingress: the preview says it can't tell, and never falls back to the
+/// default profile or a client entry, which that edge doesn't use.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_integrated_edge_preview_never_takes_standalone_selection() {
+    let (c, edge) = setup().await;
+    put_entity(&c,"clients","preview-range",json!({"name":"preview-range","source_ips":["192.0.2.0/24"],"tags":["child"],"profile":"preview-profile"})).await;
+    common::settled(&c).await;
+    let r = preview(&c, body(&edge, "tagged.preview.demo")).await;
+    assert_eq!(r["before"]["selection"]["reason"], "client_range", "{r}");
+    let mut ed = serde_json::to_value(&c.state.config.model().await.unwrap().edges[&edge.id]).unwrap();
+    ed["unifi"]["site"] = json!("s1");
+    put_entity(&c, "edges", &edge.id, ed).await;
+    common::settled(&c).await;
+    let r = preview(&c, body(&edge, "tagged.preview.demo")).await;
+    let before = &r["before"];
+    assert_eq!(before["selection"]["reason"], "unifi_assignment");
+    assert_eq!(before["outcome"], "unknown", "{r}");
+    assert!(before["selection"]["profile"].is_null(), "{r}");
+    assert!(before["selection"]["client"].is_null(), "{r}");
+    assert!(before["winning_rule"].is_null(), "{r}");
+    assert!(
+        before["unknowns"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|u| u.as_str().is_some_and(|u| u.contains("UniFi assignment"))),
         "{r}"
     );
     c.stop.cancel();

@@ -2,8 +2,9 @@
 // review the UI without a core: three edges (one offline), profiles and clients, devices, a day of
 // queries, a held feed update, new feeds to review and open alerts. Times are relative to the
 // moment the demo starts, so ranges and "last seen" read naturally.
-import type { Alert, BundleDef, ClientDef, EdgeView, FeedDef, LogRecord, NetworkDef, NetworkRef, ProfileDef, SeenDevice } from "../src/api/types";
+import type { Alert, BundleDef, ClientDef, EdgeView, FeedDef, LogRecord, ProfileDef, SeenDevice } from "../src/api/types";
 import { placeholderBuilds, type DemoBuild } from "./extension";
+import { seedUniFi, homePolicies } from "./unifi";
 import { initInvestigate } from "./investigate";
 
 /** Deterministic descending comparison for keyset pagination in the demo adapter. */
@@ -65,10 +66,9 @@ export interface DemoBundle {
 export interface DemoState {
   startedAt: number;
   fixtures: Fixtures;
+  unifi: ReturnType<typeof seedUniFi>;
   edges: DemoEdge[];
   profiles: ProfileDef[];
-  /** The household's own networks; the built-in ones are core's (demo/networks.ts). */
-  networks: NetworkDef[];
   clients: ClientDef[];
   bundles: DemoBundle[];
   feeds: FeedDef[];
@@ -227,14 +227,6 @@ function edge(template: EdgeView, id: string, name: string, platform: "unifi" | 
   };
 }
 
-/** What an edge's own settings cover, by interface name: the destination firewall and, on UniFi, the port-53 redirect. */
-function covers(fw: [string, "enforce" | "monitor" | "off"][], redirect: string[] | null, reach: NetworkRef[] = [], exempt: NetworkRef[] = []): Partial<EdgeView> {
-  return {
-    firewall: { ack_wait_ms: 20, always_reachable: reach, exempt_sources: exempt, interfaces: fw.map(([name, mode]) => ({ name, mode })) },
-    unifi: { redirect: redirect ? { interfaces: redirect, ipv6: true } : null },
-  } as Partial<EdgeView>;
-}
-
 function profile(template: ProfileDef, over: Partial<ProfileDef>): ProfileDef {
   return { ...template, ...over };
 }
@@ -243,7 +235,7 @@ function feed(template: FeedDef, id: string, name: string, provider: string | nu
   return { ...template, id, name, provider, category, system: false, safety_check_against: null, rule_policy: provider ? { redirects: null, client_rules: null, browser_changes: null } : template.rule_policy, file: provider ? `adblock/${id.replace(`${provider}-`, "")}.txt` : null } as FeedDef;
 }
 
-export function seed(fixtures: Fixtures, now = Date.now()): DemoState {
+export function seed(fixtures: Fixtures, now = Date.now(), consoleIcon?: string): DemoState {
   const items = <T>(path: string) => (fixtures[path] as { items: T[] }).items;
   const edgeT = items<EdgeView>("/edges")[0];
   const profileT = items<ProfileDef>("/profiles")[0];
@@ -251,11 +243,12 @@ export function seed(fixtures: Fixtures, now = Date.now()): DemoState {
   const bundleDefs = items<BundleDef>("/bundles");
 
   const edges = [
-    // Home's firewall covers a network it no longer reports (br40).
-    // Its firewall lets everyone reach the NAS and printers, and doesn't check the IoT devices.
-    edge(edgeT, "e-home", "Home gateway", "unifi", true, now - 20_000, covers([["br0", "enforce"], ["br20", "monitor"], ["br40", "monitor"]], ["br0", "br20"], [{ network: "nas-printers" }], [{ network: "iot" }])),
-    edge(edgeT, "e-office", "Office", "debian", true, now - 35_000, covers([["eth0", "monitor"]], null)),
-    edge(edgeT, "e-cabin", "Cabin", "unifi", false, now - 3 * HOUR - 12 * MIN, covers([["br0", "enforce"]], ["br0"])),
+    edge(edgeT, "e-home", "Home gateway", "unifi", true, now - 20_000, {
+      firewall: { ack_wait_ms: 20, interfaces: [] },
+      unifi: { site: "home", gateway: { mode: "monitor" }, networks: structuredClone(homePolicies) },
+    }),
+    edge(edgeT, "e-office", "Office", "debian", true, now - 35_000, { firewall: { ack_wait_ms: 20, interfaces: [{ name: "eth0", mode: "monitor" }] } }),
+    edge(edgeT, "e-cabin", "Cabin", "unifi", false, now - 3 * HOUR - 12 * MIN, { unifi: { site: "cabin" }, firewall: { interfaces: [], ack_wait_ms: 20 } }),
   ];
 
   const profiles = [
@@ -268,16 +261,7 @@ export function seed(fixtures: Fixtures, now = Date.now()): DemoState {
       trial_bundles: [],
       temporary_allows: { ...(profileT.temporary_allows ?? {}), self_service: true } as ProfileDef["temporary_allows"],
     }),
-    profile(profileT, { id: "guests", name: "Guests", block: ["block-common"], allow: [], trial_bundles: [], query_log: "blocked_and_problems", admitted_sources: [{ network: "guest-wifi" }] }),
-  ];
-
-  const net = (id: string, name: string, entries: string[]): NetworkDef => ({ id, name, entries, system: false });
-  const networks = [
-    net("home-lan", "Home LAN", ["192.168.1.0/24", "fd00:1::/64"]),
-    net("guest-wifi", "Guest Wi-Fi", ["192.168.50.0/24"]),
-    net("iot", "IoT devices", ["192.168.40.0/24", "a4:83:e7:01:02:03", "d2:5f:11:aa:bb:cc", "3c:22:fb:99:88:77"]),
-    net("monitoring", "Monitoring hosts", ["192.168.1.20", "192.168.1.21"]),
-    net("nas-printers", "NAS and printers", ["192.168.1.5", "192.168.1.10"]),
+    profile(profileT, { id: "guests", name: "Guests", block: ["block-common"], allow: [], trial_bundles: [], query_log: "blocked_and_problems", admitted_sources: ["192.168.50.0/24"] }),
   ];
 
   const clients: ClientDef[] = [
@@ -337,16 +321,10 @@ export function seed(fixtures: Fixtures, now = Date.now()): DemoState {
   const pick = <T>(xs: T[]) => xs[Math.floor(rand() * xs.length)];
   const logs: LogRecord[] = [];
   const blockedNames = Object.keys(LISTED);
-  for (let i = 0; i < 260; i++) {
-    const dev = pick(devices);
-    const edgeId = dev.edge ?? "e-home";
-    const offline = edgeId === "e-cabin";
-    const ts = now - Math.floor((offline ? 3 * HOUR + 20 * MIN : 0) + rand() ** 1.6 * 26 * HOUR) - i * 137;
-    const prof = profileOf[dev.key] ?? "default";
-    const kids = prof === "kids";
+  function sampleQuery(kids: boolean) {
     const roll = rand();
     let qname = pick(ALLOWED_NAMES);
-    let decision = "allow";
+    let decision: "allow" | "block" | "servfail" = "allow";
     let reason: unknown = null;
     if (roll < 0.22) {
       const candidates = blockedNames.filter((n) => LISTED[n].bundle === "block-common" || kids);
@@ -360,6 +338,17 @@ export function seed(fixtures: Fixtures, now = Date.now()): DemoState {
       qname = "broken.example.invalid";
       decision = "servfail";
     }
+    const answers = { allow: ["203.0.113.10"], block: ["0.0.0.0"], servfail: [] };
+    return { qname, decision, reason, answers: answers[decision] };
+  }
+  for (let i = 0; i < 260; i++) {
+    const dev = pick(devices);
+    const edgeId = dev.edge ?? "e-home";
+    const offline = edgeId === "e-cabin";
+    const ts = now - Math.floor((offline ? 3 * HOUR + 20 * MIN : 0) + rand() ** 1.6 * 26 * HOUR) - i * 137;
+    const prof = profileOf[dev.key] ?? "default";
+    const kids = prof === "kids";
+    const { qname, decision, reason, answers } = sampleQuery(kids);
     const id = Buffer.from(`${iso(ts)}\t${edgeId}\tb-demo\t${i}`).toString("base64url");
     logs.push({
       id,
@@ -371,13 +360,15 @@ export function seed(fixtures: Fixtures, now = Date.now()): DemoState {
       proto: edgeId === "e-office" ? "udp" : "doh",
       source_addr: dev.addresses[0],
       device: dev.key,
+      ctags: [],
+      ctags_complete: true,
       profile: prof,
       qname,
       qtype: rand() < 0.8 ? "A" : "AAAA",
       rcode: decision === "servfail" ? "SERVFAIL" : "NOERROR",
       decision,
       reason,
-      answers: decision === "allow" ? ["203.0.113.10"] : decision === "block" ? ["0.0.0.0"] : [],
+      answers,
       targets: [],
       cname: [],
       truncated: false,
@@ -440,7 +431,7 @@ export function seed(fixtures: Fixtures, now = Date.now()): DemoState {
   // The offline edge missed the last change: core names it, the edge has not applied it.
   config["e-cabin"] = { id: hex("config:1"), namedAt: now - 2 * HOUR, activeAt: null };
 
-  const state: DemoState = { startedAt: now, fixtures, edges, profiles, networks, clients, bundles, feeds, devices, logs, alerts, defaultProfile: "default", config, configSeq: 1, extension: placeholderBuilds };
+  const state: DemoState = { startedAt: now, fixtures, unifi: seedUniFi(devices, now, consoleIcon), edges, profiles, clients, bundles, feeds, devices, logs, alerts, defaultProfile: "default", config, configSeq: 1, extension: placeholderBuilds };
   attachLogWatcher(state);
   initInvestigate(state, now);
   return state;

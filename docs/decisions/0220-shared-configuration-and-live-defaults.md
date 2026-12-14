@@ -1,5 +1,8 @@
 # 0220. Shared DNS configuration and live defaults
 
+> [Decision 0260](0260-network-assignments.md) supersedes the related parts of this record.
+> Network Lists and their selectors have been retired. Standalone profiles admit addresses, prefixes and MACs directly. Integrated edges use per-site assignments.
+
 Issues: #11 (shared configuration), #12 (live defaults and provenance). Related: #14 and PR #38
 (outbound proxies, decision record 0210), #5 (UI), #7 (edge interfaces), #9 (protection
 scope).
@@ -541,8 +544,10 @@ included (`storage::instance_recovery::profile_and_edge_intents_survive_a_recove
 edge that doesn't set the field, at its first start, with no save. Release notes name each such
 change, and call out these in particular:
 
-- privacy- and security-relevant profile behaviour: `query_log` (what core keeps of a profile's
-  queries), `traffic_alerts`, `temporary_allows` (self service and its caps), `firewall`
+- `query_log`, which affects internal traffic and storage. See
+  [internal processing and external privacy](0042-checks-without-query-records.md#internal-processing-and-external-privacy)
+  for what external services may receive.
+- `traffic_alerts`, `temporary_allows` (self service and its caps), `firewall`
   (whether answers open the firewall, and for whom) and `block_response`;
 - edge memory budgets (`bundle_budget_mib`, `overlay_budget_mib`, `verdict_budget_mib`) and
   `cache.size_mib`, with the platforms they reach (decision record 0230);

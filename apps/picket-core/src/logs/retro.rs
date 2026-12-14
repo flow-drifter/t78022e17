@@ -44,9 +44,10 @@
 //!   a bundle in the record's profile's `block` list takes (that list as in the record's config
 //!   version), whose `$client`, `$ctag` or `$dnstype`, if any, matches the record. Each match
 //!   counts in `retro_hits{feed}` at the time of the run, and raises `category_answered` (keyed on
-//!   the feed and the registrable domain) for profiles whose `traffic_alerts.feed_categories` include the
-//!   feed's category: a step's matches are grouped by alert key and each key is raised once with
-//!   their count. A feed the profile only trials never counts.
+//!   the feed, the record's device on its edge and the registrable domain) for profiles whose
+//!   `traffic_alerts.feed_categories` include the feed's category: a step's matches are grouped
+//!   by alert key and each key is raised once with their count. A feed the profile only trials
+//!   never counts.
 //!
 //! Work on one partition holds that partition's retro lock, so a close, a run's match and a late
 //! record never race.
@@ -63,7 +64,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
-use super::analysis::{FailPoint, feed_category, raise_security};
+use super::analysis::{FailPoint, feed_category};
 use super::attribution::{Env, value_qtype};
 use super::evidence::EvidenceRule;
 use super::partition::{Partition, hour_key};
@@ -124,8 +125,9 @@ pub struct SeenRun {
     pub at: Timestamp,
 }
 
-/// One `category_answered` key's matches in a step: the first match (shown in the alert), the
-/// feed's category, the name the feed marks bad, the matches' count and up to 16 matched
+/// One `category_answered` key's matches in a step: the first match (shown in the alert, its
+/// device's record), the feed's category, the name the feed marks bad, the device
+/// ([`super::evidence::group_of`] on the record's edge), the matches' count and up to 16 matched
 /// addresses.
 struct Group {
     rec: Arc<Rec>,
@@ -134,6 +136,7 @@ struct Group {
     value: String,
     cat: &'static str,
     bad_name: String,
+    device: String,
     n: u32,
     ips: BTreeSet<String>,
 }
@@ -181,7 +184,14 @@ impl Tally {
         } else {
             value.to_string()
         };
-        let key = alerts_mod::category_answered_key(alerts_mod::AnsweredBy::Feed(&run.feed), &bad_name);
+        // Keyed on the device as `category_blocked` is: each device's answers are an alert of
+        // their own, with its own record's context and evidence.
+        let device = super::evidence::group_of(rec);
+        let key = alerts_mod::category_answered_key(
+            alerts_mod::AnsweredBy::Feed(&run.feed),
+            Some((&rec.edge, &device)),
+            &bad_name,
+        );
         let g = self.groups.entry(key).or_insert_with(|| Group {
             rec: rec.clone(),
             run: run.clone(),
@@ -189,6 +199,7 @@ impl Tally {
             value: value.to_string(),
             cat,
             bad_name,
+            device,
             n: 0,
             ips: BTreeSet::new(),
         });
@@ -713,8 +724,12 @@ impl<'a> StepMatch<'a> {
             return Ok(false);
         }
         // The entry's conditions for this record: `$client`, `$ctag`, `$dnstype` (rules.md §4).
-        let client = ClientCtx::of(Some(&cfg), &r.client_ip, r.device.as_deref());
+        let client = ClientCtx::of(env.c, Some(&cfg), r)?;
         let cands = self.eval_of(entry);
+        // A rule that turns on who the client was, which the record doesn't keep, isn't counted.
+        if client.undetermined(&cands) {
+            return Ok(false);
+        }
         let res = client.eval(&cands, value, value_qtype(stage, value, r.qtype_num()));
         Ok(matches!(res.outcome, Outcome::Block))
     }
@@ -1159,11 +1174,12 @@ async fn commit_step(
 }
 
 /// Raises the effects of a step's `tally` in `tx`: `retro_hits{feed}` at each run's time, and
-/// `category_answered` (keyed on the feed and the registrable domain) once per key with its
-/// matches' count. Each key is raised on its own (a savepoint): one that keeps failing is skipped
-/// and counted after [`super::analysis::MAX_ATTEMPTS`] steps (`analysis_skipped{work="retro"}`),
-/// while it has attempts left the step fails and is retried (README §2). Returns the metric
-/// increments and how many keys were skipped.
+/// `category_answered` (keyed on the feed, the device and the registrable domain) once per key
+/// with its matches' count. Each key is raised on its own (a savepoint): one that keeps failing is
+/// skipped and counted after [`super::analysis::MAX_ATTEMPTS`] steps
+/// (`analysis_skipped{work="retro"}`), while it has attempts left the step fails and is retried,
+/// so a bad key never stalls the rest. Returns the metric increments and how many keys were
+/// skipped.
 fn apply_hits_in(
     an: &super::analysis::Analysis,
     hour: Timestamp,
@@ -1189,6 +1205,15 @@ fn apply_hits_in(
     for (key, g) in &tally.groups {
         let domain = crate::psl::grouping_key(&g.bad_name);
         let device = super::evidence::device_of(&g.rec);
+        let mut details = json!({
+            "source": "feed", "feed": g.run.feed, "category": g.cat, "domain": domain,
+            "name": g.rec.qname, "value": g.value, "rule": g.entry.raw, "line": g.entry.line,
+            "run": g.run.id, "added_at": crate::util::ts(&g.run.at), "answered_at": g.rec.ts,
+            "profile": g.rec.profile, "device": device, "source_addr": g.rec.client_ip,
+            "edge": g.rec.edge, "record": super::record::record_id(&g.rec.ts, &g.rec.edge, &g.rec.boot, g.rec.seq),
+            "matches": g.n,
+        });
+        super::analysis::record_details(&g.rec, &mut details);
         let spec = RaiseSpec::new(
             "category_answered",
             alerts_mod::category_answered_severity(g.cat == "security"),
@@ -1199,22 +1224,17 @@ fn apply_hits_in(
                 crate::util::sanitize_for_message(&domain, 256),
                 crate::util::sanitize_for_message(&g.run.feed, 128)
             ),
-            json!({
-                "source": "feed", "feed": g.run.feed, "category": g.cat, "domain": domain,
-                "name": g.rec.qname, "value": g.value, "rule": g.entry.raw, "line": g.entry.line,
-                "run": g.run.id, "added_at": crate::util::ts(&g.run.at), "answered_at": g.rec.ts,
-                "profile": g.rec.profile, "device": device, "source_addr": g.rec.client_ip,
-                "edge": g.rec.edge, "record": super::record::record_id(&g.rec.ts, &g.rec.edge, &g.rec.boot, g.rec.seq),
-                "matches": g.n,
-            }),
+            details,
         )
         .feed(&g.run.feed)
         .seen_on_edge(&g.rec.edge)
         .occurrences(g.n);
-        // Its evidence: the records for names under the domain, in the query or the answer, and
-        // those whose answer holds a matched address (core.md §9 Evidence).
+        // Its evidence: the device's records on its edge for names under the domain, in the
+        // query or the answer, and those whose answer holds a matched address.
         let rule = EvidenceRule {
             domain,
+            device: Some(g.device.clone()),
+            edge: Some(g.rec.edge.clone()),
             answers: true,
             ips: g.ips.iter().cloned().collect(),
             ..Default::default()
@@ -1228,7 +1248,17 @@ fn apply_hits_in(
                 if an.poisoned_in("retro_effects", &g.rec.qname) {
                     anyhow::bail!("a poisoned alert key (test)");
                 }
-                raise_security(alerts, tx, &spec, rule, &mut one_ch, &mut one_new)?;
+                let now = alerts.now_ts();
+                super::analysis::raise_record_security(
+                    alerts,
+                    tx,
+                    &spec,
+                    rule,
+                    &g.rec,
+                    &now,
+                    &mut one_ch,
+                    &mut one_new,
+                )?;
                 Ok(())
             },
         )?;

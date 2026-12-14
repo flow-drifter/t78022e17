@@ -66,6 +66,19 @@ pub struct Requests {
     pub revoked_allows: Option<RevokedAllows>,
     /// The temporary allows core asks the edge to make (UI need A-26, `edges::grants`).
     pub granted_allows: Vec<picket_api::edge_config::GrantedAllow>,
+    /// The UniFi assignment's lease (`crate::unifi::issue`).
+    pub assignment: Option<picket_api::unifi::AssignmentLease>,
+    /// Controller writes for the designated edge (`crate::unifi::listed_writes`).
+    pub controller_writes: Vec<picket_api::unifi::ControllerWrite>,
+    /// A read core asks the designated edge for (`crate::unifi::store::refresh_request`).
+    pub controller_refresh: Option<String>,
+    /// The designated edge's right to write to the controller in force
+    /// (`crate::unifi::authority`).
+    pub controller_authority: Option<picket_api::unifi::ControllerAuthority>,
+    /// The designated edge's port-53 NAT intents and the rules Picket created
+    /// (`crate::unifi::nat::requests`).
+    pub controller_nat: Vec<picket_api::unifi_nat::NatIntent>,
+    pub controller_nat_rules: Vec<picket_api::unifi_nat::NatRule>,
 }
 
 /// Whether an edge may run a synchronous lookup provider of `module`: only once the edge has
@@ -95,6 +108,15 @@ pub struct EdgeState {
     /// The LAN CA's current root: edges replace managed certificates another root issued
     /// (`EdgeConfig.lanca_root`; core.md §11, edge.md §5).
     pub lanca_root: Option<String>,
+    /// The UniFi controller, on the designated edge only (`crate::unifi::controller_config`).
+    pub unifi_controller: Option<picket_api::unifi::ControllerConfig>,
+    /// The UniFi assignment issued to the edge now, whose lease is `requests.assignment`.
+    pub unifi_issued: Option<std::sync::Arc<crate::unifi::Issued>>,
+    /// The edge's network policies that wait for an operator's confirmation
+    /// (`crate::unifi::nat::suspended`): the edge gets them with every field off.
+    pub unifi_suspended: BTreeSet<String>,
+    pub dns_cleanup_pending: bool,
+    pub gateway_unavailable: Option<String>,
 }
 
 impl EdgeState {
@@ -401,13 +423,16 @@ pub fn render(model: &Model, edge_id: &str, state: &EdgeState) -> Result<Rendere
         .get(edge_id)
         .ok_or_else(|| RenderError::UnknownEdge(edge_id.into()))?;
     let settings = &model.settings;
+    // An integrated edge's UniFi assignment chooses profiles (#729): it gets every profile, but
+    // no default profile, client entries or admitted sources, which only a standalone edge reads.
+    let integrated = edge.settings.unifi.site.is_some();
     let mut cfg = EdgeConfig {
         edge: EdgeInfo {
             id: edge.id.clone(),
             name: edge.name.clone(),
             platform: edge.platform,
         },
-        default_profile: settings.default_profile.clone(),
+        default_profile: settings.default_profile.clone().filter(|_| !integrated),
         lanca_root: state.lanca_root.clone(),
         ..EdgeConfig::default()
     };
@@ -438,7 +463,7 @@ pub fn render(model: &Model, edge_id: &str, state: &EdgeState) -> Result<Rendere
     }
 
     // Clients in list order.
-    for c in &model.clients {
+    for c in model.clients.iter().filter(|_| !integrated) {
         cfg.clients.push(picket_api::edge_config::Client {
             name: c.name.clone(),
             macs: c.macs.clone(),
@@ -455,8 +480,9 @@ pub fn render(model: &Model, edge_id: &str, state: &EdgeState) -> Result<Rendere
     let mut sync: BTreeSet<String> = BTreeSet::new();
     for (id, p) in &model.profiles {
         let mut ep = p.edge.clone();
-        // The networks' ranges and MACs and the client entries' names (decision record 0220).
-        ep.admitted_sources = crate::config::networks::admitted_sources(model, p);
+        if integrated {
+            ep.admitted_sources.clear();
+        }
         zones.extend(ep.forward_zones.iter().cloned());
         bundles.extend(ep.allow.iter().cloned());
         bundles.extend(ep.block.iter().cloned());
@@ -604,14 +630,19 @@ pub fn render(model: &Model, edge_id: &str, state: &EdgeState) -> Result<Rendere
 
     let s = &edge.settings;
     cfg.cache = s.cache;
-    // The firewall's networks as their address ranges (decision record 0220).
     cfg.firewall = picket_api::edge_config::FirewallConfig {
         interfaces: s.firewall.interfaces.clone(),
-        always_reachable: crate::config::networks::expand_addresses(model, &s.firewall.always_reachable),
-        exempt_sources: crate::config::networks::expand_addresses(model, &s.firewall.exempt_sources),
         ack_wait_ms: s.firewall.ack_wait_ms,
     };
     cfg.unifi = s.unifi.clone();
+    // Never from the edge's settings: only the designated edge gets the controller (#729).
+    cfg.unifi.controller = state.unifi_controller.clone();
+    // The key's revision binds it to this config: the envelope travels apart, and a newer key
+    // must not reach the controller an older config names.
+    if let Some(c) = cfg.unifi.controller.as_mut() {
+        c.api_key_revision = api_key_revision(c, state).unwrap_or_default();
+    }
+    suspend_networks(&mut cfg, edge, state);
     cfg.logging = s.logging;
     cfg.logging.retention_h = log_retention_h(settings);
     cfg.limits = s.limits;
@@ -659,7 +690,63 @@ pub fn keep(
         .edges
         .get(edge_id)
         .ok_or_else(|| RenderError::UnknownEdge(edge_id.into()))?;
+    let mut config = config;
+    suspend_networks(&mut config, edge, state);
+    // A key rotated meanwhile goes out with this config, and gives the controller a new
+    // generation: both go into it, while it still names the controller in force as it is.
+    if let Some(held) = config.unifi.controller.as_mut()
+        && let Some(now) = state.unifi_controller.as_ref()
+        && let Some(revision) = api_key_revision(held, state)
+        && *held
+            == (picket_api::unifi::ControllerConfig {
+                generation: held.generation.clone(),
+                api_key_revision: held.api_key_revision.clone(),
+                ..now.clone()
+            })
+    {
+        held.generation.clone_from(&now.generation);
+        held.api_key_revision = revision;
+    }
     finish(edge, config, targets, state)
+}
+
+/// The revision of the secret holding `c`'s API key, when its value can be read now.
+fn api_key_revision(c: &picket_api::unifi::ControllerConfig, state: &EdgeState) -> Option<String> {
+    match state.secrets.get(&crate::unifi::controller_secret(c)?) {
+        Some(Read::Value { revision, .. }) => Some(revision.clone()),
+        _ => None,
+    }
+}
+
+/// A budget hold can retain old bundles, but never authority over a withdrawn,
+/// changed or unconfirmed network, even when the site now uses the same IDs.
+pub(super) fn suspend_networks(cfg: &mut EdgeConfig, edge: &EdgeDef, state: &EdgeState) -> bool {
+    let same_site = cfg.unifi.site == edge.settings.unifi.site;
+    let mut changed = cfg.dns_cleanup_pending != state.dns_cleanup_pending;
+    cfg.dns_cleanup_pending = state.dns_cleanup_pending;
+    changed |= cfg.gateway_unavailable != state.gateway_unavailable;
+    cfg.gateway_unavailable.clone_from(&state.gateway_unavailable);
+    // Off takes enforcement away: it doesn't wait for the rest of the config.
+    let gateway = &edge.settings.unifi.gateway;
+    if gateway.mode == picket_api::gateway::GatewayMode::Off && cfg.unifi.gateway != *gateway {
+        cfg.unifi.gateway.clone_from(gateway);
+        changed = true;
+    }
+    for policy in &mut cfg.unifi.networks {
+        if same_site
+            && !state.unifi_suspended.contains(&policy.network)
+            && edge.settings.unifi.networks.contains(policy)
+        {
+            continue;
+        }
+        let off = picket_api::unifi_nat::NetworkPolicy {
+            network: policy.network.clone(),
+            ..Default::default()
+        };
+        changed |= *policy != off;
+        *policy = off;
+    }
+    changed
 }
 
 /// The offer and request follow the same rules even when the policy cannot be published.
@@ -706,6 +793,12 @@ fn finish(
             cfg.proxies
                 .values()
                 .flat_map(|p| p.secret_refs().map(str::to_owned).collect::<Vec<_>>()),
+        )
+        .chain(
+            cfg.unifi
+                .controller
+                .as_ref()
+                .and_then(crate::unifi::controller_secret),
         )
         .collect();
     for n in names {
@@ -762,7 +855,13 @@ fn finish(
                 .clone()
                 .filter(|r| !r.allows.is_empty()),
             granted_allows: state.requests.granted_allows.clone(),
+            controller_writes: state.requests.controller_writes.clone(),
+            controller_refresh: state.requests.controller_refresh.clone(),
+            controller_authority: state.requests.controller_authority.clone(),
+            controller_nat: state.requests.controller_nat.clone(),
+            controller_nat_rules: state.requests.controller_nat_rules.clone(),
         },
+        assignment: state.requests.assignment.clone(),
     };
     // The manifest is bounded alike (its requests can be long). The publisher checks it again
     // once it names its envelope, and checks the envelope too (`publish::candidate`).
@@ -1607,6 +1706,114 @@ mod tests {
         assert_eq!(r2.config.memory.overlay_budget_mib, 4);
         assert!(r2.manifest.release.is_none());
         assert!(render(&model(), "nope", &s2).is_err());
+    }
+
+    /// An integrated edge (#729) gets every profile it may be assigned, but none of what only a
+    /// standalone edge reads: no default profile, client entries or admitted sources.
+    #[test]
+    fn held_networks_lose_unconfirmed_permissions() {
+        use picket_api::unifi_nat::{NetworkPolicy, RedirectMode};
+        let (mut m, mut s) = (model(), state());
+        let u = &mut m.edges.get_mut("e-01").unwrap().settings.unifi;
+        u.site = Some("site-1".into());
+        u.networks.push(NetworkPolicy {
+            network: "lan".into(),
+            redirect: RedirectMode::Manage,
+            ..Default::default()
+        });
+        let old = render(&m, "e-01", &s).unwrap();
+        assert!(old.config.unifi.networks[0].needs_helper());
+        s.unifi_suspended.insert("lan".into());
+        s.dns_cleanup_pending = true;
+        let held = keep(&m, "e-01", old.config, Targets::default(), &s).unwrap();
+        assert!(!held.config.unifi.networks[0].needs_helper());
+        assert!(held.config.dns_cleanup_pending);
+        assert_ne!(old.config_id, held.manifest.config);
+    }
+
+    /// A controller key rotated while a config is held goes out with the held config, unless it
+    /// names another controller than the one in force.
+    #[test]
+    fn a_held_config_takes_the_gateway_off() {
+        use picket_api::gateway::GatewayMode;
+        let (mut m, s) = (model(), state());
+        let set = |m: &mut Model, mode| {
+            let def = m.edges.get_mut("e-01").unwrap();
+            def.settings.unifi.gateway.mode = mode;
+        };
+        let held = |m: &Model, config: &EdgeConfig| {
+            let r = keep(m, "e-01", config.clone(), Targets::default(), &s).unwrap();
+            r.config.unifi.gateway.mode
+        };
+        set(&mut m, GatewayMode::Enforce);
+        let enforcing = render(&m, "e-01", &s).unwrap().config;
+        set(&mut m, GatewayMode::Off);
+        assert_eq!(held(&m, &enforcing), GatewayMode::Off);
+        // Enforcement waits for the hold to end.
+        let off = render(&m, "e-01", &s).unwrap().config;
+        set(&mut m, GatewayMode::Enforce);
+        assert_eq!(held(&m, &off), GatewayMode::Off);
+    }
+
+    #[test]
+    fn a_held_config_takes_the_rotated_controller_key() {
+        let (m, mut s) = (model(), state());
+        let value = |revision: &str| Read::Value {
+            value: "controller-key".into(),
+            revision: revision.into(),
+        };
+        let controller = picket_api::unifi::ControllerConfig {
+            generation: "g1".into(),
+            url: "https://192.0.2.1".into(),
+            api_key: format!("{}unifi}}", picket_lookup::secrets::SECRET_PREFIX),
+            ..Default::default()
+        };
+        s.unifi_controller = Some(controller.clone());
+        s.secrets.insert("unifi".into(), value("r1"));
+        let old = render(&m, "e-01", &s).unwrap();
+        let held = |s: &EdgeState| {
+            let held = keep(&m, "e-01", old.config.clone(), Targets::default(), s).unwrap();
+            assert_eq!(held.secrets["unifi"], "r2");
+            let c = held.config.unifi.controller.unwrap();
+            (c.generation, c.api_key_revision)
+        };
+        // Setting the key's secret also gives the controller a new generation.
+        let rotated = picket_api::unifi::ControllerConfig {
+            generation: "g2".into(),
+            ..controller
+        };
+        s.secrets.insert("unifi".into(), value("r2"));
+        s.unifi_controller = Some(rotated.clone());
+        assert_eq!(held(&s), ("g2".into(), "r2".into()));
+        s.unifi_controller = Some(picket_api::unifi::ControllerConfig {
+            url: "https://192.0.2.2".into(),
+            ..rotated
+        });
+        assert_eq!(held(&s), ("g1".into(), "r1".into()), "another controller's key");
+    }
+
+    #[test]
+    fn an_integrated_edge_gets_profiles_without_standalone_admission() {
+        let mut m = model();
+        for p in m.profiles.values_mut() {
+            p.edge.admitted_sources = vec!["192.168.1.0/24".into(), "aa:bb:cc:dd:ee:01".into()];
+        }
+        let standalone = render(&m, "e-01", &state()).unwrap().config;
+        assert!(standalone.default_profile.is_some() && !standalone.clients.is_empty());
+        m.edges.get_mut("e-01").unwrap().settings.unifi.site = Some("site-1".into());
+        let c = render(&m, "e-01", &state()).unwrap().config;
+        assert_eq!(c.default_profile, None);
+        assert!(c.clients.is_empty());
+        assert_eq!(
+            c.profiles.keys().collect::<Vec<_>>(),
+            standalone.profiles.keys().collect::<Vec<_>>()
+        );
+        assert!(
+            c.profiles.values().all(|p| p.admitted_sources.is_empty()),
+            "{:?}",
+            c.profiles
+        );
+        assert_eq!(c.unifi.site.as_deref(), Some("site-1"));
     }
 
     /// #186 (decision record 0042): the checks of a profile whose `query_log` keeps no record of some

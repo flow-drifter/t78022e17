@@ -693,6 +693,102 @@ fn unifi_redirect_rules() {
     );
 }
 
+/// #729: the gateway's destination access is UniFi's, its protected destinations and
+/// management endpoints addresses the helper can use.
+#[test]
+fn unifi_gateway_destination_rules() {
+    let mut c = Cfg::new();
+    let fp = picket_api::ids::fingerprint_spki(b"g");
+    c.ok(EntityKind::Edge, json!({"id": "g1", "name": "g1", "key": fp}));
+    let edge = |gateway: Value| json!({"name": "g1", "key": fp, "unifi": {"gateway": gateway}});
+    c.update(
+        EntityKind::Edge,
+        "g1",
+        edge(json!({"mode": "enforce", "protect": [{"net": "203.0.113.0/24", "proto": "tcp", "port": 443, "why": "updates"}], "management": ["192.0.2.50:22"]})),
+    )
+    .unwrap();
+    refused(
+        c.update(
+            EntityKind::Edge,
+            "g1",
+            edge(json!({"mode": "monitor", "protect": [{"net": "updates.example"}]})),
+        ),
+        "bad_protected",
+    );
+    refused(
+        c.update(
+            EntityKind::Edge,
+            "g1",
+            edge(json!({"mode": "enforce", "protect": [{"net": "192.0.2.1", "proto": "icmp"}]})),
+        ),
+        "bad_protected",
+    );
+    refused(
+        c.update(
+            EntityKind::Edge,
+            "g1",
+            edge(json!({"mode": "enforce", "management": ["console.example:443"]})),
+        ),
+        "bad_management",
+    );
+    let fp2 = picket_api::ids::fingerprint_spki(b"g2");
+    refused(
+        c.create(EntityKind::Edge, json!({"id": "g2", "name": "g2", "key": fp2, "platform": "debian", "unifi": {"gateway": {"mode": "monitor"}}})),
+        "gateway_not_unifi",
+    );
+    // Off on any platform.
+    c.ok(EntityKind::Edge, json!({"id": "g3", "name": "g3", "key": picket_api::ids::fingerprint_spki(b"g3"), "platform": "debian", "unifi": {"gateway": {"mode": "off"}}}));
+    // Within each list's limit, but no room for what the edge adds itself (Core among the
+    // management endpoints; Core, time, the controller and the edge's upstreams among the
+    // protected destinations): refused here, not turned into an unavailable Enforce on the edge.
+    use picket_api::gateway::{MAX_MANAGEMENT, MAX_PROTECTED};
+    let management: Vec<String> = (0..MAX_MANAGEMENT)
+        .map(|i| format!("192.0.2.{}:22", 50 + i))
+        .collect();
+    refused(
+        c.update(
+            EntityKind::Edge,
+            "g1",
+            edge(json!({"mode": "enforce", "management": management})),
+        ),
+        "too_many",
+    );
+    c.update(
+        EntityKind::Edge,
+        "g1",
+        edge(json!({"mode": "enforce", "management": management[1..]})),
+    )
+    .unwrap();
+    let protect = |n: usize| -> Vec<Value> {
+        (0..n)
+            .map(|i| json!({"net": format!("203.0.113.{}", i % 256), "proto": "tcp", "port": 443, "why": "updates"}))
+            .collect()
+    };
+    refused(
+        c.update(
+            EntityKind::Edge,
+            "g1",
+            edge(json!({"mode": "enforce", "protect": protect(MAX_PROTECTED)})),
+        ),
+        "too_many",
+    );
+    // Room for Core, time and the controller is not enough: the edge's upstreams count too.
+    refused(
+        c.update(
+            EntityKind::Edge,
+            "g1",
+            edge(json!({"mode": "monitor", "protect": protect(MAX_PROTECTED - 4)})),
+        ),
+        "too_many",
+    );
+    c.update(
+        EntityKind::Edge,
+        "g1",
+        edge(json!({"mode": "monitor", "protect": protect(MAX_PROTECTED - 16)})),
+    )
+    .unwrap();
+}
+
 /// #11: the cross-check names a shared upstream group. Each member is checked against the
 /// upstreams that forward queries (the profiles' groups and their forward zones' groups), in
 /// either order; an upstream that only sits in the registry, the checker's own included, never
@@ -805,41 +901,36 @@ fn references_clients_and_settings() {
         ),
         "duplicate_mac",
     );
-    // admitted_sources names networks and client entries; a name of nothing is refused.
-    c.ok(
-        EntityKind::Network,
-        json!({"id": "office", "name": "Office", "entries": ["192.168.1.0/24", "AA-BB-CC-DD-EE-02"]}),
-    );
+    // admitted_sources holds address ranges, addresses and MACs, nothing that names an object.
     c.ok(
         EntityKind::Profile,
-        json!({"id": "adults", "name": "A", "admitted_sources": [{"client": "pc"}, {"network": "office"}, {"network": "private"}]}),
+        json!({"id": "adults", "name": "A", "admitted_sources": ["192.168.1.0/24", "10.0.0.7", "aa:bb:cc:dd:ee:02", "fd00::/8"]}),
     );
+    for bad in ["pc", "AA-BB-CC-DD-EE-02", " 10.0.0.1", "10.0.0.0/33"] {
+        refused(
+            c.create(
+                EntityKind::Profile,
+                json!({"id": "x", "name": "x", "admitted_sources": [bad]}),
+            ),
+            "bad_source",
+        );
+    }
     refused(
         c.create(
             EntityKind::Profile,
-            json!({"id": "x", "name": "x", "admitted_sources": [{"client": "nobody"}]}),
-        ),
-        "unknown_client",
-    );
-    refused(
-        c.create(
-            EntityKind::Profile,
-            json!({"id": "x", "name": "x", "admitted_sources": [{"network": "nowhere"}]}),
-        ),
-        "unknown_network",
-    );
-    refused(
-        c.create(
-            EntityKind::Profile,
-            json!({"id": "x", "name": "x", "admitted_sources": [{"network": "office"}, {"network": "office"}]}),
+            json!({"id": "x", "name": "x", "admitted_sources": ["10.0.0.0/8", "10.0.0.0/8"]}),
         ),
         "duplicate",
     );
-    // Deleting a referenced client or profile is refused.
-    refused(
-        c.apply(EntityKind::Client, Op::Delete("pc".into())),
-        "unknown_client",
+    assert!(
+        c.create(
+            EntityKind::Profile,
+            json!({"id": "x", "name": "x", "admitted_sources": [{"network": "office"}]}),
+        )
+        .is_err(),
+        "a reference is no longer an entry"
     );
+    // Deleting a referenced profile is refused.
     refused(
         c.apply(EntityKind::Profile, Op::Delete("default".into())),
         "unknown_profile",
@@ -1063,21 +1154,9 @@ fn core_accepts_exactly_what_an_edge_runs() {
 
     fn at_limits() -> Model {
         let mut m = Model::default();
-        // Networks of 256 entries each, as many as the longest list an edge takes needs.
-        let per = picket_core::config::networks::MAX_ENTRIES;
-        assert_eq!(lim::PROFILE_SOURCES, lim::FIREWALL_NETS);
-        let nets: Vec<Value> = (0..lim::PROFILE_SOURCES / per)
-            .map(|n| {
-                let id = format!("n{n:02}");
-                let entries: Vec<String> = (n * per..(n + 1) * per)
-                    .map(|i| format!("10.1.{}.{}/32", i / 256, i % 256))
-                    .collect();
-                m.networks.insert(
-                    id.clone(),
-                    serde_json::from_value(json!({"id": id, "name": id, "entries": entries})).unwrap(),
-                );
-                json!({"network": id})
-            })
+        // As many admitted sources as an edge takes.
+        let nets: Vec<String> = (0..lim::PROFILE_SOURCES)
+            .map(|i| format!("10.1.{}.{}/32", i / 256, i % 256))
             .collect();
         let fw: Vec<Value> = (0..lim::FIREWALL_INTERFACES)
             .map(|i| json!({"name": format!("eth{i}"), "mode": "enforce"}))
@@ -1091,7 +1170,7 @@ fn core_accepts_exactly_what_an_edge_runs() {
                 "limits": {"client_qps": lim::CLIENT_QPS.end(), "client_inflight": lim::CLIENT_INFLIGHT.end()},
                 "logging": {"spool_after_s": lim::LOG_SPOOL_AFTER_S.end(), "spool_max_mib": lim::LOG_SPOOL_MIB.end(),
                     "batch_max": lim::LOG_BATCH_MAX.end()},
-                "firewall": {"interfaces": fw, "always_reachable": nets, "exempt_sources": nets}}))
+                "firewall": {"interfaces": fw}}))
             .unwrap(),
         );
         for i in 0..lim::LISTENERS {
@@ -1172,14 +1251,6 @@ fn core_accepts_exactly_what_an_edge_runs() {
         );
         m
     }
-    /// One more network, of one address, to name past a bound.
-    fn one_more(m: &mut Model) -> String {
-        m.networks.insert(
-            "n99".into(),
-            serde_json::from_value(json!({"id": "n99", "name": "n99", "entries": ["10.3.0.2/32"]})).unwrap(),
-        );
-        "n99".into()
-    }
     /// One more client of its own, the `n`th.
     fn client(n: usize) -> picket_core::config::model::ClientDef {
         serde_json::from_value(json!({"name": format!("c{n}"),
@@ -1208,7 +1279,7 @@ fn core_accepts_exactly_what_an_edge_runs() {
     };
 
     type Change = fn(&mut Model);
-    let past: [(&str, Option<&str>, &str, Change); 28] = [
+    let past: [(&str, Option<&str>, &str, Change); 26] = [
         ("edge", None, "too_many_listeners", |m| {
             let mut l = m.listeners["l01"].clone();
             l.id = "l99".into();
@@ -1244,22 +1315,8 @@ fn core_accepts_exactly_what_an_edge_runs() {
             m.clients[0].source_ips.push("10.3.0.1/32".into());
         }),
         ("profile", Some("admitted_sources"), "too_many", |m| {
-            let n = one_more(m);
             let p = m.profiles.get_mut("p").unwrap();
-            p.admitted_sources
-                .push(picket_core::config::model::SourceRef::Network(n));
-        }),
-        ("edge", Some("firewall.always_reachable"), "too_many", |m| {
-            let n = one_more(m);
-            let fw = &mut m.edges.get_mut("e1").unwrap().settings.firewall;
-            fw.always_reachable
-                .push(picket_core::config::model::NetworkRef::new(n));
-        }),
-        ("edge", Some("firewall.exempt_sources"), "too_many", |m| {
-            let n = one_more(m);
-            let fw = &mut m.edges.get_mut("e1").unwrap().settings.firewall;
-            fw.exempt_sources
-                .push(picket_core::config::model::NetworkRef::new(n));
+            p.edge.admitted_sources.push("10.3.0.2/32".into());
         }),
         ("profile", Some("ttl"), "range", |m| {
             m.profiles.get_mut("p").unwrap().edge.ttl.max += 1
@@ -1689,7 +1746,8 @@ fn profile_warnings() {
         "{:?}",
         out.warnings
     );
-    // core.md §12: custom_ip under firewall entries reaches the block page only via always_reachable.
+    // Block answers open no firewall entries, so a custom_ip block page under enforcement needs a
+    // local network or a UniFi exception.
     let out = c
         .create(
             EntityKind::Profile,

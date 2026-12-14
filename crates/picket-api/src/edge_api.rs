@@ -11,6 +11,11 @@ pub mod paths {
     pub const SESSION: &str = "/v1/session";
     pub const LOGS: &str = "/v1/logs";
     pub const CSR: &str = "/v1/csr";
+    /// The designated edge's UniFi controller read (#729): gzip JSON `unifi::Inventory`.
+    pub const UNIFI_INVENTORY: &str = "/v1/unifi/inventory";
+    /// The designated edge's timestamped topology changes (#729): gzip JSON `unifi::Topology`,
+    /// one site per request, sent separately from the inventory.
+    pub const UNIFI_TOPOLOGY: &str = "/v1/unifi/topology";
     /// Prefix of the path-style S3 bucket `objects`.
     pub const OBJECTS: &str = "/objects/";
 }
@@ -28,6 +33,10 @@ pub mod keys {
     /// One of the edge's secrets envelopes, by id.
     pub fn secrets(fp_path: &str, id: &str) -> String {
         format!("secrets/{fp_path}/{id}.json")
+    }
+    /// One of the edge's UniFi assignments, by id (#729).
+    pub fn assignment(fp_path: &str, id: &str) -> String {
+        format!("assignments/{fp_path}/{id}.json")
     }
     pub fn bundle_head(bundle: &str, head_id: &str) -> String {
         format!("bundles/{bundle}/heads/{head_id}.json")

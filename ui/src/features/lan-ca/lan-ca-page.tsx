@@ -21,7 +21,7 @@ import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, 
 import { Button } from "@/components/ui/button";
 import { Label } from "@/components/ui/label";
 import { saveBlob } from "@/api/http";
-import { RotationAnswerLost, useEntities, useRotateLanca, useSettings } from "@/api/queries";
+import { useIdentity, RotationAnswerLost, useEntities, useRotateLanca, useSettings } from "@/api/queries";
 import { lancaEventOf, useUiEvent } from "@/api/events";
 import { errorMessage } from "@/api/errors";
 import type { LancaEvent, LancaView, ListenerCertState, ListenerCertView, SettingsView } from "@/api/types";
@@ -56,7 +56,7 @@ import {
   type ZonesRefusal,
 } from "./rotation";
 
-/** The root as PEM, from the port this page is open on. */
+/** The root as PEM on the downloads service. */
 const ROOT_PEM = "/lanca/ca.pem";
 
 const TONE_NOTICE_ICON: Partial<Record<Tone, LucideIcon>> = { ok: CircleCheckIcon, attention: TriangleAlertIcon, critical: TriangleAlertIcon, info: InfoIcon };
@@ -127,11 +127,12 @@ export function LanCaPage() {
   const q = useSettings({ refetchInterval: clockPoll });
   const guard = usePageDraftGuard();
   /** The settings read again; throws when they can't be (the page keeps the view it had). */
-  const reload = async () => {
-    const r = await q.refetch();
+  const { refetch } = q;
+  const reload = React.useCallback(async () => {
+    const r = await refetch();
     if (!r.isSuccess) throw r.error ?? new Error("The settings couldn't be read.");
     return r.data;
-  };
+  }, [refetch]);
   return (
     <div className="space-y-4">
       <PageHeader
@@ -181,12 +182,12 @@ function CurrentRoot({ ca, web }: { ca: LancaView; web: WebTls }) {
             "Download",
             <span className="flex flex-wrap gap-2">
               <Button asChild size="sm" variant="outline">
-                <a href={ca.download} download>
+                <a href={web?.downloads ? web.downloads + ca.download : undefined} download>
                   <DownloadIcon /> DER (.crt)
                 </a>
               </Button>
               <Button asChild size="sm" variant="outline">
-                <a href={ROOT_PEM} download>
+                <a href={web?.downloads ? web.downloads + ROOT_PEM : undefined} download>
                   <DownloadIcon /> PEM
                 </a>
               </Button>
@@ -199,7 +200,7 @@ function CurrentRoot({ ca, web }: { ca: LancaView; web: WebTls }) {
                 <Mono>{plain}</Mono>: for a device that doesn&apos;t trust the root yet (core&apos;s plain-HTTP port serves only the lists and this root).
               </span>
             ) : (
-              <span className="text-muted-foreground">Not offered: core&apos;s plain-HTTP port (web.http_port) is not set.</span>
+              <span className="text-muted-foreground">Not offered: core&apos;s plain-HTTP port (downloads.http_port) is not set.</span>
             ),
           ],
         ]}
@@ -415,20 +416,16 @@ function copyNote(copied: { ok: boolean } | null): string {
   return "The browser did not allow copying: save the file instead.";
 }
 
-/**
- * The new root's certificate, fetched at once over the connection the page still has
- * (`rootCertificate`, `derFingerprint`); `refetch` fetches it again, each fetch an `attempt`.
- */
-function useFetchedRoot(): { held: Held; attempt: number; refetch: () => void } {
+/** The rotation response may be the last trusted connection. Verify its PEM locally. */
+function useFetchedRoot(pem: string, reload: () => Promise<SettingsView>): { held: Held; attempt: number; refetch: () => void } {
+  const [initialPem] = React.useState(pem);
   const [held, setHeld] = React.useState<Held>({ state: "fetching" });
   const [attempt, setAttempt] = React.useState(0);
   React.useEffect(() => {
     const state = { live: true };
     void (async () => {
       try {
-        const r = await fetch(ROOT_PEM, { cache: "no-store", credentials: "same-origin" });
-        if (!r.ok) throw new Error(`core answered ${r.status}`);
-        const root = rootCertificate(await r.text());
+        const root = rootCertificate(attempt === 0 ? initialPem : (await reload()).lanca.pem);
         if ("why" in root) throw new Error(root.why);
         const computed = await derFingerprint(root.der);
         if (state.live) setHeld({ state: "held", pem: root.pem, computed });
@@ -439,7 +436,7 @@ function useFetchedRoot(): { held: Held; attempt: number; refetch: () => void } 
     return () => {
       state.live = false;
     };
-  }, [attempt]);
+  }, [attempt, initialPem, reload]);
   const refetch = () => {
     setHeld({ state: "fetching" });
     setAttempt((n) => n + 1);
@@ -448,8 +445,8 @@ function useFetchedRoot(): { held: Held; attempt: number; refetch: () => void } 
 }
 
 /**
- * A root that replaced the one this page opened with: its certificate is fetched at once, over
- * the connection the page still has, and kept in memory to save or copy, because with `web.tls`
+ * A root that replaced the one this page opened with: its certificate is held in the settings
+ * response and kept in memory to save or copy, because with `web.tls`
  * managed core's web certificate already comes from this root and a new connection (a download
  * link, another part of the UI) may fail. Leaving asks first until the root is kept: copied (the
  * clipboard took it), or saved and the save confirmed here (a download can be cancelled, and the
@@ -460,8 +457,8 @@ function useFetchedRoot(): { held: Held; attempt: number; refetch: () => void } 
  * Save and Copy give is the certificate checked, byte for byte; an answer with more than one
  * certificate is not taken.
  */
-function NewRoot({ ca, web, from, mine, ref }: { ca: LancaView; web: WebTls; /** The root it replaced, when known. */ from: string | null; /** This page's own change made it. */ mine: boolean; ref?: React.Ref<HTMLDivElement> }) {
-  const root = useFetchedRoot();
+function NewRoot({ ca, web, from, mine, ref, reload }: { reload: () => Promise<SettingsView>; ca: LancaView; web: WebTls; /** The root it replaced, when known. */ from: string | null; /** This page's own change made it. */ mine: boolean; ref?: React.Ref<HTMLDivElement> }) {
+  const root = useFetchedRoot(ca.pem, reload);
   const [kept, setKept] = React.useState(false);
   const affected = browserEffect(web).affected;
   const needed = affected && !kept;
@@ -489,7 +486,7 @@ function NewRoot({ ca, web, from, mine, ref }: { ca: LancaView; web: WebTls; /**
           {root.held.state === "held" && (
             <HeldRoot key={root.attempt} held={root.held} check={check} affected={affected} kept={kept} onKept={() => setKept(true)} onRefetch={root.refetch} />
           )}
-          {root.held.state === "failed" && <FailedRoot why={root.held.why} onRefetch={root.refetch} />}
+          {root.held.state === "failed" && <FailedRoot web={web} why={root.held.why} onRefetch={root.refetch} />}
         </div>
         {recovery.length > 0 && (
           <>
@@ -591,7 +588,7 @@ function HeldRoot({
 }
 
 /** A fetch of the new root that failed, why, and the ways to try again. */
-function FailedRoot({ why, onRefetch }: Readonly<{ why: string; onRefetch: () => void }>) {
+function FailedRoot({ why, onRefetch, web }: Readonly<{ web: WebTls; why: string; onRefetch: () => void }>) {
   return (
     <>
       <p role="alert" className="font-medium">
@@ -602,7 +599,7 @@ function FailedRoot({ why, onRefetch }: Readonly<{ why: string; onRefetch: () =>
           Fetch it again
         </Button>
         <Button asChild size="sm" variant="outline">
-          <a href={ROOT_PEM} download>
+          <a href={web?.downloads ? web.downloads + ROOT_PEM : undefined} download>
             <DownloadIcon /> Try the download
           </a>
         </Button>
@@ -695,7 +692,8 @@ type Unknown = { why: "unchanged" | "elsewhere" | "unreadable"; from: string; zo
  */
 function LanCa({ view, readAt, reload }: { view: SettingsView; readAt: number; reload: () => Promise<SettingsView> }) {
   const ca = view.lanca;
-  const web: WebTls = view.settings.web;
+  const services = useIdentity().data?.services;
+  const web: WebTls = { ...view.settings.web, ...services };
   /** The root the page opened with: any other is new to this browser. */
   const [opened] = React.useState(ca.fingerprint);
   const [base, setBase] = React.useState({ fingerprint: ca.fingerprint, zones: ca.zones });
@@ -746,7 +744,7 @@ function LanCa({ view, readAt, reload }: { view: SettingsView; readAt: number; r
   const plainUrl = plainRootUrl(web, ca.download);
   const plainLink = plainUrl && (
     <a href={plainUrl} className="underline underline-offset-2">
-      plain-HTTP port {web?.http_port}
+      plain-HTTP port {new URL(plainUrl).port || "80"}
     </a>
   );
   const rebase = (keepDraft: boolean, to: Pick<LancaView, "fingerprint" | "zones"> = ca) => {
@@ -827,7 +825,7 @@ function LanCa({ view, readAt, reload }: { view: SettingsView; readAt: number; r
               : null;
   return (
     <>
-      {isNew && <NewRoot key={ca.fingerprint} ca={ca} web={web} from={mine ? done.from : replaced} mine={mine} ref={mine ? outcome : undefined} />}
+      {isNew && <NewRoot reload={reload} key={ca.fingerprint} ca={ca} web={web} from={mine ? done.from : replaced} mine={mine} ref={mine ? outcome : undefined} />}
       {done?.kind === "kept" && (
         <Notice tone="info" live="polite" testId="lanca-kept" title="The root stays" ref={outcome}>
           <p>

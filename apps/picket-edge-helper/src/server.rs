@@ -42,7 +42,7 @@ use tokio::time::{Instant, sleep_until, timeout};
 use tokio_util::codec::{Decoder, Encoder, LengthDelimitedCodec};
 
 use crate::apply::Apply;
-use crate::backend::Backend;
+use crate::backend::{Backend, kernel_set};
 use crate::dump::{self, DumpStore};
 use crate::engine::Cmd;
 use crate::fast::{FastHandle, Job, MAX_ENTRIES};
@@ -54,6 +54,11 @@ use crate::shared::{Mailbox, Shared};
 const BIG_FRAME: usize = 64 * 1024;
 const BIG_FRAME_PERMITS: usize = 2;
 const FAST_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long a `gateway` answer waits for the pass that checks its request: within the edge's
+/// request timeout, and longer than a pass with a management check takes.
+const GATEWAY_SETTLE: Duration = Duration::from_secs(4);
+/// How long `disable` waits for the gateway's rules to go.
+const DISABLE_SETTLE: Duration = Duration::from_secs(30);
 /// Watchdog: probe the fast path every 10 s (edge-firewall.md §4 "Watchdog").
 pub const WATCHDOG_TICK: Duration = Duration::from_secs(10);
 const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -392,6 +397,30 @@ impl<B: Backend> Server<B> {
         Ok(())
     }
 
+    /// The gateway's status once pass `n` is done, or None after `d`.
+    async fn gateway_settle(&self, n: u64, d: Duration) -> Option<picket_api::gateway::GatewayStatus> {
+        let shared = self.shared.clone();
+        tokio::task::spawn_blocking(move || shared.gateway.settle(n, d).then(|| shared.gateway.status()))
+            .await
+            .ok()
+            .flatten()
+    }
+
+    /// After `disable`: a gateway pass that sees the switch, and what it couldn't take out
+    /// (`pending` entries).
+    async fn gateway_disabled(&self) -> Vec<String> {
+        let n = self.shared.gateway.kick();
+        match self.gateway_settle(n, DISABLE_SETTLE).await {
+            None => vec!["gateway:unconfirmed".into()],
+            Some(s) => s
+                .families
+                .iter()
+                .filter(|f| f.state != "off")
+                .map(|f| format!("gateway_{}:{}", f.family, f.state))
+                .collect(),
+        }
+    }
+
     async fn engine_call<T>(
         &self,
         id: Option<u64>,
@@ -421,6 +450,22 @@ impl<B: Backend> Server<B> {
             Ok(Ok(r)) => frame(kind, id, &r),
             _ => err_frame(id, error_code::INTERNAL, "the fast path did not answer"),
         }
+    }
+
+    async fn gateway_reply(&self, id: Option<u64>, r: picket_api::gateway::GatewayRequest) -> Vec<u8> {
+        let mode = r.mode;
+        let n = self.shared.gateway.set(r);
+        let s = match self.gateway_settle(n, GATEWAY_SETTLE).await {
+            Some(s) => s,
+            // No pass has checked this request yet: nothing about it is verified.
+            None => picket_api::gateway::GatewayStatus {
+                mode,
+                state: picket_api::gateway::state::UNAVAILABLE.into(),
+                reasons: vec!["the helper hasn't checked this request yet".into()],
+                ..Default::default()
+            },
+        };
+        frame(kind::GATEWAY, id, &s)
     }
 
     async fn handle(&self, uid: u32, f: &[u8], mailbox: &mut Option<Arc<Mailbox>>) -> Vec<u8> {
@@ -473,13 +518,33 @@ impl<B: Backend> Server<B> {
             }
             // The emergency switch is the CLI's alone (edge.md §15): an edge can neither lift an
             // admin's `disable` nor set one.
-            Request::Disable | Request::Enable if uid != self.cfg.admin_uid => err_frame(
-                id,
-                error_code::FORBIDDEN,
-                "disable and enable are for root (picket-edge-helper disable | enable)",
-            ),
+            Request::Disable | Request::Enable | Request::DnsBypass(_) if uid != self.cfg.admin_uid => {
+                err_frame(
+                    id,
+                    error_code::FORBIDDEN,
+                    "disable, enable and dns-bypass are for root (picket-edge-helper disable | enable | dns-bypass)",
+                )
+            }
+            Request::DnsBypass(on) => match self.engine_call(id, |tx| Cmd::DnsBypass(on, tx)).await {
+                Ok(r) => frame(
+                    if on {
+                        kind::DNS_BYPASS_ON
+                    } else {
+                        kind::DNS_BYPASS_OFF
+                    },
+                    id,
+                    &r,
+                ),
+                Err(f) => f,
+            },
             Request::Disable => match self.engine_call(id, Cmd::Disable).await {
-                Ok(r) => frame(kind::DISABLE, id, &r),
+                Ok(mut r) => {
+                    // The gateway's rules go too: answered once a pass that saw the switch
+                    // has taken them out, so no earlier pass can put them back afterwards.
+                    let pending = self.gateway_disabled().await;
+                    r.pending.extend(pending);
+                    frame(kind::DISABLE, id, &r)
+                }
                 Err(f) => f,
             },
             Request::Enable => match self.engine_call(id, Cmd::Enable).await {
@@ -496,10 +561,19 @@ impl<B: Backend> Server<B> {
             }
             Request::Dump(req) => {
                 let (b, store) = (self.b.clone(), self.dumps.clone());
-                match tokio::task::spawn_blocking(move || dump::page(&store, &*b, &req)).await {
+                let ifaces = protected(&self.shared.snapshot().interfaces);
+                match tokio::task::spawn_blocking(move || dump::page(&store, &*b, &req, &ifaces)).await {
                     Ok(Ok(r)) => frame(kind::DUMP, id, &r),
                     Ok(Err(e)) => frame(kind::ERROR, id, &e),
                     Err(_) => err_frame(id, error_code::INTERNAL, "dump failed"),
+                }
+            }
+            Request::Gateway(r) => self.gateway_reply(id, *r).await,
+            Request::GatewayGrant(g) => {
+                let b = self.b.clone();
+                match tokio::task::spawn_blocking(move || crate::gateway::grant(&*b, &g.entries)).await {
+                    Ok(r) => frame(kind::GATEWAY_GRANT, id, &r),
+                    Err(_) => err_frame(id, error_code::INTERNAL, "the grant failed"),
                 }
             }
             Request::Status => {
@@ -511,16 +585,23 @@ impl<B: Backend> Server<B> {
                     .unwrap_or_else(|p| p.into_inner())
                     .take_growth(uid);
                 let b = self.b.clone();
+                let ifaces = protected(&s.interfaces);
                 let fresh = tokio::task::spawn_blocking(move || {
+                    // A per-device set's fill is all its interfaces' kernel sets together.
+                    let kernel = crate::engine::kernel_sets(&ifaces);
                     sets::TIMED
                         .iter()
-                        .map(|n| match b.ipset_header(n) {
-                            Ok(Some(h)) => Some(SetStatus {
+                        .map(|n| {
+                            let mut entries = 0u64;
+                            for (d, i) in kernel.iter().filter(|(d, _)| d.name == *n) {
+                                let h = b.ipset_header(&kernel_set(d.name, i.as_ref())).ok()??;
+                                entries += h.elements.unwrap_or(0) as u64;
+                            }
+                            Some(SetStatus {
                                 name: (*n).into(),
-                                entries: h.elements.unwrap_or(0) as u64,
-                                max: h.maxelem.unwrap_or(sets::MAXELEM) as u64,
-                            }),
-                            _ => None,
+                                entries,
+                                max: sets::MAXELEM as u64,
+                            })
                         })
                         .collect::<Option<Vec<_>>>()
                 })
@@ -552,10 +633,14 @@ pub enum Request {
     Apply(Box<Desired>),
     Disable,
     Enable,
+    /// The local DNS bypass on (`true`) or off.
+    DnsBypass(bool),
     Ensure(EnsureRequest),
     Delete(DeleteRequest),
     Dump(DumpRequest),
     Status,
+    Gateway(Box<picket_api::gateway::GatewayRequest>),
+    GatewayGrant(picket_api::gateway::GatewayGrants),
 }
 
 fn invalid(id: Option<u64>, m: impl Into<String>) -> (Option<u64>, HelperError) {
@@ -584,6 +669,8 @@ pub fn parse_request(f: &[u8]) -> Result<(Option<u64>, Request), (Option<u64>, H
         kind::APPLY => Request::Apply(Box::new(parse!(Apply).desired().map_err(|e| invalid(id, e))?)),
         kind::DISABLE => Request::Disable,
         kind::ENABLE => Request::Enable,
+        kind::DNS_BYPASS_ON => Request::DnsBypass(true),
+        kind::DNS_BYPASS_OFF => Request::DnsBypass(false),
         kind::ENSURE => {
             let r = parse!(EnsureRequest);
             if r.entries.len() > MAX_ENTRIES {
@@ -600,6 +687,18 @@ pub fn parse_request(f: &[u8]) -> Result<(Option<u64>, Request), (Option<u64>, H
         }
         kind::DUMP => Request::Dump(parse!(DumpRequest)),
         kind::STATUS => Request::Status,
+        kind::GATEWAY => {
+            let r = parse!(picket_api::gateway::GatewayRequest);
+            crate::gateway::validate(&r).map_err(|e| invalid(id, e))?;
+            Request::Gateway(Box::new(r))
+        }
+        kind::GATEWAY_GRANT => {
+            let r = parse!(picket_api::gateway::GatewayGrants);
+            if r.entries.len() > picket_api::gateway::MAX_GRANTS {
+                return Err(invalid(id, "too many entries"));
+            }
+            Request::GatewayGrant(r)
+        }
         other => {
             let name: String = other.chars().take(32).collect();
             return Err((
@@ -675,6 +774,11 @@ pub async fn feed_watchdog<B: Backend + ?Sized>(
         tracing::error!(fast_path = alive, engine, "watchdog not fed");
     }
     alive && engine
+}
+
+/// The interfaces with per-device sets among `interfaces` (the rules in force).
+fn protected(interfaces: &[picket_api::helper::InterfaceMode]) -> Vec<picket_api::helper::IfName> {
+    crate::rules::pair_interfaces(interfaces.iter().map(|i| (i.name.as_str(), i.mode)))
 }
 
 #[cfg(test)]

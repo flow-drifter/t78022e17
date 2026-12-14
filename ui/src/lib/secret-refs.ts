@@ -46,7 +46,7 @@ export function secretRefs(value: unknown, out = new Set<string>()): Set<string>
 
 /** What uses a secret: a provider whose settings name it, a proxy, or an SQS queue. */
 export interface SecretUser {
-  kind: "Feed provider" | "Lookup provider" | "Proxy" | "SQS queue";
+  kind: "Feed provider" | "Lookup provider" | "Proxy" | "SQS queue" | "UniFi controller";
   id: string;
   label: string;
 }
@@ -55,9 +55,10 @@ export interface SecretUser {
  * Who uses each secret, read the way core reads it before it refuses a delete: a feed provider's
  * settings, a lookup provider's settings, a proxy's sign-in, and an SQS queue's AWS keys.
  */
-export function secretUsers(feedProviders: { id?: string | null; name?: string | null; config?: unknown }[], lookupProviders: { id?: string | null; name?: string | null; config?: unknown }[], proxies: ProxyDef[] = [], queues: SqsQueueDef[] = []): Map<string, SecretUser[]> {
+export function secretUsers(feedProviders: { id?: string | null; name?: string | null; config?: unknown }[], lookupProviders: { id?: string | null; name?: string | null; config?: unknown }[], proxies: ProxyDef[] = [], queues: SqsQueueDef[] = [], controller?: { api_key_secret: string; edge: string } | null): Map<string, SecretUser[]> {
   const out = new Map<string, SecretUser[]>();
   const add = (name: string, u: SecretUser) => out.set(name, [...(out.get(name) ?? []), u]);
+  if (controller) add(controller.api_key_secret, { kind: "UniFi controller", id: controller.edge, label: controller.edge });
   for (const p of feedProviders) for (const n of secretRefs(p.config)) add(n, { kind: "Feed provider", id: p.id ?? "", label: p.name || p.id || "" });
   for (const q of queues) for (const n of secretRefs([q.access_key_id, q.secret_access_key])) add(n, { kind: "SQS queue", id: q.id, label: q.name || q.id });
   for (const p of lookupProviders) for (const n of secretRefs(p.config)) add(n, { kind: "Lookup provider", id: p.id ?? "", label: p.name || p.id || "" });

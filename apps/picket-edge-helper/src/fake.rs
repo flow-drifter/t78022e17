@@ -273,6 +273,8 @@ pub struct FakeState {
     pub write_fail: bool,
     /// How often the gateway's addresses were read.
     pub addr_reads: usize,
+    /// While set, reading the gateway's addresses fails.
+    pub addr_fail: bool,
     /// Time each control-path add batch takes, failed or not: the clocks move on by this after it
     /// (a slow restore).
     pub add_ctl_delay: Duration,
@@ -290,6 +292,8 @@ pub struct FakeState {
     /// The next control-path add batches, one per call: each adds only its first `n` entries and
     /// the rest end in a netlink timeout (the socket broke mid-batch).
     pub add_ctl_cuts: VecDeque<usize>,
+    /// The uplinks per family (default routes); none until set.
+    pub uplinks: HashMap<Family, Vec<String>>,
 }
 
 pub struct FakeBackend {
@@ -335,6 +339,7 @@ impl FakeBackend {
                 created: Vec::new(),
                 write_fail: false,
                 addr_reads: 0,
+                addr_fail: false,
                 add_ctl_delay: Duration::ZERO,
                 list_delay: Duration::ZERO,
                 create_fail: Vec::new(),
@@ -342,6 +347,7 @@ impl FakeBackend {
                 list_header_override: BTreeMap::new(),
                 ctl_write_fail: Vec::new(),
                 add_ctl_cuts: VecDeque::new(),
+                uplinks: HashMap::new(),
             }),
             gate: Arc::new((Mutex::new(None), Condvar::new())),
             probe_hang: AtomicBool::new(false),
@@ -470,18 +476,19 @@ impl FakeBackend {
         let mut st = self.st();
         let now = st.mono;
         // Expired members are collected once per call (as the kernel's gc would), not per add.
-        let mut purged: Vec<&str> = Vec::new();
+        let mut purged: Vec<String> = Vec::new();
         ops.iter()
             .map(|op| {
-                let Some(s) = st.sets.get_mut(op.set) else {
+                let name = op.kernel_set();
+                let Some(s) = st.sets.get_mut(&*name) else {
                     return Err(IpsetError::Kernel(2));
                 };
                 if Self::elem_family(&op.elem) != s.family {
                     return Err(IpsetError::Kernel(IPSET_ERR_INVALID_FAMILY));
                 }
-                if !purged.contains(&op.set) {
+                if !purged.iter().any(|p| *p == name) {
                     Self::purge(s, now);
-                    purged.push(op.set);
+                    purged.push(name.into_owned());
                 }
                 let t = op.timeout.or(s.timeout);
                 let exp = match t {
@@ -504,7 +511,7 @@ impl FakeBackend {
     fn do_del(&self, ops: &[SetOp]) -> Vec<Result<(), IpsetError>> {
         let mut st = self.st();
         ops.iter()
-            .map(|op| match st.sets.get_mut(op.set) {
+            .map(|op| match st.sets.get_mut(&*op.kernel_set()) {
                 Some(s) => {
                     s.members.remove(&op.elem);
                     Ok(())
@@ -518,7 +525,7 @@ impl FakeBackend {
     fn ctl_write_refused(&self, ops: &[SetOp]) -> Option<Vec<Result<(), IpsetError>>> {
         let st = self.st();
         ops.iter()
-            .any(|op| st.ctl_write_fail.iter().any(|s| s == op.set))
+            .any(|op| st.ctl_write_fail.iter().any(|s| *s == op.kernel_set()))
             .then(|| ops.iter().map(|_| Err(IpsetError::Timeout)).collect())
     }
 
@@ -760,7 +767,13 @@ impl Backend for FakeBackend {
         }
         let sets = st.sets.clone();
         let list_sets = st.list_sets.clone();
-        let table = st.tables.entry((f, TableName::Filter)).or_default();
+        // The table its `*table` line names, as iptables-restore reads it.
+        let name = if text.lines().any(|l| l.trim() == "*nat") {
+            TableName::Nat
+        } else {
+            TableName::Filter
+        };
+        let table = st.tables.entry((f, name)).or_default();
         table
             .apply(text, &sets, &list_sets)
             .map_err(|stderr| ExecError::Failed {
@@ -769,9 +782,16 @@ impl Backend for FakeBackend {
             })
     }
 
+    fn uplinks(&self, family: Family) -> Result<Vec<String>, ExecError> {
+        Ok(self.st().uplinks.get(&family).cloned().unwrap_or_default())
+    }
+
     fn addresses(&self) -> Result<Vec<IfAddr>, ExecError> {
         let mut st = self.st();
         st.addr_reads += 1;
+        if st.addr_fail {
+            return Err(ExecError::Timeout);
+        }
         Ok(st.addrs.clone())
     }
 

@@ -1,8 +1,8 @@
 //! The browser extension builds core serves (core.md §12): open, with their sums.
 
 use crate::common;
-use common::bundles::{get, ui};
-use reqwest::{Method, StatusCode};
+use common::bundles::get;
+use reqwest::StatusCode;
 use serde_json::json;
 use sha2::Digest;
 
@@ -45,8 +45,10 @@ async fn extension_builds_are_served_open_with_their_sums() {
         path,
         "/browser-extension/picket-browser-extension-0.1.0-brave.zip"
     );
-    // The download is open: no session.
-    let r = reqwest::get(format!("{}{path}", c.base("http"))).await.unwrap();
+    // The download is open, on the downloads port: no session.
+    let r = reqwest::get(format!("{}{path}", c.downloads("http")))
+        .await
+        .unwrap();
     assert_eq!(r.status(), StatusCode::OK);
     assert_eq!(r.bytes().await.unwrap().as_ref(), b"brave build");
     for bad in [
@@ -54,16 +56,12 @@ async fn extension_builds_are_served_open_with_their_sums() {
         "/browser-extension/picket-browser-extension-0.2.0-brave.zip",
         "/browser-extension/..%2Fcore.db",
     ] {
-        let r = reqwest::get(format!("{}{bad}", c.base("http"))).await.unwrap();
+        let r = reqwest::get(format!("{}{bad}", c.downloads("http")))
+            .await
+            .unwrap();
         assert_eq!(r.status(), StatusCode::NOT_FOUND, "{bad}");
     }
-    // lists.allow_networks decides who may download.
-    let r = ui(&c, Method::PUT, "/settings")
-        .json(&json!({"lists": {"allow_networks": [{"network": "private"}]}}))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(r.status(), StatusCode::OK);
+    // The administration port serves no download.
     let r = reqwest::get(format!("{}{path}", c.base("http"))).await.unwrap();
-    assert_ne!(r.status(), StatusCode::OK, "outside lists.allow_networks");
+    assert_eq!(r.status(), StatusCode::NOT_FOUND);
 }
