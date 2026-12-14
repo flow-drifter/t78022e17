@@ -85,7 +85,7 @@ fn check_restart(edge: &Edge, active: &ActiveState) -> Result<()> {
             // A newer entry that startup cannot build does not outrank the running one.
             if sc.hash != *config {
                 edge.dns.lookups.check_availability(&cfg).ok()?;
-                crate::gateway::loops::check(edge, &target.policy).ok()?;
+                crate::gateway::loops::check(edge, &target.policy, &sc.hash).ok()?;
                 DnsRuntime::build(Arc::clone(&target.policy)).ok()?;
                 // prepare_set skips sets without a usable store. With one,
                 // a missing required set rejects this config on offline boot.

@@ -437,13 +437,18 @@ pub async fn converge(
     if held.is_some_and(|h| h.assignment.site != site || !h.paired.grants_under(active.as_deref())) {
         edge.assignment.store(None);
     }
-    if edge.state.get().unifi_assignment.is_some() {
-        edge.state
+    if edge.state.get().unifi_assignment.is_some()
+        && let Err(e) = edge
+            .state
             .update_async(|s| {
                 s.unifi_assignment = None;
                 s.unifi_assignment_paired = None;
             })
-            .await?;
+            .await
+    {
+        // It stops as a failed fetch stops it; the next round takes its lease out again.
+        edge.assignment.store(None);
+        return Err(e);
     }
     match stage(edge, client, lease, site, offer.config).await {
         Ok(a) => {

@@ -3544,9 +3544,13 @@ pub struct RingHook {
 }
 
 impl RingHook {
-    fn allowed(&self, device: &DeviceKey, name: NameRef<'_>) -> bool {
+    fn allowed(&self, device: &DeviceKey, profile: Option<&str>, name: NameRef<'_>) -> bool {
         let idx = self.allow_index.get(&self.allows, &self.clock);
-        crate::dns::filter::TempAllows::find(&*idx, device, name).is_some()
+        let scoped = crate::dns::filter::Scoped {
+            inner: &*idx,
+            profile,
+        };
+        crate::dns::filter::TempAllows::find(&scoped, device, name).is_some()
     }
 }
 
@@ -3557,6 +3561,7 @@ impl RecentBlocks for RingHook {
         client: IpAddr,
         query: &Query,
         _msg: &[u8],
+        profile: Option<&str>,
     ) -> Option<Vec<u8>> {
         let to = query.reply_to(Transport::of_proto(Proto::Doh), u16::MAX);
         let qn = query.qname();
@@ -3566,7 +3571,7 @@ impl RecentBlocks for RingHook {
             .ring
             .find_name(device, qn.wire())
             .filter(|e| e.at.elapsed() < Duration::from_secs(e.hold_s()))
-            .filter(|_| !self.allowed(device, qn.as_name()));
+            .filter(|_| !self.allowed(device, profile, qn.as_name()));
         let r = if let Some(e) = hit {
             // A hit answers as that block did: EDE 15 with its EXTRA-TEXT.
             match &e.source {

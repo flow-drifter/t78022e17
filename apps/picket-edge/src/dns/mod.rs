@@ -171,13 +171,15 @@ pub struct BlockNote<'a> {
 pub trait RecentBlocks: Send + Sync {
     /// A DoH query with `X-Picket-Client: extension` from `client`, checked against the device's
     /// ring first. `Some(reply)` answers it (a hit as its block did, a miss with NOERROR and no
-    /// records); `None` lets it through the pipeline.
+    /// records); `None` lets it through the pipeline. On an integrated edge `profile` is the
+    /// query's profile: only allows made under it lift a block, as on the data path.
     fn extension_probe(
         &self,
         device: &DeviceKey,
         client: IpAddr,
         query: &Query,
         msg: &[u8],
+        profile: Option<&str>,
     ) -> Option<Vec<u8>>;
     /// Records a DNS block for the device.
     fn record_block(&self, device: &DeviceKey, note: &BlockNote<'_>);
@@ -187,7 +189,14 @@ pub trait RecentBlocks: Send + Sync {
 pub struct NoRing;
 
 impl RecentBlocks for NoRing {
-    fn extension_probe(&self, _: &DeviceKey, _: IpAddr, _: &Query, _: &[u8]) -> Option<Vec<u8>> {
+    fn extension_probe(
+        &self,
+        _: &DeviceKey,
+        _: IpAddr,
+        _: &Query,
+        _: &[u8],
+        _: Option<&str>,
+    ) -> Option<Vec<u8>> {
         None
     }
     fn record_block(&self, _: &DeviceKey, _: &BlockNote<'_>) {}

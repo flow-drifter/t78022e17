@@ -667,7 +667,8 @@ async fn handle(edge: &Edge, inb: Inbound<'_>, buf: Vec<u8>, delivery: Option<&m
     // An integrated edge's choice follows the applied UniFi assignment (#729).
     let resolved = super::assigned::integrated(&rt).then(|| {
         let arrival = arrival_of(&inb);
-        super::assigned::resolve_arrived(edge, &rt, src, inb.ingress, inb.named_profile, arrival)
+        let config = active.config_version.as_deref();
+        super::assigned::resolve_arrived(edge, &rt, config, src, inb.ingress, inb.named_profile, arrival)
     });
     let (device, dkey) = match &resolved {
         Some(r) => (r.device.clone(), r.key.clone()),
@@ -748,11 +749,13 @@ async fn handle(edge: &Edge, inb: Inbound<'_>, buf: Vec<u8>, delivery: Option<&m
 
     // The extension's recent-blocks probe (edge.md §12).
     if inb.extension
-        && let Some(r) = dns
-            .hooks
-            .recent_blocks
-            .load()
-            .extension_probe(&dkey, src, &q, inb.msg)
+        && let Some(r) = dns.hooks.recent_blocks.load().extension_probe(
+            &dkey,
+            src,
+            &q,
+            inb.msg,
+            resolved.as_ref().map(|_| &*profile.id),
+        )
     {
         return Outbound {
             reply: Some(r),
