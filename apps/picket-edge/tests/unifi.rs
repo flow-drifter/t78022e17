@@ -1600,25 +1600,28 @@ async fn the_port_timeline_is_read_in_bounded_windows() {
     );
 
     // A burst dense enough to exhaust the request budget before reaching the end.
+    let start = since - 3_600_000;
     let mut s = site("s1", "default", "admin");
     s.timeline = Some(
         (0..SPLIT_AT * 8)
-            .map(|i| {
-                port_entry(
-                    since - 3_600_000 + i as i64 * 250,
-                    "aa:bb:cc:00:00:05",
-                    1,
-                    &format!("x{i}"),
-                )
-            })
+            .map(|i| port_entry(start + i as i64 * 250, "aa:bb:cc:00:00:05", 1, &format!("x{i}")))
             .collect(),
     );
     let f = Fixture::start(vec![s], Duration::ZERO).await;
     let c = client(&f.config(&["s1"], false));
-    let p = ports::read_ports(&c, "default", since - 3_600_000, now, &devices, deadline()).await;
-    assert_eq!(f.timeline_reads().len(), MAX_REQUESTS);
+    let p = ports::read_ports(&c, "default", start, now, &devices, deadline()).await;
+    let reads = f.timeline_reads();
+    assert_eq!(reads.len(), MAX_REQUESTS);
     assert_eq!(p.status, Status::Readable);
-    assert!(p.reached > since - 3_600_000 && p.reached < now, "{}", p.reached);
+    // At four events per second a four-minute page splits, but two minutes
+    // fit. Request 16 finishes the seventh two-minute window.
+    let completed = start + 7 * 120_000;
+    assert_eq!(
+        reads.last().unwrap(),
+        &format!("start={}&end={completed}", completed - 120_000)
+    );
+    assert_eq!(p.reached, completed);
+    assert!(p.reached < now);
     assert!(p.events.iter().all(|e| e.at_ms <= p.reached));
 
     // No timeline, and one in a format this release can't read.
