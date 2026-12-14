@@ -220,6 +220,8 @@ impl Snapshot {
 /// What renders read of the integration, once per pass.
 #[derive(Clone, Debug, Default)]
 pub struct Inputs {
+    /// Why the controller cannot supply the required gateway block, if known.
+    pub gateway_unavailable: Option<String>,
     /// When they were loaded.
     pub now: Timestamp,
     pub controller: Option<Controller>,
@@ -579,6 +581,11 @@ pub async fn inputs(state: &AppState) -> CoreResult<Inputs> {
         );
     }
     Ok(Inputs {
+        // This release omits Gateway as a source and accepts inert API policies.
+        // Other releases must still pass the helper's effective rule checks.
+        gateway_unavailable: (rows.network_version.as_deref() == Some("11.1.61")).then(||
+            "UniFi Network 11.1.61 does not apply Gateway to External blocks. Gateway Monitor and Enforce are unsupported. Client network policies and gateway DNS still work independently.".into()
+        ),
         now: state.clock.now(),
         controller: rows.controller,
         snapshots,

@@ -63,7 +63,21 @@ controller URL as an address.
 
 ## Destination modes
 
-In **UniFi Devices**, open the adopted gateway on the intended edge. Its
+**UniFi Network 11.1.61 does not support gateway Monitor or Enforce.**
+Leave the mode **Off**. The Network UI excludes Gateway as a source zone.
+An enabled policy created through the API produced no effective block,
+even after editing it in the UI. See the [policy checks](benchmarks/unifi-network-api.md#gateway-policy-checks).
+This limitation concerns connections made by the gateway itself. Gateway
+DNS assignment and client network enforcement remain independent.
+
+Core reports the limitation after a complete inventory identifies this
+release. The editor disables both modes and the edge requests Off from the
+helper even if a previously saved setting asks for Monitor or Enforce.
+Picket leaves the saved setting intact. Select Off to clear an active mode
+before changing versions. On other or unknown versions the helper must
+verify effective rules before reporting either mode active.
+
+On a supported release, open the adopted gateway in **UniFi Devices**. Its
 destination mode starts **Off**. Run **Monitor** first and check the
 reported uplinks, blocks and misses for each family. The UI withholds
 **Enforce** while the edge is offline or the placement check is incomplete.
@@ -116,8 +130,7 @@ it is reachable, so a grant cannot skip a later deny. A failover to an uplink
 without a block takes Picket's rules out until the block covers it. They
 return without intervention when it does.
 
-The checks of the gateway's `OUTPUT` path were written against synthetic
-tables, not tables read from a gateway. On a firmware that lays the path out
+The successful placement tests use synthetic tables. On firmware that lays the path out
 differently the family reports `unavailable` and nothing is placed. Check
 `gateway.families` before relying on Enforce. Verify that the administrator
 rules permit IPv6 neighbour discovery on the uplink. An IPv6 grant for the

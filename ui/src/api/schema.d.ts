@@ -9561,6 +9561,10 @@ export type StatusSummary = {
 export type StatusView = {
     controller?: ControllerView | null;
     edges: Array<EdgeStatus>;
+    /**
+     * A known limitation of the Network release reported by the last complete read.
+     */
+    gateway_unavailable?: string | null;
     last_complete_read?: ReadView | null;
     last_read?: ReadView | null;
     sites: Array<SiteStatus>;

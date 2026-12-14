@@ -254,9 +254,22 @@ async fn complete_reads_lease_each_edge_its_own_assignment() {
         (st, &v["error"]["code"]),
         (StatusCode::FORBIDDEN, &json!("not_designated"))
     );
-    let (st, v) = post_read(&c, &e1, &read("r1", now, true, false, "Emma")).await;
+    let mut first = read("r1", now, true, false, "Emma");
+    first["version"] = json!("11.1.61");
+    let (st, v) = post_read(&c, &e1, &first).await;
     assert_eq!(st, StatusCode::OK, "{v}");
     assert_eq!(v["stored"], json!(["s1"]));
+    let (_, status) = get(&c, "/unifi/status").await;
+    assert!(
+        status["gateway_unavailable"]
+            .as_str()
+            .unwrap()
+            .contains("11.1.61")
+    );
+    until("gateway limitation reaches the integrated edge", || async {
+        e2.config(None).await.2["gateway_unavailable"] == status["gateway_unavailable"]
+    })
+    .await;
 
     // Bindings: by id, on each edge.
     let (_, nets) = get(&c, &format!("/unifi/networks?edge={}", e1.id)).await;

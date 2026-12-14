@@ -116,6 +116,7 @@ pub struct EdgeState {
     /// (`crate::unifi::nat::suspended`): the edge gets them with every field off.
     pub unifi_suspended: BTreeSet<String>,
     pub dns_cleanup_pending: bool,
+    pub gateway_unavailable: Option<String>,
 }
 
 impl EdgeState {
@@ -705,6 +706,8 @@ pub(super) fn suspend_networks(cfg: &mut EdgeConfig, edge: &EdgeDef, state: &Edg
     let same_site = cfg.unifi.site == edge.settings.unifi.site;
     let mut changed = cfg.dns_cleanup_pending != state.dns_cleanup_pending;
     cfg.dns_cleanup_pending = state.dns_cleanup_pending;
+    changed |= cfg.gateway_unavailable != state.gateway_unavailable;
+    cfg.gateway_unavailable.clone_from(&state.gateway_unavailable);
     for policy in &mut cfg.unifi.networks {
         if same_site
             && !state.unifi_suspended.contains(&policy.network)

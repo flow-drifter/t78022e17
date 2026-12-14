@@ -17,7 +17,7 @@ const ready = {
   watchdog: { endpoints: ["192.0.2.1:443"], failures: 0 },
 };
 
-function setup(report?: typeof ready, online = true) {
+function setup(report?: typeof ready, online = true, unavailable?: string) {
   return networkCore({
     edges: [{ ...EDGE, unifi: { site, gateway: { mode: report?.mode ?? "off" } }, limits: { client_qps: 85 } }],
     statuses: { [EDGE_ID]: edgeStatus({ online, gateway: report ?? null }) },
@@ -25,7 +25,7 @@ function setup(report?: typeof ready, online = true) {
     { path: "/unifi/devices", body: [gateway] },
     { path: "/unifi/networks", body: [] },
     { path: "/unifi/groups", body: [] },
-    { path: "/unifi/status", body: { controller: null, writes_enabled: false, sites: [], edges: [] } },
+    { path: "/unifi/status", body: { controller: null, gateway_unavailable: unavailable, writes_enabled: false, sites: [], edges: [] } },
   ]);
 }
 
@@ -46,6 +46,19 @@ describe("gateway destination access", () => {
     await user.click(mode);
     expect(await screen.findByRole("option", { name: "Enforce" })).toHaveAttribute("aria-disabled", "true");
     expect(mutations(calls)).toEqual([]);
+  });
+
+  it("keeps Off available on unsupported versions despite an older positive preflight", async () => {
+    setup(ready, true, "Gateway Monitor and Enforce are unsupported.");
+    const { sheet, mode, user } = await open();
+    expect(await sheet.findByText(/Monitor and Enforce are unsupported/)).toBeVisible();
+    expect(sheet.queryByText(/Run Monitor/)).not.toBeInTheDocument();
+    await user.click(mode);
+    for (const name of ["Monitor", "Enforce"]) {
+      expect(await screen.findByRole("option", { name })).toHaveAttribute("aria-disabled", "true");
+    }
+    await user.click(screen.getByRole("option", { name: "Off" }));
+    expect(sheet.getByRole("button", { name: "Review gateway changes" })).toBeEnabled();
   });
 
   it("reports rollback, keeps Off available and refuses to rearm directly", async () => {

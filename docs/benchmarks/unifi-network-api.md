@@ -50,6 +50,17 @@ families. That observation cannot distinguish a forwarded request from the
 gateway's own request. It provides no evidence for enabling gateway
 destination enforcement.
 
+## Gateway policy checks
+
+On Network 11.1.61 the UI excluded Gateway as a source. An equivalent
+API-created policy appeared enabled but left the IPv4 and IPv6 filter
+tables unchanged, including after a UI edit. The gateway could still
+connect over IPv4. An Internal to External control policy installed rules
+in both families and blocked the client over IPv4. The gateway output path
+stayed unchanged throughout. IPv6 connectivity was unavailable for this
+test, so only rule placement was checked for that family. These observations
+cover one installation. Check effective rules on other releases.
+
 ## Access required for verification
 
 Use a protected key limited to the selected sites. Read access must cover site

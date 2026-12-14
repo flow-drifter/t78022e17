@@ -21327,6 +21327,13 @@
             },
             "type": "array"
           },
+          "gateway_unavailable": {
+            "description": "A known limitation of the Network release reported by the last complete read.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "last_complete_read": {
             "anyOf": [
               {

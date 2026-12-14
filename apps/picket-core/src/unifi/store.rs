@@ -25,6 +25,7 @@ pub struct SnapshotRow {
 }
 
 pub struct InputRows {
+    pub network_version: Option<String>,
     pub controller: Option<Controller>,
     pub snapshots: Vec<SnapshotRow>,
     pub bindings: Vec<Binding>,
@@ -37,6 +38,7 @@ pub struct InputRows {
 pub fn load_inputs(c: &Connection) -> CoreResult<InputRows> {
     let tx = c.unchecked_transaction()?;
     let out = InputRows {
+        network_version: last_reads(&tx)?.1.and_then(|r| r.version),
         controller: controller(&tx)?,
         snapshots: snapshots(&tx)?,
         bindings: bindings(&tx, None)?,

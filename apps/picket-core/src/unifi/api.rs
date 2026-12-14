@@ -338,6 +338,8 @@ pub struct EdgeStatus {
 /// `GET unifi/status`.
 #[derive(Clone, Debug, Serialize, JsonSchema)]
 pub struct StatusView {
+    /// A known limitation of the Network release reported by the last complete read.
+    pub gateway_unavailable: Option<String>,
     pub controller: Option<ControllerView>,
     pub last_read: Option<ReadView>,
     pub last_complete_read: Option<ReadView>,
@@ -433,6 +435,7 @@ async fn status(State(s): State<SharedState>) -> ApiResult<Json<StatusView>> {
         .collect();
     let writes_enabled = c.is_some_and(|c| c.writes && writable_read(c, complete.as_ref(), now).is_ok());
     Ok(Json(StatusView {
+        gateway_unavailable: inputs.gateway_unavailable.clone(),
         controller: c.map(|c| controller_view(c, &model)),
         last_read: last.map(read_view),
         last_complete_read: complete.map(read_view),

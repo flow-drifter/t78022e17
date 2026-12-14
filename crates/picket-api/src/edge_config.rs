@@ -56,6 +56,9 @@ pub struct EdgeConfig {
     /// A managed rule for a withdrawn network or family can still reach a held DNS listener.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub dns_cleanup_pending: bool,
+    /// A known limitation of the controller's gateway policy support.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gateway_unavailable: Option<String>,
     pub logging: LoggingConfig,
     pub limits: Limits,
     pub memory: MemoryConfig,

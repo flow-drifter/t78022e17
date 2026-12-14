@@ -1,7 +1,7 @@
 import { useState } from "react";
 import { client, unwrap } from "@/api/http";
 import { errorMessage, StaleEntity } from "@/api/errors";
-import { saveEdgeComposed, useEdgeMutation, useEdgeStatus } from "@/api/queries";
+import { saveEdgeComposed, useControllerStatus, useEdgeMutation, useEdgeStatus } from "@/api/queries";
 import type { EdgeDef, GatewayDestination, GatewayMode, GatewayStatus, Protected } from "@/api/schema";
 import type { ResolvedView } from "@/api/types";
 import { Confirm } from "@/components/patterns/confirm";
@@ -41,6 +41,7 @@ function Preflight({ report }: { report?: GatewayStatus | null }) {
 
 export function GatewayPolicy({ edge, site }: { edge: string; site: string }) {
   const settings = useEdgeResolved(edge);
+  const unsupported = useControllerStatus().data?.gateway_unavailable;
   const status = useEdgeStatus(edge, 10_000);
   const view = settings.data;
   const effective = view?.effective as EdgeDef | undefined;
@@ -51,13 +52,13 @@ export function GatewayPolicy({ edge, site }: { edge: string; site: string }) {
   return <section className="space-y-3 border-t pt-4">
     <h3 className="font-medium">Gateway destination access</h3>
     <p className="text-small">This affects the gateway’s own connections on edge <SafeText>{edge}</SafeText>. Set client access in Networks.</p>
-    <Preflight report={report} />
+    {unsupported ? <p role="status" className="text-small"><SafeText>{unsupported}</SafeText></p> : <Preflight report={report} />}
     <GatewayEditor key={JSON.stringify([edge, view.revision, view.stored])} edge={edge} view={view}
-      ready={report?.state === "monitoring" || report?.state === "enforcing"} />
+      unsupported={!!unsupported} ready={report?.state === "monitoring" || report?.state === "enforcing"} />
   </section>;
 }
 
-function GatewayEditor({ edge, view, ready }: { edge: string; view: ResolvedView; ready: boolean }) {
+function GatewayEditor({ edge, view, ready, unsupported }: { edge: string; view: ResolvedView; ready: boolean; unsupported: boolean }) {
   const saved = (view.effective as EdgeDef).unifi?.gateway;
   const [mode, setMode] = useState<GatewayMode>(saved?.mode ?? "off");
   const [management, setManagement] = useState(saved?.management?.join("\n") ?? "");
@@ -74,18 +75,19 @@ function GatewayEditor({ edge, view, ready }: { edge: string; view: ResolvedView
     const intent = now.stored as EdgeDef;
     return { body: { ...intent, unifi: { ...intent.unifi, gateway } }, revision: now.revision };
   }));
-  const blocked = save.isPending || invalid || endpoints.length > 16 || (mode === "enforce" && !ready);
+  const disabled = (v: GatewayMode) => (unsupported && v !== "off") || (v === "enforce" && !ready);
+  const blocked = save.isPending || invalid || endpoints.length > 16 || disabled(mode);
   return <div className="space-y-3">
-    <Field label="Gateway mode" help="Monitor counts misses. Enforce requires a verified gateway block on each uplink and a reachable management endpoint.">
-      {(c) => <IdSelect {...c} value={mode} options={choices.map((v) => ({ value: v, label: modes[v], disabled: v === "enforce" && !ready }))}
+    <Field label="Gateway mode" help={unsupported ? "Leave this set to Off." : "Monitor counts misses. Enforce requires a verified gateway block on each uplink and a reachable management endpoint."}>
+      {(c) => <IdSelect {...c} value={mode} options={choices.map((v) => ({ value: v, label: modes[v], disabled: disabled(v) }))}
         onChange={(v) => { if (v === "off" || v === "monitor" || v === "enforce") setMode(v); }} />}
     </Field>
-    {!ready && <p className="text-small">Run Monitor and check both families before enabling Enforce.</p>}
+    {!unsupported && !ready && <p className="text-small">Run Monitor and check both families before enabling Enforce.</p>}
     <Field label="Additional management endpoints" help="The watchdog also checks Core. Enter one TCP address and port per line, such as [2001:db8::1]:443."
       error={endpoints.length > 16 ? "Enter at most 16 endpoints." : undefined}>
       {(c) => <Textarea {...c} value={management} rows={2} onChange={(e) => setManagement(e.target.value)} />}
     </Field>
-    <p className="text-small">Protect any additional destinations needed for updates and remote management before switching to Enforce.</p>
+    {!unsupported && <p className="text-small">Protect any additional destinations needed for updates and remote management before switching to Enforce.</p>}
     {rows.map(({ value: p, key }, i) => <fieldset key={key} className="space-y-2 rounded-md border p-3">
       <legend>Protected destination {i + 1}</legend>
       <Field label="IP address or prefix">{(c) => <Input {...c} value={p.net ?? ""} onChange={(e) => update(key, { net: e.target.value.trim() })} />}</Field>

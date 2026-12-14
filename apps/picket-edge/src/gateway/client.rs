@@ -156,6 +156,9 @@ pub fn request(cfg: &EdgeConfig, core: Option<SocketAddr>) -> Result<GatewayRequ
     if g.mode == GatewayMode::Off {
         return Ok(r);
     }
+    if let Some(reason) = &cfg.gateway_unavailable {
+        return Err(reason.clone());
+    }
     if let Some(c) = core {
         r.protect
             .push(protect(c.ip().to_string(), Some("tcp"), Some(c.port()), "core"));
@@ -306,6 +309,19 @@ mod tests {
     use super::*;
     use picket_api::edge_config::{Proxy, Upstream};
     use picket_api::gateway::GatewayDestination;
+
+    #[test]
+    fn unsupported_gateway_policies_leave_off_available() {
+        let mut cfg = EdgeConfig {
+            gateway_unavailable: Some("unsupported".into()),
+            ..Default::default()
+        };
+        assert_eq!(request(&cfg, None), Ok(GatewayRequest::default()));
+        for mode in [GatewayMode::Monitor, GatewayMode::Enforce] {
+            cfg.unifi.gateway.mode = mode;
+            assert_eq!(request(&cfg, None), Err("unsupported".into()));
+        }
+    }
 
     #[test]
     fn enforce_protects_core_upstreams_time_and_what_the_setting_adds() {
