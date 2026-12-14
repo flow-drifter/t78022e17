@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::Write as _;
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr};
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::time::Duration;
@@ -200,27 +200,35 @@ pub struct ProvisionOptions {
 }
 
 #[derive(Clone, Debug)]
-pub struct SelectedNetworks {
+pub struct SelectedGateway {
     pub wans: Vec<Value>,
-    pub lan: Value,
-    pub gateway_lan_ips: Vec<IpAddr>,
+    pub gateway_ips: Vec<Ipv4Addr>,
 }
 
-fn parse_network_subnet(network: &Value) -> Result<Option<IpNet>> {
-    let Some(raw) = network.get("ip_subnet").and_then(Value::as_str) else {
-        return Ok(None);
-    };
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return Ok(None);
+fn extract_gateway_ipv4_from_subnet(network: &Value) -> Option<Ipv4Addr> {
+    let raw = network.get("ip_subnet").and_then(Value::as_str)?.trim();
+    let (host_str, prefix_str) = raw.split_once('/')?;
+    let ip: Ipv4Addr = host_str.parse().ok()?;
+    let prefix: u8 = prefix_str.parse().ok()?;
+    if prefix > 32 || ip.is_loopback() || ip.is_link_local() || ip.is_unspecified() || ip.is_multicast() {
+        return None;
     }
-    let parsed: IpNet = trimmed
-        .parse()
-        .with_context(|| format!("invalid ip_subnet {trimmed:?} in UniFi networkconf"))?;
-    Ok(Some(parsed.trunc()))
+    // Skip pure network address (e.g. .0/24); UniFi stores the gateway host IP (e.g. .1/24).
+    if prefix < 31 {
+        let mask = u32::MAX.checked_shl(u32::from(32 - prefix)).unwrap_or(0);
+        let addr_u32 = u32::from(ip);
+        if (addr_u32 & !mask) == 0 {
+            return None;
+        }
+    }
+    Some(ip)
 }
 
-pub fn select_wan_and_lan(cfg: &GuardConfig, networkconfs: &[Value]) -> Result<SelectedNetworks> {
+pub fn select_wans_and_gateway_ips(
+    cfg: &GuardConfig,
+    networkconfs: &[Value],
+    local_gateway_ips: &[Ipv4Addr],
+) -> Result<SelectedGateway> {
     let wans: Vec<Value> = networkconfs
         .iter()
         .filter(|n| {
@@ -234,108 +242,45 @@ pub fn select_wan_and_lan(cfg: &GuardConfig, networkconfs: &[Value]) -> Result<S
         bail!("no enabled WAN networkconf found on UniFi controller");
     }
 
-    let enabled_non_wan: Vec<&Value> = networkconfs
-        .iter()
-        .filter(|n| {
-            n.get("purpose").and_then(Value::as_str) != Some("wan")
-                && n.get("enabled").and_then(Value::as_bool) != Some(false)
-        })
-        .collect();
-
-    let lans: Vec<&Value> = enabled_non_wan
-        .iter()
-        .copied()
-        .filter(|n| {
-            matches!(
-                n.get("purpose").and_then(Value::as_str),
-                Some("corporate" | "guest")
-            ) && n.get("_id").and_then(Value::as_str).is_some()
-                && n.get("ip_subnet")
-                    .and_then(Value::as_str)
-                    .is_some_and(|s| !s.trim().is_empty())
-        })
-        .collect();
-
-    let lan = if !cfg.backstop.lan_network_name.is_empty() {
-        lans.iter()
-            .copied()
-            .find(|n| n.get("name").and_then(Value::as_str) == Some(cfg.backstop.lan_network_name.as_str()))
-            .with_context(|| {
-                format!(
-                    "configured backstop.lan_network_name {:?} not found",
-                    cfg.backstop.lan_network_name
-                )
-            })?
-            .clone()
-    } else if lans.len() == 1 {
-        lans[0].clone()
-    } else if lans.is_empty() {
-        bail!("no LAN networkconf with ip_subnet found on UniFi controller");
+    let bh = cfg.backstop.blackhole_ipv4;
+    let mut gw_ips: BTreeSet<Ipv4Addr> = BTreeSet::new();
+    if !cfg.backstop.gateway_ips.is_empty() {
+        gw_ips.extend(cfg.backstop.gateway_ips.iter().copied());
     } else {
-        let names: Vec<&str> = lans
-            .iter()
-            .filter_map(|n| n.get("name").and_then(Value::as_str))
-            .collect();
-        bail!(
-            "multiple LAN networks found ({names:?}); inverted single-network SNAT would affect other LANs. \
-             Set backstop.lan_network_name only if one network covers all routed/VPN subnets, or disable backstop."
-        );
-    };
-
-    let selected_id = lan.get("_id").and_then(Value::as_str);
-    let selected_net =
-        parse_network_subnet(&lan)?.context("selected LAN networkconf is missing a valid ip_subnet")?;
-
-    // Verify that EVERY other enabled non-WAN routed or VPN network falls strictly inside the
-    // selected LAN supernet. Otherwise, UniFi's inverted !LAN SNAT rule would blackhole those
-    // subnets' forwarded WAN traffic (including remote-user-vpn / site-vpn / additional VLANs).
-    let mut uncovered = Vec::new();
-    for other in enabled_non_wan {
-        if other.get("_id").and_then(Value::as_str) == selected_id {
-            continue;
+        for &ip in local_gateway_ips {
+            if ip != bh
+                && !ip.is_loopback()
+                && !ip.is_link_local()
+                && !ip.is_unspecified()
+                && !ip.is_multicast()
+            {
+                gw_ips.insert(ip);
+            }
         }
-        let purpose = other.get("purpose").and_then(Value::as_str).unwrap_or("unknown");
-        let name = other.get("name").and_then(Value::as_str).unwrap_or("<unnamed>");
-        match parse_network_subnet(other)? {
-            Some(other_net) => {
-                if !selected_net.contains(&other_net) {
-                    uncovered.push(format!("{name} (purpose={purpose}, subnet={other_net})"));
-                }
+        for net in networkconfs {
+            if net.get("purpose").and_then(Value::as_str) == Some("wan")
+                || net.get("enabled").and_then(Value::as_bool) == Some(false)
+            {
+                continue;
             }
-            None if purpose.to_ascii_lowercase().contains("vpn") => {
-                uncovered.push(format!("{name} (purpose={purpose}, subnet=<unspecified>)"));
+            if let Some(ip) = extract_gateway_ipv4_from_subnet(net)
+                && ip != bh
+            {
+                gw_ips.insert(ip);
             }
-            None => {}
         }
     }
-    if !uncovered.is_empty() {
+
+    if gw_ips.is_empty() {
         bail!(
-            "refusing inverted-LAN SNAT backstop: selected LAN ({selected_net}) does not cover \
-             other enabled routed/VPN network(s): {}. These networks would match !LAN and be \
-             blackholed on WAN.",
-            uncovered.join(", ")
+            "could not determine any gateway IPv4 address from local interfaces or UniFi networkconfs; \
+             set backstop.gateway_ips explicitly"
         );
     }
 
-    let gateway_lan_ips = if !cfg.backstop.gateway_lan_ips.is_empty() {
-        cfg.backstop.gateway_lan_ips.clone()
-    } else {
-        let subnet = lan.get("ip_subnet").and_then(Value::as_str).unwrap_or_default();
-        let Some((host_str, _)) = subnet.split_once('/') else {
-            bail!(
-                "could not auto-detect gateway LAN IP from ip_subnet {subnet:?}; set backstop.gateway_lan_ips"
-            );
-        };
-        let ip: IpAddr = host_str.parse().with_context(|| {
-            format!("invalid gateway LAN IP {host_str:?} in ip_subnet; set backstop.gateway_lan_ips")
-        })?;
-        vec![ip]
-    };
-
-    Ok(SelectedNetworks {
+    Ok(SelectedGateway {
         wans,
-        lan,
-        gateway_lan_ips,
+        gateway_ips: gw_ips.into_iter().collect(),
     })
 }
 
@@ -350,7 +295,7 @@ fn next_free_index(used: &mut BTreeSet<i64>, start: i64) -> i64 {
 
 pub fn plan_unifi_nat_rules(
     cfg: &GuardConfig,
-    selected: &SelectedNetworks,
+    selected: &SelectedGateway,
     existing_nat_rules: &[Value],
     avoid_managed_indices: bool,
 ) -> Result<Vec<Value>> {
@@ -368,16 +313,6 @@ pub fn plan_unifi_nat_rules(
         .filter_map(|r| r.get("rule_index").and_then(Value::as_i64))
         .collect();
 
-    let lan_id = selected
-        .lan
-        .get("_id")
-        .and_then(Value::as_str)
-        .context("selected LAN missing _id")?;
-    let inv_lan_src = json!({
-        "filter_type": "NETWORK_CONF",
-        "network_conf_id": lan_id,
-        "invert_address": true,
-    });
     let none_filter = json!({ "filter_type": "NONE" });
     let bh_v4 = cfg.backstop.blackhole_ipv4.to_string();
 
@@ -410,7 +345,7 @@ pub fn plan_unifi_nat_rules(
                 "exclude": true,
                 "ip_version": "IPV4",
                 "out_interface": wan_id,
-                "source_filter": inv_lan_src,
+                "source_filter": none_filter,
                 "destination_filter": {
                     "filter_type": "ADDRESS_AND_PORT",
                     "address": v4.to_string(),
@@ -434,7 +369,7 @@ pub fn plan_unifi_nat_rules(
                 "exclude": true,
                 "ip_version": "IPV4",
                 "out_interface": wan_id,
-                "source_filter": inv_lan_src,
+                "source_filter": none_filter,
                 "destination_filter": {
                     "filter_type": "ADDRESS_AND_PORT",
                     "address": v4.to_string(),
@@ -476,12 +411,14 @@ pub fn plan_unifi_nat_rules(
                 "exclude": true,
                 "ip_version": "IPV4",
                 "out_interface": wan_id,
-                "source_filter": inv_lan_src,
+                "source_filter": none_filter,
                 "destination_filter": dst_filter,
             }));
         }
     }
 
+    // Positively match ONLY the gateway's own IPv4 host addresses (/32). Never use inverted
+    // !LAN rules, which would blackhole multi-VLAN, guest, VPN, or newly created networks.
     let catch_all_start = (max_exclude_index + 1).max(10);
     let mut catch_alls = Vec::new();
     for wan in &selected.wans {
@@ -495,32 +432,12 @@ pub fn plan_unifi_nat_rules(
             .or_else(|| wan.get("wan_networkgroup").and_then(Value::as_str))
             .unwrap_or("WAN");
 
-        // Catch-all IPv4 SNAT: !LAN (automatically tracks dynamic DHCP WAN IPs)
-        catch_alls.push(json!({
-            "type": "SNAT",
-            "enabled": true,
-            "description": format!(
-                "{prefix} - Blackhole Gateway WAN (!LAN; Picket exempt via iptables) [{wan_label}]"
-            ),
-            "rule_index": next_free_index(&mut used_indices, catch_all_start),
-            "ip_address": bh_v4,
-            "protocol": "all",
-            "logging": false,
-            "exclude": false,
-            "ip_version": "IPV4",
-            "out_interface": wan_id,
-            "source_filter": inv_lan_src,
-            "destination_filter": none_filter,
-        }));
-
-        // Catch-all IPv4 SNAT for gateway's own LAN IP(s)
-        for gw_ip in &selected.gateway_lan_ips {
-            let IpAddr::V4(v4) = gw_ip else { continue };
+        for &gw_ip in &selected.gateway_ips {
             catch_alls.push(json!({
                 "type": "SNAT",
                 "enabled": true,
                 "description": format!(
-                    "{prefix} - Blackhole Gateway LAN IP ({v4}; Picket exempt via iptables) [{wan_label}]"
+                    "{prefix} - Blackhole Gateway IP ({gw_ip}; Picket exempt via iptables) [{wan_label}]"
                 ),
                 "rule_index": next_free_index(&mut used_indices, catch_all_start),
                 "ip_address": bh_v4,
@@ -531,7 +448,7 @@ pub fn plan_unifi_nat_rules(
                 "out_interface": wan_id,
                 "source_filter": {
                     "filter_type": "ADDRESS_AND_PORT",
-                    "address": v4.to_string(),
+                    "address": gw_ip.to_string(),
                     "invert_address": false,
                 },
                 "destination_filter": none_filter,
@@ -740,47 +657,126 @@ fn detach_and_delete_managed_sla(
     Ok(())
 }
 
-pub fn provision_unifi(
+fn select_enabled_wans_only(networkconfs: &[Value]) -> Result<SelectedGateway> {
+    let wans: Vec<Value> = networkconfs
+        .iter()
+        .filter(|n| {
+            n.get("purpose").and_then(Value::as_str) == Some("wan")
+                && n.get("enabled").and_then(Value::as_bool) != Some(false)
+                && n.get("_id").and_then(Value::as_str).is_some()
+        })
+        .cloned()
+        .collect();
+    if wans.is_empty() {
+        bail!("no enabled WAN networkconf found on UniFi controller");
+    }
+    Ok(SelectedGateway {
+        wans,
+        gateway_ips: Vec::new(),
+    })
+}
+
+fn ensure_managed_wan_sla(
     cfg: &GuardConfig,
     client: &mut dyn UnifiTransport,
-    opts: ProvisionOptions,
+    sla_endpoint: &str,
+    existing_sla: Option<&Value>,
+    sla_payload: &Value,
+    dry_run: bool,
+) -> Result<String> {
+    if let Some(existing) = existing_sla {
+        let id = existing
+            .get("_id")
+            .and_then(Value::as_str)
+            .context("existing WAN SLA missing _id")?
+            .to_string();
+        if wan_sla_matches(existing, sla_payload) {
+            println!(
+                "Custom WAN SLA '{}' ({id}) already matches config.",
+                cfg.backstop.wan_sla_name
+            );
+            return Ok(id);
+        }
+        let mut updated = sla_payload.clone();
+        if let Some(obj) = updated.as_object_mut() {
+            obj.insert("_id".to_string(), json!(id));
+        }
+        if dry_run {
+            println!("[dry-run] PUT wan-slas/{id}: {updated}");
+        } else {
+            let _ = client.request("PUT", &format!("{sla_endpoint}/{id}"), Some(&updated))?;
+            println!("Updated Custom WAN SLA '{}' ({id}).", cfg.backstop.wan_sla_name);
+        }
+        return Ok(id);
+    }
+
+    if dry_run {
+        println!("[dry-run] POST wan-slas: {sla_payload}");
+        return Ok("<new-sla-id>".to_string());
+    }
+    let created = client.request("POST", sla_endpoint, Some(sla_payload))?;
+    let id = created
+        .get("_id")
+        .and_then(Value::as_str)
+        .context("created WAN SLA missing _id")?
+        .to_string();
+    println!("Created Custom WAN SLA '{}' ({id}).", cfg.backstop.wan_sla_name);
+    Ok(id)
+}
+
+fn attach_wan_sla_to_wans(
+    site: &str,
+    client: &mut dyn UnifiTransport,
+    wans: &[Value],
+    sla_id: &str,
+    dry_run: bool,
+    prior_state: &mut PriorUnifiState,
+    prior_state_path: Option<&Path>,
+) -> Result<()> {
+    for wan in wans {
+        let wan_id = wan
+            .get("_id")
+            .and_then(Value::as_str)
+            .context("WAN networkconf missing _id")?;
+        let prev_sla = wan.get("wan_sla").and_then(Value::as_str).unwrap_or("");
+        if prev_sla == sla_id {
+            continue;
+        }
+        let name = wan.get("name").and_then(Value::as_str).unwrap_or(wan_id);
+        if dry_run {
+            println!("[dry-run] PUT networkconf/{wan_id} wan_sla={sla_id} (prior wan_sla={prev_sla:?})");
+            continue;
+        }
+        println!("Prior WAN '{name}' ({wan_id}) wan_sla: {prev_sla:?}");
+        if !prior_state.wan_slas.contains_key(wan_id) {
+            prior_state
+                .wan_slas
+                .insert(wan_id.to_string(), prev_sla.to_string());
+            if let Some(p) = prior_state_path {
+                save_prior_state(p, prior_state)?;
+            }
+        }
+        let body = json!({ "wan_sla": sla_id });
+        let _ = client.request(
+            "PUT",
+            &format!("/proxy/network/api/s/{site}/rest/networkconf/{wan_id}"),
+            Some(&body),
+        )?;
+        println!("Attached Custom WAN SLA to WAN '{name}'.");
+    }
+    Ok(())
+}
+
+fn reconcile_wan_sla(
+    cfg: &GuardConfig,
+    client: &mut dyn UnifiTransport,
+    wans: &[Value],
+    networkconfs: &[Value],
+    dry_run: bool,
+    prior_state: &mut PriorUnifiState,
     prior_state_path: Option<&Path>,
 ) -> Result<()> {
     let site = &cfg.backstop.site;
-    let nc_endpoint = format!("/proxy/network/api/s/{site}/rest/networkconf");
-    let nc_resp = client.request("GET", &nc_endpoint, None)?;
-    let networkconfs = expect_data_array(&nc_resp, &nc_endpoint)?;
-
-    // Only enforce single-LAN/VPN safety checks when we will actually create SNAT rules.
-    let selected = if cfg.backstop.enabled && !opts.prep_only {
-        Some(select_wan_and_lan(cfg, networkconfs)?)
-    } else {
-        let wans: Vec<Value> = networkconfs
-            .iter()
-            .filter(|n| {
-                n.get("purpose").and_then(Value::as_str) == Some("wan")
-                    && n.get("enabled").and_then(Value::as_bool) != Some(false)
-                    && n.get("_id").and_then(Value::as_str).is_some()
-            })
-            .cloned()
-            .collect();
-        if wans.is_empty() {
-            bail!("no enabled WAN networkconf found on UniFi controller");
-        }
-        Some(SelectedNetworks {
-            wans,
-            lan: Value::Null,
-            gateway_lan_ips: Vec::new(),
-        })
-    };
-    let selected = selected.context("internal error: missing selected networks")?;
-
-    let mut prior_state = match prior_state_path {
-        Some(p) => load_prior_state(p)?,
-        None => PriorUnifiState::default(),
-    };
-
-    // 1. Custom WAN SLA (ICMP-only, replacing UniFi DNS/cloud monitors)
     let sla_endpoint = format!("/proxy/network/v2/api/site/{site}/wan-slas");
     let slas_resp = client.request("GET", &sla_endpoint, None)?;
     let slas_list = expect_json_array(&slas_resp, &sla_endpoint)?;
@@ -789,163 +785,123 @@ pub fn provision_unifi(
         .find(|s| s.get("name").and_then(Value::as_str) == Some(cfg.backstop.wan_sla_name.as_str()));
 
     if let Some(sla_payload) = plan_wan_sla_payload(cfg) {
-        let sla_id = if let Some(existing) = existing_sla {
-            let id = existing
-                .get("_id")
-                .and_then(Value::as_str)
-                .context("existing WAN SLA missing _id")?
-                .to_string();
-            if wan_sla_matches(existing, &sla_payload) {
-                println!(
-                    "Custom WAN SLA '{}' ({id}) already matches config.",
-                    cfg.backstop.wan_sla_name
-                );
-            } else {
-                let mut updated = sla_payload.clone();
-                if let Some(obj) = updated.as_object_mut() {
-                    obj.insert("_id".to_string(), json!(id));
-                }
-                if opts.dry_run {
-                    println!("[dry-run] PUT wan-slas/{id}: {updated}");
-                } else {
-                    let _ = client.request("PUT", &format!("{sla_endpoint}/{id}"), Some(&updated))?;
-                    println!("Updated Custom WAN SLA '{}' ({id}).", cfg.backstop.wan_sla_name);
-                }
-            }
-            id
-        } else if opts.dry_run {
-            println!("[dry-run] POST wan-slas: {sla_payload}");
-            "<new-sla-id>".to_string()
-        } else {
-            let created = client.request("POST", &sla_endpoint, Some(&sla_payload))?;
-            let id = created
-                .get("_id")
-                .and_then(Value::as_str)
-                .context("created WAN SLA missing _id")?
-                .to_string();
-            println!("Created Custom WAN SLA '{}' ({id}).", cfg.backstop.wan_sla_name);
-            id
-        };
+        let sla_id = ensure_managed_wan_sla(cfg, client, &sla_endpoint, existing_sla, &sla_payload, dry_run)?;
+        return attach_wan_sla_to_wans(
+            site,
+            client,
+            wans,
+            &sla_id,
+            dry_run,
+            prior_state,
+            prior_state_path,
+        );
+    }
 
-        for wan in &selected.wans {
-            let wan_id = wan
-                .get("_id")
-                .and_then(Value::as_str)
-                .context("WAN networkconf missing _id")?;
-            let prev_sla = wan.get("wan_sla").and_then(Value::as_str).unwrap_or("");
-            if prev_sla != sla_id {
-                let name = wan.get("name").and_then(Value::as_str).unwrap_or(wan_id);
-                if opts.dry_run {
-                    println!(
-                        "[dry-run] PUT networkconf/{wan_id} wan_sla={sla_id} (prior wan_sla={prev_sla:?})"
-                    );
-                } else {
-                    println!("Prior WAN '{name}' ({wan_id}) wan_sla: {prev_sla:?}");
-                    if !prior_state.wan_slas.contains_key(wan_id) {
-                        prior_state
-                            .wan_slas
-                            .insert(wan_id.to_string(), prev_sla.to_string());
-                        if let Some(p) = prior_state_path {
-                            save_prior_state(p, &prior_state)?;
-                        }
-                    }
-                    let body = json!({ "wan_sla": sla_id });
-                    let _ = client.request(
-                        "PUT",
-                        &format!("/proxy/network/api/s/{site}/rest/networkconf/{wan_id}"),
-                        Some(&body),
-                    )?;
-                    println!("Attached Custom WAN SLA to WAN '{name}'.");
-                }
-            }
-        }
-    } else if let Some(existing) = existing_sla {
+    if let Some(existing) = existing_sla {
         let id = existing
             .get("_id")
             .and_then(Value::as_str)
             .context("existing WAN SLA missing _id")?;
-        detach_and_delete_managed_sla(
-            cfg,
-            id,
-            slas_list,
-            networkconfs,
-            &mut prior_state,
-            client,
-            opts.dry_run,
-        )?;
-        if !opts.dry_run
-            && let Some(p) = prior_state_path
-        {
-            save_prior_state(p, &prior_state)?;
+        detach_and_delete_managed_sla(cfg, id, slas_list, networkconfs, prior_state, client, dry_run)?;
+        if !dry_run && let Some(p) = prior_state_path {
+            save_prior_state(p, prior_state)?;
         }
     }
+    Ok(())
+}
 
-    // 2. Manual IP-literal NTP servers
-    if cfg.backstop.manage_ntp && !cfg.unifi.ntp_servers.is_empty() {
-        let setting_endpoint = format!("/proxy/network/api/s/{site}/rest/setting");
-        let settings_resp = client.request("GET", &setting_endpoint, None)?;
-        let settings_list = expect_data_array(&settings_resp, &setting_endpoint)?;
-        let ntp_cur = settings_list
-            .iter()
-            .find(|s| s.get("key").and_then(Value::as_str) == Some("ntp"));
-        let mut servers: Vec<String> = cfg
-            .unifi
-            .ntp_servers
-            .iter()
-            .take(4)
-            .map(ToString::to_string)
-            .collect();
-        while servers.len() < 4 {
-            servers.push(String::new());
-        }
-        let desired_ntp = json!({
-            "setting_preference": "manual",
-            "ntp_server_1": servers[0],
-            "ntp_server_2": servers[1],
-            "ntp_server_3": servers[2],
-            "ntp_server_4": servers[3],
-        });
-        let changed = match (ntp_cur, desired_ntp.as_object()) {
-            (Some(cur), Some(des)) => des.iter().any(|(k, v)| cur.get(k) != Some(v)),
-            _ => true,
-        };
-        if changed {
-            if opts.dry_run {
-                println!("[dry-run] PUT rest/setting/ntp: {desired_ntp}");
-            } else {
-                if let Some(cur) = ntp_cur {
-                    let snapshot = extract_ntp_snapshot(cur);
-                    println!("Prior UniFi NTP setting: {snapshot}");
-                    if prior_state.ntp.is_none() {
-                        prior_state.ntp = Some(snapshot);
-                        if let Some(p) = prior_state_path {
-                            save_prior_state(p, &prior_state)?;
-                        }
-                    }
-                }
-                let _ = client.request(
-                    "PUT",
-                    &format!("/proxy/network/api/s/{site}/rest/setting/ntp"),
-                    Some(&desired_ntp),
-                )?;
-                let non_empty: Vec<&str> = servers
-                    .iter()
-                    .map(String::as_str)
-                    .filter(|s| !s.is_empty())
-                    .collect();
-                println!("Configured manual UniFi NTP servers: {non_empty:?}.");
-            }
-        } else {
-            println!("UniFi NTP servers already match config.");
-        }
-    }
-
-    if opts.prep_only {
-        println!("Prep-only complete (WAN SLA + NTP provisioned; SNAT backstop skipped).");
+fn reconcile_ntp(
+    cfg: &GuardConfig,
+    client: &mut dyn UnifiTransport,
+    dry_run: bool,
+    prior_state: &mut PriorUnifiState,
+    prior_state_path: Option<&Path>,
+) -> Result<()> {
+    if !cfg.backstop.manage_ntp || cfg.unifi.ntp_servers.is_empty() {
         return Ok(());
     }
+    let site = &cfg.backstop.site;
+    let setting_endpoint = format!("/proxy/network/api/s/{site}/rest/setting");
+    let settings_resp = client.request("GET", &setting_endpoint, None)?;
+    let settings_list = expect_data_array(&settings_resp, &setting_endpoint)?;
+    let ntp_cur = settings_list
+        .iter()
+        .find(|s| s.get("key").and_then(Value::as_str) == Some("ntp"));
+    let mut servers: Vec<String> = cfg
+        .unifi
+        .ntp_servers
+        .iter()
+        .take(4)
+        .map(ToString::to_string)
+        .collect();
+    while servers.len() < 4 {
+        servers.push(String::new());
+    }
+    let desired_ntp = json!({
+        "setting_preference": "manual",
+        "ntp_server_1": servers[0],
+        "ntp_server_2": servers[1],
+        "ntp_server_3": servers[2],
+        "ntp_server_4": servers[3],
+    });
+    let changed = match (ntp_cur, desired_ntp.as_object()) {
+        (Some(cur), Some(des)) => des.iter().any(|(k, v)| cur.get(k) != Some(v)),
+        _ => true,
+    };
+    if !changed {
+        println!("UniFi NTP servers already match config.");
+        return Ok(());
+    }
+    if dry_run {
+        println!("[dry-run] PUT rest/setting/ntp: {desired_ntp}");
+        return Ok(());
+    }
+    if let Some(cur) = ntp_cur {
+        let snapshot = extract_ntp_snapshot(cur);
+        println!("Prior UniFi NTP setting: {snapshot}");
+        if prior_state.ntp.is_none() {
+            prior_state.ntp = Some(snapshot);
+            if let Some(p) = prior_state_path {
+                save_prior_state(p, prior_state)?;
+            }
+        }
+    }
+    let _ = client.request(
+        "PUT",
+        &format!("/proxy/network/api/s/{site}/rest/setting/ntp"),
+        Some(&desired_ntp),
+    )?;
+    let non_empty: Vec<&str> = servers
+        .iter()
+        .map(String::as_str)
+        .filter(|s| !s.is_empty())
+        .collect();
+    println!("Configured manual UniFi NTP servers: {non_empty:?}.");
+    Ok(())
+}
 
-    // 3. Persistent UniFi SNAT backstop rules (IPv4 only)
+fn delete_managed_nat_rules(
+    client: &mut dyn UnifiTransport,
+    nat_endpoint: &str,
+    managed: &[&Value],
+) -> Result<()> {
+    for old in managed {
+        let id = old
+            .get("_id")
+            .and_then(Value::as_str)
+            .context("managed NAT rule missing _id")?;
+        let _ = client.request("DELETE", &format!("{nat_endpoint}/{id}"), None)?;
+    }
+    Ok(())
+}
+
+fn reconcile_nat_backstop(
+    cfg: &GuardConfig,
+    client: &mut dyn UnifiTransport,
+    opts: ProvisionOptions,
+    selected: &SelectedGateway,
+) -> Result<()> {
+    let site = &cfg.backstop.site;
     let nat_endpoint = format!("/proxy/network/v2/api/site/{site}/nat");
     let nat_resp = client.request("GET", &nat_endpoint, None)?;
     let nat_list = expect_json_array(&nat_resp, &nat_endpoint)?;
@@ -970,13 +926,7 @@ pub fn provision_unifi(
                 managed.len()
             );
         } else {
-            for old in &managed {
-                let id = old
-                    .get("_id")
-                    .and_then(Value::as_str)
-                    .context("managed NAT rule missing _id")?;
-                let _ = client.request("DELETE", &format!("{nat_endpoint}/{id}"), None)?;
-            }
+            delete_managed_nat_rules(client, &nat_endpoint, &managed)?;
             println!(
                 "Backstop disabled; deleted {} managed UniFi SNAT rules.",
                 managed.len()
@@ -994,7 +944,7 @@ pub fn provision_unifi(
         );
     }
 
-    let mut desired_for_cmp = plan_unifi_nat_rules(cfg, &selected, nat_list, false)?;
+    let mut desired_for_cmp = plan_unifi_nat_rules(cfg, selected, nat_list, false)?;
     desired_for_cmp.sort_by_key(|r| r.get("rule_index").and_then(Value::as_i64).unwrap_or(0));
 
     let cur_norm: Vec<_> = managed.iter().map(|r| normalize_nat_rule(r)).collect();
@@ -1009,7 +959,7 @@ pub fn provision_unifi(
 
     // Plan non-colliding indices against BOTH unmanaged and old managed rules so we can create
     // the new backstop rules BEFORE deleting the old ones (no unguarded gap on mid-way error).
-    let mut desired_create = plan_unifi_nat_rules(cfg, &selected, nat_list, true)?;
+    let mut desired_create = plan_unifi_nat_rules(cfg, selected, nat_list, true)?;
     desired_create.sort_by_key(|r| r.get("rule_index").and_then(Value::as_i64).unwrap_or(0));
 
     if opts.dry_run {
@@ -1027,20 +977,55 @@ pub fn provision_unifi(
     for rule in &desired_create {
         let _ = client.request("POST", &nat_endpoint, Some(rule))?;
     }
-    for old in &managed {
-        let id = old
-            .get("_id")
-            .and_then(Value::as_str)
-            .context("existing managed NAT rule missing _id")?;
-        let _ = client.request("DELETE", &format!("{nat_endpoint}/{id}"), None)?;
-    }
+    delete_managed_nat_rules(client, &nat_endpoint, &managed)?;
     println!(
         "Provisioned {} UniFi SNAT backstop rules (replaced {} previous).",
         desired_create.len(),
         managed.len()
     );
-
     Ok(())
+}
+
+pub fn provision_unifi(
+    cfg: &GuardConfig,
+    client: &mut dyn UnifiTransport,
+    opts: ProvisionOptions,
+    local_gateway_ips: &[Ipv4Addr],
+    prior_state_path: Option<&Path>,
+) -> Result<()> {
+    let site = &cfg.backstop.site;
+    let nc_endpoint = format!("/proxy/network/api/s/{site}/rest/networkconf");
+    let nc_resp = client.request("GET", &nc_endpoint, None)?;
+    let networkconfs = expect_data_array(&nc_resp, &nc_endpoint)?;
+
+    let selected = if cfg.backstop.enabled && !opts.prep_only {
+        select_wans_and_gateway_ips(cfg, networkconfs, local_gateway_ips)?
+    } else {
+        select_enabled_wans_only(networkconfs)?
+    };
+
+    let mut prior_state = match prior_state_path {
+        Some(p) => load_prior_state(p)?,
+        None => PriorUnifiState::default(),
+    };
+
+    reconcile_wan_sla(
+        cfg,
+        client,
+        &selected.wans,
+        networkconfs,
+        opts.dry_run,
+        &mut prior_state,
+        prior_state_path,
+    )?;
+    reconcile_ntp(cfg, client, opts.dry_run, &mut prior_state, prior_state_path)?;
+
+    if opts.prep_only {
+        println!("Prep-only complete (WAN SLA + NTP provisioned; SNAT backstop skipped).");
+        return Ok(());
+    }
+
+    reconcile_nat_backstop(cfg, client, opts, &selected)
 }
 
 pub fn unprovision_unifi(
@@ -1165,99 +1150,131 @@ mod tests {
             self.seq += 1;
             id
         }
-    }
 
-    impl UnifiTransport for FakeUnifi {
-        fn request(&mut self, method: &str, path: &str, body: Option<&Value>) -> Result<Value> {
-            self.calls.push((method.to_string(), path.to_string()));
+        fn merge_object(target: &mut Value, patch: Option<&Value>) {
+            if let (Some(dst), Some(src)) = (target.as_object_mut(), patch.and_then(Value::as_object)) {
+                for (k, v) in src {
+                    dst.insert(k.clone(), v.clone());
+                }
+            }
+        }
+
+        fn handle_networkconf(&mut self, method: &str, path: &str, body: Option<&Value>) -> Result<Value> {
             if method == "GET" && path.ends_with("/rest/networkconf") {
                 return Ok(json!({ "data": self.networkconfs }));
             }
             if method == "PUT" && path.contains("/rest/networkconf/") {
                 let id = path.rsplit('/').next().unwrap();
-                for n in &mut self.networkconfs {
-                    if n.get("_id").and_then(Value::as_str) == Some(id) {
-                        if let (Some(dst), Some(src)) = (n.as_object_mut(), body.and_then(Value::as_object)) {
-                            for (k, v) in src {
-                                dst.insert(k.clone(), v.clone());
-                            }
-                        }
-                        return Ok(json!({ "data": [n.clone()] }));
-                    }
+                if let Some(n) = self
+                    .networkconfs
+                    .iter_mut()
+                    .find(|n| n.get("_id").and_then(Value::as_str) == Some(id))
+                {
+                    Self::merge_object(n, body);
+                    return Ok(json!({ "data": [n.clone()] }));
                 }
                 bail!("unknown networkconf {id}");
             }
+            bail!("unhandled networkconf call: {method} {path}");
+        }
+
+        fn handle_setting(&mut self, method: &str, path: &str, body: Option<&Value>) -> Result<Value> {
             if method == "GET" && path.ends_with("/rest/setting") {
                 return Ok(json!({ "data": [self.ntp_setting.clone()] }));
             }
             if method == "PUT" && path.ends_with("/rest/setting/ntp") {
-                if let (Some(dst), Some(src)) =
-                    (self.ntp_setting.as_object_mut(), body.and_then(Value::as_object))
-                {
-                    for (k, v) in src {
-                        dst.insert(k.clone(), v.clone());
-                    }
-                }
+                Self::merge_object(&mut self.ntp_setting, body);
                 return Ok(json!({ "data": [self.ntp_setting.clone()] }));
             }
-            if method == "GET" && path.ends_with("/wan-slas") {
-                return Ok(Value::Array(self.wan_slas.clone()));
+            bail!("unhandled setting call: {method} {path}");
+        }
+
+        fn handle_wan_slas(&mut self, method: &str, path: &str, body: Option<&Value>) -> Result<Value> {
+            match method {
+                "GET" if path.ends_with("/wan-slas") => Ok(Value::Array(self.wan_slas.clone())),
+                "POST" if path.ends_with("/wan-slas") => {
+                    let mut item = body.cloned().unwrap();
+                    let id = self.next_id("sla");
+                    item.as_object_mut().unwrap().insert("_id".to_string(), json!(id));
+                    self.wan_slas.push(item.clone());
+                    Ok(item)
+                }
+                "PUT" if path.contains("/wan-slas/") => {
+                    let id = path.rsplit('/').next().unwrap();
+                    let Some(slot) = self
+                        .wan_slas
+                        .iter_mut()
+                        .find(|s| s.get("_id").and_then(Value::as_str) == Some(id))
+                    else {
+                        bail!("unknown wan-sla {id}");
+                    };
+                    let mut updated = body.cloned().unwrap();
+                    updated
+                        .as_object_mut()
+                        .unwrap()
+                        .insert("_id".to_string(), json!(id));
+                    *slot = updated.clone();
+                    Ok(updated)
+                }
+                "DELETE" if path.contains("/wan-slas/") => {
+                    let id = path.rsplit('/').next().unwrap();
+                    self.wan_slas
+                        .retain(|s| s.get("_id").and_then(Value::as_str) != Some(id));
+                    Ok(Value::Null)
+                }
+                _ => bail!("unhandled wan-slas call: {method} {path}"),
             }
-            if method == "POST" && path.ends_with("/wan-slas") {
-                let mut item = body.cloned().unwrap();
-                let id = self.next_id("sla");
-                item.as_object_mut().unwrap().insert("_id".to_string(), json!(id));
-                self.wan_slas.push(item.clone());
-                return Ok(item);
-            }
-            if method == "PUT" && path.contains("/wan-slas/") {
-                let id = path.rsplit('/').next().unwrap();
-                for s in &mut self.wan_slas {
-                    if s.get("_id").and_then(Value::as_str) == Some(id) {
-                        let mut updated = body.cloned().unwrap();
-                        updated
-                            .as_object_mut()
-                            .unwrap()
-                            .insert("_id".to_string(), json!(id));
-                        *s = updated.clone();
-                        return Ok(updated);
+        }
+
+        fn handle_nat(&mut self, method: &str, path: &str, body: Option<&Value>) -> Result<Value> {
+            match method {
+                "GET" if path.ends_with("/nat") => {
+                    if self.malformed_nat_response {
+                        return Ok(json!({ "unexpected": true }));
                     }
+                    Ok(Value::Array(self.nat_rules.clone()))
                 }
-                bail!("unknown wan-sla {id}");
-            }
-            if method == "DELETE" && path.contains("/wan-slas/") {
-                let id = path.rsplit('/').next().unwrap();
-                self.wan_slas
-                    .retain(|s| s.get("_id").and_then(Value::as_str) != Some(id));
-                return Ok(Value::Null);
-            }
-            if method == "GET" && path.ends_with("/nat") {
-                if self.malformed_nat_response {
-                    return Ok(json!({ "unexpected": true }));
+                "POST" if path.ends_with("/nat") => {
+                    if self.fail_next_nat_post {
+                        self.fail_next_nat_post = false;
+                        bail!("injected NAT POST failure");
+                    }
+                    let mut item = body.cloned().unwrap();
+                    let id = self.next_id("nat");
+                    item.as_object_mut().unwrap().insert("_id".to_string(), json!(id));
+                    // Simulate controller injecting extra server-side default fields
+                    if let Some(df) = item.get_mut("destination_filter").and_then(Value::as_object_mut) {
+                        df.insert("address_group_id".to_string(), json!(""));
+                        df.entry("invert_port".to_string()).or_insert(json!(false));
+                    }
+                    self.nat_rules.push(item.clone());
+                    Ok(item)
                 }
-                return Ok(Value::Array(self.nat_rules.clone()));
-            }
-            if method == "POST" && path.ends_with("/nat") {
-                if self.fail_next_nat_post {
-                    self.fail_next_nat_post = false;
-                    bail!("injected NAT POST failure");
+                "DELETE" if path.contains("/nat/") => {
+                    let id = path.rsplit('/').next().unwrap();
+                    self.nat_rules
+                        .retain(|r| r.get("_id").and_then(Value::as_str) != Some(id));
+                    Ok(Value::Null)
                 }
-                let mut item = body.cloned().unwrap();
-                let id = self.next_id("nat");
-                item.as_object_mut().unwrap().insert("_id".to_string(), json!(id));
-                // Simulate controller injecting extra server-side default fields
-                if let Some(df) = item.get_mut("destination_filter").and_then(Value::as_object_mut) {
-                    df.insert("address_group_id".to_string(), json!(""));
-                    df.entry("invert_port".to_string()).or_insert(json!(false));
-                }
-                self.nat_rules.push(item.clone());
-                return Ok(item);
+                _ => bail!("unhandled nat call: {method} {path}"),
             }
-            if method == "DELETE" && path.contains("/nat/") {
-                let id = path.rsplit('/').next().unwrap();
-                self.nat_rules
-                    .retain(|r| r.get("_id").and_then(Value::as_str) != Some(id));
-                return Ok(Value::Null);
+        }
+    }
+
+    impl UnifiTransport for FakeUnifi {
+        fn request(&mut self, method: &str, path: &str, body: Option<&Value>) -> Result<Value> {
+            self.calls.push((method.to_string(), path.to_string()));
+            if path.contains("/rest/networkconf") {
+                return self.handle_networkconf(method, path, body);
+            }
+            if path.contains("/rest/setting") {
+                return self.handle_setting(method, path, body);
+            }
+            if path.contains("/wan-slas") {
+                return self.handle_wan_slas(method, path, body);
+            }
+            if path.contains("/nat") {
+                return self.handle_nat(method, path, body);
             }
             bail!("unhandled mock call: {method} {path}");
         }
@@ -1310,12 +1327,14 @@ mod tests {
             "ntp_server_4": "",
         });
 
+        let local_ips = [Ipv4Addr::new(198, 51, 100, 10), Ipv4Addr::new(198, 51, 100, 1)];
+
         // Must refuse SNAT provisioning when PICKET-EGRESS-NAT is not active
         let unready = ProvisionOptions {
             nat_exemption_ready: false,
             ..ready_opts()
         };
-        assert!(provision_unifi(&cfg, &mut fake, unready, Some(&state_path)).is_err());
+        assert!(provision_unifi(&cfg, &mut fake, unready, &local_ips, Some(&state_path)).is_err());
 
         // Prep-only succeeds without NAT exemption and configures SLA + NTP
         let prep = ProvisionOptions {
@@ -1323,13 +1342,13 @@ mod tests {
             nat_exemption_ready: false,
             ..ready_opts()
         };
-        provision_unifi(&cfg, &mut fake, prep, Some(&state_path)).unwrap();
+        provision_unifi(&cfg, &mut fake, prep, &local_ips, Some(&state_path)).unwrap();
         assert_eq!(fake.nat_rules.len(), 1);
         assert_eq!(fake.wan_slas.len(), 2);
         assert_eq!(fake.ntp_setting["ntp_server_1"], "162.159.200.1");
 
         // Full provision succeeds once PICKET-EGRESS-NAT is armed
-        provision_unifi(&cfg, &mut fake, ready_opts(), Some(&state_path)).unwrap();
+        provision_unifi(&cfg, &mut fake, ready_opts(), &local_ips, Some(&state_path)).unwrap();
         assert_eq!(fake.nat_rules.len(), 5);
         assert_eq!(fake.nat_rules[0]["_id"], "user-nat-1");
         let managed: Vec<&Value> = fake
@@ -1344,16 +1363,29 @@ mod tests {
             .collect();
         assert_eq!(managed.len(), 4);
         assert!(managed.iter().all(|r| r["rule_index"].as_i64() != Some(1)));
+        // No managed rule may ever use inverted source matching (!LAN)
+        assert!(
+            managed
+                .iter()
+                .all(|r| r["source_filter"]["invert_address"].as_bool() != Some(true))
+        );
 
         // Second run must perform zero write requests even with server-added default filter fields
         fake.calls.clear();
-        provision_unifi(&cfg, &mut fake, ready_opts(), Some(&state_path)).unwrap();
+        provision_unifi(&cfg, &mut fake, ready_opts(), &local_ips, Some(&state_path)).unwrap();
         assert!(fake.calls.iter().all(|(m, _)| m == "GET"));
 
         // Updating wan_sla_icmp must PUT the existing SLA in place and replace SNAT create-before-delete
         let updated_cfg = parse_config_str(r#"{"unifi":{"wan_sla_icmp":["9.9.9.9"]}}"#).unwrap();
         fake.calls.clear();
-        provision_unifi(&updated_cfg, &mut fake, ready_opts(), Some(&state_path)).unwrap();
+        provision_unifi(
+            &updated_cfg,
+            &mut fake,
+            ready_opts(),
+            &local_ips,
+            Some(&state_path),
+        )
+        .unwrap();
         assert!(
             fake.calls
                 .iter()
@@ -1391,43 +1423,74 @@ mod tests {
             json!({"_id": "wan-1", "name": "WAN1", "purpose": "wan", "enabled": true, "wan_sla": ""}),
             json!({"_id": "lan-1", "name": "Default", "purpose": "corporate", "ip_subnet": "198.51.100.1/24"}),
         ];
+        let local_ips = [Ipv4Addr::new(198, 51, 100, 10), Ipv4Addr::new(198, 51, 100, 1)];
         let mut fake = FakeUnifi::new(ncs, vec![]);
-        provision_unifi(&cfg, &mut fake, ready_opts(), None).unwrap();
+        provision_unifi(&cfg, &mut fake, ready_opts(), &local_ips, None).unwrap();
         assert_eq!(fake.nat_rules.len(), 4);
         assert_eq!(fake.wan_slas.len(), 1);
 
         let disabled_cfg =
             parse_config_str(r#"{"backstop":{"enabled":false},"unifi":{"wan_sla_icmp":[]}}"#).unwrap();
-        provision_unifi(&disabled_cfg, &mut fake, ready_opts(), None).unwrap();
+        provision_unifi(&disabled_cfg, &mut fake, ready_opts(), &local_ips, None).unwrap();
         assert!(fake.nat_rules.is_empty());
         assert!(fake.wan_slas.is_empty());
         assert_eq!(fake.networkconfs[0]["wan_sla"], "");
     }
 
     #[test]
-    fn refuses_multi_lan_and_remote_user_vpn_even_with_lan_network_name() {
-        let cfg = parse_config_str(r#"{"backstop":{"lan_network_name":"Default"}}"#).unwrap();
-        let ncs_multi_lan = vec![
-            json!({"_id": "wan-1", "name": "WAN1", "purpose": "wan", "enabled": true}),
+    fn multi_vlan_vpn_and_dhcp_wan_rotation_never_blackhole_clients() {
+        let cfg = parse_config_str("{}").unwrap();
+        let ncs = vec![
+            json!({"_id": "wan-1", "name": "WAN1", "purpose": "wan", "enabled": true, "wan_sla": ""}),
             json!({"_id": "lan-1", "name": "Default", "purpose": "corporate", "ip_subnet": "198.51.100.1/24"}),
-            json!({"_id": "lan-2", "name": "IoT", "purpose": "corporate", "ip_subnet": "203.0.113.1/24"}),
+            json!({"_id": "lan-2", "name": "VLAN99", "purpose": "corporate", "ip_subnet": "203.0.113.1/24"}),
+            json!({"_id": "vpn-1", "name": "WireGuard", "purpose": "remote-user-vpn", "ip_subnet": "198.51.100.129/25"}),
         ];
-        assert!(select_wan_and_lan(&cfg, &ncs_multi_lan).is_err());
+        let local_ips_v1 = [
+            Ipv4Addr::new(203, 0, 113, 200),
+            Ipv4Addr::new(198, 51, 100, 1),
+            Ipv4Addr::new(203, 0, 113, 1),
+        ];
+        let mut fake = FakeUnifi::new(ncs, vec![]);
+        provision_unifi(&cfg, &mut fake, ready_opts(), &local_ips_v1, None).unwrap();
 
-        let ncs_vpn = vec![
-            json!({"_id": "wan-1", "name": "WAN1", "purpose": "wan", "enabled": true}),
-            json!({"_id": "lan-1", "name": "Default", "purpose": "corporate", "ip_subnet": "198.51.100.1/24"}),
-            json!({"_id": "vpn-1", "name": "WireGuard", "purpose": "remote-user-vpn", "ip_subnet": "192.0.2.1/24"}),
-        ];
-        assert!(select_wan_and_lan(&cfg, &ncs_vpn).is_err());
+        let blackholes: Vec<&Value> = fake
+            .nat_rules
+            .iter()
+            .filter(|r| r["exclude"].as_bool() == Some(false))
+            .collect();
+        // 4 gateway /32 IPs: WAN 203.0.113.200, Default 198.51.100.1, VLAN99 203.0.113.1, VPN 198.51.100.129
+        assert_eq!(blackholes.len(), 4);
+        let matched_srcs: BTreeSet<&str> = blackholes
+            .iter()
+            .map(|r| {
+                assert_eq!(r["source_filter"]["filter_type"], "ADDRESS_AND_PORT");
+                assert_eq!(r["source_filter"]["invert_address"], false);
+                r["source_filter"]["address"].as_str().unwrap()
+            })
+            .collect();
+        assert!(matched_srcs.contains("203.0.113.200"));
+        assert!(matched_srcs.contains("198.51.100.1"));
+        assert!(matched_srcs.contains("203.0.113.1"));
+        assert!(matched_srcs.contains("198.51.100.129"));
+        // A client on VLAN99 (203.0.113.50) or a newly created VLAN never matches any blackhole rule
+        assert!(!matched_srcs.contains("203.0.113.50"));
 
-        // Supernet containing a sub-VLAN is allowed
-        let ncs_contained = vec![
-            json!({"_id": "wan-1", "name": "WAN1", "purpose": "wan", "enabled": true}),
-            json!({"_id": "lan-1", "name": "Default", "purpose": "corporate", "ip_subnet": "198.51.100.1/24"}),
-            json!({"_id": "lan-2", "name": "Sub", "purpose": "guest", "ip_subnet": "198.51.100.129/25"}),
+        // Simulate DHCP WAN IP rotation: old WAN IP replaced with new WAN IP cleanly
+        let local_ips_v2 = [
+            Ipv4Addr::new(203, 0, 113, 201),
+            Ipv4Addr::new(198, 51, 100, 1),
+            Ipv4Addr::new(203, 0, 113, 1),
         ];
-        assert!(select_wan_and_lan(&cfg, &ncs_contained).is_ok());
+        provision_unifi(&cfg, &mut fake, ready_opts(), &local_ips_v2, None).unwrap();
+        let after_srcs: BTreeSet<&str> = fake
+            .nat_rules
+            .iter()
+            .filter(|r| r["exclude"].as_bool() == Some(false))
+            .map(|r| r["source_filter"]["address"].as_str().unwrap())
+            .collect();
+        assert!(after_srcs.contains("203.0.113.201"));
+        assert!(!after_srcs.contains("203.0.113.200"));
     }
 
     #[test]
@@ -1438,8 +1501,9 @@ mod tests {
             json!({"_id": "wan-2", "name": "WAN2", "purpose": "wan", "enabled": true, "wan_sla": ""}),
             json!({"_id": "lan-1", "name": "Default", "purpose": "corporate", "ip_subnet": "198.51.100.1/24"}),
         ];
+        let local_ips = [Ipv4Addr::new(203, 0, 113, 10), Ipv4Addr::new(198, 51, 100, 1)];
         let mut fake = FakeUnifi::new(ncs, vec![]);
-        provision_unifi(&cfg, &mut fake, ready_opts(), None).unwrap();
+        provision_unifi(&cfg, &mut fake, ready_opts(), &local_ips, None).unwrap();
         assert_eq!(fake.nat_rules.len(), 8);
         let max_exclude = fake
             .nat_rules
@@ -1460,7 +1524,7 @@ mod tests {
         // Mid-way POST failure must keep existing managed rules intact
         let updated = parse_config_str(r#"{"unifi":{"ntp_servers":["203.0.113.123"]}}"#).unwrap();
         fake.fail_next_nat_post = true;
-        assert!(provision_unifi(&updated, &mut fake, ready_opts(), None).is_err());
+        assert!(provision_unifi(&updated, &mut fake, ready_opts(), &local_ips, None).is_err());
         assert_eq!(fake.nat_rules.len(), 8);
 
         // Unexpected API JSON shape must fail loudly instead of reporting 0 deleted

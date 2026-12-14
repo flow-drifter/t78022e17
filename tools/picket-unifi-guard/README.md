@@ -35,12 +35,19 @@ service plus a brief 10-minute self-test/repair timer—there is no persistent d
      `http://` or `insecure_tls`, redirects and proxies disabled) to configure:
      - a Custom ICMP-only WAN SLA profile (replacing UniFi's default DNS/cloud probes),
      - manual IP-literal NTP servers (so time sync works without gateway DNS), and
-     - IPv4 UniFi SNAT rules rewriting non-LAN gateway WAN egress (`NETWORK_CONF` with
-       `Match Opposite` plus the gateway's own LAN IP) to RFC 5737 `192.0.2.1` so disallowed IPv4
-       gateway connections cannot receive replies even if Layer 1 rules are cleared.
+     - IPv4 UniFi SNAT rules positively matching only the gateway's own IPv4 interface addresses
+       (WAN + LAN/VLAN `/32` host IPs, auto-detected from the gateway or configured via
+       `backstop.gateway_ips`) and rewriting their disallowed WAN egress to RFC 5737 `192.0.2.1`
+       so disallowed IPv4 gateway connections cannot receive replies even if Layer 1 rules are
+       cleared. Because every rule matches only gateway-owned `/32` source IPs (never `!LAN`),
+       forwarded client traffic on any existing or future VLAN, guest network, or VPN is never
+       affected.
    - `apply` installs `PICKET-EGRESS-NAT` at IPv4 `*nat POSTROUTING 1` so Picket's UID masquerades
      out WAN and root's DHCPv4 renewals (`68 -> 67`) bypass the SNAT backstop (while skipping `lo`
      and `lan_interfaces`).
+   - `check --repair` also monitors local gateway IPv4 addresses against the active kernel SNAT
+     backstop rules: on steady state it makes zero UniFi API calls, and if DHCP rotates a WAN IP
+     or a new VLAN gateway IP appears, it automatically refreshes the UniFi SNAT rules.
    - Layer 2 is **IPv4-only**; IPv6 enforcement relies on Layer 1 (`ip6tables *raw OUTPUT`).
 
 3. **Health Status Drop-in (Optional Picket Ops Alerts):**
@@ -62,11 +69,10 @@ service plus a brief 10-minute self-test/repair timer—there is no persistent d
   outbound packet still leaves the WAN interface (one-way UDP payloads could leave without a reply).
   Layer 1 `*raw OUTPUT` is the primary control that prevents any packet from leaving; Layer 2 is a
   persistent defense-in-depth backstop.
-- **Multi-LAN / VPN subnets / secondary routes:** Inverted `!LAN` SNAT is refused if any enabled
-  routed or VPN network on the UniFi controller falls outside the selected LAN supernet (to prevent
-  blackholing other VLANs or VPN clients). Secondary LAN subnets or static routes to downstream
-  routers outside the selected LAN network would also match `!LAN`; on such gateways, disable
-  `backstop.enabled` (keeping Layer 1 active) or manage per-VLAN NAT manually.
+- **Dynamic WAN IP rotation:** Layer 1 (`*raw OUTPUT`) blocks gateway egress by Linux UID and is
+  unaffected by DHCP WAN IP changes. For Layer 2 SNAT, `check --repair` automatically refreshes
+  UniFi's source-IP SNAT rules on its 10-minute cycle if the gateway's WAN IP changes (provided
+  `backstop.api_key_file` remains readable on the gateway).
 
 ## Building
 

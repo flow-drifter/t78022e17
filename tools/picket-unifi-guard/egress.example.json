@@ -25,8 +25,7 @@
     "api_key_file": "/data/picket-unifi-guard/unifi-api-key",
     "insecure_tls": true,
     "manage_ntp": true,
-    "lan_network_name": "",
-    "gateway_lan_ips": []
+    "gateway_ips": []
   },
   "check": {
     "probe_user": "nobody",

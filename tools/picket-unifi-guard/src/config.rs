@@ -13,6 +13,7 @@ pub const DEFAULT_CONFIG_PATH: &str = "/data/picket-unifi-guard/egress.json";
 pub const DEFAULT_API_KEY_FILE: &str = "/data/picket-unifi-guard/unifi-api-key";
 pub const DEFAULT_STATUS_FILE: &str = "/run/picket-health/picket-unifi-guard.json";
 pub const DEFAULT_SYSTEMD_DIR: &str = "/etc/systemd/system";
+pub const DEFAULT_BLACKHOLE_IPV4: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 1);
 pub const MAX_USERSPACE_UID: u32 = 4_294_967_294;
 const PASSWD_MAX_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_UNIFI_NTP_SERVERS: usize = 4;
@@ -109,8 +110,7 @@ pub struct BackstopConfig {
     pub api_key_file: String,
     pub insecure_tls: bool,
     pub manage_ntp: bool,
-    pub lan_network_name: String,
-    pub gateway_lan_ips: Vec<IpAddr>,
+    pub gateway_ips: Vec<Ipv4Addr>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -249,8 +249,7 @@ struct RawBackstopConfig {
     api_key_file: Option<String>,
     insecure_tls: Option<bool>,
     manage_ntp: Option<bool>,
-    lan_network_name: Option<String>,
-    gateway_lan_ips: Option<Vec<String>>,
+    gateway_ips: Option<Vec<String>>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -518,16 +517,11 @@ pub fn parse_probe_target(entry: &str, field: &str) -> Result<ProbeTarget> {
     Ok(ProbeTarget { host, port })
 }
 
-pub fn parse_config_str(json_text: &str) -> Result<GuardConfig> {
-    let raw: RawConfig = serde_json::from_str(json_text).context("invalid JSON config")?;
-
-    let mode = match raw.mode.as_deref().unwrap_or("enforce") {
-        "enforce" => Mode::Enforce,
-        "monitor" => Mode::Monitor,
-        other => bail!("mode must be 'enforce' or 'monitor', got {other:?}"),
-    };
-
-    let raw_lan = raw.lan_interfaces.unwrap_or_else(|| vec!["br+".to_string()]);
+fn parse_interfaces(
+    raw_lan: Option<Vec<String>>,
+    raw_wan: Option<Vec<String>>,
+) -> Result<(Vec<String>, Vec<String>)> {
+    let raw_lan = raw_lan.unwrap_or_else(|| vec!["br+".to_string()]);
     if raw_lan.is_empty() {
         bail!("lan_interfaces must be non-empty (e.g. [\"br+\"])");
     }
@@ -536,8 +530,7 @@ pub fn parse_config_str(json_text: &str) -> Result<GuardConfig> {
         .map(|s| validate_iface(s, "lan_interfaces"))
         .collect::<Result<Vec<_>>>()?;
 
-    let wan_interfaces = raw
-        .wan_interfaces
+    let wan_interfaces = raw_wan
         .unwrap_or_default()
         .iter()
         .map(|s| validate_iface(s, "wan_interfaces"))
@@ -553,15 +546,18 @@ pub fn parse_config_str(json_text: &str) -> Result<GuardConfig> {
             }
         }
     }
+    Ok((lan_interfaces, wan_interfaces))
+}
 
-    let picket_user = raw.picket.user.unwrap_or_else(|| "picket".to_string());
-    if picket_user.is_empty() {
+fn parse_picket_config(raw: RawPicketConfig) -> Result<PicketConfig> {
+    let user = raw.user.unwrap_or_else(|| "picket".to_string());
+    if user.is_empty() {
         bail!("picket.user must be non-empty");
     }
-    if picket_user == "root" {
+    if user == "root" {
         bail!("picket.user cannot be 'root' (would exempt all root-owned gateway services)");
     }
-    let fallback_uid = match raw.picket.fallback_uid {
+    let fallback_uid = match raw.fallback_uid {
         None => Some(880),
         Some(None) => None,
         Some(Some(0)) => {
@@ -570,23 +566,68 @@ pub fn parse_config_str(json_text: &str) -> Result<GuardConfig> {
         Some(Some(u)) => Some(validate_uid(u, "picket.fallback_uid")?),
     };
     let allow_v4 = raw
-        .picket
         .allow_v4
         .unwrap_or_else(|| vec!["0.0.0.0/0".to_string()])
         .iter()
         .map(|s| parse_allow_entry(s, true, "picket.allow_v4"))
         .collect::<Result<Vec<_>>>()?;
     let allow_v6 = raw
-        .picket
         .allow_v6
         .unwrap_or_else(|| vec!["::/0".to_string()])
         .iter()
         .map(|s| parse_allow_entry(s, false, "picket.allow_v6"))
         .collect::<Result<Vec<_>>>()?;
+    Ok(PicketConfig {
+        user,
+        fallback_uid,
+        allow_v4,
+        allow_v6,
+    })
+}
 
-    let allow_dhcp = raw.unifi.allow_dhcp.unwrap_or(true);
+fn parse_extra_allow_rule(idx: usize, item: RawExtraAllow) -> Result<ExtraAllowRule> {
+    let loc = format!("unifi.extra_allow[{idx}]");
+    if item.kernel && (!item.user.is_empty() || item.uid.is_some()) {
+        bail!("{loc}: 'kernel: true' cannot be combined with 'user' or 'uid'");
+    }
+    if !item.kernel && item.user.is_empty() && item.uid.is_none() {
+        bail!("{loc} requires 'user', 'uid', or 'kernel: true'");
+    }
+    let uid = match item.uid {
+        Some(u) => Some(validate_uid(u, &format!("{loc}.uid"))?),
+        None => None,
+    };
+    let dst = parse_ipnet(&item.dst, None, &format!("{loc}.dst"))?;
+    let is_v4 = matches!(dst, IpNet::V4(_));
+    let proto = parse_proto(
+        item.proto.as_deref().unwrap_or("all"),
+        is_v4,
+        &format!("{loc}.proto"),
+    )?;
+    let dport = match item.dport {
+        Some(p) => {
+            if !matches!(proto, Proto::Tcp | Proto::Udp) {
+                bail!("{loc}.dport requires proto tcp or udp");
+            }
+            Some(validate_port(p, &format!("{loc}.dport"))?)
+        }
+        None => None,
+    };
+    let comment = validate_comment(&item.comment, &format!("{loc}.comment"))?;
+    Ok(ExtraAllowRule {
+        kernel: item.kernel,
+        user: item.user,
+        uid,
+        dst,
+        proto,
+        dport,
+        comment,
+    })
+}
+
+fn parse_unifi_config(raw: RawUnifiConfig) -> Result<UnifiConfig> {
+    let allow_dhcp = raw.allow_dhcp.unwrap_or(true);
     let wan_sla_icmp = raw
-        .unifi
         .wan_sla_icmp
         .unwrap_or_else(|| vec!["1.1.1.1".to_string()])
         .iter()
@@ -596,15 +637,11 @@ pub fn parse_config_str(json_text: &str) -> Result<GuardConfig> {
         })
         .collect::<Result<Vec<_>>>()?;
 
-    let ntp_user = raw
-        .unifi
-        .ntp_user
-        .unwrap_or_else(|| "systemd-timesync".to_string());
+    let ntp_user = raw.ntp_user.unwrap_or_else(|| "systemd-timesync".to_string());
     if ntp_user.is_empty() {
         bail!("unifi.ntp_user must be non-empty");
     }
     let ntp_servers = raw
-        .unifi
         .ntp_servers
         .unwrap_or_else(|| vec!["162.159.200.1".to_string()])
         .iter()
@@ -614,58 +651,32 @@ pub fn parse_config_str(json_text: &str) -> Result<GuardConfig> {
         })
         .collect::<Result<Vec<_>>>()?;
 
-    let mut extra_allow = Vec::new();
-    for (idx, item) in raw.unifi.extra_allow.unwrap_or_default().into_iter().enumerate() {
-        let loc = format!("unifi.extra_allow[{idx}]");
-        if item.kernel {
-            if !item.user.is_empty() || item.uid.is_some() {
-                bail!("{loc}: 'kernel: true' cannot be combined with 'user' or 'uid'");
-            }
-        } else if item.user.is_empty() && item.uid.is_none() {
-            bail!("{loc} requires 'user', 'uid', or 'kernel: true'");
-        }
-        let uid = match item.uid {
-            Some(u) => Some(validate_uid(u, &format!("{loc}.uid"))?),
-            None => None,
-        };
-        let dst = parse_ipnet(&item.dst, None, &format!("{loc}.dst"))?;
-        let is_v4 = matches!(dst, IpNet::V4(_));
-        let proto = parse_proto(
-            item.proto.as_deref().unwrap_or("all"),
-            is_v4,
-            &format!("{loc}.proto"),
-        )?;
-        let dport = match item.dport {
-            Some(p) => {
-                if !matches!(proto, Proto::Tcp | Proto::Udp) {
-                    bail!("{loc}.dport requires proto tcp or udp");
-                }
-                Some(validate_port(p, &format!("{loc}.dport"))?)
-            }
-            None => None,
-        };
-        let comment = validate_comment(&item.comment, &format!("{loc}.comment"))?;
-        extra_allow.push(ExtraAllowRule {
-            kernel: item.kernel,
-            user: item.user,
-            uid,
-            dst,
-            proto,
-            dport,
-            comment,
-        });
-    }
+    let extra_allow = raw
+        .extra_allow
+        .unwrap_or_default()
+        .into_iter()
+        .enumerate()
+        .map(|(idx, item)| parse_extra_allow_rule(idx, item))
+        .collect::<Result<Vec<_>>>()?;
 
-    let bs_enabled = raw.backstop.enabled.unwrap_or(true);
+    Ok(UnifiConfig {
+        allow_dhcp,
+        wan_sla_icmp,
+        ntp_user,
+        ntp_servers,
+        extra_allow,
+    })
+}
+
+fn parse_backstop_config(raw: RawBackstopConfig, ntp_server_count: usize) -> Result<BackstopConfig> {
+    let enabled = raw.enabled.unwrap_or(true);
     let bh_v4_str = raw
-        .backstop
         .blackhole_ipv4
-        .unwrap_or_else(|| "192.0.2.1".to_string());
+        .unwrap_or_else(|| DEFAULT_BLACKHOLE_IPV4.to_string());
     let blackhole_ipv4: Ipv4Addr = bh_v4_str
         .parse()
         .with_context(|| format!("invalid IPv4 in backstop.blackhole_ipv4: {bh_v4_str:?}"))?;
     let rule_prefix = raw
-        .backstop
         .rule_prefix
         .unwrap_or_else(|| "Picket Egress Backstop".to_string())
         .trim()
@@ -674,7 +685,6 @@ pub fn parse_config_str(json_text: &str) -> Result<GuardConfig> {
         bail!("backstop.rule_prefix must be non-empty");
     }
     let wan_sla_name = raw
-        .backstop
         .wan_sla_name
         .unwrap_or_else(|| "Picket Egress SLA (ICMP)".to_string())
         .trim()
@@ -682,50 +692,62 @@ pub fn parse_config_str(json_text: &str) -> Result<GuardConfig> {
     if wan_sla_name.is_empty() {
         bail!("backstop.wan_sla_name must be non-empty");
     }
-    let insecure_tls = raw.backstop.insecure_tls.unwrap_or(true);
+    let insecure_tls = raw.insecure_tls.unwrap_or(true);
     let raw_controller_url = raw
-        .backstop
         .controller_url
         .unwrap_or_else(|| "https://127.0.0.1".to_string());
     let controller_url = validate_controller_url(&raw_controller_url, insecure_tls)?;
-    let site = validate_site(raw.backstop.site.as_deref().unwrap_or("default"))?;
+    let site = validate_site(raw.site.as_deref().unwrap_or("default"))?;
     let api_key_file = raw
-        .backstop
         .api_key_file
         .unwrap_or_else(|| DEFAULT_API_KEY_FILE.to_string());
     if api_key_file.is_empty() {
         bail!("backstop.api_key_file must be non-empty");
     }
-    let manage_ntp = raw.backstop.manage_ntp.unwrap_or(true);
-    if manage_ntp && ntp_servers.len() > MAX_UNIFI_NTP_SERVERS {
+    let manage_ntp = raw.manage_ntp.unwrap_or(true);
+    if manage_ntp && ntp_server_count > MAX_UNIFI_NTP_SERVERS {
         bail!(
-            "unifi.ntp_servers has {} entries, but UniFi supports at most {MAX_UNIFI_NTP_SERVERS} when backstop.manage_ntp is true",
-            ntp_servers.len()
+            "unifi.ntp_servers has {ntp_server_count} entries, but UniFi supports at most {MAX_UNIFI_NTP_SERVERS} when backstop.manage_ntp is true"
         );
     }
-    let lan_network_name = raw
-        .backstop
-        .lan_network_name
-        .unwrap_or_default()
-        .trim()
-        .to_string();
-    let gateway_lan_ips = raw
-        .backstop
-        .gateway_lan_ips
+    let gateway_ips = raw
+        .gateway_ips
         .unwrap_or_default()
         .iter()
         .map(|s| {
-            s.parse::<IpAddr>()
-                .with_context(|| format!("invalid IP in backstop.gateway_lan_ips: {s:?}"))
+            let ip: Ipv4Addr = s
+                .parse()
+                .with_context(|| format!("invalid IPv4 in backstop.gateway_ips: {s:?}"))?;
+            if ip == blackhole_ipv4 {
+                bail!("backstop.gateway_ips must not include backstop.blackhole_ipv4 ({ip})");
+            }
+            if ip.is_loopback() || ip.is_unspecified() || ip.is_multicast() {
+                bail!("backstop.gateway_ips entry {ip} is not a routable host IPv4 address");
+            }
+            Ok(ip)
         })
         .collect::<Result<Vec<_>>>()?;
 
-    let probe_user = raw.check.probe_user.unwrap_or_else(|| "nobody".to_string());
+    Ok(BackstopConfig {
+        enabled,
+        blackhole_ipv4,
+        rule_prefix,
+        wan_sla_name,
+        controller_url,
+        site,
+        api_key_file,
+        insecure_tls,
+        manage_ntp,
+        gateway_ips,
+    })
+}
+
+fn parse_check_config(raw: RawCheckConfig) -> Result<CheckConfig> {
+    let probe_user = raw.probe_user.unwrap_or_else(|| "nobody".to_string());
     if probe_user.is_empty() {
         bail!("check.probe_user must be non-empty");
     }
     let raw_probes = raw
-        .check
         .probe_targets
         .unwrap_or_else(|| vec!["1.1.1.1:443".to_string(), "8.8.8.8:443".to_string()]);
     if raw_probes.is_empty() {
@@ -735,14 +757,11 @@ pub fn parse_config_str(json_text: &str) -> Result<GuardConfig> {
         .iter()
         .map(|s| parse_probe_target(s, "check.probe_targets"))
         .collect::<Result<Vec<_>>>()?;
-    let probe_timeout_secs = raw.check.probe_timeout_secs.unwrap_or(2.0);
+    let probe_timeout_secs = raw.probe_timeout_secs.unwrap_or(2.0);
     if !probe_timeout_secs.is_finite() || probe_timeout_secs <= 0.0 || probe_timeout_secs > 60.0 {
         bail!("check.probe_timeout_secs must be between 0 and 60");
     }
-    let raw_status_file = raw
-        .check
-        .status_file
-        .unwrap_or_else(|| DEFAULT_STATUS_FILE.to_string());
+    let raw_status_file = raw.status_file.unwrap_or_else(|| DEFAULT_STATUS_FILE.to_string());
     let status_file = if raw_status_file.trim().is_empty() {
         None
     } else {
@@ -752,43 +771,34 @@ pub fn parse_config_str(json_text: &str) -> Result<GuardConfig> {
         }
         Some(trimmed.to_string())
     };
+    Ok(CheckConfig {
+        probe_user,
+        probe_targets,
+        probe_timeout_secs,
+        status_file,
+    })
+}
 
+pub fn parse_config_str(json_text: &str) -> Result<GuardConfig> {
+    let raw: RawConfig = serde_json::from_str(json_text).context("invalid JSON config")?;
+    let mode = match raw.mode.as_deref().unwrap_or("enforce") {
+        "enforce" => Mode::Enforce,
+        "monitor" => Mode::Monitor,
+        other => bail!("mode must be 'enforce' or 'monitor', got {other:?}"),
+    };
+    let (lan_interfaces, wan_interfaces) = parse_interfaces(raw.lan_interfaces, raw.wan_interfaces)?;
+    let picket = parse_picket_config(raw.picket)?;
+    let unifi = parse_unifi_config(raw.unifi)?;
+    let backstop = parse_backstop_config(raw.backstop, unifi.ntp_servers.len())?;
+    let check = parse_check_config(raw.check)?;
     Ok(GuardConfig {
         mode,
         lan_interfaces,
         wan_interfaces,
-        picket: PicketConfig {
-            user: picket_user,
-            fallback_uid,
-            allow_v4,
-            allow_v6,
-        },
-        unifi: UnifiConfig {
-            allow_dhcp,
-            wan_sla_icmp,
-            ntp_user,
-            ntp_servers,
-            extra_allow,
-        },
-        backstop: BackstopConfig {
-            enabled: bs_enabled,
-            blackhole_ipv4,
-            rule_prefix,
-            wan_sla_name,
-            controller_url,
-            site,
-            api_key_file,
-            insecure_tls,
-            manage_ntp,
-            lan_network_name,
-            gateway_lan_ips,
-        },
-        check: CheckConfig {
-            probe_user,
-            probe_targets,
-            probe_timeout_secs,
-            status_file,
-        },
+        picket,
+        unifi,
+        backstop,
+        check,
     })
 }
 
@@ -988,6 +998,9 @@ mod tests {
             )
             .is_ok()
         );
+        assert!(parse_config_str(r#"{"backstop":{"gateway_ips":["192.0.2.1"]}}"#).is_err());
+        assert!(parse_config_str(r#"{"backstop":{"gateway_ips":["127.0.0.1"]}}"#).is_err());
+        assert!(parse_config_str(r#"{"backstop":{"gateway_ips":["198.51.100.1"]}}"#).is_ok());
         assert!(parse_config_str(r#"{"check":{"status_file":"relative/status.json"}}"#).is_err());
         assert!(parse_config_str(r#"{"check":{"status_file":""}}"#).is_ok());
         assert!(parse_config_str(r#"{"unknown_field":1}"#).is_err());

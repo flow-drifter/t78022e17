@@ -15,7 +15,10 @@ use serde::{Deserialize, Serialize};
 use crate::config::{
     GuardConfig, Mode, ProbeTarget, ResolvedUids, iface_pattern_matches, lookup_system_user,
 };
-use crate::iptables::{apply_rules, verify_applied_rules};
+use crate::iptables::{
+    active_backstop_snat_sources, apply_rules, detect_local_gateway_ipv4s, verify_applied_rules,
+};
+use crate::unifi::{HttpUnifiClient, ProvisionOptions, provision_unifi, read_api_key};
 
 pub const HEALTH_STATUS_VERSION: u32 = 1;
 pub const HEALTH_CHECK_NAME: &str = "picket-unifi-guard";
@@ -386,7 +389,7 @@ pub fn write_status_file(
             .with_context(|| format!("cannot create status directory {}", parent.display()))?;
         // Only chmod a directory we actually created; never alter permissions of an existing
         // shared directory such as /tmp or /run.
-        fs::set_permissions(parent, fs::Permissions::from_mode(0o755))
+        fs::set_permissions(parent, fs::Permissions::from_mode(0o755)) // NOSONAR: health drop-in dir must be traversable/readable by unprivileged picket user while root-owned
             .with_context(|| format!("cannot chmod {}", parent.display()))?;
     }
 
@@ -398,7 +401,7 @@ pub fn write_status_file(
         .truncate(true)
         .open(&tmp)
         .with_context(|| format!("cannot create {}", tmp.display()))?;
-    fs::set_permissions(&tmp, fs::Permissions::from_mode(0o644))
+    fs::set_permissions(&tmp, fs::Permissions::from_mode(0o644)) // NOSONAR: non-secret status JSON must be readable by unprivileged picket user
         .with_context(|| format!("cannot chmod {}", tmp.display()))?;
     file.write_all(&data)
         .with_context(|| format!("cannot write {}", tmp.display()))?;
@@ -441,7 +444,7 @@ fn persist_status_best_effort(
     }
 }
 
-pub fn run_check(cfg: &GuardConfig, uids: &ResolvedUids, repair: bool) -> Result<bool> {
+fn resolve_probe_user(cfg: &GuardConfig, uids: &ResolvedUids) -> Result<(u32, u32)> {
     let (probe_uid, probe_gid) = match lookup_system_user(&cfg.check.probe_user)? {
         Some(pair) => pair,
         None => {
@@ -461,30 +464,148 @@ pub fn run_check(cfg: &GuardConfig, uids: &ResolvedUids, repair: bool) -> Result
         persist_status_best_effort(cfg, false, &[], std::slice::from_ref(&msg));
         bail!("{msg}");
     }
+    Ok((probe_uid, probe_gid))
+}
 
+fn check_and_repair_chains(
+    cfg: &GuardConfig,
+    uids: &ResolvedUids,
+    repair: bool,
+) -> Result<(Vec<String>, bool, Vec<String>)> {
     let mut rule_failures = verify_applied_rules(cfg, uids);
-    let mut repaired = false;
-    let mut repaired_issues = Vec::new();
-    if repair && !rule_failures.is_empty() {
-        eprintln!(
-            "WARNING: detected {} firewall hook/chain drift issue(s); re-applying rules...",
-            rule_failures.len()
-        );
-        for issue in &rule_failures {
-            eprintln!("  drift: {issue}");
-        }
-        repaired_issues = rule_failures.clone();
-        if let Err(err) = apply_rules(cfg, uids, false) {
-            let msg = format!("repair apply failed: {err:#}");
-            let mut all_failures = rule_failures;
-            all_failures.push(msg.clone());
-            persist_status_best_effort(cfg, false, &[], &all_failures);
-            bail!("{msg}");
-        }
-        repaired = true;
-        rule_failures = verify_applied_rules(cfg, uids);
+    if !repair || rule_failures.is_empty() {
+        return Ok((rule_failures, false, Vec::new()));
     }
 
+    eprintln!(
+        "WARNING: detected {} firewall hook/chain drift issue(s); re-applying rules...",
+        rule_failures.len()
+    );
+    for issue in &rule_failures {
+        eprintln!("  drift: {issue}");
+    }
+    let repaired_issues = rule_failures.clone();
+    if let Err(err) = apply_rules(cfg, uids, false) {
+        let msg = format!("repair apply failed: {err:#}");
+        rule_failures.push(msg.clone());
+        persist_status_best_effort(cfg, false, &[], &rule_failures);
+        bail!("{msg}");
+    }
+    Ok((verify_applied_rules(cfg, uids), true, repaired_issues))
+}
+
+fn format_ip_list(ips: &[Ipv4Addr]) -> String {
+    ips.iter().map(ToString::to_string).collect::<Vec<_>>().join(", ")
+}
+
+fn refresh_backstop_snat(
+    cfg: &GuardConfig,
+    local_ips: &[Ipv4Addr],
+    desired_set: &BTreeSet<Ipv4Addr>,
+    nat_exemption_ready: bool,
+    prior_state_path: &Path,
+) -> Result<Vec<Ipv4Addr>> {
+    let key = read_api_key(Path::new(&cfg.backstop.api_key_file))?;
+    let mut client = HttpUnifiClient::new(&cfg.backstop.controller_url, key, cfg.backstop.insecure_tls)?;
+    let opts = ProvisionOptions {
+        dry_run: false,
+        prep_only: false,
+        force: false,
+        nat_exemption_ready,
+    };
+    provision_unifi(cfg, &mut client, opts, local_ips, Some(prior_state_path))?;
+
+    // UniFi's udapi-server reloads iptables asynchronously (~1-2s).
+    let mut still_missing: Vec<Ipv4Addr> = desired_set.iter().copied().collect();
+    for _ in 0..5 {
+        std::thread::sleep(Duration::from_secs(1));
+        if let Ok(updated) = active_backstop_snat_sources(cfg.backstop.blackhole_ipv4) {
+            still_missing = desired_set.difference(&updated).copied().collect();
+            if still_missing.is_empty() {
+                break;
+            }
+        }
+    }
+    Ok(still_missing)
+}
+
+/// Layer 2 SNAT gateway-IP coverage check: on steady state this inspects only local kernel
+/// state (zero UniFi API calls). If a DHCP WAN IP rotates or a new VLAN gateway IP appears,
+/// `check --repair` automatically re-runs `provision-unifi` to keep Layer 2 current.
+fn check_and_repair_backstop_snat(
+    cfg: &GuardConfig,
+    repair: bool,
+    prior_state_path: &Path,
+    rule_failures: &mut Vec<String>,
+    repaired: &mut bool,
+    repaired_issues: &mut Vec<String>,
+) {
+    if !cfg.backstop.enabled {
+        return;
+    }
+    let local_ips = if !cfg.backstop.gateway_ips.is_empty() {
+        cfg.backstop.gateway_ips.clone()
+    } else {
+        match detect_local_gateway_ipv4s(cfg.backstop.blackhole_ipv4) {
+            Ok(ips) => ips,
+            Err(err) => {
+                rule_failures.push(format!("cannot detect local gateway IPv4 addresses: {err:#}"));
+                return;
+            }
+        }
+    };
+    let active_sources = match active_backstop_snat_sources(cfg.backstop.blackhole_ipv4) {
+        Ok(sources) => sources,
+        Err(err) => {
+            rule_failures.push(format!(
+                "cannot inspect active Layer 2 SNAT backstop rules: {err:#}"
+            ));
+            return;
+        }
+    };
+
+    let desired_set: BTreeSet<Ipv4Addr> = local_ips.iter().copied().collect();
+    let missing: Vec<Ipv4Addr> = desired_set.difference(&active_sources).copied().collect();
+    if missing.is_empty() {
+        return;
+    }
+    let missing_s = format_ip_list(&missing);
+    if !repair {
+        rule_failures.push(format!(
+            "Layer 2 SNAT backstop missing gateway IP(s) [{missing_s}] (run 'provision-unifi' or 'check --repair')"
+        ));
+        return;
+    }
+
+    eprintln!(
+        "WARNING: Layer 2 SNAT backstop missing gateway IP(s) [{missing_s}]; refreshing via UniFi API..."
+    );
+    match refresh_backstop_snat(
+        cfg,
+        &local_ips,
+        &desired_set,
+        rule_failures.is_empty(),
+        prior_state_path,
+    ) {
+        Ok(still_missing) if still_missing.is_empty() => {
+            *repaired = true;
+            repaired_issues.push(format!("Layer 2 SNAT refreshed for gateway IP(s): {missing_s}"));
+        }
+        Ok(still_missing) => {
+            rule_failures.push(format!(
+                "Layer 2 SNAT backstop still missing gateway IP(s) after refresh: {}",
+                format_ip_list(&still_missing)
+            ));
+        }
+        Err(err) => {
+            rule_failures.push(format!(
+                "Layer 2 SNAT backstop missing gateway IP(s) [{missing_s}] and auto-refresh failed: {err:#}"
+            ));
+        }
+    }
+}
+
+fn collect_route_failures(cfg: &GuardConfig) -> (Vec<String>, bool) {
     let mut route_failures = Vec::new();
     let v4_default_ifaces = match read_default_route_ifaces(false) {
         Ok(ifaces) => ifaces,
@@ -505,9 +626,17 @@ pub fn run_check(cfg: &GuardConfig, uids: &ResolvedUids, repair: bool) -> Result
         &v4_default_ifaces,
         &v6_default_ifaces,
     ));
+    (route_failures, !v6_default_ifaces.is_empty())
+}
 
+fn run_probe_suite(
+    cfg: &GuardConfig,
+    probe_uid: u32,
+    probe_gid: u32,
+    has_v6_default: bool,
+) -> (Vec<ProbeTarget>, Vec<ProbeOutcome>) {
     let mut targets = cfg.check.probe_targets.clone();
-    if !v6_default_ifaces.is_empty() && !targets.iter().any(|t| t.host.is_ipv6()) {
+    if has_v6_default && !targets.iter().any(|t| t.host.is_ipv6()) {
         targets.push(ProbeTarget {
             host: IpAddr::V6(Ipv6Addr::new(0x2606, 0x4700, 0x4700, 0, 0, 0, 0, 0x1111)),
             port: 443,
@@ -517,26 +646,40 @@ pub fn run_check(cfg: &GuardConfig, uids: &ResolvedUids, repair: bool) -> Result
     let mut outcomes: Vec<ProbeOutcome> = Vec::with_capacity(targets.len());
     for target in &targets {
         let outcome = spawn_probe_as_uid(probe_uid, probe_gid, target, cfg.check.probe_timeout_secs);
-        match &outcome {
-            ProbeOutcome::BlockedLocal(detail) => println!(
-                "probe uid={probe_uid} ({}) -> {}:{}: BLOCKED locally ({detail})",
-                cfg.check.probe_user, target.host, target.port
-            ),
-            ProbeOutcome::Leaked(detail) => println!(
-                "probe uid={probe_uid} ({}) -> {}:{}: LEAKED ({detail})",
-                cfg.check.probe_user, target.host, target.port
-            ),
-            ProbeOutcome::Inconclusive(detail) => println!(
-                "probe uid={probe_uid} ({}) -> {}:{}: INCONCLUSIVE ({detail})",
-                cfg.check.probe_user, target.host, target.port
-            ),
-            ProbeOutcome::Error(err) => println!(
-                "probe uid={probe_uid} ({}) -> {}:{}: ERROR ({err})",
-                cfg.check.probe_user, target.host, target.port
-            ),
-        }
+        let label = match &outcome {
+            ProbeOutcome::BlockedLocal(detail) => format!("BLOCKED locally ({detail})"),
+            ProbeOutcome::Leaked(detail) => format!("LEAKED ({detail})"),
+            ProbeOutcome::Inconclusive(detail) => format!("INCONCLUSIVE ({detail})"),
+            ProbeOutcome::Error(err) => format!("ERROR ({err})"),
+        };
+        println!(
+            "probe uid={probe_uid} ({}) -> {}:{}: {label}",
+            cfg.check.probe_user, target.host, target.port
+        );
         outcomes.push(outcome);
     }
+    (targets, outcomes)
+}
+
+pub fn run_check(
+    cfg: &GuardConfig,
+    uids: &ResolvedUids,
+    repair: bool,
+    prior_state_path: &Path,
+) -> Result<bool> {
+    let (probe_uid, probe_gid) = resolve_probe_user(cfg, uids)?;
+    let (mut rule_failures, mut repaired, mut repaired_issues) = check_and_repair_chains(cfg, uids, repair)?;
+    check_and_repair_backstop_snat(
+        cfg,
+        repair,
+        prior_state_path,
+        &mut rule_failures,
+        &mut repaired,
+        &mut repaired_issues,
+    );
+
+    let (route_failures, has_v6_default) = collect_route_failures(cfg);
+    let (targets, outcomes) = run_probe_suite(cfg, probe_uid, probe_gid, has_v6_default);
 
     if rule_failures.is_empty() {
         println!("chains & hooks: OK");
@@ -548,7 +691,6 @@ pub fn run_check(cfg: &GuardConfig, uids: &ResolvedUids, repair: bool) -> Result
 
     let paired: Vec<(&ProbeTarget, &ProbeOutcome)> = targets.iter().zip(outcomes.iter()).collect();
     let failures = evaluate_check_results(cfg.mode, &rule_failures, &route_failures, &paired);
-
     persist_status_best_effort(cfg, repaired, &repaired_issues, &failures);
 
     if failures.is_empty() {

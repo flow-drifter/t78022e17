@@ -232,12 +232,13 @@ const UNIT_SUFFIXES: [&str; 11] = [
     ".scope",
 ];
 
-/// A `picket-*` unit file name the updater manages. `picket-core*` is excluded: core's units
-/// are never an edge release's, and an admin running core on a Debian test host may have copied
-/// them into `/etc/systemd/system` (`systemctl edit --full`).
+/// A `picket-*` unit file name the updater manages. `picket-core*` (core's own units) and
+/// `picket-unifi-guard*` (the standalone UniFi egress guard) are excluded because they are never
+/// part of an edge release and must not be stopped or removed by edge installs or upgrades.
 pub fn is_managed_name(name: &str) -> bool {
     name.starts_with("picket-")
         && !name.starts_with("picket-core")
+        && !name.starts_with("picket-unifi-guard")
         && UNIT_SUFFIXES
             .iter()
             .any(|s| name.ends_with(s) && name.len() > s.len() + "picket-".len())
@@ -505,6 +506,8 @@ mod tests {
             "picket-a%i.service",
             "picket-a\nb.service",
             "picket-core.service",
+            "picket-unifi-guard.service",
+            "picket-unifi-guard-check.timer",
             "",
         ] {
             assert!(!is_release_unit_name(bad), "{bad}");
@@ -512,6 +515,9 @@ mod tests {
         assert!(is_managed_name("picket-old.socket"));
         assert!(!is_managed_name("picket-core.service"));
         assert!(!is_managed_name("picket-core-init.service"));
+        assert!(!is_managed_name("picket-unifi-guard.service"));
+        assert!(!is_managed_name("picket-unifi-guard-check.service"));
+        assert!(!is_managed_name("picket-unifi-guard-check.timer"));
         assert!(!is_managed_name("picket-edge.service.d"));
         assert!(!is_managed_name("picket.service"));
     }
@@ -611,6 +617,9 @@ mod tests {
         std::fs::create_dir_all(ud.join("multi-user.target.wants")).unwrap();
         std::fs::write(ud.join("picket-edge.service"), "[Unit]\n").unwrap();
         std::fs::write(ud.join("picket-core.service"), "[Unit]\n").unwrap();
+        std::fs::write(ud.join("picket-unifi-guard.service"), "[Unit]\n").unwrap();
+        std::fs::write(ud.join("picket-unifi-guard-check.service"), "[Unit]\n").unwrap();
+        std::fs::write(ud.join("picket-unifi-guard-check.timer"), "[Unit]\n").unwrap();
         std::fs::write(ud.join("other.service"), "[Unit]\n").unwrap();
         std::os::unix::fs::symlink("/dev/null", ud.join("picket-masked.service")).unwrap();
         std::os::unix::fs::symlink(

@@ -12,11 +12,13 @@ use clap::{Parser, Subcommand};
 
 use crate::check::{format_probe_outcome_line, run_check, run_probe_connect, write_startup_failure_status};
 use crate::config::{
-    DEFAULT_CONFIG_PATH, DEFAULT_INSTALL_DIR, DEFAULT_STATUS_FILE, DEFAULT_SYSTEMD_DIR, Mode, load_config,
-    parse_probe_target, resolve_uids,
+    DEFAULT_BLACKHOLE_IPV4, DEFAULT_CONFIG_PATH, DEFAULT_INSTALL_DIR, DEFAULT_STATUS_FILE,
+    DEFAULT_SYSTEMD_DIR, Mode, load_config, parse_probe_target, resolve_uids,
 };
 use crate::install::{run_install, run_uninstall};
-use crate::iptables::{apply_rules, nat_exemption_active, print_status, remove_rules};
+use crate::iptables::{
+    apply_rules, detect_local_gateway_ipv4s, nat_exemption_active, print_status, remove_rules,
+};
 use crate::unifi::{HttpUnifiClient, ProvisionOptions, provision_unifi, read_api_key, unprovision_unifi};
 
 #[derive(Debug, Parser)]
@@ -42,12 +44,16 @@ enum Commands {
         dry_run: bool,
     },
     /// Remove PICKET-EGRESS* (*raw) and PICKET-EGRESS-NAT (*nat) chains.
-    Remove,
+    Remove {
+        /// Remove PICKET-EGRESS-NAT even if Layer 2 UniFi SNAT backstop rules appear active.
+        #[arg(long)]
+        force: bool,
+    },
     /// Show active chains, counters, and last health check status.
     Status,
     /// Verify firewall chains/hooks, routes, and run the non-Picket outbound leak self-test.
     Check {
-        /// Automatically re-apply rules if hook/chain drift is detected before probing.
+        /// Automatically re-apply rules if hook/chain or Layer 2 gateway-IP drift is detected.
         #[arg(long)]
         repair: bool,
     },
@@ -92,6 +98,9 @@ enum Commands {
         /// Target systemd unit directory.
         #[arg(long, default_value = DEFAULT_SYSTEMD_DIR)]
         systemd_dir: PathBuf,
+        /// Remove PICKET-EGRESS-NAT even if Layer 2 UniFi SNAT backstop rules appear active.
+        #[arg(long)]
+        force: bool,
     },
     /// Internal helper invoked with dropped privileges by `check`.
     #[command(hide = true)]
@@ -111,11 +120,145 @@ fn prior_state_path_for(config_path: &Path) -> PathBuf {
         .join("prior-unifi-state.json")
 }
 
+fn record_failure_if_enabled(status_file: Option<&str>, mode: Mode, msg: &str) {
+    if let Some(sp) = status_file {
+        write_startup_failure_status(Path::new(sp), mode, msg);
+    }
+}
+
+fn cmd_apply(config_path: &Path, dry_run: bool) -> Result<bool> {
+    let cfg = match load_config(config_path) {
+        Ok(c) => c,
+        Err(err) => {
+            if !dry_run {
+                write_startup_failure_status(
+                    Path::new(DEFAULT_STATUS_FILE),
+                    Mode::Enforce,
+                    &format!("apply failed loading config: {err:#}"),
+                );
+            }
+            return Err(err);
+        }
+    };
+    let uids = match resolve_uids(&cfg) {
+        Ok(u) => u,
+        Err(err) => {
+            if !dry_run {
+                record_failure_if_enabled(
+                    cfg.check.status_file.as_deref(),
+                    cfg.mode,
+                    &format!("apply failed resolving UIDs: {err:#}"),
+                );
+            }
+            return Err(err);
+        }
+    };
+    if let Err(err) = apply_rules(&cfg, &uids, dry_run) {
+        if !dry_run {
+            record_failure_if_enabled(
+                cfg.check.status_file.as_deref(),
+                cfg.mode,
+                &format!("apply failed: {err:#}"),
+            );
+        }
+        return Err(err);
+    }
+    Ok(true)
+}
+
+fn cmd_check(config_path: &Path, repair: bool) -> Result<bool> {
+    let cfg = match load_config(config_path) {
+        Ok(c) => c,
+        Err(err) => {
+            write_startup_failure_status(
+                Path::new(DEFAULT_STATUS_FILE),
+                Mode::Enforce,
+                &format!("check failed loading config: {err:#}"),
+            );
+            return Err(err);
+        }
+    };
+    let uids = match resolve_uids(&cfg) {
+        Ok(u) => u,
+        Err(err) => {
+            record_failure_if_enabled(
+                cfg.check.status_file.as_deref(),
+                cfg.mode,
+                &format!("check failed resolving UIDs: {err:#}"),
+            );
+            return Err(err);
+        }
+    };
+    let prior_path = prior_state_path_for(config_path);
+    run_check(&cfg, &uids, repair, &prior_path)
+}
+
+fn cmd_status(config_path: &Path) -> Result<bool> {
+    let cfg = load_config(config_path)?;
+    let uids = resolve_uids(&cfg)?;
+    print_status(&cfg, &uids);
+    if let Some(status_path) = &cfg.check.status_file
+        && let Ok(text) = std::fs::read_to_string(status_path)
+    {
+        println!("\n=== Last Health Status ({status_path}) ===\n{}", text.trim());
+    }
+    Ok(true)
+}
+
+fn cmd_provision_unifi(
+    config_path: &Path,
+    api_key_file: Option<PathBuf>,
+    dry_run: bool,
+    prep_only: bool,
+    force: bool,
+) -> Result<bool> {
+    let cfg = load_config(config_path)?;
+    let key_path = api_key_file.unwrap_or_else(|| PathBuf::from(&cfg.backstop.api_key_file));
+    let api_key = read_api_key(&key_path)?;
+    let mut client = HttpUnifiClient::new(&cfg.backstop.controller_url, api_key, cfg.backstop.insecure_tls)?;
+    let nat_exemption_ready = if cfg.backstop.enabled && !prep_only && !dry_run && !force {
+        resolve_uids(&cfg)
+            .map(|uids| nat_exemption_active(&cfg, &uids))
+            .unwrap_or(false)
+    } else {
+        true
+    };
+    let local_gateway_ips = if cfg.backstop.enabled && !prep_only && cfg.backstop.gateway_ips.is_empty() {
+        detect_local_gateway_ipv4s(cfg.backstop.blackhole_ipv4)?
+    } else {
+        Vec::new()
+    };
+    let opts = ProvisionOptions {
+        dry_run,
+        prep_only,
+        force,
+        nat_exemption_ready,
+    };
+    let prior_path = prior_state_path_for(config_path);
+    provision_unifi(&cfg, &mut client, opts, &local_gateway_ips, Some(&prior_path))?;
+    Ok(true)
+}
+
+fn cmd_unprovision_unifi(
+    config_path: &Path,
+    api_key_file: Option<PathBuf>,
+    restore_ntp: bool,
+) -> Result<bool> {
+    let cfg = load_config(config_path)?;
+    let key_path = api_key_file.unwrap_or_else(|| PathBuf::from(&cfg.backstop.api_key_file));
+    let api_key = read_api_key(&key_path)?;
+    let mut client = HttpUnifiClient::new(&cfg.backstop.controller_url, api_key, cfg.backstop.insecure_tls)?;
+    let prior_path = prior_state_path_for(config_path);
+    unprovision_unifi(&cfg, &mut client, restore_ntp, Some(&prior_path))?;
+    Ok(true)
+}
+
 fn run(cli: Cli) -> Result<bool> {
     match cli.command {
-        Commands::Remove => {
-            let blackhole_v4 = load_config(&cli.config).ok().map(|c| c.backstop.blackhole_ipv4);
-            remove_rules(blackhole_v4)?;
+        Commands::Remove { force } => {
+            let blackhole_v4 =
+                load_config(&cli.config).map_or(DEFAULT_BLACKHOLE_IPV4, |c| c.backstop.blackhole_ipv4);
+            remove_rules(blackhole_v4, force)?;
             Ok(true)
         }
         Commands::Install {
@@ -126,15 +269,15 @@ fn run(cli: Cli) -> Result<bool> {
             run_install(&dir, &cli.config, &systemd_dir, !no_enable)?;
             Ok(true)
         }
-        Commands::Uninstall { systemd_dir } => {
+        Commands::Uninstall { systemd_dir, force } => {
             let cfg_opt = load_config(&cli.config).ok();
             let status_path = cfg_opt
                 .as_ref()
                 .and_then(|c| c.check.status_file.clone())
                 .map(PathBuf::from)
                 .or_else(|| Some(PathBuf::from(DEFAULT_STATUS_FILE)));
-            let blackhole_v4 = cfg_opt.map(|c| c.backstop.blackhole_ipv4);
-            run_uninstall(&systemd_dir, status_path.as_deref(), blackhole_v4)?;
+            let blackhole_v4 = cfg_opt.map_or(DEFAULT_BLACKHOLE_IPV4, |c| c.backstop.blackhole_ipv4);
+            run_uninstall(&systemd_dir, status_path.as_deref(), blackhole_v4, force)?;
             Ok(true)
         }
         Commands::ProbeConnect { target, timeout_ms } => {
@@ -143,120 +286,19 @@ fn run(cli: Cli) -> Result<bool> {
             println!("{}", format_probe_outcome_line(&outcome));
             Ok(true)
         }
-        Commands::Apply { dry_run } => {
-            let cfg = match load_config(&cli.config) {
-                Ok(c) => c,
-                Err(err) => {
-                    if !dry_run {
-                        write_startup_failure_status(
-                            Path::new(DEFAULT_STATUS_FILE),
-                            Mode::Enforce,
-                            &format!("apply failed loading config: {err:#}"),
-                        );
-                    }
-                    return Err(err);
-                }
-            };
-            let uids = match resolve_uids(&cfg) {
-                Ok(u) => u,
-                Err(err) => {
-                    if !dry_run && let Some(sp) = &cfg.check.status_file {
-                        write_startup_failure_status(
-                            Path::new(sp),
-                            cfg.mode,
-                            &format!("apply failed resolving UIDs: {err:#}"),
-                        );
-                    }
-                    return Err(err);
-                }
-            };
-            if let Err(err) = apply_rules(&cfg, &uids, dry_run) {
-                if !dry_run && let Some(sp) = &cfg.check.status_file {
-                    write_startup_failure_status(Path::new(sp), cfg.mode, &format!("apply failed: {err:#}"));
-                }
-                return Err(err);
-            }
-            Ok(true)
-        }
-        Commands::Status => {
-            let cfg = load_config(&cli.config)?;
-            let uids = resolve_uids(&cfg)?;
-            print_status(&cfg, &uids);
-            if let Some(status_path) = &cfg.check.status_file
-                && let Ok(text) = std::fs::read_to_string(status_path)
-            {
-                println!("\n=== Last Health Status ({status_path}) ===\n{}", text.trim());
-            }
-            Ok(true)
-        }
-        Commands::Check { repair } => {
-            let cfg = match load_config(&cli.config) {
-                Ok(c) => c,
-                Err(err) => {
-                    write_startup_failure_status(
-                        Path::new(DEFAULT_STATUS_FILE),
-                        Mode::Enforce,
-                        &format!("check failed loading config: {err:#}"),
-                    );
-                    return Err(err);
-                }
-            };
-            let uids = match resolve_uids(&cfg) {
-                Ok(u) => u,
-                Err(err) => {
-                    if let Some(sp) = &cfg.check.status_file {
-                        write_startup_failure_status(
-                            Path::new(sp),
-                            cfg.mode,
-                            &format!("check failed resolving UIDs: {err:#}"),
-                        );
-                    }
-                    return Err(err);
-                }
-            };
-            run_check(&cfg, &uids, repair)
-        }
+        Commands::Apply { dry_run } => cmd_apply(&cli.config, dry_run),
+        Commands::Status => cmd_status(&cli.config),
+        Commands::Check { repair } => cmd_check(&cli.config, repair),
         Commands::ProvisionUnifi {
             api_key_file,
             dry_run,
             prep_only,
             force,
-        } => {
-            let cfg = load_config(&cli.config)?;
-            let key_path = api_key_file.unwrap_or_else(|| PathBuf::from(&cfg.backstop.api_key_file));
-            let api_key = read_api_key(&key_path)?;
-            let mut client =
-                HttpUnifiClient::new(&cfg.backstop.controller_url, api_key, cfg.backstop.insecure_tls)?;
-            let nat_exemption_ready = if cfg.backstop.enabled && !prep_only && !dry_run && !force {
-                resolve_uids(&cfg)
-                    .map(|uids| nat_exemption_active(&cfg, &uids))
-                    .unwrap_or(false)
-            } else {
-                true
-            };
-            let opts = ProvisionOptions {
-                dry_run,
-                prep_only,
-                force,
-                nat_exemption_ready,
-            };
-            let prior_path = prior_state_path_for(&cli.config);
-            provision_unifi(&cfg, &mut client, opts, Some(&prior_path))?;
-            Ok(true)
-        }
+        } => cmd_provision_unifi(&cli.config, api_key_file, dry_run, prep_only, force),
         Commands::UnprovisionUnifi {
             api_key_file,
             restore_ntp,
-        } => {
-            let cfg = load_config(&cli.config)?;
-            let key_path = api_key_file.unwrap_or_else(|| PathBuf::from(&cfg.backstop.api_key_file));
-            let api_key = read_api_key(&key_path)?;
-            let mut client =
-                HttpUnifiClient::new(&cfg.backstop.controller_url, api_key, cfg.backstop.insecure_tls)?;
-            let prior_path = prior_state_path_for(&cli.config);
-            unprovision_unifi(&cfg, &mut client, restore_ntp, Some(&prior_path))?;
-            Ok(true)
-        }
+        } => cmd_unprovision_unifi(&cli.config, api_key_file, restore_ntp),
     }
 }
 

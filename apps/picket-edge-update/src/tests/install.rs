@@ -358,6 +358,26 @@ fn retires_unlisted_units_but_not_core_or_masks_and_deletes_a_leftover_snapshot(
         "picket-core.service",
         "[Service]\nExecStart=/usr/bin/picket-core\n",
     );
+    w.write_unit(
+        "picket-unifi-guard.service",
+        "[Service]\nExecStart=/data/picket-unifi-guard/picket-unifi-guard apply\n",
+    );
+    w.write_unit(
+        "picket-unifi-guard-check.service",
+        "[Service]\nExecStart=/data/picket-unifi-guard/picket-unifi-guard check --repair\n",
+    );
+    w.write_unit(
+        "picket-unifi-guard-check.timer",
+        "[Timer]\nOnUnitActiveSec=10min\n",
+    );
+    w.sys
+        .systemctl(&["enable", "picket-unifi-guard.service"])
+        .unwrap();
+    w.sys.set_active("picket-unifi-guard.service", "active");
+    w.sys
+        .systemctl(&["enable", "picket-unifi-guard-check.timer"])
+        .unwrap();
+    w.sys.set_active("picket-unifi-guard-check.timer", "active");
     std::os::unix::fs::symlink("/dev/null", w.real("/etc/systemd/system/picket-gone.service")).unwrap();
     std::fs::create_dir_all(w.real("/data/picket/bin/.units-prev/units")).unwrap();
     std::fs::create_dir_all(w.real("/data/picket/bin/.units-prev.tmp")).unwrap();
@@ -372,6 +392,9 @@ fn retires_unlisted_units_but_not_core_or_masks_and_deletes_a_leftover_snapshot(
     );
     assert!(!w.exists("/etc/systemd/system/picket-edge-old.timer"));
     assert!(w.exists("/etc/systemd/system/picket-core.service"));
+    assert!(w.exists("/etc/systemd/system/picket-unifi-guard.service"));
+    assert!(w.exists("/etc/systemd/system/picket-unifi-guard-check.service"));
+    assert!(w.exists("/etc/systemd/system/picket-unifi-guard-check.timer"));
     assert!(w.exists("/etc/systemd/system/picket-gone.service"));
     assert!(!w.snapshot_exists());
     assert!(!w.exists("/data/picket/bin/.units-prev.tmp"));

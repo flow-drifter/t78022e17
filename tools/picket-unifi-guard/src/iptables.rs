@@ -1,10 +1,10 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write as _;
 use std::net::{IpAddr, Ipv4Addr};
 use std::process::{Command, Stdio};
 
 use anyhow::{Context, Result, bail};
-use ipnet::IpNet;
+use ipnet::{IpNet, Ipv4Net};
 
 use crate::config::{GuardConfig, Mode, Proto, ResolvedUids};
 
@@ -70,36 +70,7 @@ fn format_dst_arg(dst: IpNet) -> String {
     }
 }
 
-/// Render an atomic `iptables-restore --noflush` / `ip6tables-restore --noflush` `*raw` ruleset.
-pub fn render_raw_rules(cfg: &GuardConfig, uids: &ResolvedUids, family: Family) -> String {
-    let mut lines: Vec<String> = Vec::with_capacity(48);
-    lines.push("*raw".to_string());
-    for chain in RAW_CHAINS {
-        lines.push(format!(":{chain} - [0:0]"));
-    }
-    for chain in RAW_CHAINS {
-        lines.push(format!("-F {chain}"));
-    }
-
-    // Top-level dispatch chain
-    lines.push("-A PICKET-EGRESS -j PICKET-EGRESS-BASE".to_string());
-    lines.push(format!(
-        "-A PICKET-EGRESS -m owner --uid-owner {} -j PICKET-EGRESS-SELF",
-        uids.picket_uid
-    ));
-    lines.push("-A PICKET-EGRESS -j PICKET-EGRESS-UNIFI".to_string());
-    match cfg.mode {
-        Mode::Enforce => lines.push("-A PICKET-EGRESS -j DROP".to_string()),
-        Mode::Monitor => {
-            lines.push(
-                "-A PICKET-EGRESS -m limit --limit 10/min --limit-burst 20 -j LOG --log-prefix \"PICKET-EGRESS-MON: \""
-                    .to_string(),
-            );
-            lines.push("-A PICKET-EGRESS -j ACCEPT".to_string());
-        }
-    }
-
-    // BASE: loopback, LAN bridges, and kernel-only control traffic (no userspace UID)
+fn push_raw_base(lines: &mut Vec<String>, cfg: &GuardConfig, family: Family) {
     lines.push("-A PICKET-EGRESS-BASE -o lo -j ACCEPT".to_string());
     for iface in &cfg.lan_interfaces {
         lines.push(format!("-A PICKET-EGRESS-BASE -o {iface} -j ACCEPT"));
@@ -136,8 +107,9 @@ pub fn render_raw_rules(cfg: &GuardConfig, uids: &ResolvedUids, family: Family) 
             }
         }
     }
+}
 
-    // SELF: Picket UID allowlist
+fn push_raw_self(lines: &mut Vec<String>, cfg: &GuardConfig, family: Family) {
     let allow_rules = match family {
         Family::V4 => &cfg.picket.allow_v4,
         Family::V6 => &cfg.picket.allow_v6,
@@ -157,8 +129,9 @@ pub fn render_raw_rules(cfg: &GuardConfig, uids: &ResolvedUids, family: Family) 
             lines.push("-A PICKET-EGRESS-SELF -j ACCEPT".to_string());
         }
     }
+}
 
-    // UNIFI: minimal gateway-host allowances
+fn push_raw_unifi(lines: &mut Vec<String>, cfg: &GuardConfig, uids: &ResolvedUids, family: Family) {
     if cfg.unifi.allow_dhcp {
         match family {
             Family::V4 => lines.push(
@@ -225,6 +198,40 @@ pub fn render_raw_rules(cfg: &GuardConfig, uids: &ResolvedUids, family: Family) 
             "-A PICKET-EGRESS-UNIFI{dst_arg}{proto_args}{owner_args}{comment_args} -j ACCEPT"
         ));
     }
+}
+
+/// Render an atomic `iptables-restore --noflush` / `ip6tables-restore --noflush` `*raw` ruleset.
+pub fn render_raw_rules(cfg: &GuardConfig, uids: &ResolvedUids, family: Family) -> String {
+    let mut lines: Vec<String> = Vec::with_capacity(48);
+    lines.push("*raw".to_string());
+    for chain in RAW_CHAINS {
+        lines.push(format!(":{chain} - [0:0]"));
+    }
+    for chain in RAW_CHAINS {
+        lines.push(format!("-F {chain}"));
+    }
+
+    // Top-level dispatch chain
+    lines.push("-A PICKET-EGRESS -j PICKET-EGRESS-BASE".to_string());
+    lines.push(format!(
+        "-A PICKET-EGRESS -m owner --uid-owner {} -j PICKET-EGRESS-SELF",
+        uids.picket_uid
+    ));
+    lines.push("-A PICKET-EGRESS -j PICKET-EGRESS-UNIFI".to_string());
+    match cfg.mode {
+        Mode::Enforce => lines.push("-A PICKET-EGRESS -j DROP".to_string()),
+        Mode::Monitor => {
+            lines.push(
+                "-A PICKET-EGRESS -m limit --limit 10/min --limit-burst 20 -j LOG --log-prefix \"PICKET-EGRESS-MON: \""
+                    .to_string(),
+            );
+            lines.push("-A PICKET-EGRESS -j ACCEPT".to_string());
+        }
+    }
+
+    push_raw_base(&mut lines, cfg, family);
+    push_raw_self(&mut lines, cfg, family);
+    push_raw_unifi(&mut lines, cfg, uids, family);
 
     lines.push("COMMIT".to_string());
     let mut out = lines.join("\n");
@@ -531,6 +538,78 @@ pub fn has_active_backstop_snat(blackhole_ipv4: Ipv4Addr) -> Result<bool> {
     Ok(stdout.contains(&needle))
 }
 
+/// Parses `ip -4 -o addr show scope global` output into the sorted, deduplicated set of
+/// non-loopback, non-link-local IPv4 addresses currently assigned to the gateway itself.
+pub fn parse_ip_addr_ipv4(ip_addr_stdout: &str, blackhole_ipv4: Ipv4Addr) -> Vec<Ipv4Addr> {
+    let mut ips = BTreeSet::new();
+    for line in ip_addr_stdout.lines() {
+        let tokens: Vec<&str> = line.split_whitespace().collect();
+        if tokens.len() < 4 {
+            continue;
+        }
+        let iface = tokens[1];
+        if iface == "lo" {
+            continue;
+        }
+        let Some(inet_pos) = tokens.iter().position(|t| *t == "inet") else {
+            continue;
+        };
+        let Some(cidr) = tokens.get(inet_pos + 1) else {
+            continue;
+        };
+        let ip_str = cidr.split('/').next().unwrap_or(cidr);
+        if let Ok(ip) = ip_str.parse::<Ipv4Addr>()
+            && ip != blackhole_ipv4
+            && !ip.is_loopback()
+            && !ip.is_link_local()
+            && !ip.is_unspecified()
+            && !ip.is_multicast()
+        {
+            ips.insert(ip);
+        }
+    }
+    ips.into_iter().collect()
+}
+
+pub fn detect_local_gateway_ipv4s(blackhole_ipv4: Ipv4Addr) -> Result<Vec<Ipv4Addr>> {
+    let stdout = run_checked("ip", &["-4", "-o", "addr", "show", "scope", "global"], None)?;
+    Ok(parse_ip_addr_ipv4(&stdout, blackhole_ipv4))
+}
+
+/// Extracts every positive `/32` source IPv4 address matched by active kernel SNAT backstop
+/// rules targeting `blackhole_ipv4` (ignoring inverted `! -s` rules).
+pub fn parse_backstop_snat_sources(nat_s_stdout: &str, blackhole_ipv4: Ipv4Addr) -> BTreeSet<Ipv4Addr> {
+    let target_needle = format!("--to-source {blackhole_ipv4}");
+    let mut covered = BTreeSet::new();
+    for line in nat_s_stdout.lines() {
+        if !line.contains("-j SNAT") || !line.contains(&target_needle) {
+            continue;
+        }
+        let tokens: Vec<&str> = line.split_whitespace().collect();
+        for i in 0..tokens.len().saturating_sub(1) {
+            if tokens[i] == "-s" {
+                if i > 0 && tokens[i - 1] == "!" {
+                    continue;
+                }
+                let raw = tokens[i + 1];
+                if let Ok(net) = raw.parse::<Ipv4Net>() {
+                    if net.prefix_len() == 32 {
+                        covered.insert(net.addr());
+                    }
+                } else if let Ok(ip) = raw.parse::<Ipv4Addr>() {
+                    covered.insert(ip);
+                }
+            }
+        }
+    }
+    covered
+}
+
+pub fn active_backstop_snat_sources(blackhole_ipv4: Ipv4Addr) -> Result<BTreeSet<Ipv4Addr>> {
+    let stdout = run_checked("iptables", &["-w", "10", "-t", "nat", "-S"], None)?;
+    Ok(parse_backstop_snat_sources(&stdout, blackhole_ipv4))
+}
+
 fn apply_table_atomic(
     family: Family,
     table: &str,
@@ -563,102 +642,97 @@ fn is_missing_iptables_object(stderr: &str) -> bool {
         || lower.contains("couldn't load target")
 }
 
+fn chain_exists(ipt: &str, table: &str, chain: &str, errors: &mut Vec<String>) -> bool {
+    // Check whether the chain exists first: legacy iptables -C prints
+    // "Couldn't load target `<chain>':No such file or directory" when the chain is absent.
+    match run_cmd(ipt, &["-w", "10", "-t", table, "-S", chain], None) {
+        Ok(out) if out.status.success() => true,
+        Ok(out) => {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            if !is_missing_iptables_object(&stderr) {
+                errors.push(format!(
+                    "{ipt} -t {table} -S {chain} failed ({}): {}",
+                    out.status,
+                    stderr.trim()
+                ));
+            }
+            false
+        }
+        Err(err) => {
+            errors.push(err.to_string());
+            false
+        }
+    }
+}
+
+fn delete_parent_jumps(ipt: &str, table: &str, parent_chain: &str, target: &str, errors: &mut Vec<String>) {
+    for _ in 0..MAX_HOOK_DELETE_ITERATIONS {
+        let out = match run_cmd(
+            ipt,
+            &["-w", "10", "-t", table, "-C", parent_chain, "-j", target],
+            None,
+        ) {
+            Ok(out) => out,
+            Err(err) => {
+                errors.push(err.to_string());
+                break;
+            }
+        };
+        if !out.status.success() {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            if !is_missing_iptables_object(&stderr) {
+                errors.push(format!(
+                    "{ipt} -t {table} -C {parent_chain} -j {target} failed ({}): {}",
+                    out.status,
+                    stderr.trim()
+                ));
+            }
+            break;
+        }
+        if let Err(err) = run_checked(
+            ipt,
+            &["-w", "10", "-t", table, "-D", parent_chain, "-j", target],
+            None,
+        ) && !is_missing_iptables_object(&err.to_string())
+        {
+            errors.push(err.to_string());
+            break;
+        }
+    }
+}
+
+fn run_chain_cleanup_op(ipt: &str, table: &str, flag: &str, chain: &str, errors: &mut Vec<String>) {
+    match run_cmd(ipt, &["-w", "10", "-t", table, flag, chain], None) {
+        Ok(out) if out.status.success() => {}
+        Ok(out) => {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            if !is_missing_iptables_object(&stderr) {
+                errors.push(format!(
+                    "{ipt} -t {table} {flag} {chain} failed ({}): {}",
+                    out.status,
+                    stderr.trim()
+                ));
+            }
+        }
+        Err(err) => errors.push(err.to_string()),
+    }
+}
+
 fn remove_hooks_and_chains(family: Family, table: &str, parent_chain: &str, chains: &[&str]) -> Vec<String> {
     let mut errors = Vec::new();
     let ipt = family.iptables_bin();
 
-    if let Some(&target) = chains.first() {
-        // Check whether the chain exists first: legacy iptables -C prints
-        // "Couldn't load target `<chain>':No such file or directory" when the chain is absent.
-        let chain_exists = match run_cmd(ipt, &["-w", "10", "-t", table, "-S", target], None) {
-            Ok(out) if out.status.success() => true,
-            Ok(out) => {
-                let stderr = String::from_utf8_lossy(&out.stderr);
-                if !is_missing_iptables_object(&stderr) {
-                    errors.push(format!(
-                        "{ipt} -t {table} -S {target} failed ({}): {}",
-                        out.status,
-                        stderr.trim()
-                    ));
-                }
-                false
-            }
-            Err(err) => {
-                errors.push(err.to_string());
-                false
-            }
-        };
-
-        if chain_exists {
-            for _ in 0..MAX_HOOK_DELETE_ITERATIONS {
-                match run_cmd(
-                    ipt,
-                    &["-w", "10", "-t", table, "-C", parent_chain, "-j", target],
-                    None,
-                ) {
-                    Ok(out) if out.status.success() => {
-                        if let Err(err) = run_checked(
-                            ipt,
-                            &["-w", "10", "-t", table, "-D", parent_chain, "-j", target],
-                            None,
-                        ) && !is_missing_iptables_object(&err.to_string())
-                        {
-                            errors.push(err.to_string());
-                            break;
-                        }
-                    }
-                    Ok(out) => {
-                        let stderr = String::from_utf8_lossy(&out.stderr);
-                        if !is_missing_iptables_object(&stderr) {
-                            errors.push(format!(
-                                "{ipt} -t {table} -C {parent_chain} -j {target} failed ({}): {}",
-                                out.status,
-                                stderr.trim()
-                            ));
-                        }
-                        break;
-                    }
-                    Err(err) => {
-                        errors.push(err.to_string());
-                        break;
-                    }
-                }
-            }
-        }
+    if let Some(&target) = chains.first()
+        && chain_exists(ipt, table, target, &mut errors)
+    {
+        delete_parent_jumps(ipt, table, parent_chain, target, &mut errors);
     }
 
     for chain in chains {
-        match run_cmd(ipt, &["-w", "10", "-t", table, "-F", chain], None) {
-            Ok(out) if out.status.success() => {}
-            Ok(out) => {
-                let stderr = String::from_utf8_lossy(&out.stderr);
-                if !is_missing_iptables_object(&stderr) {
-                    errors.push(format!(
-                        "{ipt} -t {table} -F {chain} failed ({}): {}",
-                        out.status,
-                        stderr.trim()
-                    ));
-                }
-            }
-            Err(err) => errors.push(err.to_string()),
-        }
+        run_chain_cleanup_op(ipt, table, "-F", chain, &mut errors);
     }
-
     for chain in chains {
-        match run_cmd(ipt, &["-w", "10", "-t", table, "-X", chain], None) {
-            Ok(out) if out.status.success() => {}
-            Ok(out) => {
-                let stderr = String::from_utf8_lossy(&out.stderr);
-                if !is_missing_iptables_object(&stderr) {
-                    errors.push(format!(
-                        "{ipt} -t {table} -X {chain} failed ({}): {}",
-                        out.status,
-                        stderr.trim()
-                    ));
-                }
-            }
-            Err(err) => errors.push(err.to_string()),
-        }
+        run_chain_cleanup_op(ipt, table, "-X", chain, &mut errors);
     }
 
     errors
@@ -743,26 +817,75 @@ pub fn apply_rules(cfg: &GuardConfig, uids: &ResolvedUids, dry_run: bool) -> Res
     Ok(())
 }
 
-pub fn remove_rules(blackhole_ipv4: Option<Ipv4Addr>) -> Result<()> {
+/// Decides whether removing `PICKET-EGRESS-NAT` must be refused because Layer 2 UniFi SNAT
+/// backstop rules are still loaded (or could not be inspected).
+pub fn evaluate_nat_removal_guard(
+    blackhole_ipv4: Ipv4Addr,
+    snat_check: Result<bool>,
+    force: bool,
+) -> (bool, Option<String>) {
+    match snat_check {
+        Ok(true) if !force => (
+            true,
+            Some(format!(
+                "IPv4 *nat still contains SNAT rules to {blackhole_ipv4}; keeping {NAT_CHAIN} active \
+                 so Picket is not blackholed. Run 'picket-unifi-guard unprovision-unifi' first \
+                 (or re-run with --force to override)."
+            )),
+        ),
+        Ok(true) => {
+            eprintln!(
+                "WARNING: --force specified while IPv4 *nat still contains SNAT rules to {blackhole_ipv4}; \
+                 removing {NAT_CHAIN} anyway. Run 'picket-unifi-guard unprovision-unifi' promptly."
+            );
+            (false, None)
+        }
+        Err(err) if !force => (
+            true,
+            Some(format!(
+                "could not inspect existing SNAT rules before removing {NAT_CHAIN}: {err:#} \
+                 (keeping {NAT_CHAIN} active; re-run with --force to override)"
+            )),
+        ),
+        Err(err) => {
+            eprintln!(
+                "WARNING: --force specified and SNAT inspection failed ({err:#}); removing {NAT_CHAIN} anyway."
+            );
+            (false, None)
+        }
+        Ok(false) => (false, None),
+    }
+}
+
+/// Checks whether active UniFi Layer 2 SNAT rules block uninstalling the guard unless `--force`
+/// is passed.
+pub fn ensure_safe_to_remove_nat(blackhole_ipv4: Ipv4Addr, force: bool) -> Result<()> {
+    let (keep_nat, err_msg) =
+        evaluate_nat_removal_guard(blackhole_ipv4, has_active_backstop_snat(blackhole_ipv4), force);
+    if keep_nat && let Some(msg) = err_msg {
+        bail!("{msg}");
+    }
+    Ok(())
+}
+
+pub fn remove_rules(blackhole_ipv4: Ipv4Addr, force: bool) -> Result<()> {
     let mut errors = Vec::new();
     for family in [Family::V4, Family::V6] {
         errors.extend(remove_hooks_and_chains(family, "raw", "OUTPUT", &RAW_CHAINS));
     }
-    errors.extend(remove_hooks_and_chains(
-        Family::V4,
-        "nat",
-        "POSTROUTING",
-        &[NAT_CHAIN],
-    ));
 
-    if let Some(bh) = blackhole_ipv4
-        && matches!(has_active_backstop_snat(bh), Ok(true))
-    {
-        eprintln!(
-            "WARNING: IPv4 *nat still contains SNAT rules to {bh}. \
-             Run 'picket-unifi-guard unprovision-unifi' to remove the UniFi Layer 2 SNAT backstop, \
-             otherwise Picket's outbound WAN traffic will be blackholed."
-        );
+    let (keep_nat, guard_err) =
+        evaluate_nat_removal_guard(blackhole_ipv4, has_active_backstop_snat(blackhole_ipv4), force);
+    if let Some(msg) = guard_err {
+        errors.push(msg);
+    }
+    if !keep_nat {
+        errors.extend(remove_hooks_and_chains(
+            Family::V4,
+            "nat",
+            "POSTROUTING",
+            &[NAT_CHAIN],
+        ));
     }
 
     if !errors.is_empty() {
@@ -1057,5 +1180,58 @@ mod tests {
         assert!(!is_missing_iptables_object(
             "iptables: Permission denied (you must be root)."
         ));
+    }
+
+    #[test]
+    fn parses_local_gateway_ipv4s_and_active_snat_sources() {
+        let addr_out = "\
+1: lo    inet 127.0.0.1/8 scope host lo\\       valid_lft forever preferred_lft forever
+4: eth4    inet 198.51.100.10/24 metric 100 brd 198.51.100.255 scope global dynamic eth4\\       valid_lft 300sec
+12: br0    inet 203.0.113.1/24 brd 203.0.113.255 scope global br0\\       valid_lft forever
+13: br99    inet 203.0.113.129/25 brd 203.0.113.255 scope global br99\\       valid_lft forever
+14: dummy0    inet 192.0.2.1/32 scope global dummy0\\       valid_lft forever
+";
+        let ips = parse_ip_addr_ipv4(addr_out, Ipv4Addr::new(192, 0, 2, 1));
+        assert_eq!(
+            ips,
+            vec![
+                Ipv4Addr::new(198, 51, 100, 10),
+                Ipv4Addr::new(203, 0, 113, 1),
+                Ipv4Addr::new(203, 0, 113, 129),
+            ]
+        );
+
+        let nat_out = "\
+-A UBIOS_POSTROUTING_USER_HOOK -s 198.51.100.10/32 -o eth4 -j SNAT --to-source 192.0.2.1
+-A UBIOS_POSTROUTING_USER_HOOK -s 203.0.113.1/32 -o eth4 -j SNAT --to-source 192.0.2.1
+-A UBIOS_POSTROUTING_USER_HOOK ! -s 203.0.113.0/24 -o eth4 -j SNAT --to-source 192.0.2.1
+-A UBIOS_POSTROUTING_USER_HOOK -s 203.0.113.55/32 -o eth4 -j SNAT --to-source 198.51.100.99
+";
+        let covered = parse_backstop_snat_sources(nat_out, Ipv4Addr::new(192, 0, 2, 1));
+        assert_eq!(
+            covered,
+            BTreeSet::from([Ipv4Addr::new(198, 51, 100, 10), Ipv4Addr::new(203, 0, 113, 1),])
+        );
+    }
+
+    #[test]
+    fn nat_removal_guard_protects_picket_unless_forced() {
+        let bh = Ipv4Addr::new(192, 0, 2, 1);
+
+        let (keep, err) = evaluate_nat_removal_guard(bh, Ok(true), false);
+        assert!(keep);
+        assert!(err.unwrap().contains("unprovision-unifi"));
+
+        let (keep, err) = evaluate_nat_removal_guard(bh, Err(anyhow::anyhow!("iptables failed")), false);
+        assert!(keep);
+        assert!(err.unwrap().contains("could not inspect"));
+
+        let (keep, err) = evaluate_nat_removal_guard(bh, Ok(false), false);
+        assert!(!keep);
+        assert!(err.is_none());
+
+        let (keep, err) = evaluate_nat_removal_guard(bh, Ok(true), true);
+        assert!(!keep);
+        assert!(err.is_none());
     }
 }

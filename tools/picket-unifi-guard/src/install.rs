@@ -8,7 +8,7 @@ use std::process::Command;
 
 use anyhow::{Context, Result, bail};
 
-use crate::iptables::remove_rules;
+use crate::iptables::{ensure_safe_to_remove_nat, remove_rules};
 
 const EXAMPLE_CONFIG: &str = include_str!("../egress.example.json");
 const BIN_NAME: &str = "picket-unifi-guard";
@@ -146,7 +146,7 @@ fn copy_if_different(src: &Path, dst: &Path) -> Result<()> {
             .sync_all()
             .with_context(|| format!("failed fsync on {}", tmp.display()))?;
         drop(writer);
-        fs::set_permissions(&tmp, fs::Permissions::from_mode(0o755))
+        fs::set_permissions(&tmp, fs::Permissions::from_mode(0o755)) // NOSONAR: binary must be 0755 so privilege-dropped check probe (nobody) can re-exec it
             .with_context(|| format!("failed chmod 755 on {}", tmp.display()))?;
         fs::rename(&tmp, dst).with_context(|| format!("failed installing {}", dst.display()))?;
     }
@@ -214,8 +214,13 @@ pub fn run_install(install_dir: &Path, config_path: &Path, systemd_dir: &Path, e
 pub fn run_uninstall(
     systemd_dir: &Path,
     status_file: Option<&Path>,
-    blackhole_ipv4: Option<Ipv4Addr>,
+    blackhole_ipv4: Ipv4Addr,
+    force: bool,
 ) -> Result<()> {
+    // Check before touching systemd units so a refused uninstall leaves the boot unit intact
+    // rather than dropping PICKET-EGRESS-NAT on the next reboot while UniFi SNAT stays loaded.
+    ensure_safe_to_remove_nat(blackhole_ipv4, force)?;
+
     let mut errors = Vec::new();
 
     // Stop timer, any in-flight check service, and the guard service before deleting the status
@@ -279,7 +284,7 @@ pub fn run_uninstall(
         }
     }
 
-    if let Err(err) = remove_rules(blackhole_ipv4) {
+    if let Err(err) = remove_rules(blackhole_ipv4, force) {
         errors.push(format!("{err:#}"));
     }
 
