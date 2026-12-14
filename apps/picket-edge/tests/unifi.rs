@@ -2992,6 +2992,56 @@ mod nat_rules {
         assert_eq!(count(&f, Method::PUT) + count(&f, Method::DELETE), 0);
     }
 
+    /// A second rule of Picket's for one redirect goes only once the one kept is verified: without
+    /// a target nothing says which of them works.
+    #[tokio::test]
+    async fn a_duplicate_goes_only_once_the_kept_rule_is_verified() {
+        let f = with_nat(vec![]).await;
+        let cfg = f.config(&["s1"], true);
+        let c = client(&cfg);
+        let mut sim = Sim::default();
+        let x = ctx(true, Role::Admin);
+        let i = managed("k", "192.168.20.1:53");
+        sim.pass(&c, &x, std::slice::from_ref(&i)).await;
+        let first = sim.core.values().next().unwrap().clone();
+        // Another rule Picket made for the same key, sorted first, and turned off.
+        let marker = "0123456789abcdef";
+        let second = "000000000000000000000001";
+        f.with(|s| {
+            let nat = s.sites[0].nat.as_mut().unwrap();
+            let mut r = nat[0].clone();
+            r["_id"] = second.into();
+            r["enabled"] = false.into();
+            r["description"] = r["description"]
+                .as_str()
+                .unwrap()
+                .replace(&first.marker, marker)
+                .into();
+            nat.push(r);
+        });
+        sim.core.insert(
+            marker.into(),
+            NatRule {
+                marker: marker.into(),
+                rule_id: Some(second.into()),
+                ..first.clone()
+            },
+        );
+        let untargeted = NatIntent {
+            target: None,
+            ..i.clone()
+        };
+        let out = sim.pass(&c, &x, &[untargeted]).await;
+        assert_eq!(out.results["k"].state, NatState::NoTarget);
+        assert_eq!(count(&f, Method::DELETE), 0);
+        assert_eq!(rules(&f).len(), 2);
+        // With its target the working one is kept, and the other goes.
+        let out = sim.pass(&c, &x, std::slice::from_ref(&i)).await;
+        assert_eq!(out.results["k"].state, NatState::Verified);
+        assert_eq!(out.results["k"].rule_id, first.rule_id);
+        assert_eq!(rules(&f).len(), 1);
+    }
+
     /// Sites are apart: one site's failed read or missing endpoint leaves another's rules alone,
     /// and a rule is only ever looked for on its own site.
     #[tokio::test]

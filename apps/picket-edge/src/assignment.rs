@@ -412,8 +412,15 @@ pub async fn converge(
         let paired = if runs {
             Paired::with(offer.config)
         } else {
+            // The running config may still be the stored `next`, when pairing with it alone
+            // couldn't be saved.
+            let granting = h.paired.grants_under(active.as_deref());
             Paired {
-                config: h.paired.config.clone(),
+                config: if granting {
+                    active.clone()
+                } else {
+                    h.paired.config.clone()
+                },
                 next: Some(offer.config.to_owned()),
             }
         };

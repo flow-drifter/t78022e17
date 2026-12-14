@@ -453,7 +453,8 @@ fn site_networks(l: &SiteLists) -> Result<Vec<Network>, ControllerError> {
 
 fn site_devices(l: &SiteLists) -> Result<(Vec<DeviceInfo>, bool), ControllerError> {
     let mut devices = Vec::with_capacity(l.devices.len());
-    let mut adoption_reported = !l.devices.is_empty();
+    // A site without devices has none whose state is unknown.
+    let mut adoption_reported = true;
     let mut seen = BTreeSet::new();
     for d in &l.devices {
         let m = need_mac("device", &d.mac)?;
@@ -1210,5 +1211,12 @@ mod tests {
         })
         .unwrap();
         assert!(!reported);
+        // A site without devices doesn't hide what the others report.
+        let (_, reported) = assemble(SiteLists {
+            site: site(),
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(reported);
     }
 }

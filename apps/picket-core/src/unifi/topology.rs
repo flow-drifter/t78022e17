@@ -296,6 +296,21 @@ fn ips_of(c: &Connection, id: i64) -> rusqlite::Result<BTreeSet<String>> {
         .collect()
 }
 
+/// `mac`'s last snapshot at or before `at_ms`: history rows never say which addresses it had.
+fn snapshot_at(c: &Connection, s: Scope<'_>, mac: &str, at_ms: i64) -> rusqlite::Result<Option<Row>> {
+    c.prepare_cached(&format!(
+        "SELECT {ROW_COLS} FROM unifi_topology WHERE generation = ?1 AND site_id = ?2 AND mac = ?3
+         AND at_ms <= ?4 AND source = 'snapshot' ORDER BY at_ms DESC, id DESC LIMIT 1"
+    ))?
+    .query_row(params![s.generation, s.site, mac, at_ms], row)
+    .optional()
+}
+
+/// The addresses [`snapshot_at`] gives `mac`.
+fn snapshot_ips(c: &Connection, s: Scope<'_>, mac: &str, at_ms: i64) -> rusqlite::Result<BTreeSet<String>> {
+    snapshot_at(c, s, mac, at_ms)?.map_or_else(|| Ok(BTreeSet::new()), |r| ips_of(c, r.id))
+}
+
 /// Stores one checked batch (module docs).
 pub fn store_batch(c: &Connection, t: &Topology, now_ms: i64) -> rusqlite::Result<TopologyAck> {
     let mut ack = TopologyAck {
@@ -343,7 +358,9 @@ pub fn store_batch(c: &Connection, t: &Topology, now_ms: i64) -> rusqlite::Resul
         if let Some(prev) = state_at(c, scope, &e.mac, e.at_ms)?
             && prev.same_place(&new)
             && (e.source == TopologySource::History
-                || (prev.name == new.name && prev.device == new.device && ips_of(c, prev.id)? == ips))
+                || (prev.name == new.name
+                    && prev.device == new.device
+                    && snapshot_ips(c, scope, &e.mac, e.at_ms)? == ips))
             && !e.clock_ahead
         {
             ack.duplicates += 1;
@@ -738,14 +755,9 @@ fn mac_for_addr(
     let mut found = Vec::new();
     for m in candidates {
         // Its last snapshot at the time, and nothing after it saying it left.
-        let snap = c
-            .prepare_cached(&format!(
-                "SELECT {ROW_COLS} FROM unifi_topology WHERE generation = ?1 AND site_id = ?2 AND mac = ?3
-                 AND at_ms <= ?4 AND source = 'snapshot' ORDER BY at_ms DESC, id DESC LIMIT 1"
-            ))?
-            .query_row(params![s.generation, s.site, m, at_ms], row)
-            .optional()?;
-        let Some(snap) = snap else { continue };
+        let Some(snap) = snapshot_at(c, s, &m, at_ms)? else {
+            continue;
+        };
         if !snap.connected() || !ips_of(c, snap.id)?.contains(ip) {
             continue;
         }

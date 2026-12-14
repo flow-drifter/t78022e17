@@ -535,9 +535,13 @@ pub async fn reconcile(
             .filter(|i| i.mode == RedirectMode::Manage)
             .map(|i| i.key.as_str())
             .collect();
+        // The rule kept, once it is read back as wanted: until then another may be the one that works.
         let mut primary: BTreeMap<String, String> = BTreeMap::new();
         for i in &site_intents {
-            if let Some(id) = out.results.get(&i.key).and_then(|r| r.rule_id.clone()) {
+            if let Some(r) = out.results.get(&i.key)
+                && r.state == NatState::Verified
+                && let Some(id) = r.rule_id.clone()
+            {
                 primary.insert(i.key.clone(), id);
             }
         }
@@ -548,7 +552,10 @@ pub async fn reconcile(
             .filter(|(_, r)| {
                 if wanted.contains(r.key.as_str()) {
                     // An intent still wants the key: only a second rule for a managed one goes.
-                    managed.contains(r.key.as_str()) && primary.get(&r.key) != r.rule_id.as_ref()
+                    managed.contains(r.key.as_str())
+                        && primary
+                            .get(&r.key)
+                            .is_some_and(|id| Some(id) != r.rule_id.as_ref())
                 } else {
                     r.remove
                 }

@@ -183,7 +183,9 @@ pub async fn run(edge: Arc<Edge>) -> anyhow::Result<()> {
                 Ok(r) => (r, None),
                 Err(e) => (GatewayRequest::default(), Some(e)),
             };
-            if req.mode != GatewayMode::Off || asked || refused.is_some() {
+            // The helper may act on a request whose answer is lost.
+            asked |= req.mode != GatewayMode::Off;
+            if asked || refused.is_some() {
                 match gw.call::<_, GatewayStatus>(&edge, kind::GATEWAY, &req).await {
                     Ok(s) => {
                         // Off is asked again until the helper confirms nothing of Picket's is

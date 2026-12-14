@@ -968,6 +968,38 @@ fn late_address_reuse_invalidates_an_inference_and_empty_snapshots_clear_ips() {
     assert_eq!(at(&c, &rec(T0 + 3 * H, None, ip)).mac.as_deref(), Some(LAPTOP));
 }
 
+/// A move read from the history says nothing about addresses: the snapshot after it that shows the
+/// device without its address still clears it.
+#[test]
+fn a_snapshot_after_a_history_move_clears_an_address() {
+    let c = db();
+    let ip = "192.0.2.10";
+    store(
+        &c,
+        &snapshot("s1", T0, vec![observed("s:1", T0, LAPTOP, port(SW1, 3), &[ip])]),
+    );
+    store(
+        &c,
+        &history(
+            "h1",
+            T0,
+            T0 + H,
+            vec![connected("h:1", T0 + H, LAPTOP, port(SW1, 4))],
+        ),
+    );
+    assert_eq!(at(&c, &rec(T0 + H + 1000, None, ip)).mac.as_deref(), Some(LAPTOP));
+    let s = store(
+        &c,
+        &snapshot(
+            "s2",
+            T0 + 2 * H,
+            vec![observed("s:2", T0 + 2 * H, LAPTOP, port(SW1, 4), &[])],
+        ),
+    );
+    assert_eq!(s.stored, 1);
+    assert_eq!(at(&c, &rec(T0 + 3 * H, None, ip)).mac, None);
+}
+
 /// A record that names no network was inferred to a device on one; a late snapshot showing
 /// another device with its address on another network still makes the inference ambiguous.
 #[test]

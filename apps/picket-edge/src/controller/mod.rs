@@ -652,6 +652,8 @@ impl Worker {
         if let Err(e) = self.sync_client(cfg) {
             self.client = None;
             self.built = None;
+            // Nothing can read: a deadline left in the past would wake the worker without end.
+            self.next_read = None;
             self.set_condition(Some(&e));
             return;
         }
