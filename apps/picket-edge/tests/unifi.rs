@@ -105,6 +105,8 @@ struct State {
     fail_read_after_create: bool,
     /// Every NAT list read is answered with this, 200.
     nat_list_reply: Option<Value>,
+    /// One response per window, with a missing response simulating a stalled request.
+    timeline_replies: std::collections::VecDeque<Option<Value>>,
     /// The next NAT create also takes Picket's marker out of the rule with this id (an
     /// administrator's edit landing during a pass).
     strip_on_nat_create: Option<String>,
@@ -358,6 +360,22 @@ async fn handle(req: Request<Incoming>, st: &Mutex<State>) -> Response<Full<Byte
         .ok()
         .and_then(|b| serde_json::from_slice(&b.to_bytes()).ok())
         .unwrap_or(Value::Null);
+    if authorised && method == Method::GET && path.ends_with("/ports/history/timeline") {
+        let next = {
+            let mut s = st.lock().unwrap();
+            let next = s.timeline_replies.pop_front();
+            if next.is_some() {
+                s.requests.push((method.clone(), path.clone()));
+                s.queries.push((path.clone(), query.clone()));
+            }
+            next
+        };
+        match next {
+            Some(Some(v)) => return reply(200, &v),
+            Some(None) => return std::future::pending().await,
+            None => {}
+        }
+    }
     let mut s = st.lock().unwrap();
     s.requests.push((method.clone(), path.clone()));
     s.queries.push((path.clone(), query.clone()));
@@ -1545,7 +1563,8 @@ async fn the_port_timeline_is_read_in_bounded_windows() {
     let f = Fixture::start(vec![s], Duration::ZERO).await;
     let c = client(&f.config(&["s1"], false));
     let devices = std::collections::BTreeMap::new();
-    let p = ports::read_ports(&c, "default", since, now, &devices).await;
+    let deadline = || tokio::time::Instant::now() + T;
+    let p = ports::read_ports(&c, "default", since, now, &devices, deadline()).await;
     assert_eq!(p.status, Status::Readable);
     assert_eq!(p.reached, now);
     assert_eq!(
@@ -1570,13 +1589,13 @@ async fn the_port_timeline_is_read_in_bounded_windows() {
         "4 min → 2 → 1 min, and the other halves: {reads:?}"
     );
 
-    // Busy everywhere: never more than the bound per read, and it reaches only as far as it read.
+    // A burst dense enough to exhaust the request budget before reaching the end.
     let mut s = site("s1", "default", "admin");
     s.timeline = Some(
-        (0..SPLIT_AT * 4)
+        (0..SPLIT_AT * 8)
             .map(|i| {
                 port_entry(
-                    since - 3_600_000 + i as i64 * 1_000,
+                    since - 3_600_000 + i as i64 * 250,
                     "aa:bb:cc:00:00:05",
                     1,
                     &format!("x{i}"),
@@ -1586,16 +1605,16 @@ async fn the_port_timeline_is_read_in_bounded_windows() {
     );
     let f = Fixture::start(vec![s], Duration::ZERO).await;
     let c = client(&f.config(&["s1"], false));
-    let p = ports::read_ports(&c, "default", since - 3_600_000, now, &devices).await;
-    assert!(f.timeline_reads().len() <= MAX_REQUESTS);
+    let p = ports::read_ports(&c, "default", since - 3_600_000, now, &devices, deadline()).await;
+    assert_eq!(f.timeline_reads().len(), MAX_REQUESTS);
     assert_eq!(p.status, Status::Readable);
-    assert!(p.reached > since - 3_600_000 && p.reached <= now, "{}", p.reached);
+    assert!(p.reached > since - 3_600_000 && p.reached < now, "{}", p.reached);
     assert!(p.events.iter().all(|e| e.at_ms <= p.reached));
 
     // No timeline, and one in a format this release can't read.
     let f = Fixture::start(vec![site("s1", "default", "admin")], Duration::ZERO).await;
     let c = client(&f.config(&["s1"], false));
-    let p = ports::read_ports(&c, "default", since, now, &devices).await;
+    let p = ports::read_ports(&c, "default", since, now, &devices, deadline()).await;
     assert_eq!(p.status, Status::Unavailable("ports_unsupported"));
     assert_eq!((p.gaps[0].from_ms, p.gaps[0].to_ms), (since, now));
     assert!(p.events.is_empty());
@@ -1606,12 +1625,77 @@ async fn the_port_timeline_is_read_in_bounded_windows() {
     ]);
     let f = Fixture::start(vec![s], Duration::ZERO).await;
     let c = client(&f.config(&["s1"], false));
-    let p = ports::read_ports(&c, "default", since, now, &devices).await;
+    let p = ports::read_ports(&c, "default", since, now, &devices, deadline()).await;
     assert_eq!(p.status, Status::Readable);
     assert_eq!(p.gaps[0].reason, "ports_unrecognised");
     assert_eq!((p.gaps[0].from_ms, p.gaps[0].to_ms), (since, now));
     assert_eq!(p.events.len(), 1);
     assert_eq!(p.events[0].at_ms, since + 1);
+}
+
+/// Even a short page can be incomplete. If the second half stalls, the next
+/// inventory must resume at the first half's acknowledged end.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_short_timeline_page_resumes_after_the_last_complete_window() {
+    use picket_api::unifi::TOPOLOGY_BACKFILL_MS;
+    use picket_edge::state::{HistoryCursor, TopologyCursor};
+
+    let core = MockCore::start().await;
+    let d = dirs();
+    let now = jiff::Timestamp::now().as_millisecond();
+    let mut s = site("s1", "default", "admin");
+    s.events = Some(vec![]);
+    let f = Fixture::start(vec![s], Duration::ZERO).await;
+    let movement = |at, port| {
+        json!({"timestamp":at,"type":"CLIENT_CONNECTED",
+        "mac":"02:00:00:00:00:08","source_mac":"02:00:00:00:00:02","port_idx":port})
+    };
+    let early = movement(now - TOPOLOGY_BACKFILL_MS * 3 / 4, 2);
+    let late = movement(now - TOPOLOGY_BACKFILL_MS / 4, 6);
+    f.with(|state| {
+        state.timeline_replies = [
+            Some(json!({"meta":{"rc":"ok","count":2},"data":[late]})),
+            Some(json!([early])),
+            None,
+            Some(json!([late])),
+        ]
+        .into();
+    });
+    let mut t = tuning(&d);
+    t.controller.read_deadline = Duration::from_secs(2);
+    let (r, _) = designated(&core, &d, &f, false, t).await;
+    assert!(wait_until(T, || core.with(|st| !st.topologies.is_empty())).await);
+    let first = core.with(|st| st.topologies[0].clone());
+    let start = first.history_from_ms.expect("the completed half was sent");
+    let midpoint = start + TOPOLOGY_BACKFILL_MS / 2;
+    assert_eq!(first.history_to_ms, Some(midpoint));
+    let ports = |t: &picket_api::unifi::Topology| {
+        t.events
+            .iter()
+            .filter(|e| e.mac == "02:00:00:00:00:08")
+            .map(|e| e.uplink.port)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(ports(&first), [Some(2)]);
+    assert!(
+        wait_until(T, || TopologyCursor::get(
+            r.edge.state.get().unifi_topology_cursor.as_ref(),
+            &first.generation,
+            "s1"
+        ) == Some(HistoryCursor {
+            through_ms: midpoint,
+            caught_up: false
+        }))
+        .await
+    );
+
+    r.edge.controller.hint();
+    assert!(wait_until(T, || core.with(|st| st.topologies.len() >= 2)).await);
+    let second = core.with(|st| st.topologies[1].clone());
+    assert_eq!(second.history_from_ms, Some(midpoint));
+    assert_eq!(ports(&second), [Some(6)]);
+    assert!(f.timeline_reads()[3].starts_with(&format!("start={midpoint}&")));
+    r.shutdown().await;
 }
 
 /// A cable move the timeline shows wins over a read that still shows the old port: the batch

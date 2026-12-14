@@ -1241,15 +1241,7 @@ impl Worker {
                 .iter()
                 .map(|d| (d.mac.clone(), d.uplink.switch_mac.clone()))
                 .collect();
-            let ports = tokio::time::timeout_at(
-                end,
-                ports::read_ports(client, &site.name, since, now_ms, &devices),
-            )
-            .await
-            .unwrap_or_else(|_| ports::Ports {
-                reached: since,
-                ..Default::default()
-            });
+            let ports = ports::read_ports(client, &site.name, since, now_ms, &devices, end).await;
             self.topology
                 .note_ports(generation, &site.id, &ports.events, now_ms);
             let (history, cursor) = topology::combine(since, now_ms, list, ports);

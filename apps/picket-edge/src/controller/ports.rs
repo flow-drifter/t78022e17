@@ -9,9 +9,9 @@
 //! link, ignoring the reciprocal observation. Malformed moves leave a gap.
 //!
 //! **Bounds.** A read covers `[since, now]` oldest first, starting with one request for the
-//! whole interval. A reply of [`SPLIT_AT`] entries or more, or over [`MAX_TIMELINE_BYTES`], may
-//! be cut short (the controller's own limit is unverified), so its window is read again in two
-//! halves, down to [`MIN_WINDOW_MS`]; a window that small and still full is a `truncated` gap.
+//! whole interval. Split the window if the reply has fewer entries than reported, contains
+//! at least [`SPLIT_AT`] entries or exceeds [`MAX_TIMELINE_BYTES`]. If the reply is still cut
+//! short at [`MIN_WINDOW_MS`], keep the available moves and record a `truncated` gap.
 //! At most [`MAX_REQUESTS`] requests per site and read: the rest waits for the next read, which
 //! resumes where this one stopped.
 //!
@@ -23,6 +23,7 @@
 use std::collections::BTreeMap;
 
 use serde_json::Value;
+use tokio::time::{Instant, timeout_at};
 
 use picket_api::unifi::{
     CLOCK_TOLERANCE_MS, ControllerError, MAX_TEXT, TopologyEvent, TopologyGap, TopologyKind, TopologySource,
@@ -73,6 +74,7 @@ pub struct Reply {
     pub events: Vec<TopologyEvent>,
     pub entries: usize,
     pub partial: bool,
+    pub truncated: bool,
 }
 
 fn field<'a>(o: &'a serde_json::Map<String, Value>, names: &[&str]) -> Option<&'a Value> {
@@ -149,6 +151,28 @@ fn entry(v: &Value, now_ms: i64, devices: &BTreeMap<String, Option<String>>) -> 
     })
 }
 
+/// A short page with a larger total can be recovered by narrowing the window.
+/// A smaller total contradicts the reply, so it cannot establish coverage.
+fn page(v: &Value) -> Option<(&[Value], bool)> {
+    if let Some(rows) = v.as_array() {
+        return Some((rows, false));
+    }
+    let rows = v.get("data")?.as_array()?;
+    let Some(meta) = v.get("meta") else {
+        return Some((rows, false));
+    };
+    let meta = meta.as_object()?;
+    if meta.get("rc").is_some_and(|rc| rc != "ok") {
+        return None;
+    }
+    let Some(count) = meta.get("count") else {
+        return Some((rows, false));
+    };
+    let count = count.as_u64().or_else(|| count.as_str()?.parse().ok())?;
+    let returned = rows.len() as u64;
+    (count >= returned).then_some((rows, count > returned))
+}
+
 /// Parses one reply for the window `[from_ms, to_ms]`; `None`: a format this release can't read
 /// (module docs). `devices`: the site's UniFi device MACs.
 pub fn parse(
@@ -158,27 +182,7 @@ pub fn parse(
     now_ms: i64,
     devices: &BTreeMap<String, Option<String>>,
 ) -> Option<Reply> {
-    let list = match v {
-        Value::Array(a) => a,
-        Value::Object(o) => {
-            let rows = o.get("data")?.as_array()?;
-            // The data field alone cannot prove coverage on a failed or paginated read.
-            if let Some(meta) = o.get("meta") {
-                let meta = meta.as_object()?;
-                if meta.get("rc").is_some_and(|rc| rc != "ok") {
-                    return None;
-                }
-                if let Some(count) = meta.get("count") {
-                    let n = count.as_u64().or_else(|| count.as_str()?.parse().ok())?;
-                    if n != rows.len() as u64 {
-                        return None;
-                    }
-                }
-            }
-            rows
-        }
-        _ => return None,
-    };
+    let (list, truncated) = page(v)?;
     let mut events = Vec::new();
     let mut partial = false;
     for e in list {
@@ -216,6 +220,7 @@ pub fn parse(
     Some(Reply {
         events,
         entries: list.len(),
+        truncated,
         partial,
     })
 }
@@ -246,6 +251,7 @@ pub async fn read_ports(
     since_ms: i64,
     now_ms: i64,
     devices: &BTreeMap<String, Option<String>>,
+    deadline: Instant,
 ) -> Ports {
     let mut out = Ports {
         reached: since_ms,
@@ -255,19 +261,23 @@ pub async fn read_ports(
     let mut todo = vec![(since_ms, now_ms.max(since_ms))];
     let mut requests = 0;
     while let Some((a, b)) = todo.pop() {
-        if requests == MAX_REQUESTS {
+        if requests == MAX_REQUESTS || Instant::now() >= deadline {
             break;
         }
         requests += 1;
         let path = timeline_path(site, a, b);
-        let reply = match client.get::<Value>(&path, MAX_TIMELINE_BYTES).await {
+        let Ok(response) = timeout_at(deadline, client.get::<Value>(&path, MAX_TIMELINE_BYTES)).await else {
+            break;
+        };
+        let reply = match response {
             Ok(v) => match parse(&v, a, b, now_ms, devices) {
                 Some(r) => Ok(r),
                 None => Err(Some("ports_unrecognised")),
             },
             Err(e) if e.code == code::TRUNCATED => Ok(Reply {
                 events: vec![],
-                entries: usize::MAX,
+                entries: 0,
+                truncated: true,
                 partial: false,
             }),
             Err(e) => {
@@ -288,7 +298,7 @@ pub async fn read_ports(
             Err(None) => break,
             Ok(r) => {
                 out.status = Status::Readable;
-                if r.entries >= SPLIT_AT {
+                if r.truncated || r.entries >= SPLIT_AT {
                     if b - a > MIN_WINDOW_MS {
                         let m = a + (b - a) / 2;
                         todo.push((m, b));
@@ -404,10 +414,12 @@ mod tests {
             assert!(reply.partial, "{e}");
             assert_eq!(reply.events.len(), 1, "{e}");
         }
+        let cut = json!({"meta":{"rc":"ok","count":"1"},"data":[]});
+        assert!(parse(&cut, T0, T0, T0, &devices()).unwrap().truncated);
         for shape in [
             json!({"items": [good.clone()]}),
             json!({"meta":{"rc":"error"},"data":[]}),
-            json!({"meta":{"rc":"ok","count":"1"},"data":[]}),
+            json!({"meta":{"rc":"ok","count":"0"},"data":[good.clone()]}),
             json!({"meta":{"count":null},"data":[]}),
             json!("x"),
             json!({"data": {"a": 1}}),

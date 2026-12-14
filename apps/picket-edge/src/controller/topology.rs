@@ -334,12 +334,9 @@ pub fn combine(since_ms: i64, now_ms: i64, list: Option<History>, ports: Ports) 
     if let Some(l) = list {
         list_cov = l.covered;
         out.gaps = l.gaps;
-        // Wired moves come from the timeline while it can be read.
-        out.events = l
-            .events
-            .into_iter()
-            .filter(|e| !(readable && e.wired == Some(true)))
-            .collect();
+        // The system log supplies wireless events. Its observations are
+        // independent of the port timeline's coverage.
+        out.events = l.events;
     }
     out.covered = match (list_cov, ports_cov) {
         (Some((a, b)), Some((c, d))) if a.max(c) <= b.min(d) => Some((a.max(c), b.min(d))),
@@ -719,13 +716,10 @@ mod tests {
     fn history_coverage_is_what_both_lists_read() {
         let (since, now) = (1_000, 10_000);
         let list = || History {
-            events: vec![
-                port_ev("h:wired", 2_000, "aa:00:00:00:00:01", Some(3)),
-                TopologyEvent {
-                    wired: Some(false),
-                    ..port_ev("h:wifi", 2_500, "aa:00:00:00:00:02", None)
-                },
-            ],
+            events: vec![TopologyEvent {
+                wired: Some(false),
+                ..port_ev("h:wifi", 2_500, "aa:00:00:00:00:02", None)
+            }],
             covered: Some((since, now)),
             gaps: vec![],
             supported: true,
@@ -744,11 +738,7 @@ mod tests {
             Some((since, 6_000)),
             "the timeline stopped at its budget"
         );
-        assert_eq!(
-            keys(&h),
-            ["h:wifi", "p:1"],
-            "the event list's wired move is dropped"
-        );
+        assert_eq!(keys(&h), ["h:wifi", "p:1"]);
         assert!(h.supported);
         assert_eq!(cursor, Some(6_000));
 
@@ -764,11 +754,7 @@ mod tests {
         };
         let (h, cursor) = combine(since, now, Some(list()), unsupported);
         assert_eq!(h.covered, None, "no wired coverage is claimed");
-        assert_eq!(
-            keys(&h),
-            ["h:wired", "h:wifi"],
-            "the event list's wired moves are kept"
-        );
+        assert_eq!(keys(&h), ["h:wifi"], "wireless events are still kept");
         assert_eq!(h.gaps.len(), 1);
         assert!(!h.supported);
         assert_eq!(cursor, Some(now), "the gap was reported");
@@ -793,6 +779,7 @@ mod tests {
         );
         assert_eq!(h.gaps.len(), 1);
 
+        assert_eq!(keys(&h), ["h:wifi", "p:1"]);
         let mut cut = list();
         cut.covered = Some((4_000, now));
         let (h, _) = combine(since, now, Some(cut), ports(Status::Readable, now));
