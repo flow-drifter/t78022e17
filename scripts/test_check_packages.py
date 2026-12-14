@@ -363,6 +363,65 @@ sign_in "https://127.0.0.1:8443" "{pw_file}"
         self.assertNotEqual(res.returncode, 0)
         self.assertIn("picket-edge is not the build's code", res.stderr)
 
+    def test_unifi_guard_release_ships_stripped_binary_assets_and_matching_symbols(self) -> None:
+        tdir = self.root / "release"
+        out = self.root / "out"
+        for d in (tdir, out / "unifi-guard", out / "unifi-guard-dbgsym"):
+            d.mkdir(parents=True)
+        source = self.root / "main.c"
+        source.write_text("int main(void) { return 0; }\n", encoding="utf-8")
+        subprocess.run(
+            ["cc", "-g", "-Wl,--build-id", "-o", str(tdir / "picket-unifi-guard"), str(source)],
+            check=True,
+        )
+        build = f'out="{out}"; tdir="{tdir}"; epoch=0; '
+        res = self._run_helper(
+            build
+            + 'unifi_guard_release 1.2.4 "$out/unifi-guard"; '
+            + "unifi_guard_symbols 1.2.4; unifi_guard_symbols_match 1.2.4"
+        )
+        self.assertEqual(res.returncode, 0, res.stderr)
+        (release,) = (out / "unifi-guard").glob("*.tar.gz")
+        self.assertEqual(release.name, "picket-unifi-guard-1.2.4-aarch64.tar.gz")
+        subprocess.run(["tar", "-xzf", str(release), "-C", str(self.root)], check=True)
+        unpacked_dir = self.root / "picket-unifi-guard-1.2.4-aarch64"
+        shipped = unpacked_dir / "picket-unifi-guard"
+        self.assertEqual(shipped.stat().st_mode & 0o777, 0o755)
+        sections = subprocess.run(
+            ["readelf", "-S", "--wide", str(shipped)], capture_output=True, text=True, check=True
+        ).stdout
+        self.assertNotIn(".debug_info", sections)
+        self.assertNotIn(".symtab", sections)
+        for rel_path in (
+            "egress.example.json",
+            "README.md",
+            "systemd/picket-unifi-guard.service",
+            "systemd/picket-unifi-guard-check.service",
+            "systemd/picket-unifi-guard-check.timer",
+            "systemd/picket-unifi-guard-watch.service",
+        ):
+            asset = unpacked_dir / rel_path
+            self.assertTrue(asset.is_file(), f"missing {rel_path}")
+            self.assertEqual(asset.stat().st_mode & 0o777, 0o644)
+        self.assertEqual(
+            self._run_helper(build + f'unifi_guard_dbgsym_matches "{shipped}" 1.2.4').returncode,
+            0,
+        )
+
+        # Symbols of another build must fail both symbols_match and dbgsym_matches.
+        source.write_text("int main(void) { return 1; }\n", encoding="utf-8")
+        subprocess.run(
+            ["cc", "-g", "-Wl,--build-id", "-o", str(tdir / "picket-unifi-guard"), str(source)],
+            check=True,
+        )
+        res = self._run_helper(build + "unifi_guard_symbols 1.2.4; unifi_guard_symbols_match 1.2.4")
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("picket-unifi-guard is not the build's code", res.stderr)
+        self.assertNotEqual(
+            self._run_helper(build + f'unifi_guard_dbgsym_matches "{shipped}" 1.2.4').returncode,
+            0,
+        )
+
     def test_profiled_edge_build_takes_a_relative_target_directory_and_cleans_up(self) -> None:
         # Stand-ins for the toolchain: the "built" load generator writes one raw profile.
         arch = os.uname().machine

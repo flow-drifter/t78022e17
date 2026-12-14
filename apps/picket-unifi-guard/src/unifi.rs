@@ -2259,4 +2259,42 @@ mod tests {
         drop(lock);
         let _lock2 = acquire_controller_lock(&state_path).unwrap();
     }
+
+    #[test]
+    fn http_unifi_client_performs_loopback_http1_json_roundtrip() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 2048];
+            let n = stream.read(&mut buf).unwrap();
+            let req = String::from_utf8_lossy(&buf[..n]).to_string();
+            let body = r#"{"data":[{"_id":"grp-1"}]}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            stream.write_all(resp.as_bytes()).unwrap();
+            req
+        });
+
+        let mut client =
+            HttpUnifiClient::new(&format!("http://127.0.0.1:{port}"), "test-key".to_string(), false).unwrap();
+        let reply = client
+            .request(
+                "POST",
+                "/proxy/network/api/s/default/rest/firewallgroup",
+                Some(&json!({"name": "g"})),
+            )
+            .unwrap();
+        let req_text = server.join().unwrap();
+
+        assert!(req_text.starts_with("POST /proxy/network/api/s/default/rest/firewallgroup HTTP/1.1\r\n"));
+        assert!(req_text.to_ascii_lowercase().contains("x-api-key: test-key\r\n"));
+        assert_eq!(reply["data"][0]["_id"], "grp-1");
+    }
 }

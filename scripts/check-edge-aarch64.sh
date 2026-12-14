@@ -1,5 +1,5 @@
 #!/bin/sh
-# CI check (build-and-test.md §3–§4, edge-unifi.md §1): build the edge binaries for the gateway,
+# CI check: build the gateway binaries (edge suite and standalone UniFi egress guard) for
 # aarch64-unknown-linux-gnu against glibc 2.41 (the oldest supported UniFi OS, Debian 13), and
 # check each one:
 #   - it is a 64-bit little-endian aarch64 ELF;
@@ -8,7 +8,8 @@
 #     compiled in (libgcc_s is allowed for Rust's unwinder, though zig links its own statically).
 #
 # Usage: scripts/check-edge-aarch64.sh
-# Builds picket-edge, picket-edge-helper and picket-edge-update with
+# Builds picket-edge, picket-edge-helper, picket-edge-update, and (in its own invocation to avoid
+# workspace feature unification) picket-unifi-guard with
 # `cargo zigbuild --release --locked --target aarch64-unknown-linux-gnu.2.41` into the usual
 # target directory (CARGO_TARGET_DIR is respected), then checks
 # <target-dir>/aarch64-unknown-linux-gnu/release/<binary>. Safe to re-run: it writes nothing outside
@@ -25,7 +26,8 @@ cd "$(dirname "$0")/.."
 rust_target=aarch64-unknown-linux-gnu
 glibc_max=2.41
 zig_target="$rust_target.$glibc_max"
-binaries="picket-edge picket-edge-helper picket-edge-update"
+edge_binaries="picket-edge picket-edge-helper picket-edge-update"
+binaries="$edge_binaries picket-unifi-guard"
 needed_allowed="libc.so.6 libm.so.6 libgcc_s.so.1 ld-linux-aarch64.so.1"
 
 fail() {
@@ -69,10 +71,12 @@ fi
 zigbuild_version=$(cargo-zigbuild --version 2>/dev/null || echo "cargo-zigbuild (version unknown)")
 echo "check-edge-aarch64: zig $("$zig" version), $zigbuild_version, objdump: $objdump"
 set --
-for bin in $binaries; do
+for bin in $edge_binaries; do
     set -- "$@" -p "$bin"
 done
 cargo zigbuild --release --locked --target "$zig_target" "$@"
+# Build picket-unifi-guard in its own invocation so edge features (e.g. tokio/full) don't unify into it.
+cargo zigbuild --release --locked --target "$zig_target" -p picket-unifi-guard
 
 target_dir=$(cargo metadata --format-version 1 --no-deps --locked | sed -n 's/.*"target_directory":"\([^"]*\)".*/\1/p')
 [ -n "$target_dir" ] || fail "cargo metadata gave no target directory"

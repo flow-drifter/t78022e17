@@ -210,7 +210,7 @@ assemble() {
 		command -v minisign >/dev/null || die "PICKET_PACKAGES_PAIR needs minisign (apt-get install minisign)"
 	fi
 	rm -rf "$out"
-	mkdir -p "$out/deb" "$out/edge" "$out/edge-dbgsym" "$out/extension" "$out/ui"
+	mkdir -p "$out/deb" "$out/edge" "$out/edge-dbgsym" "$out/unifi-guard" "$out/unifi-guard-dbgsym" "$out/extension" "$out/ui"
 	export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$root/target}"
 	tdir=$CARGO_TARGET_DIR/release
 	epoch=$(git log -1 --format=%ct)
@@ -253,6 +253,7 @@ assemble() {
 	record "edge release tarball (picket-edge-$v-$arch.tar.gz)" pass
 	edge_symbols "$v"
 	check "edge release is stripped; its code and debug symbols are the build's" edge_symbols_match "$v"
+	package_unifi_guard "$v"
 	if [ "$pair" = 1 ]; then
 		vn=$(next_version "$v")
 		check "test copies stamped and packaged as $vn" stamp_next "$vn"
@@ -285,7 +286,7 @@ assemble() {
 		printf 'node\t%s\n' "$(node -v)"
 		printf 'built_at\t%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 	} > "$out/BUILD-INFO.tsv"
-	dirs="deb edge edge-dbgsym extension ui"
+	dirs="deb edge edge-dbgsym unifi-guard unifi-guard-dbgsym extension ui"
 	[ "$pair" != 1 ] || dirs="$dirs next"
 	# shellcheck disable=SC2086 # the directory list
 	(cd "$out" && find $dirs -type f | LC_ALL=C sort | xargs sha256sum) > "$out/MANIFEST.sha256"
@@ -397,11 +398,132 @@ edge_symbols() ( # version
 	trap 'rm -rf "$stagedir"' EXIT
 	mkdir -m 0755 "$stagedir/$name"
 	for b in picket-edge picket-edge-helper picket-edge-update; do
-		objcopy --only-keep-debug "$tdir/$b" "$stagedir/$name/$b.debug" || return 1
+		"${objcopy_tool:-objcopy}" --only-keep-debug "$tdir/$b" "$stagedir/$name/$b.debug" || return 1
 		chmod 0644 "$stagedir/$name/$b.debug"
 	done
 	tar_gz "$stagedir" "$name" "$out/edge-dbgsym"
 )
+
+UNIFI_GUARD_UNITS="picket-unifi-guard.service picket-unifi-guard-check.service picket-unifi-guard-check.timer picket-unifi-guard-watch.service"
+
+unifi_guard_target_dir() {
+	if [ "$host_arch" = aarch64 ]; then
+		printf '%s' "$CARGO_TARGET_DIR/release"
+	else
+		printf '%s' "$CARGO_TARGET_DIR/aarch64-unknown-linux-gnu/release"
+	fi
+}
+
+build_unifi_guard() {
+	if [ "$host_arch" = aarch64 ]; then
+		cargo build --release --locked -p picket-unifi-guard
+	else
+		command -v aarch64-linux-gnu-gcc >/dev/null || {
+			say "building picket-unifi-guard (aarch64) on $host_arch needs aarch64-linux-gnu-gcc"
+			return 1
+		}
+		CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc \
+			cargo build --release --locked --target aarch64-unknown-linux-gnu -p picket-unifi-guard
+	fi
+}
+
+# Standalone UniFi OS gateway egress guard tarball (aarch64 only; decoupled from picket-edge's
+# signed release manifest). Ships the stripped binary, example config, README and systemd units.
+unifi_guard_release() ( # version, output_dir
+	name="picket-unifi-guard-$1-aarch64"
+	output_dir=$2
+	stagedir=$(mktemp -d) || return 1
+	trap 'rm -rf "$stagedir"' EXIT
+	mkdir -m 0755 "$stagedir/$name" "$stagedir/$name/systemd" || return 1
+	"${strip_tool:-strip}" --strip-all -o "$stagedir/$name/picket-unifi-guard" "$tdir/picket-unifi-guard" || return 1
+	chmod 0755 "$stagedir/$name/picket-unifi-guard" || return 1
+	install -m 0644 "$root/apps/picket-unifi-guard/egress.example.json" "$stagedir/$name/egress.example.json" || return 1
+	install -m 0644 "$root/apps/picket-unifi-guard/README.md" "$stagedir/$name/README.md" || return 1
+	for u in $UNIFI_GUARD_UNITS; do
+		install -m 0644 "$root/apps/picket-unifi-guard/systemd/$u" "$stagedir/$name/systemd/$u" || return 1
+	done
+	tar_gz "$stagedir" "$name" "$output_dir"
+)
+
+# Debug symbols for picket-unifi-guard (aarch64), matching edge_symbols.
+unifi_guard_symbols() ( # version
+	name="picket-unifi-guard-$1-aarch64-dbgsym"
+	stagedir=$(mktemp -d) || return 1
+	trap 'rm -rf "$stagedir"' EXIT
+	mkdir -m 0755 "$stagedir/$name" || return 1
+	"${objcopy_tool:-objcopy}" --only-keep-debug "$tdir/picket-unifi-guard" "$stagedir/$name/picket-unifi-guard.debug" || return 1
+	chmod 0644 "$stagedir/$name/picket-unifi-guard.debug" || return 1
+	tar_gz "$stagedir" "$name" "$out/unifi-guard-dbgsym"
+)
+
+unifi_guard_symbols_match() ( # version
+	unpacked=$(mktemp -d) || return 1
+	trap 'rm -rf "$unpacked"' EXIT
+	n="picket-unifi-guard-$1-aarch64"
+	tar -xzf "$out/unifi-guard/$n.tar.gz" -C "$unpacked" || return 1
+	tar -xzf "$out/unifi-guard-dbgsym/$n-dbgsym.tar.gz" -C "$unpacked" || return 1
+	p="$unpacked/$n/picket-unifi-guard"
+	d="$unpacked/$n-dbgsym/picket-unifi-guard.debug"
+	id=$(build_id "$p")
+	if has_debug_info "$p"; then
+		say "picket-unifi-guard is not stripped"
+		return 1
+	elif ! same_code "$p" "$tdir/picket-unifi-guard" "$unpacked"; then
+		say "picket-unifi-guard is not the build's code"
+		return 1
+	elif [ -z "$id" ] || ! has_debug_info "$d" || [ "$(build_id "$d")" != "$id" ]; then
+		say "picket-unifi-guard.debug is not picket-unifi-guard's debug symbols"
+		return 1
+	fi
+	for f in egress.example.json README.md; do
+		[ -f "$unpacked/$n/$f" ] || { say "picket-unifi-guard archive missing $f"; return 1; }
+	done
+	for u in $UNIFI_GUARD_UNITS; do
+		[ -f "$unpacked/$n/systemd/$u" ] || { say "picket-unifi-guard archive missing systemd/$u"; return 1; }
+	done
+)
+
+unifi_guard_dbgsym_matches() ( # packaged binary, version
+	id=$(build_id "$1")
+	[ -n "$id" ] || return 1
+	n="picket-unifi-guard-$2-aarch64-dbgsym"
+	archive="$out/unifi-guard-dbgsym/$n.tar.gz"
+	[ -f "$archive" ] || return 1
+	unpacked=$(mktemp -d) || return 1
+	trap 'rm -rf "$unpacked"' EXIT
+	tar -xzf "$archive" -C "$unpacked" || return 1
+	d="$unpacked/$n/picket-unifi-guard.debug"
+	has_debug_info "$d" && [ "$(build_id "$d")" = "$id" ]
+)
+
+run_with_guard_env() ( # dir, strip_tool, objcopy_tool, fn, args...
+	tdir=$1
+	strip_tool=$2
+	objcopy_tool=$3
+	shift 3
+	"$@"
+)
+
+package_unifi_guard() { # version
+	guard_v=$1
+	guard_dir=$(unifi_guard_target_dir)
+	if [ "$host_arch" = aarch64 ]; then
+		guard_strip="strip"
+		guard_objcopy="objcopy"
+	else
+		guard_strip="aarch64-linux-gnu-strip"
+		guard_objcopy="aarch64-linux-gnu-objcopy"
+	fi
+	check "picket-unifi-guard built (aarch64, release)" build_unifi_guard
+	check "picket-unifi-guard (aarch64): ELF, glibc <= 2.41, NEEDED allowlist" \
+		check_elf_binaries "$guard_dir" aarch64 picket-unifi-guard
+	check "picket-unifi-guard tarball (picket-unifi-guard-$guard_v-aarch64.tar.gz)" \
+		run_with_guard_env "$guard_dir" "$guard_strip" "$guard_objcopy" unifi_guard_release "$guard_v" "$out/unifi-guard"
+	check "picket-unifi-guard debug symbols (picket-unifi-guard-$guard_v-aarch64-dbgsym.tar.gz)" \
+		run_with_guard_env "$guard_dir" "$guard_strip" "$guard_objcopy" unifi_guard_symbols "$guard_v"
+	check "picket-unifi-guard is stripped; its code, assets and debug symbols match" \
+		run_with_guard_env "$guard_dir" "$guard_strip" "$guard_objcopy" unifi_guard_symbols_match "$guard_v"
+}
 
 # Reproducible archive of the named directory.
 tar_gz() (
@@ -530,8 +652,8 @@ same_code() { # packaged, built, scratch directory
 	built=$2
 	scratch=$3
 	for sec in .text .rodata; do
-		objcopy -O binary --only-section="$sec" "$packaged" "$scratch/a$sec" &&
-			objcopy -O binary --only-section="$sec" "$built" "$scratch/b$sec" &&
+		"${objcopy_tool:-objcopy}" -O binary --only-section="$sec" "$packaged" "$scratch/a$sec" &&
+			"${objcopy_tool:-objcopy}" -O binary --only-section="$sec" "$built" "$scratch/b$sec" &&
 			[ -s "$scratch/a$sec" ] && cmp -s "$scratch/a$sec" "$scratch/b$sec" || return 1
 	done
 }
@@ -616,6 +738,29 @@ contents() {
 		sed "s#/usr/bin/picket-core#$work/root/usr/bin/picket-core#g" "$u" > "$work/units/$n"
 	done
 	check "units pass systemd-analyze verify" verify_units "$work/units/picket-core.service" "$work/units/picket-core-init.service"
+	guard_archive="$out/unifi-guard/picket-unifi-guard-$v-aarch64.tar.gz"
+	guard_dir="$work/unifi-guard/picket-unifi-guard-$v-aarch64"
+	mkdir "$work/unifi-guard" "$work/guard-units"
+	check "picket-unifi-guard archive unpacks cleanly" tar -xzf "$guard_archive" -C "$work/unifi-guard"
+	check "picket-unifi-guard (aarch64): ELF, glibc <= 2.41, NEEDED allowlist" \
+		check_elf_binaries "$guard_dir" aarch64 picket-unifi-guard
+	check "picket-unifi-guard binary is stripped and mode 0755" sh -c "
+		[ \"\$(stat -c '%a' '$guard_dir/picket-unifi-guard')\" = 755 ] &&
+		! readelf -S --wide '$guard_dir/picket-unifi-guard' | grep -Eq '\.debug_(info|line) '"
+	check "picket-unifi-guard debug symbols match by build ID" \
+		unifi_guard_dbgsym_matches "$guard_dir/picket-unifi-guard" "$v"
+	check "picket-unifi-guard egress.example.json is valid JSON" \
+		python3 -c 'import json, sys; json.load(open(sys.argv[1], encoding="utf-8"))' "$guard_dir/egress.example.json"
+	for n in $UNIFI_GUARD_UNITS; do
+		[ -f "$guard_dir/systemd/$n" ] || die "$n isn't in $guard_archive"
+		sed "s#/data/picket-unifi-guard/picket-unifi-guard#$guard_dir/picket-unifi-guard#g" \
+			"$guard_dir/systemd/$n" > "$work/guard-units/$n"
+	done
+	check "picket-unifi-guard units pass systemd-analyze verify" verify_units \
+		"$work/guard-units/picket-unifi-guard.service" \
+		"$work/guard-units/picket-unifi-guard-check.service" \
+		"$work/guard-units/picket-unifi-guard-check.timer" \
+		"$work/guard-units/picket-unifi-guard-watch.service"
 	check "extension archives match their .sha256" sh -c "cd '$out/extension' && sha256sum --check --strict --quiet ./*.sha256"
 
 	# The release binary must serve this UI, not the placeholder (which also answers 200).
@@ -1395,11 +1540,13 @@ verify_edge_signature() { # tarball, version, arch, pubkey
 	return 1
 }
 
-# Checks the built edge binaries match the expected ELF arch, glibc floor (<= 2.41) and NEEDED
-# allowlist (same checks as scripts/check-edge-aarch64.sh).
-check_edge_elf() { # dir, expected_arch
+# Checks built binaries match the expected ELF arch, glibc floor (<= 2.41) and NEEDED allowlist
+# (same checks as scripts/check-edge-aarch64.sh).
+check_elf_binaries() { # dir, expected_arch, binary...
 	elf_dir=$1
 	elf_arch=$2
+	shift 2
+	[ "$#" -gt 0 ] || die "check_elf_binaries: at least one binary name is required"
 	glibc_max=2.41
 	case "$elf_arch" in
 	aarch64)
@@ -1410,7 +1557,7 @@ check_edge_elf() { # dir, expected_arch
 		elf_machine="3e 00"
 		needed_allowed="libc.so.6 libm.so.6 libgcc_s.so.1 ld-linux-x86-64.so.2"
 		;;
-	*) die "check_edge_elf: unsupported arch $elf_arch" ;;
+	*) die "check_elf_binaries: unsupported arch $elf_arch" ;;
 	esac
 	objdump_bin=""
 	for cand in "$elf_arch-linux-gnu-objdump" objdump llvm-objdump; do
@@ -1420,7 +1567,7 @@ check_edge_elf() { # dir, expected_arch
 		fi
 	done
 	[ -n "$objdump_bin" ] || { say "no objdump on PATH"; return 1; }
-	for b in picket-edge picket-edge-helper picket-edge-update; do
+	for b in "$@"; do
 		p="$elf_dir/$b"
 		[ -f "$p" ] || { say "$b missing at $p"; return 1; }
 		hdr=$(od -An -tx1 -N20 "$p" | tr -s ' \n' ' ' | sed 's/^ //; s/ $//')
@@ -1457,6 +1604,10 @@ check_edge_elf() { # dir, expected_arch
 			esac
 		done
 	done
+}
+
+check_edge_elf() { # dir, expected_arch
+	check_elf_binaries "$1" "$2" picket-edge picket-edge-helper picket-edge-update
 }
 
 # Waits until <state.json> reports ready_version == <version>.
@@ -1551,7 +1702,7 @@ assemble_edge() {
 	esac
 	command -v minisign >/dev/null || die "assemble-edge needs minisign (apt-get install minisign)"
 	rm -rf "$out"
-	mkdir -p "$out/deb" "$out/edge" "$out/edge-dbgsym" "$out/ui"
+	mkdir -p "$out/deb" "$out/edge" "$out/edge-dbgsym" "$out/unifi-guard" "$out/unifi-guard-dbgsym" "$out/ui"
 	export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$root/target}"
 	tdir=$CARGO_TARGET_DIR/release
 	epoch=$(git log -1 --format=%ct)
@@ -1575,6 +1726,7 @@ assemble_edge() {
 	record "edge release tarball (picket-edge-$v-$arch.tar.gz)" pass
 	edge_symbols "$v"
 	check "edge release is stripped; its code and debug symbols are the build's" edge_symbols_match "$v"
+	package_unifi_guard "$v"
 	check "edge release $v ($arch) signed with the run's key" sign_release "$v" "$out/edge"
 	check "build and sign the other architecture" cross_releases "$v"
 	check "bundle both signed releases in core $v" bundle_releases "$v" "$(deb_file)" "$out/edge"
@@ -1594,7 +1746,7 @@ assemble_edge() {
 		printf 'node\t%s\n' "$(node -v)"
 		printf 'built_at\t%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 	} > "$out/BUILD-INFO.tsv"
-	(cd "$out" && find deb edge edge-dbgsym ui -type f | LC_ALL=C sort | xargs sha256sum) > "$out/MANIFEST.sha256"
+	(cd "$out" && find deb edge edge-dbgsym unifi-guard unifi-guard-dbgsym ui -type f | LC_ALL=C sort | xargs sha256sum) > "$out/MANIFEST.sha256"
 	record "manifest of SHA-256s (MANIFEST.sha256)" pass
 	say "edge and core artifacts ($arch) of $(git rev-parse --short HEAD) in $out"
 }
