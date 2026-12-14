@@ -132,7 +132,7 @@ where
     let report = |offered, sni| {
         let r = Refusal {
             transport,
-            client: peer.ip(),
+            client: peer,
             sni,
             offered,
         };
@@ -170,7 +170,7 @@ where
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Refusal {
     pub transport: Transport,
-    pub client: IpAddr,
+    pub client: SocketAddr,
     pub sni: Option<String>,
     pub offered: &'static str,
 }
@@ -355,11 +355,17 @@ fn log(edge: &Edge, dues: Vec<Due>) {
     }
     let active = edge.active();
     for d in dues {
-        let ip = d.refusal.client.to_canonical();
+        let ip = d.refusal.client.ip().to_canonical();
         // An integrated edge names a device only by the MAC verified on its link (#729).
         let (mac, device) = match active.dns.as_ref() {
             Some(rt) if crate::dns::assigned::integrated(rt) => {
-                let mac = crate::dns::assigned::identity(edge, ip, None).1.mac;
+                let mac = crate::dns::assigned::identity(
+                    edge,
+                    ip,
+                    crate::dns::assigned::peer_ingress(&d.refusal.client),
+                )
+                .1
+                .mac;
                 (mac, mac.map(|m| crate::neighbours::format_mac(&m)))
             }
             Some(rt) => {
@@ -400,7 +406,7 @@ mod tests {
     fn refusal(client: &str) -> Refusal {
         Refusal {
             transport: Transport::Dot,
-            client: ip(client),
+            client: SocketAddr::new(ip(client), 0),
             sni: None,
             offered: tls_offered::TLS12,
         }
@@ -444,7 +450,7 @@ mod tests {
         // After the hour: one event for the two counted and this one, naming the latest address.
         let late = r.note(&dot, tablet.clone(), refusal("fd00::9"), t0 + REFUSAL_EVERY);
         assert_eq!(counts(&late), [(3, 0)]);
-        assert_eq!(late[0].refusal.client, ip("fd00::9"));
+        assert_eq!(late[0].refusal.client.ip(), ip("fd00::9"));
         assert!(
             r.note(
                 &dot,

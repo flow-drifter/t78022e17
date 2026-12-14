@@ -484,18 +484,20 @@ fn device_addrs(neighbours: &Neighbours, key: &DeviceKey, src: IpAddr) -> Vec<Ip
     v
 }
 
-/// Whether a device other than `key` holds `ip`: a neighbour entry for another MAC, on any link.
-/// An IP allow's firewall pair matches the source address on every link, so it must not name an
-/// address another device has, such as the same address on an overlapping network or one reused
-/// since. A device known by its address alone (routed, no MAC seen) has none once a MAC holds it.
+/// An IP grant is scoped to the device's unique link. A different MAC
+/// on another link does not own that grant. Without a verified MAC we
+/// cannot grant access to an address held by any neighbour.
 fn held_by_other(snap: &crate::neighbours::NeighbourMap, key: &DeviceKey, ip: IpAddr) -> bool {
     let mine = match key {
         DeviceKey::Mac(m) => Some(*m),
         DeviceKey::Addr(_) => None,
     };
     let ip = ip.to_canonical();
-    snap.links_of(&ip).iter().any(|&(_, m)| Some(m) != mine)
-        || snap.by_ip.get(&ip).is_some_and(|m| Some(*m) != mine)
+    let links = snap.links_of(&ip);
+    if links.is_empty() {
+        return snap.by_ip.get(&ip).is_some_and(|m| Some(*m) != mine);
+    }
+    links.iter().filter(|(_, m)| Some(*m) == mine).count() != 1
 }
 
 /// The device `src` is under `rt`: on an integrated edge (#729) only its MAC verified on its
@@ -966,11 +968,7 @@ impl Bypass {
                         return r;
                     }
                 };
-                let charge = edge
-                    .dns
-                    .listeners
-                    .shares
-                    .body(crate::dns::listeners::share::source_key(edge, src));
+                let charge = edge.dns.listeners.shares.body(key.clone());
                 let (body, charge) = match read_body(req, charge).await {
                     Ok(b) => b,
                     Err(r) => return refusal_response(&r),
@@ -1551,8 +1549,12 @@ impl Bypass {
                                     Some(i),
                                 ));
                             }
-                            // The pair would match the source address on every link.
-                            if !addrs.contains(&src.to_canonical()) {
+                            // Standalone identification can use the aggregate neighbour
+                            // entry. Only a verified ingress can disambiguate a shared address.
+                            let shared = edge.neighbours.snapshot().links_of(&src.to_canonical()).len() > 1;
+                            if !addrs.contains(&src.to_canonical())
+                                || (shared && !crate::dns::assigned::integrated(rt))
+                            {
                                 return Err(Refusal::new(
                                     StatusCode::FORBIDDEN,
                                     "forbidden",
@@ -1560,7 +1562,7 @@ impl Bypass {
                                     Some(i),
                                 ));
                             }
-                            if !edge.fw.ip_blocked(&addrs, ip) {
+                            if !edge.fw.ip_blocked_for(&addrs, ip, device.mac) {
                                 return Err(Refusal::new(
                                     StatusCode::CONFLICT,
                                     "not_blocked",
@@ -3588,9 +3590,14 @@ impl RecentBlocks for RingHook {
         } else if query.qtype == rtype::PTR
             && let Some(ip) = reverse_ip(&qn.labels().collect::<Vec<_>>())
             && allowable_ip(ip, &self.interfaces)
-            && self
-                .fw
-                .ip_blocked(&device_addrs(&self.neighbours, device, client), ip)
+            && self.fw.ip_blocked_for(
+                &device_addrs(&self.neighbours, device, client),
+                ip,
+                match device {
+                    DeviceKey::Mac(m) => Some(*m),
+                    _ => None,
+                },
+            )
         {
             // Only an IP a `PATCH` would accept (edge.md §12): the extension then never shows a
             // firewall block page for a loopback, multicast or edge address it can't lift.
@@ -4121,8 +4128,7 @@ pub(crate) mod tests {
         assert_eq!((err.code, err.index), ("not_blocked", Some(0)));
     }
 
-    /// An address another device holds on another link (overlapping networks) gets no IP
-    /// allow: its firewall pair would match that device too.
+    /// Standalone requests without verified ingress cannot distinguish overlapping addresses.
     #[tokio::test]
     async fn an_address_another_device_holds_on_another_link_gets_no_ip_allow() {
         let cfg = test_bypass_cfg(true, false);

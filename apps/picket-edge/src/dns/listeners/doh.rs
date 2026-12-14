@@ -482,7 +482,7 @@ async fn read_body(edge: &Edge, req: Request<Incoming>, peer: SocketAddr) -> Res
     if declared.is_some_and(|n| n > MAX_MSG as u64) {
         return Err(StatusCode::PAYLOAD_TOO_LARGE);
     }
-    let key = super::share::source_key(edge, peer.ip());
+    let key = super::share::source_key(edge, peer);
     let mut charge = edge.dns.listeners.shares.body(key);
     let mut msg = match declared {
         Some(n) => {

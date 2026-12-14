@@ -138,7 +138,7 @@ pub fn admit_conn(
     if !interface_ok(edge, &sp, local) {
         return None;
     }
-    let key = super::share::source_key(edge, peer.ip());
+    let key = super::share::source_key(edge, peer);
     let Some(share) = edge.dns.listeners.shares.connect(key) else {
         edge.metrics.rejected.fetch_add(1, Relaxed);
         return None;

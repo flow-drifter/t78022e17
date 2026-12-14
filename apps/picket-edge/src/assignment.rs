@@ -232,15 +232,26 @@ impl Assignments {
         synced: bool,
         now: Now,
     ) -> Result<Arc<Held>, &'static str> {
-        let h = self.held().ok_or(refusal::MISSING)?;
+        self.checked(site, config, synced, now).map_err(|(why, _)| why)
+    }
+
+    /// Keep the exact expired lease with the refusal for query evidence.
+    pub(crate) fn checked(
+        &self,
+        site: Option<&str>,
+        config: Option<&str>,
+        synced: bool,
+        now: Now,
+    ) -> Result<Arc<Held>, (&'static str, Option<Arc<Held>>)> {
+        let h = self.held().ok_or((refusal::MISSING, None))?;
         if site != Some(h.assignment.site.as_str()) || !h.paired.grants_under(config) {
-            return Err(refusal::MISSING);
+            return Err((refusal::MISSING, None));
         }
         if !synced || now.wall.saturating_add(MAX_SKEW_S) < h.lease.observed_at {
-            return Err(refusal::UNVERIFIABLE);
+            return Err((refusal::UNVERIFIABLE, None));
         }
         if self.observe(now) >= h.lease.expires_at {
-            return Err(refusal::EXPIRED);
+            return Err((refusal::EXPIRED, Some(h)));
         }
         Ok(h)
     }

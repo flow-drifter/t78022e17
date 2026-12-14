@@ -2742,6 +2742,10 @@ impl FwClient {
     /// a (client, IP) nor a global entry for it. A device with no address in `ip`'s family has
     /// nothing an allow could lift (#134 item 84).
     pub fn ip_blocked(&self, clients: &[IpAddr], ip: IpAddr) -> bool {
+        self.ip_blocked_for(clients, ip, None)
+    }
+
+    pub(crate) fn ip_blocked_for(&self, clients: &[IpAddr], ip: IpAddr, mac: Option<Mac>) -> bool {
         let v = self.view.load();
         let ip = ip.to_canonical();
         let now = self.now_s();
@@ -2763,7 +2767,7 @@ impl FwClient {
             .any(|client| {
                 // The interface the address is verified on decides both whether the rules apply
                 // and which entry counts; where that can't be told, any the address holds.
-                let scope = self.scope_of(&v, client, None, None);
+                let scope = self.scope_of(&v, client, mac, None);
                 let Some(iface) = self.enforced_path(&v, scope) else {
                     return false;
                 };
@@ -2776,9 +2780,12 @@ impl FwClient {
                         Scope::Unprotected | Scope::Ambiguous => None,
                     },
                 };
-                let held = sh
-                    .keys_from(&client)
-                    .any(|k| pair.covers(&k) && sh.live(&k, now).is_some());
+                let held = if pair.ingress.is_some() {
+                    sh.live(&pair, now).is_some()
+                } else {
+                    sh.keys_from(&client)
+                        .any(|k| pair.covers(&k) && sh.live(&k, now).is_some())
+                };
                 !self.open_dst(&v, &iface, ip, false) && !held
             })
     }
@@ -4275,7 +4282,14 @@ impl FwClient {
                 }
                 let exp = now + u64::from(t).min(cap);
                 let owner_text = k.src.map(|s| s.to_string()).unwrap_or_default();
-                let mac = k.src.and_then(|s| self.neighbours.mac_of(&s));
+                let mac = k.src.and_then(|src| {
+                    let nb = self.neighbours.snapshot();
+                    if k.ingress.is_some() && !nb.links_of(&src).is_empty() {
+                        nb.mac_on(self.key_link(&k)?, &src)
+                    } else {
+                        nb.by_ip.get(&src).copied()
+                    }
+                });
                 let owner = match mac {
                     Some(m) => {
                         sh.grant(m, k.set, k.dst, exp);

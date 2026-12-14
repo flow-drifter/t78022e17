@@ -1884,7 +1884,7 @@ async fn the_gateways_own_answers_are_its_only_grants() {
         edge.gateway.status()
     );
     let chain = h.b.rules(Family::V4, "UBIOS_LOCAL_WAN_USER");
-    assert!(chain.iter().any(|r| r == "-j PICKET-GW"), "{chain:#?}");
+    assert!(chain.iter().any(|r| r == "-o eth4 -j PICKET-GW"), "{chain:#?}");
     let gw = h.b.rules(Family::V4, "PICKET-GW");
     let core = env.core.url();
     let (core_ip, core_port) = core.trim_start_matches("https://").rsplit_once(':').unwrap();

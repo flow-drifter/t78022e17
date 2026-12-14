@@ -336,6 +336,8 @@ async fn ip_allows_on_a_shared_address_are_granted_and_revoked_per_link() {
     c.neighbours.replace_on(&[(ip, A, BR0), (ip, B, BR10)]);
     c.neighbour_event(NeighbourEvent::Gained { mac: B, ip });
     let ka = grant(&c, &mut rx, A, ip, dst).await.unwrap();
+    assert!(!c.ip_blocked_for(&[ip], dst, Some(A)));
+    assert!(c.ip_blocked_for(&[ip], dst, Some(B)));
     let kb = grant(&c, &mut rx, B, ip, dst).await.unwrap();
     assert_eq!(ka, vec![key("192.0.2.50", "8.8.4.4", "br0")]);
     assert_eq!(kb, vec![key("192.0.2.50", "8.8.4.4", "br10")]);

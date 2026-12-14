@@ -14,7 +14,7 @@
 
 use std::collections::HashMap;
 use std::hash::BuildHasher;
-use std::net::IpAddr;
+use std::net::SocketAddr;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 
@@ -179,10 +179,12 @@ impl Drop for BodyCharge {
 
 /// The source a peer address is: the device the pipeline would key it by under the active
 /// config, else the address itself.
-pub fn source_key(edge: &Edge, ip: IpAddr) -> DeviceKey {
-    let ip = ip.to_canonical();
+pub fn source_key(edge: &Edge, peer: SocketAddr) -> DeviceKey {
+    let ip = peer.ip().to_canonical();
     match edge.active().dns.as_ref() {
-        Some(rt) if crate::dns::assigned::integrated(rt) => crate::dns::assigned::identity(edge, ip, None).2,
+        Some(rt) if crate::dns::assigned::integrated(rt) => {
+            crate::dns::assigned::identity(edge, ip, crate::dns::assigned::peer_ingress(&peer)).2
+        }
         Some(rt) => rt.device(ip, edge.neighbours.mac_of(&ip)).key(),
         None => DeviceKey::Addr(ip),
     }
@@ -191,6 +193,7 @@ pub fn source_key(edge: &Edge, ip: IpAddr) -> DeviceKey {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::net::IpAddr;
 
     fn k(n: u8) -> DeviceKey {
         DeviceKey::Addr(IpAddr::from([192, 168, 1, n]))

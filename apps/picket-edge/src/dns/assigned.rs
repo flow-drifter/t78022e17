@@ -572,23 +572,24 @@ pub fn resolve_arrived(
         tags: Tags::None,
     };
     let site = rt.config.unifi.site.as_deref();
-    let held = match edge
-        .assignment
-        .usable(site, config, edge.clock.synced(), crate::assignment::Now::read())
-    {
-        Ok(h) => h,
-        Err(why) => {
-            let expired = why == refusal::EXPIRED;
-            out.refusal = Some(if expired {
-                Refusal::AssignmentExpired
-            } else {
-                Refusal::AssignmentMissing
-            });
-            // The record names the assignment whose lease ended (never another site's).
-            out.held = edge.assignment.held().filter(|_| expired);
-            return out;
-        }
-    };
+    let held =
+        match edge
+            .assignment
+            .checked(site, config, edge.clock.synced(), crate::assignment::Now::read())
+        {
+            Ok(h) => h,
+            Err((why, evidence)) => {
+                let expired = why == refusal::EXPIRED;
+                out.refusal = Some(if expired {
+                    Refusal::AssignmentExpired
+                } else {
+                    Refusal::AssignmentMissing
+                });
+                // The record names the assignment whose lease ended (never another site's).
+                out.held = evidence;
+                return out;
+            }
+        };
     let Some(table) = snap.fresh_table() else {
         edge.dns.interfaces.ask_refresh();
         out.refusal = Some(Refusal::UnknownNetwork);
