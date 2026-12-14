@@ -34,7 +34,7 @@ function Preflight({ report }: { report?: GatewayStatus | null }) {
     {watch && !!watch.endpoints?.length && <>
       <p>Management checks · <SafeText>{watch.endpoints.join(", ")}</SafeText></p>
       <p>Last success · {formatTime(watch.last_ok_ms)} · Consecutive failures · {watch.failures ?? 0}</p>
-      {watch.rolled_back_ms != null && <p>Rolled back · {formatTime(watch.rolled_back_ms)}</p>}
+      {watch.rolled_back_ms != null && <p>Rollback triggered · {formatTime(watch.rolled_back_ms)}</p>}
     </>}
   </div>;
 }
@@ -52,7 +52,8 @@ export function GatewayPolicy({ edge, site }: { edge: string; site: string }) {
   return <section className="space-y-3 border-t pt-4">
     <h3 className="font-medium">Gateway destination access</h3>
     <p className="text-small">This affects the gateway’s own connections on edge <SafeText>{edge}</SafeText>. Set client access in Networks.</p>
-    {unsupported ? <p role="status" className="text-small"><SafeText>{unsupported}</SafeText></p> : <Preflight report={report} />}
+    {unsupported && <p role="status" className="text-small"><SafeText>{unsupported}</SafeText></p>}
+    {(!unsupported || report?.state === "unavailable" || report?.state === "off") && <Preflight report={report} />}
     <GatewayEditor key={JSON.stringify([edge, view.revision, view.stored])} edge={edge} view={view}
       unsupported={!!unsupported} ready={report?.state === "monitoring" || report?.state === "enforcing"} />
   </section>;
@@ -76,7 +77,8 @@ function GatewayEditor({ edge, view, ready, unsupported }: { edge: string; view:
     return { body: { ...intent, unifi: { ...intent.unifi, gateway } }, revision: now.revision };
   }));
   const disabled = (v: GatewayMode) => (unsupported && v !== "off") || (v === "enforce" && !ready);
-  const blocked = save.isPending || invalid || endpoints.length > 16 || disabled(mode);
+  const endpointLimit = mode === "off" ? 16 : 15;
+  const blocked = save.isPending || invalid || endpoints.length > endpointLimit || disabled(mode);
   return <div className="space-y-3">
     <Field label="Gateway mode" help={unsupported ? "Leave this set to Off." : "Monitor counts misses. Enforce requires a verified gateway block on each uplink and a reachable management endpoint."}>
       {(c) => <IdSelect {...c} value={mode} options={choices.map((v) => ({ value: v, label: modes[v], disabled: disabled(v) }))}
@@ -84,7 +86,7 @@ function GatewayEditor({ edge, view, ready, unsupported }: { edge: string; view:
     </Field>
     {!unsupported && !ready && <p className="text-small">Run Monitor and check both families before enabling Enforce.</p>}
     <Field label="Additional management endpoints" help="The watchdog also checks Core. Enter one TCP address and port per line, such as [2001:db8::1]:443."
-      error={endpoints.length > 16 ? "Enter at most 16 endpoints." : undefined}>
+      error={endpoints.length > endpointLimit ? `Enter at most ${endpointLimit} additional endpoints.` : undefined}>
       {(c) => <Textarea {...c} value={management} rows={2} onChange={(e) => setManagement(e.target.value)} />}
     </Field>
     {!unsupported && <p className="text-small">Protect any additional destinations needed for updates and remote management before switching to Enforce.</p>}

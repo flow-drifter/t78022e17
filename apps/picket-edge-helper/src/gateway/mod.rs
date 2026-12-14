@@ -425,7 +425,7 @@ impl Driver {
                         }
                         status.families.push(fp.status);
                     }
-                    status.reasons.push(format!("rolled back: {reason}"));
+                    status.reasons.push(format!("rollback triggered: {reason}"));
                 }
             }
         } else {
@@ -464,7 +464,7 @@ impl Driver {
         if let Some(l) = &self.latch
             && req.mode == GatewayMode::Enforce
         {
-            status.reasons.push(format!("rolled back: {}", l.reason));
+            status.reasons.push(format!("rollback triggered: {}", l.reason));
             mode = GatewayMode::Off;
         }
         if mode == GatewayMode::Enforce && !self.armed {
@@ -545,13 +545,14 @@ impl Driver {
                 ),
             });
         }
-        status.state = if self.latch.is_some() && !explicit_off && req.mode != GatewayMode::Monitor {
+        status.state = if !cleanup.is_empty() {
+            state::UNAVAILABLE
+        } else if self.latch.is_some() && !explicit_off && req.mode != GatewayMode::Monitor {
             state::ROLLED_BACK
         } else {
             match req.mode {
                 // Off only once nothing of Picket's can be left in the gateway's path.
-                GatewayMode::Off if cleanup.is_empty() => state::OFF,
-                GatewayMode::Off => state::UNAVAILABLE,
+                GatewayMode::Off => state::OFF,
                 _ if !verified || mode != req.mode || !allow => state::UNAVAILABLE,
                 GatewayMode::Monitor => state::MONITORING,
                 GatewayMode::Enforce => state::ENFORCING,

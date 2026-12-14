@@ -45,14 +45,9 @@ pub const BYPASS: &str = "PICKET-DNSBYPASS";
 /// The DNSFILTER check reads the nat table at least this often even without a redirect
 /// (edge-unifi.md §7: "at start and every minute").
 const NAT_CHECK: Duration = Duration::from_secs(60);
-/// The redirect check reuses the gateway's addresses (`ip -j addr`) this long, so the 2 s check
-/// doesn't run `ip` every time…
+/// Filter-only passes can reuse recent source subnet observations.
 const ADDR_TTL: Duration = Duration::from_secs(60);
-/// …but reads them again first, at most this often, when they would report a redirect
-/// missing (the gateway may have been renumbered and the rule with it).
-const ADDR_RETRY: Duration = Duration::from_secs(10);
-/// Addresses older than this (every read since has failed) prove no redirect: the gateway may
-/// have been renumbered.
+/// After this long without a successful read even a filter-only pass loses its source proof.
 const ADDR_MAX_AGE: Duration = Duration::from_secs(180);
 
 /// One of Picket's sets (edge-firewall.md §2).
@@ -748,20 +743,9 @@ impl<B: Backend> Engine<B> {
             self.redirect_cov.clear();
             return;
         }
-        // Addresses read earlier in this pass (for the filter table's scopes) are fresh enough.
-        let age = |a: &Option<(Duration, Vec<IfAddr>)>| a.as_ref().map(|(t, _)| now.saturating_sub(*t));
-        let fresh = age(&self.addrs) == Some(Duration::ZERO);
-        let read_now = ((force && !fresh) || age(&self.addrs).is_none_or(|a| a >= ADDR_TTL))
-            && self.read_addrs(now, pending);
+        // A positive result can retire a working listener. Never use the
+        // filter cache to prove a wildcard DNAT target is still local.
         let mut cov = self.redirect_check(&tables, &checks, now);
-        if !read_now
-            && !fresh
-            && cov.values().any(|m| m.values().any(|ok| !*ok))
-            && age(&self.addrs).is_some_and(|a| a >= ADDR_RETRY)
-            && self.read_addrs(now, pending)
-        {
-            cov = self.redirect_check(&tables, &checks, now);
-        }
         let any_v6 = checks.iter().any(|r| r.ipv6);
         for f in Family::BOTH {
             if f == Family::V6 && !any_v6 {
@@ -798,15 +782,14 @@ impl<B: Backend> Engine<B> {
         }
     }
 
-    /// Per family checked: each redirect interface and whether its redirect is proven, by the
-    /// cached addresses. None while those are unknown or older than [`ADDR_MAX_AGE`].
+    /// Redirects need addresses read during this very pass.
     fn redirect_check(
         &self,
         tables: &[(Family, Table)],
         checks: &[RedirectCheck],
         now: Duration,
     ) -> BTreeMap<Family, BTreeMap<String, bool>> {
-        let Some(addrs) = self.fresh_addrs(now) else {
+        let Some((_, addrs)) = self.addrs.as_ref().filter(|(at, _)| *at == now) else {
             return BTreeMap::new();
         };
         let mut out: BTreeMap<Family, BTreeMap<String, bool>> = BTreeMap::new();
@@ -1275,7 +1258,12 @@ impl<B: Backend> Engine<B> {
         // subnets, so the addresses come first.
         let dns6 = self.desired.dns6_interfaces();
         let interfaces = self.desired.interfaces.clone();
-        if interfaces.iter().any(|(_, m)| *m != FwMode::Off) || !dns6.is_empty() {
+        if !self.desired.redirect.is_empty() {
+            // A single address query covers both families and the filter scopes.
+            if !self.read_addrs(now, &mut rep.pending) {
+                self.addrs = None;
+            }
+        } else if interfaces.iter().any(|(_, m)| *m != FwMode::Off) || !dns6.is_empty() {
             self.ensure_addrs(now, mode != Mode::Reassert, &mut rep.pending);
         }
         for f in Family::BOTH {

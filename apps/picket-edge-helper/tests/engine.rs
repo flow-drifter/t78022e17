@@ -1071,33 +1071,20 @@ fn nat_read_failure_is_pending_but_not_a_rules_problem() {
 }
 
 #[test]
-fn gateway_addresses_that_cant_be_read_for_long_prove_no_redirect() {
+fn a_failed_address_read_immediately_withholds_redirect_proof() {
     let mut g = unifi("filter-block-all-reject.rules");
     g.b.set_table(Family::V4, TableName::Nat, &fx("nat-redirect-present.rules"));
     g.b.set_table(Family::V6, TableName::Nat, &fx("nat6-redirect-present.rules"));
     let mut r = lan();
     r.redirect = vec![redirect(true)];
     assert!(g.apply(&r).conditions.redirect_missing.is_empty());
-    // The address reads fail: the last ones still serve for a while…
     g.b.st().addr_fail = true;
-    g.b.advance(Duration::from_secs(120));
+    g.b.advance(Duration::from_secs(2));
     let rep = g.e.pass(Mode::Reassert);
-    assert!(rep.conditions.redirect_missing.is_empty(), "{:?}", rep.conditions);
-    assert!(
-        rep.pending.contains(&"addresses:exec_timeout".to_string()),
-        "{:?}",
-        rep.pending
-    );
-    // …but past three minutes the gateway may have been renumbered: nothing is proven.
-    g.b.advance(Duration::from_secs(70));
-    let rep = g.e.pass(Mode::Reassert);
+    assert!(rep.pending.contains(&"addresses:exec_timeout".to_string()));
     assert_eq!(rep.conditions.redirect_missing, vec!["ipv4", "ipv6"]);
     for d in &rep.conditions.dns_coverage {
-        assert_eq!(
-            d.reason.as_deref(),
-            Some("the gateway's addresses can't be read (the last read is 190 s old)"),
-            "{d:?}"
-        );
+        assert_eq!(d.reason.as_deref(), Some("the gateway's addresses can't be read"));
     }
     g.b.st().addr_fail = false;
     g.b.advance(Duration::from_secs(10));
@@ -1290,7 +1277,7 @@ fn disable_removes_the_ipv6_dns_reject_too() {
 }
 
 #[test]
-fn gateway_addresses_are_cached_between_redirect_checks() {
+fn a_wildcard_redirect_loses_coverage_when_its_target_leaves_the_gateway() {
     let mut g = unifi("filter-block-all-reject.rules");
     g.b.set_table(Family::V4, TableName::Nat, &fx("nat-redirect-present.rules"));
     g.b.set_table(Family::V6, TableName::Nat, &fx("nat6-redirect-present.rules"));
@@ -1298,34 +1285,18 @@ fn gateway_addresses_are_cached_between_redirect_checks() {
     r.redirect = vec![redirect(true)];
     assert!(g.apply(&r).conditions.redirect_missing.is_empty());
     let reads = g.b.st().addr_reads;
-    // The 2 s checks reuse the addresses for a minute.
-    for _ in 0..20 {
-        g.b.advance(Duration::from_secs(2));
-        assert!(g.e.pass(Mode::Reassert).conditions.redirect_missing.is_empty());
-    }
-    assert_eq!(g.b.st().addr_reads, reads);
-    g.b.advance(Duration::from_secs(25));
-    g.e.pass(Mode::Reassert);
-    assert_eq!(g.b.st().addr_reads, reads + 1, "re-read after a minute");
-    // The gateway is renumbered and the rule follows: the stale addresses would call it
-    // missing, so they are read again before the redirect is reported.
-    let nat = fx("nat-redirect-present.rules").replace("192.0.2.1:", "192.0.2.254:");
-    g.b.set_table(Family::V4, TableName::Nat, &nat);
     for a in g.b.st().addrs.iter_mut() {
         if a.addr == ip("192.0.2.1") {
             a.addr = ip("192.0.2.254");
         }
     }
-    g.b.advance(Duration::from_secs(12));
-    let rep = g.e.pass(Mode::Reassert);
-    assert!(rep.conditions.redirect_missing.is_empty(), "{:?}", rep.conditions);
-    assert_eq!(g.b.st().addr_reads, reads + 2);
-    // A rule that is really gone doesn't make every 2 s check re-read them.
-    g.b.set_table(Family::V4, TableName::Nat, &fx("nat-redirect-missing.rules"));
-    for _ in 0..4 {
-        g.b.advance(Duration::from_secs(2));
-        assert_eq!(g.e.pass(Mode::Reassert).conditions.redirect_missing, vec!["ipv4"]);
-    }
+    g.b.advance(Duration::from_secs(2));
+    assert_eq!(g.e.pass(Mode::Reassert).conditions.redirect_missing, vec!["ipv4"]);
+    assert_eq!(g.b.st().addr_reads, reads + 1);
+    let nat = fx("nat-redirect-present.rules").replace("192.0.2.1:", "192.0.2.254:");
+    g.b.set_table(Family::V4, TableName::Nat, &nat);
+    g.b.advance(Duration::from_secs(2));
+    assert!(g.e.pass(Mode::Reassert).conditions.redirect_missing.is_empty());
     assert_eq!(g.b.st().addr_reads, reads + 2);
 }
 

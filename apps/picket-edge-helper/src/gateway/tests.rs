@@ -476,7 +476,8 @@ fn a_rollback_whose_removal_fails_says_so() {
         // The watchdog's own removal of the IPv4 rules fails.
         b.st().restore_errors.push_back(ExecError::Timeout);
     });
-    assert_eq!(s.state, state::ROLLED_BACK, "{s:#?}");
+    assert_eq!(s.state, state::UNAVAILABLE, "{s:#?}");
+    assert!(s.watchdog.rolled_back_ms.is_some());
     assert!(
         s.reasons.iter().any(|r| r.contains("isn't confirmed in ipv4")),
         "{:?}",

@@ -169,9 +169,11 @@ or a temporary switch to Off cannot re-arm Enforce.
 
 The edge sends the setting's protected destinations and management endpoints
 together with the built-in ones (Core, upstreams, proxies, the controller,
-time). More than 256 destinations or 16 endpoints in all can't be carried
-whole: Core refuses such a setting, and the edge still asks for Off and reports
-Enforce `unavailable` if one reaches it.
+time). Core reserves one of the 16 management endpoints for itself.
+Monitor and Enforce allow up to 15 additional endpoints. Core also checks
+that the combined list fits 256 protected destinations, reserving space for
+the controller. A request that exceeds either limit at the edge leaves
+the helper Off and reports the requested mode as `unavailable`.
 
 A rollback only removes what Picket added. It cannot remove a UniFi block, so
 whether the gateway regains management then depends on UniFi's rules alone.
@@ -190,8 +192,8 @@ heartbeat carry:
 
 `off` and `rolled_back` mean the helper read both families back without
 Picket's rules. While a removal isn't confirmed (a table can't be read or
-written), Off reports `unavailable` and a rollback says so in its reasons; the
-helper retries at every pass.
+written), both report `unavailable`. The watchdog timestamp records when a
+rollback started. The helper retries each pass until cleanup is confirmed.
 
 Under Enforce, the condition `gateway_destination` (key `unavailable` or
 `rolled_back`) raises the alert `edge_gateway_destination` at once, and so does

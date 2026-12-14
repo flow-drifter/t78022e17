@@ -2048,7 +2048,14 @@ async fn a_restarted_edge_takes_back_an_enforce_its_helper_still_holds() {
         "{:?}",
         h.shared.gateway.request()
     );
-    assert!(env.edge().gateway.status().is_none());
+    assert!(
+        wait_until(T, || env
+            .edge()
+            .gateway
+            .status()
+            .is_some_and(|s| s.state == "off"))
+        .await
+    );
     assert!(!env.edge().gateway.granting());
     env.r.shutdown().await;
 }
@@ -2102,7 +2109,13 @@ async fn an_off_the_helper_cannot_confirm_is_reported_until_it_can() {
             .is_set("gateway_destination", Some("unavailable")))
         .await
     );
-    assert!(wait_until(long, || edge.gateway.status().is_none()).await);
+    assert!(
+        wait_until(long, || edge
+            .gateway
+            .status()
+            .is_some_and(|s| s.state == state::OFF))
+        .await
+    );
     assert_eq!(h.shared.gateway.status().state, state::OFF);
     env.r.shutdown().await;
 }

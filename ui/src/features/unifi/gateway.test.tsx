@@ -71,6 +71,23 @@ describe("gateway destination access", () => {
     expect(sheet.getByRole("button", { name: "Review gateway changes" })).toBeEnabled();
   });
 
+  it("shows pending cleanup even when this release cannot apply a gateway policy", async () => {
+    setup({ ...ready, mode: "off", state: "unavailable" }, true, "Gateway Monitor and Enforce are unsupported.");
+    const { sheet } = await open();
+    expect(await sheet.findByText(/Monitor and Enforce are unsupported/)).toBeVisible();
+    expect(await sheet.findByText(/Gateway preflight/)).toHaveTextContent("Gateway preflight · unavailable");
+  });
+
+  it("reserves the management check for Core when enabling a mode", async () => {
+    setup(ready);
+    const { sheet, user } = await open();
+    const addresses = Array.from({ length: 16 }, (_, i) => `192.0.2.${i + 1}:443`);
+    await user.click(sheet.getByLabelText("Additional management endpoints"));
+    await user.paste(addresses.join("\n"));
+    expect(sheet.getByText("Enter at most 15 additional endpoints.")).toBeVisible();
+    expect(sheet.getByRole("button", { name: "Review gateway changes" })).toBeDisabled();
+  });
+
   it("ignores the last preflight on an offline edge", async () => {
     setup(ready, false);
     const { sheet, mode, user } = await open();

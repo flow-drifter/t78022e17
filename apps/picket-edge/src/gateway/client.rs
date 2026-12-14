@@ -53,12 +53,13 @@ pub struct GatewayClient {
     status: ArcSwapOption<GatewayStatus>,
     /// The mode last asked of the helper.
     mode: AtomicU8,
-    conn: tokio::sync::Mutex<Option<Conn>>,
+    // Waiting for a preflight must not consume the grant deadline.
+    control: tokio::sync::Mutex<Option<Conn>>,
+    grants: tokio::sync::Mutex<Option<Conn>>,
 }
 
 impl GatewayClient {
-    /// The preflight as the helper last reported it; none while mode is off and nothing was
-    /// asked.
+    /// The last preflight, including a confirmed removal. Silence never proves Off.
     pub fn status(&self) -> Option<Arc<GatewayStatus>> {
         self.status.load_full()
     }
@@ -75,7 +76,12 @@ impl GatewayClient {
         k: &str,
         req: &Req,
     ) -> Result<Resp, ConnError> {
-        let mut g = self.conn.lock().await;
+        let socket = if k == kind::GATEWAY {
+            &self.control
+        } else {
+            &self.grants
+        };
+        let mut g = socket.lock().await;
         if g.is_none() {
             *g = Some(Conn::connect(&edge.fw.tuning.socket, CONNECT).await?);
         }
@@ -185,22 +191,29 @@ pub async fn run(edge: Arc<Edge>) -> anyhow::Result<()> {
                         let off_confirmed = s.state == state::OFF;
                         asked = req.mode != GatewayMode::Off || !off_confirmed;
                         gw.mode.store(mode_byte(req.mode), Relaxed);
-                        let s = match refused {
-                            Some(why) => GatewayStatus {
-                                mode,
-                                state: state::UNAVAILABLE.into(),
-                                reasons: vec![why],
-                                ..s
-                            },
-                            None => s,
-                        };
+                        let mut s = s;
+                        if let Some(why) = refused {
+                            s.mode = mode;
+                            s.state = state::UNAVAILABLE.into();
+                            s.reasons.push(why);
+                        }
                         report(&edge, mode, Some(&s), None);
-                        gw.status
-                            .store((mode != GatewayMode::Off || !off_confirmed).then(|| Arc::new(s)));
+                        gw.status.store(Some(Arc::new(s)));
+                    }
+                    Err(e) if req.mode == GatewayMode::Off && gw.status().is_some() => {
+                        // Losing the reply cannot confirm a previously failed removal.
+                        asked = true;
+                        let status = GatewayStatus {
+                            mode,
+                            state: state::UNAVAILABLE.into(),
+                            reasons: vec![format!("Gateway rule removal is unconfirmed: {e}")],
+                            ..Default::default()
+                        };
+                        report(&edge, mode, Some(&status), None);
+                        gw.status.store(Some(Arc::new(status)));
                     }
                     Err(e) => {
-                        let e = e.to_string();
-                        report(&edge, mode, None, Some(&e));
+                        report(&edge, mode, None, Some(&e.to_string()));
                         gw.status.store(None);
                     }
                 }
