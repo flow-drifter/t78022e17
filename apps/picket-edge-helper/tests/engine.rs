@@ -2022,3 +2022,88 @@ fn the_local_dns_bypass_skips_every_redirect_until_off() {
         );
     }
 }
+
+/// `dns-bypass off` whose removal fails in one family is retried at the very next pass, not a
+/// minute later, even with no redirect to check.
+#[test]
+fn a_failed_bypass_removal_is_retried_at_the_next_pass() {
+    let mut g = unifi("filter-block-all-reject.rules");
+    g.b.set_table(Family::V4, TableName::Nat, &fx("nat-redirect-present.rules"));
+    g.b.set_table(Family::V6, TableName::Nat, &fx("nat6-redirect-present.rules"));
+    g.apply(&lan());
+    g.e.dns_bypass(true);
+    let has_bypass = |g: &Env, f: Family| {
+        g.b.table(f, TableName::Nat)
+            .chains
+            .iter()
+            .any(|c| c.name == "PICKET-DNSBYPASS" || c.rules.iter().any(|r| r.0.contains("DNSBYPASS")))
+    };
+    assert!(has_bypass(&g, Family::V4) && has_bypass(&g, Family::V6));
+    // Every nat restore of this pass fails.
+    for _ in 0..2 {
+        g.b.st().restore_errors.push_back(ExecError::Timeout);
+    }
+    let a = g.e.dns_bypass(false);
+    assert!(
+        a.pending.iter().any(|p| p.starts_with("bypass")),
+        "{:?}",
+        a.pending
+    );
+    assert!(has_bypass(&g, Family::V4) || has_bypass(&g, Family::V6));
+    g.e.pass(Mode::Reassert);
+    assert!(!has_bypass(&g, Family::V4) && !has_bypass(&g, Family::V6));
+}
+
+/// While the bypass is wanted, a redirect read back in place (the bypass couldn't be put first)
+/// is never reported as coverage.
+#[test]
+fn no_redirect_is_reported_while_the_bypass_is_wanted() {
+    let mut g = unifi("filter-block-all-reject.rules");
+    g.b.set_table(Family::V4, TableName::Nat, &fx("nat-redirect-present.rules"));
+    g.b.set_table(Family::V6, TableName::Nat, &fx("nat6-redirect-present.rules"));
+    let mut r = lan();
+    r.redirect = vec![redirect(true)];
+    assert!(g.apply(&r).conditions.redirect_missing.is_empty());
+    for _ in 0..2 {
+        g.b.st().restore_errors.push_back(ExecError::Timeout);
+    }
+    let a = g.e.dns_bypass(true);
+    assert!(
+        a.pending.iter().any(|p| p.starts_with("bypass")),
+        "{:?}",
+        a.pending
+    );
+    assert!(
+        a.conditions
+            .dns_coverage
+            .iter()
+            .all(|d| d.coverage == "missing" && d.reason.as_deref().is_some_and(|w| w.contains("bypass"))),
+        "{:?}",
+        a.conditions.dns_coverage
+    );
+}
+
+/// A network with a redirect but no destination mode still gets its IPv6 DNS reject proven
+/// against its own sources: the scopes the proof walks hold its subnets too.
+#[test]
+fn a_redirect_only_network_gets_its_ipv6_reject_proven() {
+    let mut g = unifi("filter-block-all-reject.rules");
+    g.b.set_table(
+        Family::V6,
+        TableName::Filter,
+        &fx("filter6-block-all-reject.rules"),
+    );
+    g.b.set_table(Family::V4, TableName::Nat, &fx("nat-redirect-present.rules"));
+    let mut r = req(&[("br0", FwMode::Enforce)]);
+    r.redirect = vec![picket_api::helper::RedirectCheck {
+        interfaces: vec!["br10".into()],
+        ..redirect(false)
+    }];
+    let c = g.apply(&r).conditions;
+    let d = c
+        .dns_coverage
+        .iter()
+        .find(|d| d.interface == "br10" && d.family == "ipv6")
+        .unwrap();
+    assert_eq!(d.coverage, "reject", "{d:?}");
+}

@@ -82,9 +82,22 @@ impl Watchdog {
     }
 }
 
-/// Whether any of `endpoints` answers.
+/// Whether any of `endpoints` answers. They are tried at once, each on a thread of its own, so
+/// one check takes one probe's timeout however many endpoints there are (at most
+/// `MAX_MANAGEMENT`), not their sum.
 pub fn any_reachable(p: &dyn Prober, endpoints: &[SocketAddr]) -> bool {
-    endpoints.iter().any(|e| p.reachable(*e))
+    match endpoints {
+        [] => false,
+        [e] => p.reachable(*e),
+        _ => std::thread::scope(|s| {
+            let probes: Vec<_> = endpoints
+                .iter()
+                .map(|e| s.spawn(move || p.reachable(*e)))
+                .collect();
+            // A panicking probe counts as unreachable; the scope joins every probe.
+            probes.into_iter().any(|h| h.join().unwrap_or(false))
+        }),
+    }
 }
 
 #[cfg(test)]
@@ -109,6 +122,30 @@ mod tests {
         w.reset();
         assert_eq!(w.failures, 0);
         assert!(w.due(s(6)), "due at once after a reset");
+    }
+
+    /// Sixteen silent endpoints cost one timeout, not sixteen; one that answers is enough.
+    #[test]
+    fn a_check_takes_one_timeout_whatever_the_endpoints() {
+        struct Slow(SocketAddr);
+        impl Prober for Slow {
+            fn reachable(&self, to: SocketAddr) -> bool {
+                std::thread::sleep(Duration::from_millis(200));
+                to == self.0
+            }
+        }
+        let eps: Vec<SocketAddr> = (0..16u16)
+            .map(|i| SocketAddr::from(([192, 0, 2, 1], 1000 + i)))
+            .collect();
+        let t = std::time::Instant::now();
+        assert!(!any_reachable(&Slow("192.0.2.9:1".parse().unwrap()), &eps));
+        assert!(any_reachable(&Slow(eps[15]), &eps));
+        assert!(!any_reachable(&Slow(eps[0]), &[]));
+        assert!(
+            t.elapsed() < Duration::from_millis(1600),
+            "16 endpoints probed one after another would take 3.2 s per check: {:?}",
+            t.elapsed()
+        );
     }
 
     #[test]

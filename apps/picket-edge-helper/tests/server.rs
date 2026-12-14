@@ -66,6 +66,18 @@ fn harness(cfg: ServerConfig) -> H {
     let (etx, erx) = sync_channel::<Cmd>(16);
     std::thread::spawn(move || engine::run(e, erx));
     let fast = fast::spawn(b.clone(), shared.clone(), etx.clone()).expect("the fast worker starts");
+    // The gateway's thread, as the helper runs it: `gateway` and `disable` answer after its pass.
+    {
+        struct NoNet;
+        impl picket_edge_helper::gateway::watchdog::Prober for NoNet {
+            fn reachable(&self, _: std::net::SocketAddr) -> bool {
+                false
+            }
+        }
+        let gb: Arc<dyn picket_edge_helper::backend::Backend> = b.clone();
+        let gs = shared.clone();
+        std::thread::spawn(move || picket_edge_helper::gateway::run(gb, gs, Box::new(NoNet)));
+    }
     let l = server::bind(&path, None).unwrap();
     let l = tokio::net::UnixListener::from_std(l).unwrap();
     let (stop, rx) = watch::channel(false);

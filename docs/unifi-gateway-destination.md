@@ -134,17 +134,20 @@ the connection to UniFi's block.
 Enforce is placed only while a management endpoint answers a TCP connection:
 Core, and each `unifi.gateway.management` entry (`ip:port`). The helper itself
 connects every five seconds while Enforce is in place, by address and
-independently of the edge, DNS and any grant. After three failed checks in a
-row it removes Picket's rules (`rolled_back`). They stay out, across helper
+independently of the edge, DNS and any grant, trying every endpoint at once,
+so one check takes at most one connection timeout. After three failed checks in
+a row it removes Picket's rules (`rolled_back`). They stay out, across helper
 restarts (`gateway.json` in the helper's state directory), until Monitor verifies
-both families again. Restore management, select Monitor, check the uplinks
+both families again. A `gateway.json` that can't be read counts as a rollback,
+and one that can't be written is retried and reported in the reasons. Restore management, select Monitor, check the uplinks
 and protected destinations, then enable Enforce. A change to an upstream
 or a temporary switch to Off cannot re-arm Enforce.
 
 The edge sends the setting's protected destinations and management endpoints
 together with the built-in ones (Core, upstreams, proxies, the controller,
 time). More than 256 destinations or 16 endpoints in all can't be carried
-whole: the edge then asks for Off and reports Enforce `unavailable`.
+whole: Core refuses such a setting, and the edge still asks for Off and reports
+Enforce `unavailable` if one reaches it.
 
 A rollback only removes what Picket added. It cannot remove a UniFi block, so
 whether the gateway regains management then depends on UniFi's rules alone.
@@ -161,14 +164,21 @@ heartbeat carry:
 - the uplinks, the reasons and the watchdog's endpoints, failures, last
   success and rollback time.
 
+`off` and `rolled_back` mean the helper read both families back without
+Picket's rules. While a removal isn't confirmed (a table can't be read or
+written), Off reports `unavailable` and a rollback says so in its reasons; the
+helper retries at every pass.
+
 Under Enforce, the condition `gateway_destination` (key `unavailable` or
-`rolled_back`) raises the alert `edge_gateway_destination` at once. Monitor
-reports what it can't count in the status only.
+`rolled_back`) raises the alert `edge_gateway_destination` at once, and so does
+an Off whose removal isn't confirmed. Monitor reports what it can't count in
+the status only.
 
 ## Recovery
 
 - `picket-edge-helper disable` takes the gateway's rules out with the network
-  rules. `enable` returns them at the next pass, subject to the preflight.
+  rules, and answers once they are out; anything it couldn't take out is listed
+  as `pending`. `enable` returns them at the next pass, subject to the preflight.
 - Set the mode to Off to remove the chain and the jumps. The sets
   `picket-gw4` and `picket-gw6` stay and expire.
 - Stopping the edge leaves the helper's last request in force, still watched,

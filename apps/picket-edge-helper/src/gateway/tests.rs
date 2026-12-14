@@ -422,3 +422,153 @@ fn a_single_routed_family_can_pass_preflight_without_claiming_the_other() {
     assert_eq!(d.pass(&b, &net, Some(&mode), false).state, state::UNAVAILABLE);
     assert!(super::parse_default_routes(br#"[{"dst":"default","nexthops":[]}]"#).is_err());
 }
+
+/// Off is reported only once both families read back without Picket's rules: a failed removal
+/// says so, and the next pass retries it.
+#[test]
+fn off_is_claimed_only_once_the_removal_is_read_back() {
+    let b = backend();
+    let net = Net(AtomicBool::new(true));
+    let mut d = Driver::default();
+    assert_eq!(
+        d.pass(&b, &net, Some(&req(GatewayMode::Enforce)), false).state,
+        state::ENFORCING
+    );
+    b.st().restore_errors.push_back(ExecError::Timeout);
+    let off = req(GatewayMode::Off);
+    let s = d.pass(&b, &net, Some(&off), false);
+    assert_eq!(s.state, state::UNAVAILABLE, "{s:#?}");
+    assert!(
+        s.reasons.iter().any(|r| r.contains("isn't confirmed in ipv4")),
+        "{:?}",
+        s.reasons
+    );
+    assert!(!no_picket(&b, Family::V4));
+    let s = d.pass(&b, &net, Some(&off), false);
+    assert_eq!(s.state, state::OFF, "{s:#?}");
+    assert!(Family::BOTH.into_iter().all(|f| no_picket(&b, f)));
+}
+
+/// Brings `d` to Enforce and then loses management until the watchdog rolls back; `before` runs
+/// just before the pass that rolls back.
+fn roll_back(b: &FakeBackend, net: &Net, d: &mut Driver, before: impl FnOnce()) -> GatewayStatus {
+    let r = req(GatewayMode::Enforce);
+    net.0.store(true, Ordering::SeqCst);
+    assert_eq!(d.pass(b, net, Some(&r), false).state, state::ENFORCING);
+    net.0.store(false, Ordering::SeqCst);
+    for _ in 0..2 {
+        b.advance(watchdog::EVERY);
+        assert_eq!(d.pass(b, net, Some(&r), false).state, state::ENFORCING);
+    }
+    b.advance(watchdog::EVERY);
+    before();
+    d.pass(b, net, Some(&r), false)
+}
+
+/// A rollback whose removal fails says the rules may still be in place, and the next pass takes
+/// them out.
+#[test]
+fn a_rollback_whose_removal_fails_says_so() {
+    let b = backend();
+    let net = Net(AtomicBool::new(true));
+    let mut d = Driver::default();
+    let s = roll_back(&b, &net, &mut d, || {
+        // The watchdog's own removal of the IPv4 rules fails.
+        b.st().restore_errors.push_back(ExecError::Timeout);
+    });
+    assert_eq!(s.state, state::ROLLED_BACK, "{s:#?}");
+    assert!(
+        s.reasons.iter().any(|r| r.contains("isn't confirmed in ipv4")),
+        "{:?}",
+        s.reasons
+    );
+    let s = d.pass(&b, &net, Some(&req(GatewayMode::Enforce)), false);
+    assert_eq!(s.state, state::ROLLED_BACK);
+    assert!(
+        !s.reasons.iter().any(|r| r.contains("isn't confirmed")),
+        "{:?}",
+        s.reasons
+    );
+    assert!(Family::BOTH.into_iter().all(|f| no_picket(&b, f)));
+}
+
+/// A rollback that can't be written to `gateway.json` is reported and written once the disk
+/// takes it, so a restart still holds it.
+#[test]
+fn a_rollback_that_cant_be_saved_is_retried_and_reported() {
+    let b = backend();
+    let net = Net(AtomicBool::new(true));
+    let mut d = Driver::default();
+    let s = roll_back(&b, &net, &mut d, || b.st().write_fail = true);
+    assert_eq!(s.state, state::ROLLED_BACK);
+    assert!(
+        s.reasons.iter().any(|r| r.contains("isn't saved")),
+        "{:?}",
+        s.reasons
+    );
+    assert!(!b.st().files.contains_key(LATCH_FILE));
+    b.st().write_fail = false;
+    net.0.store(true, Ordering::SeqCst);
+    let r = req(GatewayMode::Enforce);
+    let s = d.pass(&b, &net, Some(&r), false);
+    assert!(
+        !s.reasons.iter().any(|r| r.contains("isn't saved")),
+        "{:?}",
+        s.reasons
+    );
+    assert!(b.st().files.contains_key(LATCH_FILE));
+    let mut restarted = Driver::default();
+    assert_eq!(
+        restarted.pass(&b, &net, Some(&r), false).state,
+        state::ROLLED_BACK
+    );
+    assert!(Family::BOTH.into_iter().all(|f| no_picket(&b, f)));
+}
+
+/// A `gateway.json` that can't be read may hold a rollback: Enforce waits for a verified
+/// Monitor pass.
+#[test]
+fn an_unreadable_rollback_record_holds_enforce_back() {
+    let b = backend();
+    let net = Net(AtomicBool::new(true));
+    b.st().files.insert(LATCH_FILE.into(), b"{not json".to_vec());
+    let mut d = Driver::default();
+    let r = req(GatewayMode::Enforce);
+    let s = d.pass(&b, &net, Some(&r), false);
+    assert_eq!(s.state, state::ROLLED_BACK, "{s:#?}");
+    assert!(Family::BOTH.into_iter().all(|f| no_picket(&b, f)));
+    assert_eq!(
+        d.pass(&b, &net, Some(&req(GatewayMode::Monitor)), false).state,
+        state::MONITORING
+    );
+    assert_eq!(d.pass(&b, &net, Some(&r), false).state, state::ENFORCING);
+}
+
+/// On the gateway's own thread: the status a request settles on is that request's (never the
+/// one before it), and once a pass that saw `disable` settles, nothing of Picket's is left.
+#[test]
+fn answers_wait_for_the_pass_that_saw_them() {
+    let b = std::sync::Arc::new(backend());
+    let shared = crate::shared::Shared::new();
+    {
+        let (gb, gs): (std::sync::Arc<dyn Backend>, _) = (b.clone(), shared.clone());
+        std::thread::spawn(move || run(gb, gs, Box::new(Net(AtomicBool::new(true)))));
+    }
+    let wait = Duration::from_secs(20);
+    let n = shared.gateway.set(req(GatewayMode::Monitor));
+    assert!(shared.gateway.settle(n, wait));
+    assert_eq!(shared.gateway.status().state, state::MONITORING);
+    let n = shared.gateway.set(req(GatewayMode::Enforce));
+    assert!(shared.gateway.settle(n, wait));
+    assert_eq!(shared.gateway.status().state, state::ENFORCING);
+    assert!(jump_above_block(&b, Family::V4));
+    // The same request again: already settled.
+    let again = shared.gateway.set(req(GatewayMode::Enforce));
+    assert_eq!(again, n);
+    shared.update(|s| s.conditions.helper_disabled = true);
+    let n = shared.gateway.kick();
+    assert!(shared.gateway.settle(n, wait));
+    assert!(Family::BOTH.into_iter().all(|f| no_picket(&b, f)));
+    // A pass that never comes: not settled.
+    assert!(!shared.gateway.settle(u64::MAX, Duration::from_millis(10)));
+}

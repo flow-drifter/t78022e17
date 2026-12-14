@@ -54,6 +54,11 @@ use crate::shared::{Mailbox, Shared};
 const BIG_FRAME: usize = 64 * 1024;
 const BIG_FRAME_PERMITS: usize = 2;
 const FAST_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long a `gateway` answer waits for the pass that checks its request: within the edge's
+/// request timeout, and longer than a pass with a management check takes.
+const GATEWAY_SETTLE: Duration = Duration::from_secs(4);
+/// How long `disable` waits for the gateway's rules to go.
+const DISABLE_SETTLE: Duration = Duration::from_secs(30);
 /// Watchdog: probe the fast path every 10 s (edge-firewall.md §4 "Watchdog").
 pub const WATCHDOG_TICK: Duration = Duration::from_secs(10);
 const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -392,6 +397,30 @@ impl<B: Backend> Server<B> {
         Ok(())
     }
 
+    /// The gateway's status once pass `n` is done, or None after `d`.
+    async fn gateway_settle(&self, n: u64, d: Duration) -> Option<picket_api::gateway::GatewayStatus> {
+        let shared = self.shared.clone();
+        tokio::task::spawn_blocking(move || shared.gateway.settle(n, d).then(|| shared.gateway.status()))
+            .await
+            .ok()
+            .flatten()
+    }
+
+    /// After `disable`: a gateway pass that sees the switch, and what it couldn't take out
+    /// (`pending` entries).
+    async fn gateway_disabled(&self) -> Vec<String> {
+        let n = self.shared.gateway.kick();
+        match self.gateway_settle(n, DISABLE_SETTLE).await {
+            None => vec!["gateway:unconfirmed".into()],
+            Some(s) => s
+                .families
+                .iter()
+                .filter(|f| f.state != "off")
+                .map(|f| format!("gateway_{}:{}", f.family, f.state))
+                .collect(),
+        }
+    }
+
     async fn engine_call<T>(
         &self,
         id: Option<u64>,
@@ -493,7 +522,13 @@ impl<B: Backend> Server<B> {
                 Err(f) => f,
             },
             Request::Disable => match self.engine_call(id, Cmd::Disable).await {
-                Ok(r) => frame(kind::DISABLE, id, &r),
+                Ok(mut r) => {
+                    // The gateway's rules go too: answered once a pass that saw the switch
+                    // has taken them out, so no earlier pass can put them back afterwards.
+                    let pending = self.gateway_disabled().await;
+                    r.pending.extend(pending);
+                    frame(kind::DISABLE, id, &r)
+                }
                 Err(f) => f,
             },
             Request::Enable => match self.engine_call(id, Cmd::Enable).await {
@@ -518,8 +553,19 @@ impl<B: Backend> Server<B> {
                 }
             }
             Request::Gateway(r) => {
-                self.shared.gateway.set(*r);
-                frame(kind::GATEWAY, id, &self.shared.gateway.status())
+                let mode = r.mode;
+                let n = self.shared.gateway.set(*r);
+                let s = match self.gateway_settle(n, GATEWAY_SETTLE).await {
+                    Some(s) => s,
+                    // No pass has checked this request yet: nothing about it is verified.
+                    None => picket_api::gateway::GatewayStatus {
+                        mode,
+                        state: picket_api::gateway::state::UNAVAILABLE.into(),
+                        reasons: vec!["the helper hasn't checked this request yet".into()],
+                        ..Default::default()
+                    },
+                };
+                frame(kind::GATEWAY, id, &s)
             }
             Request::GatewayGrant(g) => {
                 let b = self.b.clone();

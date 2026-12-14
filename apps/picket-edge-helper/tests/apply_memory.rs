@@ -49,10 +49,16 @@ fn bounded_apply_decode_and_semantic_parity() {
         let f = if field == "interfaces" {
             frame(json!({"interfaces": entries}))
         } else {
-            frame(json!({"redirect": {"interfaces": vec!["br0"; MAX_INTERFACES + 1], "port": 53}}))
+            frame(json!({"redirect": [{"interfaces": vec!["br0"; MAX_INTERFACES + 1], "port": 53}]}))
         };
         measure(&f, false, 16 * 1024);
     }
+    // Many otherwise valid checks, one interface each: refused at the limit while decoding, not
+    // after collecting every one.
+    let checks: Vec<_> = (0..20_000)
+        .map(|i| json!({"interfaces": [format!("br{}", i % 64)], "port": 53}))
+        .collect();
+    measure(&frame(json!({"redirect": checks})), false, 16 * 1024);
     let mut escaped = br#"{"type":"apply","id":42,"data":{"interfaces":[{"name":""#.to_vec();
     for _ in 0..170000 {
         escaped.extend_from_slice(br#"\u0061"#);
@@ -84,10 +90,10 @@ fn bounded_apply_decode_and_semantic_parity() {
     }
     for data in [
         json!({"interfaces": [{"name": "br0", "mode": "off"}, {"name": "br0", "mode": "enforce"}]}),
-        json!({"redirect": {"interfaces": ["br0"], "port": 0}}),
+        json!({"redirect": [{"interfaces": ["br0"], "port": 0}]}),
         json!({"interfaces": [{}]}),
         json!({"interfaces": [{"name": "a".repeat(MAX_FRAME / 2)}]}),
-        json!({"redirect": {"interfaces": ["-bad"]}}),
+        json!({"redirect": [{"interfaces": ["-bad"]}]}),
     ] {
         measure(&frame(data), false, 16 * 1024);
     }

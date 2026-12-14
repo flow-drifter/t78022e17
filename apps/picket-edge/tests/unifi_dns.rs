@@ -1711,7 +1711,8 @@ impl picket_edge_helper::gateway::watchdog::Prober for Management {
 async fn the_gateways_own_answers_are_its_only_grants() {
     use Heard::*;
     use picket_edge_helper::iptables::{Family, TableName};
-    let h = helperkit::start();
+    let up = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let h = helperkit::start_with(Box::new(Management(Arc::clone(&up))));
     let block = helperkit::fx("filter-gateway-output-block-all.rules");
     h.b.set_table(Family::V4, TableName::Filter, &block);
     h.b.set_table(
@@ -1723,13 +1724,6 @@ async fn the_gateways_own_answers_are_its_only_grants() {
     );
     for f in Family::BOTH {
         h.b.st().uplinks.insert(f, vec!["eth4".into()]);
-    }
-    let up = Arc::new(std::sync::atomic::AtomicBool::new(true));
-    {
-        let (b, shared, up) = (Arc::clone(&h.b), Arc::clone(&h.shared), Arc::clone(&up));
-        std::thread::spawn(move || {
-            picket_edge_helper::gateway::run(b, shared, Box::new(Management(up)));
-        });
     }
     let me = rustix::process::geteuid().as_raw();
     let env = start_at(
@@ -1913,6 +1907,60 @@ async fn a_restarted_edge_takes_back_an_enforce_its_helper_still_holds() {
     );
     assert!(env.edge().gateway.status().is_none());
     assert!(!env.edge().gateway.granting());
+    env.r.shutdown().await;
+}
+
+/// An off the helper can't confirm (a filter table it can't read may still hold Picket's
+/// jump) is reported unavailable and asked again, until the helper reads the removal back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_off_the_helper_cannot_confirm_is_reported_until_it_can() {
+    use picket_api::gateway::{GatewayMode, GatewayRequest, state};
+    use picket_edge_helper::iptables::{Family, TableName};
+    let up = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let h = helperkit::start_with(Box::new(Management(Arc::clone(&up))));
+    let block = helperkit::fx("filter-gateway-output-block-all.rules");
+    h.b.set_table(Family::V4, TableName::Filter, &block);
+    h.b.set_table(
+        Family::V6,
+        TableName::Filter,
+        &block
+            .replace("198.51.100.7/32", "2001:db8::7/128")
+            .replace("icmp-port-unreachable", "icmp6-port-unreachable"),
+    );
+    for f in Family::BOTH {
+        h.b.st().uplinks.insert(f, vec!["eth4".into()]);
+    }
+    let n = h.shared.gateway.set(GatewayRequest {
+        mode: GatewayMode::Enforce,
+        management: vec!["192.0.2.10:8443".parse().unwrap()],
+        ..Default::default()
+    });
+    assert!(h.shared.gateway.settle(n, Duration::from_secs(10)));
+    assert_eq!(h.shared.gateway.status().state, state::ENFORCING);
+    // The IPv4 table can't be read: the jump there can't be shown gone.
+    h.b.st().save_fail.push((Family::V4, TableName::Filter));
+    let env = start_at(json!({}), Some(&h.path)).await;
+    let edge = Arc::clone(env.edge());
+    let long = Duration::from_secs(20);
+    assert!(
+        wait_until(long, || edge
+            .conditions
+            .is_set("gateway_destination", Some("unavailable")))
+        .await
+    );
+    let s = edge.gateway.status().expect("the unconfirmed off is shown");
+    assert_eq!((s.mode, s.state.as_str()), (GatewayMode::Off, state::UNAVAILABLE));
+    assert!(s.reasons.iter().any(|r| r.contains("isn't confirmed")), "{s:#?}");
+    // Readable again: the helper takes the jump out, and the edge stops asking.
+    h.b.st().save_fail.clear();
+    assert!(
+        wait_until(long, || !edge
+            .conditions
+            .is_set("gateway_destination", Some("unavailable")))
+        .await
+    );
+    assert!(wait_until(long, || edge.gateway.status().is_none()).await);
+    assert_eq!(h.shared.gateway.status().state, state::OFF);
     env.r.shutdown().await;
 }
 
