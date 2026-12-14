@@ -2924,6 +2924,35 @@ async fn interfaces_drop_udp_from_other_interfaces() {
     env.shutdown().await;
 }
 
+/// A listener probe proves TCP as a redirected client meets it: a listener whose `interfaces`
+/// refuse connections to its address answers the probe's UDP test query (that one is let through
+/// whatever is listed) and accepts the TCP connection, yet isn't proven.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_listener_probe_needs_a_tcp_answer_not_just_a_connection() {
+    let up = FakeUpstream::plain(ok_upstream()).await;
+    let mut cfg = one_upstream(&up, "udp");
+    cfg["listeners"] = json!([
+        {"id": "lan-dns", "proto": "dns", "bind": "127.0.0.1:0", "interfaces": ["no-such-if0"]},
+        {"id": "open", "proto": "dns", "bind": "127.0.0.1:0"},
+    ]);
+    let env = start(cfg, |_| {}).await;
+    let edge = Arc::clone(env.edge());
+    assert!(wait_until(T, || !edge.dns.listeners.local_addrs("open").is_empty()).await);
+    let open = env.addr("open");
+    let mut proven = false;
+    let end = std::time::Instant::now() + T;
+    while !proven && std::time::Instant::now() < end {
+        proven = picket_edge::dns::pipeline::probe_listener(&edge, open).await;
+        if !proven {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    }
+    assert!(proven, "the unrestricted listener answers over UDP and TCP");
+    assert!(!picket_edge::dns::pipeline::probe_listener(&edge, env.addr("lan-dns")).await);
+    assert_eq!(up.count(), 0, "the test query is answered by the edge itself");
+    env.shutdown().await;
+}
+
 /// An IPv4 datagram from `src` to `dst` carrying `payload` over UDP, header included (the kernel
 /// fills in the total length and the header checksum; the UDP checksum is left 0, "none").
 fn raw_udp4(src: std::net::SocketAddrV4, dst: std::net::SocketAddrV4, payload: &[u8]) -> Vec<u8> {

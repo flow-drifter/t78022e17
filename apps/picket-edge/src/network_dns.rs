@@ -126,6 +126,10 @@ pub fn ingress(cfg: &EdgeConfig, assignment: Option<&Assignment>, table: &Table)
             }
             let mut links: BTreeMap<u32, Vec<IpAddr>> = BTreeMap::new();
             for gw in n.subnets.iter().filter_map(|s| gateway(s)) {
+                // The interface `addrs` keeps for an address on several is just the last read.
+                if table.shared.contains(&gw) {
+                    return Err("a gateway address of the network is on several interfaces");
+                }
                 if let Some(&l) = table.addrs.get(&gw) {
                     links.entry(l).or_default().push(gw);
                 }
@@ -748,6 +752,35 @@ mod tests {
                 .any(|c| c.ipv6 && c.interfaces == ["br10"] && c.port == 53 && c.addr.is_none())
         );
         assert!(checks.iter().any(|c| !c.ipv6 && c.interfaces == ["br20"]));
+    }
+
+    /// A gateway address on two interfaces names neither: the network's policy goes to no
+    /// interface rather than to the last one read.
+    #[test]
+    fn a_gateway_address_on_two_interfaces_resolves_to_none() {
+        let mut t = table(
+            &[("192.168.10.1", 20), ("192.168.20.1", 20)],
+            &[(10, "br10"), (20, "br20")],
+        );
+        t.shared.insert("192.168.10.1".parse().unwrap());
+        let c = cfg(
+            vec![
+                pol("n10", RedirectMode::Manage, Ipv6Dns::Reject, FwMode::Enforce),
+                pol("n20", RedirectMode::Check, Ipv6Dns::Reject, FwMode::Monitor),
+            ],
+            "0.0.0.0:53",
+        );
+        let ing = ingress(&c, Some(&assignment()), &t);
+        assert!(ing.link("n10").unwrap_err().contains("several interfaces"));
+        assert_eq!(ing.link("n20").unwrap().interface, "br20");
+        let (modes, _) = apply_parts(&c, &ing);
+        assert_eq!(
+            modes,
+            vec![InterfaceMode {
+                name: "br20".into(),
+                mode: FwMode::Monitor
+            }]
+        );
     }
 
     #[test]

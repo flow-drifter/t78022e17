@@ -1029,6 +1029,9 @@ pub struct FwClient {
     ingress: ArcSwap<crate::network_dns::Ingress>,
     /// The config whose rules are live, for re-deriving its view when `ingress` changes.
     live_cfg: arc_swap::ArcSwapOption<EdgeConfig>,
+    /// Held while `view` is derived from `live_cfg` and `ingress` and stored, so a view derived
+    /// from a superseded config or resolution is never stored after a newer one.
+    publish: Mutex<()>,
 }
 
 /// What waiting for the shadow map's seed came to.
@@ -1175,6 +1178,7 @@ impl FwClient {
             view: ArcSwap::from_pointee(View::default()),
             ingress: ArcSwap::from_pointee(crate::network_dns::Ingress::default()),
             live_cfg: arc_swap::ArcSwapOption::empty(),
+            publish: Mutex::new(()),
             needed: AtomicBool::new(false),
             wake: Notify::new(),
             fast_tx: ftx,
@@ -1275,6 +1279,7 @@ impl FwClient {
     /// A new resolution of the integrated config's networks: when it changes what the helper
     /// enforces, the live config's rules go out again with it.
     pub fn set_ingress(&self, ing: crate::network_dns::Ingress) {
+        let _publish = self.publishing();
         if **self.ingress.load() == ing {
             return;
         }
@@ -1550,8 +1555,11 @@ impl FwClient {
         if cfg.needs_helper() {
             // The running config's rules stay in force (and are what a reconnect re-applies)
             // until this one is active; with none running, this config's view serves seeding.
-            if !self.view.load().active || !self.needed() {
-                self.view.store(Arc::new(View::with(cfg, &self.ingress.load())));
+            {
+                let _publish = self.publishing();
+                if !self.view.load().active || !self.needed() {
+                    self.view.store(Arc::new(View::with(cfg, &self.ingress.load())));
+                }
             }
             self.set_needed(true);
             return match self.wait_seeded().await {
@@ -1560,6 +1568,7 @@ impl FwClient {
             };
         }
         if !self.needed() {
+            let _publish = self.publishing();
             self.view.store(Arc::new(View::with(cfg, &self.ingress.load())));
             return Ok(());
         }
@@ -1581,8 +1590,11 @@ impl FwClient {
                 if !r.ok {
                     return Err("the helper didn't take the apply with no interfaces".into());
                 }
-                self.view.store(Arc::new(View::with(cfg, &self.ingress.load())));
-                self.live_cfg.store(Some(Arc::new(cfg.clone())));
+                {
+                    let _publish = self.publishing();
+                    self.view.store(Arc::new(View::with(cfg, &self.ingress.load())));
+                    self.live_cfg.store(Some(Arc::new(cfg.clone())));
+                }
                 self.set_needed(false);
                 hold.done();
                 Ok(())
@@ -1593,15 +1605,24 @@ impl FwClient {
 
     /// Once a config is active: its rules go to the helper (`apply`), now and after reconnects.
     pub fn config_active(&self, cfg: &EdgeConfig) {
+        let publish = self.publishing();
         let mut v = View::with(cfg, &self.ingress.load());
         v.active = true;
         self.live_cfg.store(Some(Arc::new(cfg.clone())));
         let needed = v.needed;
         self.view.store(Arc::new(v));
+        drop(publish);
         self.set_needed(needed);
         if needed {
             self.apply_now.notify_one();
         }
+    }
+
+    /// Serializes deriving and storing `view` ([`Self::publish`]).
+    fn publishing(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.publish
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     /// Waits up to `seed_wait` for the seed; an incompatible helper ends the wait at once.
@@ -2143,8 +2164,9 @@ impl FwClient {
     /// table has for that MAC on two links, or on another link than the query came in on, or in
     /// two links' subnets equally, is ambiguous: the entry is withheld rather than granted where
     /// another device may use it. So is one whose link is unknown while several interfaces are
-    /// protected (with just one, that is the only place its traffic meets Picket's rules). An
-    /// address on an interface that isn't protected needs no entry.
+    /// protected (with just one, that is the only place its traffic meets Picket's rules), and one
+    /// on a link the interface table can't name yet: that link may be any interface but the
+    /// protected one. An address on an interface that isn't protected needs no entry.
     fn scope_of(&self, v: &View, src: IpAddr, mac: Option<Mac>, hint: Option<u32>) -> Scope {
         let src = src.to_canonical();
         let snap = self.interfaces.snapshot();
@@ -2181,8 +2203,12 @@ impl FwClient {
         };
         // The last table read names it, as it places the client's address (a failed re-read
         // keeps it).
-        if let Some(name) = link.and_then(|l| snap.last_table().names.get(&l).cloned()) {
-            return scope(&name);
+        if let Some(l) = link {
+            return snap
+                .last_table()
+                .names
+                .get(&l)
+                .map_or(Scope::Ambiguous, |name| scope(name));
         }
         let mut protected = v.modes.iter().filter(|(_, m)| **m != FwMode::Off);
         match (protected.next(), protected.next()) {
@@ -4978,7 +5004,10 @@ impl FwHelperHooks {
     pub async fn seed_config(&self, config: &EdgeConfig) -> anyhow::Result<()> {
         let mut v = View::of(config);
         v.active = false;
-        self.0.view.store(Arc::new(v));
+        {
+            let _publish = self.0.publishing();
+            self.0.view.store(Arc::new(v));
+        }
         self.0.set_needed(true);
         match self.0.wait_seeded().await {
             Seeding::Seeded => Ok(()),
