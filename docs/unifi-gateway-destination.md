@@ -26,8 +26,12 @@ socket on a resolver port. Trust owners in `edge.json`:
   profile never applies, and local queries are refused as
   `gateway_unverified`.
 - An entry matches by UID, by cgroup v2 path (sub-cgroups included) or both.
-  Prefer cgroups. On UniFi OS most services run as root, so a UID alone also
-  covers the resolver.
+  Prefer cgroups when the kernel reports socket cgroup IDs. A service
+  appearing in the system cgroup tree alone does not establish socket ownership.
+  When the kernel omits the ID, use a dedicated non-resolver UID for services
+  that support it. If the DNS forwarder opened its listener as root, trusting
+  UID 0 cannot distinguish other root processes. They remain refused. Keep
+  the resolver ports configured, including when the forwarder drops privileges.
 - An owner holding a TCP listener or a bound UDP socket on a resolver port may
   be forwarding a client's query. Its queries are refused as `shared_resolver`,
   even when it is trusted. Owners without a cgroup count as one owner per UID.
@@ -79,14 +83,21 @@ the site. UniFi’s own blocks remain in place.
 
 ### The block
 
-Create the block in UniFi as a Firewall Policy from the Gateway zone to
-External, with action Block or Reject and nothing else to match. The helper
-then looks for it from `OUTPUT` and verifies these, per address family:
+Gateway enforcement requires a UniFi-managed Block or Reject from the
+Gateway zone to External, covering all traffic that reaches it. On Network
+11.1.61, a policy accepted and displayed as enabled through the API was
+absent from the effective gateway rules. A working client network policy
+does not prove that the gateway path is covered. Leave gateway enforcement
+off if Monitor cannot verify placement. Test changes only with independent
+management access and a recovery plan.
+
+The helper checks the effective `OUTPUT` path for each address family.
 
 - UniFi manages it and it matches every packet that reaches it.
-- Every path from `OUTPUT` to the block names an actual uplink by outgoing
-  interface. A comment alone cannot prove that. A dispatch that covers
-  only one protocol or address range leaves enforcement unavailable.
+- The path to the block explicitly selects the outgoing uplink. Each Picket
+  jump also matches that uplink so an idle interface sharing the chain
+  receives no grants. An unrelated VPN interface pattern is ignored. A
+  dispatch covering only one protocol or address range cannot prove coverage.
 - No chain that forwarded or inbound traffic reaches leads to it, to
   `PICKET-GW` or to the gateway sets. Forwarded clients therefore never match a
   gateway grant.

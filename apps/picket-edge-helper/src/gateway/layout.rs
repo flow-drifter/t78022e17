@@ -7,7 +7,7 @@
 //!   tag, or UniFi's numeric comment in the user policy range) and matches every packet that
 //!   reaches it. A block of only some traffic would let a permission above it skip a deny below
 //!   it.
-//! - Every path from `OUTPUT` to it selects a verified uplink by outgoing interface.
+//! - Each jump is restricted to the verified uplink even when another interface shares its chain.
 //! - Its chain carries only the gateway's own traffic: no chain reached from `FORWARD` or
 //!   `INPUT` reaches it, Picket's gateway chain or the gateway sets. Forwarded clients can then
 //!   never match a gateway grant.
@@ -43,8 +43,8 @@ pub struct Place {
     pub index: usize,
     /// The block: its comment, or its rule text.
     pub block: String,
-    /// The outgoing interfaces the way to it is limited to; `None`: any.
-    pub out_ifs: Option<Vec<String>>,
+    /// Match only this verified uplink, even in a shared WAN chain.
+    pub uplink: String,
 }
 
 /// What a family's table shows.
@@ -59,12 +59,12 @@ pub enum Layout {
 /// The way from `OUTPUT` to a chain: its interface limit and whether it leads to External.
 #[derive(Clone, Debug, Default)]
 struct Way {
-    out_ifs: Option<Vec<String>>,
+    uplink: Option<String>,
     partial: bool,
 }
 
 impl Way {
-    fn dispatch(&self, name: &str, s: &Spec) -> Result<Option<Self>, String> {
+    fn dispatch(&self, name: &str, s: &Spec, uplinks: &[String]) -> Result<Option<Self>, String> {
         let mut next = self.clone();
         // Only a literal output interface can narrow the path without
         // losing coverage of some traffic on that interface.
@@ -75,13 +75,16 @@ impl Way {
             if o.neg {
                 return Err(format!("{name} dispatches by a negated interface"));
             }
-            if o.val.ends_with('+') {
+            if let Some(prefix) = o.val.strip_suffix('+') {
+                if !uplinks.iter().any(|u| u.starts_with(prefix)) {
+                    return Ok(None);
+                }
                 return Err(format!("{name} dispatches by an interface pattern {}", o.val));
             }
-            if self.out_ifs.as_ref().is_some_and(|ifs| !ifs.contains(&o.val)) {
+            if !uplinks.contains(&o.val) || self.uplink.as_ref().is_some_and(|i| i != &o.val) {
                 return Ok(None);
             }
-            next.out_ifs = Some(vec![o.val.clone()]);
+            next.uplink = Some(o.val.clone());
         }
         Ok(Some(next))
     }
@@ -161,14 +164,10 @@ impl Walk<'_> {
         for (i, s) in specs.iter().enumerate() {
             let target = s.target_name().unwrap_or("");
             if is_managed_block(&specs, i) {
-                if !way
-                    .out_ifs
-                    .as_ref()
-                    .is_some_and(|ifs| ifs.iter().all(|o| self.uplinks.contains(o)))
-                {
+                let Some(uplink) = &way.uplink else {
                     self.other_paths.insert(name.to_owned());
                     break;
-                }
+                };
                 if way.partial {
                     return Err(format!("{name} is reached through a conditional dispatch"));
                 }
@@ -178,12 +177,12 @@ impl Walk<'_> {
                     block: s
                         .comment()
                         .map_or_else(|| rules[i].args_text().unwrap_or_default(), str::to_owned),
-                    out_ifs: way.out_ifs.clone(),
+                    uplink: uplink.clone(),
                 });
                 break;
             }
             if self.t.has_chain(target) && target != GW {
-                let Some(next) = way.dispatch(name, s)? else {
+                let Some(next) = way.dispatch(name, s, self.uplinks)? else {
                     continue;
                 };
                 self.chain(target, &next)?;
@@ -206,6 +205,9 @@ impl Walk<'_> {
 pub fn find(t: &Table, uplinks: &[String]) -> Layout {
     if uplinks.is_empty() {
         return Layout::Unavailable("no default route: the gateway's uplinks are unknown".into());
+    }
+    if uplinks.iter().any(|u| !crate::rules::valid_ifname(u)) {
+        return Layout::Unavailable("invalid default route interface".into());
     }
     let mut w = Walk {
         t,
@@ -243,17 +245,15 @@ pub fn find(t: &Table, uplinks: &[String]) -> Layout {
     }
     // Every uplink behind a block.
     for u in uplinks {
-        let covered = w
-            .found
-            .iter()
-            .any(|p| p.out_ifs.as_ref().is_none_or(|ifs| ifs.contains(u)));
+        let covered = w.found.iter().any(|p| &p.uplink == u);
         if !covered {
             return Layout::Unavailable(format!("uplink {u} has no verified block"));
         }
     }
-    // Several uplinks can share the very same block. Place its jump only once.
+    // Several uplinks can share the very same block. Place one scoped jump per uplink.
     let mut placed = HashSet::new();
-    w.found.retain(|p| placed.insert(p.chain.clone()));
+    w.found
+        .retain(|p| placed.insert((p.chain.clone(), p.uplink.clone())));
     Layout::Blocks(w.found)
 }
 
@@ -284,7 +284,7 @@ mod tests {
                 chain: "UBIOS_LOCAL_WAN_USER".into(),
                 index: 3,
                 block: "FIREWALL_POLICY 30000 Block All".into(),
-                out_ifs: Some(vec!["eth4".into()]),
+                uplink: "eth4".into(),
             }])
         );
     }
@@ -314,11 +314,28 @@ mod tests {
             "-A UBIOS_OUTPUT_USER -o eth4",
             "-A UBIOS_OUTPUT_USER -o br0 -j UBIOS_LOCAL_WAN_USER\n-A UBIOS_OUTPUT_USER -o eth4",
         );
+        assert!(
+            matches!(find(&t(&shared), &up(&["eth4"])), Layout::Blocks(p) if p.len() == 1 && p[0].uplink == "eth4")
+        );
+        assert!(matches!(find(&t(&shared), &up(&["eth4", "br0"])), Layout::Blocks(p) if p.len() == 2));
+        let unscoped = shared.replace("-o br0 ", "");
         assert!(matches!(
-            find(&t(&shared), &up(&["eth4"])),
+            find(&t(&unscoped), &up(&["eth4"])),
             Layout::Unavailable(_)
         ));
-        assert!(matches!(find(&t(&shared), &up(&["eth4", "br0"])), Layout::Blocks(p) if p.len() == 1));
+    }
+
+    #[test]
+    fn unrelated_vpn_and_idle_wan_do_not_mask_a_missing_block() {
+        let shared = BASIC.replace("-A UBIOS_OUTPUT_USER -o eth4",
+            "-A UBIOS_OUTPUT_USER -o vpn+ -j UBIOS_LAN_WAN_USER\n-A UBIOS_OUTPUT_USER -o wan2 -j UBIOS_LOCAL_WAN_USER\n-A UBIOS_OUTPUT_USER -o eth4");
+        let Layout::Blocks(p) = find(&t(&shared), &up(&["eth4"])) else {
+            panic!("block missing")
+        };
+        assert_eq!(p.len(), 1);
+        assert_eq!(p[0].uplink, "eth4");
+        let no_block = shared.replace("-j REJECT", "-j ACCEPT");
+        assert_eq!(find(&t(&no_block), &up(&["eth4"])), Layout::NoBlock);
     }
 
     #[test]

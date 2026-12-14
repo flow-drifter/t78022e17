@@ -214,8 +214,8 @@ fn a_reprovisioned_table_is_repaired() {
     // A policy added above the block: the jump moves back directly above it.
     let mut t = b.table(Family::V4, TableName::Filter).render("filter", false);
     t = t.replace(
-        "-A UBIOS_LOCAL_WAN_USER -j PICKET-GW",
-        "-A UBIOS_LOCAL_WAN_USER -j PICKET-GW\n-A UBIOS_LOCAL_WAN_USER -d 198.51.100.9/32 -m comment --comment \"FIREWALL_POLICY 20002 Deny\" -j REJECT",
+        "-A UBIOS_LOCAL_WAN_USER -o eth4 -j PICKET-GW",
+        "-A UBIOS_LOCAL_WAN_USER -o eth4 -j PICKET-GW\n-A UBIOS_LOCAL_WAN_USER -d 198.51.100.9/32 -m comment --comment \"FIREWALL_POLICY 20002 Deny\" -j REJECT",
     );
     b.set_table(Family::V4, TableName::Filter, &t);
     assert!(!jump_above_block(&b, Family::V4));

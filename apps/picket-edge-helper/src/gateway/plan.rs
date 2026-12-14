@@ -99,8 +99,9 @@ pub fn chain_rules(mode: GatewayMode, f: Family, protect: &[Protected]) -> Resul
     Ok(out)
 }
 
-/// Where Picket's jumps are now: (chain, position) in table order.
-fn jumps(t: &Table) -> Vec<(String, usize)> {
+/// Compare both position and outgoing interface. A jump without an
+/// interface match would open a shared chain to the inactive uplink too.
+fn jumps(t: &Table) -> Vec<(String, usize, String)> {
     t.chains
         .iter()
         .flat_map(|c| {
@@ -108,16 +109,25 @@ fn jumps(t: &Table) -> Vec<(String, usize)> {
                 .iter()
                 .enumerate()
                 .filter(|(_, r)| is_gw_jump(r))
-                .map(|(i, _)| (c.name.clone(), i))
+                .map(|(i, r)| {
+                    (
+                        c.name.clone(),
+                        i,
+                        r.args_text().map(|a| norm_text(&a)).unwrap_or_default(),
+                    )
+                })
         })
         .collect()
 }
 
-/// Where the jumps belong for `places`: (chain, position) once in place.
-fn wanted(places: &[Place]) -> Vec<(String, usize)> {
-    let mut w: Vec<(String, usize)> = Vec::new();
-    let mut sorted: Vec<&Place> = places.iter().collect();
-    sorted.sort_by(|a, b| a.chain.cmp(&b.chain).then(a.index.cmp(&b.index)));
+fn jump(p: &Place) -> String {
+    format!("-o {} -j {GW}", p.uplink)
+}
+
+fn wanted(places: &[Place]) -> Vec<(String, usize, String)> {
+    let mut sorted: Vec<_> = places.iter().collect();
+    sorted.sort_by_key(|p| (&p.chain, p.index, &p.uplink));
+    let mut w = Vec::new();
     let mut before = 0;
     let mut chain = "";
     for p in sorted {
@@ -125,22 +135,10 @@ fn wanted(places: &[Place]) -> Vec<(String, usize)> {
             chain = &p.chain;
             before = 0;
         }
-        w.push((p.chain.clone(), p.index + before));
+        w.push((p.chain.clone(), p.index + before, norm_text(&jump(p))));
         before += 1;
     }
     w
-}
-
-/// Whether the jump rules are plain (`-j PICKET-GW`, nothing else).
-fn plain_jumps(t: &Table) -> bool {
-    t.chains
-        .iter()
-        .flat_map(|c| &c.rules)
-        .filter(|r| is_gw_jump(r))
-        .all(|r| {
-            r.args_text()
-                .is_some_and(|a| norm_text(&a) == norm_text(&format!("-j {GW}")))
-        })
 }
 
 /// The restore text bringing family table `t` to `rules` in [`GW`] with a jump at each of
@@ -164,7 +162,7 @@ pub fn render(t: &Table, rules: &[String], places: &[Place]) -> Option<String> {
     } else {
         have_rules.as_ref() == Some(&want_rules)
     };
-    if chain_ok && want == have && plain_jumps(t) {
+    if chain_ok && want == have {
         return None;
     }
     let mut s = String::from("*filter\n");
@@ -184,9 +182,9 @@ pub fn render(t: &Table, rules: &[String], places: &[Place]) -> Option<String> {
         }
         let mut ins: Vec<&Place> = places.iter().collect();
         // Lowest last: an insert never shifts one made after it in the same chain.
-        ins.sort_by(|a, b| a.chain.cmp(&b.chain).then(b.index.cmp(&a.index)));
+        ins.sort_by_key(|p| std::cmp::Reverse((&p.chain, p.index, &p.uplink)));
         for p in ins {
-            s.push_str(&format!("-I {} {} -j {GW}\n", p.chain, p.index + 1));
+            s.push_str(&format!("-I {} {} {}\n", p.chain, p.index + 1, jump(p)));
         }
     }
     s.push_str("COMMIT\n");
@@ -282,7 +280,7 @@ mod tests {
             chain: "LOCAL_WAN".into(),
             index,
             block: "b".into(),
-            out_ifs: None,
+            uplink: "eth4".into(),
         }
     }
 
@@ -291,22 +289,22 @@ mod tests {
         let rules = chain_rules(GatewayMode::Enforce, Family::V4, &[]).unwrap();
         let fresh = render(&table("", None), &rules, &[place(1)]).unwrap();
         assert!(fresh.contains(":PICKET-GW - [0:0]\n-F PICKET-GW\n"));
-        assert!(fresh.contains("-I LOCAL_WAN 2 -j PICKET-GW\n"));
+        assert!(fresh.contains("-I LOCAL_WAN 2 -o eth4 -j PICKET-GW\n"));
         // In place: nothing to do.
         let body: String = rules.iter().map(|r| format!("-A PICKET-GW {r}\n")).collect();
-        let placed = table("-A LOCAL_WAN -j PICKET-GW\n", Some(&body));
+        let placed = table("-A LOCAL_WAN -o eth4 -j PICKET-GW\n", Some(&body));
         assert_eq!(render(&placed, &rules, &[place(1)]), None);
         // A jump that moved (a policy added above the block) goes back above the block.
         let moved = table(
-            "-A LOCAL_WAN -j PICKET-GW\n-A LOCAL_WAN -d 1.2.3.4 -j REJECT\n",
+            "-A LOCAL_WAN -o eth4 -j PICKET-GW\n-A LOCAL_WAN -d 1.2.3.4 -j REJECT\n",
             Some(&body),
         );
         let r = render(&moved, &rules, &[place(2)]).unwrap();
-        assert!(r.contains("-D LOCAL_WAN -j PICKET-GW\n"));
-        assert!(r.contains("-I LOCAL_WAN 3 -j PICKET-GW\n"));
+        assert!(r.contains("-D LOCAL_WAN -o eth4 -j PICKET-GW\n"));
+        assert!(r.contains("-I LOCAL_WAN 3 -o eth4 -j PICKET-GW\n"));
         // Off: the jump and the chain go.
         let off = render(&placed, &[], &[]).unwrap();
-        assert!(off.contains("-D LOCAL_WAN -j PICKET-GW\n") && off.contains("-X PICKET-GW\n"));
+        assert!(off.contains("-D LOCAL_WAN -o eth4 -j PICKET-GW\n") && off.contains("-X PICKET-GW\n"));
         assert_eq!(render(&table("", None), &[], &[]), None);
     }
 }
