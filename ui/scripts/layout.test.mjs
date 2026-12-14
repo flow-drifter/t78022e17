@@ -838,12 +838,18 @@ test("UniFi demo shows the moved console at its current port and keeps the earli
   const consoleRow = page.getByRole("button", { name: "Kids console", exact: true });
   await consoleRow.click();
   await page.getByText(/Office switch · Port 5 · Living room/).filter({ visible: true }).first().waitFor();
+  const activity = page.getByRole("link", { name: "Activity and temporary allows" });
+  await activity.waitFor();
+  assert.equal(await activity.getAttribute("href"), "/devices/kids-console");
   const { items } = await (await page.request.get("/api/ui/v1/alerts")).json();
   const replay = items.find(a => a.kind === "category_answered" && a.details.device === "kids-console");
   await open(page, "/alerts/" + replay.id);
   const context = page.getByRole("region", { name: "Device at the first matching query" });
   await context.getByText(/Port 7 · Office desk/).first().waitFor();
   await context.getByText("Build VM", { exact: true }).waitFor();
+  await context.getByRole("button", { name: "Compare current location" }).click();
+  await context.getByText(/Office switch · Port 5 · Living room/).waitFor();
+  assert.ok(await context.getByText(/Port 7 · Office desk/).first().isVisible());
   const icon = context.locator("img");
   await icon.evaluate(el => el.decode());
   assert.ok((await icon.getAttribute("src")).startsWith("/api/ui/v1/unifi/icons/"));
@@ -855,4 +861,31 @@ test("UniFi demo shows the moved console at its current port and keeps the earli
   await page.getByRole("button", { name: "Home", exact: true }).click();
   await page.getByText(/Last DNS check · redirect/).waitFor();
   await page.getByText(/Last DNS check · reject/).waitFor();
+});
+
+test("Protect lists and their editors fit a phone and keep the chosen device in scope", async t => {
+  const page = await browser.newPage({ baseURL, viewport: { width: 320, height: 800 } });
+  t.after(() => page.close());
+  const fits = async () => assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), page.url());
+  for (const [path, title, item] of [
+    ["/networks", "Networks", "Home"],
+    ["/client-devices", "Client Devices", "Kids console"],
+    ["/unifi-devices", "UniFi Devices", "Home gateway"],
+  ]) {
+    await open(page, path);
+    const entry = page.getByRole("button", { name: item, exact: true });
+    await entry.waitFor();
+    await fits();
+    await entry.click();
+    await page.getByRole("heading", { name: item, exact: true }).waitFor();
+    await fits();
+    await page.getByRole("button", { name: title, exact: true }).click();
+    await entry.waitFor();
+  }
+  await open(page, "/profiles");
+  await page.getByRole("link", { name: "Default", exact: true }).click();
+  await page.getByRole("heading", { name: "Block bundles", exact: true }).waitFor();
+  await page.getByRole("combobox", { name: "Blocked reply", exact: true }).waitFor();
+  await page.getByRole("heading", { name: "Used on 2 edges" }).waitFor();
+  await fits();
 });

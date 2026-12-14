@@ -4,6 +4,7 @@
 // title is the list's visible name and the field's label is kept for assistive technology.
 import * as React from "react";
 import { Link } from "@tanstack/react-router";
+import { BlockedReplies } from "./settings-fields";
 import { Field } from "@/components/patterns/field";
 import { FormSection } from "@/components/patterns/form";
 import { Explain } from "@/components/patterns/page";
@@ -189,6 +190,8 @@ export function ProtectionFields({ api }: { api: ProfileFormApi }) {
           )}
         </Field>
       </FormSection>
+
+      <BlockedReplies api={api} />
 
       <FormSection
         title="Bundles on trial"

@@ -46,6 +46,8 @@ describe("a profile's settings", () => {
     expect(screen.queryByRole("textbox", { name: "Id" })).toBeNull();
 
     // A closed section says that nothing in it is set.
+    await user.click(tab(/^Protection/));
+    await user.click(await screen.findByRole("button", { name: /^Blocked replies/, expanded: true }, T));
     const blocked = section(/^Blocked replies/);
     expect(blocked).toHaveTextContent("Everything here is at its default.");
     await user.click(blocked);
@@ -82,6 +84,8 @@ describe("a profile's settings", () => {
     core([DEFAULT, VALIDATOR, { ...KIDS, block_response: { type: "custom_ip", ipv4: "192.168.1.2", ttl: 10 } }]);
     renderApp("/profiles/kids?tab=settings");
     await screen.findByLabelText("Name", undefined, T);
+    await user.click(tab(/^Protection/));
+    await user.click(await screen.findByRole("button", { name: /^Blocked replies/, expanded: true }, T));
     const blocked = section(/^Blocked replies/);
     expect(blocked).toHaveTextContent("Changed from default: Blocked reply Custom address");
     expect(blocked).toHaveTextContent("Blocked answers open no firewall entry. Check that clients can reach the block page locally or through a permanent exception in the network firewall.");
@@ -92,7 +96,8 @@ describe("a profile's settings", () => {
     expect(screen.queryByLabelText("IPv4 address")).toBeNull();
     expect(screen.queryByText(/Blocked answers open no firewall entry/)).toBeNull();
 
-    // Temporary allows: the limits exist only when devices may allow for themselves.
+    await user.click(tab(/^Settings/));
+    // Limits apply only when devices may add their own temporary allows.
     await user.click(section(/^Temporary allows/));
     expect(screen.queryByLabelText("Active allows per device")).toBeNull();
     await user.click(screen.getByRole("switch", { name: "Temporary allows" }));

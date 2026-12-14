@@ -29,7 +29,7 @@ export function policySummary(p: NetworkPolicy) {
 function PolicyField<T extends keyof typeof modes>({ label, help, options, value, change, disabled, unavailable }: {
   label: string; help: string; options: T[]; value: T; change: (v: T) => void; disabled: boolean; unavailable?: T;
 }) {
-  return <Field label={label} help={help}>
+  return <Field className="max-w-none sm:grid-cols-[1fr_minmax(12rem,35%)] sm:items-center sm:gap-x-6 sm:[&>div]:block sm:[&_p]:mt-1" label={label} help={help}>
     {(control) => <IdSelect {...control} value={value} disabled={disabled}
       options={options.map((v) => ({ value: v, label: modes[v], disabled: v === unavailable }))}
       onChange={(v) => {
@@ -95,13 +95,14 @@ function Coverage({ view }: { view: PolicyRow }) {
   const { status } = view;
   const edge = useEdgeStatus(view.edge, 15_000);
   const online = !edge.isError && edge.data?.online;
-  return <div className="space-y-3 text-small">
+  return <div className="space-y-2 border-t pt-3 text-small">
     <h3 className="font-medium">Last edge and controller checks</h3>
     {!online && <output>{!edge.isError && edge.data?.online === false ? "Edge offline." : "Edge connection unverified."} These results are historical. Managed redirects can still send DNS to an unavailable listener.</output>}
     <p>Check the listener and both address families before retiring a port. Firewall rules can remain in place when the listener is down.</p>
     {view.status_at && <p>Last edge report · {formatTime(view.status_at)}</p>}
     {status?.interface && <p>Ingress · <SafeText mono>{status.interface}</SafeText></p>}
     {status?.ingress_reason && <p><SafeText>{status.ingress_reason}</SafeText></p>}
+    <div className="grid gap-3 sm:grid-cols-2">
     {(["ipv4", "ipv6"] as const).map((family) => {
       const report = status?.families?.find((f) => f.family === family);
       const rules = view.nat.filter((r) => r.family === family && r.state !== "cleanup_pending");
@@ -122,6 +123,7 @@ function Coverage({ view }: { view: PolicyRow }) {
         </div>)}
       </div>;
     })}
+    </div>
   </div>;
 }
 
@@ -132,14 +134,14 @@ export function NetworkPolicyEditor({ view, name }: { view: PolicyRow; name: str
   const { redirect = "off", ipv6 = "reject", destination = "off" } = policy;
   const write = useSavePolicy(view);
   const disabled = !view.editable || write.isPending || controller.isError || !generation || generation !== controller.data?.controller?.generation;
-  if (view.off_only) return <section className="space-y-4 border-t pt-4">
-    <h2 className="font-medium">DNS redirection and destination access</h2>
+  if (view.off_only) return <section className="space-y-4">
+    <h2 className="text-section font-semibold">DNS redirection and destination access</h2>
     <MissingPolicy view={view} />
     <Coverage view={view} />
   </section>;
   const changed = redirect !== (saved.redirect ?? "off") || ipv6 !== (saved.ipv6 ?? "reject") || destination !== (saved.destination ?? "off");
-  return <section className="space-y-4 border-t pt-4">
-    <h2 className="font-medium">DNS redirection and destination access</h2>
+  return <section className="space-y-4">
+    <h2 className="text-section font-semibold">DNS redirection and destination access</h2>
     {view.suspended && <div role="alert" className="space-y-1 text-small">
       <p className="font-medium">Network policy suspended</p>
       <p><SafeText>{view.suspended}</SafeText></p>

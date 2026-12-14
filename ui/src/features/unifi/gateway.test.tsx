@@ -33,7 +33,7 @@ async function open() {
   const user = userEvent.setup();
   renderApp("/unifi-devices");
   await user.click(await screen.findByRole("button", { name: gateway.name }));
-  const sheet = within(await screen.findByRole("dialog"));
+  const sheet = within(await screen.findByRole("region", { name: gateway.name }));
   const mode = await sheet.findByRole("combobox", { name: "Gateway mode" });
   return { sheet, user, mode };
 }

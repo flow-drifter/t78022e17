@@ -53,10 +53,10 @@ describe("UniFi assignments", () => {
     expect(screen.getByText("02:00:00:00:00:02 · Port 3 · Lab bench")).toBeVisible();
     expect(screen.getByText("No network profile")).toBeVisible();
     await user.click(open);
-    const sheet = within(await screen.findByRole("dialog"));
-    expect(sheet.getByLabelText("Client alias")).toBeDisabled();
-    expect(await sheet.findByRole("checkbox", { name: /Pupils/ })).toBeDisabled();
-    expect(sheet.queryByRole("checkbox", { name: /Other/ })).toBeNull();
+    const editor = within(await screen.findByRole("region", { name: client.name }));
+    expect(editor.getByLabelText("Client alias")).toBeDisabled();
+    expect(await editor.findByRole("checkbox", { name: /Pupils/ })).toBeDisabled();
+    expect(editor.queryByRole("checkbox", { name: /Other/ })).toBeNull();
     expect(calls.filter((c) => c.method !== "GET")).toEqual([]);
   });
 
@@ -71,7 +71,7 @@ describe("UniFi assignments", () => {
     expect(screen.queryByRole("button", { name: client.name })).toBeNull();
     await user.type(screen.getByRole("searchbox"), "192.0.2.44{Enter}");
     await user.click(await screen.findByRole("button", { name: client.name }, T));
-    expect(await screen.findByRole("dialog")).toBeVisible();
+    expect(await screen.findByRole("region", { name: client.name })).toBeVisible();
     expect(router.state.location.search).toMatchObject({ edge: scope.edge, q: "192.0.2.44" });
   });
 
@@ -147,12 +147,12 @@ describe("UniFi assignments", () => {
     }]);
     renderApp("/networks");
     await user.click(await screen.findByRole("button", { name: network.name }, T));
-    const sheet = within(await screen.findByRole("dialog"));
-    await user.click(sheet.getByRole("combobox", { name: "DNS profile" }));
+    const editor = within(await screen.findByRole("region", { name: network.name }));
+    await user.click(editor.getByRole("combobox", { name: "DNS profile" }));
     await user.click(await screen.findByRole("option", { name: "Default" }));
-    await user.click(sheet.getByRole("button", { name: "Preview assignment" }));
-    expect(await sheet.findByText(/assignment has changed/)).toBeVisible();
-    expect(sheet.queryByRole("button", { name: "Save assignment" })).toBeNull();
+    await user.click(editor.getByRole("button", { name: "Preview assignment" }));
+    expect(await editor.findByText(/assignment has changed/)).toBeVisible();
+    expect(editor.queryByRole("button", { name: "Save assignment" })).toBeNull();
     expect(calls.some((c) => c.method !== "GET" && c.path.startsWith("/unifi/bindings"))).toBe(false);
   });
 
@@ -164,17 +164,17 @@ describe("UniFi assignments", () => {
     }]);
     renderApp("/networks");
     await user.click(await screen.findByRole("button", { name: network.name }, T));
-    const sheet = within(await screen.findByRole("dialog"));
-    expect(sheet.queryByRole("button", { name: "Save assignment" })).toBeNull();
-    await user.click(sheet.getByRole("combobox", { name: "DNS profile" }));
+    const editor = within(await screen.findByRole("region", { name: network.name }));
+    expect(editor.queryByRole("button", { name: "Save assignment" })).toBeNull();
+    await user.click(editor.getByRole("combobox", { name: "DNS profile" }));
     await user.click(await screen.findByRole("option", { name: "Default" }));
-    await user.click(sheet.getByRole("button", { name: "Preview assignment" }));
-    expect(await sheet.findByText("Lab guest")).toBeVisible();
+    await user.click(editor.getByRole("button", { name: "Preview assignment" }));
+    expect(await editor.findByText("Lab guest")).toBeVisible();
     expect(calls.find((c) => c.path === "/unifi/preview")?.body).toMatchObject({ upsert: [{ edge: scope.edge, kind: "network", object: network.id, profile: "default" }] });
-    await waitFor(() => expect(sheet.getByRole("button", { name: "Save assignment" })).toBeEnabled());
-    await user.click(sheet.getByRole("combobox", { name: "DNS profile" }));
+    await waitFor(() => expect(editor.getByRole("button", { name: "Save assignment" })).toBeEnabled());
+    await user.click(editor.getByRole("combobox", { name: "DNS profile" }));
     await user.click(await screen.findByRole("option", { name: "Blocked" }));
-    await waitFor(() => expect(sheet.queryByRole("button", { name: "Save assignment" })).toBeNull());
+    await waitFor(() => expect(editor.queryByRole("button", { name: "Save assignment" })).toBeNull());
     expect(calls.some((c) => c.method !== "GET" && c.path.startsWith("/unifi/bindings"))).toBe(false);
   });
 });
@@ -240,12 +240,12 @@ describe("UniFi configuration", () => {
     expect(button.closest("tr")).toHaveTextContent("Awaiting confirmation");
     expect(button.closest("tr")).toHaveTextContent("Unmapped");
     await user.click(button);
-    const sheet = within(await screen.findByRole("dialog"));
-    expect(sheet.getByRole("alert")).toHaveTextContent("different controller");
-    await user.click(sheet.getByRole("button", { name: "Preview assignment" }));
-    await waitFor(() => expect(sheet.getByRole("button", { name: "Save assignment" })).toBeEnabled());
+    const editor = within(await screen.findByRole("region", { name: group.name }));
+    expect(editor.getByRole("alert")).toHaveTextContent("different controller");
+    await user.click(editor.getByRole("button", { name: "Preview assignment" }));
+    await waitFor(() => expect(editor.getByRole("button", { name: "Save assignment" })).toBeEnabled());
     expect(calls.some((c) => c.method === "PUT")).toBe(false);
-    await user.click(sheet.getByRole("button", { name: "Save assignment" }));
+    await user.click(editor.getByRole("button", { name: "Save assignment" }));
     await waitFor(() => expect(calls.find((c) => c.method === "PUT")).toMatchObject({
       path: "/unifi/bindings/b1", body: { profile: "kids", ctag: null },
     }));
@@ -263,11 +263,11 @@ describe("UniFi configuration", () => {
     expect(await screen.findByText("Previous name", {}, T)).toBeVisible();
     expect(screen.getByText(/Name conflicts/)).toBeVisible();
     await user.click(screen.getByRole("button", { name: group.name }));
-    const sheet = within(await screen.findByRole("dialog"));
-    await user.type(sheet.getByLabelText("Policy tag ($ctag)"), "campus");
-    await user.click(sheet.getByRole("button", { name: "Preview assignment" }));
-    await waitFor(() => expect(sheet.getByRole("button", { name: "Save assignment" })).toBeEnabled());
-    await user.click(sheet.getByRole("button", { name: "Save assignment" }));
+    const editor = within(await screen.findByRole("region", { name: group.name }));
+    await user.type(editor.getByLabelText("Policy tag ($ctag)"), "campus");
+    await user.click(editor.getByRole("button", { name: "Preview assignment" }));
+    await waitFor(() => expect(editor.getByRole("button", { name: "Save assignment" })).toBeEnabled());
+    await user.click(editor.getByRole("button", { name: "Save assignment" }));
     await waitFor(() => expect(calls.filter((c) => c.method === "PUT")).toHaveLength(1));
     expect(calls.find((c) => c.method === "PUT")).toMatchObject({ path: "/unifi/bindings/b1", body: { profile: "kids", ctag: "campus" } });
     expect(calls.find((c) => c.method === "POST")?.body).toMatchObject({ upsert: [{ id: "b1", ctag: "campus", object: group.id }] });
@@ -287,9 +287,9 @@ describe("Site-specific device details", () => {
     expect(screen.getByText("Pending adoption")).toBeVisible();
     expect(screen.getByText("Activation unconfirmed")).toBeVisible();
     await user.click(screen.getByRole("button", { name: "Gateway A" }));
-    const sheet = within(await screen.findByRole("dialog"));
-    expect(sheet.getByText(client.uplink.switch_mac)).toBeVisible();
-    expect(sheet.queryByLabelText("Client alias")).toBeNull();
+    const editor = within(await screen.findByRole("region", { name: "Gateway A" }));
+    expect(editor.getByText(client.uplink.switch_mac)).toBeVisible();
+    expect(editor.queryByLabelText("Client alias")).toBeNull();
   });
 
   it("reports activation for each edge after reopening the controller page", async () => {
@@ -322,10 +322,10 @@ describe("Network policies", () => {
     inventory(false, [{ path, body: [view] }, { path: "/edges/north/status", body: { online: false } }]);
     renderApp("/networks?edge=north");
     await user.click(await screen.findByRole("button", { name: network.name }, T));
-    const sheet = within(await screen.findByRole("dialog"));
-    expect(await sheet.findByText(/Edge offline. These results are historical/)).toBeVisible();
-    expect(sheet.getByText(/Last DNS check · redirect/)).toHaveTextContent("192.0.2.1:5340");
-    expect(sheet.getByText(/Last destination check · active/)).toBeVisible();
+    const editor = within(await screen.findByRole("region", { name: network.name }));
+    expect(await editor.findByText(/Edge offline. These results are historical/)).toBeVisible();
+    expect(editor.getByText(/Last DNS check · redirect/)).toHaveTextContent("192.0.2.1:5340");
+    expect(editor.getByText(/Last destination check · active/)).toBeVisible();
   });
 
   it("shows incomplete coverage even after controller acceptance and prevents managing rules with read-only keys", async () => {
@@ -333,12 +333,12 @@ describe("Network policies", () => {
     const { calls } = inventory(false, [{ path, body: [{ ...view, can_manage: false }] }]);
     renderApp("/networks?edge=north");
     await user.click(await screen.findByRole("button", { name: network.name }, T));
-    const sheet = within(await screen.findByRole("dialog"));
-    expect(await sheet.findByText("No IPv6 rule")).toBeVisible();
-    expect(sheet.getByText("Helper failed")).toBeVisible();
-    expect(sheet.getByText(/Controller · accepted/)).toBeVisible();
-    expect(sheet.getByText("192.0.2.1:5340")).toBeVisible();
-    await user.click(sheet.getByRole("combobox", { name: "DNS redirection" }));
+    const editor = within(await screen.findByRole("region", { name: network.name }));
+    expect(await editor.findByText("No IPv6 rule")).toBeVisible();
+    expect(editor.getByText("Helper failed")).toBeVisible();
+    expect(editor.getByText(/Controller · accepted/)).toBeVisible();
+    expect(editor.getByText("192.0.2.1:5340")).toBeVisible();
+    await user.click(editor.getByRole("combobox", { name: "DNS redirection" }));
     expect(await screen.findByRole("option", { name: "Manage" })).toHaveAttribute("aria-disabled", "true");
     expect(calls.find((c) => c.path === path)?.query.get("edge")).toBe("north");
     expect(calls.every((c) => c.method === "GET")).toBe(true);
@@ -350,9 +350,9 @@ describe("Network policies", () => {
     renderApp("/networks");
     expect(await screen.findByText("Suspended · Check · Enforce", {}, T)).toBeVisible();
     await user.click(screen.getByRole("button", { name: network.name }));
-    const sheet = within(await screen.findByRole("dialog"));
-    expect(sheet.getByText("Network policy suspended")).toBeVisible();
-    await user.click(sheet.getByRole("button", { name: "Review network policy" }));
+    const editor = within(await screen.findByRole("region", { name: network.name }));
+    expect(editor.getByText("Network policy suspended")).toBeVisible();
+    await user.click(editor.getByRole("button", { name: "Review network policy" }));
     const review = within(await screen.findByRole("alertdialog"));
     expect(review.getByText(/Confirm these settings/)).toHaveTextContent(network.id);
     expect(calls.every((c) => c.method === "GET")).toBe(true);
@@ -365,12 +365,12 @@ describe("Network policies", () => {
     const { calls } = inventory(true, [{ path, body: [view] }, { path, method: "PUT", body: view }]);
     renderApp("/networks");
     await user.click(await screen.findByRole("button", { name: network.name }, T));
-    const sheet = within(await screen.findByRole("dialog"));
+    const editor = within(await screen.findByRole("region", { name: network.name }));
     for (const [name, option] of [["DNS redirection", "Manage"], ["IPv6 DNS", "Reject"], ["Destination access", "Monitor"]] as const) {
-      await user.click(await sheet.findByRole("combobox", { name }));
+      await user.click(await editor.findByRole("combobox", { name }));
       await user.click(await screen.findByRole("option", { name: option }));
     }
-    await user.click(sheet.getByRole("button", { name: "Review network policy" }));
+    await user.click(editor.getByRole("button", { name: "Review network policy" }));
     const review = within(await screen.findByRole("alertdialog"));
     expect(review.getByText(/Existing UniFi blocks still apply/)).toBeVisible();
     expect(review.getByText(/Stopping the edge/)).toBeVisible();
@@ -412,10 +412,10 @@ describe("Network policies", () => {
     inventory(true, [{ path, body: [{ ...view, off_only: true, can_manage: false, reason: "Network disabled" }] }]);
     renderApp("/networks?edge=north");
     await user.click(await screen.findByRole("button", { name: network.name }, T));
-    const sheet = within(await screen.findByRole("dialog"));
-    expect(await sheet.findByRole("button", { name: "Turn off policy" })).toBeEnabled();
-    expect(sheet.queryByRole("combobox", { name: "Destination access" })).toBeNull();
-    expect(sheet.queryByRole("combobox", { name: "DNS redirection" })).toBeNull();
+    const editor = within(await screen.findByRole("region", { name: network.name }));
+    expect(await editor.findByRole("button", { name: "Turn off policy" })).toBeEnabled();
+    expect(editor.queryByRole("combobox", { name: "Destination access" })).toBeNull();
+    expect(editor.queryByRole("combobox", { name: "DNS redirection" })).toBeNull();
   });
 
   it("offers only removal for a saved policy missing from the latest read", async () => {

@@ -1,9 +1,8 @@
 import { EdgeSelector } from "@/components/patterns/scope";
 import { useScope } from "@/features/unifi/shared";
 import { useProfileUsage } from "@/features/unifi/usage";
-// Profiles (DESIGN §5, §11 area 2): which protection exists, who gets each, and what each does.
-import { Link } from "@tanstack/react-router";
-import { CopyIcon, PlusIcon } from "lucide-react";
+import { Link, useNavigate } from "@tanstack/react-router";
+import { CopyIcon, PlusIcon, ShieldCheckIcon, CircleHelpIcon } from "lucide-react";
 import { CollectionTable, type Column } from "@/components/patterns/collection";
 import { Empty, PageHeader, Panel } from "@/components/patterns/page";
 import { QueryView } from "@/components/patterns/states";
@@ -40,33 +39,49 @@ function columns(usage: ReturnType<typeof useProfileUsage>["data"], edge?: strin
       priority: "primary",
       sort: (a, b) => (a.name ?? "").localeCompare(b.name ?? ""),
       cell: (p) => (
-        <span className="flex min-w-0 flex-col gap-0.5">
-          <span className="flex flex-wrap items-center gap-x-2 gap-y-0.5">
-            <Link to="/profiles/$profileId" params={{ profileId: p.id ?? "" }} className="font-medium underline underline-offset-2">
+        <div className="flex items-center gap-3">
+          <span className="hidden size-9 shrink-0 items-center justify-center rounded-lg border bg-info-surface text-info-foreground sm:flex">
+            <ShieldCheckIcon className="size-5" aria-hidden />
+          </span>
+          <span>
+            <Link to="/profiles/$profileId" params={{ profileId: p.id ?? "" }} search={{ tab: "protection" }}
+              className="font-semibold hover:underline" onClick={e => e.stopPropagation()}>
               <SafeText>{p.name || p.id}</SafeText>
             </Link>
-            {p.system && <StatusBadge title="Picket made this profile and needs it. It can be edited in part, not deleted.">System</StatusBadge>}
+            {p.system && <StatusBadge title="Picket requires this profile. Some settings are fixed.">System</StatusBadge>}
+            <span className="block text-caption text-muted-foreground">{p.block?.length ?? 0} blocking {p.block?.length === 1 ? "bundle" : "bundles"}</span>
           </span>
-          <span className="font-mono text-caption text-muted-foreground">{escapeControl(p.id ?? "")}</span>
-        </span>
+        </div>
       ),
     },
     {
-      id: "reach",
-      header: "Assigned to",
-      priority: "status",
+      id: "reach", header: "Usage", priority: "status", className: "sm:w-1/3",
       cell: (p) => {
         if (!usage) return <span className="text-muted-foreground">Unknown</span>;
-        const rows = usage.find((u) => u.profile === p.id)?.bindings.filter((b) => !edge || edge === b.edge);
-        if (!rows?.length) return "Unassigned";
-        return <SafeText>{rows.map((b) => [b.edge, b.name || b.object].join(" · ")).join(", ")}</SafeText>;
+        const rows = usage.find(u => u.profile === p.id)?.bindings.filter(b => !edge || edge === b.edge);
+        if (!rows?.length) return edge ? "None on this edge" : "Unassigned";
+        const count = new Set(rows.map(b => b.edge)).size;
+        const inactive = rows.filter(b => b.state !== "active").length;
+        return <>
+          <div className="font-medium">{rows.length} <span className="max-sm:sr-only">{rows.length === 1 ? "assignment" : "assignments"}</span></div>
+          <span className="text-caption text-muted-foreground">{count} {count === 1 ? "edge" : "edges"}</span>
+          {inactive > 0 && <span className="text-caption text-attention-foreground"> · {inactive} inactive</span>}
+        </>;
       },
     },
+    {
+      id: "locations", header: "Assigned to", priority: "detail", from: "more",
+      cell: (p) => {
+        const rows = usage?.find(u => u.profile === p.id)?.bindings.filter(b => !edge || edge === b.edge);
+        return <SafeText>{rows?.map(b => [b.edge, b.name || b.object].join(" · ")).join(", ")}</SafeText>;
+      },
+    },
+    { id: "key", header: "Profile ID", priority: "detail", from: "more", cell: p => <SafeText mono>{p.id}</SafeText> },
     {
       id: "blocks",
       header: "Blocks with",
       priority: "detail",
-      from: "md",
+      from: "more",
       cell: (p) => (
         <BundleIds
           ids={p.block ?? []}
@@ -78,7 +93,7 @@ function columns(usage: ReturnType<typeof useProfileUsage>["data"], edge?: strin
       id: "trial",
       header: "On trial",
       priority: "detail",
-      from: "lg",
+      from: "more",
       cell: (p) =>
         (p.trial_bundles ?? []).length === 0 ? (
           <span className="text-muted-foreground">None</span>
@@ -93,17 +108,17 @@ function columns(usage: ReturnType<typeof useProfileUsage>["data"], edge?: strin
           </span>
         ),
     },
-    { id: "query_log", header: "Query log", priority: "detail", from: "lg", cell: (p) => label(QUERY_LOG, p.query_log ?? "all") },
+    { id: "query_log", header: "Query log", priority: "detail", from: "more", cell: (p) => label(QUERY_LOG, p.query_log ?? "all") },
     {
       id: "copy",
       header: "Duplicate",
-      className: "max-sm:w-14",
+      className: "w-14",
       headerHidden: true,
       priority: "action",
       cell: (p) => (
-        <Button asChild variant="ghost" size="sm">
+        <Button asChild variant="ghost" size="icon-sm">
           <Link to="/new/profile" search={{ from: p.id ?? "" }} aria-label={`Duplicate ${escapeControl(p.name || p.id || "")}`}>
-            <CopyIcon /> <span className="hidden sm:inline">Duplicate</span>
+            <CopyIcon />
           </Link>
         </Button>
       ),
@@ -112,6 +127,7 @@ function columns(usage: ReturnType<typeof useProfileUsage>["data"], edge?: strin
 }
 
 export function ProfilesPage() {
+  const navigate = useNavigate();
   const profiles = useEntities("profiles");
   const { edge, change } = useScope();
   const usage = useProfileUsage();
@@ -126,8 +142,8 @@ export function ProfilesPage() {
     <div className="space-y-4">
       <PageHeader
         title="Profiles"
-        description="Profiles are shared across edges. Filter assignments by edge to see where each profile is used. Edits affect every edge that uses the profile."
-        actions={<><EdgeSelector value={edge ?? "all"} onChange={(value) => change(value === "all" ? undefined : value)} />{create}</>}
+        description="Edit a profile once to update every edge that uses it."
+        actions={<><EdgeSelector className="w-40" value={edge ?? "all"} onChange={(value) => change(value === "all" ? undefined : value)} />{create}</>}
       />
       <ConfigRollout followKey={PROFILES_FOLLOW} title="The profile list's way to the edges" />
       <Panel>
@@ -137,6 +153,7 @@ export function ProfilesPage() {
               label="Profiles"
               columns={columns(usage.data, edge)}
               rows={list}
+              onRowClick={p => void navigate({ to: "/profiles/$profileId", params: { profileId: p.id ?? "" }, search: { tab: "protection" } })}
               rowKey={(p) => p.id ?? ""}
               rowLabel={(p) => p.name || p.id || ""}
               empty={
@@ -148,6 +165,10 @@ export function ProfilesPage() {
           )}
         </QueryView>
       </Panel>
+      <p className="flex items-start gap-2 text-small text-muted-foreground">
+        <CircleHelpIcon className="mt-0.5 size-4 shrink-0" aria-hidden />
+        Select a profile to see all assignments. The edge filter only changes the counts and details in this list.
+      </p>
       {usage.error && <p role="alert">Profile assignments could not be verified.</p>}
     </div>
   );

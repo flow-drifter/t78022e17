@@ -9,4 +9,4 @@ export const routes = [
   page("/networks/controller", () => import("@/features/unifi/controller"), "ControllerPage"),
 ];
 
-export const nav: NavEntry[] = [{ group: "protect", order: 15, to: "/networks", label: "Networks", icon: WaypointsIcon }];
+export const nav: NavEntry[] = [{ group: "protect", order: 8, to: "/networks", label: "Networks", icon: WaypointsIcon }];

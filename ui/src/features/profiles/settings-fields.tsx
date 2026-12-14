@@ -154,6 +154,37 @@ export function BasicsFields({ api }: { api: ProfileFormApi }) {
   );
 }
 
+export function BlockedReplies({ api }: Readonly<{ api: ProfileFormApi }>) {
+  const [open, setOpen] = React.useState(true);
+  const { v } = api;
+  const custom = api.shown("block_response.ipv4");
+  return (
+    <FormSection
+      title="Blocked replies"
+      description="What a device gets for a name this profile blocks."
+      advanced open={open} onOpenChange={setOpen}
+      errors={api.errorsIn("blocked")}
+      notes={api.notesIn(["block_response.type", "block_response.ttl"])}
+      warning={profileWarnings(v).blocked}
+    >
+      <Choice api={api} path="block_response.type" terms={BLOCK_RESPONSE} help="The answer sent in place of the real one." />
+      {custom && (
+        <>
+          <Field label="IPv4 address" help="Sent for blocked A queries: usually a host that shows a block page. Leave empty to send no IPv4 address." {...api.field("block_response.ipv4")}>
+            {(control) => <Input {...control} className="max-w-md font-mono" value={v.block_response.ipv4 ?? ""} placeholder="192.0.2.1" onChange={(e) => api.set("block_response.ipv4", e.target.value.trim() || null)} autoComplete="off" />}
+          </Field>
+          <Field label="IPv6 address" help="Sent for blocked AAAA queries. Leave empty to send no IPv6 address." {...api.field("block_response.ipv6")}>
+            {(control) => <Input {...control} className="max-w-md font-mono" value={v.block_response.ipv6 ?? ""} placeholder="2001:db8::1" onChange={(e) => api.set("block_response.ipv6", e.target.value.trim() || null)} autoComplete="off" />}
+          </Field>
+        </>
+      )}
+      <Setting api={api} path="block_response.ttl" help="How long a device keeps a blocked reply, in seconds, before it asks again. A short lifetime lets an allow take effect quickly.">
+        {(control) => <NumberInput {...control} value={v.block_response.ttl} onChange={(n) => api.set("block_response.ttl", n)} unit="seconds" />}
+      </Setting>
+    </FormSection>
+  );
+}
+
 /** The sections after Basics, closed until opened. */
 export function AdvancedFields({ api }: { api: ProfileFormApi }) {
   const zones = useEntities("forward-zones");
@@ -161,7 +192,6 @@ export function AdvancedFields({ api }: { api: ProfileFormApi }) {
   const { v } = api;
   const warn = profileWarnings(v);
   // Which of these the form shows is one rule, shared with its checks (model.ts `hiddenWhy`).
-  const custom = api.shown("block_response.ipv4");
   const selfService = api.shown("temporary_allows.max_duration");
   const fw = api.shown("firewall.grace_s");
   const security = (providers.data ?? []).filter((p) => (p.category ?? "security") === "security").map((p) => p.id ?? "");
@@ -236,30 +266,6 @@ export function AdvancedFields({ api }: { api: ProfileFormApi }) {
   );
   return (
     <>
-      <FormSection
-        title="Blocked replies"
-        description="What a device gets for a name this profile blocks."
-        advanced
-        errors={api.errorsIn("blocked")}
-        notes={api.notesIn(["block_response.type", "block_response.ttl"])}
-        warning={warn.blocked}
-      >
-        <Choice api={api} path="block_response.type" terms={BLOCK_RESPONSE} help="The answer sent in place of the real one." />
-        {custom && (
-          <>
-            <Field label="IPv4 address" help="Sent for blocked A queries: usually a host that shows a block page. Leave empty to send no IPv4 address." {...api.field("block_response.ipv4")}>
-              {(control) => <Input {...control} className="max-w-md font-mono" value={v.block_response.ipv4 ?? ""} placeholder="192.168.1.2" onChange={(e) => api.set("block_response.ipv4", e.target.value.trim() || null)} autoComplete="off" />}
-            </Field>
-            <Field label="IPv6 address" help="Sent for blocked AAAA queries. Leave empty to send no IPv6 address." {...api.field("block_response.ipv6")}>
-              {(control) => <Input {...control} className="max-w-md font-mono" value={v.block_response.ipv6 ?? ""} placeholder="fd00::2" onChange={(e) => api.set("block_response.ipv6", e.target.value.trim() || null)} autoComplete="off" />}
-            </Field>
-          </>
-        )}
-        <Setting api={api} path="block_response.ttl" help="How long a device keeps a blocked reply, in seconds, before it asks again. A short lifetime lets an allow take effect quickly.">
-          {(control) => <NumberInput {...control} value={v.block_response.ttl} onChange={(n) => api.set("block_response.ttl", n)} unit="seconds" />}
-        </Setting>
-      </FormSection>
-
       <FormSection
         title="Temporary allows"
         description="Whether a device may allow a blocked name for itself for a limited time."

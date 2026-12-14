@@ -1,10 +1,11 @@
 import { useEffect, useRef } from "react";
+import { ProfilePill } from "./listing";
 import { assignmentReason } from "./reasons";
 import { Link, useNavigate, useSearch } from "@tanstack/react-router";
 import { useQueryClient } from "@tanstack/react-query";
 import { useControllerStatus } from "@/api/queries";
 import type { EffectiveView } from "@/api/schema";
-import { PageHeader, Panel } from "@/components/patterns/page";
+import { PageHeader } from "@/components/patterns/page";
 import { EdgeSelector } from "@/components/patterns/scope";
 import { StatusText } from "@/components/patterns/status";
 import { SafeText } from "@/components/patterns/text";
@@ -21,14 +22,13 @@ export function useScope() {
 }
 
 export function EdgeName({ edge }: { edge: string }) {
-  return <Link className="underline underline-offset-2" to="/edges/$edgeId" params={{ edgeId: edge }}><SafeText>{edge}</SafeText></Link>;
+  const status = useControllerStatus();
+  const name = status.data?.edges.find(item => item.edge === edge)?.name;
+  return <Link className="underline underline-offset-2" to="/edges/$edgeId" params={{ edgeId: edge }}><SafeText>{name || edge}</SafeText></Link>;
 }
 
-export function InventoryHeader({ title, description }: { title: string; description: string }) {
-  const { edge, change } = useScope();
+export function useInventoryScope() {
   const status = useControllerStatus();
-  const controller = status.data?.controller;
-  const error = status.data?.last_read?.error;
   const qc = useQueryClient();
   const revision = status.data && JSON.stringify([
     status.data.controller?.generation, status.data.controller?.updated_at, status.data.last_complete_read?.read_id,
@@ -41,19 +41,30 @@ export function InventoryHeader({ title, description }: { title: string; descrip
     // Inventory can load before status, including while the first controller read finishes.
     void qc.invalidateQueries({ queryKey: ["unifi"], predicate: (q) => q.queryKey[1] !== "status" && q.queryKey[1] !== "writes" });
   }, [qc, revision]);
+  return useScope();
+}
+
+export function InventoryHeader({ title, description }: { title: string; description: string }) {
+  const { edge, change } = useScope();
+  const status = useControllerStatus();
+  const controller = status.data?.controller;
+  const error = status.data?.last_read?.error;
   return (
     <>
       <PageHeader title={title} description={description} actions={
         <>
-          <EdgeSelector value={edge ?? "all"} onChange={(value) => change(value === "all" ? undefined : value)} />
-          <Button variant="outline" asChild><Link to="/networks/controller">Controller settings</Link></Button>
+          <EdgeSelector className="w-40" value={edge ?? "all"} onChange={(value) => change(value === "all" ? undefined : value)} />
+          <Button variant="ghost" asChild><Link to="/networks/controller">Controller settings</Link></Button>
         </>
       } />
       {status.error && <p role="alert">Cannot verify controller status. {errorMessage(status.error)}</p>}
       {status.data && !controller && <p>No controller configured. Connect a controller to read UniFi inventory.</p>}
+      {error && <p role="alert"><SafeText>{error.detail ?? error.code}</SafeText></p>}
       {controller && !status.isError && (
-        <Panel title="Policy delivery" description={status.data?.writes_enabled ? "Controller writes enabled" : "Read-only access"}>
-          {error && <p role="alert"><SafeText>{error.detail ?? error.code}</SafeText></p>}
+        <details className="space-y-2 text-small">
+          <summary className="w-fit cursor-pointer text-muted-foreground">
+            Policy delivery · {status.data?.writes_enabled ? "Controller writes enabled" : "Read-only access"}
+          </summary>
           {status.data?.edges.filter((e) => e.site && (!edge || edge === e.edge)).map((e) => {
             const site = status.data.sites.find((s) => s.id === e.site);
             return (
@@ -64,11 +75,11 @@ export function InventoryHeader({ title, description }: { title: string; descrip
                 {e.lease_expires_at && <span>Expiry {formatTime(e.lease_expires_at)}</span>}
                 <span className="break-all">Offered <SafeText mono>{e.assignment ?? "—"}</SafeText></span>
                 <span className="break-all">Applied <SafeText mono>{e.applied ?? "—"}</SafeText></span>
-                <StatusText tone={e.state === "active" ? "ok" : "attention"}>{e.state === "pending" ? "Awaiting activation" : e.state}</StatusText>
+                <StatusText tone={e.state === "active" ? "ok" : "attention"}>{e.state}</StatusText>
               </div>
             );
           })}
-        </Panel>
+        </details>
       )}
     </>
   );
@@ -80,7 +91,8 @@ export function DnsAccess({ policy }: { policy: Pick<EffectiveView, "ordinary" |
   const namedReason = named.refusal ?? named.selected;
   return (
     <div className="space-y-0.5">
-      <StatusText tone={ordinary.profile ? "ok" : "attention"}><SafeText>{ordinary.profile ?? "Refused"}</SafeText></StatusText>
+      <div className="mb-1 text-caption text-muted-foreground">Ordinary DNS</div>
+      <ProfilePill id={ordinary.profile} />
       <div className="text-small"><SafeText>{reason && assignmentReason(reason)}</SafeText></div>
       <div className="text-caption text-muted-foreground">Named DoH / DoT · <SafeText>{named.profiles.join(", ") || "None"}</SafeText>
         {namedReason && namedReason !== reason && <> · <SafeText>{assignmentReason(namedReason)}</SafeText></>}</div>

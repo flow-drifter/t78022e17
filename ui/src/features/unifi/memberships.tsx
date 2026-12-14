@@ -7,6 +7,8 @@ import { errorMessage } from "@/api/errors";
 import { Confirm } from "@/components/patterns/confirm";
 import { Panel } from "@/components/patterns/page";
 import { TimeAgo } from "@/components/patterns/time";
+import { ProfilePill } from "./listing";
+import { IdSelect } from "@/components/patterns/select";
 import { Field } from "@/components/patterns/field";
 import { QueryView } from "@/components/patterns/states";
 import { SafeText } from "@/components/patterns/text";
@@ -145,25 +147,16 @@ export function MembershipEditor({ device: d }: { device: (ClientView | DeviceVi
   return (
     <div className="space-y-4">
       {!writable && <p className="text-small">Read only. Controller write permission has not been verified.</p>}
-      {clientDevice && (
-        <>
-          <Field label="Client alias">{(control) => <Input {...control} disabled={!writable} value={alias} onChange={(e) => setAlias(e.target.value)} />}</Field>
-          <ControllerWrite disabled={!writable || alias.trim() === (d.name ?? "")} label="Rename in UniFi"
-            preview={<p><SafeText>{d.name || d.mac}</SafeText> → <SafeText>{alias.trim() || "Remove alias"}</SafeText></p>} body={{ generation: d.generation, site: d.site, op: { rename_client: { mac: d.mac, name: alias.trim() } } }} />
-        </>
-      )}
       <QueryView query={groups} what="Memberships">
         {() => (
           <fieldset className="space-y-2" disabled={!canEditMemberships || groups.isError}>
-            <legend className="font-medium">{clientDevice ? "Mapped client groups" : "Mapped device tags"}</legend>
+            <legend className="text-section font-semibold">{clientDevice ? "Client groups" : "Device tags"}</legend>
             {writable && !canEditMemberships && <p className="text-small">The controller did not report this capability.</p>}
             {mapped.length === 0 && <p className="text-small">Associate a profile under Networks first.</p>}
-            {mapped.map((g) => (
-              <label key={g.id} className="flex items-center gap-2">
-                <input type="checkbox" checked={edits[g.id] ?? member(g.id)} onChange={(e) => setEdits({ ...edits, [g.id]: e.target.checked })} />
-                <SafeText>{g.name}</SafeText> → <SafeText>{g.profile}</SafeText>
-              </label>
-            ))}
+            {!!mapped.length && <MembershipChoices groups={mapped} clientDevice={clientDevice}
+              selected={mapped.filter(g => edits[g.id] ?? member(g.id)).map(g => g.id)}
+              multiple={mapped.filter(g => member(g.id)).length > 1}
+              change={ids => setEdits(Object.fromEntries(mapped.map(g => [g.id, ids.includes(g.id)])))} />}
             <p className="text-small text-muted-foreground">Unrelated memberships stay unchanged.</p>
             <ControllerWrite disabled={!canEditMemberships || groups.isError || (!changes.add.length && !changes.remove.length)} label="Update membership in UniFi"
               preview={<>
@@ -176,6 +169,38 @@ export function MembershipEditor({ device: d }: { device: (ClientView | DeviceVi
           </fieldset>
         )}
       </QueryView>
+      {clientDevice && (
+        <div className="flex flex-wrap items-end gap-2 border-t pt-4">
+          <Field className="grow" label="Client alias">{(control) => <Input {...control} disabled={!writable} value={alias} onChange={(e) => setAlias(e.target.value)} />}</Field>
+          <ControllerWrite disabled={!writable || alias.trim() === (d.name ?? "")} label="Rename in UniFi"
+            preview={<p><SafeText>{d.name || d.mac}</SafeText> → <SafeText>{alias.trim() || "Remove alias"}</SafeText></p>} body={{ generation: d.generation, site: d.site, op: { rename_client: { mac: d.mac, name: alias.trim() } } }} />
+        </div>
+      )}
     </div>
   );
+}
+
+function MembershipChoices({ groups, clientDevice, selected, multiple, change }: Readonly<{
+  groups: { id: string; name?: string | null; profile: string }[];
+  clientDevice: boolean; selected: string[]; multiple: boolean; change: (ids: string[]) => void;
+}>) {
+  return <>
+    <div className="flex flex-wrap items-center justify-between gap-2">
+      <p className="text-small text-muted-foreground">{clientDevice ? "Groups replace the network profile." : "Devices need one mapped profile."}</p>
+      <Button variant="ghost" size="sm" disabled={!selected.length} onClick={() => change([])}>
+        {clientDevice ? "Use network" : "Clear tag"}
+      </Button>
+    </div>
+    {clientDevice || multiple ? <div className="flex flex-wrap gap-2">
+      {groups.map(g => <label key={g.id} className="flex min-w-0 items-center gap-2 rounded-md border px-3 py-2 text-small has-checked:border-primary/50 has-checked:bg-accent/40">
+        <input type="checkbox" className="size-4 shrink-0 accent-primary" checked={selected.includes(g.id)}
+          onChange={e => change(e.target.checked ? [...selected, g.id] : selected.filter(id => id !== g.id))} />
+        <SafeText>{g.name || g.id}</SafeText>
+        <ProfilePill id={g.profile} />
+      </label>)}
+    </div> : <Field label="Profile tag">
+      {control => <IdSelect {...control} nullable noneLabel="No mapped tag" value={selected[0]} onChange={id => change(id ? [id] : [])}
+        options={groups.map(g => ({ value: g.id, label: (g.name || g.id) + " · " + g.profile }))} />}
+    </Field>}
+  </>;
 }

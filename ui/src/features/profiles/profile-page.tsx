@@ -224,7 +224,7 @@ export function ProfilePage() {
             {p?.system && <StatusBadge title="Picket made this profile and needs it. It can be edited in part, not deleted.">System</StatusBadge>}
           </PairBadges>
         }
-        description="The protection its devices get: what it blocks and allows with, what is on trial, which lookups it asks, and how it answers."
+        description="Shared profile · Changes apply across all edges that use this profile."
         actions={
           <Button asChild variant="outline">
             <Link to="/new/profile" search={{ from: profileId }}>

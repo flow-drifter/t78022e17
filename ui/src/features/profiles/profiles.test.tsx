@@ -32,11 +32,15 @@ describe("the profiles collection", () => {
     renderApp("/profiles");
     const table = await screen.findByRole("table", { name: "Profiles" }, T);
     const kids = within(table).getByRole("link", { name: "Kids" }).closest("tr")!;
-    await waitFor(() => expect(kids).toHaveTextContent("north · Classroom, south · Tablets"), T);
-    expect(within(kids).getByRole("link", { name: "block-common" })).toHaveAttribute("href", "/bundles/block-common");
+    await waitFor(() => expect(kids).toHaveTextContent("2 assignments"), T);
+    expect(kids).toHaveTextContent("2 edges");
+    await userEvent.setup().click(within(kids).getByRole("button", { name: "More about Kids" }));
+    const detail = kids.nextElementSibling as HTMLElement;
+    expect(detail).toHaveTextContent("north · Classroom, south · Tablets");
+    expect(within(detail).getByRole("link", { name: "block-common" })).toHaveAttribute("href", "/bundles/block-common");
     // A trial observes: its link leads to what it would have blocked.
-    expect(within(kids).getByRole("link", { name: "block-new" })).toHaveAttribute("href", "/profiles/kids/trials/block-new");
-    expect(kids).toHaveTextContent("Observing");
+    expect(within(detail).getByRole("link", { name: "block-new" })).toHaveAttribute("href", "/profiles/kids/trials/block-new");
+    expect(detail).toHaveTextContent("Observing");
     const def = within(table).getByRole("link", { name: "Default" }).closest("tr")!;
     expect(def).toHaveTextContent("Unassigned");
     expect(screen.getByRole("link", { name: "New profile" })).toHaveAttribute("href", "/new/profile");
@@ -345,8 +349,6 @@ describe("a profile's page: one draft across its tabs", () => {
     ]);
     renderApp("/profiles/kids?tab=settings");
     await user.type(await screen.findByLabelText("Name", undefined, T), " two");
-    await user.click(tab(/^Protection/));
-    await screen.findByRole("group", { name: "Block bundles" }, T);
     await user.click(screen.getByRole("button", { name: "Save profile" }));
     const summary = await waitFor(() => {
       const el = document.querySelector("[data-slot=error-summary]");
@@ -355,9 +357,9 @@ describe("a profile's page: one draft across its tabs", () => {
     }, T);
     // Core's path is named by the field's label, and the tab that holds it says so.
     expect(summary).toHaveTextContent("Blocked reply lifetime: block_response.ttl is at most 86400");
-    expect(tab(/^Settings/)).toHaveAccessibleName("Settings · 1 problem");
+    expect(tab(/^Protection/)).toHaveAccessibleName("Protection · 1 problem");
     await user.click(within(summary).getByRole("link", { name: "Blocked reply lifetime" }));
-    // The tab opens, the closed section opens for its problem, and the field has the focus.
+    // The tab opens with focus on the invalid field.
     const field = await screen.findByLabelText("Blocked reply lifetime", undefined, T);
     await waitFor(() => expect(field).toHaveFocus(), T);
     expect(field).toHaveAttribute("aria-invalid", "true");

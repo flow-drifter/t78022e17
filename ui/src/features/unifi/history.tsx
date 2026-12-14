@@ -1,3 +1,10 @@
+import { useState } from "react";
+import { useQuery } from "@tanstack/react-query";
+import { Link } from "@tanstack/react-router";
+import { useControllerStatus } from "@/api/queries";
+import { Button } from "@/components/ui/button";
+import { inventoryKey } from "./search";
+import { locationOf, reportQuery, useNames } from "./reports";
 import type { DeviceContext } from "@/api/schema";
 import { Facts, Panel } from "@/components/patterns/page";
 import { SafeText } from "@/components/patterns/text";
@@ -23,7 +30,50 @@ const gaps = new Map([
   ["neighbours_truncated", "Only some devices sharing the port are shown."],
 ]);
 
-/** Only use the event-time evidence returned with this record. A live name or port may have changed. */
+function LatestLocation({ context: c }: Readonly<{ context: DeviceContext }>) {
+  const status = useControllerStatus();
+  const reports = useQuery(reportQuery(!!c.device, c.edge));
+  const names = useNames(c.edge);
+  if (status.isError || reports.isError) return <p role="alert">Unable to check the latest inventory.</p>;
+  if (!status.data || !reports.data) return <p>Checking inventory…</p>;
+  const site = status.data.sites.find(s => s.id === c.site);
+  const generation = status.data.controller?.generation;
+  const found = reports.data.find(d => d.mac === c.mac && d.site === c.site && d.generation === generation &&
+    d.effective.some(e => e.edge === c.edge));
+  if (!generation || !site || !found?.mac) return <p>No matching device in the latest inventory for this edge and site.</p>;
+  const online = "tags" in found ? found.connected : found.active;
+  return <>
+    <p className="font-medium"><SafeText>{locationOf(found, names) || "Location unknown"}</SafeText></p>
+    <p className="text-caption text-muted-foreground">
+      {online === false && "Offline · "}Inventory {site.freshness} · {formatTime(found.last_seen || site.observed_at)}
+    </p>
+    <Link className="text-primary underline underline-offset-2" to={c.device ? "/unifi-devices" : "/client-devices"}
+      search={{ edge: c.edge, record: inventoryKey(c.edge, found.site, found.mac) }}>
+      <SafeText>{found.name || found.mac}</SafeText>
+    </Link>
+  </>;
+}
+
+/** Keep the saved observation independent of the optional lookup of today's inventory. */
+function LocationComparison({ context: c }: Readonly<{ context: DeviceContext }>) {
+  const [compare, setCompare] = useState(false);
+  const parent = (mac?: string | null) => mac && (c.parents.find(p => p.mac === mac)?.name || mac);
+  const saved = [parent(c.ap_mac), c.essid, parent(c.switch_mac), c.port != null && `Port ${c.port}`, c.port_name].filter(Boolean).join(" · ");
+  return <div className="grid gap-3 text-small wrap-anywhere sm:grid-cols-2">
+    <div className="rounded-lg border bg-muted/40 p-3">
+      <h3 className="mb-1 font-semibold">At query time</h3>
+      <p className="font-medium"><SafeText>{saved || "Location unknown"}</SafeText></p>
+      <p className="text-caption text-muted-foreground">{formatTime(c.at)} · {c.confidence}</p>
+    </div>
+    {c.mac && c.site && <div className="rounded-lg border p-3">
+      <h3 className="mb-1 font-semibold">Latest report for this MAC</h3>
+      {compare ? <LatestLocation context={c} /> :
+        <Button type="button" variant="outline" size="sm" onClick={() => setCompare(true)}>Compare current location</Button>}
+    </div>}
+  </div>;
+}
+
+
 export function DeviceHistory({ context: c, alert = false }: { context: DeviceContext; alert?: boolean }) {
   const reason = c.refusal ?? c.selected;
   const notes = [...(c.gap ? [c.gap] : []), ...c.flags];
@@ -34,8 +84,8 @@ export function DeviceHistory({ context: c, alert = false }: { context: DeviceCo
     <Panel title={alert ? "Device at the first matching query" : "Device location at query time"}
       description={alert ? "Saved with the alert. Later matches may involve another location." : "Location comes from observations available for this query time."}>
       <div className="space-y-3">
+        <LocationComparison key={c.record} context={c} />
         <Facts items={[
-          ["Query time", formatTime(c.at)],
           ["Edge and site", <>{text(c.edge)} · {text(c.site)}</>],
           ["Device", <span key="device" className="inline-flex items-center gap-2">
             {c.icon && <DeviceIcon id={c.icon} kind={c.device ? "infrastructure" : clientKind} />}

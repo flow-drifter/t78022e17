@@ -1,3 +1,4 @@
+import userEvent from "@testing-library/user-event";
 import { screen, within } from "@testing-library/react";
 import { expect, it } from "vitest";
 import { formatTime } from "@/lib/format";
@@ -88,4 +89,31 @@ it.each([
   renderApp(`/queries/${recordId(2)}`);
   expect(await screen.findByText(new RegExp(reason))).toBeVisible();
   expect(calls.some((c) => c.path.startsWith("/unifi/"))).toBe(false);
+});
+
+it("compares the saved port only with a report for this edge and site from the configured controller", async () => {
+  const user = userEvent.setup();
+  const { edge, site, mac } = context;
+  const generation = "current";
+  const report = { generation, site, mac, effective: [{ edge }], active: false };
+  mockApi([
+    { path: `/logs/${recordId(2)}`, body: { ...recordDetail(2), device_context: context } },
+    { path: "/unifi/status", body: { controller: { generation }, sites: [{ id: site, freshness: "stale", observed_at: at }] } },
+    { path: "/unifi/clients", body: [
+      { ...report, name: "Old controller", generation: "retired" },
+      { ...report, name: "Other site", site: "annex" },
+      { ...report, name: "Other edge", effective: [{ edge: "south" }] },
+      { ...report, name: "Latest guest", uplink: { port: 4 } },
+    ] },
+    { path: "/unifi/devices", body: [] },
+    { path: "/unifi/networks", body: [] },
+  ]);
+  renderApp(`/queries/${recordId(2)}`);
+  await user.click(await screen.findByRole("button", { name: "Compare current location" }));
+  const saved = screen.getByRole("region", { name: "Device location at query time" });
+  expect(await within(saved).findByRole("link", { name: "Latest guest" })).toBeVisible();
+  expect(saved).toHaveTextContent("Offline · Inventory stale");
+  expect(saved).toHaveTextContent("Port 4");
+  expect(saved).toHaveTextContent("Port 7");
+  expect(saved).toHaveTextContent("Bridged guest");
 });

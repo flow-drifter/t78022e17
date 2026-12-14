@@ -6,8 +6,8 @@ import { client, unwrap } from "@/api/http";
 import { useControllerStatus, useEntities } from "@/api/queries";
 import type { BindingBody, NetworkView, GroupView } from "@/api/schema";
 import { ApiError, errorMessage } from "@/api/errors";
-import { CollectionTable, type Column } from "@/components/patterns/collection";
-import { DetailSheet } from "@/components/patterns/detail-sheet";
+import { AssignmentList, EditorPage } from "./listing";
+import { CircleHelpIcon, NetworkIcon, TagIcon, UsersIcon } from "lucide-react";
 import { Field } from "@/components/patterns/field";
 import { Empty, Panel } from "@/components/patterns/page";
 import { IdSelect } from "@/components/patterns/select";
@@ -15,7 +15,7 @@ import { QueryView } from "@/components/patterns/states";
 import { SafeText } from "@/components/patterns/text";
 import { Input } from "@/components/ui/input";
 import { Button } from "@/components/ui/button";
-import { DnsAccess, EdgeName, InventoryHeader, useScope } from "./shared";
+import { DnsAccess, EdgeName, InventoryHeader, useInventoryScope } from "./shared";
 import { ControllerWrite, useGroups } from "./memberships";
 
 type Row = (NetworkView | GroupView) & { edge: string; id: string; name: string };
@@ -28,36 +28,48 @@ function kindLabel(r: Row) {
   return r.kind === "device_tag" ? "Device tag" : "Client group";
 }
 
-function assignmentColumns(edge: string | undefined, change: ReturnType<typeof useScope>["change"]): Column<Row>[] {
-  return [
-    { id: "name", header: "Name", priority: "primary", sort: (a, b) => a.name.localeCompare(b.name), cell: (row) => (
-      <div>
-        <button type="button" className="font-medium underline underline-offset-2" onClick={() => change(edge, keyOf(row))}><SafeText>{row.name}</SafeText></button>
-        <div className="text-caption"><EdgeName edge={row.edge} /> · <SafeText>{row.site}</SafeText></div>
-        {row.bindings.map((b) => <div key={b.id} className="text-small">
-          {b.state === "controller_changed" && <span>Awaiting confirmation on this controller. </span>}
-          {b.renamed && <>Renamed from <SafeText>{b.name_at_bind}</SafeText>. </>}
-          {b.misleading_name && <span className="text-attention-foreground">Name conflicts with the bound profile.</span>}
-        </div>)}
-      </div>
-    ) },
-    { id: "profile", header: "DNS profile", priority: "status", cell: (r) => <SafeText>{offered(r)?.profile ?? ("kind" in r ? "Unmapped" : "Blocked")}</SafeText> },
-    { id: "type", header: "Scope", priority: "detail", cell: (r) => "kind" in r ? `${kindLabel(r)} · ${r.members.length} members` : <SafeText>{[r.vlan != null && `VLAN ${r.vlan}`, ...(r.subnets ?? []), r.ipv6_pd && "Delegated IPv6"].filter(Boolean).join(" · ")}</SafeText> },
-  ];
+function Enforcement({ view }: Readonly<{ view?: import("@/api/schema").PolicyRow }>) {
+  if (!view) return <span>Unknown</span>;
+  if (view.suspended) return <span className="text-attention-foreground">Suspended · {policySummary(view.policy)}</span>;
+  const mode = view.policy.destination ?? "off";
+  const colour = { off: "text-muted-foreground", monitor: "text-info-foreground", enforce: "text-ok-foreground" };
+  const families = view.status?.families ?? [];
+  const incomplete = mode !== "off" && (families.length !== 2 || families.some(f => f.destination !== "active"));
+  return <>
+    <span className={"font-semibold capitalize " + (incomplete ? "text-attention-foreground" : colour[mode])}>{mode}</span>
+    {incomplete && <div className="text-caption text-attention-foreground">Coverage unverified</div>}
+  </>;
 }
 
-function networkColumns(columns: Column<Row>[], policyOf: (row: Row) => import("@/api/schema").PolicyRow | undefined, unavailable: boolean): Column<Row>[] {
-  return [...columns,
-              { id: "policy", header: "Redirection · destinations", priority: "detail", cell: (r) => {
-                const view = policyOf(r);
-                if (!view || unavailable) return "Unknown";
-                return view.suspended ? <span className="text-attention-foreground">Suspended · {policySummary(view.policy)}</span> : policySummary(view.policy);
-              } },
-              { id: "extra", header: "Additional DoH / DoT", priority: "detail", cell: (r) => <SafeText>{additional(r).filter((b) => b.state === "active").map((b) => b.profile).join(", ") || "None"}</SafeText> }];
+function networkDetail(row: NetworkView, full = false) {
+  const vlan = row.vlan == null ? "Untagged" : `VLAN ${row.vlan}`;
+  return [vlan, ...(full ? row.subnets ?? [] : []), row.ipv6_pd && "Delegated IPv6", row.enabled === false && "Disabled"].filter(Boolean).join(" · ");
+}
+
+function entry(row: Row) {
+  const group = "kind" in row;
+  const Icon = group ? groupIcon(row.kind) : NetworkIcon;
+  return {
+    key: keyOf(row), edge: row.edge, name: row.name, icon: <Icon className="size-5" aria-hidden />,
+    profile: offered(row)?.profile, fallback: group ? "Unmapped" : "Blocked",
+    more: additional(row).filter(b => b.state === "active").map(b => b.profile),
+    detail: <>
+      <SafeText>{group ? kindLabel(row) : networkDetail(row)}</SafeText>
+      {row.bindings.map(b => <div key={b.id}>
+        {b.state === "controller_changed" && <span>Awaiting confirmation on this controller. </span>}
+        {b.renamed && <>Renamed from <SafeText>{b.name_at_bind}</SafeText>. </>}
+        {b.misleading_name && <span className="text-attention-foreground">Name conflicts with the bound profile.</span>}
+      </div>)}
+    </>,
+  };
+}
+
+function groupIcon(kind: string) {
+  return kind === "device_tag" ? TagIcon : UsersIcon;
 }
 
 export function SiteNetworksPage() {
-  const { edge, record, change } = useScope();
+  const { edge, record, change } = useInventoryScope();
   const networks = useQuery({
     queryKey: ["unifi", "networks", edge],
     queryFn: ({ signal }) => unwrap(client.GET("/api/ui/v1/unifi/networks", { signal, params: { query: { edge } } })),
@@ -81,10 +93,20 @@ export function SiteNetworksPage() {
   const groupRows = byEdge(groups.data ?? []);
   const current = [...networkRows, ...groupRows].find((row) => keyOf(row) === record);
   const policy = current && !("kind" in current) && !policies.isError ? policyOf(current) : undefined;
-  const columns = assignmentColumns(edge, change);
+  const open = (key: string) => change(edge, key);
+  const close = () => change(edge);
+  if (current) return <EditorPage title={current.name} back="Networks" close={close} description={<>
+    <EdgeName edge={current.edge} /> · <SafeText>{current.site}</SafeText> · {"kind" in current ? kindLabel(current) : networkDetail(current, true)}
+  </>}>
+    <Panel>
+      <BindingEditor key={JSON.stringify([current.generation, keyOf(current), current.bindings])} row={current} />
+    </Panel>
+    {policy && <Panel><NetworkPolicyEditor key={JSON.stringify([policy.generation, keyOf(current), policy.policy, policy.suspended])} view={policy} name={current.name} /></Panel>}
+    {policies.error && <p role="alert">Network policies unavailable. {errorMessage(policies.error)}</p>}
+  </EditorPage>;
   return (
     <div className="space-y-4">
-      <InventoryHeader title="Networks" description="Networks start blocked. An explicit group can still grant access. Infrastructure uses device tags." />
+      <InventoryHeader title="Networks" description="Clients use the network profile unless a group overrides it. With neither, DNS is blocked." />
       {policies.error && <p role="alert">Network policies unavailable. {errorMessage(policies.error)}</p>}
       {!policies.isError && policies.data?.map((p) => (
         <React.Fragment key={inventoryKey(p.edge, p.site, p.network)}>
@@ -96,19 +118,24 @@ export function SiteNetworksPage() {
       ))}
       <QueryView query={status} what="UniFi status">
         {() => <>
-      <Panel title="Network defaults">
-        <QueryView query={networks} what="Networks">
-          {() => <CollectionTable<Row> label="Network defaults" rows={networkRows} rowKey={keyOf} rowLabel={(r) => r.name}
-            columns={networkColumns(columns, policyOf, policies.isError)}
-            empty={<Empty title="No networks reported" />} />}
-        </QueryView>
-      </Panel>
-      <Panel title="Client groups and device tags" description="Choose an existing object to associate its stable ID with a shared profile.">
+      <QueryView query={networks} what="Networks">
+        {() => <AssignmentList label="Network defaults" noun="Network" column="Enforcement" open={open}
+          entries={networkRows.map(r => ({ ...entry(r), source: <Enforcement view={policies.isError ? undefined : policyOf(r)} /> }))}
+          empty={<Empty title="No networks reported" />} />}
+      </QueryView>
+      <p className="flex items-start gap-2 text-small text-muted-foreground">
+        <CircleHelpIcon className="mt-0.5 size-4 shrink-0" aria-hidden />
+        Enforcement controls internet connections separately from DNS. Select a network to change either setting.
+      </p>
+      <div className="flex flex-wrap items-baseline justify-between gap-2 pt-3">
+        <h2 className="text-section font-semibold">Client groups and device tags</h2>
         <CreateGroup key={status.data?.controller?.generation} edge={edge} />
-        <QueryView query={groups} what="Groups and tags">
-          {() => <CollectionTable<Row> label="Groups and tags" rows={groupRows} rowKey={keyOf} rowLabel={(r) => r.name} columns={columns} empty={<Empty title="No groups or tags reported" />} />}
-        </QueryView>
-      </Panel>
+      </div>
+      <QueryView query={groups} what="Groups and tags">
+        {() => <AssignmentList label="Groups and tags" noun="Group or tag" column="Members" open={open}
+          entries={groupRows.map(r => ({ ...entry(r), source: "kind" in r && r.members.length }))}
+          empty={<Empty title="No groups or tags reported" />} />}
+      </QueryView>
         </>}
       </QueryView>
       {assignments.error && <p role="alert">{errorMessage(assignments.error)}</p>}
@@ -118,21 +145,18 @@ export function SiteNetworksPage() {
           <ChangeBinding change={{ remove: b.id }} />
         </div>)}
       </Panel>}
-      <DetailSheet open={!!current} title={current?.name ?? "Assignment"} onClose={() => change(edge)}>
-        {current && <BindingEditor key={JSON.stringify([current.generation, keyOf(current), current.bindings])} row={current} close={() => change(edge)} />}
-        {policy && current && <NetworkPolicyEditor key={JSON.stringify([policy.generation, keyOf(current), policy.policy, policy.suspended])} view={policy} name={current.name} />}
-      </DetailSheet>
+
     </div>
   );
 }
 
-function BindingEditor({ row, close }: { row: Row; close: () => void }) {
+function BindingEditor({ row }: { row: Row }) {
   const profiles = useEntities("profiles");
   const main = primary(row);
   const extras = additional(row);
   const [profile, setProfile] = React.useState<string | null>(main?.profile ?? null);
   const [tag, setTag] = React.useState(main?.ctag ?? "");
-  const [extra, setExtra] = React.useState<string | null>(null);
+
   const kind = "kind" in row ? row.kind : "network";
   const base = { generation: row.generation, site: row.site, edge: row.edge, kind, object: row.id } as const;
   const options = (profiles.data ?? []).filter((p) => !extras.some((b) => b.profile === p.id))
@@ -142,9 +166,9 @@ function BindingEditor({ row, close }: { row: Row; close: () => void }) {
   const changed = profile !== (main?.profile ?? null) || tag !== (main?.ctag ?? "");
   return (
     <div className="space-y-4">
-      <p>{kindLabel(row)} · <EdgeName edge={row.edge} /> · <SafeText>{row.site}</SafeText></p>
-      <p className="text-small">Object ID <SafeText mono>{row.id}</SafeText></p>
-      <Field label="DNS profile">
+      <p className="text-caption text-muted-foreground">UniFi object ID · <SafeText mono>{row.id}</SafeText></p>
+      <Field className="max-w-none sm:grid-cols-[1fr_minmax(12rem,35%)] sm:items-center sm:gap-x-6 sm:[&>div]:block sm:[&_p]:mt-1" label="DNS profile"
+        help={kind === "network" && (profile ? "Used for ordinary DNS and requests that name this profile." : "Only clients with an explicit profile group can use DNS here.")}>
         {(control) => <IdSelect {...control} nullable={!extras.length} noneLabel={kind === "network" ? "Blocked" : "Unmapped"}
           value={profile} options={options} onChange={setProfile} />}
       </Field>
@@ -153,32 +177,61 @@ function BindingEditor({ row, close }: { row: Row; close: () => void }) {
       </Field>}
       {profiles.error && <p role="alert">{errorMessage(profiles.error)}</p>}
       {reconfirm && <p role="alert">This assignment came from a different controller connection. Check the site and object ID before confirming access.</p>}
-      {(changed || reconfirm) && change && <ChangeBinding key={JSON.stringify(change)} change={change} close={close} />}
-      {kind === "network" && (extras.length > 0 || (main?.state === "active" && !changed)) && <>
-        <h3 className="font-medium">Additional named DoH / DoT profiles</h3>
-        {!!extras.length && <p className="text-small">Remove these before blocking the network.</p>}
-        {extras.map((b) => <div key={b.id}>
-          <SafeText>{b.profile}</SafeText>
-          {b.state === "controller_changed" && main?.state === "active" && !changed && <>
-            <p>This named profile needs confirmation on the replacement controller.</p>
-            <ChangeBinding change={{ upsert: { ...base, profile: b.profile, id: b.id, additional: true } }} close={close} />
-          </>}
-          <ChangeBinding change={{ remove: b.id }} close={close} />
-        </div>)}
-        {main?.state === "active" && !changed && <>
-        <Field label="Add a named profile">
-          {(c) => <IdSelect {...c} nullable value={extra} options={options.filter((p) => p.value !== profile)} onChange={setExtra} />}
-        </Field>
-        {extra && <ChangeBinding key={extra} change={{ upsert: { ...base, profile: extra, additional: true } }} close={close} />}
-        </>}
-      </>}
+      {(changed || reconfirm) && change && <ChangeBinding key={JSON.stringify(change)} change={change} />}
+      {kind === "network" && !changed && <NamedProfiles row={row} />}
     </div>
   );
 }
 
+function NamedProfiles({ row }: Readonly<{ row: Row }>) {
+  const profiles = useEntities("profiles");
+  const [choice, setChoice] = React.useState<string>();
+  const main = primary(row);
+  const extras = additional(row);
+  const selected = extras.find(b => b.profile === choice);
+  const active = main?.state === "active";
+  if (!active && !extras.length) return null;
+  const options = new Map(extras.map(b => [b.profile, b.profile]));
+  for (const p of profiles.data ?? []) {
+    if (p.id && p.id !== main?.profile && (active || options.has(p.id))) options.set(p.id, p.name || p.id);
+  }
+  const base = { generation: row.generation, site: row.site, edge: row.edge, kind: "network", object: row.id, additional: true } as const;
+  return <fieldset className="space-y-3 border-t pt-3">
+    <h3 className="font-semibold">Additional DoH and DoT profiles</h3>
+    <p className="text-small text-muted-foreground">Browsers and apps may request these profiles by name. Preview and save one change at a time.</p>
+    <div className="flex flex-wrap gap-2">
+      {Array.from(options, ([id, name]) => {
+        const binding = extras.find(b => b.profile === id);
+        const assigned = binding?.state === "active";
+        return <label key={id} className="inline-flex min-w-0 items-center gap-2 rounded-md border px-3 py-2 text-small has-checked:border-primary/50 has-checked:bg-accent/40">
+          <input type="checkbox" className="size-4 shrink-0 accent-primary" checked={choice === id ? !assigned : assigned}
+            disabled={!!choice && choice !== id} onChange={() => setChoice(choice ? undefined : id)} />
+          <SafeText>{name}</SafeText>
+          {binding && !assigned && <span className="text-attention-foreground">Inactive</span>}
+        </label>;
+      })}
+    </div>
+    {!!extras.length && <p className="text-small text-muted-foreground">Remove additional profiles before blocking the network.</p>}
+    {choice && <NamedChange key={choice} binding={selected} body={{ ...base, profile: choice }} active={active} />}
+  </fieldset>;
+}
+
+function NamedChange({ binding, body, active }: Readonly<{
+  binding?: Row["bindings"][number]; body: BindingBody; active: boolean;
+}>) {
+  if (!binding) return <ChangeBinding change={{ upsert: body }} />;
+  return <>
+    {binding.state === "controller_changed" && active && <>
+      <p>This named profile needs confirmation on the replacement controller.</p>
+      <ChangeBinding change={{ upsert: { ...body, id: binding.id } }} />
+    </>}
+    <ChangeBinding change={{ remove: binding.id }} />
+  </>;
+}
+
 type Change = { remove: string } | { upsert: BindingBody };
 
-function ChangeBinding({ change, close }: { change: Change; close?: () => void }) {
+function ChangeBinding({ change }: { change: Change }) {
   const qc = useQueryClient();
   const remove = "remove" in change;
   const status = useControllerStatus();
@@ -205,11 +258,10 @@ function ChangeBinding({ change, close }: { change: Change; close?: () => void }
     },
     onSuccess: async () => {
       await qc.invalidateQueries({ queryKey: ["unifi"] });
-      close?.();
     },
   });
   const busy = save.isPending || preview.isPending;
-  // The affected clients may change while this sheet stays open. Compare the
+  // The affected clients may change while this editor stays open. Compare the
   // preview with the offered revision, even during an edge activation delay.
   const stale = preview.data?.edges.some((e) => {
     const current = status.data?.edges.find((edge) => edge.edge === e.edge && edge.site === e.site);
@@ -251,8 +303,8 @@ function CreateGroup({ edge }: { edge?: string }) {
   const sites = status.data.sites.filter((s) => status.data.edges.some((e) => (!edge || e.edge === edge) && e.site === s.id));
   const current = sites.find((s) => s.id === site)?.id ?? null;
   return (
-    <details className="space-y-3 pb-4">
-      <summary className="cursor-pointer font-medium">Create a group or tag in UniFi</summary>
+    <details className="space-y-3 text-small open:w-full">
+      <summary className="cursor-pointer font-medium text-primary">Create a group or tag in UniFi</summary>
       <p className="text-small">The new object belongs to the site. After UniFi verifies it, select it below to assign a profile on each edge.</p>
       <Field label="Site">{(control) => <IdSelect {...control} value={current} onChange={setSite}
         options={sites.map((s) => ({ value: s.id, label: (s.desc ?? s.name ?? s.id) + " (" + s.id + ")" }))} />}</Field>

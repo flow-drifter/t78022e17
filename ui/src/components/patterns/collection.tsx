@@ -19,8 +19,8 @@ function useNarrow(): boolean {
   );
 }
 
-/** The widths a detail column can first appear as a column at (Tailwind's breakpoints). */
-export type Breakpoint = "sm" | "md" | "lg" | "xl";
+/** The widths a detail column can first appear as a column at. `more` keeps it in the disclosure at every width. */
+export type Breakpoint = "sm" | "md" | "lg" | "xl" | "more";
 
 export interface Column<R> {
   id: string;
@@ -76,14 +76,14 @@ const SORT_HEADING = {
   none: { aria: "none", icon: ChevronsUpDownIcon },
 } as const;
 
-const ORDER: Breakpoint[] = ["sm", "md", "lg", "xl"];
+const ORDER: Breakpoint[] = ["sm", "md", "lg", "xl", "more"];
 // Written out in full: Tailwind finds class names by reading the source.
-const COLUMN_FROM: Record<Breakpoint, string> = { sm: "hidden sm:table-cell", md: "hidden md:table-cell", lg: "hidden lg:table-cell", xl: "hidden xl:table-cell" };
+const COLUMN_FROM: Record<Breakpoint, string> = { sm: "hidden sm:table-cell", md: "hidden md:table-cell", lg: "hidden lg:table-cell", xl: "hidden xl:table-cell", more: "hidden" };
 // Once all detail columns are visible the disclosure disappears and the last data cell
 // becomes the outside edge of the table.
-const END_GUTTER_FROM: Record<Breakpoint, string> = { sm: "sm:pe-4", md: "md:pe-4", lg: "lg:pe-4", xl: "xl:pe-4" };
-const CELL_BELOW: Record<Breakpoint, string> = { sm: "sm:hidden", md: "md:hidden", lg: "lg:hidden", xl: "xl:hidden" };
-const ROW_BELOW: Record<Breakpoint, string> = { sm: "sm:hidden", md: "md:hidden", lg: "lg:hidden", xl: "xl:hidden" };
+const END_GUTTER_FROM: Record<Breakpoint, string> = { sm: "sm:pe-4", md: "md:pe-4", lg: "lg:pe-4", xl: "xl:pe-4", more: "" };
+const CELL_BELOW: Record<Breakpoint, string> = { sm: "sm:hidden", md: "md:hidden", lg: "lg:hidden", xl: "xl:hidden", more: "" };
+const ROW_BELOW: Record<Breakpoint, string> = { sm: "sm:hidden", md: "md:hidden", lg: "lg:hidden", xl: "xl:hidden", more: "" };
 
 /**
  * The table every collection uses (DESIGN §6.12). One table in the document at every width: the

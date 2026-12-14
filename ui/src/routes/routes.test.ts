@@ -82,7 +82,7 @@ describe("the sidebar", () => {
     expect(groups[0]).toMatchObject({ id: "overview", label: null });
     expect(groups[0]!.items.map((i) => i.to)).toEqual(["/"]);
     for (const g of groups) expect(g.items.map((i) => i.order)).toEqual([...g.items.map((i) => i.order)].sort((a, b) => a - b));
-    expect(groups.find((g) => g.id === "protect")!.items.map((i) => i.label)).toEqual(["Client Devices", "UniFi Devices", "Networks", "Profiles"]);
+    expect(groups.find((g) => g.id === "protect")!.items.map((i) => i.label)).toEqual(["Networks", "Client Devices", "UniFi Devices", "Profiles"]);
     expect(groups.find((g) => g.id === "investigate")!.items.map((i) => i.label).slice(0, 2)).toEqual(["Queries", "Alerts"]);
   });
 

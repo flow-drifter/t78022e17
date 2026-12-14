@@ -36,24 +36,24 @@ export function ControllerPage() {
     <div className="space-y-4">
       <PageHeader title="UniFi controller" crumbs={[{ label: "Networks", to: "/networks" }, { label: "Controller" }]}
         description="One edge connects to UniFi for every site. Start with read-only access and verify the controller before allowing changes." />
-      <QueryView query={status} what="Controller configuration">
-        {(config) => <ControllerForm key={config.controller?.generation} initial={config.controller} />}
-      </QueryView>
       <QueryView query={status} what="Controller status">
         {(data) => (
           <Panel title="Connection" description={connectionLabel(!!controller, data.last_read?.complete)}>
             {data.last_read?.error && <p role="alert"><SafeText>{data.last_read.error.detail ?? data.last_read.error.code}</SafeText></p>}
             {controller && <p className="text-small">Last successful read {data.last_complete_read?.observed_at ? <TimeAgo value={data.last_complete_read.observed_at} /> : "never"}</p>}
-            {data.last_read && <ul className="space-y-1">
+            {data.last_read && <ul className="my-3 grid gap-2 text-small sm:grid-cols-2 lg:grid-cols-3">
               {Object.entries(data.last_read.capabilities).map(([key, value]) => (
-                <li key={key}><SafeText>{key.replaceAll("_", " ")}</SafeText> · {typeof value === "boolean" ? capability(value) : <SafeText>{value}</SafeText>}</li>
+                <li key={key} className="rounded-md bg-muted px-3 py-2"><SafeText className="font-medium capitalize">{key.replaceAll("_", " ")}</SafeText> · {typeof value === "boolean" ? capability(value) : <SafeText>{value}</SafeText>}</li>
               ))}
             </ul>}
-            {data.sites.map((site) => <p key={site.id}><SafeText>{site.desc ?? site.name}</SafeText> · <SafeText mono>{site.id}</SafeText></p>)}
+            {data.sites.map((site) => <p key={site.id}><SafeText>{site.desc ?? site.name}</SafeText> · <SafeText mono>{site.id}</SafeText> · Inventory {site.freshness}</p>)}
           </Panel>
         )}
       </QueryView>
       {controller && <RecentWrites />}
+      <QueryView query={status} what="Controller configuration">
+        {(config) => <ControllerForm key={config.controller?.generation} initial={config.controller} />}
+      </QueryView>
     </div>
   );
 }
