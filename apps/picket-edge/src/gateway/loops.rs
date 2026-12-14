@@ -231,11 +231,14 @@ fn context(edge: &crate::edge::Edge, assignment: Option<&picket_api::unifi::Assi
     }
 }
 
-/// Refuses `cfg` when it would loop here (the activation's reason).
-pub fn check(edge: &crate::edge::Edge, cfg: &EdgeConfig) -> Result<(), String> {
+/// Refuses `cfg`, config `config` (its id), when it would loop here (the activation's reason).
+/// Only an assignment that may grant under that config counts: one paired with another config
+/// never applies to it, and the one paired with it is checked once fetched ([`check_with`]).
+pub fn check(edge: &crate::edge::Edge, cfg: &EdgeConfig, config: &str) -> Result<(), String> {
     let held = edge.assignment.held();
     let assignment = held
         .as_ref()
+        .filter(|h| h.paired.grants_under(Some(config)))
         .map(|h| h.assignment.as_ref())
         .filter(|a| Some(&a.site) == cfg.unifi.site.as_ref());
     check_with(edge, cfg, assignment)

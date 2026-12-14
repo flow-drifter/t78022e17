@@ -519,14 +519,25 @@ pub fn resolve(
     ingress: Option<u32>,
     named: Option<&str>,
 ) -> Resolved {
-    resolve_arrived(edge, rt, ip, ingress, named, None)
+    let active = edge.active();
+    resolve_arrived(
+        edge,
+        rt,
+        active.config_version.as_deref(),
+        ip,
+        ingress,
+        named,
+        None,
+    )
 }
 
 /// [`resolve`] for a query that arrived as `arrival` says: a local sender is judged by its
-/// socket's owner.
+/// socket's owner. `config` is the id of the config `rt` was built from: only an assignment
+/// paired with it grants, whatever runs by now.
 pub fn resolve_arrived(
     edge: &Edge,
     rt: &DnsRuntime,
+    config: Option<&str>,
     ip: IpAddr,
     ingress: Option<u32>,
     named: Option<&str>,
@@ -555,13 +566,10 @@ pub fn resolve_arrived(
         tags: Tags::None,
     };
     let site = rt.config.unifi.site.as_deref();
-    let active = edge.active();
-    let held = match edge.assignment.usable(
-        site,
-        active.config_version.as_deref(),
-        edge.clock.synced(),
-        crate::assignment::Now::read(),
-    ) {
+    let held = match edge
+        .assignment
+        .usable(site, config, edge.clock.synced(), crate::assignment::Now::read())
+    {
         Ok(h) => h,
         Err(why) => {
             let expired = why == refusal::EXPIRED;

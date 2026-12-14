@@ -10863,6 +10863,15 @@ async fn a_newer_target_that_doesnt_fit_from_a_leftover_waits_for_the_revert() {
     unrecoverable_revert(Then::NewerTooBig).await;
 }
 
+/// A newer target whose resolver loops back to the edge, from the leftover, waits for the revert:
+/// as in [`a_newer_target_that_doesnt_fit_from_a_leftover_waits_for_the_revert`], but T2's
+/// upstream is one of its own listeners. Each retry tries the revert first, so once core serves
+/// O's files the revert completes, and T2 is refused for good.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_newer_target_that_loops_from_a_leftover_waits_for_the_revert() {
+    unrecoverable_revert(Then::NewerLooping).await;
+}
+
 /// What runs after the leftover in [`unrecoverable_revert`].
 #[derive(Clone, Copy, PartialEq)]
 enum Then {
@@ -10874,6 +10883,8 @@ enum Then {
     NewerFailing,
     /// T2 doesn't fit.
     NewerTooBig,
+    /// T2's upstream is its own listener.
+    NewerLooping,
 }
 
 /// T fails and its revert can't run ([`a_revert_that_cant_run_raises_recovery_unavailable_and_the_target_resumes`]);
@@ -10992,23 +11003,32 @@ async fn unrecoverable_revert(then: Then) {
     // Every publication from here on, T2's attempts over the leftover and their reverts to it
     // included, is held to O, T and T2 at once.
     let t2_from = watch.seen.lock().unwrap().len();
-    if then == Then::NewerTooBig {
+    if matches!(then, Then::NewerTooBig | Then::NewerLooping) {
         let t2 = excepted("b", 3, 4_000, 3, 1_000);
         let t2_id = publish(&case.core, &t2.head, &t2.blobs);
-        let c2 = case
-            .core
-            .set_config(&plan_config(&case.up, &[("b", t2_id.clone())], &[], 0));
+        let (c2, stage) = if then == Then::NewerTooBig {
+            (plan_config(&case.up, &[("b", t2_id.clone())], &[], 0), "budget")
+        } else {
+            let mut c2 = cfg(&case.up, &[("b", t2_id.clone())]);
+            c2["listeners"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!({"id": "own", "proto": "dns", "bind": "127.0.0.1:5399"}));
+            c2["upstreams"]["self"] = json!({"protocol": "udp", "ip": "127.0.0.1", "port": 5399});
+            (c2, "resolver loop")
+        };
+        let c2 = case.core.set_config(&c2);
         case.core.changed(&c2);
         let edge = Arc::clone(&case.r.edge);
         let refused = || {
             events(&case.core, "activation_failed")
                 .iter()
-                .filter(|e| e["stage"] == "budget")
+                .filter(|e| e["stage"] == stage)
                 .count()
         };
         assert!(
             wait_until(T, || refused() > 0).await,
-            "T2 doesn't fit: {:#?}",
+            "T2 is refused: {:#?}",
             events(&case.core, "activation_failed")
         );
         // Retried: the activator runs again (each time trying the revert first).
@@ -11196,7 +11216,7 @@ async fn unrecoverable_revert(then: Then) {
         Then::Newer => assert_eq!(after_degraded, 1, "T2 from the leftover: {counts:?}"),
         // T2's attempt that failed, and each after it, the last completing.
         Then::NewerFailing => assert!(after_degraded >= 2, "T2 from the leftover: {counts:?}"),
-        Then::NewerTooBig => unreachable!(),
+        Then::NewerTooBig | Then::NewerLooping => unreachable!(),
     }
     assert_eq!(counts.recovery_unavailable, 1, "{counts:?}");
     if then != Then::Resume {

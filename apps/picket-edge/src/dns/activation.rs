@@ -43,7 +43,7 @@ impl Activator for DnsActivator {
                 reason,
             };
         }
-        if let Err(reason) = crate::gateway::loops::check(edge, &t.config.policy) {
+        if let Err(reason) = crate::gateway::loops::check(edge, &t.config.policy, &t.config_version) {
             return Activation::Failed {
                 at: Box::new(Component::config()),
                 stage: "resolver loop".into(),

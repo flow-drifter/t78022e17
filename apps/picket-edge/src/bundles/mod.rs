@@ -2826,13 +2826,6 @@ impl BundleManager {
                 reason,
             };
         }
-        if let Err(reason) = crate::gateway::loops::check(edge, &t.config.policy) {
-            return Activation::Failed {
-                at: Box::new(Component::config()),
-                stage: "resolver loop".into(),
-                reason,
-            };
-        }
         if t.from_disk && edge.active().config.is_some() {
             return Activation::Retry {
                 at: Box::new(Component::config()),
@@ -2891,6 +2884,15 @@ impl BundleManager {
             {
                 return Activation::Active;
             }
+        }
+        // Only after a pending revert: a target refused here doesn't keep the revert from going
+        // on, since each retry runs the revert first.
+        if let Err(reason) = crate::gateway::loops::check(edge, &t.config.policy, &t.config_version) {
+            return Activation::Failed {
+                at: Box::new(Component::config()),
+                stage: "resolver loop".into(),
+                reason,
+            };
         }
         self.set_progress(|p| {
             p.bundles = cfg

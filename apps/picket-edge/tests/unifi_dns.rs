@@ -44,11 +44,17 @@ fn mac_text(n: u8) -> String {
     picket_edge::neighbours::format_mac(&mac(n))
 }
 
+/// Answers every name alike, but names under `alt.example` with other addresses.
 fn ok_upstream() -> impl Fn(&Msg, &[u8]) -> Act + Send + Sync + 'static {
-    |m: &Msg, _q: &[u8]| match m.qtype {
-        1 => Act::Answer(Ans::records(vec![a(&m.qname, "93.184.216.34", 300)])),
-        28 => Act::Answer(Ans::records(vec![aaaa(&m.qname, "2001:db8::34", 300)])),
-        _ => Act::Answer(Ans::records(vec![])),
+    |m: &Msg, _q: &[u8]| {
+        let alt = m.qname.trim_end_matches('.').ends_with(".alt.example");
+        match (m.qtype, alt) {
+            (1, false) => Act::Answer(Ans::records(vec![a(&m.qname, "93.184.216.34", 300)])),
+            (1, true) => Act::Answer(Ans::records(vec![a(&m.qname, "93.184.216.35", 300)])),
+            (28, false) => Act::Answer(Ans::records(vec![aaaa(&m.qname, "2001:db8::34", 300)])),
+            (28, true) => Act::Answer(Ans::records(vec![aaaa(&m.qname, "2001:db8::35", 300)])),
+            _ => Act::Answer(Ans::records(vec![])),
+        }
     }
 }
 
@@ -317,6 +323,30 @@ impl Env {
         name: &str,
         qtype: u16,
     ) -> Heard {
+        self.serve(client, local, ingress, proto, named, name, qtype, false)
+            .await
+    }
+
+    /// The extension's recent-blocks probe for `name` from `from`, over DoH.
+    async fn probe(&self, from: &str, name: &str) -> Heard {
+        let client = SocketAddr::new(from.parse().unwrap(), 53_000);
+        self.serve(client, None, None, Proto::Doh, None, name, 1, true)
+            .await
+    }
+
+    /// [`Self::ask_typed`], as the extension's probe when `extension`.
+    #[expect(clippy::too_many_arguments, reason = "a test query's whole description")]
+    async fn serve(
+        &self,
+        client: SocketAddr,
+        local: Option<SocketAddr>,
+        ingress: Option<u32>,
+        proto: Proto,
+        named: Option<&str>,
+        name: &str,
+        qtype: u16,
+        extension: bool,
+    ) -> Heard {
         self.edge().dns.interfaces.set(table());
         let msg = Q::new(name, qtype).bytes();
         let out = pipeline::serve(
@@ -330,7 +360,7 @@ impl Env {
                 udp_payload: 1232,
                 proto,
                 named_profile: named,
-                extension: false,
+                extension,
                 internal: false,
                 admitted: Admitted::Here,
             },
@@ -847,11 +877,18 @@ async fn temporary_allows_hold_per_device_and_authorised_profile() {
         .upsert(allow("other-profile", 1, "home", "192.168.10.5"))
         .unwrap();
     assert_eq!(ask("192.168.10.5", "blocked.example").await, Blocked);
+    // The extension's probe reports the block as the data path keeps it.
+    assert_eq!(env.probe("192.168.10.5", "blocked.example").await, Blocked);
     // Its own, under kids: lifted, and the record names the allow.
     edge.allows
         .upsert(allow("own", 1, "kids", "192.168.10.5"))
         .unwrap();
     assert_eq!(ask("192.168.10.5", "blocked.example").await, Answered);
+    assert_eq!(
+        env.probe("192.168.10.5", "blocked.example").await,
+        Answered,
+        "no block to report"
+    );
     assert!(
         wait_until(T, || env.records("q").iter().any(|r| r["qname"]
             == "blocked.example"
@@ -1068,7 +1105,7 @@ async fn a_replacement_never_pairs_the_old_assignment_with_a_new_config_or_outli
     cfg["logging"]["spool_after_s"] = 2.into();
     let mut next = assignment();
     next.clients.push(client(60, &["adults"], &[]));
-    let (id, _, m) = env.publish(&next, 3600, cfg, Some(Duration::from_secs(3)));
+    let (id, _, m) = env.publish(&next, 3600, cfg.clone(), Some(Duration::from_secs(3)));
     assert!(
         wait_until(T, || edge.active().object_id.as_deref() == Some(m.as_str())
             && edge.assignment.held().is_none())
@@ -1093,7 +1130,8 @@ async fn a_replacement_never_pairs_the_old_assignment_with_a_new_config_or_outli
         .unwrap();
     let mut failing = next.clone();
     failing.clients.push(client(61, &["adults"], &[]));
-    let (bad, _, _) = env.publish(&failing, 3600, config(&env.up, None), Some(Duration::MAX));
+    // Under the same config, so only the failed fetch can stop the old assignment.
+    let (bad, _, _) = env.publish(&failing, 3600, cfg, Some(Duration::MAX));
     assert!(
         wait_until(T, || env
             .core
@@ -1149,6 +1187,61 @@ async fn a_replacement_never_pairs_the_old_assignment_with_a_new_config_or_outli
         env.record("q", "restarted.example").await["refusal"],
         "assignment_missing"
     );
+    env.r.shutdown().await;
+}
+
+/// A query is judged under the config that served it: the assignment counts only when it is
+/// paired with that config, whatever runs by the time the query is resolved.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_query_uses_only_an_assignment_paired_with_its_own_config() {
+    use picket_edge::dns::assigned::resolve_arrived;
+    use picket_edge::dns::profiles::Choice;
+    let env = start().await;
+    env.assign(&assignment(), 3600).await;
+    let edge = Arc::clone(env.edge());
+    edge.dns.interfaces.set(table());
+    let active = edge.active();
+    let rt = active.dns.clone().unwrap();
+    let ip: IpAddr = "192.168.10.5".parse().unwrap();
+    let own = active.config_version.as_deref();
+    let r = resolve_arrived(&edge, &rt, own, ip, Some(LAN), None, None);
+    assert_eq!(r.choice, Choice::Profile("kids".into()), "{:?}", r.refusal);
+    let r = resolve_arrived(&edge, &rt, Some("another-config"), ip, Some(LAN), None, None);
+    assert_eq!(r.choice, Choice::Refused);
+    assert_eq!(r.refusal, Some(picket_api::logs::Refusal::AssignmentMissing));
+    env.r.shutdown().await;
+}
+
+/// A replacement under the same config whose old lease can't be taken out of `state.json` stops
+/// the old assignment, as a failed fetch does, rather than keeping what core superseded; once the
+/// write succeeds the replacement comes in.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_old_lease_that_cant_be_taken_out_stops_granting() {
+    use Heard::*;
+    let env = start().await;
+    let edge = Arc::clone(env.edge());
+    env.assign(&assignment(), 3600).await;
+    assert_eq!(ask_lan(&env, "ok.example").await, Answered);
+    let state = env._d.data.join("state.json");
+    let aside = env._d.data.join("state.json.aside");
+    std::fs::rename(&state, &aside).unwrap();
+    // A directory where the file was: every write of `state.json` fails.
+    std::fs::create_dir(&state).unwrap();
+    let mut next = assignment();
+    next.clients.push(client(60, &["adults"], &[]));
+    let (id, _, _) = env.publish(&next, 3600, config(&env.up, None), None);
+    assert!(
+        wait_until(T, || edge.assignment.held().is_none()).await,
+        "the old assignment stops"
+    );
+    assert_eq!(ask_lan(&env, "stopped.example").await, Refused);
+    std::fs::remove_dir(&state).unwrap();
+    std::fs::rename(&aside, &state).unwrap();
+    assert!(
+        wait_until(T, || edge.assignment.held().is_some_and(|h| h.lease.id == id)).await,
+        "then the new one is in"
+    );
+    assert_eq!(ask_lan(&env, "replaced.example").await, Answered);
     env.r.shutdown().await;
 }
 
@@ -1480,6 +1573,19 @@ impl Sender {
     }
 }
 
+/// A port free on loopback now, below the kernel's ephemeral port range.
+fn port_below_ephemeral() -> u16 {
+    let range = std::fs::read_to_string("/proc/sys/net/ipv4/ip_local_port_range").unwrap();
+    let low: u16 = range.split_whitespace().next().unwrap().parse().unwrap();
+    (1024..low)
+        .rev()
+        .find(|&p| {
+            std::net::UdpSocket::bind(("127.0.0.1", p)).is_ok()
+                && std::net::TcpListener::bind(("127.0.0.1", p)).is_ok()
+        })
+        .expect("a free port below the ephemeral range")
+}
+
 /// The gateway's own queries get its sole tag profile only when the kernel names their socket's
 /// owner, that owner is trusted and serves no DNS: over UDP and TCP (DoT, DoH), from IPv4 and
 /// IPv6 loopback. A loopback address alone, a sender whose socket is gone and a trusted owner
@@ -1488,12 +1594,9 @@ impl Sender {
 async fn only_a_proven_local_origin_gets_the_gateways_profile() {
     use Heard::*;
     let me = rustix::process::geteuid().as_raw();
-    // A port no resolver holds yet: reserved, freed, bound again below as a "resolver".
-    let resolver_port = std::net::UdpSocket::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
+    // A port no resolver holds yet, bound below as a "resolver": below the ephemeral range, so
+    // no socket bound to port 0 (this test's senders, or another test's) takes it meanwhile.
+    let resolver_port = port_below_ephemeral();
     let env = start_with(json!({"gateway_origin": {
         "trusted": [{"uid": me}],
         "resolver_ports": [resolver_port],
@@ -1635,6 +1738,29 @@ async fn a_new_gateway_cannot_turn_an_active_upstream_into_a_loop() {
         .await
     );
     assert!(edge.state.get().unifi_assignment.is_none());
+    env.r.shutdown().await;
+}
+
+/// A config is checked for loops against the assignment it may use, not one paired with another
+/// config: a replacement that drops a network may use that network's former gateway as an
+/// upstream, and its own assignment is checked once fetched.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_new_config_is_checked_against_its_own_assignment() {
+    let env = start().await;
+    let mut old = assignment();
+    old.networks.push(net("remote-lan", "192.0.2.1/24", None, &[]));
+    env.assign(&old, 3600).await;
+    let edge = Arc::clone(env.edge());
+    let mut cfg = config(&env.up, None);
+    cfg["upstreams"]["remote"] = json!({"protocol": "udp", "ip": "192.0.2.1", "port": 53});
+    let (id, _, m) = env.publish(&assignment(), 3600, cfg, None);
+    assert!(
+        wait_until(T, || edge.active().object_id.as_deref() == Some(&m)
+            && edge.assignment.held().is_some_and(|h| h.lease.id == id))
+        .await,
+        "the new config runs with its assignment: {:?}",
+        edge.convergence.load().activation
+    );
     env.r.shutdown().await;
 }
 
@@ -1784,31 +1910,40 @@ async fn the_gateways_own_answers_are_its_only_grants() {
     );
     assert!(h.members("picket-gw4").is_empty());
 
-    // The gateway's own: granted in both families, by either transport.
-    for (i, (host, proto)) in [("127.0.0.1", Proto::Udp), ("::1", Proto::Tcp)]
-        .into_iter()
-        .enumerate()
-    {
+    // The gateway's own: granted in both families, by either transport, each with its own
+    // addresses.
+    for (host, proto, zone, (v4, v6)) in [
+        (
+            "127.0.0.1",
+            Proto::Udp,
+            "example",
+            ("93.184.216.34", "2001:db8::34"),
+        ),
+        (
+            "::1",
+            Proto::Tcp,
+            "alt.example",
+            ("93.184.216.35", "2001:db8::35"),
+        ),
+    ] {
         let (_s, peer, ours) = Sender::open(host, proto);
         for qtype in [1, 28] {
-            let name = format!("own{i}-{qtype}.example");
+            let name = format!("own-{qtype}.{zone}");
             assert_eq!(
                 env.ask_typed(peer, Some(ours), None, proto, None, &name, qtype)
                     .await,
                 Answered
             );
         }
+        assert!(
+            wait_until(T, || h.has("picket-gw4", None, v4)
+                && h.has("picket-gw6", None, v6))
+            .await,
+            "{proto:?}: {:?} {:?}",
+            h.members("picket-gw4"),
+            h.members("picket-gw6")
+        );
     }
-    assert!(
-        h.has("picket-gw4", None, "93.184.216.34"),
-        "{:?}",
-        h.members("picket-gw4")
-    );
-    assert!(
-        h.has("picket-gw6", None, "2001:db8::34"),
-        "{:?}",
-        h.members("picket-gw6")
-    );
     assert!(
         h.members("picket-gw4")
             .iter()
