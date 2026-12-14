@@ -636,9 +636,95 @@ pub fn parse_backstop_snat_sources(nat_s_stdout: &str, blackhole_ipv4: Ipv4Addr)
     covered
 }
 
+/// Extracts non-inverted source ipset names (`-m set --match-set <name> src`) from active
+/// kernel SNAT backstop rules targeting `blackhole_ipv4`.
+pub fn extract_backstop_snat_match_sets(nat_s_stdout: &str, blackhole_ipv4: Ipv4Addr) -> BTreeSet<String> {
+    let mut sets = BTreeSet::new();
+    for line in nat_s_stdout.lines() {
+        if !line_targets_snat_blackhole(line, blackhole_ipv4) {
+            continue;
+        }
+        let tokens: Vec<&str> = line.split_whitespace().collect();
+        for i in 0..tokens.len().saturating_sub(2) {
+            if tokens[i] == "--match-set" {
+                if i > 0 && tokens[i - 1] == "!" {
+                    continue;
+                }
+                let set_name = tokens[i + 1];
+                let dir = tokens[i + 2];
+                if dir.split(',').next() == Some("src") {
+                    sets.insert(set_name.to_string());
+                }
+            }
+        }
+    }
+    sets
+}
+
+/// Parses `ipset list <name>` output, returning direct IPv4 host members and (for `Type: list:set`
+/// meta-sets such as UniFi's `UBIOS_fw_group_*`) the names of referenced child sets.
+pub fn parse_ipset_listing(ipset_stdout: &str) -> (BTreeSet<Ipv4Addr>, Vec<String>) {
+    let mut members = BTreeSet::new();
+    let mut child_sets = Vec::new();
+    let mut is_list_set = false;
+    let mut in_members = false;
+
+    for line in ipset_stdout.lines() {
+        let trimmed = line.trim();
+        if let Some(kind) = trimmed.strip_prefix("Type:") {
+            is_list_set = kind.trim() == "list:set";
+            continue;
+        }
+        if trimmed == "Members:" {
+            in_members = true;
+            continue;
+        }
+        if !in_members || trimmed.is_empty() {
+            continue;
+        }
+        let token = trimmed.split_whitespace().next().unwrap_or("");
+        if is_list_set {
+            if !token.is_empty() {
+                child_sets.push(token.to_string());
+            }
+        } else if let Ok(ip) = token.parse::<Ipv4Addr>() {
+            members.insert(ip);
+        } else if let Ok(net) = token.parse::<Ipv4Net>()
+            && net.prefix_len() == 32
+        {
+            members.insert(net.addr());
+        }
+    }
+    (members, child_sets)
+}
+
+fn read_ipset_ipv4_members(set_name: &str) -> BTreeSet<Ipv4Addr> {
+    let Ok(out) = run_cmd("ipset", &["list", set_name], None) else {
+        return BTreeSet::new();
+    };
+    if !out.status.success() {
+        return BTreeSet::new();
+    }
+    let (mut members, child_sets) = parse_ipset_listing(&String::from_utf8_lossy(&out.stdout));
+    // Expand 1 level of `list:set` (UniFi's `UBIOS_fw_group_N` wraps `UBIOS4fw_group_N` + `UBIOS6fw_group_N`).
+    for child in child_sets {
+        if let Ok(child_out) = run_cmd("ipset", &["list", &child], None)
+            && child_out.status.success()
+        {
+            let (child_ips, _) = parse_ipset_listing(&String::from_utf8_lossy(&child_out.stdout));
+            members.extend(child_ips);
+        }
+    }
+    members
+}
+
 pub fn active_backstop_snat_sources(blackhole_ipv4: Ipv4Addr) -> Result<BTreeSet<Ipv4Addr>> {
     let stdout = run_checked("iptables", &["-w", "10", "-t", "nat", "-S"], None)?;
-    Ok(parse_backstop_snat_sources(&stdout, blackhole_ipv4))
+    let mut covered = parse_backstop_snat_sources(&stdout, blackhole_ipv4);
+    for set_name in extract_backstop_snat_match_sets(&stdout, blackhole_ipv4) {
+        covered.extend(read_ipset_ipv4_members(&set_name));
+    }
+    Ok(covered)
 }
 
 fn apply_table_atomic(
@@ -1246,6 +1332,46 @@ mod tests {
         assert_eq!(
             covered,
             BTreeSet::from([Ipv4Addr::new(198, 51, 100, 10), Ipv4Addr::new(203, 0, 113, 1),])
+        );
+
+        let set_nat_out = "\
+-A UBIOS_POSTROUTING_USER_HOOK -o eth4 -m set --match-set UBIOS_fw_group_1 src -j SNAT --to-source 192.0.2.1 --persistent
+-A UBIOS_POSTROUTING_USER_HOOK -o eth4 -m set ! --match-set UBIOS_ignored src -j SNAT --to-source 192.0.2.1
+-A UBIOS_POSTROUTING_USER_HOOK -o eth4 -m set --match-set UBIOS_dst_only dst -j SNAT --to-source 192.0.2.1
+";
+        assert_eq!(
+            extract_backstop_snat_match_sets(set_nat_out, Ipv4Addr::new(192, 0, 2, 1)),
+            BTreeSet::from(["UBIOS_fw_group_1".to_string()])
+        );
+        let list_set_out = "\
+Name: UBIOS_fw_group_1
+Type: list:set
+Revision: 3
+Members:
+UBIOS4fw_group_1
+UBIOS6fw_group_1
+";
+        let (list_ips, children) = parse_ipset_listing(list_set_out);
+        assert!(list_ips.is_empty());
+        assert_eq!(
+            children,
+            vec!["UBIOS4fw_group_1".to_string(), "UBIOS6fw_group_1".to_string()]
+        );
+
+        let ipset_out = "\
+Name: UBIOS4fw_group_1
+Type: hash:net
+Header: family inet hashsize 64 maxelem 10000
+Members:
+198.51.100.10
+203.0.113.1/32
+203.0.113.0/24
+";
+        let (ips, no_children) = parse_ipset_listing(ipset_out);
+        assert!(no_children.is_empty());
+        assert_eq!(
+            ips,
+            BTreeSet::from([Ipv4Addr::new(198, 51, 100, 10), Ipv4Addr::new(203, 0, 113, 1)])
         );
     }
 

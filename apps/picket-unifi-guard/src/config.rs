@@ -15,6 +15,8 @@ pub const DEFAULT_STATUS_FILE: &str = "/run/picket-health/picket-unifi-guard.jso
 pub const DEFAULT_SYSTEMD_DIR: &str = "/etc/systemd/system";
 pub const DEFAULT_BLACKHOLE_IPV4: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 1);
 pub const MAX_USERSPACE_UID: u32 = 4_294_967_294;
+pub const MAX_UNIFI_NAME_LEN: usize = 32;
+pub const MAX_UNIFI_RULE_PREFIX_LEN: usize = 16;
 const PASSWD_MAX_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_UNIFI_NTP_SERVERS: usize = 4;
 
@@ -678,19 +680,21 @@ fn parse_backstop_config(raw: RawBackstopConfig, ntp_server_count: usize) -> Res
         .with_context(|| format!("invalid IPv4 in backstop.blackhole_ipv4: {bh_v4_str:?}"))?;
     let rule_prefix = raw
         .rule_prefix
-        .unwrap_or_else(|| "Picket Egress Backstop".to_string())
+        .unwrap_or_else(|| "Picket Guard".to_string())
         .trim()
         .to_string();
-    if rule_prefix.is_empty() {
-        bail!("backstop.rule_prefix must be non-empty");
+    if rule_prefix.is_empty() || rule_prefix.chars().count() > MAX_UNIFI_RULE_PREFIX_LEN {
+        bail!(
+            "backstop.rule_prefix must be 1..={MAX_UNIFI_RULE_PREFIX_LEN} characters (UniFi UI limits names to {MAX_UNIFI_NAME_LEN} chars)"
+        );
     }
     let wan_sla_name = raw
         .wan_sla_name
-        .unwrap_or_else(|| "Picket Egress SLA (ICMP)".to_string())
+        .unwrap_or_else(|| "Picket Guard SLA (ICMP)".to_string())
         .trim()
         .to_string();
-    if wan_sla_name.is_empty() {
-        bail!("backstop.wan_sla_name must be non-empty");
+    if wan_sla_name.is_empty() || wan_sla_name.chars().count() > MAX_UNIFI_NAME_LEN {
+        bail!("backstop.wan_sla_name must be 1..={MAX_UNIFI_NAME_LEN} characters");
     }
     let insecure_tls = raw.insecure_tls.unwrap_or(true);
     let raw_controller_url = raw

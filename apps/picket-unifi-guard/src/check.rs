@@ -540,9 +540,9 @@ fn refresh_backstop_snat(
     };
     provision_unifi(cfg, &mut client, opts, local_ips, Some(prior_state_path))?;
 
-    // UniFi's udapi-server reloads iptables asynchronously (~1-2s).
+    // UniFi's udapi-server reloads iptables/ipsets asynchronously (~4-10s).
     let mut still_missing: Vec<Ipv4Addr> = desired_set.iter().copied().collect();
-    for _ in 0..5 {
+    for _ in 0..15 {
         std::thread::sleep(Duration::from_secs(1));
         if let Ok(updated) = active_backstop_snat_sources(cfg.backstop.blackhole_ipv4) {
             still_missing = desired_set.difference(&updated).copied().collect();

@@ -18,8 +18,8 @@
   "backstop": {
     "enabled": true,
     "blackhole_ipv4": "192.0.2.1",
-    "rule_prefix": "Picket Egress Backstop",
-    "wan_sla_name": "Picket Egress SLA (ICMP)",
+    "rule_prefix": "Picket Guard",
+    "wan_sla_name": "Picket Guard SLA (ICMP)",
     "controller_url": "https://127.0.0.1",
     "site": "default",
     "api_key_file": "/data/picket-unifi-guard/unifi-api-key",
