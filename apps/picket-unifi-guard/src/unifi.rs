@@ -667,7 +667,7 @@ fn detach_and_delete_managed_sla(
         .collect();
 
     for wan in networkconfs {
-        if wan.wan_sla.as_deref() == Some(sla_id) {
+        if !wan.id.is_empty() && wan.wan_sla.as_deref() == Some(sla_id) {
             let wan_id = wan.id.as_str();
             let restore_id = prior_state
                 .wan_slas

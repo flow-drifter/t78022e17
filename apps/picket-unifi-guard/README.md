@@ -35,7 +35,8 @@ UniFi's `Gateway IPs` group in sync on DHCP WAN IP or VLAN changes without polli
 
 2. **Layer 2 (Backstop, IPv4-only) — Persistent UniFi SNAT + Custom WAN SLA + `*nat POSTROUTING` exemption:**
    - `provision-unifi` talks to the local UniFi controller with `X-API-KEY` (loopback-only for
-     `http://` or `insecure_tls`, redirects and proxies disabled) to configure:
+     `http://` or `insecure_tls`, redirects and proxies disabled; `backstop.controller_url` is a
+     scheme, host and optional port, without a path) to configure:
      - a Custom ICMP-only WAN SLA profile (replacing UniFi's default DNS/cloud probes),
      - manual IP-literal NTP servers (so time sync works without gateway DNS), and
      - managed UniFi Firewall Groups (`Picket Guard - Gateway IPs` for the gateway's own IPv4

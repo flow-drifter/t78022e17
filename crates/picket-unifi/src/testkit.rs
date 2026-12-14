@@ -165,6 +165,18 @@ impl Site {
         }
     }
 
+    /// Why the controller refuses a firewall group's name, new or changed.
+    fn group_refusal(&self, name: &Value, id: Option<&str>) -> Option<&'static str> {
+        let name = name.as_str().unwrap_or("");
+        if name.is_empty() || name.chars().count() > 64 {
+            return Some("api.err.InvalidPayload");
+        }
+        self.firewall_groups
+            .iter()
+            .any(|g| g["name"] == name && g["_id"].as_str() != id)
+            .then_some("api.err.FirewallGroupExisted")
+    }
+
     /// One object of `rest/networkconf`, `rest/setting` or `rest/firewallgroup`.
     fn rest(&mut self, method: &Method, path: &str, new_id: &str, body: &Value) -> Answer {
         let (kind, id) = path.split_once('/').map_or((path, None), |(k, id)| (k, Some(id)));
@@ -185,12 +197,8 @@ impl Site {
                 legacy(std::slice::from_ref(s))
             }
             ("POST", "firewallgroup", None) => {
-                let name = body["name"].as_str().unwrap_or("");
-                if name.is_empty()
-                    || name.chars().count() > 64
-                    || self.firewall_groups.iter().any(|g| g["name"] == name)
-                {
-                    return legacy_error(400, "api.err.InvalidPayload");
+                if let Some(code) = self.group_refusal(&body["name"], None) {
+                    return legacy_error(400, code);
                 }
                 let mut g = body.clone();
                 g["_id"] = new_id.into();
@@ -198,6 +206,9 @@ impl Site {
                 legacy(&[g])
             }
             ("PUT", "firewallgroup", Some(id)) => {
+                if let Some(code) = body.get("name").and_then(|n| self.group_refusal(n, Some(id))) {
+                    return legacy_error(400, code);
+                }
                 by_id(&mut self.firewall_groups, id).map_or_else(invalid, |g| {
                     merge(g, body);
                     legacy(std::slice::from_ref(g))

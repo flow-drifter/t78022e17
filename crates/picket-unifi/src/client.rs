@@ -316,6 +316,8 @@ impl Client {
     async fn connect(&self) -> Result<SendRequest<Full<Bytes>>, Error> {
         let t = self.timeouts.connect;
         let timeout = || Error::new(code::TIMEOUT, "connecting to the controller timed out");
+        // `localhost` may resolve elsewhere when the hosts file lacks it.
+        let local = self.origin.is_loopback();
         let addrs: Vec<std::net::SocketAddr> = tokio::time::timeout(
             t,
             tokio::net::lookup_host((self.origin.host.as_str(), self.origin.port)),
@@ -323,6 +325,7 @@ impl Client {
         .await
         .map_err(|_| timeout())?
         .map_err(|e| Error::new(code::UNREACHABLE, format!("resolving: {}", e)))?
+        .filter(|a| !local || a.ip().is_loopback())
         .take(4)
         .collect();
         let mut last = Error::new(code::UNREACHABLE, "no address for the controller");
