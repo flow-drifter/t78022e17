@@ -512,7 +512,17 @@ pub fn verify_applied_rules(cfg: &GuardConfig, uids: &ResolvedUids) -> Vec<Strin
         let rendered = render_raw_rules(cfg, uids, family);
         failures.extend(verify_live_table(family, "raw", "OUTPUT", &RAW_CHAINS, &rendered));
     }
-    if cfg.backstop.enabled {
+    let need_nat = cfg.backstop.enabled
+        || match has_active_backstop_snat(cfg.backstop.blackhole_ipv4) {
+            Ok(active) => active,
+            Err(err) => {
+                failures.push(format!(
+                    "IPv4 *nat: could not inspect existing SNAT rules: {err:#}"
+                ));
+                true
+            }
+        };
+    if need_nat {
         let rendered_nat = render_nat_exemption(cfg, uids);
         failures.extend(verify_live_table(
             Family::V4,
@@ -532,10 +542,32 @@ pub fn nat_exemption_active(cfg: &GuardConfig, uids: &ResolvedUids) -> bool {
     verify_live_table(Family::V4, "nat", "POSTROUTING", &[NAT_CHAIN], &rendered_nat).is_empty()
 }
 
+/// Returns true iff an `iptables -t nat -S` rule line jumps to `SNAT` with `--to-source`
+/// targeting `blackhole_ipv4` (matching exact IP boundary, never a prefix such as `.10`).
+pub fn line_targets_snat_blackhole(line: &str, blackhole_ipv4: Ipv4Addr) -> bool {
+    let tokens: Vec<&str> = line.split_whitespace().collect();
+    let has_snat_jump = tokens.windows(2).any(|w| w[0] == "-j" && w[1] == "SNAT");
+    if !has_snat_jump {
+        return false;
+    }
+    let bh = blackhole_ipv4.to_string();
+    tokens.windows(2).any(|w| {
+        if w[0] != "--to-source" {
+            return false;
+        }
+        let target = w[1];
+        target == bh
+            || target
+                .strip_prefix(&bh)
+                .is_some_and(|rest| rest.starts_with(':') || rest.starts_with('-'))
+    })
+}
+
 pub fn has_active_backstop_snat(blackhole_ipv4: Ipv4Addr) -> Result<bool> {
     let stdout = run_checked("iptables", &["-w", "10", "-t", "nat", "-S"], None)?;
-    let needle = format!("--to-source {blackhole_ipv4}");
-    Ok(stdout.contains(&needle))
+    Ok(stdout
+        .lines()
+        .any(|line| line_targets_snat_blackhole(line, blackhole_ipv4)))
 }
 
 /// Parses `ip -4 -o addr show scope global` output into the sorted, deduplicated set of
@@ -579,10 +611,9 @@ pub fn detect_local_gateway_ipv4s(blackhole_ipv4: Ipv4Addr) -> Result<Vec<Ipv4Ad
 /// Extracts every positive `/32` source IPv4 address matched by active kernel SNAT backstop
 /// rules targeting `blackhole_ipv4` (ignoring inverted `! -s` rules).
 pub fn parse_backstop_snat_sources(nat_s_stdout: &str, blackhole_ipv4: Ipv4Addr) -> BTreeSet<Ipv4Addr> {
-    let target_needle = format!("--to-source {blackhole_ipv4}");
     let mut covered = BTreeSet::new();
     for line in nat_s_stdout.lines() {
-        if !line.contains("-j SNAT") || !line.contains(&target_needle) {
+        if !line_targets_snat_blackhole(line, blackhole_ipv4) {
             continue;
         }
         let tokens: Vec<&str> = line.split_whitespace().collect();
@@ -869,24 +900,19 @@ pub fn ensure_safe_to_remove_nat(blackhole_ipv4: Ipv4Addr, force: bool) -> Resul
 }
 
 pub fn remove_rules(blackhole_ipv4: Ipv4Addr, force: bool) -> Result<()> {
+    // Preflight before touching either *raw or *nat so a refused remove leaves Layer 1 intact.
+    ensure_safe_to_remove_nat(blackhole_ipv4, force)?;
+
     let mut errors = Vec::new();
     for family in [Family::V4, Family::V6] {
         errors.extend(remove_hooks_and_chains(family, "raw", "OUTPUT", &RAW_CHAINS));
     }
-
-    let (keep_nat, guard_err) =
-        evaluate_nat_removal_guard(blackhole_ipv4, has_active_backstop_snat(blackhole_ipv4), force);
-    if let Some(msg) = guard_err {
-        errors.push(msg);
-    }
-    if !keep_nat {
-        errors.extend(remove_hooks_and_chains(
-            Family::V4,
-            "nat",
-            "POSTROUTING",
-            &[NAT_CHAIN],
-        ));
-    }
+    errors.extend(remove_hooks_and_chains(
+        Family::V4,
+        "nat",
+        "POSTROUTING",
+        &[NAT_CHAIN],
+    ));
 
     if !errors.is_empty() {
         bail!("failed removing egress guard chains:\n- {}", errors.join("\n- "));
@@ -1204,9 +1230,18 @@ mod tests {
         let nat_out = "\
 -A UBIOS_POSTROUTING_USER_HOOK -s 198.51.100.10/32 -o eth4 -j SNAT --to-source 192.0.2.1
 -A UBIOS_POSTROUTING_USER_HOOK -s 203.0.113.1/32 -o eth4 -j SNAT --to-source 192.0.2.1
+-A UBIOS_POSTROUTING_USER_HOOK -s 203.0.113.99/32 -o eth4 -j SNAT --to-source 192.0.2.10
 -A UBIOS_POSTROUTING_USER_HOOK ! -s 203.0.113.0/24 -o eth4 -j SNAT --to-source 192.0.2.1
 -A UBIOS_POSTROUTING_USER_HOOK -s 203.0.113.55/32 -o eth4 -j SNAT --to-source 198.51.100.99
 ";
+        assert!(!line_targets_snat_blackhole(
+            "-A UBIOS_POSTROUTING_USER_HOOK -s 203.0.113.99/32 -o eth4 -j SNAT --to-source 192.0.2.10",
+            Ipv4Addr::new(192, 0, 2, 1),
+        ));
+        assert!(line_targets_snat_blackhole(
+            "-A UBIOS_POSTROUTING_USER_HOOK -s 203.0.113.1/32 -o eth4 -j SNAT --to-source 192.0.2.1:1024-65535",
+            Ipv4Addr::new(192, 0, 2, 1),
+        ));
         let covered = parse_backstop_snat_sources(nat_out, Ipv4Addr::new(192, 0, 2, 1));
         assert_eq!(
             covered,

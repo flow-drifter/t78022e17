@@ -115,10 +115,10 @@ const EFFECT: Record<string, { effect: string; next?: string }> = {
     next: "Check that the proxy can be reached from the edge, and that its Reachable from setting lists the edge.",
   },
   edge_external_health_failed: {
-    effect: "A local external health check on the edge failed, stopped reporting, or could not be read. DNS filtering continues, but the external check needs attention.",
+    effect: "A local external health check on the edge failed, stopped reporting, or could not be read. Inspect the reported failure details on the edge.",
   },
   edge_external_health_repaired: {
-    effect: "A local external health check on the edge detected drift and automatically repaired it. Filtering continues; inspect the host if this repeats.",
+    effect: "A local external health check on the edge detected drift and automatically repaired it. Inspect the host if this repeats.",
   },
   edge_cold_unchecked: { effect: "The edge could not read part of a bundle from its disk, so names only that part blocks were let through until the read works again." },
   edge_page_file_refetched: { effect: "The edge could not read or verify a page file used by a bundle or verdict set." },

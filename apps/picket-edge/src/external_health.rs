@@ -49,9 +49,11 @@ const MAX_RAW_DIR_ENTRIES: usize = 1024;
 /// Maximum byte length of a single drop-in JSON file.
 pub const MAX_FILE_BYTES: u64 = 64 * 1024;
 const MAX_NAME_CHARS: usize = 64;
-const MAX_SUMMARY_CHARS: usize = 256;
+const MAX_SUMMARY_BYTES: usize = 256;
 const MAX_DETAIL_ITEMS: usize = 8;
-const MAX_ITEM_CHARS: usize = 200;
+const MAX_ITEM_BYTES: usize = 200;
+/// Reject report timestamps more than 5 minutes ahead once the edge clock is synchronized.
+const MAX_FUTURE_SKEW_SECS: u64 = 300;
 
 /// Where the watcher reads external health reports, and how often.
 #[derive(Clone, Debug)]
@@ -107,20 +109,22 @@ fn sanitize_name(raw: &str) -> String {
     }
 }
 
-fn cap_text(raw: &str, max_chars: usize) -> String {
-    raw.chars()
-        .map(|c| if c.is_control() { ' ' } else { c })
-        .take(max_chars)
-        .collect::<String>()
-        .trim()
-        .to_owned()
+fn cap_text(raw: &str, max_bytes: usize) -> String {
+    let mut out = String::new();
+    for ch in raw.chars().map(|c| if c.is_control() { ' ' } else { c }) {
+        if out.len() + ch.len_utf8() > max_bytes {
+            break;
+        }
+        out.push(ch);
+    }
+    out.trim().to_owned()
 }
 
 fn cap_list(items: &[String]) -> Vec<String> {
     items
         .iter()
         .take(MAX_DETAIL_ITEMS)
-        .map(|s| cap_text(s, MAX_ITEM_CHARS))
+        .map(|s| cap_text(s, MAX_ITEM_BYTES))
         .filter(|s| !s.is_empty())
         .collect()
 }
@@ -159,22 +163,35 @@ fn collect_json_entries(dir: &Path, warnings: &mut Vec<(PathBuf, String)>) -> Op
     };
 
     let mut entries: Vec<PathBuf> = Vec::new();
-    for entry in rd.take(MAX_RAW_DIR_ENTRIES) {
+    let mut raw_count = 0_usize;
+    for entry in rd {
+        raw_count += 1;
+        if raw_count > MAX_RAW_DIR_ENTRIES {
+            warnings.push((
+                dir.to_path_buf(),
+                format!("external health dir exceeds {MAX_RAW_DIR_ENTRIES} entries; preserving prior state"),
+            ));
+            return None;
+        }
         let ent = match entry {
             Ok(ent) => ent,
             Err(e) => {
                 warnings.push((dir.to_path_buf(), e.to_string()));
-                continue;
+                return None;
             }
         };
         let p = ent.path();
         if p.extension().and_then(OsStr::to_str) != Some("json") {
             continue;
         }
-        entries.push(p);
         if entries.len() >= MAX_DIR_ENTRIES {
-            break;
+            warnings.push((
+                dir.to_path_buf(),
+                format!("external health dir exceeds {MAX_DIR_ENTRIES} JSON reports; preserving prior state"),
+            ));
+            return None;
         }
+        entries.push(p);
     }
     entries.sort();
     Some(entries)
@@ -212,7 +229,7 @@ fn read_report_bytes(path: &Path, warnings: &mut Vec<(PathBuf, String)>) -> Read
             warnings.push((path.to_path_buf(), e.to_string()));
             return ReadReport::Invalid(cap_text(
                 &format!("cannot read health report: {e}"),
-                MAX_SUMMARY_CHARS,
+                MAX_SUMMARY_BYTES,
             ));
         }
     }
@@ -226,7 +243,7 @@ fn report_summary_or(report: &ReportFile, fallback: &str) -> String {
     report
         .summary
         .as_deref()
-        .map(|s| cap_text(s, MAX_SUMMARY_CHARS))
+        .map(|s| cap_text(s, MAX_SUMMARY_BYTES))
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| fallback.to_owned())
 }
@@ -251,6 +268,17 @@ fn classify_report(
             json!({
                 "status": "invalid",
                 "summary": format!("unsupported health report version {}", report.version),
+            }),
+        ));
+    }
+
+    if clock_synced && report.checked_at_unix > now_unix.saturating_add(MAX_FUTURE_SKEW_SECS) {
+        return Some((
+            name,
+            EXTERNAL_HEALTH_FAILED,
+            json!({
+                "status": "invalid",
+                "summary": "health check report timestamp is in the future",
             }),
         ));
     }
@@ -302,7 +330,7 @@ fn classify_report(
             EXTERNAL_HEALTH_FAILED,
             json!({
                 "status": "invalid",
-                "summary": cap_text(&format!("unknown health status {other:?}"), MAX_SUMMARY_CHARS),
+                "summary": cap_text(&format!("unknown health status {other:?}"), MAX_SUMMARY_BYTES),
             }),
         )),
     }
@@ -350,7 +378,7 @@ pub fn findings(
                     EXTERNAL_HEALTH_FAILED,
                     json!({
                         "status": "invalid",
-                        "summary": cap_text(&format!("invalid health report JSON: {e}"), MAX_SUMMARY_CHARS),
+                        "summary": cap_text(&format!("invalid health report JSON: {e}"), MAX_SUMMARY_BYTES),
                     }),
                 );
                 continue;
@@ -514,5 +542,63 @@ mod tests {
         let f1 = findings(&tuning(dir), 2_000, true, &mut w1).unwrap();
         let f2 = findings(&tuning(dir), 2_060, true, &mut w2).unwrap();
         assert_eq!(f1, f2);
+    }
+
+    #[test]
+    fn rejects_future_timestamp_caps_multibyte_utf8_and_preserves_on_overflow() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let c = test_conditions();
+        let mut warned = HashSet::new();
+
+        // Future timestamp (beyond skew) must fail once clock is synced, but not before sync
+        std::fs::write(
+            dir.join("future.json"),
+            r#"{"version":1,"name":"svc-future","status":"ok","checked_at_unix":50000,"max_age_secs":1800}"#,
+        )
+        .unwrap();
+        // Multi-byte UTF-8 failures must stay well below core's 4096-byte detail cap
+        let long_jp = "あ".repeat(200);
+        let payload = json!({
+            "version": 1,
+            "name": "svc-utf8",
+            "status": "failed",
+            "checked_at_unix": 2000,
+            "summary": long_jp,
+            "failures": vec![long_jp; 8],
+        });
+        std::fs::write(dir.join("utf8.json"), payload.to_string()).unwrap();
+
+        check(&c, &tuning(dir), 2_000, false, &mut warned);
+        assert!(!c.is_set(EXTERNAL_HEALTH_FAILED, Some("svc-future")));
+        assert!(c.is_set(EXTERNAL_HEALTH_FAILED, Some("svc-utf8")));
+
+        let mut w = Vec::new();
+        let found = findings(&tuning(dir), 2_000, true, &mut w).unwrap();
+        let utf8_detail = found
+            .iter()
+            .find(|(_, k, _)| k.as_deref() == Some("svc-utf8"))
+            .and_then(|(_, _, d)| d.as_ref())
+            .unwrap();
+        assert!(
+            serde_json::to_vec(utf8_detail).unwrap().len() <= 4096,
+            "serialized detail must stay within core's 4096-byte budget"
+        );
+
+        check(&c, &tuning(dir), 2_000, true, &mut warned);
+        assert!(c.is_set(EXTERNAL_HEALTH_FAILED, Some("svc-future")));
+
+        // Exceeding MAX_DIR_ENTRIES returns None so existing conditions are preserved, not cleared
+        for i in 0..=MAX_DIR_ENTRIES {
+            std::fs::write(
+                dir.join(format!("extra-{i:03}.json")),
+                r#"{"version":1,"status":"ok","checked_at_unix":2000}"#,
+            )
+            .unwrap();
+        }
+        let mut overflow_w = Vec::new();
+        assert!(findings(&tuning(dir), 2_000, true, &mut overflow_w).is_none());
+        check(&c, &tuning(dir), 2_000, true, &mut warned);
+        assert!(c.is_set(EXTERNAL_HEALTH_FAILED, Some("svc-utf8")));
     }
 }

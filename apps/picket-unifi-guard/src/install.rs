@@ -161,7 +161,12 @@ pub fn run_install(install_dir: &Path, config_path: &Path, systemd_dir: &Path, e
     let guard_unit = render_unit_guard(&abs_install, &abs_config)?;
     let check_unit = render_unit_check_service(&abs_install, &abs_config)?;
 
+    let created_install_dir = !abs_install.try_exists()?;
     fs::create_dir_all(&abs_install).with_context(|| format!("cannot create {}", abs_install.display()))?;
+    if created_install_dir {
+        fs::set_permissions(&abs_install, fs::Permissions::from_mode(0o755)) // NOSONAR: install dir must be traversable by privilege-dropped check probe user (nobody)
+            .with_context(|| format!("cannot chmod {}", abs_install.display()))?;
+    }
     let exe = env::current_exe().context("cannot determine current executable path")?;
     let dst_bin = abs_install.join(BIN_NAME);
     copy_if_different(&exe, &dst_bin)?;

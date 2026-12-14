@@ -4,10 +4,11 @@ Standalone two-layer egress control for UniFi OS gateways running Picket. It blo
 gateway-originated internet traffic from UniFi services while keeping LAN client forwarding and
 Picket's own upstream access working, without adding UniFi controller API dependencies to Picket.
 
-This crate is its own standalone workspace under `tools/picket-unifi-guard/` (separate from the
-main Picket workspace and signed edge release manifest) and compiles to a single `aarch64` binary
-with zero runtime dependencies beyond glibc (`libc.so.6`). It runs only as a boot-time oneshot
-service plus a brief 10-minute self-test/repair timer—there is no persistent daemon.
+This crate lives under `apps/picket-unifi-guard/` in the main Cargo workspace with zero internal
+`picket-*` crate dependencies (keeping UniFi hardening decoupled from Picket's core, edge, and
+signed edge release manifest). It compiles to a single `aarch64` binary with zero runtime
+dependencies beyond glibc (`libc.so.6`) and runs only as a boot-time oneshot service plus a brief
+10-minute self-test/repair timer—there is no persistent daemon.
 
 ## Architecture (Two Layers)
 
@@ -79,16 +80,15 @@ service plus a brief 10-minute self-test/repair timer—there is no persistent d
 Host tests and lint:
 
 ```sh
-cargo fmt --manifest-path tools/picket-unifi-guard/Cargo.toml --check
-cargo clippy --manifest-path tools/picket-unifi-guard/Cargo.toml --all-targets --locked -- -D warnings
-cargo test --manifest-path tools/picket-unifi-guard/Cargo.toml --locked
+cargo fmt --all --check
+cargo clippy -p picket-unifi-guard --all-targets --locked -- -D warnings
+cargo test -p picket-unifi-guard --locked
 ```
 
 Cross-compile for a UniFi OS `aarch64` gateway (Debian 13 / glibc 2.41):
 
 ```sh
-cargo zigbuild --manifest-path tools/picket-unifi-guard/Cargo.toml \
-  --release --locked --target aarch64-unknown-linux-gnu.2.41
+cargo zigbuild -p picket-unifi-guard --release --locked --target aarch64-unknown-linux-gnu.2.41
 ```
 
 ## Installing on a UniFi OS Gateway
@@ -112,7 +112,9 @@ This installs `/data/picket-unifi-guard/picket-unifi-guard`, creates
    ```
 
 2. Review `/data/picket-unifi-guard/egress.json` (`"mode": "monitor"` for a count/log trial, or
-   `"mode": "enforce"`).
+   `"mode": "enforce"`). For a true count/log-only monitor trial, also set
+   `"backstop": { "enabled": false }` (and run `unprovision-unifi` if Layer 2 SNAT was previously
+   provisioned), because Layer 2 SNAT operates independently of Layer 1 `mode`.
 
    Example tightened `picket.allow_v4` and kernel WireGuard / IPsec `unifi.extra_allow`:
 
@@ -164,9 +166,11 @@ This installs `/data/picket-unifi-guard/picket-unifi-guard`, creates
 
 Use `uninstall` (not plain `remove`) to disable the periodic timer and stop any in-flight
 `check --repair` run; plain `remove` only clears active iptables chains until the next 10-minute
-timer tick re-applies them.
+timer tick re-applies them. Stop the check timer first so it cannot re-provision Layer 2 SNAT
+between `unprovision-unifi` and `uninstall`:
 
 ```sh
+systemctl stop picket-unifi-guard-check.timer picket-unifi-guard-check.service
 /data/picket-unifi-guard/picket-unifi-guard unprovision-unifi --restore-ntp
 /data/picket-unifi-guard/picket-unifi-guard uninstall
 ```

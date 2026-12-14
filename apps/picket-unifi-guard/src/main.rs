@@ -10,7 +10,10 @@ use std::process::ExitCode;
 use anyhow::Result;
 use clap::{Parser, Subcommand};
 
-use crate::check::{format_probe_outcome_line, run_check, run_probe_connect, write_startup_failure_status};
+use crate::check::{
+    clear_stale_default_status, format_probe_outcome_line, run_check, run_probe_connect,
+    write_startup_failure_status,
+};
 use crate::config::{
     DEFAULT_BLACKHOLE_IPV4, DEFAULT_CONFIG_PATH, DEFAULT_INSTALL_DIR, DEFAULT_STATUS_FILE,
     DEFAULT_SYSTEMD_DIR, Mode, load_config, parse_probe_target, resolve_uids,
@@ -163,6 +166,9 @@ fn cmd_apply(config_path: &Path, dry_run: bool) -> Result<bool> {
         }
         return Err(err);
     }
+    if !dry_run {
+        clear_stale_default_status(cfg.check.status_file.as_deref());
+    }
     Ok(true)
 }
 
@@ -233,6 +239,7 @@ fn cmd_provision_unifi(
         prep_only,
         force,
         nat_exemption_ready,
+        force_recreate: false,
     };
     let prior_path = prior_state_path_for(config_path);
     provision_unifi(&cfg, &mut client, opts, &local_gateway_ips, Some(&prior_path))?;
@@ -253,14 +260,45 @@ fn cmd_unprovision_unifi(
     Ok(true)
 }
 
+fn cmd_remove(config_path: &Path, force: bool) -> Result<bool> {
+    let blackhole_v4 = match load_config(config_path) {
+        Ok(c) => c.backstop.blackhole_ipv4,
+        Err(_) if force => DEFAULT_BLACKHOLE_IPV4,
+        Err(err) => {
+            return Err(err.context(
+                "cannot load config to check active Layer 2 SNAT backstop before removing rules \
+                 (pass --force to override)",
+            ));
+        }
+    };
+    remove_rules(blackhole_v4, force)?;
+    Ok(true)
+}
+
+fn cmd_uninstall(config_path: &Path, systemd_dir: &Path, force: bool) -> Result<bool> {
+    let (status_path, blackhole_v4) = match load_config(config_path) {
+        Ok(c) => (
+            c.check
+                .status_file
+                .map(PathBuf::from)
+                .or_else(|| Some(PathBuf::from(DEFAULT_STATUS_FILE))),
+            c.backstop.blackhole_ipv4,
+        ),
+        Err(_) if force => (Some(PathBuf::from(DEFAULT_STATUS_FILE)), DEFAULT_BLACKHOLE_IPV4),
+        Err(err) => {
+            return Err(err.context(
+                "cannot load config to check active Layer 2 SNAT backstop before uninstalling \
+                 (pass --force to override)",
+            ));
+        }
+    };
+    run_uninstall(systemd_dir, status_path.as_deref(), blackhole_v4, force)?;
+    Ok(true)
+}
+
 fn run(cli: Cli) -> Result<bool> {
     match cli.command {
-        Commands::Remove { force } => {
-            let blackhole_v4 =
-                load_config(&cli.config).map_or(DEFAULT_BLACKHOLE_IPV4, |c| c.backstop.blackhole_ipv4);
-            remove_rules(blackhole_v4, force)?;
-            Ok(true)
-        }
+        Commands::Remove { force } => cmd_remove(&cli.config, force),
         Commands::Install {
             dir,
             systemd_dir,
@@ -269,17 +307,7 @@ fn run(cli: Cli) -> Result<bool> {
             run_install(&dir, &cli.config, &systemd_dir, !no_enable)?;
             Ok(true)
         }
-        Commands::Uninstall { systemd_dir, force } => {
-            let cfg_opt = load_config(&cli.config).ok();
-            let status_path = cfg_opt
-                .as_ref()
-                .and_then(|c| c.check.status_file.clone())
-                .map(PathBuf::from)
-                .or_else(|| Some(PathBuf::from(DEFAULT_STATUS_FILE)));
-            let blackhole_v4 = cfg_opt.map_or(DEFAULT_BLACKHOLE_IPV4, |c| c.backstop.blackhole_ipv4);
-            run_uninstall(&systemd_dir, status_path.as_deref(), blackhole_v4, force)?;
-            Ok(true)
-        }
+        Commands::Uninstall { systemd_dir, force } => cmd_uninstall(&cli.config, &systemd_dir, force),
         Commands::ProbeConnect { target, timeout_ms } => {
             let parsed = parse_probe_target(&target, "probe-connect --target")?;
             let outcome = run_probe_connect(&parsed, timeout_ms);

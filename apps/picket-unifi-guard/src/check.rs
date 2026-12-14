@@ -5,7 +5,7 @@ use std::io::{ErrorKind, Write as _};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream, UdpSocket};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -13,7 +13,8 @@ use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
 use crate::config::{
-    GuardConfig, Mode, ProbeTarget, ResolvedUids, iface_pattern_matches, lookup_system_user,
+    DEFAULT_STATUS_FILE, GuardConfig, Mode, ProbeTarget, ResolvedUids, iface_pattern_matches,
+    lookup_system_user,
 };
 use crate::iptables::{
     active_backstop_snat_sources, apply_rules, detect_local_gateway_ipv4s, verify_applied_rules,
@@ -393,7 +394,7 @@ pub fn write_status_file(
             .with_context(|| format!("cannot chmod {}", parent.display()))?;
     }
 
-    let tmp = path.with_extension("json.tmp");
+    let tmp = PathBuf::from(format!("{}.tmp.{}", path.display(), std::process::id()));
     let data = serde_json::to_vec_pretty(&report).context("failed serializing status JSON")?;
     let mut file = fs::OpenOptions::new()
         .write(true)
@@ -403,16 +404,34 @@ pub fn write_status_file(
         .with_context(|| format!("cannot create {}", tmp.display()))?;
     fs::set_permissions(&tmp, fs::Permissions::from_mode(0o644)) // NOSONAR: non-secret status JSON must be readable by unprivileged picket user
         .with_context(|| format!("cannot chmod {}", tmp.display()))?;
-    file.write_all(&data)
-        .with_context(|| format!("cannot write {}", tmp.display()))?;
-    file.write_all(b"\n")
-        .with_context(|| format!("cannot write {}", tmp.display()))?;
-    file.sync_all()
-        .with_context(|| format!("cannot fsync {}", tmp.display()))?;
+    if let Err(err) = file
+        .write_all(&data)
+        .and_then(|()| file.write_all(b"\n"))
+        .and_then(|()| file.sync_all())
+    {
+        drop(file);
+        drop(fs::remove_file(&tmp));
+        return Err(err).with_context(|| format!("cannot write {}", tmp.display()));
+    }
     drop(file);
-    fs::rename(&tmp, path)
-        .with_context(|| format!("cannot rename {} to {}", tmp.display(), path.display()))?;
+    if let Err(err) = fs::rename(&tmp, path) {
+        drop(fs::remove_file(&tmp));
+        return Err(err).with_context(|| format!("cannot rename {} to {}", tmp.display(), path.display()));
+    }
     Ok(())
+}
+
+/// Removes a fallback failure report written to `DEFAULT_STATUS_FILE` (e.g. during a prior
+/// config syntax error) once the guard recovers with a custom `check.status_file` path.
+pub fn clear_stale_default_status(status_file: Option<&str>) {
+    if status_file == Some(DEFAULT_STATUS_FILE) {
+        return;
+    }
+    if let Err(err) = fs::remove_file(DEFAULT_STATUS_FILE)
+        && err.kind() != ErrorKind::NotFound
+    {
+        eprintln!("WARNING: failed removing stale fallback status {DEFAULT_STATUS_FILE}: {err}");
+    }
 }
 
 pub fn write_startup_failure_status(path: &Path, mode: Mode, message: &str) {
@@ -491,7 +510,12 @@ fn check_and_repair_chains(
         persist_status_best_effort(cfg, false, &[], &rule_failures);
         bail!("{msg}");
     }
-    Ok((verify_applied_rules(cfg, uids), true, repaired_issues))
+    let after = verify_applied_rules(cfg, uids);
+    if after.is_empty() {
+        Ok((after, true, repaired_issues))
+    } else {
+        Ok((after, false, Vec::new()))
+    }
 }
 
 fn format_ip_list(ips: &[Ipv4Addr]) -> String {
@@ -512,6 +536,7 @@ fn refresh_backstop_snat(
         prep_only: false,
         force: false,
         nat_exemption_ready,
+        force_recreate: true,
     };
     provision_unifi(cfg, &mut client, opts, local_ips, Some(prior_state_path))?;
 
@@ -694,6 +719,7 @@ pub fn run_check(
     persist_status_best_effort(cfg, repaired, &repaired_issues, &failures);
 
     if failures.is_empty() {
+        clear_stale_default_status(cfg.check.status_file.as_deref());
         if repaired {
             println!(
                 "OK: egress guard repaired drift and passed check (mode={}).",

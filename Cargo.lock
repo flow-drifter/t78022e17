@@ -2809,6 +2809,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "picket-unifi-guard"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "ipnet",
+ "reqwest",
+ "rustls",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
 name = "picket-wire"
 version = "0.1.0"
 dependencies = [

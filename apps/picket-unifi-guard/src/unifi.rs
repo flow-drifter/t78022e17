@@ -197,6 +197,17 @@ pub struct ProvisionOptions {
     pub prep_only: bool,
     pub force: bool,
     pub nat_exemption_ready: bool,
+    /// When true (used by `check --repair` after live kernel SNAT drift), recreate managed NAT
+    /// rules even if controller objects already match config so `udapi-server` reloads iptables.
+    pub force_recreate: bool,
+}
+
+fn is_managed_nat_rule(rule: &Value, prefix: &str) -> bool {
+    let Some(desc) = rule.get("description").and_then(Value::as_str) else {
+        return false;
+    };
+    desc.strip_prefix(prefix)
+        .is_some_and(|rest| rest.starts_with(" - "))
 }
 
 #[derive(Clone, Debug)]
@@ -410,14 +421,7 @@ pub fn plan_unifi_nat_rules(
     let prefix = &cfg.backstop.rule_prefix;
     let mut used_indices: BTreeSet<i64> = existing_nat_rules
         .iter()
-        .filter(|r| {
-            avoid_managed_indices
-                || !r
-                    .get("description")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .starts_with(prefix)
-        })
+        .filter(|r| avoid_managed_indices || !is_managed_nat_rule(r, prefix))
         .filter_map(|r| r.get("rule_index").and_then(Value::as_i64))
         .collect();
 
@@ -942,12 +946,7 @@ fn reconcile_nat_backstop(
     let prefix = &cfg.backstop.rule_prefix;
     let mut managed: Vec<&Value> = nat_list
         .iter()
-        .filter(|r| {
-            r.get("description")
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .starts_with(prefix)
-        })
+        .filter(|r| is_managed_nat_rule(r, prefix))
         .collect();
     managed.sort_by_key(|r| r.get("rule_index").and_then(Value::as_i64).unwrap_or(0));
 
@@ -983,7 +982,7 @@ fn reconcile_nat_backstop(
 
     let cur_norm: Vec<_> = managed.iter().map(|r| normalize_nat_rule(r)).collect();
     let des_norm: Vec<_> = desired_for_cmp.iter().map(normalize_nat_rule).collect();
-    if cur_norm == des_norm {
+    if !opts.force_recreate && cur_norm == des_norm {
         println!(
             "UniFi SNAT backstop already up to date ({} rules).",
             managed.len()
@@ -1081,12 +1080,7 @@ pub fn unprovision_unifi(
     let nat_list = expect_json_array(&nat_resp, &nat_endpoint)?;
     let mut deleted = 0_usize;
     for old in nat_list {
-        let is_ours = old
-            .get("description")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .starts_with(prefix);
-        if is_ours {
+        if is_managed_nat_rule(old, prefix) {
             let id = old
                 .get("_id")
                 .and_then(Value::as_str)
@@ -1122,16 +1116,16 @@ pub fn unprovision_unifi(
     }
 
     if restore_ntp {
-        let body = prior_state
-            .ntp
-            .take()
-            .unwrap_or_else(|| json!({ "setting_preference": "auto" }));
-        let _ = client.request(
-            "PUT",
-            &format!("/proxy/network/api/s/{site}/rest/setting/ntp"),
-            Some(&body),
-        )?;
-        println!("Restored UniFi NTP setting: {body}.");
+        if let Some(body) = prior_state.ntp.take() {
+            let _ = client.request(
+                "PUT",
+                &format!("/proxy/network/api/s/{site}/rest/setting/ntp"),
+                Some(&body),
+            )?;
+            println!("Restored UniFi NTP setting: {body}.");
+        } else {
+            println!("No saved prior UniFi NTP setting to restore; leaving UniFi NTP unchanged.");
+        }
     }
 
     if let Some(p) = prior_state_path {
@@ -1320,6 +1314,7 @@ mod tests {
             prep_only: false,
             force: false,
             nat_exemption_ready: true,
+            force_recreate: false,
         }
     }
 
@@ -1451,6 +1446,76 @@ mod tests {
         assert_eq!(fake.networkconfs[0]["wan_sla"], "prior-sla");
         assert_eq!(fake.ntp_setting["setting_preference"], "manual");
         assert_eq!(fake.ntp_setting["ntp_server_1"], "203.0.113.123");
+
+        // Second unprovision --restore-ntp with no remaining snapshot must NOT overwrite NTP
+        fake.calls.clear();
+        unprovision_unifi(&updated_cfg, &mut fake, true, Some(&state_path)).unwrap();
+        assert!(
+            !fake
+                .calls
+                .iter()
+                .any(|(m, p)| m == "PUT" && p.ends_with("/rest/setting/ntp")),
+            "second --restore-ntp must not overwrite NTP when no snapshot exists"
+        );
+        assert_eq!(fake.ntp_setting["setting_preference"], "manual");
+        assert_eq!(fake.ntp_setting["ntp_server_1"], "203.0.113.123");
+
+        // Ownership boundary: an unrelated rule starting with the same prefix (without ` - `) must never be touched
+        let lookalike = json!({
+            "_id": "user-lookalike",
+            "type": "SNAT",
+            "enabled": true,
+            "description": "Picket Egress Backstop for lab",
+            "rule_index": 2,
+            "ip_address": "198.51.100.51",
+            "protocol": "all",
+            "logging": false,
+            "exclude": false,
+            "ip_version": "IPV4",
+            "out_interface": "wan-1",
+            "source_filter": {"filter_type": "NONE"},
+            "destination_filter": {"filter_type": "NONE"},
+        });
+        fake.nat_rules.push(lookalike);
+        provision_unifi(
+            &updated_cfg,
+            &mut fake,
+            ready_opts(),
+            &local_ips,
+            Some(&state_path),
+        )
+        .unwrap();
+        unprovision_unifi(&updated_cfg, &mut fake, false, Some(&state_path)).unwrap();
+        assert!(fake.nat_rules.iter().any(|r| r["_id"] == "user-lookalike"));
+
+        // force_recreate replaces identical controller rules (used when live kernel rules drift)
+        provision_unifi(
+            &updated_cfg,
+            &mut fake,
+            ready_opts(),
+            &local_ips,
+            Some(&state_path),
+        )
+        .unwrap();
+        fake.calls.clear();
+        let recreate_opts = ProvisionOptions {
+            force_recreate: true,
+            ..ready_opts()
+        };
+        provision_unifi(
+            &updated_cfg,
+            &mut fake,
+            recreate_opts,
+            &local_ips,
+            Some(&state_path),
+        )
+        .unwrap();
+        assert!(fake.calls.iter().any(|(m, p)| m == "POST" && p.ends_with("/nat")));
+        assert!(
+            fake.calls
+                .iter()
+                .any(|(m, p)| m == "DELETE" && p.contains("/nat/"))
+        );
     }
 
     #[test]
