@@ -36,19 +36,21 @@ dependencies beyond glibc (`libc.so.6`) and runs only as a boot-time oneshot ser
      `http://` or `insecure_tls`, redirects and proxies disabled) to configure:
      - a Custom ICMP-only WAN SLA profile (replacing UniFi's default DNS/cloud probes),
      - manual IP-literal NTP servers (so time sync works without gateway DNS), and
-     - one managed UniFi IPv4 Address Group (`Picket Guard - Gateway IPs`) holding the gateway's
-       own IPv4 interface addresses (WAN + LAN/VLAN host IPs, auto-detected from the gateway or
-       configured via `backstop.gateway_ips`), referenced by **3 SNAT rules per enabled WAN**
-       (Allow ICMP, Allow NTP, Block GW to RFC 5737 `192.0.2.1`; all names ≤ 32 chars for the
-       UniFi UI). Because every rule matches only that gateway-IP address group (never `!LAN` or
-       unscoped `Any`), forwarded client traffic on any existing or future VLAN, guest network, or
-       VPN is never affected, and rule count stays constant regardless of VLAN count.
+     - managed UniFi Firewall Groups (`Picket Guard - Gateway IPs` for the gateway's own IPv4
+       interface addresses, `Picket Guard - ICMP Targets` for WAN SLA probes, and
+       `Picket Guard - NTP Servers` + `Picket Guard - NTP Port` for UDP/123), referenced by
+       **3 NAT rules per enabled WAN** (Allow ICMP and Allow NTP as `MASQUERADE` excludes without
+       a dummy translated IP, plus Block GW as `SNAT` to RFC 5737 `192.0.2.1`; all names ≤ 32
+       chars for the UniFi UI). Because every rule matches only the gateway-IP group (never `!LAN`
+       or unscoped `Any`), forwarded client traffic on any existing or future VLAN, guest network,
+       or VPN is never affected, and rule count stays constant regardless of VLAN, ICMP, or NTP
+       target count.
    - `apply` installs `PICKET-EGRESS-NAT` at IPv4 `*nat POSTROUTING 1` so Picket's UID masquerades
      out WAN and root's DHCPv4 renewals (`68 -> 67`) bypass the SNAT backstop (while skipping `lo`
      and `lan_interfaces`).
    - `check --repair` also monitors local gateway IPv4 addresses against the active kernel SNAT
      ipset/rules: on steady state it makes zero UniFi API calls, and if DHCP rotates a WAN IP or a
-     new VLAN gateway IP appears, it automatically updates the single UniFi Address Group in place.
+     new VLAN gateway IP appears, it automatically updates the `Gateway IPs` Address Group in place.
    - Layer 2 is **IPv4-only**; IPv6 enforcement relies on Layer 1 (`ip6tables *raw OUTPUT`).
 
 3. **Health Status Drop-in (Optional Picket Ops Alerts):**

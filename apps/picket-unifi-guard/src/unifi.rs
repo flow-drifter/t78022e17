@@ -320,6 +320,26 @@ fn gateway_ip_group_name(prefix: &str) -> String {
     format_unifi_name(prefix, "Gateway IPs")
 }
 
+fn icmp_targets_group_name(prefix: &str) -> String {
+    format_unifi_name(prefix, "ICMP Targets")
+}
+
+fn ntp_servers_group_name(prefix: &str) -> String {
+    format_unifi_name(prefix, "NTP Servers")
+}
+
+fn ntp_port_group_name(prefix: &str) -> String {
+    format_unifi_name(prefix, "NTP Port")
+}
+
+#[derive(Clone, Debug)]
+pub struct ManagedGroupIds {
+    pub gateway_ips: String,
+    pub icmp_targets: Option<String>,
+    pub ntp_servers: Option<String>,
+    pub ntp_port: Option<String>,
+}
+
 fn gateway_group_src_filter(group_id: &str) -> Value {
     json!({
         "filter_type": "FIREWALL_GROUPS",
@@ -340,30 +360,22 @@ fn push_wan_excludes(
     cfg: &GuardConfig,
     wan_id: &str,
     wtag: &str,
-    gateway_group_id: &str,
+    groups: &ManagedGroupIds,
     used_indices: &mut BTreeSet<i64>,
     excludes: &mut Vec<Value>,
     max_exclude_index: &mut i64,
 ) {
     let prefix = &cfg.backstop.rule_prefix;
-    let bh_v4 = cfg.backstop.blackhole_ipv4.to_string();
-    let src_filter = gateway_group_src_filter(gateway_group_id);
+    let src_filter = gateway_group_src_filter(&groups.gateway_ips);
 
-    for (i, ip) in cfg.unifi.wan_sla_icmp.iter().enumerate() {
-        let IpAddr::V4(v4) = ip else { continue };
+    if let Some(icmp_gid) = &groups.icmp_targets {
         let idx = next_free_index(used_indices, 1);
         *max_exclude_index = (*max_exclude_index).max(idx);
-        let suffix = if cfg.unifi.wan_sla_icmp.len() == 1 {
-            format!("Allow ICMP{wtag}")
-        } else {
-            format!("Allow ICMP {}{wtag}", i + 1)
-        };
         excludes.push(json!({
-            "type": "SNAT",
+            "type": "MASQUERADE",
             "enabled": true,
-            "description": format_unifi_name(prefix, &suffix),
+            "description": format_unifi_name(prefix, &format!("Allow ICMP{wtag}")),
             "rule_index": idx,
-            "ip_address": bh_v4,
             "protocol": "icmp",
             "logging": false,
             "exclude": true,
@@ -371,28 +383,21 @@ fn push_wan_excludes(
             "out_interface": wan_id,
             "source_filter": src_filter,
             "destination_filter": {
-                "filter_type": "ADDRESS_AND_PORT",
-                "address": v4.to_string(),
+                "filter_type": "FIREWALL_GROUPS",
+                "firewall_group_ids": [icmp_gid],
                 "invert_address": false,
             },
         }));
     }
 
-    for (i, ip) in cfg.unifi.ntp_servers.iter().enumerate() {
-        let IpAddr::V4(v4) = ip else { continue };
+    if let (Some(ntp_gid), Some(ntp_port_gid)) = (&groups.ntp_servers, &groups.ntp_port) {
         let idx = next_free_index(used_indices, 1);
         *max_exclude_index = (*max_exclude_index).max(idx);
-        let suffix = if cfg.unifi.ntp_servers.len() == 1 {
-            format!("Allow NTP{wtag}")
-        } else {
-            format!("Allow NTP {}{wtag}", i + 1)
-        };
         excludes.push(json!({
-            "type": "SNAT",
+            "type": "MASQUERADE",
             "enabled": true,
-            "description": format_unifi_name(prefix, &suffix),
+            "description": format_unifi_name(prefix, &format!("Allow NTP{wtag}")),
             "rule_index": idx,
-            "ip_address": bh_v4,
             "protocol": "udp",
             "logging": false,
             "exclude": true,
@@ -400,9 +405,8 @@ fn push_wan_excludes(
             "out_interface": wan_id,
             "source_filter": src_filter,
             "destination_filter": {
-                "filter_type": "ADDRESS_AND_PORT",
-                "address": v4.to_string(),
-                "port": "123",
+                "filter_type": "FIREWALL_GROUPS",
+                "firewall_group_ids": [ntp_gid, ntp_port_gid],
                 "invert_address": false,
                 "invert_port": false,
             },
@@ -430,11 +434,10 @@ fn push_wan_excludes(
         let idx = next_free_index(used_indices, 1);
         *max_exclude_index = (*max_exclude_index).max(idx);
         excludes.push(json!({
-            "type": "SNAT",
+            "type": "MASQUERADE",
             "enabled": true,
             "description": format_unifi_name(prefix, &suffix),
             "rule_index": idx,
-            "ip_address": bh_v4,
             "protocol": extra.proto.as_unifi_str(),
             "logging": false,
             "exclude": true,
@@ -449,7 +452,7 @@ fn push_wan_excludes(
 pub fn plan_unifi_nat_rules(
     cfg: &GuardConfig,
     selected: &SelectedGateway,
-    gateway_group_id: &str,
+    groups: &ManagedGroupIds,
     existing_nat_rules: &[Value],
     avoid_managed_indices: bool,
 ) -> Result<Vec<Value>> {
@@ -464,9 +467,11 @@ pub fn plan_unifi_nat_rules(
     let bh_v4 = cfg.backstop.blackhole_ipv4.to_string();
     let total_wans = selected.wans.len();
 
-    // Scope BOTH exclude rules and blackhole rules strictly to the single managed UniFi Address
-    // Group containing only the gateway's own IPv4 host addresses. This keeps rule count constant
-    // regardless of VLAN count and ensures LAN/VLAN/VPN clients keep normal WAN masquerade.
+    // Scope BOTH exclude rules (MASQUERADE + exclude: true, omitting dummy ip_address) and
+    // blackhole rules (SNAT -> blackhole_ipv4) strictly to the managed UniFi Address Group
+    // containing only the gateway's own IPv4 host addresses. ICMP targets and NTP servers also use
+    // managed Firewall Groups so rule count stays constant regardless of VLAN/target count and
+    // LAN/VLAN/VPN clients keep normal WAN masquerade.
     let mut excludes = Vec::new();
     let mut max_exclude_index: i64 = 0;
 
@@ -480,7 +485,7 @@ pub fn plan_unifi_nat_rules(
             cfg,
             wan_id,
             &wtag,
-            gateway_group_id,
+            groups,
             &mut used_indices,
             &mut excludes,
             &mut max_exclude_index,
@@ -506,7 +511,7 @@ pub fn plan_unifi_nat_rules(
             "exclude": false,
             "ip_version": "IPV4",
             "out_interface": wan_id,
-            "source_filter": gateway_group_src_filter(gateway_group_id),
+            "source_filter": gateway_group_src_filter(&groups.gateway_ips),
             "destination_filter": none_filter,
         }));
     }
@@ -602,17 +607,24 @@ fn normalize_filter(val: &Value, is_destination: bool) -> Value {
         && let Some(ids) = obj.get("firewall_group_ids").and_then(Value::as_array)
         && !ids.is_empty()
     {
-        m.insert("firewall_group_ids".to_string(), Value::Array(ids.clone()));
+        let mut sorted: Vec<String> = ids
+            .iter()
+            .filter_map(Value::as_str)
+            .map(ToString::to_string)
+            .collect();
+        sorted.sort();
+        m.insert("firewall_group_ids".to_string(), json!(sorted));
     }
-    if is_destination
-        && let Some(port) = obj.get("port")
-        && port.as_str().is_some_and(|s| !s.is_empty())
-    {
-        m.insert("port".to_string(), port.clone());
-        if let Some(inv_port) = obj.get("invert_port")
-            && !inv_port.is_null()
+    if is_destination {
+        if let Some(port) = obj.get("port")
+            && port.as_str().is_some_and(|s| !s.is_empty())
         {
-            m.insert("invert_port".to_string(), inv_port.clone());
+            m.insert("port".to_string(), port.clone());
+            let inv_port = obj.get("invert_port").and_then(Value::as_bool).unwrap_or(false);
+            m.insert("invert_port".to_string(), json!(inv_port));
+        } else if filter_type == "FIREWALL_GROUPS" {
+            let inv_port = obj.get("invert_port").and_then(Value::as_bool).unwrap_or(false);
+            m.insert("invert_port".to_string(), json!(inv_port));
         }
     }
     Value::Object(m)
@@ -635,7 +647,9 @@ fn normalize_nat_rule(rule: &Value) -> BTreeMap<String, Value> {
         return out;
     };
     for key in SCALAR_KEYS {
-        if let Some(val) = obj.get(key) {
+        if let Some(val) = obj.get(key)
+            && (key != "ip_address" || (!val.is_null() && val.as_str() != Some("")))
+        {
             out.insert(key.to_string(), val.clone());
         }
     }
@@ -956,32 +970,50 @@ fn delete_managed_nat_rules(
     Ok(())
 }
 
-/// Creates or updates the single managed UniFi IPv4 `address-group` holding the gateway's own
-/// IPv4 addresses. Returns `(group_id, changed)`.
-fn reconcile_gateway_ip_group(
-    cfg: &GuardConfig,
-    client: &mut dyn UnifiTransport,
-    gateway_ips: &[Ipv4Addr],
-    dry_run: bool,
-) -> Result<(String, bool)> {
-    let site = &cfg.backstop.site;
-    let group_name = gateway_ip_group_name(&cfg.backstop.rule_prefix);
+fn list_firewall_groups(site: &str, client: &mut dyn UnifiTransport) -> Result<Vec<Value>> {
     let endpoint = format!("/proxy/network/api/s/{site}/rest/firewallgroup");
     let resp = client.request("GET", &endpoint, None)?;
-    let groups = expect_data_array(&resp, &endpoint)?;
-    let existing = groups.iter().find(|g| {
-        g.get("name").and_then(Value::as_str) == Some(group_name.as_str())
-            && g.get("group_type").and_then(Value::as_str) == Some("address-group")
-    });
+    Ok(expect_data_array(&resp, &endpoint)?.to_vec())
+}
 
-    let desired_members: Vec<String> = gateway_ips.iter().map(ToString::to_string).collect();
+fn find_firewall_group<'a>(groups: &'a [Value], group_name: &str, group_type: &str) -> Option<&'a Value> {
+    groups.iter().find(|g| {
+        g.get("name").and_then(Value::as_str) == Some(group_name)
+            && g.get("group_type").and_then(Value::as_str) == Some(group_type)
+    })
+}
+
+fn collect_ipv4_strings(ips: &[IpAddr]) -> Vec<String> {
+    ips.iter()
+        .filter_map(|ip| match ip {
+            IpAddr::V4(v4) => Some(*v4),
+            IpAddr::V6(_) => None,
+        })
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .map(|ip| ip.to_string())
+        .collect()
+}
+
+/// Creates or updates one managed UniFi Firewall Group (`address-group` or `port-group`).
+/// Returns `(group_id, changed)`.
+fn reconcile_firewall_group(
+    site: &str,
+    existing_groups: &[Value],
+    group_name: &str,
+    group_type: &str,
+    desired_members: &[String],
+    dry_run: bool,
+    client: &mut dyn UnifiTransport,
+) -> Result<(String, bool)> {
+    let endpoint = format!("/proxy/network/api/s/{site}/rest/firewallgroup");
     let payload = json!({
         "name": group_name,
-        "group_type": "address-group",
+        "group_type": group_type,
         "group_members": desired_members,
     });
 
-    if let Some(cur) = existing {
+    if let Some(cur) = find_firewall_group(existing_groups, group_name, group_type) {
         let id = cur
             .get("_id")
             .and_then(Value::as_str)
@@ -996,21 +1028,21 @@ fn reconcile_gateway_ip_group(
             .collect();
         let des_members: BTreeSet<&str> = desired_members.iter().map(String::as_str).collect();
         if cur_members == des_members {
-            println!("UniFi Address Group '{group_name}' ({id}) already matches config.");
+            println!("UniFi Firewall Group '{group_name}' ({id}) already matches config.");
             return Ok((id, false));
         }
         if dry_run {
             println!("[dry-run] PUT firewallgroup/{id}: {payload}");
         } else {
             let _ = client.request("PUT", &format!("{endpoint}/{id}"), Some(&payload))?;
-            println!("Updated UniFi Address Group '{group_name}' ({id}) with {desired_members:?}.");
+            println!("Updated UniFi Firewall Group '{group_name}' ({id}) with {desired_members:?}.");
         }
         return Ok((id, true));
     }
 
     if dry_run {
         println!("[dry-run] POST firewallgroup: {payload}");
-        return Ok(("<new-gateway-group-id>".to_string(), true));
+        return Ok((format!("<new-group:{group_name}>"), true));
     }
     let created = client.request("POST", &endpoint, Some(&payload))?;
     let id = expect_data_array(&created, &endpoint)?
@@ -1019,33 +1051,165 @@ fn reconcile_gateway_ip_group(
         .and_then(Value::as_str)
         .context("created firewallgroup missing _id")?
         .to_string();
-    println!("Created UniFi Address Group '{group_name}' ({id}) with {desired_members:?}.");
+    println!("Created UniFi Firewall Group '{group_name}' ({id}) with {desired_members:?}.");
     Ok((id, true))
 }
 
-fn delete_gateway_ip_group(cfg: &GuardConfig, client: &mut dyn UnifiTransport, dry_run: bool) -> Result<()> {
-    let site = &cfg.backstop.site;
-    let group_name = gateway_ip_group_name(&cfg.backstop.rule_prefix);
-    let endpoint = format!("/proxy/network/api/s/{site}/rest/firewallgroup");
-    let resp = client.request("GET", &endpoint, None)?;
-    let groups = expect_data_array(&resp, &endpoint)?;
-    let Some(id) = groups
-        .iter()
-        .find(|g| {
-            g.get("name").and_then(Value::as_str) == Some(group_name.as_str())
-                && g.get("group_type").and_then(Value::as_str) == Some("address-group")
-        })
+fn delete_firewall_group_if_present(
+    site: &str,
+    existing_groups: &[Value],
+    group_name: &str,
+    group_type: &str,
+    dry_run: bool,
+    client: &mut dyn UnifiTransport,
+) -> Result<()> {
+    let Some(id) = find_firewall_group(existing_groups, group_name, group_type)
         .and_then(|g| g.get("_id"))
         .and_then(Value::as_str)
-        .map(ToString::to_string)
     else {
         return Ok(());
     };
     if dry_run {
         println!("[dry-run] DELETE firewallgroup/{id} ('{group_name}')");
     } else {
-        let _ = client.request("DELETE", &format!("{endpoint}/{id}"), None)?;
-        println!("Deleted UniFi Address Group '{group_name}' ({id}).");
+        let endpoint = format!("/proxy/network/api/s/{site}/rest/firewallgroup/{id}");
+        let _ = client.request("DELETE", &endpoint, None)?;
+        println!("Deleted UniFi Firewall Group '{group_name}' ({id}).");
+    }
+    Ok(())
+}
+
+fn delete_all_managed_groups(
+    cfg: &GuardConfig,
+    client: &mut dyn UnifiTransport,
+    dry_run: bool,
+) -> Result<()> {
+    let site = &cfg.backstop.site;
+    let prefix = &cfg.backstop.rule_prefix;
+    let existing = list_firewall_groups(site, client)?;
+    for (name, gtype) in [
+        (gateway_ip_group_name(prefix), "address-group"),
+        (icmp_targets_group_name(prefix), "address-group"),
+        (ntp_servers_group_name(prefix), "address-group"),
+        (ntp_port_group_name(prefix), "port-group"),
+    ] {
+        delete_firewall_group_if_present(site, &existing, &name, gtype, dry_run, client)?;
+    }
+    Ok(())
+}
+
+fn reconcile_managed_groups(
+    cfg: &GuardConfig,
+    selected: &SelectedGateway,
+    existing_groups: &[Value],
+    dry_run: bool,
+    client: &mut dyn UnifiTransport,
+) -> Result<(ManagedGroupIds, bool)> {
+    let site = &cfg.backstop.site;
+    let prefix = &cfg.backstop.rule_prefix;
+
+    let gw_members: Vec<String> = selected.gateway_ips.iter().map(ToString::to_string).collect();
+    let (gateway_ips, mut any_changed) = reconcile_firewall_group(
+        site,
+        existing_groups,
+        &gateway_ip_group_name(prefix),
+        "address-group",
+        &gw_members,
+        dry_run,
+        client,
+    )?;
+
+    let icmp_members = collect_ipv4_strings(&cfg.unifi.wan_sla_icmp);
+    let icmp_targets = if icmp_members.is_empty() {
+        None
+    } else {
+        let (id, changed) = reconcile_firewall_group(
+            site,
+            existing_groups,
+            &icmp_targets_group_name(prefix),
+            "address-group",
+            &icmp_members,
+            dry_run,
+            client,
+        )?;
+        any_changed |= changed;
+        Some(id)
+    };
+
+    let ntp_members = collect_ipv4_strings(&cfg.unifi.ntp_servers);
+    let (ntp_servers, ntp_port) = if ntp_members.is_empty() {
+        (None, None)
+    } else {
+        let (srv_id, srv_changed) = reconcile_firewall_group(
+            site,
+            existing_groups,
+            &ntp_servers_group_name(prefix),
+            "address-group",
+            &ntp_members,
+            dry_run,
+            client,
+        )?;
+        let port_members = vec!["123".to_string()];
+        let (port_id, port_changed) = reconcile_firewall_group(
+            site,
+            existing_groups,
+            &ntp_port_group_name(prefix),
+            "port-group",
+            &port_members,
+            dry_run,
+            client,
+        )?;
+        any_changed |= srv_changed || port_changed;
+        (Some(srv_id), Some(port_id))
+    };
+
+    Ok((
+        ManagedGroupIds {
+            gateway_ips,
+            icmp_targets,
+            ntp_servers,
+            ntp_port,
+        },
+        any_changed,
+    ))
+}
+
+fn cleanup_unused_optional_groups(
+    cfg: &GuardConfig,
+    groups: &ManagedGroupIds,
+    existing_groups: &[Value],
+    dry_run: bool,
+    client: &mut dyn UnifiTransport,
+) -> Result<()> {
+    let site = &cfg.backstop.site;
+    let prefix = &cfg.backstop.rule_prefix;
+    if groups.icmp_targets.is_none() {
+        delete_firewall_group_if_present(
+            site,
+            existing_groups,
+            &icmp_targets_group_name(prefix),
+            "address-group",
+            dry_run,
+            client,
+        )?;
+    }
+    if groups.ntp_servers.is_none() {
+        delete_firewall_group_if_present(
+            site,
+            existing_groups,
+            &ntp_servers_group_name(prefix),
+            "address-group",
+            dry_run,
+            client,
+        )?;
+        delete_firewall_group_if_present(
+            site,
+            existing_groups,
+            &ntp_port_group_name(prefix),
+            "port-group",
+            dry_run,
+            client,
+        )?;
     }
     Ok(())
 }
@@ -1082,7 +1246,7 @@ fn reconcile_nat_backstop(
                 managed.len()
             );
         }
-        delete_gateway_ip_group(cfg, client, opts.dry_run)?;
+        delete_all_managed_groups(cfg, client, opts.dry_run)?;
         return Ok(());
     }
 
@@ -1095,27 +1259,29 @@ fn reconcile_nat_backstop(
         );
     }
 
-    let (gateway_group_id, group_changed) =
-        reconcile_gateway_ip_group(cfg, client, &selected.gateway_ips, opts.dry_run)?;
+    let existing_groups = list_firewall_groups(site, client)?;
+    let (groups, groups_changed) =
+        reconcile_managed_groups(cfg, selected, &existing_groups, opts.dry_run, client)?;
 
-    let mut desired_for_cmp = plan_unifi_nat_rules(cfg, selected, &gateway_group_id, nat_list, false)?;
+    let mut desired_for_cmp = plan_unifi_nat_rules(cfg, selected, &groups, nat_list, false)?;
     desired_for_cmp.sort_by_key(|r| r.get("rule_index").and_then(Value::as_i64).unwrap_or(0));
 
     let cur_norm: Vec<_> = managed.iter().map(|r| normalize_nat_rule(r)).collect();
     let des_norm: Vec<_> = desired_for_cmp.iter().map(normalize_nat_rule).collect();
-    // If the address group was just updated in place, udapi-server automatically reloads the ipset;
-    // only force-recreate NAT rules when kernel rules were missing despite an unchanged group.
-    if (!opts.force_recreate || group_changed) && cur_norm == des_norm {
+    // If a firewall group was just updated in place, udapi-server automatically reloads the ipset;
+    // only force-recreate NAT rules when kernel rules were missing despite unchanged groups.
+    if (!opts.force_recreate || groups_changed) && cur_norm == des_norm {
         println!(
             "UniFi SNAT backstop already up to date ({} rules).",
             managed.len()
         );
+        cleanup_unused_optional_groups(cfg, &groups, &existing_groups, opts.dry_run, client)?;
         return Ok(());
     }
 
     // Plan non-colliding indices against BOTH unmanaged and old managed rules so we can create
     // the new backstop rules BEFORE deleting the old ones (no unguarded gap on mid-way error).
-    let mut desired_create = plan_unifi_nat_rules(cfg, selected, &gateway_group_id, nat_list, true)?;
+    let mut desired_create = plan_unifi_nat_rules(cfg, selected, &groups, nat_list, true)?;
     desired_create.sort_by_key(|r| r.get("rule_index").and_then(Value::as_i64).unwrap_or(0));
 
     if opts.dry_run {
@@ -1127,6 +1293,7 @@ fn reconcile_nat_backstop(
         for r in &desired_create {
             println!("  {r}");
         }
+        cleanup_unused_optional_groups(cfg, &groups, &existing_groups, true, client)?;
         return Ok(());
     }
 
@@ -1139,6 +1306,7 @@ fn reconcile_nat_backstop(
         desired_create.len(),
         managed.len()
     );
+    cleanup_unused_optional_groups(cfg, &groups, &existing_groups, false, client)?;
     Ok(())
 }
 
@@ -1214,8 +1382,8 @@ pub fn unprovision_unifi(
     }
     println!("Deleted {deleted} managed UniFi SNAT rules.");
 
-    // Delete managed Address Group AFTER deleting NAT rules that reference it.
-    delete_gateway_ip_group(cfg, client, false)?;
+    // Delete managed Firewall Groups AFTER deleting NAT rules that reference them.
+    delete_all_managed_groups(cfg, client, false)?;
 
     let sla_endpoint = format!("/proxy/network/v2/api/site/{site}/wan-slas");
     let slas_resp = client.request("GET", &sla_endpoint, None)?;
@@ -1406,12 +1574,14 @@ mod tests {
                 }
                 "DELETE" if path.contains("/rest/firewallgroup/") => {
                     let id = path.rsplit('/').next().unwrap();
-                    // Mirror real controller: refuse deleting a group still referenced by a NAT rule.
+                    // Mirror real controller: refuse deleting a group still referenced by any NAT rule.
                     let in_use = self.nat_rules.iter().any(|r| {
-                        r.get("source_filter")
-                            .and_then(|sf| sf.get("firewall_group_ids"))
-                            .and_then(Value::as_array)
-                            .is_some_and(|ids| ids.iter().any(|x| x.as_str() == Some(id)))
+                        ["source_filter", "destination_filter"].iter().any(|field| {
+                            r.get(*field)
+                                .and_then(|f| f.get("firewall_group_ids"))
+                                .and_then(Value::as_array)
+                                .is_some_and(|ids| ids.iter().any(|x| x.as_str() == Some(id)))
+                        })
                     });
                     if in_use {
                         bail!("cannot delete firewallgroup {id}: still referenced by NAT rule");
@@ -1438,11 +1608,32 @@ mod tests {
                         bail!("injected NAT POST failure");
                     }
                     let mut item = body.cloned().unwrap();
+                    // Mirror real UniFi controller validation rules.
+                    if item.get("type").and_then(Value::as_str) == Some("SNAT")
+                        && item
+                            .get("ip_address")
+                            .and_then(Value::as_str)
+                            .is_none_or(str::is_empty)
+                    {
+                        bail!("SNAT rule must have ip_address");
+                    }
+                    for field in ["source_filter", "destination_filter"] {
+                        if let Some(f) = item.get(field).and_then(Value::as_object)
+                            && f.get("filter_type").and_then(Value::as_str) == Some("FIREWALL_GROUPS")
+                            && (f.contains_key("address")
+                                || f.contains_key("port")
+                                || f.contains_key("network_conf_id"))
+                        {
+                            bail!(
+                                "FIREWALL_GROUPS filter may not also set address, port, or network_conf_id"
+                            );
+                        }
+                    }
                     let id = self.next_id("nat");
                     item.as_object_mut().unwrap().insert("_id".to_string(), json!(id));
                     // Simulate controller injecting extra server-side default fields
                     if let Some(df) = item.get_mut("destination_filter").and_then(Value::as_object_mut) {
-                        df.insert("firewall_group_ids".to_string(), json!([]));
+                        df.entry("firewall_group_ids".to_string()).or_insert(json!([]));
                         df.entry("invert_port".to_string()).or_insert(json!(false));
                     }
                     if let Some(sf) = item.get_mut("source_filter").and_then(Value::as_object_mut) {
@@ -1553,10 +1744,15 @@ mod tests {
         assert_eq!(fake.ntp_setting["ntp_server_1"], "162.159.200.1");
 
         // Full provision succeeds once PICKET-EGRESS-NAT is armed:
+        // 4 managed firewall groups (Gateway IPs, ICMP Targets, NTP Servers, NTP Port) and
         // 1 WAN * (1 ICMP exclude + 1 NTP exclude + 1 blackhole) = 3 managed + 1 user = 4
         provision_unifi(&cfg, &mut fake, ready_opts(), &local_ips, Some(&state_path)).unwrap();
-        assert_eq!(fake.firewall_groups.len(), 1);
-        assert!(fake.firewall_groups[0]["name"].as_str().unwrap().chars().count() <= MAX_UNIFI_NAME_LEN);
+        assert_eq!(fake.firewall_groups.len(), 4);
+        assert!(
+            fake.firewall_groups
+                .iter()
+                .all(|g| g["name"].as_str().unwrap().chars().count() <= MAX_UNIFI_NAME_LEN)
+        );
         assert_eq!(fake.nat_rules.len(), 4);
         assert_eq!(fake.nat_rules[0]["_id"], "user-nat-1");
         let managed: Vec<&Value> = fake
@@ -1566,24 +1762,43 @@ mod tests {
             .collect();
         assert_eq!(managed.len(), 3);
         assert!(managed.iter().all(|r| r["rule_index"].as_i64() != Some(1)));
-        // Every managed rule name must fit UniFi's 32-char UI limit, and every managed rule
-        // (both excludes and blackholes) must reference the positive gateway IP group—never
-        // inverted (!LAN) and never unscoped (NONE).
-        let group_id = fake.firewall_groups[0]["_id"].as_str().unwrap();
+        // Every managed rule name must fit UniFi's 32-char UI limit, every managed rule
+        // (both excludes and blackholes) must reference the positive gateway IP group,
+        // Allow rules must use MASQUERADE+exclude with no dummy ip_address, and Block rules
+        // must use SNAT with the blackhole IPv4.
+        let gw_group_id = fake
+            .firewall_groups
+            .iter()
+            .find(|g| g["name"] == "Picket Guard - Gateway IPs")
+            .unwrap()["_id"]
+            .as_str()
+            .unwrap();
         assert!(managed.iter().all(|r| {
             r["description"].as_str().unwrap().chars().count() <= MAX_UNIFI_NAME_LEN
                 && r["source_filter"]["filter_type"] == "FIREWALL_GROUPS"
                 && r["source_filter"]["invert_address"].as_bool() == Some(false)
-                && r["source_filter"]["firewall_group_ids"] == json!([group_id])
+                && r["source_filter"]["firewall_group_ids"] == json!([gw_group_id])
         }));
+        assert!(managed.iter().filter(|r| r["exclude"] == true).all(|r| {
+            r["type"] == "MASQUERADE"
+                && r.get("ip_address").is_none()
+                && r["destination_filter"]["filter_type"] == "FIREWALL_GROUPS"
+        }));
+        assert!(
+            managed
+                .iter()
+                .filter(|r| r["exclude"] == false)
+                .all(|r| { r["type"] == "SNAT" && r["ip_address"] == "192.0.2.1" })
+        );
 
         // Second run must perform zero write requests even with server-added default filter fields
         fake.calls.clear();
         provision_unifi(&cfg, &mut fake, ready_opts(), &local_ips, Some(&state_path)).unwrap();
         assert!(fake.calls.iter().all(|(m, _)| m == "GET"));
 
-        // Updating wan_sla_icmp must PUT the existing SLA in place and replace SNAT create-before-delete
-        let updated_cfg = parse_config_str(r#"{"unifi":{"wan_sla_icmp":["9.9.9.9"]}}"#).unwrap();
+        // Updating wan_sla_icmp must PUT the existing SLA AND the ICMP Targets group in place
+        // with ZERO NAT rule churn (POST/DELETE).
+        let updated_cfg = parse_config_str(r#"{"unifi":{"wan_sla_icmp":["9.9.9.9","8.8.8.8"]}}"#).unwrap();
         fake.calls.clear();
         provision_unifi(
             &updated_cfg,
@@ -1598,6 +1813,28 @@ mod tests {
                 .iter()
                 .any(|(m, p)| m == "PUT" && p.contains("/wan-slas/"))
         );
+        assert!(
+            fake.calls
+                .iter()
+                .any(|(m, p)| m == "PUT" && p.contains("/rest/firewallgroup/"))
+        );
+        assert!(!fake.calls.iter().any(|(m, p)| m == "POST" && p.ends_with("/nat")));
+        assert!(
+            !fake
+                .calls
+                .iter()
+                .any(|(m, p)| m == "DELETE" && p.contains("/nat/"))
+        );
+        assert_eq!(fake.nat_rules.len(), 4);
+
+        // Adding an extra_allow entry requires NAT rule replacement and must create new rules
+        // BEFORE deleting old ones (and omit ip_address via MASQUERADE+exclude).
+        let extra_cfg = parse_config_str(
+            r#"{"unifi":{"wan_sla_icmp":["9.9.9.9","8.8.8.8"],"extra_allow":[{"kernel":true,"proto":"udp","dst":"198.51.100.20/32","dport":51820,"comment":"wg-peer"}]}}"#,
+        )
+        .unwrap();
+        fake.calls.clear();
+        provision_unifi(&extra_cfg, &mut fake, ready_opts(), &local_ips, Some(&state_path)).unwrap();
         let first_post = fake
             .calls
             .iter()
@@ -1612,9 +1849,17 @@ mod tests {
             first_post < first_del,
             "new NAT rules must be created before old ones are deleted"
         );
+        let wg_rule = fake
+            .nat_rules
+            .iter()
+            .find(|r| r["description"] == "Picket Guard - wg-peer")
+            .unwrap();
+        assert_eq!(wg_rule["type"], "MASQUERADE");
+        assert_eq!(wg_rule["exclude"], true);
+        assert!(wg_rule.get("ip_address").is_none());
 
-        // Unprovision removes managed NAT rules, then managed firewall group, then restores SLA + NTP
-        unprovision_unifi(&updated_cfg, &mut fake, true, Some(&state_path)).unwrap();
+        // Unprovision removes managed NAT rules, then all managed firewall groups, then restores SLA + NTP
+        unprovision_unifi(&extra_cfg, &mut fake, true, Some(&state_path)).unwrap();
         assert_eq!(fake.nat_rules.len(), 1);
         assert_eq!(fake.nat_rules[0]["_id"], "user-nat-1");
         assert!(fake.firewall_groups.is_empty());
@@ -1705,8 +1950,19 @@ mod tests {
         let mut fake = FakeUnifi::new(ncs, vec![]);
         provision_unifi(&cfg, &mut fake, ready_opts(), &local_ips, None).unwrap();
         assert_eq!(fake.nat_rules.len(), 3);
-        assert_eq!(fake.firewall_groups.len(), 1);
+        assert_eq!(fake.firewall_groups.len(), 4);
         assert_eq!(fake.wan_slas.len(), 1);
+
+        // Emptying wan_sla_icmp and ntp_servers while keeping backstop enabled must drop Allow
+        // rules and delete the unused ICMP/NTP firewall groups while keeping Gateway IPs + Block.
+        let empty_targets_cfg =
+            parse_config_str(r#"{"unifi":{"wan_sla_icmp":[],"ntp_servers":[]}}"#).unwrap();
+        provision_unifi(&empty_targets_cfg, &mut fake, ready_opts(), &local_ips, None).unwrap();
+        assert_eq!(fake.nat_rules.len(), 1);
+        assert_eq!(fake.firewall_groups.len(), 1);
+        assert_eq!(fake.firewall_groups[0]["name"], "Picket Guard - Gateway IPs");
+        assert!(fake.wan_slas.is_empty());
+        assert_eq!(fake.networkconfs[0]["wan_sla"], "");
 
         let disabled_cfg =
             parse_config_str(r#"{"backstop":{"enabled":false},"unifi":{"wan_sla_icmp":[]}}"#).unwrap();
@@ -1719,7 +1975,10 @@ mod tests {
 
     #[test]
     fn multi_vlan_vpn_and_dhcp_wan_rotation_update_single_group_without_nat_churn() {
-        let cfg = parse_config_str("{}").unwrap();
+        let cfg = parse_config_str(
+            r#"{"unifi":{"wan_sla_icmp":["1.1.1.1","8.8.8.8"],"ntp_servers":["162.159.200.1","162.159.200.123"]}}"#,
+        )
+        .unwrap();
         let ncs = vec![
             json!({"_id": "wan-1", "name": "WAN1", "purpose": "wan", "enabled": true, "wan_sla": ""}),
             json!({"_id": "lan-1", "name": "Default", "purpose": "corporate", "ip_subnet": "198.51.100.1/24"}),
@@ -1734,17 +1993,22 @@ mod tests {
         let mut fake = FakeUnifi::new(ncs, vec![]);
         provision_unifi(&cfg, &mut fake, ready_opts(), &local_ips_v1, None).unwrap();
 
-        // Rule count stays constant (3 per WAN) even with 4 gateway IPs across multiple VLANs/VPNs.
+        // Rule count stays constant (3 per WAN) even with 4 gateway IPs, 2 ICMP targets, and 2 NTP servers.
         assert_eq!(fake.nat_rules.len(), 3);
-        assert_eq!(fake.firewall_groups.len(), 1);
-        let group_id = fake.firewall_groups[0]["_id"].as_str().unwrap().to_string();
+        assert_eq!(fake.firewall_groups.len(), 4);
+        let gw_group = fake
+            .firewall_groups
+            .iter()
+            .find(|g| g["name"] == "Picket Guard - Gateway IPs")
+            .unwrap();
+        let group_id = gw_group["_id"].as_str().unwrap().to_string();
         assert!(fake.nat_rules.iter().all(|r| {
             r["source_filter"]["filter_type"] == "FIREWALL_GROUPS"
                 && r["source_filter"]["invert_address"].as_bool() == Some(false)
                 && r["source_filter"]["firewall_group_ids"] == json!([group_id])
         }));
 
-        let members: BTreeSet<&str> = fake.firewall_groups[0]["group_members"]
+        let members: BTreeSet<&str> = gw_group["group_members"]
             .as_array()
             .unwrap()
             .iter()
@@ -1757,7 +2021,7 @@ mod tests {
         // A client on VLAN99 (203.0.113.50) is never in the gateway IP group
         assert!(!members.contains("203.0.113.50"));
 
-        // Simulate DHCP WAN IP rotation: updates ONLY the single address group in place with zero NAT churn
+        // Simulate DHCP WAN IP rotation: updates ONLY the gateway address group in place with zero NAT churn
         let local_ips_v2 = [
             Ipv4Addr::new(203, 0, 113, 201),
             Ipv4Addr::new(198, 51, 100, 1),
@@ -1781,7 +2045,11 @@ mod tests {
                 .iter()
                 .any(|(m, p)| m == "DELETE" && p.contains("/nat/"))
         );
-        let after_members: BTreeSet<&str> = fake.firewall_groups[0]["group_members"]
+        let after_members: BTreeSet<&str> = fake
+            .firewall_groups
+            .iter()
+            .find(|g| g["name"] == "Picket Guard - Gateway IPs")
+            .unwrap()["group_members"]
             .as_array()
             .unwrap()
             .iter()
@@ -1826,7 +2094,10 @@ mod tests {
         assert!(max_exclude < min_catchall);
 
         // Mid-way POST failure must keep existing managed rules intact
-        let updated = parse_config_str(r#"{"unifi":{"ntp_servers":["203.0.113.123"]}}"#).unwrap();
+        let updated = parse_config_str(
+            r#"{"unifi":{"extra_allow":[{"kernel":true,"proto":"udp","dst":"203.0.113.50/32","dport":51820,"comment":"wg"}]}}"#,
+        )
+        .unwrap();
         fake.fail_next_nat_post = true;
         assert!(provision_unifi(&updated, &mut fake, ready_opts(), &local_ips, None).is_err());
         assert_eq!(fake.nat_rules.len(), 6);
