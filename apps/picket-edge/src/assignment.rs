@@ -567,7 +567,7 @@ pub async fn converge_and_recheck(
 }
 
 /// The assignment granting now (its id), as [`have`] without the profile check.
-fn in_use(edge: &Edge) -> Option<String> {
+pub(crate) fn in_use(edge: &Edge) -> Option<String> {
     let active = edge.active();
     edge.assignment
         .usable(

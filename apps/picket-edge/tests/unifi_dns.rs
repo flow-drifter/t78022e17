@@ -1433,6 +1433,14 @@ async fn temporary_allows_keep_the_device_and_its_link() {
         LAN,
     )]);
     assert!(wait_until(T, || !held(&own)).await, "seen, and kids withdrawn");
+
+    // An assignment that ended grants nothing, so nothing waits for its device.
+    edge.neighbours.replace_on(&[]);
+    edge.allows
+        .upsert(allow("waiting", 1, "kids", "192.168.10.5"))
+        .unwrap();
+    env.assign(&without, -5).await;
+    assert!(wait_until(T, || !held("waiting")).await, "the lease ended");
     env.r.shutdown().await;
 }
 

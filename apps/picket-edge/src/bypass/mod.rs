@@ -2861,8 +2861,13 @@ impl Bypass {
         let Some(l) = lim else {
             // An integrated edge judges a device by its MAC on its link. With no neighbour known
             // at all (a restart, or the watch failed) it can't: the allow waits for the device's
-            // own neighbour event, or its end. Its queries are refused meanwhile.
-            if mac.is_some() && snap.by_ip.is_empty() && crate::dns::assigned::integrated(&rt) {
+            // own neighbour event, or its end. Its queries are refused meanwhile. Without an
+            // assignment that grants, every allow ends.
+            if mac.is_some()
+                && snap.by_ip.is_empty()
+                && crate::dns::assigned::integrated(&rt)
+                && crate::assignment::in_use(edge).is_some()
+            {
                 return true;
             }
             acc.revoke.push(a);
