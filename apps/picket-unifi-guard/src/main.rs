@@ -1,5 +1,6 @@
 mod check;
 mod config;
+mod csp;
 mod install;
 mod iptables;
 mod unifi;
@@ -20,6 +21,7 @@ use crate::config::{
     DEFAULT_BLACKHOLE_IPV4, DEFAULT_CONFIG_PATH, DEFAULT_INSTALL_DIR, DEFAULT_STATUS_FILE,
     DEFAULT_SYSTEMD_DIR, Mode, load_config, parse_probe_target, resolve_uids,
 };
+use crate::csp::{CspApplyOutcome, apply_console_csp, print_console_csp_status, remove_console_csp};
 use crate::install::{run_install, run_uninstall};
 use crate::iptables::{
     apply_rules, detect_local_gateway_ipv4s, nat_exemption_active, print_status, remove_rules,
@@ -47,13 +49,22 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Commands {
-    /// Apply IPv4/IPv6 *raw OUTPUT and IPv4 *nat POSTROUTING rules atomically.
+    /// Apply IPv4/IPv6 *raw OUTPUT, IPv4 *nat POSTROUTING, and local console CSP rules atomically.
     Apply {
-        /// Print rendered iptables-restore rules without applying them.
+        /// Print rendered iptables-restore and nginx CSP rules without applying them.
         #[arg(long)]
         dry_run: bool,
     },
-    /// Remove PICKET-EGRESS* (*raw) and PICKET-EGRESS-NAT (*nat) chains.
+    /// Reconcile the UniFi local console nginx Content-Security-Policy drop-in.
+    ApplyConsoleCsp {
+        /// Print rendered nginx CSP snippet without modifying files or reloading nginx.
+        #[arg(long)]
+        dry_run: bool,
+        /// Write or remove the nginx snippet without reloading nginx (used by unifi-core.service ExecStartPre).
+        #[arg(long)]
+        no_reload: bool,
+    },
+    /// Remove PICKET-EGRESS* (*raw), PICKET-EGRESS-NAT (*nat), and managed console CSP config.
     Remove {
         /// Remove PICKET-EGRESS-NAT even if Layer 2 UniFi SNAT backstop rules appear active.
         #[arg(long)]
@@ -183,8 +194,52 @@ fn cmd_apply(config_path: &Path, dry_run: bool) -> Result<bool> {
         }
         return Err(err);
     }
+    match apply_console_csp(&cfg.console_csp, dry_run, true) {
+        Ok(CspApplyOutcome::Written) => {
+            println!("Applied console CSP nginx drop-in and reloaded nginx.");
+        }
+        Ok(CspApplyOutcome::Removed) => {
+            println!("Removed console CSP nginx drop-in and reloaded nginx.");
+        }
+        Ok(
+            CspApplyOutcome::DryRun | CspApplyOutcome::Unchanged | CspApplyOutcome::SkippedNginxNotRunning,
+        ) => {}
+        Err(err) => {
+            if !dry_run {
+                record_failure_if_enabled(
+                    cfg.check.status_file.as_deref(),
+                    cfg.mode,
+                    &format!("apply console CSP failed: {err:#}"),
+                );
+            }
+            return Err(err);
+        }
+    }
     if !dry_run {
         clear_stale_default_status(cfg.check.status_file.as_deref());
+    }
+    Ok(true)
+}
+
+fn cmd_apply_console_csp(config_path: &Path, dry_run: bool, no_reload: bool) -> Result<bool> {
+    let cfg = load_config(config_path)?;
+    match apply_console_csp(&cfg.console_csp, dry_run, !no_reload)? {
+        CspApplyOutcome::Written if no_reload => {
+            println!("Wrote console CSP nginx drop-in (reload skipped).");
+        }
+        CspApplyOutcome::Written => {
+            println!("Applied console CSP nginx drop-in and reloaded nginx.");
+        }
+        CspApplyOutcome::Removed if no_reload => {
+            println!("Removed console CSP nginx drop-in (reload skipped).");
+        }
+        CspApplyOutcome::Removed => {
+            println!("Removed console CSP nginx drop-in and reloaded nginx.");
+        }
+        CspApplyOutcome::SkippedNginxNotRunning => {
+            println!("Skipped console CSP apply (nginx is not running).");
+        }
+        CspApplyOutcome::Unchanged | CspApplyOutcome::DryRun => {}
     }
     Ok(true)
 }
@@ -220,6 +275,7 @@ fn cmd_status(config_path: &Path) -> Result<bool> {
     let cfg = load_config(config_path)?;
     let uids = resolve_uids(&cfg)?;
     print_status(&cfg, &uids);
+    print_console_csp_status(&cfg.console_csp);
     if let Some(status_path) = &cfg.check.status_file
         && let Ok(text) = std::fs::read_to_string(status_path)
     {
@@ -295,6 +351,9 @@ fn cmd_remove(config_path: &Path, force: bool) -> Result<bool> {
         }
     };
     remove_rules(blackhole_v4, force)?;
+    if remove_console_csp()? {
+        println!("Removed console CSP nginx drop-in.");
+    }
     Ok(true)
 }
 
@@ -338,6 +397,9 @@ fn run(cli: Cli) -> Result<bool> {
             Ok(true)
         }
         Commands::Apply { dry_run } => cmd_apply(&cli.config, dry_run),
+        Commands::ApplyConsoleCsp { dry_run, no_reload } => {
+            cmd_apply_console_csp(&cli.config, dry_run, no_reload)
+        }
         Commands::Status => cmd_status(&cli.config),
         Commands::Check { repair } => cmd_check(&cli.config, repair),
         Commands::ProvisionUnifi {

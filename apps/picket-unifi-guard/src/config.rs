@@ -8,6 +8,8 @@ use ipnet::{IpNet, Ipv4Net, Ipv6Net};
 use picket_unifi::client::Origin;
 use serde::Deserialize;
 
+use crate::csp::DEFAULT_CONSOLE_CSP;
+
 pub const DEFAULT_INSTALL_DIR: &str = "/data/picket-unifi-guard";
 pub const DEFAULT_CONFIG_PATH: &str = "/data/picket-unifi-guard/egress.json";
 pub const DEFAULT_API_KEY_FILE: &str = "/data/picket-unifi-guard/unifi-api-key";
@@ -17,6 +19,7 @@ pub const DEFAULT_BLACKHOLE_IPV4: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 1);
 pub const MAX_USERSPACE_UID: u32 = 4_294_967_294;
 pub const MAX_UNIFI_NAME_LEN: usize = 32;
 pub const MAX_UNIFI_RULE_PREFIX_LEN: usize = 16;
+const MAX_CONSOLE_CSP_LEN: usize = 2048;
 const PASSWD_MAX_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_UNIFI_NTP_SERVERS: usize = 4;
 
@@ -115,6 +118,13 @@ pub struct BackstopConfig {
     pub gateway_ips: Vec<Ipv4Addr>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ConsoleCspConfig {
+    pub enabled: bool,
+    pub report_only: bool,
+    pub policy: String,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct CheckConfig {
     pub probe_user: String,
@@ -131,6 +141,7 @@ pub struct GuardConfig {
     pub picket: PicketConfig,
     pub unifi: UnifiConfig,
     pub backstop: BackstopConfig,
+    pub console_csp: ConsoleCspConfig,
     pub check: CheckConfig,
 }
 
@@ -201,6 +212,8 @@ struct RawConfig {
     #[serde(default)]
     backstop: RawBackstopConfig,
     #[serde(default)]
+    console_csp: RawConsoleCspConfig,
+    #[serde(default)]
     check: RawCheckConfig,
 }
 
@@ -252,6 +265,14 @@ struct RawBackstopConfig {
     insecure_tls: Option<bool>,
     manage_ntp: Option<bool>,
     gateway_ips: Option<Vec<String>>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawConsoleCspConfig {
+    enabled: Option<bool>,
+    report_only: Option<bool>,
+    policy: Option<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -717,6 +738,34 @@ fn parse_backstop_config(raw: RawBackstopConfig, ntp_server_count: usize) -> Res
     })
 }
 
+fn parse_console_csp_config(raw: RawConsoleCspConfig) -> Result<ConsoleCspConfig> {
+    let enabled = raw.enabled.unwrap_or(true);
+    let report_only = raw.report_only.unwrap_or(false);
+    let policy = match raw.policy {
+        Some(text) => {
+            let trimmed = text.trim();
+            if trimmed.is_empty() || trimmed.len() > MAX_CONSOLE_CSP_LEN {
+                bail!("console_csp.policy must be 1..={MAX_CONSOLE_CSP_LEN} bytes");
+            }
+            if !trimmed
+                .bytes()
+                .all(|b| (0x20..=0x7E).contains(&b) && !matches!(b, b'"' | b'\\' | b'$' | b'{' | b'}'))
+            {
+                bail!(
+                    "console_csp.policy contains disallowed characters (only printable ASCII without '\"', '\\\\', '$', '{{', '}}' is permitted)"
+                );
+            }
+            trimmed.to_string()
+        }
+        None => DEFAULT_CONSOLE_CSP.to_string(),
+    };
+    Ok(ConsoleCspConfig {
+        enabled,
+        report_only,
+        policy,
+    })
+}
+
 fn parse_check_config(raw: RawCheckConfig) -> Result<CheckConfig> {
     let probe_user = raw.probe_user.unwrap_or_else(|| "nobody".to_string());
     if probe_user.is_empty() {
@@ -765,6 +814,7 @@ pub fn parse_config_str(json_text: &str) -> Result<GuardConfig> {
     let picket = parse_picket_config(raw.picket)?;
     let unifi = parse_unifi_config(raw.unifi)?;
     let backstop = parse_backstop_config(raw.backstop, unifi.ntp_servers.len())?;
+    let console_csp = parse_console_csp_config(raw.console_csp)?;
     let check = parse_check_config(raw.check)?;
     Ok(GuardConfig {
         mode,
@@ -773,6 +823,7 @@ pub fn parse_config_str(json_text: &str) -> Result<GuardConfig> {
         picket,
         unifi,
         backstop,
+        console_csp,
         check,
     })
 }
@@ -898,6 +949,9 @@ mod tests {
         assert_eq!(cfg.picket.allow_v4[0].dst.to_string(), "0.0.0.0/0");
         assert_eq!(cfg.picket.allow_v6[0].dst.to_string(), "::/0");
         assert_eq!(cfg.backstop.blackhole_ipv4, Ipv4Addr::new(192, 0, 2, 1));
+        assert!(cfg.console_csp.enabled);
+        assert!(!cfg.console_csp.report_only);
+        assert_eq!(cfg.console_csp.policy, DEFAULT_CONSOLE_CSP);
     }
 
     #[test]
@@ -978,6 +1032,16 @@ mod tests {
         assert!(parse_config_str(r#"{"backstop":{"gateway_ips":["198.51.100.1"]}}"#).is_ok());
         assert!(parse_config_str(r#"{"check":{"status_file":"relative/status.json"}}"#).is_err());
         assert!(parse_config_str(r#"{"check":{"status_file":""}}"#).is_ok());
+        assert!(parse_config_str(r#"{"console_csp":{"enabled":false}}"#).is_ok());
+        assert!(parse_config_str(r#"{"console_csp":{"report_only":true}}"#).is_ok());
+        assert!(parse_config_str(r#"{"console_csp":{"policy":"default-src 'self';"}}"#).is_ok());
+        assert!(parse_config_str(r#"{"console_csp":{"policy":""}}"#).is_err());
+        assert!(parse_config_str(r#"{"console_csp":{"policy":"default-src \"self\""}}"#).is_err());
+        assert!(
+            parse_config_str(r#"{"console_csp":{"policy":"default-src 'self';\nadd_header X 1;"}}"#).is_err()
+        );
+        assert!(parse_config_str(r#"{"console_csp":{"policy":"default-src $http_host"}}"#).is_err());
+        assert!(parse_config_str(r#"{"console_csp":{"policy":"default-src 'self' }"}}"#).is_err());
         assert!(parse_config_str(r#"{"unknown_field":1}"#).is_err());
     }
 

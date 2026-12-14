@@ -405,6 +405,7 @@ edge_symbols() ( # version
 )
 
 UNIFI_GUARD_UNITS="picket-unifi-guard.service picket-unifi-guard-check.service picket-unifi-guard-check.timer picket-unifi-guard-watch.service"
+UNIFI_GUARD_CSP_DROPIN="unifi-core.service.d/picket-unifi-guard-csp.conf"
 
 unifi_guard_target_dir() {
 	if [ "$host_arch" = aarch64 ]; then
@@ -435,7 +436,7 @@ unifi_guard_release() ( # version, output_dir
 	name="picket-unifi-guard-$guard_version-aarch64"
 	stagedir=$(mktemp -d) || return 1
 	trap 'rm -rf "$stagedir"' EXIT
-	mkdir -m 0755 "$stagedir/$name" "$stagedir/$name/systemd" || return 1
+	mkdir -m 0755 "$stagedir/$name" "$stagedir/$name/systemd" "$stagedir/$name/systemd/unifi-core.service.d" || return 1
 	"${strip_tool:-strip}" --strip-all -o "$stagedir/$name/picket-unifi-guard" "$tdir/picket-unifi-guard" || return 1
 	chmod 0755 "$stagedir/$name/picket-unifi-guard" || return 1
 	install -m 0644 "$root/apps/picket-unifi-guard/egress.example.json" "$stagedir/$name/egress.example.json" || return 1
@@ -443,6 +444,7 @@ unifi_guard_release() ( # version, output_dir
 	for u in $UNIFI_GUARD_UNITS; do
 		install -m 0644 "$root/apps/picket-unifi-guard/systemd/$u" "$stagedir/$name/systemd/$u" || return 1
 	done
+	install -m 0644 "$root/apps/picket-unifi-guard/systemd/$UNIFI_GUARD_CSP_DROPIN" "$stagedir/$name/systemd/$UNIFI_GUARD_CSP_DROPIN" || return 1
 	tar_gz "$stagedir" "$name" "$output_dir" || return 1
 	(cd "$output_dir" && sha256sum "$name.tar.gz" > "$name.tar.gz.sha256")
 )
@@ -485,7 +487,7 @@ unifi_guard_symbols_match() ( # version
 	for f in egress.example.json README.md; do
 		[ -f "$unpacked/$n/$f" ] || { say "picket-unifi-guard archive missing $f"; return 1; }
 	done
-	for u in $UNIFI_GUARD_UNITS; do
+	for u in $UNIFI_GUARD_UNITS "$UNIFI_GUARD_CSP_DROPIN"; do
 		[ -f "$unpacked/$n/systemd/$u" ] || { say "picket-unifi-guard archive missing systemd/$u"; return 1; }
 	done
 )
@@ -530,11 +532,18 @@ verify_unifi_guard_contents() ( # version
 		sed "s#/data/picket-unifi-guard/picket-unifi-guard#$guard_dir/picket-unifi-guard#g" \
 			"$guard_dir/systemd/$n" > "$work/guard-units/$n"
 	done
+	[ -f "$guard_dir/systemd/$UNIFI_GUARD_CSP_DROPIN" ] || die "$UNIFI_GUARD_CSP_DROPIN isn't in $guard_archive"
+	mkdir -p "$work/guard-units/unifi-core.service.d"
+	printf '[Unit]\nDescription=UniFi Core stub\n[Service]\nExecStart=%s\n' \
+		"$guard_dir/picket-unifi-guard" > "$work/guard-units/unifi-core.service"
+	sed "s#/data/picket-unifi-guard/picket-unifi-guard#$guard_dir/picket-unifi-guard#g" \
+		"$guard_dir/systemd/$UNIFI_GUARD_CSP_DROPIN" > "$work/guard-units/$UNIFI_GUARD_CSP_DROPIN"
 	check "picket-unifi-guard units pass systemd-analyze verify" verify_units \
 		"$work/guard-units/picket-unifi-guard.service" \
 		"$work/guard-units/picket-unifi-guard-check.service" \
 		"$work/guard-units/picket-unifi-guard-check.timer" \
-		"$work/guard-units/picket-unifi-guard-watch.service"
+		"$work/guard-units/picket-unifi-guard-watch.service" \
+		"$work/guard-units/unifi-core.service"
 )
 
 run_with_guard_env() ( # dir, strip_tool, objcopy_tool, fn, args...
