@@ -503,7 +503,7 @@ pub fn proven_redirects(
     probed: &BTreeSet<SocketAddr>,
 ) -> (BTreeSet<SocketAddr>, bool) {
     let mut endpoints = BTreeSet::new();
-    let mut all = true;
+    let mut all = !cfg.dns_cleanup_pending;
     for p in policies(cfg).filter(|p| p.redirect != RedirectMode::Off) {
         let Ok(l) = ing.verified(&p.network) else {
             all = false;
@@ -614,7 +614,7 @@ pub async fn step(edge: &Arc<Edge>, held: &mut BTreeSet<SocketAddr>) {
         (BTreeSet::new(), false)
     };
     edge.dns.listeners.set_proven_targets(proven);
-    if !wants_redirect {
+    if !wants_redirect && !cfg.dns_cleanup_pending {
         held.clear();
     } else if all {
         *held = endpoints;
@@ -1055,6 +1055,12 @@ mod tests {
             (probed.clone(), true)
         );
         assert!(!proven_redirects(&c, &ing, &both, &l, &BTreeSet::from([t4])).1);
+        // A removed network can still redirect to a different listener.
+        let mut pending = c.clone();
+        pending.dns_cleanup_pending = true;
+        assert!(!proven_redirects(&pending, &ing, &both, &l, &probed).1);
+        pending.unifi.networks.clear();
+        assert!(!proven_redirects(&pending, &ing, &both, &l, &probed).1);
         // A redirect proven to a specific address isn't one to any of the gateway's.
         let pinned = helper(vec![
             cov("br10", "ipv4", Some(5353), Some("192.168.10.1")),

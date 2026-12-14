@@ -121,8 +121,7 @@ same id.
 ## Lifecycle
 
 - **Listener change**. IPv4 and IPv6 can use different listeners. The edge
-  probes each target at its network gateway address and port with a UDP DNS
-  query and a TCP connection. It keeps the old listeners until a fresh
+  requires a DNS answer over both UDP and TCP at each target address and port. It keeps the old listeners until a fresh
   interface read, successful probes and helper checks prove that every
   redirected family on every network reaches its current listener. Proof
   for one family cannot release a port still used by the other. Held ports
@@ -140,6 +139,9 @@ same id.
   listed for removal and show as `cleanup_pending` on their network's row (a row of their own
   when no integrated edge serves that network any more) until the designated edge reads the
   removal back. A read-only key or writes turned off keep them, with the reason.
+  Core tells the serving edge to retain old DNS listeners while a removed
+  network or address family still has a recorded redirect. Cleanup on one
+  network can therefore delay closing old listeners on the same edge.
 - **A new controller generation.** The new designated edge proves each listed rule again. One
   not found under the new generation is `unproven`: it may still be on the controller the old
   generation reached. One whose marker was removed is `released`, an administrator's rule from

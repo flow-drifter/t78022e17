@@ -115,6 +115,7 @@ pub struct EdgeState {
     /// The edge's network policies that wait for an operator's confirmation
     /// (`crate::unifi::nat::suspended`): the edge gets them with every field off.
     pub unifi_suspended: BTreeSet<String>,
+    pub dns_cleanup_pending: bool,
 }
 
 impl EdgeState {
@@ -702,7 +703,8 @@ pub fn keep(
 /// changed or unconfirmed network, even when the site now uses the same IDs.
 pub(super) fn suspend_networks(cfg: &mut EdgeConfig, edge: &EdgeDef, state: &EdgeState) -> bool {
     let same_site = cfg.unifi.site == edge.settings.unifi.site;
-    let mut changed = false;
+    let mut changed = cfg.dns_cleanup_pending != state.dns_cleanup_pending;
+    cfg.dns_cleanup_pending = state.dns_cleanup_pending;
     for policy in &mut cfg.unifi.networks {
         if same_site
             && !state.unifi_suspended.contains(&policy.network)
@@ -1695,8 +1697,10 @@ mod tests {
         let old = render(&m, "e-01", &s).unwrap();
         assert!(old.config.unifi.networks[0].needs_helper());
         s.unifi_suspended.insert("lan".into());
+        s.dns_cleanup_pending = true;
         let held = keep(&m, "e-01", old.config, Targets::default(), &s).unwrap();
         assert!(!held.config.unifi.networks[0].needs_helper());
+        assert!(held.config.dns_cleanup_pending);
         assert_ne!(old.config_id, held.manifest.config);
     }
 

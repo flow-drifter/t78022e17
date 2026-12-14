@@ -53,6 +53,9 @@ pub struct EdgeConfig {
     pub lookup_providers: BTreeMap<String, LookupProviderConfig>,
     pub firewall: FirewallConfig,
     pub unifi: UnifiConfig,
+    /// A managed rule for a withdrawn network or family can still reach a held DNS listener.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub dns_cleanup_pending: bool,
     pub logging: LoggingConfig,
     pub limits: Limits,
     pub memory: MemoryConfig,

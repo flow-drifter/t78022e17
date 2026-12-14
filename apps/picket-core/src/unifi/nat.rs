@@ -265,6 +265,23 @@ pub fn suspended_networks(inputs: &Inputs, def: &EdgeDef) -> BTreeSet<String> {
         .collect()
 }
 
+/// The listener edge may differ from the controller edge. Keep its old ports
+/// until every managed redirect is either covered by a current check or gone.
+pub fn cleanup_pending(inputs: &Inputs, def: &EdgeDef) -> bool {
+    let site = super::edge_site(def);
+    let policies = in_force(inputs, def);
+    inputs.nat_rules.iter().any(|r| {
+        r.owner_edge == def.id
+            && r.live()
+            && !(site == Some(r.site.as_str())
+                && policies.iter().any(|p| {
+                    p.network == r.network
+                        && p.redirect != RedirectMode::Off
+                        && p.redirected().contains(&r.family)
+                }))
+    })
+}
+
 /// The keys whose rules are wanted: every intent's, and both families' of every suspended
 /// policy, including its existing rules on a previous site.
 pub fn wanted_keys(inputs: &Inputs, model: &Model) -> BTreeSet<String> {
@@ -1597,6 +1614,11 @@ mod tests {
                 "unproven",
             ),
         ];
+        assert!(cleanup_pending(&i, &m.edges["a"]));
+        assert!(!cleanup_pending(&i, &m.edges["d"]));
+        i.nat_rules[1].state = "removed".into();
+        assert!(!cleanup_pending(&i, &m.edges["a"]));
+        i.nat_rules[1].state = "owned".into();
         let (_, rules) = requests(&i, &m, &m.edges["d"]);
         let remove: BTreeMap<&str, bool> = rules.iter().map(|r| (r.marker.as_str(), r.remove)).collect();
         assert_eq!(
