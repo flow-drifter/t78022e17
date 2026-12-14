@@ -997,7 +997,11 @@ impl Convergence {
         if let Err(e) = self.apply_requests().await {
             tracing::warn!("applying requests: {}", crate::diag::cap_chain(&e));
         }
-        let Some(f) = self.latest.clone() else { return };
+        let Some(f) = self.latest.clone() else {
+            // A release-only reply superseded the last manifest: no write under its grant.
+            self.edge.controller.withdraw();
+            return;
+        };
         self.apply_secrets(&f).await;
         self.edge.controller.set_requests(f.requests.controller.clone());
         // Before the attempt too: the assignment in use is paired with the config at hand, so it

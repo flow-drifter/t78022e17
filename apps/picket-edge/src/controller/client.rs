@@ -51,6 +51,8 @@ pub mod code {
     pub const MISMATCH: &str = "mismatch";
     /// A write that may or may not have reached the controller before the edge stopped.
     pub const INTERRUPTED: &str = "interrupted";
+    /// Core didn't answer to confirm its grant right before a write: nothing was sent.
+    pub const UNCONFIRMED: &str = "unconfirmed";
 }
 
 /// Time bounds of one call.
