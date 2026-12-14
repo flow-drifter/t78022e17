@@ -1286,7 +1286,7 @@ export type Capabilities = {
      */
     role?: Role2;
     /**
-     * Device tags (`rest/tag`) read.
+     * Device tags (`device-tags`) read.
      */
     tags?: boolean;
     /**

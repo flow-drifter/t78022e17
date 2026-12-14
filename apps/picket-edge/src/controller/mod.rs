@@ -1111,7 +1111,11 @@ impl Worker {
                 }
                 Err(_) => None,
             };
-            let devices = site.devices.iter().map(|d| d.mac.clone()).collect();
+            let devices = site
+                .devices
+                .iter()
+                .map(|d| (d.mac.clone(), d.uplink.switch_mac.clone()))
+                .collect();
             let ports = tokio::time::timeout_at(
                 end,
                 ports::read_ports(client, &site.name, since, now_ms, &devices),

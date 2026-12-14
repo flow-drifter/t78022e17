@@ -19,6 +19,13 @@ of that object, including other applications.
 2. Use a read-only API key for initial setup. Save the key in Picket’s secret
    store. In **Networks → UniFi connection**, select the designated edge,
    provide the console URL and select the saved key.
+
+   Network 11.1.61 may prevent a view-only account from creating an API key.
+   If your role policy permits it, create the key with a dedicated account
+   temporarily allowed to administer Network, then reduce that account to
+   view-only before connecting Picket. Role changes can take several minutes.
+   Leave Picket writes off and confirm a fresh read reports read-only access.
+   If it still reports admin access, treat the key as privileged.
 3. Verify the console certificate. Use a trust store for a private CA or a
    SHA-256 fingerprint for a specific certificate. Check the fingerprint
    independently. After certificate replacement, verify the new fingerprint

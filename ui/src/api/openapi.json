@@ -2607,7 +2607,7 @@
           },
           "tags": {
             "default": false,
-            "description": "Device tags (`rest/tag`) read.",
+            "description": "Device tags (`device-tags`) read.",
             "type": "boolean"
           },
           "writes": {

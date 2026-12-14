@@ -125,7 +125,7 @@ pub enum Role {
 pub struct Capabilities {
     /// Client groups (`network-members-groups`) read.
     pub groups: bool,
-    /// Device tags (`rest/tag`) read.
+    /// Device tags (`device-tags`) read.
     pub tags: bool,
     /// Devices report adoption state, so a pending device can be told from an adopted one.
     pub adoption: bool,

@@ -19,10 +19,16 @@ successful read.
 | Network interception | The site NAT endpoint accepted a network-scoped rule per family and supported read, in-place port change, disable, re-enable and delete. | Test the resulting rules and listener. A successful API write alone cannot establish interception. |
 | Object Manager block | The generated policy referenced the object and source network. The effective rules used source sets and a drop before the zone default in each family. | Packet-flow checks for the block were IPv4 only. Verify IPv6 independently. |
 
-The wired reader has been tested with synthetic timeline records. The earlier
-controller check did not retain a response body. Confirm the event field names,
-units and pagination on the intended firmware before relying on port history.
-An unknown entry format or a failed or short response must leave a gap.
+Network 11.1.61 uses `device-tags` with `member_device_macs`. Membership
+edits send additions and removals. A site-wide NAT rule index must be unique
+across both address families. A port-only filter must omit the destination
+address. An empty address was rejected.
+
+In the wired timeline, `source_mac` identifies the reporting switch. Both
+ends can report a link, so use the parent's port. Wireless connect and
+disconnect entries came from `system-log/all`. These formats were checked
+against redacted responses. Wireless roaming, pagination limits and live
+moves still need verification on the intended firmware.
 
 ## Packet-flow observations
 

@@ -4,19 +4,9 @@
 //! Network 11.1.61 returned wired attachment changes from a site-wide read
 //! of `v2/api/site/<site>/ports/history/timeline?start=<ms>&end=<ms>`, also in narrow
 //! overlapping windows; its topology lagged those moves by minutes
-//! (`docs/benchmarks/unifi-network-api.md`). No raw reply was kept, so the reply format below is
-//! **unverified**, and anything else is never read as coverage:
-//!
-//! - The reply is a JSON array, or an object whose `data` is one.
-//! - Each entry has its time in Unix milliseconds (`timestamp` or `time`), the client's or
-//!   device's MAC (`client_mac` or `mac`), the switch's (`device_mac`, `switch_mac` or
-//!   `sw_mac`), the port (`port_idx` or `port`), and what happened (`event`, `type` or
-//!   `action`: `connected`, `connect`, `client_connected`, or `disconnected`, `disconnect`,
-//!   `client_disconnected`, any case). An `_id` or `id` keys the event; without one the key is
-//!   built from its fields, so an overlapping read gives the same key.
-//! - One entry that doesn't parse that way (a time that isn't milliseconds, a missing MAC, an
-//!   unknown event) makes the whole reply `ports_unrecognised`: nothing it holds is used and
-//!   its interval is a gap. Entries outside the window asked for are dropped.
+//! (`docs/benchmarks/unifi-network-api.md`). The timeline mixes cable moves with
+//! device health and internet status. Use the parent side of each infrastructure
+//! link, ignoring the reciprocal observation. Malformed moves leave a gap.
 //!
 //! **Bounds.** A read covers `[since, now]` oldest first, starting with one request for the
 //! whole interval. A reply of [`SPLIT_AT`] entries or more, or over [`MAX_TIMELINE_BYTES`], may
@@ -30,7 +20,7 @@
 //! (unreachable, a timeout, another status) stops the read: what it read in full so far
 //! counts, and the rest is read next time.
 
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
 
 use serde_json::Value;
 
@@ -109,28 +99,30 @@ fn port(v: &Value) -> Option<u16> {
 
 fn kind(s: &str) -> Option<TopologyKind> {
     match s.to_ascii_lowercase().as_str() {
-        "connected" | "connect" | "client_connected" => Some(TopologyKind::Connected),
-        "disconnected" | "disconnect" | "client_disconnected" => Some(TopologyKind::Disconnected),
+        "connected" | "connect" | "client_connected" | "device_connected" => Some(TopologyKind::Connected),
+        "disconnected" | "disconnect" | "client_disconnected" | "device_disconnected" => {
+            Some(TopologyKind::Disconnected)
+        }
         _ => None,
     }
 }
 
 /// One entry's event (module docs); `None`: not one this release can read.
-fn entry(v: &Value, now_ms: i64, devices: &BTreeSet<String>) -> Option<TopologyEvent> {
+fn entry(v: &Value, now_ms: i64, devices: &BTreeMap<String, Option<String>>) -> Option<TopologyEvent> {
     let o = v.as_object()?;
     let at_ms = millis(field(o, &["timestamp", "time"])?)?;
     let m = mac(text(o, &["client_mac", "mac"])?)?;
-    let sw = mac(text(o, &["device_mac", "switch_mac", "sw_mac"])?)?;
+    let sw = mac(text(o, &["source_mac", "device_mac", "switch_mac", "sw_mac"])?)?;
     let p = port(field(o, &["port_idx", "port"])?)?;
     let kind = kind(text(o, &["event", "type", "action"])?)?;
-    let id = text(o, &["_id", "id"])
+    let id = text(o, &["external_id", "_id", "id"])
         .filter(|i| !i.is_empty() && i.len() <= 64 && !i.chars().any(char::is_control));
     let key = match id {
         Some(i) => format!("p:{i}"),
         None => format!("p:{at_ms}:{m}:{sw}:{p}:{}", kind.as_str()),
     };
     debug_assert!(key.len() <= 2 * MAX_TEXT);
-    let device = devices.contains(&m);
+    let device = devices.contains_key(&m);
     let uplink = if kind == TopologyKind::Disconnected {
         Uplink::default()
     } else {
@@ -158,7 +150,13 @@ fn entry(v: &Value, now_ms: i64, devices: &BTreeSet<String>) -> Option<TopologyE
 
 /// Parses one reply for the window `[from_ms, to_ms]`; `None`: a format this release can't read
 /// (module docs). `devices`: the site's UniFi device MACs.
-pub fn parse(v: &Value, from_ms: i64, to_ms: i64, now_ms: i64, devices: &BTreeSet<String>) -> Option<Reply> {
+pub fn parse(
+    v: &Value,
+    from_ms: i64,
+    to_ms: i64,
+    now_ms: i64,
+    devices: &BTreeMap<String, Option<String>>,
+) -> Option<Reply> {
     let list = match v {
         Value::Array(a) => a,
         Value::Object(o) => {
@@ -182,7 +180,29 @@ pub fn parse(v: &Value, from_ms: i64, to_ms: i64, now_ms: i64, devices: &BTreeSe
     };
     let mut events = Vec::new();
     for e in list {
+        let o = e.as_object()?;
+        let ty = text(o, &["event", "type", "action"])?;
+        if kind(ty).is_none() {
+            // Health and link status share this endpoint with cable moves.
+            // An unknown client event could be a move and cannot prove coverage.
+            if ty.starts_with("INTERNET_")
+                || ty.starts_with("NETWORK_")
+                || matches!(ty, "DEVICE_ONLINE" | "DEVICE_OFFLINE")
+            {
+                continue;
+            }
+            return None;
+        }
         let ev = entry(e, now_ms, devices)?;
+        if ev.device || ty.starts_with("DEVICE_") {
+            // A switch reports its parent on its own uplink as well. Only
+            // the parent sees the port to which the child is attached.
+            let parent = devices.get(&ev.mac).and_then(Option::as_deref);
+            let source = text(o, &["source_mac", "device_mac", "switch_mac", "sw_mac"]).and_then(mac);
+            if parent.is_none() || parent != source.as_deref() {
+                continue;
+            }
+        }
         if (from_ms..=to_ms).contains(&ev.at_ms) {
             events.push(ev);
         }
@@ -218,7 +238,7 @@ pub async fn read_ports(
     site: &str,
     since_ms: i64,
     now_ms: i64,
-    devices: &BTreeSet<String>,
+    devices: &BTreeMap<String, Option<String>>,
 ) -> Ports {
     let mut out = Ports {
         reached: since_ms,
@@ -284,8 +304,30 @@ mod tests {
 
     const T0: i64 = 1_800_000_000_000;
 
-    fn devices() -> BTreeSet<String> {
-        BTreeSet::from(["f0:00:00:00:00:02".to_string()])
+    fn devices() -> BTreeMap<String, Option<String>> {
+        BTreeMap::from([("f0:00:00:00:00:02".to_string(), Some("f0:00:00:00:00:01".into()))])
+    }
+
+    #[test]
+    fn a_mixed_timeline_keeps_the_parent_side_and_client_moves() {
+        let v = json!([
+            {"timestamp":T0,"type":"DEVICE_ONLINE"},
+            {"timestamp":T0,"type":"NETWORK_OFFLINE"},
+            {"timestamp":T0,"type":"INTERNET_DISCONNECTED"},
+            {"timestamp":T0,"type":"DEVICE_CONNECTED","mac":"f0:00:00:00:00:01",
+                "source_mac":"f0:00:00:00:00:02","port_idx":1},
+            {"timestamp":T0,"type":"DEVICE_CONNECTED","mac":"f0:00:00:00:00:02",
+                "source_mac":"f0:00:00:00:00:01","port_idx":7,"external_id":"device1"},
+            {"timestamp":T0,"type":"CLIENT_CONNECTED","mac":"02:00:00:00:00:08",
+                "source_mac":"f0:00:00:00:00:02","port_idx":9,"external_id":"client1"}
+        ]);
+        let r = parse(&v, T0, T0, T0, &devices()).unwrap();
+        assert_eq!(r.entries, 6);
+        assert_eq!(r.events.len(), 2);
+        assert_eq!(r.events[0].key, "p:device1");
+        assert_eq!(r.events[0].uplink.port, Some(7));
+        assert_eq!(r.events[1].key, "p:client1");
+        assert_eq!(r.events[1].uplink.port, Some(9));
     }
 
     #[test]

@@ -361,9 +361,9 @@ async fn client_groups(
 }
 
 async fn raw_tags(client: &ControllerClient, site: &str) -> Result<Vec<Value>, ControllerError> {
-    let p = legacy(site, "rest/tag");
-    match client.get::<Legacy<Value>>(&p, MAX_META_BYTES).await {
-        Ok(l) => l.ok(&p),
+    let p = super::read::tags_path(site, None);
+    match client.get::<Vec<Value>>(&p, MAX_META_BYTES).await {
+        Ok(l) => Ok(l),
         Err(e) if e.code == code::NOT_FOUND => Err(ControllerError::new(
             code::INCOMPATIBLE,
             "this controller has no device tags",
@@ -385,8 +385,20 @@ async fn device_tags(
     for (ids, adding) in [(add, true), (remove, false)] {
         for id in ids {
             let t = only(&tags, "_id", id, "device tag")?;
-            if let Some(next) = delta(t, "member_table", target, adding)? {
-                puts.push((id.clone(), next));
+            if members(t, "member_device_macs")?.iter().any(|m| m == target) != adding {
+                let name = t["name"]
+                    .as_str()
+                    .filter(|n| !n.is_empty())
+                    .ok_or_else(|| ControllerError::new(code::INCOMPATIBLE, "device tag has no name"))?;
+                let (a, r) = if adding {
+                    (vec![target], vec![])
+                } else {
+                    (vec![], vec![target])
+                };
+                puts.push((
+                    id.clone(),
+                    json!({"name": name, "device_mac_additions": a, "device_mac_removals": r}),
+                ));
             }
         }
     }
@@ -395,14 +407,14 @@ async fn device_tags(
             client,
             gate,
             Method::PUT,
-            &legacy(site, &format!("rest/tag/{id}")),
+            &super::read::tags_path(site, Some(id)),
             body,
         )
         .await?;
     }
     let after = raw_tags(client, site)
         .await
-        .and_then(|after| shows(&after, "_id", "member_table", target, add, remove));
+        .and_then(|after| shows(&after, "_id", "member_device_macs", target, add, remove));
     Ok(Done::read_back(None, after))
 }
 
@@ -463,12 +475,12 @@ async fn create(
                 client,
                 gate,
                 Method::POST,
-                &legacy(site, "rest/tag"),
-                &json!({ "name": name, "member_table": [] }),
+                &super::read::tags_path(site, None),
+                &json!({ "name": name, "member_device_macs": [] }),
             )
             .await?;
             let created = r
-                .pointer("/data/0/_id")
+                .get("_id")
                 .and_then(Value::as_str)
                 .filter(|i| is_object_id(i))
                 .map(str::to_owned);

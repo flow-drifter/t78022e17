@@ -140,7 +140,7 @@ pub fn desired_body(intent: &NatIntent, target: SocketAddr, marker: &str) -> Val
             "invert_address": false, "invert_port": false,
         },
         "destination_filter": {
-            "filter_type": "ADDRESS_AND_PORT", "address": "", "port": DNS_PORT.to_string(),
+            "filter_type": "ADDRESS_AND_PORT", "port": DNS_PORT.to_string(),
             "firewall_group_ids": [], "invert_address": false, "invert_port": false,
         },
         "setting_preference": "manual",
@@ -830,6 +830,23 @@ async fn one(
             (m.clone(), w)
         }
         None => {
+            // Network assigns zero when the index is absent. IPv4 and IPv6
+            // share the site's numbering. Use the complete list read this pass.
+            let Some(index) = rules
+                .iter()
+                .try_fold(0_u64, |highest, rule| {
+                    let i = match rule.raw.get("rule_index") {
+                        None => 0,
+                        Some(value) => value.as_u64()?,
+                    };
+                    Some(highest.max(i))
+                })
+                .and_then(|i| i.checked_add(1))
+            else {
+                res.state = NatState::Failed;
+                res.error = Some(ControllerError::new(code::INCOMPATIBLE, "invalid NAT rule index"));
+                return res;
+            };
             // The marker goes to disk first: a create cut short is found by it, never by name.
             let marker = new_marker();
             let rec = NatRule {
@@ -856,21 +873,17 @@ async fn one(
             out.local = local;
             out.rules.insert(marker.clone(), rec);
             res.marker = Some(marker.clone());
-            let w = send(
-                client,
-                store,
-                Method::POST,
-                &nat_path(name, None),
-                Some(&desired_body(intent, target, &marker)),
-            )
-            .await
-            .map(|v| {
-                let v = match v {
-                    Value::Array(mut a) if !a.is_empty() => a.swap_remove(0),
-                    v => v.get("data").and_then(|d| d.get(0)).cloned().unwrap_or(v),
-                };
-                s(&v, "_id").or_else(|| s(&v, "id")).unwrap_or("").to_string()
-            });
+            let mut body = desired_body(intent, target, &marker);
+            body["rule_index"] = json!(index);
+            let w = send(client, store, Method::POST, &nat_path(name, None), Some(&body))
+                .await
+                .map(|v| {
+                    let v = match v {
+                        Value::Array(mut a) if !a.is_empty() => a.swap_remove(0),
+                        v => v.get("data").and_then(|d| d.get(0)).cloned().unwrap_or(v),
+                    };
+                    s(&v, "_id").or_else(|| s(&v, "id")).unwrap_or("").to_string()
+                });
             (marker, w)
         }
     };

@@ -67,9 +67,9 @@ struct Site {
     users: Vec<Value>,
     devices: Vec<Value>,
     groups: Vec<Value>,
-    /// `None`: no `rest/tag` (404).
+    /// `None`: no `device-tags` (404).
     tags: Option<Vec<Value>>,
-    /// The event list (`stat/event`), newest first; `None`: none (404).
+    /// The event list (`system-log/all`), newest first; `None`: none (404).
     events: Option<Vec<Value>>,
     /// The wired port timeline (`v2 ports/history/timeline`), each entry with its `timestamp`;
     /// a read gets those within its `start` and `end`. `None`: none (404). The reply format is
@@ -240,7 +240,7 @@ impl Fixture {
         self.with(|s| {
             s.requests
                 .iter()
-                .filter(|(m, _)| *m != Method::GET)
+                .filter(|(m, path)| *m != Method::GET && !path.ends_with("/system-log/all"))
                 .cloned()
                 .collect()
         })
@@ -338,40 +338,50 @@ async fn handle(req: Request<Incoming>, st: &Mutex<State>) -> Response<Full<Byte
         (Method::GET, false, "rest/networkconf") => reply(200, &legacy(&site.networks)),
         (Method::GET, false, "stat/sta") => reply(200, &legacy(&site.sta)),
         (Method::GET, false, "rest/user") => reply(200, &legacy(&site.users)),
-        (Method::GET, false, "stat/event") => match &site.events {
+        (Method::POST, true, "system-log/all") => match &site.events {
             Some(e) => {
-                let arg = |k: &str| {
-                    query
-                        .split('&')
-                        .find_map(|p| p.strip_prefix(k)?.strip_prefix('='))
-                        .and_then(|v| v.parse::<usize>().ok())
-                };
-                let start = arg("_start").unwrap_or(0).min(e.len());
-                let end = (start + arg("_limit").unwrap_or(e.len())).min(e.len());
-                reply(200, &legacy(&e[start..end]))
+                let size = body["pageSize"].as_u64().unwrap() as usize;
+                let start = (size * body["pageNumber"].as_u64().unwrap() as usize).min(e.len());
+                let end = (start + size).min(e.len());
+                assert!(body["timestampFrom"].as_i64() <= body["timestampTo"].as_i64());
+                reply(200, &json!({"data": &e[start..end]}))
             }
             None => reply(404, &json!({})),
         },
         (Method::GET, false, "stat/device") => reply(200, &legacy(&site.devices)),
-        (Method::GET, false, "rest/tag") => match &site.tags {
-            Some(t) => reply(200, &legacy(t)),
+        (Method::GET, false, "rest/tag") => {
+            reply(400, &json!({"meta":{"rc":"error","msg":"api.err.InvalidObject"}}))
+        }
+        (Method::GET, true, "device-tags") => match &site.tags {
+            Some(t) => reply(200, &json!(t)),
             None => reply(404, &json!({})),
         },
-        (Method::POST, false, "rest/tag") => match &mut site.tags {
-            Some(t) => {
+        (Method::POST, true, "device-tags") => match &mut site.tags {
+            Some(t) if body["member_device_macs"] == json!([]) => {
                 let mut o = body.clone();
                 o["_id"] = next_id.into();
                 t.push(o.clone());
-                reply(200, &legacy(&[o]))
+                reply(200, &o)
             }
-            None => reply(404, &json!({})),
+            _ => reply(404, &json!({})),
         },
-        (Method::PUT, false, r) if r.starts_with("rest/tag/") => {
-            let id = r.trim_start_matches("rest/tag/");
+        (Method::PUT, true, r) if r.starts_with("device-tags/") => {
+            let id = r.trim_start_matches("device-tags/");
             match site.tags.iter_mut().flatten().find(|t| t["_id"] == id) {
                 Some(t) => {
-                    *t = body.clone();
-                    reply(200, &legacy(&[body]))
+                    let (Some(add), Some(remove)) = (
+                        body["device_mac_additions"].as_array(),
+                        body["device_mac_removals"].as_array(),
+                    ) else {
+                        return reply(400, &json!({}));
+                    };
+                    if body["name"] != t["name"] || body.get("member_device_macs").is_some() {
+                        return reply(400, &json!({}));
+                    }
+                    let members = t["member_device_macs"].as_array_mut().unwrap();
+                    members.retain(|m| !remove.contains(m));
+                    members.extend(add.iter().cloned());
+                    reply(200, t)
                 }
                 None => reply(404, &json!({})),
             }
@@ -456,7 +466,12 @@ fn nat_reply(
             Some(n) => {
                 let mut o = body.clone();
                 o["_id"] = nat_id.into();
-                o["rule_index"] = n.len().into();
+                if o["destination_filter"].get("address").is_some()
+                    || o["rule_index"].as_u64().is_none()
+                    || n.iter().any(|r| r["rule_index"] == o["rule_index"])
+                {
+                    return reply(400, &json!({}));
+                }
                 if rewrite {
                     o["destination_filter"]["filter_type"] = "NONE".into();
                 }
@@ -703,7 +718,7 @@ fn w(id: &str, op: WriteOp) -> ControllerWrite {
 async fn writes_change_only_what_they_name_and_are_read_back() {
     let mut s = site("s1", "default", "admin");
     s.tags = Some(vec![
-        json!({"_id": "t1", "name": "Picket:Profile:iot", "member_table": ["f0:00:00:00:00:02"]}),
+        json!({"_id": "t1", "name": "Picket:Profile:iot", "member_device_macs": ["f0:00:00:00:00:02"]}),
     ]);
     let f = Fixture::start(vec![s], Duration::ZERO).await;
     let cfg = f.config(&["s1"], true);
@@ -769,9 +784,37 @@ async fn writes_change_only_what_they_name_and_are_read_back() {
     .unwrap();
     assert!(done.verified);
     assert_eq!(
-        f.with(|s| s.sites[0].tags.as_ref().unwrap()[0]["member_table"].clone()),
+        f.with(|s| s.sites[0].tags.as_ref().unwrap()[0]["member_device_macs"].clone()),
         json!(["f0:00:00:00:00:02", "f0:00:00:00:00:01"])
     );
+
+    let remove = w(
+        "remove",
+        WriteOp::SetDeviceTags {
+            mac: "f0:00:00:00:00:01".into(),
+            add: vec![],
+            remove: vec!["t1".into()],
+        },
+    );
+    assert!(
+        write::apply(&c, "default", &remove, &open)
+            .await
+            .unwrap()
+            .verified
+    );
+    assert_eq!(
+        f.with(|s| s.sites[0].tags.as_ref().unwrap()[0]["member_device_macs"].clone()),
+        json!(["f0:00:00:00:00:02"])
+    );
+    let create_tag = w(
+        "tag",
+        WriteOp::CreateGroup {
+            kind: GroupKind::DeviceTag,
+            name: "Picket:Profile:infra".into(),
+        },
+    );
+    let done = write::apply(&c, "default", &create_tag, &open).await.unwrap();
+    assert!(done.verified && done.created.is_some());
 
     let create = w(
         "w4",
@@ -1320,11 +1363,9 @@ async fn topology_follows_each_complete_read_and_resumes() {
     let now = jiff::Timestamp::now().as_millisecond();
     let mut s = site("s1", "default", "admin");
     s.events = Some(vec![
-        json!({"_id": "e2", "key": "EVT_WU_Roam", "time": now - 60_000, "user": "aa:bb:cc:00:00:01",
-               "ap_from": "f0:00:00:00:00:03", "ap_to": "f0:00:00:00:00:02", "ssid": "home"}),
-        json!({"_id": "e1", "key": "EVT_LU_Connected", "time": now - 3_600_000, "user": "aa:bb:cc:00:00:02",
-               "sw": "f0:00:00:00:00:01", "port": 5}),
-        json!({"_id": "e0", "key": "EVT_AP_Upgraded", "time": now - 7_200_000}),
+        json!({"id":"e2","event":"CLIENT_CONNECTED_WIRELESS","timestamp":now-60_000,
+            "parameters":{"CLIENT":{"id":"aa:bb:cc:00:00:01"},"DEVICE":{"id":"f0:00:00:00:00:02"},"WLAN":{"name":"home"}}}),
+        json!({"id":"e0","event":"DEVICE_ONLINE","timestamp":now-7_200_000}),
     ]);
     s.timeline = Some(vec![
         json!({"timestamp": now - 3_600_000, "client_mac": "aa:bb:cc:00:00:02",
@@ -1447,7 +1488,7 @@ async fn the_port_timeline_is_read_in_bounded_windows() {
     s.timeline = Some(t);
     let f = Fixture::start(vec![s], Duration::ZERO).await;
     let c = client(&f.config(&["s1"], false));
-    let devices = std::collections::BTreeSet::new();
+    let devices = std::collections::BTreeMap::new();
     let p = ports::read_ports(&c, "default", since, now, &devices).await;
     assert_eq!(p.status, Status::Readable);
     assert_eq!(p.reached, now);
@@ -1528,8 +1569,7 @@ async fn port_events_win_over_a_stale_read() {
         "sw_mac": "f0:00:00:00:00:01", "sw_port": 3, "last_seen": 1_800_000_000, "hostname": "desk"
     }));
     s.events = Some(vec![
-        json!({"_id": "e1", "key": "EVT_LU_Connected", "time": now - 120_000,
-        "user": "aa:bb:cc:00:00:07", "sw": "f0:00:00:00:00:01", "port": 3}),
+        json!({"id":"e1","event":"CLIENT_CONNECTED_WIRED","timestamp":now-120_000}),
     ]);
     s.timeline = Some(vec![port_entry(now - 60_000, "aa:bb:cc:00:00:07", 8, "mv")]);
     let f = Fixture::start(vec![s], Duration::ZERO).await;
@@ -2013,7 +2053,9 @@ mod nat_rules {
     /// and removed when core asks for it; the administrator's rule is never touched.
     #[tokio::test]
     async fn managed_rules_live_through_create_update_and_removal() {
-        let f = with_nat(vec![admin_rule()]).await;
+        let mut existing = admin_rule();
+        existing["rule_index"] = json!(23);
+        let f = with_nat(vec![existing.clone()]).await;
         let cfg = f.config(&["s1"], true);
         let c = client(&cfg);
         let mut sim = Sim::default();
@@ -2039,6 +2081,9 @@ mod nat_rules {
             assert!(out.results[k].conflicts.is_empty());
             assert_eq!(out.results[k].generation, "g1");
         }
+        let listed = rules(&f);
+        assert_eq!(listed[1]["rule_index"], 24);
+        assert_eq!(listed[2]["rule_index"], 25);
         let id4 = sim.owned()["k4"].clone();
         assert_eq!(out.results["k4"].rule_id.as_deref(), Some(id4.as_str()));
         // Not acknowledged by core when the pass ended: kept on disk with its id.
@@ -2050,7 +2095,7 @@ mod nat_rules {
         );
         let r = rules(&f);
         assert_eq!(r.len(), 3);
-        assert_eq!(r[0], admin_rule());
+        assert_eq!(r[0], existing.clone());
         let mine = r.iter().find(|x| x["_id"] == id4.as_str()).unwrap();
         assert_eq!(mine["in_interface"], "s1n2");
         assert_eq!(mine["ip_version"], "IPV4");
@@ -2107,7 +2152,7 @@ mod nat_rules {
         // Every network off: Picket's rules are gone, the administrator's stays as it was.
         let out = sim.pass(&c, &x, &[]).await;
         assert!(sim.core.is_empty() && out.results.is_empty());
-        assert_eq!(rules(&f), vec![admin_rule()]);
+        assert_eq!(rules(&f), vec![existing.clone()]);
         assert!(f.writes_seen().iter().all(|(_, p)| !p.contains("admin1")));
         assert_eq!(f.max_inflight.load(SeqCst), 1, "one request at a time");
     }
@@ -2385,7 +2430,7 @@ mod nat_rules {
         let out = sim.pass(&c, &x, &[]).await;
         let r = out.rules.values().next().unwrap();
         assert_eq!(r.state, RuleState::Unknown);
-        assert!(out.retry || out.results.is_empty());
+        assert!(out.retry);
         assert_eq!(sim.core.len(), 1);
         assert_eq!(count(&f, Method::DELETE), 0);
     }

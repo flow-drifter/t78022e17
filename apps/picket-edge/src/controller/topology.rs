@@ -10,10 +10,8 @@
 //!   and once an hour, send a full snapshot. Core drops repeated observations.
 //!   Without a base the batch also lists every MAC the read showed ([`snapshot_macs`]), so core
 //!   marks as departed those it still holds connected that left while no base was kept.
-//! - **History events**: the controller's event list (`api/s/<site>/stat/event`), newest first,
-//!   in pages of [`HISTORY_PAGE`], for wireless connects, roams and disconnects (event times in
-//!   milliseconds), and the wired port timeline ([`super::ports`]) for cable moves. The event
-//!   list's wired connects and disconnects are used only while the timeline can't be read. Each
+//! - **History events**: the Network system log for wireless client events and
+//!   the port timeline ([`super::ports`]) for cable moves. Each
 //!   read resumes at the site's cursor (`state.json`), overlapping completed reads by
 //!   [`TOPOLOGY_OVERLAP_MS`]. It
 //!   reaches back at most [`TOPOLOGY_BACKFILL_MS`]; core drops repeated events by key.
@@ -31,7 +29,7 @@
 //!   event's place, and the snapshot is sent once the lag has passed if it still disagrees.
 //!   A MAC that leaves while held back may get no snapshot departure.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use serde::Deserialize;
 
@@ -43,97 +41,65 @@ use picket_api::unifi::{
 
 use super::client::{ControllerClient, code};
 use super::ports::{Ports, Status};
-use super::read::{Legacy, MAX_LIST_BYTES, clean, legacy, loose_u16, mac};
+use super::read::{MAX_LIST_BYTES, NETWORK, clean, mac};
 
-/// The controller's event list for `site`: events of the last `within_h` hours, newest first.
-pub fn events_path(site: &str, within_h: i64, start: usize) -> String {
-    legacy(
-        site,
-        &format!("stat/event?within={within_h}&_sort=-time&_start={start}&_limit={HISTORY_PAGE}"),
-    )
+#[derive(Deserialize)]
+struct LogPage {
+    data: Vec<LogEntry>,
 }
 
-/// One event of the controller's list (only the fields Picket reads).
-#[derive(Debug, Default, Deserialize)]
-#[serde(default)]
-pub struct WEvent {
-    #[serde(rename = "_id")]
-    pub id: String,
-    /// `EVT_WU_Connected`, `EVT_LU_Disconnected`, `EVT_WG_Roam`, …
-    pub key: String,
-    /// Unix milliseconds.
-    pub time: Option<i64>,
-    /// The client (`user`), or a guest (`guest`).
-    pub user: Option<String>,
-    pub guest: Option<String>,
-    pub ap: Option<String>,
-    pub ap_to: Option<String>,
-    pub sw: Option<String>,
-    #[serde(deserialize_with = "loose_u16")]
-    pub port: Option<u16>,
-    pub ssid: Option<String>,
-    pub network_id: Option<String>,
+#[derive(Deserialize)]
+struct LogEntry {
+    id: String,
+    event: String,
+    timestamp: i64,
+    #[serde(default)]
+    parameters: serde_json::Value,
 }
 
-/// The topology event a controller event gives, if it is a connect, roam or disconnect of a
-/// client on a port or an access point. `now_ms`: the edge's time at the read.
-pub fn history_event(w: &WEvent, now_ms: i64) -> Option<TopologyEvent> {
-    let rest = w.key.strip_prefix("EVT_")?;
-    let (who, what) = rest.split_once('_')?;
-    let wired = match who {
-        "LU" | "LG" => true,
-        "WU" | "WG" => false,
-        _ => return None,
-    };
-    let kind = match what {
-        "Connected" => TopologyKind::Connected,
-        "Roam" if !wired => TopologyKind::Roamed,
-        "Disconnected" => TopologyKind::Disconnected,
-        _ => return None,
-    };
-    let at_ms = w.time.filter(|t| *t > 0)?;
-    let m = mac(w.user.as_deref().or(w.guest.as_deref())?)?;
+fn wireless_kind(event: &str) -> Option<TopologyKind> {
+    match event {
+        "CLIENT_CONNECTED_WIRELESS" => Some(TopologyKind::Connected),
+        "CLIENT_ROAMED_WIRELESS" => Some(TopologyKind::Roamed),
+        "CLIENT_DISCONNECTED_WIRELESS" => Some(TopologyKind::Disconnected),
+        _ => None,
+    }
+}
+
+fn history_event(w: &LogEntry, kind: TopologyKind, now_ms: i64) -> Option<TopologyEvent> {
     if w.id.is_empty() || w.id.len() > 64 || w.id.chars().any(char::is_control) {
         return None;
     }
+    let params = &w.parameters;
+    let client = mac(params["CLIENT"]["id"].as_str()?)?;
     let uplink = if kind == TopologyKind::Disconnected {
         Uplink::default()
-    } else if wired {
-        Uplink {
-            switch_mac: w.sw.as_deref().and_then(mac),
-            port: w.port,
-            ..Default::default()
-        }
     } else {
-        let ap = if kind == TopologyKind::Roamed {
-            w.ap_to.as_deref()
-        } else {
-            w.ap.as_deref()
-        };
         Uplink {
-            ap_mac: ap.and_then(mac),
-            essid: w.ssid.as_deref().map(clean).filter(|s| !s.is_empty()),
+            ap_mac: Some(mac(params["DEVICE"]["id"].as_str()?)?),
+            essid: params["WLAN"]["name"]
+                .as_str()
+                .map(clean)
+                .filter(|s| !s.is_empty()),
             ..Default::default()
         }
     };
-    let network = w
-        .network_id
-        .as_deref()
-        .filter(|n| picket_api::unifi::is_object_id(n))
-        .map(str::to_owned);
     Some(TopologyEvent {
         key: format!("h:{}", w.id),
-        at_ms,
-        mac: m,
+        at_ms: w.timestamp,
+        mac: client,
         kind,
         source: TopologySource::History,
         device: false,
         name: None,
-        network,
-        wired: Some(wired),
+        network: params["NETWORK"]["id"]
+            .as_str()
+            .filter(|n| picket_api::unifi::is_object_id(n))
+            .map(str::to_owned),
+        wired: Some(false),
         uplink,
         ips: vec![],
-        clock_ahead: at_ms > now_ms + CLOCK_TOLERANCE_MS,
+        clock_ahead: w.timestamp > now_ms + CLOCK_TOLERANCE_MS,
     })
 }
 
@@ -156,7 +122,9 @@ pub async fn read_history(
     since_ms: i64,
     now_ms: i64,
 ) -> Result<History, ControllerError> {
-    let within_h = ((now_ms - since_ms).max(0) / 3_600_000 + 1).min(TOPOLOGY_BACKFILL_MS / 3_600_000 + 1);
+    let path = format!("{NETWORK}/v2/api/site/{site}/system-log/all");
+    let mut seen = BTreeSet::new();
+    let mut malformed = false;
     let mut out = History {
         supported: true,
         ..Default::default()
@@ -164,9 +132,14 @@ pub async fn read_history(
     let mut oldest = now_ms;
     let mut reached = false;
     for page in 0..MAX_HISTORY_PAGES {
-        let path = events_path(site, within_h, page * HISTORY_PAGE);
-        let list = match client.get::<Legacy<WEvent>>(&path, MAX_LIST_BYTES).await {
-            Ok(l) => l.ok(&path)?,
+        // This POST queries a bounded interval. It never changes the controller.
+        let body = serde_json::json!({"timestampFrom":since_ms, "timestampTo":now_ms,
+            "pageNumber":page, "pageSize":HISTORY_PAGE});
+        let reply = client
+            .call(http::Method::POST, &path, Some(&body), MAX_LIST_BYTES)
+            .await?;
+        let list = match super::client::decode::<LogPage>(&path, &reply) {
+            Ok(l) => l.data,
             Err(e) if e.code == code::NOT_FOUND => {
                 return Ok(History {
                     gaps: vec![TopologyGap {
@@ -180,23 +153,40 @@ pub async fn read_history(
             Err(e) => return Err(e),
         };
         let n = list.len();
+        let mut fresh = false;
         for w in &list {
-            let Some(t) = w.time else { continue };
-            oldest = oldest.min(t);
-            if t < since_ms {
-                reached = true;
+            if !(since_ms..=now_ms).contains(&w.timestamp) {
                 continue;
             }
-            if let Some(e) = history_event(w, now_ms) {
-                out.events.push(e);
+            if !seen.insert(w.id.clone()) {
+                continue;
+            }
+            fresh = true;
+            oldest = oldest.min(w.timestamp);
+            if let Some(kind) = wireless_kind(&w.event) {
+                if let Some(event) = history_event(w, kind, now_ms) {
+                    out.events.push(event);
+                } else {
+                    malformed = true;
+                }
             }
         }
-        if reached || n < HISTORY_PAGE {
+        if n < HISTORY_PAGE {
             reached = true;
             break;
         }
+        if !fresh {
+            malformed = true;
+            break;
+        }
     }
-    if reached {
+    if malformed {
+        out.gaps.push(TopologyGap {
+            from_ms: since_ms,
+            to_ms: now_ms,
+            reason: "truncated".into(),
+        });
+    } else if reached {
         out.covered = Some((since_ms, now_ms));
     } else {
         // More than the pages hold: what was read covers from its oldest event on.
@@ -568,68 +558,27 @@ impl Tracker {
 mod tests {
     use super::*;
 
-    fn w(id: &str, key: &str, time: i64, extra: serde_json::Value) -> WEvent {
-        let mut v = serde_json::json!({"_id": id, "key": key, "time": time});
-        for (k, x) in extra.as_object().unwrap() {
-            v[k] = x.clone();
-        }
-        serde_json::from_value(v).unwrap()
-    }
-
     #[test]
-    fn controller_events_become_port_and_wireless_moves() {
-        let now = 1_000_000;
-        let e = history_event(
-            &w(
-                "e1",
-                "EVT_LU_Connected",
-                900_000,
-                serde_json::json!({"user": "AA:BB:CC:00:00:01", "sw": "dd:00:00:00:00:01", "port": "7"}),
-            ),
-            now,
-        )
+    fn wireless_events_use_client_and_access_point_parameters() {
+        let mut w: LogEntry = serde_json::from_value(serde_json::json!({
+            "id":"event1","timestamp":1800000000000_i64,"event":"CLIENT_CONNECTED_WIRELESS",
+            "parameters":{"CLIENT":{"id":"02:00:00:00:00:10"},"DEVICE":{"id":"02:00:00:00:00:11"},
+                "WLAN":{"name":"Guest"},"NETWORK":{"id":"n1"}}
+        }))
         .unwrap();
-        assert_eq!(e.key, "h:e1");
-        assert_eq!(e.mac, "aa:bb:cc:00:00:01");
-        assert_eq!(e.kind, TopologyKind::Connected);
-        assert_eq!(e.wired, Some(true));
-        assert_eq!(e.uplink.switch_mac.as_deref(), Some("dd:00:00:00:00:01"));
-        assert_eq!(e.uplink.port, Some(7));
-        assert!(!e.clock_ahead);
-        let r = history_event(
-            &w("e2", "EVT_WG_Roam", now + 60_000, serde_json::json!({"guest": "aa:bb:cc:00:00:02", "ap_from": "dd:00:00:00:00:02", "ap_to": "dd:00:00:00:00:03", "ssid": "Guest"})),
-            now,
-        )
-        .unwrap();
-        assert_eq!(r.kind, TopologyKind::Roamed);
-        assert_eq!(r.uplink.ap_mac.as_deref(), Some("dd:00:00:00:00:03"));
-        assert_eq!(r.uplink.essid.as_deref(), Some("Guest"));
-        assert!(r.clock_ahead, "a controller clock ahead is flagged");
-        let d = history_event(
-            &w(
-                "e3",
-                "EVT_WU_Disconnected",
-                1,
-                serde_json::json!({"user": "aa:bb:cc:00:00:02", "ap": "dd:00:00:00:00:03"}),
-            ),
-            now,
-        )
-        .unwrap();
-        assert_eq!(d.kind, TopologyKind::Disconnected);
-        assert_eq!(d.uplink, Uplink::default());
-        for (key, extra) in [
-            (
-                "EVT_WU_RoamRadio",
-                serde_json::json!({"user": "aa:bb:cc:00:00:02"}),
-            ),
-            (
-                "EVT_SW_Lost_Contact",
-                serde_json::json!({"sw": "dd:00:00:00:00:01"}),
-            ),
-            ("EVT_LU_Connected", serde_json::json!({"user": "not-a-mac"})),
-        ] {
-            assert!(history_event(&w("x", key, 5, extra), now).is_none(), "{key}");
-        }
+        let ev = history_event(&w, wireless_kind(&w.event).unwrap(), w.timestamp).unwrap();
+        assert_eq!(ev.mac, "02:00:00:00:00:10");
+        assert_eq!(ev.network.as_deref(), Some("n1"));
+        assert_eq!(ev.uplink.ap_mac.as_deref(), Some("02:00:00:00:00:11"));
+        assert_eq!(ev.uplink.essid.as_deref(), Some("Guest"));
+        let left = wireless_kind("CLIENT_DISCONNECTED_WIRELESS").unwrap();
+        assert_eq!(
+            history_event(&w, left, w.timestamp).unwrap().uplink,
+            Uplink::default()
+        );
+        assert!(wireless_kind("DEVICE_ONLINE").is_none());
+        w.parameters = serde_json::Value::Null;
+        assert!(history_event(&w, left, w.timestamp).is_none());
     }
 
     #[test]

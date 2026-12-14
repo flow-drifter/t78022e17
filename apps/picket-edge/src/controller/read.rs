@@ -12,7 +12,7 @@
 //! | known clients (offline ones too) | `api/s/<site>/rest/user` | read fails |
 //! | UniFi devices, and switch port labels (`port_table`) | `api/s/<site>/stat/device` | read fails |
 //! | client groups | `v2/api/site/<site>/network-members-groups` | `groups: false` |
-//! | device tags | `api/s/<site>/rest/tag` | `tags: false` |
+//! | device tags | `v2/api/site/<site>/device-tags` | `tags: false` |
 //!
 //! Group membership is a group's `members`. A client record that lists its groups
 //! (`network_members_group_ids`) must agree with them: a disagreement (one side read before a
@@ -59,6 +59,13 @@ pub fn legacy(site: &str, rest: &str) -> String {
 }
 pub fn groups_path(site: &str) -> String {
     format!("{NETWORK}/v2/api/site/{site}/network-members-groups")
+}
+
+pub fn tags_path(site: &str, id: Option<&str>) -> String {
+    match id {
+        Some(id) => format!("{NETWORK}/v2/api/site/{site}/device-tags/{id}"),
+        None => format!("{NETWORK}/v2/api/site/{site}/device-tags"),
+    }
 }
 pub fn group_path(site: &str, id: Option<&str>) -> String {
     match id {
@@ -195,6 +202,7 @@ pub struct WClient {
     pub fixed_ip: Option<String>,
     pub last_ipv6: Vec<String>,
     pub network_id: Option<String>,
+    pub last_connection_network_id: Option<String>,
     pub is_wired: Option<bool>,
     pub last_seen: Option<i64>,
     pub sw_mac: Option<String>,
@@ -229,6 +237,9 @@ pub struct WDevice {
     pub last_seen: Option<i64>,
     pub ip: Option<String>,
     pub uplink: Option<WDeviceUplink>,
+    pub is_access_point: Option<bool>,
+    pub lldp_table: serde_json::Value,
+    pub device_mode_override: Option<String>,
     /// A switch's ports, for their labels.
     pub port_table: Vec<WPort>,
 }
@@ -239,6 +250,8 @@ pub struct WDevice {
 pub struct WPort {
     #[serde(deserialize_with = "loose_u16")]
     pub port_idx: Option<u16>,
+    pub up: Option<bool>,
+    pub is_uplink: Option<bool>,
     pub name: Option<String>,
 }
 
@@ -260,7 +273,7 @@ pub struct WGroup {
 /// The group type that holds clients.
 pub const CLIENTS: &str = "CLIENTS";
 
-/// A device tag (`rest/tag`).
+/// A device tag (`device-tags`).
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
 pub struct WTag {
@@ -268,7 +281,7 @@ pub struct WTag {
     pub id: String,
     pub name: String,
     /// `None`: missing (or null), never taken as no members.
-    pub member_table: Option<Vec<String>>,
+    pub member_device_macs: Option<Vec<String>>,
 }
 
 /// A number the API sends as a number or a string; anything else (or out of range) is absent.
@@ -458,7 +471,9 @@ fn site_devices(l: &SiteLists) -> Result<(Vec<DeviceInfo>, bool), ControllerErro
                 None => Adoption::Unknown,
             },
             connected: d.state == Some(1),
-            is_gateway: is_gateway(&d.kind),
+            is_gateway: is_gateway(&d.kind)
+                && d.is_access_point != Some(true)
+                && d.device_mode_override.as_deref() != Some("mesh"),
             last_seen: d.last_seen,
             ips: addr(d.ip.as_deref()).into_iter().collect(),
             uplink: Uplink {
@@ -467,6 +482,46 @@ fn site_devices(l: &SiteLists) -> Result<(Vec<DeviceInfo>, bool), ControllerErro
                 ..Default::default()
             },
         });
+    }
+    // A child's cached remote port may lag behind the parent switch. Only
+    // override it with a unique live LLDP match on that same parent.
+    let mut ports = BTreeMap::new();
+    for d in &l.devices {
+        if d.state != Some(1) {
+            continue;
+        }
+        let parent = need_mac("device", &d.mac)?;
+        for row in d.lldp_table.as_array().into_iter().flatten().take(MAX_PORTS) {
+            let Some(child) = row["chassis_id"].as_str().and_then(mac) else {
+                continue;
+            };
+            let Some(port) = row["local_port_idx"].as_u64().and_then(|i| u16::try_from(i).ok()) else {
+                continue;
+            };
+            if row["is_wired"] == true
+                && d.port_table
+                    .iter()
+                    .take(MAX_PORTS)
+                    .any(|p| p.port_idx == Some(port) && p.up == Some(true) && p.is_uplink == Some(false))
+            {
+                ports
+                    .entry((parent.clone(), child))
+                    .and_modify(|v| {
+                        if *v != Some(port) {
+                            *v = None;
+                        }
+                    })
+                    .or_insert(Some(port));
+            }
+        }
+    }
+    for d in &mut devices {
+        if d.connected
+            && let Some(parent) = &d.uplink.switch_mac
+            && let Some(port) = ports.get(&(parent.clone(), d.mac.clone()))
+        {
+            d.uplink.port = *port;
+        }
     }
     devices.sort_by(|a, b| a.mac.cmp(&b.mac));
     Ok((devices, adoption_reported))
@@ -500,7 +555,7 @@ fn site_groups(l: &SiteLists) -> Result<(BTreeMap<String, Group>, Vec<Group>), C
     let mut tags = Vec::new();
     let mut tag_ids = BTreeSet::new();
     for t in l.tags.iter().flatten() {
-        let listed = t.member_table.as_deref().ok_or_else(|| no_members("tag"))?;
+        let listed = t.member_device_macs.as_deref().ok_or_else(|| no_members("tag"))?;
         bound("tag members", listed.len(), MAX_GROUP_MEMBERS)?;
         let mut members = BTreeSet::new();
         for m in listed {
@@ -662,9 +717,19 @@ fn merge_client(e: &mut ClientInfo, c: &WClient, active: bool) -> Result<(), Con
     set(&mut e.name, c.name.as_deref());
     set(&mut e.hostname, c.hostname.as_deref());
     set(&mut e.oui, c.oui.as_deref());
-    if let Some(n) = c.network_id.as_deref().filter(|n| !n.is_empty()) {
-        e.network_id = Some(object_id("client network", n)?);
-    }
+    // The last connection is useful for offline clients only. A live observation
+    // without a network must not inherit a prior connection's location.
+    let network = c.network_id.as_deref().filter(|n| !n.is_empty()).or_else(|| {
+        if active {
+            None
+        } else {
+            c.last_connection_network_id.as_deref()
+        }
+    });
+    e.network_id = network
+        .filter(|n| !n.is_empty())
+        .map(|n| object_id("client network", n))
+        .transpose()?;
     if let Some(w) = c.is_wired {
         e.wired = w;
     }
@@ -790,11 +855,7 @@ async fn read_sites(
         let known = legacy_list(client, &legacy(&name, "rest/user"), MAX_LIST_BYTES).await?;
         let devices = legacy_list(client, &legacy(&name, "stat/device"), MAX_LIST_BYTES).await?;
         let groups = optional::<Vec<WGroup>>(client, &groups_path(&name), MAX_META_BYTES).await?;
-        let tags_path = legacy(&name, "rest/tag");
-        let tags = match optional::<Legacy<WTag>>(client, &tags_path, MAX_META_BYTES).await? {
-            Some(l) => Some(l.ok(&tags_path)?),
-            None => None,
-        };
+        let tags = optional::<Vec<WTag>>(client, &tags_path(&name, None), MAX_META_BYTES).await?;
         groups_cap &= groups.is_some();
         tags_cap &= tags.is_some();
         // The NAT rule list, as the redirect work reads it: the capability is what the
@@ -881,6 +942,40 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn mesh_roles_and_observed_ports_take_precedence_over_model_and_cached_port() {
+        let devices = serde_json::from_value(serde_json::json!([
+            {"mac":"02:00:00:00:00:11","type":"udm","state":1,
+             "lldp_table":[{"chassis_id":"02:00:00:00:00:12","is_wired":true,"local_port_idx":8}],
+             "port_table":[{"port_idx":8,"up":true,"is_uplink":false}]},
+            {"mac":"02:00:00:00:00:12","type":"udm","is_access_point":true,"state":1,
+             "uplink":{"uplink_mac":"02:00:00:00:00:11","uplink_remote_port":7}},
+            {"mac":"02:00:00:00:00:13","type":"udm","device_mode_override":"mesh"}
+        ]))
+        .unwrap();
+        let (devices, _) = site_devices(&SiteLists {
+            devices,
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(devices.iter().filter(|d| d.is_gateway).count(), 1);
+        assert!(devices[0].is_gateway);
+        assert_eq!(devices[1].uplink.port, Some(8));
+    }
+
+    #[test]
+    fn last_network_is_only_used_offline() {
+        let mut info = ClientInfo::default();
+        let c = WClient {
+            last_connection_network_id: Some("prior".into()),
+            ..Default::default()
+        };
+        merge_client(&mut info, &c, false).unwrap();
+        assert_eq!(info.network_id.as_deref(), Some("prior"));
+        merge_client(&mut info, &c, true).unwrap();
+        assert_eq!(info.network_id, None);
+    }
 
     fn client(mac: &str, groups: &[&str]) -> WClient {
         WClient {
@@ -985,7 +1080,7 @@ mod tests {
         missing.tags = Some(vec![WTag {
             id: "t1".into(),
             name: "iot".into(),
-            member_table: None,
+            member_device_macs: None,
         }]);
         assert_eq!(assemble(missing).unwrap_err().code, code::INCOMPATIBLE);
         // A device or client whose MAC isn't one, or listed twice, is refused, never skipped.
