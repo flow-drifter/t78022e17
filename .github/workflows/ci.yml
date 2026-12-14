@@ -123,6 +123,7 @@ jobs:
               - rust-toolchain.toml
               - '.cargo/**'
               - 'apps/picket-edge*/**'
+              - 'apps/picket-unifi-guard/**'
               - 'crates/**'
               # The edge links the lookup modules, not the download ones.
               - 'providers/lookup/**'
@@ -806,7 +807,7 @@ jobs:
       - name: Edge binary sizes
         run: |
           out=target/aarch64-unknown-linux-gnu/release
-          for binary in picket-edge picket-edge-helper picket-edge-update; do
+          for binary in picket-edge picket-edge-helper picket-edge-update picket-unifi-guard; do
             echo "$binary $(stat -c %s "$out/$binary")"
           done | tee edge-binary-sizes.txt
 

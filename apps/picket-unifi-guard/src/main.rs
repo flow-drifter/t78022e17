@@ -33,6 +33,7 @@ use crate::watch::{DEFAULT_DEBOUNCE_SECS, run_watch};
 #[derive(Debug, Parser)]
 #[command(
     name = "picket-unifi-guard",
+    version,
     about = "Standalone two-layer egress guard for UniFi OS gateways running Picket."
 )]
 struct Cli {

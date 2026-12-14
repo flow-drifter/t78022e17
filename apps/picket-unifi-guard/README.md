@@ -101,7 +101,14 @@ Cross-compile for a UniFi OS `aarch64` gateway (Debian 13 / glibc 2.41):
 
 ```sh
 cargo zigbuild -p picket-unifi-guard --release --locked --target aarch64-unknown-linux-gnu.2.41
+aarch64-linux-gnu-strip --strip-all target/aarch64-unknown-linux-gnu/release/picket-unifi-guard
 ```
+
+The workspace release profile includes line-table debug info so separate `-dbgsym` archives can be
+extracted; stripping reduces the `aarch64` binary from ~30 MiB to ~5.4 MiB (~2.5 MiB compressed).
+The `packages` GitHub Actions workflow (`scripts/check-packages.sh`) builds and verifies the
+stripped `picket-unifi-guard-<version>-aarch64.tar.gz` release archive and its matching
+`-dbgsym.tar.gz` debug symbols.
 
 ## Installing on a UniFi OS Gateway
 
