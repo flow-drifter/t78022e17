@@ -119,6 +119,8 @@ delayed_kinds! {
     EDGE_GATEWAY_DESTINATION = "edge_gateway_destination", 0, EDGE_CONDITION;
     // #729 §5: a NAT pass that fails once and works on the retry raises nothing.
     EDGE_UNIFI_NAT = "edge_unifi_nat", 60, EDGE_CONDITION;
+    EDGE_EXTERNAL_HEALTH_FAILED = "edge_external_health_failed", 0, EDGE_CONDITION;
+    EDGE_EXTERNAL_HEALTH_REPAIRED = "edge_external_health_repaired", 0, EDGE_CONDITION;
     UPSTREAM_INVALID_SPIKE = "upstream_invalid_spike", 300,
         "How long an edge's heartbeats must keep showing more than 1 % of its upstream answers invalid, counted from the first \
          such heartbeat, before the alert is raised.";
@@ -822,6 +824,26 @@ pub const KINDS: &[KindDef] = &[
         NotRaised,
     ),
     k(
+        "edge_external_health_failed",
+        O,
+        H,
+        "External health check failed",
+        "A local health check drop-in reported a failure, became stale, or could not be read on an edge.",
+        Waits(delayed::EDGE_EXTERNAL_HEALTH_FAILED),
+        edge("external_health_failed"),
+        NotRaised,
+    ),
+    k(
+        "edge_external_health_repaired",
+        O,
+        H,
+        "External health check repaired drift",
+        "A local health check drop-in on an edge detected drift and automatically repaired it.",
+        Waits(delayed::EDGE_EXTERNAL_HEALTH_REPAIRED),
+        edge("external_health_repaired"),
+        NotRaised,
+    ),
+    k(
         "proxy_unreachable",
         O,
         H,
@@ -1462,10 +1484,11 @@ mod tests {
         // `edge_oom_killed` (at once), #248's `edge_diag_off_ssd` and `edge_spool_off_ssd`
         // (10 min), #66's `edge_proxy_unreachable` (1 min), #729's `edge_unifi_controller` and
         // `edge_unifi_nat` (1 min), `edge_unifi_assignment`, `edge_unifi_assignment_conflict` and
-        // `edge_gateway_destination` (at once).
+        // `edge_gateway_destination` (at once), and #735's `edge_external_health_failed` and
+        // `edge_external_health_repaired` (at once).
         let (stated, immediate): (Vec<&Delayed>, Vec<&Delayed>) =
             delayed::ALL.iter().partition(|w| w.default_s() > 0);
-        assert_eq!((stated.len(), immediate.len()), (20, 15));
+        assert_eq!((stated.len(), immediate.len()), (20, 17));
     }
 
     /// A kind resolves by its condition exactly when an edge's condition or core's watch raises

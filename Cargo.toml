@@ -21,6 +21,7 @@ members = [
     "apps/picket-edge-update",
     "apps/picket-core",
     "apps/picket-provider-run",
+    "apps/picket-unifi-guard",
 ]
 exclude = [
     # A downstream workspace of its own; picket-provider-run's tests run its reference modules.

@@ -23968,6 +23968,8 @@
                 "unifi_snapshot_stale",
                 "unifi_snapshot_expired",
                 "edge_proxy_unreachable",
+                "edge_external_health_failed",
+                "edge_external_health_repaired",
                 "proxy_unreachable",
                 "release_invalid",
                 "feed_provider_down",

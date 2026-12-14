@@ -1,0 +1,36 @@
+{
+  "mode": "enforce",
+  "lan_interfaces": ["br+"],
+  "wan_interfaces": [],
+  "picket": {
+    "user": "picket",
+    "fallback_uid": 880,
+    "allow_v4": ["0.0.0.0/0"],
+    "allow_v6": ["::/0"]
+  },
+  "unifi": {
+    "allow_dhcp": true,
+    "wan_sla_icmp": ["1.1.1.1"],
+    "ntp_user": "systemd-timesync",
+    "ntp_servers": ["162.159.200.1"],
+    "extra_allow": []
+  },
+  "backstop": {
+    "enabled": true,
+    "blackhole_ipv4": "192.0.2.1",
+    "rule_prefix": "Picket Guard",
+    "wan_sla_name": "Picket Guard SLA (ICMP)",
+    "controller_url": "https://127.0.0.1",
+    "site": "default",
+    "api_key_file": "/data/picket-unifi-guard/unifi-api-key",
+    "insecure_tls": true,
+    "manage_ntp": true,
+    "gateway_ips": []
+  },
+  "check": {
+    "probe_user": "nobody",
+    "probe_targets": ["1.1.1.1:443", "8.8.8.8:443"],
+    "probe_timeout_secs": 2.0,
+    "status_file": "/run/picket-health/picket-unifi-guard.json"
+  }
+}

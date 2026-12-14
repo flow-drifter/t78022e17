@@ -705,6 +705,14 @@ pub mod condition_kind {
     /// `writes_disabled` or `unsupported`. Detail `{"keys": [...]}`: the intent keys or rule
     /// markers, at most 16.
     pub const UNIFI_NAT: &str = "unifi_nat";
+    /// A local external health drop-in file under `/run/picket-health/*.json` reported a failure,
+    /// became stale past its `max_age_secs`, or could not be parsed. Key is the drop-in check name;
+    /// cleared once the drop-in reports `"ok"` or is removed.
+    pub const EXTERNAL_HEALTH_FAILED: &str = "external_health_failed";
+    /// A local external health drop-in file under `/run/picket-health/*.json` reported that its
+    /// last check automatically repaired drift (`"status": "repaired"`). Key is the drop-in check
+    /// name; cleared once a subsequent check reports `"ok"` or the file is removed.
+    pub const EXTERNAL_HEALTH_REPAIRED: &str = "external_health_repaired";
 }
 
 /// Activation attempts on the same targets the edge may not live through before it refuses

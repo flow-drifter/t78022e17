@@ -24,8 +24,10 @@ type Key = (String, Option<String>);
 pub enum Source {
     /// picket-edge-helper's `conditions` event (edge-firewall.md §4).
     Helper,
-    /// The edge's own check of UniFi's files (edge-unifi.md §7).
+    /// The edge's own check of UniFi's files.
     UnifiFiles,
+    /// Local external health drop-in files under `/run/picket-health/*.json`.
+    ExternalHealth,
 }
 
 /// Each synced condition's reporters, with their details.

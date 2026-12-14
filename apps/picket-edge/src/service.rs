@@ -92,6 +92,8 @@ pub struct Tuning {
     pub unifi: crate::unifi::UnifiTuning,
     /// The designated edge's controller worker's pacing (#729).
     pub controller: crate::controller::Timing,
+    /// Local external health drop-in directory (`/run/picket-health`).
+    pub external_health: crate::external_health::ExternalHealthTuning,
     /// Send this process's diagnostics to the SSD while it passes ([`crate::diag_log`]): the
     /// service sets it; tests leave it off, the destination being process-wide.
     pub diag_on_ssd: bool,
@@ -121,6 +123,7 @@ impl Default for Tuning {
             storage: Default::default(),
             unifi: Default::default(),
             controller: Default::default(),
+            external_health: Default::default(),
             diag_on_ssd: false,
         }
     }
@@ -598,6 +601,14 @@ async fn finish_start(prepared: PreparedStart) -> Result<Running> {
         sup.spawn("gateway", Kind::Background, move || {
             crate::gateway::client::run(Arc::clone(&e))
         });
+        {
+            let c = Arc::clone(&edge.conditions);
+            let clk = Arc::clone(&edge.clock);
+            let t = tuning.external_health.clone();
+            sup.spawn("external-health", Kind::Background, move || {
+                crate::external_health::run(Arc::clone(&c), Arc::clone(&clk), t.clone())
+            });
+        }
         let e = Arc::clone(&edge);
         sup.spawn("allows-expiry", Kind::Background, move || {
             allows_expiry(Arc::clone(&e))

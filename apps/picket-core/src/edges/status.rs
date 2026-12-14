@@ -111,6 +111,8 @@ pub fn condition_alert(kind: &str) -> Option<(crate::alerts::Delayed, Severity)>
         c::UNIFI_ASSIGNMENT_CONFLICT => (delayed::EDGE_UNIFI_ASSIGNMENT_CONFLICT, Severity::Warning),
         c::GATEWAY_DESTINATION => (delayed::EDGE_GATEWAY_DESTINATION, Severity::Critical),
         c::UNIFI_NAT => (delayed::EDGE_UNIFI_NAT, Severity::Warning),
+        c::EXTERNAL_HEALTH_FAILED => (delayed::EDGE_EXTERNAL_HEALTH_FAILED, Severity::Warning),
+        c::EXTERNAL_HEALTH_REPAIRED => (delayed::EDGE_EXTERNAL_HEALTH_REPAIRED, Severity::Warning),
         _ => return None,
     })
 }
@@ -273,6 +275,18 @@ fn condition_title(c: &Condition, name: &str) -> String {
                 _ => "writes to the SSD fail",
             }
         ),
+        "external_health_failed" => {
+            let check_name = crate::util::sanitize_for_message(key, 64);
+            match c.detail.as_ref().and_then(|d| d["status"].as_str()) {
+                Some("stale") => format!("external health check {check_name} is stale"),
+                Some("invalid") => format!("external health check {check_name} report is unreadable"),
+                _ => format!("external health check {check_name} failed"),
+            }
+        }
+        "external_health_repaired" => format!(
+            "external health check {} repaired drift",
+            crate::util::sanitize_for_message(key, 64)
+        ),
         other => other.to_string(),
     };
     format!("Edge {name}: {what}")
@@ -406,6 +420,8 @@ pub const CONDITION_ALERT_KINDS: &[&str] = &[
     "edge_unifi_assignment_conflict",
     "edge_gateway_destination",
     "edge_unifi_nat",
+    "edge_external_health_failed",
+    "edge_external_health_repaired",
 ];
 
 /// A held condition's alert: what to raise once it has held for `threshold` since `since`.
@@ -2501,6 +2517,8 @@ mod tests {
             "unifi_assignment_conflict",
             "gateway_destination",
             "unifi_nat",
+            "external_health_failed",
+            "external_health_repaired",
         ] {
             let alert = condition_alert(k).unwrap().0.kind();
             assert!(crate::alerts::is_known_kind(alert), "{alert}");
@@ -2508,6 +2526,6 @@ mod tests {
             assert!(CONDITION_ALERT_KINDS.contains(&alert), "{alert}");
         }
         assert!(condition_alert("future_kind").is_none());
-        assert_eq!(CONDITION_ALERT_KINDS.len(), 25);
+        assert_eq!(CONDITION_ALERT_KINDS.len(), 27);
     }
 }
