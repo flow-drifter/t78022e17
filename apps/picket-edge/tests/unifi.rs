@@ -93,6 +93,7 @@ struct State {
     next_id: u32,
     /// Creations answer without the new object's id.
     anonymous_creates: bool,
+    oversized_create: bool,
     /// The next NAT create is made but answered 502 (an answer lost on the way).
     lose_nat_create: bool,
     /// NAT rules are stored with their destination filter rewritten to any port.
@@ -449,6 +450,9 @@ async fn handle(req: Request<Incoming>, st: &Mutex<State>) -> Response<Full<Byte
             let mut o = body.clone();
             o["id"] = next_id.into();
             site.groups.push(o.clone());
+            if s.oversized_create {
+                return reply(201, &json!({"extra":"x".repeat(1 << 20)}));
+            }
             if s.anonymous_creates {
                 return reply(200, &json!({}));
             }
@@ -1844,6 +1848,24 @@ async fn a_created_groups_id_outlives_a_failed_read_back() {
     let id = done.created.clone().expect("the reply's id is kept");
     let inv = read::read(&c, &cfg, "r1".into()).await;
     assert!(write::confirms(&create.op, &inv.sites[0], Some(&id)));
+}
+
+#[tokio::test]
+async fn a_successful_create_with_an_oversized_body_is_accepted_once_and_unverified() {
+    let f = Fixture::start(vec![site("s1", "default", "admin")], Duration::ZERO).await;
+    let c = client(&f.config(&["s1"], true));
+    f.with(|s| s.oversized_create = true);
+    let create = w(
+        "w1",
+        WriteOp::CreateGroup {
+            kind: GroupKind::ClientGroup,
+            name: "Picket:Profile:guests".into(),
+        },
+    );
+    let done = write::apply(&c, "default", &create, &open).await.unwrap();
+    assert!(!done.verified);
+    assert!(done.created.is_none());
+    assert_eq!(f.writes_seen().len(), 1);
 }
 
 /// The API key goes only with the config made for its revision: an envelope newer than the

@@ -268,7 +268,7 @@ impl std::fmt::Debug for ApiKey {
 #[derive(Debug)]
 pub struct Reply {
     pub status: StatusCode,
-    pub body: Bytes,
+    pub body: Result<Bytes, ControllerError>,
 }
 
 /// A client for one controller. Used by one task at a time (the controller worker), so it holds
@@ -329,18 +329,26 @@ impl ControllerClient {
         .take(4)
         .collect();
         let mut last = ControllerError::new(code::UNREACHABLE, "no address for the controller");
-        let mut tcp = None;
         for a in addrs {
-            match tokio::time::timeout(t, TcpStream::connect(a)).await {
-                Ok(Ok(s)) => {
-                    tcp = Some(s);
-                    break;
-                }
-                Ok(Err(e)) => last = ControllerError::new(code::UNREACHABLE, crate::diag::cap(e)),
-                Err(_) => last = timeout(),
+            match self.handshake(a).await {
+                Ok(sender) => return Ok(sender),
+                Err(e) if e.code == code::TLS_UNTRUSTED => return Err(e),
+                Err(e) => last = e,
             }
         }
-        let tcp = tcp.ok_or(last)?;
+        Err(last)
+    }
+
+    async fn handshake(
+        &self,
+        addr: std::net::SocketAddr,
+    ) -> Result<SendRequest<Full<Bytes>>, ControllerError> {
+        let t = self.timeouts.connect;
+        let timeout = || ControllerError::new(code::TIMEOUT, "connecting to the controller timed out");
+        let tcp = tokio::time::timeout(t, TcpStream::connect(addr))
+            .await
+            .map_err(|_| timeout())?
+            .map_err(|e| ControllerError::new(code::UNREACHABLE, crate::diag::cap(e)))?;
         #[expect(clippy::let_underscore_must_use, reason = "best-effort socket tuning")]
         let _ = tcp.set_nodelay(true);
         let tls = tokio::time::timeout(
@@ -442,7 +450,10 @@ impl ControllerClient {
             .get(header::CONTENT_LENGTH)
             .and_then(|v| v.to_str().ok()?.parse::<u64>().ok());
         if declared.is_some_and(|l| l > limit) {
-            return Err(over(path, limit));
+            return Ok(Reply {
+                status,
+                body: Err(over(path, limit)),
+            });
         }
         let body = crate::core_client::read_body(
             resp.into_body(),
@@ -454,8 +465,10 @@ impl ControllerClient {
         .map_err(|e| match e {
             crate::core_client::ClientError::Invalid(_) => over(path, limit),
             e => ControllerError::new(code::TIMEOUT, crate::diag::cap(e)),
-        })?;
-        *slot = Some(sender);
+        });
+        if body.is_ok() {
+            *slot = Some(sender);
+        }
         Ok(Reply { status, body })
     }
 
@@ -514,7 +527,7 @@ pub fn decode<T: DeserializeOwned>(path: &str, r: &Reply) -> Result<T, Controlle
     if !r.status.is_success() {
         return Err(status_error(path, r.status));
     }
-    serde_json::from_slice(&r.body).map_err(|e| {
+    serde_json::from_slice(r.body.as_ref().map_err(Clone::clone)?).map_err(|e| {
         ControllerError::new(
             code::INCOMPATIBLE,
             format!("{}: {}", endpoint(path), crate::convergence::json_error(&e)),

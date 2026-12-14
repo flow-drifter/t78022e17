@@ -370,7 +370,9 @@ async fn send(
 ) -> Result<Value, ControllerError> {
     store.may_write().await?;
     let r = client.call(method, path, body, MAX_SMALL).await?;
-    if r.status.is_success() && r.body.is_empty() {
+    // A successful response head is acceptance. If the body was cut,
+    // require independent read-back and never infer the new object's id.
+    if r.status.is_success() && !r.body.as_ref().is_ok_and(|b| !b.is_empty()) {
         return Ok(Value::Null);
     }
     decode(path, &r)
