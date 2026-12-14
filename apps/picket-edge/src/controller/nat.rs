@@ -30,7 +30,7 @@
 //!   designated edge (`requests.controller_nat_rules`), so a new designated edge, a key rotation
 //!   or a lost `state.json` orphans none: each is proven again under the generation in force.
 //!   `state.json` (`unifi_nat`) keeps, by marker, only what core hasn't acknowledged yet: a
-//!   create's marker is written there before the create goes out.
+//!   create waits for Core to return the marker in the manifest before sending the POST.
 //! - **Administrators' rules** are never changed. One that also redirects, or excludes, the
 //!   network's port-53 traffic is a `conflict`: Picket then writes nothing for that intent, and
 //!   says which of them carry Picket's label without being proven Picket's.
@@ -64,6 +64,8 @@ use super::read::{MAX_META_BYTES, Meta, NETWORK};
 /// succeed before a create goes out.
 #[async_trait]
 pub trait Store: Send + Sync {
+    /// Whether Core has recorded this marker for the current intent.
+    fn reserved(&self, rule: &NatRule) -> bool;
     async fn save(&self, local: &BTreeMap<String, NatRule>) -> Result<(), String>;
     /// Whether the edge may still write to the controller, asked right before each write
     /// request ([`super::may_write`]).
@@ -653,11 +655,17 @@ fn reprove(
     recorded: &mut BTreeMap<String, NatRule>,
     written: &str,
 ) {
-    let kept = recorded.remove(written);
+    // A read-back for another mutation must not cancel a pending reservation.
+    let mut kept = BTreeMap::new();
+    recorded.retain(|marker, rule| {
+        if marker == written || rule.state == RuleState::Creating {
+            kept.insert(marker.clone(), rule.clone());
+            return false;
+        }
+        true
+    });
     prove(ctx, site, rules, recorded);
-    if let Some(k) = kept {
-        recorded.insert(written.to_owned(), k);
-    }
+    recorded.extend(kept);
 }
 
 /// Removes the owned rule `marker` and reads the removal back.
@@ -885,7 +893,23 @@ async fn one(
                 return res;
             };
             // The marker goes to disk first: a create cut short is found by it, never by name.
-            let marker = new_marker();
+            // After a complete list shows no matching rule, resume the same
+            // id-less reservation. Never reuse a marker with a known id.
+            let marker = out
+                .rules
+                .values()
+                .find(|r| {
+                    r.key == intent.key
+                        && r.site == intent.site
+                        && r.edge == intent.edge
+                        && r.network == intent.network
+                        && r.family == intent.family
+                        && r.generation == intent.generation
+                        && !r.remove
+                        && r.rule_id.is_none()
+                        && r.state == RuleState::Removed
+                })
+                .map_or_else(new_marker, |r| r.marker.clone());
             let rec = NatRule {
                 marker: marker.clone(),
                 key: intent.key.clone(),
@@ -908,8 +932,16 @@ async fn one(
                 return res;
             }
             out.local = local;
+            let reserved = store.reserved(&rec);
             out.rules.insert(marker.clone(), rec);
             res.marker = Some(marker.clone());
+            if !reserved {
+                // The heartbeat carries the reservation. A returned marker
+                // triggers another pass, even before the periodic refresh.
+                res.state = NatState::Missing;
+                out.retry = true;
+                return res;
+            }
             let mut body = desired_body(intent, target, &marker);
             body["rule_index"] = json!(index);
             let w = send(client, store, Method::POST, &nat_path(name, None), Some(&body))

@@ -107,10 +107,11 @@ same id.
 - **Proof.** A rule is Picket's only while it is listed under its recorded id *and* its
   description carries its marker. A rule is never adopted by its name. A marker alone finds only
   the id of a create the edge stopped during, and only when exactly one rule carries it.
-- **Where ownership lives.** Core keeps every rule Picket created (`unifi_nat_rules`) and lists
-  them all to the designated edge. A new designated edge, a rotated key or a lost `state.json`
-  orphans none: each rule is proven again under the generation in force. The edge's `state.json`
-  only holds a create's marker, written before the create goes out, until core acknowledges it.
+- **Where ownership lives.** Before creating a rule the edge saves a random marker
+  in `state.json` and reports it to Core. Creation waits until Core records that
+  marker in `unifi_nat_rules` and returns it in the manifest. This lets a replacement
+  edge recover the rule even if the first edge stops before reporting the rule id.
+  Each mutation requires Core to confirm the current redirect requests and authority.
 - **Administrators' rules.** Picket never changes them. One on the same traffic is a conflict:
   Picket then writes nothing for that network and family. The result names rules that carry
   Picket's label without being proven Picket's.

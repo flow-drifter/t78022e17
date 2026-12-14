@@ -226,7 +226,16 @@ pub async fn may_write(
     built: &ControllerConfig,
     write: Option<&ControllerWrite>,
 ) -> Result<(), ControllerError> {
+    confirmed_requests(edge, built, write).await.map(|_| ())
+}
+
+async fn confirmed_requests(
+    edge: &Edge,
+    built: &ControllerConfig,
+    write: Option<&ControllerWrite>,
+) -> Result<ControllerRequests, ControllerError> {
     let refused = |m: &str| ControllerError::new(code::WRITES_DISABLED, m);
+    let now = current_requests(edge).await?;
     let active = edge.active();
     let same = active
         .config
@@ -236,14 +245,13 @@ pub async fn may_write(
     if !same || !granted(built, edge.controller.requests().authority.as_ref()) {
         return Err(refused("writes to this controller aren't granted now"));
     }
-    let now = current_requests(edge).await?;
     if !granted(built, now.authority.as_ref()) {
         return Err(refused("core no longer grants writes to this controller"));
     }
     if write.is_some_and(|w| !now.writes.contains(w)) {
         return Err(refused("core no longer asks for this write"));
     }
-    Ok(())
+    Ok(now)
 }
 
 /// Core's controller requests as its manifest has them now, fetched for a write about to go
@@ -745,9 +753,12 @@ impl Worker {
             generation: cfg.generation.clone(),
             now: jiff::Timestamp::now().as_second(),
         };
-        let store = StateStore(Arc::clone(&self.edge), cfg.clone());
+        let store = StateStore(Arc::clone(&self.edge), cfg.clone(), req);
         let out = nat::reconcile(&client, &ctx, &req.nat, &req.nat_rules, &st.unifi_nat, &store).await;
         self.set_nat_condition(&out.results, &out.rules);
+        let new_reservation = out.rules.values().any(|r| {
+            r.state == RuleState::Creating && !st.applied.controller_nat_rules.contains_key(&r.marker)
+        });
         let (results, rules) = (out.results, out.rules);
         if let Err(e) = self
             .edge
@@ -759,6 +770,9 @@ impl Worker {
             .await
         {
             tracing::warn!("writing state.json: {}", crate::diag::cap_chain(&e));
+        }
+        if new_reservation {
+            self.edge.heartbeat_now.notify_one();
         }
         self.nat_seen = Some((req.nat.clone(), req.nat_rules.clone(), req.authority.clone()));
         let every = Duration::from_secs(u64::from(cfg.refresh_s)).max(self.t.min_refresh);
@@ -1339,10 +1353,20 @@ fn encode_json<T: serde::Serialize>(v: &T) -> std::io::Result<Bytes> {
 
 /// The NAT rules core hasn't acknowledged, in `state.json`.
 /// `state.json`, and the controller the pass was started for ([`may_write`]).
-struct StateStore(Arc<Edge>, ControllerConfig);
+struct StateStore<'a>(Arc<Edge>, ControllerConfig, &'a ControllerRequests);
 
 #[async_trait::async_trait]
-impl nat::Store for StateStore {
+impl nat::Store for StateStore<'_> {
+    fn reserved(&self, rule: &NatRule) -> bool {
+        self.2.nat_rules.iter().any(|r| {
+            r.marker == rule.marker
+                && r.key == rule.key
+                && r.generation == rule.generation
+                && !r.remove
+                && r.rule_id.is_none()
+        })
+    }
+
     async fn save(&self, local: &BTreeMap<String, NatRule>) -> Result<(), String> {
         let local = local.clone();
         self.0
@@ -1353,7 +1377,14 @@ impl nat::Store for StateStore {
     }
 
     async fn may_write(&self) -> Result<(), ControllerError> {
-        may_write(&self.0, &self.1, None).await
+        let now = confirmed_requests(&self.0, &self.1, None).await?;
+        if now.nat != self.2.nat || now.nat_rules != self.2.nat_rules {
+            return Err(ControllerError::new(
+                code::UNCONFIRMED,
+                "Core changed the redirect requests",
+            ));
+        }
+        Ok(())
     }
 }
 

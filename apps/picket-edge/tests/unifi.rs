@@ -2096,6 +2096,10 @@ mod nat_rules {
 
     #[async_trait::async_trait]
     impl nat::Store for Mem {
+        fn reserved(&self, _: &NatRule) -> bool {
+            true // Simulate immediate confirmation in the standalone reconciler tests.
+        }
+
         async fn save(&self, local: &BTreeMap<String, NatRule>) -> Result<(), String> {
             if self.3.lock().unwrap().pop_front() == Some(true) {
                 return Err("disk full".into());
@@ -2226,6 +2230,46 @@ mod nat_rules {
         let mut s = site("s1", "default", "admin");
         s.nat = Some(rules);
         Fixture::start(vec![s], Duration::ZERO).await
+    }
+
+    #[tokio::test]
+    async fn core_knows_the_marker_before_a_redirect_is_created() {
+        let core = MockCore::start().await;
+        let d = dirs();
+        let f = with_nat(vec![]).await;
+        let (r, env) = designated(&core, &d, &f, true, tuning(&d)).await;
+        let mut intent = managed("k4", "192.0.2.1:5353");
+        intent.generation = "gen1".into();
+        let serve = |known: &[NatRule]| {
+            let m = core.set_config(&doc(json!({
+                "secrets": {"id": env},
+                "unifi": {"controller": f.config(&["s1"], true)},
+                "controller_authority": grant(true),
+                "controller_nat": [intent],
+                "controller_nat_rules": known,
+            })));
+            core.changed(&m);
+        };
+        serve(&[]);
+        let state = || {
+            r.edge
+                .state
+                .get()
+                .applied
+                .controller_nat_rules
+                .values()
+                .next()
+                .cloned()
+        };
+        assert!(wait_until(T, || state().is_some_and(|v| v.state == RuleState::Creating)).await);
+        let rec = state().unwrap();
+        assert!(rec.rule_id.is_none());
+        assert_eq!(count(&f, Method::POST), 0);
+        serve(std::slice::from_ref(&rec));
+        assert!(wait_until(T, || state().is_some_and(|v| v.state == RuleState::Owned)).await);
+        assert_eq!(state().unwrap().marker, rec.marker);
+        assert_eq!(count(&f, Method::POST), 1);
+        r.shutdown().await;
     }
 
     fn rules(f: &Fixture) -> Vec<Value> {
