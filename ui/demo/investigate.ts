@@ -10,6 +10,7 @@
 // holding the list are built again for. Explain is seeded with a block, an allow, an exception, a
 // replaced answer and a name in a lookup's scope, so Check a name has each case to show.
 import type { Alert, LogRecord } from "../src/api/types";
+import { captureQueries } from "./unifi";
 import { LISTED, areaOfKind, compareKeyDesc, hex, iso, logCursorKey, observeDemoLogs, pageByKey, type DemoBundle, type DemoState } from "./seed";
 import { getEvidencePerAlert, onEvidenceCapChange } from "./system";
 
@@ -213,7 +214,7 @@ function seedInvestigate(s: DemoState, now: number): Investigate {
     }) as Alert;
 
   // A name a device reached that a list has blocked since: the alert that offers "Add to manual block feed".
-  const answered = addRecords(s, now, { device: "kids-console", qname: "telemetry.badcdn.example", decision: "allow", minutesAgo: [95, 170] });
+  const answered = addRecords(s, now, { device: "kids-console", qname: "telemetry.badcdn.example", decision: "allow", minutesAgo: [24 * 60 + 10, 48 * 60 + 10] });
   // The answers the DNSSEC audit checked.
   addRecords(s, now, { device: "emma-tablet", qname: "www.dnssec-failed.example", decision: "allow", minutesAgo: [52, 58] });
   s.alerts.push(
@@ -225,10 +226,10 @@ function seedInvestigate(s: DemoState, now: number): Investigate {
         title: "kids-console reached telemetry.badcdn.example, which a feed lists since",
         edge: "e-home",
         count: 2,
-        details: { by: "feed", source_addr: "192.168.1.150", device: "kids-console", domain: "telemetry.badcdn.example", name: "telemetry.badcdn.example", edge: "e-home", profile: "kids", feeds: [{ category: "security", feed: "hagezi-tif" }], record: answered[0].id },
+        details: { by: "feed", answered_at: answered[1].ts, source_addr: answered[1].source_addr, device: "kids-console", domain: "telemetry.badcdn.example", name: "telemetry.badcdn.example", edge: "e-home", profile: "kids", feeds: [{ category: "security", feed: "hagezi-tif" }], record: answered[1].id },
       },
-      3 * HOUR,
-      95 * MIN,
+      10 * MIN,
+      10 * MIN,
     ),
     alert(
       {
@@ -294,14 +295,21 @@ function seedInvestigate(s: DemoState, now: number): Investigate {
     alert({ kind: "bundle_guardrail", severity: "info", title: "Bundle Kids: video and social blocks 2 names on the list of widely used sites", bundle: "block-kids", state: "resolved", details: { warning: "top_sites", count: 2 } }, 52 * HOUR, 50 * HOUR),
   );
 
-  // History holds one row per raise, as core's does while an alert has few of them. An alert about
-  // requests was raised once for each request it copies, at that request's time.
+  captureQueries(s);
+  // A live block is raised at query time. The replay alert is raised when the feed changes.
   const history = new Map<number, HistoryRow[]>();
   for (const a of s.alerts) {
     const traffic = a.kind === "category_blocked" || a.kind === "category_answered";
-    const copied = traffic && a.state === "open" ? copiesOf(s, a, HOUR).map((r) => Date.parse(r.ts)).sort((x, y) => x - y) : [];
+    const records = traffic && a.state === "open" ? copiesOf(s, a, HOUR).sort((x, y) => x.ts.localeCompare(y.ts)) : [];
+    const copied = records.map(r => Date.parse(r.ts));
+    const context = records.length ? s.unifi.contexts.get(records[0].id) : undefined;
+    if (context) {
+      s.unifi.alerts.set(a.id, context);
+      a.details = { ...a.details as Rec, answered_at: context.at, record: context.record, device_key: context.device_key,
+        assignment: context.assignment, network: context.network, mac: context.mac, selected: context.selected };
+    }
     let raises: number[];
-    if (copied.length > 0) {
+    if (copied.length > 0 && a.kind !== "category_answered") {
       raises = copied;
       a.count = copied.length;
       a.first_seen = iso(copied[0]);
@@ -495,7 +503,9 @@ function matchesAlertRule(a: Alert, r: LogRecord): boolean {
 /** Backfill rule: scopes initial seeding/re-targeted alert backfill to the alert's window. */
 function matchesAlertBackfill(a: Alert, r: LogRecord, slackMs = 0): boolean {
   if (!matchesAlertRule(a, r)) return false;
-  const since = Date.parse(a.first_seen) - slackMs;
+  // A later feed verdict can refer to answers that predate the alert.
+  const answeredAt = (a.details as Rec | null)?.answered_at;
+  const since = Date.parse(a.kind === "category_answered" && typeof answeredAt === "string" ? answeredAt : a.first_seen) - slackMs;
   return Number.isNaN(since) || Date.parse(r.ts) >= since;
 }
 
@@ -828,7 +838,7 @@ export function withInvestigate(inner: Inner): Inner {
       }
       const a = s.alerts.find((x) => String(x.id) === seg[1]);
       if (!a) return refuse(404, "not_found", "no such alert");
-      if (method === "GET" && seg.length === 2) return ok({ alert: a, history: inv.history.get(a.id) ?? [] });
+      if (method === "GET" && seg.length === 2) return ok({ alert: a, device_context: s.unifi.alerts.get(a.id), history: inv.history.get(a.id) ?? [] });
       if (method === "GET" && seg[2] === "evidence") return ok(evidence(inv, s, a, q));
       if (method === "POST" && seg[2] === "resolve") {
         if (a.state === "open") {

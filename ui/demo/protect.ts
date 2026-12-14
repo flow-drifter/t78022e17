@@ -219,6 +219,7 @@ export function protect(s: DemoState, method: string, path: string, seg: string[
     return ok({ id: seg[1], entity: after, warnings: [] });
   }
   if (method === "DELETE") {
+    if (s.unifi.bindings.some(b => b.profile === seg[1])) return { status: 409, body: { error: { code: "conflict", message: "The profile has UniFi assignments." } } };
     if (before.system) return { status: 409, body: { error: { code: "conflict", message: "a system profile cannot be deleted" } } };
     // Core refuses a change that leaves a reference to nothing.
     const named = [

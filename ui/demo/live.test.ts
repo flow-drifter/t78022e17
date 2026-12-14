@@ -204,7 +204,11 @@ describe("the demo's devices", () => {
     const state = seed({ ...wave5, ...core }, now);
     const get = (path: string) => handle(state, "GET", path, new URLSearchParams(), undefined, now);
     const { items } = get("/devices").body as { items: { key: string; configured: unknown }[] };
-    expect(items.find((d) => d.key === "emma-tablet")?.configured).toMatchObject({ profile: "kids", client: "emma-tablet" });
+    expect(items.find((d) => d.key === "emma-tablet")?.configured).toEqual({ reason: "unifi_assignment" });
+    expect(get("/devices/emma-tablet/protection").body).toMatchObject({
+      observed: [{ profile: "kids", selected: "group_profile" }],
+    });
+    expect(items).toContainEqual(expect.objectContaining({ configured: expect.objectContaining({ client: "office-printers" }) }));
     for (const d of items) {
       expect(get(`/devices/${encodeURIComponent(d.key)}`).body).toEqual(d);
       expect((get(`/devices/${encodeURIComponent(d.key)}/protection`).body as { configured: unknown }).configured).toEqual(d.configured);

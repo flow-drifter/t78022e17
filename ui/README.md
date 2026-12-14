@@ -267,3 +267,23 @@ mocked as intents, resolved from those captured layers, in `src/test/lookup-core
 and feeds (#70) in `src/test/feed-core.ts`, from this release's defaults, the captured download
 modules and the feed presets. Tests of the "not available yet" mechanism register
 endpoints and series for themselves (`src/test/registry.ts`).
+
+## Explore UniFi in the demo
+
+Run `npm run demo` from `ui/`. The demo simulates the controller and keeps
+edits in memory until the server restarts. Use sample values only.
+
+- In **Client Devices**, compare the workstation and VMs on port 7 with
+  the Kids console on port 5. The Family laptop has conflicting groups.
+  Remove Work to see the effect on its DNS access.
+- In **Alerts**, open the security alert for the console and
+  `telemetry.badcdn.example`. Its first matching query was 48 hours before
+  the alert. The console was still on port 7 with the VMs.
+- In **Networks**, try assigning a profile to Lab, preview the affected
+  sensor, then check the Home network's IPv4 and IPv6 results.
+- In **UniFi Devices**, compare the new access point awaiting adoption
+  with the gateway's tag and destination checks.
+- In **Profiles**, inspect Default on both edges. Cabin is offline and
+  has not confirmed activation. Office is a standalone edge.
+- In **Controller settings**, turn writes off to try read-only access.
+  Demo writes simulate immediate verification. They never reach UniFi.

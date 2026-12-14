@@ -140,7 +140,7 @@ export function demoRetentionH(s: DemoState): number {
  */
 export const DEMO_SECRETS = [
   "github_token",
-  "old_api_key",
+  "unifi_key",
   "quad9_key",
   "proxy-user",
   "proxy-password",
@@ -367,7 +367,7 @@ export function withSystem(inner: Inner): Inner {
         return ok(page(items));
       }
       if (path === "/config/issues") {
-        return ok(page([{ severity: "warning", entity: "profile", id: "guests", field: null, code: "unused", message: "no client entry uses this profile, so it filters nothing" }]));
+        return ok(page([]));
       }
       if (path === "/jobs") return ok({ snapshot_epoch: "demo-jobs-epoch", snapshot_seq: 1, light_depth: 2, light_dropped: 0, heavy_depth: 1, heavy_dropped: 0, heavy_completed: 214, heavy_failed: 1, heavy_running: `${RUNNING_JOB.kind}:${RUNNING_JOB.target}` });
       if (path === "/dnssec/queue") return ok({ items: [], depth: 6, crosscheck_depth: 0, crosscheck_items: [] });
@@ -430,6 +430,7 @@ export function withSystem(inner: Inner): Inner {
       }
       if (method === "DELETE") {
         if (at < 0) return refuse(404, "not_found", "no such secret");
+        if (s.unifi.controller?.api_key_secret === name) return refuse(409, "conflict", "The controller uses this secret.");
         const providers = inner(s, "GET", "/feed-providers", new URLSearchParams(), undefined, now).body as { items?: Rec[] } | undefined;
         const user = (providers?.items ?? []).map(tokenOf(s)).find((p) => refs([p.config, p.trigger]).has(name));
         if (user) return refuse(409, "conflict", `feed provider ${String(user.id)} refers to the secret ${name}`);

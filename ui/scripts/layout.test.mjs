@@ -72,11 +72,14 @@ async function checkFieldRows(surface, expected, width, state) {
 }
 
 test("side-by-side fields align their labels and controls and stack on phones", async t => {
+  // Query preview is available on standalone edges only.
+  const devices = await (await fetch(new URL("/api/ui/v1/devices", baseURL))).json();
+  const printer = devices.items.find(d => d.client === "office-printers");
   const forms = [
     { path: "/sqs-queues", button: "New queue", name: "New SQS queue", pairs: [["Name", "ID"]] },
     { path: "/proxies", button: "New proxy", name: "New proxy", pairs: [["Name", "ID"], ["Protocol", "Proxy address"]] },
     { path: "/new/upstream", name: "New upstream", pairs: [["IP address", "Port"]] },
-    { path: "/devices/emma-tablet", button: "Preview a query", name: "Preview a query", pairs: [["Edge", "Device"], ["Source address", "Name"], ["Query type", "Compare with"]] },
+    { path: "/devices/" + encodeURIComponent(printer.key), button: "Preview a query", name: "Preview a query", pairs: [["Edge", "Device"], ["Source address", "Name"], ["Query type", "Compare with"]] },
   ];
   for (const width of [1440, 640, 390]) {
     const page = await browser.newPage({ baseURL, isMobile: width === 390, viewport: { width, height: 900 } });
@@ -826,4 +829,30 @@ test("the lookup provider edge selector and Theme leave the page scrollbar usabl
   await page.keyboard.press("Enter");
   await edge.and(page.locator(":focus")).waitFor();
   assert.equal(await edge.innerText(), "Only the edge Home gateway");
+});
+
+test("UniFi demo shows the moved console at its current port and keeps the earlier port with the alert", async t => {
+  const page = await browser.newPage({ baseURL });
+  t.after(() => page.close());
+  await open(page, "/client-devices");
+  const consoleRow = page.getByRole("button", { name: "Kids console", exact: true });
+  await consoleRow.click();
+  await page.getByText(/Office switch · Port 5 · Living room/).filter({ visible: true }).first().waitFor();
+  const { items } = await (await page.request.get("/api/ui/v1/alerts")).json();
+  const replay = items.find(a => a.kind === "category_answered" && a.details.device === "kids-console");
+  await open(page, "/alerts/" + replay.id);
+  const context = page.getByRole("region", { name: "Device at the first matching query" });
+  await context.getByText(/Port 7 · Office desk/).first().waitFor();
+  await context.getByText("Build VM", { exact: true }).waitFor();
+  const icon = context.locator("img");
+  await icon.evaluate(el => el.decode());
+  assert.ok((await icon.getAttribute("src")).startsWith("/api/ui/v1/unifi/icons/"));
+
+  await open(page, "/unifi-devices");
+  await page.getByRole("button", { name: "Home gateway", exact: true }).click();
+  await page.getByText(/Gateway preflight · monitoring/).waitFor();
+  await open(page, "/networks");
+  await page.getByRole("button", { name: "Home", exact: true }).click();
+  await page.getByText(/Last DNS check · redirect/).waitFor();
+  await page.getByText(/Last DNS check · reject/).waitFor();
 });

@@ -30,10 +30,15 @@ function readBody(req: IncomingMessage): Promise<unknown> {
   });
 }
 
-function middleware(state: DemoState) {
+function middleware(state: DemoState, icon: Buffer, iconId: string) {
   return (req: IncomingMessage, res: ServerResponse, next: () => void) => {
     const protocol = "encrypted" in req.socket && req.socket.encrypted ? "https" : "http";
     const url = new URL(req.url ?? "/", `${protocol}://${req.headers.host ?? "demo.invalid"}`);
+    if (url.pathname === PREFIX + "/unifi/icons/" + iconId) {
+      res.setHeader("content-type", "image/png");
+      res.setHeader("cache-control", "private, max-age=3600");
+      return void res.end(icon);
+    }
     // The LAN CA root, which core serves outside the UI API.
     const root = rootFile(state, url.pathname);
     if (root) {
@@ -100,18 +105,20 @@ export function picketDemo(): Plugin {
     // Core's catalogue of alert kinds (each kind's area, what it is raised from, whether it keeps evidence), as a real core answered it.
     "/alert-kinds": JSON.parse(readFileSync(path.resolve(__dirname, "../src/test/fixtures/alert-kinds.json"), "utf8")) as unknown,
   };
-  const state = seed(fixtures);
+  const icon = readFileSync(path.resolve(__dirname, "console.png"));
+  const iconId = createHash("sha256").update(icon).digest("hex");
+  const state = seed(fixtures, Date.now(), iconId);
   // The archives `npm run package` leaves in browser-extension/dist, when there are any.
   const dist = path.resolve(__dirname, "../../browser-extension/dist");
   state.extension = () => packagedBuilds(dist);
   return {
     name: "picket-demo",
     configureServer(server) {
-      server.middlewares.use(middleware(state));
+      server.middlewares.use(middleware(state, icon, iconId));
       server.httpServer?.on("upgrade", acceptEvents);
     },
     configurePreviewServer(server) {
-      server.middlewares.use(middleware(state));
+      server.middlewares.use(middleware(state, icon, iconId));
       server.httpServer?.on("upgrade", acceptEvents);
     },
   };

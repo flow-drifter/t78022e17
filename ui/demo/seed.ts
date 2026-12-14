@@ -4,6 +4,7 @@
 // moment the demo starts, so ranges and "last seen" read naturally.
 import type { Alert, BundleDef, ClientDef, EdgeView, FeedDef, LogRecord, ProfileDef, SeenDevice } from "../src/api/types";
 import { placeholderBuilds, type DemoBuild } from "./extension";
+import { seedUniFi, homePolicies } from "./unifi";
 import { initInvestigate } from "./investigate";
 
 /** Deterministic descending comparison for keyset pagination in the demo adapter. */
@@ -65,6 +66,7 @@ export interface DemoBundle {
 export interface DemoState {
   startedAt: number;
   fixtures: Fixtures;
+  unifi: ReturnType<typeof seedUniFi>;
   edges: DemoEdge[];
   profiles: ProfileDef[];
   clients: ClientDef[];
@@ -225,14 +227,6 @@ function edge(template: EdgeView, id: string, name: string, platform: "unifi" | 
   };
 }
 
-/** What an edge's own settings cover, by interface name: the destination firewall and, on UniFi, the port-53 redirect. */
-function covers(fw: [string, "enforce" | "monitor" | "off"][], redirect: string[] | null): Partial<EdgeView> {
-  return {
-    firewall: { ack_wait_ms: 20, interfaces: fw.map(([name, mode]) => ({ name, mode })) },
-    unifi: { redirect: redirect ? { interfaces: redirect, ipv6: true } : null },
-  } as Partial<EdgeView>;
-}
-
 function profile(template: ProfileDef, over: Partial<ProfileDef>): ProfileDef {
   return { ...template, ...over };
 }
@@ -241,7 +235,7 @@ function feed(template: FeedDef, id: string, name: string, provider: string | nu
   return { ...template, id, name, provider, category, system: false, safety_check_against: null, rule_policy: provider ? { redirects: null, client_rules: null, browser_changes: null } : template.rule_policy, file: provider ? `adblock/${id.replace(`${provider}-`, "")}.txt` : null } as FeedDef;
 }
 
-export function seed(fixtures: Fixtures, now = Date.now()): DemoState {
+export function seed(fixtures: Fixtures, now = Date.now(), consoleIcon?: string): DemoState {
   const items = <T>(path: string) => (fixtures[path] as { items: T[] }).items;
   const edgeT = items<EdgeView>("/edges")[0];
   const profileT = items<ProfileDef>("/profiles")[0];
@@ -249,11 +243,12 @@ export function seed(fixtures: Fixtures, now = Date.now()): DemoState {
   const bundleDefs = items<BundleDef>("/bundles");
 
   const edges = [
-    // Home's firewall covers a network it no longer reports (br40).
-    // Its firewall lets everyone reach the NAS and printers, and doesn't check the IoT devices.
-    edge(edgeT, "e-home", "Home gateway", "unifi", true, now - 20_000, covers([["br0", "enforce"], ["br20", "monitor"], ["br40", "monitor"]], ["br0", "br20"])),
-    edge(edgeT, "e-office", "Office", "debian", true, now - 35_000, covers([["eth0", "monitor"]], null)),
-    edge(edgeT, "e-cabin", "Cabin", "unifi", false, now - 3 * HOUR - 12 * MIN, covers([["br0", "enforce"]], ["br0"])),
+    edge(edgeT, "e-home", "Home gateway", "unifi", true, now - 20_000, {
+      firewall: { ack_wait_ms: 20, interfaces: [] },
+      unifi: { site: "home", gateway: { mode: "monitor" }, networks: structuredClone(homePolicies) },
+    }),
+    edge(edgeT, "e-office", "Office", "debian", true, now - 35_000, { firewall: { ack_wait_ms: 20, interfaces: [{ name: "eth0", mode: "monitor" }] } }),
+    edge(edgeT, "e-cabin", "Cabin", "unifi", false, now - 3 * HOUR - 12 * MIN, { unifi: { site: "cabin" }, firewall: { interfaces: [], ack_wait_ms: 20 } }),
   ];
 
   const profiles = [
@@ -431,7 +426,7 @@ export function seed(fixtures: Fixtures, now = Date.now()): DemoState {
   // The offline edge missed the last change: core names it, the edge has not applied it.
   config["e-cabin"] = { id: hex("config:1"), namedAt: now - 2 * HOUR, activeAt: null };
 
-  const state: DemoState = { startedAt: now, fixtures, edges, profiles, clients, bundles, feeds, devices, logs, alerts, defaultProfile: "default", config, configSeq: 1, extension: placeholderBuilds };
+  const state: DemoState = { startedAt: now, fixtures, unifi: seedUniFi(devices, now, consoleIcon), edges, profiles, clients, bundles, feeds, devices, logs, alerts, defaultProfile: "default", config, configSeq: 1, extension: placeholderBuilds };
   attachLogWatcher(state);
   initInvestigate(state, now);
   return state;

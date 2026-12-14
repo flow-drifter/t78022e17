@@ -3,6 +3,7 @@
 // bundle's feeds) and lets them travel to the edges over a few seconds, the way a real save is
 // built, published and applied. Everything else is answered from core's captured fixtures.
 import type { BundleDef, ClientDef, LogRecord } from "../src/api/types";
+import type { Protection } from "../src/api/schema";
 import { withInvestigate } from "./investigate";
 import { withNetwork } from "./network";
 import { lists, safetyChecks } from "./lists";
@@ -11,6 +12,7 @@ import { withSession } from "./session";
 import { demoRetentionH, withClientRevisions, withRevisions, withSettingsVersion, withSystem } from "./system";
 import { LISTED, hex, iso, logCursorKey, pageByKey, type DemoBundle, type DemoState } from "./seed";
 import { rolloutFromNamed, rolloutItem } from "../src/test/rollout";
+import { uniFi } from "./unifi";
 import { deviceAnswers, type EntryFor } from "../src/test/device-answers";
 import { resolveLayers } from "../src/test/layers";
 import { intents } from "./intents";
@@ -177,7 +179,11 @@ function edgeStatus(s: DemoState, id: string, template: Record<string, unknown>)
     })),
     { kind: "config", target: "", id: c.id, named_at: iso(c.namedAt), active_at: c.activeAt === null ? null : iso(c.activeAt), lag_s: 4 },
   ];
-  return { ...template, edge: id, name: e.def.name, online: e.online, last_seen: iso(e.online ? Date.now() - 15_000 : e.lastSeen), config: c.id, config_published_at: iso(c.namedAt), named, rollout: rolloutFromNamed(named, e.online) };
+  const mode = e.def.unifi?.gateway?.mode;
+  const state = mode === "enforce" ? "enforcing" : mode === "monitor" ? "monitoring" : "off";
+  const gateway = mode && { mode, state, uplinks: ["WAN"], reasons: [],
+    families: ["ipv4", "ipv6"].map(family => ({ family, state, misses: 0 })) };
+  return { ...template, gateway, edge: id, name: e.def.name, online: e.online, last_seen: iso(e.online ? Date.now() - 15_000 : e.lastSeen), config: c.id, config_published_at: iso(c.namedAt), named, rollout: rolloutFromNamed(named, e.online) };
 }
 
 function edgeView(e: DemoState["edges"][number], s: DemoState) {
@@ -192,6 +198,7 @@ function detailOf(s: DemoState, r: LogRecord) {
   const trials = wouldBlocks(s, r);
   return {
     ...r,
+    device_context: s.unifi.contexts.get(r.id),
     answer: null,
     attribution: blocked
       ? {
@@ -339,6 +346,8 @@ function rest(s: DemoState, method: string, rawPath: string, q: URLSearchParams,
   const seg = path.split("/").filter(Boolean).map(decodeURIComponent);
   const items = <T>(p: string) => (s.fixtures[p] as { items: T[] }).items;
 
+  if (seg[0] === "unifi") return uniFi(s, method, seg, q, body, now);
+
   // Profiles, trials and the change journal (demo/protect.ts).
   const protection = protect(s, method, path, seg, q, body, now, () => publishConfig(s, now));
   if (protection) return protection;
@@ -392,15 +401,30 @@ function rest(s: DemoState, method: string, rawPath: string, q: URLSearchParams,
     }
     // What each device gets is core's (`configured`, a device's protection, a profile's reach: A-4).
     const lookup = (p: string): unknown => (p === "/clients" ? { items: s.clients } : p === "/settings" ? { settings: { default_profile: s.defaultProfile } } : p === "/devices" ? { items: devices() } : undefined);
-    const devices = () => s.devices.map((d) => ({ ...d, configured: configuredFor(d, lookup) }));
+    const devices = () => s.devices.map((d) => s.edges.some(e => e.def.id === d.edge && e.def.unifi?.site)
+      ? { ...d, client: null, configured: { reason: "unifi_assignment" } }
+      : { ...d, configured: configuredFor(d, lookup) });
     if (path === "/devices") {
       const items = devices();
       return ok({ items, total: items.length, complete: true, next_cursor: null });
     }
     const device = deviceAnswer(path, lookup);
     if (device !== undefined) return device ? ok(device) : notFound("device");
-    const protection = protectionAnswer(path, lookup) ?? reachAnswer(path, lookup);
-    if (protection !== undefined) return ok(protection);
+    const protection = protectionAnswer(path, lookup) as Protection | undefined;
+    if (protection?.configured.reason === "unifi_assignment") {
+      // Use the policy on the retained queries even after the operator edits a group.
+      protection.observed = [];
+      for (const r of s.logs) {
+        if (r.device !== protection.device || r.ts < protection.range.from) continue;
+        const row = protection.observed.find(o => o.edge === r.edge && o.listener === r.listener &&
+          o.profile === r.profile && o.selected === r.selected);
+        if (row) row.queries++;
+        else protection.observed.push({ edge: r.edge, listener: r.listener, profile: r.profile, selected: r.selected, queries: 1, last_seen: r.ts });
+      }
+    }
+    if (protection) return ok(protection);
+    const reach = reachAnswer(path, lookup);
+    if (reach !== undefined) return ok(reach);
     if (path === "/feeds") return ok(page(s.feeds));
     if (seg[0] === "feeds" && seg.length === 2) {
       const f = s.feeds.find((x) => x.id === seg[1]);
