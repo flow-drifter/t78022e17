@@ -108,6 +108,20 @@ impl Paired {
         }
     }
 
+    /// The pairing once a manifest names the lease with `config` while `active` runs. Until
+    /// `config` runs, the running one keeps granting if it did: it may still be `next`, when
+    /// pairing with it alone couldn't be saved.
+    fn offered(&self, config: &str, active: Option<&str>) -> Self {
+        if active == Some(config) {
+            return Self::with(config);
+        }
+        let running = active.filter(|_| self.grants_under(active));
+        Self {
+            config: running.map(str::to_owned).or_else(|| self.config.clone()),
+            next: Some(config.to_owned()),
+        }
+    }
+
     /// Whether a lease paired so may grant under the config `active`.
     pub fn grants_under(&self, active: Option<&str>) -> bool {
         active.is_some() && (self.config.as_deref() == active || self.next.as_deref() == active)
@@ -409,21 +423,7 @@ pub async fn converge(
         if lease.observed_at < h.lease.observed_at {
             return Err(anyhow!("the manifest's lease is older than the one held"));
         }
-        let paired = if runs {
-            Paired::with(offer.config)
-        } else {
-            // The running config may still be the stored `next`, when pairing with it alone
-            // couldn't be saved.
-            let granting = h.paired.grants_under(active.as_deref());
-            Paired {
-                config: if granting {
-                    active.clone()
-                } else {
-                    h.paired.config.clone()
-                },
-                next: Some(offer.config.to_owned()),
-            }
-        };
+        let paired = h.paired.offered(offer.config, active.as_deref());
         // Against what is stored too: a save that failed is made again.
         let stored = edge.state.get().unifi_assignment.as_ref() == Some(lease);
         if !stored || h.lease != *lease || h.paired != paired {
@@ -921,6 +921,22 @@ mod tests {
             }),
         );
         assert_eq!(s.unifi_clock_floor.unwrap().at, 1000);
+    }
+
+    /// The running config keeps granting when another is offered, even if pairing with it alone was
+    /// never saved; one the lease wasn't paired with gains nothing.
+    #[test]
+    fn an_offer_keeps_the_running_configs_pairing() {
+        let held = Paired {
+            config: Some("a".into()),
+            next: Some("b".into()),
+        };
+        assert_eq!(held.offered("b", Some("b")), Paired::with("b"));
+        let p = held.offered("c", Some("b"));
+        assert!(p.grants_under(Some("b")) && p.grants_under(Some("c")));
+        assert!(!p.grants_under(Some("a")));
+        let p = held.offered("c", Some("x"));
+        assert!(!p.grants_under(Some("x")) && p.grants_under(Some("a")));
     }
 
     /// A lease grants under the config it was paired with, and under the one a later manifest
