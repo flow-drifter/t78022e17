@@ -1011,7 +1011,7 @@ mod tests {
         ];
         let at = |gateway: &str| {
             let link = Link {
-                interface: "br".into(),
+                interface: "br10".into(),
                 gateways: vec![gateway.parse().unwrap()],
             };
             target(&c, &l, &link, Family::Ipv4).map(|t| t.to_string())
