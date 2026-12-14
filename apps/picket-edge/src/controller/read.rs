@@ -398,6 +398,12 @@ pub fn is_gateway(kind: &str) -> bool {
     matches!(kind, "ugw" | "udm" | "uxg")
 }
 
+/// Whether a device is online: `1` is connected, and `5` is provisioning, which every UniFi
+/// setting change causes for a few seconds while the device keeps working and reporting.
+fn is_online(state: Option<i64>) -> bool {
+    matches!(state, Some(1 | 5))
+}
+
 /// One site's lists as read.
 #[derive(Debug, Default)]
 pub struct SiteLists {
@@ -470,7 +476,7 @@ fn site_devices(l: &SiteLists) -> Result<(Vec<DeviceInfo>, bool), ControllerErro
                 Some(false) => Adoption::Pending,
                 None => Adoption::Unknown,
             },
-            connected: d.state == Some(1),
+            connected: is_online(d.state),
             is_gateway: is_gateway(&d.kind)
                 && d.is_access_point != Some(true)
                 && d.device_mode_override.as_deref() != Some("mesh"),
@@ -487,7 +493,7 @@ fn site_devices(l: &SiteLists) -> Result<(Vec<DeviceInfo>, bool), ControllerErro
     // override it with a unique live LLDP match on that same parent.
     let mut ports = BTreeMap::new();
     for d in &l.devices {
-        if d.state != Some(1) {
+        if !is_online(d.state) {
             continue;
         }
         let parent = need_mac("device", &d.mac)?;
@@ -960,6 +966,29 @@ mod tests {
         assert_eq!(devices.iter().filter(|d| d.is_gateway).count(), 1);
         assert!(devices[0].is_gateway);
         assert_eq!(devices[1].uplink.port, Some(8));
+    }
+
+    #[test]
+    fn a_provisioning_switch_stays_connected_and_keeps_its_live_ports() {
+        let read = |state: i64| {
+            let devices = serde_json::from_value(serde_json::json!([
+                {"mac":"02:00:00:00:00:11","type":"udm","state":state,
+                 "lldp_table":[{"chassis_id":"02:00:00:00:00:12","is_wired":true,"local_port_idx":8}],
+                 "port_table":[{"port_idx":8,"up":true,"is_uplink":false}]},
+                {"mac":"02:00:00:00:00:12","type":"uap","state":1,
+                 "uplink":{"uplink_mac":"02:00:00:00:00:11","uplink_remote_port":7}}
+            ]))
+            .unwrap();
+            let (devices, _) = site_devices(&SiteLists {
+                devices,
+                ..Default::default()
+            })
+            .unwrap();
+            (devices[0].connected, devices[1].uplink.port)
+        };
+        assert_eq!(read(1), (true, Some(8)));
+        assert_eq!(read(5), (true, Some(8)), "provisioning");
+        assert_eq!(read(0), (false, Some(7)), "offline");
     }
 
     #[test]
