@@ -443,7 +443,11 @@ impl Env {
                 "extension",
             )
             .await
-            .map(|v| v[0].allow_id.clone())
+            .map(|v| {
+                // The reply lists every allow of the device; the one made here says how soon to retry.
+                let own = v.iter().find(|a| a.retry_after_s.is_some());
+                own.expect("the allow made").allow_id.clone()
+            })
             .map_err(|r| format!("{r:?}"))
     }
 
@@ -1118,6 +1122,8 @@ async fn an_earlier_lease_end_holds_before_it_is_saved() {
     mode(before);
     assert!(early, "{:?}", ends());
     assert_ne!(unsaved, Some(now + 600));
+    // The next round saves it.
+    edge.fetch_now.notify_one();
     assert!(wait_until(T, || stored() == Some(now + 600)).await, "saved later");
     env.r.shutdown().await;
 }
