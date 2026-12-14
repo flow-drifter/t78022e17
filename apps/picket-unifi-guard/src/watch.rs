@@ -9,8 +9,8 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 
-use crate::config::load_config;
-use crate::iptables::{active_backstop_snat_sources, detect_local_gateway_ipv4s};
+use crate::config::{GuardConfig, load_config, resolve_uids};
+use crate::iptables::{active_backstop_snat_sources, detect_local_gateway_ipv4s, nat_exemption_active};
 use crate::unifi::{
     GroupSyncOutcome, HttpUnifiClient, acquire_controller_lock, read_api_key, sync_gateway_ip_group,
 };
@@ -76,8 +76,16 @@ pub fn is_relevant_address_event(line: &str) -> bool {
         .any(|w| w[0] == "scope" && matches!(w[1], "host" | "link"))
 }
 
-/// Pure decision helper: returns true iff local gateway IPv4 addresses are missing from the active
-/// Layer 2 SNAT ipset or changed (e.g. a retired WAN/VLAN IP disappeared) since our last sync.
+/// Returns true iff an `ip -4 monitor address` stderr line reports a netlink buffer overrun
+/// (`ENOBUFS`), where `iproute2` logs the loss and keeps listening instead of exiting.
+pub fn is_overrun_diagnostic(line: &str) -> bool {
+    let lower = line.to_ascii_lowercase();
+    lower.contains("no buffer space") || lower.contains("enobufs") || lower.contains("overrun")
+}
+
+/// Pure decision helper: returns true iff we have not yet reconciled since startup, local gateway
+/// IPv4 addresses are missing from the active Layer 2 SNAT ipset, or local addresses changed
+/// (e.g. a retired WAN/VLAN IP disappeared) since our last sync.
 pub fn needs_gateway_group_sync(
     local_ips: &BTreeSet<Ipv4Addr>,
     active_snat_sources: &BTreeSet<Ipv4Addr>,
@@ -86,9 +94,10 @@ pub fn needs_gateway_group_sync(
     if local_ips.is_empty() {
         return false;
     }
-    let missing_from_kernel = !local_ips.is_subset(active_snat_sources);
-    let local_changed = last_synced_local.is_some_and(|prev| prev != local_ips);
-    missing_from_kernel || local_changed
+    match last_synced_local {
+        None => true,
+        Some(prev) => prev != local_ips || !local_ips.is_subset(active_snat_sources),
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -224,31 +233,39 @@ impl Drop for ChildGuard {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ControllerSync {
+    Updated,
+    UpToDate,
+    GroupMissing,
+    MissingApiKey,
+    RetryableError,
+}
+
 struct LiveWatchBackend {
     config_path: PathBuf,
     prior_state_path: PathBuf,
+    /// When Layer 2 is unprovisioned (`Gateway IPs` group absent), remember the local IP set we
+    /// already checked so unchanged DHCP renewals do not repeatedly query the controller.
+    group_missing_for: Option<BTreeSet<Ipv4Addr>>,
 }
 
 impl LiveWatchBackend {
-    fn sync_via_controller(
-        &self,
-        cfg: &crate::config::GuardConfig,
-        local_ips: &[Ipv4Addr],
-    ) -> ReconcileStatus {
+    fn sync_via_controller(&self, cfg: &GuardConfig, local_ips: &[Ipv4Addr]) -> ControllerSync {
         let key_path = Path::new(&cfg.backstop.api_key_file);
         match key_path.try_exists() {
-            Ok(false) => return ReconcileStatus::NoChange,
+            Ok(false) => return ControllerSync::MissingApiKey,
             Ok(true) => {}
             Err(err) => {
                 eprintln!("WARNING: watch cannot stat API key {}: {err}", key_path.display());
-                return ReconcileStatus::RetryableError;
+                return ControllerSync::RetryableError;
             }
         }
         let api_key = match read_api_key(key_path) {
             Ok(k) => k,
             Err(err) => {
                 eprintln!("WARNING: watch failed reading API key: {err:#}");
-                return ReconcileStatus::RetryableError;
+                return ControllerSync::RetryableError;
             }
         };
         let mut client =
@@ -256,16 +273,70 @@ impl LiveWatchBackend {
                 Ok(c) => c,
                 Err(err) => {
                     eprintln!("WARNING: watch failed initializing UniFi client: {err:#}");
-                    return ReconcileStatus::RetryableError;
+                    return ControllerSync::RetryableError;
                 }
             };
         match sync_gateway_ip_group(cfg, &mut client, local_ips) {
-            Ok(GroupSyncOutcome::Updated) => ReconcileStatus::Updated,
-            Ok(GroupSyncOutcome::UpToDate | GroupSyncOutcome::GroupMissing) => ReconcileStatus::NoChange,
+            Ok(GroupSyncOutcome::Updated) => ControllerSync::Updated,
+            Ok(GroupSyncOutcome::UpToDate) => ControllerSync::UpToDate,
+            Ok(GroupSyncOutcome::GroupMissing) => ControllerSync::GroupMissing,
             Err(err) => {
                 eprintln!("WARNING: watch failed refreshing UniFi Gateway IPs group: {err:#}");
-                ReconcileStatus::RetryableError
+                ControllerSync::RetryableError
             }
+        }
+    }
+
+    fn apply_locked_sync(
+        &mut self,
+        local_ips: &[Ipv4Addr],
+        local_set: BTreeSet<Ipv4Addr>,
+        last_synced_local: &mut Option<BTreeSet<Ipv4Addr>>,
+    ) -> ReconcileStatus {
+        let _lock = match acquire_controller_lock(&self.prior_state_path) {
+            Ok(l) => l,
+            Err(err) => {
+                eprintln!("WARNING: watch failed acquiring controller lock: {err:#}");
+                return ReconcileStatus::RetryableError;
+            }
+        };
+        let cfg = match load_config(&self.config_path) {
+            Ok(c) => c,
+            Err(err) => {
+                eprintln!("WARNING: watch failed re-loading config under lock: {err:#}");
+                return ReconcileStatus::RetryableError;
+            }
+        };
+        if !cfg.backstop.enabled || !cfg.backstop.gateway_ips.is_empty() {
+            self.group_missing_for = None;
+            return ReconcileStatus::NoChange;
+        }
+        let exemption_ready = resolve_uids(&cfg)
+            .map(|u| nat_exemption_active(&cfg, &u))
+            .unwrap_or(false);
+        if !exemption_ready {
+            eprintln!(
+                "WARNING: watch skipped Gateway IPs refresh because PICKET-EGRESS-NAT exemption is not active."
+            );
+            return ReconcileStatus::RetryableError;
+        }
+        match self.sync_via_controller(&cfg, local_ips) {
+            ControllerSync::Updated => {
+                self.group_missing_for = None;
+                *last_synced_local = Some(local_set);
+                ReconcileStatus::Updated
+            }
+            ControllerSync::UpToDate => {
+                self.group_missing_for = None;
+                *last_synced_local = Some(local_set);
+                ReconcileStatus::NoChange
+            }
+            ControllerSync::GroupMissing => {
+                self.group_missing_for = Some(local_set);
+                ReconcileStatus::NoChange
+            }
+            ControllerSync::MissingApiKey => ReconcileStatus::NoChange,
+            ControllerSync::RetryableError => ReconcileStatus::RetryableError,
         }
     }
 }
@@ -283,6 +354,7 @@ impl WatchBackend for LiveWatchBackend {
             }
         };
         if !cfg.backstop.enabled || !cfg.backstop.gateway_ips.is_empty() {
+            self.group_missing_for = None;
             return ReconcileStatus::NoChange;
         }
 
@@ -301,57 +373,64 @@ impl WatchBackend for LiveWatchBackend {
                 return ReconcileStatus::RetryableError;
             }
         };
+        if !active_sources.is_empty() {
+            self.group_missing_for = None;
+        } else if self.group_missing_for.as_ref() == Some(&local_set) {
+            return ReconcileStatus::NoChange;
+        }
 
         if !needs_gateway_group_sync(&local_set, &active_sources, last_synced_local.as_ref()) {
-            if !local_set.is_empty() && last_synced_local.is_none() {
-                *last_synced_local = Some(local_set);
-            }
             return ReconcileStatus::NoChange;
         }
 
-        let _lock = match acquire_controller_lock(&self.prior_state_path) {
-            Ok(l) => l,
-            Err(err) => {
-                eprintln!("WARNING: watch failed acquiring controller lock: {err:#}");
-                return ReconcileStatus::RetryableError;
-            }
-        };
-
-        // Re-read config after acquiring lock in case backstop was disabled concurrently.
-        let cfg_locked = match load_config(&self.config_path) {
-            Ok(c) => c,
-            Err(err) => {
-                eprintln!("WARNING: watch failed re-loading config under lock: {err:#}");
-                return ReconcileStatus::RetryableError;
-            }
-        };
-        if !cfg_locked.backstop.enabled || !cfg_locked.backstop.gateway_ips.is_empty() {
-            return ReconcileStatus::NoChange;
-        }
-
-        let status = self.sync_via_controller(&cfg_locked, &local_ips);
-        if matches!(status, ReconcileStatus::Updated | ReconcileStatus::NoChange) {
-            *last_synced_local = Some(local_set);
-        }
-        status
+        self.apply_locked_sync(&local_ips, local_set, last_synced_local)
     }
 }
 
+fn spawn_stderr_monitor(stderr: std::process::ChildStderr, tx: mpsc::SyncSender<WatchEvent>) -> Result<()> {
+    let _handle = thread::Builder::new()
+        .name("ip-monitor-err".to_string())
+        .spawn(move || {
+            let reader = BufReader::new(stderr);
+            for line in reader.lines() {
+                let Ok(text) = line else { break };
+                eprintln!("ip-monitor: {text}");
+                if is_overrun_diagnostic(&text) {
+                    match tx.try_send(WatchEvent::AddressChanged) {
+                        Ok(()) | Err(mpsc::TrySendError::Full(_)) => {}
+                        Err(mpsc::TrySendError::Disconnected(_)) => break,
+                    }
+                }
+            }
+        })
+        .context("failed spawning ip-monitor stderr reader thread")?;
+    Ok(())
+}
+
 fn spawn_ip_monitor() -> Result<(ChildGuard, mpsc::Receiver<WatchEvent>)> {
-    let mut child = Command::new("ip")
+    let child = Command::new("ip")
         .args(["-4", "monitor", "address"])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::inherit())
+        .stderr(Stdio::piped())
         .spawn()
         .context("failed spawning `ip -4 monitor address`")?;
-    let stdout = child
+    // Wrap immediately so any later setup failure kills and reaps the child process.
+    let mut guard = ChildGuard(child);
+    let stdout = guard
+        .0
         .stdout
         .take()
         .context("`ip -4 monitor address` stdout pipe missing")?;
+    let stderr = guard
+        .0
+        .stderr
+        .take()
+        .context("`ip -4 monitor address` stderr pipe missing")?;
 
     let (tx, rx) = mpsc::sync_channel(16);
-    thread::Builder::new()
+    spawn_stderr_monitor(stderr, tx.clone())?;
+    let _handle = thread::Builder::new()
         .name("ip-monitor".to_string())
         .spawn(move || {
             let reader = BufReader::new(stdout);
@@ -373,7 +452,7 @@ fn spawn_ip_monitor() -> Result<(ChildGuard, mpsc::Receiver<WatchEvent>)> {
         })
         .context("failed spawning ip-monitor reader thread")?;
 
-    Ok((ChildGuard(child), rx))
+    Ok((guard, rx))
 }
 
 pub fn run_watch(config_path: &Path, prior_state_path: &Path, debounce: Duration) -> Result<()> {
@@ -381,6 +460,7 @@ pub fn run_watch(config_path: &Path, prior_state_path: &Path, debounce: Duration
     let mut backend = LiveWatchBackend {
         config_path: config_path.to_path_buf(),
         prior_state_path: prior_state_path.to_path_buf(),
+        group_missing_for: None,
     };
     let mut last_synced_local: Option<BTreeSet<Ipv4Addr>> = None;
 
@@ -447,11 +527,19 @@ mod tests {
         let lan99 = Ipv4Addr::new(198, 51, 100, 99);
         let vpn = Ipv4Addr::new(198, 51, 100, 129);
 
-        // Steady state (including extra controller-only VPN IP in active_snat_sources): no sync
+        // Startup (no baseline yet) reconciles once so offline removals are also cleaned up;
+        // once a baseline exists, steady-state renewals make zero controller calls.
         let local = BTreeSet::from([wan1, lan0]);
         let active = BTreeSet::from([wan1, lan0, vpn]);
-        assert!(!needs_gateway_group_sync(&local, &active, None));
+        assert!(needs_gateway_group_sync(&local, &active, None));
         assert!(!needs_gateway_group_sync(&local, &active, Some(&local)));
+
+        // Netlink ENOBUFS stderr detection
+        assert!(is_overrun_diagnostic(
+            "netlink receive error No buffer space available (105)"
+        ));
+        assert!(is_overrun_diagnostic("ENOBUFS while reading netlink"));
+        assert!(!is_overrun_diagnostic("normal warning message"));
 
         // DHCP rotation replaces wan1 with wan1_new -> sync required
         let rotated = BTreeSet::from([wan1_new, lan0]);
