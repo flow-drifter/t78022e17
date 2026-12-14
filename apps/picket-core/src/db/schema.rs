@@ -131,9 +131,11 @@ pub struct Schema {
 /// Version 45: a membership row says whether the read listed the MAC
 /// (`unifi_membership.listed`), so retention can tell a departure from a device in no group.
 /// Version 46 records which listener each NAT verification checked.
+/// Version 47 prevents topology row ID reuse and keeps the record's original
+/// network separately from the network inferred for an alert.
 pub const CORE: Schema = Schema {
     name: "core.db",
-    version: 46,
+    version: 47,
     sql: CORE_SQL,
 };
 
@@ -2392,8 +2394,9 @@ CREATE INDEX unifi_writes_requested ON unifi_writes(requested_at);
 -- query-log window (its state at the window's start) while it is still in use there.
 -- event_key: the edge's key, unique per site. generation: the controller's the batch was read
 -- under; every join and retention pass stays within one.
+-- id: never reused, so addresses retention has yet to remove with their row never join a new one.
 CREATE TABLE unifi_topology (
-    id INTEGER PRIMARY KEY,
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
     generation TEXT NOT NULL,
     site_id TEXT NOT NULL,
     event_key TEXT NOT NULL,
@@ -2491,7 +2494,10 @@ CREATE TABLE alert_device_context (
     source_addr TEXT NOT NULL,
     mac TEXT,
     device_key TEXT,
+    -- The network shown: the record's, else the located row's.
     network_id TEXT,
+    -- The record's own network, which a later re-check of an inferred identity filters by.
+    record_network_id TEXT,
     assignment_id TEXT,
     profile_id TEXT,
     selected TEXT,

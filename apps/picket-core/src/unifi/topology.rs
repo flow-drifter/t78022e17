@@ -986,21 +986,22 @@ fn port_label(c: &Connection, s: Scope<'_>, r: &Row, at_ms: i64) -> rusqlite::Re
 }
 
 /// `mac`'s memberships as the latest complete read at or before `at_ms` listed them, with that
-/// read's time.
+/// read's time; none when that read no longer listed it.
 fn membership_at(
     c: &Connection,
     s: Scope<'_>,
     mac: &str,
     at_ms: i64,
 ) -> rusqlite::Result<Option<(String, i64, Option<String>)>> {
-    c.prepare_cached(
-        "SELECT objects, at_ms, icon FROM unifi_membership WHERE generation = ?1 AND site_id = ?2 AND mac = ?3
-           AND at_ms <= ?4 ORDER BY at_ms DESC, id DESC LIMIT 1",
+    Ok(c.prepare_cached(
+        "SELECT objects, at_ms, icon, listed FROM unifi_membership WHERE generation = ?1 AND site_id = ?2
+               AND mac = ?3 AND at_ms <= ?4 ORDER BY at_ms DESC, id DESC LIMIT 1",
     )?
     .query_row(params![s.generation, s.site, mac, at_ms], |r| {
-        Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        Ok((r.get::<_, i64>(3)? != 0).then_some((r.get(0)?, r.get(1)?, r.get(2)?)))
     })
-    .optional()
+    .optional()?
+    .flatten())
 }
 
 /// Records the memberships a complete read of `site` found (module docs): for each client its
@@ -1112,9 +1113,10 @@ fn save(c: &Connection, alert_id: i64, f: &Facts, ctx: &DeviceContext) -> rusqli
         "INSERT OR REPLACE INTO alert_device_context(alert_id, edge_id, site_id, at, at_ms, record_id, source_addr,
             mac, device_key, network_id, assignment_id, profile_id, selected, refusal, ctags, identity, location,
             name, device, wired, switch_mac, port, ap_mac, essid, located_at_ms, gap_reason, flags,
-            enrich_until_ms, resolved_at, generation, port_name, membership, membership_at_ms, icon)
+            enrich_until_ms, resolved_at, generation, port_name, membership, membership_at_ms, icon,
+            record_network_id)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20,
-            ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30, ?31, ?32, ?33, ?34)",
+            ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30, ?31, ?32, ?33, ?34, ?35)",
     )?
     .execute(params![
         alert_id,
@@ -1151,6 +1153,7 @@ fn save(c: &Connection, alert_id: i64, f: &Facts, ctx: &DeviceContext) -> rusqli
         join_list(&ctx.membership),
         ctx.membership_at.as_deref().and_then(crate::util::parse_ts).map(|t| t.as_millisecond()),
         ctx.icon,
+        f.network,
     ])?;
     c.prepare_cached("DELETE FROM alert_device_neighbours WHERE alert_id = ?1")?
         .execute([alert_id])?;
@@ -1293,7 +1296,7 @@ pub fn enrich_in(c: &Connection, generation: &str, site: &str, now_ms: i64) -> r
     .execute(params![generation, site, now_ms])?;
     let rows: Vec<(i64, Facts, i64)> = c
         .prepare_cached(
-            "SELECT alert_id, edge_id, at, at_ms, record_id, source_addr, mac, device_key, network_id,
+            "SELECT alert_id, edge_id, at, at_ms, record_id, source_addr, mac, device_key, record_network_id,
                 assignment_id, profile_id, selected, refusal, ctags, enrich_attempts
              FROM alert_device_context WHERE generation = ?1 AND site_id = ?2 AND enrich_until_ms IS NOT NULL
              ORDER BY enrich_attempts, at_ms, alert_id LIMIT ?3",

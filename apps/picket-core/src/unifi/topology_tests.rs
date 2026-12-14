@@ -813,7 +813,10 @@ fn memberships_and_port_labels_at_the_record_time() {
     let gone = at(&c, &rec(T0 + 9 * H, Some(LAPTOP), "192.168.1.10"));
     assert!(gone.membership.is_empty());
     assert!(gone.icon.is_none());
-    assert_eq!(gone.membership_at, Some(ts(T0 + 8 * H)));
+    assert_eq!(
+        gone.membership_at, None,
+        "the latest read didn't list it: no read time is claimed"
+    );
 
     // Kept with an alert.
     let a = alert(&c, "k1");
@@ -878,13 +881,26 @@ fn cut_ctags_come_from_the_exact_assignment_or_are_flagged() {
     assert!(!flagged(&ctx), "{:?}", ctx.flags);
     assert_eq!(ctx.ctags, tags(18));
 
-    // A source without the MAC on ingress: the assignment's entry for that MAC is not its own.
+    // A source without the MAC on ingress: the assignment's entry for the MAC its address
+    // points to is not its own.
+    store(
+        &c,
+        &snapshot(
+            "s1",
+            T0,
+            vec![observed("s:1", T0, LAPTOP, port(SW1, 3), &["192.168.1.10"])],
+        ),
+    );
     let mut by_addr = r.clone();
     by_addr.mac = None;
     by_addr.device_key = Some("addr:192.168.1.10".into());
     let d = alert(&c, "k3");
     capture_in(&c, d, &by_addr, &ts(T0 + H)).unwrap();
     let ctx = load(&c, d).unwrap().unwrap();
+    assert_eq!(
+        (ctx.mac.as_deref(), ctx.identity),
+        (Some(LAPTOP), Identity::Inferred)
+    );
     assert!(flagged(&ctx), "{:?}", ctx.flags);
     assert_eq!(ctx.ctags, tags(16));
 }
@@ -950,6 +966,87 @@ fn late_address_reuse_invalidates_an_inference_and_empty_snapshots_clear_ips() {
         ),
     );
     assert_eq!(at(&c, &rec(T0 + 3 * H, None, ip)).mac.as_deref(), Some(LAPTOP));
+}
+
+/// A record that names no network was inferred to a device on one; a late snapshot showing
+/// another device with its address on another network still makes the inference ambiguous.
+#[test]
+fn a_recheck_of_an_inference_uses_the_records_own_network() {
+    let c = db();
+    let ip = "192.0.2.10";
+    let n1 = "bbbbbbbbbbbbbbbbbbbbbbbb";
+    let n2 = "cccccccccccccccccccccccc";
+    let on = |mut e: TopologyEvent, n: &str| {
+        e.network = Some(n.into());
+        e
+    };
+    store(
+        &c,
+        &snapshot(
+            "s1",
+            T0,
+            vec![on(observed("s:1", T0, LAPTOP, port(SW1, 3), &[ip]), n1)],
+        ),
+    );
+    let mut r = rec(T0 + H, None, ip);
+    r.network = None;
+    let id = alert(&c, "late");
+    capture_in(&c, id, &r, &ts(T0 + H)).unwrap();
+    let first = load(&c, id).unwrap().unwrap();
+    assert_eq!(
+        (first.mac.as_deref(), first.identity, first.network.as_deref()),
+        (Some(LAPTOP), Identity::Inferred, Some(n1)),
+        "the network shown is the located row's"
+    );
+    store(
+        &c,
+        &snapshot(
+            "s2",
+            T0 + 1000,
+            vec![on(observed("s:2", T0 + 1000, PHONE, port(SW1, 4), &[ip]), n2)],
+        ),
+    );
+    enrich_in(&c, GEN, SITE, T0 + 2 * H).unwrap();
+    let ctx = load(&c, id).unwrap().unwrap();
+    assert!(
+        ctx.mac.is_none() && ctx.flags.iter().any(|f| f == "address_reused"),
+        "{ctx:?}"
+    );
+}
+
+/// A topology row id is never reused: addresses retention has yet to remove with a deleted
+/// row never join a new one.
+#[test]
+fn a_new_topology_row_never_takes_a_deleted_rows_addresses() {
+    let c = db();
+    let ip = "192.0.2.10";
+    store(
+        &c,
+        &snapshot("s1", T0, vec![observed("s:1", T0, LAPTOP, port(SW1, 3), &[ip])]),
+    );
+    let old: i64 = c
+        .query_row("SELECT max(id) FROM unifi_topology", [], |r| r.get(0))
+        .unwrap();
+    // Retention removed the row; its addresses go in a later step.
+    c.execute("DELETE FROM unifi_topology WHERE id = ?1", [old])
+        .unwrap();
+    store(
+        &c,
+        &snapshot(
+            "s2",
+            T0 + H,
+            vec![observed("s:2", T0 + H, PHONE, port(SW1, 4), &[])],
+        ),
+    );
+    let joined: i64 = c
+        .query_row(
+            "SELECT count(*) FROM unifi_topology_ips i JOIN unifi_topology t ON t.id = i.topology_id",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(joined, 0);
+    assert!(at(&c, &rec(T0 + 2 * H, None, ip)).mac.is_none());
 }
 
 #[test]

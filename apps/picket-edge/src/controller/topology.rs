@@ -26,7 +26,8 @@
 //! - **Port events first**: the controller's topology can show a client or device on its old
 //!   port for minutes after a cable move. A snapshot place that a port event within
 //!   [`PORT_LAG_MS`] before the read contradicts is held back ([`stale`]): core keeps the port
-//!   event's place, and the snapshot is sent once the lag has passed if it still disagrees.
+//!   event's place, and the snapshot is sent once it agrees (with the name, network and
+//!   addresses a port event doesn't carry) or the lag has passed and it still disagrees.
 //!   A MAC that leaves while held back may get no snapshot departure.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -397,12 +398,16 @@ pub fn stale(
             continue;
         }
         let kept = seen.at.as_ref().map(|(sw, port)| Place {
+            device: p.device,
+            name: None,
+            network: None,
+            wired: p.wired,
             uplink: Uplink {
                 switch_mac: Some(sw.clone()),
                 port: Some(*port),
                 ..Default::default()
             },
-            ..p.clone()
+            ips: vec![],
         });
         out.insert(m.clone(), kept);
     }
@@ -944,13 +949,15 @@ mod tests {
         assert_eq!(b["aa:00:00:00:00:01"].uplink.port, Some(4));
         assert!(!b.contains_key("aa:00:00:00:00:02"));
 
-        // The next read shows the move: it goes.
+        // The next read shows the move, with the name the port event didn't carry.
         let mut moved = now.clone();
         moved.insert("aa:00:00:00:00:01".into(), place(4, Some(true)));
         let held = stale(&moved, t.ports("g1", "s1"), at + 60_000);
         assert!(!held.contains_key("aa:00:00:00:00:01"));
         let ev = snapshot_events(t.base("g1", "s1", at + 60_000), &moved, "r2", at + 60_000);
         assert!(ev.iter().all(|e| e.mac != "aa:00:00:00:00:03"), "unchanged");
+        let sent = ev.iter().find(|e| e.mac == "aa:00:00:00:00:01").unwrap();
+        assert_eq!((sent.uplink.port, sent.name.as_deref()), (Some(4), Some("desk")));
 
         // Past the lag a disagreeing snapshot is believed.
         let late = at + PORT_LAG_MS + 1;

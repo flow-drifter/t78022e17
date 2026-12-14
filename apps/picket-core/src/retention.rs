@@ -345,7 +345,9 @@ const RULES: &[Rule] = &[
     // before the window (its state at the window's start), and its last snapshot (the addresses
     // it held), while it is still in use there: it has rows in the window, or it was connected
     // and its site's topology is still collected (spans reach into the window; a replaced
-    // generation's or an unserved site's never do again). Otherwise those rows go too, the last
+    // generation's or an unserved site's never do again). While it has rows in the window it
+    // also keeps its last connected row before the window, the place a departure there left
+    // (a context in the window shows it). Otherwise those rows go too, the last
     // one only once it is the MAC's only row, so a run that stops between chunks decides the
     // same. Alerts keep their own copy of a context.
     Rule {
@@ -364,6 +366,13 @@ const RULES: &[Rule] = &[
                   AND (SELECT l.kind FROM unifi_topology l WHERE l.generation = unifi_topology.generation
                       AND l.site_id = unifi_topology.site_id AND l.mac = unifi_topology.mac AND l.at < ?1
                       ORDER BY l.at_ms DESC, l.id DESC LIMIT 1) != 'disconnected'))))
+              AND NOT (kind != 'disconnected'
+                AND EXISTS (SELECT 1 FROM unifi_topology l WHERE l.generation = unifi_topology.generation
+                  AND l.site_id = unifi_topology.site_id AND l.mac = unifi_topology.mac AND l.at >= ?1)
+                AND NOT EXISTS (SELECT 1 FROM unifi_topology n WHERE n.generation = unifi_topology.generation
+                  AND n.site_id = unifi_topology.site_id AND n.mac = unifi_topology.mac AND n.at < ?1
+                  AND n.kind != 'disconnected'
+                  AND (n.at_ms > unifi_topology.at_ms OR (n.at_ms = unifi_topology.at_ms AND n.id > unifi_topology.id))))
             OR (NOT EXISTS (SELECT 1 FROM unifi_topology o WHERE o.generation = unifi_topology.generation
                   AND o.site_id = unifi_topology.site_id AND o.mac = unifi_topology.mac AND o.id != unifi_topology.id)
               AND (kind = 'disconnected' OR NOT EXISTS (SELECT 1 FROM unifi_topology_spans s
@@ -889,8 +898,14 @@ mod tests {
         // Departed before the window, never back.
         topo(20, "g1", "dp", old, "observed", "snapshot");
         topo(21, "g1", "dp", before, "disconnected", "snapshot");
-        // Departed, back in the window: its departure is its state at the window's start.
+        // Departed, back in the window: its departure is its state at the window's start, and
+        // the place it left (a context between the window's start and its return shows it) stays.
         topo(30, "g1", "rt", old, "observed", "snapshot");
+        // Likewise, after an earlier place: only the place it left stays.
+        topo(33, "g1", "r2", "2026-11-30T00:00:00Z", "connected", "history");
+        topo(34, "g1", "r2", old, "connected", "history");
+        topo(35, "g1", "r2", before, "disconnected", "snapshot");
+        topo(36, "g1", "r2", after, "connected", "history");
         topo(31, "g1", "rt", before, "disconnected", "snapshot");
         topo(32, "g1", "rt", after, "connected", "history");
         // Roamed after its snapshot: the snapshot keeps its address.
@@ -937,11 +952,11 @@ mod tests {
         };
         assert_eq!(
             ids("SELECT id FROM unifi_topology ORDER BY id"),
-            [10, 31, 32, 40, 41]
+            [10, 30, 31, 32, 34, 35, 36, 40, 41]
         );
         assert_eq!(
             ids("SELECT topology_id FROM unifi_topology_ips ORDER BY 1"),
-            [10, 40]
+            [10, 30, 40]
         );
         assert_eq!(ids("SELECT id FROM unifi_membership ORDER BY id"), [10, 31, 32]);
 
