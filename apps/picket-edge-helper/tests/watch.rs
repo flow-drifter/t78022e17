@@ -221,11 +221,12 @@ fn healthy_watcher_skips_table_saves_on_two_second_ticks_and_repairs_vanished_se
     h.b.advance(Duration::from_secs(42));
     let expected_beat = h.b.st().mono.as_secs();
 
-    // Sleep past REASSERT (2 s) while remaining well under HEALTHY_REASSERT (10 s).
-    std::thread::sleep(Duration::from_millis(2600));
-    assert_eq!(
-        h.shared.engine_beat.load(std::sync::atomic::Ordering::Relaxed),
-        expected_beat,
+    // Wait for the 2 s netlink set tick to refresh engine_beat (bounded poll, no fixed delay),
+    // then verify it ran without dumping any iptables table.
+    assert!(
+        wait_for(Duration::from_secs(4), || {
+            h.shared.engine_beat.load(std::sync::atomic::Ordering::Relaxed) == expected_beat
+        }),
         "2 s netlink set tick should refresh engine_beat"
     );
     assert!(
@@ -512,21 +513,30 @@ async fn lock_and_state_burst_never_causes_busy_on_disable() {
             std::fs::write(&state_path, format!("v{i}")).unwrap();
         }
     }
-    tokio::time::sleep(Duration::from_millis(100)).await;
-
-    // Emergency disable must be accepted (never BUSY) and complete once restore unblocks.
-    let sock_disable = sock.clone();
-    let disable_task =
-        tokio::spawn(async move { picket_edge_helper::cli::control(&sock_disable, "disable").await });
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    // Allow inotify callbacks from the 60-lock / 20-state burst to run while restore is still
+    // blocked, then assert synchronous admission of Disable into CMD_QUEUE BEFORE opening the
+    // restore gate so the test genuinely proves the wake storm did not saturate the queue.
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    let (dtx, drx) = oneshot::channel();
+    etx.try_send(Cmd::Disable(dtx))
+        .expect("CMD_QUEUE must not be full under lock/state wake storm");
+    // Also exercise the Unix-socket CLI control path concurrently while the gate is still closed.
+    let sock_enable = sock.clone();
+    let enable_task =
+        tokio::spawn(async move { picket_edge_helper::cli::control(&sock_enable, "enable").await });
     b.open_gate();
 
-    let resp = tokio::time::timeout(Duration::from_secs(5), disable_task)
+    let disable_resp = tokio::time::timeout(Duration::from_secs(5), drx)
         .await
         .expect("disable timed out")
+        .unwrap();
+    assert!(disable_resp.conditions.helper_disabled, "{disable_resp:?}");
+    let enable_resp = tokio::time::timeout(Duration::from_secs(5), enable_task)
+        .await
+        .expect("enable timed out")
         .unwrap()
-        .expect("disable failed (must never return BUSY under wake storm)");
-    assert!(resp.conditions.helper_disabled, "{resp:?}");
+        .expect("enable failed (must not return BUSY under wake storm)");
+    assert!(!enable_resp.conditions.helper_disabled, "{enable_resp:?}");
 
     stop_tx.send(true).unwrap();
     serving.await.unwrap();
@@ -688,4 +698,34 @@ fn failed_disable_retries_at_two_seconds_with_healthy_lock_watch() {
         }),
         "incomplete disable did not finish removing jumps on 2 s retry"
     );
+}
+
+#[test]
+fn address_read_failure_leaves_rules_ok_true_when_filter_verifies() {
+    let b = Arc::new(FakeBackend::new());
+    b.set_table(
+        Family::V4,
+        TableName::Filter,
+        &fx("filter-block-all-reject.rules"),
+    );
+    b.set_table(
+        Family::V6,
+        TableName::Filter,
+        &fx("filter6-block-all-reject.rules"),
+    );
+    b.st().addrs = fixture_addrs();
+    let shared = Shared::new();
+    let mut e = Engine::new(b.clone(), shared, Platform::Unifi);
+    e.startup();
+    let mut r = lan();
+    r.redirect = vec![redirect(true)];
+    assert!(e.apply(&r).unwrap().rules_ok);
+    b.st().addr_fail = true;
+    let rep = e.pass(engine::Mode::Reassert);
+    assert!(rep.pending.iter().any(|p| p.starts_with("addresses:")));
+    assert!(
+        rep.rules_ok,
+        "address-read failure must not clear rules_ok when filter tables verify"
+    );
+    assert!(!e.settled(), "pending address error must keep 2 s retry cadence");
 }

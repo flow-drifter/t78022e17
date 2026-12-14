@@ -1282,14 +1282,57 @@ impl<B: Backend> Engine<B> {
         let now = self.b.mono();
         let mut rep = PassReport::default();
         let mut tables_ok = true;
+        let pairs = self.desired.pair_interfaces();
+        let timed_status = self.reconcile_sets(mode, now, &pairs, &mut rep, &mut tables_ok);
+
+        // Chains and jumps, per family. Network blocks are verified against the interfaces'
+        // subnets, so the addresses come first.
+        let dns6 = self.desired.dns6_interfaces();
+        let interfaces = self.desired.interfaces.clone();
+        let addresses_read = self.refresh_pass_addrs(mode, now, &interfaces, &dns6, &mut rep.pending);
         let mut restored = false;
+        for f in Family::BOTH {
+            let fam_dns6 = if f == Family::V6 { dns6.as_slice() } else { &[] };
+            restored |= self.reconcile_filter_family(f, now, &interfaces, fam_dns6, &mut rep, &mut tables_ok);
+        }
+
+        if !self.disabled {
+            self.drop_stale_pair_sets(&pairs);
+        }
+
+        // Picket's own objects decide rules_ok (rule presence in `status`); address-read, persist
+        // and nat failures stay in `pending` without clearing `rules_ok` unless a filter plan
+        // itself could not verify a rule (`tables_ok == false`).
+        rep.rules_ok = !self.disabled && tables_ok && rep.pending.iter().all(|p| p.starts_with("addresses:"));
+        if self.persist_due {
+            rep.pending.push("persist".into());
+        }
+        restored |= self.check_nat(now, force_nat, addresses_read, &mut rep.pending);
+        self.last_pass_restored = restored;
+        // An incomplete `disable` (jumps still seen on read-back) clears `tables_ok` even when
+        // `pending` is empty, keeping the 2 s retry interval until removal is confirmed.
+        self.last_settled =
+            tables_ok && rep.pending.is_empty() && !self.persist_due && !self.bypass_unsettled;
+        let cond = self.conditions();
+        rep.conditions = cond.clone();
+        self.publish_pass(mode, &rep, cond, timed_status);
+        rep
+    }
+
+    /// Checks and creates desired kernel sets, returning the timed sets' fill summary.
+    fn reconcile_sets(
+        &mut self,
+        mode: Mode,
+        now: Duration,
+        pairs: &[IfName],
+        rep: &mut PassReport,
+        tables_ok: &mut bool,
+    ) -> Vec<SetStatus> {
         let mut fills: HashMap<&'static str, u64> = HashMap::new();
         let mut timed_status = Vec::new();
-
         // Sets: created when missing unless disabled; their fill either way (a per-device set's
         // fill is all its interfaces' together, the room the edge accounts for).
-        let pairs = self.desired.pair_interfaces();
-        for (d, ingress) in kernel_sets(&pairs) {
+        for (d, ingress) in kernel_sets(pairs) {
             let name = kernel_set(d.name, ingress.as_ref());
             let key = format!("set:{name}");
             if self.disabled {
@@ -1326,7 +1369,7 @@ impl<B: Backend> Engine<B> {
                     self.last_ok.insert(key, now);
                 }
                 SetCheck::Failed(r) => {
-                    tables_ok = false;
+                    *tables_ok = false;
                     rep.pending.push(format!("set:{name}:{r}"));
                 }
             }
@@ -1346,159 +1389,192 @@ impl<B: Backend> Engine<B> {
                 });
             }
         }
+        timed_status
+    }
 
-        // Chains and jumps, per family. Network blocks are verified against the interfaces'
-        // subnets, so the addresses come first.
-        let dns6 = self.desired.dns6_interfaces();
-        let interfaces = self.desired.interfaces.clone();
+    /// Reads fresh gateway addresses when redirects are configured, or refreshes the bounded
+    /// subnet cache for filter scopes when stale or on non-reassert passes.
+    fn refresh_pass_addrs(
+        &mut self,
+        mode: Mode,
+        now: Duration,
+        interfaces: &[(String, FwMode)],
+        dns6: &[String],
+        pending: &mut Vec<String>,
+    ) -> bool {
         // A failed read must withhold redirect proof even if the clock has
         // not advanced. The filter can still use its bounded subnet cache.
-        let addresses_read = if self.desired.redirect.is_empty() {
+        if self.desired.redirect.is_empty() {
             if interfaces.iter().any(|(_, m)| *m != FwMode::Off) || !dns6.is_empty() {
-                self.ensure_addrs(now, force_nat, &mut rep.pending);
+                self.ensure_addrs(now, mode != Mode::Reassert, pending);
             }
             false
         } else {
-            self.read_addrs(now, &mut rep.pending)
+            self.read_addrs(now, pending)
+        }
+    }
+
+    /// Reconciles one address family's filter table, returning whether `restore` was called.
+    fn reconcile_filter_family(
+        &mut self,
+        f: Family,
+        now: Duration,
+        interfaces: &[(String, FwMode)],
+        dns6: &[String],
+        rep: &mut PassReport,
+        tables_ok: &mut bool,
+    ) -> bool {
+        let table = match self.read(f, TableName::Filter) {
+            Ok(t) => t,
+            Err(code) => {
+                *tables_ok = false;
+                rep.pending.push(format!("save{}:{code}", f.digit()));
+                self.unverified(
+                    f,
+                    format!("the {} filter table can't be read ({code})", f.label()),
+                );
+                return false;
+            }
         };
-        for f in Family::BOTH {
-            let table = match self.read(f, TableName::Filter) {
-                Ok(t) => t,
-                Err(code) => {
-                    tables_ok = false;
-                    rep.pending.push(format!("save{}:{code}", f.digit()));
-                    self.unverified(
-                        f,
-                        format!("the {} filter table can't be read ({code})", f.label()),
-                    );
-                    continue;
+        self.account_counters(f, &table);
+        self.dnsfilter_filter.insert(f, layout::dnsfilter_active(&table));
+        let scopes = self.scopes(f, &table, now);
+        let want = Want {
+            family: f,
+            platform: self.platform,
+            interfaces,
+            dns6,
+            disabled: self.disabled,
+            scopes: &scopes,
+        };
+        let first = plan::plan(&table, &want);
+        let mut last = first.clone();
+        let (restored, unverified) = self.apply_filter_restores(f, &want, &mut last, &mut rep.pending);
+        if !last.all_ok() || last.restore.is_some() {
+            *tables_ok = false;
+        }
+        rep.pending.extend(last.problems.iter().cloned());
+        self.record_filter_repairs(f, now, &first, &last, rep);
+        if let Some(why) = unverified {
+            // Nothing read in this pass describes the table any more: none of it is reported,
+            // only that the family is unverified, until a read succeeds.
+            *tables_ok = false;
+            self.unverified(f, why);
+            return restored;
+        }
+        self.update_local_dst(f, &last.findings);
+        self.findings.insert(f, last.findings.clone());
+        self.shadowed.insert(f, last.shadowed);
+        if f == Family::V6 {
+            self.dns6_reached = Ok(last.dns6_reached.iter().cloned().collect());
+        }
+        restored
+    }
+
+    /// Writes planned filter restores and reads back to verify (at most twice), returning
+    /// `(restored, unverified_reason)`.
+    fn apply_filter_restores(
+        &mut self,
+        f: Family,
+        want: &Want<'_>,
+        last: &mut plan::Plan,
+        pending: &mut Vec<String>,
+    ) -> (bool, Option<String>) {
+        let mut restored = false;
+        let mut unverified = None;
+        // Write, then read back to verify: UniFi may have changed the chain in between.
+        for _ in 0..2 {
+            let Some(text) = last.restore.clone() else { break };
+            restored = true;
+            if let Err(e) = self.b.restore(f, &text) {
+                pending.push(format!("restore{}:{}", f.digit(), e.code()));
+                // A failed restore (a timeout, say) may still have committed: the layout is
+                // unknown until the next pass reads it.
+                unverified = Some(format!(
+                    "a change to the {} filter table failed ({}) and may have been applied in part",
+                    f.label(),
+                    e.code()
+                ));
+                tracing::warn!(family = f.label(), error = %e, "iptables-restore failed; retrying at the next re-assert");
+                break;
+            }
+            for (o, st) in &last.states {
+                if let (Obj::Chain(c), true) = (o, *st != ObjState::Ok) {
+                    // Our chain was (re)written: its counters restart from zero.
+                    self.counter_last.insert((f, c), 0);
                 }
-            };
-            self.account_counters(f, &table);
-            self.dnsfilter_filter.insert(f, layout::dnsfilter_active(&table));
-            let scopes = self.scopes(f, &table, now);
-            let want = Want {
-                family: f,
-                platform: self.platform,
-                interfaces: &interfaces,
-                dns6: if f == Family::V6 { &dns6 } else { &[] },
-                disabled: self.disabled,
-                scopes: &scopes,
-            };
-            let first = plan::plan(&table, &want);
-            let mut last = first.clone();
-            // Why `last` may not describe the table as it is: a write whose read-back failed.
-            let mut unverified = None;
-            // Write, then read back to verify: UniFi may have changed the chain in between.
-            for _ in 0..2 {
-                let Some(text) = last.restore.clone() else { break };
-                restored = true;
-                if let Err(e) = self.b.restore(f, &text) {
-                    rep.pending.push(format!("restore{}:{}", f.digit(), e.code()));
-                    // A failed restore (a timeout, say) may still have committed: the layout is
-                    // unknown until the next pass reads it.
+            }
+            match self.read(f, TableName::Filter) {
+                Ok(t) => *last = plan::plan(&t, want),
+                Err(code) => {
+                    pending.push(format!("save{}:{code}", f.digit()));
                     unverified = Some(format!(
-                        "a change to the {} filter table failed ({}) and may have been applied in part",
-                        f.label(),
-                        e.code()
+                        "the {} filter table can't be read back after a change ({code})",
+                        f.label()
                     ));
-                    tracing::warn!(family = f.label(), error = %e, "iptables-restore failed; retrying at the next re-assert");
                     break;
                 }
-                for (o, st) in &last.states {
-                    if let (Obj::Chain(c), true) = (o, *st != ObjState::Ok) {
-                        // Our chain was (re)written: its counters restart from zero.
-                        self.counter_last.insert((f, c), 0);
-                    }
-                }
-                match self.read(f, TableName::Filter) {
-                    Ok(t) => last = plan::plan(&t, &want),
-                    Err(code) => {
-                        rep.pending.push(format!("save{}:{code}", f.digit()));
-                        unverified = Some(format!(
-                            "the {} filter table can't be read back after a change ({code})",
-                            f.label()
-                        ));
-                        break;
-                    }
-                }
             }
-            if !last.all_ok() || last.restore.is_some() {
-                tables_ok = false;
+        }
+        (restored, unverified)
+    }
+
+    fn record_filter_repairs(
+        &mut self,
+        f: Family,
+        now: Duration,
+        first: &plan::Plan,
+        last: &plan::Plan,
+        rep: &mut PassReport,
+    ) {
+        let final_state: HashMap<&Obj, ObjState> = last.states.iter().map(|(o, s)| (o, *s)).collect();
+        for (o, st) in &first.states {
+            if !matches!(st, ObjState::Missing | ObjState::Misplaced) {
+                continue;
             }
-            rep.pending.extend(last.problems.iter().cloned());
-            let final_state: HashMap<&Obj, ObjState> = last.states.iter().map(|(o, s)| (o, *s)).collect();
-            for (o, st) in &first.states {
-                if !matches!(st, ObjState::Missing | ObjState::Misplaced) {
-                    continue;
-                }
-                if final_state.get(o) != Some(&ObjState::Ok) {
-                    continue;
-                }
+            if final_state.get(o) != Some(&ObjState::Ok) {
+                continue;
+            }
+            let target = match o {
+                Obj::Jump(i) => self.mode_target(i),
+                _ => None,
+            };
+            if let Some(t) = self.last_ok.get(&internal_key(f, o, target)) {
+                rep.repaired.push(label(f, o, *st));
+                rep.gap = rep.gap.max(now.saturating_sub(*t));
+            }
+        }
+        for (o, st) in &last.states {
+            if *st == ObjState::Ok {
                 let target = match o {
                     Obj::Jump(i) => self.mode_target(i),
                     _ => None,
                 };
-                if let Some(t) = self.last_ok.get(&internal_key(f, o, target)) {
-                    rep.repaired.push(label(f, o, *st));
-                    rep.gap = rep.gap.max(now.saturating_sub(*t));
-                }
-            }
-            for (o, st) in &last.states {
-                if *st == ObjState::Ok {
-                    let target = match o {
-                        Obj::Jump(i) => self.mode_target(i),
-                        _ => None,
-                    };
-                    self.last_ok.insert(internal_key(f, o, target), now);
-                }
-            }
-            if let Some(why) = unverified {
-                // Nothing read in this pass describes the table any more: none of it is reported,
-                // only that the family is unverified, until a read succeeds.
-                tables_ok = false;
-                self.unverified(f, why);
-                continue;
-            }
-            {
-                let local = self.local_dst(f, &last.findings);
-                for l in &local {
-                    let before = self
-                        .local_dst
-                        .get(&f)
-                        .and_then(|v| v.iter().find(|p| p.interface == l.interface));
-                    if l.unavailable.is_some() && before.is_none_or(|p| p.unavailable != l.unavailable) {
-                        tracing::info!(interface = %l.interface, family = f.label(), reason = l.unavailable.as_deref(), "UniFi's local networks can't be read; every destination counts as blockable");
-                    }
-                }
-                self.local_dst.insert(f, local);
-            }
-            self.findings.insert(f, last.findings.clone());
-            self.shadowed.insert(f, last.shadowed);
-            if f == Family::V6 {
-                self.dns6_reached = Ok(last.dns6_reached.iter().cloned().collect());
+                self.last_ok.insert(internal_key(f, o, target), now);
             }
         }
+    }
 
-        if !self.disabled {
-            self.drop_stale_pair_sets(&pairs);
+    fn update_local_dst(&mut self, f: Family, findings: &[IfFinding]) {
+        let local = self.local_dst(f, findings);
+        for l in &local {
+            let before = self
+                .local_dst
+                .get(&f)
+                .and_then(|v| v.iter().find(|p| p.interface == l.interface));
+            if l.unavailable.is_some() && before.is_none_or(|p| p.unavailable != l.unavailable) {
+                tracing::info!(
+                    interface = %l.interface,
+                    family = f.label(),
+                    reason = l.unavailable.as_deref(),
+                    "UniFi's local networks can't be read; every destination counts as blockable"
+                );
+            }
         }
+        self.local_dst.insert(f, local);
+    }
 
-        // Picket's own objects decide rules_ok (rule presence in `status`); a pending `persist` and
-        // the redirect and DNSFILTER reads only add pending steps and conditions.
-        rep.rules_ok = !self.disabled && tables_ok && rep.pending.is_empty();
-        if self.persist_due {
-            rep.pending.push("persist".into());
-        }
-        restored |= self.check_nat(now, force_nat, addresses_read, &mut rep.pending);
-        self.last_pass_restored = restored;
-        // An incomplete `disable` (jumps still seen on read-back) clears `tables_ok` even when
-        // `pending` is empty, keeping the 2 s retry interval until removal is confirmed.
-        self.last_settled =
-            tables_ok && rep.pending.is_empty() && !self.persist_due && !self.bypass_unsettled;
-        let cond = self.conditions();
-        rep.conditions = cond.clone();
-
+    fn publish_pass(&mut self, mode: Mode, rep: &PassReport, cond: Conditions, timed_status: Vec<SetStatus>) {
         let repaired = mode != Mode::Startup && (!rep.repaired.is_empty() || !rep.recreated.is_empty());
         let last_repair =
             repaired.then(|| picket_api::time::format_secs(&picket_api::time::Timestamp::now()));
@@ -1529,7 +1605,6 @@ impl<B: Backend> Engine<B> {
             self.last_emitted = Some(cond);
         }
         self.shared.beat(self.b.mono().as_secs());
-        rep
     }
 }
 
@@ -1613,9 +1688,11 @@ impl Schedule {
                 .last_self_restore
                 .is_some_and(|t| now.saturating_duration_since(t) <= SELF_RESTORE_WINDOW)
             {
-                // Our own restore just released the lock: verify at REASSERT (2 s) rather than
-                // spinning on immediate debounces or deferring a concurrent foreign write to 10 s.
-                self.next_table = self.next_table.min(self.next_sets.max(min_next));
+                // Our own restore just released the lock: schedule a triggered verification pass
+                // (checking both filter and nat) at REASSERT (2 s) rather than spinning on
+                // immediate debounces or deferring a concurrent foreign write to 10 s / 60 s.
+                let verify_at = self.next_sets.max(min_next);
+                self.lock_due = Some(self.lock_due.map_or(verify_at, |d| d.min(verify_at)));
             } else {
                 let first = *self.lock_first.get_or_insert(now);
                 let debounced = (now + LOCK_DEBOUNCE).min(first + LOCK_MAX_WAIT);
@@ -1727,6 +1804,66 @@ fn run_command_pass<B: Backend>(
     resp
 }
 
+/// Reads the next engine command: after an `apply`, drains coalesced wakes without waiting and
+/// returns at most one non-wake command before checking the apply slot again; otherwise waits up
+/// to `sched.next_deadline()`.
+fn recv_next_cmd(
+    rx: &Receiver<Cmd>,
+    shared: &Shared,
+    sched: &mut Schedule,
+    applied: bool,
+) -> Result<Cmd, RecvTimeoutError> {
+    if !applied {
+        return rx.recv_timeout(sched.next_deadline().saturating_duration_since(Instant::now()));
+    }
+    for _ in 0..=CMD_QUEUE {
+        match rx.try_recv() {
+            Ok(Cmd::ApplyPending) => {}
+            Ok(Cmd::Trigger) => {
+                let bits = shared.take_wake();
+                if bits != 0 {
+                    sched.apply_wake(bits, Instant::now());
+                }
+            }
+            Ok(cmd) => return Ok(cmd),
+            Err(TryRecvError::Empty) => break,
+            Err(TryRecvError::Disconnected) => return Err(RecvTimeoutError::Disconnected),
+        }
+    }
+    Err(RecvTimeoutError::Timeout)
+}
+
+/// Handles a periodic or trigger deadline expiry: maintains the lock watcher when needed, runs a
+/// read-only 2 s netlink set check when healthy and idle, or runs a full table pass otherwise.
+fn handle_timeout<B: Backend>(engine: &mut Engine<B>, watcher: &mut Option<LockWatch>, sched: &mut Schedule) {
+    let start = Instant::now();
+    let trigger_due = sched.has_due_trigger(start);
+    let table_due = sched.table_due(start);
+    let watch_healthy = watcher.as_mut().is_some_and(|w| {
+        if trigger_due || table_due || !w.is_healthy() {
+            w.maintain()
+        } else {
+            w.is_healthy()
+        }
+    });
+    let need_full = trigger_due || table_due || !watch_healthy || !engine.settled() || !engine.sets_tick();
+    if need_full {
+        let _ = engine.pass_with_nat(Mode::Reassert, trigger_due);
+        let end = Instant::now();
+        let still_healthy = watch_healthy && watcher.as_ref().is_some_and(LockWatch::is_healthy);
+        sched.on_table_pass_done(
+            start,
+            end,
+            engine.last_pass_restored(),
+            engine.settled(),
+            still_healthy,
+            false,
+        );
+    } else {
+        sched.on_sets_tick_done(start, Instant::now());
+    }
+}
+
 /// The engine thread without a lock watcher (2 s table re-asserts). Runs until `Shutdown` or
 /// until every sender is gone; writes the snapshot on the way out.
 pub fn run<B: Backend>(engine: Engine<B>, rx: Receiver<Cmd>) {
@@ -1760,52 +1897,22 @@ pub fn run_with_watcher<B: Backend>(
         }
         // The newest socket apply, ahead of the next command: when the queue was full its wake
         // was dropped, and the commands still queued bring the engine back here.
-        let applied = match engine.shared.take_apply() {
-            Some(p) => {
-                let response = run_command_pass(&mut engine, &mut watcher, &mut sched, |e| {
-                    e.apply_desired(*p.desired)
-                });
-                for w in p.waiters {
-                    #[expect(
-                        clippy::let_underscore_must_use,
-                        reason = "best-effort channel send; receiver may have dropped"
-                    )]
-                    let _ = w.send(response.clone());
-                }
-                true
+        let applied = if let Some(p) = engine.shared.take_apply() {
+            let response = run_command_pass(&mut engine, &mut watcher, &mut sched, |e| {
+                e.apply_desired(*p.desired)
+            });
+            for w in p.waiters {
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "best-effort channel send; receiver may have dropped"
+                )]
+                let _ = w.send(response.clone());
             }
-            None => false,
-        };
-        let got = if applied {
-            // After an apply, take at most one queued command without waiting before looking at
-            // the slot again, so applies arriving back to back can't hold off a `disable` or a
-            // shutdown. Wakes cost no pass and don't count: they are taken on the way.
-            let mut got = Err(RecvTimeoutError::Timeout);
-            for _ in 0..=CMD_QUEUE {
-                match rx.try_recv() {
-                    Ok(Cmd::ApplyPending) => {}
-                    Ok(Cmd::Trigger) => {
-                        let bits = engine.shared.take_wake();
-                        if bits != 0 {
-                            sched.apply_wake(bits, Instant::now());
-                        }
-                    }
-                    Ok(cmd) => {
-                        got = Ok(cmd);
-                        break;
-                    }
-                    Err(TryRecvError::Empty) => break,
-                    Err(TryRecvError::Disconnected) => {
-                        got = Err(RecvTimeoutError::Disconnected);
-                        break;
-                    }
-                }
-            }
-            got
+            true
         } else {
-            rx.recv_timeout(sched.next_deadline().saturating_duration_since(Instant::now()))
+            false
         };
-        match got {
+        match recv_next_cmd(rx, &engine.shared, &mut sched, applied) {
             Ok(Cmd::ApplyPending) | Ok(Cmd::Trigger) => {}
             Err(RecvTimeoutError::Timeout) if applied => {}
             Ok(Cmd::Disable(tx)) => {
@@ -1843,35 +1950,7 @@ pub fn run_with_watcher<B: Backend>(
                 let _ = tx.send(());
                 return;
             }
-            Err(RecvTimeoutError::Timeout) => {
-                let start = Instant::now();
-                let trigger_due = sched.has_due_trigger(start);
-                let table_due = sched.table_due(start);
-                let watch_healthy = watcher.as_mut().is_some_and(|w| {
-                    if trigger_due || table_due || !w.is_healthy() {
-                        w.maintain()
-                    } else {
-                        w.is_healthy()
-                    }
-                });
-                let need_full =
-                    trigger_due || table_due || !watch_healthy || !engine.settled() || !engine.sets_tick();
-                if need_full {
-                    let _ = engine.pass_with_nat(Mode::Reassert, trigger_due);
-                    let end = Instant::now();
-                    let still_healthy = watch_healthy && watcher.as_ref().is_some_and(LockWatch::is_healthy);
-                    sched.on_table_pass_done(
-                        start,
-                        end,
-                        engine.last_pass_restored(),
-                        engine.settled(),
-                        still_healthy,
-                        false,
-                    );
-                } else {
-                    sched.on_sets_tick_done(start, Instant::now());
-                }
-            }
+            Err(RecvTimeoutError::Timeout) => handle_timeout(&mut engine, &mut watcher, &mut sched),
             Err(RecvTimeoutError::Disconnected) => {
                 engine.shutdown();
                 return;
@@ -2028,11 +2107,13 @@ mod tests {
     fn schedule_handles_self_restore_without_spinning_or_ten_second_deferral() {
         let t0 = Instant::now();
         let mut s = Schedule::new(t0, true, true, true);
-        // Lock close right after our own restore: schedules verification at REASSERT (2 s), not
-        // an immediate debounced pass and not deferred to HEALTHY_REASSERT (10 s).
+        // Lock close right after our own restore: schedules a triggered verification pass (so
+        // both filter and nat are verified) at REASSERT (2 s), not an immediate debounce and not
+        // deferred to HEALTHY_REASSERT (10 s) or NAT_CHECK (60 s).
         s.apply_wake(WAKE_LOCK, t0 + Duration::from_millis(5));
-        assert_eq!(s.lock_due, None);
-        assert_eq!(s.next_table, t0 + REASSERT);
+        assert_eq!(s.lock_due, Some(t0 + REASSERT));
+        assert!(s.has_due_trigger(t0 + REASSERT));
+        assert!(!s.has_due_trigger(t0 + Duration::from_millis(1999)));
         // A lock close past SELF_RESTORE_WINDOW debounces normally (still respecting MIN_GAP).
         let foreign = t0 + SELF_RESTORE_WINDOW + Duration::from_millis(50);
         s.apply_wake(WAKE_LOCK, foreign);
