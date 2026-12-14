@@ -1582,6 +1582,7 @@ mod tests {
     fn rules_no_intent_wants_are_marked_for_removal_and_listed_as_cleanup() {
         let m = model();
         let mut i = inputs(Some(controller("d")));
+        approve_all(&mut i, &m, "g1");
         let k1 = nat_key("a", "s1", "n1", Family::Ipv4);
         let row = |marker: &str, key: &str, edge: &str, network: &str, state: &str| RuleRow {
             marker: marker.into(),
