@@ -180,7 +180,7 @@ function edgeStatus(s: DemoState, id: string, template: Record<string, unknown>)
     { kind: "config", target: "", id: c.id, named_at: iso(c.namedAt), active_at: c.activeAt === null ? null : iso(c.activeAt), lag_s: 4 },
   ];
   const mode = e.def.unifi?.gateway?.mode;
-  const state = mode === "enforce" ? "enforcing" : mode === "monitor" ? "monitoring" : "off";
+  const state = { enforce: "enforcing", monitor: "monitoring", off: "off" }[mode ?? "off"];
   const gateway = mode && { mode, state, uplinks: ["WAN"], reasons: [],
     families: ["ipv4", "ipv6"].map(family => ({ family, state, misses: 0 })) };
   return { ...template, gateway, edge: id, name: e.def.name, online: e.online, last_seen: iso(e.online ? Date.now() - 15_000 : e.lastSeen), config: c.id, config_published_at: iso(c.namedAt), named, rollout: rolloutFromNamed(named, e.online) };

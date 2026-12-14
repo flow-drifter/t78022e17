@@ -321,16 +321,10 @@ export function seed(fixtures: Fixtures, now = Date.now(), consoleIcon?: string)
   const pick = <T>(xs: T[]) => xs[Math.floor(rand() * xs.length)];
   const logs: LogRecord[] = [];
   const blockedNames = Object.keys(LISTED);
-  for (let i = 0; i < 260; i++) {
-    const dev = pick(devices);
-    const edgeId = dev.edge ?? "e-home";
-    const offline = edgeId === "e-cabin";
-    const ts = now - Math.floor((offline ? 3 * HOUR + 20 * MIN : 0) + rand() ** 1.6 * 26 * HOUR) - i * 137;
-    const prof = profileOf[dev.key] ?? "default";
-    const kids = prof === "kids";
+  function sampleQuery(kids: boolean) {
     const roll = rand();
     let qname = pick(ALLOWED_NAMES);
-    let decision = "allow";
+    let decision: "allow" | "block" | "servfail" = "allow";
     let reason: unknown = null;
     if (roll < 0.22) {
       const candidates = blockedNames.filter((n) => LISTED[n].bundle === "block-common" || kids);
@@ -344,6 +338,17 @@ export function seed(fixtures: Fixtures, now = Date.now(), consoleIcon?: string)
       qname = "broken.example.invalid";
       decision = "servfail";
     }
+    const answers = { allow: ["203.0.113.10"], block: ["0.0.0.0"], servfail: [] };
+    return { qname, decision, reason, answers: answers[decision] };
+  }
+  for (let i = 0; i < 260; i++) {
+    const dev = pick(devices);
+    const edgeId = dev.edge ?? "e-home";
+    const offline = edgeId === "e-cabin";
+    const ts = now - Math.floor((offline ? 3 * HOUR + 20 * MIN : 0) + rand() ** 1.6 * 26 * HOUR) - i * 137;
+    const prof = profileOf[dev.key] ?? "default";
+    const kids = prof === "kids";
+    const { qname, decision, reason, answers } = sampleQuery(kids);
     const id = Buffer.from(`${iso(ts)}\t${edgeId}\tb-demo\t${i}`).toString("base64url");
     logs.push({
       id,
@@ -363,7 +368,7 @@ export function seed(fixtures: Fixtures, now = Date.now(), consoleIcon?: string)
       rcode: decision === "servfail" ? "SERVFAIL" : "NOERROR",
       decision,
       reason,
-      answers: decision === "allow" ? ["203.0.113.10"] : decision === "block" ? ["0.0.0.0"] : [],
+      answers,
       targets: [],
       cname: [],
       truncated: false,

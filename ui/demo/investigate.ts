@@ -183,6 +183,38 @@ function addRecords(s: DemoState, now: number, like: { device: string; qname: st
   return added;
 }
 
+// A live block is raised at query time. A replay alert is raised when the feed changes.
+function alertHistory(s: DemoState) {
+  const history = new Map<number, HistoryRow[]>();
+  for (const a of s.alerts) {
+    const traffic = a.kind === "category_blocked" || a.kind === "category_answered";
+    const records = traffic && a.state === "open" ? copiesOf(s, a, HOUR).sort((x, y) => x.ts.localeCompare(y.ts)) : [];
+    const copied = records.map(r => Date.parse(r.ts));
+    const context = records.length ? s.unifi.contexts.get(records[0].id) : undefined;
+    if (context) {
+      s.unifi.alerts.set(a.id, context);
+      a.details = { ...a.details as Rec, answered_at: context.at, record: context.record, device_key: context.device_key,
+        assignment: context.assignment, network: context.network, mac: context.mac, selected: context.selected };
+    }
+    let raises: number[];
+    if (copied.length > 0 && a.kind !== "category_answered") {
+      raises = copied;
+      a.count = copied.length;
+      a.first_seen = iso(copied[0]);
+      a.last_seen = iso(copied[copied.length - 1]);
+    } else {
+      const first = Date.parse(a.first_seen);
+      const last = Date.parse(a.last_seen);
+      const n = Math.max(1, a.count);
+      raises = Array.from({ length: n }, (_, i) => (n === 1 ? first : Math.round(first + ((last - first) * i) / (n - 1))));
+    }
+    const rows: HistoryRow[] = raises.map((at) => ({ at: iso(at), change: "raised", detail: a.details }));
+    if (a.state === "resolved") rows.push({ at: iso(Date.parse(a.last_seen) + 20 * MIN), change: "resolved", detail: null });
+    history.set(a.id, rows);
+  }
+  return history;
+}
+
 function seedInvestigate(s: DemoState, now: number): Investigate {
   // The seeded traffic alert gains what core's details carry: who asked for what, and the request.
   const tv = "a4:83:e7:01:02:03";
@@ -296,34 +328,7 @@ function seedInvestigate(s: DemoState, now: number): Investigate {
   );
 
   captureQueries(s);
-  // A live block is raised at query time. The replay alert is raised when the feed changes.
-  const history = new Map<number, HistoryRow[]>();
-  for (const a of s.alerts) {
-    const traffic = a.kind === "category_blocked" || a.kind === "category_answered";
-    const records = traffic && a.state === "open" ? copiesOf(s, a, HOUR).sort((x, y) => x.ts.localeCompare(y.ts)) : [];
-    const copied = records.map(r => Date.parse(r.ts));
-    const context = records.length ? s.unifi.contexts.get(records[0].id) : undefined;
-    if (context) {
-      s.unifi.alerts.set(a.id, context);
-      a.details = { ...a.details as Rec, answered_at: context.at, record: context.record, device_key: context.device_key,
-        assignment: context.assignment, network: context.network, mac: context.mac, selected: context.selected };
-    }
-    let raises: number[];
-    if (copied.length > 0 && a.kind !== "category_answered") {
-      raises = copied;
-      a.count = copied.length;
-      a.first_seen = iso(copied[0]);
-      a.last_seen = iso(copied[copied.length - 1]);
-    } else {
-      const first = Date.parse(a.first_seen);
-      const last = Date.parse(a.last_seen);
-      const n = Math.max(1, a.count);
-      raises = Array.from({ length: n }, (_, i) => (n === 1 ? first : Math.round(first + ((last - first) * i) / (n - 1))));
-    }
-    const rows: HistoryRow[] = raises.map((at) => ({ at: iso(at), change: "raised", detail: a.details }));
-    if (a.state === "resolved") rows.push({ at: iso(Date.parse(a.last_seen) + 20 * MIN), change: "resolved", detail: null });
-    history.set(a.id, rows);
-  }
+  const history = alertHistory(s);
 
   const allow = (a: Pick<Allow, "edge" | "allow_id" | "source_addr" | "device" | "kind" | "target" | "state"> & { madeAgo: number; expiresIn: number; endedAgo?: number; ackedAgo?: number }): Allow => ({
     edge: a.edge,
