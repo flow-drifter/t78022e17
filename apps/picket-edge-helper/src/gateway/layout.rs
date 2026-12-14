@@ -28,6 +28,10 @@ use crate::iptables::model::{Rule, Spec, Table};
 pub const GW: &str = "PICKET-GW";
 /// How deep the walk from `OUTPUT` goes.
 const MAX_DEPTH: usize = 8;
+/// Most rules one walk reads, counting a chain again each time it is reached: chains reached
+/// many times over (shared dispatch chains) can't hold the gateway thread, and its watchdog, for
+/// long. Far above a gateway's own path.
+const MAX_WORK: usize = 50_000;
 const TERMINAL: [&str; 4] = ["ACCEPT", "DROP", "REJECT", "RETURN"];
 
 /// Is `r` Picket's jump to [`GW`]?
@@ -139,6 +143,8 @@ struct Walk<'a> {
     found: Vec<Place>,
     other_paths: HashSet<String>,
     stack: Vec<String>,
+    /// Rules still to be read ([`MAX_WORK`]).
+    work: usize,
 }
 
 impl Walk<'_> {
@@ -152,6 +158,10 @@ impl Walk<'_> {
         let Some(ch) = self.t.chain(name) else {
             return Ok(());
         };
+        self.work = self
+            .work
+            .checked_sub(ch.rules.len() + 1)
+            .ok_or_else(|| format!("the gateway's path reaches more than {MAX_WORK} rules"))?;
         self.stack.push(name.to_owned());
         let rules: Vec<&Rule> = ch.rules.iter().filter(|r| !is_gw_jump(r)).collect();
         let mut specs = Vec::with_capacity(rules.len());
@@ -215,6 +225,7 @@ pub fn find(t: &Table, uplinks: &[String]) -> Layout {
         found: Vec::new(),
         other_paths: HashSet::new(),
         stack: Vec::new(),
+        work: MAX_WORK,
     };
     if let Err(e) = w.chain("OUTPUT", &Way::default()) {
         return Layout::Unavailable(e);
@@ -274,6 +285,30 @@ mod tests {
     /// Block All.
     pub(crate) const BASIC: &str =
         include_str!("../../../../fixtures/unifi/filter-gateway-output-block-all.rules");
+
+    /// Chains that each dispatch many times to the next one: the walk stops at its work budget
+    /// instead of reading the last chain millions of times.
+    #[test]
+    fn repeated_dispatch_to_shared_chains_is_bounded() {
+        let mut text =
+            String::from("*filter\n:INPUT ACCEPT [0:0]\n:FORWARD ACCEPT [0:0]\n:OUTPUT ACCEPT [0:0]\n");
+        for i in 0..7 {
+            text.push_str(&format!(":C{i} - [0:0]\n"));
+        }
+        text.push_str("-A OUTPUT -j C0\n");
+        for i in 0..6 {
+            for p in 0..12 {
+                text.push_str(&format!("-A C{i} -p tcp --dport {} -j C{}\n", 1000 + p, i + 1));
+            }
+        }
+        text.push_str("-A C6 -p udp -j ACCEPT\nCOMMIT\n");
+        let started = std::time::Instant::now();
+        match find(&t(&text), &up(&["eth4"])) {
+            Layout::Unavailable(why) => assert!(why.contains("more than"), "{why}"),
+            other => panic!("{other:?}"),
+        }
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+    }
 
     #[test]
     fn the_block_of_the_gateways_external_traffic_is_found() {

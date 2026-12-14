@@ -738,6 +738,55 @@ fn unifi_gateway_destination_rules() {
     );
     // Off on any platform.
     c.ok(EntityKind::Edge, json!({"id": "g3", "name": "g3", "key": picket_api::ids::fingerprint_spki(b"g3"), "platform": "debian", "unifi": {"gateway": {"mode": "off"}}}));
+    // Within each list's limit, but no room for what the edge adds itself (Core among the
+    // management endpoints; Core, time, the controller and the edge's upstreams among the
+    // protected destinations): refused here, not turned into an unavailable Enforce on the edge.
+    use picket_api::gateway::{MAX_MANAGEMENT, MAX_PROTECTED};
+    let management: Vec<String> = (0..MAX_MANAGEMENT)
+        .map(|i| format!("192.0.2.{}:22", 50 + i))
+        .collect();
+    refused(
+        c.update(
+            EntityKind::Edge,
+            "g1",
+            edge(json!({"mode": "enforce", "management": management})),
+        ),
+        "too_many",
+    );
+    c.update(
+        EntityKind::Edge,
+        "g1",
+        edge(json!({"mode": "enforce", "management": management[1..]})),
+    )
+    .unwrap();
+    let protect = |n: usize| -> Vec<Value> {
+        (0..n)
+            .map(|i| json!({"net": format!("203.0.113.{}", i % 256), "proto": "tcp", "port": 443, "why": "updates"}))
+            .collect()
+    };
+    refused(
+        c.update(
+            EntityKind::Edge,
+            "g1",
+            edge(json!({"mode": "enforce", "protect": protect(MAX_PROTECTED)})),
+        ),
+        "too_many",
+    );
+    // Room for Core, time and the controller is not enough: the edge's upstreams count too.
+    refused(
+        c.update(
+            EntityKind::Edge,
+            "g1",
+            edge(json!({"mode": "monitor", "protect": protect(MAX_PROTECTED - 4)})),
+        ),
+        "too_many",
+    );
+    c.update(
+        EntityKind::Edge,
+        "g1",
+        edge(json!({"mode": "monitor", "protect": protect(MAX_PROTECTED - 16)})),
+    )
+    .unwrap();
 }
 
 /// #11: the cross-check names a shared upstream group. Each member is checked against the

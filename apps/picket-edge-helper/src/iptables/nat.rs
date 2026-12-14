@@ -478,10 +478,16 @@ impl Class<'_> {
             let Some(s) = r.spec() else {
                 return Outcome::NotCovered;
             };
+            let m = self.rule_match(s);
             if super::layout::is_ours(r) {
+                // `PICKET-FWD` accepts granted destinations, a query to one among them: ahead
+                // of the hook, it may let the query skip it. The other chains only return or
+                // reject.
+                if r.target_name() == Some(super::layout::FWD) && m != Tri::Never {
+                    return Outcome::NotCovered;
+                }
                 continue;
             }
-            let m = self.rule_match(s);
             if m == Tri::Never {
                 continue;
             }
@@ -646,8 +652,8 @@ fn redirect_coverage_within(
 /// `hook` from the built-in chain `from` of a filter table, or meet a DROP or REJECT on the way?
 /// Where the IPv6 DNS reject sits first in a UniFi hook chain, this proves that nothing ahead of
 /// the hook accepts the query instead. The walk is the redirect check's: conservative, memoised
-/// and bounded; Picket's own jumps are skipped, an `ACCEPT` or unknown target that may match
-/// breaks the proof, and falling off the built-in chain (its policy) is not reaching the hook.
+/// and bounded; Picket's own jumps are skipped, except one to `PICKET-FWD` that may match (it
+/// accepts granted destinations); an `ACCEPT` or unknown target that may match breaks the proof, and falling off the built-in chain (its policy) is not reaching the hook.
 pub fn hook_reached(
     t: &Table,
     family: Family,
@@ -1002,5 +1008,26 @@ mod tests {
             "192.168.1.1",
             &a
         ));
+    }
+
+    /// A `PICKET-FWD` jump that may take a network's query ahead of the IPv6 DNS reject's hook
+    /// can accept it (a granted destination): the hook isn't proven reached. One for another
+    /// network, or a jump to the reject itself, doesn't matter.
+    #[test]
+    fn an_accepting_picket_jump_ahead_of_the_hook_breaks_the_proof() {
+        let table = |first: &str| {
+            Table::parse(&format!(
+                "-P FORWARD ACCEPT\n-N PICKET-FWD\n-N PICKET-DNS6\n-N HOOK\n{first}-A FORWARD -j HOOK\n\
+-A HOOK -i br10 -j PICKET-DNS6\n-A PICKET-FWD -m set --match-set picket-g6 dst -j ACCEPT\n\
+-A PICKET-FWD -j RETURN\n-A PICKET-DNS6 -j REJECT\n"
+            ))
+            .unwrap()
+        };
+        let subnets: Vec<IpNet> = vec!["2001:db8:10::/64".parse().unwrap(), "fe80::/64".parse().unwrap()];
+        let reached = |t: &Table| hook_reached(t, Family::V6, "br10", &subnets, "FORWARD", "HOOK");
+        assert!(reached(&table("")));
+        assert!(!reached(&table("-A FORWARD -i br10 -j PICKET-FWD\n")));
+        assert!(reached(&table("-A FORWARD -i br0 -j PICKET-FWD\n")));
+        assert!(reached(&table("-A FORWARD -i br10 -j PICKET-DNS6\n")));
     }
 }

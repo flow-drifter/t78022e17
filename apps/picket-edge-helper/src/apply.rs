@@ -35,30 +35,47 @@ impl<'de> Deserialize<'de> for Ifname {
     }
 }
 
-/// Unlike Vec's deserializer, do not trust size_hint or grow past the supported count.
-fn interfaces<'de, D, T>(d: D) -> Result<Vec<T>, D::Error>
+/// Unlike Vec's deserializer, do not trust size_hint or grow past the supported count
+/// (`MAX_INTERFACES`, which also bounds the redirect checks): too many `what`.
+fn bounded<'de, D, T>(d: D, what: &'static str) -> Result<Vec<T>, D::Error>
 where
     D: Deserializer<'de>,
     T: Deserialize<'de>,
 {
-    struct List<T>(PhantomData<T>);
+    struct List<T>(&'static str, PhantomData<T>);
     impl<'de, T: Deserialize<'de>> Visitor<'de> for List<T> {
         type Value = Vec<T>;
         fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-            f.write_str("a bounded interface list")
+            write!(f, "a bounded list of {}", self.0)
         }
         fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Vec<T>, A::Error> {
             let mut out = Vec::new();
             while let Some(item) = seq.next_element()? {
                 if out.len() == MAX_INTERFACES {
-                    return Err(de::Error::custom("too many interfaces"));
+                    return Err(de::Error::custom(format!("too many {}", self.0)));
                 }
                 out.push(item);
             }
             Ok(out)
         }
     }
-    d.deserialize_seq(List(PhantomData))
+    d.deserialize_seq(List(what, PhantomData))
+}
+
+fn interfaces<'de, D, T>(d: D) -> Result<Vec<T>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    bounded(d, "interfaces")
+}
+
+fn redirects<'de, D, T>(d: D) -> Result<Vec<T>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    bounded(d, "redirect checks")
 }
 
 #[derive(Default, Deserialize)]
@@ -84,6 +101,7 @@ struct Redirect {
 pub(crate) struct Apply {
     #[serde(deserialize_with = "interfaces")]
     interfaces: Vec<Interface>,
+    #[serde(deserialize_with = "redirects")]
     redirect: Vec<Redirect>,
 }
 
@@ -136,5 +154,10 @@ mod tests {
             vec![r#"{"name":"br0"}"#; super::MAX_INTERFACES + 1].join(",")
         );
         assert!(error(&many).contains("too many interfaces"));
+        let checks = format!(
+            r#"{{"redirect":[{}]}}"#,
+            vec![r#"{"interfaces":["br0"],"port":53}"#; super::MAX_INTERFACES + 1].join(",")
+        );
+        assert!(error(&checks).contains("too many redirect checks"));
     }
 }

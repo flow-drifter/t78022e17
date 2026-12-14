@@ -252,11 +252,16 @@ fn netlink_replies() {
 fn socket_requests_and_ip_addr_json() {
     let mut rng = Rng(0x5eed_0003);
     let frames: [&[u8]; 4] = [
-        br#"{"type":"apply","id":1,"data":{"interfaces":[{"name":"br0","mode":"enforce"}],"redirect":{"interfaces":["br0"],"port":5335,"ipv6":false}}}"#,
+        br#"{"type":"apply","id":1,"data":{"interfaces":[{"name":"br0","mode":"enforce"}],"redirect":[{"interfaces":["br0"],"port":5335,"ipv6":false}]}}"#,
         br#"{"type":"ensure","id":2,"data":{"entries":[{"set":"picket4","src":"192.168.1.10","dst":"1.1.1.1","timeout_s":300},{"set":"picket-g6","dst":"2001:db8::1","timeout_s":0}]}}"#,
         br#"{"type":"dump","id":3,"data":{"set":"picket6","cursor":"1.4096","limit":4096}}"#,
         br#"{"type":"hello","id":4,"data":{"proto_version":1,"events":false}}"#,
     ];
+    // Every seed parses as it stands, so mutations exercise the current shapes.
+    match parse_request(frames[0]) {
+        Ok((_, Request::Apply(r))) => assert!(!r.redirect.is_empty()),
+        other => panic!("the apply seed must parse: {other:?}"),
+    }
     for _ in 0..3000 {
         let seed = frames[rng.below(frames.len())];
         let f = mutate(&mut rng, seed);

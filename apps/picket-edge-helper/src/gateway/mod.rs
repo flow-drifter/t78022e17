@@ -89,11 +89,16 @@ pub struct Handle {
     status: Mutex<GatewayStatus>,
     woken: Mutex<bool>,
     wake: Condvar,
+    /// Passes asked for and passes done, by number: a reply waits for the pass that saw what it
+    /// asks about, so it never reports an older request's or an older switch's result.
+    passes: Mutex<(u64, u64)>,
+    done: Condvar,
 }
 
 impl Handle {
-    /// Takes a request: the next pass applies it, at once when it changed.
-    pub fn set(&self, r: GatewayRequest) {
+    /// Takes a request: the next pass applies it, at once when it changed. Returns the pass to
+    /// [`Handle::settle`] on before its status is this request's.
+    pub fn set(&self, r: GatewayRequest) -> u64 {
         let changed = {
             let mut g = lock(&self.request);
             let changed = g.as_ref() != Some(&r);
@@ -101,9 +106,44 @@ impl Handle {
             changed
         };
         if changed {
-            *lock(&self.woken) = true;
-            self.wake.notify_one();
+            self.kick()
+        } else {
+            lock(&self.passes).0
         }
+    }
+
+    /// Asks for a pass at once (for example after `disable`): returns its number.
+    pub fn kick(&self) -> u64 {
+        let n = {
+            let mut p = lock(&self.passes);
+            p.0 += 1;
+            p.0
+        };
+        *lock(&self.woken) = true;
+        self.wake.notify_one();
+        n
+    }
+
+    /// Waits up to `d` for pass `n` (and those before it) to finish: false on timeout.
+    pub fn settle(&self, n: u64, d: Duration) -> bool {
+        let g = lock(&self.passes);
+        let (g, _) = self
+            .done
+            .wait_timeout_while(g, d, |p| p.1 < n)
+            .unwrap_or_else(|p| p.into_inner());
+        g.1 >= n
+    }
+
+    /// A pass starts: its number, read before the request and the switch it applies.
+    fn begin(&self) -> u64 {
+        lock(&self.passes).0
+    }
+
+    /// Pass `n` is done and its status is in place.
+    fn finish(&self, n: u64) {
+        let mut p = lock(&self.passes);
+        p.1 = p.1.max(n);
+        self.done.notify_all();
     }
 
     pub fn request(&self) -> Option<GatewayRequest> {
@@ -144,6 +184,9 @@ pub struct Driver {
     /// Picket's Enforce rules are in place and watched.
     armed: bool,
     loaded: bool,
+    /// Why `gateway.json` doesn't hold [`Driver::latch`] (its write or removal failed): retried
+    /// every pass, and reported meanwhile.
+    unsaved: Option<String>,
 }
 
 fn set_name(f: Family) -> &'static str {
@@ -191,12 +234,24 @@ impl Driver {
             return;
         }
         self.loaded = true;
-        if let Ok(Some(bytes)) = b.read_file(LATCH_FILE, 1 << 20) {
-            self.latch = serde_json::from_slice(&bytes).ok();
-        }
+        // A record that can't be read may be a rollback: only a verified Monitor pass clears it.
+        let unreadable = |why: String| Latch {
+            at_ms: b.wall_ms(),
+            reason: format!("{LATCH_FILE} can't be read ({why}), so an earlier rollback may hold"),
+        };
+        self.latch = match b.read_file(LATCH_FILE, 1 << 20) {
+            Ok(None) => None,
+            Ok(Some(bytes)) => match serde_json::from_slice(&bytes) {
+                Ok(l) => Some(l),
+                Err(e) => Some(unreadable(e.to_string())),
+            },
+            Err(e) => Some(unreadable(e.to_string())),
+        };
     }
 
-    fn store_latch(&self, b: &dyn Backend) {
+    /// Writes [`Driver::latch`] to `gateway.json` (or removes it); a failure is kept in
+    /// [`Driver::unsaved`] and retried by the next pass.
+    fn store_latch(&mut self, b: &dyn Backend) {
         let r = match &self.latch {
             Some(l) => {
                 let bytes = serde_json::to_vec(l).unwrap_or_default();
@@ -204,9 +259,10 @@ impl Driver {
             }
             None => b.remove_file(LATCH_FILE),
         };
-        if let Err(e) = r {
+        self.unsaved = r.err().map(|e| {
             tracing::warn!("gateway: writing {LATCH_FILE}: {e}");
-        }
+            e.to_string()
+        });
     }
 
     /// Brings one family to `mode` (`allow`: placing is allowed at all).
@@ -337,6 +393,7 @@ impl Driver {
         req: &GatewayRequest,
         watch: bool,
         status: &mut GatewayStatus,
+        cleanup: &mut Vec<&'static str>,
     ) {
         // The watchdog, while Enforce is in place.
         if watch {
@@ -360,10 +417,13 @@ impl Driver {
                     self.store_latch(b);
                     self.armed = false;
                     status.families.clear();
+                    cleanup.clear();
                     for f in Family::BOTH {
-                        status
-                            .families
-                            .push(Self::family(b, f, GatewayMode::Off, req, false).status);
+                        let fp = Self::family(b, f, GatewayMode::Off, req, false);
+                        if fp.may_be_placed {
+                            cleanup.push(f.label());
+                        }
+                        status.families.push(fp.status);
                     }
                     status.reasons.push(format!("rolled back: {reason}"));
                 }
@@ -382,6 +442,9 @@ impl Driver {
         disabled: bool,
     ) -> GatewayStatus {
         self.load(b);
+        if self.unsaved.is_some() {
+            self.store_latch(b);
+        }
         // A changed upstream, a temporary Off (for example an oversized request)
         // or a restart must not re-arm Enforce. Only a verified Monitor pass may do so.
         let explicit_off = req.is_some_and(|r| r.mode == GatewayMode::Off);
@@ -419,9 +482,14 @@ impl Driver {
             }
         }
         let mut placed_any = false;
+        // Families whose removal of Picket's rules isn't confirmed yet.
+        let mut cleanup: Vec<&'static str> = Vec::new();
         for f in Family::BOTH {
             let fp = Self::family(b, f, mode, &req, allow);
             placed_any |= fp.may_be_placed;
+            if mode == GatewayMode::Off && fp.may_be_placed {
+                cleanup.push(f.label());
+            }
             if let Some(r) = &fp.status.reason
                 && fp.status.state != "verified"
             {
@@ -445,6 +513,7 @@ impl Driver {
             &req,
             mode == GatewayMode::Enforce && allow && placed_any,
             &mut status,
+            &mut cleanup,
         );
         let verified = status.families.iter().any(|f| f.state == "verified")
             && status
@@ -462,11 +531,27 @@ impl Driver {
             last_ok_ms: self.watchdog.last_ok_ms,
             rolled_back_ms: self.latch.as_ref().map(|l| l.at_ms),
         };
+        if !cleanup.is_empty() {
+            status.reasons.push(format!(
+                "removing Picket's rules isn't confirmed in {}: retried every pass, so they may still be in place",
+                cleanup.join(" and ")
+            ));
+        }
+        if let Some(e) = &self.unsaved {
+            status.reasons.push(match self.latch {
+                Some(_) => format!("the rollback isn't saved ({LATCH_FILE}: {e}): a restart would forget it"),
+                None => format!(
+                    "the cleared rollback isn't saved ({LATCH_FILE}: {e}): a restart would roll back again"
+                ),
+            });
+        }
         status.state = if self.latch.is_some() && !explicit_off && req.mode != GatewayMode::Monitor {
             state::ROLLED_BACK
         } else {
             match req.mode {
-                GatewayMode::Off => state::OFF,
+                // Off only once nothing of Picket's can be left in the gateway's path.
+                GatewayMode::Off if cleanup.is_empty() => state::OFF,
+                GatewayMode::Off => state::UNAVAILABLE,
                 _ if !verified || mode != req.mode || !allow => state::UNAVAILABLE,
                 GatewayMode::Monitor => state::MONITORING,
                 GatewayMode::Enforce => state::ENFORCING,
@@ -529,10 +614,12 @@ pub fn run(
 ) {
     let mut d = Driver::default();
     loop {
+        let n = shared.gateway.begin();
         let req = shared.gateway.request();
         let disabled = shared.snapshot().conditions.helper_disabled;
         let s = d.pass(&*b, &*p, req.as_ref(), disabled);
         shared.gateway.put_status(s);
+        shared.gateway.finish(n);
         shared.gateway.wait(PASS_EVERY);
     }
 }

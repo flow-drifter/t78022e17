@@ -601,13 +601,21 @@ pub fn plan(t: &Table, w: &Want<'_>) -> Plan {
             };
             p.states.push((Obj::Dns6(iface.clone()), state));
             // In place, but only a reject every query meets protects: nothing ahead of the hooks
-            // may accept the network's port-53 traffic.
+            // may accept the network's port-53 traffic. That needs the network's own subnets
+            // (link-local alone would prove too much) and `PICKET-DNS6` holding the reject.
+            let dns6_chain_ok = p
+                .states
+                .iter()
+                .any(|(o, st)| *o == Obj::Chain(DNS6) && *st == ObjState::Ok);
             let mut subnets = w.scopes.subnets.get(iface).cloned().unwrap_or_default();
             subnets.push(IpNet::V6(ipnet::Ipv6Net::new_assert(
                 std::net::Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 0),
                 64,
             )));
             let reached = state == ObjState::Ok
+                && dns6_chain_ok
+                && w.scopes.unverified.is_none()
+                && w.scopes.subnets.contains_key(iface.as_str())
                 && [("INPUT", input), ("FORWARD", forward)]
                     .iter()
                     .all(|(from, hook)| nat::hook_reached(t, Family::V6, iface, &subnets, from, hook));
@@ -658,6 +666,54 @@ mod tests {
             }
         }
         s
+    }
+
+    /// The IPv6 DNS reject is proven only with `PICKET-DNS6` holding the reject, and against
+    /// the network's own subnets: not when the chain reads back wrong, and not when the
+    /// network's sources aren't known (link-local alone would make a global source's allow
+    /// look impossible).
+    #[test]
+    fn the_dns6_reject_needs_its_chain_and_the_networks_subnets() {
+        let table = |dns6_chain: &[String]| {
+            let mut text = String::from("-P INPUT ACCEPT\n-P FORWARD ACCEPT\n-N PICKET-DNS6\n");
+            for (hook, fwd) in [("INPUT", false), ("FORWARD", true)] {
+                for r in dns6_rules("br0", fwd) {
+                    text.push_str(&format!("-A {hook} {r}\n"));
+                }
+            }
+            for r in dns6_chain {
+                text.push_str(&format!("-A {DNS6} {r}\n"));
+            }
+            Table::parse(&text).unwrap()
+        };
+        let dns6 = vec!["br0".to_string()];
+        let mut scopes = Scopes::default();
+        scopes
+            .subnets
+            .insert("br0".into(), vec!["2001:db8:1::/64".parse().unwrap()]);
+        let reached = |t: &Table, scopes: &Scopes| {
+            let w = Want {
+                family: Family::V6,
+                platform: Platform::Debian,
+                interfaces: &[],
+                dns6: &dns6,
+                disabled: false,
+                scopes,
+            };
+            plan(t, &w).dns6_reached
+        };
+        let good = chain_rules(Family::V6, DNS6, &[]);
+        assert_eq!(reached(&table(&good), &scopes), vec![("br0".to_string(), true)]);
+        assert_eq!(
+            reached(&table(&good[..1]), &scopes),
+            vec![("br0".to_string(), false)]
+        );
+        assert_eq!(
+            reached(&table(&good), &Scopes::default()),
+            vec![("br0".to_string(), false)]
+        );
+        scopes.unverified = Some("the gateway's addresses can't be read".into());
+        assert_eq!(reached(&table(&good), &scopes), vec![("br0".to_string(), false)]);
     }
 
     #[test]

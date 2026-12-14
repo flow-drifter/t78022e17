@@ -43,8 +43,22 @@ impl Drop for Helper {
     }
 }
 
+/// No management endpoint answers.
+struct NoNet;
+
+impl picket_edge_helper::gateway::watchdog::Prober for NoNet {
+    fn reachable(&self, _: std::net::SocketAddr) -> bool {
+        false
+    }
+}
+
 /// A helper serving `helper.sock` in a fresh directory, accepting this process's UID as the edge.
 pub fn start() -> Helper {
+    start_with(Box::new(NoNet))
+}
+
+/// [`start`], the gateway's watchdog reaching management as `p` says.
+pub fn start_with(p: Box<dyn picket_edge_helper::gateway::watchdog::Prober>) -> Helper {
     let dir = tempfile::tempdir_in(picket_api::socket_test_base()).unwrap();
     let path = dir.path().join("helper.sock");
     let b = Arc::new(FakeBackend::new());
@@ -64,6 +78,12 @@ pub fn start() -> Helper {
     let (etx, erx) = sync_channel::<Cmd>(16);
     std::thread::spawn(move || engine::run(e, erx));
     let fast = fast::spawn(b.clone(), shared.clone(), etx.clone()).expect("the fast worker starts");
+    // The gateway's thread, as the helper runs it: `gateway` and `disable` answer after its pass.
+    {
+        let gb: Arc<dyn picket_edge_helper::backend::Backend> = b.clone();
+        let gs = shared.clone();
+        std::thread::spawn(move || picket_edge_helper::gateway::run(gb, gs, p));
+    }
     let l = server::bind(&path, None).unwrap();
     let l = tokio::net::UnixListener::from_std(l).unwrap();
     let (stop, rx) = watch::channel(false);

@@ -1039,8 +1039,9 @@ fn cover(s: &Spec, iface: &str, scopes: &Scopes) -> Cover {
     for name in s.modules.iter().filter(|m| m.name == "set").filter_map(src_set) {
         match scopes.sets.get(name) {
             Some(Ok(members)) => {
-                let full =
-                    !subnets.is_empty() && subnets.iter().all(|x| members.iter().any(|m| m.contains(x)));
+                // Members together may cover a subnet none covers alone (its two halves).
+                let union = IpNet::aggregate(members);
+                let full = !subnets.is_empty() && subnets.iter().all(|x| union.iter().any(|m| m.contains(x)));
                 if !full && c == Cover::Full {
                     c = Cover::Partial;
                 }
@@ -1450,6 +1451,24 @@ mod tests {
 
     fn chain(text: &str) -> Table {
         Table::parse(text).unwrap()
+    }
+
+    /// A source set whose members only together hold the network (its two halves) covers it;
+    /// one half alone doesn't, and a set that can't be read verifies nothing.
+    #[test]
+    fn source_set_members_cover_a_subnet_together() {
+        let t = chain("-N C\n-A C -m set --match-set NETS src -j DROP\n");
+        let spec = t.chain("C").unwrap().rules[0].spec().unwrap();
+        let mut sc = Scopes::default();
+        sc.subnets
+            .insert("br0".into(), vec!["192.0.2.0/24".parse().unwrap()]);
+        let halves = vec!["192.0.2.0/25".parse().unwrap(), "192.0.2.128/25".parse().unwrap()];
+        sc.sets.insert("NETS".into(), Ok(halves.clone()));
+        assert_eq!(cover(spec, "br0", &sc), Cover::Full);
+        sc.sets.insert("NETS".into(), Ok(halves[..1].to_vec()));
+        assert_eq!(cover(spec, "br0", &sc), Cover::Partial);
+        sc.sets.insert("NETS".into(), Err("unreadable".into()));
+        assert!(matches!(cover(spec, "br0", &sc), Cover::Unverified(_)));
     }
 
     #[test]
