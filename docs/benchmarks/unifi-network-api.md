@@ -14,7 +14,7 @@ successful read.
 | Group assignments | `network-members-groups` returned stable IDs and offline members. The same client could join two groups. Renaming a group preserved its ID. | A controller read has to cover every referenced object. A matching name is insufficient. |
 | Client rename and group writes | A saved client could have an alias. Empty client groups with a Picket prefix, membership edits and removal worked with write access. | Check the result by reading the object again. Avoid unrelated membership changes. |
 | Infrastructure | `stat/device` returned uplinks and port metadata. A temporary tag update was confirmed by reading back membership before cleanup. | Test the API key's permissions and adoption fields separately. |
-| Device images | Active clients exposed fingerprint IDs. | A saved image filename alone cannot establish a custom upload. Retrieval of a genuine custom upload was not verified. |
+| Device images | Clients exposed fingerprint IDs. A saved client's `ai_icon` held an uploaded icon: an ID and image addresses. The controller refused addresses outside `ui.com`. `icon_filename` was the ID of a UniFi product's icon in Ubiquiti's public catalogue. The same catalogue gave one icon for each adopted device's `model`. | `icon_filename` is not a custom upload. The `ai_icon` was written through the API with a public image. An upload made in the web UI was not tested. |
 | Wired movement | A site-wide `ports/history/timeline` read with millisecond bounds returned cable moves. Narrow overlapping windows also returned the events. | Topology could show the old switch port after a move. Use it for parent relationships, prefer port events for location, and show uncertainty. |
 | Network interception | The site NAT endpoint accepted a network-scoped rule per family and supported read, in-place port change, disable, re-enable and delete. | Test the resulting rules and listener. A successful API write alone cannot establish interception. |
 | Object Manager block | The generated policy referenced the object and source network. The effective rules used source sets and a drop before the zone default in each family. | Packet-flow checks for the block were IPv4 only. Verify IPv6 independently. |
@@ -23,6 +23,19 @@ Network 11.1.61 uses `device-tags` with `member_device_macs`. Membership
 edits send additions and removals. A site-wide NAT rule index must be unique
 across both address families. A port-only filter must omit the destination
 address. An empty address was rejected.
+
+These rules are built into the fake controller that the tests share
+(`crates/picket-unifi/src/testkit.rs`):
+
+- A source or destination NAT rule needs a translated address. A masquerade
+  rule may not have one, including an exclusion.
+- A firewall group filter may not also set an address, port or network, even
+  an empty one. The groups it names must exist.
+- A firewall group name is unique and has at most 64 characters. The API set
+  no limit on NAT rule descriptions or WAN SLA names up to 256. The
+  32-character limit belongs to the web UI.
+- Deleting a firewall group succeeded while an enabled NAT rule still named
+  it. The rule stayed and could no longer be updated. Delete the rules first.
 
 In the wired timeline, `source_mac` identifies the reporting switch. Both
 ends can report a link, so use the parent's port. Wireless connect and

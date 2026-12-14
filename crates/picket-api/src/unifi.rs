@@ -254,13 +254,17 @@ pub struct Uplink {
     pub port_name: Option<String>,
 }
 
-/// Inventory metadata only. None of these values can select an assignment or a URL.
+/// Which icon a client or device shows, as the edge reads it from the controller. Inventory
+/// metadata only: it never selects an assignment, and Core requests no image.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Artwork {
-    pub custom: Option<String>,
-    pub manual: Option<u32>,
-    pub detected: Option<u32>,
+    /// Keys into Core's local image catalogue, the preferred first (`picket_unifi::icons`).
+    pub keys: Vec<String>,
+    /// Where the icon an operator uploaded is, when `keys` starts with one (`custom/<id>`). Core
+    /// only lists it for the importer an operator runs.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub custom_url: Option<String>,
 }
 
 /// A client (active, or known and saved).

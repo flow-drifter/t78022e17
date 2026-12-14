@@ -31,6 +31,7 @@ See [edge activation](docs/edge-activation.md) for staged updates, recovery and 
 | `providers/download/<id>`, `providers/lookup/<id>` | The built-in modules, one crate each, depending on the SDK (`dns` also on `picket-wire`) |
 | `crates/picket-api` | Serde types for every interface |
 | `crates/picket-release` | [Signed edge release manifest](docs/edge-release.md), packaging tool and file verifier |
+| `crates/picket-unifi` | The UniFi controller's API: client, endpoints, device icons and the tests' fake controller; no other `picket-*` crate (edge, UniFi guard) |
 | `crates/picket-schedule` | The `dynamic` feed scheduler's learner and its backtests (core re-exports them) |
 | `apps/picket-edge` | The edge service and CLI |
 | `apps/picket-edge-helper` | The ipset/iptables helper |

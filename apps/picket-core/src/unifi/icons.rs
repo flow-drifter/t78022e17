@@ -1,9 +1,11 @@
-//! Local thumbnails. The importer validates and re-encodes images, then publishes the
-//! catalogue atomically. Inventory fields only select entries in that catalogue. Even
-//! a controller supplying an image URL cannot initiate a request or choose a file path.
+//! Local thumbnails. The importer (`scripts/unifi-icons.py`) validates and re-encodes images, then
+//! publishes the catalogue atomically. An inventory only names entries in that catalogue, so a
+//! controller can't make Core request anything or choose a file path. Where uploaded icons are is
+//! listed for the importer ([`list_uploads`]), which an operator runs.
 use std::collections::BTreeMap;
 use std::io::Read;
 use std::path::Path;
+use std::sync::{Mutex, PoisonError};
 
 use axum::extract::State;
 use axum::http::header;
@@ -14,7 +16,8 @@ use sha2::{Digest, Sha256};
 use crate::state::SharedState;
 use crate::web::error::{ApiError, ApiPath, ApiResult};
 
-type Catalogue = BTreeMap<String, String>;
+/// Catalogue key to image digest, or to an address.
+pub(super) type Catalogue = BTreeMap<String, String>;
 
 fn bounded(path: &Path, limit: u64) -> Option<Vec<u8>> {
     let mut bytes = Vec::new();
@@ -33,32 +36,54 @@ fn valid_hash(hash: &str) -> bool {
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
-/// Called in the same blocking task that parses a read. Failure affects only the artwork.
-pub(super) fn resolve(dir: &Path, inv: &mut Inventory) {
+/// Most uploaded icons listed for the importer.
+const MAX_UPLOADS: usize = 10_000;
+
+/// Swaps each artwork for the digest of its preferred image in the catalogue. Returns where the
+/// uploaded icons it names are, by catalogue key. Called in the same blocking task that parses a
+/// read. Failure affects only the artwork.
+pub(super) fn resolve(dir: &Path, inv: &mut Inventory) -> Catalogue {
+    let mut uploads = Catalogue::new();
     let index: Catalogue = bounded(&dir.join("index.json"), 4 << 20)
         .and_then(|b| serde_json::from_slice(&b).ok())
         .unwrap_or_default();
+    let mut find = |art: Option<Artwork>| {
+        let art = art?;
+        if let (Some(key), Some(url)) = (art.keys.first(), art.custom_url)
+            && uploads.len() < MAX_UPLOADS
+        {
+            uploads.insert(key.clone(), url);
+        }
+        art.keys
+            .iter()
+            .find_map(|k| index.get(k).filter(|v| valid_hash(v)).cloned())
+    };
     for site in &mut inv.sites {
-        let find = |art: Option<Artwork>, model: Option<&str>| {
-            let art = art.unwrap_or_default();
-            let lookup = |k: &str| index.get(k).filter(|v| valid_hash(v)).cloned();
-            art.custom
-                .and_then(|name| lookup(&format!("custom/{}/{}/{name}", inv.generation, site.id)))
-                .or_else(|| {
-                    [art.manual, art.detected]
-                        .into_iter()
-                        .flatten()
-                        .find_map(|id| lookup(&format!("fingerprint/{id}")))
-                })
-                .or_else(|| lookup(&format!("model/{}", model?)))
-        };
         for c in &mut site.clients {
-            c.icon = find(c.artwork.take(), None);
+            c.icon = find(c.artwork.take());
         }
         for d in &mut site.devices {
-            d.icon = find(d.artwork.take(), Some(&d.model));
+            d.icon = find(d.artwork.take());
         }
     }
+    uploads
+}
+
+/// Writes the uploaded icons of the last complete read to `uploads.json`, for the importer's
+/// `--uploads`. Without a catalogue directory nobody imports, and there is nothing to list.
+pub(super) fn list_uploads(dir: &Path, uploads: &Catalogue) -> anyhow::Result<()> {
+    static WRITING: Mutex<()> = Mutex::new(());
+    let _one = WRITING.lock().unwrap_or_else(PoisonError::into_inner);
+    match std::fs::metadata(dir) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        r => r?,
+    };
+    let path = dir.join("uploads.json");
+    let json = serde_json::to_vec(uploads)?;
+    if std::fs::read(&path).is_ok_and(|old| old == json) {
+        return Ok(());
+    }
+    crate::util::write_atomic(&path, &json, 0o600)
 }
 
 /// Only a verified, locally imported thumbnail can leave the authenticated UI API.

@@ -110,33 +110,32 @@ pub async fn inventory(
         return r;
     }
     let dir = state.data_dir.join("unifi-icons");
-    let parsed =
-        tokio::task::spawn_blocking(move || -> Result<Inventory, (StatusCode, &'static str, String)> {
-            let raw = if gzip {
-                crate::logs::decode::gunzip(&bytes, MAX_INVENTORY_BYTES).map_err(|e| {
-                    (
-                        StatusCode::BAD_REQUEST,
-                        "bad_body",
-                        format!("the body isn't gzip within bounds: {e}"),
-                    )
-                })?
-            } else {
-                bytes.to_vec()
-            };
-            let mut inv: Inventory = serde_json::from_slice(&raw).map_err(|e| {
+    let parsed = tokio::task::spawn_blocking(move || -> Result<_, (StatusCode, &'static str, String)> {
+        let raw = if gzip {
+            crate::logs::decode::gunzip(&bytes, MAX_INVENTORY_BYTES).map_err(|e| {
                 (
                     StatusCode::BAD_REQUEST,
                     "bad_body",
-                    format!("not an inventory: {e}"),
+                    format!("the body isn't gzip within bounds: {e}"),
                 )
-            })?;
-            inv.check()
-                .map_err(|e| (StatusCode::UNPROCESSABLE_ENTITY, "invalid", e))?;
-            super::icons::resolve(&dir, &mut inv);
-            Ok(inv)
-        })
-        .await;
-    let inv = match parsed {
+            })?
+        } else {
+            bytes.to_vec()
+        };
+        let mut inv: Inventory = serde_json::from_slice(&raw).map_err(|e| {
+            (
+                StatusCode::BAD_REQUEST,
+                "bad_body",
+                format!("not an inventory: {e}"),
+            )
+        })?;
+        inv.check()
+            .map_err(|e| (StatusCode::UNPROCESSABLE_ENTITY, "invalid", e))?;
+        let uploads = super::icons::resolve(&dir, &mut inv);
+        Ok((inv, uploads))
+    })
+    .await;
+    let (inv, uploads) = match parsed {
         Ok(Ok(i)) => i,
         Ok(Err((status, code, message))) => return error(status, code, message),
         Err(_) => return retry(error(StatusCode::SERVICE_UNAVAILABLE, "unavailable", "try again")),
@@ -153,6 +152,12 @@ pub async fn inventory(
         Ok(ack) => {
             if !ack.stored.is_empty() {
                 state.edges.publisher.trigger(None);
+                let dir = state.data_dir.join("unifi-icons");
+                let listed =
+                    tokio::task::spawn_blocking(move || super::icons::list_uploads(&dir, &uploads)).await;
+                if let Ok(Err(e)) = listed {
+                    tracing::warn!(error = %e, "the uploaded UniFi icons weren't listed for the importer");
+                }
             }
             (StatusCode::OK, Json(ack)).into_response()
         }

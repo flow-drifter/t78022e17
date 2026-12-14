@@ -9,12 +9,16 @@ import os
 from pathlib import Path
 import re
 import tempfile
+import urllib.error
+import urllib.parse
 import urllib.request
 
 from PIL import Image
 
 LIMIT = 256 * 1024
-ORIGIN = "https://static.ui.com/fingerprint/0/"
+ORIGIN = "https://static.ui.com/fingerprint/"
+# A catalogue key Picket looks up (crates/picket-unifi/src/icons.rs).
+KEY = r"(custom|product|model)/[A-Za-z0-9._-]{1,128}|fingerprint/[0-9]{1,10}"
 
 
 def publish(path, data):
@@ -41,37 +45,91 @@ def thumbnail(data):
         return out.getvalue()
 
 
-def download(name, limit):
-    with urllib.request.urlopen(ORIGIN + name, timeout=10) as response:
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    """An address is checked before it is requested, so it may not lead to another."""
+
+    def redirect_request(self, *_):
+        return None
+
+
+OPENER = urllib.request.build_opener(NoRedirect)
+
+
+def download(url, limit):
+    with OPENER.open(url, timeout=10) as response:
         return response.read(limit + 1)
 
 
-def fetch_fingerprints(store):
-    # The request set comes from the public catalogue alone, independent of local inventory.
-    raw = download("devicelist.json", 8 << 20)
+def catalogue(url):
+    raw = download(url, 8 << 20)
     if len(raw) > 8 << 20:
-        raise ValueError("oversized fingerprint catalogue")
-    ids = json.loads(raw)["dev_ids"]
+        raise ValueError("oversized public catalogue")
+    return json.loads(raw)
+
+
+def fetch_all(images, store):
+    """Stores the image at each address under its keys."""
+    skipped = 0
+    for url, keys in images.items():
+        try:
+            data = download(url, LIMIT)
+            for key in keys:
+                store(key, data)
+        except (ValueError, OSError, Image.DecompressionBombError):
+            skipped += 1
+    print(f"{len(images) - skipped} images fetched, {skipped} unavailable or invalid")
+
+
+# What --fingerprints and --products request comes from the public catalogues alone, independent
+# of local inventory.
+def fingerprints(listed):
+    ids = listed["dev_ids"]
     if not isinstance(ids, dict) or len(ids) > 20000:
         raise ValueError("invalid fingerprint catalogue")
-    skipped = 0
-    for fid in ids:
-        if re.fullmatch("[0-9]{1,10}", fid):
-            try:
-                store("fingerprint/" + fid, download(fid + "_129x129.png", LIMIT))
-            except (ValueError, OSError, Image.DecompressionBombError):
-                skipped += 1
-    print(f"{skipped} public images unavailable or invalid")
+    return {
+        f"{ORIGIN}0/{fid}_129x129.png": ["fingerprint/" + fid]
+        for fid in ids if re.fullmatch("[0-9]{1,10}", fid)
+    }
+
+
+def products(listed):
+    """Each product's icon, under its icon id and the model a controller reports for it."""
+    devices = listed["devices"]
+    if not isinstance(devices, list) or len(devices) > 20000:
+        raise ValueError("invalid product catalogue")
+    images = {}
+    for device in devices:
+        icon = (device.get("icon") or {}).get("id")
+        if not isinstance(icon, str) or not re.fullmatch("[0-9a-f-]{1,64}", icon):
+            continue
+        keys = images.setdefault(f"{ORIGIN}ui/icons/{icon}_129x129.png", ["product/" + icon])
+        model = ((device.get("unifi") or {}).get("network") or {}).get("model")
+        if isinstance(model, str) and re.fullmatch(KEY, "model/" + model):
+            keys.append("model/" + model)
+    return images
+
+
+def uploads(listed):
+    """The uploaded icons Core listed: only from ui.com, where the controller keeps them."""
+    images = {}
+    for key, url in listed.items():
+        parts = urllib.parse.urlsplit(url)
+        host = parts.hostname or ""
+        if (
+            re.fullmatch(KEY, key) and key.startswith("custom/")
+            and parts.scheme == "https" and parts.netloc == host
+            and (host == "ui.com" or host.endswith(".ui.com"))
+        ):
+            images.setdefault(url, []).append(key)
+    return images
 
 
 def import_images(directory, store):
     for image in sorted(directory.rglob("*")):
         if image.is_symlink() or not image.is_file():
             continue
-        key = image.relative_to(directory).as_posix()
-        if re.fullmatch(r"(model/[\w.-]+|fingerprint/[0-9]+)\.(png|jpg|jpeg)", key):
-            key = key.rsplit(".", 1)[0]
-        elif not re.fullmatch(r"custom/[\w.-]+/[\w.-]+/[\w.-]{1,128}", key):
+        key, _, kind = image.relative_to(directory).as_posix().rpartition(".")
+        if kind not in ("png", "jpg", "jpeg") or not re.fullmatch(KEY, key):
             continue
         with image.open("rb") as file:
             store(key, file.read(LIMIT + 1))
@@ -80,11 +138,13 @@ def import_images(directory, store):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("directory", type=Path, help="Core's unifi-icons directory")
-    parser.add_argument("--fingerprints", action="store_true", help="fetch the full public client catalogue")
-    parser.add_argument("--import-dir", type=Path, help="local model, fingerprint and custom images")
+    parser.add_argument("--products", action="store_true", help="fetch the public icons of UniFi devices")
+    parser.add_argument("--fingerprints", action="store_true", help="fetch the public icons of other clients")
+    parser.add_argument("--uploads", action="store_true", help="fetch the icons uploaded to the controller")
+    parser.add_argument("--import-dir", type=Path, help="local images, named by their keys")
     args = parser.parse_args()
-    if not args.fingerprints and not args.import_dir:
-        parser.error("choose --fingerprints or --import-dir")
+    if not (args.products or args.fingerprints or args.uploads or args.import_dir):
+        parser.error("choose --products, --fingerprints, --uploads or --import-dir")
     if args.import_dir and not args.import_dir.is_dir():
         parser.error("the import source must be a directory")
     args.directory.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -97,8 +157,16 @@ def main():
         publish(args.directory / (digest + ".png"), png)
         index[key] = digest
 
+    if args.products:
+        fetch_all(products(catalogue(ORIGIN + "ui/public.json")), store)
     if args.fingerprints:
-        fetch_fingerprints(store)
+        fetch_all(fingerprints(catalogue(ORIGIN + "0/devicelist.json")), store)
+    if args.uploads:
+        listed = args.directory / "uploads.json"
+        if listed.exists():
+            fetch_all(uploads(json.loads(listed.read_bytes())), store)
+        else:
+            print("Core hasn't listed any uploads yet. Run --uploads again after the next complete read.")
     if args.import_dir:
         import_images(args.import_dir, store)
     data = json.dumps(index, sort_keys=True).encode()

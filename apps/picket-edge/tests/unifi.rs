@@ -1,23 +1,13 @@
 //! The designated edge's UniFi controller worker and an integrated edge's assignment (#729),
-//! against an in-process controller fixture that answers as UniFi Network does: the legacy
-//! `{"meta", "data"}` lists, the v2 client groups with `CLIENTS` members, clients' alias and
-//! `network_members_group_ids`, offline known clients. Nothing here reaches a real controller.
+//! against the shared fake controller (`picket_unifi::testkit`). Nothing here reaches a real one.
 
 use std::collections::BTreeMap;
-use std::net::SocketAddr;
 use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use bytes::Bytes;
-use http::{Method, Request, Response};
-use http_body_util::{BodyExt, Full};
-use hyper::body::Incoming;
-use hyper::service::service_fn;
-use hyper_util::rt::TokioIo;
-use rustls_pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+use http::Method;
 use serde_json::{Value, json};
-use tokio::net::TcpListener;
 
 use picket_api::unifi::{
     ControllerConfig, ControllerError, ControllerWrite, GroupKind, Role, WriteOp, WriteState,
@@ -25,223 +15,35 @@ use picket_api::unifi::{
 use picket_edge::controller::client::{ControllerClient, code};
 use picket_edge::controller::{read, write};
 use picket_edge::service::{self, Options, Running, Tuning};
+use picket_unifi::api::{Legacy, WClient};
+use picket_unifi::testkit::{KEY, Server as Fixture, Site};
 
 use crate::support::{Dirs, MockCore, dirs, wait_until, write_edge_json};
 
 const T: Duration = Duration::from_secs(10);
-const KEY: &str = "fixture-api-key";
 
-// ---------------------------------------------------------------------------------------------
-// The controller fixture
-
-impl Site {
-    /// Each client record's `network_members_group_ids` as the groups list it, as the controller
-    /// keeps them after a membership change.
-    fn sync_memberships(&mut self) {
-        let groups = self.groups.clone();
-        for c in self.users.iter_mut().chain(self.sta.iter_mut()) {
-            let mac = c["mac"].as_str().unwrap_or("").to_ascii_lowercase();
-            let ids: Vec<Value> = groups
-                .iter()
-                .filter(|g| {
-                    g["members"].as_array().is_some_and(|m| {
-                        m.iter()
-                            .any(|x| x.as_str().is_some_and(|x| x.eq_ignore_ascii_case(&mac)))
-                    })
-                })
-                .map(|g| g["id"].clone())
-                .collect();
-            c["network_members_group_ids"] = Value::Array(ids);
-        }
-    }
+/// The edge's side of the shared fake controller.
+trait EdgeView {
+    fn config(&self, sites: &[&str], writes: bool) -> ControllerConfig;
+    fn writes_seen(&self) -> Vec<(Method, String)>;
+    /// The timeline requests made, by query string.
+    fn timeline_reads(&self) -> Vec<String>;
+    fn reads_of(&self, suffix: &str) -> usize;
 }
 
-/// A site's lists, as the controller holds them.
-#[derive(Clone, Default)]
-struct Site {
-    id: String,
-    name: String,
-    role: String,
-    networks: Vec<Value>,
-    sta: Vec<Value>,
-    users: Vec<Value>,
-    devices: Vec<Value>,
-    groups: Vec<Value>,
-    /// `None`: no `device-tags` (404).
-    tags: Option<Vec<Value>>,
-    /// The event list (`system-log/all`), newest first; `None`: none (404).
-    events: Option<Vec<Value>>,
-    /// The wired port timeline (`v2 ports/history/timeline`), each entry with its `timestamp`;
-    /// a read gets those within its `start` and `end`. `None`: none (404). The reply format is
-    /// synthetic: no raw controller reply was kept (`controller::ports` module docs).
-    timeline: Option<Vec<Value>>,
-    /// `None`: no v2 `nat` (404).
-    nat: Option<Vec<Value>>,
-}
-
-#[derive(Default)]
-struct State {
-    sites: Vec<Site>,
-    /// Path suffix → status answered instead.
-    fail: BTreeMap<String, u16>,
-    /// Every request: method and path.
-    requests: Vec<(Method, String)>,
-    /// Every request's path and query string.
-    queries: Vec<(String, String)>,
-    /// Requests without the right API key.
-    unauthorised: usize,
-    next_id: u32,
-    /// Creations answer without the new object's id.
-    anonymous_creates: bool,
-    oversized_create: bool,
-    /// The next NAT create is made but answered 502 (an answer lost on the way).
-    lose_nat_create: bool,
-    /// NAT rules are stored with their destination filter rewritten to any port.
-    nat_rewrite: bool,
-    /// A NAT create is answered with the new rule's id, but what is listed is a copy of it
-    /// under another id (an administrator copied it and deleted the original).
-    copy_nat_create: bool,
-    /// The next list read after a create fails (500).
-    fail_read_after_create: bool,
-    /// Every NAT list read is answered with this, 200.
-    nat_list_reply: Option<Value>,
-    /// One response per window, with a missing response simulating a stalled request.
-    timeline_replies: std::collections::VecDeque<Option<Value>>,
-    /// The next NAT write of this method also takes Picket's marker out of the rule with this id
-    /// (an administrator's edit landing during a pass).
-    strip_on_nat: Option<(Method, String)>,
-}
-
-struct Fixture {
-    addr: SocketAddr,
-    /// The CA that signed its certificate (PEM), and the leaf's SHA-256 (hex).
-    ca_pem: String,
-    leaf_sha256: String,
-    state: Arc<Mutex<State>>,
-    inflight: Arc<AtomicUsize>,
-    max_inflight: Arc<AtomicUsize>,
-    task: tokio::task::JoinHandle<()>,
-}
-
-impl Drop for Fixture {
-    fn drop(&mut self) {
-        self.task.abort();
-    }
-}
-
-fn hex(b: &[u8]) -> String {
-    b.iter().map(|x| format!("{x:02x}")).collect()
-}
-
-fn legacy(data: &[Value]) -> Value {
-    json!({"meta": {"rc": "ok"}, "data": data})
-}
-
-fn reply(status: u16, v: &Value) -> Response<Full<Bytes>> {
-    Response::builder()
-        .status(status)
-        .header("content-type", "application/json")
-        .body(Full::new(Bytes::from(serde_json::to_vec(v).unwrap())))
-        .unwrap()
-}
-
-impl Fixture {
-    async fn start(sites: Vec<Site>, delay: Duration) -> Self {
-        let ca_key = rcgen::KeyPair::generate().unwrap();
-        let mut ca = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
-        ca.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
-        let ca_cert = ca.self_signed(&ca_key).unwrap();
-        let issuer = rcgen::Issuer::new(ca, ca_key);
-        let leaf_key = rcgen::KeyPair::generate().unwrap();
-        let mut leaf = rcgen::CertificateParams::new(vec!["127.0.0.1".to_owned()]).unwrap();
-        leaf.subject_alt_names = vec![rcgen::SanType::IpAddress("127.0.0.1".parse().unwrap())];
-        let leaf_cert = leaf.signed_by(&leaf_key, &issuer).unwrap();
-        let leaf_der = leaf_cert.der().to_vec();
-        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
-        let mut cfg = rustls::ServerConfig::builder_with_provider(provider)
-            .with_protocol_versions(&[&rustls::version::TLS13, &rustls::version::TLS12])
-            .unwrap()
-            .with_no_client_auth()
-            .with_single_cert(
-                vec![CertificateDer::from(leaf_der.clone())],
-                PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(leaf_key.serialize_der())),
-            )
-            .unwrap();
-        cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
-        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(cfg));
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let state = Arc::new(Mutex::new(State {
-            sites,
-            ..Default::default()
-        }));
-        let inflight = Arc::new(AtomicUsize::new(0));
-        let max_inflight = Arc::new(AtomicUsize::new(0));
-        let (st, inf, max) = (
-            Arc::clone(&state),
-            Arc::clone(&inflight),
-            Arc::clone(&max_inflight),
-        );
-        let task = tokio::spawn(async move {
-            loop {
-                let Ok((tcp, _)) = listener.accept().await else {
-                    return;
-                };
-                let acceptor = acceptor.clone();
-                let (st, inf, max) = (Arc::clone(&st), Arc::clone(&inf), Arc::clone(&max));
-                tokio::spawn(async move {
-                    let Ok(tls) = acceptor.accept(tcp).await else {
-                        return;
-                    };
-                    let svc = service_fn(move |req| {
-                        let (st, inf, max) = (Arc::clone(&st), Arc::clone(&inf), Arc::clone(&max));
-                        async move {
-                            let n = inf.fetch_add(1, SeqCst) + 1;
-                            max.fetch_max(n, SeqCst);
-                            tokio::time::sleep(delay).await;
-                            let r = handle(req, &st).await;
-                            inf.fetch_sub(1, SeqCst);
-                            Ok::<_, std::convert::Infallible>(r)
-                        }
-                    });
-                    #[expect(clippy::let_underscore_must_use, reason = "the client may hang up")]
-                    let _ = hyper::server::conn::http1::Builder::new()
-                        .serve_connection(TokioIo::new(tls), svc)
-                        .await;
-                });
-            }
-        });
-        Self {
-            addr,
-            ca_pem: ca_cert.pem(),
-            leaf_sha256: hex(&picket_edge::controller::client::sha256(&leaf_der)),
-            state,
-            inflight,
-            max_inflight,
-            task,
-        }
-    }
-
-    fn url(&self) -> String {
-        format!("https://{}", self.addr)
-    }
-
+impl EdgeView for Fixture {
     fn config(&self, sites: &[&str], writes: bool) -> ControllerConfig {
         ControllerConfig {
             generation: "gen1".into(),
             url: self.url(),
             api_key: "${secret:unifi_key}".into(),
             api_key_revision: "r1".into(),
-            pin_sha256: Some(self.leaf_sha256.clone()),
+            pin_sha256: Some(self.leaf_sha256.iter().map(|b| format!("{b:02x}")).collect()),
             writes,
             refresh_s: 300,
             sites: sites.iter().map(|s| (*s).to_owned()).collect(),
             ..Default::default()
         }
-    }
-
-    fn with<R>(&self, f: impl FnOnce(&mut State) -> R) -> R {
-        f(&mut self.state.lock().unwrap())
     }
 
     fn writes_seen(&self) -> Vec<(Method, String)> {
@@ -254,7 +56,6 @@ impl Fixture {
         })
     }
 
-    /// The timeline requests made, by query string.
     fn timeline_reads(&self) -> Vec<String> {
         self.with(|s| {
             s.queries
@@ -272,312 +73,6 @@ impl Fixture {
                 .filter(|(m, p)| *m == Method::GET && p.ends_with(suffix))
                 .count()
         })
-    }
-}
-
-// Global routes and injected controller failures run before site routing.
-fn fixture_response(
-    method: &Method,
-    path: &str,
-    authorised: bool,
-    s: &mut State,
-) -> Option<Response<Full<Bytes>>> {
-    if !authorised {
-        s.unauthorised += 1;
-        return Some(reply(401, &json!({})));
-    }
-    if let Some((_, code)) = s.fail.iter().find(|(k, _)| path.ends_with(k.as_str())) {
-        return Some(reply(*code, &json!({})));
-    }
-    if method == Method::GET
-        && path.ends_with("/nat")
-        && let Some(v) = &s.nat_list_reply
-    {
-        return Some(reply(200, v));
-    }
-    if path.contains("/nat")
-        && let Some((_, id)) = s.strip_on_nat.take_if(|(m, _)| m == method)
-    {
-        for r in s.sites.iter_mut().flat_map(|x| x.nat.iter_mut().flatten()) {
-            if r["_id"] == id.as_str() {
-                r["description"] = "edited by an administrator".into();
-            }
-        }
-    }
-    if method == Method::GET
-        && s.fail_read_after_create
-        && s.requests
-            .iter()
-            .rev()
-            .nth(1)
-            .is_some_and(|(m, _)| *m == Method::POST)
-    {
-        s.fail_read_after_create = false;
-        return Some(reply(500, &json!({})));
-    }
-    if path == "/proxy/network/api/self/sites" {
-        let data: Vec<Value> = s
-            .sites
-            .iter()
-            .map(|x| json!({"_id": x.id, "name": x.name, "desc": format!("Site {}", x.name), "role": x.role}))
-            .collect();
-        return Some(reply(200, &legacy(&data)));
-    }
-    None
-}
-
-fn update_tag(site: &mut Site, id: &str, body: &Value) -> Response<Full<Bytes>> {
-    match site.tags.iter_mut().flatten().find(|t| t["_id"] == id) {
-        Some(t) => {
-            let (Some(add), Some(remove)) = (
-                body["device_mac_additions"].as_array(),
-                body["device_mac_removals"].as_array(),
-            ) else {
-                return reply(400, &json!({}));
-            };
-            if body["name"] != t["name"] || body.get("member_device_macs").is_some() {
-                return reply(400, &json!({}));
-            }
-            let members = t["member_device_macs"].as_array_mut().unwrap();
-            members.retain(|m| !remove.contains(m));
-            members.extend(add.iter().cloned());
-            reply(200, t)
-        }
-        None => reply(404, &json!({})),
-    }
-}
-
-async fn handle(req: Request<Incoming>, st: &Mutex<State>) -> Response<Full<Bytes>> {
-    let method = req.method().clone();
-    let path = req.uri().path().to_owned();
-    let query = req.uri().query().unwrap_or("").to_owned();
-    let authorised = req.headers().get("x-api-key").and_then(|v| v.to_str().ok()) == Some(KEY);
-    let body: Value = req
-        .into_body()
-        .collect()
-        .await
-        .ok()
-        .and_then(|b| serde_json::from_slice(&b.to_bytes()).ok())
-        .unwrap_or(Value::Null);
-    let response = {
-        let mut s = st.lock().unwrap();
-        s.requests.push((method.clone(), path.clone()));
-        s.queries.push((path.clone(), query.clone()));
-        if authorised
-            && method == Method::GET
-            && path.ends_with("/ports/history/timeline")
-            && let Some(next) = s.timeline_replies.pop_front()
-        {
-            next.map(|v| reply(200, &v))
-        } else {
-            Some(controller_reply(&mut s, method, &path, &query, authorised, body))
-        }
-    };
-    // A scripted stall must leave the controller free to answer the retry.
-    match response {
-        Some(r) => r,
-        None => std::future::pending().await,
-    }
-}
-
-fn controller_reply(
-    s: &mut State,
-    method: Method,
-    path: &str,
-    query: &str,
-    authorised: bool,
-    body: Value,
-) -> Response<Full<Bytes>> {
-    if let Some(response) = fixture_response(&method, path, authorised, s) {
-        return response;
-    }
-    let next_id = {
-        s.next_id += 1;
-        format!("new{}", s.next_id)
-    };
-    let nat_id = format!("{:024x}", 0xa000 + s.next_id);
-    let lose = method == Method::POST && path.ends_with("/nat") && std::mem::take(&mut s.lose_nat_create);
-    let rewrite = s.nat_rewrite;
-    let copy_id = s.copy_nat_create.then(|| format!("{:024x}", 0xb000 + s.next_id));
-    let legacy_prefix = "/proxy/network/api/s/";
-    let v2_prefix = "/proxy/network/v2/api/site/";
-    let (site_name, rest, v2) = if let Some(r) = path.strip_prefix(legacy_prefix) {
-        let (n, r) = r.split_once('/').unwrap_or((r, ""));
-        (n.to_owned(), r.to_owned(), false)
-    } else if let Some(r) = path.strip_prefix(v2_prefix) {
-        let (n, r) = r.split_once('/').unwrap_or((r, ""));
-        (n.to_owned(), r.to_owned(), true)
-    } else {
-        return reply(404, &json!({}));
-    };
-    let Some(site) = s.sites.iter_mut().find(|x| x.name == site_name) else {
-        return reply(
-            400,
-            &json!({"meta": {"rc": "error", "msg": "api.err.NoSiteContext"}}),
-        );
-    };
-    match (method.clone(), v2, rest.as_str()) {
-        (Method::GET, false, "stat/sysinfo") => reply(200, &legacy(&[json!({"version": "11.1.61"})])),
-        (Method::GET, false, "rest/networkconf") => reply(200, &legacy(&site.networks)),
-        (Method::GET, false, "stat/sta") => reply(200, &legacy(&site.sta)),
-        (Method::GET, false, "rest/user") => reply(200, &legacy(&site.users)),
-        (Method::POST, true, "system-log/all") => match &site.events {
-            Some(e) => {
-                let size = body["pageSize"].as_u64().unwrap() as usize;
-                let start = (size * body["pageNumber"].as_u64().unwrap() as usize).min(e.len());
-                let end = (start + size).min(e.len());
-                assert!(body["timestampFrom"].as_i64() <= body["timestampTo"].as_i64());
-                reply(200, &json!({"data": &e[start..end]}))
-            }
-            None => reply(404, &json!({})),
-        },
-        (Method::GET, false, "stat/device") => reply(200, &legacy(&site.devices)),
-        (Method::GET, false, "rest/tag") => {
-            reply(400, &json!({"meta":{"rc":"error","msg":"api.err.InvalidObject"}}))
-        }
-        (Method::GET, true, "device-tags") => match &site.tags {
-            Some(t) => reply(200, &json!(t)),
-            None => reply(404, &json!({})),
-        },
-        (Method::POST, true, "device-tags") => match &mut site.tags {
-            Some(t) if body["member_device_macs"] == json!([]) => {
-                let mut o = body.clone();
-                o["_id"] = next_id.into();
-                t.push(o.clone());
-                reply(200, &o)
-            }
-            _ => reply(404, &json!({})),
-        },
-        (Method::PUT, true, r) if r.starts_with("device-tags/") => {
-            let id = r.trim_start_matches("device-tags/");
-            update_tag(site, id, &body)
-        }
-        (Method::PUT, false, r) if r.starts_with("rest/user/") => {
-            let id = r.trim_start_matches("rest/user/");
-            match site.users.iter_mut().find(|u| u["_id"] == id) {
-                Some(u) => {
-                    u["name"] = body["name"].clone();
-                    let mac = u["mac"].clone();
-                    for c in site.sta.iter_mut().filter(|c| c["mac"] == mac) {
-                        c["name"] = body["name"].clone();
-                    }
-                    reply(200, &legacy(std::slice::from_ref(u)))
-                }
-                None => reply(404, &json!({})),
-            }
-        }
-        (Method::GET, true, "ports/history/timeline") => match &site.timeline {
-            Some(t) => {
-                let arg = |k: &str| {
-                    query
-                        .split('&')
-                        .find_map(|p| p.strip_prefix(k)?.strip_prefix('='))
-                        .and_then(|v| v.parse::<i64>().ok())
-                };
-                let (Some(from), Some(to)) = (arg("start"), arg("end")) else {
-                    return reply(400, &json!({}));
-                };
-                let data: Vec<Value> = t
-                    .iter()
-                    .filter(|e| e["timestamp"].as_i64().is_some_and(|x| (from..=to).contains(&x)))
-                    .cloned()
-                    .collect();
-                reply(200, &json!({"data": data}))
-            }
-            None => reply(404, &json!({})),
-        },
-        (method, true, r) if r == "nat" || r.starts_with("nat/") => {
-            nat_reply(site, method, r, body, (nat_id, copy_id), rewrite, lose)
-        }
-        (Method::GET, true, "network-members-groups") => reply(200, &Value::Array(site.groups.clone())),
-        (Method::POST, true, "network-members-group") => {
-            let mut o = body.clone();
-            o["id"] = next_id.into();
-            site.groups.push(o.clone());
-            if s.oversized_create {
-                return reply(201, &json!({"extra":"x".repeat(1 << 20)}));
-            }
-            if s.anonymous_creates {
-                return reply(200, &json!({}));
-            }
-            reply(200, &o)
-        }
-        (Method::PUT, true, r) if r.starts_with("network-members-group/") => {
-            let id = r.trim_start_matches("network-members-group/");
-            match site.groups.iter_mut().find(|g| g["id"] == id) {
-                Some(g) => {
-                    *g = body.clone();
-                    site.sync_memberships();
-                    reply(200, &body)
-                }
-                None => reply(404, &json!({})),
-            }
-        }
-        _ => reply(404, &json!({})),
-    }
-}
-
-fn nat_reply(
-    site: &mut Site,
-    method: Method,
-    path: &str,
-    body: Value,
-    (nat_id, copy_id): (String, Option<String>),
-    rewrite: bool,
-    lose: bool,
-) -> Response<Full<Bytes>> {
-    match (method, path) {
-        (Method::GET, "nat") => match &site.nat {
-            Some(n) => reply(200, &Value::Array(n.clone())),
-            None => reply(404, &json!({})),
-        },
-        (Method::POST, "nat") => match &mut site.nat {
-            Some(n) => {
-                let mut o = body.clone();
-                o["_id"] = nat_id.into();
-                if o["destination_filter"].get("address").is_some()
-                    || o["rule_index"].as_u64().is_none()
-                    || n.iter().any(|r| r["rule_index"] == o["rule_index"])
-                {
-                    return reply(400, &json!({}));
-                }
-                if rewrite {
-                    o["destination_filter"]["filter_type"] = "NONE".into();
-                }
-                let mut stored = o.clone();
-                if let Some(id) = copy_id {
-                    stored["_id"] = id.into();
-                }
-                n.push(stored);
-                if lose {
-                    reply(502, &json!({}))
-                } else {
-                    reply(200, &o)
-                }
-            }
-            None => reply(404, &json!({})),
-        },
-        (Method::PUT, r) if r.starts_with("nat/") => {
-            let id = r.trim_start_matches("nat/");
-            match site.nat.iter_mut().flatten().find(|x| x["_id"] == id) {
-                Some(x) => {
-                    *x = body.clone();
-                    reply(200, &body)
-                }
-                None => reply(404, &json!({})),
-            }
-        }
-        (Method::DELETE, r) if r.starts_with("nat/") => {
-            let id = r.trim_start_matches("nat/").to_owned();
-            match &mut site.nat {
-                Some(n) if n.iter().any(|x| x["_id"] == id.as_str()) => {
-                    n.retain(|x| x["_id"] != id.as_str());
-                    reply(200, &json!({}))
-                }
-                _ => reply(404, &json!({})),
-            }
-        }
-        _ => reply(404, &json!({})),
     }
 }
 
@@ -610,10 +105,7 @@ fn site(id: &str, name: &str, role: &str) -> Site {
             json!({"id": "g1", "name": "Picket:Profile:kids", "type": "CLIENTS", "members": ["aa:bb:cc:00:00:01", "aa:bb:cc:00:00:02"]}),
             json!({"id": "g2", "name": "Streaming", "type": "CLIENTS", "members": ["aa:bb:cc:00:00:01"]}),
         ],
-        tags: None,
-        events: None,
-        timeline: None,
-        nat: None,
+        ..Default::default()
     }
 }
 
@@ -1016,14 +508,14 @@ async fn untrustworthy_lists_leave_the_read_incomplete() {
     assert!(read::read(&c, &cfg, "ok".into()).await.complete);
 
     // The legacy envelope: `data` absent, or fewer entries than `meta.count`.
-    let none: read::Legacy<read::WClient> = serde_json::from_value(json!({"meta": {"rc": "ok"}})).unwrap();
+    let none: Legacy<WClient> = serde_json::from_value(json!({"meta": {"rc": "ok"}})).unwrap();
     assert_eq!(none.ok("/x").unwrap_err().code, code::INCOMPATIBLE);
-    let cut: read::Legacy<read::WClient> = serde_json::from_value(
+    let cut: Legacy<WClient> = serde_json::from_value(
         json!({"meta": {"rc": "ok", "count": 3}, "data": [{"mac": "aa:bb:cc:00:00:01"}]}),
     )
     .unwrap();
     assert_eq!(cut.ok("/x").unwrap_err().code, code::TRUNCATED);
-    let whole: read::Legacy<read::WClient> = serde_json::from_value(
+    let whole: Legacy<WClient> = serde_json::from_value(
         json!({"meta": {"rc": "ok", "count": "1"}, "data": [{"mac": "aa:bb:cc:00:00:01"}]}),
     )
     .unwrap();

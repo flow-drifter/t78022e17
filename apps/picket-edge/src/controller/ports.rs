@@ -30,8 +30,10 @@ use picket_api::unifi::{
     Uplink,
 };
 
+use picket_unifi::api::timeline_path;
+
 use super::client::{ControllerClient, code};
-use super::read::{NETWORK, mac};
+use super::read::mac;
 
 /// A reply with this many entries may be cut short: its window is read again in halves.
 pub const SPLIT_AT: usize = 500;
@@ -41,11 +43,6 @@ pub const MIN_WINDOW_MS: i64 = 60_000;
 pub const MAX_REQUESTS: usize = 16;
 /// Most bytes of one timeline reply.
 pub const MAX_TIMELINE_BYTES: u64 = 8 << 20;
-
-/// The timeline of `site` from `from_ms` to `to_ms`.
-pub fn timeline_path(site: &str, from_ms: i64, to_ms: i64) -> String {
-    format!("{NETWORK}/v2/api/site/{site}/ports/history/timeline?start={from_ms}&end={to_ms}")
-}
 
 /// Whether the timeline could be read.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

@@ -28,11 +28,10 @@ use picket_api::unifi::{
     SiteInventory, WriteOp, is_mac, is_object_id,
 };
 
-use super::client::{ControllerClient, MAX_SMALL, code, decode};
-use super::read::{
-    CLIENTS, Legacy, MAX_LIST_BYTES, MAX_META_BYTES, Meta, WClient, clean, group_path, groups_path, legacy,
-    mac,
-};
+use picket_unifi::api::{CLIENTS, Legacy, Meta, WClient, group_path, groups_path, legacy, tags_path};
+
+use super::client::{ControllerClient, MAX_SMALL, code, decode, error};
+use super::read::{MAX_LIST_BYTES, MAX_META_BYTES, clean, mac};
 
 /// Checks a write's own fields.
 pub fn check(w: &ControllerWrite) -> Result<(), ControllerError> {
@@ -216,14 +215,18 @@ async fn send(
     let v: Value = decode(path, &r)?;
     if let Some(meta) = v.get("meta") {
         let meta: Meta = serde_json::from_value(meta.clone()).unwrap_or_default();
-        meta.check(path)?;
+        meta.check(path).map_err(error)?;
     }
     Ok(v)
 }
 
 async fn known_clients(client: &ControllerClient, site: &str) -> Result<Vec<WClient>, ControllerError> {
     let p = legacy(site, "rest/user");
-    client.get::<Legacy<WClient>>(&p, MAX_LIST_BYTES).await?.ok(&p)
+    client
+        .get::<Legacy<WClient>>(&p, MAX_LIST_BYTES)
+        .await?
+        .ok(&p)
+        .map_err(error)
 }
 
 async fn rename(
@@ -408,7 +411,7 @@ async fn client_groups(
 }
 
 async fn raw_tags(client: &ControllerClient, site: &str) -> Result<Vec<Value>, ControllerError> {
-    let p = super::read::tags_path(site, None);
+    let p = tags_path(site, None);
     match client.get::<Vec<Value>>(&p, MAX_META_BYTES).await {
         Ok(l) => Ok(l),
         Err(e) if e.code == code::NOT_FOUND => Err(ControllerError::new(
@@ -456,7 +459,7 @@ async fn device_tags(
             }
         }
     }
-    let partial = put_all(client, gate, &puts, |id| super::read::tags_path(site, Some(id))).await?;
+    let partial = put_all(client, gate, &puts, |id| tags_path(site, Some(id))).await?;
     let after = raw_tags(client, site)
         .await
         .and_then(|after| shows(&after, "_id", "member_device_macs", target, add, remove));
@@ -520,7 +523,7 @@ async fn create(
                 client,
                 gate,
                 Method::POST,
-                &super::read::tags_path(site, None),
+                &tags_path(site, None),
                 &json!({ "name": name, "member_device_macs": [] }),
             )
             .await?;

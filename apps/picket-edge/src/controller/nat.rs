@@ -2,7 +2,7 @@
 //! (`requests.controller_nat`) ask of the controller, one pass at a time on the worker's one
 //! connection, never from the DNS path.
 //!
-//! Endpoint (UniFi Network 11.1.61): `GET`/`POST {NETWORK}/v2/api/site/<site>/nat`,
+//! Endpoint (UniFi Network 11.1.61): `GET`/`POST /proxy/network/v2/api/site/<site>/nat`,
 //! `PUT`/`DELETE …/nat/<id>`. A `manage` intent gets one network-scoped DNAT rule per family:
 //! ingress the network's id, any source, any destination address, TCP and UDP to port 53,
 //! translated to the integrated edge's proven listener. The body Picket sends is its best
@@ -57,8 +57,10 @@ use picket_api::unifi_nat::{
     RedirectMode, RuleState,
 };
 
-use super::client::{ControllerClient, MAX_SMALL, code, decode};
-use super::read::{MAX_META_BYTES, Meta, NETWORK};
+use picket_unifi::api::{Meta, nat_path};
+
+use super::client::{ControllerClient, MAX_SMALL, code, decode, error};
+use super::read::MAX_META_BYTES;
 
 /// Where the rules core hasn't acknowledged are kept between passes and restarts. A save must
 /// succeed before a create goes out.
@@ -120,13 +122,6 @@ impl Context {
         } else {
             None
         }
-    }
-}
-
-pub fn nat_path(site: &str, id: Option<&str>) -> String {
-    match id {
-        Some(id) => format!("{NETWORK}/v2/api/site/{site}/nat/{id}"),
-        None => format!("{NETWORK}/v2/api/site/{site}/nat"),
     }
 }
 
@@ -331,12 +326,12 @@ pub(super) fn parse_list(p: &str, v: Value) -> Result<Vec<Rule>, ControllerError
             if let Some(m) = o.remove("meta") {
                 let meta: Meta = serde_json::from_value(m).map_err(|_| not_a_list())?;
                 if !meta.rc.is_empty() {
-                    meta.check(p)?;
+                    meta.check(p).map_err(error)?;
                 }
                 let Some(Value::Array(a)) = o.remove("data") else {
                     return Err(not_a_list());
                 };
-                meta.holds(p, a.len())?;
+                meta.holds(p, a.len()).map_err(error)?;
                 a
             } else {
                 match o.remove("data") {

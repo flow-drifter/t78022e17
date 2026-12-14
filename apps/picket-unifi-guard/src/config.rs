@@ -5,7 +5,7 @@ use std::path::Path;
 
 use anyhow::{Context, Result, bail};
 use ipnet::{IpNet, Ipv4Net, Ipv6Net};
-use reqwest::Url;
+use picket_unifi::client::Origin;
 use serde::Deserialize;
 
 pub const DEFAULT_INSTALL_DIR: &str = "/data/picket-unifi-guard";
@@ -331,44 +331,15 @@ fn validate_site(site: &str) -> Result<String> {
     Ok(site.to_string())
 }
 
-pub fn is_loopback_url(url: &Url) -> bool {
-    let Some(host) = url.host_str() else {
-        return false;
-    };
-    if host.eq_ignore_ascii_case("localhost") {
-        return true;
-    }
-    let trimmed = host
-        .strip_prefix('[')
-        .and_then(|s| s.strip_suffix(']'))
-        .unwrap_or(host);
-    trimmed.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
-}
-
+/// The rules are the client's own ([`picket_unifi::client::Origin`]): HTTPS, or plain HTTP to a
+/// loopback host.
 pub fn validate_controller_url(raw_url: &str, insecure_tls: bool) -> Result<String> {
-    let trimmed = raw_url.trim().trim_end_matches('/');
-    let url = Url::parse(trimmed).with_context(|| format!("invalid backstop.controller_url: {raw_url:?}"))?;
-    let scheme = url.scheme();
-    if scheme != "https" && scheme != "http" {
-        bail!("backstop.controller_url must use https:// or http://, got {raw_url:?}");
-    }
-    if !url.username().is_empty() || url.password().is_some() {
-        bail!("backstop.controller_url must not contain embedded credentials");
-    }
-    if url.query().is_some() || url.fragment().is_some() {
-        bail!("backstop.controller_url must not contain query parameters or fragments");
-    }
-    if url.host().is_none() {
-        bail!("backstop.controller_url must contain a host: {raw_url:?}");
-    }
-    let loopback = is_loopback_url(&url);
-    if scheme == "http" && !loopback {
-        bail!("plain http:// backstop.controller_url is only permitted for loopback hosts");
-    }
-    if insecure_tls && !loopback {
+    let origin =
+        Origin::parse(raw_url).with_context(|| format!("invalid backstop.controller_url: {raw_url:?}"))?;
+    if insecure_tls && !origin.is_loopback() {
         bail!("backstop.insecure_tls=true is only permitted for loopback controller_url");
     }
-    Ok(trimmed.to_string())
+    Ok(raw_url.trim().trim_end_matches('/').to_string())
 }
 
 fn validate_uid(uid: u32, field: &str) -> Result<u32> {

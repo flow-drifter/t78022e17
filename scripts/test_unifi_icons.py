@@ -16,7 +16,29 @@ class UnifiIcons(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         importer = runpy.run_path(str(Path(__file__).with_name("unifi-icons.py")))
+        cls.importer = importer
         cls.thumbnail = staticmethod(importer["thumbnail"])
+
+    def test_a_product_is_found_by_its_icon_and_by_its_model(self):
+        listed = {"devices": [
+            {"icon": {"id": "1ec2-aa"}, "unifi": {"network": {"model": "UDMA6A8"}}},
+            {"icon": {"id": "1ec2-aa"}, "unifi": {"network": {"model": "../index"}}},
+            {"icon": {"id": "77-bb"}},
+            {"icon": {"id": "../x"}},
+        ]}
+        base = "https://static.ui.com/fingerprint/ui/icons/"
+        self.assertEqual(self.importer["products"](listed), {
+            base + "1ec2-aa_129x129.png": ["product/1ec2-aa", "model/UDMA6A8"],
+            base + "77-bb_129x129.png": ["product/77-bb"],
+        })
+
+    def test_uploads_come_from_ui_com_only(self):
+        good = "https://img.svc.ui.com/a.png"
+        bad = ["http://ui.com/a", "https://ui.com.example/a", "https://notui.com/a", "https://u@ui.com/a",
+               "https://ui.com:8443/a", "file:///etc/passwd"]
+        listed = {f"custom/{i}": url for i, url in enumerate(bad)}
+        self.assertEqual(
+            self.importer["uploads"]({"custom/up-1": good, "model/UX": good, **listed}), {good: ["custom/up-1"]})
 
     def test_still_images_become_bounded_pngs_without_metadata(self):
         for kind in ("JPEG", "PNG"):
