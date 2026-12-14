@@ -323,6 +323,31 @@ fn unix_now() -> u64 {
         .map_or(0, |d| d.as_secs())
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "standalone CLI outside picket-core; fallback entropy for temp filename"
+)]
+fn random_temp_suffix() -> String {
+    let mut buf = [0_u8; 8];
+    if let Ok(mut f) = fs::File::open("/dev/urandom")
+        && std::io::Read::read_exact(&mut f, &mut buf).is_ok()
+    {
+        return format!("{:016x}", u64::from_ne_bytes(buf));
+    }
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    format!("{}.{nanos}", std::process::id())
+}
+
+fn paths_refer_to_same_file(a: &Path, b: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let (Ok(ma), Ok(mb)) = (fs::metadata(a), fs::metadata(b)) else {
+        return false;
+    };
+    ma.dev() == mb.dev() && ma.ino() == mb.ino()
+}
+
 pub fn write_status_file(
     path: &Path,
     mode: Mode,
@@ -394,18 +419,16 @@ pub fn write_status_file(
             .with_context(|| format!("cannot chmod {}", parent.display()))?;
     }
 
-    let tmp = PathBuf::from(format!("{}.tmp.{}", path.display(), std::process::id()));
+    let tmp = PathBuf::from(format!("{}.tmp.{}", path.display(), random_temp_suffix()));
     let data = serde_json::to_vec_pretty(&report).context("failed serializing status JSON")?;
     let mut file = fs::OpenOptions::new()
         .write(true)
-        .create(true)
-        .truncate(true)
+        .create_new(true)
         .open(&tmp)
         .with_context(|| format!("cannot create {}", tmp.display()))?;
-    fs::set_permissions(&tmp, fs::Permissions::from_mode(0o644)) // NOSONAR: non-secret status JSON must be readable by unprivileged picket user
-        .with_context(|| format!("cannot chmod {}", tmp.display()))?;
     if let Err(err) = file
-        .write_all(&data)
+        .set_permissions(fs::Permissions::from_mode(0o644)) // NOSONAR: non-secret status JSON must be readable by unprivileged picket user
+        .and_then(|()| file.write_all(&data))
         .and_then(|()| file.write_all(b"\n"))
         .and_then(|()| file.sync_all())
     {
@@ -424,7 +447,10 @@ pub fn write_status_file(
 /// Removes a fallback failure report written to `DEFAULT_STATUS_FILE` (e.g. during a prior
 /// config syntax error) once the guard recovers with a custom `check.status_file` path.
 pub fn clear_stale_default_status(status_file: Option<&str>) {
-    if status_file == Some(DEFAULT_STATUS_FILE) {
+    if let Some(custom) = status_file
+        && (custom == DEFAULT_STATUS_FILE
+            || paths_refer_to_same_file(Path::new(custom), Path::new(DEFAULT_STATUS_FILE)))
+    {
         return;
     }
     if let Err(err) = fs::remove_file(DEFAULT_STATUS_FILE)
@@ -449,17 +475,22 @@ fn persist_status_best_effort(
     repaired: bool,
     repaired_issues: &[String],
     failures: &[String],
-) {
-    if let Some(status_path) = &cfg.check.status_file
-        && let Err(err) = write_status_file(
-            Path::new(status_path),
-            cfg.mode,
-            repaired,
-            repaired_issues,
-            failures,
-        )
-    {
-        eprintln!("WARNING: failed writing status file {status_path}: {err:#}");
+) -> bool {
+    let Some(status_path) = &cfg.check.status_file else {
+        return true;
+    };
+    match write_status_file(
+        Path::new(status_path),
+        cfg.mode,
+        repaired,
+        repaired_issues,
+        failures,
+    ) {
+        Ok(()) => true,
+        Err(err) => {
+            eprintln!("WARNING: failed writing status file {status_path}: {err:#}");
+            false
+        }
     }
 }
 
@@ -716,10 +747,12 @@ pub fn run_check(
 
     let paired: Vec<(&ProbeTarget, &ProbeOutcome)> = targets.iter().zip(outcomes.iter()).collect();
     let failures = evaluate_check_results(cfg.mode, &rule_failures, &route_failures, &paired);
-    persist_status_best_effort(cfg, repaired, &repaired_issues, &failures);
+    let persisted = persist_status_best_effort(cfg, repaired, &repaired_issues, &failures);
 
     if failures.is_empty() {
-        clear_stale_default_status(cfg.check.status_file.as_deref());
+        if persisted {
+            clear_stale_default_status(cfg.check.status_file.as_deref());
+        }
         if repaired {
             println!(
                 "OK: egress guard repaired drift and passed check (mode={}).",

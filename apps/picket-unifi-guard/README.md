@@ -50,7 +50,9 @@ dependencies beyond glibc (`libc.so.6`) and runs only as a boot-time oneshot ser
      and `lan_interfaces`).
    - `check --repair` also monitors local gateway IPv4 addresses against the active kernel SNAT
      ipset/rules: on steady state it makes zero UniFi API calls, and if DHCP rotates a WAN IP or a
-     new VLAN gateway IP appears, it automatically updates the `Gateway IPs` Address Group in place.
+     new VLAN gateway IP appears, it automatically updates the `Gateway IPs` Address Group in place
+     (when `backstop.gateway_ips` is pinned to a non-empty list, auto-discovery is disabled and
+     operators must update that list and re-run `provision-unifi`).
    - Layer 2 is **IPv4-only**; IPv6 enforcement relies on Layer 1 (`ip6tables *raw OUTPUT`).
 
 3. **Health Status Drop-in (Optional Picket Ops Alerts):**
@@ -115,8 +117,10 @@ This installs `/data/picket-unifi-guard/picket-unifi-guard`, creates
 
 2. Review `/data/picket-unifi-guard/egress.json` (`"mode": "monitor"` for a count/log trial, or
    `"mode": "enforce"`). For a true count/log-only monitor trial, also set
-   `"backstop": { "enabled": false }` (and run `unprovision-unifi` if Layer 2 SNAT was previously
-   provisioned), because Layer 2 SNAT operates independently of Layer 1 `mode`.
+   `"backstop": { "enabled": false }` (stopping `picket-unifi-guard-check.timer` and
+   `picket-unifi-guard-check.service` first if Layer 2 SNAT was previously provisioned, running
+   `unprovision-unifi`, then restarting `picket-unifi-guard-check.timer`), because Layer 2 SNAT
+   operates independently of Layer 1 `mode`.
 
    Example tightened `picket.allow_v4` and kernel WireGuard / IPsec `unifi.extra_allow`:
 
