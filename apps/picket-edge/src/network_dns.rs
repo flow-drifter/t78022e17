@@ -308,12 +308,12 @@ fn status_link<'a>(ing: &'a Ingress, policy: &NetworkPolicy, status: &mut Networ
     }
 }
 
-/// Each policy's status, from the helper's last report. `connected`: the helper answers now.
+/// Each policy's status, from the helper's last report.
 pub fn status(
     cfg: &EdgeConfig,
     ing: &Ingress,
     helper: &HelperConditions,
-    connected: bool,
+    unavailable: Option<&str>,
     listeners: &[ListenerStatus],
     proven: &BTreeSet<SocketAddr>,
 ) -> Vec<NetworkStatus> {
@@ -330,8 +330,8 @@ pub fn status(
         // Why nothing can be proven for this network now, if so.
         let blocked = if !p.needs_helper() {
             None
-        } else if !connected {
-            Some("the firewall helper is unreachable".to_string())
+        } else if let Some(reason) = unavailable {
+            Some(reason.to_owned())
         } else if helper.helper_disabled {
             Some("the firewall helper is disabled".to_string())
         } else {
@@ -463,7 +463,11 @@ pub fn report(edge: &Edge) -> Vec<NetworkStatus> {
         &cfg.policy,
         &edge.fw.ingress(),
         &st.conditions,
-        st.connected && edge.fw.needed(),
+        if st.connected && edge.fw.needed() {
+            st.apply_error.as_deref()
+        } else {
+            Some("the firewall helper is unreachable")
+        },
         &edge.dns.listeners.status(),
         &edge.dns.listeners.proven_targets(),
     );
@@ -598,7 +602,7 @@ pub async fn step(edge: &Arc<Edge>, held: &mut BTreeSet<SocketAddr>) {
         return;
     }
     let st = edge.fw.state.load();
-    let (endpoints, all) = if st.connected {
+    let (endpoints, all) = if st.connected && st.apply_error.is_none() {
         proven_redirects(
             cfg,
             &edge.fw.ingress(),
@@ -837,7 +841,7 @@ mod tests {
                 &c,
                 &Ingress::default(),
                 &HelperConditions::default(),
-                true,
+                None,
                 &[],
                 &BTreeSet::new()
             )
@@ -928,10 +932,10 @@ mod tests {
         let target: SocketAddr = "192.168.10.1:5353".parse().unwrap();
         assert_eq!(candidates(&c, &ing, &l), BTreeSet::from([target]));
         // Bound, but no probe answered there yet: no target, and why.
-        let s = status(&c, &ing, &helper, true, &l, &BTreeSet::new());
+        let s = status(&c, &ing, &helper, None, &l, &BTreeSet::new());
         assert_eq!(s[0].families[0].target, None);
         assert_eq!(s[0].families[0].dns, DnsState::Redirect);
-        let s = status(&c, &ing, &helper, true, &l, &BTreeSet::from([target]));
+        let s = status(&c, &ing, &helper, None, &l, &BTreeSet::from([target]));
         let f4 = &s[0].families[0];
         assert_eq!(
             (f4.dns, f4.destination),
@@ -952,13 +956,20 @@ mod tests {
         );
 
         // No helper: nothing proven, whatever its last report said.
-        let s = status(&c, &ing, &helper, false, &l, &BTreeSet::from([target]));
+        let s = status(
+            &c,
+            &ing,
+            &helper,
+            Some("the firewall helper is unreachable"),
+            &l,
+            &BTreeSet::from([target]),
+        );
         assert!(s[0].families.iter().all(|f| f.dns == DnsState::Unavailable
             && f.destination == DestinationState::Unavailable
             && f.dns_reason.as_deref() == Some("the firewall helper is unreachable")));
 
         // A listener that isn't bound is no target.
-        let s = status(&c, &ing, &helper, true, &[], &BTreeSet::from([target]));
+        let s = status(&c, &ing, &helper, None, &[], &BTreeSet::from([target]));
         assert_eq!(s[0].families[0].target, None);
     }
 
@@ -1015,7 +1026,7 @@ mod tests {
             proven_redirects(&c, &ing, &partial, &l, &probed),
             (BTreeSet::from([t4]), false)
         );
-        let s = status(&c, &ing, &partial, true, &l, &probed);
+        let s = status(&c, &ing, &partial, None, &l, &probed);
         assert_eq!(s[0].families[0].dns, DnsState::Redirect);
         assert_eq!(s[0].families[1].dns, DnsState::Missing, "{:?}", s[0].families[1]);
         assert!(
@@ -1061,7 +1072,7 @@ mod tests {
             (BTreeSet::new(), false)
         );
         assert!(candidates(&c, &stale_ing, &l).is_empty());
-        let s = status(&c, &stale_ing, &both, true, &l, &probed);
+        let s = status(&c, &stale_ing, &both, None, &l, &probed);
         assert_eq!(s[0].interface, None);
         assert!(
             s[0].ingress_reason
@@ -1117,7 +1128,7 @@ mod tests {
             cov("br10", "ipv6", Some(5300), Some("fd10::1")),
         ]);
         let probed = BTreeSet::from([t4, t6]);
-        let s = status(&c, &ing, &h, true, &l, &probed);
+        let s = status(&c, &ing, &h, None, &l, &probed);
         let f = &s[0].families;
         assert_eq!((f[0].dns, f[0].target), (DnsState::Redirect, Some(t4)));
         assert_eq!((f[1].dns, f[1].target), (DnsState::Redirect, Some(t6)));
@@ -1131,7 +1142,7 @@ mod tests {
             cov("br10", "ipv6", Some(53), Some("192.168.10.1")),
         ]);
         assert_eq!(
-            status(&c, &ing, &wrong, true, &l, &probed)[0].families[1].dns,
+            status(&c, &ing, &wrong, None, &l, &probed)[0].families[1].dns,
             DnsState::Missing
         );
 
@@ -1147,7 +1158,7 @@ mod tests {
             cov("br10", "ipv4", Some(53), None),
             cov("br10", "ipv6", Some(53), None),
         ]);
-        let s = status(&c, &ing, &h, true, &l, &BTreeSet::from([t4]));
+        let s = status(&c, &ing, &h, None, &l, &BTreeSet::from([t4]));
         assert_eq!(s[0].families[1].dns, DnsState::Missing);
         assert!(
             s[0].families[1]
@@ -1171,7 +1182,7 @@ mod tests {
                 ..cov("br10", "ipv6", None, None)
             },
         ]);
-        let s = status(&c, &ing, &h, true, &l, &BTreeSet::from([t4]));
+        let s = status(&c, &ing, &h, None, &l, &BTreeSet::from([t4]));
         assert_eq!(
             (s[0].families[1].dns, s[0].families[1].target),
             (DnsState::Reject, None)

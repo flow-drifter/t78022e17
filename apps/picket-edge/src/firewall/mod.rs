@@ -299,6 +299,7 @@ impl View {
 pub struct HelperState {
     pub connected: bool,
     pub rules_ok: bool,
+    pub apply_error: Option<String>,
     pub conditions: HelperConditions,
     /// `conditions.local_dst`, usable entries only; trusted only while `connected`.
     pub local_dst: LocalNets,
@@ -4484,7 +4485,8 @@ impl FwClient {
         *backoff = self.tuning.reconnect.0;
         self.state.store(Arc::new(HelperState {
             connected: true,
-            rules_ok: hello.rules_ok,
+            rules_ok: false,
+            apply_error: Some("waiting for the firewall policy".into()),
             conditions: hello.conditions.clone(),
             local_dst: LocalNets::default(),
             pid: c.pid,
@@ -4520,6 +4522,7 @@ impl FwClient {
             self.reconcile_soon();
         }
         let mut applied = false;
+        let mut retry_at = None;
         let mut reconcile = tokio::time::interval(self.tuning.reconcile_every);
         reconcile.tick().await;
         loop {
@@ -4532,20 +4535,21 @@ impl FwClient {
                 return Ok(());
             }
             let v = self.view.load_full();
-            if v.active && !applied && !self.releasing.load(Relaxed) {
+            if v.active && !applied && retry_at.is_none() && !self.releasing.load(Relaxed) {
                 let r: ApplyResponse = c
                     .request(kind::APPLY, &v.apply, self.tuning.apply_timeout, &mut on_event)
                     .await?;
-                if !r.ok {
-                    return Err(ConnError::Helper {
-                        code: error_code::BUSY.into(),
-                        message: format!("firewall policy not applied: {:?}", r.pending),
-                    });
+                // The control session is still usable when a set reset fails.
+                // Keep servicing status while waiting to retry the current policy.
+                applied = r.ok;
+                if !applied {
+                    retry_at = Some(tokio::time::Instant::now() + Duration::from_secs(1));
                 }
-                applied = true;
                 self.state.rcu(|cur| {
                     let mut st = HelperState::clone(cur);
-                    st.rules_ok = r.rules_ok;
+                    st.rules_ok = r.ok && r.rules_ok;
+                    st.apply_error =
+                        (!r.ok).then(|| format!("firewall policy pending: {}", r.pending.join(", ")));
                     st
                 });
                 self.apply_conditions(&r.conditions);
@@ -4582,7 +4586,10 @@ impl FwClient {
                         self.reconcile(c).await?;
                     }
                 }
-                _ = self.apply_now.notified() => { applied = false; }
+                _ = self.apply_now.notified() => { applied = false; retry_at = None; }
+                _ = tokio::time::sleep_until(retry_at.unwrap_or_else(tokio::time::Instant::now)), if retry_at.is_some() => {
+                    retry_at = None;
+                }
                 _ = &mut wake => {}
             }
         }
@@ -4902,7 +4909,7 @@ impl FwClient {
             // From the state as it is now: `st` predates the conditions just applied.
             self.state.rcu(|cur| {
                 let mut st2 = HelperState::clone(cur);
-                st2.rules_ok = s.rules_ok;
+                st2.rules_ok = st2.apply_error.is_none() && s.rules_ok;
                 st2
             });
             fw = Some(FwStats {
@@ -5245,6 +5252,7 @@ mod tests {
         pause_apply: Option<Arc<Notify>>,
         /// An `apply` without interfaces is answered `ok: false`.
         refuse_empty_apply: bool,
+        refuse_policy: bool,
         /// Connections that ended.
         closed: usize,
         /// Connections that said `hello` with events.
@@ -5387,14 +5395,15 @@ mod tests {
                                 let r: ApplyRequest = f.parse_data().unwrap();
                                 let (pause, ok, local) = {
                                     let mut g = st.lock().unwrap();
-                                    let ok = !(g.refuse_empty_apply && r.interfaces.is_empty());
+                                    let ok = !(g.refuse_policy
+                                        || (g.refuse_empty_apply && r.interfaces.is_empty()));
                                     g.applies.push(r);
                                     (g.pause_apply.take(), ok, g.local_dst.clone())
                                 };
                                 if let Some(p) = pause {
                                     p.notified().await;
                                 }
-                                serde_json::json!({"ok": ok, "rules_ok": true, "conditions": {"local_dst": local}})
+                                serde_json::json!({"ok": ok, "pending": if ok { vec![] } else { vec!["reset:test"] }, "rules_ok": true, "conditions": {"local_dst": local}})
                             }
                             kind::STATUS => {
                                 let (sets, local) = {
@@ -8814,6 +8823,29 @@ mod tests {
             );
             assert!(ended, "round {round}: the connections end");
         }
+    }
+
+    #[tokio::test]
+    async fn a_refused_policy_keeps_status_available_and_retries() {
+        let f = fake(Duration::ZERO);
+        f.st().refuse_policy = true;
+        let c = client(&f.path);
+        ready(&c).await;
+        assert!(
+            until(Duration::from_secs(5), || c
+                .state
+                .load()
+                .apply_error
+                .as_deref()
+                .is_some_and(|s| s.contains("reset:test")))
+            .await
+        );
+        assert!(c.snapshot().await.fw.is_some());
+        assert!(!c.state.load().rules_ok);
+        f.st().refuse_policy = false;
+        assert!(until(Duration::from_secs(5), || c.state.load().rules_ok).await);
+        assert!(c.state.load().apply_error.is_none());
+        assert!(f.st().applies.len() >= 2);
     }
 
     /// A config without the helper that can't take over (the helper refuses the empty `apply`)
