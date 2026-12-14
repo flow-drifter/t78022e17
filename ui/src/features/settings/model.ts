@@ -232,14 +232,17 @@ export function valueWords(key: string, value: unknown): string | undefined {
   if (!c) return undefined;
   if (c.kind === "duration") return typeof value === "string" ? formatSeconds(parseDuration(value)) : undefined;
   if (c.kind === "int") return `${Number(value).toLocaleString("en-US")} ${c.unit}`;
-  if (c.kind === "port") return typeof value === "number" || typeof value === "string" ? String(value) : "";
-  if (c.kind === "optional-port") return value === null ? "no port" : typeof value === "number" || typeof value === "string" ? String(value) : "";
+  if (c.kind === "optional-port" && value === null) return "no port";
+  if (c.kind === "port" || c.kind === "optional-port") return typeof value === "number" || typeof value === "string" ? String(value) : "";
   if (c.kind === "bind") {
     if (value == null) return "all addresses";
     return typeof value === "string" ? value : "";
   }
   if (c.kind === "addresses" || c.kind === "names") return Array.isArray(value) && value.length > 0 ? value.join(", ") : "none";
-  if (c.kind === "path" || c.kind === "origin") return value === null ? "none" : typeof value === "string" ? value : "";
+  if (c.kind === "path" || c.kind === "origin") {
+    if (value === null) return "none";
+    return typeof value === "string" ? value : "";
+  }
   if (typeof value === "boolean") return value ? "on" : "off";
   return undefined;
 }

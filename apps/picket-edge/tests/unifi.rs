@@ -273,33 +273,25 @@ impl Fixture {
     }
 }
 
-async fn handle(req: Request<Incoming>, st: &Mutex<State>) -> Response<Full<Bytes>> {
-    let method = req.method().clone();
-    let path = req.uri().path().to_owned();
-    let query = req.uri().query().unwrap_or("").to_owned();
-    let authorised = req.headers().get("x-api-key").and_then(|v| v.to_str().ok()) == Some(KEY);
-    let body: Value = req
-        .into_body()
-        .collect()
-        .await
-        .ok()
-        .and_then(|b| serde_json::from_slice(&b.to_bytes()).ok())
-        .unwrap_or(Value::Null);
-    let mut s = st.lock().unwrap();
-    s.requests.push((method.clone(), path.clone()));
-    s.queries.push((path.clone(), query.clone()));
+// Global routes and injected controller failures run before site routing.
+fn fixture_response(
+    method: &Method,
+    path: &str,
+    authorised: bool,
+    s: &mut State,
+) -> Option<Response<Full<Bytes>>> {
     if !authorised {
         s.unauthorised += 1;
-        return reply(401, &json!({}));
+        return Some(reply(401, &json!({})));
     }
     if let Some((_, code)) = s.fail.iter().find(|(k, _)| path.ends_with(k.as_str())) {
-        return reply(*code, &json!({}));
+        return Some(reply(*code, &json!({})));
     }
     if method == Method::GET
         && path.ends_with("/nat")
         && let Some(v) = &s.nat_list_reply
     {
-        return reply(200, v);
+        return Some(reply(200, v));
     }
     if method == Method::POST
         && path.ends_with("/nat")
@@ -320,7 +312,7 @@ async fn handle(req: Request<Incoming>, st: &Mutex<State>) -> Response<Full<Byte
             .is_some_and(|(m, _)| *m == Method::POST)
     {
         s.fail_read_after_create = false;
-        return reply(500, &json!({}));
+        return Some(reply(500, &json!({})));
     }
     if path == "/proxy/network/api/self/sites" {
         let data: Vec<Value> = s
@@ -328,7 +320,49 @@ async fn handle(req: Request<Incoming>, st: &Mutex<State>) -> Response<Full<Byte
             .iter()
             .map(|x| json!({"_id": x.id, "name": x.name, "desc": format!("Site {}", x.name), "role": x.role}))
             .collect();
-        return reply(200, &legacy(&data));
+        return Some(reply(200, &legacy(&data)));
+    }
+    None
+}
+
+fn update_tag(site: &mut Site, id: &str, body: &Value) -> Response<Full<Bytes>> {
+    match site.tags.iter_mut().flatten().find(|t| t["_id"] == id) {
+        Some(t) => {
+            let (Some(add), Some(remove)) = (
+                body["device_mac_additions"].as_array(),
+                body["device_mac_removals"].as_array(),
+            ) else {
+                return reply(400, &json!({}));
+            };
+            if body["name"] != t["name"] || body.get("member_device_macs").is_some() {
+                return reply(400, &json!({}));
+            }
+            let members = t["member_device_macs"].as_array_mut().unwrap();
+            members.retain(|m| !remove.contains(m));
+            members.extend(add.iter().cloned());
+            reply(200, t)
+        }
+        None => reply(404, &json!({})),
+    }
+}
+
+async fn handle(req: Request<Incoming>, st: &Mutex<State>) -> Response<Full<Bytes>> {
+    let method = req.method().clone();
+    let path = req.uri().path().to_owned();
+    let query = req.uri().query().unwrap_or("").to_owned();
+    let authorised = req.headers().get("x-api-key").and_then(|v| v.to_str().ok()) == Some(KEY);
+    let body: Value = req
+        .into_body()
+        .collect()
+        .await
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b.to_bytes()).ok())
+        .unwrap_or(Value::Null);
+    let mut s = st.lock().unwrap();
+    s.requests.push((method.clone(), path.clone()));
+    s.queries.push((path.clone(), query.clone()));
+    if let Some(response) = fixture_response(&method, &path, authorised, &mut s) {
+        return response;
     }
     let next_id = {
         s.next_id += 1;
@@ -389,24 +423,7 @@ async fn handle(req: Request<Incoming>, st: &Mutex<State>) -> Response<Full<Byte
         },
         (Method::PUT, true, r) if r.starts_with("device-tags/") => {
             let id = r.trim_start_matches("device-tags/");
-            match site.tags.iter_mut().flatten().find(|t| t["_id"] == id) {
-                Some(t) => {
-                    let (Some(add), Some(remove)) = (
-                        body["device_mac_additions"].as_array(),
-                        body["device_mac_removals"].as_array(),
-                    ) else {
-                        return reply(400, &json!({}));
-                    };
-                    if body["name"] != t["name"] || body.get("member_device_macs").is_some() {
-                        return reply(400, &json!({}));
-                    }
-                    let members = t["member_device_macs"].as_array_mut().unwrap();
-                    members.retain(|m| !remove.contains(m));
-                    members.extend(add.iter().cloned());
-                    reply(200, t)
-                }
-                None => reply(404, &json!({})),
-            }
+            update_tag(site, id, &body)
         }
         (Method::PUT, false, r) if r.starts_with("rest/user/") => {
             let id = r.trim_start_matches("rest/user/");

@@ -781,6 +781,40 @@ fn check_only(intent: &NatIntent, own: Option<&Rule>, others: &[&Rule], mut res:
     res
 }
 
+fn reservation(out: &Outcome, intent: &NatIntent, now: i64) -> NatRule {
+    // After a complete list shows no matching rule, resume the same
+    // id-less reservation. Never reuse a marker with a known id.
+    let marker = out
+        .rules
+        .values()
+        .find(|r| {
+            r.key == intent.key
+                && r.site == intent.site
+                && r.edge == intent.edge
+                && r.network == intent.network
+                && r.family == intent.family
+                && r.generation == intent.generation
+                && !r.remove
+                && r.rule_id.is_none()
+                && r.state == RuleState::Removed
+        })
+        .map_or_else(new_marker, |r| r.marker.clone());
+    NatRule {
+        marker,
+        key: intent.key.clone(),
+        generation: intent.generation.clone(),
+        edge: intent.edge.clone(),
+        site: intent.site.clone(),
+        network: intent.network.clone(),
+        family: intent.family,
+        rule_id: None,
+        remove: false,
+        state: RuleState::Creating,
+        error: None,
+        at: now,
+    }
+}
+
 /// One intent against its site's rules (`name`: the site's path name). `rules` is refreshed by
 /// a write's read-back.
 async fn one(
@@ -893,37 +927,8 @@ async fn one(
                 return res;
             };
             // The marker goes to disk first: a create cut short is found by it, never by name.
-            // After a complete list shows no matching rule, resume the same
-            // id-less reservation. Never reuse a marker with a known id.
-            let marker = out
-                .rules
-                .values()
-                .find(|r| {
-                    r.key == intent.key
-                        && r.site == intent.site
-                        && r.edge == intent.edge
-                        && r.network == intent.network
-                        && r.family == intent.family
-                        && r.generation == intent.generation
-                        && !r.remove
-                        && r.rule_id.is_none()
-                        && r.state == RuleState::Removed
-                })
-                .map_or_else(new_marker, |r| r.marker.clone());
-            let rec = NatRule {
-                marker: marker.clone(),
-                key: intent.key.clone(),
-                generation: ctx.generation.clone(),
-                edge: intent.edge.clone(),
-                site: intent.site.clone(),
-                network: intent.network.clone(),
-                family: intent.family,
-                rule_id: None,
-                remove: false,
-                state: RuleState::Creating,
-                error: None,
-                at: ctx.now,
-            };
+            let rec = reservation(out, intent, ctx.now);
+            let marker = rec.marker.clone();
             let mut local = out.local.clone();
             local.insert(marker.clone(), rec.clone());
             if let Err(e) = store.save(&local).await {

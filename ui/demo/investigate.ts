@@ -183,6 +183,19 @@ function addRecords(s: DemoState, now: number, like: { device: string; qname: st
   return added;
 }
 
+function attachDeviceContext(s: DemoState, a: Alert, records: LogRecord[]) {
+  const firstContext = records.length ? s.unifi.contexts.get(records[0].id) : undefined;
+  if (firstContext) s.unifi.alerts.set(a.id, firstContext);
+  // A feed replay raises one occurrence for the batch, anchored at its first answer.
+  // Live blocks raise a separate occurrence for each request.
+  const latest = records.at(-1);
+  const context = a.kind === "category_blocked" && latest ? s.unifi.contexts.get(latest.id) : firstContext;
+  if (context) {
+    a.details = { ...a.details as Rec, answered_at: context.at, record: context.record, device_key: context.device_key,
+      assignment: context.assignment, network: context.network, mac: context.mac, selected: context.selected };
+  }
+}
+
 // A live block is raised at query time. A replay alert is raised when the feed changes.
 function alertHistory(s: DemoState) {
   const history = new Map<number, HistoryRow[]>();
@@ -190,16 +203,7 @@ function alertHistory(s: DemoState) {
     const traffic = a.kind === "category_blocked" || a.kind === "category_answered";
     const records = traffic && a.state === "open" ? copiesOf(s, a, HOUR).sort((x, y) => x.ts.localeCompare(y.ts)) : [];
     const copied = records.map(r => Date.parse(r.ts));
-    const firstContext = records.length ? s.unifi.contexts.get(records[0].id) : undefined;
-    if (firstContext) s.unifi.alerts.set(a.id, firstContext);
-    // A feed replay raises one occurrence for the batch, anchored at its first answer.
-    // Live blocks raise a separate occurrence for each request.
-    const latest = records.at(-1);
-    const context = a.kind === "category_blocked" && latest ? s.unifi.contexts.get(latest.id) : firstContext;
-    if (context) {
-      a.details = { ...a.details as Rec, answered_at: context.at, record: context.record, device_key: context.device_key,
-        assignment: context.assignment, network: context.network, mac: context.mac, selected: context.selected };
-    }
+    attachDeviceContext(s, a, records);
     let raises: number[];
     if (copied.length > 0 && a.kind !== "category_answered") {
       raises = copied;

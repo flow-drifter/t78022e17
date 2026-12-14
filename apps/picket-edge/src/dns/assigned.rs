@@ -587,14 +587,7 @@ pub fn resolve_arrived(
                         && p.selected == Selected::GroupsIncludeNetwork
                         && let Some(mac) = out.device.mac
                     {
-                        let key = ConflictKey::new(false, &mac);
-                        if edge
-                            .conditions
-                            .is_set(UNIFI_ASSIGNMENT_CONFLICT, Some(key.as_str()))
-                        {
-                            edge.conditions
-                                .clear(UNIFI_ASSIGNMENT_CONFLICT, Some(key.as_str()));
-                        }
+                        clear_group_conflict(edge, &mac);
                     }
                 }
                 // A profile this edge doesn't serve is no profile.
@@ -634,6 +627,17 @@ pub fn resolve_arrived(
     }
     out.held = Some(held);
     out
+}
+
+fn clear_group_conflict(edge: &Edge, mac: &Mac) {
+    let key = ConflictKey::new(false, mac);
+    if edge
+        .conditions
+        .is_set(UNIFI_ASSIGNMENT_CONFLICT, Some(key.as_str()))
+    {
+        edge.conditions
+            .clear(UNIFI_ASSIGNMENT_CONFLICT, Some(key.as_str()));
+    }
 }
 
 fn applied_tags(s: &Source, c: &Compiled, a: &Assignment) -> Tags {
