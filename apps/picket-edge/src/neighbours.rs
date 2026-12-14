@@ -346,8 +346,8 @@ impl Neighbours {
     /// clients can't be told apart. The warning repeats only after the watch had worked in between.
     pub async fn run(self: Arc<Self>) -> anyhow::Result<()> {
         let mut warned = false;
+        let mut wait = RESYNC;
         loop {
-            let mut wait = RESYNC;
             match self.watch().await {
                 Ok(()) => {}
                 Err(e) => {
