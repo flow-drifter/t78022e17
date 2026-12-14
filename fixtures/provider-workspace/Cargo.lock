@@ -2381,6 +2381,7 @@ dependencies = [
  "picket-proxy",
  "picket-release",
  "picket-rules",
+ "picket-unifi",
  "picket-wire",
  "prefix-trie",
  "quick_cache",
@@ -2581,6 +2582,25 @@ dependencies = [
  "picket-provider-sdk",
  "schemars",
  "serde",
+]
+
+[[package]]
+name = "picket-unifi"
+version = "0.1.0"
+dependencies = [
+ "aws-lc-rs",
+ "bytes",
+ "http",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "rustls",
+ "rustls-pki-types",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tokio-rustls",
+ "url",
 ]
 
 [[package]]
