@@ -204,6 +204,35 @@ pub fn is_host_member(e: &Elem) -> bool {
     host(&e.ip, e.cidr) && e.ip2.as_ref().is_none_or(|ip2| host(ip2, e.cidr2))
 }
 
+/// Deletes the members Picket never adds that a listing of `set` found in the kernel set `name`.
+fn delete_foreign<B: Backend + ?Sized>(
+    b: &B,
+    set: &'static str,
+    ingress: Option<IfName>,
+    name: &str,
+    foreign: &[Elem],
+) {
+    if foreign.is_empty() {
+        return;
+    }
+    let ops: Vec<SetOp> = foreign
+        .iter()
+        .map(|&elem| SetOp {
+            set,
+            ingress,
+            elem,
+            timeout: None,
+        })
+        .collect();
+    let failed = b.ipset_del_ctl(&ops).iter().filter(|r| r.is_err()).count();
+    tracing::warn!(
+        set = %name,
+        deleted = ops.len() - failed,
+        failed,
+        "dump: deleted members with a wider prefix than Picket adds"
+    );
+}
+
 /// Lists `set` from the kernel into compact rows: a per-device set from each of `ifaces`'
 /// kernel sets. Members with a wider prefix (added by hand) are left out and deleted: they would
 /// allow whole ranges, the edge can't express them in a `delete`, and the reconcile never adopts
@@ -273,24 +302,7 @@ fn take<B: Backend + ?Sized>(
                 _ => {}
             }
         });
-        if !foreign.is_empty() {
-            let ops: Vec<SetOp> = foreign
-                .iter()
-                .map(|&elem| SetOp {
-                    set,
-                    ingress,
-                    elem,
-                    timeout: None,
-                })
-                .collect();
-            let failed = b.ipset_del_ctl(&ops).iter().filter(|r| r.is_err()).count();
-            tracing::warn!(
-                set = %name,
-                deleted = ops.len() - failed,
-                failed,
-                "dump: deleted members with a wider prefix than Picket adds"
-            );
-        }
+        delete_foreign(b, set, ingress, &name, &foreign);
         match res {
             Ok(_) => listed = true,
             Err(e) if e.is_no_set() => missing = Some(name),
