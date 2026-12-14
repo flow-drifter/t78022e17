@@ -321,7 +321,7 @@ fn gateway_ip_group_name(prefix: &str) -> String {
 }
 
 fn icmp_targets_group_name(prefix: &str) -> String {
-    format_unifi_name(prefix, "ICMP Targets")
+    format_unifi_name(prefix, "WAN SLA IPs")
 }
 
 fn ntp_servers_group_name(prefix: &str) -> String {
@@ -374,7 +374,7 @@ fn push_wan_excludes(
         excludes.push(json!({
             "type": "MASQUERADE",
             "enabled": true,
-            "description": format_unifi_name(prefix, &format!("Allow ICMP{wtag}")),
+            "description": format_unifi_name(prefix, &format!("Allow SLA{wtag}")),
             "rule_index": idx,
             "protocol": "icmp",
             "logging": false,

@@ -37,13 +37,13 @@ dependencies beyond glibc (`libc.so.6`) and runs only as a boot-time oneshot ser
      - a Custom ICMP-only WAN SLA profile (replacing UniFi's default DNS/cloud probes),
      - manual IP-literal NTP servers (so time sync works without gateway DNS), and
      - managed UniFi Firewall Groups (`Picket Guard - Gateway IPs` for the gateway's own IPv4
-       interface addresses, `Picket Guard - ICMP Targets` for WAN SLA probes, and
+       interface addresses, `Picket Guard - WAN SLA IPs` for WAN SLA ICMP probes, and
        `Picket Guard - NTP Servers` + `Picket Guard - NTP Port` for UDP/123), referenced by
-       **3 NAT rules per enabled WAN** (Allow ICMP and Allow NTP as `MASQUERADE` excludes without
+       **3 NAT rules per enabled WAN** (Allow SLA and Allow NTP as `MASQUERADE` excludes without
        a dummy translated IP, plus Block GW as `SNAT` to RFC 5737 `192.0.2.1`; all names ≤ 32
        chars for the UniFi UI). Because every rule matches only the gateway-IP group (never `!LAN`
        or unscoped `Any`), forwarded client traffic on any existing or future VLAN, guest network,
-       or VPN is never affected, and rule count stays constant regardless of VLAN, ICMP, or NTP
+       or VPN is never affected, and rule count stays constant regardless of VLAN, WAN SLA, or NTP
        target count.
    - `apply` installs `PICKET-EGRESS-NAT` at IPv4 `*nat POSTROUTING 1` so Picket's UID masquerades
      out WAN and root's DHCPv4 renewals (`68 -> 67`) bypass the SNAT backstop (while skipping `lo`
