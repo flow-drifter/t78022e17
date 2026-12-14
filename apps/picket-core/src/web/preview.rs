@@ -885,6 +885,7 @@ fn evaluate(
             names: client.into_iter().collect(),
             tags,
             identity_known: true,
+            tags_known: true,
         },
     );
     if is_proposed {
@@ -943,7 +944,12 @@ fn evaluate(
     let integrated = cfg.unifi.site.is_some();
     if admission_unknown || integrated {
         out.selection.profile = None;
-        out.selection.reason = "unknown_address".into();
+        out.selection.reason = if integrated {
+            "unifi_assignment"
+        } else {
+            "unknown_address"
+        }
+        .into();
         out.selection.client = None;
         out.outcome = PreviewOutcome::Unknown;
         out.response = PreviewResponse::UnknownAdmission;
@@ -1382,6 +1388,7 @@ mod tests {
             names: vec![],
             tags: vec![],
             identity_known: true,
+            tags_known: true,
         };
         let mut ev = Evaluator::new(&c, &entries, &caches, &model, BTreeMap::new(), true, ctx);
         let profile = picket_api::edge_config::Profile {

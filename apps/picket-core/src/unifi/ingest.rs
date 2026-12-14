@@ -235,6 +235,7 @@ pub async fn store(state: &SharedState, edge: &str, inv: Inventory) -> Result<In
                     ack.stored.push(s.id.clone());
                 }
             }
+            super::store::prune_reads(&tx)?;
             let mut ch = crate::alerts::Changes::default();
             let error = match (&inv.error, inv.complete) {
                 (None, true) if lost.is_empty() => None,

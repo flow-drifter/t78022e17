@@ -75,7 +75,7 @@ pub fn free_port() -> u16 {
 pub fn free_ports() -> (u16, u16) {
     loop {
         let (a, b) = (free_port(), free_port());
-        if a != b {
+        if a != b && ![a, b].contains(&picket_core::settings::DEFAULT_DOWNLOADS_PORT) {
             return (a, b);
         }
     }

@@ -660,6 +660,7 @@ function EdgeSettingsForm({ edge, view, status, statusLoading, active, guard, on
   const controller = useControllerStatus();
   const unifi = v.platform === "unifi";
   const integrated = !!v["unifi.site"];
+  const [clearPolicies, setClearPolicies] = React.useState(false);
   const fw = v["firewall.interfaces"];
   const firewallNames = fw.map((i) => i.name);
   const { inventory, checkNames } = useSettingsInterfaceCheck(id, v, firewallNames, status, active && !statusLoading);
@@ -721,6 +722,17 @@ function EdgeSettingsForm({ edge, view, status, statusLoading, active, guard, on
             )}
           </Field>
           {controller.error && <p role="alert">The controller’s site list is unavailable. Check the site ID before saving.</p>}
+          {!!v.networks?.length && <div>
+            <Button type="button" variant="outline" onClick={() => setClearPolicies(true)}>Clear network policies</Button>
+            <ConfirmImpact
+              open={clearPolicies} onOpenChange={setClearPolicies}
+              title="Clear all network policies for this edge?"
+              effect="Saving removes DNS redirection and destination settings. Picket will request cleanup of managed redirects. If the controller is disconnected, check UniFi and remove leftover redirects before stopping the edge. UniFi blocks remain in place."
+              consumers={{ state: "known", items: v.networks.map((p) => ({ kind: "Network", label: p.network })) }}
+              none="No network policies." confirmLabel="Clear network policies" destructive
+              onConfirm={() => { form.set("networks", []); setClearPolicies(false); }}
+            />
+          </div>}
           {v.gateway && <div className="space-y-2 text-small">
             <p>Gateway destination mode · {v.gateway.mode ?? "off"}. Clearing these settings turns it off and removes the additional protected destinations and management checks when saved. UniFi blocks remain in place.</p>
             <Button type="button" variant="outline" onClick={() => form.set("gateway", undefined)}>Clear gateway settings</Button>

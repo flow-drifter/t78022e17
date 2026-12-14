@@ -165,15 +165,23 @@ impl Published {
 
     /// A replacement edge may need to fetch the previous policy from scratch.
     /// Keep its exact targets and sealed envelope when updating the manifest.
-    fn with_manifest(&self, manifest: Manifest, decision: Decision) -> Option<Candidate> {
+    fn with_manifest(
+        &self,
+        mut manifest: Manifest,
+        decision: Decision,
+        config: EdgeConfig,
+    ) -> Option<Candidate> {
+        let config_bytes = picket_api::ids::canonical_json(&serde_json::to_value(&config).ok()?);
+        picket_api::edge_limits::check_object(&config_bytes).ok()?;
+        manifest.config = picket_api::ids::object_id(&config_bytes);
         let (manifest_bytes, manifest_id) = manifest_bytes(&manifest).ok()?;
         picket_api::edge_limits::check_object(&manifest_bytes).ok()?;
         Some(Candidate {
             edge: self.edge.clone(),
             r: Rendered {
-                config: (*self.config).clone(),
-                config_bytes: self.config_bytes.to_vec(),
-                config_id: self.config_id.clone(),
+                config,
+                config_bytes,
+                config_id: manifest.config.clone(),
                 manifest,
                 secrets: self.wanted_secrets.clone(),
                 missing_heads: self.missing_heads.clone(),
@@ -646,8 +654,9 @@ impl Publisher {
                 .requests
                 .controller_nat_rules
                 .clone_from(&es.requests.controller_nat_rules);
-            if manifest != p.manifest {
-                if let Some(c) = p.with_manifest(manifest, decision.clone()) {
+            let mut config = (*p.config).clone();
+            if super::render::suspend_networks(&mut config, def, es) || manifest != p.manifest {
+                if let Some(c) = p.with_manifest(manifest, decision.clone(), config) {
                     return Some(c);
                 }
                 // The new requests no longer fit alongside the cached policy.

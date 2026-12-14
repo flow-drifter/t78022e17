@@ -42,7 +42,11 @@ fuzz_target!(|data: &[u8]| {
             .insert("br10".into(), vec!["10.0.10.0/24".parse().unwrap()]);
         for i in ["br0", "br10"] {
             for n in layout::source_sets(&t, platform, i) {
-                scopes.sets.insert(n, Ok(vec!["192.168.0.0/16".parse().unwrap()]));
+                let mut members = vec!["192.168.0.0/16".parse().unwrap()];
+                if data.len().is_multiple_of(2) {
+                    members.extend(scopes.subnets.values().flatten().copied());
+                }
+                scopes.sets.insert(n, Ok(members));
             }
         }
         for (family, d) in [(Family::V4, &[][..]), (Family::V6, &dns6[..])] {

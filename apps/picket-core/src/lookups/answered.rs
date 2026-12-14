@@ -898,11 +898,9 @@ async fn check_claimed(
                     let mut made_rule = false;
                     // Each device's answers raise its own alert, for those not counted yet
                     // (module docs).
-                    for group in by_device(&answers) {
-                        if let Some(a) = raise_new(&tx, &holds, &b, &group)? {
-                            made_rule |= raise_in(&me, &tx, &m2, &b, a.1, Answered::Device(a.0), &mut ch)?
-                                .unwrap_or(false);
-                        }
+                    for (first, n) in new_by_device(&tx, &holds, &b, &answers)? {
+                        made_rule |= raise_in(&me, &tx, &m2, &b, n, Answered::Device(first), &mut ch)?
+                            .unwrap_or(false);
                     }
                     tx.execute("UPDATE lookup_blocks SET answers_checked = 2 WHERE id = ?1", [id])?;
                     tx.commit()?;
@@ -926,14 +924,15 @@ async fn check_claimed(
     checked
 }
 
-/// Notes one device's `answers` as counted (module docs): the oldest of those not counted yet,
-/// the answer its alert shows, and how many there were; `None` when every one was counted.
-pub fn raise_new<'a>(
+/// Count the whole scan before grouping. Pruning after one device could
+/// otherwise forget an answer that belongs to a later device in this scan.
+pub fn new_by_device<'a>(
     tx: &Transaction<'_>,
     holds: &ScanHolds,
     b: &BlockInfo,
-    answers: &[&'a AnswerRef],
-) -> rusqlite::Result<Option<(&'a AnswerRef, usize)>> {
+    answers: impl IntoIterator<Item = &'a AnswerRef>,
+) -> rusqlite::Result<Vec<(&'a AnswerRef, usize)>> {
+    let answers: Vec<_> = answers.into_iter().collect();
     let counted: Vec<CountedAnswer<'_>> = answers
         .iter()
         .map(|a| CountedAnswer {
@@ -944,11 +943,14 @@ pub fn raise_new<'a>(
         })
         .collect();
     let fresh = count_new(tx, &b.provider, &b.name, &counted, holds)?;
-    let oldest = fresh
-        .iter()
-        .filter_map(|&i| answers.get(i).copied())
-        .min_by_key(|a| AnswerKey::of(a));
-    Ok(oldest.map(|a| (a, fresh.len())))
+    let groups = by_device(fresh.into_iter().map(|i| answers[i]));
+    Ok(groups
+        .into_iter()
+        .filter_map(|group| {
+            let first = group.iter().copied().min_by_key(|a| AnswerKey::of(a))?;
+            Some((first, group.len()))
+        })
+        .collect())
 }
 
 /// The real answers of `name` in `profiles` since `since`, newest first by [`AnswerKey`] (the

@@ -182,7 +182,7 @@ function edgeStatus(s: DemoState, id: string, template: Record<string, unknown>)
   const mode = e.def.unifi?.gateway?.mode;
   const state = { enforce: "enforcing", monitor: "monitoring", off: "off" }[mode ?? "off"];
   const gateway = mode && { mode, state, uplinks: ["WAN"], reasons: [],
-    families: ["ipv4", "ipv6"].map(family => ({ family, state, misses: 0 })) };
+    families: ["ipv4", "ipv6"].map(family => ({ family, state: mode === "off" ? "off" : "verified", misses: 0 })) };
   return { ...template, gateway, edge: id, name: e.def.name, online: e.online, last_seen: iso(e.online ? Date.now() - 15_000 : e.lastSeen), config: c.id, config_published_at: iso(c.namedAt), named, rollout: rolloutFromNamed(named, e.online) };
 }
 

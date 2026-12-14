@@ -1754,6 +1754,7 @@ async fn an_integrated_edge_preview_never_takes_standalone_selection() {
     common::settled(&c).await;
     let r = preview(&c, body(&edge, "tagged.preview.demo")).await;
     let before = &r["before"];
+    assert_eq!(before["selection"]["reason"], "unifi_assignment");
     assert_eq!(before["outcome"], "unknown", "{r}");
     assert!(before["selection"]["profile"].is_null(), "{r}");
     assert!(before["selection"]["client"].is_null(), "{r}");

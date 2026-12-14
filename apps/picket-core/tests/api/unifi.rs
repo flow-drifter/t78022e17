@@ -359,6 +359,18 @@ async fn complete_reads_lease_each_edge_its_own_assignment() {
     .await;
     assert_eq!(st, StatusCode::OK, "{p}");
     assert_eq!(p["edges"].as_array().unwrap().len(), 1);
+    assert_eq!(p["edges"][0]["read_id"], "r1");
+    let (st, _) = send_ui(
+        &c,
+        Method::DELETE,
+        &format!(
+            "/unifi/bindings/{}?read_id=outdated",
+            group["id"].as_str().unwrap()
+        ),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT);
     assert_eq!(p["edges"][0]["changes"][0]["id"], MAC1, "{p}");
     assert_eq!(
         p["edges"][0]["changes"][0]["after"]["ordinary"]["profile"],
@@ -492,6 +504,44 @@ async fn an_old_snapshot_expires() {
     picket_core::edges::status::watch_once(&c.state).await.unwrap();
     let (_, alerts) = get(&c, "/alerts?kind=unifi_snapshot_expired&state=open").await;
     assert_eq!(alerts["items"], json!([]), "{alerts}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stale_controller_edit_cannot_restore_writes_or_requeue_requests() {
+    let (c, edge, _) = setup(json!({"writes":true, "url":"https://console.example"})).await;
+    post_read(&c, &edge, &read("r1", Timestamp::now(), true, true, "Emma")).await;
+    let (_, old) = get(&c, "/unifi/controller").await;
+    let (st, _) = send_ui(
+        &c,
+        Method::POST,
+        "/unifi/writes",
+        Some(json!({
+            "generation": old["generation"], "site":"s1", "op":{"rename_client":{"mac": MAC1,"name":"Ella"}}
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::ACCEPTED);
+    let settings = |writes: bool| {
+        json!({"edge":edge.id, "url":"https://console.example",
+        "api_key_secret":"unifi_key","writes":writes})
+    };
+    let mut path = reqwest::Url::parse("https://example.org/unifi/controller").unwrap();
+    let revision = format!(
+        "{}@{}",
+        old["generation"].as_str().unwrap(),
+        old["updated_at"].as_str().unwrap()
+    );
+    path.query_pairs_mut().append_pair("revision", &revision);
+    let checked = &format!("/unifi/controller?{}", path.query().unwrap());
+    let (st, saved) = send_ui(&c, Method::PUT, checked, Some(settings(false))).await;
+    assert_eq!(st, StatusCode::OK, "{saved}");
+    assert_eq!(saved["generation"], old["generation"]);
+    let (st, _) = send_ui(&c, Method::PUT, checked, Some(settings(true))).await;
+    assert_eq!(st, StatusCode::CONFLICT);
+    let (st, _) = send_ui(&c, Method::PUT, "/unifi/controller", Some(settings(true))).await;
+    assert_eq!(st, StatusCode::OK);
+    let (_, writes) = get(&c, "/unifi/writes").await;
+    assert_eq!(writes[0]["state"], "expired", "{writes}");
 }
 
 /// Changing write authority must reach the edge even if its new configuration cannot be sealed.
@@ -781,7 +831,8 @@ async fn a_replaced_controller_inherits_nothing() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_read_before_the_report_verifies_the_write_and_activation_is_proven() {
     let (c, e1, e2) = setup(json!({"writes": true})).await;
-    post_read(&c, &e1, &read("r1", Timestamp::now(), true, true, "Emma")).await;
+    let earlier = Timestamp::from_second(Timestamp::now().as_second() - 30).unwrap();
+    post_read(&c, &e1, &read("r1", earlier, true, true, "Emma")).await;
     let current = generation(&c).await;
     let rename = |mac: &str, name: &str| json!({"generation": current, "site": "s1", "op": {"rename_client": {"mac": mac, "name": name}}});
     let (st, w) = send_ui(&c, Method::POST, "/unifi/writes", Some(rename(MAC2, "Printer"))).await;
@@ -794,7 +845,8 @@ async fn a_read_before_the_report_verifies_the_write_and_activation_is_proven() 
     // core before the report. The second it reports made after that read started: the read
     // shows the name, but can't prove the write.
     let now = Timestamp::now().as_second();
-    let mut r = read("r2", Timestamp::now(), true, true, "Ella");
+    let observed = Timestamp::now();
+    let mut r = read("r2", observed, true, true, "Ella");
     r["sites"][0]["clients"][1]["name"] = json!("Printer");
     post_read(&c, &e1, &r).await;
     let (_, l) = get(&c, "/unifi/writes").await;
@@ -838,7 +890,11 @@ async fn a_read_before_the_report_verifies_the_write_and_activation_is_proven() 
     })
     .await;
     // e2 applies the assignment issued now, from the read that verified the first: active there.
-    let l2 = lease(&e2, None).await;
+    until("e2 receives the lease from r2", || async {
+        lease_now(&e2).await["observed_at"] == observed.as_second()
+    })
+    .await;
+    let l2 = lease_now(&e2).await;
     let (mut ws2, _) = e2.session(hello("b2")).await;
     let mut hb2 = heartbeat("b2", Timestamp::now(), 1000, 0);
     hb2["have"] = json!({"assignment": l2["id"]});
@@ -1278,7 +1334,7 @@ async fn network_policies_are_listed_changed_and_followed() {
     let mut hb = heartbeat("b1", Timestamp::now(), 1000, 0);
     hb["applied"] = json!({
         "controller_nat": {key.clone(): {"state": "verified", "key": key, "generation": g, "family": "ipv4",
-            "rule_id": "aaaaaaaaaaaaaaaaaaaaaaaa", "marker": "0123456789abcdef", "at": now}},
+            "target": nat_requests(&e1).await.0[0]["target"], "rule_id": "aaaaaaaaaaaaaaaaaaaaaaaa", "marker": "0123456789abcdef", "at": now}},
         "controller_nat_rules": {
             "0123456789abcdef": {"marker": "0123456789abcdef", "key": key, "generation": g, "edge": id2,
                 "site": "s1", "network": "lan", "family": "ipv4", "rule_id": "aaaaaaaaaaaaaaaaaaaaaaaa",
@@ -1310,6 +1366,12 @@ async fn network_policies_are_listed_changed_and_followed() {
     assert_eq!(left["editable"], false);
     assert_eq!(left["nat"][0]["state"], "cleanup_pending");
     assert_eq!(left["nat"][0]["marker"], "fedcba9876543210");
+
+    // Verification of the same rule key at a different port says nothing about this listener.
+    let moved = nat[0]["target"].as_str().unwrap().replace(":5353", ":5354");
+    stored_heartbeat(&c, &e2, &mut ws2, report(&g, &moved, "missing")).await;
+    let changed = policies(&c, "").await;
+    assert_eq!(row(&changed, &id2, "lan")["nat"], json!([]));
 
     // Dismissing: Picket's own rule is refused, the unproven one goes.
     let (st, v) = send_ui(

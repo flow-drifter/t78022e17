@@ -5,7 +5,7 @@ import { PairBadge, PairBadges } from "@/components/patterns/pair-badge";
 import { QueryView } from "@/components/patterns/states";
 import { SafeText } from "@/components/patterns/text";
 import { StatusText } from "@/components/patterns/status";
-import { useControllerStatus, useDeleteEntity, useEntity } from "@/api/queries";
+import { useControllerReference, useDeleteEntity, useEntity } from "@/api/queries";
 import type { TrustStoreDef } from "@/api/types";
 import { UsedBy, useDelete } from "@/features/network/used-by";
 import { effectiveRoots } from "./certificates";
@@ -19,7 +19,7 @@ const NONE = "Nothing uses it: upstreams, providers and proxies trust it once it
 function SavedForm({ saved, onDeleted }: { saved: TrustStoreDef; onDeleted: () => void }) {
   const remove = useDeleteEntity("trust-stores");
   const consumers = useTrustStoreConsumers(saved.id);
-  const status = useControllerStatus();
+  const status = useControllerReference();
   const del = useDelete({
     what: "trust store",
     name: saved.name || saved.id,

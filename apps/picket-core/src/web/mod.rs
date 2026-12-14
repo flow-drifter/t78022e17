@@ -724,7 +724,7 @@ pub fn start(state: SharedState, any_port: bool) -> Result<Services> {
 /// root also to `downloads_http`).
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, schemars::JsonSchema)]
 pub struct ServiceUrls {
-    /// The downloads port: `https://<host>:<downloads.port>` (`http://` while `web.tls` is off).
+    /// The configured public HTTPS origin, otherwise the running downloads listener.
     pub downloads: Option<String>,
     /// The plain-HTTP downloads port, when `downloads.http_port` is set.
     pub downloads_http: Option<String>,
@@ -759,7 +759,10 @@ pub fn service_urls(state: &SharedState, authority: Option<&str>, tls: bool) -> 
     };
     let scheme = if tls { "https" } else { "http" };
     ServiceUrls {
-        downloads: Some(url(scheme, running.downloads)),
+        downloads: Some(state.settings().downloads.public_url.as_deref().map_or_else(
+            || url(scheme, running.downloads),
+            |u| u.trim_end_matches('/').to_owned(),
+        )),
         downloads_http: running.downloads_http.map(|a| url("http", a)),
         metrics: running.metrics.map(|a| format!("{}/metrics", url(scheme, a))),
     }

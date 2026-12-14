@@ -278,7 +278,18 @@ fn condition_title(c: &Condition, name: &str) -> String {
     format!("Edge {name}: {what}")
 }
 
-/// Steps for the admin, where the alert gives them (core.md §9).
+fn reported_links(c: &Condition, field: &str) -> Vec<String> {
+    c.detail
+        .as_ref()
+        .and_then(|d| d[field].as_array())
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(|i| crate::util::sanitize_for_message(i, 32))
+        .collect()
+}
+
+/// Recovery steps for the administrator.
 fn condition_steps(
     c: &Condition,
     edge: Option<&crate::config::model::EdgeDef>,
@@ -288,7 +299,10 @@ fn condition_steps(
         "redirect_missing" => {
             let family = c.key.as_deref().unwrap_or("ipv4");
             let redirect = edge.and_then(|e| e.settings.unifi.redirect.as_ref());
-            let nets = redirect.map(|r| r.interfaces.join(", ")).unwrap_or_default();
+            let links = reported_links(c, "interfaces");
+            let nets = redirect
+                .map(|r| r.interfaces.join(", "))
+                .unwrap_or_else(|| links.join(", "));
             let bypass =
                 "so clients on these networks may use another resolver and bypass Picket's DNS filtering";
             if c.detail.as_ref().is_some_and(|d| d["reason"].is_string()) {
@@ -296,6 +310,21 @@ fn condition_steps(
                     "Picket couldn't check {family} DNS interception on the redirected networks ({nets}) at all, {bypass}. \
                      It checks again every few seconds; if this persists, see picket-edge-helper's log on the edge."
                 ));
+            }
+            let rejects = reported_links(c, "reject_interfaces");
+            if family == "ipv6" && !rejects.is_empty() {
+                let redirects: Vec<_> = links.into_iter().filter(|i| !rejects.contains(i)).collect();
+                let mut steps = format!(
+                    "Verify the IPv6 DNS reject on {}. Check that no firewall policy accepts port 53 or DNS-over-TLS ahead of the gateway's user hooks.",
+                    rejects.join(", ")
+                );
+                if !redirects.is_empty() {
+                    steps.push_str(&format!(
+                        " Check the IPv6 Destination NAT rule on {}.",
+                        redirects.join(", ")
+                    ));
+                }
+                return Some(steps);
             }
             if family == "ipv6" && redirect.is_some_and(|r| !r.ipv6) {
                 // No IPv6 redirect: the edge's helper rejects IPv6 DNS instead.
@@ -2383,6 +2412,12 @@ mod tests {
         };
         let s = condition_steps(&c("ipv6", None), Some(&edge), None).unwrap();
         assert!(s.contains("meets its IPv6 DNS reject"), "{s}");
+        let detail = json!({"interfaces":["br0","br1"], "reject_interfaces":["br0"]});
+        let mixed = condition_steps(&c("ipv6", Some(detail)), None, None).unwrap();
+        assert!(
+            mixed.contains("reject on br0") && mixed.contains("NAT rule on br1"),
+            "{mixed}"
+        );
         assert!(!s.contains("Destination NAT"), "{s}");
         let s = condition_steps(
             &c("ipv4", Some(json!({"interfaces": ["br0"], "reason": "x"}))),

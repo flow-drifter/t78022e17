@@ -3919,6 +3919,22 @@ impl FwClient {
                         .collect(),
                 );
             }
+            if f == "ipv6" && !gaps.is_empty() {
+                let view = self.view.load();
+                let reject: Vec<_> = gaps
+                    .iter()
+                    .filter(|d| {
+                        view.apply
+                            .redirect
+                            .iter()
+                            .any(|r| !r.ipv6 && r.interfaces.contains(&d.interface))
+                    })
+                    .map(|d| crate::diag::truncate(&d.interface, 32))
+                    .collect();
+                if !reject.is_empty() {
+                    detail.insert("reject_interfaces".into(), serde_json::json!(reject));
+                }
+            }
             if let Some(why) = gaps.iter().find_map(|d| d.reason.as_deref()) {
                 detail.insert("reason".into(), crate::diag::truncate(why, 160).into());
             }

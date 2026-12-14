@@ -5048,6 +5048,14 @@
             "x-picket": {
               "applies": "restart"
             }
+          },
+          "public_url": {
+            "default": null,
+            "description": "HTTPS origin advertised for downloads behind a reverse proxy. Does not change the listener.",
+            "type": [
+              "string",
+              "null"
+            ]
           }
         },
         "type": "object"
@@ -5500,6 +5508,10 @@
           "edge": {
             "type": "string"
           },
+          "read_id": {
+            "description": "The read behind the affected device list. Send as read_id when saving.",
+            "type": "string"
+          },
           "site": {
             "type": "string"
           },
@@ -5509,6 +5521,7 @@
           }
         },
         "required": [
+          "read_id",
           "edge",
           "site",
           "changes",
@@ -13508,6 +13521,13 @@
           "state": {
             "$ref": "#/components/schemas/NatState",
             "default": "failed"
+          },
+          "target": {
+            "description": "Exact listener checked by this pass. A different target needs new verification.",
+            "type": [
+              "string",
+              "null"
+            ]
           }
         },
         "type": "object"
@@ -13609,7 +13629,6 @@
             "default": "reject"
           },
           "network": {
-            "default": "",
             "description": "The network's controller id (`_id`): a rename keeps the policy.",
             "type": "string"
           },
@@ -13618,6 +13637,9 @@
             "default": "off"
           }
         },
+        "required": [
+          "network"
+        ],
         "type": "object"
       },
       "NetworkPolicyBody": {
@@ -19564,7 +19586,7 @@
         "description": "The base URLs of the service ports this run listens on, for the UI to link downloads and the\nmetrics export (`GET identity`). Paths the API gives for downloads (`/lists/…`,\n`/lanca/ca.crt`, `/browser-extension/…`) are relative to `downloads` (lists and the LAN CA\nroot also to `downloads_http`).",
         "properties": {
           "downloads": {
-            "description": "The downloads port: `https://<host>:<downloads.port>` (`http://` while `web.tls` is off).",
+            "description": "The configured public HTTPS origin, otherwise the running downloads listener.",
             "type": [
               "string",
               "null"
@@ -19694,7 +19716,8 @@
             "default": {
               "bind": null,
               "http_port": null,
-              "port": 8444
+              "port": 8444,
+              "public_url": null
             }
           },
           "edge_api": {
@@ -20086,6 +20109,22 @@
                   }
                 ],
                 "description": "The downloads port (`web.tls`): browser lists, the LAN CA root and the browser extension."
+              },
+              "public_url": {
+                "anyOf": [
+                  {
+                    "default": null,
+                    "description": "HTTPS origin advertised for downloads behind a reverse proxy. Does not change the listener.",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "HTTPS origin advertised for downloads behind a reverse proxy. Does not change the listener."
               }
             },
             "type": "object"
@@ -36718,6 +36757,15 @@
         "operationId": "createUnifiBinding",
         "parameters": [
           {
+            "description": "Site read shown in the preview. Reject a changed inventory before editing.",
+            "in": "query",
+            "name": "read_id",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
             "$ref": "#/components/parameters/UiMutationHeader"
           },
           {
@@ -36811,6 +36859,15 @@
             }
           },
           {
+            "description": "Site read shown in the preview. Reject a changed inventory before editing.",
+            "in": "query",
+            "name": "read_id",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
             "$ref": "#/components/parameters/UiMutationHeader"
           },
           {
@@ -36870,6 +36927,15 @@
             "in": "path",
             "name": "id",
             "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Site read shown in the preview. Reject a changed inventory before editing.",
+            "in": "query",
+            "name": "read_id",
+            "required": false,
             "schema": {
               "type": "string"
             }
@@ -37068,6 +37134,16 @@
           "401": {
             "$ref": "#/components/responses/Unauthenticated"
           },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "No controller is configured."
+          },
           "default": {
             "content": {
               "application/json": {
@@ -37087,6 +37163,15 @@
       "put": {
         "operationId": "putUnifiController",
         "parameters": [
+          {
+            "description": "The controller revision displayed when editing, or \"new\" for initial setup.",
+            "in": "query",
+            "name": "revision",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
           {
             "$ref": "#/components/parameters/UiMutationHeader"
           },
@@ -37119,7 +37204,14 @@
             "$ref": "#/components/responses/Unauthenticated"
           },
           "409": {
-            "$ref": "#/components/responses/DatasetReplaced"
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "`controller_changed`: the controller settings changed since they were read. `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again."
           },
           "422": {
             "content": {

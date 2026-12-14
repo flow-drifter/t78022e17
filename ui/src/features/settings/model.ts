@@ -67,7 +67,7 @@ export type Control =
   /** IP addresses as literals, no ranges (settings.rs `normalize_web_addresses`). */
   | { kind: "addresses"; placeholder?: string }
   | { kind: "names"; placeholder?: string }
-  | { kind: "path" }
+  | { kind: "path" | "origin" }
   /** Drawn by the tab itself. */
   | { kind: "custom" };
 
@@ -100,6 +100,7 @@ export const SETTINGS: SettingDef[] = [
   { key: "web.addresses", tab: "web", label: "Extra addresses of this server", help: "IP addresses this server is reached at that it does not have itself, such as a forwarded or translated address. Private addresses are also put into the managed certificate; a public address needs a certificate file or a name.", control: { kind: "addresses", placeholder: "192.168.1.10" } },
   { key: "downloads.port", tab: "web", label: "Downloads port", help: "Serves lists, the LAN CA root and browser extension builds without a session.", control: { kind: "port" }, applies: "restart" },
   { key: "downloads.bind", tab: "web", label: "Downloads bind address", help: "One local IP address for both download ports. Leave empty to listen on all addresses.", control: { kind: "bind" }, applies: "restart" },
+  { key: "downloads.public_url", tab: "web", label: "Public downloads URL", help: "If a reverse proxy publishes downloads, enter its HTTPS origin without a path. Leave empty to use the listener address.", control: { kind: "origin" } },
   { key: "downloads.http_port", tab: "web", label: "Plain HTTP port for lists", help: "Optional unencrypted port for lists and the LAN CA root only. Verify the root fingerprint before installing it.", control: { kind: "optional-port" }, applies: "restart" },
   { key: "metrics.enabled", tab: "web", label: "Enable metrics export", help: "Allow monitoring systems to read /metrics without signing in. When off, Core closes this listener.", control: { kind: "switch" }, applies: "restart" },
   { key: "metrics.port", tab: "web", label: "Metrics port", help: "Use this port for the Prometheus scrape target.", control: { kind: "port" }, applies: "restart" },
@@ -238,7 +239,7 @@ export function valueWords(key: string, value: unknown): string | undefined {
     return typeof value === "string" ? value : "";
   }
   if (c.kind === "addresses" || c.kind === "names") return Array.isArray(value) && value.length > 0 ? value.join(", ") : "none";
-  if (c.kind === "path") return value === null ? "none" : typeof value === "string" ? value : "";
+  if (c.kind === "path" || c.kind === "origin") return value === null ? "none" : typeof value === "string" ? value : "";
   if (typeof value === "boolean") return value ? "on" : "off";
   return undefined;
 }

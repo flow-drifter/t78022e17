@@ -68,7 +68,7 @@ function method<M extends Operation["method"]>(verb: M) {
     });
     const response = await request<Response>(verb, path, { body, signal, query: params?.query, raw: true });
     try {
-      const data: unknown = response.status === 204 ? undefined : await response.json();
+      const data = await readResponse(response);
       return { response, data: data as At<Routes, P>["response"] };
     } catch (error) {
       throw networkError(error);
@@ -79,6 +79,12 @@ function method<M extends Operation["method"]>(verb: M) {
 export const client = { GET: method("GET"), POST: method("POST"), PUT: method("PUT"), DELETE: method("DELETE") };
 
 /** Most callers need only the data. Password changes also verify the response status. */
+async function readResponse(response: Response): Promise<unknown> {
+  if (response.status === 204) return undefined;
+  if (response.headers.get("Content-Type")?.split(";")[0] === "image/png") return response.blob();
+  return response.json();
+}
+
 export async function unwrap<T>(call: Promise<{ data: T }>): Promise<T> {
   return (await call).data;
 }

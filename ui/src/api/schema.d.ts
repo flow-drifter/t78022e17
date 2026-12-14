@@ -2513,6 +2513,10 @@ export type DownloadsSettings = {
      * The downloads port (`web.tls`): browser lists, the LAN CA root and the browser extension.
      */
     port?: number;
+    /**
+     * HTTPS origin advertised for downloads behind a reverse proxy. Does not change the listener.
+     */
+    public_url?: string | null;
 };
 
 export type Dropped = {
@@ -2743,6 +2747,10 @@ export type EdgePreview = {
     before?: string | null;
     changes: Array<PreviewChange>;
     edge: string;
+    /**
+     * The read behind the affected device list. Send as read_id when saving.
+     */
+    read_id: string;
     site: string;
     /**
      * More than 500 changes: the rest are left out.
@@ -6160,6 +6168,10 @@ export type NatResult = {
      */
     rule_id?: string | null;
     state?: NatState;
+    /**
+     * Exact listener checked by this pass. A different target needs new verification.
+     */
+    target?: string | null;
 };
 
 /**
@@ -6191,7 +6203,7 @@ export type NetworkPolicy = {
     /**
      * The network's controller id (`_id`): a rename keeps the policy.
      */
-    network?: string;
+    network: string;
     redirect?: RedirectMode;
 };
 
@@ -8908,7 +8920,7 @@ export type SelfTestView = {
  */
 export type ServiceUrls = {
     /**
-     * The downloads port: `https://<host>:<downloads.port>` (`http://` while `web.tls` is off).
+     * The configured public HTTPS origin, otherwise the running downloads listener.
      */
     downloads?: string | null;
     /**
@@ -9077,6 +9089,10 @@ export type SettingsPatch = {
          * The downloads port (`web.tls`): browser lists, the LAN CA root and the browser extension.
          */
         port?: number | null;
+        /**
+         * HTTPS origin advertised for downloads behind a reverse proxy. Does not change the listener.
+         */
+        public_url?: string | null | null;
     };
     edge_api?: {
         /**
@@ -18741,7 +18757,12 @@ export type CreateUnifiBindingData = {
         'X-Picket-Dataset'?: string;
     };
     path?: never;
-    query?: never;
+    query?: {
+        /**
+         * Site read shown in the preview. Reject a changed inventory before editing.
+         */
+        read_id?: string;
+    };
     url: '/api/ui/v1/unifi/bindings';
 };
 
@@ -18791,7 +18812,12 @@ export type DeleteUnifiBindingData = {
     path: {
         id: string;
     };
-    query?: never;
+    query?: {
+        /**
+         * Site read shown in the preview. Reject a changed inventory before editing.
+         */
+        read_id?: string;
+    };
     url: '/api/ui/v1/unifi/bindings/{id}';
 };
 
@@ -18837,7 +18863,12 @@ export type UpdateUnifiBindingData = {
     path: {
         id: string;
     };
-    query?: never;
+    query?: {
+        /**
+         * Site read shown in the preview. Reject a changed inventory before editing.
+         */
+        read_id?: string;
+    };
     url: '/api/ui/v1/unifi/bindings/{id}';
 };
 
@@ -18963,6 +18994,10 @@ export type GetUnifiControllerErrors = {
      */
     401: Error;
     /**
+     * No controller is configured.
+     */
+    404: Error;
+    /**
      * Error
      */
     default: Error;
@@ -18989,7 +19024,12 @@ export type PutUnifiControllerData = {
         'X-Picket-Dataset'?: string;
     };
     path?: never;
-    query?: never;
+    query?: {
+        /**
+         * The controller revision displayed when editing, or "new" for initial setup.
+         */
+        revision?: string;
+    };
     url: '/api/ui/v1/unifi/controller';
 };
 
@@ -18999,7 +19039,7 @@ export type PutUnifiControllerErrors = {
      */
     401: Error;
     /**
-     * `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again.
+     * `controller_changed`: the controller settings changed since they were read. `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again.
      */
     409: Error;
     /**

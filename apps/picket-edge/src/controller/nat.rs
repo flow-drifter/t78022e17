@@ -464,6 +464,7 @@ pub async fn reconcile(
                 out.results.insert(
                     i.key.clone(),
                     NatResult {
+                        target: i.target,
                         state,
                         key: i.key.clone(),
                         generation: ctx.generation.clone(),
@@ -747,6 +748,7 @@ async fn one(
     store: &dyn Store,
 ) -> NatResult {
     let mut res = NatResult {
+        target: intent.target,
         key: intent.key.clone(),
         generation: ctx.generation.clone(),
         family: intent.family,

@@ -42,6 +42,7 @@ pub const KEYS: &[&str] = &[
     "downloads.port",
     "downloads.bind",
     "downloads.http_port",
+    "downloads.public_url",
     "lists.profile_recheck_interval",
     "metrics.enabled",
     "metrics.port",
@@ -199,6 +200,8 @@ pub struct DownloadsSettings {
     /// trust the LAN CA yet.
     #[schemars(extend("x-picket" = {"applies": "restart"}))]
     pub http_port: Option<u16>,
+    /// HTTPS origin advertised for downloads behind a reverse proxy. Does not change the listener.
+    pub public_url: Option<String>,
 }
 
 impl Default for DownloadsSettings {
@@ -207,6 +210,7 @@ impl Default for DownloadsSettings {
             port: DEFAULT_DOWNLOADS_PORT,
             bind: None,
             http_port: None,
+            public_url: None,
         }
     }
 }
@@ -981,6 +985,13 @@ pub fn validate(s: &Settings) -> Vec<SettingIssue> {
             err(key, e);
         }
     }
+    if let Some(origin) = &s.downloads.public_url
+        && !reqwest::Url::parse(origin).is_ok_and(|url| {
+            url.scheme() == "https" && url.origin().ascii_serialization() == origin.trim_end_matches('/')
+        })
+    {
+        err("downloads.public_url", "Use a canonical HTTPS origin such as https://downloads.example without a path, credentials, query or fragment.".into());
+    }
     if s.web.tls == WebTls::File {
         for (k, v) in [
             ("web.cert_file", &s.web.cert_file),
@@ -1349,6 +1360,20 @@ mod tests {
         };
         let d = Settings::default();
         assert_eq!(d.downloads.port, DEFAULT_DOWNLOADS_PORT);
+        assert!(
+            keys(serde_json::json!({"downloads":{"public_url":"https://files.example:8080/"}})).is_empty()
+        );
+        for invalid in [
+            "https://x.example/list",
+            "http://x.example",
+            "https://x.example?q",
+            "https://user@x.example",
+        ] {
+            assert_eq!(
+                keys(serde_json::json!({"downloads":{"public_url":invalid}})),
+                ["downloads.public_url"]
+            );
+        }
         assert!(!d.metrics.enabled, "metrics are off by default");
         assert_eq!(d.web.bind, None);
         // A disabled metrics port may share a number; an enabled one may not.

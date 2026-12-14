@@ -242,12 +242,13 @@ function ChangeBinding({ change }: { change: Change }) {
   });
   const save = useMutation({
     mutationFn: async () => {
+      const query = { read_id: preview.data?.edges[0]?.read_id };
       if (remove) {
-        await unwrap(client.DELETE("/api/ui/v1/unifi/bindings/{id}", { params: { path: { id: change.remove } } }));
+        await unwrap(client.DELETE("/api/ui/v1/unifi/bindings/{id}", { params: { path: { id: change.remove }, query } }));
       } else {
         const { id, generation, site, profile, ctag } = change.upsert;
-        if (id) await unwrap(client.PUT("/api/ui/v1/unifi/bindings/{id}", { params: { path: { id } }, body: { generation, site, profile, ctag } }));
-        else await unwrap(client.POST("/api/ui/v1/unifi/bindings", { body: change.upsert }));
+        if (id) await unwrap(client.PUT("/api/ui/v1/unifi/bindings/{id}", { params: { path: { id }, query }, body: { generation, site, profile, ctag } }));
+        else await unwrap(client.POST("/api/ui/v1/unifi/bindings", { params: { query }, body: change.upsert }));
       }
     },
     onError: (error) => {

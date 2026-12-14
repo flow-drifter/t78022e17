@@ -37,6 +37,9 @@ describe("UniFi demo", () => {
     const binding = get<BindingView[]>("bindings").find(b => b.object === "main" && !b.additional)!;
     const change = { ...binding, generation: status().controller!.generation, profile: "kids" };
     const before = clients();
+    const duplicate = { ...change, id: undefined };
+    expect(request("POST", "/unifi/preview", { upsert: [duplicate] }).status).toBe(409);
+    expect(request("POST", "/unifi/bindings", duplicate).status).toBe(409);
     const result = request("POST", "/unifi/preview", { upsert: [change] }).body as PreviewView;
     const names = result.edges[0].changes.map(c => c.name);
     expect(names).toContain("Build VM");
@@ -84,7 +87,9 @@ describe("UniFi demo", () => {
     const { request, get, status } = demo();
     const read = () => get<PolicyRow[]>("network-policies?edge=e-home").find(n => n.network === "main")!;
     expect(read().status?.families?.map(f => f.dns)).toEqual(["redirect", "reject"]);
-    expect(request("GET", "/edges/e-home/status").body).toMatchObject({ gateway: { state: "monitoring" } });
+    expect(request("GET", "/edges/e-home/status").body).toMatchObject({
+      gateway: { state: "monitoring", families: [{ state: "verified" }, { state: "verified" }] },
+    });
     const row = read();
     const change = { ...row, policy: { ...row.policy, redirect: "manage" } };
     expect(request("PUT", "/unifi/network-policies", change).status).toBe(200);

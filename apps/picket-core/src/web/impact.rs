@@ -346,7 +346,7 @@ pub async fn impact(
     {
         if affected_profiles.contains(d) {
             notes.push(format!(
-                "Profile {d} is the default: it also reaches every device no client entry names"
+                "Profile {d} is the default for devices without a matching client entry on standalone edges"
             ));
         }
     }

@@ -52,7 +52,7 @@ export function ControllerPage() {
       </QueryView>
       {controller && <RecentWrites />}
       <QueryView query={status} what="Controller configuration">
-        {(config) => <ControllerForm key={config.controller?.generation} initial={config.controller} />}
+        {(config) => <ControllerForm key={controllerRevision(config.controller)} initial={config.controller} />}
       </QueryView>
     </div>
   );
@@ -61,6 +61,10 @@ export function ControllerPage() {
 const newController: ControllerBody = {
   edge: "", url: "", api_key_secret: "", writes: false, refresh_s: 300, max_age_s: 86400,
 };
+
+function controllerRevision(controller?: ControllerView | null) {
+  return controller ? controller.generation + "@" + controller.updated_at : "new";
+}
 
 function ControllerForm({ initial }: { initial?: ControllerView | null }) {
   const edges = useEdges();
@@ -72,7 +76,7 @@ function ControllerForm({ initial }: { initial?: ControllerView | null }) {
   }) : newController);
   const [pinned, setPinned] = React.useState(!!initial?.pin_sha256);
   const save = useMutation({
-    mutationFn: () => unwrap(client.PUT("/api/ui/v1/unifi/controller", { body: draft })),
+    mutationFn: () => unwrap(client.PUT("/api/ui/v1/unifi/controller", { body: draft, params: { query: { revision: controllerRevision(initial) } } })),
     onSuccess: () => qc.invalidateQueries({ queryKey: ["unifi"] }),
   });
   const disconnect = useMutation({

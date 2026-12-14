@@ -1855,6 +1855,8 @@ pub struct ClientCtx {
     /// False when the record doesn't keep who the client was, so a rule with a `$client` name
     /// or a `$ctag` can't be decided for it ([`ClientCtx::undetermined`]).
     pub identity_known: bool,
+    /// A complete tag list may be unavailable even when the ingress MAC is known.
+    pub tags_known: bool,
 }
 
 impl ClientCtx {
@@ -1875,6 +1877,7 @@ impl ClientCtx {
             names: device.map(str::to_string).into_iter().collect(),
             tags,
             identity_known: true,
+            tags_known: true,
         })
     }
 
@@ -1891,12 +1894,14 @@ impl ClientCtx {
             names,
             tags,
             identity_known: true,
+            tags_known: true,
         };
         let unknown = ClientCtx {
             ip,
             names: Vec::new(),
             tags: Vec::new(),
             identity_known: false,
+            tags_known: false,
         };
         let names = match (
             r.device_key.as_deref().and_then(|k| k.split_once(':')),
@@ -1909,22 +1914,25 @@ impl ClientCtx {
         };
         Ok(match exact_ctags(c, r)? {
             Some(t) => known(names, t),
-            None => unknown,
+            None => ClientCtx {
+                tags_known: false,
+                ..known(names, Vec::new())
+            },
         })
     }
 
     /// True when the client's identity is unknown and one of `cands` has a `$client` name or a
     /// `$ctag`, which it could decide either way.
     pub fn undetermined(&self, cands: &Candidates) -> bool {
-        !self.identity_known
-            && cands.rows.iter().any(|r| {
-                r.rule.spec.ctag.is_some()
-                    || r.rule
+        cands.rows.iter().any(|r| {
+            (!self.tags_known && r.rule.spec.ctag.is_some())
+                || !self.identity_known
+                    && r.rule
                         .spec
                         .client
                         .as_ref()
                         .is_some_and(|c| !c.permitted.names.is_empty() || !c.restricted.names.is_empty())
-            })
+        })
     }
 
     /// Matches `value` against `cands` for this client and record type.
@@ -2270,6 +2278,7 @@ mod tests {
             names: Vec::new(),
             tags: Vec::new(),
             identity_known: true,
+            tags_known: true,
         };
         let at_cidr = BundleAt {
             bundle: "b-cidr".into(),
@@ -2328,6 +2337,7 @@ mod tests {
             names: Vec::new(),
             tags: Vec::new(),
             identity_known: true,
+            tags_known: true,
         };
 
         // Plain IP range bundle: name must not receive IP range rows from the address entry.

@@ -143,7 +143,7 @@ describe("UniFi assignments", () => {
     const user = userEvent.setup();
     const { calls } = inventory(false, [{
       path: "/unifi/preview", method: "POST",
-      body: { bindings: [], edges: [{ ...scope, before: "r1", after: "r3", truncated: false, changes: [] }] },
+      body: { bindings: [], edges: [{ ...scope, read_id: "sample", before: "r1", after: "r3", truncated: false, changes: [] }] },
     }]);
     renderApp("/networks");
     await user.click(await screen.findByRole("button", { name: network.name }, T));
@@ -160,7 +160,7 @@ describe("UniFi assignments", () => {
     const user = userEvent.setup();
     const { calls } = inventory(false, [{
       path: "/unifi/preview", method: "POST",
-      body: { bindings: [], edges: [{ ...scope, before: "r2", after: "r3", truncated: false, changes: [{ kind: "client", id: client.mac, name: "Lab guest", before: refused, after: granted }] }] },
+      body: { bindings: [], edges: [{ ...scope, read_id: "sample", before: "r2", after: "r3", truncated: false, changes: [{ kind: "client", id: client.mac, name: "Lab guest", before: refused, after: granted }] }] },
     }]);
     renderApp("/networks");
     await user.click(await screen.findByRole("button", { name: network.name }, T));
@@ -232,7 +232,7 @@ describe("UniFi configuration", () => {
     const old = { ...binding, state: "controller_changed" };
     const { calls } = inventory(false, [
       { path: "/unifi/groups", body: [{ ...group, bindings: [old] }] },
-      { method: "POST", path: "/unifi/preview", body: { bindings: [binding], edges: [{ ...scope, before: "r2", after: "r3", changes: [], truncated: false }] } },
+      { method: "POST", path: "/unifi/preview", body: { bindings: [binding], edges: [{ ...scope, read_id: "sample", before: "r2", after: "r3", changes: [], truncated: false }] } },
       { method: "PUT", path: "/unifi/bindings/b1", body: binding },
     ]);
     renderApp("/networks");
@@ -256,7 +256,7 @@ describe("UniFi configuration", () => {
     const existing = { ...binding, renamed: true, name_at_bind: "Previous name", misleading_name: true };
     const { calls } = inventory(false, [
       { method: "GET", path: "/unifi/groups", body: [{ ...group, bindings: [existing] }] },
-      { method: "POST", path: "/unifi/preview", body: { bindings: [], edges: [{ ...scope, before: "r2", after: "r3", changes: [], truncated: false }] } },
+      { method: "POST", path: "/unifi/preview", body: { bindings: [], edges: [{ ...scope, read_id: "sample", before: "r2", after: "r3", changes: [], truncated: false }] } },
       { method: "PUT", path: "/unifi/bindings/b1", body: { ...existing, ctag: "campus" } },
     ]);
     renderApp("/networks");

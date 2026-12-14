@@ -838,10 +838,7 @@ async fn apply_batch(
                         .into_iter()
                         .flatten()
                         .map(|a| &a.answer);
-                    for group in super::answered::by_device(found) {
-                        let Some((first, n)) = super::answered::raise_new(&tx, &holds, &b, &group)? else {
-                            continue;
-                        };
+                    for (first, n) in super::answered::new_by_device(&tx, &holds, &b, found)? {
                         let who = super::answered::Answered::Device(first);
                         if let Some(made_rule) =
                             super::answered::raise_in(&me, &tx, &m2, &b, n, who, &mut ch)?

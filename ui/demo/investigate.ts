@@ -190,9 +190,13 @@ function alertHistory(s: DemoState) {
     const traffic = a.kind === "category_blocked" || a.kind === "category_answered";
     const records = traffic && a.state === "open" ? copiesOf(s, a, HOUR).sort((x, y) => x.ts.localeCompare(y.ts)) : [];
     const copied = records.map(r => Date.parse(r.ts));
-    const context = records.length ? s.unifi.contexts.get(records[0].id) : undefined;
+    const firstContext = records.length ? s.unifi.contexts.get(records[0].id) : undefined;
+    if (firstContext) s.unifi.alerts.set(a.id, firstContext);
+    // A feed replay raises one occurrence for the batch, anchored at its first answer.
+    // Live blocks raise a separate occurrence for each request.
+    const latest = records.at(-1);
+    const context = a.kind === "category_blocked" && latest ? s.unifi.contexts.get(latest.id) : firstContext;
     if (context) {
-      s.unifi.alerts.set(a.id, context);
       a.details = { ...a.details as Rec, answered_at: context.at, record: context.record, device_key: context.device_key,
         assignment: context.assignment, network: context.network, mac: context.mac, selected: context.selected };
     }

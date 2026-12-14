@@ -207,8 +207,9 @@ function SettingControl({ c, label, control, value, set }: { c: Control; label: 
     case "addresses":
       // An address that is not one is named by the form's own check, under the field.
       return <TagInput id={control.id} aria-describedby={control["aria-describedby"]} invalid={control["aria-invalid"]} value={(value as string[] | null) ?? []} onChange={set} placeholder={c.placeholder} />;
+    case "origin":
     case "path":
-      return <Input {...control} className="max-w-xl font-mono" value={(value as string | null) ?? ""} onChange={(e) => set(e.target.value === "" ? null : e.target.value)} placeholder="/etc/picket/…" />;
+      return <Input {...control} className="max-w-xl font-mono" value={(value as string | null) ?? ""} onChange={(e) => set(e.target.value === "" ? null : e.target.value)} placeholder={c.kind === "origin" ? "https://files.example" : "/etc/picket/…"} />;
     case "custom":
       return null;
   }

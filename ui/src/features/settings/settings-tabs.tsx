@@ -82,11 +82,12 @@ export function AccessTab({ api }: { api: SettingsFormApi }) {
         {lifetime && <AttentionCallout item={{ tone: "attention", title: "Saving this signs this browser out", effect: lifetime }} />}
       </FormSection>
       <FormSection title="Downloads" description="Restrict unauthenticated downloads at the firewall. Peers on the same VLAN can bypass a routed firewall.">
-        {services?.downloads && <p className="text-small">Running address <code>{services.downloads}</code></p>}
+        {services?.downloads && <p className="text-small">Download address <code>{services.downloads}</code></p>}
         {services?.downloads_http && <p className="text-small">Plain HTTP <code>{services.downloads_http}</code></p>}
         <Setting api={api} k="downloads.port" />
         <Setting api={api} k="downloads.bind" />
         <Setting api={api} k="downloads.http_port" />
+        <Setting api={api} k="downloads.public_url" />
       </FormSection>
       <FormSection title="Monitoring">
         {services && <p className="text-small">Running export <code>{services.metrics ?? "Off"}</code></p>}

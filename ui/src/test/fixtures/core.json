@@ -2753,7 +2753,7 @@
    "lookups": {
     "verdict_delta_s": 300
    },
-   "downloads": {"port": 8444, "bind": null, "http_port": null},
+   "downloads": {"port": 8444, "bind": null, "http_port": null, "public_url": null},
    "metrics": {"enabled": false, "port": 9464, "bind": null},
    "resolver": "system",
    "retention": {

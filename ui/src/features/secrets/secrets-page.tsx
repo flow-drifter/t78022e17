@@ -7,7 +7,7 @@ import { Link } from "@tanstack/react-router";
 import { useQueryClient } from "@tanstack/react-query";
 import { ApiError, errorMessage } from "@/api/errors";
 import { client, unwrap } from "@/api/http";
-import { useControllerStatus, qk, useEntities, useSecrets } from "@/api/queries";
+import { useControllerReference, qk, useEntities, useSecrets } from "@/api/queries";
 import type { SecretOnEdge, SecretView } from "@/api/types";
 import { CollectionTable, type Column } from "@/components/patterns/collection";
 import { Field } from "@/components/patterns/field";
@@ -231,7 +231,7 @@ export function SecretsPage() {
   const proxies = useEntities("proxies");
   const lookupProviders = useEntities("lookup-providers");
   const queues = useEntities("sqs-queues");
-  const status = useControllerStatus();
+  const status = useControllerReference();
   const [name, setName] = React.useState("");
   const [value, setValue] = React.useState("");
   const [tried, setTried] = React.useState(false);

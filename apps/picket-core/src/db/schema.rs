@@ -130,9 +130,10 @@ pub struct Schema {
 /// Version 44 tracks attempts to enrich alert context.
 /// Version 45: a membership row says whether the read listed the MAC
 /// (`unifi_membership.listed`), so retention can tell a departure from a device in no group.
+/// Version 46 records which listener each NAT verification checked.
 pub const CORE: Schema = Schema {
     name: "core.db",
-    version: 45,
+    version: 46,
     sql: CORE_SQL,
 };
 
@@ -2319,6 +2320,7 @@ CREATE TABLE unifi_network_approvals (
 -- intent's key (`unifi_nat::nat_key`), with the generation it was answered under. conflicts:
 -- administrators' rule ids, space-separated.
 CREATE TABLE unifi_nat_results (
+    target TEXT,
     intent_key TEXT PRIMARY KEY,
     edge_id TEXT NOT NULL,
     generation TEXT NOT NULL,

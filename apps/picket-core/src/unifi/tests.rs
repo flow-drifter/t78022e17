@@ -477,6 +477,16 @@ fn a_preview_lists_what_would_change_on_the_edges_touched() {
     // Nothing stored: the inputs are as they were.
     assert_eq!(i.bindings, standard());
     // Deleting the network's own profile first is refused like the API refuses it.
+    let mut changes = PreviewBody {
+        upsert: vec![],
+        delete: vec!["b1".into()],
+    };
+    assert!(matches!(
+        preview(&changes, &m, &i, "now"),
+        Err(CoreError::ConflictCode("has_additional", _))
+    ));
+    changes.delete.push("b2".into());
+    assert!(preview(&changes, &m, &i, "now").is_ok());
     let bad = preview(
         &PreviewBody {
             upsert: vec![],
@@ -736,7 +746,9 @@ fn a_new_generation_issues_another_assignment_id() {
     let mut c = rusqlite::Connection::open_in_memory().unwrap();
     crate::db::schema::create(&mut c, &crate::db::schema::CORE).unwrap();
     let mut ctl = i.controller.clone().unwrap();
-    ctl = store::put_controller(&mut c, &ctl).unwrap();
+    let tx = c.transaction().unwrap();
+    ctl = store::put_controller(&tx, &ctl).unwrap();
+    tx.commit().unwrap();
     let mut stale = new.clone();
     stale.assignment.generation = "gen-old".into();
     assert!(matches!(
@@ -765,7 +777,9 @@ fn conflict_refreshes_are_coalesced() {
         None,
         "no controller"
     );
-    store::put_controller(&mut c, &inputs(vec![]).controller.unwrap()).unwrap();
+    let tx = c.transaction().unwrap();
+    store::put_controller(&tx, &inputs(vec![]).controller.unwrap()).unwrap();
+    tx.commit().unwrap();
     assert_eq!(
         store::request_conflict_refresh(&c, t0, CONFLICT_RETRY_S)
             .unwrap()

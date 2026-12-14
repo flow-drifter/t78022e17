@@ -7,7 +7,7 @@ use crate::common;
 use common::bundles::{build, manual_feed, put_entity, save, wait};
 use common::logs::{Setup, short};
 use jiff::Timestamp;
-use picket_api::unifi::{Assignment, ClientAssignment};
+use picket_api::unifi::{Adoption, Assignment, ClientAssignment, DeviceAssignment};
 use serde_json::{Value, json};
 
 const MAC1: &str = "aa:00:00:00:00:01";
@@ -118,6 +118,13 @@ async fn trial_replays_each_integrated_record_with_its_own_client_and_tags() {
         &Assignment {
             site: "s1".into(),
             generation: "g1".into(),
+            devices: vec![DeviceAssignment {
+                mac: "02:00:00:00:00:03".into(),
+                is_gateway: true,
+                adoption: Adoption::Adopted,
+                profiles: vec!["p1".into()],
+                ctags: vec!["kids".into()],
+            }],
             clients: vec![ClientAssignment {
                 mac: MAC1.into(),
                 profiles: vec!["p1".into()],
@@ -163,6 +170,7 @@ async fn trial_replays_each_integrated_record_with_its_own_client_and_tags() {
         // 7: a standalone edge's record still takes its client entry's tags.
         standalone,
         gateway,
+        rec(9, "mac.example", MAC1, &gone, &sixteen()),
     ])
     .await;
     s.drain().await;
@@ -175,6 +183,7 @@ async fn trial_replays_each_integrated_record_with_its_own_client_and_tags() {
             (5, "kids.example".to_string()),
             (7, "kids.example".to_string()),
             (8, "kids.example".to_string()),
+            (9, "mac.example".to_string()),
         ],
         "only the records the edge itself would have matched"
     );

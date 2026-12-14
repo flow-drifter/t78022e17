@@ -40,7 +40,7 @@ function ResultView({ result, title }: { result: Result; title: string }) {
   return <section aria-label={title} className="space-y-2 border-t pt-3 text-body">
     <h3 className="font-semibold">{title}: {label(QUERY_PREVIEW_OUTCOME, result.outcome)}</h3>
     <p>{label(QUERY_PREVIEW_POLICY, p.kind)} · {label(QUERY_PREVIEW_CONFIRMATION, p.confirmation)}{!p.online && " · Edge offline"}</p>
-    <p>Profile: {result.selection.reason === "unknown_address" ? label(PROFILE_REASON, result.selection.reason) : <><SafeText>{result.selection.profile ?? "No profile admits this device"}</SafeText> · {label(PROFILE_REASON, result.selection.reason)}</>}</p>
+    <p>Profile: {["unknown_address", "unifi_assignment"].includes(result.selection.reason) ? label(PROFILE_REASON, result.selection.reason) : <><SafeText>{result.selection.profile ?? "No profile admits this device"}</SafeText> · {label(PROFILE_REASON, result.selection.reason)}</>}</p>
     <p className="break-all text-small">Core serves configuration <SafeText mono>{p.serving_configuration}</SafeText>. Edge last reported <SafeText mono>{p.applied_configuration ?? "none"}</SafeText>.</p>
     {result.winning_rule && <div><p className="font-medium">Deciding rule</p><Stage value={result.winning_rule} /></div>}
     <details><summary className="cursor-pointer">Policy versions and matcher trace</summary>

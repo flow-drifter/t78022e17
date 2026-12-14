@@ -645,17 +645,7 @@ pub fn render(model: &Model, edge_id: &str, state: &EdgeState) -> Result<Rendere
             })
             .unwrap_or_default();
     }
-    for p in cfg
-        .unifi
-        .networks
-        .iter_mut()
-        .filter(|p| state.unifi_suspended.contains(&p.network))
-    {
-        *p = picket_api::unifi_nat::NetworkPolicy {
-            network: std::mem::take(&mut p.network),
-            ..Default::default()
-        };
-    }
+    suspend_networks(&mut cfg, edge, state);
     cfg.logging = s.logging;
     cfg.logging.retention_h = log_retention_h(settings);
     cfg.limits = s.limits;
@@ -703,7 +693,31 @@ pub fn keep(
         .edges
         .get(edge_id)
         .ok_or_else(|| RenderError::UnknownEdge(edge_id.into()))?;
+    let mut config = config;
+    suspend_networks(&mut config, edge, state);
     finish(edge, config, targets, state)
+}
+
+/// A budget hold can retain old bundles, but never authority over a withdrawn,
+/// changed or unconfirmed network, even when the site now uses the same IDs.
+pub(super) fn suspend_networks(cfg: &mut EdgeConfig, edge: &EdgeDef, state: &EdgeState) -> bool {
+    let same_site = cfg.unifi.site == edge.settings.unifi.site;
+    let mut changed = false;
+    for policy in &mut cfg.unifi.networks {
+        if same_site
+            && !state.unifi_suspended.contains(&policy.network)
+            && edge.settings.unifi.networks.contains(policy)
+        {
+            continue;
+        }
+        let off = picket_api::unifi_nat::NetworkPolicy {
+            network: policy.network.clone(),
+            ..Default::default()
+        };
+        changed |= *policy != off;
+        *policy = off;
+    }
+    changed
 }
 
 /// The offer and request follow the same rules even when the policy cannot be published.
@@ -1667,6 +1681,25 @@ mod tests {
 
     /// An integrated edge (#729) gets every profile it may be assigned, but none of what only a
     /// standalone edge reads: no default profile, client entries or admitted sources.
+    #[test]
+    fn held_networks_lose_unconfirmed_permissions() {
+        use picket_api::unifi_nat::{NetworkPolicy, RedirectMode};
+        let (mut m, mut s) = (model(), state());
+        let u = &mut m.edges.get_mut("e-01").unwrap().settings.unifi;
+        u.site = Some("site-1".into());
+        u.networks.push(NetworkPolicy {
+            network: "lan".into(),
+            redirect: RedirectMode::Manage,
+            ..Default::default()
+        });
+        let old = render(&m, "e-01", &s).unwrap();
+        assert!(old.config.unifi.networks[0].needs_helper());
+        s.unifi_suspended.insert("lan".into());
+        let held = keep(&m, "e-01", old.config, Targets::default(), &s).unwrap();
+        assert!(!held.config.unifi.networks[0].needs_helper());
+        assert_ne!(old.config_id, held.manifest.config);
+    }
+
     #[test]
     fn an_integrated_edge_gets_profiles_without_standalone_admission() {
         let mut m = model();

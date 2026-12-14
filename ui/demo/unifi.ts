@@ -187,15 +187,19 @@ function delivery(s: DemoState, now: number): StatusView {
       observed_at: observed, edges: edges.filter(e => e.site === id).map(e => e.edge) })) };
 }
 
+function policyKey(edge: string, siteId: string, generation: string, network: string) {
+  return JSON.stringify([edge, siteId, generation, network]);
+}
+
 function policies(s: DemoState, status: StatusView, now: number): PolicyRow[] {
   return status.edges.flatMap(e => {
     const settings = s.edges.find(x => x.def.id === e.edge)?.def.unifi;
     return s.unifi.networks.filter(n => n.site === e.site).map(n => {
       const policy: NetworkPolicy = settings?.networks?.find(p => p.network === n.id) ??
-        { network: n.id, redirect: "off", destination: "off", ipv6: "reject" };
+        { network: n.id ?? "", redirect: "off", destination: "off", ipv6: "reject" };
       const redirect = (policy.redirect ?? "off") !== "off";
       const dns = redirect ? "redirect" : "off";
-      const suspended = s.unifi.suspended.has(n.id ?? "") && settings?.networks?.some(p => p.network === n.id);
+      const suspended = s.unifi.suspended.has(policyKey(e.edge, e.site, n.generation, policy.network)) && settings?.networks?.some(p => p.network === n.id);
       return {
         edge: e.edge, site: e.site, generation: n.generation, network: n.id ?? "", name: n.name, policy,
         editable: true, off_only: false, can_manage: status.writes_enabled, status_at: iso(now - 30000),
@@ -223,6 +227,9 @@ function editBindings(u: Inventory, change: PreviewBody2, now: number) {
       created_at: next[old]?.created_at ?? iso(now), updated_at: iso(now),
     };
     if (old < 0 && edit.id) return null;
+    if (next.some((b, i) => i !== old && b.edge === binding.edge && b.site === binding.site &&
+      b.kind === binding.kind && b.object === binding.object &&
+      ((!b.additional && !binding.additional) || b.profile === binding.profile))) return null;
     if (old < 0) next.push(binding);
     else next[old] = binding;
   }
@@ -239,7 +246,7 @@ function preview(u: Inventory, bindings: BindingView[], edge: string, site: stri
     if (JSON.stringify(a) === JSON.stringify(b)) return [];
     return [{ kind: "tags" in d ? "device" : "client", id: d.mac, name: d.name, before: a, after: b }];
   });
-  return { bindings, edges: [{ edge, site, before, changes, truncated: false }] };
+  return { bindings, edges: [{ edge, site, read_id: before, before, changes, truncated: false }] };
 }
 
 function write(u: Inventory, { op, generation, site }: WriteBody, status: StatusView, now: number): Answer {
@@ -296,7 +303,8 @@ function readInventory(s: DemoState, resource: string, q: URLSearchParams, statu
   }
 }
 
-function configureController(u: Inventory, method: string, body: unknown, now: number): Answer {
+function configureController(s: DemoState, method: string, body: unknown, now: number, revision: string | null): Answer {
+  const u = s.unifi;
   if (method === "DELETE") {
     u.controller = null;
     return ok(undefined, 204);
@@ -304,6 +312,8 @@ function configureController(u: Inventory, method: string, body: unknown, now: n
   if (method !== "PUT") return refuse("Invalid controller change.");
   const c = body as ControllerBody;
   const previous = u.controller;
+  const current = previous ? previous.generation + "@" + previous.updated_at : "new";
+  if (revision && revision !== current) return refuse("Reload the controller settings before saving.");
   const sameController = previous?.url === c.url && previous.edge === c.edge &&
     previous.api_key_secret === c.api_key_secret && (previous.pin_sha256 ?? null) === (c.pin_sha256 ?? null) &&
     (previous.trust_store ?? null) === (c.trust_store ?? null);
@@ -311,7 +321,8 @@ function configureController(u: Inventory, method: string, body: unknown, now: n
   if (!sameController) {
     for (const item of [...u.networks, ...u.groups, ...u.stations]) item.generation = generation;
     u.bindings = u.bindings.map(b => ({ ...b, state: "controller_changed" }));
-    u.suspended = new Set(u.networks.map(n => n.id ?? ""));
+    u.suspended = new Set(s.edges.flatMap(({ def }) => (def.unifi?.networks ?? []).map(p =>
+      policyKey(def.id ?? "", def.unifi?.site ?? "", generation, p.network))));
     u.writes = [];
   }
   u.controller = { ...c, generation, refresh_s: c.refresh_s ?? 300, max_age_s: c.max_age_s ?? 86400,
@@ -324,7 +335,7 @@ function savePolicy(s: DemoState, request: NetworkPolicyBody, status: StatusView
   if (settings?.site !== request.site || request.generation !== status.controller?.generation ||
     !s.unifi.networks.some(n => n.id === request.policy.network && n.site === request.site)) return refuse("Refresh the network.");
   if (request.policy.redirect === "manage" && !status.writes_enabled) return refuse("Controller writes unavailable.");
-  s.unifi.suspended.delete(request.policy.network ?? "");
+  s.unifi.suspended.delete(policyKey(request.edge, request.site, request.generation, request.policy.network));
   settings.networks = [...(settings.networks ?? []).filter(p => p.network !== request.policy.network), request.policy];
   const intent = intents(s, "edges").get(request.edge);
   if (intent) intent.unifi = structuredClone(settings);
@@ -359,11 +370,12 @@ export function uniFi(s: DemoState, method: string, seg: string[], q: URLSearchP
   const u = s.unifi, [, resource, id] = seg;
   const status = delivery(s, now);
   if (method === "GET") return readInventory(s, resource, q, status, now);
-  if (resource === "controller") return configureController(u, method, body, now);
+  if (resource === "controller") return configureController(s, method, body, now, q.get("revision"));
   if (!u.controller) return refuse("No controller configured.");
   if (resource === "writes") return write(u, body as WriteBody, status, now);
   if (resource === "network-policies" && method === "PUT") return savePolicy(s, body as NetworkPolicyBody, status, now);
   if (resource === "preview") return previewBindings(u, body as PreviewBody2, now);
+  if (resource === "bindings" && q.has("read_id") && q.get("read_id") !== assignment(u)) return refuse("Preview again after the inventory change.");
   if (resource === "bindings") return saveBinding(u, method, id, body, now);
   return refuse("Unavailable in this demo.");
 }

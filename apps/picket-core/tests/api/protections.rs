@@ -175,6 +175,12 @@ async fn every_port_serves_its_own_paths_only() {
         "metrics": {"enabled": true}
     })))
     .await;
+    let (_, mut profile) = common::bundles::get(&c, "/profiles/default").await;
+    profile["browser_list"] = json!({"enabled":true});
+    common::bundles::put_entity(&c, "profiles", "default", profile).await;
+    picket_core::lists::build_profile_lists(&c.state, "default")
+        .await
+        .unwrap();
     let pw = c.cookie();
     let w = c.info.web;
     let ports = [
@@ -222,12 +228,7 @@ async fn every_port_serves_its_own_paths_only() {
                 "{name} {path}"
             );
             if served.contains(&name) {
-                // A profile list may not be built yet: anything but 404 from the guard.
-                assert!(
-                    r.status() == StatusCode::OK || path.starts_with("/lists/"),
-                    "{name} {path}: {}",
-                    r.status()
-                );
+                assert_eq!(r.status(), StatusCode::OK, "{name} {path}");
             } else {
                 assert_eq!(r.status(), StatusCode::NOT_FOUND, "{name} {path}");
                 let body = r.text().await.unwrap();
@@ -327,6 +328,21 @@ async fn identity_names_the_service_ports_running_now() {
         id["services"]["downloads"],
         format!("http://127.0.0.1:{}", w.downloads.port())
     );
+    assert_eq!(id["services"]["metrics"], Value::Null);
+    let r = ui(&c, reqwest::Method::PUT, "/api/ui/v1/settings")
+        .json(&json!({"downloads":{"public_url":"https://files.example/"}}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    let id: Value = ui(&c, reqwest::Method::GET, "/api/ui/v1/identity")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(id["services"]["downloads"], "https://files.example");
     assert_eq!(id["services"]["metrics"], Value::Null);
 }
 

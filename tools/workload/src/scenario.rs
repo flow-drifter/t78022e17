@@ -1024,7 +1024,16 @@ async fn run_cmd(bin: &Path, args: &[&str]) -> Result<String> {
 /// starts the edges.
 async fn setup(args: &RunArgs, p: &Profile, work: &Path, sampler: &Sampler) -> Result<Instance> {
     let core_dir = work.join("core");
-    let (web, edge_api, downloads, metrics) = (free_port()?, free_port()?, free_port()?, free_port()?);
+    // Keep all four sockets reserved until the kernel has assigned distinct ports.
+    let [web, edge_api, downloads, metrics] = {
+        let bind = || std::net::TcpListener::bind("127.0.0.1:0");
+        let sockets = [bind()?, bind()?, bind()?, bind()?];
+        let mut ports = [0; 4];
+        for (port, socket) in ports.iter_mut().zip(&sockets) {
+            *port = socket.local_addr()?.port();
+        }
+        ports
+    };
     let upstream = Upstream::start(p.upstream_ttl)?;
     let core_dir_s = core_dir.display().to_string();
     let out = run_cmd(

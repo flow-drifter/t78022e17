@@ -266,7 +266,7 @@ pub fn suspended_networks(inputs: &Inputs, def: &EdgeDef) -> BTreeSet<String> {
 }
 
 /// The keys whose rules are wanted: every intent's, and both families' of every suspended
-/// policy that redirects, so a suspension removes nothing.
+/// policy, including its existing rules on a previous site.
 pub fn wanted_keys(inputs: &Inputs, model: &Model) -> BTreeSet<String> {
     let mut out: BTreeSet<String> = intents(inputs, model).into_iter().map(|i| i.key).collect();
     for e in model.edges.values() {
@@ -276,9 +276,16 @@ pub fn wanted_keys(inputs: &Inputs, model: &Model) -> BTreeSet<String> {
             .unifi
             .networks
             .iter()
-            .filter(|p| p.redirect != RedirectMode::Off && suspended(inputs, e, p).is_some())
+            .filter(|p| suspended(inputs, e, p).is_some())
         {
             out.extend(Family::BOTH.iter().map(|f| nat_key(&e.id, site, &p.network, *f)));
+            out.extend(
+                inputs
+                    .nat_rules
+                    .iter()
+                    .filter(|r| r.owner_edge == e.id && r.network == p.network)
+                    .map(|r| r.key.clone()),
+            );
         }
     }
     out
@@ -487,8 +494,8 @@ pub fn note_reports(
         {
             tx.execute(
                 "INSERT OR REPLACE INTO unifi_nat_results(intent_key, edge_id, generation, family, state, rule_id,
-                     marker, matched, conflicts, drift, error_code, error_detail, checked_at, reported_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+                     marker, matched, conflicts, drift, error_code, error_detail, checked_at, reported_at, target)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
                 params![
                     k,
                     edge,
@@ -504,6 +511,7 @@ pub fn note_reports(
                     r.error.as_ref().map(|e| e.detail.clone()),
                     r.at,
                     now,
+                    r.target.map(|t| t.to_string()),
                 ],
             )?;
         }
@@ -514,7 +522,9 @@ pub fn note_reports(
         let write = match (&before, designated.is_some()) {
             (None, _) => r.state != RuleState::Removed,
             (Some(_), false) => false,
-            (Some(b), true) if !b.live() => r.state == RuleState::Owned,
+            (Some(b), true) if !b.live() => {
+                r.state == RuleState::Owned && designated.is_some_and(|ctl| ctl.generation == r.generation)
+            }
             (Some(_), true) => true,
         };
         if !write {
@@ -772,7 +782,7 @@ pub fn load_reports(c: &Connection, sites: &[String]) -> rusqlite::Result<Report
         .collect::<rusqlite::Result<Vec<_>>>()?;
     let mut st = c.prepare(
         "SELECT intent_key, generation, family, state, rule_id, marker, matched, conflicts, drift, error_code,
-            error_detail, checked_at
+            error_detail, checked_at, target
          FROM unifi_nat_results ORDER BY intent_key",
     )?;
     let results = st
@@ -800,6 +810,7 @@ pub fn load_reports(c: &Connection, sites: &[String]) -> rusqlite::Result<Report
                         detail: r.get::<_, Option<String>>(10).ok().flatten().unwrap_or_default(),
                     }),
                     at: r.get(11)?,
+                    target: r.get::<_, Option<String>>(12)?.and_then(|t| t.parse().ok()),
                 },
             ))
         })?
@@ -954,12 +965,15 @@ fn fit(
 pub fn rows(inputs: &Inputs, model: &Model, reports: &Reports, edge: Option<&str>) -> Vec<PolicyRow> {
     let generation = inputs.controller.as_ref().map(|c| c.generation.clone());
     // Results of the intents in force only; rules wanted by those or by a suspended policy.
-    let intent_keys: BTreeSet<String> = intents(inputs, model).into_iter().map(|i| i.key).collect();
+    let targets: BTreeMap<_, _> = intents(inputs, model)
+        .into_iter()
+        .map(|i| (i.key, i.target))
+        .collect();
     let keys = wanted_keys(inputs, model);
     let results: BTreeMap<&str, &NatResult> = reports
         .results
         .iter()
-        .filter(|(_, r)| Some(&r.generation) == generation.as_ref())
+        .filter(|(key, r)| Some(&r.generation) == generation.as_ref() && targets.get(key) == Some(&r.target))
         .map(|(k, r)| (k.as_str(), r))
         .collect();
     let primary: BTreeMap<String, String> = results
@@ -1046,7 +1060,7 @@ pub fn rows(inputs: &Inputs, model: &Model, reports: &Reports, edge: Option<&str
             let mut nat: Vec<NatResult> = Family::BOTH
                 .iter()
                 .map(|f| nat_key(&e.id, site, &id, *f))
-                .filter(|k| intent_keys.contains(k))
+                .filter(|k| targets.contains_key(k))
                 .filter_map(|k| results.get(k.as_str()).map(|r| (*r).clone()))
                 .collect();
             nat.extend(
@@ -1455,6 +1469,9 @@ mod tests {
             )
             .unwrap()
         );
+        assert!(load_rules(&tx).unwrap().is_empty());
+        let stale = rule("aaaaaaaaaaaaaaaa", &k, RuleState::Owned, "g0");
+        assert!(!note_reports(&tx, "d", &none, &one("aaaaaaaaaaaaaaaa", stale), "t5").unwrap());
         assert!(load_rules(&tx).unwrap().is_empty());
         // Found on the controller again by the designated edge: back.
         assert!(

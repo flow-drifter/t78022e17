@@ -91,7 +91,7 @@ export function ControllerWrite({ body, label, disabled, preview }: {
   });
   const status = result.data?.find((w) => w.id === write.data?.id) ?? write.data;
   const pending = !!status && pendingWrite(status);
-  const blocked = controller.data?.controller?.generation !== body.generation || disabled || pending || write.isPending || !controller.data.writes_enabled || controller.isError;
+  const blocked = controller.data?.controller?.generation !== body.generation || disabled || (pending && status.state !== "verified") || write.isPending || !controller.data.writes_enabled || controller.isError;
   React.useEffect(() => {
     if (status?.state === "verified") void qc.invalidateQueries({ queryKey: ["unifi"], predicate: (q) => q.queryKey[1] !== "writes" });
   }, [qc, status?.state, pending]);

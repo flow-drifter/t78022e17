@@ -190,13 +190,38 @@ async fn get_controller(State(s): State<SharedState>) -> ApiResult<Json<Controll
     Ok(Json(controller_view(&c, &model)))
 }
 
+#[derive(Deserialize, JsonSchema)]
+struct ControllerEdit {
+    /// The controller revision displayed when editing, or "new" for initial setup.
+    revision: Option<String>,
+}
+
 async fn put_controller(
     State(s): State<SharedState>,
+    ApiQuery(edit): ApiQuery<ControllerEdit>,
     ApiJson(body): ApiJson<ControllerBody>,
 ) -> ApiResult<Json<ControllerView>> {
-    let model = s.config.model().await?;
-    let c = check_controller(&body, &model, &s.clock.now_ts())?;
-    let c = s.db.write(move |db| store::put_controller(db, &c)).await?;
+    let now = s.clock.now_ts();
+    let (c, model) =
+        s.db.write(move |db| {
+            let tx = db.transaction()?;
+            let model = crate::config::store::load_model(&tx)?;
+            if let Some(expected) = edit.revision {
+                let current = store::controller(&tx)?
+                    .map_or_else(|| "new".into(), |c| format!("{}@{}", c.generation, c.updated_at));
+                if expected != current {
+                    return Err(CoreError::ConflictCode(
+                        "controller_changed",
+                        "The controller settings changed. Reload before saving.".into(),
+                    ));
+                }
+            }
+            let checked = check_controller(&body, &model, &now)?;
+            let c = store::put_controller(&tx, &checked)?;
+            tx.commit()?;
+            Ok::<_, CoreError>((c, model))
+        })
+        .await?;
     s.edges.publisher.trigger(None);
     Ok(Json(controller_view(&c, &model)))
 }
@@ -406,8 +431,7 @@ async fn status(State(s): State<SharedState>) -> ApiResult<Json<StatusView>> {
             })
         })
         .collect();
-    let writes_enabled =
-        c.is_some_and(|c| c.writes) && complete.as_ref().is_some_and(|r| r.capabilities.writes);
+    let writes_enabled = c.is_some_and(|c| c.writes && writable_read(c, complete.as_ref(), now).is_ok());
     Ok(Json(StatusView {
         controller: c.map(|c| controller_view(c, &model)),
         last_read: last.map(read_view),
@@ -620,12 +644,7 @@ pub fn check_binding(
             "an additional profile needs the network's own profile first".into(),
         ));
     }
-    if all.len() >= super::MAX_BINDINGS {
-        return Err(CoreError::ConflictCode(
-            "too_many_bindings",
-            format!("at most {} bindings", super::MAX_BINDINGS),
-        ));
-    }
+    check_limit(all.len())?;
     Ok(Binding {
         id,
         generation,
@@ -640,6 +659,16 @@ pub fn check_binding(
         created_at: now.to_owned(),
         updated_at: now.to_owned(),
     })
+}
+
+fn check_limit(count: usize) -> CoreResult<()> {
+    if count >= super::MAX_BINDINGS {
+        return Err(CoreError::ConflictCode(
+            "too_many_bindings",
+            format!("at most {} bindings", super::MAX_BINDINGS),
+        ));
+    }
+    Ok(())
 }
 
 /// The read `site`'s snapshot is, as a check saw it.
@@ -661,6 +690,17 @@ fn recheck(
     read_id: &str,
     replacing: Option<&str>,
 ) -> CoreResult<()> {
+    let model = crate::config::store::load_kind(tx, crate::config::EntityKind::Edge)?;
+    if model.edges.get(&b.edge).and_then(super::edge_site) != Some(b.site.as_str()) {
+        return Err(CoreError::ConflictCode(
+            "site_changed",
+            "the edge no longer serves this site".into(),
+        ));
+    }
+    if replacing.is_none() {
+        let count: usize = tx.query_row("SELECT count(*) FROM unifi_bindings", [], |r| r.get(0))?;
+        check_limit(count)?;
+    }
     if store::generation(tx)?.as_deref() != Some(b.generation.as_str()) {
         return Err(CoreError::ConflictCode(
             "controller_changed",
@@ -738,8 +778,33 @@ async fn list_bindings(
     ))
 }
 
+/// Precondition for a save made from the preview. Direct API edits have no
+/// preview and still undergo all binding and snapshot checks.
+#[derive(Deserialize, JsonSchema)]
+struct Reviewed {
+    /// Site read shown in the preview. Reject a changed inventory before editing.
+    read_id: Option<String>,
+}
+
+impl Reviewed {
+    fn check(&self, read_id: &str) -> CoreResult<()> {
+        if self
+            .read_id
+            .as_deref()
+            .is_some_and(|expected| expected != read_id)
+        {
+            return Err(CoreError::ConflictCode(
+                "snapshot_changed",
+                "The inventory has changed. Preview again before saving.".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
 async fn create_binding(
     State(s): State<SharedState>,
+    ApiQuery(reviewed): ApiQuery<Reviewed>,
     ApiJson(body): ApiJson<BindingBody>,
 ) -> ApiResult<(StatusCode, Json<BindingView>)> {
     if body.id.is_some() {
@@ -750,6 +815,7 @@ async fn create_binding(
     let now = s.clock.now_ts();
     let b = check_binding(&body, new_binding_id(), &model, &inputs, &inputs.bindings, &now)?;
     let read_id = snapshot_read(&inputs, &b.site);
+    reviewed.check(&read_id)?;
     let stored = b.clone();
     s.db.write(move |c| {
         let tx = c.transaction()?;
@@ -768,6 +834,7 @@ async fn create_binding(
 async fn update_binding(
     State(s): State<SharedState>,
     ApiPath(id): ApiPath<String>,
+    ApiQuery(reviewed): ApiQuery<Reviewed>,
     ApiJson(body): ApiJson<BindingUpdate>,
 ) -> ApiResult<Json<BindingView>> {
     let model = s.config.model().await?;
@@ -827,6 +894,7 @@ async fn update_binding(
         ..checked
     };
     let read_id = snapshot_read(&inputs, &b.site);
+    reviewed.check(&read_id)?;
     let stored = b.clone();
     s.db.write(move |c| {
         let tx = c.transaction()?;
@@ -845,13 +913,25 @@ async fn update_binding(
     Ok(Json(binding_view(&b, &model, &inputs, &all)))
 }
 
-async fn delete_binding(State(s): State<SharedState>, ApiPath(id): ApiPath<String>) -> ApiResult<StatusCode> {
+async fn delete_binding(
+    State(s): State<SharedState>,
+    ApiPath(id): ApiPath<String>,
+    ApiQuery(reviewed): ApiQuery<Reviewed>,
+) -> ApiResult<StatusCode> {
     let edge =
         s.db.write(move |c| {
             let tx = c.transaction()?;
             let Some(b) = store::binding(&tx, &id)? else {
                 return Err(CoreError::NotFound("no such binding".into()));
             };
+            if reviewed.read_id.is_some() {
+                let current = rusqlite::OptionalExtension::optional(tx.query_row(
+                    "SELECT read_id FROM unifi_sites WHERE site_id = ?1",
+                    [&b.site],
+                    |r| r.get::<_, String>(0),
+                ))?;
+                reviewed.check(current.as_deref().unwrap_or_default())?;
+            }
             // A network's own profile goes last: additional ones need it.
             if b.kind == BindingKind::Network && !b.additional {
                 let others = store::bindings(&tx, Some(&b.edge))?;
@@ -1226,6 +1306,8 @@ pub struct PreviewOutcome {
 /// One edge's part of a preview.
 #[derive(Clone, Debug, Serialize, JsonSchema)]
 pub struct EdgePreview {
+    /// The read behind the affected device list. Send as read_id when saving.
+    pub read_id: String,
     pub edge: String,
     pub site: String,
     /// The assignment issued now, and the one the change would issue.
@@ -1283,6 +1365,22 @@ pub fn preview(body: &PreviewBody, model: &Model, inputs: &Inputs, now: &str) ->
         })?;
         touched.insert(b.edge.clone());
         after.push(b);
+    }
+    for b in inputs
+        .bindings
+        .iter()
+        .filter(|b| b.kind == BindingKind::Network && !b.additional && body.delete.contains(&b.id))
+    {
+        let mut remaining = after
+            .iter()
+            .filter(|x| x.edge == b.edge && x.kind == b.kind && x.object == b.object)
+            .peekable();
+        if remaining.peek().is_some() && remaining.all(|x| x.additional) {
+            return Err(CoreError::ConflictCode(
+                "has_additional",
+                "delete the network's additional profiles first".into(),
+            ));
+        }
     }
     let changed = Inputs {
         bindings: after.clone(),
@@ -1363,6 +1461,7 @@ pub fn preview(body: &PreviewBody, model: &Model, inputs: &Inputs, now: &str) ->
             }
         }
         edges.push(EdgePreview {
+            read_id: snapshot_read(inputs, site),
             edge: edge.clone(),
             site: site.to_owned(),
             before: was.map(|i| i.lease.id),
@@ -1516,6 +1615,7 @@ fn write_view(
     let expired = w.state == "requested"
         && crate::util::parse_ts(&w.requested_at).is_none_or(|t| (now - t).as_secs() >= super::WRITE_TTL_S);
     let state = match w.state.as_str() {
+        "expired" => WriteViewState::Expired,
         _ if expired => WriteViewState::Expired,
         "accepted" => WriteViewState::Accepted,
         "verified" => WriteViewState::Verified,
@@ -1711,6 +1811,34 @@ async fn list_writes(
     ))
 }
 
+fn writable_read<'a>(
+    c: &Controller,
+    complete: Option<&'a store::ReadRow>,
+    now: jiff::Timestamp,
+) -> CoreResult<&'a store::ReadRow> {
+    let fresh = |r: &store::ReadRow| {
+        crate::util::parse_ts(&r.received_at).is_some_and(|t| {
+            let age = (now - t).as_secs();
+            (0..crate::util::sat_i64(u64::from(c.refresh_s) * super::STALE_REFRESHES)).contains(&age)
+        })
+    };
+    let Some(complete) =
+        complete.filter(|r| r.capabilities.writes && r.capabilities.role == wire::Role::Admin)
+    else {
+        return Err(CoreError::ConflictCode(
+            "read_only",
+            "the last complete read didn't find a key whose role permits writes".into(),
+        ));
+    };
+    if !fresh(complete) {
+        return Err(CoreError::ConflictCode(
+            "stale_read",
+            "no recent complete read confirms the key's role: wait for the next read".into(),
+        ));
+    }
+    Ok(complete)
+}
+
 async fn create_write(
     State(s): State<SharedState>,
     ApiJson(body): ApiJson<WriteBody>,
@@ -1735,28 +1863,7 @@ async fn create_write(
     // The role as a recent complete read of this controller found it: one from before a
     // reconciliation stopped, or from another controller (its reads are gone), says nothing.
     let now = inputs.now;
-    let fresh = |r: &store::ReadRow| {
-        crate::util::parse_ts(&r.received_at).is_some_and(|t| {
-            let age = (now - t).as_secs();
-            (0..crate::util::sat_i64(u64::from(c.refresh_s) * super::STALE_REFRESHES)).contains(&age)
-        })
-    };
-    let Some(complete) =
-        complete.filter(|r| r.capabilities.writes && r.capabilities.role == wire::Role::Admin)
-    else {
-        return Err(CoreError::ConflictCode(
-            "read_only",
-            "the last complete read didn't find a key whose role permits writes".into(),
-        )
-        .into());
-    };
-    if !fresh(&complete) {
-        return Err(CoreError::ConflictCode(
-            "stale_read",
-            "no recent complete read confirms the key's role: wait for the next read".into(),
-        )
-        .into());
-    }
+    let complete = writable_read(&c, complete.as_ref(), now)?;
     if !super::controller_sites(&model).contains(&body.site) {
         return Err(ApiError::unprocessable(format!(
             "site: no integrated edge serves {:?}",
@@ -1787,7 +1894,7 @@ async fn create_write(
             let tx = db.transaction()?;
             // The controller as this transaction sees it: one replaced since the checks never
             // gets the write. (The designated edge checks the key's role again before writing.)
-            if store::generation(&tx)?.as_deref() != Some(w2.generation.as_str()) {
+            if !store::controller(&tx)?.is_some_and(|ctl| ctl.writes && ctl.generation == w2.generation) {
                 return Err(CoreError::ConflictCode(
                     "changed",
                     "the controller changed meanwhile: try again".into(),
@@ -2112,7 +2219,8 @@ pub fn routes() -> Routes {
     Routes::new()
         .route(
             Op::get("/unifi/controller", "getUnifiController", "The UniFi controller the designated edge reads (404 when none is set)", T)
-                .ok::<ControllerView>(),
+                .ok::<ControllerView>()
+                .err("404", "No controller is configured."),
             get_controller,
         )
         .route(
@@ -2122,7 +2230,9 @@ pub fn routes() -> Routes {
                 "Set the UniFi controller: the designated edge, the console URL, the secret holding the API key, how its certificate is trusted, writes, the refresh period and the assignments' maximum age. Another edge, URL, key secret, trust store or pin starts a new generation: the old one's snapshots and reads go, and bindings and writes made under it don't apply until confirmed again",
                 T,
             )
+            .query::<ControllerEdit>()
             .body::<ControllerBody>()
+            .err("409", "`controller_changed`: the controller settings changed since they were read.")
             .ok::<ControllerView>()
             .err("422", "`invalid`: an unknown edge, secret or trust store, both a pin and a trust store, a URL that isn't https://<host>[:port], or a period out of range. Nothing changed."),
             put_controller,
@@ -2190,6 +2300,7 @@ pub fn routes() -> Routes {
                 "Bind an existing network, client group or device tag of an edge's site to a profile, by its id",
                 T,
             )
+            .query::<Reviewed>()
             .body::<BindingBody>()
             .ok::<BindingView>()
             .status("201")
@@ -2204,6 +2315,7 @@ pub fn routes() -> Routes {
                 "Change a binding's profile or ctag, and confirm it under the controller in force (a binding made under another generation applies only once confirmed)",
                 T,
             )
+                .query::<Reviewed>()
                 .body::<BindingUpdate>()
                 .ok::<BindingView>()
                 .err("409", "`binding_exists`, `site_changed` (the edge serves another site now), and as `POST unifi/bindings` for the object in the current snapshot.")
@@ -2212,6 +2324,7 @@ pub fn routes() -> Routes {
         )
         .route(
             Op::delete("/unifi/bindings/{id}", "deleteUnifiBinding", "Remove a binding", T)
+                .query::<Reviewed>()
                 .no_content()
                 .err("409", "`has_additional`: a network's own profile while it has additional ones."),
             delete_binding,

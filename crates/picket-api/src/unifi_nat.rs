@@ -71,14 +71,21 @@ pub enum Ipv6Dns {
 
 /// One UniFi network's DNS redirection and destination access on an integrated edge.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(default, deny_unknown_fields)]
+#[serde(deny_unknown_fields)]
 pub struct NetworkPolicy {
     /// The network's controller id (`_id`): a rename keeps the policy.
     pub network: String,
+    #[serde(default)]
     pub redirect: RedirectMode,
+    #[serde(default)]
     pub ipv6: Ipv6Dns,
     /// Destination access: whether DNS answers open the network's UniFi block.
+    #[serde(default = "destination_off")]
     pub destination: FwMode,
+}
+
+fn destination_off() -> FwMode {
+    FwMode::Off
 }
 
 impl Default for NetworkPolicy {
@@ -357,6 +364,9 @@ pub enum NatState {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(default)]
 pub struct NatResult {
+    /// Exact listener checked by this pass. A different target needs new verification.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub target: Option<SocketAddr>,
     pub state: NatState,
     /// The intent's key and the generation it was answered under.
     pub key: String,

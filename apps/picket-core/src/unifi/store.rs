@@ -101,12 +101,11 @@ pub fn credentials_changed(tx: &Transaction<'_>) -> rusqlite::Result<()> {
 /// Sets the controller (`v.generation` is ignored): the generation stays when `v` is the same
 /// controller ([`same_controller`]), else a new one starts and the old one's snapshots and reads
 /// go, in one transaction. Returns the controller as stored.
-pub fn put_controller(c: &mut Connection, v: &Controller) -> CoreResult<Controller> {
-    let tx = c.transaction()?;
-    let generation = match controller(&tx)? {
+pub fn put_controller(tx: &Transaction, v: &Controller) -> CoreResult<Controller> {
+    let generation = match controller(tx)? {
         Some(old) if same_controller(&old, v) => old.generation,
         _ => {
-            forget_controller(&tx)?;
+            forget_controller(tx)?;
             format!("{:016x}", rand::random::<u64>())
         }
     };
@@ -139,7 +138,12 @@ pub fn put_controller(c: &mut Connection, v: &Controller) -> CoreResult<Controll
         "UPDATE unifi_sites SET max_age_s = ?1 WHERE max_age_s > ?1",
         [crate::util::sat_i64(v.max_age_s)],
     )?;
-    tx.commit()?;
+    if !v.writes {
+        tx.execute(
+            "UPDATE unifi_writes SET state = 'expired' WHERE generation = ?1 AND state = 'requested'",
+            [&v.generation],
+        )?;
+    }
     Ok(v)
 }
 
@@ -508,6 +512,11 @@ pub fn insert_read(
             inv.error.as_ref().map(|e| e.detail.clone()),
         ],
     )?;
+    Ok(())
+}
+
+/// Site rows must point to the new read before pruning, even when the clock went back.
+pub fn prune_reads(tx: &Transaction) -> rusqlite::Result<()> {
     tx.execute(
         "DELETE FROM unifi_reads WHERE read_id NOT IN (SELECT read_id FROM unifi_sites)
            AND read_id NOT IN (SELECT read_id FROM unifi_reads ORDER BY received_at DESC LIMIT 20)",
@@ -711,25 +720,9 @@ pub fn waiting_writes(c: &Connection, edge: &str, now: Timestamp) -> rusqlite::R
     Ok(usize::try_from(n).unwrap_or(0))
 }
 
-/// The refresh core asks the designated edge for (`requests.controller_refresh`): the oldest
-/// write of the controller in force that the edge made, within the write lifetime, that no
-/// complete read started after it has shown yet; else the conflict refresh
-/// ([`request_conflict_refresh`]) set within [`super::CONFLICT_REFRESH_KEEP_S`]. The edge reads
-/// once per id it is asked.
+/// Each write acknowledgement or conflict can request a new read. An earlier
+/// unverified write must not hide later requests once the edge has read for it.
 pub fn refresh_request(c: &Connection, edge: &str, now: Timestamp) -> rusqlite::Result<Option<String>> {
-    let write = c.query_row(
-        &format!(
-            "SELECT w.write_id FROM unifi_writes w WHERE w.edge_id = ?1 AND w.state IN ('accepted', 'verified')
-               AND w.verified_read_id IS NULL AND w.requested_at > ?2 AND {CURRENT}
-             ORDER BY w.requested_at, w.write_id LIMIT 1"
-        ),
-        params![edge, ttl_cutoff(now)],
-        |r| r.get(0),
-    )
-    .optional()?;
-    if write.is_some() {
-        return Ok(write);
-    }
     let keep = now - jiff::SignedDuration::from_secs(super::CONFLICT_REFRESH_KEEP_S);
     c.query_row(
         "SELECT refresh_id FROM unifi_controller WHERE id = 1 AND edge_id = ?1 AND refresh_id IS NOT NULL
@@ -808,6 +801,13 @@ pub fn ack_writes(
     }
     for id in made {
         verify_by_snapshot(tx, &id)?;
+        tx.execute(
+            "UPDATE unifi_controller SET refresh_id = ?1, refresh_at = ?2
+             WHERE edge_id = ?3 AND EXISTS (
+                SELECT 1 FROM unifi_writes WHERE write_id = ?1
+                  AND generation = unifi_controller.generation AND verified_read_id IS NULL)",
+            params![id, now, edge],
+        )?;
     }
     Ok(changed)
 }

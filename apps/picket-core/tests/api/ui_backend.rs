@@ -643,6 +643,19 @@ async fn integrated_devices_are_not_given_standalone_protection() {
     assert_eq!(item("tablet")["configured"]["reason"], "unifi_assignment", "{d}");
     assert!(item("tablet")["client"].is_null(), "{d}");
     assert_eq!(item("laptop")["configured"]["reason"], "client_range", "{d}");
+
+    s.post(vec![s.q("b1", 3, now, "news.example", "allow", Value::Null)])
+        .await;
+    let (_, p) = get(&s.c, "/devices/tablet/protection?window=1h").await;
+    assert_eq!(p["configured"]["reason"], "client_range", "{p}");
+    let (_, mixed) = get(&s.c, "/devices?window=1h").await;
+    let tablet = mixed["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["key"] == "tablet")
+        .unwrap();
+    assert_eq!(tablet["configured"], p["configured"]);
 }
 
 /// #145: a client entry's preview lists the seen devices whose configured profile it changes, by
