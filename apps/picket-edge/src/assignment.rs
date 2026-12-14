@@ -417,7 +417,9 @@ pub async fn converge(
                 next: Some(offer.config.to_owned()),
             }
         };
-        if h.lease != *lease || h.paired != paired {
+        // Against what is stored too: a save that failed is made again.
+        let stored = edge.state.get().unifi_assignment.as_ref() == Some(lease);
+        if !stored || h.lease != *lease || h.paired != paired {
             let (l, p) = (lease.clone(), paired.clone());
             let floor = edge.assignment.floor_mark(Now::read());
             let saved = edge
@@ -429,14 +431,10 @@ pub async fn converge(
                 })
                 .await;
             if let Err(e) = saved {
-                // An earlier end holds at once. The rest of the lease stays the held one's, so
-                // the next round saves the offered lease again.
+                // An earlier end holds at once, under the pairing in use.
                 if lease.expires_at < h.lease.expires_at {
                     edge.assignment.store(Some(Held {
-                        lease: AssignmentLease {
-                            expires_at: lease.expires_at,
-                            ..h.lease.clone()
-                        },
+                        lease: lease.clone(),
                         assignment: Arc::clone(&h.assignment),
                         paired: h.paired.clone(),
                     }));

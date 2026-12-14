@@ -1114,17 +1114,22 @@ async fn an_earlier_lease_end_holds_before_it_is_saved() {
         env.r.shutdown().await;
         return;
     }
-    let (_, now, _) = env.publish(&assignment(), 600, config(&env.up, None), None);
+    // Only the end changes, as with a shorter maximum age.
+    let lease = edge.assignment.held().unwrap().lease.clone();
+    let end = lease.expires_at - 3000;
+    let mut cfg = config(&env.up, None);
+    cfg["assignment"] = json!({"id": lease.id, "observed_at": lease.observed_at, "expires_at": end});
+    env.core.changed(&env.core.set_config(&cfg));
     let ends = || edge.assignment.held().map(|h| h.lease.expires_at);
     let stored = || edge.state.get().unifi_assignment.as_ref().map(|l| l.expires_at);
-    let early = wait_until(T, || ends() == Some(now + 600)).await;
+    let early = wait_until(T, || ends() == Some(end)).await;
     let unsaved = stored();
     mode(before);
     assert!(early, "{:?}", ends());
-    assert_ne!(unsaved, Some(now + 600));
+    assert_ne!(unsaved, Some(end));
     // The next round saves it.
     edge.fetch_now.notify_one();
-    assert!(wait_until(T, || stored() == Some(now + 600)).await, "saved later");
+    assert!(wait_until(T, || stored() == Some(end)).await, "saved later");
     env.r.shutdown().await;
 }
 
