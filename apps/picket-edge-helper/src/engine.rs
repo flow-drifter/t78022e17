@@ -414,7 +414,7 @@ impl<B: Backend> Engine<B> {
             .retain(|k, _| !(k.starts_with("jump") || k.starts_with("dns6")));
         self.last_emitted = None;
         let rep = self.pass(Mode::Apply);
-        tracing::warn!("firewall disabled: Picket's jumps removed until enable");
+        tracing::warn!("firewall disable requested, checking rule removal");
         self.response(rep)
     }
 

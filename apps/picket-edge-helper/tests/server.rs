@@ -438,6 +438,29 @@ async fn ensure_never_waits_behind_a_held_restore() {
 }
 
 #[tokio::test]
+async fn disable_reports_unconfirmed_gateway_removal_until_the_filter_is_readable() {
+    let h = harness(admin_cfg());
+    h.b.st().save_fail.push((Family::V4, TableName::Filter));
+    let result = picket_edge_helper::cli::control(&h.path, "disable")
+        .await
+        .unwrap();
+    assert!(
+        result.pending.iter().any(|p| p.starts_with("gateway_ipv4:")),
+        "{:?}",
+        result.pending
+    );
+    h.b.st().save_fail.clear();
+    let result = picket_edge_helper::cli::control(&h.path, "disable")
+        .await
+        .unwrap();
+    assert!(
+        !result.pending.iter().any(|p| p.starts_with("gateway")),
+        "{:?}",
+        result.pending
+    );
+}
+
+#[tokio::test]
 async fn cli_disable_and_enable() {
     let h = harness(admin_cfg());
     let r = picket_edge_helper::cli::control(&h.path, "disable")

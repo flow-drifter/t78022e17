@@ -203,8 +203,9 @@ the status only.
 ## Recovery
 
 - `picket-edge-helper disable` takes the gateway's rules out with the network
-  rules, and answers once they are out; anything it couldn't take out is listed
-  as `pending`. `enable` returns them at the next pass, subject to the preflight.
+  rules. If cleanup is unconfirmed, the command lists `pending` work and exits
+  with an error. Keep the helper running and retry `disable`. The `enable`
+  command restores the rules at the next pass, subject to the preflight.
 - Set the mode to Off to remove the chain and the jumps. The sets
   `picket-gw4` and `picket-gw6` stay and expire.
 - Stopping the edge leaves the helper's last request in force, still watched,

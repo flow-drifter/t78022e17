@@ -205,7 +205,10 @@ fn control(socket: &Path, what: &str) -> anyhow::Result<()> {
         .enable_all()
         .build()?;
     let r = rt.block_on(cli::control(socket, what))?;
-    let state = if r.conditions.helper_disabled {
+    let pending_disable = what == "disable" && !r.pending.is_empty();
+    let state = if pending_disable {
+        "disable pending"
+    } else if r.conditions.helper_disabled {
         "disabled"
     } else {
         "enabled"
@@ -219,6 +222,9 @@ fn control(socket: &Path, what: &str) -> anyhow::Result<()> {
         println!("pending (retried every 2 s): {}", r.pending.join(", "));
     }
     println!("{}", serde_json::to_string_pretty(&r.conditions)?);
+    if pending_disable {
+        bail!("Firewall cleanup is unconfirmed. Keep the helper running and retry disable.");
+    }
     Ok(())
 }
 
