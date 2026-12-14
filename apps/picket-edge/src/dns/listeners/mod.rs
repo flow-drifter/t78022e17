@@ -385,7 +385,8 @@ impl ListenerManager {
         SelfTestMark(self)
     }
 
-    /// Whether a datagram from `from` is the watchdog's test query (edge.md §16).
+    /// Whether a datagram or connection from `from` carries the test query (the watchdog's, or a
+    /// listener probe's).
     pub fn is_self_test(&self, from: SocketAddr) -> bool {
         let port = self.self_test_port.load(Relaxed);
         port != 0

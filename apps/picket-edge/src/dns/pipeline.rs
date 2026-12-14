@@ -2234,9 +2234,11 @@ fn test_query(edge: &Edge) -> Option<([u8; 512], usize, u16)> {
 }
 
 /// Whether a `dns` listener works at `to`, the address a port-53 redirect would send a
-/// network's queries to (#729, [`crate::network_dns`]): the internal test query sent there over
-/// UDP is answered (never logged, as the watchdog's), and a TCP connection there is accepted.
-/// Bound alone proves neither.
+/// network's queries to (#729, [`crate::network_dns`]): the internal test query sent there is
+/// answered over UDP and over TCP (never logged, as the watchdog's). Bound alone proves neither,
+/// and an accepted connection doesn't prove the listener admits it: a redirected connection
+/// arrives at `to` as this one does, and the listener's `interfaces` are checked against that
+/// address only after the accept.
 pub async fn probe_listener(edge: &Edge, to: SocketAddr) -> bool {
     let Some((buf, n, id)) = test_query(edge) else {
         return false;
@@ -2245,10 +2247,59 @@ pub async fn probe_listener(edge: &Edge, to: SocketAddr) -> bool {
     if !matches!(udp, Ok(Some(true))) {
         return false;
     }
-    matches!(
-        tokio::time::timeout(SELF_TEST_TIMEOUT, tokio::net::TcpStream::connect(to)).await,
-        Ok(Ok(_))
-    )
+    tokio::time::timeout(SELF_TEST_TIMEOUT, tcp_self_test(edge, to, &buf[..n], id))
+        .await
+        .unwrap_or(false)
+}
+
+/// The test query over TCP to the listener at `to`, from its own address, as
+/// [`udp_self_test`] sends it: true when it is answered.
+async fn tcp_self_test(edge: &Edge, to: SocketAddr, query: &[u8], id: u16) -> bool {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mgr = &edge.dns.listeners;
+    let _one = mgr.self_test_lock.lock().await;
+    let sock = match to {
+        SocketAddr::V4(_) => tokio::net::TcpSocket::new_v4(),
+        SocketAddr::V6(_) => tokio::net::TcpSocket::new_v6(),
+    };
+    let Ok(sock) = sock else { return false };
+    if sock.bind(SocketAddr::new(to.ip(), 0)).is_err() {
+        return false;
+    }
+    let Ok(mut tcp) = sock.connect(to).await else {
+        return false;
+    };
+    let Ok(src) = tcp.local_addr() else {
+        return false;
+    };
+    let _mark = mgr.mark_self_test(src);
+    let Ok(len) = u16::try_from(query.len()) else {
+        return false;
+    };
+    let mut frame = Vec::with_capacity(query.len() + 2);
+    frame.extend_from_slice(&len.to_be_bytes());
+    frame.extend_from_slice(query);
+    if tcp.write_all(&frame).await.is_err() {
+        return false;
+    }
+    let mut reply = [0u8; 1232];
+    loop {
+        let mut len = [0u8; 2];
+        if tcp.read_exact(&mut len).await.is_err() {
+            return false;
+        }
+        let n = usize::from(u16::from_be_bytes(len));
+        if n > reply.len() {
+            return false;
+        }
+        let r = &mut reply[..n];
+        if tcp.read_exact(r).await.is_err() {
+            return false;
+        }
+        if n >= 12 && u16::from_be_bytes([r[0], r[1]]) == id {
+            return reply_rcode(r) != rcode::SERVFAIL;
+        }
+    }
 }
 
 /// The test query as a loopback datagram to the listener at `to`, from a fresh socket (a new

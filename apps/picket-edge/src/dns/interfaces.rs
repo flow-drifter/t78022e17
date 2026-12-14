@@ -306,7 +306,12 @@ impl Snapshot {
 #[derive(Debug, Default)]
 pub struct Table {
     pub names: HashMap<u32, Arc<str>>,
+    /// Each local address and the interface it is configured on: the last one read where it is
+    /// on several ([`Self::shared`]).
     pub addrs: HashMap<IpAddr, u32>,
+    /// The local addresses configured on more than one interface: `addrs` can't tell which one
+    /// such an address names.
+    pub shared: HashSet<IpAddr>,
     /// Each local address's network (address, prefix length) and interface, for the interface a
     /// client's traffic enters on (edge.md §12 "IP allow": the client's interface).
     pub nets: Vec<(ipnet::IpNet, u32)>,
@@ -1476,7 +1481,14 @@ impl AddrCollector<'_> {
             client_net,
         } = parsed;
         if self.table.addrs.contains_key(&local) || self.table.addrs.len() < MAX_ENTRIES {
-            self.table.addrs.insert(local, index);
+            if self
+                .table
+                .addrs
+                .insert(local, index)
+                .is_some_and(|other| other != index)
+            {
+                self.table.shared.insert(local);
+            }
         } else {
             self.local_addrs_truncated = true;
         }
@@ -3289,6 +3301,23 @@ mod tests {
         assert_eq!(ifs.local_membership(omitted), LocalMembership::Uncertain);
         ifs.apply_refresh(dump_for(&[(2, "br0", "192.168.1.1/24")]));
         assert_eq!(ifs.local_membership(ext), LocalMembership::NotLocal);
+    }
+
+    /// An address on two interfaces is marked shared: `addrs` keeps only the last of them. One
+    /// listed twice on the same interface isn't.
+    #[tokio::test]
+    async fn an_address_on_two_interfaces_is_marked_shared() {
+        let v4 = vec![
+            on_link(2, "192.168.1.1/24"),
+            on_link(4, "192.168.1.1/24"),
+            on_link(2, "192.168.9.1/24"),
+            on_link(2, "192.168.9.1/25"),
+        ];
+        let dump = read(links(), dumped(v4), dumped(vec![])).await.unwrap();
+        assert!(dump.table.shared.contains(&ip("192.168.1.1")));
+        assert!(!dump.table.shared.contains(&ip("192.168.9.1")));
+        assert_eq!(dump.table.shared.len(), 1);
+        assert_eq!(dump.table.addrs.get(&ip("192.168.9.1")), Some(&2));
     }
 
     #[tokio::test]

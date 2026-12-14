@@ -229,6 +229,28 @@ async fn an_address_whose_interface_cant_be_told_gets_no_entry() {
     assert_eq!(o.refusal, Some(FwRefusal::AddressChanged));
 }
 
+/// With one interface protected, an address whose link is unknown is placed there, the only
+/// place its traffic meets Picket's rules. One whose link is known, by the query's interface or
+/// its MAC, but not named by the interface table yet may be on any other interface: it gets no
+/// entry on the protected one.
+#[tokio::test]
+async fn a_known_link_the_table_cant_name_isnt_the_protected_interface() {
+    const NEW: u32 = 7;
+    let (c, mut rx, _d) = networks(("enforce", "off"), &[("192.168.1.0/24", BR0)]);
+    let (o, sent) = answer(&c, &mut rx, "10.9.9.9", None, None, "8.8.8.8").await;
+    assert_eq!(o.refusal, None);
+    assert_eq!(sent, vec![key("10.9.9.9", "8.8.8.8", "br0")]);
+    c.neighbours.replace_on(&[("10.9.9.10".parse().unwrap(), A, NEW)]);
+    for (what, client, mac, hint) in [
+        ("by the query's interface", "10.9.9.9", None, Some(NEW)),
+        ("by its MAC", "10.9.9.10", Some(A), None),
+    ] {
+        let (o, sent) = answer(&c, &mut rx, client, mac, hint, "8.8.4.4").await;
+        assert!(sent.is_empty(), "{what}: {sent:?}");
+        assert_eq!(o.refusal, Some(FwRefusal::AddressChanged), "{what}");
+    }
+}
+
 /// The scenario of #729: two devices on separate networks hold the same additional address.
 /// Each is that address's owner on its own link: both are served, each on its own interface, and
 /// neither device's answers put an entry where the other one's traffic could use it.

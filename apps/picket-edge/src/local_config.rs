@@ -300,6 +300,10 @@ fn parse_webhook(w: RawWebhook) -> Result<crate::controller::webhook::WebhookCon
             "edge.json: unifi_webhook.listen must be a loopback address (front it with a local HTTPS proxy)"
         );
     }
+    // Port 0 would bind a port nobody is told: the proxy in front could never reach it.
+    if listen.port() == 0 {
+        bail!("edge.json: unifi_webhook.listen needs a fixed port");
+    }
     if !crate::controller::webhook::WebhookConfig::token_ok(&w.token) {
         bail!("edge.json: unifi_webhook.token must be 32–128 of A-Z, a-z, 0-9, - and _");
     }
@@ -493,6 +497,13 @@ mod tests {
             )
             .unwrap_err();
             assert!(e.to_string().contains("loopback"), "{listen}: {e}");
+        }
+        for listen in ["127.0.0.1:0", "[::1]:0"] {
+            let e = parse(
+                format!(r#"{{"unifi_webhook": {{"listen": "{listen}", "token": "{token}"}}}}"#).as_bytes(),
+            )
+            .unwrap_err();
+            assert!(e.to_string().contains("fixed port"), "{listen}: {e}");
         }
     }
 

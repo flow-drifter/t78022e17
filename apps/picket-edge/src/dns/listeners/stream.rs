@@ -450,7 +450,9 @@ pub async fn serve_stream<S>(
                         proto,
                         named_profile: named.as_deref(),
                         extension: false,
-                        internal: false,
+                        // The test query of a listener probe: admitted as any connection to
+                        // its address is, then answered without being logged.
+                        internal: edge.dns.listeners.is_self_test(peer),
                         admitted: Admitted::Here,
                     },
                     pool.take(),
