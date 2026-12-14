@@ -1698,6 +1698,43 @@ async fn a_short_timeline_page_resumes_after_the_last_complete_window() {
     r.shutdown().await;
 }
 
+/// A move Core never received cannot stand in for an observed port on retry.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refused_port_move_cannot_hide_the_next_snapshot() {
+    use picket_api::unifi::TopologySource;
+    let core = MockCore::start().await;
+    let d = dirs();
+    let mut s = site("s1", "default", "admin");
+    let mac = "02:00:00:00:00:07";
+    s.sta.push(json!({
+        "mac": mac, "network_id": "s1n1", "is_wired": true,
+        "sw_mac": s.devices[0]["mac"], "sw_port": 3
+    }));
+    s.events = Some(vec![]);
+    let at = jiff::Timestamp::now().as_millisecond() - 60_000;
+    s.timeline = Some(vec![port_entry(at, mac, 8, "move")]);
+    core.with(|st| st.topology_fail = 1);
+    let f = Fixture::start(vec![s], Duration::ZERO).await;
+    let (r, _) = designated(&core, &d, &f, false, tuning(&d)).await;
+    assert!(wait_until(T, || core.with(|st| st.topology_fail == 0)).await);
+    assert!(core.with(|st| st.topologies.is_empty()));
+    // The timeline is unavailable when the edge retries, but inventory is complete.
+    f.with(|s| s.sites[0].timeline = None);
+    r.edge.controller.hint();
+    assert!(wait_until(T, || core.with(|st| !st.topologies.is_empty())).await);
+    let b = core.with(|st| st.topologies[0].clone());
+    assert_eq!(b.check(), Ok(()));
+    assert!(b.snapshot_macs.as_ref().unwrap().iter().any(|m| m == mac));
+    let sent = b
+        .events
+        .iter()
+        .find(|e| e.mac == mac)
+        .expect("resend the observed client");
+    assert_eq!(sent.source, TopologySource::Snapshot);
+    assert_eq!(sent.uplink.port, Some(3));
+    r.shutdown().await;
+}
+
 /// A cable move the timeline shows wins over a read that still shows the old port: the batch
 /// carries the port event, not the stale snapshot place, and claims the history it read.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

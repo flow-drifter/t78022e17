@@ -7,8 +7,8 @@
 //! - **Snapshot events**: each complete read's active clients and connected devices, as a diff
 //!   against the last batch core acknowledged ([`Tracker`]): an `observed` event for each MAC
 //!   that is new or moved, a `disconnected` one for each MAC no longer listed. After a restart
-//!   and once an hour, send a full snapshot. Core drops repeated observations.
-//!   Without a base the batch also lists every MAC the read showed ([`snapshot_macs`]), so core
+//!   and once an hour, or when a diff would overflow, send a full snapshot.
+//!   Without a base the batch also lists every MAC the read showed ([`snapshot`]), so core
 //!   marks as departed those it still holds connected that left while no base was kept.
 //! - **History events**: the Network system log for wireless client events and
 //!   the port timeline ([`super::ports`]) for cable moves. Each
@@ -244,17 +244,17 @@ pub fn places(site: &SiteInventory) -> BTreeMap<String, Place> {
 }
 
 /// The snapshot events of `now` against `base` (module docs): every MAC when there is no base.
-/// Places in `held` ([`stale`]) send nothing.
-pub fn snapshot_events(
+/// Reserve snapshot space before filtering stale observations so that any
+/// move that suppresses an observation will fit in this same batch.
+fn snapshot_events(
     base: Option<&BTreeMap<String, Place>>,
     now: &BTreeMap<String, Place>,
-    held: &BTreeMap<String, Option<Place>>,
     read_id: &str,
     at_ms: i64,
 ) -> Vec<TopologyEvent> {
     let mut out = Vec::new();
     for (m, p) in now {
-        if base.and_then(|b| b.get(m)) == Some(p) || held.contains_key(m) {
+        if base.and_then(|b| b.get(m)) == Some(p) {
             continue;
         }
         out.push(TopologyEvent {
@@ -289,13 +289,24 @@ pub fn snapshot_events(
     out
 }
 
-/// Every MAC of a complete read's `now` when there is no `base` to diff against (module docs):
-/// held places included, since core keeps their port event's place rather than a departure.
-pub fn snapshot_macs(
+/// If a diff would lose departures, let Core infer them from the full
+/// inventory at this snapshot's time. Include even clients held for port lag.
+pub fn snapshot(
     base: Option<&BTreeMap<String, Place>>,
     now: &BTreeMap<String, Place>,
-) -> Option<Vec<String>> {
-    base.is_none().then(|| now.keys().cloned().collect())
+    read_id: &str,
+    at_ms: i64,
+) -> (Vec<TopologyEvent>, Option<Vec<String>>) {
+    if let Some(base) = base {
+        let diff = snapshot_events(Some(base), now, read_id, at_ms);
+        if diff.len() <= MAX_TOPOLOGY_EVENTS {
+            return (diff, None);
+        }
+    }
+    (
+        snapshot_events(None, now, read_id, at_ms),
+        Some(now.keys().cloned().collect()),
+    )
 }
 
 /// Where the next history read of a site starts, and the gap an absence longer than the
@@ -374,7 +385,7 @@ pub fn stale(
 ) -> BTreeMap<String, Option<Place>> {
     let mut out = BTreeMap::new();
     for (m, seen) in recent.into_iter().flatten() {
-        if at_ms - seen.at_ms > PORT_LAG_MS {
+        if !(0..=PORT_LAG_MS).contains(&at_ms.saturating_sub(seen.at_ms)) {
             continue;
         }
         let Some(p) = now.get(m) else { continue };
@@ -418,7 +429,9 @@ pub fn batch(
         t.snapshot_read = Some(read.to_owned());
         t.snapshot_ms = Some(at);
         t.events = events;
-        t.events.truncate(MAX_TOPOLOGY_EVENTS);
+        // A complete site has at most MAX_SITE_CLIENTS + MAX_SITE_DEVICES
+        // entries. Larger diffs have already been replaced by a full snapshot.
+        debug_assert!(t.events.len() <= MAX_TOPOLOGY_EVENTS);
     }
     t.gaps.extend(extra_gap);
     if let Some(mut h) = history {
@@ -427,7 +440,7 @@ pub fn batch(
             h.events.sort_by_key(|e| std::cmp::Reverse(e.at_ms));
             h.events.truncate(room);
             if let Some((from, to)) = h.covered {
-                let kept_from = h.events.last().map_or(to, |e| e.at_ms).max(from);
+                let kept_from = h.events.last().map_or(to, |e| e.at_ms).clamp(from, to);
                 h.gaps.push(TopologyGap {
                     from_ms: from,
                     to_ms: kept_from,
@@ -494,8 +507,10 @@ impl Tracker {
         at_ms: i64,
         mut places: BTreeMap<String, Place>,
         held: BTreeMap<String, Option<Place>>,
+        ports: HashMap<String, PortSeen>,
     ) {
         self.generation(generation);
+        self.ports.insert(site.to_owned(), ports);
         for (m, p) in held {
             match p {
                 Some(p) => places.insert(m, p),
@@ -516,13 +531,21 @@ impl Tracker {
             .flatten()
     }
 
-    /// Notes `site`'s port events, forgetting those older than [`PORT_LAG_MS`] before `now_ms`
-    /// and, past [`MAX_RECENT_PORTS`] MACs, the oldest.
-    pub fn note_ports(&mut self, generation: &str, site: &str, events: &[TopologyEvent], now_ms: i64) {
-        self.generation(generation);
-        let seen = self.ports.entry(site.to_owned()).or_default();
+    /// Prepare port evidence from acknowledged history and the events actually
+    /// being sent. Discard it with the batch if Core refuses the upload.
+    pub fn pending_ports(
+        &self,
+        generation: &str,
+        site: &str,
+        events: &[TopologyEvent],
+        now_ms: i64,
+    ) -> HashMap<String, PortSeen> {
+        let mut seen = self.ports(generation, site).cloned().unwrap_or_default();
         for e in events {
-            if seen.get(&e.mac).is_some_and(|s| s.at_ms > e.at_ms) {
+            if e.source != TopologySource::History
+                || !(e.device || e.wired == Some(true))
+                || seen.get(&e.mac).is_some_and(|s| s.at_ms > e.at_ms)
+            {
                 continue;
             }
             let at = e.uplink.switch_mac.clone().zip(e.uplink.port);
@@ -534,14 +557,15 @@ impl Tracker {
                 },
             );
         }
-        seen.retain(|_, s| now_ms - s.at_ms <= PORT_LAG_MS);
+        seen.retain(|_, s| now_ms.saturating_sub(s.at_ms) <= PORT_LAG_MS);
         if seen.len() > MAX_RECENT_PORTS {
-            let mut times: Vec<i64> = seen.values().map(|s| s.at_ms).collect();
-            let from = times.len() - MAX_RECENT_PORTS;
-            let (_, floor, _) = times.select_nth_unstable(from);
-            let floor = *floor;
-            seen.retain(|_, s| s.at_ms >= floor);
+            let mut keys: Vec<_> = seen.iter().map(|(mac, s)| (s.at_ms, mac.as_str())).collect();
+            let from = keys.len() - MAX_RECENT_PORTS;
+            let (_, (time, mac), _) = keys.select_nth_unstable(from);
+            let floor = (*time, (*mac).to_owned());
+            seen.retain(|m, s| (s.at_ms, m.as_str()) >= (floor.0, floor.1.as_str()));
         }
+        seen
     }
 
     /// Forget every base (the controller or its key changed): the next batch sends every MAC.
@@ -593,16 +617,15 @@ mod tests {
         .unwrap();
         let p1 = places(&site);
         assert_eq!(p1.len(), 2, "inactive clients aren't placed");
-        let none = BTreeMap::new();
-        let first = snapshot_events(None, &p1, &none, "r1", 10);
+        let first = snapshot_events(None, &p1, "r1", 10);
         assert_eq!(first.len(), 2);
         assert!(first.iter().any(|e| e.device && e.mac == "dd:00:00:00:00:01"));
-        assert!(snapshot_events(Some(&p1), &p1, &none, "r2", 20).is_empty());
+        assert!(snapshot_events(Some(&p1), &p1, "r2", 20).is_empty());
         let mut moved = site.clone();
         moved.clients[0].uplink.port = Some(4);
         moved.devices.clear();
         let p2 = places(&moved);
-        let diff = snapshot_events(Some(&p1), &p2, &none, "r3", 30);
+        let diff = snapshot_events(Some(&p1), &p2, "r3", 30);
         assert_eq!(diff.len(), 2);
         assert!(
             diff.iter()
@@ -674,14 +697,21 @@ mod tests {
             })
             .collect();
         let n = MAX_TOPOLOGY_EVENTS as i64;
+        let mut events: Vec<_> = (0..n).map(ev).collect();
+        events[0] = port_ev("p:lost", 1000, "02:00:00:00:00:01", Some(8));
         let h = History {
-            events: (0..n).map(ev).collect(),
+            events,
             covered: Some((500, 1000 + n)),
             gaps: vec![],
             supported: true,
         };
         let t = batch("b1".into(), "g1", "s1", Some(("r", 5, snap)), Some(h), None);
         assert_eq!(t.events.len(), MAX_TOPOLOGY_EVENTS);
+        let tracker = Tracker::default();
+        assert!(
+            tracker.pending_ports("g1", "s1", &t.events, 1000 + n).is_empty(),
+            "a dropped move cannot override a snapshot"
+        );
         let kept_from = 1000 + 10;
         assert_eq!(t.history_from_ms, Some(kept_from));
         assert_eq!(t.gaps.len(), 1);
@@ -790,6 +820,59 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_full_turnover_sends_every_current_mac_for_reconciliation() {
+        use picket_api::unifi::MAX_SITE_CLIENTS;
+        let group = |prefix: u8| {
+            (0..=MAX_SITE_CLIENTS)
+                .map(|i| {
+                    let mac = format!("02:00:00:{prefix:02x}:{:02x}:{:02x}", i / 256, i % 256);
+                    (
+                        mac,
+                        Place {
+                            device: i == 0,
+                            name: None,
+                            network: None,
+                            wired: Some(true),
+                            uplink: Uplink::default(),
+                            ips: vec![],
+                        },
+                    )
+                })
+                .collect::<BTreeMap<_, _>>()
+        };
+        let old = group(1);
+        let now = group(2);
+        assert!(old.len() + now.len() > MAX_TOPOLOGY_EVENTS);
+        let (events, macs) = snapshot(Some(&old), &now, "read", 100);
+        assert_eq!(events.len(), now.len());
+        assert!(events.iter().all(|e| e.kind == TopologyKind::Observed));
+        assert!(macs.as_ref().unwrap().iter().eq(now.keys()));
+        let mut t = batch("b".into(), "gen", "s", Some(("read", 100, events)), None, None);
+        t.snapshot_macs = macs;
+        assert_eq!(t.check(), Ok(()));
+    }
+
+    #[test]
+    fn recent_ports_are_bounded_even_with_equal_timestamps() {
+        let tracker = Tracker::default();
+        let mut events: Vec<_> = (0..=MAX_RECENT_PORTS)
+            .map(|i| {
+                let mac = format!("02:00:00:00:{:02x}:{:02x}", i / 256, i % 256);
+                port_ev(&format!("p:{i}"), 10, &mac, Some(1))
+            })
+            .collect();
+        events[0].at_ms += 1;
+        let seen = tracker.pending_ports("gen", "site", &events, 11);
+        assert_eq!(seen.len(), MAX_RECENT_PORTS);
+        assert!(
+            seen.contains_key(&events[0].mac),
+            "keep the newest even if it sorts first"
+        );
+        events.reverse();
+        assert_eq!(tracker.pending_ports("gen", "site", &events, 11), seen);
+    }
+
     /// A snapshot that still shows a wired MAC on its old port, within the lag after a port
     /// event, is held back: core keeps the port event, and the base is what core holds. After
     /// the lag the snapshot goes if it still disagrees.
@@ -813,8 +896,7 @@ mod tests {
             ("aa:00:00:00:00:02".to_string(), place(5, Some(true))),
         ]);
         let at = 100 * 60_000;
-        t.acknowledged("g1", "s1", at, base.clone(), BTreeMap::new());
-        t.note_ports(
+        let recent = t.pending_ports(
             "g1",
             "s1",
             &[
@@ -825,14 +907,21 @@ mod tests {
             ],
             at,
         );
+        t.acknowledged("g1", "s1", at, base.clone(), BTreeMap::new(), recent);
         // The read still shows both on their old ports; a third is on Wi-Fi now.
         let mut now = base.clone();
         now.insert("aa:00:00:00:00:03".into(), place(1, Some(false)));
+        let earlier = stale(&now, t.ports("g1", "s1"), at - 30_001);
+        assert!(
+            !earlier.contains_key("aa:00:00:00:00:02"),
+            "a later disconnect cannot suppress an earlier observation"
+        );
         let held = stale(&now, t.ports("g1", "s1"), at);
         assert_eq!(held.len(), 2, "{held:?}");
         assert_eq!(held["aa:00:00:00:00:01"].as_ref().unwrap().uplink.port, Some(4));
         assert_eq!(held["aa:00:00:00:00:02"], None, "unplugged");
-        let ev = snapshot_events(None, &now, &held, "r1", at);
+        let (mut ev, macs) = snapshot(None, &now, "r1", at);
+        ev.retain(|e| !held.contains_key(&e.mac));
         assert_eq!(
             ev.iter().map(|e| e.mac.as_str()).collect::<Vec<_>>(),
             ["aa:00:00:00:00:03"],
@@ -841,15 +930,16 @@ mod tests {
         // Without a base the batch still names every MAC the read showed, held ones included,
         // so core marks none of them departed; with one, the diff carries the departures.
         assert_eq!(
-            snapshot_macs(None, &now).unwrap(),
+            macs.as_ref().unwrap().as_slice(),
             ["aa:00:00:00:00:01", "aa:00:00:00:00:02", "aa:00:00:00:00:03"]
         );
-        assert_eq!(snapshot_macs(Some(&base), &now), None);
+        assert_eq!(snapshot(Some(&base), &now, "r1", at).1, None);
         let mut b = batch("b1".into(), "g1", "s1", Some(("r1", at, ev)), None, None);
-        b.snapshot_macs = snapshot_macs(None, &now);
+        b.snapshot_macs = macs;
         assert_eq!(b.check(), Ok(()));
         assert_eq!(b.snapshot_macs.as_ref().map(Vec::len), Some(3));
-        t.acknowledged("g1", "s1", at, now.clone(), held);
+        let recent = t.pending_ports("g1", "s1", &[], at);
+        t.acknowledged("g1", "s1", at, now.clone(), held, recent);
         let b = t.base("g1", "s1", at).unwrap();
         assert_eq!(b["aa:00:00:00:00:01"].uplink.port, Some(4));
         assert!(!b.contains_key("aa:00:00:00:00:02"));
@@ -859,14 +949,13 @@ mod tests {
         moved.insert("aa:00:00:00:00:01".into(), place(4, Some(true)));
         let held = stale(&moved, t.ports("g1", "s1"), at + 60_000);
         assert!(!held.contains_key("aa:00:00:00:00:01"));
-        let ev = snapshot_events(t.base("g1", "s1", at + 60_000), &moved, &held, "r2", at + 60_000);
+        let ev = snapshot_events(t.base("g1", "s1", at + 60_000), &moved, "r2", at + 60_000);
         assert!(ev.iter().all(|e| e.mac != "aa:00:00:00:00:03"), "unchanged");
 
         // Past the lag a disagreeing snapshot is believed.
         let late = at + PORT_LAG_MS + 1;
         assert!(stale(&now, t.ports("g1", "s1"), late).is_empty());
-        t.note_ports("g1", "s1", &[], late);
-        assert!(t.ports("g1", "s1").unwrap().is_empty(), "forgotten");
+        assert!(t.pending_ports("g1", "s1", &[], late).is_empty(), "forgotten");
         assert!(t.ports("g2", "s1").is_none(), "another generation has none");
     }
 
@@ -886,16 +975,16 @@ mod tests {
                 ips: vec![],
             },
         )]);
-        t.acknowledged("g1", "s1", 0, p.clone(), BTreeMap::new());
+        t.acknowledged("g1", "s1", 0, p.clone(), BTreeMap::new(), HashMap::new());
         assert_eq!(t.base("g1", "s1", 1), Some(&p));
-        t.acknowledged("g1", "s1", 1, p.clone(), BTreeMap::new());
+        t.acknowledged("g1", "s1", 1, p.clone(), BTreeMap::new(), HashMap::new());
         assert!(t.base("g1", "s1", FULL_SNAPSHOT_MS - 1).is_some());
         assert!(
             t.base("g1", "s1", FULL_SNAPSHOT_MS).is_none(),
             "a diff never extends the full snapshot deadline"
         );
         assert_eq!(t.base("g2", "s1", 1), None);
-        t.acknowledged("g2", "s2", 0, p.clone(), BTreeMap::new());
+        t.acknowledged("g2", "s2", 0, p.clone(), BTreeMap::new(), HashMap::new());
         assert_eq!(t.base("g1", "s1", 1), None, "the old generation's bases go");
 
         let mut c = None;

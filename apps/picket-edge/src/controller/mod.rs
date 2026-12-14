@@ -1242,15 +1242,11 @@ impl Worker {
                 .map(|d| (d.mac.clone(), d.uplink.switch_mac.clone()))
                 .collect();
             let ports = ports::read_ports(client, &site.name, since, now_ms, &devices, end).await;
-            self.topology
-                .note_ports(generation, &site.id, &ports.events, now_ms);
             let (history, cursor) = topology::combine(since, now_ms, list, ports);
             supported &= history.supported;
             let places = topology::places(site);
-            let held = topology::stale(&places, self.topology.ports(generation, &site.id), at_ms);
             let base = self.topology.base(generation, &site.id, at_ms);
-            let macs = topology::snapshot_macs(base, &places);
-            let snapshot = topology::snapshot_events(base, &places, &held, &inv.read_id, at_ms);
+            let (snapshot, macs) = topology::snapshot(base, &places, &inv.read_id, at_ms);
             let mut b = topology::batch(
                 format!("{:016x}", rand::random::<u64>()),
                 generation,
@@ -1260,10 +1256,18 @@ impl Worker {
                 gap,
             );
             b.snapshot_macs = macs;
+            let ports = self
+                .topology
+                .pending_ports(generation, &site.id, &b.events, now_ms);
+            let held = topology::stale(&places, Some(&ports), at_ms);
+            b.events.retain(|e| {
+                e.source != picket_api::unifi::TopologySource::Snapshot || !held.contains_key(&e.mac)
+            });
             out.push(Batch {
                 topology: b,
                 places,
                 held,
+                ports,
                 cursor: cursor.map(|through_ms| crate::state::HistoryCursor {
                     through_ms,
                     caught_up: through_ms >= now_ms,
@@ -1279,6 +1283,7 @@ impl Worker {
             topology: b,
             places,
             held,
+            ports,
             cursor,
         } in batches
         {
@@ -1293,7 +1298,7 @@ impl Worker {
                 Ok(TopologyAck { batch_id, .. }) if batch_id == b.batch_id => {
                     if let Some(at) = b.snapshot_ms {
                         self.topology
-                            .acknowledged(&b.generation, &b.site, at, places, held);
+                            .acknowledged(&b.generation, &b.site, at, places, held, ports);
                     }
                     if let Some(to) = cursor {
                         let (generation, site) = (b.generation.clone(), b.site.clone());
@@ -1325,8 +1330,9 @@ impl Worker {
 /// (`places`, with the places `held` back as core keeps them) and the cursor.
 struct Batch {
     topology: Topology,
-    places: std::collections::BTreeMap<String, topology::Place>,
-    held: std::collections::BTreeMap<String, Option<topology::Place>>,
+    places: BTreeMap<String, topology::Place>,
+    held: BTreeMap<String, Option<topology::Place>>,
+    ports: HashMap<String, topology::PortSeen>,
     cursor: Option<crate::state::HistoryCursor>,
 }
 
