@@ -540,8 +540,7 @@ pub async fn run(edge: Arc<Edge>) -> anyhow::Result<()> {
     }
 }
 
-/// One pass of [`run`].
-pub async fn step(edge: &Arc<Edge>, held: &mut BTreeSet<SocketAddr>) {
+fn refresh_ingress(edge: &Edge) {
     let active = edge.active();
     let Some(cfg) = active.config.as_ref().map(|c| &c.policy) else {
         return;
@@ -559,15 +558,37 @@ pub async fn step(edge: &Arc<Edge>, held: &mut BTreeSet<SocketAddr>) {
             edge.fw.set_ingress(ing);
         }
     }
+}
+
+/// One pass of [`run`].
+pub async fn step(edge: &Arc<Edge>, held: &mut BTreeSet<SocketAddr>) {
+    refresh_ingress(edge);
+    let mut updates = edge.dns.interfaces.subscribe_complete_inventory();
+    let active = edge.active();
+    let Some(cfg) = active.config.as_ref().map(|c| &c.policy) else {
+        return;
+    };
     // Targets: a listener a redirect would reach counts once it answers there.
     let wanted = candidates(cfg, &edge.fw.ingress(), &edge.dns.listeners.status());
     let mut proven = BTreeSet::new();
     for t in wanted {
-        if crate::dns::pipeline::probe_listener(edge, t).await {
+        // A slow probe must not hold up enforcement on a changed link.
+        // Discard incomplete proofs and let the outer subscription restart.
+        let answered = tokio::select! {
+            _ = updates.changed() => {
+                refresh_ingress(edge);
+                return;
+            }
+            ok = crate::dns::pipeline::probe_listener(edge,t) => ok,
+        };
+        if answered {
             proven.insert(t);
         } else {
             tracing::debug!(target = %t, "the listener doesn't answer there yet");
         }
+    }
+    if edge.active().config_version != active.config_version {
+        return;
     }
     // Listener replacement: once every redirect is proven to reach its current target, hold
     // just those endpoints; until then, add the ones proven now and release nothing.

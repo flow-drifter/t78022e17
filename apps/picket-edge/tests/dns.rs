@@ -5470,12 +5470,13 @@ async fn a_retained_listener_is_bound_again_after_a_restart() {
     let up = FakeUpstream::plain(ok_upstream()).await;
     // A port free now on a loopback address no other test binds: the one the old listener
     // served when the edge stopped.
-    let old = {
+    let blocker = {
         let b: [u8; 3] = rand::random();
         let ip = std::net::Ipv4Addr::new(127, b[0].max(1), b[1], b[2].max(2));
         let u = std::net::UdpSocket::bind((ip, 0)).unwrap();
-        u.local_addr().unwrap()
+        u
     };
+    let old = blocker.local_addr().unwrap();
     let core = MockCore::start().await;
     let d = dirs();
     std::fs::create_dir_all(&d.data).unwrap();
@@ -5510,6 +5511,17 @@ async fn a_retained_listener_is_bound_again_after_a_restart() {
         wait_until(T, || edge.state.get().ready_version.is_some()).await,
         "the config went live"
     );
+    assert!(edge.dns.listeners.retained().await.is_empty());
+    assert_eq!(edge.state.get().dns_retained.len(), 1);
+    drop(blocker);
+    edge.dns.listeners.wake.notify_one();
+    tokio::time::timeout(T, async {
+        while edge.dns.listeners.retained().await.is_empty() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
     assert_eq!(
         edge.dns.listeners.retained().await,
         vec![("old-dns".to_owned(), vec![old])],
