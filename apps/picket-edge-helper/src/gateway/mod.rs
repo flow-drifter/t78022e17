@@ -433,6 +433,43 @@ impl Driver {
         }
     }
 
+    fn preflight(
+        &self,
+        req: &GatewayRequest,
+        disabled: bool,
+        p: &dyn Prober,
+        status: &mut GatewayStatus,
+    ) -> (GatewayMode, bool) {
+        let mut mode = req.mode;
+        if disabled && mode != GatewayMode::Off {
+            status
+                .reasons
+                .push("the helper is disabled (picket-edge-helper disable)".into());
+            mode = GatewayMode::Off;
+        }
+        if let Some(l) = &self.latch
+            && req.mode == GatewayMode::Enforce
+        {
+            status.reasons.push(format!("rollback triggered: {}", l.reason));
+            mode = GatewayMode::Off;
+        }
+        if mode == GatewayMode::Enforce && !self.armed {
+            if req.management.is_empty() {
+                status
+                    .reasons
+                    .push("no management endpoint to watch: Enforce isn't placed".into());
+                return (mode, false);
+            } else if !watchdog::any_reachable(p, &req.management) {
+                status.reasons.push(format!(
+                    "management unreachable before Enforce ({}): nothing is placed",
+                    join(&req.management)
+                ));
+                return (mode, false);
+            }
+        }
+        (mode, true)
+    }
+
     /// One pass: `disabled` while the helper's emergency switch is on.
     pub fn pass(
         &mut self,
@@ -453,34 +490,7 @@ impl Driver {
             mode: req.mode,
             ..Default::default()
         };
-        let mut mode = req.mode;
-        let mut allow = true;
-        if disabled && mode != GatewayMode::Off {
-            status
-                .reasons
-                .push("the helper is disabled (picket-edge-helper disable)".into());
-            mode = GatewayMode::Off;
-        }
-        if let Some(l) = &self.latch
-            && req.mode == GatewayMode::Enforce
-        {
-            status.reasons.push(format!("rollback triggered: {}", l.reason));
-            mode = GatewayMode::Off;
-        }
-        if mode == GatewayMode::Enforce && !self.armed {
-            if req.management.is_empty() {
-                status
-                    .reasons
-                    .push("no management endpoint to watch: Enforce isn't placed".into());
-                allow = false;
-            } else if !watchdog::any_reachable(p, &req.management) {
-                status.reasons.push(format!(
-                    "management unreachable before Enforce ({}): nothing is placed",
-                    join(&req.management)
-                ));
-                allow = false;
-            }
-        }
+        let (mode, allow) = self.preflight(&req, disabled, p, &mut status);
         let mut placed_any = false;
         // Families whose removal of Picket's rules isn't confirmed yet.
         let mut cleanup: Vec<&'static str> = Vec::new();

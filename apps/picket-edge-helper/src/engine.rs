@@ -45,9 +45,9 @@ pub const BYPASS: &str = "PICKET-DNSBYPASS";
 /// The DNSFILTER check reads the nat table at least this often even without a redirect
 /// (edge-unifi.md §7: "at start and every minute").
 const NAT_CHECK: Duration = Duration::from_secs(60);
-/// Filter-only passes can reuse recent source subnet observations.
+/// How long a filter-only pass can wait between source subnet refreshes.
 const ADDR_TTL: Duration = Duration::from_secs(60);
-/// After this long without a successful read even a filter-only pass loses its source proof.
+/// A failed refresh leaves filter scopes usable for at most this long since the last read.
 const ADDR_MAX_AGE: Duration = Duration::from_secs(180);
 
 /// One of Picket's sets (edge-firewall.md §2).
@@ -691,7 +691,7 @@ impl<B: Backend> Engine<B> {
         }
     }
 
-    fn check_nat(&mut self, now: Duration, force: bool, pending: &mut Vec<String>) {
+    fn check_nat(&mut self, now: Duration, force: bool, addresses_read: bool, pending: &mut Vec<String>) {
         let checks = self.desired.redirect.clone();
         if !force
             && checks.is_empty()
@@ -745,7 +745,11 @@ impl<B: Backend> Engine<B> {
         }
         // A positive result can retire a working listener. Never use the
         // filter cache to prove a wildcard DNAT target is still local.
-        let mut cov = self.redirect_check(&tables, &checks, now);
+        let mut cov = if addresses_read {
+            self.redirect_check(&tables, &checks, now)
+        } else {
+            BTreeMap::new()
+        };
         let any_v6 = checks.iter().any(|r| r.ipv6);
         for f in Family::BOTH {
             if f == Family::V6 && !any_v6 {
@@ -1258,14 +1262,16 @@ impl<B: Backend> Engine<B> {
         // subnets, so the addresses come first.
         let dns6 = self.desired.dns6_interfaces();
         let interfaces = self.desired.interfaces.clone();
-        if !self.desired.redirect.is_empty() {
-            // A single address query covers both families and the filter scopes.
-            if !self.read_addrs(now, &mut rep.pending) {
-                self.addrs = None;
+        // A failed read must withhold redirect proof even if the clock has
+        // not advanced. The filter can still use its bounded subnet cache.
+        let addresses_read = if self.desired.redirect.is_empty() {
+            if interfaces.iter().any(|(_, m)| *m != FwMode::Off) || !dns6.is_empty() {
+                self.ensure_addrs(now, mode != Mode::Reassert, &mut rep.pending);
             }
-        } else if interfaces.iter().any(|(_, m)| *m != FwMode::Off) || !dns6.is_empty() {
-            self.ensure_addrs(now, mode != Mode::Reassert, &mut rep.pending);
-        }
+            false
+        } else {
+            self.read_addrs(now, &mut rep.pending)
+        };
         for f in Family::BOTH {
             let table = match self.read(f, TableName::Filter) {
                 Ok(t) => t,
@@ -1395,7 +1401,7 @@ impl<B: Backend> Engine<B> {
         if self.persist_due {
             rep.pending.push("persist".into());
         }
-        self.check_nat(now, mode != Mode::Reassert, &mut rep.pending);
+        self.check_nat(now, mode != Mode::Reassert, addresses_read, &mut rep.pending);
         let cond = self.conditions();
         rep.conditions = cond.clone();
 

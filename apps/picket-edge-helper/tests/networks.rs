@@ -955,6 +955,27 @@ fn rule_edits_between_passes_are_caught_up_at_the_next_pass_in_both_families() {
     }
 }
 
+#[test]
+fn transient_address_failure_withholds_redirect_proof_but_keeps_recent_filter_scopes() {
+    let mut g = gateway("", "", [true, true]);
+    let mut request = both_enforce();
+    request.redirect = vec![common::redirect(true)];
+    let r = g.apply(&request);
+    assert_eq!(net(&r.conditions, "br0", Family::V4).state, "active");
+    g.b.st().addr_fail = true;
+    g.b.st().mono += std::time::Duration::from_secs(2);
+    let r = g.e.pass(Mode::Reassert);
+    for f in Family::BOTH {
+        assert_eq!(net(&r.conditions, "br0", f).state, "active");
+    }
+    assert_eq!(r.conditions.redirect_missing, vec!["ipv4", "ipv6"]);
+    g.b.st().mono += std::time::Duration::from_secs(180);
+    let r = g.e.pass(Mode::Reassert);
+    for f in Family::BOTH {
+        assert_eq!(net(&r.conditions, "br0", f).state, "unavailable");
+    }
+}
+
 /// The gateway's addresses can't be read for longer than they may be reused: a block scoped by
 /// source is no longer verified against them (the subnets may have changed), in either family,
 /// and no accepting jump stands on it; once a read succeeds the networks are active again.

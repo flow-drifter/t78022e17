@@ -1079,12 +1079,15 @@ fn a_failed_address_read_immediately_withholds_redirect_proof() {
     r.redirect = vec![redirect(true)];
     assert!(g.apply(&r).conditions.redirect_missing.is_empty());
     g.b.st().addr_fail = true;
-    g.b.advance(Duration::from_secs(2));
+    // Keep the same clock tick: freshness requires a successful read.
     let rep = g.e.pass(Mode::Reassert);
     assert!(rep.pending.contains(&"addresses:exec_timeout".to_string()));
     assert_eq!(rep.conditions.redirect_missing, vec!["ipv4", "ipv6"]);
     for d in &rep.conditions.dns_coverage {
-        assert_eq!(d.reason.as_deref(), Some("the gateway's addresses can't be read"));
+        assert_eq!(
+            d.reason.as_deref(),
+            Some("the gateway's addresses can't be read (the last read is 0 s old)")
+        );
     }
     g.b.st().addr_fail = false;
     g.b.advance(Duration::from_secs(10));

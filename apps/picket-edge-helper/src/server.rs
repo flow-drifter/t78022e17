@@ -452,6 +452,22 @@ impl<B: Backend> Server<B> {
         }
     }
 
+    async fn gateway_reply(&self, id: Option<u64>, r: picket_api::gateway::GatewayRequest) -> Vec<u8> {
+        let mode = r.mode;
+        let n = self.shared.gateway.set(r);
+        let s = match self.gateway_settle(n, GATEWAY_SETTLE).await {
+            Some(s) => s,
+            // No pass has checked this request yet: nothing about it is verified.
+            None => picket_api::gateway::GatewayStatus {
+                mode,
+                state: picket_api::gateway::state::UNAVAILABLE.into(),
+                reasons: vec!["the helper hasn't checked this request yet".into()],
+                ..Default::default()
+            },
+        };
+        frame(kind::GATEWAY, id, &s)
+    }
+
     async fn handle(&self, uid: u32, f: &[u8], mailbox: &mut Option<Arc<Mailbox>>) -> Vec<u8> {
         let parsed = {
             // Large frames are decoded at most two at a time; the permit covers the decode only.
@@ -552,21 +568,7 @@ impl<B: Backend> Server<B> {
                     Err(_) => err_frame(id, error_code::INTERNAL, "dump failed"),
                 }
             }
-            Request::Gateway(r) => {
-                let mode = r.mode;
-                let n = self.shared.gateway.set(*r);
-                let s = match self.gateway_settle(n, GATEWAY_SETTLE).await {
-                    Some(s) => s,
-                    // No pass has checked this request yet: nothing about it is verified.
-                    None => picket_api::gateway::GatewayStatus {
-                        mode,
-                        state: picket_api::gateway::state::UNAVAILABLE.into(),
-                        reasons: vec!["the helper hasn't checked this request yet".into()],
-                        ..Default::default()
-                    },
-                };
-                frame(kind::GATEWAY, id, &s)
-            }
+            Request::Gateway(r) => self.gateway_reply(id, *r).await,
             Request::GatewayGrant(g) => {
                 let b = self.b.clone();
                 match tokio::task::spawn_blocking(move || crate::gateway::grant(&*b, &g.entries)).await {

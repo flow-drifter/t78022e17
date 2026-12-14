@@ -52,7 +52,7 @@ export function GatewayPolicy({ edge, site }: { edge: string; site: string }) {
   return <section className="space-y-3 border-t pt-4">
     <h3 className="font-medium">Gateway destination access</h3>
     <p className="text-small">This affects the gateway’s own connections on edge <SafeText>{edge}</SafeText>. Set client access in Networks.</p>
-    {unsupported && <p role="status" className="text-small"><SafeText>{unsupported}</SafeText></p>}
+    {unsupported && <output className="text-small"><SafeText>{unsupported}</SafeText></output>}
     {(!unsupported || report?.state === "unavailable" || report?.state === "off") && <Preflight report={report} />}
     <GatewayEditor key={JSON.stringify([edge, view.revision, view.stored])} edge={edge} view={view}
       unsupported={!!unsupported} ready={report?.state === "monitoring" || report?.state === "enforcing"} />

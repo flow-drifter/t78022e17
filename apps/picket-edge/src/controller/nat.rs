@@ -781,6 +781,21 @@ fn check_only(intent: &NatIntent, own: Option<&Rule>, others: &[&Rule], mut res:
     res
 }
 
+fn next_rule_index(rules: &[Rule]) -> Option<u64> {
+    // Network assigns zero when the index is absent. IPv4 and IPv6
+    // share the site's numbering. Use the complete list read this pass.
+    rules
+        .iter()
+        .try_fold(0_u64, |highest, rule| {
+            let i = match rule.raw.get("rule_index") {
+                None => 0,
+                Some(value) => value.as_u64()?,
+            };
+            Some(highest.max(i))
+        })
+        .and_then(|i| i.checked_add(1))
+}
+
 fn reservation(out: &Outcome, intent: &NatIntent, now: i64) -> NatRule {
     // After a complete list shows no matching rule, resume the same
     // id-less reservation. Never reuse a marker with a known id.
@@ -909,19 +924,7 @@ async fn one(
             (m.clone(), w)
         }
         None => {
-            // Network assigns zero when the index is absent. IPv4 and IPv6
-            // share the site's numbering. Use the complete list read this pass.
-            let Some(index) = rules
-                .iter()
-                .try_fold(0_u64, |highest, rule| {
-                    let i = match rule.raw.get("rule_index") {
-                        None => 0,
-                        Some(value) => value.as_u64()?,
-                    };
-                    Some(highest.max(i))
-                })
-                .and_then(|i| i.checked_add(1))
-            else {
+            let Some(index) = next_rule_index(rules) else {
                 res.state = NatState::Failed;
                 res.error = Some(ControllerError::new(code::INCOMPATIBLE, "invalid NAT rule index"));
                 return res;
