@@ -363,11 +363,13 @@ impl Neighbours {
         self.available.store(true, Relaxed);
         let mut resync = tokio::time::interval_at(tokio::time::Instant::now() + RESYNC, RESYNC);
         let mut last_dump = tokio::time::Instant::now();
+        let mut pending = false;
         loop {
             tokio::select! {
-                () = self.reread.notified() => {
-                    // Asked for: at most one re-read per REREAD_EVERY, the rest coalesce.
-                    tokio::time::sleep_until(last_dump + REREAD_EVERY).await;
+                // Rate-limit full dumps without delaying multicast updates.
+                () = self.reread.notified(), if !pending => pending = true,
+                () = tokio::time::sleep_until(last_dump + REREAD_EVERY), if pending => {
+                    pending = false;
                     self.dump(&handle).await?;
                     last_dump = tokio::time::Instant::now();
                 }
@@ -385,6 +387,7 @@ impl Neighbours {
                     self.apply_on(&changes);
                 }
                 _ = resync.tick() => {
+                    pending = false;
                     self.dump(&handle).await?;
                     last_dump = tokio::time::Instant::now();
                 }

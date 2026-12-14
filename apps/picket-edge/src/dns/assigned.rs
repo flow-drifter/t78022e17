@@ -88,7 +88,13 @@ impl Compiled {
     /// A delegated prefix can change between controller reads. Use only a connected
     /// global IPv6 subnet on a link already identified by one LAN's gateway.
     fn on_links(a: &Assignment, table: &Table) -> Self {
-        let mut compiled = Self::build(a, |ip| table.addrs.get(&ip).copied());
+        let mut compiled = Self::build(a, |ip| {
+            table
+                .addrs
+                .get(&ip)
+                .filter(|_| !table.shared.contains(&ip))
+                .copied()
+        });
         for &(net, link) in &table.nets {
             let IpNet::V6(v6) = net else { continue };
             // Global unicast (2000::/3) on a SLAAC LAN.
