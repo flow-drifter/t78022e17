@@ -1,0 +1,17 @@
+[Unit]
+Description=UniFi gateway egress guard for Picket
+DefaultDependencies=no
+After=local-fs.target
+RequiresMountsFor=/data/picket-unifi-guard
+Before=sysinit.target network-init.service udapi-server.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+Restart=on-failure
+RestartSec=5
+ExecStart=/data/picket-unifi-guard/picket-unifi-guard --config /data/picket-unifi-guard/egress.json apply
+ExecReload=/data/picket-unifi-guard/picket-unifi-guard --config /data/picket-unifi-guard/egress.json apply
+
+[Install]
+WantedBy=sysinit.target

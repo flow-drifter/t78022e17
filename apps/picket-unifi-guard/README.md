@@ -1,0 +1,182 @@
+# Picket UniFi Gateway Egress Guard (`picket-unifi-guard`)
+
+Standalone two-layer egress control for UniFi OS gateways running Picket. It blocks direct
+gateway-originated internet traffic from UniFi services while keeping LAN client forwarding and
+Picket's own upstream access working, without adding UniFi controller API dependencies to Picket.
+
+This crate lives under `apps/picket-unifi-guard/` in the main Cargo workspace with zero internal
+`picket-*` crate dependencies (keeping UniFi hardening decoupled from Picket's core, edge, and
+signed edge release manifest). It compiles to a single `aarch64` binary with zero runtime
+dependencies beyond glibc (`libc.so.6`) and runs only as a boot-time oneshot service plus a brief
+10-minute self-test/repair timer—there is no persistent daemon.
+
+## Architecture (Two Layers)
+
+1. **Layer 1 (Primary) — IPv4 & IPv6 `*raw OUTPUT` chains (`PICKET-EGRESS*`):**
+   - Armed early at boot (`Before=sysinit.target network-init.service udapi-server.service`) and
+     reloaded atomically (chain contents and top-level hook together) via
+     `iptables-restore --noflush` / `ip6tables-restore --noflush`.
+   - `PICKET-EGRESS-BASE`: always permits `lo`, configured LAN interfaces (`br+`), IPv6 link-local
+     (`fe80::/10`, `ff02::/16`), and kernel-only control traffic (`! --uid-owner 0-4294967294`):
+     TCP `! --syn` (e.g. `TCP_TIME_WAIT` RSTs), ICMPv4 (`3, 11, 12`), and ICMPv6 (`1–4`, `133–136`).
+     Userspace raw IP sockets (`root` UID `0`) are still matched by `0-4294967294` and blocked.
+   - `PICKET-EGRESS-SELF`: allows Picket's UID (`picket`, fallback `880`) to reach destinations
+     listed in `picket.allow_v4` / `picket.allow_v6` (defaulting to `["0.0.0.0/0"]` and `["::/0"]`).
+   - `PICKET-EGRESS-UNIFI`: allows only WAN DHCP renewals (`root`), Custom WAN SLA ICMP targets
+     (`root`), pinned NTP servers (`systemd-timesync` UID resolved dynamically from `/etc/passwd`),
+     and optional `extra_allow` entries (either per-user/UID or `"kernel": true` for socketless
+     kernel-originated tunnel packets such as WireGuard, ESP, or GRE).
+   - Default `DROP` (or rate-limited `LOG` + `ACCEPT` when `"mode": "monitor"`). Ordinary routed
+     LAN client traffic traverses `FORWARD` and is untouched by `*raw OUTPUT`; however, gateway-
+     terminated VPN/tunnel outer packets (WireGuard, IPsec ESP, GRE, IPIP) do traverse `OUTPUT` and
+     must be explicitly allowed via `unifi.extra_allow` with `"kernel": true`.
+
+2. **Layer 2 (Backstop, IPv4-only) — Persistent UniFi SNAT + Custom WAN SLA + `*nat POSTROUTING` exemption:**
+   - `provision-unifi` talks to the local UniFi controller with `X-API-KEY` (loopback-only for
+     `http://` or `insecure_tls`, redirects and proxies disabled) to configure:
+     - a Custom ICMP-only WAN SLA profile (replacing UniFi's default DNS/cloud probes),
+     - manual IP-literal NTP servers (so time sync works without gateway DNS), and
+     - managed UniFi Firewall Groups (`Picket Guard - Gateway IPs` for the gateway's own IPv4
+       interface addresses, `Picket Guard - WAN SLA IPs` for WAN SLA ICMP probes, and
+       `Picket Guard - NTP Servers` + `Picket Guard - NTP Port` for UDP/123), referenced by
+       **3 NAT rules per enabled WAN** (Allow SLA and Allow NTP as `MASQUERADE` excludes without
+       a dummy translated IP, plus Block GW as `SNAT` to RFC 5737 `192.0.2.1`; all names ≤ 32
+       chars for the UniFi UI). Because every rule matches only the gateway-IP group (never `!LAN`
+       or unscoped `Any`), forwarded client traffic on any existing or future VLAN, guest network,
+       or VPN is never affected, and rule count stays constant regardless of VLAN, WAN SLA, or NTP
+       target count.
+   - `apply` installs `PICKET-EGRESS-NAT` at IPv4 `*nat POSTROUTING 1` so Picket's UID masquerades
+     out WAN and root's DHCPv4 renewals (`68 -> 67`) bypass the SNAT backstop (while skipping `lo`
+     and `lan_interfaces`).
+   - `check --repair` also monitors local gateway IPv4 addresses against the active kernel SNAT
+     ipset/rules: on steady state it makes zero UniFi API calls, and if DHCP rotates a WAN IP or a
+     new VLAN gateway IP appears, it automatically updates the `Gateway IPs` Address Group in place
+     (when `backstop.gateway_ips` is pinned to a non-empty list, auto-discovery is disabled and
+     operators must update that list and re-run `provision-unifi`).
+   - Layer 2 is **IPv4-only**; IPv6 enforcement relies on Layer 1 (`ip6tables *raw OUTPUT`).
+
+3. **Health Status Drop-in (Optional Picket Ops Alerts):**
+   - Each `check` run atomically writes `/run/picket-health/picket-unifi-guard.json` (`0644`),
+     recording `status` (`ok`, `repaired`, or `failed`), timestamps, and any failures or repaired
+     drift.
+   - If `picket-edge` is installed, its generic external health watcher reads `/run/picket-health/*.json`
+     and surfaces failures, stale checks, or hook repairs as native Picket System Health alerts
+     (`edge_external_health_failed`, `edge_external_health_repaired`). When `picket-unifi-guard`
+     is not installed or uninstalled, no file is present and Picket stays quiet.
+
+## Known Limitations
+
+- **`AF_PACKET` raw sockets:** Link-layer `AF_PACKET` sockets bypass Linux netfilter `OUTPUT`
+  hooks completely. Blocking them requires removing `CAP_NET_RAW` or running a separate firewall
+  outside the gateway.
+- **Layer 2 SNAT semantics:** If Layer 1 `*raw OUTPUT` were ever absent, Layer 2 SNAT rewrites the
+  source IP to `192.0.2.1`, which breaks TCP handshakes and drops all replies, but the first
+  outbound packet still leaves the WAN interface (one-way UDP payloads could leave without a reply).
+  Layer 1 `*raw OUTPUT` is the primary control that prevents any packet from leaving; Layer 2 is a
+  persistent defense-in-depth backstop.
+- **Dynamic WAN IP rotation:** Layer 1 (`*raw OUTPUT`) blocks gateway egress by Linux UID and is
+  unaffected by DHCP WAN IP changes. For Layer 2 SNAT, `check --repair` automatically refreshes
+  UniFi's source-IP SNAT rules on its 10-minute cycle if the gateway's WAN IP changes (provided
+  `backstop.api_key_file` remains readable on the gateway).
+
+## Building
+
+Host tests and lint:
+
+```sh
+cargo fmt --all --check
+cargo clippy -p picket-unifi-guard --all-targets --locked -- -D warnings
+cargo test -p picket-unifi-guard --locked
+```
+
+Cross-compile for a UniFi OS `aarch64` gateway (Debian 13 / glibc 2.41):
+
+```sh
+cargo zigbuild -p picket-unifi-guard --release --locked --target aarch64-unknown-linux-gnu.2.41
+```
+
+## Installing on a UniFi OS Gateway
+
+Copy the built `picket-unifi-guard` binary to the gateway and run:
+
+```sh
+./picket-unifi-guard install
+```
+
+This installs `/data/picket-unifi-guard/picket-unifi-guard`, creates
+`/data/picket-unifi-guard/egress.json` (preserving any existing file), writes systemd units into
+`/etc/systemd/system/`, and enables `picket-unifi-guard.service` and
+`picket-unifi-guard-check.timer`.
+
+1. Store a local UniFi admin API key (only needed for `provision-unifi`):
+
+   ```sh
+   install -m 600 /dev/null /data/picket-unifi-guard/unifi-api-key
+   # write your local UniFi API key into /data/picket-unifi-guard/unifi-api-key
+   ```
+
+2. Review `/data/picket-unifi-guard/egress.json` (`"mode": "monitor"` for a count/log trial, or
+   `"mode": "enforce"`). For a true count/log-only monitor trial, also set
+   `"backstop": { "enabled": false }` (stopping `picket-unifi-guard-check.timer` and
+   `picket-unifi-guard-check.service` first if Layer 2 SNAT was previously provisioned, running
+   `unprovision-unifi`, then restarting `picket-unifi-guard-check.timer`), because Layer 2 SNAT
+   operates independently of Layer 1 `mode`.
+
+   Example tightened `picket.allow_v4` and kernel WireGuard / IPsec `unifi.extra_allow`:
+
+   ```json
+   "picket": {
+     "user": "picket",
+     "fallback_uid": 880,
+     "allow_v4": ["tcp:198.51.100.10/32:8443", "udp:1.1.1.1/32:53"],
+     "allow_v6": ["tcp:[2001:db8::10/128]:443"]
+   },
+   "unifi": {
+     "extra_allow": [
+       { "kernel": true, "proto": "udp", "dst": "198.51.100.20/32", "dport": 51820, "comment": "wg-peer" },
+       { "kernel": true, "proto": "esp", "dst": "198.51.100.21/32", "comment": "ipsec-esp" },
+       { "user": "root", "proto": "udp", "dst": "198.51.100.21/32", "dport": 500, "comment": "ipsec-ike" }
+     ]
+   }
+   ```
+
+3. Provision in zero-outage order (SLA & NTP first, then Layer 1 + `PICKET-EGRESS-NAT`, then
+   Layer 2 SNAT backstop):
+
+   ```sh
+   /data/picket-unifi-guard/picket-unifi-guard provision-unifi --prep-only
+   systemctl start picket-unifi-guard.service
+   /data/picket-unifi-guard/picket-unifi-guard provision-unifi --dry-run
+   /data/picket-unifi-guard/picket-unifi-guard provision-unifi
+   systemctl start picket-unifi-guard-check.timer
+   ```
+
+4. Verify active chains, routes, and run the non-Picket outbound leak self-test:
+
+   ```sh
+   /data/picket-unifi-guard/picket-unifi-guard status
+   /data/picket-unifi-guard/picket-unifi-guard check
+   ```
+
+5. Reload atomically after editing `/data/picket-unifi-guard/egress.json`:
+
+   ```sh
+   systemctl reload picket-unifi-guard.service
+   ```
+
+   If disabling `backstop.enabled`, run `provision-unifi` first to delete the UniFi SNAT rules, then
+   reload `picket-unifi-guard.service` (until the UniFi SNAT rules are gone, `apply` keeps
+   `PICKET-EGRESS-NAT` active so Picket is never blackholed).
+
+## Rollback / Removal
+
+Use `uninstall` (not plain `remove`) to disable the periodic timer and stop any in-flight
+`check --repair` run; plain `remove` only clears active iptables chains until the next 10-minute
+timer tick re-applies them. Stop the check timer first so it cannot re-provision Layer 2 SNAT
+between `unprovision-unifi` and `uninstall`:
+
+```sh
+systemctl stop picket-unifi-guard-check.timer picket-unifi-guard-check.service
+/data/picket-unifi-guard/picket-unifi-guard unprovision-unifi --restore-ntp
+/data/picket-unifi-guard/picket-unifi-guard uninstall
+```

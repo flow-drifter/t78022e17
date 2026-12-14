@@ -845,6 +845,52 @@ fn units_added_removed_edited_and_install_sections_changed() {
 }
 
 #[test]
+fn update_preserves_picket_unifi_guard_units() {
+    let w = installed();
+    w.write_unit(
+        "picket-unifi-guard.service",
+        "[Service]\nExecStart=/data/picket-unifi-guard/picket-unifi-guard apply\n",
+    );
+    w.write_unit(
+        "picket-unifi-guard-check.service",
+        "[Service]\nExecStart=/data/picket-unifi-guard/picket-unifi-guard check --repair\n",
+    );
+    w.write_unit(
+        "picket-unifi-guard-check.timer",
+        "[Timer]\nOnUnitActiveSec=10min\n[Install]\nWantedBy=timers.target\n",
+    );
+    w.sys.systemctl(&["daemon-reload"]).unwrap();
+    w.sys
+        .systemctl(&["enable", "picket-unifi-guard.service"])
+        .unwrap();
+    w.sys.systemctl(&["start", "picket-unifi-guard.service"]).unwrap();
+    w.sys
+        .systemctl(&["enable", "picket-unifi-guard-check.timer"])
+        .unwrap();
+    w.sys
+        .systemctl(&["start", "picket-unifi-guard-check.timer"])
+        .unwrap();
+    w.sys.clear_calls();
+
+    let units = reshaped_units(&w);
+    w.release("1.5.0", Some(units));
+    w.pending("1.5.0", None, false);
+    let r = result(w.update());
+    assert_eq!(r.outcome, Outcome::Ok, "{r:?}");
+
+    assert!(w.exists("/etc/systemd/system/picket-unifi-guard.service"));
+    assert!(w.exists("/etc/systemd/system/picket-unifi-guard-check.service"));
+    assert!(w.exists("/etc/systemd/system/picket-unifi-guard-check.timer"));
+    assert_eq!(w.sys.state("picket-unifi-guard.service"), "active");
+    assert_eq!(w.sys.state("picket-unifi-guard-check.timer"), "active");
+    assert!(
+        !w.sys.calls().iter().any(|c| c.contains("picket-unifi-guard")),
+        "edge update must never touch picket-unifi-guard units: {:?}",
+        w.sys.calls()
+    );
+}
+
+#[test]
 fn rollback_restores_units_byte_for_byte() {
     let w = installed();
     with_old_timer(&w);

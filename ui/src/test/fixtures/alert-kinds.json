@@ -1041,6 +1041,56 @@
   "keeps_evidence": false
  },
  {
+  "kind": "edge_external_health_failed",
+  "title": "External health check failed",
+  "description": "A local health check drop-in reported a failure, became stale, or could not be read on an edge.",
+  "area": "health",
+  "type": "operational",
+  "delay": {
+   "applicable": true,
+   "default_s": 0,
+   "effective_s": 0,
+   "overridden": false,
+   "min_s": 0,
+   "max_s": 604800,
+   "measures": "How long the edge must report the condition, counted from when it began on the edge, before the alert is raised.",
+   "reason": null
+  },
+  "boundary": null,
+  "resolves": {
+   "how": "condition",
+   "condition": "external_health_failed",
+   "when": "Resolved when the edge's hello or heartbeat no longer reports the condition."
+  },
+  "from_query_records": false,
+  "keeps_evidence": false
+ },
+ {
+  "kind": "edge_external_health_repaired",
+  "title": "External health check repaired drift",
+  "description": "A local health check drop-in on an edge detected drift and automatically repaired it.",
+  "area": "health",
+  "type": "operational",
+  "delay": {
+   "applicable": true,
+   "default_s": 0,
+   "effective_s": 0,
+   "overridden": false,
+   "min_s": 0,
+   "max_s": 604800,
+   "measures": "How long the edge must report the condition, counted from when it began on the edge, before the alert is raised.",
+   "reason": null
+  },
+  "boundary": null,
+  "resolves": {
+   "how": "condition",
+   "condition": "external_health_repaired",
+   "when": "Resolved when the edge's hello or heartbeat no longer reports the condition."
+  },
+  "from_query_records": false,
+  "keeps_evidence": false
+ },
+ {
   "kind": "proxy_unreachable",
   "title": "Core can't reach a proxy",
   "description": "A connection core's resolver, the cross-check, the DNSSEC audit or a dns lookup provider opened through a proxy couldn't reach or verify the proxy itself, so it failed; nothing connects directly instead.",

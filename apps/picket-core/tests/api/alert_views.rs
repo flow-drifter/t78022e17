@@ -200,9 +200,10 @@ async fn alert_kinds_say_which_delays_apply_and_settings_refuse_the_rest() {
         .filter(|v| v["delay"]["applicable"] == true)
         .map(|v| v["kind"].as_str().unwrap())
         .collect();
-    // #122 added `edge_secrets_unavailable`, #56 `edge_oom_killed` (raised at once by default)
-    // #248 `edge_diag_off_ssd` and `edge_spool_off_ssd`, and #66 `edge_proxy_unreachable`.
-    assert_eq!(applicable.len(), 30, "{applicable:?}");
+    // #122 added `edge_secrets_unavailable`, #56 `edge_oom_killed` (raised at once by default),
+    // #248 `edge_diag_off_ssd` and `edge_spool_off_ssd`, #66 `edge_proxy_unreachable`, and
+    // #735 `edge_external_health_failed` and `edge_external_health_repaired` (raised at once).
+    assert_eq!(applicable.len(), 32, "{applicable:?}");
     let off = by("edge_offline");
     assert_eq!(off["area"], "health");
     assert_eq!(off["type"], "operational");

@@ -110,6 +110,8 @@ delayed_kinds! {
     // A proxy a route names can't be reached from the edge (#66): a connection the proxy drops
     // once raises nothing, a wrong `reachable_from` holds it.
     EDGE_PROXY_UNREACHABLE = "edge_proxy_unreachable", 60, EDGE_CONDITION;
+    EDGE_EXTERNAL_HEALTH_FAILED = "edge_external_health_failed", 0, EDGE_CONDITION;
+    EDGE_EXTERNAL_HEALTH_REPAIRED = "edge_external_health_repaired", 0, EDGE_CONDITION;
     UPSTREAM_INVALID_SPIKE = "upstream_invalid_spike", 300,
         "How long an edge's heartbeats must keep showing more than 1 % of its upstream answers invalid, counted from the first \
          such heartbeat, before the alert is raised.";
@@ -730,6 +732,26 @@ pub const KINDS: &[KindDef] = &[
         "An edge can't connect to a proxy its upstream groups or lookup providers route through, so they fail there; nothing connects directly instead. A wrong reachable_from on the proxy shows here.",
         Waits(delayed::EDGE_PROXY_UNREACHABLE),
         edge("proxy_unreachable"),
+        NotRaised,
+    ),
+    k(
+        "edge_external_health_failed",
+        O,
+        H,
+        "External health check failed",
+        "A local health check drop-in reported a failure, became stale, or could not be read on an edge.",
+        Waits(delayed::EDGE_EXTERNAL_HEALTH_FAILED),
+        edge("external_health_failed"),
+        NotRaised,
+    ),
+    k(
+        "edge_external_health_repaired",
+        O,
+        H,
+        "External health check repaired drift",
+        "A local health check drop-in on an edge detected drift and automatically repaired it.",
+        Waits(delayed::EDGE_EXTERNAL_HEALTH_REPAIRED),
+        edge("external_health_repaired"),
         NotRaised,
     ),
     k(
@@ -1371,10 +1393,11 @@ mod tests {
         // #127: the 14 kinds with a stated default and the 10 that default to at once, #160's
         // `lanca_listener_other_root` (10 min), #122's `edge_secrets_unavailable` and #56's
         // `edge_oom_killed` (at once), #248's `edge_diag_off_ssd` and `edge_spool_off_ssd`
-        // (10 min), #66's `edge_proxy_unreachable` (1 min).
+        // (10 min), #66's `edge_proxy_unreachable` (1 min), plus `edge_external_health_failed`
+        // and `edge_external_health_repaired` (at once).
         let (stated, immediate): (Vec<&Delayed>, Vec<&Delayed>) =
             delayed::ALL.iter().partition(|w| w.default_s() > 0);
-        assert_eq!((stated.len(), immediate.len()), (18, 12));
+        assert_eq!((stated.len(), immediate.len()), (18, 14));
     }
 
     /// A kind resolves by its condition exactly when an edge's condition or core's watch raises

@@ -90,6 +90,8 @@ pub struct Tuning {
     pub storage: crate::storage::StorageTuning,
     /// The check for UniFi features that fight Picket (edge-unifi.md §7).
     pub unifi: crate::unifi::UnifiTuning,
+    /// Local external health drop-in directory (`/run/picket-health`).
+    pub external_health: crate::external_health::ExternalHealthTuning,
     /// Send this process's diagnostics to the SSD while it passes ([`crate::diag_log`]): the
     /// service sets it; tests leave it off, the destination being process-wide.
     pub diag_on_ssd: bool,
@@ -118,6 +120,7 @@ impl Default for Tuning {
             firewall: Default::default(),
             storage: Default::default(),
             unifi: Default::default(),
+            external_health: Default::default(),
             diag_on_ssd: false,
         }
     }
@@ -560,6 +563,14 @@ async fn finish_start(prepared: PreparedStart) -> Result<Running> {
             let t = tuning.unifi.clone();
             sup.spawn("unifi-check", Kind::Background, move || {
                 crate::unifi::run(Arc::clone(&c), t.clone())
+            });
+        }
+        {
+            let c = Arc::clone(&edge.conditions);
+            let clk = Arc::clone(&edge.clock);
+            let t = tuning.external_health.clone();
+            sup.spawn("external-health", Kind::Background, move || {
+                crate::external_health::run(Arc::clone(&c), Arc::clone(&clk), t.clone())
             });
         }
         let e = Arc::clone(&edge);

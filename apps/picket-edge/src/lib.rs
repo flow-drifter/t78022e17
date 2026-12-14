@@ -35,6 +35,7 @@ pub mod diag_read;
 pub mod diag_relay;
 pub mod dns;
 pub mod edge;
+pub mod external_health;
 pub mod firewall;
 pub mod firmware;
 pub mod fsutil;

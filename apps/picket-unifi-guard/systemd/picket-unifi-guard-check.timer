@@ -1,0 +1,11 @@
+[Unit]
+Description=Periodic UniFi gateway egress leak self-test and repair
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=10min
+RandomizedDelaySec=30s
+Persistent=false
+
+[Install]
+WantedBy=timers.target
