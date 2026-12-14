@@ -121,6 +121,34 @@ pub fn read_api_key(path: &Path) -> Result<String> {
     Ok(key)
 }
 
+pub struct ControllerLock(
+    #[expect(dead_code, reason = "RAII guard keeping OS flock held until drop")] fs::File,
+);
+
+/// Acquires an exclusive advisory lock alongside `prior_state_path` so concurrent runs of
+/// `provision-unifi`, `unprovision-unifi`, `check --repair`, and `watch` never race on controller
+/// updates or `prior-unifi-state.json`.
+pub fn acquire_controller_lock(prior_state_path: &Path) -> Result<ControllerLock> {
+    let lock_path = prior_state_path.with_extension("lock");
+    if let Some(parent) = lock_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent).with_context(|| format!("cannot create {}", parent.display()))?;
+    }
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&lock_path)
+        .with_context(|| format!("cannot open controller lock {}", lock_path.display()))?;
+    file.set_permissions(fs::Permissions::from_mode(0o600))
+        .with_context(|| format!("cannot chmod controller lock {}", lock_path.display()))?;
+    file.lock()
+        .with_context(|| format!("cannot acquire exclusive lock on {}", lock_path.display()))?;
+    Ok(ControllerLock(file))
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PriorUnifiState {
     #[serde(default)]
@@ -1310,6 +1338,61 @@ fn reconcile_nat_backstop(
     Ok(())
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GroupSyncOutcome {
+    UpToDate,
+    Updated,
+    GroupMissing,
+}
+
+/// Refreshes only the managed `Gateway IPs` UniFi Address Group in place when it already exists.
+/// Unlike `provision_unifi`, this never creates missing NAT rules, WAN SLAs, or NTP settings, so
+/// an event-driven watcher can safely sync DHCP WAN / VLAN IP changes without undoing
+/// `unprovision-unifi` or touching unrelated controller state.
+pub fn sync_gateway_ip_group(
+    cfg: &GuardConfig,
+    client: &mut dyn UnifiTransport,
+    local_gateway_ips: &[Ipv4Addr],
+) -> Result<GroupSyncOutcome> {
+    let site = &cfg.backstop.site;
+    let nc_endpoint = format!("/proxy/network/api/s/{site}/rest/networkconf");
+    let nc_resp = client.request("GET", &nc_endpoint, None)?;
+    let networkconfs = expect_data_array(&nc_resp, &nc_endpoint)?;
+    let selected = select_wans_and_gateway_ips(cfg, networkconfs, local_gateway_ips)?;
+
+    let existing_groups = list_firewall_groups(site, client)?;
+    let group_name = gateway_ip_group_name(&cfg.backstop.rule_prefix);
+    let Some(cur) = find_firewall_group(&existing_groups, &group_name, "address-group") else {
+        return Ok(GroupSyncOutcome::GroupMissing);
+    };
+    let id = cur
+        .get("_id")
+        .and_then(Value::as_str)
+        .context("existing firewallgroup missing _id")?;
+    let desired_members: Vec<String> = selected.gateway_ips.iter().map(ToString::to_string).collect();
+    let cur_members: BTreeSet<&str> = cur
+        .get("group_members")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect();
+    let des_members: BTreeSet<&str> = desired_members.iter().map(String::as_str).collect();
+    if cur_members == des_members {
+        return Ok(GroupSyncOutcome::UpToDate);
+    }
+
+    let endpoint = format!("/proxy/network/api/s/{site}/rest/firewallgroup/{id}");
+    let payload = json!({
+        "name": group_name,
+        "group_type": "address-group",
+        "group_members": desired_members,
+    });
+    let _ = client.request("PUT", &endpoint, Some(&payload))?;
+    println!("Updated UniFi Firewall Group '{group_name}' ({id}) with {desired_members:?}.");
+    Ok(GroupSyncOutcome::Updated)
+}
+
 pub fn provision_unifi(
     cfg: &GuardConfig,
     client: &mut dyn UnifiTransport,
@@ -2105,5 +2188,75 @@ mod tests {
         // Unexpected API JSON shape must fail loudly instead of reporting 0 deleted
         fake.malformed_nat_response = true;
         assert!(unprovision_unifi(&cfg, &mut fake, false, None).is_err());
+    }
+
+    #[test]
+    fn sync_gateway_ip_group_updates_in_place_and_never_provisions_when_absent() {
+        let cfg = parse_config_str("{}").unwrap();
+        let ncs = vec![
+            json!({"_id": "wan-1", "name": "WAN1", "purpose": "wan", "enabled": true, "wan_sla": ""}),
+            json!({"_id": "lan-1", "name": "Default", "purpose": "corporate", "ip_subnet": "198.51.100.1/24"}),
+        ];
+        let local_v1 = [Ipv4Addr::new(203, 0, 113, 10), Ipv4Addr::new(198, 51, 100, 1)];
+        let mut fake = FakeUnifi::new(ncs, vec![]);
+
+        // Before provisioning (or after unprovision-unifi), sync must return GroupMissing with zero writes.
+        assert_eq!(
+            sync_gateway_ip_group(&cfg, &mut fake, &local_v1).unwrap(),
+            GroupSyncOutcome::GroupMissing
+        );
+        assert!(fake.calls.iter().all(|(m, _)| m == "GET"));
+        assert!(fake.nat_rules.is_empty());
+        assert!(fake.firewall_groups.is_empty());
+
+        // After provisioning, unchanged IPs return UpToDate with zero writes.
+        provision_unifi(&cfg, &mut fake, ready_opts(), &local_v1, None).unwrap();
+        fake.calls.clear();
+        assert_eq!(
+            sync_gateway_ip_group(&cfg, &mut fake, &local_v1).unwrap(),
+            GroupSyncOutcome::UpToDate
+        );
+        assert!(fake.calls.iter().all(|(m, _)| m == "GET"));
+
+        // Rotating WAN IP + adding a new VLAN gateway IP updates ONLY the Gateway IPs group in place.
+        let local_v2 = [
+            Ipv4Addr::new(203, 0, 113, 25),
+            Ipv4Addr::new(198, 51, 100, 1),
+            Ipv4Addr::new(198, 51, 100, 99),
+        ];
+        fake.calls.clear();
+        assert_eq!(
+            sync_gateway_ip_group(&cfg, &mut fake, &local_v2).unwrap(),
+            GroupSyncOutcome::Updated
+        );
+        assert_eq!(
+            fake.calls
+                .iter()
+                .filter(|(m, _)| m != "GET")
+                .map(|(m, p)| (m.as_str(), p.contains("/rest/firewallgroup/")))
+                .collect::<Vec<_>>(),
+            vec![("PUT", true)]
+        );
+        let gw_members: BTreeSet<&str> = fake
+            .firewall_groups
+            .iter()
+            .find(|g| g["name"] == "Picket Guard - Gateway IPs")
+            .unwrap()["group_members"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert_eq!(
+            gw_members,
+            BTreeSet::from(["203.0.113.25", "198.51.100.1", "198.51.100.99"])
+        );
+
+        // Advisory lock helper acquires and drops cleanly
+        let tmp = tempfile::tempdir().unwrap();
+        let state_path = tmp.path().join("prior-unifi-state.json");
+        let lock = acquire_controller_lock(&state_path).unwrap();
+        drop(lock);
+        let _lock2 = acquire_controller_lock(&state_path).unwrap();
     }
 }

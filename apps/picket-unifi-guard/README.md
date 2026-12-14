@@ -7,8 +7,9 @@ Picket's own upstream access working, without adding UniFi controller API depend
 This crate lives under `apps/picket-unifi-guard/` in the main Cargo workspace with zero internal
 `picket-*` crate dependencies (keeping UniFi hardening decoupled from Picket's core, edge, and
 signed edge release manifest). It compiles to a single `aarch64` binary with zero runtime
-dependencies beyond glibc (`libc.so.6`) and runs only as a boot-time oneshot service plus a brief
-10-minute self-test/repair timer—there is no persistent daemon.
+dependencies beyond glibc (`libc.so.6`) and runs as a boot-time oneshot service, a 10-minute
+self-test/repair timer, and a lightweight event-driven IPv4 address watcher (`watch`) that keeps
+UniFi's `Gateway IPs` group in sync on DHCP WAN IP or VLAN changes without polling.
 
 ## Architecture (Two Layers)
 
@@ -48,11 +49,16 @@ dependencies beyond glibc (`libc.so.6`) and runs only as a boot-time oneshot ser
    - `apply` installs `PICKET-EGRESS-NAT` at IPv4 `*nat POSTROUTING 1` so Picket's UID masquerades
      out WAN and root's DHCPv4 renewals (`68 -> 67`) bypass the SNAT backstop (while skipping `lo`
      and `lan_interfaces`).
+   - `watch` (`picket-unifi-guard-watch.service`) listens to Linux IPv4 address events via
+     `ip -4 monitor address` (netlink `RTMGRP_IPV4_IFADDR`), debounces bursts (5s default, 20s cap),
+     and updates only `Picket Guard - Gateway IPs` in place when local gateway IPv4 addresses
+     change—making zero UniFi API calls on unchanged DHCP renewals and never creating NAT rules if
+     Layer 2 is unprovisioned.
    - `check --repair` also monitors local gateway IPv4 addresses against the active kernel SNAT
-     ipset/rules: on steady state it makes zero UniFi API calls, and if DHCP rotates a WAN IP or a
-     new VLAN gateway IP appears, it automatically updates the `Gateway IPs` Address Group in place
-     (when `backstop.gateway_ips` is pinned to a non-empty list, auto-discovery is disabled and
-     operators must update that list and re-run `provision-unifi`).
+     ipset/rules as a periodic fallback: on steady state it makes zero UniFi API calls, and if
+     drift occurs it updates the `Gateway IPs` Address Group in place (when `backstop.gateway_ips`
+     is pinned to a non-empty list, auto-discovery is disabled in both `watch` and `check --repair`,
+     and operators must update that list and re-run `provision-unifi`).
    - Layer 2 is **IPv4-only**; IPv6 enforcement relies on Layer 1 (`ip6tables *raw OUTPUT`).
 
 3. **Health Status Drop-in (Optional Picket Ops Alerts):**
@@ -75,9 +81,11 @@ dependencies beyond glibc (`libc.so.6`) and runs only as a boot-time oneshot ser
   Layer 1 `*raw OUTPUT` is the primary control that prevents any packet from leaving; Layer 2 is a
   persistent defense-in-depth backstop.
 - **Dynamic WAN IP rotation:** Layer 1 (`*raw OUTPUT`) blocks gateway egress by Linux UID and is
-  unaffected by DHCP WAN IP changes. For Layer 2 SNAT, `check --repair` automatically refreshes
-  UniFi's source-IP SNAT rules on its 10-minute cycle if the gateway's WAN IP changes (provided
-  `backstop.api_key_file` remains readable on the gateway).
+  unaffected by DHCP WAN IP changes. For Layer 2 SNAT, `picket-unifi-guard-watch.service` reacts to
+  Linux IPv4 address events within seconds (5s debounce + ~4–10s UniFi ipset reload) to update
+  `Picket Guard - Gateway IPs` in place, with the 10-minute `check --repair` timer as a periodic
+  fallback (provided `backstop.api_key_file` remains readable on the gateway and
+  `backstop.gateway_ips` is not pinned).
 
 ## Building
 
@@ -105,8 +113,8 @@ Copy the built `picket-unifi-guard` binary to the gateway and run:
 
 This installs `/data/picket-unifi-guard/picket-unifi-guard`, creates
 `/data/picket-unifi-guard/egress.json` (preserving any existing file), writes systemd units into
-`/etc/systemd/system/`, and enables `picket-unifi-guard.service` and
-`picket-unifi-guard-check.timer`.
+`/etc/systemd/system/`, and enables `picket-unifi-guard.service`,
+`picket-unifi-guard-check.timer`, and `picket-unifi-guard-watch.service`.
 
 1. Store a local UniFi admin API key (only needed for `provision-unifi`):
 
@@ -117,9 +125,10 @@ This installs `/data/picket-unifi-guard/picket-unifi-guard`, creates
 
 2. Review `/data/picket-unifi-guard/egress.json` (`"mode": "monitor"` for a count/log trial, or
    `"mode": "enforce"`). For a true count/log-only monitor trial, also set
-   `"backstop": { "enabled": false }` (stopping `picket-unifi-guard-check.timer` and
-   `picket-unifi-guard-check.service` first if Layer 2 SNAT was previously provisioned, running
-   `unprovision-unifi`, then restarting `picket-unifi-guard-check.timer`), because Layer 2 SNAT
+   `"backstop": { "enabled": false }` (stopping `picket-unifi-guard-check.timer`,
+   `picket-unifi-guard-check.service`, and `picket-unifi-guard-watch.service` first if Layer 2 SNAT
+   was previously provisioned, running `unprovision-unifi`, then restarting
+   `picket-unifi-guard-check.timer` and `picket-unifi-guard-watch.service`), because Layer 2 SNAT
    operates independently of Layer 1 `mode`.
 
    Example tightened `picket.allow_v4` and kernel WireGuard / IPsec `unifi.extra_allow`:
@@ -148,7 +157,7 @@ This installs `/data/picket-unifi-guard/picket-unifi-guard`, creates
    systemctl start picket-unifi-guard.service
    /data/picket-unifi-guard/picket-unifi-guard provision-unifi --dry-run
    /data/picket-unifi-guard/picket-unifi-guard provision-unifi
-   systemctl start picket-unifi-guard-check.timer
+   systemctl start picket-unifi-guard-check.timer picket-unifi-guard-watch.service
    ```
 
 4. Verify active chains, routes, and run the non-Picket outbound leak self-test:
@@ -176,7 +185,7 @@ timer tick re-applies them. Stop the check timer first so it cannot re-provision
 between `unprovision-unifi` and `uninstall`:
 
 ```sh
-systemctl stop picket-unifi-guard-check.timer picket-unifi-guard-check.service
+systemctl stop picket-unifi-guard-check.timer picket-unifi-guard-check.service picket-unifi-guard-watch.service
 /data/picket-unifi-guard/picket-unifi-guard unprovision-unifi --restore-ntp
 /data/picket-unifi-guard/picket-unifi-guard uninstall
 ```

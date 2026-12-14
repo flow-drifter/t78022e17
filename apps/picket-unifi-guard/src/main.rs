@@ -3,9 +3,11 @@ mod config;
 mod install;
 mod iptables;
 mod unifi;
+mod watch;
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::time::Duration;
 
 use anyhow::Result;
 use clap::{Parser, Subcommand};
@@ -22,7 +24,11 @@ use crate::install::{run_install, run_uninstall};
 use crate::iptables::{
     apply_rules, detect_local_gateway_ipv4s, nat_exemption_active, print_status, remove_rules,
 };
-use crate::unifi::{HttpUnifiClient, ProvisionOptions, provision_unifi, read_api_key, unprovision_unifi};
+use crate::unifi::{
+    HttpUnifiClient, ProvisionOptions, acquire_controller_lock, provision_unifi, read_api_key,
+    unprovision_unifi,
+};
+use crate::watch::{DEFAULT_DEBOUNCE_SECS, run_watch};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -83,6 +89,16 @@ enum Commands {
         /// Also restore prior UniFi NTP settings (or "auto" if no prior state was recorded).
         #[arg(long)]
         restore_ntp: bool,
+    },
+    /// Watch Linux IPv4 address changes and refresh UniFi's Gateway IPs group in place.
+    Watch {
+        /// Debounce window in seconds after an IPv4 address event (1-300).
+        #[arg(
+            long,
+            default_value_t = DEFAULT_DEBOUNCE_SECS,
+            value_parser = clap::value_parser!(u64).range(1..=300)
+        )]
+        debounce_secs: u64,
     },
     /// Install binary, default config, and systemd units on the gateway.
     Install {
@@ -242,6 +258,11 @@ fn cmd_provision_unifi(
         force_recreate: false,
     };
     let prior_path = prior_state_path_for(config_path);
+    let _lock = if dry_run {
+        None
+    } else {
+        Some(acquire_controller_lock(&prior_path)?)
+    };
     provision_unifi(&cfg, &mut client, opts, &local_gateway_ips, Some(&prior_path))?;
     Ok(true)
 }
@@ -256,6 +277,7 @@ fn cmd_unprovision_unifi(
     let api_key = read_api_key(&key_path)?;
     let mut client = HttpUnifiClient::new(&cfg.backstop.controller_url, api_key, cfg.backstop.insecure_tls)?;
     let prior_path = prior_state_path_for(config_path);
+    let _lock = acquire_controller_lock(&prior_path)?;
     unprovision_unifi(&cfg, &mut client, restore_ntp, Some(&prior_path))?;
     Ok(true)
 }
@@ -327,6 +349,11 @@ fn run(cli: Cli) -> Result<bool> {
             api_key_file,
             restore_ntp,
         } => cmd_unprovision_unifi(&cli.config, api_key_file, restore_ntp),
+        Commands::Watch { debounce_secs } => {
+            let prior_path = prior_state_path_for(&cli.config);
+            run_watch(&cli.config, &prior_path, Duration::from_secs(debounce_secs))?;
+            Ok(true)
+        }
     }
 }
 

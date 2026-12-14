@@ -19,7 +19,9 @@ use crate::config::{
 use crate::iptables::{
     active_backstop_snat_sources, apply_rules, detect_local_gateway_ipv4s, verify_applied_rules,
 };
-use crate::unifi::{HttpUnifiClient, ProvisionOptions, provision_unifi, read_api_key};
+use crate::unifi::{
+    HttpUnifiClient, ProvisionOptions, acquire_controller_lock, provision_unifi, read_api_key,
+};
 
 pub const HEALTH_STATUS_VERSION: u32 = 1;
 pub const HEALTH_CHECK_NAME: &str = "picket-unifi-guard";
@@ -569,7 +571,9 @@ fn refresh_backstop_snat(
         nat_exemption_ready,
         force_recreate: true,
     };
+    let lock = acquire_controller_lock(prior_state_path)?;
     provision_unifi(cfg, &mut client, opts, local_ips, Some(prior_state_path))?;
+    drop(lock);
 
     // UniFi's udapi-server reloads iptables/ipsets asynchronously (~4-10s).
     let mut still_missing: Vec<Ipv4Addr> = desired_set.iter().copied().collect();
