@@ -293,6 +293,114 @@ fn next_free_index(used: &mut BTreeSet<i64>, start: i64) -> i64 {
     idx
 }
 
+fn gateway_src_filter(gw_ip: Ipv4Addr) -> Value {
+    json!({
+        "filter_type": "ADDRESS_AND_PORT",
+        "address": gw_ip.to_string(),
+        "invert_address": false,
+    })
+}
+
+fn push_gateway_excludes(
+    cfg: &GuardConfig,
+    wan_id: &str,
+    wan_label: &str,
+    gw_ip: Ipv4Addr,
+    used_indices: &mut BTreeSet<i64>,
+    excludes: &mut Vec<Value>,
+    max_exclude_index: &mut i64,
+) {
+    let prefix = &cfg.backstop.rule_prefix;
+    let bh_v4 = cfg.backstop.blackhole_ipv4.to_string();
+    let src_filter = gateway_src_filter(gw_ip);
+
+    for ip in &cfg.unifi.wan_sla_icmp {
+        let IpAddr::V4(v4) = ip else { continue };
+        let idx = next_free_index(used_indices, 1);
+        *max_exclude_index = (*max_exclude_index).max(idx);
+        excludes.push(json!({
+            "type": "SNAT",
+            "enabled": true,
+            "description": format!("{prefix} - Exclude WAN SLA ICMP ({gw_ip} -> {v4}) [{wan_label}]"),
+            "rule_index": idx,
+            "ip_address": bh_v4,
+            "protocol": "icmp",
+            "logging": false,
+            "exclude": true,
+            "ip_version": "IPV4",
+            "out_interface": wan_id,
+            "source_filter": src_filter,
+            "destination_filter": {
+                "filter_type": "ADDRESS_AND_PORT",
+                "address": v4.to_string(),
+                "invert_address": false,
+            },
+        }));
+    }
+
+    for ip in &cfg.unifi.ntp_servers {
+        let IpAddr::V4(v4) = ip else { continue };
+        let idx = next_free_index(used_indices, 1);
+        *max_exclude_index = (*max_exclude_index).max(idx);
+        excludes.push(json!({
+            "type": "SNAT",
+            "enabled": true,
+            "description": format!("{prefix} - Exclude NTP ({gw_ip} -> {v4}:123) [{wan_label}]"),
+            "rule_index": idx,
+            "ip_address": bh_v4,
+            "protocol": "udp",
+            "logging": false,
+            "exclude": true,
+            "ip_version": "IPV4",
+            "out_interface": wan_id,
+            "source_filter": src_filter,
+            "destination_filter": {
+                "filter_type": "ADDRESS_AND_PORT",
+                "address": v4.to_string(),
+                "port": "123",
+                "invert_address": false,
+                "invert_port": false,
+            },
+        }));
+    }
+
+    for extra in &cfg.unifi.extra_allow {
+        let IpNet::V4(net) = extra.dst else { continue };
+        let mut dst_filter = json!({
+            "filter_type": "ADDRESS_AND_PORT",
+            "address": net.to_string(),
+            "invert_address": false,
+        });
+        if let Some(dport) = extra.dport
+            && let Some(obj) = dst_filter.as_object_mut()
+        {
+            obj.insert("port".to_string(), json!(dport.to_string()));
+            obj.insert("invert_port".to_string(), json!(false));
+        }
+        let label = if extra.comment.is_empty() {
+            net.to_string()
+        } else {
+            extra.comment.clone()
+        };
+        let idx = next_free_index(used_indices, 1);
+        *max_exclude_index = (*max_exclude_index).max(idx);
+        excludes.push(json!({
+            "type": "SNAT",
+            "enabled": true,
+            "description": format!("{prefix} - Exclude Extra ({gw_ip} -> {label}) [{wan_label}]"),
+            "rule_index": idx,
+            "ip_address": bh_v4,
+            "protocol": extra.proto.as_unifi_str(),
+            "logging": false,
+            "exclude": true,
+            "ip_version": "IPV4",
+            "out_interface": wan_id,
+            "source_filter": src_filter,
+            "destination_filter": dst_filter,
+        }));
+    }
+}
+
 pub fn plan_unifi_nat_rules(
     cfg: &GuardConfig,
     selected: &SelectedGateway,
@@ -316,6 +424,10 @@ pub fn plan_unifi_nat_rules(
     let none_filter = json!({ "filter_type": "NONE" });
     let bh_v4 = cfg.backstop.blackhole_ipv4.to_string();
 
+    // Scope BOTH exclude rules and blackhole rules strictly to the gateway's own /32 IPv4
+    // addresses. An `exclude: true` SNAT rule renders to `-j ACCEPT` before UniFi's WAN
+    // MASQUERADE, so an unscoped exclude would strip masquerading from LAN clients hitting
+    // those destinations.
     let mut excludes = Vec::new();
     let mut max_exclude_index: i64 = 0;
 
@@ -330,90 +442,16 @@ pub fn plan_unifi_nat_rules(
             .or_else(|| wan.get("wan_networkgroup").and_then(Value::as_str))
             .unwrap_or("WAN");
 
-        for ip in &cfg.unifi.wan_sla_icmp {
-            let IpAddr::V4(v4) = ip else { continue };
-            let idx = next_free_index(&mut used_indices, 1);
-            max_exclude_index = max_exclude_index.max(idx);
-            excludes.push(json!({
-                "type": "SNAT",
-                "enabled": true,
-                "description": format!("{prefix} - Exclude WAN SLA ICMP ({v4}) [{wan_label}]"),
-                "rule_index": idx,
-                "ip_address": bh_v4,
-                "protocol": "icmp",
-                "logging": false,
-                "exclude": true,
-                "ip_version": "IPV4",
-                "out_interface": wan_id,
-                "source_filter": none_filter,
-                "destination_filter": {
-                    "filter_type": "ADDRESS_AND_PORT",
-                    "address": v4.to_string(),
-                    "invert_address": false,
-                },
-            }));
-        }
-
-        for ip in &cfg.unifi.ntp_servers {
-            let IpAddr::V4(v4) = ip else { continue };
-            let idx = next_free_index(&mut used_indices, 1);
-            max_exclude_index = max_exclude_index.max(idx);
-            excludes.push(json!({
-                "type": "SNAT",
-                "enabled": true,
-                "description": format!("{prefix} - Exclude NTP ({v4}:123) [{wan_label}]"),
-                "rule_index": idx,
-                "ip_address": bh_v4,
-                "protocol": "udp",
-                "logging": false,
-                "exclude": true,
-                "ip_version": "IPV4",
-                "out_interface": wan_id,
-                "source_filter": none_filter,
-                "destination_filter": {
-                    "filter_type": "ADDRESS_AND_PORT",
-                    "address": v4.to_string(),
-                    "port": "123",
-                    "invert_address": false,
-                    "invert_port": false,
-                },
-            }));
-        }
-
-        for extra in &cfg.unifi.extra_allow {
-            let IpNet::V4(net) = extra.dst else { continue };
-            let mut dst_filter = json!({
-                "filter_type": "ADDRESS_AND_PORT",
-                "address": net.to_string(),
-                "invert_address": false,
-            });
-            if let Some(dport) = extra.dport
-                && let Some(obj) = dst_filter.as_object_mut()
-            {
-                obj.insert("port".to_string(), json!(dport.to_string()));
-                obj.insert("invert_port".to_string(), json!(false));
-            }
-            let label = if extra.comment.is_empty() {
-                net.to_string()
-            } else {
-                extra.comment.clone()
-            };
-            let idx = next_free_index(&mut used_indices, 1);
-            max_exclude_index = max_exclude_index.max(idx);
-            excludes.push(json!({
-                "type": "SNAT",
-                "enabled": true,
-                "description": format!("{prefix} - Exclude Extra ({label}) [{wan_label}]"),
-                "rule_index": idx,
-                "ip_address": bh_v4,
-                "protocol": extra.proto.as_unifi_str(),
-                "logging": false,
-                "exclude": true,
-                "ip_version": "IPV4",
-                "out_interface": wan_id,
-                "source_filter": none_filter,
-                "destination_filter": dst_filter,
-            }));
+        for &gw_ip in &selected.gateway_ips {
+            push_gateway_excludes(
+                cfg,
+                wan_id,
+                wan_label,
+                gw_ip,
+                &mut used_indices,
+                &mut excludes,
+                &mut max_exclude_index,
+            );
         }
     }
 
@@ -446,11 +484,7 @@ pub fn plan_unifi_nat_rules(
                 "exclude": false,
                 "ip_version": "IPV4",
                 "out_interface": wan_id,
-                "source_filter": {
-                    "filter_type": "ADDRESS_AND_PORT",
-                    "address": gw_ip.to_string(),
-                    "invert_address": false,
-                },
+                "source_filter": gateway_src_filter(gw_ip),
                 "destination_filter": none_filter,
             }));
         }
@@ -1347,9 +1381,10 @@ mod tests {
         assert_eq!(fake.wan_slas.len(), 2);
         assert_eq!(fake.ntp_setting["ntp_server_1"], "162.159.200.1");
 
-        // Full provision succeeds once PICKET-EGRESS-NAT is armed
+        // Full provision succeeds once PICKET-EGRESS-NAT is armed:
+        // 2 gateway IPs * (1 ICMP exclude + 1 NTP exclude + 1 blackhole) = 6 managed + 1 user = 7
         provision_unifi(&cfg, &mut fake, ready_opts(), &local_ips, Some(&state_path)).unwrap();
-        assert_eq!(fake.nat_rules.len(), 5);
+        assert_eq!(fake.nat_rules.len(), 7);
         assert_eq!(fake.nat_rules[0]["_id"], "user-nat-1");
         let managed: Vec<&Value> = fake
             .nat_rules
@@ -1361,14 +1396,16 @@ mod tests {
                     .starts_with(&cfg.backstop.rule_prefix)
             })
             .collect();
-        assert_eq!(managed.len(), 4);
+        assert_eq!(managed.len(), 6);
         assert!(managed.iter().all(|r| r["rule_index"].as_i64() != Some(1)));
-        // No managed rule may ever use inverted source matching (!LAN)
-        assert!(
-            managed
-                .iter()
-                .all(|r| r["source_filter"]["invert_address"].as_bool() != Some(true))
-        );
+        // Every managed rule (both excludes and blackholes) must positively match only a
+        // gateway /32 IP—never inverted (!LAN) and never unscoped (NONE), so LAN clients
+        // never lose masquerade or get blackholed.
+        assert!(managed.iter().all(|r| {
+            r["source_filter"]["filter_type"] == "ADDRESS_AND_PORT"
+                && r["source_filter"]["invert_address"].as_bool() == Some(false)
+                && r["source_filter"]["address"].as_str().is_some()
+        }));
 
         // Second run must perform zero write requests even with server-added default filter fields
         fake.calls.clear();
@@ -1426,7 +1463,7 @@ mod tests {
         let local_ips = [Ipv4Addr::new(198, 51, 100, 10), Ipv4Addr::new(198, 51, 100, 1)];
         let mut fake = FakeUnifi::new(ncs, vec![]);
         provision_unifi(&cfg, &mut fake, ready_opts(), &local_ips, None).unwrap();
-        assert_eq!(fake.nat_rules.len(), 4);
+        assert_eq!(fake.nat_rules.len(), 6);
         assert_eq!(fake.wan_slas.len(), 1);
 
         let disabled_cfg =
@@ -1453,6 +1490,19 @@ mod tests {
         ];
         let mut fake = FakeUnifi::new(ncs, vec![]);
         provision_unifi(&cfg, &mut fake, ready_opts(), &local_ips_v1, None).unwrap();
+
+        // Every exclude rule must also be scoped strictly to a gateway /32 IP so LAN clients
+        // pinging WAN SLA targets or querying NTP servers keep normal WAN masquerade.
+        let excludes: Vec<&Value> = fake
+            .nat_rules
+            .iter()
+            .filter(|r| r["exclude"].as_bool() == Some(true))
+            .collect();
+        assert_eq!(excludes.len(), 8);
+        assert!(excludes.iter().all(|r| {
+            r["source_filter"]["filter_type"] == "ADDRESS_AND_PORT"
+                && r["source_filter"]["invert_address"].as_bool() == Some(false)
+        }));
 
         let blackholes: Vec<&Value> = fake
             .nat_rules
@@ -1504,7 +1554,7 @@ mod tests {
         let local_ips = [Ipv4Addr::new(203, 0, 113, 10), Ipv4Addr::new(198, 51, 100, 1)];
         let mut fake = FakeUnifi::new(ncs, vec![]);
         provision_unifi(&cfg, &mut fake, ready_opts(), &local_ips, None).unwrap();
-        assert_eq!(fake.nat_rules.len(), 8);
+        assert_eq!(fake.nat_rules.len(), 12);
         let max_exclude = fake
             .nat_rules
             .iter()
@@ -1525,7 +1575,7 @@ mod tests {
         let updated = parse_config_str(r#"{"unifi":{"ntp_servers":["203.0.113.123"]}}"#).unwrap();
         fake.fail_next_nat_post = true;
         assert!(provision_unifi(&updated, &mut fake, ready_opts(), &local_ips, None).is_err());
-        assert_eq!(fake.nat_rules.len(), 8);
+        assert_eq!(fake.nat_rules.len(), 12);
 
         // Unexpected API JSON shape must fail loudly instead of reporting 0 deleted
         fake.malformed_nat_response = true;
