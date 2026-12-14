@@ -258,7 +258,12 @@ pub fn apply_console_csp_with(
                     err.context("nginx rejected config after removing console CSP; restored prior file")
                 );
             }
-            nginx.reload()?;
+            if let Err(err) = nginx.reload() {
+                rollback_csp_file(&target, Some(&old_text));
+                return Err(
+                    err.context("nginx reload failed after removing console CSP; restored prior file")
+                );
+            }
         }
         return Ok(CspApplyOutcome::Removed);
     }
@@ -309,7 +314,10 @@ pub fn apply_console_csp_with(
             rollback_csp_file(&target, prev.as_deref());
             return Err(err.context("nginx rejected console CSP config; rolled back"));
         }
-        nginx.reload()?;
+        if let Err(err) = nginx.reload() {
+            rollback_csp_file(&target, prev.as_deref());
+            return Err(err.context("nginx reload failed after writing console CSP config; rolled back"));
+        }
     }
     Ok(CspApplyOutcome::Written)
 }
@@ -594,6 +602,46 @@ mod tests {
         old_nginx.version = Ok((1, 24, 0));
         let err = apply_console_csp_with(&cfg_v1, tmp.path(), &old_nginx, false, true).unwrap_err();
         assert!(format!("{err:#}").contains("1.29.3"));
+        assert!(!csp_config_path(tmp.path()).try_exists().unwrap());
+    }
+
+    #[test]
+    fn rolls_back_on_nginx_reload_failure_for_write_and_remove() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ok_nginx = FakeNginx::healthy(true);
+        let cfg_v1 = default_csp(true, true);
+        let cfg_v2 = default_csp(true, false);
+        let disabled = default_csp(false, false);
+
+        // Fresh install where nginx -s reload fails must remove the new file so a retry activates it
+        let mut bad_reload = FakeNginx::healthy(true);
+        bad_reload.reload_ok = false;
+        assert!(apply_console_csp_with(&cfg_v1, tmp.path(), &bad_reload, false, true).is_err());
+        assert!(!csp_config_path(tmp.path()).try_exists().unwrap());
+
+        // Succeed with v1 (report-only)
+        assert_eq!(
+            apply_console_csp_with(&cfg_v1, tmp.path(), &ok_nginx, false, true).unwrap(),
+            CspApplyOutcome::Written
+        );
+        let v1_text = fs::read_to_string(csp_config_path(tmp.path())).unwrap();
+
+        // Update v1 -> v2 where nginx -s reload fails must restore v1 so retry applies v2
+        assert!(apply_console_csp_with(&cfg_v2, tmp.path(), &bad_reload, false, true).is_err());
+        assert_eq!(fs::read_to_string(csp_config_path(tmp.path())).unwrap(), v1_text);
+        assert_eq!(
+            apply_console_csp_with(&cfg_v2, tmp.path(), &ok_nginx, false, true).unwrap(),
+            CspApplyOutcome::Written
+        );
+        let v2_text = fs::read_to_string(csp_config_path(tmp.path())).unwrap();
+
+        // Removal where nginx -s reload fails must restore v2 so retry unloads it
+        assert!(apply_console_csp_with(&disabled, tmp.path(), &bad_reload, false, true).is_err());
+        assert_eq!(fs::read_to_string(csp_config_path(tmp.path())).unwrap(), v2_text);
+        assert_eq!(
+            apply_console_csp_with(&disabled, tmp.path(), &ok_nginx, false, true).unwrap(),
+            CspApplyOutcome::Removed
+        );
         assert!(!csp_config_path(tmp.path()).try_exists().unwrap());
     }
 

@@ -153,12 +153,12 @@ pub fn render_unit_watch_service(install_dir: &Path, config_path: &Path) -> Resu
 pub fn render_unifi_core_csp_dropin(install_dir: &Path, config_path: &Path) -> Result<String> {
     let bin = validate_systemd_path(&install_dir.join(BIN_NAME), "binary path")?;
     let cfg = validate_systemd_path(config_path, "config path")?;
-    let mounts = mounts_for(install_dir, config_path)?;
+    // Omit RequiresMountsFor= intentionally: adding a hard mount requirement onto
+    // unifi-core.service would prevent UniFi Core from starting if the guard lived on a failed
+    // optional mount, defeating the fail-open `+-` ExecStartPre prefix. unifi-core.service already
+    // orders after local-fs.target via DefaultDependencies=yes.
     Ok(format!(
-        "[Unit]\n\
-         RequiresMountsFor={mounts}\n\
-         \n\
-         [Service]\n\
+        "[Service]\n\
          ExecStartPre=+-{bin} --config {cfg} apply-console-csp --no-reload\n"
     ))
 }
@@ -307,7 +307,9 @@ pub fn run_uninstall(
             fs::remove_file(&path).with_context(|| format!("failed removing {}", path.display()))?;
         }
     }
-    remove_unifi_core_csp_dropin(systemd_dir)?;
+    if let Err(err) = remove_unifi_core_csp_dropin(systemd_dir) {
+        errors.push(format!("{err:#}"));
+    }
 
     match Command::new("systemctl").arg("daemon-reload").output() {
         Ok(out) if out.status.success() => {}
@@ -407,7 +409,10 @@ mod tests {
             fs::read_to_string(sysd_dir.join(UNIFI_CORE_DROPIN_DIR).join(UNIFI_CORE_CSP_DROPIN)).unwrap();
         assert!(csp_dropin.contains("ExecStartPre=+-"));
         assert!(csp_dropin.contains("apply-console-csp --no-reload"));
-        assert!(csp_dropin.contains("RequiresMountsFor="));
+        assert!(
+            !csp_dropin.contains("RequiresMountsFor="),
+            "unifi-core drop-in must not add hard mount requirements onto unifi-core.service"
+        );
 
         // Re-install must preserve customized config
         fs::write(&cfg_path, r#"{"mode":"monitor"}"#).unwrap();
