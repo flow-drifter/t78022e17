@@ -68,8 +68,17 @@ pub async fn explain(edge: Arc<Edge>, args: Value) -> Result<Value, AdminError> 
     let src = client.to_canonical();
     // An integrated edge explains the choice its assignment makes (#729), as a stream query
     // would get it (no ingress interface).
-    let resolved =
-        super::assigned::integrated(&rt).then(|| super::assigned::resolve(&edge, &rt, src, None, named));
+    let resolved = super::assigned::integrated(&rt).then(|| {
+        super::assigned::resolve_arrived(
+            &edge,
+            &rt,
+            active.config_version.as_deref(),
+            src,
+            None,
+            named,
+            None,
+        )
+    });
     let (device, dkey) = match &resolved {
         Some(r) => (r.device.clone(), r.key.clone()),
         None => {

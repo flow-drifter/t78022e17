@@ -53,7 +53,7 @@ these leads back to Picket:
   own listeners;
 - a resolver on the same host, on port 53, whose dnsmasq `server=` lines
   forward to one of those listeners (read on UniFi OS);
-- on an integrated edge on another host, the UniFi gateway of one of the
+- on an integrated edge on another host, port 53 on the UniFi gateway of one of the
   site's networks, whose DNS is intercepted to or forwarded through Picket;
 - the nameservers in `/etc/resolv.conf`, on the same terms, when the
   designated edge's controller URL names a host rather than an address.

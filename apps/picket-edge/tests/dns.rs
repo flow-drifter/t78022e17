@@ -5468,13 +5468,11 @@ async fn records_carry_the_device_key_the_edge_counts_by() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_retained_listener_is_bound_again_after_a_restart() {
     let up = FakeUpstream::plain(ok_upstream()).await;
-    // A port free now on a loopback address no other test binds: the one the old listener
-    // served when the edge stopped.
+    // Hold the old listener's port through the first bind attempt.
     let blocker = {
         let b: [u8; 3] = rand::random();
         let ip = std::net::Ipv4Addr::new(127, b[0].max(1), b[1], b[2].max(2));
-        let u = std::net::UdpSocket::bind((ip, 0)).unwrap();
-        u
+        std::net::UdpSocket::bind((ip, 0)).unwrap()
     };
     let old = blocker.local_addr().unwrap();
     let core = MockCore::start().await;

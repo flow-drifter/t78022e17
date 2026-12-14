@@ -10,7 +10,7 @@
 //!   address) whose configured forwarders (dnsmasq's `server=` lines, read on UniFi) include
 //!   one of Picket's listeners. On a UniFi gateway that resolver is shared: Picket refuses what
 //!   it forwards without the client's identity, so the edge's own lookups would fail too.
-//! - **Through the gateway:** on an integrated edge, the endpoint is the UniFi gateway of one of
+//! - **Through the gateway:** on an integrated edge, the endpoint is port 53 on the UniFi gateway of one of
 //!   the site's networks, reached from another host. That gateway's DNS serves the clients
 //!   Picket filters: it is intercepted to or forwarded through Picket, so it can't be the
 //!   edge's own upstream.
@@ -74,7 +74,7 @@ fn why(cfg: &EdgeConfig, ctx: &Context, own: &[SocketAddr], to: SocketAddr) -> O
     if ctx.is_local(ip) && to.port() == 53 && ctx.forwarders.iter().any(|f| is_picket(ctx, own, *f)) {
         return Some("this host's resolver, which forwards to this edge");
     }
-    if cfg.unifi.site.is_some() && !ctx.is_local(ip) && ctx.gateways.contains(&ip) {
+    if cfg.unifi.site.is_some() && to.port() == 53 && !ctx.is_local(ip) && ctx.gateways.contains(&ip) {
         return Some("the UniFi gateway, whose DNS is intercepted to or forwarded through this edge");
     }
     None
@@ -368,8 +368,8 @@ mod tests {
         assert!(find(&c, &x).is_empty(), "standalone: nothing shows a loop");
         c.unifi.site = Some("s1".into());
         let f = find(&c, &x);
-        assert_eq!(f.len(), 2, "{f:?}");
-        assert!(f.iter().all(|l| l.contains("UniFi gateway")));
+        assert_eq!(f.len(), 1, "{f:?}");
+        assert!(f[0].contains("UniFi gateway") && f[0].contains(":53)"));
         // A forward zone through it says so too.
         c.upstream_groups.insert(
             "g".into(),

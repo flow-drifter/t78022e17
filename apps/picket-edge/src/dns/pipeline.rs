@@ -70,7 +70,7 @@ pub struct Inbound<'a> {
     pub ingress: Option<u32>,
     /// The address the query arrived at (the listener's port, and for UDP the datagram's
     /// destination): with the transport and `client`, how a local sender's socket is found
-    /// ([`super::assigned::Arrival`]). `None` where unknown: a local sender is then unproven.
+    /// ([`origin_of`]). `None` where unknown: a local sender is then unproven.
     pub local: Option<SocketAddr>,
     pub listener: &'a str,
     pub udp_payload: u16,
@@ -598,16 +598,25 @@ fn profile_refusal(named: bool, proto: Proto, to: &ReplyTo<'_>, rb: &ReplyBuf, t
     out
 }
 
-fn arrival_of(inb: &Inbound<'_>) -> Option<super::assigned::Arrival> {
-    inb.local.map(|ours| super::assigned::Arrival {
-        transport: if inb.proto == Proto::Udp {
-            crate::gateway::sockdiag::Transport::Udp
-        } else {
-            crate::gateway::sockdiag::Transport::Tcp
-        },
-        peer: inb.client,
-        ours,
-    })
+async fn origin_of(edge: &Edge, inb: &Inbound<'_>) -> crate::gateway::origin::Verdict {
+    use crate::gateway::{origin::Verdict, sockdiag::Transport};
+    let Some(ours) = inb.local else {
+        return Verdict::Unproven;
+    };
+    let peer = inb.client;
+    let ip = peer.ip().to_canonical();
+    if !edge.origins.enabled() || !(ip.is_loopback() || edge.dns.interfaces.is_local(ip)) {
+        return Verdict::Unproven;
+    }
+    let transport = if inb.proto == Proto::Udp {
+        Transport::Udp
+    } else {
+        Transport::Tcp
+    };
+    let origins = Arc::clone(&edge.origins);
+    tokio::task::spawn_blocking(move || origins.judge(transport, peer, ours))
+        .await
+        .unwrap_or(Verdict::Unproven)
 }
 
 /// Handles one query, writing its reply into `buf`.
@@ -665,11 +674,21 @@ async fn handle(edge: &Edge, inb: Inbound<'_>, buf: Vec<u8>, delivery: Option<&m
     let dns = &edge.dns;
     let src = inb.client.ip().to_canonical();
     // An integrated edge's choice follows the applied UniFi assignment (#729).
-    let resolved = super::assigned::integrated(&rt).then(|| {
-        let arrival = arrival_of(&inb);
+    let resolved = if super::assigned::integrated(&rt) {
+        let origin = origin_of(edge, &inb).await;
         let config = active.config_version.as_deref();
-        super::assigned::resolve_arrived(edge, &rt, config, src, inb.ingress, inb.named_profile, arrival)
-    });
+        Some(super::assigned::resolve_arrived(
+            edge,
+            &rt,
+            config,
+            src,
+            inb.ingress,
+            inb.named_profile,
+            Some(origin),
+        ))
+    } else {
+        None
+    };
     let (device, dkey) = match &resolved {
         Some(r) => (r.device.clone(), r.key.clone()),
         None => {

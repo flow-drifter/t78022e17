@@ -158,9 +158,14 @@ impl Conditions {
     }
 
     pub fn is_set(&self, kind: &str, key: Option<&str>) -> bool {
-        self.map
-            .load()
-            .contains_key(&(kind.to_owned(), key.map(str::to_owned)))
+        // Called on the DNS path. Borrow the keys in the common small snapshot
+        // and bound the scan when a large number of conditions are active.
+        let map = self.map.load();
+        if map.len() <= 32 {
+            map.keys().any(|(k, v)| k == kind && v.as_deref() == key)
+        } else {
+            map.contains_key(&(kind.to_owned(), key.map(str::to_owned)))
+        }
     }
 
     /// Every condition holding now (for `hello` and heartbeats).

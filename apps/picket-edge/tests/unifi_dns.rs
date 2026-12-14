@@ -599,13 +599,21 @@ async fn the_assignment_matrix_decides_every_source() {
         (r["profile"].as_str(), r["selected"].as_str()),
         (Some("home"), Some("groups_include_network"))
     );
+    // Explaining a conflict must not create an alert for a simulated query.
+    let key = format!("group:{}", mac_text(3));
+    let _ = picket_edge::dns::explain::explain(
+        Arc::clone(&edge),
+        json!({"name":"conflict.example","client":"192.168.10.7"}),
+    )
+    .await
+    .unwrap();
+    assert!(!edge.conditions.is_set(CONFLICT, Some(&key)));
     // Several without it: refused, and alerted once per client.
     assert_eq!(udp("192.168.10.7", LAN, "conflict.example").await, Refused);
     assert_eq!(
         env.record("q", "conflict.example").await["refusal"],
         "group_conflict"
     );
-    let key = format!("group:{}", mac_text(3));
     assert!(edge.conditions.is_set(CONFLICT, Some(&key)));
 
     // Infrastructure by its tags, before any client or network rule.

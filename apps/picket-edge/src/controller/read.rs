@@ -719,7 +719,7 @@ fn merge_client(e: &mut ClientInfo, c: &WClient, active: bool) -> Result<(), Con
     set(&mut e.oui, c.oui.as_deref());
     // The last connection is useful for offline clients only. A live observation
     // without a network must not inherit a prior connection's location.
-    let network = c.network_id.as_deref().filter(|n| !n.is_empty()).or_else(|| {
+    let network = c.network_id.as_deref().filter(|n| !n.is_empty()).or({
         if active {
             None
         } else {

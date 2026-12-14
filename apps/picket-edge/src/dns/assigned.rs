@@ -54,7 +54,6 @@ use super::runtime::DnsRuntime;
 use crate::assignment::{Held, refusal};
 use crate::edge::Edge;
 use crate::gateway::origin::Verdict;
-use crate::gateway::sockdiag::Transport;
 use crate::neighbours::{Mac, NeighbourMap, parse_mac};
 
 /// An assignment compiled against one interface read: lookups by link and MAC.
@@ -504,42 +503,9 @@ impl Resolved {
     }
 }
 
-/// How a query reached the edge, for judging a local sender ([`crate::gateway::origin`]): its
-/// transport, the sender's address and the address it arrived at.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Arrival {
-    pub transport: Transport,
-    pub peer: SocketAddr,
-    pub ours: SocketAddr,
-}
-
-/// The source of a query from `ip` (arrived on `ingress`) and the profile it gets, `named` in
-/// the DoH path or DoT name. Refusals of conflicting groups or tags raise
-/// `unifi_assignment_conflict`, which [`sweep_conflicts`] clears. Nothing allocated, except
-/// raising that alert the first time. A local source is never judged here: its query is
-/// refused ([`resolve_arrived`] judges it).
-pub fn resolve(
-    edge: &Edge,
-    rt: &DnsRuntime,
-    ip: IpAddr,
-    ingress: Option<u32>,
-    named: Option<&str>,
-) -> Resolved {
-    let active = edge.active();
-    resolve_arrived(
-        edge,
-        rt,
-        active.config_version.as_deref(),
-        ip,
-        ingress,
-        named,
-        None,
-    )
-}
-
-/// [`resolve`] for a query that arrived as `arrival` says: a local sender is judged by its
-/// socket's owner. `config` is the id of the config `rt` was built from: only an assignment
-/// paired with it grants, whatever runs by now.
+/// Choose under the config captured for this query. A live request carries
+/// an origin verdict (unproven for ordinary clients). Explanations carry
+/// none and have no side effects.
 pub fn resolve_arrived(
     edge: &Edge,
     rt: &DnsRuntime,
@@ -547,14 +513,12 @@ pub fn resolve_arrived(
     ip: IpAddr,
     ingress: Option<u32>,
     named: Option<&str>,
-    arrival: Option<Arrival>,
+    origin: Option<Verdict>,
 ) -> Resolved {
     let snap = edge.dns.interfaces.snapshot();
     let (mut s, device, key) = identity_in(edge, &snap, ip, ingress);
-    if s.local
-        && let Some(a) = arrival
-    {
-        s.origin = edge.origins.judge(a.transport, a.peer, a.ours);
+    if s.local {
+        s.origin = origin.unwrap_or(Verdict::Unproven);
     }
     let mut out = Resolved {
         device,
@@ -591,7 +555,9 @@ pub fn resolve_arrived(
             }
         };
     let Some(table) = snap.fresh_table() else {
-        edge.dns.interfaces.ask_refresh();
+        if origin.is_some() {
+            edge.dns.interfaces.ask_refresh();
+        }
         out.refusal = Some(Refusal::UnknownNetwork);
         out.held = Some(held);
         return out;
@@ -616,6 +582,20 @@ pub fn resolve_arrived(
                 Some(pr) => {
                     out.choice = Choice::Profile(Arc::clone(&pr.id));
                     out.selected = Some(p.selected);
+                    if origin.is_some()
+                        && named.is_none()
+                        && p.selected == Selected::GroupsIncludeNetwork
+                        && let Some(mac) = out.device.mac
+                    {
+                        let key = ConflictKey::new(false, &mac);
+                        if edge
+                            .conditions
+                            .is_set(UNIFI_ASSIGNMENT_CONFLICT, Some(key.as_str()))
+                        {
+                            edge.conditions
+                                .clear(UNIFI_ASSIGNMENT_CONFLICT, Some(key.as_str()));
+                        }
+                    }
                 }
                 // A profile this edge doesn't serve is no profile.
                 None => {
@@ -630,6 +610,7 @@ pub fn resolve_arrived(
         Err(r) => {
             out.refusal = Some(r);
             match r {
+                _ if origin.is_none() => {}
                 // Not verified yet: the tables are asked to look again (rate-limited there).
                 Refusal::UnresolvedIdentity if !s.local => {
                     edge.neighbours.nudge();
@@ -766,7 +747,15 @@ pub fn ordinary_profile(
     link: Option<u32>,
     mac: Mac,
 ) -> Option<Arc<str>> {
-    let r = resolve(edge, rt, ip, link, None);
+    let r = resolve_arrived(
+        edge,
+        rt,
+        edge.active().config_version.as_deref(),
+        ip,
+        link,
+        None,
+        None,
+    );
     if r.device.mac != Some(mac) {
         return None;
     }
@@ -788,7 +777,15 @@ pub fn authorised(
     profile: &str,
 ) -> bool {
     let ok = |named| {
-        let r = resolve(edge, rt, ip, link, named);
+        let r = resolve_arrived(
+            edge,
+            rt,
+            edge.active().config_version.as_deref(),
+            ip,
+            link,
+            named,
+            None,
+        );
         r.device.mac == Some(mac) && matches!(&r.choice, Choice::Profile(p) if &**p == profile)
     };
     ok(None) || ok(Some(profile))
