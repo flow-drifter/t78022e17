@@ -1229,25 +1229,28 @@ async fn thumbnails_use_local_content_and_ignore_supplied_urls() {
     let hash = hex::encode(Sha256::digest(&png));
     let file = dir.join(format!("{hash}.png"));
     std::fs::write(&file, &png).unwrap();
-    let generation = generation(&c).await;
-    let manual = "b".repeat(64);
+    let chosen = "b".repeat(64);
     let detected = "c".repeat(64);
     let index = json!({
-        (format!("custom/{generation}/s1/guest.png")): hash,
-        "model/Lab": hash, "fingerprint/7": manual, "fingerprint/9": detected
+        "custom/up-1": hash, "model/Lab": hash, "fingerprint/7": chosen, "fingerprint/9": detected
     });
     std::fs::write(dir.join("index.json"), index.to_string()).unwrap();
     let mut body = read("images", c.state.clock.now(), true, false, "Guest");
     let site = &mut body["sites"][0];
-    site["clients"][0]["artwork"] = json!({"custom":"guest.png","manual":7,"detected":9});
-    site["clients"][1]["artwork"] = json!({"custom":"https://example.test/guest","manual":7,"detected":9});
+    let upload = "https://img.svc.ui.com/up-1.png";
+    site["clients"][0]["artwork"] = json!({"keys": ["custom/up-1", "fingerprint/7"], "custom_url": upload});
+    // An upload nobody imported yet: the next icon in order.
+    site["clients"][1]["artwork"] = json!({"keys": ["custom/up-2", "fingerprint/7", "fingerprint/9"]});
     site["clients"][1]["icon"] = json!("https://example.test/guest");
-    site["devices"][0]["model"] = json!("Lab");
+    site["devices"][0]["artwork"] = json!({"keys": ["model/Lab"]});
     assert_eq!(post_read(&c, &e, &body).await.0, StatusCode::OK);
     let clients = get(&c, "/unifi/clients").await.1;
     assert_eq!(clients[0]["icon"], hash);
     assert!(clients[0].get("artwork").is_none());
-    assert_eq!(clients[1]["icon"], manual);
+    assert_eq!(clients[1]["icon"], chosen);
+    // Where the upload is, for the importer; Core itself requests nothing.
+    let listed: Value = serde_json::from_slice(&std::fs::read(dir.join("uploads.json")).unwrap()).unwrap();
+    assert_eq!(listed, json!({"custom/up-1": upload}));
     assert_eq!(get(&c, "/unifi/devices").await.1[0]["icon"], hash);
     let path = format!("/unifi/icons/{hash}");
     let image = || common::client().get(format!("{}/api/ui/v1{path}", c.base("http")));

@@ -2561,6 +2561,7 @@ dependencies = [
  "picket-proxy",
  "picket-release",
  "picket-rules",
+ "picket-unifi",
  "picket-wire",
  "prefix-trie",
  "quick_cache",
@@ -2809,14 +2810,36 @@ dependencies = [
 ]
 
 [[package]]
+name = "picket-unifi"
+version = "0.1.0"
+dependencies = [
+ "aws-lc-rs",
+ "bytes",
+ "http",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "picket-unifi",
+ "rcgen",
+ "rustls",
+ "rustls-pki-types",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tokio-rustls",
+ "url",
+]
+
+[[package]]
 name = "picket-unifi-guard"
 version = "0.1.0"
 dependencies = [
  "anyhow",
  "clap",
  "ipnet",
- "reqwest",
+ "picket-unifi",
  "rustls",
+ "rustls-native-certs",
  "serde",
  "serde_json",
  "tempfile",

@@ -1,6 +1,7 @@
 # Standalone two-layer egress guard for UniFi OS gateways running Picket.
-# Workspace member with zero internal `picket-*` crate dependencies so UniFi hardening stays
-# decoupled from Picket's core/edge/updater binaries while sharing the workspace lockfile and CI.
+# Its only internal dependency is picket-unifi, the UniFi API client, which has none itself, so
+# UniFi hardening stays decoupled from Picket's core/edge/updater binaries while sharing the
+# workspace lockfile and CI.
 [package]
 name = "picket-unifi-guard"
 version.workspace = true
@@ -13,15 +14,17 @@ workspace = true
 
 [dependencies]
 anyhow.workspace = true
-# Specify minimal features on the workspace-locked versions (avoiding workspace tokio/full and
-# reqwest brotli/gzip/http2/stream bloat while keeping Cargo.lock unchanged).
+picket-unifi.workspace = true
+# Specify minimal features on the workspace-locked versions (avoiding workspace tokio/full).
 clap = { version = "4.6", default-features = false, features = ["std", "derive", "help", "usage", "error-context"] }
 ipnet.workspace = true
-reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "json"] }
 rustls.workspace = true
+# the gateway's own trusted certificates, for a controller on another host
+rustls-native-certs = "0.8"
 serde.workspace = true
 serde_json.workspace = true
 tokio = { version = "1.54", default-features = false, features = ["rt", "net", "time"] }
 
 [dev-dependencies]
+picket-unifi = { workspace = true, features = ["testkit"] }
 tempfile.workspace = true

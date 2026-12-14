@@ -121,6 +121,8 @@ rustix = { workspace = true, features = ["param", "time"] }
 tokio-util.workspace = true
 # release signatures (edge.md §14)
 picket-release.workspace = true
+# the UniFi controller's client, endpoints and icons (`controller`)
+picket-unifi.workspace = true
 # `setup --ssd-dir` refuses what `picket-edge-update install` would refuse
 picket-edge-update.workspace = true
 
@@ -144,3 +146,5 @@ picket-edge-helper = { workspace = true, features = ["testkit"] }
 picket-api = { workspace = true, features = ["testkit"] }
 # an mTLS relay on loopback for the proxy route tests (#327)
 picket-proxy = { workspace = true, features = ["testkit"] }
+# the fake UniFi controller
+picket-unifi = { workspace = true, features = ["testkit"] }

@@ -2,11 +2,12 @@
 
 Standalone two-layer egress control for UniFi OS gateways running Picket. It blocks direct
 gateway-originated internet traffic from UniFi services while keeping LAN client forwarding and
-Picket's own upstream access working, without adding UniFi controller API dependencies to Picket.
+Picket's own upstream access working.
 
-This crate lives under `apps/picket-unifi-guard/` in the main Cargo workspace with zero internal
-`picket-*` crate dependencies (keeping UniFi hardening decoupled from Picket's core, edge, and
-signed edge release manifest). It compiles to a single `aarch64` binary with zero runtime
+This crate lives under `apps/picket-unifi-guard/` in the main Cargo workspace. Its only internal
+dependency is `picket-unifi`, the controller client it shares with the edge, which depends on no
+other `picket-*` crate. UniFi hardening stays decoupled from Picket's core, edge, and signed edge
+release manifest. It compiles to a single `aarch64` binary with zero runtime
 dependencies beyond glibc (`libc.so.6`) and runs as a boot-time oneshot service, a 10-minute
 self-test/repair timer, and a lightweight event-driven IPv4 address watcher (`watch`) that keeps
 UniFi's `Gateway IPs` group in sync on DHCP WAN IP or VLAN changes without polling.

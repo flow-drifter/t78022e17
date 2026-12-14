@@ -42,7 +42,7 @@ use picket_api::unifi::{
 
 use super::client::{ControllerClient, code};
 use super::ports::{Ports, Status};
-use super::read::{MAX_LIST_BYTES, NETWORK, clean, mac};
+use super::read::{MAX_LIST_BYTES, clean, mac};
 
 #[derive(Deserialize)]
 struct LogPage {
@@ -123,7 +123,7 @@ pub async fn read_history(
     since_ms: i64,
     now_ms: i64,
 ) -> Result<History, ControllerError> {
-    let path = format!("{NETWORK}/v2/api/site/{site}/system-log/all");
+    let path = picket_unifi::api::system_log_path(site);
     let mut seen = BTreeSet::new();
     let mut malformed = false;
     let mut out = History {

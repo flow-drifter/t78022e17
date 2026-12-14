@@ -32,267 +32,30 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;
 
-use serde::{Deserialize, Deserializer};
-
 use picket_api::time::Timestamp;
 use picket_api::unifi::{
-    Adoption, Capabilities, ClientInfo, ControllerConfig, ControllerError, DeviceInfo, Group, Inventory,
-    MAX_ADDRESSES, MAX_GROUP_MEMBERS, MAX_SITE_CLIENTS, MAX_SITE_DEVICES, MAX_SITE_GROUPS, MAX_SITE_NETWORKS,
-    MAX_SITES, MAX_SUBNETS, MAX_TEXT, Network, Role, SiteInventory, Uplink, is_mac, is_object_id,
+    Adoption, Artwork, Capabilities, ClientInfo, ControllerConfig, ControllerError, DeviceInfo, Group,
+    Inventory, MAX_ADDRESSES, MAX_GROUP_MEMBERS, MAX_SITE_CLIENTS, MAX_SITE_DEVICES, MAX_SITE_GROUPS,
+    MAX_SITE_NETWORKS, MAX_SITES, MAX_SUBNETS, MAX_TEXT, Network, Role, SiteInventory, Uplink, is_mac,
+    is_object_id,
 };
+
+use picket_unifi::api::{
+    CLIENTS, Legacy, WClient, WDevice, WGroup, WNetwork, WSite, WSysinfo, WTag, groups_path, legacy,
+    nat_path, networks_path, sites_path, tags_path,
+};
+use picket_unifi::icons::{self, ClientIcon};
 
 use super::client::{ControllerClient, code};
 
-/// The Network application's prefix on a UniFi OS console.
-pub const NETWORK: &str = "/proxy/network";
 /// Most bytes of one client or device list (`stat/sta`, `rest/user`, `stat/device`): a few KiB
 /// per entry at [`MAX_SITE_CLIENTS`].
 pub const MAX_LIST_BYTES: u64 = 48 << 20;
 /// Most bytes of the other lists.
 pub const MAX_META_BYTES: u64 = 8 << 20;
 
-pub fn sites_path() -> String {
-    format!("{NETWORK}/api/self/sites")
-}
-pub fn legacy(site: &str, rest: &str) -> String {
-    format!("{NETWORK}/api/s/{site}/{rest}")
-}
-pub fn groups_path(site: &str) -> String {
-    format!("{NETWORK}/v2/api/site/{site}/network-members-groups")
-}
-
-pub fn tags_path(site: &str, id: Option<&str>) -> String {
-    match id {
-        Some(id) => format!("{NETWORK}/v2/api/site/{site}/device-tags/{id}"),
-        None => format!("{NETWORK}/v2/api/site/{site}/device-tags"),
-    }
-}
-pub fn group_path(site: &str, id: Option<&str>) -> String {
-    match id {
-        Some(id) => format!("{NETWORK}/v2/api/site/{site}/network-members-group/{id}"),
-        None => format!("{NETWORK}/v2/api/site/{site}/network-members-group"),
-    }
-}
-
-// ---------------------------------------------------------------------------------------------
-// Wire shapes (only the fields Picket reads; the rest is ignored)
-
-/// The legacy API's envelope: `{"meta": {"rc": "ok"}, "data": [...]}`.
-#[derive(Debug, Deserialize)]
-pub struct Legacy<T> {
-    #[serde(default)]
-    pub meta: Meta,
-    /// Absent is not empty: a reply without it is `incompatible`.
-    pub data: Option<Vec<T>>,
-}
-
-#[derive(Debug, Default, Deserialize)]
-#[serde(default)]
-pub struct Meta {
-    pub rc: String,
-    pub msg: Option<String>,
-    /// The number of entries, when the controller says (a paged or cut list has fewer in
-    /// `data`).
-    pub count: Option<serde_json::Value>,
-}
-
-impl<T> Legacy<T> {
-    /// The data, when `rc` is `ok`, `data` is there and holds every entry `meta.count` says.
-    pub fn ok(self, path: &str) -> Result<Vec<T>, ControllerError> {
-        self.meta.check(path)?;
-        let data = self.data.ok_or_else(|| {
-            ControllerError::new(
-                code::INCOMPATIBLE,
-                format!("{}: the reply has no data", super::client::endpoint(path)),
-            )
-        })?;
-        self.meta.holds(path, data.len())?;
-        Ok(data)
-    }
-}
-
-impl Meta {
-    /// `Ok` when `count`, if the controller says it, is `len`: a paged or cut list is
-    /// `truncated`.
-    pub fn holds(&self, path: &str, len: usize) -> Result<(), ControllerError> {
-        let Some(count) = &self.count else {
-            return Ok(());
-        };
-        let n = count
-            .as_u64()
-            .or_else(|| count.as_str().and_then(|s| s.trim().parse().ok()));
-        if n == u64::try_from(len).ok() {
-            return Ok(());
-        }
-        Err(ControllerError::new(
-            code::TRUNCATED,
-            format!(
-                "{}: the reply holds {len} of {count} entries",
-                super::client::endpoint(path)
-            ),
-        ))
-    }
-
-    /// `Ok` when `rc` is `ok`; else the error it names.
-    pub fn check(&self, path: &str) -> Result<(), ControllerError> {
-        if self.rc == "ok" {
-            return Ok(());
-        }
-        let msg = clean(self.msg.as_deref().unwrap_or(""));
-        let code = match msg.as_str() {
-            "api.err.LoginRequired" | "api.err.Invalid" => code::UNAUTHORIZED,
-            "api.err.NoPermission" => code::FORBIDDEN,
-            "api.err.NoSiteContext" | "api.err.UnknownSite" => code::NOT_FOUND,
-            _ => code::INVALID,
-        };
-        Err(ControllerError::new(
-            code,
-            format!("{}: {msg}", super::client::endpoint(path)),
-        ))
-    }
-}
-
-#[derive(Debug, Default, Deserialize)]
-#[serde(default)]
-pub struct WSite {
-    #[serde(rename = "_id")]
-    pub id: String,
-    pub name: String,
-    pub desc: String,
-    pub role: Option<String>,
-}
-
-#[derive(Debug, Default, Deserialize)]
-#[serde(default)]
-pub struct WSysinfo {
-    pub version: Option<String>,
-}
-
-#[derive(Debug, Default, Deserialize)]
-#[serde(default)]
-pub struct WNetwork {
-    #[serde(rename = "_id")]
-    pub id: String,
-    pub name: String,
-    pub purpose: String,
-    #[serde(deserialize_with = "loose_u16")]
-    pub vlan: Option<u16>,
-    pub vlan_enabled: Option<bool>,
-    pub ip_subnet: Option<String>,
-    pub ipv6_interface_type: Option<String>,
-    pub ipv6_subnet: Option<String>,
-    pub enabled: Option<bool>,
-}
-
-/// A client, from `stat/sta` (active) or `rest/user` (known).
-#[derive(Debug, Default, Deserialize)]
-#[serde(default)]
-pub struct WClient {
-    // Optional presentation fields have changed type across controller releases. A malformed
-    // one must never invalidate a membership read.
-    pub icon_filename: serde_json::Value,
-    pub dev_id_override: serde_json::Value,
-    pub dev_id: serde_json::Value,
-    #[serde(rename = "_id")]
-    pub id: Option<String>,
-    pub mac: String,
-    pub name: Option<String>,
-    pub hostname: Option<String>,
-    pub ip: Option<String>,
-    pub fixed_ip: Option<String>,
-    pub last_ipv6: Vec<String>,
-    pub network_id: Option<String>,
-    pub last_connection_network_id: Option<String>,
-    pub is_wired: Option<bool>,
-    pub last_seen: Option<i64>,
-    pub sw_mac: Option<String>,
-    #[serde(deserialize_with = "loose_u16")]
-    pub sw_port: Option<u16>,
-    pub ap_mac: Option<String>,
-    pub essid: Option<String>,
-    pub oui: Option<String>,
-    /// The client groups the record says it is in, when it says.
-    pub network_members_group_ids: Option<Vec<String>>,
-}
-
-#[derive(Debug, Default, Deserialize)]
-#[serde(default)]
-pub struct WDeviceUplink {
-    pub uplink_mac: Option<String>,
-    #[serde(deserialize_with = "loose_u16")]
-    pub uplink_remote_port: Option<u16>,
-}
-
-#[derive(Debug, Default, Deserialize)]
-#[serde(default)]
-pub struct WDevice {
-    pub icon_filename: serde_json::Value,
-    pub mac: String,
-    pub name: Option<String>,
-    pub model: String,
-    #[serde(rename = "type")]
-    pub kind: String,
-    pub adopted: Option<bool>,
-    pub state: Option<i64>,
-    pub last_seen: Option<i64>,
-    pub ip: Option<String>,
-    pub uplink: Option<WDeviceUplink>,
-    pub is_access_point: Option<bool>,
-    pub lldp_table: serde_json::Value,
-    pub device_mode_override: Option<String>,
-    /// A switch's ports, for their labels.
-    pub port_table: Vec<WPort>,
-}
-
-/// One port of a switch's `port_table`.
-#[derive(Debug, Default, Deserialize)]
-#[serde(default)]
-pub struct WPort {
-    #[serde(deserialize_with = "loose_u16")]
-    pub port_idx: Option<u16>,
-    pub up: Option<bool>,
-    pub is_uplink: Option<bool>,
-    pub name: Option<String>,
-}
-
 /// Ports of one switch whose labels are read at most.
 const MAX_PORTS: usize = 128;
-
-/// A client group (`network-members-groups`): `type` `CLIENTS` holds client MACs.
-#[derive(Debug, Default, Deserialize)]
-#[serde(default)]
-pub struct WGroup {
-    pub id: String,
-    pub name: String,
-    #[serde(rename = "type")]
-    pub kind: String,
-    /// `None`: missing (or null), never taken as no members.
-    pub members: Option<Vec<String>>,
-}
-
-/// The group type that holds clients.
-pub const CLIENTS: &str = "CLIENTS";
-
-/// A device tag (`device-tags`).
-#[derive(Debug, Default, Deserialize)]
-#[serde(default)]
-pub struct WTag {
-    #[serde(rename = "_id")]
-    pub id: String,
-    pub name: String,
-    /// `None`: missing (or null), never taken as no members.
-    pub member_device_macs: Option<Vec<String>>,
-}
-
-/// A number the API sends as a number or a string; anything else (or out of range) is absent.
-pub(crate) fn loose_u16<'de, D: Deserializer<'de>>(d: D) -> Result<Option<u16>, D::Error> {
-    let v = Option::<serde_json::Value>::deserialize(d)?;
-    Ok(match v {
-        Some(serde_json::Value::Number(n)) => n.as_u64().and_then(|n| u16::try_from(n).ok()),
-        Some(serde_json::Value::String(s)) => s.trim().parse().ok(),
-        _ => None,
-    })
-}
 
 // ---------------------------------------------------------------------------------------------
 // Normalising
@@ -463,9 +226,9 @@ fn site_devices(l: &SiteLists) -> Result<(Vec<DeviceInfo>, bool), ControllerErro
         }
         adoption_reported &= d.adopted.is_some();
         devices.push(DeviceInfo {
-            artwork: icon_name(&d.icon_filename).map(|custom| picket_api::unifi::Artwork {
-                custom: Some(custom),
-                ..Default::default()
+            artwork: icons::device_key(&d.model).map(|key| Artwork {
+                keys: vec![key],
+                custom_url: None,
             }),
             icon: None,
             mac: m,
@@ -606,6 +369,7 @@ pub fn assemble(l: SiteLists) -> Result<(SiteInventory, bool), ControllerError> 
     // Clients: known ones, then the active list over them (it has the live location). A record
     // that lists its groups must list the ones that list it.
     let mut clients: BTreeMap<String, ClientInfo> = BTreeMap::new();
+    let mut client_icons: BTreeMap<String, ClientIcon> = BTreeMap::new();
     for (list, active) in [(&l.known, false), (&l.active, true)] {
         let mut seen = BTreeSet::new();
         for c in list {
@@ -632,12 +396,24 @@ pub fn assemble(l: SiteLists) -> Result<(SiteInventory, bool), ControllerError> 
                     ));
                 }
             }
+            client_icons.entry(m.clone()).or_default().update(c);
             let e = clients.entry(m.clone()).or_insert_with(|| ClientInfo {
                 mac: m,
                 ..Default::default()
             });
             merge_client(e, c, active)?;
             bound("clients", clients.len(), MAX_SITE_CLIENTS)?;
+        }
+    }
+    for (m, icon) in client_icons {
+        let keys = icon.keys();
+        if let Some(c) = clients.get_mut(&m)
+            && !keys.is_empty()
+        {
+            c.artwork = Some(Artwork {
+                keys,
+                custom_url: icon.custom.map(|i| i.url),
+            });
         }
     }
     for (m, gs) in &memberships {
@@ -689,38 +465,12 @@ pub fn assemble(l: SiteLists) -> Result<(SiteInventory, bool), ControllerError> 
     Ok((site, adoption_reported))
 }
 
-fn icon_name(v: &serde_json::Value) -> Option<String> {
-    let value = v.as_str()?;
-    (value.len() <= 128
-        && !value.is_empty()
-        && value
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b)))
-    .then(|| value.to_owned())
-}
-
-fn fingerprint(v: &serde_json::Value) -> Option<u32> {
-    v.as_u64()
-        .and_then(|n| u32::try_from(n).ok())
-        .or_else(|| v.as_str()?.parse().ok())
-        .filter(|n| *n != 0)
-}
-
 fn merge_client(e: &mut ClientInfo, c: &WClient, active: bool) -> Result<(), ControllerError> {
     let set = |dst: &mut Option<String>, v: Option<&str>| {
         if let Some(v) = clean_opt(v) {
             *dst = Some(v);
         }
     };
-    let custom = icon_name(&c.icon_filename);
-    let manual = fingerprint(&c.dev_id_override);
-    let detected = fingerprint(&c.dev_id);
-    if custom.is_some() || manual.is_some() || detected.is_some() {
-        let a = e.artwork.get_or_insert_default();
-        a.custom = custom.or(a.custom.take());
-        a.manual = manual.or(a.manual);
-        a.detected = detected.or(a.detected);
-    }
     set(&mut e.name, c.name.as_deref());
     set(&mut e.hostname, c.hostname.as_deref());
     set(&mut e.oui, c.oui.as_deref());
@@ -777,7 +527,11 @@ async fn legacy_list<T: serde::de::DeserializeOwned>(
     path: &str,
     max: u64,
 ) -> Result<Vec<T>, ControllerError> {
-    client.get::<Legacy<T>>(path, max).await?.ok(path)
+    client
+        .get::<Legacy<T>>(path, max)
+        .await?
+        .ok(path)
+        .map_err(super::client::error)
 }
 
 /// Reads every site `cfg.sites` names, one request at a time. Never fails: an error leaves the
@@ -857,7 +611,7 @@ async fn read_sites(
                 inv.version = s.into_iter().find_map(|s| clean_opt(s.version.as_deref()));
             }
         }
-        let networks = legacy_list(client, &legacy(&name, "rest/networkconf"), MAX_META_BYTES).await?;
+        let networks = legacy_list(client, &networks_path(&name, None), MAX_META_BYTES).await?;
         let active = legacy_list(client, &legacy(&name, "stat/sta"), MAX_LIST_BYTES).await?;
         let known = legacy_list(client, &legacy(&name, "rest/user"), MAX_LIST_BYTES).await?;
         let devices = legacy_list(client, &legacy(&name, "stat/device"), MAX_LIST_BYTES).await?;
@@ -867,7 +621,7 @@ async fn read_sites(
         tags_cap &= tags.is_some();
         // The NAT rule list, as the redirect work reads it: the capability is what the
         // controller answers, never assumed. A failure here costs only the capability.
-        let nat_path = super::nat::nat_path(&name, None);
+        let nat_path = nat_path(&name, None);
         nat_cap &= match optional::<serde_json::Value>(client, &nat_path, MAX_META_BYTES).await {
             Ok(Some(v)) => super::nat::parse_list(&nat_path, v).is_ok(),
             Ok(None) => false,
@@ -931,19 +685,29 @@ mod tests {
     }
 
     #[test]
-    fn artwork_hints_do_not_affect_memberships() {
-        let mut client = ClientInfo::default();
-        for doc in [
-            serde_json::json!({"icon_filename":"desk.png", "dev_id_override":"7"}),
-            serde_json::json!({"dev_id":8, "icon_filename":"../other", "dev_id_override":true}),
-        ] {
-            let raw: WClient = serde_json::from_value(doc).unwrap();
-            merge_client(&mut client, &raw, true).unwrap();
+    fn icons_come_from_every_record_of_a_client_and_from_a_devices_model() {
+        fn json<T: serde::de::DeserializeOwned>(v: serde_json::Value) -> T {
+            serde_json::from_value(v).unwrap()
         }
-        let a = client.artwork.unwrap();
-        assert_eq!(a.custom.as_deref(), Some("desk.png"));
-        assert_eq!((a.manual, a.detected), (Some(7), Some(8)));
-        assert!(client.groups.is_empty());
+        let (site, _) = assemble(SiteLists {
+            site: json(serde_json::json!({"_id": "site", "name": "default"})),
+            known: json(serde_json::json!([
+                {"mac": "02:00:00:00:00:01", "dev_id_override": "7", "ai_icon": {"icon_id": "up-1",
+                    "assets": [{"url": "https://ui.com/up-1.png", "width": 129, "height": 129}]}},
+                {"mac": "02:00:00:00:00:02"},
+            ])),
+            active: json(serde_json::json!([{"mac": "02:00:00:00:00:01", "dev_id": 8}])),
+            devices: json(
+                serde_json::json!([{"mac": "02:00:00:00:00:11", "type": "udm", "model": "UDMA6A8"}]),
+            ),
+            ..Default::default()
+        })
+        .unwrap();
+        let a = site.clients[0].artwork.as_ref().unwrap();
+        assert_eq!(a.keys, ["custom/up-1", "fingerprint/7", "fingerprint/8"]);
+        assert_eq!(a.custom_url.as_deref(), Some("https://ui.com/up-1.png"));
+        assert!(site.clients[0].groups.is_empty() && site.clients[1].artwork.is_none());
+        assert_eq!(site.devices[0].artwork.as_ref().unwrap().keys, ["model/UDMA6A8"]);
     }
 
     use super::*;

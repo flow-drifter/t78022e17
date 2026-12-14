@@ -1,0 +1,639 @@
+//! HTTPS to the UniFi console: one HTTP/1.1 connection at a time, the API key in `X-API-KEY`,
+//! every call bounded in time and bytes, no redirect followed and no proxy used.
+//!
+//! Trust is what the caller says ([`Trust`]), never less. A certificate it doesn't trust is
+//! `tls_untrusted`, and nothing is sent. Plain HTTP and an unverified certificate are for the
+//! controller on this host only ([`Trust::Loopback`]): the key never leaves the machine then.
+//!
+//! The API key never reaches a log, an error or `Debug`.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use bytes::Bytes;
+use http::{HeaderValue, Method, Request, StatusCode, header};
+use http_body_util::{BodyExt, Full};
+use hyper::body::Incoming;
+use hyper::client::conn::http1::SendRequest;
+use hyper_util::rt::TokioIo;
+use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::crypto::WebPkiSupportedAlgorithms;
+use rustls::{CertificateError, ClientConfig, DigitallySignedStruct, SignatureScheme};
+use rustls_pki_types::{CertificateDer, ServerName, UnixTime};
+use serde::de::DeserializeOwned;
+use tokio::net::TcpStream;
+
+use crate::{Error, code};
+
+/// The header the UniFi console reads the API key from.
+const API_KEY_HEADER: &str = "x-api-key";
+/// Most bytes of a reply to a write, or of an error reply.
+pub const MAX_SMALL: u64 = 1 << 20;
+
+/// Time bounds of one call.
+#[derive(Clone, Copy, Debug)]
+pub struct Timeouts {
+    /// Name lookup, TCP connect and the TLS handshake.
+    pub connect: Duration,
+    /// From sending a request to its response head.
+    pub response: Duration,
+    /// Between body chunks.
+    pub body_idle: Duration,
+    /// A whole reply body.
+    pub body_total: Duration,
+}
+
+impl Default for Timeouts {
+    fn default() -> Self {
+        Self {
+            connect: Duration::from_secs(10),
+            response: Duration::from_secs(30),
+            body_idle: Duration::from_secs(30),
+            body_total: Duration::from_secs(120),
+        }
+    }
+}
+
+/// `https://<host>[:port]`, or `http://` to a loopback host, checked.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Origin {
+    pub host: String,
+    pub port: u16,
+    /// `host[:port]` as the `Host` header carries it.
+    pub authority: String,
+    pub https: bool,
+}
+
+impl Origin {
+    /// Parses the controller URL: no user info, path, query or fragment, and `http` only to a
+    /// loopback host.
+    pub fn parse(s: &str) -> Result<Self, Error> {
+        let bad = |why: &str| Error::new(code::INVALID, format!("controller url: {why}"));
+        let u = url::Url::parse(s.trim()).map_err(|_| bad("not a URL"))?;
+        let https = match u.scheme() {
+            "https" => true,
+            "http" => false,
+            _ => return Err(bad("must use https")),
+        };
+        if !u.username().is_empty() || u.password().is_some() {
+            return Err(bad("must not carry user info"));
+        }
+        if u.query().is_some() || u.fragment().is_some() || !(u.path().is_empty() || u.path() == "/") {
+            return Err(bad("must have no path, query or fragment"));
+        }
+        let host = match u.host() {
+            Some(url::Host::Domain(d)) => d.to_owned(),
+            Some(url::Host::Ipv4(a)) => a.to_string(),
+            Some(url::Host::Ipv6(a)) => a.to_string(),
+            None => return Err(bad("has no host")),
+        };
+        let default_port = if https { 443 } else { 80 };
+        let port = u.port().unwrap_or(default_port);
+        let bracketed = if host.contains(':') {
+            format!("[{host}]")
+        } else {
+            host.clone()
+        };
+        let authority = if port == default_port {
+            bracketed
+        } else {
+            format!("{bracketed}:{port}")
+        };
+        let origin = Self {
+            host,
+            port,
+            authority,
+            https,
+        };
+        if !https && !origin.is_loopback() {
+            return Err(bad("must use https, except to a loopback host"));
+        }
+        Ok(origin)
+    }
+
+    /// Whether the controller is on this host, as the URL names it: `localhost` or a loopback
+    /// address.
+    pub fn is_loopback(&self) -> bool {
+        self.host.eq_ignore_ascii_case("localhost")
+            || self
+                .host
+                .parse::<std::net::IpAddr>()
+                .is_ok_and(|ip| ip.is_loopback())
+    }
+
+    fn server_name(&self) -> Result<ServerName<'static>, Error> {
+        match self.host.parse::<std::net::IpAddr>() {
+            Ok(ip) => Ok(ServerName::IpAddress(ip.into())),
+            Err(_) => ServerName::try_from(self.host.clone())
+                .map_err(|_| Error::new(code::INVALID, "controller url: bad host name")),
+        }
+    }
+}
+
+/// Which controller certificate is trusted.
+#[derive(Clone, Debug)]
+pub enum Trust {
+    /// Exactly the leaf certificate whose DER has this SHA-256.
+    Pin([u8; 32]),
+    /// One that chains to these roots and names the host.
+    Roots(rustls::RootCertStore),
+    /// The controller on this host: any certificate, or plain HTTP. A client for another host is
+    /// refused.
+    Loopback,
+}
+
+/// Accepts one leaf certificate by its DER's SHA-256, or (`None`) any. Handshake signatures are
+/// still verified, so the peer holds that certificate's key.
+#[derive(Debug)]
+struct LeafVerifier {
+    want: Option<[u8; 32]>,
+    algs: WebPkiSupportedAlgorithms,
+}
+
+/// SHA-256 of `b`.
+pub fn sha256(b: &[u8]) -> [u8; 32] {
+    let mut out = [0; 32];
+    out.copy_from_slice(aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, b).as_ref());
+    out
+}
+
+impl ServerCertVerifier for LeafVerifier {
+    fn verify_server_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        _server_name: &ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: UnixTime,
+    ) -> Result<ServerCertVerified, rustls::Error> {
+        // The operator trusts this one certificate as it is: its name and dates are theirs to
+        // vouch for (a console's self-signed certificate names neither its address nor a CA).
+        if self.want.is_none_or(|want| sha256(end_entity.as_ref()) == want) {
+            Ok(ServerCertVerified::assertion())
+        } else {
+            Err(rustls::Error::InvalidCertificate(
+                CertificateError::ApplicationVerificationFailure,
+            ))
+        }
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls12_signature(message, cert, dss, &self.algs)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls13_signature(message, cert, dss, &self.algs)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.algs.supported_schemes()
+    }
+}
+
+/// TLS 1.2 or 1.3, ALPN `http/1.1`.
+fn tls_config(trust: Trust) -> Result<Arc<ClientConfig>, Error> {
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let builder = ClientConfig::builder_with_provider(Arc::clone(&provider))
+        .with_protocol_versions(&[&rustls::version::TLS13, &rustls::version::TLS12])
+        .map_err(|e| Error::new(code::INVALID, format!("TLS versions: {e}")))?;
+    let want = match trust {
+        Trust::Roots(roots) => {
+            let mut c = builder.with_root_certificates(roots).with_no_client_auth();
+            c.alpn_protocols = vec![b"http/1.1".to_vec()];
+            return Ok(Arc::new(c));
+        }
+        Trust::Pin(want) => Some(want),
+        Trust::Loopback => None,
+    };
+    let mut c = builder
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(LeafVerifier {
+            want,
+            algs: provider.signature_verification_algorithms,
+        }))
+        .with_no_client_auth();
+    c.alpn_protocols = vec![b"http/1.1".to_vec()];
+    Ok(Arc::new(c))
+}
+
+/// The API key, kept out of `Debug`.
+#[derive(Clone)]
+pub struct ApiKey(HeaderValue);
+
+impl ApiKey {
+    pub fn new(value: &str) -> Result<Self, Error> {
+        let mut v = HeaderValue::from_str(value)
+            .ok()
+            .filter(|_| !value.is_empty() && value.len() <= 512)
+            .ok_or_else(|| Error::new(code::NO_SECRET, "the API key isn't a usable header value"))?;
+        v.set_sensitive(true);
+        Ok(Self(v))
+    }
+}
+
+impl std::fmt::Debug for ApiKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ApiKey(..)")
+    }
+}
+
+/// A reply: its status and bounded body.
+#[derive(Debug)]
+pub struct Reply {
+    pub status: StatusCode,
+    pub body: Result<Bytes, Error>,
+}
+
+/// A client for one controller, with at most one connection: calls wait for each other.
+pub struct Client {
+    origin: Origin,
+    key: ApiKey,
+    tls: Arc<ClientConfig>,
+    user_agent: HeaderValue,
+    conn: tokio::sync::Mutex<Option<SendRequest<Full<Bytes>>>>,
+    pub timeouts: Timeouts,
+}
+
+impl std::fmt::Debug for Client {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Client")
+            .field("origin", &self.origin)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Whether a handshake failed on the peer's certificate (as opposed to the network).
+fn untrusted(e: &std::io::Error) -> bool {
+    e.get_ref()
+        .and_then(|i| i.downcast_ref::<rustls::Error>())
+        .is_some_and(|t| {
+            matches!(
+                t,
+                rustls::Error::InvalidCertificate(_) | rustls::Error::NoCertificatesPresented
+            )
+        })
+}
+
+impl Client {
+    /// `user_agent` is the program and its version.
+    pub fn new(url: &str, api_key: &str, trust: Trust, user_agent: &str) -> Result<Self, Error> {
+        let origin = Origin::parse(url)?;
+        let loopback = matches!(trust, Trust::Loopback);
+        if loopback && !origin.is_loopback() {
+            return Err(Error::new(
+                code::INVALID,
+                "controller url: an unverified certificate is for a loopback host only",
+            ));
+        }
+        if !loopback && !origin.https {
+            return Err(Error::new(code::INVALID, "controller url: must use https"));
+        }
+        Ok(Self {
+            origin,
+            key: ApiKey::new(api_key)?,
+            tls: tls_config(trust)?,
+            user_agent: HeaderValue::from_str(user_agent)
+                .map_err(|_| Error::new(code::INVALID, "unusable user agent"))?,
+            conn: tokio::sync::Mutex::new(None),
+            timeouts: Timeouts::default(),
+        })
+    }
+
+    pub fn origin(&self) -> &Origin {
+        &self.origin
+    }
+
+    async fn connect(&self) -> Result<SendRequest<Full<Bytes>>, Error> {
+        let t = self.timeouts.connect;
+        let timeout = || Error::new(code::TIMEOUT, "connecting to the controller timed out");
+        let addrs: Vec<std::net::SocketAddr> = tokio::time::timeout(
+            t,
+            tokio::net::lookup_host((self.origin.host.as_str(), self.origin.port)),
+        )
+        .await
+        .map_err(|_| timeout())?
+        .map_err(|e| Error::new(code::UNREACHABLE, format!("resolving: {}", e)))?
+        .take(4)
+        .collect();
+        let mut last = Error::new(code::UNREACHABLE, "no address for the controller");
+        for a in addrs {
+            match self.handshake(a).await {
+                Ok(sender) => return Ok(sender),
+                Err(e) if e.code == code::TLS_UNTRUSTED => return Err(e),
+                Err(e) => last = e,
+            }
+        }
+        Err(last)
+    }
+
+    async fn handshake(&self, addr: std::net::SocketAddr) -> Result<SendRequest<Full<Bytes>>, Error> {
+        let t = self.timeouts.connect;
+        let timeout = || Error::new(code::TIMEOUT, "connecting to the controller timed out");
+        let tcp = tokio::time::timeout(t, TcpStream::connect(addr))
+            .await
+            .map_err(|_| timeout())?
+            .map_err(|e| Error::new(code::UNREACHABLE, e))?;
+        #[expect(clippy::let_underscore_must_use, reason = "best-effort socket tuning")]
+        let _ = tcp.set_nodelay(true);
+        if !self.origin.https {
+            return http1(TokioIo::new(tcp), t).await;
+        }
+        let tls = tokio::time::timeout(
+            t,
+            tokio_rustls::TlsConnector::from(Arc::clone(&self.tls)).connect(self.origin.server_name()?, tcp),
+        )
+        .await
+        .map_err(|_| timeout())?
+        .map_err(|e| {
+            if untrusted(&e) {
+                Error::new(code::TLS_UNTRUSTED, e)
+            } else {
+                Error::new(code::UNREACHABLE, e)
+            }
+        })?;
+        http1(TokioIo::new(tls), t).await
+    }
+
+    fn request(
+        &self,
+        method: &Method,
+        path: &str,
+        body: Option<&serde_json::Value>,
+    ) -> Result<Request<Full<Bytes>>, Error> {
+        let invalid = |e: &dyn std::fmt::Display| Error::new(code::INVALID, e);
+        let mut b = Request::builder()
+            .method(method.clone())
+            .uri(path)
+            .header(header::HOST, self.origin.authority.as_str())
+            .header(header::ACCEPT, "application/json")
+            .header(header::USER_AGENT, self.user_agent.clone())
+            .header(API_KEY_HEADER, self.key.0.clone());
+        let bytes = match body {
+            Some(v) => {
+                b = b.header(header::CONTENT_TYPE, "application/json");
+                Bytes::from(serde_json::to_vec(v).map_err(|e| invalid(&e))?)
+            }
+            None => Bytes::new(),
+        };
+        b.body(Full::new(bytes)).map_err(|e| invalid(&e))
+    }
+
+    /// Sends one request and reads its reply, at most `max` bytes. A GET that fails on a reused
+    /// connection is sent once more on a fresh one; a write never is (it may have been applied).
+    pub async fn call(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<&serde_json::Value>,
+        max: u64,
+    ) -> Result<Reply, Error> {
+        let mut slot = self.conn.lock().await;
+        let reused = slot.take().filter(|s| !s.is_closed() && s.is_ready());
+        let retry = method == Method::GET;
+        let resp = match reused {
+            Some(mut s) => match tokio::time::timeout(
+                self.timeouts.response,
+                s.send_request(self.request(&method, path, body)?),
+            )
+            .await
+            {
+                Ok(Ok(r)) => Some((r, s)),
+                _ if retry => None,
+                Ok(Err(e)) => return Err(Error::new(code::UNREACHABLE, e)),
+                Err(_) => return Err(Error::new(code::TIMEOUT, "no reply in time")),
+            },
+            None => None,
+        };
+        let (resp, sender) = match resp {
+            Some(r) => r,
+            None => {
+                let mut s = self.connect().await?;
+                match tokio::time::timeout(
+                    self.timeouts.response,
+                    s.send_request(self.request(&method, path, body)?),
+                )
+                .await
+                {
+                    Ok(Ok(r)) => (r, s),
+                    Ok(Err(e)) => return Err(Error::new(code::UNREACHABLE, e)),
+                    Err(_) => return Err(Error::new(code::TIMEOUT, "no reply in time")),
+                }
+            }
+        };
+        let status = resp.status();
+        let limit = if status.is_success() { max } else { MAX_SMALL };
+        let declared = resp
+            .headers()
+            .get(header::CONTENT_LENGTH)
+            .and_then(|v| v.to_str().ok()?.parse::<u64>().ok());
+        if declared.is_some_and(|l| l > limit) {
+            return Ok(Reply {
+                status,
+                body: Err(over(path, limit)),
+            });
+        }
+        let body = self.read_body(resp.into_body(), path, limit).await;
+        if body.is_ok() {
+            *slot = Some(sender);
+        }
+        Ok(Reply { status, body })
+    }
+
+    /// A body of at most `limit` bytes, with an idle timeout between chunks and an overall
+    /// deadline, so a peer that drips bytes can't hold a call open.
+    async fn read_body(&self, mut body: Incoming, path: &str, limit: u64) -> Result<Bytes, Error> {
+        let slow = || Error::new(code::TIMEOUT, "reply stalled or too slow");
+        let deadline = tokio::time::Instant::now() + self.timeouts.body_total;
+        let mut buf = bytes::BytesMut::new();
+        loop {
+            let idle = tokio::time::Instant::now() + self.timeouts.body_idle;
+            let frame = tokio::time::timeout_at(deadline.min(idle), body.frame())
+                .await
+                .map_err(|_| slow())?;
+            let Some(frame) = frame else { break };
+            let frame = frame.map_err(|e| Error::new(code::TIMEOUT, e))?;
+            if let Some(chunk) = frame.data_ref() {
+                if (buf.len() + chunk.len()) as u64 > limit {
+                    return Err(over(path, limit));
+                }
+                buf.extend_from_slice(chunk);
+            }
+        }
+        Ok(buf.freeze())
+    }
+
+    /// GET `path` and decode a 200 reply as `T`, at most `max` bytes.
+    pub async fn get<T: DeserializeOwned>(&self, path: &str, max: u64) -> Result<T, Error> {
+        let r = self.call(Method::GET, path, None, max).await?;
+        decode(path, &r)
+    }
+}
+
+/// An HTTP/1.1 connection over `io`, driven until it closes.
+async fn http1<I>(io: I, t: Duration) -> Result<SendRequest<Full<Bytes>>, Error>
+where
+    I: hyper::rt::Read + hyper::rt::Write + Unpin + Send + 'static,
+{
+    let (sender, conn) = tokio::time::timeout(t, hyper::client::conn::http1::handshake(io))
+        .await
+        .map_err(|_| Error::new(code::TIMEOUT, "connecting to the controller timed out"))?
+        .map_err(|e| Error::new(code::UNREACHABLE, e))?;
+    tokio::spawn(async move {
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "connection driver errors surface through the request"
+        )]
+        let _ = conn.await;
+    });
+    Ok(sender)
+}
+
+fn over(path: &str, limit: u64) -> Error {
+    Error::new(
+        code::TRUNCATED,
+        format!("{} is over {limit} bytes", endpoint(path)),
+    )
+}
+
+/// The endpoint of `path` without the site name, for messages.
+pub fn endpoint(path: &str) -> String {
+    let p = path.split('?').next().unwrap_or(path);
+    let mut out = Vec::new();
+    let mut skip = false;
+    for seg in p.split('/') {
+        if skip {
+            out.push("<site>");
+            skip = false;
+            continue;
+        }
+        skip = seg == "s" || seg == "site";
+        out.push(seg);
+    }
+    crate::text(&out.join("/"), 96)
+}
+
+/// The error a non-2xx status means.
+pub fn status_error(path: &str, s: StatusCode) -> Error {
+    let what = endpoint(path);
+    match s {
+        StatusCode::UNAUTHORIZED => {
+            Error::new(code::UNAUTHORIZED, format!("{what}: the API key was refused"))
+        }
+        StatusCode::FORBIDDEN => Error::new(
+            code::FORBIDDEN,
+            format!("{what}: the key's role doesn't permit it"),
+        ),
+        StatusCode::NOT_FOUND => Error::new(code::NOT_FOUND, format!("{what}: not on this controller")),
+        s => Error::new(format!("http_{}", s.as_u16()), what),
+    }
+}
+
+/// Decodes a 2xx reply as `T`; anything else is its status's error, and a body that isn't `T`
+/// is `incompatible`.
+pub fn decode<T: DeserializeOwned>(path: &str, r: &Reply) -> Result<T, Error> {
+    if !r.status.is_success() {
+        return Err(status_error(path, r.status));
+    }
+    serde_json::from_slice(r.body.as_ref().map_err(Clone::clone)?).map_err(|e| {
+        Error::new(
+            code::INCOMPATIBLE,
+            format!("{}: {}", endpoint(path), json_error(&e)),
+        )
+    })
+}
+
+/// What is wrong with a reply, without quoting it: serde's own messages carry the values.
+fn json_error(e: &serde_json::Error) -> String {
+    let kind = match e.classify() {
+        serde_json::error::Category::Data => "a value of the wrong type or out of range",
+        serde_json::error::Category::Eof => "truncated JSON",
+        _ => "malformed JSON",
+    };
+    format!("{kind} at line {} column {}", e.line(), e.column())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn origins_are_https_hosts_only() {
+        let o = Origin::parse("https://unifi.lan").unwrap();
+        assert_eq!(
+            (o.host.as_str(), o.port, o.authority.as_str()),
+            ("unifi.lan", 443, "unifi.lan")
+        );
+        let o = Origin::parse("https://192.168.1.1:8443/").unwrap();
+        assert_eq!(o.authority, "192.168.1.1:8443");
+        let o = Origin::parse("https://[fd00::1]").unwrap();
+        assert_eq!((o.host.as_str(), o.authority.as_str()), ("fd00::1", "[fd00::1]"));
+        for bad in [
+            "http://unifi.lan",
+            "https://u:p@unifi.lan",
+            "https://unifi.lan/proxy",
+            "https://unifi.lan?x=1",
+            "unifi.lan",
+        ] {
+            assert_eq!(Origin::parse(bad).unwrap_err().code, code::INVALID, "{bad}");
+        }
+    }
+
+    #[test]
+    fn only_a_loopback_controller_goes_unverified_or_without_tls() {
+        let client = |url: &str, trust: Trust| Client::new(url, "k", trust, "test/1").map(|_| ());
+        let roots = || Trust::Roots(rustls::RootCertStore::empty());
+        for url in [
+            "https://127.0.0.1",
+            "http://127.0.0.1:8080",
+            "http://localhost",
+            "https://[::1]",
+        ] {
+            assert!(client(url, Trust::Loopback).is_ok(), "{url}");
+        }
+        for (url, trust) in [
+            ("https://192.0.2.1", Trust::Loopback),
+            ("https://localhost.example", Trust::Loopback),
+            ("http://192.0.2.1", roots()),
+            ("http://127.0.0.1", roots()),
+            ("http://127.0.0.1", Trust::Pin([0; 32])),
+        ] {
+            assert_eq!(client(url, trust).unwrap_err().code, code::INVALID, "{url}");
+        }
+        assert!(client("https://192.0.2.1", roots()).is_ok());
+        assert!(client("https://192.0.2.1", Trust::Pin([0; 32])).is_ok());
+    }
+
+    #[test]
+    fn a_malformed_path_is_refused_instead_of_replaced() {
+        let client = Client::new("http://127.0.0.1", "k", Trust::Loopback, "test/1").unwrap();
+        let refused = client.request(&Method::DELETE, "/group/a b", None).unwrap_err();
+        assert_eq!(refused.code, code::INVALID);
+        assert!(client.request(&Method::DELETE, "/group/a", None).is_ok());
+    }
+
+    #[test]
+    fn the_key_stays_out_of_debug_and_messages() {
+        let k = ApiKey::new("s3cr3t-key").unwrap();
+        assert!(!format!("{k:?}").contains("s3cr3t"));
+        assert_eq!(ApiKey::new("").unwrap_err().code, code::NO_SECRET);
+        assert_eq!(ApiKey::new("a\nb").unwrap_err().code, code::NO_SECRET);
+        assert_eq!(
+            endpoint("/proxy/network/api/s/default/stat/sta"),
+            "/proxy/network/api/s/<site>/stat/sta"
+        );
+        assert_eq!(
+            endpoint("/proxy/network/v2/api/site/default/network-members-groups"),
+            "/proxy/network/v2/api/site/<site>/network-members-groups"
+        );
+    }
+}

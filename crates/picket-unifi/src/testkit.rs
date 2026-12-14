@@ -1,0 +1,699 @@
+//! One fake UniFi Network controller for every program's tests, so a quirk found by one holds in
+//! the others' tests too. [`State`] answers requests as Network 11.1.61 did when it was checked
+//! against a real gateway; [`Server`] serves one over HTTPS on loopback.
+//!
+//! What it holds callers to, all seen on the controller:
+//!
+//! - The API key on every request: else 401. An unknown site is 401 on the legacy API and 404 on
+//!   v2.
+//! - A NAT rule: SNAT and DNAT need a translated address and MASQUERADE may have none, an `exclude`
+//!   rule too; a `FIREWALL_GROUPS` filter may carry neither address, port nor network, not even
+//!   empty ones, and names groups that exist; an `ADDRESS_AND_PORT` filter without an address
+//!   leaves it out (an empty one is refused); `rule_index` is unique on the site. The stored rule
+//!   has fields the request left out.
+//! - A firewall group's name is unique and at most 64 characters. Deleting one a NAT rule still
+//!   names *succeeds*, and from then on that rule can't be updated.
+//! - Creations of NAT rules and WAN SLAs answer 201; deletions of them have no body.
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::cast_possible_truncation,
+    clippy::disallowed_methods,
+    reason = "a test fixture: a broken one should panic"
+)]
+
+use std::collections::{BTreeMap, VecDeque};
+use std::net::SocketAddr;
+use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use bytes::Bytes;
+use http::{Method, Request, Response};
+use http_body_util::{BodyExt, Full};
+use hyper::body::Incoming;
+use hyper::service::service_fn;
+use hyper_util::rt::TokioIo;
+use rustls_pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+use serde_json::{Value, json};
+use tokio::net::TcpListener;
+
+use crate::api::NETWORK;
+
+/// The API key it accepts.
+pub const KEY: &str = "fixture-api-key";
+/// The version it reports.
+pub const VERSION: &str = "11.1.61";
+
+/// A site's objects, as the controller holds them.
+#[derive(Clone, Debug, Default)]
+pub struct Site {
+    pub id: String,
+    pub name: String,
+    pub role: String,
+    pub networks: Vec<Value>,
+    pub sta: Vec<Value>,
+    pub users: Vec<Value>,
+    pub devices: Vec<Value>,
+    pub groups: Vec<Value>,
+    /// `None`: no `device-tags` (404).
+    pub tags: Option<Vec<Value>>,
+    /// The event list (`system-log/all`), newest first; `None`: none (404).
+    pub events: Option<Vec<Value>>,
+    /// The wired port timeline (`v2 ports/history/timeline`), each entry with its `timestamp`;
+    /// a read gets those within its `start` and `end`. `None`: none (404). The reply format is
+    /// synthetic: no raw controller reply was kept.
+    pub timeline: Option<Vec<Value>>,
+    /// `None`: no v2 `nat` (404).
+    pub nat: Option<Vec<Value>>,
+    pub firewall_groups: Vec<Value>,
+    pub wan_slas: Vec<Value>,
+    /// `rest/setting`, each with its `key`.
+    pub settings: Vec<Value>,
+}
+
+/// The controller: its sites, the requests it got, and the faults a test asks for.
+#[derive(Debug, Default)]
+pub struct State {
+    pub sites: Vec<Site>,
+    /// Path suffix → status answered instead.
+    pub fail: BTreeMap<String, u16>,
+    /// Every request: method and path.
+    pub requests: Vec<(Method, String)>,
+    /// Every request's path and query string.
+    pub queries: Vec<(String, String)>,
+    /// Requests without the right API key.
+    pub unauthorised: usize,
+    next_id: u32,
+    /// Creations answer without the new object's id.
+    pub anonymous_creates: bool,
+    pub oversized_create: bool,
+    /// The next NAT create is refused (500), and nothing is made.
+    pub refuse_nat_create: bool,
+    /// The next NAT create is made but answered 502 (an answer lost on the way).
+    pub lose_nat_create: bool,
+    /// NAT rules are stored with their destination filter rewritten to any port.
+    pub nat_rewrite: bool,
+    /// A NAT create is answered with the new rule's id, but what is listed is a copy of it
+    /// under another id (an administrator copied it and deleted the original).
+    pub copy_nat_create: bool,
+    /// The next list read after a create fails (500).
+    pub fail_read_after_create: bool,
+    /// Every NAT list read is answered with this, 200.
+    pub nat_list_reply: Option<Value>,
+    /// One response per window, with a missing response simulating a stalled request.
+    pub timeline_replies: VecDeque<Option<Value>>,
+    /// The next NAT write of this method also takes Picket's marker out of the rule with this id
+    /// (an administrator's edit landing during a pass).
+    pub strip_on_nat: Option<(Method, String)>,
+}
+
+/// An answer: the status, and the body unless it has none.
+pub type Answer = (u16, Option<Value>);
+
+fn ok(v: Value) -> Answer {
+    (200, Some(v))
+}
+
+fn status(code: u16) -> Answer {
+    (code, Some(json!({})))
+}
+
+fn refused(message: &str) -> Answer {
+    (400, Some(json!({"errorCode": 400, "message": message})))
+}
+
+fn legacy(data: &[Value]) -> Answer {
+    ok(json!({"meta": {"rc": "ok"}, "data": data}))
+}
+
+fn legacy_error(code: u16, msg: &str) -> Answer {
+    (
+        code,
+        Some(json!({"meta": {"rc": "error", "msg": msg}, "data": []})),
+    )
+}
+
+fn by_id<'a>(list: &'a mut [Value], id: &str) -> Option<&'a mut Value> {
+    list.iter_mut().find(|x| x["_id"] == id)
+}
+
+fn merge(into: &mut Value, from: &Value) {
+    for (k, v) in from.as_object().into_iter().flatten() {
+        into[k] = v.clone();
+    }
+}
+
+impl Site {
+    /// Each client record's `network_members_group_ids` as the groups list it, as the controller
+    /// keeps them after a membership change.
+    fn sync_memberships(&mut self) {
+        let groups = self.groups.clone();
+        for c in self.users.iter_mut().chain(self.sta.iter_mut()) {
+            let mac = c["mac"].as_str().unwrap_or("").to_ascii_lowercase();
+            let ids: Vec<Value> = groups
+                .iter()
+                .filter(|g| {
+                    g["members"].as_array().is_some_and(|m| {
+                        m.iter()
+                            .any(|x| x.as_str().is_some_and(|x| x.eq_ignore_ascii_case(&mac)))
+                    })
+                })
+                .map(|g| g["id"].clone())
+                .collect();
+            c["network_members_group_ids"] = Value::Array(ids);
+        }
+    }
+
+    /// One object of `rest/networkconf`, `rest/setting` or `rest/firewallgroup`.
+    fn rest(&mut self, method: &Method, path: &str, new_id: &str, body: &Value) -> Answer {
+        let (kind, id) = path.split_once('/').map_or((path, None), |(k, id)| (k, Some(id)));
+        let invalid = || legacy_error(400, "api.err.IdInvalid");
+        match (method.as_str(), kind, id) {
+            ("GET", "networkconf", None) => legacy(&self.networks),
+            ("GET", "setting", None) => legacy(&self.settings),
+            ("GET", "firewallgroup", None) => legacy(&self.firewall_groups),
+            ("PUT", "networkconf", Some(id)) => by_id(&mut self.networks, id).map_or_else(invalid, |n| {
+                merge(n, body);
+                legacy(std::slice::from_ref(n))
+            }),
+            ("PUT", "setting", Some(key)) => {
+                let Some(s) = self.settings.iter_mut().find(|s| s["key"] == key) else {
+                    return invalid();
+                };
+                merge(s, body);
+                legacy(std::slice::from_ref(s))
+            }
+            ("POST", "firewallgroup", None) => {
+                let name = body["name"].as_str().unwrap_or("");
+                if name.is_empty()
+                    || name.chars().count() > 64
+                    || self.firewall_groups.iter().any(|g| g["name"] == name)
+                {
+                    return legacy_error(400, "api.err.InvalidPayload");
+                }
+                let mut g = body.clone();
+                g["_id"] = new_id.into();
+                self.firewall_groups.push(g.clone());
+                legacy(&[g])
+            }
+            ("PUT", "firewallgroup", Some(id)) => {
+                by_id(&mut self.firewall_groups, id).map_or_else(invalid, |g| {
+                    merge(g, body);
+                    legacy(std::slice::from_ref(g))
+                })
+            }
+            ("DELETE", "firewallgroup", Some(id)) => {
+                if by_id(&mut self.firewall_groups, id).is_none() {
+                    return invalid();
+                }
+                self.firewall_groups.retain(|g| g["_id"] != id);
+                legacy(&[])
+            }
+            _ => status(404),
+        }
+    }
+
+    fn sla(&mut self, method: &Method, id: Option<&str>, new_id: &str, body: &Value) -> Answer {
+        // As stored: each monitor gets a number.
+        let stored = |id: &str| {
+            let mut o = body.clone();
+            o["_id"] = id.into();
+            for (i, m) in o["monitors"].as_array_mut().into_iter().flatten().enumerate() {
+                m["monitor_id"] = (i + 1).into();
+            }
+            o
+        };
+        match (method.as_str(), id) {
+            ("GET", None) => ok(json!(self.wan_slas)),
+            ("POST", None) => {
+                let o = stored(new_id);
+                self.wan_slas.push(o.clone());
+                (201, Some(o))
+            }
+            ("PUT", Some(id)) => by_id(&mut self.wan_slas, id).map_or_else(
+                || status(404),
+                |s| {
+                    *s = stored(id);
+                    ok(s.clone())
+                },
+            ),
+            ("DELETE", Some(id)) if by_id(&mut self.wan_slas, id).is_some() => {
+                self.wan_slas.retain(|s| s["_id"] != id);
+                (204, None)
+            }
+            _ => status(404),
+        }
+    }
+
+    /// Why the controller refuses `rule`, `id` being its own when it exists.
+    fn nat_refusal(&self, rule: &Value, id: Option<&str>) -> Option<&'static str> {
+        let address = rule.get("ip_address").and_then(Value::as_str);
+        match (rule["type"].as_str(), address) {
+            (Some("SNAT" | "DNAT"), None) => return Some("SNAT/DNAT must have an address/port translation"),
+            (Some("MASQUERADE"), Some(_)) => {
+                return Some("MASQUERADE may not have an IP address translation");
+            }
+            (_, Some("")) => return Some("Invalid IP Address, Subnet or Range"),
+            _ => {}
+        }
+        for f in [&rule["source_filter"], &rule["destination_filter"]] {
+            match f["filter_type"].as_str() {
+                Some("FIREWALL_GROUPS") => {
+                    if ["address", "port", "network_conf_id"]
+                        .iter()
+                        .any(|k| f.get(k).is_some())
+                    {
+                        return Some(
+                            "Firewall Group filter may not have Address and Port or Network Configuration set",
+                        );
+                    }
+                    let known = |id: &Value| self.firewall_groups.iter().any(|g| g["_id"] == *id);
+                    if !f["firewall_group_ids"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .all(known)
+                    {
+                        return Some("Invalid address group");
+                    }
+                }
+                Some("ADDRESS_AND_PORT") if f.get("address").is_some_and(|a| a == "") => {
+                    return Some("Invalid IP Address, Subnet or Range");
+                }
+                _ => {}
+            }
+        }
+        // Two rules without an index collide too.
+        let index = |r: &Value| r["rule_index"].as_i64();
+        self.nat
+            .iter()
+            .flatten()
+            .any(|r| index(r) == index(rule) && Some(r["_id"].as_str().unwrap_or("")) != id)
+            .then_some("duplicate rule_index")
+    }
+
+    fn nat(
+        &mut self,
+        method: &Method,
+        id: Option<&str>,
+        mut body: Value,
+        ids: (String, Option<String>),
+        rewrite: bool,
+        lose: bool,
+    ) -> Answer {
+        if self.nat.is_none() {
+            return status(404);
+        }
+        if matches!(method.as_str(), "POST" | "PUT")
+            && let Some(why) = self.nat_refusal(&body, id)
+        {
+            return refused(&format!("Invalid parameters: {why}"));
+        }
+        let rules = self.nat.as_mut().unwrap();
+        match (method.as_str(), id) {
+            ("GET", None) => ok(json!(rules)),
+            ("POST", None) => {
+                for side in ["source_filter", "destination_filter"] {
+                    if let Some(f) = body[side].as_object_mut() {
+                        f.entry("firewall_group_ids").or_insert(json!([]));
+                        f.entry("invert_address").or_insert(json!(false));
+                        f.entry("invert_port").or_insert(json!(false));
+                    }
+                }
+                if rewrite {
+                    body["destination_filter"]["filter_type"] = "NONE".into();
+                }
+                let (id, copy) = ids;
+                let mut stored = body.clone();
+                stored["_id"] = copy.as_deref().unwrap_or(&id).into();
+                rules.push(stored);
+                body["_id"] = id.into();
+                if lose { status(502) } else { (201, Some(body)) }
+            }
+            ("PUT", Some(id)) => by_id(rules, id).map_or_else(
+                || status(404),
+                |r| {
+                    *r = body.clone();
+                    ok(body)
+                },
+            ),
+            ("DELETE", Some(id)) if by_id(rules, id).is_some() => {
+                rules.retain(|r| r["_id"] != id);
+                (200, None)
+            }
+            _ => status(404),
+        }
+    }
+
+    fn events(&self, body: &Value) -> Answer {
+        let Some(e) = &self.events else {
+            return status(404);
+        };
+        let size = body["pageSize"].as_u64().unwrap() as usize;
+        let start = (size * body["pageNumber"].as_u64().unwrap() as usize).min(e.len());
+        let end = (start + size).min(e.len());
+        assert!(body["timestampFrom"].as_i64() <= body["timestampTo"].as_i64());
+        ok(json!({"data": &e[start..end]}))
+    }
+
+    fn timeline(&self, query: &str) -> Answer {
+        let Some(t) = &self.timeline else {
+            return status(404);
+        };
+        let arg = |k: &str| {
+            query
+                .split('&')
+                .find_map(|p| p.strip_prefix(k)?.strip_prefix('='))
+                .and_then(|v| v.parse::<i64>().ok())
+        };
+        let (Some(from), Some(to)) = (arg("start"), arg("end")) else {
+            return status(400);
+        };
+        let data: Vec<&Value> = t
+            .iter()
+            .filter(|e| e["timestamp"].as_i64().is_some_and(|x| (from..=to).contains(&x)))
+            .collect();
+        ok(json!({"data": data}))
+    }
+
+    fn rename_client(&mut self, id: &str, body: &Value) -> Answer {
+        let Some(u) = by_id(&mut self.users, id) else {
+            return status(404);
+        };
+        u["name"] = body["name"].clone();
+        for c in self.sta.iter_mut().filter(|c| c["mac"] == u["mac"]) {
+            c["name"] = body["name"].clone();
+        }
+        legacy(std::slice::from_ref(u))
+    }
+
+    fn update_tag(&mut self, id: &str, body: &Value) -> Answer {
+        let Some(t) = by_id(self.tags.as_deref_mut().unwrap_or_default(), id) else {
+            return status(404);
+        };
+        let (Some(add), Some(remove)) = (
+            body["device_mac_additions"].as_array(),
+            body["device_mac_removals"].as_array(),
+        ) else {
+            return status(400);
+        };
+        if body["name"] != t["name"] || body.get("member_device_macs").is_some() {
+            return status(400);
+        }
+        let members = t["member_device_macs"].as_array_mut().unwrap();
+        members.retain(|m| !remove.contains(m));
+        members.extend(add.iter().cloned());
+        ok(t.clone())
+    }
+}
+
+impl State {
+    pub fn new(sites: Vec<Site>) -> Self {
+        Self {
+            sites,
+            ..Self::default()
+        }
+    }
+
+    /// Answers one request with the right key, for a test without a connection. `path` may carry
+    /// a query string.
+    pub fn call(&mut self, method: &Method, path: &str, body: Option<&Value>) -> Answer {
+        let (path, query) = path.split_once('?').unwrap_or((path, ""));
+        self.log(method, path, query);
+        self.answer(method, path, query, true, body.cloned().unwrap_or_default())
+    }
+
+    fn log(&mut self, method: &Method, path: &str, query: &str) {
+        self.requests.push((method.clone(), path.to_owned()));
+        self.queries.push((path.to_owned(), query.to_owned()));
+    }
+
+    /// What a fault, or an endpoint of no site, answers.
+    fn before_sites(&mut self, method: &Method, path: &str, authorised: bool) -> Option<Answer> {
+        if !authorised {
+            self.unauthorised += 1;
+            return Some(status(401));
+        }
+        if let Some((_, code)) = self.fail.iter().find(|(k, _)| path.ends_with(k.as_str())) {
+            return Some(status(*code));
+        }
+        if path.ends_with("/nat") {
+            if *method == Method::GET
+                && let Some(v) = &self.nat_list_reply
+            {
+                return Some(ok(v.clone()));
+            }
+            if *method == Method::POST && std::mem::take(&mut self.refuse_nat_create) {
+                return Some(status(500));
+            }
+        }
+        if path.contains("/nat")
+            && let Some((_, id)) = self.strip_on_nat.take_if(|(m, _)| m == method)
+        {
+            for site in &mut self.sites {
+                if let Some(r) = by_id(site.nat.as_deref_mut().unwrap_or_default(), &id) {
+                    r["description"] = "edited by an administrator".into();
+                }
+            }
+        }
+        let after_create = self
+            .requests
+            .iter()
+            .rev()
+            .nth(1)
+            .is_some_and(|(m, _)| *m == Method::POST);
+        if *method == Method::GET && after_create && std::mem::take(&mut self.fail_read_after_create) {
+            return Some(status(500));
+        }
+        (path.strip_prefix(NETWORK) == Some("/api/self/sites")).then(|| {
+            let data: Vec<Value> = self
+                .sites
+                .iter()
+                .map(|x| json!({"_id": x.id, "name": x.name, "desc": format!("Site {}", x.name), "role": x.role}))
+                .collect();
+            legacy(&data)
+        })
+    }
+
+    fn answer(&mut self, method: &Method, path: &str, query: &str, authorised: bool, body: Value) -> Answer {
+        if let Some(a) = self.before_sites(method, path, authorised) {
+            return a;
+        }
+        self.next_id += 1;
+        let new_id = format!("{:024x}", 0xa000 + self.next_id);
+        let copy_id = self
+            .copy_nat_create
+            .then(|| format!("{:024x}", 0xb000 + self.next_id));
+        let path = path.strip_prefix(NETWORK).unwrap_or("");
+        let (path, v2) = match (path.strip_prefix("/api/s/"), path.strip_prefix("/v2/api/site/")) {
+            (Some(p), _) => (p, false),
+            (_, Some(p)) => (p, true),
+            _ => return status(404),
+        };
+        let (name, rest) = path.split_once('/').unwrap_or((path, ""));
+        let Some(site) = self.sites.iter_mut().find(|x| x.name == name) else {
+            return if v2 {
+                status(404)
+            } else {
+                legacy_error(401, "api.err.NoSiteContext")
+            };
+        };
+        if !v2 {
+            return match (method.as_str(), rest) {
+                ("GET", "stat/sysinfo") => legacy(&[json!({"version": VERSION})]),
+                ("GET", "stat/sta") => legacy(&site.sta),
+                ("GET", "stat/device") => legacy(&site.devices),
+                ("GET", "rest/user") => legacy(&site.users),
+                ("GET", "rest/tag") => legacy_error(400, "api.err.InvalidObject"),
+                (m, r) => match (m, r.strip_prefix("rest/user/"), r.strip_prefix("rest/")) {
+                    ("PUT", Some(id), _) => site.rename_client(id, &body),
+                    (_, _, Some(r)) => site.rest(method, r, &new_id, &body),
+                    _ => status(404),
+                },
+            };
+        }
+        let (kind, id) = rest.split_once('/').map_or((rest, None), |(k, id)| (k, Some(id)));
+        match (method.as_str(), kind, id) {
+            (_, "nat", _) => {
+                let lose = *method == Method::POST && std::mem::take(&mut self.lose_nat_create);
+                site.nat(method, id, body, (new_id, copy_id), self.nat_rewrite, lose)
+            }
+            (_, "wan-slas", _) => site.sla(method, id, &new_id, &body),
+            ("POST", "system-log", Some("all")) => site.events(&body),
+            ("GET", "ports", Some("history/timeline")) => site.timeline(query),
+            ("GET", "device-tags", None) => site.tags.as_ref().map_or_else(|| status(404), |t| ok(json!(t))),
+            ("POST", "device-tags", None) => match &mut site.tags {
+                Some(t) if body["member_device_macs"] == json!([]) => {
+                    let mut o = body;
+                    o["_id"] = new_id.into();
+                    t.push(o.clone());
+                    ok(o)
+                }
+                _ => status(404),
+            },
+            ("PUT", "device-tags", Some(id)) => site.update_tag(id, &body),
+            ("GET", "network-members-groups", None) => ok(json!(site.groups)),
+            ("POST", "network-members-group", None) => {
+                let mut o = body;
+                o["id"] = new_id.into();
+                site.groups.push(o.clone());
+                if self.oversized_create {
+                    (201, Some(json!({"extra": "x".repeat(1 << 20)})))
+                } else if self.anonymous_creates {
+                    status(200)
+                } else {
+                    ok(o)
+                }
+            }
+            ("PUT", "network-members-group", Some(id)) => {
+                let Some(g) = site.groups.iter_mut().find(|g| g["id"] == id) else {
+                    return status(404);
+                };
+                *g = body.clone();
+                site.sync_memberships();
+                ok(body)
+            }
+            _ => status(404),
+        }
+    }
+}
+
+/// A [`State`] served over HTTPS on loopback, until dropped.
+pub struct Server {
+    pub addr: SocketAddr,
+    /// The CA that signed its certificate (PEM), and the leaf's SHA-256.
+    pub ca_pem: String,
+    pub leaf_sha256: [u8; 32],
+    state: Arc<Mutex<State>>,
+    pub inflight: Arc<AtomicUsize>,
+    pub max_inflight: Arc<AtomicUsize>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+impl Server {
+    /// Serves `sites`, each answer `delay` late.
+    pub async fn start(sites: Vec<Site>, delay: Duration) -> Self {
+        let ca_key = rcgen::KeyPair::generate().unwrap();
+        let mut ca = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+        ca.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        let ca_cert = ca.self_signed(&ca_key).unwrap();
+        let issuer = rcgen::Issuer::new(ca, ca_key);
+        let leaf_key = rcgen::KeyPair::generate().unwrap();
+        let mut leaf = rcgen::CertificateParams::new(vec!["127.0.0.1".to_owned()]).unwrap();
+        leaf.subject_alt_names = vec![rcgen::SanType::IpAddress("127.0.0.1".parse().unwrap())];
+        let leaf_cert = leaf.signed_by(&leaf_key, &issuer).unwrap();
+        let leaf_der = leaf_cert.der().to_vec();
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let mut cfg = rustls::ServerConfig::builder_with_provider(provider)
+            .with_protocol_versions(&[&rustls::version::TLS13, &rustls::version::TLS12])
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![CertificateDer::from(leaf_der.clone())],
+                PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(leaf_key.serialize_der())),
+            )
+            .unwrap();
+        cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(cfg));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let state = Arc::new(Mutex::new(State::new(sites)));
+        let inflight = Arc::new(AtomicUsize::new(0));
+        let max_inflight = Arc::new(AtomicUsize::new(0));
+        let (st, inf, max) = (
+            Arc::clone(&state),
+            Arc::clone(&inflight),
+            Arc::clone(&max_inflight),
+        );
+        let task = tokio::spawn(async move {
+            loop {
+                let Ok((tcp, _)) = listener.accept().await else {
+                    return;
+                };
+                let acceptor = acceptor.clone();
+                let (st, inf, max) = (Arc::clone(&st), Arc::clone(&inf), Arc::clone(&max));
+                tokio::spawn(async move {
+                    let Ok(tls) = acceptor.accept(tcp).await else {
+                        return;
+                    };
+                    let svc = service_fn(move |req| {
+                        let (st, inf, max) = (Arc::clone(&st), Arc::clone(&inf), Arc::clone(&max));
+                        async move {
+                            let n = inf.fetch_add(1, SeqCst) + 1;
+                            max.fetch_max(n, SeqCst);
+                            tokio::time::sleep(delay).await;
+                            let r = handle(req, &st).await;
+                            inf.fetch_sub(1, SeqCst);
+                            Ok::<_, std::convert::Infallible>(r)
+                        }
+                    });
+                    #[expect(clippy::let_underscore_must_use, reason = "the client may hang up")]
+                    let _ = hyper::server::conn::http1::Builder::new()
+                        .serve_connection(TokioIo::new(tls), svc)
+                        .await;
+                });
+            }
+        });
+        Self {
+            addr,
+            ca_pem: ca_cert.pem(),
+            leaf_sha256: crate::client::sha256(&leaf_der),
+            state,
+            inflight,
+            max_inflight,
+            task,
+        }
+    }
+
+    pub fn url(&self) -> String {
+        format!("https://{}", self.addr)
+    }
+
+    pub fn with<R>(&self, f: impl FnOnce(&mut State) -> R) -> R {
+        f(&mut self.state.lock().unwrap())
+    }
+}
+
+async fn handle(req: Request<Incoming>, st: &Mutex<State>) -> Response<Full<Bytes>> {
+    let method = req.method().clone();
+    let path = req.uri().path().to_owned();
+    let query = req.uri().query().unwrap_or("").to_owned();
+    let authorised = req.headers().get("x-api-key").and_then(|v| v.to_str().ok()) == Some(KEY);
+    let body: Value = req
+        .into_body()
+        .collect()
+        .await
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b.to_bytes()).ok())
+        .unwrap_or(Value::Null);
+    let answer = {
+        let mut s = st.lock().unwrap();
+        s.log(&method, &path, &query);
+        if authorised
+            && method == Method::GET
+            && path.ends_with("/ports/history/timeline")
+            && let Some(next) = s.timeline_replies.pop_front()
+        {
+            next.map(ok)
+        } else {
+            Some(s.answer(&method, &path, &query, authorised, body))
+        }
+    };
+    // A scripted stall must leave the controller free to answer the retry.
+    let Some((status, body)) = answer else {
+        return std::future::pending().await;
+    };
+    let body = body.map_or_else(Vec::new, |v| serde_json::to_vec(&v).unwrap());
+    Response::builder()
+        .status(status)
+        .header("content-type", "application/json")
+        .body(Full::new(Bytes::from(body)))
+        .unwrap()
+}

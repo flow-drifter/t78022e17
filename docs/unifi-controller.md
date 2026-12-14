@@ -248,30 +248,38 @@ authenticated Picket UI. The edge sends artwork hints with inventory and
 never fetches an image while processing a query.
 
 Run the optional importer as the Core service user with Python 3 and Pillow.
-Use Core’s data directory in place of `DATA` and an operator-controlled
-directory in place of `SOURCE`.
+Create Core's `unifi-icons` directory by running it once. Use Core’s data
+directory in place of `DATA`.
 
 ```sh
-python3 scripts/unifi-icons.py DATA/unifi-icons --import-dir SOURCE
+python3 scripts/unifi-icons.py DATA/unifi-icons --products --uploads
 ```
 
-Place a custom upload under `custom/<generation>/<site>/<icon_filename>`.
-Use the controller generation and site ID from `GET /api/ui/v1/unifi/status`
-and the exact filename the controller reports. Re-import for a replacement
-controller. Automatic retrieval of custom uploads is unavailable. For a
-fingerprint or infrastructure model, use `fingerprint/<number>.png` or
-`model/<model>.png`. JPEG works too. The importer accepts still images up
-to 256 KiB and 1024 pixels per side, strips metadata and creates PNG files
-up to 129 pixels per side.
+| Option | Icons | Requests |
+| --- | --- | --- |
+| `--products` | UniFi devices, such as a gateway or switch, by model. Also UniFi products that appear as clients. | Every icon in the [public product catalogue](https://static.ui.com/fingerprint/ui/public.json), about 700. |
+| `--fingerprints` | The built-in icons of other clients. | Every icon in the [public fingerprint catalogue](https://static.ui.com/fingerprint/0/devicelist.json), several thousand. |
+| `--uploads` | Icons an operator uploaded to the controller. | Only the uploaded icons, from `ui.com`, where UniFi keeps them. |
+| `--import-dir SOURCE` | Your own files. | None. Use it on isolated systems. |
 
-Alternatively, run the importer with `--fingerprints` to download the
-[public fingerprint catalogue](https://static.ui.com/fingerprint/0/devicelist.json)
-and its thumbnails. This can make thousands of requests. The request list
-comes entirely from the public catalogue. No local inventory is sent.
-Use the local import option on isolated systems.
+The requests of `--products` and `--fingerprints` follow from the public
+catalogues alone. They disclose nothing about the local inventory. Core
+lists the uploaded icons of the last complete read in
+`DATA/unifi-icons/uploads.json` and requests none of them itself. Run
+`--uploads` again after uploading an icon, and after the first run: Core
+starts the list on the next complete read once the directory exists.
 
-On the next complete read, a matching custom icon takes precedence over
-a manual fingerprint, then an automatically detected fingerprint or model.
+Name your own files by what they replace: `model/<model>.png`,
+`product/<icon id>.png`, `fingerprint/<number>.png` or
+`custom/<icon id>.png`. JPEG works too. The importer accepts still images
+up to 256 KiB and 1024 pixels per side, strips metadata and creates PNG
+files up to 129 pixels per side.
+
+On the next complete read, a client shows the first of these that was
+imported: its uploaded icon, its UniFi product icon, the fingerprint an
+operator chose, the detected fingerprint. An adopted UniFi device shows its
+model's icon.
+
 Core saves the content hash for historical queries and alerts. Keep earlier
 images in the private cache with the database for as long as those alerts
 may be needed. Replacing a file in the source directory and running the
