@@ -15,6 +15,7 @@ const BIN_NAME: &str = "picket-unifi-guard";
 const GUARD_UNIT: &str = "picket-unifi-guard.service";
 const CHECK_UNIT: &str = "picket-unifi-guard-check.service";
 const CHECK_TIMER: &str = "picket-unifi-guard-check.timer";
+const WATCH_UNIT: &str = "picket-unifi-guard-watch.service";
 
 fn normalize_absolute(path: &Path) -> Result<PathBuf> {
     let abs = if path.is_absolute() {
@@ -125,6 +126,27 @@ pub fn render_unit_check_timer() -> &'static str {
      WantedBy=timers.target\n"
 }
 
+pub fn render_unit_watch_service(install_dir: &Path, config_path: &Path) -> Result<String> {
+    let bin = validate_systemd_path(&install_dir.join(BIN_NAME), "binary path")?;
+    let cfg = validate_systemd_path(config_path, "config path")?;
+    let mounts = mounts_for(install_dir, config_path)?;
+    Ok(format!(
+        "[Unit]\n\
+         Description=UniFi gateway IP address watcher for Picket egress backstop\n\
+         After={GUARD_UNIT} network-online.target\n\
+         RequiresMountsFor={mounts}\n\
+         \n\
+         [Service]\n\
+         Type=simple\n\
+         ExecStart={bin} --config {cfg} watch\n\
+         Restart=on-failure\n\
+         RestartSec=10\n\
+         \n\
+         [Install]\n\
+         WantedBy=multi-user.target\n"
+    ))
+}
+
 fn copy_if_different(src: &Path, dst: &Path) -> Result<()> {
     let same = match (fs::canonicalize(src), fs::canonicalize(dst)) {
         (Ok(a), Ok(b)) => a == b,
@@ -160,6 +182,7 @@ pub fn run_install(install_dir: &Path, config_path: &Path, systemd_dir: &Path, e
 
     let guard_unit = render_unit_guard(&abs_install, &abs_config)?;
     let check_unit = render_unit_check_service(&abs_install, &abs_config)?;
+    let watch_unit = render_unit_watch_service(&abs_install, &abs_config)?;
 
     let created_install_dir = !abs_install.try_exists()?;
     fs::create_dir_all(&abs_install).with_context(|| format!("cannot create {}", abs_install.display()))?;
@@ -190,6 +213,7 @@ pub fn run_install(install_dir: &Path, config_path: &Path, systemd_dir: &Path, e
     fs::write(abs_systemd.join(GUARD_UNIT), guard_unit)?;
     fs::write(abs_systemd.join(CHECK_UNIT), check_unit)?;
     fs::write(abs_systemd.join(CHECK_TIMER), render_unit_check_timer())?;
+    fs::write(abs_systemd.join(WATCH_UNIT), watch_unit)?;
     println!(
         "Installed binary and systemd units into {}",
         abs_systemd.display()
@@ -204,13 +228,13 @@ pub fn run_install(install_dir: &Path, config_path: &Path, systemd_dir: &Path, e
             bail!("systemctl daemon-reload failed ({status})");
         }
         let status2 = Command::new("systemctl")
-            .args(["enable", GUARD_UNIT, CHECK_TIMER])
+            .args(["enable", GUARD_UNIT, CHECK_TIMER, WATCH_UNIT])
             .status()
             .context("failed enabling systemd units")?;
         if !status2.success() {
             bail!("systemctl enable failed ({status2})");
         }
-        println!("Enabled {GUARD_UNIT} and {CHECK_TIMER}.");
+        println!("Enabled {GUARD_UNIT}, {CHECK_TIMER}, and {WATCH_UNIT}.");
     }
 
     Ok(())
@@ -228,10 +252,10 @@ pub fn run_uninstall(
 
     let mut errors = Vec::new();
 
-    // Stop timer, any in-flight check service, and the guard service before deleting the status
-    // drop-in and iptables chains so an active check --repair cannot race uninstall.
+    // Stop timer, watcher, any in-flight check service, and the guard service before deleting the
+    // status drop-in and iptables chains so nothing can race uninstall.
     for args in [
-        &["disable", "--now", CHECK_TIMER, GUARD_UNIT][..],
+        &["disable", "--now", CHECK_TIMER, WATCH_UNIT, GUARD_UNIT][..],
         &["stop", CHECK_UNIT][..],
     ] {
         match Command::new("systemctl").args(args).output() {
@@ -257,7 +281,7 @@ pub fn run_uninstall(
         }
     }
 
-    for unit in [GUARD_UNIT, CHECK_UNIT, CHECK_TIMER] {
+    for unit in [GUARD_UNIT, CHECK_UNIT, CHECK_TIMER, WATCH_UNIT] {
         let path = systemd_dir.join(unit);
         if path.try_exists()? {
             fs::remove_file(&path).with_context(|| format!("failed removing {}", path.display()))?;
@@ -330,6 +354,11 @@ mod tests {
         let check_unit = fs::read_to_string(sysd_dir.join(CHECK_UNIT)).unwrap();
         assert!(check_unit.contains("check --repair"));
 
+        let watch_unit = fs::read_to_string(sysd_dir.join(WATCH_UNIT)).unwrap();
+        assert!(watch_unit.contains(" watch\n"));
+        assert!(watch_unit.contains("Restart=on-failure"));
+        assert!(watch_unit.contains("RequiresMountsFor="));
+
         // Re-install must preserve customized config
         fs::write(&cfg_path, r#"{"mode":"monitor"}"#).unwrap();
         run_install(&inst_dir, &cfg_path, &sysd_dir, false).unwrap();
@@ -360,6 +389,10 @@ mod tests {
         assert_eq!(
             fs::read_to_string(root.join(CHECK_TIMER)).unwrap(),
             render_unit_check_timer()
+        );
+        assert_eq!(
+            fs::read_to_string(root.join(WATCH_UNIT)).unwrap(),
+            render_unit_watch_service(default_dir, default_cfg).unwrap()
         );
     }
 }
