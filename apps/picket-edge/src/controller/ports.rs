@@ -72,6 +72,7 @@ pub struct Ports {
 pub struct Reply {
     pub events: Vec<TopologyEvent>,
     pub entries: usize,
+    pub partial: bool,
 }
 
 fn field<'a>(o: &'a serde_json::Map<String, Value>, names: &[&str]) -> Option<&'a Value> {
@@ -179,21 +180,26 @@ pub fn parse(
         _ => return None,
     };
     let mut events = Vec::new();
+    let mut partial = false;
     for e in list {
-        let o = e.as_object()?;
-        let ty = text(o, &["event", "type", "action"])?;
-        if kind(ty).is_none() {
-            // Health and link status share this endpoint with cable moves.
-            // An unknown client event could be a move and cannot prove coverage.
-            if ty.starts_with("INTERNET_")
-                || ty.starts_with("NETWORK_")
-                || matches!(ty, "DEVICE_ONLINE" | "DEVICE_OFFLINE")
-            {
-                continue;
-            }
-            return None;
+        let Some(o) = e.as_object() else {
+            partial = true;
+            continue;
+        };
+        let ty = text(o, &["event", "type", "action"]).unwrap_or_default();
+        // Health and link status share this endpoint with cable moves.
+        if ty.starts_with("INTERNET_")
+            || ty.starts_with("NETWORK_")
+            || matches!(ty, "DEVICE_ONLINE" | "DEVICE_OFFLINE")
+        {
+            continue;
         }
-        let ev = entry(e, now_ms, devices)?;
+        // Keep independent observations, but do not claim continuous coverage
+        // when an unfamiliar event or a malformed move may hide a departure.
+        let Some(ev) = entry(e, now_ms, devices) else {
+            partial = true;
+            continue;
+        };
         if ev.device || ty.starts_with("DEVICE_") {
             // A switch reports its parent on its own uplink as well. Only
             // the parent sees the port to which the child is attached.
@@ -210,6 +216,7 @@ pub fn parse(
     Some(Reply {
         events,
         entries: list.len(),
+        partial,
     })
 }
 
@@ -261,6 +268,7 @@ pub async fn read_ports(
             Err(e) if e.code == code::TRUNCATED => Ok(Reply {
                 events: vec![],
                 entries: usize::MAX,
+                partial: false,
             }),
             Err(e) => {
                 tracing::debug!(code = %e.code, "reading the port timeline");
@@ -288,6 +296,8 @@ pub async fn read_ports(
                         continue;
                     }
                     out.gaps.push(gap(a, b, "truncated"));
+                } else if r.partial {
+                    out.gaps.push(gap(a, b, "ports_unrecognised"));
                 }
                 out.events.extend(r.events);
                 out.reached = b;
@@ -372,7 +382,7 @@ mod tests {
     }
 
     #[test]
-    fn any_unreadable_entry_or_shape_is_unrecognised() {
+    fn a_bad_row_marks_a_gap_without_discarding_other_moves() {
         let good = json!({"timestamp": T0, "client_mac": "aa:bb:cc:00:00:01", "device_mac": "f0:00:00:00:00:01",
                           "port_idx": 1, "event": "connected"});
         let mut bad = Vec::new();
@@ -390,10 +400,9 @@ mod tests {
         }
         assert!(parse(&json!([good.clone()]), T0, T0, T0, &devices()).is_some());
         for e in bad {
-            assert!(
-                parse(&json!([good.clone(), e.clone()]), T0, T0, T0, &devices()).is_none(),
-                "{e}"
-            );
+            let reply = parse(&json!([good.clone(), e.clone()]), T0, T0, T0, &devices()).unwrap();
+            assert!(reply.partial, "{e}");
+            assert_eq!(reply.events.len(), 1, "{e}");
         }
         for shape in [
             json!({"items": [good.clone()]}),

@@ -1551,8 +1551,11 @@ async fn the_port_timeline_is_read_in_bounded_windows() {
     let f = Fixture::start(vec![s], Duration::ZERO).await;
     let c = client(&f.config(&["s1"], false));
     let p = ports::read_ports(&c, "default", since, now, &devices).await;
-    assert_eq!(p.status, Status::Unavailable("ports_unrecognised"));
-    assert!(p.events.is_empty(), "nothing from a reply it can't read");
+    assert_eq!(p.status, Status::Readable);
+    assert_eq!(p.gaps[0].reason, "ports_unrecognised");
+    assert_eq!((p.gaps[0].from_ms, p.gaps[0].to_ms), (since, now));
+    assert_eq!(p.events.len(), 1);
+    assert_eq!(p.events[0].at_ms, since + 1);
 }
 
 /// A cable move the timeline shows wins over a read that still shows the old port: the batch
