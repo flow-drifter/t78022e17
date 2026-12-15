@@ -690,3 +690,46 @@ async fn a_newly_protected_interface_asks_for_the_stored_allows_again() {
 async fn reconciled_at_least(c: &FwClient, n: u64) {
     assert!(until(T, || c.reconcile_asked.load(Relaxed) >= n).await);
 }
+
+/// A replayed allow that already lasts long enough isn't sent, so the reconcile after the replay
+/// finds it missing when its interface's set is new, even within the same second.
+#[tokio::test]
+async fn the_reconcile_after_a_replay_compares_an_allow_it_did_not_send() {
+    let (c, mut rx, _d) = two_networks();
+    let ip: IpAddr = "192.168.10.10".parse().unwrap();
+    c.neighbours.replace_on(&[(ip, B, BR10)]);
+    c.neighbour_event(NeighbourEvent::Gained { mac: B, ip });
+    let at = Timestamp::now();
+    c.allows
+        .upsert(crate::allows::StoredAllow {
+            allow_id: "own".into(),
+            kind: picket_api::logs::AllowKind::Ip,
+            device: crate::neighbours::format_mac(&B),
+            device_name: None,
+            source_addr: ip.to_string(),
+            target: "8.8.4.4".into(),
+            subdomains: None,
+            block_id: None,
+            profile: None,
+            block_time: None,
+            block_ttl: None,
+            addresses: vec![ip.to_string()],
+            created_at: at,
+            expires_at: at + jiff::SignedDuration::from_secs(3600),
+            extra: Default::default(),
+        })
+        .unwrap();
+    let k = key("192.168.10.10", "8.8.4.4", "br10");
+    assert!(c.replay_allows());
+    assert_eq!(drain(&c, &mut rx), vec![(OpKind::Ensure, k)]);
+
+    let start = c.now_s();
+    // An expiry no shorter than the replay's, whatever second each is worked out in.
+    let exp = c.live_exp(&k).unwrap() + 5;
+    c.shadow().upsert(k, 0, Some(exp), owner_of_mac(&B), start);
+    assert!(c.replay_allows());
+    assert_eq!(drain(&c, &mut rx), vec![]);
+    let empty: Vec<_> = SetId::ALL.into_iter().map(|s| (s, vec![])).collect();
+    let d = reconcile_diff(&c.shadow(), &empty, c.now_s(), start, &Default::default());
+    assert_eq!(d.short, vec![k]);
+}

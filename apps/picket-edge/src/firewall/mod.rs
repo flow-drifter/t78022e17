@@ -3649,6 +3649,10 @@ impl FwClient {
                     if cur < allow_exp {
                         sh.unconfirm(&k);
                         out.ensure(&mut sh, k, allow_exp, now);
+                    } else {
+                        // Nothing was sent, so the reconcile after this replay compares the key:
+                        // its interface's set may be new.
+                        sh.mark_seeded(&k);
                     }
                 }
             }
