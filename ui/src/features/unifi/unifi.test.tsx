@@ -103,6 +103,14 @@ describe("UniFi assignments", () => {
     expect(await screen.findByText("Device not listed", {}, T)).toBeVisible();
   });
 
+  it("stays on a device's page with a retry when its edge's list cannot be read", async () => {
+    inventory(false, [{ path: "/unifi/clients", status: 500, body: { code: "internal", message: "down" } }]);
+    renderApp(`/client-devices/${scope.edge}/${client.mac}?edge=south`);
+    const page = within(await screen.findByRole("region", { name: client.mac }, T));
+    expect(await page.findByRole("button", { name: /Retry/ }, T)).toBeVisible();
+    expect(screen.queryByRole("combobox", { name: "Edge" })).toBeNull();
+  });
+
   it("says why a device path's list may be incomplete", async () => {
     const failed = { edge: scope.edge, complete: false, observed_at: seen, read_id: "failed", received_at: seen, started_at: seen,
       capabilities: {}, error: { code: "timeout", detail: "The controller did not answer" } };
@@ -238,7 +246,17 @@ describe("Network paths", () => {
     const { calls } = inventory(false);
     renderApp(`/networks/${scope.edge}/client_group/${group.id}?edge=south`);
     expect(await screen.findByRole("region", { name: group.name }, T)).toBeVisible();
-    expect(calls.find((c) => c.path === "/unifi/groups")?.query.get("edge")).toBe(scope.edge);
+    for (const path of ["/unifi/groups", "/unifi/networks", "/unifi/network-policies", "/unifi/bindings"]) {
+      expect(calls.find((c) => c.path === path)?.query.get("edge"), path).toBe(scope.edge);
+    }
+  });
+
+  it("stays on an object's page with a retry when its edge's list cannot be read", async () => {
+    inventory(false, [{ path: "/unifi/networks", status: 500, body: { code: "internal", message: "down" } }]);
+    renderApp(`/networks/${scope.edge}/network/${network.id}`);
+    const page = within(await screen.findByRole("region", { name: network.id }, T));
+    expect(await page.findByRole("button", { name: /Retry/ }, T)).toBeVisible();
+    expect(screen.queryByRole("combobox", { name: "Edge" })).toBeNull();
   });
 
   it("says when the object at a path is not listed", async () => {

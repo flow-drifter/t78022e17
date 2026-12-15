@@ -113,10 +113,12 @@ export function SiteNetworksPage() {
     {policy && <Panel><NetworkPolicyEditor key={JSON.stringify([policy.generation, keyOf(current), policy.policy, policy.suspended])} view={policy} name={current.name} /></Panel>}
     {policies.error && <p role="alert">Network policies unavailable. {errorMessage(policies.error)}</p>}
   </EditorPage>;
-  // A failed read falls through to the list, which shows the error and a retry.
-  if (record && networks.isSuccess && groups.isSuccess) return <EditorPage title={object ?? ""} back="Networks" close={close}
-    description={<EdgeName edge={edgeId ?? ""} />}>
-    <NotListed edge={edgeId ?? ""} title="Not listed">This edge lists no network, client group or device tag with this ID.</NotListed>
+  // An object's path stays on its page while its edge's lists load or fail, so the page never mixes
+  // the path's edge with the list's filter.
+  if (record) return <EditorPage title={object ?? ""} back="Networks" close={close} description={<EdgeName edge={edgeId ?? ""} />}>
+    <QueryView query={networks} what="Networks">{() => <QueryView query={groups} what="Groups and tags">
+      {() => <NotListed edge={edgeId ?? ""} title="Not listed">This edge lists no network, client group or device tag with this ID.</NotListed>}
+    </QueryView>}</QueryView>
   </EditorPage>;
   return (
     <div className="space-y-4">

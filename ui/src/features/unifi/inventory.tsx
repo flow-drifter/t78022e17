@@ -179,9 +179,12 @@ function Inventory({ infrastructure }: { infrastructure: boolean }) {
   const current = devices.data?.find((d) => keyOf(d) === record);
   if (current) return <DeviceEditor key={keyOf(current)} d={current} names={names} title={title} close={() => show()}
     peers={devices.data ?? []} selectPeer={show} />;
-  // A failed refresh falls through to the list, which shows the error and a retry.
-  if (record && devices.isSuccess) return <EditorPage title={mac ?? ""} back={title} close={() => show()} description={<EdgeName edge={edgeId ?? ""} />}>
-    <NotListed edge={edgeId ?? ""} title="Device not listed">This edge lists no device with this MAC.</NotListed>
+  // A device's path stays on its page while its edge's list loads or fails, so the page never mixes
+  // the path's edge with the list's filter.
+  if (record) return <EditorPage title={mac ?? ""} back={title} close={() => show()} description={<EdgeName edge={edgeId ?? ""} />}>
+    <QueryView query={devices} what={title}>
+      {() => <NotListed edge={edgeId ?? ""} title="Device not listed">This edge lists no device with this MAC.</NotListed>}
+    </QueryView>
   </EditorPage>;
   return (
     <div className="space-y-4">
