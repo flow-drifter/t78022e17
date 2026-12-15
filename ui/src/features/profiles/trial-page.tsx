@@ -236,6 +236,9 @@ export function TrialPage() {
   };
   const origin = devices.data?.items.find((x) => x.id === search.device);
   const cameFrom = origin ? deviceLabel(origin) : (search.device ?? "");
+  const cameFromNote = results.data?.devices.some((d) => d.id === search.device)
+    ? "It is marked in the list of devices below."
+    : "It is not in the list of devices below: it had no match in this time range, or the list was cut before it.";
   const nameColumns: Column<TrialName>[] = [
     {
       id: "name",
@@ -350,11 +353,7 @@ export function TrialPage() {
             tone: "info",
             title: `You came here from the device ${escapeControl(cameFrom)}`,
             effect: ["A trial, and enforcing it, cover the whole profile, not this device alone.", reach && reachLine(reach)].filter(Boolean).join(" "),
-            next: results.data
-              ? results.data.devices.some((d) => d.id === search.device)
-                ? "It is marked in the list of devices below."
-                : "It is not in the list of devices below: it had no match in this time range, or the list was cut before it."
-              : undefined,
+            next: results.data && cameFromNote,
           }}
         />
       )}
