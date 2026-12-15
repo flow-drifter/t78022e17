@@ -34,9 +34,10 @@ pub struct Observed {
     pub last_seen: String,
 }
 
-/// `GET /devices/{key}/protection`.
+/// `GET /devices/{id}/protection`.
 #[derive(Clone, Debug, Serialize, JsonSchema)]
 pub struct Protection {
+    /// The device's MAC.
     pub device: String,
     /// Newest first.
     pub observed: Vec<Observed>,
@@ -119,8 +120,8 @@ pub struct Seen {
     pub complete: bool,
 }
 
-/// The device's records in `scope` ([`Seen`]).
-pub fn observed(store: &LogStore, key: &str, scope: &Scope) -> Result<Seen> {
+/// The records in `scope` of the device with this MAC ([`Seen`]).
+pub fn observed(store: &LogStore, mac: &str, scope: &Scope) -> Result<Seen> {
     let (from, to) = bounds(scope);
     let mut acc: Groups = HashMap::new();
     let mut complete = true;
@@ -130,13 +131,13 @@ pub fn observed(store: &LogStore, key: &str, scope: &Scope) -> Result<Seen> {
         };
         let sql = format!(
             "SELECT profile, {}, edge_id, listener, count(*), max(ts) FROM events
-             WHERE (device = ?1 OR (device IS NULL AND client_ip = ?1))
+             WHERE device = ?1
                AND ts >= ?2 AND ts < ?3 AND (?4 IS NULL OR edge_id = ?4)
              GROUP BY 1, 2, 3, 4",
             selected_col(&p)
         );
         let mut st = p.conn.prepare(&sql)?;
-        let mut rows = st.query(rusqlite::params![key, from, to, scope.edge])?;
+        let mut rows = st.query(rusqlite::params![mac, from, to, scope.edge])?;
         while let Some(r) = rows.next()? {
             let k = (
                 r.get::<_, Option<String>>(0)?,

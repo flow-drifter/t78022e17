@@ -27,6 +27,7 @@ import { MATCH_ROLE, QUERY_LOG, label } from "@/lib/terms";
 import { escapeControl } from "@/lib/text";
 import { describeRange } from "@/lib/time-range";
 import { useSeenDevices } from "@/features/devices/devices-page";
+import { DeviceLink, deviceFilter } from "@/features/devices/link";
 import { deviceLabel, sourceAddressOf } from "@/features/devices/mac";
 import { stageText } from "@/features/queries/reason";
 import { endFollow, followEffects, type Follow } from "@/features/rollout/follow";
@@ -233,6 +234,8 @@ export function TrialPage() {
     const d = devices.data?.items.find((x) => x.key === key);
     return d ? deviceLabel(d) : key;
   };
+  const origin = devices.data?.items.find((x) => x.id === search.device);
+  const cameFrom = origin ? deviceLabel(origin) : (search.device ?? "");
   const nameColumns: Column<TrialName>[] = [
     {
       id: "name",
@@ -280,16 +283,15 @@ export function TrialPage() {
         const shown = labelOf(d.key);
         return (
           <span className="flex flex-wrap items-center gap-x-2 gap-y-0.5">
-            {/* An address key is a device's key too (core lists the device under it): its page is the device's. */}
-            <Link to="/devices/$deviceKey" params={{ deviceKey: d.key }} search={{ range: links.range, edge: links.edge }} className="underline underline-offset-2">
+            <DeviceLink id={d.id} search={{ range: links.range, edge: links.edge }} className="underline underline-offset-2">
               <SafeText>{shown}</SafeText>
-            </Link>
+            </DeviceLink>
             {address !== null && (
               <span className="text-small text-muted-foreground">
                 {shown === address ? "Source address: the edges did not identify the device" : <>Source address {escapeControl(address)}: the edges did not identify the device</>}
               </span>
             )}
-            {search.device === d.key && <StatusText tone="info">The device you came from</StatusText>}
+            {search.device !== undefined && search.device === d.id && <StatusText tone="info">The device you came from</StatusText>}
           </span>
         );
       },
@@ -301,10 +303,10 @@ export function TrialPage() {
       headerHidden: true,
       priority: "action",
       cell: (d) => {
-        if (d.key === "") return null;
-        // By the device's key, an address key included: core matches the key `/devices` lists (A-60).
+        const filter = deviceFilter(d.id, sourceAddressOf(d.key));
+        if (!filter) return null;
         return (
-          <Link to="/queries" search={{ ...links, device: d.key }} className="text-small underline underline-offset-2" aria-label={`All queries of ${escapeControl(labelOf(d.key))} under this profile`}>
+          <Link to="/queries" search={{ ...links, ...filter }} className="text-small underline underline-offset-2" aria-label={`All queries of ${escapeControl(labelOf(d.key))} under this profile`}>
             All its queries
           </Link>
         );
@@ -346,10 +348,10 @@ export function TrialPage() {
         <AttentionCallout
           item={{
             tone: "info",
-            title: `You came here from the device ${escapeControl(labelOf(search.device))}`,
+            title: `You came here from the device ${escapeControl(cameFrom)}`,
             effect: ["A trial, and enforcing it, cover the whole profile, not this device alone.", reach && reachLine(reach)].filter(Boolean).join(" "),
             next: results.data
-              ? results.data.devices.some((d) => d.key === search.device)
+              ? results.data.devices.some((d) => d.id === search.device)
                 ? "It is marked in the list of devices below."
                 : "It is not in the list of devices below: it had no match in this time range, or the list was cut before it."
               : undefined,

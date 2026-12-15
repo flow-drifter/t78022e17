@@ -5,6 +5,7 @@
 //! | `GET controllers`, `GET`, `PUT controllers/{edge}` | each edge's own single-site controller |
 //! | `GET status` | per edge: its controller's reads, its snapshot's age, its assignment |
 //! | `GET networks`, `clients`, `devices`, `groups` (`?edge=`) | the snapshots' objects, with bindings and effective profiles |
+//! | `GET known-devices` | every client and device with an ID, by name: what a device filter offers |
 //! | `GET bindings` (`?edge=`), `POST bindings` | the bindings; a previewed set of changes saved, all or none |
 //! | `POST preview` | what binding changes would change, without saving them |
 //! | `GET profile-usage` (`?profile=`) | the bindings and edges each profile serves |
@@ -1006,6 +1007,10 @@ async fn devices(
         }
     }
     Ok(Json(out))
+}
+
+async fn known_devices(State(s): State<SharedState>) -> ApiResult<Json<Vec<super::KnownDevice>>> {
+    Ok(Json(super::known_devices(&s).await?.into_list()))
 }
 
 async fn groups(
@@ -2074,6 +2079,11 @@ pub fn routes() -> Routes {
                 .query::<EdgeFilter>()
                 .ok::<Vec<DeviceView>>(),
             devices,
+        )
+        .route(
+            Op::get("/unifi/known-devices", "listKnownDevices", "The clients and UniFi devices the edges' controllers list with an ID, with their names: the devices the query log can be filtered by", T)
+                .ok::<Vec<super::KnownDevice>>(),
+            known_devices,
         )
         .route(
             Op::get("/unifi/groups", "listUnifiGroups", "The client groups and device tags of the edges' snapshots, with their bindings", T)

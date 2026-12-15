@@ -5,11 +5,15 @@ use crate::common;
 use common::bundles::get;
 use common::edge::{FakeEdge, heartbeat, hello, send};
 use common::logs::ts;
+use common::unifi::list_clients;
 use common::views::{core, next_event, post, q_rec};
 use jiff::Timestamp;
 use reqwest::StatusCode;
 use serde_json::{Value, json};
 use std::time::Duration;
+
+const DAD_PC: &str = "02:00:00:00:01:50";
+const EMMA_TABLET: &str = "02:00:00:00:01:40";
 
 /// Polls `f` until it holds, generously (CI is slow and the host can stall for seconds).
 async fn until<F, Fut>(what: &str, f: F)
@@ -36,15 +40,16 @@ fn allow_rec(seq: u64, id: &str, device: &str, client: &str, action: &str, expir
 async fn a_profile_view_lists_its_devices_temporary_allows() {
     let c = core().await;
     let edge = FakeEdge::registered(&c, "e1").await;
+    list_clients(&c, &[(&edge, &[("c-dad", DAD_PC)])]).await;
     let later = Timestamp::now() + jiff::SignedDuration::from_hours(1);
     post(
         &edge,
         &[
-            q_rec(1, "a.example", "192.168.1.140", Some("emma-tablet"), "kids"),
+            q_rec(1, "a.example", "192.168.1.140", Some(EMMA_TABLET), "kids"),
             q_rec(2, "b.example", "192.168.1.141", None, "kids"),
-            q_rec(3, "c.example", "192.168.1.150", Some("dad-pc"), "adults"),
-            allow_rec(4, "a-1", "emma-tablet", "192.168.1.140", "created", later),
-            allow_rec(5, "a-2", "dad-pc", "192.168.1.150", "created", later),
+            q_rec(3, "c.example", "192.168.1.150", Some(DAD_PC), "adults"),
+            allow_rec(4, "a-1", EMMA_TABLET, "192.168.1.140", "created", later),
+            allow_rec(5, "a-2", DAD_PC, "192.168.1.150", "created", later),
         ],
     )
     .await;
@@ -70,8 +75,18 @@ async fn a_profile_view_lists_its_devices_temporary_allows() {
             .all(|a| a["state"] == "active"),
         "{v}"
     );
-    let (_, v) = get(&c, "/query-summary?device=dad-pc&window=1h").await;
+    let (_, v) = get(&c, "/query-summary?device=c-dad&window=1h").await;
     assert_eq!(v["temporary_allows"][0]["allow_id"], "a-2", "{v}");
+    // The list itself names each allow's device by its ID, where a controller lists it.
+    let (_, v) = get(&c, "/temp-allows").await;
+    let mut ids: Vec<(&str, Option<&str>)> = v["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|a| (a["allow_id"].as_str().unwrap(), a["device_id"].as_str()))
+        .collect();
+    ids.sort();
+    assert_eq!(ids, [("a-1", None), ("a-2", Some("c-dad")), ("a-3", None)], "{v}");
 }
 
 /// Review Q3 (core.md §12 views per device and per profile; temporary allows are per edge,
@@ -83,6 +98,7 @@ async fn summary_allows_keep_the_edge_of_their_device() {
     let c = core().await;
     let e1 = FakeEdge::registered(&c, "e1").await;
     let e2 = FakeEdge::registered(&c, "e2").await;
+    list_clients(&c, &[(&e1, &[("c-dad", DAD_PC)])]).await;
     let later = Timestamp::now() + jiff::SignedDuration::from_hours(1);
     let by_ip = |seq: u64, id: &str| {
         let mut a = allow_rec(seq, id, "", "192.168.1.141", "created", later);
@@ -94,6 +110,7 @@ async fn summary_allows_keep_the_edge_of_their_device() {
         &[
             q_rec(1, "a.example", "192.168.1.141", None, "kids"),
             by_ip(2, "on-e1"),
+            allow_rec(3, "dad-e1", DAD_PC, "192.168.1.150", "created", later),
         ],
     )
     .await;
@@ -102,6 +119,7 @@ async fn summary_allows_keep_the_edge_of_their_device() {
         &[
             q_rec(1, "b.example", "192.168.1.141", None, "adults"),
             by_ip(2, "on-e2"),
+            allow_rec(3, "dad-e2", DAD_PC, "192.168.1.150", "created", later),
         ],
     )
     .await;
@@ -132,14 +150,14 @@ async fn summary_allows_keep_the_edge_of_their_device() {
     assert_eq!(ids(&v), Vec::<String>::new(), "kids has no device on e2: {v}");
     let (_, v) = get(
         &c,
-        &format!("/query-summary?device=192.168.1.141&window=1h&edge={}", e2.id),
+        &format!("/query-summary?device=c-dad&window=1h&edge={}", e2.id),
     )
     .await;
-    assert_eq!(ids(&v), ["on-e2"], "{v}");
-    let (_, v) = get(&c, "/query-summary?device=192.168.1.141&window=1h").await;
+    assert_eq!(ids(&v), ["dad-e2"], "{v}");
+    let (_, v) = get(&c, "/query-summary?device=c-dad&window=1h").await;
     assert_eq!(
         ids(&v),
-        ["on-e1", "on-e2"],
+        ["dad-e1", "dad-e2"],
         "the device view over every edge: {v}"
     );
 }
@@ -152,6 +170,7 @@ async fn summary_allows_keep_the_edge_of_their_device() {
 async fn revoked_allows_and_temp_allow_events() {
     let c = core().await;
     let a = FakeEdge::registered(&c, "edge-a").await;
+    list_clients(&c, &[(&a, &[("c-emma", EMMA_TABLET)])]).await;
     let (mut ws, _) = a.session(hello("b1")).await;
     let mut events = c.state.events.subscribe();
     let later = Timestamp::now() + jiff::SignedDuration::from_hours(1);
@@ -160,7 +179,7 @@ async fn revoked_allows_and_temp_allow_events() {
         &[allow_rec(
             1,
             "a-19",
-            "emma-tablet",
+            EMMA_TABLET,
             "192.168.1.140",
             "created",
             later,
@@ -197,7 +216,7 @@ async fn revoked_allows_and_temp_allow_events() {
     assert_eq!(recent[0]["revoke_pending"], false);
     assert!(list("active").await.is_empty(), "a revoked allow isn't active");
     // F11: the device's summary gives the allow the same state as GET temp-allows.
-    let (st, sum) = get(&c, "/query-summary?device=emma-tablet").await;
+    let (st, sum) = get(&c, "/query-summary?device=c-emma").await;
     assert_eq!(st, StatusCode::OK, "{sum}");
     assert_eq!(sum["temporary_allows"][0]["allow_id"], "a-19", "{sum}");
     assert_eq!(sum["temporary_allows"][0]["state"], "revoked", "{sum}");
@@ -207,7 +226,7 @@ async fn revoked_allows_and_temp_allow_events() {
         &[allow_rec(
             2,
             "a-19",
-            "emma-tablet",
+            EMMA_TABLET,
             "192.168.1.140",
             "revoked",
             later,
@@ -225,7 +244,7 @@ async fn revoked_allows_and_temp_allow_events() {
         &[allow_rec(
             3,
             "a-20",
-            "emma-tablet",
+            EMMA_TABLET,
             "192.168.1.140",
             "created",
             soon,

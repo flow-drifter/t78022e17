@@ -1596,6 +1596,9 @@ pub struct AlertDetail {
     /// The device context of the edge's record that raised the alert first, worked
     /// out at that record's time and kept with the alert (#729); null otherwise.
     pub device_context: Option<crate::unifi::topology::DeviceContext>,
+    /// The controller's ID now of the device the alert's `details.device` names by its MAC; null
+    /// when it names none, or none lists it.
+    pub device_id: Option<String>,
 }
 
 async fn get_alert(State(s): State<SharedState>, ApiPath(id): ApiPath<i64>) -> ApiResult<Json<AlertDetail>> {
@@ -1603,7 +1606,11 @@ async fn get_alert(State(s): State<SharedState>, ApiPath(id): ApiPath<i64>) -> A
     let device_context =
         s.db.read(move |c| crate::unifi::topology::load(c, id).map_err(crate::error::CoreError::from))
             .await?;
+    let text = |k: &str| alert.details.get(k).and_then(Value::as_str);
+    let edge = text("edge").or(alert.edge.as_deref());
+    let device_id = crate::unifi::known_devices(&s).await?.id(edge, text("device"));
     Ok(Json(AlertDetail {
+        device_id,
         alert,
         history,
         history_dropped,

@@ -560,6 +560,73 @@ pub async fn inputs(state: &AppState) -> CoreResult<Inputs> {
     })
 }
 
+/// A client or UniFi device an edge's controller lists with an ID.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, JsonSchema)]
+pub struct KnownDevice {
+    /// The controller's ID of it: what device pages and filters take.
+    pub id: String,
+    /// The edge whose controller lists it.
+    pub edge: String,
+    pub mac: String,
+    /// The controller's name for it, else a client's hostname.
+    pub name: Option<String>,
+}
+
+/// The clients and devices the edges' snapshots list with an ID now, by MAC and edge. Pages
+/// address a device by its ID, and everything core stores names it by its MAC: this goes from one
+/// to the other.
+#[derive(Debug, Default)]
+pub struct KnownDevices(BTreeMap<(String, String), KnownDevice>);
+
+impl KnownDevices {
+    pub fn into_list(self) -> Vec<KnownDevice> {
+        self.0.into_values().collect()
+    }
+
+    /// The MAC of the device with this ID.
+    pub fn mac(&self, id: &str) -> Option<&str> {
+        self.0.values().find(|d| d.id == id).map(|d| d.mac.as_str())
+    }
+
+    /// The ID of the device with this MAC: `edge`'s controller's, else any other's that lists it.
+    /// `None` for an address, or a MAC no controller lists with an ID.
+    pub fn id(&self, edge: Option<&str>, mac: Option<&str>) -> Option<String> {
+        let mac = mac?;
+        edge.and_then(|e| self.0.get(&(mac.to_owned(), e.to_owned())))
+            .or_else(|| {
+                let (_, d) = self.0.range((mac.to_owned(), String::new())..).next()?;
+                (d.mac == mac).then_some(d)
+            })
+            .map(|d| d.id.clone())
+    }
+}
+
+/// Loads [`KnownDevices`].
+pub async fn known_devices(state: &AppState) -> CoreResult<KnownDevices> {
+    let mut known = BTreeMap::new();
+    for (edge, snapshot) in inputs(state).await?.snapshots {
+        let inv = &snapshot.inventory;
+        let clients = inv
+            .clients
+            .iter()
+            .map(|c| (&c.id, &c.mac, c.name.as_ref().or(c.hostname.as_ref())));
+        let devices = inv.devices.iter().map(|d| (&d.id, &d.mac, Some(&d.name)));
+        for (id, mac, name) in clients.chain(devices) {
+            let Some(id) = id else { continue };
+            known.insert(
+                (mac.clone(), edge.clone()),
+                KnownDevice {
+                    id: id.clone(),
+                    edge: edge.clone(),
+                    mac: mac.clone(),
+                    name: name.filter(|n| !n.is_empty()).cloned(),
+                },
+            );
+        }
+    }
+    Ok(KnownDevices(known))
+}
+
 /// The edge's render inputs from the integration: its lease and assignment, and its controller.
 pub fn edge_inputs(
     inputs: &Inputs,

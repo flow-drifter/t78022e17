@@ -34,6 +34,8 @@
 // incomplete) and the `temp_allow` events' `grants` (A-26: 0, the capture asked for none).
 // Adapted by hand to #159's ordered job snapshots, not recaptured: each `job` event's
 // `snapshot_epoch` ("w5-jobs-epoch") and monotonic `snapshot_seq` (1..4).
+// Adapted by hand to #804, not recaptured: the controller's IDs of the devices (`id`, `device_id`),
+// `c-tablet`, `c-laptop`, `c-phone` and `c-02` for the MAC ending in 02.
 // The mock core answers these GETs from here when a test gives no route of its own.
 import w5 from "./fixtures/w5.json";
 import type { SettingsView, UiEventFrame } from "@/api/types";

@@ -17,12 +17,13 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { useEntities, usePagedList } from "@/api/queries";
 import { client, unwrap } from "@/api/http";
 import type { LogRecord } from "@/api/types";
+import { DevicePicker } from "@/features/devices/picker";
 import { DECISION, options } from "@/lib/terms";
 import { formatInstant, toInputValue, type Zone } from "@/lib/time-range";
 import { DecisionBadge, RecordFlags } from "./evidence";
 import { reasonWords } from "./reason";
 import { RecordView } from "./record";
-import { addressKey, filterCount, logFilters, sourcesDisagree, type QueriesSearch } from "./search";
+import { filterCount, logFilters, type QueriesSearch } from "./search";
 
 const ANY = "__any__";
 
@@ -52,9 +53,6 @@ export function QueryLogPage() {
   // While the range is followed the list is one query whose newest records are read again on the live
   // tick (usePagedList joins them to the loaded pages). Paused or exact, the interval is part
   // of the key and `to` is sent, so nothing newer arrives.
-  // Two different source addresses (the Source filter, and a device keyed by its address): no record has both, and the page says so above core's empty list.
-  const disagree = sourcesDisagree(search);
-  const byAddress = addressKey(search.device);
   const q = usePagedList({
     queryKey: ["logs", filters, inv.key],
     fetchPage: (cursor, signal) => unwrap(client.GET("/api/ui/v1/logs", { params: { query: { ...filters, ...inv.bounds(), cursor, limit: 100 } }, signal })),
@@ -125,27 +123,12 @@ export function QueryLogPage() {
       <TimeRangeBar {...inv.bar} />
       {/* Keyed by the filters alone: opening a record or moving the range keeps what is typed here. */}
       <SearchForm key={JSON.stringify(filters)} search={search} apply={apply} />
-      {disagree ? (
-        <Explain>
-          The filters name two source addresses: <SafeText mono>{search.source}</SafeText> as the source address, and the device <SafeText mono>{search.device}</SafeText>, which is known by its address. A record has one source address, so none
-          matches both. Clear one of the two.
-        </Explain>
-      ) : byAddress ? (
-        // A device known by its address alone: its key matches the records the edges gave no
-        // device (A-60). The same address as the source filter finds the named devices' too.
-        <Explain>
-          Queries of the device known by its address <SafeText mono>{byAddress}</SafeText>: the ones the edges attributed to no named device.{" "}
-          <Link to="/queries" search={{ ...search, device: undefined, source: byAddress, record: undefined }} className="font-medium underline underline-offset-2">
-            All queries from this address
-          </Link>{" "}
-          also shows those of a named device that used it.
-        </Explain>
-      ) : filters.source_addr ? (
+      {filters.source_addr && (
         // By source address: it also carries the queries of any named device there.
         <Explain>
           All queries from the address <SafeText mono>{filters.source_addr}</SafeText>, including any attributed to a named device.
         </Explain>
-      ) : null}
+      )}
       {q.data === undefined ? (
         q.error ? (
           <ErrorState error={q.error} onRetry={() => void q.refetch()} />
@@ -282,7 +265,7 @@ function SearchForm({ search, apply }: { search: QueriesSearch; apply: (s: Queri
           <div className="mt-3 grid gap-3 sm:grid-cols-2 lg:grid-cols-5">
             <div className="space-y-1.5">
               <Label htmlFor="ql-device">Device</Label>
-              <Input id="ql-device" value={draft.device ?? ""} onChange={(e) => set("device", e.target.value)} placeholder="name or MAC" />
+              <DevicePicker id="ql-device" value={draft.device} onChange={(id) => set("device", id)} />
             </div>
             <div className="space-y-1.5">
               <Label htmlFor="ql-client">Source address</Label>

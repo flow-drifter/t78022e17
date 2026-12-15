@@ -176,13 +176,14 @@ describe("the demo's profiles and edges (#71)", () => {
 });
 
 describe("the demo's devices", () => {
-  it("read by key as the list gives them, with the profiles their queries got", () => {
+  it("read by their controller's ID as the list gives them, with the profiles their queries got", () => {
     const now = Date.now();
     const state = seed({ ...wave5, ...core }, now);
     const get = (path: string) => handle(state, "GET", path, new URLSearchParams(), undefined, now);
-    const { items } = get("/devices").body as { items: { key: string }[] };
-    expect(get(`/devices/${EMMA}/protection`).body).toMatchObject({ observed: [{ profile: "kids", selected: "group_profile" }] });
-    for (const d of items) expect(get(`/devices/${encodeURIComponent(d.key)}`).body).toEqual(d);
-    expect(get("/devices/nope").status).toBe(404);
+    const { items } = get("/devices").body as { items: { key: string; id: string | null }[] };
+    const emma = items.find((d) => d.key === EMMA)!.id!;
+    expect(get(`/devices/${emma}/protection`).body).toMatchObject({ observed: [{ profile: "kids", selected: "group_profile" }] });
+    for (const d of items.filter((x) => x.id)) expect(get(`/devices/${d.id}`).body).toEqual(d);
+    for (const path of ["/devices/nope", `/devices/${EMMA}`]) expect(get(path).status).toBe(404);
   });
 });

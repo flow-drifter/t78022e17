@@ -12,9 +12,8 @@ export const routes = [
   page("/client-devices/$edgeId/$id", () => import("@/features/unifi/inventory"), "ClientsPage", parseInventorySearch),
   page("/unifi-devices/$edgeId/$id", () => import("@/features/unifi/inventory"), "InfrastructurePage", parseInventorySearch),
   page("/devices", () => import("@/features/devices/devices-page"), "DevicesPage"),
-  // A device's key is its MAC or its address: one path segment, dots and
-  // colons included (core serves the UI document for any path outside assets/).
-  page("/devices/$deviceKey", () => import("@/features/devices/device-page"), "DevicePage", parseDeviceSearch),
+  // One device in the query log, by the controller's ID of it.
+  page("/devices/$id", () => import("@/features/devices/device-page"), "DevicePage", parseDeviceSearch),
   page("/profiles/$profileId/devices", () => import("@/features/devices/profile-devices-page"), "ProfileDevicesPage", parseDeviceSearch),
 ];
 

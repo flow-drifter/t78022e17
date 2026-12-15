@@ -269,7 +269,7 @@ export function RecordView({ id }: { id: string }) {
               </PairBadge>
             )}
             {r.device && (
-              <PairBadge k="Device" to="/devices/$deviceKey" params={{ deviceKey: r.device }}>
+              <PairBadge k="Device" {...(r.device_id ? { to: "/devices/$id", params: { id: r.device_id } } : {})}>
                 {r.device}
               </PairBadge>
             )}

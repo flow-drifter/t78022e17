@@ -22,7 +22,7 @@ describe("the contract the mocks check for the logs, lookups, DNSSEC and setting
     expect(contractViolations("GET", "/top", q("kind=domains"), undefined)).toEqual([expect.stringMatching(/kind=domains/)]);
     expect(contractViolations("GET", "/top", q("kind=blocked&window=72h"), undefined, settings("1d"))).toEqual([expect.stringMatching(/422 the window is longer than the query-log retention/)]);
     expect(contractViolations("GET", "/top", q("kind=blocked&window=24h"), undefined, settings("1d"))).toEqual([]);
-    expect(contractViolations("GET", "/query-summary", q("device=tablet&profile=p1"), undefined)).toEqual([expect.stringMatching(/name one device or one profile/)]);
+    expect(contractViolations("GET", "/query-summary", q("device=c-tablet&profile=p1"), undefined)).toEqual([expect.stringMatching(/name one device or one profile/)]);
     expect(contractViolations("GET", "/query-summary", q("window=24h"), undefined)).toEqual([expect.stringMatching(/name one device or one profile/)]);
     expect(contractViolations("GET", "/query-summary", q("profile=p1&window=6h"), undefined)).toEqual([]);
     expect(contractViolations("GET", "/trial-results", q("profile=p1"), undefined)).toEqual([expect.stringMatching(/400 bundle is required/)]);

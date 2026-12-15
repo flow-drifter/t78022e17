@@ -13,7 +13,7 @@ import { withSession } from "./session";
 import { demoRetentionH, withRevisions, withSettingsVersion, withSystem } from "./system";
 import { APPLY_MS, LISTED, PUBLISH_MS, hex, iso, lastSeenOf, logCursorKey, pageByKey, settleBuild, startBuild, type DemoBundle, type DemoState } from "./seed";
 import { rolloutFromNamed, rolloutItem } from "../src/test/rollout";
-import { uniFi } from "./unifi";
+import { deviceIdOf, deviceMacOf, uniFi } from "./unifi";
 import { resolveLayers } from "../src/test/layers";
 import { intents } from "./intents";
 import { edgeIntentView, edgeView as edgeResolvedView, profileIntentView, profileView } from "../src/test/local-core";
@@ -176,6 +176,7 @@ function detailOf(s: DemoState, r: LogRecord) {
   return {
     ...r,
     device_context: s.unifi.contexts.get(r.id),
+    device_id: deviceIdOf(s, r.device),
     answer: null,
     attribution: blocked
       ? {
@@ -256,14 +257,13 @@ function searchLogs(s: DemoState, q: URLSearchParams) {
   const to = q.get("to");
   const qname = q.get("qname")?.toLowerCase().replace(/\.$/, "");
   const match = q.get("match") ?? "suffix";
-  const device = q.get("device");
+  const mac = deviceMacOf(s, q.get("device"));
   const filtered = s.logs.filter((r) => {
     if (from && r.ts < from) return false;
     if (to && r.ts >= to) return false;
     if (q.get("edge") && r.edge !== q.get("edge")) return false;
     if (q.get("source_addr") && r.source_addr !== q.get("source_addr")) return false;
-    // The key `/devices` lists: the record's device, or its source address when the edges named none (A-60).
-    if (device && (r.device ?? r.source_addr) !== device) return false;
+    if (mac && r.device !== mac) return false;
     if (q.get("decision") && r.decision !== q.get("decision")) return false;
     if (q.get("profile") && r.profile !== q.get("profile")) return false;
     if (q.get("bundle") && (r.reason as { bundle?: string } | null)?.bundle !== q.get("bundle")) return false;
@@ -419,12 +419,19 @@ function rest(s: DemoState, method: string, rawPath: string, q: URLSearchParams,
       const p = s.profiles.find((x) => x.id === seg[1]);
       return p ? ok(p) : notFound("profile");
     }
-    if (path === "/devices") return ok({ items: s.devices, total: s.devices.length, complete: true, next_cursor: null });
+    const named = q.get("device");
+    if (named && !deviceMacOf(s, named)) return { status: 400, body: { error: { code: "bad_request", message: "device: no edge's UniFi controller lists a device with this ID" } } };
+    if (path === "/devices") return ok({ items: s.devices.map((d) => ({ ...d, id: deviceIdOf(s, d.mac) })), total: s.devices.length, complete: true, next_cursor: null });
     if (seg[0] === "devices" && seg.length === 2) {
-      const d = s.devices.find((x) => x.key === seg[1]);
-      return d ? ok(d) : notFound("device");
+      const mac = deviceMacOf(s, seg[1]);
+      if (!mac) return notFound("device");
+      const seen = s.devices.find((x) => x.key === mac) ?? { key: mac, mac, macs: [mac], addresses: [], queries: 0, blocked: 0 };
+      return ok({ ...seen, id: seg[1] });
     }
-    if (seg[0] === "devices" && seg[2] === "protection") return ok(protectionOf(s, seg[1], now));
+    if (seg[0] === "devices" && seg[2] === "protection") {
+      const mac = deviceMacOf(s, seg[1]);
+      return mac ? ok(protectionOf(s, mac, now)) : notFound("device");
+    }
     if (seg[0] === "profiles" && seg[2] === "reach") return ok(reachOf(s, seg[1], now));
     if (path === "/feeds") return ok(page(s.feeds));
     if (seg[0] === "feeds" && seg.length === 2) {
@@ -467,11 +474,11 @@ function rest(s: DemoState, method: string, rawPath: string, q: URLSearchParams,
     if (path === "/top") {
       const records = inWindow(s, q, now);
       const kind = q.get("kind");
-      if (kind === "clients") return ok({ items: top(records, (r) => r.device) });
+      if (kind === "clients") return ok({ items: top(records, (r) => r.device).map((t) => ({ ...t, id: deviceIdOf(s, t.key) })) });
       return ok({ items: top(records.filter((r) => (kind === "blocked" ? r.decision === "block" : r.decision === "allow")), (r) => r.qname) });
     }
     if (path === "/query-summary") {
-      const device = q.get("device");
+      const device = deviceMacOf(s, q.get("device"));
       const profile = q.get("profile");
       const records = inWindow(s, q, now).filter((r) => (device ? r.device === device : profile ? r.profile === profile : true));
       const d = decisionLines(records, q, now);
@@ -488,7 +495,7 @@ function rest(s: DemoState, method: string, rawPath: string, q: URLSearchParams,
         blocked: records.filter((r) => r.decision === "block").length,
         decisions: d.lines,
         step_s: d.step,
-        devices: [...devices.values()].sort((a, b) => b.queries - a.queries),
+        devices: [...devices.values()].sort((a, b) => b.queries - a.queries).map((d) => ({ ...d, id: deviceIdOf(s, d.key) })),
         top: top(records, (r) => r.qname),
         top_blocked: top(records.filter((r) => r.decision === "block"), (r) => r.qname),
         temporary_allows: [],

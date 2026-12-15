@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { reasonWords, stageText } from "./reason";
-import { addressKey, filterCount, logFilters, parseQueriesSearch } from "./search";
+import { filterCount, logFilters, parseQueriesSearch } from "./search";
 
 // A record's reason in words (DESIGN §6.11) and the Queries page's URL state (§5).
 
@@ -78,17 +78,9 @@ describe("the page's state in the URL", () => {
     expect(logFilters(parseQueriesSearch({})).match).toBeUndefined();
   });
 
-  it("sends a device by its key, an address key included, and a source address as the source (A-60)", () => {
-    for (const address of ["192.168.1.20", "2001:db8::20"]) {
-      const f = logFilters(parseQueriesSearch({ device: address }));
-      expect(f.device).toBe(address);
-      expect(f.source_addr).toBeUndefined();
-      expect(addressKey(address)).toBe(address);
-    }
-    expect(logFilters(parseQueriesSearch({ device: "02:aa:bb:cc:dd:01" }))).toMatchObject({ device: "02:aa:bb:cc:dd:01", source_addr: undefined });
-    expect(logFilters(parseQueriesSearch({ device: "tablet" }))).toMatchObject({ device: "tablet", source_addr: undefined });
-    // Both are sent as they are: core answers what matches both.
-    expect(logFilters(parseQueriesSearch({ device: "192.168.1.20", source: "192.168.1.99" }))).toMatchObject({ device: "192.168.1.20", source_addr: "192.168.1.99" });
-    expect(addressKey(undefined)).toBeNull();
+  it("sends the device's ID and the source address as they are", () => {
+    const f = logFilters(parseQueriesSearch({ device: "c-tablet" }));
+    expect(f).toMatchObject({ device: "c-tablet", source_addr: undefined });
+    expect(logFilters(parseQueriesSearch({ device: "c-tablet", source: "192.168.1.99" }))).toMatchObject({ device: "c-tablet", source_addr: "192.168.1.99" });
   });
 });

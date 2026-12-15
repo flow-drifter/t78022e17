@@ -89,6 +89,7 @@ export type AttributionMatch = S["Match"];
 export type WouldBlockView = S["WouldBlockView"];
 export type TopItem = S["TopItem"];
 export type SeenDevice = S["Device"];
+export type KnownDevice = S["KnownDevice"];
 export type QuerySummary = S["Summary"];
 export type TrialResults = S["TrialResults"];
 export type EvidenceView = S["EvidenceView"];

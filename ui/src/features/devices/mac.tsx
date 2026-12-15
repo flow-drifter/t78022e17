@@ -105,7 +105,7 @@ export const isAddressKey = (key: string) => /^\d{1,3}(\.\d{1,3}){3}$/.test(key)
  * The source address a device key is, or null for a device the edges identified. Core keys a record
  * by its device's MAC address and, where the edge saw none, by the address it came from
  * (`coalesce(device, client_ip)`: the seen devices, a profile's devices and a trial's all use that
- * key). Such a key is still a device's: it has a device page like any other.
+ * key). Such a device has no page: the query log's Source address filter finds its queries.
  */
 export const sourceAddressOf = (key: string): string | null => (!normalizeMac(key) && isAddressKey(key) ? key : null);
 
