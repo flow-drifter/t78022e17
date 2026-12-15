@@ -105,7 +105,10 @@ describe("UniFi assignments", () => {
     const unidentified = { ...client, id: undefined, name: "New arrival", mac: "02:00:00:00:00:05" };
     inventory(false, [{ path: "/unifi/clients", body: [client, unidentified] }]);
     const { router } = renderApp("/client-devices?edge=north");
-    await user.click(await screen.findByText("New arrival", {}, T));
+    const name = await screen.findByText("New arrival", {}, T);
+    expect(name.closest("tr")).not.toHaveClass("cursor-pointer");
+    expect(screen.getByRole("button", { name: client.name }).closest("tr")).toHaveClass("cursor-pointer");
+    await user.click(name);
     expect(router.state.location.pathname).toBe("/client-devices");
     expect(screen.queryByRole("button", { name: "New arrival" })).toBeNull();
     // Nor is it a link from the page of a device on the same port.

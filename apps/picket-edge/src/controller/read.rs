@@ -467,7 +467,7 @@ fn merge_client(e: &mut ClientInfo, c: &WClient, active: bool) -> Result<(), Con
             *dst = Some(v);
         }
     };
-    // The known-client record's id, which is read first; an active client without one has its own.
+    // The known-client record's id, which is merged first; an active client without one has its own.
     e.id = e.id.take().or_else(|| record_id(c.id.as_deref()));
     set(&mut e.name, c.name.as_deref());
     set(&mut e.hostname, c.hostname.as_deref());
@@ -773,6 +773,7 @@ mod tests {
             devices: json(serde_json::json!([
                 {"_id": "device-1", "mac": "02:00:00:00:00:11", "type": "udm"},
                 {"mac": "02:00:00:00:00:12", "type": "uap"},
+                {"_id": "not/an id", "mac": "02:00:00:00:00:13", "type": "usw"},
             ])),
             ..Default::default()
         })
@@ -784,7 +785,7 @@ mod tests {
             "the known record's id first; none that is unusable, or for a member only its group lists"
         );
         let devices: Vec<_> = site.devices.iter().map(|d| d.id.as_deref()).collect();
-        assert_eq!(devices, [Some("device-1"), None]);
+        assert_eq!(devices, [Some("device-1"), None, None]);
     }
 
     fn client(mac: &str, groups: &[&str]) -> WClient {

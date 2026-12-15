@@ -68,7 +68,7 @@ function deviceEntry(d: Device, names: Names, status: ReturnType<typeof useContr
   const reason = ordinary.refusal ?? ordinary.selected;
 
   return {
-    key: keyOf(d), edge: d.edge, name: nameOf(d), noPage: !d.id, icon: <DeviceIcon id={d.icon} kind={deviceKind(d)} />,
+    key: keyOf(d), edge: d.edge, name: nameOf(d), icon: <DeviceIcon id={d.icon} kind={deviceKind(d)} />,
     detail: <>{connected === false && "Offline · "}<Connection device={d} names={names} /></>,
     profile: ordinary.profile, more: named.profiles.filter(id => id !== ordinary.profile),
     source: <span className={ordinary.refusal ? "text-attention-foreground" : undefined}>
@@ -205,7 +205,7 @@ function Inventory({ infrastructure }: { infrastructure: boolean }) {
       <QueryView query={devices} what={title} rows={5}>
         {(rows) => <AssignmentList label={title} noun="Device" column="Assigned by"
           more={{ limit, onMore: () => setLimit(limit + 100) }} entries={matches.map(d => ({
-            edge: d.edge, name: nameOf(d), key: keyOf(d), render: () => deviceEntry(d, names, status),
+            edge: d.edge, name: nameOf(d), key: keyOf(d), noPage: !d.id, render: () => deviceEntry(d, names, status),
           }))} open={key => show(matches.find(d => keyOf(d) === key))}
           empty={rows.length ? <Empty title="No matching devices" /> : <Empty title="No devices reported">Check the selected edge and controller status.</Empty>} />}
       </QueryView>
