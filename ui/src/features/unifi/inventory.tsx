@@ -143,6 +143,16 @@ function DeviceEditor({ d, names, title, close, peers, selectPeer }: Readonly<{
   </EditorPage>;
 }
 
+/** No row for a device path. The edge's last read says whether that list may be incomplete. */
+function NotListed({ edge, status }: Readonly<{ edge: string; status: ReturnType<typeof useControllerStatus> }>) {
+  const owner = status.data?.edges.find(e => e.edge === edge);
+  return <>
+    {owner?.last_read?.error && <p role="alert">The last controller read failed: <SafeText>{owner.last_read.error.detail ?? owner.last_read.error.code}</SafeText></p>}
+    {owner && owner.site.freshness !== "fresh" && <p className="text-attention-foreground">Inventory {owner.site.freshness}</p>}
+    <Empty title="Device not listed">This edge lists no device with this MAC.</Empty>
+  </>;
+}
+
 function Inventory({ infrastructure }: { infrastructure: boolean }) {
   const { edge, q, change } = useInventoryScope();
   const { edgeId, mac } = useParams({ strict: false });
@@ -181,7 +191,7 @@ function Inventory({ infrastructure }: { infrastructure: boolean }) {
     peers={devices.data ?? []} selectPeer={show} />;
   // A failed refresh falls through to the list, which shows the error and a retry.
   if (record && devices.isSuccess) return <EditorPage title={mac ?? ""} back={title} close={() => show()} description={<EdgeName edge={edgeId ?? ""} />}>
-    <Empty title="Device not listed">This edge lists no device with this MAC.</Empty>
+    <NotListed edge={edgeId ?? ""} status={status} />
   </EditorPage>;
   return (
     <div className="space-y-4">

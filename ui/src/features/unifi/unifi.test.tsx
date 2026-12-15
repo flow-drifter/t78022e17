@@ -103,6 +103,20 @@ describe("UniFi assignments", () => {
     expect(await screen.findByText("Device not listed", {}, T)).toBeVisible();
   });
 
+  it("says why a device path's list may be incomplete", async () => {
+    const failed = { edge: scope.edge, complete: false, observed_at: seen, read_id: "failed", received_at: seen, started_at: seen,
+      capabilities: {}, error: { code: "timeout", detail: "The controller did not answer" } };
+    inventory(false, [{ path: "/unifi/status", body: { edges: [{
+      ...scope, name: "North", controller: controller(false), last_read: failed, last_complete_read: null, writes_enabled: false,
+      site: { id: "site-a", name: "default", desc: "Campus", read_id: "sample", observed_at: seen, freshness: "stale" },
+      assignment: "r2", applied: "r1", lease_observed_at: seen, lease_expires_at: "2026-03-11T12:00:00Z", state: "pending",
+    }] } }]);
+    renderApp(`/client-devices/${scope.edge}/02:00:00:00:00:99`);
+    expect(await screen.findByText("Device not listed", {}, T)).toBeVisible();
+    expect(screen.getByRole("alert")).toHaveTextContent("The controller did not answer");
+    expect(screen.getByText("Inventory stale")).toBeVisible();
+  });
+
   it("discards a draft when a replacement controller reuses the client and site", async () => {
     const user = userEvent.setup();
     const { calls } = inventory(true);
