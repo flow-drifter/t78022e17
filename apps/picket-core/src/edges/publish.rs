@@ -632,7 +632,7 @@ impl Publisher {
                 .granted_allows
                 .retain(|g| es.requests.granted_allows.contains(g));
             // The UniFi lease and writes don't wait for the held config (#729): a lease that
-            // isn't renewed expires on the edge. The lease is one `unifi::lease_beside` chose.
+            // isn't renewed expires on the edge. The lease is the one `unifi::held_lease` chose.
             manifest.assignment.clone_from(&es.requests.assignment);
             manifest
                 .requests
@@ -864,22 +864,7 @@ impl Publisher {
             // Bundle heads within the edge's budget (bundles.md §2 Budget).
             let current = self.current(edge);
             // The assignment to send should the edge keep this config.
-            let held_lease = match (&es.unifi_issued, &current) {
-                (Some(issued), Some(p)) => {
-                    let previous = p.manifest.assignment.as_ref();
-                    match crate::unifi::lease_beside(state, &shared.unifi, edge, issued, &p.config, previous)
-                        .await
-                    {
-                        Ok(lease) => Some(lease),
-                        Err(e) => {
-                            tracing::warn!(edge, error = %e, "reading the UniFi assignment last sent failed");
-                            failed = Some(e);
-                            continue;
-                        }
-                    }
-                }
-                _ => es.requests.assignment.clone(),
-            };
+            let held_lease = crate::unifi::held_lease(state, &shared.unifi, &es, current.as_deref()).await;
             let named = current.as_ref().map(|p| &p.manifest.bundles);
             // Both budgets, against what the edge would run (bundles.md §2 Budget, §5).
             let resolved = crate::compiler::budget::resolve(
