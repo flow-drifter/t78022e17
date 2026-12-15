@@ -19520,7 +19520,7 @@ export type CreateUnifiWriteErrors = {
      */
     401: Error;
     /**
-     * `no_controller`, `controller_changed` (reload the inventory), `writes_disabled`, `read_only` (no complete read found a key that may write), `stale_read` (no recent complete read), `no_snapshot` (none within its maximum age), `unsupported` (the controller lacks client groups or device tags), `not_mapped` (a group or tag bound to no profile), `exists` (a group or tag of that name: bind it explicitly), `too_many_writes`, `changed` (the controller changed meanwhile). Nothing changed. `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again.
+     * `no_controller`, `controller_changed` (reload the inventory), `writes_disabled`, `multi_site_unsupported` (the latest read lists more than one site), `read_only` (no complete read found a key that may write), `stale_read` (no recent complete read), `no_snapshot` (none within its maximum age), `unsupported` (the controller lacks client groups or device tags), `not_mapped` (a group or tag bound to no profile), `exists` (a group or tag of that name: bind it explicitly), `too_many_writes`, `changed` (the controller changed meanwhile). Nothing changed. `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again.
      */
     409: Error;
     /**

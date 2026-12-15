@@ -269,7 +269,7 @@ python3 scripts/unifi-icons.py DATA/unifi-icons --products --uploads
 
 The requests of `--products` and `--fingerprints` follow from the public
 catalogues alone. They disclose nothing about the local inventory. Core
-lists the uploaded icons of the last complete read in
+lists the uploaded icons of each edge's last complete read in
 `DATA/unifi-icons/uploads.json` and requests none of them itself. Run
 `--uploads` again after uploading an icon, and after the first run: Core
 starts the list on the next complete read once the directory exists.

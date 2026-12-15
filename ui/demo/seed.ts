@@ -248,7 +248,7 @@ export function seed(fixtures: Fixtures, now = Date.now(), consoleIcon?: string)
       unifi: { gateway: { mode: "monitor" }, networks: structuredClone(homePolicies) },
     }),
     edge(edgeT, "e-office", "Office", "debian", true, now - 35_000, { firewall: { ack_wait_ms: 20, interfaces: [{ name: "eth0", mode: "monitor" }] } }),
-    edge(edgeT, "e-cabin", "Cabin", "unifi", false, now - 3 * HOUR - 12 * MIN, { firewall: { interfaces: [], ack_wait_ms: 20 } }),
+    edge(edgeT, "e-cabin", "Cabin", "unifi", false, now - 3 * HOUR - 12 * MIN, { unifi: {}, firewall: { interfaces: [], ack_wait_ms: 20 } }),
   ];
 
   const profiles = [

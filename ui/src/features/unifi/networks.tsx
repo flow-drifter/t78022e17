@@ -323,7 +323,7 @@ function CreateGroup({ edge }: { edge?: string }) {
         options={(profiles.data ?? []).map((p) => ({ value: p.id ?? "", label: p.id }))} />}</Field>
       {profiles.error && <p role="alert">{errorMessage(profiles.error)}</p>}
       {current && !supported && <p>The controller did not report support for this object type.</p>}
-      {profile && current && <ControllerWrite label={"Create Picket:Profile:" + profile} disabled={profiles.isError || !supported}
+      {profile && current && <ControllerWrite key={current.edge} label={"Create Picket:Profile:" + profile} disabled={profiles.isError || !supported}
         body={{ generation: current.controller.generation, edge: current.edge, op: { create_group: { kind, name: "Picket:Profile:" + profile } } }} />}
     </details>
   );

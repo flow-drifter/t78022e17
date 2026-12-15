@@ -15,7 +15,9 @@
 //! is older (or dated ahead of core, after its clock was set back), and only when it kept every
 //! capability that snapshot's read had (`capability_lost` otherwise): a read sent again, late or
 //! from a clock ahead can't renew a lease, and losing client groups, device tags or adoption
-//! never widens what the snapshot grants.
+//! never widens what the snapshot grants. A complete read of another site than the snapshot's
+//! starts a new controller generation (`stale_generation`): what was proven of the old site
+//! never carries over.
 
 use axum::Extension;
 use axum::Json;
@@ -153,9 +155,10 @@ pub async fn inventory(
         Ok(ack) => {
             if ack.stored {
                 state.edges.publisher.trigger(Some(&peer.edge_id));
-                let dir = state.data_dir.join("unifi-icons");
+                let (dir, edge) = (state.data_dir.join("unifi-icons"), peer.edge_id.clone());
                 let listed =
-                    tokio::task::spawn_blocking(move || super::icons::list_uploads(&dir, &uploads)).await;
+                    tokio::task::spawn_blocking(move || super::icons::list_uploads(&dir, &edge, &uploads))
+                        .await;
                 if let Ok(Err(e)) = listed {
                     tracing::warn!(error = %e, "the uploaded UniFi icons weren't listed for the importer");
                 }
@@ -163,7 +166,11 @@ pub async fn inventory(
             (StatusCode::OK, Json(ack)).into_response()
         }
         Err(CoreError::ConflictCode(NO_CONTROLLER, _)) => no_controller(),
-        Err(CoreError::ConflictCode(STALE_GENERATION, m)) => error(StatusCode::CONFLICT, STALE_GENERATION, m),
+        Err(CoreError::ConflictCode(STALE_GENERATION, m)) => {
+            // The edge gets the generation in force.
+            state.edges.publisher.trigger(Some(&peer.edge_id));
+            error(StatusCode::CONFLICT, STALE_GENERATION, m)
+        }
         Err(e) => {
             tracing::warn!(edge = %peer.edge_id, error = %e, "a UniFi read wasn't stored; the edge sends it again");
             retry(error(
@@ -201,6 +208,20 @@ pub async fn store(state: &SharedState, edge: &str, inv: Inventory) -> Result<In
                 return Err(CoreError::ConflictCode(
                     STALE_GENERATION,
                     "the read was made under a controller since replaced".into(),
+                ));
+            }
+            // Another site under the same settings is another controller: its generation starts
+            // anew, so nothing proven of the old site (snapshot, writes, topology, NAT rules)
+            // carries over, and the edge reads again under the new one.
+            if inv.complete
+                && let Some(s) = &inv.site
+                && super::store::snapshot_site(&tx, &edge)?.is_some_and(|old| old != s.id)
+            {
+                super::store::site_changed(&tx, &edge)?;
+                tx.commit()?;
+                return Err(CoreError::ConflictCode(
+                    STALE_GENERATION,
+                    "the controller reports another site: it is read again under a new generation".into(),
                 ));
             }
             if super::store::read_known(&tx, &inv.read_id)? {

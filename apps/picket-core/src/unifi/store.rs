@@ -125,6 +125,12 @@ fn renew(tx: &Transaction<'_>, column: &str, value: &str) -> rusqlite::Result<()
     Ok(())
 }
 
+/// `edge`'s controller now reports another site under the same settings: as far as what it said
+/// can be believed, it is another controller, and starts anew.
+pub fn site_changed(tx: &Transaction<'_>, edge: &str) -> rusqlite::Result<()> {
+    renew(tx, "edge_id", edge)
+}
+
 /// Secret `name`'s value changed: every controller whose API key it holds starts anew.
 pub fn secret_changed(tx: &Transaction<'_>, name: &str) -> rusqlite::Result<()> {
     renew(tx, "api_key_secret", name)

@@ -59,7 +59,7 @@ export function EdgeController({ edge }: Readonly<{ edge: string }>) {
       </QueryView>
       {controller && <RecentWrites edge={edge} />}
       <QueryView query={status} what="Controller configuration">
-        {() => <ControllerForm key={controllerRevision(controller)} edge={edge} initial={controller} />}
+        {() => <ControllerForm key={edge + "/" + controllerRevision(controller)} edge={edge} initial={controller} />}
       </QueryView>
     </div>
   );

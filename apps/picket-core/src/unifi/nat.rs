@@ -495,6 +495,8 @@ pub fn note_reports(
         let before = rule(tx, m)?;
         let write = match (&before, controller.is_some()) {
             (None, _) => r.state != RuleState::Removed,
+            // Only the rule's own edge changes or ends it.
+            (Some(b), _) if b.owner_edge != edge => false,
             (Some(_), false) => false,
             (Some(b), true) if !b.live() => {
                 r.state == RuleState::Owned
@@ -502,7 +504,13 @@ pub fn note_reports(
                         .as_ref()
                         .is_some_and(|ctl| ctl.generation == r.generation)
             }
-            (Some(_), true) => true,
+            // A removal proven under another generation (another site or console) proves nothing.
+            (Some(_), true) => {
+                r.state != RuleState::Removed
+                    || controller
+                        .as_ref()
+                        .is_some_and(|ctl| ctl.generation == r.generation)
+            }
         };
         if !write {
             continue;
@@ -691,6 +699,7 @@ pub struct PolicyRow {
 #[derive(Clone, Debug, Default)]
 pub struct Reports {
     pub status: Vec<StatusRow>,
+    /// By the edge that reported each.
     pub results: Vec<(String, NatResult)>,
     pub rules: Vec<RuleRow>,
     /// Per edge, the capabilities of the read its snapshot rests on.
@@ -752,17 +761,16 @@ pub fn load_reports(c: &Connection, edges: &[String]) -> rusqlite::Result<Report
         .collect::<rusqlite::Result<Vec<_>>>()?;
     let mut st = c.prepare(
         "SELECT intent_key, generation, family, state, rule_id, marker, matched, conflicts, drift, error_code,
-            error_detail, checked_at, target
-         FROM unifi_nat_results ORDER BY intent_key",
+            error_detail, checked_at, target, edge_id
+         FROM unifi_nat_results ORDER BY edge_id, intent_key",
     )?;
     let results = st
         .query_map([], |r| {
             let code: Option<String> = r.get(9)?;
-            let key: String = r.get(0)?;
             Ok((
-                key.clone(),
+                r.get(13)?,
                 NatResult {
-                    key,
+                    key: r.get(0)?,
                     generation: r.get(1)?,
                     family: Family::parse(&r.get::<_, String>(2)?).unwrap_or_default(),
                     state: parse(&r.get::<_, String>(3)?),
@@ -934,21 +942,21 @@ fn fit(
 /// The rows of `GET unifi/network-policies` (one edge's with `edge`).
 pub fn rows(inputs: &Inputs, model: &Model, reports: &Reports, edge: Option<&str>) -> Vec<PolicyRow> {
     // Results of the intents in force only; rules wanted by those or by a suspended policy.
-    let mut targets: BTreeMap<String, (String, Option<SocketAddr>)> = BTreeMap::new();
+    let mut targets: BTreeMap<String, (String, String, Option<SocketAddr>)> = BTreeMap::new();
     let mut keys: BTreeSet<String> = BTreeSet::new();
     for e in model.edges.values() {
         targets.extend(
             intents(inputs, e)
                 .into_iter()
-                .map(|i| (i.key, (i.generation, i.target))),
+                .map(|i| (i.key, (i.edge, i.generation, i.target))),
         );
         keys.extend(wanted_keys(inputs, e));
     }
     let results: BTreeMap<&str, &NatResult> = reports
         .results
         .iter()
-        .filter(|(key, r)| targets.get(key) == Some(&(r.generation.clone(), r.target)))
-        .map(|(k, r)| (k.as_str(), r))
+        .filter(|(edge, r)| targets.get(&r.key) == Some(&(edge.clone(), r.generation.clone(), r.target)))
+        .map(|(_, r)| (r.key.as_str(), r))
         .collect();
     let primary: BTreeMap<String, String> = results
         .iter()
@@ -959,7 +967,12 @@ pub fn rows(inputs: &Inputs, model: &Model, reports: &Reports, edge: Option<&str
     for e in model
         .edges
         .values()
-        .filter(|e| edge.is_none_or(|x| x == e.id) && inputs.controller(&e.id).is_some())
+        // An edge whose controller was removed keeps its saved policies listed, suspended and not
+        // editable, until they are cleared.
+        .filter(|e| {
+            edge.is_none_or(|x| x == e.id)
+                && (inputs.controller(&e.id).is_some() || !e.settings.unifi.networks.is_empty())
+        })
     {
         let generation = inputs.generation(&e.id).map(str::to_owned);
         let snap = inputs.snapshots.get(&e.id);
@@ -1445,6 +1458,26 @@ mod tests {
             .unwrap()
         );
         assert_eq!(load_rules(&tx).unwrap().len(), 1);
+        // Another integrated edge with its own controller can't change or end a's live rule,
+        // whatever it claims; a's own report still can.
+        tx.execute(
+            "INSERT INTO unifi_controllers(edge_id, generation, url, api_key_secret, writes, refresh_s, max_age_s, updated_at)
+             VALUES ('x', 'g1', 'https://y', 'k', 1, 300, 86400, 't')",
+            [],
+        )
+        .unwrap();
+        let mut foreign = rule("aaaaaaaaaaaaaaaa", &k, RuleState::Removed, "g1");
+        foreign.edge = "x".into();
+        assert!(!note_reports(&tx, "x", &none, &one("aaaaaaaaaaaaaaaa", foreign), "t6b").unwrap());
+        let kept = load_rules(&tx).unwrap();
+        assert_eq!(
+            (
+                kept.len(),
+                kept[0].owner_edge.as_str(),
+                kept[0].reported_by.as_str()
+            ),
+            (1, "a", "a")
+        );
 
         // Results: the edge's own, under its controller generation in force only.
         let res = |g: &str| {
@@ -1458,17 +1491,25 @@ mod tests {
                 },
             )])
         };
-        note_reports(&tx, "x", &res("g1"), &BTreeMap::new(), "t7").unwrap();
+        let of_a = |tx: &Transaction<'_>| -> i64 {
+            tx.query_row(
+                "SELECT count(*) FROM unifi_nat_results WHERE edge_id = 'a'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
         note_reports(&tx, "a", &res("g0"), &BTreeMap::new(), "t8").unwrap();
-        let n: i64 = tx
-            .query_row("SELECT count(*) FROM unifi_nat_results", [], |r| r.get(0))
-            .unwrap();
-        assert_eq!(n, 0);
+        assert_eq!(of_a(&tx), 0);
         note_reports(&tx, "a", &res("g1"), &BTreeMap::new(), "t9").unwrap();
-        let n: i64 = tx
-            .query_row("SELECT count(*) FROM unifi_nat_results", [], |r| r.get(0))
-            .unwrap();
-        assert_eq!(n, 1);
+        assert_eq!(of_a(&tx), 1);
+        // Another edge reporting a's key never replaces a's result: it is kept as x's own.
+        note_reports(&tx, "x", &res("g1"), &BTreeMap::new(), "t10").unwrap();
+        assert_eq!(of_a(&tx), 1);
+        let reports = load_reports(&tx, &[]).unwrap();
+        let mut by: Vec<&str> = reports.results.iter().map(|(e, _)| e.as_str()).collect();
+        by.sort_unstable();
+        assert_eq!(by, ["a", "x"]);
     }
 
     #[test]
@@ -1591,8 +1632,11 @@ mod tests {
         let left = all.iter().find(|r| r.edge == "gone").unwrap();
         assert!(!left.editable);
         assert_eq!(left.nat[0].error.as_ref().unwrap().code, "unproven");
-        // Isolation: edge b (standalone) has no rows, and a's rows are a's.
-        assert!(all.iter().all(|r| r.edge != "b"));
+        // Edge b has no controller: its saved policy is listed, suspended and not editable.
+        let n9 = all.iter().find(|r| r.edge == "b").unwrap();
+        assert_eq!(n9.network, "n9");
+        assert!(n9.suspended.is_some() && !n9.editable, "{n9:?}");
+        assert_eq!(all.iter().filter(|r| r.edge == "b").count(), 1);
     }
 
     #[test]

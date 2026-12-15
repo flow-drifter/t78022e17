@@ -1140,6 +1140,38 @@ async fn writes_are_limited_to_mapped_objects_and_existing_clients() {
     );
 }
 
+/// A controller that reports another site under the same settings is another controller: its
+/// generation starts anew, the old site's snapshot goes, and its bindings wait for confirmation.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn another_site_under_the_same_settings_starts_a_new_generation() {
+    let (c, e1, _e2) = setup(json!({})).await;
+    post_read(&c, &e1, &read("r1", Timestamp::now(), true, false, "Emma")).await;
+    bind(
+        &c,
+        &e1,
+        json!({"kind": "network", "object": "lan", "profile": "home"}),
+    )
+    .await;
+    let old = generation(&c, &e1).await;
+    let mut other = read("r2", Timestamp::now(), true, false, "Emma");
+    other["site"]["id"] = json!("s2");
+    let (st, v) = post_read(&c, &e1, &other).await;
+    assert_eq!(
+        (st, &v["error"]["code"]),
+        (StatusCode::CONFLICT, &json!("stale_generation")),
+        "{v}"
+    );
+    let new = generation(&c, &e1).await;
+    assert_ne!(new, old);
+    assert_eq!(edge_status(&c, &e1).await["site"]["freshness"], "missing");
+    // Read again under the new generation: stored, and the old binding grants nothing.
+    let (st, v) = post_read(&c, &e1, &other).await;
+    assert_eq!((st, &v["stored"]), (StatusCode::OK, &json!(true)), "{v}");
+    assert_eq!(edge_status(&c, &e1).await["site"]["id"], "s2");
+    let (_, bindings) = get(&c, "/unifi/bindings").await;
+    assert_eq!(bindings[0]["state"], "controller_changed", "{bindings}");
+}
+
 /// Reads whose two sides of a membership disagree, or that list an object twice, are refused.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn inconsistent_reads_are_refused() {
@@ -1217,6 +1249,16 @@ async fn an_assignment_conflict_asks_the_edge_for_one_refresh() {
         e2.manifest(None).await.2["requests"]["controller_refresh"].is_null(),
         "another edge's controller isn't read for it"
     );
+    // e2's own conflict, within e1's pause, asks e2's controller; e1's request stays.
+    let (mut ws2, _) = e2.session(hello("b2")).await;
+    let mut hb = heartbeat("b2", Timestamp::now(), 1000, 0);
+    hb["conditions"] = conflict(MAC1);
+    send(&mut ws2, json!({"type": "heartbeat", "data": hb})).await;
+    until("a refresh request on e2", || async {
+        e2.manifest(None).await.2["requests"]["controller_refresh"].is_string()
+    })
+    .await;
+    assert_eq!(e1.manifest(None).await.2["requests"]["controller_refresh"], asked);
 }
 
 /// A selector from a controller can choose local artwork, never a path or a server to fetch.
@@ -1256,7 +1298,7 @@ async fn thumbnails_use_local_content_and_ignore_supplied_urls() {
     assert_eq!(clients[1]["icon"], chosen);
     // Where the upload is, for the importer; Core itself requests nothing.
     let listed: Value = serde_json::from_slice(&std::fs::read(dir.join("uploads.json")).unwrap()).unwrap();
-    assert_eq!(listed, json!({"custom/up-1": upload}));
+    assert_eq!(listed, json!({(e.id.clone()): {"custom/up-1": upload}}));
     assert_eq!(get(&c, "/unifi/devices").await.1[0]["icon"], hash);
     let path = format!("/unifi/icons/{hash}");
     let image = || common::client().get(format!("{}/api/ui/v1{path}", c.base("http")));

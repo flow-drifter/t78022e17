@@ -438,7 +438,7 @@ async fn status(State(s): State<SharedState>) -> ApiResult<Json<StatusView>> {
                 name: def.name.clone(),
                 controller: controller_view(c, &model),
                 gateway_unavailable: inputs.gateway_unavailable(&c.edge),
-                writes_enabled: c.writes && writable_read(c, complete.as_ref(), now).is_ok(),
+                writes_enabled: c.writes && writable_read(c, last.as_ref(), complete.as_ref(), now).is_ok(),
                 last_read: last.map(read_view),
                 last_complete_read: complete.map(read_view),
                 site,
@@ -1759,9 +1759,22 @@ async fn list_writes(
 
 fn writable_read<'a>(
     c: &Controller,
+    last: Option<&store::ReadRow>,
     complete: Option<&'a store::ReadRow>,
     now: jiff::Timestamp,
 ) -> CoreResult<&'a store::ReadRow> {
+    // A controller that now lists more than one site is no longer one Picket supports: the
+    // snapshot keeps its lease, but nothing new is written until a supported read succeeds.
+    if last
+        .and_then(|r| r.error.as_ref())
+        .is_some_and(|e| e.code == wire::MULTI_SITE)
+    {
+        return Err(CoreError::ConflictCode(
+            "multi_site_unsupported",
+            "the controller's latest read lists more than one site; Picket supports only single-site controllers"
+                .into(),
+        ));
+    }
     let fresh = |r: &store::ReadRow| {
         crate::util::parse_ts(&r.received_at).is_some_and(|t| {
             let age = (now - t).as_secs();
@@ -1814,13 +1827,13 @@ async fn create_write(
         .into());
     }
     let e = body.edge.clone();
-    let (_, complete) =
+    let (last, complete) =
         s.db.read(move |c| store::last_reads(c, &e).map_err(CoreError::from))
             .await?;
     // The role as a recent complete read of this controller found it: one from before a
     // reconciliation stopped, or from another controller (its reads are gone), says nothing.
     let now = inputs.now;
-    let complete = writable_read(&c, complete.as_ref(), now)?;
+    let complete = writable_read(&c, last.as_ref(), complete.as_ref(), now)?;
     let Some(snap) = inputs
         .snapshots
         .get(&body.edge)
@@ -2291,7 +2304,7 @@ pub fn routes() -> Routes {
             .body::<WriteBody>()
             .ok::<WriteView>()
             .status("202")
-            .err("409", "`no_controller`, `controller_changed` (reload the inventory), `writes_disabled`, `read_only` (no complete read found a key that may write), `stale_read` (no recent complete read), `no_snapshot` (none within its maximum age), `unsupported` (the controller lacks client groups or device tags), `not_mapped` (a group or tag bound to no profile), `exists` (a group or tag of that name: bind it explicitly), `too_many_writes`, `changed` (the controller changed meanwhile). Nothing changed.")
+            .err("409", "`no_controller`, `controller_changed` (reload the inventory), `writes_disabled`, `multi_site_unsupported` (the latest read lists more than one site), `read_only` (no complete read found a key that may write), `stale_read` (no recent complete read), `no_snapshot` (none within its maximum age), `unsupported` (the controller lacks client groups or device tags), `not_mapped` (a group or tag bound to no profile), `exists` (a group or tag of that name: bind it explicitly), `too_many_writes`, `changed` (the controller changed meanwhile). Nothing changed.")
             .err("422", "`invalid`: an unknown edge, client, device, group, tag or profile, or a malformed op. Nothing changed."),
             create_write,
         )

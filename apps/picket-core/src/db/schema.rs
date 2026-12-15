@@ -2211,6 +2211,7 @@ CREATE TABLE unifi_reads (
     error_detail TEXT
 ) STRICT;
 CREATE INDEX unifi_reads_received ON unifi_reads(received_at);
+CREATE INDEX unifi_reads_edge ON unifi_reads(edge_id, complete, received_at);
 
 -- Each integrated edge's last complete read of its controller's site: the snapshot its
 -- assignment is built from. body_json is the site's lists as read (`unifi::SiteInventory`).
@@ -2320,11 +2321,12 @@ CREATE TABLE unifi_network_approvals (
 ) STRICT, WITHOUT ROWID;
 
 -- Each integrated edge's result for each of its port-53 NAT intents (`applied.controller_nat`), by the
--- intent's key (`unifi_nat::nat_key`), with the generation it was answered under. conflicts:
--- administrators' rule ids, space-separated.
+-- reporting edge and the intent's key (`unifi_nat::nat_key`), with the generation it was answered
+-- under: one edge's report never replaces another's. conflicts: administrators' rule ids,
+-- space-separated.
 CREATE TABLE unifi_nat_results (
     target TEXT,
-    intent_key TEXT PRIMARY KEY,
+    intent_key TEXT NOT NULL,
     edge_id TEXT NOT NULL,
     generation TEXT NOT NULL,
     family TEXT NOT NULL,
@@ -2337,7 +2339,8 @@ CREATE TABLE unifi_nat_results (
     error_code TEXT,
     error_detail TEXT,
     checked_at INTEGER NOT NULL,
-    reported_at TEXT NOT NULL
+    reported_at TEXT NOT NULL,
+    PRIMARY KEY (edge_id, intent_key)
 ) STRICT;
 
 -- Every port-53 NAT rule Picket created (#729), by the random marker in its description, until

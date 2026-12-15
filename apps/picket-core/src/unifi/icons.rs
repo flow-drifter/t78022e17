@@ -69,9 +69,10 @@ pub(super) fn resolve(dir: &Path, inv: &mut Inventory) -> Catalogue {
     uploads
 }
 
-/// Writes the uploaded icons of the last complete read to `uploads.json`, for the importer's
-/// `--uploads`. Without a catalogue directory nobody imports, and there is nothing to list.
-pub(super) fn list_uploads(dir: &Path, uploads: &Catalogue) -> anyhow::Result<()> {
+/// Writes the uploaded icons of `edge`'s last complete read to `uploads.json`, by edge, for the
+/// importer's `--uploads`: each edge's list replaces only its own. Without a catalogue directory
+/// nobody imports, and there is nothing to list.
+pub(super) fn list_uploads(dir: &Path, edge: &str, uploads: &Catalogue) -> anyhow::Result<()> {
     static WRITING: Mutex<()> = Mutex::new(());
     let _one = WRITING.lock().unwrap_or_else(PoisonError::into_inner);
     match std::fs::metadata(dir) {
@@ -79,7 +80,15 @@ pub(super) fn list_uploads(dir: &Path, uploads: &Catalogue) -> anyhow::Result<()
         r => r?,
     };
     let path = dir.join("uploads.json");
-    let json = serde_json::to_vec(uploads)?;
+    let mut listed: BTreeMap<String, Catalogue> = bounded(&path, 16 << 20)
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default();
+    if uploads.is_empty() {
+        listed.remove(edge);
+    } else {
+        listed.insert(edge.to_owned(), uploads.clone());
+    }
+    let json = serde_json::to_vec(&listed)?;
     if std::fs::read(&path).is_ok_and(|old| old == json) {
         return Ok(());
     }

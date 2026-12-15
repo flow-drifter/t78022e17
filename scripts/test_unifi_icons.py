@@ -38,7 +38,7 @@ class UnifiIcons(unittest.TestCase):
                "https://ui.com:8443/a", "file:///etc/passwd"]
         listed = {f"custom/{i}": url for i, url in enumerate(bad)}
         self.assertEqual(
-            self.importer["uploads"]({"custom/up-1": good, "model/UX": good, **listed}), {good: ["custom/up-1"]})
+            self.importer["uploads"]({"e1": {"custom/up-1": good, "model/UX": good, **listed}}), {good: ["custom/up-1"]})
 
     def test_still_images_become_bounded_pngs_without_metadata(self):
         for kind in ("JPEG", "PNG"):
