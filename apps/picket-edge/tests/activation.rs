@@ -7938,7 +7938,7 @@ struct ObjectCoverage {
     /// the queried name: the response stage decided it, on the alias the answer goes through.
     cname_blocked: usize,
     /// Those where one name answers two ways to two clients of one profile, which only a `$client`
-    /// rule can do, and those where a `$ctag` rule decides a name a `kids` client asks.
+    /// rule can do, and those where an answer turns on a `$ctag` rule.
     client_named: usize,
     client_tagged: usize,
     /// Publications with a bundle in union mode.

@@ -93,8 +93,8 @@ pub const CLIENTS: [(&str, &str); 2] = [("127.0.0.1", "kids"), ("127.0.0.6", "ho
 /// The MAC `$client` rules name (`127.0.0.2`'s): what tells one client of a profile from another
 /// ([`client_differs`]).
 pub const CLIENT_NAMED: &str = "02:00:00:00:00:02";
-/// The tag `$ctag` rules ask for: the `kids` profile's ([`tag_decides`]).
-pub const CLIENT_TAG: &str = "picket_kids";
+/// The tag `$ctag` rules ask for: that of the network's profile, most clients' ([`tag_decides`]).
+pub const CLIENT_TAG: &str = "picket_default";
 
 /// The addresses queries come from: each device's, and those in no group (the network's
 /// profile).
@@ -900,15 +900,25 @@ fn mac_of(source: IpAddr) -> String {
 /// gate's expectation of a rule's effect comes from the rules, not from the edge.
 fn outcome_of(spec: &BundleSpec, name: &str, source: IpAddr) -> Outcome {
     let refs: Vec<&str> = spec.rules.iter().map(String::as_str).collect();
-    let m = BundleMatcher::new(spec.purpose, crate::bundlekit::parse_rules(&refs));
+    let tag = picket_api::unifi::profile_ctag(profile_of(source));
+    outcome_with(spec.purpose, &refs, name, source, &[&tag])
+}
+
+fn outcome_with(
+    purpose: BundlePurpose,
+    rules: &[&str],
+    name: &str,
+    source: IpAddr,
+    tags: &[&str],
+) -> Outcome {
+    let m = BundleMatcher::new(purpose, crate::bundlekit::parse_rules(rules));
     let mac = mac_of(source);
     let names = [mac.as_str()];
-    let tag = picket_api::unifi::profile_ctag(profile_of(source));
     let ctx = QueryCtx {
         qtype: 1,
         client_ip: None,
         client_names: &names,
-        client_tags: &[&tag],
+        client_tags: tags,
     };
     m.match_dotted(name, &ctx).outcome
 }
@@ -1193,21 +1203,32 @@ pub fn client_differs(reference: &[Seen], queries: &[ObjectQuery]) -> bool {
         .any(|(q, s)| *by.entry((profile_of(q.client), q.name.as_str())).or_insert(s) != s)
 }
 
-/// Whether a client on `kids` asks a name that a `$ctag` rule of its block bundles decides.
+/// Whether some query's answer turns on a `$ctag` rule: its profile's bundles, read in order to the
+/// first that decides, decide it otherwise without the profile's tag.
 pub fn tag_decides(rev: &ObjectRevision, queries: &[ObjectQuery]) -> bool {
-    let Some(kids) = rev.profiles.get("kids") else {
-        return false;
-    };
-    queries
-        .iter()
-        .filter(|q| profile_of(q.client) == "kids")
-        .any(|q| {
-            let rule = format!("||{}^$ctag={CLIENT_TAG}", q.name);
-            kids.block
+    let decided = |p: &ProfileSpec, q: &ObjectQuery, tags: &[&str]| {
+        let ladder = p.allow.iter().chain(&p.block);
+        // A name answered through an alias has no rule of its own: the alias's decide it.
+        let name = via_of(&q.name).unwrap_or(&q.name);
+        ladder.filter_map(|b| rev.bundles.get(b)).find_map(|spec| {
+            // The name's own rules: the padding holds no name a query asks.
+            let own: Vec<&str> = spec
+                .rules
                 .iter()
-                .filter_map(|b| rev.bundles.get(b))
-                .any(|spec| spec.rules.iter().any(|r| r.ends_with(&rule)))
+                .map(String::as_str)
+                .filter(|r| r.contains(name))
+                .collect();
+            let o = outcome_with(spec.purpose, &own, name, q.client, tags);
+            (!matches!(o, Outcome::None | Outcome::Exception)).then_some(o)
         })
+    };
+    queries.iter().any(|q| {
+        let profile = profile_of(q.client);
+        let tag = picket_api::unifi::profile_ctag(profile);
+        rev.profiles
+            .get(profile)
+            .is_some_and(|p| decided(p, q, &[&tag]) != decided(p, q, &[]))
+    })
 }
 
 /// Violations of the gate, gathered over every seed so a failing run names them all.
