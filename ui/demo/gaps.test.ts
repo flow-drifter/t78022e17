@@ -194,4 +194,29 @@ describe("a bundle's figures", () => {
       expect(read(request, 60_000), by).toEqual({ keys: before.keys - 184_000, feeds: before.feeds.filter((f) => f !== "hagezi-tif"), building: false });
     }
   });
+
+  it("stay those of the last finished build while a later change starts another", () => {
+    const { request } = demo();
+    const status = (after: number) => request<Schemas["BundleDetail"]>("GET", "/bundles/block-common/status", undefined, after).body;
+    const before = read(request, 0).keys;
+    const run = status(0).feed_runs["manual-block"];
+    const append = (name: string, after: number) => request("POST", "/feeds/manual-block/file/lines", { lines: [`||${name}^`] }, after);
+    // The append's build is replaced by the accept's at 2 s, which ends at 5 s.
+    append("one.example", 0);
+    request("POST", "/feeds/hagezi-pro/runs/12/accept", undefined, 2_000);
+    expect(status(3_100).feed_runs["manual-block"]).toBe(run);
+    // That build ended before this append, though nothing read it: its figures are kept.
+    append("two.example", 6_000);
+    expect(read(request, 6_100)).toMatchObject({ keys: before - 184_000 + 114_470, building: true });
+    expect(status(6_100).feed_runs["manual-block"]).toBe(run + 1);
+    expect(status(9_000).feed_runs["manual-block"]).toBe(run + 2);
+  });
+
+  it("don't count an accepted update for a feed created again with a deleted one's id", () => {
+    const { request } = demo();
+    request("POST", "/feeds/hagezi-pro/runs/12/accept");
+    request("DELETE", "/feeds/hagezi-pro");
+    expect(request("POST", "/feed-providers/hagezi/files", { file: "adblock/pro.txt", feed: {} }).body).toMatchObject({ feeds_added: ["hagezi-pro"] });
+    expect(request("GET", "/feeds/hagezi-pro/status").body).toMatchObject({ totals: { dns: 184_000 } });
+  });
 });

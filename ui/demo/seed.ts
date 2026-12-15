@@ -267,8 +267,25 @@ function bundleEntries(s: DemoState, b: DemoBundle): Record<string, number> {
   return Object.fromEntries((b.def.feeds ?? []).map((m) => [m.feed ?? "", feedEntries(s, s.feeds.find((f) => f.id === m.feed) ?? {})]));
 }
 
-/** Builds the bundle again, as core does when its feeds or their entries change: demo/api.ts `settle` moves it on. */
+/** Moves a bundle's build in flight forward to `now`. */
+export function settleBuild(s: DemoState, b: DemoBundle, now: number) {
+  const n = b.next;
+  if (!n) return;
+  if (now >= n.builtAt) {
+    b.head = n.head;
+    b.built = n.built;
+    b.builtAt = n.builtAt;
+  }
+  if (now >= n.publishedAt) for (const e of s.edges) b.named[e.def.id ?? ""] = n.head;
+  if (now >= n.appliedAt) {
+    for (const e of s.edges) if (e.online) b.active[e.def.id ?? ""] = n.head;
+    b.next = undefined;
+  }
+}
+
+/** Builds the bundle again, as core does when its feeds or their entries change. */
 export function startBuild(s: DemoState, b: DemoBundle, now: number) {
+  settleBuild(s, b, now);
   b.next = { head: hex(`bundle:${b.def.id}:${Math.floor(now / 1000)}`), built: bundleEntries(s, b), builtAt: now + BUILD_MS, publishedAt: now + PUBLISH_MS, appliedAt: now + APPLY_MS };
 }
 

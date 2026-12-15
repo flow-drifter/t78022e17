@@ -749,13 +749,13 @@ function evidence(inv: Investigate, s: DemoState, a: Alert, q: URLSearchParams) 
 }
 
 /** The run of each feed a bundle's build holds: a rule added to a list is in the bundle once it is built again. */
-function feedRuns(inv: Investigate, b: DemoBundle, now: number, built: boolean) {
+function feedRuns(inv: Investigate, b: DemoBundle, built: boolean) {
   const feeds = built ? Object.keys(b.built) : (b.def.feeds ?? []).map((f) => f.feed ?? "");
-  return Object.fromEntries(feeds.map((f) => [f, SEEDED_RUN + (inv.appends[f] ?? []).filter((at) => !built || now >= at + BUILD_MS).length]));
+  return Object.fromEntries(feeds.map((f) => [f, SEEDED_RUN + (inv.appends[f] ?? []).filter((at) => !built || at + BUILD_MS <= b.builtAt).length]));
 }
 
 /** `GET bundles/{id}/explain`: the bundle's rules as its lists stand now, each list by the bundle's kind. */
-function explain(inv: Investigate, b: DemoBundle, q: URLSearchParams, now: number) {
+function explain(inv: Investigate, b: DemoBundle, q: URLSearchParams) {
   const name = (q.get("name") ?? "").toLowerCase().replace(/\.$/, "");
   const feeds = new Set((b.def.feeds ?? []).map((f) => f.feed ?? ""));
   const hits = inv.rules.filter((r) => feeds.has(r.feed) && under(name, r.name));
@@ -778,7 +778,7 @@ function explain(inv: Investigate, b: DemoBundle, q: URLSearchParams, now: numbe
     name,
     outcome,
     step: winner ? (winner.does === "rewrite" ? "rewrite" : "network") : null,
-    feed_runs: feedRuns(inv, b, now, false),
+    feed_runs: feedRuns(inv, b, false),
     matches: hits.map((r) => ({ feed: r.feed, rule: r.text, line: r.line, role: r === winner ? "decisive" : "overridden", format: "adblock", rule_type: "dns", value: name })),
   };
 }
@@ -911,10 +911,10 @@ export function withInvestigate(inner: Inner): Inner {
 
     if (seg[0] === "bundles" && seg.length === 3 && method === "GET") {
       const b = s.bundles.find((x) => x.def.id === seg[1]);
-      if (b && seg[2] === "explain") return ok(explain(inv, b, q, now));
+      if (b && seg[2] === "explain") return ok(explain(inv, b, q));
       if (b && seg[2] === "status") {
         const a = pass();
-        return a.status === 200 ? ok({ ...(a.body as Rec), feed_runs: feedRuns(inv, b, now, true) }) : a;
+        return a.status === 200 ? ok({ ...(a.body as Rec), feed_runs: feedRuns(inv, b, true) }) : a;
       }
     }
     if (method === "GET" && path === "/bundle-status") {
@@ -923,7 +923,7 @@ export function withInvestigate(inner: Inner): Inner {
       const own = inv;
       return ok((a.body as Rec[]).map((st) => {
         const b = s.bundles.find((x) => x.def.id === st.bundle);
-        return b ? { ...st, feed_runs: feedRuns(own, b, now, true) } : st;
+        return b ? { ...st, feed_runs: feedRuns(own, b, true) } : st;
       }));
     }
     // The hold ends with the decision, and its alert with it.

@@ -104,8 +104,9 @@ function reconcile(s: DemoState) {
   s.alerts = s.alerts.map((a) => (a.kind === "feed_added" && a.feed && a.state === "open" && !waiting.has(a.feed) ? ({ ...a, state: "resolved" } as Alert) : a));
 }
 
-/** Takes deleted feeds out of the bundles that use them: each is built again without them. */
+/** Forgets what was decided on deleted feeds' updates, and takes the feeds out of the bundles that use them: each is built again without them. */
 function dropFeeds(s: DemoState, ids: Set<string | undefined>, now: number) {
+  for (const id of ids) Reflect.deleteProperty(s.ended, id ?? "");
   for (const b of s.bundles) {
     if (!(b.def.feeds ?? []).some((x) => ids.has(x.feed))) continue;
     b.def = { ...b.def, feeds: (b.def.feeds ?? []).filter((x) => !ids.has(x.feed)) };

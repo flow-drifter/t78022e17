@@ -11,7 +11,7 @@ import { lists, safetyChecks } from "./lists";
 import { protect, wouldBlocks } from "./protect";
 import { withSession } from "./session";
 import { demoRetentionH, withRevisions, withSettingsVersion, withSystem } from "./system";
-import { APPLY_MS, LISTED, PUBLISH_MS, hex, iso, lastSeenOf, logCursorKey, pageByKey, startBuild, type DemoBundle, type DemoState } from "./seed";
+import { APPLY_MS, LISTED, PUBLISH_MS, hex, iso, lastSeenOf, logCursorKey, pageByKey, settleBuild, startBuild, type DemoBundle, type DemoState } from "./seed";
 import { rolloutFromNamed, rolloutItem } from "../src/test/rollout";
 import { uniFi } from "./unifi";
 import { resolveLayers } from "../src/test/layers";
@@ -90,20 +90,7 @@ const FIXTURE_ID: Record<string, string> = { edges: "e-cacc845b", bundles: "bloc
 
 /** Moves builds and rollouts forward to `now`. */
 function settle(s: DemoState, now: number) {
-  for (const b of s.bundles) {
-    const n = b.next;
-    if (!n) continue;
-    if (now >= n.builtAt) {
-      b.head = n.head;
-      b.built = n.built;
-      b.builtAt = n.builtAt;
-    }
-    if (now >= n.publishedAt) for (const e of s.edges) b.named[e.def.id ?? ""] = n.head;
-    if (now >= n.appliedAt) {
-      for (const e of s.edges) if (e.online) b.active[e.def.id ?? ""] = n.head;
-      b.next = undefined;
-    }
-  }
+  for (const b of s.bundles) settleBuild(s, b, now);
   for (const e of s.edges) {
     const c = s.config[e.def.id ?? ""];
     if (c && c.activeAt === null && e.online && now >= c.namedAt + APPLY_MS - PUBLISH_MS) c.activeAt = c.namedAt + APPLY_MS - PUBLISH_MS;
