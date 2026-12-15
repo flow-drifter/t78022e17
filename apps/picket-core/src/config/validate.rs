@@ -599,101 +599,6 @@ fn check_len<T>(o: &mut Out, entity: &str, id: &str, field: &str, list: &[T]) {
 
 /// A list longer than one edge uses ([`edge_limits`]): the edge would cut it, so it is refused
 /// here (#172).
-/// The gateway's destination access (#729), with protected destinations and
-/// management endpoints the helper can use.
-fn check_gateway(o: &mut Out, e: &str, id: &str, g: &picket_api::gateway::GatewayDestination) {
-    use picket_api::gateway::{MAX_MANAGEMENT, MAX_PROTECTED};
-    check_edge_len(o, e, id, "unifi.gateway.protect", g.protect.len(), MAX_PROTECTED);
-    check_edge_len(
-        o,
-        e,
-        id,
-        "unifi.gateway.management",
-        g.management.len(),
-        MAX_MANAGEMENT,
-    );
-    for p in &g.protect {
-        let net = p.net.trim();
-        if net.parse::<ipnet::IpNet>().is_err() && net.parse::<IpAddr>().is_err() {
-            o.err(
-                e,
-                id,
-                Some("unifi.gateway.protect"),
-                "bad_protected",
-                format!(
-                    "{:?} is not an address or CIDR",
-                    crate::util::sanitize_for_message(&p.net, 64)
-                ),
-            );
-        }
-        if p.proto.as_deref().is_some_and(|x| x != "tcp" && x != "udp") || p.port == Some(0) {
-            o.err(
-                e,
-                id,
-                Some("unifi.gateway.protect"),
-                "bad_protected",
-                "a protected destination's protocol is tcp or udp, and its port 1–65535".into(),
-            );
-        }
-        if p.why.len() > 64 || p.why.chars().any(|c| c.is_control() || c == '"') {
-            o.err(
-                e,
-                id,
-                Some("unifi.gateway.protect"),
-                "bad_protected",
-                "a protected destination's label is at most 64 printable characters without quotes".into(),
-            );
-        }
-    }
-    for m in &g.management {
-        if m.parse::<SocketAddr>().is_err() {
-            o.err(
-                e,
-                id,
-                Some("unifi.gateway.management"),
-                "bad_management",
-                format!("{:?} is not ip:port", crate::util::sanitize_for_message(m, 64)),
-            );
-        }
-    }
-}
-
-/// The request the edge builds from the setting must fit the helper whole, with what the edge
-/// adds itself (Core, the edge's upstreams and proxies, the controller and time); the edge would
-/// otherwise ask for off and report Enforce unavailable. Checked against the edge's rendered
-/// config by the edge's own builder, with Core and the controller counted as addresses.
-fn check_gateway_request(
-    m: &Model,
-    o: &mut Out,
-    e: &str,
-    id: &str,
-    g: &picket_api::gateway::GatewayDestination,
-) {
-    use picket_api::gateway::{GatewayMode, MAX_MANAGEMENT, MAX_PROTECTED};
-    if g.mode == GatewayMode::Off || g.protect.len() > MAX_PROTECTED || g.management.len() > MAX_MANAGEMENT {
-        return;
-    }
-    // A config that doesn't render is reported by the checks of what it holds.
-    let Ok(r) = crate::edges::render::render(m, id, &crate::edges::render::EdgeState::default()) else {
-        return;
-    };
-    let mut cfg = r.config;
-    cfg.unifi.gateway = g.clone();
-    cfg.unifi.controller = Some(picket_api::unifi::ControllerConfig {
-        url: "https://192.0.2.1".into(),
-        ..Default::default()
-    });
-    let core = SocketAddr::from(([192, 0, 2, 2], 443));
-    if let Err(why) = picket_api::gateway::request(&cfg, Some(core)) {
-        let field = if why.contains("management") {
-            "unifi.gateway.management"
-        } else {
-            "unifi.gateway.protect"
-        };
-        o.err(e, id, Some(field), "too_many", why);
-    }
-}
-
 fn check_edge_len(o: &mut Out, entity: &str, id: &str, field: &str, len: usize, max: usize) {
     if len > max {
         o.err(
@@ -1001,8 +906,6 @@ fn edge_rules(m: &Model, o: &mut Out) {
                 "the controller is set with PUT unifi/controllers/{edge}; core gives it to that edge".into(),
             );
         }
-        check_gateway(o, e, id, &s.unifi.gateway);
-        check_gateway_request(m, o, e, id, &s.unifi.gateway);
         if let Some(r) = &s.unifi.redirect {
             // edge.md §9: a redirect needs the helper, which needs firewall interfaces.
             if fw.interfaces.is_empty() {

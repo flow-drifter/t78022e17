@@ -27,8 +27,6 @@ pub struct SnapshotRow {
 }
 
 pub struct InputRows {
-    /// The Network version each edge's last complete read reported.
-    pub network_versions: BTreeMap<String, String>,
     pub controllers: Vec<Controller>,
     pub snapshots: Vec<SnapshotRow>,
     pub bindings: Vec<Binding>,
@@ -41,7 +39,6 @@ pub struct InputRows {
 pub fn load_inputs(c: &Connection) -> CoreResult<InputRows> {
     let tx = c.unchecked_transaction()?;
     let out = InputRows {
-        network_versions: network_versions(&tx)?,
         controllers: controllers(&tx)?,
         snapshots: snapshots(&tx)?,
         bindings: bindings(&tx, None)?,
@@ -506,17 +503,6 @@ pub fn last_reads(c: &Connection, edge: &str) -> rusqlite::Result<(Option<ReadRo
         .optional()
     };
     Ok((q("")?, q("AND complete = 1")?))
-}
-
-/// The Network version each edge's newest complete read reported, by edge.
-fn network_versions(c: &Connection) -> rusqlite::Result<BTreeMap<String, String>> {
-    let mut st = c.prepare(
-        "SELECT r.edge_id, r.version FROM unifi_reads r
-         WHERE r.complete = 1 AND r.version IS NOT NULL AND r.read_id = (
-            SELECT x.read_id FROM unifi_reads x WHERE x.edge_id = r.edge_id AND x.complete = 1
-            ORDER BY x.received_at DESC, x.read_id LIMIT 1)",
-    )?;
-    st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect()
 }
 
 pub fn read_known(c: &Connection, read_id: &str) -> rusqlite::Result<bool> {

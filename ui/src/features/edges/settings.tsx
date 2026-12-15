@@ -68,7 +68,6 @@ type EdgeValues = Record<NumberField, string> & {
   "logging.query_waterfall": boolean;
   "firewall.interfaces": { name: string; mode: FwMode }[];
   networks: NonNullable<EdgeDef["unifi"]>["networks"];
-  gateway: NonNullable<EdgeDef["unifi"]>["gateway"];
   redirect: boolean;
   "unifi.redirect.interfaces": string[];
   redirect_ipv6: boolean;
@@ -156,7 +155,6 @@ function valuesOf(e: EdgeView, overrides: readonly string[] = []): EdgeValues {
     "firewall.interfaces": (e.firewall?.interfaces ?? []).map((i) => ({ name: i.name ?? "", mode: i.mode ?? "monitor" })),
     "firewall.ack_wait_ms": num("firewall.ack_wait_ms", e.firewall?.ack_wait_ms),
     networks: e.unifi?.networks,
-    gateway: e.unifi?.gateway,
     redirect: !!e.unifi?.redirect,
     "unifi.redirect.interfaces": e.unifi?.redirect?.interfaces ?? [],
     redirect_ipv6: e.unifi?.redirect?.ipv6 ?? true,
@@ -219,7 +217,6 @@ function bodyOf(v: EdgeValues): EdgeDef {
     firewall: { interfaces: v["firewall.interfaces"] },
     unifi: {
       ...(v.networks?.length ? { networks: v.networks } : {}),
-      ...(v.gateway ? { gateway: v.gateway } : {}),
       redirect: v.redirect ? { interfaces: v["unifi.redirect.interfaces"], ipv6: v.redirect_ipv6 } : null,
     },
   };
@@ -657,10 +654,6 @@ function EdgeSettingsForm({ edge, view, status, statusLoading, active, guard, on
               none="No network policies." confirmLabel="Clear network policies" destructive
               onConfirm={() => { form.set("networks", []); setClearPolicies(false); }}
             />
-          </div>}
-          {v.gateway && <div className="space-y-2 text-small">
-            <p>Gateway destination mode · {v.gateway.mode ?? "off"}. Clearing these settings turns it off and removes the additional protected destinations and management checks when saved. UniFi blocks remain in place.</p>
-            <Button type="button" variant="outline" onClick={() => form.set("gateway", undefined)}>Clear gateway settings</Button>
           </div>}
           <SettingField
             label="Software updates"

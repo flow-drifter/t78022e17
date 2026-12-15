@@ -101,13 +101,10 @@ describe("UniFi demo", () => {
     expect(clients().find(c => c.mac === d.mac)?.effective[0].ordinary.profile).toBe("kids");
   });
 
-  it("shows family coverage and gateway preflight, suspending network policy on controller replacement", () => {
+  it("shows family coverage, suspending network policy on controller replacement", () => {
     const { request, get, home } = demo();
     const read = () => get<PolicyRow[]>("network-policies?edge=e-home").find(n => n.network === ids.main)!;
     expect(read().status?.families?.map(f => f.dns)).toEqual(["redirect", "reject"]);
-    expect(request("GET", "/edges/e-home/status").body).toMatchObject({
-      gateway: { state: "monitoring", families: [{ state: "verified" }, { state: "verified" }] },
-    });
     const row = read();
     const change = { ...row, policy: { ...row.policy, redirect: "manage" } };
     expect(request("PUT", "/unifi/network-policies", change).status).toBe(200);

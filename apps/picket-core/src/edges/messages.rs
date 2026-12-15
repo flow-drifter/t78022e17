@@ -600,28 +600,6 @@ pub fn sanitize_hello(h: &mut Hello) -> Result<(), MessageError> {
     Ok(())
 }
 
-/// Bounds the gateway's preflight (#729): a few families, uplinks and endpoints, short texts.
-fn sanitize_gateway(g: &mut picket_api::gateway::GatewayStatus) {
-    const MAX_ITEMS: usize = 16;
-    const MAX_TEXT: usize = 512;
-    let cut = |s: &mut String| cut(s, MAX_TEXT);
-    g.families.truncate(4);
-    g.uplinks.truncate(MAX_ITEMS);
-    g.reasons.truncate(MAX_ITEMS);
-    g.watchdog.endpoints.truncate(MAX_ITEMS);
-    cut(&mut g.state);
-    g.uplinks.iter_mut().for_each(cut);
-    g.reasons.iter_mut().for_each(cut);
-    g.watchdog.endpoints.iter_mut().for_each(cut);
-    for f in &mut g.families {
-        cut(&mut f.family);
-        cut(&mut f.state);
-        for o in [&mut f.chain, &mut f.block, &mut f.reason].into_iter().flatten() {
-            cut(o);
-        }
-    }
-}
-
 /// Bounds a `heartbeat`; refuses one whose boot is malformed.
 pub fn sanitize_heartbeat(hb: &mut Heartbeat) -> Result<(), MessageError> {
     let Heartbeat {
@@ -648,7 +626,6 @@ pub fn sanitize_heartbeat(hb: &mut Heartbeat) -> Result<(), MessageError> {
         interfaces,
         host: _,
         diag_log,
-        gateway,
         unifi_networks,
     } = hb;
     check_boot(boot)?;
@@ -668,9 +645,6 @@ pub fn sanitize_heartbeat(hb: &mut Heartbeat) -> Result<(), MessageError> {
     sanitize_cert_roots(cert_roots);
     if let Some(r) = interfaces {
         crate::edges::interfaces::sanitize(r);
-    }
-    if let Some(g) = gateway {
-        sanitize_gateway(g);
     }
     if let Some(d) = diag_log {
         // A reason is a short code (`picket_api::session::DiagLog`); anything else isn't kept.

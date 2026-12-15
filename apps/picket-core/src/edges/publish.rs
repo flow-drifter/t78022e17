@@ -813,7 +813,6 @@ impl Publisher {
             unifi_issued,
             unifi_suspended: crate::unifi::nat::suspended_networks(&shared.unifi, def),
             dns_cleanup_pending: crate::unifi::nat::cleanup_pending(&shared.unifi, def),
-            gateway_unavailable: shared.unifi.gateway_unavailable(&def.id),
         })
     }
 

@@ -300,9 +300,6 @@ const NOT_METRICS: &[&str] = &[
     // Where the edge's diagnostics go and the lines lost since it started (#248): shown in the
     // edge's status (`EdgeStatusView.diag_log`), not a series.
     "diag_log",
-    // The gateway's destination preflight (#729): shown in the edge's status
-    // (`EdgeStatusView.gateway`), not a series.
-    "gateway",
     // A read hint for the UniFi controller (#729): an opaque id core acts on, not a series.
     "unifi_hint",
     // UniFi network policies as applied (#729 §5): stored per network and family

@@ -116,10 +116,6 @@ pub mod sets {
     pub const PICKET_G4: &str = "picket-g4";
     pub const PICKET_G6: &str = "picket-g6";
     pub const TIMED: [&str; 4] = [PICKET4, PICKET6, PICKET_G4, PICKET_G6];
-    /// The gateway's own destinations (#729), filled only by `gateway_grant` and matched only
-    /// on the gateway's own traffic.
-    pub const PICKET_GW4: &str = "picket-gw4";
-    pub const PICKET_GW6: &str = "picket-gw6";
     pub const MAXELEM: u32 = 262_144;
     pub const DEFAULT_TIMEOUT_S: u32 = 300;
 
@@ -155,11 +151,6 @@ pub mod kind {
     pub const DELETE: &str = "delete";
     pub const DUMP: &str = "dump";
     pub const STATUS: &str = "status";
-    /// The gateway's own traffic (#729): [`crate::gateway::GatewayRequest`] in,
-    /// [`crate::gateway::GatewayStatus`] out.
-    pub const GATEWAY: &str = "gateway";
-    /// [`crate::gateway::GatewayGrants`] in, [`super::EnsureResponse`] out.
-    pub const GATEWAY_GRANT: &str = "gateway_grant";
     pub const ERROR: &str = "error";
     // events
     pub const RULES_REPAIRED: &str = "rules_repaired";

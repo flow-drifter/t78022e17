@@ -610,7 +610,6 @@ export const ALERT_KIND: Record<string, string> = {
   edge_cold_unchecked: "An edge let names through unchecked",
   edge_tls_version_refused: "Device's TLS handshake refused",
   edge_unifi_nat: "UniFi DNS redirect needs attention",
-  edge_gateway_destination: "Gateway destination enforcement unavailable",
   edge_unifi_assignment: "Edge refuses UniFi-assigned access",
   edge_unifi_controller: "UniFi controller request failed",
   edge_unifi_assignment_conflict: "UniFi assignment conflict",

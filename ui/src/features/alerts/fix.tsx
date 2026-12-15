@@ -49,7 +49,6 @@ const PROXIES: Place = { label: "Open proxies", to: "/proxies" };
 const DEVICES: Place = { label: "Open devices", to: "/devices" };
 const STATUS: Place = { label: "Open Status", to: "/system" };
 const networks = (a: Alert): Place => ({ label: "Open networks", to: "/networks", search: { edge: a.edge ?? undefined } });
-const unifiDevices = (a: Alert): Place => ({ label: "Open UniFi devices", to: "/unifi-devices", search: { edge: a.edge ?? undefined } });
 const device = (d: Details): Place | null => {
   const key = text(d.device) ?? text(d.source_addr);
   return key ? { label: "Open the device", to: "/devices/$deviceKey", params: { deviceKey: key } } : null;
@@ -160,7 +159,6 @@ const FIX: Record<string, (a: Alert, d: Details) => Fix> = {
   edge_unifi_conflict: trafficRefusal,
   edge_unifi_nat: (a) => ({ how: "Correct the rule conflicts the networks show, in UniFi.", places: [networks(a), edge(a, "Open its UniFi tab", "unifi")] }),
   edge_unifi_assignment_conflict: (a) => ({ how: "Leave the device in one mapped group or tag only, or map them to the same profile.", places: [networks(a), { label: "Open client devices", to: "/client-devices", search: { edge: a.edge ?? undefined } }] }),
-  edge_gateway_destination: (a) => ({ how: "Check the gateway's connections and firewall in UniFi.", places: [unifiDevices(a), edge(a, "Open its UniFi tab", "unifi")] }),
   edge_unifi_controller: controller,
   unifi_read_failed: controller,
   unifi_snapshot_stale: controller,

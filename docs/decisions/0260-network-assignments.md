@@ -96,5 +96,5 @@ after ordinary query history expires.
   even if a static rule would permit the connection. A late acknowledgement
   alone cannot establish whether a connection failed.
 - A gateway resolver can forward other clients' traffic. Loopback alone never
-  proves gateway origin. Keep gateway destination access Off until the local
-  egress path, management reachability and automatic rollback are verified.
+  proves gateway origin. Blocking the gateway's own outbound traffic is handled
+  separately by `picket-unifi-guard` (#735, #813).

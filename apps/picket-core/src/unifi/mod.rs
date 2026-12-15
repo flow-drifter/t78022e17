@@ -206,8 +206,6 @@ impl Snapshot {
 /// What renders read of the integration, once per pass.
 #[derive(Clone, Debug, Default)]
 pub struct Inputs {
-    /// The Network version each edge's last complete read reported, by edge.
-    pub network_versions: BTreeMap<String, String>,
     /// When they were loaded.
     pub now: Timestamp,
     /// Each edge's controller, by edge.
@@ -232,17 +230,6 @@ impl Inputs {
     /// The generation of `edge`'s controller.
     pub fn generation(&self, edge: &str) -> Option<&str> {
         self.controller(edge).map(|c| c.generation.as_str())
-    }
-
-    /// Why `edge`'s controller cannot supply the required gateway block, if known.
-    pub fn gateway_unavailable(&self, edge: &str) -> Option<String> {
-        // This release omits Gateway as a source and accepts inert API policies.
-        // Other releases must still pass the helper's effective rule checks.
-        (self.controller(edge).is_some()
-            && self.network_versions.get(edge).map(String::as_str) == Some("11.1.61"))
-        .then(|| {
-            "UniFi Network 11.1.61 does not apply Gateway to External blocks. Gateway Monitor and Enforce are unsupported. Client network policies and gateway DNS still work independently.".into()
-        })
     }
 }
 
@@ -559,7 +546,6 @@ pub async fn inputs(state: &AppState) -> CoreResult<Inputs> {
         );
     }
     Ok(Inputs {
-        network_versions: rows.network_versions,
         now: state.clock.now(),
         controllers: rows
             .controllers

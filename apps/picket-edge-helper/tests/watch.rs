@@ -469,17 +469,6 @@ async fn lock_and_state_burst_never_causes_busy_on_disable() {
     let _ = shared.take_wake();
     let engine_thread = std::thread::spawn(move || engine::run_with_watcher(e, erx, Some(watcher)));
     let fast = fast::spawn(b.clone(), shared.clone(), etx.clone()).unwrap();
-    {
-        struct NoNet;
-        impl picket_edge_helper::gateway::watchdog::Prober for NoNet {
-            fn reachable(&self, _: std::net::SocketAddr) -> bool {
-                false
-            }
-        }
-        let gb: Arc<dyn picket_edge_helper::backend::Backend> = b.clone();
-        let gs = shared.clone();
-        std::thread::spawn(move || picket_edge_helper::gateway::run(gb, gs, Box::new(NoNet)));
-    }
     let l = server::bind(&sock, None).unwrap();
     let l = tokio::net::UnixListener::from_std(l).unwrap();
     let (stop_tx, stop_rx) = tokio_watch::channel(false);

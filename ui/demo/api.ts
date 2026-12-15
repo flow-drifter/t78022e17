@@ -177,11 +177,7 @@ function edgeStatus(s: DemoState, id: string, template: Record<string, unknown>)
     })),
     { kind: "config", target: "", id: c.id, named_at: iso(c.namedAt), active_at: c.activeAt === null ? null : iso(c.activeAt), lag_s: 4 },
   ];
-  const mode = e.def.unifi?.gateway?.mode;
-  const state = { enforce: "enforcing", monitor: "monitoring", off: "off" }[mode ?? "off"];
-  const gateway = mode && { mode, state, uplinks: ["WAN"], reasons: [],
-    families: ["ipv4", "ipv6"].map(family => ({ family, state: mode === "off" ? "off" : "verified", misses: 0 })) };
-  return { ...template, gateway, edge: id, name: e.def.name, online: e.online, last_seen: lastSeenOf(e), config: c.id, config_revision: s.configSeq, config_published_at: iso(c.namedAt), named, rollout: rolloutFromNamed(named, e.online) };
+  return { ...template, edge: id, name: e.def.name, online: e.online, last_seen: lastSeenOf(e), config: c.id, config_revision: s.configSeq, config_published_at: iso(c.namedAt), named, rollout: rolloutFromNamed(named, e.online) };
 }
 
 function edgeView(e: DemoState["edges"][number], s: DemoState) {

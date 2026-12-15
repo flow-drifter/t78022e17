@@ -116,7 +116,6 @@ pub struct EdgeState {
     /// (`crate::unifi::nat::suspended`): the edge gets them with every field off.
     pub unifi_suspended: BTreeSet<String>,
     pub dns_cleanup_pending: bool,
-    pub gateway_unavailable: Option<String>,
 }
 
 impl EdgeState {
@@ -706,14 +705,6 @@ pub(super) fn suspend_networks(cfg: &mut EdgeConfig, edge: &EdgeDef, state: &Edg
         cfg.unifi.generation() == state.unifi_controller.as_ref().map(|c| c.generation.as_str());
     let mut changed = cfg.dns_cleanup_pending != state.dns_cleanup_pending;
     cfg.dns_cleanup_pending = state.dns_cleanup_pending;
-    changed |= cfg.gateway_unavailable != state.gateway_unavailable;
-    cfg.gateway_unavailable.clone_from(&state.gateway_unavailable);
-    // Off takes enforcement away: it doesn't wait for the rest of the config.
-    let gateway = &edge.settings.unifi.gateway;
-    if gateway.mode == picket_api::gateway::GatewayMode::Off && cfg.unifi.gateway != *gateway {
-        cfg.unifi.gateway.clone_from(gateway);
-        changed = true;
-    }
     for policy in &mut cfg.unifi.networks {
         if same_controller
             && !state.unifi_suspended.contains(&policy.network)
@@ -1693,28 +1684,6 @@ mod tests {
 
     /// A controller key rotated while a config is held goes out with the held config, unless it
     /// names another controller than the one in force.
-    #[test]
-    fn a_held_config_takes_the_gateway_off() {
-        use picket_api::gateway::GatewayMode;
-        let (mut m, s) = (model(), state());
-        let set = |m: &mut Model, mode| {
-            let def = m.edges.get_mut("e-01").unwrap();
-            def.settings.unifi.gateway.mode = mode;
-        };
-        let held = |m: &Model, config: &EdgeConfig| {
-            let r = keep(m, "e-01", config.clone(), Targets::default(), &s).unwrap();
-            r.config.unifi.gateway.mode
-        };
-        set(&mut m, GatewayMode::Enforce);
-        let enforcing = render(&m, "e-01", &s).unwrap().config;
-        set(&mut m, GatewayMode::Off);
-        assert_eq!(held(&m, &enforcing), GatewayMode::Off);
-        // Enforcement waits for the hold to end.
-        let off = render(&m, "e-01", &s).unwrap().config;
-        set(&mut m, GatewayMode::Enforce);
-        assert_eq!(held(&m, &off), GatewayMode::Off);
-    }
-
     #[test]
     fn a_held_config_takes_the_rotated_controller_key() {
         let (m, mut s) = (model(), state());

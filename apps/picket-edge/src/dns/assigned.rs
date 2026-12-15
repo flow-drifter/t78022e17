@@ -449,8 +449,8 @@ pub struct Resolved {
     pub refusal: Option<Refusal>,
     /// The assignment in use (none when it is missing or its lease can't grant).
     pub held: Option<Arc<Held>>,
-    /// The query is the gateway's own, proven, and got its profile: its answers become the
-    /// gateway's grants, never a client's.
+    /// The query is the gateway's own, proven, and got its profile: its answers never enter
+    /// client firewall sets.
     pub gateway: bool,
     network: Option<u16>,
 }

@@ -1863,38 +1863,12 @@ async fn a_config_that_loops_back_to_the_edge_never_activates() {
     env.r.shutdown().await;
 }
 
-/// Whether the watchdog's endpoints answer, as the test says.
-struct Management(Arc<std::sync::atomic::AtomicBool>);
-
-impl picket_edge_helper::gateway::watchdog::Prober for Management {
-    fn reachable(&self, _: SocketAddr) -> bool {
-        self.0.load(std::sync::atomic::Ordering::SeqCst)
-    }
-}
-
-/// The gateway's destination access end to end, the helper in process on its in-memory backend
-/// with synthetic UniFi tables (no gateway's recorded rules): Enforce goes in above the
-/// gateway's block in both families once management answers; a LAN client's answers never
-/// become grants; the gateway's own answers do, in both families, over UDP and TCP from IPv4 and
-/// IPv6 loopback; an unproven local query gets nothing; and losing management takes the rules
-/// out again and holds them out.
+/// The gateway's own DNS answers never enter client firewall sets or trigger client
+/// `confirm_before_answer`, even when the gateway's tag profile has `firewall.add_entries`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn the_gateways_own_answers_are_its_only_grants() {
+async fn gateways_own_answers_never_enter_client_firewall_sets() {
     use Heard::*;
-    let up = Arc::new(std::sync::atomic::AtomicBool::new(true));
-    let h = helperkit::start_with(Box::new(Management(Arc::clone(&up))));
-    let block = helperkit::fx("filter-gateway-output-block-all.rules");
-    h.b.set_table(Family::V4, TableName::Filter, &block);
-    h.b.set_table(
-        Family::V6,
-        TableName::Filter,
-        &block
-            .replace("198.51.100.7/32", "2001:db8::7/128")
-            .replace("icmp-port-unreachable", "icmp6-port-unreachable"),
-    );
-    for f in Family::BOTH {
-        h.b.st().uplinks.insert(f, vec!["eth4".into()]);
-    }
+    let h = helperkit::start();
     let me = rustix::process::geteuid().as_raw();
     let env = start_at(
         json!({"gateway_origin": {"trusted": [{"uid": me}], "resolver_ports": [1]}}),
@@ -1903,288 +1877,64 @@ async fn the_gateways_own_answers_are_its_only_grants() {
     .await;
     let edge = Arc::clone(env.edge());
     let mut cfg = config(&env.up, None);
-    cfg["unifi"]["gateway"] = json!({"mode": "enforce"});
-    let (id, _, m) = env.publish(&assignment(), 3600, cfg.clone(), None);
+    cfg["profiles"]["home"]["firewall"] = json!({"add_entries": true, "granularity": "per_device"});
+    cfg["profiles"]["infra"]["firewall"] = json!({
+        "add_entries": true,
+        "granularity": "per_device",
+        "confirm_before_answer": true
+    });
+    cfg["firewall"] = json!({
+        "interfaces": [{"name": "br10", "mode": "enforce"}],
+        "ack_wait_ms": 1000
+    });
+    let (id, _, m) = env.publish(&assignment(), 3600, cfg, None);
     assert!(
         wait_until(T, || edge.active().object_id.as_deref() == Some(m.as_str())
             && edge.assignment.held().is_some_and(|x| x.lease.id == id))
         .await
     );
     env.bundles();
-    let long = Duration::from_secs(20);
     assert!(
-        wait_until(long, || edge
-            .gateway
-            .status()
-            .is_some_and(|s| s.state == "enforcing"))
-        .await,
-        "{:#?}",
-        edge.gateway.status()
-    );
-    let chain = h.b.rules(Family::V4, "UBIOS_LOCAL_WAN_USER");
-    assert!(chain.iter().any(|r| r == "-o eth4 -j PICKET-GW"), "{chain:#?}");
-    let gw = h.b.rules(Family::V4, "PICKET-GW");
-    let core = env.core.url();
-    let (core_ip, core_port) = core.trim_start_matches("https://").rsplit_once(':').unwrap();
-    let endpoint = format!("-d {core_ip}/32 -p tcp -m tcp --dport {core_port} ");
-    assert!(
-        gw.iter()
-            .any(|r| r.starts_with(&endpoint) && r.ends_with("-j ACCEPT")),
-        "{gw:#?}"
+        wait_until(T, || edge.dns.hooks.firewall.load().enabled()
+            && h.shared.snapshot().rules_ok)
+        .await
     );
 
-    // A LAN client's answers are never the gateway's.
+    // Client enforcement still writes to client sets.
     assert_eq!(
         env.ask("192.168.10.5", Some(LAN), Proto::Udp, None, "client.example")
             .await,
         Answered
     );
-    assert!(h.members("picket-gw4").is_empty() && h.members("picket-gw6").is_empty());
-    // Unproven local: refused, nothing granted.
+    assert!(
+        wait_until(T, || h.has("picket4-br10", Some("192.168.10.5"), "93.184.216.34")).await,
+        "client answer opens client set: {:?}",
+        h.members("picket4-br10")
+    );
+
+    // The gateway's own answer succeeds without touching client sets.
+    let (_s, peer, ours) = Sender::open("127.0.0.1", Proto::Udp);
     assert_eq!(
-        env.ask("127.0.0.1", None, Proto::Udp, None, "unproven.example")
+        env.ask_at(peer, Some(ours), None, Proto::Udp, None, "gw.alt.example")
             .await,
-        Refused
+        Answered
     );
-    assert!(h.members("picket-gw4").is_empty());
-
-    // The gateway's own: granted in both families, by either transport, each with its own
-    // addresses.
-    for (host, proto, zone, (v4, v6)) in [
-        (
-            "127.0.0.1",
-            Proto::Udp,
-            "example",
-            ("93.184.216.34", "2001:db8::34"),
-        ),
-        (
-            "::1",
-            Proto::Tcp,
-            "alt.example",
-            ("93.184.216.35", "2001:db8::35"),
-        ),
-    ] {
-        let (_s, peer, ours) = Sender::open(host, proto);
-        for qtype in [1, 28] {
-            let name = format!("own-{qtype}.{zone}");
-            assert_eq!(
-                env.ask_typed(peer, Some(ours), None, proto, None, &name, qtype)
-                    .await,
-                Answered
-            );
-        }
-        assert!(
-            wait_until(T, || h.has("picket-gw4", None, v4)
-                && h.has("picket-gw6", None, v6))
-            .await,
-            "{proto:?}: {:?} {:?}",
-            h.members("picket-gw4"),
-            h.members("picket-gw6")
-        );
-    }
+    let r = env.record("q", "gw.alt.example").await;
+    assert_eq!(r["profile"], "infra", "{r}");
+    let gw_ip: IpAddr = "93.184.216.35".parse().unwrap();
+    let lo_ip: IpAddr = "127.0.0.1".parse().unwrap();
     assert!(
-        h.members("picket-gw4")
+        !h.members("picket4-br10")
             .iter()
-            .all(|(_, _, t)| t.is_some_and(|t| t >= 30))
-    );
-    // No client set holds them.
-    for set in ["picket4", "picket6", "picket-g4", "picket-g6"] {
-        assert!(h.members(set).is_empty(), "{set}");
-    }
-
-    // Management goes: three missed checks, then the rules come out and stay out.
-    up.store(false, std::sync::atomic::Ordering::SeqCst);
-    let mut rolled = false;
-    for _ in 0..10 {
-        h.b.advance(Duration::from_secs(5));
-        if wait_until(Duration::from_secs(3), || {
-            h.shared.gateway.status().state == "rolled_back"
-        })
-        .await
-        {
-            rolled = true;
-            break;
-        }
-    }
-    assert!(rolled, "{:#?}", h.shared.gateway.status());
-    assert!(
-        !h.b.rules(Family::V4, "UBIOS_LOCAL_WAN_USER")
-            .iter()
-            .any(|r| r.contains("PICKET-GW"))
+            .any(|(src, dst, _)| *src == lo_ip || *dst == Some(gw_ip) || *src == gw_ip),
+        "gateway answer leaked into client set: {:?}",
+        h.members("picket4-br10")
     );
     assert!(
-        !h.b.rules(Family::V6, "UBIOS_LOCAL_WAN_USER")
-            .iter()
-            .any(|r| r.contains("PICKET-GW"))
+        h.members("picket-g4").is_empty(),
+        "gateway answer leaked into global set: {:?}",
+        h.members("picket-g4")
     );
-    assert!(
-        wait_until(long, || edge
-            .conditions
-            .is_set("gateway_destination", Some("rolled_back")))
-        .await,
-        "the edge reports the rollback"
-    );
-    up.store(true, std::sync::atomic::Ordering::SeqCst);
-    h.b.advance(Duration::from_secs(5));
-    tokio::time::sleep(Duration::from_secs(3)).await;
-    assert_eq!(
-        h.shared.gateway.status().state,
-        "rolled_back",
-        "held until Monitor verifies placement"
-    );
-
-    // Confirm the gateway path in Monitor before re-arming Enforce.
-    cfg["unifi"]["gateway"] = json!({"mode": "monitor", "management": ["192.0.2.99:22"]});
-    let (_, _, m) = env.publish(&assignment(), 3600, cfg.clone(), None);
-    assert!(wait_until(T, || edge.active().object_id.as_deref() == Some(m.as_str())).await);
-    assert!(
-        wait_until(long, || edge
-            .gateway
-            .status()
-            .is_some_and(|s| s.state == "monitoring"))
-        .await,
-        "{:#?}",
-        edge.gateway.status()
-    );
-    cfg["unifi"]["gateway"] = json!({"mode": "enforce", "management": ["192.0.2.99:22"]});
-    let (_, _, m) = env.publish(&assignment(), 3600, cfg, None);
-    assert!(wait_until(T, || edge.active().object_id.as_deref() == Some(m.as_str())).await);
-    assert!(
-        wait_until(long, || edge
-            .gateway
-            .status()
-            .is_some_and(|s| s.state == "enforcing"))
-        .await,
-        "{:#?}",
-        edge.gateway.status()
-    );
-    assert!(!edge.conditions.is_set("gateway_destination", Some("rolled_back")));
-    env.r.shutdown().await;
-}
-
-/// An edge started with the gateway's mode off takes back the Enforce its helper still holds
-/// from the edge's earlier run.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_restarted_edge_takes_back_an_enforce_its_helper_still_holds() {
-    use picket_api::gateway::{GatewayMode, GatewayRequest};
-    let h = helperkit::start();
-    h.shared.gateway.set(GatewayRequest {
-        mode: GatewayMode::Enforce,
-        management: vec!["192.0.2.10:8443".parse().unwrap()],
-        ..Default::default()
-    });
-    let env = start_at(json!({}), Some(&h.path)).await;
-    assert!(
-        wait_until(T, || h
-            .shared
-            .gateway
-            .request()
-            .is_some_and(|r| r == GatewayRequest::default()))
-        .await,
-        "{:?}",
-        h.shared.gateway.request()
-    );
-    assert!(
-        wait_until(T, || env
-            .edge()
-            .gateway
-            .status()
-            .is_some_and(|s| s.state == "off"))
-        .await
-    );
-    assert!(!env.edge().gateway.granting());
-    env.r.shutdown().await;
-}
-
-/// An off the helper can't confirm (a filter table it can't read may still hold Picket's
-/// jump) is reported unavailable and asked again, until the helper reads the removal back.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn an_off_the_helper_cannot_confirm_is_reported_until_it_can() {
-    use picket_api::gateway::{GatewayMode, GatewayRequest, state};
-    let up = Arc::new(std::sync::atomic::AtomicBool::new(true));
-    let h = helperkit::start_with(Box::new(Management(Arc::clone(&up))));
-    let block = helperkit::fx("filter-gateway-output-block-all.rules");
-    h.b.set_table(Family::V4, TableName::Filter, &block);
-    h.b.set_table(
-        Family::V6,
-        TableName::Filter,
-        &block
-            .replace("198.51.100.7/32", "2001:db8::7/128")
-            .replace("icmp-port-unreachable", "icmp6-port-unreachable"),
-    );
-    for f in Family::BOTH {
-        h.b.st().uplinks.insert(f, vec!["eth4".into()]);
-    }
-    let n = h.shared.gateway.set(GatewayRequest {
-        mode: GatewayMode::Enforce,
-        management: vec!["192.0.2.10:8443".parse().unwrap()],
-        ..Default::default()
-    });
-    assert!(h.shared.gateway.settle(n, Duration::from_secs(10)));
-    assert_eq!(h.shared.gateway.status().state, state::ENFORCING);
-    // The IPv4 table can't be read: the jump there can't be shown gone.
-    h.b.st().save_fail.push((Family::V4, TableName::Filter));
-    let env = start_at(json!({}), Some(&h.path)).await;
-    let edge = Arc::clone(env.edge());
-    let long = Duration::from_secs(20);
-    assert!(
-        wait_until(long, || edge
-            .conditions
-            .is_set("gateway_destination", Some("unavailable")))
-        .await
-    );
-    let s = edge.gateway.status().expect("the unconfirmed off is shown");
-    assert_eq!((s.mode, s.state.as_str()), (GatewayMode::Off, state::UNAVAILABLE));
-    assert!(s.reasons.iter().any(|r| r.contains("isn't confirmed")), "{s:#?}");
-    // Readable again: the helper takes the jump out, and the edge stops asking.
-    h.b.st().save_fail.clear();
-    assert!(
-        wait_until(long, || !edge
-            .conditions
-            .is_set("gateway_destination", Some("unavailable")))
-        .await
-    );
-    assert!(
-        wait_until(long, || edge
-            .gateway
-            .status()
-            .is_some_and(|s| s.state == state::OFF))
-        .await
-    );
-    assert_eq!(h.shared.gateway.status().state, state::OFF);
-    env.r.shutdown().await;
-}
-
-/// Enforce whose protections, the built-in ones beside the setting's own, are more than one
-/// request carries: the helper is asked for off, not a request cut short, and the edge reports
-/// Enforce unavailable.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn enforce_with_more_protections_than_a_request_carries_places_nothing() {
-    use picket_api::gateway::{GatewayMode, MAX_PROTECTED};
-    let h = helperkit::start();
-    let env = start_at(json!({}), Some(&h.path)).await;
-    let edge = Arc::clone(env.edge());
-    let mut cfg = config(&env.up, None);
-    let protect: Vec<Value> = (0..MAX_PROTECTED)
-        .map(|i| json!({"net": format!("203.0.113.{}", i % 256), "proto": "tcp", "port": 443, "why": "updates"}))
-        .collect();
-    cfg["unifi"]["gateway"] = json!({"mode": "enforce", "protect": protect});
-    let (_, _, m) = env.publish(&assignment(), 3600, cfg, None);
-    assert!(wait_until(T, || edge.active().object_id.as_deref() == Some(m.as_str())).await);
-    assert!(
-        wait_until(Duration::from_secs(20), || edge
-            .conditions
-            .is_set("gateway_destination", Some("unavailable")))
-        .await
-    );
-    let s = edge.gateway.status().expect("a status");
-    assert_eq!(s.state, "unavailable", "{s:#?}");
-    assert!(
-        s.reasons.iter().any(|r| r.contains("protected destinations")),
-        "{s:#?}"
-    );
-    assert_eq!(h.shared.gateway.request().map(|r| r.mode), Some(GatewayMode::Off));
-    assert!(!edge.gateway.granting());
     env.r.shutdown().await;
 }
 

@@ -136,7 +136,6 @@ describe("an edge's settings, checked before saving", () => {
       verdict_budget_mib: "16",
       "firewall.interfaces": [],
       "firewall.ack_wait_ms": "20",
-      gateway: undefined,
       networks: undefined,
       redirect: false,
       "unifi.redirect.interfaces": [],
@@ -1121,22 +1120,6 @@ describe("an edge's settings", () => {
     await waitFor(() => expect(mutations(calls)).toHaveLength(1), T);
     expect(mutations(calls)[0]?.body).toMatchObject({ unifi: { networks } });
     expect(mutations(calls)[0]?.body).not.toHaveProperty("unifi.site");
-  });
-
-  it("retains gateway protections when editing the name, until they are cleared", async () => {
-    const user = userEvent.setup();
-    const gateway = { mode: "monitor", protect: [{ net: "192.0.2.7", port: 443, why: "Updates" }] };
-    const { calls } = networkCore({ edges: [{ ...EDGE, unifi: { gateway } }], statuses: { [EDGE_ID]: edgeStatus() } });
-    renderApp(`/edges/${EDGE_ID}?tab=settings`);
-    const form = within(await screen.findByRole("form", { name: "Edge settings" }, T));
-    await user.type(form.getByLabelText("Name"), " updated");
-    await user.click(form.getByRole("button", { name: "Save settings" }));
-    await waitFor(() => expect(mutations(calls)).toHaveLength(1), T);
-    expect(mutations(calls)[0]?.body).toMatchObject({ unifi: { gateway } });
-    await user.click(screen.getByRole("button", { name: "Clear gateway settings" }));
-    await user.click(screen.getByRole("button", { name: "Save settings" }));
-    await waitFor(() => expect(mutations(calls)).toHaveLength(2), T);
-    expect(mutations(calls)[1]?.body).not.toHaveProperty("unifi.gateway");
   });
 
   it("says whether the edge has its own UniFi controller and links its UniFi tab, with no site to choose", async () => {
