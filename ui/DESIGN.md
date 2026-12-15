@@ -2,8 +2,9 @@
 
 The information architecture, route map, shared interaction patterns and acceptance journeys of
 the redesigned UI (#123). Vocabulary is fixed by
-[`docs/decisions/0002-product-terminology.md`](../docs/decisions/0002-product-terminology.md);
-what the design needs from core is in [`API-NEEDS.md`](API-NEEDS.md) (A-numbers below).
+[`docs/decisions/0002-product-terminology.md`](../docs/decisions/0002-product-terminology.md),
+and the Core API surface is documented in [`src/api/openapi.json`](src/api/openapi.json)
+(remaining UI-side adoption items are tracked in GitHub issues #661, #809, #824 and #825).
 
 This document is the contract for the area workstreams (§11). The code it describes lives in the
 files listed in §10; those are shared and frozen.
