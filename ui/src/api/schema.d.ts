@@ -282,6 +282,11 @@ export type AlertDetail = {
      */
     device_context?: DeviceContext | null;
     /**
+     * The controller's ID now of the device the alert's `details.device` names by its MAC; null
+     * when it names none, or none lists it.
+     */
+    device_id?: string | null;
+    /**
      * Every raise and resolve core keeps: the first row and the newest, 1,000 in all.
      */
     history: Array<HistoryEntry>;
@@ -1818,6 +1823,11 @@ export type Device = {
      */
     edge?: string | null;
     /**
+     * The controller's ID of it now, which addresses its page; null for an address-keyed
+     * device, or a MAC no edge's controller lists. Filled by the API.
+     */
+    id?: string | null;
+    /**
      * The device's key in logs: its MAC, else its address.
      */
     key: string;
@@ -1938,6 +1948,10 @@ export type DeviceContext = {
  */
 export type DeviceCount = {
     blocked: number;
+    /**
+     * The controller's ID of the device with this MAC now, when there is one. Filled by the API.
+     */
+    id?: string | null;
     key: string;
     queries: number;
 };
@@ -3118,6 +3132,10 @@ export type EvidenceRecord = {
      * The device's MAC, else null.
      */
     device?: string | null;
+    /**
+     * The controller's ID of `device` now; null when none lists it. Added when the copy is read.
+     */
+    device_id?: string | null;
     /**
      * The device's edge-scoped stable key (`mac:…` or `addr:…`): limits,
      * temporary allows and alert grouping use it.
@@ -4543,6 +4561,25 @@ export type KeptBundle = {
 };
 
 /**
+ * A client or UniFi device an edge's controller lists with an ID.
+ */
+export type KnownDevice = {
+    /**
+     * The edge whose controller lists it.
+     */
+    edge: string;
+    /**
+     * The controller's ID of it: what device pages and filters take.
+     */
+    id: string;
+    mac: string;
+    /**
+     * The controller's name for it, else a client's hostname.
+     */
+    name?: string | null;
+};
+
+/**
  * A `lagged` frame's data: this socket missed `missed` events (it closes next; refetch).
  */
 export type LaggedEvent = {
@@ -4980,6 +5017,10 @@ export type LogDetail = {
      * keeps; null for a record without the evidence to place one.
      */
     device_context?: DeviceContext | null;
+    /**
+     * The controller's ID of `device` now; null when none lists it. Filled by the API.
+     */
+    device_id?: string | null;
     /**
      * The device's edge-scoped stable key (`mac:…` or `addr:…`): limits,
      * temporary allows and alert grouping use it.
@@ -6909,13 +6950,16 @@ export type ProfileUsage = {
 };
 
 /**
- * `GET /devices/{key}/protection`.
+ * `GET /devices/{id}/protection`.
  */
 export type Protection = {
     /**
      * False when the 1,000-row cap cut `observed`.
      */
     complete: boolean;
+    /**
+     * The device's MAC.
+     */
     device: string;
     /**
      * Newest first.
@@ -9262,6 +9306,10 @@ export type TempAllowView = {
     allow_id: string;
     created_at?: string | null;
     device?: string | null;
+    /**
+     * The controller's ID of `device` now; null when none lists it.
+     */
+    device_id?: string | null;
     edge: string;
     /**
      * When it ended: the edge logged it revoked or expired, or (marked `expired`) its reported
@@ -9312,6 +9360,11 @@ export type TopItem = {
      */
     bundle?: string | null;
     count: number;
+    /**
+     * In a list of devices: the controller's ID of the one with this MAC now, when there is one.
+     * Filled by the API.
+     */
+    id?: string | null;
     key: string;
 };
 
@@ -11552,10 +11605,10 @@ export type ListDevicesResponse = ListDevicesResponses[keyof ListDevicesResponse
 export type GetDeviceData = {
     body?: never;
     path: {
-        key: string;
+        id: string;
     };
     query?: never;
-    url: '/api/ui/v1/devices/{key}';
+    url: '/api/ui/v1/devices/{id}';
 };
 
 export type GetDeviceErrors = {
@@ -11583,7 +11636,7 @@ export type GetDeviceResponse = GetDeviceResponses[keyof GetDeviceResponses];
 export type GetDeviceProtectionData = {
     body?: never;
     path: {
-        key: string;
+        id: string;
     };
     query?: {
         /**
@@ -11605,7 +11658,7 @@ export type GetDeviceProtectionData = {
          */
         window?: '1h' | '6h' | '24h' | '72h';
     };
-    url: '/api/ui/v1/devices/{key}/protection';
+    url: '/api/ui/v1/devices/{id}/protection';
 };
 
 export type GetDeviceProtectionErrors = {
@@ -15420,9 +15473,8 @@ export type SearchLogsData = {
          */
         decision?: 'allow' | 'block' | 'rewrite' | 'refused' | 'servfail';
         /**
-         * A device key, as `GET devices` gives it: the MAC an edge saw for the client, or its
-         * address when the edge saw none (a MAC-keyed device's records are not found by its
-         * address: `source_addr` finds them).
+         * The controller's ID of a client or UniFi device (400 when no edge's controller lists it
+         * now): the records that name its MAC. `source_addr` finds the rest by their address.
          */
         device?: string;
         /**
@@ -15502,7 +15554,8 @@ export type GetLogTotalsData = {
          */
         decision?: 'allow' | 'block' | 'rewrite' | 'refused' | 'servfail';
         /**
-         * A device key, as `GET devices` gives it.
+         * The controller's ID of a client or UniFi device (400 when no edge's controller lists it
+         * now).
          */
         device?: string;
         /**
@@ -16808,7 +16861,8 @@ export type GetQuerySummaryData = {
     path?: never;
     query?: {
         /**
-         * A device key (its MAC or address).
+         * The controller's ID of a client or UniFi device (400 when no edge's controller lists it
+         * now).
          */
         device?: string;
         /**
@@ -17731,7 +17785,8 @@ export type GetTrialResultsData = {
          */
         bundle: string;
         /**
-         * Only this device's would-blocks: a device key as `/devices` lists it (A-19).
+         * Only this device's would-blocks: the controller's ID of a client or UniFi device (400 when
+         * no edge's controller lists it now).
          */
         device?: string;
         /**
@@ -18319,6 +18374,35 @@ export type GetUnifiIconResponses = {
 };
 
 export type GetUnifiIconResponse = GetUnifiIconResponses[keyof GetUnifiIconResponses];
+
+export type ListKnownDevicesData = {
+    body?: never;
+    path?: never;
+    query?: never;
+    url: '/api/ui/v1/unifi/known-devices';
+};
+
+export type ListKnownDevicesErrors = {
+    /**
+     * No current session, by `error.code`: `unauthenticated`: the request carried no session cookie. `session_expired`: its cookie names no current session (signed out, idle or lifetime expiry, a password change, a restart). Neither answer sets a cookie: a `session_expired` may answer a request sent before a sign-in or a password change gave the browser a new one, so only signing out (`DELETE session`) clears it. Sign in again (`POST session`).
+     */
+    401: Error;
+    /**
+     * Error
+     */
+    default: Error;
+};
+
+export type ListKnownDevicesError = ListKnownDevicesErrors[keyof ListKnownDevicesErrors];
+
+export type ListKnownDevicesResponses = {
+    /**
+     * Success
+     */
+    200: Array<KnownDevice>;
+};
+
+export type ListKnownDevicesResponse = ListKnownDevicesResponses[keyof ListKnownDevicesResponses];
 
 export type ListUnifiNetworkPoliciesData = {
     body?: never;
@@ -19529,6 +19613,7 @@ export interface components {
     KChoice: KChoice;
     KChoiceRecord: KChoiceRecord;
     KeptBundle: KeptBundle;
+    KnownDevice: KnownDevice;
     LaggedEvent: LaggedEvent;
     LancaEvent: LancaEvent;
     LancaEventKind: LancaEventKind;
@@ -20029,6 +20114,7 @@ export interface operations {
   listUnifiDevices: { method: "GET"; data: ListUnifiDevicesData; response: ListUnifiDevicesResponse };
   listUnifiGroups: { method: "GET"; data: ListUnifiGroupsData; response: ListUnifiGroupsResponse };
   getUnifiIcon: { method: "GET"; data: GetUnifiIconData; response: GetUnifiIconResponse };
+  listKnownDevices: { method: "GET"; data: ListKnownDevicesData; response: ListKnownDevicesResponse };
   listUnifiNetworkPolicies: { method: "GET"; data: ListUnifiNetworkPoliciesData; response: ListUnifiNetworkPoliciesResponse };
   putUnifiNetworkPolicy: { method: "PUT"; data: PutUnifiNetworkPolicyData; response: PutUnifiNetworkPolicyResponse };
   dismissUnifiNatCleanup: { method: "DELETE"; data: DismissUnifiNatCleanupData; response: DismissUnifiNatCleanupResponse };
