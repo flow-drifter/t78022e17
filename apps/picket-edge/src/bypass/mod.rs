@@ -2811,17 +2811,17 @@ impl Bypass {
         let src = a.source_addr.parse::<IpAddr>().ok();
         let snap = edge.neighbours.snapshot();
         let held = edge.assignment.held();
+        // Looked up before the allow is judged: the first interface read can land meanwhile.
+        let no_links = edge.dns.interfaces.snapshot().last_table().addrs.is_empty();
         let (current, lim) = evaluate_allow_policy(edge, &rt, &a, &key, mac, src, &snap);
         let Some(l) = lim else {
-            // A device is judged by its MAC on its link. With no neighbour or no interface known
-            // at all (a restart, or the watch failed) it can't: the allow waits for the device's
-            // own neighbour event, or its end. Its queries are refused meanwhile. Without an
-            // assignment that grants, every allow ends.
-            let no_links = edge.dns.interfaces.snapshot().last_table().addrs.is_empty();
-            if mac.is_some()
-                && (no_links || snap.by_ip.is_empty())
-                && crate::assignment::in_use(edge).is_some()
-            {
+            // A device is judged by its MAC on its link. With no neighbour entry of its own (it is
+            // asleep or away, or the table isn't read yet) or no interface known at all (a restart)
+            // it can't: the allow waits for the device's own neighbour event, or its end. Its
+            // queries are refused meanwhile. Without an assignment that grants, every allow ends.
+            let unseen =
+                |m| !snap.by_mac.contains_key(&m) || !edge.neighbours.snapshot().by_mac.contains_key(&m);
+            if mac.is_some_and(|m| no_links || unseen(m)) && crate::assignment::in_use(edge).is_some() {
                 if no_links {
                     self.record_deferred_expansion(edge);
                 }
