@@ -1,6 +1,6 @@
 // What an alert found, per kind (features/alerts/findings.tsx): what blocked a request, public
 // suffixes, a bundle's cold share, a refused TLS handshake, wire-mismatch examples.
-// Tests from the old page's files keep their describe titles (TEST-LEDGER.md).
+// Tests from the old page's files keep their describe titles.
 import { describe, expect, it } from "vitest";
 import { screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";

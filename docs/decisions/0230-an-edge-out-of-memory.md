@@ -1,6 +1,6 @@
 # 0230: An edge out of memory
 
-Issue: #56 (split out of #23). Related: the activation plan §3.7 (`docs/plans/153-activation-plan.md`),
+Issue: #56 (split out of #23). Related: [0180](0180-object-level-activation-and-the-revert.md), [0190](0190-exact-membership-and-safe-activation.md),
 #29 and #88 (whether `BATCH_RESERVE` covers accounted memory against RSS: it isn't meant to;
 `docs/edge-activation.md`, "What the budget counts").
 

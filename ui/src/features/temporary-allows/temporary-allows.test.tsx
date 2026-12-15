@@ -1,6 +1,6 @@
 // Temporary allows (features/temporary-allows): the lists by core's states, the revoke, paging, and
 // how the lists stay current (core's temp_allow events; polling only while the event socket is down).
-// Tests that came from the old page's round-named files keep their describe titles (TEST-LEDGER.md).
+// Tests that came from the old page's round-named files keep their describe titles.
 import { describe, expect, it, vi } from "vitest";
 import { act, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";

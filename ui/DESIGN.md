@@ -1016,9 +1016,6 @@ the online edges.
 screenshots use the Playwright installed on the machine and are not a project dependency.
 
 **Tests** are named by feature (`features/queries/query-log.test.tsx`), not by review round.
-When a page is replaced, the tests that targeted it are deleted or rewritten, and
-[`TEST-LEDGER.md`](TEST-LEDGER.md) records each behaviour they covered and where it is covered
-now, or why it no longer applies.
 
 ## 11. Area workstreams
 
