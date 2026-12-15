@@ -1,7 +1,7 @@
 """Fixed registry endpoints for scheduled checks. Only gh gets GitHub credentials."""
 
 from concurrent.futures import ThreadPoolExecutor
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta, timezone
 import json
 from pathlib import Path
 import re
@@ -10,6 +10,11 @@ import time
 import urllib.parse
 
 from report import CARGO_LOCK, GO, NODE_ROOTS, NPM_LOCK, files, go_requirements, npm_roots, public_env, read_json, toml
+
+
+# Routine releases wait as long as Dependabot's cooldown in .github/dependabot.yml.
+MINIMUM_AGE = timedelta(days=3)
+STABLE = re.compile(r"v?\d+(?:\.\d+)+(?:\+.*)?")
 
 
 def download(url):
@@ -29,7 +34,19 @@ def github(path):
 
 
 def version(value):
-    return tuple(map(int, value.removeprefix("v").split(".")))
+    # Ignore pre-release and build suffixes, which only pins can have: candidates are STABLE.
+    return tuple(map(int, re.match(r"v?(\d+(?:\.\d+)*)", value)[1].split(".")))
+
+
+def aged(published):
+    # Some sources give only the day, so count whole days after it.
+    return date.fromisoformat(published[:10]) < datetime.now(timezone.utc).date() - MINIMUM_AGE
+
+
+def newest_aged(pin, versions, published):
+    """The newest stable version above the pin that is old enough. `published` looks up a version's date."""
+    updates = [v for v in versions if STABLE.fullmatch(v) and version(v) > version(pin)]
+    return next((v for v in sorted(updates, key=version, reverse=True) if aged(published(v))), None)
 
 
 def node_status(pin, releases):
@@ -37,7 +54,8 @@ def node_status(pin, releases):
     stable = [r for r in releases if re.fullmatch(rf"v{major}\.\d+\.\d+", r["version"])]
     if not stable:
         raise ValueError(f"No release data for Node {major}")
-    updates = [r for r in stable if version(r["version"]) > version(pin)]
+    # Security releases don't wait.
+    updates = [r for r in stable if version(r["version"]) > version(pin) and (r["security"] or aged(r["date"]))]
     if updates:
         kind = "security release available" if any(r["security"] for r in updates) else "update"
         yield f'Node {kind} on pinned major: {pin} -> {updates[0]["version"]}'
@@ -58,20 +76,39 @@ def dependabot(runs, today):
             yield f'Dependabot {ecosystem} {run["conclusion"]}: {run["html_url"]}'
 
 
+def github_update(tool, pin, repo):
+    published = {r["tag_name"].removeprefix(tool + "-").removeprefix("v"): r["published_at"]
+                 for r in github(f"repos/{repo}/releases?per_page=100") if not r["draft"] and not r["prerelease"]}
+    if not any(map(STABLE.fullmatch, published)):
+        raise ValueError(f"No release data for {tool}")
+    return newest_aged(pin, published, published.__getitem__)
+
+
+def crate_update(pin, data):
+    published = {v["num"]: v["created_at"] for v in data["versions"] if not v["yanked"]}
+    return newest_aged(pin, published, published.__getitem__)
+
+
+def go_toolchain_date(release):
+    # The download index has no dates.
+    return fetch(f"https://proxy.golang.org/golang.org/toolchain/@v/v0.0.1-go{release}.linux-amd64.info")["Time"]
+
+
 def daily(pins):
     yield from node_status(pins["Node"], fetch("https://nodejs.org/dist/index.json"))
-    tools = {"Go": fetch("https://go.dev/dl/?mode=json")[0]["version"].removeprefix("go"),
-             "Zig": next(k for k in fetch("https://ziglang.org/download/index.json") if k != "master")}
-    tools["Rust"] = github("repos/rust-lang/rust/releases/latest")["tag_name"]
+    go = [r["version"].removeprefix("go") for r in fetch("https://go.dev/dl/?mode=json&include=all") if r["stable"]]
+    zig = fetch("https://ziglang.org/download/index.json")
+    updates = {"Go": newest_aged(pins["Go"], go, go_toolchain_date),
+               "Zig": newest_aged(pins["Zig"], zig, lambda v: zig[v]["date"]),
+               "Rust": github_update("Rust", pins["Rust"], "rust-lang/rust")}
     installer = Path("scripts/install-ci-tool.sh").read_text()
     for tool, repo in re.findall(r'^ {4}([\w-]+):Linux-x86_64\).*?url="https://github.com/([^/]+/[^/]+)/',
                                  installer, re.M | re.S):
-        tag = github(f"repos/{repo}/releases/latest")["tag_name"]
-        tools[tool] = tag.removeprefix(tool + "-").removeprefix("v")
-    tools["cargo-deb"] = fetch("https://crates.io/api/v1/crates/cargo-deb")["crate"]["max_stable_version"]
-    for tool, latest in tools.items():
-        if version(latest) > version(pins[tool]):
-            yield f"{tool} update: {pins[tool]} -> {latest}"
+        updates[tool] = github_update(tool, pins[tool], repo)
+    updates["cargo-deb"] = crate_update(pins["cargo-deb"], fetch("https://crates.io/api/v1/crates/cargo-deb"))
+    for tool, update in updates.items():
+        if update:
+            yield f"{tool} update: {pins[tool]} -> {update}"
     api = "repos/{owner}/{repo}/actions/workflows"
     workflows = github(api + "?per_page=100")["workflows"]
     workflow = next(w for w in workflows if w["path"] == "dynamic/dependabot/dependabot-updates")
@@ -79,10 +116,23 @@ def daily(pins):
     yield from dependabot(runs, date.today())
 
 
+def npm_url(name):
+    return "https://registry.npmjs.org/" + urllib.parse.quote(name, safe="@")
+
+
 def npm_info(pair):
     name, locked = pair
-    url = "https://registry.npmjs.org/" + urllib.parse.quote(name, safe="@")
-    return pair, fetch(url + "/" + urllib.parse.quote(locked, safe=""))
+    return pair, fetch(npm_url(name) + "/" + urllib.parse.quote(locked, safe=""))
+
+
+def npm_update(name, pin, latest):
+    if pin == latest:
+        return None
+    package = fetch(npm_url(name))  # Only the full document, up to 16 MB, has dates.
+    # A version above the latest tag belongs to another channel.
+    versions = [v for v, info in package["versions"].items()
+                if not info.get("deprecated") and version(v) <= version(latest)]
+    return newest_aged(pin, versions, package["time"].__getitem__)
 
 
 def npm_versions():
@@ -111,8 +161,8 @@ def npm_packages(repos):
         updates = pool.map(npm_info, [(n, "latest") for n in sorted(repos)])
         latest = {n: pkg["version"] for (n, _), pkg in updates}
     for name, locked in sorted(direct):
-        if locked != latest[name]:
-            yield f"npm {name} {locked}, latest {latest[name]}"
+        if update := npm_update(name, locked, latest[name]):
+            yield f"npm {name} update: {locked} -> {update}"
 
 
 CRATES_IO = "registry+https://github.com/rust-lang/crates.io-index"
@@ -160,11 +210,10 @@ def rust_packages(repos):
             continue
         if name not in crates:
             time.sleep(1)  # crates.io API policy, one request per second
-            crates[name] = fetch(f"https://crates.io/api/v1/crates/{name}")["crate"]
-        crate = crates[name]
-        repos[name] = crate["repository"]
-        if locked != crate["max_stable_version"]:
-            yield f'Cargo {name} {locked}, latest {crate["max_stable_version"]}'
+            crates[name] = fetch(f"https://crates.io/api/v1/crates/{name}")
+        repos[name] = crates[name]["crate"]["repository"]
+        if update := crate_update(locked, crates[name]):
+            yield f"Cargo {name} update: {locked} -> {update}"
 
 
 def go_repository(name):
@@ -180,12 +229,23 @@ def go_proxy(name):
     return f"https://proxy.golang.org/{path}"
 
 
+def go_update(name, pin):
+    proxy = go_proxy(name)
+    latest = fetch(f"{proxy}/@latest")
+    if latest["Version"] == pin:
+        return None
+    if aged(latest["Time"]):
+        return latest["Version"]
+    # A module without tags lists no versions, so its latest commit has to age.
+    versions = download(f"{proxy}/@v/list").decode().split()
+    return newest_aged(pin, versions, lambda v: fetch(f"{proxy}/@v/{v}.info")["Time"])
+
+
 def go_packages(repos):
     for name, pin in go_requirements(GO.read_text()):
         repos[name] = go_repository(name)
-        latest = fetch(f"{go_proxy(name)}/@latest")["Version"]
-        if pin != latest:
-            yield f"Go {name} {pin}, latest {latest}"
+        if update := go_update(name, pin):
+            yield f"Go {name} update: {pin} -> {update}"
 
 
 NOTICE = re.compile(r"maintenance[ -]mode|(?:project|repo(?:sitory)?|package|library|crate) "
