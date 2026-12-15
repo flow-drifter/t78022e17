@@ -372,21 +372,15 @@ async fn pins_end_on_a_have_report_and_convergence_is_tracked() {
     let (_, Some(id_a), cfg_a) = a.config(None).await else {
         panic!()
     };
-    add_client(&c, "pc").await;
+    add_profile(&c, "pc").await;
     // A `changed` can name an earlier publication (start-up's, sent before A was fetched), and a
     // new manifest can still name A (a bundle build changes only the manifest): B is the first
-    // config that holds the client, `id_b` the manifest that named it.
+    // config that holds the profile, `id_b` the manifest that named it.
     let mut last = id_a.clone();
     let (id_b, cfg_b) = loop {
         last = recv_changed(&mut ws, &last).await.expect("changed");
         let (st, etag, cfg) = a.config(Some(&id_a)).await;
-        if st == 200
-            && cfg["clients"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|x| x["name"] == "pc")
-        {
+        if st == 200 && cfg["profiles"]["pc"].is_object() {
             break (etag.unwrap(), cfg);
         }
     };

@@ -51,7 +51,7 @@ problem).
 | **Core** | keep | The management app. |
 | **Edge** | keep | A managed enforcement node: the general role, the protocol and API name. |
 | **Network edge** | new qualifier (#139) | An edge that provides DNS filtering for the devices of a network. Today's only kind. It need not route traffic or have firewall enforcement on. Used in introductions and descriptions; the page title, API and protocol stay "edge". A future **host edge** protects the one device it runs on. If a discriminator is ever needed it is `network \| host`, derived from the platform until a platform supports both. |
-| **Platform** | keep | The implementation an edge runs on (`unifi`, `debian`). |
+| **Platform** | retired (#769: every edge runs on a UniFi gateway) | The implementation an edge runs on (`unifi`, `debian`). |
 | **Gateway** | qualify | Only the UniFi device itself ("UniFi gateway"). Never a synonym for edge. |
 | **Firewall** | qualify | Only the optional destination-firewall subsystem on an edge (ipset/iptables; `enforce`, `monitor`, `off`). Never the edge. |
 | **Listener** | keep | A DNS endpoint an edge serves (plain, DoT, DoH) on chosen interfaces. |
@@ -64,12 +64,12 @@ problem).
 
 | Term | Decision | Meaning and usage |
 |---|---|---|
-| **Device** | keep | Something observed making DNS requests on an edge. Identified by, in order: the client that names it, its MAC, its source address. Devices are *observed*, never configured. |
-| **Client** | qualify | A *configured* entry that names one or more devices (by MAC or address range), may tag them, and may assign a profile. Always "client" for the entry, never for an address or for an observed device. In running text: "the client *Kids tablet* names this device". Kept rather than renamed because `$client` rules in feeds use the entry's name. Help text for rule authors says the whole truth: "`$client` matches a client's name, or an address or range". |
+| **Device** | keep | Something observed making DNS requests on an edge. Identified by its MAC, else its source address. Devices are *observed*, never configured. |
+| **Client** | qualify | A client UniFi Network reports. Picket has no client entries of its own (#769). `$client` rules in feeds match a device's MAC, or an address or range. |
 | **Source address** | rename (was "client" in query records) | The address a request came from. The log field `client` is shown as "Source address". |
 | **Profile** | keep | The protection a request gets: block and allow bundles, lookup providers, upstream group, reply and logging behaviour. |
-| **Profile selection** | new | Why a request got a profile: *the listener's endpoint named it* (DoH path, DoT name), *a client assigned it*, or *the default profile*. Shown wherever a profile is shown for a device or a request. |
-| **Admitted sources** | rename (was "Allowed sources") | Who may use a profile at all. Not an allow rule: it does not unblock names. |
+| **Profile selection** | new | Why a request got a profile: how the edge's UniFi assignment gave it (network, client group, device tag), or the profile the request named (DoH path, DoT name) where the assignment permits it. Shown wherever a profile is shown for a device or a request. |
+| **Admitted sources** | retired (#769) | Who may use a profile follows from the UniFi assignment. |
 
 ### Lists
 

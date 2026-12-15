@@ -489,7 +489,7 @@ pub fn check(
         .map(|b| (*b).clone())
         .collect();
     // Who the client was decides `$client` and `$ctag` rules: without it no ladder is told.
-    let client = ClientCtx::of(env.c, Some(&cfg), r)?;
+    let client = ClientCtx::of(env.c, r)?;
     if !client.identity_known || !client.tags_known {
         return unavailable();
     }

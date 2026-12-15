@@ -951,7 +951,7 @@ async fn an_answer_without_a_record_alerts_on_a_provider_the_profile_only_names(
 }
 
 /// #729: a provider's Block meets each device's answers on its own. Two devices sharing one
-/// display name (the first an integrated edge's, seen twice) and a profile that keeps no query
+/// display name (the first an edge's, seen twice) and a profile that keeps no query
 /// records answer one name: the device alerts count their own answers, name the oldest one newly
 /// counted (`answered_at`, record, device key), keep that record's context and copy only their own
 /// device's records; the answer no record holds stays in an alert of its own with no device,
@@ -985,7 +985,7 @@ async fn provider_alerts_each_device_and_keep_unrecorded_answers_apart() {
     );
     let t0 = Timestamp::now() - jiff::SignedDuration::from_mins(5);
     let at = |secs: i64| common::logs::ts(t0 + jiff::SignedDuration::from_secs(secs));
-    // The first device: an integrated edge's, by its MAC; the second: an address of its own.
+    // The first device: an edge's, by its MAC; the second: an address of its own.
     let first = |qname: &str, secs: i64| {
         let mut q = common::edge::query("b1", s.next(), &at(secs), qname, None);
         q["mac"] = json!("aa:00:00:00:00:0a");

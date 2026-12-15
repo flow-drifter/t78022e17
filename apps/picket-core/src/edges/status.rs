@@ -154,11 +154,19 @@ fn condition_title(c: &Condition, name: &str) -> String {
         "helper_unreachable" => "picket-edge-helper is unreachable".into(),
         "unifi_conflict" => format!("a UniFi setting conflicts with Picket ({key})"),
         "unifi_assignment" => match key {
-            "expired" => "its UniFi assignment expired; it refuses integrated access".into(),
-            "unverifiable" => "its clock isn't synchronised, so it can't check its UniFi assignment; it refuses integrated access".into(),
-            _ => "it has no UniFi assignment yet; it refuses integrated access".into(),
+            "expired" => "its UniFi assignment expired; it refuses DNS".into(),
+            "unverifiable" => {
+                "its clock isn't synchronised, so it can't check its UniFi assignment; it refuses DNS".into()
+            }
+            _ => "it has no UniFi assignment yet; it refuses DNS".into(),
         },
-        "unifi_controller" => format!("its UniFi controller request failed ({key})"),
+        "unifi_controller" => match key {
+            "no_secret" | "unauthorized" | "forbidden" => {
+                format!("its UniFi controller refuses the API key, or there is none ({key}): set a new key")
+            }
+            "read_only" => "its UniFi API key can only read: set one of an admin, so Picket can write".into(),
+            _ => format!("its UniFi controller request failed ({key})"),
+        },
         "gateway_destination" => {
             let d = c.detail.as_ref();
             let mode = d
@@ -181,19 +189,29 @@ fn condition_title(c: &Condition, name: &str) -> String {
                 "rolled_back" => format!(
                     "the UniFi gateway lost management with {mode} destination access, so Picket's gateway rules were rolled back{why}"
                 ),
-                _ => format!("the UniFi gateway's {mode} destination access isn't in place; UniFi alone decides{why}"),
+                _ => format!(
+                    "the UniFi gateway's {mode} destination access isn't in place; UniFi alone decides{why}"
+                ),
             }
         }
         "unifi_assignment_conflict" => match key.split_once(':') {
             Some(("tag", mac)) => format!("UniFi device {mac}'s tags map to several profiles; it is refused"),
-            Some((_, mac)) => format!("client {mac}'s UniFi groups map to several profiles, none its network's; it is refused"),
+            Some((_, mac)) => format!(
+                "client {mac}'s UniFi groups map to several profiles, none its network's; it is refused"
+            ),
             None => format!("a UniFi assignment conflicts ({key})"),
         },
         "unifi_nat" => match key {
-            "conflict" => "an administrator's UniFi NAT rule handles a network's port-53 traffic; Picket writes nothing".into(),
-            "cleanup_pending" => "a DNS redirect rule Picket created in UniFi is still to be removed, or can't be proven gone".into(),
+            "conflict" => {
+                "an administrator's UniFi NAT rule handles a network's port-53 traffic; Picket writes nothing"
+                    .into()
+            }
+            "cleanup_pending" => {
+                "a DNS redirect rule Picket created in UniFi is still to be removed, or can't be proven gone"
+                    .into()
+            }
             "missing" => "UniFi has no port-53 redirect for a network in check mode".into(),
-            "read_only" | "writes_disabled" => "Picket may not write the UniFi DNS redirect a network needs".into(),
+            "read_only" => "Picket may not write the UniFi DNS redirect a network needs".into(),
             "unsupported" => "this UniFi controller has no NAT rule endpoint Picket can read".into(),
             _ => format!("a UniFi DNS redirect rule isn't confirmed ({key})"),
         },
@@ -679,7 +697,7 @@ pub fn parse_firmware(s: &str) -> Option<(String, Vec<u64>)> {
     None
 }
 
-/// Why a UniFi edge's firmware is unsupported, or `None` when it is fine (core.md §9: below the
+/// Why an edge's firmware is unsupported, or `None` when it is fine (core.md §9: below the
 /// minimum for its target, a target with no minimum, or unreadable; never for a newer version).
 pub fn firmware_problem(firmware: Option<&str>, mins: &[crate::settings::FirmwareMin]) -> Option<String> {
     let Some(fw) = firmware else {
@@ -696,9 +714,6 @@ pub fn firmware_problem(firmware: Option<&str>, mins: &[crate::settings::Firmwar
 }
 
 async fn firmware_check(state: &AppState, edge: &crate::config::model::EdgeDef, hello: Option<&HelloInfo>) {
-    if edge.platform != picket_api::edge_config::Platform::Unifi {
-        return;
-    }
     let Some(h) = hello else { return };
     let mins = state.settings().edges.effective_min_firmware();
     let problem = firmware_problem(h.firmware.as_deref(), &mins);

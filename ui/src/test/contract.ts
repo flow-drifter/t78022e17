@@ -743,9 +743,8 @@ export function contractViolations(method: string, path: string, query: URLSearc
     const lines = (body as { lines?: unknown[] } | null)?.lines ?? [];
     if (lines.some((l) => typeof l === "string" && /[\r\n]/.test(l))) out.push("POST /feeds/{id}/file/lines: a line holds a line break");
   }
-  // config/validate.rs `RESERVED_IDS`: the API's own paths take these names (`GET /edges/pending`,
-  // `PUT /clients/order`), so core refuses an edge or a client so named (`422`, issue `reserved_id`).
-  if (method === "POST" && found.template === "/clients" && (body as { name?: unknown } | null)?.name === "order") out.push('POST /clients: 422 reserved_id: "order" can\'t be used as the name of a client');
+  // config/validate.rs `RESERVED_IDS`: the API's own path takes this name (`GET /edges/pending`),
+  // so core refuses an edge so named (`422`, issue `reserved_id`).
   if (method === "POST" && found.template === "/edges" && (body as { id?: unknown } | null)?.id === "pending") out.push('POST /edges: 422 reserved_id: "pending" can\'t be used as the id of an edge');
   // A lookup provider's body is its intent (#12, config/live.rs `split`): core stores every key
   // that isn't managed as an override, so a key it doesn't know (a form's own bookkeeping) would

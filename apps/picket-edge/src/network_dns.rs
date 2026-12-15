@@ -1,8 +1,8 @@
-//! UniFi network DNS redirection and destination access on an integrated edge (#729).
+//! UniFi network DNS redirection and destination access (#729).
 //!
-//! An integrated edge's config lists network policies by controller network id
+//! The edge's config lists network policies by controller network id
 //! ([`picket_api::unifi_nat::NetworkPolicy`]); a non-empty list replaces `firewall.interfaces`
-//! and `unifi.redirect`, which keep serving standalone edges and integrated edges without one. This module turns them into what the helper
+//! and `unifi.redirect`, which serve an edge without one. This module turns them into what the helper
 //! enforces and reports what it proved:
 //!
 //! - **Ingress** ([`ingress`]): a network's interface is the one link holding the gateway
@@ -96,12 +96,9 @@ impl Ingress {
     }
 }
 
-/// The policies that ask anything of the helper, while the config is an integrated edge's.
+/// The policies that ask anything of the helper.
 pub fn policies(cfg: &EdgeConfig) -> impl Iterator<Item = &NetworkPolicy> {
-    cfg.unifi
-        .networks
-        .iter()
-        .filter(|p| cfg.unifi.integrated() && p.needs_helper())
+    cfg.unifi.networks.iter().filter(|p| p.needs_helper())
 }
 
 /// The gateway address a subnet of the assignment names (`192.168.10.1/24` → `192.168.10.1`).
@@ -227,7 +224,7 @@ fn redirect_proven(cfg: &EdgeConfig, helper: &HelperConditions, link: &Link, fam
         .is_some_and(|d| d.coverage == "redirect" && want.is_some() && d.listener == want)
 }
 
-/// What the helper applies for an integrated config: interface modes and redirect checks.
+/// What the helper applies for the config's networks: interface modes and redirect checks.
 pub fn apply_parts(cfg: &EdgeConfig, ing: &Ingress) -> (Vec<InterfaceMode>, Vec<RedirectCheck>) {
     let mut modes = Vec::new();
     type Key = (ListenerTarget, bool, Option<ListenerTarget>);
@@ -324,7 +321,7 @@ pub fn status(
     proven: &BTreeSet<SocketAddr>,
 ) -> Vec<NetworkStatus> {
     let mut out = Vec::new();
-    for p in cfg.unifi.networks.iter().filter(|_| cfg.unifi.integrated()) {
+    for p in &cfg.unifi.networks {
         let mut s = NetworkStatus {
             network: p.network.clone(),
             redirect: p.redirect,
@@ -553,18 +550,16 @@ fn refresh_ingress(edge: &Edge) {
     let Some(cfg) = active.config.as_ref().map(|c| &c.policy) else {
         return;
     };
-    if cfg.unifi.integrated() {
-        let snap = edge.dns.interfaces.snapshot();
-        if let Some(table) = snap.fresh_table() {
-            let held_a = edge.assignment.held();
-            let ing = ingress(cfg, held_a.as_ref().map(|h| h.assignment.as_ref()), table);
-            edge.fw.set_ingress(ing);
-        } else {
-            // The helper keeps the last resolution; nothing is proven from it.
-            let mut ing = (*edge.fw.ingress()).clone();
-            ing.stale = true;
-            edge.fw.set_ingress(ing);
-        }
+    let snap = edge.dns.interfaces.snapshot();
+    if let Some(table) = snap.fresh_table() {
+        let held_a = edge.assignment.held();
+        let ing = ingress(cfg, held_a.as_ref().map(|h| h.assignment.as_ref()), table);
+        edge.fw.set_ingress(ing);
+    } else {
+        // The helper keeps the last resolution; nothing is proven from it.
+        let mut ing = (*edge.fw.ingress()).clone();
+        ing.stale = true;
+        edge.fw.set_ingress(ing);
     }
 }
 
@@ -830,27 +825,6 @@ mod tests {
         );
         let (modes, checks) = apply_parts(&c, &ing);
         assert!(modes.is_empty() && checks.is_empty());
-    }
-
-    #[test]
-    fn a_standalone_config_has_no_network_policies() {
-        let mut c = cfg(
-            vec![pol("n10", RedirectMode::Manage, Ipv6Dns::Reject, FwMode::Enforce)],
-            "0.0.0.0:53",
-        );
-        c.unifi.controller = None;
-        assert_eq!(policies(&c).count(), 0);
-        assert!(
-            status(
-                &c,
-                &Ingress::default(),
-                &HelperConditions::default(),
-                None,
-                &[],
-                &BTreeSet::new()
-            )
-            .is_empty()
-        );
     }
 
     /// The helper's coverage of `family` on `iface`: `port` set, a redirect proven to reach the

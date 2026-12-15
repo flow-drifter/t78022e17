@@ -534,7 +534,7 @@ pub async fn read(client: &ControllerClient, cfg: &ControllerConfig, read_id: St
         observed_at: started_at,
         ..Default::default()
     };
-    match read_sites(client, cfg, &mut inv).await {
+    match read_sites(client, &mut inv).await {
         Ok(()) => inv.complete = true,
         Err(e) => {
             inv.complete = false;
@@ -562,11 +562,7 @@ pub fn checked(mut inv: Inventory) -> Inventory {
     inv
 }
 
-async fn read_sites(
-    client: &ControllerClient,
-    cfg: &ControllerConfig,
-    inv: &mut Inventory,
-) -> Result<(), ControllerError> {
+async fn read_sites(client: &ControllerClient, inv: &mut Inventory) -> Result<(), ControllerError> {
     let path = sites_path();
     let listed: Vec<WSite> = legacy_list(client, &path, MAX_META_BYTES).await?;
     let site = match listed.as_slice() {
@@ -636,7 +632,6 @@ async fn read_sites(
         port_history: false,
         nat: nat_cap,
         role,
-        writes: cfg.writes && role == Role::Admin,
     };
     Ok(())
 }

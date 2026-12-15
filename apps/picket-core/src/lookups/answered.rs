@@ -133,7 +133,7 @@ pub struct AnswerRef {
 }
 
 /// Who got an answer, exactly as its query record keeps it: the source address, the device's
-/// name, and an integrated edge's evidence with the device's edge-scoped key. Nothing is added
+/// name, and an edge's evidence with the device's edge-scoped key. Nothing is added
 /// from the topology or other records.
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
 pub struct Asker {

@@ -9,7 +9,6 @@ use serde::{Deserialize, Serialize};
 
 use super::super::impact::ImpactBody;
 use crate::compiler::spec;
-use crate::logs::protection;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -58,7 +57,8 @@ pub enum AddressFrom {
 #[serde(rename_all = "snake_case")]
 pub enum MacFrom {
     DeviceKey,
-    ClientFirstMac,
+    /// The UniFi client or device the controller lists at the address.
+    Controller,
     Unknown,
 }
 
@@ -70,6 +70,16 @@ pub struct PreviewSource {
     pub last_seen_at: Option<String>,
     pub mac: Option<String>,
     pub mac_from: MacFrom,
+}
+
+/// What the edge's UniFi assignment gives the source.
+#[derive(Clone, Debug, Serialize, JsonSchema)]
+pub struct PreviewSelection {
+    /// Null when the edge refuses the source or the preview can't tell.
+    pub profile: Option<String>,
+    /// How the assignment gives `profile` (as a record's `selected`), why the edge refuses (as a
+    /// record's `refusal`), or `unknown_source` when the source can't be placed.
+    pub reason: String,
 }
 
 #[derive(Clone, Debug, Serialize, JsonSchema)]
@@ -146,8 +156,8 @@ pub enum PreviewPolicyName {
     Proposed,
 }
 
-/// A historical bundle head replaces that bundle in the serving configuration. This does not
-/// imply that the profile or client assignments are historical; the result labels both inputs.
+/// A historical bundle head replaces that bundle in the serving configuration. The profile and
+/// the UniFi assignment stay the serving ones.
 #[derive(Clone, Debug, Deserialize, Serialize, JsonSchema)]
 #[serde(
     untagged,
@@ -181,11 +191,11 @@ pub struct SampleRecord {
 #[serde(deny_unknown_fields)]
 pub struct PreviewBody {
     pub edge: String,
-    /// A device key (client name, MAC or address).
+    /// A device key (MAC or address).
     pub device: String,
     /// Explicit source address; overrides an address supplied as the device key.
     pub address: Option<String>,
-    /// A named listener profile, as with the edge's explain --profile. Admission still applies.
+    /// The profile a DoH path or DoT name asks for; the source must be allowed it.
     pub profile: Option<String>,
     pub name: String,
     /// DNS record type. OPT and meta types 128–254 are rejected; the edge answers NOTIMP for them.
@@ -208,6 +218,8 @@ fn default_qtype() -> String {
 pub struct PolicyLabel {
     pub kind: PreviewKind,
     pub configuration: Option<String>,
+    /// The UniFi assignment (its id) the profile was chosen under; null when the edge has none.
+    pub assignment: Option<String>,
     /// Changed proposed definitions have no compiled head: these are the pinned feed inputs.
     pub proposed_feed_runs: BTreeMap<String, spec::Runs>,
     pub serving_configuration: String,
@@ -216,7 +228,7 @@ pub struct PolicyLabel {
     /// Last reported heads; parts on several versions remain structured.
     pub applied_heads: BTreeMap<String, picket_api::logs::BundleVersion>,
     pub evaluated_heads: BTreeMap<String, String>,
-    /// confirmed only for serving policy while online with the exact config and plain heads.
+    /// confirmed only for serving policy while online with the exact config, assignment and plain heads.
     pub confirmation: PreviewConfirmation,
     pub online: bool,
 }
@@ -244,7 +256,7 @@ pub struct GrantPreview {
 #[derive(Clone, Debug, Serialize, JsonSchema)]
 pub struct PreviewResult {
     pub policy: PolicyLabel,
-    pub selection: protection::Configured,
+    pub selection: PreviewSelection,
     /// answer, block_response, servfail, refused or unknown.
     pub outcome: PreviewOutcome,
     pub response: PreviewResponse,

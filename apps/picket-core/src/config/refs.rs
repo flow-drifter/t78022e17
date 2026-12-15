@@ -4,7 +4,7 @@
 //! provider's file template gives new feeds, and the secrets a provider's module config and trigger reference (#136); a test checks
 //! that deleting any object makes `unknown_*` errors only where `used_by` says it is named.
 //!
-//! Roles: `default_profile`, `core_resolver`, `crosscheck`, `dnssec` (settings: the upstream
+//! Roles: `core_resolver`, `crosscheck`, `dnssec` (settings: the upstream
 //! groups core's resolver, the cross-check and the DNSSEC audit ask, #11, #72); `verdict_servers` (a `dns`
 //! lookup provider's shared upstream group); `runs_on` (a listener's edges);
 //! `profile` (a client's); `allow`, `block`, `trial`, `forward_zone`, `lookup`, `lookup_scope`,
@@ -12,8 +12,6 @@
 //! bundle's feeds); `provider` (a feed's); `safety_check` (a feed's or a provider template's
 //! warn bundles); `credential` (a provider's secrets); `trust` (the trust store an upstream or a
 //! provider checks certificates against).
-
-use std::collections::{BTreeSet, VecDeque};
 
 use schemars::JsonSchema;
 use serde::Serialize;
@@ -71,16 +69,6 @@ pub fn edges(m: &Model) -> Vec<Edge> {
         });
     };
     let s = &m.settings;
-    if let Some(p) = &s.default_profile {
-        push(
-            K::Settings,
-            "settings",
-            "default_profile",
-            "default_profile",
-            K::Profile,
-            p,
-        );
-    }
     if let Some(g) = s.resolver.group() {
         push(
             K::Settings,
@@ -112,11 +100,6 @@ pub fn edges(m: &Model) -> Vec<Edge> {
     for (id, l) in &m.listeners {
         for e in &l.edges {
             push(K::Listener, id, "edges", "runs_on", K::Edge, e);
-        }
-    }
-    for c in &m.clients {
-        if let Some(p) = &c.profile {
-            push(K::Client, &c.name, "profile", "profile", K::Profile, p);
         }
     }
     for (id, p) in &m.profiles {
@@ -341,7 +324,6 @@ pub fn name_of(m: &Model, kind: EntityKind, id: &str) -> Option<String> {
     match kind {
         K::Edge => m.edges.get(id).map(|e| e.name.clone()),
         K::Listener => m.listeners.get(id).map(|e| e.name.clone()),
-        K::Client => m.clients.iter().find(|c| c.name == id).map(|c| c.name.clone()),
         K::Profile => m.profiles.get(id).map(|e| e.name.clone()),
         K::Upstream => m.upstreams.get(id).map(|e| e.name.clone()),
         K::Proxy => m.proxies.get(id).map(|p| p.name.clone()),
@@ -390,26 +372,6 @@ pub fn of(m: &Model, kind: EntityKind, id: &str) -> References {
         uses,
         complete: true,
     }
-}
-
-/// The objects of `kind` that reach any of `targets` through what they name, directly or
-/// through what those name (a profile → its bundles → their feeds → their provider → its
-/// secrets), and the targets of that kind themselves.
-pub fn reaching(m: &Model, kind: EntityKind, targets: &BTreeSet<(EntityKind, String)>) -> BTreeSet<String> {
-    let all = edges(m);
-    let mut seen: BTreeSet<(EntityKind, String)> = targets.clone();
-    let mut queue: VecDeque<(EntityKind, String)> = targets.iter().cloned().collect();
-    while let Some(t) = queue.pop_front() {
-        for e in all.iter().filter(|e| e.to == t) {
-            if seen.insert(e.from.clone()) {
-                queue.push_back(e.from.clone());
-            }
-        }
-    }
-    seen.into_iter()
-        .filter(|(k, _)| *k == kind)
-        .map(|(_, id)| id)
-        .collect()
 }
 
 #[cfg(test)]

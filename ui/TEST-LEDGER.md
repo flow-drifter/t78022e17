@@ -213,9 +213,7 @@ the Presets tabs, a group's preset members, the upstream page and the new-group 
 ## UniFi assignments and separate Core listeners (#729)
 
 `features/unifi/unifi.test.tsx` exercises the edge filter, assignment previews,
-renames, membership deltas, read-only credentials and activation status. The
-device tests keep the standalone default and client entries out of integrated
-device details. `features/profiles/settings.test.tsx` checks that standalone admission saves literal addresses, prefixes and MACs.
+renames, membership deltas, read-only credentials and activation status.
 The settings tests check independent bind addresses, port collisions and the
 metrics switch. The address-set picker and its tests were retired with Network Lists.
 

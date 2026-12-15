@@ -1,84 +1,14 @@
-//! Platform detection, default paths and the `data_dir` layout (edge.md §2, edge-unifi.md §2, §9).
+//! Default paths and the `data_dir` layout.
 
 use std::path::{Path, PathBuf};
 
-use anyhow::Context;
-use picket_edge_update::platform::{Layout, Platform, SSD_ID};
-
-/// The directory whose presence marks a UniFi gateway, as picket-edge-update decides
-/// (edge-unifi.md §2 `--platform`).
-pub const UNIFI_MARKER: &str = "/data/udapi-config/ubios-udapi-server/";
+use picket_edge_update::platform::SSD_ID;
 
 /// Default runtime directory (the unit's `RuntimeDirectory=picket`).
 pub const DEFAULT_RUNTIME_DIR: &str = "/run/picket";
 
 /// The admin socket's file name inside the runtime directory.
 pub const ADMIN_SOCKET: &str = "edge.sock";
-
-/// The host platform, picked like picket-edge-update does.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum HostPlatform {
-    Unifi,
-    Debian,
-}
-
-impl HostPlatform {
-    pub fn detect() -> anyhow::Result<Self> {
-        Self::detect_with(Path::new(UNIFI_MARKER))
-    }
-
-    pub fn detect_with(marker: &Path) -> anyhow::Result<Self> {
-        match std::fs::metadata(marker) {
-            Ok(m) if m.is_dir() => Ok(Self::Unifi),
-            Ok(_) => Ok(Self::Debian),
-            Err(e)
-                if matches!(
-                    e.kind(),
-                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
-                ) =>
-            {
-                Ok(Self::Debian)
-            }
-            Err(e) => Err(anyhow::Error::new(e)).with_context(|| {
-                format!(
-                    "detecting host platform via {}: cannot inspect UniFi marker",
-                    marker.display()
-                )
-            }),
-        }
-    }
-
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Unifi => "unifi",
-            Self::Debian => "debian",
-        }
-    }
-
-    /// The install's paths, as picket-edge-update has them.
-    pub fn install_layout(self) -> Layout {
-        Layout::for_platform(match self {
-            Self::Unifi => Platform::Unifi,
-            Self::Debian => Platform::Debian,
-        })
-    }
-
-    /// Default `edge.json` (edge.md §2).
-    pub fn default_config(self) -> PathBuf {
-        match self {
-            Self::Unifi => PathBuf::from("/data/picket/etc/edge.json"),
-            Self::Debian => PathBuf::from("/etc/picket/edge.json"),
-        }
-    }
-
-    /// Default `data_dir` (edge-unifi.md §2, §9).
-    pub fn default_data_dir(self) -> PathBuf {
-        match self {
-            Self::Unifi => PathBuf::from("/data/picket/var"),
-            Self::Debian => PathBuf::from("/var/lib/picket"),
-        }
-    }
-}
 
 /// The installed layout's `bin/` directory, found from our own executable: an installed edge runs
 /// as `<install>/bin/<version>/picket-edge` next to `<install>/bin/current`. Anything else (a
@@ -174,21 +104,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn platform_and_install_dir() {
+    fn install_dir() {
         let d = tempfile::tempdir().unwrap();
-        assert_eq!(
-            HostPlatform::detect_with(&d.path().join("nope")).unwrap(),
-            HostPlatform::Debian
-        );
-        assert_eq!(HostPlatform::detect_with(d.path()).unwrap(), HostPlatform::Unifi);
-        let loop_marker = d.path().join("loop");
-        std::os::unix::fs::symlink(&loop_marker, &loop_marker).unwrap();
-        let err = HostPlatform::detect_with(&loop_marker).unwrap_err();
-        assert!(
-            err.to_string().contains("UniFi marker"),
-            "expected UniFi marker error, got: {err}"
-        );
-
         let bin = d.path().join("bin");
         std::fs::create_dir_all(bin.join("1.4.0")).unwrap();
         let exe = bin.join("1.4.0/picket-edge");

@@ -25,19 +25,19 @@ const client = {
   uplink: { switch_mac: "02:00:00:00:00:02", port: 3, port_name: "Lab bench" },
   groups: ["unmapped"], oui: null, effective: [{ ...refused, assignment: "r2", edge: scope.edge, ctags: [] }],
 };
-const controller = (writes: boolean) => ({
-  generation: "current", edge: scope.edge, url: "https://console.example", api_key_secret: "key", api_key_set: true, writes,
+const controller = () => ({
+  generation: "current", edge: scope.edge, url: "https://console.example", api_key_secret: "key", api_key_set: true,
   updated_at: seen, refresh_s: 300, max_age_s: 86400,
 });
 function inventory(writes: boolean, extra: Route[] = []) {
   const read = { edge: scope.edge, complete: true, observed_at: seen, read_id: "sample", received_at: seen, started_at: seen,
-    capabilities: { groups: true, tags: true, port_history: true, nat: true, role: writes ? "admin" : "readonly", writes } };
+    capabilities: { groups: true, tags: true, port_history: true, nat: true, role: writes ? "admin" : "readonly" } };
   return mockApi([
     ...extra,
     { path: "/edges", body: { items: [north], next_cursor: null } },
     { path: "/unifi/status", body: {
       edges: [{
-        ...scope, name: "North", controller: controller(writes), last_read: read, last_complete_read: read, writes_enabled: writes,
+        ...scope, name: "North", controller: controller(), last_read: read, last_complete_read: read, writes_enabled: writes,
         site: { id: "site-a", name: "default", desc: "Campus", read_id: "sample", observed_at: seen, freshness: "fresh" },
         assignment: "r2", applied: "r1", lease_observed_at: seen, lease_expires_at: "2026-03-11T12:00:00Z", state: "pending",
       }],
@@ -117,7 +117,7 @@ describe("UniFi assignments", () => {
     const failed = { edge: scope.edge, complete: false, observed_at: seen, read_id: "failed", received_at: seen, started_at: seen,
       capabilities: {}, error: { code: "timeout", detail: "The controller did not answer" } };
     inventory(false, [{ path: "/unifi/status", body: { edges: [{
-      ...scope, name: "North", controller: controller(false), last_read: failed, last_complete_read: null, writes_enabled: false,
+      ...scope, name: "North", controller: controller(), last_read: failed, last_complete_read: null, writes_enabled: false,
       site: { id: "site-a", name: "default", desc: "Campus", read_id: "sample", observed_at: seen, freshness: "stale" },
       assignment: "r2", applied: "r1", lease_observed_at: seen, lease_expires_at: "2026-03-11T12:00:00Z", state: "pending",
     }] } }]);
@@ -336,8 +336,7 @@ describe("UniFi configuration", () => {
     const { calls } = mockApi([{ path: "/edges", body: { items: [north], next_cursor: null } }]);
     renderApp("/edges/north?tab=unifi");
     expect(await screen.findByRole("button", { name: "Save controller" }, T)).toBeDisabled();
-    expect(screen.getByText(/the edge is standalone/)).toBeVisible();
-    expect(screen.getByRole("switch", { name: "Allow controller writes" })).not.toBeChecked();
+    expect(screen.getByText(/the edge refuses DNS/)).toBeVisible();
     expect(screen.getByLabelText("Refresh interval (seconds)")).toHaveValue(300);
     expect(screen.getByLabelText("Maximum assignment age (seconds)")).toHaveValue(86400);
     expect(screen.queryByLabelText(/Designated edge/)).toBeNull();
@@ -346,12 +345,12 @@ describe("UniFi configuration", () => {
 
   it("updates the edge's own controller by name and omits read-only configuration fields", async () => {
     const user = userEvent.setup();
-    const { calls } = inventory(false, [{ method: "PUT", path: "/unifi/controllers/north", body: controller(false) }]);
+    const { calls } = inventory(false, [{ method: "PUT", path: "/unifi/controllers/north", body: controller() }]);
     renderApp("/edges/north?tab=unifi");
     await user.click(await screen.findByRole("button", { name: "Save controller" }, T));
     await waitFor(() => expect(calls.find((c) => c.method === "PUT")).toMatchObject({
       path: "/unifi/controllers/north",
-      body: { url: "https://console.example", api_key_secret: "key", writes: false, refresh_s: 300, max_age_s: 86400 },
+      body: { url: "https://console.example", api_key_secret: "key", refresh_s: 300, max_age_s: 86400 },
     }));
     expect(calls.find((c) => c.method === "PUT")?.query.get("revision")).toBe("current@" + seen);
     expect(await screen.findByText(/Configuration saved/)).toBeVisible();
@@ -364,7 +363,7 @@ describe("UniFi configuration", () => {
     mockApi([
       { path: "/edges", body: { items: [north], next_cursor: null } },
       { path: "/unifi/status", body: { edges: [{
-        ...scope, name: "North", controller: controller(false), last_read: read, last_complete_read: null, writes_enabled: false,
+        ...scope, name: "North", controller: controller(), last_read: read, last_complete_read: null, writes_enabled: false,
         site: { freshness: "missing" }, state: "missing",
       }] } },
     ]);
@@ -372,11 +371,12 @@ describe("UniFi configuration", () => {
     expect(await screen.findByText(/supports only single-site controllers/, {}, T)).toBeVisible();
   });
 
-  it("warns about remaining managed redirects before turning off writes", async () => {
+  it("asks for a new key when the key can only read, and warns before the connection is replaced", async () => {
     const user = userEvent.setup();
-    inventory(true);
+    inventory(false);
     renderApp("/edges/north?tab=unifi");
-    await user.click(await screen.findByRole("switch", { name: "Allow controller writes" }, T));
+    expect(await screen.findByText(/This API key can only read/, undefined, T)).toBeVisible();
+    await user.type(await screen.findByLabelText(/^Console URL/, undefined, T), "/x");
     expect(screen.getByText(/Managed redirects can keep sending DNS/)).toBeVisible();
   });
 

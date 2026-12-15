@@ -1,8 +1,8 @@
 // Seeded demo data (DESIGN §10): a small household-and-office install with enough going on to
-// review the UI without a core: three edges (one offline), profiles and clients, devices, a day of
+// review the UI without a core: three edges (one offline), profiles, devices, a day of
 // queries, a held feed update, new feeds to review and open alerts. Times are relative to the
 // moment the demo starts, so ranges and "last seen" read naturally.
-import type { Alert, BundleDef, ClientDef, EdgeView, FeedDef, LogRecord, ProfileDef, SeenDevice } from "../src/api/types";
+import type { Alert, BundleDef, EdgeView, FeedDef, LogRecord, ProfileDef, SeenDevice } from "../src/api/types";
 import { placeholderBuilds, type DemoBuild } from "./extension";
 import { seedUniFi, homePolicies } from "./unifi";
 import { initInvestigate } from "./investigate";
@@ -52,6 +52,10 @@ export interface DemoEdge {
   lastSeen: number;
 }
 
+/** The keys of the two named devices: their MACs. */
+export const EMMA = "3c:22:fb:10:20:30";
+export const KIDS = "7c:bb:8a:44:55:66";
+
 export interface DemoBundle {
   def: BundleDef;
   head: string;
@@ -69,13 +73,11 @@ export interface DemoState {
   unifi: ReturnType<typeof seedUniFi>;
   edges: DemoEdge[];
   profiles: ProfileDef[];
-  clients: ClientDef[];
   bundles: DemoBundle[];
   feeds: FeedDef[];
   devices: SeenDevice[];
   logs: LogRecord[];
   alerts: Alert[];
-  defaultProfile: string | null;
   /** The configuration each edge is served: its id, when core named it and when the edge applied it. */
   config: Record<string, { id: string; namedAt: number; activeAt: number | null }>;
   configSeq: number;
@@ -219,9 +221,9 @@ const ALLOWED_NAMES = [
   "photos.example.cloud",
 ];
 
-function edge(template: EdgeView, id: string, name: string, platform: "unifi" | "debian", online: boolean, lastSeen: number, over: Partial<EdgeView> = {}): DemoEdge {
+function edge(template: EdgeView, id: string, name: string, online: boolean, lastSeen: number, over: Partial<EdgeView> = {}): DemoEdge {
   return {
-    def: { ...template, id, name, platform, listeners: ["doh-lan"], ...over, status: { conditions: [], edge: id, last_seen: iso(lastSeen), online } } as EdgeView,
+    def: { ...template, id, name, listeners: ["doh-lan"], ...over, status: { conditions: [], edge: id, last_seen: iso(lastSeen), online } } as EdgeView,
     online,
     lastSeen,
   };
@@ -256,12 +258,12 @@ export function seed(fixtures: Fixtures, now = Date.now(), consoleIcon?: string)
   const bundleDefs = items<BundleDef>("/bundles");
 
   const edges = [
-    edge(edgeT, "e-home", "Home gateway", "unifi", true, now - 20_000, {
+    edge(edgeT, "e-home", "Home gateway", true, now - 20_000, {
       firewall: { ack_wait_ms: 20, interfaces: [] },
       unifi: { gateway: { mode: "monitor" }, networks: structuredClone(homePolicies) },
     }),
-    edge(edgeT, "e-office", "Office", "debian", true, now - 35_000, { firewall: { ack_wait_ms: 20, interfaces: [{ name: "eth0", mode: "monitor" }] } }),
-    edge(edgeT, "e-cabin", "Cabin", "unifi", false, now - 3 * HOUR - 12 * MIN, { unifi: {}, firewall: { interfaces: [], ack_wait_ms: 20 } }),
+    edge(edgeT, "e-office", "Office", true, now - 35_000, { firewall: { ack_wait_ms: 20, interfaces: [{ name: "eth0", mode: "monitor" }] } }),
+    edge(edgeT, "e-cabin", "Cabin", false, now - 3 * HOUR - 12 * MIN, { unifi: {}, firewall: { interfaces: [], ack_wait_ms: 20 } }),
   ];
 
   const profiles = [
@@ -274,14 +276,7 @@ export function seed(fixtures: Fixtures, now = Date.now(), consoleIcon?: string)
       trial_bundles: [],
       temporary_allows: { ...(profileT.temporary_allows ?? {}), self_service: true } as ProfileDef["temporary_allows"],
     }),
-    profile(profileT, { id: "guests", name: "Guests", block: ["block-common"], allow: [], trial_bundles: [], query_log: "blocked_and_problems", admitted_sources: ["192.168.50.0/24"] }),
-  ];
-
-  const clients: ClientDef[] = [
-    { name: "emma-tablet", macs: ["3c:22:fb:10:20:30"], source_ips: [], profile: "kids", tags: ["kids"], position: 0 },
-    { name: "kids-console", macs: ["7c:bb:8a:44:55:66"], source_ips: [], profile: "kids", tags: ["kids"], position: 1 },
-    { name: "office-printers", macs: [], source_ips: ["10.0.20.0/28"], profile: null, tags: ["office"], position: 2 },
-    { name: "guest-wifi", macs: [], source_ips: ["192.168.50.0/24"], profile: "guests", tags: [], position: 3 },
+    profile(profileT, { id: "guests", name: "Guests", block: ["block-common"], allow: [], trial_bundles: [], query_log: "blocked_and_problems" }),
   ];
 
   const feeds = [
@@ -316,18 +311,18 @@ export function seed(fixtures: Fixtures, now = Date.now(), consoleIcon?: string)
   ];
 
   const devices: SeenDevice[] = [
-    { key: "emma-tablet", mac: "3c:22:fb:10:20:30", macs: ["3c:22:fb:10:20:30"], addresses: ["192.168.1.140"], name: "emma-tablet", client: "emma-tablet", edge: "e-home", last_seen: iso(now - 4 * MIN), queries: 0, blocked: 0, configured: { reason: "none" } },
-    { key: "kids-console", mac: "7c:bb:8a:44:55:66", macs: ["7c:bb:8a:44:55:66"], addresses: ["192.168.1.150"], name: "kids-console", client: "kids-console", edge: "e-home", last_seen: iso(now - 50 * MIN), queries: 0, blocked: 0, configured: { reason: "none" } },
-    { key: "a4:83:e7:01:02:03", mac: "a4:83:e7:01:02:03", macs: ["a4:83:e7:01:02:03"], addresses: ["192.168.1.21"], name: null, dhcp_name: "living-room-tv", client: null, edge: "e-home", last_seen: iso(now - 2 * MIN), queries: 0, blocked: 0, configured: { reason: "none" } },
-    { key: "d2:5f:11:aa:bb:cc", mac: "d2:5f:11:aa:bb:cc", macs: ["d2:5f:11:aa:bb:cc"], addresses: ["192.168.1.77", "192.168.1.78"], name: null, client: null, edge: "e-home", last_seen: iso(now - 11 * MIN), queries: 0, blocked: 0, configured: { reason: "none" } },
-    { key: "10.0.20.5", mac: null, macs: [], addresses: ["10.0.20.5"], name: null, client: "office-printers", edge: "e-office", last_seen: iso(now - 26 * MIN), queries: 0, blocked: 0, configured: { reason: "none" } },
-    { key: "10.0.10.31", mac: null, macs: ["00:15:5d:0a:0b:0c"], addresses: ["10.0.10.31"], name: null, client: null, edge: "e-office", last_seen: iso(now - 90_000), queries: 0, blocked: 0, configured: { reason: "none" } },
-    { key: "192.168.50.23", mac: null, macs: [], addresses: ["192.168.50.23"], name: null, client: "guest-wifi", edge: "e-home", last_seen: iso(now - 6 * HOUR), queries: 0, blocked: 0, configured: { reason: "none" } },
-    { key: "192.168.7.12", mac: null, macs: [], addresses: ["192.168.7.12"], name: null, client: null, edge: "e-cabin", last_seen: iso(now - 3 * HOUR - 20 * MIN), queries: 0, blocked: 0, configured: { reason: "none" } },
+    { key: EMMA, mac: "3c:22:fb:10:20:30", macs: ["3c:22:fb:10:20:30"], addresses: ["192.168.1.140"], dhcp_name: "emma-tablet", edge: "e-home", last_seen: iso(now - 4 * MIN), queries: 0, blocked: 0 },
+    { key: KIDS, mac: "7c:bb:8a:44:55:66", macs: ["7c:bb:8a:44:55:66"], addresses: ["192.168.1.150"], dhcp_name: "kids-console", edge: "e-home", last_seen: iso(now - 50 * MIN), queries: 0, blocked: 0 },
+    { key: "a4:83:e7:01:02:03", mac: "a4:83:e7:01:02:03", macs: ["a4:83:e7:01:02:03"], addresses: ["192.168.1.21"], dhcp_name: "living-room-tv", edge: "e-home", last_seen: iso(now - 2 * MIN), queries: 0, blocked: 0 },
+    { key: "d2:5f:11:aa:bb:cc", mac: "d2:5f:11:aa:bb:cc", macs: ["d2:5f:11:aa:bb:cc"], addresses: ["192.168.1.77", "192.168.1.78"], edge: "e-home", last_seen: iso(now - 11 * MIN), queries: 0, blocked: 0 },
+    { key: "10.0.20.5", mac: null, macs: [], addresses: ["10.0.20.5"], edge: "e-office", last_seen: iso(now - 26 * MIN), queries: 0, blocked: 0 },
+    { key: "10.0.10.31", mac: null, macs: ["00:15:5d:0a:0b:0c"], addresses: ["10.0.10.31"], edge: "e-office", last_seen: iso(now - 90_000), queries: 0, blocked: 0 },
+    { key: "192.168.50.23", mac: null, macs: [], addresses: ["192.168.50.23"], edge: "e-home", last_seen: iso(now - 6 * HOUR), queries: 0, blocked: 0 },
+    { key: "192.168.7.12", mac: null, macs: [], addresses: ["192.168.7.12"], edge: "e-cabin", last_seen: iso(now - 3 * HOUR - 20 * MIN), queries: 0, blocked: 0 },
   ];
   const profileOf: Record<string, string> = {
-    "emma-tablet": "kids",
-    "kids-console": "kids",
+    [EMMA]: "kids",
+    [KIDS]: "kids",
     "192.168.50.23": "guests",
   };
 
@@ -446,7 +441,7 @@ export function seed(fixtures: Fixtures, now = Date.now(), consoleIcon?: string)
   // The offline edge missed the last change: core names it, the edge has not applied it.
   config["e-cabin"] = { id: hex("config:1"), namedAt: now - 2 * HOUR, activeAt: null };
 
-  const state: DemoState = { startedAt: now, fixtures, unifi: seedUniFi(devices, now, consoleIcon), edges, profiles, clients, bundles, feeds, devices, logs, alerts, defaultProfile: "default", config, configSeq: 1, extension: placeholderBuilds };
+  const state: DemoState = { startedAt: now, fixtures, unifi: seedUniFi(devices, now, consoleIcon), edges, profiles, bundles, feeds, devices, logs, alerts, config, configSeq: 1, extension: placeholderBuilds };
   attachLogWatcher(state);
   initInvestigate(state, now);
   return state;

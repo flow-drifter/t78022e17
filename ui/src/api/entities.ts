@@ -2,7 +2,6 @@
 import { client, request, unwrap } from "./http";
 import type {
   BundleDef,
-  ClientDef,
   FeedDef,
   FeedProviderDef,
   ForwardZoneDef,
@@ -19,7 +18,6 @@ import type {
 } from "./types";
 
 export interface EntityTypes {
-  clients: ClientDef;
   listeners: ListenerDef;
   profiles: ProfileDef;
   proxies: ProxyDef;
@@ -38,7 +36,6 @@ export type EntityKind = keyof EntityTypes;
 
 /** The OpenAPI component of each entity, for schema-driven forms. */
 export const ENTITY_SCHEMA: Record<EntityKind, string> = {
-  clients: "ClientDef",
   listeners: "ListenerDef",
   profiles: "ProfileDef",
   proxies: "ProxyDef",
@@ -54,7 +51,6 @@ export const ENTITY_SCHEMA: Record<EntityKind, string> = {
 };
 
 export const ENTITY_LABEL: Record<EntityKind, string> = {
-  clients: "client",
   listeners: "listener",
   profiles: "profile",
   proxies: "proxy",
@@ -69,11 +65,8 @@ export const ENTITY_LABEL: Record<EntityKind, string> = {
   "lookup-providers": "lookup provider",
 };
 
-/** The key an entity is addressed by in `/{kind}/{id}` (clients by name). */
-export function entityId<K extends EntityKind>(kind: K, e: EntityTypes[K]): string {
-  if (kind === "clients") return (e as ClientDef).name ?? "";
-  return (e as { id?: string }).id ?? "";
-}
+/** The key an entity is addressed by in `/{kind}/{id}`. */
+export const entityId = (e: EntityTypes[EntityKind]): string => e.id ?? "";
 
 /** Most pages fetched for one list (500 items each): bounded. */
 const MAX_PAGES = 40;
@@ -119,7 +112,7 @@ export async function createEntity<K extends EntityKind>(kind: K, body: EntityTy
 export interface SaveFlags {
   clear_cached_verdicts?: boolean;
   delete_unselected?: boolean;
-  /** Profiles and edges (#71): the resolved view's `revision` the body was composed from; clients (#266): the entry's `revision` as read. Core refuses the save (`409 intent_changed`) once the entity changed since. */
+  /** Profiles and edges (#71): the resolved view's `revision` the body was composed from. Core refuses the save (`409 intent_changed`) once the entity changed since. */
   base_revision?: string;
 }
 

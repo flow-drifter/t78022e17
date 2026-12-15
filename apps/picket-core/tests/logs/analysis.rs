@@ -815,6 +815,9 @@ async fn unchecked_cold_lookups_find_missed_blocks() {
     let mut miss = s.q("b-c", 2, now, "fine.example", "allow", Value::Null);
     miss["cold_unchecked"] = json!(["b-cold"]);
     miss["versions"]["bundles"]["b-cold"] = json!(short(&head));
+    for q in [&mut r, &mut miss] {
+        q["device_key"] = json!("addr:192.0.2.10");
+    }
     s.post(vec![r, miss]).await;
     // A temporarily unreadable shard must leave the records pending for the next analysis pass.
     let (_, _, published) = common::bundles::load(&s.c, &head);
@@ -1566,7 +1569,7 @@ async fn waterfall_batch_cost() {
     }
 }
 
-/// #729: a block an integrated edge logged raises `category_blocked` keyed on the device's
+/// #729: a block an edge logged raises `category_blocked` keyed on the device's
 /// edge-scoped key, so two devices behind one name stay apart; the alert carries the record's
 /// time (`answered_at`) and UniFi evidence for the original query link, and keeps the device's
 /// context at the record's time (its port and switch) after the topology history is purged. The
@@ -1719,7 +1722,7 @@ async fn retro_match_alerts_each_device_on_its_edge() {
     })
     .await;
     let then = Timestamp::now() - jiff::SignedDuration::from_mins(150);
-    // An integrated edge's record of `mac` from `addr`, its device named `tablet` on both.
+    // An edge's record of `mac` from `addr`, its device named `tablet` on both.
     let integrated = |seq: u64, mac: &str, addr: &str| {
         let mut r = s.q(
             "b-d",

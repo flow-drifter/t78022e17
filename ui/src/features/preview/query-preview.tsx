@@ -1,3 +1,4 @@
+import { assignmentReason } from "@/features/unifi/reasons";
 import * as React from "react";
 import { client, unwrap } from "@/api/http";
 import { useEdges } from "@/api/queries";
@@ -11,7 +12,7 @@ import { SafeText } from "@/components/patterns/text";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
-import { MATCH_ROLE, PROFILE_REASON, QUERY_PREVIEW_ADDRESS_FROM, QUERY_PREVIEW_MAC_FROM, QUERY_PREVIEW_CONFIRMATION, QUERY_PREVIEW_MATCH, QUERY_PREVIEW_OUTCOME, QUERY_PREVIEW_POLICY, QUERY_PREVIEW_STAGE, label } from "@/lib/terms";
+import { MATCH_ROLE, QUERY_PREVIEW_ADDRESS_FROM, QUERY_PREVIEW_MAC_FROM, QUERY_PREVIEW_CONFIRMATION, QUERY_PREVIEW_MATCH, QUERY_PREVIEW_OUTCOME, QUERY_PREVIEW_POLICY, QUERY_PREVIEW_STAGE, label } from "@/lib/terms";
 
 type Result = Preview["before"];
 type Change = components["schemas"]["ImpactBody"];
@@ -40,7 +41,7 @@ function ResultView({ result, title }: { result: Result; title: string }) {
   return <section aria-label={title} className="space-y-2 border-t pt-3 text-body">
     <h3 className="font-semibold">{title}: {label(QUERY_PREVIEW_OUTCOME, result.outcome)}</h3>
     <p>{label(QUERY_PREVIEW_POLICY, p.kind)} · {label(QUERY_PREVIEW_CONFIRMATION, p.confirmation)}{!p.online && " · Edge offline"}</p>
-    <p>Profile: {["unknown_address", "unifi_assignment"].includes(result.selection.reason) ? label(PROFILE_REASON, result.selection.reason) : <><SafeText>{result.selection.profile ?? "No profile admits this device"}</SafeText> · {label(PROFILE_REASON, result.selection.reason)}</>}</p>
+    <p>Profile: <SafeText>{result.selection.profile ?? (result.outcome === "unknown" ? "Unknown" : "None: refused")}</SafeText> · <SafeText>{assignmentReason(result.selection.reason)}</SafeText></p>
     <p className="break-all text-small">Core serves configuration <SafeText mono>{p.serving_configuration}</SafeText>. Edge last reported <SafeText mono>{p.applied_configuration ?? "none"}</SafeText>.</p>
     {result.winning_rule && <div><p className="font-medium">Deciding rule</p><Stage value={result.winning_rule} /></div>}
     <details><summary className="cursor-pointer">Policy versions and matcher trace</summary>
@@ -102,7 +103,7 @@ export function QueryPreview({ device = "", edge = "", address = "", profile, pr
   const field = (key: "device" | "address" | "name" | "qtype" | "head", text: string, help?: string) => <Field {...form.field(key)} label={text} help={help}>{(control) => <Input {...control} value={v[key]} onChange={(e) => { form.set(key, e.target.value); setResult(); }} />}</Field>;
   const controls = <>
     <Button type="button" variant="outline" className={compact ? undefined : "mt-2"} onClick={() => { setResult(); setOpen(true); }}>Preview a query</Button>
-    <DetailSheet open={open} onClose={() => setOpen(false)} title="Preview a query" description={profile ? `Through profile ${profile}'s listener endpoint. Source admission still applies.` : "Using the profile chosen for a plain request from the device."}>
+    <DetailSheet open={open} onClose={() => setOpen(false)} title="Preview a query" description={profile ? `Through profile ${profile}'s listener endpoint, where the device's assignment permits it.` : "Using the profile chosen for a plain request from the device."}>
       <FormShell form={form} purpose="preview" label="Preview a query" labels={{ edge: "Edge", device: "Device", name: "Name", qtype: "Query type", head: "Bundle version", sample: "Sample answer" }} saveLabel="Preview query" savingLabel="Evaluating…">
         <FieldGrid>
           <Field {...form.field("edge")} label="Edge">
@@ -110,7 +111,7 @@ export function QueryPreview({ device = "", edge = "", address = "", profile, pr
               options={(edges.data ?? []).flatMap(e => e.id ? [{ value: e.id, label: e.name || e.id }] : [])}
               onChange={edgeId => { form.set("edge", edgeId ?? ""); setResult(); }} />}
           </Field>
-          {field("device", "Device", "Client name, MAC or source IP address.")}
+          {field("device", "Device", "MAC or source IP address.")}
           {field("address", "Source address", "Optional when the device is an IP address; otherwise use its address on this edge.")}
           {field("name", "Name")}{field("qtype", "Query type")}
           <Field label="Compare with">

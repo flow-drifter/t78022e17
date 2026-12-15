@@ -345,7 +345,7 @@ pub async fn overlay_edges(cx: &BuildCx, bundle: &str) -> Result<Vec<OverlayEdge
         };
         let others: Vec<(String, String)> =
             served.into_iter().filter(|(b, _)| b.as_str() != bundle).collect();
-        let budget = u64::from(edge.settings.overlay_budget(edge.platform)).saturating_mul(MIB);
+        let budget = u64::from(edge.settings.overlay_budget_mib).saturating_mul(MIB);
         named.push((id.clone(), budget, others));
     }
     if named.is_empty() {

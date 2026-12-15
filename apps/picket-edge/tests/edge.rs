@@ -24,7 +24,6 @@ const T: Duration = Duration::from_secs(10);
 
 fn tuning(d: &Dirs) -> Tuning {
     let mut t = Tuning {
-        platform: Some(picket_edge::paths::HostPlatform::Debian),
         clock: Some(picket_edge::clock::Clock::fixed(true)),
         update_result: Some(d.result.clone()),
         service: Some(false),
@@ -32,6 +31,7 @@ fn tuning(d: &Dirs) -> Tuning {
         import_every: Duration::from_millis(200),
         ..Default::default()
     };
+    picket_edge::testkit::simulate(&mut t);
     t.session.heartbeat = Duration::from_millis(200);
     t.session.backoff_min = Duration::from_millis(50);
     t.session.backoff_max = Duration::from_millis(200);
@@ -103,9 +103,9 @@ impl RequestHandler for CountingHandler {
 
 fn config_doc(cache_mib: u32, flush_dns: Option<&str>, extra: serde_json::Value) -> serde_json::Value {
     let mut v = json!({
-        "edge": {"id": "e-01", "name": "test-edge", "platform": "debian"},
+        "edge": {"id": "e-01", "name": "test-edge"},
         "listeners": [{"id": "lan-dns", "proto": "dns", "bind": "127.0.0.1:0"}],
-        "default_profile": "default",
+        "lan": "default",
         "profiles": {"default": {}},
         "cache": {"size_mib": cache_mib},
         "logging": {"spool_after_s": 1, "batch_max": 1000},
@@ -184,7 +184,6 @@ async fn session_hello_welcome_heartbeats_and_changed() {
     );
     let h = core.with(|s| s.hellos[0].clone());
     assert_eq!(h.edge_version, picket_api::VERSION);
-    assert_eq!(h.platform, "debian");
     assert_eq!(h.boot, edge.boot);
     assert_eq!(h.starts, 1, "first start since a session");
     assert_eq!(h.allowed_binds, vec!["127.0.0.1:0"]);
@@ -201,7 +200,7 @@ async fn session_hello_welcome_heartbeats_and_changed() {
     // Welcome: connected, starts reset, the config object fetched without If-None-Match.
     assert!(wait_until(T, || edge.session.load().state == CoreState::Connected).await);
     assert!(wait_until(T, || edge.state.get().starts == 0).await);
-    assert!(wait_until(T, || edge.active().object_id.as_deref() == Some(id.as_str())).await);
+    assert!(wait_until(T, || crate::support::live(&edge, id.as_str())).await);
     assert_eq!(core.with(|s| s.fetches[0].clone()), None);
     assert_eq!(edge.session.load().core_version.as_deref(), Some("0.1.0"));
 
@@ -256,7 +255,7 @@ async fn session_hello_welcome_heartbeats_and_changed() {
     // A config change outside the runtime fields: activated, stored, reported.
     let id2 = core.set_config(&config_doc(16, None, json!({})));
     core.changed(&id2);
-    assert!(wait_until(T, || edge.active().object_id.as_deref() == Some(id2.as_str())).await);
+    assert!(wait_until(T, || crate::support::live(&edge, id2.as_str())).await);
     // The swap comes first; the config file, state.json and the event follow it.
     let config2 = core.config_id();
     let short2 = picket_api::ids::short_id(&config2).to_owned();
@@ -475,7 +474,7 @@ async fn starts_from_state_json_while_core_is_down() {
     write_edge_json(&d.config, Some(&core), json!({}));
     let id = core.set_config(&config_doc(12, None, json!({})));
     let r = start(&d, tuning(&d), |_| {}).await;
-    assert!(wait_until(T, || r.edge.active().object_id.as_deref() == Some(id.as_str())).await);
+    assert!(wait_until(T, || crate::support::live(&r.edge, id.as_str())).await);
     let hash = r.edge.active().config_hash.clone().unwrap();
     assert!(
         wait_until(T, || r
@@ -662,7 +661,7 @@ async fn bundles_wait_and_bad_objects_leave_the_active_config_running() {
     let id = core.set_config(&config_doc(8, None, json!({})));
     let r = start(&d, tuning(&d), |_| {}).await;
     let edge = Arc::clone(&r.edge);
-    assert!(wait_until(T, || edge.active().object_id.as_deref() == Some(id.as_str())).await);
+    assert!(wait_until(T, || crate::support::live(&edge, id.as_str())).await);
     // An object naming a bundle can't go live in this build: activation_failed, retried.
     let b = core.set_config(&config_doc(
         8,
@@ -715,7 +714,7 @@ async fn requests_and_secrets_never_wait_on_the_config() {
     let id = core.set_config(&config_doc(8, None, json!({})));
     let r = start(&d, tuning(&d), |_| {}).await;
     let edge = Arc::clone(&r.edge);
-    assert!(wait_until(T, || edge.active().object_id.as_deref() == Some(id.as_str())).await);
+    assert!(wait_until(T, || crate::support::live(&edge, id.as_str())).await);
     assert!(
         wait_until(T, || core.edge_secrets_key().is_some()).await,
         "the key is reported"
@@ -1374,8 +1373,7 @@ async fn a_unifi_edge_uses_the_ssd_install_recorded() {
         if recorded {
             std::fs::write(d.data.join("ssd-id"), "0123456789abcdef0123456789abcdef\n").unwrap();
         }
-        let mut t = tuning(&d);
-        t.platform = Some(picket_edge::paths::HostPlatform::Unifi);
+        let t = tuning(&d);
         let r = start(&d, t, |_| {}).await;
         let unavailable = || {
             let held = r.edge.conditions.snapshot();
@@ -1413,7 +1411,6 @@ async fn firmware_self_check_holds_its_condition_across_restarts() {
     std::fs::write(&fw, "UCGF.ipq9574.v6.0.17.1\n").unwrap();
     let mk = |d: &Dirs| {
         let mut t = tuning(d);
-        t.platform = Some(picket_edge::paths::HostPlatform::Unifi);
         t.firmware_file = fw.clone();
         t.firmware.window = Duration::from_millis(100);
         t.firmware.during = Duration::from_millis(20);
@@ -1636,10 +1633,10 @@ async fn the_config_object_is_fetched_periodically_without_changed() {
     let mut t = tuning(&d);
     t.convergence.every = Duration::from_millis(300);
     let r = start(&d, t, |_| {}).await;
-    assert!(wait_until(T, || r.edge.active().object_id.as_deref() == Some(id1.as_str())).await);
+    assert!(wait_until(T, || crate::support::live(&r.edge, id1.as_str())).await);
     // No `changed`: the periodic fetch (every 60 s in production) picks the new object up.
     let id2 = core.set_config(&config_doc(9, None, json!({})));
-    assert!(wait_until(T, || r.edge.active().object_id.as_deref() == Some(id2.as_str())).await);
+    assert!(wait_until(T, || crate::support::live(&r.edge, id2.as_str())).await);
     r.shutdown().await;
 }
 
@@ -1765,7 +1762,6 @@ async fn firmware_self_check_needs_bound_listeners_and_fails_a_hung_check() {
     std::fs::write(&fw, "UCGF.ipq9574.v6.0.17.1\n").unwrap();
     let mk = |d: &Dirs| {
         let mut t = tuning(d);
-        t.platform = Some(picket_edge::paths::HostPlatform::Unifi);
         t.firmware_file = fw.clone();
         t.firmware.window = Duration::from_millis(50);
         t.firmware.during = Duration::from_millis(20);

@@ -666,7 +666,7 @@ function ListenerForm({ saved, startEdge, onSaved, onDeleted }: { saved?: Listen
             saved && (saved.edges ?? []).some((e) => !v.edges.includes(e)) && "An edge it is removed from closes it once it applies the change.",
             problems.length > 0 && `As it is, it would not work on ${problems.map((c) => c.name).join(", ")} (see above). It can still be saved: an interface or address may be planned.`,
             partly.length > 0 && "On " + partly.map((c) => c.name).join(", ") + " only some of the networks chosen exist (see above): it accepts queries from those there. The names apply on every edge it is on.",
-            "A listener gives no profile by itself: the device's client entry, the DNS-over-HTTPS path or DNS-over-TLS name it used, or the default profile decides.",
+            "A listener gives no profile by itself: the DNS-over-HTTPS path or DNS-over-TLS name a device used, or the profile assigned to its group or network, decides.",
             v.edges.length > 0 && "Edges open it once they apply the change; an offline edge follows when it reconnects. This page then shows what each edge reported.",
           ]}
         />
@@ -764,7 +764,7 @@ export function ListenerPage() {
             </PairBadges>
           )
         }
-        description="An address and port on which its edges answer DNS queries. It gives no profile by itself: the client list, the path or name a device used, or the default profile decides."
+        description="An address and port on which its edges answer DNS queries. It gives no profile by itself: the path or name a device used, or the profile assigned to its group or network, decides."
       />
       <ConfigRollout followKey={listenerFollowKey(listenerId)} title="This listener's way to the edges" />
       {l && (

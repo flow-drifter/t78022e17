@@ -41,7 +41,6 @@ fn dirs() -> Dirs {
 
 fn tuning(d: &Dirs) -> Tuning {
     let mut t = Tuning {
-        platform: Some(picket_edge::paths::HostPlatform::Debian),
         clock: Some(picket_edge::clock::Clock::fixed(true)),
         update_result: Some(d.result.clone()),
         service: Some(false),
@@ -49,6 +48,7 @@ fn tuning(d: &Dirs) -> Tuning {
         import_every: Duration::from_millis(200),
         ..Default::default()
     };
+    picket_edge::testkit::simulate(&mut t);
     t.session.heartbeat = Duration::from_millis(300);
     t.session.backoff_min = Duration::from_millis(50);
     t.session.backoff_max = Duration::from_millis(300);
@@ -195,8 +195,8 @@ async fn the_real_edge_converges_reports_and_ships_logs() {
     c.state
         .config
         .apply(
-            EntityKind::Client,
-            Op::Create(json!({"name": "office-pc", "macs": ["aa:bb:cc:dd:ee:01"]})),
+            EntityKind::Profile,
+            Op::Create(json!({"id": "office", "name": "Office"})),
             Actor::cli(),
             None,
         )
@@ -215,9 +215,8 @@ async fn the_real_edge_converges_reports_and_ships_logs() {
             .config
             .as_ref()
             .unwrap()
-            .clients
-            .iter()
-            .any(|cl| cl.name == "office-pc")
+            .profiles
+            .contains_key("office")
     );
 
     // A flush request: applied by the edge, acknowledged in its heartbeats.
@@ -498,6 +497,11 @@ async fn the_real_edge_activates_a_bundle_and_blocks_a_name() {
         .await,
         "the edge runs block-common {h1} with its listener up: versions {:?}",
         edge.active().versions
+    );
+    let _controller = common::unifi::assign_simulated(&c, &id, "default").await;
+    assert!(
+        eventually(|| async { edge.assignment.held().is_some() }).await,
+        "the edge holds its assignment"
     );
     let addr = edge.dns.listeners.local_addrs("lan-dns")[0];
     assert!(

@@ -129,15 +129,10 @@ Edge ◀──serves── Listener        Edge ◀──applies── published
   (`Bundle | block-common` on a feed; `Profile | kids` on a bundle), with the role
   (`block`, `allow`, `trial`, `safety check`, `lookup scope`). From A-6; computed in the UI until
   then.
-- A **device** page states its protection as a sentence: "By the current configuration it gets
-  the profile **kids** because the client entry *kids-tablet*, which lists its MAC address,
-  assigns it." The three possible reasons (listener endpoint, client, default) are always named
-  (A-4). The sentence is core's: the device's own `configured` (`GET /devices/{key}`, from all its
-  retained records), or that of `GET /devices/{key}/protection` when none is retained. Beside it, what its records show: each profile its queries got, with
-  how the edge chose it (`selected`; "not recorded" for an older edge or partition), and a
-  difference from the configuration with the cause the records give (a listener endpoint that
-  names its own profile) or "changed since, or not applied yet". `clientEntryFor` stays only
-  for what core cannot know: which devices an unsaved client entry would name.
+- A **device** page shows what its records say of its protection (`GET /devices/{key}/protection`):
+  each profile its queries got, with how the edge chose it (`selected`). It links to where a
+  profile is assigned: Networks, Client Devices and UniFi Devices. It never works out what a
+  device would get now.
 - A **bundle** page states its purpose and reach: "Blocks for 2 profiles · 14 devices seen in the
   last 72 h", and its delivery as a status chain (§6.4).
 - **Safety checks** and **traffic alerts** are never on the same screen without their origin:
@@ -169,9 +164,8 @@ Rules:
 | `/alerts`, `/alerts/$alertId` | Alerts (`?tab=` Traffic, Lists, System health; on an alert `?copy=` opens an evidence copy) | Investigate |
 | `/temporary-allows` | Temporary allows (`?edge=` one edge's) | Investigate |
 | `/check` | Check a name (`?name=&qtype=&profile=&client=&address=`; A-16) | Investigate |
-| `/devices` | Devices (tabs: Seen devices, Clients) | Protect |
+| `/devices` | Seen devices | Protect |
 | `/devices/$deviceKey` | Device | Protect |
-| `/clients/$clientName` | Client entry | Protect |
 | `/profiles`, `/profiles/$profileId` | Profiles | Protect |
 | `/profiles/$profileId/devices` | A profile's devices and activity | Protect |
 | `/profiles/$profileId/trials/$bundleId` | Trial results | Protect |
@@ -191,15 +185,13 @@ Rules:
 | `/settings` | Settings (tabs: Identity, Access, Retention, Alerts, Audits, Downloads and lookups, Edges; apart from the form: Password, Backup and restore) | System |
 | `/history` | The change journal for every object (A-32) | System |
 | `/browser-extension` | | System |
-| `/new/<kind>` | Create: `/new/profile`, `/new/client`, `/new/bundle` (`?purpose=`), `/new/feed` (`?start=manual\|import`), `/new/feed-provider` (`?start=preset\|url\|module`), `/new/lookup-provider`, `/new/network` today; `listener`, `edge`, `upstream`, … as their areas land. Each is its own route, declared by the area that owns the kind. | owner of the kind |
+| `/new/<kind>` | Create: `/new/profile`, `/new/bundle` (`?purpose=`), `/new/feed` (`?start=manual\|import`), `/new/feed-provider` (`?start=preset\|url\|module`), `/new/lookup-provider`, `/new/network` today; `listener`, `edge`, `upstream`, … as their areas land. Each is its own route, declared by the area that owns the kind. | owner of the kind |
 
 Rows without a page yet (`/system/queues`, `/system/logs`) are reserved names, not routes.
 
 Redirects kept for old links: `/query-log` → `/queries` (with its `window` and `qname`
-read into the new names), `/clients` → `/devices`,
-`/profiles/$id/trial/$bundle` → `…/trials/…`. Not kept: `/clients/device…` and
-`/clients/profile/…` of the previous round, because a fixed segment under `/clients/` would hide
-the client entries named "device" and "profile". Old pages keep their current paths until their
+read into the new names),
+`/profiles/$id/trial/$bundle` → `…/trials/…`. Old pages keep their current paths until their
 area replaces them; `window=` is still read where `range=` is expected.
 
 **Routes are typed.** Each area declares its routes in `src/routes/<area>.tsx` with `page()` and
@@ -589,8 +581,7 @@ tabs:
   done under a draft it would read as a change made elsewhere, and saving the draft over it
   would put the old lists back.
 
-**Typed inputs** (`patterns/inputs.tsx`): address and range lists, MAC lists (any common
-spelling is normalised), a duration as a number with a unit, a schedule as presets or a cron
+**Typed inputs** (`patterns/inputs.tsx`): address and range lists, a duration as a number with a unit, a schedule as presets or a cron
 expression with its next run in words. Free text remains where the domain needs it.
 
 ### 6.9 Change impact (`patterns/impact.tsx`)
@@ -603,11 +594,10 @@ the consumers first, and says when they could not be read instead of claiming th
 After saving, §6.4 and §6.13 take over. What the consumers are comes from the feature until A-6
 serves references.
 
-A profile's reach (`features/profiles/data.ts` `useReach`) is the client entries that assign it,
-whether it is the default, and the devices seen recently that core says get it by the client
-list or the default (`configured`). The devices that chose it by its DoH URL or DoT name in the
-last 24 h are core's count from their records (`GET /profiles/{id}/reach`, A-4), stated in every
-statement of reach ("could not be counted" when the read failed); the endpoints themselves are
+A profile's reach (`features/profiles/data.ts` `useReach`) is core's count of the devices whose
+queries got it in the last 24 h, and of those that named it in a DoH URL or DoT name
+(`GET /profiles/{id}/reach`), stated in every statement of reach ("could not be counted" when the
+read failed); the endpoints themselves are
 listed on the profile's Overview. A protection change is put in
 words from the saved value and the draft by one function (`changeLines` in
 `features/profiles/model.ts`): what starts to block after Save, what a changed block order
@@ -1017,7 +1007,7 @@ the demo's alerts, edges and secrets as core does, so its counts are the Alerts 
 now so a narrow time window has lines; an export is refused. `demo/connections.ts` holds the
 forward zones, proxies and SQS queues, which are read only. A configuration save answers with its
 `effects`, and the edges' statuses with the revision they run, so the rollout panel follows it to
-the online edges; `POST /config/impact` is answered for the client and default profile forms only.
+the online edges.
 `test:layout` opens every page against the demo and fails when a read is refused.
 
 **Dependencies.** None added. The demo server uses Node built-ins and Vite's plugin hooks;
@@ -1141,14 +1131,7 @@ keeps `useWindowState` for the old pages that still import it).
 `routes/temporary-allows.tsx`, `routes/dnssec.tsx`. The old `pages/alerts.tsx`,
 `pages/temporary-allows.tsx` and `pages/dnssec.tsx` are gone.
 
-- **A query record** (§6.11) adds to what the Foundation built: *Why this profile* (which
-  profile the client list gives the record's source today, chosen in the edge's own order: the
-  client entry that lists the device's MAC, then the entries whose ranges hold the address, the
-  most specific first, then the default; an entry whose profile is missing or does not admit the
-  device is passed over and listed with why; `chooser.ts`). A record does not name the listener
-  endpoint it came in by, so an endpoint that names its own profile is not part of this; when the
-  profile differs from the record's, the panel names that among the possible causes for a query
-  over DoH or DoT. *Since then* lists the bundles the
+- **A query record** (§6.11) adds to what the Foundation built: *Since then* lists the bundles the
   record's profile uses now, each recorded version against that bundle's head: the same, built
   again since, or "the edge was using an older version than core had built then" when core's
   build is older than the record; then the profile's changes among the newest journal rows, with

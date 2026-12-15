@@ -1,6 +1,6 @@
 //! DNS redirection and destination access per UniFi network (#729).
 //!
-//! An integrated edge's settings name each UniFi network by its controller id
+//! The edge's settings name each UniFi network by its controller id
 //! ([`NetworkPolicy`]) and say, independently:
 //!
 //! - **DNS redirection** ([`RedirectMode`]): `off`, `check` (the edge's helper verifies that every
@@ -13,7 +13,7 @@
 //!
 //! Every field defaults to off: a network nobody configured is left to UniFi.
 //!
-//! Status flows two ways. The integrated edge reports each network's families
+//! Status flows two ways. The edge reports each network's families
 //! ([`NetworkStatus`], heartbeat `unifi_networks`): the interface that carries it (verified
 //! local ingress, never a controller location), what its helper proved of DNS interception and
 //! destination enforcement, and the listener a redirect must reach. Core turns that listener into
@@ -70,7 +70,7 @@ pub enum Ipv6Dns {
     Redirect,
 }
 
-/// One UniFi network's DNS redirection and destination access on an integrated edge.
+/// One UniFi network's DNS redirection and destination access on an edge.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct NetworkPolicy {
@@ -149,7 +149,7 @@ impl Family {
 }
 
 // ---------------------------------------------------------------------------------------------
-// The integrated edge's report (heartbeat `unifi_networks`)
+// The edge's report (heartbeat `unifi_networks`)
 
 /// How one family of a network's DNS is intercepted, as the edge's helper proved it on its last
 /// pass.
@@ -187,7 +187,7 @@ pub enum DestinationState {
     Unavailable,
 }
 
-/// One family of one network on an integrated edge.
+/// One family of one network on an edge.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(default)]
 pub struct FamilyStatus {
@@ -206,7 +206,7 @@ pub struct FamilyStatus {
     pub destination_reason: Option<String>,
 }
 
-/// One network policy of an integrated edge, as the edge applies it.
+/// One network policy of an edge, as the edge applies it.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(default)]
 pub struct NetworkStatus {
@@ -227,31 +227,31 @@ pub struct NetworkStatus {
 }
 
 // ---------------------------------------------------------------------------------------------
-// An integrated edge's controller NAT work: core → edge (`requests.controller_nat`,
+// The edge's controller NAT work: core → edge (`requests.controller_nat`,
 // `requests.controller_nat_rules`), answered in `applied.controller_nat` and
 // `applied.controller_nat_rules`
 
-/// One NAT rule core asks an integrated edge to keep on its controller (`manage`) or to look for (`check`).
+/// One NAT rule core asks an edge to keep on its controller (`manage`) or to look for (`check`).
 /// Nothing is removed because an intent is missing: core asks for each removal explicitly
 /// ([`NatRule::remove`]), so a manifest that is cut short or out of date never removes a rule.
-/// Core keeps listing a policy's intents while the integrated edge is unreachable, so an outage
+/// Core keeps listing a policy's intents while the edge is unreachable, so an outage
 /// leaves the redirect in place and queries fail closed.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct NatIntent {
-    /// Stable per integrated edge, network and family ([`nat_key`]); compares for
+    /// Stable per edge, network and family ([`nat_key`]); compares for
     /// equality only.
     pub key: String,
     /// The controller generation core made the intent under. The edge acts on it only while its
     /// config is of the same generation.
     pub generation: String,
-    /// The integrated edge whose network it is.
+    /// The edge whose network it is.
     pub edge: String,
     /// The network's `_id`: the rule's ingress.
     pub network: String,
     pub family: Family,
     /// `check` or `manage`.
     pub mode: RedirectMode,
-    /// Where port-53 traffic goes: the listener the integrated edge proved under this
+    /// Where port-53 traffic goes: the listener the edge proved under this
     /// generation, at one of the network's gateway addresses in the edge's latest read. `None`
     /// while there is none: a rule Picket owns stays as it is, and none is created.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -307,7 +307,7 @@ pub struct NatRule {
     pub key: String,
     /// The controller generation that last proved it.
     pub generation: String,
-    /// The integrated edge, network and family of its intent.
+    /// The edge, network and family of its intent.
     pub edge: String,
     pub network: String,
     pub family: Family,
@@ -343,8 +343,6 @@ pub enum NatState {
     Conflict,
     /// The key's role is read-only: nothing was written.
     ReadOnly,
-    /// Controller writes are off in Picket: nothing was written.
-    WritesDisabled,
     /// The controller has no NAT endpoint this release can read.
     Unsupported,
     /// No target yet (no proven listener): nothing created, an owned rule left as it is.

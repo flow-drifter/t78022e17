@@ -336,12 +336,11 @@ fn load_parts(conn: &Connection, only: Option<EntityKind>) -> Result<Model> {
     };
 
     if want(EntityKind::Edge) {
-        let mut st = conn.prepare(
-            "SELECT id, name, key_sha256, platform, settings_json, created_at, intent_json FROM edges",
-        )?;
+        let mut st =
+            conn.prepare("SELECT id, name, key_sha256, settings_json, created_at, intent_json FROM edges")?;
         let rows = st.query_map([], |r| {
-            let raw: Option<String> = r.get(4)?;
-            let intent: Option<String> = r.get(6)?;
+            let raw: Option<String> = r.get(3)?;
+            let intent: Option<String> = r.get(5)?;
             // A row with no recorded intent adopts what its settings hold, as written there (an
             // explicit `query_waterfall: false` included).
             let adopted = intent
@@ -353,15 +352,14 @@ fn load_parts(conn: &Connection, only: Option<EntityKind>) -> Result<Model> {
                 id: r.get(0)?,
                 name: r.get(1)?,
                 key: r.get(2)?,
-                platform: parse_enum(&r.get::<_, String>(3)?),
                 settings: json("edge settings", raw),
-                created_at: r.get(5)?,
+                created_at: r.get(4)?,
                 stored: object_intent(intent).or(adopted),
             })
         })?;
         for e in rows {
-            // Live defaults (#71): resolved again from its intent with this release's defaults
-            // and its platform's. The log retention is core's, as every edge's config has it.
+            // Live defaults (#71): resolved again from its intent with this release's defaults.
+            // The log retention is core's, as every edge's config has it.
             let mut e = super::edge_live::refreshed(e?);
             e.settings.logging.retention_h = crate::edges::render::log_retention_h(&m.settings);
             m.edges.insert(e.id.clone(), e);
@@ -399,26 +397,6 @@ fn load_parts(conn: &Connection, only: Option<EntityKind>) -> Result<Model> {
             let mut l = l?;
             l.edges = assign.remove(&l.id).unwrap_or_default();
             m.listeners.insert(l.id.clone(), l);
-        }
-    }
-
-    if want(EntityKind::Client) {
-        let mut st = conn.prepare(
-            "SELECT name, position, macs_json, source_ips_json, profile, tags_json FROM clients ORDER BY position, name",
-        )?;
-        let rows = st.query_map([], |r| {
-            Ok(ClientDef {
-                name: r.get(0)?,
-                position: u32::try_from(r.get::<_, i64>(1)?).ok(),
-                macs: json("client macs", r.get(2)?),
-                source_ips: json("client source_ips", r.get(3)?),
-                profile: r.get(4)?,
-                tags: json("client tags", r.get(5)?),
-                revision: None,
-            })
-        })?;
-        for c in rows {
-            m.clients.push(c?);
         }
     }
 
@@ -757,15 +735,14 @@ fn load_parts(conn: &Connection, only: Option<EntityKind>) -> Result<Model> {
 pub fn write_edge(tx: &Transaction<'_>, e: &EdgeDef) -> Result<()> {
     crate::unifi::nat::retain_approvals(tx, e)?;
     tx.execute(
-        "INSERT INTO edges(id, name, key_sha256, platform, settings_json, created_at, intent_json) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+        "INSERT INTO edges(id, name, key_sha256, settings_json, created_at, intent_json) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
          ON CONFLICT(id) DO UPDATE SET name = excluded.name, key_sha256 = excluded.key_sha256,
-            platform = excluded.platform, settings_json = excluded.settings_json,
+            settings_json = excluded.settings_json,
             intent_json = excluded.intent_json",
         params![
             e.id,
             e.name,
             e.key,
-            enum_str(&e.platform),
             to_json(&e.settings)?,
             e.created_at,
             intent_text(&e.stored, || super::edge_live::stored_of(e))?
@@ -808,28 +785,6 @@ pub fn write_listener(tx: &Transaction<'_>, l: &ListenerDef) -> Result<()> {
             params![l.id, e],
         )?;
     }
-    Ok(())
-}
-
-pub fn write_client(tx: &Transaction<'_>, c: &ClientDef) -> Result<()> {
-    let macs: Vec<String> = c
-        .macs
-        .iter()
-        .map(|m| crate::net::normalize_mac(m).unwrap_or_else(|| m.clone()))
-        .collect();
-    tx.execute(
-        "INSERT INTO clients(name, position, macs_json, source_ips_json, profile, tags_json) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
-         ON CONFLICT(name) DO UPDATE SET position = excluded.position, macs_json = excluded.macs_json,
-            source_ips_json = excluded.source_ips_json, profile = excluded.profile, tags_json = excluded.tags_json",
-        params![
-            c.name,
-            i64::from(c.position.unwrap_or(0)),
-            to_json(&macs)?,
-            to_json(&c.source_ips)?,
-            c.profile,
-            to_json(&c.tags)?
-        ],
-    )?;
     Ok(())
 }
 
@@ -1213,13 +1168,6 @@ pub fn for_ui(kind: EntityKind, mut v: Value) -> Value {
             *x = super::credentials::mask(x);
         }
     }
-    // A client entry's revision, for a save conditional on this read (#266).
-    if kind == EntityKind::Client {
-        let r = super::layers::revision_hex(super::change::client_revision(&v));
-        if let Some(o) = v.as_object_mut() {
-            o.insert("revision".into(), Value::String(r));
-        }
-    }
     // A trust store's certificates as parsed (subject, issuer, validity), for the UI.
     if kind == EntityKind::TrustStore
         && let Some(pem) = v.get("pem").and_then(Value::as_str)
@@ -1248,36 +1196,6 @@ pub fn check(before: &Model, after: &Model, now: jiff::Timestamp) -> CoreResult<
     } else {
         Err(CoreError::Validation(new))
     }
-}
-
-/// Moves clients into the given order (every client named once).
-pub fn reorder_clients(
-    tx: &Transaction<'_>,
-    now: jiff::Timestamp,
-    names: &[String],
-    actor: &Actor,
-) -> CoreResult<()> {
-    let before = load_model(tx)?;
-    let mut current: Vec<&str> = before.clients.iter().map(|c| c.name.as_str()).collect();
-    let mut wanted: Vec<&str> = names.iter().map(String::as_str).collect();
-    current.sort_unstable();
-    wanted.sort_unstable();
-    if current != wanted {
-        return Err(invalid("the order must name every client exactly once"));
-    }
-    for (i, n) in names.iter().enumerate() {
-        tx.execute("UPDATE clients SET position = ?1 WHERE name = ?2", params![i, n])?;
-    }
-    journal::record(
-        tx,
-        now,
-        actor.ip.as_deref(),
-        &actor.source,
-        EntityKind::Client,
-        "*",
-        &serde_json::json!({"op": "reorder", "order": names}),
-    )?;
-    Ok(())
 }
 
 /// The error code (`409`) of a settings write based on settings that changed since they were
@@ -1489,8 +1407,7 @@ pub fn delete_secret(
     Ok(())
 }
 
-/// Lists entity values of `kind` as the UI API returns them ([`for_ui`]), in id order (clients
-/// in position order).
+/// Lists entity values of `kind` as the UI API returns them ([`for_ui`]), in id order.
 pub fn list_values(m: &Model, kind: EntityKind) -> Vec<(String, Value)> {
     entity_values(m, kind)
         .into_iter()
@@ -1507,11 +1424,6 @@ fn entity_values(m: &Model, kind: EntityKind) -> Vec<(String, Value)> {
     match kind {
         EntityKind::Edge => vals(&m.edges),
         EntityKind::Listener => vals(&m.listeners),
-        EntityKind::Client => m
-            .clients
-            .iter()
-            .filter_map(|c| serde_json::to_value(c).ok().map(|v| (c.name.clone(), v)))
-            .collect(),
         EntityKind::Profile => vals(&m.profiles),
         EntityKind::Upstream => vals(&m.upstreams),
         EntityKind::Proxy => vals(&m.proxies),

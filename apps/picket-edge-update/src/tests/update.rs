@@ -5,7 +5,6 @@ use std::path::Path;
 
 use super::{after, mode, mutating};
 use crate::api::{Outcome, stage};
-use crate::platform::Platform;
 use crate::system::System;
 use crate::testing::{Ready, World};
 use crate::units::{ACCOUNTS, EDGE, HELPER, UPDATE_PATH, UPDATE_SERVICE};
@@ -16,7 +15,7 @@ type Setup = Box<dyn Fn(&World)>;
 
 /// A UniFi gateway with 1.4.0 installed.
 fn installed() -> World {
-    let w = World::new(Platform::Unifi);
+    let w = World::new();
     w.install("1.4.0", false).unwrap();
     w.sys.clear_calls();
     w
@@ -87,11 +86,7 @@ fn success() {
     }
     assert!(!w.snapshot_exists());
     assert!(!w.pending_path().exists());
-    assert!(
-        w.sys
-            .calls()
-            .contains(&"units 1.5.0 --platform unifi".to_string())
-    );
+    assert!(w.sys.calls().contains(&"units 1.5.0".to_string()));
     // Unit files unchanged: the helper, then the edge.
     assert_eq!(
         mutating(&w.sys.calls()),
@@ -113,22 +108,6 @@ fn success() {
     w.pending("1.6.0", None, false);
     assert_eq!(result(w.update()).outcome, Outcome::Ok);
     assert_eq!(w.version_dirs(), ["1.5.0", "1.6.0"]);
-}
-
-#[test]
-fn debian_success() {
-    let w = World::new(Platform::Debian);
-    w.install("1.4.0", false).unwrap();
-    w.release("1.5.0", None);
-    w.pending("1.5.0", None, false);
-    let r = result(w.update());
-    assert_eq!(r.outcome, Outcome::Ok, "{r:?}");
-    assert_eq!(w.current().as_deref(), Some("1.5.0"));
-    assert!(
-        w.sys
-            .calls()
-            .contains(&"units 1.5.0 --platform debian".to_string())
-    );
 }
 
 #[test]
@@ -173,7 +152,7 @@ fn duplicate_request_id_changes_nothing() {
 
 #[test]
 fn superseded_unless_rollback() {
-    let w = World::new(Platform::Unifi);
+    let w = World::new();
     w.install("1.6.0", false).unwrap();
     w.sys.clear_calls();
     w.release("1.5.0", None);
@@ -534,9 +513,9 @@ fn releases_symlink_is_removed_not_followed() {
 
 #[test]
 fn units_output_refused_changes_nothing() {
-    let mut no_update_service = World::new(Platform::Unifi).units();
+    let mut no_update_service = World::new().units();
     no_update_service.remove(UPDATE_SERVICE);
-    let mut bad_name = World::new(Platform::Unifi).units();
+    let mut bad_name = World::new().units();
     bad_name.insert("../../etc/evil.service".into(), "[Unit]\n".into());
     let outputs: Vec<(&str, Option<Vec<u8>>)> = vec![
         ("format 2", Some(br#"{"format": 2, "units": {}}"#.to_vec())),
@@ -737,7 +716,6 @@ fn kept_snapshot_is_recovered_then_the_update_starts_over() {
     let recovery = crate::update::run(&crate::update::Env {
         root: &w.root,
         sys: &w.sys,
-        platform: w.layout.platform,
         data_dir: None,
     });
     assert!(recovery.is_err());
@@ -1235,7 +1213,6 @@ fn lock_contention_times_out() {
     let run = crate::update::run(&crate::update::Env {
         root: &w.root,
         sys: &w.sys,
-        platform: w.layout.platform,
         data_dir: None,
     });
     assert!(run.is_err());
@@ -1259,7 +1236,6 @@ fn a_lock_timeout_cannot_overwrite_the_result_of_a_live_trial() {
     let run = crate::update::run(&crate::update::Env {
         root: &w.root,
         sys: &w.sys,
-        platform: w.layout.platform,
         data_dir: None,
     });
     assert_eq!(w.result().as_ref(), Some(&original));
@@ -1481,7 +1457,6 @@ mod interrupted {
         let run = crate::update::run(&crate::update::Env {
             root: &w.root,
             sys: &w.sys,
-            platform: w.layout.platform,
             data_dir: None,
         });
         assert!(run.is_err(), "{run:?}");

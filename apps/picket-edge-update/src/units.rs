@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 use crate::api::{UNITS_FORMAT, UnitsOutput};
 use crate::fsx::{Dir, ReadError, Root};
-use crate::platform::{Layout, Platform, Settings, UNIT_DIR};
+use crate::platform::{Settings, UNIT_DIR};
 
 pub const ACCOUNTS: &str = "picket-accounts.service";
 pub const EDGE: &str = "picket-edge.service";
@@ -35,36 +35,21 @@ const TEMPLATES: [(&str, &str); 5] = [
     ),
 ];
 
-/// UniFi's memory settings for the edge and helper units (edge-unifi.md §6).
-const UNIFI_EDGE_MEMORY: &str = include_str!("../../../packaging/edge/unifi-edge-memory.conf");
-const UNIFI_HELPER_MEMORY: &str = include_str!("../../../packaging/edge/unifi-helper-memory.conf");
-
 /// Caps on a release's `units` output, beyond the 1 MiB output cap.
 pub const MAX_UNITS: usize = 64;
 const MAX_UNIT_FILE: u64 = 1024 * 1024;
 const MAX_UNIT_DIR_ENTRIES: usize = 100_000;
 
-/// Fills the templates for a platform and `edge.json`'s settings. `install` writes exactly this
+/// Fills the templates for `edge.json`'s settings. `install` writes exactly this
 /// and `units` prints it, so both write the same text (edge-unifi.md §2).
-pub fn render(layout: &Layout, settings: &Settings) -> BTreeMap<String, String> {
+pub fn render(settings: &Settings) -> BTreeMap<String, String> {
     let ssd_rw = settings
         .ssd_mount()
         .map(|m| format!("ReadWritePaths=-{m}"))
         .unwrap_or_default();
-    let (edge_platform, helper_platform) = match layout.platform {
-        Platform::Unifi => (UNIFI_EDGE_MEMORY.trim_end(), UNIFI_HELPER_MEMORY.trim_end()),
-        Platform::Debian => ("", ""),
-    };
-    let vars: [(&str, &str); 9] = [
-        ("PLATFORM", layout.platform.as_str()),
-        ("INSTALL_DIR", layout.install_dir),
-        ("DATA_DIR", &settings.data_dir),
-        ("CONFIG_DIR", layout.config_dir),
-        ("CONFIG_FILE", layout.edge_json),
-        ("HELPER_DIR", layout.helper_dir),
+    let vars = [
+        ("DATA_DIR", settings.data_dir.as_str()),
         ("SSD_READ_WRITE", &ssd_rw),
-        ("EDGE_PLATFORM", edge_platform),
-        ("HELPER_PLATFORM", helper_platform),
     ];
     TEMPLATES
         .iter()
@@ -95,10 +80,10 @@ fn fill(template: &str, vars: &[(&str, &str)]) -> String {
 }
 
 /// The `units` output for this version.
-pub fn units_output(layout: &Layout, settings: &Settings) -> UnitsOutput {
+pub fn units_output(settings: &Settings) -> UnitsOutput {
     UnitsOutput {
         format: UNITS_FORMAT,
-        units: render(layout, settings),
+        units: render(settings),
     }
 }
 
@@ -304,10 +289,7 @@ mod tests {
 
     #[test]
     fn unifi_units() {
-        let units = render(
-            &Layout::for_platform(Platform::Unifi),
-            &settings(Some("/volume1/.picket")),
-        );
+        let units = render(&settings(Some("/volume1/.picket")));
         assert_eq!(
             units.keys().map(String::as_str).collect::<Vec<_>>(),
             [ACCOUNTS, HELPER, UPDATE_PATH, UPDATE_SERVICE, EDGE]
@@ -359,7 +341,7 @@ mod tests {
             "ExecStartPre=+/usr/bin/touch /run/xtables.lock",
             "ExecStartPre=+/usr/bin/chgrp picket-helper /run/xtables.lock",
             "ExecStartPre=+/usr/bin/chmod 0640 /run/xtables.lock",
-            "ExecStart=/data/picket/bin/current/picket-edge-helper run --platform unifi --state-dir /data/picket/helper",
+            "ExecStart=/data/picket/bin/current/picket-edge-helper run --state-dir /data/picket/helper",
             "ReadWritePaths=/data/picket/helper",
             "SupplementaryGroups=picket",
             "Environment=MALLOC_ARENA_MAX=2",
@@ -420,11 +402,9 @@ mod tests {
                 "missing {line:?}"
             );
         }
-        assert!(
-            units[UPDATE_SERVICE]
-                .lines()
-                .any(|l| l == "ExecStart=/data/picket/bin/current/picket-edge-update --platform unifi --data-dir /data/picket/var")
-        );
+        assert!(units[UPDATE_SERVICE].lines().any(
+            |l| l == "ExecStart=/data/picket/bin/current/picket-edge-update --data-dir /data/picket/var"
+        ));
         assert!(
             units[UPDATE_PATH]
                 .lines()
@@ -439,39 +419,6 @@ mod tests {
         assert!(!has_install_section(units[UPDATE_SERVICE].as_bytes()));
         assert!(has_install_section(units[UPDATE_PATH].as_bytes()));
         assert!(has_install_section(units[EDGE].as_bytes()));
-    }
-
-    #[test]
-    fn debian_units() {
-        let layout = Layout::for_platform(Platform::Debian);
-        let mut s = settings(None);
-        s.data_dir = "/var/lib/picket".into();
-        let units = render(&layout, &s);
-        let edge = &units[EDGE];
-        assert!(edge.contains("ExecStart=/opt/picket/bin/current/picket-edge run --config /etc/picket/edge.json --data-dir /var/lib/picket"));
-        assert!(edge.contains(
-            "ExecStopPost=-/opt/picket/bin/current/picket-edge note-exit --data-dir /var/lib/picket"
-        ));
-        assert!(edge.contains("RequiresMountsFor=/opt/picket /var/lib/picket"));
-        assert!(edge.lines().any(|l| l == "Environment=MALLOC_ARENA_MAX=4"));
-        assert!(!edge.contains("OOMScoreAdjust"));
-        assert!(!edge.contains("ManagedOOMPreference"));
-        assert!(!edge.contains("ReadWritePaths=-"));
-        assert!(!units[HELPER].contains("ManagedOOMPreference"));
-        assert!(
-            units[HELPER]
-                .lines()
-                .any(|l| l == "ExecStart=/opt/picket/bin/current/picket-edge-helper run --platform debian --state-dir /var/lib/picket-helper")
-        );
-        assert!(
-            units[UPDATE_SERVICE]
-                .lines()
-                .any(|l| l == "ExecStart=/opt/picket/bin/current/picket-edge-update --platform debian --data-dir /var/lib/picket")
-        );
-        for text in units.values() {
-            assert!(!text.contains("{{"));
-            assert!(!text.contains("\n\n\n"), "{text}");
-        }
     }
 
     #[test]
@@ -524,8 +471,7 @@ mod tests {
 
     #[test]
     fn units_output_checks() {
-        let layout = Layout::for_platform(Platform::Unifi);
-        let good = serde_json::to_vec(&units_output(&layout, &settings(None))).unwrap();
+        let good = serde_json::to_vec(&units_output(&settings(None))).unwrap();
         assert_eq!(parse_units_output(&good).unwrap().len(), 5);
         let cases: [(&str, &str); 7] = [
             (r#"{"format": 2, "units": {}}"#, "unknown units format"),
@@ -563,7 +509,7 @@ mod tests {
         ));
     }
 
-    /// The real systemd accepts every unit on both platforms, with the binaries stubbed. Needs
+    /// The real systemd accepts every unit, with the binaries stubbed. Needs
     /// `systemd-analyze`, which the CI container lacks, so it runs only when asked for and then
     /// fails rather than skips without it:
     /// `cargo test -p picket-edge-update -- --ignored systemd_analyze_verify`.
@@ -578,35 +524,19 @@ mod tests {
             std::fs::write(bin.join(b), "#!/bin/sh\n").unwrap();
             std::fs::set_permissions(bin.join(b), std::fs::Permissions::from_mode(0o755)).unwrap();
         }
-        for (platform, data_dir) in [
-            (Platform::Unifi, "/data/picket/var"),
-            (Platform::Debian, "/var/lib/picket"),
-        ] {
-            let layout = Layout::for_platform(platform);
-            let mut s = settings(Some("/volume1/.picket"));
-            s.data_dir = data_dir.into();
-            let dir = tmp.path().join(platform.as_str());
-            std::fs::create_dir_all(&dir).unwrap();
-            let mut paths = Vec::new();
-            for (name, text) in render(&layout, &s) {
-                let text = text.replace(
-                    &format!("{}/bin/current/", layout.install_dir),
-                    &format!("{}/", bin.display()),
-                );
-                std::fs::write(dir.join(&name), text).unwrap();
-                paths.push(dir.join(&name));
-            }
-            let out = std::process::Command::new("systemd-analyze")
-                .arg("verify")
-                .args(&paths)
-                .output()
-                .expect("systemd-analyze runs (install systemd)");
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            assert!(
-                out.status.success() && stderr.trim().is_empty(),
-                "{platform:?}: {stderr}"
-            );
+        let mut paths = Vec::new();
+        for (name, text) in render(&settings(Some("/volume1/.picket"))) {
+            let text = text.replace("/data/picket/bin/current/", &format!("{}/", bin.display()));
+            std::fs::write(tmp.path().join(&name), text).unwrap();
+            paths.push(tmp.path().join(&name));
         }
+        let out = std::process::Command::new("systemd-analyze")
+            .arg("verify")
+            .args(&paths)
+            .output()
+            .expect("systemd-analyze runs (install systemd)");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success() && stderr.trim().is_empty(), "{stderr}");
     }
 
     #[test]

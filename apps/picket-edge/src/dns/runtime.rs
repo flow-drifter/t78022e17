@@ -1,5 +1,5 @@
-//! The DNS data path's view of one config (edge.md §4–§6): profiles with their compiled
-//! `admitted_sources` and forward zones, clients and devices, listeners, managed listener names,
+//! The DNS data path's view of one config: profiles with their forward zones, listeners, managed
+//! listener names,
 //! limits and cache settings. Built off the hot path at each config activation and published in
 //! the active state, so a query reads the config, its tables and `versions` from one load
 //! (edge.md §11 Versions).
@@ -19,7 +19,6 @@ use picket_api::edge_config::{
 };
 use picket_wire::{NameRef, WireName};
 
-use super::profiles::{Admission, Choice, Chooser, Clients, Device};
 use super::zones::{ZoneMatch, ZoneTrie};
 
 /// Bounds the edge applies to config numbers and lists (the spec gives defaults; the ranges are
@@ -87,30 +86,7 @@ pub fn limit_warnings(cfg: &EdgeConfig) -> Vec<String> {
             bounds::MAX_LISTENER_INTERFACES,
         );
     }
-    count("clients".into(), cfg.clients.len(), shared::CLIENTS);
-    for c in cfg.clients.iter().take(shared::CLIENTS) {
-        count(
-            format!("client {:?} macs", c.name),
-            c.macs.len(),
-            shared::CLIENT_SOURCES,
-        );
-        count(
-            format!("client {:?} source_ips", c.name),
-            c.source_ips.len(),
-            shared::CLIENT_SOURCES,
-        );
-        count(
-            format!("client {:?} tags", c.name),
-            c.tags.len(),
-            shared::CLIENT_TAGS,
-        );
-    }
     for (id, p) in &cfg.profiles {
-        count(
-            format!("profile {id:?} admitted_sources"),
-            p.admitted_sources.len(),
-            shared::PROFILE_SOURCES,
-        );
         count(
             format!("profile {id:?} forward_zones"),
             p.forward_zones.len(),
@@ -242,7 +218,6 @@ pub struct SyncAttachment {
 pub struct ProfileRt {
     pub id: Arc<str>,
     pub cfg: Profile,
-    pub admission: Admission,
     pub zones: ZoneTrie,
     /// The profile's upstream group.
     pub group: Arc<str>,
@@ -290,9 +265,7 @@ pub struct ManagedName {
 #[derive(Debug)]
 pub struct DnsRuntime {
     pub config: Arc<EdgeConfig>,
-    pub clients: Clients,
     pub profiles: HashMap<String, Arc<ProfileRt>>,
-    pub default_profile: Option<Arc<str>>,
     pub listeners: Vec<Arc<ListenerSpec>>,
     pub managed: Vec<ManagedName>,
     pub limits: Limits,
@@ -478,11 +451,6 @@ impl DnsRuntime {
     pub fn build(config: Arc<EdgeConfig>) -> Result<DnsRuntime, String> {
         let cfg = &*config;
         let mut warnings = limit_warnings(cfg);
-        let mut skipped = 0usize;
-        let clients = Clients::build(&cfg.clients, &mut skipped);
-        if skipped > 0 {
-            warnings.push(format!("{skipped} malformed client MAC(s) or range(s) skipped"));
-        }
         if cfg.profiles.len() > bounds::MAX_PROFILES {
             return Err(format!(
                 "{} profiles (at most {})",
@@ -492,13 +460,6 @@ impl DnsRuntime {
         }
         let mut profiles = HashMap::new();
         for (id, p) in &cfg.profiles {
-            let mut sk = 0usize;
-            let admission = super::profiles::Admission::of(&p.admitted_sources, &mut sk);
-            if sk > 0 {
-                warnings.push(format!(
-                    "profile {id}: {sk} admitted_sources entr(ies) are neither a range nor a MAC"
-                ));
-            }
             let mut zones = ZoneTrie::default();
             for z in p.forward_zones.iter().take(bounds::MAX_ZONES_PER_PROFILE) {
                 let Some(fz) = cfg.forward_zones.get(z) else {
@@ -532,7 +493,6 @@ impl DnsRuntime {
                 Arc::new(ProfileRt {
                     id: id.as_str().into(),
                     cfg: sane_profile(p),
-                    admission,
                     zones,
                     group: p.upstream_group.as_str().into(),
                     sync,
@@ -543,9 +503,6 @@ impl DnsRuntime {
                         .unwrap_or_default(),
                 }),
             );
-        }
-        for d in super::profiles::dangling_profiles(cfg) {
-            warnings.push(format!("profile {d:?} is named but not defined"));
         }
 
         let mut listeners = vec![];
@@ -610,9 +567,7 @@ impl DnsRuntime {
             max_rrset_records: cfg.limits.max_rrset_records,
         };
         Ok(DnsRuntime {
-            clients,
             profiles,
-            default_profile: cfg.default_profile.as_deref().map(Into::into),
             listeners,
             managed,
             limits,
@@ -624,35 +579,6 @@ impl DnsRuntime {
 
     pub fn profile(&self, id: &str) -> Option<&Arc<ProfileRt>> {
         self.profiles.get(id)
-    }
-
-    /// The device for a source address.
-    pub fn device(&self, ip: IpAddr, mac: Option<crate::neighbours::Mac>) -> Device {
-        self.clients.device(ip, mac)
-    }
-
-    /// Profile choice (edge.md §5).
-    pub fn choose(&self, named: Option<&str>, d: &Device) -> Choice {
-        self.choose_why(named, d).0
-    }
-
-    /// [`Self::choose`], with how the profile was chosen (the `q` record's `selected`).
-    pub fn choose_why(
-        &self,
-        named: Option<&str>,
-        d: &Device,
-    ) -> (Choice, Option<picket_api::logs::Selected>) {
-        let admits = |p: &str, d: &Device| {
-            self.profiles
-                .get(p)
-                .map(|p| (p.admission.admits(d), Arc::clone(&p.id)))
-        };
-        Chooser {
-            clients: &self.clients,
-            admits: &admits,
-            default_profile: self.default_profile.as_deref(),
-        }
-        .choose_why(named, d)
     }
 
     /// Select the same local or private route for a question and a rewrite target.
@@ -707,7 +633,6 @@ mod tests {
                 {"id": "lan-doh", "proto": "doh", "bind": "192.168.1.1:9853", "tls": {"managed": "DNS.home.arpa"}},
                 {"id": "bad", "proto": "dns", "bind": "nowhere"}
             ],
-            "default_profile": "kids",
             "profiles": {"kids": {"forward_zones": ["localdomain", "missing"]}},
             "forward_zones": {"localdomain": {"zone": "localdomain", "group": "local"}},
             "cache": {"size_mib": 0, "stale_ttl_s": 0}
@@ -768,7 +693,6 @@ mod tests {
             .collect();
         let cfg: EdgeConfig = serde_json::from_value(serde_json::json!({
             "listeners": listeners,
-            "clients": [{"name": "c", "source_ips": ["192.0.2.7"], "tags": vec!["t"; shared::CLIENT_TAGS + 1]}],
             "profiles": {"p": {"forward_zones": zones, "lookup_providers": sync,
                 "temporary_allows": {"max_duration": "30d"}}},
             "upstreams": upstreams,
@@ -781,7 +705,6 @@ mod tests {
             "listeners: 65 listed, using the first 64",
             "listener \"l0\" ips: 33 listed, using the first 32",
             "listener \"l0\" interfaces: 65 listed, using the first 64",
-            "client \"c\" tags: 65 listed, using the first 64",
             "profile \"p\" forward_zones: 257 listed, using the first 256",
             "profile \"p\" sync lookup providers: 33 listed, using the first 32",
             "upstreams: 65 listed, using the first 64",
@@ -792,7 +715,7 @@ mod tests {
         ] {
             assert!(w.iter().any(|x| x == want), "{want}: {w:?}");
         }
-        assert_eq!(w.len(), 11, "{w:?}");
+        assert_eq!(w.len(), 10, "{w:?}");
         let rt = DnsRuntime::build(Arc::new(cfg)).unwrap();
         assert!(rt.warnings.starts_with(&w));
         assert_eq!(rt.listeners.len(), shared::LISTENERS);
@@ -826,7 +749,7 @@ mod tests {
             sets.insert(id, "0".repeat(64).into());
         }
         let policy: EdgeConfig = serde_json::from_value(serde_json::json!({
-            "edge": {"id": "e-01", "name": "t", "platform": "debian"},
+            "edge": {"id": "e-01", "name": "t"},
             "profiles": {
                 "a": {"upstream_group": "g", "lookup_providers": first, "block_response": {"type": "nxdomain", "ttl": 10}},
                 "b": {"upstream_group": "g", "lookup_providers": [{"provider": "other", "timing": "before_answer"}],
@@ -862,7 +785,6 @@ mod tests {
                 profiles["guest"] = serde_json::json!({"upstream_group": "g", "allow": ["w"]});
             }
             serde_json::from_value(serde_json::json!({
-                "default_profile": "home",
                 "profiles": profiles,
             }))
             .unwrap()

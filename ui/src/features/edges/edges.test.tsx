@@ -14,7 +14,7 @@ import { edgeView } from "@/test/local-core";
 import { CONFIG, EDGE, EDGE_B, EDGE_ID, LISTENER, STATUS, edgeStatus, networkCore, page, releaseState } from "@/features/network/testing";
 import { inventoryWords } from "@/features/network/interface-inventory";
 import { cpuPercent, firewallFill, spoolAge } from "./charts";
-import { KEY_RE, conditionTone, conditionWords, conditionsOf, connectionWords, detailText, diagLogWords, eventWords, overlayDefault, verdictTotal } from "./facts";
+import { KEY_RE, conditionTone, conditionWords, conditionsOf, connectionWords, detailText, diagLogWords, eventWords, verdictTotal } from "./facts";
 import { parseEdgeSearch, parseEdgesSearch, parseNewEdgeSearch } from "./search";
 import { EDGE_LAYERS, edgeProvenance, redirectCovered, validateEdge, withFirewallInterfaces, withoutUnchangedUnifi } from "./settings";
 import { mergeIntents, overlapsOf } from "@/features/lists/inherit";
@@ -92,13 +92,11 @@ describe("what an edge's status says, in words", () => {
     expect(eventWords("panic", { task: "dns", message: "boom" })).toEqual({ title: "Internal error", text: "task: dns; message: boom" });
   });
 
-  it("totals the lookup providers checked before answering, and knows each platform's overlay default", () => {
+  it("totals the lookup providers checked before answering", () => {
     const profiles = [{ id: "a", lookup_providers: [{ provider: "q9", timing: "before_answer" }, { provider: "slow", timing: "after_answer" }] }, { id: "b", lookup_providers: [{ provider: "q9" }, { provider: "other" }] }];
     const providers = [{ id: "q9", cache: { max_mib: 8 } }, { id: "slow", cache: { max_mib: 64 } }, { id: "other" }];
     expect(verdictTotal(profiles as never, providers as never)).toBe(10);
     expect(verdictTotal(undefined, providers as never)).toBeNull();
-    expect(overlayDefault("unifi")).toBe(16);
-    expect(overlayDefault("debian")).toBe(4);
     expect(KEY_RE.test(KEY_B)).toBe(true);
     expect(KEY_RE.test("SHA256:short")).toBe(false);
   });
@@ -132,10 +130,9 @@ describe("an edge's settings, checked before saving", () => {
       $overrides: [],
       name: "gw",
       key: base.key ?? "",
-      platform: "unifi",
       auto_update: true,
       bundle_budget_mib: "384",
-      overlay_budget_mib: "",
+      overlay_budget_mib: "16",
       verdict_budget_mib: "16",
       "firewall.interfaces": [],
       "firewall.ack_wait_ms": "20",
@@ -164,7 +161,7 @@ describe("an edge's settings, checked before saving", () => {
     expect(validateEdge(values(), EDGE_ID, [])).toEqual({});
     const bad = validateEdge(values({ bundle_budget_mib: "8", overlay_budget_mib: "0", "firewall.ack_wait_ms": "2001", "logging.batch_max": "1001", "limits.client_qps": "0", "cache.size_mib": "x", key: "nope", name: " " }), EDGE_ID, []);
     expect(bad.bundle_budget_mib).toBe("A whole number from 16 to 65,536 MiB.");
-    expect(bad.overlay_budget_mib).toBe("A whole number from 1 to 4,096 MiB. Leave it empty for the platform's default.");
+    expect(bad.overlay_budget_mib).toBe("A whole number from 1 to 4,096 MiB.");
     expect(bad["firewall.ack_wait_ms"]).toBe("A whole number from 0 to 2,000 ms.");
     expect(bad["logging.batch_max"]).toBe("A whole number from 1 to 1,000 records.");
     expect(Object.keys(bad).sort()).toEqual(["bundle_budget_mib", "cache.size_mib", "firewall.ack_wait_ms", "key", "limits.client_qps", "logging.batch_max", "name", "overlay_budget_mib"]);
@@ -181,22 +178,17 @@ describe("an edge's settings, checked before saving", () => {
     expect(validateEdge(values(withFw), EDGE_ID, [dns])).toEqual({});
     expect(validateEdge(values({ ...withFw, "unifi.redirect.interfaces": ["br30"] }), EDGE_ID, [dns])["unifi.redirect.interfaces"]).toMatch(/^One plain-DNS listener on this edge must accept queries from all of these networks/);
     expect(validateEdge(values({ ...withFw, "unifi.redirect.interfaces": [] }), EDGE_ID, [dns])["unifi.redirect.interfaces"]).toBe("List the networks whose port-53 traffic the gateway redirects to this edge.");
-    // On Debian the check does not exist, so nothing about it is checked (or sent).
-    expect(validateEdge(values({ ...on, platform: "debian" }), EDGE_ID, [])).toEqual({});
   });
 
-  it("says Default, From preset or Set here by the edge's intent (#71), with what it inherits", () => {
-    const at = (platform: "unifi" | "debian", $overrides: string[] = []) => ({ platform, $overrides });
+  it("says Default or Set here by the edge's intent (#71), with what it inherits", () => {
+    const at = ($overrides: string[] = []) => ({ $overrides });
     const view = { inherited: { bundle_budget_mib: 384, auto_update: true, logging: { ssd_spool_max_mib: null } } };
-    expect(edgeProvenance("bundle_budget_mib", at("unifi"), view)).toEqual({ source: "default" });
+    expect(edgeProvenance("bundle_budget_mib", at(), view)).toEqual({ source: "default" });
     // Set here, even at the value it inherits.
-    expect(edgeProvenance("bundle_budget_mib", at("unifi", ["bundle_budget_mib"]), view)).toEqual({ source: "override", inherited: "384 MiB" });
-    // The overlay budget comes from the platform, the preset layer.
-    expect(edgeProvenance("overlay_budget_mib", at("debian"), view)).toEqual({ source: "preset", preset: "Debian", id: "debian" });
-    expect(edgeProvenance("overlay_budget_mib", at("debian", ["overlay_budget_mib"]), view)).toEqual({ source: "override", inherited: "4 MiB", inheritedFrom: "The Debian default" });
-    expect(edgeProvenance("overlay_budget_mib", at("unifi", ["overlay_budget_mib"]), view)).toMatchObject({ inherited: "16 MiB", inheritedFrom: "The UniFi gateway default" });
-    expect(edgeProvenance("logging.ssd_spool_max_mib", at("unifi"), view)).toEqual({ source: "default" });
-    expect(edgeProvenance("auto_update", at("unifi", ["auto_update"]), view)).toEqual({ source: "override", inherited: "on" });
+    expect(edgeProvenance("bundle_budget_mib", at(["bundle_budget_mib"]), view)).toEqual({ source: "override", inherited: "384 MiB" });
+    expect(edgeProvenance("overlay_budget_mib", at(["overlay_budget_mib"]), { inherited: { overlay_budget_mib: 16 } })).toEqual({ source: "override", inherited: "16 MiB" });
+    expect(edgeProvenance("logging.ssd_spool_max_mib", at(), view)).toEqual({ source: "default" });
+    expect(edgeProvenance("auto_update", at(["auto_update"]), view)).toEqual({ source: "override", inherited: "on" });
   });
 });
 
@@ -212,8 +204,6 @@ describe("the Edges page", () => {
     expect(within(row).getByText("Never connected")).toBeInTheDocument();
     await waitFor(() => expect(within(row).getByText("Offline, not applied yet")).toBeInTheDocument(), T);
     expect(within(row).getByRole("link", { name: "DoH LAN" })).toHaveAttribute("href", "/listeners/doh-lan");
-    // The platform as a paired badge: the value never stands without its field.
-    expect(within(row).getByText("Platform").parentElement).toHaveTextContent("Platform: UniFi gateway");
     expect(screen.getByRole("link", { name: "Add edge" })).toHaveAttribute("href", "/new/edge");
   });
 
@@ -276,7 +266,7 @@ describe("a new edge", () => {
     await user.click(within(form).getByRole("button", { name: "Add edge" }));
     await waitFor(() => expect(mutations(calls)).toHaveLength(1), T);
     expect(mutations(calls)[0]!.path).toBe("/edges");
-    expect(mutations(calls)[0]!.body).toEqual({ name: "lab", key: KEY_B, platform: "unifi" });
+    expect(mutations(calls)[0]!.body).toEqual({ name: "lab", key: KEY_B });
     await waitFor(() => expect(router.state.location.pathname).toBe("/edges/e-2"), T);
   });
 
@@ -303,7 +293,7 @@ describe("a new edge", () => {
     await user.click(within(form).getByRole("button", { name: "Approve and add the edge" }));
     await waitFor(() => expect(mutations(calls)).toHaveLength(1), T);
     expect(mutations(calls)[0]!.path).toBe(`/edges/pending/${WAITING.key_path}/approve`);
-    expect(mutations(calls)[0]!.body).toEqual({ name: "ucg-attic", platform: "unifi" });
+    expect(mutations(calls)[0]!.body).toEqual({ name: "ucg-attic" });
     await waitFor(() => expect(router.state.location.pathname).toBe("/edges/e-3"), T);
   });
 
@@ -340,7 +330,7 @@ describe("an edge's page", () => {
     expect(within(versions).getByRole("link", { name: "block-common" })).toHaveAttribute("href", "/bundles/block-common");
     expect(screen.getByRole("link", { name: /New listener on this edge/ })).toHaveAttribute("href", `/new/listener?edge=${EDGE_ID}`);
     // Its defining facts as paired badges.
-    expect(screen.getByRole("group", { name: "This edge" })).toHaveTextContent(/Connection: Online.*Platform: UniFi gateway.*Version: 0\.1\.0/);
+    expect(screen.getByRole("group", { name: "This edge" })).toHaveTextContent(/Connection: Online.*Version: 0\.1\.0/);
   });
 
   it("says its listeners are being read, or could not be read, never that none is assigned (#149)", async () => {
@@ -1096,15 +1086,14 @@ describe("an edge's settings", () => {
     expect(screen.getByLabelText(/^Name/)).toHaveValue("Draft name");
   });
 
-  it("show where each value comes from, what is managed, and only what applies to the platform", async () => {
+  it("show where each value comes from, and what is managed", async () => {
     const user = userEvent.setup();
-    networkCore({ edges: [EDGE, EDGE_B] });
-    const first = renderApp(`/edges/${EDGE_ID}?tab=settings`);
+    networkCore();
+    renderApp(`/edges/${EDGE_ID}?tab=settings`);
     const form = await screen.findByRole("form", { name: "Edge settings" }, T);
     expect(within(form).getByText("Port-53 redirect check")).toBeInTheDocument();
     await user.click(within(form).getByRole("button", { name: /Memory/ }));
-    // The overlay budget's default is the platform's own.
-    expect(within(form).getByText("16 MiB, the default on UniFi gateway.")).toBeInTheDocument();
+    expect(within(form).getByLabelText(/^Memory for recent changes/)).toHaveValue("16");
     const bundle = within(form).getByLabelText(/^Memory for bundles/);
     expect(bundle).toHaveValue("384");
     expect(bundle.closest("[data-slot=field]")?.querySelector("[data-provenance]")).toHaveAttribute("data-provenance", "default");
@@ -1119,15 +1108,9 @@ describe("an edge's settings", () => {
     const managed = within(form).getByRole("group", { name: "Keep waiting records for" });
     expect(managed).toHaveTextContent("72 hours");
     expect(managed).toHaveTextContent("Follows the query log retention in Settings; it cannot be set per edge.");
-    first.unmount();
-    renderApp("/edges/e-b?tab=settings");
-    const debian = await screen.findByRole("form", { name: "Edge settings" }, T);
-    expect(within(debian).queryByText("Port-53 redirect check")).toBeNull();
-    await user.click(within(debian).getByRole("button", { name: /Memory/ }));
-    expect(within(debian).getByText("4 MiB, the default on Debian.")).toBeInTheDocument();
   });
 
-  it("retains network policies on unrelated edits and prevents moving them to another platform", async () => {
+  it("retains network policies on unrelated edits", async () => {
     const user = userEvent.setup();
     const networks = [{ network: "office", redirect: "manage" as const, destination: "monitor" as const }];
     const { calls } = networkCore({ edges: [{ ...EDGE, unifi: { networks } }], statuses: { [EDGE_ID]: edgeStatus() } });
@@ -1138,13 +1121,9 @@ describe("an edge's settings", () => {
     await waitFor(() => expect(mutations(calls)).toHaveLength(1), T);
     expect(mutations(calls)[0]?.body).toMatchObject({ unifi: { networks } });
     expect(mutations(calls)[0]?.body).not.toHaveProperty("unifi.site");
-    await user.click(form.getByRole("radio", { name: /Debian/ }));
-    await user.click(screen.getByRole("button", { name: "Save settings" }));
-    expect((await screen.findAllByText(/Turn off redirection and destination access/)).length).toBeGreaterThan(0);
-    expect(mutations(calls)).toHaveLength(1);
   });
 
-  it("retains gateway protections when editing the name and blocks moving them to another platform", async () => {
+  it("retains gateway protections when editing the name, until they are cleared", async () => {
     const user = userEvent.setup();
     const gateway = { mode: "monitor", protect: [{ net: "192.0.2.7", port: 443, why: "Updates" }] };
     const { calls } = networkCore({ edges: [{ ...EDGE, unifi: { gateway } }], statuses: { [EDGE_ID]: edgeStatus() } });
@@ -1154,14 +1133,9 @@ describe("an edge's settings", () => {
     await user.click(form.getByRole("button", { name: "Save settings" }));
     await waitFor(() => expect(mutations(calls)).toHaveLength(1), T);
     expect(mutations(calls)[0]?.body).toMatchObject({ unifi: { gateway } });
-    await user.click(form.getByRole("radio", { name: /Debian/ }));
-    await user.click(screen.getByRole("button", { name: "Save settings" }));
-    expect((await screen.findAllByText(/Clear gateway destination settings/)).length).toBeGreaterThan(0);
-    expect(mutations(calls)).toHaveLength(1);
     await user.click(screen.getByRole("button", { name: "Clear gateway settings" }));
     await user.click(screen.getByRole("button", { name: "Save settings" }));
     await waitFor(() => expect(mutations(calls)).toHaveLength(2), T);
-    expect(mutations(calls)[1]?.body).toMatchObject({ platform: "debian" });
     expect(mutations(calls)[1]?.body).not.toHaveProperty("unifi.gateway");
   });
 
@@ -1172,7 +1146,7 @@ describe("an edge's settings", () => {
     ]);
     renderApp(`/edges/${EDGE_ID}?tab=settings`);
     const form = within(await screen.findByRole("form", { name: "Edge settings" }, T));
-    expect(await form.findByText(/Integrated: this edge reads its own UniFi controller/)).toBeVisible();
+    expect(await form.findByText(/This edge reads its own UniFi controller/)).toBeVisible();
     expect(form.queryByLabelText(/UniFi site/)).toBeNull();
     expect(form.getByRole("link", { name: "UniFi tab" }).getAttribute("href")).toContain("tab=unifi");
     expect(form.queryByText("Port-53 redirect check")).toBeNull();
@@ -1216,7 +1190,6 @@ describe("an edge's settings", () => {
     expect(put.body).toEqual({
       name: NAME,
       key: EDGE.key,
-      platform: "unifi",
       bundle_budget_mib: 512,
       firewall: { interfaces: [{ name: "br0", mode: "monitor" }] },
       unifi: { redirect: null },
@@ -1248,54 +1221,6 @@ describe("an edge's settings", () => {
     expect(within(form).getByLabelText(/^Name/)).toHaveValue("Office");
     // Nothing is followed: nothing was saved.
     expect(screen.queryByRole("region", { name: "These settings' way to the edge" })).toBeNull();
-  });
-
-  it("take the platform's budget from core's view, not from this page's own numbers (#71)", async () => {
-    const user = userEvent.setup();
-    // Core says this edge's platform gives 24 MiB.
-    const view = edgeView(EDGE);
-    const served = { ...view, inherited: { ...(view.inherited as object), overlay_budget_mib: 24 } };
-    networkCore({ statuses: { [EDGE_ID]: edgeStatus() } }, [{ method: "GET", path: `/edges/${EDGE_ID}/resolved`, body: served }]);
-    renderApp(`/edges/${EDGE_ID}?tab=settings`);
-    const form = await screen.findByRole("form", { name: "Edge settings" }, T);
-    await user.click(within(form).getByRole("button", { name: /^Memory/ }));
-    const budget = within(form).getByLabelText(/^Memory for recent changes/);
-    expect(budget).toHaveAttribute("placeholder", "24");
-    expect(budget.closest("[data-slot=field]")).toHaveTextContent("24 MiB, the default");
-    await user.type(budget, "8");
-    expect(budget.closest("[data-slot=field]")).toHaveTextContent("24 MiB");
-  });
-
-  it("say on one snapshot what the memory and the log retention are: inherited, set to the platform's, set here (#71)", async () => {
-    const user = userEvent.setup();
-    // Core's view: the platform gives 24 MiB, the overlay budget is set here to null (the
-    // platform's), and core keeps query logs 48 hours. The list's read of the edge is older (72).
-    const view = edgeView(EDGE);
-    const served = {
-      ...view,
-      stored: { ...view.stored, overlay_budget_mib: null, bundle_budget_mib: 512 },
-      inherited: { ...(view.inherited as object), overlay_budget_mib: 24 },
-      effective: { ...view.effective, overlay_budget_mib: null, bundle_budget_mib: 512, logging: { ...(view.effective.logging as object), retention_h: 48 } },
-    };
-    networkCore({ statuses: { [EDGE_ID]: edgeStatus() } }, [{ method: "GET", path: `/edges/${EDGE_ID}/resolved`, body: served }]);
-    renderApp(`/edges/${EDGE_ID}?tab=settings`);
-    const form = await screen.findByRole("form", { name: "Edge settings" }, T);
-    // Collapsed: what is set here, in words; the null budget is the platform's, not "no limit".
-    const memory = within(form).getByRole("button", { name: /^Memory/ });
-    expect(memory).toHaveTextContent("Memory for recent changes 24 MiB, the default on UniFi gateway");
-    expect(memory).toHaveTextContent("Memory for bundles 512 MiB");
-    expect(memory).not.toHaveTextContent("no limit");
-    await user.click(memory);
-    const budget = within(form).getByLabelText(/^Memory for recent changes/);
-    const field = budget.closest("[data-slot=field]") as HTMLElement;
-    expect(field.querySelector("[data-provenance]")).toHaveTextContent("Set here");
-    expect(field).toHaveTextContent("24 MiB, the default");
-    expect(within(form).getByLabelText(/^Memory planned for lookup verdicts/).closest("[data-slot=field]")?.querySelector("[data-provenance]")).toHaveTextContent("Default");
-    await user.click(within(form).getByRole("button", { name: /^Query log delivery/ }));
-    expect(form).toHaveTextContent("48 hours");
-    expect(form).not.toHaveTextContent("72 hours");
-    // Only the value core runs with: not the settings' retention, which may be read at another time.
-    expect(form).not.toHaveTextContent("3d");
   });
 
   it("say in a closed section what is set here, a value pinned at what it would inherit apart from one changed (#71)", async () => {
@@ -1355,20 +1280,16 @@ describe("an edge's settings", () => {
     expect(mutations(calls)[0]!.body).toMatchObject({ overlay_budget_mib: 8 });
   });
 
-  it("take the platform and its UniFi redirect check from one side when both sides changed one of them (#71)", () => {
-    const base = { name: "e", platform: "unifi", unifi: { redirect: false } };
-    // Mine moves the edge to Debian; elsewhere the redirect check was turned on.
-    const mine = { name: "e", platform: "debian" };
-    const theirs = { name: "e", platform: "unifi", unifi: { redirect: true } };
-    expect(overlapsOf(base, mine, theirs, EDGE_LAYERS)).toEqual(["platform", "unifi"]);
-    expect(mergeIntents(base, mine, theirs, EDGE_LAYERS)).toEqual({ name: "e", platform: "debian" });
+  it("take the firewall and the redirect check from one side when both sides changed one of them (#71)", () => {
+    const base = { name: "e", unifi: { redirect: false } };
+    const theirs = { name: "e", unifi: { redirect: true } };
     // Only one side changed the pair: nothing to ask, that side's is taken.
     expect(overlapsOf(base, { ...base, name: "f" }, theirs, EDGE_LAYERS)).toEqual([]);
-    expect(mergeIntents(base, { ...base, name: "f" }, theirs, EDGE_LAYERS)).toEqual({ name: "f", platform: "unifi", unifi: { redirect: true } });
+    expect(mergeIntents(base, { ...base, name: "f" }, theirs, EDGE_LAYERS)).toEqual({ name: "f", unifi: { redirect: true } });
     // One side drops the last firewall interface, the other turns the redirect on: asked about,
     // and saving mine takes the firewall and the redirect from mine, never one from each.
     // Both edits are valid on their own: the redirect starts off (null) with one firewall interface.
-    const fw = { name: "e", platform: "unifi", firewall: { interfaces: [{ name: "br0", mode: "enforce" }] }, unifi: { redirect: null } };
+    const fw = { name: "e", firewall: { interfaces: [{ name: "br0", mode: "enforce" }] }, unifi: { redirect: null } };
     const dropped = { ...fw, firewall: { interfaces: [] } };
     const redirected = { ...fw, unifi: { redirect: { interfaces: ["br0"] } } };
     // Either side saving over the other is asked about, and keeps its own firewall and redirect.
@@ -1378,13 +1299,13 @@ describe("an edge's settings", () => {
     expect(mergeIntents(fw, redirected, dropped, EDGE_LAYERS)).toEqual(redirected);
     // Firewall lists a stored intent leaves out are the empty lists a save sends: a rename
     // elsewhere does not make a firewall change here an overlap.
-    const sent = { name: "e", platform: "unifi", firewall: { interfaces: [] } };
+    const sent = { name: "e", firewall: { interfaces: [] } };
     const acked = { ...sent, firewall: { ...sent.firewall, ack_wait_ms: 500 } };
-    const renamed = withFirewallInterfaces({ name: "f", platform: "unifi" });
+    const renamed = withFirewallInterfaces({ name: "f" });
     expect(overlapsOf(sent, acked, renamed, EDGE_LAYERS)).toEqual([]);
     expect(mergeIntents(sent, acked, renamed, EDGE_LAYERS)).toEqual({ ...acked, name: "f" });
     // An edge stored without `unifi`: the form's `redirect: null` is not a change elsewhere.
-    const stored = { name: "e", platform: "unifi" };
+    const stored = { name: "e" };
     const def = (x: object) => x as EdgeDef;
     const [ancestorU, mineU] = withoutUnchangedUnifi(def({ ...sent, unifi: { redirect: null } }), def({ ...acked, unifi: { redirect: null } }), stored);
     expect(overlapsOf(ancestorU, mineU, renamed, EDGE_LAYERS)).toEqual([]);
@@ -1488,21 +1409,6 @@ describe("an edge's settings", () => {
     await user.click(within(form).getByRole("button", { name: "Save settings" }));
     await waitFor(() => expect(mutations(calls)).toHaveLength(1), T);
     expect(mutations(calls)[0]!.body).toMatchObject({ name: "Renamed", cache: { size_mib: 32 } });
-  });
-
-  it("keep an overlay budget set here to the platform's (null) through a rename (#71)", async () => {
-    const user = userEvent.setup();
-    const view = edgeView(EDGE);
-    // Core runs it with the platform's number; the intent keeps null.
-    const served = { ...view, stored: { ...view.stored, overlay_budget_mib: null }, effective: { ...view.effective, overlay_budget_mib: 16 } };
-    const { calls } = networkCore({ statuses: { [EDGE_ID]: edgeStatus() } }, [{ method: "GET", path: `/edges/${EDGE_ID}/resolved`, body: served }]);
-    renderApp(`/edges/${EDGE_ID}?tab=settings`);
-    const form = await screen.findByRole("form", { name: "Edge settings" }, T);
-    await user.clear(within(form).getByLabelText(/^Name/));
-    await user.type(within(form).getByLabelText(/^Name/), "Renamed");
-    await user.click(within(form).getByRole("button", { name: "Save settings" }));
-    await waitFor(() => expect(mutations(calls)).toHaveLength(1), T);
-    expect(mutations(calls)[0]!.body).toMatchObject({ name: "Renamed", overlay_budget_mib: null });
   });
 
   it("are not written over a change made elsewhere: a save asks first, whether or not the page has read the change", async () => {

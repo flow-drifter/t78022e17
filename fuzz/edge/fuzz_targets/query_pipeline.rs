@@ -1,4 +1,4 @@
-//! The whole query pipeline (edge.md §4, §16) on arbitrary client messages, over each transport,
+//! The whole query pipeline on arbitrary client messages, over each transport,
 //! with and without a profile named in the DoH path or DoT name, with the device's limits applied
 //! by the pipeline or by the listener (`Admitted::Held`): one in-process edge with a config and a
 //! bundle, no upstream reachable (every resolution fails at once), no log. A reply must never
@@ -14,6 +14,7 @@ use libfuzzer_sys::fuzz_target;
 use picket_api::logs::Proto;
 use picket_edge::dns::pipeline::{self, Inbound};
 use picket_edge::edge::Edge;
+use picket_edge::testkit;
 
 struct World {
     rt: tokio::runtime::Runtime,
@@ -43,6 +44,13 @@ fn world() -> &'static World {
             .unwrap();
         std::fs::create_dir_all(dir.join("dev")).unwrap();
         std::fs::write(dir.join("dev/edge.json"), br#"{"updates_enabled": false}"#).unwrap();
+        let mut tuning = picket_edge::service::Tuning {
+            clock: Some(picket_edge::clock::Clock::fixed(true)),
+            service: Some(false),
+            firmware_file: dir.join("none"),
+            ..Default::default()
+        };
+        testkit::simulate(&mut tuning);
         let (edge, running) = rt.block_on(async {
             let running = picket_edge::service::start(
                 picket_edge::service::Options {
@@ -50,25 +58,19 @@ fn world() -> &'static World {
                     data_dir: Some(dir.join("dev/edge")),
                     runtime_dir: dir.join("dev/run"),
                 },
-                picket_edge::service::Tuning {
-                    platform: Some(picket_edge::paths::HostPlatform::Debian),
-                    clock: Some(picket_edge::clock::Clock::fixed(true)),
-                    service: Some(false),
-                    firmware_file: dir.join("none"),
-                    ..Default::default()
-                },
+                tuning,
                 |_| {},
             )
             .await
             .unwrap();
             let edge = Arc::clone(&running.edge);
             let cfg: picket_api::edge_config::EdgeConfig = serde_json::from_value(serde_json::json!({
-                "default_profile": "default",
+                "unifi": {"controller": {"generation": testkit::GENERATION}},
                 "profiles": {
                     "default": {"upstream_group": "none", "block": ["b"], "query_log": "none",
                                 "forward_zones": ["lan"]},
                     "strict": {"upstream_group": "none", "block": ["b"], "query_log": "none",
-                               "block_response": {"type": "nxdomain"}, "admitted_sources": ["127.0.0.0/8"]},
+                               "block_response": {"type": "nxdomain"}},
                 },
                 "forward_zones": {"lan": {"zone": "lan", "group": "none"}},
                 "listeners": [{"id": "x", "proto": "doh", "bind": "127.0.0.1:1", "tls": {"managed": "dns.home.arpa"}, "ips": ["192.168.1.1"]}],
@@ -88,6 +90,8 @@ fn world() -> &'static World {
             let r = picket_edge::dns::activation::DnsActivator;
             use picket_edge::hooks::Activator;
             assert_eq!(r.activate(&edge, &target).await, picket_edge::hooks::Activation::Active);
+            let lan = testkit::assignment("default", vec!["strict".into()]);
+            testkit::hold(&edge, lan, &target.config_version);
             (edge, running)
         });
         // A bundle with keys, a pattern, a rewrite, a host mapping and an IP rule.

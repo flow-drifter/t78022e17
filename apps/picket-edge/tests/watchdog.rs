@@ -51,21 +51,21 @@ async fn descriptor_exhaustion_fails_the_watchdog_test() {
     );
     write_edge_json(&config, Some(&core), json!({}));
     let id = core.set_config(&json!({
-        "edge": {"id": "e-01", "name": "test-edge", "platform": "debian"},
+        "edge": {"id": "e-01", "name": "test-edge"},
         "listeners": [{"id": "lan-dns", "proto": "dns", "bind": "127.0.0.1:0"}],
-        "default_profile": "default",
+        "lan": "default",
         "profiles": {"default": {"upstream_group": "g"}},
         "upstreams": {"up1": {"protocol": "udp", "ip": "127.0.0.1", "port": 9}},
         "upstream_groups": {"g": {"upstreams": ["up1"], "strategy": "failover"}},
     }));
     let mut t = Tuning {
-        platform: Some(picket_edge::paths::HostPlatform::Debian),
         clock: Some(picket_edge::clock::Clock::fixed(true)),
         update_result: Some(data.join("no-update-result.json")),
         service: Some(false),
         firmware_file: data.join("no-such-version-file"),
         ..Default::default()
     };
+    picket_edge::testkit::simulate(&mut t);
     t.session.backoff_min = Duration::from_millis(50);
     t.session.backoff_max = Duration::from_millis(300);
     t.firewall.socket = run.join("no-helper.sock");
@@ -83,7 +83,7 @@ async fn descriptor_exhaustion_fails_the_watchdog_test() {
     .unwrap();
     let edge = Arc::clone(&r.edge);
     assert!(
-        wait_until(T, || edge.active().object_id.as_deref() == Some(id.as_str())
+        wait_until(T, || crate::support::live(&edge, id.as_str())
             && !edge.dns.listeners.local_addrs("lan-dns").is_empty())
         .await
     );

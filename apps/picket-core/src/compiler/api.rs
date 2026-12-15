@@ -227,9 +227,9 @@ pub struct ExplainQuery {
     pub qtype: Option<String>,
     /// The client's address ($client).
     pub source_addr: Option<String>,
-    /// The client entry's name ($client).
+    /// The client's MAC ($client).
     pub client: Option<String>,
-    /// The client entry's tags, comma-separated ($ctag).
+    /// The client's tags, comma-separated ($ctag).
     pub tags: Option<String>,
     /// A version of the bundle (a query record's head, 16 to 64 hex characters: a shorter
     /// prefix is `400`): explain with that version's members and feed runs, "as decided then",

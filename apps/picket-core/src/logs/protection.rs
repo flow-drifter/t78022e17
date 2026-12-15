@@ -1,32 +1,18 @@
-//! A device's effective protection and a profile's reach (UI need A-4).
+//! A device's effective protection and a profile's reach (UI need A-4), from the query log:
 //!
-//! - **Configured:** for a device seen only on integrated edges, `unifi_assignment` and no
-//!   profile: their UniFi assignment chooses, never this configuration's client entries, default
-//!   or admitted sources (the records' `selected` says how). Otherwise the profile the current
-//!   configuration gives a plain request from the device, chosen as a standalone edge chooses
-//!   (`picket-edge` `dns::profiles::Chooser`): the client entry listing its MAC, then the entries
-//!   whose `source_ips` hold its address, most specific first, then `settings.default_profile`,
-//!   passing over a profile that doesn't exist or whose `admitted_sources` don't admit the device.
-//!   A listener endpoint (a DoH path, a DoT name) can name another profile before any of this:
-//!   that is what `observed` shows.
-//! - **Observed:** what happened, from the query log in the range: the profiles its records name,
-//!   with how the edge chose each (`selected`, from the record: never relabelled with today's
-//!   assignments). A record from an older edge or partition says nothing (`selected` null).
+//! - **Observed:** the profiles a device's records name, with how the edge chose each
+//!   (`selected`, from the record: never relabelled with today's assignments).
 //! - **Reach:** the devices whose records name a profile in the range, by how the edge chose it.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
-use std::net::IpAddr;
+use std::collections::{BTreeMap, HashMap};
 
 use anyhow::Result;
-use ipnet::IpNet;
 use rusqlite::OptionalExtension;
 use schemars::JsonSchema;
 use serde::Serialize;
 
 use super::partition::LogStore;
 use super::query::{Scope, partitions_between};
-use crate::config::Model;
-use crate::config::model::ClientDef;
 use crate::web::range::RangeUsed;
 
 /// The most distinct rows a device's observed list or a profile's reach holds; past it the
@@ -35,25 +21,12 @@ pub const MAX_ROWS: usize = 1000;
 // The descriptions that state it say 1000.
 const _: () = assert!(MAX_ROWS == 1000);
 
-/// What the configuration gives a plain request from the device now.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, JsonSchema)]
-pub struct Configured {
-    /// Null when no profile admits the device or preview admission depends on a missing address.
-    pub profile: Option<String>,
-    /// `client_mac`, `client_range`, `default`, `listener_endpoint`, `none` (refused),
-    /// `unknown_address` (preview needs the source address), or `unifi_assignment` (seen only on
-    /// integrated edges, whose UniFi assignment chooses: no profile is named here).
-    pub reason: String,
-    /// The client entry that gives it, for `client_mac` and `client_range`.
-    pub client: Option<String>,
-}
-
 /// Profiles the device's records name in the range, by how the edge chose them.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, JsonSchema)]
 pub struct Observed {
     pub profile: Option<String>,
-    /// `listener_endpoint`, `client_mac`, `client_range`, `default`; null when the record
-    /// doesn't say (an older edge or partition).
+    /// How the edge chose it (`network_profile`, `group_profile`, `named_tag`, …); null when the
+    /// record names no profile.
     pub selected: Option<String>,
     pub edge: String,
     pub listener: String,
@@ -65,9 +38,6 @@ pub struct Observed {
 #[derive(Clone, Debug, Serialize, JsonSchema)]
 pub struct Protection {
     pub device: String,
-    /// The client entry naming the device, if any.
-    pub client: Option<String>,
-    pub configured: Configured,
     /// Newest first.
     pub observed: Vec<Observed>,
     /// False when the 1,000-row cap cut `observed`.
@@ -78,7 +48,7 @@ pub struct Protection {
 /// One device a profile reached.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, JsonSchema)]
 pub struct Reached {
-    /// The device's key (its client name, else MAC, else address), as `/devices` lists it.
+    /// The device's key (its MAC, else address), as `/devices` lists it.
     pub device: String,
     /// How the edge chose the profile for it; null when not recorded.
     pub selected: Option<String>,
@@ -98,198 +68,7 @@ pub struct Reach {
     pub devices_total: u64,
     /// False when the 1,000-row cap on devices cut the answer (counts are then at least).
     pub complete: bool,
-    /// What the configuration says now: the client entries that give the profile, and whether
-    /// it is the default profile. Devices choosing it by a listener endpoint are only in the
-    /// records.
-    pub clients: Vec<String>,
-    pub is_default: bool,
     pub range: RangeUsed,
-}
-
-fn ip_of(s: &str) -> Option<IpAddr> {
-    s.parse::<IpAddr>().ok().map(|ip| ip.to_canonical())
-}
-
-fn net_of(s: &str) -> Option<IpNet> {
-    let s = s.trim();
-    let net = s
-        .parse::<IpNet>()
-        .ok()
-        .or_else(|| ip_of(s).map(IpNet::from))?
-        .trunc();
-    // The edge folds mapped IPv6 ranges to IPv4 after removing host bits.
-    if let IpNet::V6(v6) = net
-        && v6.prefix_len() >= 96
-        && let Some(v4) = v6.addr().to_ipv4_mapped()
-    {
-        return ipnet::Ipv4Net::new(v4, v6.prefix_len() - 96).ok().map(IpNet::V4);
-    }
-    Some(net)
-}
-
-/// `profile`'s `admitted_sources` admit the device (its MAC or address), as the edge compiles
-/// them: address ranges and MACs.
-fn admits(model: &Model, profile: &str, mac: Option<&str>, ip: Option<IpAddr>) -> bool {
-    let Some(p) = model.profiles.get(profile) else {
-        return false;
-    };
-    p.edge.admitted_sources.iter().any(|s| match net_of(s) {
-        Some(n) => ip.is_some_and(|ip| n.contains(&ip)),
-        None => mac.is_some_and(|x| x.eq_ignore_ascii_case(s)),
-    })
-}
-
-/// The client entries whose `source_ips` hold `ip`, most specific range first (ties in list
-/// order).
-fn range_clients(clients: &[ClientDef], ip: IpAddr) -> Vec<&ClientDef> {
-    // Clients::build gives each canonical prefix to its first owner, even if it has no usable profile.
-    let mut owners = HashSet::new();
-    let mut v: Vec<(u8, usize, &ClientDef)> = clients
-        .iter()
-        .enumerate()
-        .filter_map(|(i, c)| {
-            let best = c
-                .source_ips
-                .iter()
-                .filter_map(|s| net_of(s))
-                .filter(|n| owners.insert(*n))
-                .filter(|n| n.contains(&ip))
-                .map(|n| n.prefix_len())
-                .max()?;
-            Some((best, i, c))
-        })
-        .collect();
-    v.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
-    v.into_iter().map(|(_, _, c)| c).collect()
-}
-
-/// The entry that names a query's device and supplies its rule tags: MAC first, otherwise
-/// the most specific source range, even if that entry assigns no profile (edge.md §5).
-pub(crate) fn naming_client<'a>(
-    model: &'a Model,
-    mac: Option<&str>,
-    ip: Option<IpAddr>,
-) -> Option<&'a ClientDef> {
-    mac.and_then(|m| {
-        model
-            .clients
-            .iter()
-            .find(|c| c.macs.iter().any(|x| x.eq_ignore_ascii_case(m)))
-    })
-    .or_else(|| ip.and_then(|ip| range_clients(&model.clients, ip).into_iter().next()))
-}
-
-/// An integrated edge's record: it carries the evidence of the UniFi assignment it was chosen
-/// under (or refused by), in SQL over `events`.
-pub const INTEGRATED_SQL: &str =
-    "(assignment IS NOT NULL OR refusal IS NOT NULL OR mac IS NOT NULL OR network IS NOT NULL)";
-
-/// What `configured` says of a device whose records come only from integrated edges: their UniFi
-/// assignment chooses, so no client entry, default or admitted source of this configuration does.
-pub fn by_unifi_assignment() -> Configured {
-    Configured {
-        profile: None,
-        reason: "unifi_assignment".into(),
-        client: None,
-    }
-}
-
-/// The profile the configuration gives a plain request from a device with `mac` and `ip` now.
-pub fn configured(model: &Model, mac: Option<&str>, ip: Option<IpAddr>) -> Configured {
-    let usable = |p: &Option<String>| p.as_ref().filter(|p| admits(model, p, mac, ip)).cloned();
-    if let Some(m) = mac
-        && let Some(c) = model
-            .clients
-            .iter()
-            .find(|c| c.macs.iter().any(|x| x.eq_ignore_ascii_case(m)))
-        && let Some(p) = usable(&c.profile)
-    {
-        return Configured {
-            profile: Some(p),
-            reason: "client_mac".into(),
-            client: Some(c.name.clone()),
-        };
-    }
-    if let Some(ip) = ip {
-        for c in range_clients(&model.clients, ip) {
-            if let Some(p) = usable(&c.profile) {
-                return Configured {
-                    profile: Some(p),
-                    reason: "client_range".into(),
-                    client: Some(c.name.clone()),
-                };
-            }
-        }
-    }
-    if let Some(p) = usable(&model.settings.default_profile.clone()) {
-        return Configured {
-            profile: Some(p),
-            reason: "default".into(),
-            client: None,
-        };
-    }
-    Configured {
-        profile: None,
-        reason: "none".into(),
-        client: None,
-    }
-}
-
-/// Whether a missing address can admit an earlier profile than the selected fallback.
-/// Direct MAC admission of the assigned or named profile needs no address.
-pub(crate) fn missing_address_can_change_profile(
-    model: &Model,
-    mac: Option<&str>,
-    named: Option<&str>,
-    selected: &Configured,
-) -> bool {
-    let may_admit = |profile: &str, ranges: Option<&[IpNet]>| {
-        let Some(p) = model.profiles.get(profile) else {
-            return false;
-        };
-        let within = ranges.unwrap_or_default();
-        if ranges.is_some() && within.is_empty() {
-            return false;
-        }
-        if admits(model, profile, mac, None) {
-            return true;
-        }
-        let intersects = |net: IpNet| {
-            ranges.is_none()
-                || within
-                    .iter()
-                    .any(|r| r.contains(&net.network()) || net.contains(&r.network()))
-        };
-        p.edge
-            .admitted_sources
-            .iter()
-            .any(|s| net_of(s).is_some_and(&intersects))
-    };
-    if let Some(p) = named {
-        return !admits(model, p, mac, None) && may_admit(p, None);
-    }
-    if let Some(c) = naming_client(model, mac, None)
-        && let Some(p) = c.profile.as_deref()
-    {
-        if admits(model, p, mac, None) {
-            return false;
-        }
-        if may_admit(p, None) {
-            return true;
-        }
-    }
-    let mut owners = HashSet::new();
-    model.clients.iter().any(|c| {
-        let ranges: Vec<_> = c
-            .source_ips
-            .iter()
-            .filter_map(|s| net_of(s))
-            .filter(|net| owners.insert(*net))
-            .collect();
-        c.profile
-            .as_deref()
-            .is_some_and(|p| selected.profile.as_deref() != Some(p) && may_admit(p, Some(&ranges)))
-    })
 }
 
 fn selected_col(p: &super::partition::Partition) -> &'static str {
@@ -336,36 +115,24 @@ pub fn last_address(store: &LogStore, key: &str, scope: &Scope) -> Result<Option
 #[derive(Debug, Default)]
 pub struct Seen {
     pub observed: Vec<Observed>,
-    /// The address it was last seen with.
-    pub last_ip: Option<String>,
     /// False when cut at [`MAX_ROWS`].
     pub complete: bool,
-    /// Some of its records are an integrated edge's ([`INTEGRATED_SQL`]), and none a
-    /// standalone edge's.
-    pub only_integrated: bool,
 }
 
 /// The device's records in `scope` ([`Seen`]).
 pub fn observed(store: &LogStore, key: &str, scope: &Scope) -> Result<Seen> {
     let (from, to) = bounds(scope);
     let mut acc: Groups = HashMap::new();
-    let mut last: Option<String> = None;
     let mut complete = true;
-    let (mut integrated, mut standalone) = (false, false);
     for hour in partitions_between(store, scope.from, scope.to)? {
         let Some(p) = store.open(&hour, false)? else {
             continue;
         };
         let sql = format!(
-            "SELECT profile, selected, edge_id, listener, count(*), max(ts), newest_ip,
-                    max(integrated), min(integrated) FROM (
-               SELECT profile, {} AS selected, edge_id, listener, ts, {INTEGRATED_SQL} AS integrated,
-                      first_value(client_ip) OVER (
-                        ORDER BY client_ip IS NULL, ts DESC, edge_id DESC, boot DESC, seq DESC
-                      ) AS newest_ip
-               FROM events WHERE (device = ?1 OR (device IS NULL AND client_ip = ?1))
-                 AND ts >= ?2 AND ts < ?3 AND (?4 IS NULL OR edge_id = ?4)
-             ) GROUP BY profile, selected, edge_id, listener",
+            "SELECT profile, {}, edge_id, listener, count(*), max(ts) FROM events
+             WHERE (device = ?1 OR (device IS NULL AND client_ip = ?1))
+               AND ts >= ?2 AND ts < ?3 AND (?4 IS NULL OR edge_id = ?4)
+             GROUP BY 1, 2, 3, 4",
             selected_col(&p)
         );
         let mut st = p.conn.prepare(&sql)?;
@@ -379,11 +146,6 @@ pub fn observed(store: &LogStore, key: &str, scope: &Scope) -> Result<Seen> {
             );
             let n: i64 = r.get(4)?;
             let ts: String = r.get::<_, Option<String>>(5)?.unwrap_or_default();
-            if last.is_none() {
-                last = r.get(6)?;
-            }
-            integrated |= r.get::<_, i64>(7)? != 0;
-            standalone |= r.get::<_, i64>(8)? == 0;
             if !acc.contains_key(&k) && acc.len() >= MAX_ROWS {
                 complete = false;
                 continue;
@@ -411,9 +173,7 @@ pub fn observed(store: &LogStore, key: &str, scope: &Scope) -> Result<Seen> {
     v.sort_by(|a, b| b.last_seen.cmp(&a.last_seen).then(b.queries.cmp(&a.queries)));
     Ok(Seen {
         observed: v,
-        last_ip: last,
         complete,
-        only_integrated: integrated && !standalone,
     })
 }
 
@@ -491,32 +251,6 @@ pub(crate) fn is_mac_key(key: &str) -> bool {
             .all(|p| p.len() == 2 && p.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
-/// The MAC and address a device key gives `configured`: a MAC key is its MAC; a client name is
-/// that entry's first MAC; an address is itself; else the address it was last seen with.
-pub fn identity(
-    model: &Model,
-    key: &str,
-    last_ip: Option<&str>,
-) -> (Option<String>, Option<IpAddr>, Option<String>) {
-    let entry = model.clients.iter().find(|c| c.name == key);
-    let mac = if is_mac_key(key) {
-        Some(key.to_ascii_lowercase())
-    } else {
-        entry.and_then(|c| c.macs.first().map(|m| m.to_ascii_lowercase()))
-    };
-    let ip = ip_of(key).or_else(|| last_ip.and_then(ip_of));
-    let client = entry.map(|c| c.name.clone()).or_else(|| {
-        mac.as_deref().and_then(|m| {
-            model
-                .clients
-                .iter()
-                .find(|c| c.macs.iter().any(|x| x.eq_ignore_ascii_case(m)))
-                .map(|c| c.name.clone())
-        })
-    });
-    (mac, ip, client)
-}
-
 /// The scope's bounds as a range (for the answer).
 pub fn scope_range(scope: &Scope) -> crate::web::range::Range {
     crate::web::range::Range {
@@ -528,80 +262,6 @@ pub fn scope_range(scope: &Scope) -> crate::web::range::Range {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::model::ProfileDef;
-
-    fn model() -> Model {
-        let mut m = Model::default();
-        for (id, sources) in [
-            ("kids", vec!["192.168.0.0/16"]),
-            ("adults", vec!["aa:bb:cc:dd:ee:01"]),
-            ("strict", vec!["0.0.0.0/0"]),
-        ] {
-            let mut p = ProfileDef {
-                id: id.into(),
-                name: id.into(),
-                ..Default::default()
-            };
-            p.edge.admitted_sources = sources.into_iter().map(str::to_string).collect();
-            m.profiles.insert(id.into(), p);
-        }
-        m.clients = vec![
-            ClientDef {
-                name: "tablet".into(),
-                macs: vec!["aa:bb:cc:dd:ee:02".into()],
-                profile: Some("kids".into()),
-                ..Default::default()
-            },
-            ClientDef {
-                name: "lan".into(),
-                source_ips: vec!["192.168.0.0/16".into()],
-                profile: Some("kids".into()),
-                ..Default::default()
-            },
-            ClientDef {
-                name: "office".into(),
-                source_ips: vec!["192.168.1.0/24".into()],
-                profile: Some("adults".into()),
-                ..Default::default()
-            },
-        ];
-        m.settings.default_profile = Some("strict".into());
-        m
-    }
-
-    #[test]
-    fn configured_follows_the_edges_choice() {
-        let m = model();
-        let ip = |s: &str| s.parse::<IpAddr>().ok();
-        let c = configured(&m, Some("aa:bb:cc:dd:ee:02"), ip("10.0.0.1"));
-        assert_eq!(
-            (c.profile.as_deref(), c.reason.as_str()),
-            (Some("strict"), "default"),
-            "kids doesn't admit 10/8"
-        );
-        let c = configured(&m, Some("aa:bb:cc:dd:ee:02"), ip("192.168.5.5"));
-        assert_eq!(
-            (c.profile.as_deref(), c.reason.as_str(), c.client.as_deref()),
-            (Some("kids"), "client_mac", Some("tablet"))
-        );
-        // The most specific range first, passing over a profile that doesn't admit the device.
-        let c = configured(&m, None, ip("192.168.1.9"));
-        assert_eq!(
-            (c.profile.as_deref(), c.reason.as_str(), c.client.as_deref()),
-            (Some("kids"), "client_range", Some("lan"))
-        );
-        let c = configured(&m, Some("aa:bb:cc:dd:ee:01"), ip("192.168.1.9"));
-        assert_eq!(
-            (c.profile.as_deref(), c.client.as_deref()),
-            (Some("adults"), Some("office"))
-        );
-        let c = configured(&m, None, ip("172.16.0.1"));
-        assert_eq!(
-            (c.profile.as_deref(), c.reason.as_str()),
-            (Some("strict"), "default")
-        );
-    }
-
     #[test]
     fn only_six_hex_pairs_make_a_mac_key() {
         for key in ["aa:bb:cc:dd:ee:02", "AA:BB:CC:DD:EE:0F"] {
@@ -617,13 +277,5 @@ mod tests {
         ] {
             assert!(!is_mac_key(key), "{key}");
         }
-        let (mac, ip, _) = identity(&model(), "2001:db8::ab:cd:e", None);
-        assert_eq!(mac, None, "an IPv6 device key is an address, not a MAC");
-        assert_eq!(ip, "2001:db8::ab:cd:e".parse().ok());
-        let (mac, _, client) = identity(&model(), "AA:BB:CC:DD:EE:02", None);
-        assert_eq!(
-            (mac.as_deref(), client.as_deref()),
-            (Some("aa:bb:cc:dd:ee:02"), Some("tablet"))
-        );
     }
 }

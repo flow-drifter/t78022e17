@@ -3,7 +3,7 @@
 //! this release's code defaults and the profile's overrides. There are no profile presets.
 //!
 //! - **Managed** fields never inherit: identity (`id`, `name`, `system`) and relationships
-//!   (`admitted_sources`, `allow`, `block`, `upstream_group`, `forward_zones`,
+//!   (`allow`, `block`, `upstream_group`, `forward_zones`,
 //!   `lookup_providers`, `trial_bundles`).
 //! - **Code defaults**: `ProfileDef`'s defaults for every other field: `ttl`, `block_response`,
 //!   `response_checks`, `firewall`, `query_log`, `temporary_allows`, `before_answer_budget_ms`,
@@ -28,7 +28,6 @@ pub const MANAGED: &[&str] = &[
     "id",
     "name",
     "system",
-    "admitted_sources",
     "allow",
     "block",
     "upstream_group",

@@ -2,14 +2,14 @@
 //!
 //! | Route | What |
 //! |---|---|
-//! | `GET controllers`, `GET`, `PUT`, `DELETE controllers/{edge}` | each integrated edge's own single-site controller |
-//! | `GET status` | per integrated edge: its controller's reads, its snapshot's age, its assignment |
+//! | `GET controllers`, `GET`, `PUT controllers/{edge}` | each edge's own single-site controller |
+//! | `GET status` | per edge: its controller's reads, its snapshot's age, its assignment |
 //! | `GET networks`, `clients`, `devices`, `groups` (`?edge=`) | the snapshots' objects, with bindings and effective profiles |
 //! | `GET bindings` (`?edge=`), `POST bindings` | the bindings; a previewed set of changes saved, all or none |
 //! | `POST preview` | what binding changes would change, without saving them |
 //! | `GET profile-usage` (`?profile=`) | the bindings and edges each profile serves |
 //! | `GET writes`, `POST writes` (`202`) | controller writes and how far each got |
-//! | `GET network-policies` (`?edge=`), `PUT network-policies` | each integrated network's DNS redirection and destination access, with what the edges proved and the NAT work; one policy changed |
+//! | `GET network-policies` (`?edge=`), `PUT network-policies` | each network's DNS redirection and destination access, with what the edges proved and the NAT work; one policy changed |
 //! | `DELETE network-policies/cleanup/{marker}` | dismiss a NAT rule Picket can't prove gone |
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -61,9 +61,6 @@ pub struct ControllerBody {
     /// trust in a self-signed console certificate.
     #[serde(default)]
     pub pin_sha256: Option<String>,
-    /// Picket may write to the controller (renames, memberships, groups it creates). Default false.
-    #[serde(default)]
-    pub writes: bool,
     /// Seconds between periodic reads, 60 to 3600 (default 300).
     #[serde(default)]
     pub refresh_s: Option<u32>,
@@ -73,10 +70,10 @@ pub struct ControllerBody {
     pub max_age_s: Option<u64>,
 }
 
-/// An integrated edge's controller.
+/// An edge's controller.
 #[derive(Clone, Debug, Serialize, JsonSchema)]
 pub struct ControllerView {
-    /// The integrated edge: the only one that talks to this controller.
+    /// The edge: the only one that talks to this controller.
     pub edge: String,
     pub url: String,
     pub api_key_secret: String,
@@ -87,7 +84,6 @@ pub struct ControllerView {
     pub generation: String,
     pub trust_store: Option<String>,
     pub pin_sha256: Option<String>,
-    pub writes: bool,
     pub refresh_s: u32,
     pub max_age_s: u64,
     pub updated_at: String,
@@ -102,7 +98,6 @@ fn controller_view(c: &Controller, model: &Model) -> ControllerView {
         generation: c.generation.clone(),
         trust_store: c.trust_store.clone(),
         pin_sha256: c.pin_sha256.clone(),
-        writes: c.writes,
         refresh_s: c.refresh_s,
         max_age_s: c.max_age_s,
         updated_at: c.updated_at.clone(),
@@ -176,7 +171,6 @@ pub fn check_controller(edge: &str, b: &ControllerBody, model: &Model, now: &str
         api_key_secret: b.api_key_secret.clone(),
         trust_store: b.trust_store.clone(),
         pin_sha256: b.pin_sha256.clone(),
-        writes: b.writes,
         refresh_s,
         max_age_s,
         updated_at: now.to_owned(),
@@ -246,22 +240,6 @@ async fn put_controller(
     Ok(Json(controller_view(&c, &model)))
 }
 
-async fn delete_controller(
-    State(s): State<SharedState>,
-    ApiPath(edge): ApiPath<String>,
-) -> ApiResult<StatusCode> {
-    let e = edge.clone();
-    if !s
-        .db
-        .write(move |db| store::delete_controller(db, &e).map_err(CoreError::from))
-        .await?
-    {
-        return Err(no_controller(&edge));
-    }
-    s.edges.publisher.trigger(Some(&edge));
-    Ok(StatusCode::NO_CONTENT)
-}
-
 // ---------------------------------------------------------------------------------------------
 // Status
 
@@ -305,7 +283,7 @@ pub enum Freshness {
     Fresh,
     /// Older than three refresh periods: reconciliation has stopped; still in force.
     Stale,
-    /// Older than `max_age_s`: the edge refuses integrated access.
+    /// Older than `max_age_s`: the edge refuses DNS.
     Expired,
     /// No complete read yet.
     Missing,
@@ -327,7 +305,7 @@ pub struct SiteStatus {
     pub freshness: Freshness,
 }
 
-/// Where an integrated edge's assignment stands.
+/// Where an edge's assignment stands.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum AssignmentState {
@@ -335,13 +313,13 @@ pub enum AssignmentState {
     Active,
     /// Issued; the edge hasn't reported applying it yet.
     Pending,
-    /// The lease ended: the edge refuses integrated access.
+    /// The lease ended: the edge refuses DNS.
     Expired,
     /// None to issue: no complete read of the edge's controller yet.
     Missing,
 }
 
-/// An integrated edge: its controller, its reads and snapshot, and its assignment.
+/// An edge: its controller, its reads and snapshot, and its assignment.
 #[derive(Clone, Debug, Serialize, JsonSchema)]
 pub struct EdgeStatus {
     pub edge: String,
@@ -351,7 +329,8 @@ pub struct EdgeStatus {
     pub gateway_unavailable: Option<String>,
     pub last_read: Option<ReadView>,
     pub last_complete_read: Option<ReadView>,
-    /// Writes are enabled and the last read found the key's role permits them.
+    /// The last complete read is recent and found a key whose role permits writes, and no read
+    /// since found more than one site.
     pub writes_enabled: bool,
     pub site: SiteStatus,
     /// The assignment issued now (its id).
@@ -367,7 +346,7 @@ pub struct EdgeStatus {
 /// `GET unifi/status`.
 #[derive(Clone, Debug, Serialize, JsonSchema)]
 pub struct StatusView {
-    /// Every integrated edge (every edge with a controller).
+    /// Every edge (every edge with a controller).
     pub edges: Vec<EdgeStatus>,
 }
 
@@ -441,7 +420,7 @@ async fn status(State(s): State<SharedState>) -> ApiResult<Json<StatusView>> {
                 name: def.name.clone(),
                 controller: controller_view(c, &model),
                 gateway_unavailable: inputs.gateway_unavailable(&c.edge),
-                writes_enabled: c.writes && writable_read(c, multi_site, complete.as_ref(), now).is_ok(),
+                writes_enabled: writable_read(c, multi_site, complete.as_ref(), now).is_ok(),
                 last_read: last.map(read_view),
                 last_complete_read: complete.map(read_view),
                 site,
@@ -464,7 +443,7 @@ async fn status(State(s): State<SharedState>) -> ApiResult<Json<StatusView>> {
 #[derive(Clone, Debug, Serialize, JsonSchema)]
 pub struct BindingView {
     pub id: String,
-    /// The integrated edge that owns it; the object is of its controller.
+    /// The edge that owns it; the object is of its controller.
     pub edge: String,
     pub kind: BindingKind,
     /// The object's controller id.
@@ -518,7 +497,7 @@ pub struct BindingBody {
     /// in force. Absent for a new one, whose id core sets.
     #[serde(default)]
     pub id: Option<String>,
-    /// The integrated edge that owns it; the object is of its controller.
+    /// The edge that owns it; the object is of its controller.
     pub edge: String,
     pub kind: BindingKind,
     /// The object's controller id (from `GET unifi/networks` or `groups`).
@@ -893,7 +872,7 @@ fn selected_snapshots<'a>(
 pub struct NetworkView {
     /// Controller generation that supplied the inventory row.
     pub generation: String,
-    /// The integrated edge whose controller reported it.
+    /// The edge whose controller reported it.
     pub edge: String,
     #[serde(flatten)]
     pub network: Network,
@@ -906,7 +885,7 @@ pub struct NetworkView {
 pub struct ClientView {
     /// Controller generation that supplied the inventory row.
     pub generation: String,
-    /// The integrated edge whose controller reported it.
+    /// The edge whose controller reported it.
     pub edge: String,
     #[serde(flatten)]
     pub client: ClientInfo,
@@ -919,7 +898,7 @@ pub struct ClientView {
 pub struct DeviceView {
     /// Controller generation that supplied the inventory row.
     pub generation: String,
-    /// The integrated edge whose controller reported it.
+    /// The edge whose controller reported it.
     pub edge: String,
     #[serde(flatten)]
     pub device: DeviceInfo,
@@ -933,7 +912,7 @@ pub struct DeviceView {
 pub struct GroupView {
     /// Controller generation that supplied the inventory row.
     pub generation: String,
-    /// The integrated edge whose controller reported it.
+    /// The edge whose controller reported it.
     pub edge: String,
     pub kind: GroupKind,
     pub id: String,
@@ -1440,7 +1419,7 @@ pub enum WriteViewState {
     /// A read shows it (the edge's read-back, or core's next complete read).
     Verified,
     Failed,
-    /// The edge didn't take it within 15 minutes (or writes were turned off).
+    /// The edge didn't take it within 15 minutes.
     Expired,
 }
 
@@ -1456,7 +1435,7 @@ pub struct WriteActivation {
 #[derive(Clone, Debug, Serialize, JsonSchema)]
 pub struct WriteView {
     pub id: String,
-    /// The integrated edge whose controller it was sent to.
+    /// The edge whose controller it was sent to.
     pub edge: String,
     pub op: WriteOp,
     pub requested_at: String,
@@ -1478,7 +1457,7 @@ pub struct WriteView {
 pub struct WriteBody {
     /// Controller generation that supplied the inventory row.
     pub generation: String,
-    /// The integrated edge whose controller to write to.
+    /// The edge whose controller to write to.
     pub edge: String,
     pub op: WriteOp,
 }
@@ -1710,9 +1689,7 @@ fn writable_read<'a>(
             (0..crate::util::sat_i64(u64::from(c.refresh_s) * super::STALE_REFRESHES)).contains(&age)
         })
     };
-    let Some(complete) =
-        complete.filter(|r| r.capabilities.writes && r.capabilities.role == wire::Role::Admin)
-    else {
+    let Some(complete) = complete.filter(|r| r.capabilities.role == wire::Role::Admin) else {
         return Err(CoreError::ConflictCode(
             "read_only",
             "the last complete read didn't find a key whose role permits writes".into(),
@@ -1743,11 +1720,6 @@ async fn create_write(
         )
         .into());
     };
-    if !c.writes {
-        return Err(
-            CoreError::ConflictCode("writes_disabled", "controller writes are turned off".into()).into(),
-        );
-    }
     if body.generation != c.generation {
         return Err(CoreError::ConflictCode(
             "controller_changed",
@@ -1792,9 +1764,7 @@ async fn create_write(
             let tx = db.transaction()?;
             // The controller as this transaction sees it: one replaced since the checks never
             // gets the write. (The edge checks the key's role again before writing.)
-            if !store::controller(&tx, &edge)?
-                .is_some_and(|ctl| ctl.writes && ctl.generation == w2.generation)
-            {
+            if store::generation(&tx, &edge)?.as_ref() != Some(&w2.generation) {
                 return Err(CoreError::ConflictCode(
                     "changed",
                     "the controller changed meanwhile: try again".into(),
@@ -1826,7 +1796,7 @@ async fn create_write(
 // ---------------------------------------------------------------------------------------------
 // Network policies (DNS redirection and destination access per network)
 
-/// `PUT unifi/network-policies`: one network's policy on one integrated edge, composed from a
+/// `PUT unifi/network-policies`: one network's policy on one edge, composed from a
 /// `GET unifi/network-policies` row.
 #[derive(Clone, Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -1929,9 +1899,6 @@ fn check_policy(
         );
     }
     if b.policy.redirect == RedirectMode::Manage {
-        if !c.writes {
-            return conflict("writes_disabled", "Manage needs controller writes on".into());
-        }
         if caps.is_none_or(|k| k.role != wire::Role::Admin) {
             return conflict("read_only", "Manage needs an API key whose role may write".into());
         }
@@ -2081,7 +2048,7 @@ pub fn routes() -> Routes {
     const T: &str = "unifi";
     Routes::new()
         .route(
-            Op::get("/unifi/controllers", "listUnifiControllers", "Each integrated edge's UniFi controller", T)
+            Op::get("/unifi/controllers", "listUnifiControllers", "Each edge's UniFi controller", T)
                 .ok::<Vec<ControllerView>>(),
             list_controllers,
         )
@@ -2095,7 +2062,7 @@ pub fn routes() -> Routes {
             Op::put(
                 "/unifi/controllers/{edge}",
                 "putUnifiController",
-                "Set the edge's own UniFi controller, which makes it integrated: the console URL of a single-site controller (such as the UniFi gateway's own Network application; the edge refuses one that lists more than one site), the secret holding the API key, how its certificate is trusted, writes, the refresh period and the assignments' maximum age. Another URL, key secret, trust store or pin starts a new generation: the old one's snapshot and reads go, and bindings and writes made under it don't apply until confirmed again",
+                "Set the edge's own UniFi controller: the console URL of a single-site controller (such as the UniFi gateway's own Network application; the edge refuses one that lists more than one site), the secret holding the API key (an admin's: Picket also writes), how its certificate is trusted, the refresh period and the assignments' maximum age. Another URL, key secret, trust store or pin starts a new generation: the old one's snapshot and reads go, and bindings and writes made under it don't apply until confirmed again",
                 T,
             )
             .query::<ControllerEdit>()
@@ -2106,28 +2073,17 @@ pub fn routes() -> Routes {
             put_controller,
         )
         .route(
-            Op::delete(
-                "/unifi/controllers/{edge}",
-                "deleteUnifiController",
-                "Remove the edge's controller and its snapshot and reads: the edge is standalone again; its bindings stay, applying again only once confirmed under a controller",
-                T,
-            )
-            .no_content()
-            .err("404", "The edge has no controller."),
-            delete_controller,
-        )
-        .route(
             Op::get(
                 "/unifi/status",
                 "getUnifiStatus",
-                "Each integrated edge's controller, its reads and capabilities, its snapshot's age and expiry, and its assignment and lease",
+                "Each edge's controller, its reads and capabilities, its snapshot's age and expiry, and its assignment and lease",
                 T,
             )
             .ok::<StatusView>(),
             status,
         )
         .route(
-            Op::get("/unifi/networks", "listUnifiNetworks", "The networks of the integrated edges' snapshots (one edge's with edge), with their bindings", T)
+            Op::get("/unifi/networks", "listUnifiNetworks", "The networks of the edges' snapshots (one edge's with edge), with their bindings", T)
                 .query::<EdgeFilter>()
                 .ok::<Vec<NetworkView>>(),
             networks,
@@ -2139,19 +2095,19 @@ pub fn routes() -> Routes {
             super::icons::get,
         )
         .route(
-            Op::get("/unifi/clients", "listUnifiClients", "The clients of the integrated edges' snapshots, with the profiles each gets on its edge and why", T)
+            Op::get("/unifi/clients", "listUnifiClients", "The clients of the edges' snapshots, with the profiles each gets on its edge and why", T)
                 .query::<EdgeFilter>()
                 .ok::<Vec<ClientView>>(),
             clients,
         )
         .route(
-            Op::get("/unifi/devices", "listUnifiDevices", "The UniFi devices (gateways included) of the integrated edges' snapshots, with their adoption, tags and profiles", T)
+            Op::get("/unifi/devices", "listUnifiDevices", "The UniFi devices (gateways included) of the edges' snapshots, with their adoption, tags and profiles", T)
                 .query::<EdgeFilter>()
                 .ok::<Vec<DeviceView>>(),
             devices,
         )
         .route(
-            Op::get("/unifi/groups", "listUnifiGroups", "The client groups and device tags of the integrated edges' snapshots, with their bindings", T)
+            Op::get("/unifi/groups", "listUnifiGroups", "The client groups and device tags of the edges' snapshots, with their bindings", T)
                 .query::<EdgeFilter>()
                 .ok::<Vec<GroupView>>(),
             groups,
@@ -2210,13 +2166,13 @@ pub fn routes() -> Routes {
             Op::post(
                 "/unifi/writes",
                 "createUnifiWrite",
-                "Ask an integrated edge to write to its controller: rename a client, change an existing client's groups or device's tags among those bound to a profile (other memberships stay), or create a Picket:Profile:<profile> group or tag. Needs a recent complete read whose key may write. Answered once queued (202); follow it in GET unifi/writes",
+                "Ask an edge to write to its controller: rename a client, change an existing client's groups or device's tags among those bound to a profile (other memberships stay), or create a Picket:Profile:<profile> group or tag. Needs a recent complete read whose key may write. Answered once queued (202); follow it in GET unifi/writes",
                 T,
             )
             .body::<WriteBody>()
             .ok::<WriteView>()
             .status("202")
-            .err("409", "`no_controller`, `controller_changed` (reload the inventory), `writes_disabled`, `multi_site_unsupported` (the latest read lists more than one site), `read_only` (no complete read found a key that may write), `stale_read` (no recent complete read), `no_snapshot` (none within its maximum age), `unsupported` (the controller lacks client groups or device tags), `not_mapped` (a group or tag bound to no profile), `exists` (a group or tag of that name: bind it explicitly), `too_many_writes`, `changed` (the controller changed meanwhile). Nothing changed.")
+            .err("409", "`no_controller`, `controller_changed` (reload the inventory), `multi_site_unsupported` (the latest read lists more than one site), `read_only` (no complete read found a key that may write), `stale_read` (no recent complete read), `no_snapshot` (none within its maximum age), `unsupported` (the controller lacks client groups or device tags), `not_mapped` (a group or tag bound to no profile), `exists` (a group or tag of that name: bind it explicitly), `too_many_writes`, `changed` (the controller changed meanwhile). Nothing changed.")
             .err("422", "`invalid`: an unknown edge, client, device, group, tag or profile, or a malformed op. Nothing changed."),
             create_write,
         )
@@ -2224,7 +2180,7 @@ pub fn routes() -> Routes {
             Op::get(
                 "/unifi/network-policies",
                 "listUnifiNetworkPolicies",
-                "Every integrated edge's networks (one edge's with edge) with their DNS redirection and destination access policy, what the edge last proved of them, its NAT results and the NAT rules still to clean up; and a row for each network whose rules are left over from a controller or network gone",
+                "Every edge's networks (one edge's with edge) with their DNS redirection and destination access policy, what the edge last proved of them, its NAT results and the NAT rules still to clean up; and a row for each network whose rules are left over from a controller or network gone",
                 T,
             )
             .query::<EdgeFilter>()
@@ -2236,12 +2192,12 @@ pub fn routes() -> Routes {
             Op::put(
                 "/unifi/network-policies",
                 "putUnifiNetworkPolicy",
-                "Change one network's policy on one integrated edge, as read from GET unifi/network-policies (its controller generation): checked against the edge's latest read and its controller, then saved as an edge change with the usual config checks. Every field off removes the policy. Any other policy is confirmed by this request under the generation: a policy applies only as confirmed here, so one saved any other way, or left from another controller generation, stays suspended (the row's suspended says why) until it is sent here again",
+                "Change one network's policy on one edge, as read from GET unifi/network-policies (its controller generation): checked against the edge's latest read and its controller, then saved as an edge change with the usual config checks. Every field off removes the policy. Any other policy is confirmed by this request under the generation: a policy applies only as confirmed here, so one saved any other way, or left from another controller generation, stays suspended (the row's suspended says why) until it is sent here again",
                 T,
             )
             .body::<NetworkPolicyBody>()
             .ok::<super::nat::PolicyRow>()
-            .err("409", "`no_controller`, `controller_changed` (read again), `no_snapshot`, `object_missing` (only off is taken for a network gone from the read), `network_disabled`, `network_routed`, and for manage `writes_disabled`, `read_only` or `unsupported`. Nothing changed.")
+            .err("409", "`no_controller`, `controller_changed` (read again), `no_snapshot`, `object_missing` (only off is taken for a network gone from the read), `network_disabled`, `network_routed`, and for manage `read_only` or `unsupported`. Nothing changed.")
             .err("422", "`invalid`: an unknown edge or a malformed network id; or the edge's config checks (`too_many`, `networks_replace_interfaces`, …). Nothing changed."),
             put_network_policy,
         )

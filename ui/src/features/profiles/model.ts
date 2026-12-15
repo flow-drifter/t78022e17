@@ -4,14 +4,13 @@
 // list, who a profile reaches, and how far a trial's figures can be trusted.
 import type { Provenance } from "@/components/patterns/setting-field";
 import type { DataValue } from "@/components/patterns/data-state";
-import type { BundleDef, BundleStatus, ClientDef, ConfigChange, ListenerDef, LookupProviderDef, ProfileDef, ResolvedView, SeenDevice } from "@/api/types";
+import type { BundleDef, BundleStatus, ConfigChange, ListenerDef, LookupProviderDef, ProfileDef, ResolvedView } from "@/api/types";
 import { formatNumber, parseDuration } from "@/lib/format";
 import { isProfileId, profileIdFromName } from "@/lib/ids";
 import { deepEqual } from "@/lib/merge";
 import { schemaDefault } from "@/lib/provenance";
 import { BLOCK_RESPONSE, CATEGORY, FW_GRANULARITY, FW_CONFIRM, FW_ON_FULL, LOOKUP_TIMING, PRIVATE_REVERSE, QUERY_LOG, RESPONSE_CHECKS, label } from "@/lib/terms";
 import { escapeControl } from "@/lib/text";
-import { devicesUsingProfile } from "@/features/devices/protection";
 import { isIpv4Address, isIpv6Address } from "@/features/network/addresses";
 
 export const PROFILE_SCHEMA = "ProfileDef";
@@ -45,7 +44,6 @@ export interface ProfileValues {
   private_reverse: string;
   response_checks: string;
   ttl: { min: number | null; max: number | null };
-  admitted_sources: string[];
   browser_list: { enabled: boolean };
   /**
    * The behaviour the profile sets here (#71, core's `config::profile_live`), by intent path
@@ -59,7 +57,7 @@ export interface ProfileValues {
 // Live defaults (#71, decision record 0220): a profile stores its intent.
 
 /** A profile's identity and relationships: never inherited, always sent. */
-export const PROFILE_MANAGED = ["id", "name", "admitted_sources", "allow", "block", "upstream_group", "forward_zones", "lookup_providers", "trial_bundles"] as const;
+export const PROFILE_MANAGED = ["id", "name", "allow", "block", "upstream_group", "forward_zones", "lookup_providers", "trial_bundles"] as const;
 
 /** A profile's intent as "Save mine over it" merges it (features/lists/inherit.ts `mergeIntents`). */
 export const PROFILE_LAYERS = {
@@ -182,7 +180,6 @@ export function valuesOf(p: Partial<ProfileDef> | undefined, overrides: readonly
     private_reverse: p?.private_reverse ?? d.private_reverse,
     response_checks: p?.response_checks ?? d.response_checks,
     ttl: { min: ttl.min ?? 0, max: ttl.max ?? 300 },
-    admitted_sources: [...(p?.admitted_sources ?? d.admitted_sources)],
     browser_list: { enabled: p?.browser_list?.enabled ?? false },
     $overrides: [...overrides].sort((a, b) => a.localeCompare(b)),
   };
@@ -272,7 +269,6 @@ export const FIELDS = {
   response_checks: { label: "Answer checks", tab: "settings", section: "answers" },
   private_reverse: { label: "Reverse lookups of private addresses", tab: "settings", section: "answers" },
   forward_zones: { label: "Forward zones", tab: "settings", section: "answers" },
-  admitted_sources: { label: "Admitted sources", tab: "settings", section: "sources" },
   "browser_list.enabled": { label: "Publish browser lists", tab: "settings", section: "browser" },
 } satisfies Record<string, { label: string; tab: ProfileTab; section: string }>;
 
@@ -359,7 +355,7 @@ export function durationWords(d: string | null | undefined): string {
  * Where a field's value comes from, for `SettingField` (#71): Set here when the profile's intent
  * sets it (core's `stored`, kept in `$overrides`), with what Reset brings back, even when that
  * equals the inherited value; Default otherwise. Identity and relationships (the upstream group,
- * the bundles, the admitted sources) have no provenance: undefined, and the field shows no tag.
+ * the bundles) have no provenance: undefined, and the field shows no tag.
  * `inherited` is what the profile inherits (core's `inherited`).
  */
 export function provenanceOf(path: string, v: ProfileValues, inherited: ProfileValues = INHERITED_DEFAULTS): Provenance | undefined {
@@ -384,7 +380,6 @@ export function valueWords(path: string, v: ProfileValues): string {
   const say = SAY[path];
   if (path === "traffic_alerts.lookup_providers") return value === null ? "every security lookup provider" : (value as string[]).length ? (value as string[]).map(escapeControl).join(", ") : "none";
   if (path === "forward_zones") return (value as string[]).length ? (value as string[]).map(escapeControl).join(", ") : "no forward zone";
-  if (path === "admitted_sources") return (value as string[]).length ? (value as string[]).map(escapeControl).join(", ") : "no one";
   if (value === null || value === undefined) return "—";
   if (say) return say(value as never);
   return typeof value === "string" || typeof value === "number" || typeof value === "boolean" ? String(value) : JSON.stringify(value);
@@ -530,7 +525,6 @@ export function validateProfile(v: ProfileValues, ctx: CheckContext): Record<str
 /** What core would warn about, said beside the setting before saving. */
 export function profileWarnings(v: ProfileValues): Record<string, string> {
   const out: Record<string, string> = {};
-  if (v.admitted_sources.length === 0) out.sources = "This profile admits no sources on standalone edges.";
   if (v.block_response.type === "custom_ip" && v.firewall.add_entries)
     out.blocked = "Blocked answers open no firewall entry. Check that clients can reach the block page locally or through a permanent exception in the network firewall.";
   else if ((v.block_response.ttl ?? 0) > 890) out.blocked = "Edges hold a blocked reply for at most 890 seconds: a longer lifetime is cut to that.";
@@ -671,35 +665,6 @@ export function profileEndpoints(profileId: string, listeners: ListenerDef[]): P
   return out;
 }
 
-export interface Reach {
-  /** It is the default profile: every device no client entry gives another profile gets it. */
-  isDefault: boolean;
-  /** The client entries that assign it. */
-  entries: ClientDef[];
-  /** The seen devices that get it through a client entry or the default. Never those that select it by an endpoint. */
-  devices: SeenDevice[];
-  /** The devices that chose it by a listener endpoint in the last 24 h, as core counts them; null when not read. */
-  endpoint?: { devices: number; complete: boolean } | null;
-}
-
-/** Who gets a profile by the configuration as it is: the client list and the default. */
-export function reachOf(profileId: string, clients: ClientDef[], devices: SeenDevice[], defaultProfile: string | null | undefined): Reach {
-  return {
-    isDefault: defaultProfile === profileId,
-    entries: clients.filter((c) => c.profile === profileId),
-    devices: devicesUsingProfile(profileId, devices),
-  };
-}
-
-const count = (n: number, one: string, many = `${one}s`) => `${formatNumber(n)} ${n === 1 ? one : many}`;
-
-/** A profile's reach in one sentence, for a table cell or an impact note. */
-export function reachWords(r: Reach): string {
-  const parts = [r.isDefault && "the default profile", r.entries.length > 0 && count(r.entries.length, "client entry", "client entries")].filter(Boolean);
-  const how = parts.length ? parts.join(" and ") : "no client entry, and not the default";
-  return `${how.charAt(0).toUpperCase()}${how.slice(1)}: ${count(r.devices.length, "seen device")}`;
-}
-
 // ---------------------------------------------------------------------------------------------
 // What a staged change does (DESIGN §6.9)
 
@@ -753,6 +718,8 @@ export function changeLines(saved: ProfileValues, draft: ProfileValues): string[
 // ---------------------------------------------------------------------------------------------
 // Trials: what the figures cover (apps/picket-core/src/logs/query.rs `trial_results`, logs/trial.rs)
 
+const count = (n: number, one: string, many = `${one}s`) => `${formatNumber(n)} ${n === 1 ? one : many}`;
+
 /**
  * The limits core's trial results are cut at. Until core reports completeness itself (API-NEEDS
  * A-19), the total and the lists' lengths are the only signals, read by how core collects
@@ -792,7 +759,7 @@ export function trialNames(total: number, rows: number): TrialTable {
 
 /** What a row of the devices table is: core keys a match by the record's device, else by its source address (`coalesce(device, client_ip)`). */
 export const TRIAL_DEVICE_ROWS =
-  "A row is a device the edges identified, by its MAC address or its client entry. Queries they could not tie to a device are listed under the source address they came from, each address as a device of its own.";
+  "A row is a device the edges identified, by its MAC address. Queries they could not tie to a device are listed under the source address they came from, each address as a device of its own.";
 
 /**
  * What the devices table holds, given the names table's length too (a match core left out for

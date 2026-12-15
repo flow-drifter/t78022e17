@@ -249,7 +249,7 @@ function SettingsBody({ settings, tab }: { settings: ReturnType<typeof useSettin
             {tab === "alerts" && <AlertsTab api={api} />}
             {tab === "dnssec" && <AuditsTab api={api} />}
             {tab === "feeds" && <DownloadsTab api={api} />}
-            {tab === "edges" && <EdgesTab api={api} defaultProfile={view.settings.default_profile} />}
+            {tab === "edges" && <EdgesTab api={api} />}
             <ChangeList api={api} />
           </FormShell>
         )}

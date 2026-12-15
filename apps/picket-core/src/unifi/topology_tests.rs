@@ -648,7 +648,7 @@ fn alert_context_is_enriched_late_and_survives_purge() {
     assert_eq!(kept.ctags, ["kids", "school"]);
 }
 
-/// A standalone edge's record (no UniFi evidence) gets no context: topology never names a
+/// A record without UniFi evidence gets no context: topology never names a
 /// device for it, nor for a record the query log keeps without one.
 #[test]
 fn records_without_unifi_evidence_get_no_context() {
@@ -668,7 +668,7 @@ fn records_without_unifi_evidence_get_no_context() {
         client_ip: "192.168.1.10".into(),
         ..Default::default()
     };
-    assert!(!Facts::of(&plain).integrated());
+    assert!(!Facts::of(&plain).recorded());
     capture_in(&c, a, &plain, &ts(T0 + H)).unwrap();
     assert!(load(&c, a).unwrap().is_none());
 }

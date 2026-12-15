@@ -17,7 +17,7 @@ import { Label } from "@/components/ui/label";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { useBundleStatuses, useEntities } from "@/api/queries";
 import { ApiError, NO_SUCH_ENDPOINT, errorMessage } from "@/api/errors";
-import type { ClientDef, Explanation, ProfileDef } from "@/api/types";
+import type { Explanation, ProfileDef } from "@/api/types";
 import { isIpAddress } from "@/features/network/addresses";
 import { effectiveScope } from "@/features/profiles/model";
 import { fetchExplain } from "@/features/queries/explain";
@@ -72,21 +72,18 @@ export function CheckNamePage() {
   const search: CheckSearch = useSearch({ strict: false });
   const navigate = useNavigate();
   const profiles = useEntities("profiles");
-  const clients = useEntities("clients");
   const [name, setName] = React.useState(search.name ?? "");
   const [qtype, setQtype] = React.useState(search.qtype ?? "A");
   const [profile, setProfile] = React.useState<string | null>(search.profile ?? null);
-  const [clientName, setClientName] = React.useState<string | null>(search.client ?? null);
   const [source, setSource] = React.useState(search.address ?? "");
   // The form follows the URL (a link, Back), and the URL follows the form on Check.
-  const urlKey = `${search.name ?? ""}\n${search.qtype ?? ""}\n${search.profile ?? ""}\n${search.client ?? ""}\n${search.address ?? ""}`;
+  const urlKey = `${search.name ?? ""}\n${search.qtype ?? ""}\n${search.profile ?? ""}\n${search.address ?? ""}`;
   const [at, setAt] = React.useState(urlKey);
   if (at !== urlKey) {
     setAt(urlKey);
     setName(search.name ?? "");
     setQtype(search.qtype ?? "A");
     setProfile(search.profile ?? null);
-    setClientName(search.client ?? null);
     setSource(search.address ?? "");
   }
   const sourceProblem = source.trim() && !isIpAddress(source.trim()) ? "This is not an address." : null;
@@ -96,17 +93,10 @@ export function CheckNamePage() {
   const submit = (e: React.SubmitEvent) => {
     e.preventDefault();
     if (!wire || !profile || sourceProblem) return;
-    void navigate({ to: "/check", search: { name: wire, qtype: qtype === "A" ? undefined : qtype, profile, client: clientName ?? undefined, address: source.trim() || undefined } });
-  };
-  // A client entry chooses the profile it names, and its name and tags go to rules that ask for them.
-  const pickClient = (v: string | null) => {
-    setClientName(v);
-    const p = (clients.data ?? []).find((c) => c.name === v)?.profile;
-    if (p) setProfile(p);
+    void navigate({ to: "/check", search: { name: wire, qtype: qtype === "A" ? undefined : qtype, profile, address: source.trim() || undefined } });
   };
   const asked = search.name && search.profile && !isAddress(search.name) ? { name: search.name, qtype: search.qtype ?? "A", profile: search.profile } : null;
   const chosen = asked ? (profiles.data ?? []).find((p) => p.id === asked.profile) : undefined;
-  const client = search.client ? (clients.data ?? []).find((c) => c.name === search.client) : undefined;
   return (
     <div className="space-y-4">
       <PageHeader
@@ -138,10 +128,6 @@ export function CheckNamePage() {
             <Label htmlFor="check-profile">Profile</Label>
             <IdSelect id="check-profile" value={profile} onChange={setProfile} options={(profiles.data ?? []).map((p) => ({ value: p.id ?? "", label: p.name ? `${p.name} (${p.id})` : p.id }))} />
           </div>
-          <div className="min-w-0 basis-56 space-y-1.5">
-            <Label htmlFor="check-client">As the client entry (optional)</Label>
-            <IdSelect id="check-client" value={clientName} onChange={pickClient} nullable noneLabel="No client entry" options={(clients.data ?? []).map((c) => ({ value: c.name ?? "" }))} />
-          </div>
           <div className="min-w-0 basis-48 space-y-1.5">
             <Label htmlFor="check-source">From the address (optional)</Label>
             <Input id="check-source" value={source} onChange={(e) => setSource(e.target.value)} placeholder="192.168.1.50" className="font-mono" autoComplete="off" spellCheck={false} aria-invalid={sourceProblem ? true : undefined} aria-describedby={sourceProblem ? "check-source-problem" : undefined} />
@@ -165,7 +151,7 @@ export function CheckNamePage() {
             Checked as <SafeText mono>{wire}</SafeText>, the form the name has in a DNS request.
           </p>
         )}
-        <p className="mt-2 text-small text-muted-foreground">A few rules apply only to a named client entry, its tags, or a source address or range; choose the entry and give the address to have them count. The entry also fills in its profile.</p>
+        <p className="mt-2 text-small text-muted-foreground">A few rules apply only to some clients. Those that ask for a source address or range count when you give one; to have a device’s MAC and tags count, use Preview on its page.</p>
         {profiles.error && (
           <p role="alert" className="mt-2 text-small text-critical-foreground">
             The profiles could not be read: {errorMessage(profiles.error)}
@@ -183,7 +169,7 @@ export function CheckNamePage() {
       ) : !chosen ? (
         <Empty title={`There is no profile ${escapeControl(asked.profile)}.`}>Choose one of the profiles above.</Empty>
       ) : (
-        <Result name={asked.name} qtype={asked.qtype} profile={chosen} client={client} address={search.address} />
+        <Result name={asked.name} qtype={asked.qtype} profile={chosen} address={search.address} />
       )}
     </div>
   );
@@ -191,7 +177,7 @@ export function CheckNamePage() {
 
 type Answers = Record<string, Explanation | { error: unknown }>;
 
-function Result({ name, qtype, profile, client, address }: { name: string; qtype: string; profile: ProfileDef; client: ClientDef | undefined; address: string | undefined }) {
+function Result({ name, qtype, profile, address }: Readonly<{ name: string; qtype: string; profile: ProfileDef; address: string | undefined }>) {
   const zones = useEntities("forward-zones");
   const providers = useEntities("lookup-providers");
   const statuses = useBundleStatuses();
@@ -207,11 +193,10 @@ function Result({ name, qtype, profile, client, address }: { name: string; qtype
         })
     : null;
   const bundles = bundlesToExplain(profile, (lookups ?? []).flatMap((l) => [...l.skips, ...l.onlyIn.flat()]));
-  const tags = (client?.tags ?? []).join(",");
   // One bundle at a time: each Explain reads up to 200,000 pattern rules. For the same reason the
   // answers are read once per check, not again on every return to the window: "Check again" asks anew.
   const answers = useQuery({
-    queryKey: ["bundle-explain", name, qtype, client?.name ?? "", tags, address ?? "", bundles],
+    queryKey: ["bundle-explain", name, qtype, address ?? "", bundles],
     enabled: lookups !== null,
     staleTime: Infinity,
     gcTime: 0,
@@ -221,7 +206,7 @@ function Result({ name, qtype, profile, client, address }: { name: string; qtype
       const out: Answers = {};
       for (const b of bundles) {
         try {
-          out[b] = await fetchExplain(b, name, qtype, signal, { sourceAddr: address, client: client?.name, tags: tags || undefined });
+          out[b] = await fetchExplain(b, name, qtype, signal, { sourceAddr: address });
         } catch (error) {
           if (signal.aborted) throw error;
           out[b] = { error };
@@ -277,12 +262,6 @@ function Result({ name, qtype, profile, client, address }: { name: string; qtype
           <Link to="/profiles/$profileId" params={{ profileId: profile.id ?? "" }} className="underline underline-offset-2">
             <SafeText>{profileName}</SafeText>
           </Link>
-          {client ? (
-            <>
-              {" "}
-              and the client entry <SafeText mono>{client.name}</SafeText>
-            </>
-          ) : null}
           , type {escapeControl(qtype)}
           {address ? (
             <>

@@ -13,8 +13,8 @@ use serde_json::{Value, json};
 
 use crate::admin::{self, CallError};
 use crate::local_config::{self, CoreUrl, SsdSetting};
-use crate::paths::{self, DataLayout, HostPlatform};
-use crate::service::{self, Options};
+use crate::paths::{self, DataLayout};
+use crate::service::{self, Options, Tuning};
 use crate::tls::{self, CoreVerifier, Pin};
 use crate::{diag, identity};
 
@@ -31,7 +31,7 @@ pub struct Cli {
 
 #[derive(Args, Debug, Clone)]
 pub struct Common {
-    /// edge.json (default: /data/picket/etc/edge.json on UniFi, /etc/picket/edge.json on Debian).
+    /// edge.json (default: /data/picket/etc/edge.json).
     #[arg(long, global = true)]
     pub config: Option<PathBuf>,
     /// Overrides edge.json's data_dir.
@@ -174,6 +174,15 @@ pub fn main() -> ExitCode {
 
 /// Run the complete CLI with the application's synchronous lookup catalogue.
 pub fn main_with_modules(modules: picket_lookup::Registry) -> ExitCode {
+    main_with(Tuning {
+        lookup_registry: Some(Arc::new(modules)),
+        diag_on_ssd: true,
+        ..Default::default()
+    })
+}
+
+/// Run the complete CLI, `run` with `tuning`.
+pub fn main_with(tuning: Tuning) -> ExitCode {
     diag::init_tracing();
     let cli = Cli::parse();
     match cli.cmd {
@@ -193,7 +202,7 @@ pub fn main_with_modules(modules: picket_lookup::Registry) -> ExitCode {
                     return ExitCode::FAILURE;
                 }
             };
-            let code = rt.block_on(service::run_with_modules(common.options(), modules));
+            let code = rt.block_on(service::run(common.options(), tuning));
             u8::try_from(code).map_or(ExitCode::FAILURE, ExitCode::from)
         }
         // Never fails the unit's stop: a note it can't write is said on stderr (the journal).
@@ -229,7 +238,7 @@ pub fn main_with_modules(modules: picket_lookup::Registry) -> ExitCode {
 fn note_exit(common: &Common) -> Result<()> {
     let data_dir = match &common.data_dir {
         Some(d) => d.clone(),
-        None => service::resolve(&common.options(), HostPlatform::detect()?)?.2,
+        None => service::resolve(&common.options())?.2,
     };
     crate::oom::note_exit(&DataLayout::new(&data_dir), &crate::oom::ExitNote::from_env())
         .map(|_| ())
@@ -375,15 +384,14 @@ fn print_json(v: &Value) {
     println!("{}", serde_json::to_string_pretty(v).unwrap_or_default());
 }
 
-fn layout_for(common: &Common) -> Result<(HostPlatform, PathBuf, local_config::LocalConfig, DataLayout)> {
-    let platform = HostPlatform::detect()?;
-    let (config, local, data_dir) = service::resolve(&common.options(), platform)?;
-    Ok((platform, config, local, DataLayout::new(data_dir)))
+fn layout_for(common: &Common) -> Result<(PathBuf, local_config::LocalConfig, DataLayout)> {
+    let (config, local, data_dir) = service::resolve(&common.options())?;
+    Ok((config, local, DataLayout::new(data_dir)))
 }
 
 /// `key`: prints this edge's fingerprint, creating the identity at first use.
 fn key(common: &Common) -> Result<()> {
-    let (_, _, _, layout) = layout_for(common)?;
+    let (_, _, layout) = layout_for(common)?;
     service::ensure_data_dir(&layout.root)?;
     let id = identity::load_or_create(&layout)?;
     println!("{}", id.fingerprint);
@@ -403,10 +411,8 @@ pub async fn setup(
     ssd_dir: Option<String>,
     input: &mut dyn BufRead,
 ) -> Result<()> {
-    let (platform, config_path, local, layout) = layout_for(common)?;
-    let ssd = ssd_dir
-        .map(|v| SsdSetting::from_flag(&v, &local, platform))
-        .transpose()?;
+    let (config_path, local, layout) = layout_for(common)?;
+    let ssd = ssd_dir.map(|v| SsdSetting::from_flag(&v, &local)).transpose()?;
     if ssd.is_some() && core.is_none() && core_key.is_none() && name.is_none() {
         local_config::write_setup(&config_path, None, ssd.as_ref())?;
         println!("Set ssd_dir in {}", config_path.display());
@@ -521,7 +527,7 @@ async fn status(common: &Common, raw: bool) -> Result<()> {
         n("/up_ms").unwrap_or(0) / 1000
     );
     println!("name {}  key {}", s("/name"), s("/fingerprint"));
-    println!("platform {}  firmware {}", s("/platform"), s("/firmware"));
+    println!("firmware {}", s("/firmware"));
     println!(
         "config file {}  data_dir {}  runtime_dir {}  ssd_dir {}",
         s("/paths/config"),

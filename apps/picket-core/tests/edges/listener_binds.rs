@@ -27,8 +27,8 @@ async fn binds_an_edge_does_not_allow_are_flagged() {
     let (_, v) = get(&c, "/config/issues").await;
     assert!(!flagged(&v), "no hello yet: nothing reported");
     let (mut ws, _) = edge
-        .session(json!({"edge_version": picket_api::VERSION, "arch": "x86_64", "os": "debian", "kernel": "6",
-                        "platform": "debian", "firmware": null, "mem_total": 1, "mem_available": 1,
+        .session(json!({"edge_version": picket_api::VERSION, "arch": "x86_64", "os": "unifi", "kernel": "6",
+                        "firmware": null, "mem_total": 1, "mem_available": 1,
                         "allowed_binds": ["192.168.1.1:53"], "updates_enabled": true, "boot": "b1", "starts": 1,
                         "conditions": [], "applied": {}, "have": {}}))
         .await;

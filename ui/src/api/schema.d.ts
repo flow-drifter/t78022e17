@@ -209,38 +209,6 @@ export type AddressFrom = 'request' | 'device_key' | 'last_seen' | 'unknown';
 export type Adoption = 'adopted' | 'pending' | 'unknown';
 
 /**
- * Who and what a change reaches.
- */
-export type Affected = {
-    /**
-     * Bundles built again.
-     */
-    builds: Array<string>;
-    /**
-     * Client entries that select one of `profiles`, or that the change itself edits.
-     */
-    clients: Array<string>;
-    /**
-     * Seen devices whose configured profile changes; null when the change touches no client
-     * entry, profile, network or settings (nothing that selects a device's profile).
-     */
-    devices_changed?: DevicesChanged | null;
-    /**
-     * Devices whose records named one of `profiles` in the window; null when no profile is
-     * affected.
-     */
-    devices_seen?: DevicesSeen | null;
-    /**
-     * Edges whose configuration object changes.
-     */
-    edges: Array<string>;
-    /**
-     * Profiles changed, added or removed, or reaching a changed object through what they name.
-     */
-    profiles: Array<string>;
-};
-
-/**
  * An alert record.
  */
 export type Alert = {
@@ -304,7 +272,7 @@ export type AlertCounts = {
 export type AlertDetail = {
     alert: Alert;
     /**
-     * The device context of the integrated edge's record that raised the alert first, worked
+     * The device context of the edge's record that raised the alert first, worked
      * out at that record's time and kept with the alert (#729); null otherwise.
      */
     device_context?: DeviceContext | null;
@@ -537,7 +505,7 @@ export type AllowState = 'active' | 'revoked' | 'ended' | 'expired';
 export type AllowView = {
     allow_id: string;
     /**
-     * The device it is for (its client name or MAC, else null: then `source_addr` names it).
+     * The device it is for (its MAC, else null: then `source_addr` names it).
      */
     device?: string | null;
     edge: string;
@@ -590,7 +558,6 @@ export type Applies = {
 
 export type ApproveEdge = {
     name: string;
-    platform?: Platform | null;
 };
 
 /**
@@ -605,7 +572,7 @@ export type ArchiveRefusal = 'compressed_too_large' | 'expanded_too_large' | 'me
 export type Area = 'traffic' | 'lists' | 'health';
 
 /**
- * Where an integrated edge's assignment stands.
+ * Where an edge's assignment stands.
  */
 export type AssignmentState = 'active' | 'pending' | 'expired' | 'missing';
 
@@ -715,7 +682,7 @@ export type BindingBody = {
      */
     ctag?: string | null;
     /**
-     * The integrated edge that owns it; the object is of its controller.
+     * The edge that owns it; the object is of its controller.
      */
     edge: string;
     /**
@@ -774,7 +741,7 @@ export type BindingView = {
      */
     ctag?: string | null;
     /**
-     * The integrated edge that owns it; the object is of its controller.
+     * The edge that owns it; the object is of its controller.
      */
     edge: string;
     id: string;
@@ -1277,17 +1244,13 @@ export type Capabilities = {
      */
     port_history?: boolean;
     /**
-     * The key's role on the site read.
+     * The key's role on the site read: Picket writes only with an admin's.
      */
     role?: Role2;
     /**
      * Device tags (`device-tags`) read.
      */
     tags?: boolean;
-    /**
-     * Writes are enabled in Picket and the role permits them.
-     */
-    writes?: boolean;
 };
 
 export type Category = 'security' | 'privacy' | 'mixed';
@@ -1316,17 +1279,6 @@ export type CertificateSummary = {
      * The subject's distinguished name.
      */
     subject: string;
-};
-
-/**
- * What a change without an entity of its own (the clients' order) sets in motion.
- */
-export type ChangeEffects = {
-    /**
-     * As a configuration write's `Outcome.effects`: null where core could not
-     * work them out (the change is committed either way).
-     */
-    effects?: Effects | null;
 };
 
 /**
@@ -1425,57 +1377,6 @@ export type CheckViewPage = {
     next_cursor: string | null;
 };
 
-export type ClientDef = {
-    /**
-     * `aa:bb:cc:dd:ee:ff`; every address an edge sees for them.
-     */
-    macs?: Array<string>;
-    /**
-     * Unique; `$client` rules match it.
-     */
-    name?: string;
-    /**
-     * Order in the clients list (lower first); new clients go last when left out.
-     */
-    position?: number | null;
-    /**
-     * Null: the client only names its devices.
-     */
-    profile?: string | null;
-    /**
-     * The revision of the entry as read (#266; read-only, ignored on save): a save sent with it
-     * (`PUT clients/{id}?base_revision=…`) is refused with `409 intent_changed` once the entry
-     * changed since.
-     */
-    revision?: string | null;
-    /**
-     * Address ranges (CIDR or a bare address).
-     */
-    source_ips?: Array<string>;
-    /**
-     * `$ctag` rules match these.
-     */
-    tags?: Array<string>;
-};
-
-/**
- * A page of ClientDef items (cursor pagination).
- */
-export type ClientDefPage = {
-    items: Array<ClientDef>;
-    /**
-     * Pass as `cursor` for the next page; null on the last page.
-     */
-    next_cursor: string | null;
-};
-
-export type ClientOrder = {
-    /**
-     * Every client's name, in the new order.
-     */
-    names: Array<string>;
-};
-
 /**
  * A client of an edge's controller.
  */
@@ -1485,7 +1386,7 @@ export type ClientView = {
      */
     active?: boolean;
     /**
-     * The integrated edge whose controller reported it.
+     * The edge whose controller reported it.
      */
     edge: string;
     /**
@@ -1613,26 +1514,6 @@ export type ConfigPreview = {
 };
 
 /**
- * What the configuration gives a plain request from the device now.
- */
-export type Configured = {
-    /**
-     * The client entry that gives it, for `client_mac` and `client_range`.
-     */
-    client?: string | null;
-    /**
-     * Null when no profile admits the device or preview admission depends on a missing address.
-     */
-    profile?: string | null;
-    /**
-     * `client_mac`, `client_range`, `default`, `listener_endpoint`, `none` (refused),
-     * `unknown_address` (preview needs the source address), or `unifi_assignment` (seen only on
-     * integrated edges, whose UniFi assignment chooses: no profile is named here).
-     */
-    reason: string;
-};
-
-/**
  * `PUT unifi/controllers/{edge}`.
  */
 export type ControllerBody = {
@@ -1664,10 +1545,6 @@ export type ControllerBody = {
      * than one site (`multi_site_unsupported`).
      */
     url: string;
-    /**
-     * Picket may write to the controller (renames, memberships, groups it creates). Default false.
-     */
-    writes?: boolean;
 };
 
 /**
@@ -1679,7 +1556,7 @@ export type ControllerError = {
      * `not_found`, `incompatible` (an endpoint answered something this release can't read),
      * `truncated` (a list over its bound), `no_secret` (the API key isn't available),
      * `multi_site_unsupported` (the controller lists more than one site),
-     * `writes_disabled`, `read_only`, `invalid`, `mismatch` (a write's read-back differs),
+     * `not_granted`, `read_only`, `invalid`, `mismatch` (a write's read-back differs),
      * `http_<status>`.
      */
     code?: string;
@@ -1690,7 +1567,7 @@ export type ControllerError = {
 };
 
 /**
- * An integrated edge's controller.
+ * An edge's controller.
  */
 export type ControllerView = {
     api_key_secret: string;
@@ -1699,7 +1576,7 @@ export type ControllerView = {
      */
     api_key_set: boolean;
     /**
-     * The integrated edge: the only one that talks to this controller.
+     * The edge: the only one that talks to this controller.
      */
     edge: string;
     /**
@@ -1713,7 +1590,6 @@ export type ControllerView = {
     trust_store?: string | null;
     updated_at: string;
     url: string;
-    writes: boolean;
 };
 
 /**
@@ -1934,44 +1810,27 @@ export type Device = {
      * Of those, the blocked ones.
      */
     blocked: number;
-    /**
-     * The client entry naming the device, if any.
-     */
-    client?: string | null;
-    /**
-     * What the configuration gives a plain request from it now (UI need A-4).
-     */
-    configured: Configured;
     dhcp_name?: string | null;
     /**
      * The edge that saw it last.
      */
     edge?: string | null;
     /**
-     * The device's key in logs: its client name, else its MAC, else its address.
+     * The device's key in logs: its MAC, else its address.
      */
     key: string;
     last_seen?: string | null;
     /**
-     * A MAC core currently knows for it: the key itself when it is a MAC; for a device keyed by a
-     * client name, the first MAC of the client entry that has that name now. Null otherwise: for
-     * a client name no entry has now, or whose entry lists no MACs (a MAC logged at its address
-     * before may belong to another device by now), and for an address-keyed device.
+     * The key when it is a MAC; null for an address-keyed device.
      */
     mac?: string | null;
     /**
-     * The MACs core knows for it (lowercase, at most 16): the key when it is a MAC; for a device
-     * keyed by a client name, the `macs` of the client entry that has that name now (none when
-     * no entry has it or the entry lists none); for an address-keyed device, the MAC most
-     * recently logged as the device of the address it was last seen with, by the edge that saw
-     * it (at most one, and only a hint: that address may be shared or reused, so it is never
-     * the device's `mac`).
+     * The MACs core knows for it (lowercase): the key when it is a MAC; for an address-keyed
+     * device, the MAC most recently logged as the device of the address it was last seen with,
+     * by the edge that saw it (at most one, and only a hint: that address may be shared or
+     * reused, so it is never the device's `mac`).
      */
     macs: Array<string>;
-    /**
-     * The client entry's name when one names it.
-     */
-    name?: string | null;
     /**
      * PTR and DHCP host names: core doesn't learn them yet (null).
      */
@@ -1980,18 +1839,6 @@ export type Device = {
      * Logged queries in the range (else the retention window).
      */
     queries: number;
-};
-
-/**
- * A seen device whose configured profile, or the reason for it, the change alters.
- */
-export type DeviceChange = {
-    after: Configured;
-    before: Configured;
-    /**
-     * The device's key, as `GET devices` lists it.
-     */
-    key: string;
 };
 
 /**
@@ -2120,7 +1967,7 @@ export type DeviceView = {
     adoption?: Adoption;
     connected?: boolean;
     /**
-     * The integrated edge whose controller reported it.
+     * The edge whose controller reported it.
      */
     edge: string;
     effective: Array<EffectiveView>;
@@ -2150,33 +1997,6 @@ export type DeviceView = {
      * The device's uplink, for topology.
      */
     uplink?: Uplink;
-};
-
-/**
- * The devices seen in the window whose `configured` (as `GET devices` gives it) the change alters.
- */
-export type DevicesChanged = {
-    /**
-     * False when the query log's device cap cut the devices read.
-     */
-    complete: boolean;
-    /**
-     * Most recently seen first.
-     */
-    items: Array<DeviceChange>;
-    window_s: number;
-};
-
-/**
- * Devices seen with an affected profile.
- */
-export type DevicesSeen = {
-    /**
-     * False when the query log's device cap cut a profile's count.
-     */
-    complete: boolean;
-    count: number;
-    window_s: number;
 };
 
 /**
@@ -2639,14 +2459,9 @@ export type EdgeDef = {
     logging?: LoggingConfig;
     name?: string;
     /**
-     * Per-edge total of bundle and verdict-set overlays in MiB; null = the platform's default
-     * (16 on UniFi, 4 on Debian).
+     * Per-edge total of bundle and verdict-set overlays in MiB.
      */
-    overlay_budget_mib?: number | null;
-    /**
-     * Sets presets: `unifi` (UCG-Fiber) or `debian`.
-     */
-    platform?: Platform;
+    overlay_budget_mib?: number;
     /**
      * UniFi options (the port-53 redirect check).
      */
@@ -2697,7 +2512,7 @@ export type EdgeDiagRecord = {
 };
 
 /**
- * An edge as a save would send it: its identity, platform and host fields, and the settings it sets only.
+ * An edge as a save would send it: its identity and host fields, and the settings it sets only.
  */
 export type EdgeDraft = {
     [key: string]: unknown;
@@ -2806,7 +2621,7 @@ export type EdgeRollout = {
 export type EdgeSet = AllEdges | Array<string>;
 
 /**
- * An integrated edge: its controller, its reads and snapshot, and its assignment.
+ * An edge: its controller, its reads and snapshot, and its assignment.
  */
 export type EdgeStatus = {
     /**
@@ -2832,7 +2647,8 @@ export type EdgeStatus = {
     site: SiteStatus;
     state: AssignmentState;
     /**
-     * Writes are enabled and the last read found the key's role permits them.
+     * The last complete read is recent and found a key whose role permits writes, and no read
+     * since found more than one site.
      */
     writes_enabled: boolean;
 };
@@ -3012,14 +2828,9 @@ export type EdgeView = {
     logging?: LoggingConfig;
     name?: string;
     /**
-     * Per-edge total of bundle and verdict-set overlays in MiB; null = the platform's default
-     * (16 on UniFi, 4 on Debian).
+     * Per-edge total of bundle and verdict-set overlays in MiB.
      */
-    overlay_budget_mib?: number | null;
-    /**
-     * Sets presets: `unifi` (UCG-Fiber) or `debian`.
-     */
-    platform?: Platform;
+    overlay_budget_mib?: number;
     status?: StatusSummary | null;
     /**
      * UniFi options (the port-53 redirect check).
@@ -3141,7 +2952,7 @@ export type Empty = {
 /**
  * The kinds of entity the UI API edits generically.
  */
-export type EntityKind = 'edge' | 'listener' | 'client' | 'profile' | 'upstream' | 'upstream_group' | 'proxy' | 'sqs_queue' | 'trust_store' | 'forward_zone' | 'feed_provider' | 'feed' | 'bundle' | 'lookup_provider' | 'secret' | 'settings';
+export type EntityKind = 'edge' | 'listener' | 'profile' | 'upstream' | 'upstream_group' | 'proxy' | 'sqs_queue' | 'trust_store' | 'forward_zone' | 'feed_provider' | 'feed' | 'bundle' | 'lookup_provider' | 'secret' | 'settings';
 
 /**
  * One entry of the feed's accepted version (`feed_entries`): as its latest applied
@@ -3319,11 +3130,11 @@ export type EvidenceRecord = {
      */
     decision: string;
     /**
-     * The client's name, else the device's MAC, else null.
+     * The device's MAC, else null.
      */
     device?: string | null;
     /**
-     * The device's edge-scoped stable key (`mac:…`, `client:…` or `addr:…`): limits,
+     * The device's edge-scoped stable key (`mac:…` or `addr:…`): limits,
      * temporary allows and alert grouping use it.
      */
     device_key?: string | null;
@@ -3351,7 +3162,7 @@ export type EvidenceRecord = {
      */
     lookups: Array<EvidenceLookup>;
     /**
-     * The link-layer address an integrated edge saw for the source on its ingress link.
+     * The link-layer address the edge saw for the source on its ingress link.
      */
     mac?: string | null;
     /**
@@ -3372,7 +3183,7 @@ export type EvidenceRecord = {
     reason?: unknown;
     received_at?: string | null;
     /**
-     * Why an integrated edge refused to choose a profile (`network_unassigned`,
+     * Why the edge refused to choose a profile (`network_unassigned`,
      * `group_conflict`, `tag_conflict`, `device_untagged`, `pending_adoption`,
      * `adoption_unknown`, `unknown_network`, `unresolved_identity`, `assignment_expired`,
      * `assignment_missing`, `named_not_permitted`); null otherwise.
@@ -3387,8 +3198,7 @@ export type EvidenceRecord = {
      */
     response_decoded?: DecodedMessage | null;
     /**
-     * How the edge chose `profile`: a standalone edge's `listener_endpoint` (a DoH path or
-     * DoT name), `client_mac`, `client_range` or `default`, or an integrated edge's
+     * How the edge chose `profile`:
      * `network_profile`, `group_profile`, `groups_include_network`, `device_tag`,
      * `routed_network`, `named_network`, `named_group` or `named_tag`; null when not recorded
      * (a record without a profile).
@@ -3434,7 +3244,7 @@ export type EvidenceRule = {
      */
     decisions?: Array<string>;
     /**
-     * Only this device (`category_blocked` keys on (device, domain)): an integrated edge's
+     * Only this device (`category_blocked` keys on (device, domain)): an edge's
      * record's `<edge>/<device_key>`, else its `device`, else its client address.
      */
     device?: string | null;
@@ -3599,7 +3409,7 @@ export type FailMode = 'open' | 'closed';
 export type Family = 'ipv4' | 'ipv6';
 
 /**
- * One family of one network on an integrated edge.
+ * One family of one network on an edge.
  */
 export type FamilyStatus = {
     destination?: DestinationState;
@@ -4341,7 +4151,7 @@ export type GroupStrategy = 'fastest' | 'failover';
 export type GroupView = {
     bindings: Array<BindingView>;
     /**
-     * The integrated edge whose controller reported it.
+     * The edge whose controller reported it.
      */
     edge: string;
     /**
@@ -4395,7 +4205,6 @@ export type HelloInfo = {
     lookup_modules?: Array<string>;
     mem_total?: number | null;
     os?: string;
-    platform?: string;
     starts?: number;
     updates_enabled?: boolean;
 };
@@ -4492,36 +4301,7 @@ export type IdentityInfo = {
 };
 
 /**
- * What a proposed write would do; nothing was changed.
- */
-export type Impact = {
-    /**
-     * The write would be accepted.
-     */
-    accepted: boolean;
-    affected: Affected;
-    /**
-     * A feed provider save: the feeds it would add, and the feeds it would delete because it
-     * stops selecting their files (the write asks for `delete_unselected=true` then).
-     */
-    feeds_added: Array<string>;
-    feeds_deleted: Array<string>;
-    /**
-     * Refused: the problems it would add. Accepted: the warnings after it.
-     */
-    issues: Array<Issue>;
-    /**
-     * Facts the page may want to say (the default profile reaching every unnamed device, …).
-     */
-    notes: Array<string>;
-    /**
-     * Why it would be refused; null when accepted.
-     */
-    refusal?: Refusal | null;
-};
-
-/**
- * `POST config/impact`: a write as the UI would send it.
+ * A proposed write, as the UI would send it.
  */
 export type ImpactBody = {
     /**
@@ -5305,16 +5085,16 @@ export type LogDetail = {
      */
     decision: string;
     /**
-     * The client's name, else the device's MAC, else null.
+     * The device's MAC, else null.
      */
     device?: string | null;
     /**
-     * An integrated edge's record (#729): its device and where it was at the record's time,
-     * from the UniFi topology core still keeps; null for a standalone edge's record.
+     * Its device and where it was at the record's time, from the UniFi topology core still
+     * keeps; null for a record without the evidence to place one.
      */
     device_context?: DeviceContext | null;
     /**
-     * The device's edge-scoped stable key (`mac:…`, `client:…` or `addr:…`): limits,
+     * The device's edge-scoped stable key (`mac:…` or `addr:…`): limits,
      * temporary allows and alert grouping use it.
      */
     device_key?: string | null;
@@ -5335,7 +5115,7 @@ export type LogDetail = {
     listener: string;
     lookups: Array<LookupView>;
     /**
-     * The link-layer address an integrated edge saw for the source on its ingress link.
+     * The link-layer address the edge saw for the source on its ingress link.
      */
     mac?: string | null;
     /**
@@ -5356,7 +5136,7 @@ export type LogDetail = {
     reason?: unknown;
     received_at?: string | null;
     /**
-     * Why an integrated edge refused to choose a profile (`network_unassigned`,
+     * Why the edge refused to choose a profile (`network_unassigned`,
      * `group_conflict`, `tag_conflict`, `device_untagged`, `pending_adoption`,
      * `adoption_unknown`, `unknown_network`, `unresolved_identity`, `assignment_expired`,
      * `assignment_missing`, `named_not_permitted`); null otherwise.
@@ -5367,8 +5147,7 @@ export type LogDetail = {
      */
     response: Reply;
     /**
-     * How the edge chose `profile`: a standalone edge's `listener_endpoint` (a DoH path or
-     * DoT name), `client_mac`, `client_range` or `default`, or an integrated edge's
+     * How the edge chose `profile`:
      * `network_profile`, `group_profile`, `groups_include_network`, `device_tag`,
      * `routed_network`, `named_network`, `named_group` or `named_tag`; null when not recorded
      * (a record without a profile).
@@ -5452,11 +5231,11 @@ export type LogRecord = {
      */
     decision: string;
     /**
-     * The client's name, else the device's MAC, else null.
+     * The device's MAC, else null.
      */
     device?: string | null;
     /**
-     * The device's edge-scoped stable key (`mac:…`, `client:…` or `addr:…`): limits,
+     * The device's edge-scoped stable key (`mac:…` or `addr:…`): limits,
      * temporary allows and alert grouping use it.
      */
     device_key?: string | null;
@@ -5476,7 +5255,7 @@ export type LogRecord = {
     incomplete: boolean;
     listener: string;
     /**
-     * The link-layer address an integrated edge saw for the source on its ingress link.
+     * The link-layer address the edge saw for the source on its ingress link.
      */
     mac?: string | null;
     /**
@@ -5497,15 +5276,14 @@ export type LogRecord = {
     reason?: unknown;
     received_at?: string | null;
     /**
-     * Why an integrated edge refused to choose a profile (`network_unassigned`,
+     * Why the edge refused to choose a profile (`network_unassigned`,
      * `group_conflict`, `tag_conflict`, `device_untagged`, `pending_adoption`,
      * `adoption_unknown`, `unknown_network`, `unresolved_identity`, `assignment_expired`,
      * `assignment_missing`, `named_not_permitted`); null otherwise.
      */
     refusal?: string | null;
     /**
-     * How the edge chose `profile`: a standalone edge's `listener_endpoint` (a DoH path or
-     * DoT name), `client_mac`, `client_range` or `default`, or an integrated edge's
+     * How the edge chose `profile`:
      * `network_profile`, `group_profile`, `groups_include_network`, `device_tag`,
      * `routed_network`, `named_network`, `named_group` or `named_tag`; null when not recorded
      * (a record without a profile).
@@ -5729,8 +5507,8 @@ export type LookupProviderDef = {
     config?: unknown;
     /**
      * HTTP modules: the upstream group its host names resolve through when it connects
-     * directly (#66), and so that group's route; `null` inherits (core's resolver on core, the
-     * default profile's group on an edge). `GET lookup-providers/{id}/resolved` shows which.
+     * directly (#66), and so that group's route; `null` inherits (core's resolver on core; on
+     * an edge the group `cloudflare`, else the first one it has).
      */
     dns_group?: string | null;
     fail_mode?: FailMode;
@@ -5926,7 +5704,7 @@ export type LookupsSettings = {
     verdict_delta_s?: number;
 };
 
-export type MacFrom = 'device_key' | 'client_first_mac' | 'unknown';
+export type MacFrom = 'device_key' | 'unknown' | 'controller';
 
 /**
  * One stored match.
@@ -6185,7 +5963,7 @@ export type NatResult = {
 /**
  * How far an intent got on the controller.
  */
-export type NatState = 'verified' | 'accepted' | 'present' | 'missing' | 'conflict' | 'read_only' | 'writes_disabled' | 'unsupported' | 'no_target' | 'failed' | 'cleanup_pending';
+export type NatState = 'verified' | 'accepted' | 'present' | 'missing' | 'conflict' | 'read_only' | 'unsupported' | 'no_target' | 'failed' | 'cleanup_pending';
 
 /**
  * A device sharing the port at the time.
@@ -6200,7 +5978,7 @@ export type Neighbour = {
 };
 
 /**
- * One UniFi network's DNS redirection and destination access on an integrated edge.
+ * One UniFi network's DNS redirection and destination access on an edge.
  */
 export type NetworkPolicy = {
     /**
@@ -6216,7 +5994,7 @@ export type NetworkPolicy = {
 };
 
 /**
- * `PUT unifi/network-policies`: one network's policy on one integrated edge, composed from a
+ * `PUT unifi/network-policies`: one network's policy on one edge, composed from a
  * `GET unifi/network-policies` row.
  */
 export type NetworkPolicyBody = {
@@ -6234,7 +6012,7 @@ export type NetworkPolicyBody = {
 };
 
 /**
- * One network policy of an integrated edge, as the edge applies it.
+ * One network policy of an edge, as the edge applies it.
  */
 export type NetworkStatus = {
     destination?: FwMode;
@@ -6264,7 +6042,7 @@ export type NetworkView = {
      */
     bindings: Array<BindingView>;
     /**
-     * The integrated edge whose controller reported it.
+     * The edge whose controller reported it.
      */
     edge: string;
     enabled?: boolean;
@@ -6339,8 +6117,8 @@ export type Observed = {
     profile?: string | null;
     queries: number;
     /**
-     * `listener_endpoint`, `client_mac`, `client_range`, `default`; null when the record
-     * doesn't say (an older edge or partition).
+     * How the edge chose it (`network_profile`, `group_profile`, `named_tag`, …); null when the
+     * record names no profile.
      */
     selected?: string | null;
 };
@@ -6667,8 +6445,6 @@ export type Phase = 'validating' | 'rejected' | 'accepted' | 'installing' | 'sta
  */
 export type PlainAction = 'keep' | 'disable' | 'delete';
 
-export type Platform = 'unifi' | 'debian';
-
 /**
  * The configuration and bundle versions the record was decided with.
  */
@@ -6746,9 +6522,13 @@ export type PolicyLabel = {
     applied_heads: {
         [key: string]: BundleVersion;
     };
+    /**
+     * The UniFi assignment (its id) the profile was chosen under; null when the edge has none.
+     */
+    assignment?: string | null;
     configuration?: string | null;
     /**
-     * confirmed only for serving policy while online with the exact config and plain heads.
+     * confirmed only for serving policy while online with the exact config, assignment and plain heads.
      */
     confirmation: PreviewConfirmation;
     evaluated_heads: {
@@ -6773,16 +6553,16 @@ export type PolicyLabel = {
 export type PolicyOption = 'drop' | 'keep';
 
 /**
- * One integrated edge's network, or a network with a rule still to clean up.
+ * One edge's network, or a network with a rule still to clean up.
  */
 export type PolicyRow = {
     /**
-     * Whether `redirect: manage` is possible: writes on, a key that may write and a NAT rule
+     * Whether `redirect: manage` is possible: a key that may write and a NAT rule
      * endpoint the latest read found.
      */
     can_manage: boolean;
     /**
-     * The integrated edge (for a cleanup row, the edge the rule was made for, which may be
+     * The edge (for a cleanup row, the edge the rule was made for, which may be
      * gone).
      */
     edge: string;
@@ -6898,14 +6678,14 @@ export type PreviewBody = {
      */
     before?: PreviewPolicy | null;
     /**
-     * A device key (client name, MAC or address).
+     * A device key (MAC or address).
      */
     device: string;
     edge: string;
     name: string;
     policy?: PreviewPolicy;
     /**
-     * A named listener profile, as with the edge's explain --profile. Admission still applies.
+     * The profile a DoH path or DoT name asks for; the source must be allowed it.
      */
     profile?: string | null;
     proposed_change?: ImpactBody | null;
@@ -6954,8 +6734,8 @@ export type PreviewOutcome2 = {
 };
 
 /**
- * A historical bundle head replaces that bundle in the serving configuration. This does not
- * imply that the profile or client assignments are historical; the result labels both inputs.
+ * A historical bundle head replaces that bundle in the serving configuration. The profile and
+ * the UniFi assignment stay the serving ones.
  */
 export type PreviewPolicy = PreviewPolicyName | {
     head: string;
@@ -7048,10 +6828,25 @@ export type PreviewResult = {
      * null without a sample or when runtime state could change whether it is returned.
      */
     sample_returned?: boolean | null;
-    selection: Configured;
+    selection: PreviewSelection;
     stages: Array<MatcherStage>;
     unknowns: Array<string>;
     winning_rule?: MatcherStage | null;
+};
+
+/**
+ * What the edge's UniFi assignment gives the source.
+ */
+export type PreviewSelection = {
+    /**
+     * Null when the edge refuses the source or the preview can't tell.
+     */
+    profile?: string | null;
+    /**
+     * How the assignment gives `profile` (as a record's `selected`), why the edge refuses (as a
+     * record's `refusal`), or `unknown_source` when the source can't be placed.
+     */
+    reason: string;
 };
 
 export type PreviewSource = {
@@ -7099,10 +6894,6 @@ export type ProblemCode = 'bind_not_permitted' | 'interface_missing' | 'address_
  * A profile: the edge's fields plus core-only ones.
  */
 export type ProfileDef = {
-    /**
-     * Address ranges, addresses and MACs admitted on a standalone edge; default everyone.
-     */
-    admitted_sources?: Array<string>;
     /**
      * Allow bundles, in order (ladder step 2).
      */
@@ -7213,16 +7004,11 @@ export type ProfileLookupScopes = {
  */
 export type ProfileSelection = {
     /**
-     * The client entry that names the device, when one did (the record's device is its name).
-     */
-    client?: string | null;
-    /**
      * The listener the query came in on.
      */
     listener: string;
     /**
-     * `listener_endpoint`, `client_mac`, `client_range` or `default`; null when the record
-     * doesn't say (an older edge).
+     * As `LogRecord.selected`; null when the record names no profile.
      */
     reason?: string | null;
 };
@@ -7260,14 +7046,9 @@ export type Protected = {
  */
 export type Protection = {
     /**
-     * The client entry naming the device, if any.
-     */
-    client?: string | null;
-    /**
      * False when the 1,000-row cap cut `observed`.
      */
     complete: boolean;
-    configured: Configured;
     device: string;
     /**
      * Newest first.
@@ -7805,12 +7586,6 @@ export type Reach = {
         [key: string]: number;
     };
     /**
-     * What the configuration says now: the client entries that give the profile, and whether
-     * it is the default profile. Devices choosing it by a listener endpoint are only in the
-     * records.
-     */
-    clients: Array<string>;
-    /**
      * False when the 1,000-row cap on devices cut the answer (counts are then at least).
      */
     complete: boolean;
@@ -7822,7 +7597,6 @@ export type Reach = {
      * Distinct devices in all.
      */
     devices_total: number;
-    is_default: boolean;
     profile: string;
     range: RangeUsed;
 };
@@ -7847,7 +7621,7 @@ export type ReachableFrom = {
  */
 export type Reached = {
     /**
-     * The device's key (its client name, else MAC, else address), as `/devices` lists it.
+     * The device's key (its MAC, else address), as `/devices` lists it.
      */
     device: string;
     last_seen: string;
@@ -8045,18 +7819,6 @@ export type References = {
      * What this object names.
      */
     uses: Array<RefItem>;
-};
-
-/**
- * The refusal a write would get.
- */
-export type Refusal = {
-    code: string;
-    message: string;
-    /**
-     * The HTTP status the write would answer.
-     */
-    status: number;
 };
 
 /**
@@ -8975,10 +8737,6 @@ export type SessionView = {
 export type Settings = {
     alerts?: AlertsSettings;
     crosscheck?: Crosscheck;
-    /**
-     * The profile for clients no DoH path, DoT name or client entry assigns.
-     */
-    default_profile?: string | null;
     dnssec?: DnssecSettings;
     downloads?: DownloadsSettings;
     edge_api?: EdgeApiSettings;
@@ -9044,10 +8802,6 @@ export type SettingsPatch = {
         negative?: boolean | null;
         sinkhole?: boolean | null;
     } | null;
-    /**
-     * The profile for clients no DoH path, DoT name or client entry assigns.
-     */
-    default_profile?: string | null | null;
     dnssec?: {
         audit?: {
             enabled?: boolean | null;
@@ -9554,7 +9308,7 @@ export type StatusSummary = {
  */
 export type StatusView = {
     /**
-     * Every integrated edge (every edge with a controller).
+     * Every edge (every edge with a controller).
      */
     edges: Array<EdgeStatus>;
 };
@@ -10013,8 +9767,8 @@ export type UnifiConfig = {
      */
     gateway?: GatewayDestination;
     /**
-     * An integrated edge's UniFi networks (#729), by controller id: DNS redirection, IPv6
-     * DNS and destination access per network, each off unless set. On an integrated edge, a
+     * The edge's UniFi networks (#729), by controller id: DNS redirection, IPv6
+     * DNS and destination access per network, each off unless set. A
      * non-empty list replaces `redirect` and `firewall.interfaces` (core refuses both at once).
      */
     networks?: Array<NetworkPolicy>;
@@ -10467,7 +10221,7 @@ export type WriteActivation = {
  */
 export type WriteBody = {
     /**
-     * The integrated edge whose controller to write to.
+     * The edge whose controller to write to.
      */
     edge: string;
     /**
@@ -10514,7 +10268,7 @@ export type WriteView = {
      */
     created?: string | null;
     /**
-     * The integrated edge whose controller it was sent to.
+     * The edge whose controller it was sent to.
      */
     edge: string;
     error?: ControllerError | null;
@@ -11451,7 +11205,7 @@ export type ExplainBundleData = {
     };
     query: {
         /**
-         * The client entry's name ($client).
+         * The client's MAC ($client).
          */
         client?: string;
         /**
@@ -11474,7 +11228,7 @@ export type ExplainBundleData = {
          */
         source_addr?: string;
         /**
-         * The client entry's tags, comma-separated ($ctag).
+         * The client's tags, comma-separated ($ctag).
          */
         tags?: string;
     };
@@ -11719,263 +11473,6 @@ export type ListBundleVersionsResponses = {
 
 export type ListBundleVersionsResponse = ListBundleVersionsResponses[keyof ListBundleVersionsResponses];
 
-export type ListClientsData = {
-    body?: never;
-    path?: never;
-    query?: {
-        /**
-         * The `next_cursor` of the previous page.
-         */
-        cursor?: string;
-        /**
-         * Items per page (default 100, 1 to 500; else 400).
-         */
-        limit?: number;
-    };
-    url: '/api/ui/v1/clients';
-};
-
-export type ListClientsErrors = {
-    /**
-     * No current session, by `error.code`: `unauthenticated`: the request carried no session cookie. `session_expired`: its cookie names no current session (signed out, idle or lifetime expiry, a password change, a restart). Neither answer sets a cookie: a `session_expired` may answer a request sent before a sign-in or a password change gave the browser a new one, so only signing out (`DELETE session`) clears it. Sign in again (`POST session`).
-     */
-    401: Error;
-    /**
-     * Error
-     */
-    default: Error;
-};
-
-export type ListClientsError = ListClientsErrors[keyof ListClientsErrors];
-
-export type ListClientsResponses = {
-    /**
-     * Success
-     */
-    200: ClientDefPage;
-};
-
-export type ListClientsResponse = ListClientsResponses[keyof ListClientsResponses];
-
-export type CreateClientsData = {
-    body: ClientDef;
-    headers: {
-        'X-Picket-UI': '1';
-        /**
-         * The dataset the page read (`IdentityInfo.dataset`). When it isn't the one core serves, core refuses the change with 409 (`error.code` `dataset_replaced`) before the handler runs. Left out, no dataset is checked.
-         */
-        'X-Picket-Dataset'?: string;
-    };
-    path?: never;
-    query?: never;
-    url: '/api/ui/v1/clients';
-};
-
-export type CreateClientsErrors = {
-    /**
-     * No current session, by `error.code`: `unauthenticated`: the request carried no session cookie. `session_expired`: its cookie names no current session (signed out, idle or lifetime expiry, a password change, a restart). Neither answer sets a cookie: a `session_expired` may answer a request sent before a sign-in or a password change gave the browser a new one, so only signing out (`DELETE session`) clears it. Sign in again (`POST session`).
-     */
-    401: Error;
-    /**
-     * `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again.
-     */
-    409: Error;
-    /**
-     * `starting`: core is finishing an instance recovery (decision record 0240); nothing changed. Try again in a moment.
-     */
-    503: Error;
-    /**
-     * Error
-     */
-    default: Error;
-};
-
-export type CreateClientsError = CreateClientsErrors[keyof CreateClientsErrors];
-
-export type CreateClientsResponses = {
-    /**
-     * Success
-     */
-    201: Outcome;
-};
-
-export type CreateClientsResponse = CreateClientsResponses[keyof CreateClientsResponses];
-
-export type ReorderClientsData = {
-    body: ClientOrder;
-    headers: {
-        'X-Picket-UI': '1';
-        /**
-         * The dataset the page read (`IdentityInfo.dataset`). When it isn't the one core serves, core refuses the change with 409 (`error.code` `dataset_replaced`) before the handler runs. Left out, no dataset is checked.
-         */
-        'X-Picket-Dataset'?: string;
-    };
-    path?: never;
-    query?: never;
-    url: '/api/ui/v1/clients/order';
-};
-
-export type ReorderClientsErrors = {
-    /**
-     * No current session, by `error.code`: `unauthenticated`: the request carried no session cookie. `session_expired`: its cookie names no current session (signed out, idle or lifetime expiry, a password change, a restart). Neither answer sets a cookie: a `session_expired` may answer a request sent before a sign-in or a password change gave the browser a new one, so only signing out (`DELETE session`) clears it. Sign in again (`POST session`).
-     */
-    401: Error;
-    /**
-     * `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again.
-     */
-    409: Error;
-    /**
-     * `starting`: core is finishing an instance recovery (decision record 0240); nothing changed. Try again in a moment.
-     */
-    503: Error;
-    /**
-     * Error
-     */
-    default: Error;
-};
-
-export type ReorderClientsError = ReorderClientsErrors[keyof ReorderClientsErrors];
-
-export type ReorderClientsResponses = {
-    /**
-     * Success
-     */
-    200: ChangeEffects;
-};
-
-export type ReorderClientsResponse = ReorderClientsResponses[keyof ReorderClientsResponses];
-
-export type DeleteClientsData = {
-    body?: never;
-    headers: {
-        'X-Picket-UI': '1';
-        /**
-         * The dataset the page read (`IdentityInfo.dataset`). When it isn't the one core serves, core refuses the change with 409 (`error.code` `dataset_replaced`) before the handler runs. Left out, no dataset is checked.
-         */
-        'X-Picket-Dataset'?: string;
-    };
-    path: {
-        id: string;
-    };
-    query?: never;
-    url: '/api/ui/v1/clients/{id}';
-};
-
-export type DeleteClientsErrors = {
-    /**
-     * No current session, by `error.code`: `unauthenticated`: the request carried no session cookie. `session_expired`: its cookie names no current session (signed out, idle or lifetime expiry, a password change, a restart). Neither answer sets a cookie: a `session_expired` may answer a request sent before a sign-in or a password change gave the browser a new one, so only signing out (`DELETE session`) clears it. Sign in again (`POST session`).
-     */
-    401: Error;
-    /**
-     * `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again.
-     */
-    409: Error;
-    /**
-     * `starting`: core is finishing an instance recovery (decision record 0240); nothing changed. Try again in a moment.
-     */
-    503: Error;
-    /**
-     * Error
-     */
-    default: Error;
-};
-
-export type DeleteClientsError = DeleteClientsErrors[keyof DeleteClientsErrors];
-
-export type DeleteClientsResponses = {
-    /**
-     * Success
-     */
-    200: Outcome;
-};
-
-export type DeleteClientsResponse = DeleteClientsResponses[keyof DeleteClientsResponses];
-
-export type GetClientsData = {
-    body?: never;
-    path: {
-        id: string;
-    };
-    query?: never;
-    url: '/api/ui/v1/clients/{id}';
-};
-
-export type GetClientsErrors = {
-    /**
-     * No current session, by `error.code`: `unauthenticated`: the request carried no session cookie. `session_expired`: its cookie names no current session (signed out, idle or lifetime expiry, a password change, a restart). Neither answer sets a cookie: a `session_expired` may answer a request sent before a sign-in or a password change gave the browser a new one, so only signing out (`DELETE session`) clears it. Sign in again (`POST session`).
-     */
-    401: Error;
-    /**
-     * Error
-     */
-    default: Error;
-};
-
-export type GetClientsError = GetClientsErrors[keyof GetClientsErrors];
-
-export type GetClientsResponses = {
-    /**
-     * Success
-     */
-    200: ClientDef;
-};
-
-export type GetClientsResponse = GetClientsResponses[keyof GetClientsResponses];
-
-export type PutClientsData = {
-    body: ClientDef;
-    headers: {
-        'X-Picket-UI': '1';
-        /**
-         * The dataset the page read (`IdentityInfo.dataset`). When it isn't the one core serves, core refuses the change with 409 (`error.code` `dataset_replaced`) before the handler runs. Left out, no dataset is checked.
-         */
-        'X-Picket-Dataset'?: string;
-    };
-    path: {
-        id: string;
-    };
-    query?: {
-        /**
-         * The `revision` the body was composed from: a profile's or edge's resolved view
-         * (`GET …/{id}/resolved`), or a client entry as read (`GET clients/{id}`, `GET clients`). The
-         * save is refused with `409 intent_changed` unless the entity still has it, so nothing
-         * written since that read is lost. Left out, the save is unconditional.
-         */
-        base_revision?: string;
-    };
-    url: '/api/ui/v1/clients/{id}';
-};
-
-export type PutClientsErrors = {
-    /**
-     * No current session, by `error.code`: `unauthenticated`: the request carried no session cookie. `session_expired`: its cookie names no current session (signed out, idle or lifetime expiry, a password change, a restart). Neither answer sets a cookie: a `session_expired` may answer a request sent before a sign-in or a password change gave the browser a new one, so only signing out (`DELETE session`) clears it. Sign in again (`POST session`).
-     */
-    401: Error;
-    /**
-     * `intent_changed`: base_revision no longer matches the client entry; read it again. Nothing changed. `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again.
-     */
-    409: Error;
-    /**
-     * `starting`: core is finishing an instance recovery (decision record 0240); nothing changed. Try again in a moment.
-     */
-    503: Error;
-    /**
-     * Error
-     */
-    default: Error;
-};
-
-export type PutClientsError = PutClientsErrors[keyof PutClientsErrors];
-
-export type PutClientsResponses = {
-    /**
-     * Success
-     */
-    200: Outcome;
-};
-
-export type PutClientsResponse = PutClientsResponses[keyof PutClientsResponses];
-
 export type ListConfigChangesData = {
     body?: never;
     path?: never;
@@ -12032,50 +11529,6 @@ export type ListConfigChangesResponses = {
 };
 
 export type ListConfigChangesResponse = ListConfigChangesResponses[keyof ListConfigChangesResponses];
-
-export type PreviewConfigImpactData = {
-    body: ImpactBody;
-    headers: {
-        'X-Picket-UI': '1';
-        /**
-         * The dataset the page read (`IdentityInfo.dataset`). When it isn't the one core serves, core refuses the change with 409 (`error.code` `dataset_replaced`) before the handler runs. Left out, no dataset is checked.
-         */
-        'X-Picket-Dataset'?: string;
-    };
-    path?: never;
-    query?: never;
-    url: '/api/ui/v1/config/impact';
-};
-
-export type PreviewConfigImpactErrors = {
-    /**
-     * No current session, by `error.code`: `unauthenticated`: the request carried no session cookie. `session_expired`: its cookie names no current session (signed out, idle or lifetime expiry, a password change, a restart). Neither answer sets a cookie: a `session_expired` may answer a request sent before a sign-in or a password change gave the browser a new one, so only signing out (`DELETE session`) clears it. Sign in again (`POST session`).
-     */
-    401: Error;
-    /**
-     * `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again.
-     */
-    409: Error;
-    /**
-     * `starting`: core is finishing an instance recovery (decision record 0240); nothing changed. Try again in a moment.
-     */
-    503: Error;
-    /**
-     * Error
-     */
-    default: Error;
-};
-
-export type PreviewConfigImpactError = PreviewConfigImpactErrors[keyof PreviewConfigImpactErrors];
-
-export type PreviewConfigImpactResponses = {
-    /**
-     * Success
-     */
-    200: Impact;
-};
-
-export type PreviewConfigImpactResponse = PreviewConfigImpactResponses[keyof PreviewConfigImpactResponses];
 
 export type GetConfigIssuesData = {
     body?: never;
@@ -12139,10 +11592,6 @@ export type ListDevicesData = {
     body?: never;
     path?: never;
     query?: {
-        /**
-         * Devices the client entry with this name names now.
-         */
-        client?: string;
         cursor?: string;
         /**
          * Records of this edge only.
@@ -12162,7 +11611,7 @@ export type ListDevicesData = {
          */
         profile?: string;
         /**
-         * Part of the key, the client name, an address or a MAC (case-insensitive).
+         * Part of the key, an address or a MAC (case-insensitive).
          */
         q?: string;
         /**
@@ -13081,8 +12530,7 @@ export type PutEdgeData = {
     };
     query?: {
         /**
-         * The `revision` the body was composed from: a profile's or edge's resolved view
-         * (`GET …/{id}/resolved`), or a client entry as read (`GET clients/{id}`, `GET clients`). The
+         * The `revision` of the resolved view (`GET …/{id}/resolved`) the body was composed from. The
          * save is refused with `409 intent_changed` unless the entity still has it, so nothing
          * written since that read is lost. Left out, the save is unconditional.
          */
@@ -16128,9 +15576,9 @@ export type SearchLogsData = {
          */
         decision?: 'allow' | 'block' | 'rewrite' | 'refused' | 'servfail';
         /**
-         * A device key, as `GET devices` gives it: the client name or MAC an edge named the
-         * client by, or its address when the edge named none (an unnamed record's key is its
-         * address, so a named device's records are not found by its address: `source_addr` finds them).
+         * A device key, as `GET devices` gives it: the MAC an edge saw for the client, or its
+         * address when the edge saw none (a MAC-keyed device's records are not found by its
+         * address: `source_addr` finds them).
          */
         device?: string;
         /**
@@ -17151,8 +16599,7 @@ export type PutProfilesData = {
     };
     query?: {
         /**
-         * The `revision` the body was composed from: a profile's or edge's resolved view
-         * (`GET …/{id}/resolved`), or a client entry as read (`GET clients/{id}`, `GET clients`). The
+         * The `revision` of the resolved view (`GET …/{id}/resolved`) the body was composed from. The
          * save is refused with `409 intent_changed` unless the entity still has it, so nothing
          * written since that read is lost. Left out, the save is unconditional.
          */
@@ -17517,7 +16964,7 @@ export type GetQuerySummaryData = {
     path?: never;
     query?: {
         /**
-         * A device key (its client name, MAC or address).
+         * A device key (its MAC or address).
          */
         device?: string;
         /**
@@ -17648,7 +17095,7 @@ export type GetReferencesData = {
          * The entity kind (`bundle`, `profile`, `lookup_provider`, …; `settings` with id
          * `settings`).
          */
-        kind: 'edge' | 'listener' | 'client' | 'profile' | 'upstream' | 'upstream_group' | 'proxy' | 'sqs_queue' | 'trust_store' | 'forward_zone' | 'feed_provider' | 'feed' | 'bundle' | 'lookup_provider' | 'secret' | 'settings';
+        kind: 'edge' | 'listener' | 'profile' | 'upstream' | 'upstream_group' | 'proxy' | 'sqs_queue' | 'trust_store' | 'forward_zone' | 'feed_provider' | 'feed' | 'bundle' | 'lookup_provider' | 'secret' | 'settings';
     };
     url: '/api/ui/v1/references';
 };
@@ -18842,56 +18289,6 @@ export type ListUnifiControllersResponses = {
 
 export type ListUnifiControllersResponse = ListUnifiControllersResponses[keyof ListUnifiControllersResponses];
 
-export type DeleteUnifiControllerData = {
-    body?: never;
-    headers: {
-        'X-Picket-UI': '1';
-        /**
-         * The dataset the page read (`IdentityInfo.dataset`). When it isn't the one core serves, core refuses the change with 409 (`error.code` `dataset_replaced`) before the handler runs. Left out, no dataset is checked.
-         */
-        'X-Picket-Dataset'?: string;
-    };
-    path: {
-        edge: string;
-    };
-    query?: never;
-    url: '/api/ui/v1/unifi/controllers/{edge}';
-};
-
-export type DeleteUnifiControllerErrors = {
-    /**
-     * No current session, by `error.code`: `unauthenticated`: the request carried no session cookie. `session_expired`: its cookie names no current session (signed out, idle or lifetime expiry, a password change, a restart). Neither answer sets a cookie: a `session_expired` may answer a request sent before a sign-in or a password change gave the browser a new one, so only signing out (`DELETE session`) clears it. Sign in again (`POST session`).
-     */
-    401: Error;
-    /**
-     * The edge has no controller.
-     */
-    404: Error;
-    /**
-     * `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again.
-     */
-    409: Error;
-    /**
-     * `starting`: core is finishing an instance recovery (decision record 0240); nothing changed. Try again in a moment.
-     */
-    503: Error;
-    /**
-     * Error
-     */
-    default: Error;
-};
-
-export type DeleteUnifiControllerError = DeleteUnifiControllerErrors[keyof DeleteUnifiControllerErrors];
-
-export type DeleteUnifiControllerResponses = {
-    /**
-     * Success
-     */
-    204: void;
-};
-
-export type DeleteUnifiControllerResponse = DeleteUnifiControllerResponses[keyof DeleteUnifiControllerResponses];
-
 export type GetUnifiControllerData = {
     body?: never;
     path: {
@@ -19134,7 +18531,7 @@ export type PutUnifiNetworkPolicyErrors = {
      */
     401: Error;
     /**
-     * `no_controller`, `controller_changed` (read again), `no_snapshot`, `object_missing` (only off is taken for a network gone from the read), `network_disabled`, `network_routed`, and for manage `writes_disabled`, `read_only` or `unsupported`. Nothing changed. `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again.
+     * `no_controller`, `controller_changed` (read again), `no_snapshot`, `object_missing` (only off is taken for a network gone from the read), `network_disabled`, `network_routed`, and for manage `read_only` or `unsupported`. Nothing changed. `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again.
      */
     409: Error;
     /**
@@ -19402,7 +18799,7 @@ export type CreateUnifiWriteErrors = {
      */
     401: Error;
     /**
-     * `no_controller`, `controller_changed` (reload the inventory), `writes_disabled`, `multi_site_unsupported` (the latest read lists more than one site), `read_only` (no complete read found a key that may write), `stale_read` (no recent complete read), `no_snapshot` (none within its maximum age), `unsupported` (the controller lacks client groups or device tags), `not_mapped` (a group or tag bound to no profile), `exists` (a group or tag of that name: bind it explicitly), `too_many_writes`, `changed` (the controller changed meanwhile). Nothing changed. `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again.
+     * `no_controller`, `controller_changed` (reload the inventory), `multi_site_unsupported` (the latest read lists more than one site), `read_only` (no complete read found a key that may write), `stale_read` (no recent complete read), `no_snapshot` (none within its maximum age), `unsupported` (the controller lacks client groups or device tags), `not_mapped` (a group or tag bound to no profile), `exists` (a group or tag of that name: bind it explicitly), `too_many_writes`, `changed` (the controller changed meanwhile). Nothing changed. `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again.
      */
     409: Error;
     /**
@@ -20062,7 +19459,6 @@ export interface components {
     AddedUrl: AddedUrl;
     AddressFrom: AddressFrom;
     Adoption: Adoption;
-    Affected: Affected;
     Alert: Alert;
     AlertCounts: AlertCounts;
     AlertDetail: AlertDetail;
@@ -20123,22 +19519,17 @@ export interface components {
     Capabilities: Capabilities;
     Category: Category;
     CertificateSummary: CertificateSummary;
-    ChangeEffects: ChangeEffects;
     Chart: Chart;
     CheckBucket: CheckBucket;
     CheckNow: CheckNow;
     CheckView: CheckView;
     CheckViewPage: CheckViewPage;
-    ClientDef: ClientDef;
-    ClientDefPage: ClientDefPage;
-    ClientOrder: ClientOrder;
     ClientView: ClientView;
     ColdShardVersion: ColdShardVersion;
     Confidence: Confidence;
     ConfigChange: ConfigChange;
     ConfigChangePage: ConfigChangePage;
     ConfigPreview: ConfigPreview;
-    Configured: Configured;
     ControllerBody: ControllerBody;
     ControllerError: ControllerError;
     ControllerView: ControllerView;
@@ -20156,13 +19547,10 @@ export interface components {
     DeliveryState: DeliveryState;
     DestinationState: DestinationState;
     Device: Device;
-    DeviceChange: DeviceChange;
     DeviceContext: DeviceContext;
     DeviceCount: DeviceCount;
     DeviceList: DeviceList;
     DeviceView: DeviceView;
-    DevicesChanged: DevicesChanged;
-    DevicesSeen: DevicesSeen;
     DiagDestination: DiagDestination;
     DiagLog: DiagLog;
     DiagPage: DiagPage;
@@ -20283,7 +19671,6 @@ export interface components {
     Hop: Hop;
     Identity: Identity;
     IdentityInfo: IdentityInfo;
-    Impact: Impact;
     ImpactBody: ImpactBody;
     ImpactOp: ImpactOp;
     Imported: Imported;
@@ -20398,7 +19785,6 @@ export interface components {
     PendingUpdate: PendingUpdate;
     Phase: Phase;
     PlainAction: PlainAction;
-    Platform: Platform;
     Policy: Policy;
     PolicyBundle: PolicyBundle;
     PolicyDrop: PolicyDrop;
@@ -20422,6 +19808,7 @@ export interface components {
     PreviewProvider: PreviewProvider;
     PreviewResponse: PreviewResponse;
     PreviewResult: PreviewResult;
+    PreviewSelection: PreviewSelection;
     PreviewSource: PreviewSource;
     PreviewStage: PreviewStage;
     PreviewView: PreviewView;
@@ -20478,7 +19865,6 @@ export interface components {
     ReferenceSafetyFindings: ReferenceSafetyFindings;
     ReferenceSafetyFindingsList: ReferenceSafetyFindingsList;
     References: References;
-    Refusal: Refusal;
     ReleaseNext: ReleaseNext;
     ReleaseRelation: ReleaseRelation;
     ReleaseState: ReleaseState;
@@ -20640,14 +20026,7 @@ export interface operations {
   listBundleSafetyFindings: { method: "GET"; data: ListBundleSafetyFindingsData; response: ListBundleSafetyFindingsResponse };
   getBundleStatus: { method: "GET"; data: GetBundleStatusData; response: GetBundleStatusResponse };
   listBundleVersions: { method: "GET"; data: ListBundleVersionsData; response: ListBundleVersionsResponse };
-  listClients: { method: "GET"; data: ListClientsData; response: ListClientsResponse };
-  createClients: { method: "POST"; data: CreateClientsData; response: CreateClientsResponse };
-  reorderClients: { method: "PUT"; data: ReorderClientsData; response: ReorderClientsResponse };
-  deleteClients: { method: "DELETE"; data: DeleteClientsData; response: DeleteClientsResponse };
-  getClients: { method: "GET"; data: GetClientsData; response: GetClientsResponse };
-  putClients: { method: "PUT"; data: PutClientsData; response: PutClientsResponse };
   listConfigChanges: { method: "GET"; data: ListConfigChangesData; response: ListConfigChangesResponse };
-  previewConfigImpact: { method: "POST"; data: PreviewConfigImpactData; response: PreviewConfigImpactResponse };
   getConfigIssues: { method: "GET"; data: GetConfigIssuesData; response: GetConfigIssuesResponse };
   getCoverage: { method: "GET"; data: GetCoverageData; response: GetCoverageResponse };
   listDevices: { method: "GET"; data: ListDevicesData; response: ListDevicesResponse };
@@ -20807,7 +20186,6 @@ export interface operations {
   saveUnifiBindings: { method: "POST"; data: SaveUnifiBindingsData; response: SaveUnifiBindingsResponse };
   listUnifiClients: { method: "GET"; data: ListUnifiClientsData; response: ListUnifiClientsResponse };
   listUnifiControllers: { method: "GET"; data: ListUnifiControllersData; response: ListUnifiControllersResponse };
-  deleteUnifiController: { method: "DELETE"; data: DeleteUnifiControllerData; response: DeleteUnifiControllerResponse };
   getUnifiController: { method: "GET"; data: GetUnifiControllerData; response: GetUnifiControllerResponse };
   putUnifiController: { method: "PUT"; data: PutUnifiControllerData; response: PutUnifiControllerResponse };
   listUnifiDevices: { method: "GET"; data: ListUnifiDevicesData; response: ListUnifiDevicesResponse };

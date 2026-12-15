@@ -22,7 +22,7 @@ def stream_release(directory: Path, digest: str) -> None:
         stream.settimeout(30)
         while True:
             try:
-                stream.connect("/opt/picket/bin/.update.sock")
+                stream.connect("/data/picket/bin/.update.sock")
                 break
             except (FileNotFoundError, ConnectionRefusedError, PermissionError):
                 if time.monotonic() >= deadline:

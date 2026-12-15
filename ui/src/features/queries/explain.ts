@@ -7,8 +7,8 @@ export type ExplainTone = "critical" | "ok" | "neutral" | "info";
 
 /**
  * `GET bundles/{id}/explain`: how the bundle's current rules decide a name. `who` is what rules
- * with a client modifier look at: the source address ($client), the client entry's name ($client)
- * and its tags ($ctag). Without them such rules do not match.
+ * with a client modifier look at: the source address ($client), the device's name ($client)
+ * and its policy tags ($ctag). Without them such rules do not match.
  */
 export const fetchExplain = (bundle: string, name: string, qtype: string | undefined, signal?: AbortSignal, who: { sourceAddr?: string; client?: string; tags?: string } = {}) =>
   unwrap(

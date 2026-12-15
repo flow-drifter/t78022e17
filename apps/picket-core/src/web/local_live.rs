@@ -5,8 +5,8 @@
 //! |---|---|
 //! | `GET profiles/{id}/resolved` | a profile's intent, what it inherits, what it runs with, each field's source |
 //! | `POST profile-drafts/resolve` | the view of a draft profile (a new one, a copy); changes nothing |
-//! | `GET edges/{id}/resolved` | an edge's intent, what it inherits from the defaults and its platform, what it runs with, each setting's source |
-//! | `POST edge-drafts/resolve` | the view of a draft edge (a platform being chosen); changes nothing |
+//! | `GET edges/{id}/resolved` | an edge's intent, what it inherits from the defaults, what it runs with, each setting's source |
+//! | `POST edge-drafts/resolve` | the view of a draft edge; changes nothing |
 
 use axum::Json;
 use axum::extract::State;
@@ -106,7 +106,7 @@ fn profile_draft_schema(c: &mut Components) -> Value {
 
 fn edge_draft_schema(c: &mut Components) -> Value {
     c.define("EdgeDraft", |_| {
-        serde_json::json!({"type": "object", "additionalProperties": true, "description": "An edge as a save would send it: its identity, platform and host fields, and the settings it sets only."})
+        serde_json::json!({"type": "object", "additionalProperties": true, "description": "An edge as a save would send it: its identity and host fields, and the settings it sets only."})
     })
 }
 
@@ -139,7 +139,7 @@ pub fn routes() -> Routes {
             Op::get(
                 "/edges/{id}/resolved",
                 "getEdgeResolved",
-                "The edge's stored intent, what it inherits from the code defaults and its platform, the settings it runs with, each setting's source, and the layers (#71)",
+                "The edge's stored intent, what it inherits from the code defaults, the settings it runs with, each setting's source, and the layers (#71)",
                 "edges",
             )
             .err("409", "`intent_unreadable`: the stored settings can't be read, so no view is given; `GET` still serves the definition it runs with.")
@@ -150,7 +150,7 @@ pub fn routes() -> Routes {
             Op::post(
                 "/edge-drafts/resolve",
                 "resolveEdgeDraft",
-                "The view of a draft edge (its identity, platform, host fields and the settings it sets only); changes nothing",
+                "The view of a draft edge (its identity, host fields and the settings it sets only); changes nothing",
                 "edges",
             )
             .body_with(edge_draft_schema)

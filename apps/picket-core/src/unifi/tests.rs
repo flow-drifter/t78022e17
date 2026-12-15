@@ -135,14 +135,13 @@ fn controller(edge: &str) -> Controller {
         api_key_secret: "unifi_key".into(),
         trust_store: None,
         pin_sha256: None,
-        writes: false,
         refresh_s: 300,
         max_age_s: 3600,
         updated_at: String::new(),
     }
 }
 
-/// e1 and e2 each with its own controller and a read of it; e3 standalone.
+/// e1 and e2 each with its own controller and a read of it; e3 not connected yet.
 fn inputs(bindings: Vec<Binding>) -> Inputs {
     let inv = Arc::new(site());
     let snapshot = || Snapshot {
@@ -227,7 +226,7 @@ fn an_assignment_holds_only_what_is_bound() {
     assert_eq!(b.networks[0].profile.as_deref(), Some("adults"));
     assert!(b.clients.is_empty());
     assert!(b.devices[0].profiles.is_empty());
-    // Not integrated: nothing to issue.
+    // No controller: nothing to issue.
     assert!(issue(&i, &m, &m.edges["e3"]).is_none());
 }
 
@@ -359,7 +358,7 @@ fn each_integrated_edge_gets_its_own_controller() {
     let c1 = c1.unwrap();
     assert_eq!(c1.url, "https://unifi.example");
     assert_eq!(c2.unwrap().url, "https://other.example");
-    assert!(c3.is_none(), "a standalone edge gets none");
+    assert!(c3.is_none(), "an edge without a controller gets none");
     assert_eq!(c1.api_key, "${secret:unifi_key}");
     assert_eq!(controller_secret(&c1).as_deref(), Some("unifi_key"));
 }
@@ -516,7 +515,6 @@ fn controller_bodies_are_checked() {
         api_key_secret: "unifi_key".into(),
         trust_store: None,
         pin_sha256: None,
-        writes: false,
         refresh_s: None,
         max_age_s: None,
     };

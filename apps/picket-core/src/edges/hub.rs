@@ -120,7 +120,6 @@ pub struct HelloInfo {
     pub arch: String,
     pub os: String,
     pub kernel: String,
-    pub platform: String,
     pub firmware: Option<String>,
     /// When `firmware` last changed (shown with the firmware).
     pub firmware_changed_at: Option<String>,
@@ -148,7 +147,6 @@ impl HelloInfo {
             arch: h.arch.clone(),
             os: h.os.clone(),
             kernel: h.kernel.clone(),
-            platform: h.platform.clone(),
             firmware: h.firmware.clone(),
             firmware_changed_at,
             mem_total: h.mem_total,

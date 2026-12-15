@@ -17,7 +17,7 @@ import { DetailSheet } from "./detail-sheet";
 import { Field } from "./field";
 import { FormShell, isConflict, useFormState } from "./form-shell";
 import { ImpactNote } from "./impact";
-import { AddressListInput, DurationInput, MacListInput, ScheduleInput, isAddressOrRange, normalizeMac, splitDuration } from "./inputs";
+import { AddressListInput, DurationInput, ScheduleInput, isAddressOrRange, normalizeMac, splitDuration } from "./inputs";
 import { OutcomeNote, useOutcome } from "./outcome";
 import { EdgeRolloutList, appliedStage, type EdgeRollout } from "./rollout";
 import { SettingField } from "./setting-field";
@@ -541,11 +541,6 @@ describe("typed inputs", () => {
     for (const bad of ["aa:bb", "aabb.ccdd.eeff", "aabbccddeeff", "2001:db8::ab:cd:e", "fe80::12:34:56:78", "dead:beef:cafe", "office-beef-1234", "aa:bb:cc:dd:ee:f", "aa:bb:cc:dd:ee:ff:00", "aa:bb:cc:dd:ee:gg"]) {
       expect(normalizeMac(bad), bad).toBeNull();
     }
-  });
-
-  it("names the entries of a MAC list that are not MAC addresses", () => {
-    render(<Field label="MAC addresses">{(control) => <MacListInput {...control} value={["2001:db8::ab:cd:e", "office-beef-1234"]} onChange={() => undefined} />}</Field>);
-    expect(screen.getByRole("alert")).toHaveTextContent("Not a MAC address: 2001:db8::ab:cd:e, office-beef-1234");
   });
 
   it("names the entries of an address list that are not addresses", () => {

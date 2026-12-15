@@ -39,7 +39,7 @@ pub const TRANSITION_ONLY: &str = "transition_only";
 /// columns the replay reads and the answer's wire inline, so dropping a row drops its answer, and
 /// `transition_only_seen`, the key of every such record, kept or not, which outlives the rows for
 /// dedupe, and `transition_only_totals`, its counts per attempt, for the window's; decision record
-/// 0043), and the UniFi evidence of an integrated edge's record (v8, #729): `events.mac`,
+/// 0043), and the UniFi evidence of an edge's record (v8, #729): `events.mac`,
 /// `events.network`, `events.assignment`, `events.refusal`, `events.device_key` and
 /// `events.ctags` (space-separated). Temporary transition checks (v9) use the assignment,
 /// refusal, device key and tags for policy replay. Core's progress through a

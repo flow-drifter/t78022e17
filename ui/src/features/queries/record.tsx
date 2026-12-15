@@ -10,7 +10,6 @@ import { Explain, Facts, Panel } from "@/components/patterns/page";
 import { PairBadge, PairBadges } from "@/components/patterns/pair-badge";
 import { ModeBadge, StatusBadge, TONE_SURFACE } from "@/components/patterns/status";
 import { Button } from "@/components/ui/button";
-import { useEntities } from "@/api/queries";
 import { errorMessage } from "@/api/errors";
 import { DECISION, FW_SERVFAIL, PROTO, label, term } from "@/lib/terms";
 import { escapeControl } from "@/lib/text";
@@ -73,12 +72,9 @@ function Today({ r }: { r: LogDetail }) {
   const matched = inAnswer && reason.value ? reason.value.replace(/\.$/, "") : null;
   const name = matched ?? r.qname.replace(/\.$/, "");
   const subject = matched && isIpAddress(matched) ? "this address" : "this name";
-  // Rules can ask for the source address, the client entry's name and its tags; the entry is the
-  // one of the device's name as the client list has it now.
-  const clients = useEntities("clients");
-  const entry = r.device ? clients.data?.find((c) => c.name === r.device) : undefined;
+  // Rules can ask for the source address, the MAC and the tags the record was answered with.
   const m = useMutation({
-    mutationFn: (id: string) => fetchExplain(id, name, r.qtype, undefined, { sourceAddr: r.source_addr, client: entry?.name, tags: (entry?.tags ?? []).join(",") }),
+    mutationFn: (id: string) => fetchExplain(id, name, r.qtype, undefined, { sourceAddr: r.source_addr, client: r.mac ?? undefined, tags: r.ctags.join(",") }),
   });
   return (
     <Panel
@@ -125,6 +121,7 @@ function Today({ r }: { r: LogDetail }) {
                   ))}
                 </ul>
               )}
+              {!r.ctags_complete && <Explain>The record doesn&apos;t hold all of this device&apos;s policy tags, so a rule for a tag (<SafeText mono>$ctag</SafeText>) may apply differently.</Explain>}
               <Explain>
                 This reads the feeds as they stand now. Edges use it once the bundle is built, published and applied; see{" "}
                 <Link to="/bundles/$bundleId" params={{ bundleId: bundle }} className="underline underline-offset-2">

@@ -31,6 +31,7 @@ use clap::Args;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::Digest;
+use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::{Child, Command};
 use tokio::time::Instant;
 
@@ -44,7 +45,7 @@ use crate::tls;
 
 /// The harness's own version, recorded with every result (bump with any change to what a
 /// scenario does or how a figure is computed).
-pub const HARNESS: &str = "picket-workload/5";
+pub const HARNESS: &str = "picket-workload/6";
 
 /// How long the drain waits for the edge's next heartbeat (sent every 30 s).
 const HEARTBEAT_WAIT_S: f64 = 40.0;
@@ -54,7 +55,7 @@ pub struct RunArgs {
     /// The picket-core binary (a release build).
     #[arg(long)]
     pub core_bin: PathBuf,
-    /// The picket-edge binary (a release build).
+    /// The picket-test-edge binary (a release build): the edge on a simulated UniFi LAN.
     #[arg(long)]
     pub edge_bin: PathBuf,
     /// Where run-N.json, summary.json and summary.md go.
@@ -829,6 +830,8 @@ struct Instance {
     api: Core,
     /// At least one. The loads go to the first.
     edges: Vec<EdgeProc>,
+    /// The UniFi controller every edge reads.
+    controller: Option<Controller>,
     /// The first edge's id and listener.
     edge_id: String,
     dns: SocketAddr,
@@ -1075,6 +1078,7 @@ async fn setup(args: &RunArgs, p: &Profile, work: &Path, sampler: &Sampler) -> R
             "updates_enabled": false,
         }))?,
     )?;
+    let controller = Controller::start(&args.edge_bin).await?;
     let mut edges = Vec::new();
     for i in 0..p.edges.max(1) {
         let suffix = edge_suffix(i);
@@ -1107,8 +1111,6 @@ async fn setup(args: &RunArgs, p: &Profile, work: &Path, sampler: &Sampler) -> R
                 &bench,
                 "--key",
                 &key,
-                "--platform",
-                "debian",
             ],
         )
         .await?
@@ -1140,6 +1142,7 @@ async fn setup(args: &RunArgs, p: &Profile, work: &Path, sampler: &Sampler) -> R
         core_started_at_ms: None,
         api: Core::new(web, metrics, &password)?,
         edges,
+        controller: Some(controller),
         edge_id,
         dns,
         upstream,
@@ -1158,27 +1161,91 @@ async fn setup(args: &RunArgs, p: &Profile, work: &Path, sampler: &Sampler) -> R
             .process_group(0)
             .kill_on_drop(true)
             .spawn()
-            .context("starting picket-edge")?;
+            .context("starting picket-test-edge")?;
         if let Some(pid) = child.id() {
             sampler.track(&e.name, pid);
             e.pgid_guard = ProcessGroupGuard::new(Some(pid));
         }
         e.child = Some(child);
     }
+    assign(&inst).await?;
     Ok(inst)
 }
 
-/// Pick the spelling an entity read from this binary's API actually exposes. Unknown write
-/// fields can be silently ignored by core, leaving the benchmark on its default upstream or
-/// turning its allow bundle into a block bundle.
-fn compatible_field(entity: &Value, current: &'static str, previous: &'static str) -> Result<&'static str> {
-    if entity.get(current).is_some() {
-        Ok(current)
-    } else if entity.get(previous).is_some() {
-        Ok(previous)
-    } else {
-        bail!("API entity exposes neither {current} nor {previous}")
+/// `picket-test-edge controller`: the UniFi controller that lists the edges' simulated LAN.
+struct Controller {
+    /// What core needs to connect an edge to it (`url`, `api_key`, `pin_sha256`, `network`).
+    connection: Value,
+    _child: Child,
+    _pgid_guard: ProcessGroupGuard,
+}
+
+impl Controller {
+    async fn start(edge_bin: &Path) -> Result<Self> {
+        let mut child = Command::new(edge_bin)
+            .arg("controller")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .process_group(0)
+            .kill_on_drop(true)
+            .spawn()
+            .with_context(|| format!("spawning {}", edge_bin.display()))?;
+        let guard = ProcessGroupGuard::new(child.id());
+        let out = child.stdout.take().context("the controller's stdout")?;
+        let mut line = String::new();
+        tokio::time::timeout(Duration::from_secs(10), BufReader::new(out).read_line(&mut line))
+            .await
+            .context("the test controller printed nothing")??;
+        Ok(Self {
+            connection: serde_json::from_str(&line).context("reading the test controller's line")?,
+            _child: child,
+            _pgid_guard: guard,
+        })
     }
+}
+
+/// Connects each edge to the controller and gives its network the default profile, once the edge
+/// has read it.
+async fn assign(inst: &Instance) -> Result<()> {
+    let a = &inst.api;
+    let c = &inst.controller.as_ref().context("no test controller")?.connection;
+    a.send(
+        reqwest::Method::PUT,
+        "/secrets/bench_unifi",
+        &json!({"value": c["api_key"]}),
+    )
+    .await?;
+    for e in &inst.edges {
+        let controller = a
+            .send(
+                reqwest::Method::PUT,
+                &format!("/unifi/controllers/{}", e.id),
+                &json!({"url": c["url"], "pin_sha256": c["pin_sha256"], "api_key_secret": "bench_unifi"}),
+            )
+            .await?;
+        let read = || async {
+            let status = a.get("/unifi/status").await.ok()?;
+            let edge = status["edges"].as_array()?.iter().find(|x| x["edge"] == e.id)?;
+            Some(edge["site"]["read_id"].as_str()?.to_owned())
+        };
+        until(
+            "the edge to read its controller",
+            Duration::from_secs(60),
+            Duration::from_millis(50),
+            || async { read().await.is_some() },
+        )
+        .await?;
+        let read = read().await.context("the edge's read is gone")?;
+        a.send(
+            reqwest::Method::POST,
+            &format!("/unifi/bindings?read_id={read}"),
+            &json!({"upsert": [{"edge": e.id, "generation": controller["generation"],
+                    "kind": "network", "object": c["network"], "profile": "default"}]}),
+        )
+        .await?;
+    }
+    Ok(())
 }
 
 /// The run's configuration through core's UI API: the local upstream, the three manual feeds,
@@ -1203,37 +1270,27 @@ async fn configure(inst: &Instance) -> Result<()> {
     a.manual_feed("bench-hot", "adblock", "privacy").await?;
     a.manual_feed("bench-cold", "plain", "privacy").await?;
     a.manual_feed("bench-allow", "adblock", "mixed").await?;
-    let common = a.get("/bundles/allow-common").await?;
-    let purpose = compatible_field(&common, "purpose", "action")?;
     a.put_entity(
         "bundles",
         "bench-block",
-        json!({"id": "bench-block", "name": "bench-block", (purpose): "block",
+        json!({"id": "bench-block", "name": "bench-block", "purpose": "block",
                "feeds": [{"feed": "bench-hot"}, {"feed": "bench-cold", "tier": "cold"}]}),
     )
     .await?;
     a.put_entity(
         "bundles",
         "bench-allow",
-        json!({"id": "bench-allow", "name": "bench-allow", (purpose): "allow",
+        json!({"id": "bench-allow", "name": "bench-allow", "purpose": "allow",
                "feeds": [{"feed": "bench-allow"}]}),
     )
     .await?;
     let mut prof = a.get("/profiles/default").await?;
-    let upstream = compatible_field(&prof, "upstream_group", "upstream")?;
-    prof[upstream] = json!("bench");
+    prof["upstream_group"] = json!("bench");
     prof["allow"] = json!(["allow-common", "bench-allow"]);
     prof["block"] = json!(["block-common", "bench-block"]);
     // The firewall helper isn't part of this harness (#156 owns reply-side firewall costs).
     prof["firewall"]["add_entries"] = json!(false);
     a.send(reqwest::Method::PUT, "/profiles/default", &prof).await?;
-    // Keep the run off the network on builds before #72, whose `dnssec-validator` profile used
-    // Cloudflare's group (every edge connected to it). Later builds have no such profile (the
-    // call fails and is ignored): the audit resolves from core through `dnssec.group`, and the
-    // bench's plain upstream gives it nothing to check.
-    let _ = a
-        .patch_entity("profiles", "dnssec-validator", json!({(upstream): "bench"}))
-        .await;
     for (i, e) in inst.edges.iter().enumerate() {
         // The per-client admission limit (100 q/s by default) would make the saturate phase
         // measure REFUSED answers. 100,000 is current core's maximum and stays above
@@ -3217,7 +3274,7 @@ fn render_summary_md(s: &Summary, runs: &[RunResult]) -> String {
         s.runs
     ));
     md.push_str(&format!(
-        "- build: commit {}; {}\n- picket-core: `{}` sha256 {}\n- picket-edge: `{}` sha256 {}\n",
+        "- build: commit {}; {}\n- picket-core: `{}` sha256 {}\n- picket-test-edge: `{}` sha256 {}\n",
         m.commit.as_deref().unwrap_or("unknown"),
         if m.build.is_empty() {
             "build not recorded"
@@ -3678,32 +3735,6 @@ mod tests {
         assert_eq!(complete_max(&[Some(10.0), Some(30.0), Some(20.0)]), Some(30.0));
         assert_eq!(complete_max(&[None]), None);
         assert_eq!(complete_max(&[]), None);
-    }
-
-    #[test]
-    fn configuration_uses_the_api_fields_exposed_by_each_binary() {
-        for (bundle, profile, purpose, upstream) in [
-            (
-                json!({"action": "allow"}),
-                json!({"upstream": "cloudflare"}),
-                "action",
-                "upstream",
-            ),
-            (
-                json!({"purpose": "allow"}),
-                json!({"upstream_group": "cloudflare"}),
-                "purpose",
-                "upstream_group",
-            ),
-        ] {
-            assert_eq!(compatible_field(&bundle, "purpose", "action").unwrap(), purpose);
-            assert_eq!(
-                compatible_field(&profile, "upstream_group", "upstream").unwrap(),
-                upstream
-            );
-        }
-        assert!(compatible_field(&json!({}), "purpose", "action").is_err());
-        assert!(compatible_field(&json!({}), "upstream_group", "upstream").is_err());
     }
 
     #[test]
@@ -4195,7 +4226,7 @@ mod tests {
         let mut inst = Instance {
             work: work.0.clone(),
             core_bin: work.0.join("missing-picket-core"),
-            edge_bin: work.0.join("missing-picket-edge"),
+            edge_bin: work.0.join("missing-picket-test-edge"),
             core_dir: work.0.join("core"),
             core: None,
             core_guard: ProcessGroupGuard::new(None),
@@ -4203,6 +4234,7 @@ mod tests {
             core_started_at_ms: None,
             api: Core::new_http_for_test(metrics_port).unwrap(),
             edges: Vec::new(),
+            controller: None,
             edge_id: "edge-1".into(),
             dns: echo.addr,
             upstream: Upstream::start(60).unwrap(),
@@ -4254,7 +4286,7 @@ mod tests {
         let mut inst = Instance {
             work: work.0.clone(),
             core_bin: work.0.join("missing-picket-core"),
-            edge_bin: work.0.join("missing-picket-edge"),
+            edge_bin: work.0.join("missing-picket-test-edge"),
             core_dir: work.0.join("core"),
             core: None,
             core_guard: ProcessGroupGuard::new(None),
@@ -4262,6 +4294,7 @@ mod tests {
             core_started_at_ms: None,
             api: Core::new_http_for_test(metrics_port).unwrap(),
             edges: Vec::new(),
+            controller: None,
             edge_id: "edge-1".into(),
             dns: echo.addr,
             upstream: Upstream::start(60).unwrap(),
@@ -4654,7 +4687,7 @@ mod tests {
                 bytes: 1000,
             },
             edge: Binary {
-                path: "picket-edge".into(),
+                path: "picket-test-edge".into(),
                 sha256: "b".repeat(64),
                 version: "0.1.0".into(),
                 bytes: 900,
@@ -5012,6 +5045,7 @@ mod tests {
                     core_started_at_ms: None,
                     api: Core::new(free_port().unwrap(), free_port().unwrap(), "test").unwrap(),
                     edges: Vec::new(),
+                    controller: None,
                     edge_id: "edge-1".into(),
                     dns: SocketAddr::from(([127, 0, 0, 1], free_port().unwrap())),
                     upstream: Upstream::start(60).unwrap(),
@@ -5045,6 +5079,7 @@ mod tests {
                 core_started_at_ms: None,
                 api: Core::new(free_port().unwrap(), free_port().unwrap(), "test").unwrap(),
                 edges: Vec::new(),
+                controller: None,
                 edge_id: "edge-1".into(),
                 dns: SocketAddr::from(([127, 0, 0, 1], free_port().unwrap())),
                 upstream: Upstream::start(60).unwrap(),
@@ -5081,7 +5116,7 @@ mod tests {
                 bytes: 1000,
             },
             edge: Binary {
-                path: "picket-edge".into(),
+                path: "picket-test-edge".into(),
                 sha256: "b".repeat(64),
                 version: "0.1.0".into(),
                 bytes: 900,

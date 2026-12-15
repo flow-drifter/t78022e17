@@ -52,13 +52,6 @@ pub enum Proposed {
     Settings(serde_json::Value),
 }
 
-/// What [`ConfigStore::preview`] found.
-pub struct Preview {
-    pub before: Model,
-    /// The outcome (none for settings) and the model after, or the refusal.
-    pub result: Result<(Option<Outcome>, Model), CoreError>,
-}
-
 impl Default for Seen {
     fn default() -> Self {
         Self(Arc::new(watch::Sender::new(0)))
@@ -483,41 +476,30 @@ impl ConfigStore {
             .await
     }
 
-    /// Runs a proposed change in a transaction that is rolled back (UI need A-6, `POST
-    /// config/impact`): the model before it, and the outcome with the model after it or the
-    /// refusal a write would get. Nothing is changed or published. A feed provider save is run
-    /// as if the deletion of the feeds it stops selecting were confirmed, so the outcome names
-    /// them.
-    pub async fn preview(&self, proposed: Proposed) -> CoreResult<Preview> {
+    /// Runs a proposed change in a transaction that is rolled back, for a query preview: the
+    /// model after it, or the refusal a write would get. Nothing is changed or published. A feed
+    /// provider save is run as if the deletion of the feeds it stops selecting were confirmed.
+    pub async fn preview(&self, proposed: Proposed) -> CoreResult<Model> {
         let modules = self.modules.clone();
         let clock = self.clock.clone();
         self.db
             .write(move |c| {
                 let tx = c.transaction()?;
-                let before = store::load_selected(&tx, None, &modules).map_err(CoreError::Other)?;
-                let actor = Actor::ui(None);
-                let result = match proposed {
+                let (now, actor) = (clock.now(), Actor::ui(None));
+                match proposed {
                     Proposed::Entity(kind, op) => {
                         let opts = store::SaveOpts {
                             delete_unselected: true,
                             ..Default::default()
                         };
-                        store::apply_selected(&tx, clock.now(), kind, op, &actor, opts, &modules).map(Some)
+                        store::apply_selected(&tx, now, kind, op, &actor, opts, &modules)?;
                     }
                     Proposed::Settings(patch) => {
-                        store::apply_settings_from(&tx, clock.now(), &patch, &actor, false, None, &modules)
-                            .map(|_| None)
+                        store::apply_settings_from(&tx, now, &patch, &actor, false, None, &modules)?;
                     }
-                };
-                let result = match result {
-                    Ok(out) => Ok((
-                        out,
-                        store::load_selected(&tx, None, &modules).map_err(CoreError::Other)?,
-                    )),
-                    Err(e) => Err(e),
-                };
-                tx.rollback()?;
-                Ok::<_, CoreError>(Preview { before, result })
+                }
+                // Dropped, so rolled back.
+                store::load_selected(&tx, None, &modules).map_err(CoreError::Other)
             })
             .await
     }
@@ -631,26 +613,6 @@ impl ConfigStore {
                 p.publish(c, Some(s.clone()));
                 let models = Arc::new((before, after));
                 Ok::<_, CoreError>((s, store::Committed { revision, models }))
-            })
-            .await
-    }
-
-    /// Puts the clients in a new order, at a new configuration revision.
-    pub async fn reorder_clients(&self, names: Vec<String>, actor: Actor) -> CoreResult<store::Committed> {
-        let modules = self.modules.clone();
-        let p = self.publisher();
-        let clock = self.clock.clone();
-        self.db
-            .write(move |c| {
-                let tx = c.transaction()?;
-                let before = store::load_selected(&tx, None, &modules).map_err(CoreError::Other)?;
-                store::reorder_clients(&tx, clock.now(), &names, &actor)?;
-                let after = store::load_selected(&tx, None, &modules).map_err(CoreError::Other)?;
-                let revision = change::bump_revision(&tx)?;
-                tx.commit()?;
-                p.publish(c, None);
-                let models = Arc::new((before, after));
-                Ok::<_, CoreError>(store::Committed { revision, models })
             })
             .await
     }

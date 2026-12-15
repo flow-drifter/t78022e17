@@ -1,6 +1,6 @@
 //! What clients send the listeners, below the DNS message: length-prefixed stream framing (TCP,
 //! DoT, and the upstream connections' answers), DoH paths and `?dns=` parameters, the DoT SNI
-//! profile prefix, the question bounds the transports match answers on, and address ranges.
+//! profile prefix, and the question bounds the transports match answers on.
 #![no_main]
 
 use bytes::BytesMut;
@@ -26,6 +26,5 @@ fuzz_target!(|data: &[u8]| {
         if let Some(p) = stream::profile_prefix(s, &names) {
             assert!(!p.contains('.') && !p.is_empty());
         }
-        let _ = picket_edge::dns::profiles::parse_range(s);
     }
 });

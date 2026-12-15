@@ -1,13 +1,11 @@
 //! Where Picket's jumps go, and what the catch-all below them is (edge-unifi.md §4,
 //! edge-firewall.md §4 "Jump placement").
 //!
-//! UniFi: `UBIOS_FORWARD_IN_USER` → `-i <if> -j UBIOS_<ZONE>_IN_USER` → the rule with
+//! `UBIOS_FORWARD_IN_USER` → `-i <if> -j UBIOS_<ZONE>_IN_USER` → the rule with
 //! `! --match-set UBIOS_local_zoned_subnets dst` → the zone→External chain. Its catch-all is
 //! the last Firewall Policy (log tag `FIREWALL_POLICY`) when that is a REJECT or DROP with no
 //! match but a comment (the Block All), else UniFi's default, the chain's last rule. The jumps go
 //! directly above the catch-all and its NFLOG rule.
-//!
-//! Debian: the end of `FORWARD`, directly above the final rule that matches everything.
 //!
 //! Fail closed: whatever this module can't prove gets no jump ([`CatchAll::Unknown`]). In
 //! particular a chain ending in `RETURN` is never an allow catch-all — the packet goes back to
@@ -36,12 +34,6 @@ pub const PREDEF_TAG: &str = "PREDEF_FW_RULE";
 pub const OBJECT_TAGS: [&str; 2] = ["GEN_BLK_FP", "GEN_ALW_FP"];
 pub const UNIFI_FORWARD_IN: &str = "UBIOS_FORWARD_IN_USER";
 pub const LOCAL_ZONED_SUFFIX: &str = "local_zoned_subnets";
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum Platform {
-    Unifi,
-    Debian,
-}
 
 /// What an `enforce` interface's catch-all is when it isn't a Block All with action Reject
 /// (`fw_catch_all.found`). Ordered worst first, for when IPv4 and IPv6 differ.
@@ -178,7 +170,7 @@ fn unifi_commentless_log_kind(log: &Spec, action: &Spec, action_num: u64) -> Opt
 }
 
 /// Contiguous log rules directly above `specs[i]` owned by `specs[i]`:
-/// - when `specs[i]` has no comment, every contiguous preceding log rule (Debian / commentless);
+/// - when `specs[i]` has no comment, every contiguous preceding log rule (commentless);
 /// - when `specs[i]` has a comment and `specs[i - 1]` carries the same one, the run with that
 ///   comment (synthetic/older UniFi);
 /// - when `specs[i]` has a 20-digit UniFi numeric comment and `specs[i - 1]` has no comment, only
@@ -866,58 +858,14 @@ pub fn unifi_catch_all(c: &Chain) -> (CatchAll, bool) {
     )
 }
 
-/// Debian: the end of `FORWARD`, directly above its final match-everything rule; without one the
-/// jumps go last and the chain policy is the catch-all.
-pub fn debian_catch_all(t: &Table) -> CatchAll {
-    let Some(c) = t.chain("FORWARD") else {
-        return CatchAll::Unknown("no FORWARD chain".into());
-    };
-    let base = Base::of(c);
-    if base.opaque.last().copied().unwrap_or(false) {
-        // The final rule can't be read: whether it matches everything is unknown.
-        return CatchAll::Unknown("unparseable final rule in FORWARD".into());
-    }
-    let specs = &base.specs;
-    let policy_found = match c.policy.as_deref() {
-        Some("DROP") => Some(Found::Drop),
-        _ => Some(Found::Allow),
-    };
-    let chain = c.name.clone();
-    match specs.last() {
-        Some(&last) if last.matches_everything() && last.target.is_some() => {
-            let d = specs.len() - 1;
-            let found = match last.target_name() {
-                Some("ACCEPT") => Some(Found::Allow),
-                Some("DROP") => Some(Found::Drop),
-                Some("REJECT") => None,
-                Some(other) => return CatchAll::Unknown(format!("FORWARD ends in an unconditional {other}")),
-                None => unreachable!("checked target.is_some()"),
-            };
-            CatchAll::At {
-                chain,
-                index: log_run_start(specs, d),
-                found,
-            }
-        }
-        _ => CatchAll::At {
-            chain,
-            index: specs.len(),
-            found: policy_found,
+/// Where `iface`'s jump goes, and whether its chain shadows rules.
+pub fn place(t: &Table, iface: &str) -> (CatchAll, bool) {
+    match unifi_external_chain(t, iface) {
+        Ok(name) => match t.chain(&name) {
+            Some(c) => unifi_catch_all(c),
+            None => (CatchAll::Unknown(format!("no chain {name}")), false),
         },
-    }
-}
-
-/// Where `iface`'s jump goes on this platform, and whether its chain shadows rules.
-pub fn place(t: &Table, platform: Platform, iface: &str) -> (CatchAll, bool) {
-    match platform {
-        Platform::Debian => (debian_catch_all(t), false),
-        Platform::Unifi => match unifi_external_chain(t, iface) {
-            Ok(name) => match t.chain(&name) {
-                Some(c) => unifi_catch_all(c),
-                None => (CatchAll::Unknown(format!("no chain {name}")), false),
-            },
-            Err(e) => (CatchAll::Unknown(e), false),
-        },
+        Err(e) => (CatchAll::Unknown(e), false),
     }
 }
 
@@ -941,7 +889,7 @@ pub struct NetPlace {
     pub catch_all: CatchAll,
     pub shadowed: bool,
     /// The block the jump sits above: its comment, or its rule text. `None` above a chain
-    /// policy (Debian without a final rule) or without a place.
+    /// policy or without a place.
     pub block: Option<String>,
     /// The jump's matches: `-i <iface>` and, above the network's own block, the block's source
     /// matches, so Picket sees only traffic the block would refuse (a routed client outside a
@@ -1055,8 +1003,8 @@ fn cover(s: &Spec, iface: &str, scopes: &Scopes) -> Cover {
 
 /// The set names of `--match-set <set> src` matches on blanket denies in `iface`'s chain: the
 /// engine reads their members ([`Scopes::sets`]) before placing the network's jump.
-pub fn source_sets(t: &Table, platform: Platform, iface: &str) -> Vec<String> {
-    let (CatchAll::At { chain, .. }, _) = place(t, platform, iface) else {
+pub fn source_sets(t: &Table, iface: &str) -> Vec<String> {
+    let (CatchAll::At { chain, .. }, _) = place(t, iface) else {
         return Vec::new();
     };
     let Some(c) = t.chain(&chain) else {
@@ -1254,11 +1202,10 @@ fn label_of(r: &Rule, s: &Spec) -> String {
 /// (`INVALID`, `UNTRACKED`) and further blocks for the whole network need none. Accepts need none
 /// either: without Picket the block refuses that traffic before it gets there. Withheld, because
 /// no copy can re-check them in `PICKET-FWD`: a deny with a rate limit, counter or other stateful
-/// match; a rule that changes what later rules match (`MARK`, `CONNMARK`, …); on UniFi, a deny of
+/// match; a rule that changes what later rules match (`MARK`, `CONNMARK`, …); a deny of
 /// all of the network's traffic that is no policy; a `RETURN` or a jump.
 fn guards_below(
     t: &Table,
-    platform: Platform,
     c: &Chain,
     base: &Base<'_>,
     block: usize,
@@ -1281,10 +1228,10 @@ fn guards_below(
                 if broad_deny(s) || (blanket_deny(s) && cover(s, iface, scopes) == Cover::Full) {
                     // Another block for the whole network (the Block All, or UniFi's default
                     // deny, below a network's own block): Picket stands in for it as for the
-                    // block, with nothing to re-check. On UniFi a deny scoped to the network by
+                    // block, with nothing to re-check. A deny scoped to the network by
                     // interface or source must prove itself a policy: any other might be meant
                     // to hold against every grant.
-                    if platform == Platform::Unifi && !broad_deny(s) && !proven_block(base, j) {
+                    if !broad_deny(s) && !proven_block(base, j) {
                         return Err(format!(
                             "a deny for all of {iface}'s traffic below its block in {} is not a UniFi policy ({label})",
                             c.name
@@ -1342,14 +1289,14 @@ fn proven_block(base: &Base<'_>, i: usize) -> bool {
 /// Where `iface`'s jump goes in this family, per network: directly above the first deny on
 /// every destination that covers the network's whole source scope (a network-specific Object
 /// Manager block, verified against the interface's subnets and the members of its source set;
-/// on UniFi only a deny proven to be a policy, [`proven_block`]), else above the chain's
+/// only a deny proven to be a policy, [`proven_block`]), else above the chain's
 /// catch-all ([`place`]). A UniFi deny for the whole network without that proof leaves the
 /// network without a place. Several networks sharing a zone chain each get
 /// their own insertion point. Administrator rules above the block run first, as without Picket;
 /// administrator denies below it are listed as guards. A block whose source set can't be read
 /// leaves the network without a place: which rule is its block would be a guess.
-pub fn place_network(t: &Table, platform: Platform, iface: &str, scopes: &Scopes) -> NetPlace {
-    let (ca, shadowed) = place(t, platform, iface);
+pub fn place_network(t: &Table, iface: &str, scopes: &Scopes) -> NetPlace {
+    let (ca, shadowed) = place(t, iface);
     let CatchAll::At { chain, index, .. } = &ca else {
         return NetPlace::plain(ca, shadowed, iface);
     };
@@ -1373,7 +1320,7 @@ pub fn place_network(t: &Table, platform: Platform, iface: &str, scopes: &Scopes
             continue;
         }
         match cover(s, iface, scopes) {
-            Cover::Full if platform == Platform::Unifi && !proven_block(&base, i) => {
+            Cover::Full if !proven_block(&base, i) => {
                 return NetPlace::plain(
                     CatchAll::Unknown(format!(
                         "a deny for all of {iface}'s traffic in {chain} is not a UniFi policy, so it can't be taken for the network's block ({})",
@@ -1420,7 +1367,7 @@ pub fn place_network(t: &Table, platform: Platform, iface: &str, scopes: &Scopes
         if own.is_some() {
             p.matches = scope_text(specs[b], iface);
         }
-        match guards_below(t, platform, c, &base, b, iface, scopes) {
+        match guards_below(t, c, &base, b, iface, scopes) {
             Ok(g) => p.guards = g,
             Err(e) => p.unsafe_reason = Some(e),
         }
@@ -1428,14 +1375,8 @@ pub fn place_network(t: &Table, platform: Platform, iface: &str, scopes: &Scopes
     p
 }
 
-/// The chains `PICKET-DNS6` jumps go first in: UniFi's hooks, or Debian's `INPUT`/`FORWARD`
-/// (edge-firewall.md §2 "IPv6 DNS reject", §4 "Jump placement").
-pub fn dns6_hooks(platform: Platform) -> (&'static str, &'static str) {
-    match platform {
-        Platform::Unifi => ("UBIOS_INPUT_USER_HOOK", "UBIOS_FORWARD_USER_HOOK"),
-        Platform::Debian => ("INPUT", "FORWARD"),
-    }
-}
+/// UniFi's hook chains, which `PICKET-DNS6` jumps go first in: input and forward.
+pub const DNS6_HOOKS: (&str, &str) = ("UBIOS_INPUT_USER_HOOK", "UBIOS_FORWARD_USER_HOOK");
 
 /// Is there a non-empty `DNSFILTER` chain (UniFi's Ad Blocking / Content Filtering,
 /// edge-unifi.md §7)?
@@ -1775,19 +1716,6 @@ mod tests {
 
     #[test]
     fn only_the_catch_alls_own_log_rules_sit_below_the_jump() {
-        // Debian: a LOG rule for one interface above the final LOG + REJECT pair.
-        let t = chain(
-            "-P FORWARD ACCEPT\n-A FORWARD -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT\n\
--A FORWARD -i eth0 -j LOG --log-prefix \"lan \"\n-A FORWARD -m limit --limit 5/min -j LOG --log-prefix \"drop \"\n-A FORWARD -j REJECT\n",
-        );
-        assert_eq!(
-            debian_catch_all(&t),
-            CatchAll::At {
-                chain: "FORWARD".into(),
-                index: 2,
-                found: None
-            }
-        );
         // UniFi: a log rule with another comment directly above the Block All's own.
         let t = chain(
             "-N C\n-A C -m comment --comment \"FIREWALL_POLICY 5 Log\" -j NFLOG --nflog-prefix \"[FIREWALL_POLICY-A-5]\"\n\

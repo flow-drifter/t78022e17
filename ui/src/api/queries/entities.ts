@@ -80,7 +80,7 @@ export function useSaveEntity<K extends EntityKind>(kind: K) {
             if (compose) return composedWrite(compose, (c) => updateEntity(kind, id, c.body, { ...flags, ...(c.revision ? { base_revision: c.revision } : {}) }));
             return updateEntity(kind, id, body, flags);
           })
-        : serialised(entityKey(kind, entityId(kind, body)), () => createEntity(kind, body)),
+        : serialised(entityKey(kind, entityId(body)), () => createEntity(kind, body)),
     // The save ends once the kind is read again (#146): a form that takes its saved values as
     // its new start then finds them in what it reads, rather than the values from before.
     onSettled: () => refreshConfig(qc, kind),
@@ -199,8 +199,6 @@ export function invalidateConfig(qc: ReturnType<typeof useQueryClient>, kind?: E
 /** `invalidateConfig`, settled once the kind's own reads (or every config read) are read again. */
 function refreshConfig(qc: ReturnType<typeof useQueryClient>, kind?: EntityKind): Promise<void> {
   const own = qc.invalidateQueries({ queryKey: kind ? qk.config(kind) : ["config"] });
-  // A shown preview may depend on what changed (a default profile's on the client order).
-  if (kind) void qc.invalidateQueries({ queryKey: qk.impacts });
   void qc.invalidateQueries({ queryKey: qk.issues });
   void qc.invalidateQueries({ queryKey: qk.changes });
   // Statuses derive from definitions.
@@ -217,7 +215,7 @@ function refreshConfig(qc: ReturnType<typeof useQueryClient>, kind?: EntityKind)
   // A listener draft is checked against the other listeners.
   if (!kind || kind === "listeners") void qc.invalidateQueries({ queryKey: ["listener-check"] });
   // What a device gets by the configuration is core's (`configured`, a device's protection, A-4).
-  if (!kind || kind === "clients" || kind === "profiles" || kind === "listeners") void qc.invalidateQueries({ queryKey: ["devices"] });
+  if (!kind || kind === "profiles" || kind === "listeners") void qc.invalidateQueries({ queryKey: ["devices"] });
   return own;
 }
 

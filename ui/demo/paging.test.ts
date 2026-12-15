@@ -6,7 +6,7 @@ import wave5 from "../src/test/fixtures/w5.json";
 import type { Alert, LogRecord } from "../src/api/types";
 import { handle } from "./api";
 import { deleteAlertEvidence, demoEvidenceBookkeeping, ingestDemoLogs } from "./investigate";
-import { compareKeyDesc, iso, logCursorKey, seed, type DemoState } from "./seed";
+import { EMMA, KIDS, compareKeyDesc, iso, logCursorKey, seed, type DemoState } from "./seed";
 
 function makeDemo(now = Date.now()) {
   const state = seed({ ...wave5, ...core }, now);
@@ -325,12 +325,12 @@ describe("demo keyset pagination stability", () => {
     };
     expect(handle(rawState, "GET", "/alerts", new URLSearchParams(), undefined, fixedNow).status).toBe(200);
     const rawKidsMatches = rawState.alerts.filter(
-      (a) => a.kind === "category_answered" && (a.details as { device?: unknown } | undefined)?.device === "kids-console",
+      (a) => a.kind === "category_answered" && (a.details as { device?: unknown } | undefined)?.device === KIDS,
     );
     expect(rawKidsMatches).toHaveLength(1);
     const rawKidsEv = handle(rawState, "GET", `/alerts/${rawKidsMatches[0].id}/evidence`, new URLSearchParams({ limit: "10" }), undefined, fixedNow).body as { items: LogRecord[]; total: number };
     expect(rawKidsEv.total).toBe(2);
-    expect(rawKidsEv.items.every((r) => r.device === "kids-console")).toBe(true);
+    expect(rawKidsEv.items.every((r) => r.device === KIDS)).toBe(true);
 
     // 4. Assigning a replacement array with two genuinely appended records preserves capture order ([611, 610]),
     //    even when 610 has a newer event timestamp than 611; cover unshift, splice, and ingestDemoLogs too.
@@ -485,7 +485,7 @@ describe("demo keyset pagination stability", () => {
     const unrelated: LogRecord[] = Array.from({ length: 4_000 }, (_, i) => ({
       ...tpl,
       id: `unrelated-${i}`,
-      device: "emma-tablet",
+      device: EMMA,
       qname: `benign-${i}.example.net`,
       ts: iso(fixedNow + i * 100),
       seq: 300_000 + i,

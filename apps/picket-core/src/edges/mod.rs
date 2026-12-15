@@ -513,7 +513,7 @@ pub async fn add(config: &ConfigStore, edge: EdgeDef, actor: Actor) -> CoreResul
 }
 
 /// [`add`] with the edge as `POST edges` takes it: its intent (#71, `config::edge_live`), so a
-/// setting it leaves out follows the release's defaults and its platform's.
+/// setting it leaves out follows the release's defaults.
 pub async fn add_intent(
     config: &ConfigStore,
     mut body: serde_json::Value,

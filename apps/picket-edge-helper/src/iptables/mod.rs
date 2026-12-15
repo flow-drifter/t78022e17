@@ -1,5 +1,5 @@
 //! iptables, by exec only (edge-firewall.md §4 "Implementation"): a model of the tables parsed
-//! from `iptables-save`, jump placement on UniFi's zone-based layout and on Debian, the restore
+//! from `iptables-save`, jump placement on UniFi's zone-based layout, the restore
 //! text that repairs Picket's chains and jumps, and the port-53 redirect check.
 
 pub mod exec;
@@ -8,7 +8,6 @@ pub mod model;
 pub mod nat;
 pub mod plan;
 
-pub use layout::Platform;
 pub use plan::Family;
 
 /// The table a read concerns.

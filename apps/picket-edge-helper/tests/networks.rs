@@ -495,7 +495,6 @@ fn every_mode_without_a_block_leaves_unifi_to_decide() {
 
 #[test]
 fn a_network_is_not_active_while_its_guards_are_missing() {
-    use picket_edge_helper::iptables::Platform;
     use picket_edge_helper::iptables::layout::Scopes;
     use picket_edge_helper::iptables::plan::{Want, plan};
 
@@ -519,7 +518,6 @@ fn a_network_is_not_active_while_its_guards_are_missing() {
     ];
     let want = Want {
         family: x.f,
-        platform: Platform::Unifi,
         interfaces: &ifs,
         dns6: &[],
         disabled: false,

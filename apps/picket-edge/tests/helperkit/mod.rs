@@ -15,7 +15,7 @@ use std::time::Duration;
 use picket_edge_helper::engine::{self, Cmd, Engine};
 use picket_edge_helper::fake::FakeBackend;
 use picket_edge_helper::fast;
-use picket_edge_helper::iptables::{Family, Platform, TableName};
+use picket_edge_helper::iptables::{Family, TableName};
 use picket_edge_helper::server::{self, Server, ServerConfig};
 use picket_edge_helper::shared::Shared;
 use tokio::sync::watch;
@@ -73,7 +73,7 @@ pub fn start_with(p: Box<dyn picket_edge_helper::gateway::watchdog::Prober>) -> 
         &fx("filter6-block-all-reject.rules"),
     );
     let shared = Shared::new();
-    let mut e = Engine::new(b.clone(), shared.clone(), Platform::Unifi);
+    let mut e = Engine::new(b.clone(), shared.clone());
     e.startup();
     let (etx, erx) = sync_channel::<Cmd>(16);
     std::thread::spawn(move || engine::run(e, erx));

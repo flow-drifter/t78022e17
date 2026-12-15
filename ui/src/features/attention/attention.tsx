@@ -131,7 +131,7 @@ const EFFECT: Record<string, { effect: string; next?: string }> = {
   edge_unifi_assignment_conflict: { effect: "Conflicting group or device tag profiles prevent ordinary DNS.", next: "Review the mapped groups or tags on the affected device." },
   unifi_read_failed: { effect: "Core kept the previous snapshot because a controller read failed. Existing permissions expire at the end of that snapshot’s lease." },
   unifi_snapshot_stale: { effect: "This site has missed three refresh intervals. Its assignments are approaching expiry.", next: "Check the last complete read in controller settings." },
-  unifi_snapshot_expired: { effect: "No current snapshot is available for this site. Integrated edges refuse DNS until the site is verified again." },
+  unifi_snapshot_expired: { effect: "No current snapshot of the edge’s controller is available. The edge refuses DNS until it has read the controller again." },
   edge_unifi_conflict: { effect: "A UniFi setting on the edge's device conflicts with Picket and can undo or bypass what the edge sets up." },
   edge_firmware_check_failed: { effect: "The edge's self-check after a firmware change failed. Parts of its setup on the device may no longer be in place." },
   edge_firmware_unsupported: { effect: "The edge's device runs a firmware version Picket does not support. It may not work as expected." },

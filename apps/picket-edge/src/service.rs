@@ -25,6 +25,7 @@ use tokio::sync::{Notify, mpsc, watch};
 
 use picket_api::session::condition_kind;
 use picket_api::time::Timestamp;
+use picket_edge_update::platform::LAYOUT;
 
 use crate::admin::{self, AdminRegistry};
 use crate::allows::AllowsStore;
@@ -41,7 +42,7 @@ use crate::logs::shipper::{self, LogControl, LogSink, PostOutcome, Shipper};
 use crate::logs::{DropCounters, LogProducer, ProducerRx};
 use crate::metrics::Metrics;
 use crate::neighbours::Neighbours;
-use crate::paths::{self, DataLayout, HostPlatform};
+use crate::paths::{self, DataLayout};
 use crate::state::StateStore;
 use crate::storage::{MountTables, Storage};
 use crate::supervisor::{self, Fatal, Kind, Supervisor};
@@ -61,11 +62,12 @@ pub struct Options {
 
 /// Knobs tests set; production uses the defaults.
 pub struct Tuning {
-    pub platform: Option<HostPlatform>,
     pub mounts: MountTables,
     pub clock: Option<Arc<Clock>>,
     /// A controlled neighbour table for tests; `None` starts the live netlink watcher.
     pub neighbours: Option<Arc<Neighbours>>,
+    /// A controlled interface table for tests; `None` reads the kernel's.
+    pub interfaces: Option<Arc<crate::dns::interfaces::Interfaces>>,
     pub firmware_file: PathBuf,
     /// `bin/update-result.json`; `None` derives it from the installed layout.
     pub update_result: Option<PathBuf>,
@@ -102,10 +104,10 @@ pub struct Tuning {
 impl Default for Tuning {
     fn default() -> Self {
         Self {
-            platform: None,
             mounts: MountTables::default(),
             clock: None,
             neighbours: None,
+            interfaces: None,
             firmware_file: PathBuf::from(firmware::VERSION_FILE),
             update_result: None,
             service: None,
@@ -170,10 +172,10 @@ pub fn ensure_data_dir(path: &Path) -> Result<()> {
 }
 
 /// Resolves the config path, `edge.json` and `data_dir`.
-pub fn resolve(opts: &Options, platform: HostPlatform) -> Result<(PathBuf, LocalConfig, PathBuf)> {
-    let config = opts.config.clone().unwrap_or_else(|| platform.default_config());
+pub fn resolve(opts: &Options) -> Result<(PathBuf, LocalConfig, PathBuf)> {
+    let config = opts.config.clone().unwrap_or_else(|| LAYOUT.edge_json.into());
     let local = local_config::load(&config)?;
-    let data_dir = local_config::resolve_data_dir(opts.data_dir.as_deref(), &local, platform);
+    let data_dir = local_config::resolve_data_dir(opts.data_dir.as_deref(), &local);
     Ok((config, local, data_dir))
 }
 
@@ -204,10 +206,6 @@ pub async fn start(opts: Options, tuning: Tuning, install: impl FnOnce(&Hooks)) 
 
 fn prepare_start(opts: Options, mut tuning: Tuning) -> Result<PreparedStart> {
     let started = Instant::now();
-    let platform = match tuning.platform {
-        Some(p) => p,
-        None => HostPlatform::detect()?,
-    };
     // Before anything is written: a second edge on the same runtime directory would share the
     // first one's state (state.json, the spool) and take its admin socket.
     let socket = opts.runtime_dir.join(paths::ADMIN_SOCKET);
@@ -217,7 +215,7 @@ fn prepare_start(opts: Options, mut tuning: Tuning) -> Result<PreparedStart> {
             opts.runtime_dir.display()
         );
     }
-    let (config_path, local, data_dir) = resolve(&opts, platform)?;
+    let (config_path, local, data_dir) = resolve(&opts)?;
     ensure_data_dir(&data_dir)?;
     let layout = DataLayout::new(&data_dir);
     tuning.update_result = tuning
@@ -275,9 +273,8 @@ fn prepare_start(opts: Options, mut tuning: Tuning) -> Result<PreparedStart> {
         }
     });
     let storage = Storage::new(
-        platform,
         layout.clone(),
-        local.ssd_dir.dir(platform, &layout),
+        local.ssd_dir.dir(&layout),
         tuning.mounts.clone(),
         Arc::clone(&conditions),
         Arc::clone(&clock),
@@ -313,6 +310,10 @@ fn prepare_start(opts: Options, mut tuning: Tuning) -> Result<PreparedStart> {
         logs.clone(),
         tuning.dns.clone(),
         tuning.lookup_registry.clone(),
+        tuning
+            .interfaces
+            .take()
+            .unwrap_or_else(crate::dns::interfaces::Interfaces::new),
     );
     let watch_neighbours = tuning.neighbours.is_none();
     let neighbours = tuning.neighbours.take().unwrap_or_else(Neighbours::new);
@@ -364,9 +365,8 @@ fn prepare_start(opts: Options, mut tuning: Tuning) -> Result<PreparedStart> {
     let edge = Arc::new(Edge {
         boot,
         started,
-        platform,
         config_path,
-        firmware: firmware::read(platform, &tuning.firmware_file),
+        firmware: firmware::read(&tuning.firmware_file),
         local,
         layout,
         runtime_dir: opts.runtime_dir.clone(),
@@ -451,7 +451,6 @@ async fn finish_start(prepared: PreparedStart) -> Result<Running> {
     let log_control = &edge.log_control;
     let sup = &edge.supervisor;
     let clock = &edge.clock;
-    let platform = edge.platform;
 
     // `oom_killed` before any task runs, so the first hello carries it: its welcome is how the
     // edge knows core has it (#56). The memory task keeps it from then on.
@@ -568,14 +567,12 @@ async fn finish_start(prepared: PreparedStart) -> Result<Running> {
             memory_monitor(Arc::clone(&e), found, undelivered)
         });
         // UniFi features that fight Picket, checked in files (edge-unifi.md §7).
-        if platform == HostPlatform::Unifi {
-            let c = Arc::clone(&edge.conditions);
-            let t = tuning.unifi.clone();
-            sup.spawn("unifi-check", Kind::Background, move || {
-                crate::unifi::run(Arc::clone(&c), t.clone())
-            });
-        }
-        // The UniFi assignment's lease, and the controller worker of an integrated edge (#729).
+        let c = Arc::clone(&edge.conditions);
+        let t = tuning.unifi.clone();
+        sup.spawn("unifi-check", Kind::Background, move || {
+            crate::unifi::run(Arc::clone(&c), t.clone())
+        });
+        // The UniFi assignment's lease, and the controller worker (#729).
         let e = Arc::clone(&edge);
         sup.spawn("unifi-assignment", Kind::Background, move || {
             crate::assignment::run(Arc::clone(&e))
@@ -916,16 +913,7 @@ async fn allows_expiry(edge: Arc<Edge>) -> Result<()> {
 }
 
 /// The `run` entry point.
-pub async fn run(opts: Options) -> i32 {
-    run_with_modules(opts, crate::modules::builtin_lookups()).await
-}
-
-pub async fn run_with_modules(opts: Options, modules: picket_lookup::Registry) -> i32 {
-    let tuning = Tuning {
-        lookup_registry: Some(Arc::new(modules)),
-        diag_on_ssd: true,
-        ..Default::default()
-    };
+pub async fn run(opts: Options, tuning: Tuning) -> i32 {
     crate::diag_log::install_panic_hook();
     let code = match start(opts, tuning, |_| {}).await {
         Ok(r) => r.wait().await,

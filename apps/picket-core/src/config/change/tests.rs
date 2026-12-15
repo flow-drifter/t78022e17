@@ -79,19 +79,6 @@ fn an_id_never_changes_and_a_new_one_is_required_and_new() {
 }
 
 #[test]
-fn clients_keep_their_place_and_new_ones_go_last() {
-    let mut m = Model::default();
-    for n in ["a", "b"] {
-        saved::<client::Client>(&mut m, json!({"name": n, "macs": ["AA-BB-CC-DD-EE-FF"]}), None).unwrap();
-    }
-    assert_eq!(m.clients[1].position, Some(1));
-    assert_eq!(m.clients[0].macs, ["aa:bb:cc:dd:ee:ff"]);
-    saved::<client::Client>(&mut m, json!({"name": "a"}), Some("a")).unwrap();
-    let names: Vec<_> = m.clients.iter().map(|c| (c.name.as_str(), c.position)).collect();
-    assert_eq!(names, [("a", Some(0)), ("b", Some(1))]);
-}
-
-#[test]
 fn a_feed_s_provider_is_its_files_and_never_changes() {
     let mut m = Model::default();
     let e = saved::<feed::Feed>(
@@ -568,7 +555,7 @@ fn profiles_and_edges_keep_their_intent_as_core_reads_it() {
     let created = ok(
         &mut c,
         EntityKind::Edge,
-        Op::Create(json!({"name": "e1", "key": key, "platform": "debian", "logging": {"retention_h": 5}})),
+        Op::Create(json!({"name": "e1", "key": key, "logging": {"retention_h": 5}})),
     );
     let e1 = created.id.clone();
     // Core's retention, whatever the body said: 48 h here.
@@ -589,7 +576,7 @@ fn profiles_and_edges_keep_their_intent_as_core_reads_it() {
         &crate::config::edge_live::stored_of(&m.edges[&e1]),
     );
     assert_eq!(view.effective["logging"]["retention_h"], 48);
-    assert_eq!(view.effective["overlay_budget_mib"], 4);
+    assert_eq!(view.effective["overlay_budget_mib"], 16);
 
     // A start writes the profile and edge rows that differ only: once to bring this edge's
     // retention in line, then nothing. Counted by temporary triggers on the two tables.
@@ -647,7 +634,7 @@ fn a_profile_or_edge_intent_that_isn_t_an_object_keeps_the_last_definition() {
     let e1 = ok(
         &mut c,
         EntityKind::Edge,
-        Op::Create(json!({"name": "e1", "key": key, "platform": "debian", "cache": {"size_mib": 32}})),
+        Op::Create(json!({"name": "e1", "key": key, "cache": {"size_mib": 32}})),
     )
     .id;
     let rows = |c: &Connection| -> (String, String, String, String) {
@@ -696,7 +683,7 @@ fn a_profile_or_edge_intent_that_isn_t_an_object_keeps_the_last_definition() {
         EntityKind::Edge,
         Op::Update(
             e1.clone(),
-            json!({"name": "e1", "key": key, "platform": "debian", "cache": {"size_mib": 32}}),
+            json!({"name": "e1", "key": key, "cache": {"size_mib": 32}}),
         ),
     );
     let m = crate::config::store::load_model(&c).unwrap();

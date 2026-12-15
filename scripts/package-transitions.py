@@ -6,14 +6,18 @@ systemd and the packages; this file talks to core and to the edge's DNS listener
 
   upstream PORT LOG          a DNS server on 127.0.0.1:PORT that answers every name under
                              e2.picket.example.org with ALLOWED_ADDRESS and logs each name it is asked
+  lan GATEWAY CLIENT         (root) makes a LAN whose one client is a network namespace: each side's
+                             address and prefix
   expect HOST:PORT NAME allowed|blocked
-                             asks the edge for NAME (A) and checks the answer
+                             (root) asks the edge for NAME (A) from that client and checks the answer
   enroll NAME                approves the one pending edge as NAME; prints its id
-  policy EDGE UPSTREAM_PORT LISTENER_BIND
-                             the policy E2 checks: an upstream group with the local server above,
-                             a dns listener on LISTENER_BIND for EDGE, BLOCKED_NAME in the manual
-                             block feed, and automatic updates off for EDGE (the update E2 makes
-                             is the operator's)
+  policy EDGE UPSTREAM_PORT LISTENER_BIND CONTROLLER
+                             connects EDGE to the UniFi controller CONTROLLER names (the file
+                             `picket-test-edge controller` wrote) and gives its network the
+                             default profile, with the policy E2 checks: an upstream group with
+                             the local server above, a dns listener on LISTENER_BIND for EDGE,
+                             BLOCKED_NAME in the manual block feed, and automatic updates off for
+                             EDGE (the update E2 makes is the operator's)
   edge-id NAME               the id of the edge named NAME
   edge-port                  core's edge API port (settings)
   wait-online EDGE yes|no SECONDS
@@ -43,6 +47,7 @@ import random
 import socket
 import ssl
 import struct
+import subprocess
 import sys
 import time
 import urllib.error
@@ -54,6 +59,8 @@ ZONE = "e2.picket.example.org"
 ALLOWED_NAME = f"allowed.{ZONE}"
 BLOCKED_NAME = f"blocked.{ZONE}"
 ALLOWED_ADDRESS = "192.0.2.80"
+LAN_LINK = "picket-lan"
+LAN_NETNS = f"/run/netns/{LAN_LINK}"
 HTTP_TIMEOUT = 20
 LOOPBACK_HOSTS = frozenset({"127.0.0.1", "::1", "localhost"})
 
@@ -157,6 +164,30 @@ def upstream(port: int, log: str) -> None:
             with open(log, "a", encoding="utf-8") as f:
                 f.write(reply[1] + "\n")
             s.sendto(reply[0], peer)
+
+
+def lan(gateway: str, client: str) -> None:
+    if not os.path.exists(LAN_NETNS):
+        for command in (
+            f"netns add {LAN_LINK}",
+            f"link add {LAN_LINK} type veth peer name eth0 netns {LAN_LINK}",
+            f"addr add {gateway} dev {LAN_LINK}",
+            f"link set {LAN_LINK} up",
+            f"-n {LAN_LINK} addr add {client} dev eth0",
+            f"-n {LAN_LINK} link set eth0 up",
+        ):
+            subprocess.run(["ip", *command.split()], check=True)
+    # An edge refuses a client it has never seen: any datagram puts it in the neighbour table.
+    enter_lan()
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+        s.sendto(b"", (gateway.split("/")[0], 9))
+
+
+def enter_lan() -> None:
+    """Continue as the LAN's client."""
+    fd = os.open(LAN_NETNS, os.O_RDONLY)
+    os.setns(fd, os.CLONE_NEWNET)
+    os.close(fd)
 
 
 def expect(server: str, name: str, want: str) -> None:
@@ -340,14 +371,33 @@ def enroll(name: str) -> None:
 
     items = until(180, "exactly one pending edge key", pending)
     key_path = items[0]["key_path"]  # type: ignore[index]
-    api("POST", f"/edges/pending/{key_path}/approve", {"name": name, "platform": "debian"})
+    api("POST", f"/edges/pending/{key_path}/approve", {"name": name})
     edges = [e for e in get("/edges").get("items", []) if e.get("name") == name]
     if len(edges) != 1:
         fail(f"no edge named {name} after the approval")
     print(edges[0]["id"])
 
 
-def policy(edge: str, upstream_port: int, bind: str) -> None:
+def connect(edge: str, controller: str) -> None:
+    """Connect the edge to its controller, and bind the one network it reads to a profile."""
+    with open(controller, encoding="utf-8") as f:
+        c = json.load(f)
+    api("PUT", "/secrets/e2_unifi", {"value": c["api_key"]})
+    settings = {"url": c["url"], "api_key_secret": "e2_unifi", "pin_sha256": c["pin_sha256"]}
+    generation = api("PUT", f"/unifi/controllers/{edge}", settings)[1]["generation"]  # type: ignore[index]
+    read = until(120, "the edge has read its UniFi controller",
+                 lambda: unifi_status(edge).get("site", {}).get("read_id"))
+    api("POST", f"/unifi/bindings?read_id={read}",
+        {"upsert": [{"edge": edge, "generation": generation, "kind": "network", "object": c["network"],
+                     "profile": "default"}]})
+
+
+def unifi_status(edge: str) -> dict:
+    return next((e for e in get("/unifi/status")["edges"] if e["edge"] == edge), {})
+
+
+def policy(edge: str, upstream_port: int, bind: str, controller: str) -> None:
+    connect(edge, controller)
     api(
         "POST",
         "/upstreams",
@@ -417,13 +467,14 @@ def wait_applied(edge: str, seconds: int) -> None:
         bundles = {b.get("target"): b for b in r.get("bundles", [])}
         block = bundles.get("block-common") or {}
         allow = bundles.get("allow-common") or {}
-        ok = (s.get("online") and r.get("state") == "applied" and block.get("state") == "applied"
+        assignment = unifi_status(edge).get("state")
+        ok = (s.get("online") and assignment == "active" and r.get("state") == "applied" and block.get("state") == "applied"
               and allow.get("state") == "applied"
               and matches("block-common", block.get("published", ""), BLOCKED_NAME, "block")
               and matches("block-common", block.get("published", ""), ALLOWED_NAME, "block")
               and matches("allow-common", allow.get("published", ""), ALLOWED_NAME, "allow"))
         if not ok:
-            summary = {"online": s.get("online"), "state": r.get("state"),
+            summary = {"online": s.get("online"), "assignment": assignment, "state": r.get("state"),
                        "config": (r.get("config") or {}).get("state"),
                        "bundles": {k: b.get("state") for k, b in bundles.items()}}
             print(f"waiting: {json.dumps(summary)}", file=sys.stderr)
@@ -464,9 +515,10 @@ def main(argv: list[str]) -> None:
     cmd, args = argv[0], argv[1:]
     commands = {
         "upstream": lambda: upstream(int(args[0]), args[1]),
-        "expect": lambda: expect(args[0], args[1], args[2]),
+        "lan": lambda: lan(args[0], args[1]),
+        "expect": lambda: (enter_lan(), expect(args[0], args[1], args[2])),
         "enroll": lambda: enroll(args[0]),
-        "policy": lambda: policy(args[0], int(args[1]), args[2]),
+        "policy": lambda: policy(args[0], int(args[1]), args[2], args[3]),
         "edge-id": lambda: edge_id(args[0]),
         "edge-port": edge_port,
         "wait-online": lambda: wait_online(args[0], args[1], int(args[2])),

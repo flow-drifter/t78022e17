@@ -6,7 +6,7 @@ import * as React from "react";
 import { Link } from "@tanstack/react-router";
 import { Field, type ControlProps } from "@/components/patterns/field";
 import { FormSection } from "@/components/patterns/form";
-import { AddressListInput, DurationInput } from "@/components/patterns/inputs";
+import { DurationInput } from "@/components/patterns/inputs";
 import { Explain } from "@/components/patterns/page";
 import { IdSelect } from "@/components/patterns/select";
 import { SettingField } from "@/components/patterns/setting-field";
@@ -239,31 +239,6 @@ export function AdvancedFields({ api }: { api: ProfileFormApi }) {
         </Field>
     </FormSection>
   );
-  const sources = (
-    <FormSection
-      title="Admitted sources"
-      description="Only standalone edges use this list. On integrated edges, use Networks to assign the profile."
-      advanced
-      errors={api.errorsIn("sources")}
-      notes={api.notesIn(["admitted_sources"])}
-      warning={warn.sources}
-    >
-      <Setting
-        api={api}
-        path="admitted_sources"
-        help="Enter IP addresses, prefixes or MAC addresses. An empty list refuses all sources on standalone edges."
-      >
-        {(control) => (
-          <AddressListInput
-            {...control}
-            macs
-            value={v.admitted_sources}
-            onChange={(x) => api.set("admitted_sources", x)}
-          />
-        )}
-      </Setting>
-    </FormSection>
-  );
   return (
     <>
       <FormSection
@@ -394,7 +369,6 @@ export function AdvancedFields({ api }: { api: ProfileFormApi }) {
       </FormSection>
 
       {answers}
-      {sources}
 
       <FormSection
         title="Browser lists"

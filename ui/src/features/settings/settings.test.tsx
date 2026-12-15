@@ -11,7 +11,7 @@ import { renderApp } from "@/test/render";
 import fixtures from "@/test/fixtures/core.json";
 
 const T = { timeout: 8000 };
-type View = { settings: Record<string, Record<string, unknown>> & { default_profile?: string | null }; version: string } & Record<string, unknown>;
+type View = { settings: Record<string, Record<string, unknown>>; version: string } & Record<string, unknown>;
 const VIEW = fixtures["/settings"] as unknown as View;
 const withSettings = (patch: Record<string, unknown>) => ({ ...VIEW, settings: { ...VIEW.settings, ...patch } });
 
@@ -283,15 +283,15 @@ describe("the settings draft", () => {
     const { calls } = mockApi(core.routes);
     renderApp("/settings?tab=retention");
     await retype(user, "Charts", "5");
-    // The default profile is changed on Devices: no setting of this form moved.
-    core.elsewhere({ default_profile: "kids" });
+    // The LAN CA's zones are changed on its own page: no setting of this form moved.
+    core.elsewhere({ lanca: { zones: ["home.arpa", "lab.arpa"] } });
     const moved = core.view.version;
     await save(user);
     await waitFor(() => expect(puts(calls)).toHaveLength(2), T);
     expect(puts(calls).map((c) => c.query.get("base_version"))).toEqual([VIEW.version, moved]);
     expect(puts(calls)[1]!.body).toEqual({ retention: { metrics: "5d" } });
     await waitFor(() => expect(core.view.settings.retention!.metrics).toBe("5d"), T);
-    expect(core.view.settings.default_profile).toBe("kids");
+    expect(core.view.settings.lanca!.zones).toEqual(["home.arpa", "lab.arpa"]);
     expect(screen.queryByText(/changed elsewhere/i)).toBeNull();
   });
 
@@ -302,7 +302,7 @@ describe("the settings draft", () => {
     const { queryClient } = renderApp("/settings?tab=retention");
     await retype(user, "Charts", "5");
     // An event reads the settings again while the draft is open (a session's start or end: the LAN CA view).
-    core.elsewhere({ default_profile: "kids" });
+    core.elsewhere({ lanca: { zones: ["home.arpa", "lab.arpa"] } });
     const moved = core.view.version;
     act(() => applyEvent(queryClient, { type: "lanca_served", data: {} }));
     await waitFor(() => expect(queryClient.getQueryData<View>(qk.settings)?.version).toBe(moved), T);
@@ -324,14 +324,14 @@ describe("the settings draft", () => {
   it("stops following after three moves of settings the form does not hold, and says the settings kept changing; nothing was saved", async () => {
     const user = userEvent.setup();
     const core = settingsCore();
-    // Another tab changes the default profile again before each of this form's writes lands.
+    // Another tab changes the LAN CA's zones again before each of this form's writes lands.
     let n = 0;
     const routes = core.routes.map((r) =>
       r.method === "PUT"
         ? {
             ...r,
             body: (c: Call) => {
-              core.elsewhere({ default_profile: `p${++n}` });
+              core.elsewhere({ lanca: { zones: [`z${++n}.arpa`] } });
               return (r.body as (c: Call) => unknown)(c);
             },
           }
@@ -638,13 +638,6 @@ describe("the tabs", () => {
     expect(refused.closest("[data-slot=attention]")).toHaveTextContent("Cloudflare DoH 1.1.1.1 also forwards your devices' queries (group cloudflare)");
   });
 
-  it("Edges shows the default profile read-only, with where it is changed", async () => {
-    mockApi();
-    renderApp("/settings?tab=edges");
-    const group = await screen.findByRole("group", { name: "Default profile" }, T);
-    expect(group).toHaveTextContent("default");
-    expect(within(group).getByRole("link", { name: "Change under Devices" })).toHaveAttribute("href", "/devices?tab=clients");
-  });
 
   it("shows core's resolver as a shared upstream group with its upstreams, and offers only encrypted groups of up to 8 (#11)", async () => {
     mockApi([{ method: "GET", path: "/settings", body: withSettings({ resolver: { group: "quad9" } }) }, ...NET]);

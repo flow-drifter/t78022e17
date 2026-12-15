@@ -167,7 +167,7 @@ pub struct MockState {
     pub csr_fail: u32,
     /// `diag_reply` messages received.
     pub diag_replies: Vec<picket_api::diag::Reply>,
-    /// Controller reads the integrated edge sent (`POST /v1/unifi/inventory`, #729).
+    /// Controller reads the edge sent (`POST /v1/unifi/inventory`, #729).
     pub inventories: Vec<picket_api::unifi::Inventory>,
     /// Topology batches it sent (`POST /v1/unifi/topology`, #729), acknowledged.
     pub topologies: Vec<picket_api::unifi::Topology>,
@@ -340,10 +340,15 @@ impl MockCore {
     /// Serves `v` as what core asks the edge to run: `v` is a config with its targets and
     /// requests beside it, split as core serves them ([`split_config`]). Returns the manifest's
     /// id; [`Self::config_id`] gives the config's.
+    ///
+    /// `lan` puts the edge on the simulated LAN ([`lan_assignment`]).
     pub fn set_config(&self, v: &serde_json::Value) -> String {
-        let (manifest, config_id, config) = split_config(v);
+        let mut v = v.clone();
+        let lan = lan_assignment(&mut v);
+        let (manifest, config_id, config) = split_config(&v);
         let id = picket_api::ids::object_id(&manifest);
         let mut s = self.state.lock().unwrap();
+        s.by_id.extend(lan);
         s.by_id.insert(config_id.clone(), config);
         s.config_id = Some(config_id);
         s.config = Some(manifest);
@@ -613,7 +618,12 @@ async fn handle(
             if s.unavailable.contains(key) {
                 return Ok(resp(503, ""));
             }
-            (s.objects.get(key).cloned(), s.object_delays.get(key).copied())
+            // The simulated LAN's assignment ([`lan_assignment`]) is kept by id.
+            let lan = key
+                .strip_prefix("assignments/")
+                .and_then(|k| k.split_once('/')?.1.strip_suffix(".json"));
+            let body = s.objects.get(key).or_else(|| s.by_id.get(lan?));
+            (body.cloned(), s.object_delays.get(key).copied())
         };
         if let Some(d) = delay {
             tokio::time::sleep(d).await;
@@ -752,6 +762,48 @@ async fn session(
             }
         }
     }
+}
+
+/// Takes a test config's `lan` out: the profile the simulated LAN's clients get
+/// (`picket_edge::testkit`), or `{"profile", "additional": […], "clients": {"127.0.0.2":
+/// {"profiles": […], "ctags": […]}}}`. The config gets a controller, and a lease on the assignment this
+/// returns with its id.
+pub fn lan_assignment(v: &mut serde_json::Value) -> Option<(String, Vec<u8>)> {
+    static NOW: std::sync::OnceLock<i64> = std::sync::OnceLock::new();
+    let lan = v.as_object_mut()?.remove("lan")?;
+    let texts =
+        |v: &serde_json::Value| -> Vec<String> { serde_json::from_value(v.clone()).unwrap_or_default() };
+    let profile = lan.as_str().or_else(|| lan["profile"].as_str()).unwrap();
+    let mut a = picket_edge::testkit::assignment(profile, texts(&lan["additional"]));
+    for (ip, c) in lan["clients"].as_object().into_iter().flatten() {
+        a.clients.push(picket_api::unifi::ClientAssignment {
+            mac: picket_edge::neighbours::format_mac(&picket_edge::testkit::mac(ip.parse().unwrap())),
+            profiles: texts(&c["profiles"]),
+            ctags: texts(&c["ctags"]),
+        });
+    }
+    let bytes = serde_json::to_vec(&a).unwrap();
+    let id = picket_api::ids::object_id(&bytes);
+    // One time for the whole run: the same config keeps its manifest's id.
+    let now = *NOW.get_or_init(|| jiff::Timestamp::now().as_second());
+    v["unifi"]["controller"] = serde_json::json!({"generation": picket_edge::testkit::GENERATION});
+    v["assignment"] = serde_json::json!({"id": id, "observed_at": now, "expires_at": now + 86_400});
+    Some((id, bytes))
+}
+
+/// Whether the edge runs what manifest `id` names, and serves its clients: its config is live
+/// and, once the config names a controller, its assignment is applied.
+pub fn live(edge: &picket_edge::edge::Edge, id: &str) -> bool {
+    let active = edge.active();
+    active.object_id.as_deref() == Some(id)
+        && (active
+            .config
+            .as_ref()
+            .is_none_or(|c| c.policy.unifi.controller.is_none())
+            || edge
+                .assignment
+                .held()
+                .is_some_and(|h| h.paired.grants_under(active.config_version.as_deref())))
 }
 
 /// Splits a config written with its targets and requests beside it (the shape these tests

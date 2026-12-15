@@ -6,9 +6,9 @@ Issue: #183.
 
 `POST /api/ui/v1/preview` takes an edge, device key or address, name, query type,
 optional source address and named listener profile, and a policy. `before` and
-`after` compare policies for the same inputs. A proposed policy takes the same
-`ImpactBody` as `POST /config/impact`. The device and profile pages open a small
-preview sheet; pending bundle, client and profile changes can also open it from
+`after` compare policies for the same inputs. A proposed policy takes a
+proposed write (`ImpactBody`). The device and profile pages open a small
+preview sheet; pending bundle and profile changes can also open it from
 their impact summary, comparing the draft with serving policy.
 
 The normal UI session, authorization, same-origin and `X-Picket-UI: 1` checks
@@ -28,7 +28,7 @@ possibly a proposed configuration write, not because it stores a result.
   online connected edge, the same
   configuration and all plain heads. A disconnected edge, differing head or
   partially activated bundle is unconfirmed.
-* Proposed changes reuse `ConfigStore::preview` and impact's write decoding.
+* Proposed changes reuse `ConfigStore::preview` and decode the write as the API does.
   The transaction always rolls back, without publishing a configuration
   generation. The proposed model is rendered purely in memory with the same
   core-address admission inputs as serving publication; its evaluated heads
@@ -50,13 +50,12 @@ possibly a proposed configuration write, not because it stores a result.
 
 ## Evaluation
 
-The preview uses the device-protection selector against the captured config's
-clients and profiles, not today's assignments. A named profile models a listener
-endpoint and still checks source admission. A device key can use its retained
+The preview selects the profile as the edge does (`picket_api::unifi::select`), from the
+assignment issued to that edge with the captured config. A named profile models a listener
+endpoint and is refused where the assignment doesn't permit it. A device key can use its retained
 last address on the requested edge; an explicit source address overrides even an
 IP-address device key. Device identity is resolved against the serving snapshot
-once and held fixed across both policies, including proposed client membership
-changes. The result identifies the address and MAC, how each was chosen, and the
+once and held fixed across both policies. The result identifies the address and MAC, how each was chosen, and the
 query timestamp when a log supplied the address. An unknown address is disclosed rather than invented;
 admission that needs this address is unknown, rather than a claimed refusal. Likewise, when a
 reached stage has a candidate rule whose `$client` address range, plain or negated (`~`), could
@@ -75,10 +74,7 @@ bundles, and host mappings use `host_mapping_rewrites`.
 Meta query types (OPT and 128–254) are rejected before policy evaluation because
 the edge answers NOTIMP for them. Forward zones and managed listeners use the
 edge's first 256 attachments and 64 listeners, respectively, in configuration
-order. Client selection and admission use the edge's first 4,096 clients and
-source entries. Canonical duplicate source prefixes keep their first owner,
-including when that owner's profile does not admit the source; distinct more-specific
-prefixes still participate. Matcher context uses the first 64 client tags, and managed answers
+order. Matcher context uses the first 64 client tags, and managed answers
 use the first 32 advertised listener addresses before filtering by query type.
 Managed listener names and their direct children, local/private reverse names,
 forward zones and minimal ANY answers precede or bypass the same stages as at the

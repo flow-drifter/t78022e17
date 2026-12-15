@@ -219,15 +219,15 @@ describe("a trial's results", () => {
 describe("deciding a trial", () => {
   it("enforces for the whole profile after saying who that reaches, and follows the change to the edges", async () => {
     const user = userEvent.setup();
-    const c = core();
+    const c = core(undefined, [{ path: "/unifi/profile-usage", body: [{ profile: "kids", edges: ["e-1"], bindings: [{ id: "b1", edge: "e-1", kind: "network", object: "lan", name: "Office LAN", state: "active" }] }] }]);
     renderApp(TRIAL);
     await user.click(await screen.findByRole("button", { name: "Enforce…" }, T));
     const dialog = await screen.findByRole("alertdialog", { name: "Enforce block-new for the whole profile Kids?" }, T);
     expect(dialog).toHaveTextContent("Names it matches are blocked for every device that gets this profile, once the edges apply the change.");
-    expect(dialog).toHaveTextContent("No device chose it by its DoH URL or DoT name in the last 24 hours of logged queries.");
+    await waitFor(() => expect(dialog).toHaveTextContent("No logged query got it in the last 24 hours."), T);
+    // The UniFi assignments that give the profile.
     const affected = await within(dialog).findByRole("list", { name: "Affected objects" }, T);
-    // The client entry that assigns the profile, and the seen devices that get it.
-    expect(within(affected).getAllByRole("link", { name: /tablet/ }).length).toBeGreaterThan(1);
+    expect(within(affected).getByRole("link", { name: "Office LAN" })).toHaveAttribute("href", "/networks?edge=e-1");
     expect(puts(c.calls)).toHaveLength(0);
     await user.click(within(dialog).getByRole("button", { name: "Enforce for the whole profile" }));
     await waitFor(() => expect(puts(c.calls)).toHaveLength(1), T);

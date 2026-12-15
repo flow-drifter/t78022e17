@@ -1,4 +1,4 @@
-//! An integrated edge's client for its controller: [`picket_unifi::Client`] as the controller
+//! The edge's client for its controller: [`picket_unifi::Client`] as the controller
 //! config sets it up, its errors as Core takes them ([`ControllerError`]).
 //!
 //! Trust is what the config says, never less: the leaf certificate's SHA-256 (`pin_sha256`, for a
@@ -19,7 +19,8 @@ pub mod code {
     pub const INCONSISTENT: &str = "inconsistent";
     /// The controller lacks what the write needs (client groups, device tags).
     pub const UNSUPPORTED: &str = "unsupported";
-    pub const WRITES_DISABLED: &str = "writes_disabled";
+    /// Core's grant names another controller generation, or it no longer asks for the write.
+    pub const NOT_GRANTED: &str = "not_granted";
     pub const READ_ONLY: &str = "read_only";
     pub const MISMATCH: &str = "mismatch";
     /// A write that may or may not have reached the controller before the edge stopped.

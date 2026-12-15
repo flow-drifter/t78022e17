@@ -1,13 +1,8 @@
 //! Edges' settings with live defaults (#71, decision record 0220): an edge stores its intent and
-//! core resolves its settings on every read from three layers:
+//! core resolves its settings on every read: the code defaults (`EdgeSettings`'), then the edge's
+//! overrides.
 //!
-//! 1. **Code defaults**: `EdgeSettings`' defaults.
-//! 2. **Its platform** (`unifi`, `debian`), the preset layer: what that kind of host runs with.
-//!    Today that is the overlay budget (16 MiB on UniFi, 4 MiB on Debian, edge.md §17).
-//! 3. **The edge's overrides.**
-//!
-//! - **Managed** fields never inherit: identity (`id`, `name`, `key`, `created_at`), the
-//!   `platform` itself, what names this host's own interfaces (`firewall.interfaces`, and
+//! - **Managed** fields never inherit: identity (`id`, `name`, `key`, `created_at`), what names this host's own interfaces (`firewall.interfaces`, and
 //!   `unifi`, whose redirect names interfaces), and `logging.retention_h`, which follows core's
 //!   `retention.query_logs` whatever is stored.
 //! - Everything else inherits key by key: `auto_update`, the memory budgets, `cache`, `limits`,
@@ -22,10 +17,9 @@ use serde_json::{Value, json};
 use super::layers::{self, Resolved};
 use super::live::{Layer, View};
 use super::model::EdgeDef;
-use picket_api::edge_config::Platform;
 
 /// The edge's own top-level fields.
-pub const MANAGED: &[&str] = &["id", "name", "key", "platform", "created_at", "unifi"];
+pub const MANAGED: &[&str] = &["id", "name", "key", "created_at", "unifi"];
 
 /// The edge's own fields inside its settings' objects.
 pub const MANAGED_PATHS: &[&str] = &["firewall.interfaces", "logging.retention_h"];
@@ -34,7 +28,7 @@ fn all_managed() -> impl Iterator<Item = &'static str> {
     MANAGED.iter().chain(MANAGED_PATHS).copied()
 }
 
-/// The code defaults (layer 1): every inheritable setting.
+/// The code defaults: every inheritable setting.
 pub fn defaults() -> Value {
     let mut v = serde_json::to_value(EdgeDef::default()).unwrap_or_else(|_| json!({}));
     for p in all_managed() {
@@ -43,14 +37,6 @@ pub fn defaults() -> Value {
     // Written only when on: an override may still set it.
     layers::put(&mut v, "logging.query_waterfall", Some(json!(false)));
     v
-}
-
-/// A platform's preset: its id, title and layer.
-pub fn platform_layer(platform: Platform) -> (&'static str, &'static str, Value) {
-    match platform {
-        Platform::Unifi => ("unifi", "UniFi gateway", json!({"overlay_budget_mib": 16})),
-        Platform::Debian => ("debian", "Debian host", json!({"overlay_budget_mib": 4})),
-    }
 }
 
 /// A body's managed fields (at their paths) and its overrides (everything else).
@@ -78,19 +64,6 @@ fn with_managed(v: &Value, managed: &Value) -> Value {
     v
 }
 
-fn platform_of(managed: &Value) -> Platform {
-    managed
-        .get("platform")
-        .and_then(|p| serde_json::from_value(p.clone()).ok())
-        .unwrap_or_default()
-}
-
-fn layered(managed: &Value, stored: &Value) -> (Resolved, (&'static str, &'static str, Value)) {
-    let preset = platform_layer(platform_of(managed));
-    let r = layers::resolve(&defaults(), Some((preset.0, &preset.2)), stored);
-    (r, preset)
-}
-
 /// Resolves an edge from its managed fields and stored overrides.
 pub fn resolve(managed: &Value, stored: &Value) -> Result<(EdgeDef, Resolved), String> {
     if !stored.is_object() {
@@ -101,7 +74,7 @@ pub fn resolve(managed: &Value, stored: &Value) -> Result<(EdgeDef, Resolved), S
     }
     let mut stored = stored.clone();
     layers::prune_empty(&mut stored);
-    let (r, _) = layered(managed, &stored);
+    let r = layers::resolve(&defaults(), None, &stored);
     let mut def: EdgeDef =
         serde_json::from_value(with_managed(&r.effective, managed)).map_err(|e| format!("edge: {e}"))?;
     def.stored = Some(stored);
@@ -122,7 +95,7 @@ pub fn stored_of(e: &EdgeDef) -> Value {
     split(&serde_json::to_value(e).unwrap_or_else(|_| json!({}))).1
 }
 
-/// The edge resolved from its intent with this release's defaults and platform presets.
+/// The edge resolved from its intent with this release's defaults.
 pub fn resolve_definition(e: &EdgeDef) -> Result<EdgeDef, String> {
     if e.stored.as_ref().is_some_and(|s| !s.is_object()) {
         return Err("its stored intent can't be read".into());
@@ -179,12 +152,12 @@ pub fn refreshed(e: EdgeDef) -> EdgeDef {
 }
 
 /// `GET edges/{id}/resolved` and `POST edge-drafts/resolve`: the intent, what it inherits from
-/// the defaults and its platform, what it runs with, and where each setting comes from.
+/// the defaults, what it runs with, and where each setting comes from.
 pub fn view(managed: &Value, stored: &Value) -> View {
     let mut stored = stored.clone();
     layers::prune_empty(&mut stored);
     let stored = &stored;
-    let (r, (id, title, _)) = layered(managed, stored);
+    let r = layers::resolve(&defaults(), None, stored);
     // What a read of the edge returns, where the intent resolves: the two never disagree.
     let resolved_effective = match resolve(managed, stored) {
         Ok((def, _)) => serde_json::to_value(&def).ok(),
@@ -202,11 +175,6 @@ pub fn view(managed: &Value, stored: &Value) -> View {
                 title: None,
             },
             Layer {
-                layer: "preset".into(),
-                id: Some(id.into()),
-                title: Some(title.into()),
-            },
-            Layer {
                 layer: "edge".into(),
                 id: managed.get("id").and_then(Value::as_str).map(str::to_string),
                 title: None,
@@ -222,37 +190,28 @@ mod tests {
     use super::*;
     use crate::config::layers::Source;
 
-    fn body(platform: &str, settings: Value) -> Value {
-        let mut b = json!({"id": "e1", "name": "e1", "key": "SHA256:x", "platform": platform,
+    fn body(settings: Value) -> Value {
+        let mut b = json!({"id": "e1", "name": "e1", "key": "SHA256:x",
             "firewall": {"interfaces": [{"name": "br0"}]}});
         b = layers::overlay(&b, &settings);
         b
     }
 
     #[test]
-    fn the_platform_is_the_preset_layer() {
-        for (platform, budget) in [("unifi", 16), ("debian", 4)] {
-            let (managed, stored) = split(&body(platform, json!({})));
-            let (e, r) = resolve(&managed, &stored).unwrap();
-            assert_eq!(e.settings.overlay_budget_mib, Some(budget));
-            assert_eq!(r.provenance["overlay_budget_mib"].source, Source::Preset);
-            assert_eq!(
-                r.provenance["overlay_budget_mib"].preset.as_deref(),
-                Some(platform)
-            );
-            assert_eq!(r.provenance["cache.size_mib"].source, Source::Default);
-        }
-        // Set here, it holds on either platform; an override equal to the inherited value too.
+    fn what_an_edge_sets_overrides_the_defaults() {
+        let (managed, stored) = split(&body(json!({})));
+        let (e, r) = resolve(&managed, &stored).unwrap();
+        assert_eq!(e.settings.overlay_budget_mib, 16);
+        assert_eq!(r.provenance["overlay_budget_mib"].source, Source::Default);
+        // Set here, it holds; an override equal to the inherited value too.
         let (managed, stored) = split(&body(
-            "debian",
-            json!({"overlay_budget_mib": 4, "cache": {"size_mib": 32}}),
+            json!({"overlay_budget_mib": 16, "cache": {"size_mib": 32}}),
         ));
         let (e, r) = resolve(&managed, &stored).unwrap();
-        assert_eq!(e.settings.overlay_budget_mib, Some(4));
         assert_eq!(r.provenance["overlay_budget_mib"].source, Source::Override);
         assert_eq!(
             r.provenance["overlay_budget_mib"].inherited_from,
-            Some(Source::Preset)
+            Some(Source::Default)
         );
         assert_eq!(e.settings.cache.size_mib, 32);
         assert_eq!(e.settings.cache.stale_ttl_s, 30);
@@ -261,7 +220,6 @@ mod tests {
     #[test]
     fn host_fields_are_the_edge_s_own() {
         let (managed, stored) = split(&body(
-            "unifi",
             json!({"firewall": {"ack_wait_ms": 50}, "logging": {"retention_h": 12}}),
         ));
         assert!(layers::at(&stored, "firewall.interfaces").is_none());
@@ -279,7 +237,7 @@ mod tests {
 
     #[test]
     fn unknown_settings_are_refused() {
-        let (managed, _) = split(&body("unifi", json!({})));
+        let (managed, _) = split(&body(json!({})));
         assert!(resolve(&managed, &json!({"bogus": 1})).is_err());
         assert!(resolve(&managed, &json!({"cache": {"bogus": 1}})).is_err());
         assert!(resolve(&managed, &json!({"cache": {"size_mib": "x"}})).is_err());
@@ -297,6 +255,6 @@ mod tests {
         assert!(stored.get("key").is_none() && layers::at(&stored, "firewall.interfaces").is_none());
         let v = view(&managed_of(&e), &stored);
         assert_eq!(v.provenance["cache.size_mib"].source, Source::Override);
-        assert_eq!(v.chain[1].id.as_deref(), Some("unifi"));
+        assert_eq!(v.chain.len(), 2);
     }
 }

@@ -21,10 +21,10 @@ import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, 
 import { Button } from "@/components/ui/button";
 import { ApiError } from "@/api/errors";
 import { client, unwrap } from "@/api/http";
-import { qk, useEdgeMutation, useEdgeStatus, useEdgeUnifi, useEdges, useEntities } from "@/api/queries";
+import { qk, useEdgeMutation, useEdgeStatus, useEdges, useEntities } from "@/api/queries";
 import type { EdgeConfigHeldReason, EdgeStatusView, EdgeView } from "@/api/types";
 import { formatBytes, formatNumber, formatPercent, formatSeconds, formatTime } from "@/lib/format";
-import { EDGE_REQUEST, FW_SERVFAIL, LISTENER_PROTO, PLATFORM, REQUEST_RETIRED, REQUEST_STATE, label, term } from "@/lib/terms";
+import { EDGE_REQUEST, FW_SERVFAIL, LISTENER_PROTO, REQUEST_RETIRED, REQUEST_STATE, label, term } from "@/lib/terms";
 import { escapeControl } from "@/lib/text";
 import { ConfigRollout, configRollout, edgeVersions } from "@/features/rollout/rollout";
 import { listenerOnEdge } from "@/features/listeners/checks";
@@ -359,7 +359,7 @@ const MIB = 1024 * 1024;
 /**
  * The edge's own measurements over the page's time range. Core's metric reads take a preset
  * window ending now (API-NEEDS A-1), so the range bar offers those. A chart carries a reference
- * line only where the value is known here: the unit's memory limits on UniFi, the spool's
+ * line only where the value is known here: the unit's memory limits, the spool's
  * configured size, a full firewall set. Alert boundaries come from core (API-NEEDS A-2).
  */
 function Traffic({ edge }: { edge: EdgeView }) {
@@ -367,13 +367,10 @@ function Traffic({ edge }: { edge: EdgeView }) {
   const page = useInvestigation({ sources: ["metrics"], windowsOnly: true });
   // Every panel is this edge's: the page's edge scope is the edge itself.
   const inv = { ...page, edge: id };
-  const unifi = edge.platform === "unifi";
-  const memory: Boundary[] = unifi
-    ? [
-        { kind: "limit", label: "Memory the unit is slowed at (MemoryHigh)", value: 640 * MIB },
-        { kind: "limit", label: "Memory the unit is stopped at (MemoryMax)", value: 768 * MIB },
-      ]
-    : [];
+  const memory: Boundary[] = [
+    { kind: "limit", label: "Memory the unit is slowed at (MemoryHigh)", value: 640 * MIB },
+    { kind: "limit", label: "Memory the unit is stopped at (MemoryMax)", value: 768 * MIB },
+  ];
   const spool: Boundary[] = edge.logging?.spool_max_mib ? [{ kind: "limit", label: "Disk space for waiting log records (this edge's setting)", value: edge.logging.spool_max_mib * MIB }] : [];
   return (
     <div className="space-y-4">
@@ -702,8 +699,7 @@ function Advanced({ edge, status }: { edge: EdgeView; status: EdgeStatusView | u
 /**
  * One edge (DESIGN §3 object page): who it is and whether it is connected, what needs attention
  * on it, then Overview (connection, its listeners, what it runs of what core published), Traffic
- * (its measurements over the shared range), Settings, UniFi (its own controller, on a UniFi edge
- * or one that has a controller), History and Advanced.
+ * (its measurements over the shared range), Settings, UniFi (its own controller), History and Advanced.
  */
 export function EdgePage() {
   const { edgeId = "" } = useParams({ strict: false });
@@ -713,10 +709,7 @@ export function EdgePage() {
   // Core sends no event when an edge stops counting as current: its status is read again then.
   useReadAgainWhenSilent([status.data]);
   const listeners = useEntities("listeners");
-  const integrated = !!useEdgeUnifi(edgeId);
-  const platform = edges.data?.find((e) => e.id === edgeId)?.platform;
-  const tabs = platform === "unifi" || integrated ? TABS : TABS.filter((t) => t.id !== "unifi");
-  const tab = useTab(tabs);
+  const tab = useTab(TABS);
   // The Settings form stays mounted, out of sight, while it holds a draft: another tab is not leaving.
   const guard = usePageDraftGuard({ staysOnPage: true });
   const [settingsSeen, setSettingsSeen] = React.useState(false);
@@ -753,7 +746,6 @@ export function EdgePage() {
             <PairBadge k="Connection" tone={c.tone}>
               {c.word}
             </PairBadge>
-            <PairBadge k="Platform">{label(PLATFORM, edge.platform)}</PairBadge>
             {s?.hello?.edge_version && (
               <PairBadge k="Version" mono>
                 {s.hello.edge_version}
@@ -768,7 +760,7 @@ export function EdgePage() {
       />
       <ConfigRollout followKey={edgeFollowKey(edgeId)} title="These settings' way to the edge" />
       {s && <Attention status={s} />}
-      <ObjectTabs tabs={tabs} value={tab} label="Parts of this edge" />
+      <ObjectTabs tabs={TABS} value={tab} label="Parts of this edge" />
       {guard.dirty && tab !== "settings" && (
         <p role="status" className="text-small text-attention-foreground">
           Settings has unsaved changes. They are kept while you look at another tab.

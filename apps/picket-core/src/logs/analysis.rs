@@ -1858,7 +1858,7 @@ fn lookup_blocked_in(
 }
 
 /// Raises `category_blocked` for record `r`: keyed on (device, registrable domain), the device
-/// being [`evidence::group_of`] the record (an integrated edge's stable key on its edge),
+/// being [`evidence::group_of`] the record (an edge's stable key on its edge),
 /// warning when a `security` feed or provider blocked it, else info; `by` names the source in
 /// the title and `source` lists them in the details, with the record's time (`answered_at`) and
 /// UniFi evidence for the original query link. The evidence rule copies that device's records

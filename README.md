@@ -244,6 +244,23 @@ at runtime (`release_keys` in `edge.json` on edges).
 things `init` creates before the clock is synchronised (the LAN CA's bootstrap root and the
 bootstrap web certificate), and the rule for rotating the LAN CA root.
 
+## Running an edge without a UniFi gateway
+
+An edge runs only on a UniFi gateway. For tests, `picket-test-edge` is the same edge on a simulated
+UniFi LAN, on any x86_64 or arm64 host: only the kernel's interface and neighbour tables are stood
+in for, and there is no firewall helper. It takes every `picket-edge` command, and its clients are
+`127.0.0.1` to `127.0.1.255`. A second command serves the UniFi controller core connects it to:
+
+```sh
+cargo build -p picket-edge --features testkit --bin picket-test-edge
+target/debug/picket-test-edge controller    # prints the URL, API key, certificate pin and network id
+target/debug/picket-test-edge run --config edge.json --data-dir edge --runtime-dir run
+```
+
+Connect the edge to that controller and assign its network a profile, as on a gateway
+([Connecting UniFi Network](docs/unifi-controller.md)). Set `PICKET_CLOCK_SYNCED=1` where the host
+can't say that its clock is synchronised. `tools/workload` and `scripts/check-packages.sh` use it.
+
 ## Existing installs
 
 There are no existing installs yet, so renaming a config or schema field (in `edge.json`, other
@@ -352,7 +369,7 @@ The package workflow runs the following stages.
   the journal, both units are restarted, and the package is reinstalled, removed and purged. The
   data, identity and password must survive. Then `core-reboot` runs a real reboot (on both `amd64`
   and `arm64`) inside a booted Debian 13 (`trixie`) `systemd-nspawn` container from
-  `https://deb.debian.org/debian` with `/var/lib/picket-core` and `/var/lib/picket` on separate
+  `https://deb.debian.org/debian` with `/var/lib/picket-core` and `/data/picket/var` on separate
   ext4 mounts triggered solely by `RequiresMountsFor=`, verifying `picket-accounts` recreation before
   the edge services, `picket-core-init`'s skip condition on second boot, accounts and permissions,
   core's API and UI, edge DNS filtering after the reboot, and host-to-guest diagnostic tooling
@@ -363,7 +380,7 @@ The package workflow runs the following stages.
   (`Depends: libc6 (>= X)` against 2.41), whereas `core-reboot`
   exercises real Debian 13 userspace (`adduser`, systemd 257, `systemd-sysusers`, and
   `RequiresMountsFor`) across a reboot.
-- **D, E1** (x86_64 and arm64 runners): the edge release is installed on the debian platform, and a
+- **D, E1** (x86_64 and arm64 runners): the edge release is installed on a host set up as a UniFi gateway, and a
   second install must change nothing. On `ubuntu-24.04-arm`, the aarch64 release is built, signed,
   checked for ELF/glibc/NEEDED invariants, installed and verified for readiness (`ready_version`)
   and known allowed/blocked DNS answers, followed by E1 updates and `core-reboot` on Debian 13

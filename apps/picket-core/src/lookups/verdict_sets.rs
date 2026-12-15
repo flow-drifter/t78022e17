@@ -1318,7 +1318,7 @@ async fn compaction(
         let Some(p) = state.edges.publisher.current(id) else {
             continue;
         };
-        let budget = u64::from(e.settings.overlay_budget(e.platform)).saturating_mul(1 << 20);
+        let budget = u64::from(e.settings.overlay_budget_mib).saturating_mul(1 << 20);
         let heads: Vec<(String, String)> = p
             .manifest
             .bundles

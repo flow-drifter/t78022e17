@@ -1,4 +1,4 @@
-//! UniFi network DNS redirection on core (#729): each integrated edge's port-53 NAT intents for
+//! UniFi network DNS redirection on core (#729): each edge's port-53 NAT intents for
 //! its own controller, every NAT rule Picket created, and what edges report back.
 //!
 //! - **Confirmation** ([`suspended`]): a network policy applies only as an operator confirmed
@@ -7,7 +7,7 @@
 //!   any other way (an edge save, the edge's settings) suspends it: the edge gets it off
 //!   ([`in_force`]), and no intent asks for its rules, which stay as they are, wanted
 //!   ([`wanted_keys`]), until it is confirmed again.
-//! - **Intents** ([`intents`]): each integrated edge's network whose policy in force checks or
+//! - **Intents** ([`intents`]): each edge's network whose policy in force checks or
 //!   manages its redirect gets one per redirected family, keyed by edge, network and family
 //!   ([`picket_api::unifi_nat::nat_key`]) and made under the edge's controller generation, listed
 //!   in that edge's manifest. Their target is the listener the edge last proved answering for
@@ -23,10 +23,10 @@
 //!   only once it proves the rule Picket's. A rule is forgotten only when its edge reads it back
 //!   as gone, or a person dismisses one Picket can't prove gone ([`dismiss`]); either leaves a
 //!   tombstone, so no older report brings it back unless the controller shows it again.
-//! - **Reports**: each integrated edge's `unifi_networks` (`unifi_network_status`) and its
+//! - **Reports**: each edge's `unifi_networks` (`unifi_network_status`) and its
 //!   `applied.controller_nat` (`unifi_nat_results`), kept only under the generation they were
 //!   made in.
-//! - **Policies** ([`rows`]): what `GET unifi/network-policies` lists: every integrated edge's
+//! - **Policies** ([`rows`]): what `GET unifi/network-policies` lists: every edge's
 //!   networks with their policy, status and NAT results, and every rule still to clean up.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -43,7 +43,7 @@ use super::Inputs;
 use crate::config::Model;
 use crate::config::model::EdgeDef;
 
-/// The targets integrated edges reported: (edge, network, family) → (generation, listener).
+/// The targets edges reported: (edge, network, family) → (generation, listener).
 pub type Targets = BTreeMap<(String, String, Family), (String, SocketAddr)>;
 
 pub fn load_targets(c: &Connection) -> rusqlite::Result<Targets> {
@@ -81,7 +81,7 @@ fn parse<T: serde::de::DeserializeOwned + Default>(s: &str) -> T {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Intents and rules for an integrated edge
+// Intents and rules for an edge
 
 /// The network's gateway addresses in `edge`'s snapshot.
 fn gateways(inputs: &Inputs, edge: &str, network: &str) -> Vec<IpAddr> {
@@ -324,7 +324,7 @@ pub fn intents(inputs: &Inputs, def: &EdgeDef) -> Vec<NatIntent> {
     out
 }
 
-/// The integrated edge `def`'s NAT requests: its intents, and every rule Picket created on its
+/// The edge `def`'s NAT requests: its intents, and every rule Picket created on its
 /// controller that isn't gone, those no intent or suspended policy wants ([`wanted_keys`])
 /// marked `remove`. Nothing for an edge without a controller.
 pub fn requests(inputs: &Inputs, def: &EdgeDef) -> (Vec<NatIntent>, Vec<NatRule>) {
@@ -547,7 +547,7 @@ pub fn note_reports(
 }
 
 /// Why a rule can't be dismissed: Picket still proves it its own under the generation in force,
-/// and removes it itself (or, with writes off or a read-only key, waits until it may).
+/// and removes it itself (or, with a read-only key, waits until it may).
 pub enum DismissError {
     NotFound,
     StillOwned,
@@ -576,7 +576,7 @@ pub fn dismiss(
 }
 
 // ---------------------------------------------------------------------------------------------
-// The integrated edges' reports
+// The edges' reports
 
 /// Stores what `edge` reported of its networks. Returns whether a target changed: its intents
 /// then change too.
@@ -645,7 +645,7 @@ pub fn note_networks(
 }
 
 /// An edge is deleted: its reports go. The rules Picket created on its controller stay until a
-/// person dismisses them (the edge can't be deleted while it has a controller).
+/// person dismisses them.
 pub fn forget_edge(tx: &Transaction<'_>, edge: &str) -> rusqlite::Result<()> {
     tx.execute("DELETE FROM unifi_network_status WHERE edge_id = ?1", [edge])?;
     tx.execute("DELETE FROM unifi_network_approvals WHERE edge_id = ?1", [edge])?;
@@ -655,10 +655,10 @@ pub fn forget_edge(tx: &Transaction<'_>, edge: &str) -> rusqlite::Result<()> {
 // ---------------------------------------------------------------------------------------------
 // `GET unifi/network-policies`
 
-/// One integrated edge's network, or a network with a rule still to clean up.
+/// One edge's network, or a network with a rule still to clean up.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, schemars::JsonSchema)]
 pub struct PolicyRow {
-    /// The integrated edge (for a cleanup row, the edge the rule was made for, which may be
+    /// The edge (for a cleanup row, the edge the rule was made for, which may be
     /// gone).
     pub edge: String,
     /// The network's controller id.
@@ -688,7 +688,7 @@ pub struct PolicyRow {
     pub editable: bool,
     /// The saved policy can only be removed because the network is missing, disabled or routed.
     pub off_only: bool,
-    /// Whether `redirect: manage` is possible: writes on, a key that may write and a NAT rule
+    /// Whether `redirect: manage` is possible: a key that may write and a NAT rule
     /// endpoint the latest read found.
     pub can_manage: bool,
     /// Why it isn't editable, or what it can't do, when so.
@@ -889,9 +889,9 @@ fn fit(
         can_manage: false,
         reason: Some(r.to_owned()),
     };
-    let Some(c) = inputs.controller(edge) else {
+    if inputs.controller(edge).is_none() {
         return no("the edge has no UniFi controller");
-    };
+    }
     if !inputs.snapshots.contains_key(edge) {
         return no("no complete read of the edge's controller yet");
     }
@@ -922,9 +922,7 @@ fn fit(
         return off_only("a routed (VPN) network has no local ingress to redirect or filter");
     }
     let caps = reports.capabilities.get(edge);
-    let why_not = if !c.writes {
-        Some("Manage needs controller writes on")
-    } else if caps.is_none_or(|k| k.role != picket_api::unifi::Role::Admin) {
+    let why_not = if caps.is_none_or(|k| k.role != picket_api::unifi::Role::Admin) {
         Some("Manage needs an API key whose role may write")
     } else if caps.is_none_or(|k| !k.nat) {
         Some("Manage needs a NAT rule endpoint, and the latest read found none")
@@ -1120,7 +1118,7 @@ pub fn rows(inputs: &Inputs, model: &Model, reports: &Reports, edge: Option<&str
             off_only: false,
             can_manage: false,
             reason: Some(
-                "outstanding cleanup: no policy of an integrated edge covers this network now; its edge removes the rules it can prove Picket's, and the rest need removing in UniFi and dismissing".into(),
+                "outstanding cleanup: no policy of an edge covers this network now; its edge removes the rules it can prove Picket's, and the rest need removing in UniFi and dismissing".into(),
             ),
         });
     }
@@ -1161,7 +1159,6 @@ mod tests {
             api_key_secret: String::new(),
             trust_store: None,
             pin_sha256: None,
-            writes: true,
             refresh_s: 300,
             max_age_s: 86_400,
             updated_at: String::new(),
@@ -1223,7 +1220,7 @@ mod tests {
         m
     }
 
-    /// Every integrated edge's policies of `m` confirmed under `generation`.
+    /// Every edge's policies of `m` confirmed under `generation`.
     fn approve_all(i: &mut Inputs, m: &Model, generation: &str) {
         for e in m.edges.values().filter(|e| i.controllers.contains_key(&e.id)) {
             for p in &e.settings.unifi.networks {
@@ -1257,7 +1254,11 @@ mod tests {
             ("a".into(), "n2".into(), Family::Ipv4),
             ("g1".into(), t("10.0.0.1:53")),
         );
-        assert_eq!(requests(&i, &m.edges["b"]), (vec![], vec![]), "a standalone edge");
+        assert_eq!(
+            requests(&i, &m.edges["b"]),
+            (vec![], vec![]),
+            "an edge without a controller"
+        );
         assert_eq!(requests(&inputs(vec![]), &m.edges["a"]), (vec![], vec![]));
         let (it, _) = requests(&i, &m.edges["a"]);
         // n1 both families, n2 IPv4 only; n3 off is skipped.
@@ -1379,8 +1380,8 @@ mod tests {
         let c = Connection::open_in_memory().unwrap();
         c.execute_batch(crate::db::schema::CORE.sql).unwrap();
         c.execute(
-            "INSERT INTO unifi_controllers(edge_id, generation, url, api_key_secret, writes, refresh_s, max_age_s, updated_at)
-             VALUES ('a', 'g1', 'https://x', 'k', 1, 300, 86400, 't')",
+            "INSERT INTO unifi_controllers(edge_id, generation, url, api_key_secret, refresh_s, max_age_s, updated_at)
+             VALUES ('a', 'g1', 'https://x', 'k', 300, 86400, 't')",
             [],
         )
         .unwrap();
@@ -1458,11 +1459,11 @@ mod tests {
             .unwrap()
         );
         assert_eq!(load_rules(&tx).unwrap().len(), 1);
-        // Another integrated edge with its own controller can't change or end a's live rule,
+        // Another edge with its own controller can't change or end a's live rule,
         // whatever it claims; a's own report still can.
         tx.execute(
-            "INSERT INTO unifi_controllers(edge_id, generation, url, api_key_secret, writes, refresh_s, max_age_s, updated_at)
-             VALUES ('x', 'g1', 'https://y', 'k', 1, 300, 86400, 't')",
+            "INSERT INTO unifi_controllers(edge_id, generation, url, api_key_secret, refresh_s, max_age_s, updated_at)
+             VALUES ('x', 'g1', 'https://y', 'k', 300, 86400, 't')",
             [],
         )
         .unwrap();

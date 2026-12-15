@@ -66,7 +66,6 @@ pub(crate) fn hello_stamped(edge: &Edge) -> (Hello, ReportStamp) {
         arch: sysinfo::arch().to_owned(),
         os: sysinfo::os(),
         kernel: sysinfo::kernel(),
-        platform: edge.platform.as_str().to_owned(),
         firmware: edge.firmware.clone(),
         mem_total,
         mem_available,

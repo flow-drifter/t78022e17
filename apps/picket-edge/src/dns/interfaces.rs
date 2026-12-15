@@ -268,6 +268,7 @@ pub enum LocalMembership {
 pub struct Snapshot {
     table: Arc<Table>,
     fresh: bool,
+    simulated: bool,
 }
 
 impl Snapshot {
@@ -282,7 +283,13 @@ impl Snapshot {
         self.table.broadcasts.contains(&ip)
     }
 
-    /// The table when this snapshot has current usable mappings: an integrated edge maps an
+    /// True when `ip` is this host's own: loopback, or an address the last table read has on an
+    /// interface. On a simulated LAN loopback addresses are the clients.
+    pub fn is_own(&self, ip: IpAddr) -> bool {
+        self.table.addrs.contains_key(&ip) || (ip.is_loopback() && !self.simulated)
+    }
+
+    /// The table when this snapshot has current usable mappings: the edge maps an
     /// ingress link to its networks only from a fresh read (#729).
     pub fn fresh_table(&self) -> Option<&Arc<Table>> {
         self.fresh.then_some(&self.table)
@@ -504,26 +511,38 @@ pub struct Interfaces {
     /// Counts the complete (`!local_addrs_truncated`) tables published, so bypass re-checks
     /// resume expansions deferred while local membership was uncertain.
     complete_inventory: watch::Sender<u64>,
+    /// A fixed table stands in for the kernel's ([`crate::testkit`]).
+    simulated: bool,
 }
 
 impl Interfaces {
     pub fn new() -> Arc<Self> {
-        Self::with_clock(Monotonic::Std(Instant::now()))
+        Self::with_clock(Monotonic::Std(Instant::now()), false)
     }
 
-    fn with_clock(clock: Monotonic) -> Arc<Self> {
+    /// A fixed table in place of the kernel's, whose loopback addresses are LAN clients.
+    #[cfg(feature = "testkit")]
+    pub fn simulated(table: Table) -> Arc<Self> {
+        let s = Self::with_clock(Monotonic::Std(Instant::now()), true);
+        s.set(table);
+        s.write().fresh_until_ms = Some(u64::MAX);
+        s
+    }
+
+    fn with_clock(clock: Monotonic, simulated: bool) -> Arc<Self> {
         let (complete_inventory, _) = watch::channel(0);
         Arc::new(Self {
             state: RwLock::new(State::default()),
             clock,
             refresh_now: Notify::new(),
             complete_inventory,
+            simulated,
         })
     }
 
     #[cfg(test)]
     pub(crate) fn with_manual_clock() -> Arc<Self> {
-        Self::with_clock(Monotonic::Manual(AtomicU64::new(0)))
+        Self::with_clock(Monotonic::Manual(AtomicU64::new(0)), false)
     }
 
     #[cfg(test)]
@@ -667,6 +686,7 @@ impl Interfaces {
         Snapshot {
             fresh: st.is_fresh(self.clock.elapsed_ms()),
             table: Arc::clone(&st.table),
+            simulated: self.simulated,
         }
     }
 
@@ -790,8 +810,11 @@ impl Interfaces {
         r
     }
 
-    /// Keeps the table fresh.
+    /// Keeps the table fresh (a simulated one always is).
     pub async fn run(self: Arc<Self>) -> anyhow::Result<()> {
+        if self.simulated {
+            return std::future::pending().await;
+        }
         self.run_with(dump_kernel, || tokio::time::sleep(REFRESH)).await
     }
 

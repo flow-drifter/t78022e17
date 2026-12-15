@@ -4,14 +4,14 @@
 Description=Picket DNS filtering edge
 Wants=picket-accounts.service picket-edge-helper.service
 After=picket-accounts.service picket-edge-helper.service network.target
-RequiresMountsFor={{INSTALL_DIR}} {{DATA_DIR}}
+RequiresMountsFor=/data/picket {{DATA_DIR}}
 StartLimitIntervalSec=0
 
 [Service]
 Type=notify
-ExecStart={{INSTALL_DIR}}/bin/current/picket-edge run --config {{CONFIG_FILE}} --data-dir {{DATA_DIR}}
+ExecStart=/data/picket/bin/current/picket-edge run --config /data/picket/etc/edge.json --data-dir {{DATA_DIR}}
 # How each run ended (SERVICE_RESULT: oom-kill, watchdog, …), for the next start to report (#56).
-ExecStopPost=-{{INSTALL_DIR}}/bin/current/picket-edge note-exit --data-dir {{DATA_DIR}}
+ExecStopPost=-/data/picket/bin/current/picket-edge note-exit --data-dir {{DATA_DIR}}
 User=picket
 Group=picket
 AmbientCapabilities=CAP_NET_BIND_SERVICE
@@ -32,7 +32,11 @@ Environment=MALLOC_ARENA_MAX=4
 WatchdogSec=30
 Restart=always
 RestartSec=1
-{{EDGE_PLATFORM}}
+OOMScoreAdjust=-900
+MemoryMin=128M
+MemoryHigh=640M
+MemorySwapMax=0
+ManagedOOMPreference=omit
 
 [Install]
 WantedBy=multi-user.target

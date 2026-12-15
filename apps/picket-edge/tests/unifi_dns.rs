@@ -1,4 +1,4 @@
-//! An integrated edge's DNS choice under its UniFi assignment (#729), end to end in process:
+//! An edge's DNS choice under its UniFi assignment (#729), end to end in process:
 //! the mock core serves the assignment by lease, the test sets the kernel's interface and
 //! neighbour tables the edge reads, and queries go through the pipeline with the ingress link a
 //! UDP listener would report (none for a stream). Nothing here reaches a real controller or
@@ -60,7 +60,6 @@ fn ok_upstream() -> impl Fn(&Msg, &[u8]) -> Act + Send + Sync + 'static {
 
 fn tuning(d: &Dirs) -> Tuning {
     let mut t = Tuning {
-        platform: Some(picket_edge::paths::HostPlatform::Debian),
         clock: Some(picket_edge::clock::Clock::fixed(true)),
         neighbours: Some(picket_edge::neighbours::Neighbours::new()),
         update_result: Some(d.result.clone()),
@@ -84,15 +83,12 @@ fn tuning(d: &Dirs) -> Tuning {
     t
 }
 
-/// The edge's config: integrated with site `s1`. The default profile and the client entry are a
-/// standalone edge's and must not apply.
+/// The edge's config, with its controller.
 fn config(up: &FakeUpstream, lease: Option<Value>) -> Value {
     let allows = json!({"self_service": true, "max_duration": "1d"});
     let mut v = json!({
-        "edge": {"id": "e-01", "name": "test-edge", "platform": "debian"},
+        "edge": {"id": "e-01", "name": "test-edge"},
         "listeners": [{"id": "lan-dns", "proto": "dns", "bind": "127.0.0.1:0"}],
-        "default_profile": "home",
-        "clients": [{"name": "pc", "macs": [mac_text(50)], "source_ips": ["0.0.0.0/0"], "profile": "adults"}],
         "profiles": {
             "home": {"upstream_group": "g", "block": ["tags"], "temporary_allows": allows},
             "kids": {"upstream_group": "g", "block": ["b", "tags"], "temporary_allows": allows},
@@ -544,15 +540,14 @@ async fn start_at(extra: Value, helper: Option<&std::path::Path>) -> Env {
 
 /// Every row of the assignment matrix through the pipeline, with its record: network and group
 /// profiles, conflicts with their alert, infrastructure by tags, named requests over DoT and DoH,
-/// unknown and unresolved sources (never falling back to the standalone default or client
-/// entries), per-link identity for an address on two links, `$client`/`$ctag`, and the cache
+/// unknown and unresolved sources (always refused), per-link identity for an address on two links, `$client`/`$ctag`, and the cache
 /// shared by profiles without one profile's answer passing another's block.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_assignment_matrix_decides_every_source() {
     use Heard::*;
     let env = start().await;
     let edge = Arc::clone(env.edge());
-    // No assignment yet: integrated access is refused, never the default profile.
+    // No assignment yet: refused.
     assert_eq!(
         env.ask("192.168.10.8", Some(LAN), Proto::Udp, None, "early.example")
             .await,
@@ -574,11 +569,7 @@ async fn the_assignment_matrix_decides_every_source() {
     assert_eq!(r["profile"], "home");
     assert_eq!(r["selected"], "network_profile");
     assert_eq!(r["mac"], mac_text(50));
-    assert_eq!(
-        r["device"],
-        mac_text(50),
-        "the verified MAC, never a client entry's name"
-    );
+    assert_eq!(r["device"], mac_text(50), "the verified MAC");
     assert_eq!(r["network"], "lan");
     assert_eq!(r["assignment"], id.as_str());
     // The key the edge counts the device by, and no `$ctag` values for an ungrouped client.
@@ -693,8 +684,7 @@ async fn the_assignment_matrix_decides_every_source() {
         "named_group"
     );
 
-    // Unknown and unresolved sources: refused pending verification, never the default profile
-    // or the client entry that covers every address.
+    // Unknown and unresolved sources: refused pending verification.
     assert_eq!(udp("192.168.10.77", LAN, "nomac.example").await, Refused);
     assert_eq!(
         env.record("q", "nomac.example").await["refusal"],
@@ -1798,33 +1788,6 @@ async fn without_a_trusted_owner_no_local_query_is_the_gateways() {
         );
         assert_eq!(env.record("q", &name).await["refusal"], "gateway_unverified");
     }
-    env.r.shutdown().await;
-}
-
-/// Only the incoming assignment identifies this upstream as a remote gateway.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_new_gateway_cannot_turn_an_active_upstream_into_a_loop() {
-    let env = start().await;
-    let mut cfg = config(&env.up, None);
-    cfg["upstreams"]["remote"] = json!({"protocol": "udp", "ip": "192.0.2.1", "port": 53});
-    let (_, _, m) = env.publish(&assignment(), 3600, cfg.clone(), None);
-    let edge = env.edge();
-    assert!(
-        wait_until(T, || edge.active().object_id.as_deref() == Some(&m)
-            && edge.assignment.held().is_some())
-        .await
-    );
-    let mut changed = assignment();
-    changed
-        .networks
-        .push(net("remote-lan", "192.0.2.1/24", None, &[]));
-    env.publish(&changed, 3600, cfg, None);
-    assert!(
-        wait_until(T, || edge.assignment.held().is_none()
-            && edge.conditions.is_set("unifi_assignment", Some("missing")))
-        .await
-    );
-    assert!(edge.state.get().unifi_assignment.is_none());
     env.r.shutdown().await;
 }
 

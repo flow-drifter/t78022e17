@@ -76,7 +76,7 @@ use picket_wire::{EdeOption, NameRef, Query, Transport, WireName};
 use crate::allows::{AllowsStore, StoredAllow};
 use crate::clock::Clock;
 use crate::dns::interfaces::{Interfaces, LocalMembership};
-use crate::dns::profiles::{Choice, DeviceKey};
+use crate::dns::profiles::DeviceKey;
 use crate::dns::runtime::{DnsRuntime, ProfileRt, bounds};
 use crate::dns::{BlockNote, RecentBlocks};
 use crate::edge::Edge;
@@ -222,8 +222,8 @@ struct ProvisionalExpansion {
 }
 
 /// Cached governing-policy evaluation for one allow expansion pass, reused across per-source
-/// checks as long as neither the active DNS runtime, the neighbour table snapshot nor an
-/// integrated edge's UniFi assignment (#729) changed.
+/// checks as long as neither the active DNS runtime, the neighbour table snapshot nor
+/// the UniFi assignment (#729) changed.
 struct CachedPolicy<'a> {
     rt: &'a Arc<DnsRuntime>,
     snap: &'a Arc<crate::neighbours::NeighbourMap>,
@@ -500,22 +500,6 @@ fn held_by_other(snap: &crate::neighbours::NeighbourMap, key: &DeviceKey, ip: Ip
     links.iter().filter(|(_, m)| Some(*m) == mine).count() != 1
 }
 
-/// The device `src` is under `rt`: on an integrated edge (#729) only its MAC verified on its
-/// link names it, never a client entry. `ingress`: the link the request came in on, when the
-/// transport knows it ([`crate::dns::assigned::peer_ingress`]).
-fn source_device(
-    edge: &Edge,
-    rt: &DnsRuntime,
-    src: IpAddr,
-    ingress: Option<u32>,
-) -> crate::dns::profiles::Device {
-    if crate::dns::assigned::integrated(rt) {
-        crate::dns::assigned::identity(edge, src, ingress).1
-    } else {
-        rt.device(src, edge.neighbours.mac_of(&src))
-    }
-}
-
 /// An address with the link it is the device's on, where known.
 type Scoped = (IpAddr, Option<u32>);
 
@@ -549,9 +533,9 @@ fn policy_addrs(snap: &crate::neighbours::NeighbourMap, key: &DeviceKey, src: Op
     v
 }
 
-/// The governing profiles of a device's allows: the profile each of its addresses gets without
-/// a profile in the URL (its client entry or the default profile). `None` when no profile
-/// admits one. On an integrated edge (#729) the applied UniFi assignment chooses, and only a device with a
+/// The governing profiles of a device's allows: the profile the applied UniFi assignment gives
+/// each of its addresses without a profile in the URL (#729). `None` when it gives one none.
+/// Only a device with a
 /// MAC verified at each address (on its link) has any: an address alone never carries an allow, so none
 /// passes to the next device to hold it.
 fn governing(edge: &Edge, rt: &DnsRuntime, key: &DeviceKey, addrs: &[Scoped]) -> Option<Vec<Arc<ProfileRt>>> {
@@ -559,32 +543,19 @@ fn governing(edge: &Edge, rt: &DnsRuntime, key: &DeviceKey, addrs: &[Scoped]) ->
         DeviceKey::Mac(m) => Some(*m),
         _ => None,
     };
-    let integrated = crate::dns::assigned::integrated(rt);
     let mut out: Vec<Arc<ProfileRt>> = Vec::new();
     for &(a, link) in addrs {
-        let choice = if integrated {
-            match mac.and_then(|m| crate::dns::assigned::ordinary_profile(edge, rt, a, link, m)) {
-                Some(p) => Choice::Profile(p),
-                None => Choice::Refused,
-            }
-        } else {
-            rt.choose(None, &rt.device(a, mac))
-        };
-        match choice {
-            Choice::Profile(p) => {
-                let pr = rt.profile(&p)?;
-                if !out.iter().any(|x| x.id == pr.id) {
-                    out.push(Arc::clone(pr));
-                }
-            }
-            _ => return None,
+        let p = crate::dns::assigned::ordinary_profile(edge, rt, a, link, mac?)?;
+        let pr = rt.profile(&p)?;
+        if !out.iter().any(|x| x.id == pr.id) {
+            out.push(Arc::clone(pr));
         }
     }
     Some(out)
 }
 
 /// The profiles governing allow `kind` of device `key` (its ordinary profiles at `addrs`, `gov`)
-/// and, for a DNS allow, the profile whose block it lifts. On an integrated edge (#729) a DNS
+/// and, for a DNS allow, the profile whose block it lifts. A DNS
 /// allow needs its device (its MAC, at one of `addrs` on its link) authorised for that profile
 /// now, as its ordinary profile or by name; one the device may only name (its groups conflict,
 /// so ordinary DNS is refused) is governed by that profile alone. `Err`: why none governs.
@@ -602,8 +573,7 @@ fn allow_profiles(
         Some(p) => Some(rt.profile(p).ok_or("the block's profile no longer exists")?),
         None => None,
     };
-    let integrated = crate::dns::assigned::integrated(rt);
-    if integrated && let Some(p) = profile {
+    if let Some(p) = profile {
         let ok = matches!(key, DeviceKey::Mac(m)
             if addrs.iter().any(|&(ip, l)| crate::dns::assigned::authorised(edge, rt, ip, l, *m, p)));
         if !ok {
@@ -612,7 +582,7 @@ fn allow_profiles(
     }
     let mut out: Vec<Arc<ProfileRt>> = match gov {
         Some(g) => g.to_vec(),
-        None if integrated && lifted.is_some() => Vec::new(),
+        None if lifted.is_some() => Vec::new(),
         None => return Err("no profile admits this device"),
     };
     if let Some(p) = lifted
@@ -681,40 +651,34 @@ fn evaluate_allow_policy(
     src: Option<IpAddr>,
     snap: &crate::neighbours::NeighbourMap,
 ) -> (Vec<IpAddr>, Option<Limits>) {
-    let current: Vec<IpAddr> = match mac {
-        Some(m) => snap
-            .by_mac
-            .get(&m)
-            .map(|s| {
-                s.iter()
-                    .copied()
-                    .filter(|ip| !held_by_other(snap, key, *ip))
-                    .collect()
-            })
-            .unwrap_or_default(),
-        None => src.into_iter().collect(),
+    // An address alone never carries an allow.
+    let Some(mac) = mac else {
+        return (src.into_iter().collect(), None);
     };
-    // A device known by its address alone keeps nothing once another device holds the address:
-    // its allows never pass to the next device there.
-    if mac.is_none() && src.is_some_and(|ip| held_by_other(snap, key, ip)) {
-        return (current, None);
-    }
+    let current: Vec<IpAddr> = snap
+        .by_mac
+        .get(&mac)
+        .map(|s| {
+            s.iter()
+                .copied()
+                .filter(|ip| !held_by_other(snap, key, *ip))
+                .collect()
+        })
+        .unwrap_or_default();
     let listed: Vec<Scoped> = a
         .addresses
         .iter()
         .filter_map(|x| Some((x.parse().ok()?, None)))
         .collect();
-    let gov_addrs: Vec<Scoped> = if mac.is_some() && !current.is_empty() {
+    let gov_addrs: Vec<Scoped> = if !current.is_empty() {
         policy_addrs(snap, key, None)
-    } else if !current.is_empty() {
-        current.iter().map(|&ip| (ip, None)).collect()
     } else if !listed.is_empty() {
         listed
     } else {
         src.map(|ip| (ip, None)).into_iter().collect()
     };
     let gov = governing(edge, rt, key, &gov_addrs);
-    // On an integrated edge a DNS allow holds only while its device may still use the profile
+    // A DNS allow holds only while its device may still use the profile
     // it was made under, at one of its addresses (#729).
     let lim = allow_profiles(
         edge,
@@ -933,8 +897,7 @@ impl Bypass {
         let src = peer.ip().to_canonical();
         // A link-local peer is only itself on the link it came in on.
         let ingress = crate::dns::assigned::peer_ingress(&peer);
-        let device = source_device(edge, &rt, src, ingress);
-        let key = device.key();
+        let key = crate::dns::assigned::identity(edge, src, ingress).2;
         match *req.method() {
             Method::GET => {
                 let now = Timestamp::now();
@@ -1282,8 +1245,8 @@ impl Bypass {
             ));
         };
         let rt = &*active_rt;
-        let device = source_device(edge, rt, src, ingress);
-        if device.key() != *key {
+        let (_, device, current) = crate::dns::assigned::identity(edge, src, ingress);
+        if current != *key {
             return Err(Refusal::new(
                 StatusCode::FORBIDDEN,
                 "forbidden",
@@ -1302,7 +1265,7 @@ impl Bypass {
             .collect();
         let gov_addrs = policy_addrs(&edge.neighbours.snapshot(), key, Some((src, ingress)));
         let gov = governing(edge, rt, key, &gov_addrs);
-        let device_name = rt.clients.log_name(&device);
+        let device_name = device.log_name();
         let mut plans: Vec<Plan> = Vec::new();
         let mut plan_entries: Vec<Option<usize>> = Vec::new();
         let mut touched: Vec<String> = Vec::new();
@@ -1315,12 +1278,9 @@ impl Bypass {
             // The block a `block_id` names in the device's ring.
             let ring_block: Option<Entry> = e.block_id.as_ref().and_then(|bid| self.ring.find_id(key, bid));
             let block_target = ring_block.as_ref().and_then(|b| wire_text(&b.name));
-            // On an integrated edge an allow lifts only its own profile's blocks: one made under
+            // An allow lifts only its own profile's blocks: one made under
             // another profile isn't this block's, whatever its target.
-            let block_profile = ring_block
-                .as_ref()
-                .filter(|_| crate::dns::assigned::integrated(rt))
-                .map(|b| &*b.profile);
+            let block_profile = ring_block.as_ref().map(|b| &*b.profile);
             // Which allow it names: by id, or by target (api.md §6).
             let existing: Option<&StoredAllow> = if let Some(id) = &e.allow_id {
                 let found = mine.iter().find(|a| a.allow_id == *id);
@@ -1556,12 +1516,7 @@ impl Bypass {
                                     Some(i),
                                 ));
                             }
-                            // Standalone identification can use the aggregate neighbour
-                            // entry. Only a verified ingress can disambiguate a shared address.
-                            let shared = edge.neighbours.snapshot().links_of(&src.to_canonical()).len() > 1;
-                            if !addrs.contains(&src.to_canonical())
-                                || (shared && !crate::dns::assigned::integrated(rt))
-                            {
+                            if !addrs.contains(&src.to_canonical()) {
                                 return Err(Refusal::new(
                                     StatusCode::FORBIDDEN,
                                     "forbidden",
@@ -1939,9 +1894,8 @@ impl Bypass {
                     continue;
                 }
             };
-            let device = source_device(edge, &rt, src, None);
-            let key = device.key();
-            let name = rt.clients.log_name(&device);
+            let (_, device, key) = crate::dns::assigned::identity(edge, src, None);
+            let name = device.log_name();
             if g.device.as_ref().is_some_and(|d| name.as_ref() != Some(d)) {
                 out.push(refuse("unknown_device"));
                 continue;
@@ -2859,15 +2813,18 @@ impl Bypass {
         let held = edge.assignment.held();
         let (current, lim) = evaluate_allow_policy(edge, &rt, &a, &key, mac, src, &snap);
         let Some(l) = lim else {
-            // An integrated edge judges a device by its MAC on its link. With no neighbour known
+            // A device is judged by its MAC on its link. With no neighbour or no interface known
             // at all (a restart, or the watch failed) it can't: the allow waits for the device's
             // own neighbour event, or its end. Its queries are refused meanwhile. Without an
             // assignment that grants, every allow ends.
+            let no_links = edge.dns.interfaces.snapshot().last_table().addrs.is_empty();
             if mac.is_some()
-                && snap.by_ip.is_empty()
-                && crate::dns::assigned::integrated(&rt)
+                && (no_links || snap.by_ip.is_empty())
                 && crate::assignment::in_use(edge).is_some()
             {
+                if no_links {
+                    self.record_deferred_expansion(edge);
+                }
                 return true;
             }
             acc.revoke.push(a);
@@ -3564,13 +3521,10 @@ pub struct RingHook {
 }
 
 impl RingHook {
-    fn allowed(&self, device: &DeviceKey, profile: Option<&str>, name: NameRef<'_>) -> bool {
+    fn allowed(&self, device: &DeviceKey, profile: &str, name: NameRef<'_>) -> bool {
+        use crate::dns::filter::TempAllows as _;
         let idx = self.allow_index.get(&self.allows, &self.clock);
-        let scoped = crate::dns::filter::Scoped {
-            inner: &*idx,
-            profile,
-        };
-        crate::dns::filter::TempAllows::find(&scoped, device, name).is_some()
+        idx.find(device, profile, name).is_some()
     }
 }
 
@@ -3581,7 +3535,7 @@ impl RecentBlocks for RingHook {
         client: IpAddr,
         query: &Query,
         _msg: &[u8],
-        profile: Option<&str>,
+        profile: &str,
     ) -> Option<Vec<u8>> {
         let to = query.reply_to(Transport::of_proto(Proto::Doh), u16::MAX);
         let qn = query.qname();
@@ -3937,8 +3891,14 @@ pub(crate) mod tests {
             },
         );
         EdgeConfig {
-            default_profile: Some("lan".into()),
             profiles,
+            unifi: picket_api::edge_config::UnifiConfig {
+                controller: Some(picket_api::unifi::ControllerConfig {
+                    generation: crate::testkit::GENERATION.into(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
             firewall: FirewallConfig {
                 interfaces: if enforce_br0 {
                     vec![FwInterface {
@@ -3968,14 +3928,14 @@ pub(crate) mod tests {
         use crate::clock::Clock;
         use crate::conditions::Conditions;
         use crate::convergence::{ConfigActivator, DefaultRequests};
-        use crate::edge::{ActiveState, ConvergenceStatus, SessionStatus};
+        use crate::edge::{ConvergenceStatus, SessionStatus};
         use crate::hooks::Hooks;
         use crate::local_config::LocalConfig;
         use crate::logs::shipper::LogControl;
         use crate::logs::{DropCounters, LogProducer};
         use crate::metrics::Metrics;
         use crate::neighbours::Neighbours;
-        use crate::paths::{DataLayout, HostPlatform};
+        use crate::paths::DataLayout;
         use crate::state::StateStore;
         use crate::storage::Storage;
         use crate::supervisor::Supervisor;
@@ -3995,7 +3955,6 @@ pub(crate) mod tests {
         );
         let clock = Clock::fixed(true);
         let storage = Storage::new(
-            HostPlatform::Debian,
             layout.clone(),
             None,
             Default::default(),
@@ -4016,6 +3975,7 @@ pub(crate) mod tests {
             logs.clone(),
             Default::default(),
             Default::default(),
+            crate::dns::interfaces::Interfaces::new(),
         );
         let neighbours = Neighbours::new();
         let fw = crate::firewall::FwClient::new(
@@ -4034,7 +3994,6 @@ pub(crate) mod tests {
         let edge = Arc::new(Edge {
             boot: "test-boot".into(),
             started: Instant::now(),
-            platform: HostPlatform::Debian,
             config_path: dir.path().join("edge.json"),
             firmware: None,
             local: LocalConfig::default(),
@@ -4063,10 +4022,7 @@ pub(crate) mod tests {
             dns,
             watchdog: Watchdog::new(),
             supervisor,
-            active: arc_swap::ArcSwap::from_pointee(ActiveState {
-                dns: Some(Arc::clone(&rt)),
-                ..Default::default()
-            }),
+            active: arc_swap::ArcSwap::from_pointee(active(Arc::clone(&rt))),
             publication_seq: std::sync::atomic::AtomicU64::new(1),
             session: arc_swap::ArcSwap::from_pointee(SessionStatus::new(
                 crate::edge::CoreState::NotSetUp,
@@ -4078,7 +4034,33 @@ pub(crate) mod tests {
             secrets,
             stopping: Arc::new(AtomicBool::new(false)),
         });
+        // br0's network, its clients under profile `lan`.
+        let mut a = crate::testkit::assignment("lan", vec![]);
+        a.networks[0].subnets = vec!["192.168.1.1/24".into()];
+        crate::testkit::hold(&edge, a, CONFIG);
         (dir, edge, bypass, rt)
+    }
+
+    /// The config the offline edge's assignment is paired with.
+    const CONFIG: &str = "config";
+
+    /// An active state serving `rt`.
+    pub(crate) fn active(rt: Arc<DnsRuntime>) -> crate::edge::ActiveState {
+        crate::edge::ActiveState {
+            config: Some(Arc::new(crate::desired::Desired::from_policy(
+                (*rt.config).clone(),
+            ))),
+            dns: Some(rt),
+            config_version: Some(CONFIG.into()),
+            ..Default::default()
+        }
+    }
+
+    /// Neighbour entries on br0.
+    pub(crate) fn on_br0<const N: usize>(
+        entries: &[(IpAddr, crate::neighbours::Mac); N],
+    ) -> [(IpAddr, crate::neighbours::Mac, u32); N] {
+        entries.map(|(ip, mac)| (ip, mac, 2))
     }
 
     fn br0_table() -> crate::dns::interfaces::Table {
@@ -4102,7 +4084,7 @@ pub(crate) mod tests {
         let src: IpAddr = "192.168.1.10".parse().unwrap();
         edge.dns.interfaces.set_with_local_uncertainty(br0_table(), false);
         // The request came from mac1; by its turn the address is mac2's.
-        edge.neighbours.replace(&[(src, mac2)]);
+        edge.neighbours.replace_on(&on_br0(&[(src, mac2)]));
         let end = Timestamp::now().as_second() + 600;
         let entry = AllowEntry {
             allow_id: None,
@@ -4146,55 +4128,6 @@ pub(crate) mod tests {
         assert_eq!((err.code, err.index), ("not_blocked", Some(0)));
     }
 
-    /// Standalone requests without verified ingress cannot distinguish overlapping addresses.
-    #[tokio::test]
-    async fn an_address_another_device_holds_on_another_link_gets_no_ip_allow() {
-        let cfg = test_bypass_cfg(true, false);
-        let (_dir, edge, bypass, rt) = build_offline_test_edge(&cfg);
-        let mac1 = crate::neighbours::parse_mac("aa:bb:cc:dd:ee:01").unwrap();
-        let mac2 = crate::neighbours::parse_mac("aa:bb:cc:dd:ee:02").unwrap();
-        let src: IpAddr = "192.168.1.10".parse().unwrap();
-        edge.dns.interfaces.set_with_local_uncertainty(br0_table(), false);
-        edge.neighbours.replace_on(&[(src, mac2, 3), (src, mac1, 2)]);
-        let entry = AllowEntry {
-            allow_id: None,
-            block_id: None,
-            ip: Some("93.184.216.34".into()),
-            subdomains: None,
-            expires_at: Timestamp::now().as_second() + 600,
-        };
-        let err = apply_change(
-            &bypass,
-            &edge,
-            &rt,
-            &DeviceKey::Mac(mac1),
-            src,
-            vec![entry.clone()],
-            false,
-        )
-        .await
-        .unwrap_err();
-        assert_eq!(
-            (err.status, err.code, err.index),
-            (StatusCode::FORBIDDEN, "forbidden", Some(0))
-        );
-        assert!(edge.allows.list().is_empty());
-        // Alone on its link, the same device gets past that check (nothing to lift here).
-        edge.neighbours.replace_on(&[(src, mac1, 2)]);
-        let err = apply_change(
-            &bypass,
-            &edge,
-            &rt,
-            &DeviceKey::Mac(mac1),
-            src,
-            vec![entry],
-            false,
-        )
-        .await
-        .unwrap_err();
-        assert_eq!((err.code, err.index), ("not_blocked", Some(0)));
-    }
-
     /// A stored IP allow keeps listing an address its device still holds on a link of its own,
     /// whichever device the table names for the address last (overlapping networks, #729); one
     /// the device holds on no link is another device's.
@@ -4215,37 +4148,9 @@ pub(crate) mod tests {
         assert!(!owned_by_or_unknown(&edge, src, &mac1));
     }
 
-    /// A device known by its address alone (a routed source without a MAC) keeps its allows only
-    /// while no MAC holds the address: they never pass to the device there next.
-    #[tokio::test]
-    async fn an_address_only_allow_ends_when_a_device_takes_the_address() {
-        let cfg = test_bypass_cfg(true, false);
-        let (_dir, edge, bypass, _rt) = build_offline_test_edge(&cfg);
-        edge.dns.interfaces.set_with_local_uncertainty(br0_table(), false);
-        let src = "10.20.1.5";
-        let mut a = crate::allows::tests::allow("a1", AllowKind::Dns, 600);
-        a.device = src.into();
-        a.device_name = Some("Branch".into());
-        a.source_addr = src.into();
-        a.profile = Some("lan".into());
-        edge.allows.upsert(a).unwrap();
-        bypass.recheck_device(&edge, src).await;
-        assert_eq!(
-            edge.allows.list().len(),
-            1,
-            "kept while the address is nobody else's"
-        );
-        let mac = crate::neighbours::parse_mac("aa:bb:cc:dd:ee:03").unwrap();
-        edge.neighbours.replace(&[(src.parse().unwrap(), mac)]);
-        bypass.recheck_device(&edge, src).await;
-        assert!(edge.allows.list().is_empty(), "{:?}", edge.allows.list());
-    }
-
     #[tokio::test]
     async fn existing_ip_allows_under_local_overflow_preserve_shorten_and_revoke_while_blocking_extend_and_expand()
      {
-        use crate::edge::ActiveState;
-
         let cfg_on = test_bypass_cfg(true, false);
         let cfg_off = test_bypass_cfg(false, false);
         let (_dir, edge, bypass, rt_on) = build_offline_test_edge(&cfg_on);
@@ -4259,7 +4164,7 @@ pub(crate) mod tests {
         let target_ip = "93.184.216.34";
 
         edge.neighbours
-            .replace(&[(src1, mac1), (src1_new, mac1), (src2_moved, mac2)]);
+            .replace_on(&on_br0(&[(src1, mac1), (src1_new, mac1), (src2_moved, mac2)]));
         // Simulate local-address overflow (`LocalMembership::Uncertain`).
         edge.dns.interfaces.set_with_local_uncertainty(br0_table(), true);
 
@@ -4393,10 +4298,7 @@ pub(crate) mod tests {
         );
 
         // 5. `Bypass::recheck_all` still revokes grants when policy disables bypass under overflow.
-        edge.active.store(Arc::new(ActiveState {
-            dns: Some(Arc::clone(&rt_off)),
-            ..Default::default()
-        }));
+        edge.active.store(Arc::new(active(Arc::clone(&rt_off))));
         bypass.recheck_all(&edge).await;
         assert!(
             edge.allows.list().is_empty(),
@@ -4405,10 +4307,7 @@ pub(crate) mod tests {
 
         // 6. Once local-address uncertainty clears, duration extension passes the `not_blocked`
         // gate (reaching the firewall grant step rather than failing with 409 `not_blocked`).
-        edge.active.store(Arc::new(ActiveState {
-            dns: Some(Arc::clone(&rt_on)),
-            ..Default::default()
-        }));
+        edge.active.store(Arc::new(active(Arc::clone(&rt_on))));
         edge.dns.interfaces.set_with_local_uncertainty(br0_table(), false);
         edge.allows.upsert(existing.clone()).unwrap();
         let err = apply_change(
@@ -4459,7 +4358,7 @@ pub(crate) mod tests {
             dst,
         };
 
-        edge.neighbours.replace(&[(src1, mac1)]);
+        edge.neighbours.replace_on(&on_br0(&[(src1, mac1)]));
         edge.dns.interfaces.set_with_local_uncertainty(br0_table(), false);
 
         let now = Timestamp::from_second(Timestamp::now().as_second()).unwrap();
@@ -4807,7 +4706,7 @@ pub(crate) mod tests {
         };
 
         edge.neighbours
-            .replace(&[(src1, mac1), (src1_new, mac1), (src2_moved, mac2)]);
+            .replace_on(&on_br0(&[(src1, mac1), (src1_new, mac1), (src2_moved, mac2)]));
         edge.dns.interfaces.set_with_local_uncertainty(br0_table(), false);
 
         let now = Timestamp::from_second(Timestamp::now().as_second()).unwrap();
@@ -4924,8 +4823,6 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn stale_and_never_loaded_interfaces_fail_closed_for_grants_while_preserving_shorten_and_revoke() {
-        use crate::edge::ActiveState;
-
         let cfg_on = test_bypass_cfg(true, false);
         let cfg_off = test_bypass_cfg(false, false);
         let (_dir, edge, bypass, rt_on) = build_offline_test_edge(&cfg_on);
@@ -4937,7 +4834,8 @@ pub(crate) mod tests {
         let target_ip: IpAddr = "93.184.216.34".parse().unwrap();
         let own4: IpAddr = "192.168.1.1".parse().unwrap();
         let key = DeviceKey::Mac(mac1);
-        edge.neighbours.replace(&[(src1, mac1), (src1_new, mac1)]);
+        edge.neighbours
+            .replace_on(&on_br0(&[(src1, mac1), (src1_new, mac1)]));
 
         let now = Timestamp::from_second(Timestamp::now().as_second()).unwrap();
         let make_stored = |id: &str, dur_s: i64| StoredAllow {
@@ -4958,15 +4856,25 @@ pub(crate) mod tests {
             extra: Default::default(),
         };
 
-        // Check both never-loaded AND stale-complete (`mark_unavailable()` with
-        // `local_addrs_truncated == false`) inventories.
-        for (phase, prepare_stale) in [("never_loaded", false), ("stale_complete", true)] {
-            if prepare_stale {
-                edge.dns.interfaces.set_with_local_uncertainty(br0_table(), false);
-                edge.dns.interfaces.mark_unavailable();
-                assert!(edge.dns.interfaces.is_local(own4));
-                assert!(!firewall_target_ip(own4, &edge.dns.interfaces));
-            }
+        // Never loaded: nothing tells which device the request came from.
+        let entry = AllowEntry {
+            allow_id: None,
+            block_id: None,
+            ip: Some(target_ip.to_string()),
+            subdomains: None,
+            expires_at: now.as_second() + 600,
+        };
+        let err = apply_change(&bypass, &edge, &rt_on, &key, src1, vec![entry], false)
+            .await
+            .unwrap_err();
+        assert_eq!((err.status, err.code), (StatusCode::FORBIDDEN, "forbidden"));
+        // Stale: the last table still places the device, and tells its own addresses.
+        {
+            let phase = "stale_complete";
+            edge.dns.interfaces.set_with_local_uncertainty(br0_table(), false);
+            edge.dns.interfaces.mark_unavailable();
+            assert!(edge.dns.interfaces.is_local(own4));
+            assert!(!firewall_target_ip(own4, &edge.dns.interfaces));
             assert!(
                 firewall_target_ip(target_ip, &edge.dns.interfaces),
                 "{phase}: firewall confirmation contract must still accept external targets"
@@ -5070,10 +4978,7 @@ pub(crate) mod tests {
 
         // Policy disable revocation stays independent of deferred expansion under stale inventory.
         edge.allows.upsert(make_stored("a-000000000052", 600)).unwrap();
-        edge.active.store(Arc::new(ActiveState {
-            dns: Some(Arc::clone(&rt_off)),
-            ..Default::default()
-        }));
+        edge.active.store(Arc::new(active(Arc::clone(&rt_off))));
         bypass.recheck_all(&edge).await;
         assert!(edge.allows.list().is_empty());
     }
@@ -5102,7 +5007,7 @@ pub(crate) mod tests {
             };
 
             edge.neighbours
-                .replace(&[(src_existing, mac1), (src_a, mac1), (src_b, mac1)]);
+                .replace_on(&on_br0(&[(src_existing, mac1), (src_a, mac1), (src_b, mac1)]));
             edge.dns.interfaces.set_with_local_uncertainty(br0_table(), false);
 
             let now = Timestamp::from_second(Timestamp::now().as_second()).unwrap();
@@ -5214,8 +5119,6 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn deferred_expansion_catches_up_on_complete_inventory_recovery_rechecking_ownership_and_policy_without_busy_loop()
      {
-        use crate::edge::ActiveState;
-
         let cfg = test_bypass_cfg(true, true);
         let (_dir, edge, bypass, _rt_on) = build_offline_test_edge(&cfg);
         let mut backend = edge
@@ -5240,7 +5143,7 @@ pub(crate) mod tests {
         };
 
         // Start healthy, seed initial allow `src1 -> dst1`, then spawn `run_rechecks`.
-        edge.neighbours.replace(&[(src1, mac1)]);
+        edge.neighbours.replace_on(&on_br0(&[(src1, mac1)]));
         edge.dns.interfaces.set_with_local_uncertainty(br0_table(), false);
         let now = Timestamp::from_second(Timestamp::now().as_second()).unwrap();
         let a1 = StoredAllow {
@@ -5286,7 +5189,8 @@ pub(crate) mod tests {
         // 1. Under local-address overflow, `mac1` gains `src_a`. Neighbour event skips expansion
         // and records deferred catch-up without emitting any backend Ensure or busy-looping.
         edge.dns.interfaces.set_with_local_uncertainty(br0_table(), true);
-        edge.neighbours.replace(&[(src1, mac1), (src_a, mac1)]);
+        edge.neighbours
+            .replace_on(&on_br0(&[(src1, mac1), (src_a, mac1)]));
         tokio::time::timeout(Duration::from_secs(2), async {
             while !bypass.deferred_expansion.load(Ordering::SeqCst) {
                 tokio::task::yield_now().await;
@@ -5357,8 +5261,12 @@ pub(crate) mod tests {
         }
 
         edge.dns.interfaces.mark_unavailable();
-        edge.neighbours
-            .replace(&[(src1, mac1), (src_a, mac1), (src_moved, mac1), (src_kept, mac1)]);
+        edge.neighbours.replace_on(&on_br0(&[
+            (src1, mac1),
+            (src_a, mac1),
+            (src_moved, mac1),
+            (src_kept, mac1),
+        ]));
         tokio::time::timeout(Duration::from_secs(2), async {
             while !bypass.deferred_expansion.load(Ordering::SeqCst) {
                 tokio::task::yield_now().await;
@@ -5368,8 +5276,12 @@ pub(crate) mod tests {
         .expect("stale-complete neighbour event must defer expansion");
 
         // Move `src_moved` to `mac2` and tighten policy `max_duration` to 300s BEFORE recovery.
-        edge.neighbours
-            .replace(&[(src1, mac1), (src_a, mac1), (src_moved, mac2), (src_kept, mac1)]);
+        edge.neighbours.replace_on(&on_br0(&[
+            (src1, mac1),
+            (src_a, mac1),
+            (src_moved, mac2),
+            (src_kept, mac1),
+        ]));
         let mut cfg_short = test_bypass_cfg(true, true);
         cfg_short
             .profiles
@@ -5378,10 +5290,7 @@ pub(crate) mod tests {
             .temporary_allows
             .max_duration = picket_api::duration::DurationStr::secs(300);
         let rt_short = Arc::new(DnsRuntime::build(Arc::new(cfg_short)).unwrap());
-        edge.active.store(Arc::new(ActiveState {
-            dns: Some(rt_short),
-            ..Default::default()
-        }));
+        edge.active.store(Arc::new(active(rt_short)));
 
         // Recover with a complete table where `dst_now_local` is now one of the edge's own IPs!
         let mut recovered_tbl = br0_table();
@@ -5439,8 +5348,12 @@ pub(crate) mod tests {
         // 4. Policy disable before recovery revokes instead of expanding.
         let src_final: IpAddr = "192.168.1.27".parse().unwrap();
         edge.dns.interfaces.mark_unavailable();
-        edge.neighbours
-            .replace(&[(src1, mac1), (src_a, mac1), (src_kept, mac1), (src_final, mac1)]);
+        edge.neighbours.replace_on(&on_br0(&[
+            (src1, mac1),
+            (src_a, mac1),
+            (src_kept, mac1),
+            (src_final, mac1),
+        ]));
         tokio::time::timeout(Duration::from_secs(2), async {
             while !bypass.deferred_expansion.load(Ordering::SeqCst) {
                 tokio::task::yield_now().await;
@@ -5449,10 +5362,7 @@ pub(crate) mod tests {
         .await
         .expect("third deferral recorded");
         let rt_off = Arc::new(DnsRuntime::build(Arc::new(test_bypass_cfg(false, true))).unwrap());
-        edge.active.store(Arc::new(ActiveState {
-            dns: Some(rt_off),
-            ..Default::default()
-        }));
+        edge.active.store(Arc::new(active(rt_off)));
         edge.dns.interfaces.set_with_local_uncertainty(br0_table(), false);
         tokio::time::timeout(Duration::from_secs(2), async {
             while bypass.catchups_completed.load(Ordering::SeqCst) < 4 {
@@ -5542,6 +5452,8 @@ pub(crate) mod tests {
                 t.await.unwrap().unwrap();
             }
 
+            edge.neighbours
+                .replace_on(&on_br0(&[(src1, mac1), (src_pre_sub, mac1)]));
             let rechecks_task = tokio::spawn(Arc::clone(&bypass).run_rechecks(Arc::clone(&edge)));
             for _ in 0..5 {
                 tokio::task::yield_now().await;
@@ -5555,8 +5467,11 @@ pub(crate) mod tests {
 
             if policy_first {
                 // Pre-policy gain arrives while `dns == None`.
-                edge.neighbours
-                    .replace(&[(src1, mac1), (src_pre_sub, mac1), (src_pre_pol, mac1)]);
+                edge.neighbours.replace_on(&on_br0(&[
+                    (src1, mac1),
+                    (src_pre_sub, mac1),
+                    (src_pre_pol, mac1),
+                ]));
                 for _ in 0..5 {
                     tokio::task::yield_now().await;
                 }
@@ -5565,10 +5480,7 @@ pub(crate) mod tests {
 
                 // 1) Policy activates first (via `active.store` + `recheck_all`). Inventory is
                 // still unloaded/truncated/failed -> NO catch-up yet and NO busy loop!
-                edge.active.store(Arc::new(ActiveState {
-                    dns: Some(Arc::clone(&rt_on)),
-                    ..Default::default()
-                }));
+                edge.active.store(Arc::new(active(Arc::clone(&rt_on))));
                 bypass.recheck_all(&edge).await;
                 edge.dns.interfaces.set_with_local_uncertainty(br0_table(), true);
                 edge.dns.interfaces.mark_unavailable();
@@ -5601,8 +5513,11 @@ pub(crate) mod tests {
                 assert!(backend.try_recv().is_err());
 
                 // Pre-policy gain while inventory is already complete but `dns == None`.
-                edge.neighbours
-                    .replace(&[(src1, mac1), (src_pre_sub, mac1), (src_pre_pol, mac1)]);
+                edge.neighbours.replace_on(&on_br0(&[
+                    (src1, mac1),
+                    (src_pre_sub, mac1),
+                    (src_pre_pol, mac1),
+                ]));
                 for _ in 0..5 {
                     tokio::task::yield_now().await;
                 }
@@ -5610,10 +5525,7 @@ pub(crate) mod tests {
                 assert!(backend.try_recv().is_err());
 
                 // 2) Policy activates second -> `recheck_all` wakes `run_rechecks` for ONE catch-up.
-                edge.active.store(Arc::new(ActiveState {
-                    dns: Some(Arc::clone(&rt_on)),
-                    ..Default::default()
-                }));
+                edge.active.store(Arc::new(active(Arc::clone(&rt_on))));
                 bypass.recheck_all(&edge).await;
             }
 
@@ -5747,21 +5659,20 @@ pub(crate) mod tests {
                 t.await.unwrap().unwrap();
             }
 
+            edge.neighbours
+                .replace_on(&on_br0(&[(src1, mac1), (src_moved, mac1), (src_kept, mac1)]));
             let rechecks_task = tokio::spawn(Arc::clone(&bypass).run_rechecks(Arc::clone(&edge)));
             tokio::task::yield_now().await;
 
             // Ownership moves before policy + inventory readiness.
             edge.neighbours
-                .replace(&[(src1, mac1), (src_moved, mac2), (src_kept, mac1)]);
+                .replace_on(&on_br0(&[(src1, mac1), (src_moved, mac2), (src_kept, mac1)]));
 
             // Activate tightened policy + complete inventory where `dst2` is local.
             let mut tbl = br0_table();
             tbl.addrs.insert(dst2, 2);
             edge.dns.interfaces.set_with_local_uncertainty(tbl, false);
-            edge.active.store(Arc::new(ActiveState {
-                dns: Some(rt_short),
-                ..Default::default()
-            }));
+            edge.active.store(Arc::new(active(rt_short)));
             bypass.notify_policy_ready();
 
             let mut saw_kept = false;
@@ -5837,14 +5748,13 @@ pub(crate) mod tests {
                 })
                 .unwrap();
 
+            edge.neighbours
+                .replace_on(&on_br0(&[(src1, mac1), (src_kept, mac1)]));
             let rechecks_task = tokio::spawn(Arc::clone(&bypass).run_rechecks(Arc::clone(&edge)));
             tokio::task::yield_now().await;
 
             edge.dns.interfaces.set_with_local_uncertainty(br0_table(), false);
-            edge.active.store(Arc::new(ActiveState {
-                dns: Some(rt_off),
-                ..Default::default()
-            }));
+            edge.active.store(Arc::new(active(rt_off)));
             bypass.notify_policy_ready();
 
             tokio::time::timeout(Duration::from_secs(2), async {
@@ -5915,13 +5825,12 @@ pub(crate) mod tests {
                 t.await.unwrap().unwrap();
             }
 
+            edge.neighbours
+                .replace_on(&on_br0(&[(src1, mac1), (src_kept, mac1)]));
             let rechecks_task = tokio::spawn(Arc::clone(&bypass).run_rechecks(Arc::clone(&edge)));
             tokio::task::yield_now().await;
 
-            edge.active.store(Arc::new(ActiveState {
-                dns: Some(Arc::clone(&rt_on)),
-                ..Default::default()
-            }));
+            edge.active.store(Arc::new(active(Arc::clone(&rt_on))));
             edge.dns.interfaces.set_with_local_uncertainty(br0_table(), false);
 
             // First allow's startup expansion reaches backend; flip inventory to overflow BEFORE
@@ -5998,8 +5907,12 @@ pub(crate) mod tests {
             // `src_b` inside a single allow's catch-up.
             let src_a: IpAddr = "192.168.1.31".parse().unwrap();
             let src_b: IpAddr = "192.168.1.32".parse().unwrap();
-            edge.neighbours
-                .replace(&[(src1, mac1), (src_kept, mac1), (src_a, mac1), (src_b, mac1)]);
+            edge.neighbours.replace_on(&on_br0(&[
+                (src1, mac1),
+                (src_kept, mac1),
+                (src_a, mac1),
+                (src_b, mac1),
+            ]));
             let (b, e) = (Arc::clone(&bypass), Arc::clone(&edge));
             let catchup_task = tokio::spawn(async move {
                 let e_hook = Arc::clone(&e);
@@ -6112,8 +6025,6 @@ pub(crate) mod tests {
     }
 
     async fn assert_queued_recheck_rereads_tighten_disable_and_unsync() {
-        use crate::edge::ActiveState;
-
         let mac1 = crate::neighbours::parse_mac("aa:bb:cc:dd:ee:01").unwrap();
         let dev = "aa:bb:cc:dd:ee:01";
         let src1: IpAddr = "192.168.1.10".parse().unwrap();
@@ -6128,7 +6039,8 @@ pub(crate) mod tests {
                 .enable_manual_backend_for_test(&cfg)
                 .expect("manual backend available");
             edge.dns.interfaces.set_with_local_uncertainty(br0_table(), false);
-            edge.neighbours.replace(&[(src1, mac1), (src_new, mac1)]);
+            edge.neighbours
+                .replace_on(&on_br0(&[(src1, mac1), (src_new, mac1)]));
             let now = Timestamp::from_second(Timestamp::now().as_second()).unwrap();
             edge.allows
                 .upsert(test_ip_allow("a-queued", dev, src1, dst1, now, 1800))
@@ -6141,10 +6053,7 @@ pub(crate) mod tests {
         {
             let (_dir, edge, bypass, mut backend, now) = setup().await;
             let (guard, recheck_task) = queue_device_recheck_behind_ops(&edge, &bypass, dev).await;
-            edge.active.store(Arc::new(ActiveState {
-                dns: Some(short_bypass_runtime(240)),
-                ..Default::default()
-            }));
+            edge.active.store(Arc::new(active(short_bypass_runtime(240))));
             drop(guard);
 
             let op = tokio::time::timeout(Duration::from_secs(2), backend.recv())
@@ -6174,10 +6083,7 @@ pub(crate) mod tests {
             let (_dir, edge, bypass, mut backend, _now) = setup().await;
             let (guard, recheck_task) = queue_device_recheck_behind_ops(&edge, &bypass, dev).await;
             let rt_off = Arc::new(DnsRuntime::build(Arc::new(test_bypass_cfg(false, true))).unwrap());
-            edge.active.store(Arc::new(ActiveState {
-                dns: Some(rt_off),
-                ..Default::default()
-            }));
+            edge.active.store(Arc::new(active(rt_off)));
             drop(guard);
 
             recheck_task.await.unwrap();
@@ -6237,7 +6143,8 @@ pub(crate) mod tests {
             .enable_manual_backend_for_test(&cfg)
             .expect("manual backend available");
         edge.dns.interfaces.set_with_local_uncertainty(br0_table(), false);
-        edge.neighbours.replace(&[(src1, mac1), (src_new, mac1)]);
+        edge.neighbours
+            .replace_on(&on_br0(&[(src1, mac1), (src_new, mac1)]));
         let now = Timestamp::from_second(Timestamp::now().as_second()).unwrap();
         edge.allows
             .upsert(test_ip_allow("a-mid-1", dev, src1, dst1, now, 1800))
@@ -6276,8 +6183,6 @@ pub(crate) mod tests {
     }
 
     async fn assert_mid_wait_multi_allow_rereads_state() {
-        use crate::edge::ActiveState;
-
         let dev = "aa:bb:cc:dd:ee:01";
         let src_new: IpAddr = "192.168.1.20".parse().unwrap();
         let dst1: IpAddr = "93.184.216.131".parse().unwrap();
@@ -6288,10 +6193,7 @@ pub(crate) mod tests {
             let (_dir, edge, bypass, mut backend, recheck_task, op1, first_dst, second_dst) =
                 start_two_allow_catchup_at_first_barrier(1800).await;
             bypass.clock_skew_s.store(100, Ordering::SeqCst);
-            edge.active.store(Arc::new(ActiveState {
-                dns: Some(short_bypass_runtime(200)),
-                ..Default::default()
-            }));
+            edge.active.store(Arc::new(active(short_bypass_runtime(200))));
             op1.ack_ok();
 
             let op2 = tokio::time::timeout(Duration::from_secs(2), backend.recv())
@@ -6325,10 +6227,7 @@ pub(crate) mod tests {
             let (_dir, edge, _bypass, mut backend, recheck_task, op1, first_dst, _second_dst) =
                 start_two_allow_catchup_at_first_barrier(1800).await;
             let rt_off = Arc::new(DnsRuntime::build(Arc::new(test_bypass_cfg(false, true))).unwrap());
-            edge.active.store(Arc::new(ActiveState {
-                dns: Some(rt_off),
-                ..Default::default()
-            }));
+            edge.active.store(Arc::new(active(rt_off)));
             op1.ack_ok();
             recheck_task.await.unwrap();
             let mut saw_first_delete = false;
@@ -6400,8 +6299,6 @@ pub(crate) mod tests {
     }
 
     async fn assert_per_source_grant_time_checks() {
-        use crate::edge::ActiveState;
-
         let mac1 = crate::neighbours::parse_mac("aa:bb:cc:dd:ee:01").unwrap();
         let mac2 = crate::neighbours::parse_mac("aa:bb:cc:dd:ee:02").unwrap();
         let dev = "aa:bb:cc:dd:ee:01";
@@ -6419,7 +6316,7 @@ pub(crate) mod tests {
             .expect("manual backend available");
         edge.dns.interfaces.set_with_local_uncertainty(br0_table(), false);
         edge.neighbours
-            .replace(&[(src1, mac1), (src_a, mac1), (src_b, mac1)]);
+            .replace_on(&on_br0(&[(src1, mac1), (src_a, mac1), (src_b, mac1)]));
         let now = Timestamp::from_second(Timestamp::now().as_second()).unwrap();
         edge.allows
             .upsert(test_ip_allow("a-persrc", dev, src1, dst1, now, 1800))
@@ -6434,7 +6331,7 @@ pub(crate) mod tests {
                 if src == src_b {
                     e_hook
                         .neighbours
-                        .replace(&[(src1, mac1), (src_a, mac1), (src_b, mac2)]);
+                        .replace_on(&on_br0(&[(src1, mac1), (src_a, mac1), (src_b, mac2)]));
                 }
             })
             .await;
@@ -6448,18 +6345,19 @@ pub(crate) mod tests {
 
         // Tighten `max_duration` to 180s right before `src_c`'s grant-time check -> `src_c`
         // granted with <= 185s TTL!
-        edge.neighbours
-            .replace(&[(src1, mac1), (src_a, mac1), (src_b, mac2), (src_c, mac1)]);
+        edge.neighbours.replace_on(&on_br0(&[
+            (src1, mac1),
+            (src_a, mac1),
+            (src_b, mac2),
+            (src_c, mac1),
+        ]));
         let rt_180 = short_bypass_runtime(180);
         let (b, e) = (Arc::clone(&bypass), Arc::clone(&edge));
         let t = tokio::spawn(async move {
             let e_hook = Arc::clone(&e);
             b.recheck_catch_up_with_source_hook(&e, move |_id, src| {
                 if src == src_c {
-                    e_hook.active.store(Arc::new(ActiveState {
-                        dns: Some(Arc::clone(&rt_180)),
-                        ..Default::default()
-                    }));
+                    e_hook.active.store(Arc::new(active(Arc::clone(&rt_180))));
                 }
             })
             .await;
@@ -6508,7 +6406,8 @@ pub(crate) mod tests {
             .enable_manual_backend_for_test(&cfg_short)
             .expect("manual backend available");
         edge.active.store(Arc::new(ActiveState::default()));
-        edge.neighbours.replace(&[(src1, mac1), (src_pre_sub, mac1)]);
+        edge.neighbours
+            .replace_on(&on_br0(&[(src1, mac1), (src_pre_sub, mac1)]));
 
         let now = Timestamp::from_second(Timestamp::now().as_second()).unwrap();
         edge.allows
@@ -6545,10 +6444,7 @@ pub(crate) mod tests {
         };
 
         if policy_first {
-            edge.active.store(Arc::new(ActiveState {
-                dns: Some(Arc::clone(&rt_short)),
-                ..Default::default()
-            }));
+            edge.active.store(Arc::new(active(Arc::clone(&rt_short))));
             bypass.recheck_all(&edge).await;
             edge.dns
                 .interfaces
@@ -6578,10 +6474,7 @@ pub(crate) mod tests {
                 "{label}: complete inventory without active policy must hold replay"
             );
             assert!(backend.try_recv().is_err());
-            edge.active.store(Arc::new(ActiveState {
-                dns: Some(Arc::clone(&rt_short)),
-                ..Default::default()
-            }));
+            edge.active.store(Arc::new(active(Arc::clone(&rt_short))));
             bypass.recheck_all(&edge).await;
         }
 
@@ -6640,7 +6533,7 @@ pub(crate) mod tests {
             .enable_manual_backend_for_test(&cfg_off)
             .expect("manual backend available");
         edge.active.store(Arc::new(ActiveState::default()));
-        edge.neighbours.replace(&[(src1, mac1)]);
+        edge.neighbours.replace_on(&on_br0(&[(src1, mac1)]));
         let now = Timestamp::from_second(Timestamp::now().as_second()).unwrap();
         edge.allows
             .upsert(test_ip_allow("a-replay-revoked", dev, src1, dst_ext, now, 1800))
@@ -6654,10 +6547,7 @@ pub(crate) mod tests {
         assert!(backend.try_recv().is_err());
 
         edge.dns.interfaces.set_with_local_uncertainty(br0_table(), false);
-        edge.active.store(Arc::new(ActiveState {
-            dns: Some(rt_off),
-            ..Default::default()
-        }));
+        edge.active.store(Arc::new(active(rt_off)));
         bypass.notify_policy_ready();
 
         tokio::time::timeout(Duration::from_secs(2), async {
@@ -6754,11 +6644,10 @@ pub(crate) mod tests {
             }
             backend.set_connected(false);
 
+            edge.neighbours
+                .replace_on(&on_br0(&[(src1, mac1), (src_new, mac1)]));
             let rechecks_task = tokio::spawn(Arc::clone(&bypass).run_rechecks(Arc::clone(&edge)));
-            edge.active.store(Arc::new(ActiveState {
-                dns: Some(rt_short),
-                ..Default::default()
-            }));
+            edge.active.store(Arc::new(active(rt_short)));
             edge.dns.interfaces.set_with_local_uncertainty(br0_table(), false);
 
             // Startup catch-up runs once: shortens `expires_at` to <= 605s, does NOT lose
@@ -6880,11 +6769,12 @@ pub(crate) mod tests {
                 t.await.unwrap().unwrap();
             }
 
+            edge.neighbours
+                .replace_on(&on_br0(&[(src1, mac1), (src_new, mac1), (src_moved, mac1)]));
             let rechecks_task = tokio::spawn(Arc::clone(&bypass).run_rechecks(Arc::clone(&edge)));
-            edge.active.store(Arc::new(ActiveState {
-                dns: Some(Arc::new(DnsRuntime::build(Arc::new(cfg)).unwrap())),
-                ..Default::default()
-            }));
+            edge.active.store(Arc::new(active(Arc::new(
+                DnsRuntime::build(Arc::new(cfg)).unwrap(),
+            ))));
             edge.dns.interfaces.set_with_local_uncertainty(br0_table(), false);
 
             // Fail both startup expansion attempts transiently (one via `ack_failed("set_full")`,
@@ -6933,7 +6823,7 @@ pub(crate) mod tests {
             // report real capacity recovery via `note_fill` while inventory is unavailable (must
             // wait for inventory without losing the deferred marker!).
             edge.neighbours
-                .replace(&[(src1, mac1), (src_new, mac1), (src_moved, mac2)]);
+                .replace_on(&on_br0(&[(src1, mac1), (src_new, mac1), (src_moved, mac2)]));
             let mut cfg_240 = test_bypass_cfg(true, true);
             cfg_240
                 .profiles
@@ -6941,10 +6831,9 @@ pub(crate) mod tests {
                 .unwrap()
                 .temporary_allows
                 .max_duration = picket_api::duration::DurationStr::secs(240);
-            edge.active.store(Arc::new(ActiveState {
-                dns: Some(Arc::new(DnsRuntime::build(Arc::new(cfg_240)).unwrap())),
-                ..Default::default()
-            }));
+            edge.active.store(Arc::new(active(Arc::new(
+                DnsRuntime::build(Arc::new(cfg_240)).unwrap(),
+            ))));
             edge.dns.interfaces.mark_unavailable();
             edge.fw.note_fill_for_test(&[picket_api::helper::SetStatus {
                 name: "picket4".into(),
@@ -7067,11 +6956,10 @@ pub(crate) mod tests {
             }
             edge.fw.set_helper_ready_epoch_for_test(u64::MAX);
 
+            edge.neighbours
+                .replace_on(&on_br0(&[(src1, mac1), (src_a, mac1)]));
             let rechecks_task = tokio::spawn(Arc::clone(&bypass).run_rechecks(Arc::clone(&edge)));
-            edge.active.store(Arc::new(ActiveState {
-                dns: Some(rt_on),
-                ..Default::default()
-            }));
+            edge.active.store(Arc::new(active(rt_on)));
             edge.dns.interfaces.set_with_local_uncertainty(br0_table(), false);
 
             // First entry (`dst1`) samples `u64::MAX`. While its ack is held, real `note_fill`
@@ -7194,7 +7082,7 @@ pub(crate) mod tests {
                 .expect("manual backend available");
             edge.dns.interfaces.set_with_local_uncertainty(br0_table(), false);
             edge.neighbours
-                .replace(&[(src1, mac1), (src_a, mac1), (src_b, mac1)]);
+                .replace_on(&on_br0(&[(src1, mac1), (src_a, mac1), (src_b, mac1)]));
             let now = Timestamp::from_second(Timestamp::now().as_second()).unwrap();
             edge.allows.upsert(make_allow("a-multisrc", dst1, now)).unwrap();
             {
@@ -7262,8 +7150,6 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn expansion_settlement_rechecks_locality_inventory_ownership_clock_expiry_and_policy_while_ack_held()
      {
-        use crate::edge::ActiveState;
-
         let mac1 = crate::neighbours::parse_mac("aa:bb:cc:dd:ee:51").unwrap();
         let mac2 = crate::neighbours::parse_mac("aa:bb:cc:dd:ee:52").unwrap();
         let dev = "aa:bb:cc:dd:ee:51";
@@ -7306,7 +7192,8 @@ pub(crate) mod tests {
                 .enable_manual_backend_for_test(&cfg)
                 .expect("manual backend available");
             edge.dns.interfaces.set_with_local_uncertainty(br0_table(), false);
-            edge.neighbours.replace(&[(src1, mac1), (src_new, mac1)]);
+            edge.neighbours
+                .replace_on(&on_br0(&[(src1, mac1), (src_new, mac1)]));
             let now = Timestamp::from_second(Timestamp::now().as_second()).unwrap();
             edge.allows.upsert(make_allow("a-loc", dst1, now, 1800)).unwrap();
             edge.allows
@@ -7376,7 +7263,8 @@ pub(crate) mod tests {
                 .enable_manual_backend_for_test(&cfg)
                 .expect("manual backend available");
             edge.dns.interfaces.set_with_local_uncertainty(br0_table(), false);
-            edge.neighbours.replace(&[(src1, mac1), (src_new, mac1)]);
+            edge.neighbours
+                .replace_on(&on_br0(&[(src1, mac1), (src_new, mac1)]));
             let now = Timestamp::from_second(Timestamp::now().as_second()).unwrap();
             edge.allows.upsert(make_allow("a-unc", dst1, now, 1800)).unwrap();
             {
@@ -7443,7 +7331,7 @@ pub(crate) mod tests {
                 .expect("manual backend available");
             edge.dns.interfaces.set_with_local_uncertainty(br0_table(), false);
             edge.neighbours
-                .replace(&[(src1, mac1), (src_new, mac1), (src_sib, mac1)]);
+                .replace_on(&on_br0(&[(src1, mac1), (src_new, mac1), (src_sib, mac1)]));
             let now = Timestamp::from_second(Timestamp::now().as_second()).unwrap();
             edge.allows.upsert(make_allow("a-move", dst1, now, 1800)).unwrap();
             {
@@ -7466,7 +7354,7 @@ pub(crate) mod tests {
             assert!(op_a.is_ensure() && op_b.is_ensure());
             // Move `src_new -> mac2` while BOTH acks are held; keep `src_sib` on `mac1`!
             edge.neighbours
-                .replace(&[(src1, mac1), (src_new, mac2), (src_sib, mac1)]);
+                .replace_on(&on_br0(&[(src1, mac1), (src_new, mac2), (src_sib, mac1)]));
             op_a.ack_ok();
             op_b.ack_ok();
             task.await.unwrap();
@@ -7496,7 +7384,8 @@ pub(crate) mod tests {
                 .enable_manual_backend_for_test(&cfg)
                 .expect("manual backend available");
             edge.dns.interfaces.set_with_local_uncertainty(br0_table(), false);
-            edge.neighbours.replace(&[(src1, mac1), (src_new, mac1)]);
+            edge.neighbours
+                .replace_on(&on_br0(&[(src1, mac1), (src_new, mac1)]));
             let now = Timestamp::from_second(Timestamp::now().as_second()).unwrap();
             edge.allows.upsert(make_allow("a-clk", dst1, now, 1800)).unwrap();
             {
@@ -7554,7 +7443,8 @@ pub(crate) mod tests {
                 .enable_manual_backend_for_test(&cfg)
                 .expect("manual backend available");
             edge.dns.interfaces.set_with_local_uncertainty(br0_table(), false);
-            edge.neighbours.replace(&[(src1, mac1), (src_new, mac1)]);
+            edge.neighbours
+                .replace_on(&on_br0(&[(src1, mac1), (src_new, mac1)]));
             let now = Timestamp::from_second(Timestamp::now().as_second()).unwrap();
             edge.allows.upsert(make_allow("a-exp", dst1, now, 60)).unwrap();
             {
@@ -7595,7 +7485,8 @@ pub(crate) mod tests {
                 .enable_manual_backend_for_test(&cfg)
                 .expect("manual backend available");
             edge.dns.interfaces.set_with_local_uncertainty(br0_table(), false);
-            edge.neighbours.replace(&[(src1, mac1), (src_new, mac1)]);
+            edge.neighbours
+                .replace_on(&on_br0(&[(src1, mac1), (src_new, mac1)]));
             let now = Timestamp::from_second(Timestamp::now().as_second()).unwrap();
             edge.allows.upsert(make_allow("a-pol", dst1, now, 1800)).unwrap();
             {
@@ -7623,10 +7514,9 @@ pub(crate) mod tests {
                     .temporary_allows
                     .max_duration = picket_api::duration::DurationStr::secs(180);
             }
-            edge.active.store(Arc::new(ActiveState {
-                dns: Some(Arc::new(DnsRuntime::build(Arc::new(next_cfg)).unwrap())),
-                ..Default::default()
-            }));
+            edge.active.store(Arc::new(active(Arc::new(
+                DnsRuntime::build(Arc::new(next_cfg)).unwrap(),
+            ))));
             op.ack_ok();
             task.await.unwrap();
 
@@ -7669,8 +7559,6 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn direct_multi_entry_change_enforces_live_max_active_rate_duration_and_locality_at_grant_and_commit()
      {
-        use crate::edge::ActiveState;
-
         let mac1 = crate::neighbours::parse_mac("aa:bb:cc:dd:ee:61").unwrap();
         let dev = "aa:bb:cc:dd:ee:61";
         let key = DeviceKey::Mac(mac1);
@@ -7711,7 +7599,7 @@ pub(crate) mod tests {
                 .enable_manual_backend_for_test(&cfg)
                 .expect("manual backend available");
             edge.dns.interfaces.set_with_local_uncertainty(br0_table(), false);
-            edge.neighbours.replace(&[(src1, mac1)]);
+            edge.neighbours.replace_on(&on_br0(&[(src1, mac1)]));
             let end_s = Timestamp::now().as_second() + 1800;
 
             let (b, e, rt, k) = (
@@ -7743,10 +7631,7 @@ pub(crate) mod tests {
             } else {
                 make_rt(true, 3600, 16, 1)
             };
-            edge.active.store(Arc::new(ActiveState {
-                dns: Some(tightened),
-                ..Default::default()
-            }));
+            edge.active.store(Arc::new(active(tightened)));
             op0.ack_ok();
 
             let err = req.await.unwrap().expect_err("batch must be refused");
@@ -7784,7 +7669,7 @@ pub(crate) mod tests {
                 .enable_manual_backend_for_test(&cfg)
                 .expect("manual backend available");
             edge.dns.interfaces.set_with_local_uncertainty(br0_table(), false);
-            edge.neighbours.replace(&[(src1, mac1)]);
+            edge.neighbours.replace_on(&on_br0(&[(src1, mac1)]));
             let now = Timestamp::from_second(Timestamp::now().as_second()).unwrap();
             let end_s = now.as_second() + 1800;
 
@@ -7812,10 +7697,7 @@ pub(crate) mod tests {
                 .unwrap();
             assert!(op0.is_ensure() && op0.key() == pair_key(dst1));
             assert!(op0.timeout_s() > 1700);
-            edge.active.store(Arc::new(ActiveState {
-                dns: Some(make_rt(true, 240, 16, 64)),
-                ..Default::default()
-            }));
+            edge.active.store(Arc::new(active(make_rt(true, 240, 16, 64))));
             op0.ack_ok();
 
             let op1 = tokio::time::timeout(Duration::from_secs(2), backend.recv())
@@ -7877,7 +7759,7 @@ pub(crate) mod tests {
                 .enable_manual_backend_for_test(&cfg)
                 .expect("manual backend available");
             edge.dns.interfaces.set_with_local_uncertainty(br0_table(), false);
-            edge.neighbours.replace(&[(src1, mac1)]);
+            edge.neighbours.replace_on(&on_br0(&[(src1, mac1)]));
             let end_s = Timestamp::now().as_second() + 1800;
 
             let (b, e, rt, k) = (
@@ -7903,10 +7785,7 @@ pub(crate) mod tests {
                 .expect("Entry 0 Ensure")
                 .unwrap();
             assert!(op0.is_ensure() && op0.key() == pair_key(dst1));
-            edge.active.store(Arc::new(ActiveState {
-                dns: Some(make_rt(true, 240, 16, 64)),
-                ..Default::default()
-            }));
+            edge.active.store(Arc::new(active(make_rt(true, 240, 16, 64))));
             op0.ack_ok();
             let op1 = tokio::time::timeout(Duration::from_secs(2), backend.recv())
                 .await
@@ -7955,7 +7834,7 @@ pub(crate) mod tests {
                 .enable_manual_backend_for_test(&cfg)
                 .expect("manual backend available");
             edge.dns.interfaces.set_with_local_uncertainty(br0_table(), false);
-            edge.neighbours.replace(&[(src1, mac1)]);
+            edge.neighbours.replace_on(&on_br0(&[(src1, mac1)]));
             let now = Timestamp::from_second(Timestamp::now().as_second()).unwrap();
             let end_s = now.as_second() + 1800;
 
@@ -8008,16 +7887,10 @@ pub(crate) mod tests {
 
             match case {
                 "max_active" => {
-                    edge.active.store(Arc::new(ActiveState {
-                        dns: Some(make_rt(true, 3600, 1, 64)),
-                        ..Default::default()
-                    }));
+                    edge.active.store(Arc::new(active(make_rt(true, 3600, 1, 64))));
                 }
                 "disable_policy" => {
-                    edge.active.store(Arc::new(ActiveState {
-                        dns: Some(make_rt(false, 3600, 16, 64)),
-                        ..Default::default()
-                    }));
+                    edge.active.store(Arc::new(active(make_rt(false, 3600, 16, 64))));
                 }
                 "turn_local" => {
                     let mut tbl = br0_table();
@@ -8069,8 +7942,6 @@ pub(crate) mod tests {
     /// (issue #247).
     #[tokio::test]
     async fn sequential_post_cap_shortenings_measure_each_key_from_the_committed_end() {
-        use crate::edge::ActiveState;
-
         let mac1 = crate::neighbours::parse_mac("aa:bb:cc:dd:ee:62").unwrap();
         let dev = "aa:bb:cc:dd:ee:62";
         let key = DeviceKey::Mac(mac1);
@@ -8093,7 +7964,7 @@ pub(crate) mod tests {
             .enable_manual_backend_for_test(&cfg)
             .expect("manual backend available");
         edge.dns.interfaces.set_with_local_uncertainty(br0_table(), false);
-        edge.neighbours.replace(&[(src1, mac1)]);
+        edge.neighbours.replace_on(&on_br0(&[(src1, mac1)]));
         let now = Timestamp::from_second(Timestamp::now().as_second()).unwrap();
         let end_s = now.as_second() + 1800;
         let entries = dsts
@@ -8131,10 +8002,9 @@ pub(crate) mod tests {
                     .unwrap()
                     .temporary_allows
                     .max_duration = picket_api::duration::DurationStr::secs(240);
-                edge.active.store(Arc::new(ActiveState {
-                    dns: Some(Arc::new(DnsRuntime::build(Arc::new(tight)).unwrap())),
-                    ..Default::default()
-                }));
+                edge.active.store(Arc::new(active(Arc::new(
+                    DnsRuntime::build(Arc::new(tight)).unwrap(),
+                ))));
             }
             op.ack_ok();
         }
@@ -8179,8 +8049,6 @@ pub(crate) mod tests {
     /// adding a replacement allow in the same batch.
     #[tokio::test]
     async fn batch_retime_shortening_to_expired_decrements_active_after_for_max_active() {
-        use crate::edge::ActiveState;
-
         let mac1 = crate::neighbours::parse_mac("aa:bb:cc:dd:ee:71").unwrap();
         let dev = "aa:bb:cc:dd:ee:71";
         let key = DeviceKey::Mac(mac1);
@@ -8198,7 +8066,7 @@ pub(crate) mod tests {
             .enable_manual_backend_for_test(&cfg)
             .expect("manual backend available");
         edge.dns.interfaces.set_with_local_uncertainty(br0_table(), false);
-        edge.neighbours.replace(&[(src1, mac1)]);
+        edge.neighbours.replace_on(&on_br0(&[(src1, mac1)]));
 
         let now = Timestamp::from_second(Timestamp::now().as_second()).unwrap();
         edge.allows
@@ -8260,10 +8128,9 @@ pub(crate) mod tests {
             .unwrap()
             .temporary_allows
             .max_active = 3;
-        edge.active.store(Arc::new(ActiveState {
-            dns: Some(Arc::new(DnsRuntime::build(Arc::new(tight_cfg)).unwrap())),
-            ..Default::default()
-        }));
+        edge.active.store(Arc::new(active(Arc::new(
+            DnsRuntime::build(Arc::new(tight_cfg)).unwrap(),
+        ))));
         op0.ack_ok();
 
         let op2 = tokio::time::timeout(Duration::from_secs(2), backend.recv())
@@ -8304,7 +8171,7 @@ pub(crate) mod tests {
                 .enable_manual_backend_for_test(&cfg)
                 .expect("manual backend available");
             edge.dns.interfaces.set_with_local_uncertainty(br0_table(), false);
-            edge.neighbours.replace(&[(src1, mac1)]);
+            edge.neighbours.replace_on(&on_br0(&[(src1, mac1)]));
             let now = Timestamp::from_second(Timestamp::now().as_second()).unwrap();
             edge.allows
                 .upsert(test_ip_allow("a-missing-shadow", dev, src1, dst1, now, 600))
@@ -8359,7 +8226,7 @@ pub(crate) mod tests {
                 .enable_manual_backend_for_test(&cfg)
                 .expect("manual backend available");
             edge.dns.interfaces.set_with_local_uncertainty(br0_table(), false);
-            edge.neighbours.replace(&[(src1, mac1)]);
+            edge.neighbours.replace_on(&on_br0(&[(src1, mac1)]));
             let now = Timestamp::from_second(Timestamp::now().as_second()).unwrap();
             edge.allows
                 .upsert(test_ip_allow("a-live-shadow", dev, src1, dst2, now, 1800))
@@ -8450,6 +8317,8 @@ pub(crate) mod tests {
                 .unwrap();
             seed_initial_grants(&edge, &mut backend, dev, src1, &[(dst1, 1800)]).await;
 
+            edge.neighbours
+                .replace_on(&on_br0(&[(src1, mac1), (src_new, mac1)]));
             let rechecks = tokio::spawn(Arc::clone(&bypass).run_rechecks(Arc::clone(&edge)));
             let ep_before = edge.fw.helper_ready_epoch();
             edge.dns.interfaces.set_with_local_uncertainty(br0_table(), false);
@@ -8518,6 +8387,8 @@ pub(crate) mod tests {
                 .unwrap();
             seed_initial_grants(&edge, &mut backend, dev, src1, &[(dst1, 1800)]).await;
 
+            edge.neighbours
+                .replace_on(&on_br0(&[(src1, mac1), (src_new, mac1)]));
             let rechecks = tokio::spawn(Arc::clone(&bypass).run_rechecks(Arc::clone(&edge)));
             let ensures = Arc::new(std::sync::atomic::AtomicU64::new(0));
             let seen = Arc::clone(&ensures);
@@ -8584,7 +8455,7 @@ pub(crate) mod tests {
             .expect("manual backend available");
         edge.dns.interfaces.set_with_local_uncertainty(br0_table(), false);
         edge.neighbours
-            .replace(&[(src_a, mac_a), (src_new, mac_a), (src_b, mac_b)]);
+            .replace_on(&on_br0(&[(src_a, mac_a), (src_new, mac_a), (src_b, mac_b)]));
         let now = Timestamp::from_second(Timestamp::now().as_second()).unwrap();
         edge.allows
             .upsert(test_ip_allow("a-slow", dev_a, src_a, dst_a, now, 1800))
@@ -8668,7 +8539,7 @@ pub(crate) mod tests {
             .enable_manual_backend_for_test(&cfg)
             .expect("manual backend available");
         edge.dns.interfaces.set_with_local_uncertainty(br0_table(), false);
-        edge.neighbours.replace(&[(src, mac), (src_new, mac)]);
+        edge.neighbours.replace_on(&on_br0(&[(src, mac), (src_new, mac)]));
         let now = Timestamp::from_second(Timestamp::now().as_second()).unwrap();
         edge.allows
             .upsert(test_ip_allow("a-ext", dev, src, dst, now, 600))
@@ -8761,7 +8632,8 @@ pub(crate) mod tests {
                 .enable_manual_backend_for_test(&cfg)
                 .expect("manual backend available");
             edge.dns.interfaces.set_with_local_uncertainty(br0_table(), false);
-            edge.neighbours.replace(&[(src1, mac1), (src_new, mac1)]);
+            edge.neighbours
+                .replace_on(&on_br0(&[(src1, mac1), (src_new, mac1)]));
             let now = Timestamp::from_second(Timestamp::now().as_second()).unwrap();
             edge.allows
                 .upsert(test_ip_allow("a-prov-1", dev, src1, dst_a, now, 1800))
@@ -8848,7 +8720,6 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn final_batch_gate_rereads_ring_for_newer_longer_dns_block() {
         use crate::dns::BlockSource;
-        use crate::edge::ActiveState;
         use picket_api::edge_config::BlockResponse;
         use picket_api::logs::Stage;
         use picket_wire::QName;
@@ -8870,7 +8741,7 @@ pub(crate) mod tests {
                 .enable_manual_backend_for_test(&cfg)
                 .expect("manual backend available");
             edge.dns.interfaces.set_with_local_uncertainty(br0_table(), false);
-            edge.neighbours.replace(&[(src1, mac1)]);
+            edge.neighbours.replace_on(&on_br0(&[(src1, mac1)]));
 
             // Initial block with short 10s TTL.
             let br_short = BlockResponse {
@@ -8956,10 +8827,9 @@ pub(crate) mod tests {
                     .unwrap()
                     .temporary_allows
                     .max_duration = picket_api::duration::DurationStr::secs(300);
-                edge.active.store(Arc::new(ActiveState {
-                    dns: Some(Arc::new(DnsRuntime::build(Arc::new(tight)).unwrap())),
-                    ..Default::default()
-                }));
+                edge.active.store(Arc::new(active(Arc::new(
+                    DnsRuntime::build(Arc::new(tight)).unwrap(),
+                ))));
             }
             op.ack_ok();
 
@@ -8999,8 +8869,6 @@ pub(crate) mod tests {
     /// deletes the newly installed pair.
     #[tokio::test]
     async fn shortened_retime_that_installed_missing_pair_refuses_and_deletes_under_uncertain_inventory() {
-        use crate::edge::ActiveState;
-
         let mac1 = crate::neighbours::parse_mac("aa:bb:cc:dd:ee:76").unwrap();
         let dev = "aa:bb:cc:dd:ee:76";
         let key = DeviceKey::Mac(mac1);
@@ -9014,7 +8882,7 @@ pub(crate) mod tests {
             .enable_manual_backend_for_test(&cfg)
             .expect("manual backend available");
         edge.dns.interfaces.set_with_local_uncertainty(br0_table(), false);
-        edge.neighbours.replace(&[(src1, mac1)]);
+        edge.neighbours.replace_on(&on_br0(&[(src1, mac1)]));
 
         // Stored allow expires in 1800s, with NO live shadow pair.
         let now = Timestamp::from_second(Timestamp::now().as_second()).unwrap();
@@ -9056,10 +8924,9 @@ pub(crate) mod tests {
             .unwrap()
             .temporary_allows
             .max_duration = picket_api::duration::DurationStr::secs(600);
-        edge.active.store(Arc::new(ActiveState {
-            dns: Some(Arc::new(DnsRuntime::build(Arc::new(tight)).unwrap())),
-            ..Default::default()
-        }));
+        edge.active.store(Arc::new(active(Arc::new(
+            DnsRuntime::build(Arc::new(tight)).unwrap(),
+        ))));
         op.ack_ok();
 
         let err = req.await.unwrap().expect_err(
@@ -9084,7 +8951,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn shortening_exemption_uses_pre_grant_live_allow_not_dns_only_coverage() {
         use crate::dns::{FwAddr, FwRequest};
-        use crate::edge::ActiveState;
+
         use picket_api::edge_config::ProfileFirewall;
 
         let mac1 = crate::neighbours::parse_mac("aa:bb:cc:dd:ee:77").unwrap();
@@ -9101,7 +8968,7 @@ pub(crate) mod tests {
             .enable_manual_backend_for_test(&cfg)
             .expect("manual backend available");
         edge.dns.interfaces.set_with_local_uncertainty(br0_table(), false);
-        edge.neighbours.replace(&[(src1, mac1)]);
+        edge.neighbours.replace_on(&on_br0(&[(src1, mac1)]));
 
         // Case 1: `dst_dns` has ONLY 60s DNS coverage in shadow, while stored allow says 1800s.
         let fw_cfg = ProfileFirewall {
@@ -9175,10 +9042,7 @@ pub(crate) mod tests {
             .temporary_allows
             .max_duration = picket_api::duration::DurationStr::secs(600);
         let rt_tight = Arc::new(DnsRuntime::build(Arc::new(tight)).unwrap());
-        edge.active.store(Arc::new(ActiveState {
-            dns: Some(Arc::clone(&rt_tight)),
-            ..Default::default()
-        }));
+        edge.active.store(Arc::new(active(Arc::clone(&rt_tight))));
         op1.ack_ok();
 
         let err1 = req1.await.unwrap().expect_err(
@@ -9198,10 +9062,7 @@ pub(crate) mod tests {
         // Case 2: `dst_allow` already holds a confirmed live temporary allow of 1800s for `dev`;
         // tightening `max_duration` to 600s under uncertain inventory is a true shortening.
         edge.dns.interfaces.set_with_local_uncertainty(br0_table(), false);
-        edge.active.store(Arc::new(ActiveState {
-            dns: Some(Arc::clone(&rt_on)),
-            ..Default::default()
-        }));
+        edge.active.store(Arc::new(active(Arc::clone(&rt_on))));
         let seed_task = tokio::spawn({
             let fw = Arc::clone(&edge.fw);
             async move { fw.grant_allow_checked(dev, &[src1], dst_allow, 1800).await }
@@ -9240,10 +9101,7 @@ pub(crate) mod tests {
             .expect("extension Ensure over live temporary allow")
             .unwrap();
         edge.dns.interfaces.mark_unavailable();
-        edge.active.store(Arc::new(ActiveState {
-            dns: Some(Arc::clone(&rt_tight)),
-            ..Default::default()
-        }));
+        edge.active.store(Arc::new(active(Arc::clone(&rt_tight))));
         op2.ack_ok();
 
         // The acknowledged 2400s extension is lowered to the capped 600s, and that shortening

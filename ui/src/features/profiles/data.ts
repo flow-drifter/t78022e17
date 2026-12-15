@@ -1,11 +1,9 @@
 // The reads the Protect area's profile pages make beyond the configuration entities.
 import { useQuery } from "@tanstack/react-query";
 import { client, unwrap } from "@/api/http";
-import { qk, useEntities, useMetrics, useSettings } from "@/api/queries";
+import { qk, useMetrics } from "@/api/queries";
 import type { ChartLine, ResolvedView, Window } from "@/api/types";
 import { sumLine } from "@/components/charts/series";
-import { useSeenDevices } from "@/features/devices/devices-page";
-import { reachOf, type Reach } from "./model";
 
 /** The key of a profile's resolved view (#71): under its entity's, so whatever reads the profile again reads it too. */
 export const profileResolvedKey = (id: string) => [...qk.entity("profiles", id), "resolved"] as const;
@@ -97,27 +95,23 @@ export function useNewestChanges(profileId: string, enabled = true) {
   });
 }
 
-/** Who gets a profile by the client list and the default: null while what it is worked out from is unread. */
-export function useReach(profileId: string): { reach: Reach | null; failed: boolean; defaultProfile: string | null } {
-  const clients = useEntities("clients");
-  const devices = useSeenDevices();
-  const settings = useSettings();
-  const endpoint = useEndpointDevices(profileId);
-  const def = settings.data?.settings.default_profile ?? null;
-  if (!clients.data || !devices.data || !settings.data) return { reach: null, failed: !!(clients.error || devices.error || settings.error), defaultProfile: def };
-  return { reach: { ...reachOf(profileId, clients.data, devices.data.items, def), endpoint }, failed: false, defaultProfile: def };
+/** The devices whose logged queries got the profile in the last 24 h, as core counts them. */
+export interface Reach {
+  devices: number;
+  /** Of those ways, by naming the profile in a DoH URL or DoT name. */
+  named: number;
+  complete: boolean;
 }
 
-/**
- * The devices whose logged queries chose the profile by a listener endpoint in the last 24 h
- * (`GET /profiles/{id}/reach`, `by_reason.listener_endpoint`, API-NEEDS A-4); null until read
- * or when the read failed.
- */
-export function useEndpointDevices(profileId: string): { devices: number; complete: boolean } | null {
+/** `GET /profiles/{id}/reach`: `undefined` until read, null when the read failed. */
+export function useReach(profileId: string): Reach | null | undefined {
   const q = useQuery({
     queryKey: ["devices", "reach", profileId],
     queryFn: ({ signal }) => unwrap(client.GET("/api/ui/v1/profiles/{id}/reach", { params: { path: { id: profileId }, query: { window: "24h" } }, signal })),
     enabled: profileId !== "",
   });
-  return q.data ? { devices: q.data.by_reason.listener_endpoint ?? 0, complete: q.data.complete } : null;
+  if (!q.data) return q.error ? null : undefined;
+  // One device can name the profile in more than one way.
+  const named = new Set(q.data.devices.filter((d) => d.selected?.startsWith("named_")).map((d) => d.device));
+  return { devices: q.data.devices_total, named: named.size, complete: q.data.complete };
 }

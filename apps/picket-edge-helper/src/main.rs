@@ -7,21 +7,18 @@ use std::sync::mpsc::sync_channel;
 use std::sync::{Arc, OnceLock};
 
 use anyhow::{Context, bail};
-use clap::{Parser, Subcommand, ValueEnum};
+use clap::{Parser, Subcommand};
 use picket_api::diag_relay::{self, Relay};
 use picket_api::helper::DEFAULT_SOCKET;
 use picket_edge_helper::backend::RealBackend;
 use picket_edge_helper::engine::{self, Cmd, Engine};
-use picket_edge_helper::iptables::{self, Platform};
+use picket_edge_helper::iptables;
 use picket_edge_helper::server::{self, Server, ServerConfig};
 use picket_edge_helper::shared::Shared;
 use picket_edge_helper::watch::{self, LockWatch};
 use picket_edge_helper::{cli, fast, users};
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::{oneshot, watch as tokio_watch};
-
-/// Present on UniFi OS (as for `picket-edge-update install`'s platform default, edge-unifi.md §2).
-const UDAPI_DIR: &str = "/data/udapi-config/ubios-udapi-server";
 
 #[derive(Parser)]
 #[command(
@@ -32,12 +29,6 @@ const UDAPI_DIR: &str = "/data/udapi-config/ubios-udapi-server";
 struct Cli {
     #[command(subcommand)]
     cmd: Command,
-}
-
-#[derive(Clone, Copy, ValueEnum)]
-enum PlatformArg {
-    Unifi,
-    Debian,
 }
 
 #[derive(Subcommand)]
@@ -55,9 +46,6 @@ enum Command {
         /// The socket's group; default: the edge user's primary group.
         #[arg(long)]
         socket_group: Option<String>,
-        /// Jump placement; default: unifi if UniFi's udapi directory exists, else debian.
-        #[arg(long, value_enum)]
-        platform: Option<PlatformArg>,
     },
     /// Emergency: remove Picket's firewall rules and stop repairing them until `enable` (kept
     /// across restarts).
@@ -174,8 +162,7 @@ fn main() -> ExitCode {
             socket,
             edge_user,
             socket_group,
-            platform,
-        } => run(&state_dir, &socket, &edge_user, socket_group.as_deref(), platform),
+        } => run(&state_dir, &socket, &edge_user, socket_group.as_deref()),
         Command::Disable { socket } => control(&socket, "disable"),
         Command::Enable { socket } => control(&socket, "enable"),
         Command::DnsBypass { state, socket } => control(
@@ -265,44 +252,8 @@ fn private_dir_problem(uid: u32, mode: u32, euid: u32) -> Option<String> {
     None
 }
 
-/// Resolves the firewall placement platform from an explicit `--platform` override or by probing
-/// the UniFi marker directory. Treats only `NotFound`, `NotADirectory`, or a non-directory entry
-/// as absence (selecting Debian); propagates permission or I/O errors so a UniFi host never
-/// silently falls back to Debian firewall hooks.
-fn detect_platform_with(platform: Option<PlatformArg>, marker: &Path) -> anyhow::Result<Platform> {
-    match platform {
-        Some(PlatformArg::Unifi) => Ok(Platform::Unifi),
-        Some(PlatformArg::Debian) => Ok(Platform::Debian),
-        None => match std::fs::metadata(marker) {
-            Ok(m) if m.is_dir() => Ok(Platform::Unifi),
-            Ok(_) => Ok(Platform::Debian),
-            Err(e)
-                if matches!(
-                    e.kind(),
-                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
-                ) =>
-            {
-                Ok(Platform::Debian)
-            }
-            Err(e) => Err(anyhow::Error::new(e)).with_context(|| {
-                format!(
-                    "detecting host platform via {}: cannot inspect UniFi marker",
-                    marker.display()
-                )
-            }),
-        },
-    }
-}
-
-fn run(
-    state_dir: &Path,
-    socket: &Path,
-    edge_user: &str,
-    socket_group: Option<&str>,
-    platform: Option<PlatformArg>,
-) -> anyhow::Result<()> {
+fn run(state_dir: &Path, socket: &Path, edge_user: &str, socket_group: Option<&str>) -> anyhow::Result<()> {
     check_state_dir(state_dir)?;
-    let platform = detect_platform_with(platform, Path::new(UDAPI_DIR))?;
     let (edge_uid, edge_gid) = match users::lookup_user(edge_user) {
         Some((u, g)) => (Some(u), g),
         None => {
@@ -325,11 +276,7 @@ fn run(
     // Arm firewall change watchers before start-up so no external rewrite between startup() and
     // entering the engine loop is missed.
     let (etx, erx) = sync_channel::<Cmd>(engine::CMD_QUEUE);
-    let udapi_watcher = if platform == Platform::Unifi {
-        watch::watch_udapi(Path::new(watch::UDAPI_STATE), shared.clone(), etx.clone())
-    } else {
-        None
-    };
+    let udapi_watcher = watch::watch_udapi(Path::new(watch::UDAPI_STATE), shared.clone(), etx.clone());
     let lock_watcher = if iptables::exec::iptables_uses_legacy() {
         Some(LockWatch::new(
             PathBuf::from(watch::XTABLES_LOCK),
@@ -342,10 +289,9 @@ fn run(
     };
 
     // Start-up pass, before READY=1.
-    let mut engine = Engine::new(b.clone(), shared.clone(), platform);
+    let mut engine = Engine::new(b.clone(), shared.clone());
     let rep = engine.startup();
     tracing::info!(
-        platform = ?platform,
         rules_ok = rep.rules_ok,
         disabled = engine.disabled(),
         pending = ?rep.pending,
@@ -501,62 +447,5 @@ mod tests {
             err.to_string(),
             format!("picket-edge-helper {}\n", picket_api::release_version())
         );
-    }
-
-    #[test]
-    fn detect_platform_reports_unreadable_unifi_marker() {
-        let d = tempfile::tempdir().unwrap();
-        assert_eq!(
-            detect_platform_with(None, &d.path().join("missing")).unwrap(),
-            Platform::Debian
-        );
-        assert_eq!(detect_platform_with(None, d.path()).unwrap(), Platform::Unifi);
-        let regular_file = d.path().join("not-a-dir");
-        std::fs::write(&regular_file, b"").unwrap();
-        assert_eq!(
-            detect_platform_with(None, &regular_file).unwrap(),
-            Platform::Debian
-        );
-        assert_eq!(
-            detect_platform_with(None, &regular_file.join("child")).unwrap(),
-            Platform::Debian
-        );
-        let loop_marker = d.path().join("loop");
-        std::os::unix::fs::symlink(&loop_marker, &loop_marker).unwrap();
-        let err = detect_platform_with(None, &loop_marker).unwrap_err();
-        assert!(
-            err.to_string().contains("cannot inspect UniFi marker"),
-            "unexpected error: {err:#}"
-        );
-        assert_eq!(
-            detect_platform_with(Some(PlatformArg::Debian), &loop_marker).unwrap(),
-            Platform::Debian
-        );
-        assert_eq!(
-            detect_platform_with(Some(PlatformArg::Unifi), &loop_marker).unwrap(),
-            Platform::Unifi
-        );
-    }
-
-    #[test]
-    fn run_cli_accepts_explicit_platform_flag() {
-        for (flag, expected) in [("unifi", Platform::Unifi), ("debian", Platform::Debian)] {
-            let cli = Cli::try_parse_from([
-                "picket-edge-helper",
-                "run",
-                "--platform",
-                flag,
-                "--state-dir",
-                "/var/lib/picket-helper",
-            ])
-            .unwrap();
-            let Command::Run { platform, .. } = cli.cmd else {
-                panic!("expected run subcommand");
-            };
-            assert_eq!(
-                detect_platform_with(platform, Path::new("/nonexistent/udapi")).unwrap(),
-                expected
-            );
-        }
     }
 }

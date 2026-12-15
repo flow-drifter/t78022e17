@@ -17,10 +17,6 @@ export const DEFAULT: Rec = profileItems[0] ?? {};
 export const VALIDATOR: Rec = profileItems[1] ?? {};
 export const KIDS: Rec = { ...DEFAULT, id: "kids", name: "Kids", block: ["block-common"], trial_bundles: ["block-new"], allow: ["allow-common"], query_log: "all" };
 export const BUNDLES: Rec[] = [...bundleItems, { ...bundleItems[1], id: "block-new", name: "New list" }, { ...bundleItems[1], id: "block-extra", name: "Extra" }];
-export const CLIENTS = [
-  { name: "tablet", macs: ["02:11:22:33:44:55"], source_ips: [], profile: "kids", tags: [], position: 0 },
-  { name: "lan", macs: [], source_ips: ["192.0.2.12/32"], profile: null, tags: [], position: 1 },
-];
 /** The lookup provider core's captures hold: security, its scope skips two bundles. */
 export const Q9 = (w5 as unknown as Record<string, Rec>)["/lookup-providers/q9"];
 export const BUNDLE_STATUS = fixtures["/bundle-status"] as unknown as Rec[];
@@ -39,7 +35,7 @@ export function core(initial: Rec[] = [DEFAULT, VALIDATOR, KIDS], extra: Route[]
   // Profiles store their intent (#71): core's view of it answers `/resolved`, and reads get what
   // each runs with.
   const profiles = entityStore("profiles", initial, { view: profileIntentView, intentOf: (e) => profileView(e).stored, kept: ["system"] });
-  const api = mockApi([...extra, ...profiles.routes, { method: "GET", path: "/bundles", body: page(BUNDLES) }, { method: "GET", path: "/clients", body: page(CLIENTS) }]);
+  const api = mockApi([...extra, ...profiles.routes, { method: "GET", path: "/bundles", body: page(BUNDLES) }]);
   return { ...api, elsewhere: profiles.elsewhere, elsewhereIntent: profiles.elsewhereIntent, beforeNextWrite: profiles.beforeNextWrite, intent: profiles.intent, profile: profiles.get };
 }
 

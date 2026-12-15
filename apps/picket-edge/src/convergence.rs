@@ -134,7 +134,7 @@ pub struct Fetched {
     /// The config's bytes as core served them (what `config/<id>.json` stores).
     pub canonical: Arc<Vec<u8>>,
     /// The UniFi assignment it leases (#729; `None` when it names none or the reference
-    /// doesn't parse: an integrated edge then holds none).
+    /// doesn't parse: the edge then holds none).
     pub assignment: Option<picket_api::unifi::AssignmentLease>,
 }
 
@@ -380,7 +380,7 @@ pub struct Requests {
     /// The lookup providers the config runs, once it is at hand (`applied.flush_lookups` keeps
     /// their ids).
     pub lookup_providers: Vec<String>,
-    /// An integrated edge's controller writes and refresh request (#729).
+    /// Controller writes and refresh request (#729).
     pub controller: crate::controller::ControllerRequests,
 }
 
@@ -1359,7 +1359,7 @@ impl Convergence {
         Ok(())
     }
 
-    /// An integrated edge brings its assignment to the one the manifest leases (#729), for the
+    /// Brings the assignment to the one the manifest leases (#729), for the
     /// controller generation of the config that runs, paired with the config the manifest names: an assignment
     /// for a config not active yet (one held back, still downloading or failed) is fetched once
     /// that config runs and never grants under another; the one held keeps granting only under

@@ -1,14 +1,14 @@
-//! The UniFi integration on core (#729): each integrated edge's own controller, the snapshot
+//! The UniFi integration on core (#729): each edge's own controller, the snapshot
 //! its complete reads leave, the bindings that map networks, client groups and device tags to
 //! profiles, the assignment the edge gets with its lease, and the controller writes core asks it
 //! to make.
 //!
-//! - **Controller** (`unifi_controllers`, [`api`]): one per integrated edge, set on the edge
+//! - **Controller** (`unifi_controllers`, [`api`]): one per edge, set on the edge
 //!   (`PUT unifi/controllers/{edge}`), and only a single-site controller such as a UniFi
 //!   gateway's own Network application: the edge refuses a controller that lists more than one
 //!   site (`multi_site_unsupported`). Only that edge reads and writes it; it gets it in its config
 //!   ([`controller_config`]) with the API key as a `${secret:name}` reference sealed into its
-//!   envelope, and an edge with a controller is integrated. Core never calls the controller. Its
+//!   envelope. Core never calls the controller. Its
 //!   generation changes with the console, key or trust, and on removal: the edge's snapshot and
 //!   reads go, a read or write made under another generation is refused, and a binding made
 //!   under another generation doesn't apply until an operator confirms it again.
@@ -20,7 +20,7 @@
 //! - **Bindings** (`unifi_bindings`): an object of an edge's controller, by its id, mapped to a
 //!   profile. Only an object an operator binds maps: never one by its name alone, so a
 //!   same-name replacement isn't bound, and a rename keeps the binding.
-//! - **Assignment** ([`build`]): what an integrated edge applies, worked out at each render from
+//! - **Assignment** ([`build`]): what an edge applies, worked out at each render from
 //!   its snapshot and its bindings. Its lease ends `max_age_s` after the read it rests on
 //!   ([`issue`]), the shorter of the lifetime when the read was stored and now: only a newer
 //!   complete read renews it, never a restart, a longer `max_age_s` or a clock set back (a
@@ -66,7 +66,7 @@ pub const STALE_REFRESHES: u64 = 3;
 pub const MAX_BINDINGS: usize = 4096;
 /// How far ahead of core's clock a read or snapshot may be dated and still count.
 pub const MAX_SKEW_S: i64 = 60;
-/// The edge condition an integrated edge holds while its assignment maps a client's groups or a
+/// The edge condition an edge holds while its assignment maps a client's groups or a
 /// device's tags to conflicting profiles.
 pub const CONFLICT_CONDITION: &str = "unifi_assignment_conflict";
 /// A conflict an edge newly reports asks it for a read at most this often.
@@ -76,7 +76,7 @@ pub const CONFLICT_REFRESH_S: i64 = 60;
 /// How long a conflict refresh stays listed for the edge.
 pub const CONFLICT_REFRESH_KEEP_S: i64 = 10 * 60;
 
-/// An integrated edge's heartbeat: while it reports an assignment conflict, it is asked for a
+/// An edge's heartbeat: while it reports an assignment conflict, it is asked for a
 /// read of its controller (`requests.controller_refresh`), so a membership change that resolves
 /// it is seen soon. A conflict the edge didn't report before asks within [`CONFLICT_RETRY_S`], a
 /// standing one every [`CONFLICT_REFRESH_S`], so many conflicts ask for one read. Nothing here
@@ -164,13 +164,12 @@ pub struct Binding {
 pub struct Controller {
     /// Opaque; compared for equality only.
     pub generation: String,
-    /// The integrated edge it is the controller of.
+    /// The edge it is the controller of.
     pub edge: String,
     pub url: String,
     pub api_key_secret: String,
     pub trust_store: Option<String>,
     pub pin_sha256: Option<String>,
-    pub writes: bool,
     pub refresh_s: u32,
     pub max_age_s: u64,
     pub updated_at: String,
@@ -212,12 +211,12 @@ pub struct Inputs {
     pub network_versions: BTreeMap<String, String>,
     /// When they were loaded.
     pub now: Timestamp,
-    /// Each integrated edge's controller, by edge.
+    /// Each edge's controller, by edge.
     pub controllers: BTreeMap<String, Controller>,
-    /// Each integrated edge's snapshot, by edge.
+    /// Each edge's snapshot, by edge.
     pub snapshots: BTreeMap<String, Snapshot>,
     pub bindings: Vec<Binding>,
-    /// The listeners integrated edges reported for their redirects ([`nat::note_networks`]).
+    /// The listeners edges reported for their redirects ([`nat::note_networks`]).
     pub nat_targets: nat::Targets,
     /// Every NAT rule Picket created that isn't gone ([`nat::load_rules`]).
     pub nat_rules: Vec<nat::RuleRow>,
@@ -226,7 +225,7 @@ pub struct Inputs {
 }
 
 impl Inputs {
-    /// `edge`'s controller, when it is integrated.
+    /// `edge`'s controller, once it is connected.
     pub fn controller(&self, edge: &str) -> Option<&Controller> {
         self.controllers.get(edge)
     }
@@ -298,7 +297,6 @@ pub fn controller_config(c: &Controller, model: &Model) -> ControllerConfig {
         trust_store: store.map(|s| s.pem.clone()),
         mozilla_roots: store.is_some_and(|s| s.mozilla_roots),
         pin_sha256: c.pin_sha256.clone(),
-        writes: c.writes,
         refresh_s: c.refresh_s,
     }
 }
@@ -512,9 +510,9 @@ pub fn build(
     }
 }
 
-/// The assignment `def` gets now with its lease, or `None` when it isn't integrated (it has no
-/// controller) or its controller has no complete read yet (the edge then refuses integrated
-/// access). An assignment past what an edge accepts is withheld alike.
+/// The assignment `def` gets now with its lease, or `None` when it has no controller yet or its
+/// controller has no complete read yet (the edge then refuses DNS). An assignment past what an
+/// edge accepts is withheld alike.
 pub fn issue(inputs: &Inputs, model: &Model, def: &EdgeDef) -> Option<Issued> {
     let c = inputs.controller(&def.id)?;
     let snapshot = inputs.snapshots.get(&def.id)?;
@@ -593,14 +591,10 @@ pub fn edge_inputs(
 }
 
 /// `def`'s right to write to its controller in force (`requests.controller_authority`); `None`
-/// for an edge without one.
+/// for an edge without one yet.
 pub fn authority(inputs: &Inputs, def: &EdgeDef) -> Option<picket_api::unifi::ControllerAuthority> {
-    inputs
-        .controller(&def.id)
-        .map(|c| picket_api::unifi::ControllerAuthority {
-            generation: c.generation.clone(),
-            writes: c.writes,
-        })
+    let generation = inputs.controller(&def.id)?.generation.clone();
+    Some(picket_api::unifi::ControllerAuthority { generation })
 }
 
 /// Keeps `issued` as `edge`'s current assignment (`unifi_assignments`, `unifi_edge_state`), before
@@ -632,7 +626,7 @@ pub fn listed_writes(
 }
 
 /// One round of the integration's alerts (from the edge watcher): `unifi_snapshot_stale` and
-/// `unifi_snapshot_expired` per integrated edge.
+/// `unifi_snapshot_expired` per edge.
 pub async fn watch(state: &AppState, model: &Model) -> CoreResult<()> {
     use crate::alerts::{RaiseSpec, Severity};
     let (controllers, times, open) = state
@@ -670,7 +664,7 @@ pub async fn watch(state: &AppState, model: &Model) -> CoreResult<()> {
                 "unifi_snapshot_expired",
                 Severity::Critical,
                 format!(
-                    "Edge {edge}: no complete UniFi controller read within the maximum age; it refuses integrated access"
+                    "Edge {edge}: no complete UniFi controller read within the maximum age; it refuses DNS"
                 ),
             )
         } else if stale {

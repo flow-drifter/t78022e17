@@ -1,4 +1,4 @@
-//! `picket-edge-update install [--platform unifi|debian] [--force]`, run by hand as root: install
+//! `picket-edge-update install [--force]`, run by hand as root: install
 //! or repair binaries, accounts, directories and units (edge-unifi.md §2 steps 1–6). Each step
 //! changes only what differs, so a second run changes and restarts nothing, and a re-run
 //! repairs deleted or edited units.
@@ -18,8 +18,8 @@ use crate::fsx::{self, Dir, ReadError, Root, is_link_or_not_dir};
 use crate::hostinfo;
 use crate::lock::{self, LOCK_WAIT, LockError};
 use crate::platform::{
-    Layout, Platform, Purpose, SSD_ID, Settings, SsdMount, UNIT_DIR, check_root_only, check_ssd_dir,
-    check_ssd_mount_point, load_settings, ssd_recorded_in, unmounted_ssd_mount_state,
+    LAYOUT, Layout, Purpose, SSD_ID, Settings, SsdMount, UNIT_DIR, check_host, check_root_only,
+    check_ssd_dir, check_ssd_mount_point, load_settings, ssd_recorded_in, unmounted_ssd_mount_state,
 };
 use crate::release::{BINARIES, INSTALLED_MODE};
 use crate::snapshot;
@@ -31,8 +31,6 @@ use crate::update::{CURRENT, read_current};
 /// What to install.
 #[derive(Clone, Debug)]
 pub struct InstallOptions {
-    /// `--platform`; detected when `None`.
-    pub platform: Option<Platform>,
     /// `--force`: install over a newer `bin/current` (a manual downgrade).
     pub force: bool,
     /// The directory holding the three binaries: the unpacked tarball, or `bin/<version>/`
@@ -46,7 +44,6 @@ pub struct InstallOptions {
 #[derive(Clone, Debug, Default)]
 pub struct InstallReport {
     pub version: String,
-    pub platform: Option<Platform>,
     pub actions: Vec<String>,
     pub warnings: Vec<String>,
 }
@@ -68,23 +65,17 @@ pub fn install(root: &Root, sys: &dyn System, opts: &InstallOptions) -> Result<I
         crate::bail!("{:?} isn't a release version", opts.version);
     }
     let mut source = open_source(sys, &opts.src_dir)?;
-    let platform = match opts.platform {
-        Some(p) => p,
-        None => Platform::detect(root)?,
-    };
-    let layout = Layout::for_platform(platform);
+    check_host(root)?;
+    let layout = LAYOUT;
     // Read before the lock, which lives in bin/ (created below if missing), so a bad edge.json
     // is refused before anything changes. Nothing writes edge.json under the lock, so reading it
     // first races with no update or install.
     let mut settings = load_settings(root, &layout, sys, Purpose::Install)?;
     let mut rep = InstallReport {
         version: opts.version.clone(),
-        platform: Some(platform),
         ..Default::default()
     };
-    if platform == Platform::Unifi {
-        check_unifi(root, sys, &mut rep);
-    }
+    check_unifi(root, sys, &mut rep);
 
     // The lock lives in bin/, so the install and bin directories are created first if missing;
     // an existing one is repaired only once the lock is held, so an install that times out
@@ -164,7 +155,7 @@ pub fn install(root: &Root, sys: &dyn System, opts: &InstallOptions) -> Result<I
         ))
     })?;
 
-    let mut owed = Owed::read(&bin, units::render(&layout, &settings).into_keys(), &mut rep);
+    let mut owed = Owed::read(&bin, units::render(&settings).into_keys(), &mut rep);
 
     // Record the restarts we owe before copying any binary or switching bin/current.
     let differing = binaries_differing(&bin, &mut source, current.as_deref())?;
@@ -195,13 +186,9 @@ pub fn install(root: &Root, sys: &dyn System, opts: &InstallOptions) -> Result<I
         // install never writes it (edge-unifi.md §2 step 4); say who does.
         Ok(false) => rep.warnings.push(format!(
             "{} doesn't exist yet: run `picket-edge setup` as root to write it. Until then the \
-             units use the platform's data_dir and {}. `picket-edge setup --ssd-dir` sets another \
-             SSD directory; re-run install if you set either",
-            layout.edge_json,
-            match platform {
-                Platform::Unifi => "the gateway's SSD if it has one",
-                Platform::Debian => "no SSD",
-            }
+             units use the default data_dir and the gateway's SSD if it has one. \
+             `picket-edge setup --ssd-dir` sets another SSD directory; re-run install if you set either",
+            layout.edge_json
         )),
         Err(e) => rep
             .warnings
@@ -226,14 +213,14 @@ pub fn install(root: &Root, sys: &dyn System, opts: &InstallOptions) -> Result<I
     settings.ssd_mount = ssd(root, sys, &layout, &settings, &data, &mut rep);
 
     // Step 5: units.
-    let changed_units = write_units(root, sys, &layout, &settings, &bin, &mut owed, &mut rep)?;
+    let changed_units = write_units(root, sys, &settings, &bin, &mut owed, &mut rep)?;
 
     // Step 6: start and restart, including what a run cut short owed.
     let owed_bins: BTreeSet<&'static str> = BINARIES
         .into_iter()
         .filter(|b| owed.binaries.contains(*b))
         .collect();
-    start_units(sys, &layout, &settings, &changed_units, &owed_bins, &mut rep)?;
+    start_units(sys, &settings, &changed_units, &owed_bins, &mut rep)?;
     if let Err(e) = bin
         .remove(OWED)
         .and_then(|removed| if removed { bin.sync() } else { Ok(()) })
@@ -460,7 +447,6 @@ fn prune(bin: &Dir, keep: &[&str], rep: &mut InstallReport) {
 fn write_units(
     root: &Root,
     sys: &dyn System,
-    layout: &Layout,
     settings: &Settings,
     bin: &Dir,
     owed: &mut Owed,
@@ -468,7 +454,7 @@ fn write_units(
 ) -> Result<BTreeSet<String>> {
     let sd = Systemd { sys };
     let unit_dir = ensure_path(root, sys, UNIT_DIR, (0, 0), 0o755, false)?;
-    let new_units = units::render(layout, settings);
+    let new_units = units::render(settings);
     let installed = units::scan_installed(&unit_dir)?;
     let mut enabled_state = BTreeMap::new();
     let mut masked = BTreeSet::new();
@@ -586,14 +572,13 @@ fn references_binary(text: &str, binary: &str) -> bool {
 /// a running unit only if its binary or unit file changed; never touch the update service.
 fn start_units(
     sys: &dyn System,
-    layout: &Layout,
     settings: &Settings,
     changed_units: &BTreeSet<String>,
     changed_bins: &BTreeSet<&'static str>,
     rep: &mut InstallReport,
 ) -> Result<()> {
     let sd = Systemd { sys };
-    let new_units = units::render(layout, settings);
+    let new_units = units::render(settings);
     let needs_restart = |name: &str, text: &str| {
         changed_units.contains(name) || changed_bins.iter().any(|b| references_binary(text, b))
     };

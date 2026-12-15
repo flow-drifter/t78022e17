@@ -7,9 +7,10 @@ writes per phase, plus how long a feed change takes to become active policy, sta
 
 It treats the binaries as black boxes and drives only their command lines, core's UI API,
 `/metrics` and log, and DNS on the edges' listeners. The harness requests separate
-administration, edge, download and metrics ports at startup. Use it with
-commits that support those interfaces. For a baseline predating the listener
-split, run that revision’s harness separately and record both harness revisions.
+administration, edge, download and metrics ports at startup. The edge is `picket-test-edge`: the
+real edge on a simulated UniFi LAN, with a UniFi controller to read
+(`cargo build --release -p picket-edge --features testkit`). For a baseline predating it, run that
+revision’s harness separately and record both harness revisions.
 It is its own Cargo
 workspace and never links picket's crates. CI checks that it builds, lints clean and passes its
 unit tests (the `workload` job); running it is by hand.
@@ -27,7 +28,7 @@ cargo build --release --locked
 B=target/release/picket-workload    # or $CARGO_TARGET_DIR/release/picket-workload
 
 # One build, 3 runs, standard profile (about 3–4 minutes per run on 4 CPUs):
-$B run --core-bin path/to/picket-core --edge-bin path/to/picket-edge \
+$B run --core-bin path/to/picket-core --edge-bin path/to/picket-test-edge \
        --out results/mybuild --label mybuild [--commit SHA] [--build "how it was built"]
 
 # Two results directories side by side:
@@ -55,7 +56,7 @@ writing a comparison of each build against the first:
 
 ```sh
 tools/workload/baseline.sh --repeat 3 "$BASE_COMMIT" HEAD
-tools/workload/baseline.sh --bins DIR ...   # reuse DIR/<short>/picket-{core,edge}
+tools/workload/baseline.sh --bins DIR ...   # reuse DIR/<short>/picket-{core,test-edge}
 ```
 
 The script honours `CARGO_BUILD_JOBS` and `RUSTFLAGS` from the environment and records them with
@@ -64,7 +65,8 @@ the results.
 ## What a run does
 
 Each run starts from empty data directories. It runs `picket-core init`, registers the edges
-with `edges add`, starts core, configures it, then starts the edges:
+with `edges add`, starts core, configures it, starts the edges, then connects each one to the
+test controller (`picket-test-edge controller`) and gives its network the default profile:
 
 - a local UDP upstream that answers every query at once (TTL 300);
 - three manual feeds: `bench-hot`, an adblock list in the hot tier; `bench-cold`, a plain list in
@@ -183,7 +185,7 @@ A summary records everything needed to rerun it or to tell two runs apart:
   command with toolchain and `RUSTFLAGS` when given. Where the binary was built isn't recorded:
   the hash identifies it.
 - **Harness**: its version (`HARNESS`, bumped whenever a scenario or a figure changes; now
-  `picket-workload/5`) and its commit.
+  `picket-workload/6`) and its commit.
 - **Inputs**: the generator version, the seed, and each feed's rule count, size and SHA-256. The
   inputs are deterministic (splitmix64 from the seed), so the same seed and generator version give
   identical bytes. A changed generator shows up as different hashes, never as a performance
@@ -195,17 +197,10 @@ A summary records everything needed to rerun it or to tell two runs apart:
 
 `compare` warns when the two summaries used different harness versions, profiles or inputs.
 
-Version 3 configures bundles with the `purpose` or historical `action` field and profiles with
-`upstream_group` or historical `upstream`, selected from entities read from the measured binary.
-This keeps both the current binaries and `78649da` on the same local upstream with the intended
-allow/block bundles. It also uses the supported 100,000 q/s client admission cap; REFUSED
-answers remain a reported outcome if that cap ever binds. The load profiles, inputs and metric
-names are unchanged. The `config`/`apply` boundary follows manifest publication on current builds
-and config publication on older ones: both carry the target bundle heads, but a current
-bundle-head-only update can leave the config unchanged. Existing version-2 baselines remain
-historical records. Version 4 adds publication attribution before each edge's answer and
-records its evidence; a latest-status read after all edges answered could select a replacement
-publication. Use fresh version-4 runs on both sides for comparisons across these changes.
+Version 4 adds publication attribution before each edge's answer and records its evidence; a
+latest-status read after all edges answered could select a replacement publication. Version 6
+runs `picket-test-edge`, whose profile comes from a UniFi assignment. Use fresh runs of one version
+on both sides of a comparison.
 
 ## Noise and regressions
 

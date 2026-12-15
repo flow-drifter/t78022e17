@@ -88,8 +88,7 @@
       "min": "6.0.17"
      }
     ]
-   },
-   "default_profile": "default"
+   }
   },
   "version": "45decc691964f866",
   "release_keys": [
@@ -772,33 +771,9 @@
     "stale_max_s": 86400,
     "stale_ttl_s": 30
    },
-   "clients": [
-    {
-     "macs": [
-      "02:11:22:33:44:55"
-     ],
-     "name": "tablet",
-     "profile": "p1",
-     "source_ips": [
-      "192.0.2.10/32"
-     ],
-     "tags": []
-    },
-    {
-     "macs": [],
-     "name": "phone",
-     "profile": null,
-     "source_ips": [
-      "192.0.2.13/32"
-     ],
-     "tags": []
-    }
-   ],
-   "default_profile": "default",
    "edge": {
     "id": "e-5fe9fbe4",
-    "name": "e1",
-    "platform": "unifi"
+    "name": "e1"
    },
    "firewall": {
     "ack_wait_ms": 20,
@@ -827,10 +802,6 @@
     "default": {
      "allow": [
       "allow-common"
-     ],
-     "admitted_sources": [
-      "0.0.0.0/0",
-      "::/0"
      ],
      "block": [
       "block-common"
@@ -866,10 +837,6 @@
     },
     "p1": {
      "allow": [],
-     "admitted_sources": [
-      "0.0.0.0/0",
-      "::/0"
-     ],
      "block": [
       "b1"
      ],
@@ -1609,7 +1576,6 @@
     "edge_config_recorded": "71e0e5d28b4ca83b"
    },
    "profile_selection": {
-    "client": null,
     "listener": "lan-dns",
     "reason": null
    },
@@ -1716,7 +1682,6 @@
     "edge_config_recorded": "71e0e5d28b4ca83b"
    },
    "profile_selection": {
-    "client": null,
     "listener": "lan-dns",
     "reason": null
    },
@@ -1819,7 +1784,6 @@
     "edge_config_recorded": "71e0e5d28b4ca83b"
    },
    "profile_selection": {
-    "client": null,
     "listener": "lan-dns",
     "reason": null
    },
@@ -1928,7 +1892,6 @@
     "edge_config_recorded": "71e0e5d28b4ca83b"
    },
    "profile_selection": {
-    "client": null,
     "listener": "lan-dns",
     "reason": null
    },
@@ -2043,7 +2006,6 @@
     "edge_config_recorded": "71e0e5d28b4ca83b"
    },
    "profile_selection": {
-    "client": null,
     "listener": "lan-dns",
     "reason": null
    },
@@ -2144,7 +2106,6 @@
     "edge_config_recorded": "71e0e5d28b4ca83b"
    },
    "profile_selection": {
-    "client": null,
     "listener": "lan-dns",
     "reason": null
    },
@@ -2222,10 +2183,8 @@
     "addresses": [
      "192.0.2.13"
     ],
-    "name": "phone",
     "ptr": null,
     "dhcp_name": null,
-    "client": "phone",
     "edge": "e-5fe9fbe4",
     "last_seen": "2026-11-25T01:18:20.978000Z",
     "queries": 1
@@ -2237,10 +2196,8 @@
     "addresses": [
      "192.0.2.12"
     ],
-    "name": null,
     "ptr": null,
     "dhcp_name": null,
-    "client": null,
     "edge": "e-5fe9fbe4",
     "last_seen": "2026-11-25T01:18:20.878000Z",
     "queries": 1
@@ -2254,10 +2211,8 @@
     "addresses": [
      "192.0.2.11"
     ],
-    "name": null,
     "ptr": null,
     "dhcp_name": null,
-    "client": null,
     "edge": "e-5fe9fbe4",
     "last_seen": "2026-11-25T01:18:20.778000Z",
     "queries": 1
@@ -2271,10 +2226,8 @@
     "addresses": [
      "192.0.2.10"
     ],
-    "name": "tablet",
     "ptr": null,
     "dhcp_name": null,
-    "client": "tablet",
     "edge": "e-5fe9fbe4",
     "last_seen": "2026-11-25T01:18:20.278000Z",
     "queries": 8
@@ -2288,10 +2241,8 @@
     "addresses": [
      "192.0.2.10"
     ],
-    "name": "tablet",
     "ptr": null,
     "dhcp_name": null,
-    "client": "tablet",
     "edge": "e-5fe9fbe4",
     "last_seen": "2026-11-25T01:18:18.278000Z",
     "queries": 1
@@ -2305,10 +2256,8 @@
     "addresses": [
      "192.0.2.11"
     ],
-    "name": null,
     "ptr": null,
     "dhcp_name": null,
-    "client": null,
     "edge": "e-5fe9fbe4",
     "last_seen": "2026-11-25T01:18:14.278000Z",
     "queries": 2
@@ -14858,7 +14807,6 @@
     "edge_config_recorded": "71e0e5d28b4ca83b"
    },
    "profile_selection": {
-    "client": null,
     "listener": "lan-dns",
     "reason": null
    },
@@ -26632,8 +26580,7 @@
        "min": "6.0.17"
       }
      ]
-    },
-    "default_profile": "default"
+    }
    },
    "version": "521d34322ebd643a",
    "release_keys": [
@@ -26746,8 +26693,7 @@
       "min": "6.0.17"
      }
     ]
-   },
-   "default_profile": "default"
+   }
   },
   "version": "521d34322ebd643a",
   "release_keys": [
@@ -26869,8 +26815,7 @@
       "min": "6.0.17"
      }
     ]
-   },
-   "default_profile": "default"
+   }
   },
   "version": "521d34322ebd643a",
   "release_keys": [
@@ -26975,8 +26920,7 @@
       "min": "6.0.17"
      }
     ]
-   },
-   "default_profile": "default"
+   }
   },
   "version": "521d34322ebd643a",
   "release_keys": [
@@ -27095,8 +27039,7 @@
       "min": "6.0.17"
      }
     ]
-   },
-   "default_profile": "default"
+   }
   },
   "version": "521d34322ebd643a",
   "release_keys": [
@@ -28750,8 +28693,7 @@
       "min": "6.0.17"
      }
     ]
-   },
-   "default_profile": "default"
+   }
   },
   "version": "9ca5feff8391d5e2",
   "release_keys": [

@@ -38,7 +38,6 @@ const VOCABULARIES: [string, Record<string, T.Term>][] = [
   ["OnFull", T.FW_ON_FULL],
   ["BlockResponseType", T.BLOCK_RESPONSE],
   ["PolicyOption", T.POLICY_OPTION],
-  ["Platform", T.PLATFORM],
   ["PrivateReverse", T.PRIVATE_REVERSE],
   ["ResponseChecks", T.RESPONSE_CHECKS],
   ["ListenerProto", T.LISTENER_PROTO],

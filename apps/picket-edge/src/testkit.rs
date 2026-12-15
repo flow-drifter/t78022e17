@@ -1,0 +1,113 @@
+//! A simulated UniFi LAN, so the whole edge runs on any host (`picket-test-edge`): one network on
+//! the loopback link, whose clients are the loopback addresses, and a controller that lists it.
+//! Only the kernel's interface and neighbour tables are stood in for; profiles still come from a
+//! UniFi assignment.
+
+use std::net::IpAddr;
+
+use picket_api::unifi::{Assignment, NetworkAssignment};
+use picket_unifi::testkit::{KEY, Server, Site};
+use serde_json::{Value, json};
+
+use crate::assignment::{Held, Paired};
+use crate::dns::interfaces::{Interfaces, Table};
+use crate::edge::Edge;
+use crate::neighbours::{Mac, Neighbours};
+use crate::service::Tuning;
+
+/// The loopback link: the index a datagram's ingress names.
+pub const LINK: u32 = 1;
+/// The controller generation a simulated config names.
+pub const GENERATION: &str = "lan";
+/// The network's controller id.
+pub const NETWORK: &str = "lan";
+/// Its gateway addresses and prefixes: every other loopback address is a client.
+pub const SUBNETS: [&str; 2] = ["127.255.255.254/8", "::3/126"];
+/// The MAC client `ip` has: `02:00:00:MM:00:NN` for `127.0.M.N`, another for `::1`.
+pub fn mac(ip: IpAddr) -> Mac {
+    match ip {
+        IpAddr::V4(v4) => [0x02, 0, 0, v4.octets()[2], 0, v4.octets()[3]],
+        IpAddr::V6(v6) => [0x02, 0, 0, 6, 0, v6.octets()[15]],
+    }
+}
+
+/// Puts the edge on the simulated LAN, its clients `127.0.0.1` to `127.0.1.255` and `::1`.
+/// Storage is the data directory alone.
+pub fn simulate(t: &mut Tuning) {
+    let mut table = Table::default();
+    table.names.insert(LINK, "lo".into());
+    for net in SUBNETS.iter().filter_map(|s| s.parse::<ipnet::IpNet>().ok()) {
+        table.addrs.insert(net.addr(), LINK);
+        table.nets.push((net, LINK));
+    }
+    t.interfaces = Some(Interfaces::simulated(table));
+    let neighbours = Neighbours::new();
+    let clients = (1..512u16).map(|n| {
+        let [m, n] = n.to_be_bytes();
+        IpAddr::from([127, 0, m, n])
+    });
+    let entries: Vec<_> = clients
+        .chain([IpAddr::from(std::net::Ipv6Addr::LOCALHOST)])
+        .map(|ip| (ip, mac(ip), LINK))
+        .collect();
+    neighbours.replace_on(&entries);
+    t.neighbours = Some(neighbours);
+    t.storage.cold_in_data_dir = true;
+}
+
+/// A controller with one site, whose one network has `subnets`: an IPv4 one, then any IPv6 one,
+/// each the gateway's address and prefix ([`SUBNETS`] for the simulated LAN).
+pub async fn controller(subnets: &[&str]) -> Server {
+    let mut lan = json!({"_id": NETWORK, "name": "LAN", "purpose": "corporate", "enabled": true,
+        "ip_subnet": subnets.first()});
+    if let Some(v6) = subnets.get(1) {
+        lan["ipv6_interface_type"] = "static".into();
+        lan["ipv6_subnet"] = (*v6).into();
+    }
+    let site = Site {
+        id: "site".into(),
+        name: "default".into(),
+        role: "admin".into(),
+        networks: vec![lan],
+        ..Default::default()
+    };
+    Server::start(vec![site], std::time::Duration::ZERO).await
+}
+
+/// What core needs to connect an edge to `controller` and to assign its network a profile.
+pub fn connection(controller: &Server) -> Value {
+    json!({"url": controller.url(), "api_key": KEY, "network": NETWORK,
+        "pin_sha256": controller.leaf_sha256.map(|b| format!("{b:02x}")).concat()})
+}
+
+/// The LAN's assignment: every client gets `profile`, and may name `additional` ones.
+pub fn assignment(profile: &str, additional: Vec<String>) -> Assignment {
+    Assignment {
+        site: "default".into(),
+        generation: GENERATION.into(),
+        adoption_known: true,
+        networks: vec![NetworkAssignment {
+            id: NETWORK.into(),
+            subnets: SUBNETS.map(Into::into).to_vec(),
+            profile: Some(profile.into()),
+            additional,
+            ..Default::default()
+        }],
+        ..Default::default()
+    }
+}
+
+/// Applies `a` for a day beside config `config`, as if core had leased it: for an edge without
+/// core.
+pub fn hold(edge: &Edge, a: Assignment, config: &str) {
+    let now = picket_api::time::Timestamp::now().as_second();
+    edge.assignment.store(Some(Held {
+        lease: picket_api::unifi::AssignmentLease {
+            id: "simulated".into(),
+            observed_at: now,
+            expires_at: now.saturating_add(86_400),
+        },
+        assignment: std::sync::Arc::new(a),
+        paired: Paired::with(config),
+    }));
+}

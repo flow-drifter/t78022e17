@@ -153,10 +153,9 @@ export const SETTINGS: SettingDef[] = [
 
 /**
  * Settings core stores that this page shows without a control: what changing them means is
- * decided elsewhere. The LAN CA's zones make a new root (the LAN CA page); the default profile is
- * an assignment (Devices).
+ * decided elsewhere. The LAN CA's zones make a new root (the LAN CA page).
  */
-export const MANAGED_KEYS = ["lanca.zones", "default_profile"] as const;
+export const MANAGED_KEYS = ["lanca.zones"] as const;
 
 export const SETTING: Record<string, SettingDef> = Object.fromEntries(SETTINGS.map((s) => [s.key, s]));
 

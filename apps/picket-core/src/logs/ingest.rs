@@ -1134,15 +1134,10 @@ pub fn event_row(edge: &str, q: decode::Query) -> EventRow {
     // record keeps no waterfall: nothing shows it (decision record 0043).
     let trace = q.us.trace.take();
     let trace_json = if transition_only { None } else { json_opt(&trace) };
-    // Integrated replay needs the key and tags. The network and duplicate MAC are only
-    // for the query log. Standalone replay uses the original device name.
+    // Replay needs the key and tags; the device, network and duplicate MAC are only for the
+    // query log.
     let who = asker_of(&q);
     let device = |v: Option<String>| v.filter(|_| !transition_only);
-    let integrated = q.assignment.is_some()
-        || q.refusal.is_some()
-        || q.mac.is_some()
-        || q.network.is_some()
-        || !q.ctags.is_empty();
     let r = q.reason.as_ref();
     EventRow {
         edge_id: edge.to_string(),
@@ -1154,7 +1149,7 @@ pub fn event_row(edge: &str, q: decode::Query) -> EventRow {
         listener: q.listener.clone(),
         proto: enum_str(&q.proto),
         client_ip: q.source_addr.clone(),
-        device: who.device.filter(|_| !transition_only || !integrated),
+        device: device(who.device),
         profile: q.profile.clone(),
         qname: q.qname.clone(),
         qtype: q.qtype.clone(),
@@ -1199,7 +1194,7 @@ pub fn event_row(edge: &str, q: decode::Query) -> EventRow {
 }
 
 /// Who asked, as the `events` row of `q` keeps it: its source address and device name, how the
-/// edge chose its profile, and an integrated edge's evidence, each checked here (a value that
+/// edge chose its profile, and an edge's evidence, each checked here (a value that
 /// isn't one is left out). Nothing is added from elsewhere.
 pub fn asker_of(q: &picket_api::logs::QueryRecord) -> crate::lookups::answered::Asker {
     crate::lookups::answered::Asker {

@@ -9,7 +9,7 @@ import { ConfirmImpact, ImpactNote, type Consumer } from "@/components/patterns/
 import { OutcomeNote, useOutcome } from "@/components/patterns/outcome";
 import { IdSelect } from "@/components/patterns/select";
 import { SettingField, type Provenance } from "@/components/patterns/setting-field";
-import { Mono, SafeText } from "@/components/patterns/text";
+import { Mono } from "@/components/patterns/text";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Input } from "@/components/ui/input";
@@ -25,19 +25,17 @@ import type { EdgeDef, EdgeStatusView, EdgeView, ListenerDef, ResolvedView } fro
 import { QueryView } from "@/components/patterns/states";
 import { useQuery } from "@tanstack/react-query";
 import { schemaDefault } from "@/lib/provenance";
-import { FW_MODE, PLATFORM, label, options } from "@/lib/terms";
+import { FW_MODE, options } from "@/lib/terms";
 import { endFollow, followEffects, type Follow } from "@/features/rollout/follow";
 import { followConfigChange, useEdgeStatuses } from "@/features/rollout/rollout";
-import { Choice } from "@/features/network/choice";
 import { inventorySignature } from "@/features/network/freshness";
 import { SettingsInterfaceCheck } from "@/features/network/interface-inventory";
 import { InterfacePicker, type InterfaceSource } from "@/features/network/interface-picker";
 import { inventoryOf, isInterfaceName } from "@/features/network/inventory";
 import { UnitInput, rangeText, wholeNumber } from "@/features/network/unit-input";
-import { KEY_RE, overlayDefault, verdictTotal } from "./facts";
+import { KEY_RE, verdictTotal } from "./facts";
 import { edgeFollowKey } from "./search";
 
-type Platform = NonNullable<EdgeView["platform"]>;
 type FwMode = "enforce" | "monitor" | "off";
 const MAX_INTERFACES_PER_SETTING = 64; // picket_api::edge_limits::FIREWALL_INTERFACES
 const TOO_MANY_INTERFACES = `Choose at most ${MAX_INTERFACES_PER_SETTING} interfaces.`;
@@ -45,6 +43,7 @@ const TOO_MANY_INTERFACES = `Choose at most ${MAX_INTERFACES_PER_SETTING} interf
 /** A number setting: its range as core checks it, and its unit. Keyed by core's field path. */
 const NUMBERS = {
   bundle_budget_mib: { min: 16, max: 65_536, unit: "MiB" },
+  overlay_budget_mib: { min: 1, max: 4096, unit: "MiB" },
   verdict_budget_mib: { min: 1, max: 4096, unit: "MiB" },
   "firewall.ack_wait_ms": { min: 0, max: 2000, unit: "ms" },
   "cache.size_mib": { min: 1, max: 1024, unit: "MiB" },
@@ -65,11 +64,8 @@ const NUMBER_FIELDS = Object.keys(NUMBERS) as NumberField[];
 type EdgeValues = Record<NumberField, string> & {
   name: string;
   key: string;
-  platform: Platform;
   auto_update: boolean;
   "logging.query_waterfall": boolean;
-  /** Empty: the platform's own default. */
-  overlay_budget_mib: string;
   "firewall.interfaces": { name: string; mode: FwMode }[];
   networks: NonNullable<EdgeDef["unifi"]>["networks"];
   gateway: NonNullable<EdgeDef["unifi"]>["gateway"];
@@ -82,8 +78,8 @@ type EdgeValues = Record<NumberField, string> & {
   $overrides: string[];
 };
 
-/** The settings an edge inherits (#71): from the release's defaults, the overlay budget from its platform. */
-export const INHERITED_FIELDS = [...NUMBER_FIELDS, "auto_update", "overlay_budget_mib", "logging.query_waterfall", "logging.ssd_spool_max_mib"] as const;
+/** The settings an edge inherits (#71) from the release's defaults. */
+export const INHERITED_FIELDS = [...NUMBER_FIELDS, "auto_update", "logging.query_waterfall", "logging.ssd_spool_max_mib"] as const;
 type InheritedField = (typeof INHERITED_FIELDS)[number];
 const isInherited = (k: string): k is InheritedField => (INHERITED_FIELDS as readonly string[]).includes(k);
 
@@ -96,20 +92,16 @@ export function edgeOverridesOf(stored: unknown): string[] {
   }).sort((a, b) => a.localeCompare(b));
 }
 
-/** What the edge inherits at a path (core's `inherited`), the overlay budget from the draft's platform. */
-function inheritedAt(view: Pick<ResolvedView, "inherited"> | undefined, path: InheritedField, platform: Platform): unknown {
+/** What the edge inherits at a path (core's `inherited`). */
+function inheritedAt(view: Pick<ResolvedView, "inherited"> | undefined, path: InheritedField): unknown {
   let cur: unknown = view?.inherited;
   for (const k of path.split(".")) cur = cur !== null && typeof cur === "object" ? (cur as Record<string, unknown>)[k] : undefined;
-  // The platform's budget as core states it (its preset layer); this release's numbers only while
-  // core's view is not read.
-  if (path === "overlay_budget_mib") return typeof cur === "number" ? cur : overlayDefault(platform);
   return cur === undefined ? schemaDefault("EdgeDef", path) : cur;
 }
 
 /** The text a field shows for an inherited value. */
-function inheritedText(view: Pick<ResolvedView, "inherited"> | undefined, path: InheritedField, platform: Platform): string | boolean {
-  if (path === "overlay_budget_mib") return "";
-  const x = inheritedAt(view, path, platform);
+function inheritedText(view: Pick<ResolvedView, "inherited"> | undefined, path: InheritedField): string | boolean {
+  const x = inheritedAt(view, path);
   if (path === "auto_update" || path === "logging.query_waterfall") return x === true;
   return typeof x === "number" ? String(x) : "";
 }
@@ -120,7 +112,6 @@ const PATHS: Partial<Record<keyof EdgeValues, string>> = { redirect: "unifi.redi
 const LABELS: Record<string, string> = {
   name: "Name",
   key: "Key fingerprint",
-  platform: "Platform",
   auto_update: "Software updates",
   bundle_budget_mib: "Memory for bundles",
   overlay_budget_mib: "Memory for recent changes",
@@ -152,20 +143,15 @@ const num = (path: NumberField, v: unknown): string => {
   return typeof d === "number" || typeof d === "string" ? String(d) : "";
 };
 
-function valuesOf(e: EdgeView, overrides: readonly string[] = [], stored?: unknown): EdgeValues {
-  // Set here to the platform's budget (`null`): the field stays empty, and a save keeps the null,
-  // although what the edge runs with is the platform's number.
-  const budgetNull = stored !== null && typeof stored === "object" && (stored as Record<string, unknown>).overlay_budget_mib === null;
+function valuesOf(e: EdgeView, overrides: readonly string[] = []): EdgeValues {
   return {
     $overrides: [...overrides].sort((a, b) => a.localeCompare(b)),
     name: e.name ?? "",
     key: e.key ?? "",
-    platform: e.platform ?? "unifi",
     auto_update: e.auto_update ?? true,
     "logging.query_waterfall": e.logging?.query_waterfall ?? false,
     bundle_budget_mib: num("bundle_budget_mib", e.bundle_budget_mib),
-    // Empty while inherited: the field shows the draft's platform's budget as its placeholder.
-    overlay_budget_mib: overrides.includes("overlay_budget_mib") && !budgetNull && typeof e.overlay_budget_mib === "number" ? String(e.overlay_budget_mib) : "",
+    overlay_budget_mib: num("overlay_budget_mib", e.overlay_budget_mib),
     verdict_budget_mib: num("verdict_budget_mib", e.verdict_budget_mib),
     "firewall.interfaces": (e.firewall?.interfaces ?? []).map((i) => ({ name: i.name ?? "", mode: i.mode ?? "monitor" })),
     "firewall.ack_wait_ms": num("firewall.ack_wait_ms", e.firewall?.ack_wait_ms),
@@ -202,14 +188,13 @@ export function validateEdge(v: EdgeValues, edge: string, listeners: ListenerDef
     const r = NUMBERS[f];
     if (wholeNumber(v[f], r.min, r.max) === null) out[f] = rangeText(r.min, r.max, r.unit);
   }
-  if (v.overlay_budget_mib.trim() !== "" && wholeNumber(v.overlay_budget_mib, 1, 4096) === null) out.overlay_budget_mib = `${rangeText(1, 4096, "MiB")} Leave it empty for the platform's default.`;
   if (v["logging.ssd_spool_max_mib"].trim() !== "" && wholeNumber(v["logging.ssd_spool_max_mib"], 1, 1_048_576) === null) out["logging.ssd_spool_max_mib"] = `${rangeText(1, 1_048_576, "MiB")} Leave it empty for no limit.`;
   const names = v["firewall.interfaces"].map((i) => i.name);
   const bad = names.filter((n) => !isInterfaceName(n));
   if (names.length > MAX_INTERFACES_PER_SETTING) out["firewall.interfaces"] = TOO_MANY_INTERFACES;
   else if (bad.length > 0) out["firewall.interfaces"] = `Not an interface name: ${bad.join(", ")}. A name has 1 to 15 characters without spaces, / or :.`;
   else if (new Set(names).size !== names.length) out["firewall.interfaces"] = "An interface is listed twice.";
-  if (v.platform === "unifi" && v.redirect) {
+  if (v.redirect) {
     const on = v["unifi.redirect.interfaces"];
     const wrong = on.filter((n) => !isInterfaceName(n));
     if (names.length === 0) out["unifi.redirect"] = "The check is made by the edge's firewall helper, which runs only when the destination firewall covers a network. Add a network above (its mode can be Off), or turn the check off.";
@@ -222,22 +207,20 @@ export function validateEdge(v: EdgeValues, edge: string, listeners: ListenerDef
 }
 
 /**
- * What a save sends (#71): the edge's intent. Its identity, platform and host fields (the
+ * What a save sends (#71): the edge's intent. Its identity and host fields (the
  * networks and interfaces it covers, the redirect check), and the settings it sets here only, so
- * what it leaves out keeps following the release's defaults and its platform's, and saving an
+ * what it leaves out keeps following the release's defaults, and saving an
  * unrelated edit never turns an inherited value into an override.
  */
 function bodyOf(v: EdgeValues): EdgeDef {
   const body: Record<string, unknown> = {
     name: v.name.trim(),
     key: v.key.trim(),
-    platform: v.platform,
     firewall: { interfaces: v["firewall.interfaces"] },
-    // The redirect check exists on UniFi only; on another platform it is not sent.
     unifi: {
       ...(v.networks?.length ? { networks: v.networks } : {}),
       ...(v.gateway ? { gateway: v.gateway } : {}),
-      redirect: v.platform === "unifi" && v.redirect ? { interfaces: v["unifi.redirect.interfaces"], ipv6: v.redirect_ipv6 } : null,
+      redirect: v.redirect ? { interfaces: v["unifi.redirect.interfaces"], ipv6: v.redirect_ipv6 } : null,
     },
   };
   for (const f of v.$overrides.filter(isInherited)) {
@@ -251,8 +234,6 @@ function bodyOf(v: EdgeValues): EdgeDef {
 /** The value a save sends for a setting set here. */
 function overrideValue(v: EdgeValues, f: InheritedField): unknown {
   if (f === "auto_update" || f === "logging.query_waterfall") return v[f];
-  // Set here but empty: an explicit null, the platform's budget (it round-trips as stored).
-  if (f === "overlay_budget_mib") return v[f].trim() === "" ? null : wholeNumber(v[f], 1, 4096);
   if (f === "logging.ssd_spool_max_mib") return v[f].trim() === "" ? null : wholeNumber(v[f], 1, 1_048_576);
   return wholeNumber(v[f], NUMBERS[f].min, NUMBERS[f].max) ?? 0;
 }
@@ -262,14 +243,12 @@ const withUnit = (n: number, unit: string) => `${n.toLocaleString("en-US")} ${un
 /**
  * Where an edge setting's value comes from (#71): Set here when the edge's intent sets it (core's
  * `stored`, kept in `$overrides`), even when that equals what it inherits, with what Reset brings
- * back; otherwise From preset (the overlay budget, from the platform) or Default. The log
+ * back; otherwise Default. The log
  * retention is managed from Settings and has no provenance here.
  */
-export function edgeProvenance(path: InheritedField, v: Pick<EdgeValues, "$overrides" | "platform">, view: Pick<ResolvedView, "inherited"> | undefined): Provenance | undefined {
-  const platformDefault = `The ${label(PLATFORM, v.platform)} default`;
-  if (!v.$overrides.includes(path)) return path === "overlay_budget_mib" ? { source: "preset", preset: label(PLATFORM, v.platform), id: v.platform } : { source: "default" };
-  const x = inheritedAt(view, path, v.platform);
-  if (path === "overlay_budget_mib") return { source: "override", inherited: withUnit(Number(x), "MiB"), inheritedFrom: platformDefault };
+export function edgeProvenance(path: InheritedField, v: Pick<EdgeValues, "$overrides">, view: Pick<ResolvedView, "inherited"> | undefined): Provenance | undefined {
+  if (!v.$overrides.includes(path)) return { source: "default" };
+  const x = inheritedAt(view, path);
   if (path === "logging.ssd_spool_max_mib") return { source: "override", inherited: typeof x === "number" ? withUnit(x, "MiB") : "no limit beyond the SSD's free space" };
   if (path === "auto_update" || path === "logging.query_waterfall") return { source: "override", inherited: x === true ? "on" : "off" };
   return { source: "override", inherited: typeof x === "number" ? withUnit(x, NUMBERS[path].unit) : undefined };
@@ -296,11 +275,11 @@ export function withoutUnchangedUnifi(ancestor: EdgeDef, mine: EdgeDef, stored: 
 
 /** An edge's intent as "Save mine over it" merges it (features/lists/inherit.ts `mergeIntents`). */
 export const EDGE_LAYERS = {
-  managed: ["id", "name", "key", "platform", "created_at", "unifi"],
-  sent: ["name", "key", "platform", "unifi"],
-  // The UniFi redirect exists on UniFi only and needs the edge's firewall interfaces: the
-  // platform, the redirect and the firewall are taken from one side, or asked about.
-  together: ["platform", "unifi", "firewall"],
+  managed: ["id", "name", "key", "created_at", "unifi"],
+  sent: ["name", "key", "unifi"],
+  // The redirect needs the edge's firewall interfaces: both are taken from one side, or asked
+  // about.
+  together: ["unifi", "firewall"],
   presetGives: () => false,
 } as const;
 
@@ -326,16 +305,6 @@ class KeptOpen extends Error {
   constructor() {
     super("Nothing was saved. Your changes are still in the form, and what was changed elsewhere is still in place.");
   }
-}
-
-/** `POST edge-drafts/resolve` for a platform: what an edge on it inherits, while the draft's platform is not the saved one's. */
-function useDraftPlatformView(platform: Platform, enabled: boolean) {
-  return useQuery({
-    queryKey: ["edge-draft", platform],
-    queryFn: ({ signal }) => unwrap(client.POST("/api/ui/v1/edge-drafts/resolve", { body: { platform }, signal })),
-    enabled,
-    staleTime: Infinity,
-  });
 }
 
 /** Live defaults for the edge form (#71): what Reset brings back, and marking a change as set here. */
@@ -364,7 +333,7 @@ function GroupError({ form, name }: { form: FormApi<EdgeValues>; name: string })
 }
 
 /** A setting a closed section can name. */
-type NoteField = NumberField | "overlay_budget_mib" | "logging.ssd_spool_max_mib" | "logging.query_waterfall";
+type NoteField = NumberField | "logging.ssd_spool_max_mib" | "logging.query_waterfall";
 
 /**
  * The settings of a section set here (#71), for its collapsed summary ("Set here: …"): each with
@@ -376,14 +345,13 @@ function changed(v: EdgeValues, fields: NoteField[], view: Pick<ResolvedView, "i
     if (f === "logging.query_waterfall") return v[f] ? "On" : "Off";
     if (Object.hasOwn(NUMBERS, f)) return withUnit(Number(v[f]) || 0, NUMBERS[f as NumberField].unit);
     if (v[f] !== "") return `${v[f]} MiB`;
-    // Set here to null: the overlay budget is then the platform's, as core states it; the SSD
-    // spool has no limit of its own.
-    return f === "overlay_budget_mib" ? `${String(inheritedAt(view, "overlay_budget_mib", v.platform))} MiB, the default on ${label(PLATFORM, v.platform)}` : "no limit";
+    // The SSD spool set here to null has no limit of its own.
+    return "no limit";
   };
   const asInherited = (f: NoteField) => {
-    const x = inheritedAt(view, f, v.platform);
+    const x = inheritedAt(view, f);
     if (f === "logging.query_waterfall") return v[f] === (x === true);
-    if (f === "overlay_budget_mib" || f === "logging.ssd_spool_max_mib") return v[f] !== "" && Number(v[f]) === x;
+    if (f === "logging.ssd_spool_max_mib") return v[f] !== "" && Number(v[f]) === x;
     return v[f].trim() !== "" && Number(v[f]) === x;
   };
   return fields.filter((f) => v.$overrides.includes(f)).map((f) => ({ label: LABELS[f] ?? f, value: asInherited(f) ? `${words(f)}, the same as it would inherit` : words(f) }));
@@ -393,7 +361,7 @@ const errorsIn = (form: FormApi<EdgeValues>, prefix: string) => Object.keys(form
 
 /** Check both interface settings together, then show each picker its own result. */
 function useSettingsInterfaceCheck(id: string, v: EdgeValues, firewallNames: string[], status: EdgeStatusView | undefined, enabled: boolean) {
-  const redirectNames = v.platform === "unifi" && v.redirect ? v["unifi.redirect.interfaces"] : [];
+  const redirectNames = v.redirect ? v["unifi.redirect.interfaces"] : [];
   const checkable = [firewallNames, redirectNames].filter((names) => names.length <= MAX_INTERFACES_PER_SETTING).flat();
   const check = useEdgeInterfaceCheck(id, checkable, inventorySignature(status), enabled);
   const inventory = inventoryOf(status);
@@ -409,7 +377,6 @@ function edgeImpact(v: EdgeValues, edge: EdgeView) {
   const enforcing = fw.filter((i) => i.mode === "enforce").map((i) => i.name);
   return [
     v.key.trim() !== (edge.key ?? "") && "The machine that holds the old key can no longer connect as this edge; the one that holds the new key can.",
-    v.platform !== edge.platform && `The platform changes to ${label(PLATFORM, v.platform)}: ${v.platform === "unifi" ? "the UniFi options apply" : "the UniFi options no longer apply, and the port-53 redirect check is removed"}.`,
     enforcing.length > 0 && `On ${enforcing.join(", ")} devices whose profile uses the destination firewall can connect only to addresses a DNS answer gave them.`,
     fw.length === 0 && (edge.firewall?.interfaces ?? []).length > 0 && "The destination firewall is no longer in effect on any network of this edge.",
     "The edge gets the change with its next configuration; an offline edge follows when it reconnects. This page then shows whether it applied it.",
@@ -418,7 +385,7 @@ function edgeImpact(v: EdgeValues, edge: EdgeView) {
 
 /**
  * An edge's settings: who it is, what its destination firewall covers, and its budgets and
- * limits. Sections for UniFi are shown on UniFi only. Saving is followed to the edge with the
+ * limits. Saving is followed to the edge with the
  * shared rollout chain; deleting says which listeners lose this edge.
  */
 export function EdgeSettings(props: Readonly<{ edge: EdgeView; status: EdgeStatusView | undefined; statusLoading?: boolean; active: boolean; guard: ReturnType<typeof usePageDraftGuard>; onDeleted: () => void }>) {
@@ -475,7 +442,6 @@ function consumersOf(id: string, listeners: ListenerDef[] | undefined): Consumer
 
 /** What deleting an edge does, asked before it is done. */
 function DeleteEdgeConfirm({ edge, open, onOpenChange, listeners, assigned, onConfirm }: Readonly<{ edge: EdgeView; open: boolean; onOpenChange: (o: boolean) => void; listeners: { data?: unknown; error: unknown }; assigned: Consumer[]; onConfirm: () => void }>) {
-  const integrated = !!useEdgeUnifi(edge.id ?? "");
   return (
     <ConfirmImpact
       open={open}
@@ -483,9 +449,7 @@ function DeleteEdgeConfirm({ edge, open, onOpenChange, listeners, assigned, onCo
       title={`Delete the edge ${edge.name || (edge.id ?? "")}?`}
       effect={[
         "Core forgets its key, so the machine can no longer connect or receive changes. Core removes it from every assigned listener.",
-        integrated
-          ? "Disconnect its UniFi controller first (the edge’s UniFi tab). The running edge will then refuse DNS when its assignment expires. Check Networks for outstanding redirect cleanup before stopping the edge."
-          : "The running edge keeps answering from its last configuration.",
+        "The running edge refuses DNS once its assignment expires.",
         edge.unifi?.networks?.some((p) => p.redirect === "manage")
           ? "Managed redirects can still send DNS to this edge. Turn them off and verify removal in UniFi first."
           : "",
@@ -502,7 +466,7 @@ function DeleteEdgeConfirm({ edge, open, onOpenChange, listeners, assigned, onCo
 /** The key of an edge's resolved view (#71): under the edges' key, so a save that reads the edges again reads it too. */
 export const edgeResolvedKey = (id: string) => [...qk.edges, id, "resolved"] as const;
 
-/** `GET edges/{id}/resolved`: the edge's intent, what it inherits from the defaults and its platform, and where each setting comes from. */
+/** `GET edges/{id}/resolved`: the edge's intent, what it inherits from the defaults, and where each setting comes from. */
 export function useEdgeResolved(id: string) {
   return useQuery({
     queryKey: edgeResolvedKey(id),
@@ -550,7 +514,7 @@ function EdgeSettingsForm({ edge, view, status, statusLoading, active, guard, on
   const remove = useEdgeMutation(() => unwrap(client.DELETE("/api/ui/v1/edges/{id}", { params: { path: { id } } })), { removes: true });
   const out = useOutcome();
   const [deleting, setDeleting] = React.useState(false);
-  const start = React.useMemo(() => valuesOf(current, edgeOverridesOf(view.stored), view.stored), [current, view]);
+  const start = React.useMemo(() => valuesOf(current, edgeOverridesOf(view.stored)), [current, view]);
   const raw = useFormState<EdgeValues, Snapshot>({
     initial: start,
     // What the draft was started from: the edge and core's view of it. A save reads core's view
@@ -559,15 +523,7 @@ function EdgeSettingsForm({ edge, view, status, statusLoading, active, guard, on
     // elsewhere, one that only sets a value equal to its default included, is asked about instead
     // of written over.
     source: snapshot,
-    validate: (v) => {
-      const errors = validateEdge(v, id, listeners.data);
-      if (v.networks?.length && v.platform !== edge.platform) {
-        errors.platform = "Turn off redirection and destination access in Networks before moving these policies to another platform.";
-      } else if (v.gateway && v.platform !== edge.platform) {
-        errors.platform = "Clear gateway destination settings before switching the platform.";
-      }
-      return errors;
-    },
+    validate: (v) => validateEdge(v, id, listeners.data),
     paths: PATHS,
     save: async (v, { overwrite, base }) => {
       const key = edgeFollowKey(id);
@@ -596,7 +552,7 @@ function EdgeSettingsForm({ edge, view, status, statusLoading, active, guard, on
         // changed there is a change made elsewhere. An edge stored without `unifi` keeps it out
         // of the comparison while the draft did not change it.
         const theirs = withFirewallInterfaces(now.stored);
-        const [ancestor, mineBody] = withoutUnchangedUnifi(bodyOf(valuesOf(from.edge, edgeOverridesOf(from.view.stored), from.view.stored)), mine, from.view.stored);
+        const [ancestor, mineBody] = withoutUnchangedUnifi(bodyOf(valuesOf(from.edge, edgeOverridesOf(from.view.stored))), mine, from.view.stored);
         const overlap = overlapsOf(ancestor, mineBody, theirs, EDGE_LAYERS);
         const signature = overlap.map((p): [string, string] => [p, JSON.stringify({ theirs: at(theirs, p), mine: at(mineBody, p) })]);
         if (signature.some(([p, sig]) => confirmed.get(p) !== sig)) {
@@ -634,26 +590,19 @@ function EdgeSettingsForm({ edge, view, status, statusLoading, active, guard, on
     ...raw,
     set: (field, value) => {
       raw.set(field, value);
-      // An emptied overlay budget goes back to the platform's.
-      mark(field, !(field === "overlay_budget_mib" && value === ""));
+      mark(field, true);
     },
   };
-  // What the draft's platform gives: core's view of this edge while it keeps its platform, core's
-  // view of a draft on another one once it is changed (its preset layer, the overlay budget).
-  const savedPlatform = view.chain.find((l) => l.layer === "preset")?.id ?? edge.platform;
-  const draftView = useDraftPlatformView(raw.values.platform, raw.values.platform !== savedPlatform);
-  const platformView = raw.values.platform === savedPlatform ? view : (draftView.data ?? undefined);
   const live: EdgeLive = {
-    view: platformView,
+    view,
     reset: (path) => {
-      raw.set(path, inheritedText(platformView, path, raw.values.platform));
+      raw.set(path, inheritedText(view, path));
       mark(path, false);
     },
   };
   const v = form.values;
-  const unifi = v.platform === "unifi";
-  // Integrated: the edge has its own UniFi controller (its UniFi tab).
-  const integrated = !!useEdgeUnifi(id);
+  // Its own UniFi controller is connected (its UniFi tab).
+  const connected = !!useEdgeUnifi(id);
   const [clearPolicies, setClearPolicies] = React.useState(false);
   const fw = v["firewall.interfaces"];
   const firewallNames = fw.map((i) => i.name);
@@ -693,20 +642,9 @@ function EdgeSettingsForm({ edge, view, status, statusLoading, active, guard, on
           <Field label="Name" required help="How the edge is shown in lists, alerts and the query log's scope." {...form.field("name")}>
             {(control) => <Input {...control} value={v.name} onChange={(e) => form.set("name", e.target.value)} autoComplete="off" className="max-w-md" />}
           </Field>
-          <Choice<Platform>
-            legend="Platform"
-            help="What the edge runs on. It decides which settings apply and some defaults."
-            options={[
-              { value: "unifi", label: label(PLATFORM, "unifi"), help: "A UniFi gateway. Adds the check of the gateway's port-53 redirect." },
-              { value: "debian", label: label(PLATFORM, "debian"), help: "A Debian server or virtual machine." },
-            ]}
-            value={v.platform}
-            onChange={(p) => form.set("platform", p)}
-            field={form.field("platform")}
-          />
           <p className="text-small">
-            {integrated ? "Integrated: this edge reads its own UniFi controller." : "Standalone: this edge has no UniFi controller."}{" "}
-            Connect or disconnect the controller on the edge’s{" "}
+            {connected ? "This edge reads its own UniFi controller." : "This edge refuses DNS until its UniFi controller is connected."}{" "}
+            Set the controller on the edge’s{" "}
             <Link to="/edges/$edgeId" params={{ edgeId: id }} search={{ tab: "unifi" }} className="underline underline-offset-2">UniFi tab</Link>.
           </p>
           {!!v.networks?.length && <div>
@@ -714,7 +652,7 @@ function EdgeSettingsForm({ edge, view, status, statusLoading, active, guard, on
             <ConfirmImpact
               open={clearPolicies} onOpenChange={setClearPolicies}
               title="Clear all network policies for this edge?"
-              effect="Saving removes DNS redirection and destination settings. Picket will request cleanup of managed redirects. If the controller is disconnected, check UniFi and remove leftover redirects before stopping the edge. UniFi blocks remain in place."
+              effect="Saving removes DNS redirection and destination settings. Picket will request cleanup of managed redirects. If the controller can’t be reached, check UniFi and remove leftover redirects before stopping the edge. UniFi blocks remain in place."
               consumers={{ state: "known", items: v.networks.map((p) => ({ kind: "Network", label: p.network })) }}
               none="No network policies." confirmLabel="Clear network policies" destructive
               onConfirm={() => { form.set("networks", []); setClearPolicies(false); }}
@@ -724,11 +662,6 @@ function EdgeSettingsForm({ edge, view, status, statusLoading, active, guard, on
             <p>Gateway destination mode · {v.gateway.mode ?? "off"}. Clearing these settings turns it off and removes the additional protected destinations and management checks when saved. UniFi blocks remain in place.</p>
             <Button type="button" variant="outline" onClick={() => form.set("gateway", undefined)}>Clear gateway settings</Button>
           </div>}
-          {status?.hello?.platform && status.hello.platform !== v.platform && (
-            <output className="text-small text-attention-foreground">
-              The edge itself reports the platform <SafeText mono>{status.hello.platform}</SafeText>.
-            </output>
-          )}
           <SettingField
             label="Software updates"
             help="Whether the edge installs a new Picket release by itself when core offers one. When off, the update waits for the Install button on this page."
@@ -749,14 +682,14 @@ function EdgeSettingsForm({ edge, view, status, statusLoading, active, guard, on
           title="Destination firewall"
           description="Enforce opens destinations from eligible DNS answers. Monitor counts misses without opening destinations. Switching to Monitor or Off leaves any UniFi block in place."
         >
-          {integrated && (
+          {connected && (
             <p className="text-small">
               Manage DNS redirection and destination access per network in{" "}
               <Link to="/networks" search={{ edge: id }} className="underline underline-offset-2">Networks</Link>.
-              Verify removal of managed redirects before disconnecting the controller or stopping this edge.
+              Verify removal of managed redirects before stopping this edge.
             </p>
           )}
-          {(!integrated || fw.length > 0) && <Field
+          {(!connected || fw.length > 0) && <Field
             label={LABELS["firewall.interfaces"]}
             help="The interfaces of those networks on the edge, for example br0. Each has its own mode below."
             {...form.field("firewall.interfaces")}
@@ -785,12 +718,10 @@ function EdgeSettingsForm({ edge, view, status, statusLoading, active, guard, on
               </ul>
             </fieldset>
           )}
-          {unifi && (
-            <p className="text-small text-muted-foreground">
-              Set permanent exceptions in UniFi. They do not bypass DNS interception or strict firewall confirmation.
-              With strict confirmation enabled, an unconfirmed entry can cause SERVFAIL even if UniFi permits the connection.
-            </p>
-          )}
+          <p className="text-small text-muted-foreground">
+            Set permanent exceptions in UniFi. They do not bypass DNS interception or strict firewall confirmation.
+            With strict confirmation enabled, an unconfirmed entry can cause SERVFAIL even if UniFi permits the connection.
+          </p>
           <NumberSetting
             form={form}
             name="firewall.ack_wait_ms"
@@ -799,7 +730,7 @@ function EdgeSettingsForm({ edge, view, status, statusLoading, active, guard, on
           />
         </FormSection>
 
-        <When applies={unifi && (!integrated || v.redirect)}>
+        <When applies={!connected || v.redirect}>
           <FormSection title="Port-53 redirect check" description="A UniFi gateway can send every device's plain DNS traffic to this edge, whatever DNS server the device was told to use. Picket does not make that rule; it checks that all TCP and UDP port-53 traffic on the networks it covers (IPv6 only when that is on) is redirected to the DNS listener's port, at the address the listener is bound to or, for a listener bound to all addresses, at one of the gateway's own addresses, and reports when it can't verify that, for example when an earlier NAT rule sends some of it elsewhere.">
             <div className="grid gap-1.5">
               <div className="flex items-start gap-2.5">
@@ -840,16 +771,7 @@ function EdgeSettingsForm({ edge, view, status, statusLoading, active, guard, on
 
         <FormSection title="Memory" advanced inherits description="How much of the edge's memory Picket's data may take." notes={budgetNotes} errors={errorsIn(form, "bundle_budget_mib") + errorsIn(form, "overlay_budget_mib") + errorsIn(form, "verdict_budget_mib")} warning={over ? `Lookup providers checked before answering may take ${total} MiB, above the ${budget} MiB planned here.` : null}>
           <NumberSetting form={form} name="bundle_budget_mib" live={live} help="The most memory the edge uses for the bundles it holds in memory. A bundle version that would pass it is not applied on this edge: the edge keeps the version it had and reports the failure." />
-          <SettingField
-            label={LABELS.overlay_budget_mib ?? "Overlay budget"}
-            help="The most memory for what changed in bundles and lookup verdicts since their last full version."
-            provenance={edgeProvenance("overlay_budget_mib", v, live.view)}
-            onReset={() => live.reset("overlay_budget_mib")}
-            effective={v.overlay_budget_mib.trim() === "" ? `${String(inheritedAt(live.view, "overlay_budget_mib", v.platform))} MiB, the default on ${label(PLATFORM, v.platform)}.` : undefined}
-            {...form.field("overlay_budget_mib")}
-          >
-            {(control) => <UnitInput {...control} value={v.overlay_budget_mib} onChange={(x) => form.set("overlay_budget_mib", x)} unit="MiB" placeholder={String(inheritedAt(live.view, "overlay_budget_mib", v.platform))} />}
-          </SettingField>
+          <NumberSetting form={form} name="overlay_budget_mib" live={live} help="The most memory for what changed in bundles and lookup verdicts since their last full version." />
           <NumberSetting
             form={form}
             name="verdict_budget_mib"

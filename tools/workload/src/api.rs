@@ -206,18 +206,6 @@ impl Core {
         Ok(())
     }
 
-    /// Merges `patch` into an entity (read, merge the top-level keys, write).
-    pub async fn patch_entity(&self, kind: &str, id: &str, patch: Value) -> Result<()> {
-        let mut cur = self.get(&format!("/{kind}/{id}")).await?;
-        if let (Some(c), Some(p)) = (cur.as_object_mut(), patch.as_object()) {
-            for (k, v) in p {
-                c.insert(k.clone(), v.clone());
-            }
-        }
-        self.send(Method::PUT, &format!("/{kind}/{id}"), &cur).await?;
-        Ok(())
-    }
-
     /// A manual feed in `format` (`plain` names match their subdomains too).
     pub async fn manual_feed(&self, id: &str, format: &str, category: &str) -> Result<()> {
         let mut body = json!({"id": id, "name": id, "format": format, "category": category});

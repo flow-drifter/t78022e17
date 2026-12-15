@@ -344,7 +344,6 @@ mod tests {
         let t = super::super::model::Table::parse(&text).unwrap();
         let w = super::super::plan::Want {
             family: super::super::Family::V4,
-            platform: super::super::Platform::Debian,
             interfaces: &[],
             dns6: &[],
             disabled: false,

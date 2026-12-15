@@ -382,7 +382,7 @@ pub fn attribute(env: &Env<'_>, cold: &cold::Access<'_>, r: &Rec) -> anyhow::Res
         fx.unavailable = gone;
         return Ok(Some(fx));
     }
-    let client = ClientCtx::of(env.c, Some(&cfg), r)?;
+    let client = ClientCtx::of(env.c, r)?;
     let qtype = r.qtype_num();
     let response_phase = reason.step == 5;
     // The values: the query name, and for a response-phase block the answer's. A value is

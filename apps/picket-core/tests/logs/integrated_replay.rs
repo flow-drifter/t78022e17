@@ -1,6 +1,6 @@
-//! Replay of an integrated edge's records (#729): `$client` is the MAC the edge verified and
+//! Replay of records with their own identity (#729): `$client` is the MAC the edge verified and
 //! `$ctag` the tags the assignment the record names gave it, from the record itself or that exact
-//! assignment; never a standalone client entry's, and unknown where the record keeps neither.
+//! assignment; unknown where the record keeps neither.
 
 use crate::common;
 
@@ -38,26 +38,8 @@ async fn keep_assignment(s: &Setup, a: &Assignment) -> String {
     id
 }
 
-/// Re-renders and returns the config id once it holds client `name`.
-async fn publish_with_client(s: &Setup, name: &str) -> String {
-    s.c.state.edges.publisher.render(&s.c.state, None).await.unwrap();
-    let mut id = String::new();
-    wait(&format!("a config with client {name}"), || {
-        let cur = s.c.state.edges.publisher.current(&s.edge.id);
-        let ok = cur
-            .as_ref()
-            .is_some_and(|p| p.config.clients.iter().any(|c| c.name == name));
-        if let Some(p) = &cur {
-            id = p.config_id.clone();
-        }
-        async move { ok }
-    })
-    .await;
-    id
-}
-
-/// Makes `r` an integrated edge's record from `mac` under `assignment`, its `$ctag` values
-/// `ctags`. Its `device` stays `tablet`, a standalone client entry's name.
+/// Makes `r` a record from `mac` under `assignment`, its `$ctag` values
+/// `ctags`. Its `device` stays `tablet`.
 fn integrated(r: &mut Value, mac: &str, assignment: &str, ctags: &[String]) {
     r["mac"] = json!(mac);
     r["network"] = json!("lan");
@@ -83,9 +65,8 @@ fn would_blocks(s: &Setup, at: Timestamp) -> Vec<(i64, String)> {
         .collect()
 }
 
-/// A trial bundle's `$ctag` and `$client` rules are replayed for an integrated edge's records
-/// with the tags and MAC each record was served with, a later rename or a standalone client entry
-/// of the same name changing nothing; tags a record may have cut come from the exact assignment
+/// A trial bundle's `$ctag` and `$client` rules are replayed with the tags and MAC each record was
+/// served with; tags a record may have cut come from the exact assignment
 /// it names, and without it the rule is left unchecked rather than guessed.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn trial_replays_each_integrated_record_with_its_own_client_and_tags() {
@@ -97,17 +78,7 @@ async fn trial_replays_each_integrated_record_with_its_own_client_and_tags() {
     )
     .await;
     build(&s.c, "trial-b").await.expect("trial head");
-    // A standalone client entry named as the records' device (`tablet`), tagged `kids`: an
-    // integrated record never takes its tags.
-    put_entity(
-        &s.c,
-        "clients",
-        "tablet",
-        json!({"name": "tablet", "source_ips": ["192.0.2.10/32"], "tags": ["kids"]}),
-    )
-    .await;
-    let config = publish_with_client(&s, "tablet").await;
-    let versions = json!({"config": short(&config), "bundles": {"b1": short(&s.b1)}});
+    let versions = json!({"config": short(&s.config), "bundles": {"b1": short(&s.b1)}});
 
     // The assignment the records name: MAC1 has the sixteen tags and `kids`, so a record keeping
     // sixteen of them cut `kids`.
@@ -144,8 +115,6 @@ async fn trial_replays_each_integrated_record_with_its_own_client_and_tags() {
         r
     };
     let kids = vec!["kids".to_string()];
-    let mut standalone = s.q("b-i", 7, now, "kids.example", "allow", Value::Null);
-    standalone["versions"] = versions.clone();
     // A proven local gateway has an address key and mapped tags, but no ingress MAC.
     let mut gateway = s.q("b-i", 8, now, "kids.example", "allow", Value::Null);
     gateway["versions"] = versions.clone();
@@ -158,7 +127,7 @@ async fn trial_replays_each_integrated_record_with_its_own_client_and_tags() {
     s.post(vec![
         // 1: tagged `kids` when it was served.
         rec(1, "kids.example", MAC1, &kept, &kids),
-        // 2: no tags, though a standalone client entry of its device's name has `kids`.
+        // 2: no tags.
         rec(2, "kids.example", MAC2, &kept, &[]),
         // 3, 4: `$client` is the verified MAC.
         rec(3, "mac.example", MAC1, &kept, &[]),
@@ -167,8 +136,6 @@ async fn trial_replays_each_integrated_record_with_its_own_client_and_tags() {
         rec(5, "kids.example", MAC1, &kept, &sixteen()),
         // 6: the same where core no longer has the assignment: unknown, unchecked.
         rec(6, "kids.example", MAC1, &gone, &sixteen()),
-        // 7: a standalone edge's record still takes its client entry's tags.
-        standalone,
         gateway,
         rec(9, "mac.example", MAC1, &gone, &sixteen()),
     ])
@@ -181,7 +148,6 @@ async fn trial_replays_each_integrated_record_with_its_own_client_and_tags() {
             (1, "kids.example".to_string()),
             (3, "mac.example".to_string()),
             (5, "kids.example".to_string()),
-            (7, "kids.example".to_string()),
             (8, "kids.example".to_string()),
             (9, "mac.example".to_string()),
         ],
@@ -189,7 +155,7 @@ async fn trial_replays_each_integrated_record_with_its_own_client_and_tags() {
     );
 }
 
-/// Attribution of an integrated edge's block replays its `$ctag` rule with the record's tags and
+/// Attribution of a block replays its `$ctag` rule with the record's tags and
 /// passes the self-check; where the record cut its tags and core no longer has the assignment it
 /// names, the attribution is unavailable instead of a mismatch.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

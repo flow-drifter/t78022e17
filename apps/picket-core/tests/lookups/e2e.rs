@@ -40,7 +40,6 @@ fn dirs() -> Dirs {
 
 fn tuning(d: &Dirs) -> Tuning {
     let mut t = Tuning {
-        platform: Some(picket_edge::paths::HostPlatform::Debian),
         clock: Some(picket_edge::clock::Clock::fixed(true)),
         update_result: Some(d.result.clone()),
         service: Some(false),
@@ -48,6 +47,7 @@ fn tuning(d: &Dirs) -> Tuning {
         import_every: Duration::from_millis(200),
         ..Default::default()
     };
+    picket_edge::testkit::simulate(&mut t);
     t.session.heartbeat = Duration::from_millis(300);
     t.session.backoff_min = Duration::from_millis(50);
     t.session.backoff_max = Duration::from_millis(300);
@@ -528,6 +528,11 @@ async fn a_txt_query_first_never_holds_back_the_lookup_of_the_a() {
         })
         .await,
         "the edge runs the default profile's checks with its listener up"
+    );
+    let _controller = common::unifi::assign_simulated(&c, &id, "default").await;
+    assert!(
+        eventually(|| async { edge.assignment.held().is_some() }).await,
+        "the edge holds its assignment"
     );
     let addr = edge.dns.listeners.local_addrs("lan-dns")[0];
     assert!(

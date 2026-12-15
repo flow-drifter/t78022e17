@@ -43,7 +43,7 @@ impl Activator for DnsActivator {
                 reason,
             };
         }
-        if let Err(reason) = crate::gateway::loops::check(edge, &t.config.policy, &t.config_version) {
+        if let Err(reason) = crate::gateway::loops::check(edge, &t.config.policy) {
             return crate::gateway::loops::activation_failure(&t.config.policy, reason);
         }
         if !t.config.bundles.is_empty() || !t.config.verdict_sets.is_empty() {

@@ -256,7 +256,7 @@ jobs:
           sudo env DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=300 update -qq
           sudo env DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=300 install -y --no-install-recommends minisign b3sum
 
-      - name: D. Install on the debian platform
+      - name: D. Install on a host set up as a UniFi gateway
         env:
           PICKET_PACKAGES_REQUIRE_SIGNATURE: '1'
         run: scripts/check-packages.sh edge-install
@@ -330,7 +330,7 @@ jobs:
       - name: A (arm64). Assemble edge release and core .deb
         run: scripts/check-packages.sh assemble-edge
 
-      - name: D (arm64). Install on the debian platform, readiness and DNS filtering
+      - name: D (arm64). Install on a host set up as a UniFi gateway, readiness and DNS filtering
         env:
           PICKET_PACKAGES_EDGE_DNS: '1'
           PICKET_PACKAGES_REQUIRE_SIGNATURE: '1'

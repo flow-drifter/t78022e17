@@ -27,7 +27,7 @@ members = ["."]
 
 [dependencies]
 libfuzzer-sys = "0.4"
-picket-edge = { path = "../../apps/picket-edge" }
+picket-edge = { path = "../../apps/picket-edge", features = ["testkit"] }
 picket-api = { path = "../../crates/picket-api" }
 picket-wire = { path = "../../crates/picket-wire" }
 picket-bundle = { path = "../../crates/picket-bundle" }

@@ -24,13 +24,13 @@ const WAN: &str = "UBIOS_LAN_WAN_USER";
 
 fn tuning(d: &Dirs, socket: PathBuf) -> Tuning {
     let mut t = Tuning {
-        platform: Some(picket_edge::paths::HostPlatform::Debian),
         clock: Some(picket_edge::clock::Clock::fixed(true)),
         update_result: Some(d.data.join("no-update-result.json")),
         service: Some(false),
         firmware_file: d.data.join("no-such-version-file"),
         ..Default::default()
     };
+    picket_edge::testkit::simulate(&mut t);
     t.session.heartbeat = Duration::from_millis(300);
     t.session.backoff_min = Duration::from_millis(50);
     t.session.backoff_max = Duration::from_millis(300);
@@ -56,9 +56,9 @@ fn ok_upstream() -> impl Fn(&Msg, &[u8]) -> Act + Send + Sync + 'static {
 
 fn config(up: &FakeUpstream, interfaces: Value) -> Value {
     json!({
-        "edge": {"id": "e-01", "name": "test-edge", "platform": "unifi"},
+        "edge": {"id": "e-01", "name": "test-edge"},
         "listeners": [{"id": "lan-dns", "proto": "dns", "bind": "127.0.0.1:0"}],
-        "default_profile": "default",
+        "lan": "default",
         "profiles": {"default": {"upstream_group": "g", "ttl": {"min": 0, "max": 300},
             "firewall": {"add_entries": true, "granularity": "per_device", "grace_s": 120}}},
         "upstreams": {"up1": plain_upstream(up, "udp")},
@@ -88,7 +88,7 @@ async fn try_start(d: &Dirs, t: Tuning) -> anyhow::Result<Running> {
 async fn live(r: &Running, id: &str) {
     let edge = Arc::clone(&r.edge);
     assert!(
-        wait_until(T, || edge.active().object_id.as_deref() == Some(id)
+        wait_until(T, || crate::support::live(&edge, id)
             && !edge.dns.listeners.local_addrs("lan-dns").is_empty())
         .await,
         "config live"

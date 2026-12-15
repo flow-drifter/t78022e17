@@ -1,6 +1,6 @@
-//! An integrated edge's UniFi controller worker (#729).
+//! The edge's UniFi controller worker (#729).
 //!
-//! An edge whose config carries `unifi.controller` is integrated: it has its own controller,
+//! The edge's config carries `unifi.controller` once it is connected: it has its own controller,
 //! with a single site, and holds its API key (resolved from its secrets envelope, never stored
 //! elsewhere). One task makes every request, reads and core's writes alike, one at a time;
 //! nothing on the DNS path waits on it.
@@ -37,7 +37,7 @@
 //!   `applied.controller_nat`, each rule Picket created to `applied.controller_nat_rules`. A
 //!   rule is removed only when core asks for it by marker, and only once proven Picket's.
 //! - **Conditions:** `unifi_controller`, keyed by the last read's error code, until a complete
-//!   read; `unifi_nat`, keyed by each NAT state that needs attention.
+//!   read (`read_only` while the key's role permits no writes); `unifi_nat`, keyed by each NAT state that needs attention.
 
 pub mod client;
 pub mod hints;
@@ -204,7 +204,7 @@ fn failed(e: ControllerError) -> WriteResult {
 
 /// Whether `authority` lets the edge write to the controller of `cfg`.
 fn granted(cfg: &ControllerConfig, authority: Option<&ControllerAuthority>) -> bool {
-    cfg.writes && authority.is_some_and(|a| a.writes && a.generation == cfg.generation)
+    authority.is_some_and(|a| a.generation == cfg.generation)
 }
 
 /// Whether the edge may still write to the controller `built` names, checked right before each
@@ -227,7 +227,7 @@ async fn confirmed_requests(
     built: &ControllerConfig,
     write: Option<&ControllerWrite>,
 ) -> Result<ControllerRequests, ControllerError> {
-    let refused = |m: &str| ControllerError::new(code::WRITES_DISABLED, m);
+    let refused = |m: &str| ControllerError::new(code::NOT_GRANTED, m);
     let now = current_requests(edge).await?;
     let active = edge.active();
     let same = active
@@ -559,7 +559,7 @@ impl Worker {
     /// One pass: config, triggers, writes, then a read when one is due.
     pub async fn step(&mut self) {
         let cfg = self.config();
-        let integrated = cfg.is_some();
+        let connected = cfg.is_some();
         if let Err(e) = self.sync_client(cfg) {
             self.client = None;
             self.built = None;
@@ -568,7 +568,7 @@ impl Worker {
             self.set_condition(Some(&e));
             return;
         }
-        if !integrated {
+        if !connected {
             self.set_condition(None);
             self.edge.controller.unresolved.store(false, Relaxed);
             // Core keeps every rule Picket created and shows what is left to clean up; this
@@ -657,7 +657,6 @@ impl Worker {
         };
         let ctx = nat::Context {
             site: last.site.as_ref().map(|s| s.name.clone()),
-            writes: granted(&cfg, req.authority.as_ref()),
             role: last.capabilities.role,
             generation: cfg.generation.clone(),
             now: jiff::Timestamp::now().as_second(),
@@ -711,7 +710,6 @@ impl Worker {
                 NatState::Accepted => "unverified",
                 NatState::Missing => "missing",
                 NatState::ReadOnly => "read_only",
-                NatState::WritesDisabled => "writes_disabled",
                 NatState::Unsupported => "unsupported",
                 NatState::Verified | NatState::Present | NatState::NoTarget => continue,
             };
@@ -797,17 +795,11 @@ impl Worker {
             }
             // Core's grant names another controller, or none (its requests can run ahead of the
             // config, or behind it): wait as for another generation.
-            let authority = req.authority.as_ref();
-            if authority.is_none_or(|a| a.generation != cfg.generation) {
+            if !granted(&cfg, req.authority.as_ref()) {
                 continue;
             }
-            // Gates first, with nothing sent: Picket's switch, then the key's role.
-            let gate = if !granted(&cfg, authority) {
-                Some(ControllerError::new(
-                    code::WRITES_DISABLED,
-                    "writes are off for this controller",
-                ))
-            } else if let Err(e) = write::check(w) {
+            // Gates first, with nothing sent: the write itself, then the key's role.
+            let gate = if let Err(e) = write::check(w) {
                 Some(e)
             } else {
                 match &self.last {
@@ -1006,7 +998,14 @@ impl Worker {
         if !inv.complete {
             batches.clear();
         }
-        self.set_condition(inv.error.as_ref());
+        // A key that can only read keeps the profiles working, but Picket can't do its part.
+        let read_only = (inv.complete && inv.capabilities.role != Role::Admin).then(|| {
+            ControllerError::new(
+                code::READ_ONLY,
+                "the API key's role doesn't permit writes; Picket needs an admin's key",
+            )
+        });
+        self.set_condition(inv.error.as_ref().or(read_only.as_ref()));
         if inv.complete {
             self.remember_devices(&inv);
             self.reverify(&inv).await;

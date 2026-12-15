@@ -8,7 +8,7 @@ import { edgeIntentView } from "../src/test/local-core";
 import { demoRetentionH } from "./system";
 import { diagLog } from "./diagnostics";
 import { createHash, X509Certificate } from "node:crypto";
-import type { EdgeDef, ListenerDef } from "../src/api/types";
+import type { ListenerDef } from "../src/api/types";
 import { hex, iso, type DemoState } from "./seed";
 import { clashNote } from "../src/features/network/addresses";
 import { bindConflict } from "../src/test/listener-core";
@@ -305,21 +305,19 @@ function conditions(id: string, now: number): Rec[] {
 function withReports(s: DemoState, id: string, status: Rec, now: number): Rec {
   const n = network(s);
   const online = status.online === true;
-  const platform = s.edges.find((e) => e.def.id === id)?.def.platform ?? "unifi";
   const since = now - (id === "e-home" ? 9 * 24 * HOUR : 2 * 24 * HOUR);
   const hello = {
     addr: `${ADDR[id] ?? "192.0.2.1"}:50000`,
     allowed_binds: ALLOWED[id] ?? ["*"],
-    arch: platform === "unifi" ? "aarch64" : "x86_64",
+    arch: "aarch64",
     at: iso(since),
     boot: hex(`boot:${id}`, 12),
     edge_version: RUNNING[id] ?? OFFERED,
-    firmware: platform === "unifi" ? "4.1.13" : null,
+    firmware: "4.1.13",
     firmware_changed_at: null,
-    kernel: platform === "unifi" ? "5.15.72" : "6.1.0-28",
-    mem_total: platform === "unifi" ? 3_000_000_000 : 2_000_000_000,
-    os: platform === "unifi" ? "UniFi OS" : "Debian 12",
-    platform,
+    kernel: "5.15.72",
+    mem_total: 3_000_000_000,
+    os: "UniFi OS",
     starts: 1,
     updates_enabled: true,
   };
@@ -579,11 +577,11 @@ export function withNetwork(inner: Inner, publish: (s: DemoState, now: number) =
       const [p] = n.pending.splice(i, 1);
       if (method === "DELETE") return ok({});
       if (method === "POST" && seg[3] === "approve") {
-        const def = body as { name?: string; platform?: EdgeDef["platform"] };
+        const def = body as { name?: string };
         const id = `e-${hex(p.key, 8)}`;
-        // Core stores what the approval names and nothing else (#71): every setting inherits, from
-        // the defaults and the platform (Debian's overlay budget), and no interface is covered yet.
-        const intent = { id, name: def.name ?? "", platform: def.platform ?? "unifi", key: p.key };
+        // Core stores what the approval names and nothing else (#71): every setting inherits
+        // from the defaults, and no interface is covered yet.
+        const intent = { id, name: def.name ?? "", key: p.key };
         intents(s, "edges").set(id, intent);
         const runs = edgeIntentView(intent, demoRetentionH(s)).effective as Record<string, unknown>;
         s.edges.push({ def: { ...runs, created_at: iso(now), listeners: [], status: { conditions: [], edge: id, last_seen: null, online: false, alert_after_s: 300, offline_since: null } } as (typeof s.edges)[number]["def"], online: false, lastSeen: 0 });

@@ -16,11 +16,11 @@ export type Outcome =
   | { state: "failed"; text: string; error: unknown; at: number };
 
 export interface OutcomeLabels<T> {
-  /** While it runs: "Saving the default profile…". */
+  /** While it runs: "Saving the profile…". */
   doing: string;
-  /** When it worked: "Default profile saved". */
+  /** When it worked: "Profile saved". */
   done: string | ((result: T) => string);
-  /** When it did not, before core's reason: "The default profile was not saved". */
+  /** When it did not, before core's reason: "The profile was not saved". */
   failed: string;
 }
 

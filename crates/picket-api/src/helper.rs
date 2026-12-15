@@ -210,8 +210,8 @@ pub struct InterfaceMode {
 #[serde(default)]
 pub struct ApplyRequest {
     pub interfaces: Vec<InterfaceMode>,
-    /// The port-53 checks: one per listener target and IPv6 choice (a standalone edge's
-    /// `unifi.redirect`, or an integrated edge's networks). An interface is in at most one.
+    /// The port-53 checks: one per listener target and IPv6 choice (`unifi.redirect`, or the
+    /// edge's networks). An interface is in at most one.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub redirect: Vec<RedirectCheck>,
 }

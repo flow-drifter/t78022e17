@@ -1,18 +1,15 @@
 import { assignmentReason } from "@/features/unifi/reasons";
-// A query record against today's configuration (DESIGN §6.11): which profile the client list
-// gives the source now, and what is known to have changed since the request. Core does not serve
-// this yet (API-NEEDS A-17), so both panels say what they compare with and how far they can see;
-// neither says the outcome would differ. "With today's lists" answers that for the deciding bundle.
-import type * as React from "react";
+// How a query record's profile was chosen, and what is known to have changed since the request
+// (DESIGN §6.11). Neither panel says the outcome would differ: "With today's lists" answers that
+// for the deciding bundle.
 import { Link } from "@tanstack/react-router";
-import { Explain, Facts, Panel } from "@/components/patterns/page";
+import { Facts, Panel } from "@/components/patterns/page";
 import { SafeText } from "@/components/patterns/text";
-import { useBundleStatuses, useEntities, useSettings } from "@/api/queries";
-import type { BundleStatus, ClientDef, ConfigChange, LookupProviderDef, ProfileDef } from "@/api/types";
+import { useBundleStatuses, useEntities } from "@/api/queries";
+import type { BundleStatus, ConfigChange, LookupProviderDef, ProfileDef } from "@/api/types";
 import { useNewestChanges } from "@/features/profiles/data";
 import { effectiveScope } from "@/features/profiles/model";
 import { formatTime } from "@/lib/format";
-import { chooseProfile, type PassedOver } from "./chooser";
 import type { LogDetail } from "./evidence";
 
 const link = "underline underline-offset-2";
@@ -62,19 +59,8 @@ export function profileChangesSince(changes: ConfigChange[], profile: string, ts
   };
 }
 
-/** Why an entry that names the source gave it no profile, after "names this source and". */
-function passedWords(x: PassedOver): React.ReactNode {
-  if (x.why === "no_profile") return "sets no profile.";
-  return (
-    <>
-      sets the profile <SafeText mono>{x.profile ?? ""}</SafeText>, which {x.why === "profile_missing" ? "does not exist." : "does not admit it."}
-    </>
-  );
-}
-
 /** Replay must explain the edge's choice at query time even if the device has moved. */
 export function WhyProfile({ r }: { r: LogDetail }) {
-  if (!r.assignment && !r.refusal) return <StandaloneProfile r={r} />;
   const reason = r.refusal ?? r.selected;
   return (
     <Panel title="DNS assignment at query time">
@@ -87,99 +73,6 @@ export function WhyProfile({ r }: { r: LogDetail }) {
         ["Device key", <SafeText key="device-key" mono>{r.device_key ?? "Not recorded"}</SafeText>],
         ["Policy tags ($ctag)", <><SafeText>{r.ctags.join(", ") || (r.ctags_complete ? "None" : "Unknown")}</SafeText>{!r.ctags_complete && " (incomplete)"}</>],
       ]} />
-    </Panel>
-  );
-}
-
-type CurrentChoice = ReturnType<typeof chooseProfile>;
-
-function defaultReason(now: CurrentChoice) {
-  if (now.defaultPassedOver === "not_admitted") return "The default profile does not admit it.";
-  if (now.defaultPassedOver === "profile_missing") return "The default profile does not exist.";
-  return now.passedOver.length > 0
-    ? "No client entry that names it gives it a profile, and no default profile is set."
-    : "No client entry names it, and no default profile is set.";
-}
-
-function currentChoice(now: CurrentChoice) {
-  if (now.dependsOnMac) return (
-    <span>
-      Depends on the device&apos;s MAC, which the record does not hold. The profile <SafeText mono>{now.dependsOnMac.profile}</SafeText> admits some of the MACs of the client entry{" "}
-      <SafeText mono>{now.dependsOnMac.entry}</SafeText>.
-    </span>
-  );
-  if (!now.profileId) return <span>No profile: the edge refuses queries from this source. {defaultReason(now)}</span>;
-  return <span><SafeText>{now.profileId}</SafeText>{choiceSource(now)}</span>;
-}
-
-function choiceSource({ through, passedOver }: CurrentChoice) {
-  if (through.kind === "mac_entry") return <>, through the client entry <SafeText mono>{through.entry}</SafeText> (it lists the device&apos;s MAC)</>;
-  if (through.kind === "range_entry") return <>, through the client entry <SafeText mono>{through.entry}</SafeText> (its source range <SafeText mono>{through.range}</SafeText> holds the address)</>;
-  return passedOver.length > 0
-    ? ", the default profile: no client entry that names this source gives it a profile"
-    : ", the default profile: no client entry names this source";
-}
-
-function recordedDevice(device: LogDetail["device"], entry: ClientDef | undefined, ready: boolean) {
-  if (!device) return "Not identified: only the source address is known";
-  let note = "";
-  if (entry) note = " (a client entry of that name exists now)";
-  else if (ready) note = " (no client entry has that name now: it is a MAC, or the entry was renamed or removed)";
-  return <span><SafeText>{device}</SafeText>{note}</span>;
-}
-
-function StandaloneProfile({ r }: { r: LogDetail }) {
-  const clients = useEntities("clients");
-  const profiles = useEntities("profiles");
-  const settings = useSettings();
-  if (!r.profile) return null;
-  const ready = clients.data && profiles.data && settings.data;
-  const failed = clients.error || profiles.error || settings.error;
-  const notReadyText = failed ? "could not be read" : "reading…";
-  const entryByName: ClientDef | undefined = r.device ? clients.data?.find((c) => c.name === r.device) : undefined;
-  const now = ready ? chooseProfile({ deviceKey: r.device_key, device: r.device, address: r.source_addr }, clients.data, profiles.data, settings.data.settings.default_profile ?? null) : null;
-  const same = now?.profileId === r.profile;
-  const encrypted = r.proto === "doh" || r.proto === "dot";
-  return (
-    <Panel title="Why this profile" description="The edge chose the profile when it answered, from the device and the client list it had then. It does not report which entry it used; this compares with the client list as it is now, in the order the edge uses: the entry that lists the device's MAC, then the entries whose source ranges hold the address (the most specific first), then the default profile.">
-      <Facts
-        items={[
-          [
-            "Applied then",
-            <Link to="/profiles/$profileId" params={{ profileId: r.profile }} className={link}>
-              <SafeText>{r.profile}</SafeText>
-            </Link>,
-          ],
-          [
-            "Device as the edge named it",
-            recordedDevice(r.device, entryByName, !!ready),
-          ],
-          ["Device key", <SafeText key="device-key" mono>{r.device_key ?? "Not recorded"}</SafeText>],
-          [
-            "By the client list now",
-            now ? currentChoice(now) : notReadyText,
-          ],
-        ]}
-      />
-      {ready && now && now.passedOver.length > 0 && (
-        <ul className="mt-2 space-y-0.5 text-small text-muted-foreground" aria-label="Client entries passed over">
-          {now.passedOver.map((x) => (
-            <li key={x.entry}>
-              <SafeText mono>{x.entry}</SafeText> names this source and {passedWords(x)}
-            </li>
-          ))}
-        </ul>
-      )}
-      {ready && !same && !now?.dependsOnMac && (
-        <Explain className="mt-3">
-          This differs from the profile applied then. That does not have to be a change: the client list, a profile&apos;s admitted sources or the default profile may have been edited since, and the record does not hold the device&apos;s MAC, so an
-          entry that lists MACs is found by the name the edge logged{encrypted ? "; and a device that asks over DoH or DoT can reach a profile's own address, whatever the client list says" : ""}. The device&apos;s page under{" "}
-          <Link to="/devices/$deviceKey" params={{ deviceKey: r.device ?? r.source_addr }} className={link}>
-            Devices
-          </Link>{" "}
-          shows what applies to it now.
-        </Explain>
-      )}
     </Panel>
   );
 }
@@ -269,7 +162,7 @@ export function SinceThen({ r }: { r: LogDetail }) {
             )}
           </p>
         )}
-        <p className="text-small text-muted-foreground">Not covered: the client list, the default profile, which feeds a bundle holds, forward zones and lookup providers. A change to any of them can also change what a device gets.</p>
+        <p className="text-small text-muted-foreground">Not covered: UniFi assignments, which feeds a bundle holds, forward zones and lookup providers. A change to any of them can also change what a device gets.</p>
       </div>
     </Panel>
   );

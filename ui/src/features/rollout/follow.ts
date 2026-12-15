@@ -8,7 +8,7 @@ import type { components } from "@/api/schema";
 // after `FOLLOW_MAX_MS`, whichever comes first. Events and ordinary refreshes take over after that.
 
 export interface Follow {
-  /** What was saved, for the chain's first stage: "Client entry saved". */
+  /** What was saved, for the chain's first stage: "Profile saved". */
   what: string;
   /** When it was saved (ms). A version named after this is the change's. */
   since: number;

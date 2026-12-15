@@ -62,6 +62,8 @@ pub mod storage;
 pub mod supervisor;
 pub mod sysinfo;
 pub mod systemd;
+#[cfg(feature = "testkit")]
+pub mod testkit;
 pub mod tls;
 pub mod unifi;
 pub mod update;

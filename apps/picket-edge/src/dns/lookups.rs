@@ -374,16 +374,9 @@ impl Lookups {
                 .collect(),
         ));
         let group = cfg
-            .default_profile
-            .as_ref()
-            .and_then(|d| cfg.profiles.get(d))
-            .map(|p| p.upstream_group.clone())
-            .filter(|g| cfg.upstream_groups.contains_key(g))
-            .or_else(|| {
-                cfg.upstream_groups
-                    .contains_key("cloudflare")
-                    .then(|| "cloudflare".to_owned())
-            })
+            .upstream_groups
+            .contains_key("cloudflare")
+            .then(|| "cloudflare".to_owned())
             .or_else(|| cfg.upstream_groups.keys().next().cloned());
         self.connections
             .names
@@ -586,8 +579,7 @@ mod tests {
             .map(|p| serde_json::json!({"provider": p, "timing": "before_answer"}))
             .collect();
         serde_json::from_value(serde_json::json!({
-            "edge": {"id": "e-01", "name": "t", "platform": "debian"},
-            "default_profile": "p",
+            "edge": {"id": "e-01", "name": "t"},
             "profiles": {"p": {"upstream_group": "g", "lookup_providers": atts,
                 "block_response": {"type": "nxdomain", "ttl": 10}}},
             "upstream_groups": {"g": {"upstreams": [], "strategy": "failover"}},

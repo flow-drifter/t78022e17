@@ -84,7 +84,7 @@ fn q_with(
 ) -> Value {
     let mut r = s.q(boot, seq, at, qname, decision, reason);
     r["profile"] = json!(profile);
-    r["selected"] = json!("listener_endpoint");
+    r["selected"] = json!("network_profile");
     if let Some(aid) = attempt_id {
         r["attempt_id"] = json!(aid);
     }

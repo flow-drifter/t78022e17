@@ -143,7 +143,6 @@ regex-syntax = "0.8.12"
 regex = "1.13"
 aho-corasick = "1.1"
 xxhash-rust = { version = "0.8", features = ["xxh3"] }
-prefix-trie = "0.10"
 idna = "1.1"
 icu_properties = "2.4"
 publicsuffix = "2.3"

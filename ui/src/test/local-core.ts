@@ -2,7 +2,7 @@
 // `config::profile_live` and `config::edge_live`), for the tests: core's view of a saved one
 // (`/resolved`) and of a draft (`POST profile-drafts/resolve`, `POST edge-drafts/resolve`),
 // resolved by core's rules (test/layers.ts) from core's code defaults (as its OpenAPI document
-// states them) and, for an edge, its platform's layer.
+// states them).
 //
 // A test serves profiles and edges whole, as core reads them back. Their intent is taken to be
 // what differs from what they inherit: what a form of this UI saved, which sends the settings set
@@ -13,9 +13,9 @@ import { isPlain } from "./layers";
 
 type Rec = Record<string, unknown>;
 
-const PROFILE_MANAGED = ["id", "name", "system", "admitted_sources", "allow", "block", "upstream_group", "forward_zones", "lookup_providers", "trial_bundles"];
+const PROFILE_MANAGED = ["id", "name", "system", "allow", "block", "upstream_group", "forward_zones", "lookup_providers", "trial_bundles"];
 const PROFILE_LEAVES = ["block_response", "ttl"];
-const EDGE_MANAGED = ["id", "name", "key", "platform", "created_at", "unifi"];
+const EDGE_MANAGED = ["id", "name", "key", "created_at", "unifi"];
 const EDGE_MANAGED_PATHS = [["firewall", "interfaces"], ["logging", "retention_h"]];
 
 function without(v: unknown, keys: string[]): Rec {
@@ -115,14 +115,12 @@ function edgeDefaults(): Rec {
     firewall: { ack_wait_ms: 20 },
     limits: { client_inflight: 64, client_qps: 100, max_rrset_records: 256 },
     logging: { batch_max: 1000, spool_after_s: 5, spool_max_mib: 256, ssd_spool_max_mib: null, query_waterfall: false },
-    overlay_budget_mib: null,
+    overlay_budget_mib: 16,
     verdict_budget_mib: 16,
   };
 }
 
-const platformLayer = (platform: unknown) => ({ id: platform === "debian" ? "debian" : "unifi", title: platform === "debian" ? "Debian host" : "UniFi gateway", layer: { overlay_budget_mib: platform === "debian" ? 4 : 16 } });
-
-/** The edge's own fields: identity, platform and its host's interfaces and networks. */
+/** The edge's own fields: identity and its host's interfaces and networks. */
 function edgeOwn(entity: Rec): [Rec, Rec] {
   const own: Rec = Object.fromEntries(Object.entries(entity).filter(([k]) => EDGE_MANAGED.includes(k)));
   const rest = without(entity, EDGE_MANAGED);
@@ -141,7 +139,7 @@ export function edgeIntentView(stored: Rec, retentionH: number = edgeRetentionH(
   const [own, rest] = edgeOwn(pruned(stored) as Rec);
   // The log retention is core's, whatever the intent says.
   own.logging = { ...(own.logging as Rec | undefined), retention_h: retentionH };
-  const v = view({ ...rest, id: own.id }, ["id"], [], edgeDefaults(), platformLayer(own.platform), "edge");
+  const v = view({ ...rest, id: own.id }, ["id"], [], edgeDefaults(), null, "edge");
   const merge = (x: Rec) => {
     const out: Rec = { ...x };
     for (const [k, o] of Object.entries(own)) out[k] = isPlain(o) && isPlain(out[k]) ? { ...(out[k]), ...o } : o;
@@ -149,7 +147,7 @@ export function edgeIntentView(stored: Rec, retentionH: number = edgeRetentionH(
   };
   // What it runs with has every field the definition reads: the edge's own fields it leaves out
   // are their defaults (no interface covered, no redirect check).
-  const ownDefaults: Rec = { platform: "unifi", unifi: { redirect: null }, firewall: { interfaces: [] } };
+  const ownDefaults: Rec = { unifi: { redirect: null }, firewall: { interfaces: [] } };
   const effective = merge(v.effective);
   for (const [k, d] of Object.entries(ownDefaults)) effective[k] = isPlain(d) && isPlain(effective[k]) ? { ...d, ...effective[k] } : (effective[k] ?? d);
   return { ...v, stored: merge(v.stored), effective };
@@ -158,10 +156,8 @@ export function edgeIntentView(stored: Rec, retentionH: number = edgeRetentionH(
 /** Core's view of an edge a test serves whole: its intent is what differs from what it inherits. */
 export function edgeView(entity: Rec) {
   const [own, rest] = edgeOwn(entity);
-  const inherited = { ...edgeDefaults(), overlay_budget_mib: platformLayer(own.platform).layer.overlay_budget_mib };
+  const inherited = edgeDefaults();
   const served = known(rest, inherited);
-  // An older capture's null overlay budget meant the platform's.
-  if (served.overlay_budget_mib === null) delete served.overlay_budget_mib;
   const overrides = (difference(inherited, served, []) as Rec | undefined) ?? {};
   const v = edgeIntentView({ ...own, ...overrides, ...(isPlain(own.firewall) || isPlain(overrides.firewall) ? { firewall: { ...(overrides.firewall as Rec | undefined), ...(own.firewall as Rec | undefined) } } : {}) });
   // What it runs with is what a read of it answers, less what the list adds for display.

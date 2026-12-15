@@ -118,7 +118,7 @@ describe("SchemaForm: entity schemas from the OpenAPI document", () => {
   it("edits a list of strings as tags", async () => {
     const user = userEvent.setup();
     const onValue = vi.fn();
-    render(<Harness schema={{ $ref: "#/components/schemas/ClientDef" }} root={openapiRoot} initial={{ name: "tv", macs: [], source_ips: [], tags: [] }} onValue={onValue} mode="create" />);
+    render(<Harness schema={{ type: "object", properties: { source_ips: { type: "array", items: { type: "string" } } } }} root={openapiRoot} initial={{ source_ips: [] }} onValue={onValue} mode="create" />);
     const input = screen.getByLabelText("Source ips");
     await user.type(input, "192.168.1.0/24{Enter}");
     expect(onValue).toHaveBeenLastCalledWith(expect.objectContaining({ source_ips: ["192.168.1.0/24"] }));

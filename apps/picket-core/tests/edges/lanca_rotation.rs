@@ -110,7 +110,6 @@ fn edge_dirs() -> EdgeDirs {
 
 fn edge_tuning(d: &EdgeDirs) -> Tuning {
     let mut t = Tuning {
-        platform: Some(picket_edge::paths::HostPlatform::Debian),
         clock: Some(picket_edge::clock::Clock::fixed(true)),
         update_result: Some(d.result.clone()),
         service: Some(false),
@@ -118,6 +117,7 @@ fn edge_tuning(d: &EdgeDirs) -> Tuning {
         import_every: Duration::from_millis(200),
         ..Default::default()
     };
+    picket_edge::testkit::simulate(&mut t);
     t.session.heartbeat = Duration::from_millis(300);
     t.session.backoff_min = Duration::from_millis(50);
     t.session.backoff_max = Duration::from_millis(300);

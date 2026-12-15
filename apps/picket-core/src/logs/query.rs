@@ -9,7 +9,6 @@
 //! data; the UI renders it as text only (core.md §12).
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::net::IpAddr;
 use std::time::{Instant, SystemTime};
 
 use anyhow::Result;
@@ -48,28 +47,27 @@ pub struct LogRecord {
     pub proto: String,
     /// The source address.
     pub source_addr: String,
-    /// The client's name, else the device's MAC, else null.
+    /// The device's MAC, else null.
     pub device: Option<String>,
     pub profile: Option<String>,
-    /// How the edge chose `profile`: a standalone edge's `listener_endpoint` (a DoH path or
-    /// DoT name), `client_mac`, `client_range` or `default`, or an integrated edge's
+    /// How the edge chose `profile`:
     /// `network_profile`, `group_profile`, `groups_include_network`, `device_tag`,
     /// `routed_network`, `named_network`, `named_group` or `named_tag`; null when not recorded
     /// (a record without a profile).
     pub selected: Option<String>,
-    /// Why an integrated edge refused to choose a profile (`network_unassigned`,
+    /// Why the edge refused to choose a profile (`network_unassigned`,
     /// `group_conflict`, `tag_conflict`, `device_untagged`, `pending_adoption`,
     /// `adoption_unknown`, `unknown_network`, `unresolved_identity`, `assignment_expired`,
     /// `assignment_missing`, `named_not_permitted`); null otherwise.
     pub refusal: Option<String>,
-    /// The link-layer address an integrated edge saw for the source on its ingress link.
+    /// The link-layer address the edge saw for the source on its ingress link.
     pub mac: Option<String>,
     /// The UniFi network (its controller id) the query arrived from.
     pub network: Option<String>,
     /// The UniFi assignment (its id) the profile was chosen under: the exact revision replay
     /// reads.
     pub assignment: Option<String>,
-    /// The device's edge-scoped stable key (`mac:…`, `client:…` or `addr:…`): limits,
+    /// The device's edge-scoped stable key (`mac:…` or `addr:…`): limits,
     /// temporary allows and alert grouping use it.
     pub device_key: Option<String>,
     /// The `$ctag` values the applied assignment gave the device, sorted.
@@ -200,9 +198,9 @@ pub struct LogQuery {
     pub edge: Option<String>,
     /// The client's address.
     pub source_addr: Option<String>,
-    /// A device key, as `GET devices` gives it: the client name or MAC an edge named the
-    /// client by, or its address when the edge named none (an unnamed record's key is its
-    /// address, so a named device's records are not found by its address: `source_addr` finds them).
+    /// A device key, as `GET devices` gives it: the MAC an edge saw for the client, or its
+    /// address when the edge saw none (a MAC-keyed device's records are not found by its
+    /// address: `source_addr` finds them).
     pub device: Option<String>,
     /// A query name.
     pub qname: Option<String>,
@@ -718,21 +716,18 @@ pub struct LogDetail {
     pub would_blocks: Vec<WouldBlockView>,
     /// What the record was decided with and what changed since (A-17), typed, with whole ids.
     pub context: RecordContext,
-    /// An integrated edge's record (#729): its device and where it was at the record's time,
-    /// from the UniFi topology core still keeps; null for a standalone edge's record.
+    /// Its device and where it was at the record's time, from the UniFi topology core still
+    /// keeps; null for a record without the evidence to place one.
     pub device_context: Option<crate::unifi::topology::DeviceContext>,
 }
 
 /// How the edge chose the record's profile (A-4's `selected`).
 #[derive(Clone, Debug, Default, Serialize, JsonSchema)]
 pub struct ProfileSelection {
-    /// `listener_endpoint`, `client_mac`, `client_range` or `default`; null when the record
-    /// doesn't say (an older edge).
+    /// As `LogRecord.selected`; null when the record names no profile.
     pub reason: Option<String>,
     /// The listener the query came in on.
     pub listener: String,
-    /// The client entry that names the device, when one did (the record's device is its name).
-    pub client: Option<String>,
 }
 
 /// One bundle version the record's edge held.
@@ -787,16 +782,8 @@ pub fn context(
     versions_json: &str,
 ) -> Result<RecordContext> {
     let mut policy = Policy::default();
-    // An integrated edge chose by its UniFi assignment: no client entry names the device there.
-    let mut integrated = rec.assignment.is_some()
-        || rec.refusal.is_some()
-        || rec.mac.is_some()
-        || rec.network.is_some()
-        || !rec.ctags.is_empty();
     if let Some(v) = super::replay::parse_versions(versions_json) {
-        let cfg = super::replay::load_config(core, &rec.edge, &v.config)?;
-        integrated |= cfg.as_ref().is_some_and(|c| c.unifi.controller.is_some());
-        policy.edge_config = cfg.map(|c| c.id);
+        policy.edge_config = super::replay::load_config(core, &rec.edge, &v.config)?.map(|c| c.id);
         policy.edge_config_recorded = Some(v.config.clone());
         for (bundle, bv) in &v.bundles {
             let (short, partial) = match bv {
@@ -826,17 +813,11 @@ pub fn context(
             );
         }
     }
-    let client = rec
-        .device
-        .as_deref()
-        .filter(|d| !integrated && model.clients.iter().any(|c| c.name == *d))
-        .map(str::to_string);
     let since = changes_since(core, model, rec, &policy)?;
     Ok(RecordContext {
         profile_selection: ProfileSelection {
             reason: rec.selected.clone(),
             listener: rec.listener.clone(),
-            client,
         },
         policy,
         since,
@@ -1375,7 +1356,7 @@ pub fn detail(store: &LogStore, core: &Connection, id: &str, now: &str) -> Resul
     record.ctags_complete = facts.ctags_complete;
     let model = crate::config::store::load_model(core)?;
     let context = context(core, &model, &record, &r.versions_json)?;
-    let device_context = if facts.integrated() {
+    let device_context = if facts.recorded() {
         Some(crate::unifi::topology::context_at(core, &facts, now)?)
     } else {
         None
@@ -1598,29 +1579,20 @@ pub fn top(store: &LogStore, kind: &str, scope: &Scope, limit: usize) -> Result<
 /// One device the edges have seen.
 #[derive(Clone, Debug, Serialize, JsonSchema)]
 pub struct Device {
-    /// The device's key in logs: its client name, else its MAC, else its address.
+    /// The device's key in logs: its MAC, else its address.
     pub key: String,
-    /// A MAC core currently knows for it: the key itself when it is a MAC; for a device keyed by a
-    /// client name, the first MAC of the client entry that has that name now. Null otherwise: for
-    /// a client name no entry has now, or whose entry lists no MACs (a MAC logged at its address
-    /// before may belong to another device by now), and for an address-keyed device.
+    /// The key when it is a MAC; null for an address-keyed device.
     pub mac: Option<String>,
-    /// The MACs core knows for it (lowercase, at most 16): the key when it is a MAC; for a device
-    /// keyed by a client name, the `macs` of the client entry that has that name now (none when
-    /// no entry has it or the entry lists none); for an address-keyed device, the MAC most
-    /// recently logged as the device of the address it was last seen with, by the edge that saw
-    /// it (at most one, and only a hint: that address may be shared or reused, so it is never
-    /// the device's `mac`).
+    /// The MACs core knows for it (lowercase): the key when it is a MAC; for an address-keyed
+    /// device, the MAC most recently logged as the device of the address it was last seen with,
+    /// by the edge that saw it (at most one, and only a hint: that address may be shared or
+    /// reused, so it is never the device's `mac`).
     pub macs: Vec<String>,
     /// Addresses it was seen with (most recent first, at most 32).
     pub addresses: Vec<String>,
-    /// The client entry's name when one names it.
-    pub name: Option<String>,
     /// PTR and DHCP host names: core doesn't learn them yet (null).
     pub ptr: Option<String>,
     pub dhcp_name: Option<String>,
-    /// The client entry naming the device, if any.
-    pub client: Option<String>,
     /// The edge that saw it last.
     pub edge: Option<String>,
     pub last_seen: Option<String>,
@@ -1628,8 +1600,6 @@ pub struct Device {
     pub queries: i64,
     /// Of those, the blocked ones.
     pub blocked: i64,
-    /// What the configuration gives a plain request from it now (UI need A-4).
-    pub configured: super::protection::Configured,
 }
 
 /// The filters of `GET devices` (UI need A-28).
@@ -1637,12 +1607,10 @@ pub struct Device {
 pub struct DeviceFilter {
     /// The one device with this key (`GET devices/{key}`).
     pub key: Option<String>,
-    /// Part of the key, the client name or an address (case-insensitive).
+    /// Part of the key or an address (case-insensitive).
     pub q: Option<String>,
     /// Devices whose records in the range name this profile.
     pub profile: Option<String>,
-    /// Devices the client entry with this name names now.
-    pub client: Option<String>,
     /// Records of this edge only.
     pub edge: Option<String>,
     pub from: Option<Timestamp>,
@@ -1668,44 +1636,9 @@ fn is_mac(s: &str) -> bool {
             .all(|p| p.len() == 2 && p.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
-/// MACs one device lists at most.
-const MAX_DEVICE_MACS: usize = 16;
-
-/// `GET devices`: the devices in the logged records of the retention window, with the MACs core
-/// currently knows for each (core.md §12 Clients: the private-MAC mark and "addable as a client"
-/// need the MAC). **Currently knows** means: what the record's key is (a MAC-keyed device's
-/// MAC), or what the configuration says now (a device keyed by its client name, api.md §5
-/// `device`, has the `macs` of the client entry that has that name now, which are
-/// authoritative). A MAC inferred from older records is never a client-named device's: the
-/// name→MAC mapping that put the name in those records (an entry's `macs` or `source_ips`) may be
-/// gone, and the address may have gone to another device since, so a name no entry has now, or
-/// whose entry lists no MACs, has no MAC. An address-keyed device lists the MAC last logged at
-/// its address by its edge (an address on another edge is another network) as a hint, but never
-/// takes it as its `mac`: that address may be shared or reused.
-pub fn devices(
-    store: &LogStore,
-    model: &crate::config::Model,
-    f: &DeviceFilter,
-) -> Result<(Vec<Device>, bool)> {
-    let clients = &model.clients;
-    struct Acc {
-        addrs: Vec<(String, String)>,
-        edge: Option<String>,
-        last: String,
-        /// Its newest sighting's address (on `edge`, at `last`).
-        last_addr: Option<String>,
-        n: i64,
-        blocked: i64,
-        /// Seen on an integrated edge, and on a standalone one
-        /// ([`super::protection::INTEGRATED_SQL`]).
-        integrated: bool,
-        standalone: bool,
-    }
-    let mut complete = true;
-    let hours: Vec<Timestamp> = match (f.from, f.to) {
-        (Some(a), Some(b)) => partitions_between(store, a, b)?,
-        _ => store.list()?.into_iter().map(|(h, _)| h).collect(),
-    };
+/// The condition of a device read's records and its arguments. For an address key, other devices'
+/// records at that address too: the MAC hint is read from them.
+fn device_clause(f: &DeviceFilter) -> (String, Vec<String>) {
     let mut clause = String::from("WHERE 1");
     let mut args: Vec<String> = Vec::new();
     if let (Some(a), Some(b)) = (f.from, f.to) {
@@ -1718,196 +1651,182 @@ pub fn devices(
         clause.push_str(&format!(" AND edge_id = ?{}", args.len()));
     }
     if let Some(k) = &f.key {
-        // For an address key, other devices' records at that address too: the MAC hint is read
-        // from them.
         args.push(k.clone());
         clause.push_str(&format!(" AND (device = ?{0} OR client_ip = ?{0})", args.len()));
     }
-    // A profile filter keeps the devices with a record naming it (any record of theirs counts).
-    let profile_keys: Option<std::collections::HashSet<String>> = match &f.profile {
-        None => None,
-        Some(p) => {
-            let mut keys = std::collections::HashSet::new();
-            for hour in &hours {
-                let Some(part) = store.open(hour, false)? else {
-                    continue;
-                };
-                let mut a = args.clone();
-                a.push(p.clone());
-                let sql = format!(
-                    "SELECT DISTINCT coalesce(device, client_ip) FROM events {clause} AND profile = ?{}",
-                    a.len()
-                );
-                let mut st = part.conn.prepare(&sql)?;
-                let params: Vec<&dyn rusqlite::ToSql> = a.iter().map(|x| x as &dyn rusqlite::ToSql).collect();
-                let mut rows = st.query(params.as_slice())?;
-                while let Some(r) = rows.next()? {
-                    if let Some(k) = r.get::<_, Option<String>>(0)? {
-                        keys.insert(k);
-                    }
-                }
-            }
-            Some(keys)
+    (clause, args)
+}
+
+/// The keys of the devices with a record in `hours` that names `profile`.
+fn keys_with_profile(
+    store: &LogStore,
+    hours: &[Timestamp],
+    clause: &str,
+    mut args: Vec<String>,
+    profile: &str,
+) -> Result<HashSet<String>> {
+    args.push(profile.to_owned());
+    let sql = format!(
+        "SELECT DISTINCT coalesce(device, client_ip) FROM events {clause} AND profile = ?{}",
+        args.len()
+    );
+    let mut keys = HashSet::new();
+    for hour in hours {
+        let Some(part) = store.open(hour, false)? else {
+            continue;
+        };
+        let mut st = part.conn.prepare(&sql)?;
+        let rows = st.query_map(rusqlite::params_from_iter(&args), |r| {
+            r.get::<_, Option<String>>(0)
+        })?;
+        for key in rows {
+            keys.extend(key?);
         }
+    }
+    Ok(keys)
+}
+
+/// One device's records of an hour at one address on one edge.
+struct Sighting {
+    addr: Option<String>,
+    edge: String,
+    last: String,
+    queries: i64,
+    blocked: i64,
+}
+
+/// What the records read so far say of one device.
+#[derive(Default)]
+struct Seen {
+    addrs: Vec<(String, String)>,
+    edge: Option<String>,
+    last: String,
+    /// Its newest sighting's address (on `edge`, at `last`).
+    last_addr: Option<String>,
+    queries: i64,
+    blocked: i64,
+}
+
+impl Seen {
+    fn add(&mut self, s: Sighting) {
+        self.queries += s.queries;
+        self.blocked += s.blocked;
+        if s.last > self.last {
+            self.last.clone_from(&s.last);
+            self.edge = Some(s.edge);
+            self.last_addr.clone_from(&s.addr);
+        }
+        let Some(addr) = s.addr else { return };
+        if let Some((_, last)) = self.addrs.iter_mut().find(|(x, _)| *x == addr) {
+            if s.last > *last {
+                *last = s.last;
+            }
+        } else if self.addrs.len() < MAX_ADDRESSES {
+            self.addrs.push((addr, s.last));
+        }
+    }
+
+    fn into_device(mut self, key: String, hints: &AddressMacs) -> Device {
+        self.addrs.sort_by(|x, y| y.1.cmp(&x.1));
+        let mac = is_mac(&key).then(|| key.to_ascii_lowercase());
+        // A hint only: the MAC last logged at its address by its edge.
+        let hint = || hints.0.get(&(self.edge.clone()?, self.last_addr.clone()?));
+        let macs = mac.clone().or_else(|| hint().map(|(m, _)| m.clone()));
+        Device {
+            blocked: self.blocked,
+            macs: macs.into_iter().collect(),
+            mac,
+            addresses: self.addrs.into_iter().map(|(x, _)| x).collect(),
+            ptr: None,
+            dhcp_name: None,
+            edge: self.edge,
+            last_seen: (!self.last.is_empty()).then_some(self.last),
+            queries: self.queries,
+            key,
+        }
+    }
+}
+
+/// (edge, address) → (MAC, newest time) from MAC-keyed records, bounded like the devices.
+#[derive(Default)]
+struct AddressMacs(HashMap<(String, String), (String, String)>);
+
+impl AddressMacs {
+    fn note(&mut self, key: &str, s: &Sighting) {
+        let Some(addr) = s.addr.as_ref().filter(|_| is_mac(key)) else {
+            return;
+        };
+        let at = (s.edge.clone(), addr.clone());
+        if !self.0.contains_key(&at) && self.0.len() >= MAX_DEVICES * MAX_ADDRESSES {
+            return;
+        }
+        let e = self.0.entry(at).or_default();
+        if e.0.is_empty() || s.last > e.1 {
+            *e = (key.to_ascii_lowercase(), s.last.clone());
+        }
+    }
+}
+
+/// `GET devices`: the devices in the logged records of the retention window, with the MAC core
+/// knows for each: its key, or for an address-keyed device the MAC last logged at its address by
+/// its edge (an address on another edge is another network). That one is a hint and never the
+/// device's `mac`: the address may be shared or reused.
+pub fn devices(store: &LogStore, f: &DeviceFilter) -> Result<(Vec<Device>, bool)> {
+    let hours: Vec<Timestamp> = match (f.from, f.to) {
+        (Some(a), Some(b)) => partitions_between(store, a, b)?,
+        _ => store.list()?.into_iter().map(|(h, _)| h).collect(),
     };
-    let mut acc: HashMap<String, Acc> = HashMap::new();
-    // (edge, address) → (MAC, newest time) from MAC-keyed records (bounded like the devices).
-    let mut addr_mac: HashMap<(String, String), (String, String)> = HashMap::new();
+    let (clause, args) = device_clause(f);
+    // A profile filter keeps the devices with a record naming it (any record of theirs counts).
+    let with_profile = match &f.profile {
+        None => None,
+        Some(p) => Some(keys_with_profile(store, &hours, &clause, args.clone(), p)?),
+    };
+    let mut complete = true;
+    let mut seen: HashMap<String, Seen> = HashMap::new();
+    let mut hints = AddressMacs::default();
     for hour in hours.into_iter().rev() {
         let Some(p) = store.open(&hour, false)? else {
             continue;
         };
         let mut st = p.conn.prepare(&format!(
             "SELECT coalesce(device, client_ip), client_ip, edge_id, max(ts), count(*),
-                    sum(decision = 'block'), max({i}), min({i}) FROM events {clause}
-             GROUP BY coalesce(device, client_ip), client_ip, edge_id",
-            i = super::protection::INTEGRATED_SQL
+                    sum(decision = 'block') FROM events {clause}
+             GROUP BY coalesce(device, client_ip), client_ip, edge_id"
         ))?;
-        let params: Vec<&dyn rusqlite::ToSql> = args.iter().map(|x| x as &dyn rusqlite::ToSql).collect();
-        let mut rows = st.query(params.as_slice())?;
-        while let Some(r) = rows.next()? {
-            let key: Option<String> = r.get(0)?;
-            let Some(key) = key else { continue };
-            let addr: Option<String> = r.get(1)?;
-            let edge: String = r.get(2)?;
-            let last: String = r.get(3)?;
-            let n: i64 = r.get(4)?;
-            let blocked: i64 = r.get::<_, Option<i64>>(5)?.unwrap_or(0);
-            let integrated = r.get::<_, i64>(6)? != 0;
-            let standalone = r.get::<_, i64>(7)? == 0;
-            if profile_keys.as_ref().is_some_and(|k| !k.contains(&key)) {
+        let rows = st.query_map(rusqlite::params_from_iter(&args), |r| {
+            let sighting = Sighting {
+                addr: r.get(1)?,
+                edge: r.get(2)?,
+                last: r.get(3)?,
+                queries: r.get(4)?,
+                blocked: r.get::<_, Option<i64>>(5)?.unwrap_or(0),
+            };
+            Ok((r.get::<_, Option<String>>(0)?, sighting))
+        })?;
+        for row in rows {
+            let (Some(key), s) = row? else { continue };
+            if with_profile.as_ref().is_some_and(|k| !k.contains(&key)) {
                 continue;
             }
-            if is_mac(&key)
-                && let Some(addr) = &addr
-            {
-                let at = (edge.clone(), addr.clone());
-                if addr_mac.contains_key(&at) || addr_mac.len() < MAX_DEVICES * MAX_ADDRESSES {
-                    let e = addr_mac
-                        .entry(at)
-                        .or_insert_with(|| (key.to_ascii_lowercase(), String::new()));
-                    if last > e.1 {
-                        *e = (key.to_ascii_lowercase(), last.clone());
-                    }
-                }
-            }
+            hints.note(&key, &s);
             if f.key.as_ref().is_some_and(|k| *k != key) {
                 continue;
             }
-            if !acc.contains_key(&key) && acc.len() >= MAX_DEVICES {
+            if !seen.contains_key(&key) && seen.len() >= MAX_DEVICES {
                 complete = false;
                 continue;
             }
-            let a = acc.entry(key).or_insert(Acc {
-                addrs: Vec::new(),
-                edge: None,
-                last: String::new(),
-                last_addr: None,
-                n: 0,
-                blocked: 0,
-                integrated: false,
-                standalone: false,
-            });
-            a.integrated |= integrated;
-            a.standalone |= standalone;
-            a.n += n;
-            a.blocked += blocked;
-            if last > a.last {
-                a.last = last.clone();
-                a.edge = Some(edge);
-                a.last_addr = addr.clone();
-            }
-            if let Some(addr) = addr {
-                if let Some(e) = a.addrs.iter_mut().find(|(x, _)| *x == addr) {
-                    if last > e.1 {
-                        e.1 = last;
-                    }
-                } else if a.addrs.len() < MAX_ADDRESSES {
-                    a.addrs.push((addr, last));
-                }
-            }
+            seen.entry(key).or_default().add(s);
         }
     }
-    let mut items: Vec<Device> = acc
+    let mut items: Vec<Device> = seen
         .into_iter()
-        .map(|(key, mut a)| {
-            a.addrs.sort_by(|x, y| y.1.cmp(&x.1));
-            // The entry that has the key as its name now, else the first that covers the device;
-            // none for a device seen only on integrated edges, which apply no client entries.
-            let only_integrated = a.integrated && !a.standalone;
-            let named = clients.iter().find(|c| c.name == key && !only_integrated);
-            let entry = named.or_else(|| {
-                if only_integrated {
-                    return None;
-                }
-                clients.iter().find(|c| {
-                    c.macs.iter().any(|m| m.eq_ignore_ascii_case(&key))
-                        || a.addrs.iter().any(|(ip, _)| {
-                            c.source_ips.iter().any(|r| {
-                                ip.parse::<IpAddr>().is_ok_and(|ip| {
-                                    r.parse::<ipnet::IpNet>().is_ok_and(|n| n.contains(&ip))
-                                        || r.parse::<IpAddr>().is_ok_and(|x| x == ip)
-                                })
-                            })
-                        })
-                })
-            });
-            let by_address = key.parse::<IpAddr>().is_ok();
-            let macs: Vec<String> = if is_mac(&key) {
-                vec![key.to_ascii_lowercase()]
-            } else if by_address {
-                // A hint only: the MAC last logged at its address by its edge (the doc above).
-                a.edge
-                    .as_ref()
-                    .zip(a.last_addr.as_ref())
-                    .and_then(|(edge, addr)| addr_mac.get(&(edge.clone(), addr.clone())))
-                    .map(|(m, _)| vec![m.clone()])
-                    .unwrap_or_default()
-            } else {
-                // A client name: the MACs of the entry that has it now, which are authoritative.
-                let mut v: Vec<String> = Vec::new();
-                for m in named
-                    .into_iter()
-                    .flat_map(|c| c.macs.iter().map(|m| m.to_ascii_lowercase()))
-                {
-                    if is_mac(&m) && !v.contains(&m) && v.len() < MAX_DEVICE_MACS {
-                        v.push(m);
-                    }
-                }
-                v
-            };
-            // Seen only on integrated edges: their UniFi assignment chooses, not this
-            // configuration's client entries, default or admitted sources.
-            let configured = if only_integrated {
-                super::protection::by_unifi_assignment()
-            } else {
-                let (cmac, cip, _) = super::protection::identity(model, &key, a.last_addr.as_deref());
-                super::protection::configured(model, cmac.as_deref(), cip)
-            };
-            Device {
-                configured,
-                blocked: a.blocked,
-                mac: if by_address { None } else { macs.first().cloned() },
-                macs,
-                name: entry.map(|c| c.name.clone()),
-                client: entry.map(|c| c.name.clone()),
-                addresses: a.addrs.into_iter().map(|(x, _)| x).collect(),
-                ptr: None,
-                dhcp_name: None,
-                edge: a.edge,
-                last_seen: (!a.last.is_empty()).then_some(a.last),
-                queries: a.n,
-                key,
-            }
-        })
+        .map(|(key, s)| s.into_device(key, &hints))
         .collect();
-    if let Some(c) = &f.client {
-        items.retain(|d| d.client.as_deref() == Some(c.as_str()));
-    }
     if let Some(q) = f.q.as_deref().map(str::to_lowercase).filter(|q| !q.is_empty()) {
         items.retain(|d| {
             d.key.to_lowercase().contains(&q)
-                || d.name.as_deref().is_some_and(|n| n.to_lowercase().contains(&q))
                 || d.addresses.iter().any(|a| a.contains(&q))
                 || d.macs.iter().any(|m| m.contains(&q))
         });
@@ -1925,7 +1844,7 @@ pub struct AllowView {
     pub expires_at: Option<String>,
     pub ended_at: Option<String>,
     pub edge: String,
-    /// The device it is for (its client name or MAC, else null: then `source_addr` names it).
+    /// The device it is for (its MAC, else null: then `source_addr` names it).
     pub device: Option<String>,
     /// The address it was created from.
     pub source_addr: Option<String>,
@@ -1943,7 +1862,7 @@ const SUMMARY_MAX_ALLOWS: i64 = 50;
 pub type EdgeDevice = (Option<String>, String);
 
 /// The separator of an (edge, device key) pair in [`allows_of`]'s list (neither holds it: edge
-/// ids are ids, keys are client names, MACs or addresses from decoded records).
+/// ids are ids, keys are MACs or addresses from decoded records).
 const PAIR_SEP: char = '\u{1f}';
 
 /// Reads the allows of `devices` (each matched against an allow's `device` and `client`, on its

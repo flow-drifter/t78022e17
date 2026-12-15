@@ -14,7 +14,7 @@ use crate::error::{CoreError, CoreResult};
 
 /// A stored snapshot before it is parsed.
 pub struct SnapshotRow {
-    /// The integrated edge whose controller it was read from.
+    /// The edge whose controller it was read from.
     pub edge: String,
     pub site: String,
     pub name: String,
@@ -54,7 +54,7 @@ pub fn load_inputs(c: &Connection) -> CoreResult<InputRows> {
 }
 
 const CONTROLLER_COLUMNS: &str =
-    "generation, edge_id, url, api_key_secret, trust_store_id, pin_sha256, writes, refresh_s,
+    "generation, edge_id, url, api_key_secret, trust_store_id, pin_sha256, refresh_s,
     max_age_s, updated_at";
 
 fn controller_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Controller> {
@@ -65,14 +65,13 @@ fn controller_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Controller> {
         api_key_secret: r.get(3)?,
         trust_store: r.get(4)?,
         pin_sha256: r.get(5)?,
-        writes: r.get(6)?,
-        refresh_s: r.get(7)?,
-        max_age_s: r.get::<_, i64>(8)?.try_into().unwrap_or(0),
-        updated_at: r.get(9)?,
+        refresh_s: r.get(6)?,
+        max_age_s: r.get::<_, i64>(7)?.try_into().unwrap_or(0),
+        updated_at: r.get(8)?,
     })
 }
 
-/// Every integrated edge's controller, by edge.
+/// Every edge's controller, by edge.
 pub fn controllers(c: &Connection) -> rusqlite::Result<Vec<Controller>> {
     let mut st = c.prepare(&format!(
         "SELECT {CONTROLLER_COLUMNS} FROM unifi_controllers ORDER BY edge_id"
@@ -157,11 +156,11 @@ pub fn put_controller(tx: &Transaction, v: &Controller) -> CoreResult<Controller
         ..v.clone()
     };
     tx.execute(
-        "INSERT INTO unifi_controllers(edge_id, generation, url, api_key_secret, trust_store_id, pin_sha256, writes,
+        "INSERT INTO unifi_controllers(edge_id, generation, url, api_key_secret, trust_store_id, pin_sha256,
             refresh_s, max_age_s, updated_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
          ON CONFLICT(edge_id) DO UPDATE SET generation = ?2, url = ?3, api_key_secret = ?4,
-            trust_store_id = ?5, pin_sha256 = ?6, writes = ?7, refresh_s = ?8, max_age_s = ?9, updated_at = ?10",
+            trust_store_id = ?5, pin_sha256 = ?6, refresh_s = ?7, max_age_s = ?8, updated_at = ?9",
         params![
             v.edge,
             v.generation,
@@ -169,7 +168,6 @@ pub fn put_controller(tx: &Transaction, v: &Controller) -> CoreResult<Controller
             v.api_key_secret,
             v.trust_store,
             v.pin_sha256,
-            v.writes,
             v.refresh_s,
             crate::util::sat_i64(v.max_age_s),
             v.updated_at
@@ -181,22 +179,7 @@ pub fn put_controller(tx: &Transaction, v: &Controller) -> CoreResult<Controller
         "UPDATE unifi_sites SET max_age_s = ?1 WHERE edge_id = ?2 AND max_age_s > ?1",
         params![crate::util::sat_i64(v.max_age_s), v.edge],
     )?;
-    if !v.writes {
-        tx.execute(
-            "UPDATE unifi_writes SET state = 'expired' WHERE generation = ?1 AND state = 'requested'",
-            [&v.generation],
-        )?;
-    }
     Ok(v)
-}
-
-/// Removes `edge`'s controller and what it said, in one transaction.
-pub fn delete_controller(c: &mut Connection, edge: &str) -> rusqlite::Result<bool> {
-    let tx = c.transaction()?;
-    let gone = tx.execute("DELETE FROM unifi_controllers WHERE edge_id = ?1", [edge])? > 0;
-    forget_controller(&tx, edge)?;
-    tx.commit()?;
-    Ok(gone)
 }
 
 /// `edge`'s controller generation now, in a transaction.
@@ -302,16 +285,14 @@ pub fn delete_binding(c: &Connection, id: &str) -> rusqlite::Result<bool> {
 }
 
 /// Refuses a configuration delete that would leave the integration naming what is gone: a
-/// profile a binding maps to, an edge with a controller, a controller's trust store. Deleting
-/// any other edge deletes its bindings and assignment state. Call in the delete's transaction.
+/// profile a binding maps to, a controller's trust store. Deleting an edge deletes its controller,
+/// bindings and assignment state. Call in the delete's transaction.
 pub fn check_delete(tx: &Transaction<'_>, kind: crate::config::EntityKind, id: &str) -> CoreResult<()> {
     use crate::config::EntityKind as K;
     let exists = |sql: &str| -> rusqlite::Result<bool> { tx.query_row(sql, [id], |r| r.get(0)) };
     let refused = match kind {
         K::Profile => exists("SELECT EXISTS (SELECT 1 FROM unifi_bindings WHERE profile_id = ?1)")?
             .then(|| format!("UniFi bindings map to profile {id:?}: delete or change them first")),
-        K::Edge => exists("SELECT EXISTS (SELECT 1 FROM unifi_controllers WHERE edge_id = ?1)")?
-            .then(|| format!("edge {id:?} has a UniFi controller: delete the controller first")),
         K::TrustStore => exists("SELECT EXISTS (SELECT 1 FROM unifi_controllers WHERE trust_store_id = ?1)")?
             .then(|| format!("a UniFi controller trusts trust store {id:?}: change the controller first")),
         _ => None,
@@ -320,6 +301,8 @@ pub fn check_delete(tx: &Transaction<'_>, kind: crate::config::EntityKind, id: &
         return Err(CoreError::Conflict(m));
     }
     if kind == K::Edge {
+        forget_controller(tx, id)?;
+        tx.execute("DELETE FROM unifi_controllers WHERE edge_id = ?1", [id])?;
         tx.execute("DELETE FROM unifi_bindings WHERE edge_id = ?1", [id])?;
         tx.execute("DELETE FROM unifi_edge_state WHERE edge_id = ?1", [id])?;
         super::nat::forget_edge(tx, id)?;
@@ -459,7 +442,7 @@ pub struct ReadRow {
 }
 
 const READ_COLUMNS: &str = "read_id, edge_id, started_at, observed_at, received_at, complete, version, role,
-    cap_groups, cap_tags, cap_adoption, cap_port_history, cap_nat, cap_writes, error_code, error_detail";
+    cap_groups, cap_tags, cap_adoption, cap_port_history, cap_nat, error_code, error_detail";
 
 fn role_str(r: Role) -> &'static str {
     match r {
@@ -470,7 +453,7 @@ fn role_str(r: Role) -> &'static str {
 }
 
 fn read_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<ReadRow> {
-    let code: Option<String> = r.get(14)?;
+    let code: Option<String> = r.get(13)?;
     Ok(ReadRow {
         read_id: r.get(0)?,
         edge: r.get(1)?,
@@ -490,11 +473,10 @@ fn read_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<ReadRow> {
             adoption: r.get(10)?,
             port_history: r.get(11)?,
             nat: r.get(12)?,
-            writes: r.get(13)?,
         },
         error: code.map(|code| ControllerError {
             code,
-            detail: r.get::<_, Option<String>>(15).ok().flatten().unwrap_or_default(),
+            detail: r.get::<_, Option<String>>(14).ok().flatten().unwrap_or_default(),
         }),
     })
 }
@@ -557,7 +539,7 @@ pub fn insert_read(
 ) -> rusqlite::Result<()> {
     let caps = &inv.capabilities;
     tx.execute(
-        &format!("INSERT INTO unifi_reads({READ_COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)"),
+        &format!("INSERT INTO unifi_reads({READ_COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)"),
         params![
             inv.read_id,
             edge,
@@ -572,7 +554,6 @@ pub fn insert_read(
             caps.adoption,
             caps.port_history,
             caps.nat,
-            caps.writes,
             inv.error.as_ref().map(|e| e.code.clone()),
             inv.error.as_ref().map(|e| e.detail.clone()),
         ],
@@ -757,8 +738,8 @@ fn ttl_cutoff(now: Timestamp) -> String {
     crate::util::ts(&(now - jiff::SignedDuration::from_secs(WRITE_TTL_S)))
 }
 
-/// SQL: the write is of its edge's controller in force: its generation, with writes enabled.
-const CURRENT: &str = "EXISTS (SELECT 1 FROM unifi_controllers u WHERE u.edge_id = w.edge_id AND u.writes = 1
+/// SQL: the write is of its edge's controller in force.
+const CURRENT: &str = "EXISTS (SELECT 1 FROM unifi_controllers u WHERE u.edge_id = w.edge_id
     AND u.generation = w.generation)";
 
 /// SQL: the write is listed in its edge's manifest (`?cutoff`: now less [`WRITE_TTL_S`]): still

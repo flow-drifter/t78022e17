@@ -85,20 +85,11 @@ pub enum Proto {
     Doh,
 }
 
-/// How the edge chose the record's profile (UI need A-4). The first four are a standalone edge's
-/// ways; the rest an integrated edge's (#729), each naming what in the applied UniFi assignment
+/// How the edge chose the record's profile (UI need A-4): what in the applied UniFi assignment
 /// decided.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Selected {
-    /// The listener's endpoint named it: a DoH path or a DoT name.
-    ListenerEndpoint,
-    /// The client entry that names the device's MAC.
-    ClientMac,
-    /// A client entry whose address range holds the source address.
-    ClientRange,
-    /// The default profile.
-    Default,
     /// The network's profile: a client without mapped groups.
     NetworkProfile,
     /// The one profile the client's mapped groups give.
@@ -127,11 +118,7 @@ fn selected_token<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Selec
 }
 
 impl Selected {
-    pub const ALL: [Self; 12] = [
-        Self::ListenerEndpoint,
-        Self::ClientMac,
-        Self::ClientRange,
-        Self::Default,
+    pub const ALL: [Self; 8] = [
         Self::NetworkProfile,
         Self::GroupProfile,
         Self::GroupsIncludeNetwork,
@@ -144,10 +131,6 @@ impl Selected {
 
     pub fn as_str(self) -> &'static str {
         match self {
-            Self::ListenerEndpoint => "listener_endpoint",
-            Self::ClientMac => "client_mac",
-            Self::ClientRange => "client_range",
-            Self::Default => "default",
             Self::NetworkProfile => "network_profile",
             Self::GroupProfile => "group_profile",
             Self::GroupsIncludeNetwork => "groups_include_network",
@@ -164,7 +147,7 @@ impl Selected {
     }
 }
 
-/// Why an integrated edge refused to choose a profile (#729). On the `q` record of a refused
+/// Why the edge refused to choose a profile (#729). On the `q` record of a refused
 /// query; the reply is REFUSED (EDE 18), or HTTP 403 for a named DoH request.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -767,7 +750,7 @@ pub struct QueryRecord {
         deserialize_with = "selected_token"
     )]
     pub selected: Option<Selected>,
-    /// The link-layer address the edge saw for the source on its ingress link (integrated edges,
+    /// The link-layer address the edge saw for the source on its ingress link (
     /// #729): kept even when `device` names a client.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mac: Option<String>,
@@ -778,7 +761,7 @@ pub struct QueryRecord {
     /// The UniFi assignment (its id) the choice was made under: replay reads that exact one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub assignment: Option<String>,
-    /// Why an integrated edge refused to choose a profile; `None` otherwise.
+    /// Why the edge refused to choose a profile; `None` otherwise.
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -786,14 +769,13 @@ pub struct QueryRecord {
     )]
     pub refusal: Option<Refusal>,
     /// The device's edge-scoped stable identity (#729): the key the edge counts its limits and
-    /// holds its temporary allows by, `mac:<mac>` or `addr:<address>`: a client entry's range
-    /// chooses a profile but never makes its addresses one device. A randomised (locally
+    /// holds its temporary allows by, `mac:<mac>` or `addr:<address>`. A randomised (locally
     /// administered) MAC is a device of its own, and an address alone never names one beyond its
     /// own records. `None` when the edge doesn't say.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub device_key: Option<String>,
     /// The `$ctag` values the applied assignment gives the device (its mapped groups' or tags'
-    /// policy tags), sorted; empty when none or not integrated.
+    /// policy tags), sorted; empty when none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub ctags: Vec<String>,
     /// Log-text name (`names` module).
@@ -1133,7 +1115,7 @@ pub mod event_kind {
     /// exits before it binds a listener or says ready, so the record usually reaches core from
     /// the spool once a compatible edge runs again (an update rolled back, a repaired install).
     pub const HELPER_PROTOCOL_MISMATCH: &str = "helper_protocol_mismatch";
-    /// An integrated edge stopped cleanly while Picket's managed DNS redirects point at it
+    /// The edge stopped cleanly while Picket's managed DNS redirects point at it
     /// (#729 §5): those networks' DNS fails until it returns. `{networks}`: the controller ids.
     pub const UNIFI_REDIRECT_STOP: &str = "unifi_redirect_stop";
     /// A DoT or DoH listener refused a client that can't make a TLS 1.3 handshake with it

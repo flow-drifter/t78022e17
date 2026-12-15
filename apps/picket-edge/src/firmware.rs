@@ -22,18 +22,14 @@ use picket_api::time::Timestamp;
 use crate::edge::Edge;
 use crate::fsutil;
 use crate::hooks::SelfCheck;
-use crate::paths::HostPlatform;
 use crate::state::FirmwareCheck;
 use crate::storage::SsdState;
 
 pub const VERSION_FILE: &str = "/usr/lib/version";
 pub const MAX_FIRMWARE: usize = 128;
 
-/// The firmware string on UniFi, else `None`.
-pub fn read(platform: HostPlatform, path: &Path) -> Option<String> {
-    if platform != HostPlatform::Unifi {
-        return None;
-    }
+/// The gateway's firmware string.
+pub fn read(path: &Path) -> Option<String> {
     parse(&fsutil::read_bounded(path, 64 << 10).ok()?)
 }
 
@@ -226,16 +222,12 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let p = d.path().join("version");
         std::fs::write(&p, "UCGF.ipq9574.v6.0.17.1234.250101.0000\nsecond line\n").unwrap();
-        assert_eq!(
-            read(HostPlatform::Unifi, &p).as_deref(),
-            Some("UCGF.ipq9574.v6.0.17.1234.250101.0000")
-        );
-        assert_eq!(read(HostPlatform::Debian, &p), None);
+        assert_eq!(read(&p).as_deref(), Some("UCGF.ipq9574.v6.0.17.1234.250101.0000"));
         std::fs::write(&p, "x".repeat(500)).unwrap();
-        assert!(read(HostPlatform::Unifi, &p).unwrap().len() <= MAX_FIRMWARE);
+        assert!(read(&p).unwrap().len() <= MAX_FIRMWARE);
         std::fs::write(&p, "é".repeat(100)).unwrap();
-        assert!(read(HostPlatform::Unifi, &p).unwrap().len() <= MAX_FIRMWARE);
-        assert_eq!(read(HostPlatform::Unifi, &d.path().join("missing")), None);
+        assert!(read(&p).unwrap().len() <= MAX_FIRMWARE);
+        assert_eq!(read(&d.path().join("missing")), None);
     }
 
     #[test]

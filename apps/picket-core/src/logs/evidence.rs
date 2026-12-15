@@ -68,7 +68,7 @@ pub struct EvidenceRule {
     /// Records whose query name is this name or under it (the registrable domain, or the full
     /// name for a name with none). The root, `.`, means its own records only.
     pub domain: String,
-    /// Only this device (`category_blocked` keys on (device, domain)): an integrated edge's
+    /// Only this device (`category_blocked` keys on (device, domain)): an edge's
     /// record's `<edge>/<device_key>`, else its `device`, else its client address.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub device: Option<String>,
@@ -112,7 +112,7 @@ pub fn device_of(r: &Rec) -> String {
     r.device.clone().unwrap_or_else(|| r.client_ip.clone())
 }
 
-/// A record's device for alert grouping and evidence rules: an integrated edge's stable key on
+/// A record's device for alert grouping and evidence rules: an edge's stable key on
 /// its edge (`<edge>/<device_key>`), so distinct devices behind one shared name, group or port
 /// stay apart and one device keeps its alerts across renames; else [`device_of`].
 pub fn group_of(r: &Rec) -> String {

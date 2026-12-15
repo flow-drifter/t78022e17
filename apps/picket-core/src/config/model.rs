@@ -13,8 +13,7 @@ use std::net::{IpAddr, SocketAddr};
 use picket_api::DurationStr;
 use picket_api::edge_config::{
     CacheSettings, FirewallConfig, FwInterface, GroupStrategy, Limits, ListenerLimits, ListenerProto,
-    ListenerTls, LoggingConfig, LookupSettings, Platform, Profile, UnifiConfig, UpstreamProtocol,
-    ZoneFallback,
+    ListenerTls, LoggingConfig, LookupSettings, Profile, UnifiConfig, UpstreamProtocol, ZoneFallback,
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -32,8 +31,6 @@ pub struct Model {
     pub settings: Snapshot,
     pub edges: BTreeMap<String, EdgeDef>,
     pub listeners: BTreeMap<String, ListenerDef>,
-    /// In `position` order (edge.md §5: ties go to the first listed).
-    pub clients: Vec<ClientDef>,
     pub profiles: BTreeMap<String, ProfileDef>,
     pub proxies: BTreeMap<String, ProxyDef>,
     pub sqs_queues: BTreeMap<String, SqsQueueDef>,
@@ -61,14 +58,12 @@ pub struct EdgeDef {
     pub name: String,
     /// The edge's key fingerprint, `SHA256:…` (from `picket-edge key`).
     pub key: String,
-    /// Sets presets: `unifi` (UCG-Fiber) or `debian`.
-    pub platform: Platform,
     #[serde(flatten)]
     pub settings: EdgeSettings,
     /// When the edge was added (read-only).
     pub created_at: Option<String>,
     /// What it stores (#71, `config::edge_live`): the settings the admin set, without what it
-    /// inherits from the code defaults and its platform. Not part of the entity's JSON (`GET
+    /// inherits from the code defaults. Not part of the entity's JSON (`GET
     /// edges/{id}/resolved` serves it).
     #[serde(skip)]
     #[schemars(skip)]
@@ -83,9 +78,8 @@ pub struct EdgeSettings {
     pub auto_update: bool,
     /// Per-edge total of in-memory bundle data in MiB.
     pub bundle_budget_mib: u32,
-    /// Per-edge total of bundle and verdict-set overlays in MiB; null = the platform's default
-    /// (16 on UniFi, 4 on Debian).
-    pub overlay_budget_mib: Option<u32>,
+    /// Per-edge total of bundle and verdict-set overlays in MiB.
+    pub overlay_budget_mib: u32,
     /// The UI warns when the edge's sync lookup providers' `max_mib` total passes this.
     pub verdict_budget_mib: u32,
     /// Firewall interfaces and modes, and how long an answer waits for its entries.
@@ -103,7 +97,7 @@ impl Default for EdgeSettings {
         Self {
             auto_update: true,
             bundle_budget_mib: 384,
-            overlay_budget_mib: None,
+            overlay_budget_mib: 16,
             verdict_budget_mib: 16,
             firewall: EdgeFirewall::default(),
             unifi: UnifiConfig::default(),
@@ -111,16 +105,6 @@ impl Default for EdgeSettings {
             logging: LoggingConfig::default(),
             limits: Limits::default(),
         }
-    }
-}
-
-impl EdgeSettings {
-    /// The effective overlay budget: 16 MiB on UniFi, 4 MiB elsewhere unless set (edge.md §17).
-    pub fn overlay_budget(&self, platform: Platform) -> u32 {
-        self.overlay_budget_mib.unwrap_or(match platform {
-            Platform::Unifi => 16,
-            Platform::Debian => 4,
-        })
     }
 }
 
@@ -195,29 +179,7 @@ impl ListenerDef {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Clients and profiles (edge.md §5, core.md §2)
-
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(default)]
-pub struct ClientDef {
-    /// Unique; `$client` rules match it.
-    pub name: String,
-    /// Order in the clients list (lower first); new clients go last when left out.
-    pub position: Option<u32>,
-    /// `aa:bb:cc:dd:ee:ff`; every address an edge sees for them.
-    pub macs: Vec<String>,
-    /// Address ranges (CIDR or a bare address).
-    pub source_ips: Vec<String>,
-    /// Null: the client only names its devices.
-    pub profile: Option<String>,
-    /// `$ctag` rules match these.
-    pub tags: Vec<String>,
-    /// The revision of the entry as read (#266; read-only, ignored on save): a save sent with it
-    /// (`PUT clients/{id}?base_revision=…`) is refused with `409 intent_changed` once the entry
-    /// changed since.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub revision: Option<String>,
-}
+// Profiles
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(default)]
@@ -235,9 +197,7 @@ pub struct ProfileDef {
     pub name: String,
     /// System profiles can be edited but not deleted (read-only).
     pub system: bool,
-    /// The edge's fields. Its `admitted_sources` are address ranges, addresses and MACs, by
-    /// default everyone; only a standalone edge applies them (an integrated edge's UniFi
-    /// assignment decides who may use a profile).
+    /// The edge's fields.
     #[serde(flatten)]
     pub edge: Profile,
     /// Block bundles on trial: compiled, never sent to an edge for this profile, checked
@@ -1322,8 +1282,8 @@ pub struct LookupProviderDef {
     #[schemars(extend("x-picket-ref" = "proxy"))]
     pub proxy: Option<String>,
     /// HTTP modules: the upstream group its host names resolve through when it connects
-    /// directly (#66), and so that group's route; `null` inherits (core's resolver on core, the
-    /// default profile's group on an edge). `GET lookup-providers/{id}/resolved` shows which.
+    /// directly (#66), and so that group's route; `null` inherits (core's resolver on core; on
+    /// an edge the group `cloudflare`, else the first one it has).
     #[schemars(extend("x-picket-ref" = "upstream_group"))]
     pub dns_group: Option<String>,
     /// HTTP modules (`http_json`): the trust store the provider's HTTPS requests are checked
@@ -1440,7 +1400,6 @@ pub struct SecretMeta {
 pub enum EntityKind {
     Edge,
     Listener,
-    Client,
     Profile,
     Upstream,
     UpstreamGroup,
@@ -1462,7 +1421,6 @@ impl EntityKind {
         match self {
             Self::Edge => "edge",
             Self::Listener => "listener",
-            Self::Client => "client",
             Self::Profile => "profile",
             Self::Upstream => "upstream",
             Self::Proxy => "proxy",
@@ -1484,7 +1442,6 @@ impl EntityKind {
         match s {
             "edge" => Some(Self::Edge),
             "listener" => Some(Self::Listener),
-            "client" => Some(Self::Client),
             "profile" => Some(Self::Profile),
             "upstream" => Some(Self::Upstream),
             "proxy" => Some(Self::Proxy),
@@ -1511,7 +1468,6 @@ impl EntityKind {
             Self::FeedProvider | Self::Feed | Self::LookupProvider => true,
             Self::Edge
             | Self::Listener
-            | Self::Client
             | Self::Profile
             | Self::Upstream
             | Self::Proxy
@@ -1535,7 +1491,6 @@ impl EntityKind {
             Self::LookupProvider => &["config", "preset"],
             Self::Edge
             | Self::Listener
-            | Self::Client
             | Self::Profile
             | Self::Upstream
             | Self::Proxy
@@ -1557,7 +1512,6 @@ impl Model {
         match kind {
             EntityKind::Edge => self.edges.len(),
             EntityKind::Listener => self.listeners.len(),
-            EntityKind::Client => self.clients.len(),
             EntityKind::Profile => self.profiles.len(),
             // A group preset's members are the group's, not entities of their own.
             EntityKind::Upstream => self.upstreams.values().filter(|u| u.owner.is_none()).count(),
@@ -1580,7 +1534,6 @@ impl Model {
         let v = match kind {
             EntityKind::Edge => serde_json::to_value(self.edges.get(id)?),
             EntityKind::Listener => serde_json::to_value(self.listeners.get(id)?),
-            EntityKind::Client => serde_json::to_value(self.clients.iter().find(|c| c.name == id)?),
             EntityKind::Profile => serde_json::to_value(self.profiles.get(id)?),
             EntityKind::Upstream => serde_json::to_value(self.upstreams.get(id)?),
             EntityKind::Proxy => serde_json::to_value(self.proxies.get(id)?),
@@ -1612,27 +1565,11 @@ mod tests {
         assert_eq!(p.edge.block, vec!["block-common"]);
         assert_eq!(p.trial_bundles, vec!["adult"]);
         assert_eq!(p.traffic_alerts.feed_categories, vec!["security"]);
-        assert_eq!(p.edge.admitted_sources, vec!["0.0.0.0/0", "::/0"]);
         let v = serde_json::to_value(&p).unwrap();
         assert_eq!(v["block"][0], "block-common");
-        assert_eq!(v["admitted_sources"], serde_json::json!(["0.0.0.0/0", "::/0"]));
         assert!(v.get("edge").is_none());
         let back: ProfileDef = serde_json::from_value(v).unwrap();
         assert_eq!(back, p);
-        let p: ProfileDef = serde_json::from_value(
-            serde_json::json!({"id": "kids", "admitted_sources": ["192.168.1.0/24", "aa:bb:cc:dd:ee:01"]}),
-        )
-        .unwrap();
-        assert_eq!(
-            p.edge.admitted_sources,
-            vec!["192.168.1.0/24", "aa:bb:cc:dd:ee:01"]
-        );
-        assert!(
-            serde_json::from_value::<ProfileDef>(
-                serde_json::json!({"admitted_sources": [{"network": "home"}]})
-            )
-            .is_err()
-        );
     }
 
     #[test]
@@ -1735,7 +1672,6 @@ mod tests {
         let all = [
             EntityKind::Edge,
             EntityKind::Listener,
-            EntityKind::Client,
             EntityKind::Profile,
             EntityKind::Upstream,
             EntityKind::Proxy,

@@ -604,23 +604,6 @@
    "next_cursor": null
   }
  },
- "/clients": {
-  "items": [
-   {
-    "macs": [
-     "da:a1:19:00:00:01"
-    ],
-    "name": "phone",
-    "position": 0,
-    "profile": null,
-    "source_ips": [],
-    "tags": [
-     "kids"
-    ]
-   }
-  ],
-  "next_cursor": null
- },
  "/config-changes": {
   "items": [
    {
@@ -915,8 +898,7 @@
      "ssd_spool_max_mib": null
     },
     "name": "gw <img src=x onerror=alert(1)>",
-    "overlay_budget_mib": null,
-    "platform": "unifi",
+    "overlay_budget_mib": 16,
     "status": {
      "conditions": [],
      "edge": "e-cacc845b",
@@ -962,8 +944,7 @@
    "ssd_spool_max_mib": null
   },
   "name": "gw <img src=x onerror=alert(1)>",
-  "overlay_budget_mib": null,
-  "platform": "unifi",
+  "overlay_budget_mib": 16,
   "status": {
    "conditions": [],
    "edge": "e-cacc845b",
@@ -986,24 +967,9 @@
     "stale_max_s": 86400,
     "stale_ttl_s": 30
    },
-   "clients": [
-    {
-     "macs": [
-      "da:a1:19:00:00:01"
-     ],
-     "name": "phone",
-     "profile": null,
-     "source_ips": [],
-     "tags": [
-      "kids"
-     ]
-    }
-   ],
-   "default_profile": "default",
    "edge": {
     "id": "e-cacc845b",
-    "name": "gw <img src=x onerror=alert(1)>",
-    "platform": "unifi"
+    "name": "gw <img src=x onerror=alert(1)>"
    },
    "firewall": {
     "ack_wait_ms": 20,
@@ -1050,10 +1016,6 @@
     "default": {
      "allow": [
       "allow-common"
-     ],
-     "admitted_sources": [
-      "0.0.0.0/0",
-      "::/0"
      ],
      "block": [
       "block-common"
@@ -2572,7 +2534,6 @@
     "allow": [
      "allow-common"
     ],
-    "admitted_sources": ["0.0.0.0/0", "::/0"],
     "block": [
      "block-common"
     ],
@@ -2625,7 +2586,6 @@
   "allow": [
    "allow-common"
   ],
-  "admitted_sources": ["0.0.0.0/0", "::/0"],
   "block": [
    "block-common"
   ],
@@ -2720,7 +2680,6 @@
     "group": null,
     "sinkhole": true
    },
-   "default_profile": "default",
    "dnssec": {
     "dedupe_window": "1d",
     "enabled": true,
@@ -2781,7 +2740,7 @@
     "tls": "managed"
    }
   },
-  "stored": ["default_profile", "edge_api.port", "lanca.zones", "web.addresses", "web.port"],
+  "stored": ["edge_api.port", "lanca.zones", "web.addresses", "web.port"],
   "version": "6d85bf493a96f8d1"
  },
  "/upstream-groups": {

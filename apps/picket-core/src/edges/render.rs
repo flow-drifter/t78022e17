@@ -8,8 +8,8 @@
 //! inputs, same bytes: every map is ordered and the bytes are canonical JSON (keys sorted, no
 //! whitespace); a config's id is the BLAKE3 of its bytes, a manifest's likewise.
 //!
-//! What goes in the config: the edge's settings and assigned listeners, `default_profile`, every
-//! client and profile, and only what those profiles reference: their upstream groups (and the
+//! What goes in the config: the edge's settings and assigned listeners, every profile,
+//! and only what those profiles reference: their upstream groups (and the
 //! groups of the forward zones they list) with those groups' upstreams, the forward zones they
 //! list, and the lookup providers they attach `before_answer` with their `cache_generation` and their
 //! `${secret:name}` references (never values). The manifest names the config, the heads of the
@@ -108,7 +108,7 @@ pub struct EdgeState {
     /// The LAN CA's current root: edges replace managed certificates another root issued
     /// (`EdgeConfig.lanca_root`; core.md §11, edge.md §5).
     pub lanca_root: Option<String>,
-    /// The edge's own UniFi controller, when it is integrated (`crate::unifi::controller_config`).
+    /// The edge's own UniFi controller, once it is connected (`crate::unifi::controller_config`).
     pub unifi_controller: Option<picket_api::unifi::ControllerConfig>,
     /// The UniFi assignment issued to the edge now, whose lease is `requests.assignment`.
     pub unifi_issued: Option<std::sync::Arc<crate::unifi::Issued>>,
@@ -423,17 +423,11 @@ pub fn render(model: &Model, edge_id: &str, state: &EdgeState) -> Result<Rendere
         .get(edge_id)
         .ok_or_else(|| RenderError::UnknownEdge(edge_id.into()))?;
     let settings = &model.settings;
-    // An integrated edge's UniFi assignment chooses profiles (#729): it gets every profile, but
-    // no default profile, client entries or admitted sources, which only a standalone edge reads.
-    // An edge is integrated when it has its own controller.
-    let integrated = state.unifi_controller.is_some();
     let mut cfg = EdgeConfig {
         edge: EdgeInfo {
             id: edge.id.clone(),
             name: edge.name.clone(),
-            platform: edge.platform,
         },
-        default_profile: settings.default_profile.clone().filter(|_| !integrated),
         lanca_root: state.lanca_root.clone(),
         ..EdgeConfig::default()
     };
@@ -463,27 +457,13 @@ pub fn render(model: &Model, edge_id: &str, state: &EdgeState) -> Result<Rendere
         });
     }
 
-    // Clients in list order.
-    for c in model.clients.iter().filter(|_| !integrated) {
-        cfg.clients.push(picket_api::edge_config::Client {
-            name: c.name.clone(),
-            macs: c.macs.clone(),
-            source_ips: c.source_ips.clone(),
-            profile: c.profile.clone(),
-            tags: c.tags.clone(),
-        });
-    }
-
     // Profiles: the edge's fields only (trial bundles and alert settings stay on core).
     let groups = edge_groups(model);
     let mut zones: BTreeSet<String> = BTreeSet::new();
     let mut bundles: BTreeSet<String> = BTreeSet::new();
     let mut sync: BTreeSet<String> = BTreeSet::new();
     for (id, p) in &model.profiles {
-        let mut ep = p.edge.clone();
-        if integrated {
-            ep.admitted_sources.clear();
-        }
+        let ep = p.edge.clone();
         zones.extend(ep.forward_zones.iter().cloned());
         bundles.extend(ep.allow.iter().cloned());
         bundles.extend(ep.block.iter().cloned());
@@ -649,7 +629,7 @@ pub fn render(model: &Model, edge_id: &str, state: &EdgeState) -> Result<Rendere
     cfg.limits = s.limits;
     cfg.memory = MemoryConfig {
         bundle_budget_mib: s.bundle_budget_mib,
-        overlay_budget_mib: s.overlay_budget(edge.platform),
+        overlay_budget_mib: s.overlay_budget_mib,
     };
     // Saves refuse credentials written into a provider config instead of a `${secret:…}`
     // reference; should one be there anyway, it never leaves core in a config (README §2
@@ -968,7 +948,7 @@ mod tests {
     use super::*;
     use crate::config::model::*;
     use crate::config::system;
-    use picket_api::edge_config::{FwInterface, FwMode, ListenerProto, LookupAttachment, Platform, Redirect};
+    use picket_api::edge_config::{FwInterface, FwMode, ListenerProto, LookupAttachment, Redirect};
 
     fn model() -> Model {
         let mut m = Model::default();
@@ -1145,26 +1125,10 @@ mod tests {
         };
         kids.edge.block = vec!["block-common".into(), "adult".into()];
         m.profiles.insert("kids".into(), kids);
-        m.settings.default_profile = Some("kids".into());
-        m.clients.push(ClientDef {
-            name: "office-pc".into(),
-            position: Some(0),
-            macs: vec!["aa:bb:cc:dd:ee:01".into()],
-            profile: Some("adults".into()),
-            ..Default::default()
-        });
-        m.clients.push(ClientDef {
-            name: "kids-net".into(),
-            position: Some(1),
-            source_ips: vec!["192.168.1.128/25".into()],
-            profile: Some("kids".into()),
-            ..Default::default()
-        });
         let mut edge = EdgeDef {
             id: "e-01".into(),
             name: "ucg".into(),
             key: "SHA256:x".into(),
-            platform: Platform::Unifi,
             ..Default::default()
         };
         edge.settings.firewall.interfaces = vec![FwInterface {
@@ -1180,9 +1144,8 @@ mod tests {
             "e-02".into(),
             EdgeDef {
                 id: "e-02".into(),
-                name: "deb".into(),
+                name: "attic".into(),
                 key: "SHA256:y".into(),
-                platform: Platform::Debian,
                 ..Default::default()
             },
         );
@@ -1642,7 +1605,6 @@ mod tests {
         let r = render(&model(), "e-01", &state()).unwrap();
         let c = &r.config;
         assert_eq!(c.edge.id, "e-01");
-        assert_eq!(c.default_profile.as_deref(), Some("kids"));
         // The LAN CA's current root, for the edge's managed certificates (core.md §11).
         assert_eq!(c.lanca_root, state().lanca_root);
         assert_eq!(
@@ -1655,10 +1617,6 @@ mod tests {
             vec!["192.168.1.1".parse::<std::net::IpAddr>().unwrap()]
         );
         assert!(c.listeners[0].ips.is_empty());
-        assert_eq!(
-            c.clients.iter().map(|x| x.name.as_str()).collect::<Vec<_>>(),
-            vec!["office-pc", "kids-net"]
-        );
         // Bundles: allow, block, scope; never trial, warn or unreferenced ones.
         let b: Vec<&str> = r.manifest.bundles.keys().map(String::as_str).collect();
         assert_eq!(b, vec!["adult", "allow-common", "block-common", "lookup-exclude"]);
@@ -1700,18 +1658,15 @@ mod tests {
                 .contains("am_rt")
         );
         assert!(r.missing_heads.is_empty() && r.missing_secrets.is_empty());
-        // The other edge: its own listener; Debian overlay default 4 MiB; no release (no arch).
+        // The other edge: its own listener; no release (no arch).
         let mut s2 = state();
         s2.running = EdgeRunning::default();
         let r2 = render(&model(), "e-02", &s2).unwrap();
         assert_eq!(r2.config.listeners.len(), 1);
-        assert_eq!(r2.config.memory.overlay_budget_mib, 4);
         assert!(r2.manifest.release.is_none());
         assert!(render(&model(), "nope", &s2).is_err());
     }
 
-    /// An integrated edge (#729) gets every profile it may be assigned, but none of what only a
-    /// standalone edge reads: no default profile, client entries or admitted sources.
     #[test]
     fn held_networks_lose_unconfirmed_permissions() {
         use picket_api::unifi_nat::{NetworkPolicy, RedirectMode};
@@ -1795,35 +1750,6 @@ mod tests {
             ..rotated
         });
         assert_eq!(held(&s), ("g1".into(), "r1".into()), "another controller's key");
-    }
-
-    #[test]
-    fn an_integrated_edge_gets_profiles_without_standalone_admission() {
-        let mut m = model();
-        for p in m.profiles.values_mut() {
-            p.edge.admitted_sources = vec!["192.168.1.0/24".into(), "aa:bb:cc:dd:ee:01".into()];
-        }
-        let standalone = render(&m, "e-01", &state()).unwrap().config;
-        assert!(standalone.default_profile.is_some() && !standalone.clients.is_empty());
-        // The edge's own controller makes it integrated.
-        let mut s = state();
-        s.unifi_controller = Some(picket_api::unifi::ControllerConfig {
-            generation: "g1".into(),
-            ..Default::default()
-        });
-        let c = render(&m, "e-01", &s).unwrap().config;
-        assert_eq!(c.default_profile, None);
-        assert!(c.clients.is_empty());
-        assert_eq!(
-            c.profiles.keys().collect::<Vec<_>>(),
-            standalone.profiles.keys().collect::<Vec<_>>()
-        );
-        assert!(
-            c.profiles.values().all(|p| p.admitted_sources.is_empty()),
-            "{:?}",
-            c.profiles
-        );
-        assert_eq!(c.unifi.generation(), Some("g1"));
     }
 
     /// #186 (decision record 0042): the checks of a profile whose `query_log` keeps no record of some

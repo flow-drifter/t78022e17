@@ -21,15 +21,14 @@ use picket_rules::matcher::BundlePurpose;
 
 fn tuning(d: &Dirs) -> Tuning {
     let mut t = Tuning {
-        platform: Some(picket_edge::paths::HostPlatform::Debian),
         clock: Some(picket_edge::clock::Clock::fixed(true)),
-        neighbours: Some(picket_edge::neighbours::Neighbours::new()),
         update_result: Some(d.result.clone()),
         service: Some(false),
         firmware_file: d.data.join("no-such-version-file"),
         import_every: Duration::from_millis(200),
         ..Default::default()
     };
+    picket_edge::testkit::simulate(&mut t);
     t.session.heartbeat = Duration::from_millis(200);
     t.session.backoff_min = Duration::from_millis(50);
     t.session.backoff_max = Duration::from_millis(200);
@@ -127,7 +126,7 @@ impl Env {
         let id = self.core.set_config(cfg);
         self.core.changed(&id);
         assert!(
-            wait_until(T, || edge.active().object_id.as_deref() == Some(id.as_str())
+            wait_until(T, || crate::support::live(&edge, id.as_str())
                 && edge.bundles.record().object.as_deref() == Some(id.as_str()))
             .await,
             "config goes live"
@@ -166,9 +165,9 @@ fn waterfall(record: &Value) -> &[Value] {
 
 fn base_config(groups: Value, upstreams: Value) -> Value {
     json!({
-        "edge": {"id": "e-01", "name": "test-edge", "platform": "debian"},
+        "edge": {"id": "e-01", "name": "test-edge"},
         "listeners": [{"id": "lan-dns", "proto": "dns", "bind": "127.0.0.1:0"}],
-        "default_profile": "default",
+        "lan": "default",
         "profiles": {"default": {"upstream_group": "g"}},
         "upstreams": upstreams,
         "upstream_groups": groups,
@@ -208,7 +207,7 @@ async fn start(cfg: Value, tweak: impl FnOnce(&mut Tuning)) -> Env {
     .unwrap();
     let edge = Arc::clone(&r.edge);
     assert!(
-        wait_until(T, || edge.active().object_id.as_deref() == Some(id.as_str())).await,
+        wait_until(T, || crate::support::live(&edge, id.as_str())).await,
         "config live"
     );
     let has_dns = cfg["listeners"]
@@ -458,7 +457,7 @@ async fn blocks_under_each_block_response_with_ede_and_canaries() {
     // The other block types, through profiles chosen by client ranges.
     for (profile, check) in [("nx", 0), ("nd", 1), ("rf", 2), ("cu", 3)] {
         let mut c = cfg.clone();
-        c["default_profile"] = profile.into();
+        c["lan"] = profile.into();
         env.set_config(&c).await;
         let a = udp_q(env.dns(), &Q::new("x.ads.example.com", 1)).await;
         let canary = udp_q(env.dns(), &Q::new("canary.picket.example", 1)).await;
@@ -731,7 +730,7 @@ async fn host_mappings_answer_as_core_attributes_them() {
     for profile in ["default", "nx", "cu"] {
         if profile != "default" {
             let mut c = cfg.clone();
-            c["default_profile"] = profile.into();
+            c["lan"] = profile.into();
             env.set_config(&c).await;
         }
         for (name, ips) in mappings {
@@ -1050,7 +1049,7 @@ async fn dnssec_do_handling_per_group_kind() {
     assert_eq!(m.types(), vec![46]);
     // A plain group keeps the client's DO.
     let mut c = cfg.clone();
-    c["default_profile"] = "plain".into();
+    c["lan"] = "plain".into();
     env.set_config(&c).await;
     udp_q(env.dns(), &Q::new("p0.example", 1)).await;
     udp_q(env.dns(), &Q::new("p1.example", 1).dnssec()).await;
@@ -1218,8 +1217,9 @@ async fn profile_choice_and_refusals_over_dns_dot_and_doh() {
     cfg["profiles"] = json!({
         "default": {"upstream_group": "g"},
         "strict": {"upstream_group": "g", "block": ["b"]},
-        "adults": {"upstream_group": "g", "admitted_sources": ["10.0.0.0/8"]},
+        "adults": {"upstream_group": "g"},
     });
+    cfg["lan"] = json!({"profile": "default", "additional": ["strict"]});
     let core = MockCore::start().await;
     core.with(|s| s.csr_signer = Some(signer.clone()));
     let env = start_with_core(core, cfg.clone()).await;
@@ -1268,7 +1268,7 @@ async fn profile_choice_and_refusals_over_dns_dot_and_doh() {
         parse(&r[0]).ede().is_empty(),
         "the default profile doesn't block it"
     );
-    // A named profile that doesn't admit the client: DoT REFUSED with EDE 18 and its text.
+    // A named profile the assignment doesn't permit the client: DoT REFUSED with EDE 18 and its text.
     let r = dot(
         env.addr("lan-dot"),
         "adults.dns.home.arpa",
@@ -1355,9 +1355,10 @@ async fn profile_choice_and_refusals_over_dns_dot_and_doh() {
     assert!(cc.starts_with("private, max-age="), "{cc}");
     let age: u32 = cc.trim_start_matches("private, max-age=").parse().unwrap();
     assert!(age <= 300 && age > 200, "{age}");
-    // No profile admits the client: REFUSED with EDE 18 (not permitted from this address).
+    // The assignment gives the client no profile: REFUSED with EDE 18 (not permitted from this
+    // address).
     let mut c = cfg.clone();
-    c["default_profile"] = "adults".into();
+    c["lan"] = "unserved".into();
     env.set_config(&c).await;
     let m = udp_q(env.dns(), &Q::new("x.example", 1)).await;
     assert_eq!(m.rcode, 5);
@@ -1437,7 +1438,6 @@ async fn tls_listeners_speak_only_tls_1_3_and_log_one_refusal_per_client_an_hour
         {"id": "lan-dot", "proto": "dot", "bind": "127.0.0.1:0", "tls": {"managed": "dns.home.arpa"}},
         {"id": "lan-doh", "proto": "doh", "bind": "127.0.0.1:0", "api": true, "tls": {"managed": "dns.home.arpa"}},
     ]);
-    cfg["clients"] = json!([{"name": "old-printer", "source_ips": ["127.0.0.1"]}]);
     let core = MockCore::start().await;
     core.with(|s| s.csr_signer = Some(signer.clone()));
     let env = start_with_core(core, cfg).await;
@@ -1466,8 +1466,8 @@ async fn tls_listeners_speak_only_tls_1_3_and_log_one_refusal_per_client_an_hour
             .unwrap_err();
         assert!(e.to_string().contains("ProtocolVersion"), "{e}");
     }
-    // A TLS 1.2 client without the supported_versions extension, from another address (no
-    // device: no client names it and loopback has no MAC): refused with a protocol_version alert.
+    // A TLS 1.2 client without the supported_versions extension, from another
+    // device: refused with a protocol_version alert.
     for _ in 0..2 {
         let hello = tls12_client_hello("dns.home.arpa");
         assert_eq!(
@@ -1534,7 +1534,7 @@ async fn tls_listeners_speak_only_tls_1_3_and_log_one_refusal_per_client_an_hour
     };
     let dot_ev = find("lan-dot", "127.0.0.1");
     assert_eq!(dot_ev["transport"], "dot");
-    assert_eq!(dot_ev["device"], "old-printer");
+    assert_eq!(dot_ev["device"], "02:00:00:00:00:01");
     assert_eq!(dot_ev["sni"], "strict.dns.home.arpa");
     // rustls's client lists only TLS 1.2 in supported_versions: rustls's refusal says the list
     // has no TLS 1.3, and the edge reads no more of the hello (#157).
@@ -1547,7 +1547,7 @@ async fn tls_listeners_speak_only_tls_1_3_and_log_one_refusal_per_client_an_hour
     // No supported_versions and a legacy version of TLS 1.2: rustls says TLS 1.2.
     let legacy = find("lan-dot", "127.0.0.2");
     assert_eq!(legacy["offered"], "tls12");
-    assert_eq!(legacy["device"], Value::Null);
+    assert_eq!(legacy["device"], "02:00:00:00:00:02");
     assert_eq!(legacy["sni"], "dns.home.arpa");
     env.shutdown().await;
 }
@@ -1586,15 +1586,21 @@ async fn old_hellos_are_reported_and_refusals_key_on_the_device() {
     }
     // One device (one MAC) on two addresses, refused from both: one event, naming its MAC.
     let mac = [0x02, 0, 0, 0, 0, 0x2a];
-    edge.neighbours.apply(&[
-        Change::Upsert {
-            ip: "127.0.0.20".parse().unwrap(),
-            mac,
-        },
-        Change::Upsert {
-            ip: "127.0.0.21".parse().unwrap(),
-            mac,
-        },
+    edge.neighbours.apply_on(&[
+        (
+            Change::Upsert {
+                ip: "127.0.0.20".parse().unwrap(),
+                mac,
+            },
+            picket_edge::testkit::LINK,
+        ),
+        (
+            Change::Upsert {
+                ip: "127.0.0.21".parse().unwrap(),
+                mac,
+            },
+            picket_edge::testkit::LINK,
+        ),
     ]);
     let refusals = || -> Vec<Value> {
         env.core.with(|s| {
@@ -1643,11 +1649,6 @@ async fn old_hellos_are_reported_and_refusals_key_on_the_device() {
         assert_eq!(e[0]["offered"], "no_signature_algorithms", "{client}");
         assert!(e[0].get("sni").is_none(), "rustls read no name: {}", e[0]);
         assert_eq!(e[0]["listener"], "lan-dot");
-        assert!(
-            e[0].get("mac").is_none_or(Value::is_null),
-            "no MAC known: {}",
-            e[0]
-        );
     }
     let device: Vec<&Value> = refusals
         .iter()
@@ -1655,10 +1656,7 @@ async fn old_hellos_are_reported_and_refusals_key_on_the_device() {
         .collect();
     assert_eq!(device.len(), 1, "one device, one event: {refusals:?}");
     assert_eq!(device[0]["source_addr"], "127.0.0.20");
-    assert_eq!(
-        device[0]["device"], "02:00:00:00:00:2a",
-        "named by its MAC (no client names it)"
-    );
+    assert_eq!(device[0]["device"], "02:00:00:00:00:2a", "named by its MAC");
     assert_eq!(device[0]["offered"], "tls12");
     assert_eq!(device[0]["sni"], "dns.home.arpa", "read by rustls past the hello");
     assert_eq!(refusals.len(), 4, "{refusals:?}");
@@ -1681,7 +1679,7 @@ async fn start_with_core(core: MockCore, cfg: Value) -> Env {
     .await
     .unwrap();
     let edge = Arc::clone(&r.edge);
-    assert!(wait_until(T, || edge.active().object_id.as_deref() == Some(id.as_str())).await);
+    assert!(wait_until(T, || crate::support::live(&edge, id.as_str())).await);
     assert!(wait_until(T, || !edge.dns.listeners.local_addrs("lan-dns").is_empty()).await);
     Env { core, _d: d, r }
 }
@@ -2088,7 +2086,7 @@ async fn coalescing_keys_on_cd_and_upstream_do() {
     assert!(cds.contains(&true) && cds.contains(&false));
     // Encrypted group: both clients' queries are DO=1 upstream, so they share one.
     let mut c = cfg.clone();
-    c["default_profile"] = "enc".into();
+    c["lan"] = "enc".into();
     env.set_config(&c).await;
     let (m0, m1) = both(Q::new("same.example", 1), Q::new("same.example", 1).dnssec()).await;
     assert_eq!((m0.rcode, m1.rcode), (0, 0));
@@ -2303,7 +2301,7 @@ async fn stream_tc_fails_the_upstream_and_udp_tc_retries_over_tcp() {
     let transports: Vec<&str> = up.seen().iter().map(|s| s.transport).collect();
     assert_eq!(transports, vec!["udp", "tcp"], "UDP TC retried over TCP");
     let mut c = cfg.clone();
-    c["default_profile"] = "dot".into();
+    c["lan"] = "dot".into();
     env.set_config(&c).await;
     let m = udp_q(env.dns(), &Q::new("tc2.example", 1)).await;
     assert_eq!(m.ips(), vec!["192.0.2.4".parse::<std::net::IpAddr>().unwrap()]);
@@ -2359,7 +2357,7 @@ async fn doh_upstream_and_invalid_answers_are_counted_per_reason() {
     );
     // A malformed answer is counted per reason and upstream; no other upstream → SERVFAIL.
     let mut c = cfg.clone();
-    c["default_profile"] = "p".into();
+    c["lan"] = "p".into();
     env.set_config(&c).await;
     let m = udp_q(env.dns(), &Q::new("y.example", 1)).await;
     assert_eq!(m.ede(), vec![(23, "cause=invalid".to_owned())]);
@@ -2422,13 +2420,12 @@ async fn rate_limits_refuse_without_logging() {
     env.shutdown().await;
 }
 
-/// Two routed sources without a MAC in one client's range keep their own limits: the first
+/// Two sources without a MAC keep their own limits: the first
 /// spending its burst leaves the second's whole.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn routed_sources_in_one_range_are_limited_apart() {
+async fn sources_without_a_mac_are_limited_apart() {
     let up = FakeUpstream::plain(ok_upstream()).await;
     let mut cfg = one_upstream(&up, "udp");
-    cfg["clients"] = json!([{"name": "Branch", "source_ips": ["10.20.0.0/16"]}]);
     cfg["limits"] = json!({"client_qps": 1, "client_inflight": 64});
     let env = start(cfg, |_| {}).await;
     let edge = env.edge();
@@ -2893,7 +2890,7 @@ async fn allowed_binds_reject_and_bind_failures_hold_listener_failed() {
     .await
     .unwrap();
     let edge = Arc::clone(&r.edge);
-    assert!(wait_until(T, || edge.active().object_id.as_deref() == Some(id.as_str())).await);
+    assert!(wait_until(T, || crate::support::live(&edge, id.as_str())).await);
     let kind = picket_api::session::condition_kind::LISTENER_FAILED;
     assert!(wait_until(T, || edge.conditions.is_set(kind, Some("busy"))).await);
     assert!(
@@ -3421,8 +3418,8 @@ async fn doh_and_tcp_listener_edges() {
 
 fn stored_dns_allow(id: &str, target: &str) -> picket_edge::allows::StoredAllow {
     serde_json::from_value(json!({
-        "allow_id": id, "kind": "dns", "device": "127.0.0.1", "source_addr": "127.0.0.1",
-        "target": target, "created_at": "2026-01-01T00:00:00.000000Z",
+        "allow_id": id, "kind": "dns", "device": "02:00:00:00:00:01", "source_addr": "127.0.0.1",
+        "profile": "default", "target": target, "created_at": "2026-01-01T00:00:00.000000Z",
         "expires_at": "2099-01-01T00:00:00.000000Z",
     }))
     .unwrap()
@@ -3739,7 +3736,7 @@ async fn removing_an_interface_ends_its_open_stream_connections() {
     let up = FakeUpstream::plain(ok_upstream()).await;
     let mut cfg = one_upstream(&up, "udp");
     cfg["listeners"] = json!([
-        {"id": "lan-dns", "proto": "dns", "bind": "127.0.0.1:0", "interfaces": ["lo"]},
+        {"id": "lan-dns", "proto": "dns", "bind": "127.255.255.254:0", "interfaces": ["lo"]},
     ]);
     let env = start(cfg.clone(), |_| {}).await;
     let edge = Arc::clone(env.edge());
@@ -3796,7 +3793,7 @@ async fn removing_an_interface_ends_its_open_doh_connections() {
     std::fs::write(tmp.path().join("k.pem"), &k).unwrap();
     cfg["listeners"] = json!([
         {"id": "lan-dns", "proto": "dns", "bind": "127.0.0.1:0"},
-        {"id": "lan-doh", "proto": "doh", "bind": "127.0.0.1:0", "interfaces": ["lo"],
+        {"id": "lan-doh", "proto": "doh", "bind": "127.255.255.254:0", "interfaces": ["lo"],
          "tls": {"cert_file": tmp.path().join("c.pem").to_str().unwrap(), "key_file": tmp.path().join("k.pem").to_str().unwrap()}},
     ]);
     let env = start(cfg.clone(), |_| {}).await;
@@ -3996,7 +3993,7 @@ async fn a_torn_certificate_store_still_serves_dot_after_a_restart_without_core(
 }
 
 fn loopback_source() -> picket_edge::dns::profiles::DeviceKey {
-    picket_edge::dns::profiles::DeviceKey::Addr([127, 0, 0, 1].into())
+    picket_edge::dns::profiles::DeviceKey::Mac(picket_edge::testkit::mac([127, 0, 0, 1].into()))
 }
 
 /// True when the peer closed `s` within `within` (EOF or a reset), reading off what it sent.
@@ -5393,74 +5390,6 @@ async fn an_answer_the_firewall_refuses_is_a_servfail_that_says_why() {
     env.shutdown().await;
 }
 
-/// A standalone edge's kept records carry the key it counts each device's limits and holds its
-/// temporary allows by (#729): devices with their own MACs in one client's shared range stay
-/// distinct devices, and so do routed sources without a MAC there: the range names them and
-/// chooses their profile but never makes them one device. Standalone records carry no `$ctag`
-/// values.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn records_carry_the_device_key_the_edge_counts_by() {
-    use picket_api::logs::Proto;
-    use picket_edge::dns::pipeline::{self, Admitted, Inbound};
-    use picket_edge::neighbours::Change;
-    let up = FakeUpstream::plain(ok_upstream()).await;
-    let mut cfg = one_upstream(&up, "udp");
-    cfg["clients"] = json!([{"name": "Shared lab", "source_ips": ["10.9.0.0/24"]}]);
-    let env = start_with_core(MockCore::start().await, cfg).await;
-    let edge = Arc::clone(env.edge());
-    edge.neighbours.apply(&[
-        Change::Upsert {
-            ip: "10.9.0.2".parse().unwrap(),
-            mac: [0x02, 0, 0, 0, 0, 0x31],
-        },
-        Change::Upsert {
-            ip: "10.9.0.3".parse().unwrap(),
-            mac: [0x02, 0, 0, 0, 0, 0x32],
-        },
-    ]);
-    for (from, name) in [
-        ("10.9.0.2", "first.example"),
-        ("10.9.0.3", "second.example"),
-        ("10.9.0.4", "bare.example"),
-        ("10.9.0.5", "other.example"),
-    ] {
-        let msg = Q::new(name, 1).bytes();
-        let out = pipeline::serve(
-            &edge,
-            Inbound {
-                msg: &msg,
-                client: std::net::SocketAddr::new(from.parse().unwrap(), 53_000),
-                ingress: None,
-                local: None,
-                listener: "lan-dns",
-                udp_payload: 1232,
-                proto: Proto::Udp,
-                named_profile: None,
-                extension: false,
-                internal: false,
-                admitted: Admitted::Here,
-            },
-        )
-        .await;
-        assert_eq!(parse(&out.reply.expect("a reply")).rcode, 0, "{name}");
-    }
-    let first = env.q_record("first.example").await;
-    let second = env.q_record("second.example").await;
-    let bare = env.q_record("bare.example").await;
-    let other = env.q_record("other.example").await;
-    assert_eq!(first["device_key"], "mac:02:00:00:00:00:31", "{first}");
-    assert_eq!(second["device_key"], "mac:02:00:00:00:00:32", "{second}");
-    assert_eq!(bare["device_key"], "addr:10.9.0.4", "{bare}");
-    assert_eq!(other["device_key"], "addr:10.9.0.5", "{other}");
-    assert_eq!(first["device"], second["device"], "one client names both");
-    assert_eq!(bare["device"], "Shared lab", "{bare}");
-    assert_eq!(other["device"], "Shared lab", "{other}");
-    for r in [&first, &second, &bare, &other] {
-        assert!(r.get("ctags").is_none(), "{r}");
-    }
-    env.shutdown().await;
-}
-
 /// A listener kept on a held port survives a restart: `state.json` keeps the held ports and the
 /// listeners kept on them, and the edge binds them again at start, so a port-53 redirect that
 /// still reaches the old port keeps getting answers until it reaches the replacement. While no
@@ -5488,7 +5417,7 @@ async fn a_retained_listener_is_bound_again_after_a_restart() {
     )
     .unwrap();
     write_edge_json(&d.config, Some(&core), json!({}));
-    // An integrated config whose network checks its redirect, with the replacement listener.
+    // A config whose network checks its redirect, with the replacement listener.
     let mut cfg = one_upstream(&up, "udp");
     cfg["listeners"] = json!([{"id": "lan-dns", "proto": "dns", "bind": "127.0.0.1:0"}]);
     cfg["unifi"] =

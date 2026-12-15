@@ -1,7 +1,7 @@
 //! The object-level parity gate (#153 §3.11, step 6): random old and new objects (allow and
-//! block bundles, each profile's allow and block lists and response checks, the client table, and
+//! block bundles, each profile's allow and block lists and response checks, and
 //! the lookup provider and verdict set the profiles attach) whose every publication runs a corpus
-//! of queries through the DNS pipeline, from the clients the table names.
+//! of queries through the DNS pipeline, from the clients of one assignment.
 //!
 //! The reference for a complete revision is what an edge started fresh on it answers: the
 //! within-bundle gates hold a full load to `picket_rules`' matcher, so this gate holds the
@@ -85,23 +85,32 @@ pub const ALLOW: [&str; 2] = ["w", "x"];
 pub const BLOCK: [&str; 3] = ["a", "b", "c"];
 pub const PROFILES: [&str; 3] = ["default", "home", "kids"];
 
-/// The client table's entries: (name, range, tags). Each revision gives each a profile, or none;
-/// `$client` rules match the name, `$ctag` rules the tags (edge.md §5; rules.md §4).
-pub const CLIENTS: [(&str, &str, &[&str]); 4] = [
-    ("tablet", "10.0.0.1", &["kids"]),
-    ("laptop", "10.0.0.2", &["adults"]),
-    ("lab", "10.0.1.0/24", &["lab"]),
-    ("lab-pi", "10.0.1.7", &["lab", "kids"]),
+/// The simulated LAN's devices with mapped groups: (address, the groups' profile, if they give
+/// one, and their tags). `$client` rules match the MAC, `$ctag` rules the tags (rules.md §4). One
+/// assignment covers every revision: core changes it apart from the config.
+pub const CLIENTS: [(&str, Option<&str>, &[&str]); 5] = [
+    ("127.0.0.1", Some("kids"), &["kids"]),
+    ("127.0.0.2", None, &["adults"]),
+    ("127.0.0.3", None, &["lab"]),
+    ("127.0.0.4", None, &["lab", "kids"]),
+    ("127.0.0.6", Some("home"), &[]),
 ];
 
-/// The client `$client` rules name, and the tag `$ctag` rules ask for: the two traits that tell
-/// one client of a profile from another ([`client_differs`]).
-pub const CLIENT_NAMED: &str = "laptop";
+/// The MAC `$client` rules name (`127.0.0.2`'s), and the tag `$ctag` rules ask for: the two
+/// traits that tell one client of a profile from another ([`client_differs`]).
+pub const CLIENT_NAMED: &str = "02:00:00:00:00:02";
 pub const CLIENT_TAG: &str = "kids";
 
-/// The addresses queries come from: each entry's, one inside the range only, and one no entry
-/// names (the default profile, and no client name or tag).
-pub const SOURCES: [&str; 5] = ["10.0.0.1", "10.0.0.2", "10.0.1.5", "10.0.1.7", "192.168.9.9"];
+/// The addresses queries come from: each device's, and one in no group (the network's profile,
+/// and no tag).
+pub const SOURCES: [&str; 6] = [
+    "127.0.0.1",
+    "127.0.0.2",
+    "127.0.0.3",
+    "127.0.0.4",
+    "127.0.0.5",
+    "127.0.0.6",
+];
 
 /// The lookup provider a revision runs, and the generation of its verdict set (providers.md §4).
 pub const PROVIDER: &str = "vp";
@@ -203,8 +212,6 @@ impl ProviderSpec {
 pub struct ObjectRevision {
     pub bundles: BTreeMap<String, BundleSpec>,
     pub profiles: BTreeMap<String, ProfileSpec>,
-    /// Each client entry's profile.
-    pub clients: Vec<Option<String>>,
     /// The lookup provider the config runs. One is enough for the gate: taint and closure work
     /// per provider unit (#153 §3.3), so a second would repeat the first's paths.
     pub provider: Option<ProviderSpec>,
@@ -277,8 +284,8 @@ impl ObjectRevision {
                         "@@||D^$important",
                         "||D^$ctag=T",
                         "@@||D^$ctag=T",
-                        "||D^$client=C",
-                        "@@||D^$client=C",
+                        "||D^$client='C'",
+                        "@@||D^$client='C'",
                     ])
                 };
                 if form.is_empty() {
@@ -406,20 +413,9 @@ impl ObjectRevision {
                 s.attach = None;
             }
         }
-        let clients = CLIENTS
-            .iter()
-            .enumerate()
-            .map(|(i, _)| match like {
-                Some(l) if rng.below(2) == 0 => l.clients[i].clone(),
-                _ => rng
-                    .pick(&[None, Some("home"), Some("kids"), Some("default")])
-                    .map(str::to_owned),
-            })
-            .collect();
         ObjectRevision {
             bundles,
             profiles,
-            clients,
             provider,
         }
     }
@@ -578,11 +574,13 @@ impl ObjectRevision {
                 )
             })
             .collect();
-        let clients: Vec<Value> = CLIENTS
+        let clients: serde_json::Map<String, Value> = CLIENTS
             .iter()
-            .zip(&self.clients)
-            .map(|((name, range, tags), p)| {
-                json!({"name": name, "source_ips": [range], "tags": tags, "profile": p})
+            .map(|(ip, profile, tags)| {
+                (
+                    (*ip).to_owned(),
+                    json!({"profiles": profile.iter().collect::<Vec<_>>(), "ctags": tags}),
+                )
             })
             .collect();
         let providers = match &self.provider {
@@ -605,10 +603,9 @@ impl ObjectRevision {
             None => json!({}),
         };
         json!({
-            "edge": {"id": "e-01", "name": "test-edge", "platform": "debian"},
+            "edge": {"id": "e-01", "name": "test-edge"},
             "listeners": [{"id": "lan-dns", "proto": "dns", "bind": "127.0.0.1:0"}],
-            "default_profile": "default",
-            "clients": clients,
+            "lan": {"profile": PROFILES[0], "clients": clients},
             "profiles": profiles,
             "upstreams": {"up1": crate::dnsh::plain_upstream(up, "udp")},
             "upstream_groups": {"g": {"upstreams": ["up1"], "strategy": "failover"}},
@@ -630,10 +627,9 @@ pub const SHIELDED: &str = "track.demo";
 /// [`SHIELDED`] and is the same in both revisions, while the block bundle `a`, first in
 /// `default`'s block list in both, blocks it in the target only. The list change taints
 /// `default`, so `a` stages, and a degraded split swaps it part by part: once its part holding
-/// the name is the target's, only `x` in the served allow list keeps the name unblocked while
-/// the running client table still sends a client to `default`. No other bundle of either
-/// revision writes a rule for the name, so each revision leaves it unblocked (the target by
-/// `x`), and the source no client entry holds is on `default` in both. `a` holds no scope role,
+/// the name is the target's, only `x` in the served allow list keeps the name unblocked. No
+/// other bundle of either revision writes a rule for the name, so each revision leaves it
+/// unblocked (the target by `x`). `a` holds no scope role,
 /// so the split swaps it under a layer or the fast path. The rest of both revisions is as drawn.
 pub fn shield_by_transitional_lists(old: &mut ObjectRevision, new: &mut ObjectRevision) {
     let rule = format!("||{SHIELDED}^");
@@ -799,14 +795,10 @@ pub struct ObjectObserver {
 
 impl PublicationObserver for ObjectObserver {
     fn published(&self, edge: &Edge, state: &ActiveState) {
-        let Some(rt) = state.dns.as_ref() else {
+        // An edge without an assignment refuses everyone, and one may come between two queries.
+        if edge.assignment.held().is_none() {
             return;
-        };
-        let allow = rt
-            .profiles
-            .iter()
-            .map(|(p, r)| (p.clone(), r.cfg.allow.clone()))
-            .collect();
+        }
         let seen = tokio::task::block_in_place(|| {
             tokio::runtime::Handle::current().block_on(evaluate(edge, &self.queries))
         });
@@ -814,7 +806,15 @@ impl PublicationObserver for ObjectObserver {
             clippy::let_underscore_must_use,
             reason = "test synchronization channel where peer may already have exited"
         )]
-        let _ = self.send.send(ObjectPublication {
+        let _ = self.send.send(ObjectPublication::of(edge, state, seen));
+    }
+}
+
+impl ObjectPublication {
+    /// `state` as published, which answers `seen`.
+    pub fn of(edge: &Edge, state: &ActiveState, seen: Vec<Seen>) -> Self {
+        let bundles = &state.bundles.bundles;
+        Self {
             object: state.object_id.clone(),
             versions: state
                 .versions
@@ -822,44 +822,22 @@ impl PublicationObserver for ObjectObserver {
                 .map(|v| v.bundles.clone())
                 .unwrap_or_default(),
             seen,
-            layered: state
-                .bundles
-                .bundles
-                .values()
-                .filter(|b| !b.layer().is_empty())
-                .count(),
-            unions: state
-                .bundles
-                .bundles
-                .values()
-                .filter(|b| b.previous().is_some())
-                .count(),
-            allow,
+            layered: bundles.values().filter(|b| !b.layer().is_empty()).count(),
+            unions: bundles.values().filter(|b| b.previous().is_some()).count(),
+            allow: state
+                .dns
+                .iter()
+                .flat_map(|rt| &rt.profiles)
+                .map(|(p, r)| (p.clone(), r.cfg.allow.clone()))
+                .collect(),
             executed: edge.bundles.executed(),
-        });
+        }
     }
 }
 
-/// The profile serving a query from `source` under `rev` (edge.md §5): the first profile of the
-/// client entries whose ranges hold it, most specific first (ties to the first listed), else the
-/// default profile. Every profile admits every client here.
-pub fn profile_of(rev: &ObjectRevision, source: IpAddr) -> String {
-    let IpAddr::V4(src) = source else {
-        return PROFILES[0].to_owned();
-    };
-    let mut holding: Vec<(u32, usize, &String)> = Vec::new();
-    for (i, ((_, range, _), p)) in CLIENTS.iter().zip(&rev.clients).enumerate() {
-        let bits: u32 = range.split_once('/').map_or(32, |(_, b)| b.parse().unwrap());
-        if holds(range, IpAddr::V4(src))
-            && let Some(p) = p
-        {
-            holding.push((bits, i, p));
-        }
-    }
-    holding.sort_by_key(|(bits, i, _)| (std::cmp::Reverse(*bits), *i));
-    holding
-        .first()
-        .map_or_else(|| PROFILES[0].to_owned(), |(_, _, p)| (*p).clone())
+/// The profile serving a query from `source`: its groups' profile, else the network's.
+pub fn profile_of(source: IpAddr) -> &'static str {
+    entry_of(source).and_then(|i| CLIENTS[i].1).unwrap_or(PROFILES[0])
 }
 
 /// True when `spec` writes a rule that bears on `name`: one for the name itself, for a parent of
@@ -914,36 +892,32 @@ fn read_unshielded(rev: &ObjectRevision, profiles: &BTreeSet<String>) -> BTreeSe
     out
 }
 
-/// The naming client supplies rule names and tags even when another entry supplies the profile.
-/// The most specific matching range wins, with ties going to the first listed entry.
-/// `None`: no entry, so no client name or tag.
-fn entry_of(rev: &ObjectRevision, source: IpAddr) -> Option<usize> {
-    let mut holding: Vec<(u32, usize)> = CLIENTS
+/// The device `source` is in [`CLIENTS`], if it is in a mapped group.
+fn entry_of(source: IpAddr) -> Option<usize> {
+    CLIENTS
         .iter()
-        .zip(&rev.clients)
-        .enumerate()
-        .filter(|(_, ((_, range, _), _))| holds(range, source))
-        .map(|(i, ((_, range, _), _))| (range.split_once('/').map_or(32, |(_, b)| b.parse().unwrap()), i))
-        .collect();
-    holding.sort_by_key(|(bits, i)| (std::cmp::Reverse(*bits), *i));
-    holding.first().map(|(_, i)| *i)
+        .position(|(ip, _, _)| ip.parse::<IpAddr>().is_ok_and(|ip| ip == source))
 }
 
-/// What `spec`'s rules decide for `name` asked by client entry `entry` (an A query), by
+/// The MAC `source` has on the simulated LAN.
+fn mac_of(source: IpAddr) -> String {
+    picket_edge::neighbours::format_mac(&picket_edge::testkit::mac(source))
+}
+
+/// What `spec`'s rules decide for `name` asked from `source` (an A query), by
 /// `picket_rules`' matcher, the reference the within-bundle gates hold a full load to: the
 /// gate's expectation of a rule's effect comes from the rules, not from the edge.
-fn outcome_of(spec: &BundleSpec, name: &str, entry: Option<usize>) -> Outcome {
+fn outcome_of(spec: &BundleSpec, name: &str, source: IpAddr) -> Outcome {
     let refs: Vec<&str> = spec.rules.iter().map(String::as_str).collect();
     let m = BundleMatcher::new(spec.purpose, crate::bundlekit::parse_rules(&refs));
-    let (names, tags): (Vec<&str>, Vec<&str>) = match entry {
-        Some(i) => (vec![CLIENTS[i].0], CLIENTS[i].2.to_vec()),
-        None => (Vec::new(), Vec::new()),
-    };
+    let mac = mac_of(source);
+    let names = [mac.as_str()];
+    let tags = entry_of(source).map_or(&[][..], |i| CLIENTS[i].2);
     let ctx = QueryCtx {
         qtype: 1,
         client_ip: None,
         client_names: &names,
-        client_tags: &tags,
+        client_tags: tags,
     };
     m.match_dotted(name, &ctx).outcome
 }
@@ -985,7 +959,7 @@ pub struct Untouched {
 /// hold union mode itself to the assertion; `Untouched::unions` marks them.
 ///
 /// The transitional runtime protects a query too (#120). Until the config swap the edge serves
-/// the running revision's client table, so the profile `p` the running revision gives the client,
+/// the running revision's profiles, so the client's profile `p` there,
 /// with `p`'s running allow list followed by the bundles only the target's `p` lists (§3.9). An
 /// allow match at ladder step 2 answers before step 3 and turns the lookup off, so a query an
 /// allow bundle of that list allows is unblocked whatever the block bundles' parts are. That
@@ -1030,7 +1004,7 @@ pub fn untouched(
         if read.contains_key(&q.client) {
             continue;
         }
-        let profiles = BTreeSet::from([profile_of(old, q.client), profile_of(new, q.client)]);
+        let profiles = BTreeSet::from([profile_of(q.client).to_owned()]);
         let reach: BTreeSet<String> = read_by(old, &profiles)
             .union(&read_by(new, &profiles))
             .cloned()
@@ -1075,10 +1049,11 @@ pub fn untouched(
     // Whether a bundle's rules allow a name, settled once per (bundle, name): allow bundles hold
     // no client-dependent rule.
     let mut allowed: BTreeMap<(*const BundleSpec, String), bool> = BTreeMap::new();
+    let stranger = IpAddr::from([127, 0, 0, 5]);
     let mut allows = |spec: &BundleSpec, name: &str| -> bool {
         *allowed
             .entry((std::ptr::from_ref(spec), name.to_owned()))
-            .or_insert_with(|| outcome_of(spec, name, None) == Outcome::Allow)
+            .or_insert_with(|| outcome_of(spec, name, stranger) == Outcome::Allow)
     };
     let mut out = Untouched {
         all: Vec::with_capacity(queries.len()),
@@ -1093,7 +1068,7 @@ pub fn untouched(
             .map(|(b, shielded)| (*b, *shielded))
             .collect();
         let by_unions = deciding.iter().all(|(_, s)| *s);
-        let p = profile_of(old, q.client);
+        let p = profile_of(q.client).to_owned();
         let by_lists = !by_unions
             && deciding.iter().all(|(b, _)| kept(b))
             && added
@@ -1136,7 +1111,7 @@ fn shield_of(
     allows: &mut impl FnMut(&BundleSpec, &str) -> bool,
 ) -> Option<String> {
     let running = old.profiles.get(p)?;
-    let entry = entry_of(old, q.client);
+    let entry = q.client;
     let versions =
         |b: &String| -> Vec<&BundleSpec> { [old, new].iter().filter_map(|r| r.bundles.get(b)).collect() };
     let bears = |b: &String| versions(b).iter().any(|s| decides(s, &q.name));
@@ -1183,7 +1158,7 @@ pub fn cname_stage_block(rev: &ObjectRevision, reference: &[Seen], queries: &[Ob
         }
         // The response stage runs the profile's ladder, so only a bundle of that ladder can have
         // blocked the alias; one in a scope role decides whether the provider runs, not this.
-        let Some(profile) = rev.profiles.get(&profile_of(rev, q.client)) else {
+        let Some(profile) = rev.profiles.get(profile_of(q.client)) else {
             return false;
         };
         let wrote = |name: &str| {
@@ -1205,7 +1180,7 @@ pub fn verdict_set_blocked(rev: &ObjectRevision, reference: &[Seen], queries: &[
         if *s != Seen::Blocked || !VERDICT_NAMES.contains(&q.name.as_str()) {
             return false;
         }
-        let Some(profile) = rev.profiles.get(&profile_of(rev, q.client)) else {
+        let Some(profile) = rev.profiles.get(profile_of(q.client)) else {
             return false;
         };
         !profile
@@ -1216,30 +1191,20 @@ pub fn verdict_set_blocked(rev: &ObjectRevision, reference: &[Seen], queries: &[
     })
 }
 
-/// Whether some name answers two ways under `rev` to two clients of one profile that differ only
+/// Whether some name answers two ways under one revision to two clients of one profile that differ only
 /// in the `$client` rules' name, and whether to two that differ only in the `kids` tag. With the
 /// same profile and the same bundles, only a `$client` rule can decide the first pair apart and
 /// only a `$ctag` rule the second, so each stands for its own modifier (`reference` is what an
 /// edge started fresh on `rev` answered).
-pub fn client_differs(rev: &ObjectRevision, reference: &[Seen], queries: &[ObjectQuery]) -> (bool, bool) {
-    let named = |ip: IpAddr| {
-        CLIENTS
-            .iter()
-            .zip(&rev.clients)
-            .any(|((name, range, _), _)| *name == CLIENT_NAMED && holds(range, ip))
-    };
-    let tagged = |ip: IpAddr| {
-        CLIENTS
-            .iter()
-            .zip(&rev.clients)
-            .any(|((_, range, tags), _)| tags.contains(&CLIENT_TAG) && holds(range, ip))
-    };
+pub fn client_differs(reference: &[Seen], queries: &[ObjectQuery]) -> (bool, bool) {
+    let named = |ip: IpAddr| mac_of(ip) == CLIENT_NAMED;
+    let tagged = |ip: IpAddr| entry_of(ip).is_some_and(|i| CLIENTS[i].2.contains(&CLIENT_TAG));
     // By (profile, name): what each client saw, with the two traits that can tell them apart.
     /// (named by `$client`, carrying the `$ctag` tag, what it saw).
     type Saw<'a> = (bool, bool, &'a Seen);
-    let mut by: BTreeMap<(String, &str), Vec<Saw<'_>>> = BTreeMap::new();
+    let mut by: BTreeMap<(&str, &str), Vec<Saw<'_>>> = BTreeMap::new();
     for (q, s) in queries.iter().zip(reference) {
-        by.entry((profile_of(rev, q.client), q.name.as_str()))
+        by.entry((profile_of(q.client), q.name.as_str()))
             .or_default()
             .push((named(q.client), tagged(q.client), s));
     }
@@ -1256,18 +1221,6 @@ pub fn client_differs(rev: &ObjectRevision, reference: &[Seen], queries: &[Objec
         }
     }
     differs
-}
-
-/// True when the address range `range` holds `ip`.
-fn holds(range: &str, ip: IpAddr) -> bool {
-    let (IpAddr::V4(ip), Some((addr, bits))) = (ip, range.split_once('/').or(Some((range, "32")))) else {
-        return false;
-    };
-    let (Ok(addr), Ok(bits)) = (addr.parse::<std::net::Ipv4Addr>(), bits.parse::<u32>()) else {
-        return false;
-    };
-    let mask = u32::MAX.checked_shl(32 - bits).unwrap_or(0);
-    u32::from(ip) & mask == u32::from(addr) & mask
 }
 
 /// Violations of the gate, gathered over every seed so a failing run names them all.

@@ -5,7 +5,7 @@
 //! one the edge runs as written: nothing core accepts is dropped or changed at the edge. The edge
 //! still applies them to whatever arrives, and says so in its journal when it has to.
 //!
-//! Counts are per edge config object: every edge gets every client and profile, its own
+//! Counts are per edge config object: every edge gets every profile, its own
 //! listeners, and the upstreams of every group those profiles and their forward zones use
 //! (`edges::render` in core).
 
@@ -26,18 +26,10 @@ pub const LISTENER_IDLE_TIMEOUT_MS: RangeInclusive<u32> = 1_000..=600_000;
 /// `limits.udp_payload`.
 pub const LISTENER_UDP_PAYLOAD: RangeInclusive<u16> = 512..=4_096;
 
-// --- Clients and profiles -----------------------------------------------------------------------
+// --- Profiles -----------------------------------------------------------------------------------
 
-/// Clients in one config.
-pub const CLIENTS: usize = 4_096;
-/// A client's MACs, and its address ranges (each list).
-pub const CLIENT_SOURCES: usize = 4_096;
-/// A client's tags.
-pub const CLIENT_TAGS: usize = 64;
 /// Profiles in one config (more and the edge refuses the whole config).
 pub const PROFILES: usize = 1_024;
-/// A profile's `admitted_sources`.
-pub const PROFILE_SOURCES: usize = 4_096;
 /// Forward zones one profile lists.
 pub const PROFILE_FORWARD_ZONES: usize = 256;
 /// Lookup providers one profile attaches `before_answer`.

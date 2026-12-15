@@ -1,6 +1,5 @@
-//! An integrated edge's window (#729): each record is replayed under the profile its own
-//! assignment chose, never the standalone choice of client entries or the default profile, with
-//! the `$client` and `$ctag` it was served with. When a check has no verified identity, a
+//! A window's profile and identity (#729): each record is replayed under the profile its own
+//! assignment chose, with the `$client` and `$ctag` it was served with. When a check has no verified identity, a
 //! rule that turns on it leaves that record indeterminate; others are still judged.
 
 use super::*;
@@ -28,16 +27,7 @@ async fn integrated_window_replays_each_records_own_choice_and_tags() {
         json!({"id": "p-int", "name": "p-int", "block": ["b1", "b-tag"]}),
     )
     .await;
-    // A standalone default and a client entry for the source: an integrated edge uses neither.
-    put_entity(
-        &s.c,
-        "clients",
-        "tablet",
-        json!({"name": "tablet", "source_ips": ["192.0.2.10/32"], "profile": "p1", "tags": ["kids"]}),
-    )
-    .await;
-    // The edge's own controller makes it integrated.
-    common::bundles::connect_unifi(&s.c, &s.edge.id).await;
+    common::unifi::connect(&s.c, &s.edge.id).await;
     let (obj_o, cfg_o) = publish_now(&s).await;
     let body: Value = s
         .scalar_core::<String>(&format!(
@@ -46,7 +36,7 @@ async fn integrated_window_replays_each_records_own_choice_and_tags() {
         .await
         .parse()
         .unwrap();
-    assert!(body["unifi"]["controller"].is_object(), "O is integrated: {body}");
+    assert!(body["unifi"]["controller"].is_object(), "{body}");
     save(
         &s.c,
         "f-sec",
@@ -86,7 +76,7 @@ async fn integrated_window_replays_each_records_own_choice_and_tags() {
         ev("boot-1", 20, t0, "activation_started", json!({"attempt_id": aid, "previous_object": obj_o, "target_object": obj_t, "seq_start": 20})),
         // Blocked for its `kids` tag: both revisions block it too.
         rec(21, "kids.example", "block", tag_block, Some(MAC1), &["kids"]),
-        // Untagged: both revisions allow it, whatever the client entry's tags.
+        // Untagged: both revisions allow it.
         rec(22, "kids.example", "allow", Value::Null, Some(MAC2), &[]),
         // Transition-only: who asked decides, and the record doesn't say.
         rec(23, "kids.example", "allow", Value::Null, None, &[]),

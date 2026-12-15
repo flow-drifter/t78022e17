@@ -21,9 +21,6 @@ fuzz_target!(|data: &[u8]| {
     if let Ok(x) = serde_json::from_value::<ProfileDef>(v.clone()) {
         m.profiles.insert(x.id.clone(), x);
     }
-    if let Ok(x) = serde_json::from_value::<ClientDef>(v.clone()) {
-        m.clients.push(x);
-    }
     if let Ok(x) = serde_json::from_value::<ListenerDef>(v.clone()) {
         m.listeners.insert(x.id.clone(), x);
     }

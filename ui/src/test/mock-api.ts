@@ -6,7 +6,7 @@ import { feedIntentView, feedView, providerIntentView, providerView } from "./fe
 import { edgeIntentView, edgeRetentionH, edgeView, profileIntentView, profileView } from "./local-core";
 import { NetStore, viewOf } from "./net-model";
 import { answerViolations, contractViolations, isJsonType, refusalViolations } from "./contract";
-import { deviceAnswer, protectionAnswer, reachAnswer, withConfigured } from "./devices";
+import { deviceAnswer, protectionAnswer, reachAnswer } from "./devices";
 import { withRollout } from "./rollout";
 import { w5Get } from "./core-w5";
 
@@ -120,7 +120,7 @@ export function mockApi(routes: Route[] = []) {
       // A body function may answer later (a promise): a response held back while the test acts.
       const b = typeof r.body === "function" ? await (r.body as (c: Call) => unknown)(call) : r.body;
       const [status, raw] = isReply(b) ? [b.status, b.body ?? {}] : [r.status ?? 200, b ?? {}];
-      const answer = withRollout(path, withConfigured(path, raw, lookup));
+      const answer = withRollout(path, raw);
       // An error core can't give on an endpoint whose refusals the UI tells apart, or not for this
       // request (test/contract.ts), and an answer the UI reads a new field of in another shape.
       if (url.pathname.startsWith(PREFIX)) violations.push(...refusalViolations(req.method, path, status, answer, refused), ...answerViolations(req.method, path, status, answer));
@@ -130,8 +130,8 @@ export function mockApi(routes: Route[] = []) {
       violations.push(...refused);
       return respond(422, { error: { code: "invalid", message: `mock: core would refuse this: ${refused.join("; ")}` } });
     }
-    if (req.method === "GET" && Object.hasOwn(fx, path)) return respond(200, withRollout(path, withConfigured(path, fx[path], lookup)));
-    // A device, and its protection, from the devices and clients served here (test/devices.ts).
+    if (req.method === "GET" && Object.hasOwn(fx, path)) return respond(200, withRollout(path, fx[path]));
+    // A device, and its protection, from the devices and profiles served here (test/devices.ts).
     const devicesToo = (p: string) => lookup(p) ?? (p === "/devices" ? w5Get(p, new URLSearchParams()) : undefined);
     const device = req.method === "GET" ? deviceAnswer(path, devicesToo) : undefined;
     if (device !== undefined) return device ? respond(200, device) : respond(404, { error: { code: "not_found", message: "no logged query from this device is retained" } });
@@ -223,7 +223,7 @@ export function mockApi(routes: Route[] = []) {
       if (got && typeof got === "object") return respond(200, localViewOf[1] === "profiles" ? profileView(got as Record<string, unknown>) : edgeView(got as Record<string, unknown>));
     }
     const w5 = req.method === "GET" ? w5Get(path, url.searchParams) : undefined;
-    if (w5 !== undefined) return respond(200, withConfigured(path, w5, lookup));
+    if (w5 !== undefined) return respond(200, w5);
     if (req.method === "GET" && path === "/metrics") return respond(200, { step_s: 300, series: [] });
     // The shell's startup read (features/session): a signed-in browser (web/session.rs `SessionView`).
     if (req.method === "GET" && path === "/session") {

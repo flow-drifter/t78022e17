@@ -787,7 +787,6 @@ mod apply_tests {
     use crate::engine::{self, Engine};
     use crate::fake::FakeBackend;
     use crate::fast;
-    use crate::iptables::Platform;
     use std::sync::mpsc::sync_channel;
 
     const EDGE: u32 = 1001;
@@ -826,7 +825,7 @@ mod apply_tests {
         })
         .await
         .expect("the second apply did not replace the first");
-        let engine = Engine::new(b.clone(), shared.clone(), Platform::Debian);
+        let engine = Engine::new(b.clone(), shared.clone());
         std::thread::spawn(move || engine::run(engine, rx));
         for r in [first.await.unwrap(), second.await.unwrap()] {
             assert_eq!(r["type"], "apply", "{r}");
@@ -868,7 +867,7 @@ mod apply_tests {
                 }
             }
         });
-        let engine = Engine::new(b.clone(), shared.clone(), Platform::Debian);
+        let engine = Engine::new(b.clone(), shared.clone());
         std::thread::spawn(move || engine::run(engine, rx));
         let r = timeout(Duration::from_secs(1), drx).await;
         stop.store(true, Ordering::Relaxed);
@@ -915,7 +914,7 @@ mod apply_tests {
                 applies
             }
         });
-        let engine = Engine::new(b.clone(), shared.clone(), Platform::Debian);
+        let engine = Engine::new(b.clone(), shared.clone());
         let engine = std::thread::spawn(move || engine::run(engine, rx));
         let r = timeout(Duration::from_secs(2), drx).await;
         stop.store(true, Ordering::Relaxed);

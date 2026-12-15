@@ -5,6 +5,7 @@ mod pipeline;
 use crate::common;
 use common::bundles::{get, load, manual_feed, put_entity, ui};
 use common::edge::FakeEdge;
+use common::unifi::{CHILD, CLIENT, assign, bind};
 use common::{Core, FileSave};
 use picket_core::clock::ManualTime;
 use picket_lookup::testkit::ScriptedModule;
@@ -45,12 +46,11 @@ async fn save_feed(c: &Core, feed: &str, text: &str) {
 }
 
 async fn setup() -> (Core, FakeEdge) {
-    let time = ManualTime::new();
-    let c = common::start_core_at(
-        Some(json!({"web":{"tls":"off"},"default_profile":"default"})),
-        &time,
-    )
-    .await;
+    setup_at(&ManualTime::new()).await
+}
+
+async fn setup_at(time: &ManualTime) -> (Core, FakeEdge) {
+    let c = common::start_core_at(Some(json!({"web":{"tls":"off"}})), time).await;
     c.state.clock.pin(true);
     let edge = FakeEdge::registered(&c, "preview-edge").await;
     edge.report_modules(&c).await;
@@ -59,12 +59,7 @@ async fn setup() -> (Core, FakeEdge) {
     put_entity(&c,"bundles","preview-block",json!({"id":"preview-block","name":"Preview block","purpose":"block","feeds":[{"feed":"preview-feed"}]})).await;
     put_entity(&c,"bundles","preview-allow",json!({"id":"preview-allow","name":"Preview allow","purpose":"allow","feeds":[{"feed":"preview-allow-feed"}]})).await;
     put_entity(&c, "profiles", "preview-profile", profile()).await;
-    let r = ui(&c, Method::PUT, "/settings")
-        .json(&json!({"default_profile":"preview-profile"}))
-        .send()
-        .await
-        .unwrap();
-    assert!(r.status().is_success(), "{}", r.text().await.unwrap());
+    assign(&c, &edge, "preview-profile", &[]).await;
     save(&c, RULES).await;
     save_feed(&c, "preview-allow-feed", "||allowed.preview.demo^\n").await;
     (c, edge)
@@ -178,6 +173,7 @@ async fn shared_matcher_and_compiled_edge_policy_agree() {
         .unwrap();
     c.state.edges.hub.update_live(&edge.id, |live| {
         live.last_seen = Some(c.state.clock.now());
+        live.have.assignment = served.manifest.assignment.as_ref().map(|a| a.id.clone());
         live.versions = Some(picket_api::logs::Versions {
             config: served.config_id.clone(),
             bundles: served
@@ -193,6 +189,21 @@ async fn shared_matcher_and_compiled_edge_policy_agree() {
         preview(&c, body(&edge, "exact.preview.demo")).await["before"]["policy"]["confirmation"],
         "confirmed"
     );
+    let applied = |id: Option<String>| {
+        c.state
+            .edges
+            .hub
+            .update_live(&edge.id, |live| live.have.assignment = id.clone());
+    };
+    applied(Some("0".repeat(64)));
+    let r = preview(&c, body(&edge, "exact.preview.demo")).await;
+    assert_eq!(
+        r["before"]["policy"]["confirmation"], "unconfirmed",
+        "the edge still applies another assignment"
+    );
+    let assignment = served.manifest.assignment.as_ref().map(|a| a.id.clone());
+    assert_eq!(r["before"]["policy"]["assignment"], json!(assignment));
+    applied(assignment);
     c.state.edges.hub.update_live(&edge.id, |live| {
         live.versions.as_mut().unwrap().config = "0000000000000000".into()
     });
@@ -249,6 +260,9 @@ async fn sample_checks_cname_chain_mappings_allow_and_profile_bypass() {
         json!({"id":"preview-bypass","name":"No filtering"}),
     )
     .await;
+    common::settled(&c).await;
+    let extra = json!({"kind": "network", "object": "lan", "profile": "preview-bypass", "additional": true});
+    bind(&c, &edge, extra).await;
     common::settled(&c).await;
     b["profile"] = json!("preview-bypass");
     b["name"] = json!("exact.preview.demo");
@@ -309,23 +323,27 @@ async fn serving_proposed_historical_and_source_selection_are_explicit() {
     let (status, r) = request(&c, &b).await;
     assert_eq!(status, StatusCode::GONE);
     assert_eq!(r["error"]["code"], "version_not_retained");
-    put_entity(&c,"clients","preview-client",json!({"name":"preview-client","macs":["02:00:00:00:00:11"],"profile":"preview-profile","tags":["child"]})).await;
-    common::settled(&c).await;
     let mut b = body(&edge, "tagged.preview.demo");
-    b["device"] = json!("preview-client");
-    b["address"] = json!("192.0.2.20");
-    let r = preview(&c, b).await;
-    assert_eq!(r["before"]["selection"]["reason"], "client_mac");
-    assert_eq!(r["before"]["selection"]["client"], "preview-client");
-    put_entity(&c,"clients","preview-range",json!({"name":"preview-range","source_ips":["192.0.2.0/24"],"tags":["child"],"profile":"preview-profile"})).await;
-    common::settled(&c).await;
-    save(&c, RULES).await;
-    let r = preview(&c, body(&edge, "tagged.preview.demo")).await;
-    assert_eq!(r["before"]["selection"]["reason"], "client_range");
+    b["device"] = json!("192.0.2.21");
+    let r = preview(&c, b.clone()).await;
     assert_eq!(
-        r["before"]["outcome"], "block_response",
-        "source-range naming supplies matcher tags: {r}"
+        r["before"]["outcome"], "answer",
+        "no rule here names the tag: {r}"
     );
+    save(&c, RULES).await;
+    let r = preview(&c, b).await;
+    assert_eq!(
+        r["source"],
+        json!({"address":"192.0.2.21","address_from":"device_key","last_seen_at":null,"mac":CHILD,"mac_from":"controller"})
+    );
+    assert_eq!(
+        r["before"]["selection"],
+        json!({"profile":"preview-profile","reason":"group_profile"})
+    );
+    assert_eq!(r["before"]["outcome"], "block_response", "its group's tag: {r}");
+    let r = preview(&c, body(&edge, "tagged.preview.demo")).await;
+    assert_eq!(r["before"]["selection"]["reason"], "network_profile", "{r}");
+    assert_eq!(r["before"]["outcome"], "answer", "{r}");
     c.stop.cancel();
 }
 
@@ -555,13 +573,6 @@ async fn managed_children_and_any_follow_the_edges_early_paths() {
         let actual = runtime.managed_answer(qname.as_name()).unwrap();
         assert_eq!(r["before"]["response"]["source"], "managed_listener", "{r}");
         assert_eq!(r["before"]["response"]["addresses"], json!(actual.ips));
-        assert!(
-            r["before"]["unknowns"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|v| v.as_str().unwrap().contains("MAC identity"))
-        );
     }
     for n in ["a.strict.dns.home.arpa", "unmanaged.home.arpa"] {
         let r = preview(&c, body(&edge, n)).await;
@@ -654,50 +665,83 @@ async fn samples_use_each_edges_rrset_limit_and_rewrites_grant_only_served_types
     c.stop.cancel();
 }
 
+/// The preview places a source as the edge's UniFi assignment would, refuses as the edge does, and
+/// says it can't tell where the controller's inventory doesn't place it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn source_overrides_and_unknown_admission_do_not_claim_a_refusal() {
-    let (c, edge) = setup().await;
+async fn a_source_is_placed_refused_or_unknown() {
+    let time = ManualTime::new();
+    let (c, edge) = setup_at(&time).await;
+    let unknown = "02:00:00:00:00:99";
+    let ask = async |device: &str, address: Option<&str>, profile: Option<&str>| {
+        let mut b = body(&edge, "clean.preview.demo");
+        b["device"] = json!(device);
+        if let Some(a) = address {
+            b["address"] = json!(a);
+        }
+        if let Some(p) = profile {
+            b["profile"] = json!(p);
+        }
+        b["sample_answer"] = json!([{"name":"clean.preview.demo","type":"A","data":"192.0.2.1","ttl":60}]);
+        preview(&c, b).await
+    };
+    for (device, address, profile, reason, outcome) in [
+        (CLIENT, None, None, "network_profile", "answer"),
+        (unknown, Some("192.0.2.99"), None, "network_profile", "answer"),
+        ("203.0.113.9", None, None, "routed_network", "answer"),
+        (CLIENT, None, Some("preview-profile"), "named_network", "answer"),
+        (CHILD, None, Some("preview-profile"), "named_group", "answer"),
+        (CLIENT, None, Some("default"), "named_not_permitted", "refused"),
+        (unknown, Some("10.9.0.9"), None, "network_unassigned", "refused"),
+        (unknown, None, None, "unknown_source", "unknown"),
+        // No MAC is known for either address.
+        ("192.0.2.99", None, None, "unknown_source", "unknown"),
+        ("2001:db8::ab:cd:e", None, None, "unknown_source", "unknown"),
+    ] {
+        let r = ask(device, address, profile).await;
+        let before = &r["before"];
+        assert_eq!(before["selection"]["reason"], reason, "{device} {profile:?}: {r}");
+        assert_eq!(before["outcome"], outcome, "{device} {profile:?}: {r}");
+        assert_eq!(
+            before["selection"]["profile"].is_null(),
+            outcome != "answer",
+            "{r}"
+        );
+        assert_eq!(before["sample_returned"].is_null(), outcome == "unknown", "{r}");
+    }
     // A 17-character IPv6 device key with six colon-separated parts is an address, not a MAC.
-    let mut v6 = body(&edge, "clean.preview.demo");
-    v6["device"] = json!("2001:db8::ab:cd:e");
-    let r = preview(&c, v6).await;
-    assert_eq!(r["source"]["address"], "2001:db8::ab:cd:e", "{r}");
-    assert_eq!(r["source"]["address_from"], "device_key");
-    assert!(r["source"]["mac"].is_null(), "{r}");
-    assert_eq!(r["source"]["mac_from"], "unknown");
-    assert!(
-        r["before"]["unknowns"].as_array().unwrap().iter().any(|u| u
-            .as_str()
-            .unwrap()
-            .starts_with("Edge neighbour MAC identity is unknown")),
+    let r = ask("2001:db8::ab:cd:e", None, None).await;
+    assert_eq!(
+        r["source"],
+        json!({"address":"2001:db8::ab:cd:e","address_from":"device_key","last_seen_at":null,"mac":null,"mac_from":"unknown"})
+    );
+    // The controller was last read longer ago than its reads count for.
+    let settings = json!({"url": "https://192.0.2.1", "api_key_secret": "unifi_test_key", "refresh_s": 60, "max_age_s": 900});
+    let path = format!("/unifi/controllers/{}", edge.id);
+    let (st, v) = common::unifi::send_ui(&c, Method::PUT, &path, Some(settings)).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    common::settled(&c).await;
+    time.advance(std::time::Duration::from_secs(1000));
+    let r = ask(CLIENT, None, None).await;
+    assert_eq!(
+        r["before"]["selection"],
+        json!({"profile":null,"reason":"assignment_expired"}),
         "{r}"
     );
-    let mut p = profile();
-    p["admitted_sources"] = serde_json::json!(["192.0.2.0/24"]);
-    put_entity(&c, "profiles", "preview-profile", p).await;
-    common::settled(&c).await;
-    let mut b = body(&edge, "clean.preview.demo");
-    b["address"] = json!("198.51.100.1");
-    let r = preview(&c, b.clone()).await;
-    assert_eq!(r["before"]["outcome"], "refused");
-    b["profile"] = json!("preview-profile");
-    let r = preview(&c, b.clone()).await;
-    assert_eq!(r["before"]["selection"]["reason"], "none");
-    assert_eq!(r["before"]["outcome"], "refused");
-    b.as_object_mut().unwrap().remove("address");
-    b.as_object_mut().unwrap().remove("profile");
-    b["device"] = json!("02:00:00:00:00:99");
-    b["sample_answer"] = json!([{"name":"clean.preview.demo","type":"A","data":"192.0.2.1","ttl":60}]);
-    let r = preview(&c, b.clone()).await;
-    assert_eq!(r["before"]["outcome"], "unknown");
-    assert!(r["before"]["sample_returned"].is_null());
-    assert_eq!(r["before"]["selection"]["reason"], "unknown_address");
-    assert!(r["before"]["response"].get("rcode").is_none());
-    b["profile"] = json!("not-a-profile");
-    let r = preview(&c, b).await;
-    assert_eq!(r["before"]["outcome"], "refused");
-    assert_eq!(r["before"]["selection"]["reason"], "none");
     c.stop.cancel();
+}
+
+/// An edge whose controller isn't connected refuses DNS, and the preview says so.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_edge_without_a_controller_refuses() {
+    let c = common::views::core().await;
+    let edge = FakeEdge::registered(&c, "e").await;
+    common::settled(&c).await;
+    let r = preview(&c, body(&edge, "example.com")).await;
+    assert_eq!(
+        r["before"]["selection"],
+        json!({"profile":null,"reason":"assignment_missing"})
+    );
+    assert_eq!(r["before"]["outcome"], "refused", "{r}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -746,18 +790,16 @@ async fn explanation_caps_preserve_decisions_and_proposed_reads_stop_at_the_work
         spec::{self, Spec},
     };
     let (c, edge) = setup().await;
-    put_entity(
-        &c,
-        "clients",
-        "preview-common",
-        json!({"name":"preview-common","source_ips":["192.0.2.0/24"],"tags":["common"]}),
-    )
-    .await;
+    let child = |name: &str| {
+        let mut b = body(&edge, name);
+        b["device"] = json!(CHILD);
+        b
+    };
     let rules = (0..140)
-        .map(|i| format!("||cap.preview.demo^$ctag=common|tag{i}\n"))
+        .map(|i| format!("||cap.preview.demo^$ctag=child|tag{i}\n"))
         .collect::<String>();
     save(&c, &rules).await;
-    let r = preview(&c, body(&edge, "cap.preview.demo")).await;
+    let r = preview(&c, child("cap.preview.demo")).await;
     assert_eq!(r["before"]["outcome"], "block_response", "{r}");
     assert_eq!(
         r["before"]["winning_rule"]["matches"].as_array().unwrap().len(),
@@ -774,7 +816,7 @@ async fn explanation_caps_preserve_decisions_and_proposed_reads_stop_at_the_work
     p["response_checks"] = json!("all");
     put_entity(&c, "profiles", "preview-profile", p).await;
     common::settled(&c).await;
-    let mut b = body(&edge, "pass.preview.demo");
+    let mut b = child("pass.preview.demo");
     let r = preview(&c, b.clone()).await;
     assert_eq!(r["before"]["winning_rule"]["bundle"], "preview-block");
     b["sample_answer"] =
@@ -984,13 +1026,9 @@ async fn sample_grants_use_the_first_scrubbed_duplicate_ttl() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn inferred_source_belongs_to_the_newest_observed_event() {
     let (c, edge) = setup().await;
-    let mut p = profile();
-    p["admitted_sources"] = serde_json::json!(["192.0.2.10/32"]);
-    put_entity(&c, "profiles", "preview-profile", p).await;
-    common::settled(&c).await;
     let now = c.state.clock.now();
     let key = "02:00:00:00:00:9a";
-    let lines: Vec<_> = [(1, "192.0.2.200", 2), (2, "192.0.2.10", 1)].into_iter().map(|(seq, ip, age)| {
+    let lines: Vec<_> = [(1, "10.9.0.200", 2), (2, "192.0.2.10", 1)].into_iter().map(|(seq, ip, age)| {
         json!({"t":"q","ts":picket_core::util::ts(&(now - jiff::SignedDuration::from_secs(age))),"boot":"preview-ip","seq":seq,"listener":"lan-dns","proto":"udp","source_addr":ip,"device":key,"profile":"preview-profile","qname":"clean.preview.demo","qtype":"A","do":false,"rcode":"NOERROR","decision":"allow","reason":null,"answers":[],"targets":[],"truncated":false,"cname":[],"lookups":[],"upstream":null,"fw":null,"us":{"total":1,"filter":1}})
     }).collect();
     let response = edge.post_logs(&lines).await;
@@ -1011,9 +1049,9 @@ async fn inferred_source_belongs_to_the_newest_observed_event() {
     );
     // Equal timestamps use boot and sequence, including across different listener groups.
     for (boot, seq, listener, ip, expected) in [
-        ("preview-ip", 3, "lan-dns", "192.0.2.200", "refused"),
+        ("preview-ip", 3, "lan-dns", "10.9.0.200", "refused"),
         ("preview-ip", 4, "lan-dns", "192.0.2.10", "minimal_any"),
-        ("preview-ip", 5, "other-lan", "192.0.2.200", "refused"),
+        ("preview-ip", 5, "other-lan", "10.9.0.200", "refused"),
         ("zzz-preview", 1, "lan-dns", "192.0.2.10", "minimal_any"),
     ] {
         let mut event = lines[1].clone();
@@ -1042,68 +1080,8 @@ async fn inferred_source_belongs_to_the_newest_observed_event() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn missing_address_cannot_make_a_skipped_mac_profile_look_definitive() {
-    let (c, edge) = setup().await;
-    let mac = "02:00:00:00:00:9b";
-    let mut assigned = profile();
-    assigned["admitted_sources"] = serde_json::json!(["192.0.2.0/24"]);
-    put_entity(&c, "profiles", "preview-profile", assigned).await;
-    let by_mac = serde_json::json!([mac]);
-    put_entity(
-        &c,
-        "profiles",
-        "preview-fallback",
-        json!({"id":"preview-fallback","name":"Fallback","admitted_sources":by_mac}),
-    )
-    .await;
-    put_entity(
-        &c,
-        "clients",
-        "unknown-source",
-        json!({"name":"unknown-source","macs":[mac],"profile":"preview-profile"}),
-    )
-    .await;
-    let response = ui(&c, Method::PUT, "/settings")
-        .json(&json!({"default_profile":"preview-fallback"}))
-        .send()
-        .await
-        .unwrap();
-    assert!(response.status().is_success());
-    common::settled(&c).await;
-    let mut b = body(&edge, "exact.preview.demo");
-    b["device"] = json!(mac);
-    let r = preview(&c, b.clone()).await;
-    assert_eq!(r["before"]["outcome"], "unknown", "{r}");
-    assert!(r["before"]["selection"]["profile"].is_null(), "{r}");
-    assert_eq!(r["before"]["selection"]["reason"], "unknown_address");
-    b["address"] = json!("192.0.2.10");
-    assert_eq!(
-        preview(&c, b.clone()).await["before"]["outcome"],
-        "block_response"
-    );
-    b["address"] = json!("198.51.100.10");
-    assert_eq!(
-        preview(&c, b.clone()).await["before"]["selection"]["profile"],
-        "preview-fallback"
-    );
-    let mut assigned = profile();
-    assigned["admitted_sources"] = by_mac;
-    put_entity(&c, "profiles", "preview-profile", assigned).await;
-    common::settled(&c).await;
-    b.as_object_mut().unwrap().remove("address");
-    let r = preview(&c, b).await;
-    assert_eq!(r["before"]["selection"]["profile"], "preview-profile", "{r}");
-    assert_eq!(r["before"]["outcome"], "block_response", "{r}");
-    c.stop.cancel();
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn missing_address_leaves_client_range_rules_undecided() {
     let (c, edge) = setup().await;
-    let mac = "02:00:00:00:00:99";
-    let mut p = profile();
-    p["admitted_sources"] = serde_json::json!([mac]);
-    put_entity(&c, "profiles", "preview-profile", p).await;
     let client_rules =
         "||client.preview.demo^$client=192.0.2.0/24\n||notclient.preview.demo^$client=~192.0.2.0/24\n";
     save(&c, &format!("{RULES}{client_rules}")).await;
@@ -1125,7 +1103,7 @@ async fn missing_address_leaves_client_range_rules_undecided() {
         ),
     ] {
         let mut b = body(&edge, name);
-        b["device"] = json!(mac);
+        b["device"] = json!(CLIENT);
         b["sample_answer"] = json!([{"name":name,"type":"A","data":"198.51.100.1","ttl":60}]);
         b["after"] = json!("proposed");
         b["proposed_change"] = proposed.clone();
@@ -1156,7 +1134,7 @@ async fn missing_address_leaves_client_range_rules_undecided() {
     }
     // A name no address-conditioned rule covers stays definite without an address.
     let mut b = body(&edge, "exact.preview.demo");
-    b["device"] = json!(mac);
+    b["device"] = json!(CLIENT);
     let r = preview(&c, b).await;
     assert_eq!(r["before"]["outcome"], "block_response", "{r}");
     c.stop.cancel();
@@ -1421,47 +1399,6 @@ async fn forward_zone_and_listener_limits_match_the_serving_edge() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn client_membership_changes_keep_the_querying_device_fixed() {
-    let (c, edge) = setup().await;
-    put_entity(
-        &c,
-        "profiles",
-        "preview-fallback",
-        json!({"id":"preview-fallback","name":"Fallback"}),
-    )
-    .await;
-    put_entity(
-        &c,
-        "clients",
-        "tablet",
-        json!({"name":"tablet","macs":["02:00:00:00:00:a1"],"profile":"preview-profile"}),
-    )
-    .await;
-    let response = ui(&c, Method::PUT, "/settings")
-        .json(&json!({"default_profile":"preview-fallback"}))
-        .send()
-        .await
-        .unwrap();
-    assert!(response.status().is_success());
-    common::settled(&c).await;
-    let mut b = body(&edge, "exact.preview.demo");
-    b["device"] = json!("tablet");
-    b["address"] = json!("192.0.2.20");
-    b["after"] = json!("proposed");
-    b["proposed_change"] = json!({"kind":"client","id":"tablet","op":"put","body":{"name":"tablet","macs":["02:00:00:00:00:b1"],"profile":"preview-profile"}});
-    let r = preview(&c, b).await;
-    assert_eq!(r["before"]["outcome"], "block_response", "{r}");
-    assert_eq!(
-        r["source"],
-        json!({"address":"192.0.2.20","address_from":"request","last_seen_at":null,"mac":"02:00:00:00:00:a1","mac_from":"client_first_mac"})
-    );
-    assert_eq!(r["before"]["selection"]["client"], "tablet", "{r}");
-    assert_eq!(r["after"]["selection"]["profile"], "preview-fallback", "{r}");
-    assert_eq!(r["after"]["outcome"], "answer", "{r}");
-    c.stop.cancel();
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn proposed_previews_honor_key_bound_edge_lookup_capabilities() {
     let (c, edge) = setup().await;
     put_entity(&c,"lookup-providers","preview-provider",json!({"id":"preview-provider","name":"Preview provider","module":"http_json","config":{"url":"https://lookup.example/{domain}","verdict":{"path":"$.risk","block_if":">= 7"}},"recheck":{"enabled":false}})).await;
@@ -1548,164 +1485,6 @@ async fn managed_listener_answers_filter_families_and_report_nodata() {
     c.stop.cancel();
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn client_rule_tags_use_only_the_edges_first_64_entries() {
-    let (c, edge) = setup().await;
-    for retained in [false, true] {
-        let mut tags: Vec<_> = (0..65).map(|i| format!("padding{i}")).collect();
-        tags[if retained { 63 } else { 64 }] = "child".into();
-        let client: picket_core::config::model::ClientDef = serde_json::from_value(
-            json!({"name":"tag-limit","source_ips":["192.0.2.0/24"],"tags":tags,"profile":"preview-profile"}),
-        )
-        .unwrap();
-        store_around_validation(&c, move |tx| {
-            picket_core::config::store::write_client(tx, &client)
-        })
-        .await;
-        let serving = c.state.edges.publisher.current(&edge.id).unwrap();
-        let runtime = picket_edge::dns::runtime::DnsRuntime::build(serving.config.clone()).unwrap();
-        let device = runtime.device("192.0.2.20".parse().unwrap(), None);
-        let client = runtime.clients.naming_client(&device).unwrap();
-        assert_eq!(client.tags.len(), 64);
-        assert_eq!(client.tags.iter().any(|t| t.as_ref() == "child"), retained);
-        let r = preview(&c, body(&edge, "tagged.preview.demo")).await;
-        assert_eq!(
-            r["before"]["outcome"],
-            if retained { "block_response" } else { "answer" },
-            "{r}"
-        );
-    }
-    c.stop.cancel();
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn clients_beyond_the_edges_limit_do_not_select_profiles() {
-    let (c, edge) = setup().await;
-    put_entity(
-        &c,
-        "profiles",
-        "preview-fallback",
-        json!({"id":"preview-fallback","name":"Fallback"}),
-    )
-    .await;
-    let response = ui(&c, Method::PUT, "/settings")
-        .json(&json!({"default_profile":"preview-fallback"}))
-        .send()
-        .await
-        .unwrap();
-    assert!(response.status().is_success());
-    common::settled(&c).await;
-    let limit = picket_edge::dns::profiles::MAX_CLIENTS;
-    c.state
-        .db
-        .write(move |db| {
-            let tx = db.transaction()?;
-            for i in 0..=limit {
-                picket_core::config::store::write_client(
-                    &tx,
-                    &picket_core::config::model::ClientDef {
-                        name: format!("limit-{i:04}"),
-                        position: Some(u32::try_from(i).unwrap()),
-                        macs: vec![format!("02:00:00:00:{:02x}:{:02x}", i / 256, i % 256)],
-                        profile: (i == limit).then(|| "preview-profile".into()),
-                        ..Default::default()
-                    },
-                )?;
-            }
-            tx.commit()?;
-            Ok::<_, anyhow::Error>(())
-        })
-        .await
-        .unwrap();
-    let mut p = profile();
-    p["ttl"] = json!({"min":0,"max":1234});
-    put_entity(&c, "profiles", "preview-profile", p).await;
-    common::settled(&c).await;
-    let serving = c.state.edges.publisher.current(&edge.id).unwrap();
-    assert_eq!(serving.config.clients.len(), limit + 1);
-    let runtime = picket_edge::dns::runtime::DnsRuntime::build(serving.config.clone()).unwrap();
-    let mac_text = format!("02:00:00:00:{:02x}:{:02x}", limit / 256, limit % 256);
-    let mac = picket_edge::neighbours::parse_mac(&mac_text).unwrap();
-    let device = runtime.device("192.0.2.20".parse().unwrap(), Some(mac));
-    assert_eq!(
-        runtime.choose(None, &device),
-        picket_edge::dns::profiles::Choice::Profile("preview-fallback".into())
-    );
-    let mut b = body(&edge, "exact.preview.demo");
-    b["device"] = json!(mac_text);
-    b["address"] = json!("192.0.2.20");
-    let r = preview(&c, b).await;
-    assert_eq!(r["before"]["selection"]["profile"], "preview-fallback", "{r}");
-    assert_eq!(r["before"]["outcome"], "answer", "{r}");
-    c.stop.cancel();
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn duplicate_source_prefixes_keep_the_edges_first_owner() {
-    let (c, edge) = setup().await;
-    put_entity(
-        &c,
-        "profiles",
-        "preview-fallback",
-        json!({"id":"preview-fallback","name":"Fallback"}),
-    )
-    .await;
-    put_entity(
-        &c,
-        "profiles",
-        "preview-denied",
-        json!({"id":"preview-denied","name":"Denied","admitted_sources":serde_json::json!(["198.51.100.0/24"])}),
-    )
-    .await;
-    let response = ui(&c, Method::PUT, "/settings")
-        .json(&json!({"default_profile":"preview-fallback"}))
-        .send()
-        .await
-        .unwrap();
-    assert!(response.status().is_success());
-    for (first_profile, ranges, expected) in [
-        (None, vec!["192.0.2.0/24"], "preview-fallback"),
-        (Some("preview-denied"), vec!["192.0.2.0/24"], "preview-fallback"),
-        (None, vec!["192.0.2.0/24", "192.0.2.0/25"], "preview-profile"),
-        (None, vec!["::ffff:192.0.2.0/120"], "preview-fallback"),
-    ] {
-        put_entity(
-            &c,
-            "clients",
-            "range-first",
-            json!({"name":"range-first","source_ips":["192.0.2.0/24"],"profile":first_profile}),
-        )
-        .await;
-        put_entity(
-            &c,
-            "clients",
-            "range-second",
-            json!({"name":"range-second","source_ips":ranges,"profile":"preview-profile"}),
-        )
-        .await;
-        common::settled(&c).await;
-        let serving = c.state.edges.publisher.current(&edge.id).unwrap();
-        let runtime = picket_edge::dns::runtime::DnsRuntime::build(serving.config.clone()).unwrap();
-        let device = runtime.device("192.0.2.20".parse().unwrap(), None);
-        assert_eq!(
-            runtime.choose(None, &device),
-            picket_edge::dns::profiles::Choice::Profile(expected.into())
-        );
-        let r = preview(&c, body(&edge, "exact.preview.demo")).await;
-        assert_eq!(r["before"]["selection"]["profile"], expected, "{r}");
-        assert_eq!(
-            r["before"]["outcome"],
-            if expected == "preview-profile" {
-                "block_response"
-            } else {
-                "answer"
-            },
-            "{r}"
-        );
-    }
-    c.stop.cancel();
-}
-
 /// #238: query preview evaluates the query name (`1.2.3.4`) and then the sample answer address
 /// (`1.2.3.4`) against the same served bundle and shared `ReplayCaches`; the address stage must
 /// still hit an IP range rule covering `1.2.3.4` rather than reusing the query name's candidates.
@@ -1733,37 +1512,6 @@ async fn preview_separates_same_text_query_name_and_answer_address() {
     assert_eq!(r["before"]["winning_rule"]["bundle"], "preview-block", "{r}");
     assert_eq!(
         r["before"]["winning_rule"]["matches"][0]["rule"], "1.2.3.0/24",
-        "{r}"
-    );
-    c.stop.cancel();
-}
-
-/// An integrated edge (#729) chooses the profile, `$client` and `$ctag` by its UniFi assignment
-/// from what it verifies on ingress: the preview says it can't tell, and never falls back to the
-/// default profile or a client entry, which that edge doesn't use.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn an_integrated_edge_preview_never_takes_standalone_selection() {
-    let (c, edge) = setup().await;
-    put_entity(&c,"clients","preview-range",json!({"name":"preview-range","source_ips":["192.0.2.0/24"],"tags":["child"],"profile":"preview-profile"})).await;
-    common::settled(&c).await;
-    let r = preview(&c, body(&edge, "tagged.preview.demo")).await;
-    assert_eq!(r["before"]["selection"]["reason"], "client_range", "{r}");
-    // The edge's own controller makes it integrated.
-    common::bundles::connect_unifi(&c, &edge.id).await;
-    common::settled(&c).await;
-    let r = preview(&c, body(&edge, "tagged.preview.demo")).await;
-    let before = &r["before"];
-    assert_eq!(before["selection"]["reason"], "unifi_assignment");
-    assert_eq!(before["outcome"], "unknown", "{r}");
-    assert!(before["selection"]["profile"].is_null(), "{r}");
-    assert!(before["selection"]["client"].is_null(), "{r}");
-    assert!(before["winning_rule"].is_null(), "{r}");
-    assert!(
-        before["unknowns"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|u| u.as_str().is_some_and(|u| u.contains("UniFi assignment"))),
         "{r}"
     );
     c.stop.cancel();

@@ -13,19 +13,10 @@ import { Checkbox } from "@/components/ui/checkbox";
 import { Input } from "@/components/ui/input";
 import { client, unwrap } from "@/api/http";
 import { useEdgeMutation, useIdentity, usePendingEdges } from "@/api/queries";
-import type { EdgeView, PendingEdge } from "@/api/types";
-import { PLATFORM, label } from "@/lib/terms";
-import { Choice } from "@/features/network/choice";
+import type { PendingEdge } from "@/api/types";
 import { CopyValue } from "@/features/network/copy";
 import { KEY_RE } from "./facts";
 import type { NewEdgeSearch } from "./search";
-
-type Platform = NonNullable<EdgeView["platform"]>;
-
-const PLATFORMS: { value: Platform; label: string; help: string }[] = [
-  { value: "unifi", label: label(PLATFORM, "unifi"), help: "A UniFi gateway (UCG-Fiber). Adds the UniFi options: the check of the gateway's port-53 redirect." },
-  { value: "debian", label: label(PLATFORM, "debian"), help: "A Debian server or virtual machine on the network." },
-];
 
 const CRUMB = { label: "Edges", to: "/edges" } as const;
 
@@ -42,16 +33,15 @@ function CoreIdentity() {
 interface ByKey {
   name: string;
   key: string;
-  platform: Platform;
 }
 
 /** Adds an edge from the key its machine printed: the key is typed in, so it is already the one meant. */
 function AddByKey() {
   const navigate = useNavigate();
   const guard = usePageDraftGuard();
-  const add = useEdgeMutation((v: ByKey) => unwrap(client.POST("/api/ui/v1/edges", { body: { name: v.name.trim(), key: v.key.trim(), platform: v.platform } })));
+  const add = useEdgeMutation((v: ByKey) => unwrap(client.POST("/api/ui/v1/edges", { body: { name: v.name.trim(), key: v.key.trim() } })));
   const form = useFormState<ByKey>({
-    initial: { name: "", key: "", platform: "unifi" },
+    initial: { name: "", key: "" },
     validate: (v) => {
       const out: Record<string, string> = {};
       if (v.name.trim() === "") out.name = "Give the edge a name.";
@@ -68,7 +58,7 @@ function AddByKey() {
   });
   const v = form.values;
   return (
-    <FormShell form={form} label="New edge" labels={{ name: "Name", key: "Key fingerprint", platform: "Platform" }} saveLabel="Add edge" savingLabel="Adding…" guard={guard}>
+    <FormShell form={form} label="New edge" labels={{ name: "Name", key: "Key fingerprint" }} saveLabel="Add edge" savingLabel="Adding…" guard={guard}>
       <FormSection title="The edge">
         <Field label="Name" required help="How the edge is shown, for example the gateway's name." {...form.field("name")}>
           {(control) => <Input {...control} value={v.name} onChange={(e) => form.set("name", e.target.value)} autoComplete="off" className="max-w-md" />}
@@ -85,12 +75,11 @@ function AddByKey() {
         >
           {(control) => <Input {...control} value={v.key} onChange={(e) => form.set("key", e.target.value)} autoComplete="off" spellCheck={false} placeholder="SHA256:…" className="max-w-xl font-mono" />}
         </Field>
-        <Choice legend="Platform" options={PLATFORMS} value={v.platform} onChange={(p) => form.set("platform", p)} field={form.field("platform")} />
       </FormSection>
       <ImpactNote
         lines={[
-          "The machine that holds this key can connect as this edge and gets the configuration: every profile, the client list and the lists.",
-          "It answers no queries until a listener is assigned to it.",
+          "The machine that holds this key can connect as this edge and gets the configuration: every profile and the lists.",
+          "It answers no queries until a listener is assigned to it and its UniFi controller is connected.",
         ]}
       />
     </FormShell>
@@ -99,7 +88,6 @@ function AddByKey() {
 
 interface Approval {
   name: string;
-  platform: Platform;
   compared: boolean;
 }
 
@@ -112,10 +100,10 @@ function Approve({ pending }: { pending: PendingEdge }) {
   const navigate = useNavigate();
   const guard = usePageDraftGuard();
   const approve = useEdgeMutation((v: Approval) =>
-    unwrap(client.POST("/api/ui/v1/edges/pending/{fp}/approve", { params: { path: { fp: pending.key_path } }, body: { name: v.name.trim(), platform: v.platform } })),
+    unwrap(client.POST("/api/ui/v1/edges/pending/{fp}/approve", { params: { path: { fp: pending.key_path } }, body: { name: v.name.trim() } })),
   );
   const form = useFormState<Approval>({
-    initial: { name: "", platform: "unifi", compared: false },
+    initial: { name: "", compared: false },
     validate: (v) => {
       const out: Record<string, string> = {};
       if (v.name.trim() === "") out.name = "Give the edge a name.";
@@ -162,7 +150,7 @@ function Approve({ pending }: { pending: PendingEdge }) {
           ]}
         />
       </Panel>
-      <FormShell form={form} label="Approve the key" labels={{ name: "Name", platform: "Platform", compared: "Fingerprint compared" }} saveLabel="Approve and add the edge" savingLabel="Approving…" guard={guard}>
+      <FormShell form={form} label="Approve the key" labels={{ name: "Name", compared: "Fingerprint compared" }} saveLabel="Approve and add the edge" savingLabel="Approving…" guard={guard}>
         <FormSection title="The edge it becomes">
           <Field
             label="Name"
@@ -179,7 +167,6 @@ function Approve({ pending }: { pending: PendingEdge }) {
           >
             {(control) => <Input {...control} value={v.name} onChange={(e) => form.set("name", e.target.value)} autoComplete="off" className="max-w-md" />}
           </Field>
-          <Choice legend="Platform" options={PLATFORMS} value={v.platform} onChange={(p) => form.set("platform", p)} field={form.field("platform")} />
           <div className="grid gap-1.5">
             <div className="flex items-start gap-2.5">
               <Checkbox id={compared.id} checked={v.compared} onCheckedChange={(c) => form.set("compared", c === true)} aria-invalid={compared.error ? true : undefined} aria-describedby={compared.error ? `${compared.id}-error` : undefined} className="mt-0.5" />
@@ -196,8 +183,8 @@ function Approve({ pending }: { pending: PendingEdge }) {
         </FormSection>
         <ImpactNote
           lines={[
-            "Whoever holds this key can connect as this edge and gets the configuration: every profile, the client list and the lists.",
-            "It answers no queries until a listener is assigned to it.",
+            "Whoever holds this key can connect as this edge and gets the configuration: every profile and the lists.",
+            "It answers no queries until a listener is assigned to it and its UniFi controller is connected.",
           ]}
         />
       </FormShell>
@@ -251,7 +238,7 @@ export function NewEdgePage() {
       <PageHeader
         title="New edge"
         crumbs={[{ ...CRUMB }, { label: "New edge" }]}
-        description="A network edge is a machine running picket-edge: the gateway of a network, or a server on it. It is known to core by its key."
+        description="An edge is a UniFi gateway running picket-edge. It is known to core by its key."
       />
       <AddByKey />
       <CoreIdentity />

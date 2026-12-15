@@ -1,8 +1,8 @@
 //! Edges (core.md §4): registered by name and key. Live defaults (#71): the body is the edge's
-//! intent ([`edge_live`]): its identity, platform and host fields, and the settings it sets; what
-//! it leaves out follows the release's defaults and its platform's.
+//! intent ([`edge_live`]): its identity and host fields, and the settings it sets; what
+//! it leaves out follows the release's defaults.
 //!
-//! - **Validation.** The intent resolves against the code defaults and its platform; an unknown
+//! - **Validation.** The intent resolves against the code defaults; an unknown
 //!   setting is refused. A create without an id gets `e-` and random hex. `created_at` is kept.
 //! - **Storage.** The `edges` row: the effective settings and the intent. A delete takes everything kept for the edge: its listener
 //!   assignments, status, requests, grants, pins, keys, envelopes and manifests.

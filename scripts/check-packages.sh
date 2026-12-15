@@ -12,7 +12,7 @@
 #                                             systemd-nspawn container on the host's kernel:
 #                                             RequiresMountsFor, picket-accounts, boot ordering, serving,
 #                                             edge DNS filtering, and host diagnostic checks (root)
-#   scripts/check-packages.sh edge-install    D: the edge release on the debian platform (root)
+#   scripts/check-packages.sh edge-install    D: the edge release on a host set up as a UniFi gateway (root)
 #   scripts/check-packages.sh edge-update     E1: signed updates, refusal, rollback, interruption (root)
 #   scripts/check-packages.sh core-offline    E2: an enrolled edge filtering; core updated while the
 #                                             edge is offline; the operator's edge update (root)
@@ -146,7 +146,7 @@ collect_evidence() {
 	for p in $evidence_paths; do
 		as_root ls -laR "$p" > "$ev/ls-$(echo "$p" | tr / _).txt" 2>&1 || true
 	done
-	as_root cat /opt/picket/bin/update-result.json > "$ev/update-result.json" 2>/dev/null || true
+	as_root cat /data/picket/bin/update-result.json > "$ev/update-result.json" 2>/dev/null || true
 	as_root chown -R "$(id -u):$(id -g)" "$ev" 2>/dev/null || true
 	say "evidence in $ev"
 }
@@ -232,24 +232,26 @@ assemble() {
 	if [ -n "${PICKET_CONSUMER_MANIFEST:-}" ]; then
 		check "composed core and edge built with embedded UI" cargo build --release --locked \
 			--manifest-path "$PICKET_CONSUMER_MANIFEST" --bin picket-core --bin picket-edge
+		check "test edge built (release)" build_test_edge
 		check "edge helper and updater built" cargo build --release --locked -p picket-edge-helper -p picket-edge-update
 	else
 		# Separate invocations keep Cargo feature unification from compiling core's features into
 		# the edge binaries or picket-edge's `envelope`/unicode features into picket-edge-helper.
 		if [ "$pair" = 1 ]; then
 			check "core built (release, UI embedded)" cargo build --release --locked -p picket-core --features picket-api/package-ci
-			check "edge built (release)" build_edge --features picket-api/package-ci
+			check "edge and test edge built (release)" build_edge --features picket-api/package-ci
 			check "edge helper built (release)" cargo build --release --locked -p picket-edge-helper --features picket-api/package-ci
 			check "edge updater built (release)" cargo build --release --locked -p picket-edge-update --features picket-edge-update/package-ci
 		else
 			check "core built (release, UI embedded)" cargo build --release --locked -p picket-core
-			check "edge built (release)" build_edge
+			check "edge and test edge built (release)" build_edge
 			check "edge helper built (release)" cargo build --release --locked -p picket-edge-helper
 			check "edge updater built (release)" cargo build --release --locked -p picket-edge-update
 		fi
 	fi
 	check "core .deb built" cargo deb -p picket-core --no-build --locked -o "$out/deb/"
 	edge_release "$v" "$out/edge"
+	install -D -m 0755 "$tdir/picket-test-edge" "$out/test/picket-test-edge"
 	record "edge release tarball (picket-edge-$v-$arch.tar.gz)" pass
 	edge_symbols "$v"
 	check "edge release is stripped; its code and debug symbols are the build's" edge_symbols_match "$v"
@@ -286,7 +288,7 @@ assemble() {
 		printf 'node\t%s\n' "$(node -v)"
 		printf 'built_at\t%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 	} > "$out/BUILD-INFO.tsv"
-	dirs="deb edge edge-dbgsym unifi-guard unifi-guard-dbgsym extension ui"
+	dirs="deb edge edge-dbgsym test unifi-guard unifi-guard-dbgsym extension ui"
 	[ "$pair" != 1 ] || dirs="$dirs next"
 	# shellcheck disable=SC2086 # the directory list
 	(cd "$out" && find $dirs -type f | LC_ALL=C sort | xargs sha256sum) > "$out/MANIFEST.sha256"
@@ -306,18 +308,25 @@ release_key_kind() {
 	fi
 }
 
-# picket-edge in target/release. Core must be built first: PICKET_PACKAGES_PGO=1 runs the edge beside it.
+# picket-edge and picket-test-edge in target/release. Core must be built first:
+# PICKET_PACKAGES_PGO=1 runs the test edge beside it.
 build_edge() { # further cargo arguments
 	if [ "${PICKET_PACKAGES_PGO:-}" = 1 ]; then
 		build_edge_pgo "$@"
 	else
-		cargo build --release --locked -p picket-edge "$@"
+		cargo build --release --locked -p picket-edge "$@" && build_test_edge "$@"
 	fi
+}
+
+# The edge on a simulated UniFi LAN, and the UniFi controller the stages' edges read.
+build_test_edge() { # further cargo arguments
+	cargo build --release --locked -p picket-edge --features testkit --bin picket-test-edge "$@"
 }
 
 # The same, optimised with a profile: built with counters, run under tools/workload's load, then
 # built again with what the counters recorded. The profile is made afresh each time: functions are
-# matched by symbol name, and those change with any dependency's version or build setting.
+# matched by symbol name, and those change with any dependency's version or build setting. That is
+# why the final build has the `testkit` feature too: only picket-test-edge runs its code.
 build_edge_pgo() ( # further cargo arguments
 	triple=$arch-unknown-linux-gnu
 	profdata=$(rustc --print sysroot)/lib/rustlib/$triple/bin/llvm-profdata
@@ -329,20 +338,20 @@ build_edge_pgo() ( # further cargo arguments
 	pgo=$(mktemp -d "$(realpath "$CARGO_TARGET_DIR")/pgo.XXXXXX") || return 1
 	trap 'rm -rf "$pgo"' EXIT
 	mkdir "$pgo/raw" || return 1
-	pgo_bin=$pgo/$triple/release/picket-edge
+	pgo_bin=$pgo/$triple/release
 	(cd "$root/tools/workload" && CARGO_TARGET_DIR=$pgo/workload cargo build --release --locked) || return 1
 	pgo_cargo "$pgo" -Cprofile-generate "$@" || return 1
 	for load in standard tls; do
 		LLVM_PROFILE_FILE=$pgo/raw/edge-%p.profraw "$pgo/workload/release/picket-workload" run \
-			--core-bin "$tdir/picket-core" --edge-bin "$pgo_bin" --profile "$load" --repeat 1 \
+			--core-bin "$tdir/picket-core" --edge-bin "$pgo_bin/picket-test-edge" --profile "$load" --repeat 1 \
 			--label train --out "$pgo/train-$load" >&2 || return 1
 	done
 	"$profdata" merge -o "$pgo/edge.profdata" "$pgo"/raw/*.profraw || return 1
 	pgo_cargo "$pgo" "-Cprofile-use=$pgo/edge.profdata" "$@" || return 1
 	"$profdata" show --all-functions "$pgo/edge.profdata" > "$pgo/profile.txt" || return 1
-	nm "$pgo_bin" > "$pgo/symbols.txt" || return 1
+	nm "$pgo_bin/picket-edge" > "$pgo/symbols.txt" || return 1
 	profile_matches "$pgo/profile.txt" "$pgo/symbols.txt" || return 1
-	mv "$pgo_bin" "$tdir/picket-edge"
+	mv "$pgo_bin/picket-edge" "$pgo_bin/picket-test-edge" "$tdir/"
 )
 
 # With --target, cargo gives RUSTFLAGS to the edge's own crates and not to build scripts.
@@ -351,11 +360,12 @@ pgo_cargo() { # target directory, rustc flag, further cargo arguments
 	pgo_flag=$2
 	shift 2
 	CARGO_TARGET_DIR=$pgo_target RUSTFLAGS="${RUSTFLAGS:-} $pgo_flag" \
-		cargo build --release --locked --target "$arch-unknown-linux-gnu" -p picket-edge "$@"
+		cargo build --release --locked --target "$arch-unknown-linux-gnu" -p picket-edge --features testkit "$@"
 }
 
 # The profile was recorded under load (the busiest function ran over a million times) and is of this
-# build: picket-edge's symbols carry a hash of its version, dependencies and settings.
+# build: picket-edge's symbols carry a hash of its version, dependencies and settings. The profile
+# has the library's functions, not those of the binary's own crate, which only starts it.
 profile_matches() { # llvm-profdata show --all-functions, nm
 	profile=$1
 	symbols=$2
@@ -370,11 +380,10 @@ profile_matches() { # llvm-profdata show --all-functions, nm
 		return 1
 	}
 	for c in $crates; do
-		grep -qF "$c" "$profile" || {
-			say "the profile is of another build: it has no function of $c"
-			return 1
-		}
+		if grep -qF "$c" "$profile"; then return 0; fi
 	done
+	say "the profile is of another build: it has no function of $(echo "$crates" | tr "\n" " ")"
+	return 1
 }
 
 # Keep the stripped files for signed updates and archive the same bytes for standalone installs.
@@ -1038,7 +1047,7 @@ edge_tarball() {
 	printf '%s' "$out/edge/picket-edge-$v-$arch.tar.gz"
 }
 
-# The units install writes on the debian platform.
+# The units install writes.
 EDGE_UNITS="picket-accounts.service picket-edge-helper.service picket-edge.service picket-edge-update.service picket-edge-update.path"
 
 edge_preflight() {
@@ -1054,7 +1063,7 @@ edge_preflight() {
 			return 1
 		fi
 	done
-	[ ! -e /opt/picket/bin/current ]
+	[ ! -e /data/picket/bin/current ]
 }
 
 # The helper's sets and matches (as scripts/helper-kernel-tests.sh loads them), best effort: a
@@ -1066,11 +1075,10 @@ helper_modules() {
 # The release unpacked as root into a new directory under /tmp, as install requires: it copies
 # the binaries only from a directory that root owns and nobody else can change, up to `/`
 # (sticky /tmp passes). The directory is recorded in $rel_root for the stage's cleanup.
-# install also creates /opt/picket only under directories only root can change, and GitHub's
-# runners leave /opt world-writable for their tool cache (Debian's is 0755): the stages run on
-# a disposable host, so /opt is made root's as on Debian.
+# install refuses a host without UniFi OS's configuration directory, so the disposable host gets
+# one.
 unpack_release() {
-	if [ -d /opt ]; then as_root chmod go-w /opt; fi
+	as_root install -d -m 0755 /data /data/udapi-config /data/udapi-config/ubios-udapi-server
 	rel_root=$(as_root mktemp -d)
 	as_root chmod 755 "$rel_root"
 	as_root tar --no-same-owner -xzf "$(edge_tarball)" -C "$rel_root"
@@ -1082,11 +1090,11 @@ edge_install() {
 	check "artifacts match the manifest" verify_manifest
 	work=$(mktemp -d)
 	evidence_units="$EDGE_UNITS"
-	[ "${PICKET_PACKAGES_EDGE_DNS:-}" != 1 ] || evidence_units="$evidence_units picket-e2-upstream.service"
-	evidence_paths="/opt/picket /etc/picket /var/lib/picket /var/lib/picket-helper /etc/systemd/system"
+	[ "${PICKET_PACKAGES_EDGE_DNS:-}" != 1 ] || evidence_units="$evidence_units picket-e2-upstream.service picket-e2-controller.service"
+	evidence_paths="/data/picket /etc/systemd/system"
 	edge_core_pid=""
 	trap 'collect_evidence; [ -z "$edge_core_pid" ] || { kill "$edge_core_pid" 2>/dev/null || true; wait "$edge_core_pid" 2>/dev/null || true; };
-		[ "${PICKET_PACKAGES_EDGE_DNS:-}" != 1 ] || as_root systemctl stop picket-e2-upstream.service 2>/dev/null || true;
+		[ "${PICKET_PACKAGES_EDGE_DNS:-}" != 1 ] || as_root systemctl stop picket-e2-upstream.service picket-e2-controller.service 2>/dev/null || true;
 		[ ! -f "$work/core.log" ] || [ ! -d "$out/evidence/$stage" ] || cp "$work/core.log" "$out/evidence/$stage/local-core.log" 2>/dev/null || true;
 		rm -rf "$work"; [ -z "${rel_root:-}" ] || as_root rm -rf "$rel_root"' EXIT
 	check "UIDs/GIDs 880 and 881 free, no edge installed" edge_preflight
@@ -1100,24 +1108,24 @@ edge_install() {
 	fi
 	unpack_release >"$work/rel"
 	rel=$(cat "$work/rel")
-	check "install --platform debian" as_root "$rel/picket-edge-update" install --platform debian
+	check "install" as_root "$rel/picket-edge-update" install
 	check "binaries installed as root:picket 0750 and current points to $v" installed_release "$v"
 	for b in picket-edge picket-edge-helper picket-edge-update; do
-		check "$b matches the installation archive" as_root cmp -s "/opt/picket/bin/$v/$b" "$rel/$b"
+		check "$b matches the installation archive" as_root cmp -s "/data/picket/bin/$v/$b" "$rel/$b"
 	done
 	check "accounts picket 880 and picket-helper 881" sh -c "
 		getent passwd picket | grep -q '^picket:x:880:880:' && getent passwd picket-helper | grep -q '^picket-helper:x:881:881:'"
-	check "directories: /var/lib/picket 0750 picket, /var/lib/picket-helper 0700 picket-helper, /etc/picket 0750 root:picket" sh -c "
-		[ \"\$(stat -c '%a %U:%G' /var/lib/picket)\" = '750 picket:picket' ] &&
-		[ \"\$($SUDO stat -c '%a %U:%G' /var/lib/picket-helper)\" = '700 picket-helper:picket-helper' ] &&
-		[ \"\$(stat -c '%a %U:%G' /etc/picket)\" = '750 root:picket' ]"
+	check "directories: /data/picket/var 0750 picket, /data/picket/helper 0700 picket-helper, /data/picket/etc 0750 root:picket" sh -c "
+		[ \"\$(stat -c '%a %U:%G' /data/picket/var)\" = '750 picket:picket' ] &&
+		[ \"\$($SUDO stat -c '%a %U:%G' /data/picket/helper)\" = '700 picket-helper:picket-helper' ] &&
+		[ \"\$(stat -c '%a %U:%G' /data/picket/etc)\" = '750 root:picket' ]"
 	check "units on disk are what \`units\` prints" units_match
 	# shellcheck disable=SC2086 # the unit list
 	check "units pass systemd-analyze verify" sh -c "cd /etc/systemd/system && $SUDO systemd-analyze verify --man=no $EDGE_UNITS > '$work/verify' 2>&1; s=\$?; cat '$work/verify' >&2; [ \$s -eq 0 ] && [ ! -s '$work/verify' ]"
 	check "helper, edge and update path active" wait_active 60 picket-edge-helper.service picket-edge.service picket-edge-update.path
 	edge_pid=$(systemctl show -P MainPID picket-edge.service)
 	stamp_before=$(edge_stamp)
-	check "a second install succeeds" as_root "$rel/picket-edge-update" install --platform debian
+	check "a second install succeeds" as_root "$rel/picket-edge-update" install
 	check "second install: no restart" test "$(systemctl show -P MainPID picket-edge.service)" = "$edge_pid"
 	check "second install: binaries and units untouched" test "$(edge_stamp)" = "$stamp_before"
 	if [ "${PICKET_PACKAGES_EDGE_DNS:-}" = 1 ]; then
@@ -1128,8 +1136,8 @@ edge_install() {
 # Check both the initial installation and a streamed update, including the directory.
 installed_release() (
 	expected_version=$1
-	version_dir=/opt/picket/bin/$expected_version
-	[ "$(readlink /opt/picket/bin/current)" = "$expected_version" ] || return 1
+	version_dir=/data/picket/bin/$expected_version
+	[ "$(readlink /data/picket/bin/current)" = "$expected_version" ] || return 1
 	for path in "$version_dir" "$version_dir/picket-edge" "$version_dir/picket-edge-helper" "$version_dir/picket-edge-update"; do
 		[ "$(as_root stat -c '%a %U:%G' "$path")" = '750 root:picket' ] || return 1
 	done
@@ -1139,12 +1147,12 @@ installed_release() (
 edge_stamp() {
 	# shellcheck disable=SC2086 # the unit list
 	(cd /etc/systemd/system && stat -c '%n %i %Y' $EDGE_UNITS) 2>/dev/null
-	as_root stat -L -c '%n %i %Y' /opt/picket/bin/current/picket-edge \
-		/opt/picket/bin/current/picket-edge-helper /opt/picket/bin/current/picket-edge-update
+	as_root stat -L -c '%n %i %Y' /data/picket/bin/current/picket-edge \
+		/data/picket/bin/current/picket-edge-helper /data/picket/bin/current/picket-edge-update
 }
 
 units_match() {
-	as_root /opt/picket/bin/current/picket-edge-update units --platform debian > "$work/units.json"
+	as_root /data/picket/bin/current/picket-edge-update units > "$work/units.json"
 	python3 - "$work/units.json" <<-'EOF'
 		import json, sys
 		units = json.load(open(sys.argv[1]))["units"]
@@ -1163,7 +1171,7 @@ all_active() { # units...
 	done
 }
 
-edge_current_link=/opt/picket/bin/current
+edge_current_link=/data/picket/bin/current
 current_and_active() { # version, units...
 	expect_ver=$1
 	shift
@@ -1215,9 +1223,9 @@ offer() (
 		print(json.dumps(dict(transfer_id=secrets.randbits(64), version=version, request_id=request, blake3=digest,
 		    manifest=open(path).read(), minisig=open(path + ".minisig").read())))
 	EOF
-	as_root install -d -o picket -g picket -m 0750 /var/lib/picket/releases
-	as_root install -o picket -g picket -m 0640 "$work/pending.json" /var/lib/picket/releases/.pending.json.tmp
-	as_root mv /var/lib/picket/releases/.pending.json.tmp /var/lib/picket/releases/pending.json
+	as_root install -d -o picket -g picket -m 0750 /data/picket/var/releases
+	as_root install -o picket -g picket -m 0640 "$work/pending.json" /data/picket/var/releases/.pending.json.tmp
+	as_root mv /data/picket/var/releases/.pending.json.tmp /data/picket/var/releases/pending.json
 	if [ "$kind" = good ]; then
 		as_root python3 -I "$root/scripts/package-edge-stream.py" "$files" "$work/pending.json"
 	fi
@@ -1226,7 +1234,7 @@ offer() (
 wait_result() { # request id, seconds -> the result JSON on stdout
 	i=0
 	while [ "$i" -lt "$2" ]; do
-		r=$(as_root cat /opt/picket/bin/update-result.json 2>/dev/null || true)
+		r=$(as_root cat /data/picket/bin/update-result.json 2>/dev/null || true)
 		if printf '%s' "$r" | grep -q "\"request_id\": *\"$1\""; then
 			printf '%s' "$r"
 			return 0
@@ -1249,10 +1257,10 @@ expect_result() { # request id, seconds, outcome, stage
 }
 
 back_on_previous() {
-	[ "$(readlink /opt/picket/bin/current)" = "$v" ] &&
+	[ "$(readlink /data/picket/bin/current)" = "$v" ] &&
 		wait_active 60 picket-edge-helper.service picket-edge.service &&
-		! as_root test -e /var/lib/picket/releases/pending.json &&
-		! as_root test -e /opt/picket/bin/.units-prev
+		! as_root test -e /data/picket/var/releases/pending.json &&
+		! as_root test -e /data/picket/bin/.units-prev
 }
 
 fast_e1_readiness() {
@@ -1268,8 +1276,8 @@ kill_interrupted_updater() {
 		say "picket-edge-update.service was not running at kill (MainPID=${pid:-empty})"
 		return 1
 	}
-	as_root test -d /opt/picket/bin/.units-prev || {
-		say "snapshot /opt/picket/bin/.units-prev missing before kill"
+	as_root test -d /data/picket/bin/.units-prev || {
+		say "snapshot /data/picket/bin/.units-prev missing before kill"
 		return 1
 	}
 	as_root systemctl kill --signal=SIGKILL picket-edge-update.service
@@ -1284,11 +1292,11 @@ check_interrupted_recovery() { # cursor, version
 edge_update() {
 	require_disposable
 	check "artifacts match the manifest" verify_manifest
-	[ -e /opt/picket/bin/current ] || die "no installed edge: run the edge-install stage first"
+	[ -e /data/picket/bin/current ] || die "no installed edge: run the edge-install stage first"
 	command -v minisign >/dev/null || die "needs minisign (apt-get install minisign)"
 	work=$(mktemp -d)
 	evidence_units="$EDGE_UNITS"
-	evidence_paths="/opt/picket /etc/picket /var/lib/picket"
+	evidence_paths="/data/picket"
 	trap 'collect_evidence; rm -rf "$work"; [ -z "${rel_root:-}" ] || as_root rm -rf "$rel_root";
 		if [ -n "${e1_dropin:-}" ]; then
 			as_root rm -f "$e1_dropin"
@@ -1304,14 +1312,14 @@ edge_update() {
 	minisign -G -W -p "$work/test.pub" -s "$work/test.key" > /dev/null
 	key=$(sed -n 2p "$work/test.pub")
 	printf '{"release_keys": ["%s"]}\n' "$key" > "$work/edge.json"
-	as_root install -o root -g picket -m 0640 "$work/edge.json" /etc/picket/edge.json
-	check "install again with edge.json" as_root "$rel/picket-edge-update" install --platform debian
+	as_root install -o root -g picket -m 0640 "$work/edge.json" /data/picket/etc/edge.json
+	check "install again with edge.json" as_root "$rel/picket-edge-update" install
 	edge_pid=$(systemctl show -P MainPID picket-edge.service)
 
 	offer "$vn" e1-bad-signature bad
 	check "bad signature: refused at verify" expect_result e1-bad-signature 120 failed verify
 	check "bad signature: nothing changed" sh -c "
-		[ \"\$(readlink /opt/picket/bin/current)\" = '$v' ] && [ \"\$(systemctl show -P MainPID picket-edge.service)\" = '$edge_pid' ]"
+		[ \"\$(readlink /data/picket/bin/current)\" = '$v' ] && [ \"\$(systemctl show -P MainPID picket-edge.service)\" = '$edge_pid' ]"
 
 	if [ "${PICKET_PACKAGES_FAST_E1:-}" = 1 ]; then
 		check "use the package-CI readiness deadline for the deliberate failures" fast_e1_readiness
@@ -1330,20 +1338,20 @@ edge_update() {
 	offer "$vn" e1-interrupted good
 	# Kill the run once it has switched bin/current, i.e. while it waits for readiness.
 	check "interrupted: the run reaches the switch" sh -c "
-		i=0; while [ \$i -lt 120 ]; do [ \"\$(readlink /opt/picket/bin/current)\" = '$vn' ] && exit 0; i=\$((i + 1)); sleep 1; done; exit 1"
+		i=0; while [ \$i -lt 120 ]; do [ \"\$(readlink /data/picket/bin/current)\" = '$vn' ] && exit 0; i=\$((i + 1)); sleep 1; done; exit 1"
 	check "interrupted: killed active updater holding the snapshot" kill_interrupted_updater
 	# The sender has exited. Keep the verified files but require a fresh policy handoff.
 	check "interrupted update defers without fresh policy approval" expect_result e1-interrupted 400 failed stage
-	check "interrupted update keeps the staged binaries" as_root test -f /opt/picket/bin/.incoming/picket-edge
+	check "interrupted update keeps the staged binaries" as_root test -f /data/picket/bin/.incoming/picket-edge
 	check "interrupted: a later run recovered from the snapshot" check_interrupted_recovery "$interrupted_cursor" "$vn"
 	check "interrupted: recovered to $v, services active" back_on_previous
 
 	# SSD absent: ssd_dir set, its parent not a mount point. Install warns and leaves it alone;
 	# the edge keeps running on the data disk.
 	printf '{"release_keys": ["%s"], "ssd_dir": "/mnt/picket-ssd/picket"}\n' "$key" > "$work/edge.json"
-	as_root install -o root -g picket -m 0640 "$work/edge.json" /etc/picket/edge.json
+	as_root install -o root -g picket -m 0640 "$work/edge.json" /data/picket/etc/edge.json
 	check "SSD absent: install succeeds and says so" sh -c "
-		$SUDO '$rel/picket-edge-update' install --platform debian > '$work/install-ssd.log' 2>&1 || exit 1
+		$SUDO '$rel/picket-edge-update' install > '$work/install-ssd.log' 2>&1 || exit 1
 		cat '$work/install-ssd.log' >&2; grep -q 'SSD:' '$work/install-ssd.log'"
 	check "SSD absent: no marker written, edge active" sh -c "
 		[ ! -e /mnt/picket-ssd/picket/.picket-ssd ] && systemctl is-active --quiet picket-edge.service"
@@ -1351,7 +1359,8 @@ edge_update() {
 
 # --- E2: core offline, core rollback --------------------------------------------------------------
 #
-# An enrolled edge with a policy (#166 comment, #184): an upstream group with a local resolver
+# An enrolled edge with a policy (#166 comment, #184), on a LAN with one client in a network
+# namespace, whose network a UniFi controller (picket-test-edge's) lists: an upstream group with a local resolver
 # that answers every name under e2.picket.example.org, so a known allowed name has a fixed answer, and a
 # known blocked name in the manual block feed. The answers to both are checked before and after
 # each transition. core-offline: core $v and edge $v; the edge loses core, core is stopped and
@@ -1361,7 +1370,10 @@ edge_update() {
 
 E2_EDGE=e2-edge
 # High ports: 5353 (mDNS) and 5355 (LLMNR) may be taken on the runner.
-E2_LISTEN=127.0.0.1:15353
+E2_GATEWAY=10.77.0.1
+E2_CLIENT=10.77.0.2
+E2_LISTEN=$E2_GATEWAY:15353
+E2_CONTROLLER=/run/picket-e2-controller.json
 E2_UPSTREAM_PORT=15399
 E2_UPSTREAM_LOG=/run/picket-e2-upstream.log
 CORE_BASE=https://127.0.0.1:8443
@@ -1404,11 +1416,26 @@ e2_upstream() {
 		wait_active 30 picket-e2-upstream.service
 }
 
+# The LAN and its controller, whose settings for core go to $E2_CONTROLLER. A transient unit too.
+e2_lan() {
+	as_root python3 -I "$root/scripts/package-transitions.py" lan "$E2_GATEWAY/24" "$E2_CLIENT/24" &&
+		as_root install -m 0755 "$out/test/picket-test-edge" /usr/local/bin/picket-test-edge &&
+		as_root systemd-run --unit=picket-e2-controller --collect --property="StandardOutput=file:$E2_CONTROLLER" \
+			/usr/local/bin/picket-test-edge controller "$E2_GATEWAY/24" > /dev/null || return 1
+	wait_i=0
+	while [ "$wait_i" -lt 30 ]; do
+		if [ -s "$E2_CONTROLLER" ]; then return 0; fi
+		wait_i=$((wait_i + 1))
+		sleep 1
+	done
+	return 1
+}
+
 # The known allowed and blocked names, asked at the edge's listener (<when> names the moment).
 e2_answers() { # when (DNS only: no core API call, so no core certificate)
 	answers_when=$1
-	check "$answers_when: a known allowed name is answered" python3 -I "$root/scripts/package-transitions.py" expect "$E2_LISTEN" allowed.e2.picket.example.org allowed
-	check "$answers_when: a known blocked name is blocked" python3 -I "$root/scripts/package-transitions.py" expect "$E2_LISTEN" blocked.e2.picket.example.org blocked
+	check "$answers_when: a known allowed name is answered" as_root python3 -I "$root/scripts/package-transitions.py" expect "$E2_LISTEN" allowed.e2.picket.example.org allowed
+	check "$answers_when: a known blocked name is blocked" as_root python3 -I "$root/scripts/package-transitions.py" expect "$E2_LISTEN" blocked.e2.picket.example.org blocked
 }
 
 never_forwarded_blocked() {
@@ -1450,8 +1477,8 @@ core_offline() {
 	check "artifacts match the manifest" verify_manifest
 	require_pair
 	work=$(mktemp -d)
-	evidence_units="picket-core.service $EDGE_UNITS picket-e2-upstream.service"
-	evidence_paths="/var/lib/picket-core /usr/share/picket-core /opt/picket /etc/picket /var/lib/picket"
+	evidence_units="picket-core.service $EDGE_UNITS picket-e2-upstream.service picket-e2-controller.service"
+	evidence_paths="/var/lib/picket-core /usr/share/picket-core /data/picket"
 	edge_port=""
 	# collect_evidence first: it reads the stage's exit status from $?, which any command before
 	# it would replace.
@@ -1459,6 +1486,7 @@ core_offline() {
 	check "no core installed yet" sh -c "! dpkg -s picket-core >/dev/null 2>&1"
 	check "UIDs/GIDs 880 and 881 free, no edge installed" edge_preflight
 	check "a local resolver for e2.picket.example.org on 127.0.0.1:$E2_UPSTREAM_PORT" e2_upstream
+	check "a LAN with one client, and a UniFi controller that lists it" e2_lan
 
 	check "install core $v" apt_deb install "$(deb_file)"
 	check "core $v answers" wait_core 90
@@ -1471,15 +1499,15 @@ core_offline() {
 	helper_modules
 	unpack_release > "$work/rel"
 	rel=$(cat "$work/rel")
-	check "install edge $v" as_root "$rel/picket-edge-update" install --platform debian
+	check "install edge $v" as_root "$rel/picket-edge-update" install
 	printf '{"core_url": "https://127.0.0.1:%s", "core_key": "%s"}\n' "$edge_port" "$core_key" > "$work/edge.json"
-	as_root install -o root -g picket -m 0640 "$work/edge.json" /etc/picket/edge.json
+	as_root install -o root -g picket -m 0640 "$work/edge.json" /data/picket/etc/edge.json
 	as_root systemctl restart picket-edge.service
 	e2 enroll "$E2_EDGE" > "$work/edge-id" || die "the edge's key never showed up as pending"
 	record "the edge's key is pending at core; approved as $E2_EDGE" pass
 	edge=$(cat "$work/edge-id")
 	check "policy: local resolver group, listener $E2_LISTEN, blocked.e2.picket.example.org in manual block, automatic updates off" \
-		e2 policy "$edge" "$E2_UPSTREAM_PORT" "$E2_LISTEN"
+		e2 policy "$edge" "$E2_UPSTREAM_PORT" "$E2_LISTEN" "$E2_CONTROLLER"
 	check "the edge runs core's config and bundles" e2 wait-applied "$edge" 300
 	e2_answers "core $v, edge $v"
 	check "core $v, edge $v: the same release" e2 versions "$edge" "$v" "$v" same none
@@ -1503,7 +1531,7 @@ core_offline() {
 	check "reconnected: the edge is online on $v" e2 wait-running "$edge" "$v" 180
 	check "reconnected: the edge runs core $vn's config" e2 wait-applied "$edge" 300
 	check "reconnected: the edge still runs $v; core offers $vn for the operator to update" sh -c "
-		[ \"\$(readlink /opt/picket/bin/current)\" = '$v' ] && ! $SUDO test -e /var/lib/picket/releases/pending.json"
+		[ \"\$(readlink /data/picket/bin/current)\" = '$v' ] && ! $SUDO test -e /data/picket/var/releases/pending.json"
 	check "reconnected: release state edge_older, next update" e2 versions "$edge" "$vn" "$v" edge_older update
 	e2_answers "reconnected, before the update"
 
@@ -1529,11 +1557,11 @@ core_rollback() {
 	check "artifacts match the manifest" verify_manifest
 	require_pair
 	work=$(mktemp -d)
-	evidence_units="picket-core.service $EDGE_UNITS picket-e2-upstream.service"
-	evidence_paths="/var/lib/picket-core /usr/share/picket-core /opt/picket /etc/picket /var/lib/picket"
+	evidence_units="picket-core.service $EDGE_UNITS picket-e2-upstream.service picket-e2-controller.service"
+	evidence_paths="/var/lib/picket-core /usr/share/picket-core /data/picket"
 	trap 'collect_evidence; rm -rf "$work"' EXIT
 	check "after core-offline: core $vn installed, edge on $vn" sh -c "
-		[ \"\$(dpkg-query -W -f '\${source:Upstream-Version}' picket-core 2>/dev/null)\" = '$vn' ] && [ \"\$(readlink /opt/picket/bin/current)\" = '$vn' ]"
+		[ \"\$(dpkg-query -W -f '\${source:Upstream-Version}' picket-core 2>/dev/null)\" = '$vn' ] && [ \"\$(readlink /data/picket/bin/current)\" = '$vn' ]"
 	check "the local resolver is running" e2_upstream
 	check "core $vn answers" wait_core 90
 	check "core $vn registered both packaged architectures" registered_releases "$vn"
@@ -1543,7 +1571,7 @@ core_rollback() {
 	check "before: release state same" e2 versions "$edge" "$vn" "$vn" same none
 	e2_answers "core $vn, edge $vn"
 	edge_pid=$(systemctl show -P MainPID picket-edge.service)
-	result_before=$(as_root sha256sum /opt/picket/bin/update-result.json | cut -d' ' -f1)
+	result_before=$(as_root sha256sum /data/picket/bin/update-result.json | cut -d' ' -f1)
 
 	check "core rolled back to $v (the edge runs $vn)" apt_deb install --allow-downgrades "$(deb_file)"
 	check "core $v answers" wait_core 90
@@ -1555,10 +1583,10 @@ core_rollback() {
 		e2 versions "$edge" "$v" "$vn" edge_newer downgrade
 	check "rolled back: an ordinary update is refused as a downgrade" e2 update-refused "$edge"
 	check "rolled back: the edge was neither reinstalled nor restarted" sh -c "
-		[ \"\$(readlink /opt/picket/bin/current)\" = '$vn' ] &&
+		[ \"\$(readlink /data/picket/bin/current)\" = '$vn' ] &&
 		[ \"\$(systemctl show -P MainPID picket-edge.service)\" = '$edge_pid' ] &&
-		[ \"\$($SUDO sha256sum /opt/picket/bin/update-result.json | cut -d' ' -f1)\" = '$result_before' ] &&
-		! $SUDO test -e /var/lib/picket/releases/pending.json"
+		[ \"\$($SUDO sha256sum /data/picket/bin/update-result.json | cut -d' ' -f1)\" = '$result_before' ] &&
+		! $SUDO test -e /data/picket/var/releases/pending.json"
 	e2_answers "core $v, edge $vn"
 	check "the local resolver was never asked the blocked name" never_forwarded_blocked
 }
@@ -1688,6 +1716,7 @@ edge_install_dns() {
 	fi
 	as_root rm -f "$E2_UPSTREAM_LOG"
 	check "a local resolver for e2.picket.example.org on 127.0.0.1:$E2_UPSTREAM_PORT" e2_upstream
+	check "a LAN with one client, and a UniFi controller that lists it" e2_lan
 	ports=$(free_core_ports) || die "select Core ports"
 	read -r core_web_port core_download_port core_edge_port <<EOF
 $ports
@@ -1703,25 +1732,25 @@ EOF
 	core_key=$("$core_bin" identity --data-dir "$work/core-data") || die "local core identity"
 
 	printf '{"core_url": "https://127.0.0.1:%s", "core_key": "%s"}\n' "$core_edge_port" "$core_key" > "$work/edge-dns.json"
-	as_root install -o root -g picket -m 0640 "$work/edge-dns.json" /etc/picket/edge.json
+	as_root install -o root -g picket -m 0640 "$work/edge-dns.json" /data/picket/etc/edge.json
 	as_root systemctl restart picket-edge.service
 	edge=$(e2_at "$local_core_base" enroll "$E2_EDGE") ||
 		die "the edge's key never showed up as pending"
 	record "edge enrolled at local core" pass
 	check "policy: local resolver, listener $E2_LISTEN, blocked.e2.picket.example.org blocked" \
-		e2_at "$local_core_base" policy "$edge" "$E2_UPSTREAM_PORT" "$E2_LISTEN"
+		e2_at "$local_core_base" policy "$edge" "$E2_UPSTREAM_PORT" "$E2_LISTEN" "$E2_CONTROLLER"
 	check "edge runs core's config and bundles" \
 		e2_at "$local_core_base" wait-applied "$edge" 300
-	check "readiness: state.json reports ready_version $v" wait_edge_ready /var/lib/picket/state.json "$v" 60
-	check "known allowed name is answered" python3 -I "$root/scripts/package-transitions.py" expect "$E2_LISTEN" allowed.e2.picket.example.org allowed
-	check "known blocked name is blocked" python3 -I "$root/scripts/package-transitions.py" expect "$E2_LISTEN" blocked.e2.picket.example.org blocked
+	check "readiness: state.json reports ready_version $v" wait_edge_ready /data/picket/var/state.json "$v" 60
+	check "known allowed name is answered" as_root python3 -I "$root/scripts/package-transitions.py" expect "$E2_LISTEN" allowed.e2.picket.example.org allowed
+	check "known blocked name is blocked" as_root python3 -I "$root/scripts/package-transitions.py" expect "$E2_LISTEN" blocked.e2.picket.example.org blocked
 	check "blocked name was never forwarded upstream" never_forwarded_blocked
 
 	kill "$edge_core_pid" 2>/dev/null || true
 	wait "$edge_core_pid" 2>/dev/null || true
 	edge_core_pid=""
-	as_root systemctl stop picket-e2-upstream.service 2>/dev/null || true
-	as_root rm -f "$E2_UPSTREAM_LOG" /etc/picket/edge.json
+	as_root systemctl stop picket-e2-upstream.service picket-e2-controller.service 2>/dev/null || true
+	as_root rm -f "$E2_UPSTREAM_LOG" /data/picket/etc/edge.json
 }
 
 # --- A (edge / arm64): assemble-edge --------------------------------------------------------------
@@ -1763,11 +1792,12 @@ assemble_edge() {
 	# (with embedded UI) and its .deb are for the DNS and reboot checks.
 	check "picket-core built ($arch, release, UI embedded)" cargo build --release --locked -p picket-core
 	check "core .deb built ($arch)" cargo deb -p picket-core --no-build --locked -o "$out/deb/"
-	check "edge built ($arch, release)" build_edge
+	check "edge and test edge built ($arch, release)" build_edge
 	check "edge helper built ($arch, release)" cargo build --release --locked -p picket-edge-helper
 	check "edge updater built ($arch, release)" cargo build --release --locked -p picket-edge-update --features picket-edge-update/package-ci
 	check "edge binaries ($arch): ELF, glibc <= 2.41, NEEDED allowlist" check_edge_elf "$tdir" "$arch"
 	edge_release "$v" "$out/edge"
+	install -D -m 0755 "$tdir/picket-test-edge" "$out/test/picket-test-edge"
 	record "edge release tarball (picket-edge-$v-$arch.tar.gz)" pass
 	edge_symbols "$v"
 	check "edge release is stripped; its code and debug symbols are the build's" edge_symbols_match "$v"
@@ -1792,7 +1822,7 @@ assemble_edge() {
 		printf 'node\t%s\n' "$(node -v)"
 		printf 'built_at\t%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 	} > "$out/BUILD-INFO.tsv"
-	(cd "$out" && find deb edge edge-dbgsym unifi-guard unifi-guard-dbgsym ui -type f | LC_ALL=C sort | xargs sha256sum) > "$out/MANIFEST.sha256"
+	(cd "$out" && find deb edge edge-dbgsym test unifi-guard unifi-guard-dbgsym ui -type f | LC_ALL=C sort | xargs sha256sum) > "$out/MANIFEST.sha256"
 	record "manifest of SHA-256s (MANIFEST.sha256)" pass
 	say "edge and core artifacts ($arch) of $(git rev-parse --short HEAD) in $out"
 }
@@ -1807,7 +1837,7 @@ assemble_edge() {
 # systemd 257, `systemd-sysusers`, `RequiresMountsFor`) across a reboot.
 #
 # Installs and initializes picket-core and an enrolled picket-edge on Boot 1, powers off cleanly,
-# moves /var/lib/picket-core and /var/lib/picket onto a separate ext4 filesystem mounted only by
+# moves /var/lib/picket-core and /data/picket/var onto a separate ext4 filesystem mounted only by
 # static .mount units (triggered solely by RequiresMountsFor= after a deliberate 2-second delay),
 # removes picket and picket-helper from /etc/{passwd,shadow,group,gshadow}, and performs Boot 2.
 # Verifies host-to-guest diagnostic paths (`systemctl -M`, `systemd-run -M`, `journalctl --directory`),
@@ -1860,7 +1890,7 @@ guest_wait_edge_ready() { # version, seconds
 		got=$(guest_run python3 -c '
 import json
 try:
-    print(json.load(open("/var/lib/picket/state.json")).get("ready_version") or "")
+    print(json.load(open("/data/picket/var/state.json")).get("ready_version") or "")
 except Exception:
     pass
 ' 2>/dev/null || true)
@@ -1962,18 +1992,17 @@ collect_reboot_evidence() {
 		as_root systemctl -M "$machine" --failed --no-pager > "$ev/guest-failed.txt" 2>&1 || true
 		for u in "$core_mount_unit" "$edge_mount_unit" picket-core-init.service picket-core.service \
 			picket-accounts.service picket-edge-helper.service picket-edge.service \
-			picket-edge-update.path picket-edge-update.service test-mount-delay.service test-e2-upstream.service; do
+			picket-edge-update.path picket-edge-update.service test-mount-delay.service test-e2-upstream.service test-e2-lan.service test-e2-controller.service; do
 			safe=$(printf '%s' "$u" | tr '\\/' '__')
 			as_root systemctl -M "$machine" status --no-pager --full "$u" > "$ev/status-$safe.txt" 2>&1 || true
 			as_root systemctl -M "$machine" show "$u" > "$ev/show-$safe.txt" 2>&1 || true
 		done
 		guest_run findmnt > "$ev/guest-findmnt.txt" 2>&1 || true
 		# shellcheck disable=SC2016 # expanded inside the guest shell
-		guest_run /bin/sh -c 'for p in /var/lib/picket-core /var/lib/picket /var/lib/picket-helper /etc/picket /opt/picket /etc/systemd/system; do echo "=== $p ==="; ls -laR "$p" 2>&1 || true; done' > "$ev/guest-files.txt" 2>&1 || true
+		guest_run /bin/sh -c 'for p in /var/lib/picket-core /data/picket /etc/systemd/system; do echo "=== $p ==="; ls -laR "$p" 2>&1 || true; done' > "$ev/guest-files.txt" 2>&1 || true
 		guest_run /bin/sh -c 'grep -E "^picket" /etc/passwd /etc/group 2>&1 || true' > "$ev/guest-accounts.txt" 2>&1 || true
 	else
-		as_root ls -laR "$state_mnt" "$rootfs/var/lib/picket-core" "$rootfs/var/lib/picket" \
-			"$rootfs/etc/picket" "$rootfs/opt/picket" > "$ev/rootfs-files.txt" 2>&1 || true
+		as_root ls -laR "$state_mnt" "$rootfs/var/lib/picket-core" "$rootfs/data/picket" > "$ev/rootfs-files.txt" 2>&1 || true
 	fi
 	as_root chown -R "$(id -u):$(id -g)" "$ev" 2>/dev/null || true
 	say "evidence in $ev"
@@ -2024,6 +2053,13 @@ prepare_reboot_rootfs() {
 	as_root install -m 0644 "$deb" "$rootfs/root/picket-check/picket-core.deb" || return 1
 	as_root tar --no-same-owner -xzf "$(edge_tarball)" -C "$rootfs/root/picket-check/edge-rel" || return 1
 	as_root chmod -R go-w "$rootfs/root/picket-check/edge-rel" || return 1
+	as_root install -m 0755 "$out/test/picket-test-edge" "$rootfs/root/picket-check/picket-test-edge" || return 1
+	# install refuses a host without UniFi OS's configuration directory.
+	as_root install -d -m 0755 "$rootfs/data" "$rootfs/data/udapi-config" "$rootfs/data/udapi-config/ubios-udapi-server" || return 1
+	# The container can't ask the kernel whether the clock is synchronised, and an edge that doesn't
+	# know refuses DNS.
+	printf 'd /run/systemd/timesync\nf /run/systemd/timesync/synchronized\n' |
+		as_root tee "$rootfs/etc/tmpfiles.d/test-clock.conf" >/dev/null || return 1
 	as_root cp -R "$out/ui/dist" "$rootfs/root/picket-check/ui-dist" || return 1
 	as_root install -m 0755 "$root/scripts/package-transitions.py" "$rootfs/root/picket-check/package-transitions.py" || return 1
 	as_root install -m 0755 "$root/scripts/core-curl.sh" "$rootfs/root/picket-check/core-curl.sh" || return 1
@@ -2053,8 +2089,23 @@ ExecStart=/usr/bin/python3 -I /root/picket-check/package-transitions.py upstream
 [Install]
 WantedBy=multi-user.target
 EOF
-	as_root ln -sf /etc/systemd/system/test-e2-upstream.service \
-		"$rootfs/etc/systemd/system/multi-user.target.wants/test-e2-upstream.service" || return 1
+	# The LAN with its one client, made again on each boot.
+	cat <<EOF | as_root tee "$rootfs/etc/systemd/system/test-e2-lan.service" >/dev/null || return 1
+[Unit]
+Description=Test LAN for package reboot check
+Before=picket-edge.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/bin/python3 -I /root/picket-check/package-transitions.py lan $E2_GATEWAY/24 $E2_CLIENT/24
+
+[Install]
+WantedBy=multi-user.target
+EOF
+	for u in test-e2-upstream.service test-e2-lan.service; do
+		as_root ln -sf "/etc/systemd/system/$u" "$rootfs/etc/systemd/system/multi-user.target.wants/$u" || return 1
+	done
 }
 
 prepare_reboot_second_boot() {
@@ -2062,9 +2113,9 @@ prepare_reboot_second_boot() {
 	# ownership and modes, and leave empty root-owned mountpoints in the container rootfs.
 	# Explicit error checks: `check` invokes this inside an OR-list where `set -e` is inactive.
 	as_root cp -a "$rootfs/var/lib/picket-core" "$state_mnt/core" || return 1
-	as_root cp -a "$rootfs/var/lib/picket" "$state_mnt/edge" || return 1
-	as_root rm -rf "$rootfs/var/lib/picket-core" "$rootfs/var/lib/picket" || return 1
-	as_root install -d -m 0755 "$rootfs/var/lib/picket-core" "$rootfs/var/lib/picket" || return 1
+	as_root cp -a "$rootfs/data/picket/var" "$state_mnt/edge" || return 1
+	as_root rm -rf "$rootfs/var/lib/picket-core" "$rootfs/data/picket/var" || return 1
+	as_root install -d -m 0755 "$rootfs/var/lib/picket-core" "$rootfs/data/picket/var" || return 1
 
 	# Deliberate 2-second mount delay (DefaultDependencies=no avoids any ordering cycle with
 	# local-fs.target / sysinit.target).
@@ -2102,13 +2153,13 @@ Wants=test-mount-delay.service
 
 [Mount]
 What=/srv/picket-state/edge
-Where=/var/lib/picket
+Where=/data/picket/var
 Type=none
 Options=bind
 EOF
 
 	# Remove picket and picket-helper from /etc/{passwd,shadow,group,gshadow} so Boot 2 proves
-	# picket-accounts.service recreates them from /etc/picket/sysusers.conf before the edge units start.
+	# picket-accounts.service recreates them from /data/picket/etc/sysusers.conf before the edge units start.
 	as_root python3 -I - "$rootfs" <<-'EOF'
 		import os, sys
 		rootfs = sys.argv[1]
@@ -2175,10 +2226,10 @@ verify_reboot_mounts_and_order() { # mode: mounts | order
 		    for u, mname, path in (
 		        (c_init, core_mount, "/var/lib/picket-core"),
 		        (core, core_mount, "/var/lib/picket-core"),
-		        (acct, edge_mount, "/var/lib/picket"),
-		        (helper, edge_mount, "/var/lib/picket"),
-		        (edge, edge_mount, "/var/lib/picket"),
-		        (upath, edge_mount, "/var/lib/picket"),
+		        (acct, edge_mount, "/data/picket/var"),
+		        (helper, edge_mount, "/data/picket/var"),
+		        (edge, edge_mount, "/data/picket/var"),
+		        (upath, edge_mount, "/data/picket/var"),
 		    ):
 		        uid = u.get("Id")
 		        assert path in words(u.get("RequiresMountsFor", "")), f"{uid}: RequiresMountsFor={u.get('RequiresMountsFor')}"
@@ -2188,7 +2239,7 @@ verify_reboot_mounts_and_order() { # mode: mounts | order
 		    guest_mount_check = "\n".join([
 		        "import os, subprocess",
 		        "root_dev = os.stat('/').st_dev",
-		        "for p in ('/var/lib/picket-core', '/var/lib/picket'):",
+		        "for p in ('/var/lib/picket-core', '/data/picket/var'):",
 		        "    assert os.stat(p).st_dev != root_dev, f'{p} shares device with /'",
 		        "    fs = subprocess.check_output(['findmnt', '-n', '-o', 'FSTYPE', p], text=True).strip()",
 		        "    assert fs == 'ext4', f'{p} fstype={fs}'",
@@ -2277,7 +2328,7 @@ core_reboot() {
 	machine="picket-reboot-$$"
 	guest_unit="picket-reboot-$$"
 	core_mount_unit=$(systemd-escape --path --suffix=mount /var/lib/picket-core)
-	edge_mount_unit=$(systemd-escape --path --suffix=mount /var/lib/picket)
+	edge_mount_unit=$(systemd-escape --path --suffix=mount /data/picket/var)
 	summary_note="Guest: Debian 13 (\`trixie\`, \`$arch\`) userspace booted via \`systemd-nspawn --boot\` on the host's Ubuntu kernel (\`$(uname -r)\`); keep the shared host kernel in mind when reading DNS and netfilter results. Stage B's static glibc floor check (\`libc6 <= 2.41\`) and this runtime check answer different questions: Stage B checks the .deb's declared dependency floor (\`Depends: libc6 (>= X)\` against 2.41) at package time, while \`core-reboot\` exercises real Debian 13 userspace (\`adduser\`, systemd 257, \`systemd-sysusers\`, \`RequiresMountsFor\`) across a reboot."
 	# collect_reboot_evidence first: capture the stage's exit status before cleanup, and run cleanup even if evidence collection fails.
 	trap 'rc=$?; collect_reboot_evidence "$rc" || true; cleanup_reboot_guest' EXIT
@@ -2313,18 +2364,21 @@ core_reboot() {
 	pw_sum=$(guest_run /bin/sh -c 'sha256sum /var/lib/picket-core/initial-password | cut -d" " -f1')
 	check "boot 1: sign in to core" guest_sign_in
 	edge_port=$(guest_run /root/picket-check/e2 edge-port) || die "guest core edge port"
-	check "boot 1: install edge release on debian platform" \
-		guest_run "/root/picket-check/edge-rel/picket-edge-$v-$arch/picket-edge-update" install --platform debian
+	check "boot 1: install edge release" \
+		guest_run "/root/picket-check/edge-rel/picket-edge-$v-$arch/picket-edge-update" install
 	guest_run /bin/sh -c "
 		printf '{\"core_url\": \"https://127.0.0.1:%s\", \"core_key\": \"%s\"}\n' '$edge_port' '$identity' > /run/edge.json
-		install -o root -g picket -m 0640 /run/edge.json /etc/picket/edge.json
+		install -o root -g picket -m 0640 /run/edge.json /data/picket/etc/edge.json
 		rm -f /run/edge.json
 		systemctl restart picket-edge.service"
 	edge_id=$(guest_run /root/picket-check/e2 enroll "$E2_EDGE") || die "guest edge enrollment"
 	record "boot 1: edge enrolled at core" pass
 	check "boot 1: policy applied and edge ready" guest_run /bin/sh -c "
 		set -eu
-		/root/picket-check/e2 policy '$edge_id' '$E2_UPSTREAM_PORT' '$E2_LISTEN'
+		systemd-run --unit=test-e2-controller --property=StandardOutput=file:$E2_CONTROLLER \\
+			/root/picket-check/picket-test-edge controller $E2_GATEWAY/24
+		i=0; until [ -s $E2_CONTROLLER ]; do i=\$((i + 1)); [ \$i -lt 30 ]; sleep 1; done
+		/root/picket-check/e2 policy '$edge_id' '$E2_UPSTREAM_PORT' '$E2_LISTEN' '$E2_CONTROLLER'
 		/root/picket-check/e2 wait-applied '$edge_id' 300"
 	check "boot 1: edge reports ready_version $v" guest_wait_edge_ready "$v" 60
 	check "boot 1: allowed and blocked DNS queries answered before reboot" guest_run /bin/sh -c "
@@ -2351,15 +2405,15 @@ core_reboot() {
 		getent passwd picket-helper | grep -q '^picket-helper:x:881:881:'
 		[ \"\$(stat -c '%a %U:%G' /var/lib/picket-core)\" = '750 picket-core:picket-core' ]
 		[ \"\$(stat -c '%a %U:%G' /var/lib/picket-core/initial-password)\" = '600 picket-core:picket-core' ]
-		[ \"\$(stat -c '%a %U:%G' /var/lib/picket)\" = '750 picket:picket' ]
-		[ \"\$(stat -c '%a %U:%G' /var/lib/picket-helper)\" = '700 picket-helper:picket-helper' ]
-		[ \"\$(stat -c '%a %U:%G' /etc/picket)\" = '750 root:picket' ]
-		[ \"\$(stat -c '%a %U:%G' /etc/picket/edge.json)\" = '640 root:picket' ]
-		[ \"\$(stat -c '%a %U:%G' /opt/picket/bin/$v)\" = '750 root:picket' ]
+		[ \"\$(stat -c '%a %U:%G' /data/picket/var)\" = '750 picket:picket' ]
+		[ \"\$(stat -c '%a %U:%G' /data/picket/helper)\" = '700 picket-helper:picket-helper' ]
+		[ \"\$(stat -c '%a %U:%G' /data/picket/etc)\" = '750 root:picket' ]
+		[ \"\$(stat -c '%a %U:%G' /data/picket/etc/edge.json)\" = '640 root:picket' ]
+		[ \"\$(stat -c '%a %U:%G' /data/picket/bin/$v)\" = '750 root:picket' ]
 		for b in picket-edge picket-edge-helper picket-edge-update; do
-			[ \"\$(stat -c '%a %U:%G' /opt/picket/bin/$v/\$b)\" = '750 root:picket' ]
+			[ \"\$(stat -c '%a %U:%G' /data/picket/bin/$v/\$b)\" = '750 root:picket' ]
 		done
-		[ \"\$(readlink /opt/picket/bin/current)\" = '$v' ]"
+		[ \"\$(readlink /data/picket/bin/current)\" = '$v' ]"
 	check "boot 2: core identity and initial password unchanged across reboot" guest_run /bin/sh -c "
 		[ \"\$(/usr/bin/picket-core identity --data-dir /var/lib/picket-core)\" = '$identity' ] &&
 		[ \"\$(sha256sum /var/lib/picket-core/initial-password | cut -d' ' -f1)\" = '$pw_sum' ]"

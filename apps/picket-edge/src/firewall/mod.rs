@@ -224,16 +224,16 @@ pub struct View {
 }
 
 impl View {
-    /// The view of `cfg` with no network resolved: a standalone config's whole view.
+    /// The view of `cfg` with no network resolved.
     pub fn of(cfg: &EdgeConfig) -> View {
         View::with(cfg, &crate::network_dns::Ingress::default())
     }
 
-    /// The view of `cfg`. An integrated config with network policies takes its interfaces and
+    /// The view of `cfg`. A config with network policies takes its interfaces and
     /// redirect checks from them, on the networks `ingress` resolves ([`crate::network_dns`]);
     /// any other config from `firewall.interfaces` and `unifi.redirect`.
     pub fn with(cfg: &EdgeConfig, ingress: &crate::network_dns::Ingress) -> View {
-        let (interfaces, redirect) = if cfg.unifi.integrated() && !cfg.unifi.networks.is_empty() {
+        let (interfaces, redirect) = if !cfg.unifi.networks.is_empty() {
             crate::network_dns::apply_parts(cfg, ingress)
         } else {
             let redirect = cfg.unifi.redirect.as_ref().map(|r| {
@@ -1026,7 +1026,7 @@ pub struct FwClient {
     mismatch: AtomicBool,
     /// Why, as the first connection to see it put it.
     mismatch_reason: Mutex<Option<String>>,
-    /// An integrated config's networks, as last resolved ([`crate::network_dns`]).
+    /// The config's networks, as last resolved ([`crate::network_dns`]).
     ingress: ArcSwap<crate::network_dns::Ingress>,
     /// The config whose rules are live, for re-deriving its view when `ingress` changes.
     live_cfg: arc_swap::ArcSwapOption<EdgeConfig>,
@@ -1277,7 +1277,7 @@ impl FwClient {
         self.ingress.load_full()
     }
 
-    /// A new resolution of the integrated config's networks: when it changes what the helper
+    /// A new resolution of the config's networks: when it changes what the helper
     /// enforces, the live config's rules go out again with it.
     pub fn set_ingress(&self, ing: crate::network_dns::Ingress) {
         let _publish = self.publishing();
@@ -9543,8 +9543,8 @@ mod tests {
         f.stop();
 
         let edge_cfg: EdgeConfig = serde_json::from_value(serde_json::json!({
-            "edge": {"id": "e-01", "name": "test-edge", "platform": "debian"},
-            "default_profile": "lan",
+            "edge": {"id": "e-01", "name": "test-edge"},
+            "unifi": {"controller": {"generation": crate::testkit::GENERATION}},
             "profiles": {
                 "lan": {
                     "upstream_group": "g",
@@ -9587,7 +9587,7 @@ mod tests {
         let src1: IpAddr = "192.168.1.10".parse().unwrap();
         let src_new: IpAddr = "192.168.1.25".parse().unwrap();
         let dst: IpAddr = "93.184.216.120".parse().unwrap();
-        neighbours.replace(&[(src1, mac), (src_new, mac)]);
+        neighbours.replace_on(&crate::bypass::tests::on_br0(&[(src1, mac), (src_new, mac)]));
         let mut stored = crate::allows::tests::allow("a-fake-helper", picket_api::logs::AllowKind::Ip, 1800);
         stored.device = dev.clone();
         stored.source_addr = src1.to_string();
@@ -9608,10 +9608,7 @@ mod tests {
         // A catch-up that ran with the policy live and the firewall not in use would refuse
         // `src_new` for good, rather than defer it until the helper is back.
         fw.prepare(&edge_cfg).await.unwrap();
-        edge.active.store(Arc::new(ActiveState {
-            dns: Some(rt),
-            ..Default::default()
-        }));
+        edge.active.store(Arc::new(crate::bypass::tests::active(rt)));
         fw.config_active(&edge_cfg);
         bypass.recheck_all(&edge).await;
 
@@ -9663,8 +9660,8 @@ mod tests {
 
         let make_cfg = |ips: bool, max_dur_s: u64| -> EdgeConfig {
             let mut cfg: EdgeConfig = serde_json::from_value(serde_json::json!({
-                "edge": {"id": "e-01", "name": "test-edge", "platform": "debian"},
-                "default_profile": "lan",
+                "edge": {"id": "e-01", "name": "test-edge"},
+                "unifi": {"controller": {"generation": crate::testkit::GENERATION}},
                 "profiles": {
                     "lan": {
                         "upstream_group": "g",
@@ -9728,10 +9725,7 @@ mod tests {
             edge.allows
                 .upsert(make_allow("a-local", dst_local, 1800))
                 .unwrap();
-            edge.active.store(Arc::new(ActiveState {
-                dns: Some(rt),
-                ..Default::default()
-            }));
+            edge.active.store(Arc::new(crate::bypass::tests::active(rt)));
             edge.fw.config_active(&cfg);
 
             let ctl = tokio::spawn(Arc::clone(&edge.fw).run_control());
@@ -9818,10 +9812,7 @@ mod tests {
             );
             edge.dns.interfaces.mark_unavailable();
             edge.allows.upsert(make_allow("a-worker", dst_ok, 1800)).unwrap();
-            edge.active.store(Arc::new(ActiveState {
-                dns: Some(rt),
-                ..Default::default()
-            }));
+            edge.active.store(Arc::new(crate::bypass::tests::active(rt)));
             edge.fw.config_active(&cfg);
 
             let ctl = tokio::spawn(Arc::clone(&edge.fw).run_control());
@@ -9880,6 +9871,8 @@ mod tests {
                 },
             );
             edge.active.store(Arc::new(ActiveState::default()));
+            edge.neighbours
+                .replace_on(&crate::bypass::tests::on_br0(&[(src1, mac)]));
             edge.dns.interfaces.set_with_local_uncertainty(make_tbl(), false);
             edge.allows.upsert(make_allow("a-pol", dst_ok, 1800)).unwrap();
             edge.allows.upsert(make_allow("a-loc", dst_local, 1800)).unwrap();
@@ -9903,10 +9896,7 @@ mod tests {
 
             let cfg_next = make_cfg(!disable_ips, 180);
             let rt_next = Arc::new(crate::dns::runtime::DnsRuntime::build(Arc::new(cfg_next)).unwrap());
-            edge.active.store(Arc::new(ActiveState {
-                dns: Some(rt_next),
-                ..Default::default()
-            }));
+            edge.active.store(Arc::new(crate::bypass::tests::active(rt_next)));
             bypass.notify_policy_ready();
 
             assert!(
@@ -9958,10 +9948,7 @@ mod tests {
             );
             edge.dns.interfaces.mark_unavailable();
             edge.allows.upsert(make_allow("a-dup", dst_ok, 1800)).unwrap();
-            edge.active.store(Arc::new(ActiveState {
-                dns: Some(rt),
-                ..Default::default()
-            }));
+            edge.active.store(Arc::new(crate::bypass::tests::active(rt)));
             edge.fw.config_active(&cfg);
 
             let ctl = tokio::spawn(Arc::clone(&edge.fw).run_control());
@@ -10009,13 +9996,12 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn connected_helper_capacity_recovery_resumes_deferred_expansion_via_status_and_reconcile_without_reconnect()
      {
-        use crate::edge::ActiveState;
         use picket_api::helper::{SetEntry, SetStatus};
 
         let make_cfg = || -> EdgeConfig {
             serde_json::from_value(serde_json::json!({
-                "edge": {"id": "e-01", "name": "test-edge", "platform": "debian"},
-                "default_profile": "lan",
+                "edge": {"id": "e-01", "name": "test-edge"},
+                "unifi": {"controller": {"generation": crate::testkit::GENERATION}},
                 "profiles": {
                     "lan": {
                         "upstream_group": "g",
@@ -10072,7 +10058,8 @@ mod tests {
                 },
             );
             edge.dns.interfaces.mark_unavailable();
-            edge.neighbours.replace(&[(src1, mac), (src_new, mac)]);
+            edge.neighbours
+                .replace_on(&crate::bypass::tests::on_br0(&[(src1, mac), (src_new, mac)]));
             let mut stored =
                 crate::allows::tests::allow("a-cap-status", picket_api::logs::AllowKind::Ip, 1800);
             stored.device = dev.clone();
@@ -10080,10 +10067,7 @@ mod tests {
             stored.target = dst.to_string();
             stored.addresses = vec![src1.to_string()];
             edge.allows.upsert(stored).unwrap();
-            edge.active.store(Arc::new(ActiveState {
-                dns: Some(rt),
-                ..Default::default()
-            }));
+            edge.active.store(Arc::new(crate::bypass::tests::active(rt)));
             edge.fw.config_active(&cfg);
 
             let ctl = tokio::spawn(Arc::clone(&edge.fw).run_control());
@@ -10238,17 +10222,15 @@ mod tests {
                 },
             );
             edge.dns.interfaces.mark_unavailable();
-            edge.neighbours.replace(&[(src1, mac), (src_new, mac)]);
+            edge.neighbours
+                .replace_on(&crate::bypass::tests::on_br0(&[(src1, mac), (src_new, mac)]));
             let mut stored = crate::allows::tests::allow("a-cap-rec", picket_api::logs::AllowKind::Ip, 1800);
             stored.device = dev.clone();
             stored.source_addr = src1.to_string();
             stored.target = dst.to_string();
             stored.addresses = vec![src1.to_string()];
             edge.allows.upsert(stored).unwrap();
-            edge.active.store(Arc::new(ActiveState {
-                dns: Some(rt),
-                ..Default::default()
-            }));
+            edge.active.store(Arc::new(crate::bypass::tests::active(rt)));
             edge.fw.config_active(&cfg);
 
             let ctl = tokio::spawn(Arc::clone(&edge.fw).run_control());
@@ -11485,8 +11467,6 @@ mod tests {
     /// when another device fills a slot so total set fill is unchanged.
     #[tokio::test]
     async fn share_limited_expansion_wakes_on_device_share_drop_with_constant_set_fill() {
-        use crate::edge::ActiveState;
-
         let f = fake(Duration::ZERO);
         let mac_a = [0x02, 0x00, 0x00, 0x00, 0x00, 0x31];
         let mac_b = [0x02, 0x00, 0x00, 0x00, 0x00, 0x32];
@@ -11500,8 +11480,8 @@ mod tests {
         let dst: IpAddr = "93.184.216.141".parse().unwrap();
 
         let cfg: EdgeConfig = serde_json::from_value(serde_json::json!({
-            "edge": {"id": "e-01", "name": "test-edge", "platform": "debian"},
-            "default_profile": "lan",
+            "edge": {"id": "e-01", "name": "test-edge"},
+            "unifi": {"controller": {"generation": crate::testkit::GENERATION}},
             "profiles": {
                 "lan": {
                     "upstream_group": "g",
@@ -11537,18 +11517,18 @@ mod tests {
         tbl.names.insert(2, Arc::from("br0"));
         tbl.addrs.insert("192.168.1.1".parse().unwrap(), 2);
         edge.dns.interfaces.mark_unavailable();
-        edge.neighbours
-            .replace(&[(src_a1, mac_a), (src_a2, mac_a), (src_b, mac_b)]);
+        edge.neighbours.replace_on(&crate::bypass::tests::on_br0(&[
+            (src_a1, mac_a),
+            (src_a2, mac_a),
+            (src_b, mac_b),
+        ]));
         let mut stored = crate::allows::tests::allow("a-share-rec", picket_api::logs::AllowKind::Ip, 1800);
         stored.device = dev_a.clone();
         stored.source_addr = src_a1.to_string();
         stored.target = dst.to_string();
         stored.addresses = vec![src_a1.to_string()];
         edge.allows.upsert(stored).unwrap();
-        edge.active.store(Arc::new(ActiveState {
-            dns: Some(rt),
-            ..Default::default()
-        }));
+        edge.active.store(Arc::new(crate::bypass::tests::active(rt)));
         edge.fw.config_active(&cfg);
 
         // Fill device A's exact per-device share (SHARE = 4096) in shadow, including `(src_a1, dst)`
@@ -11638,8 +11618,6 @@ mod tests {
     /// event.
     #[tokio::test]
     async fn rules_repaired_with_recreated_set_wakes_deferred_expansion_after_no_set() {
-        use crate::edge::ActiveState;
-
         let f = fake(Duration::ZERO);
         let mac = [0x02, 0x00, 0x00, 0x00, 0x00, 0x33];
         let dev = crate::neighbours::format_mac(&mac);
@@ -11649,8 +11627,8 @@ mod tests {
         f.st().fail_dst = vec![(dst, "no_set".into())];
 
         let cfg: EdgeConfig = serde_json::from_value(serde_json::json!({
-            "edge": {"id": "e-01", "name": "test-edge", "platform": "debian"},
-            "default_profile": "lan",
+            "edge": {"id": "e-01", "name": "test-edge"},
+            "unifi": {"controller": {"generation": crate::testkit::GENERATION}},
             "profiles": {
                 "lan": {
                     "upstream_group": "g",
@@ -11686,17 +11664,15 @@ mod tests {
         tbl.names.insert(2, Arc::from("br0"));
         tbl.addrs.insert("192.168.1.1".parse().unwrap(), 2);
         edge.dns.interfaces.mark_unavailable();
-        edge.neighbours.replace(&[(src1, mac), (src_new, mac)]);
+        edge.neighbours
+            .replace_on(&crate::bypass::tests::on_br0(&[(src1, mac), (src_new, mac)]));
         let mut stored = crate::allows::tests::allow("a-noset-rec", picket_api::logs::AllowKind::Ip, 1800);
         stored.device = dev.clone();
         stored.source_addr = src1.to_string();
         stored.target = dst.to_string();
         stored.addresses = vec![src1.to_string()];
         edge.allows.upsert(stored).unwrap();
-        edge.active.store(Arc::new(ActiveState {
-            dns: Some(rt),
-            ..Default::default()
-        }));
+        edge.active.store(Arc::new(crate::bypass::tests::active(rt)));
         edge.fw.config_active(&cfg);
 
         let ctl = tokio::spawn(Arc::clone(&edge.fw).run_control());

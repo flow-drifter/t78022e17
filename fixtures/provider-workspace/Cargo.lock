@@ -2382,7 +2382,6 @@ dependencies = [
  "picket-rules",
  "picket-unifi",
  "picket-wire",
- "prefix-trie",
  "quick_cache",
  "quinn-udp",
  "rand 0.10.5",

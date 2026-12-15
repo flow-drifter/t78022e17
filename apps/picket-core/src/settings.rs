@@ -7,7 +7,7 @@
 //! it to its default. `null` at the cross-check's section (`{"crosscheck": null}`, [`NULL_RESETS`])
 //! resets each of its keys; at any other section it is refused.
 //!
-//! Cross-entity rules (`default_profile`, `dnssec.group`, `web.names` under `lanca.zones`,
+//! Cross-entity rules (`dnssec.group`, `web.names` under `lanca.zones`,
 //! the cross-check resolver's independence from the upstreams) are checked with the whole model
 //! in `config::validate`.
 
@@ -83,7 +83,6 @@ pub const KEYS: &[&str] = &[
     "alerts.delays",
     "alerts.feed_stale_days",
     "edges.min_firmware",
-    "default_profile",
 ];
 
 /// Sections stored per field that `null` resets whole in a patch (`{"crosscheck": null}`): the
@@ -115,8 +114,6 @@ pub struct Settings {
     pub crosscheck: Crosscheck,
     pub alerts: AlertsSettings,
     pub edges: EdgesSettings,
-    /// The profile for clients no DoH path, DoT name or client entry assigns.
-    pub default_profile: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -1528,7 +1525,7 @@ mod tests {
         let mut c = c;
         let (s, rows) = Snapshot::default()
             .patched(
-                &serde_json::json!({"retention": {"query_logs": "48h"}, "default_profile": "kids"}),
+                &serde_json::json!({"retention": {"query_logs": "48h", "temp_allows": "48h"}}),
                 false,
             )
             .unwrap();
@@ -1547,8 +1544,11 @@ mod tests {
         .unwrap();
         let loaded = load(&c).unwrap();
         assert_eq!(loaded.retention.query_logs.as_secs(), 72 * 3600);
-        assert_eq!(loaded.default_profile.as_deref(), Some("kids"));
-        assert_eq!(loaded.stored, BTreeSet::from(["default_profile".to_string()]));
+        assert_eq!(loaded.retention.temp_allows.as_secs(), 48 * 3600);
+        assert_eq!(
+            loaded.stored,
+            BTreeSet::from(["retention.temp_allows".to_string()])
+        );
     }
 
     /// The version follows the values and the stored keys' names, not a stored value's spelling.

@@ -65,7 +65,6 @@ const fn entity<T: JsonSchema>(kind: EntityKind, path: &'static str, title: &'st
 
 /// Every collection with plain CRUD (edges and secrets have their own routes).
 pub const ENTITY_ROUTES: &[EntityRoute] = &[
-    entity::<model::ClientDef>(EntityKind::Client, "clients", "Clients"),
     entity::<model::ListenerDef>(EntityKind::Listener, "listeners", "Listeners"),
     entity::<model::ProfileDef>(EntityKind::Profile, "profiles", "Profiles"),
     entity::<model::ProxyDef>(EntityKind::Proxy, "proxies", "Proxies"),
@@ -208,26 +207,12 @@ fn actor(peer: Option<axum::Extension<PeerAddr>>) -> Actor {
     Actor::ui(peer.map(|p| crate::net::canonical_ip(p.0.0.ip()).to_string()))
 }
 
-/// The sort key of an entity: its id, or `position:name` for clients.
-fn sort_key(kind: EntityKind, id: &str, v: &Value) -> String {
-    if kind == EntityKind::Client {
-        let pos = v.get("position").and_then(Value::as_u64).unwrap_or(0);
-        format!("{pos:010}:{id}")
-    } else {
-        id.to_string()
-    }
-}
-
 // ---------------------------------------------------------------------------------------------
 // Generic entity handlers
 
 async fn list_entities(state: SharedState, kind: EntityKind, q: PageQuery) -> ApiResult<Json<Page<Value>>> {
     let m = state.config.model_of(kind).await?;
-    let items: Vec<(String, Value)> = store::list_values(&m, kind)
-        .into_iter()
-        .map(|(id, v)| (sort_key(kind, &id, &v), v))
-        .collect();
-    Ok(Json(page_by_key(items, &q)?))
+    Ok(Json(page_by_key(store::list_values(&m, kind), &q)?))
 }
 
 async fn get_entity(state: SharedState, kind: EntityKind, id: String) -> ApiResult<Json<Value>> {
@@ -246,12 +231,10 @@ pub struct LookupSaveQuery {
     pub clear_cached_verdicts: Option<bool>,
 }
 
-/// `PUT profiles/{id}`'s and `PUT edges/{id}`'s (#71), and `PUT clients/{id}`'s (#266) query
-/// string.
+/// `PUT profiles/{id}`'s and `PUT edges/{id}`'s (#71) query string.
 #[derive(Clone, Debug, Default, Deserialize, JsonSchema)]
 pub struct IntentSaveQuery {
-    /// The `revision` the body was composed from: a profile's or edge's resolved view
-    /// (`GET …/{id}/resolved`), or a client entry as read (`GET clients/{id}`, `GET clients`). The
+    /// The `revision` of the resolved view (`GET …/{id}/resolved`) the body was composed from. The
     /// save is refused with `409 intent_changed` unless the entity still has it, so nothing
     /// written since that read is lost. Left out, the save is unconditional.
     pub base_revision: Option<String>,
@@ -440,14 +423,10 @@ fn entity_routes(r: EntityRoute) -> Routes {
                 update_entity(s, kind, actor(peer), id, opts, body)
             },
         ),
-        EntityKind::Profile | EntityKind::Client => routes.route(
+        EntityKind::Profile => routes.route(
             put.query::<IntentSaveQuery>().err(
                 "409",
-                if kind == EntityKind::Client {
-                    "`intent_changed`: base_revision no longer matches the client entry; read it again. Nothing changed."
-                } else {
-                    "`intent_changed`: base_revision no longer matches the profile; read its resolved view again. Nothing changed."
-                },
+                "`intent_changed`: base_revision no longer matches the profile; read its resolved view again. Nothing changed.",
             ),
             move |State(s): State<SharedState>,
                   peer: Option<axum::Extension<PeerAddr>>,
@@ -485,33 +464,6 @@ fn entity_routes(r: EntityRoute) -> Routes {
             },
         ),
     }
-}
-
-// ---------------------------------------------------------------------------------------------
-// Clients order
-
-#[derive(Clone, Debug, Deserialize, JsonSchema)]
-pub struct ClientOrder {
-    /// Every client's name, in the new order.
-    pub names: Vec<String>,
-}
-
-/// What a change without an entity of its own (the clients' order) sets in motion.
-#[derive(Clone, Debug, Serialize, JsonSchema)]
-pub struct ChangeEffects {
-    /// As a configuration write's `Outcome.effects`: null where core could not
-    /// work them out (the change is committed either way).
-    pub effects: Option<crate::config::store::Effects>,
-}
-
-async fn reorder_clients(
-    State(s): State<SharedState>,
-    peer: Option<axum::Extension<PeerAddr>>,
-    ApiJson(body): ApiJson<ClientOrder>,
-) -> ApiResult<Json<ChangeEffects>> {
-    let done = s.config.reorder_clients(body.names, actor(peer)).await?;
-    let effects = crate::edges::effects::committed(&s, &done).await;
-    Ok(Json(ChangeEffects { effects }))
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1137,8 +1089,6 @@ async fn list_pending(
 #[derive(Clone, Debug, Deserialize, JsonSchema)]
 pub struct ApproveEdge {
     pub name: String,
-    #[serde(default)]
-    pub platform: Option<picket_api::edge_config::Platform>,
 }
 
 async fn approve_pending(
@@ -1148,8 +1098,8 @@ async fn approve_pending(
     ApiJson(body): ApiJson<ApproveEdge>,
 ) -> ApiResult<Response> {
     let key = fp_from_path(&fp)?;
-    // The edge's intent (#71): its name and platform; every setting inherits.
-    let edge = serde_json::json!({"name": body.name, "platform": body.platform.unwrap_or_default()});
+    // The edge's intent (#71): its name; every setting inherits.
+    let edge = serde_json::json!({"name": body.name});
     let out = crate::edges::approve_pending_intent(&s.config, &key, edge, actor(peer)).await?;
     Ok((StatusCode::CREATED, Json(out)).into_response())
 }
@@ -1643,7 +1593,7 @@ pub struct AlertDetail {
     /// History rows core dropped between the first row and the kept newest (A-61): 0 when
     /// `history` is whole, else the gap after its first row.
     pub history_dropped: i64,
-    /// The device context of the integrated edge's record that raised the alert first, worked
+    /// The device context of the edge's record that raised the alert first, worked
     /// out at that record's time and kept with the alert (#729); null otherwise.
     pub device_context: Option<crate::unifi::topology::DeviceContext>,
 }
@@ -1983,12 +1933,6 @@ pub fn routes() -> Routes {
             config_changes,
         )
         .route(
-            Op::put("/clients/order", "reorderClients", "Put the clients in a new order", "clients")
-                .body::<ClientOrder>()
-                .ok::<ChangeEffects>(),
-            reorder_clients,
-        )
-        .route(
             Op::post(
                 // Not under `/listeners/`: a literal segment there would take every method of
                 // the listener with that id.
@@ -2255,17 +2199,6 @@ pub fn routes() -> Routes {
             .query::<super::impact::ReferencesQuery>()
             .ok::<crate::config::refs::References>(),
             super::impact::references,
-        )
-        .route(
-            Op::post(
-                "/config/impact",
-                "previewConfigImpact",
-                "What a proposed write would do (A-6), changing nothing: the refusal it would get, or its warnings, the feeds a provider save adds or deletes, the builds and edges it sets in motion, and the profiles, clients and recently seen devices it reaches",
-                "settings",
-            )
-            .body::<super::impact::ImpactBody>()
-            .ok::<super::impact::Impact>(),
-            super::impact::impact,
         )
         .route(
             Op::post("/preview", "previewQuery", "Preview a query on core without DNS, provider, grant or log side effects", "devices")
