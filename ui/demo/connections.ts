@@ -70,6 +70,8 @@ export function queueStatus(s: DemoState, id: string, providers: FeedProviderDef
   if (!queue) return null;
   const subscribers = providers.filter((p) => p.trigger?.kind === "sqs" && p.trigger.queue === id);
   const polled = subscribers.some((p) => p.enabled !== false);
+  // Moves on only while core reads the queue.
+  const lastReceive = polled ? now - 12_000 : s.startedAt;
   return {
     queue: id,
     name: queue.name,
@@ -77,8 +79,7 @@ export function queueStatus(s: DemoState, id: string, providers: FeedProviderDef
     polled,
     alert: false,
     ...(RECEIVED[id] ?? { received: 0, matched: 0, unmatched: 0, unreadable: 0, last_unreadable: null }),
-    // Moves on only while core reads the queue.
-    last_receive_at: id in RECEIVED ? iso(polled ? now - 12_000 : s.startedAt) : null,
+    last_receive_at: id in RECEIVED ? iso(lastReceive) : null,
     last_message_at: id in RECEIVED ? iso(s.startedAt - 47 * MIN) : null,
     last_error: null,
     last_error_at: null,
