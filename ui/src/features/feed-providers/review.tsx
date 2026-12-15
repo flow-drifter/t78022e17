@@ -94,6 +94,7 @@ function DeletePreview({
   unknown,
   skipped,
   busy,
+  opener,
   onCancel,
   onConfirm,
 }: {
@@ -103,6 +104,8 @@ function DeletePreview({
   unknown: string[];
   skipped: Skipped[];
   busy: boolean;
+  /** What had the focus when the delete was asked for: it gets it back. */
+  opener: Element | null;
   onCancel: () => void;
   onConfirm: () => void;
 }) {
@@ -113,7 +116,7 @@ function DeletePreview({
   const used = rows.filter((r) => r.bundles.length > 0);
   const total = rows.length + unknown.length;
   const others = total - rows.filter((r) => chosen.has(r.id ?? "")).length;
-  const returnFocus = useReturnFocus();
+  const returnFocus = useReturnFocus(opener);
   return (
     <AlertDialog open onOpenChange={(o) => !o && onCancel()}>
       <AlertDialogContent data-slot="delete-feeds" onCloseAutoFocus={returnFocus}>
@@ -277,7 +280,7 @@ export function ProviderFeeds({ provider, review, locked }: { provider: FeedProv
   const [adding, setAdding] = React.useState<string[] | null>(null);
   // The feeds chosen for deleting, and the feeds core said the save deletes (null: not asked,
   // because there is no room for the excludes and nothing can be sent).
-  const [deleting, setDeleting] = React.useState<{ keys: string[]; named: string[] | null } | null>(null);
+  const [deleting, setDeleting] = React.useState<{ keys: string[]; named: string[] | null; opener: Element | null } | null>(null);
   const [busy, setBusy] = React.useState(false);
   const [said, setSaid] = React.useState<{ tone: "done" | "failed"; text: string } | null>(null);
   // The rows an action was taken on leave the list: focus goes to what happened, not to the page's top.
@@ -332,9 +335,11 @@ export function ProviderFeeds({ provider, review, locked }: { provider: FeedProv
   // names every feed it would delete: the chosen ones, and any other feed the provider no longer
   // selects, which a confirmed save deletes too. Nothing changes until the reader has seen them.
   const askDelete = async (keys: string[]) => {
+    // Read before `busy` disables the pressed button, which takes the focus from it.
+    const opener = document.activeElement;
     const files = rowsOf(keys).map((r) => r.file ?? "");
     if (excludeFiles(provider, files).next === null) {
-      setDeleting({ keys, named: null });
+      setDeleting({ keys, named: null, opener });
       return;
     }
     setBusy(true);
@@ -348,7 +353,7 @@ export function ProviderFeeds({ provider, review, locked }: { provider: FeedProv
       }
     } catch (e) {
       const named = unselectedIn(e);
-      if (named) setDeleting({ keys, named });
+      if (named) setDeleting({ keys, named, opener });
       else tell("failed", `Nothing was deleted: ${errorMessage(e)}`);
     } finally {
       setBusy(false);
@@ -474,6 +479,7 @@ export function ProviderFeeds({ provider, review, locked }: { provider: FeedProv
           unknown={(deleting.named ?? []).filter((f) => !all.some((r) => r.id === f))}
           skipped={skipped}
           busy={busy}
+          opener={deleting.opener}
           onCancel={() => setDeleting(null)}
           onConfirm={() => void remove(deleting)}
         />
