@@ -371,12 +371,6 @@ pub struct Heartbeat {
     /// its mode is off and nothing is reported.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub gateway: Option<crate::gateway::GatewayStatus>,
-    /// An integrated edge without the UniFi controller asks for a controller read (#729): a new
-    /// random id each time (at most 64 id characters; compared for equality only). It names no
-    /// device. Core asks the designated edge for a read when the id differs from the last
-    /// heartbeat's.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub unifi_hint: Option<String>,
     /// An integrated edge's UniFi network policies as applied (#729): ingress, DNS
     /// interception and destination access per family, and each redirect's target.
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -692,13 +686,13 @@ pub mod condition_kind {
     /// the helper unreachable, an unsupported host) or `rolled_back` (management was lost under
     /// Enforce and Picket's rules were taken out). Detail `{"mode": …, "reasons": [...]}`.
     pub const GATEWAY_DESTINATION: &str = "gateway_destination";
-    /// The designated edge's controller read or write failed (#729): key the error code
+    /// An integrated edge's controller read or write failed (#729): key the error code
     /// (`unauthorized`, `tls_untrusted`, …); detail `{"detail": …}`.
     pub const UNIFI_CONTROLLER: &str = "unifi_controller";
     /// A client's assignment conflicts (#729): key `group:<mac>` (groups map to several
     /// profiles, none the network's) or `tag:<mac>` (a device's tags do).
     pub const UNIFI_ASSIGNMENT_CONFLICT: &str = "unifi_assignment_conflict";
-    /// The designated edge's port-53 NAT work needs attention (#729): key `conflict` (an
+    /// An integrated edge's port-53 NAT work on its controller needs attention (#729): key `conflict` (an
     /// administrator's rule also handles the network's port 53), `cleanup_pending` (a rule
     /// Picket created couldn't be removed yet, or can't be proven gone), `failed`, `unverified`
     /// (accepted, read-back differs), `missing` (check mode found no redirect), `read_only`,
@@ -739,7 +733,7 @@ pub struct Applied {
     /// The last `controller_refresh` request whose read was sent.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub controller_refresh: Option<String>,
-    /// The designated edge's NAT work (#729), by intent key: each intent of the manifest whose
+    /// An integrated edge's NAT work on its controller (#729), by intent key: each intent of the manifest whose
     /// generation is the config's.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub controller_nat: BTreeMap<String, crate::unifi_nat::NatResult>,

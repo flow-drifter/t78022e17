@@ -96,7 +96,7 @@ export function ProfileImpact({
       lines={[
         ...changes,
         usage.isError && "Assignments could not be verified.",
-        !!bindings?.length && <>Shared assignments affected · <SafeText>{bindings.map((b) => [b.edge, b.site, b.name || b.object].join(" / ")).join(", ")}</SafeText></>,
+        !!bindings?.length && <>Shared assignments affected · <SafeText>{bindings.map((b) => [b.edge, b.name || b.object].join(" / ")).join(", ")}</SafeText></>,
         ...who.map((line) => "Standalone edges · " + line),
         "Edges use the change once they apply it. Offline edges follow when they reconnect.",
       ]}

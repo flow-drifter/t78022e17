@@ -429,9 +429,9 @@ impl Cache {
     }
 }
 
-/// Whether `rt` is an integrated edge's config (it names a UniFi site).
+/// Whether `rt` is an integrated edge's config (it has its UniFi controller).
 pub fn integrated(rt: &DnsRuntime) -> bool {
-    rt.config.unifi.site.is_some()
+    rt.config.unifi.integrated()
 }
 
 /// The source of a query from `ip` (arrived on `ingress`) under one interface snapshot, with the
@@ -543,25 +543,26 @@ pub fn resolve_arrived(
         network: None,
         tags: Tags::None,
     };
-    let site = rt.config.unifi.site.as_deref();
-    let held =
-        match edge
-            .assignment
-            .checked(site, config, edge.clock.synced(), crate::assignment::Now::read())
-        {
-            Ok(h) => h,
-            Err((why, evidence)) => {
-                let expired = why == refusal::EXPIRED;
-                out.refusal = Some(if expired {
-                    Refusal::AssignmentExpired
-                } else {
-                    Refusal::AssignmentMissing
-                });
-                // The record names the assignment whose lease ended (never another site's).
-                out.held = evidence;
-                return out;
-            }
-        };
+    let generation = rt.config.unifi.generation();
+    let held = match edge.assignment.checked(
+        generation,
+        config,
+        edge.clock.synced(),
+        crate::assignment::Now::read(),
+    ) {
+        Ok(h) => h,
+        Err((why, evidence)) => {
+            let expired = why == refusal::EXPIRED;
+            out.refusal = Some(if expired {
+                Refusal::AssignmentExpired
+            } else {
+                Refusal::AssignmentMissing
+            });
+            // The record names the assignment whose lease ended (never another controller generation's).
+            out.held = evidence;
+            return out;
+        }
+    };
     let Some(table) = snap.fresh_table() else {
         if origin.is_some() {
             edge.dns.interfaces.ask_refresh();

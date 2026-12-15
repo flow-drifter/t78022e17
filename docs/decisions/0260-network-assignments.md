@@ -1,15 +1,16 @@
 # 0260. Network assignments and device evidence
 
-Issue #729. This decision supersedes the address lists in
+Issue #729; since #741 each integrated edge has its own single-site controller. This decision
+supersedes the address lists in
 [0220](0220-shared-configuration-and-live-defaults.md) and the manual exemptions in
 [0050](0050-confirm-before-answer.md). It leaves profile filtering and confirmation
 modes independent of how an edge selects the profile.
 
 ## Which profile applies
 
-A profile is shared. Its assignments belong to a site and edge. A change to the
-profile affects every edge using it. A membership change belongs to the site that
-reported it. Creating or choosing an object establishes its binding by ID. A name
+A profile is shared. Its assignments belong to an edge, whose own controller has
+one site. A change to the profile affects every edge using it. A membership change
+belongs to the controller that reported it. Creating or choosing an object establishes its binding by ID. A name
 like `Picket:Profile:work` helps operators recognise the object. Copying that name
 does not grant access. Report a deleted or misleadingly renamed binding and require
 explicit selection of any replacement.
@@ -36,7 +37,7 @@ again after a policy change.
 
 ## Standalone edges
 
-Leave the site unset to use the local client rules and default profile.
+An edge without a UniFi controller uses the local client rules and default profile.
 A shared address range can select a profile for many devices. Count and
 group each device by the observed MAC on that edge, or by its address
 when no MAC is visible. The client rule’s display name identifies the
@@ -45,7 +46,7 @@ successive holders without additional evidence.
 
 Set **Admitted sources** on the profile using IP addresses, prefixes or
 MAC addresses. The default covers IPv4 and IPv6. An empty list admits
-nobody on standalone edges. Edges assigned to a UniFi site ignore this
+nobody on standalone edges. Edges with a UniFi controller ignore this
 list, the client rules and the default profile. Use **Networks** to
 preview their permissions before enabling the new assignments.
 
@@ -72,8 +73,9 @@ after ordinary query history expires.
 
 ## Operating boundaries
 
-- Only the designated edge communicates with the controller. Read access covers
-  sites, networks, known and active clients, groups, device tags, adoption,
+- Only an edge communicates with its own controller, and only with a single-site
+  controller (one that lists more than one site is refused). Read access covers
+  the site, networks, known and active clients, groups, device tags, adoption,
   topology, port history and firewall state. Enable write access separately for
   renames, membership edits and managed redirects. Verify writes by reading back.
   A controller accepting an edit and an edge activating it are separate events.

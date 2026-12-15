@@ -1018,7 +1018,7 @@
  {
   "kind": "edge_unifi_assignment",
   "title": "Edge refuses UniFi-assigned access",
-  "description": "An integrated edge has no UniFi assignment it can apply: none yet, its lease expired (no complete controller read of its site within the maximum age), or its clock isn't synchronised so the lease can't be checked. It refuses integrated access until one applies; it never falls back to broader permissions.",
+  "description": "An integrated edge has no UniFi assignment it can apply: none yet, its lease expired (no complete read of its controller within the maximum age), or its clock isn't synchronised so the lease can't be checked. It refuses integrated access until one applies; it never falls back to broader permissions.",
   "area": "health",
   "type": "operational",
   "delay": {
@@ -1043,7 +1043,7 @@
  {
   "kind": "edge_unifi_nat",
   "title": "UniFi DNS redirect needs attention",
-  "description": "The designated edge's port-53 NAT work for a network's DNS redirection didn't reach its goal: an administrator's rule handles the same traffic (Picket writes nothing), a rule Picket owns couldn't be removed yet, a write failed or wasn't confirmed by a read-back, check mode found no redirect, or writes aren't allowed. The key says which; the detail names the intents. A redirect counts as protection only once the network's edge proves it.",
+  "description": "An integrated edge's port-53 NAT work on its controller for a network's DNS redirection didn't reach its goal: an administrator's rule handles the same traffic (Picket writes nothing), a rule Picket owns couldn't be removed yet, a write failed or wasn't confirmed by a read-back, check mode found no redirect, or writes aren't allowed. The key says which; the detail names the intents. A redirect counts as protection only once the network's edge proves it.",
   "area": "health",
   "type": "operational",
   "delay": {
@@ -1068,7 +1068,7 @@
  {
   "kind": "edge_unifi_controller",
   "title": "UniFi controller request failed",
-  "description": "The designated edge's request to the UniFi controller failed: unreachable, an untrusted certificate, a key without permission, or an endpoint this release can't read. The detail names the error. The last complete snapshot stays in force until it expires.",
+  "description": "An integrated edge's request to its UniFi controller failed: unreachable, an untrusted certificate, a key without permission, an endpoint this release can't read, or a controller with more than one site (`multi_site_unsupported`: only single-site controllers are supported). The detail names the error. The last complete snapshot stays in force until it expires.",
   "area": "health",
   "type": "operational",
   "delay": {
@@ -1143,7 +1143,7 @@
  {
   "kind": "unifi_read_failed",
   "title": "UniFi controller read failed",
-  "description": "The designated edge sent a controller read that failed or was incomplete (a list over its bound, a permission or endpoint error). Core keeps the last complete snapshot; the detail names the error.",
+  "description": "An integrated edge sent a read of its controller that failed or was incomplete (a list over its bound, a permission or endpoint error, a controller with more than one site). Core keeps the edge's last complete snapshot; the detail names the error.",
   "area": "health",
   "type": "operational",
   "delay": {
@@ -1154,7 +1154,7 @@
    "min_s": null,
    "max_s": null,
    "measures": null,
-   "reason": "Raised by each failed or incomplete read the designated edge sends."
+   "reason": "Raised, per edge, by each failed or incomplete read an integrated edge sends."
   },
   "boundary": null,
   "resolves": {
@@ -1168,7 +1168,7 @@
  {
   "kind": "unifi_snapshot_stale",
   "title": "UniFi reconciliation stopped",
-  "description": "No complete controller read of a site an integrated edge serves arrived within three refresh periods. Its snapshot is still in force until it reaches the maximum age.",
+  "description": "No complete read of an integrated edge's controller arrived within three refresh periods. Its snapshot is still in force until it reaches the maximum age.",
   "area": "health",
   "type": "operational",
   "delay": {
@@ -1185,7 +1185,7 @@
   "resolves": {
    "how": "condition",
    "condition": null,
-   "when": "Resolved when a complete read of the site arrives."
+   "when": "Resolved when a complete read of the edge's controller arrives."
   },
   "from_query_records": false,
   "keeps_evidence": false
@@ -1193,7 +1193,7 @@
  {
   "kind": "unifi_snapshot_expired",
   "title": "UniFi snapshot expired",
-  "description": "A site's last complete controller read is older than the maximum age (or there is none): its integrated edges' assignments have expired and they refuse integrated access.",
+  "description": "An integrated edge's last complete read of its controller is older than the maximum age (or there is none): its assignment has expired and it refuses integrated access.",
   "area": "health",
   "type": "operational",
   "delay": {
@@ -1210,7 +1210,7 @@
   "resolves": {
    "how": "condition",
    "condition": null,
-   "when": "Resolved when a complete read of the site arrives."
+   "when": "Resolved when a complete read of the edge's controller arrives."
   },
   "from_query_records": false,
   "keeps_evidence": false

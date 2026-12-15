@@ -4,8 +4,6 @@
 //! rule that turns on it leaves that record indeterminate; others are still judged.
 
 use super::*;
-use picket_core::config::model::EntityKind;
-use picket_core::config::{Actor, Op};
 
 const MAC1: &str = "aa:00:00:00:00:01";
 const MAC2: &str = "aa:00:00:00:00:02";
@@ -38,18 +36,8 @@ async fn integrated_window_replays_each_records_own_choice_and_tags() {
         json!({"name": "tablet", "source_ips": ["192.0.2.10/32"], "profile": "p1", "tags": ["kids"]}),
     )
     .await;
-    let mut def = s.c.state.config.model().await.unwrap().edges[&s.edge.id].clone();
-    def.settings.unifi.site = Some("s1".into());
-    s.c.state
-        .config
-        .apply(
-            EntityKind::Edge,
-            Op::Update(s.edge.id.clone(), serde_json::to_value(&def).unwrap()),
-            Actor::cli(),
-            None,
-        )
-        .await
-        .unwrap();
+    // The edge's own controller makes it integrated.
+    common::bundles::connect_unifi(&s.c, &s.edge.id).await;
     let (obj_o, cfg_o) = publish_now(&s).await;
     let body: Value = s
         .scalar_core::<String>(&format!(
@@ -58,7 +46,7 @@ async fn integrated_window_replays_each_records_own_choice_and_tags() {
         .await
         .parse()
         .unwrap();
-    assert_eq!(body["unifi"]["site"], "s1", "O is integrated");
+    assert!(body["unifi"]["controller"].is_object(), "O is integrated: {body}");
     save(
         &s.c,
         "f-sec",

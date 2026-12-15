@@ -110,9 +110,9 @@ def products(listed):
 
 
 def uploads(listed):
-    """The uploaded icons Core listed: only from ui.com, where the controller keeps them."""
+    """The uploaded icons Core listed for each edge: only from ui.com, where the controller keeps them."""
     images = {}
-    for key, url in listed.items():
+    for key, url in ((k, u) for edge in listed.values() for k, u in edge.items()):
         parts = urllib.parse.urlsplit(url)
         host = parts.hostname or ""
         if (

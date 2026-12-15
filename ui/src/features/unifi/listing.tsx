@@ -29,7 +29,7 @@ type Entry = {
 function GroupHeading({ edge, count, noun }: Readonly<{ edge: string; count: number; noun: string }>) {
   const status = useControllerStatus();
   const owner = status.data?.edges.find(e => e.edge === edge);
-  const site = status.data?.sites.find(s => s.id === owner?.site);
+  const site = owner?.site;
   const pending = owner?.state === "pending";
   return <tr className="border-b bg-muted/70 max-sm:block"><th colSpan={3} scope="rowgroup" className="max-sm:block px-4 py-2 text-left text-small">
     <div className="flex flex-wrap items-center gap-x-2 gap-y-1">

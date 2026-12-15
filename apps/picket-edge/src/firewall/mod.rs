@@ -233,7 +233,7 @@ impl View {
     /// redirect checks from them, on the networks `ingress` resolves ([`crate::network_dns`]);
     /// any other config from `firewall.interfaces` and `unifi.redirect`.
     pub fn with(cfg: &EdgeConfig, ingress: &crate::network_dns::Ingress) -> View {
-        let (interfaces, redirect) = if cfg.unifi.site.is_some() && !cfg.unifi.networks.is_empty() {
+        let (interfaces, redirect) = if cfg.unifi.integrated() && !cfg.unifi.networks.is_empty() {
             crate::network_dns::apply_parts(cfg, ingress)
         } else {
             let redirect = cfg.unifi.redirect.as_ref().map(|r| {

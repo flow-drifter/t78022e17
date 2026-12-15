@@ -1,7 +1,7 @@
 import { useState } from "react";
 import { client, unwrap } from "@/api/http";
 import { errorMessage, StaleEntity } from "@/api/errors";
-import { saveEdgeComposed, useControllerStatus, useEdgeMutation, useEdgeStatus } from "@/api/queries";
+import { saveEdgeComposed, useEdgeUnifi, useEdgeMutation, useEdgeStatus } from "@/api/queries";
 import type { EdgeDef, GatewayDestination, GatewayMode, GatewayStatus, Protected } from "@/api/schema";
 import type { ResolvedView } from "@/api/types";
 import { Confirm } from "@/components/patterns/confirm";
@@ -39,15 +39,16 @@ function Preflight({ report }: { report?: GatewayStatus | null }) {
   </div>;
 }
 
-export function GatewayPolicy({ edge, site }: { edge: string; site: string }) {
+export function GatewayPolicy({ edge }: { edge: string }) {
   const settings = useEdgeResolved(edge);
-  const unsupported = useControllerStatus().data?.gateway_unavailable;
+  const integrated = useEdgeUnifi(edge);
+  const unsupported = integrated?.gateway_unavailable;
   const status = useEdgeStatus(edge, 10_000);
   const view = settings.data;
   const effective = view?.effective as EdgeDef | undefined;
   if (settings.error) return <p role="alert">{errorMessage(settings.error)}</p>;
   if (!view || !effective) return <p>Reading gateway settings…</p>;
-  if (effective.platform !== "unifi" || effective.unifi?.site !== site) return <p>Gateway destination access requires a UniFi edge on this site.</p>;
+  if (effective.platform !== "unifi" || !integrated) return <p>Gateway destination access requires a UniFi edge connected to this gateway’s controller.</p>;
   const report = !status.isError && status.data?.online ? status.data.gateway : null;
   return <section className="space-y-3 border-t pt-4">
     <h3 className="font-medium">Gateway destination access</h3>

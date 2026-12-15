@@ -193,12 +193,26 @@ pub struct PublishedConfig {
     pub unifi: PublishedUnifi,
 }
 
-/// The UniFi part of a published config: a site makes the edge integrated, choosing profiles
-/// and `$client`/`$ctag` from its assignment instead of its client entries.
+/// The UniFi part of a published config: the edge's own controller makes it integrated,
+/// choosing profiles and `$client`/`$ctag` from its assignment instead of its client entries.
 #[derive(Clone, Debug, Default, Deserialize)]
 pub struct PublishedUnifi {
     #[serde(default)]
-    pub site: Option<String>,
+    pub controller: Option<PublishedController>,
+}
+
+/// The controller of a published config: only its generation matters to replay.
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct PublishedController {
+    #[serde(default)]
+    pub generation: String,
+}
+
+impl PublishedUnifi {
+    /// The generation of the edge's controller, when the config makes it integrated.
+    pub fn generation(&self) -> Option<&str> {
+        self.controller.as_ref().map(|c| c.generation.as_str())
+    }
 }
 
 /// One published edge revision: its manifest id, config, bundle heads and verdict-set heads
@@ -223,10 +237,10 @@ impl PublishedConfig {
     }
 }
 
-/// Whether an integrated edge served `r`: the config it names has a UniFi site, or it carries
-/// an integrated edge's evidence.
+/// Whether an integrated edge served `r`: the config it names has a UniFi controller, or it
+/// carries an integrated edge's evidence.
 pub fn integrated(cfg: Option<&PublishedConfig>, r: &Rec) -> bool {
-    cfg.is_some_and(|c| c.unifi.site.is_some())
+    cfg.is_some_and(|c| c.unifi.controller.is_some())
         || r.assignment.is_some()
         || r.refusal.is_some()
         || r.mac.is_some()

@@ -468,7 +468,7 @@ impl CoreClient {
         }
     }
 
-    /// `POST /v1/unifi/inventory`: the designated edge's controller read, gzip JSON (#729). `Ok`
+    /// `POST /v1/unifi/inventory`: an integrated edge's read of its controller, gzip JSON (#729). `Ok`
     /// once core answers 200; [`ClientError::Status`] 400/413 means core can't take this read.
     pub async fn post_unifi_inventory(&self, gz_body: Bytes) -> Result<(), ClientError> {
         let (resp, sender) = self

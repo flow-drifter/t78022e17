@@ -106,13 +106,13 @@ describe("what uses a secret", () => {
 });
 
 describe("Secrets", () => {
-  it("links the designated edge and protects its controller key", async () => {
-    core([{ method: "GET", path: "/unifi/controller", body: { edge: "north", url: "https://console.example", api_key_secret: "spare", api_key_set: true, writes: false,
-        sites: [], updated_at: "2026-03-10T12:00:00Z", refresh_s: 300, max_age_s: 86400,
-    } }]);
+  it("links the edge whose controller uses the key and protects it", async () => {
+    core([{ method: "GET", path: "/unifi/controllers", body: [{ edge: "north", generation: "g1", url: "https://console.example", api_key_secret: "spare", api_key_set: true, writes: false,
+        updated_at: "2026-03-10T12:00:00Z", refresh_s: 300, max_age_s: 86400,
+    }] }]);
     renderApp("/secrets");
     const key = within(await row("spare"));
-    expect(await key.findByRole("link", { name: "north" })).toHaveAttribute("href", "/networks/controller");
+    expect(await key.findByRole("link", { name: "north" })).toHaveAttribute("href", "/edges/north?tab=unifi");
     expect(key.getByRole("button", { name: "Delete spare" })).toBeDisabled();
   });
 
@@ -220,7 +220,7 @@ describe("Secrets", () => {
     await waitFor(async () => expect(await row("vt_key")).toHaveTextContent("Has a value"), T);
   });
 
-  it.each(["/lookup-providers", "/proxies", "/unifi/controller"])("shows unknown usage when %s cannot be read and explains it before Delete", async (path) => {
+  it.each(["/lookup-providers", "/proxies", "/unifi/controllers"])("shows unknown usage when %s cannot be read and explains it before Delete", async (path) => {
     const user = userEvent.setup();
     core([{ method: "GET", path, refuses: true, body: () => reply(503, { error: { code: "unavailable", message: "core is busy" } }) }]);
     renderApp("/secrets");

@@ -1,9 +1,9 @@
-//! The designated edge's UniFi controller worker (#729).
+//! An integrated edge's UniFi controller worker (#729).
 //!
-//! The edge whose config carries `unifi.controller` holds the controller's API key (resolved
-//! from its secrets envelope, never stored elsewhere) and is the only one that talks to the
-//! controller. One task makes every request, reads and core's writes alike, one at a time,
-//! across all sites; nothing on the DNS path waits on it.
+//! An edge whose config carries `unifi.controller` is integrated: it has its own controller,
+//! with a single site, and holds its API key (resolved from its secrets envelope, never stored
+//! elsewhere). One task makes every request, reads and core's writes alike, one at a time;
+//! nothing on the DNS path waits on it.
 //!
 //! - **Reads** ([`read`]): on start, after each core (re)connect, every `refresh_s` (5 minutes
 //!   by default), on core's `controller_refresh` request, on a webhook hint ([`webhook`]), and
@@ -26,11 +26,11 @@
 //!   A write is marked as started in
 //!   `state.json` before its request goes out: one the edge stopped during is reported
 //!   `interrupted`, never sent again.
-//! - **Topology** ([`topology`]): after a complete read, in the same pass, each site's
+//! - **Topology** ([`topology`]): after a complete read, in the same pass, the site's
 //!   controller history (its event list and wired port timeline, [`ports`]) since the end core
-//!   acknowledged, and the read's moves, go to core as one timestamped batch per site
+//!   acknowledged, and the read's moves, go to core as one timestamped batch
 //!   (`POST /v1/unifi/topology`), separately from the inventory. `port_history` says whether
-//!   every site's port timeline could be read.
+//!   the site's port timeline could be read.
 //! - **NAT** ([`nat`]): core's port-53 redirect intents (`requests.controller_nat`) are desired
 //!   state. A pass runs after each complete read, when the intents or the rules core lists
 //!   change, and soon again after a failure; each intent's result goes to
@@ -38,8 +38,6 @@
 //!   rule is removed only when core asks for it by marker, and only once proven Picket's.
 //! - **Conditions:** `unifi_controller`, keyed by the last read's error code, until a complete
 //!   read; `unifi_nat`, keyed by each NAT state that needs attention.
-//! - **Other integrated edges** run the same worker without a controller: they hint core that a
-//!   read is due ([`hints`]), and core asks the designated edge.
 
 pub mod client;
 pub mod hints;
@@ -76,7 +74,7 @@ use crate::neighbours::{NeighbourEvent, format_mac};
 
 use self::client::{ControllerClient, code};
 
-/// Core's requests to the designated edge, as the latest manifest carries them.
+/// Core's requests for this edge's controller, as the latest manifest carries them.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ControllerRequests {
     /// At most [`MAX_CONTROLLER_WRITES`], each that parsed.
@@ -101,8 +99,6 @@ pub struct Controller {
     hinted: AtomicBool,
     /// The DNS path refused a source that a newer read may place ([`Self::note_unresolved`]).
     unresolved: AtomicBool,
-    /// The read hint this edge's heartbeat carries (`unifi_hint`, [`hints`]).
-    hint: arc_swap::ArcSwapOption<String>,
     wake: Notify,
 }
 
@@ -152,11 +148,6 @@ impl Controller {
             self.wake.notify_one();
         }
     }
-
-    /// The read hint for the next heartbeat (`unifi_hint`).
-    pub fn hint_id(&self) -> Option<String> {
-        self.hint.load().as_deref().cloned()
-    }
 }
 
 /// The worker's pacing.
@@ -168,7 +159,7 @@ pub struct Timing {
     pub coalesce: Duration,
     /// How often the worker checks the config, the API key and the core session.
     pub tick: Duration,
-    /// The longest one read may take, all sites.
+    /// The longest one read may take.
     pub read_deadline: Duration,
     /// The first retry after a failed read (then doubling up to `refresh_s`).
     pub retry: Duration,
@@ -299,12 +290,12 @@ impl write::Gate for Fence<'_> {
     }
 }
 
-/// Gzip JSON of the inventory, within core's bound: one over it goes without its sites,
+/// Gzip JSON of the inventory, within core's bound: one over it goes without its site,
 /// incomplete and `truncated`, and `inv` becomes what was sent.
 pub fn encode(inv: &mut Inventory) -> std::io::Result<Bytes> {
     let mut json = serde_json::to_vec(&*inv).map_err(std::io::Error::other)?;
     if json.len() > MAX_INVENTORY_BYTES {
-        inv.sites.clear();
+        inv.site = None;
         inv.complete = false;
         inv.error = Some(ControllerError::new(
             code::TRUNCATED,
@@ -338,10 +329,8 @@ pub struct Worker {
     known_v6: HashMap<String, BTreeSet<std::net::Ipv6Addr>>,
     /// When a read for a new IPv6 address was last set.
     last_v6: Option<Instant>,
-    /// Pacing of DNS refusals here, and an undesignated edge's hints.
-    hints: hints::Hints,
-    /// The active config makes this edge the designated one.
-    designated: bool,
+    /// Pacing of DNS refusals.
+    refusals: hints::Refusals,
     /// MACs the neighbour table showed that the last read didn't know.
     pending_macs: BTreeSet<String>,
     retried_macs: HashSet<String>,
@@ -379,8 +368,7 @@ impl Worker {
             known_v4: HashMap::new(),
             known_v6: HashMap::new(),
             last_v6: None,
-            hints: hints::Hints::default(),
-            designated: false,
+            refusals: hints::Refusals::default(),
             pending_macs: BTreeSet::new(),
             retried_macs: HashSet::new(),
             refresh: None,
@@ -400,10 +388,9 @@ impl Worker {
         self.recover_interrupted().await;
         loop {
             let now = Instant::now();
-            let wake = [self.next_read, self.hints.next(self.t.retry)]
-                .into_iter()
-                .flatten()
-                .fold(now + self.t.tick, Instant::min);
+            let wake = self
+                .next_read
+                .map_or(now + self.t.tick, |n| n.min(now + self.t.tick));
             tokio::select! {
                 () = tokio::time::sleep_until(wake) => {}
                 () = self.edge.controller.wake.notified() => {}
@@ -441,19 +428,6 @@ impl Worker {
     fn on_neighbour(&mut self, ev: Result<NeighbourEvent, broadcast::error::RecvError>) {
         if let Err(broadcast::error::RecvError::Closed) = ev {
             self.neighbours = self.edge.neighbours.subscribe();
-            return;
-        }
-        if !self.designated {
-            match ev {
-                Ok(NeighbourEvent::Gained { mac, ip }) => self.undesignated_gain(mac, ip, false),
-                Ok(NeighbourEvent::LinkChanged { mac, ip }) => self.undesignated_gain(mac, ip, true),
-                // Missed changes: hint once rather than guess which.
-                Err(_) if crate::assignment::integrated(&self.edge) => {
-                    self.hints
-                        .schedule(hints::Change::Mapping, Instant::now(), self.t.coalesce);
-                }
-                _ => {}
-            }
             return;
         }
         if self.client.is_none() {
@@ -498,40 +472,6 @@ impl Worker {
         }
     }
 
-    /// A neighbour gain on an integrated edge without the controller ([`hints`]): only an
-    /// address in one of the assignment's local networks counts.
-    fn undesignated_gain(&mut self, mac: crate::neighbours::Mac, ip: std::net::IpAddr, moved: bool) {
-        let Some(held) = self.edge.assignment.held() else {
-            return;
-        };
-        let ip = ip.to_canonical();
-        let scoped = held
-            .assignment
-            .networks
-            .iter()
-            .filter(|n| !n.routed)
-            .flat_map(|n| &n.subnets)
-            .any(|s| picket_api::unifi::subnet_contains(s, ip));
-        if !scoped {
-            return;
-        }
-        let links: Vec<u32> = self
-            .edge
-            .neighbours
-            .snapshot()
-            .links_of(&ip)
-            .iter()
-            .filter(|(_, m)| *m == mac)
-            .map(|(l, _)| *l)
-            .collect();
-        let c = self.hints.gained(mac, ip, &links);
-        self.hints.schedule(
-            if moved { hints::Change::Mapping } else { c },
-            Instant::now(),
-            self.t.coalesce,
-        );
-    }
-
     /// A read for a new IPv6 address: as [`Self::soon`], but at most every [`hints::V6_EVERY`].
     fn soon_v6(&mut self) {
         let now = Instant::now();
@@ -539,32 +479,6 @@ impl Worker {
         let at = hints::v6_deadline(self.last_v6, now, earliest);
         self.last_v6 = Some(at);
         self.next_read = Some(self.next_read.map_or(at, |n| n.min(at)));
-    }
-
-    /// An undesignated edge's step ([`hints`]).
-    fn undesignated_step(&mut self) {
-        if !crate::assignment::integrated(&self.edge) {
-            self.hints.clear();
-            self.edge.controller.hint.store(None);
-            self.edge.controller.unresolved.store(false, Relaxed);
-            return;
-        }
-        let now = Instant::now();
-        if self.edge.controller.unresolved.swap(false, Relaxed) && self.hints.refusal(now) {
-            self.hints.schedule(hints::Change::Mapping, now, self.t.coalesce);
-        }
-        let held = self.edge.assignment.held();
-        // A read in the hint's own second may have finished before the hint went: it counts
-        // only from the next second.
-        let answered = |sent_s: i64| held.as_ref().is_some_and(|h| h.lease.observed_at > sent_s);
-        if self
-            .hints
-            .fire(now, jiff::Timestamp::now().as_second(), answered, self.t.retry)
-        {
-            let id = format!("{:016x}", rand::random::<u64>());
-            self.edge.controller.hint.store(Some(Arc::new(id)));
-            self.edge.heartbeat_now.notify_one();
-        }
     }
 
     /// A read soon, coalesced with others.
@@ -645,12 +559,7 @@ impl Worker {
     /// One pass: config, triggers, writes, then a read when one is due.
     pub async fn step(&mut self) {
         let cfg = self.config();
-        let designated = cfg.is_some();
-        self.designated = designated;
-        if designated && self.hints.next(self.t.retry).is_some() {
-            self.hints.clear();
-            self.edge.controller.hint.store(None);
-        }
+        let integrated = cfg.is_some();
         if let Err(e) = self.sync_client(cfg) {
             self.client = None;
             self.built = None;
@@ -659,9 +568,9 @@ impl Worker {
             self.set_condition(Some(&e));
             return;
         }
-        if !designated {
+        if !integrated {
             self.set_condition(None);
-            self.undesignated_step();
+            self.edge.controller.unresolved.store(false, Relaxed);
             // Core keeps every rule Picket created and shows what is left to clean up; this
             // edge only reports, with every heartbeat, the creates core may not have heard of.
             self.set_nat_condition(&BTreeMap::new(), &BTreeMap::new());
@@ -683,7 +592,7 @@ impl Worker {
             self.nat_seen = None;
             return;
         }
-        if self.edge.controller.unresolved.swap(false, Relaxed) && self.hints.refusal(Instant::now()) {
+        if self.edge.controller.unresolved.swap(false, Relaxed) && self.refusals.refusal(Instant::now()) {
             self.soon();
         }
         // A core (re)connect: read again so core has a current inventory.
@@ -738,7 +647,7 @@ impl Worker {
         let (Some(client), Some((cfg, _))) = (self.client.clone(), self.built.clone()) else {
             return;
         };
-        // The role and the sites' path names come from a complete read (one is due on start).
+        // The role and the site's path name come from a complete read (one is due on start).
         let Some(last) = self.last.clone() else {
             self.soon();
             self.nat_due = None;
@@ -747,11 +656,7 @@ impl Worker {
             return;
         };
         let ctx = nat::Context {
-            sites: last
-                .sites
-                .iter()
-                .map(|s| (s.id.clone(), s.name.clone()))
-                .collect(),
+            site: last.site.as_ref().map(|s| s.name.clone()),
             writes: granted(&cfg, req.authority.as_ref()),
             role: last.capabilities.role,
             generation: cfg.generation.clone(),
@@ -922,9 +827,9 @@ impl Worker {
                         code::UNSUPPORTED,
                         "the controller has no client groups or device tags for this write",
                     )),
-                    Some(l) if !l.sites.iter().any(|s| s.id == w.site) => Some(ControllerError::new(
+                    Some(l) if l.site.as_ref().is_none_or(|s| s.id != w.site) => Some(ControllerError::new(
                         code::NOT_FOUND,
-                        "the write's site isn't one this edge reads",
+                        "the write's site isn't the one this edge reads",
                     )),
                     Some(_) => None,
                 }
@@ -935,7 +840,7 @@ impl Worker {
                     let name = self
                         .last
                         .as_ref()
-                        .and_then(|l| l.sites.iter().find(|s| s.id == w.site))
+                        .and_then(|l| l.site.as_ref().filter(|s| s.id == w.site))
                         .map(|s| s.name.clone())
                         .unwrap_or_default();
                     // Core confirms now that it grants writes and still asks for this one;
@@ -1028,9 +933,9 @@ impl Worker {
                 continue;
             }
             if inv
-                .sites
-                .iter()
-                .find(|s| s.id == w.site)
+                .site
+                .as_ref()
+                .filter(|s| s.id == w.site)
                 .is_some_and(|s| write::confirms(&w.op, s, r.created.as_deref()))
             {
                 verified.push(w.id.clone());
@@ -1165,7 +1070,7 @@ impl Worker {
 
     fn remember_devices(&mut self, inv: &Inventory) {
         self.known_macs = inv
-            .sites
+            .site
             .iter()
             .flat_map(|s| {
                 s.clients
@@ -1175,7 +1080,7 @@ impl Worker {
             })
             .collect();
         self.known_v4 = inv
-            .sites
+            .site
             .iter()
             .flat_map(|s| &s.clients)
             .map(|c| {
@@ -1191,7 +1096,7 @@ impl Worker {
             })
             .collect();
         self.known_v6 = inv
-            .sites
+            .site
             .iter()
             .flat_map(|s| &s.clients)
             .map(|c| {
@@ -1210,22 +1115,19 @@ impl Worker {
 }
 
 impl Worker {
-    /// Each site's topology batch from a complete read (module docs of [`topology`]), with what
-    /// core's acknowledgement moves; and whether every site's port timeline could be read.
+    /// The site's topology batch from a complete read (module docs of [`topology`]), with what
+    /// core's acknowledgement moves; and whether the site's port timeline could be read.
     async fn topology_batches(&mut self, client: &ControllerClient, inv: &Inventory) -> (Vec<Batch>, bool) {
         let cursors = self.edge.state.get().unifi_topology_cursor.clone();
         let generation = inv.generation.as_str();
         let at_ms = inv.observed_at.as_millisecond();
         let now_ms = jiff::Timestamp::now().as_millisecond().max(at_ms);
-        let mut supported = !inv.sites.is_empty();
+        let mut supported = inv.site.is_some();
         let mut out = Vec::new();
         // History is optional. A slow controller must not delay a completed inventory
-        // for a full read deadline per endpoint per site. Share ten seconds across
-        // all sites, carrying unused time to the next one.
-        let deadline = Instant::now() + self.t.read_deadline.min(Duration::from_secs(10));
-        for (index, site) in inv.sites.iter().enumerate() {
-            let remaining = u32::try_from(inv.sites.len() - index).unwrap_or(u32::MAX);
-            let budget = deadline.saturating_duration_since(Instant::now()) / remaining;
+        // for a full read deadline per endpoint: it gets ten seconds.
+        let budget = self.t.read_deadline.min(Duration::from_secs(10));
+        if let Some(site) = &inv.site {
             let end = Instant::now() + budget;
             let (since, gap) = topology::history_start(
                 crate::state::TopologyCursor::get(cursors.as_ref(), generation, &site.id),
@@ -1285,7 +1187,7 @@ impl Worker {
         (out, supported)
     }
 
-    /// Sends each batch; one core acknowledged moves its site's snapshot base and cursor.
+    /// Sends each batch; one core acknowledged moves the site's snapshot base and cursor.
     async fn send_topology(&mut self, core: &crate::core_client::CoreClient, batches: Vec<Batch>) {
         for Batch {
             topology: b,
@@ -1334,7 +1236,7 @@ impl Worker {
     }
 }
 
-/// One site's topology batch, and what core's acknowledgement of it moves: the snapshot base
+/// The site's topology batch, and what core's acknowledgement of it moves: the snapshot base
 /// (`places`, with the places `held` back as core keeps them) and the cursor.
 struct Batch {
     topology: Topology,

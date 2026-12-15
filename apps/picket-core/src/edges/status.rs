@@ -764,9 +764,6 @@ struct Effects {
     new_boot: bool,
     recent_boots: i64,
     windows_closed: bool,
-    /// A redirect target or a rule Picket created changed (#729): the designated edge's NAT
-    /// requests follow.
-    nat_designated: Option<String>,
 }
 
 /// Processes a `hello` from session `sid`. Returns false when the session is no longer the
@@ -871,15 +868,14 @@ pub async fn on_hello(
             fx.grants = crate::edges::grants::ack(&tx, &edge_id, &h.applied.grants, &acked_at)?;
             fx.rerender = fx.acked.changed || fx.grants;
             fx.rerender |= crate::unifi::store::ack_writes(&tx, &edge_id, &h.applied.controller_writes, &acked_at)?;
-            if crate::unifi::nat::note_reports(
+            // A rule Picket created changed (#729): the edge's NAT requests follow.
+            fx.rerender |= crate::unifi::nat::note_reports(
                 &tx,
                 &edge_id,
                 &h.applied.controller_nat,
                 &h.applied.controller_nat_rules,
                 &now_s,
-            )? {
-                fx.nat_designated = crate::unifi::nat::designated(&tx)?;
-            }
+            )?;
             crate::unifi::store::applied(&tx, &edge_id, h.have.assignment.as_deref(), &now_s)?;
             // The edge's secrets key, reported over this authenticated session: a new one has
             // its envelope sealed to it (decision record 0131).
@@ -951,9 +947,6 @@ pub async fn on_hello(
     }
     if running_changed || fx.rerender {
         state.edges.publisher.trigger(Some(&edge.id));
-    }
-    if let Some(d) = &fx.nat_designated {
-        state.edges.publisher.trigger(Some(d));
     }
     if let Ok(m) = state.config.model_of(crate::config::EntityKind::Edge).await
         && let Some(def) = m.edges.get(&edge.id)
@@ -1029,18 +1022,7 @@ pub async fn on_heartbeat(
         .any(|c| c.kind == crate::unifi::CONFLICT_CONDITION)
     {
         let had = state.edges.hub.live(&edge.id).conditions;
-        crate::unifi::conflict_refresh(state, &had, &hb.conditions).await;
-    }
-    if let Some(h) = hb.unifi_hint.as_deref()
-        && state
-            .edges
-            .hub
-            .live(&edge.id)
-            .heartbeat
-            .as_ref()
-            .is_none_or(|last| last.unifi_hint.as_deref() != Some(h))
-    {
-        crate::unifi::hint_refresh(state).await;
+        crate::unifi::conflict_refresh(state, &edge.id, &had, &hb.conditions).await;
     }
     // The interface report, when this heartbeat carries one, is merged into its own field: the
     // heartbeat replaces the last one whole, and most say nothing about interfaces.
@@ -1146,9 +1128,10 @@ pub async fn on_heartbeat(
                 &hb2.applied.controller_nat_rules,
                 &now_s,
             )?;
-            if crate::unifi::nat::note_networks(&tx, &edge_id, &hb2.unifi_networks, &now_s)? || rules {
-                fx.nat_designated = crate::unifi::nat::designated(&tx)?;
-            }
+            // A redirect target or a rule Picket created changed (#729): the edge's NAT requests
+            // follow.
+            fx.rerender |=
+                crate::unifi::nat::note_networks(&tx, &edge_id, &hb2.unifi_networks, &now_s)? || rules;
             crate::unifi::store::applied(&tx, &edge_id, hb2.have.assignment.as_deref(), &now_s)?;
             fx.rerender |= enroll_key(&tx, &edge_id, hb2.have.secrets_key.as_ref(), &now_s)?;
             crate::edges::publish::end_pins(&tx, &edge_id, &hb2.have, &now_s)?;
@@ -1228,9 +1211,6 @@ pub async fn on_heartbeat(
     }
     if fx.rerender {
         state.edges.publisher.trigger(Some(&edge.id));
-    }
-    if let Some(d) = &fx.nat_designated {
-        state.edges.publisher.trigger(Some(d));
     }
     // Metrics: stored as received (core.md §10).
     let ts_ms = hb.ts.as_millisecond();

@@ -1748,9 +1748,8 @@ async fn an_integrated_edge_preview_never_takes_standalone_selection() {
     common::settled(&c).await;
     let r = preview(&c, body(&edge, "tagged.preview.demo")).await;
     assert_eq!(r["before"]["selection"]["reason"], "client_range", "{r}");
-    let mut ed = serde_json::to_value(&c.state.config.model().await.unwrap().edges[&edge.id]).unwrap();
-    ed["unifi"]["site"] = json!("s1");
-    put_entity(&c, "edges", &edge.id, ed).await;
+    // The edge's own controller makes it integrated.
+    common::bundles::connect_unifi(&c, &edge.id).await;
     common::settled(&c).await;
     let r = preview(&c, body(&edge, "tagged.preview.demo")).await;
     let before = &r["before"];

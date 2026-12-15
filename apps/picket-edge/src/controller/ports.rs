@@ -1,5 +1,5 @@
 //! The site's wired port timeline (#729): where clients and UniFi devices were plugged in, from
-//! the Network v2 `ports/history/timeline` list, read in the designated edge's serialised pass.
+//! the Network v2 `ports/history/timeline` list, read in the controller worker's serialised pass.
 //!
 //! Network 11.1.61 returned wired attachment changes from a site-wide read
 //! of `v2/api/site/<site>/ports/history/timeline?start=<ms>&end=<ms>`, also in narrow

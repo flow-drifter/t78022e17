@@ -127,7 +127,7 @@ const EFFECT: Record<string, { effect: string; next?: string }> = {
   edge_unifi_nat: { effect: "Port 53 traffic may miss Picket or still reach a retired listener.", next: "Check both address families in Networks and resolve any rule conflicts or pending cleanup in UniFi." },
   edge_gateway_destination: { effect: "UniFi decides what the gateway can reach while Picket cannot verify enforcement.", next: "Check management connectivity, uplinks and both families under UniFi Devices." },
   edge_unifi_assignment: { effect: "This edge refuses DNS until it can verify an assignment for its site.", next: "Check the edge clock, site and assignment expiry in Networks." },
-  edge_unifi_controller: { effect: "The designated edge could not read or update UniFi.", next: "Check the controller certificate, API key permissions and connection status." },
+  edge_unifi_controller: { effect: "The edge could not read or update its UniFi controller.", next: "Check the controller certificate, API key permissions and connection status." },
   edge_unifi_assignment_conflict: { effect: "Conflicting group or device tag profiles prevent ordinary DNS.", next: "Review the mapped groups or tags on the affected device." },
   unifi_read_failed: { effect: "Core kept the previous snapshot because a controller read failed. Existing permissions expire at the end of that snapshot’s lease." },
   unifi_snapshot_stale: { effect: "This site has missed three refresh intervals. Its assignments are approaching expiry.", next: "Check the last complete read in controller settings." },

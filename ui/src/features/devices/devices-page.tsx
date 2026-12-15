@@ -15,7 +15,7 @@ import { Mono, SafeText } from "@/components/patterns/text";
 import { TimeAgo } from "@/components/patterns/time";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import { qk, useConfigImpact, useEdges, useEntities, useSaveSettings, useSettings } from "@/api/queries";
+import { qk, useConfigImpact, useControllerStatus, useEntities, useSaveSettings, useSettings } from "@/api/queries";
 import { client, request, unwrap } from "@/api/http";
 import type { ChangeEffects, ClientDef, SeenDevice } from "@/api/types";
 import { formatCompact } from "@/lib/format";
@@ -38,11 +38,11 @@ export function useDeviceLabel(enabled = true): (key: string) => string {
   };
 }
 
-/** A standalone client entry cannot predict access on an integrated edge. */
+/** A standalone client entry cannot predict access on an integrated edge: one with its own controller. */
 export function useIntegratedEdges() {
-  const edges = useEdges();
-  const ids = React.useMemo(() => new Set(edges.data?.filter((e) => e.unifi?.site).map((e) => e.id)), [edges.data]);
-  return { has: (edge?: string | null) => !!edge && ids.has(edge), ready: !!edges.data && !edges.error, error: edges.error, refetch: edges.refetch };
+  const status = useControllerStatus();
+  const ids = React.useMemo(() => new Set(status.data?.edges.map((e) => e.edge)), [status.data]);
+  return { has: (edge?: string | null) => !!edge && ids.has(edge), ready: !!status.data && !status.error, error: status.error, refetch: status.refetch };
 }
 
 const TABS = [

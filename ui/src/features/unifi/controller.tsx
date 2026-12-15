@@ -4,10 +4,10 @@ import { client, unwrap } from "@/api/http";
 import { secretNameOf, secretReference } from "@/lib/secret-refs";
 import type { ControllerBody, ControllerView } from "@/api/schema";
 import { errorMessage } from "@/api/errors";
-import { useControllerStatus, useEdges } from "@/api/queries";
+import { useControllerStatus, useEdgeUnifi } from "@/api/queries";
 import { Confirm } from "@/components/patterns/confirm";
 import { Field, FieldGrid } from "@/components/patterns/field";
-import { PageHeader, Panel } from "@/components/patterns/page";
+import { Panel } from "@/components/patterns/page";
 import { IdSelect } from "@/components/patterns/select";
 import { QueryView } from "@/components/patterns/states";
 import { SafeText } from "@/components/patterns/text";
@@ -20,7 +20,7 @@ import { TimeAgo } from "@/components/patterns/time";
 import { RecentWrites } from "./memberships";
 
 function connectionLabel(configured: boolean, complete?: boolean) {
-  if (!configured) return "Not configured";
+  if (!configured) return "Not connected: the edge is standalone";
   if (complete === undefined) return "Waiting for the first read";
   return complete ? "Connected" : "Incomplete read";
 }
@@ -29,58 +29,65 @@ function capability(value: boolean) {
   return value ? "Available" : "Unavailable";
 }
 
-export function ControllerPage() {
+/**
+ * The edge's own UniFi controller. An edge with a controller is integrated: it reads that
+ * controller's one site. Only single-site controllers, such as the gateway's own UniFi Network,
+ * are supported.
+ */
+export function EdgeController({ edge }: Readonly<{ edge: string }>) {
   const status = useControllerStatus();
-  const controller = status.data?.controller;
+  const current = useEdgeUnifi(edge);
+  const controller = current?.controller;
   return (
     <div className="space-y-4">
-      <PageHeader title="UniFi connection" crumbs={[{ label: "Networks", to: "/networks" }, { label: "UniFi connection" }]}
-        description="Picket reads networks, devices and groups from UniFi Network. If it runs on the same gateway as Picket Edge, select that edge and use the gateway’s console URL." />
       <QueryView query={status} what="Controller status">
-        {(data) => (
-          <Panel title="Connection" description={connectionLabel(!!controller, data.last_read?.complete)}>
-            {data.last_read?.error && <p role="alert"><SafeText>{data.last_read.error.detail ?? data.last_read.error.code}</SafeText></p>}
-            {controller && <p className="text-small">Last successful read {data.last_complete_read?.observed_at ? <TimeAgo value={data.last_complete_read.observed_at} /> : "never"}</p>}
-            {data.last_read && <ul className="my-3 grid gap-2 text-small sm:grid-cols-2 lg:grid-cols-3">
-              {Object.entries(data.last_read.capabilities).map(([key, value]) => (
+        {() => (
+          <Panel title="UniFi connection" description={connectionLabel(!!controller, current?.last_read?.complete)}>
+            <p className="text-small">This edge reads networks, devices and groups from its own UniFi Network, normally the gateway it runs on. Only single-site controllers are supported.</p>
+            {current?.last_read?.error && <p role="alert"><SafeText>{current.last_read.error.code === "multi_site_unsupported"
+              ? "This controller lists more than one site. Picket supports only single-site controllers, such as a UniFi gateway’s own Network application."
+              : current.last_read.error.detail ?? current.last_read.error.code}</SafeText></p>}
+            {controller && <p className="text-small">Last successful read {current.last_complete_read?.observed_at ? <TimeAgo value={current.last_complete_read.observed_at} /> : "never"}</p>}
+            {current?.last_read && <ul className="my-3 grid gap-2 text-small sm:grid-cols-2 lg:grid-cols-3">
+              {Object.entries(current.last_read.capabilities).map(([key, value]) => (
                 <li key={key} className="rounded-md bg-muted px-3 py-2"><SafeText className="font-medium capitalize">{key.replaceAll("_", " ")}</SafeText> · {typeof value === "boolean" ? capability(value) : <SafeText>{value}</SafeText>}</li>
               ))}
             </ul>}
-            {data.sites.map((site) => <p key={site.id}><SafeText>{site.desc ?? site.name}</SafeText> · <SafeText mono>{site.id}</SafeText> · Inventory {site.freshness}</p>)}
+            {current?.site.id && <p><SafeText>{current.site.desc || current.site.name}</SafeText> · <SafeText mono>{current.site.id}</SafeText> · Inventory {current.site.freshness}</p>}
           </Panel>
         )}
       </QueryView>
-      {controller && <RecentWrites />}
+      {controller && <RecentWrites edge={edge} />}
       <QueryView query={status} what="Controller configuration">
-        {(config) => <ControllerForm key={controllerRevision(config.controller)} initial={config.controller} />}
+        {() => <ControllerForm key={edge + "/" + controllerRevision(controller)} edge={edge} initial={controller} />}
       </QueryView>
     </div>
   );
 }
 
 const newController: ControllerBody = {
-  edge: "", url: "", api_key_secret: "", writes: false, refresh_s: 300, max_age_s: 86400,
+  url: "", api_key_secret: "", writes: false, refresh_s: 300, max_age_s: 86400,
 };
 
 function controllerRevision(controller?: ControllerView | null) {
   return controller ? controller.generation + "@" + controller.updated_at : "new";
 }
 
-function ControllerForm({ initial }: { initial?: ControllerView | null }) {
-  const edges = useEdges();
+function ControllerForm({ edge, initial }: Readonly<{ edge: string; initial?: ControllerView | null }>) {
   const qc = useQueryClient();
   const [draft, setDraft] = React.useState<ControllerBody>(() => initial ? ({
-    edge: initial.edge, url: initial.url, api_key_secret: initial.api_key_secret,
+    url: initial.url, api_key_secret: initial.api_key_secret,
     trust_store: initial.trust_store, pin_sha256: initial.pin_sha256,
     writes: initial.writes, refresh_s: initial.refresh_s, max_age_s: initial.max_age_s,
   }) : newController);
   const [pinned, setPinned] = React.useState(!!initial?.pin_sha256);
+  const path = { params: { path: { edge } } } as const;
   const save = useMutation({
-    mutationFn: () => unwrap(client.PUT("/api/ui/v1/unifi/controller", { body: draft, params: { query: { revision: controllerRevision(initial) } } })),
+    mutationFn: () => unwrap(client.PUT("/api/ui/v1/unifi/controllers/{edge}", { body: draft, params: { path: { edge }, query: { revision: controllerRevision(initial) } } })),
     onSuccess: () => qc.invalidateQueries({ queryKey: ["unifi"] }),
   });
   const disconnect = useMutation({
-    mutationFn: () => unwrap(client.DELETE("/api/ui/v1/unifi/controller")),
+    mutationFn: () => unwrap(client.DELETE("/api/ui/v1/unifi/controllers/{edge}", path)),
     onSuccess: async () => {
       save.reset();
       await qc.invalidateQueries({ queryKey: ["unifi"] });
@@ -88,7 +95,7 @@ function ControllerForm({ initial }: { initial?: ControllerView | null }) {
       setPinned(false);
     },
   });
-  const replaces = initial && (draft.edge !== initial.edge || draft.url !== initial.url ||
+  const replaces = initial && (draft.url !== initial.url ||
     draft.api_key_secret !== initial.api_key_secret || (draft.trust_store ?? null) !== (initial.trust_store ?? null) ||
     (draft.pin_sha256 ?? null) !== (initial.pin_sha256 ?? null));
   const update = (fields: Partial<ControllerBody>) => { disconnect.reset(); save.reset(); setDraft({ ...draft, ...fields }); };
@@ -97,11 +104,7 @@ function ControllerForm({ initial }: { initial?: ControllerView | null }) {
       <form className="space-y-4" onSubmit={(event) => { event.preventDefault(); save.mutate(); }}>
         <fieldset disabled={save.isPending || disconnect.isPending} className="space-y-4">
           <FieldGrid>
-            <Field label="Designated edge" help="One edge reads UniFi for all sites and sends any changes you allow." required>
-              {(c) => <IdSelect {...c} value={draft.edge || null} onChange={(edge) => update({ edge: edge ?? "" })}
-                options={(edges.data ?? []).map((e) => ({ value: e.id ?? "", label: e.name || e.id }))} />}
-            </Field>
-            <Field label="Console URL" required>
+            <Field label="Console URL" required help="The console of a single-site UniFi Network, such as this gateway’s own.">
               {(c) => <Input {...c} type="url" required pattern="https://.+" title="An HTTPS console URL" placeholder="https://console.example" value={draft.url} onChange={(e) => update({ url: e.target.value })} />}
             </Field>
             <Field label="API key" required>
@@ -123,7 +126,7 @@ function ControllerForm({ initial }: { initial?: ControllerView | null }) {
             </Field>
           ) : (
             <Field label="TLS trust store">
-              {(c) => <TrustStorePicker {...c} purpose="Verify the console certificate on the designated edge." value={draft.trust_store ?? null} onChange={(trust_store) => update({ trust_store })} />}
+              {(c) => <TrustStorePicker {...c} purpose="Verify the console certificate on this edge." value={draft.trust_store ?? null} onChange={(trust_store) => update({ trust_store })} />}
             </Field>
           )}
           <FieldGrid>
@@ -138,23 +141,26 @@ function ControllerForm({ initial }: { initial?: ControllerView | null }) {
           {initial?.writes && (!draft.writes || replaces) && (
             <p className="text-small text-attention-foreground">Check Networks before changing write access. Managed redirects can keep sending DNS to an old listener until UniFi removes them.</p>
           )}
+          {!initial && (
+            <p className="text-small">Connecting makes this edge integrated: it refuses DNS until a complete read of the controller succeeds and its assignments are in place.</p>
+          )}
           {replaces && (
             <label className="flex items-start gap-2 rounded-md border p-3">
               <input type="checkbox" required className="mt-1" />
-              <span>Replace the controller connection and suspend existing assignments. Integrated edges will refuse DNS until a complete read succeeds and I confirm each assignment in Networks.</span>
+              <span>Replace the controller connection and suspend existing assignments. This edge will refuse DNS until a complete read succeeds and I confirm each assignment in Networks.</span>
             </label>
           )}
           <div className="flex flex-wrap gap-2">
-            <Button type="submit" disabled={!draft.edge || !draft.api_key_secret}>Save controller</Button>
+            <Button type="submit" disabled={!draft.api_key_secret}>Save controller</Button>
             {initial && <Confirm title="Disconnect UniFi?" destructive confirmLabel="Disconnect"
-              description="Core will stop issuing assignments. Integrated edges will refuse DNS when they receive the change or their leases expire. Check managed redirects before disconnecting."
+              description="This edge becomes standalone: core stops issuing its assignments. Check managed redirects before disconnecting."
               onConfirm={() => disconnect.mutate()}>
               <Button variant="outline" type="button">Disconnect controller</Button>
             </Confirm>}
           </div>
         </fieldset>
-        {(disconnect.error || save.error || edges.error) && <p role="alert">{errorMessage(disconnect.error ?? save.error ?? edges.error)}</p>}
-        {save.isSuccess && <output>Configuration saved. Set the UniFi site ID in each edge’s settings, then check the connection and site list here.</output>}
+        {(disconnect.error || save.error) && <p role="alert">{errorMessage(disconnect.error ?? save.error)}</p>}
+        {save.isSuccess && <output>Configuration saved. Check the connection and the site here once the edge has read the controller.</output>}
       </form>
     </Panel>
   );

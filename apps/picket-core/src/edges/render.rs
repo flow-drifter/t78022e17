@@ -68,14 +68,14 @@ pub struct Requests {
     pub granted_allows: Vec<picket_api::edge_config::GrantedAllow>,
     /// The UniFi assignment's lease (`crate::unifi::issue`).
     pub assignment: Option<picket_api::unifi::AssignmentLease>,
-    /// Controller writes for the designated edge (`crate::unifi::listed_writes`).
+    /// Controller writes for the edge to make (`crate::unifi::listed_writes`).
     pub controller_writes: Vec<picket_api::unifi::ControllerWrite>,
-    /// A read core asks the designated edge for (`crate::unifi::store::refresh_request`).
+    /// A read of its controller core asks the edge for (`crate::unifi::store::refresh_request`).
     pub controller_refresh: Option<String>,
-    /// The designated edge's right to write to the controller in force
+    /// The edge's right to write to its controller in force
     /// (`crate::unifi::authority`).
     pub controller_authority: Option<picket_api::unifi::ControllerAuthority>,
-    /// The designated edge's port-53 NAT intents and the rules Picket created
+    /// The edge's port-53 NAT intents and the rules Picket created on its controller
     /// (`crate::unifi::nat::requests`).
     pub controller_nat: Vec<picket_api::unifi_nat::NatIntent>,
     pub controller_nat_rules: Vec<picket_api::unifi_nat::NatRule>,
@@ -108,7 +108,7 @@ pub struct EdgeState {
     /// The LAN CA's current root: edges replace managed certificates another root issued
     /// (`EdgeConfig.lanca_root`; core.md §11, edge.md §5).
     pub lanca_root: Option<String>,
-    /// The UniFi controller, on the designated edge only (`crate::unifi::controller_config`).
+    /// The edge's own UniFi controller, when it is integrated (`crate::unifi::controller_config`).
     pub unifi_controller: Option<picket_api::unifi::ControllerConfig>,
     /// The UniFi assignment issued to the edge now, whose lease is `requests.assignment`.
     pub unifi_issued: Option<std::sync::Arc<crate::unifi::Issued>>,
@@ -425,7 +425,8 @@ pub fn render(model: &Model, edge_id: &str, state: &EdgeState) -> Result<Rendere
     let settings = &model.settings;
     // An integrated edge's UniFi assignment chooses profiles (#729): it gets every profile, but
     // no default profile, client entries or admitted sources, which only a standalone edge reads.
-    let integrated = edge.settings.unifi.site.is_some();
+    // An edge is integrated when it has its own controller.
+    let integrated = state.unifi_controller.is_some();
     let mut cfg = EdgeConfig {
         edge: EdgeInfo {
             id: edge.id.clone(),
@@ -635,7 +636,7 @@ pub fn render(model: &Model, edge_id: &str, state: &EdgeState) -> Result<Rendere
         ack_wait_ms: s.firewall.ack_wait_ms,
     };
     cfg.unifi = s.unifi.clone();
-    // Never from the edge's settings: only the designated edge gets the controller (#729).
+    // Never from the edge's settings: the edge's own controller, when it has one (#729).
     cfg.unifi.controller = state.unifi_controller.clone();
     // The key's revision binds it to this config: the envelope travels apart, and a newer key
     // must not reach the controller an older config names.
@@ -719,9 +720,10 @@ fn api_key_revision(c: &picket_api::unifi::ControllerConfig, state: &EdgeState) 
 }
 
 /// A budget hold can retain old bundles, but never authority over a withdrawn,
-/// changed or unconfirmed network, even when the site now uses the same IDs.
+/// changed or unconfirmed network, even when another controller uses the same IDs.
 pub(super) fn suspend_networks(cfg: &mut EdgeConfig, edge: &EdgeDef, state: &EdgeState) -> bool {
-    let same_site = cfg.unifi.site == edge.settings.unifi.site;
+    let same_controller =
+        cfg.unifi.generation() == state.unifi_controller.as_ref().map(|c| c.generation.as_str());
     let mut changed = cfg.dns_cleanup_pending != state.dns_cleanup_pending;
     cfg.dns_cleanup_pending = state.dns_cleanup_pending;
     changed |= cfg.gateway_unavailable != state.gateway_unavailable;
@@ -733,7 +735,7 @@ pub(super) fn suspend_networks(cfg: &mut EdgeConfig, edge: &EdgeDef, state: &Edg
         changed = true;
     }
     for policy in &mut cfg.unifi.networks {
-        if same_site
+        if same_controller
             && !state.unifi_suspended.contains(&policy.network)
             && edge.settings.unifi.networks.contains(policy)
         {
@@ -1714,8 +1716,11 @@ mod tests {
     fn held_networks_lose_unconfirmed_permissions() {
         use picket_api::unifi_nat::{NetworkPolicy, RedirectMode};
         let (mut m, mut s) = (model(), state());
+        s.unifi_controller = Some(picket_api::unifi::ControllerConfig {
+            generation: "g1".into(),
+            ..Default::default()
+        });
         let u = &mut m.edges.get_mut("e-01").unwrap().settings.unifi;
-        u.site = Some("site-1".into());
         u.networks.push(NetworkPolicy {
             network: "lan".into(),
             redirect: RedirectMode::Manage,
@@ -1800,8 +1805,13 @@ mod tests {
         }
         let standalone = render(&m, "e-01", &state()).unwrap().config;
         assert!(standalone.default_profile.is_some() && !standalone.clients.is_empty());
-        m.edges.get_mut("e-01").unwrap().settings.unifi.site = Some("site-1".into());
-        let c = render(&m, "e-01", &state()).unwrap().config;
+        // The edge's own controller makes it integrated.
+        let mut s = state();
+        s.unifi_controller = Some(picket_api::unifi::ControllerConfig {
+            generation: "g1".into(),
+            ..Default::default()
+        });
+        let c = render(&m, "e-01", &s).unwrap().config;
         assert_eq!(c.default_profile, None);
         assert!(c.clients.is_empty());
         assert_eq!(
@@ -1813,7 +1823,7 @@ mod tests {
             "{:?}",
             c.profiles
         );
-        assert_eq!(c.unifi.site.as_deref(), Some("site-1"));
+        assert_eq!(c.unifi.generation(), Some("g1"));
     }
 
     /// #186 (decision record 0042): the checks of a profile whose `query_log` keeps no record of some

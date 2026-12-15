@@ -4,8 +4,8 @@
 //! ([`NetworkPolicy`]) and say, independently:
 //!
 //! - **DNS redirection** ([`RedirectMode`]): `off`, `check` (the edge's helper verifies that every
-//!   port-53 query on the network reaches Picket, and the designated edge reads the controller's
-//!   NAT rules, writing nothing) or `manage` (the designated edge also keeps one network-scoped
+//!   port-53 query on the network reaches Picket, and the edge reads its controller's NAT
+//!   rules, writing nothing) or `manage` (the edge also keeps one network-scoped
 //!   port-53 DNAT rule per address family in UniFi, owned by Picket);
 //! - **IPv6 DNS** ([`Ipv6Dns`]): redirect it as IPv4 is, or reject it at the gateway, so a client
 //!   can't skip Picket over IPv6;
@@ -17,7 +17,7 @@
 //! ([`NetworkStatus`], heartbeat `unifi_networks`): the interface that carries it (verified
 //! local ingress, never a controller location), what its helper proved of DNS interception and
 //! destination enforcement, and the listener a redirect must reach. Core turns that listener into
-//! the designated edge's [`NatIntent`]s (`requests.controller_nat`), and the designated edge
+//! the edge's [`NatIntent`]s for its own controller (`requests.controller_nat`), and the edge
 //! reports each one's [`NatResult`] (`applied.controller_nat`). Neither report alone is proof of
 //! protection: a NAT rule UniFi accepted proves nothing until the helper's walk of the kernel's
 //! nat table shows every query reaching the listener.
@@ -32,9 +32,10 @@ use crate::unifi::ControllerError;
 
 /// Most network policies one edge carries.
 pub const MAX_NETWORK_POLICIES: usize = crate::edge_limits::FIREWALL_INTERFACES;
-/// Most NAT intents one manifest carries: every redirected family of every integrated edge's
-/// policies together (core refuses a config with more).
+/// Most NAT intents one manifest carries: every redirected family of the edge's own policies.
 pub const MAX_NAT_INTENTS: usize = 256;
+// An edge's policies always fit its manifest: at most two families each.
+const _: () = assert!(2 * MAX_NETWORK_POLICIES <= MAX_NAT_INTENTS);
 /// Most rules Picket created that one manifest lists ([`NatRule`]), and one report carries.
 pub const MAX_NAT_RULES: usize = 512;
 /// The port DNS clients send to; the only destination port the managed rule matches.
@@ -50,8 +51,8 @@ pub enum RedirectMode {
     /// Not checked, not changed.
     #[default]
     Off,
-    /// Verified, read-only: the edge proves coverage from the gateway's nat table and the
-    /// designated edge reports matching or conflicting controller rules. Nothing is written.
+    /// Verified, read-only: the edge proves coverage from the gateway's nat table and reports
+    /// matching or conflicting controller rules. Nothing is written.
     Check,
     /// Verified, and Picket keeps its own network-scoped DNAT rule per family in UniFi.
     Manage,
@@ -226,42 +227,40 @@ pub struct NetworkStatus {
 }
 
 // ---------------------------------------------------------------------------------------------
-// The designated edge's controller NAT work: core → edge (`requests.controller_nat`,
+// An integrated edge's controller NAT work: core → edge (`requests.controller_nat`,
 // `requests.controller_nat_rules`), answered in `applied.controller_nat` and
 // `applied.controller_nat_rules`
 
-/// One NAT rule core asks the designated edge to keep (`manage`) or to look for (`check`).
+/// One NAT rule core asks an integrated edge to keep on its controller (`manage`) or to look for (`check`).
 /// Nothing is removed because an intent is missing: core asks for each removal explicitly
 /// ([`NatRule::remove`]), so a manifest that is cut short or out of date never removes a rule.
 /// Core keeps listing a policy's intents while the integrated edge is unreachable, so an outage
 /// leaves the redirect in place and queries fail closed.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct NatIntent {
-    /// Stable per integrated edge, site, network and family ([`nat_key`]); compares for
+    /// Stable per integrated edge, network and family ([`nat_key`]); compares for
     /// equality only.
     pub key: String,
-    /// The controller generation core made the intent under. The designated edge acts on it only
-    /// while its config is of the same generation.
+    /// The controller generation core made the intent under. The edge acts on it only while its
+    /// config is of the same generation.
     pub generation: String,
     /// The integrated edge whose network it is.
     pub edge: String,
-    /// The site's `_id`.
-    pub site: String,
     /// The network's `_id`: the rule's ingress.
     pub network: String,
     pub family: Family,
     /// `check` or `manage`.
     pub mode: RedirectMode,
     /// Where port-53 traffic goes: the listener the integrated edge proved under this
-    /// generation, at one of the network's gateway addresses in the site's latest read. `None`
+    /// generation, at one of the network's gateway addresses in the edge's latest read. `None`
     /// while there is none: a rule Picket owns stays as it is, and none is created.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target: Option<SocketAddr>,
 }
 
-/// The key of the intent for `edge`'s `network` of `site` in `family`: 32 hex digits.
-pub fn nat_key(edge: &str, site: &str, network: &str, family: Family) -> String {
-    let id = crate::ids::object_id(format!("nat\n{edge}\n{site}\n{network}\n{}", family.as_str()).as_bytes());
+/// The key of the intent for `edge`'s `network` in `family`: 32 hex digits.
+pub fn nat_key(edge: &str, network: &str, family: Family) -> String {
+    let id = crate::ids::object_id(format!("nat\n{edge}\n{network}\n{}", family.as_str()).as_bytes());
     id.chars().take(32).collect()
 }
 
@@ -272,7 +271,7 @@ pub fn is_marker(s: &str) -> bool {
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
-/// Where a rule Picket created stands, as the designated edge last found it.
+/// Where a rule Picket created stands, as its edge last found it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum RuleState {
@@ -291,14 +290,14 @@ pub enum RuleState {
     /// Listed under its id without Picket's marker: changed outside Picket. Picket treats it as
     /// an administrator's rule and never touches it again.
     Released,
-    /// Its site isn't read now, or its NAT rules couldn't be: as it was.
+    /// The controller's site isn't read now, or its NAT rules couldn't be: as it was.
     Unknown,
 }
 
 /// A NAT rule Picket created, by the random marker its description carries: the proof, with
-/// its id, that it is Picket's. Core keeps every one until the designated edge reads it back as
-/// gone or a person dismisses it, and lists them all to the designated edge, so neither a new
-/// designated edge nor a lost `state.json` orphans one.
+/// its id, that it is Picket's. Core keeps every one until its edge reads it back as gone or a
+/// person dismisses it, and lists each to the edge whose controller it is on, so a lost
+/// `state.json` orphans none.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(default)]
 pub struct NatRule {
@@ -308,9 +307,8 @@ pub struct NatRule {
     pub key: String,
     /// The controller generation that last proved it.
     pub generation: String,
-    /// The integrated edge, site, network and family of its intent.
+    /// The integrated edge, network and family of its intent.
     pub edge: String,
-    pub site: String,
     pub network: String,
     pub family: Family,
     /// The controller's id of the rule, once known.
@@ -360,7 +358,7 @@ pub enum NatState {
     CleanupPending,
 }
 
-/// The designated edge's answer for one intent; core adds one per rule still to clean up.
+/// The edge's answer for one intent; core adds one per rule still to clean up.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(default)]
 pub struct NatResult {
@@ -417,16 +415,12 @@ mod tests {
 
     #[test]
     fn keys_are_stable_and_distinct() {
-        let a = nat_key("e1", "s1", "n1", Family::Ipv4);
-        assert_eq!(a, nat_key("e1", "s1", "n1", Family::Ipv4));
+        let a = nat_key("e1", "n1", Family::Ipv4);
+        assert_eq!(a, nat_key("e1", "n1", Family::Ipv4));
         assert_eq!(a.len(), 32);
-        assert_ne!(a, nat_key("e1", "s1", "n1", Family::Ipv6));
-        assert_ne!(a, nat_key("e2", "s1", "n1", Family::Ipv4));
-        assert_ne!(
-            a,
-            nat_key("e1", "s2", "n1", Family::Ipv4),
-            "a site change is another key"
-        );
+        assert_ne!(a, nat_key("e1", "n1", Family::Ipv6));
+        assert_ne!(a, nat_key("e2", "n1", Family::Ipv4));
+        assert_ne!(a, nat_key("e1", "n2", Family::Ipv4));
         assert!(crate::unifi::is_object_id(&a));
         assert!(is_marker("0123456789abcdef"));
         assert!(!is_marker("0123456789ABCDEF"));

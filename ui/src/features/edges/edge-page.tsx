@@ -21,7 +21,7 @@ import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, 
 import { Button } from "@/components/ui/button";
 import { ApiError } from "@/api/errors";
 import { client, unwrap } from "@/api/http";
-import { qk, useEdgeMutation, useEdgeStatus, useEdges, useEntities } from "@/api/queries";
+import { qk, useEdgeMutation, useEdgeStatus, useEdgeUnifi, useEdges, useEntities } from "@/api/queries";
 import type { EdgeConfigHeldReason, EdgeStatusView, EdgeView } from "@/api/types";
 import { formatBytes, formatNumber, formatPercent, formatSeconds, formatTime } from "@/lib/format";
 import { EDGE_REQUEST, FW_SERVFAIL, LISTENER_PROTO, PLATFORM, REQUEST_RETIRED, REQUEST_STATE, label, term } from "@/lib/terms";
@@ -36,11 +36,13 @@ import { cpuPercent, firewallFill, ratioPercent, spoolAge, swapBackingLabel } fr
 import { conditionTone, conditionWords, conditionsOf, connectionWords, diagLogWords, eventWords, pendingRequest, releaseNextWords, releaseOf } from "./facts";
 import { edgeFollowKey, type EdgeTab } from "./search";
 import { EdgeSettings } from "./settings";
+import { EdgeController } from "@/features/unifi/controller";
 
 const TABS = [
   { id: "overview", label: "Overview" },
   { id: "traffic", label: "Traffic" },
   { id: "settings", label: "Settings" },
+  { id: "unifi", label: "UniFi" },
   { id: "history", label: "History" },
   { id: "advanced", label: "Advanced" },
 ] as const satisfies readonly ObjectTab<EdgeTab>[];
@@ -700,7 +702,8 @@ function Advanced({ edge, status }: { edge: EdgeView; status: EdgeStatusView | u
 /**
  * One edge (DESIGN §3 object page): who it is and whether it is connected, what needs attention
  * on it, then Overview (connection, its listeners, what it runs of what core published), Traffic
- * (its measurements over the shared range), Settings, History and Advanced.
+ * (its measurements over the shared range), Settings, UniFi (its own controller, on a UniFi edge
+ * or one that has a controller), History and Advanced.
  */
 export function EdgePage() {
   const { edgeId = "" } = useParams({ strict: false });
@@ -710,7 +713,10 @@ export function EdgePage() {
   // Core sends no event when an edge stops counting as current: its status is read again then.
   useReadAgainWhenSilent([status.data]);
   const listeners = useEntities("listeners");
-  const tab = useTab(TABS);
+  const integrated = !!useEdgeUnifi(edgeId);
+  const platform = edges.data?.find((e) => e.id === edgeId)?.platform;
+  const tabs = platform === "unifi" || integrated ? TABS : TABS.filter((t) => t.id !== "unifi");
+  const tab = useTab(tabs);
   // The Settings form stays mounted, out of sight, while it holds a draft: another tab is not leaving.
   const guard = usePageDraftGuard({ staysOnPage: true });
   const [settingsSeen, setSettingsSeen] = React.useState(false);
@@ -762,7 +768,7 @@ export function EdgePage() {
       />
       <ConfigRollout followKey={edgeFollowKey(edgeId)} title="These settings' way to the edge" />
       {s && <Attention status={s} />}
-      <ObjectTabs tabs={TABS} value={tab} label="Parts of this edge" />
+      <ObjectTabs tabs={tabs} value={tab} label="Parts of this edge" />
       {guard.dirty && tab !== "settings" && (
         <p role="status" className="text-small text-attention-foreground">
           Settings has unsaved changes. They are kept while you look at another tab.
@@ -783,6 +789,11 @@ export function EdgePage() {
       {(settingsSeen || tab === "settings") && (
         <div {...tabPanelProps("settings")} hidden={tab !== "settings"} className="outline-none">
           <EdgeSettings key={edge.id} edge={edge} active={tab === "settings"} status={s} statusLoading={status.data === undefined && !status.error} guard={guard} onDeleted={() => void navigate({ to: "/edges" })} />
+        </div>
+      )}
+      {tab === "unifi" && (
+        <div {...tabPanelProps("unifi")} className="outline-none">
+          <EdgeController edge={edge.id ?? edgeId} />
         </div>
       )}
       {tab === "history" && (

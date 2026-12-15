@@ -5,7 +5,7 @@ import { PairBadge, PairBadges } from "@/components/patterns/pair-badge";
 import { QueryView } from "@/components/patterns/states";
 import { SafeText } from "@/components/patterns/text";
 import { StatusText } from "@/components/patterns/status";
-import { useControllerReference, useDeleteEntity, useEntity } from "@/api/queries";
+import { useControllers, useDeleteEntity, useEntity } from "@/api/queries";
 import type { TrustStoreDef } from "@/api/types";
 import { UsedBy, useDelete } from "@/features/network/used-by";
 import { effectiveRoots } from "./certificates";
@@ -19,7 +19,7 @@ const NONE = "Nothing uses it: upstreams, providers and proxies trust it once it
 function SavedForm({ saved, onDeleted }: { saved: TrustStoreDef; onDeleted: () => void }) {
   const remove = useDeleteEntity("trust-stores");
   const consumers = useTrustStoreConsumers(saved.id);
-  const status = useControllerReference();
+  const status = useControllers();
   const del = useDelete({
     what: "trust store",
     name: saved.name || saved.id,
@@ -31,7 +31,7 @@ function SavedForm({ saved, onDeleted }: { saved: TrustStoreDef; onDeleted: () =
   });
   return (
     <>
-      {status.data?.controller?.trust_store === saved.id && (
+      {status.data?.some((c) => c.trust_store === saved.id) && (
         <StatusText tone="attention">Changing certificates or Mozilla roots suspends UniFi DNS assignments and network policies. Confirm them in Networks after the next complete read.</StatusText>
       )}
       <TrustStoreForm key={saved.id} saved={saved} onSaved={() => undefined} actions={del.button} />

@@ -142,20 +142,20 @@ pub struct Requests {
     /// expires or it is revoked. Left out when empty.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub granted_allows: Vec<GrantedAllow>,
-    /// Controller writes for the designated edge to make (#729), at most
+    /// Controller writes for an integrated edge to make on its controller (#729), at most
     /// [`crate::unifi::MAX_CONTROLLER_WRITES`]; each reported in `applied.controller_writes`.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub controller_writes: Vec<crate::unifi::ControllerWrite>,
-    /// Read the controller now (the designated edge): an id the edge reports in
+    /// Read the controller now (an integrated edge): an id the edge reports in
     /// `applied.controller_refresh` once the read it started has been sent.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub controller_refresh: Option<String>,
-    /// The designated edge's right to write to its controller now (#729): writes, NAT rules
+    /// An integrated edge's right to write to its controller now (#729): writes, NAT rules
     /// and their removal need it as well as the config's `writes`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub controller_authority: Option<crate::unifi::ControllerAuthority>,
-    /// The designated edge's NAT work (#729), at most [`crate::unifi_nat::MAX_NAT_INTENTS`]:
-    /// the port-53 redirect of every integrated edge's network that checks or manages one, each
+    /// An integrated edge's NAT work (#729), at most [`crate::unifi_nat::MAX_NAT_INTENTS`]:
+    /// the port-53 redirect of each of its networks that checks or manages one, each
     /// reported in `applied.controller_nat`. Desired state, not one-shot commands; a missing
     /// intent removes nothing.
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -980,22 +980,34 @@ pub struct UnifiConfig {
     /// The port-53 redirect check by interface name, for an edge without `networks`.
     pub redirect: Option<Redirect>,
     /// An integrated edge's UniFi networks (#729), by controller id: DNS redirection, IPv6
-    /// DNS and destination access per network, each off unless set. With `site` set, a
+    /// DNS and destination access per network, each off unless set. On an integrated edge, a
     /// non-empty list replaces `redirect` and `firewall.interfaces` (core refuses both at once).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub networks: Vec<crate::unifi_nat::NetworkPolicy>,
-    /// The UniFi site (`_id`) this edge serves (#729). Set, the edge is integrated: its profile
-    /// choice follows the site's assignment (networks, client groups, device tags), and the
-    /// default profile, client entries and `admitted_sources` don't apply. Unset: standalone.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub site: Option<String>,
-    /// The controller, on the designated edge only: core renders it into no other edge's config.
+    /// The edge's own UniFi controller (#729), which core renders from the controller set for
+    /// this edge (`PUT unifi/controllers/{edge}`), never from its settings. Set, the edge is
+    /// integrated: its profile choice follows the assignment built from its controller's one
+    /// site (networks, client groups, device tags), and the default profile, client entries and
+    /// `admitted_sources` don't apply. Unset: standalone.
     #[serde(skip_serializing_if = "Option::is_none")]
     #[schemars(skip)]
     pub controller: Option<crate::unifi::ControllerConfig>,
     /// The gateway's own destination access (#729): `off` unless set.
     #[serde(skip_serializing_if = "crate::gateway::GatewayDestination::is_default")]
     pub gateway: crate::gateway::GatewayDestination,
+}
+
+impl UnifiConfig {
+    /// The edge is integrated: it has its own controller.
+    pub fn integrated(&self) -> bool {
+        self.controller.is_some()
+    }
+
+    /// The generation of the edge's controller, when it is integrated: an assignment applies
+    /// only under the generation it was built for.
+    pub fn generation(&self) -> Option<&str> {
+        self.controller.as_ref().map(|c| c.generation.as_str())
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]

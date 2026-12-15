@@ -1,6 +1,7 @@
 {
  "/unifi/bindings": [],
- "/unifi/status": { "controller": null, "last_read": null, "last_complete_read": null, "writes_enabled": false, "edges": [], "sites": [] },
+ "/unifi/status": { "edges": [] },
+ "/unifi/controllers": [],
  "/unifi/profile-usage": [],
  "/unifi/networks": [],
  "/unifi/clients": [],

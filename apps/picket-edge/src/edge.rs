@@ -154,7 +154,7 @@ pub struct Edge {
     pub fw: Arc<crate::firewall::FwClient>,
     /// Temporary allows and the recent-blocks ring (edge.md §12).
     pub bypass: Arc<crate::bypass::Bypass>,
-    /// Core's controller requests and hints for the designated edge's UniFi worker (#729).
+    /// Core's controller requests and hints for an integrated edge's UniFi worker (#729).
     pub controller: Arc<crate::controller::Controller>,
     /// The UniFi assignment an integrated edge holds, with its lease (#729).
     pub assignment: Arc<crate::assignment::Assignments>,

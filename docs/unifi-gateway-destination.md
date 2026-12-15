@@ -53,10 +53,10 @@ these leads back to Picket:
   own listeners;
 - a resolver on the same host, on port 53, whose dnsmasq `server=` lines
   forward to one of those listeners (read on UniFi OS);
-- on an integrated edge on another host, port 53 on the UniFi gateway of one of the
-  site's networks, whose DNS is intercepted to or forwarded through Picket;
+- on an integrated edge on another host, port 53 on the UniFi gateway of one of its
+  controller's networks, whose DNS is intercepted to or forwarded through Picket;
 - the nameservers in `/etc/resolv.conf`, on the same terms, when the
-  designated edge's controller URL names a host rather than an address.
+  edge's controller URL names a host rather than an address.
 
 The running config stays active. Point the upstream elsewhere, or give the
 controller URL as an address.
@@ -83,11 +83,11 @@ reported uplinks, blocks and misses for each family. The UI withholds
 **Enforce** while the edge is offline or the placement check is incomplete.
 The helper checks management connectivity again before installing Enforce.
 
-Before switching the edge to another site or platform, use **Clear gateway
-settings** in the edge’s settings and save. This also removes the extra
-management checks and protected destinations. The control remains available
-when the controller inventory is unavailable. Verify access before changing
-the site. UniFi’s own blocks remain in place.
+Before switching the edge to another platform or disconnecting its controller,
+use **Clear gateway settings** in the edge’s settings and save. This also
+removes the extra management checks and protected destinations. The control
+remains available when the controller inventory is unavailable. Verify access
+before the change. UniFi’s own blocks remain in place.
 
 | Mode | With a verified UniFi block | Block absent or unverified |
 | --- | --- | --- |

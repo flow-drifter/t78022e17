@@ -2,23 +2,23 @@
 //! verified, stored, and used only while its lease holds.
 //!
 //! - **Fetch:** `assignments/<fp>/<id>.json`, at most [`MAX_ASSIGNMENT`] bytes; its BLAKE3 must
-//!   be the id, and it must be for the edge's own site. It is stored as it came
+//!   be the id, and it must be for the edge's own controller generation. It is stored as it came
 //!   (`assignments/<id>.json`, 0600) and its lease recorded in `state.json`, then swapped in
 //!   whole, so a start without core applies the same assignment under the same lease.
 //! - **Lease:** a later manifest naming the same assignment with a new lease renews it without a
 //!   fetch. A manifest naming another assignment replaces the held one once the new one is
 //!   fetched, verified and stored ([`converge`]). Meanwhile the held one, its lease still
 //!   holding, grants as it would have had the manifest come a fetch later, and only for the
-//!   site and config it was paired with. Its lease leaves `state.json` before the fetch and a
+//!   controller generation and config it was paired with. Its lease leaves `state.json` before the fetch and a
 //!   failed fetch stops it, so neither a restart nor an error brings back what core superseded.
-//!   A manifest with none, or a config without a site, drops it at once.
+//!   A manifest with none, or a config without a controller, drops it at once.
 //! - **Pairing:** a lease grants only under a config a manifest named with it ([`Paired`]),
 //!   stored with the lease. An assignment whose config doesn't run yet (downloading, held back
 //!   or failed) is fetched only once that config runs, so it never grants under another; the
 //!   one held keeps granting under the config it was paired with until then, and stops once
 //!   that newer config fails to activate. The same assignment named with a newer config also
 //!   grants under that one as soon as it runs.
-//! - **Use:** only for the active config's site, while that config is one it is paired with
+//! - **Use:** only under the active config's controller generation, while that config is one it is paired with
 //!   and the clock is synchronised, no earlier than the read the lease rests on
 //!   ([`MAX_SKEW_S`] aside) and before the lease's `expires_at`. Time only moves forward for
 //!   a lease ([`Assignments::usable`]): the latest synchronised time a lease was judged at,
@@ -235,30 +235,31 @@ impl Assignments {
         self.held.load_full()
     }
 
-    /// The assignment if it may grant access now: one for `site` paired with `config` (the
-    /// active config's site and id), the clock synchronised (`synced`), `now` not before its
+    /// The assignment if it may grant access now: one for `generation` paired with `config` (the
+    /// active config's controller generation and id), the clock synchronised (`synced`), `now` not before its
     /// read and, by the time leases are judged by ([`Self::time`]), before its lease ends.
     /// Otherwise why not ([`refusal`]). On the query path: nothing allocated, no lock.
     pub fn usable(
         &self,
-        site: Option<&str>,
+        generation: Option<&str>,
         config: Option<&str>,
         synced: bool,
         now: Now,
     ) -> Result<Arc<Held>, &'static str> {
-        self.checked(site, config, synced, now).map_err(|(why, _)| why)
+        self.checked(generation, config, synced, now)
+            .map_err(|(why, _)| why)
     }
 
     /// Keep the exact expired lease with the refusal for query evidence.
     pub(crate) fn checked(
         &self,
-        site: Option<&str>,
+        generation: Option<&str>,
         config: Option<&str>,
         synced: bool,
         now: Now,
     ) -> Result<Arc<Held>, (&'static str, Option<Arc<Held>>)> {
         let h = self.held().ok_or((refusal::MISSING, None))?;
-        if site != Some(h.assignment.site.as_str()) || !h.paired.grants_under(config) {
+        if generation != Some(h.assignment.generation.as_str()) || !h.paired.grants_under(config) {
             return Err((refusal::MISSING, None));
         }
         if !synced || now.wall.saturating_add(MAX_SKEW_S) < h.lease.observed_at {
@@ -345,8 +346,8 @@ fn prune(layout: &DataLayout, keep: Option<&str>) {
     }
 }
 
-/// Parses `bytes` as assignment `id` for `site`.
-pub fn verify(bytes: &[u8], id: &str, site: &str) -> Result<Assignment> {
+/// Parses `bytes` as assignment `id` for controller generation `generation`.
+pub fn verify(bytes: &[u8], id: &str, generation: &str) -> Result<Assignment> {
     if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > MAX_ASSIGNMENT {
         return Err(anyhow!("the assignment is over {MAX_ASSIGNMENT} bytes"));
     }
@@ -359,8 +360,8 @@ pub fn verify(bytes: &[u8], id: &str, site: &str) -> Result<Assignment> {
             crate::convergence::json_error(&e)
         )
     })?;
-    if a.site != site {
-        return Err(anyhow!("the assignment is for another site"));
+    if a.generation != generation {
+        return Err(anyhow!("the assignment is for another controller generation"));
     }
     Ok(a)
 }
@@ -382,8 +383,8 @@ async fn drop_held(edge: &Edge) -> Result<()> {
     Ok(())
 }
 
-/// Brings the held assignment to what the manifest offers. `site`: the edge's site when it is
-/// integrated. Called on every convergence round; does nothing when they agree already.
+/// Brings the held assignment to what the manifest offers. `generation`: the edge's controller
+/// generation when it is integrated. Called on every convergence round; does nothing when they agree already.
 ///
 /// The same assignment is paired with the offer's config: alone once that config runs, and
 /// besides the one it ran under while it doesn't yet.
@@ -391,7 +392,7 @@ async fn drop_held(edge: &Edge) -> Result<()> {
 /// Another assignment is fetched only once its config runs, so it never grants under another
 /// config. It is fetched, verified and stored before it replaces the held one in a single swap,
 /// so queries see one or the other, never neither. Meanwhile the held one keeps granting only
-/// if its lease still holds for `site` under a config it was paired with, and not once the
+/// if its lease still holds for `generation` under a config it was paired with, and not once the
 /// offer's config failed to activate. Its lease is taken out of `state.json` before the fetch,
 /// so a restart meanwhile doesn't bring the superseded one back; a fetch that fails stops it
 /// too.
@@ -399,9 +400,9 @@ pub async fn converge(
     edge: &Edge,
     client: &CoreClient,
     offer: Option<Offer<'_>>,
-    site: Option<&str>,
+    generation: Option<&str>,
 ) -> Result<()> {
-    let (Some(site), Some(offer)) = (site, offer) else {
+    let (Some(generation), Some(offer)) = (generation, offer) else {
         return drop_held(edge).await;
     };
     let lease = offer.lease;
@@ -416,7 +417,7 @@ pub async fn converge(
     let held = edge.assignment.held();
     if let Some(h) = &held
         && h.lease.id == lease.id
-        && h.assignment.site == site
+        && h.assignment.generation == generation
     {
         // A lease older than the one held (a manifest replayed, or core's clock set back) never
         // replaces it: the held one keeps its end.
@@ -465,8 +466,10 @@ pub async fn converge(
         }
         return Ok(());
     }
-    // The held one bridges the fetch only for this site and a config it was paired with.
-    if held.is_some_and(|h| h.assignment.site != site || !h.paired.grants_under(active.as_deref())) {
+    // The held one bridges the fetch only for this generation and a config it was paired with.
+    if held
+        .is_some_and(|h| h.assignment.generation != generation || !h.paired.grants_under(active.as_deref()))
+    {
         edge.assignment.store(None);
     }
     if edge.state.get().unifi_assignment.is_some()
@@ -482,7 +485,7 @@ pub async fn converge(
         edge.assignment.store(None);
         return Err(e);
     }
-    match stage(edge, client, lease, site, offer.config).await {
+    match stage(edge, client, lease, generation, offer.config).await {
         Ok(a) => {
             edge.assignment.store(Some(Held {
                 lease: lease.clone(),
@@ -509,13 +512,13 @@ fn keep_floor(s: &mut State, floor: Option<ClockFloor>) {
     }
 }
 
-/// Fetches and verifies assignment `lease.id` for `site`, then stores it with its lease: what a
+/// Fetches and verifies assignment `lease.id` for `generation`, then stores it with its lease: what a
 /// restart applies from then on.
 async fn stage(
     edge: &Edge,
     client: &CoreClient,
     lease: &AssignmentLease,
-    site: &str,
+    generation: &str,
     config: &str,
 ) -> Result<Assignment> {
     let key = keys::assignment(&edge.identity.fp_path(), &lease.id);
@@ -524,7 +527,7 @@ async fn stage(
         Ok(ObjectReply::NotModified) => return Err(anyhow!("core answered 304 to a fetch without an ETag")),
         Err(e) => return Err(anyhow!("fetching the assignment: {e}")),
     };
-    let a = verify(&bytes, &lease.id, site)?;
+    let a = verify(&bytes, &lease.id, generation)?;
     let active = edge.active();
     let cfg = active
         .config
@@ -563,10 +566,10 @@ pub async fn converge_and_recheck(
     edge: &Edge,
     client: &CoreClient,
     offer: Option<Offer<'_>>,
-    site: Option<&str>,
+    generation: Option<&str>,
 ) -> Result<()> {
     let before = in_use(edge);
-    let r = converge(edge, client, offer, site).await;
+    let r = converge(edge, client, offer, generation).await;
     if in_use(edge) != before {
         edge.bypass.recheck_all(edge).await;
     }
@@ -578,7 +581,7 @@ pub(crate) fn in_use(edge: &Edge) -> Option<String> {
     let active = edge.active();
     edge.assignment
         .usable(
-            active_site(edge).as_deref(),
+            active_generation(edge).as_deref(),
             active.config_version.as_deref(),
             edge.clock.synced(),
             Now::read(),
@@ -587,25 +590,26 @@ pub(crate) fn in_use(edge: &Edge) -> Option<String> {
         .map(|h| h.lease.id.clone())
 }
 
-/// The active config's UniFi site: the edge is integrated when it names one.
-pub fn active_site(edge: &Edge) -> Option<String> {
+/// The generation of the active config's UniFi controller: the edge is integrated when it has
+/// one.
+pub fn active_generation(edge: &Edge) -> Option<String> {
     edge.active()
         .config
         .as_ref()
-        .and_then(|c| c.policy.unifi.site.clone())
+        .and_then(|c| c.policy.unifi.generation().map(str::to_owned))
 }
 
-/// Whether the active config makes this edge integrated (names its site).
+/// Whether the active config makes this edge integrated (gives it its controller).
 pub fn integrated(edge: &Edge) -> bool {
-    active_site(edge).is_some()
+    active_generation(edge).is_some()
 }
 
 /// Holds or clears `unifi_assignment` for the state now; true while the assignment grants.
 pub fn check(edge: &Edge) -> bool {
     let keys = [refusal::MISSING, refusal::EXPIRED, refusal::UNVERIFIABLE];
-    let site = active_site(edge);
+    let generation = active_generation(edge);
     let config = edge.active().config_version.clone();
-    let state = site.as_deref().map(|s| {
+    let state = generation.as_deref().map(|s| {
         edge.assignment
             .usable(Some(s), config.as_deref(), edge.clock.synced(), Now::read())
     });
@@ -642,12 +646,12 @@ pub fn check(edge: &Edge) -> bool {
 /// waits for its config isn't applied yet.
 pub fn have(edge: &Edge) -> Option<String> {
     let active = edge.active();
-    let site = active.config.as_ref()?.policy.unifi.site.as_deref()?;
+    let generation = active.config.as_ref()?.policy.unifi.generation()?;
     let rt = active.dns.as_ref()?;
     let h = edge
         .assignment
         .usable(
-            Some(site),
+            Some(generation),
             active.config_version.as_deref(),
             edge.clock.synced(),
             Now::read(),
@@ -666,7 +670,7 @@ pub fn have(edge: &Edge) -> Option<String> {
 
 /// Keeps `unifi_assignment` current: on every change, clock change, when the lease ends and
 /// every [`CHECK_EVERY`]. An assignment that stops granting while held (its lease ended, the
-/// clock can't be trusted, its site is no longer the active one) has its temporary allows
+/// clock can't be trusted, its controller generation is no longer the active one) has its temporary allows
 /// checked again; a change of the assignment itself is [`converge_and_recheck`]'s. The time it
 /// was judged at is stored when the lease ends and every [`FLOOR_EVERY`].
 pub async fn run(edge: Arc<Edge>) -> Result<()> {
@@ -727,7 +731,7 @@ mod tests {
         }
     }
 
-    fn held(id: &str, site: &str, observed_at: i64, expires_at: i64) -> Option<Held> {
+    fn held(id: &str, generation: &str, observed_at: i64, expires_at: i64) -> Option<Held> {
         Some(Held {
             lease: AssignmentLease {
                 id: id.into(),
@@ -735,7 +739,7 @@ mod tests {
                 expires_at,
             },
             assignment: Arc::new(Assignment {
-                site: site.into(),
+                generation: generation.into(),
                 ..Default::default()
             }),
             paired: Paired::with(C1),
@@ -761,7 +765,7 @@ mod tests {
             a.usable(s1, Some(C1), false, at(999)).unwrap_err(),
             refusal::UNVERIFIABLE
         );
-        // Only for the active config's site.
+        // Only under the active config's controller generation.
         assert_eq!(
             a.usable(Some("s2"), Some(C1), true, at(999)).unwrap_err(),
             refusal::MISSING
@@ -992,13 +996,13 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let layout = DataLayout::new(tmp.path());
         let a = Assignment {
-            site: "s1".into(),
+            generation: "s1".into(),
             ..Default::default()
         };
         let bytes = serde_json::to_vec(&a).unwrap();
         let id = picket_api::ids::object_id(&bytes);
         assert!(verify(&bytes, &id, "s1").is_ok());
-        assert!(verify(&bytes, &id, "s2").is_err(), "another site's");
+        assert!(verify(&bytes, &id, "s2").is_err(), "another generation's");
         assert!(
             verify(&bytes, &"0".repeat(64), "s1").is_err(),
             "not the one named"
@@ -1013,7 +1017,7 @@ mod tests {
         let loaded = Assignments::load(&layout, &state);
         let held = loaded.held().unwrap();
         assert_eq!(held.lease.expires_at, 5000, "a restart never renews the lease");
-        assert_eq!(held.assignment.site, "s1");
+        assert_eq!(held.assignment.generation, "s1");
         assert_eq!(held.paired, Paired::with(C1), "and grants under the same configs");
         assert!(loaded.usable(Some("s1"), Some(C1), true, at(2000)).is_ok());
         assert_eq!(

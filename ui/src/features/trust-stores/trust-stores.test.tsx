@@ -96,10 +96,11 @@ describe("trust store helpers", () => {
 });
 
 describe("the Trust stores page", () => {
-  it("includes the designated controller in the trust store impact", () => {
-    const c = { edge: "north", trust_store: "home-ca" };
-    expect(trustStoreUsers("home-ca", [], [], [], [], c)).toMatchObject([{ kind: "UniFi controller", label: "north", to: "/networks/controller" }]);
-    expect(trustStoreUsers("lab-ca", [], [], [], [], c)).toEqual([]);
+  it("includes each edge's controller that trusts the store in its impact", () => {
+    const c = [{ edge: "north", trust_store: "home-ca" }, { edge: "south", trust_store: "lab-ca" }];
+    expect(trustStoreUsers("home-ca", [], [], [], [], c)).toMatchObject([{ kind: "UniFi controller", label: "north", to: "/edges/$edgeId", params: { edgeId: "north" } }]);
+    expect(trustStoreUsers("lab-ca", [], [], [], [], c)).toMatchObject([{ label: "south" }]);
+    expect(trustStoreUsers("other-ca", [], [], [], [], c)).toEqual([]);
   });
 
   it("lists each store with what it trusts, first expiry and what uses it, under Network", async () => {

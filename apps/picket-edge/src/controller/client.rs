@@ -1,4 +1,4 @@
-//! The designated edge's client for its controller: [`picket_unifi::Client`] as the controller
+//! An integrated edge's client for its controller: [`picket_unifi::Client`] as the controller
 //! config sets it up, its errors as Core takes them ([`ControllerError`]).
 //!
 //! Trust is what the config says, never less: the leaf certificate's SHA-256 (`pin_sha256`, for a

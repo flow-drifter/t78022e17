@@ -397,7 +397,7 @@ fn sanitize_nat(
         if rules.len() >= picket_api::unifi_nat::MAX_NAT_RULES
             || !picket_api::unifi_nat::is_marker(&k)
             || !id_ok(&v.rule_id)
-            || ![&v.key, &v.edge, &v.site, &v.network, &v.generation]
+            || ![&v.key, &v.edge, &v.network, &v.generation]
                 .iter()
                 .all(|s| !s.is_empty() && s.len() <= 64)
         {
@@ -651,7 +651,6 @@ pub fn sanitize_heartbeat(hb: &mut Heartbeat) -> Result<(), MessageError> {
         host: _,
         diag_log,
         gateway,
-        unifi_hint,
         unifi_networks,
     } = hb;
     check_boot(boot)?;
@@ -674,12 +673,6 @@ pub fn sanitize_heartbeat(hb: &mut Heartbeat) -> Result<(), MessageError> {
     }
     if let Some(g) = gateway {
         sanitize_gateway(g);
-    }
-    if unifi_hint
-        .as_deref()
-        .is_some_and(|h| !picket_api::unifi::is_object_id(h))
-    {
-        *unifi_hint = None;
     }
     if let Some(d) = diag_log {
         // A reason is a short code (`picket_api::session::DiagLog`); anything else isn't kept.

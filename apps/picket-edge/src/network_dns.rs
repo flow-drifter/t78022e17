@@ -101,7 +101,7 @@ pub fn policies(cfg: &EdgeConfig) -> impl Iterator<Item = &NetworkPolicy> {
     cfg.unifi
         .networks
         .iter()
-        .filter(|p| cfg.unifi.site.is_some() && p.needs_helper())
+        .filter(|p| cfg.unifi.integrated() && p.needs_helper())
 }
 
 /// The gateway address a subnet of the assignment names (`192.168.10.1/24` → `192.168.10.1`).
@@ -324,7 +324,7 @@ pub fn status(
     proven: &BTreeSet<SocketAddr>,
 ) -> Vec<NetworkStatus> {
     let mut out = Vec::new();
-    for p in cfg.unifi.networks.iter().filter(|_| cfg.unifi.site.is_some()) {
+    for p in cfg.unifi.networks.iter().filter(|_| cfg.unifi.integrated()) {
         let mut s = NetworkStatus {
             network: p.network.clone(),
             redirect: p.redirect,
@@ -553,7 +553,7 @@ fn refresh_ingress(edge: &Edge) {
     let Some(cfg) = active.config.as_ref().map(|c| &c.policy) else {
         return;
     };
-    if cfg.unifi.site.is_some() {
+    if cfg.unifi.integrated() {
         let snap = edge.dns.interfaces.snapshot();
         if let Some(table) = snap.fresh_table() {
             let held_a = edge.assignment.held();
@@ -694,7 +694,7 @@ mod tests {
 
     fn cfg(policies: Vec<NetworkPolicy>, bind: &str) -> EdgeConfig {
         let mut c = EdgeConfig::default();
-        c.unifi.site = Some("s1".into());
+        c.unifi.controller = Some(picket_api::unifi::ControllerConfig::default());
         c.unifi.networks = policies;
         c.listeners = vec![Listener {
             id: "dns".into(),
@@ -838,7 +838,7 @@ mod tests {
             vec![pol("n10", RedirectMode::Manage, Ipv6Dns::Reject, FwMode::Enforce)],
             "0.0.0.0:53",
         );
-        c.unifi.site = None;
+        c.unifi.controller = None;
         assert_eq!(policies(&c).count(), 0);
         assert!(
             status(

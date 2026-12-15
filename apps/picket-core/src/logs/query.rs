@@ -795,7 +795,7 @@ pub fn context(
         || !rec.ctags.is_empty();
     if let Some(v) = super::replay::parse_versions(versions_json) {
         let cfg = super::replay::load_config(core, &rec.edge, &v.config)?;
-        integrated |= cfg.as_ref().is_some_and(|c| c.unifi.site.is_some());
+        integrated |= cfg.as_ref().is_some_and(|c| c.unifi.controller.is_some());
         policy.edge_config = cfg.map(|c| c.id);
         policy.edge_config_recorded = Some(v.config.clone());
         for (bundle, bv) in &v.bundles {

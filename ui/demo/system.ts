@@ -430,7 +430,7 @@ export function withSystem(inner: Inner): Inner {
       }
       if (method === "DELETE") {
         if (at < 0) return refuse(404, "not_found", "no such secret");
-        if (s.unifi.controller?.api_key_secret === name) return refuse(409, "conflict", "The controller uses this secret.");
+        if (Object.values(s.unifi.controllers).some((c) => c.api_key_secret === name)) return refuse(409, "conflict", "A controller uses this secret.");
         const providers = inner(s, "GET", "/feed-providers", new URLSearchParams(), undefined, now).body as { items?: Rec[] } | undefined;
         const user = (providers?.items ?? []).map(tokenOf(s)).find((p) => refs([p.config, p.trigger]).has(name));
         if (user) return refuse(409, "conflict", `feed provider ${String(user.id)} refers to the secret ${name}`);

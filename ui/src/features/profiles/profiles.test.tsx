@@ -25,8 +25,8 @@ describe("the profiles collection", () => {
   it("lists each profile with who gets it, what it blocks with and what is on trial", async () => {
     core(undefined, [{ path: "/unifi/profile-usage", body: [
       { profile: "kids", edges: ["north", "south"], bindings: [
-        { ...activeBinding, id: "b-north", name_at_bind: "Classroom", edge: "north", site: "campus", kind: "network", object: "n1", name: "Classroom" },
-        { ...activeBinding, id: "b-south", name_at_bind: "Tablets", edge: "south", site: "annex", kind: "client_group", object: "g2", name: "Tablets" },
+        { ...activeBinding, id: "b-north", name_at_bind: "Classroom", edge: "north", kind: "network", object: "n1", name: "Classroom" },
+        { ...activeBinding, id: "b-south", name_at_bind: "Tablets", edge: "south", kind: "client_group", object: "g2", name: "Tablets" },
       ] },
     ] }]);
     renderApp("/profiles");
@@ -50,11 +50,11 @@ describe("the profiles collection", () => {
 });
 
 describe("shared assignments", () => {
-  it("lists every edge affected by an edit and links the binding by site and stable object ID", async () => {
+  it("lists every edge affected by an edit and links the binding by edge and stable object ID", async () => {
     core(undefined, [{ path: "/unifi/profile-usage", body: [
       { profile: "kids", edges: ["east", "west"], bindings: [
-        { ...activeBinding, id: "b-east", name_at_bind: "Classes", edge: "east", site: "campus", kind: "network", object: "room-a", name: "Classes" },
-        { ...activeBinding, id: "b-west", name_at_bind: "Classes", edge: "west", site: "annex", kind: "network", object: "room-b", name: "Classes" },
+        { ...activeBinding, id: "b-east", name_at_bind: "Classes", edge: "east", kind: "network", object: "room-a", name: "Classes" },
+        { ...activeBinding, id: "b-west", name_at_bind: "Classes", edge: "west", kind: "network", object: "room-b", name: "Classes" },
       ] },
     ] }]);
     renderApp("/profiles/kids");
@@ -64,8 +64,8 @@ describe("shared assignments", () => {
       const url = new URL(link.getAttribute("href")!, location.href);
       return [url.pathname, url.searchParams.get("edge"), url.searchParams.get("record")];
     })).toEqual([
-      ["/networks", "east", "east/campus/network/room-a"],
-      ["/networks", "west", "west/annex/network/room-b"],
+      ["/networks", "east", "east/network/room-a"],
+      ["/networks", "west", "west/network/room-b"],
     ]);
     expect(screen.queryByText("No assignments use this profile")).toBeNull();
   });

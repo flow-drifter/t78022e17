@@ -86,7 +86,7 @@ pub struct LocalConfig {
     pub release_keys: Vec<String>,
     /// `data_dir` from the file, if set (`--data-dir` and the platform default come on top).
     pub data_dir: Option<PathBuf>,
-    /// The designated edge's UniFi webhook listener (#729), off unless set:
+    /// An integrated edge's UniFi webhook listener (#729), off unless set:
     /// `{"listen": "ip:port", "token": "<32–128 of A-Za-z0-9_->"}`.
     pub unifi_webhook: Option<crate::controller::webhook::WebhookConfig>,
     /// Which local processes' DNS queries are the gateway's own (#729,

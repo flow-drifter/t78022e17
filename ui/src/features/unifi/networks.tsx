@@ -22,7 +22,7 @@ type Row = (NetworkView | GroupView) & { edge: string; id: string; name: string 
 const primary = (row: Row) => row.bindings.find((b) => !b.additional);
 const additional = (row: Row) => row.bindings.filter((b) => b.additional);
 const offered = (row: Row) => row.bindings.find((b) => !b.additional && b.state === "active");
-const keyOf = (row: Row) => inventoryKey(row.edge, row.site, "kind" in row ? row.kind : "network", row.id);
+const keyOf = (row: Row) => inventoryKey(row.edge, "kind" in row ? row.kind : "network", row.id);
 function kindLabel(r: Row) {
   if (!("kind" in r)) return "Network";
   return r.kind === "device_tag" ? "Device tag" : "Client group";
@@ -76,18 +76,18 @@ export function SiteNetworksPage() {
   });
   const groups = useGroups(edge);
   const policies = useNetworkPolicies(edge);
-  const policyOf = (r: Row) => policies.data?.find((p) => p.generation === r.generation && p.edge === r.edge && p.site === r.site && p.network === r.id);
+  const policyOf = (r: Row) => policies.data?.find((p) => p.generation === r.generation && p.edge === r.edge && p.network === r.id);
   const status = useControllerStatus();
   const assignments = useQuery({
     queryKey: ["unifi", "bindings", edge],
     queryFn: ({ signal }) => unwrap(client.GET("/api/ui/v1/unifi/bindings", { signal, params: { query: { edge } } })),
   });
   const inactive = assignments.data?.filter((b) => b.state !== "active");
+  // Each object is of one edge's controller, with that edge's bindings.
   const byEdge = (objects: (NetworkView | GroupView)[]): Row[] => objects.flatMap((obj) => {
     const id = obj.id;
-    if (!id) return [];
-    return (status.data?.edges ?? []).filter((e) => e.site === obj.site && (!edge || edge === e.edge))
-      .map((e) => ({ ...obj, edge: e.edge, id, name: obj.name || id, bindings: obj.bindings.filter((b) => b.edge === e.edge) }));
+    if (!id || (edge && edge !== obj.edge)) return [];
+    return [{ ...obj, id, name: obj.name || id }];
   });
   const networkRows = byEdge(networks.data ?? []);
   const groupRows = byEdge(groups.data ?? []);
@@ -96,7 +96,7 @@ export function SiteNetworksPage() {
   const open = (key: string) => change(edge, key);
   const close = () => change(edge);
   if (current) return <EditorPage title={current.name} back="Networks" close={close} description={<>
-    <EdgeName edge={current.edge} /> · <SafeText>{current.site}</SafeText> · {"kind" in current ? kindLabel(current) : networkDetail(current, true)}
+    <EdgeName edge={current.edge} /> · {"kind" in current ? kindLabel(current) : networkDetail(current, true)}
   </>}>
     <Panel>
       <BindingEditor key={JSON.stringify([current.generation, keyOf(current), current.bindings])} row={current} />
@@ -109,7 +109,7 @@ export function SiteNetworksPage() {
       <InventoryHeader title="Networks" description="Clients use the network profile unless a group overrides it. With neither, DNS is blocked." />
       {policies.error && <p role="alert">Network policies unavailable. {errorMessage(policies.error)}</p>}
       {!policies.isError && policies.data?.map((p) => (
-        <React.Fragment key={inventoryKey(p.edge, p.site, p.network)}>
+        <React.Fragment key={inventoryKey(p.edge, p.network)}>
           {!p.name && (p.policy.redirect && p.policy.redirect !== "off" || p.policy.destination && p.policy.destination !== "off") &&
             <MissingPolicy view={p} />}
           {p.nat.filter((r) => r.state === "cleanup_pending").map((rule) =>
@@ -129,7 +129,7 @@ export function SiteNetworksPage() {
       </p>
       <div className="flex flex-wrap items-baseline justify-between gap-2 pt-3">
         <h2 className="text-section font-semibold">Client groups and device tags</h2>
-        <CreateGroup key={status.data?.controller?.generation} edge={edge} />
+        <CreateGroup edge={edge} />
       </div>
       <QueryView query={groups} what="Groups and tags">
         {() => <AssignmentList label="Groups and tags" noun="Group or tag" column="Members" open={open}
@@ -141,7 +141,7 @@ export function SiteNetworksPage() {
       {assignments.error && <p role="alert">{errorMessage(assignments.error)}</p>}
       {!!inactive?.length && <Panel title="Inactive assignments" description="A replacement with the same name does not inherit an assignment.">
         {inactive.map((b) => <div key={b.id} className="space-y-2">
-          <EdgeName edge={b.edge} /> · <SafeText>{b.site}</SafeText> · <SafeText>{b.name_at_bind}</SafeText> → <SafeText>{b.profile}</SafeText> · {b.state.replaceAll("_", " ")}
+          <EdgeName edge={b.edge} /> · <SafeText>{b.name_at_bind}</SafeText> → <SafeText>{b.profile}</SafeText> · {b.state.replaceAll("_", " ")}
           <ChangeBinding change={{ remove: b.id }} />
         </div>)}
       </Panel>}
@@ -158,7 +158,7 @@ function BindingEditor({ row }: { row: Row }) {
   const [tag, setTag] = React.useState(main?.ctag ?? "");
 
   const kind = "kind" in row ? row.kind : "network";
-  const base = { generation: row.generation, site: row.site, edge: row.edge, kind, object: row.id } as const;
+  const base = { generation: row.generation, edge: row.edge, kind, object: row.id } as const;
   const options = (profiles.data ?? []).filter((p) => !extras.some((b) => b.profile === p.id))
     .map((p) => ({ value: p.id ?? "", label: p.name || p.id }));
   const change = profile ? { upsert: { ...base, profile, ctag: tag || null, id: main?.id } } : main && { remove: main.id };
@@ -176,7 +176,7 @@ function BindingEditor({ row }: { row: Row }) {
         {(c) => <Input {...c} maxLength={64} value={tag} onChange={(e) => setTag(e.target.value)} />}
       </Field>}
       {profiles.error && <p role="alert">{errorMessage(profiles.error)}</p>}
-      {reconfirm && <p role="alert">This assignment came from a different controller connection. Check the site and object ID before confirming access.</p>}
+      {reconfirm && <p role="alert">This assignment came from a different controller connection. Check the object ID before confirming access.</p>}
       {(changed || reconfirm) && change && <ChangeBinding key={JSON.stringify(change)} change={change} />}
       {kind === "network" && !changed && <NamedProfiles row={row} />}
     </div>
@@ -195,7 +195,7 @@ function NamedProfiles({ row }: Readonly<{ row: Row }>) {
   for (const p of profiles.data ?? []) {
     if (p.id && p.id !== main?.profile && (active || options.has(p.id))) options.set(p.id, p.name || p.id);
   }
-  const base = { generation: row.generation, site: row.site, edge: row.edge, kind: "network", object: row.id, additional: true } as const;
+  const base = { generation: row.generation, edge: row.edge, kind: "network", object: row.id, additional: true } as const;
   return <fieldset className="space-y-3 border-t pt-3">
     <h3 className="font-semibold">Additional DoH and DoT profiles</h3>
     <p className="text-small text-muted-foreground">Browsers and apps may request these profiles by name. Preview and save one change at a time.</p>
@@ -242,7 +242,7 @@ function ChangeBinding({ change }: { change: Change }) {
   });
   const save = useMutation({
     mutationFn: async () => {
-      // Removing a binding after its edge left UniFi has no site inventory.
+      // Removing a binding after its edge lost its controller has no inventory.
       const read = preview.data?.edges[0]?.read_id;
       if (read === undefined && !(remove && preview.data?.edges.length === 0)) {
         throw new Error("Preview the assignment before saving.");
@@ -251,8 +251,8 @@ function ChangeBinding({ change }: { change: Change }) {
       if (remove) {
         await unwrap(client.DELETE("/api/ui/v1/unifi/bindings/{id}", { params: { path: { id: change.remove }, query } }));
       } else {
-        const { id, generation, site, profile, ctag } = change.upsert;
-        if (id) await unwrap(client.PUT("/api/ui/v1/unifi/bindings/{id}", { params: { path: { id }, query }, body: { generation, site, profile, ctag } }));
+        const { id, generation, profile, ctag } = change.upsert;
+        if (id) await unwrap(client.PUT("/api/ui/v1/unifi/bindings/{id}", { params: { path: { id }, query }, body: { generation, profile, ctag } }));
         else await unwrap(client.POST("/api/ui/v1/unifi/bindings", { params: { query }, body: change.upsert }));
       }
     },
@@ -270,7 +270,7 @@ function ChangeBinding({ change }: { change: Change }) {
   // The affected clients may change while this editor stays open. Compare the
   // preview with the offered revision, even during an edge activation delay.
   const stale = preview.data?.edges.some((e) => {
-    const current = status.data?.edges.find((edge) => edge.edge === e.edge && edge.site === e.site);
+    const current = status.data?.edges.find((edge) => edge.edge === e.edge);
     return (current?.assignment ?? null) !== (e.before ?? null);
   });
   return (
@@ -300,29 +300,31 @@ function ChangeBinding({ change }: { change: Change }) {
 function CreateGroup({ edge }: { edge?: string }) {
   const status = useControllerStatus();
   const profiles = useEntities("profiles");
-  const [site, setSite] = React.useState<string | null>(null);
+  const [chosen, setChosen] = React.useState<string | null>(null);
   const [profile, setProfile] = React.useState<string | null>(null);
   const [kind, setKind] = React.useState<"client_group" | "device_tag">("client_group");
-  if (!status.data?.writes_enabled || !status.data.controller || status.error) return null;
-  const caps = status.data.last_complete_read?.capabilities;
+  if (status.error) return null;
+  // The edges whose controller takes writes: a group or tag belongs to one edge's controller.
+  const writable = (status.data?.edges ?? []).filter((e) => e.writes_enabled && (!edge || e.edge === edge));
+  if (!writable.length) return null;
+  const current = writable.find((e) => e.edge === (edge ?? chosen));
+  const caps = current?.last_complete_read?.capabilities;
   const supported = kind === "client_group" ? caps?.groups : caps?.tags;
-  const sites = status.data.sites.filter((s) => status.data.edges.some((e) => (!edge || e.edge === edge) && e.site === s.id));
-  const current = sites.find((s) => s.id === site)?.id ?? null;
   return (
     <details className="space-y-3 text-small open:w-full">
       <summary className="cursor-pointer font-medium text-primary">Create a group or tag in UniFi</summary>
-      <p className="text-small">The new object belongs to the site. After UniFi verifies it, select it below to assign a profile on each edge.</p>
-      <Field label="Site">{(control) => <IdSelect {...control} value={current} onChange={setSite}
-        options={sites.map((s) => ({ value: s.id, label: (s.desc ?? s.name ?? s.id) + " (" + s.id + ")" }))} />}</Field>
+      <p className="text-small">The new object belongs to the edge’s controller. After UniFi verifies it, select it below to assign a profile.</p>
+      {!edge && <Field label="Edge">{(control) => <IdSelect {...control} value={current?.edge ?? null} onChange={setChosen}
+        options={writable.map((e) => ({ value: e.edge, label: e.name || e.edge }))} />}</Field>}
       <Field label="Object type">{(control) => <IdSelect {...control} value={kind}
         options={[{ value: "client_group", label: "Client group" }, { value: "device_tag", label: "Device tag" }]}
         onChange={(value) => setKind(value === "device_tag" ? "device_tag" : "client_group")} />}</Field>
       <Field label="Profile key">{(control) => <IdSelect {...control} value={profile} onChange={setProfile}
         options={(profiles.data ?? []).map((p) => ({ value: p.id ?? "", label: p.id }))} />}</Field>
       {profiles.error && <p role="alert">{errorMessage(profiles.error)}</p>}
-      {!supported && <p>The controller did not report support for this object type.</p>}
-      {profile && current && <ControllerWrite label={"Create Picket:Profile:" + profile} disabled={profiles.isError || !supported}
-        body={{ generation: status.data.controller.generation, site: current, op: { create_group: { kind, name: "Picket:Profile:" + profile } } }} />}
+      {current && !supported && <p>The controller did not report support for this object type.</p>}
+      {profile && current && <ControllerWrite key={current.edge} label={"Create Picket:Profile:" + profile} disabled={profiles.isError || !supported}
+        body={{ generation: current.controller.generation, edge: current.edge, op: { create_group: { kind, name: "Picket:Profile:" + profile } } }} />}
     </details>
   );
 }
