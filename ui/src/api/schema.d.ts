@@ -238,6 +238,11 @@ export type Alert = {
     id: number;
     kind: string;
     last_seen: string;
+    /**
+     * Resolved by hand, with its cause not seen to clear since: it can be reopened
+     * (`POST alerts/{id}/reopen`). Always false for an open alert and for one core resolved.
+     */
+    resolved_by_hand: boolean;
     severity: Severity;
     state: AlertState;
     title: string;
@@ -4215,7 +4220,7 @@ export type HelloInfo = {
 export type HistoryEntry = {
     at: string;
     /**
-     * `raised`, `reopened`, `repeated`, `resolved`.
+     * `raised`, `reopened`, `repeated`, `resolved`, `reopened_by_hand`.
      */
     change: string;
     detail?: unknown;
@@ -10734,6 +10739,52 @@ export type GetAlertEvidenceCopyResponses = {
 };
 
 export type GetAlertEvidenceCopyResponse = GetAlertEvidenceCopyResponses[keyof GetAlertEvidenceCopyResponses];
+
+export type ReopenAlertData = {
+    body?: never;
+    headers: {
+        'X-Picket-UI': '1';
+        /**
+         * The dataset the page read (`IdentityInfo.dataset`). When it isn't the one core serves, core refuses the change with 409 (`error.code` `dataset_replaced`) before the handler runs. Left out, no dataset is checked.
+         */
+        'X-Picket-Dataset'?: string;
+    };
+    path: {
+        id: number;
+    };
+    query?: never;
+    url: '/api/ui/v1/alerts/{id}/reopen';
+};
+
+export type ReopenAlertErrors = {
+    /**
+     * No current session, by `error.code`: `unauthenticated`: the request carried no session cookie. `session_expired`: its cookie names no current session (signed out, idle or lifetime expiry, a password change, a restart). Neither answer sets a cookie: a `session_expired` may answer a request sent before a sign-in or a password change gave the browser a new one, so only signing out (`DELETE session`) clears it. Sign in again (`POST session`).
+     */
+    401: Error;
+    /**
+     * `conflict`: core resolved the alert, or its cause cleared since it was resolved by hand. `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again.
+     */
+    409: Error;
+    /**
+     * `starting`: core is finishing an instance recovery (decision record 0240); nothing changed. Try again in a moment.
+     */
+    503: Error;
+    /**
+     * Error
+     */
+    default: Error;
+};
+
+export type ReopenAlertError = ReopenAlertErrors[keyof ReopenAlertErrors];
+
+export type ReopenAlertResponses = {
+    /**
+     * Success
+     */
+    200: Alert;
+};
+
+export type ReopenAlertResponse = ReopenAlertResponses[keyof ReopenAlertResponses];
 
 export type ResolveAlertData = {
     body?: never;
@@ -20008,6 +20059,7 @@ export interface operations {
   getAlert: { method: "GET"; data: GetAlertData; response: GetAlertResponse };
   getAlertEvidence: { method: "GET"; data: GetAlertEvidenceData; response: GetAlertEvidenceResponse };
   getAlertEvidenceCopy: { method: "GET"; data: GetAlertEvidenceCopyData; response: GetAlertEvidenceCopyResponse };
+  reopenAlert: { method: "POST"; data: ReopenAlertData; response: ReopenAlertResponse };
   resolveAlert: { method: "POST"; data: ResolveAlertData; response: ResolveAlertResponse };
   listAllowGrants: { method: "GET"; data: ListAllowGrantsData; response: ListAllowGrantsResponse };
   getAttention: { method: "GET"; data: GetAttentionData; response: GetAttentionResponse };

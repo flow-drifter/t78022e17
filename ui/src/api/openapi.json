@@ -490,6 +490,10 @@
           "last_seen": {
             "type": "string"
           },
+          "resolved_by_hand": {
+            "description": "Resolved by hand, with its cause not seen to clear since: it can be reopened\n(`POST alerts/{id}/reopen`). Always false for an open alert and for one core resolved.",
+            "type": "boolean"
+          },
           "severity": {
             "$ref": "#/components/schemas/Severity"
           },
@@ -515,7 +519,8 @@
           "first_seen",
           "last_seen",
           "count",
-          "state"
+          "state",
+          "resolved_by_hand"
         ],
         "type": "object"
       },
@@ -8373,7 +8378,7 @@
             "type": "string"
           },
           "change": {
-            "description": "`raised`, `reopened`, `repeated`, `resolved`.",
+            "description": "`raised`, `reopened`, `repeated`, `resolved`, `reopened_by_hand`.",
             "type": "string"
           },
           "detail": true
@@ -23868,6 +23873,80 @@
           }
         },
         "summary": "One evidence copy of an alert, by the copy's record id, with the upstream answer it references (A-61)",
+        "tags": [
+          "alerts"
+        ]
+      }
+    },
+    "/api/ui/v1/alerts/{id}/reopen": {
+      "post": {
+        "operationId": "reopenAlert",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "format": "int64",
+              "type": "integer"
+            }
+          },
+          {
+            "$ref": "#/components/parameters/UiMutationHeader"
+          },
+          {
+            "$ref": "#/components/parameters/DatasetHeader"
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Alert"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "`conflict`: core resolved the alert, or its cause cleared since it was resolved by hand. `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again."
+          },
+          "503": {
+            "$ref": "#/components/responses/Starting"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "security": [
+          {
+            "session": [],
+            "ui": []
+          },
+          {
+            "sessionPlain": [],
+            "ui": []
+          }
+        ],
+        "summary": "Reopen an alert that was resolved by hand; an open one stays as it is",
         "tags": [
           "alerts"
         ]

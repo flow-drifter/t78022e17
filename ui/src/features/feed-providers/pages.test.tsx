@@ -34,7 +34,7 @@ const alert = (over: Partial<Alert>): Alert => ({
   area: areaOfKind(over.kind ?? "feed_added"),
   dedupe_key: "k",
   title: "t",
-  state: "open",
+  state: "open", resolved_by_hand: false,
   count: 1,
   first_seen: "2026-11-23T08:00:00Z",
   last_seen: "2026-11-23T08:00:00Z",

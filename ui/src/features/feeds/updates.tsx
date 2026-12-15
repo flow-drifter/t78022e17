@@ -67,23 +67,32 @@ export function resolutionText(r: Resolution): string {
 /**
  * What can be done about the update that waits (API-NEEDS A-7): accept exactly the content
  * reviewed (every gate but the change limit still judges it) or discard it. A retried accept
- * answers the same job, so a second press never applies twice.
+ * answers the same job, so a second press never applies twice. `onEnded` gets a sentence when the
+ * wait ended, for a page that drops these buttons with it.
  */
-function PendingActions({ feedId, pending }: { feedId: string; pending: PendingUpdate }) {
+export function PendingActions({ feedId, pending, onEnded }: { feedId: string; pending: PendingUpdate; onEnded?: (text: string) => void }) {
   const qc = useQueryClient();
   const asking = useAsk();
   const done = () => {
     void qc.invalidateQueries({ queryKey: qk.feed(feedId, "status") });
     void qc.invalidateQueries({ queryKey: qk.feed(feedId, "runs") });
+    // Its alert resolves with the hold.
+    void qc.invalidateQueries({ queryKey: ["alerts"] });
   };
   const accept = useMutation({
     mutationFn: () =>
       unwrap(client.POST("/api/ui/v1/feeds/{id}/runs/{run}/accept", { params: { path: { id: feedId, run: pending.run } }, body: { blob: pending.blob ?? "" } })),
-    onSuccess: done,
+    onSuccess: (r) => {
+      done();
+      if (r.state === "accepted") onEnded?.(`Accepted${r.accepted_as != null ? ` as update ${r.accepted_as}` : ""}.`);
+    },
   });
   const discard = useMutation({
     mutationFn: () => unwrap(client.POST("/api/ui/v1/feeds/{id}/runs/{run}/discard", { params: { path: { id: feedId, run: pending.run } } })),
-    onSuccess: done,
+    onSuccess: () => {
+      done();
+      onEnded?.("Discarded. The feed keeps the content it has.");
+    },
   });
   const canAccept = pending.actions.includes("accept") && !!pending.blob;
   const canDiscard = pending.actions.includes("discard");

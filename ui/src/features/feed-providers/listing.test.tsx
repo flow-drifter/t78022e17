@@ -573,7 +573,7 @@ describe("a selected file without a feed", () => {
     id: 1,
     type: "operational",
     severity: "info",
-    state: "open",
+    state: "open", resolved_by_hand: false,
     kind: "feed_added",
     area: areaOfKind(over.kind ?? "feed_added"),
     dedupe_key: "k",

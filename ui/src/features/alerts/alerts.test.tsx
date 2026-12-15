@@ -733,7 +733,7 @@ describe("an alert's page", () => {
     // One page, read from top to bottom (DESIGN §12): what was found, the evidence, the history, the record.
     expect(screen.queryByRole("tablist")).toBeNull();
     const titles = screen.getAllByRole("heading", { level: 2 }).map((h) => h.textContent);
-    expect(titles).toEqual(["What this means", "Who asked for what", "What blocked it", "Evidence", "History", "As core recorded it"]);
+    expect(titles).toEqual(["What this means", "What you can do", "Who asked for what", "What blocked it", "Evidence", "History", "As core recorded it"]);
     expect(screen.getByRole("link", { name: "Traffic" })).toHaveAttribute("href", "/alerts");
   });
 

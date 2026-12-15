@@ -137,9 +137,11 @@ pub struct Schema {
 /// `unifi_controllers` is keyed by edge, `unifi_sites` holds each edge's snapshot, and
 /// bindings, network approvals and NAT rules no longer name a site.
 /// Version 49: every edge is a UniFi gateway (#769): `clients` and `edges.platform` are gone.
+/// Version 50: an alert records that it was resolved by hand (`alerts.resolved_by_hand`), so it
+/// can be reopened.
 pub const CORE: Schema = Schema {
     name: "core.db",
-    version: 49,
+    version: 50,
     sql: CORE_SQL,
 };
 
@@ -1386,7 +1388,10 @@ CREATE TABLE alerts (
     several_edges INTEGER NOT NULL DEFAULT 0,
     -- history_dropped: the history rows core removed between the first and the kept newest
     -- (alerts::MAX_HISTORY), so a cut history says so (A-61).
-    history_dropped INTEGER NOT NULL DEFAULT 0
+    history_dropped INTEGER NOT NULL DEFAULT 0,
+    -- 1 while an alert resolved by hand may be reopened: cleared by a raise, and by core once
+    -- the cause is gone.
+    resolved_by_hand INTEGER NOT NULL DEFAULT 0
 ) STRICT;
 CREATE INDEX alerts_state ON alerts(state, last_seen);
 CREATE INDEX alerts_kind ON alerts(kind, last_seen);

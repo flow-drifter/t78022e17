@@ -8,6 +8,7 @@ import { failedBuildEffect, type AlertArea } from "@/lib/terms";
 import { useQuery } from "@tanstack/react-query";
 import { client, unwrap } from "@/api/http";
 import { areaOfAlert } from "@/features/alerts/kinds";
+import { kindSearch } from "@/features/alerts/search";
 import { watchedFromCore, watchedWords, type Watched } from "./watched";
 
 // What needs a person (DESIGN §6.5): from the open alerts, and from what waits for a person
@@ -179,72 +180,53 @@ export function alertEffect(kind: string, area: AlertArea = "health", details?: 
   return EFFECT[kind] ?? { effect: AREA_EFFECT[area] };
 }
 
+/** What an alert is about: alerts of one kind about one thing are one item. */
+function subjectKey(a: Alert): string {
+  if (isNewFeed(a) && a.feed_provider) return `provider:${a.feed_provider}`;
+  if (isSkippedFiles(a) && a.feed_provider) return `provider-files:${a.feed_provider}`;
+  if (areaOfAlert(a) === "traffic") return `alert:${a.id}`;
+  if (a.feed) return `feed:${a.feed}`;
+  if (a.bundle) return `bundle:${a.bundle}`;
+  if (a.feed_provider) return `provider:${a.feed_provider}`;
+  if (a.edge) return `edge:${a.edge}`;
+  return `alert:${a.id}`;
+}
 
-function subject(a: Alert): { key: string; link?: (children: React.ReactNode, className: string) => React.ReactNode; label: string } {
-  if ((isNewFeed(a) || isSkippedFiles(a)) && a.feed_provider) {
-    // Both are settled where the provider's feeds are reviewed: the feeds that wait are listed
-    // there, with the files that got no feed below them.
-    const id = a.feed_provider;
+/**
+ * Where an item leads: its alert, whose page says what corrects it. Several alerts have no one
+ * page: a provider's new feeds open their review, the others the list of their kind.
+ */
+function itemAction(a: Alert, count: number): AttentionItem["action"] {
+  if (count === 1)
     return {
-      key: isNewFeed(a) ? `provider:${id}` : `provider-files:${id}`,
-      label: isNewFeed(a) ? "Review" : "See the files",
+      label: "Open alert",
       link: (c, cls) => (
-        <Link to="/feed-providers/$providerId" params={{ providerId: id }} search={{ tab: "files", show: "review" }} className={cls}>
+        <Link to="/alerts/$alertId" params={{ alertId: String(a.id) }} className={cls}>
+          {c}
+        </Link>
+      ),
+    };
+  if (isNewFeed(a) && a.feed_provider) {
+    const providerId = a.feed_provider;
+    return {
+      label: "Review",
+      link: (c, cls) => (
+        <Link to="/feed-providers/$providerId" params={{ providerId }} search={{ tab: "files", show: "review" }} className={cls}>
           {c}
         </Link>
       ),
     };
   }
-  if (areaOfAlert(a) === "traffic") return { key: `alert:${a.id}`, label: "Open" };
-  if (a.feed) {
-    const id = a.feed;
-    return {
-      key: `feed:${id}`,
-      label: "Open feed",
-      link: (c, cls) => (
-        <Link to="/feeds/$feedId" params={{ feedId: id }} className={cls}>
-          {c}
-        </Link>
-      ),
-    };
-  }
-  if (a.bundle) {
-    const id = a.bundle;
-    return {
-      key: `bundle:${id}`,
-      label: "Open bundle",
-      link: (c, cls) => (
-        <Link to="/bundles/$bundleId" params={{ bundleId: id }} className={cls}>
-          {c}
-        </Link>
-      ),
-    };
-  }
-  if (a.feed_provider) {
-    const id = a.feed_provider;
-    return {
-      key: `provider:${id}`,
-      label: "Open provider",
-      link: (c, cls) => (
-        <Link to="/feed-providers/$providerId" params={{ providerId: id }} className={cls}>
-          {c}
-        </Link>
-      ),
-    };
-  }
-  if (a.edge) {
-    const id = a.edge;
-    return {
-      key: `edge:${id}`,
-      label: "Open edge",
-      link: (c, cls) => (
-        <Link to="/edges/$edgeId" params={{ edgeId: id }} className={cls}>
-          {c}
-        </Link>
-      ),
-    };
-  }
-  return { key: `alert:${a.id}`, label: "Open" };
+  // The filter of what they share, as they are grouped: the bundle, or the edge when that is all they name.
+  const about = a.feed ? {} : a.bundle ? { bundle: a.bundle } : a.edge && !a.feed_provider ? { edge: a.edge } : {};
+  return {
+    label: `Open ${count} alerts`,
+    link: (c, cls) => (
+      <Link to="/alerts" search={{ ...kindSearch(a.kind, areaOfAlert(a)), ...about }} className={cls}>
+        {c}
+      </Link>
+    ),
+  };
 }
 
 const TONE_ORDER = { critical: 0, attention: 1, info: 2 } as const;
@@ -259,7 +241,7 @@ export function attentionFromAlerts(alerts: Alert[]): AttentionItem[] {
   for (const a of alerts) {
     if (a.state !== "open") continue;
     if (a.severity === "info" && a.kind !== "feed_added") continue;
-    const key = `${a.kind}:${subject(a).key}`;
+    const key = `${a.kind}:${subjectKey(a)}`;
     const g = groups.get(key);
     if (!g) groups.set(key, { first: a, count: 1, since: a.first_seen, worst: a.severity });
     else {
@@ -271,13 +253,11 @@ export function attentionFromAlerts(alerts: Alert[]): AttentionItem[] {
   const items: AttentionItem[] = [];
   for (const [key, g] of groups) {
     const a = g.first;
-    const s = subject(a);
     const area = areaOfAlert(a);
     const grouped = isNewFeed(a);
     const skipped = a.kind === "feed_added" && !a.feed;
     const e = skipped ? SKIPPED_PAST_CAP : alertEffect(a.kind, area, a.details);
     const files = skipped ? skippedCount(a) : null;
-    const alertId = String(a.id);
     items.push({
       id: key,
       area,
@@ -291,16 +271,7 @@ export function attentionFromAlerts(alerts: Alert[]): AttentionItem[] {
       next: e.next,
       since: g.since,
       count: grouped ? undefined : g.count,
-      action: {
-        label: s.label,
-        link:
-          s.link ??
-          ((c, cls) => (
-            <Link to="/alerts/$alertId" params={{ alertId }} className={cls}>
-              {c}
-            </Link>
-          )),
-      },
+      action: itemAction(a, g.count),
     });
   }
   return items.sort(byUrgency);

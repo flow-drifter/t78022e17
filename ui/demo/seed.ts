@@ -411,11 +411,12 @@ export function seed(fixtures: Fixtures, now = Date.now(), consoleIcon?: string)
       last_seen: iso(now - Math.floor(agoMs / 3)),
       count: 1,
       state: "open",
+      resolved_by_hand: false,
       ...a,
     }) as Alert;
   const alerts = [
     alert({ kind: "edge_offline", severity: "critical", title: "Edge Cabin is offline", edge: "e-cabin" }, 3 * HOUR + 10 * MIN),
-    alert({ kind: "feed_held", severity: "warning", title: "An update of HaGeZi Pro is held: it would remove 38% of its entries", feed: "hagezi-pro", feed_provider: "hagezi" }, 2 * HOUR),
+    alert({ kind: "feed_held", severity: "warning", title: "An update of HaGeZi Pro is held: it would remove 38% of its entries", feed: "hagezi-pro", feed_provider: "hagezi", details: { run: 12, status: "held", gate: "change_ratio" } }, 2 * HOUR),
     alert({ kind: "category_blocked", severity: "warning", title: "living-room-tv was blocked from malware-c2.example.org by a feed its profile alerts on", edge: "e-home", count: 4 }, 40 * MIN),
     alert({ kind: "feed_added", severity: "info", title: "New feed from HaGeZi: adblock/ultimate.txt", feed_provider: "hagezi", feed: "hagezi-ultimate" }, 9 * HOUR),
     alert({ kind: "feed_added", severity: "info", title: "New feed from HaGeZi: adblock/fake.txt", feed_provider: "hagezi", feed: "hagezi-fake" }, 9 * HOUR),

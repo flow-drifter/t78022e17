@@ -5,7 +5,7 @@ import { assignmentReason } from "@/features/unifi/reasons";
 import * as React from "react";
 import { Link, useNavigate, useParams } from "@tanstack/react-router";
 import { useQuery } from "@tanstack/react-query";
-import { CheckIcon, Trash2Icon } from "lucide-react";
+import { CheckIcon, Trash2Icon, Undo2Icon } from "lucide-react";
 import { Confirm } from "@/components/patterns/confirm";
 import { OutcomeNote, useOutcome } from "@/components/patterns/outcome";
 import { Facts, PageHeader, Panel } from "@/components/patterns/page";
@@ -23,6 +23,7 @@ import { formatNumber, formatTime } from "@/lib/format";
 import { ALERT_AREA } from "@/lib/terms";
 import { useEvidence } from "./evidence-data";
 import { EvidencePanel, WireExamples } from "./evidence";
+import { FixPanel } from "./fix";
 import { leaveNote } from "./flash";
 import { BlockedBy, ColdShare, NetworkCoverage, PublicSuffixes, TlsVersionRefused } from "./findings";
 import { areaOfAlert, detailsOf, keepsEvidence, num, originOf, text, useKindCatalogue } from "./kinds";
@@ -43,6 +44,7 @@ const CHANGE: Record<string, string> = {
   repeated: "Raised again",
   reopened: "Raised again, after it was resolved",
   resolved: "Resolved",
+  reopened_by_hand: "Reopened by hand",
   reclassified: "Severity changed",
   condition_appeared: "The edge reported the condition",
   condition_cleared: "The edge reported the condition gone",
@@ -213,9 +215,14 @@ export function AlertDetailPage() {
   const evidence = useEvidence(alertId, keeps);
   const { outcome, run, clear, busy } = useOutcome();
   const resolve = useAlertMutation(() => unwrap(client.POST("/api/ui/v1/alerts/{id}/resolve", { params: { path: { id } } })));
+  const reopen = useAlertMutation(() => unwrap(client.POST("/api/ui/v1/alerts/{id}/reopen", { params: { path: { id } } })));
   const del = useAlertMutation(() => unwrap(client.DELETE("/api/ui/v1/alerts/{id}", { params: { path: { id } } })));
   const [note, setNoteState] = React.useState<{ text: string; at: number } | null>(null);
   const setNote = (text: string | null) => setNoteState(text === null ? null : { text, at: Date.now() });
+  const acted = (text: string) => {
+    clear();
+    setNote(text);
+  };
   if (q.data === undefined || kind === undefined) return q.error ? <ErrorState error={q.error} onRetry={() => void q.refetch()} /> : <LoadingState rows={8} />;
   const { alert: a, history } = q.data;
   const details = detailsOf(a);
@@ -223,6 +230,7 @@ export function AlertDetailPage() {
   const origin = originOf(a);
   const effect = alertEffect(a.kind, area, a.details);
   const domain = text(details.domain) ?? text(details.name);
+  const blockedName = a.kind === "category_blocked" ? (text(details.name) ?? text(details.domain)) : null;
   const flushProvider = a.kind === "lookup_self_test_failed" && details.flush ? text(details.provider) : null;
   return (
     <div className="space-y-4">
@@ -250,10 +258,15 @@ export function AlertDetailPage() {
                 action="block"
                 name={domain}
                 label="Add to manual block feed"
-                onDone={(t) => {
-                  clear();
-                  setNote(t);
-                }}
+                onDone={acted}
+              />
+            )}
+            {blockedName && (
+              <NameRuleButton
+                size="default"
+                action="allow"
+                name={blockedName}
+                onDone={acted}
               />
             )}
             {flushProvider && <FlushVerdicts provider={flushProvider} onRun={run} />}
@@ -266,6 +279,15 @@ export function AlertDetailPage() {
                 }
               >
                 <CheckIcon /> Resolve
+              </Button>
+            )}
+            {a.resolved_by_hand && (
+              <Button
+                variant="outline"
+                disabled={busy}
+                onClick={() => void run({ doing: "Reopening the alert…", done: "Reopened. It counts as open again.", failed: "The alert was not reopened" }, () => reopen.mutateAsync(undefined))}
+              >
+                <Undo2Icon /> Reopen
               </Button>
             )}
             <Confirm
@@ -323,6 +345,8 @@ export function AlertDetailPage() {
         </div>
       </Panel>
 
+      {/* Once core saw the cause clear there is nothing left to correct; one resolved by hand may still have its cause. */}
+      {(a.state === "open" || a.resolved_by_hand) && <FixPanel alert={a} kind={kindView} onActed={acted} />}
       {area === "traffic" && <Request alert={a} />}
       {a.kind === "category_blocked" && <BlockedBy details={details} />}
       {a.kind === "bundle_cold_share" && <ColdShare details={details} />}
