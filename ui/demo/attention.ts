@@ -53,7 +53,7 @@ function watched(edges: EdgeView[], now: number): Schemas["WatchedCondition"][] 
   return edges.flatMap((e) => {
     const since = Date.parse(e.status?.last_seen ?? e.created_at ?? "");
     const at = since + OFFLINE_AFTER_S * 1000;
-    if (e.status?.online || !(at > now)) return [];
+    if (e.status?.online || Number.isNaN(at) || at <= now) return [];
     const edge = e.id ?? "";
     return [{ key: `edge_offline:${edge}`, alert_kind: "edge_offline", edge, condition_key: null, since: iso(since), alert_after_s: OFFLINE_AFTER_S, alert_at: iso(at) }];
   });
@@ -71,7 +71,7 @@ export function attention(alerts: Alert[], items: <T>(path: string) => T[], now:
       config_errors: errors,
       config_warnings: issues.length - errors,
       edges_pending: pending.length,
-      edges_pending_since: pending.map((p) => p.first_seen).sort()[0] ?? null,
+      edges_pending_since: pending.map((p) => p.first_seen).sort((a, b) => a.localeCompare(b))[0] ?? null,
       secrets_empty: items<{ has_value: boolean }>("/secrets").filter((x) => !x.has_value).length,
       clock_synced: true,
     },

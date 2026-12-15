@@ -232,7 +232,10 @@ function profile(template: ProfileDef, over: Partial<ProfileDef>): ProfileDef {
 }
 
 /** When core last heard from an edge: null for one that never connected. */
-export const lastSeenOf = (e: DemoEdge, now = Date.now()): string | null => (e.online ? iso(now - 15_000) : e.lastSeen ? iso(e.lastSeen) : null);
+export function lastSeenOf(e: DemoEdge, now = Date.now()): string | null {
+  if (e.online) return iso(now - 15_000);
+  return e.lastSeen ? iso(e.lastSeen) : null;
+}
 
 /** How many DNS entries a feed's applied update has: each provider feed the same, each manual list the captured file's two. */
 export const feedEntries = (f: FeedDef): number => (f.provider ? 184_000 : 2);

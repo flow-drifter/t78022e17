@@ -378,9 +378,19 @@ function withEffects(s: DemoState, path: string, before: DemoState["config"], a:
   return { ...a, body: { ...(a.body as object), effects } };
 }
 
+/** What `deviceAnswers` reads: the client entries, the default profile and, where an answer lists them, the seen devices. */
+function configLookup(clients: ClientDef[], defaultProfile: string | null, devices: SeenDevice[] = []) {
+  const answers = new Map<string, unknown>([
+    ["/clients", { items: clients }],
+    ["/settings", { settings: { default_profile: defaultProfile } }],
+    ["/devices", { items: devices }],
+  ]);
+  return (path: string) => answers.get(path);
+}
+
 /** The seen devices with the profile the clients and the default profile give each (`configured`, A-4). */
 function seenDevices(s: DemoState, clients = s.clients, defaultProfile = s.defaultProfile): SeenDevice[] {
-  const lookup = (p: string): unknown => (p === "/clients" ? { items: clients } : p === "/settings" ? { settings: { default_profile: defaultProfile } } : undefined);
+  const lookup = configLookup(clients, defaultProfile);
   // An edge with its own controller is integrated.
   return s.devices.map((d) =>
     d.edge && s.unifi.controllers[d.edge] ? { ...d, client: null, configured: { reason: "unifi_assignment" } } : { ...d, configured: configuredFor(d, lookup) },
@@ -418,7 +428,7 @@ function impact(s: DemoState, change: components["schemas"]["ImpactBody"], now: 
     clients = after;
   } else if (change.kind === "settings" && change.op === "put" && patch.default_profile !== undefined) defaultProfile = patch.default_profile;
   else return null;
-  const profiles = defaultProfile === s.defaultProfile ? [] : [s.defaultProfile, defaultProfile].filter((p) => p !== null).sort();
+  const profiles = defaultProfile === s.defaultProfile ? [] : [s.defaultProfile, defaultProfile].filter((p) => p !== null).sort((a, b) => a.localeCompare(b));
   const edited = change.kind === "client" ? [change.id, patch.name] : [];
   const seen = new Set(s.logs.filter((r) => profiles.includes(r.profile ?? "") && Date.parse(r.ts) >= now - IMPACT_WINDOW_S * 1000).map((r) => r.device ?? r.source_addr));
   const after = new Map(seenDevices(s, clients, defaultProfile).map((d) => [d.key, d.configured]));
@@ -433,7 +443,7 @@ function impact(s: DemoState, change: components["schemas"]["ImpactBody"], now: 
     issues: [],
     affected: {
       profiles,
-      clients: [...new Set([...s.clients, ...clients].filter((c) => edited.includes(c.name) || profiles.includes(c.profile ?? "")).map((c) => c.name ?? ""))].sort(),
+      clients: [...new Set([...s.clients, ...clients].filter((c) => edited.includes(c.name) || profiles.includes(c.profile ?? "")).map((c) => c.name ?? ""))].sort((a, b) => a.localeCompare(b)),
       devices_seen: profiles.length > 0 ? { count: seen.size, window_s: IMPACT_WINDOW_S, complete: true } : null,
       devices_changed: { items, window_s: IMPACT_WINDOW_S, complete: true },
       edges: s.edges.map((e) => e.def.id),
@@ -503,7 +513,7 @@ function rest(s: DemoState, method: string, rawPath: string, q: URLSearchParams,
       return c ? ok(c) : notFound("client");
     }
     // What each device gets is core's (`configured`, a device's protection, a profile's reach: A-4).
-    const lookup = (p: string): unknown => (p === "/clients" ? { items: s.clients } : p === "/settings" ? { settings: { default_profile: s.defaultProfile } } : p === "/devices" ? { items: seenDevices(s) } : undefined);
+    const lookup = configLookup(s.clients, s.defaultProfile, seenDevices(s));
     if (path === "/devices") {
       const items = seenDevices(s);
       return ok({ items, total: items.length, complete: true, next_cursor: null });
