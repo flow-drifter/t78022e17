@@ -97,10 +97,10 @@ describe("UniFi assignments", () => {
     expect(router.state.location.search).toMatchObject({ edge: "south", q: "lab" });
   });
 
-  it("says when the device at a path is not reported", async () => {
+  it("says when the device at a path is not listed", async () => {
     inventory(false);
     renderApp(`/client-devices/${scope.edge}/02:00:00:00:00:99`);
-    expect(await screen.findByText("Device not reported", {}, T)).toBeVisible();
+    expect(await screen.findByText("Device not listed", {}, T)).toBeVisible();
   });
 
   it("discards a draft when a replacement controller reuses the client and site", async () => {

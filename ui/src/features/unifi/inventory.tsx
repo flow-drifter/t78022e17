@@ -179,8 +179,9 @@ function Inventory({ infrastructure }: { infrastructure: boolean }) {
   const current = devices.data?.find((d) => keyOf(d) === record);
   if (current) return <DeviceEditor key={keyOf(current)} d={current} names={names} title={title} close={() => show()}
     peers={devices.data ?? []} selectPeer={show} />;
-  if (record && devices.data) return <EditorPage title={mac ?? ""} back={title} close={() => show()} description={<EdgeName edge={edgeId ?? ""} />}>
-    <Empty title="Device not reported">The controller of this edge does not report this device now.</Empty>
+  // A failed refresh falls through to the list, which shows the error and a retry.
+  if (record && devices.isSuccess) return <EditorPage title={mac ?? ""} back={title} close={() => show()} description={<EdgeName edge={edgeId ?? ""} />}>
+    <Empty title="Device not listed">This edge lists no device with this MAC.</Empty>
   </EditorPage>;
   return (
     <div className="space-y-4">
