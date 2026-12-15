@@ -1,11 +1,15 @@
-//! The UniFi integration (#729): what the designated edge reads from the controller and sends to
-//! core ([`Inventory`]), the assignment core issues each integrated edge ([`Assignment`] with its
-//! [`AssignmentLease`]), and the controller writes core asks the designated edge to make
-//! ([`ControllerWrite`], answered by [`WriteResult`]).
+//! The UniFi integration (#729): what an integrated edge reads from its own controller and sends
+//! to core ([`Inventory`]), the assignment core issues it ([`Assignment`] with its
+//! [`AssignmentLease`]), and the controller writes core asks it to make ([`ControllerWrite`],
+//! answered by [`WriteResult`]).
+//!
+//! Each integrated edge has its own controller, which has a single site (a UniFi gateway's
+//! built-in Network application): a controller listing more than one site is refused
+//! ([`MULTI_SITE`]).
 //!
 //! Ownership: UniFi owns membership, names and network boundaries; Picket owns the profile each
 //! network, client group and device tag maps to (core's bindings) and the DNS decision. Only the
-//! designated edge talks to the controller; nothing on the DNS path does.
+//! edge's controller worker talks to the controller; nothing on the DNS path does.
 //!
 //! An assignment is complete or it isn't used: core builds one only from a complete controller
 //! read, and an edge applies it whole. Its lease ends `max_age` after that read
@@ -29,8 +33,9 @@ pub fn profile_object_name(profile: &str) -> String {
     format!("{PROFILE_OBJECT_PREFIX}{profile}")
 }
 
-/// Most sites one inventory carries.
-pub const MAX_SITES: usize = 32;
+/// The error code of a read of a controller that lists more than one site: only single-site
+/// controllers are supported.
+pub const MULTI_SITE: &str = "multi_site_unsupported";
 /// Most networks per site.
 pub const MAX_SITE_NETWORKS: usize = 256;
 /// Most clients per site (active and known, including offline group members).
@@ -63,15 +68,15 @@ pub const DEFAULT_REFRESH_S: u32 = 300;
 pub const RETRY_S: u32 = 10;
 
 // ---------------------------------------------------------------------------------------------
-// The controller, as the designated edge reaches it (`EdgeConfig.unifi.controller`)
+// The controller, as its edge reaches it (`EdgeConfig.unifi.controller`)
 
-/// The controller the designated edge reads and writes. Rendered only into that edge's config, so
+/// The controller an integrated edge reads and writes. Rendered only into that edge's config, so
 /// the API key's secret reaches only its envelope.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(default)]
 pub struct ControllerConfig {
-    /// The controller's generation: a new one each time the console, its key, its trust or the
-    /// designated edge changes. Opaque, compared for equality only. A read carries the generation
+    /// The controller's generation: a new one each time the console, its key or its trust
+    /// changes. Opaque, compared for equality only. A read carries the generation
     /// it was made under ([`Inventory::generation`]) and a write the one it was asked under
     /// ([`ControllerWrite::generation`]): neither crosses into another.
     pub generation: String,
@@ -101,12 +106,10 @@ pub struct ControllerConfig {
     pub writes: bool,
     /// Periodic reconciliation in seconds, whether or not a hint arrived.
     pub refresh_s: u32,
-    /// The site ids to read (every integrated edge's site); empty reads none.
-    pub sites: Vec<String>,
 }
 
 // ---------------------------------------------------------------------------------------------
-// Inventory: designated edge → core (`POST /v1/unifi/inventory`)
+// Inventory: integrated edge → core (`POST /v1/unifi/inventory`)
 
 /// The role the controller grants the API key, read from the site list.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
@@ -133,7 +136,7 @@ pub struct Capabilities {
     pub port_history: bool,
     /// The NAT rule endpoint is readable.
     pub nat: bool,
-    /// The key's role on the sites read.
+    /// The key's role on the site read.
     pub role: Role,
     /// Writes are enabled in Picket and the role permits them.
     pub writes: bool,
@@ -146,6 +149,7 @@ pub struct ControllerError {
     /// `unreachable`, `timeout`, `tls_untrusted`, `unauthorized` (401), `forbidden` (403),
     /// `not_found`, `incompatible` (an endpoint answered something this release can't read),
     /// `truncated` (a list over its bound), `no_secret` (the API key isn't available),
+    /// `multi_site_unsupported` (the controller lists more than one site),
     /// `writes_disabled`, `read_only`, `invalid`, `mismatch` (a write's read-back differs),
     /// `http_<status>`.
     pub code: String,
@@ -178,14 +182,16 @@ pub struct Inventory {
     #[serde(with = "crate::time::micros")]
     #[schemars(with = "String")]
     pub observed_at: Timestamp,
-    /// Every required list of every site in `sites` was read in full. Core builds assignments
+    /// Every required list of the controller's site was read in full. Core builds assignments
     /// only from complete reads; an incomplete one updates status alone.
     pub complete: bool,
     /// The Network application's version, when reported.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub version: Option<String>,
     pub capabilities: Capabilities,
-    pub sites: Vec<SiteInventory>,
+    /// The controller's one site; set in every complete read.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub site: Option<SiteInventory>,
     /// Why the read is incomplete.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<ControllerError>,
@@ -196,9 +202,9 @@ pub struct Inventory {
 #[serde(default)]
 pub struct InventoryAck {
     pub read_id: String,
-    /// The sites whose snapshot the read replaced: none for an incomplete read, a read core
-    /// already had, or sites whose snapshot is as new already.
-    pub stored: Vec<String>,
+    /// The read replaced the edge's snapshot: not for an incomplete read, a read core already
+    /// had, or when the snapshot is as new already.
+    pub stored: bool,
 }
 
 /// One site's lists.
@@ -427,7 +433,7 @@ pub struct AssignmentLease {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Controller writes: core → designated edge (manifest requests), answered in `applied`
+// Controller writes: core → integrated edge (manifest requests), answered in `applied`
 
 /// Client group or device tag.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
@@ -464,7 +470,7 @@ pub enum WriteOp {
     CreateGroup { kind: GroupKind, name: String },
 }
 
-/// What core lets the designated edge do to its controller now (`requests.controller_authority`).
+/// What core lets an integrated edge do to its controller now (`requests.controller_authority`).
 /// It travels with the requests, apart from the config: a config core holds back, or one the
 /// edge fails to activate, keeps the controller it names, but never the right to write to it.
 /// The edge writes only while this names the generation of the config it runs, with `writes`
@@ -477,7 +483,7 @@ pub struct ControllerAuthority {
     pub writes: bool,
 }
 
-/// A write core asks the designated edge to make. The id is the idempotency key: the edge makes
+/// A write core asks an integrated edge to make on its controller. The id is the idempotency key: the edge makes
 /// each once and reports it in `applied.controller_writes` until the manifest drops it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct ControllerWrite {
@@ -517,13 +523,13 @@ pub struct WriteResult {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Topology: designated edge → core (`POST /v1/unifi/topology`)
+// Topology: integrated edge → core (`POST /v1/unifi/topology`)
 
 /// Most events one topology batch carries.
 pub const MAX_TOPOLOGY_EVENTS: usize = 16_384;
 /// Most gaps one batch reports.
 pub const MAX_TOPOLOGY_GAPS: usize = 64;
-/// How far back the designated edge reads the controller's history: the usual query-log window.
+/// How far back an integrated edge reads the controller's history: the usual query-log window.
 /// A longer interruption leaves an explicit gap.
 pub const TOPOLOGY_BACKFILL_MS: i64 = 72 * 3_600_000;
 /// How far each history read reaches back before the last one it delivered, so an event the
@@ -885,7 +891,7 @@ fn bound(what: &str, n: usize, max: usize) -> Result<(), String> {
 }
 
 impl Inventory {
-    /// Checks the read against this release's bounds and formats: what the designated edge may
+    /// Checks the read against this release's bounds and formats: what an integrated edge may
     /// send and core accepts. An error names the first problem.
     pub fn check(&self) -> Result<(), String> {
         id("read_id", &self.read_id)?;
@@ -902,16 +908,14 @@ impl Inventory {
                 return Err("error.detail: over 1024 bytes".into());
             }
         }
-        bound("sites", self.sites.len(), MAX_SITES)?;
         if !self.complete && self.error.is_none() {
             return Err("error: an incomplete read says why".into());
         }
-        let mut sites = std::collections::BTreeSet::new();
-        for s in &self.sites {
+        if self.complete && self.site.is_none() {
+            return Err("site: a complete read holds the controller's site".into());
+        }
+        if let Some(s) = &self.site {
             id("site.id", &s.id)?;
-            if !sites.insert(s.id.as_str()) {
-                return Err(format!("site {:?} is listed twice", s.id));
-            }
             self.check_site(s)?;
             check_members(s)?;
             check_memberships(s)?;
@@ -1563,7 +1567,7 @@ mod tests {
                 groups: true,
                 ..Capabilities::default()
             },
-            sites: vec![SiteInventory {
+            site: Some(SiteInventory {
                 id: "s1".into(),
                 networks: vec![Network {
                     id: "n1".into(),
@@ -1581,32 +1585,37 @@ mod tests {
                     members: vec!["aa:bb:cc:dd:ee:01".into()],
                 }],
                 ..SiteInventory::default()
-            }],
+            }),
             ..Inventory::default()
         };
         assert_eq!(i.check(), Ok(()));
+        fn site(i: &mut Inventory) -> &mut SiteInventory {
+            i.site.as_mut().unwrap()
+        }
         // Both sides of a membership agree, or the read is refused: a stale side never adds
         // a membership the other removed.
         let mut stale = i.clone();
-        stale.sites[0].groups[0].members.clear();
+        site(&mut stale).groups[0].members.clear();
         assert!(
             stale.check().unwrap_err().contains("disagree"),
             "{:?}",
             stale.check()
         );
         let mut stale = i.clone();
-        stale.sites[0].clients[0].groups.clear();
+        site(&mut stale).clients[0].groups.clear();
         assert!(stale.check().unwrap_err().contains("disagree"));
         let mut orphan = i.clone();
-        orphan.sites[0].groups[0].members.push("aa:bb:cc:dd:ee:09".into());
+        site(&mut orphan).groups[0]
+            .members
+            .push("aa:bb:cc:dd:ee:09".into());
         assert!(orphan.check().is_err(), "a member that isn't a client");
         let mut dup = i.clone();
-        let n = dup.sites[0].networks[0].clone();
-        dup.sites[0].networks.push(n);
+        let n = site(&mut dup).networks[0].clone();
+        site(&mut dup).networks.push(n);
         assert!(dup.check().unwrap_err().contains("twice"));
         let mut dup = i.clone();
-        let c = dup.sites[0].clients[0].clone();
-        dup.sites[0].clients.push(c);
+        let c = site(&mut dup).clients[0].clone();
+        site(&mut dup).clients.push(c);
         assert!(dup.check().unwrap_err().contains("twice"));
         let mut no_groups = i.clone();
         no_groups.capabilities.groups = false;
@@ -1617,13 +1626,13 @@ mod tests {
         let mut silent = i.clone();
         silent.complete = false;
         assert!(silent.check().is_err(), "an incomplete read says why");
-        i.sites[0].groups[0].members.push("AA:BB:CC:DD:EE:02".into());
+        let mut siteless = i.clone();
+        siteless.site = None;
+        assert!(siteless.check().is_err(), "a complete read holds the site");
+        site(&mut i).groups[0].members.push("AA:BB:CC:DD:EE:02".into());
         assert!(i.check().unwrap_err().contains("MAC"));
-        i.sites[0].groups[0].members.pop();
-        i.sites.push(i.sites[0].clone());
-        assert!(i.check().unwrap_err().contains("twice"));
-        i.sites.pop();
-        i.sites[0].networks[0].subnets[0] = "nope".into();
+        site(&mut i).groups[0].members.pop();
+        site(&mut i).networks[0].subnets[0] = "nope".into();
         assert!(i.check().is_err());
     }
 
@@ -1650,13 +1659,14 @@ mod tests {
     fn inventory_parses_with_defaults() {
         let i: Inventory = serde_json::from_str(
             r#"{"read_id":"r1","started_at":"2026-12-13T10:00:00.000000Z","observed_at":"2026-12-13T10:00:01.000000Z",
-                "complete":true,"sites":[{"id":"s1","name":"default","networks":[{"id":"n1","vlan":10}],
-                "devices":[{"mac":"aa:bb:cc:dd:ee:01","type":"udm","adoption":"adopted"}]}],"future":1}"#,
+                "complete":true,"site":{"id":"s1","name":"default","networks":[{"id":"n1","vlan":10}],
+                "devices":[{"mac":"aa:bb:cc:dd:ee:01","type":"udm","adoption":"adopted"}]},"future":1}"#,
         )
         .unwrap();
         assert!(i.complete);
-        assert_eq!(i.sites[0].networks[0].vlan, Some(10));
-        assert_eq!(i.sites[0].devices[0].adoption, Adoption::Adopted);
+        let site = i.site.as_ref().unwrap();
+        assert_eq!(site.networks[0].vlan, Some(10));
+        assert_eq!(site.devices[0].adoption, Adoption::Adopted);
         assert_eq!(i.capabilities.role, Role::Unknown);
     }
 }

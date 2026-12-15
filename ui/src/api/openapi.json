@@ -1289,7 +1289,7 @@
           },
           {
             "const": "missing",
-            "description": "None to issue: no controller, or no complete read of the edge's site.",
+            "description": "None to issue: no complete read of the edge's controller yet.",
             "type": "string"
           }
         ]
@@ -1515,7 +1515,7 @@
             ]
           },
           "edge": {
-            "description": "The integrated edge that owns it; the object is of its site.",
+            "description": "The integrated edge that owns it; the object is of its controller.",
             "type": "string"
           },
           "generation": {
@@ -1539,15 +1539,10 @@
           },
           "profile": {
             "type": "string"
-          },
-          "site": {
-            "description": "Site that supplied the object.",
-            "type": "string"
           }
         },
         "required": [
           "generation",
-          "site",
           "edge",
           "kind",
           "object",
@@ -1573,18 +1568,13 @@
             "type": "string"
           },
           {
-            "const": "site_mismatch",
-            "description": "The edge serves another site now (or none).",
-            "type": "string"
-          },
-          {
             "const": "no_snapshot",
-            "description": "No complete read of the site yet.",
+            "description": "No complete read of the edge's controller yet.",
             "type": "string"
           },
           {
             "const": "object_missing",
-            "description": "The site's last complete read doesn't hold the object (deleted, or replaced by another\nobject, even one of the same name: never bound automatically).",
+            "description": "The edge's last complete read doesn't hold the object (deleted, or replaced by another\nobject, even one of the same name: never bound automatically).",
             "type": "string"
           },
           {
@@ -1626,15 +1616,10 @@
           },
           "profile": {
             "type": "string"
-          },
-          "site": {
-            "description": "Site that supplied the object.",
-            "type": "string"
           }
         },
         "required": [
           "generation",
-          "site",
           "profile"
         ],
         "type": "object"
@@ -1657,7 +1642,7 @@
             ]
           },
           "edge": {
-            "description": "The edge that owns it.",
+            "description": "The integrated edge that owns it; the object is of its controller.",
             "type": "string"
           },
           "id": {
@@ -1671,7 +1656,7 @@
             "type": "boolean"
           },
           "name": {
-            "description": "The object's name in the site's snapshot now.",
+            "description": "The object's name in the edge's snapshot now.",
             "type": [
               "string",
               "null"
@@ -1692,9 +1677,6 @@
             "description": "The name differs from the one it had when bound (the binding holds).",
             "type": "boolean"
           },
-          "site": {
-            "type": "string"
-          },
           "state": {
             "$ref": "#/components/schemas/BindingState"
           },
@@ -1705,7 +1687,6 @@
         "required": [
           "id",
           "edge",
-          "site",
           "kind",
           "object",
           "profile",
@@ -2603,7 +2584,7 @@
           "role": {
             "$ref": "#/components/schemas/Role2",
             "default": "unknown",
-            "description": "The key's role on the sites read."
+            "description": "The key's role on the site read."
           },
           "tags": {
             "default": false,
@@ -2999,15 +2980,19 @@
         "type": "object"
       },
       "ClientView": {
-        "description": "A client of a site.",
+        "description": "A client of an edge's controller.",
         "properties": {
           "active": {
             "default": false,
             "description": "In the active list at the read.",
             "type": "boolean"
           },
+          "edge": {
+            "description": "The integrated edge whose controller reported it.",
+            "type": "string"
+          },
           "effective": {
-            "description": "What it gets on each edge serving the site, on the network the controller places it in.",
+            "description": "What it gets on the edge, on the network the controller places it in.",
             "items": {
               "$ref": "#/components/schemas/EffectiveView"
             },
@@ -3078,9 +3063,6 @@
               "null"
             ]
           },
-          "site": {
-            "type": "string"
-          },
           "uplink": {
             "$ref": "#/components/schemas/Uplink",
             "default": {}
@@ -3092,7 +3074,7 @@
         },
         "required": [
           "generation",
-          "site",
+          "edge",
           "effective"
         ],
         "type": "object"
@@ -3290,14 +3272,10 @@
       },
       "ControllerBody": {
         "additionalProperties": false,
-        "description": "`PUT unifi/controller`.",
+        "description": "`PUT unifi/controllers/{edge}`.",
         "properties": {
           "api_key_secret": {
             "description": "The name of the secret holding the API key (set with `PUT secrets/{name}`; never returned).",
-            "type": "string"
-          },
-          "edge": {
-            "description": "The designated edge: the only one that talks to the controller.",
             "type": "string"
           },
           "max_age_s": {
@@ -3337,7 +3315,7 @@
             ]
           },
           "url": {
-            "description": "`https://<host>[:port]` of the UniFi OS console.",
+            "description": "`https://<host>[:port]` of the UniFi OS console: a single-site controller, such as the\nUniFi gateway's own Network application. The edge refuses a controller that lists more\nthan one site (`multi_site_unsupported`).",
             "type": "string"
           },
           "writes": {
@@ -3347,7 +3325,6 @@
           }
         },
         "required": [
-          "edge",
           "url",
           "api_key_secret"
         ],
@@ -3358,7 +3335,7 @@
         "properties": {
           "code": {
             "default": "",
-            "description": "`unreachable`, `timeout`, `tls_untrusted`, `unauthorized` (401), `forbidden` (403),\n`not_found`, `incompatible` (an endpoint answered something this release can't read),\n`truncated` (a list over its bound), `no_secret` (the API key isn't available),\n`writes_disabled`, `read_only`, `invalid`, `mismatch` (a write's read-back differs),\n`http_<status>`.",
+            "description": "`unreachable`, `timeout`, `tls_untrusted`, `unauthorized` (401), `forbidden` (403),\n`not_found`, `incompatible` (an endpoint answered something this release can't read),\n`truncated` (a list over its bound), `no_secret` (the API key isn't available),\n`multi_site_unsupported` (the controller lists more than one site),\n`writes_disabled`, `read_only`, `invalid`, `mismatch` (a write's read-back differs),\n`http_<status>`.",
             "type": "string"
           },
           "detail": {
@@ -3370,7 +3347,7 @@
         "type": "object"
       },
       "ControllerView": {
-        "description": "The controller.",
+        "description": "An integrated edge's controller.",
         "properties": {
           "api_key_secret": {
             "type": "string"
@@ -3380,10 +3357,11 @@
             "type": "boolean"
           },
           "edge": {
+            "description": "The integrated edge: the only one that talks to this controller.",
             "type": "string"
           },
           "generation": {
-            "description": "Changes with the console, key, trust or designated edge: bindings made under another\ngeneration don't apply until confirmed again. Opaque.",
+            "description": "Changes with the console, key or trust: bindings made under another generation don't\napply until confirmed again. Opaque.",
             "type": "string"
           },
           "max_age_s": {
@@ -3401,13 +3379,6 @@
             "format": "uint32",
             "minimum": 0,
             "type": "integer"
-          },
-          "sites": {
-            "description": "The sites the designated edge reads: every integrated edge's (`unifi.site`).",
-            "items": {
-              "type": "string"
-            },
-            "type": "array"
           },
           "trust_store": {
             "type": [
@@ -3434,7 +3405,6 @@
           "writes",
           "refresh_s",
           "max_age_s",
-          "sites",
           "updated_at"
         ],
         "type": "object"
@@ -4262,6 +4232,10 @@
             "default": false,
             "type": "boolean"
           },
+          "edge": {
+            "description": "The integrated edge whose controller reported it.",
+            "type": "string"
+          },
           "effective": {
             "items": {
               "$ref": "#/components/schemas/EffectiveView"
@@ -4310,9 +4284,6 @@
             "default": "",
             "type": "string"
           },
-          "site": {
-            "type": "string"
-          },
           "tags": {
             "description": "The device tags it carries (ids).",
             "items": {
@@ -4333,7 +4304,7 @@
         },
         "required": [
           "generation",
-          "site",
+          "edge",
           "tags",
           "effective"
         ],
@@ -5512,9 +5483,6 @@
             "description": "The read behind the affected device list. Send as read_id when saving.",
             "type": "string"
           },
-          "site": {
-            "type": "string"
-          },
           "truncated": {
             "description": "More than 500 changes: the rest are left out.",
             "type": "boolean"
@@ -5523,7 +5491,6 @@
         "required": [
           "read_id",
           "edge",
-          "site",
           "changes",
           "truncated"
         ],
@@ -5645,7 +5612,7 @@
         "description": "Every edge (`\"all\"`), or the listed edge ids."
       },
       "EdgeStatus": {
-        "description": "An integrated edge.",
+        "description": "An integrated edge: its controller, its reads and snapshot, and its assignment.",
         "properties": {
           "applied": {
             "description": "The assignment the edge last reported applying, and since when.",
@@ -5667,12 +5634,38 @@
               "null"
             ]
           },
-          "designated": {
-            "description": "The designated edge.",
-            "type": "boolean"
+          "controller": {
+            "$ref": "#/components/schemas/ControllerView"
           },
           "edge": {
             "type": "string"
+          },
+          "gateway_unavailable": {
+            "description": "A known limitation of the Network release the edge's last complete read reported.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "last_complete_read": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ReadView"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "last_read": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ReadView"
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "lease_expires_at": {
             "type": [
@@ -5690,17 +5683,22 @@
             "type": "string"
           },
           "site": {
-            "type": "string"
+            "$ref": "#/components/schemas/SiteStatus"
           },
           "state": {
             "$ref": "#/components/schemas/AssignmentState"
+          },
+          "writes_enabled": {
+            "description": "Writes are enabled and the last read found the key's role permits them.",
+            "type": "boolean"
           }
         },
         "required": [
           "edge",
           "name",
+          "controller",
+          "writes_enabled",
           "site",
-          "designated",
           "state"
         ],
         "type": "object"
@@ -8189,7 +8187,7 @@
         "type": "object"
       },
       "Freshness": {
-        "description": "How old a site's snapshot is.",
+        "description": "How old an edge's snapshot is.",
         "oneOf": [
           {
             "const": "fresh",
@@ -8203,7 +8201,7 @@
           },
           {
             "const": "expired",
-            "description": "Older than `max_age_s`: its edges refuse integrated access.",
+            "description": "Older than `max_age_s`: the edge refuses integrated access.",
             "type": "string"
           },
           {
@@ -8553,6 +8551,10 @@
             },
             "type": "array"
           },
+          "edge": {
+            "description": "The integrated edge whose controller reported it.",
+            "type": "string"
+          },
           "generation": {
             "description": "Controller generation that supplied the inventory row.",
             "type": "string"
@@ -8571,14 +8573,11 @@
           },
           "name": {
             "type": "string"
-          },
-          "site": {
-            "type": "string"
           }
         },
         "required": [
           "generation",
-          "site",
+          "edge",
           "kind",
           "id",
           "name",
@@ -13455,7 +13454,7 @@
         "type": "object"
       },
       "NatResult": {
-        "description": "The designated edge's answer for one intent; core adds one per rule still to clean up.",
+        "description": "The edge's answer for one intent; core adds one per rule still to clean up.",
         "properties": {
           "at": {
             "default": 0,
@@ -13650,21 +13649,16 @@
             "type": "string"
           },
           "generation": {
-            "description": "The controller generation, as the row named it.",
+            "description": "The edge's controller generation, as the row named it.",
             "type": "string"
           },
           "policy": {
             "$ref": "#/components/schemas/NetworkPolicy",
-            "description": "The policy; `network` names the network. Every field off removes it. Any other policy is\nconfirmed by this request for the site under the generation: only so does it apply\n(sending a suspended policy again confirms it again)."
-          },
-          "site": {
-            "description": "The edge's site, as the row named it.",
-            "type": "string"
+            "description": "The policy; `network` names the network. Every field off removes it. Any other policy is\nconfirmed by this request under the generation: only so does it apply (sending a\nsuspended policy again confirms it again)."
           }
         },
         "required": [
           "edge",
-          "site",
           "generation",
           "policy"
         ],
@@ -13718,14 +13712,18 @@
         "type": "object"
       },
       "NetworkView": {
-        "description": "A network of a site.",
+        "description": "A network of an edge's controller.",
         "properties": {
           "bindings": {
-            "description": "Its bindings, on every edge serving the site.",
+            "description": "Its bindings.",
             "items": {
               "$ref": "#/components/schemas/BindingView"
             },
             "type": "array"
+          },
+          "edge": {
+            "description": "The integrated edge whose controller reported it.",
+            "type": "string"
           },
           "enabled": {
             "default": false,
@@ -13753,9 +13751,6 @@
             "description": "`corporate`, `guest`, `vlan-only`, `remote-user-vpn`, `site-vpn`, `wan`, …",
             "type": "string"
           },
-          "site": {
-            "type": "string"
-          },
           "subnets": {
             "default": [],
             "description": "The network's gateway address with its prefix (`192.168.1.1/24`), IPv4 then IPv6.",
@@ -13777,7 +13772,7 @@
         },
         "required": [
           "generation",
-          "site",
+          "edge",
           "bindings"
         ],
         "type": "object"
@@ -14781,21 +14776,21 @@
             "type": "boolean"
           },
           "generation": {
-            "description": "The controller generation in force (a `PUT` must name it); none without a controller.",
+            "description": "The edge's controller generation in force (a `PUT` must name it); none without a\ncontroller.",
             "type": [
               "string",
               "null"
             ]
           },
           "name": {
-            "description": "Its name in the site's latest read; none when the read doesn't have it.",
+            "description": "Its name in the edge's latest read; none when the read doesn't have it.",
             "type": [
               "string",
               "null"
             ]
           },
           "nat": {
-            "description": "Per family, the designated edge's result for the intent under the generation in force;\nand one `cleanup_pending` result per rule Picket created that is still to be removed, or\ncan't be proven gone (`marker` dismisses it).",
+            "description": "Per family, the edge's result for the intent under its controller generation in force;\nand one `cleanup_pending` result per rule Picket created that is still to be removed, or\ncan't be proven gone (`marker` dismisses it).",
             "items": {
               "$ref": "#/components/schemas/NatResult"
             },
@@ -14820,9 +14815,6 @@
               "null"
             ]
           },
-          "site": {
-            "type": "string"
-          },
           "status": {
             "anyOf": [
               {
@@ -14832,7 +14824,7 @@
                 "type": "null"
               }
             ],
-            "description": "What the edge last reported of it under the controller generation in force, while that\nreport is of the policy as it applies now (`policy`, or every field off while\nsuspended); none before then, or when its report is of another generation."
+            "description": "What the edge last reported of it under its controller generation in force, while that\nreport is of the policy as it applies now (`policy`, or every field off while\nsuspended); none before then, or when its report is of another generation."
           },
           "status_at": {
             "description": "When that report arrived.",
@@ -14842,7 +14834,7 @@
             ]
           },
           "suspended": {
-            "description": "Why the policy doesn't apply now, when it doesn't: it wasn't confirmed through\n`PUT unifi/network-policies` as it is, for the edge's site, under the controller\ngeneration in force. The edge applies it off and Picket's rules stay as they are until\na `PUT` of the policy confirms it again.",
+            "description": "Why the policy doesn't apply now, when it doesn't: it wasn't confirmed through\n`PUT unifi/network-policies` as it is, under the edge's controller generation in force. The edge applies it off and Picket's rules stay as they are until\na `PUT` of the policy confirms it again.",
             "type": [
               "string",
               "null"
@@ -14851,7 +14843,6 @@
         },
         "required": [
           "edge",
-          "site",
           "network",
           "policy",
           "nat",
@@ -17321,7 +17312,7 @@
             "$ref": "#/components/schemas/Capabilities"
           },
           "complete": {
-            "description": "Every list of every site was read in full.",
+            "description": "Every list of the controller's site was read in full.",
             "type": "boolean"
           },
           "edge": {
@@ -17336,7 +17327,8 @@
               {
                 "type": "null"
               }
-            ]
+            ],
+            "description": "Why it is incomplete; `multi_site_unsupported` for a controller with more than one site."
           },
           "observed_at": {
             "description": "When it completed (never later than `received_at`).",
@@ -17613,7 +17605,7 @@
           },
           {
             "const": "check",
-            "description": "Verified, read-only: the edge proves coverage from the gateway's nat table and the\ndesignated edge reports matching or conflicting controller rules. Nothing is written.",
+            "description": "Verified, read-only: the edge proves coverage from the gateway's nat table and reports\nmatching or conflicting controller rules. Nothing is written.",
             "type": "string"
           },
           {
@@ -20940,7 +20932,7 @@
         "type": "object"
       },
       "SiteStatus": {
-        "description": "A site an integrated edge serves, or a snapshot core keeps.",
+        "description": "The site an edge's snapshot is of.",
         "properties": {
           "age_s": {
             "format": "uint64",
@@ -20956,13 +20948,6 @@
               "null"
             ]
           },
-          "edges": {
-            "description": "The integrated edges serving it.",
-            "items": {
-              "type": "string"
-            },
-            "type": "array"
-          },
           "expires_at": {
             "description": "When assignments resting on it stop granting access.",
             "type": [
@@ -20974,7 +20959,11 @@
             "$ref": "#/components/schemas/Freshness"
           },
           "id": {
-            "type": "string"
+            "description": "The site's id, name and description, as the last complete read gave them.",
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "name": {
             "type": [
@@ -20997,9 +20986,7 @@
           }
         },
         "required": [
-          "id",
-          "freshness",
-          "edges"
+          "freshness"
         ],
         "type": "object"
       },
@@ -21311,63 +21298,15 @@
       "StatusView": {
         "description": "`GET unifi/status`.",
         "properties": {
-          "controller": {
-            "anyOf": [
-              {
-                "$ref": "#/components/schemas/ControllerView"
-              },
-              {
-                "type": "null"
-              }
-            ]
-          },
           "edges": {
+            "description": "Every integrated edge (every edge with a controller).",
             "items": {
               "$ref": "#/components/schemas/EdgeStatus"
             },
             "type": "array"
-          },
-          "gateway_unavailable": {
-            "description": "A known limitation of the Network release reported by the last complete read.",
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "last_complete_read": {
-            "anyOf": [
-              {
-                "$ref": "#/components/schemas/ReadView"
-              },
-              {
-                "type": "null"
-              }
-            ]
-          },
-          "last_read": {
-            "anyOf": [
-              {
-                "$ref": "#/components/schemas/ReadView"
-              },
-              {
-                "type": "null"
-              }
-            ]
-          },
-          "sites": {
-            "items": {
-              "$ref": "#/components/schemas/SiteStatus"
-            },
-            "type": "array"
-          },
-          "writes_enabled": {
-            "description": "Writes are enabled and the last read found the key's role permits them.",
-            "type": "boolean"
           }
         },
         "required": [
-          "writes_enabled",
-          "sites",
           "edges"
         ],
         "type": "object"
@@ -22423,7 +22362,7 @@
             "description": "The gateway's own destination access (#729): `off` unless set."
           },
           "networks": {
-            "description": "An integrated edge's UniFi networks (#729), by controller id: DNS redirection, IPv6\nDNS and destination access per network, each off unless set. With `site` set, a\nnon-empty list replaces `redirect` and `firewall.interfaces` (core refuses both at once).",
+            "description": "An integrated edge's UniFi networks (#729), by controller id: DNS redirection, IPv6\nDNS and destination access per network, each off unless set. On an integrated edge, a\nnon-empty list replaces `redirect` and `firewall.interfaces` (core refuses both at once).",
             "items": {
               "$ref": "#/components/schemas/NetworkPolicy"
             },
@@ -22440,13 +22379,6 @@
             ],
             "default": null,
             "description": "The port-53 redirect check by interface name, for an edge without `networks`."
-          },
-          "site": {
-            "description": "The UniFi site (`_id`) this edge serves (#729). Set, the edge is integrated: its profile\nchoice follows the site's assignment (networks, client groups, device tags), and the\ndefault profile, client entries and `admitted_sources` don't apply. Unset: standalone.",
-            "type": [
-              "string",
-              "null"
-            ]
           }
         },
         "type": "object"
@@ -23336,7 +23268,7 @@
         "type": "object"
       },
       "WriteActivation": {
-        "description": "Whether an edge of the write's site applies the change: the write is verified, and the edge\napplies the assignment issued now, whose lease holds and whose read is no older than the one\nthat verified the write and still shows it.",
+        "description": "Whether the write's edge applies the change: the write is verified, and the edge\napplies the assignment issued now, whose lease holds and whose read is no older than the one\nthat verified the write and still shows it.",
         "properties": {
           "active": {
             "type": "boolean"
@@ -23355,21 +23287,21 @@
         "additionalProperties": false,
         "description": "`POST unifi/writes`.",
         "properties": {
+          "edge": {
+            "description": "The integrated edge whose controller to write to.",
+            "type": "string"
+          },
           "generation": {
             "description": "Controller generation that supplied the inventory row.",
             "type": "string"
           },
           "op": {
             "$ref": "#/components/schemas/WriteOp"
-          },
-          "site": {
-            "description": "The site's id.",
-            "type": "string"
           }
         },
         "required": [
           "generation",
-          "site",
+          "edge",
           "op"
         ],
         "type": "object"
@@ -23502,7 +23434,7 @@
       "WriteView": {
         "properties": {
           "activation": {
-            "description": "Controller acceptance isn't edge activation: each edge of the site, and whether it\napplies the change.",
+            "description": "Controller acceptance isn't edge activation: the edge, and whether it applies the change.",
             "items": {
               "$ref": "#/components/schemas/WriteActivation"
             },
@@ -23516,7 +23448,7 @@
             ]
           },
           "edge": {
-            "description": "The designated edge it was sent to.",
+            "description": "The integrated edge whose controller it was sent to.",
             "type": "string"
           },
           "error": {
@@ -23544,9 +23476,6 @@
           "requested_at": {
             "type": "string"
           },
-          "site": {
-            "type": "string"
-          },
           "state": {
             "$ref": "#/components/schemas/WriteViewState"
           },
@@ -23566,7 +23495,6 @@
         },
         "required": [
           "id",
-          "site",
           "edge",
           "op",
           "requested_at",
@@ -23586,7 +23514,7 @@
           },
           {
             "const": "requested",
-            "description": "Waiting for the designated edge.",
+            "description": "Waiting for the edge.",
             "type": "string"
           },
           {
@@ -23601,7 +23529,7 @@
           },
           {
             "const": "expired",
-            "description": "The designated edge didn't take it within 15 minutes (or writes were turned off).",
+            "description": "The edge didn't take it within 15 minutes (or writes were turned off).",
             "type": "string"
           }
         ]
@@ -36766,7 +36694,7 @@
         "operationId": "createUnifiBinding",
         "parameters": [
           {
-            "description": "Site read from the preview. Use an empty value only for removal without a current snapshot.",
+            "description": "The edge's controller read from the preview. Use an empty value only for removal without a\ncurrent snapshot.",
             "in": "query",
             "name": "read_id",
             "required": true,
@@ -36813,7 +36741,7 @@
                 }
               }
             },
-            "description": "`not_integrated` (the edge has no unifi.site), `site_changed`, `no_controller`, `no_snapshot`, `object_missing`, `network_disabled` (a disabled or WAN network), `binding_exists`, `needs_network_profile` (an additional profile before the network's own), `too_many_bindings`, `controller_changed` or `snapshot_changed` (the controller or its snapshot changed meanwhile: check again). Nothing changed. `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again."
+            "description": "`no_controller` (the edge has none), `no_snapshot`, `object_missing`, `network_disabled` (a disabled or WAN network), `binding_exists`, `needs_network_profile` (an additional profile before the network's own), `too_many_bindings`, `controller_changed` or `snapshot_changed` (the controller or its snapshot changed meanwhile: check again). Nothing changed. `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again."
           },
           "422": {
             "content": {
@@ -36849,7 +36777,7 @@
             "ui": []
           }
         ],
-        "summary": "Bind an existing network, client group or device tag of an edge's site to a profile, by its id",
+        "summary": "Bind an existing network, client group or device tag of an edge's controller to a profile, by its id",
         "tags": [
           "unifi"
         ]
@@ -36868,7 +36796,7 @@
             }
           },
           {
-            "description": "Site read from the preview. Use an empty value only for removal without a current snapshot.",
+            "description": "The edge's controller read from the preview. Use an empty value only for removal without a\ncurrent snapshot.",
             "in": "query",
             "name": "read_id",
             "required": true,
@@ -36941,7 +36869,7 @@
             }
           },
           {
-            "description": "Site read from the preview. Use an empty value only for removal without a current snapshot.",
+            "description": "The edge's controller read from the preview. Use an empty value only for removal without a\ncurrent snapshot.",
             "in": "query",
             "name": "read_id",
             "required": true,
@@ -36988,7 +36916,7 @@
                 }
               }
             },
-            "description": "`binding_exists`, `site_changed` (the edge serves another site now), and as `POST unifi/bindings` for the object in the current snapshot. `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again."
+            "description": "`binding_exists`, and as `POST unifi/bindings` for the object in the current snapshot. `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again."
           },
           "422": {
             "content": {
@@ -37071,16 +36999,61 @@
             "description": "Error"
           }
         },
-        "summary": "The clients of the sites' snapshots, with the profiles each gets on each edge and why",
+        "summary": "The clients of the integrated edges' snapshots, with the profiles each gets on its edge and why",
         "tags": [
           "unifi"
         ]
       }
     },
-    "/api/ui/v1/unifi/controller": {
+    "/api/ui/v1/unifi/controllers": {
+      "get": {
+        "operationId": "listUnifiControllers",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/ControllerView"
+                  },
+                  "type": "array"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "summary": "Each integrated edge's UniFi controller",
+        "tags": [
+          "unifi"
+        ]
+      }
+    },
+    "/api/ui/v1/unifi/controllers/{edge}": {
       "delete": {
         "operationId": "deleteUnifiController",
         "parameters": [
+          {
+            "in": "path",
+            "name": "edge",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
           {
             "$ref": "#/components/parameters/UiMutationHeader"
           },
@@ -37094,6 +37067,16 @@
           },
           "401": {
             "$ref": "#/components/responses/Unauthenticated"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The edge has no controller."
           },
           "409": {
             "$ref": "#/components/responses/DatasetReplaced"
@@ -37122,13 +37105,23 @@
             "ui": []
           }
         ],
-        "summary": "Remove the controller and its snapshots and reads: integrated edges get no assignment (they refuse integrated access); bindings stay, applying again only once confirmed under a controller",
+        "summary": "Remove the edge's controller and its snapshot and reads: the edge is standalone again; its bindings stay, applying again only once confirmed under a controller",
         "tags": [
           "unifi"
         ]
       },
       "get": {
         "operationId": "getUnifiController",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "edge",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
         "responses": {
           "200": {
             "content": {
@@ -37151,7 +37144,7 @@
                 }
               }
             },
-            "description": "No controller is configured."
+            "description": "The edge has no controller."
           },
           "default": {
             "content": {
@@ -37164,7 +37157,7 @@
             "description": "Error"
           }
         },
-        "summary": "The UniFi controller the designated edge reads (404 when none is set)",
+        "summary": "The edge's UniFi controller (404 when it has none)",
         "tags": [
           "unifi"
         ]
@@ -37172,6 +37165,14 @@
       "put": {
         "operationId": "putUnifiController",
         "parameters": [
+          {
+            "in": "path",
+            "name": "edge",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
           {
             "description": "The controller revision displayed when editing, or \"new\" for initial setup.",
             "in": "query",
@@ -37256,7 +37257,7 @@
             "ui": []
           }
         ],
-        "summary": "Set the UniFi controller: the designated edge, the console URL, the secret holding the API key, how its certificate is trusted, writes, the refresh period and the assignments' maximum age. Another edge, URL, key secret, trust store or pin starts a new generation: the old one's snapshots and reads go, and bindings and writes made under it don't apply until confirmed again",
+        "summary": "Set the edge's own UniFi controller, which makes it integrated: the console URL of a single-site controller (such as the UniFi gateway's own Network application; the edge refuses one that lists more than one site), the secret holding the API key, how its certificate is trusted, writes, the refresh period and the assignments' maximum age. Another URL, key secret, trust store or pin starts a new generation: the old one's snapshot and reads go, and bindings and writes made under it don't apply until confirmed again",
         "tags": [
           "unifi"
         ]
@@ -37303,7 +37304,7 @@
             "description": "Error"
           }
         },
-        "summary": "The UniFi devices (gateways included) of the sites' snapshots, with their adoption, tags and profiles",
+        "summary": "The UniFi devices (gateways included) of the integrated edges' snapshots, with their adoption, tags and profiles",
         "tags": [
           "unifi"
         ]
@@ -37350,7 +37351,7 @@
             "description": "Error"
           }
         },
-        "summary": "The client groups and device tags of the sites' snapshots, with their bindings",
+        "summary": "The client groups and device tags of the integrated edges' snapshots, with their bindings",
         "tags": [
           "unifi"
         ]
@@ -37462,7 +37463,7 @@
             "description": "Error"
           }
         },
-        "summary": "Every integrated edge's networks (one edge's with edge) with their DNS redirection and destination access policy, what the edge last proved of them, the designated edge's NAT results and the NAT rules still to clean up; and a row for each network whose rules are left over from an edge, site or network gone",
+        "summary": "Every integrated edge's networks (one edge's with edge) with their DNS redirection and destination access policy, what the edge last proved of them, its NAT results and the NAT rules still to clean up; and a row for each network whose rules are left over from a controller or network gone",
         "tags": [
           "unifi"
         ]
@@ -37509,7 +37510,7 @@
                 }
               }
             },
-            "description": "`not_integrated`, `site_changed`, `no_controller`, `controller_changed` (read again), `no_snapshot`, `object_missing` (only off is taken for a network gone from the read), `network_disabled`, `network_routed`, and for manage `writes_disabled`, `read_only` or `unsupported`. Nothing changed. `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again."
+            "description": "`no_controller`, `controller_changed` (read again), `no_snapshot`, `object_missing` (only off is taken for a network gone from the read), `network_disabled`, `network_routed`, and for manage `writes_disabled`, `read_only` or `unsupported`. Nothing changed. `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again."
           },
           "422": {
             "content": {
@@ -37519,7 +37520,7 @@
                 }
               }
             },
-            "description": "`invalid`: an unknown edge or a malformed network id; or the edge's config checks (`too_many_redirects`, `networks_replace_interfaces`, …). Nothing changed."
+            "description": "`invalid`: an unknown edge or a malformed network id; or the edge's config checks (`too_many`, `networks_replace_interfaces`, …). Nothing changed."
           },
           "503": {
             "$ref": "#/components/responses/Starting"
@@ -37545,7 +37546,7 @@
             "ui": []
           }
         ],
-        "summary": "Change one network's policy on one integrated edge, as read from GET unifi/network-policies (its site and controller generation): checked against the site's latest read and the controller, then saved as an edge change with the usual config checks. Every field off removes the policy. Any other policy is confirmed by this request for the site under the generation: a policy applies only as confirmed here, so one saved any other way, or left from another controller generation or site, stays suspended (the row's suspended says why) until it is sent here again",
+        "summary": "Change one network's policy on one integrated edge, as read from GET unifi/network-policies (its controller generation): checked against the edge's latest read and its controller, then saved as an edge change with the usual config checks. Every field off removes the policy. Any other policy is confirmed by this request under the generation: a policy applies only as confirmed here, so one saved any other way, or left from another controller generation, stays suspended (the row's suspended says why) until it is sent here again",
         "tags": [
           "unifi"
         ]
@@ -37668,7 +37669,7 @@
             "description": "Error"
           }
         },
-        "summary": "The networks of the sites' snapshots (one edge's site with edge), with their bindings",
+        "summary": "The networks of the integrated edges' snapshots (one edge's with edge), with their bindings",
         "tags": [
           "unifi"
         ]
@@ -37834,7 +37835,7 @@
             "description": "Error"
           }
         },
-        "summary": "The controller's reads and capabilities, each site's snapshot age and expiry, and each integrated edge's assignment and lease",
+        "summary": "Each integrated edge's controller, its reads and capabilities, its snapshot's age and expiry, and its assignment and lease",
         "tags": [
           "unifi"
         ]
@@ -37846,7 +37847,7 @@
         "parameters": [
           {
             "in": "query",
-            "name": "site",
+            "name": "edge",
             "required": false,
             "schema": {
               "type": "string"
@@ -37881,7 +37882,7 @@
             "description": "Error"
           }
         },
-        "summary": "Controller writes, newest first (at most 200), with controller acceptance and edge activation",
+        "summary": "Controller writes (one edge's with edge), newest first (at most 200), with controller acceptance and edge activation",
         "tags": [
           "unifi"
         ]
@@ -37928,7 +37929,7 @@
                 }
               }
             },
-            "description": "`controller_changed` (reload the inventory), `writes_disabled`, `read_only` (no complete read found a key that may write), `stale_read` (no recent complete read), `no_snapshot` (none within its maximum age), `unsupported` (the controller lacks client groups or device tags), `not_mapped` (a group or tag bound to no profile), `exists` (a group or tag of that name: bind it explicitly), `too_many_writes`, `changed` (the controller changed meanwhile). Nothing changed. `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again."
+            "description": "`no_controller`, `controller_changed` (reload the inventory), `writes_disabled`, `read_only` (no complete read found a key that may write), `stale_read` (no recent complete read), `no_snapshot` (none within its maximum age), `unsupported` (the controller lacks client groups or device tags), `not_mapped` (a group or tag bound to no profile), `exists` (a group or tag of that name: bind it explicitly), `too_many_writes`, `changed` (the controller changed meanwhile). Nothing changed. `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again."
           },
           "422": {
             "content": {
@@ -37938,7 +37939,7 @@
                 }
               }
             },
-            "description": "`invalid`: an unknown site, client, device, group, tag or profile, or a malformed op. Nothing changed."
+            "description": "`invalid`: an unknown edge, client, device, group, tag or profile, or a malformed op. Nothing changed."
           },
           "503": {
             "$ref": "#/components/responses/Starting"
@@ -37964,7 +37965,7 @@
             "ui": []
           }
         ],
-        "summary": "Ask the designated edge to write to the controller: rename a client, change an existing client's groups or device's tags among those bound to a profile (other memberships stay), or create a Picket:Profile:<profile> group or tag. Needs a recent complete read whose key may write. Answered once queued (202); follow it in GET unifi/writes",
+        "summary": "Ask an integrated edge to write to its controller: rename a client, change an existing client's groups or device's tags among those bound to a profile (other memberships stay), or create a Picket:Profile:<profile> group or tag. Needs a recent complete read whose key may write. Answered once queued (202); follow it in GET unifi/writes",
         "tags": [
           "unifi"
         ]

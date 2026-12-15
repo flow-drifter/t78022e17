@@ -715,7 +715,7 @@ export type BindingBody = {
      */
     ctag?: string | null;
     /**
-     * The integrated edge that owns it; the object is of its site.
+     * The integrated edge that owns it; the object is of its controller.
      */
     edge: string;
     /**
@@ -732,10 +732,6 @@ export type BindingBody = {
      */
     object: string;
     profile: string;
-    /**
-     * Site that supplied the object.
-     */
-    site: string;
 };
 
 /**
@@ -746,7 +742,7 @@ export type BindingKind = 'network' | 'client_group' | 'device_tag';
 /**
  * Why a binding doesn't apply now, or `None` when it does.
  */
-export type BindingState = 'active' | 'site_mismatch' | 'no_snapshot' | 'object_missing' | 'profile_missing' | 'needs_network_profile' | 'controller_changed' | 'object_disabled';
+export type BindingState = 'active' | 'no_snapshot' | 'object_missing' | 'profile_missing' | 'needs_network_profile' | 'controller_changed' | 'object_disabled';
 
 /**
  * `PUT unifi/bindings/{id}`.
@@ -758,10 +754,6 @@ export type BindingUpdate = {
      */
     generation: string;
     profile: string;
-    /**
-     * Site that supplied the object.
-     */
-    site: string;
 };
 
 /**
@@ -778,7 +770,7 @@ export type BindingView = {
      */
     ctag?: string | null;
     /**
-     * The edge that owns it.
+     * The integrated edge that owns it; the object is of its controller.
      */
     edge: string;
     id: string;
@@ -788,7 +780,7 @@ export type BindingView = {
      */
     misleading_name: boolean;
     /**
-     * The object's name in the site's snapshot now.
+     * The object's name in the edge's snapshot now.
      */
     name?: string | null;
     /**
@@ -804,7 +796,6 @@ export type BindingView = {
      * The name differs from the one it had when bound (the binding holds).
      */
     renamed: boolean;
-    site: string;
     state: BindingState;
     updated_at: string;
 };
@@ -1282,7 +1273,7 @@ export type Capabilities = {
      */
     port_history?: boolean;
     /**
-     * The key's role on the sites read.
+     * The key's role on the site read.
      */
     role?: Role2;
     /**
@@ -1482,7 +1473,7 @@ export type ClientOrder = {
 };
 
 /**
- * A client of a site.
+ * A client of an edge's controller.
  */
 export type ClientView = {
     /**
@@ -1490,7 +1481,11 @@ export type ClientView = {
      */
     active?: boolean;
     /**
-     * What it gets on each edge serving the site, on the network the controller places it in.
+     * The integrated edge whose controller reported it.
+     */
+    edge: string;
+    /**
+     * What it gets on the edge, on the network the controller places it in.
      */
     effective: Array<EffectiveView>;
     /**
@@ -1521,7 +1516,6 @@ export type ClientView = {
     name?: string | null;
     network_id?: string | null;
     oui?: string | null;
-    site: string;
     uplink?: Uplink;
     wired?: boolean;
 };
@@ -1635,17 +1629,13 @@ export type Configured = {
 };
 
 /**
- * `PUT unifi/controller`.
+ * `PUT unifi/controllers/{edge}`.
  */
 export type ControllerBody = {
     /**
      * The name of the secret holding the API key (set with `PUT secrets/{name}`; never returned).
      */
     api_key_secret: string;
-    /**
-     * The designated edge: the only one that talks to the controller.
-     */
-    edge: string;
     /**
      * How long after its read an assignment may grant access, 900 to 604800 seconds (default
      * 86400), and at least twice `refresh_s`.
@@ -1665,7 +1655,9 @@ export type ControllerBody = {
      */
     trust_store?: string | null;
     /**
-     * `https://<host>[:port]` of the UniFi OS console.
+     * `https://<host>[:port]` of the UniFi OS console: a single-site controller, such as the
+     * UniFi gateway's own Network application. The edge refuses a controller that lists more
+     * than one site (`multi_site_unsupported`).
      */
     url: string;
     /**
@@ -1682,6 +1674,7 @@ export type ControllerError = {
      * `unreachable`, `timeout`, `tls_untrusted`, `unauthorized` (401), `forbidden` (403),
      * `not_found`, `incompatible` (an endpoint answered something this release can't read),
      * `truncated` (a list over its bound), `no_secret` (the API key isn't available),
+     * `multi_site_unsupported` (the controller lists more than one site),
      * `writes_disabled`, `read_only`, `invalid`, `mismatch` (a write's read-back differs),
      * `http_<status>`.
      */
@@ -1693,7 +1686,7 @@ export type ControllerError = {
 };
 
 /**
- * The controller.
+ * An integrated edge's controller.
  */
 export type ControllerView = {
     api_key_secret: string;
@@ -1701,19 +1694,18 @@ export type ControllerView = {
      * The secret has a value.
      */
     api_key_set: boolean;
+    /**
+     * The integrated edge: the only one that talks to this controller.
+     */
     edge: string;
     /**
-     * Changes with the console, key, trust or designated edge: bindings made under another
-     * generation don't apply until confirmed again. Opaque.
+     * Changes with the console, key or trust: bindings made under another generation don't
+     * apply until confirmed again. Opaque.
      */
     generation: string;
     max_age_s: number;
     pin_sha256?: string | null;
     refresh_s: number;
-    /**
-     * The sites the designated edge reads: every integrated edge's (`unifi.site`).
-     */
-    sites: Array<string>;
     trust_store?: string | null;
     updated_at: string;
     url: string;
@@ -2123,6 +2115,10 @@ export type DeviceList = {
 export type DeviceView = {
     adoption?: Adoption;
     connected?: boolean;
+    /**
+     * The integrated edge whose controller reported it.
+     */
+    edge: string;
     effective: Array<EffectiveView>;
     /**
      * Controller generation that supplied the inventory row.
@@ -2138,7 +2134,6 @@ export type DeviceView = {
     mac?: string;
     model?: string;
     name?: string;
-    site: string;
     /**
      * The device tags it carries (ids).
      */
@@ -2751,7 +2746,6 @@ export type EdgePreview = {
      * The read behind the affected device list. Send as read_id when saving.
      */
     read_id: string;
-    site: string;
     /**
      * More than 500 changes: the rest are left out.
      */
@@ -2808,7 +2802,7 @@ export type EdgeRollout = {
 export type EdgeSet = AllEdges | Array<string>;
 
 /**
- * An integrated edge.
+ * An integrated edge: its controller, its reads and snapshot, and its assignment.
  */
 export type EdgeStatus = {
     /**
@@ -2820,16 +2814,23 @@ export type EdgeStatus = {
      * The assignment issued now (its id).
      */
     assignment?: string | null;
-    /**
-     * The designated edge.
-     */
-    designated: boolean;
+    controller: ControllerView;
     edge: string;
+    /**
+     * A known limitation of the Network release the edge's last complete read reported.
+     */
+    gateway_unavailable?: string | null;
+    last_complete_read?: ReadView | null;
+    last_read?: ReadView | null;
     lease_expires_at?: string | null;
     lease_observed_at?: string | null;
     name: string;
-    site: string;
+    site: SiteStatus;
     state: AssignmentState;
+    /**
+     * Writes are enabled and the last read found the key's role permits them.
+     */
+    writes_enabled: boolean;
 };
 
 /**
@@ -4158,7 +4159,7 @@ export type ForwardZoneDefPage = {
 };
 
 /**
- * How old a site's snapshot is.
+ * How old an edge's snapshot is.
  */
 export type Freshness = 'fresh' | 'stale' | 'expired' | 'missing';
 
@@ -4336,6 +4337,10 @@ export type GroupStrategy = 'fastest' | 'failover';
 export type GroupView = {
     bindings: Array<BindingView>;
     /**
+     * The integrated edge whose controller reported it.
+     */
+    edge: string;
+    /**
      * Controller generation that supplied the inventory row.
      */
     generation: string;
@@ -4343,7 +4348,6 @@ export type GroupView = {
     kind: GroupKind;
     members: Array<string>;
     name: string;
-    site: string;
 };
 
 export type HeavyQueue = {
@@ -6132,7 +6136,7 @@ export type NamedView = {
 };
 
 /**
- * The designated edge's answer for one intent; core adds one per rule still to clean up.
+ * The edge's answer for one intent; core adds one per rule still to clean up.
  */
 export type NatResult = {
     /**
@@ -6214,19 +6218,15 @@ export type NetworkPolicy = {
 export type NetworkPolicyBody = {
     edge: string;
     /**
-     * The controller generation, as the row named it.
+     * The edge's controller generation, as the row named it.
      */
     generation: string;
     /**
      * The policy; `network` names the network. Every field off removes it. Any other policy is
-     * confirmed by this request for the site under the generation: only so does it apply
-     * (sending a suspended policy again confirms it again).
+     * confirmed by this request under the generation: only so does it apply (sending a
+     * suspended policy again confirms it again).
      */
     policy: NetworkPolicy;
-    /**
-     * The edge's site, as the row named it.
-     */
-    site: string;
 };
 
 /**
@@ -6252,13 +6252,17 @@ export type NetworkStatus = {
 };
 
 /**
- * A network of a site.
+ * A network of an edge's controller.
  */
 export type NetworkView = {
     /**
-     * Its bindings, on every edge serving the site.
+     * Its bindings.
      */
     bindings: Array<BindingView>;
+    /**
+     * The integrated edge whose controller reported it.
+     */
+    edge: string;
     enabled?: boolean;
     /**
      * Controller generation that supplied the inventory row.
@@ -6274,7 +6278,6 @@ export type NetworkView = {
      * `corporate`, `guest`, `vlan-only`, `remote-user-vpn`, `site-vpn`, `wan`, …
      */
     purpose?: string;
-    site: string;
     /**
      * The network's gateway address with its prefix (`192.168.1.1/24`), IPv4 then IPv6.
      */
@@ -6784,15 +6787,16 @@ export type PolicyRow = {
      */
     editable: boolean;
     /**
-     * The controller generation in force (a `PUT` must name it); none without a controller.
+     * The edge's controller generation in force (a `PUT` must name it); none without a
+     * controller.
      */
     generation?: string | null;
     /**
-     * Its name in the site's latest read; none when the read doesn't have it.
+     * Its name in the edge's latest read; none when the read doesn't have it.
      */
     name?: string | null;
     /**
-     * Per family, the designated edge's result for the intent under the generation in force;
+     * Per family, the edge's result for the intent under its controller generation in force;
      * and one `cleanup_pending` result per rule Picket created that is still to be removed, or
      * can't be proven gone (`marker` dismisses it).
      */
@@ -6813,9 +6817,8 @@ export type PolicyRow = {
      * Why it isn't editable, or what it can't do, when so.
      */
     reason?: string | null;
-    site: string;
     /**
-     * What the edge last reported of it under the controller generation in force, while that
+     * What the edge last reported of it under its controller generation in force, while that
      * report is of the policy as it applies now (`policy`, or every field off while
      * suspended); none before then, or when its report is of another generation.
      */
@@ -6826,8 +6829,7 @@ export type PolicyRow = {
     status_at?: string | null;
     /**
      * Why the policy doesn't apply now, when it doesn't: it wasn't confirmed through
-     * `PUT unifi/network-policies` as it is, for the edge's site, under the controller
-     * generation in force. The edge applies it off and Picket's rules stay as they are until
+     * `PUT unifi/network-policies` as it is, under the edge's controller generation in force. The edge applies it off and Picket's rules stay as they are until
      * a `PUT` of the policy confirms it again.
      */
     suspended?: string | null;
@@ -7872,13 +7874,16 @@ export type Reached = {
 export type ReadView = {
     capabilities: Capabilities;
     /**
-     * Every list of every site was read in full.
+     * Every list of the controller's site was read in full.
      */
     complete: boolean;
     /**
      * The edge that sent it.
      */
     edge: string;
+    /**
+     * Why it is incomplete; `multi_site_unsupported` for a controller with more than one site.
+     */
     error?: ControllerError | null;
     /**
      * When it completed (never later than `received_at`).
@@ -9364,21 +9369,20 @@ export type SinceRecord = {
 };
 
 /**
- * A site an integrated edge serves, or a snapshot core keeps.
+ * The site an edge's snapshot is of.
  */
 export type SiteStatus = {
     age_s?: number | null;
     desc?: string | null;
     /**
-     * The integrated edges serving it.
-     */
-    edges: Array<string>;
-    /**
      * When assignments resting on it stop granting access.
      */
     expires_at?: string | null;
     freshness: Freshness;
-    id: string;
+    /**
+     * The site's id, name and description, as the last complete read gave them.
+     */
+    id?: string | null;
     name?: string | null;
     observed_at?: string | null;
     /**
@@ -9559,19 +9563,10 @@ export type StatusSummary = {
  * `GET unifi/status`.
  */
 export type StatusView = {
-    controller?: ControllerView | null;
+    /**
+     * Every integrated edge (every edge with a controller).
+     */
     edges: Array<EdgeStatus>;
-    /**
-     * A known limitation of the Network release reported by the last complete read.
-     */
-    gateway_unavailable?: string | null;
-    last_complete_read?: ReadView | null;
-    last_read?: ReadView | null;
-    sites: Array<SiteStatus>;
-    /**
-     * Writes are enabled and the last read found the key's role permits them.
-     */
-    writes_enabled: boolean;
 };
 
 /**
@@ -10029,7 +10024,7 @@ export type UnifiConfig = {
     gateway?: GatewayDestination;
     /**
      * An integrated edge's UniFi networks (#729), by controller id: DNS redirection, IPv6
-     * DNS and destination access per network, each off unless set. With `site` set, a
+     * DNS and destination access per network, each off unless set. On an integrated edge, a
      * non-empty list replaces `redirect` and `firewall.interfaces` (core refuses both at once).
      */
     networks?: Array<NetworkPolicy>;
@@ -10037,12 +10032,6 @@ export type UnifiConfig = {
      * The port-53 redirect check by interface name, for an edge without `networks`.
      */
     redirect?: Redirect | null;
-    /**
-     * The UniFi site (`_id`) this edge serves (#729). Set, the edge is integrated: its profile
-     * choice follows the site's assignment (networks, client groups, device tags), and the
-     * default profile, client entries and `admitted_sources` don't apply. Unset: standalone.
-     */
-    site?: string | null;
 };
 
 /**
@@ -10474,7 +10463,7 @@ export type WouldBlockView = {
 };
 
 /**
- * Whether an edge of the write's site applies the change: the write is verified, and the edge
+ * Whether the write's edge applies the change: the write is verified, and the edge
  * applies the assignment issued now, whose lease holds and whose read is no older than the one
  * that verified the write and still shows it.
  */
@@ -10488,14 +10477,14 @@ export type WriteActivation = {
  */
 export type WriteBody = {
     /**
+     * The integrated edge whose controller to write to.
+     */
+    edge: string;
+    /**
      * Controller generation that supplied the inventory row.
      */
     generation: string;
     op: WriteOp;
-    /**
-     * The site's id.
-     */
-    site: string;
 };
 
 /**
@@ -10527,8 +10516,7 @@ export type WriteOp = {
 
 export type WriteView = {
     /**
-     * Controller acceptance isn't edge activation: each edge of the site, and whether it
-     * applies the change.
+     * Controller acceptance isn't edge activation: the edge, and whether it applies the change.
      */
     activation: Array<WriteActivation>;
     /**
@@ -10536,7 +10524,7 @@ export type WriteView = {
      */
     created?: string | null;
     /**
-     * The designated edge it was sent to.
+     * The integrated edge whose controller it was sent to.
      */
     edge: string;
     error?: ControllerError | null;
@@ -10544,7 +10532,6 @@ export type WriteView = {
     op: WriteOp;
     reported_at?: string | null;
     requested_at: string;
-    site: string;
     state: WriteViewState;
     verified_at?: string | null;
     /**
@@ -18763,7 +18750,8 @@ export type CreateUnifiBindingData = {
     path?: never;
     query: {
         /**
-         * Site read from the preview. Use an empty value only for removal without a current snapshot.
+         * The edge's controller read from the preview. Use an empty value only for removal without a
+         * current snapshot.
          */
         read_id: string;
     };
@@ -18776,7 +18764,7 @@ export type CreateUnifiBindingErrors = {
      */
     401: Error;
     /**
-     * `not_integrated` (the edge has no unifi.site), `site_changed`, `no_controller`, `no_snapshot`, `object_missing`, `network_disabled` (a disabled or WAN network), `binding_exists`, `needs_network_profile` (an additional profile before the network's own), `too_many_bindings`, `controller_changed` or `snapshot_changed` (the controller or its snapshot changed meanwhile: check again). Nothing changed. `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again.
+     * `no_controller` (the edge has none), `no_snapshot`, `object_missing`, `network_disabled` (a disabled or WAN network), `binding_exists`, `needs_network_profile` (an additional profile before the network's own), `too_many_bindings`, `controller_changed` or `snapshot_changed` (the controller or its snapshot changed meanwhile: check again). Nothing changed. `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again.
      */
     409: Error;
     /**
@@ -18818,7 +18806,8 @@ export type DeleteUnifiBindingData = {
     };
     query: {
         /**
-         * Site read from the preview. Use an empty value only for removal without a current snapshot.
+         * The edge's controller read from the preview. Use an empty value only for removal without a
+         * current snapshot.
          */
         read_id: string;
     };
@@ -18869,7 +18858,8 @@ export type UpdateUnifiBindingData = {
     };
     query: {
         /**
-         * Site read from the preview. Use an empty value only for removal without a current snapshot.
+         * The edge's controller read from the preview. Use an empty value only for removal without a
+         * current snapshot.
          */
         read_id: string;
     };
@@ -18882,7 +18872,7 @@ export type UpdateUnifiBindingErrors = {
      */
     401: Error;
     /**
-     * `binding_exists`, `site_changed` (the edge serves another site now), and as `POST unifi/bindings` for the object in the current snapshot. `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again.
+     * `binding_exists`, and as `POST unifi/bindings` for the object in the current snapshot. `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again.
      */
     409: Error;
     /**
@@ -18941,6 +18931,35 @@ export type ListUnifiClientsResponses = {
 
 export type ListUnifiClientsResponse = ListUnifiClientsResponses[keyof ListUnifiClientsResponses];
 
+export type ListUnifiControllersData = {
+    body?: never;
+    path?: never;
+    query?: never;
+    url: '/api/ui/v1/unifi/controllers';
+};
+
+export type ListUnifiControllersErrors = {
+    /**
+     * No current session, by `error.code`: `unauthenticated`: the request carried no session cookie. `session_expired`: its cookie names no current session (signed out, idle or lifetime expiry, a password change, a restart). Neither answer sets a cookie: a `session_expired` may answer a request sent before a sign-in or a password change gave the browser a new one, so only signing out (`DELETE session`) clears it. Sign in again (`POST session`).
+     */
+    401: Error;
+    /**
+     * Error
+     */
+    default: Error;
+};
+
+export type ListUnifiControllersError = ListUnifiControllersErrors[keyof ListUnifiControllersErrors];
+
+export type ListUnifiControllersResponses = {
+    /**
+     * Success
+     */
+    200: Array<ControllerView>;
+};
+
+export type ListUnifiControllersResponse = ListUnifiControllersResponses[keyof ListUnifiControllersResponses];
+
 export type DeleteUnifiControllerData = {
     body?: never;
     headers: {
@@ -18950,9 +18969,11 @@ export type DeleteUnifiControllerData = {
          */
         'X-Picket-Dataset'?: string;
     };
-    path?: never;
+    path: {
+        edge: string;
+    };
     query?: never;
-    url: '/api/ui/v1/unifi/controller';
+    url: '/api/ui/v1/unifi/controllers/{edge}';
 };
 
 export type DeleteUnifiControllerErrors = {
@@ -18960,6 +18981,10 @@ export type DeleteUnifiControllerErrors = {
      * No current session, by `error.code`: `unauthenticated`: the request carried no session cookie. `session_expired`: its cookie names no current session (signed out, idle or lifetime expiry, a password change, a restart). Neither answer sets a cookie: a `session_expired` may answer a request sent before a sign-in or a password change gave the browser a new one, so only signing out (`DELETE session`) clears it. Sign in again (`POST session`).
      */
     401: Error;
+    /**
+     * The edge has no controller.
+     */
+    404: Error;
     /**
      * `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again.
      */
@@ -18987,9 +19012,11 @@ export type DeleteUnifiControllerResponse = DeleteUnifiControllerResponses[keyof
 
 export type GetUnifiControllerData = {
     body?: never;
-    path?: never;
+    path: {
+        edge: string;
+    };
     query?: never;
-    url: '/api/ui/v1/unifi/controller';
+    url: '/api/ui/v1/unifi/controllers/{edge}';
 };
 
 export type GetUnifiControllerErrors = {
@@ -18998,7 +19025,7 @@ export type GetUnifiControllerErrors = {
      */
     401: Error;
     /**
-     * No controller is configured.
+     * The edge has no controller.
      */
     404: Error;
     /**
@@ -19027,14 +19054,16 @@ export type PutUnifiControllerData = {
          */
         'X-Picket-Dataset'?: string;
     };
-    path?: never;
+    path: {
+        edge: string;
+    };
     query?: {
         /**
          * The controller revision displayed when editing, or "new" for initial setup.
          */
         revision?: string;
     };
-    url: '/api/ui/v1/unifi/controller';
+    url: '/api/ui/v1/unifi/controllers/{edge}';
 };
 
 export type PutUnifiControllerErrors = {
@@ -19223,11 +19252,11 @@ export type PutUnifiNetworkPolicyErrors = {
      */
     401: Error;
     /**
-     * `not_integrated`, `site_changed`, `no_controller`, `controller_changed` (read again), `no_snapshot`, `object_missing` (only off is taken for a network gone from the read), `network_disabled`, `network_routed`, and for manage `writes_disabled`, `read_only` or `unsupported`. Nothing changed. `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again.
+     * `no_controller`, `controller_changed` (read again), `no_snapshot`, `object_missing` (only off is taken for a network gone from the read), `network_disabled`, `network_routed`, and for manage `writes_disabled`, `read_only` or `unsupported`. Nothing changed. `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again.
      */
     409: Error;
     /**
-     * `invalid`: an unknown edge or a malformed network id; or the edge's config checks (`too_many_redirects`, `networks_replace_interfaces`, …). Nothing changed.
+     * `invalid`: an unknown edge or a malformed network id; or the edge's config checks (`too_many`, `networks_replace_interfaces`, …). Nothing changed.
      */
     422: Error;
     /**
@@ -19444,7 +19473,7 @@ export type ListUnifiWritesData = {
     body?: never;
     path?: never;
     query?: {
-        site?: string;
+        edge?: string;
     };
     url: '/api/ui/v1/unifi/writes';
 };
@@ -19491,11 +19520,11 @@ export type CreateUnifiWriteErrors = {
      */
     401: Error;
     /**
-     * `controller_changed` (reload the inventory), `writes_disabled`, `read_only` (no complete read found a key that may write), `stale_read` (no recent complete read), `no_snapshot` (none within its maximum age), `unsupported` (the controller lacks client groups or device tags), `not_mapped` (a group or tag bound to no profile), `exists` (a group or tag of that name: bind it explicitly), `too_many_writes`, `changed` (the controller changed meanwhile). Nothing changed. `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again.
+     * `no_controller`, `controller_changed` (reload the inventory), `writes_disabled`, `read_only` (no complete read found a key that may write), `stale_read` (no recent complete read), `no_snapshot` (none within its maximum age), `unsupported` (the controller lacks client groups or device tags), `not_mapped` (a group or tag bound to no profile), `exists` (a group or tag of that name: bind it explicitly), `too_many_writes`, `changed` (the controller changed meanwhile). Nothing changed. `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again.
      */
     409: Error;
     /**
-     * `invalid`: an unknown site, client, device, group, tag or profile, or a malformed op. Nothing changed.
+     * `invalid`: an unknown edge, client, device, group, tag or profile, or a malformed op. Nothing changed.
      */
     422: Error;
     /**
@@ -20898,6 +20927,7 @@ export interface operations {
   deleteUnifiBinding: { method: "DELETE"; data: DeleteUnifiBindingData; response: DeleteUnifiBindingResponse };
   updateUnifiBinding: { method: "PUT"; data: UpdateUnifiBindingData; response: UpdateUnifiBindingResponse };
   listUnifiClients: { method: "GET"; data: ListUnifiClientsData; response: ListUnifiClientsResponse };
+  listUnifiControllers: { method: "GET"; data: ListUnifiControllersData; response: ListUnifiControllersResponse };
   deleteUnifiController: { method: "DELETE"; data: DeleteUnifiControllerData; response: DeleteUnifiControllerResponse };
   getUnifiController: { method: "GET"; data: GetUnifiControllerData; response: GetUnifiControllerResponse };
   putUnifiController: { method: "PUT"; data: PutUnifiControllerData; response: PutUnifiControllerResponse };

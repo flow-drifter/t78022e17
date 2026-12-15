@@ -1,32 +1,31 @@
-//! UniFi network DNS redirection on core (#729): the designated edge's port-53 NAT intents,
-//! every NAT rule Picket created, and what edges report back.
+//! UniFi network DNS redirection on core (#729): each integrated edge's port-53 NAT intents for
+//! its own controller, every NAT rule Picket created, and what edges report back.
 //!
 //! - **Confirmation** ([`suspended`]): a network policy applies only as an operator confirmed
-//!   it through `PUT unifi/network-policies`, for the edge's site and under the controller
-//!   generation in force (`unifi_network_approvals`). A new controller generation, another site,
-//!   or a change of the policy saved any other way (an edge save, the edge's settings) suspends
-//!   it: the edge gets it off ([`in_force`]), and no intent asks the designated edge for its
-//!   rules, which stay as they are, wanted ([`wanted_keys`]), until it is confirmed again.
-//! - **Intents** ([`intents`]): every integrated edge's network whose policy in force checks or
-//!   manages its redirect gets one per redirected family, keyed by edge, site, network and family
-//!   ([`picket_api::unifi_nat::nat_key`]) and made under the controller generation in force,
-//!   listed in the designated edge's manifest only. Their target is the listener the integrated
-//!   edge last proved answering for that network and family ([`note_networks`]), never one core
-//!   works out from the config, and only when that report was made under the generation in
-//!   force and names one of the network's gateway addresses in the site's latest read: a new
-//!   listener is used only once the edge proves it, a target from another controller or an
-//!   address the network no longer has is never used, and an edge that stops reporting keeps its
-//!   last target, so the redirect stays and its queries fail closed.
+//!   it through `PUT unifi/network-policies`, under the edge's controller generation in force
+//!   (`unifi_network_approvals`). A new controller generation, or a change of the policy saved
+//!   any other way (an edge save, the edge's settings) suspends it: the edge gets it off
+//!   ([`in_force`]), and no intent asks for its rules, which stay as they are, wanted
+//!   ([`wanted_keys`]), until it is confirmed again.
+//! - **Intents** ([`intents`]): each integrated edge's network whose policy in force checks or
+//!   manages its redirect gets one per redirected family, keyed by edge, network and family
+//!   ([`picket_api::unifi_nat::nat_key`]) and made under the edge's controller generation, listed
+//!   in that edge's manifest. Their target is the listener the edge last proved answering for
+//!   that network and family ([`note_networks`]), never one core works out from the config, and
+//!   only when that report was made under the generation in force and names one of the
+//!   network's gateway addresses in the edge's latest read: a new listener is used only once the
+//!   edge proves it, a target from another controller or an address the network no longer has is
+//!   never used, and an edge that stops reporting keeps its last target, so the redirect stays
+//!   and its queries fail closed.
 //! - **Rules** (`unifi_nat_rules`): each rule Picket created, by the random marker its
-//!   description carries, as the edges report them ([`note_reports`]). Listed to the designated
-//!   edge whichever edge created them; one no intent wants is marked for removal, and the edge
-//!   removes it only once it proves the rule Picket's. A rule is forgotten only when the
-//!   designated edge reads it back as gone, or a person dismisses one Picket can't prove gone
-//!   ([`dismiss`]); either leaves a tombstone, so no older report brings it back unless the
-//!   controller shows it again.
-//! - **Reports**: each integrated edge's `unifi_networks` (`unifi_network_status`) and the
-//!   designated edge's `applied.controller_nat` (`unifi_nat_results`), kept only under the
-//!   generation they were made in.
+//!   description carries, as its edge reports them ([`note_reports`]). Listed to the edge whose
+//!   controller it is on; one no intent wants is marked for removal, and the edge removes it
+//!   only once it proves the rule Picket's. A rule is forgotten only when its edge reads it back
+//!   as gone, or a person dismisses one Picket can't prove gone ([`dismiss`]); either leaves a
+//!   tombstone, so no older report brings it back unless the controller shows it again.
+//! - **Reports**: each integrated edge's `unifi_networks` (`unifi_network_status`) and its
+//!   `applied.controller_nat` (`unifi_nat_results`), kept only under the generation they were
+//!   made in.
 //! - **Policies** ([`rows`]): what `GET unifi/network-policies` lists: every integrated edge's
 //!   networks with their policy, status and NAT results, and every rule still to clean up.
 
@@ -35,8 +34,8 @@ use std::net::{IpAddr, SocketAddr};
 
 use picket_api::unifi::ControllerError;
 use picket_api::unifi_nat::{
-    DestinationState, DnsState, Family, FamilyStatus, MAX_NAT_INTENTS, MAX_NAT_RULES, NatIntent, NatResult,
-    NatRule, NatState, NetworkPolicy, NetworkStatus, RedirectMode, RuleState, nat_key,
+    DestinationState, DnsState, Family, FamilyStatus, MAX_NAT_RULES, NatIntent, NatResult, NatRule, NatState,
+    NetworkPolicy, NetworkStatus, RedirectMode, RuleState, nat_key,
 };
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 
@@ -82,13 +81,13 @@ fn parse<T: serde::de::DeserializeOwned + Default>(s: &str) -> T {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Intents and rules for the designated edge
+// Intents and rules for an integrated edge
 
-/// The network's gateway addresses in `inputs`' snapshot of `site`.
-fn gateways(inputs: &Inputs, site: &str, network: &str) -> Vec<IpAddr> {
+/// The network's gateway addresses in `edge`'s snapshot.
+fn gateways(inputs: &Inputs, edge: &str, network: &str) -> Vec<IpAddr> {
     inputs
         .snapshots
-        .get(site)
+        .get(edge)
         .and_then(|s| s.inventory.networks.iter().find(|n| n.id == network))
         .map(|n| {
             n.subnets
@@ -105,7 +104,6 @@ fn gateways(inputs: &Inputs, site: &str, network: &str) -> Vec<IpAddr> {
 fn target(
     inputs: &Inputs,
     edge: &str,
-    site: &str,
     network: &str,
     family: Family,
     generation: &str,
@@ -113,7 +111,7 @@ fn target(
     let (g, t) = inputs
         .nat_targets
         .get(&(edge.to_owned(), network.to_owned(), family))?;
-    (g == generation && gateways(inputs, site, network).contains(&t.ip().to_canonical())).then_some(*t)
+    (g == generation && gateways(inputs, edge, network).contains(&t.ip().to_canonical())).then_some(*t)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -122,7 +120,6 @@ fn target(
 /// A policy an operator confirmed (`unifi_network_approvals`), by (edge, network).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Approval {
-    pub site: String,
     pub generation: String,
     pub policy: NetworkPolicy,
 }
@@ -135,7 +132,7 @@ pub fn load_approvals(c: &Connection) -> rusqlite::Result<Approvals> {
 
 fn approvals(c: &Connection, edge: Option<&str>) -> rusqlite::Result<Approvals> {
     let mut st = c.prepare(
-        "SELECT edge_id, network_id, site_id, generation, redirect, ipv6, destination FROM unifi_network_approvals
+        "SELECT edge_id, network_id, generation, redirect, ipv6, destination FROM unifi_network_approvals
         WHERE ?1 IS NULL OR edge_id = ?1",
     )?;
     let rows = st.query_map([edge], |r| {
@@ -143,13 +140,12 @@ fn approvals(c: &Connection, edge: Option<&str>) -> rusqlite::Result<Approvals> 
         Ok((
             (r.get::<_, String>(0)?, network.clone()),
             Approval {
-                site: r.get(2)?,
-                generation: r.get(3)?,
+                generation: r.get(2)?,
                 policy: NetworkPolicy {
                     network,
-                    redirect: parse(&r.get::<_, String>(4)?),
-                    ipv6: parse(&r.get::<_, String>(5)?),
-                    destination: parse(&r.get::<_, String>(6)?),
+                    redirect: parse(&r.get::<_, String>(3)?),
+                    ipv6: parse(&r.get::<_, String>(4)?),
+                    destination: parse(&r.get::<_, String>(5)?),
                 },
             },
         ))
@@ -161,9 +157,7 @@ fn approvals(c: &Connection, edge: Option<&str>) -> rusqlite::Result<Approvals> 
 /// the same transaction so restoring the old settings cannot silently reactivate it.
 pub fn retain_approvals(tx: &Transaction<'_>, def: &EdgeDef) -> rusqlite::Result<()> {
     for ((edge, network), approval) in approvals(tx, Some(&def.id))? {
-        if super::edge_site(def) == Some(approval.site.as_str())
-            && def.settings.unifi.networks.contains(&approval.policy)
-        {
+        if def.settings.unifi.networks.contains(&approval.policy) {
             continue;
         }
         tx.execute(
@@ -174,12 +168,11 @@ pub fn retain_approvals(tx: &Transaction<'_>, def: &EdgeDef) -> rusqlite::Result
     Ok(())
 }
 
-/// An operator confirmed `policy` on `edge` for `site` under `generation`; a policy with every
-/// field off is no policy, and forgets the confirmation.
+/// An operator confirmed `policy` on `edge` under its controller `generation`; a policy with
+/// every field off is no policy, and forgets the confirmation.
 pub fn approve(
     tx: &Transaction<'_>,
     edge: &str,
-    site: &str,
     generation: &str,
     policy: &NetworkPolicy,
     now: &str,
@@ -192,13 +185,12 @@ pub fn approve(
         return Ok(());
     }
     tx.execute(
-        "INSERT OR REPLACE INTO unifi_network_approvals(edge_id, network_id, site_id, generation, redirect, ipv6,
+        "INSERT OR REPLACE INTO unifi_network_approvals(edge_id, network_id, generation, redirect, ipv6,
              destination, approved_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
         params![
             edge,
             policy.network,
-            site,
             generation,
             text(&policy.redirect),
             text(&policy.ipv6),
@@ -216,21 +208,19 @@ pub fn is_off(p: &NetworkPolicy) -> bool {
 }
 
 /// Why `def`'s policy `p` doesn't apply now, if it doesn't: it applies only as an operator
-/// confirmed it, for the edge's site, under the controller generation in force.
+/// confirmed it, under the edge's controller generation in force.
 pub fn suspended(inputs: &Inputs, def: &EdgeDef, p: &NetworkPolicy) -> Option<&'static str> {
     if is_off(p) {
         return None;
     }
-    let Some(c) = inputs.controller.as_ref() else {
-        return Some("no UniFi controller is set: the policy is suspended");
+    let Some(c) = inputs.controller(&def.id) else {
+        return Some("the edge has no UniFi controller: the policy is suspended");
     };
     let Some(a) = inputs.approvals.get(&(def.id.clone(), p.network.clone())) else {
         return Some("not confirmed: confirm it (PUT unifi/network-policies) for it to apply");
     };
     if a.generation != c.generation {
         Some("confirmed under another controller: suspended until it is confirmed again")
-    } else if super::edge_site(def) != Some(a.site.as_str()) {
-        Some("confirmed for another site: suspended until it is confirmed again")
     } else if a.policy != *p {
         Some("changed since it was confirmed: suspended until it is confirmed again")
     } else {
@@ -265,119 +255,93 @@ pub fn suspended_networks(inputs: &Inputs, def: &EdgeDef) -> BTreeSet<String> {
         .collect()
 }
 
-/// The listener edge may differ from the controller edge. Keep its old ports
-/// until every managed redirect is either covered by a current check or gone.
+/// Keep the edge's old ports until every managed redirect is either covered by a current check
+/// or gone.
 pub fn cleanup_pending(inputs: &Inputs, def: &EdgeDef) -> bool {
-    let site = super::edge_site(def);
     let policies = in_force(inputs, def);
     inputs.nat_rules.iter().any(|r| {
         r.owner_edge == def.id
             && r.live()
-            && !(site == Some(r.site.as_str())
-                && policies.iter().any(|p| {
-                    p.network == r.network
-                        && p.redirect != RedirectMode::Off
-                        && p.redirected().contains(&r.family)
-                }))
+            && !policies.iter().any(|p| {
+                p.network == r.network
+                    && p.redirect != RedirectMode::Off
+                    && p.redirected().contains(&r.family)
+            })
     })
 }
 
-/// The keys whose rules are wanted: every intent's, and both families' of every suspended
-/// policy, including its existing rules on a previous site.
-pub fn wanted_keys(inputs: &Inputs, model: &Model) -> BTreeSet<String> {
-    let mut out: BTreeSet<String> = intents(inputs, model).into_iter().map(|i| i.key).collect();
-    for e in model.edges.values() {
-        let Some(site) = super::edge_site(e) else { continue };
-        for p in e
-            .settings
-            .unifi
-            .networks
-            .iter()
-            .filter(|p| suspended(inputs, e, p).is_some())
-        {
-            out.extend(Family::BOTH.iter().map(|f| nat_key(&e.id, site, &p.network, *f)));
-            out.extend(
-                inputs
-                    .nat_rules
-                    .iter()
-                    .filter(|r| r.owner_edge == e.id && r.network == p.network)
-                    .map(|r| r.key.clone()),
-            );
-        }
+/// The keys whose rules `def` wants: every intent's, and both families' of every suspended
+/// policy, including its existing rules.
+pub fn wanted_keys(inputs: &Inputs, def: &EdgeDef) -> BTreeSet<String> {
+    let mut out: BTreeSet<String> = intents(inputs, def).into_iter().map(|i| i.key).collect();
+    if inputs.controller(&def.id).is_none() {
+        return out;
+    }
+    for p in def
+        .settings
+        .unifi
+        .networks
+        .iter()
+        .filter(|p| suspended(inputs, def, p).is_some())
+    {
+        out.extend(Family::BOTH.iter().map(|f| nat_key(&def.id, &p.network, *f)));
+        out.extend(
+            inputs
+                .nat_rules
+                .iter()
+                .filter(|r| r.owner_edge == def.id && r.network == p.network)
+                .map(|r| r.key.clone()),
+        );
     }
     out
 }
 
-/// How many NAT intents a model asks for: every redirected family of every integrated edge's
-/// policies (what `config::validate` bounds by [`MAX_NAT_INTENTS`]).
-pub fn intent_count(model: &Model) -> usize {
-    model
-        .edges
-        .values()
-        .filter(|e| super::edge_site(e).is_some())
-        .flat_map(|e| e.settings.unifi.networks.iter())
-        .filter(|p| p.redirect != RedirectMode::Off)
-        .map(|p| p.redirected().len())
-        .sum()
-}
-
-/// Every NAT intent of the controller in force, sorted by key.
-pub fn intents(inputs: &Inputs, model: &Model) -> Vec<NatIntent> {
-    let Some(c) = inputs.controller.as_ref() else {
+/// `def`'s NAT intents under its controller in force, sorted by key.
+pub fn intents(inputs: &Inputs, def: &EdgeDef) -> Vec<NatIntent> {
+    let Some(c) = inputs.controller(&def.id) else {
         return Vec::new();
     };
     let mut out = Vec::new();
-    for e in model.edges.values() {
-        let Some(site) = super::edge_site(e) else { continue };
-        for p in in_force(inputs, e)
-            .iter()
-            .filter(|p| p.redirect != RedirectMode::Off)
-        {
-            for f in p.redirected() {
-                out.push(NatIntent {
-                    key: nat_key(&e.id, site, &p.network, *f),
-                    generation: c.generation.clone(),
-                    edge: e.id.clone(),
-                    site: site.to_owned(),
-                    network: p.network.clone(),
-                    family: *f,
-                    mode: p.redirect,
-                    target: target(inputs, &e.id, site, &p.network, *f, &c.generation),
-                });
-            }
+    for p in in_force(inputs, def)
+        .iter()
+        .filter(|p| p.redirect != RedirectMode::Off)
+    {
+        for f in p.redirected() {
+            out.push(NatIntent {
+                key: nat_key(&def.id, &p.network, *f),
+                generation: c.generation.clone(),
+                edge: def.id.clone(),
+                network: p.network.clone(),
+                family: *f,
+                mode: p.redirect,
+                target: target(inputs, &def.id, &p.network, *f, &c.generation),
+            });
         }
     }
+    // At most two families of at most `MAX_NETWORK_POLICIES` networks: within
+    // `MAX_NAT_INTENTS` (`picket_api::unifi_nat`).
     out.sort_by(|a, b| a.key.cmp(&b.key));
-    if out.len() > MAX_NAT_INTENTS {
-        // The config check refuses this; a missing intent removes nothing on the edge.
-        tracing::warn!(
-            intents = out.len(),
-            "more port-53 NAT intents than a manifest carries"
-        );
-        out.truncate(MAX_NAT_INTENTS);
-    }
     out
 }
 
-/// The designated edge `def`'s NAT requests: the intents, and every rule Picket created that
-/// isn't gone, those no intent or suspended policy wants ([`wanted_keys`]) marked `remove`.
-/// Nothing for any other edge.
-pub fn requests(inputs: &Inputs, model: &Model, def: &EdgeDef) -> (Vec<NatIntent>, Vec<NatRule>) {
-    if inputs.controller.as_ref().is_none_or(|c| c.edge != def.id) {
+/// The integrated edge `def`'s NAT requests: its intents, and every rule Picket created on its
+/// controller that isn't gone, those no intent or suspended policy wants ([`wanted_keys`])
+/// marked `remove`. Nothing for an edge without a controller.
+pub fn requests(inputs: &Inputs, def: &EdgeDef) -> (Vec<NatIntent>, Vec<NatRule>) {
+    if inputs.controller(&def.id).is_none() {
         return (Vec::new(), Vec::new());
     }
-    let intents = intents(inputs, model);
-    let keys = wanted_keys(inputs, model);
+    let intents = intents(inputs, def);
+    let keys = wanted_keys(inputs, def);
     let mut rules: Vec<NatRule> = inputs
         .nat_rules
         .iter()
-        .filter(|r| r.live())
+        .filter(|r| r.owner_edge == def.id && r.live())
         .map(|r| NatRule {
             marker: r.marker.clone(),
             key: r.key.clone(),
             generation: r.generation.clone(),
             edge: r.owner_edge.clone(),
-            site: r.site.clone(),
             network: r.network.clone(),
             family: r.family,
             rule_id: r.rule_id.clone(),
@@ -391,6 +355,7 @@ pub fn requests(inputs: &Inputs, model: &Model, def: &EdgeDef) -> (Vec<NatIntent
         // Removals first: the rest wait for room.
         rules.sort_by_key(|r| !r.remove);
         tracing::warn!(
+            edge = %def.id,
             rules = rules.len(),
             "more Picket NAT rules than a manifest carries"
         );
@@ -409,7 +374,6 @@ pub struct RuleRow {
     pub marker: String,
     pub key: String,
     pub owner_edge: String,
-    pub site: String,
     pub network: String,
     pub family: Family,
     pub generation: String,
@@ -443,28 +407,26 @@ impl RuleRow {
     }
 }
 
-const RULE_COLUMNS: &str =
-    "marker, intent_key, owner_edge, site_id, network_id, family, generation, rule_id, state,
+const RULE_COLUMNS: &str = "marker, intent_key, owner_edge, network_id, family, generation, rule_id, state,
     error_code, error_detail, reported_by, updated_at";
 
 fn rule_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<RuleRow> {
-    let code: Option<String> = r.get(9)?;
+    let code: Option<String> = r.get(8)?;
     Ok(RuleRow {
         marker: r.get(0)?,
         key: r.get(1)?,
         owner_edge: r.get(2)?,
-        site: r.get(3)?,
-        network: r.get(4)?,
-        family: Family::parse(&r.get::<_, String>(5)?).unwrap_or_default(),
-        generation: r.get(6)?,
-        rule_id: r.get(7)?,
-        state: r.get(8)?,
+        network: r.get(3)?,
+        family: Family::parse(&r.get::<_, String>(4)?).unwrap_or_default(),
+        generation: r.get(5)?,
+        rule_id: r.get(6)?,
+        state: r.get(7)?,
         error: code.map(|code| ControllerError {
             code,
-            detail: r.get::<_, Option<String>>(10).ok().flatten().unwrap_or_default(),
+            detail: r.get::<_, Option<String>>(9).ok().flatten().unwrap_or_default(),
         }),
-        reported_by: r.get(11)?,
-        updated_at: r.get(12)?,
+        reported_by: r.get(10)?,
+        updated_at: r.get(11)?,
     })
 }
 
@@ -485,12 +447,11 @@ fn rule(c: &Connection, marker: &str) -> rusqlite::Result<Option<RuleRow>> {
     .optional()
 }
 
-/// Stores what `edge` reported of the NAT work: the designated edge's results under the
-/// generation in force, and the rules any edge found or holds. Only the designated edge's report
-/// changes or ends a rule core knows; another edge's (a former designated edge reporting the
-/// creates it held) only adds one core never heard of. A tombstone comes back only when the
-/// designated edge finds the rule on the controller again. Returns whether the rules' identity
-/// changed (the designated edge's manifest follows).
+/// Stores what `edge` reported of the NAT work on its controller: its results under the
+/// generation in force, and the rules of its own intents it found or holds. Only while the edge
+/// has a controller does its report change or end a rule core knows; otherwise it only adds one
+/// core never heard of. A tombstone comes back only when the edge finds the rule on its
+/// controller again. Returns whether the rules' identity changed (the edge's manifest follows).
 pub fn note_reports(
     tx: &Transaction<'_>,
     edge: &str,
@@ -498,13 +459,9 @@ pub fn note_reports(
     rules: &BTreeMap<String, NatRule>,
     now: &str,
 ) -> rusqlite::Result<bool> {
-    let c = super::store::controller(tx)?;
-    let designated = c.as_ref().filter(|c| c.edge == edge);
-    if let Some(c) = designated {
-        tx.execute(
-            "DELETE FROM unifi_nat_results WHERE edge_id = ?1 OR generation != ?2",
-            params![edge, c.generation],
-        )?;
+    let controller = super::store::controller(tx, edge)?;
+    if let Some(c) = &controller {
+        tx.execute("DELETE FROM unifi_nat_results WHERE edge_id = ?1", [edge])?;
         for (k, r) in results
             .iter()
             .filter(|(k, r)| r.generation == c.generation && **k == r.key)
@@ -534,13 +491,16 @@ pub fn note_reports(
         }
     }
     let mut changed = false;
-    for (m, r) in rules.iter().filter(|(m, r)| **m == r.marker) {
+    for (m, r) in rules.iter().filter(|(m, r)| **m == r.marker && r.edge == edge) {
         let before = rule(tx, m)?;
-        let write = match (&before, designated.is_some()) {
+        let write = match (&before, controller.is_some()) {
             (None, _) => r.state != RuleState::Removed,
             (Some(_), false) => false,
             (Some(b), true) if !b.live() => {
-                r.state == RuleState::Owned && designated.is_some_and(|ctl| ctl.generation == r.generation)
+                r.state == RuleState::Owned
+                    && controller
+                        .as_ref()
+                        .is_some_and(|ctl| ctl.generation == r.generation)
             }
             (Some(_), true) => true,
         };
@@ -552,9 +512,9 @@ pub fn note_reports(
             .is_none_or(|b| !b.live() || b.rule_id != r.rule_id || b.generation != r.generation)
             || r.state == RuleState::Removed;
         tx.execute(
-            "INSERT INTO unifi_nat_rules(marker, intent_key, owner_edge, site_id, network_id, family, generation,
+            "INSERT INTO unifi_nat_rules(marker, intent_key, owner_edge, network_id, family, generation,
                  rule_id, state, error_code, error_detail, reported_by, first_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?13)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?12)
              ON CONFLICT(marker) DO UPDATE SET generation = excluded.generation,
                  rule_id = COALESCE(excluded.rule_id, unifi_nat_rules.rule_id), state = excluded.state,
                  error_code = excluded.error_code, error_detail = excluded.error_detail,
@@ -563,7 +523,6 @@ pub fn note_reports(
                 m,
                 r.key,
                 r.edge,
-                r.site,
                 r.network,
                 r.family.as_str(),
                 r.generation,
@@ -587,8 +546,8 @@ pub enum DismissError {
 }
 
 /// A person dismisses a rule Picket can't prove gone: it becomes a tombstone. Only a rule not
-/// proven Picket's under the generation in force: one released, unproven, of another
-/// generation, or with no controller at all.
+/// proven Picket's under its edge's controller generation in force: one released, unproven, of
+/// another generation, or whose edge has no controller at all.
 pub fn dismiss(
     tx: &Transaction<'_>,
     marker: &str,
@@ -597,7 +556,7 @@ pub fn dismiss(
     let Some(r) = rule(tx, marker)?.filter(RuleRow::live) else {
         return Ok(Err(DismissError::NotFound));
     };
-    let generation = super::store::generation(tx)?;
+    let generation = super::store::generation(tx, &r.owner_edge)?;
     if r.proven_now(generation.as_deref()) {
         return Ok(Err(DismissError::StillOwned));
     }
@@ -611,8 +570,8 @@ pub fn dismiss(
 // ---------------------------------------------------------------------------------------------
 // The integrated edges' reports
 
-/// Stores what `edge` reported of its networks. Returns whether a target changed: the
-/// designated edge's intents then change too.
+/// Stores what `edge` reported of its networks. Returns whether a target changed: its intents
+/// then change too.
 pub fn note_networks(
     tx: &Transaction<'_>,
     edge: &str,
@@ -677,13 +636,8 @@ pub fn note_networks(
     Ok(load_targets(tx)? != before)
 }
 
-/// The designated edge, if a controller is set.
-pub fn designated(c: &Connection) -> rusqlite::Result<Option<String>> {
-    Ok(super::store::controller(c)?.map(|c| c.edge))
-}
-
-/// An edge is deleted: its reports go. The rules Picket created for its networks stay until the
-/// designated edge removes them (no intent wants them any more).
+/// An edge is deleted: its reports go. The rules Picket created on its controller stay until a
+/// person dismisses them (the edge can't be deleted while it has a controller).
 pub fn forget_edge(tx: &Transaction<'_>, edge: &str) -> rusqlite::Result<()> {
     tx.execute("DELETE FROM unifi_network_status WHERE edge_id = ?1", [edge])?;
     tx.execute("DELETE FROM unifi_network_approvals WHERE edge_id = ?1", [edge])?;
@@ -699,29 +653,28 @@ pub struct PolicyRow {
     /// The integrated edge (for a cleanup row, the edge the rule was made for, which may be
     /// gone).
     pub edge: String,
-    pub site: String,
     /// The network's controller id.
     pub network: String,
-    /// Its name in the site's latest read; none when the read doesn't have it.
+    /// Its name in the edge's latest read; none when the read doesn't have it.
     pub name: Option<String>,
     /// The policy set (every field off when none is set).
     pub policy: NetworkPolicy,
     /// Why the policy doesn't apply now, when it doesn't: it wasn't confirmed through
-    /// `PUT unifi/network-policies` as it is, for the edge's site, under the controller
-    /// generation in force. The edge applies it off and Picket's rules stay as they are until
+    /// `PUT unifi/network-policies` as it is, under the edge's controller generation in force. The edge applies it off and Picket's rules stay as they are until
     /// a `PUT` of the policy confirms it again.
     pub suspended: Option<String>,
-    /// What the edge last reported of it under the controller generation in force, while that
+    /// What the edge last reported of it under its controller generation in force, while that
     /// report is of the policy as it applies now (`policy`, or every field off while
     /// suspended); none before then, or when its report is of another generation.
     pub status: Option<NetworkStatus>,
     /// When that report arrived.
     pub status_at: Option<String>,
-    /// Per family, the designated edge's result for the intent under the generation in force;
+    /// Per family, the edge's result for the intent under its controller generation in force;
     /// and one `cleanup_pending` result per rule Picket created that is still to be removed, or
     /// can't be proven gone (`marker` dismisses it).
     pub nat: Vec<NatResult>,
-    /// The controller generation in force (a `PUT` must name it); none without a controller.
+    /// The edge's controller generation in force (a `PUT` must name it); none without a
+    /// controller.
     pub generation: Option<String>,
     /// Whether `PUT unifi/network-policies` takes a change of it.
     pub editable: bool,
@@ -740,7 +693,7 @@ pub struct Reports {
     pub status: Vec<StatusRow>,
     pub results: Vec<(String, NatResult)>,
     pub rules: Vec<RuleRow>,
-    /// Per site, the capabilities of the read its snapshot rests on.
+    /// Per edge, the capabilities of the read its snapshot rests on.
     pub capabilities: BTreeMap<String, picket_api::unifi::Capabilities>,
 }
 
@@ -768,7 +721,7 @@ pub struct StatusRow {
 }
 
 /// Loads [`Reports`].
-pub fn load_reports(c: &Connection, sites: &[String]) -> rusqlite::Result<Reports> {
+pub fn load_reports(c: &Connection, edges: &[String]) -> rusqlite::Result<Reports> {
     let mut st = c.prepare(
         "SELECT edge_id, network_id, family, generation, interface, ingress_reason, dns_state, dns_reason,
             destination_state, destination_reason, target, reported_at, redirect, ipv6, destination
@@ -833,9 +786,9 @@ pub fn load_reports(c: &Connection, sites: &[String]) -> rusqlite::Result<Report
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     let mut capabilities = BTreeMap::new();
-    for s in sites {
-        if let Some(c) = super::store::site_capabilities(c, s)? {
-            capabilities.insert(s.clone(), c);
+    for e in edges {
+        if let Some(c) = super::store::site_capabilities(c, e)? {
+            capabilities.insert(e.clone(), c);
         }
     }
     Ok(Reports {
@@ -872,7 +825,7 @@ fn cleanup(r: &RuleRow, wanted: bool, generation: Option<&str>) -> NatResult {
         ),
         _ => (
             "remove_pending",
-            "no policy wants it any more: the designated edge removes it",
+            "no policy wants it any more: its edge removes it",
         ),
     };
     NatResult {
@@ -894,7 +847,7 @@ fn cleanup(r: &RuleRow, wanted: bool, generation: Option<&str>) -> NatResult {
     }
 }
 
-/// Whether a rule row needs a person or the designated edge to act on it: no intent wants it,
+/// Whether a rule row needs a person or its edge to act on it: no intent wants it,
 /// it can't be proven Picket's, or it is a second rule for an intent's key.
 fn outstanding(r: &RuleRow, keys: &BTreeSet<String>, primary: &BTreeMap<String, String>) -> bool {
     match r.rule_state() {
@@ -907,7 +860,7 @@ fn outstanding(r: &RuleRow, keys: &BTreeSet<String>, primary: &BTreeMap<String, 
     }
 }
 
-/// Whether the edge, site and network can take a policy, and the reason when not.
+/// Whether the edge and network can take a policy, and the reason when not.
 struct Fit {
     off_only: bool,
     editable: bool,
@@ -918,7 +871,7 @@ struct Fit {
 fn fit(
     inputs: &Inputs,
     reports: &Reports,
-    site: &str,
+    edge: &str,
     network: Option<&picket_api::unifi::Network>,
     has_policy: bool,
 ) -> Fit {
@@ -928,11 +881,11 @@ fn fit(
         can_manage: false,
         reason: Some(r.to_owned()),
     };
-    let Some(c) = inputs.controller.as_ref() else {
-        return no("no UniFi controller is set");
+    let Some(c) = inputs.controller(edge) else {
+        return no("the edge has no UniFi controller");
     };
-    if !inputs.snapshots.contains_key(site) {
-        return no("no complete read of the site yet");
+    if !inputs.snapshots.contains_key(edge) {
+        return no("no complete read of the edge's controller yet");
     }
     let Some(n) = network else {
         return Fit {
@@ -940,7 +893,7 @@ fn fit(
             off_only: true,
             can_manage: false,
             reason: Some(
-                "the network isn't in the site's latest read: its policy can only be turned off".into(),
+                "the network isn't in the edge's latest read: its policy can only be turned off".into(),
             ),
         };
     };
@@ -960,7 +913,7 @@ fn fit(
     if super::routed(&n.purpose) {
         return off_only("a routed (VPN) network has no local ingress to redirect or filter");
     }
-    let caps = reports.capabilities.get(site);
+    let caps = reports.capabilities.get(edge);
     let why_not = if !c.writes {
         Some("Manage needs controller writes on")
     } else if caps.is_none_or(|k| k.role != picket_api::unifi::Role::Admin) {
@@ -980,17 +933,21 @@ fn fit(
 
 /// The rows of `GET unifi/network-policies` (one edge's with `edge`).
 pub fn rows(inputs: &Inputs, model: &Model, reports: &Reports, edge: Option<&str>) -> Vec<PolicyRow> {
-    let generation = inputs.controller.as_ref().map(|c| c.generation.clone());
     // Results of the intents in force only; rules wanted by those or by a suspended policy.
-    let targets: BTreeMap<_, _> = intents(inputs, model)
-        .into_iter()
-        .map(|i| (i.key, i.target))
-        .collect();
-    let keys = wanted_keys(inputs, model);
+    let mut targets: BTreeMap<String, (String, Option<SocketAddr>)> = BTreeMap::new();
+    let mut keys: BTreeSet<String> = BTreeSet::new();
+    for e in model.edges.values() {
+        targets.extend(
+            intents(inputs, e)
+                .into_iter()
+                .map(|i| (i.key, (i.generation, i.target))),
+        );
+        keys.extend(wanted_keys(inputs, e));
+    }
     let results: BTreeMap<&str, &NatResult> = reports
         .results
         .iter()
-        .filter(|(key, r)| Some(&r.generation) == generation.as_ref() && targets.get(key) == Some(&r.target))
+        .filter(|(key, r)| targets.get(key) == Some(&(r.generation.clone(), r.target)))
         .map(|(k, r)| (k.as_str(), r))
         .collect();
     let primary: BTreeMap<String, String> = results
@@ -998,10 +955,14 @@ pub fn rows(inputs: &Inputs, model: &Model, reports: &Reports, edge: Option<&str
         .filter_map(|(k, r)| r.rule_id.clone().map(|id| ((*k).to_owned(), id)))
         .collect();
     let mut out: Vec<PolicyRow> = Vec::new();
-    let mut seen: BTreeSet<(String, String, String)> = BTreeSet::new();
-    for e in model.edges.values().filter(|e| edge.is_none_or(|x| x == e.id)) {
-        let Some(site) = super::edge_site(e) else { continue };
-        let snap = inputs.snapshots.get(site);
+    let mut seen: BTreeSet<(String, String)> = BTreeSet::new();
+    for e in model
+        .edges
+        .values()
+        .filter(|e| edge.is_none_or(|x| x == e.id) && inputs.controller(&e.id).is_some())
+    {
+        let generation = inputs.generation(&e.id).map(str::to_owned);
+        let snap = inputs.snapshots.get(&e.id);
         let mut nets: Vec<(String, Option<&picket_api::unifi::Network>)> = snap
             .map(|s| {
                 s.inventory
@@ -1029,7 +990,7 @@ pub fn rows(inputs: &Inputs, model: &Model, reports: &Reports, edge: Option<&str
                     network: id.clone(),
                     ..Default::default()
                 });
-            let f = fit(inputs, reports, site, n, !is_off(&policy));
+            let f = fit(inputs, reports, &e.id, n, !is_off(&policy));
             let suspended = suspended(inputs, e, &policy);
             let applied = if suspended.is_some() {
                 NetworkPolicy {
@@ -1076,22 +1037,20 @@ pub fn rows(inputs: &Inputs, model: &Model, reports: &Reports, edge: Option<&str
             // Results of the intents in force only: one dropped with its policy says nothing.
             let mut nat: Vec<NatResult> = Family::BOTH
                 .iter()
-                .map(|f| nat_key(&e.id, site, &id, *f))
-                .filter(|k| targets.contains_key(k))
+                .map(|f| nat_key(&e.id, &id, *f))
                 .filter_map(|k| results.get(k.as_str()).map(|r| (*r).clone()))
                 .collect();
             nat.extend(
                 reports
                     .rules
                     .iter()
-                    .filter(|r| r.owner_edge == e.id && r.site == site && r.network == id)
+                    .filter(|r| r.owner_edge == e.id && r.network == id)
                     .filter(|r| outstanding(r, &keys, &primary))
                     .map(|r| cleanup(r, keys.contains(&r.key), generation.as_deref())),
             );
-            seen.insert((e.id.clone(), site.to_owned(), id.clone()));
+            seen.insert((e.id.clone(), id.clone()));
             out.push(PolicyRow {
                 edge: e.id.clone(),
-                site: site.to_owned(),
                 network: id,
                 name: n.map(|n| n.name.clone()),
                 policy,
@@ -1107,29 +1066,33 @@ pub fn rows(inputs: &Inputs, model: &Model, reports: &Reports, edge: Option<&str
             });
         }
     }
-    // Rules left over from an edge, site or network no policy row shows: an edge deleted or
-    // moved to another site, a network gone from the read.
-    let mut left: BTreeMap<(String, String, String), Vec<NatResult>> = BTreeMap::new();
+    // Rules left over from an edge or network no policy row shows: an edge whose controller was
+    // removed, a network gone from the read.
+    let mut left: BTreeMap<(String, String), Vec<NatResult>> = BTreeMap::new();
     for r in reports
         .rules
         .iter()
         .filter(|r| edge.is_none_or(|x| x == r.owner_edge))
-        .filter(|r| !seen.contains(&(r.owner_edge.clone(), r.site.clone(), r.network.clone())))
+        .filter(|r| !seen.contains(&(r.owner_edge.clone(), r.network.clone())))
         .filter(|r| outstanding(r, &keys, &primary))
     {
-        left.entry((r.owner_edge.clone(), r.site.clone(), r.network.clone()))
+        left.entry((r.owner_edge.clone(), r.network.clone()))
             .or_default()
-            .push(cleanup(r, keys.contains(&r.key), generation.as_deref()));
+            .push(cleanup(
+                r,
+                keys.contains(&r.key),
+                inputs.generation(&r.owner_edge),
+            ));
     }
-    for ((e, site, network), nat) in left {
+    for ((e, network), nat) in left {
         let name = inputs
             .snapshots
-            .get(&site)
+            .get(&e)
             .and_then(|s| s.inventory.networks.iter().find(|n| n.id == network))
             .map(|n| n.name.clone());
         out.push(PolicyRow {
+            generation: inputs.generation(&e).map(str::to_owned),
             edge: e,
-            site,
             network: network.clone(),
             name,
             policy: NetworkPolicy {
@@ -1140,12 +1103,11 @@ pub fn rows(inputs: &Inputs, model: &Model, reports: &Reports, edge: Option<&str
             status: None,
             status_at: None,
             nat,
-            generation: generation.clone(),
             editable: false,
             off_only: false,
             can_manage: false,
             reason: Some(
-                "outstanding cleanup: no integrated edge serves this network now; the designated edge removes the rules it can prove Picket's, and the rest need removing in UniFi and dismissing".into(),
+                "outstanding cleanup: no policy of an integrated edge covers this network now; its edge removes the rules it can prove Picket's, and the rest need removing in UniFi and dismissing".into(),
             ),
         });
     }
@@ -1160,12 +1122,11 @@ mod tests {
     use picket_api::unifi_nat::Ipv6Dns;
     use std::sync::Arc;
 
-    fn edge(id: &str, site: Option<&str>, policies: Vec<NetworkPolicy>) -> EdgeDef {
+    fn edge(id: &str, policies: Vec<NetworkPolicy>) -> EdgeDef {
         let mut e = EdgeDef {
             id: id.into(),
             ..Default::default()
         };
-        e.settings.unifi.site = site.map(str::to_owned);
         e.settings.unifi.networks = policies;
         e
     }
@@ -1194,7 +1155,8 @@ mod tests {
         }
     }
 
-    fn inputs(c: Option<Controller>) -> Inputs {
+    /// Each controller's edge with a read of it.
+    fn inputs(controllers: Vec<Controller>) -> Inputs {
         let inv = SiteInventory {
             id: "s1".into(),
             networks: ["n1", "n2", "n3"]
@@ -1211,55 +1173,50 @@ mod tests {
                 .collect(),
             ..Default::default()
         };
-        let mut i = Inputs {
-            controller: c,
-            ..Default::default()
-        };
-        i.snapshots.insert(
-            "s1".into(),
-            super::super::Snapshot {
-                site: "s1".into(),
-                read_id: "r1".into(),
-                observed_at: jiff::Timestamp::now(),
-                adoption: true,
-                max_age_s: 86_400,
-                inventory: Arc::new(inv),
-            },
-        );
+        let inv = Arc::new(inv);
+        let mut i = Inputs::default();
+        for c in controllers {
+            i.snapshots.insert(
+                c.edge.clone(),
+                super::super::Snapshot {
+                    site: "s1".into(),
+                    read_id: "r1".into(),
+                    observed_at: jiff::Timestamp::now(),
+                    adoption: true,
+                    max_age_s: 86_400,
+                    inventory: Arc::clone(&inv),
+                },
+            );
+            i.controllers.insert(c.edge.clone(), c);
+        }
         i
     }
 
     fn model() -> Model {
         let mut m = Model::default();
         for e in [
-            edge("d", None, vec![]),
             edge(
                 "a",
-                Some("s1"),
                 vec![
                     pol("n1", RedirectMode::Manage, Ipv6Dns::Redirect),
                     pol("n2", RedirectMode::Check, Ipv6Dns::Reject),
                     pol("n3", RedirectMode::Off, Ipv6Dns::Redirect),
                 ],
             ),
-            edge("b", None, vec![pol("n9", RedirectMode::Manage, Ipv6Dns::Reject)]),
+            edge("b", vec![pol("n9", RedirectMode::Manage, Ipv6Dns::Reject)]),
         ] {
             m.edges.insert(e.id.clone(), e);
         }
         m
     }
 
-    /// Every integrated edge's policies of `m` confirmed for their site under `generation`.
+    /// Every integrated edge's policies of `m` confirmed under `generation`.
     fn approve_all(i: &mut Inputs, m: &Model, generation: &str) {
-        for e in m.edges.values() {
-            let Some(site) = super::super::edge_site(e) else {
-                continue;
-            };
+        for e in m.edges.values().filter(|e| i.controllers.contains_key(&e.id)) {
             for p in &e.settings.unifi.networks {
                 i.approvals.insert(
                     (e.id.clone(), p.network.clone()),
                     Approval {
-                        site: site.into(),
                         generation: generation.into(),
                         policy: p.clone(),
                     },
@@ -1269,9 +1226,9 @@ mod tests {
     }
 
     #[test]
-    fn only_the_designated_edge_gets_intents_with_proven_targets_of_its_generation() {
+    fn an_integrated_edge_gets_its_own_intents_with_proven_targets_of_its_generation() {
         let m = model();
-        let mut i = inputs(Some(controller("d")));
+        let mut i = inputs(vec![controller("a")]);
         approve_all(&mut i, &m, "g1");
         let t = |s: &str| s.parse::<SocketAddr>().unwrap();
         i.nat_targets.insert(
@@ -1287,18 +1244,16 @@ mod tests {
             ("a".into(), "n2".into(), Family::Ipv4),
             ("g1".into(), t("10.0.0.1:53")),
         );
-        assert_eq!(requests(&i, &m, &m.edges["a"]), (vec![], vec![]));
-        assert_eq!(requests(&inputs(None), &m, &m.edges["d"]), (vec![], vec![]));
-        let (it, _) = requests(&i, &m, &m.edges["d"]);
-        // n1 both families, n2 IPv4 only; n3 off and the standalone edge's policy are skipped.
+        assert_eq!(requests(&i, &m.edges["b"]), (vec![], vec![]), "a standalone edge");
+        assert_eq!(requests(&inputs(vec![]), &m.edges["a"]), (vec![], vec![]));
+        let (it, _) = requests(&i, &m.edges["a"]);
+        // n1 both families, n2 IPv4 only; n3 off is skipped.
         assert_eq!(it.len(), 3);
-        assert_eq!(intent_count(&m), 3);
         let by = |n: &str, f: Family| it.iter().find(|x| x.network == n && x.family == f).unwrap();
         let n1v4 = by("n1", Family::Ipv4);
-        assert_eq!(n1v4.key, nat_key("a", "s1", "n1", Family::Ipv4));
+        assert_eq!(n1v4.key, nat_key("a", "n1", Family::Ipv4));
         assert_eq!((n1v4.generation.as_str(), n1v4.edge.as_str()), ("g1", "a"));
         assert_eq!(n1v4.target, Some(t("192.168.1.1:53")));
-        assert_eq!(n1v4.site, "s1");
         assert_eq!(
             by("n1", Family::Ipv6).target,
             None,
@@ -1312,10 +1267,9 @@ mod tests {
         assert_eq!(by("n2", Family::Ipv4).mode, RedirectMode::Check);
     }
 
-    /// A policy applies only as confirmed for the edge's site under the generation in force.
-    /// Confirmed under another generation, for another site, or changed since: the edge gets it
-    /// off, no intent asks for it, and its rules stay wanted (nothing is removed) until it is
-    /// confirmed again.
+    /// A policy applies only as confirmed under the edge's controller generation in force.
+    /// Confirmed under another generation, or changed since: the edge gets it off, no intent asks
+    /// for it, and its rules stay wanted (nothing is removed) until it is confirmed again.
     #[test]
     fn a_policy_applies_only_as_confirmed_under_the_controller_in_force() {
         let mut m = model();
@@ -1324,20 +1278,19 @@ mod tests {
         assert!(is_off(third));
         third.destination = picket_api::edge_config::FwMode::Monitor;
         assert!(!is_off(third));
-        let mut i = inputs(Some(controller("d")));
-        let k = nat_key("a", "s1", "n1", Family::Ipv4);
+        let mut i = inputs(vec![controller("a")]);
+        let k = nat_key("a", "n1", Family::Ipv4);
         i.nat_rules.push(RuleRow {
             marker: "aaaaaaaaaaaaaaaa".into(),
             key: k.clone(),
             owner_edge: "a".into(),
-            site: "s1".into(),
             network: "n1".into(),
             family: Family::Ipv4,
             generation: "g0".into(),
             rule_id: Some("r1".into()),
             state: text(&RuleState::Owned),
             error: None,
-            reported_by: "d".into(),
+            reported_by: "a".into(),
             updated_at: "t".into(),
         });
         let a = &m.edges["a"];
@@ -1358,7 +1311,7 @@ mod tests {
             suspended_networks(&i, a),
             BTreeSet::from(["n1".to_owned(), "n2".to_owned(), "n3".to_owned()])
         );
-        let (it, rules) = requests(&i, &m, &m.edges["d"]);
+        let (it, rules) = requests(&i, &m.edges["a"]);
         assert!(it.is_empty());
         assert_eq!(
             (rules.len(), rules[0].remove),
@@ -1368,7 +1321,7 @@ mod tests {
         // Confirmed again: in force.
         approve_all(&mut i, &m, "g1");
         assert_eq!(in_force(&i, a), a.settings.unifi.networks);
-        assert_eq!(requests(&i, &m, &m.edges["d"]).0.len(), 3);
+        assert_eq!(requests(&i, &m.edges["a"]).0.len(), 3);
         // Changed since (an edge save): that one alone is suspended.
         let mut m2 = m.clone();
         m2.edges.get_mut("a").unwrap().settings.unifi.networks[1].redirect = RedirectMode::Manage;
@@ -1378,15 +1331,7 @@ mod tests {
                 .unwrap()
                 .contains("changed")
         );
-        assert_eq!(requests(&i, &m2, &m2.edges["d"]).0.len(), 2);
-        // Another site: suspended.
-        m2.edges.get_mut("a").unwrap().settings.unifi.site = Some("s2".into());
-        let a2 = &m2.edges["a"];
-        assert!(
-            suspended(&i, a2, &a2.settings.unifi.networks[0])
-                .unwrap()
-                .contains("another site")
-        );
+        assert_eq!(requests(&i, &m2.edges["a"]).0.len(), 2);
         // No confirmation at all, or no controller.
         i.approvals.clear();
         assert!(
@@ -1394,12 +1339,12 @@ mod tests {
                 .unwrap()
                 .contains("not confirmed")
         );
-        assert!(suspended(&inputs(None), a, &a.settings.unifi.networks[0]).is_some());
+        assert!(suspended(&inputs(vec![]), a, &a.settings.unifi.networks[0]).is_some());
         // Turned off: no longer wanted, removed.
         let mut m3 = m.clone();
         m3.edges.get_mut("a").unwrap().settings.unifi.networks.remove(0);
         approve_all(&mut i, &m3, "g1");
-        assert!(requests(&i, &m3, &m3.edges["d"]).1[0].remove);
+        assert!(requests(&i, &m3.edges["a"]).1[0].remove);
     }
 
     fn rule(marker: &str, key: &str, state: RuleState, generation: &str) -> NatRule {
@@ -1408,7 +1353,6 @@ mod tests {
             key: key.into(),
             generation: generation.into(),
             edge: "a".into(),
-            site: "s1".into(),
             network: "n1".into(),
             family: Family::Ipv4,
             rule_id: Some(format!("{marker}00000000")),
@@ -1422,8 +1366,8 @@ mod tests {
         let c = Connection::open_in_memory().unwrap();
         c.execute_batch(crate::db::schema::CORE.sql).unwrap();
         c.execute(
-            "INSERT INTO unifi_controller(id, generation, edge_id, url, api_key_secret, writes, refresh_s, max_age_s, updated_at)
-             VALUES (1, 'g1', 'd', 'https://x', 'k', 1, 300, 86400, 't')",
+            "INSERT INTO unifi_controllers(edge_id, generation, url, api_key_secret, writes, refresh_s, max_age_s, updated_at)
+             VALUES ('a', 'g1', 'https://x', 'k', 1, 300, 86400, 't')",
             [],
         )
         .unwrap();
@@ -1431,17 +1375,32 @@ mod tests {
     }
 
     #[test]
-    fn only_the_designated_edge_changes_or_ends_a_rule_and_tombstones_stay() {
+    fn only_the_rules_edge_changes_or_ends_a_rule_and_tombstones_stay() {
         let mut c = db();
         let tx = c.transaction().unwrap();
         let one = |m: &str, r: NatRule| BTreeMap::from([(m.to_owned(), r)]);
         let none = BTreeMap::new();
-        let k = nat_key("a", "s1", "n1", Family::Ipv4);
-        // A former designated edge adds a create core never heard of.
+        let k = nat_key("a", "n1", Family::Ipv4);
+        // Another edge's report of a's rule is ignored: a's rules are on a's controller.
+        assert!(
+            !note_reports(
+                &tx,
+                "x",
+                &none,
+                &one(
+                    "aaaaaaaaaaaaaaaa",
+                    rule("aaaaaaaaaaaaaaaa", &k, RuleState::Owned, "g0")
+                ),
+                "t0"
+            )
+            .unwrap()
+        );
+        assert!(load_rules(&tx).unwrap().is_empty());
+        // A create core never heard of is added.
         assert!(
             note_reports(
                 &tx,
-                "old",
+                "a",
                 &none,
                 &one(
                     "aaaaaaaaaaaaaaaa",
@@ -1451,50 +1410,31 @@ mod tests {
             )
             .unwrap()
         );
-        // It can't change it afterwards.
-        let mut gone = rule("aaaaaaaaaaaaaaaa", &k, RuleState::Removed, "g0");
-        assert!(!note_reports(&tx, "old", &none, &one("aaaaaaaaaaaaaaaa", gone.clone()), "t2").unwrap());
         assert_eq!(load_rules(&tx).unwrap().len(), 1);
-        // The designated edge reads it back as gone: a tombstone.
+        // The edge reads it back as gone: a tombstone.
+        let mut gone = rule("aaaaaaaaaaaaaaaa", &k, RuleState::Removed, "g0");
         gone.generation = "g1".into();
-        assert!(note_reports(&tx, "d", &none, &one("aaaaaaaaaaaaaaaa", gone), "t3").unwrap());
+        assert!(note_reports(&tx, "a", &none, &one("aaaaaaaaaaaaaaaa", gone), "t3").unwrap());
         assert!(load_rules(&tx).unwrap().is_empty());
-        // The former edge's stale report doesn't bring it back; nor does an unproven one.
-        assert!(
-            !note_reports(
-                &tx,
-                "old",
-                &none,
-                &one(
-                    "aaaaaaaaaaaaaaaa",
-                    rule("aaaaaaaaaaaaaaaa", &k, RuleState::Owned, "g0")
-                ),
-                "t4"
-            )
-            .unwrap()
-        );
-        assert!(
-            !note_reports(
-                &tx,
-                "d",
-                &none,
-                &one(
-                    "aaaaaaaaaaaaaaaa",
-                    rule("aaaaaaaaaaaaaaaa", &k, RuleState::Unproven, "g0")
-                ),
-                "t5"
-            )
-            .unwrap()
-        );
+        // A stale report doesn't bring it back; nor does an unproven one.
+        for (st, g) in [(RuleState::Owned, "g0"), (RuleState::Unproven, "g0")] {
+            assert!(
+                !note_reports(
+                    &tx,
+                    "a",
+                    &none,
+                    &one("aaaaaaaaaaaaaaaa", rule("aaaaaaaaaaaaaaaa", &k, st, g)),
+                    "t4"
+                )
+                .unwrap()
+            );
+        }
         assert!(load_rules(&tx).unwrap().is_empty());
-        let stale = rule("aaaaaaaaaaaaaaaa", &k, RuleState::Owned, "g0");
-        assert!(!note_reports(&tx, "d", &none, &one("aaaaaaaaaaaaaaaa", stale), "t5").unwrap());
-        assert!(load_rules(&tx).unwrap().is_empty());
-        // Found on the controller again by the designated edge: back.
+        // Found on the controller again: back.
         assert!(
             note_reports(
                 &tx,
-                "d",
+                "a",
                 &none,
                 &one(
                     "aaaaaaaaaaaaaaaa",
@@ -1506,7 +1446,7 @@ mod tests {
         );
         assert_eq!(load_rules(&tx).unwrap().len(), 1);
 
-        // Results: the designated edge's, under the generation in force only.
+        // Results: the edge's own, under its controller generation in force only.
         let res = |g: &str| {
             BTreeMap::from([(
                 k.clone(),
@@ -1518,13 +1458,13 @@ mod tests {
                 },
             )])
         };
-        note_reports(&tx, "old", &res("g1"), &BTreeMap::new(), "t7").unwrap();
-        note_reports(&tx, "d", &res("g0"), &BTreeMap::new(), "t8").unwrap();
+        note_reports(&tx, "x", &res("g1"), &BTreeMap::new(), "t7").unwrap();
+        note_reports(&tx, "a", &res("g0"), &BTreeMap::new(), "t8").unwrap();
         let n: i64 = tx
             .query_row("SELECT count(*) FROM unifi_nat_results", [], |r| r.get(0))
             .unwrap();
         assert_eq!(n, 0);
-        note_reports(&tx, "d", &res("g1"), &BTreeMap::new(), "t9").unwrap();
+        note_reports(&tx, "a", &res("g1"), &BTreeMap::new(), "t9").unwrap();
         let n: i64 = tx
             .query_row("SELECT count(*) FROM unifi_nat_results", [], |r| r.get(0))
             .unwrap();
@@ -1535,7 +1475,7 @@ mod tests {
     fn only_a_rule_not_proven_now_is_dismissed() {
         let mut c = db();
         let tx = c.transaction().unwrap();
-        let k = nat_key("a", "s1", "n1", Family::Ipv4);
+        let k = nat_key("a", "n1", Family::Ipv4);
         for (m, st, g) in [
             ("1111111111111111", RuleState::Owned, "g1"),
             ("2222222222222222", RuleState::Unproven, "g0"),
@@ -1544,7 +1484,7 @@ mod tests {
         ] {
             note_reports(
                 &tx,
-                "d",
+                "a",
                 &BTreeMap::new(),
                 &BTreeMap::from([(m.to_owned(), rule(m, &k, st, g))]),
                 "t",
@@ -1581,54 +1521,50 @@ mod tests {
     #[test]
     fn rules_no_intent_wants_are_marked_for_removal_and_listed_as_cleanup() {
         let m = model();
-        let mut i = inputs(Some(controller("d")));
+        let mut i = inputs(vec![controller("a")]);
         approve_all(&mut i, &m, "g1");
-        let k1 = nat_key("a", "s1", "n1", Family::Ipv4);
+        let k1 = nat_key("a", "n1", Family::Ipv4);
         let row = |marker: &str, key: &str, edge: &str, network: &str, state: &str| RuleRow {
             marker: marker.into(),
             key: key.into(),
             owner_edge: edge.into(),
-            site: "s1".into(),
             network: network.into(),
             family: Family::Ipv4,
             generation: "g1".into(),
             rule_id: Some(format!("{marker}00000000")),
             state: state.into(),
             error: None,
-            reported_by: "d".into(),
+            reported_by: "a".into(),
             updated_at: "2026-12-13T00:00:00Z".into(),
         };
         i.nat_rules = vec![
             row("1111111111111111", &k1, "a", "n1", "owned"),
             row(
                 "2222222222222222",
-                &nat_key("a", "s1", "n3", Family::Ipv4),
+                &nat_key("a", "n3", Family::Ipv4),
                 "a",
                 "n3",
                 "owned",
             ),
             row(
                 "3333333333333333",
-                &nat_key("gone", "s1", "n1", Family::Ipv4),
+                &nat_key("gone", "n1", Family::Ipv4),
                 "gone",
                 "n1",
                 "unproven",
             ),
         ];
         assert!(cleanup_pending(&i, &m.edges["a"]));
-        assert!(!cleanup_pending(&i, &m.edges["d"]));
+        assert!(!cleanup_pending(&i, &m.edges["b"]));
         i.nat_rules[1].state = "removed".into();
         assert!(!cleanup_pending(&i, &m.edges["a"]));
         i.nat_rules[1].state = "owned".into();
-        let (_, rules) = requests(&i, &m, &m.edges["d"]);
+        // Only the edge's own rules: the deleted edge's rule isn't on its controller.
+        let (_, rules) = requests(&i, &m.edges["a"]);
         let remove: BTreeMap<&str, bool> = rules.iter().map(|r| (r.marker.as_str(), r.remove)).collect();
         assert_eq!(
             remove,
-            BTreeMap::from([
-                ("1111111111111111", false),
-                ("2222222222222222", true),
-                ("3333333333333333", true)
-            ])
+            BTreeMap::from([("1111111111111111", false), ("2222222222222222", true)])
         );
         assert!(
             rules
@@ -1656,7 +1592,7 @@ mod tests {
         assert!(!left.editable);
         assert_eq!(left.nat[0].error.as_ref().unwrap().code, "unproven");
         // Isolation: edge b (standalone) has no rows, and a's rows are a's.
-        assert!(all.iter().all(|r| r.edge != "b" && r.edge != "d"));
+        assert!(all.iter().all(|r| r.edge != "b"));
     }
 
     #[test]

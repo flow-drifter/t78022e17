@@ -1,4 +1,4 @@
-import { useControllerStatus } from "@/api/queries";
+import { useControllerStatus, useEdgeUnifi } from "@/api/queries";
 import * as React from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { client, unwrap } from "@/api/http";
@@ -23,7 +23,7 @@ export function useGroups(edge?: string) {
 }
 
 const WRITE_STATES = {
-  requested: "Queued for the designated edge", accepted: "Controller accepted, awaiting readback",
+  requested: "Queued for the edge", accepted: "Controller accepted, awaiting readback",
   verified: "Controller verified", failed: "Write failed", expired: "Write expired",
 };
 
@@ -50,10 +50,11 @@ function operation(op: WriteBody["op"]) {
   return "Update tags for " + op.set_device_tags.mac;
 }
 
-export function RecentWrites() {
+/** The recent writes to `edge`'s controller. */
+export function RecentWrites({ edge }: { edge: string }) {
   const writes = useQuery({
-    queryKey: ["unifi", "writes"],
-    queryFn: ({ signal }) => unwrap(client.GET("/api/ui/v1/unifi/writes", { signal })),
+    queryKey: ["unifi", "writes", edge],
+    queryFn: ({ signal }) => unwrap(client.GET("/api/ui/v1/unifi/writes", { signal, params: { query: { edge } } })),
     refetchInterval: (q) => q.state.data?.some(pendingWrite) ? 5_000 : 30_000,
   });
   if (writes.error) return <p role="alert">Cannot read recent changes. {errorMessage(writes.error)}</p>;
@@ -62,7 +63,7 @@ export function RecentWrites() {
     <Panel title="Recent UniFi changes" description="A verified controller change may still be waiting for an edge to apply it.">
       <ul className="divide-y">
         {writes.data.map((w) => <li key={w.id} className="space-y-1 py-2">
-          <SafeText>{w.site}</SafeText> · <SafeText>{operation(w.op)}</SafeText> · <TimeAgo value={w.requested_at} />
+          <SafeText>{operation(w.op)}</SafeText> · <TimeAgo value={w.requested_at} />
           <WriteStatus write={w} />
         </li>)}
       </ul>
@@ -73,16 +74,16 @@ export function RecentWrites() {
 export function ControllerWrite({ body, label, disabled, preview }: {
   body: WriteBody; label: string; disabled: boolean; preview?: React.ReactNode;
 }) {
-  const controller = useControllerStatus();
-  const consumers = controller.data?.edges.filter((e) => e.site === body.site).map((e) => e.edge) ?? [];
+  const controllers = useControllerStatus();
+  const controller = useEdgeUnifi(body.edge);
   const qc = useQueryClient();
   const write = useMutation({
     mutationFn: () => unwrap(client.POST("/api/ui/v1/unifi/writes", { body })),
     onSuccess: () => qc.invalidateQueries({ queryKey: ["unifi", "writes"] }),
   });
   const result = useQuery({
-    queryKey: ["unifi", "writes"],
-    queryFn: ({ signal }) => unwrap(client.GET("/api/ui/v1/unifi/writes", { signal })),
+    queryKey: ["unifi", "writes", body.edge],
+    queryFn: ({ signal }) => unwrap(client.GET("/api/ui/v1/unifi/writes", { signal, params: { query: { edge: body.edge } } })),
     enabled: !!write.data,
     refetchInterval: (query) => {
       const item = query.state.data?.find((w) => w.id === write.data?.id);
@@ -91,18 +92,17 @@ export function ControllerWrite({ body, label, disabled, preview }: {
   });
   const status = result.data?.find((w) => w.id === write.data?.id) ?? write.data;
   const pending = !!status && pendingWrite(status);
-  const blocked = controller.data?.controller?.generation !== body.generation || disabled || (pending && status.state !== "verified") || write.isPending || !controller.data.writes_enabled || controller.isError;
+  const blocked = controller?.controller.generation !== body.generation || disabled || (pending && status.state !== "verified") || write.isPending || !controller.writes_enabled || controllers.isError;
   React.useEffect(() => {
     if (status?.state === "verified") void qc.invalidateQueries({ queryKey: ["unifi"], predicate: (q) => q.queryKey[1] !== "writes" });
   }, [qc, status?.state, pending]);
   return (
     <div className="space-y-2">
       {blocked ? <Button disabled>{label}</Button> : (
-        <Confirm key={JSON.stringify([body, consumers, controller.data?.controller?.updated_at, controller.data?.last_complete_read?.read_id])}
+        <Confirm key={JSON.stringify([body, controller.controller.updated_at, controller.last_complete_read?.read_id])}
           title={label + "?"} confirmLabel="Send to UniFi" onConfirm={() => write.mutate()}
           description={<div className="space-y-2">
-            <p>Changes apply across the UniFi site <SafeText>{body.site}</SafeText>, including other applications.</p>
-            <p>Edges using this site · <SafeText>{consumers.join(", ")}</SafeText></p>
+            <p>Changes apply on the UniFi controller of edge <SafeText>{body.edge}</SafeText>, including other applications that use it.</p>
             {preview}
           </div>}>
           <Button>{label}</Button>
@@ -119,8 +119,9 @@ export function MembershipEditor({ device: d }: { device: (ClientView | DeviceVi
   const memberships = clientDevice ? d.groups ?? [] : d.tags;
   const groups = useGroups(d.edge);
   const status = useControllerStatus();
-  const writable = status.data?.writes_enabled && !status.error;
-  const capabilities = status.data?.last_complete_read?.capabilities;
+  const unifi = useEdgeUnifi(d.edge);
+  const writable = unifi?.writes_enabled && !status.error;
+  const capabilities = unifi?.last_complete_read?.capabilities;
   const canEditMemberships = writable && (clientDevice ? capabilities?.groups : capabilities?.tags);
   const [alias, setAlias] = React.useState(d.name ?? "");
   const [edits, setEdits] = React.useState<Record<string, boolean>>({});
@@ -136,7 +137,7 @@ export function MembershipEditor({ device: d }: { device: (ClientView | DeviceVi
   const kind = clientDevice ? "client_group" : "device_tag";
   const mapped = groups.data?.flatMap((g) => {
     const binding = g.bindings.find((b) => b.edge === d.edge && b.state === "active");
-    return g.generation === d.generation && g.site === d.site && g.kind === kind && binding ? [{ ...g, profile: binding.profile }] : [];
+    return g.generation === d.generation && g.edge === d.edge && g.kind === kind && binding ? [{ ...g, profile: binding.profile }] : [];
   }) ?? [];
   const member = (id: string) => memberships.includes(id);
   const changes = {
@@ -165,7 +166,7 @@ export function MembershipEditor({ device: d }: { device: (ClientView | DeviceVi
                   <p key={g.id}>{member(g.id) ? "Leave" : "Join"} <SafeText>{g.name}</SafeText> · <SafeText>{g.profile}</SafeText> on <SafeText>{d.edge}</SafeText></p>
                 ))}
               </>}
-              body={{ generation: d.generation, site: d.site, op: clientDevice ? { set_client_groups: changes } : { set_device_tags: changes } }} />
+              body={{ generation: d.generation, edge: d.edge, op: clientDevice ? { set_client_groups: changes } : { set_device_tags: changes } }} />
           </fieldset>
         )}
       </QueryView>
@@ -173,7 +174,7 @@ export function MembershipEditor({ device: d }: { device: (ClientView | DeviceVi
         <div className="flex flex-wrap items-end gap-2 border-t pt-4">
           <Field className="grow" label="Client alias">{(control) => <Input {...control} disabled={!writable} value={alias} onChange={(e) => setAlias(e.target.value)} />}</Field>
           <ControllerWrite disabled={!writable || alias.trim() === (d.name ?? "")} label="Rename in UniFi"
-            preview={<p><SafeText>{d.name || d.mac}</SafeText> → <SafeText>{alias.trim() || "Remove alias"}</SafeText></p>} body={{ generation: d.generation, site: d.site, op: { rename_client: { mac: d.mac, name: alias.trim() } } }} />
+            preview={<p><SafeText>{d.name || d.mac}</SafeText> → <SafeText>{alias.trim() || "Remove alias"}</SafeText></p>} body={{ generation: d.generation, edge: d.edge, op: { rename_client: { mac: d.mac, name: alias.trim() } } }} />
         </div>
       )}
     </div>

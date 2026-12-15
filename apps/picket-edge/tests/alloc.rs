@@ -666,7 +666,7 @@ fn integrated_choice_allocates_nothing_after_decoding() {
             "profiles": {"home": profile(&[]), "kids": profile(&["block-common"])},
             "upstreams": {"up1": {"protocol": "udp", "ip": "127.0.0.1", "port": 9}},
             "upstream_groups": {"g": {"upstreams": ["up1"]}},
-            "unifi": {"site": "s1"},
+            "unifi": {"controller": {"generation": "g1"}},
         }))
         .unwrap();
         let oid = format!("{:064x}", 77);

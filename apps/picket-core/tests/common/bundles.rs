@@ -29,6 +29,26 @@ pub async fn get(c: &Core, path: &str) -> (StatusCode, Value) {
 }
 
 /// Creates (or replaces) an entity through the UI API.
+/// Gives `edge` its own UniFi controller (#741), which makes it integrated: a secret holding the
+/// API key, then the controller. Returns the controller's generation.
+pub async fn connect_unifi(c: &Core, edge: &str) -> String {
+    let r = ui(c, Method::PUT, "/secrets/unifi_test_key")
+        .json(&serde_json::json!({"value": "k-test"}))
+        .send()
+        .await
+        .unwrap();
+    assert!(r.status().is_success(), "{}", r.status());
+    let r = ui(c, Method::PUT, &format!("/unifi/controllers/{edge}"))
+        .json(&serde_json::json!({"url": "https://192.0.2.1", "api_key_secret": "unifi_test_key"}))
+        .send()
+        .await
+        .unwrap();
+    let st = r.status();
+    let v: Value = r.json().await.unwrap();
+    assert!(st.is_success(), "{st} {v}");
+    v["generation"].as_str().unwrap().to_owned()
+}
+
 pub async fn put_entity(c: &Core, kind: &str, id: &str, body: Value) {
     let r = ui(c, Method::POST, &format!("/{kind}"))
         .json(&body)

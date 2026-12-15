@@ -18,13 +18,12 @@ fn model() -> Model {
     for p in ["home", "kids", "adults", "infra"] {
         m.profiles.insert(p.into(), profile(p));
     }
-    for (id, site) in [("e1", Some("s1")), ("e2", Some("s1")), ("e3", None)] {
-        let mut def = EdgeDef {
+    for id in ["e1", "e2", "e3"] {
+        let def = EdgeDef {
             id: id.into(),
             name: id.into(),
             ..EdgeDef::default()
         };
-        def.settings.unifi.site = site.map(Into::into);
         m.edges.insert(id.into(), def);
     }
     m.secrets.insert(
@@ -128,38 +127,43 @@ fn site() -> SiteInventory {
     }
 }
 
+fn controller(edge: &str) -> Controller {
+    Controller {
+        generation: "gen1".into(),
+        edge: edge.into(),
+        url: "https://unifi.example".into(),
+        api_key_secret: "unifi_key".into(),
+        trust_store: None,
+        pin_sha256: None,
+        writes: false,
+        refresh_s: 300,
+        max_age_s: 3600,
+        updated_at: String::new(),
+    }
+}
+
+/// e1 and e2 each with its own controller and a read of it; e3 standalone.
 fn inputs(bindings: Vec<Binding>) -> Inputs {
-    let inv = site();
+    let inv = Arc::new(site());
+    let snapshot = || Snapshot {
+        site: "s1".into(),
+        read_id: "r1".into(),
+        observed_at: Timestamp::from_second(1_800_000_000).unwrap(),
+        adoption: true,
+        max_age_s: 3600,
+        inventory: Arc::clone(&inv),
+    };
     Inputs {
         now: Timestamp::from_second(1_800_000_100).unwrap(),
-        controller: Some(Controller {
-            generation: "gen1".into(),
-            edge: "e1".into(),
-            url: "https://unifi.example".into(),
-            api_key_secret: "unifi_key".into(),
-            trust_store: None,
-            pin_sha256: None,
-            writes: false,
-            refresh_s: 300,
-            max_age_s: 3600,
-            updated_at: String::new(),
-        }),
-        snapshots: [(
-            "s1".to_owned(),
-            Snapshot {
-                site: "s1".into(),
-                read_id: "r1".into(),
-                observed_at: Timestamp::from_second(1_800_000_000).unwrap(),
-                adoption: true,
-                max_age_s: 3600,
-                inventory: Arc::new(inv),
-            },
-        )]
-        .into(),
+        controllers: ["e1", "e2"]
+            .into_iter()
+            .map(|e| (e.to_owned(), controller(e)))
+            .collect(),
+        snapshots: [("e1".to_owned(), snapshot()), ("e2".to_owned(), snapshot())].into(),
         bindings,
         nat_targets: Default::default(),
         nat_rules: Vec::new(),
-        gateway_unavailable: None,
+        network_versions: Default::default(),
         approvals: Default::default(),
     }
 }
@@ -169,7 +173,6 @@ fn bind(id: &str, edge: &str, kind: BindingKind, object: &str, profile: &str, ad
         id: id.into(),
         generation: "gen1".into(),
         edge: edge.into(),
-        site: "s1".into(),
         kind,
         object: object.into(),
         profile: profile.into(),
@@ -219,7 +222,7 @@ fn an_assignment_holds_only_what_is_bound() {
     );
     assert_eq!(a.clients[0].ctags, ["kids-tag"]);
     assert_eq!(a.devices[0].profiles, ["infra"]);
-    // e2 shares the site but has its own bindings only.
+    // e2 has its own controller and its own bindings only.
     let b = issue(&i, &m, &m.edges["e2"]).unwrap().assignment;
     assert_eq!(b.networks[0].profile.as_deref(), Some("adults"));
     assert!(b.clients.is_empty());
@@ -239,11 +242,11 @@ fn renames_and_unrelated_memberships_keep_the_assignment() {
     inv.clients[0].name = Some("Emma's tablet".into());
     inv.clients[1].groups.push("g-unrelated".into());
     inv.groups[1].members.push(mac(2));
-    i.snapshots.get_mut("s1").unwrap().inventory = Arc::new(inv);
+    i.snapshots.get_mut("e1").unwrap().inventory = Arc::new(inv);
     let after = issue(&i, &m, &m.edges["e1"]).unwrap();
     assert_eq!(before.lease.id, after.lease.id);
     // A newer read of the same content renews the lease and keeps the id.
-    i.snapshots.get_mut("s1").unwrap().observed_at = Timestamp::from_second(1_800_000_600).unwrap();
+    i.snapshots.get_mut("e1").unwrap().observed_at = Timestamp::from_second(1_800_000_600).unwrap();
     i.now = Timestamp::from_second(1_800_000_700).unwrap();
     let renewed = issue(&i, &m, &m.edges["e1"]).unwrap();
     assert_eq!(renewed.lease.id, before.lease.id);
@@ -258,23 +261,23 @@ fn a_replaced_object_is_never_bound_by_its_name() {
     // The group is deleted and another made under the same name.
     inv.groups[0].id = "g-kids-2".into();
     inv.clients[0].groups = vec!["g-adults".into(), "g-kids-2".into(), "g-unrelated".into()];
-    i.snapshots.get_mut("s1").unwrap().inventory = Arc::new(inv);
+    i.snapshots.get_mut("e1").unwrap().inventory = Arc::new(inv);
     let a = issue(&i, &m, &m.edges["e1"]).unwrap().assignment;
     assert!(a.clients.is_empty(), "{a:?}");
-    let s1 = i.snapshots.get("s1");
+    let s1 = i.snapshots.get("e1");
     assert_eq!(
-        binding_state(&i.bindings[2], Some("s1"), s1, &m, &i.bindings, Some("gen1")),
+        binding_state(&i.bindings[2], s1, &m, &i.bindings, Some("gen1")),
         BindingState::ObjectMissing
     );
     // An additional profile without the network's own doesn't apply.
     let lone = vec![bind("b2", "e1", BindingKind::Network, "lan", "kids", true)];
     assert_eq!(
-        binding_state(&lone[0], Some("s1"), s1, &m, &lone, Some("gen1")),
+        binding_state(&lone[0], s1, &m, &lone, Some("gen1")),
         BindingState::NeedsNetworkProfile
     );
     assert_eq!(
-        binding_state(&lone[0], None, s1, &m, &lone, Some("gen1")),
-        BindingState::SiteMismatch
+        binding_state(&lone[0], None, &m, &lone, Some("gen1")),
+        BindingState::NoSnapshot
     );
     assert!(misleading_name("Picket:Profile:kids", "home"));
     assert!(!misleading_name("Picket:Profile:kids", "kids"));
@@ -313,7 +316,7 @@ fn selection_from_a_built_assignment() {
 fn without_adoption_reports_devices_are_refused() {
     let m = model();
     let mut i = inputs(standard());
-    i.snapshots.get_mut("s1").unwrap().adoption = false;
+    i.snapshots.get_mut("e1").unwrap().adoption = false;
     let a = issue(&i, &m, &m.edges["e1"]).unwrap().assignment;
     assert!(!a.adoption_known);
     assert_eq!(a.devices[0].adoption, Adoption::Unknown);
@@ -334,24 +337,31 @@ fn without_adoption_reports_devices_are_refused() {
 fn nothing_is_issued_without_a_controller_or_snapshot() {
     let m = model();
     let mut i = inputs(standard());
-    i.controller = None;
+    i.controllers.remove("e1");
     assert!(issue(&i, &m, &m.edges["e1"]).is_none());
+    assert!(
+        issue(&i, &m, &m.edges["e2"]).is_some(),
+        "another edge's controller is its own"
+    );
     let mut i = inputs(standard());
     i.snapshots.clear();
     assert!(issue(&i, &m, &m.edges["e1"]).is_none());
 }
 
 #[test]
-fn only_the_designated_edge_gets_the_controller() {
+fn each_integrated_edge_gets_its_own_controller() {
     let m = model();
-    let i = inputs(vec![]);
+    let mut i = inputs(vec![]);
+    i.controllers.get_mut("e2").unwrap().url = "https://other.example".into();
     let (_, c1) = edge_inputs(&i, &m, &m.edges["e1"]);
     let (_, c2) = edge_inputs(&i, &m, &m.edges["e2"]);
+    let (_, c3) = edge_inputs(&i, &m, &m.edges["e3"]);
     let c1 = c1.unwrap();
-    assert!(c2.is_none());
+    assert_eq!(c1.url, "https://unifi.example");
+    assert_eq!(c2.unwrap().url, "https://other.example");
+    assert!(c3.is_none(), "a standalone edge gets none");
     assert_eq!(c1.api_key, "${secret:unifi_key}");
     assert_eq!(controller_secret(&c1).as_deref(), Some("unifi_key"));
-    assert_eq!(c1.sites, ["s1"]);
 }
 
 #[test]
@@ -359,7 +369,6 @@ fn bindings_are_checked() {
     let m = model();
     let i = inputs(standard());
     let body = |edge: &str, kind, object: &str, profile: &str, additional| BindingBody {
-        site: "s1".into(),
         generation: "gen1".into(),
         id: None,
         edge: edge.into(),
@@ -410,10 +419,10 @@ fn bindings_are_checked() {
     );
     assert_eq!(
         check(body("e3", BindingKind::Network, "lan", "kids", false)),
-        "not_integrated"
+        "no_controller"
     );
     let mut none = inputs(standard());
-    none.controller = None;
+    none.controllers.clear();
     assert_eq!(
         code(check_binding(
             &body("e1", BindingKind::Network, "iot", "kids", false),
@@ -447,7 +456,6 @@ fn a_preview_lists_what_would_change_on_the_edges_touched() {
     let p = preview(
         &PreviewBody {
             upsert: vec![BindingBody {
-                site: "s1".into(),
                 generation: "gen1".into(),
                 id: Some("b1".into()),
                 edge: "e1".into(),
@@ -504,7 +512,6 @@ fn a_preview_lists_what_would_change_on_the_edges_touched() {
 fn controller_bodies_are_checked() {
     let m = model();
     let ok = ControllerBody {
-        edge: "e1".into(),
         url: "https://192.168.1.1".into(),
         api_key_secret: "unifi_key".into(),
         trust_store: None,
@@ -513,7 +520,7 @@ fn controller_bodies_are_checked() {
         refresh_s: None,
         max_age_s: None,
     };
-    let c = check_controller(&ok, &m, "now").unwrap();
+    let c = check_controller("e1", &ok, &m, "now").unwrap();
     assert_eq!((c.refresh_s, c.max_age_s), (300, 86_400));
     for (url, kept) in [
         ("https://192.0.2.1/", "https://192.0.2.1"),
@@ -525,7 +532,7 @@ fn controller_bodies_are_checked() {
             url: url.into(),
             ..ok.clone()
         };
-        assert_eq!(check_controller(&b, &m, "now").unwrap().url, kept);
+        assert_eq!(check_controller("e1", &b, &m, "now").unwrap().url, kept);
     }
     for bad in [
         ControllerBody {
@@ -538,10 +545,6 @@ fn controller_bodies_are_checked() {
         },
         ControllerBody {
             url: "https://192.168.1.1/proxy/network".into(),
-            ..ok.clone()
-        },
-        ControllerBody {
-            edge: "nope".into(),
             ..ok.clone()
         },
         ControllerBody {
@@ -575,8 +578,12 @@ fn controller_bodies_are_checked() {
             ..ok.clone()
         },
     ] {
-        assert!(check_controller(&bad, &m, "now").is_err(), "{bad:?}");
+        assert!(check_controller("e1", &bad, &m, "now").is_err(), "{bad:?}");
     }
+    assert!(
+        check_controller("nope", &ok, &m, "now").is_err(),
+        "an unknown edge"
+    );
 }
 
 #[test]
@@ -620,15 +627,14 @@ fn bindings_of_another_controller_generation_grant_nothing() {
     let m = model();
     let mut i = inputs(standard());
     // The same site and object ids on a console put in place of the old one.
-    i.controller.as_mut().unwrap().generation = "gen2".into();
+    i.controllers.get_mut("e1").unwrap().generation = "gen2".into();
     let a = issue(&i, &m, &m.edges["e1"]).unwrap().assignment;
     assert!(a.networks.iter().all(|n| n.profile.is_none()), "{a:?}");
     assert!(a.clients.is_empty() && a.devices.iter().all(|d| d.profiles.is_empty()));
     assert_eq!(
         binding_state(
             &i.bindings[0],
-            Some("s1"),
-            i.snapshots.get("s1"),
+            i.snapshots.get("e1"),
             &m,
             &i.bindings,
             Some("gen2")
@@ -636,14 +642,7 @@ fn bindings_of_another_controller_generation_grant_nothing() {
         BindingState::ControllerChanged
     );
     assert_eq!(
-        binding_state(
-            &i.bindings[0],
-            Some("s1"),
-            i.snapshots.get("s1"),
-            &m,
-            &i.bindings,
-            None
-        ),
+        binding_state(&i.bindings[0], i.snapshots.get("e1"), &m, &i.bindings, None),
         BindingState::ControllerChanged,
         "nor with no controller"
     );
@@ -665,13 +664,13 @@ fn a_lease_is_never_renewed_by_a_longer_age_or_a_clock_set_back() {
     let first = issue(&i, &m, &m.edges["e1"]).unwrap();
     assert_eq!(first.lease.expires_at, 1_800_000_000 + 3600);
     // A longer maximum age applies to later reads, never to the snapshot in force.
-    i.controller.as_mut().unwrap().max_age_s = 86_400;
+    i.controllers.get_mut("e1").unwrap().max_age_s = 86_400;
     assert_eq!(
         issue(&i, &m, &m.edges["e1"]).unwrap().lease.expires_at,
         1_800_000_000 + 3600
     );
     // A shorter one applies at once.
-    i.controller.as_mut().unwrap().max_age_s = 900;
+    i.controllers.get_mut("e1").unwrap().max_age_s = 900;
     assert_eq!(
         issue(&i, &m, &m.edges["e1"]).unwrap().lease.expires_at,
         1_800_000_000 + 900
@@ -689,12 +688,11 @@ fn disabled_networks_are_neither_offered_nor_assigned() {
     let mut i = inputs(standard());
     let mut inv = site();
     inv.networks[1].enabled = false;
-    i.snapshots.get_mut("s1").unwrap().inventory = Arc::new(inv);
+    i.snapshots.get_mut("e1").unwrap().inventory = Arc::new(inv);
     let a = issue(&i, &m, &m.edges["e1"]).unwrap().assignment;
     let ids: Vec<&str> = a.networks.iter().map(|n| n.id.as_str()).collect();
     assert_eq!(ids, ["lan"]);
     let body = BindingBody {
-        site: "s1".into(),
         generation: "gen1".into(),
         id: None,
         edge: "e1".into(),
@@ -724,14 +722,7 @@ fn disabled_networks_are_neither_offered_nor_assigned() {
     let mut b = bind("b9", "e1", BindingKind::Network, "iot", "kids", false);
     b.generation = "gen1".into();
     assert_eq!(
-        binding_state(
-            &b,
-            Some("s1"),
-            i.snapshots.get("s1"),
-            &m,
-            &i.bindings,
-            Some("gen1")
-        ),
+        binding_state(&b, i.snapshots.get("e1"), &m, &i.bindings, Some("gen1")),
         BindingState::ObjectDisabled
     );
 }
@@ -744,7 +735,7 @@ fn a_new_generation_issues_another_assignment_id() {
     let m = model();
     let mut i = inputs(standard());
     let old = issue(&i, &m, &m.edges["e1"]).unwrap();
-    i.controller.as_mut().unwrap().generation = "gen2".into();
+    i.controllers.get_mut("e1").unwrap().generation = "gen2".into();
     for b in &mut i.bindings {
         b.generation = "gen2".into();
     }
@@ -758,7 +749,7 @@ fn a_new_generation_issues_another_assignment_id() {
 
     let mut c = rusqlite::Connection::open_in_memory().unwrap();
     crate::db::schema::create(&mut c, &crate::db::schema::CORE).unwrap();
-    let mut ctl = i.controller.clone().unwrap();
+    let mut ctl = i.controllers["e1"].clone();
     let tx = c.transaction().unwrap();
     ctl = store::put_controller(&tx, &ctl).unwrap();
     tx.commit().unwrap();
@@ -777,61 +768,45 @@ fn a_new_generation_issues_another_assignment_id() {
     assert_eq!(kept, ctl.generation);
 }
 
-/// Assignment conflicts on any number of edges ask the designated edge for one read at a
-/// time; a write waiting for its proof comes first; the request lapses.
+/// An edge's assignment conflicts ask that edge for one read of its own controller at a time;
+/// another edge's controller is asked apart; the request lapses.
 #[test]
 fn conflict_refreshes_are_coalesced() {
     let mut c = rusqlite::Connection::open_in_memory().unwrap();
     crate::db::schema::create(&mut c, &crate::db::schema::CORE).unwrap();
     let t0 = Timestamp::from_second(1_800_000_000).unwrap();
     let after = |s: i64| t0 + jiff::SignedDuration::from_secs(s);
-    assert_eq!(
-        store::request_conflict_refresh(&c, t0, CONFLICT_RETRY_S).unwrap(),
-        None,
+    assert!(
+        !store::request_conflict_refresh(&c, "e1", t0, CONFLICT_RETRY_S).unwrap(),
         "no controller"
     );
     let tx = c.transaction().unwrap();
-    store::put_controller(&tx, &inputs(vec![]).controller.unwrap()).unwrap();
+    store::put_controller(&tx, &controller("e1")).unwrap();
+    store::put_controller(&tx, &controller("e2")).unwrap();
     tx.commit().unwrap();
-    assert_eq!(
-        store::request_conflict_refresh(&c, t0, CONFLICT_RETRY_S)
-            .unwrap()
-            .as_deref(),
-        Some("e1")
-    );
+    assert!(store::request_conflict_refresh(&c, "e1", t0, CONFLICT_RETRY_S).unwrap());
     let first = store::refresh_request(&c, "e1", t0).unwrap().expect("asked");
     assert_eq!(
         store::refresh_request(&c, "e2", t0).unwrap(),
         None,
-        "only the designated edge"
+        "only the edge that reported the conflict"
     );
-    // Another edge's conflict moments later shares it.
-    assert_eq!(
-        store::request_conflict_refresh(&c, after(3), CONFLICT_RETRY_S).unwrap(),
-        None
-    );
+    // Another conflict on the edge moments later shares it.
+    assert!(!store::request_conflict_refresh(&c, "e1", after(3), CONFLICT_RETRY_S).unwrap());
     assert_eq!(
         store::refresh_request(&c, "e1", after(3)).unwrap().as_ref(),
         Some(&first)
     );
+    // Another edge's conflict asks its own controller.
+    assert!(store::request_conflict_refresh(&c, "e2", after(3), CONFLICT_RETRY_S).unwrap());
+    assert!(store::refresh_request(&c, "e2", after(3)).unwrap().is_some());
     // A standing conflict asks again only after the longer period.
-    assert_eq!(
-        store::request_conflict_refresh(&c, after(30), CONFLICT_REFRESH_S).unwrap(),
-        None
-    );
-    assert!(
-        store::request_conflict_refresh(&c, after(61), CONFLICT_REFRESH_S)
-            .unwrap()
-            .is_some()
-    );
+    assert!(!store::request_conflict_refresh(&c, "e1", after(30), CONFLICT_REFRESH_S).unwrap());
+    assert!(store::request_conflict_refresh(&c, "e1", after(61), CONFLICT_REFRESH_S).unwrap());
     let second = store::refresh_request(&c, "e1", after(61)).unwrap().unwrap();
     assert_ne!(second, first);
     // A clock set back never holds a request off.
-    assert!(
-        store::request_conflict_refresh(&c, t0, CONFLICT_REFRESH_S)
-            .unwrap()
-            .is_some()
-    );
+    assert!(store::request_conflict_refresh(&c, "e1", t0, CONFLICT_REFRESH_S).unwrap());
     // It lapses.
     assert_eq!(
         store::refresh_request(&c, "e1", after(CONFLICT_REFRESH_KEEP_S + 1)).unwrap(),

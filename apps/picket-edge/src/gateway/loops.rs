@@ -17,7 +17,7 @@
 //!
 //! Only what can be shown from this host counts. A listener on port 0 has no known port and
 //! matches nothing; an unreadable resolver config shows no forwarders. The bootstrap path
-//! counts only for a designated edge whose controller URL names a host, the one lookup the
+//! counts only for an integrated edge whose controller URL names a host, the one lookup the
 //! edge makes through the host's resolver.
 
 use std::collections::HashSet;
@@ -74,7 +74,7 @@ fn why(cfg: &EdgeConfig, ctx: &Context, own: &[SocketAddr], to: SocketAddr) -> O
     if ctx.is_local(ip) && to.port() == 53 && ctx.forwarders.iter().any(|f| is_picket(ctx, own, *f)) {
         return Some("this host's resolver, which forwards to this edge");
     }
-    if cfg.unifi.site.is_some() && to.port() == 53 && !ctx.is_local(ip) && ctx.gateways.contains(&ip) {
+    if cfg.unifi.integrated() && to.port() == 53 && !ctx.is_local(ip) && ctx.gateways.contains(&ip) {
         return Some("the UniFi gateway, whose DNS is intercepted to or forwarded through this edge");
     }
     None
@@ -240,7 +240,7 @@ pub fn check(edge: &crate::edge::Edge, cfg: &EdgeConfig, config: &str) -> Result
         .as_ref()
         .filter(|h| h.paired.grants_under(Some(config)))
         .map(|h| h.assignment.as_ref())
-        .filter(|a| Some(&a.site) == cfg.unifi.site.as_ref());
+        .filter(|a| Some(a.generation.as_str()) == cfg.unifi.generation());
     check_with(edge, cfg, assignment)
 }
 
@@ -401,7 +401,7 @@ mod tests {
             ..ctx()
         };
         assert!(find(&c, &x).is_empty(), "standalone: nothing shows a loop");
-        c.unifi.site = Some("s1".into());
+        c.unifi.controller = Some(picket_api::unifi::ControllerConfig::default());
         let f = find(&c, &x);
         assert_eq!(f.len(), 1, "{f:?}");
         assert!(f[0].contains("UniFi gateway") && f[0].contains(":53)"));

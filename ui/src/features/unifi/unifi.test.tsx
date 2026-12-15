@@ -1,39 +1,46 @@
 import { describe, expect, it } from "vitest";
 import { act, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
+import fixtures from "@/test/fixtures/core.json";
 import { mockApi, type Route } from "@/test/mock-api";
 import { renderApp } from "@/test/render";
 
 const T = { timeout: 5000 };
-const scope = { site: "site-a", edge: "north" };
+const scope = { edge: "north" };
+const north = { ...(fixtures as unknown as Record<string, { items: Record<string, unknown>[] }>)["/edges"]!.items[0], id: "north", name: "North" };
 const seen = "2026-03-10T12:00:00Z";
 const refused = { ordinary: { refusal: "network_unassigned" }, named: { profiles: [], refusal: "network_unassigned" } };
 const granted = { ordinary: { profile: "kids", selected: "group_profile" }, named: { profiles: ["kids"], selected: "named_group" } };
 const network = {
-  generation: "current", site: scope.site, id: "net1", name: "Classroom", vlan: 21, subnets: ["192.0.2.1/24"], purpose: "corporate", enabled: true, bindings: [],
+  generation: "current", edge: scope.edge, id: "net1", name: "Classroom", vlan: 21, subnets: ["192.0.2.1/24"], purpose: "corporate", enabled: true, bindings: [],
 };
 const binding = {
   ...scope, id: "b1", profile: "kids", kind: "client_group", object: "group-a", name: "Pupils", name_at_bind: "Pupils",
   additional: false, state: "active", created_at: seen, updated_at: seen, renamed: false, misleading_name: false,
 };
-const group = { generation: "current", site: scope.site, kind: "client_group", id: "group-a", name: "Pupils", members: [], bindings: [binding] };
+const group = { generation: "current", edge: scope.edge, kind: "client_group", id: "group-a", name: "Pupils", members: [], bindings: [binding] };
 const client = {
-  generation: "current", site: scope.site, mac: "02:00:00:00:00:01", name: "Lab guest", hostname: "guest", ips: ["192.0.2.44"],
+  generation: "current", edge: scope.edge, mac: "02:00:00:00:00:01", name: "Lab guest", hostname: "guest", ips: ["192.0.2.44"],
   network_id: network.id, active: true, wired: true, last_seen: Date.parse(seen) / 1000,
   uplink: { switch_mac: "02:00:00:00:00:02", port: 3, port_name: "Lab bench" },
   groups: ["unmapped"], oui: null, effective: [{ ...refused, assignment: "r2", edge: scope.edge, ctags: [] }],
 };
+const controller = (writes: boolean) => ({
+  generation: "current", edge: scope.edge, url: "https://console.example", api_key_secret: "key", api_key_set: true, writes,
+  updated_at: seen, refresh_s: 300, max_age_s: 86400,
+});
 function inventory(writes: boolean, extra: Route[] = []) {
   const read = { edge: scope.edge, complete: true, observed_at: seen, read_id: "sample", received_at: seen, started_at: seen,
     capabilities: { groups: true, tags: true, port_history: true, nat: true, role: writes ? "admin" : "readonly", writes } };
   return mockApi([
     ...extra,
+    { path: "/edges", body: { items: [north], next_cursor: null } },
     { path: "/unifi/status", body: {
-      controller: { generation: "current", edge: scope.edge, url: "https://console.example", api_key_secret: "key", api_key_set: true, writes,
-        sites: [scope.site], updated_at: seen, refresh_s: 300, max_age_s: 86400 },
-      last_read: read, last_complete_read: read, writes_enabled: writes,
-      sites: [{ id: scope.site, name: "Campus", observed_at: seen, edges: [scope.edge], freshness: "fresh" }],
-      edges: [{ ...scope, name: "North", designated: true, assignment: "r2", applied: "r1", lease_observed_at: seen, lease_expires_at: "2026-03-11T12:00:00Z", state: "pending" }],
+      edges: [{
+        ...scope, name: "North", controller: controller(writes), last_read: read, last_complete_read: read, writes_enabled: writes,
+        site: { id: "site-a", name: "default", desc: "Campus", read_id: "sample", observed_at: seen, freshness: "fresh" },
+        assignment: "r2", applied: "r1", lease_observed_at: seen, lease_expires_at: "2026-03-11T12:00:00Z", state: "pending",
+      }],
     } },
     { path: "/unifi/clients", body: [client] },
     { path: "/unifi/networks", body: [network] },
@@ -130,13 +137,13 @@ describe("UniFi assignments", () => {
     const save = screen.getByRole("button", { name: "Update membership in UniFi" });
     await user.click(save);
     const review = within(await screen.findByRole("alertdialog"));
-    expect(review.getByText(/Edges using this site/)).toHaveTextContent(scope.edge);
+    expect(review.getByText(/Changes apply on the UniFi controller of edge/)).toHaveTextContent(scope.edge);
     expect(review.getByText(/Join/)).toHaveTextContent(group.name);
     expect(calls.some((c) => c.method === "POST")).toBe(false);
     await user.click(review.getByRole("button", { name: "Send to UniFi" }));
     expect(await screen.findByText(/Controller accepted, awaiting readback/)).toBeVisible();
     expect(screen.getByRole("button", { name: "Update membership in UniFi" })).toBeDisabled();
-    expect(calls.filter((c) => c.method === "POST").map((c) => c.body)).toEqual([{ generation: "current", site: scope.site, op }]);
+    expect(calls.filter((c) => c.method === "POST").map((c) => c.body)).toEqual([{ generation: "current", edge: scope.edge, op }]);
   });
 
   it("refuses to save a preview for a superseded assignment", async () => {
@@ -181,35 +188,49 @@ describe("UniFi assignments", () => {
 
 describe("UniFi configuration", () => {
   it("does not fetch a missing controller or expose write actions during first setup", async () => {
-    const { calls } = mockApi();
-    renderApp("/networks/controller");
+    const { calls } = mockApi([{ path: "/edges", body: { items: [north], next_cursor: null } }]);
+    renderApp("/edges/north?tab=unifi");
     expect(await screen.findByRole("button", { name: "Save controller" }, T)).toBeDisabled();
+    expect(screen.getByText(/the edge is standalone/)).toBeVisible();
     expect(screen.getByRole("switch", { name: "Allow controller writes" })).not.toBeChecked();
     expect(screen.getByLabelText("Refresh interval (seconds)")).toHaveValue(300);
     expect(screen.getByLabelText("Maximum assignment age (seconds)")).toHaveValue(86400);
-    expect(calls.some((c) => c.path === "/unifi/controller")).toBe(false);
+    expect(screen.queryByLabelText(/Designated edge/)).toBeNull();
+    expect(calls.some((c) => c.path.startsWith("/unifi/controllers/"))).toBe(false);
   });
 
-  it("updates the protected key by name and omits read-only configuration fields", async () => {
+  it("updates the edge's own controller by name and omits read-only configuration fields", async () => {
     const user = userEvent.setup();
-    const { calls } = inventory(false, [{
-      method: "PUT", path: "/unifi/controller", body: {
-        edge: scope.edge, url: "https://console.example", api_key_secret: "key", api_key_set: true, writes: false,
-        sites: [scope.site], updated_at: seen, refresh_s: 300, max_age_s: 86400,
-      },
-    }]);
-    renderApp("/networks/controller");
+    const { calls } = inventory(false, [{ method: "PUT", path: "/unifi/controllers/north", body: controller(false) }]);
+    renderApp("/edges/north?tab=unifi");
     await user.click(await screen.findByRole("button", { name: "Save controller" }, T));
-    await waitFor(() => expect(calls.find((c) => c.method === "PUT")?.body).toEqual({
-      edge: scope.edge, url: "https://console.example", api_key_secret: "key", writes: false, refresh_s: 300, max_age_s: 86400,
+    await waitFor(() => expect(calls.find((c) => c.method === "PUT")).toMatchObject({
+      path: "/unifi/controllers/north",
+      body: { url: "https://console.example", api_key_secret: "key", writes: false, refresh_s: 300, max_age_s: 86400 },
     }));
+    expect(calls.find((c) => c.method === "PUT")?.query.get("revision")).toBe("current@" + seen);
     expect(await screen.findByText(/Configuration saved/)).toBeVisible();
+  });
+
+  it("explains that only single-site controllers are supported", async () => {
+    const read = { edge: scope.edge, complete: false, observed_at: seen, read_id: "multi", received_at: seen, started_at: seen,
+      capabilities: { groups: false, tags: false, port_history: false, nat: false, role: "unknown", writes: false },
+      error: { code: "multi_site_unsupported", detail: "the controller lists more than one site" } };
+    mockApi([
+      { path: "/edges", body: { items: [north], next_cursor: null } },
+      { path: "/unifi/status", body: { edges: [{
+        ...scope, name: "North", controller: controller(false), last_read: read, last_complete_read: null, writes_enabled: false,
+        site: { freshness: "missing" }, state: "missing",
+      }] } },
+    ]);
+    renderApp("/edges/north?tab=unifi");
+    expect(await screen.findByText(/supports only single-site controllers/, {}, T)).toBeVisible();
   });
 
   it("warns about remaining managed redirects before turning off writes", async () => {
     const user = userEvent.setup();
     inventory(true);
-    renderApp("/networks/controller");
+    renderApp("/edges/north?tab=unifi");
     await user.click(await screen.findByRole("switch", { name: "Allow controller writes" }, T));
     expect(screen.getByText(/Managed redirects can keep sending DNS/)).toBeVisible();
   });
@@ -217,7 +238,7 @@ describe("UniFi configuration", () => {
   it("warns and requires explicit confirmation before replacing a controller", async () => {
     const user = userEvent.setup();
     const { calls } = inventory(false);
-    renderApp("/networks/controller");
+    renderApp("/edges/north?tab=unifi");
     const url = await screen.findByLabelText("Console URL", {}, T);
     await user.clear(url);
     await user.type(url, "https://replacement.example");
@@ -279,7 +300,7 @@ describe("Site-specific device details", () => {
   it("keeps a gateway separate from the client list and shows a refused adoption state", async () => {
     const user = userEvent.setup();
     inventory(false, [{ path: "/unifi/devices", body: [{
-      generation: "current", site: scope.site, name: "Gateway A", model: "Test model", mac: client.uplink.switch_mac, type: "udm", connected: true,
+      generation: "current", edge: scope.edge, name: "Gateway A", model: "Test model", mac: client.uplink.switch_mac, type: "udm", connected: true,
       adoption: "pending", tags: [], is_gateway: true, ips: ["192.0.2.1"], last_seen: client.last_seen,
       effective: [{ edge: scope.edge, assignment: "r2", ctags: [], ordinary: { refusal: "pending_adoption" }, named: { profiles: [], refusal: "pending_adoption" } }],
     }] }]);
@@ -293,16 +314,16 @@ describe("Site-specific device details", () => {
     expect(editor.queryByLabelText("Client alias")).toBeNull();
   });
 
-  it("reports activation for each edge after reopening the controller page", async () => {
-    inventory(true, [{ path: "/unifi/writes", body: [{
+  it("reports the edge's activation after reopening its controller tab", async () => {
+    const { calls } = inventory(true, [{ path: "/unifi/writes", body: [{
       ...scope, id: "write1", state: "verified", requested_at: seen, verified_at: seen,
       op: { rename_client: { mac: client.mac, name: "New name" } },
-      activation: [{ edge: "north", active: true }, { edge: "south", active: false }],
+      activation: [{ edge: "north", active: false }],
     }] }]);
-    renderApp("/networks/controller");
+    renderApp("/edges/north?tab=unifi");
     expect(await screen.findByText("Controller verified", {}, T)).toBeVisible();
-    expect(screen.getByText(/Active on the edge/)).toHaveTextContent("north");
-    expect(screen.getByText(/Awaiting edge activation/)).toHaveTextContent("south");
+    expect(screen.getByText(/Awaiting edge activation/)).toHaveTextContent("north");
+    expect(calls.find((c) => c.path === "/unifi/writes")?.query.get("edge")).toBe("north");
   });
 });
 

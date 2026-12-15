@@ -380,7 +380,7 @@ pub struct Requests {
     /// The lookup providers the config runs, once it is at hand (`applied.flush_lookups` keeps
     /// their ids).
     pub lookup_providers: Vec<String>,
-    /// The designated edge's controller writes and refresh request (#729).
+    /// An integrated edge's controller writes and refresh request (#729).
     pub controller: crate::controller::ControllerRequests,
 }
 
@@ -471,9 +471,6 @@ pub fn requests_of(v: &serde_json::Value) -> Requests {
             .cloned()
             .unwrap_or_default()
     };
-    let ids_ok = |site: &str, network: &str| {
-        picket_api::unifi::is_object_id(site) && picket_api::unifi::is_object_id(network)
-    };
     for i in list("controller_nat")
         .iter()
         .take(picket_api::unifi_nat::MAX_NAT_INTENTS)
@@ -481,7 +478,7 @@ pub fn requests_of(v: &serde_json::Value) -> Requests {
         if let Ok(n) = picket_api::unifi_nat::NatIntent::deserialize(i)
             && picket_api::unifi::is_object_id(&n.key)
             && !n.generation.is_empty()
-            && ids_ok(&n.site, &n.network)
+            && picket_api::unifi::is_object_id(&n.network)
         {
             controller.nat.push(n);
         }
@@ -492,7 +489,7 @@ pub fn requests_of(v: &serde_json::Value) -> Requests {
     {
         if let Ok(n) = picket_api::unifi_nat::NatRule::deserialize(i)
             && picket_api::unifi_nat::is_marker(&n.marker)
-            && ids_ok(&n.site, &n.network)
+            && picket_api::unifi::is_object_id(&n.network)
             && n.rule_id.as_deref().is_none_or(picket_api::unifi::is_object_id)
         {
             controller.nat_rules.push(n);
@@ -1363,17 +1360,18 @@ impl Convergence {
     }
 
     /// An integrated edge brings its assignment to the one the manifest leases (#729), for the
-    /// site of the config that runs, paired with the config the manifest names: an assignment
+    /// controller generation of the config that runs, paired with the config the manifest names: an assignment
     /// for a config not active yet (one held back, still downloading or failed) is fetched once
     /// that config runs and never grants under another; the one held keeps granting only under
     /// the config it was paired with, and stops once the manifest's config fails to activate
     /// ([`crate::assignment`]).
     async fn apply_assignment(&self, f: &Fetched) {
-        let active = crate::assignment::active_site(&self.edge);
-        // The manifest's config names another site than the one running: its lease is for that
-        // config, so none applies until it runs (nothing fetched for it meanwhile).
-        let site = match &f.config {
-            Some(Ok(c)) if c.policy.unifi.site != active => None,
+        let active = crate::assignment::active_generation(&self.edge);
+        // The manifest's config names another controller generation than the one running: its
+        // lease is for that config, so none applies until it runs (nothing fetched for it
+        // meanwhile).
+        let generation = match &f.config {
+            Some(Ok(c)) if c.policy.unifi.generation() != active.as_deref() => None,
             _ => active,
         };
         let failed = matches!(f.config, Some(Err(_)))
@@ -1388,7 +1386,8 @@ impl Convergence {
             failed,
         });
         if let Err(e) =
-            crate::assignment::converge_and_recheck(&self.edge, &self.client, offer, site.as_deref()).await
+            crate::assignment::converge_and_recheck(&self.edge, &self.client, offer, generation.as_deref())
+                .await
         {
             tracing::warn!("UniFi assignment: {}", crate::diag::cap_chain(&e));
         }

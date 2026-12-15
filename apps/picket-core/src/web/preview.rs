@@ -816,6 +816,10 @@ fn evaluate(
                             .is_some_and(|def| live.hello_key.as_ref() == Some(&def.key))
                     })
                     .map(|hello| hello.lookup_modules.clone()),
+                // The edge's controller makes it integrated, as it serves.
+                unifi_controller: crate::unifi::store::controller(c, &b.edge)
+                    .map_err(anyhow::Error::from)?
+                    .map(|ctl| crate::unifi::controller_config(&ctl, m)),
                 ..Default::default()
             };
             let r = crate::edges::render::render(m, &b.edge, &state)
@@ -941,7 +945,7 @@ fn evaluate(
     // An integrated edge chooses the profile, `$client` and `$ctag` by its UniFi assignment from
     // the network and MAC it verifies on ingress, which an offline preview can't establish; its
     // client entries, default profile and admitted sources don't apply.
-    let integrated = cfg.unifi.site.is_some();
+    let integrated = cfg.unifi.integrated();
     if admission_unknown || integrated {
         out.selection.profile = None;
         out.selection.reason = if integrated {

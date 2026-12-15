@@ -102,7 +102,7 @@ fn config(up: &FakeUpstream, lease: Option<Value>) -> Value {
         },
         "upstreams": {"up1": plain_upstream(up, "udp")},
         "upstream_groups": {"g": {"upstreams": ["up1"], "strategy": "failover"}},
-        "unifi": {"site": "s1"},
+        "unifi": {"controller": {"generation": "g1"}},
         "logging": {"spool_after_s": 1},
     });
     if let Some(l) = lease {
@@ -988,7 +988,7 @@ async fn assignments_that_stop_granting_end_their_allows() {
         &env.up,
         Some(json!({"id": id, "observed_at": now - 5, "expires_at": now + 3600})),
     );
-    other["unifi"]["site"] = "s2".into();
+    other["unifi"]["controller"]["generation"] = "g2".into();
     let m = env.core.set_config(&other);
     env.core.changed(&m);
     assert!(

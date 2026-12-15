@@ -796,7 +796,7 @@ impl Publisher {
         requests.assignment = unifi_issued.as_ref().map(|i| i.lease.clone());
         requests.controller_authority = crate::unifi::authority(&shared.unifi, def);
         (requests.controller_nat, requests.controller_nat_rules) =
-            crate::unifi::nat::requests(&shared.unifi, &shared.model, def);
+            crate::unifi::nat::requests(&shared.unifi, def);
         Ok(EdgeState {
             lookup_modules: hello.map(|h| h.lookup_modules.clone()),
             bundle_heads,
@@ -813,7 +813,7 @@ impl Publisher {
             unifi_issued,
             unifi_suspended: crate::unifi::nat::suspended_networks(&shared.unifi, def),
             dns_cleanup_pending: crate::unifi::nat::cleanup_pending(&shared.unifi, def),
-            gateway_unavailable: crate::unifi::edge_site(def).and(shared.unifi.gateway_unavailable.clone()),
+            gateway_unavailable: shared.unifi.gateway_unavailable(&def.id),
         })
     }
 
@@ -1588,10 +1588,10 @@ impl SharedInputs {
                 );
             }
         }
-        // The controller's API key, for the designated edge's envelope (#729), and the one a
-        // held config's controller names.
+        // Each controller's API key, for its edge's envelope (#729), and the one a held config's
+        // controller names.
         let unifi = crate::unifi::inputs(state).await?;
-        names.extend(unifi.controller.as_ref().map(|c| c.api_key_secret.clone()));
+        names.extend(unifi.controllers.values().map(|c| c.api_key_secret.clone()));
         for e in model.edges.keys() {
             if let Some(p) = state.edges.publisher.current(e) {
                 names.extend(

@@ -113,7 +113,11 @@ const row = (table: HTMLElement, device: string) => within(table).getByRole("lin
 describe("seen devices", () => {
   it("keeps standalone defaults and manual profile changes off integrated devices", async () => {
     const edge = (W5["/devices"] as { items: { edge: string; key: string }[] }).items.find((d) => d.key === "tablet")!.edge;
-    core([{ method: "GET", path: "/edges", body: { items: [{ ...fx["/edges"]!.items[0], id: edge, unifi: { site: "campus" } }], next_cursor: null } }]);
+    // The edge has its own UniFi controller: it is integrated.
+    core([
+      { method: "GET", path: "/edges", body: { items: [{ ...fx["/edges"]!.items[0], id: edge }], next_cursor: null } },
+      { method: "GET", path: "/unifi/status", body: { edges: [{ edge, controller: { generation: "g1" }, site: { freshness: "fresh" } }] } },
+    ]);
     const { router } = renderApp("/devices");
     const table = await screen.findByRole("table", { name: "Seen devices" }, T);
     const tablet = table.querySelector<HTMLAnchorElement>('a[href="/devices/tablet"]')!.closest("tr")!;

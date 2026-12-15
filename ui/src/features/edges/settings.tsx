@@ -14,7 +14,7 @@ import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Input } from "@/components/ui/input";
 import { client, unwrap } from "@/api/http";
-import { useControllerStatus, qk, saveEdgeComposed, useEdgeInterfaceCheck, useEdgeMutation, useEntities } from "@/api/queries";
+import { useEdgeUnifi, qk, saveEdgeComposed, useEdgeInterfaceCheck, useEdgeMutation, useEntities } from "@/api/queries";
 import { StaleEntity } from "@/api/errors";
 import type { Composed } from "@/api/queries/entities";
 import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle } from "@/components/ui/alert-dialog";
@@ -71,7 +71,6 @@ type EdgeValues = Record<NumberField, string> & {
   /** Empty: the platform's own default. */
   overlay_budget_mib: string;
   "firewall.interfaces": { name: string; mode: FwMode }[];
-  "unifi.site": string | null;
   networks: NonNullable<EdgeDef["unifi"]>["networks"];
   gateway: NonNullable<EdgeDef["unifi"]>["gateway"];
   redirect: boolean;
@@ -128,7 +127,6 @@ const LABELS: Record<string, string> = {
   verdict_budget_mib: "Memory planned for lookup verdicts",
   "firewall.interfaces": "Networks the destination firewall covers",
   "firewall.ack_wait_ms": "Wait for the firewall before answering",
-  "unifi.site": "UniFi site ID",
   "unifi.redirect": "Port-53 redirect check",
   "unifi.redirect.interfaces": "Networks the redirect covers",
   cache: "Answer cache",
@@ -171,7 +169,6 @@ function valuesOf(e: EdgeView, overrides: readonly string[] = [], stored?: unkno
     verdict_budget_mib: num("verdict_budget_mib", e.verdict_budget_mib),
     "firewall.interfaces": (e.firewall?.interfaces ?? []).map((i) => ({ name: i.name ?? "", mode: i.mode ?? "monitor" })),
     "firewall.ack_wait_ms": num("firewall.ack_wait_ms", e.firewall?.ack_wait_ms),
-    "unifi.site": e.unifi?.site ?? null,
     networks: e.unifi?.networks,
     gateway: e.unifi?.gateway,
     redirect: !!e.unifi?.redirect,
@@ -208,9 +205,6 @@ export function validateEdge(v: EdgeValues, edge: string, listeners: ListenerDef
   if (v.overlay_budget_mib.trim() !== "" && wholeNumber(v.overlay_budget_mib, 1, 4096) === null) out.overlay_budget_mib = `${rangeText(1, 4096, "MiB")} Leave it empty for the platform's default.`;
   if (v["logging.ssd_spool_max_mib"].trim() !== "" && wholeNumber(v["logging.ssd_spool_max_mib"], 1, 1_048_576) === null) out["logging.ssd_spool_max_mib"] = `${rangeText(1, 1_048_576, "MiB")} Leave it empty for no limit.`;
   const names = v["firewall.interfaces"].map((i) => i.name);
-  if (v["unifi.site"] && (names.length || (v.platform === "unifi" && v.redirect))) {
-    out["unifi.site"] = "Turn off the standalone redirect check and remove manual firewall interfaces before switching to per-network policies.";
-  }
   const bad = names.filter((n) => !isInterfaceName(n));
   if (names.length > MAX_INTERFACES_PER_SETTING) out["firewall.interfaces"] = TOO_MANY_INTERFACES;
   else if (bad.length > 0) out["firewall.interfaces"] = `Not an interface name: ${bad.join(", ")}. A name has 1 to 15 characters without spaces, / or :.`;
@@ -241,7 +235,6 @@ function bodyOf(v: EdgeValues): EdgeDef {
     firewall: { interfaces: v["firewall.interfaces"] },
     // The redirect check exists on UniFi only; on another platform it is not sent.
     unifi: {
-      ...(v["unifi.site"] ? { site: v["unifi.site"] } : {}),
       ...(v.networks?.length ? { networks: v.networks } : {}),
       ...(v.gateway ? { gateway: v.gateway } : {}),
       redirect: v.platform === "unifi" && v.redirect ? { interfaces: v["unifi.redirect.interfaces"], ipv6: v.redirect_ipv6 } : null,
@@ -482,6 +475,7 @@ function consumersOf(id: string, listeners: ListenerDef[] | undefined): Consumer
 
 /** What deleting an edge does, asked before it is done. */
 function DeleteEdgeConfirm({ edge, open, onOpenChange, listeners, assigned, onConfirm }: Readonly<{ edge: EdgeView; open: boolean; onOpenChange: (o: boolean) => void; listeners: { data?: unknown; error: unknown }; assigned: Consumer[]; onConfirm: () => void }>) {
+  const integrated = !!useEdgeUnifi(edge.id ?? "");
   return (
     <ConfirmImpact
       open={open}
@@ -489,8 +483,8 @@ function DeleteEdgeConfirm({ edge, open, onOpenChange, listeners, assigned, onCo
       title={`Delete the edge ${edge.name || (edge.id ?? "")}?`}
       effect={[
         "Core forgets its key, so the machine can no longer connect or receive changes. Core removes it from every assigned listener.",
-        edge.unifi?.site
-          ? "The running edge will refuse DNS when its assignment expires. Check Networks for outstanding redirect cleanup before stopping the edge."
+        integrated
+          ? "Disconnect its UniFi controller first (the edge’s UniFi tab). The running edge will then refuse DNS when its assignment expires. Check Networks for outstanding redirect cleanup before stopping the edge."
           : "The running edge keeps answering from its last configuration.",
         edge.unifi?.networks?.some((p) => p.redirect === "manage")
           ? "Managed redirects can still send DNS to this edge. Turn them off and verify removal in UniFi first."
@@ -567,10 +561,10 @@ function EdgeSettingsForm({ edge, view, status, statusLoading, active, guard, on
     source: snapshot,
     validate: (v) => {
       const errors = validateEdge(v, id, listeners.data);
-      if (v.networks?.length && (v.platform !== edge.platform || v["unifi.site"] !== (edge.unifi?.site ?? null))) {
-        errors["unifi.site"] = "Turn off redirection and destination access in Networks before moving these policies to another site or platform.";
-      } else if (v.gateway && (v.platform !== edge.platform || v["unifi.site"] !== (edge.unifi?.site ?? null))) {
-        errors["unifi.site"] = "Clear gateway destination settings before switching the site or platform.";
+      if (v.networks?.length && v.platform !== edge.platform) {
+        errors.platform = "Turn off redirection and destination access in Networks before moving these policies to another platform.";
+      } else if (v.gateway && v.platform !== edge.platform) {
+        errors.platform = "Clear gateway destination settings before switching the platform.";
       }
       return errors;
     },
@@ -657,9 +651,9 @@ function EdgeSettingsForm({ edge, view, status, statusLoading, active, guard, on
     },
   };
   const v = form.values;
-  const controller = useControllerStatus();
   const unifi = v.platform === "unifi";
-  const integrated = !!v["unifi.site"];
+  // Integrated: the edge has its own UniFi controller (its UniFi tab).
+  const integrated = !!useEdgeUnifi(id);
   const [clearPolicies, setClearPolicies] = React.useState(false);
   const fw = v["firewall.interfaces"];
   const firewallNames = fw.map((i) => i.name);
@@ -710,18 +704,11 @@ function EdgeSettingsForm({ edge, view, status, statusLoading, active, guard, on
             onChange={(p) => form.set("platform", p)}
             field={form.field("platform")}
           />
-          <Field label={LABELS["unifi.site"]} help="Enter the controller’s stable site ID or choose a reported site. Leave empty for standalone operation. DNS starts blocked until the edge verifies the site’s assignments." {...form.field("unifi.site")}>
-            {(control) => (
-              <>
-                <Input {...control} value={v["unifi.site"] ?? ""} list={`${control.id}-sites`} autoComplete="off" spellCheck={false}
-                  placeholder="Standalone" className="max-w-md font-mono" onChange={(event) => form.set("unifi.site", event.target.value.trim() || null)} />
-                <datalist id={`${control.id}-sites`}>
-                  {controller.data?.sites.map((s) => <option key={s.id} value={s.id} label={s.desc ?? s.name ?? s.id} />)}
-                </datalist>
-              </>
-            )}
-          </Field>
-          {controller.error && <p role="alert">The controller’s site list is unavailable. Check the site ID before saving.</p>}
+          <p className="text-small">
+            {integrated ? "Integrated: this edge reads its own UniFi controller." : "Standalone: this edge has no UniFi controller."}{" "}
+            Connect or disconnect the controller on the edge’s{" "}
+            <Link to="/edges/$edgeId" params={{ edgeId: id }} search={{ tab: "unifi" }} className="underline underline-offset-2">UniFi tab</Link>.
+          </p>
           {!!v.networks?.length && <div>
             <Button type="button" variant="outline" onClick={() => setClearPolicies(true)}>Clear network policies</Button>
             <ConfirmImpact
@@ -737,11 +724,6 @@ function EdgeSettingsForm({ edge, view, status, statusLoading, active, guard, on
             <p>Gateway destination mode · {v.gateway.mode ?? "off"}. Clearing these settings turns it off and removes the additional protected destinations and management checks when saved. UniFi blocks remain in place.</p>
             <Button type="button" variant="outline" onClick={() => form.set("gateway", undefined)}>Clear gateway settings</Button>
           </div>}
-          {edge.unifi?.site && v["unifi.site"] !== edge.unifi.site && (
-            <output className="text-small text-attention-foreground">
-              {v["unifi.site"] ? "Assignments stay with the original site. Check access on the new site before switching." : "Clearing the site switches this edge to its standalone assignments."}
-            </output>
-          )}
           {status?.hello?.platform && status.hello.platform !== v.platform && (
             <output className="text-small text-attention-foreground">
               The edge itself reports the platform <SafeText mono>{status.hello.platform}</SafeText>.
@@ -771,7 +753,7 @@ function EdgeSettingsForm({ edge, view, status, statusLoading, active, guard, on
             <p className="text-small">
               Manage DNS redirection and destination access per network in{" "}
               <Link to="/networks" search={{ edge: id }} className="underline underline-offset-2">Networks</Link>.
-              Verify removal of managed redirects before switching sites or stopping this edge.
+              Verify removal of managed redirects before disconnecting the controller or stopping this edge.
             </p>
           )}
           {(!integrated || fw.length > 0) && <Field

@@ -26,14 +26,14 @@ export function useNames(edge?: string): Names {
   });
   return useMemo(() => {
     const names: Names = { hosts: new Map(), networks: new Map() };
-    for (const h of hosts.data ?? []) if (h.mac && h.name) names.hosts.set(inventoryKey(h.generation, h.site, h.mac), h.name);
-    for (const n of networks.data ?? []) if (n.id && n.name) names.networks.set(inventoryKey(n.generation, n.site, n.id), n.name);
+    for (const h of hosts.data ?? []) if (h.mac && h.name) names.hosts.set(inventoryKey(h.generation, h.edge, h.mac), h.name);
+    for (const n of networks.data ?? []) if (n.id && n.name) names.networks.set(inventoryKey(n.generation, n.edge, n.id), n.name);
     return names;
   }, [hosts.data, networks.data]);
 }
 
 export function locationOf(d: Report, names: Names) {
   const loc = d.uplink;
-  const host = (mac?: string | null) => mac && (names.hosts.get(inventoryKey(d.generation, d.site, mac)) || mac);
+  const host = (mac?: string | null) => mac && (names.hosts.get(inventoryKey(d.generation, d.edge, mac)) || mac);
   return [host(loc?.switch_mac), loc?.port != null && `Port ${loc.port}`, loc?.port_name, host(loc?.ap_mac), loc?.essid].filter(Boolean).join(" · ");
 }

@@ -742,7 +742,7 @@ fn check_gateway(
 /// The request the edge builds from the setting must fit the helper whole, with what the edge
 /// adds itself (Core, the edge's upstreams and proxies, the controller and time); the edge would
 /// otherwise ask for off and report Enforce unavailable. Checked against the edge's rendered
-/// config by the edge's own builder, with Core and the controller (which only the designated
+/// config by the edge's own builder, with Core and the controller (which only an integrated
 /// edge gets) counted as addresses.
 fn check_gateway_request(
     m: &Model,
@@ -1066,30 +1066,9 @@ fn edge_rules(m: &Model, o: &mut Out) {
                 "ack_wait_ms must be at most 2000".into(),
             );
         }
-        if s.unifi
-            .site
-            .as_deref()
-            .is_some_and(|x| !picket_api::unifi::is_object_id(x))
-        {
-            o.err(
-                e,
-                id,
-                Some("unifi.site"),
-                "bad_site",
-                "a UniFi site id: 1 to 64 of A-Z, a-z, 0-9, _ and -".into(),
-            );
-        }
-        // UniFi networks (#729): by controller id, each once, on an integrated UniFi edge.
+        // UniFi networks (#729): by controller id, each once, on a UniFi edge. They apply once
+        // the edge has its controller (`PUT unifi/controllers/{edge}`) and each is confirmed.
         if !s.unifi.networks.is_empty() {
-            if s.unifi.site.is_none() {
-                o.err(
-                    e,
-                    id,
-                    Some("unifi.networks"),
-                    "networks_need_site",
-                    "network DNS redirection and destination access need the edge's UniFi site".into(),
-                );
-            }
             if edge.platform != Platform::Unifi {
                 o.err(
                     e,
@@ -1138,8 +1117,7 @@ fn edge_rules(m: &Model, o: &mut Out) {
                 id,
                 Some("unifi.controller"),
                 "controller_managed",
-                "the controller is set with PUT unifi/controller; core gives it to the designated edge"
-                    .into(),
+                "the controller is set with PUT unifi/controllers/{edge}; core gives it to that edge".into(),
             );
         }
         check_gateway(o, e, id, edge.platform, &s.unifi.gateway);
@@ -1319,47 +1297,6 @@ fn edge_rules(m: &Model, o: &mut Out) {
         if total > u64::from(s.verdict_budget_mib) {
             o.warn(e, id, Some("verdict_budget_mib"), "verdict_budget",
                 format!("this edge's sync lookup providers take {total} MiB of RAM tier, above its verdict_budget_mib ({})", s.verdict_budget_mib));
-        }
-    }
-    // The designated edge reads every integrated edge's site, and refuses a longer list whole.
-    let sites = crate::unifi::controller_sites(m).len();
-    if sites > picket_api::unifi::MAX_SITES {
-        for (id, _) in m.edges.iter().filter(|(_, d)| d.settings.unifi.site.is_some()) {
-            o.err(
-                e,
-                id,
-                Some("unifi.site"),
-                "too_many_sites",
-                format!(
-                    "the integrated edges together serve {sites} UniFi sites; the designated edge reads at most {}",
-                    picket_api::unifi::MAX_SITES
-                ),
-            );
-        }
-    }
-    // Every integrated edge's redirected networks share the designated edge's manifest: one NAT
-    // intent per redirected family, all edges together. Over the bound, the edges that redirect
-    // are named, as a change to any of them brings the total back.
-    let total = crate::unifi::nat::intent_count(m);
-    if total > picket_api::unifi_nat::MAX_NAT_INTENTS {
-        for (id, _) in m.edges.iter().filter(|(_, d)| {
-            d.settings.unifi.site.is_some()
-                && d.settings
-                    .unifi
-                    .networks
-                    .iter()
-                    .any(|p| p.redirect != picket_api::unifi_nat::RedirectMode::Off)
-        }) {
-            o.err(
-                e,
-                id,
-                Some("unifi.networks"),
-                "too_many_redirects",
-                format!(
-                    "all integrated edges together redirect {total} network families; the designated edge manages at most {}",
-                    picket_api::unifi_nat::MAX_NAT_INTENTS
-                ),
-            );
         }
     }
 }
@@ -4576,28 +4513,6 @@ mod tests {
             m.edges.insert("e1".into(), edge);
             assert_eq!(issues(&m), usize::from(refused), "{v}");
         }
-    }
-
-    /// The designated edge reads every integrated edge's site, at most `MAX_SITES` of them.
-    #[test]
-    fn integrated_sites_are_bounded() {
-        let mut m = Model::default();
-        let mut refused = |i: usize, site: usize| {
-            let mut e = EdgeDef {
-                id: format!("e{i}"),
-                name: format!("e{i}"),
-                ..Default::default()
-            };
-            e.settings.unifi.site = Some(format!("site-{site}"));
-            m.edges.insert(e.id.clone(), e);
-            validate(&m, Timestamp::now())
-                .iter()
-                .any(|i| i.code == "too_many_sites")
-        };
-        let max = picket_api::unifi::MAX_SITES;
-        assert!(!(0..max).any(|i| refused(i, i)));
-        assert!(!refused(max, 0), "a site another edge serves");
-        assert!(refused(max + 1, max));
     }
 
     /// ER6 (edge.md §16 "Not an open resolver"): a listener on a wildcard address with no

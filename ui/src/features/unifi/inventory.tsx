@@ -23,7 +23,7 @@ import { MembershipEditor } from "./memberships";
 import { locationOf, reportQuery, useNames, type Names, type Report } from "./reports";
 type Device = Report & { edge: string; mac: string; policy: EffectiveView };
 const nameOf = (d: Device) => d.name || (!("tags" in d) && d.hostname) || d.mac;
-const keyOf = (d: Device) => inventoryKey(d.edge, d.site, d.mac);
+const keyOf = (d: Device) => inventoryKey(d.edge, d.mac);
 const lastSeen = (d: Device) => {
   const time = new Date((d.last_seen ?? 0) * 1000);
   return d.last_seen && Number.isFinite(time.getTime()) ? <TimeAgo value={time.toISOString()} /> : "Unknown";
@@ -39,7 +39,7 @@ export function InfrastructurePage() {
 
 function networkOf(d: Device, names: Names) {
   if ("tags" in d || !d.network_id) return "";
-  return names.networks.get(inventoryKey(d.generation, d.site, d.network_id)) ?? d.network_id;
+  return names.networks.get(inventoryKey(d.generation, d.edge, d.network_id)) ?? d.network_id;
 }
 
 function Connection({ device: d, names }: Readonly<{ device: Device; names: Names }>) {
@@ -79,7 +79,7 @@ function deviceEntry(d: Device, names: Names, status: ReturnType<typeof useContr
 }
 
 function activationWarning(d: Device, status: ReturnType<typeof useControllerStatus>) {
-  const owner = status.data?.edges.find(e => e.edge === d.edge && e.site === d.site);
+  const owner = status.data?.edges.find(e => e.edge === d.edge);
   if (owner?.state === "expired") return "Expired";
   if (status.isError || owner?.state !== "active" || owner.applied !== d.policy.assignment) return "Activation unconfirmed";
 }
@@ -101,7 +101,7 @@ function DeviceEditor({ d, names, title, close, peers, selectPeer }: Readonly<{
   const location = locationOf(d, names);
   const warning = activationWarning(d, useControllerStatus());
   const others = d.uplink?.switch_mac && d.uplink.port != null ? peers.filter(other =>
-    other.edge === d.edge && other.site === d.site && other.mac !== d.mac &&
+    other.edge === d.edge && other.mac !== d.mac &&
     other.uplink?.switch_mac === d.uplink?.switch_mac && other.uplink?.port === d.uplink?.port) : [];
   const pending = "tags" in d && d.adoption !== "adopted";
   return <EditorPage title={nameOf(d)} back={title} close={close} description={<>
@@ -118,10 +118,9 @@ function DeviceEditor({ d, names, title, close, peers, selectPeer }: Readonly<{
         </p>}
       </Panel>
     </div>
-    {"tags" in d && d.is_gateway && d.adoption === "adopted" && <GatewayPolicy edge={d.edge} site={d.site} />}
+    {"tags" in d && d.is_gateway && d.adoption === "adopted" && <GatewayPolicy edge={d.edge} />}
     <Panel title="Device details" actions={<Activity device={d} />}>
       <Facts items={[
-        ["Site", <SafeText key="site">{d.site}</SafeText>],
         ["Device identity ($client)", <SafeText key="mac" mono>{d.mac}</SafeText>],
         ["Reported addresses", <SafeText key="ips" mono>{d.ips?.join(", ") || "Unknown"}</SafeText>],
         ["tags" in d ? "Model" : "Hostname", <SafeText key="host">{"tags" in d ? d.model : d.hostname}</SafeText>],

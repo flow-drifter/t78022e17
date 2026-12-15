@@ -2,8 +2,8 @@
 //!
 //! | Route | What |
 //! |---|---|
-//! | `GET`, `PUT`, `DELETE controller` | the controller the designated edge reads |
-//! | `GET status` | reads, each site's snapshot age, each integrated edge's assignment |
+//! | `GET controllers`, `GET`, `PUT`, `DELETE controllers/{edge}` | each integrated edge's own single-site controller |
+//! | `GET status` | per integrated edge: its controller's reads, its snapshot's age, its assignment |
 //! | `GET networks`, `clients`, `devices`, `groups` (`?edge=`) | the snapshots' objects, with bindings and effective profiles |
 //! | `GET bindings` (`?edge=`), `POST bindings`, `PUT`/`DELETE bindings/{id}` | the bindings |
 //! | `POST preview` | what binding changes would change, without saving them |
@@ -44,13 +44,13 @@ pub const MAX_WRITE_GROUPS: usize = 16;
 // ---------------------------------------------------------------------------------------------
 // Controller
 
-/// `PUT unifi/controller`.
+/// `PUT unifi/controllers/{edge}`.
 #[derive(Clone, Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ControllerBody {
-    /// The designated edge: the only one that talks to the controller.
-    pub edge: String,
-    /// `https://<host>[:port]` of the UniFi OS console.
+    /// `https://<host>[:port]` of the UniFi OS console: a single-site controller, such as the
+    /// UniFi gateway's own Network application. The edge refuses a controller that lists more
+    /// than one site (`multi_site_unsupported`).
     pub url: String,
     /// The name of the secret holding the API key (set with `PUT secrets/{name}`; never returned).
     pub api_key_secret: String,
@@ -73,24 +73,23 @@ pub struct ControllerBody {
     pub max_age_s: Option<u64>,
 }
 
-/// The controller.
+/// An integrated edge's controller.
 #[derive(Clone, Debug, Serialize, JsonSchema)]
 pub struct ControllerView {
+    /// The integrated edge: the only one that talks to this controller.
     pub edge: String,
     pub url: String,
     pub api_key_secret: String,
     /// The secret has a value.
     pub api_key_set: bool,
-    /// Changes with the console, key, trust or designated edge: bindings made under another
-    /// generation don't apply until confirmed again. Opaque.
+    /// Changes with the console, key or trust: bindings made under another generation don't
+    /// apply until confirmed again. Opaque.
     pub generation: String,
     pub trust_store: Option<String>,
     pub pin_sha256: Option<String>,
     pub writes: bool,
     pub refresh_s: u32,
     pub max_age_s: u64,
-    /// The sites the designated edge reads: every integrated edge's (`unifi.site`).
-    pub sites: Vec<String>,
     pub updated_at: String,
 }
 
@@ -106,7 +105,6 @@ fn controller_view(c: &Controller, model: &Model) -> ControllerView {
         writes: c.writes,
         refresh_s: c.refresh_s,
         max_age_s: c.max_age_s,
-        sites: super::controller_sites(model),
         updated_at: c.updated_at.clone(),
     }
 }
@@ -117,11 +115,11 @@ pub(crate) fn is_hex64(s: &str) -> bool {
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
-/// Checks a controller body against `model`.
-pub fn check_controller(b: &ControllerBody, model: &Model, now: &str) -> CoreResult<Controller> {
+/// Checks `edge`'s controller body against `model`.
+pub fn check_controller(edge: &str, b: &ControllerBody, model: &Model, now: &str) -> CoreResult<Controller> {
     let bad = |m: String| Err(CoreError::Invalid(m));
-    if !model.edges.contains_key(&b.edge) {
-        return bad(format!("edge: no edge {:?}", b.edge));
+    if !model.edges.contains_key(edge) {
+        return bad(format!("edge: no edge {edge:?}"));
     }
     // Kept as the parser writes it: every reader of it then sees the same host and port.
     let url = match url::Url::parse(&b.url) {
@@ -145,8 +143,8 @@ pub fn check_controller(b: &ControllerBody, model: &Model, now: &str) -> CoreRes
         ));
     }
     if b.pin_sha256.is_some() && b.trust_store.is_some() {
-        // The designated edge trusts a pinned certificate alone: with a store too, it couldn't
-        // connect at all.
+        // The edge trusts a pinned certificate alone: with a store too, it couldn't connect at
+        // all.
         return bad("pin_sha256: either a pin or a trust store, not both".into());
     }
     if let Some(t) = &b.trust_store
@@ -173,7 +171,7 @@ pub fn check_controller(b: &ControllerBody, model: &Model, now: &str) -> CoreRes
     }
     Ok(Controller {
         generation: String::new(),
-        edge: b.edge.clone(),
+        edge: edge.to_owned(),
         url,
         api_key_secret: b.api_key_secret.clone(),
         trust_store: b.trust_store.clone(),
@@ -185,12 +183,28 @@ pub fn check_controller(b: &ControllerBody, model: &Model, now: &str) -> CoreRes
     })
 }
 
-async fn get_controller(State(s): State<SharedState>) -> ApiResult<Json<ControllerView>> {
+fn no_controller(edge: &str) -> ApiError {
+    ApiError::not_found(format!("edge {edge:?} has no UniFi controller"))
+}
+
+async fn list_controllers(State(s): State<SharedState>) -> ApiResult<Json<Vec<ControllerView>>> {
     let model = s.config.model().await?;
+    let all =
+        s.db.read(|c| store::controllers(c).map_err(CoreError::from))
+            .await?;
+    Ok(Json(all.iter().map(|c| controller_view(c, &model)).collect()))
+}
+
+async fn get_controller(
+    State(s): State<SharedState>,
+    ApiPath(edge): ApiPath<String>,
+) -> ApiResult<Json<ControllerView>> {
+    let model = s.config.model().await?;
+    let e = edge.clone();
     let c =
-        s.db.read(|c| store::controller(c).map_err(CoreError::from))
+        s.db.read(move |c| store::controller(c, &e).map_err(CoreError::from))
             .await?
-            .ok_or_else(|| ApiError::not_found("no UniFi controller is set"))?;
+            .ok_or_else(|| no_controller(&edge))?;
     Ok(Json(controller_view(&c, &model)))
 }
 
@@ -202,16 +216,18 @@ struct ControllerEdit {
 
 async fn put_controller(
     State(s): State<SharedState>,
+    ApiPath(edge): ApiPath<String>,
     ApiQuery(edit): ApiQuery<ControllerEdit>,
     ApiJson(body): ApiJson<ControllerBody>,
 ) -> ApiResult<Json<ControllerView>> {
     let now = s.clock.now_ts();
+    let e = edge.clone();
     let (c, model) =
         s.db.write(move |db| {
             let tx = db.transaction()?;
             let model = crate::config::store::load_model(&tx)?;
             if let Some(expected) = edit.revision {
-                let current = store::controller(&tx)?
+                let current = store::controller(&tx, &e)?
                     .map_or_else(|| "new".into(), |c| format!("{}@{}", c.generation, c.updated_at));
                 if expected != current {
                     return Err(CoreError::ConflictCode(
@@ -220,25 +236,29 @@ async fn put_controller(
                     ));
                 }
             }
-            let checked = check_controller(&body, &model, &now)?;
+            let checked = check_controller(&e, &body, &model, &now)?;
             let c = store::put_controller(&tx, &checked)?;
             tx.commit()?;
             Ok::<_, CoreError>((c, model))
         })
         .await?;
-    s.edges.publisher.trigger(None);
+    s.edges.publisher.trigger(Some(&edge));
     Ok(Json(controller_view(&c, &model)))
 }
 
-async fn delete_controller(State(s): State<SharedState>) -> ApiResult<StatusCode> {
+async fn delete_controller(
+    State(s): State<SharedState>,
+    ApiPath(edge): ApiPath<String>,
+) -> ApiResult<StatusCode> {
+    let e = edge.clone();
     if !s
         .db
-        .write(|db| store::delete_controller(db).map_err(CoreError::from))
+        .write(move |db| store::delete_controller(db, &e).map_err(CoreError::from))
         .await?
     {
-        return Err(ApiError::not_found("no UniFi controller is set"));
+        return Err(no_controller(&edge));
     }
-    s.edges.publisher.trigger(None);
+    s.edges.publisher.trigger(Some(&edge));
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -255,10 +275,11 @@ pub struct ReadView {
     /// When it completed (never later than `received_at`).
     pub observed_at: String,
     pub received_at: String,
-    /// Every list of every site was read in full.
+    /// Every list of the controller's site was read in full.
     pub complete: bool,
     pub version: Option<String>,
     pub capabilities: Capabilities,
+    /// Why it is incomplete; `multi_site_unsupported` for a controller with more than one site.
     pub error: Option<ControllerError>,
 }
 
@@ -276,7 +297,7 @@ fn read_view(r: store::ReadRow) -> ReadView {
     }
 }
 
-/// How old a site's snapshot is.
+/// How old an edge's snapshot is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum Freshness {
@@ -284,16 +305,17 @@ pub enum Freshness {
     Fresh,
     /// Older than three refresh periods: reconciliation has stopped; still in force.
     Stale,
-    /// Older than `max_age_s`: its edges refuse integrated access.
+    /// Older than `max_age_s`: the edge refuses integrated access.
     Expired,
     /// No complete read yet.
     Missing,
 }
 
-/// A site an integrated edge serves, or a snapshot core keeps.
+/// The site an edge's snapshot is of.
 #[derive(Clone, Debug, Serialize, JsonSchema)]
 pub struct SiteStatus {
-    pub id: String,
+    /// The site's id, name and description, as the last complete read gave them.
+    pub id: Option<String>,
     pub name: Option<String>,
     pub desc: Option<String>,
     /// The read its snapshot is.
@@ -303,8 +325,6 @@ pub struct SiteStatus {
     /// When assignments resting on it stop granting access.
     pub expires_at: Option<String>,
     pub freshness: Freshness,
-    /// The integrated edges serving it.
-    pub edges: Vec<String>,
 }
 
 /// Where an integrated edge's assignment stands.
@@ -317,18 +337,23 @@ pub enum AssignmentState {
     Pending,
     /// The lease ended: the edge refuses integrated access.
     Expired,
-    /// None to issue: no controller, or no complete read of the edge's site.
+    /// None to issue: no complete read of the edge's controller yet.
     Missing,
 }
 
-/// An integrated edge.
+/// An integrated edge: its controller, its reads and snapshot, and its assignment.
 #[derive(Clone, Debug, Serialize, JsonSchema)]
 pub struct EdgeStatus {
     pub edge: String,
     pub name: String,
-    pub site: String,
-    /// The designated edge.
-    pub designated: bool,
+    pub controller: ControllerView,
+    /// A known limitation of the Network release the edge's last complete read reported.
+    pub gateway_unavailable: Option<String>,
+    pub last_read: Option<ReadView>,
+    pub last_complete_read: Option<ReadView>,
+    /// Writes are enabled and the last read found the key's role permits them.
+    pub writes_enabled: bool,
+    pub site: SiteStatus,
     /// The assignment issued now (its id).
     pub assignment: Option<String>,
     pub lease_observed_at: Option<String>,
@@ -342,14 +367,7 @@ pub struct EdgeStatus {
 /// `GET unifi/status`.
 #[derive(Clone, Debug, Serialize, JsonSchema)]
 pub struct StatusView {
-    /// A known limitation of the Network release reported by the last complete read.
-    pub gateway_unavailable: Option<String>,
-    pub controller: Option<ControllerView>,
-    pub last_read: Option<ReadView>,
-    pub last_complete_read: Option<ReadView>,
-    /// Writes are enabled and the last read found the key's role permits them.
-    pub writes_enabled: bool,
-    pub sites: Vec<SiteStatus>,
+    /// Every integrated edge (every edge with a controller).
     pub edges: Vec<EdgeStatus>,
 }
 
@@ -360,58 +378,49 @@ fn ts_of(unix: i64) -> String {
 async fn status(State(s): State<SharedState>) -> ApiResult<Json<StatusView>> {
     let model = s.config.model().await?;
     let inputs = super::inputs(&s).await?;
-    let ((last, complete), states, names) =
-        s.db.read(|c| {
-            let names: BTreeMap<String, (String, String)> = c
-                .prepare("SELECT site_id, name, descr FROM unifi_sites")?
-                .query_map([], |r| Ok((r.get(0)?, (r.get(1)?, r.get(2)?))))?
+    let edges: Vec<String> = inputs.controllers.keys().cloned().collect();
+    let (reads, states, names) =
+        s.db.read(move |c| {
+            let names: BTreeMap<String, (String, String, String)> = c
+                .prepare("SELECT edge_id, site_id, name, descr FROM unifi_sites")?
+                .query_map([], |r| Ok((r.get(0)?, (r.get(1)?, r.get(2)?, r.get(3)?))))?
                 .collect::<rusqlite::Result<_>>()?;
-            Ok::<_, CoreError>((store::last_reads(c)?, store::edge_states(c)?, names))
+            let mut reads = BTreeMap::new();
+            for e in edges {
+                let r = store::last_reads(c, &e)?;
+                reads.insert(e, r);
+            }
+            Ok::<_, CoreError>((reads, store::edge_states(c)?, names))
         })
         .await?;
     let now = s.clock.now();
-    let c = inputs.controller.as_ref();
-    let mut site_ids: BTreeSet<String> = super::controller_sites(&model).into_iter().collect();
-    site_ids.extend(inputs.snapshots.keys().cloned());
-    let sites = site_ids
-        .into_iter()
-        .map(|id| {
-            let snap = inputs.snapshots.get(&id);
+    let mut reads = reads;
+    let edges = inputs
+        .controllers
+        .values()
+        .filter_map(|c| {
+            let def = model.edges.get(&c.edge)?;
+            let snap = inputs.snapshots.get(&c.edge);
             let age_s = snap.map(|x| u64::try_from((now - x.observed_at).as_secs()).unwrap_or(0));
-            let freshness = match (snap, age_s, c) {
-                (None, _, _) => Freshness::Missing,
-                (Some(x), _, Some(c)) if x.ahead_of(now) || x.expires_at(c) <= now.as_second() => {
-                    Freshness::Expired
-                }
-                (Some(_), Some(a), Some(c)) if a >= u64::from(c.refresh_s) * super::STALE_REFRESHES => {
+            let freshness = match (snap, age_s) {
+                (None, _) => Freshness::Missing,
+                (Some(x), _) if x.ahead_of(now) || x.expires_at(c) <= now.as_second() => Freshness::Expired,
+                (Some(_), Some(a)) if a >= u64::from(c.refresh_s) * super::STALE_REFRESHES => {
                     Freshness::Stale
                 }
-                (Some(_), _, None) => Freshness::Expired,
                 _ => Freshness::Fresh,
             };
-            SiteStatus {
-                name: names.get(&id).map(|n| n.0.clone()),
-                desc: names.get(&id).map(|n| n.1.clone()),
+            let names = names.get(&c.edge);
+            let site = SiteStatus {
+                id: names.map(|n| n.0.clone()),
+                name: names.map(|n| n.1.clone()),
+                desc: names.map(|n| n.2.clone()),
                 read_id: snap.map(|x| x.read_id.clone()),
                 observed_at: snap.map(|x| crate::util::ts(&x.observed_at)),
                 age_s,
-                expires_at: snap.zip(c).map(|(x, c)| ts_of(x.expires_at(c))),
+                expires_at: snap.map(|x| ts_of(x.expires_at(c))),
                 freshness,
-                edges: model
-                    .edges
-                    .values()
-                    .filter(|e| super::edge_site(e) == Some(id.as_str()))
-                    .map(|e| e.id.clone())
-                    .collect(),
-                id,
-            }
-        })
-        .collect();
-    let edges = model
-        .edges
-        .values()
-        .filter_map(|def| {
-            let site = super::edge_site(def)?.to_owned();
+            };
             let issued = super::issue(&inputs, &model, def);
             let (applied, applied_at) = states
                 .get(&def.id)
@@ -423,11 +432,16 @@ async fn status(State(s): State<SharedState>) -> ApiResult<Json<StatusView>> {
                 Some(i) if applied.as_deref() == Some(i.lease.id.as_str()) => AssignmentState::Active,
                 Some(_) => AssignmentState::Pending,
             };
+            let (last, complete) = reads.remove(&c.edge).unwrap_or_default();
             Some(EdgeStatus {
                 edge: def.id.clone(),
                 name: def.name.clone(),
+                controller: controller_view(c, &model),
+                gateway_unavailable: inputs.gateway_unavailable(&c.edge),
+                writes_enabled: c.writes && writable_read(c, complete.as_ref(), now).is_ok(),
+                last_read: last.map(read_view),
+                last_complete_read: complete.map(read_view),
                 site,
-                designated: c.is_some_and(|c| c.edge == def.id),
                 assignment: issued.as_ref().map(|i| i.lease.id.clone()),
                 lease_observed_at: issued.as_ref().map(|i| ts_of(i.lease.observed_at)),
                 lease_expires_at: issued.as_ref().map(|i| ts_of(i.lease.expires_at)),
@@ -437,16 +451,7 @@ async fn status(State(s): State<SharedState>) -> ApiResult<Json<StatusView>> {
             })
         })
         .collect();
-    let writes_enabled = c.is_some_and(|c| c.writes && writable_read(c, complete.as_ref(), now).is_ok());
-    Ok(Json(StatusView {
-        gateway_unavailable: inputs.gateway_unavailable.clone(),
-        controller: c.map(|c| controller_view(c, &model)),
-        last_read: last.map(read_view),
-        last_complete_read: complete.map(read_view),
-        writes_enabled,
-        sites,
-        edges,
-    }))
+    Ok(Json(StatusView { edges }))
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -456,9 +461,8 @@ async fn status(State(s): State<SharedState>) -> ApiResult<Json<StatusView>> {
 #[derive(Clone, Debug, Serialize, JsonSchema)]
 pub struct BindingView {
     pub id: String,
-    /// The edge that owns it.
+    /// The integrated edge that owns it; the object is of its controller.
     pub edge: String,
-    pub site: String,
     pub kind: BindingKind,
     /// The object's controller id.
     pub object: String,
@@ -467,7 +471,7 @@ pub struct BindingView {
     pub additional: bool,
     /// The `$ctag` value its clients or devices carry (groups and tags only).
     pub ctag: Option<String>,
-    /// The object's name in the site's snapshot now.
+    /// The object's name in the edge's snapshot now.
     pub name: Option<String>,
     /// Its name when it was bound.
     pub name_at_bind: String,
@@ -481,13 +485,11 @@ pub struct BindingView {
 }
 
 fn binding_view(b: &Binding, model: &Model, inputs: &Inputs, all: &[Binding]) -> BindingView {
-    let site = model.edges.get(&b.edge).and_then(super::edge_site);
-    let snap = inputs.snapshots.get(&b.site);
+    let snap = inputs.snapshots.get(&b.edge);
     let name = snap.and_then(|s| super::object_name(&s.inventory, b.kind, &b.object));
     BindingView {
         id: b.id.clone(),
         edge: b.edge.clone(),
-        site: b.site.clone(),
         kind: b.kind,
         object: b.object.clone(),
         profile: b.profile.clone(),
@@ -497,14 +499,7 @@ fn binding_view(b: &Binding, model: &Model, inputs: &Inputs, all: &[Binding]) ->
         name_at_bind: b.name_at_bind.clone(),
         renamed: name.is_some_and(|n| n != b.name_at_bind),
         misleading_name: name.is_some_and(|n| super::misleading_name(n, &b.profile)),
-        state: super::binding_state(
-            b,
-            site,
-            snap,
-            model,
-            all,
-            inputs.controller.as_ref().map(|c| c.generation.as_str()),
-        ),
+        state: super::binding_state(b, snap, model, all, inputs.generation(&b.edge)),
         created_at: b.created_at.clone(),
         updated_at: b.updated_at.clone(),
     }
@@ -516,12 +511,10 @@ fn binding_view(b: &Binding, model: &Model, inputs: &Inputs, all: &[Binding]) ->
 pub struct BindingBody {
     /// Controller generation that supplied the inventory row.
     pub generation: String,
-    /// Site that supplied the object.
-    pub site: String,
     /// In a preview: the binding this one replaces. Not taken by `POST bindings`.
     #[serde(default)]
     pub id: Option<String>,
-    /// The integrated edge that owns it; the object is of its site.
+    /// The integrated edge that owns it; the object is of its controller.
     pub edge: String,
     pub kind: BindingKind,
     /// The object's controller id (from `GET unifi/networks` or `groups`).
@@ -541,8 +534,6 @@ pub struct BindingBody {
 pub struct BindingUpdate {
     /// Controller generation that supplied the inventory row.
     pub generation: String,
-    /// Site that supplied the object.
-    pub site: String,
     pub profile: String,
     #[serde(default)]
     pub ctag: Option<String>,
@@ -566,9 +557,9 @@ pub fn check_binding(
     now: &str,
 ) -> CoreResult<Binding> {
     let bad = |m: String| Err(CoreError::Invalid(m));
-    let Some(def) = model.edges.get(&b.edge) else {
+    if !model.edges.contains_key(&b.edge) {
         return bad(format!("edge: no edge {:?}", b.edge));
-    };
+    }
     if !model.profiles.contains_key(&b.profile) {
         return bad(format!("profile: no profile {:?}", b.profile));
     }
@@ -580,16 +571,10 @@ pub fn check_binding(
         Some(t) if !is_ctag(t) => return bad("ctag: 1 to 64 of a-z, 0-9, _ and -".into()),
         _ => {}
     }
-    let Some(site) = super::edge_site(def) else {
-        return Err(CoreError::ConflictCode(
-            "not_integrated",
-            format!("edge {:?} has no UniFi site (unifi.site)", b.edge),
-        ));
-    };
-    let Some(generation) = inputs.controller.as_ref().map(|c| c.generation.clone()) else {
+    let Some(generation) = inputs.generation(&b.edge).map(str::to_owned) else {
         return Err(CoreError::ConflictCode(
             "no_controller",
-            "no UniFi controller is set".into(),
+            format!("edge {:?} has no UniFi controller", b.edge),
         ));
     };
     if b.generation != generation {
@@ -598,23 +583,18 @@ pub fn check_binding(
             "Reload the inventory and check the object on the current controller.".into(),
         ));
     }
-    if b.site != site {
-        return Err(CoreError::ConflictCode(
-            "site_changed",
-            "The edge now serves a different site. Reload the inventory.".into(),
-        ));
-    }
-    let Some(snap) = inputs.snapshots.get(site) else {
+    let Some(snap) = inputs.snapshots.get(&b.edge) else {
         return Err(CoreError::ConflictCode(
             "no_snapshot",
-            format!("no complete controller read of site {site:?} yet"),
+            format!("no complete read of edge {:?}'s controller yet", b.edge),
         ));
     };
     let Some(name) = super::object_name(&snap.inventory, b.kind, &b.object) else {
         return Err(CoreError::ConflictCode(
             "object_missing",
             format!(
-                "site {site:?} has no {} {:?}",
+                "edge {:?}'s controller has no {} {:?}",
+                b.edge,
                 b.kind.as_str().replace('_', " "),
                 b.object
             ),
@@ -644,7 +624,7 @@ pub fn check_binding(
         && !all
             .iter()
             .filter(same)
-            .any(|x| !x.additional && x.generation == generation && x.site == site)
+            .any(|x| !x.additional && x.generation == generation)
     {
         return Err(CoreError::ConflictCode(
             "needs_network_profile",
@@ -656,7 +636,6 @@ pub fn check_binding(
         id,
         generation,
         edge: b.edge.clone(),
-        site: site.to_owned(),
         kind: b.kind,
         object: b.object.clone(),
         profile: b.profile.clone(),
@@ -678,11 +657,11 @@ fn check_limit(count: usize) -> CoreResult<()> {
     Ok(())
 }
 
-/// The read `site`'s snapshot is, as a check saw it.
-fn snapshot_read(inputs: &Inputs, site: &str) -> String {
+/// The read `edge`'s snapshot is, as a check saw it.
+fn snapshot_read(inputs: &Inputs, edge: &str) -> String {
     inputs
         .snapshots
-        .get(site)
+        .get(edge)
         .map(|x| x.read_id.clone())
         .unwrap_or_default()
 }
@@ -697,26 +676,19 @@ fn recheck(
     read_id: &str,
     replacing: Option<&str>,
 ) -> CoreResult<()> {
-    let model = crate::config::store::load_kind(tx, crate::config::EntityKind::Edge)?;
-    if model.edges.get(&b.edge).and_then(super::edge_site) != Some(b.site.as_str()) {
-        return Err(CoreError::ConflictCode(
-            "site_changed",
-            "the edge no longer serves this site".into(),
-        ));
-    }
     if replacing.is_none() {
         let count: usize = tx.query_row("SELECT count(*) FROM unifi_bindings", [], |r| r.get(0))?;
         check_limit(count)?;
     }
-    if store::generation(tx)?.as_deref() != Some(b.generation.as_str()) {
+    if store::generation(tx, &b.edge)?.as_deref() != Some(b.generation.as_str()) {
         return Err(CoreError::ConflictCode(
             "controller_changed",
             "the UniFi controller changed meanwhile: check the binding again".into(),
         ));
     }
     let current: Option<String> = rusqlite::OptionalExtension::optional(tx.query_row(
-        "SELECT read_id FROM unifi_sites WHERE site_id = ?1",
-        [&b.site],
+        "SELECT read_id FROM unifi_sites WHERE edge_id = ?1",
+        [&b.edge],
         |r| r.get(0),
     ))?;
     if current.as_deref() != Some(read_id) {
@@ -749,7 +721,7 @@ fn recheck(
     if b.additional
         && !others
             .iter()
-            .any(|x| !x.additional && x.generation == b.generation && x.site == b.site)
+            .any(|x| !x.additional && x.generation == b.generation)
     {
         return Err(CoreError::ConflictCode(
             "needs_network_profile",
@@ -763,7 +735,7 @@ fn new_binding_id() -> String {
     format!("b-{:012x}", rand::random::<u64>() & 0xffff_ffff_ffff)
 }
 
-/// `?edge=`: one edge's objects or bindings (its site's), else all.
+/// `?edge=`: one edge's objects or bindings, else all.
 #[derive(Clone, Debug, Default, Deserialize, JsonSchema)]
 pub struct EdgeFilter {
     pub edge: Option<String>,
@@ -788,7 +760,8 @@ async fn list_bindings(
 /// Every binding edit must name the inventory shown in the preview.
 #[derive(Deserialize, JsonSchema)]
 struct Reviewed {
-    /// Site read from the preview. Use an empty value only for removal without a current snapshot.
+    /// The edge's controller read from the preview. Use an empty value only for removal without a
+    /// current snapshot.
     read_id: String,
 }
 
@@ -816,7 +789,7 @@ async fn create_binding(
     let inputs = super::inputs(&s).await?;
     let now = s.clock.now_ts();
     let b = check_binding(&body, new_binding_id(), &model, &inputs, &inputs.bindings, &now)?;
-    let read_id = snapshot_read(&inputs, &b.site);
+    let read_id = snapshot_read(&inputs, &b.edge);
     reviewed.check(&read_id)?;
     let stored = b.clone();
     s.db.write(move |c| {
@@ -855,7 +828,7 @@ async fn update_binding(
         _ => {}
     }
     // Checked as a new binding of the same object: saving it confirms it under the controller in
-    // force, so the object must be in that controller's snapshot of the edge's site now.
+    // force, so the object must be in the edge's snapshot of that controller now.
     let others: Vec<Binding> = inputs
         .bindings
         .iter()
@@ -865,7 +838,6 @@ async fn update_binding(
     let checked = check_binding(
         &BindingBody {
             generation: body.generation,
-            site: body.site,
             id: None,
             edge: old.edge.clone(),
             kind: old.kind,
@@ -880,22 +852,12 @@ async fn update_binding(
         &others,
         &s.clock.now_ts(),
     )?;
-    if checked.site != old.site {
-        return Err(CoreError::ConflictCode(
-            "site_changed",
-            format!(
-                "the edge serves site {:?} now: bind the object there anew",
-                checked.site
-            ),
-        )
-        .into());
-    }
     let b = Binding {
         created_at: old.created_at,
         name_at_bind: old.name_at_bind,
         ..checked
     };
-    let read_id = snapshot_read(&inputs, &b.site);
+    let read_id = snapshot_read(&inputs, &b.edge);
     reviewed.check(&read_id)?;
     let stored = b.clone();
     s.db.write(move |c| {
@@ -926,13 +888,11 @@ async fn delete_binding(
             let Some(b) = store::binding(&tx, &id)? else {
                 return Err(CoreError::NotFound("no such binding".into()));
             };
-            // Preview evaluates the edge's current site. An inactive binding
-            // can outlive its old site, or the edge's integration altogether.
-            let model = crate::config::store::load_kind(&tx, crate::config::EntityKind::Edge)?;
-            let site = model.edges.get(&b.edge).and_then(super::edge_site);
+            // Preview evaluates the edge's current snapshot. An inactive binding can outlive its
+            // controller, or the edge's integration altogether.
             let current = rusqlite::OptionalExtension::optional(tx.query_row(
-                "SELECT read_id FROM unifi_sites WHERE site_id = ?1",
-                [site],
+                "SELECT read_id FROM unifi_sites WHERE edge_id = ?1",
+                [&b.edge],
                 |r| r.get::<_, String>(0),
             ))?;
             reviewed.check(current.as_deref().unwrap_or_default())?;
@@ -1038,58 +998,57 @@ fn effective_view(edge: &str, id: &str, a: &Assignment, source: Source<'_>, mac:
     }
 }
 
-/// The assignments issued now on `site`'s edges: (edge, id, assignment).
-fn site_assignments(inputs: &Inputs, model: &Model, site: &str) -> Vec<(String, String, Assignment)> {
+/// The assignment issued now to `edge`: (edge, id, assignment).
+fn edge_assignment(inputs: &Inputs, model: &Model, edge: &str) -> Vec<(String, String, Assignment)> {
     model
         .edges
-        .values()
-        .filter(|e| super::edge_site(e) == Some(site))
-        .filter_map(|e| super::issue(inputs, model, e).map(|i| (e.id.clone(), i.lease.id, i.assignment)))
+        .get(edge)
+        .and_then(|e| super::issue(inputs, model, e))
+        .map(|i| (edge.to_owned(), i.lease.id, i.assignment))
+        .into_iter()
         .collect()
 }
 
-/// The snapshots `edge` selects: its site's, or every one.
+/// The snapshots `edge` selects: its own, or every edge's, with their edges.
 fn selected_snapshots<'a>(
     inputs: &'a Inputs,
     model: &Model,
     edge: Option<&str>,
-) -> CoreResult<Vec<&'a Snapshot>> {
+) -> CoreResult<Vec<(&'a String, &'a Snapshot)>> {
     match edge {
-        None => Ok(inputs.snapshots.values().collect()),
+        None => Ok(inputs.snapshots.iter().collect()),
         Some(e) => {
-            let def = model
-                .edges
-                .get(e)
-                .ok_or_else(|| CoreError::NotFound(format!("no edge {e:?}")))?;
-            Ok(super::edge_site(def)
-                .and_then(|s| inputs.snapshots.get(s))
-                .into_iter()
-                .collect())
+            if !model.edges.contains_key(e) {
+                return Err(CoreError::NotFound(format!("no edge {e:?}")));
+            }
+            Ok(inputs.snapshots.get_key_value(e).into_iter().collect())
         }
     }
 }
 
-/// A network of a site.
+/// A network of an edge's controller.
 #[derive(Clone, Debug, Serialize, JsonSchema)]
 pub struct NetworkView {
     /// Controller generation that supplied the inventory row.
     pub generation: String,
-    pub site: String,
+    /// The integrated edge whose controller reported it.
+    pub edge: String,
     #[serde(flatten)]
     pub network: Network,
-    /// Its bindings, on every edge serving the site.
+    /// Its bindings.
     pub bindings: Vec<BindingView>,
 }
 
-/// A client of a site.
+/// A client of an edge's controller.
 #[derive(Clone, Debug, Serialize, JsonSchema)]
 pub struct ClientView {
     /// Controller generation that supplied the inventory row.
     pub generation: String,
-    pub site: String,
+    /// The integrated edge whose controller reported it.
+    pub edge: String,
     #[serde(flatten)]
     pub client: ClientInfo,
-    /// What it gets on each edge serving the site, on the network the controller places it in.
+    /// What it gets on the edge, on the network the controller places it in.
     pub effective: Vec<EffectiveView>,
 }
 
@@ -1098,7 +1057,8 @@ pub struct ClientView {
 pub struct DeviceView {
     /// Controller generation that supplied the inventory row.
     pub generation: String,
-    pub site: String,
+    /// The integrated edge whose controller reported it.
+    pub edge: String,
     #[serde(flatten)]
     pub device: DeviceInfo,
     /// The device tags it carries (ids).
@@ -1111,7 +1071,8 @@ pub struct DeviceView {
 pub struct GroupView {
     /// Controller generation that supplied the inventory row.
     pub generation: String,
-    pub site: String,
+    /// The integrated edge whose controller reported it.
+    pub edge: String,
     pub kind: GroupKind,
     pub id: String,
     pub name: String,
@@ -1125,12 +1086,8 @@ struct Lists {
 }
 
 impl Lists {
-    fn generation(&self) -> String {
-        self.inputs
-            .controller
-            .as_ref()
-            .map(|c| c.generation.clone())
-            .unwrap_or_default()
+    fn generation(&self, edge: &str) -> String {
+        self.inputs.generation(edge).unwrap_or_default().to_owned()
     }
 }
 
@@ -1141,11 +1098,11 @@ async fn lists(s: &AppState) -> CoreResult<Lists> {
     })
 }
 
-fn bindings_of(l: &Lists, site: &str, kind: BindingKind, object: &str) -> Vec<BindingView> {
+fn bindings_of(l: &Lists, edge: &str, kind: BindingKind, object: &str) -> Vec<BindingView> {
     l.inputs
         .bindings
         .iter()
-        .filter(|b| b.site == site && b.kind == kind && b.object == object)
+        .filter(|b| b.edge == edge && b.kind == kind && b.object == object)
         .map(|b| binding_view(b, &l.model, &l.inputs, &l.inputs.bindings))
         .collect()
 }
@@ -1156,13 +1113,13 @@ async fn networks(
 ) -> ApiResult<Json<Vec<NetworkView>>> {
     let l = lists(&s).await?;
     let mut out = Vec::new();
-    for snap in selected_snapshots(&l.inputs, &l.model, q.edge.as_deref())? {
+    for (edge, snap) in selected_snapshots(&l.inputs, &l.model, q.edge.as_deref())? {
         for n in &snap.inventory.networks {
             out.push(NetworkView {
-                generation: l.generation(),
-                site: snap.site.clone(),
+                generation: l.generation(edge),
+                edge: edge.clone(),
                 network: n.clone(),
-                bindings: bindings_of(&l, &snap.site, BindingKind::Network, &n.id),
+                bindings: bindings_of(&l, edge, BindingKind::Network, &n.id),
             });
         }
     }
@@ -1175,12 +1132,11 @@ async fn clients(
 ) -> ApiResult<Json<Vec<ClientView>>> {
     let l = lists(&s).await?;
     let mut out = Vec::new();
-    for snap in selected_snapshots(&l.inputs, &l.model, q.edge.as_deref())? {
-        let assignments = site_assignments(&l.inputs, &l.model, &snap.site);
+    for (edge, snap) in selected_snapshots(&l.inputs, &l.model, q.edge.as_deref())? {
+        let assignments = edge_assignment(&l.inputs, &l.model, edge);
         for c in &snap.inventory.clients {
             let effective = assignments
                 .iter()
-                .filter(|(e, _, _)| q.edge.as_ref().is_none_or(|q| q == e))
                 .map(|(e, id, a)| {
                     let source = Source::Local {
                         network: c.network_id.as_deref(),
@@ -1190,8 +1146,8 @@ async fn clients(
                 })
                 .collect();
             out.push(ClientView {
-                generation: l.generation(),
-                site: snap.site.clone(),
+                generation: l.generation(edge),
+                edge: edge.clone(),
                 client: c.clone(),
                 effective,
             });
@@ -1206,12 +1162,11 @@ async fn devices(
 ) -> ApiResult<Json<Vec<DeviceView>>> {
     let l = lists(&s).await?;
     let mut out = Vec::new();
-    for snap in selected_snapshots(&l.inputs, &l.model, q.edge.as_deref())? {
-        let assignments = site_assignments(&l.inputs, &l.model, &snap.site);
+    for (edge, snap) in selected_snapshots(&l.inputs, &l.model, q.edge.as_deref())? {
+        let assignments = edge_assignment(&l.inputs, &l.model, edge);
         for d in &snap.inventory.devices {
             let effective = assignments
                 .iter()
-                .filter(|(e, _, _)| q.edge.as_ref().is_none_or(|q| q == e))
                 .map(|(e, id, a)| {
                     effective_view(
                         e,
@@ -1226,8 +1181,8 @@ async fn devices(
                 })
                 .collect();
             out.push(DeviceView {
-                generation: l.generation(),
-                site: snap.site.clone(),
+                generation: l.generation(edge),
+                edge: edge.clone(),
                 device: d.clone(),
                 tags: snap
                     .inventory
@@ -1249,7 +1204,7 @@ async fn groups(
 ) -> ApiResult<Json<Vec<GroupView>>> {
     let l = lists(&s).await?;
     let mut out = Vec::new();
-    for snap in selected_snapshots(&l.inputs, &l.model, q.edge.as_deref())? {
+    for (edge, snap) in selected_snapshots(&l.inputs, &l.model, q.edge.as_deref())? {
         for (kind, list, bk) in [
             (
                 GroupKind::ClientGroup,
@@ -1260,13 +1215,13 @@ async fn groups(
         ] {
             for g in list {
                 out.push(GroupView {
-                    generation: l.generation(),
-                    site: snap.site.clone(),
+                    generation: l.generation(edge),
+                    edge: edge.clone(),
                     kind,
                     id: g.id.clone(),
                     name: g.name.clone(),
                     members: g.members.clone(),
-                    bindings: bindings_of(&l, &snap.site, bk, &g.id),
+                    bindings: bindings_of(&l, edge, bk, &g.id),
                 });
             }
         }
@@ -1313,7 +1268,6 @@ pub struct EdgePreview {
     /// The read behind the affected device list. Send as read_id when saving.
     pub read_id: String,
     pub edge: String,
-    pub site: String,
     /// The assignment issued now, and the one the change would issue.
     pub before: Option<String>,
     pub after: Option<String>,
@@ -1392,17 +1346,16 @@ pub fn preview(body: &PreviewBody, model: &Model, inputs: &Inputs, now: &str) ->
     };
     let mut edges = Vec::new();
     for edge in &touched {
+        // An edge without a controller (or a read of it) still shows: its bindings can be
+        // removed against an empty read.
         let Some(def) = model.edges.get(edge) else {
-            continue;
-        };
-        let Some(site) = super::edge_site(def) else {
             continue;
         };
         let was = super::issue(inputs, model, def);
         let will = super::issue(&changed, model, def);
         let mut changes = Vec::new();
         let mut truncated = false;
-        if let Some(snap) = inputs.snapshots.get(site) {
+        if let Some(snap) = inputs.snapshots.get(edge) {
             let inv = &snap.inventory;
             let (a0, a1) = (
                 was.as_ref().map(|i| &i.assignment),
@@ -1465,9 +1418,8 @@ pub fn preview(body: &PreviewBody, model: &Model, inputs: &Inputs, now: &str) ->
             }
         }
         edges.push(EdgePreview {
-            read_id: snapshot_read(inputs, site),
+            read_id: snapshot_read(inputs, edge),
             edge: edge.clone(),
-            site: site.to_owned(),
             before: was.map(|i| i.lease.id),
             after: will.map(|i| i.lease.id),
             changes,
@@ -1552,18 +1504,18 @@ async fn profile_usage(
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum WriteViewState {
-    /// Waiting for the designated edge.
+    /// Waiting for the edge.
     Requested,
     /// The controller accepted it; no read has shown it yet.
     Accepted,
     /// A read shows it (the edge's read-back, or core's next complete read).
     Verified,
     Failed,
-    /// The designated edge didn't take it within 15 minutes (or writes were turned off).
+    /// The edge didn't take it within 15 minutes (or writes were turned off).
     Expired,
 }
 
-/// Whether an edge of the write's site applies the change: the write is verified, and the edge
+/// Whether the write's edge applies the change: the write is verified, and the edge
 /// applies the assignment issued now, whose lease holds and whose read is no older than the one
 /// that verified the write and still shows it.
 #[derive(Clone, Debug, Serialize, JsonSchema)]
@@ -1575,8 +1527,7 @@ pub struct WriteActivation {
 #[derive(Clone, Debug, Serialize, JsonSchema)]
 pub struct WriteView {
     pub id: String,
-    pub site: String,
-    /// The designated edge it was sent to.
+    /// The integrated edge whose controller it was sent to.
     pub edge: String,
     pub op: WriteOp,
     pub requested_at: String,
@@ -1588,8 +1539,7 @@ pub struct WriteView {
     /// The complete read that showed it, and when that read completed.
     pub verified_read: Option<String>,
     pub verified_at: Option<String>,
-    /// Controller acceptance isn't edge activation: each edge of the site, and whether it
-    /// applies the change.
+    /// Controller acceptance isn't edge activation: the edge, and whether it applies the change.
     pub activation: Vec<WriteActivation>,
 }
 
@@ -1599,14 +1549,9 @@ pub struct WriteView {
 pub struct WriteBody {
     /// Controller generation that supplied the inventory row.
     pub generation: String,
-    /// The site's id.
-    pub site: String,
+    /// The integrated edge whose controller to write to.
+    pub edge: String,
     pub op: WriteOp,
-}
-
-#[derive(Clone, Debug, Default, Deserialize, JsonSchema)]
-pub struct WriteFilter {
-    pub site: Option<String>,
 }
 
 fn write_view(
@@ -1632,19 +1577,15 @@ fn write_view(
         .as_deref()
         .and_then(crate::util::parse_ts)
         .filter(|_| w.verified_read.is_some());
-    let current = inputs
-        .controller
-        .as_ref()
-        .is_some_and(|c| c.generation == w.generation);
+    let current = inputs.generation(&w.edge) == Some(w.generation.as_str());
     let activation = model
         .edges
-        .values()
-        .filter(|e| super::edge_site(e) == Some(w.site.as_str()))
+        .get(&w.edge)
         .map(|e| WriteActivation {
             edge: e.id.clone(),
             active: current
                 && verified_at.is_some_and(|v| {
-                    let snap = inputs.snapshots.get(&w.site);
+                    let snap = inputs.snapshots.get(&e.id);
                     let applied = states.get(&e.id).and_then(|st| st.3.as_deref());
                     super::issue(inputs, model, e).is_some_and(|i| {
                         i.lease.expires_at > now.as_second()
@@ -1657,10 +1598,10 @@ fn write_view(
                     })
                 }),
         })
+        .into_iter()
         .collect();
     WriteView {
         id: w.id,
-        site: w.site,
         edge: w.edge,
         op: w.op,
         requested_at: w.requested_at,
@@ -1676,7 +1617,6 @@ fn write_view(
 
 fn check_membership(
     b: &WriteBody,
-    model: &Model,
     inputs: &Inputs,
     add: &[String],
     remove: &[String],
@@ -1684,15 +1624,11 @@ fn check_membership(
     kind: BindingKind,
 ) -> CoreResult<()> {
     let what = "op";
-    let generation = inputs.controller.as_ref().map(|c| c.generation.as_str());
-    // By a binding whose edge still serves the site.
+    let generation = inputs.generation(&b.edge);
+    // By a binding of the edge, under its controller in force.
     let mapped = |kind: BindingKind, id: &str| {
         inputs.bindings.iter().any(|x| {
-            x.site == b.site
-                && x.kind == kind
-                && x.object == id
-                && Some(x.generation.as_str()) == generation
-                && model.edges.get(&x.edge).and_then(super::edge_site) == Some(b.site.as_str())
+            x.edge == b.edge && x.kind == kind && x.object == id && Some(x.generation.as_str()) == generation
         })
     };
     if add.is_empty() && remove.is_empty() {
@@ -1722,9 +1658,9 @@ fn check_membership(
     Ok(())
 }
 
-/// Checks a write against the snapshot of its site, the read's capabilities, the bindings of the
+/// Checks a write against its edge's snapshot, the read's capabilities, the bindings of the
 /// controller in force and the model. A membership write names an existing client or device and
-/// only groups or tags bound to a profile on the site: Picket edits the memberships it maps, and
+/// only groups or tags bound to a profile on the edge: Picket edits the memberships it maps, and
 /// leaves others to UniFi.
 pub fn check_write(
     b: &WriteBody,
@@ -1761,15 +1697,7 @@ pub fn check_write(
             if !inv.clients.iter().any(|c| &c.mac == mac) {
                 return bad(format!("op.mac: site has no client {mac:?}"));
             }
-            check_membership(
-                b,
-                model,
-                inputs,
-                add,
-                remove,
-                &inv.groups,
-                BindingKind::ClientGroup,
-            )?;
+            check_membership(b, inputs, add, remove, &inv.groups, BindingKind::ClientGroup)?;
         }
         WriteOp::SetDeviceTags { mac, add, remove } => {
             if !caps.tags {
@@ -1778,7 +1706,7 @@ pub fn check_write(
             if !inv.devices.iter().any(|d| &d.mac == mac) {
                 return bad(format!("op.mac: site has no device {mac:?}"));
             }
-            check_membership(b, model, inputs, add, remove, &inv.tags, BindingKind::DeviceTag)?;
+            check_membership(b, inputs, add, remove, &inv.tags, BindingKind::DeviceTag)?;
         }
         WriteOp::CreateGroup { kind, name } => {
             let Some(p) = name.strip_prefix(wire::PROFILE_OBJECT_PREFIX) else {
@@ -1810,14 +1738,14 @@ pub fn check_write(
 
 async fn list_writes(
     State(s): State<SharedState>,
-    ApiQuery(q): ApiQuery<WriteFilter>,
+    ApiQuery(q): ApiQuery<EdgeFilter>,
 ) -> ApiResult<Json<Vec<WriteView>>> {
     let model = s.config.model().await?;
     let inputs = super::inputs(&s).await?;
     let (rows, states) =
         s.db.read(move |c| {
             Ok::<_, CoreError>((
-                store::list_writes(c, q.site.as_deref(), MAX_WRITES_LISTED)?,
+                store::list_writes(c, q.edge.as_deref(), MAX_WRITES_LISTED)?,
                 store::edge_states(c)?,
             ))
         })
@@ -1863,11 +1791,21 @@ async fn create_write(
 ) -> ApiResult<(StatusCode, Json<WriteView>)> {
     let model = s.config.model().await?;
     let inputs = super::inputs(&s).await?;
-    let Some(c) = inputs.controller.clone().filter(|c| c.writes) else {
+    if !model.edges.contains_key(&body.edge) {
+        return Err(ApiError::unprocessable(format!("edge: no edge {:?}", body.edge)));
+    }
+    let Some(c) = inputs.controller(&body.edge).cloned() else {
+        return Err(CoreError::ConflictCode(
+            "no_controller",
+            format!("edge {:?} has no UniFi controller", body.edge),
+        )
+        .into());
+    };
+    if !c.writes {
         return Err(
             CoreError::ConflictCode("writes_disabled", "controller writes are turned off".into()).into(),
         );
-    };
+    }
     if body.generation != c.generation {
         return Err(CoreError::ConflictCode(
             "controller_changed",
@@ -1875,27 +1813,22 @@ async fn create_write(
         )
         .into());
     }
+    let e = body.edge.clone();
     let (_, complete) =
-        s.db.read(|c| store::last_reads(c).map_err(CoreError::from))
+        s.db.read(move |c| store::last_reads(c, &e).map_err(CoreError::from))
             .await?;
     // The role as a recent complete read of this controller found it: one from before a
     // reconciliation stopped, or from another controller (its reads are gone), says nothing.
     let now = inputs.now;
     let complete = writable_read(&c, complete.as_ref(), now)?;
-    if !super::controller_sites(&model).contains(&body.site) {
-        return Err(ApiError::unprocessable(format!(
-            "site: no integrated edge serves {:?}",
-            body.site
-        )));
-    }
     let Some(snap) = inputs
         .snapshots
-        .get(&body.site)
+        .get(&body.edge)
         .filter(|x| !x.ahead_of(now) && x.expires_at(&c) > now.as_second())
     else {
         return Err(CoreError::ConflictCode(
             "no_snapshot",
-            "no complete read of the site within its maximum age".into(),
+            "no complete read of the edge's controller within its maximum age".into(),
         )
         .into());
     };
@@ -1903,7 +1836,7 @@ async fn create_write(
     let w = ControllerWrite {
         id: format!("w-{:012x}", rand::random::<u64>() & 0xffff_ffff_ffff),
         generation: c.generation.clone(),
-        site: body.site,
+        site: snap.site.clone(),
         op: body.op,
     };
     let (edge, w2, now_s) = (c.edge.clone(), w.clone(), crate::util::ts(&now));
@@ -1911,8 +1844,10 @@ async fn create_write(
         s.db.write(move |db| {
             let tx = db.transaction()?;
             // The controller as this transaction sees it: one replaced since the checks never
-            // gets the write. (The designated edge checks the key's role again before writing.)
-            if !store::controller(&tx)?.is_some_and(|ctl| ctl.writes && ctl.generation == w2.generation) {
+            // gets the write. (The edge checks the key's role again before writing.)
+            if !store::controller(&tx, &edge)?
+                .is_some_and(|ctl| ctl.writes && ctl.generation == w2.generation)
+            {
                 return Err(CoreError::ConflictCode(
                     "changed",
                     "the controller changed meanwhile: try again".into(),
@@ -1921,14 +1856,11 @@ async fn create_write(
             if store::waiting_writes(&tx, &edge, now)? >= wire::MAX_CONTROLLER_WRITES {
                 return Err(CoreError::ConflictCode(
                     "too_many_writes",
-                    format!(
-                        "{} writes already wait for the designated edge",
-                        wire::MAX_CONTROLLER_WRITES
-                    ),
+                    format!("{} writes already wait for the edge", wire::MAX_CONTROLLER_WRITES),
                 ));
             }
             store::insert_write(&tx, &w2, &edge, &now_s)?;
-            let row = store::list_writes(&tx, Some(&w2.site), MAX_WRITES_LISTED)?
+            let row = store::list_writes(&tx, Some(&edge), MAX_WRITES_LISTED)?
                 .into_iter()
                 .find(|x| x.id == w2.id)
                 .ok_or_else(|| CoreError::Other(anyhow::anyhow!("write {} not stored", w2.id)))?;
@@ -1953,13 +1885,11 @@ async fn create_write(
 #[serde(deny_unknown_fields)]
 pub struct NetworkPolicyBody {
     pub edge: String,
-    /// The edge's site, as the row named it.
-    pub site: String,
-    /// The controller generation, as the row named it.
+    /// The edge's controller generation, as the row named it.
     pub generation: String,
     /// The policy; `network` names the network. Every field off removes it. Any other policy is
-    /// confirmed by this request for the site under the generation: only so does it apply
-    /// (sending a suspended policy again confirms it again).
+    /// confirmed by this request under the generation: only so does it apply (sending a
+    /// suspended policy again confirms it again).
     pub policy: picket_api::unifi_nat::NetworkPolicy,
 }
 
@@ -1971,9 +1901,9 @@ async fn policy_rows(s: &AppState, edge: Option<&str>) -> CoreResult<Vec<super::
         return Err(CoreError::NotFound(format!("no edge {e:?}")));
     }
     let inputs = super::inputs(s).await?;
-    let sites: Vec<String> = inputs.snapshots.keys().cloned().collect();
+    let edges: Vec<String> = inputs.snapshots.keys().cloned().collect();
     let reports =
-        s.db.read(move |c| super::nat::load_reports(c, &sites).map_err(CoreError::from))
+        s.db.read(move |c| super::nat::load_reports(c, &edges).map_err(CoreError::from))
             .await?;
     Ok(super::nat::rows(&inputs, &model, &reports, edge))
 }
@@ -1985,7 +1915,7 @@ async fn list_network_policies(
     Ok(Json(policy_rows(&s, q.edge.as_deref()).await?))
 }
 
-/// Checks `b` against the edge, the controller in force and the site's latest read.
+/// Checks `b` against the edge, its controller in force and its latest read.
 fn check_policy(
     b: &NetworkPolicyBody,
     model: &Model,
@@ -1994,28 +1924,19 @@ fn check_policy(
 ) -> CoreResult<()> {
     use picket_api::unifi_nat::RedirectMode;
     let conflict = |code: &'static str, m: String| Err(CoreError::ConflictCode(code, m));
-    let Some(def) = model.edges.get(&b.edge) else {
+    if !model.edges.contains_key(&b.edge) {
         return Err(CoreError::Invalid(format!("edge: no edge {:?}", b.edge)));
-    };
+    }
     if !wire::is_object_id(&b.policy.network) {
         return Err(CoreError::Invalid(
             "policy.network: a UniFi network id: 1 to 64 of A-Z, a-z, 0-9, _ and -".into(),
         ));
     }
-    let Some(site) = super::edge_site(def) else {
+    let Some(c) = inputs.controller(&b.edge) else {
         return conflict(
-            "not_integrated",
-            format!("edge {:?} has no UniFi site (unifi.site)", b.edge),
+            "no_controller",
+            format!("edge {:?} has no UniFi controller", b.edge),
         );
-    };
-    if site != b.site {
-        return conflict(
-            "site_changed",
-            format!("edge {:?} serves site {site:?} now", b.edge),
-        );
-    }
-    let Some(c) = inputs.controller.as_ref() else {
-        return conflict("no_controller", "no UniFi controller is set".into());
     };
     if c.generation != b.generation {
         return conflict(
@@ -2023,10 +1944,10 @@ fn check_policy(
             "the controller changed since the policy was read: read it again".into(),
         );
     }
-    let Some(snap) = inputs.snapshots.get(site) else {
+    let Some(snap) = inputs.snapshots.get(&b.edge) else {
         return conflict(
             "no_snapshot",
-            format!("no complete controller read of site {site:?} yet"),
+            format!("no complete read of edge {:?}'s controller yet", b.edge),
         );
     };
     let off = super::nat::is_off(&b.policy);
@@ -2037,7 +1958,7 @@ fn check_policy(
         return conflict(
             "object_missing",
             format!(
-                "site {site:?} has no network {:?}: its policy can only be turned off",
+                "the edge's controller has no network {:?}: its policy can only be turned off",
                 b.policy.network
             ),
         );
@@ -2070,7 +1991,7 @@ fn check_policy(
         if caps.is_none_or(|k| !k.nat) {
             return conflict(
                 "unsupported",
-                "Manage needs a NAT rule endpoint, and the latest read of the site found none".into(),
+                "Manage needs a NAT rule endpoint, and the controller's latest read found none".into(),
             );
         }
     }
@@ -2112,70 +2033,50 @@ async fn put_network_policy(
 ) -> ApiResult<Json<super::nat::PolicyRow>> {
     let model = s.config.model().await?;
     let inputs = super::inputs(&s).await?;
-    let site = b.site.clone();
+    let e = b.edge.clone();
     let caps =
-        s.db.read(move |c| store::site_capabilities(c, &site).map_err(CoreError::from))
+        s.db.read(move |c| store::site_capabilities(c, &e).map_err(CoreError::from))
             .await?;
     check_policy(&b, &model, &inputs, caps.as_ref())?;
     let actor = crate::config::Actor::ui(peer.map(|p| crate::net::canonical_ip(p.0.0.ip()).to_string()));
-    let (edge, site, policy, generation) = (
-        b.edge.clone(),
-        b.site.clone(),
-        b.policy.clone(),
-        b.generation.clone(),
-    );
-    let (approved_edge, approved_site, approved) = (edge.clone(), site.clone(), policy.clone());
+    let (edge, policy, generation) = (b.edge.clone(), b.policy.clone(), b.generation.clone());
+    let (approved_edge, approved) = (edge.clone(), policy.clone());
     let now = crate::util::ts(&s.clock.now());
-    let designated = s
-        .config
+    s.config
         .apply_reading(
             crate::config::EntityKind::Edge,
             actor,
             crate::config::SaveOpts::default(),
             move |m| {
-                // As locked for the save: the edge still serves the site the body names.
                 let def = m
                     .edges
                     .get(&edge)
-                    .filter(|d| super::edge_site(d) == Some(site.as_str()))
-                    .ok_or_else(|| {
-                        CoreError::ConflictCode(
-                            "site_changed",
-                            "the edge's site changed meanwhile: read it again".into(),
-                        )
-                    })?;
+                    .ok_or_else(|| CoreError::NotFound(format!("no edge {edge:?}")))?;
                 Ok(crate::config::Op::Update(edge.clone(), edge_body(def, &policy)))
             },
             move |tx, _| {
                 // In the same transaction: the controller is still the one the body was read under.
-                if store::generation(tx)?.as_deref() != Some(generation.as_str()) {
+                if store::generation(tx, &approved_edge)?.as_deref() != Some(generation.as_str()) {
                     return Err(CoreError::ConflictCode(
                         "controller_changed",
                         "the controller changed meanwhile: read it again".into(),
                     ));
                 }
-                // The one place a policy is confirmed: for this site, under this generation.
-                super::nat::approve(tx, &approved_edge, &approved_site, &generation, &approved, &now)?;
-                super::nat::designated(tx).map_err(CoreError::from)
+                // The one place a policy is confirmed: under this generation.
+                super::nat::approve(tx, &approved_edge, &generation, &approved, &now).map_err(CoreError::from)
             },
         )
-        .await
-        .map(|(_, d)| d)?;
-    // A confirmation of a policy already saved changes no config: render the edge and the
-    // designated edge either way.
+        .await?;
+    // A confirmation of a policy already saved changes no config: render the edge either way.
     s.edges.publisher.trigger(Some(&b.edge));
-    if let Some(d) = designated.filter(|d| *d != b.edge) {
-        s.edges.publisher.trigger(Some(&d));
-    }
     let row = policy_rows(&s, Some(&b.edge))
         .await?
         .into_iter()
-        .find(|r| r.site == b.site && r.network == b.policy.network);
+        .find(|r| r.network == b.policy.network);
     // A policy turned off for a network gone from the read, with nothing left to clean up, has
     // no row any more: it is gone, as asked.
     Ok(Json(row.unwrap_or_else(|| super::nat::PolicyRow {
         edge: b.edge.clone(),
-        site: b.site.clone(),
         network: b.policy.network.clone(),
         name: None,
         policy: picket_api::unifi_nat::NetworkPolicy {
@@ -2190,7 +2091,7 @@ async fn put_network_policy(
         editable: false,
         off_only: false,
         can_manage: false,
-        reason: Some("the network isn't in the site's latest read".into()),
+        reason: Some("the network isn't in the edge's latest read".into()),
     })))
 }
 
@@ -2202,30 +2103,27 @@ async fn dismiss_cleanup(
         return Err(ApiError::not_found("no such rule"));
     }
     let now = crate::util::ts(&s.clock.now());
-    let designated = s
+    let owner = s
         .db
         .write(move |c| {
             let tx = c.transaction()?;
-            match super::nat::dismiss(&tx, &marker, &now)? {
-                Ok(_) => {}
+            let owner = match super::nat::dismiss(&tx, &marker, &now)? {
+                Ok(r) => r.owner_edge,
                 Err(super::nat::DismissError::NotFound) => {
                     return Err(CoreError::NotFound("no such rule to clean up".into()));
                 }
                 Err(super::nat::DismissError::StillOwned) => {
                     return Err(CoreError::ConflictCode(
                         "still_owned",
-                        "Picket proves this rule its own under the controller in force: turn its policy off and the designated edge removes it (or delete it in UniFi)".into(),
+                        "Picket proves this rule its own under the controller in force: turn its policy off and its edge removes it (or delete it in UniFi)".into(),
                     ));
                 }
-            }
-            let d = super::nat::designated(&tx)?;
+            };
             tx.commit()?;
-            Ok::<_, CoreError>(d)
+            Ok::<_, CoreError>(owner)
         })
         .await?;
-    if let Some(d) = designated {
-        s.edges.publisher.trigger(Some(&d));
-    }
+    s.edges.publisher.trigger(Some(&owner));
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -2236,16 +2134,21 @@ pub fn routes() -> Routes {
     const T: &str = "unifi";
     Routes::new()
         .route(
-            Op::get("/unifi/controller", "getUnifiController", "The UniFi controller the designated edge reads (404 when none is set)", T)
+            Op::get("/unifi/controllers", "listUnifiControllers", "Each integrated edge's UniFi controller", T)
+                .ok::<Vec<ControllerView>>(),
+            list_controllers,
+        )
+        .route(
+            Op::get("/unifi/controllers/{edge}", "getUnifiController", "The edge's UniFi controller (404 when it has none)", T)
                 .ok::<ControllerView>()
-                .err("404", "No controller is configured."),
+                .err("404", "The edge has no controller."),
             get_controller,
         )
         .route(
             Op::put(
-                "/unifi/controller",
+                "/unifi/controllers/{edge}",
                 "putUnifiController",
-                "Set the UniFi controller: the designated edge, the console URL, the secret holding the API key, how its certificate is trusted, writes, the refresh period and the assignments' maximum age. Another edge, URL, key secret, trust store or pin starts a new generation: the old one's snapshots and reads go, and bindings and writes made under it don't apply until confirmed again",
+                "Set the edge's own UniFi controller, which makes it integrated: the console URL of a single-site controller (such as the UniFi gateway's own Network application; the edge refuses one that lists more than one site), the secret holding the API key, how its certificate is trusted, writes, the refresh period and the assignments' maximum age. Another URL, key secret, trust store or pin starts a new generation: the old one's snapshot and reads go, and bindings and writes made under it don't apply until confirmed again",
                 T,
             )
             .query::<ControllerEdit>()
@@ -2257,26 +2160,27 @@ pub fn routes() -> Routes {
         )
         .route(
             Op::delete(
-                "/unifi/controller",
+                "/unifi/controllers/{edge}",
                 "deleteUnifiController",
-                "Remove the controller and its snapshots and reads: integrated edges get no assignment (they refuse integrated access); bindings stay, applying again only once confirmed under a controller",
+                "Remove the edge's controller and its snapshot and reads: the edge is standalone again; its bindings stay, applying again only once confirmed under a controller",
                 T,
             )
-            .no_content(),
+            .no_content()
+            .err("404", "The edge has no controller."),
             delete_controller,
         )
         .route(
             Op::get(
                 "/unifi/status",
                 "getUnifiStatus",
-                "The controller's reads and capabilities, each site's snapshot age and expiry, and each integrated edge's assignment and lease",
+                "Each integrated edge's controller, its reads and capabilities, its snapshot's age and expiry, and its assignment and lease",
                 T,
             )
             .ok::<StatusView>(),
             status,
         )
         .route(
-            Op::get("/unifi/networks", "listUnifiNetworks", "The networks of the sites' snapshots (one edge's site with edge), with their bindings", T)
+            Op::get("/unifi/networks", "listUnifiNetworks", "The networks of the integrated edges' snapshots (one edge's with edge), with their bindings", T)
                 .query::<EdgeFilter>()
                 .ok::<Vec<NetworkView>>(),
             networks,
@@ -2288,19 +2192,19 @@ pub fn routes() -> Routes {
             super::icons::get,
         )
         .route(
-            Op::get("/unifi/clients", "listUnifiClients", "The clients of the sites' snapshots, with the profiles each gets on each edge and why", T)
+            Op::get("/unifi/clients", "listUnifiClients", "The clients of the integrated edges' snapshots, with the profiles each gets on its edge and why", T)
                 .query::<EdgeFilter>()
                 .ok::<Vec<ClientView>>(),
             clients,
         )
         .route(
-            Op::get("/unifi/devices", "listUnifiDevices", "The UniFi devices (gateways included) of the sites' snapshots, with their adoption, tags and profiles", T)
+            Op::get("/unifi/devices", "listUnifiDevices", "The UniFi devices (gateways included) of the integrated edges' snapshots, with their adoption, tags and profiles", T)
                 .query::<EdgeFilter>()
                 .ok::<Vec<DeviceView>>(),
             devices,
         )
         .route(
-            Op::get("/unifi/groups", "listUnifiGroups", "The client groups and device tags of the sites' snapshots, with their bindings", T)
+            Op::get("/unifi/groups", "listUnifiGroups", "The client groups and device tags of the integrated edges' snapshots, with their bindings", T)
                 .query::<EdgeFilter>()
                 .ok::<Vec<GroupView>>(),
             groups,
@@ -2315,14 +2219,14 @@ pub fn routes() -> Routes {
             Op::post(
                 "/unifi/bindings",
                 "createUnifiBinding",
-                "Bind an existing network, client group or device tag of an edge's site to a profile, by its id",
+                "Bind an existing network, client group or device tag of an edge's controller to a profile, by its id",
                 T,
             )
             .query::<Reviewed>()
             .body::<BindingBody>()
             .ok::<BindingView>()
             .status("201")
-            .err("409", "`not_integrated` (the edge has no unifi.site), `site_changed`, `no_controller`, `no_snapshot`, `object_missing`, `network_disabled` (a disabled or WAN network), `binding_exists`, `needs_network_profile` (an additional profile before the network's own), `too_many_bindings`, `controller_changed` or `snapshot_changed` (the controller or its snapshot changed meanwhile: check again). Nothing changed.")
+            .err("409", "`no_controller` (the edge has none), `no_snapshot`, `object_missing`, `network_disabled` (a disabled or WAN network), `binding_exists`, `needs_network_profile` (an additional profile before the network's own), `too_many_bindings`, `controller_changed` or `snapshot_changed` (the controller or its snapshot changed meanwhile: check again). Nothing changed.")
             .err("422", "`invalid`: an unknown edge or profile, `additional` on a group or tag, a `ctag` on a network or out of format. Nothing changed."),
             create_binding,
         )
@@ -2336,7 +2240,7 @@ pub fn routes() -> Routes {
                 .query::<Reviewed>()
                 .body::<BindingUpdate>()
                 .ok::<BindingView>()
-                .err("409", "`binding_exists`, `site_changed` (the edge serves another site now), and as `POST unifi/bindings` for the object in the current snapshot.")
+                .err("409", "`binding_exists`, and as `POST unifi/bindings` for the object in the current snapshot.")
                 .err("422", "`invalid`: an unknown profile or a ctag out of format."),
             update_binding,
         )
@@ -2372,8 +2276,8 @@ pub fn routes() -> Routes {
             profile_usage,
         )
         .route(
-            Op::get("/unifi/writes", "listUnifiWrites", "Controller writes, newest first (at most 200), with controller acceptance and edge activation", T)
-                .query::<WriteFilter>()
+            Op::get("/unifi/writes", "listUnifiWrites", "Controller writes (one edge's with edge), newest first (at most 200), with controller acceptance and edge activation", T)
+                .query::<EdgeFilter>()
                 .ok::<Vec<WriteView>>(),
             list_writes,
         )
@@ -2381,21 +2285,21 @@ pub fn routes() -> Routes {
             Op::post(
                 "/unifi/writes",
                 "createUnifiWrite",
-                "Ask the designated edge to write to the controller: rename a client, change an existing client's groups or device's tags among those bound to a profile (other memberships stay), or create a Picket:Profile:<profile> group or tag. Needs a recent complete read whose key may write. Answered once queued (202); follow it in GET unifi/writes",
+                "Ask an integrated edge to write to its controller: rename a client, change an existing client's groups or device's tags among those bound to a profile (other memberships stay), or create a Picket:Profile:<profile> group or tag. Needs a recent complete read whose key may write. Answered once queued (202); follow it in GET unifi/writes",
                 T,
             )
             .body::<WriteBody>()
             .ok::<WriteView>()
             .status("202")
-            .err("409", "`controller_changed` (reload the inventory), `writes_disabled`, `read_only` (no complete read found a key that may write), `stale_read` (no recent complete read), `no_snapshot` (none within its maximum age), `unsupported` (the controller lacks client groups or device tags), `not_mapped` (a group or tag bound to no profile), `exists` (a group or tag of that name: bind it explicitly), `too_many_writes`, `changed` (the controller changed meanwhile). Nothing changed.")
-            .err("422", "`invalid`: an unknown site, client, device, group, tag or profile, or a malformed op. Nothing changed."),
+            .err("409", "`no_controller`, `controller_changed` (reload the inventory), `writes_disabled`, `read_only` (no complete read found a key that may write), `stale_read` (no recent complete read), `no_snapshot` (none within its maximum age), `unsupported` (the controller lacks client groups or device tags), `not_mapped` (a group or tag bound to no profile), `exists` (a group or tag of that name: bind it explicitly), `too_many_writes`, `changed` (the controller changed meanwhile). Nothing changed.")
+            .err("422", "`invalid`: an unknown edge, client, device, group, tag or profile, or a malformed op. Nothing changed."),
             create_write,
         )
         .route(
             Op::get(
                 "/unifi/network-policies",
                 "listUnifiNetworkPolicies",
-                "Every integrated edge's networks (one edge's with edge) with their DNS redirection and destination access policy, what the edge last proved of them, the designated edge's NAT results and the NAT rules still to clean up; and a row for each network whose rules are left over from an edge, site or network gone",
+                "Every integrated edge's networks (one edge's with edge) with their DNS redirection and destination access policy, what the edge last proved of them, its NAT results and the NAT rules still to clean up; and a row for each network whose rules are left over from a controller or network gone",
                 T,
             )
             .query::<EdgeFilter>()
@@ -2407,13 +2311,13 @@ pub fn routes() -> Routes {
             Op::put(
                 "/unifi/network-policies",
                 "putUnifiNetworkPolicy",
-                "Change one network's policy on one integrated edge, as read from GET unifi/network-policies (its site and controller generation): checked against the site's latest read and the controller, then saved as an edge change with the usual config checks. Every field off removes the policy. Any other policy is confirmed by this request for the site under the generation: a policy applies only as confirmed here, so one saved any other way, or left from another controller generation or site, stays suspended (the row's suspended says why) until it is sent here again",
+                "Change one network's policy on one integrated edge, as read from GET unifi/network-policies (its controller generation): checked against the edge's latest read and its controller, then saved as an edge change with the usual config checks. Every field off removes the policy. Any other policy is confirmed by this request under the generation: a policy applies only as confirmed here, so one saved any other way, or left from another controller generation, stays suspended (the row's suspended says why) until it is sent here again",
                 T,
             )
             .body::<NetworkPolicyBody>()
             .ok::<super::nat::PolicyRow>()
-            .err("409", "`not_integrated`, `site_changed`, `no_controller`, `controller_changed` (read again), `no_snapshot`, `object_missing` (only off is taken for a network gone from the read), `network_disabled`, `network_routed`, and for manage `writes_disabled`, `read_only` or `unsupported`. Nothing changed.")
-            .err("422", "`invalid`: an unknown edge or a malformed network id; or the edge's config checks (`too_many_redirects`, `networks_replace_interfaces`, …). Nothing changed."),
+            .err("409", "`no_controller`, `controller_changed` (read again), `no_snapshot`, `object_missing` (only off is taken for a network gone from the read), `network_disabled`, `network_routed`, and for manage `writes_disabled`, `read_only` or `unsupported`. Nothing changed.")
+            .err("422", "`invalid`: an unknown edge or a malformed network id; or the edge's config checks (`too_many`, `networks_replace_interfaces`, …). Nothing changed."),
             put_network_policy,
         )
         .route(

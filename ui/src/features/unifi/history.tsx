@@ -36,10 +36,11 @@ function LatestLocation({ context: c }: Readonly<{ context: DeviceContext }>) {
   const names = useNames(c.edge);
   if (status.isError || reports.isError) return <p role="alert">Unable to check the latest inventory.</p>;
   if (!status.data || !reports.data) return <p>Checking inventory…</p>;
-  const site = status.data.sites.find(s => s.id === c.site);
-  const generation = status.data.controller?.generation;
-  const found = reports.data.find(d => d.mac === c.mac && d.site === c.site && d.generation === generation &&
-    d.effective.some(e => e.edge === c.edge));
+  // Only the edge's controller as it reads the same site now.
+  const integrated = status.data.edges.find(e => e.edge === c.edge);
+  const site = integrated && integrated.site.id === c.site ? integrated.site : undefined;
+  const generation = integrated?.controller.generation;
+  const found = reports.data.find(d => d.mac === c.mac && d.edge === c.edge && d.generation === generation);
   if (!generation || !site || !found?.mac) return <p>No matching device in the latest inventory for this edge and site.</p>;
   const online = "tags" in found ? found.connected : found.active;
   return <>
@@ -48,7 +49,7 @@ function LatestLocation({ context: c }: Readonly<{ context: DeviceContext }>) {
       {online === false && "Offline · "}Inventory {site.freshness} · {formatTime(found.last_seen || site.observed_at)}
     </p>
     <Link className="text-primary underline underline-offset-2" to={c.device ? "/unifi-devices" : "/client-devices"}
-      search={{ edge: c.edge, record: inventoryKey(c.edge, found.site, found.mac) }}>
+      search={{ edge: c.edge, record: inventoryKey(c.edge, found.mac) }}>
       <SafeText>{found.name || found.mac}</SafeText>
     </Link>
   </>;

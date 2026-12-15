@@ -7,7 +7,7 @@ import { Link } from "@tanstack/react-router";
 import { useQueryClient } from "@tanstack/react-query";
 import { ApiError, errorMessage } from "@/api/errors";
 import { client, unwrap } from "@/api/http";
-import { useControllerReference, qk, useEntities, useSecrets } from "@/api/queries";
+import { useControllers, qk, useEntities, useSecrets } from "@/api/queries";
 import type { SecretOnEdge, SecretView } from "@/api/types";
 import { CollectionTable, type Column } from "@/components/patterns/collection";
 import { Field } from "@/components/patterns/field";
@@ -71,7 +71,7 @@ function EdgeStates({ edges }: { edges: SecretOnEdge[] }) {
 function SecretUserLink({ user }: Readonly<{ user: SecretUser }>) {
   const label = <SafeText>{user.label}</SafeText>;
   const className = "underline underline-offset-2";
-  if (user.kind === "UniFi controller") return <Link to="/networks/controller" className={className}>{label}</Link>;
+  if (user.kind === "UniFi controller") return <Link to="/edges/$edgeId" params={{ edgeId: user.id }} search={{ tab: "unifi" }} className={className}>{label}</Link>;
   if (user.kind === "Proxy") return <Link to="/proxies" className={className}>{label}</Link>;
   if (user.kind === "SQS queue") return <Link to="/sqs-queues" className={className}>{label}</Link>;
   const to = user.kind === "Feed provider" ? "/feed-providers/$providerId" : "/lookup-providers/$providerId";
@@ -231,7 +231,7 @@ export function SecretsPage() {
   const proxies = useEntities("proxies");
   const lookupProviders = useEntities("lookup-providers");
   const queues = useEntities("sqs-queues");
-  const status = useControllerReference();
+  const status = useControllers();
   const [name, setName] = React.useState("");
   const [value, setValue] = React.useState("");
   const [tried, setTried] = React.useState(false);
@@ -239,7 +239,7 @@ export function SecretsPage() {
   const valueInput = React.useRef<HTMLInputElement>(null);
   const { outcome, run, clear, busy } = useOutcome();
   const usersKnown = feedProviders.data !== undefined && lookupProviders.data !== undefined && proxies.data !== undefined && queues.data !== undefined && status.data !== undefined;
-  const users = usersKnown ? secretUsers(feedProviders.data, lookupProviders.data, proxies.data, queues.data, status.data.controller) : null;
+  const users = usersKnown ? secretUsers(feedProviders.data, lookupProviders.data, proxies.data, queues.data, status.data) : null;
   const stored = secrets.data ?? [];
   const rows = rowsOf(stored, users);
   const replacing = stored.some((s) => s.name === name && s.has_value && s.writable);
@@ -287,7 +287,7 @@ export function SecretsPage() {
             <Field label="Value" help="It cannot be read back once it is stored." error={tried ? problems.value : null} required>
               {(c) => <Input {...c} ref={valueInput} type="password" autoComplete="new-password" value={value} onChange={(e) => setValue(e.target.value)} />}
             </Field>
-            {replacing && status.data?.controller?.api_key_secret === name && (
+            {replacing && status.data?.some((c) => c.api_key_secret === name) && (
               <StatusText tone="attention">Replacing this UniFi key suspends DNS assignments and network policies. Confirm them in Networks after the next complete read.</StatusText>
             )}
             <Button type="submit" disabled={busy}>

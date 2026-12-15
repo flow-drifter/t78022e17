@@ -1,4 +1,4 @@
-//! UniFi event-time topology on core (#729): the designated edge's timestamped moves
+//! UniFi event-time topology on core (#729): each integrated edge's timestamped moves
 //! (`POST /v1/unifi/topology`), and a record's device context at its own time.
 //!
 //! - **Storage** ([`store_batch`]): one `unifi_topology` row per change of where a MAC is
@@ -80,9 +80,10 @@ pub async fn ingest(
     headers: HeaderMap,
     body: Body,
 ) -> Response {
+    let edge = peer.edge_id.clone();
     let controller = match state
         .db
-        .read(|c| super::store::controller(c).map_err(CoreError::from))
+        .read(move |c| super::store::controller(c, &edge).map_err(CoreError::from))
         .await
     {
         Ok(c) => c,
@@ -91,12 +92,8 @@ pub async fn ingest(
             return error(StatusCode::SERVICE_UNAVAILABLE, "unavailable", "try again");
         }
     };
-    if controller.as_ref().is_none_or(|c| c.edge != peer.edge_id) {
-        return error(
-            StatusCode::FORBIDDEN,
-            "not_designated",
-            "this edge isn't the UniFi controller's designated edge",
-        );
+    if controller.is_none() {
+        return super::ingest::no_controller();
     }
     if !state.clock.synced() {
         return error(
@@ -162,17 +159,6 @@ pub async fn ingest(
         Ok(Err((status, code, message))) => return error(status, code, message),
         Err(_) => return error(StatusCode::SERVICE_UNAVAILABLE, "unavailable", "try again"),
     };
-    let model = match state.config.model_of(crate::config::EntityKind::Edge).await {
-        Ok(m) => m,
-        Err(e) => return error(StatusCode::SERVICE_UNAVAILABLE, "unavailable", e.to_string()),
-    };
-    if !super::controller_sites(&model).contains(&t.site) {
-        return error(
-            StatusCode::UNPROCESSABLE_ENTITY,
-            "invalid",
-            "the site isn't one an integrated edge serves",
-        );
-    }
     let now = state.clock.now();
     let edge = peer.edge_id.clone();
     match state
@@ -180,21 +166,27 @@ pub async fn ingest(
         .write(move |c| {
             let tx = c.transaction()?;
             // Read under a controller since replaced: the edge reads again under the new one.
-            // So does one that stopped being the designated edge while it was sending.
-            if super::store::generation(&tx)?.as_deref() != Some(t.generation.as_str())
-                || super::store::controller(&tx)?.is_none_or(|c| c.edge != edge)
-            {
-                return Ok::<_, CoreError>(None);
+            if super::store::generation(&tx, &edge)?.as_deref() != Some(t.generation.as_str()) {
+                return Ok::<_, CoreError>(Err(false));
+            }
+            // Only the site the edge's snapshot is of: its controller's one site.
+            if super::store::snapshot_site(&tx, &edge)?.as_deref() != Some(t.site.as_str()) {
+                return Ok(Err(true));
             }
             let ack = store_batch(&tx, &t, now.as_millisecond())?;
             enrich_in(&tx, &t.generation, &t.site, now.as_millisecond())?;
             tx.commit()?;
-            Ok(Some(ack))
+            Ok(Ok(ack))
         })
         .await
     {
-        Ok(Some(ack)) => (StatusCode::OK, Json(ack)).into_response(),
-        Ok(None) => error(
+        Ok(Ok(ack)) => (StatusCode::OK, Json(ack)).into_response(),
+        Ok(Err(true)) => error(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "invalid",
+            "the site isn't the one the edge's last stored controller read is of",
+        ),
+        Ok(Err(false)) => error(
             StatusCode::CONFLICT,
             "stale_generation",
             "the topology was read under a UniFi controller since replaced",

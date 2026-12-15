@@ -30,10 +30,9 @@ export function EdgeName({ edge }: { edge: string }) {
 export function useInventoryScope() {
   const status = useControllerStatus();
   const qc = useQueryClient();
-  const revision = status.data && JSON.stringify([
-    status.data.controller?.generation, status.data.controller?.updated_at, status.data.last_complete_read?.read_id,
-    status.data.edges.map((e) => [e.edge, e.site, e.assignment]),
-  ]);
+  const revision = status.data && JSON.stringify(
+    status.data.edges.map((e) => [e.edge, e.controller.generation, e.controller.updated_at, e.last_complete_read?.read_id, e.assignment]),
+  );
   const previous = useRef(revision);
   useEffect(() => {
     if (!revision || previous.current === revision) return;
@@ -47,31 +46,30 @@ export function useInventoryScope() {
 export function InventoryHeader({ title, description }: { title: string; description: string }) {
   const { edge, change } = useScope();
   const status = useControllerStatus();
-  const controller = status.data?.controller;
-  const error = status.data?.last_read?.error;
+  const edges = status.data?.edges.filter((e) => !edge || edge === e.edge) ?? [];
   return (
     <>
       <PageHeader title={title} description={description} actions={
         <>
           <EdgeSelector className="w-40" value={edge ?? "all"} onChange={(value) => change(value === "all" ? undefined : value)} />
-          <Button variant="ghost" asChild><Link to="/networks/controller">UniFi connection</Link></Button>
+          {edge && <Button variant="ghost" asChild><Link to="/edges/$edgeId" params={{ edgeId: edge }} search={{ tab: "unifi" }}>UniFi connection</Link></Button>}
         </>
       } />
       {status.error && <p role="alert">Cannot verify controller status. {errorMessage(status.error)}</p>}
-      {status.data && !controller && <p>Set up the UniFi connection to read networks and devices from your console.</p>}
-      {error && <p role="alert"><SafeText>{error.detail ?? error.code}</SafeText></p>}
-      {controller && !status.isError && (
+      {status.data && !edges.length && <p>Connect an edge to its UniFi controller (the edge’s UniFi tab) to read networks and devices from its console.</p>}
+      {edges.map((e) => e.last_read?.error && <p key={e.edge} role="alert"><EdgeName edge={e.edge} /> · <SafeText>{e.last_read.error.detail ?? e.last_read.error.code}</SafeText></p>)}
+      {!!edges.length && !status.isError && (
         <details className="space-y-2 text-small">
           <summary className="w-fit cursor-pointer text-muted-foreground">
-            Policy delivery · {status.data?.writes_enabled ? "Controller writes enabled" : "Read-only access"}
+            Policy delivery · {edges.every((e) => e.writes_enabled) ? "Controller writes enabled" : edges.some((e) => e.writes_enabled) ? "Controller writes enabled on some edges" : "Read-only access"}
           </summary>
-          {status.data?.edges.filter((e) => e.site && (!edge || edge === e.edge)).map((e) => {
-            const site = status.data.sites.find((s) => s.id === e.site);
+          {edges.map((e) => {
+            const site = e.site;
             return (
               <div key={e.edge} className="flex flex-wrap items-center gap-x-3 gap-y-1 text-small">
                 <EdgeName edge={e.edge} />
-                <StatusText tone={site?.freshness === "fresh" ? "ok" : "attention"}>{site?.freshness ?? "missing"}</StatusText>
-                {site?.observed_at && <span>Observed <TimeAgo value={site.observed_at} /></span>}
+                <StatusText tone={site.freshness === "fresh" ? "ok" : "attention"}>{site.freshness}</StatusText>
+                {site.observed_at && <span>Observed <TimeAgo value={site.observed_at} /></span>}
                 {e.lease_expires_at && <span>Expiry {formatTime(e.lease_expires_at)}</span>}
                 <span className="break-all">Offered <SafeText mono>{e.assignment ?? "—"}</SafeText></span>
                 <span className="break-all">Applied <SafeText mono>{e.applied ?? "—"}</SafeText></span>

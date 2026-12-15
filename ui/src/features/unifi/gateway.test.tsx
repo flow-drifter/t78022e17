@@ -5,9 +5,8 @@ import { mutations } from "@/test/mock-api";
 import { renderApp } from "@/test/render";
 import { EDGE, EDGE_ID, edgeStatus, networkCore } from "@/features/network/testing";
 
-const site = "campus-a";
 const gateway = {
-  generation: "current", connected: true, name: "Campus gateway", site, adoption: "adopted", is_gateway: true, tags: [], mac: "02:00:00:00:00:08",
+  generation: "current", connected: true, name: "Campus gateway", edge: EDGE_ID, adoption: "adopted", is_gateway: true, tags: [], mac: "02:00:00:00:00:08",
   effective: [{ edge: EDGE_ID, assignment: "rev", ctags: [], ordinary: { profile: "infra", selected: "device_tag" },
     named: { profiles: ["infra"], selected: "named_tag" } }],
 };
@@ -19,13 +18,19 @@ const ready = {
 
 function setup(report?: typeof ready, online = true, unavailable?: string) {
   return networkCore({
-    edges: [{ ...EDGE, unifi: { site, gateway: { mode: report?.mode ?? "off" } }, limits: { client_qps: 85 } }],
+    edges: [{ ...EDGE, unifi: { gateway: { mode: report?.mode ?? "off" } }, limits: { client_qps: 85 } }],
     statuses: { [EDGE_ID]: edgeStatus({ online, gateway: report ?? null }) },
   }, [
     { path: "/unifi/devices", body: [gateway] },
     { path: "/unifi/networks", body: [] },
     { path: "/unifi/groups", body: [] },
-    { path: "/unifi/status", body: { controller: null, gateway_unavailable: unavailable, writes_enabled: false, sites: [], edges: [] } },
+    // The edge has its own controller: it is integrated.
+    { path: "/unifi/status", body: { edges: [{
+      edge: EDGE_ID, name: "Campus", gateway_unavailable: unavailable, writes_enabled: false, state: "active",
+      controller: { generation: "current", edge: EDGE_ID, url: "https://console.example", api_key_secret: "key", api_key_set: true,
+        writes: false, refresh_s: 300, max_age_s: 86400, updated_at: "2026-03-10T12:00:00Z" },
+      site: { id: "campus-a", freshness: "fresh" },
+    }] } },
   ]);
 }
 
@@ -113,7 +118,7 @@ describe("gateway destination access", () => {
     await user.click(review.getByRole("button", { name: "Apply gateway changes" }));
     await waitFor(() => expect(mutations(calls)).toHaveLength(1));
     expect(mutations(calls)[0]).toMatchObject({ method: "PUT", path: "/edges/" + EDGE_ID, body: {
-      limits: { client_qps: 85 }, unifi: { site, gateway: { mode: "enforce", management: ["192.0.2.2:443"], protect: [{ net: "192.0.2.4", why: "Updates" }] } },
+      limits: { client_qps: 85 }, unifi: { gateway: { mode: "enforce", management: ["192.0.2.2:443"], protect: [{ net: "192.0.2.4", why: "Updates" }] } },
     } });
   });
 });

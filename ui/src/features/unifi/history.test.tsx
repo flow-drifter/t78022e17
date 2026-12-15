@@ -95,14 +95,13 @@ it("compares the saved port only with a report for this edge and site from the c
   const user = userEvent.setup();
   const { edge, site, mac } = context;
   const generation = "current";
-  const report = { generation, site, mac, effective: [{ edge }], active: false };
+  const report = { generation, edge, mac, effective: [{ edge }], active: false };
   mockApi([
     { path: `/logs/${recordId(2)}`, body: { ...recordDetail(2), device_context: context } },
-    { path: "/unifi/status", body: { controller: { generation }, sites: [{ id: site, freshness: "stale", observed_at: at }] } },
+    { path: "/unifi/status", body: { edges: [{ edge, controller: { generation }, site: { id: site, freshness: "stale", observed_at: at } }] } },
     { path: "/unifi/clients", body: [
       { ...report, name: "Old controller", generation: "retired" },
-      { ...report, name: "Other site", site: "annex" },
-      { ...report, name: "Other edge", effective: [{ edge: "south" }] },
+      { ...report, name: "Other edge", edge: "south", effective: [{ edge: "south" }] },
       { ...report, name: "Latest guest", uplink: { port: 4 } },
     ] },
     { path: "/unifi/devices", body: [] },

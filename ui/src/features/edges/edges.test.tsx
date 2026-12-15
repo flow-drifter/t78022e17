@@ -139,7 +139,6 @@ describe("an edge's settings, checked before saving", () => {
       verdict_budget_mib: "16",
       "firewall.interfaces": [],
       "firewall.ack_wait_ms": "20",
-      "unifi.site": null,
       gateway: undefined,
       networks: undefined,
       redirect: false,
@@ -1128,64 +1127,60 @@ describe("an edge's settings", () => {
     expect(within(debian).getByText("4 MiB, the default on Debian.")).toBeInTheDocument();
   });
 
-  it("retains network policies on unrelated edits and prevents moving them to a different site", async () => {
+  it("retains network policies on unrelated edits and prevents moving them to another platform", async () => {
     const user = userEvent.setup();
     const networks = [{ network: "office", redirect: "manage" as const, destination: "monitor" as const }];
-    const { calls } = networkCore({ edges: [{ ...EDGE, unifi: { site: "campus-a", networks } }], statuses: { [EDGE_ID]: edgeStatus() } });
+    const { calls } = networkCore({ edges: [{ ...EDGE, unifi: { networks } }], statuses: { [EDGE_ID]: edgeStatus() } });
     renderApp(`/edges/${EDGE_ID}?tab=settings`);
     const form = within(await screen.findByRole("form", { name: "Edge settings" }, T));
     await user.type(form.getByLabelText("Name"), " updated");
     await user.click(form.getByRole("button", { name: "Save settings" }));
     await waitFor(() => expect(mutations(calls)).toHaveLength(1), T);
-    expect(mutations(calls)[0]?.body).toMatchObject({ unifi: { site: "campus-a", networks } });
-    await user.type(await screen.findByLabelText("UniFi site ID"), "-other");
+    expect(mutations(calls)[0]?.body).toMatchObject({ unifi: { networks } });
+    expect(mutations(calls)[0]?.body).not.toHaveProperty("unifi.site");
+    await user.click(form.getByRole("radio", { name: /Debian/ }));
     await user.click(screen.getByRole("button", { name: "Save settings" }));
     expect((await screen.findAllByText(/Turn off redirection and destination access/)).length).toBeGreaterThan(0);
     expect(mutations(calls)).toHaveLength(1);
   });
 
-  it("retains gateway protections when editing the name and blocks moving them to another site", async () => {
+  it("retains gateway protections when editing the name and blocks moving them to another platform", async () => {
     const user = userEvent.setup();
     const gateway = { mode: "monitor", protect: [{ net: "192.0.2.7", port: 443, why: "Updates" }] };
-    const { calls } = networkCore({ edges: [{ ...EDGE, unifi: { site: "campus-a", gateway } }], statuses: { [EDGE_ID]: edgeStatus() } });
+    const { calls } = networkCore({ edges: [{ ...EDGE, unifi: { gateway } }], statuses: { [EDGE_ID]: edgeStatus() } });
     renderApp(`/edges/${EDGE_ID}?tab=settings`);
     const form = within(await screen.findByRole("form", { name: "Edge settings" }, T));
     await user.type(form.getByLabelText("Name"), " updated");
     await user.click(form.getByRole("button", { name: "Save settings" }));
     await waitFor(() => expect(mutations(calls)).toHaveLength(1), T);
-    expect(mutations(calls)[0]?.body).toMatchObject({ unifi: { site: "campus-a", gateway } });
-    const site = await screen.findByLabelText("UniFi site ID");
-    await user.clear(site);
-    await user.type(site, "campus-b");
+    expect(mutations(calls)[0]?.body).toMatchObject({ unifi: { gateway } });
+    await user.click(form.getByRole("radio", { name: /Debian/ }));
     await user.click(screen.getByRole("button", { name: "Save settings" }));
     expect((await screen.findAllByText(/Clear gateway destination settings/)).length).toBeGreaterThan(0);
     expect(mutations(calls)).toHaveLength(1);
     await user.click(screen.getByRole("button", { name: "Clear gateway settings" }));
     await user.click(screen.getByRole("button", { name: "Save settings" }));
     await waitFor(() => expect(mutations(calls)).toHaveLength(2), T);
-    expect(mutations(calls)[1]?.body).toMatchObject({ unifi: { site: "campus-b" } });
+    expect(mutations(calls)[1]?.body).toMatchObject({ platform: "debian" });
     expect(mutations(calls)[1]?.body).not.toHaveProperty("unifi.gateway");
   });
 
-  it("accepts the first stable site ID before inventory is available and keeps it on unrelated edits", async () => {
+  it("says whether the edge has its own UniFi controller and links its UniFi tab, with no site to choose", async () => {
     const user = userEvent.setup();
-    const { calls } = networkCore({ statuses: { [EDGE_ID]: edgeStatus() } });
+    const { calls } = networkCore({ statuses: { [EDGE_ID]: edgeStatus() } }, [
+      { path: "/unifi/status", body: { edges: [{ edge: EDGE_ID, controller: { generation: "g1" }, site: { freshness: "fresh" } }] } },
+    ]);
     renderApp(`/edges/${EDGE_ID}?tab=settings`);
     const form = within(await screen.findByRole("form", { name: "Edge settings" }, T));
-    const site = form.getByLabelText("UniFi site ID");
-    expect(site).toHaveValue("");
-    await user.type(site, "campus-a");
+    expect(await form.findByText(/Integrated: this edge reads its own UniFi controller/)).toBeVisible();
+    expect(form.queryByLabelText(/UniFi site/)).toBeNull();
+    expect(form.getByRole("link", { name: "UniFi tab" }).getAttribute("href")).toContain("tab=unifi");
     expect(form.queryByText("Port-53 redirect check")).toBeNull();
-    expect(form.queryByText("Networks the destination firewall covers")).toBeNull();
     expect(form.getByRole("link", { name: "Networks" }).getAttribute("href")).toContain("edge=" + EDGE_ID);
+    await user.type(form.getByLabelText("Name"), " updated");
     await user.click(form.getByRole("button", { name: "Save settings" }));
     await waitFor(() => expect(mutations(calls)).toHaveLength(1), T);
-    expect(mutations(calls)[0]?.body).toMatchObject({ unifi: { site: "campus-a" } });
-    await waitFor(() => expect(screen.getByLabelText("UniFi site ID")).toHaveValue("campus-a"), T);
-    await user.type(screen.getByLabelText("Name"), " updated");
-    await user.click(screen.getByRole("button", { name: "Save settings" }));
-    await waitFor(() => expect(mutations(calls)).toHaveLength(2), T);
-    expect(mutations(calls)[1]?.body).toMatchObject({ unifi: { site: "campus-a" } });
+    expect(mutations(calls)[0]?.body).not.toHaveProperty("unifi.site");
   });
 
   it("save what was changed and follow it to the edge", async () => {
@@ -1568,7 +1563,7 @@ describe("an edge's settings", () => {
   it("deleting says which listeners lose the edge, then deletes it", async () => {
     const user = userEvent.setup();
     const both = { ...LISTENER, id: "lan-dns", name: "LAN DNS", proto: "dns", bind: "192.168.1.1:53", tls: null, api: false, edges: [EDGE_ID, "e-b"] };
-    const unifi = { site: "campus", networks: [{ network: "lab", redirect: "manage" as const }] };
+    const unifi = { networks: [{ network: "lab", redirect: "manage" as const }] };
     const { calls, state } = networkCore({ edges: [{ ...EDGE, unifi }, EDGE_B], listeners: [LISTENER, both] });
     const { router, queryClient } = renderApp(`/edges/${EDGE_ID}?tab=settings`);
     const form = await screen.findByRole("form", { name: "Edge settings" }, T);

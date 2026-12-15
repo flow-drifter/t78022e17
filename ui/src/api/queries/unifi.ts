@@ -1,6 +1,6 @@
 import { useQuery } from "@tanstack/react-query";
-import { ApiError } from "@/api/errors";
 import { client, unwrap } from "@/api/http";
+import type { EdgeStatus } from "@/api/schema";
 
 export function useControllerStatus() {
   return useQuery({
@@ -10,17 +10,15 @@ export function useControllerStatus() {
   });
 }
 
-/** Secret and trust store references change only when the controller is edited. */
-export function useControllerReference() {
+/** One integrated edge's entry of the UniFi status: its controller, reads, snapshot and lease. */
+export function useEdgeUnifi(edge?: string): EdgeStatus | undefined {
+  return useControllerStatus().data?.edges.find((e) => e.edge === edge);
+}
+
+/** Every edge's controller. Secret and trust store references change only when one is edited. */
+export function useControllers() {
   return useQuery({
-    queryKey: ["unifi", "controller"],
-    queryFn: async ({ signal }) => {
-      try {
-        return { controller: await unwrap(client.GET("/api/ui/v1/unifi/controller", { signal })) };
-      } catch (error) {
-        if (error instanceof ApiError && error.status === 404) return { controller: null };
-        throw error;
-      }
-    },
+    queryKey: ["unifi", "controllers"],
+    queryFn: ({ signal }) => unwrap(client.GET("/api/ui/v1/unifi/controllers", { signal })),
   });
 }

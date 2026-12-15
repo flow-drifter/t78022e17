@@ -1,18 +1,18 @@
-//! `POST /v1/unifi/inventory`: a controller read from the designated edge (module docs of
+//! `POST /v1/unifi/inventory`: an integrated edge's read of its own controller (module docs of
 //! [`crate::unifi`]). Gzip JSON (`Content-Encoding: gzip`) or plain JSON, at most
 //! [`MAX_INVENTORY_BYTES`] decoded.
 //!
 //! Answers: `200` [`InventoryAck`]; `400` `bad_body` (unreadable, not an inventory); `403`
-//! `not_designated` (no controller is set, or another edge is designated); `409`
+//! `no_controller` (the edge has no controller); `409`
 //! `stale_generation` (read under a controller since replaced: the edge reads again under the new
 //! one); `413` `too_large`; `422` `invalid` (past a bound, a malformed id or MAC, a duplicate, a
 //! membership its two sides disagree on) or `future` (dated ahead of core's clock); `503`
 //! `clock_unsynced` (core can't date the read: the edge sends it again) or `unavailable`.
 //!
 //! The controller and its generation are checked in the transaction that stores the read, so a
-//! read made before the controller changed never lands in the new one's snapshots. A read is
-//! stored once by its id. A complete read replaces only the snapshot of a site whose last read is
-//! older (or dated ahead of core, after its clock was set back), and only when it kept every
+//! read made before the controller changed never lands in the new one's snapshot. A read is
+//! stored once by its id. A complete read replaces the edge's snapshot only when its last read
+//! is older (or dated ahead of core, after its clock was set back), and only when it kept every
 //! capability that snapshot's read had (`capability_lost` otherwise): a read sent again, late or
 //! from a clock ahead can't renew a lease, and losing client groups, device tags or adoption
 //! never widens what the snapshot grants.
@@ -32,19 +32,19 @@ use crate::edge_api::api::{BODY_DEADLINE, BodyError, error, read_capped, refused
 use crate::error::CoreError;
 use crate::state::SharedState;
 
-/// The alert a failed or incomplete read raises; a complete read resolves it.
+/// The alert a failed or incomplete read raises, per edge; a complete read resolves it.
 pub const READ_FAILED: &str = "unifi_read_failed";
 
-const NOT_DESIGNATED: &str = "not_designated";
+pub(super) const NO_CONTROLLER: &str = "no_controller";
 const STALE_GENERATION: &str = "stale_generation";
-/// The code a complete read that lost a capability its site's snapshot had raises.
+/// The code a complete read that lost a capability its edge's snapshot had raises.
 pub const CAPABILITY_LOST: &str = "capability_lost";
 
-fn not_designated() -> Response {
+pub(super) fn no_controller() -> Response {
     error(
         StatusCode::FORBIDDEN,
-        NOT_DESIGNATED,
-        "this edge isn't the UniFi controller's designated edge",
+        NO_CONTROLLER,
+        "this edge has no UniFi controller",
     )
 }
 
@@ -60,9 +60,10 @@ pub async fn inventory(
     headers: HeaderMap,
     body: Body,
 ) -> Response {
+    let edge = peer.edge_id.clone();
     let controller = match state
         .db
-        .read(|c| super::store::controller(c).map_err(CoreError::from))
+        .read(move |c| super::store::controller(c, &edge).map_err(CoreError::from))
         .await
     {
         Ok(c) => c,
@@ -72,8 +73,8 @@ pub async fn inventory(
         }
     };
     // Checked again when the read is stored.
-    if controller.as_ref().is_none_or(|c| c.edge != peer.edge_id) {
-        return not_designated();
+    if controller.is_none() {
+        return no_controller();
     }
     if !state.clock.synced() {
         return retry(error(
@@ -150,8 +151,8 @@ pub async fn inventory(
     }
     match store(&state, &peer.edge_id, inv).await {
         Ok(ack) => {
-            if !ack.stored.is_empty() {
-                state.edges.publisher.trigger(None);
+            if ack.stored {
+                state.edges.publisher.trigger(Some(&peer.edge_id));
                 let dir = state.data_dir.join("unifi-icons");
                 let listed =
                     tokio::task::spawn_blocking(move || super::icons::list_uploads(&dir, &uploads)).await;
@@ -161,7 +162,7 @@ pub async fn inventory(
             }
             (StatusCode::OK, Json(ack)).into_response()
         }
-        Err(CoreError::ConflictCode(NOT_DESIGNATED, _)) => not_designated(),
+        Err(CoreError::ConflictCode(NO_CONTROLLER, _)) => no_controller(),
         Err(CoreError::ConflictCode(STALE_GENERATION, m)) => error(StatusCode::CONFLICT, STALE_GENERATION, m),
         Err(e) => {
             tracing::warn!(edge = %peer.edge_id, error = %e, "a UniFi read wasn't stored; the edge sends it again");
@@ -180,8 +181,6 @@ fn lost_capability(had: &picket_api::unifi::Capabilities, now: &picket_api::unif
 
 /// Stores a checked read (module docs).
 pub async fn store(state: &SharedState, edge: &str, inv: Inventory) -> Result<InventoryAck, CoreError> {
-    let model = state.config.model_of(crate::config::EntityKind::Edge).await?;
-    let wanted = super::controller_sites(&model);
     let now = state.clock.now();
     let edge = edge.to_owned();
     let alerts = state.alerts.clone();
@@ -191,12 +190,12 @@ pub async fn store(state: &SharedState, edge: &str, inv: Inventory) -> Result<In
             let tx = c.transaction()?;
             let mut ack = InventoryAck {
                 read_id: inv.read_id.clone(),
-                stored: Vec::new(),
+                stored: false,
             };
             // The controller as this transaction sees it: one replaced since the read was made
             // never takes it.
-            let Some(controller) = super::store::controller(&tx)?.filter(|c| c.edge == edge) else {
-                return Err(CoreError::ConflictCode(NOT_DESIGNATED, String::new()));
+            let Some(controller) = super::store::controller(&tx, &edge)? else {
+                return Err(CoreError::ConflictCode(NO_CONTROLLER, String::new()));
             };
             if controller.generation != inv.generation {
                 return Err(CoreError::ConflictCode(
@@ -211,20 +210,18 @@ pub async fn store(state: &SharedState, edge: &str, inv: Inventory) -> Result<In
             let (observed_s, now_s) = (crate::util::ts(&observed), crate::util::ts(&now));
             super::store::insert_read(&tx, &edge, &inv, &observed_s, &now_s)?;
             let ahead = now.as_second().saturating_add(super::MAX_SKEW_S);
-            let mut lost = Vec::new();
-            if inv.complete {
-                for s in inv.sites.iter().filter(|s| wanted.contains(&s.id)) {
-                    let newer = super::store::site_observed(&tx, &s.id)?
-                        .and_then(|o| crate::util::parse_ts(&o))
-                        .is_none_or(|o| o < observed || o.as_second() > ahead);
-                    if !newer {
-                        continue;
-                    }
-                    if super::store::site_capabilities(&tx, &s.id)?.is_some_and(|had| lost_capability(&had, &inv.capabilities)) {
-                        lost.push(s.id.clone());
-                        continue;
-                    }
-                    super::store::put_site(&tx, s, &inv.read_id, &observed_s, controller.max_age_s)?;
+            let mut lost = false;
+            if inv.complete
+                && let Some(s) = &inv.site
+            {
+                let newer = super::store::snapshot_observed(&tx, &edge)?
+                    .and_then(|o| crate::util::parse_ts(&o))
+                    .is_none_or(|o| o < observed || o.as_second() > ahead);
+                lost = newer
+                    && super::store::site_capabilities(&tx, &edge)?
+                        .is_some_and(|had| lost_capability(&had, &inv.capabilities));
+                if newer && !lost {
+                    super::store::put_site(&tx, &edge, s, &inv.read_id, &observed_s, controller.max_age_s)?;
                     super::topology::store_membership(
                         &tx,
                         &controller.generation,
@@ -234,38 +231,37 @@ pub async fn store(state: &SharedState, edge: &str, inv: Inventory) -> Result<In
                     )?;
                     super::store::verify_writes(
                         &tx,
+                        &edge,
                         s,
                         &controller.generation,
                         &inv.read_id,
                         &observed_s,
                         inv.started_at,
                     )?;
-                    ack.stored.push(s.id.clone());
+                    ack.stored = true;
                 }
             }
-            super::store::prune_reads(&tx)?;
+            super::store::prune_reads(&tx, &edge)?;
             let mut ch = crate::alerts::Changes::default();
+            let key = format!("{READ_FAILED}:{edge}");
             let error = match (&inv.error, inv.complete) {
-                (None, true) if lost.is_empty() => None,
+                (None, true) if !lost => None,
                 (None, true) => Some((
                     CAPABILITY_LOST,
-                    format!(
-                        "the read lacks client groups, device tags or adoption state that site {} had; its last complete snapshot stays in force",
-                        lost.join(", ")
-                    ),
+                    "the read lacks client groups, device tags or adoption state that the last snapshot had; that snapshot stays in force".to_owned(),
                 )),
                 (e, _) => Some(e.as_ref().map_or(("incomplete", String::new()), |e| (e.code.as_str(), e.detail.clone()))),
             };
             match error {
                 None => {
-                    alerts.resolve_in(&tx, READ_FAILED, Some(&json!({"by": "complete_read", "read_id": inv.read_id})), &mut ch)?;
+                    alerts.resolve_in(&tx, &key, Some(&json!({"by": "complete_read", "read_id": inv.read_id})), &mut ch)?;
                 }
                 Some((code, detail)) => {
                     let spec = RaiseSpec::new(
                         READ_FAILED,
                         Severity::Warning,
-                        READ_FAILED,
-                        format!("The UniFi controller read failed ({code}); the last complete snapshot stays in force"),
+                        key.clone(),
+                        format!("Edge {edge}: the UniFi controller read failed ({code}); the last complete snapshot stays in force"),
                         json!({"read_id": inv.read_id, "code": code, "detail": detail, "edge": edge}),
                     )
                     .edge(&edge);

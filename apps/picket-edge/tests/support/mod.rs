@@ -167,7 +167,7 @@ pub struct MockState {
     pub csr_fail: u32,
     /// `diag_reply` messages received.
     pub diag_replies: Vec<picket_api::diag::Reply>,
-    /// Controller reads the designated edge sent (`POST /v1/unifi/inventory`, #729).
+    /// Controller reads the integrated edge sent (`POST /v1/unifi/inventory`, #729).
     pub inventories: Vec<picket_api::unifi::Inventory>,
     /// Topology batches it sent (`POST /v1/unifi/topology`, #729), acknowledged.
     pub topologies: Vec<picket_api::unifi::Topology>,

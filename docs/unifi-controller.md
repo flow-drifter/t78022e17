@@ -1,24 +1,31 @@
 # Connecting UniFi Network
 
-If your UniFi gateway runs both Picket Edge and UniFi Network, choose that
-gateway as the designated edge and use its existing console URL. The UniFi
-connection lets Picket read inventory and, if enabled, send changes through
-the UniFi API. Both applications can run on the same gateway.
+Each Picket edge that runs on a UniFi gateway connects to that gateway's own
+UniFi Network: one edge, one controller. Picket supports only single-site
+controllers, such as the Network application built into a UniFi Cloud
+Gateway, which always has exactly one site (`default`). A self-hosted or
+CloudKey controller that lists more than one site is not supported: the edge
+refuses it with `multi_site_unsupported` and reads nothing from it. You can
+run several edges, each connected to its own gateway's controller.
 
-Other edges receive their
-own assignments over their authenticated connections to Core. Changing the
-profile itself affects every edge using it. Changing a binding affects the
-selected edge and site. Changing a membership in UniFi affects every consumer
+The UniFi connection lets Picket read inventory and, if enabled, send changes
+through the UniFi API. Both applications can run on the same gateway. An edge
+with a controller is integrated: its DNS profiles come from the assignments
+built from its controller's site. An edge without one is standalone.
+
+Changing a profile itself affects every edge using it. Changing a binding
+affects only its edge. Changing a membership in UniFi affects every consumer
 of that object, including other applications.
 
 ## First connection
 
-1. Give the designated edge a route to the console HTTPS address and a way to
-   resolve its hostname while local DNS is unavailable. Avoid a resolver that
-   depends on this integration starting first.
+1. Give the edge a route to the console HTTPS address and a way to resolve its
+   hostname while local DNS is unavailable. Avoid a resolver that depends on
+   this integration starting first.
 2. Use a read-only API key for initial setup. Save the key in Picket’s secret
-   store. In **Networks → UniFi connection**, select the designated edge,
-   provide the console URL and select the saved key.
+   store. On the edge's page, open the **UniFi** tab, provide the console URL
+   and select the saved key. There is no site to choose: the edge reads the
+   controller's one site.
 
    Network 11.1.61 may prevent a view-only account from creating an API key.
    If your role policy permits it, create the key with a dedicated account
@@ -30,11 +37,10 @@ of that object, including other applications.
    SHA-256 fingerprint for a specific certificate. Check the fingerprint
    independently. After certificate replacement, verify the new fingerprint
    before updating it. Keep controller writes off during setup.
-4. In each participating edge’s settings, enter the stable UniFi site ID.
-   A site name, Wi-Fi name or VLAN number cannot identify the site. Confirm
-   the reported site, controller status, permissions and last successful read.
-   Expect DNS to be refused until a valid assignment grants access. Plan this
-   change with local management access available.
+4. Confirm the reported site, controller status, permissions and last
+   successful read on the edge's **UniFi** tab. Expect DNS to be refused until
+   a valid assignment grants access. Plan this change with local management
+   access available.
 5. In **Networks**, select the edge, assign an ordinary DNS profile and
    preview the effect before saving. Add named profiles only where needed.
    Leave networks blocked if only a specific group should use DNS. Review
@@ -42,7 +48,7 @@ of that object, including other applications.
    including the gateway, needs a single distinct mapped tag profile.
 6. Compare the offered revision with the revision the edge reports as applied.
    An accepted write still needs a matching controller read and activation on
-   the affected edge. Check the applied revision again after a reconnect.
+   the edge. Check the applied revision again after a reconnect.
 
 Use the [assignment rules](decisions/0260-network-assignments.md) to interpret
 a refusal. A known client is not proof that a current source address belongs
@@ -50,7 +56,7 @@ to that client. A later observation cannot establish an earlier location.
 
 ## Controller changes
 
-Enable writes only when the API key has the required role on every configured
+Enable writes only when the API key has the required role on the controller's
 site. If a read times out or a write is interrupted, inspect the object in
 UniFi and check the next complete read before retrying. Membership changes
 must preserve unrelated groups, and Picket changes only existing clients and
@@ -72,18 +78,18 @@ until the active configuration and the secret refer to the same key revision.
 
 ## Replacing the controller
 
-Changing the designated edge, console URL, API key secret, trust store or pin
-starts a new controller generation, and so does removing the controller.
+Changing an edge's console URL, API key secret, trust store or pin starts a new
+generation of its controller, and so does removing the controller. Another
+edge's controller is unaffected.
 Replacing the key value in Secrets has the same effect, even if the name
 stays the same. Changing the trust store's certificates or Mozilla roots also
 starts a new generation. Renaming the store keeps its existing approvals.
 Plan for DNS refusals while you confirm assignments and network policies.
 
-Picket discards the old generation's snapshots and reads and refuses any read
+Picket discards the old generation's snapshot and reads and refuses any read
 or write made under it. Bindings remain but grant nothing until you confirm
-each one against the new console's snapshot, even when its site and object
-IDs match the old ones. In **Networks**, check the edge, site, object ID and
-previous name. Preview the assignment and save it to confirm. For networks,
+each one against the new console's snapshot, even when its object IDs match
+the old ones. In **Networks**, check the edge, object ID and previous name. Preview the assignment and save it to confirm. For networks,
 confirm the ordinary profile before reviewing each additional named profile.
 Remove obsolete assignments in **Inactive assignments**. Changing only
 writes, the refresh period or the maximum age keeps the generation. See the
@@ -112,7 +118,7 @@ time. Access can expire that much earlier. Restore time synchronisation
 and check for a new complete read before assuming a new expiry.
 
 A controller outage differs from a failed assignment download. When Core
-offers a replacement for the same site and running configuration, the edge
+offers a replacement for the same controller and running configuration, the edge
 can serve the unexpired assignment while it verifies the replacement. A
 failed download or verification stops access and triggers a review of
 temporary permissions. A restart during the download cannot restore the
@@ -128,9 +134,8 @@ follows after about ten seconds if a newer assignment read has not arrived.
 New IPv6 addresses on their own and unresolved adoption or network
 decisions are paced so that a burst does not cause a read per query.
 
-The designated edge reads the wired port timeline separately from the
-client event list. It spends at most 16 timeline requests per site per
-pass, splitting large windows until they fit or reach one minute. After
+The edge reads the wired port timeline separately from the client event
+list. It spends at most 16 timeline requests per pass, splitting large windows until they fit or reach one minute. After
 Core acknowledges a partial batch, the next read resumes at the last
 processed boundary. Complete reads overlap by ten minutes to catch late
 events. A still-full minute is marked as a gap.
@@ -149,7 +154,7 @@ recent port move may have hidden. It uses the same controller reads.
 ## Optional refresh hints
 
 Periodic reconciliation works without a webhook. To request an earlier read,
-configure `unifi_webhook` in the designated edge’s `edge.json` with a `listen`
+configure `unifi_webhook` in the edge’s `edge.json` with a `listen`
 address and a random `token` of 32–128 letters, digits, hyphens or underscores.
 Use a separate token for this purpose. Protect the configuration file and
 exclude the token from logs.
@@ -167,8 +172,8 @@ Neither response changes membership or confirms policy activation.
 Use **Networks** to preview a change against the controller’s reported
 memberships. When using the API, send the preview's `read_id` as a query
 parameter when creating, updating or removing a binding. If the inventory
-changes, preview again before saving. A removal with no current site snapshot
-uses `read_id=` to confirm that absence.
+changes, preview again before saving. A removal with no current snapshot of
+the edge's controller uses `read_id=` to confirm that absence.
 
 A query preview with a source address alone cannot prove
 which interface or device sent a request. On a UniFi edge it reports

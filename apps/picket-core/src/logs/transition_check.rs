@@ -3650,12 +3650,12 @@ fn replay_endpoint(
         .transpose()?
         .flatten();
     let served_integrated = super::replay::integrated(record_cfg.as_deref(), r);
-    let served_site = record_cfg.as_ref().and_then(|cfg| cfg.unifi.site.as_deref());
+    let served_generation = record_cfg.as_ref().and_then(|cfg| cfg.unifi.generation());
 
     // 1. Choose profile in this revision (respecting admitted_sources, clients, default_profile;
     // on an integrated edge, the record's own choice under its assignment).
     let (profile_id, profile, matched_client) =
-        match choose_profile(&rev.config, r, client_ip, served_integrated, served_site) {
+        match choose_profile(&rev.config, r, client_ip, served_integrated, served_generation) {
             ProfileChoice::Chosen(pid, prof, client) => (pid, prof, client),
             ProfileChoice::Refused => return Ok(EndpointOutcome::IndeterminateEarly("profile_refused")),
             ProfileChoice::Indeterminate(why) => return Ok(EndpointOutcome::IndeterminateEarly(why)),
@@ -3930,7 +3930,7 @@ fn replay_endpoint(
                 // context; missing data in this probe leaves execution unconfirmed rather than
                 // aborting replay before the paired endpoint runs.
                 let other_choice =
-                    choose_profile(&other.config, r, client_ip, served_integrated, served_site);
+                    choose_profile(&other.config, r, client_ip, served_integrated, served_generation);
                 Ok(match other_choice {
                     ProfileChoice::Chosen(other_pid, other_prof, other_client) if other_pid == profile_id => {
                         let other_att = other_prof.lookup_providers.iter().find(|oa| {
@@ -4470,13 +4470,13 @@ fn choose_profile<'a>(
     r: &Rec,
     client_ip: IpAddr,
     served_integrated: bool,
-    served_site: Option<&str>,
+    served_generation: Option<&str>,
 ) -> ProfileChoice<'a> {
     // An integrated edge chooses from its UniFi assignment, never from client entries, the
     // default profile or `admitted_sources`. The record keeps the choice the assignment it was
     // served under made; a revision that serves that profile serves it the same, and one that
     // doesn't refuses it. A revision of the other kind chooses in a way the record can't replay.
-    if served_integrated != cfg.unifi.site.is_some() || served_site != cfg.unifi.site.as_deref() {
+    if served_integrated != cfg.unifi.controller.is_some() || served_generation != cfg.unifi.generation() {
         return ProfileChoice::Indeterminate("integration_changed");
     }
     if served_integrated {

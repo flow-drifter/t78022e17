@@ -133,9 +133,12 @@ pub struct Schema {
 /// Version 46 records which listener each NAT verification checked.
 /// Version 47 prevents topology row ID reuse and keeps the record's original
 /// network separately from the network inferred for an alert.
+/// Version 48: each integrated edge has its own single-site UniFi controller (#741):
+/// `unifi_controllers` is keyed by edge, `unifi_sites` holds each edge's snapshot, and
+/// bindings, network approvals and NAT rules no longer name a site.
 pub const CORE: Schema = Schema {
     name: "core.db",
-    version: 47,
+    version: 48,
     sql: CORE_SQL,
 };
 
@@ -2164,15 +2167,15 @@ CREATE TABLE preset_pending (
     created_at TEXT NOT NULL
 ) STRICT;
 
--- UniFi (#729) ---------------------------------------------------------------------------
--- The controller the designated edge (edge_id) reads and writes; one row at most. The API key
--- is the secret api_key_secret names: never stored here. generation: random, new whenever the
--- console, key, trust or designated edge changes (compared for equality only); snapshots and
--- reads go with the old one, and bindings and writes of another generation don't apply.
-CREATE TABLE unifi_controller (
-    id INTEGER PRIMARY KEY CHECK (id = 1),
+-- UniFi (#729, #741) ----------------------------------------------------------------------
+-- Each integrated edge's own controller, which it alone reads and writes: a single-site UniFi
+-- controller such as the gateway's own Network application. The API key is the secret
+-- api_key_secret names: never stored here. generation: random, new whenever the console, key or
+-- trust changes (compared for equality only); the edge's snapshot and reads go with the old
+-- one, and bindings and writes of another generation don't apply.
+CREATE TABLE unifi_controllers (
+    edge_id TEXT PRIMARY KEY,
     generation TEXT NOT NULL,
-    edge_id TEXT NOT NULL,
     url TEXT NOT NULL,
     api_key_secret TEXT NOT NULL,
     trust_store_id TEXT,
@@ -2181,14 +2184,13 @@ CREATE TABLE unifi_controller (
     refresh_s INTEGER NOT NULL,
     max_age_s INTEGER NOT NULL,
     updated_at TEXT NOT NULL,
-    -- The refresh core asks the designated edge for while an integrated edge reports an
-    -- assignment conflict (one for every edge, at most one new id per unifi::CONFLICT_REFRESH_S),
-    -- and when it was set.
+    -- The refresh core asks the edge for while it reports an assignment conflict (at most one new
+    -- id per unifi::CONFLICT_REFRESH_S), and when it was set.
     refresh_id TEXT,
     refresh_at TEXT
 ) STRICT;
 
--- The controller reads the designated edge sent: the newest, and each a site snapshot rests
+-- The controller reads the integrated edges sent: each edge's newest, and each a snapshot rests
 -- on, are kept. observed_at is the edge's time, never later than received_at.
 CREATE TABLE unifi_reads (
     read_id TEXT PRIMARY KEY,
@@ -2210,10 +2212,11 @@ CREATE TABLE unifi_reads (
 ) STRICT;
 CREATE INDEX unifi_reads_received ON unifi_reads(received_at);
 
--- Each site's last complete read: the snapshot assignments are built from. body_json is the
--- site's lists as read (`unifi::SiteInventory`).
+-- Each integrated edge's last complete read of its controller's site: the snapshot its
+-- assignment is built from. body_json is the site's lists as read (`unifi::SiteInventory`).
 CREATE TABLE unifi_sites (
-    site_id TEXT PRIMARY KEY,
+    edge_id TEXT PRIMARY KEY,
+    site_id TEXT NOT NULL,
     name TEXT NOT NULL,
     descr TEXT NOT NULL,
     read_id TEXT NOT NULL,
@@ -2223,7 +2226,7 @@ CREATE TABLE unifi_sites (
     body_json TEXT NOT NULL
 ) STRICT;
 
--- A network, client group or device tag of an edge's site mapped to a profile, by the object's
+-- A network, client group or device tag of an edge's controller mapped to a profile, by the object's
 -- controller id (a rename keeps it). name_at_bind: the object's name when bound. A network has
 -- one profile (additional = 0) and any number of additional ones; a group or tag one profile.
 -- generation: the controller's when the binding was made or last confirmed; under another
@@ -2232,7 +2235,6 @@ CREATE TABLE unifi_bindings (
     id TEXT PRIMARY KEY,
     generation TEXT NOT NULL,
     edge_id TEXT NOT NULL,
-    site_id TEXT NOT NULL,
     kind TEXT NOT NULL,
     object_id TEXT NOT NULL,
     profile_id TEXT NOT NULL,
@@ -2301,15 +2303,14 @@ CREATE TABLE unifi_network_status (
 ) STRICT, WITHOUT ROWID;
 
 -- Per integrated edge and network, the policy an operator confirmed through
--- `PUT unifi/network-policies` (#729), for the site and under the controller generation it was
--- confirmed for. The policy in the edge's settings applies only while it equals this one and the
--- edge's site and the generation in force are these; otherwise it is suspended (the edge gets it
--- off, and core asks the designated edge for nothing and removes none of its rules) until it is
--- confirmed again. Only that request writes it: no other save of the edge confirms anything.
+-- `PUT unifi/network-policies` (#729), under the edge's controller generation it was confirmed
+-- for. The policy in the edge's settings applies only while it equals this one and the edge's
+-- controller generation in force is this one; otherwise it is suspended (the edge gets it off,
+-- and core asks it for no NAT rule and removes none of its rules) until it is confirmed again.
+-- Only that request writes it: no other save of the edge confirms anything.
 CREATE TABLE unifi_network_approvals (
     edge_id TEXT NOT NULL,
     network_id TEXT NOT NULL,
-    site_id TEXT NOT NULL,
     generation TEXT NOT NULL,
     redirect TEXT NOT NULL,
     ipv6 TEXT NOT NULL,
@@ -2318,7 +2319,7 @@ CREATE TABLE unifi_network_approvals (
     PRIMARY KEY (edge_id, network_id)
 ) STRICT, WITHOUT ROWID;
 
--- The designated edge's result for each port-53 NAT intent (`applied.controller_nat`), by the
+-- Each integrated edge's result for each of its port-53 NAT intents (`applied.controller_nat`), by the
 -- intent's key (`unifi_nat::nat_key`), with the generation it was answered under. conflicts:
 -- administrators' rule ids, space-separated.
 CREATE TABLE unifi_nat_results (
@@ -2340,16 +2341,15 @@ CREATE TABLE unifi_nat_results (
 ) STRICT;
 
 -- Every port-53 NAT rule Picket created (#729), by the random marker in its description, until
--- the designated edge reads it back as gone (`state` removed) or a person dismisses one it can't
--- prove gone. Listed to the designated edge whatever edge reported it, so a new designated edge
--- or a lost `state.json` orphans none. owner_edge, site_id, network_id, family: the intent it was
--- made for (intent_key). generation: the controller generation that last proved it Picket's.
--- reported_by: the edge that last reported it.
+-- its edge reads it back as gone (`state` removed) or a person dismisses one it can't prove gone.
+-- Listed to the edge whose controller it is on, so a lost `state.json` orphans none.
+-- owner_edge, network_id, family: the intent it was made for (intent_key). generation: the
+-- controller generation that last proved it Picket's. reported_by: the edge that last reported
+-- it.
 CREATE TABLE unifi_nat_rules (
     marker TEXT PRIMARY KEY,
     intent_key TEXT NOT NULL,
     owner_edge TEXT NOT NULL,
-    site_id TEXT NOT NULL,
     network_id TEXT NOT NULL,
     family TEXT NOT NULL,
     generation TEXT NOT NULL,
@@ -2362,7 +2362,7 @@ CREATE TABLE unifi_nat_rules (
     updated_at TEXT NOT NULL
 ) STRICT;
 
--- Controller writes requested from the UI, listed in the designated edge's manifest while
+-- Controller writes requested from the UI, listed in the edge's manifest while
 -- `requested` and younger than the write lifetime; then `accepted`, `verified` or `failed` as
 -- the edge reports, and `verified` once a complete read shows it. op_json: the `unifi::WriteOp`.
 CREATE TABLE unifi_writes (
@@ -2389,7 +2389,7 @@ CREATE TABLE unifi_writes (
 CREATE INDEX unifi_writes_requested ON unifi_writes(requested_at);
 
 -- Where each client and UniFi device of a site was attached, and from when (#729): one row per
--- change, from the designated edge's snapshots and the controller's history. at: at_ms as a
+-- change, from each integrated edge's snapshots and the controller's history. at: at_ms as a
 -- timestamp, for retention, which keeps each MAC's last row and last snapshot before the
 -- query-log window (its state at the window's start) while it is still in use there.
 -- event_key: the edge's key, unique per site. generation: the controller's the batch was read
@@ -2464,7 +2464,7 @@ CREATE TABLE unifi_topology_spans (
 ) STRICT;
 CREATE INDEX unifi_topology_spans_site ON unifi_topology_spans(generation, site_id, kind, to_ms);
 
--- Times the designated edge reported it couldn't read (truncated, unsupported, backfill_bound).
+-- Times an integrated edge reported it couldn't read (truncated, unsupported, backfill_bound).
 CREATE TABLE unifi_topology_gaps (
     id INTEGER PRIMARY KEY,
     generation TEXT NOT NULL,
@@ -2706,7 +2706,7 @@ mod tests {
         "ui_account",
         "unifi_assignments",
         "unifi_bindings",
-        "unifi_controller",
+        "unifi_controllers",
         "unifi_edge_state",
         "unifi_membership",
         "unifi_nat_results",

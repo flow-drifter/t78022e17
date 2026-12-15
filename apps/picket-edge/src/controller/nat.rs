@@ -1,4 +1,4 @@
-//! The designated edge's port-53 NAT rules (#729): what core's intents
+//! An integrated edge's port-53 NAT rules on its controller (#729): what core's intents
 //! (`requests.controller_nat`) ask of the controller, one pass at a time on the worker's one
 //! connection, never from the DNS path.
 //!
@@ -26,9 +26,9 @@
 //!   rule from then on. One not listed is gone under the generation that last proved it; under
 //!   another generation it can't be told gone from on another controller, and stays for a
 //!   person to resolve (`unproven`).
-//! - **Where ownership lives.** Core keeps every rule Picket created and lists them all to the
-//!   designated edge (`requests.controller_nat_rules`), so a new designated edge, a key rotation
-//!   or a lost `state.json` orphans none: each is proven again under the generation in force.
+//! - **Where ownership lives.** Core keeps every rule Picket created and lists each to the edge
+//!   whose controller it is on (`requests.controller_nat_rules`), so a key rotation or a lost
+//!   `state.json` orphans none: each is proven again under the generation in force.
 //!   `state.json` (`unifi_nat`) keeps, by marker, only what core hasn't acknowledged yet: a
 //!   create waits for Core to return the marker in the manifest before sending the POST.
 //! - **Administrators' rules** are never changed. One that also redirects, or excludes, the
@@ -95,8 +95,8 @@ async fn gate(ctx: &Context, store: &dyn Store) -> Option<(NatState, ControllerE
 /// What a pass may do.
 #[derive(Clone, Debug)]
 pub struct Context {
-    /// Site `_id` → the name its API paths use, from the last complete read.
-    pub sites: BTreeMap<String, String>,
+    /// The name the controller's site's API paths use, from the last complete read.
+    pub site: Option<String>,
     /// Picket's controller writes are on.
     pub writes: bool,
     /// The key's role, from the last complete read.
@@ -467,12 +467,12 @@ pub async fn reconcile(
         ..Default::default()
     };
     let wanted: BTreeSet<&str> = intents.iter().map(|i| i.key.as_str()).collect();
-    let mut sites: BTreeSet<String> = intents.iter().map(|i| i.site.clone()).collect();
-    sites.extend(out.rules.values().map(|r| r.site.clone()));
-    for site in sites {
-        let site_intents: Vec<&NatIntent> = intents.iter().copied().filter(|i| i.site == site).collect();
+    'site: {
+        if intents.is_empty() && out.rules.is_empty() {
+            break 'site;
+        }
         let fail_all = |out: &mut Outcome, state: NatState, e: ControllerError| {
-            for i in &site_intents {
+            for i in &intents {
                 out.results.insert(
                     i.key.clone(),
                     NatResult {
@@ -487,20 +487,20 @@ pub async fn reconcile(
                     },
                 );
             }
-            for r in out.rules.values_mut().filter(|r| r.site == site) {
+            for r in out.rules.values_mut() {
                 r.state = RuleState::Unknown;
                 r.error = Some(e.clone());
                 r.at = ctx.now;
             }
         };
-        let Some(name) = ctx.sites.get(&site).cloned() else {
+        let Some(name) = ctx.site.clone() else {
             fail_all(
                 &mut out,
                 NatState::Failed,
-                ControllerError::new(code::NOT_FOUND, "the site isn't one this edge reads"),
+                ControllerError::new(code::NOT_FOUND, "no complete read of the controller's site yet"),
             );
-            out.retry |= !site_intents.is_empty();
-            continue;
+            out.retry |= !intents.is_empty();
+            break 'site;
         };
         let mut rules = match list(client, &name).await {
             Ok(Some(r)) => r,
@@ -510,29 +510,29 @@ pub async fn reconcile(
                     NatState::Unsupported,
                     ControllerError::new(code::UNSUPPORTED, "this controller has no NAT rule endpoint"),
                 );
-                continue;
+                break 'site;
             }
             Err(e) => {
                 fail_all(&mut out, NatState::Failed, e);
                 out.retry = true;
-                continue;
+                break 'site;
             }
         };
-        prove(ctx, &site, &rules, &mut out.rules);
-        for intent in &site_intents {
+        prove(ctx, &rules, &mut out.rules);
+        for intent in &intents {
             let r = one(client, ctx, &name, intent, &mut rules, &mut out, store).await;
             out.retry |= r.state == NatState::Failed || r.state == NatState::Accepted;
             out.results.insert(intent.key.clone(), r);
         }
         // Removals core asked for, and duplicates of a managed intent's rule.
-        let managed: BTreeSet<&str> = site_intents
+        let managed: BTreeSet<&str> = intents
             .iter()
             .filter(|i| i.mode == RedirectMode::Manage)
             .map(|i| i.key.as_str())
             .collect();
         // The rule kept, once it is read back as wanted: until then another may be the one that works.
         let mut primary: BTreeMap<String, String> = BTreeMap::new();
-        for i in &site_intents {
+        for i in &intents {
             if let Some(r) = out.results.get(&i.key)
                 && r.state == NatState::Verified
                 && let Some(id) = r.rule_id.clone()
@@ -543,7 +543,7 @@ pub async fn reconcile(
         let gone: Vec<String> = out
             .rules
             .iter()
-            .filter(|(_, r)| r.site == site && r.state == RuleState::Owned)
+            .filter(|(_, r)| r.state == RuleState::Owned)
             .filter(|(_, r)| {
                 if wanted.contains(r.key.as_str()) {
                     // An intent still wants the key: only a second rule for a managed one goes.
@@ -597,9 +597,9 @@ pub async fn reconcile(
     out
 }
 
-/// Proves each rule of `site` Picket recorded against the rules listed now.
-fn prove(ctx: &Context, site: &str, rules: &[Rule], recorded: &mut BTreeMap<String, NatRule>) {
-    for (m, r) in recorded.iter_mut().filter(|(_, r)| r.site == site) {
+/// Proves each rule Picket recorded against the rules listed now.
+fn prove(ctx: &Context, rules: &[Rule], recorded: &mut BTreeMap<String, NatRule>) {
+    for (m, r) in recorded.iter_mut() {
         r.at = ctx.now;
         r.error = None;
         let t = tag(m);
@@ -650,13 +650,7 @@ fn prove(ctx: &Context, site: &str, rules: &[Rule], recorded: &mut BTreeMap<Stri
 
 /// [`prove`] against a read-back, for every rule but `written` (the one just written, which
 /// the read-back itself decides): one whose marker went meanwhile is never written to again.
-fn reprove(
-    ctx: &Context,
-    site: &str,
-    rules: &[Rule],
-    recorded: &mut BTreeMap<String, NatRule>,
-    written: &str,
-) {
+fn reprove(ctx: &Context, rules: &[Rule], recorded: &mut BTreeMap<String, NatRule>, written: &str) {
     // A read-back for another mutation must not cancel a pending reservation.
     let mut kept = BTreeMap::new();
     recorded.retain(|marker, rule| {
@@ -666,7 +660,7 @@ fn reprove(
         }
         true
     });
-    prove(ctx, site, rules, recorded);
+    prove(ctx, rules, recorded);
     recorded.extend(kept);
 }
 
@@ -682,11 +676,11 @@ async fn remove(
 ) {
     // Proven again since the pass chose it: an earlier removal's read-back may have found that an
     // administrator changed the rule.
-    let Some((id, site)) = out
+    let Some(id) = out
         .rules
         .get(marker)
         .filter(|r| r.state == RuleState::Owned)
-        .and_then(|r| Some((r.rule_id.clone()?, r.site.clone())))
+        .and_then(|r| r.rule_id.clone())
     else {
         return;
     };
@@ -713,7 +707,7 @@ async fn remove(
     // Read back: the deletion counts only once the rule is no longer listed.
     match list(client, name).await {
         Ok(Some(after)) if !after.iter().any(|r| r.id == id) => {
-            reprove(ctx, &site, &after, &mut out.rules, marker);
+            reprove(ctx, &after, &mut out.rules, marker);
             *rules = after;
             set(out, RuleState::Removed, None);
         }
@@ -727,7 +721,7 @@ async fn remove(
                 )),
             );
             if let Some(after) = after {
-                reprove(ctx, &site, &after, &mut out.rules, marker);
+                reprove(ctx, &after, &mut out.rules, marker);
                 *rules = after;
             }
             out.retry = true;
@@ -813,7 +807,6 @@ fn reservation(out: &Outcome, intent: &NatIntent, now: i64) -> NatRule {
         .values()
         .find(|r| {
             r.key == intent.key
-                && r.site == intent.site
                 && r.edge == intent.edge
                 && r.network == intent.network
                 && r.family == intent.family
@@ -828,7 +821,6 @@ fn reservation(out: &Outcome, intent: &NatIntent, now: i64) -> NatRule {
         key: intent.key.clone(),
         generation: intent.generation.clone(),
         edge: intent.edge.clone(),
-        site: intent.site.clone(),
         network: intent.network.clone(),
         family: intent.family,
         rule_id: None,
@@ -1026,7 +1018,7 @@ async fn one(
     }
     .filter(|r| r.description().contains(&t))
     .cloned();
-    reprove(ctx, &intent.site, &after, &mut out.rules, &marker);
+    reprove(ctx, &after, &mut out.rules, &marker);
     if let Some(m) = &made
         && let Some(rec) = out.rules.get_mut(&marker)
     {
@@ -1058,7 +1050,6 @@ mod tests {
             key: "k".into(),
             generation: "g1".into(),
             edge: "e1".into(),
-            site: "s".into(),
             network: "aaaaaaaaaaaaaaaaaaaaaaaa".into(),
             family: Family::Ipv4,
             mode: RedirectMode::Manage,

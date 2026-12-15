@@ -1,5 +1,7 @@
-//! One controller read: every configured site's lists, one request at a time, each bounded,
-//! assembled into an [`Inventory`].
+//! One controller read: the lists of the controller's one site, one request at a time, each
+//! bounded, assembled into an [`Inventory`]. A controller that lists more than one site is
+//! refused ([`MULTI_SITE`]): only single-site controllers, such as a UniFi gateway's own
+//! Network application, are supported.
 //!
 //! Endpoints (the Network application under `/proxy/network`):
 //!
@@ -27,7 +29,7 @@
 //! reply without its `data`, an object id the API couldn't have issued, a MAC that isn't one, an
 //! object listed twice or a subnet that doesn't parse makes the read `incompatible`: nothing is
 //! skipped, so a device is never mistaken for a client by leaving it out. A read that fails
-//! [`Inventory::check`] goes as incomplete, without its sites.
+//! [`Inventory::check`] goes as incomplete, without its site.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;
@@ -36,7 +38,7 @@ use picket_api::time::Timestamp;
 use picket_api::unifi::{
     Adoption, Artwork, Capabilities, ClientInfo, ControllerConfig, ControllerError, DeviceInfo, Group,
     Inventory, MAX_ADDRESSES, MAX_GROUP_MEMBERS, MAX_SITE_CLIENTS, MAX_SITE_DEVICES, MAX_SITE_GROUPS,
-    MAX_SITE_NETWORKS, MAX_SITES, MAX_SUBNETS, MAX_TEXT, Network, Role, SiteInventory, Uplink, is_mac,
+    MAX_SITE_NETWORKS, MAX_SUBNETS, MAX_TEXT, MULTI_SITE, Network, Role, SiteInventory, Uplink, is_mac,
     is_object_id,
 };
 
@@ -141,19 +143,6 @@ pub fn role(s: Option<&str>) -> Role {
         Some("readonly") => Role::ReadOnly,
         _ => Role::Unknown,
     }
-}
-
-/// The role over all sites read: admin only when it is admin on each.
-pub fn combine(roles: impl IntoIterator<Item = Role>) -> Role {
-    let mut out = None;
-    for r in roles {
-        out = Some(match (out, r) {
-            (_, Role::ReadOnly) | (Some(Role::ReadOnly), _) => Role::ReadOnly,
-            (_, Role::Unknown) | (Some(Role::Unknown), _) => Role::Unknown,
-            _ => Role::Admin,
-        });
-    }
-    out.unwrap_or(Role::Unknown)
 }
 
 /// The gateway types: USG, UDM/UCG family, UXG.
@@ -534,7 +523,7 @@ async fn legacy_list<T: serde::de::DeserializeOwned>(
         .map_err(super::client::error)
 }
 
-/// Reads every site `cfg.sites` names, one request at a time. Never fails: an error leaves the
+/// Reads the controller's one site, one request at a time. Never fails: an error leaves the
 /// read incomplete, with what it had read, and says why.
 pub async fn read(client: &ControllerClient, cfg: &ControllerConfig, read_id: String) -> Inventory {
     let started_at = Timestamp::now();
@@ -559,11 +548,11 @@ pub async fn read(client: &ControllerClient, cfg: &ControllerConfig, read_id: St
     checked(inv)
 }
 
-/// `inv`, or, when it fails core's check, incomplete without its sites (core would refuse it
+/// `inv`, or, when it fails core's check, incomplete without its site (core would refuse it
 /// whole, status and all).
 pub fn checked(mut inv: Inventory) -> Inventory {
     if let Err(e) = inv.check() {
-        inv.sites.clear();
+        inv.site = None;
         inv.complete = false;
         inv.error = Some(ControllerError::new(
             code::INCOMPATIBLE,
@@ -578,82 +567,74 @@ async fn read_sites(
     cfg: &ControllerConfig,
     inv: &mut Inventory,
 ) -> Result<(), ControllerError> {
-    bound("configured sites", cfg.sites.len(), MAX_SITES)?;
     let path = sites_path();
     let listed: Vec<WSite> = legacy_list(client, &path, MAX_META_BYTES).await?;
-    let mut ids = BTreeSet::new();
-    if listed.iter().any(|s| !ids.insert(s.id.as_str())) {
-        return Err(twice("sites"));
-    }
-    let mut roles = Vec::new();
-    let mut groups_cap = true;
-    let mut tags_cap = true;
-    let mut adoption = true;
-    let mut nat_cap = true;
-    for want in &cfg.sites {
-        let Some(site) = listed.iter().find(|s| s.id == *want) else {
+    let site = match listed.as_slice() {
+        [one] => one,
+        [] => {
             return Err(ControllerError::new(
                 code::NOT_FOUND,
-                "a configured site isn't on this controller (or the key can't see it)",
+                "the controller lists no site the key can see",
             ));
-        };
-        if !is_object_id(&site.name) {
+        }
+        _ => {
             return Err(ControllerError::new(
-                code::INCOMPATIBLE,
-                "a site name this release can't use",
+                MULTI_SITE,
+                "the controller lists more than one site; Picket supports only single-site controllers, such as a UniFi gateway's own Network application",
             ));
         }
-        roles.push(role(site.role.as_deref()));
-        let name = site.name.clone();
-        if inv.version.is_none() {
-            let p = legacy(&name, "stat/sysinfo");
-            if let Ok(s) = legacy_list::<WSysinfo>(client, &p, MAX_META_BYTES).await {
-                inv.version = s.into_iter().find_map(|s| clean_opt(s.version.as_deref()));
-            }
-        }
-        let networks = legacy_list(client, &networks_path(&name, None), MAX_META_BYTES).await?;
-        let active = legacy_list(client, &legacy(&name, "stat/sta"), MAX_LIST_BYTES).await?;
-        let known = legacy_list(client, &legacy(&name, "rest/user"), MAX_LIST_BYTES).await?;
-        let devices = legacy_list(client, &legacy(&name, "stat/device"), MAX_LIST_BYTES).await?;
-        let groups = optional::<Vec<WGroup>>(client, &groups_path(&name), MAX_META_BYTES).await?;
-        let tags = optional::<Vec<WTag>>(client, &tags_path(&name, None), MAX_META_BYTES).await?;
-        groups_cap &= groups.is_some();
-        tags_cap &= tags.is_some();
-        // The NAT rule list, as the redirect work reads it: the capability is what the
-        // controller answers, never assumed. A failure here costs only the capability.
-        let nat_path = nat_path(&name, None);
-        nat_cap &= match optional::<serde_json::Value>(client, &nat_path, MAX_META_BYTES).await {
-            Ok(Some(v)) => super::nat::parse_list(&nat_path, v).is_ok(),
-            Ok(None) => false,
-            Err(e) => {
-                tracing::debug!(code = %e.code, "reading the NAT rule list for its capability");
-                false
-            }
-        };
-        let (s, reported) = assemble(SiteLists {
-            site: WSite {
-                id: site.id.clone(),
-                name,
-                desc: site.desc.clone(),
-                role: None,
-            },
-            networks,
-            active,
-            known,
-            devices,
-            groups,
-            tags,
-        })?;
-        adoption &= reported;
-        inv.sites.push(s);
+    };
+    if !is_object_id(&site.id) || !is_object_id(&site.name) {
+        return Err(ControllerError::new(
+            code::INCOMPATIBLE,
+            "a site id or name this release can't use",
+        ));
     }
-    let role = combine(roles);
+    let role = role(site.role.as_deref());
+    let name = site.name.clone();
+    let p = legacy(&name, "stat/sysinfo");
+    if let Ok(s) = legacy_list::<WSysinfo>(client, &p, MAX_META_BYTES).await {
+        inv.version = s.into_iter().find_map(|s| clean_opt(s.version.as_deref()));
+    }
+    let networks = legacy_list(client, &networks_path(&name, None), MAX_META_BYTES).await?;
+    let active = legacy_list(client, &legacy(&name, "stat/sta"), MAX_LIST_BYTES).await?;
+    let known = legacy_list(client, &legacy(&name, "rest/user"), MAX_LIST_BYTES).await?;
+    let devices = legacy_list(client, &legacy(&name, "stat/device"), MAX_LIST_BYTES).await?;
+    let groups = optional::<Vec<WGroup>>(client, &groups_path(&name), MAX_META_BYTES).await?;
+    let tags = optional::<Vec<WTag>>(client, &tags_path(&name, None), MAX_META_BYTES).await?;
+    let (groups_cap, tags_cap) = (groups.is_some(), tags.is_some());
+    // The NAT rule list, as the redirect work reads it: the capability is what the
+    // controller answers, never assumed. A failure here costs only the capability.
+    let nat_path = nat_path(&name, None);
+    let nat_cap = match optional::<serde_json::Value>(client, &nat_path, MAX_META_BYTES).await {
+        Ok(Some(v)) => super::nat::parse_list(&nat_path, v).is_ok(),
+        Ok(None) => false,
+        Err(e) => {
+            tracing::debug!(code = %e.code, "reading the NAT rule list for its capability");
+            false
+        }
+    };
+    let (s, adoption) = assemble(SiteLists {
+        site: WSite {
+            id: site.id.clone(),
+            name,
+            desc: site.desc.clone(),
+            role: None,
+        },
+        networks,
+        active,
+        known,
+        devices,
+        groups,
+        tags,
+    })?;
+    inv.site = Some(s);
     inv.capabilities = Capabilities {
-        groups: groups_cap && !cfg.sites.is_empty(),
-        tags: tags_cap && !cfg.sites.is_empty(),
-        adoption: adoption && !cfg.sites.is_empty(),
+        groups: groups_cap,
+        tags: tags_cap,
+        adoption,
         port_history: false,
-        nat: nat_cap && !cfg.sites.is_empty(),
+        nat: nat_cap,
         role,
         writes: cfg.writes && role == Role::Admin,
     };
@@ -931,14 +912,6 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(assemble(lists).unwrap_err().code, code::INCOMPATIBLE);
-    }
-
-    #[test]
-    fn roles_combine_to_the_weakest() {
-        assert_eq!(combine([Role::Admin, Role::Admin]), Role::Admin);
-        assert_eq!(combine([Role::Admin, Role::ReadOnly]), Role::ReadOnly);
-        assert_eq!(combine([Role::Admin, Role::Unknown]), Role::Unknown);
-        assert_eq!(combine([]), Role::Unknown);
     }
 
     #[test]

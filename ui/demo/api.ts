@@ -401,7 +401,8 @@ function rest(s: DemoState, method: string, rawPath: string, q: URLSearchParams,
     }
     // What each device gets is core's (`configured`, a device's protection, a profile's reach: A-4).
     const lookup = (p: string): unknown => (p === "/clients" ? { items: s.clients } : p === "/settings" ? { settings: { default_profile: s.defaultProfile } } : p === "/devices" ? { items: devices() } : undefined);
-    const devices = () => s.devices.map((d) => s.edges.some(e => e.def.id === d.edge && e.def.unifi?.site)
+    // An edge with its own controller is integrated.
+    const devices = () => s.devices.map((d) => d.edge && s.unifi.controllers[d.edge]
       ? { ...d, client: null, configured: { reason: "unifi_assignment" } }
       : { ...d, configured: configuredFor(d, lookup) });
     if (path === "/devices") {

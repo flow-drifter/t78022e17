@@ -1,4 +1,4 @@
-//! The designated edge's UniFi controller worker and an integrated edge's assignment (#729),
+//! An integrated edge's UniFi controller worker and an integrated edge's assignment (#729),
 //! against the shared fake controller (`picket_unifi::testkit`). Nothing here reaches a real one.
 
 use std::collections::BTreeMap;
@@ -24,7 +24,7 @@ const T: Duration = Duration::from_secs(10);
 
 /// The edge's side of the shared fake controller.
 trait EdgeView {
-    fn config(&self, sites: &[&str], writes: bool) -> ControllerConfig;
+    fn config(&self, writes: bool) -> ControllerConfig;
     fn writes_seen(&self) -> Vec<(Method, String)>;
     /// The timeline requests made, by query string.
     fn timeline_reads(&self) -> Vec<String>;
@@ -32,7 +32,7 @@ trait EdgeView {
 }
 
 impl EdgeView for Fixture {
-    fn config(&self, sites: &[&str], writes: bool) -> ControllerConfig {
+    fn config(&self, writes: bool) -> ControllerConfig {
         ControllerConfig {
             generation: "gen1".into(),
             url: self.url(),
@@ -41,7 +41,6 @@ impl EdgeView for Fixture {
             pin_sha256: Some(self.leaf_sha256.iter().map(|b| format!("{b:02x}")).collect()),
             writes,
             refresh_s: 300,
-            sites: sites.iter().map(|s| (*s).to_owned()).collect(),
             ..Default::default()
         }
     }
@@ -121,30 +120,23 @@ fn open() -> Result<(), ControllerError> {
 // ---------------------------------------------------------------------------------------------
 // Reads
 
-/// Every site's lists in one inventory, one request at a time across the sites; membership,
-/// aliases, offline clients and adoption as the controller reports them.
+/// The site's lists in one inventory, one request at a time; membership, aliases, offline
+/// clients and adoption as the controller reports them.
 #[tokio::test]
-async fn reads_every_site_one_request_at_a_time() {
-    let f = Fixture::start(
-        vec![site("s1", "default", "admin"), site("s2", "branch", "admin")],
-        Duration::from_millis(15),
-    )
-    .await;
-    let cfg = f.config(&["s1", "s2"], true);
+async fn reads_the_site_one_request_at_a_time() {
+    let f = Fixture::start(vec![site("s1", "default", "admin")], Duration::from_millis(15)).await;
+    let cfg = f.config(true);
     let inv = read::read(&client(&cfg), &cfg, "r1".into()).await;
     assert!(inv.complete, "{:?}", inv.error);
     assert_eq!(f.max_inflight.load(SeqCst), 1, "never two requests at once");
     assert_eq!(f.inflight.load(SeqCst), 0);
     assert_eq!(inv.version.as_deref(), Some("11.1.61"));
-    assert_eq!(
-        inv.sites.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(),
-        ["s1", "s2"]
-    );
+    let s = inv.site.as_ref().unwrap();
+    assert_eq!(s.id, "s1");
     let caps = &inv.capabilities;
     assert!(caps.groups && !caps.tags && caps.adoption && !caps.port_history && !caps.nat);
     assert_eq!(caps.role, Role::Admin);
     assert!(caps.writes);
-    let s = &inv.sites[0];
     assert_eq!(s.networks[1].vlan, Some(20));
     assert_eq!(s.networks[1].subnets, ["192.168.20.1/24"]);
     let tablet = s.clients.iter().find(|c| c.mac == "aa:bb:cc:00:00:01").unwrap();
@@ -164,7 +156,8 @@ async fn reads_every_site_one_request_at_a_time() {
     // A rename keeps the client and its memberships (ids are stable).
     f.with(|st| st.sites[0].users[1]["name"] = "Work laptop".into());
     let inv = read::read(&client(&cfg), &cfg, "r2".into()).await;
-    let laptop = inv.sites[0]
+    let site = inv.site.unwrap();
+    let laptop = site
         .clients
         .iter()
         .find(|c| c.mac == "aa:bb:cc:00:00:02")
@@ -175,25 +168,23 @@ async fn reads_every_site_one_request_at_a_time() {
     );
 }
 
-/// The NAT capability is what the controller answers: the rule list on every site read, never
-/// assumed; a failure costs the capability, never the read.
+/// The NAT capability is what the controller answers: the site's rule list, never assumed; a
+/// failure costs the capability, never the read.
 #[tokio::test]
 async fn the_nat_capability_is_read_from_the_controller() {
     let mut s1 = site("s1", "default", "admin");
     s1.nat = Some(vec![]);
-    let mut s2 = site("s2", "branch", "admin");
-    s2.nat = Some(vec![]);
-    let f = Fixture::start(vec![s1, s2], Duration::ZERO).await;
-    let cfg = f.config(&["s1", "s2"], true);
+    let f = Fixture::start(vec![s1], Duration::ZERO).await;
+    let cfg = f.config(true);
     let inv = read::read(&client(&cfg), &cfg, "r1".into()).await;
     assert!(inv.complete && inv.capabilities.nat);
-    // One site without it: not the controller's capability.
-    f.with(|s| s.sites[1].nat = None);
+    // No rule list: not the controller's capability.
+    f.with(|s| s.sites[0].nat = None);
     let inv = read::read(&client(&cfg), &cfg, "r2".into()).await;
     assert!(inv.complete && !inv.capabilities.nat);
     // A failed NAT read: the read is complete, the capability unproven.
     f.with(|s| {
-        s.sites[1].nat = Some(vec![]);
+        s.sites[0].nat = Some(vec![]);
         s.fail.insert("default/nat".into(), 500);
     });
     let inv = read::read(&client(&cfg), &cfg, "r3".into()).await;
@@ -216,39 +207,53 @@ async fn the_nat_capability_is_read_from_the_controller() {
 }
 
 /// A list that fails part-way leaves the read incomplete with the reason; a role short of admin
-/// leaves writes off; an unknown site is `not_found`.
+/// leaves writes off.
 #[tokio::test]
 async fn partial_reads_are_never_complete() {
-    let f = Fixture::start(
-        vec![site("s1", "default", "admin"), site("s2", "branch", "readonly")],
-        Duration::ZERO,
-    )
-    .await;
-    let cfg = f.config(&["s1", "s2"], true);
-    f.with(|s| s.fail.insert("/branch/stat/device".into(), 500));
+    let f = Fixture::start(vec![site("s1", "default", "readonly")], Duration::ZERO).await;
+    let cfg = f.config(true);
+    f.with(|s| s.fail.insert("/default/stat/device".into(), 500));
     let inv = read::read(&client(&cfg), &cfg, "r1".into()).await;
     assert!(!inv.complete);
     assert_eq!(inv.error.as_ref().unwrap().code, "http_500");
-    assert_eq!(inv.sites.len(), 1, "what it had read, never sent as complete");
+    assert!(inv.site.is_none(), "never sent as complete");
     f.with(|s| s.fail.clear());
     let inv = read::read(&client(&cfg), &cfg, "r2".into()).await;
     assert!(inv.complete);
     assert_eq!(inv.capabilities.role, Role::ReadOnly);
     assert!(!inv.capabilities.writes, "a read-only key never writes");
-    let cfg = f.config(&["s1", "s9"], true);
-    let inv = read::read(&client(&cfg), &cfg, "r3".into()).await;
-    assert_eq!(inv.error.unwrap().code, code::NOT_FOUND);
     // A wrong key: unauthorized.
     let bad = ControllerClient::new(&cfg, "wrong").unwrap();
     let inv = read::read(&bad, &cfg, "r4".into()).await;
     assert_eq!(inv.error.unwrap().code, code::UNAUTHORIZED);
 }
 
+/// Only single-site controllers are supported: one that lists more than one site, or none the
+/// key can see, is refused with a clear error and no site is read.
+#[tokio::test]
+async fn a_controller_with_more_than_one_site_is_refused() {
+    let f = Fixture::start(
+        vec![site("s1", "default", "admin"), site("s2", "branch", "admin")],
+        Duration::ZERO,
+    )
+    .await;
+    let cfg = f.config(true);
+    let inv = read::read(&client(&cfg), &cfg, "r1".into()).await;
+    assert!(!inv.complete);
+    assert!(inv.site.is_none());
+    assert_eq!(inv.error.unwrap().code, picket_api::unifi::MULTI_SITE);
+    assert_eq!(f.reads_of("/stat/device"), 0, "no site's lists are read");
+    let f = Fixture::start(Vec::new(), Duration::ZERO).await;
+    let cfg = f.config(true);
+    let inv = read::read(&client(&cfg), &cfg, "r2".into()).await;
+    assert_eq!(inv.error.unwrap().code, code::NOT_FOUND);
+}
+
 /// Trust is the config's: the pinned leaf or the private CA; otherwise nothing is sent.
 #[tokio::test]
 async fn controller_tls_is_verified_before_the_key_is_sent() {
     let f = Fixture::start(vec![site("s1", "default", "admin")], Duration::ZERO).await;
-    let mut cfg = f.config(&["s1"], false);
+    let mut cfg = f.config(false);
     assert!(
         read::read(&client(&cfg), &cfg, "r1".into()).await.complete,
         "pinned leaf"
@@ -296,7 +301,7 @@ async fn writes_change_only_what_they_name_and_are_read_back() {
         json!({"_id": "t1", "name": "Picket:Profile:iot", "member_device_macs": ["f0:00:00:00:00:02"]}),
     ]);
     let f = Fixture::start(vec![s], Duration::ZERO).await;
-    let cfg = f.config(&["s1"], true);
+    let cfg = f.config(true);
     let c = client(&cfg);
     let done = write::apply(
         &c,
@@ -429,7 +434,7 @@ async fn writes_change_only_what_they_name_and_are_read_back() {
     let inv = read::read(&c, &cfg, "r1".into()).await;
     assert!(write::confirms(
         &create.op,
-        &inv.sites[0],
+        inv.site.as_ref().unwrap(),
         done.created.as_deref()
     ));
 
@@ -454,12 +459,14 @@ async fn writes_change_only_what_they_name_and_are_read_back() {
     );
     let inv = read::read(&c, &cfg, "r2".into()).await;
     assert!(
-        inv.sites[0]
+        inv.site
+            .as_ref()
+            .unwrap()
             .groups
             .iter()
             .any(|g| g.name == "Picket:Profile:visitors")
     );
-    assert!(!write::confirms(&anonymous.op, &inv.sites[0], None));
+    assert!(!write::confirms(&anonymous.op, inv.site.as_ref().unwrap(), None));
 }
 
 /// What a read can't trust makes it incomplete, never a complete read with less in it: two
@@ -468,7 +475,7 @@ async fn writes_change_only_what_they_name_and_are_read_back() {
 #[tokio::test]
 async fn untrustworthy_lists_leave_the_read_incomplete() {
     let f = Fixture::start(vec![site("s1", "default", "admin")], Duration::ZERO).await;
-    let cfg = f.config(&["s1"], false);
+    let cfg = f.config(false);
     let c = client(&cfg);
     let base = f.with(|s| s.sites[0].clone());
     type Change = fn(&mut Site);
@@ -580,7 +587,7 @@ fn doc(extra: Value) -> Value {
     v
 }
 
-/// Starts an edge whose config makes it the designated edge for `f`, with the key sealed in its
+/// Starts an edge whose config gives it its own controller `f`, with the key sealed in its
 /// envelope, without waiting for a successful read.
 async fn designate(core: &MockCore, d: &Dirs, f: &Fixture, writes: bool, t: Tuning) -> (Running, String) {
     write_edge_json(&d.config, Some(core), json!({}));
@@ -588,7 +595,7 @@ async fn designate(core: &MockCore, d: &Dirs, f: &Fixture, writes: bool, t: Tuni
     let r = start(d, t).await;
     assert!(wait_until(T, || core.edge_secrets_key().is_some()).await);
     let env = core.seal_secrets(&core.edge_secrets_key().unwrap(), &[("unifi_key", "r1", KEY)]);
-    let controller = serde_json::to_value(f.config(&["s1"], writes)).unwrap();
+    let controller = serde_json::to_value(f.config(writes)).unwrap();
     let m = core.set_config(&doc(json!({
         "secrets": {"id": env}, "unifi": {"controller": controller},
         "controller_authority": grant(writes),
@@ -602,7 +609,7 @@ fn grant(writes: bool) -> Value {
     json!({"generation": "gen1", "writes": writes})
 }
 
-async fn designated(core: &MockCore, d: &Dirs, f: &Fixture, writes: bool, t: Tuning) -> (Running, String) {
+async fn integrated(core: &MockCore, d: &Dirs, f: &Fixture, writes: bool, t: Tuning) -> (Running, String) {
     let (r, env) = designate(core, d, f, writes, t).await;
     assert!(
         wait_until(T, || core.with(|s| s.inventories.iter().any(|i| i.complete))).await,
@@ -613,21 +620,21 @@ async fn designated(core: &MockCore, d: &Dirs, f: &Fixture, writes: bool, t: Tun
     (r, env)
 }
 
-/// The designated edge reads at start, sends complete inventories, makes core's writes once
+/// An integrated edge reads its controller at start, sends complete inventories, makes core's writes once
 /// each with their read-back, answers a refresh request, and reads again soon after the
 /// neighbour table shows a MAC it didn't know (coalesced).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn the_designated_edge_reads_writes_and_refreshes() {
+async fn an_integrated_edge_reads_writes_and_refreshes() {
     let core = MockCore::start().await;
     let d = dirs();
     let f = Fixture::start(vec![site("s1", "default", "admin")], Duration::ZERO).await;
-    let (r, env) = designated(&core, &d, &f, true, tuning(&d)).await;
+    let (r, env) = integrated(&core, &d, &f, true, tuning(&d)).await;
     let edge = Arc::clone(&r.edge);
     assert_eq!(f.with(|s| s.unauthorised), 0);
     let inv = core
         .with(|s| s.inventories.iter().rev().find(|i| i.complete).cloned())
         .unwrap();
-    assert_eq!(inv.sites[0].clients.len(), 2);
+    assert_eq!(inv.site.as_ref().unwrap().clients.len(), 2);
 
     // Writes, and a refresh.
     let writes = json!([
@@ -639,7 +646,7 @@ async fn the_designated_edge_reads_writes_and_refreshes() {
         // The controller has no device tags: failed with nothing sent.
         {"id": "w5", "generation": "gen1", "site": "s1", "op": {"set_device_tags": {"mac": "f0:00:00:00:00:01", "add": ["t1"]}}}
     ]);
-    let controller = serde_json::to_value(f.config(&["s1"], true)).unwrap();
+    let controller = serde_json::to_value(f.config(true)).unwrap();
     let m = core.set_config(&doc(json!({
         "secrets": {"id": env}, "unifi": {"controller": controller.clone()},
         "controller_writes": writes, "controller_refresh": "0123456789abcdef",
@@ -764,8 +771,8 @@ async fn read_only_keys_and_disabled_writes_never_write() {
         let core = MockCore::start().await;
         let d = dirs();
         let f = Fixture::start(vec![site("s1", "default", role)], Duration::ZERO).await;
-        let (r, env) = designated(&core, &d, &f, writes, tuning(&d)).await;
-        let controller = serde_json::to_value(f.config(&["s1"], writes)).unwrap();
+        let (r, env) = integrated(&core, &d, &f, writes, tuning(&d)).await;
+        let controller = serde_json::to_value(f.config(writes)).unwrap();
         let m = core.set_config(&doc(json!({
             "secrets": {"id": env}, "unifi": {"controller": controller},
             "controller_authority": grant(writes),
@@ -820,7 +827,7 @@ async fn failed_reads_hold_a_condition_and_are_retried() {
     let core = MockCore::start().await;
     let d = dirs();
     let f = Fixture::start(vec![site("s1", "default", "admin")], Duration::ZERO).await;
-    let (r, _) = designated(&core, &d, &f, false, tuning(&d)).await;
+    let (r, _) = integrated(&core, &d, &f, false, tuning(&d)).await;
     let edge = Arc::clone(&r.edge);
     f.with(|s| s.fail.insert("/stat/sta".into(), 503));
     edge.controller.hint();
@@ -858,6 +865,7 @@ async fn the_assignment_is_verified_stored_and_leased() {
     let edge = Arc::clone(&r.edge);
     let a = picket_api::unifi::Assignment {
         site: "s1".into(),
+        generation: "g1".into(),
         ..Default::default()
     };
     let bytes = serde_json::to_vec(&a).unwrap();
@@ -869,7 +877,9 @@ async fn the_assignment_is_verified_stored_and_leased() {
     });
     let now = jiff::Timestamp::now().as_second();
     let lease = json!({"id": id, "observed_at": now - 10, "expires_at": now + 3600});
-    let m = core.set_config(&doc(json!({"unifi": {"site": "s1"}, "assignment": lease})));
+    let m = core.set_config(&doc(
+        json!({"unifi": {"controller": {"generation": "g1"}}, "assignment": lease}),
+    ));
     core.changed(&m);
     assert!(
         wait_until(T, || core.with(|s| s.heartbeats.last().is_some_and(|h| h
@@ -890,6 +900,7 @@ async fn the_assignment_is_verified_stored_and_leased() {
     // An assignment that isn't the one named is refused, and the old one stops granting.
     let other = picket_api::unifi::Assignment {
         site: "s1".into(),
+        generation: "g1".into(),
         adoption_known: true,
         ..Default::default()
     };
@@ -898,14 +909,14 @@ async fn the_assignment_is_verified_stored_and_leased() {
         s.objects
             .insert(format!("assignments/{fp}/{other_id}.json"), b"{}".to_vec())
     });
-    let m = core.set_config(&doc(json!({"unifi": {"site": "s1"},
+    let m = core.set_config(&doc(json!({"unifi": {"controller": {"generation": "g1"}},
         "assignment": {"id": other_id, "observed_at": now - 5, "expires_at": now + 3600}})));
     core.changed(&m);
     assert!(wait_until(T, || edge.conditions.is_set("unifi_assignment", Some("missing"))).await);
     assert!(edge.assignment.held().is_none());
 
     // Back to the first, then a lease that has ended.
-    let m = core.set_config(&doc(json!({"unifi": {"site": "s1"},
+    let m = core.set_config(&doc(json!({"unifi": {"controller": {"generation": "g1"}},
         "assignment": {"id": id, "observed_at": now - 7200, "expires_at": now - 1}})));
     core.changed(&m);
     assert!(wait_until(T, || edge.conditions.is_set("unifi_assignment", Some("expired"))).await);
@@ -925,7 +936,7 @@ async fn the_assignment_is_verified_stored_and_leased() {
     r.shutdown().await;
 }
 
-/// After each complete read the designated edge sends the site's moves and the controller's
+/// After each complete read an integrated edge sends the site's moves and the controller's
 /// history to core, one batch per site, in the same serialised pass. A batch core didn't
 /// acknowledge moves nothing: the next read sends every MAC again and reads the history from the
 /// same start. Once acknowledged, the next history read resumes at that end, a little earlier,
@@ -948,7 +959,7 @@ async fn topology_follows_each_complete_read_and_resumes() {
     ]);
     core.with(|st| st.topology_fail = 1);
     let f = Fixture::start(vec![s], Duration::ZERO).await;
-    let (r, _env) = designated(&core, &d, &f, false, tuning(&d)).await;
+    let (r, _env) = integrated(&core, &d, &f, false, tuning(&d)).await;
     let edge = Arc::clone(&r.edge);
     assert!(
         wait_until(T, || core.with(|st| st.topology_fail == 0)).await,
@@ -1062,7 +1073,7 @@ async fn the_port_timeline_is_read_in_bounded_windows() {
     t.push(port_entry(since + 200_000, "aa:bb:cc:00:00:06", 3, "late"));
     s.timeline = Some(t);
     let f = Fixture::start(vec![s], Duration::ZERO).await;
-    let c = client(&f.config(&["s1"], false));
+    let c = client(&f.config(false));
     let devices = std::collections::BTreeMap::new();
     let deadline = || tokio::time::Instant::now() + T;
     let p = ports::read_ports(&c, "default", since, now, &devices, deadline()).await;
@@ -1099,7 +1110,7 @@ async fn the_port_timeline_is_read_in_bounded_windows() {
             .collect(),
     );
     let f = Fixture::start(vec![s], Duration::ZERO).await;
-    let c = client(&f.config(&["s1"], false));
+    let c = client(&f.config(false));
     let p = ports::read_ports(&c, "default", start, now, &devices, deadline()).await;
     let reads = f.timeline_reads();
     assert_eq!(reads.len(), MAX_REQUESTS);
@@ -1117,7 +1128,7 @@ async fn the_port_timeline_is_read_in_bounded_windows() {
 
     // No timeline, and one in a format this release can't read.
     let f = Fixture::start(vec![site("s1", "default", "admin")], Duration::ZERO).await;
-    let c = client(&f.config(&["s1"], false));
+    let c = client(&f.config(false));
     let p = ports::read_ports(&c, "default", since, now, &devices, deadline()).await;
     assert_eq!(p.status, Status::Unavailable("ports_unsupported"));
     assert_eq!((p.gaps[0].from_ms, p.gaps[0].to_ms), (since, now));
@@ -1128,7 +1139,7 @@ async fn the_port_timeline_is_read_in_bounded_windows() {
         json!({"timestamp": since + 2, "port": {"idx": 2}, "clients": ["aa:bb:cc:00:00:05"]}),
     ]);
     let f = Fixture::start(vec![s], Duration::ZERO).await;
-    let c = client(&f.config(&["s1"], false));
+    let c = client(&f.config(false));
     let p = ports::read_ports(&c, "default", since, now, &devices, deadline()).await;
     assert_eq!(p.status, Status::Readable);
     assert_eq!(p.gaps[0].reason, "ports_unrecognised");
@@ -1155,7 +1166,7 @@ async fn an_unknown_timeline_reply_keeps_the_windows_read_before_it() {
         ]
         .into();
     });
-    let c = client(&f.config(&["s1"], false));
+    let c = client(&f.config(false));
     let devices = std::collections::BTreeMap::new();
     let end = tokio::time::Instant::now() + T;
     let p = ports::read_ports(&c, "default", since, now, &devices, end).await;
@@ -1200,7 +1211,7 @@ async fn a_short_timeline_page_resumes_after_the_last_complete_window() {
     });
     let mut t = tuning(&d);
     t.controller.read_deadline = Duration::from_secs(2);
-    let (r, _) = designated(&core, &d, &f, false, t).await;
+    let (r, _) = integrated(&core, &d, &f, false, t).await;
     assert!(wait_until(T, || core.with(|st| !st.topologies.is_empty())).await);
     let first = core.with(|st| st.topologies[0].clone());
     let start = first.history_from_ms.expect("the completed half was sent");
@@ -1252,7 +1263,7 @@ async fn a_refused_port_move_cannot_hide_the_next_snapshot() {
     s.timeline = Some(vec![port_entry(at, mac, 8, "move")]);
     core.with(|st| st.topology_fail = 1);
     let f = Fixture::start(vec![s], Duration::ZERO).await;
-    let (r, _) = designated(&core, &d, &f, false, tuning(&d)).await;
+    let (r, _) = integrated(&core, &d, &f, false, tuning(&d)).await;
     assert!(wait_until(T, || core.with(|st| st.topology_fail == 0)).await);
     assert!(core.with(|st| st.topologies.is_empty()));
     // The timeline is unavailable when the edge retries, but inventory is complete.
@@ -1290,7 +1301,7 @@ async fn port_events_win_over_a_stale_read() {
     ]);
     s.timeline = Some(vec![port_entry(now - 60_000, "aa:bb:cc:00:00:07", 8, "mv")]);
     let f = Fixture::start(vec![s], Duration::ZERO).await;
-    let (r, _env) = designated(&core, &d, &f, false, tuning(&d)).await;
+    let (r, _env) = integrated(&core, &d, &f, false, tuning(&d)).await;
     assert!(wait_until(T, || core.with(|st| !st.topologies.is_empty())).await);
     let b = core.with(|st| st.topologies[0].clone());
     assert!(b.check().is_ok());
@@ -1307,102 +1318,6 @@ async fn port_events_win_over_a_stale_read() {
     r.shutdown().await;
 }
 
-/// An integrated edge without the controller hints core when its neighbour table shows a new
-/// device, address or link on an assignment network, coalesced, with one retry while no read
-/// answers; nothing for an address outside them, nor while a DNS refusal was hinted recently.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn other_integrated_edges_hint_a_read() {
-    use picket_edge::neighbours::Change;
-    let core = MockCore::start().await;
-    let d = dirs();
-    write_edge_json(&d.config, Some(&core), json!({}));
-    core.set_config(&doc(json!({})));
-    let r = start(&d, tuning(&d)).await;
-    let edge = Arc::clone(&r.edge);
-    let a = picket_api::unifi::Assignment {
-        site: "s1".into(),
-        networks: vec![picket_api::unifi::NetworkAssignment {
-            id: "n1".into(),
-            subnets: vec!["192.168.20.1/24".into(), "2001:db8:20::1/64".into()],
-            ..Default::default()
-        }],
-        ..Default::default()
-    };
-    let bytes = serde_json::to_vec(&a).unwrap();
-    let id = picket_api::ids::object_id(&bytes);
-    let fp = edge.identity.fp_path();
-    core.with(|s| {
-        s.objects
-            .insert(format!("assignments/{fp}/{id}.json"), bytes.clone())
-    });
-    let now = jiff::Timestamp::now().as_second();
-    let lease = json!({"id": id, "observed_at": now - 10, "expires_at": now + 3600});
-    let m = core.set_config(&doc(json!({"unifi": {"site": "s1"}, "assignment": lease})));
-    core.changed(&m);
-    assert!(wait_until(T, || edge.assignment.held().is_some()).await);
-    let hints = || -> Vec<String> {
-        let mut v: Vec<String> = Vec::new();
-        for h in core.with(|s| s.heartbeats.clone()) {
-            if let Some(x) = h.unifi_hint
-                && v.last() != Some(&x)
-            {
-                v.push(x);
-            }
-        }
-        v
-    };
-    let mac = [0xaa, 0xbb, 0xcc, 0, 0, 0x20];
-    let up = |ip: &str, mac, link| {
-        edge.neighbours.apply_on(&[(
-            Change::Upsert {
-                ip: ip.parse().unwrap(),
-                mac,
-            },
-            link,
-        )]);
-    };
-
-    up("10.9.9.9", mac, 2);
-    tokio::time::sleep(Duration::from_millis(500)).await;
-    assert!(hints().is_empty(), "outside the assignment's networks");
-
-    up("192.168.20.30", mac, 2);
-    up("192.168.20.31", mac, 2);
-    assert!(wait_until(T, || !hints().is_empty()).await, "a new device");
-    // No read answers it (the lease rests on an older one): once more, then no more.
-    assert!(wait_until(T, || hints().len() == 2).await, "the retry");
-    tokio::time::sleep(Duration::from_millis(1000)).await;
-    assert_eq!(hints().len(), 2, "one retry");
-    for h in hints() {
-        assert!(picket_api::unifi::is_object_id(&h), "{h}");
-    }
-
-    // A new IPv6 address alone hints at most once a minute; the device on another link doesn't
-    // wait.
-    up("2001:db8:20::5", mac, 2);
-    assert!(
-        wait_until(T, || hints().len() == 4).await,
-        "an IPv6 address, and its retry"
-    );
-    up("2001:db8:20::6", mac, 2);
-    tokio::time::sleep(Duration::from_millis(600)).await;
-    assert_eq!(hints().len(), 4, "the next IPv6 address alone waits");
-    up("2001:db8:20::6", mac, 3); // Same MAC and IP, new link.
-    assert!(wait_until(T, || hints().len() >= 5).await, "a move between links");
-    tokio::time::sleep(Duration::from_millis(1000)).await;
-    let n = hints().len();
-
-    // A DNS refusal a read may lift: one hint, then paced.
-    edge.controller.note_unresolved();
-    assert!(wait_until(T, || hints().len() > n).await, "a refusal");
-    tokio::time::sleep(Duration::from_millis(1000)).await;
-    let n = hints().len();
-    edge.controller.note_unresolved();
-    tokio::time::sleep(Duration::from_millis(600)).await;
-    assert_eq!(hints().len(), n, "paced");
-    r.shutdown().await;
-}
-
 /// A member list the write didn't read whole is never put back, and a group listed twice is
 /// refused: either would drop members the write never named. Nothing is sent.
 #[tokio::test]
@@ -1410,7 +1325,7 @@ async fn memberships_change_only_from_whole_reads() {
     let mut s = site("s1", "default", "admin");
     s.tags = Some(vec![json!({"_id": "t1", "name": "iot"})]);
     let f = Fixture::start(vec![s], Duration::ZERO).await;
-    let c = client(&f.config(&["s1"], true));
+    let c = client(&f.config(true));
     let groups = |mac: &str| {
         w(
             "w1",
@@ -1464,7 +1379,7 @@ async fn memberships_change_only_from_whole_reads() {
     assert!(f.writes_seen().is_empty(), "{:?}", f.writes_seen());
     // A read is refused alike: a group without its member list isn't one without members.
     f.with(|s| s.sites[0].groups[1].as_object_mut().unwrap().remove("members"));
-    let inv = read::read(&c, &f.config(&["s1"], true), "r1".into()).await;
+    let inv = read::read(&c, &f.config(true), "r1".into()).await;
     assert!(!inv.complete);
     assert_eq!(inv.error.unwrap().code, code::INCOMPATIBLE);
 }
@@ -1474,7 +1389,7 @@ async fn memberships_change_only_from_whole_reads() {
 #[tokio::test]
 async fn a_closed_gate_stops_a_write_between_requests() {
     let f = Fixture::start(vec![site("s1", "default", "admin")], Duration::ZERO).await;
-    let c = client(&f.config(&["s1"], true));
+    let c = client(&f.config(true));
     let both = w(
         "w1",
         WriteOp::SetClientGroups {
@@ -1507,7 +1422,7 @@ async fn a_closed_gate_stops_a_write_between_requests() {
 #[tokio::test]
 async fn a_created_groups_id_outlives_a_failed_read_back() {
     let f = Fixture::start(vec![site("s1", "default", "admin")], Duration::ZERO).await;
-    let cfg = f.config(&["s1"], true);
+    let cfg = f.config(true);
     let c = client(&cfg);
     f.with(|s| s.fail_read_after_create = true);
     let create = w(
@@ -1522,13 +1437,13 @@ async fn a_created_groups_id_outlives_a_failed_read_back() {
     assert!(done.error.is_some());
     let id = done.created.clone().expect("the reply's id is kept");
     let inv = read::read(&c, &cfg, "r1".into()).await;
-    assert!(write::confirms(&create.op, &inv.sites[0], Some(&id)));
+    assert!(write::confirms(&create.op, inv.site.as_ref().unwrap(), Some(&id)));
 }
 
 #[tokio::test]
 async fn a_successful_create_with_an_oversized_body_is_accepted_once_and_unverified() {
     let f = Fixture::start(vec![site("s1", "default", "admin")], Duration::ZERO).await;
-    let c = client(&f.config(&["s1"], true));
+    let c = client(&f.config(true));
     f.with(|s| s.oversized_create = true);
     let create = w(
         "w1",
@@ -1551,13 +1466,13 @@ async fn a_key_newer_than_the_config_is_never_sent() {
     let core = MockCore::start().await;
     let d = dirs();
     let f = Fixture::start(vec![site("s1", "default", "admin")], Duration::ZERO).await;
-    let (r, _) = designated(&core, &d, &f, false, tuning(&d)).await;
+    let (r, _) = integrated(&core, &d, &f, false, tuning(&d)).await;
     let edge = Arc::clone(&r.edge);
     let env = core.seal_secrets(
         &core.edge_secrets_key().unwrap(),
         &[("unifi_key", "r2", "rotated-key")],
     );
-    let old = serde_json::to_value(f.config(&["s1"], false)).unwrap();
+    let old = serde_json::to_value(f.config(false)).unwrap();
     let m = core.set_config(&doc(json!({
         "secrets": {"id": env}, "unifi": {"controller": old}, "controller_authority": grant(false),
     })));
@@ -1575,7 +1490,7 @@ async fn a_key_newer_than_the_config_is_never_sent() {
     assert_eq!(f.with(|s| s.requests.len()), n, "nothing more is sent");
     assert_eq!(f.with(|s| s.unauthorised), 0, "the new key never went out");
     // A config made for the new revision: the new key goes with it.
-    let mut new = f.config(&["s1"], false);
+    let mut new = f.config(false);
     new.api_key_revision = "r2".into();
     let m = core.set_config(&doc(json!({
         "secrets": {"id": env}, "unifi": {"controller": serde_json::to_value(new).unwrap()},
@@ -1593,9 +1508,9 @@ async fn writes_follow_cores_grant_not_only_the_config() {
     let core = MockCore::start().await;
     let d = dirs();
     let f = Fixture::start(vec![site("s1", "default", "admin")], Duration::ZERO).await;
-    let (r, env) = designated(&core, &d, &f, true, tuning(&d)).await;
+    let (r, env) = integrated(&core, &d, &f, true, tuning(&d)).await;
     let edge = Arc::clone(&r.edge);
-    let controller = serde_json::to_value(f.config(&["s1"], true)).unwrap();
+    let controller = serde_json::to_value(f.config(true)).unwrap();
     let write = |id: &str| json!({"id": id, "generation": "gen1", "site": "s1", "op": {"rename_client": {"mac": "aa:bb:cc:00:00:01", "name": id}}});
     let serve = |extra: Value| {
         let mut v = json!({"secrets": {"id": env}, "unifi": {"controller": controller.clone()}});
@@ -1636,7 +1551,7 @@ async fn writes_follow_cores_grant_not_only_the_config() {
 /// confirms a write (one without `If-None-Match`).
 async fn confirming(core: &MockCore, f: &Fixture, env: &str, extra: Value, meanwhile: impl FnOnce()) {
     let mut steps = core.step_config_fetches();
-    let controller = serde_json::to_value(f.config(&["s1"], true)).unwrap();
+    let controller = serde_json::to_value(f.config(true)).unwrap();
     let mut v = json!({"secrets": {"id": env}, "unifi": {"controller": controller}});
     v.as_object_mut()
         .unwrap()
@@ -1671,9 +1586,9 @@ async fn a_write_core_withdrew_is_never_sent() {
     let core = MockCore::start().await;
     let d = dirs();
     let f = Fixture::start(vec![site("s1", "default", "admin")], Duration::ZERO).await;
-    let (r, env) = designated(&core, &d, &f, true, tuning(&d)).await;
+    let (r, env) = integrated(&core, &d, &f, true, tuning(&d)).await;
     let edge = Arc::clone(&r.edge);
-    let controller = serde_json::to_value(f.config(&["s1"], true)).unwrap();
+    let controller = serde_json::to_value(f.config(true)).unwrap();
     confirming(
         &core,
         &f,
@@ -1705,7 +1620,7 @@ async fn a_grant_core_cant_confirm_writes_nothing() {
     let core = MockCore::start().await;
     let d = dirs();
     let f = Fixture::start(vec![site("s1", "default", "admin")], Duration::ZERO).await;
-    let (r, env) = designated(&core, &d, &f, true, tuning(&d)).await;
+    let (r, env) = integrated(&core, &d, &f, true, tuning(&d)).await;
     let edge = Arc::clone(&r.edge);
     confirming(
         &core,
@@ -1743,7 +1658,7 @@ async fn a_release_only_reply_withdraws_the_grant() {
     let core = MockCore::start().await;
     let d = dirs();
     let f = Fixture::start(vec![site("s1", "default", "admin")], Duration::ZERO).await;
-    let (r, _) = designated(&core, &d, &f, true, tuning(&d)).await;
+    let (r, _) = integrated(&core, &d, &f, true, tuning(&d)).await;
     let edge = Arc::clone(&r.edge);
     assert!(edge.controller.requests().authority.is_some());
     core.update_only(Value::Null, Value::Null);
@@ -1796,9 +1711,9 @@ mod nat_rules {
         }
     }
 
-    /// Core and one designated edge's `state.json`: core lists every rule it knows, marking for
+    /// Core and one integrated edge's `state.json`: core lists every rule it knows, marking for
     /// removal those no intent of the generation wants, and keeps what the edge reports as core
-    /// does for its designated edge.
+    /// does.
     #[derive(Default)]
     struct Sim {
         core: BTreeMap<String, NatRule>,
@@ -1825,7 +1740,6 @@ mod nat_rules {
                     key: r.key.clone(),
                     generation: r.generation.clone(),
                     edge: r.edge.clone(),
-                    site: r.site.clone(),
                     network: r.network.clone(),
                     family: r.family,
                     rule_id: r.rule_id.clone(),
@@ -1857,10 +1771,7 @@ mod nat_rules {
 
     fn ctx(writes: bool, role: Role) -> nat::Context {
         nat::Context {
-            sites: BTreeMap::from([
-                ("s1".to_owned(), "default".to_owned()),
-                ("s2".to_owned(), "branch".to_owned()),
-            ]),
+            site: Some("default".to_owned()),
             writes,
             role,
             generation: "g1".into(),
@@ -1879,7 +1790,6 @@ mod nat_rules {
             key: key.into(),
             generation: "g1".into(),
             edge: "e1".into(),
-            site: "s1".into(),
             network: network.into(),
             family,
             mode,
@@ -1912,13 +1822,13 @@ mod nat_rules {
         let core = MockCore::start().await;
         let d = dirs();
         let f = with_nat(vec![]).await;
-        let (r, env) = designated(&core, &d, &f, true, tuning(&d)).await;
+        let (r, env) = integrated(&core, &d, &f, true, tuning(&d)).await;
         let mut intent = managed("k4", "192.0.2.1:5353");
         intent.generation = "gen1".into();
         let serve = |known: &[NatRule]| {
             let m = core.set_config(&doc(json!({
                 "secrets": {"id": env},
-                "unifi": {"controller": f.config(&["s1"], true)},
+                "unifi": {"controller": f.config(true)},
                 "controller_authority": grant(true),
                 "controller_nat": [intent],
                 "controller_nat_rules": known,
@@ -1962,7 +1872,7 @@ mod nat_rules {
         let mut existing = admin_rule();
         existing["rule_index"] = json!(23);
         let f = with_nat(vec![existing.clone()]).await;
-        let cfg = f.config(&["s1"], true);
+        let cfg = f.config(true);
         let c = client(&cfg);
         let mut sim = Sim::default();
         let v4 = managed("k4", "192.168.20.1:53");
@@ -2073,7 +1983,7 @@ mod nat_rules {
             "source_filter": {"filter_type": "NONE"}, "description": "DNS to gateway"
         });
         let f = with_nat(vec![admin_rule(), theirs.clone()]).await;
-        let cfg = f.config(&["s1"], true);
+        let cfg = f.config(true);
         let c = client(&cfg);
         let mut sim = Sim::default();
         let present = intent(
@@ -2127,7 +2037,7 @@ mod nat_rules {
     #[tokio::test]
     async fn a_read_only_key_keeps_owned_rules_and_waits_to_remove_them() {
         let f = with_nat(vec![]).await;
-        let cfg = f.config(&["s1"], true);
+        let cfg = f.config(true);
         let c = client(&cfg);
         let mut sim = Sim::default();
         let i = managed("k", "192.168.20.1:53");
@@ -2161,7 +2071,7 @@ mod nat_rules {
             "protocol": "udp", "destination_filter": {"port": "53"}
         });
         let f = with_nat(vec![admin_rule(), exclude]).await;
-        let cfg = f.config(&["s1"], true);
+        let cfg = f.config(true);
         let c = client(&cfg);
         let mut sim = Sim::default();
         let x = ctx(true, Role::Admin);
@@ -2212,7 +2122,7 @@ mod nat_rules {
             "protocol": "tcp_udp", "ip_address": "10.0.0.53", "port": "53", "destination_filter": {"port": "53"}
         });
         let f = with_nat(vec![admin_rule(), theirs]).await;
-        let cfg = f.config(&["s1"], true);
+        let cfg = f.config(true);
         let c = client(&cfg);
         let mut sim = Sim::default();
         let x = ctx(true, Role::Admin);
@@ -2251,7 +2161,7 @@ mod nat_rules {
         });
         let f = with_nat(vec![lookalike.clone()]).await;
         f.with(|s| s.lose_nat_create = true);
-        let cfg = f.config(&["s1"], true);
+        let cfg = f.config(true);
         let c = client(&cfg);
         let store = Mem::default();
         let x = ctx(true, Role::Admin);
@@ -2286,7 +2196,7 @@ mod nat_rules {
     #[tokio::test]
     async fn drift_is_put_back() {
         let f = with_nat(vec![]).await;
-        let cfg = f.config(&["s1"], true);
+        let cfg = f.config(true);
         let c = client(&cfg);
         let mut sim = Sim::default();
         let x = ctx(true, Role::Admin);
@@ -2311,7 +2221,7 @@ mod nat_rules {
     #[tokio::test]
     async fn outages_and_missing_intents_keep_owned_rules() {
         let f = with_nat(vec![]).await;
-        let cfg = f.config(&["s1"], true);
+        let cfg = f.config(true);
         let c = client(&cfg);
         let mut sim = Sim::default();
         let x = ctx(true, Role::Admin);
@@ -2346,7 +2256,7 @@ mod nat_rules {
     #[tokio::test]
     async fn intents_of_another_generation_wait() {
         let f = with_nat(vec![]).await;
-        let cfg = f.config(&["s1"], true);
+        let cfg = f.config(true);
         let c = client(&cfg);
         let mut sim = Sim::default();
         let other = NatIntent {
@@ -2361,14 +2271,14 @@ mod nat_rules {
         assert!(rules(&f).is_empty());
     }
 
-    /// A new designated edge, or the same console under a new generation (a rotated key), takes
-    /// over the rules core lists: each is proven Picket's by its id and marker and kept in place,
+    /// The edge with a lost `state.json`, or the same console under a new generation (a rotated
+    /// key), takes over the rules core lists: each is proven Picket's by its id and marker and kept in place,
     /// never created again. One not found under another generation stays for a person, and one
     /// whose marker was removed is released, never touched again.
     #[tokio::test]
     async fn ownership_moves_by_proof_and_never_by_trust() {
         let f = with_nat(vec![]).await;
-        let cfg = f.config(&["s1"], true);
+        let cfg = f.config(true);
         let c = client(&cfg);
         let mut sim = Sim::default();
         let i = managed("k", "192.168.20.1:53");
@@ -2379,7 +2289,7 @@ mod nat_rules {
         let id = sim.owned()["k"].clone();
         let posts = count(&f, Method::POST);
 
-        // A new designated edge (an empty `state.json`) under a new generation.
+        // An empty `state.json` under a new generation.
         let g2 = nat::Context {
             generation: "g2".into(),
             ..ctx(true, Role::Admin)
@@ -2416,7 +2326,6 @@ mod nat_rules {
                 key: "gone".into(),
                 generation: "g0".into(),
                 edge: "e9".into(),
-                site: "s1".into(),
                 network: "s1n1".into(),
                 rule_id: Some("ffffffffffffffffffffffff".into()),
                 ..Default::default()
@@ -2455,7 +2364,7 @@ mod nat_rules {
     #[tokio::test]
     async fn a_copy_of_a_picket_rule_is_never_adopted() {
         let f = with_nat(vec![]).await;
-        let cfg = f.config(&["s1"], true);
+        let cfg = f.config(true);
         let c = client(&cfg);
         let mut sim = Sim::default();
         let x = ctx(true, Role::Admin);
@@ -2489,7 +2398,7 @@ mod nat_rules {
     #[tokio::test]
     async fn a_duplicate_goes_only_once_the_kept_rule_is_verified() {
         let f = with_nat(vec![]).await;
-        let cfg = f.config(&["s1"], true);
+        let cfg = f.config(true);
         let c = client(&cfg);
         let mut sim = Sim::default();
         let x = ctx(true, Role::Admin);
@@ -2534,52 +2443,39 @@ mod nat_rules {
         assert_eq!(rules(&f).len(), 1);
     }
 
-    /// Sites are apart: one site's failed read or missing endpoint leaves another's rules alone,
-    /// and a rule is only ever looked for on its own site.
+    /// A pass that can't read the site's NAT rules, or has no complete read of the site yet,
+    /// leaves every rule as it was: unknown, never removed.
     #[tokio::test]
-    async fn sites_are_kept_apart() {
-        let mut s1 = site("s1", "default", "admin");
-        s1.nat = Some(vec![]);
-        let mut s2 = site("s2", "branch", "admin");
-        s2.nat = Some(vec![]);
-        let f = Fixture::start(vec![s1, s2], Duration::ZERO).await;
-        let cfg = f.config(&["s1", "s2"], true);
+    async fn an_unread_site_leaves_rules_as_they_were() {
+        let f = with_nat(vec![]).await;
+        let cfg = f.config(true);
         let c = client(&cfg);
         let mut sim = Sim::default();
         let x = ctx(true, Role::Admin);
         let a = managed("a", "192.168.20.1:53");
-        let b = NatIntent {
-            site: "s2".into(),
-            network: "s2n2".into(),
-            ..managed("b", "192.168.20.1:53")
-        };
-        let out = sim.pass(&c, &x, &[a.clone(), b.clone()]).await;
-        assert!(out.results.values().all(|r| r.state == NatState::Verified));
-        let site_rules = |i: usize| f.with(|s| s.sites[i].nat.clone().unwrap());
-        assert_eq!((site_rules(0).len(), site_rules(1).len()), (1, 1));
-        // Site s2 fails: s1 goes on, s2's rule stays as it was, unknown.
-        f.with(|s| s.fail.insert("branch/nat".into(), 500));
         let out = sim.pass(&c, &x, std::slice::from_ref(&a)).await;
         assert_eq!(out.results["a"].state, NatState::Verified);
-        let r2 = out.rules.values().find(|r| r.site == "s2").unwrap();
-        assert_eq!(r2.state, RuleState::Unknown);
+        let site_rules = || f.with(|s| s.sites[0].nat.clone().unwrap());
+        assert_eq!(site_rules().len(), 1);
+        // The rule list fails: the rule stays as it was, unknown.
+        f.with(|s| s.fail.insert("default/nat".into(), 500));
+        let out = sim.pass(&c, &x, &[]).await;
+        assert!(out.rules.values().all(|r| r.state == RuleState::Unknown));
         assert_eq!(
-            site_rules(1).len(),
+            site_rules().len(),
             1,
-            "nothing removed while its site can't be read"
+            "nothing removed while the site can't be read"
         );
-        // A site this edge doesn't read: unknown, not gone.
-        let only_s1 = nat::Context {
-            sites: BTreeMap::from([("s1".to_owned(), "default".to_owned())]),
+        // No complete read of the site yet: unknown, not gone.
+        f.with(|s| s.fail.clear());
+        let unread = nat::Context {
+            site: None,
             ..ctx(true, Role::Admin)
         };
-        f.with(|s| s.fail.clear());
-        let out = sim.pass(&c, &only_s1, &[a]).await;
-        assert_eq!(
-            out.rules.values().find(|r| r.site == "s2").unwrap().state,
-            RuleState::Unknown
-        );
-        assert!(sim.core.values().any(|r| r.site == "s2"));
+        let out = sim.pass(&c, &unread, &[a]).await;
+        assert_eq!(out.results["a"].state, NatState::Failed);
+        assert!(out.rules.values().all(|r| r.state == RuleState::Unknown));
+        assert_eq!(site_rules().len(), 1);
     }
 
     /// A controller without the endpoint, and one that stores the rule with another meaning, are
@@ -2587,7 +2483,7 @@ mod nat_rules {
     #[tokio::test]
     async fn unsupported_and_rewritten_rules_are_never_verified() {
         let f = Fixture::start(vec![site("s1", "default", "admin")], Duration::ZERO).await;
-        let cfg = f.config(&["s1"], true);
+        let cfg = f.config(true);
         let x = ctx(true, Role::Admin);
         let i = managed("k", "192.168.20.1:53");
         let mut sim = Sim::default();
@@ -2597,7 +2493,7 @@ mod nat_rules {
 
         let f = with_nat(vec![]).await;
         f.with(|s| s.nat_rewrite = true);
-        let cfg = f.config(&["s1"], true);
+        let cfg = f.config(true);
         let out = sim.pass(&client(&cfg), &x, std::slice::from_ref(&i)).await;
         assert_eq!(out.results["k"].state, NatState::Accepted);
         assert_eq!(out.results["k"].error.as_ref().unwrap().code, code::MISMATCH);
@@ -2614,7 +2510,7 @@ mod nat_rules {
     async fn a_created_rules_id_is_kept_and_a_copy_never_adopted() {
         let f = with_nat(vec![]).await;
         f.with(|s| s.copy_nat_create = true);
-        let cfg = f.config(&["s1"], true);
+        let cfg = f.config(true);
         let c = client(&cfg);
         let store = Mem::default();
         let x = ctx(true, Role::Admin);
@@ -2659,7 +2555,7 @@ mod nat_rules {
     async fn a_failed_read_back_keeps_the_created_id() {
         let f = with_nat(vec![]).await;
         f.with(|s| s.fail_read_after_create = true);
-        let cfg = f.config(&["s1"], true);
+        let cfg = f.config(true);
         let c = client(&cfg);
         let store = Mem::default();
         let x = ctx(true, Role::Admin);
@@ -2684,7 +2580,7 @@ mod nat_rules {
     async fn a_created_id_whose_save_failed_is_saved_again() {
         let f = with_nat(vec![]).await;
         f.with(|s| s.fail_read_after_create = true);
-        let cfg = f.config(&["s1"], true);
+        let cfg = f.config(true);
         let c = client(&cfg);
         let store = Mem::default();
         // The marker's save, then the id's.
@@ -2707,7 +2603,7 @@ mod nat_rules {
     #[tokio::test]
     async fn a_marker_removed_during_a_pass_releases_the_rule_at_once() {
         let f = with_nat(vec![]).await;
-        let cfg = f.config(&["s1"], true);
+        let cfg = f.config(true);
         let c = client(&cfg);
         let mut sim = Sim::default();
         let x = ctx(true, Role::Admin);
@@ -2736,7 +2632,7 @@ mod nat_rules {
     #[tokio::test]
     async fn a_rule_taken_over_during_another_removal_is_kept() {
         let f = with_nat(vec![]).await;
-        let cfg = f.config(&["s1"], true);
+        let cfg = f.config(true);
         let c = client(&cfg);
         let mut sim = Sim::default();
         let x = ctx(true, Role::Admin);
@@ -2769,7 +2665,7 @@ mod nat_rules {
     #[tokio::test]
     async fn a_revoked_grant_stops_the_pass_in_flight() {
         let f = with_nat(vec![]).await;
-        let cfg = f.config(&["s1"], true);
+        let cfg = f.config(true);
         let c = client(&cfg);
         let store = Mem::default();
         // One create asks twice (before its marker is saved, and before the request).

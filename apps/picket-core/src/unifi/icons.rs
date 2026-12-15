@@ -58,7 +58,7 @@ pub(super) fn resolve(dir: &Path, inv: &mut Inventory) -> Catalogue {
             .iter()
             .find_map(|k| index.get(k).filter(|v| valid_hash(v)).cloned())
     };
-    for site in &mut inv.sites {
+    if let Some(site) = &mut inv.site {
         for c in &mut site.clients {
             c.icon = find(c.artwork.take());
         }

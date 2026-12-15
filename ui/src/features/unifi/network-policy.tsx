@@ -3,7 +3,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { client, unwrap } from "@/api/http";
 import type { NetworkPolicy, NatResult, PolicyRow } from "@/api/schema";
 import { errorMessage } from "@/api/errors";
-import { qk, useControllerStatus, useEdgeStatus } from "@/api/queries";
+import { qk, useControllerStatus, useEdgeStatus, useEdgeUnifi } from "@/api/queries";
 import { Confirm } from "@/components/patterns/confirm";
 import { Field } from "@/components/patterns/field";
 import { IdSelect } from "@/components/patterns/select";
@@ -39,12 +39,12 @@ function PolicyField<T extends keyof typeof modes>({ label, help, options, value
   </Field>;
 }
 
-function useSavePolicy({ edge, site, generation }: PolicyRow) {
+function useSavePolicy({ edge, generation }: PolicyRow) {
   const qc = useQueryClient();
   return useMutation({
     mutationFn: (policy: NetworkPolicy) => {
       if (!generation) throw new Error("Refresh the controller before changing policy.");
-      return unwrap(client.PUT(path, { body: { edge, site, generation, policy } }));
+      return unwrap(client.PUT(path, { body: { edge, generation, policy } }));
     },
     onSettled: () => Promise.all([
       qc.invalidateQueries({ queryKey: ["unifi", "network-policies"] }),
@@ -55,9 +55,9 @@ function useSavePolicy({ edge, site, generation }: PolicyRow) {
 
 export function MissingPolicy({ view }: { view: PolicyRow }) {
   const save = useSavePolicy(view);
-  const { edge, site, network } = view;
+  const { edge, network } = view;
   return <div className="space-y-2 border-l-2 pl-3 text-small">
-    <p>{view.name || "Network missing"} · <SafeText>{edge}</SafeText> · <SafeText>{site}</SafeText> · <SafeText>{network}</SafeText> · {policySummary(view.policy)}</p>
+    <p>{view.name || "Network missing"} · <SafeText>{edge}</SafeText> · <SafeText>{network}</SafeText> · {policySummary(view.policy)}</p>
     {view.reason && <p><SafeText>{view.reason}</SafeText></p>}
     <Confirm title="Turn off this network policy?" confirmLabel="Turn off policy"
       description="Existing UniFi blocks still apply. Verify redirect cleanup before stopping the edge."
@@ -79,7 +79,7 @@ export function Cleanup({ view, rule }: { view: PolicyRow; rule: NatResult }) {
   const { marker, error } = rule;
   const manual = error?.code === "released" || error?.code === "unproven";
   return <div className="space-y-2 border-l-2 pl-3 text-small">
-    <p role="alert">Redirect cleanup pending · <SafeText>{view.edge}</SafeText> · <SafeText>{view.site}</SafeText> · <SafeText>{view.network}</SafeText> · {rule.family === "ipv6" ? "IPv6" : "IPv4"}
+    <p role="alert">Redirect cleanup pending · <SafeText>{view.edge}</SafeText> · <SafeText>{view.network}</SafeText> · {rule.family === "ipv6" ? "IPv6" : "IPv4"}
       {rule.rule_id && <> · <SafeText mono>{rule.rule_id}</SafeText></>}</p>
     {error && <p><SafeText>{error.detail ?? error.code}</SafeText></p>}
     {manual && marker ? <Confirm title="Dismiss this cleanup reminder?" confirmLabel="Dismiss reminder"
@@ -129,11 +129,12 @@ function Coverage({ view }: { view: PolicyRow }) {
 
 export function NetworkPolicyEditor({ view, name }: { view: PolicyRow; name: string }) {
   const controller = useControllerStatus();
-  const { edge, site, generation, policy: saved, can_manage: manage } = view;
+  const integrated = useEdgeUnifi(view.edge);
+  const { edge, generation, policy: saved, can_manage: manage } = view;
   const [policy, set] = useState(saved);
   const { redirect = "off", ipv6 = "reject", destination = "off" } = policy;
   const write = useSavePolicy(view);
-  const disabled = !view.editable || write.isPending || controller.isError || !generation || generation !== controller.data?.controller?.generation;
+  const disabled = !view.editable || write.isPending || controller.isError || !generation || generation !== integrated?.controller.generation;
   if (view.off_only) return <section className="space-y-4">
     <h2 className="text-section font-semibold">DNS redirection and destination access</h2>
     <MissingPolicy view={view} />
@@ -145,7 +146,7 @@ export function NetworkPolicyEditor({ view, name }: { view: PolicyRow; name: str
     {view.suspended && <div role="alert" className="space-y-1 text-small">
       <p className="font-medium">Network policy suspended</p>
       <p><SafeText>{view.suspended}</SafeText></p>
-      <p>Verify the site, network and existing UniFi rules before confirming. Previously installed redirects may still be present.</p>
+      <p>Verify the network and existing UniFi rules before confirming. Previously installed redirects may still be present.</p>
     </div>}
     {view.reason && <p><SafeText>{view.reason}</SafeText></p>}
     <PolicyField<NonNullable<NetworkPolicy["redirect"]>> label="DNS redirection" disabled={disabled} value={redirect}
@@ -162,7 +163,7 @@ export function NetworkPolicyEditor({ view, name }: { view: PolicyRow; name: str
     {destination === "enforce" && <p className="text-small">With strict confirmation, DNS can return SERVFAIL if an entry is unconfirmed, even when a UniFi exception allows the connection.</p>}
     {(changed || view.suspended) && <Confirm title="Apply network policy?" confirmLabel="Apply policy" onConfirm={() => write.mutate({ network: view.network, redirect, ipv6: redirect === "off" ? "reject" : ipv6, destination })}
       description={<div className="space-y-2">
-        <p><SafeText>{name}</SafeText> · <SafeText>{edge}</SafeText> · <SafeText>{site}</SafeText></p>
+        <p><SafeText>{name}</SafeText> · <SafeText>{edge}</SafeText></p>
         {view.suspended && <p>Confirm these settings for network <SafeText mono>{view.network}</SafeText> on the current controller.</p>}
         <p>DNS redirection · {modes[redirect]}{redirect !== "off" && <> · IPv6 {modes[ipv6]}</>}</p>
         <p>Destination access · {modes[destination]}</p>

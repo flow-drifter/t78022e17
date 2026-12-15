@@ -90,7 +90,7 @@ pub struct Tuning {
     pub storage: crate::storage::StorageTuning,
     /// The check for UniFi features that fight Picket (edge-unifi.md §7).
     pub unifi: crate::unifi::UnifiTuning,
-    /// The designated edge's controller worker's pacing (#729).
+    /// The controller worker's pacing (#729).
     pub controller: crate::controller::Timing,
     /// Local external health drop-in directory (`/run/picket-health`).
     pub external_health: crate::external_health::ExternalHealthTuning,
@@ -575,7 +575,7 @@ async fn finish_start(prepared: PreparedStart) -> Result<Running> {
                 crate::unifi::run(Arc::clone(&c), t.clone())
             });
         }
-        // The UniFi assignment's lease, and the designated edge's controller worker (#729).
+        // The UniFi assignment's lease, and the controller worker of an integrated edge (#729).
         let e = Arc::clone(&edge);
         sup.spawn("unifi-assignment", Kind::Background, move || {
             crate::assignment::run(Arc::clone(&e))
