@@ -7,7 +7,7 @@ import { errorMessage } from "@/api/errors";
 import { Confirm } from "@/components/patterns/confirm";
 import { Panel } from "@/components/patterns/page";
 import { TimeAgo } from "@/components/patterns/time";
-import { ProfilePill } from "./listing";
+import { ProfilePill, useProfileNames } from "./listing";
 import { IdSelect } from "@/components/patterns/select";
 import { Field } from "@/components/patterns/field";
 import { QueryView } from "@/components/patterns/states";
@@ -118,6 +118,7 @@ export function MembershipEditor({ device: d }: { device: (ClientView | DeviceVi
   const clientDevice = !("tags" in d);
   const memberships = clientDevice ? d.groups ?? [] : d.tags;
   const groups = useGroups(d.edge);
+  const names = useProfileNames();
   const status = useControllerStatus();
   const unifi = useEdgeUnifi(d.edge);
   const writable = unifi?.writes_enabled && !status.error;
@@ -151,7 +152,10 @@ export function MembershipEditor({ device: d }: { device: (ClientView | DeviceVi
       <QueryView query={groups} what="Memberships">
         {() => (
           <fieldset className="space-y-2" disabled={!canEditMemberships || groups.isError}>
-            <legend className="text-section font-semibold">{clientDevice ? "Client groups" : "Device tags"}</legend>
+            <legend className="text-section font-semibold">{clientDevice ? "UniFi client groups" : "UniFi device tags"}</legend>
+            <p className="text-small text-muted-foreground">{clientDevice
+              ? "Groups on this edge’s UniFi controller that Networks maps to a profile. A device in a mapped group gets the group’s profile; in none, its network’s."
+              : "Tags on this edge’s UniFi controller that Networks maps to a profile. Gateways, switches and access points need exactly one."}</p>
             {writable && !canEditMemberships && <p className="text-small">The controller did not report this capability.</p>}
             {mapped.length === 0 && <p className="text-small">Associate a profile under Networks first.</p>}
             {!!mapped.length && <MembershipChoices groups={mapped} clientDevice={clientDevice}
@@ -163,7 +167,7 @@ export function MembershipEditor({ device: d }: { device: (ClientView | DeviceVi
               preview={<>
                 <p><SafeText>{d.name || d.mac}</SafeText> · <SafeText>{d.mac}</SafeText></p>
                 {mapped.filter((g) => changes.add.includes(g.id) || changes.remove.includes(g.id)).map((g) => (
-                  <p key={g.id}>{member(g.id) ? "Leave" : "Join"} <SafeText>{g.name}</SafeText> · <SafeText>{g.profile}</SafeText> on <SafeText>{d.edge}</SafeText></p>
+                  <p key={g.id}>{member(g.id) ? "Leave" : "Join"} <SafeText>{g.name}</SafeText> · <SafeText>{names.get(g.profile) || g.profile}</SafeText> on <SafeText>{d.edge}</SafeText></p>
                 ))}
               </>}
               body={{ generation: d.generation, edge: d.edge, op: clientDevice ? { set_client_groups: changes } : { set_device_tags: changes } }} />
@@ -185,23 +189,16 @@ function MembershipChoices({ groups, clientDevice, selected, multiple, change }:
   groups: { id: string; name?: string | null; profile: string }[];
   clientDevice: boolean; selected: string[]; multiple: boolean; change: (ids: string[]) => void;
 }>) {
-  return <>
-    <div className="flex flex-wrap items-center justify-between gap-2">
-      <p className="text-small text-muted-foreground">{clientDevice ? "Groups replace the network profile." : "Devices need one mapped profile."}</p>
-      <Button variant="ghost" size="sm" disabled={!selected.length} onClick={() => change([])}>
-        {clientDevice ? "Use network" : "Clear tag"}
-      </Button>
-    </div>
-    {clientDevice || multiple ? <div className="flex flex-wrap gap-2">
+  const names = useProfileNames();
+  return clientDevice || multiple ? <div className="flex flex-wrap gap-2">
       {groups.map(g => <label key={g.id} className="flex min-w-0 items-center gap-2 rounded-md border px-3 py-2 text-small has-checked:border-primary/50 has-checked:bg-accent/40">
         <input type="checkbox" className="size-4 shrink-0 accent-primary" checked={selected.includes(g.id)}
           onChange={e => change(e.target.checked ? [...selected, g.id] : selected.filter(id => id !== g.id))} />
         <SafeText>{g.name || g.id}</SafeText>
         <ProfilePill id={g.profile} />
       </label>)}
-    </div> : <Field label="Profile tag">
+    </div> : <Field label="Device tag">
       {control => <IdSelect {...control} nullable noneLabel="No mapped tag" value={selected[0]} onChange={id => change(id ? [id] : [])}
-        options={groups.map(g => ({ value: g.id, label: (g.name || g.id) + " · " + g.profile }))} />}
-    </Field>}
-  </>;
+        options={groups.map(g => ({ value: g.id, label: (g.name || g.id) + " · " + (names.get(g.profile) || g.profile) }))} />}
+    </Field>;
 }

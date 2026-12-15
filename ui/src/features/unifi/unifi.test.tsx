@@ -80,6 +80,7 @@ describe("UniFi assignments", () => {
     await user.click(await screen.findByRole("button", { name: client.name }, T));
     expect(await screen.findByRole("region", { name: client.name })).toBeVisible();
     expect(router.state.location.search).toMatchObject({ edge: scope.edge, q: "192.0.2.44" });
+    expect(router.state.location.href).toBe(`/client-devices/${scope.edge}/${client.mac}?edge=${scope.edge}&q=192.0.2.44`);
   });
 
   it("discards a draft when a replacement controller reuses the client and site", async () => {
@@ -155,7 +156,7 @@ describe("UniFi assignments", () => {
     renderApp("/networks");
     await user.click(await screen.findByRole("button", { name: network.name }, T));
     const editor = within(await screen.findByRole("region", { name: network.name }));
-    await user.click(editor.getByRole("combobox", { name: "DNS profile" }));
+    await user.click(editor.getByRole("combobox", { name: "Profile" }));
     await user.click(await screen.findByRole("option", { name: "Default" }));
     await user.click(editor.getByRole("button", { name: "Preview assignment" }));
     expect(await editor.findByText(/assignment has changed/)).toBeVisible();
@@ -173,13 +174,13 @@ describe("UniFi assignments", () => {
     await user.click(await screen.findByRole("button", { name: network.name }, T));
     const editor = within(await screen.findByRole("region", { name: network.name }));
     expect(editor.queryByRole("button", { name: "Save assignment" })).toBeNull();
-    await user.click(editor.getByRole("combobox", { name: "DNS profile" }));
+    await user.click(editor.getByRole("combobox", { name: "Profile" }));
     await user.click(await screen.findByRole("option", { name: "Default" }));
     await user.click(editor.getByRole("button", { name: "Preview assignment" }));
     expect(await editor.findByText("Lab guest")).toBeVisible();
     expect(calls.find((c) => c.path === "/unifi/preview")?.body).toMatchObject({ upsert: [{ edge: scope.edge, kind: "network", object: network.id, profile: "default" }] });
     await waitFor(() => expect(editor.getByRole("button", { name: "Save assignment" })).toBeEnabled());
-    await user.click(editor.getByRole("combobox", { name: "DNS profile" }));
+    await user.click(editor.getByRole("combobox", { name: "Profile" }));
     await user.click(await screen.findByRole("option", { name: "Blocked" }));
     await waitFor(() => expect(editor.queryByRole("button", { name: "Save assignment" })).toBeNull());
     expect(calls.some((c) => c.method !== "GET" && c.path.startsWith("/unifi/bindings"))).toBe(false);

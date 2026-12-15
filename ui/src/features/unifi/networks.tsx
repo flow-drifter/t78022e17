@@ -167,7 +167,7 @@ function BindingEditor({ row }: { row: Row }) {
   return (
     <div className="space-y-4">
       <p className="text-caption text-muted-foreground">UniFi object ID · <SafeText mono>{row.id}</SafeText></p>
-      <Field className="max-w-none sm:grid-cols-[1fr_minmax(12rem,35%)] sm:items-center sm:gap-x-6 sm:[&>div]:block sm:[&_p]:mt-1" label="DNS profile"
+      <Field className="max-w-none sm:grid-cols-[1fr_minmax(12rem,35%)] sm:items-center sm:gap-x-6 sm:[&>div]:block sm:[&_p]:mt-1" label="Profile"
         help={kind === "network" && (profile ? "Used for ordinary DNS and requests that name this profile." : "Only clients with an explicit profile group can use DNS here.")}>
         {(control) => <IdSelect {...control} nullable={!extras.length} noneLabel={kind === "network" ? "Blocked" : "Unmapped"}
           value={profile} options={options} onChange={setProfile} />}

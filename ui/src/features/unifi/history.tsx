@@ -3,7 +3,6 @@ import { useQuery } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
 import { useControllerStatus } from "@/api/queries";
 import { Button } from "@/components/ui/button";
-import { inventoryKey } from "./search";
 import { locationOf, reportQuery, useNames } from "./reports";
 import type { DeviceContext } from "@/api/schema";
 import { Facts, Panel } from "@/components/patterns/page";
@@ -48,8 +47,8 @@ function LatestLocation({ context: c }: Readonly<{ context: DeviceContext }>) {
     <p className="text-caption text-muted-foreground">
       {online === false && "Offline · "}Inventory {site.freshness} · {formatTime(found.last_seen || site.observed_at)}
     </p>
-    <Link className="text-primary underline underline-offset-2" to={c.device ? "/unifi-devices" : "/client-devices"}
-      search={{ edge: c.edge, record: inventoryKey(c.edge, found.mac) }}>
+    <Link className="text-primary underline underline-offset-2" to={c.device ? "/unifi-devices/$edgeId/$mac" : "/client-devices/$edgeId/$mac"}
+      params={{ edgeId: c.edge, mac: found.mac }} search={{ edge: c.edge }}>
       <SafeText>{found.name || found.mac}</SafeText>
     </Link>
   </>;

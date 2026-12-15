@@ -12,12 +12,25 @@ const colours = [
   "bg-ok-surface text-ok-foreground border-ok/20",
 ];
 
-export function ProfilePill({ id, name }: Readonly<{ id?: string | null; name?: string }>) {
-  // A visual key only. Keep it consistent across edges and when the list is filtered.
-  const colour = id ? colours[Array.from(id).reduce((sum, ch) => (sum * 37 + ch.charCodeAt(0)) >>> 0, 0) % colours.length]
+/**
+ * A profile's colour: a visual key only, derived from its ID so it is the same on every page and
+ * edge (the Profiles list shows it beside each profile). No profile is grey.
+ */
+export function profileColour(id?: string | null) {
+  return id ? colours[Array.from(id).reduce((sum, ch) => (sum * 37 + ch.charCodeAt(0)) >>> 0, 0) % colours.length]
     : "bg-muted text-muted-foreground";
-  return <span className={cn("inline-flex max-w-full rounded border px-2 py-0.5 text-caption font-semibold wrap-anywhere", colour)}>
-    <SafeText>{name || id || "Blocked"}</SafeText>
+}
+
+/** Profile names by ID, for showing a profile a report names by ID. */
+export function useProfileNames(): Map<string, string> {
+  const profiles = useEntities("profiles");
+  return new Map(profiles.data?.flatMap(p => p.id && p.name ? [[p.id, p.name]] : []));
+}
+
+export function ProfilePill({ id, name }: Readonly<{ id?: string | null; name?: string }>) {
+  const names = useProfileNames();
+  return <span className={cn("inline-flex max-w-full rounded border px-2 py-0.5 text-caption font-semibold wrap-anywhere", profileColour(id))}>
+    <SafeText>{name || (id && names.get(id)) || id || "Blocked"}</SafeText>
   </span>;
 }
 
@@ -58,7 +71,7 @@ function EntryRow({ row, open, names }: Readonly<{ row: Entry; open: (key: strin
       </div>
     </td>
     <td className="py-3 pl-2 pr-7 sm:pr-2 max-sm:row-span-2 max-sm:self-center">
-      <ProfilePill id={row.profile} name={row.profile ? names.get(row.profile) : row.fallback} />
+      <ProfilePill id={row.profile} name={row.profile ? undefined : row.fallback} />
       {!!row.more?.length && <div className="mt-0.5 text-caption text-muted-foreground">+ <SafeText>{row.more.map(id => names.get(id) || id).join(", ")}</SafeText> via DoH / DoT</div>}
       {row.warning && <div className="text-caption text-attention-foreground">{row.warning}</div>}
       <ChevronRightIcon aria-hidden className="pointer-events-none absolute right-2 top-1/2 size-4 -translate-y-1/2 text-muted-foreground sm:right-4" />
@@ -73,8 +86,7 @@ export function AssignmentList({ label, noun, column, entries, open, empty, limi
   label: string; noun: string; column: string; entries: (Entry | Item)[]; limit?: number; open: (key: string) => void; empty: ReactNode;
 }>) {
   const [sort, setSort] = useState(0);
-  const profiles = useEntities("profiles");
-  const names = new Map(profiles.data?.map(p => [p.id ?? "", p.name || p.id || ""]));
+  const names = useProfileNames();
   const groups = new Map<string, (Entry | Item)[]>();
   for (const item of entries) {
     const group = groups.get(item.edge);
@@ -101,7 +113,7 @@ export function AssignmentList({ label, noun, column, entries, open, empty, limi
               {noun}<SortIcon className="size-3.5" aria-hidden />
             </button>
           </th>
-          <th className="pl-2 font-semibold sm:w-[32%]">DNS profile</th>
+          <th className="pl-2 font-semibold sm:w-[32%]">Profile</th>
           <th className="hidden pl-2 font-semibold sm:table-cell">{column}</th>
         </tr>
       </thead>
