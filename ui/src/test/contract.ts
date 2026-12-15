@@ -578,7 +578,7 @@ export function eventViolations(frame: unknown): string[] {
  * Successful answers a mock must give in core's shape (the document's response schema), where the
  * UI reads what the recovery reports (decision record 0240).
  */
-const CHECKED_ANSWERS: Record<string, string> = { "POST /instance/recovery": "Operation", "GET /instance/recovery": "RecoveryView" };
+const CHECKED_ANSWERS: Record<string, string> = { "GET /instance/recovery": "RecoveryView" };
 
 /** Each alert kind's area as core's catalogue states it (`GET alert-kinds`, captured from core 5ef64b0). */
 const KIND_AREA = new Map((alertKinds as { kind: string; area: string }[]).map((k) => [k.kind, k.area]));

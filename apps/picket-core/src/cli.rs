@@ -119,11 +119,12 @@ pub enum Cmd {
     },
     /// Validate a backup and accept it to replace the instance, offline (core stopped): the next
     /// `picket-core run` installs it, keeping the state it replaces for 7 days (decision record
-    /// 0240). Exits 1 when the backup is refused or 78 when this release is blocked.
+    /// 0240). Run as the service user. Exits 1 when the backup is refused, 75 while core is
+    /// running, or 78 when the release is unsupported/blocked or an install was interrupted.
     Recover {
         #[command(flatten)]
         dir: DataDir,
-        /// The backup file (`picket-core backup`, or Settings → Backup in the UI).
+        /// The backup file (`picket-core backup`, or Settings → Backup and recovery in the UI).
         #[arg(long)]
         archive: PathBuf,
     },
@@ -331,18 +332,13 @@ fn dispatch_with_modules(cli: Cli, modules: crate::modules::Catalogues) -> Resul
 /// How long a stopping run waits for its tasks and blocking jobs.
 const RUNTIME_SHUTDOWN: std::time::Duration = std::time::Duration::from_secs(10);
 
-pub(crate) fn run_service(
-    service: impl Future<Output = Result<crate::run::Stopped, ExitError>>,
-) -> Result<(), ExitError> {
+pub(crate) fn run_service(service: impl Future<Output = Result<(), ExitError>>) -> Result<(), ExitError> {
     let rt = runtime()?;
     // A failed trial also needs a bounded shutdown so the supervisor can
     // restart core for rollback, even if a blocking job never returns.
     let stopped = rt.block_on(service);
     rt.shutdown_timeout(RUNTIME_SHUTDOWN);
-    match stopped? {
-        crate::run::Stopped::Signal => Ok(()),
-        crate::run::Stopped::Restart => Err(crate::run::reexec()),
-    }
+    stopped
 }
 
 fn runtime() -> Result<tokio::runtime::Runtime, ExitError> {
@@ -659,8 +655,9 @@ fn recover(data_dir: &Path, archive: &Path, modules: &crate::modules::Catalogues
         .len();
     // Recorded once its validation ends: a recover that stops midway leaves only its candidate,
     // which the next start removes, and nothing for that start to resume.
-    let mut op = crate::recovery::Operation::new(crate::recovery::new_id(), "cli", size);
-    let out = crate::recovery::candidate_dir(data_dir, &op.id);
+    let received_at = crate::clock::host_now_ts();
+    let id = crate::recovery::new_id();
+    let out = crate::recovery::candidate_dir(data_dir, &id);
     let margins = (crate::recovery::DISK_MARGIN_FLOOR, crate::recovery::DISK_MARGIN);
     let mut room = |more: u64| -> Result<(), crate::recovery::archive::Refusal> {
         let m = crate::recovery::margin_for(more, margins);
@@ -671,8 +668,9 @@ fn recover(data_dir: &Path, archive: &Path, modules: &crate::modules::Catalogues
         }
     };
     let r = crate::recovery::candidate::validate(archive, &out, &Default::default(), modules, &mut room);
-    let accepted = match r {
+    let (mut op, accepted) = match r {
         Ok(m) => {
+            let mut op = crate::recovery::Operation::new(id, "cli", crate::recovery::Phase::Accepted, size);
             op.backup = Some(crate::recovery::BackupInfo {
                 created_at: m.created_at,
                 core_version: m.core_version,
@@ -681,23 +679,21 @@ fn recover(data_dir: &Path, archive: &Path, modules: &crate::modules::Catalogues
                 files: m.entries,
                 bytes: m.bytes,
             });
-            op.accepted_at = Some(crate::clock::host_now_ts());
-            op.phase = crate::recovery::Phase::Accepted;
-            true
+            op.accepted_at = Some(op.updated_at.clone());
+            (op, true)
         }
         Err(e) => {
+            let mut op = crate::recovery::Operation::new(id, "cli", crate::recovery::Phase::Rejected, size);
             op.error = Some(e.to_string());
-            op.phase = crate::recovery::Phase::Rejected;
-            op.finished_at = Some(crate::clock::host_now_ts());
             #[expect(
                 clippy::let_underscore_must_use,
                 reason = "best-effort removal of a refused candidate"
             )]
             let _ = crate::recovery::remove_any(&out);
-            false
+            (op, false)
         }
     };
-    op.updated_at = crate::clock::host_now_ts();
+    op.received_at = received_at;
     st.current = Some(op.clone());
     st.settle();
     crate::recovery::write_state(data_dir, &st).map_err(fail)?;
@@ -706,7 +702,7 @@ fn recover(data_dir: &Path, archive: &Path, modules: &crate::modules::Catalogues
     if accepted {
         println!(
             "Accepted the backup of instance {} taken {}. The next start of core installs it \
-             (systemctl restart picket-core, or picket-core run) and keeps the state it replaces for 7 days.",
+             (systemctl start picket-core, or picket-core run) and keeps the state it replaces for 7 days.",
             op.backup.as_ref().map_or("?", |b| b.instance_id.as_str()),
             op.backup.as_ref().map_or("?", |b| b.created_at.as_str()),
         );

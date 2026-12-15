@@ -1,6 +1,6 @@
-//! An instance backup (decision record 0240): a `POST instance/recovery` body is untrusted. It is
-//! unpacked as a recovery's validation unpacks it, within small bounds. Never panics on any
-//! input; whatever it unpacks, refused or not, stays under the candidate's `data/` as regular
+//! An instance backup (decision record 0240): `picket-core recover` unpacks backup archives
+//! through `archive::unpack`. Fuzzing exercises unpacking within small bounds: never panics on
+//! any input; whatever it unpacks, refused or not, stays under the candidate's `data/` as regular
 //! files, each named by a path a backup holds.
 #![no_main]
 

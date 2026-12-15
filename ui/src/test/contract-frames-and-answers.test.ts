@@ -79,10 +79,12 @@ describe("the contract models core's events and answers (unit)", () => {
     // The fake socket notes a frame core wouldn't send.
     (globalThis.WebSocket as unknown as { prototype: FakeSocket }).prototype.emit.call({ onmessage: null }, { ...rotated, data: noPrevious });
     expect(takeViolations()).toEqual([expect.stringMatching(/event lanca: matches no variant/)]);
-    const op = { id: "r-0123456789abcdef", phase: "validating", source: "upload", archive_bytes: 7, received_at: "2026-11-24T00:00:00Z", updated_at: "2026-11-24T00:00:00Z" };
-    expect(answerViolations("POST", "/instance/recovery", 202, op)).toEqual([]);
+    const op = { id: "r-0123456789abcdef", phase: "completed", source: "cli", archive_bytes: 7, received_at: "2026-11-24T00:00:00Z", updated_at: "2026-11-24T00:00:00Z" };
+    expect(answerViolations("GET", "/instance/recovery", 200, { current: null, recent: [op], dataset: "d-0000000000000001" })).toEqual([]);
     const { phase: _phase, ...noPhase } = op;
-    expect(answerViolations("POST", "/instance/recovery", 202, noPhase)).toEqual([expect.stringMatching(/answer\.phase: required/)]);
-    expect(answerViolations("POST", "/instance/recovery", 409, { error: { code: "busy", message: "" } })).toEqual([]);
+    expect(answerViolations("GET", "/instance/recovery", 200, { current: null, recent: [noPhase], dataset: "d-0000000000000001" })).toEqual([
+      expect.stringMatching(/answer\.recent\[0\]\.phase: required/),
+    ]);
+    expect(answerViolations("GET", "/instance/recovery", 503, { error: { code: "unavailable", message: "" } })).toEqual([]);
   });
 });

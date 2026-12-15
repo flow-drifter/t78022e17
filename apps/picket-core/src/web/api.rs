@@ -1249,7 +1249,7 @@ async fn put_settings(
     }))
 }
 
-/// A backup file's schema (`instance/backup`, `instance/recovery`).
+/// A backup file's schema (`instance/backup`).
 fn backup_file_schema(c: &mut super::openapi::Components) -> serde_json::Value {
     c.define("BackupFile", |_| {
         serde_json::json!({
@@ -1766,30 +1766,11 @@ pub fn routes() -> Routes {
             Op::get(
                 "/instance/recovery",
                 "getRecovery",
-                "The instance recovery under way, if any, and the last ones (decision record 0240)",
+                "Recent instance recoveries and core upgrades (decision record 0240)",
                 "settings",
             )
             .ok::<crate::recovery::api::RecoveryView>(),
             crate::recovery::api::get_recovery,
-        )
-        .route_with(
-            Op::post(
-                "/instance/recovery",
-                "startRecovery",
-                "Recover the instance from a backup (decision record 0240): the file is stored and validated in the background; once accepted, core restarts, installs it, and keeps the state it replaced for 7 days. Answered once the file is stored (202), with the operation to follow in GET instance/recovery. 409 while another upload or recovery runs; 413 past the bound; 408 when the upload stalls (60 s idle, 4 h in all); 415 for another media type; 507 without room on the data disk",
-                "settings",
-            )
-            .body_raw(crate::recovery::api::MEDIA, backup_file_schema)
-            .ok::<crate::recovery::Operation>()
-            .status("202")
-            .err("408", "The upload sent nothing for 60 s.")
-            .err("409", "Another upload or recovery runs (`busy`, `recovery_running`).")
-            .err("413", "The file is larger than a backup this release recovers.")
-            .err("415", "Another media type than application/zstd or application/octet-stream.")
-            .err("507", "The data disk has too little free space for the file."),
-            crate::recovery::api::post_recovery,
-            // The upload streams into recovery/uploads/ with its own bound.
-            |m| m.layer(axum::extract::DefaultBodyLimit::disable()),
         )
         .route(
             Op::get("/settings", "getSettings", "All settings", "settings").ok::<SettingsView>(),

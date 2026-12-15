@@ -392,10 +392,6 @@ pub async fn start_with(
         data_dir = %data_dir.display(),
         "picket-core started"
     );
-    if let Some(id) = state.recovery.at_start.validate.clone() {
-        tracing::info!(operation = %id, "validating the backup a stop interrupted");
-        crate::recovery::api::spawn_validation(state.clone(), id);
-    }
     Ok((state, started))
 }
 
@@ -666,18 +662,8 @@ fn raise_open_files_limit() {
     }
 }
 
-/// How a run ended ([`run_with_modules`]).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Stopped {
-    /// SIGTERM or SIGINT.
-    Signal,
-    /// A planned restart (an instance recovery, decision record 0240): once the runtime has shut
-    /// down, the process re-executes itself in place ([`reexec`]).
-    Restart,
-}
-
 /// Runs until SIGTERM or SIGINT. `any_port`: see [`StartOptions::any_port`].
-pub async fn run(data_dir: PathBuf, any_port: bool) -> Result<Stopped, ExitError> {
+pub async fn run(data_dir: PathBuf, any_port: bool) -> Result<(), ExitError> {
     run_with_modules(data_dir, any_port, Default::default()).await
 }
 
@@ -685,7 +671,7 @@ pub async fn run_with_modules(
     data_dir: PathBuf,
     any_port: bool,
     modules: crate::modules::Catalogues,
-) -> Result<Stopped, ExitError> {
+) -> Result<(), ExitError> {
     raise_open_files_limit();
     let shutdown = CancellationToken::new();
     let opts = StartOptions {
@@ -693,37 +679,12 @@ pub async fn run_with_modules(
         modules,
         ..StartOptions::default()
     };
-    let (state, _info) = start_with(&data_dir, shutdown.clone(), opts).await?;
-    let restart = tokio::select! {
-        () = wait_for_signal() => false,
-        () = state.recovery.restart.requested() => true,
-    };
-    tracing::info!(restart, "stopping");
+    let (_state, _info) = start_with(&data_dir, shutdown.clone(), opts).await?;
+    wait_for_signal().await;
+    tracing::info!("stopping");
     shutdown.cancel();
     tokio::time::sleep(Duration::from_millis(200)).await;
-    Ok(if restart {
-        Stopped::Restart
-    } else {
-        Stopped::Signal
-    })
-}
-
-/// A planned restart, once the runtime has shut down: the process re-executes itself in place,
-/// so no thread, task or open file of this one outlives it and the supervisor never sees core
-/// stop. Returns only when that fails, with the error to exit 1 with: the unit's
-/// `Restart=on-failure` (and the container's restart policy) start core again.
-pub fn reexec() -> ExitError {
-    use std::os::unix::process::CommandExt;
-    let exe = match std::env::current_exe() {
-        Ok(e) => e,
-        Err(e) => return failed(format!("cannot restart: current_exe: {e}")),
-    };
-    let err = std::process::Command::new(exe)
-        .args(std::env::args_os().skip(1))
-        .exec();
-    failed(format!(
-        "cannot restart in place ({err}); exiting so the supervisor starts core again"
-    ))
+    Ok(())
 }
 
 async fn wait_for_signal() {

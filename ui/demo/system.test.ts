@@ -29,11 +29,10 @@ describe("the demo Secrets endpoint", () => {
     expect(request("GET", "/secrets").body).toMatchObject({ items: seeded });
   });
 
-  it("shows no recovery, and refuses a backup and a recovery it can't make", () => {
+  it("shows no recovery and refuses a backup it can't make", () => {
     const request = demo();
-    expect(request("GET", "/instance/recovery")).toMatchObject({ status: 200, body: { current: null, recent: [], restarting: false } });
+    expect(request("GET", "/instance/recovery")).toMatchObject({ status: 200, body: { current: null, recent: [] } });
     expect(request("GET", "/instance/backup").status).toBe(403);
-    expect(request("POST", "/instance/recovery", "a backup").status).toBe(403);
   });
 });
 

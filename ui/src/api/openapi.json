@@ -13523,7 +13523,7 @@
             "type": "string"
           },
           "source": {
-            "description": "`upload` (the UI API), `cli` (offline recovery), or `upgrade` (a new core release).",
+            "description": "`cli` (offline recovery) or `upgrade` (a new core release).",
             "type": "string"
           },
           "updated_at": {
@@ -14076,18 +14076,13 @@
         "description": "Where a recovery operation stands (decision record 0240).",
         "oneOf": [
           {
-            "const": "validating",
-            "description": "The archive is stored; its validation runs (again after a restart).",
-            "type": "string"
-          },
-          {
             "const": "rejected",
             "description": "The archive was refused; nothing changed. Final.",
             "type": "string"
           },
           {
             "const": "accepted",
-            "description": "The candidate passed every check; core restarts to install it.",
+            "description": "The candidate passed every check; the next start of core installs it.",
             "type": "string"
           },
           {
@@ -17071,7 +17066,7 @@
         "type": "object"
       },
       "RecoveryView": {
-        "description": "`GET instance/recovery`: the recovery under way, if any, and the last ones.",
+        "description": "`GET instance/recovery`: the recovery or upgrade under way, if any, and the last ones.",
         "properties": {
           "current": {
             "anyOf": [
@@ -17082,7 +17077,7 @@
                 "type": "null"
               }
             ],
-            "description": "The operation under way (`validating` or `accepted`; the others only last while core\nisn't serving)."
+            "description": "The operation under way, if any (only while startup has not yet confirmed an install)."
           },
           "dataset": {
             "description": "The dataset this core serves: a new one after each recovery.",
@@ -17094,15 +17089,10 @@
               "$ref": "#/components/schemas/Operation"
             },
             "type": "array"
-          },
-          "restarting": {
-            "description": "Core is about to restart to install `current`.",
-            "type": "boolean"
           }
         },
         "required": [
           "recent",
-          "restarting",
           "dataset"
         ],
         "type": "object"
@@ -31131,125 +31121,7 @@
             "description": "Error"
           }
         },
-        "summary": "The instance recovery under way, if any, and the last ones (decision record 0240)",
-        "tags": [
-          "settings"
-        ]
-      },
-      "post": {
-        "operationId": "startRecovery",
-        "parameters": [
-          {
-            "$ref": "#/components/parameters/UiMutationHeader"
-          },
-          {
-            "$ref": "#/components/parameters/DatasetHeader"
-          }
-        ],
-        "requestBody": {
-          "content": {
-            "application/octet-stream": {
-              "schema": {
-                "$ref": "#/components/schemas/BackupFile"
-              }
-            },
-            "application/zstd": {
-              "schema": {
-                "$ref": "#/components/schemas/BackupFile"
-              }
-            }
-          },
-          "required": true
-        },
-        "responses": {
-          "202": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Operation"
-                }
-              }
-            },
-            "description": "Success"
-          },
-          "401": {
-            "$ref": "#/components/responses/Unauthenticated"
-          },
-          "408": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            },
-            "description": "The upload sent nothing for 60 s."
-          },
-          "409": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            },
-            "description": "Another upload or recovery runs (`busy`, `recovery_running`). `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again."
-          },
-          "413": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            },
-            "description": "The file is larger than a backup this release recovers."
-          },
-          "415": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            },
-            "description": "Another media type than application/zstd or application/octet-stream."
-          },
-          "503": {
-            "$ref": "#/components/responses/Starting"
-          },
-          "507": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            },
-            "description": "The data disk has too little free space for the file."
-          },
-          "default": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            },
-            "description": "Error"
-          }
-        },
-        "security": [
-          {
-            "session": [],
-            "ui": []
-          },
-          {
-            "sessionPlain": [],
-            "ui": []
-          }
-        ],
-        "summary": "Recover the instance from a backup (decision record 0240): the file is stored and validated in the background; once accepted, core restarts, installs it, and keeps the state it replaced for 7 days. Answered once the file is stored (202), with the operation to follow in GET instance/recovery. 409 while another upload or recovery runs; 413 past the bound; 408 when the upload stalls (60 s idle, 4 h in all); 415 for another media type; 507 without room on the data disk",
+        "summary": "Recent instance recoveries and core upgrades (decision record 0240)",
         "tags": [
           "settings"
         ]

@@ -1,8 +1,8 @@
 // The demo's System area (DESIGN §10, area 5): what Overview, Status, Settings, Secrets, History
 // and the password form read and save, in core's shapes. Settings are kept per stored key the way
 // core keeps them; secrets can be stored and deleted, and a delete is refused while a provider
-// names the secret; the password can be changed. A backup and a recovery are refused: the demo
-// has no instance to back up, and a recovery would replace its data and restart core.
+// names the secret; the password can be changed. A backup is refused: the demo has no instance
+// to back up, and recovery history is empty.
 // Charts of core's own resources get plausible values, so limits and headroom have something to
 // show. Nothing here pretends a change it does not make: what it cannot do is refused.
 import { edgeRetentionH } from "../src/test/local-core";
@@ -428,7 +428,7 @@ export function withSystem(inner: Inner): Inner {
       // No recovery ever ran here (decision record 0240); a backup is refused.
       if (path === "/instance/recovery") {
         const dataset = (s.fixtures["/identity"] as { dataset?: string } | undefined)?.dataset ?? "d-0000000000000001";
-        return ok({ current: null, recent: [], restarting: false, dataset });
+        return ok({ current: null, recent: [], dataset });
       }
       if (path === "/instance/backup") return refuse(403, "forbidden", "the demo has no instance to back up");
       if (path === "/settings") return settingsView();
@@ -488,10 +488,6 @@ export function withSystem(inner: Inner): Inner {
         st.secrets.splice(at, 1);
         return done;
       }
-    }
-
-    if (method === "POST" && path === "/instance/recovery") {
-      return refuse(403, "forbidden", "the demo doesn't recover an instance: a recovery replaces core's data and restarts it");
     }
 
     if (method === "POST" && path === "/account/password") {
