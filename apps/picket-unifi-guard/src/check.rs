@@ -16,9 +16,7 @@ use crate::config::{
     DEFAULT_STATUS_FILE, GuardConfig, Mode, ProbeTarget, ResolvedUids, iface_pattern_matches,
     lookup_system_user,
 };
-use crate::csp::{
-    DEFAULT_UNIFI_HTTP_CONFIG_DIR, NginxControl, SystemNginx, apply_console_csp_with, verify_console_csp_with,
-};
+use crate::csp::{CspPaths, NginxControl, SystemNginx, apply_console_csp_with, verify_console_csp_with};
 use crate::iptables::{
     TableDump, active_backstop_snat_sources, active_backstop_snat_sources_from_dump, apply_rules,
     detect_local_gateway_ipv4s, verify_applied_rules_with_nat,
@@ -697,13 +695,13 @@ fn check_and_repair_backstop_snat(
 fn check_and_repair_console_csp_with(
     cfg: &GuardConfig,
     repair: bool,
-    http_config_dir: &Path,
+    paths: CspPaths<'_>,
     nginx: &dyn NginxControl,
     rule_failures: &mut Vec<String>,
     repaired: &mut bool,
     repaired_issues: &mut Vec<String>,
 ) {
-    let csp_failures = verify_console_csp_with(&cfg.console_csp, http_config_dir, nginx);
+    let csp_failures = verify_console_csp_with(&cfg.console_csp, paths, nginx);
     if csp_failures.is_empty() {
         return;
     }
@@ -719,9 +717,9 @@ fn check_and_repair_console_csp_with(
     for issue in &csp_failures {
         eprintln!("  drift: {issue}");
     }
-    match apply_console_csp_with(&cfg.console_csp, http_config_dir, nginx, false, true) {
+    match apply_console_csp_with(&cfg.console_csp, paths, nginx, false, true) {
         Ok(_) => {
-            let after = verify_console_csp_with(&cfg.console_csp, http_config_dir, nginx);
+            let after = verify_console_csp_with(&cfg.console_csp, paths, nginx);
             if after.is_empty() {
                 *repaired = true;
                 repaired_issues.extend(csp_failures);
@@ -746,7 +744,7 @@ fn check_and_repair_console_csp(
     check_and_repair_console_csp_with(
         cfg,
         repair,
-        Path::new(DEFAULT_UNIFI_HTTP_CONFIG_DIR),
+        CspPaths::default(),
         &nginx,
         rule_failures,
         repaired,
@@ -1016,6 +1014,11 @@ default via fe80::1 dev eth4 table 201 proto ra metric 1024
         }
 
         let tmp = tempfile::tempdir().unwrap();
+        let paths = CspPaths {
+            http_config_dir: tmp.path(),
+            vendor_http_dir: None,
+            network_images_dir: None,
+        };
         let cfg = crate::config::parse_config_str("{}").unwrap();
         let nginx = MockNginx;
 
@@ -1026,7 +1029,7 @@ default via fe80::1 dev eth4 table 201 proto ra metric 1024
         check_and_repair_console_csp_with(
             &cfg,
             false,
-            tmp.path(),
+            paths,
             &nginx,
             &mut failures,
             &mut repaired,
@@ -1040,7 +1043,7 @@ default via fe80::1 dev eth4 table 201 proto ra metric 1024
         check_and_repair_console_csp_with(
             &cfg,
             true,
-            tmp.path(),
+            paths,
             &nginx,
             &mut failures,
             &mut repaired,
@@ -1056,7 +1059,7 @@ default via fe80::1 dev eth4 table 201 proto ra metric 1024
         check_and_repair_console_csp_with(
             &cfg,
             true,
-            tmp.path(),
+            paths,
             &nginx,
             &mut failures,
             &mut repaired,
