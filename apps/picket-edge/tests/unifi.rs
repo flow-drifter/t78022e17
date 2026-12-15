@@ -311,6 +311,7 @@ async fn writes_change_only_what_they_name_and_are_read_back() {
                 mac: "aa:bb:cc:00:00:02".into(),
                 add: vec!["g2".into()],
                 remove: vec!["g1".into()],
+                if_no_record: false,
             },
         ),
         &open,
@@ -420,6 +421,7 @@ async fn writes_change_only_what_they_name_and_are_read_back() {
                 mac: "aa:bb:cc:00:00:02".into(),
                 add: vec!["gone".into()],
                 remove: vec![],
+                if_no_record: false,
             },
         ),
         &open,
@@ -1326,6 +1328,7 @@ async fn memberships_change_only_from_whole_reads() {
                 mac: mac.into(),
                 add: vec!["g2".into()],
                 remove: vec![],
+                if_no_record: false,
             },
         )
     };
@@ -1377,6 +1380,54 @@ async fn memberships_change_only_from_whole_reads() {
     assert_eq!(inv.error.unwrap().code, code::INCOMPATIBLE);
 }
 
+/// A membership left behind is removed only while neither client list has the client, and only
+/// from the group named.
+#[tokio::test]
+async fn a_client_with_a_record_keeps_the_membership_left_behind() {
+    const GONE: &str = "aa:bb:cc:00:00:09";
+    let mut s = site("s1", "default", "admin");
+    for g in &mut s.groups {
+        g["members"].as_array_mut().unwrap().push(GONE.into());
+    }
+    let f = Fixture::start(vec![s], Duration::ZERO).await;
+    let c = client(&f.config());
+    let remove = w(
+        "w1",
+        WriteOp::SetClientGroups {
+            mac: GONE.into(),
+            add: vec![],
+            remove: vec!["g2".into()],
+            if_no_record: true,
+        },
+    );
+    let record = json!({"mac": "AA:BB:CC:00:00:09"});
+    type List = fn(&mut Site) -> &mut Vec<Value>;
+    let lists: [List; 2] = [|s| &mut s.users, |s| &mut s.sta];
+    for list in lists {
+        f.with(|s| list(&mut s.sites[0]).push(record.clone()));
+        let e = write::apply(&c, "default", &remove, &open).await.unwrap_err();
+        assert_eq!(e.code, code::CLIENT_KNOWN);
+        f.with(|s| list(&mut s.sites[0]).pop());
+    }
+    assert!(f.writes_seen().is_empty());
+    let done = write::apply(&c, "default", &remove, &open).await.unwrap();
+    assert!(done.verified, "{done:?}");
+    let groups = f.with(|s| s.sites[0].groups.clone());
+    assert_eq!(
+        groups[0]["members"],
+        json!(["aa:bb:cc:00:00:01", "aa:bb:cc:00:00:02", GONE])
+    );
+    assert_eq!(groups[1]["members"], json!(["aa:bb:cc:00:00:01"]));
+    // Gone from the group already: nothing more is sent.
+    assert!(
+        write::apply(&c, "default", &remove, &open)
+            .await
+            .unwrap()
+            .verified
+    );
+    assert_eq!(f.writes_seen().len(), 1);
+}
+
 /// The gate is asked before each request a write makes: one that closes stops it before the
 /// next.
 #[tokio::test]
@@ -1389,6 +1440,7 @@ async fn a_closed_gate_stops_a_write_between_requests() {
             mac: "aa:bb:cc:00:00:02".into(),
             add: vec!["g2".into()],
             remove: vec!["g1".into()],
+            if_no_record: false,
         },
     );
     let closed = || Err(ControllerError::new(code::NOT_GRANTED, "revoked"));

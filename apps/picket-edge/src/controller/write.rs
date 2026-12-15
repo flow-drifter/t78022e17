@@ -12,6 +12,9 @@
 //!   `accepted` with the error: the read-back and later reads say what took effect.
 //! - A member is never added to a group (or tag) at [`MAX_GROUP_MEMBERS`]: no read could take
 //!   it whole after that.
+//! - A change asked for only while the client has no record (`if_no_record`) reads the saved and
+//!   active client lists right before its requests, and is refused (`client_known`) once either
+//!   lists the client.
 //! - A client's alias is set on its known-client record (`rest/user/<_id>`).
 //! - A group Picket creates is named `Picket:Profile:<profile>`; when one of that name exists
 //!   already, nothing is made: core binds an existing object only on an operator's word.
@@ -48,7 +51,7 @@ pub fn check(w: &ControllerWrite) -> Result<(), ControllerError> {
                 return bad("a name is at most 128 bytes without control characters");
             }
         }
-        WriteOp::SetClientGroups { mac, add, remove } | WriteOp::SetDeviceTags { mac, add, remove } => {
+        WriteOp::SetClientGroups { mac, add, remove, .. } | WriteOp::SetDeviceTags { mac, add, remove } => {
             if !is_mac(mac) {
                 return bad("not a lowercase MAC");
             }
@@ -97,7 +100,7 @@ pub fn confirms(op: &WriteOp, site: &SiteInventory, created: Option<&str>) -> bo
             .iter()
             .find(|c| c.mac == *mac)
             .is_some_and(|c| c.name.as_deref().unwrap_or("") == clean(name)),
-        WriteOp::SetClientGroups { mac, add, remove } => {
+        WriteOp::SetClientGroups { mac, add, remove, .. } => {
             let member = |g: &String| {
                 site.groups
                     .iter()
@@ -186,7 +189,15 @@ pub async fn apply(
 ) -> Result<Done, ControllerError> {
     match &w.op {
         WriteOp::RenameClient { mac, name: alias } => rename(client, gate, name, mac, alias).await,
-        WriteOp::SetClientGroups { mac, add, remove } => {
+        WriteOp::SetClientGroups {
+            mac,
+            add,
+            remove,
+            if_no_record,
+        } => {
+            if *if_no_record {
+                no_record(client, name, mac).await?;
+            }
             client_groups(client, gate, name, mac, add, remove).await
         }
         WriteOp::SetDeviceTags { mac, add, remove } => {
@@ -220,8 +231,30 @@ async fn send(
     Ok(v)
 }
 
+/// Refuses (`client_known`) when the saved or the active client list has `target`.
+async fn no_record(client: &ControllerClient, site: &str, target: &str) -> Result<(), ControllerError> {
+    for list in ["rest/user", "stat/sta"] {
+        let listed = client_list(client, site, list).await?;
+        if listed.iter().any(|c| mac(&c.mac).as_deref() == Some(target)) {
+            return Err(ControllerError::new(
+                code::CLIENT_KNOWN,
+                "the controller has a record of the client again; nothing was changed",
+            ));
+        }
+    }
+    Ok(())
+}
+
 async fn known_clients(client: &ControllerClient, site: &str) -> Result<Vec<WClient>, ControllerError> {
-    let p = legacy(site, "rest/user");
+    client_list(client, site, "rest/user").await
+}
+
+async fn client_list(
+    client: &ControllerClient,
+    site: &str,
+    list: &str,
+) -> Result<Vec<WClient>, ControllerError> {
+    let p = legacy(site, list);
     client
         .get::<Legacy<WClient>>(&p, MAX_LIST_BYTES)
         .await?
@@ -559,6 +592,7 @@ mod tests {
             mac: "aa:bb:cc:dd:ee:01".into(),
             add: vec!["g1".into()],
             remove: vec![],
+            if_no_record: false,
         });
         assert!(check(&ok).is_ok());
         for bad in [
@@ -566,11 +600,13 @@ mod tests {
                 mac: "AA:bb:cc:dd:ee:01".into(),
                 add: vec!["g1".into()],
                 remove: vec![],
+                if_no_record: false,
             },
             WriteOp::SetClientGroups {
                 mac: "aa:bb:cc:dd:ee:01".into(),
                 add: vec!["g1".into()],
                 remove: vec!["g1".into()],
+                if_no_record: false,
             },
             WriteOp::SetDeviceTags {
                 mac: "aa:bb:cc:dd:ee:01".into(),

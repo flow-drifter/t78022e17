@@ -590,6 +590,7 @@ fn reads_show_writes() {
         mac: mac(2),
         add: vec!["g-kids".into()],
         remove: vec!["g-unrelated".into()],
+        if_no_record: false,
     };
     inv.groups[1].members.push(mac(2));
     assert!(!store::shows(&inv, &join, None));

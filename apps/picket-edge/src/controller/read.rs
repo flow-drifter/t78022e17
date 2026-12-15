@@ -416,6 +416,7 @@ pub fn assemble(l: SiteLists) -> Result<(SiteInventory, bool), ControllerError> 
         // A member listed only by its group (no client record) is still a member.
         let e = clients.entry(m.clone()).or_insert_with(|| ClientInfo {
             mac: m.clone(),
+            group_only: true,
             ..Default::default()
         });
         e.groups = gs.iter().cloned().collect();
@@ -783,6 +784,12 @@ mod tests {
             clients,
             [Some("known-1"), Some("active-2"), None, None],
             "the known record's id first; none that is unusable, or for a member only its group lists"
+        );
+        let group_only: Vec<_> = site.clients.iter().map(|c| c.group_only).collect();
+        assert_eq!(
+            group_only,
+            [false, false, false, true],
+            "a record without a usable id is still a record"
         );
         let devices: Vec<_> = site.devices.iter().map(|d| d.id.as_deref()).collect();
         assert_eq!(devices, [Some("device-1"), None, None]);

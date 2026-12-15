@@ -153,6 +153,7 @@ pub struct ControllerError {
     /// `truncated` (a list over its bound), `no_secret` (the API key isn't available),
     /// `multi_site_unsupported` (the controller lists more than one site),
     /// `not_granted`, `read_only`, `invalid`, `mismatch` (a write's read-back differs),
+    /// `client_known` (a write for a client without a record found one),
     /// `http_<status>`.
     pub code: String,
     /// Short text, never a secret.
@@ -287,7 +288,7 @@ pub struct ClientInfo {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub icon: Option<String>,
     /// The controller's `_id` of its record, which addresses its page; `None` when the controller
-    /// gave none (a member only its group lists). Everything else keys by MAC.
+    /// gave none. Everything else keys by MAC.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub id: Option<String>,
     /// Lowercase `aa:bb:cc:dd:ee:ff`.
@@ -308,6 +309,11 @@ pub struct ClientInfo {
     pub last_seen: Option<i64>,
     /// Ids of the client groups it is a member of (all of them, mapped or not).
     pub groups: Vec<String>,
+    /// Only its groups list it: it is in neither the saved nor the active client list. Its groups
+    /// still give it their profiles. `GET unifi/clients` leaves these out, so its schema does too.
+    #[schemars(skip)]
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub group_only: bool,
     pub uplink: Uplink,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub oui: Option<String>,
@@ -464,6 +470,11 @@ pub enum WriteOp {
         add: Vec<String>,
         #[serde(default)]
         remove: Vec<String>,
+        /// Make the change only while the controller has no saved or active record of the client
+        /// (`client_known` otherwise): the removal of a membership left behind. It may name groups
+        /// bound to no profile, and adds none.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        if_no_record: bool,
     },
     /// Add the device to and remove it from device tags, leaving its other tags.
     SetDeviceTags {
@@ -1357,6 +1368,7 @@ mod tests {
                 mac: "aa:bb:cc:dd:ee:01".into(),
                 add: vec!["g1".into()],
                 remove: vec![],
+                if_no_record: false,
             },
         };
         let v = serde_json::to_value(&w).unwrap();

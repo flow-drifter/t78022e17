@@ -23,6 +23,8 @@ pub mod code {
     pub const NOT_GRANTED: &str = "not_granted";
     pub const READ_ONLY: &str = "read_only";
     pub const MISMATCH: &str = "mismatch";
+    /// The controller has a record of a client the write needed it to have none of.
+    pub const CLIENT_KNOWN: &str = "client_known";
     /// A write that may or may not have reached the controller before the edge stopped.
     pub const INTERRUPTED: &str = "interrupted";
     /// Core didn't answer to confirm its grant right before a write: nothing was sent.

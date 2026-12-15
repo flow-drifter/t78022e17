@@ -585,6 +585,18 @@ pub fn snapshot_site(c: &Connection, edge: &str) -> rusqlite::Result<Option<Stri
     .optional()
 }
 
+/// The lists of `edge`'s snapshot.
+pub fn snapshot_inventory(c: &Connection, edge: &str) -> rusqlite::Result<Option<SiteInventory>> {
+    let body: Option<String> = c
+        .query_row(
+            "SELECT body_json FROM unifi_sites WHERE edge_id = ?1",
+            [edge],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(body.and_then(|b| serde_json::from_str(&b).ok()))
+}
+
 /// Stores `s` as `edge`'s snapshot.
 pub fn put_site(
     tx: &Transaction<'_>,
@@ -741,11 +753,15 @@ fn listed_sql(cutoff: &str) -> String {
 }
 
 /// The writes `edge` is asked to make now. A membership change whose groups or tags lost their
-/// last binding since it was asked for isn't: Picket changes only the memberships it maps.
+/// last binding since it was asked for isn't: Picket changes only the memberships it maps, and
+/// those of a client without a record (`if_no_record`).
 pub fn listed_writes(c: &Connection, edge: &str, now: Timestamp) -> rusqlite::Result<Vec<ControllerWrite>> {
     let bindings = bindings(c, None)?;
     let mapped = |w: &WriteRow| {
         let (kind, add, remove) = match &w.op {
+            WriteOp::SetClientGroups {
+                if_no_record: true, ..
+            } => return true,
             WriteOp::SetClientGroups { add, remove, .. } => (BindingKind::ClientGroup, add, remove),
             WriteOp::SetDeviceTags { add, remove, .. } => (BindingKind::DeviceTag, add, remove),
             WriteOp::RenameClient { .. } | WriteOp::CreateGroup { .. } => return true,
@@ -949,7 +965,7 @@ pub fn shows(inv: &SiteInventory, op: &WriteOp, created: Option<&str>) -> bool {
             .clients
             .iter()
             .any(|c| &c.mac == mac && c.name.as_deref().unwrap_or("") == name),
-        WriteOp::SetClientGroups { mac, add, remove } => {
+        WriteOp::SetClientGroups { mac, add, remove, .. } => {
             add.iter().all(|g| member(&inv.groups, g, mac))
                 && !remove.iter().any(|g| member(&inv.groups, g, mac))
         }
