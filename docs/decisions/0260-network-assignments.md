@@ -97,4 +97,4 @@ after ordinary query history expires.
   alone cannot establish whether a connection failed.
 - A gateway resolver can forward other clients' traffic. Loopback alone never
   proves gateway origin. Blocking the gateway's own outbound traffic is handled
-  separately by `picket-unifi-guard` (#735, #813).
+  separately by `picket-unifi-guard` (`apps/picket-unifi-guard/README.md`).

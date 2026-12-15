@@ -881,7 +881,7 @@ test("UniFi demo shows the moved console at its current port and keeps the earli
 
   await open(page, "/unifi-devices");
   await page.getByRole("button", { name: "Home gateway", exact: true }).click();
-  await page.getByText(/Gateway preflight · monitoring/).waitFor();
+  await page.getByRole("heading", { name: "Home gateway", exact: true }).waitFor();
   await open(page, "/networks");
   await page.getByRole("button", { name: "Home", exact: true }).click();
   await page.getByText(/Last DNS check · redirect/).waitFor();
