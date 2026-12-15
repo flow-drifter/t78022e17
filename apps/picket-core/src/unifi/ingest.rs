@@ -243,7 +243,10 @@ pub async fn store(state: &SharedState, edge: &str, inv: Inventory) -> Result<In
                     && super::store::site_capabilities(&tx, &edge)?
                         .is_some_and(|had| lost_capability(&had, &inv.capabilities));
                 if newer && !lost {
-                    super::orphans::follow(&tx, &alerts, &controller, s, &mut ch)?;
+                    // A read that found no client groups on the controller says nothing of them.
+                    if inv.capabilities.groups {
+                        super::orphans::follow(&tx, &alerts, &controller, s, &mut ch)?;
+                    }
                     super::store::put_site(&tx, &edge, s, &inv.read_id, &observed_s, controller.max_age_s)?;
                     super::topology::store_membership(
                         &tx,

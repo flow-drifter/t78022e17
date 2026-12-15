@@ -1299,6 +1299,16 @@ async fn a_group_member_without_a_record_is_an_alert_not_a_client() {
         assert!(post(read_with_gone(id, &["g-kids"])).await);
     }
     assert_eq!(without_client(&c, OPEN).await.len(), 1);
+    // Under a new key, a read without client groups doesn't show the membership gone.
+    let key = Some(json!({"value": "k-456"}));
+    let (st, _) = send_ui(&c, Method::PUT, "/secrets/unifi_key", key).await;
+    assert!(st.is_success(), "{st}");
+    let mut no_groups = read("no-groups", Timestamp::now(), true, true, "Emma");
+    no_groups["capabilities"]["groups"] = json!(false);
+    no_groups["site"]["groups"] = json!([]);
+    no_groups["site"]["clients"][0]["groups"] = json!([]);
+    assert!(post(no_groups).await);
+    assert_eq!(without_client(&c, OPEN).await.len(), 1);
     assert!(post(read_with_gone("r13", &[])).await);
     assert!(without_client(&c, OPEN).await.is_empty());
     assert_eq!(without_client(&c, "").await.len(), 1);

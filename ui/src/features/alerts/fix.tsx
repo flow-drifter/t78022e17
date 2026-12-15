@@ -217,7 +217,7 @@ export function FixPanel({ alert: a, deviceId, kind, onActed }: Readonly<{ alert
       <div className="space-y-3 text-body">
         <p>{fix.how}</p>
         {a.kind === "feed_held" && a.feed && <HeldUpdate key={run} feedId={a.feed} run={run} onActed={onActed} />}
-        {a.kind === "unifi_member_without_client" && <LeftBehindMemberships alert={a} />}
+        {a.kind === "unifi_member_without_client" && <LeftBehindMemberships key={a.id} alert={a} />}
         {fix.places.length > 0 && (
           <div className="flex flex-wrap gap-2">
             {fix.places.map((p) => (
