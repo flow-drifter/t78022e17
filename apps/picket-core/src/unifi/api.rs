@@ -978,7 +978,8 @@ async fn clients(
     let mut out = Vec::new();
     for (edge, snap) in selected_snapshots(&l.inputs, &l.model, q.edge.as_deref())? {
         let assignments = edge_assignment(&l.inputs, &l.model, edge);
-        for c in &snap.inventory.clients {
+        // A member only its groups list has no client record: it is an alert (`super::orphans`).
+        for c in snap.inventory.clients.iter().filter(|c| !c.group_only) {
             let effective = assignments
                 .iter()
                 .map(|(e, id, a)| {
@@ -1572,10 +1573,35 @@ fn check_membership(
     Ok(())
 }
 
+/// Checks the removal of a client without a record (`if_no_record`): the snapshot has none either,
+/// and each group lists it.
+fn check_left_behind(
+    inv: &wire::SiteInventory,
+    mac: &str,
+    add: &[String],
+    remove: &[String],
+) -> CoreResult<()> {
+    if !add.is_empty() || remove.is_empty() || remove.len() > MAX_WRITE_GROUPS {
+        return Err(CoreError::Invalid(format!(
+            "op: if_no_record removes 1 to {MAX_WRITE_GROUPS} groups and adds none"
+        )));
+    }
+    let left_behind =
+        |c: &ClientInfo| c.mac == mac && c.group_only && remove.iter().all(|g| c.groups.contains(g));
+    if !inv.clients.iter().any(left_behind) {
+        return Err(CoreError::ConflictCode(
+            "membership_changed",
+            "the client has a record again, or it left the group: nothing is left to remove".into(),
+        ));
+    }
+    Ok(())
+}
+
 /// Checks a write against its edge's snapshot, the read's capabilities, the bindings of the
 /// controller in force and the model. A membership write names an existing client or device and
 /// only groups or tags bound to a profile on the edge: Picket edits the memberships it maps, and
-/// leaves others to UniFi.
+/// leaves others to UniFi. Only the removal of a client without a record (`if_no_record`) may name
+/// any group that lists it.
 pub fn check_write(
     b: &WriteBody,
     model: &Model,
@@ -1604,9 +1630,17 @@ pub fn check_write(
                 ));
             }
         }
-        WriteOp::SetClientGroups { mac, add, remove } => {
+        WriteOp::SetClientGroups {
+            mac,
+            add,
+            remove,
+            if_no_record,
+        } => {
             if !caps.groups {
                 return unsupported("client groups");
+            }
+            if *if_no_record {
+                return check_left_behind(inv, mac, add, remove);
             }
             if !inv.clients.iter().any(|c| &c.mac == mac) {
                 return bad(format!("op.mac: site has no client {mac:?}"));
@@ -2177,13 +2211,13 @@ pub fn routes() -> Routes {
             Op::post(
                 "/unifi/writes",
                 "createUnifiWrite",
-                "Ask an edge to write to its controller: rename a client, change an existing client's groups or device's tags among those bound to a profile (other memberships stay), or create a Picket:Profile:<profile> group or tag. Needs a recent complete read whose key may write. Answered once queued (202); follow it in GET unifi/writes",
+                "Ask an edge to write to its controller: rename a client, change an existing client's groups or device's tags among those bound to a profile (other memberships stay), remove a client without a record from any group that lists it (if_no_record), or create a Picket:Profile:<profile> group or tag. Needs a recent complete read whose key may write. Answered once queued (202); follow it in GET unifi/writes",
                 T,
             )
             .body::<WriteBody>()
             .ok::<WriteView>()
             .status("202")
-            .err("409", "`no_controller`, `controller_changed` (reload the inventory), `multi_site_unsupported` (the latest read lists more than one site), `read_only` (no complete read found a key that may write), `stale_read` (no recent complete read), `no_snapshot` (none within its maximum age), `unsupported` (the controller lacks client groups or device tags), `not_mapped` (a group or tag bound to no profile), `exists` (a group or tag of that name: bind it explicitly), `too_many_writes`, `changed` (the controller changed meanwhile). Nothing changed.")
+            .err("409", "`no_controller`, `controller_changed` (reload the inventory), `multi_site_unsupported` (the latest read lists more than one site), `read_only` (no complete read found a key that may write), `stale_read` (no recent complete read), `no_snapshot` (none within its maximum age), `unsupported` (the controller lacks client groups or device tags), `not_mapped` (a group or tag bound to no profile), `membership_changed` (with if_no_record: the last complete read has a record of the client, or a group no longer lists it), `exists` (a group or tag of that name: bind it explicitly), `too_many_writes`, `changed` (the controller changed meanwhile). Nothing changed.")
             .err("422", "`invalid`: an unknown edge, client, device, group, tag or profile, or a malformed op. Nothing changed."),
             create_write,
         )

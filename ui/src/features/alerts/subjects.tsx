@@ -46,6 +46,8 @@ export function AlertSubjects({ alert: a }: { alert: Alert }) {
         bundle <SafeText>{a.bundle}</SafeText>
       </Link>,
     );
+  const mac = a.kind === "unifi_member_without_client" ? text(detailsOf(a).mac) : null;
+  if (mac) parts.push(<span key="mac">client <SafeText mono>{mac}</SafeText></span>);
   if (parts.length === 0) return <span className="text-muted-foreground">Picket itself</span>;
   return <span className="flex flex-col gap-0.5">{parts}</span>;
 }
