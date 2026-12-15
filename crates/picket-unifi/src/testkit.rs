@@ -90,6 +90,8 @@ pub struct State {
     pub oversized_create: bool,
     /// Changes of a group's or tag's members are answered 200 and not made.
     pub ignore_member_changes: bool,
+    /// A UniFi device's rename is made and answered 200 without a body.
+    pub silent_device_rename: bool,
     /// The next NAT create is refused (500), and nothing is made.
     pub refuse_nat_create: bool,
     /// The next NAT create is made but answered 502 (an answer lost on the way).
@@ -534,7 +536,14 @@ impl State {
                 ("GET", "rest/tag") => legacy_error(400, "api.err.InvalidObject"),
                 (m, r) => match (m, r.strip_prefix("rest/user/"), r.strip_prefix("rest/")) {
                     ("PUT", Some(id), _) => site.rename_client(id, &body),
-                    ("PUT", _, Some(d)) if d.starts_with("device/") => site.rename_device(&d[7..], &body),
+                    ("PUT", _, Some(d)) if d.starts_with("device/") => {
+                        let reply = site.rename_device(&d[7..], &body);
+                        if self.silent_device_rename {
+                            (200, None)
+                        } else {
+                            reply
+                        }
+                    }
                     (_, _, Some(r)) => site.rest(method, r, &new_id, &body),
                     _ => status(404),
                 },

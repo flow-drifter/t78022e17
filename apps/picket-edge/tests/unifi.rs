@@ -505,6 +505,14 @@ async fn a_unifi_device_is_renamed_and_its_name_cleared() {
     let path = format!("/proxy/network/api/s/default/rest/device/{ID}");
     let sent = f.writes_seen();
     assert_eq!(sent, [(Method::PUT, path.clone()), (Method::PUT, path)]);
+    // A reply that was cut: a new name is read back, a cleared one can't be, so it fails.
+    f.with(|s| s.silent_device_rename = true);
+    let op = rename("f0:00:00:00:00:02", "Hall AP");
+    assert!(write::apply(&c, "default", &op, &open).await.unwrap().verified);
+    let op = rename("f0:00:00:00:00:02", "");
+    let e = write::apply(&c, "default", &op, &open).await.unwrap_err();
+    assert_eq!(e.code, code::MISMATCH);
+    let sent = f.writes_seen().len();
     // A client's MAC, and a device without an id.
     for (mac, want) in [
         ("aa:bb:cc:00:00:01", code::NOT_FOUND),
@@ -515,7 +523,7 @@ async fn a_unifi_device_is_renamed_and_its_name_cleared() {
             .unwrap_err();
         assert_eq!(e.code, want);
     }
-    assert_eq!(f.writes_seen().len(), 2);
+    assert_eq!(f.writes_seen().len(), sent);
 }
 
 /// A save from an older page, or two at once: the last one counts whole, and never adds to the other.

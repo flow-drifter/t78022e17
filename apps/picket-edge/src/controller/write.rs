@@ -17,7 +17,7 @@
 //!   lists the client.
 //! - A client's alias is set on its known-client record (`rest/user/<_id>`), a UniFi device's name on
 //!   `rest/device/<_id>`, which only takes writes: both are found and read back in their lists. A
-//!   device without a name is listed with its model's, so the reply shows that one cleared.
+//!   device without a name is listed with its model's, so only the reply can show one cleared.
 //! - A group or tag Picket creates, merges or deletes has a name Picket owns
 //!   ([`ObjectRole`]). The controller takes two of one name, so a create first looks for one and
 //!   makes nothing when it is there.
@@ -315,10 +315,20 @@ async fn rename(
         .ok_or_else(|| ControllerError::new(code::INCOMPATIBLE, "its record has no usable id"))?;
     let path = legacy(site, &format!("{record}/{id}"));
     let reply = send(client, gate, Method::PUT, &path, &json!({ "name": to })).await?;
-    let cleared = to.is_empty() && reply["data"][0]["name"] == "";
+    if to.is_empty() && list == "stat/device" {
+        // No read can tell: the device is listed with its model's name.
+        return if reply["data"][0]["name"] == "" {
+            Ok(Done::read_back(None, Ok(true), None))
+        } else {
+            Err(ControllerError::new(
+                code::MISMATCH,
+                "the controller's reply doesn't show the name cleared; check it in UniFi",
+            ))
+        };
+    }
     let after = records(client, site, list)
         .await
-        .map(|l| find(l).is_some_and(|c| cleared || clean(c.name.as_deref().unwrap_or("")) == clean(to)));
+        .map(|l| find(l).is_some_and(|c| clean(c.name.as_deref().unwrap_or("")) == clean(to)));
     Ok(Done::read_back(None, after, None))
 }
 
