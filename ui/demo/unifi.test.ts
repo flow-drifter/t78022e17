@@ -93,6 +93,17 @@ describe("UniFi demo", () => {
     expect(request("GET", "/alerts/" + alert.id).body).toMatchObject({ device_context: { name: "Kids console", port: 7 } });
   });
 
+  it("renames a UniFi device, and shows the model of one without a name", () => {
+    const { request, get, home } = demo();
+    const devices = () => get<{ mac: string; name: string; edge: string }[]>("devices");
+    const device = devices().find(d => d.name === "Office switch")!;
+    for (const [name, shown] of [["Desk switch", "Desk switch"], ["", "Switch"]]) {
+      const write = { generation: home().controller.generation, edge: device.edge, op: { rename_device: { mac: device.mac, name } } };
+      expect(request("POST", "/unifi/writes", write)).toMatchObject({ status: 202, body: { state: "verified" } });
+      expect(devices().find(d => d.mac === device.mac)?.name).toBe(shown);
+    }
+  });
+
   it("gives a client its own profile in memory, and takes a deleted one away", () => {
     const { request, home, clients } = demo();
     const d = clients().find(d => d.name === "Family laptop")!;

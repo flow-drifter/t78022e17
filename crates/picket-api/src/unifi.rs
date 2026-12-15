@@ -509,6 +509,8 @@ pub enum GroupKind {
 pub enum WriteOp {
     /// Set a client's alias (empty clears it).
     RenameClient { mac: String, name: String },
+    /// Set a UniFi device's name. Empty clears it, and the controller then shows its model's.
+    RenameDevice { mac: String, name: String },
     /// Give a client or UniFi device these profiles through Picket's groups or tags: it is in those of
     /// them, and in no other that Picket's names claim. Its other memberships stay.
     SetProfiles {

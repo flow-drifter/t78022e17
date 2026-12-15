@@ -22688,6 +22688,31 @@
           },
           {
             "additionalProperties": false,
+            "description": "Set a UniFi device's name. Empty clears it, and the controller then shows its model's.",
+            "properties": {
+              "rename_device": {
+                "properties": {
+                  "mac": {
+                    "type": "string"
+                  },
+                  "name": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "mac",
+                  "name"
+                ],
+                "type": "object"
+              }
+            },
+            "required": [
+              "rename_device"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
             "description": "Give a client or UniFi device these profiles through Picket's groups or tags: it is in those of\nthem, and in no other that Picket's names claim. Its other memberships stay.",
             "properties": {
               "set_profiles": {
@@ -22866,6 +22891,32 @@
             },
             "required": [
               "rename_client"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "description": "Set a UniFi device's name (empty clears it).",
+            "properties": {
+              "rename_device": {
+                "additionalProperties": false,
+                "properties": {
+                  "mac": {
+                    "type": "string"
+                  },
+                  "name": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "mac",
+                  "name"
+                ],
+                "type": "object"
+              }
+            },
+            "required": [
+              "rename_device"
             ],
             "type": "object"
           },
@@ -36613,7 +36664,7 @@
             "ui": []
           }
         ],
-        "summary": "Ask an edge to write to its controller: rename a client, set the profiles a client or UniFi device gets of its own (through Picket's groups or tags; other memberships stay), or remove a client without a record from a group that lists it. Needs a recent complete read whose key may write. Answered once queued (202); follow it in GET unifi/writes",
+        "summary": "Ask an edge to write to its controller: rename a client or UniFi device, set the profiles a client or UniFi device gets of its own (through Picket's groups or tags; other memberships stay), or remove a client without a record from a group that lists it. Needs a recent complete read whose key may write. Answered once queued (202); follow it in GET unifi/writes",
         "tags": [
           "unifi"
         ]

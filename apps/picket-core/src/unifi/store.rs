@@ -906,6 +906,7 @@ fn write_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Option<WriteRow>> {
 pub fn op_kind(op: &WriteOp) -> (&'static str, &str) {
     match op {
         WriteOp::RenameClient { mac, .. } => ("rename_client", mac),
+        WriteOp::RenameDevice { mac, .. } => ("rename_device", mac),
         WriteOp::SetProfiles { mac, .. } => ("set_profiles", mac),
         WriteOp::RemoveMember { mac, .. } => ("remove_member", mac),
         WriteOp::CreateGroup { name, .. } => ("create_group", name),
@@ -954,7 +955,9 @@ fn still_wanted(c: &Connection, op: &WriteOp) -> rusqlite::Result<bool> {
             }
             return Ok(true);
         }
-        WriteOp::RenameClient { .. } | WriteOp::RemoveMember { .. } => return Ok(true),
+        WriteOp::RenameClient { .. } | WriteOp::RenameDevice { .. } | WriteOp::RemoveMember { .. } => {
+            return Ok(true);
+        }
     };
     let profile = ObjectRole::of(name).map_or("", |(_, p)| p);
     Ok(profile_exists(c, profile)? != deletes)
@@ -1164,6 +1167,11 @@ pub fn shows(inv: &SiteInventory, op: &WriteOp) -> bool {
             .clients
             .iter()
             .any(|c| &c.mac == mac && c.name.as_deref().unwrap_or("") == name),
+        // Without a name the controller lists its model's, so any name shows one cleared.
+        WriteOp::RenameDevice { mac, name } => inv
+            .devices
+            .iter()
+            .any(|d| &d.mac == mac && (name.is_empty() || &d.name == name)),
         WriteOp::SetProfiles {
             kind,
             mac,

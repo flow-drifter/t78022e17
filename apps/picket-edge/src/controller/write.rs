@@ -15,7 +15,9 @@
 //! - The removal of a membership left behind ([`WriteOp::RemoveMember`]) reads the saved and
 //!   active client lists right before its requests, and is refused (`client_known`) once either
 //!   lists the client.
-//! - A client's alias is set on its known-client record (`rest/user/<_id>`).
+//! - A client's alias is set on its known-client record (`rest/user/<_id>`), a UniFi device's name on
+//!   `rest/device/<_id>`, which only takes writes: both are found and read back in their lists. A
+//!   device without a name is listed with its model's, so only the reply can show one cleared.
 //! - A group or tag Picket creates, merges or deletes has a name Picket owns
 //!   ([`ObjectRole`]). The controller takes two of one name, so a create first looks for one and
 //!   makes nothing when it is there.
@@ -27,6 +29,7 @@
 //!   complete reads can still verify it ([`confirms`]), a creation by its name.
 
 use http::Method;
+use serde::Deserialize;
 use serde_json::{Value, json};
 
 use picket_api::unifi::{
@@ -34,7 +37,7 @@ use picket_api::unifi::{
     SiteInventory, WriteOp, access_names, gives_access, is_mac, is_object_id,
 };
 
-use picket_unifi::api::{CLIENTS, Legacy, Meta, WClient, group_path, groups_path, legacy, tags_path};
+use picket_unifi::api::{CLIENTS, Legacy, Meta, group_path, groups_path, legacy, tags_path};
 
 use super::client::{ControllerClient, MAX_SMALL, code, decode, error};
 use super::read::{MAX_LIST_BYTES, MAX_META_BYTES, clean, mac};
@@ -53,7 +56,7 @@ pub fn check(w: &ControllerWrite) -> Result<(), ControllerError> {
         return bad("the write's id or site isn't an id");
     }
     match &w.op {
-        WriteOp::RenameClient { mac, name } => {
+        WriteOp::RenameClient { mac, name } | WriteOp::RenameDevice { mac, name } => {
             if !is_mac(mac) {
                 return bad("not a lowercase MAC");
             }
@@ -104,7 +107,7 @@ pub fn check(w: &ControllerWrite) -> Result<(), ControllerError> {
 /// Whether a controller with `caps` has what `op` changes.
 pub fn supported(op: &WriteOp, caps: &picket_api::unifi::Capabilities) -> bool {
     match op {
-        WriteOp::RenameClient { .. } => true,
+        WriteOp::RenameClient { .. } | WriteOp::RenameDevice { .. } => true,
         WriteOp::RemoveMember { .. } => caps.groups,
         WriteOp::SetProfiles { kind, .. }
         | WriteOp::CreateGroup { kind, .. }
@@ -128,6 +131,10 @@ pub fn confirms(op: &WriteOp, site: &SiteInventory) -> bool {
             .iter()
             .find(|c| c.mac == *mac)
             .is_some_and(|c| c.name.as_deref().unwrap_or("") == clean(name)),
+        WriteOp::RenameDevice { mac, name } => site
+            .devices
+            .iter()
+            .any(|d| d.mac == *mac && (name.is_empty() || d.name == clean(name))),
         WriteOp::SetProfiles {
             kind,
             mac,
@@ -205,7 +212,14 @@ pub async fn apply(
     gate: &dyn Gate,
 ) -> Result<Done, ControllerError> {
     match &w.op {
-        WriteOp::RenameClient { mac, name: alias } => rename(client, gate, name, mac, alias).await,
+        WriteOp::RenameClient { mac, name: to } => {
+            let (list, record) = ("rest/user", "rest/user");
+            rename(client, gate, name, (list, record), mac, to).await
+        }
+        WriteOp::RenameDevice { mac, name: to } => {
+            let (list, record) = ("stat/device", "rest/device");
+            rename(client, gate, name, (list, record), mac, to).await
+        }
         WriteOp::SetProfiles {
             kind,
             mac,
@@ -254,7 +268,7 @@ async fn send(
 /// Refuses (`client_known`) when the saved or the active client list has `target`.
 async fn no_record(client: &ControllerClient, site: &str, target: &str) -> Result<(), ControllerError> {
     for list in ["rest/user", "stat/sta"] {
-        let listed = client_list(client, site, list).await?;
+        let listed = records(client, site, list).await?;
         if listed.iter().any(|c| mac(&c.mac).as_deref() == Some(target)) {
             return Err(ControllerError::new(
                 code::CLIENT_KNOWN,
@@ -265,52 +279,56 @@ async fn no_record(client: &ControllerClient, site: &str, target: &str) -> Resul
     Ok(())
 }
 
-async fn known_clients(client: &ControllerClient, site: &str) -> Result<Vec<WClient>, ControllerError> {
-    client_list(client, site, "rest/user").await
+/// What names a client or a UniFi device in the controller's lists.
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+struct Record {
+    #[serde(rename = "_id")]
+    id: Option<String>,
+    mac: String,
+    name: Option<String>,
 }
 
-async fn client_list(
-    client: &ControllerClient,
-    site: &str,
-    list: &str,
-) -> Result<Vec<WClient>, ControllerError> {
+async fn records(client: &ControllerClient, site: &str, list: &str) -> Result<Vec<Record>, ControllerError> {
     let p = legacy(site, list);
     client
-        .get::<Legacy<WClient>>(&p, MAX_LIST_BYTES)
+        .get::<Legacy<Record>>(&p, MAX_LIST_BYTES)
         .await?
         .ok(&p)
         .map_err(error)
 }
 
+/// Renames the client or device `target`: found in `list`, changed at `record`.
 async fn rename(
     client: &ControllerClient,
     gate: &dyn Gate,
     site: &str,
+    (list, record): (&str, &str),
     target: &str,
-    alias: &str,
+    to: &str,
 ) -> Result<Done, ControllerError> {
-    let record = known_clients(client, site)
-        .await?
-        .into_iter()
-        .find(|c| mac(&c.mac).as_deref() == Some(target))
-        .ok_or_else(|| ControllerError::new(code::NOT_FOUND, "the client has no known-client record"))?;
-    let id = record
+    let find = |l: Vec<Record>| l.into_iter().find(|c| mac(&c.mac).as_deref() == Some(target));
+    let id = find(records(client, site, list).await?)
+        .ok_or_else(|| ControllerError::new(code::NOT_FOUND, "the controller has no record of it"))?
         .id
         .filter(|i| is_object_id(i))
-        .ok_or_else(|| ControllerError::new(code::INCOMPATIBLE, "the client record has no usable id"))?;
-    send(
-        client,
-        gate,
-        Method::PUT,
-        &legacy(site, &format!("rest/user/{id}")),
-        &json!({ "name": alias }),
-    )
-    .await?;
-    let after = known_clients(client, site).await.map(|l| {
-        l.into_iter()
-            .find(|c| mac(&c.mac).as_deref() == Some(target))
-            .is_some_and(|c| clean(c.name.as_deref().unwrap_or("")) == clean(alias))
-    });
+        .ok_or_else(|| ControllerError::new(code::INCOMPATIBLE, "its record has no usable id"))?;
+    let path = legacy(site, &format!("{record}/{id}"));
+    let reply = send(client, gate, Method::PUT, &path, &json!({ "name": to })).await?;
+    if to.is_empty() && list == "stat/device" {
+        // No read can tell: the device is listed with its model's name.
+        return if reply["data"][0]["name"] == "" {
+            Ok(Done::read_back(None, Ok(true), None))
+        } else {
+            Err(ControllerError::new(
+                code::MISMATCH,
+                "the controller's reply doesn't show the name cleared; check it in UniFi",
+            ))
+        };
+    }
+    let after = records(client, site, list)
+        .await
+        .map(|l| find(l).is_some_and(|c| clean(c.name.as_deref().unwrap_or("")) == clean(to)));
     Ok(Done::read_back(None, after, None))
 }
 

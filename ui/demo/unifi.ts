@@ -260,6 +260,11 @@ function write(u: Inventory, { op, generation, edge }: WriteBody, status: Status
     if (!client || isDevice(client)) return refuse("Client unavailable.");
     client.name = op.rename_client.name || client.hostname || client.mac;
     made = op;
+  } else if ("rename_device" in op) {
+    const device = u.stations.find(d => d.edge === edge && d.mac === op.rename_device.mac);
+    if (!device || !isDevice(device)) return refuse("Device unavailable.");
+    device.name = op.rename_device.name || device.model || "";
+    made = op;
   } else if ("remove_member" in op) {
     return refuse("Every group member has a client record.");
   } else {

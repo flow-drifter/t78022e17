@@ -710,6 +710,39 @@ fn controller_bodies_are_checked() {
     );
 }
 
+/// A client is renamed as a client and a UniFi device as a device.
+#[test]
+fn renames_name_what_the_site_lists_of_their_kind() {
+    let (m, inv, caps) = (model(), site(), Capabilities::default());
+    let gateway = inv.devices[0].mac.clone();
+    let client = |mac: &str, name: &str| WriteRequest::RenameClient {
+        mac: mac.into(),
+        name: name.into(),
+    };
+    let device = |mac: &str, name: &str| WriteRequest::RenameDevice {
+        mac: mac.into(),
+        name: name.into(),
+    };
+    for name in ["Attic", ""] {
+        assert_eq!(
+            write_op(&device(&gateway, name), &m, &inv, &caps).unwrap(),
+            WriteOp::RenameDevice {
+                mac: gateway.clone(),
+                name: name.into()
+            }
+        );
+    }
+    for bad in [
+        device(&mac(1), "Attic"),
+        client(&gateway, "Attic"),
+        device(&gateway, "a\nb"),
+        device(&gateway, &"x".repeat(129)),
+    ] {
+        let e = write_op(&bad, &m, &inv, &caps);
+        assert!(matches!(e, Err(CoreError::Invalid(_))), "{bad:?}: {e:?}");
+    }
+}
+
 #[test]
 fn reads_show_writes() {
     let mut inv = site();
@@ -720,6 +753,17 @@ fn reads_show_writes() {
     assert!(!store::shows(&inv, &rename));
     inv.clients[1].name = Some("Printer".into());
     assert!(store::shows(&inv, &rename));
+    let name_device = |name: &str| WriteOp::RenameDevice {
+        mac: inv.devices[0].mac.clone(),
+        name: name.into(),
+    };
+    let (known, other, cleared) = (
+        name_device(&inv.devices[0].name),
+        name_device("Attic"),
+        name_device(""),
+    );
+    assert!(store::shows(&inv, &known) && !store::shows(&inv, &other));
+    assert!(store::shows(&inv, &cleared), "listed with its model's name");
     // In the profile's group and in no other of Picket's; someone else's group is no matter.
     let join = WriteOp::SetProfiles {
         kind: GroupKind::ClientGroup,
