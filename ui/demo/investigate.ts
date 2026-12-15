@@ -754,6 +754,12 @@ function feedRuns(inv: Investigate, b: DemoBundle, built: boolean) {
   return Object.fromEntries(feeds.map((f) => [f, SEEDED_RUN + (inv.appends[f] ?? []).filter((at) => !built || at + BUILD_MS <= b.builtAt).length]));
 }
 
+/** What a block bundle answers when the rule decides. */
+function blockOutcome(r: Rule): unknown {
+  if (r.does === "allow") return "exception";
+  return r.does === "rewrite" ? { rewrite: { cname: r.cname } } : "block";
+}
+
 /** `GET bundles/{id}/explain`: the bundle's rules as its lists stand now, each list by the bundle's kind. */
 function explain(inv: Investigate, b: DemoBundle, q: URLSearchParams) {
   const name = (q.get("name") ?? "").toLowerCase().replace(/\.$/, "");
@@ -771,7 +777,7 @@ function explain(inv: Investigate, b: DemoBundle, q: URLSearchParams) {
   } else {
     // In a block bundle an exception wins over a block or a replaced answer of the same bundle.
     winner = hits.find((r) => r.does === "allow") ?? hits.find((r) => r.does === "rewrite") ?? hits.find((r) => r.does === "block");
-    if (winner) outcome = winner.does === "allow" ? "exception" : winner.does === "rewrite" ? { rewrite: { cname: winner.cname } } : "block";
+    if (winner) outcome = blockOutcome(winner);
   }
   return {
     bundle: b.def.id,
