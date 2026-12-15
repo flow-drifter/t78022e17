@@ -74,31 +74,33 @@ export function PendingActions({ feedId, pending, onActed }: Readonly<{ feedId: 
   const qc = useQueryClient();
   const asking = useAsk();
   const done = () => {
-    void qc.invalidateQueries({ queryKey: qk.feed(feedId, "status") });
+    const status = qc.invalidateQueries({ queryKey: qk.feed(feedId, "status") });
     void qc.invalidateQueries({ queryKey: qk.feed(feedId, "runs") });
     // Its alert resolves with the hold.
     void qc.invalidateQueries({ queryKey: ["alerts"] });
+    return status;
   };
   const accept = useMutation({
     mutationFn: () =>
       unwrap(client.POST("/api/ui/v1/feeds/{id}/runs/{run}/accept", { params: { path: { id: feedId, run: pending.run } }, body: { blob: pending.blob ?? "" } })),
     onSuccess: (r) => {
-      done();
       // Core mostly answers before it has applied the update: the other gates can still reject it.
       if (r.state !== "rejected") onActed?.(r.accepted_as == null ? "Accepted. The alert resolves once core has applied the update." : `Accepted as update ${r.accepted_as}.`);
+      // Pending until the status is read again: from then on it alone says where the accept stands.
+      return done();
     },
   });
   const discard = useMutation({
     mutationFn: () => unwrap(client.POST("/api/ui/v1/feeds/{id}/runs/{run}/discard", { params: { path: { id: feedId, run: pending.run } } })),
     onSuccess: () => {
-      done();
+      void done();
       onActed?.("Discarded. The feed keeps the content it has.");
     },
   });
   const canAccept = pending.actions.includes("accept") && !!pending.blob;
   const canDiscard = pending.actions.includes("discard");
-  const queued = pending.accept ?? (accept.data && (accept.data.state === "queued" || accept.data.state === "running") ? accept.data.state : null);
-  const busy = accept.isPending || discard.isPending || queued !== null;
+  const queued = pending.accept;
+  const busy = accept.isPending || discard.isPending || !!queued;
   const outcome = accept.data;
   return (
     <div className="space-y-2" data-slot="pending-actions">

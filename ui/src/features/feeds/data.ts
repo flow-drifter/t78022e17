@@ -20,10 +20,15 @@ type Counts = { dns?: number; ip?: number; browser?: number } | null | undefined
 /** Entries over all rule types. */
 export const sum = (c: Counts) => (c?.dns ?? 0) + (c?.ip ?? 0) + (c?.browser ?? 0);
 
+/**
+ * A feed's status. While an admin's accept is queued or running it is read every 3 s: no event
+ * says when that ends (core sends `feed_run` before it frees the feed, and none if the job fails).
+ */
 export function useFeedStatus(id: string) {
   return useQuery({
     queryKey: qk.feed(id, "status"),
     queryFn: ({ signal }) => unwrap(client.GET("/api/ui/v1/feeds/{id}/status", { params: { path: { id } }, signal })),
+    refetchInterval: (q) => (q.state.data?.pending_update?.accept ? 3000 : false),
   });
 }
 
