@@ -87,6 +87,21 @@ publish earlier under allow unions and override layers. The executed batches, de
 and automatic undo are described in the [operator notes](../edge-activation.md).
 Secrets arrive separately and no longer feed activation taint ([0131](0131-delivery-channels-and-secrets.md)).
 
+**Safety invariant.** For an untainted profile in an attempt not labelled degraded, if both the
+old and target complete revisions leave a query unblocked, every intermediate published state
+does too. That invariant relies on: one published snapshot per query; every published state
+coming from the plan's step sequence (batches skip states, the revert retraces them, a resume
+continues them); taint keeping non-safe differences out of the incremental path; each bundle's
+block items staying within the union of the two revisions while allow items stay a superset of
+every revision whose block items can be live (override layers, allow unions keeping replaced
+parts, allow bundles completing before block-side swaps); identical answer items with their
+order keys, pure placement, and no allow change next to an answer; single-witness blocks
+(multi-list include, exclude-scope, and allow-bundle-scope changes stage together in one
+publication); and temporary allows never leading to a block (they skip lookups and all response
+checks). Degraded attempts (a required staged step that did not fit the free headroom, so the
+staged group was split; an attempt from a leftover, `after_degraded`; and their reverts) do not
+carry that guarantee; see [operator notes](../edge-activation.md).
+
 **Replay and retention.** A query uses one published snapshot. Its attempt ID associates a late
 record with the right window. For attribution, a mixed bundle names its layer heads in
 `BundleParts.transition` and its retained version as a nested `BundleParts.previous`.
@@ -110,7 +125,7 @@ before its attempt starts, a successor arriving during pending undo, restart mid
 mid-revert, response-stage CNAME chains, and client/ctag contexts. Its degraded variant omits
 queries whose profile lists a split bundle, including union-mode and transitional-runtime coverage.
 
-The hosted-runner campaign of [§7](../plans/153-activation-plan.md)
+The hosted-runner campaign
 ([results](../benchmarks/plan153.md), at `main` `aa1b531`) settles IP range deltas and
 whole-base replacement, above. It accepts the update window on its absolute cost: median 44–69 ms of
 CPU for a delta and 149 ms for a base replacement (scheduler CPU, which can read low when a thread

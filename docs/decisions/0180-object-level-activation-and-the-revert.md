@@ -1,7 +1,7 @@
 # 0180: Object-level activation and the revert (#153 step 6)
 
-Issue: #153 (plan revision 7.5, §3.5–§3.9, §3.11, §8.2 step 6; the plan is in
-`docs/plans/153-activation-plan.md`). Follows 0170, whose "left for step 6" list is this step's
+Issue: #153 (plan revision 7.5; safety invariant summarised in
+[0190](0190-exact-membership-and-safe-activation.md)). Follows 0170, whose "left for step 6" list is this step's
 checklist. Work in progress: this record says what is done and what is next at each commit, so
 any commit is a handoff point.
 

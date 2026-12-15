@@ -1,5 +1,5 @@
 // The Alerts list and an alert's page (features/alerts): tabs by origin, filters, selection and its
-// actions, what an alert is about. Tests from the old page's files keep their describe titles (TEST-LEDGER.md).
+// actions, what an alert is about. Tests from the old page's files keep their describe titles.
 import { describe, expect, it, vi } from "vitest";
 import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";

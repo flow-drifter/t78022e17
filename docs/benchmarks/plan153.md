@@ -1,6 +1,6 @@
 # Plan 153: activation formats and costs
 
-What the [Plan 153](../plans/153-activation-plan.md) measurements found about overlay, page and
+What the Plan 153 (#153) measurements found about overlay, page and
 delta formats, writes, activation cost and the revert (#29). Decision record
 [0190](../decisions/0190-exact-membership-and-safe-activation.md) records the choices they support.
 

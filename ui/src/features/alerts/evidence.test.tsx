@@ -1,6 +1,6 @@
 // An alert's evidence (features/alerts/evidence.tsx, evidence-data.ts): what is copied, the counts,
 // the copies a page at a time, one copy opened by its record, the download of all of it, and when
-// the evidence is read again. Tests from the old page's files keep their describe titles (TEST-LEDGER.md).
+// the evidence is read again. Tests from the old page's files keep their describe titles.
 import { describe, expect, it, vi } from "vitest";
 import { act, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
