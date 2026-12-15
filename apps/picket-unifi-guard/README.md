@@ -72,6 +72,11 @@ UniFi's `Gateway IPs` group in sync on DHCP WAN IP or VLAN changes without polli
      at `/data/unifi-core/config/http/shared-runnable-picket-csp.conf` using
      `add_header_inherit merge;` (requires `nginx >= 1.29.3`, shipped with UniFi OS 6.x) plus a
      strict `'self'` `Content-Security-Policy` header—without modifying any Ubiquiti-owned file.
+   - When `/usr/lib/unifi/webapps/ROOT/app-unifi/react/images/uidb` is present, the snippet also
+     adds `try_files` fallbacks for UniFi Network's bundled device icons: it checks the exact
+     requested size first (so any future UniFi update that ships `_192.png` / `_512.png` or new
+     icon hashes is served directly) and falls back to the bundled `_96.png` / `_64.png` assets
+     when missing, also covering the dashboard/roaming `/network/<site>/undefined/...` fallback bug.
    - Because `unifi-core.service`'s `hooks/pre-start` wipes `/data/unifi-core/config/http/*` on
      every start/reboot, `install` adds `/etc/systemd/system/unifi-core.service.d/picket-unifi-guard-csp.conf`
      with `ExecStartPre=+-... apply-console-csp --no-reload` so the snippet is recreated immediately
