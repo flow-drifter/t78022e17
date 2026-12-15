@@ -308,9 +308,19 @@ function readInventory(s: DemoState, resource: string, id: string | undefined, q
     case "devices": return ok(u.stations.filter(inScope).filter(d => isDevice(d) === (resource === "devices")).map(d => ({
       ...d, effective: [access(d, bindings.filter(b => b.edge === d.edge), assignment(u), d.edge)],
     })));
+    case "known-devices": return ok(listed(s).map(d => ({ id: d.id, edge: d.edge, mac: d.mac, name: d.name })));
     default: return refuse("Unavailable in this demo.");
   }
 }
+
+/** The clients and devices of the edges that have a controller. */
+const listed = (s: DemoState) => s.unifi.stations.filter(d => s.unifi.controllers[d.edge]);
+
+/** The controllers' ID of the client or device with this MAC; null when none lists it. */
+export const deviceIdOf = (s: DemoState, mac: unknown): string | null => listed(s).find(d => d.mac === mac)?.id ?? null;
+
+/** The MAC of the client or device with this ID; null when no controller lists it. */
+export const deviceMacOf = (s: DemoState, id: string | null): string | null => listed(s).find(d => d.id === id)?.mac ?? null;
 
 /** The same console, key and trust: what it said can still be believed. */
 function sameController(previous: ControllerView | undefined, c: ControllerBody): previous is ControllerView {

@@ -51,6 +51,13 @@ pub fn load_inputs(c: &Connection) -> CoreResult<InputRows> {
     Ok(out)
 }
 
+/// The read each edge's snapshot is, by edge.
+pub fn snapshot_reads(c: &Connection) -> rusqlite::Result<BTreeMap<String, String>> {
+    c.prepare("SELECT edge_id, read_id FROM unifi_sites")?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect()
+}
+
 const CONTROLLER_COLUMNS: &str =
     "generation, edge_id, url, api_key_secret, trust_store_id, pin_sha256, refresh_s,
     max_age_s, updated_at";

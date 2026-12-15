@@ -5,6 +5,7 @@
 //! | `GET controllers`, `GET`, `PUT controllers/{edge}` | each edge's own single-site controller |
 //! | `GET status` | per edge: its controller's reads, its snapshot's age, its assignment |
 //! | `GET networks`, `clients`, `devices` (`?edge=`) | the snapshots' objects, with bindings and effective profiles |
+//! | `GET known-devices` | every client and device with an ID, by name: what a device filter offers |
 //! | `GET bindings` (`?edge=`), `POST bindings` | the bindings; a previewed set of changes saved, all or none |
 //! | `POST preview` | what binding changes would change, without saving them |
 //! | `GET profile-usage` (`?profile=`) | what each profile serves: its networks, its groups and tags and their members |
@@ -317,6 +318,35 @@ pub enum AssignmentState {
     Missing,
 }
 
+/// Assignment changes that wait because core holds the edge's configuration back, and that one
+/// lacks profiles they name.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, JsonSchema)]
+pub struct AssignmentWaiting {
+    /// The profiles the edge's configuration lacks.
+    pub profiles: Vec<String>,
+    /// Why core holds the new configuration back.
+    pub reason: String,
+    /// Until when core sends the edge its previous assignment. `None` once it sends the current
+    /// one: under that one the edge refuses the DNS of clients these profiles apply to.
+    pub previous_until: Option<String>,
+}
+
+fn waiting(s: &AppState, edge: &str, issued: &super::Issued) -> Option<AssignmentWaiting> {
+    let (served, decision) = s.edges.publisher.served(edge);
+    let (served, held) = (served?, decision.held?);
+    let profiles = super::lacking(&issued.assignment, &served.config);
+    (!profiles.is_empty()).then(|| AssignmentWaiting {
+        profiles: profiles.into_iter().collect(),
+        reason: held.message,
+        previous_until: served
+            .manifest
+            .assignment
+            .as_ref()
+            .filter(|l| l.id != issued.lease.id)
+            .map(|l| ts_of(l.expires_at.saturating_sub(super::HANDOVER_S))),
+    })
+}
+
 /// An edge: its controller, its reads and snapshot, and its assignment.
 #[derive(Clone, Debug, Serialize, JsonSchema)]
 pub struct EdgeStatus {
@@ -337,6 +367,8 @@ pub struct EdgeStatus {
     pub applied: Option<String>,
     pub applied_at: Option<String>,
     pub state: AssignmentState,
+    /// Set while assignment changes wait for a configuration core holds back.
+    pub waiting: Option<AssignmentWaiting>,
 }
 
 /// `GET unifi/status`.
@@ -425,6 +457,7 @@ async fn status(State(s): State<SharedState>) -> ApiResult<Json<StatusView>> {
                 applied,
                 applied_at,
                 state,
+                waiting: issued.as_ref().and_then(|i| waiting(&s, &def.id, i)),
             })
         })
         .collect();
@@ -990,6 +1023,10 @@ async fn devices(
         }
     }
     Ok(Json(out))
+}
+
+async fn known_devices(State(s): State<SharedState>) -> ApiResult<Json<Vec<super::KnownDevice>>> {
+    Ok(Json(super::known_devices(&s).await?.list().to_vec()))
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -2103,6 +2140,11 @@ pub fn routes() -> Routes {
                 .query::<EdgeFilter>()
                 .ok::<Vec<DeviceView>>(),
             devices,
+        )
+        .route(
+            Op::get("/unifi/known-devices", "listKnownDevices", "The clients and UniFi devices the edges' controllers list with an ID, with their names: the devices the query log can be filtered by", T)
+                .ok::<Vec<super::KnownDevice>>(),
+            known_devices,
         )
         .route(
             Op::get("/unifi/bindings", "listUnifiBindings", "Bindings of networks to profiles, with where each stands", T)

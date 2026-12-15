@@ -130,7 +130,7 @@ Edge ◀──serves── Listener        Edge ◀──applies── published
   (`Bundle | block-common` on a feed; `Profile | kids` on a bundle), with the role
   (`block`, `allow`, `trial`, `safety check`, `lookup scope`). From A-6; computed in the UI until
   then.
-- A **device** page shows what its records say of its protection (`GET /devices/{key}/protection`):
+- A **device** page shows what its records say of its protection (`GET /devices/{id}/protection`):
   each profile its queries got, with how the edge chose it (`selected`). It links to where a
   profile is assigned: Networks, Client Devices and UniFi Devices. It never works out what a
   device would get now.
@@ -166,7 +166,7 @@ Rules:
 | `/temporary-allows` | Temporary allows (`?edge=` one edge's) | Investigate |
 | `/check` | Check a name (`?name=&qtype=&profile=&client=&address=`; A-16) | Investigate |
 | `/devices` | Seen devices | Protect |
-| `/devices/$deviceKey` | Device | Protect |
+| `/devices/$id` | Device | Protect |
 | `/profiles`, `/profiles/$profileId` | Profiles | Protect |
 | `/profiles/$profileId/devices` | A profile's devices and activity | Protect |
 | `/profiles/$profileId/trials/$bundleId` | Trial results | Protect |
@@ -1142,12 +1142,12 @@ keeps `useWindowState` for the old pages that still import it).
   profiles it changes and the bundles of another kind that hold the same list, where the same
   line does something else (an allow line in a block bundle is an exception for that bundle
   only). An exception in the record's reason is worded as that, not as an allow.
-- **A device known by its address** is searched by its key like any other device (`device=`,
-  which core matches against the key `/devices` lists: A-60), from its page, an alert, a temporary
-  allow and a trial's devices. The list says what that finds: the queries the edges attributed to
-  no named device, with a link to every query from the address (the source filter, `client=`),
-  which says "including any attributed to a named device". With a source address filter that
-  names another address no record can match both: core answers none, and the page says why.
+- **A device is named by the UniFi controller's ID of it** (`device=`, `/devices/$id`), so no MAC is
+  in an address. The filter is a picker over the clients and UniFi devices the edges' controllers
+  list, by name or MAC; core finds the MAC the records hold. A source without an ID (no MAC, or a MAC
+  no controller lists) has no device page: an alert, a temporary allow or a trial's device then links
+  to the queries from its address (`source=`) where that is known, and the list says "including any
+  attributed to a named device".
 - **Check a name** (`/check`) says what a profile's lists say about a name with today's list
   content: one statement, then the steps in the edge's order (special name, forward zone, allow
   bundles, block bundles, bundles on trial, lookup scopes), each with the rule that matched, its

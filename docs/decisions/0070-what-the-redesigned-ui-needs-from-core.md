@@ -30,7 +30,7 @@ says what core serves instead, and where it serves something other than what was
   whole; past that it says `complete: false` and where counting began (`from`).
 - **Separate reads rather than wider entity views** where the answer depends on more than the
   object (`/profiles/{id}/lookup-scopes`, `/profiles/{id}/managed` (removed by #72), `/feed-formats`,
-  `/devices/{key}/protection`, `/profiles/{id}/reach`, `/references`): the entity CRUD views stay
+  `/devices/{id}/protection`, `/profiles/{id}/reach`, `/references`): the entity CRUD views stay
   the stored objects, so a form that reads an object and writes it back never sends derived
   fields.
 - **Schema.** core.db is at version 13, edited in place (no migrations): alert history drops,
@@ -59,10 +59,14 @@ The edge says on each `q` record how it chose the profile (`selected`: `listener
 `client_mac`, `client_range`, `default`). It is optional end to end: an older edge sends none, a
 value core does not know reads as none, an older log partition reads NULL, and the UI says "not
 recorded". It is covered by the q-record fuzz target and the round-trip tests.
-`GET /devices/{key}/protection` gives what the configuration gives a plain request (the edge's
+`GET /devices/{id}/protection` gives what the configuration gives a plain request (the edge's
 order) and what the records show, each with how; `GET /profiles/{id}/reach` the reverse.
-`GET /devices` takes filters, a range and paging; `GET /devices/{key}` gives one of its rows, from all
+`GET /devices` takes filters, a range and paging; `GET /devices/{id}` gives one of its rows, from all
 the device's retained records.
+
+Every read that names one device takes the UniFi controller's ID of it (#804), and core finds its MAC:
+records, temporary allows and alerts keep the MAC, and core returns the current ID beside it. A source
+without a MAC, or whose MAC no edge's controller lists, has no ID: `source_addr` finds its queries.
 
 ### References and impact (A-6)
 

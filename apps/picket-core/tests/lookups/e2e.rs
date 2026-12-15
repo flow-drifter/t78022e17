@@ -137,6 +137,10 @@ async fn the_real_edge_activates_a_published_verdict_set_and_answers_from_it() {
         )
         .await
         .unwrap();
+    // Recorded before a profile attaches the provider, so the base core then publishes on its own
+    // holds both.
+    record(&c, "bad.example.org", VerdictKind::Block).await;
+    record(&c, "good.example.org", VerdictKind::Clean).await;
     c.state
         .config
         .apply(
@@ -153,13 +157,25 @@ async fn the_real_edge_activates_a_published_verdict_set_and_answers_from_it() {
         eventually(|| async { c.state.lookups.model().profiles.contains_key("kids") }).await,
         "the lookups runtime sees the profile"
     );
-    record(&c, "bad.example.org", VerdictKind::Block).await;
-    record(&c, "good.example.org", VerdictKind::Clean).await;
-    // Core publishes on its own (a base for the new `before_answer` provider, then deltas); this makes the
-    // first base hold both verdicts at once.
-    picket_core::lookups::verdict_sets::rebuild_base(&c.state, "q9")
-        .await
-        .unwrap();
+    // A base still on its way could replace the delta published below with a head read before
+    // `bad2.example.org` was recorded.
+    common::wait::poll("core's base of the set, and no other base on its way", || async {
+        let published = c
+            .state
+            .db
+            .read(|db| {
+                Ok::<_, anyhow::Error>(db.query_row(
+                    "SELECT count(*) FROM verdict_set_state WHERE provider_id = 'q9'",
+                    [],
+                    |r| r.get::<_, i64>(0),
+                )?)
+            })
+            .await
+            .unwrap();
+        let bases = c.state.scheduler.heavy.queue_view(Some("verdict_base"));
+        published == 1 && bases.running.is_none() && bases.waiting.is_empty()
+    })
+    .await;
 
     let d = dirs();
     std::fs::create_dir_all(d.config.parent().unwrap()).unwrap();
@@ -304,14 +320,18 @@ async fn the_real_edge_activates_a_published_verdict_set_and_answers_from_it() {
         }
     }
     assert!(ok, "the edge activates the delta");
-    assert!(matches!(
-        ask(&edge, "bad2.example.org").await,
-        SyncResult::Verdict {
-            verdict: StoredVerdict::Block { .. },
-            source: Source::Set,
-            ..
-        }
-    ));
+    let answer = ask(&edge, "bad2.example.org").await;
+    assert!(
+        matches!(
+            answer,
+            SyncResult::Verdict {
+                verdict: StoredVerdict::Block { .. },
+                source: Source::Set,
+                ..
+            }
+        ),
+        "bad2.example.org from the delta: {answer:?}"
+    );
     assert!(matches!(
         ask(&edge, "bad.example.org").await,
         SyncResult::Verdict {

@@ -584,6 +584,13 @@
             ],
             "description": "The device context of the edge's record that raised the alert first, worked\nout at that record's time and kept with the alert (#729); null otherwise."
           },
+          "device_id": {
+            "description": "The controller's ID now of the device the alert's `details.device` names by its MAC; null\nwhen it names none, or none lists it.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "history": {
             "description": "Every raise and resolve core keeps: the first row and the newest, 1,000 in all.",
             "items": {
@@ -1225,6 +1232,34 @@
             "type": "string"
           }
         ]
+      },
+      "AssignmentWaiting": {
+        "description": "Assignment changes that wait because core holds the edge's configuration back, and that one\nlacks profiles they name.",
+        "properties": {
+          "previous_until": {
+            "description": "Until when core sends the edge its previous assignment. `None` once it sends the current\none: under that one the edge refuses the DNS of clients these profiles apply to.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "profiles": {
+            "description": "The profiles the edge's configuration lacks.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "reason": {
+            "description": "Why core holds the new configuration back.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "profiles",
+          "reason"
+        ],
+        "type": "object"
       },
       "AsyncLookup": {
         "properties": {
@@ -3616,6 +3651,13 @@
               "null"
             ]
           },
+          "id": {
+            "description": "The controller's ID of it now, which addresses its page; null for an address-keyed\ndevice, or a MAC no edge's controller lists. Filled by the API.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "key": {
             "description": "The device's key in logs: its MAC, else its address.",
             "type": "string"
@@ -3875,6 +3917,13 @@
           "blocked": {
             "format": "int64",
             "type": "integer"
+          },
+          "id": {
+            "description": "The controller's ID of the device with this MAC now, when there is one. Filled by the API.",
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "key": {
             "type": "string"
@@ -5349,6 +5398,17 @@
           "state": {
             "$ref": "#/components/schemas/AssignmentState"
           },
+          "waiting": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/AssignmentWaiting"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Set while assignment changes wait for a configuration core holds back."
+          },
           "writes_enabled": {
             "description": "The last complete read is recent and found a key whose role permits writes, and no read\nsince found more than one site.",
             "type": "boolean"
@@ -6292,6 +6352,13 @@
           },
           "device": {
             "description": "The device's MAC, else null.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "device_id": {
+            "description": "The controller's ID of `device` now; null when none lists it. Added when the copy is read.",
             "type": [
               "string",
               "null"
@@ -8961,6 +9028,35 @@
         ],
         "type": "object"
       },
+      "KnownDevice": {
+        "description": "A client or UniFi device an edge's controller lists with an ID.",
+        "properties": {
+          "edge": {
+            "description": "The edge whose controller lists it.",
+            "type": "string"
+          },
+          "id": {
+            "description": "The controller's ID of it: what device pages and filters take.",
+            "type": "string"
+          },
+          "mac": {
+            "type": "string"
+          },
+          "name": {
+            "description": "The controller's name for it, else a client's hostname.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "id",
+          "edge",
+          "mac"
+        ],
+        "type": "object"
+      },
       "LaggedEvent": {
         "description": "A `lagged` frame's data: this socket missed `missed` events (it closes next; refetch).",
         "properties": {
@@ -9831,6 +9927,13 @@
               }
             ],
             "description": "Its device and where it was at the record's time, from the UniFi topology core still\nkeeps; null for a record without the evidence to place one."
+          },
+          "device_id": {
+            "description": "The controller's ID of `device` now; null when none lists it. Filled by the API.",
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "device_key": {
             "description": "The device's edge-scoped stable key (`mac:…` or `addr:…`): limits,\ntemporary allows and alert grouping use it.",
@@ -13314,7 +13417,7 @@
             "type": "string"
           },
           "source": {
-            "description": "`upload` (the UI API), `cli` (offline recovery), or `upgrade` (a new core release).",
+            "description": "`cli` (offline recovery) or `upgrade` (a new core release).",
             "type": "string"
           },
           "updated_at": {
@@ -13867,18 +13970,13 @@
         "description": "Where a recovery operation stands (decision record 0240).",
         "oneOf": [
           {
-            "const": "validating",
-            "description": "The archive is stored; its validation runs (again after a restart).",
-            "type": "string"
-          },
-          {
             "const": "rejected",
             "description": "The archive was refused; nothing changed. Final.",
             "type": "string"
           },
           {
             "const": "accepted",
-            "description": "The candidate passed every check; core restarts to install it.",
+            "description": "The candidate passed every check; the next start of core installs it.",
             "type": "string"
           },
           {
@@ -15465,13 +15563,14 @@
         "type": "object"
       },
       "Protection": {
-        "description": "`GET /devices/{key}/protection`.",
+        "description": "`GET /devices/{id}/protection`.",
         "properties": {
           "complete": {
             "description": "False when the 1,000-row cap cut `observed`.",
             "type": "boolean"
           },
           "device": {
+            "description": "The device's MAC.",
             "type": "string"
           },
           "observed": {
@@ -16929,7 +17028,7 @@
         "type": "object"
       },
       "RecoveryView": {
-        "description": "`GET instance/recovery`: the recovery under way, if any, and the last ones.",
+        "description": "`GET instance/recovery`: the recovery or upgrade under way, if any, and the last ones.",
         "properties": {
           "current": {
             "anyOf": [
@@ -16940,7 +17039,7 @@
                 "type": "null"
               }
             ],
-            "description": "The operation under way (`validating` or `accepted`; the others only last while core\nisn't serving)."
+            "description": "The operation under way, if any (only while startup has not yet confirmed an install)."
           },
           "dataset": {
             "description": "The dataset this core serves: a new one after each recovery.",
@@ -16952,15 +17051,10 @@
               "$ref": "#/components/schemas/Operation"
             },
             "type": "array"
-          },
-          "restarting": {
-            "description": "Core is about to restart to install `current`.",
-            "type": "boolean"
           }
         },
         "required": [
           "recent",
-          "restarting",
           "dataset"
         ],
         "type": "object"
@@ -20825,6 +20919,13 @@
               "null"
             ]
           },
+          "device_id": {
+            "description": "The controller's ID of `device` now; null when none lists it.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "edge": {
             "type": "string"
           },
@@ -20940,6 +21041,13 @@
           "count": {
             "format": "int64",
             "type": "integer"
+          },
+          "id": {
+            "description": "In a list of devices: the controller's ID of the one with this MAC now, when there is one.\nFilled by the API.",
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "key": {
             "type": "string"
@@ -25260,13 +25368,13 @@
         ]
       }
     },
-    "/api/ui/v1/devices/{key}": {
+    "/api/ui/v1/devices/{id}": {
       "get": {
         "operationId": "getDevice",
         "parameters": [
           {
             "in": "path",
-            "name": "key",
+            "name": "id",
             "required": true,
             "schema": {
               "type": "string"
@@ -25298,19 +25406,19 @@
             "description": "Error"
           }
         },
-        "summary": "One device by its key, as /devices lists it, from all its retained records; 404 when none is retained",
+        "summary": "One client or UniFi device by its controller's ID, as /devices lists it, from all its retained records (zero counts when none is retained); 404 when no edge's controller lists it now",
         "tags": [
           "logs"
         ]
       }
     },
-    "/api/ui/v1/devices/{key}/protection": {
+    "/api/ui/v1/devices/{id}/protection": {
       "get": {
         "operationId": "getDeviceProtection",
         "parameters": [
           {
             "in": "path",
-            "name": "key",
+            "name": "id",
             "required": true,
             "schema": {
               "type": "string"
@@ -31085,125 +31193,7 @@
             "description": "Error"
           }
         },
-        "summary": "The instance recovery under way, if any, and the last ones (decision record 0240)",
-        "tags": [
-          "settings"
-        ]
-      },
-      "post": {
-        "operationId": "startRecovery",
-        "parameters": [
-          {
-            "$ref": "#/components/parameters/UiMutationHeader"
-          },
-          {
-            "$ref": "#/components/parameters/DatasetHeader"
-          }
-        ],
-        "requestBody": {
-          "content": {
-            "application/octet-stream": {
-              "schema": {
-                "$ref": "#/components/schemas/BackupFile"
-              }
-            },
-            "application/zstd": {
-              "schema": {
-                "$ref": "#/components/schemas/BackupFile"
-              }
-            }
-          },
-          "required": true
-        },
-        "responses": {
-          "202": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Operation"
-                }
-              }
-            },
-            "description": "Success"
-          },
-          "401": {
-            "$ref": "#/components/responses/Unauthenticated"
-          },
-          "408": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            },
-            "description": "The upload sent nothing for 60 s."
-          },
-          "409": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            },
-            "description": "Another upload or recovery runs (`busy`, `recovery_running`). `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again."
-          },
-          "413": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            },
-            "description": "The file is larger than a backup this release recovers."
-          },
-          "415": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            },
-            "description": "Another media type than application/zstd or application/octet-stream."
-          },
-          "503": {
-            "$ref": "#/components/responses/Starting"
-          },
-          "507": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            },
-            "description": "The data disk has too little free space for the file."
-          },
-          "default": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            },
-            "description": "Error"
-          }
-        },
-        "security": [
-          {
-            "session": [],
-            "ui": []
-          },
-          {
-            "sessionPlain": [],
-            "ui": []
-          }
-        ],
-        "summary": "Recover the instance from a backup (decision record 0240): the file is stored and validated in the background; once accepted, core restarts, installs it, and keeps the state it replaced for 7 days. Answered once the file is stored (202), with the operation to follow in GET instance/recovery. 409 while another upload or recovery runs; 413 past the bound; 408 when the upload stalls (60 s idle, 4 h in all); 415 for another media type; 507 without room on the data disk",
+        "summary": "Recent instance recoveries and core upgrades (decision record 0240)",
         "tags": [
           "settings"
         ]
@@ -31656,7 +31646,7 @@
             }
           },
           {
-            "description": "A device key, as `GET devices` gives it: the MAC an edge saw for the client, or its\naddress when the edge saw none (a MAC-keyed device's records are not found by its\naddress: `source_addr` finds them).",
+            "description": "The controller's ID of a client or UniFi device (400 when no edge's controller lists it\nnow): the records that name its MAC. `source_addr` finds the rest by their address.",
             "in": "query",
             "name": "device",
             "required": false,
@@ -31814,7 +31804,7 @@
             }
           },
           {
-            "description": "A device key, as `GET devices` gives it.",
+            "description": "The controller's ID of a client or UniFi device (400 when no edge's controller lists it\nnow).",
             "in": "query",
             "name": "device",
             "required": false,
@@ -33845,7 +33835,7 @@
         "operationId": "getQuerySummary",
         "parameters": [
           {
-            "description": "A device key (its MAC or address).",
+            "description": "The controller's ID of a client or UniFi device (400 when no edge's controller lists it\nnow).",
             "in": "query",
             "name": "device",
             "required": false,
@@ -35289,7 +35279,7 @@
             }
           },
           {
-            "description": "Only this device's would-blocks: a device key as `/devices` lists it (A-19).",
+            "description": "Only this device's would-blocks: the controller's ID of a client or UniFi device (400 when\nno edge's controller lists it now).",
             "in": "query",
             "name": "device",
             "required": false,
@@ -36162,6 +36152,43 @@
           }
         },
         "summary": "A cached UniFi device thumbnail",
+        "tags": [
+          "unifi"
+        ]
+      }
+    },
+    "/api/ui/v1/unifi/known-devices": {
+      "get": {
+        "operationId": "listKnownDevices",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/KnownDevice"
+                  },
+                  "type": "array"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "summary": "The clients and UniFi devices the edges' controllers list with an ID, with their names: the devices the query log can be filtered by",
         "tags": [
           "unifi"
         ]

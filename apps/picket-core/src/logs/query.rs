@@ -193,9 +193,8 @@ pub struct LogQuery {
     pub edge: Option<String>,
     /// The client's address.
     pub source_addr: Option<String>,
-    /// A device key, as `GET devices` gives it: the MAC an edge saw for the client, or its
-    /// address when the edge saw none (a MAC-keyed device's records are not found by its
-    /// address: `source_addr` finds them).
+    /// The controller's ID of a client or UniFi device (400 when no edge's controller lists it
+    /// now): the records that name its MAC. `source_addr` finds the rest by their address.
     pub device: Option<String>,
     /// A query name.
     pub qname: Option<String>,
@@ -222,7 +221,7 @@ pub struct LogQuery {
     pub limit: Option<usize>,
 }
 
-/// The filters of `GET logs`, read and checked once.
+/// The filters of `GET logs`, read and checked once; `device` is the MAC its ID named.
 struct Filters {
     from: Timestamp,
     to: Timestamp,
@@ -290,13 +289,7 @@ impl Filters {
             add(" AND e.client_ip = ?", Box::new(c.clone()), &mut clause);
         }
         if let Some(d) = &self.device {
-            // `coalesce(e.device, e.client_ip) = ?`, the device list's key, written so the
-            // device and address indexes serve it.
-            add(
-                " AND (e.device = ? OR (e.device IS NULL AND e.client_ip = ?))",
-                Box::new(d.clone()),
-                &mut clause,
-            );
+            add(" AND e.device = ?", Box::new(d.clone()), &mut clause);
         }
         if let Some(n) = &self.qname {
             match self.mode.as_str() {
@@ -358,7 +351,8 @@ pub struct LogTotalsQuery {
     pub edge: Option<String>,
     /// The client's address.
     pub source_addr: Option<String>,
-    /// A device key, as `GET devices` gives it.
+    /// The controller's ID of a client or UniFi device (400 when no edge's controller lists it
+    /// now).
     pub device: Option<String>,
     /// A query name.
     pub qname: Option<String>,
@@ -714,6 +708,8 @@ pub struct LogDetail {
     /// Its device and where it was at the record's time, from the UniFi topology core still
     /// keeps; null for a record without the evidence to place one.
     pub device_context: Option<crate::unifi::topology::DeviceContext>,
+    /// The controller's ID of `device` now; null when none lists it. Filled by the API.
+    pub device_id: Option<String>,
 }
 
 /// How the edge chose the record's profile (A-4's `selected`).
@@ -1371,6 +1367,7 @@ pub fn detail(store: &LogStore, core: &Connection, id: &str, now: &str) -> Resul
         would_blocks,
         context,
         device_context,
+        device_id: None,
     }))
 }
 
@@ -1435,6 +1432,10 @@ impl Scope {
 #[derive(Clone, Debug, Serialize, JsonSchema, PartialEq)]
 pub struct TopItem {
     pub key: String,
+    /// In a list of devices: the controller's ID of the one with this MAC now, when there is one.
+    /// Filled by the API.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
     pub count: i64,
     /// The bundle that decided most of its blocks (device and profile views).
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1515,6 +1516,7 @@ fn agg_top(tmp: &Connection, limit: usize) -> Result<Vec<TopItem>> {
         .query_map([limit], |r| {
             Ok(TopItem {
                 key: r.get(0)?,
+                id: None,
                 count: r.get(1)?,
                 bundle: r.get(2)?,
             })
@@ -1573,6 +1575,9 @@ pub fn top(store: &LogStore, kind: &str, scope: &Scope, limit: usize) -> Result<
 pub struct Device {
     /// The device's key in logs: its MAC, else its address.
     pub key: String,
+    /// The controller's ID of it now, which addresses its page; null for an address-keyed
+    /// device, or a MAC no edge's controller lists. Filled by the API.
+    pub id: Option<String>,
     /// The key when it is a MAC; null for an address-keyed device.
     pub mac: Option<String>,
     /// The MACs core knows for it (lowercase): the key when it is a MAC; for an address-keyed
@@ -1597,8 +1602,8 @@ pub struct Device {
 /// The filters of `GET devices` (UI need A-28).
 #[derive(Clone, Debug, Default)]
 pub struct DeviceFilter {
-    /// The one device with this key (`GET devices/{key}`).
-    pub key: Option<String>,
+    /// The one device with this MAC (`GET devices/{id}`).
+    pub mac: Option<String>,
     /// Part of the key or an address (case-insensitive).
     pub q: Option<String>,
     /// Devices whose records in the range name this profile.
@@ -1628,8 +1633,7 @@ fn is_mac(s: &str) -> bool {
             .all(|p| p.len() == 2 && p.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
-/// The condition of a device read's records and its arguments. For an address key, other devices'
-/// records at that address too: the MAC hint is read from them.
+/// The condition of a device read's records and its arguments.
 fn device_clause(f: &DeviceFilter) -> (String, Vec<String>) {
     let mut clause = String::from("WHERE 1");
     let mut args: Vec<String> = Vec::new();
@@ -1642,9 +1646,9 @@ fn device_clause(f: &DeviceFilter) -> (String, Vec<String>) {
         args.push(e.clone());
         clause.push_str(&format!(" AND edge_id = ?{}", args.len()));
     }
-    if let Some(k) = &f.key {
-        args.push(k.clone());
-        clause.push_str(&format!(" AND (device = ?{0} OR client_ip = ?{0})", args.len()));
+    if let Some(m) = &f.mac {
+        args.push(m.clone());
+        clause.push_str(&format!(" AND device = ?{}", args.len()));
     }
     (clause, args)
 }
@@ -1735,6 +1739,7 @@ impl Seen {
             last_seen: (!self.last.is_empty()).then_some(self.last),
             queries: self.queries,
             key,
+            id: None,
         }
     }
 }
@@ -1802,9 +1807,6 @@ pub fn devices(store: &LogStore, f: &DeviceFilter) -> Result<(Vec<Device>, bool)
                 continue;
             }
             hints.note(&key, &s);
-            if f.key.as_ref().is_some_and(|k| *k != key) {
-                continue;
-            }
             if !seen.contains_key(&key) && seen.len() >= MAX_DEVICES {
                 complete = false;
                 continue;
@@ -1825,6 +1827,19 @@ pub fn devices(store: &LogStore, f: &DeviceFilter) -> Result<(Vec<Device>, bool)
     }
     items.sort_by(|a, b| b.last_seen.cmp(&a.last_seen).then(a.key.cmp(&b.key)));
     Ok((items, complete))
+}
+
+/// The device with this MAC, from every record the log keeps: without counts or addresses when
+/// none names it.
+pub fn device(store: &LogStore, mac: &str) -> Result<Device> {
+    let f = DeviceFilter {
+        mac: Some(mac.to_owned()),
+        ..Default::default()
+    };
+    let (mut items, _) = devices(store, &f)?;
+    Ok(items
+        .pop()
+        .unwrap_or_else(|| Seen::default().into_device(mac.to_owned(), &AddressMacs::default())))
 }
 
 /// One temporary allow on a device: those in force at some time in the window, newest first.
@@ -1924,6 +1939,8 @@ fn allows_of(core: &Connection, devices: &[EdgeDevice], from: &str, now: &str) -
 #[derive(Clone, Debug, Serialize, JsonSchema)]
 pub struct DeviceCount {
     pub key: String,
+    /// The controller's ID of the device with this MAC now, when there is one. Filled by the API.
+    pub id: Option<String>,
     pub queries: i64,
     pub blocked: i64,
 }
@@ -1949,6 +1966,7 @@ pub struct Summary {
 /// The device or profile condition of a summary.
 #[derive(Clone, Debug)]
 pub enum Subject {
+    /// By its MAC.
     Device(String),
     Profile(String),
 }
@@ -2010,7 +2028,7 @@ pub fn summary(
     temporary_allows: Vec<AllowView>,
 ) -> Result<(Summary, Vec<EdgeDevice>)> {
     let (cond, val) = match subject {
-        Subject::Device(d) => ("AND coalesce(device, client_ip) = ?3", d.clone()),
+        Subject::Device(d) => ("AND device = ?3", d.clone()),
         Subject::Profile(p) => ("AND profile = ?3", p.clone()),
     };
     let steps = (scope.secs() / scope.step_s).max(1);
@@ -2106,6 +2124,7 @@ pub fn summary(
             .into_iter()
             .map(|(key, (queries, blocked))| DeviceCount {
                 key,
+                id: None,
                 queries,
                 blocked,
             })
@@ -2284,11 +2303,11 @@ fn trial_results_capped(
             args.push(e);
             filter.push_str(&format!(" AND e.edge_id = ?{}", args.len()));
         }
-        // A-19: one device's share, by the key `/devices` lists it under.
+        // One device's share, by its MAC.
         let dev_key = device.map(str::to_string);
         if let Some(d) = &dev_key {
             args.push(d);
-            filter.push_str(&format!(" AND coalesce(e.device, e.client_ip) = ?{}", args.len()));
+            filter.push_str(&format!(" AND e.device = ?{}", args.len()));
         }
         // The whole hour's count, then a bounded pass for the names and devices.
         let in_hour: i64 = p
@@ -2372,6 +2391,7 @@ fn trial_results_capped(
         .into_iter()
         .map(|(key, count)| TopItem {
             key,
+            id: None,
             count,
             bundle: None,
         })
@@ -2462,6 +2482,8 @@ pub struct EvidenceRecord {
     pub response: Option<String>,
     /// `response` decoded (A-30), added when the copy is read.
     pub response_decoded: Option<DecodedMessage>,
+    /// The controller's ID of `device` now; null when none lists it. Added when the copy is read.
+    pub device_id: Option<String>,
 }
 
 /// `GET alerts/{id}/evidence?cursor&limit` (cursor pagination).

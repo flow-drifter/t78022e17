@@ -230,10 +230,10 @@ function SettingsBody({ settings, tab }: { settings: ReturnType<typeof useSettin
       <div role="tabpanel" id={`tabpanel-${tab}`} aria-labelledby={`tab-${tab}`} tabIndex={0} className="outline-none" onClickCapture={onProblemLink} onSubmitCapture={onSubmit}>
         {tab === "identity" && <IdentityTab view={view} />}
         {tab === "password" && <PasswordTab />}
-        {/* Without the settings, the tabs that do not need them still work: a recovery is the way
-            back from a configuration core cannot serve. */}
+        {/* Without the settings, the tabs that do not need them still work (backups and
+            recovery history stay reachable). */}
         {tab === "export" && !view && !settings.isPending && <ErrorState error={settings.error} onRetry={() => void settings.refetch()} />}
-        {tab === "export" && <BackupTab draftDirty={api.form.dirty} />}
+        {tab === "export" && <BackupTab />}
         {!view && tab !== "identity" && tab !== "password" && tab !== "export" && (settings.isPending ? <Skeleton className="h-64 w-full" aria-label="Loading" /> : <ErrorState error={settings.error} onRetry={() => void settings.refetch()} />)}
         {!formTab && api.form.dirty && (
           <p role="status" className="mt-4 rounded-md border border-dashed px-3 py-2 text-body" data-slot="draft-elsewhere">

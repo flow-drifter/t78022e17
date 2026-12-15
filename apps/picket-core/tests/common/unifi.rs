@@ -122,6 +122,30 @@ pub async fn bind(c: &Core, edge: &FakeEdge, mut body: Value) -> Value {
     v[0].clone()
 }
 
+/// Connects each edge to its own controller, whose complete read lists the clients given as
+/// (ID, MAC), without a profile: logged records of those MACs then have an ID.
+pub async fn list_clients(c: &Core, edges: &[(&FakeEdge, &[(&str, &str)])]) {
+    // All first: setting the key again starts every controller that uses it anew.
+    for (edge, _) in edges {
+        connect(c, &edge.id).await;
+    }
+    let at = picket_api::time::format_micros(&c.state.clock.now());
+    for (edge, clients) in edges {
+        let clients: Vec<Value> = clients
+            .iter()
+            .map(|(id, mac)| json!({"id": id, "mac": mac, "name": format!("name of {id}")}))
+            .collect();
+        let read = json!({
+            "read_id": format!("listed-{}", edge.id), "started_at": at, "observed_at": at, "complete": true,
+            "capabilities": {"groups": true, "tags": true, "adoption": true, "role": "admin"},
+            "site": {"id": "s1", "name": "default", "desc": "Home", "networks": [], "clients": clients,
+                     "devices": [], "groups": [], "tags": []}
+        });
+        let (st, v) = post_read(c, edge, &read).await;
+        assert_eq!((st, &v["stored"]), (StatusCode::OK, &json!(true)), "{v}");
+    }
+}
+
 /// The MAC of the client [`assign`] lists at 192.0.2.20.
 pub const CLIENT: &str = "02:00:00:00:00:20";
 /// Another at 192.0.2.21, in the profile's own group.

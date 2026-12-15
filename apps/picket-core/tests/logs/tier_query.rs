@@ -8,6 +8,7 @@ use std::time::Duration;
 
 use common::bundles::{build_row, get, put_entity, save, settle, ui, wait};
 use common::logs::{Setup, short, ts};
+use common::unifi::list_clients;
 use jiff::Timestamp;
 use serde_json::{Value, json};
 
@@ -104,8 +105,10 @@ async fn a_record_keeps_why_the_firewall_failed_the_query() {
 async fn the_summary_holds_no_core_db_reader_while_it_reads_partitions() {
     let s = Setup::new(None).await;
     let now = Timestamp::now() - jiff::SignedDuration::from_secs(30);
-    s.post(vec![s.block("b-s", 1, now, "ads.example", "ads.example")])
-        .await;
+    list_clients(&s.c, &[(&s.edge, &[("c-tablet", "02:00:00:00:00:10")])]).await;
+    let mut blocked = s.block("b-s", 1, now, "ads.example", "ads.example");
+    blocked["device"] = json!("02:00:00:00:00:10");
+    s.post(vec![blocked]).await;
     // An older partition in the window that only this test opens, locked so its reader waits.
     let old =
         picket_core::logs::partition::hour_start(&(Timestamp::now() - jiff::SignedDuration::from_hours(3)));
@@ -143,7 +146,7 @@ async fn the_summary_holds_no_core_db_reader_while_it_reads_partitions() {
     let req = ui(
         &s.c,
         reqwest::Method::GET,
-        "/query-summary?device=tablet&window=24h",
+        "/query-summary?device=c-tablet&window=24h",
     );
     let summary = tokio::spawn(async move { req.send().await.map(|r| r.status()) });
     // The summary is inside its partition scan, waiting on the lock (a 5 s busy timeout), once it
@@ -208,7 +211,7 @@ async fn the_summary_holds_no_core_db_reader_while_it_reads_partitions() {
         "every core.db reader is free while the summary reads log partitions"
     );
     // Unlocked, the summary answers.
-    let (st, sum) = get(&s.c, "/query-summary?device=tablet&window=24h").await;
+    let (st, sum) = get(&s.c, "/query-summary?device=c-tablet&window=24h").await;
     assert_eq!(st, 200, "{sum}");
     assert_eq!(sum["queries"], 1, "{sum}");
     assert_eq!(sum["blocked"], 1, "{sum}");

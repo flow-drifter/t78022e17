@@ -846,6 +846,24 @@ impl Topology {
 }
 
 impl Assignment {
+    /// Every profile it names, repeated as often as it names it.
+    pub fn profiles(&self) -> impl Iterator<Item = &str> {
+        self.networks
+            .iter()
+            .flat_map(|n| n.profile.iter().chain(&n.additional))
+            .chain(
+                self.clients
+                    .iter()
+                    .flat_map(|c| c.profiles.iter().chain(&c.allowed)),
+            )
+            .chain(
+                self.devices
+                    .iter()
+                    .flat_map(|d| d.profiles.iter().chain(&d.allowed)),
+            )
+            .map(String::as_str)
+    }
+
     /// The canonical bytes an edge fetches (`assignments/<fp>/<id>.json`) and core stores.
     pub fn canonical_bytes(&self) -> Vec<u8> {
         crate::ids::canonical_json(&serde_json::to_value(self).unwrap_or_default())
@@ -1387,6 +1405,30 @@ pub fn is_object_id(s: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An edge whose config lacks any of these can't serve the assignment whole.
+    #[test]
+    fn an_assignment_names_the_profiles_it_allows_too() {
+        let own = |p: &str, a: &str| (vec![p.to_owned()], vec![a.to_owned()]);
+        let ((cp, ca), (dp, da)) = (own("kids", "guests"), own("infra", "iot"));
+        let a = Assignment {
+            clients: vec![ClientAssignment {
+                profiles: cp,
+                allowed: ca,
+                ..ClientAssignment::default()
+            }],
+            devices: vec![DeviceAssignment {
+                profiles: dp,
+                allowed: da,
+                ..DeviceAssignment::default()
+            }],
+            ..Assignment::default()
+        };
+        assert_eq!(
+            a.profiles().collect::<Vec<_>>(),
+            ["kids", "guests", "infra", "iot"]
+        );
+    }
 
     #[test]
     fn write_ops_round_trip() {

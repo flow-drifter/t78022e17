@@ -13,6 +13,7 @@ import { StatusBadge, StatusText } from "@/components/patterns/status";
 import { JsonBlock, Mono, SafeText } from "@/components/patterns/text";
 import { Button } from "@/components/ui/button";
 import type { Alert } from "@/api/types";
+import { DeviceLink, DeviceQueries } from "@/features/devices/link";
 import { DecisionBadge } from "@/features/queries/evidence";
 import { reasonWords } from "@/features/queries/reason";
 import { saveBase64, saveJson } from "@/lib/bytes";
@@ -102,10 +103,12 @@ function CopyDetail({ copy: it, alertId }: { copy: Copy; alertId: number }) {
       "Device",
       who ? (
         <span className="flex flex-wrap gap-x-3">
-          <Link to="/devices/$deviceKey" params={{ deviceKey: who }} search={scope} className={link}>
+          <DeviceLink id={it.device_id} search={scope} className={link}>
             <SafeText>{who}</SafeText>
-          </Link>
-          <Link to="/queries" search={{ ...scope, device: who }} className={link}>View surrounding queries</Link>
+          </DeviceLink>
+          <DeviceQueries id={it.device_id} address={it.source_addr} search={scope} className={link}>
+            View surrounding queries
+          </DeviceQueries>
         </span>
       ) : (
         "Not reported"

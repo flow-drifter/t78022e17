@@ -7,6 +7,7 @@ import { Panel } from "@/components/patterns/page";
 import { RefetchError } from "@/components/patterns/states";
 import { Button } from "@/components/ui/button";
 import type { Alert, AlertKindView } from "@/api/types";
+import { deviceFilter } from "@/features/devices/link";
 import { useFeedStatus } from "@/features/feeds/data";
 import { PendingActions } from "@/features/feeds/updates";
 import { escapeControl } from "@/lib/text";
@@ -49,9 +50,11 @@ const PROXIES: Place = { label: "Open proxies", to: "/proxies" };
 const DEVICES: Place = { label: "Open devices", to: "/devices" };
 const STATUS: Place = { label: "Open Status", to: "/system" };
 const networks = (a: Alert): Place => ({ label: "Open networks", to: "/networks", search: { edge: a.edge ?? undefined } });
-const device = (d: Details): Place | null => {
-  const key = text(d.device) ?? text(d.source_addr);
-  return key ? { label: "Open the device", to: "/devices/$deviceKey", params: { deviceKey: key } } : null;
+/** The alert's device, by the controller's ID core found for it; else the queries of the address it asked from. */
+const device = (d: Details, id: string | null): Place | null => {
+  const filter = deviceFilter(id, text(d.source_addr));
+  if (!filter) return null;
+  return "device" in filter ? { label: "Open the device", to: "/devices/$id", params: { id: filter.device } } : { label: "See its address's queries", to: "/queries", search: filter };
 };
 /** A profile's settings say which of its blocks raise an alert. */
 const alertRules = (d: Details): Place | null => {
@@ -78,7 +81,7 @@ const picketFault = (a: Alert): Fix => ({
   places: [edge(a, "Open the edge"), edgeLog(a)],
 });
 
-const FIX: Record<string, (a: Alert, d: Details) => Fix> = {
+const FIX: Record<string, (a: Alert, d: Details, deviceId: string | null) => Fix> = {
   feed_held: (a, d) => {
     const run = num(d.run);
     return {
@@ -112,8 +115,8 @@ const FIX: Record<string, (a: Alert, d: Details) => Fix> = {
   allow_override: (a, d) => ({ how: "Take the names out of the allow bundle if they should be blocked.", places: [bundleOf(text(d.by_bundle), "Open the allow bundle", "findings"), bundle(a, "Open the block bundle", "findings")] }),
   safety_finding: (a, d) => ({ how: "Review the names. Allow the ones that should not be blocked, or take the feed out of the bundle.", places: [{ label: "Review the findings", to: "/safety-checks", search: { bundle: text(d.by_bundle) ?? undefined } }, feed(a, "Open the feed")] }),
 
-  category_blocked: (_, d) => ({ how: "The device was protected. Check the device if it should not have asked for the name; allow the name if it was blocked by mistake.", places: [device(d), alertRules(d)] }),
-  category_answered: (_, d) => ({ how: "The device reached the name, so check the device. Block the name if no list your profiles use blocks it yet.", places: [device(d), lookupProvider(d, "Open the lookup provider")] }),
+  category_blocked: (_, d, id) => ({ how: "The device was protected. Check the device if it should not have asked for the name; allow the name if it was blocked by mistake.", places: [device(d, id), alertRules(d)] }),
+  category_answered: (_, d, id) => ({ how: "The device reached the name, so check the device. Block the name if no list your profiles use blocks it yet.", places: [device(d, id), lookupProvider(d, "Open the lookup provider")] }),
   dnssec_bogus: () => ({ how: "The zone's owner has to correct its signatures. If other names fail too, check your upstreams and core's clock.", places: [{ label: "See the audit's results", to: "/dnssec" }, { label: "Open upstreams", to: "/upstreams" }] }),
   dnssec_unavailable: (_, d) => ({ how: "Check that core can reach the upstream group the audit asks.", places: [group(text(d.group)), settings("Change the audit's settings", "dnssec")] }),
   upstream_disagrees: () => ({ how: "Check whether the upstream that answered changes answers. Use another one if it does.", places: [{ label: "Open upstreams", to: "/upstreams" }, settings("Change the cross-check", "dnssec")] }),
@@ -152,7 +155,7 @@ const FIX: Record<string, (a: Alert, d: Details) => Fix> = {
   proxy_unreachable: () => ({ how: "Correct the proxy's address, or where it can be reached from.", places: [PROXIES] }),
   edge_external_health_failed: externalHealth,
   edge_external_health_repaired: externalHealth,
-  edge_tls_version_refused: (_, d) => ({ how: "Update the device, or have it use plain DNS.", places: [device(d), DEVICES] }),
+  edge_tls_version_refused: (_, d, id) => ({ how: "Update the device, or have it use plain DNS.", places: [device(d, id), DEVICES] }),
   edge_firmware_check_failed: (a) => ({ how: "Check what the edge reports since the firmware changed, and run its installer again if parts are missing.", places: [edge(a, "Open the edge"), edgeLog(a)] }),
   edge_firmware_unsupported: (a) => ({ how: "Update the device's firmware, or change the minimum core accepts.", places: [settings("Change the supported firmware", "edges"), edge(a, "Open the edge")] }),
   edge_unifi_assignment: trafficRefusal,
@@ -181,9 +184,9 @@ const FIX: Record<string, (a: Alert, d: Details) => Fix> = {
 };
 
 /** What corrects an alert's cause and where. A kind core adds later gets the objects it names. */
-export function fixOf(a: Alert): { how: string; places: Place[] } {
+export function fixOf(a: Alert, deviceId: string | null = null): { how: string; places: Place[] } {
   const known = Object.hasOwn(FIX, a.kind) ? FIX[a.kind] : undefined;
-  const fix = known?.(a, detailsOf(a)) ?? { how: "Check what it is about.", places: [feed(a, "Open the feed"), bundle(a, "Open the bundle"), feedProvider(a, "Open the provider"), edge(a, "Open the edge")] };
+  const fix = known?.(a, detailsOf(a), deviceId) ?? { how: "Check what it is about.", places: [feed(a, "Open the feed"), bundle(a, "Open the bundle"), feedProvider(a, "Open the provider"), edge(a, "Open the edge")] };
   return { how: fix.how, places: fix.places.filter((p) => p !== null) };
 }
 
@@ -205,8 +208,8 @@ function HeldUpdate({ feedId, run, onActed }: Readonly<{ feedId: string; run: nu
 }
 
 /** The page's "What you can do": the correction, where it is made, and what then ends the alert. `onActed` gets what was done here. */
-export function FixPanel({ alert: a, kind, onActed }: Readonly<{ alert: Alert; kind: AlertKindView | undefined; onActed: (text: string) => void }>) {
-  const fix = fixOf(a);
+export function FixPanel({ alert: a, deviceId, kind, onActed }: Readonly<{ alert: Alert; deviceId: string | null; kind: AlertKindView | undefined; onActed: (text: string) => void }>) {
+  const fix = fixOf(a, deviceId);
   const run = num(detailsOf(a).run);
   return (
     <Panel title="What you can do">

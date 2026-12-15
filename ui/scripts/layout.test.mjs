@@ -76,7 +76,7 @@ test("side-by-side fields align their labels and controls and stack on phones", 
     { path: "/sqs-queues", button: "New queue", name: "New SQS queue", pairs: [["Name", "ID"]] },
     { path: "/proxies", button: "New proxy", name: "New proxy", pairs: [["Name", "ID"], ["Protocol", "Proxy address"]] },
     { path: "/new/upstream", name: "New upstream", pairs: [["IP address", "Port"]] },
-    { path: "/devices/10.0.20.5", button: "Preview a query", name: "Preview a query", pairs: [["Edge", "Device"], ["Source address", "Name"], ["Query type", "Compare with"]] },
+    { path: "/devices/5d1c7a40-3b8e-4f26-9a71-6e0b52c4d917", button: "Preview a query", name: "Preview a query", pairs: [["Edge", "Device"], ["Source address", "Name"], ["Query type", "Compare with"]] },
   ];
   for (const width of [1440, 640, 390]) {
     const page = await browser.newPage({ baseURL, isMobile: width === 390, viewport: { width, height: 900 } });
@@ -162,7 +162,7 @@ test("registered pages and their linked tabs share the desktop shell gutters and
     "/alerts/$alertId": "/alerts/102",
     "/bundles/$bundleId": "/bundles/block-common",
     "/client-devices/$edgeId/$id": "/client-devices/e-home/5d1c7a40-3b8e-4f26-9a71-6e0b52c4d914",
-    "/devices/$deviceKey": "/devices/3c:22:fb:10:20:30",
+    "/devices/$id": "/devices/5d1c7a40-3b8e-4f26-9a71-6e0b52c4d918",
     "/edges/$edgeId": "/edges/e-home",
     "/feed-providers/$providerId": "/feed-providers/hagezi",
     "/feeds/$feedId": "/feeds/manual-block",
@@ -598,7 +598,7 @@ test("desktop object links, numeric columns and primary actions use the same pre
     assert.equal((await action.boundingBox()).height, 36, name);
   }
   for (const [path, title] of [
-    ["/devices/3c:22:fb:10:20:30", "Decisions over time"],
+    ["/devices/5d1c7a40-3b8e-4f26-9a71-6e0b52c4d918", "Decisions over time"],
     ["/profiles/default/trials/block-social-trial", "Would have blocked over time"],
   ]) {
     await open(page, path);
@@ -865,7 +865,7 @@ test("UniFi demo shows the moved console at its current port and keeps the earli
   await page.getByText(/Office switch · Port 5 · Living room/).filter({ visible: true }).first().waitFor();
   const activity = page.getByRole("link", { name: "Activity and temporary allows" });
   await activity.waitFor();
-  assert.equal(await activity.getAttribute("href"), "/devices/7c:bb:8a:44:55:66");
+  assert.equal(await activity.getAttribute("href"), "/devices/5d1c7a40-3b8e-4f26-9a71-6e0b52c4d917");
   const { items } = await (await page.request.get("/api/ui/v1/alerts")).json();
   const replay = items.find(a => a.kind === "category_answered" && a.details.device === "7c:bb:8a:44:55:66");
   await open(page, "/alerts/" + replay.id);

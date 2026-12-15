@@ -136,6 +136,22 @@ pub async fn build(c: &Core, bundle: &str) -> Option<String> {
     settle(c, bundle).await
 }
 
+/// Makes version `head` take `bytes` of an edge's memory, as the budgets count it.
+pub async fn resize_bundle(c: &Core, head: &str, bytes: i64) {
+    let head = head.to_owned();
+    c.state
+        .db
+        .write(move |db| {
+            db.execute(
+                "UPDATE bundle_versions SET stats_json = json_set(stats_json, '$.edge_mem_bytes', ?1) WHERE head_id = ?2",
+                rusqlite::params![bytes, head],
+            )?;
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
+        .unwrap();
+}
+
 /// Waits until `bundle` is built at its feeds' newest runs and no build of it waits. Event-driven:
 /// a build's commit, a feed run and the end of a build are each a heavy job or the compiler's
 /// activity, so the check runs again exactly when one of them changes.

@@ -23,8 +23,6 @@ export function createAppRouter(queryClient: QueryClient, history?: RouterHistor
     defaultErrorComponent: PageError,
     defaultPendingComponent: PagePending,
     defaultPendingMs: 300,
-    // MACs and IPv6 addresses in a path read as typed (`/devices/02:00:00:00:00:14`).
-    pathParamsAllowedCharacters: [":"],
   });
 }
 

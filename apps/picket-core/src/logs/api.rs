@@ -6,7 +6,7 @@
 //! | `GET logs/{id}` | one record: the reply the client got, the upstream answer, attribution with roles, lookups, would-blocks, versions |
 //! | `GET top?kind=blocked\|allowed\|clients&window&edge&limit` | the dashboard's top panels (api.md §7) |
 //! | `GET devices` | the devices in the logged records (Clients page) |
-//! | `GET devices/{key}` | one of them, by its key |
+//! | `GET devices/{id}` | one device, by its controller's ID |
 //! | `GET query-summary?device=…\|profile=…&window&edge` | the device and per-profile views |
 //! | `GET trial-results?profile&bundle&window&edge` | a trial bundle's would-blocks |
 //! | `GET alerts/{id}/evidence` | an alert's evidence copies, counts, answers and `wire_mismatch` examples |
@@ -29,6 +29,34 @@ fn map_err(e: anyhow::Error) -> ApiError {
         Some(b) => ApiError::bad_request(b.0.clone()),
         None => ApiError::from(e),
     }
+}
+
+/// The MAC of the device a filter names by its controller's ID; the log names devices by MAC.
+async fn filter_mac(s: &SharedState, id: &str) -> ApiResult<String> {
+    crate::unifi::known_devices(s)
+        .await?
+        .mac(id)
+        .map(str::to_owned)
+        .ok_or_else(|| {
+            ApiError::bad_request("device: no edge's UniFi controller lists a device with this ID")
+        })
+}
+
+/// [`filter_mac`] of an optional filter.
+async fn device_filter(s: &SharedState, id: Option<String>) -> ApiResult<Option<String>> {
+    match id.filter(|id| !id.is_empty()) {
+        Some(id) => Ok(Some(filter_mac(s, &id).await?)),
+        None => Ok(None),
+    }
+}
+
+/// The MAC of the device a path names by its controller's ID.
+async fn device_at(s: &SharedState, id: &str) -> ApiResult<String> {
+    crate::unifi::known_devices(s)
+        .await?
+        .mac(id)
+        .map(str::to_owned)
+        .ok_or_else(|| ApiError::not_found("no edge's UniFi controller lists a device with this ID"))
 }
 
 /// The window or range and the edge of a chart-like call (A-1), with the range it reads: a
@@ -71,8 +99,9 @@ fn scope(
 
 async fn search(
     State(s): State<SharedState>,
-    ApiQuery(q): ApiQuery<query::LogQuery>,
+    ApiQuery(mut q): ApiQuery<query::LogQuery>,
 ) -> ApiResult<Json<query::LogPage>> {
+    q.device = device_filter(&s, q.device).await?;
     let store = s.logs.writer().store().clone();
     let retention = s.settings().retention.query_logs.as_duration();
     let clock = s.clock.clone();
@@ -89,7 +118,8 @@ async fn totals(
 ) -> ApiResult<Json<query::LogTotals>> {
     let store = s.logs.writer().store().clone();
     let retention = s.settings().retention.query_logs.as_duration();
-    let q: query::LogQuery = q.into();
+    let mut q: query::LogQuery = q.into();
+    q.device = device_filter(&s, q.device).await?;
     let clock = s.clock.clone();
     let t = tokio::task::spawn_blocking(move || query::totals(&store, &q, retention, clock.now()))
         .await
@@ -104,11 +134,14 @@ async fn detail(
 ) -> ApiResult<Json<query::LogDetail>> {
     let store = s.logs.writer().store().clone();
     let now = s.clock.now_ts();
-    let d =
+    let mut d =
         s.db.read(move |c| query::detail(&store, c, &id, &now))
             .await
             .map_err(map_err)?
             .ok_or_else(|| ApiError::not_found("no such record (it may have aged out of the log)"))?;
+    d.device_id = crate::unifi::known_devices(&s)
+        .await?
+        .id(Some(&d.record.edge), d.record.device.as_deref());
     Ok(Json(d))
 }
 
@@ -133,6 +166,15 @@ pub struct TopQuery {
 // `TopQuery::limit`'s description states them.
 const _: () = assert!(query::TOP_DEFAULT == 10 && query::TOP_MAX == 100);
 
+/// Gives each device of `items` its controller's ID.
+async fn set_device_ids(s: &SharedState, edge: Option<&str>, items: &mut [query::TopItem]) -> ApiResult<()> {
+    let known = crate::unifi::known_devices(s).await?;
+    for i in items {
+        i.id = known.id(edge, Some(&i.key));
+    }
+    Ok(())
+}
+
 async fn top(
     State(s): State<SharedState>,
     ApiQuery(q): ApiQuery<TopQuery>,
@@ -140,10 +182,14 @@ async fn top(
     let (sc, used) = scope(&s, q.window.as_deref(), &q.range, q.edge.as_deref())?;
     let store = s.logs.writer().store().clone();
     let limit = crate::web::api::limit_param(q.limit, query::TOP_DEFAULT, query::TOP_MAX)?;
-    let mut t = tokio::task::spawn_blocking(move || query::top(&store, &q.kind, &sc, limit))
+    let kind = q.kind.clone();
+    let mut t = tokio::task::spawn_blocking(move || query::top(&store, &kind, &sc, limit))
         .await
         .map_err(|e| ApiError::from(anyhow::anyhow!("top task: {e}")))?
         .map_err(map_err)?;
+    if q.kind == "clients" {
+        set_device_ids(&s, q.edge.as_deref(), &mut t.items).await?;
+    }
     t.range = Some(used);
     Ok(Json(t))
 }
@@ -192,7 +238,7 @@ async fn devices(
         None => (None, None),
     };
     let f = query::DeviceFilter {
-        key: None,
+        mac: None,
         q: q.q.clone(),
         profile: q.profile.clone(),
         edge: q.edge.clone().filter(|e| e != "all"),
@@ -206,7 +252,11 @@ async fn devices(
     let total = items.len() as u64;
     let page: Vec<query::Device> = items.into_iter().skip(offset).take(limit + 1).collect();
     let more = page.len() > limit;
-    let page: Vec<query::Device> = page.into_iter().take(limit).collect();
+    let mut page: Vec<query::Device> = page.into_iter().take(limit).collect();
+    let known = crate::unifi::known_devices(&s).await?;
+    for d in &mut page {
+        d.id = known.id(d.edge.as_deref(), d.mac.as_deref());
+    }
     let mut used = used;
     if let (Some(u), false) = (used.as_mut(), complete) {
         u.cut("device_cap");
@@ -220,24 +270,19 @@ async fn devices(
     }))
 }
 
-/// One device as `GET devices` lists it without filters: from every record the log keeps.
+/// One device as `GET devices` lists it without filters: from every record the log keeps. One the
+/// controller lists and no record names has no counts, addresses or last time.
 async fn device(
     State(s): State<SharedState>,
-    ApiPath(key): ApiPath<String>,
+    ApiPath(id): ApiPath<String>,
 ) -> ApiResult<Json<query::Device>> {
+    let mac = device_at(&s, &id).await?;
     let store = s.logs.writer().store().clone();
-    let f = query::DeviceFilter {
-        key: Some(key),
-        ..Default::default()
-    };
-    let (items, _) = tokio::task::spawn_blocking(move || query::devices(&store, &f))
+    let mut device = tokio::task::spawn_blocking(move || query::device(&store, &mac))
         .await
         .map_err(|e| ApiError::from(anyhow::anyhow!("device task: {e}")))?
         .map_err(map_err)?;
-    let device = items
-        .into_iter()
-        .next()
-        .ok_or_else(|| ApiError::not_found("no logged query from this device is retained"))?;
+    device.id = Some(id);
     Ok(Json(device))
 }
 
@@ -256,14 +301,15 @@ pub struct ProtectionQuery {
 
 async fn device_protection(
     State(s): State<SharedState>,
-    ApiPath(key): ApiPath<String>,
+    ApiPath(id): ApiPath<String>,
     ApiQuery(q): ApiQuery<ProtectionQuery>,
 ) -> ApiResult<Json<super::protection::Protection>> {
+    let mac = device_at(&s, &id).await?;
     let (sc, used) = scope(&s, q.window.as_deref(), &q.range, q.edge.as_deref())?;
     let store = s.logs.writer().store().clone();
-    let k = key.clone();
+    let m = mac.clone();
     let sc2 = sc.clone();
-    let seen = tokio::task::spawn_blocking(move || super::protection::observed(&store, &k, &sc2))
+    let seen = tokio::task::spawn_blocking(move || super::protection::observed(&store, &m, &sc2))
         .await
         .map_err(|e| ApiError::from(anyhow::anyhow!("protection task: {e}")))?
         .map_err(map_err)?;
@@ -272,7 +318,7 @@ async fn device_protection(
         used.cut("row_cap");
     }
     Ok(Json(super::protection::Protection {
-        device: key,
+        device: mac,
         observed: seen.observed,
         complete: seen.complete,
         range: used,
@@ -312,7 +358,8 @@ async fn profile_reach(
 
 #[derive(Clone, Debug, Deserialize, JsonSchema)]
 pub struct SummaryQuery {
-    /// A device key (its MAC or address).
+    /// The controller's ID of a client or UniFi device (400 when no edge's controller lists it
+    /// now).
     pub device: Option<String>,
     /// A profile id (instead of device).
     pub profile: Option<String>,
@@ -334,7 +381,7 @@ async fn summary(
         q.device.filter(|d| !d.is_empty()),
         q.profile.filter(|p| !p.is_empty()),
     ) {
-        (Some(d), None) if d.len() <= 256 => Subject::Device(d),
+        (Some(d), None) => Subject::Device(filter_mac(&s, &d).await?),
         (None, Some(p)) if p.len() <= 128 => Subject::Profile(p),
         _ => return Err(ApiError::bad_request("name one device or one profile")),
     };
@@ -367,6 +414,10 @@ async fn summary(
             s.db.read(move |c| query::profile_allows(c, &devices, &sc, &clock.now_ts()))
                 .await
                 .map_err(map_err)?;
+        let known = crate::unifi::known_devices(&s).await?;
+        for d in &mut out.devices {
+            d.id = known.id(q.edge.as_deref(), Some(&d.key));
+        }
     }
     out.range = Some(used);
     Ok(Json(out))
@@ -384,7 +435,8 @@ pub struct TrialQuery {
     pub window: Option<String>,
     /// all (default) or an edge id.
     pub edge: Option<String>,
-    /// Only this device's would-blocks: a device key as `/devices` lists it (A-19).
+    /// Only this device's would-blocks: the controller's ID of a client or UniFi device (400 when
+    /// no edge's controller lists it now).
     pub device: Option<String>,
     #[serde(flatten)]
     pub range: RangeQuery,
@@ -397,10 +449,7 @@ async fn trial_results(
     if q.profile.is_empty() || q.profile.len() > 128 || q.bundle.is_empty() || q.bundle.len() > 128 {
         return Err(ApiError::bad_request("profile and bundle: ids"));
     }
-    let device = q.device.clone().filter(|d| !d.is_empty());
-    if device.as_ref().is_some_and(|d| d.len() > 256) {
-        return Err(ApiError::bad_request("device: a device key"));
-    }
+    let device = device_filter(&s, q.device.clone()).await?;
     let (sc, used) = scope(&s, q.window.as_deref(), &q.range, q.edge.as_deref())?;
     let log = s
         .config
@@ -417,6 +466,7 @@ async fn trial_results(
             .map_err(map_err)?
     };
     let store = s.logs.writer().store().clone();
+    let edge = q.edge.clone();
     let mut out = tokio::task::spawn_blocking(move || {
         let mut out = query::trial_results(&store, &q.profile, &q.bundle, &sc, device.as_deref(), log)?;
         let behind = super::trial::unanalysed(&store, &q.profile, &rows.progress, sc.from, sc.to)?;
@@ -435,6 +485,7 @@ async fn trial_results(
     .await
     .map_err(|e| ApiError::from(anyhow::anyhow!("trial task: {e}")))?
     .map_err(map_err)?;
+    set_device_ids(&s, edge.as_deref(), &mut out.devices).await?;
     out.range = Some(used);
     Ok(Json(out))
 }
@@ -459,11 +510,15 @@ async fn evidence(
     ApiQuery(q): ApiQuery<EvidenceQuery>,
 ) -> ApiResult<Json<query::EvidenceView>> {
     let limit = crate::web::api::limit_param(q.limit, query::EVIDENCE_PAGE, query::EVIDENCE_PAGE_MAX)?;
-    let v =
+    let mut v =
         s.db.read(move |c| query::evidence(c, id, q.cursor.as_deref(), limit))
             .await
             .map_err(map_err)?
             .ok_or_else(|| ApiError::not_found(format!("no alert {id}")))?;
+    let known = crate::unifi::known_devices(&s).await?;
+    for item in &mut v.items {
+        set_copy_device_id(&known, item);
+    }
     Ok(Json(v))
 }
 
@@ -471,7 +526,7 @@ async fn evidence_copy(
     State(s): State<SharedState>,
     ApiPath((id, record)): ApiPath<(i64, String)>,
 ) -> ApiResult<Json<query::EvidenceCopy>> {
-    let v =
+    let mut v =
         s.db.read(move |c| query::evidence_copy(c, id, &record))
             .await
             .map_err(map_err)?
@@ -480,7 +535,18 @@ async fn evidence_copy(
                     "alert {id} keeps no such copy (it may never have been copied, or the alert was deleted)"
                 ))
             })?;
+    let known = crate::unifi::known_devices(&s).await?;
+    set_copy_device_id(&known, &mut v.item);
     Ok(Json(v))
+}
+
+/// Adds `device_id` to an evidence copy: the alert keeps the MAC, whose ID can change.
+fn set_copy_device_id(known: &crate::unifi::KnownDevices, item: &mut serde_json::Value) {
+    let text = |k: &str| item.get(k).and_then(serde_json::Value::as_str);
+    let id = known.id(text("edge"), text("device"));
+    if let Some(o) = item.as_object_mut() {
+        o.insert("device_id".into(), id.into());
+    }
 }
 
 /// The routes with their operations (`web::openapi`), merged into `/api/ui/v1`.
@@ -542,9 +608,9 @@ pub fn routes() -> Routes {
         )
         .route(
             Op::get(
-                "/devices/{key}",
+                "/devices/{id}",
                 "getDevice",
-                "One device by its key, as /devices lists it, from all its retained records; 404 when none is retained",
+                "One client or UniFi device by its controller's ID, as /devices lists it, from all its retained records (zero counts when none is retained); 404 when no edge's controller lists it now",
                 "logs",
             )
             .ok::<query::Device>(),
@@ -552,7 +618,7 @@ pub fn routes() -> Routes {
         )
         .route(
             Op::get(
-                "/devices/{key}/protection",
+                "/devices/{id}/protection",
                 "getDeviceProtection",
                 "A device's effective protection (A-4): the profile the configuration gives it now and why, and the profiles its records name in the range with how the edge chose each",
                 "logs",

@@ -282,6 +282,11 @@ export type AlertDetail = {
      */
     device_context?: DeviceContext | null;
     /**
+     * The controller's ID now of the device the alert's `details.device` names by its MAC; null
+     * when it names none, or none lists it.
+     */
+    device_id?: string | null;
+    /**
      * Every raise and resolve core keeps: the first row and the newest, 1,000 in all.
      */
     history: Array<HistoryEntry>;
@@ -580,6 +585,26 @@ export type Area = 'traffic' | 'lists' | 'health';
  * Where an edge's assignment stands.
  */
 export type AssignmentState = 'active' | 'pending' | 'expired' | 'missing';
+
+/**
+ * Assignment changes that wait because core holds the edge's configuration back, and that one
+ * lacks profiles they name.
+ */
+export type AssignmentWaiting = {
+    /**
+     * Until when core sends the edge its previous assignment. `None` once it sends the current
+     * one: under that one the edge refuses the DNS of clients these profiles apply to.
+     */
+    previous_until?: string | null;
+    /**
+     * The profiles the edge's configuration lacks.
+     */
+    profiles: Array<string>;
+    /**
+     * Why core holds the new configuration back.
+     */
+    reason: string;
+};
 
 export type AsyncLookup = {
     end_us?: number | null;
@@ -1816,6 +1841,11 @@ export type Device = {
      */
     edge?: string | null;
     /**
+     * The controller's ID of it now, which addresses its page; null for an address-keyed
+     * device, or a MAC no edge's controller lists. Filled by the API.
+     */
+    id?: string | null;
+    /**
      * The device's key in logs: its MAC, else its address.
      */
     key: string;
@@ -1936,6 +1966,10 @@ export type DeviceContext = {
  */
 export type DeviceCount = {
     blocked: number;
+    /**
+     * The controller's ID of the device with this MAC now, when there is one. Filled by the API.
+     */
+    id?: string | null;
     key: string;
     queries: number;
 };
@@ -2650,6 +2684,10 @@ export type EdgeStatus = {
     site: SiteStatus;
     state: AssignmentState;
     /**
+     * Set while assignment changes wait for a configuration core holds back.
+     */
+    waiting?: AssignmentWaiting | null;
+    /**
      * The last complete read is recent and found a key whose role permits writes, and no read
      * since found more than one site.
      */
@@ -3121,6 +3159,10 @@ export type EvidenceRecord = {
      * The device's MAC, else null.
      */
     device?: string | null;
+    /**
+     * The controller's ID of `device` now; null when none lists it. Added when the copy is read.
+     */
+    device_id?: string | null;
     /**
      * The device's edge-scoped stable key (`mac:…` or `addr:…`): limits,
      * temporary allows and alert grouping use it.
@@ -4527,6 +4569,25 @@ export type KeptBundle = {
 };
 
 /**
+ * A client or UniFi device an edge's controller lists with an ID.
+ */
+export type KnownDevice = {
+    /**
+     * The edge whose controller lists it.
+     */
+    edge: string;
+    /**
+     * The controller's ID of it: what device pages and filters take.
+     */
+    id: string;
+    mac: string;
+    /**
+     * The controller's name for it, else a client's hostname.
+     */
+    name?: string | null;
+};
+
+/**
  * A `lagged` frame's data: this socket missed `missed` events (it closes next; refetch).
  */
 export type LaggedEvent = {
@@ -4964,6 +5025,10 @@ export type LogDetail = {
      * keeps; null for a record without the evidence to place one.
      */
     device_context?: DeviceContext | null;
+    /**
+     * The controller's ID of `device` now; null when none lists it. Filled by the API.
+     */
+    device_id?: string | null;
     /**
      * The device's edge-scoped stable key (`mac:…` or `addr:…`): limits,
      * temporary allows and alert grouping use it.
@@ -6028,7 +6093,7 @@ export type Operation = {
      */
     received_at: string;
     /**
-     * `upload` (the UI API), `cli` (offline recovery), or `upgrade` (a new core release).
+     * `cli` (offline recovery) or `upgrade` (a new core release).
      */
     source: string;
     /**
@@ -6307,7 +6372,7 @@ export type PendingUpdate = {
 /**
  * Where a recovery operation stands (decision record 0240).
  */
-export type Phase = 'validating' | 'rejected' | 'accepted' | 'installing' | 'starting' | 'completed' | 'rolling_back' | 'failed';
+export type Phase = 'rejected' | 'accepted' | 'installing' | 'starting' | 'completed' | 'rolling_back' | 'failed';
 
 /**
  * `keep`, `disable` or `delete`.
@@ -6933,13 +6998,16 @@ export type ProfileUsage = {
 };
 
 /**
- * `GET /devices/{key}/protection`.
+ * `GET /devices/{id}/protection`.
  */
 export type Protection = {
     /**
      * False when the 1,000-row cap cut `observed`.
      */
     complete: boolean;
+    /**
+     * The device's MAC.
+     */
     device: string;
     /**
      * Newest first.
@@ -7612,12 +7680,11 @@ export type Recovers = {
 };
 
 /**
- * `GET instance/recovery`: the recovery under way, if any, and the last ones.
+ * `GET instance/recovery`: the recovery or upgrade under way, if any, and the last ones.
  */
 export type RecoveryView = {
     /**
-     * The operation under way (`validating` or `accepted`; the others only last while core
-     * isn't serving).
+     * The operation under way, if any (only while startup has not yet confirmed an install).
      */
     current?: Operation | null;
     /**
@@ -7629,10 +7696,6 @@ export type RecoveryView = {
      * state is still kept.
      */
     recent: Array<Operation>;
-    /**
-     * Core is about to restart to install `current`.
-     */
-    restarting: boolean;
 };
 
 export type Redirect = {
@@ -9291,6 +9354,10 @@ export type TempAllowView = {
     allow_id: string;
     created_at?: string | null;
     device?: string | null;
+    /**
+     * The controller's ID of `device` now; null when none lists it.
+     */
+    device_id?: string | null;
     edge: string;
     /**
      * When it ended: the edge logged it revoked or expired, or (marked `expired`) its reported
@@ -9341,6 +9408,11 @@ export type TopItem = {
      */
     bundle?: string | null;
     count: number;
+    /**
+     * In a list of devices: the controller's ID of the one with this MAC now, when there is one.
+     * Filled by the API.
+     */
+    id?: string | null;
     key: string;
 };
 
@@ -11614,10 +11686,10 @@ export type ListDevicesResponse = ListDevicesResponses[keyof ListDevicesResponse
 export type GetDeviceData = {
     body?: never;
     path: {
-        key: string;
+        id: string;
     };
     query?: never;
-    url: '/api/ui/v1/devices/{key}';
+    url: '/api/ui/v1/devices/{id}';
 };
 
 export type GetDeviceErrors = {
@@ -11645,7 +11717,7 @@ export type GetDeviceResponse = GetDeviceResponses[keyof GetDeviceResponses];
 export type GetDeviceProtectionData = {
     body?: never;
     path: {
-        key: string;
+        id: string;
     };
     query?: {
         /**
@@ -11667,7 +11739,7 @@ export type GetDeviceProtectionData = {
          */
         window?: '1h' | '6h' | '24h' | '72h';
     };
-    url: '/api/ui/v1/devices/{key}/protection';
+    url: '/api/ui/v1/devices/{id}/protection';
 };
 
 export type GetDeviceProtectionErrors = {
@@ -15187,66 +15259,6 @@ export type GetRecoveryResponses = {
 
 export type GetRecoveryResponse = GetRecoveryResponses[keyof GetRecoveryResponses];
 
-export type StartRecoveryData = {
-    body: BackupFile;
-    headers: {
-        'X-Picket-UI': '1';
-        /**
-         * The dataset the page read (`IdentityInfo.dataset`). When it isn't the one core serves, core refuses the change with 409 (`error.code` `dataset_replaced`) before the handler runs. Left out, no dataset is checked.
-         */
-        'X-Picket-Dataset'?: string;
-    };
-    path?: never;
-    query?: never;
-    url: '/api/ui/v1/instance/recovery';
-};
-
-export type StartRecoveryErrors = {
-    /**
-     * No current session, by `error.code`: `unauthenticated`: the request carried no session cookie. `session_expired`: its cookie names no current session (signed out, idle or lifetime expiry, a password change, a restart). Neither answer sets a cookie: a `session_expired` may answer a request sent before a sign-in or a password change gave the browser a new one, so only signing out (`DELETE session`) clears it. Sign in again (`POST session`).
-     */
-    401: Error;
-    /**
-     * The upload sent nothing for 60 s.
-     */
-    408: Error;
-    /**
-     * Another upload or recovery runs (`busy`, `recovery_running`). `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again.
-     */
-    409: Error;
-    /**
-     * The file is larger than a backup this release recovers.
-     */
-    413: Error;
-    /**
-     * Another media type than application/zstd or application/octet-stream.
-     */
-    415: Error;
-    /**
-     * `starting`: core is finishing an instance recovery (decision record 0240); nothing changed. Try again in a moment.
-     */
-    503: Error;
-    /**
-     * The data disk has too little free space for the file.
-     */
-    507: Error;
-    /**
-     * Error
-     */
-    default: Error;
-};
-
-export type StartRecoveryError = StartRecoveryErrors[keyof StartRecoveryErrors];
-
-export type StartRecoveryResponses = {
-    /**
-     * Success
-     */
-    202: Operation;
-};
-
-export type StartRecoveryResponse = StartRecoveryResponses[keyof StartRecoveryResponses];
-
 export type GetJobsData = {
     body?: never;
     path?: never;
@@ -15542,9 +15554,8 @@ export type SearchLogsData = {
          */
         decision?: 'allow' | 'block' | 'rewrite' | 'refused' | 'servfail';
         /**
-         * A device key, as `GET devices` gives it: the MAC an edge saw for the client, or its
-         * address when the edge saw none (a MAC-keyed device's records are not found by its
-         * address: `source_addr` finds them).
+         * The controller's ID of a client or UniFi device (400 when no edge's controller lists it
+         * now): the records that name its MAC. `source_addr` finds the rest by their address.
          */
         device?: string;
         /**
@@ -15624,7 +15635,8 @@ export type GetLogTotalsData = {
          */
         decision?: 'allow' | 'block' | 'rewrite' | 'refused' | 'servfail';
         /**
-         * A device key, as `GET devices` gives it.
+         * The controller's ID of a client or UniFi device (400 when no edge's controller lists it
+         * now).
          */
         device?: string;
         /**
@@ -16930,7 +16942,8 @@ export type GetQuerySummaryData = {
     path?: never;
     query?: {
         /**
-         * A device key (its MAC or address).
+         * The controller's ID of a client or UniFi device (400 when no edge's controller lists it
+         * now).
          */
         device?: string;
         /**
@@ -17853,7 +17866,8 @@ export type GetTrialResultsData = {
          */
         bundle: string;
         /**
-         * Only this device's would-blocks: a device key as `/devices` lists it (A-19).
+         * Only this device's would-blocks: the controller's ID of a client or UniFi device (400 when
+         * no edge's controller lists it now).
          */
         device?: string;
         /**
@@ -18410,6 +18424,35 @@ export type GetUnifiIconResponses = {
 };
 
 export type GetUnifiIconResponse = GetUnifiIconResponses[keyof GetUnifiIconResponses];
+
+export type ListKnownDevicesData = {
+    body?: never;
+    path?: never;
+    query?: never;
+    url: '/api/ui/v1/unifi/known-devices';
+};
+
+export type ListKnownDevicesErrors = {
+    /**
+     * No current session, by `error.code`: `unauthenticated`: the request carried no session cookie. `session_expired`: its cookie names no current session (signed out, idle or lifetime expiry, a password change, a restart). Neither answer sets a cookie: a `session_expired` may answer a request sent before a sign-in or a password change gave the browser a new one, so only signing out (`DELETE session`) clears it. Sign in again (`POST session`).
+     */
+    401: Error;
+    /**
+     * Error
+     */
+    default: Error;
+};
+
+export type ListKnownDevicesError = ListKnownDevicesErrors[keyof ListKnownDevicesErrors];
+
+export type ListKnownDevicesResponses = {
+    /**
+     * Success
+     */
+    200: Array<KnownDevice>;
+};
+
+export type ListKnownDevicesResponse = ListKnownDevicesResponses[keyof ListKnownDevicesResponses];
 
 export type ListUnifiNetworkPoliciesData = {
     body?: never;
@@ -19417,6 +19460,7 @@ export interface components {
     ArchiveRefusal: ArchiveRefusal;
     Area: Area;
     AssignmentState: AssignmentState;
+    AssignmentWaiting: AssignmentWaiting;
     AsyncLookup: AsyncLookup;
     AsyncWaterfall: AsyncWaterfall;
     Attention: Attention;
@@ -19618,6 +19662,7 @@ export interface components {
     KChoice: KChoice;
     KChoiceRecord: KChoiceRecord;
     KeptBundle: KeptBundle;
+    KnownDevice: KnownDevice;
     LaggedEvent: LaggedEvent;
     LancaEvent: LancaEvent;
     LancaEventKind: LancaEventKind;
@@ -20047,7 +20092,6 @@ export interface operations {
   getIdentity: { method: "GET"; data: GetIdentityData; response: GetIdentityResponse };
   downloadBackup: { method: "GET"; data: DownloadBackupData; response: DownloadBackupResponse };
   getRecovery: { method: "GET"; data: GetRecoveryData; response: GetRecoveryResponse };
-  startRecovery: { method: "POST"; data: StartRecoveryData; response: StartRecoveryResponse };
   getJobs: { method: "GET"; data: GetJobsData; response: GetJobsResponse };
   checkListener: { method: "POST"; data: CheckListenerData; response: CheckListenerResponse };
   listListeners: { method: "GET"; data: ListListenersData; response: ListListenersResponse };
@@ -20123,6 +20167,7 @@ export interface operations {
   putUnifiController: { method: "PUT"; data: PutUnifiControllerData; response: PutUnifiControllerResponse };
   listUnifiDevices: { method: "GET"; data: ListUnifiDevicesData; response: ListUnifiDevicesResponse };
   getUnifiIcon: { method: "GET"; data: GetUnifiIconData; response: GetUnifiIconResponse };
+  listKnownDevices: { method: "GET"; data: ListKnownDevicesData; response: ListKnownDevicesResponse };
   listUnifiNetworkPolicies: { method: "GET"; data: ListUnifiNetworkPoliciesData; response: ListUnifiNetworkPoliciesResponse };
   putUnifiNetworkPolicy: { method: "PUT"; data: PutUnifiNetworkPolicyData; response: PutUnifiNetworkPolicyResponse };
   dismissUnifiNatCleanup: { method: "DELETE"; data: DismissUnifiNatCleanupData; response: DismissUnifiNatCleanupResponse };

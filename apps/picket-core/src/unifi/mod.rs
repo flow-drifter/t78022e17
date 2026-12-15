@@ -48,6 +48,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use jiff::Timestamp;
+use picket_api::edge_config::EdgeConfig;
 use picket_api::unifi::{
     Adoption, Assignment, AssignmentLease, ClientAssignment, ControllerConfig, ControllerWrite,
     DeviceAssignment, NetworkAssignment, SiteInventory,
@@ -57,6 +58,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::config::Model;
 use crate::config::model::EdgeDef;
+use crate::edges::publish::Published;
+use crate::edges::render::EdgeState;
 use crate::error::CoreResult;
 use crate::state::AppState;
 
@@ -69,6 +72,9 @@ pub const STALE_REFRESHES: u64 = 3;
 pub const MAX_BINDINGS: usize = 4096;
 /// How far ahead of core's clock a read or snapshot may be dated and still count.
 pub const MAX_SKEW_S: i64 = 60;
+/// How long before its lease ends a previous assignment gives way to the current one
+/// ([`held_lease`]): two periodic renders, so the edge has the current one by then.
+pub const HANDOVER_S: i64 = 2 * crate::edges::publish::RENDER_EVERY.as_secs().cast_signed();
 /// The edge condition an edge holds while a client is in several of Picket's Profile groups, or a
 /// device has several such tags.
 pub const CONFLICT_CONDITION: &str = "unifi_assignment_conflict";
@@ -229,6 +235,8 @@ pub struct Runtime {
     /// Per edge, the assignment and read last kept ([`keep_issued`]): a render that issues the
     /// same writes nothing.
     kept: std::sync::Mutex<BTreeMap<String, (String, String)>>,
+    /// The last [`known_devices`].
+    known: std::sync::Mutex<Arc<KnownDevices>>,
 }
 
 impl Runtime {
@@ -464,6 +472,69 @@ pub fn issue(inputs: &Inputs, model: &Model, def: &EdgeDef) -> Option<Issued> {
     })
 }
 
+/// The profiles `assignment` names that `config` lacks: under that config its edge refuses the
+/// DNS of every client they apply to.
+pub fn lacking(assignment: &Assignment, config: &EdgeConfig) -> BTreeSet<String> {
+    assignment
+        .profiles()
+        .filter(|p| !config.profiles.contains_key(*p))
+        .map(str::to_owned)
+        .collect()
+}
+
+/// The lease to send should core hold the config `current` gives the edge. An assignment that
+/// names a profile this config lacks waits while the previous one can stay in use: nothing renews
+/// that one, so it goes out only until [`HANDOVER_S`] before its lease ends. Past the lease the
+/// edge would refuse every client, not only those of the missing profile, so the current one goes
+/// out then.
+pub async fn held_lease(
+    state: &AppState,
+    inputs: &Inputs,
+    es: &EdgeState,
+    current: Option<&Published>,
+) -> Option<AssignmentLease> {
+    let now = es.requests.assignment.clone();
+    let (Some(issued), Some(p)) = (&es.unifi_issued, current) else {
+        return now;
+    };
+    let (Some(c), Some(mut previous)) = (inputs.controller(&p.edge), p.manifest.assignment.clone()) else {
+        return now;
+    };
+    // A lifetime shortened since holds for it too.
+    let shortened = previous
+        .observed_at
+        .saturating_add(crate::util::sat_i64(c.max_age_s));
+    previous.expires_at = previous.expires_at.min(shortened);
+    if lacking(&issued.assignment, &p.config).is_empty()
+        || previous.expires_at <= inputs.now.as_second().saturating_add(HANDOVER_S)
+    {
+        return now;
+    }
+    let (edge, id) = (p.edge.clone(), previous.id.clone());
+    let read = state
+        .db
+        .read(move |db| {
+            let body = store::assignment_body(db, &edge, &id)?;
+            Ok::<_, anyhow::Error>(match body {
+                Some((b, _)) => Some(serde_json::from_slice::<Assignment>(&b)?),
+                None => None,
+            })
+        })
+        .await;
+    let usable = match read {
+        // One of a replaced controller, or that lacks a profile itself, is no better.
+        Ok(sent) => sent.is_some_and(|a| {
+            a.generation == issued.assignment.generation && lacking(&a, &p.config).is_empty()
+        }),
+        // The edge has it already; the next render looks again.
+        Err(e) => {
+            tracing::warn!(edge = %p.edge, error = %e, "reading the UniFi assignment last sent failed");
+            true
+        }
+    };
+    if usable { Some(previous) } else { now }
+}
+
 /// Loads what a render pass needs.
 pub async fn inputs(state: &AppState) -> CoreResult<Inputs> {
     let rows = state.db.read(store::load_inputs).await?;
@@ -498,6 +569,95 @@ pub async fn inputs(state: &AppState) -> CoreResult<Inputs> {
         nat_rules: rows.nat_rules,
         approvals: rows.approvals,
     })
+}
+
+/// A client or UniFi device an edge's controller lists with an ID.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, JsonSchema)]
+pub struct KnownDevice {
+    /// The controller's ID of it: what device pages and filters take.
+    pub id: String,
+    /// The edge whose controller lists it.
+    pub edge: String,
+    pub mac: String,
+    /// The controller's name for it, else a client's hostname.
+    pub name: Option<String>,
+}
+
+/// The clients and devices the edges' snapshots list with an ID now. Pages address a device by its
+/// ID, and everything core stores names it by its MAC: this goes from one to the other.
+#[derive(Debug, Default)]
+pub struct KnownDevices {
+    /// The read each edge's snapshot is, by edge.
+    reads: BTreeMap<String, String>,
+    list: Vec<KnownDevice>,
+    /// (MAC, edge) → ID. A UniFi device's own ID, where the controller also keeps a client record
+    /// of its MAC: either finds it.
+    ids: BTreeMap<(String, String), String>,
+}
+
+impl KnownDevices {
+    fn of(snapshots: &BTreeMap<String, Snapshot>) -> Self {
+        let mut known = Self::default();
+        for (edge, snapshot) in snapshots {
+            known.reads.insert(edge.clone(), snapshot.read_id.clone());
+            let inv = &snapshot.inventory;
+            let clients = inv
+                .clients
+                .iter()
+                .map(|c| (&c.id, &c.mac, c.name.as_ref().or(c.hostname.as_ref())));
+            let devices = inv.devices.iter().map(|d| (&d.id, &d.mac, Some(&d.name)));
+            for (id, mac, name) in clients.chain(devices) {
+                let Some(id) = id else { continue };
+                known.ids.insert((mac.clone(), edge.clone()), id.clone());
+                known.list.push(KnownDevice {
+                    id: id.clone(),
+                    edge: edge.clone(),
+                    mac: mac.clone(),
+                    name: name.filter(|n| !n.is_empty()).cloned(),
+                });
+            }
+        }
+        known
+    }
+
+    pub fn list(&self) -> &[KnownDevice] {
+        &self.list
+    }
+
+    /// The MAC of the device with this ID.
+    pub fn mac(&self, id: &str) -> Option<&str> {
+        self.list.iter().find(|d| d.id == id).map(|d| d.mac.as_str())
+    }
+
+    /// The ID of the device with this MAC: `edge`'s controller's, else any other's that lists it.
+    /// `None` for an address, or a MAC no controller lists with an ID.
+    pub fn id(&self, edge: Option<&str>, mac: Option<&str>) -> Option<String> {
+        let mac = mac?;
+        edge.and_then(|e| self.ids.get(&(mac.to_owned(), e.to_owned())))
+            .or_else(|| {
+                let ((m, _), id) = self.ids.range((mac.to_owned(), String::new())..).next()?;
+                (m == mac).then_some(id)
+            })
+            .cloned()
+    }
+}
+
+/// The [`KnownDevices`] of the snapshots in force, worked out again only when one is replaced.
+pub async fn known_devices(state: &AppState) -> CoreResult<Arc<KnownDevices>> {
+    let reads = state
+        .db
+        .read(|c| store::snapshot_reads(c).map_err(crate::error::CoreError::from))
+        .await?;
+    if let Ok(k) = state.unifi.known.lock()
+        && k.reads == reads
+    {
+        return Ok(k.clone());
+    }
+    let known = Arc::new(KnownDevices::of(&inputs(state).await?.snapshots));
+    if let Ok(mut k) = state.unifi.known.lock() {
+        *k = known.clone();
+    }
+    Ok(known)
 }
 
 /// The edge's render inputs from the integration: its lease and assignment, and its controller.

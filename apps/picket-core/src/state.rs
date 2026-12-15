@@ -142,8 +142,8 @@ pub struct AppState {
     pub dnssec: Arc<crate::dnssec::Dnssec>,
     /// The browser extension builds in the package (core.md §12).
     pub browser_extension: Arc<crate::web::browser_extension::Builds>,
-    /// Instance backups and recovery: the planned restart, the dataset id (decision record
-    /// 0240).
+    /// Instance backups and recovery: backup download slot, startup confirmation, and the dataset
+    /// id (decision record 0240).
     pub recovery: Arc<crate::recovery::Runtime>,
     /// The UniFi integration's parsed snapshots (#729).
     pub unifi: crate::unifi::Runtime,

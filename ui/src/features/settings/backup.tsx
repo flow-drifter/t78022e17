@@ -1,19 +1,15 @@
 // Settings → Backup and recovery (decision record 0240): "Back up this instance" downloads a
-// backup of the whole instance; "Recover from a backup" replaces the instance with one. A
-// recovery is destructive and restarts core: the page says what it replaces and what stays,
-// asks before it sends anything, and follows the operation through core's restart (the
-// operation is core's, in `GET instance/recovery`, whether or not this page stays).
+// backup of the whole instance; "Recover from a backup" explains how to restore offline with
+// `picket-core recover` and shows recent recovery and upgrade outcomes from `GET instance/recovery`.
 import * as React from "react";
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useQuery } from "@tanstack/react-query";
 import { ApiError } from "@/api/errors";
 import { download, request } from "@/api/http";
-import { useConnection } from "@/api/events";
 import { qk } from "@/api/queries";
 import type { RecoveryOperation, RecoveryView } from "@/api/types";
 import { Panel } from "@/components/patterns/page";
 import { ErrorState } from "@/components/patterns/states";
 import { SafeText } from "@/components/patterns/text";
-import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle } from "@/components/ui/alert-dialog";
 import { Button } from "@/components/ui/button";
 import { formatBytes, formatTime } from "@/lib/format";
 import { escapeControl } from "@/lib/text";
@@ -140,13 +136,8 @@ function BackupPanel() {
   );
 }
 
-/** The phases an operation passes through while core serves (the others last only while it is down). */
-/** The phases an operation ends in: any other is under way (`starting` too, until confirmed). */
-const ENDED: ReadonlySet<string> = new Set(["rejected", "completed", "failed"]);
-const underWayPhase = (phase: string) => !ENDED.has(phase);
-
 /** What an operation's phase means, in words. */
-export function phaseText(op: RecoveryOperation, restarting: boolean): string {
+export function phaseText(op: RecoveryOperation): string {
   if (op.upgrade_to) {
     const version = escapeControl(op.upgrade_to);
     if (op.phase === "completed") return `Core ${version} started successfully.`;
@@ -154,12 +145,8 @@ export function phaseText(op: RecoveryOperation, restarting: boolean): string {
     return `Core is starting release ${version}.`;
   }
   switch (op.phase) {
-    case "validating":
-      return "Core is checking the backup. Nothing has changed yet.";
     case "accepted":
-      return restarting
-        ? "The backup was accepted. Core is restarting to install it: this page loses its connection, then asks you to sign in again."
-        : "The backup was accepted. Core restarts in a moment to install it.";
+      return "The backup was accepted. The next start of core installs it.";
     case "rejected":
       return "The backup was refused. Nothing changed.";
     case "completed":
@@ -175,52 +162,14 @@ export function phaseText(op: RecoveryOperation, restarting: boolean): string {
   }
 }
 
-/** Whether `v` shows an operation under way, or not yet the end of the one this page sent. */
-/** How long the page follows core's operations after a send whose answer was lost. */
-const LOST_FOLLOW_MS = 30_000;
-
-/**
- * Whether `v` (read at `readAt`) shows an operation under way, or not yet the end of the one this
- * page sent, or a send whose answer was lost (at `lostAt`) is recent or not followed by a read
- * yet: core may have taken it.
- */
-function following(v: RecoveryView | undefined, readAt: number, sentId: string | null, lostAt: number | null): boolean {
-  const current = v?.current ?? null;
-  if (current !== null && underWayPhase(current.phase)) return true;
-  if (lostAt !== null && (readAt <= lostAt || Date.now() - lostAt < LOST_FOLLOW_MS)) return true;
-  if (sentId === null) return false;
-  const ops = [...(current ? [current] : []), ...(v?.recent ?? [])];
-  return !ops.some((o) => o.id === sentId && !underWayPhase(o.phase));
-}
-
-/** A read that failed on its way (core restarting): worth asking again; a refusal isn't. */
-const transient = (e: unknown) => e instanceof ApiError && (e.status === 0 || e.status >= 500);
-
-/**
- * Core's recovery operations. While one runs, or until the one this page sent (`sentId`) ends,
- * they are read every second: nothing else says when it moves on, and through core's restart a
- * read fails, so a failure on its way is asked again until core answers.
- */
-function useRecovery(sentId: string | null, lostAt: number | null) {
-  const qc = useQueryClient();
+/** Recent CLI recoveries and core upgrades (`GET instance/recovery`). */
+function useRecovery() {
   return useQuery({
     queryKey: qk.recovery,
     queryFn: ({ signal }) => request<RecoveryView>("GET", "/instance/recovery", { signal }),
-    refetchInterval: (q) => (following(q.state.data, q.state.dataUpdatedAt, sentId, lostAt) ? 1000 : false),
-    retry: (n, e) => {
-      const q = qc.getQueryState<RecoveryView>(qk.recovery);
-      return following(q?.data, q?.dataUpdatedAt ?? 0, sentId, lostAt) ? transient(e) : n < 1;
-    },
-    retryDelay: 2000,
+    refetchInterval: (q) => (q.state.data?.current ? 1000 : false),
   });
 }
-
-/**
- * A send that failed on its way (no answer, or a gateway's): core may have taken the file. Core's
- * middleware refusing any change while a recovered install is unconfirmed (`503 starting`,
- * web/protect.rs) took nothing.
- */
-const lostAnswer = (e: unknown) => e instanceof ApiError && (e.status === 0 || (e.status >= 500 && e.status !== 507 && !(e.status === 503 && e.code === "starting")));
 
 /** The colour of an operation's phase: done, refused or failed, or under way. */
 function phaseTone(phase: RecoveryOperation["phase"]): string {
@@ -229,11 +178,11 @@ function phaseTone(phase: RecoveryOperation["phase"]): string {
   return "text-foreground";
 }
 
-function OperationLine({ op, restarting }: Readonly<{ op: RecoveryOperation; restarting: boolean }>) {
+function OperationLine({ op }: Readonly<{ op: RecoveryOperation }>) {
   const tone = phaseTone(op.phase);
   return (
     <li className="space-y-0.5" data-slot="recovery-operation" data-phase={op.phase}>
-      <p className={tone}>{phaseText(op, restarting)}</p>
+      <p className={tone}>{phaseText(op)}</p>
       <p className="text-small text-muted-foreground">
         {op.upgrade_to ? "Started" : "Received"} {formatTime(op.received_at)}
         {!op.upgrade_to && ` (${formatBytes(op.archive_bytes)}${op.source === "cli" ? ", from picket-core recover" : ""})`}
@@ -255,54 +204,14 @@ function OperationLine({ op, restarting }: Readonly<{ op: RecoveryOperation; res
   );
 }
 
-function RecoverPanel({ draftDirty }: Readonly<{ draftDirty: boolean }>) {
-  const qc = useQueryClient();
-  const connection = useConnection();
-  const [file, setFile] = React.useState<File | null>(null);
-  const [confirming, setConfirming] = React.useState(false);
-  const [sentId, setSentId] = React.useState<string | null>(null);
-  const [lostAt, setLostAt] = React.useState<number | null>(null);
-  const input = React.useRef<HTMLInputElement>(null);
-  const status = useRecovery(sentId, lostAt);
+function RecoverPanel() {
+  const status = useRecovery();
   const data = status.data;
   const current = data?.current ?? null;
-  const recover = useMutation({
-    mutationFn: (f: File) =>
-      request<RecoveryOperation>("POST", "/instance/recovery", {
-        body: f,
-        headers: { "Content-Type": "application/octet-stream" },
-      }),
-    onMutate: () => setLostAt(null),
-    onError: (e) => {
-      if (!lostAnswer(e)) return;
-      // Core may have taken it: follow its operations until that is known.
-      setLostAt(Date.now());
-      void qc.invalidateQueries({ queryKey: qk.recovery });
-    },
-    onSuccess: (op: RecoveryOperation | null | undefined) => {
-      // No operation in the answer (none, or a body without one): as good as lost, so follow
-      // core's operations.
-      if (!op || typeof op.id !== "string") {
-        setLostAt(Date.now());
-        void qc.invalidateQueries({ queryKey: qk.recovery });
-        return;
-      }
-      setSentId(op.id);
-      setFile(null);
-      if (input.current) input.current.value = "";
-      void qc.invalidateQueries({ queryKey: qk.recovery });
-    },
-  });
-  // Nothing is offered while core's operations are unknown (not read, the last read failed, or
-  // not read since a send whose answer was lost): one may be under way.
-  const unresolved = lostAt !== null && status.dataUpdatedAt <= lostAt;
-  const underWay = data === undefined || status.isError || unresolved || (current !== null && underWayPhase(current.phase));
-  // The restart: core asked for it, or the connection went once the backup was accepted.
-  const restarting = !!data?.restarting || (current?.phase === "accepted" && connection !== "open");
   return (
     <Panel
       title="Recover from a backup"
-      description="Replaces this whole instance with the one in a backup file, then restarts core."
+      description="Restores run on core's machine or container while core is stopped, using picket-core recover."
     >
       <div className="space-y-3">
         <div className="rounded-md border bg-muted/40 p-3 text-body">
@@ -318,87 +227,61 @@ function RecoverPanel({ draftDirty }: Readonly<{ draftDirty: boolean }>) {
               temporary allows waiting for it stay too: the edges don't go back in time with core. An edge added or paired again since the backup keeps none
               of that.
             </li>
-            <li>Core restarts: every open page loses its connection and asks for the password again. Pages that read the old data reload.</li>
             <li>
-              The state it replaces is kept on the server for 7 days, or until another recovery replaces it. If the recovered instance doesn't start, core goes
-              back to it by itself.
+              The state it replaces is kept on the server for 7 days, or until another recovery replaces it. If the restored instance fails to start, core exits
+              1 and rolls back to the previous state on the next start.
             </li>
           </ul>
           <p className="mt-2 text-small text-muted-foreground">
-            Core recovers only backups made by a release with the same database version. On the server, <code>picket-core recover</code> does the same with
-            core stopped.
+            Core recovers only backups made by a release with the same database version. On a fresh host or empty data directory, run{" "}
+            <code>picket-core init</code> first (the new instance's admin password is kept).
           </p>
         </div>
-        {draftDirty && (
-          <output className="block text-body text-attention-foreground">
-            The settings form has unsaved changes. A recovery replaces the settings they were made from.
-          </output>
-        )}
-        <div className="flex flex-wrap items-center gap-2">
-          <input
-            ref={input}
-            type="file"
-            accept=".zst,.tar.zst,application/zstd"
-            aria-label="Backup file"
-            disabled={underWay || recover.isPending}
-            onChange={(e) => setFile(e.target.files?.[0] ?? null)}
-            className="max-w-full text-body file:mr-3 file:rounded-md file:border file:bg-background file:px-3 file:py-1"
-          />
-          <Button type="button" variant="destructive" disabled={!file || underWay || recover.isPending} onClick={() => setConfirming(true)}>
-            {recover.isPending ? "Sending the backup…" : "Recover from this backup"}
-          </Button>
+        <div className="space-y-2 rounded-md border p-3 text-body">
+          <p className="font-medium">How to restore on the server (systemd):</p>
+          <pre className="overflow-x-auto rounded bg-muted p-2 font-mono text-small">
+            {`sudo systemctl stop picket-core
+sudo -u picket-core picket-core recover --data-dir /var/lib/picket-core --archive /path/to/backup.tar.zst
+sudo systemctl start picket-core`}
+          </pre>
+          <p className="text-small text-muted-foreground">
+            Use the <code>--data-dir</code> from the unit's <code>ExecStart</code> (default <code>/var/lib/picket-core</code>), and run{" "}
+            <code>picket-core recover</code> as the service user (<code>picket-core</code>) with a backup file that user can read; running as <code>root</code>{" "}
+            can leave <code>recovery/</code> files inaccessible to the service.
+          </p>
+          <p className="pt-1 font-medium">How to restore in a container (Docker):</p>
+          <pre className="overflow-x-auto rounded bg-muted p-2 font-mono text-small">
+            {`docker stop picket-core
+docker run --rm -v <data-dir>:/var/lib/picket-core -v /path/to/backup.tar.zst:/backup.tar.zst:ro \\
+  picket-core:<version> recover --data-dir /var/lib/picket-core --archive /backup.tar.zst
+docker start picket-core`}
+          </pre>
+          <p className="text-small text-muted-foreground">
+            Use a compatible image, the same data volume, and a backup readable by the container user (default UID/GID 7443). The command exits <code>75</code>{" "}
+            if core is still running, <code>78</code> if the release is unsupported or blocked or an install was interrupted, and <code>1</code> if the backup
+            is refused or an accepted recovery is already pending. Once core starts, check below (or the service logs) to confirm whether the restore succeeded
+            or rolled back.
+          </p>
         </div>
-        {recover.isError && !lostAnswer(recover.error) && (
-          <p role="alert" className="text-body text-attention-foreground" data-slot="recovery-refused">
-            <SafeText>{`Core didn't take the backup: ${refusal(recover.error)}`}</SafeText>
-          </p>
-        )}
-        {recover.isError && lostAnswer(recover.error) && (
-          <p role="alert" className="text-body text-attention-foreground" data-slot="recovery-unknown">
-            <SafeText>{`Core's answer was lost (${refusal(recover.error)}): it may have taken the backup. Its operations below say so once core answers.`}</SafeText>
-          </p>
-        )}
         {status.isError && <ErrorState error={status.error} onRetry={() => void status.refetch()} />}
         {data && (current || data.recent.length > 0) && (
           <ol className="space-y-3 border-t pt-3 text-body" aria-live="polite">
-            {current && <OperationLine op={current} restarting={restarting} />}
+            {current && <OperationLine op={current} />}
             {data.recent.map((op) => (
-              <OperationLine key={op.id} op={op} restarting={false} />
+              <OperationLine key={op.id} op={op} />
             ))}
           </ol>
         )}
       </div>
-      <AlertDialog open={confirming} onOpenChange={setConfirming}>
-        <AlertDialogContent>
-          <AlertDialogHeader>
-            <AlertDialogTitle>Replace this instance with the backup?</AlertDialogTitle>
-            <AlertDialogDescription asChild>
-              <div className="space-y-2 text-body text-foreground">
-                <p>
-                  Once core accepts the file, it restarts and everything this instance holds now is replaced, as listed on the page. Core keeps the current state
-                  for 7 days, or until another recovery replaces it. Download a backup of it first if you may want it later.
-                </p>
-                <p className="font-mono text-small break-all">{file ? `${escapeControl(file.name)} (${formatBytes(file.size)})` : ""}</p>
-              </div>
-            </AlertDialogDescription>
-          </AlertDialogHeader>
-          <AlertDialogFooter>
-            <AlertDialogCancel>Cancel</AlertDialogCancel>
-            <AlertDialogAction destructive onClick={() => file && recover.mutate(file)}>
-              Recover from this backup
-            </AlertDialogAction>
-          </AlertDialogFooter>
-        </AlertDialogContent>
-      </AlertDialog>
     </Panel>
   );
 }
 
-export function BackupTab({ draftDirty }: { draftDirty: boolean }) {
+export function BackupTab() {
   return (
     <div className="space-y-4">
       <BackupPanel />
-      <RecoverPanel draftDirty={draftDirty} />
+      <RecoverPanel />
     </div>
   );
 }

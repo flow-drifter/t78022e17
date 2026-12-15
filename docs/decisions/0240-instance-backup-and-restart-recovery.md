@@ -1,8 +1,8 @@
 # 0240: Instance backup and restart-based recovery
 
-Issue: #81 (split from #13, part (a)). Related: #18 (the restore-generation check this replaces),
-#5 (recovery workflows), #17 (test coverage), #82 (portable configuration export and import,
-closed as not planned).
+Issue: #81 (split from #13, part (a)); simplified by #816 (offline-only CLI restore).
+Related: #18 (the restore-generation check this replaces), #5 (recovery workflows), #17 (test
+coverage), #82 (portable configuration export and import, closed as not planned).
 
 ## Context
 
@@ -83,15 +83,15 @@ core stopped during a LAN CA rotation, which its next start finishes).
 
 ### Recovery
 
-1. **Receive.** `POST instance/recovery` (or `picket-core recover --archive FILE`, offline)
-   streams the file into `recovery/uploads/`, ending it with `408` when it sends nothing for
-   60 s or takes over 4 h in all (one upload runs at a time, so a trickle can't hold it). The operation is written to `recovery/state.json`
-   before the `202`, so a client that goes away afterwards abandons nothing. One whose upload
-   ends early leaves nothing behind; one that loses the answer once the whole file arrived can't
-   tell whether core took it, and reads `GET instance/recovery` (the UI does). The offline command validates the file where it is and
-   records the operation once it is accepted or refused, so a stop halfway leaves nothing to
-   resume.
-2. **Validate** in the background, before anything changes:
+Restores run offline with core stopped (`picket-core recover --archive FILE`), as the service user
+(systemd) or in a container mounting the same data volume (Docker). There is no browser upload
+endpoint (`POST instance/recovery` and in-place `execve` restart were removed in #816);
+`GET instance/recovery` stays as a read-only history of recent CLI recoveries and core upgrades.
+
+1. **Validate offline.** `picket-core recover --archive FILE` takes the data directory lock
+   (exiting `75` if core is running, `78` if the release is unsupported or blocked or an earlier
+   install was interrupted, and `1` if the backup is refused or an accepted recovery is already
+   pending) and validates the archive in place before anything changes:
    - the archive's bounds;
    - each entry: a ustar header of a regular file under a known path, not seen before. Any other
      header (a link, a directory, a PAX or GNU extension) is refused from the header, before any
@@ -105,7 +105,7 @@ core stopped during a LAN CA rotation, which its next start finishes).
    - every bulk file against the row that names it (size and BLAKE3; blobs by name, a feed
      file's gzip form by its text), with none missing and none extra; the key-set file lists
      together name no more files than the archive holds, checked as they are read;
-   - the marker against the manifest;
+   - the marker against the manifest and the release's upgrade floor;
    - the identity key against its certificate, and the fingerprint against the manifest;
    - the LAN CA key against its root, that root against the manifest and against `lanca_roots`
      (empty before an instance's first start);
@@ -114,23 +114,20 @@ core stopped during a LAN CA rotation, which its next start finishes).
    - the configuration as this release loads it: every module a provider names in this build,
      and no dangling reference.
 
-   A refused backup is `rejected` with the reason, and its files go. A stop during validation
-   leaves the operation `validating`, and the next start validates it again.
-3. **Restart.** An accepted backup makes core stop and, once its runtime has shut down (its tasks
-   and blocking jobs end, for at most 10 s), execute itself again in place (`execve` of the same
-   binary and arguments). No thread, task or open file of the old process survives, and
-   the supervisor never sees core stop, so `Restart=on-failure` and Docker's `on-failure` policy
-   need no change. If the exec fails, core exits 1 and the supervisor starts it.
-4. **Install** at the next start, under the data directory's lock and before any database is
-   opened (`recovery::at_start`). First, what stays local is written into the candidate's
-   `core.db` (below), with a new dataset id. A current `core.db` that can't be read carries
-   nothing: the recovery may be the remedy for it. Then the current instance is parked under
+   The operation is recorded in `recovery/state.json` once validation finishes (`accepted`, or
+   `rejected` with the reason after removing the unpacked candidate), so a stop halfway leaves
+   only an orphan candidate directory that the next start removes.
+2. **Install** at the next start (`systemctl start picket-core`, `docker start`, or
+   `picket-core run`), under the data directory's lock and before any database is opened
+   (`recovery::at_start`). First, what stays local is written into the candidate's `core.db`
+   (below), with a new dataset id. A current `core.db` that can't be read carries nothing: the
+   recovery may be the remedy for it. Then the current instance is parked under
    `recovery/previous/<op>`, and the candidate is moved into its place. Each move is a rename on
    the same file system, and each step is recorded in `state.json` before it starts, so an
    interrupted install finishes at the next start. Moving `core.db-wal` and `core.db-shm` with
    `core.db` keeps the old log from ever being applied to the new database. The marker stays in
    place, rewritten, so every start finds one.
-5. **Confirm or roll back.** After both listeners bind, the database writer must answer
+3. **Confirm or roll back.** After both listeners bind, the database writer must answer
    a probe within two seconds before core marks the recovery `completed`. Until then
    a change from the UI or an edge's request is refused (`503 starting`)
    and feed triggers take nothing from their SQS queues, so a rollback never undoes one that was
@@ -140,18 +137,17 @@ core stopped during a LAN CA rotation, which its next start finishes).
    `failed` with the reason. It rolls back once, so a candidate that can't start never makes core
    loop.
 
-Startup cleanup empties `tmp/`, `staging/` and `recovery/work/` only. Uploads, candidates and parked
+Startup cleanup empties `tmp/`, `staging/` and `recovery/work/` only. Candidates and parked
 instances survive it, and orphaned ones go.
 
-**Disk.** Peak use is the live instance, the upload, the unpacked candidate (up to the manifest's
-declared bytes; refused up front without room), and, after the install, the parked instance,
-with what earlier recoveries keep: a parked instance within its window, and the instance a
-failed recovery placed (`recovery/failed/`, 7 days). The parked instance is kept for 7 days
-after a completed recovery, or until the next recovery is confirmed: within its 7 days, an
-earlier one's parked instance stays through that recovery's install and first start, so a
-failed recovery doesn't remove it. Later refused uploads don't shorten that (the history keeps
-its operation while it lasts).
-Compression doesn't reduce any of this.
+**Disk.** Peak use is the live instance, the unpacked candidate (up to the manifest's declared
+bytes; refused up front without room), and, after the install, the parked instance, with what
+earlier recoveries keep: a parked instance within its window, and the instance a failed recovery
+placed (`recovery/failed/`, 7 days). The parked instance is kept for 7 days after a completed
+recovery, or until the next recovery is confirmed: within its 7 days, an earlier one's parked
+instance stays through that recovery's install and first start, so a failed recovery doesn't
+remove it. Later refused recoveries don't shorten that (the history keeps its operation while it
+lasts). Compression doesn't reduce any of this.
 
 **Compatibility.** A release restores only backups of its own `core.db` schema version, as `run`
 opens only that version. There is no conversion: core never migrates a database, and nothing
@@ -239,6 +235,11 @@ Picket is pre-release, so that gap is accepted.
 
 ## Options considered
 
+- **Browser upload and in-place restart (`POST instance/recovery` and `reexec`).** Removed in
+  #816: restores are rare, host/container access is already required for other offline recovery
+  commands (`passwd`, `reset-listeners`, `retry-upgrade`) and disaster recovery, and dropping the
+  live upload lifecycle removes `Phase::Validating`, `recovery/uploads/`, background validation
+  retry, and `execve` self-restart while keeping read-only `GET instance/recovery` history.
 - **Keep the live restore and add the stores to the document.** This keeps every generation check
   and the post-commit cleanup, and the document would still be a logical replay of tables that can
   hold millions of rows. Rejected.
@@ -260,7 +261,7 @@ compressible configuration history, and 2 GiB of incompressible blobs (512 files
 | Step | Time | Peak memory (RSS) | Disk |
 | --- | --- | --- | --- |
 | Offline backup | 39 s | 41 MiB or less | a 2.2 GB archive; the 1.6 GB `core.db` snapshot while it runs |
-| Offline validation | 26 s | 41 MiB or less | the 2.2 GB upload and a 3.8 GB candidate |
+| Offline validation | 26 s | 41 MiB or less | the 2.2 GB archive and a 3.8 GB candidate |
 
 Compression is single-threaded, at about 100 MB/s of instance data. Memory doesn't grow with the
 instance's bytes: files are streamed, and the bounds in `archive::Limits` hold the decoder's

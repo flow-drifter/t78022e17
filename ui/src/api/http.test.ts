@@ -126,7 +126,7 @@ describe("error mapping", () => {
     const json = { status: 200, headers: { "content-type": "application/json" } };
     const cut = new ReadableStream({ start: (c) => c.error(new TypeError("terminated")) });
     fetchMock.mockResolvedValueOnce(new Response(cut, json));
-    const e: unknown = await request("POST", "/instance/recovery").catch((x: unknown) => x);
+    const e: unknown = await request("GET", "/instance/recovery").catch((x: unknown) => x);
     expect(e).toBeInstanceOf(ApiError);
     if (!(e instanceof ApiError)) return;
     expect(e.status).toBe(0);

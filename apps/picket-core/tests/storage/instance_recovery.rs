@@ -1,17 +1,13 @@
-//! Instance backup and restart-based recovery (decision record 0240; #81).
+//! Instance backup and restart-based recovery (decision record 0240; #81, #816).
 //!
 //! A core with a provider feed, manual feeds (one with a rejected save), a secret, an alert and
-//! an edge with pending requests is backed up through `GET instance/backup`, changed, and
-//! recovered with `POST instance/recovery`: validated in the background, accepted, then
-//! installed by the next start (here: a start on a copy of the directory, as the re-executed
-//! process would do; `the_process_restarts_in_place` runs the real binary).
+//! an edge with pending requests and temporary allows is backed up through `GET instance/backup`,
+//! changed, and recovered offline with `picket-core recover`, then installed by the next start.
 
 use crate::common;
 
-use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
 
 use common::Core;
 use common::bundles::{manual_feed, put_entity, save};
@@ -183,35 +179,37 @@ async fn backup_bytes(c: &Core) -> Vec<u8> {
     r.bytes().await.unwrap().to_vec()
 }
 
-async fn upload(c: &Core, bytes: Vec<u8>) -> reqwest::Response {
-    ui(c, Method::POST, "/instance/recovery")
-        .header("content-type", "application/zstd")
-        .body(bytes)
-        .send()
-        .await
-        .unwrap()
-}
-
 async fn recovery_view(c: &Core) -> Value {
     let r = ui(c, Method::GET, "/instance/recovery").send().await.unwrap();
     assert_eq!(r.status(), StatusCode::OK);
     r.json().await.unwrap()
 }
 
-/// Waits until the operation `id` is no longer validating; the operation.
-async fn validated(c: &Core, id: &str) -> Value {
-    let find = |v: &Value| {
-        std::iter::once(&v["current"])
-            .chain(v["recent"].as_array().into_iter().flatten())
-            .find(|o| o["id"] == json!(id))
-            .cloned()
-            .unwrap_or(Value::Null)
-    };
-    wait_until("the backup's validation", || async {
-        find(&recovery_view(c).await)["phase"] != json!("validating")
-    })
-    .await;
-    find(&recovery_view(c).await)
+/// Runs `picket-core recover --data-dir dir --archive <bytes>` offline.
+fn recover_dir(dir: &Path, bytes: &[u8]) -> std::process::Output {
+    let files = tempfile::tempdir().unwrap();
+    let file = files.path().join("b.tar.zst");
+    std::fs::write(&file, bytes).unwrap();
+    common::run_bin(&[
+        "recover",
+        "--data-dir",
+        dir.to_str().unwrap(),
+        "--archive",
+        file.to_str().unwrap(),
+    ])
+}
+
+/// Stops `c`, snapshots its data directory to an unlocked copy, accepts `bytes` with
+/// `picket-core recover`, and starts core on the recovered directory.
+async fn recover_and_restart(c: Core, bytes: &[u8], srv: &TestServer) -> Core {
+    c.stop.cancel();
+    let dir = tempfile::tempdir().unwrap();
+    common::snapshot_dir(c.dir.path(), dir.path());
+    let out = recover_dir(dir.path(), bytes);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(String::from_utf8_lossy(&out.stdout).contains("Accepted"));
+    let init = c.init.clone();
+    common::start_core_in(dir, init, opts(srv)).await
 }
 
 /// A change without a session to a path outside the UI API, optionally naming a dataset: what
@@ -234,8 +232,7 @@ const OUTSIDE_THE_API: [&str; 5] = [
     "/some-ui-route",
 ];
 
-/// The start the re-executed process makes: on a copy of `c`'s directory (an in-process core
-/// never releases its directory), with `c` stopped first.
+/// Starts a fresh core on a copy of `c`'s directory, with `c` stopped first.
 async fn restart(c: Core, srv: &TestServer) -> Core {
     // The snapshot is one consistent state whether `c` still runs or not (`snapshot_dir`).
     c.stop.cancel();
@@ -245,9 +242,10 @@ async fn restart(c: Core, srv: &TestServer) -> Core {
     common::start_core_in(dir, init, opts(srv)).await
 }
 
-/// #81 acceptance: an instance backup recovers its declared state and files without logical
-/// replay; what stays local stays; the edges' newer operations are kept; manual files keep their
-/// saved, rejected and applied versions; tabs of the old dataset can no longer write.
+/// #81 / #816 acceptance: an online backup recovers its declared state and files offline via
+/// `picket-core recover` without logical replay; what stays local stays; an active temporary
+/// allow revoked after the backup stays revoked; manual files keep their saved, rejected and
+/// applied versions; tabs of the old dataset can no longer write.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_backup_recovers_the_instance_through_a_restart() {
     let srv = server().await;
@@ -255,6 +253,28 @@ async fn a_backup_recovers_the_instance_through_a_restart() {
     let dataset_before = a.state.recovery.dataset.clone();
     let segments = q_i64(&a, "SELECT count(*) FROM feed_segments").await;
     assert!(segments > 0);
+    // An active temporary allow present before the backup, to be revoked after the backup so
+    // recovery must keep it revoked rather than restoring it as active.
+    let edge_id = edge.id.clone();
+    let allow_now = a.state.clock.now();
+    let created_at = picket_core::util::ts(&allow_now);
+    let expires_at = picket_core::util::ts(
+        &allow_now
+            .checked_add(jiff::SignedDuration::from_hours(1))
+            .unwrap(),
+    );
+    a.state
+        .db
+        .write(move |db| {
+            db.execute(
+                "INSERT INTO temp_allows(edge_id, allow_id, client, kind, target, created_at, expires_at, updated_at)
+                 VALUES (?1, 'allow-2', '192.0.2.10', 'domain', 'temp.example', ?2, ?3, ?2)",
+                rusqlite::params![&edge_id, &created_at, &expires_at],
+            )?;
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
+        .unwrap();
     // What the edge was served (its publish names it) and runs (its report activates it).
     a.state.edges.publisher.trigger(Some(&edge.id));
     wait_until("the edge's config is named", || async {
@@ -300,37 +320,55 @@ async fn a_backup_recovers_the_instance_through_a_restart() {
         })
         .await
         .unwrap();
-    picket_core::edges::requests::revoke_allow(&a.state, &edge.id, "allow-2")
+    let revoke_req_id = picket_core::edges::requests::revoke_allow(&a.state, &edge.id, "allow-2")
         .await
         .unwrap();
 
-    let r = upload(&a, bytes).await;
-    assert_eq!(r.status(), StatusCode::ACCEPTED, "{}", r.text().await.unwrap());
-    let op: Value = r.json().await.unwrap();
-    assert_eq!(op["phase"], "validating");
-    let id = op["id"].as_str().unwrap().to_string();
-    let done = validated(&a, &id).await;
-    assert_eq!(done["phase"], "accepted", "{done}");
-    assert!(
-        done["backup"]["fingerprint"] == json!(a.info.fingerprint),
-        "{done}"
-    );
-    wait_until("the planned restart", || async {
-        a.state.recovery.restart.is_requested()
-    })
-    .await;
-    // A second recovery waits for this one.
-    let r = upload(&a, b"x".to_vec()).await;
-    assert_eq!(r.status(), StatusCode::CONFLICT);
-    let old_session = a.session.clone();
+    // Recover refuses to run while core holds the data directory lock (exit 75).
+    let busy = recover_dir(a.dir.path(), &bytes);
+    assert_eq!(busy.status.code(), Some(75));
 
-    let b = restart(a, &srv).await;
+    let old_session = a.session.clone();
+    let old_fingerprint = a.info.fingerprint.clone();
+    a.stop.cancel();
+    let dir = tempfile::tempdir().unwrap();
+    common::snapshot_dir(a.dir.path(), dir.path());
+    let out = recover_dir(dir.path(), &bytes);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(String::from_utf8_lossy(&out.stdout).contains("Accepted"));
+    let st = recovery::read_state(dir.path()).unwrap();
+    let accepted = st.current.expect("accepted operation recorded");
+    assert_eq!(accepted.phase, recovery::Phase::Accepted);
+    assert_eq!(
+        accepted.backup.as_ref().map(|b| b.fingerprint.as_str()),
+        Some(old_fingerprint.as_str())
+    );
+    let id = accepted.id;
+    // Verify the unpacked backup itself held `allow-2` active (unrevoked) before `carry()` runs.
+    let cand_unrevoked: i64 =
+        rusqlite::Connection::open(recovery::candidate_dir(dir.path(), &id).join("data/core.db"))
+            .unwrap()
+            .query_row(
+                "SELECT count(*) FROM temp_allows
+         WHERE allow_id = 'allow-2' AND revoke_requested_at IS NULL AND ended_at IS NULL",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+    assert_eq!(cand_unrevoked, 1, "the backup held allow-2 active");
+    // A second recover waits for the pending accepted recovery to finish.
+    let second = recover_dir(dir.path(), &bytes);
+    assert_eq!(second.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&second.stderr).contains("under way"));
+
+    let b = common::start_core_in(dir, a.init.clone(), opts(&srv)).await;
     // Installed and confirmed.
     let v = recovery_view(&b).await;
     assert!(v["current"].is_null(), "{v}");
     let op = &v["recent"][0];
     assert_eq!(op["id"], json!(id));
     assert_eq!(op["phase"], "completed", "{op}");
+    assert_eq!(op["source"], "cli", "{op}");
     assert!(op["previous_kept_until"].is_string());
     assert!(recovery::previous_dir(b.dir.path(), &id).join("core.db").exists());
     // A new dataset; the old one's changes are refused.
@@ -423,11 +461,24 @@ async fn a_backup_recovers_the_instance_through_a_restart() {
     assert_eq!(
         q_i64(
             &b,
-            "SELECT count(*) FROM temp_allows WHERE allow_id = 'allow-2' AND revoke_requested_at IS NOT NULL"
+            "SELECT count(*) FROM temp_allows
+             WHERE allow_id = 'allow-2' AND revoke_requested_at IS NOT NULL
+               AND revoke_acked_at IS NULL AND ended_at IS NULL"
         )
         .await,
         1,
-        "a revocation made after the backup stays pending"
+        "an active allow from the backup revoked afterwards stays revoked"
+    );
+    assert_eq!(
+        q_text(
+            &b,
+            "SELECT request_id FROM edge_requests
+             WHERE kind = 'revoked_allows' AND provider = '' AND retired_at IS NULL"
+        )
+        .await
+        .as_deref(),
+        Some(revoke_req_id.as_str()),
+        "the outgoing revoke request survives recovery"
     );
     // No edge is reported converged on what the recovered instance names until it reports.
     // Every row the backup held is named again, with no activation, until its edge reports.
@@ -802,18 +853,35 @@ async fn invalid_backups_are_refused_and_change_nothing() {
     }
     cases.push(("damaged db", repack(&d, &m, |_| {}), "core.db"));
 
+    a.stop.cancel();
+    let target = tempfile::tempdir().unwrap();
+    common::snapshot_dir(a.dir.path(), target.path());
+
     for (what, body, want) in cases {
-        let r = upload(&a, body).await;
-        assert_eq!(r.status(), StatusCode::ACCEPTED, "{what}");
-        let op: Value = r.json().await.unwrap();
-        let done = validated(&a, op["id"].as_str().unwrap()).await;
-        assert_eq!(done["phase"], "rejected", "{what}: {done}");
-        let e = done["error"].as_str().unwrap();
-        assert!(e.contains(want), "{what}: {e}");
-        assert!(!a.state.recovery.restart.is_requested(), "{what}");
-        assert_eq!(q_i64(&a, "SELECT count(*) FROM feeds").await, feeds, "{what}");
+        let out = recover_dir(target.path(), &body);
+        assert_eq!(
+            out.status.code(),
+            Some(1),
+            "{what}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains(want), "{what}: {stderr}");
+        let st = recovery::read_state(target.path()).unwrap();
+        assert!(st.current.is_none(), "{what}: {st:?}");
+        let done = &st.recent[0];
+        assert_eq!(done.phase, recovery::Phase::Rejected, "{what}: {done:?}");
         assert!(
-            !recovery::candidate_dir(a.dir.path(), op["id"].as_str().unwrap()).exists(),
+            done.error.as_deref().is_some_and(|e| e.contains(want)),
+            "{what}: {done:?}"
+        );
+        let kept_feeds: i64 = rusqlite::Connection::open(target.path().join("core.db"))
+            .unwrap()
+            .query_row("SELECT count(*) FROM feeds", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(kept_feeds, feeds, "{what}");
+        assert!(
+            !recovery::candidate_dir(target.path(), &done.id).exists(),
             "{what}: the refused candidate goes"
         );
     }
@@ -883,39 +951,20 @@ async fn nothing_is_taken_until_the_install_is_confirmed() {
     );
 }
 
-/// README §2 Bounded: one upload at a time, within the archive's bound, with room on the disk,
-/// in the media types it takes; one backup download at a time.
+/// One backup download at a time, with room on the disk; candidate validation refuses a disk
+/// shortage before unpacking; `POST /instance/recovery` is no longer served.
 #[tokio::test(flavor = "multi_thread")]
-async fn uploads_and_downloads_are_bounded() {
+async fn downloads_and_validation_are_bounded() {
     let srv = server().await;
     let a = core_with(&srv).await;
     let r = ui(&a, Method::POST, "/instance/recovery")
-        .header("content-type", "application/json")
-        .body("{}")
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(r.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
-    a.state.recovery.set_limits(archive::Limits {
-        compressed: 10,
-        ..Default::default()
-    });
-    let r = upload(&a, vec![0u8; 100]).await;
-    assert_eq!(r.status(), StatusCode::PAYLOAD_TOO_LARGE);
-    // Streamed with no declared length: the bound holds as the bytes arrive.
-    let chunks: Vec<Result<Vec<u8>, std::io::Error>> = (0..5).map(|_| Ok(vec![0u8; 4])).collect();
-    let r = ui(&a, Method::POST, "/instance/recovery")
         .header("content-type", "application/zstd")
-        .body(reqwest::Body::wrap_stream(futures_util::stream::iter(chunks)))
+        .body(vec![0u8; 4])
         .send()
         .await
         .unwrap();
-    assert_eq!(r.status(), StatusCode::PAYLOAD_TOO_LARGE);
-    assert!(recovery_view(&a).await["current"].is_null(), "nothing recorded");
-    a.state.recovery.set_limits(archive::Limits::default());
+    assert_eq!(r.status(), StatusCode::METHOD_NOT_ALLOWED);
     a.state.recovery.set_margins(u64::MAX / 4, u64::MAX / 4);
-    let r = upload(&a, vec![0u8; 100]).await;
-    assert_eq!(r.status(), StatusCode::INSUFFICIENT_STORAGE);
     let r = ui(&a, Method::GET, "/instance/backup").send().await.unwrap();
     assert_eq!(r.status(), StatusCode::INSUFFICIENT_STORAGE);
     a.state.recovery.set_margins(1, 1);
@@ -943,41 +992,6 @@ async fn uploads_and_downloads_are_bounded() {
     assert!(!out.join("data/core.db").exists());
 }
 
-/// Accepted work survives the client and a stop: an operation stored but not yet validated is
-/// validated by the next start.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_validation_a_stop_interrupted_runs_at_the_next_start() {
-    let srv = server().await;
-    let a = core_with(&srv).await;
-    let bytes = backup_bytes(&a).await;
-    let (dir, init, _, _) = common::init_dir();
-    common::set_settings(dir.path(), json!({"web": {"tls": "off"}}));
-    let id = recovery::new_id();
-    let up = recovery::upload_path(dir.path(), &id);
-    std::fs::create_dir_all(up.parent().unwrap()).unwrap();
-    std::fs::write(&up, &bytes).unwrap();
-    // The stop came while it unpacked: part of its candidate is there.
-    let cand = recovery::candidate_dir(dir.path(), &id);
-    std::fs::create_dir_all(cand.join("data")).unwrap();
-    std::fs::write(cand.join("data/core.db"), b"part of a file").unwrap();
-    recovery::write_state(
-        dir.path(),
-        &recovery::State {
-            current: Some(recovery::Operation::new(id.clone(), "upload", bytes.len() as u64)),
-            ..recovery::State::default()
-        },
-    )
-    .unwrap();
-    let b = common::start_core_in(dir, init, opts(&srv)).await;
-    let done = validated(&b, &id).await;
-    assert_eq!(done["phase"], "accepted", "{done}");
-    wait_until("the planned restart", || async {
-        b.state.recovery.restart.is_requested()
-    })
-    .await;
-    assert!(!up.exists(), "the upload goes once validated");
-}
-
 /// #81: a recovered instance that fails its first start is rolled back by the next start, which
 /// runs the state from before, and reports why.
 #[tokio::test(flavor = "multi_thread")]
@@ -987,13 +1001,12 @@ async fn a_recovered_instance_that_fails_to_start_is_rolled_back() {
     let bytes = backup_bytes(&a).await;
     let r = ui(&a, Method::DELETE, "/feeds/m1").send().await.unwrap();
     assert!(r.status().is_success());
-    let r = upload(&a, bytes).await;
-    let op: Value = r.json().await.unwrap();
-    let id = op["id"].as_str().unwrap().to_string();
-    assert_eq!(validated(&a, &id).await["phase"], "accepted");
     a.stop.cancel();
     let dir = tempfile::tempdir().unwrap();
     common::snapshot_dir(a.dir.path(), dir.path());
+    let out = recover_dir(dir.path(), &bytes);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let id = recovery::read_state(dir.path()).unwrap().current.unwrap().id;
     // Something the validation couldn't see: the accepted candidate's database changes to one this
     // release can't open (another schema version).
     rusqlite::Connection::open(recovery::candidate_dir(dir.path(), &id).join("data/core.db"))
@@ -1024,146 +1037,127 @@ async fn a_recovered_instance_that_fails_to_start_is_rolled_back() {
     assert!(recovery::failed_dir(b.dir.path(), &id).join("core.db").exists());
 }
 
-/// The real process: an accepted backup makes core re-execute itself in place (the same
-/// process, so the supervisor never sees it stop), install it and serve again.
+/// Real binary end-to-end: `picket-core run` serves an online backup, stops and releases the
+/// data-directory lock, `picket-core recover` accepts the archive on the same directory, and the
+/// next `picket-core run` installs and confirms it.
 #[tokio::test(flavor = "multi_thread")]
-async fn the_process_restarts_in_place() {
-    let dir = tempfile::tempdir().unwrap();
-    let (web, edge, downloads) = ports_below_ephemeral_range();
-    let init = picket_core::instance::init(&picket_core::instance::InitOptions {
-        data_dir: dir.path().to_path_buf(),
-        web_port: Some(web),
-        downloads_port: Some(downloads),
-        edge_port: Some(edge),
-        ..Default::default()
-    })
-    .unwrap();
+async fn the_real_process_recovers_offline_from_a_live_backup() {
+    let (dir, init, _, _) = common::init_dir();
     common::set_settings(dir.path(), json!({"web": {"tls": "off"}}));
-    let mut child = std::process::Command::new(common::bin())
-        .args(["run", "--data-dir"])
-        .arg(dir.path())
-        .env("PICKET_CORE_LOG", "info")
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-        .unwrap();
-    let pid = child.id();
-    let stderr = child.stderr.take().unwrap();
-    let (tx, rx) = std::sync::mpsc::channel::<String>();
-    // Every line core logs, printed when a wait for its start line fails (#326).
-    let log = Arc::new(Mutex::new(Vec::<String>::new()));
-    let lines = log.clone();
-    std::thread::spawn(move || {
-        use std::io::BufRead;
-        for line in std::io::BufReader::new(stderr).lines().map_while(Result::ok) {
-            lines.lock().unwrap().push(line.clone());
-            if line.contains("picket-core started") && tx.send(line).is_err() {
-                break;
+    let spawn = |d: &Path| {
+        let mut child = std::process::Command::new(common::bin())
+            .args(["run", "--any-port", "--data-dir"])
+            .arg(d)
+            .env("PICKET_CORE_LOG", "info")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let stderr = child.stderr.take().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel::<u16>();
+        let log = Arc::new(Mutex::new(Vec::<String>::new()));
+        let lines = log.clone();
+        std::thread::spawn(move || {
+            use std::io::BufRead;
+            let mut tx = Some(tx);
+            for line in std::io::BufReader::new(stderr).lines().map_while(Result::ok) {
+                lines.lock().unwrap().push(line.clone());
+                let plain = strip_ansi(&line);
+                if plain.contains("picket-core started")
+                    && let Some(addr) = plain.split(" admin: ").nth(1).and_then(|s| s.split(',').next())
+                    && let Ok(sa) = addr.parse::<std::net::SocketAddr>()
+                    && let Some(t) = tx.take()
+                {
+                    #[expect(
+                        clippy::let_underscore_must_use,
+                        reason = "test synchronization channel where receiver may have timed out"
+                    )]
+                    let _ = t.send(sa.port());
+                }
             }
-        }
-    });
-    let started = |what: &str, secs| {
-        if let Err(e) = rx.recv_timeout(Duration::from_secs(secs)) {
-            panic!("{what}: {e}; core logged:\n{}", log.lock().unwrap().join("\n"));
-        }
+        });
+        let port = match rx.recv_timeout(std::time::Duration::from_secs(60)) {
+            Ok(p) => p,
+            Err(e) => {
+                common::kill(child);
+                panic!(
+                    "core never logged its start line: {e}; core logged:\n{}",
+                    log.lock().unwrap().join("\n")
+                );
+            }
+        };
+        (KillChild(Some(child)), port)
     };
-    let mut guard = Kill(Some(child));
-    started("core started", 60);
-    let base = format!("http://127.0.0.1:{web}");
-    let session = |r: &reqwest::Response| common::set_session(r).unwrap();
-    let r = common::sign_in(&base, &init.password).await;
+
+    let (mut first, web1) = spawn(dir.path());
+    let base1 = format!("http://127.0.0.1:{web1}");
+    let r = common::sign_in(&base1, &init.password).await;
     assert_eq!(r.status(), StatusCode::OK);
-    let cookie = common::cookie_for(&session(&r));
-    let get = |path: &str| {
-        common::client()
-            .get(format!("{base}/api/ui/v1{path}"))
-            .header("cookie", &cookie)
-    };
-    let backup = get("/instance/backup")
-        .send()
-        .await
-        .unwrap()
-        .bytes()
-        .await
-        .unwrap();
-    let mut first = Vec::new();
-    ruzstd::decoding::StreamingDecoder::new(&backup[..])
-        .unwrap()
-        .take(512)
-        .read_to_end(&mut first)
-        .unwrap();
-    assert!(String::from_utf8_lossy(&first).starts_with("manifest.json"));
-    let r = common::client()
-        .post(format!("{base}/api/ui/v1/instance/recovery"))
+    let cookie = common::cookie_for(&common::set_session(&r).unwrap());
+    let backup = common::client()
+        .get(format!("{base1}/api/ui/v1/instance/backup"))
         .header("cookie", &cookie)
-        .header("X-Picket-UI", "1")
-        .header("content-type", "application/octet-stream")
-        .body(backup.to_vec())
         .send()
         .await
         .unwrap();
-    assert_eq!(r.status(), StatusCode::ACCEPTED);
-    started("core started again", 120);
-    let r = get("/identity").send().await.unwrap();
-    assert_eq!(
-        r.status(),
-        StatusCode::UNAUTHORIZED,
-        "sessions end with the process"
-    );
-    let r = common::sign_in(&base, &init.password).await;
-    let cookie = common::cookie_for(&session(&r));
-    // The start confirms the install right after its listeners: it reads completed within moments.
-    let view = || async {
-        common::client()
-            .get(format!("{base}/api/ui/v1/instance/recovery"))
-            .header("cookie", &cookie)
-            .send()
-            .await
-            .unwrap()
-            .json::<Value>()
-            .await
-            .unwrap()
-    };
-    wait_until("the install to read completed", || async {
-        view().await["recent"][0]["phase"] == "completed"
-    })
-    .await;
-    let v = view().await;
+    assert_eq!(backup.status(), StatusCode::OK);
+    let bytes = backup.bytes().await.unwrap();
+    // Stop core cleanly and release the directory lock before offline recover.
+    first.stop();
+
+    let out = recover_dir(dir.path(), &bytes);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(String::from_utf8_lossy(&out.stdout).contains("Accepted"));
+
+    let (_second, web2) = spawn(dir.path());
+    let base2 = format!("http://127.0.0.1:{web2}");
+    let r = common::sign_in(&base2, &init.password).await;
+    assert_eq!(r.status(), StatusCode::OK);
+    let cookie2 = common::cookie_for(&common::set_session(&r).unwrap());
+    let v: Value = common::client()
+        .get(format!("{base2}/api/ui/v1/instance/recovery"))
+        .header("cookie", &cookie2)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(v["current"].is_null(), "{v}");
     assert_eq!(v["recent"][0]["phase"], "completed", "{v}");
-    let child = guard.0.as_mut().unwrap();
-    assert!(child.try_wait().unwrap().is_none(), "the same process runs on");
-    assert_eq!(child.id(), pid);
+    assert_eq!(v["recent"][0]["source"], "cli", "{v}");
 }
 
-/// Two distinct free ports below the kernel's ephemeral range (#326). Core's ports are unbound
-/// while it restarts in place, and a port from that range can meanwhile become the local port
-/// of any outgoing connection on the machine, which makes core's bind fail; these never do.
-fn ports_below_ephemeral_range() -> (u16, u16, u16) {
-    let low = std::fs::read_to_string("/proc/sys/net/ipv4/ip_local_port_range")
-        .ok()
-        .and_then(|r| r.split_whitespace().next()?.parse::<u16>().ok())
-        .unwrap_or(32768);
-    let free = || loop {
-        let p = rand::random_range(1024..low);
-        if std::net::TcpListener::bind(("0.0.0.0", p)).is_ok() {
-            return p;
+struct KillChild(Option<std::process::Child>);
+
+fn strip_ansi(line: &str) -> String {
+    let mut plain = String::with_capacity(line.len());
+    let mut chars = line.chars();
+    while let Some(c) = chars.next() {
+        if c == '\u{1b}' {
+            for d in chars.by_ref() {
+                if d.is_ascii_alphabetic() {
+                    break;
+                }
+            }
+        } else {
+            plain.push(c);
         }
-    };
-    loop {
-        let (a, b, c) = (free(), free(), free());
-        if a != b && b != c && a != c {
-            return (a, b, c);
+    }
+    plain
+}
+
+impl KillChild {
+    fn stop(&mut self) {
+        if let Some(c) = self.0.take() {
+            common::kill(c);
         }
     }
 }
 
-struct Kill(Option<std::process::Child>);
-
-impl Drop for Kill {
+impl Drop for KillChild {
     fn drop(&mut self) {
-        if let Some(c) = self.0.take() {
-            common::kill(c);
-        }
+        self.stop();
     }
 }
 
@@ -1244,16 +1238,7 @@ async fn profile_and_edge_intents_survive_a_recovery() {
         .await
         .unwrap();
     assert!(r.status().is_success(), "{}", r.text().await.unwrap());
-    let r = upload(&a, bytes).await;
-    assert_eq!(r.status(), StatusCode::ACCEPTED, "{}", r.text().await.unwrap());
-    let op: Value = r.json().await.unwrap();
-    let done = validated(&a, op["id"].as_str().unwrap()).await;
-    assert_eq!(done["phase"], "accepted", "{done}");
-    wait_until("the planned restart", || async {
-        a.state.recovery.restart.is_requested()
-    })
-    .await;
-    let b = restart(a, &srv).await;
+    let b = recover_and_restart(a, &bytes, &srv).await;
     check_intents(&b, &edge_id).await;
     let (_, p) = common::bundles::get(&b, "/profiles/kids").await;
     assert_eq!(p["ttl"]["min"], 0, "the recovery undid the later edit: {p}");
@@ -1526,16 +1511,7 @@ async fn proxies_and_route_choices_survive_a_recovery() {
     .await;
     assert_ne!(route_rows(&a).await, rows);
 
-    let r = upload(&a, bytes).await;
-    assert_eq!(r.status(), StatusCode::ACCEPTED, "{}", r.text().await.unwrap());
-    let op: Value = r.json().await.unwrap();
-    let done = validated(&a, op["id"].as_str().unwrap()).await;
-    assert_eq!(done["phase"], "accepted", "{done}");
-    wait_until("the planned restart", || async {
-        a.state.recovery.restart.is_requested()
-    })
-    .await;
-    let b = restart(a, &srv).await;
+    let b = recover_and_restart(a, &bytes, &srv).await;
     assert_eq!(route_rows(&b).await, rows, "the stored routes as backed up");
     assert_eq!(route_choices(&b).await, choices, "the route choices as backed up");
 

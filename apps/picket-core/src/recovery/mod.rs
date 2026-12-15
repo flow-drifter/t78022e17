@@ -6,28 +6,22 @@
 //! core's identity, the LAN CA and `secrets.key`. Query logs, `metrics.db` and the browser lists
 //! are left out, and the snapshot's rows that follow the logs are cleared ([`backup::CLEARED`]).
 //!
-//! **A recovery** replaces the instance with a backup's, through a restart of the process rather
-//! than inside it, so nothing of the old instance's in-process work can outlive it:
+//! **A recovery** replaces the instance with a backup's while core is stopped, so nothing of the
+//! old instance's in-process work can outlive it:
 //!
-//! 1. **Receive** (`POST instance/recovery`, or `picket-core recover` offline): the archive is
-//!    stored under `recovery/uploads/`, and the operation ([`Operation`]) is recorded in
-//!    `recovery/state.json` before the request is answered (`202`), so a client that goes away
-//!    abandons nothing.
-//! 2. **Validate** in the background ([`candidate`]): unpacked under `recovery/candidates/<op>`
-//!    within the archive's bounds, then every file against the manifest or the row that names
-//!    it, `core.db`'s integrity and schema version, the modules its providers name, its
-//!    configuration, and the key material (identity, LAN CA, every secret opening with
-//!    `secrets.key`). A refused candidate changes nothing (`rejected`). A core that stops
-//!    mid-validation validates again at its next start.
-//! 3. **Accept and restart:** the accepted candidate is recorded (`accepted`), and core stops and
-//!    starts again in place ([`Restart`]; the process re-executes itself, so the supervisor
-//!    never sees it stop). Startup cleanup leaves `recovery/` alone.
-//! 4. **Install** at start, holding the data directory's lock, before any database is opened
-//!    ([`at_start`], [`install`]): the admin password and the edges' own state are carried into
-//!    the candidate, the current state is parked in `recovery/previous/<op>`, the candidate is put
-//!    in its place, and a new dataset id is recorded. Each step is recorded first, so an
+//! 1. **Validate offline** (`picket-core recover --archive FILE`): unpacked under
+//!    `recovery/candidates/<op>` within the archive's bounds, then every file against the manifest
+//!    or the row that names it, `core.db`'s integrity and schema version, the modules its
+//!    providers name, its configuration, and the key material (identity, LAN CA, every secret
+//!    opening with `secrets.key`). A refused candidate changes nothing (`rejected`), and an
+//!    accepted one is recorded (`accepted`) in `recovery/state.json`. Startup cleanup leaves
+//!    `recovery/` alone.
+//! 2. **Install** at the next start, holding the data directory's lock, before any database is
+//!    opened ([`at_start`], [`install`]): the admin password and the edges' own state are carried
+//!    into the candidate, the current state is parked in `recovery/previous/<op>`, the candidate
+//!    is put in its place, and a new dataset id is recorded. Each step is recorded first, so an
 //!    interrupted install finishes at the next start.
-//! 5. **Confirm or roll back.** Both listeners bind and the writer answers before confirmation.
+//! 3. **Confirm or roll back.** Both listeners bind and the writer answers before confirmation.
 //!    If core fails or stops before confirmation, the next start rolls back to the parked
 //!    state (`failed`) once, so a candidate that can't start never makes core restart in a loop.
 //!    The parked state is kept for [`WINDOW`] after a completed recovery.
@@ -76,11 +70,6 @@ fn sub(data_dir: &Path, name: &str, op: &str) -> PathBuf {
     dir(data_dir).join(name).join(op)
 }
 
-/// Where an operation's uploaded archive waits until its validation ends.
-pub fn upload_path(data_dir: &Path, op: &str) -> PathBuf {
-    dir(data_dir).join("uploads").join(format!("{op}.tar.zst"))
-}
-
 /// Where an operation's candidate is unpacked (`data/` under it).
 pub fn candidate_dir(data_dir: &Path, op: &str) -> PathBuf {
     sub(data_dir, "candidates", op)
@@ -105,11 +94,9 @@ pub fn work_dir(data_dir: &Path) -> PathBuf {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum Phase {
-    /// The archive is stored; its validation runs (again after a restart).
-    Validating,
     /// The archive was refused; nothing changed. Final.
     Rejected,
-    /// The candidate passed every check; core restarts to install it.
+    /// The candidate passed every check; the next start of core installs it.
     Accepted,
     /// Being installed, at start (only seen in `state.json`: core serves nothing meanwhile).
     Installing,
@@ -161,7 +148,7 @@ pub enum Step {
 pub struct Operation {
     pub id: String,
     pub phase: Phase,
-    /// `upload` (the UI API), `cli` (offline recovery), or `upgrade` (a new core release).
+    /// `cli` (offline recovery) or `upgrade` (a new core release).
     pub source: String,
     /// Set only for an automatic release change. The old marker stays in the snapshot.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -197,21 +184,21 @@ pub struct Operation {
 }
 
 impl Operation {
-    pub fn new(id: String, source: &str, archive_bytes: u64) -> Self {
+    pub fn new(id: String, source: &str, phase: Phase, archive_bytes: u64) -> Self {
         let now = host_now_ts();
         Self {
             id,
-            phase: Phase::Validating,
+            phase,
             source: source.into(),
             upgrade_to: None,
             archive_bytes,
             received_at: now.clone(),
-            updated_at: now,
+            updated_at: now.clone(),
             backup: None,
             error: None,
             accepted_at: None,
             installed_at: None,
-            finished_at: None,
+            finished_at: phase.is_final().then_some(now),
             previous_kept_until: None,
             dataset: None,
             step: None,
@@ -362,8 +349,6 @@ pub fn new_id() -> String {
 pub struct AtStart {
     /// An install waits for this start to confirm it.
     pub unconfirmed: Option<String>,
-    /// An operation whose archive is still to validate.
-    pub validate: Option<String>,
 }
 
 /// Runs before anything opens a database, holding the data directory's lock: finishes an
@@ -388,14 +373,6 @@ pub fn at_start(data_dir: &Path) -> Result<AtStart, ExitError> {
     if let Some(mut op) = st.current.take() {
         let mut persist = |op: &Operation| write_op(data_dir, op);
         match op.phase {
-            Phase::Validating => {
-                // Validated again from its upload: what a stop left of its candidate goes first
-                // (the validation removes it again, and refuses the upload if it can't).
-                if let Err(e) = remove_any(&candidate_dir(data_dir, &op.id)) {
-                    tracing::warn!(operation = %op.id, error = %format!("{e:#}"), "cannot remove an interrupted validation's candidate");
-                }
-                out.validate = Some(op.id.clone());
-            }
             Phase::Accepted | Phase::Installing => {
                 st.require_unblocked_release()?;
                 tracing::info!(operation = %op.id, "installing the accepted backup");
@@ -542,19 +519,6 @@ fn expire(data_dir: &Path, st: &State) {
             }
         }
     }
-    if let Ok(rd) = fs::read_dir(dir(data_dir).join("uploads")) {
-        for e in rd.flatten() {
-            let name = e.file_name().to_string_lossy().into_owned();
-            if current.is_some_and(|c| name == format!("{c}.tar.zst")) {
-                continue;
-            }
-            #[expect(
-                clippy::let_underscore_must_use,
-                reason = "best-effort cleanup of an orphaned upload"
-            )]
-            let _ = remove_any(&e.path());
-        }
-    }
 }
 
 /// Confirms the install after its listeners and database writer are ready.
@@ -625,55 +589,16 @@ pub fn start_failed(data_dir: &Path, at: &AtStart, e: ExitError) -> ExitError {
 // ---------------------------------------------------------------------------------------------
 // The running core's side
 
-/// A planned restart (module docs, step 3): set once, seen by `run`, which stops core and
-/// re-executes the process.
-#[derive(Debug)]
-pub struct Restart {
-    tx: tokio::sync::watch::Sender<bool>,
-}
-
-impl Default for Restart {
-    fn default() -> Self {
-        Self {
-            tx: tokio::sync::watch::channel(false).0,
-        }
-    }
-}
-
-impl Restart {
-    pub fn request(&self) {
-        self.tx.send_replace(true);
-    }
-
-    pub fn is_requested(&self) -> bool {
-        *self.tx.borrow()
-    }
-
-    /// Resolves once a restart is requested.
-    pub async fn requested(&self) {
-        let mut rx = self.tx.subscribe();
-        #[expect(clippy::let_underscore_must_use, reason = "the sender lives as long as self")]
-        let _ = rx.wait_for(|v| *v).await;
-    }
-}
-
 /// The recovery's runtime state in a running core.
 pub struct Runtime {
     /// One backup download at a time (decision record 0240: bounded disk for its snapshot).
     backup: Arc<AtomicBool>,
-    /// One upload at a time.
-    upload: Arc<AtomicBool>,
-    /// Serialises this process's writes of `state.json`.
-    pub(crate) state_lock: tokio::sync::Mutex<()>,
-    pub restart: Restart,
     /// The dataset this core serves (`dataset` table): the UI tells a replaced one by it.
     pub dataset: String,
-    /// The archive bounds (tests lower them).
-    limits: std::sync::Mutex<archive::Limits>,
-    /// (floor, cap) of the free space a backup or an upload leaves besides what it writes.
+    /// (floor, cap) of the free space a backup leaves besides what it writes.
     margins: std::sync::Mutex<(u64, u64)>,
     stream_idle_ms: std::sync::atomic::AtomicU64,
-    /// What `at_start` found (the validation to resume).
+    /// What `at_start` found (an install awaiting confirmation).
     pub(crate) at_start: AtStart,
     /// The install this start runs is confirmed (or there was none): until then a change from
     /// the UI or an edge's request is refused, and nothing is taken from an SQS queue, since a
@@ -681,16 +606,13 @@ pub struct Runtime {
     confirmed: tokio::sync::watch::Sender<bool>,
 }
 
-/// The most free space a backup or an upload leaves on the data disk besides what it writes
-/// (README §2 Bounded): a policy choice, a quarter of the 2 GB at which `core_disk_low` fires.
+/// The most free space a backup or candidate unpack leaves on the data disk besides what it
+/// writes: a policy choice, a quarter of the 2 GB at which `core_disk_low` fires.
 pub const DISK_MARGIN: u64 = 512 * 1024 * 1024;
 /// The least it leaves.
 pub const DISK_MARGIN_FLOOR: u64 = 64 * 1024 * 1024;
-/// How long a download may take no chunk, or an upload send nothing, before it is ended.
+/// How long a backup or diagnostics download may take no chunk before it is ended.
 pub const STREAM_IDLE: Duration = Duration::from_secs(60);
-/// The longest a whole upload may take, so a trickling client can't hold the one upload slot. A
-/// backup at the default 64 GiB bound needs ≈ 4.8 MB/s.
-pub const UPLOAD_TOTAL: Duration = Duration::from_secs(4 * 60 * 60);
 
 /// The free space a job writing `bytes` leaves besides them: its own size within (floor, cap).
 pub fn margin_for(bytes: u64, (floor, cap): (u64, u64)) -> u64 {
@@ -718,11 +640,7 @@ impl Runtime {
     pub fn new(dataset: String, at_start: AtStart) -> Self {
         Self {
             backup: Arc::default(),
-            upload: Arc::default(),
-            state_lock: tokio::sync::Mutex::new(()),
-            restart: Restart::default(),
             dataset,
-            limits: std::sync::Mutex::new(archive::Limits::default()),
             margins: std::sync::Mutex::new((DISK_MARGIN_FLOOR, DISK_MARGIN)),
             stream_idle_ms: std::sync::atomic::AtomicU64::new(picket_api::duration::as_millis_u64(
                 STREAM_IDLE,
@@ -758,26 +676,6 @@ impl Runtime {
 
     pub fn begin_backup(&self) -> Option<Slot> {
         take(&self.backup)
-    }
-
-    pub fn begin_upload(&self) -> Option<Slot> {
-        take(&self.upload)
-    }
-
-    pub fn limits(&self) -> archive::Limits {
-        *self
-            .limits
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-    }
-
-    /// Tests: lower bounds.
-    #[doc(hidden)]
-    pub fn set_limits(&self, l: archive::Limits) {
-        *self
-            .limits
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = l;
     }
 
     pub fn margins(&self) -> (u64, u64) {
@@ -894,8 +792,7 @@ mod tests {
         instance(&cand, "new");
         // A candidate never holds the logs.
         remove_any(&cand.join("logs")).unwrap();
-        let mut op = Operation::new(id.clone(), "cli", 1);
-        op.phase = Phase::Accepted;
+        let op = Operation::new(id.clone(), "cli", Phase::Accepted, 1);
         write_state(
             dir,
             &State {
@@ -1347,8 +1244,7 @@ mod tests {
         instance(&cand, "newer");
         remove_any(&cand.join("logs")).unwrap();
         let mut st = read_state(dir).unwrap();
-        let mut op = Operation::new(id.clone(), "cli", 1);
-        op.phase = Phase::Accepted;
+        let op = Operation::new(id.clone(), "cli", Phase::Accepted, 1);
         st.current = Some(op);
         write_state(dir, &st).unwrap();
         id
@@ -1421,7 +1317,6 @@ mod tests {
             "d-1".into(),
             AtStart {
                 unconfirmed: Some("r-1".into()),
-                ..AtStart::default()
             },
         );
         assert!(
@@ -1435,7 +1330,7 @@ mod tests {
         assert!(installed.confirmed());
     }
 
-    /// Refused uploads after a recovery never shorten its parked instance's window.
+    /// Refused recoveries after a recovery never shorten its parked instance's window.
     #[test]
     fn later_refusals_keep_the_parked_instance() {
         let d = tempfile::tempdir().unwrap();
@@ -1444,8 +1339,7 @@ mod tests {
         confirm_start(d.path(), &at).unwrap();
         for _ in 0..RECENT + 2 {
             let mut st = read_state(d.path()).unwrap();
-            let mut op = Operation::new(new_id(), "upload", 1);
-            op.phase = Phase::Rejected;
+            let op = Operation::new(new_id(), "cli", Phase::Rejected, 1);
             st.current = Some(op);
             st.settle();
             write_state(d.path(), &st).unwrap();
@@ -1495,12 +1389,9 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         instance(d.path(), "old");
         fs::create_dir_all(work_dir(d.path()).join("b-1")).unwrap();
-        fs::create_dir_all(dir(d.path()).join("uploads")).unwrap();
-        fs::write(upload_path(d.path(), "r-gone"), b"x").unwrap();
         fs::create_dir_all(candidate_dir(d.path(), "r-gone")).unwrap();
         at_start(d.path()).unwrap();
         assert!(!work_dir(d.path()).exists());
-        assert!(!upload_path(d.path(), "r-gone").exists());
         assert!(!candidate_dir(d.path(), "r-gone").exists());
     }
 }

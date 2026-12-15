@@ -81,7 +81,7 @@ describe("Overview", () => {
   });
 
   it("keeps the range and edge in links to Queries and to a device", async () => {
-    mockApi([{ method: "GET", path: "/top", body: { items: [{ key: "ads.example", count: 12 }] } }]);
+    mockApi([{ method: "GET", path: "/top", body: { items: [{ key: "ads.example", id: "c-tv", count: 12 }] } }]);
     renderApp("/?window=6h&edge=e-cacc845b");
     const blocked = await panel("Most blocked names");
     const href = (await within(blocked).findByRole("link", { name: "ads.example" }, T)).getAttribute("href") ?? "";
@@ -93,7 +93,7 @@ describe("Overview", () => {
     const allowed = (await within(await panel("Most allowed names")).findByRole("link", { name: "ads.example" }, T)).getAttribute("href") ?? "";
     expect(allowed).toContain("decision=allow");
     const device = (await within(await panel("Busiest devices")).findByRole("link", { name: "ads.example" }, T)).getAttribute("href") ?? "";
-    expect(device).toContain("/devices/ads.example");
+    expect(device).toContain("/devices/c-tv");
     expect(device).toContain("range=6h");
   });
 

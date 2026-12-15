@@ -4,7 +4,6 @@ import { inventoryKey } from "./search";
 import { Link, useNavigate, useParams } from "@tanstack/react-router";
 import { useQuery } from "@tanstack/react-query";
 import { DeviceIcon } from "./device-icon";
-import { useSeenDevices } from "@/features/devices/devices-page";
 import type { EffectiveView } from "@/api/schema";
 import { AssignmentList, EditorPage } from "./listing";
 import { assignmentReason } from "./reasons";
@@ -84,12 +83,10 @@ function activationWarning(d: Device, status: ReturnType<typeof useControllerSta
 }
 
 function Activity({ device }: Readonly<{ device: Device }>) {
-  const seen = useSeenDevices();
-  const logged = seen.data?.items.find(item => item.edge === device.edge && (item.key === device.mac || item.mac === device.mac));
-  const key = logged?.key ?? device.mac;
+  if (!device.id) return null;
   return <div className="flex flex-wrap gap-x-4 gap-y-1 text-small font-medium text-primary">
-    <Link to="/queries" search={{ device: key, edge: device.edge }}>Query log and past locations</Link>
-    {logged && <Link to="/devices/$deviceKey" params={{ deviceKey: key }}>Activity and temporary allows</Link>}
+    <Link to="/queries" search={{ device: device.id, edge: device.edge }}>Query log and past locations</Link>
+    <Link to="/devices/$id" params={{ id: device.id }}>Activity and temporary allows</Link>
   </div>;
 }
 

@@ -752,6 +752,62 @@ async fn a_held_config_still_revokes_controller_writes() {
     );
 }
 
+/// While core holds an edge's config, an assignment naming a profile that config lacks waits: the
+/// previous one stays, unrenewed, and the status says why. Near the end of its lease the current
+/// one goes out, so the edge's other networks keep their DNS.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_assignment_waits_for_a_held_configs_missing_profile() {
+    use common::bundles::{build, manual_feed, resize_bundle, save};
+    let (c, edge, _) = setup(json!({"refresh_s": 60, "max_age_s": 86400})).await;
+    let publisher = &c.state.edges.publisher;
+    let observed = Timestamp::now() - jiff::SignedDuration::from_secs(850);
+    post_read(&c, &edge, &read("r1", observed, true, false, "Emma")).await;
+    let network =
+        |object: &str, profile: &str| json!({"object": object, "profile": profile});
+    bind(&c, &edge, network("iot", "kids")).await;
+    let lan = bind(&c, &edge, network("lan", "home")).await;
+    let home = |a: &Value| a["networks"][0]["profile"] == "home" && a["networks"][1]["profile"] == "kids";
+    let (before, _) = assigned(&edge, home).await;
+    assert_eq!(edge_status(&c, &edge).await["waiting"], Value::Null);
+
+    manual_feed(&c, "large", json!({})).await;
+    save(&c, "large", "||late.example^\n").await;
+    let bundle = json!({"id": "large", "name": "large", "feeds": [{"feed": "large"}]});
+    put_entity(&c, "bundles", "large", bundle).await;
+    let head = build(&c, "large").await.unwrap();
+    resize_bundle(&c, &head, 1 << 40).await;
+    let late = json!({"id": "late", "name": "late", "block": ["large"]});
+    put_entity(&c, "profiles", "late", late).await;
+    let mut moved = network("lan", "late");
+    moved["id"] = lan["id"].clone();
+    bind(&c, &edge, moved).await;
+    // A newer read renews the lease of the current assignment only.
+    post_read(&c, &edge, &read("r2", Timestamp::now(), true, false, "Emma")).await;
+    publisher.render(&c.state, None).await.unwrap();
+    assert_eq!(lease_now(&edge).await, before);
+    let status = edge_status(&c, &edge).await;
+    let held = publisher.served(&edge.id).1.held.unwrap();
+    assert_eq!(status["waiting"]["profiles"], json!(["late"]), "{status}");
+    assert_eq!(status["waiting"]["reason"], held.message);
+    let handover = before["expires_at"].as_i64().unwrap() - picket_core::unifi::HANDOVER_S;
+    let until = Timestamp::from_second(handover).unwrap();
+    assert_eq!(status["waiting"]["previous_until"], picket_core::util::ts(&until));
+
+    // The shorter lifetime ends the previous lease within a minute.
+    connect(&c, &edge, json!({"refresh_s": 60, "max_age_s": 900})).await;
+    publisher.render(&c.state, None).await.unwrap();
+    let (_, sent) = assigned(&edge, |a| a["networks"][0]["profile"] == "late").await;
+    assert_eq!(sent["networks"][1]["profile"], "kids");
+    let status = edge_status(&c, &edge).await;
+    assert_eq!(status["waiting"]["previous_until"], Value::Null, "{status}");
+    assert_eq!(status["waiting"]["profiles"], json!(["late"]));
+
+    resize_bundle(&c, &head, 1).await;
+    publisher.render(&c.state, None).await.unwrap();
+    assert!(edge.config(None).await.2["profiles"]["late"].is_object());
+    assert_eq!(edge_status(&c, &edge).await["waiting"], Value::Null);
+}
+
 /// Writes need a key that may write; they go to their edge alone, leave its
 /// manifest once it reports them, and are verified by a read that shows them.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -2253,4 +2309,34 @@ async fn a_policy_is_turned_off_whatever_became_of_its_network() {
             .networks
             .is_empty()
     );
+}
+
+/// A MAC the controller lists both as a client and as a UniFi device is found by either ID, and the
+/// next complete read's IDs replace the last one's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn known_devices_follow_the_snapshot_in_force() {
+    const GATEWAY: &str = "dd:00:00:00:00:01";
+    let (c, e1, _e2) = setup(json!({})).await;
+    let mac_of = async |id: &str| {
+        let (st, v) = get(&c, &format!("/devices/{id}")).await;
+        (st == StatusCode::OK).then(|| v["mac"].as_str().unwrap().to_owned())
+    };
+    assert_eq!(mac_of("c-1").await, None, "no read yet");
+    let at = c.state.clock.now() - jiff::SignedDuration::from_secs(30);
+    let mut first = read("known-1", at, true, true, "Tablet");
+    let client = json!({"id": "c-gateway", "mac": GATEWAY, "active": true});
+    first["site"]["clients"].as_array_mut().unwrap().push(client);
+    let (st, v) = post_read(&c, &e1, &first).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    assert_eq!(mac_of("c-1").await.as_deref(), Some(MAC1));
+    for id in ["c-gateway", "d-1"] {
+        assert_eq!(mac_of(id).await.as_deref(), Some(GATEWAY), "{id}");
+    }
+    let later = at + jiff::SignedDuration::from_secs(10);
+    let mut second = read("known-2", later, true, true, "Tablet");
+    second["site"]["clients"][0]["id"] = json!("c-again");
+    let (st, v) = post_read(&c, &e1, &second).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    assert_eq!(mac_of("c-again").await.as_deref(), Some(MAC1));
+    assert_eq!((mac_of("c-1").await, mac_of("c-gateway").await), (None, None));
 }

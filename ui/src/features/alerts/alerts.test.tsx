@@ -741,8 +741,8 @@ describe("an alert's page", () => {
     mockApi(routes);
     renderApp(`/alerts/${id}`);
     const who = (await screen.findByRole("heading", { name: "Who asked for what" }, T)).closest("section") as HTMLElement;
-    expect(within(who).getByRole("link", { name: "tablet" })).toHaveAttribute("href", expect.stringMatching(/^\/devices\/tablet\?edge=/));
-    expect(within(who).getByRole("link", { name: "Its queries" }).getAttribute("href")).toContain("device=tablet");
+    expect(within(who).getByRole("link", { name: "tablet" })).toHaveAttribute("href", expect.stringMatching(/^\/devices\/c-tablet\?edge=/));
+    expect(within(who).getByRole("link", { name: "Its queries" }).getAttribute("href")).toContain("device=c-tablet");
     expect(within(who).getByRole("link", { name: "p1" })).toHaveAttribute("href", "/profiles/p1");
     expect(within(who).getByRole("link", { name: "Queries for this name" }).getAttribute("href")).toContain("name=ads.example");
     const check = within(who).getByRole("link", { name: "Check it against today's lists" }).getAttribute("href")!;
@@ -789,14 +789,17 @@ describe("an alert's page", () => {
     expect(within(who).getByText("tracker.example")).toBeInTheDocument();
   });
 
-  it("a device named only by its address is searched by its key, the address (A-60)", async () => {
-    const byAddress = { ...detail, alert: { ...detail.alert, details: { ...(detail.alert.details as object), device: undefined, source_addr: "192.0.2.10" } } };
+  it("a device no controller lists has no page, and its address's queries are offered instead", async () => {
+    const byAddress = { ...detail, device_id: null, alert: { ...detail.alert, details: { ...(detail.alert.details as object), device: undefined, source_addr: "192.0.2.10" } } };
     mockApi([{ method: "GET", path: `/alerts/${id}`, body: byAddress }, routes[1]!]);
     renderApp(`/alerts/${id}`);
     const who = (await screen.findByRole("heading", { name: "Who asked for what" }, T)).closest("section") as HTMLElement;
-    const its = within(who).getByRole("link", { name: "Its queries" }).getAttribute("href")!;
-    expect(its).toContain("device=192.0.2.10");
-    expect(its).not.toContain("source=");
+    expect(within(who).queryByRole("link", { name: "192.0.2.10" })).toBeNull();
+    const its = within(who).getByRole("link", { name: "Its queries (by its address)" }).getAttribute("href")!;
+    expect(its).toContain("source=192.0.2.10");
+    expect(its).not.toContain("device=");
+    const fix = screen.getByRole("heading", { name: "What you can do" }).closest("section") as HTMLElement;
+    expect(within(fix).getByRole("link", { name: "See its address's queries" }).getAttribute("href")).toContain("source=192.0.2.10");
   });
 
   it("an alert about Picket itself has no request panel, and says no device asked for anything", async () => {

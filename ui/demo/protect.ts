@@ -5,6 +5,7 @@
 import type { ConfigChange, LogRecord, ProfileDef } from "../src/api/types";
 import { LISTED, hex, iso, type DemoState } from "./seed";
 import { intents } from "./intents";
+import { deviceIdOf } from "./unifi";
 import { profileIntentView } from "../src/test/local-core";
 
 interface Answer {
@@ -113,7 +114,7 @@ function trialResults(s: DemoState, q: URLSearchParams, now: number) {
       const rule = ruleOf(s, bundle, name);
       return { name, count, stage: "query", matches: rule ? [{ feed: rule.feed, rule: rule.rule, role: "would_block" }] : [] };
     }),
-    devices: tally((r) => r.device ?? r.source_addr).map(([key, count]) => ({ key, count })),
+    devices: tally((r) => r.device ?? r.source_addr).map(([key, count]) => ({ key, id: deviceIdOf(s, key), count })),
     limits: [
       "Query log is All queries: every query is logged, so every query a trial takes is checked.",
       "Results arrive after ingest.",

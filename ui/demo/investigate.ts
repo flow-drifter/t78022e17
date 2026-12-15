@@ -11,7 +11,7 @@
 // replaced answer and a name in a lookup's scope, so Check a name has each case to show.
 import type { Alert, LogRecord } from "../src/api/types";
 import { attention } from "./attention";
-import { captureQueries } from "./unifi";
+import { captureQueries, deviceIdOf } from "./unifi";
 import { BUILD_MS, EMMA, KIDS, LISTED, areaOfKind, compareKeyDesc, hex, iso, logCursorKey, observeDemoLogs, pageByKey, startBuild, type DemoBundle, type DemoState } from "./seed";
 import { getEvidencePerAlert, onEvidenceCapChange } from "./system";
 
@@ -737,7 +737,7 @@ function evidence(inv: Investigate, s: DemoState, a: Alert, q: URLSearchParams) 
       ? [{ answer_id: hex(`answer:${a.id}`, 16), source: "validator", wire: Buffer.from(`demo answer ${a.id}`).toString("base64"), records: ["dnssec-failed.example. 3600 IN DNSKEY 257 3 13 (demo key)", "www.dnssec-failed.example. 300 IN RRSIG A 13 3 300 (expired)"] }]
       : [];
   return {
-    items: page.items.map(({ record: r }) => ({ ...r, age_s: null, answer_id: null, received_at: null, lookups: [], versions: { bundles: {}, config: hex("config:1").slice(0, 16) } })),
+    items: page.items.map(({ record: r }) => ({ ...r, device_id: deviceIdOf(s, r.device), age_s: null, answer_id: null, received_at: null, lookups: [], versions: { bundles: {}, config: hex("config:1").slice(0, 16) } })),
     next_cursor: page.next_cursor,
     total: rows.length,
     examples: [],
@@ -855,7 +855,7 @@ export function withInvestigate(inner: Inner): Inner {
       }
       const a = s.alerts.find((x) => String(x.id) === seg[1]);
       if (!a) return refuse(404, "not_found", "no such alert");
-      if (method === "GET" && seg.length === 2) return ok({ alert: a, device_context: s.unifi.alerts.get(a.id), history: inv.history.get(a.id) ?? [] });
+      if (method === "GET" && seg.length === 2) return ok({ alert: a, device_id: deviceIdOf(s, (a.details as Rec | null)?.device), device_context: s.unifi.alerts.get(a.id), history: inv.history.get(a.id) ?? [] });
       if (method === "GET" && seg[2] === "evidence") return ok(evidence(inv, s, a, q));
       if (method === "POST" && seg[2] === "resolve") {
         if (a.state === "open") {
@@ -893,9 +893,9 @@ export function withInvestigate(inner: Inner): Inner {
     if (method === "GET" && path === "/temp-allows") {
       const state = q.get("state") ?? "all";
       const edge = q.get("edge");
-      const items = inv.allows.filter(
-        (a) => (!edge || a.edge === edge) && (state === "all" || (state === "active" ? a.state === "active" : a.state !== "active")),
-      );
+      const items = inv.allows
+        .filter((a) => (!edge || a.edge === edge) && (state === "all" || (state === "active" ? a.state === "active" : a.state !== "active")))
+        .map((a) => ({ ...a, device_id: deviceIdOf(s, a.device) }));
       return ok(pageByKey(items, q, (a) => `${a.created_at ?? ""}\u001f${a.edge}\u001f${a.allow_id}`));
     }
     if (method === "POST" && seg[0] === "edges" && seg[2] === "allows" && seg[4] === "revoke") {

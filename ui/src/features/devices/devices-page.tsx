@@ -1,4 +1,3 @@
-import { Link } from "@tanstack/react-router";
 import { useQuery } from "@tanstack/react-query";
 import { CollectionTable, type Column } from "@/components/patterns/collection";
 import { Empty, PageHeader, Panel } from "@/components/patterns/page";
@@ -8,6 +7,7 @@ import { TimeAgo } from "@/components/patterns/time";
 import { client, unwrap } from "@/api/http";
 import type { SeenDevice } from "@/api/types";
 import { formatCompact } from "@/lib/format";
+import { DeviceLink } from "./link";
 import { DeviceMacs, deviceLabel } from "./mac";
 
 /** The devices the edges saw in the retained query log. */
@@ -22,9 +22,9 @@ const columns: Column<SeenDevice>[] = [
     priority: "primary",
     sort: (a, b) => deviceLabel(a).localeCompare(deviceLabel(b)),
     cell: (dev) => (
-      <Link to="/devices/$deviceKey" params={{ deviceKey: dev.key }} className="font-medium hover:underline">
+      <DeviceLink id={dev.id} address={dev.addresses[0]} className="font-medium hover:underline">
         <SafeText>{deviceLabel(dev)}</SafeText>
-      </Link>
+      </DeviceLink>
     ),
   },
   { id: "last", header: "Last seen", priority: "status", className: "whitespace-nowrap", sort: (a, b) => Date.parse(a.last_seen ?? "") - Date.parse(b.last_seen ?? ""), cell: (dev) => <TimeAgo value={dev.last_seen} /> },
