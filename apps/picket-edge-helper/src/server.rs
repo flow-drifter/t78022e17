@@ -54,11 +54,6 @@ use crate::shared::{Mailbox, Shared};
 const BIG_FRAME: usize = 64 * 1024;
 const BIG_FRAME_PERMITS: usize = 2;
 const FAST_TIMEOUT: Duration = Duration::from_secs(30);
-/// How long a `gateway` answer waits for the pass that checks its request: within the edge's
-/// request timeout, and longer than a pass with a management check takes.
-const GATEWAY_SETTLE: Duration = Duration::from_secs(4);
-/// How long `disable` waits for the gateway's rules to go.
-const DISABLE_SETTLE: Duration = Duration::from_secs(30);
 /// Watchdog: probe the fast path every 10 s (edge-firewall.md §4 "Watchdog").
 pub const WATCHDOG_TICK: Duration = Duration::from_secs(10);
 const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -397,30 +392,6 @@ impl<B: Backend> Server<B> {
         Ok(())
     }
 
-    /// The gateway's status once pass `n` is done, or None after `d`.
-    async fn gateway_settle(&self, n: u64, d: Duration) -> Option<picket_api::gateway::GatewayStatus> {
-        let shared = self.shared.clone();
-        tokio::task::spawn_blocking(move || shared.gateway.settle(n, d).then(|| shared.gateway.status()))
-            .await
-            .ok()
-            .flatten()
-    }
-
-    /// After `disable`: a gateway pass that sees the switch, and what it couldn't take out
-    /// (`pending` entries).
-    async fn gateway_disabled(&self) -> Vec<String> {
-        let n = self.shared.gateway.kick();
-        match self.gateway_settle(n, DISABLE_SETTLE).await {
-            None => vec!["gateway:unconfirmed".into()],
-            Some(s) => s
-                .families
-                .iter()
-                .filter(|f| f.state != "off")
-                .map(|f| format!("gateway_{}:{}", f.family, f.state))
-                .collect(),
-        }
-    }
-
     async fn engine_call<T>(
         &self,
         id: Option<u64>,
@@ -450,22 +421,6 @@ impl<B: Backend> Server<B> {
             Ok(Ok(r)) => frame(kind, id, &r),
             _ => err_frame(id, error_code::INTERNAL, "the fast path did not answer"),
         }
-    }
-
-    async fn gateway_reply(&self, id: Option<u64>, r: picket_api::gateway::GatewayRequest) -> Vec<u8> {
-        let mode = r.mode;
-        let n = self.shared.gateway.set(r);
-        let s = match self.gateway_settle(n, GATEWAY_SETTLE).await {
-            Some(s) => s,
-            // No pass has checked this request yet: nothing about it is verified.
-            None => picket_api::gateway::GatewayStatus {
-                mode,
-                state: picket_api::gateway::state::UNAVAILABLE.into(),
-                reasons: vec!["the helper hasn't checked this request yet".into()],
-                ..Default::default()
-            },
-        };
-        frame(kind::GATEWAY, id, &s)
     }
 
     async fn handle(&self, uid: u32, f: &[u8], mailbox: &mut Option<Arc<Mailbox>>) -> Vec<u8> {
@@ -538,13 +493,7 @@ impl<B: Backend> Server<B> {
                 Err(f) => f,
             },
             Request::Disable => match self.engine_call(id, Cmd::Disable).await {
-                Ok(mut r) => {
-                    // The gateway's rules go too: answered once a pass that saw the switch
-                    // has taken them out, so no earlier pass can put them back afterwards.
-                    let pending = self.gateway_disabled().await;
-                    r.pending.extend(pending);
-                    frame(kind::DISABLE, id, &r)
-                }
+                Ok(r) => frame(kind::DISABLE, id, &r),
                 Err(f) => f,
             },
             Request::Enable => match self.engine_call(id, Cmd::Enable).await {
@@ -566,14 +515,6 @@ impl<B: Backend> Server<B> {
                     Ok(Ok(r)) => frame(kind::DUMP, id, &r),
                     Ok(Err(e)) => frame(kind::ERROR, id, &e),
                     Err(_) => err_frame(id, error_code::INTERNAL, "dump failed"),
-                }
-            }
-            Request::Gateway(r) => self.gateway_reply(id, *r).await,
-            Request::GatewayGrant(g) => {
-                let b = self.b.clone();
-                match tokio::task::spawn_blocking(move || crate::gateway::grant(&*b, &g.entries)).await {
-                    Ok(r) => frame(kind::GATEWAY_GRANT, id, &r),
-                    Err(_) => err_frame(id, error_code::INTERNAL, "the grant failed"),
                 }
             }
             Request::Status => {
@@ -639,8 +580,6 @@ pub enum Request {
     Delete(DeleteRequest),
     Dump(DumpRequest),
     Status,
-    Gateway(Box<picket_api::gateway::GatewayRequest>),
-    GatewayGrant(picket_api::gateway::GatewayGrants),
 }
 
 fn invalid(id: Option<u64>, m: impl Into<String>) -> (Option<u64>, HelperError) {
@@ -687,18 +626,6 @@ pub fn parse_request(f: &[u8]) -> Result<(Option<u64>, Request), (Option<u64>, H
         }
         kind::DUMP => Request::Dump(parse!(DumpRequest)),
         kind::STATUS => Request::Status,
-        kind::GATEWAY => {
-            let r = parse!(picket_api::gateway::GatewayRequest);
-            crate::gateway::validate(&r).map_err(|e| invalid(id, e))?;
-            Request::Gateway(Box::new(r))
-        }
-        kind::GATEWAY_GRANT => {
-            let r = parse!(picket_api::gateway::GatewayGrants);
-            if r.entries.len() > picket_api::gateway::MAX_GRANTS {
-                return Err(invalid(id, "too many entries"));
-            }
-            Request::GatewayGrant(r)
-        }
         other => {
             let name: String = other.chars().take(32).collect();
             return Err((

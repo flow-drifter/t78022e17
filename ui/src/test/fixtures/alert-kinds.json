@@ -1116,31 +1116,6 @@
   "keeps_evidence": false
  },
  {
-  "kind": "edge_gateway_destination",
-  "title": "Gateway destination mode not in place",
-  "description": "The UniFi gateway's destination access is set to Enforce, but the edge's helper can't put it in place: no verified UniFi block of the gateway's traffic to External, an uplink no block covers, management unreachable before Enforce, an unreadable firewall table or an unsupported host. Or the watchdog lost management after a change and took Picket's rules out again (rolled back); they stay out until the setting changes. UniFi alone decides the gateway's traffic meanwhile. The detail lists the reasons.",
-  "area": "health",
-  "type": "operational",
-  "delay": {
-   "applicable": true,
-   "default_s": 0,
-   "effective_s": 0,
-   "overridden": false,
-   "min_s": 0,
-   "max_s": 604800,
-   "measures": "How long the edge must report the condition, counted from when it began on the edge, before the alert is raised.",
-   "reason": null
-  },
-  "boundary": null,
-  "resolves": {
-   "how": "condition",
-   "condition": "gateway_destination",
-   "when": "Resolved when the edge's hello or heartbeat no longer reports the condition."
-  },
-  "from_query_records": false,
-  "keeps_evidence": false
- },
- {
   "kind": "unifi_read_failed",
   "title": "UniFi controller read failed",
   "description": "An edge sent a read of its controller that failed or was incomplete (a list over its bound, a permission or endpoint error, a controller with more than one site). Core keeps the edge's last complete snapshot; the detail names the error.",

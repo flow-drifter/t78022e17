@@ -294,8 +294,6 @@ pub struct FakeState {
     /// The next control-path add batches, one per call: each adds only its first `n` entries and
     /// the rest end in a netlink timeout (the socket broke mid-batch).
     pub add_ctl_cuts: VecDeque<usize>,
-    /// The uplinks per family (default routes); none until set.
-    pub uplinks: HashMap<Family, Vec<String>>,
 }
 
 pub struct FakeBackend {
@@ -350,7 +348,6 @@ impl FakeBackend {
                 list_header_override: BTreeMap::new(),
                 ctl_write_fail: Vec::new(),
                 add_ctl_cuts: VecDeque::new(),
-                uplinks: HashMap::new(),
             }),
             gate: Arc::new((Mutex::new(None), Condvar::new())),
             probe_hang: AtomicBool::new(false),
@@ -784,10 +781,6 @@ impl Backend for FakeBackend {
                 code: Some(1),
                 stderr,
             })
-    }
-
-    fn uplinks(&self, family: Family) -> Result<Vec<String>, ExecError> {
-        Ok(self.st().uplinks.get(&family).cloned().unwrap_or_default())
     }
 
     fn addresses(&self) -> Result<Vec<IfAddr>, ExecError> {

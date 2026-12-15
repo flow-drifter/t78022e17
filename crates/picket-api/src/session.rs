@@ -366,10 +366,6 @@ pub struct Heartbeat {
     /// edge that doesn't report it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub diag_log: Option<DiagLog>,
-    /// The gateway's destination access as the helper last found it (#729); left out while
-    /// its mode is off and nothing is reported.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub gateway: Option<crate::gateway::GatewayStatus>,
     /// The edge's UniFi network policies as applied (#729): ingress, DNS
     /// interception and destination access per family, and each redirect's target.
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -680,11 +676,6 @@ pub mod condition_kind {
     /// yet), `expired` (its lease ended) or `unverifiable` (the clock isn't synchronised, so the
     /// lease can't be checked). Detail `{"assignment": id?, "expires_at": s?}`.
     pub const UNIFI_ASSIGNMENT: &str = "unifi_assignment";
-    /// The gateway's destination mode isn't in place (#729): key `unavailable` (Enforce, and the
-    /// preflight failed: no verified block, an uplink it doesn't cover, management unreachable,
-    /// the helper unreachable, an unsupported host) or `rolled_back` (management was lost under
-    /// Enforce and Picket's rules were taken out). Detail `{"mode": …, "reasons": [...]}`.
-    pub const GATEWAY_DESTINATION: &str = "gateway_destination";
     /// The edge's controller read or write failed (#729): key the error code
     /// (`unauthorized`, `tls_untrusted`, …); detail `{"detail": …}`.
     pub const UNIFI_CONTROLLER: &str = "unifi_controller";

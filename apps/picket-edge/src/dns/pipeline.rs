@@ -872,7 +872,7 @@ struct Ctx<'a> {
     cold: ColdBudget<'a>,
     /// `$client`: the verified MAC (#729).
     client: Option<MacText>,
-    /// The gateway's own query (#729): its answers are the gateway's grants.
+    /// The gateway's own query: its answers never enter client firewall sets.
     gateway: bool,
 }
 
@@ -1339,38 +1339,24 @@ impl<'a> Ctx<'a> {
         }
     }
 
-    /// True when answers' addresses go to the firewall: the profile adds entries and a firewall
-    /// client is installed. Callers check it before working out the addresses.
+    /// True when answers' addresses go to the client firewall: not the gateway's own query,
+    /// the profile adds entries, and a firewall client is installed. Callers check it before
+    /// working out the addresses.
     fn wants_firewall(&self) -> bool {
-        self.gateway_grants()
-            || (self.profile.cfg.firewall.add_entries && self.edge.dns.hooks.firewall.load().enabled())
+        !self.gateway
+            && self.profile.cfg.firewall.add_entries
+            && self.edge.dns.hooks.firewall.load().enabled()
     }
 
-    /// The gateway's own query while its mode is Monitor or Enforce (#729): the answer's
-    /// addresses become the gateway's grants instead of any client's entries.
-    fn gateway_grants(&self) -> bool {
-        self.gateway && self.edge.gateway.granting()
-    }
-
-    /// The firewall ensure point (edge.md §9, edge-firewall.md §3): each address with the
-    /// `client_ttl` its own record carries in the reply ([`served_addrs`]). `Some` when the
-    /// answer must not leave: the set is full and the profile says `on_full: servfail`, the
-    /// client's address moved to another device, or the profile says `confirm_before_answer`
-    /// and an entry the client needs wasn't confirmed (#133). Cached, upstream, rewritten and
-    /// mapped answers all come through here. The record's `fw` says what happened; a refused
-    /// answer's record is kept at `query_log: blocked_and_problems` too.
+    /// The firewall ensure point: each address with the `client_ttl` its own record carries in
+    /// the reply ([`served_addrs`]). `Some` when the answer must not leave: the set is full and
+    /// the profile says `on_full: servfail`, the client's address moved to another device, or
+    /// the profile says `confirm_before_answer` and an entry the client needs wasn't confirmed
+    /// (#133). Cached, upstream, rewritten and mapped answers all come through here. The
+    /// record's `fw` says what happened; a refused answer's record is kept at
+    /// `query_log: blocked_and_problems` too.
     async fn firewall(&self, log: &mut QLog<'_>, addrs: &[FwAddr]) -> Option<FwRefusal> {
-        if self.gateway {
-            // The gateway's own answer: its grants, best effort (UniFi's block decides what a
-            // missed one means).
-            if self.gateway_grants() && !addrs.is_empty() {
-                let span = self.trace.begin("gateway grant", None);
-                let ok = self.edge.gateway.grant(self.edge, addrs).await;
-                span.end(if ok { "granted" } else { "not confirmed" });
-            }
-            return None;
-        }
-        if addrs.is_empty() || !self.profile.cfg.firewall.add_entries {
+        if self.gateway || addrs.is_empty() || !self.profile.cfg.firewall.add_entries {
             return None;
         }
         let fw = self.edge.dns.hooks.firewall.load();

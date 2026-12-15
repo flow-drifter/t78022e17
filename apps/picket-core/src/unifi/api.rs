@@ -325,8 +325,6 @@ pub struct EdgeStatus {
     pub edge: String,
     pub name: String,
     pub controller: ControllerView,
-    /// A known limitation of the Network release the edge's last complete read reported.
-    pub gateway_unavailable: Option<String>,
     pub last_read: Option<ReadView>,
     pub last_complete_read: Option<ReadView>,
     /// The last complete read is recent and found a key whose role permits writes, and no read
@@ -419,7 +417,6 @@ async fn status(State(s): State<SharedState>) -> ApiResult<Json<StatusView>> {
                 edge: def.id.clone(),
                 name: def.name.clone(),
                 controller: controller_view(c, &model),
-                gateway_unavailable: inputs.gateway_unavailable(&c.edge),
                 writes_enabled: writable_read(c, multi_site, complete.as_ref(), now).is_ok(),
                 last_read: last.map(read_view),
                 last_complete_read: complete.map(read_view),

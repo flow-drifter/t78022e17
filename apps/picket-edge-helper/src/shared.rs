@@ -145,8 +145,6 @@ pub struct Shared {
     pub engine_beat: AtomicU64,
     wake_flags: AtomicU8,
     pending_apply: Mutex<Option<PendingApply>>,
-    /// The gateway's own traffic (#729): the edge's request and the gateway thread's status.
-    pub gateway: crate::gateway::Handle,
 }
 
 /// A socket `apply` waiting for the engine. An `apply` replaces the whole desired state, so a

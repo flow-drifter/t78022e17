@@ -4016,7 +4016,6 @@ pub(crate) mod tests {
             controller: crate::controller::Controller::new(),
             assignment: Default::default(),
             origins: Default::default(),
-            gateway: Default::default(),
             admin: crate::admin::AdminRegistry::new(),
             hooks,
             dns,

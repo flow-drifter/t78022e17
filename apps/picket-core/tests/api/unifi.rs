@@ -415,16 +415,7 @@ async fn complete_reads_lease_each_edge_its_own_assignment() {
     let (st, v) = post_read(&c, &e2, &read("r1b", now, true, false, "Emma")).await;
     assert_eq!((st, &v["stored"]), (StatusCode::OK, &json!(true)), "{v}");
     let s1 = edge_status(&c, &e1).await;
-    assert!(s1["gateway_unavailable"].as_str().unwrap().contains("11.1.61"));
-    assert!(
-        edge_status(&c, &e2).await["gateway_unavailable"].is_null(),
-        "the version e1's controller reported"
-    );
     assert_eq!(s1["site"]["name"], "default");
-    until("gateway limitation reaches the edge", || async {
-        e1.config(None).await.2["gateway_unavailable"] == s1["gateway_unavailable"]
-    })
-    .await;
 
     // Bindings: by id, on each edge.
     let (_, nets) = get(&c, &format!("/unifi/networks?edge={}", e1.id)).await;

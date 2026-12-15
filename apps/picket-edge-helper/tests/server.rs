@@ -66,18 +66,6 @@ fn harness(cfg: ServerConfig) -> H {
     let (etx, erx) = sync_channel::<Cmd>(16);
     std::thread::spawn(move || engine::run(e, erx));
     let fast = fast::spawn(b.clone(), shared.clone(), etx.clone()).expect("the fast worker starts");
-    // The gateway's thread, as the helper runs it: `gateway` and `disable` answer after its pass.
-    {
-        struct NoNet;
-        impl picket_edge_helper::gateway::watchdog::Prober for NoNet {
-            fn reachable(&self, _: std::net::SocketAddr) -> bool {
-                false
-            }
-        }
-        let gb: Arc<dyn picket_edge_helper::backend::Backend> = b.clone();
-        let gs = shared.clone();
-        std::thread::spawn(move || picket_edge_helper::gateway::run(gb, gs, Box::new(NoNet)));
-    }
     let l = server::bind(&path, None).unwrap();
     let l = tokio::net::UnixListener::from_std(l).unwrap();
     let (stop, rx) = watch::channel(false);
@@ -435,29 +423,6 @@ async fn ensure_never_waits_behind_a_held_restore() {
     };
     assert_eq!(r["type"], "apply");
     assert_eq!(r["data"]["ok"], true);
-}
-
-#[tokio::test]
-async fn disable_reports_unconfirmed_gateway_removal_until_the_filter_is_readable() {
-    let h = harness(admin_cfg());
-    h.b.st().save_fail.push((Family::V4, TableName::Filter));
-    let result = picket_edge_helper::cli::control(&h.path, "disable")
-        .await
-        .unwrap();
-    assert!(
-        result.pending.iter().any(|p| p.starts_with("gateway_ipv4:")),
-        "{:?}",
-        result.pending
-    );
-    h.b.st().save_fail.clear();
-    let result = picket_edge_helper::cli::control(&h.path, "disable")
-        .await
-        .unwrap();
-    assert!(
-        !result.pending.iter().any(|p| p.starts_with("gateway")),
-        "{:?}",
-        result.pending
-    );
 }
 
 #[tokio::test]

@@ -1,4 +1,3 @@
-import { GatewayPolicy } from "./gateway";
 import { useControllerStatus } from "@/api/queries";
 import { useMemo, useState } from "react";
 import { inventoryKey } from "./search";
@@ -120,7 +119,6 @@ function DeviceEditor({ d, names, title, close, peers, selectPeer }: Readonly<{
         </p>}
       </Panel>
     </div>
-    {"tags" in d && d.is_gateway && d.adoption === "adopted" && <GatewayPolicy edge={d.edge} />}
     <Panel title="Device details" actions={<Activity device={d} />}>
       <Facts items={[
         ["Device identity ($client)", <SafeText key="mac" mono>{d.mac}</SafeText>],
