@@ -1615,6 +1615,10 @@ async fn resolve_alert(State(s): State<SharedState>, ApiPath(id): ApiPath<i64>) 
     Ok(Json(s.alerts.resolve_id(id).await?))
 }
 
+async fn reopen_alert(State(s): State<SharedState>, ApiPath(id): ApiPath<i64>) -> ApiResult<Json<Alert>> {
+    Ok(Json(s.alerts.reopen_id(id).await?))
+}
+
 async fn delete_alert(State(s): State<SharedState>, ApiPath(id): ApiPath<i64>) -> ApiResult<StatusCode> {
     match s.alerts.delete(vec![id]).await? {
         0 => Err(ApiError::not_found(format!("no alert {id}"))),
@@ -2228,6 +2232,13 @@ pub fn routes() -> Routes {
                 .int_param("id")
                 .ok::<Alert>(),
             resolve_alert,
+        )
+        .route(
+            Op::post("/alerts/{id}/reopen", "reopenAlert", "Reopen an alert that was resolved by hand; an open one stays as it is", "alerts")
+                .int_param("id")
+                .err("409", "`conflict`: core resolved the alert, or its cause cleared since it was resolved by hand.")
+                .ok::<Alert>(),
+            reopen_alert,
         )
         .route(
             Op::get("/diagnostics/sources", "listDiagnosticSources", "Diagnostic sources: core and each edge, with its connectivity", "system")

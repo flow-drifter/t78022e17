@@ -55,7 +55,7 @@ describe("what a feed provider found", () => {
       id: 1,
       type: "operational",
       severity: "info",
-      state: "open",
+      state: "open", resolved_by_hand: false,
       kind: "feed_added",
       area: areaOfKind(over.kind ?? "feed_added"),
       dedupe_key: "k",
@@ -94,15 +94,36 @@ describe("what a feed provider found", () => {
     expect(attentionFromAlerts([found({ id: 3, title: skippedTitle })])[0]!.title).toBe(skippedTitle);
   });
 
-  it("opens the provider where its feeds are reviewed, for both", async () => {
+  it("opens the alert an item stands for, and a provider's review for several new feeds", async () => {
     mockApi([{ method: "GET", path: "/alerts", body: { items: alerts, next_cursor: null } }]);
     renderApp("/");
     const needs = (await screen.findByRole("heading", { name: "Needs attention" }, T)).closest("section") as HTMLElement;
     await waitFor(() => expect(needs).toHaveTextContent("2 new feeds to review from hagezi"), T);
     expect(needs).toHaveTextContent("7 selected files of hagezi got no feed");
     const hrefs = [...needs.querySelectorAll("a")].map((a) => a.getAttribute("href"));
-    expect(hrefs.filter((h) => h === "/feed-providers/hagezi?tab=files&show=review")).toHaveLength(2);
-    expect(hrefs).toContain("/feed-providers/oisd-big?tab=files&show=review");
+    expect(hrefs.filter((h) => h === "/feed-providers/hagezi?tab=files&show=review")).toHaveLength(1);
+    expect(hrefs).toContain("/alerts/3");
+    expect(hrefs).toContain("/alerts/4");
+  });
+});
+
+describe("where an alert's item leads", () => {
+  it("opens the alert itself, whatever it is about; several of one cause open the list of their kind", async () => {
+    const one = (id: number, kind: string, about: Partial<Alert>) =>
+      ({ id, type: "operational", severity: "warning", kind, area: areaOfKind(kind), dedupe_key: `k${id}`, title: `Alert ${id}`, count: 1, first_seen: "2026-11-24T02:00:00Z", last_seen: "2026-11-24T02:00:00Z", details: {}, state: "open", resolved_by_hand: false, feed: null, feed_provider: null, bundle: null, edge: null, ...about }) as Alert;
+    const items = [
+      one(1, "feed_held", { feed: "hagezi-pro", feed_provider: "hagezi" }),
+      one(2, "edge_offline", { edge: "cabin" }),
+      one(3, "broad_block", { bundle: "block-common" }),
+      one(4, "edge_listener_failed", { edge: "home" }),
+      one(5, "edge_listener_failed", { edge: "home" }),
+    ];
+    mockApi([{ method: "GET", path: "/alerts", body: { items, next_cursor: null } }]);
+    renderApp("/");
+    const needs = (await screen.findByRole("heading", { name: "Needs attention" }, T)).closest("section") as HTMLElement;
+    await waitFor(() => expect(needs).toHaveTextContent("Open 2 alerts"), T);
+    const hrefs = [...needs.querySelectorAll("li a")].map((a) => a.getAttribute("href"));
+    expect(hrefs).toEqual(expect.arrayContaining(["/alerts/1", "/alerts/2", "/alerts/3", "/alerts?tab=health&kind=edge_listener_failed&edge=home"]));
   });
 });
 

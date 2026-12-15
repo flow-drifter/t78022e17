@@ -54,6 +54,17 @@ describe("a configuration save's delivery", () => {
 });
 
 describe("what needs attention", () => {
+  it("reopens an alert resolved by hand, and resolves a held update's alert with the decision", () => {
+    const { request } = demo();
+    const held = () => request<{ items: Schemas["Alert"][] }>("GET", "/alerts?limit=500").body.items.find((a) => a.kind === "feed_held")!;
+    const id = held().id;
+    expect(request<Schemas["Alert"]>("POST", `/alerts/${id}/resolve`).body).toMatchObject({ state: "resolved", resolved_by_hand: true });
+    expect(request<Schemas["Alert"]>("POST", `/alerts/${id}/reopen`).body).toMatchObject({ state: "open", resolved_by_hand: false });
+    expect(request("POST", "/feeds/hagezi-pro/runs/12/accept").status).toBe(200);
+    expect(held()).toMatchObject({ state: "resolved", resolved_by_hand: false });
+    expect(request("POST", `/alerts/${id}/reopen`).status).toBe(409);
+  });
+
   it("counts the open alerts the Alerts page lists, and what waits on the other pages", () => {
     const { request } = demo();
     const open = () => request<{ items: Schemas["Alert"][] }>("GET", "/alerts?state=open&limit=500").body.items;

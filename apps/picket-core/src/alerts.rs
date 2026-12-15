@@ -274,6 +274,9 @@ pub struct Alert {
     pub last_seen: String,
     pub count: i64,
     pub state: AlertState,
+    /// Resolved by hand, with its cause not seen to clear since: it can be reopened
+    /// (`POST alerts/{id}/reopen`). Always false for an open alert and for one core resolved.
+    pub resolved_by_hand: bool,
 }
 
 /// Exact alert counts (`GET alerts/counts`, UI need A-20).
@@ -292,7 +295,7 @@ pub struct AlertCounts {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct HistoryEntry {
     pub at: String,
-    /// `raised`, `reopened`, `repeated`, `resolved`.
+    /// `raised`, `reopened`, `repeated`, `resolved`, `reopened_by_hand`.
     pub change: String,
     pub detail: Option<Value>,
 }
@@ -329,7 +332,7 @@ pub fn kind_names() -> Vec<&'static str> {
     KINDS.iter().map(|d| d.kind).collect()
 }
 
-const ALERT_COLUMNS: &str = "id, type, severity, kind, dedupe_key, title, details_json, edge_id, feed_id, bundle_id, first_seen, last_seen, count, state, feed_provider_id";
+const ALERT_COLUMNS: &str = "id, type, severity, kind, dedupe_key, title, details_json, edge_id, feed_id, bundle_id, first_seen, last_seen, count, state, feed_provider_id, resolved_by_hand";
 
 /// A kind's area; a kind no longer in the catalogue (stored by an older release) is a health
 /// alert, as the UI files an unknown kind.
@@ -381,6 +384,7 @@ fn row_to_alert(r: &rusqlite::Row<'_>) -> rusqlite::Result<Alert> {
         count: r.get(12)?,
         state: p(r.get(13)?)?,
         feed_provider: r.get(14)?,
+        resolved_by_hand: r.get(15)?,
     })
 }
 
@@ -667,7 +671,7 @@ impl Alerts {
                 }
                 tx.execute(
                     &format!(
-                        "UPDATE alerts SET {count_expr}, last_seen = ?2, state = 'open', title = ?3,
+                        "UPDATE alerts SET {count_expr}, last_seen = ?2, state = 'open', resolved_by_hand = 0, title = ?3,
                             severity = ?4, details_json = ?5, {sets} WHERE id = ?1"
                     ),
                     args.as_slice(),
@@ -745,8 +749,22 @@ impl Alerts {
                 |r| r.get(0),
             )
             .optional()?;
-        let Some(id) = id else { return Ok(None) };
-        let a = resolve_in_tx(tx, id, detail, &self.clock.now_ts())?;
+        let Some(id) = id else {
+            // Its cause is gone: an alert resolved by hand before that is not to be reopened.
+            let cleared = tx
+                .query_row(
+                    &format!(
+                        "UPDATE alerts SET resolved_by_hand = 0 WHERE dedupe_key = ?1 AND resolved_by_hand = 1
+                         RETURNING {ALERT_COLUMNS}"
+                    ),
+                    [dedupe_key],
+                    row_to_alert,
+                )
+                .optional()?;
+            ch.changed.extend(cleared);
+            return Ok(None);
+        };
+        let a = resolve_in_tx(tx, id, false, detail, &self.clock.now_ts())?;
         ch.changed.push(a.clone());
         Ok(Some(a))
     }
@@ -1139,9 +1157,13 @@ impl Alerts {
                     .optional()?;
                 let a = match state.as_deref() {
                     None => return Err(CoreError::NotFound(format!("no alert {id}"))),
-                    Some("open") => {
-                        resolve_in_tx(&tx, id, Some(&serde_json::json!({"by": "hand"})), &clock.now_ts())?
-                    }
+                    Some("open") => resolve_in_tx(
+                        &tx,
+                        id,
+                        true,
+                        Some(&serde_json::json!({"by": "hand"})),
+                        &clock.now_ts(),
+                    )?,
                     Some(_) => tx.query_row(
                         &format!("SELECT {ALERT_COLUMNS} FROM alerts WHERE id = ?1"),
                         [id],
@@ -1154,6 +1176,52 @@ impl Alerts {
                 events
                     .coalesced()
                     .alert(crate::web::events::AlertEventItem::of(&a));
+                Ok(a)
+            })
+            .await
+    }
+
+    /// Reopens an alert resolved by hand (the UI's "reopen", for one resolved by mistake): its
+    /// count and `last_seen` stay, as nothing was raised. An open alert stays as it is. One core
+    /// resolved, or whose cause cleared since, is refused: nothing would resolve it again.
+    pub async fn reopen_id(&self, id: i64) -> CoreResult<Alert> {
+        let me = self.clone();
+        self.db
+            .write(move |c| {
+                let tx = c.transaction()?;
+                let read = |tx: &rusqlite::Transaction<'_>| {
+                    tx.query_row(
+                        &format!("SELECT {ALERT_COLUMNS} FROM alerts WHERE id = ?1"),
+                        [id],
+                        row_to_alert,
+                    )
+                };
+                let a = read(&tx)
+                    .optional()?
+                    .ok_or_else(|| CoreError::NotFound(format!("no alert {id}")))?;
+                if a.state == AlertState::Open {
+                    return Ok(a);
+                }
+                if !a.resolved_by_hand {
+                    return Err(CoreError::Conflict(format!(
+                        "alert {id} can't be reopened: its cause cleared. It is raised again if the cause returns"
+                    )));
+                }
+                tx.execute(
+                    "UPDATE alerts SET state = 'open', resolved_by_hand = 0 WHERE id = ?1",
+                    [id],
+                )?;
+                tx.execute(
+                    "INSERT INTO alert_history(alert_id, at, change) VALUES (?1, ?2, 'reopened_by_hand')",
+                    params![id, me.clock.now_ts()],
+                )?;
+                trim_history(&tx, id, me.history_cap)?;
+                let a = read(&tx)?;
+                tx.commit()?;
+                me.committed(&Changes {
+                    changed: vec![a.clone()],
+                    ..Changes::default()
+                });
                 Ok(a)
             })
             .await
@@ -1180,6 +1248,7 @@ impl Alerts {
                             let a = resolve_in_tx(
                                 &tx,
                                 id,
+                                true,
                                 Some(&serde_json::json!({"by": "hand"})),
                                 &clock.now_ts(),
                             )?;
@@ -1566,10 +1635,14 @@ fn trim_history(tx: &rusqlite::Transaction<'_>, id: i64, cap: usize) -> rusqlite
 fn resolve_in_tx(
     tx: &rusqlite::Transaction<'_>,
     id: i64,
+    by_hand: bool,
     detail: Option<&Value>,
     now: &str,
 ) -> rusqlite::Result<Alert> {
-    tx.execute("UPDATE alerts SET state = 'resolved' WHERE id = ?1", [id])?;
+    tx.execute(
+        "UPDATE alerts SET state = 'resolved', resolved_by_hand = ?2 WHERE id = ?1",
+        params![id, by_hand],
+    )?;
     tx.execute(
         "INSERT INTO alert_history(alert_id, at, change, detail_json) VALUES (?1, ?2, 'resolved', ?3)",
         params![id, now, detail.map(|d| d.to_string())],
@@ -1598,6 +1671,52 @@ mod tests {
         let events = UiEvents::new();
         let rx = events.subscribe();
         (d, Alerts::new(db, events, Arc::default()), rx)
+    }
+
+    #[tokio::test]
+    async fn only_an_alert_resolved_by_hand_reopens_by_hand() {
+        let (_d, a, _rx) = engine();
+        let key = "feed_held:x";
+        let spec = RaiseSpec::new("feed_held", Severity::Warning, key, "Feed x held", Value::Null);
+        let id = a.raise(spec.clone()).await.unwrap().id;
+        let open = a.reopen_id(id).await.unwrap();
+        assert!(!open.resolved_by_hand, "an open alert stays as it is");
+
+        assert!(a.resolve_id(id).await.unwrap().resolved_by_hand);
+        assert_eq!(a.reopen_id(id).await.unwrap(), open, "as before the resolve");
+        let (_, hist, _) = a.get(id).await.unwrap();
+        let changes: Vec<&str> = hist.iter().map(|h| h.change.as_str()).collect();
+        assert_eq!(changes, ["raised", "resolved", "reopened_by_hand"]);
+        // Its condition is tracked again: clearing it resolves the alert.
+        let now = Timestamp::now();
+        assert!(
+            !a.condition(spec.clone(), None, std::time::Duration::ZERO, now)
+                .await
+                .unwrap()
+        );
+        assert!(!a.get(id).await.unwrap().0.resolved_by_hand);
+        assert!(
+            matches!(a.reopen_id(id).await, Err(CoreError::Conflict(_))),
+            "core resolved it"
+        );
+
+        // Resolved by hand in bulk, then its cause cleared: nothing would resolve it once reopened.
+        a.raise(spec.clone()).await.unwrap();
+        a.resolve_ids(vec![id]).await.unwrap();
+        a.events.coalesced().take();
+        assert!(a.resolve(key, None).await.unwrap().is_none());
+        let told = a.events.coalesced().take().alert.unwrap();
+        assert_eq!(
+            told.alerts[0].id, id,
+            "an open page reads that it can't be reopened"
+        );
+        assert!(matches!(a.reopen_id(id).await, Err(CoreError::Conflict(_))));
+
+        // A raise after a resolve by hand starts over.
+        a.raise(spec.clone()).await.unwrap();
+        a.resolve_id(id).await.unwrap();
+        assert!(!a.raise(spec).await.unwrap().resolved_by_hand);
+        assert!(matches!(a.reopen_id(id + 1).await, Err(CoreError::NotFound(_))));
     }
 
     #[tokio::test]

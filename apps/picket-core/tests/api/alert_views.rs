@@ -439,3 +439,34 @@ async fn a_deleted_edges_alerts_that_core_resolves_are_resolved() {
         assert_eq!(a.state, AlertState::Open, "{key}");
     }
 }
+
+/// An alert resolved by mistake can be reopened, until core sees its cause clear.
+#[tokio::test]
+async fn an_alert_resolved_by_hand_is_reopened_over_the_api() {
+    use picket_core::alerts::{RaiseSpec, Severity};
+    let c = core().await;
+    let spec = RaiseSpec::new(
+        "feed_held",
+        Severity::Warning,
+        "feed_held:x",
+        "Feed x held",
+        json!({}),
+    );
+    let id = c.state.alerts.raise(spec).await.unwrap().id;
+    let post = async |action: &str| {
+        let r = ui(&c, Method::POST, &format!("/alerts/{id}/{action}"))
+            .send()
+            .await
+            .unwrap();
+        (r.status(), r.json::<Value>().await.unwrap())
+    };
+    let resolved = post("resolve").await.1;
+    assert_eq!(
+        (&resolved["state"], &resolved["resolved_by_hand"]),
+        (&json!("resolved"), &json!(true))
+    );
+    let (st, reopened) = post("reopen").await;
+    assert_eq!((st, &reopened["state"]), (StatusCode::OK, &json!("open")));
+    c.state.alerts.resolve("feed_held:x", None).await.unwrap();
+    assert_eq!(post("reopen").await.0, StatusCode::CONFLICT);
+}

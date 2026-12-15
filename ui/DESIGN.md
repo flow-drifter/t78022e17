@@ -439,6 +439,8 @@ without action; the action(s). Items appear in three places with the same compon
 Overview list, the top-bar button, and the summary band of the object they concern. Repeating
 causes are grouped (one item per provider for discoveries, per feed for repeated failures), with
 the count shown. Informational records do not become attention items; they stay in Alerts.
+An item that stands for one alert opens that alert, whose page says what corrects it. One that
+stands for several opens the list of their kind, or the provider's review for new feeds.
 
 The top bar and Overview read **one list** (`features/attention` `useAttention`), so they cannot
 disagree: open alerts grouped by cause, and what waits for a person without being an alert
@@ -991,7 +993,7 @@ has run in `browser-extension/` (read on each request, so no restart), listed an
 core lists and serves its builds.
 
 The Investigate area's module is `demo/investigate.ts`, the first one called. It keeps alerts
-with their history and evidence copies (one history row per raise; resolve and delete, one or
+with their history and evidence copies (one history row per raise; resolve, reopen and delete, one or
 many; an alert whose condition still holds is raised again a few seconds after a resolve),
 temporary allows with a revoke the edge confirms a few seconds later (the offline edge keeps it
 "Revoke requested"), the DNSSEC audit's results and queue, and Explain for the seeded lists, with
@@ -1187,7 +1189,12 @@ keeps `useWindowState` for the old pages that still import it).
   that holds most of the open alerts (Traffic when none is open), so it never lands on an empty
   tab beside a full one.
 - **An alert's page** is one column, in the order a reader needs: what it means and whether a
-  device asked for anything; who asked for what, with links to the device, the profile, the
+  device asked for anything; **what you can do** (`features/alerts/fix.tsx`): what corrects the
+  cause, links to the tabs where it is corrected, and what then ends the alert, from core's
+  catalogue; a held feed update is accepted or discarded there. Every kind has an entry, which a
+  test checks against the catalogue; an alert core resolved has nothing left to correct. An alert
+  resolved by hand offers Reopen until core sees its cause clear (`Alert.resolved_by_hand`). Then
+  who asked for what, with links to the device, the profile, the
   queries for the name, Check a name and the request that last raised it (the name is the one
   asked for, which is what lists match; the domain core groups it under has its own row); what
   blocked it; the evidence; the history; the alert as core recorded it. An evidence copy opens

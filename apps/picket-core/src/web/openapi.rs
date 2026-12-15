@@ -1441,6 +1441,7 @@ mod tooltip_tests {
             ("/alerts/{id}", "get", "id"),
             ("/alerts/{id}", "delete", "id"),
             ("/alerts/{id}/resolve", "post", "id"),
+            ("/alerts/{id}/reopen", "post", "id"),
             ("/dnssec/results/{id}", "get", "id"),
             ("/alerts/{id}/evidence", "get", "id"),
             ("/alerts/{id}/evidence/{record}", "get", "id"),

@@ -58,7 +58,7 @@ interface Allow extends Rec {
 
 interface HistoryRow {
   at: string;
-  change: "raised" | "resolved" | "reopened";
+  change: "raised" | "resolved" | "reopened" | "reopened_by_hand";
   detail: unknown;
 }
 
@@ -251,6 +251,7 @@ function seedInvestigate(s: DemoState, now: number): Investigate {
       last_seen: iso(now - lastAgoMs),
       count: 1,
       state: "open",
+      resolved_by_hand: false,
       ...a,
     }) as Alert;
 
@@ -467,6 +468,7 @@ function settle(s: DemoState, inv: Investigate, now: number) {
     const a = s.alerts.find((x) => x.id === id);
     if (!a || a.state === "open") continue;
     a.state = "open";
+    a.resolved_by_hand = false;
     a.count += 1;
     a.last_seen = iso(at);
     inv.history.get(id)?.push({ at: iso(at), change: "reopened", detail: a.details });
@@ -476,7 +478,7 @@ function settle(s: DemoState, inv: Investigate, now: number) {
 /** Whether the condition an alert is about still holds in the demo: resolving it by hand does not make it go away. */
 function stillHolds(s: DemoState, a: Alert): boolean {
   if (a.kind === "edge_offline") return s.edges.some((e) => e.def.id === a.edge && !e.online);
-  return a.kind === "feed_held";
+  return false;
 }
 
 const padId = (id: unknown) => String(Number(id) || 0).padStart(16, "0");
@@ -857,8 +859,19 @@ export function withInvestigate(inner: Inner): Inner {
       if (method === "POST" && seg[2] === "resolve") {
         if (a.state === "open") {
           a.state = "resolved";
-          inv.history.get(a.id)?.push({ at: iso(now), change: "resolved", detail: null });
+          a.resolved_by_hand = true;
+          inv.history.get(a.id)?.push({ at: iso(now), change: "resolved", detail: { by: "hand" } });
           if (stillHolds(s, a)) inv.reraise.set(a.id, now + RERAISE_MS);
+        }
+        return ok(a);
+      }
+      if (method === "POST" && seg[2] === "reopen") {
+        if (a.state === "resolved") {
+          if (!a.resolved_by_hand) return refuse(409, "conflict", `alert ${a.id} can't be reopened: its cause cleared. It is raised again if the cause returns`);
+          a.state = "open";
+          a.resolved_by_hand = false;
+          inv.reraise.delete(a.id);
+          inv.history.get(a.id)?.push({ at: iso(now), change: "reopened_by_hand", detail: null });
         }
         return ok(a);
       }
@@ -917,6 +930,17 @@ export function withInvestigate(inner: Inner): Inner {
         const b = s.bundles.find((x) => x.def.id === st.bundle);
         return b ? { ...st, feed_runs: feedRuns(own, b, now, true) } : st;
       }));
+    }
+    // The hold ends with the decision, and its alert with it.
+    if (method === "POST" && seg[0] === "feeds" && seg[2] === "runs" && (seg[4] === "accept" || seg[4] === "discard")) {
+      const a = pass();
+      const held = s.alerts.find((x) => x.kind === "feed_held" && x.feed === seg[1]);
+      if (a.status === 200 && held) {
+        if (held.state === "open") inv.history.get(held.id)?.push({ at: iso(now), change: "resolved", detail: { run: Number(seg[3]) } });
+        held.state = "resolved";
+        held.resolved_by_hand = false;
+      }
+      return a;
     }
     if (method === "POST" && seg[0] === "feeds" && seg[2] === "file" && seg[3] === "lines") return appendLines(s, inv, seg[1], body, now);
 
