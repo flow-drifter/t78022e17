@@ -203,12 +203,11 @@ function Inventory({ infrastructure }: { infrastructure: boolean }) {
       </form>
       <QueryView query={devices} what={title} rows={5}>
         {(rows) => <AssignmentList label={title} noun="Device" column="Assigned by"
-          limit={limit} entries={matches.map(d => ({
+          more={{ limit, onMore: () => setLimit(limit + 100) }} entries={matches.map(d => ({
             edge: d.edge, name: nameOf(d), key: keyOf(d), render: () => deviceEntry(d, names, status),
           }))} open={key => show(matches.find(d => keyOf(d) === key))}
           empty={rows.length ? <Empty title="No matching devices" /> : <Empty title="No devices reported">Check the selected edge and controller status.</Empty>} />}
       </QueryView>
-      {matches.length > limit && <Button variant="outline" onClick={() => setLimit(limit + 100)}>Load more</Button>}
     </div>
   );
 }

@@ -86,6 +86,29 @@ const CELL_BELOW: Record<Breakpoint, string> = { sm: "sm:hidden", md: "md:hidden
 const ROW_BELOW: Record<Breakpoint, string> = { sm: "sm:hidden", md: "md:hidden", lg: "lg:hidden", xl: "xl:hidden", more: "" };
 
 /**
+ * The rows to show, in order: `ordered` (the sorted rows) grouped by `groupOf` with groups in the
+ * order they first appear in `rows`, then cut to `limit`; and the runs of shown rows that share a
+ * group (one run of all of them without groups).
+ */
+function arrange<R>(rows: R[], ordered: R[], groupOf?: (row: R) => string, limit?: number) {
+  const groups = new Map<string, R[]>();
+  if (groupOf) {
+    for (const r of rows) groups.set(groupOf(r), []);
+    for (const r of ordered) groups.get(groupOf(r))?.push(r);
+  }
+  const arranged = groupOf ? [...groups.values()].flat() : ordered;
+  const sorted = limit === undefined ? arranged : arranged.slice(0, limit);
+  const segments: { key?: string; rows: R[] }[] = [];
+  for (const r of sorted) {
+    const key = groupOf?.(r);
+    const last = segments.at(-1);
+    if (last && last.key === key) last.rows.push(r);
+    else segments.push({ key, rows: [r] });
+  }
+  return { groups, sorted, segments };
+}
+
+/**
  * The table every collection uses (DESIGN §6.12). One table in the document at every width: the
  * identifying column, the status column and the row's action are always visible; lower-priority
  * columns fold into a per-row disclosure below their breakpoint, so nothing scrolls sideways at
@@ -108,6 +131,7 @@ export function CollectionTable<R>({
   selectedRow,
   onRowClick,
   more,
+  group,
   className,
 }: {
   /** The table's accessible name. */
@@ -129,6 +153,11 @@ export function CollectionTable<R>({
   onRowClick?: (row: R) => void;
   /** For a complete local dataset, limit rendering after sorting so later rows remain searchable. */
   more?: { limit?: number; hasMore: boolean; loading: boolean; onMore: () => void; label: string };
+  /**
+   * Rows in groups, each under a heading row (a site's rows under its edge). Groups keep the order
+   * they first appear in `rows`; a sort orders the rows within each group.
+   */
+  group?: { key: (row: R) => string; heading: (key: string, rows: R[]) => React.ReactNode };
   className?: string;
 }) {
   const [ownSort, setOwnSort] = React.useState<Sort | null>(null);
@@ -152,7 +181,7 @@ export function CollectionTable<R>({
 
   if (rows.length === 0 && empty) return <>{empty}</>;
 
-  const sorted = more?.limit === undefined ? ordered : ordered.slice(0, more.limit);
+  const { groups, sorted, segments } = arrange(rows, ordered, group?.key, more?.limit);
   const selectable = selection ? sorted.filter((r) => !selection.disabled?.(r)) : [];
   const allSelected = selection !== undefined && selectable.length > 0 && selectable.every((r) => selection.selected.has(rowKey(r)));
   const someSelected = selection !== undefined && selection.selected.size > 0;
@@ -237,41 +266,50 @@ export function CollectionTable<R>({
               )}
             </tr>
           </thead>
-          <tbody>
-            {sorted.map((r) => {
-              const key = rowKey(r);
-              const expanded = open.has(key);
-              const detailId = `${id}-${key}`;
-              return (
-                <React.Fragment key={key}>
-                  <tr
-                    data-state={selectedRow === key || selection?.selected.has(key) ? "selected" : undefined}
-                    onClick={onRowClick ? () => onRowClick(r) : undefined}
-                    className={cn("border-b transition-colors last:border-0 hover:bg-muted/50 data-[state=selected]:bg-muted", onRowClick && "cursor-pointer", expanded && "border-b-0")}
-                  >
-                    {selection && (
-                      <td className="py-2 ps-4 align-top" onClick={(e) => e.stopPropagation()}>
-                        <Checkbox checked={selection.selected.has(key)} onCheckedChange={() => toggle(key)} aria-label={selection.label(r)} disabled={selection.disabled?.(r)} />
-                      </td>
-                    )}
-                    {columns.map((c, i) => (
-                      <td
-                        key={c.id}
-                        className={cn(
-                          "px-3 py-2 align-top max-sm:px-2 first:ps-4",
-                          i === columns.length - 1 && endGutter,
-                          // Long names wrap anywhere rather than widen the table past the screen.
-                          c.priority === "primary" && "min-w-0 [overflow-wrap:anywhere]",
-                          c.priority !== "action" && "max-sm:break-words",
-                          c.priority === "detail" && COLUMN_FROM[c.from ?? "sm"],
-                          c.priority !== "detail" && c.hiddenBelowSm && "max-sm:hidden",
-                          c.align === "right" && "text-right tabular-nums",
-                          c.className,
-                        )}
-                        onClick={c.priority === "action" ? (e) => e.stopPropagation() : undefined}
-                      >
-                        {c.cell(r)}
-                      </td>
+          {/* A group is its own row group (`tbody`), so its heading's `scope="rowgroup"` covers its rows only. */}
+          {segments.map((segment) => (
+            <tbody key={segment.key ?? ""} className={cn(group && "border-b last:border-0")}>
+              {group && segment.key !== undefined && (
+                <tr data-slot="row-group" className="border-b bg-muted/50">
+                  <th colSpan={span} scope="rowgroup" className="px-4 py-2 text-left text-small font-normal">
+                    {group.heading(segment.key, groups.get(segment.key) ?? [])}
+                  </th>
+                </tr>
+              )}
+              {segment.rows.map((r) => {
+                const key = rowKey(r);
+                const expanded = open.has(key);
+                const detailId = `${id}-${key}`;
+                return (
+                  <React.Fragment key={key}>
+                    <tr
+                      data-state={selectedRow === key || selection?.selected.has(key) ? "selected" : undefined}
+                      onClick={onRowClick ? () => onRowClick(r) : undefined}
+                      className={cn("border-b transition-colors last:border-0 hover:bg-muted/50 data-[state=selected]:bg-muted", onRowClick && "cursor-pointer", expanded && "border-b-0")}
+                    >
+                      {selection && (
+                        <td className="py-2 ps-4 align-top" onClick={(e) => e.stopPropagation()}>
+                          <Checkbox checked={selection.selected.has(key)} onCheckedChange={() => toggle(key)} aria-label={selection.label(r)} disabled={selection.disabled?.(r)} />
+                        </td>
+                      )}
+                      {columns.map((c, i) => (
+                        <td
+                          key={c.id}
+                          className={cn(
+                            "px-3 py-2 align-top max-sm:px-2 first:ps-4",
+                            i === columns.length - 1 && endGutter,
+                            // Long names wrap anywhere rather than widen the table past the screen.
+                            c.priority === "primary" && "min-w-0 [overflow-wrap:anywhere]",
+                            c.priority !== "action" && "max-sm:break-words",
+                            c.priority === "detail" && COLUMN_FROM[c.from ?? "sm"],
+                            c.priority !== "detail" && c.hiddenBelowSm && "max-sm:hidden",
+                            c.align === "right" && "text-right tabular-nums",
+                            c.className,
+                          )}
+                          onClick={c.priority === "action" ? (e) => e.stopPropagation() : undefined}
+                        >
+                          {c.cell(r)}
+                        </td>
                     ))}
                     {widest && (
                       <td className={cn("py-1.5 pe-4 text-right align-top", ROW_BELOW[widest])} onClick={(e) => e.stopPropagation()}>
@@ -314,6 +352,7 @@ export function CollectionTable<R>({
               );
             })}
           </tbody>
+          ))}
         </table>
       </div>
       {more?.hasMore && (
