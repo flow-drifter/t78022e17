@@ -556,3 +556,206 @@ async fn an_address_leaving_one_link_loses_that_links_entries() {
     );
     assert!(c.live_exp(&key(shared, "203.0.113.5", "br10")).is_some());
 }
+
+/// `lan` (br10's 192.168.10.1) in Enforce and `iot` (br0's 192.168.1.1) in `iot`.
+fn network_cfg(iot: &str) -> EdgeConfig {
+    serde_json::from_value(serde_json::json!({
+        "unifi": {"networks": [
+            {"network": "lan", "destination": "enforce"},
+            {"network": "iot", "destination": iot},
+        ]},
+    }))
+    .unwrap()
+}
+
+fn site() -> Assignments {
+    let net = |id: &str, subnet: &str| picket_api::unifi::NetworkAssignment {
+        id: id.into(),
+        subnets: vec![subnet.into()],
+        ..Default::default()
+    };
+    let all = Assignments::default();
+    all.store(Some(crate::assignment::Held {
+        lease: Default::default(),
+        assignment: Arc::new(picket_api::unifi::Assignment {
+            networks: vec![net("lan", "192.168.10.1/24"), net("iot", "192.168.1.1/24")],
+            ..Default::default()
+        }),
+        paired: Default::default(),
+    }));
+    all
+}
+
+/// br0 and br10 with their gateway addresses.
+fn links() -> Table {
+    Table {
+        names: [(BR0, Arc::from("br0")), (BR10, Arc::from("br10"))]
+            .into_iter()
+            .collect(),
+        addrs: [("192.168.1.1", BR0), ("192.168.10.1", BR10)]
+            .iter()
+            .map(|(a, l)| (a.parse().unwrap(), *l))
+            .collect(),
+        ..Table::default()
+    }
+}
+
+/// The interfaces each `apply` the helper got protects, one sent again left out.
+fn applied(f: &Fake) -> Vec<Vec<String>> {
+    let mut all: Vec<Vec<String>> = f
+        .st()
+        .applies
+        .iter()
+        .map(|a| {
+            let mut names: Vec<String> = a
+                .interfaces
+                .iter()
+                .filter(|i| i.mode != FwMode::Off)
+                .map(|i| i.name.clone())
+                .collect();
+            names.sort();
+            names
+        })
+        .collect();
+    all.dedup();
+    all
+}
+
+/// After a start the helper is asked for nothing until the config's networks could be looked
+/// up, so it keeps the rules of the edge's last run (#746). Once they were, a failed interface
+/// read changes nothing either, but an assignment core withdrew takes the rules out.
+#[tokio::test]
+async fn networks_that_cant_be_looked_up_leave_the_helpers_rules_alone() {
+    let f = fake(Duration::ZERO);
+    let c = client(&f.path);
+    let a = site();
+    let cfg = network_cfg("off");
+    c.prepare(&cfg).await.unwrap();
+    // No interface read yet, then no assignment.
+    c.config_active(&cfg, &a);
+    c.interfaces.set(links());
+    c.refresh_ingress(&Assignments::default());
+    // The control session takes one request at a time: this answer comes after any `apply`.
+    c.snapshot().await;
+    assert!(f.st().applies.is_empty(), "{:?}", f.st().applies);
+    assert!(c.ingress().verified("lan").is_err());
+
+    c.refresh_ingress(&a);
+    assert!(until(T, || applied(&f) == vec![vec!["br10".to_string()]]).await);
+    assert_eq!(c.ingress().verified("lan").unwrap().interface, "br10");
+
+    c.interfaces.mark_unavailable();
+    c.refresh_ingress(&a);
+    assert!(c.ingress().verified("lan").unwrap_err().contains("interfaces"));
+    c.snapshot().await;
+    assert_eq!(applied(&f).len(), 1, "the rules stay: {:?}", applied(&f));
+    c.interfaces.set(links());
+    c.refresh_ingress(&Assignments::default());
+    assert!(until(T, || applied(&f).last().is_some_and(Vec::is_empty)).await);
+}
+
+/// The helper starts a newly protected interface with an empty set, so the stored allows are
+/// asked for again once it took the `apply` that protects one (#746), and only then.
+#[tokio::test]
+async fn a_newly_protected_interface_asks_for_the_stored_allows_again() {
+    let f = fake(Duration::ZERO);
+    let c = client(&f.path);
+    c.interfaces.set(links());
+    let a = site();
+    let due = || c.replay_due.load(Relaxed);
+    let cfg = network_cfg("off");
+    c.prepare(&cfg).await.unwrap();
+    c.config_active(&cfg, &a);
+    assert!(until(T, || applied(&f).len() == 1 && due()).await);
+    assert!(until(T, || c.seeded.load(Relaxed)).await);
+    // The replay asked for at startup too, once the clock counted as synchronised.
+    reconciled_at_least(&c, 2).await;
+    c.replay_due.store(false, Relaxed);
+
+    let cfg = network_cfg("enforce");
+    c.config_active(&cfg, &a);
+    assert!(until(T, || applied(&f).last().is_some_and(|i| i.len() == 2) && due()).await);
+    c.replay_due.store(false, Relaxed);
+
+    // One fewer, then the same again: nothing new is protected.
+    let cfg = network_cfg("off");
+    c.config_active(&cfg, &a);
+    assert!(until(T, || applied(&f).len() == 3).await);
+    let sent = f.st().applies.len();
+    c.config_active(&cfg, &a);
+    assert!(until(T, || f.st().applies.len() > sent).await);
+    c.snapshot().await;
+    assert!(!due());
+}
+
+async fn reconciled_at_least(c: &FwClient, n: u64) {
+    assert!(until(T, || c.reconcile_asked.load(Relaxed) >= n).await);
+}
+
+/// Device B's temporary IP allow for 8.8.4.4 at `ip`, for an hour.
+fn ip_allow(ip: IpAddr) -> crate::allows::StoredAllow {
+    let at = Timestamp::now();
+    crate::allows::StoredAllow {
+        allow_id: "own".into(),
+        kind: picket_api::logs::AllowKind::Ip,
+        device: crate::neighbours::format_mac(&B),
+        device_name: None,
+        source_addr: ip.to_string(),
+        target: "8.8.4.4".into(),
+        subdomains: None,
+        block_id: None,
+        profile: None,
+        block_time: None,
+        block_ttl: None,
+        addresses: vec![ip.to_string()],
+        created_at: at,
+        expires_at: at + jiff::SignedDuration::from_secs(3600),
+        extra: Default::default(),
+    }
+}
+
+/// An allow that ends after a restart, before any replay, takes its surviving entry away: the
+/// edge knows it as the allow's from the helper's dump. A DNS grant to the same device stays.
+#[tokio::test]
+async fn an_allow_that_ends_before_the_first_replay_takes_its_entry_away() {
+    let f = fake(Duration::ZERO);
+    let c = client(&f.path);
+    let ip: IpAddr = "192.168.10.10".parse().unwrap();
+    let allow = ip_allow(ip);
+    c.allows.upsert(allow.clone()).unwrap();
+    let opened = key("192.168.10.10", "8.8.4.4", "br10");
+    let answered = key("192.168.10.10", "9.9.9.9", "br10");
+    f.st().dump.insert(
+        picket_api::helper::sets::PICKET4.into(),
+        vec![opened.entry(300), answered.entry(300)],
+    );
+    c.prepare(&network_cfg("off")).await.unwrap();
+    c.revoke_allow(&allow.device, &crate::bypass::allow_keys(&allow));
+    assert!(until(T, || f.st().deleted.iter().any(|e| e.dst == opened.dst)).await);
+    assert!(c.live_exp(&opened).is_none());
+    assert!(c.live_exp(&answered).is_some());
+}
+
+/// A replayed allow that already lasts long enough isn't sent, so the reconcile after the replay
+/// finds it missing when its interface's set is new, even within the same second.
+#[tokio::test]
+async fn the_reconcile_after_a_replay_compares_an_allow_it_did_not_send() {
+    let (c, mut rx, _d) = two_networks();
+    let ip: IpAddr = "192.168.10.10".parse().unwrap();
+    c.neighbours.replace_on(&[(ip, B, BR10)]);
+    c.neighbour_event(NeighbourEvent::Gained { mac: B, ip });
+    c.allows.upsert(ip_allow(ip)).unwrap();
+    let k = key("192.168.10.10", "8.8.4.4", "br10");
+    assert!(c.replay_allows());
+    assert_eq!(drain(&c, &mut rx), vec![(OpKind::Ensure, k)]);
+
+    let start = c.now_s();
+    // An expiry no shorter than the replay's, whatever second each is worked out in.
+    let exp = c.live_exp(&k).unwrap() + 5;
+    c.shadow().upsert(k, 0, Some(exp), owner_of_mac(&B), start);
+    assert!(c.replay_allows());
+    assert_eq!(drain(&c, &mut rx), vec![]);
+    let empty: Vec<_> = SetId::ALL.into_iter().map(|s| (s, vec![])).collect();
+    let d = reconcile_diff(&c.shadow(), &empty, c.now_s(), start, &Default::default());
+    assert_eq!(d.short, vec![k]);
+}

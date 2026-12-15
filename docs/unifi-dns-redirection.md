@@ -61,6 +61,12 @@ interface read. A network with no such interface, with addresses on several inte
 sharing an interface with another configured network gets nothing applied. Its status says why.
 A routed (VPN) network has no local ingress to redirect.
 
+The edge looks networks up as a config goes live, and again when its interfaces or its UniFi
+assignment change. While it can't read its interfaces, each network stays on the interface last
+found for it, and the status reports it as unverified. After a start, the helper keeps the rules
+of the edge's earlier run until the first lookup, so a restart doesn't interrupt an enforced
+network.
+
 For a LAN using IPv6 prefix delegation, a controller read can omit the
 current prefix. For queries that reach the edge, it uses a connected global
 IPv6 /64 from the fresh interface table only when the LAN gateway uniquely

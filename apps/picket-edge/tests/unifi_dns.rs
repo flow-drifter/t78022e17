@@ -25,6 +25,7 @@ use picket_edge::dns::profiles::DeviceKey;
 use picket_edge::edge::Edge;
 use picket_edge::neighbours::{Change, Mac};
 use picket_edge::service::{self, Options, Running, Tuning};
+use picket_edge_helper::iptables::{Family, TableName};
 use picket_rules::matcher::BundlePurpose;
 
 use crate::dnsh::*;
@@ -1880,7 +1881,6 @@ impl picket_edge_helper::gateway::watchdog::Prober for Management {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_gateways_own_answers_are_its_only_grants() {
     use Heard::*;
-    use picket_edge_helper::iptables::{Family, TableName};
     let up = Arc::new(std::sync::atomic::AtomicBool::new(true));
     let h = helperkit::start_with(Box::new(Management(Arc::clone(&up))));
     let block = helperkit::fx("filter-gateway-output-block-all.rules");
@@ -2101,7 +2101,6 @@ async fn a_restarted_edge_takes_back_an_enforce_its_helper_still_holds() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_off_the_helper_cannot_confirm_is_reported_until_it_can() {
     use picket_api::gateway::{GatewayMode, GatewayRequest, state};
-    use picket_edge_helper::iptables::{Family, TableName};
     let up = Arc::new(std::sync::atomic::AtomicBool::new(true));
     let h = helperkit::start_with(Box::new(Management(Arc::clone(&up))));
     let block = helperkit::fx("filter-gateway-output-block-all.rules");
@@ -2187,4 +2186,132 @@ async fn enforce_with_more_protections_than_a_request_carries_places_nothing() {
     assert_eq!(h.shared.gateway.request().map(|r| r.mode), Some(GatewayMode::Off));
     assert!(!edge.gateway.granting());
     env.r.shutdown().await;
+}
+
+/// The edge of `d` on [`table`]'s links, its helper at `helper`.
+async fn start_on_links(d: &Dirs, helper: &helperkit::Helper) -> Running {
+    let mut t = tuning(d);
+    t.firewall.socket = helper.path.clone();
+    t.interfaces = Some(picket_edge::dns::interfaces::Interfaces::simulated(table()));
+    t.neighbours.as_ref().unwrap().apply_on(&[(
+        Change::Upsert {
+            ip: "192.168.10.5".parse().unwrap(),
+            mac: mac(1),
+        },
+        LAN,
+    )]);
+    service::start(
+        Options {
+            config: Some(d.config.clone()),
+            data_dir: Some(d.data.clone()),
+            runtime_dir: d.run.clone(),
+        },
+        t,
+        |_| {},
+    )
+    .await
+    .unwrap()
+}
+
+/// A restarted edge asks its helper for the same rules at once (#746): the jumps of a network in
+/// Enforce are never taken out, its set is never emptied, and what a DNS answer and a temporary
+/// IP allow opened before the restart stays open.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_restart_keeps_an_enforced_network_and_what_it_opened() {
+    const DST: &str = "93.184.216.34";
+    const ALLOWED: &str = "203.0.113.9";
+    let h = helperkit::start();
+    let up = FakeUpstream::plain(ok_upstream()).await;
+    let core = MockCore::start().await;
+    let d = dirs();
+    write_edge_json(&d.config, Some(&core), json!({}));
+    let mut cfg = config(&up, None);
+    cfg["profiles"]["kids"]["temporary_allows"]["ips"] = true.into();
+    cfg["unifi"]["networks"] = json!([{"network": "lan", "destination": "enforce"}]);
+    let r = start_on_links(&d, &h).await;
+    let env = Env { core, up, _d: d, r };
+    let (_, _, m) = env.publish(&assignment(), 3600, cfg, None);
+    let enforcing = |edge: &Arc<Edge>| {
+        edge.fw.view().active
+            && edge.fw.view().modes.contains_key("br10")
+            && edge.fw.state.load().rules_ok
+            && edge.assignment.held().is_some()
+    };
+    let edge = Arc::clone(env.edge());
+    assert!(
+        wait_until(2 * T, || edge.active().object_id.as_deref() == Some(m.as_str())
+            && enforcing(&edge))
+        .await,
+        "the network is in Enforce"
+    );
+    env.bundles();
+    assert_eq!(
+        env.ask("192.168.10.5", Some(LAN), Proto::Udp, None, "open.example")
+            .await,
+        Heard::Answered
+    );
+    let rt = edge.active().dns.clone().unwrap();
+    edge.bypass
+        .change(
+            &edge,
+            &rt,
+            &DeviceKey::Mac(mac(1)),
+            ("192.168.10.5".parse().unwrap(), Some(LAN)),
+            vec![AllowEntry {
+                block_id: None,
+                ip: Some(ALLOWED.parse().unwrap()),
+                allow_id: None,
+                expires_at: jiff::Timestamp::now().as_second() + 3600,
+                subdomains: None,
+            }],
+            false,
+            "extension",
+        )
+        .await
+        .unwrap();
+    let open = || {
+        [DST, ALLOWED]
+            .iter()
+            .all(|dst| h.has("picket4", Some("192.168.10.5"), dst))
+    };
+    assert!(wait_until(T, open).await, "{:?}", h.members("picket4"));
+    let chains = h.b.table(Family::V4, TableName::Filter).render("filter", false);
+    assert!(
+        chains.contains("br10") && chains.contains("picket4-br10"),
+        "{chains}"
+    );
+    drop((edge, rt));
+    let Env {
+        core: _core, _d, r, ..
+    } = env;
+    assert!(wait_until(T, || r.edge.state.get().unifi_assignment.is_some()).await);
+    r.shutdown().await;
+
+    let before = {
+        let st = h.b.st();
+        (st.created.len(), st.restores.len())
+    };
+    let r = start_on_links(&_d, &h).await;
+    assert!(wait_until(2 * T, || enforcing(&r.edge)).await, "in Enforce again");
+    let key = |dst: &str| picket_edge::firewall::shadow::FwKey {
+        set: picket_edge::firewall::shadow::SetId::pair(true),
+        src: Some("192.168.10.5".parse().unwrap()),
+        dst: dst.parse().unwrap(),
+        ingress: picket_api::helper::IfName::new("br10"),
+    };
+    assert!(
+        wait_until(T, || r.edge.fw.holds_allow(&mac_text(1), &key(ALLOWED))).await,
+        "the allow is the device's again"
+    );
+    assert!(
+        r.edge.fw.live_exp(&key(DST)).is_some(),
+        "the edge knows the grant"
+    );
+    assert!(open(), "{:?}", h.members("picket4"));
+    let after = {
+        let st = h.b.st();
+        (st.created.len(), st.restores.len())
+    };
+    assert_eq!(after, before, "no set was made again and no rule changed");
+    r.shutdown().await;
 }

@@ -8,7 +8,10 @@
 //! - **Ingress** ([`ingress`]): a network's interface is the one link holding the gateway
 //!   addresses its subnets name in the assignment, from a fresh interface read. A network whose
 //!   addresses are on no link, on several, or on a link another policy's network also resolves
-//!   to, gets no interface, and nothing is applied for it. A controller location never decides,
+//!   to, gets no interface, and nothing is applied for it. Networks are resolved as their config
+//!   goes live, and again when the interfaces or the assignment change; until the first
+//!   resolution after a start the helper is asked for nothing, so it keeps the rules the edge's
+//!   last run left. A controller location never decides,
 //!   and while no fresh read is at hand the last resolution stays (the jumps and IPv6 reject in
 //!   force stay in force), but it proves nothing: no network is reported verified, no target
 //!   is offered and no held port is released until a fresh read resolves it again.
@@ -545,22 +548,9 @@ pub async fn run(edge: Arc<Edge>) -> anyhow::Result<()> {
     }
 }
 
-fn refresh_ingress(edge: &Edge) {
-    let active = edge.active();
-    let Some(cfg) = active.config.as_ref().map(|c| &c.policy) else {
-        return;
-    };
-    let snap = edge.dns.interfaces.snapshot();
-    if let Some(table) = snap.fresh_table() {
-        let held_a = edge.assignment.held();
-        let ing = ingress(cfg, held_a.as_ref().map(|h| h.assignment.as_ref()), table);
-        edge.fw.set_ingress(ing);
-    } else {
-        // The helper keeps the last resolution; nothing is proven from it.
-        let mut ing = (*edge.fw.ingress()).clone();
-        ing.stale = true;
-        edge.fw.set_ingress(ing);
-    }
+/// Looks the active config's networks up again ([`crate::firewall::FwClient::refresh_ingress`]).
+pub(crate) fn refresh_ingress(edge: &Edge) {
+    edge.fw.refresh_ingress(&edge.assignment);
 }
 
 /// One pass of [`run`].

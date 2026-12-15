@@ -55,7 +55,7 @@ async fn reconciled(c: &FwClient) {
 /// the test's entry missing.
 async fn started_with(c: &FwClient, cfg: &EdgeConfig) {
     c.prepare(cfg).await.unwrap();
-    c.config_active(cfg);
+    c.config_active(cfg, &Assignments::default());
     assert!(until(T, || c.seeded.load(Relaxed)).await, "seeded");
     up(c).await;
     reconciled(c).await;
@@ -778,7 +778,7 @@ async fn before_seeding_confirmed_answers_work_once_the_fast_connection_is_up() 
         .insert(sets::PICKET4.into(), vec![k.entry(30), other.entry(30)]);
     let c = client(&f.path);
     c.prepare(&cfg(1000)).await.unwrap();
-    c.config_active(&cfg(1000));
+    c.config_active(&cfg(1000), &Assignments::default());
     up(&c).await;
     assert!(!c.seeded.load(Relaxed), "the dump is still out");
     assert_eq!(
@@ -812,7 +812,7 @@ async fn before_seeding_with_the_helper_away_confirmed_answers_are_refused_witho
     f.stop();
     let c = client(&f.path);
     c.prepare(&cfg(1000)).await.unwrap();
-    c.config_active(&cfg(1000));
+    c.config_active(&cfg(1000), &Assignments::default());
     let o = ensure(&c, &strict(), "4.4.5.7", 300)
         .now_or_never()
         .expect("refused without waiting");
@@ -876,7 +876,7 @@ async fn only_answers_on_a_path_the_rules_decide_must_be_confirmed() {
     let c = client(&f.path);
     c.interfaces.set(table());
     c.prepare(&matrix_cfg()).await.unwrap();
-    c.config_active(&matrix_cfg());
+    c.config_active(&matrix_cfg(), &Assignments::default());
     // UniFi's local networks behind br0, from the helper's last report.
     c.state.rcu(|cur| {
         let mut st = HelperState::clone(cur);
@@ -976,7 +976,7 @@ async fn only_answers_on_a_path_the_rules_decide_must_be_confirmed() {
     let c = client(&f.path);
     c.interfaces.set(table());
     c.prepare(&none).await.unwrap();
-    c.config_active(&none);
+    c.config_active(&none, &Assignments::default());
     assert!(!c.needed());
     let o = ensure_from(&c, "192.168.1.10", &strict(), "8.8.0.9", 300).await;
     assert_eq!(o, FwOutcome::default());
@@ -997,7 +997,7 @@ async fn refresh_failure_preserves_known_firewall_classification_and_recovers() 
     // with two interfaces protected, no client's entry can be placed.
     let never_read = client(&f.path);
     never_read.prepare(&matrix_cfg()).await.unwrap();
-    never_read.config_active(&matrix_cfg());
+    never_read.config_active(&matrix_cfg(), &Assignments::default());
     assert_eq!(
         ensure_from(&never_read, "192.168.2.10", &strict(), "8.8.0.2", 300)
             .await
@@ -1009,7 +1009,7 @@ async fn refresh_failure_preserves_known_firewall_classification_and_recovers() 
     let c = client(&f.path);
     c.interfaces.set(table());
     c.prepare(&matrix_cfg()).await.unwrap();
-    c.config_active(&matrix_cfg());
+    c.config_active(&matrix_cfg(), &Assignments::default());
     c.state.rcu(|cur| {
         let mut st = HelperState::clone(cur);
         st.local_dst = LocalNets::of(&[LocalDst {
