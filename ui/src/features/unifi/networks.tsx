@@ -9,12 +9,15 @@ import type { BindingChanges, NetworkView, GroupView } from "@/api/schema";
 import { ApiError, errorMessage } from "@/api/errors";
 import { AssignmentList, EditorPage } from "./listing";
 import { CircleHelpIcon, NetworkIcon, TagIcon, UsersIcon } from "lucide-react";
+import { AttentionCallout } from "@/components/patterns/attention";
 import { Field } from "@/components/patterns/field";
 import { Empty, Panel } from "@/components/patterns/page";
 import { IdSelect } from "@/components/patterns/select";
 import { QueryView } from "@/components/patterns/states";
 import { SafeText } from "@/components/patterns/text";
 import { Button } from "@/components/ui/button";
+import { formatTime } from "@/lib/format";
+import { escapeControl } from "@/lib/text";
 import { DnsAccess, EdgeName, InventoryHeader, NotListed, useInventoryScope } from "./shared";
 import { ControllerWrite, useGroups } from "./memberships";
 
@@ -106,6 +109,7 @@ export function SiteNetworksPage() {
   if (current) return <EditorPage title={current.name} back="Networks" close={close} description={<>
     <EdgeName edge={current.edge} /> · {"kind" in current ? kindLabel(current) : networkDetail(current, true)}
   </>}>
+    <WaitingAssignments edge={current.edge} />
     <Panel>
       <BindingEditor key={JSON.stringify([current.generation, keyOf(current), current.bindings])} row={current} />
     </Panel>
@@ -122,6 +126,7 @@ export function SiteNetworksPage() {
   return (
     <div className="space-y-4">
       <InventoryHeader title="Networks" description="Clients use the network profile unless a group overrides it. With neither, DNS is blocked." />
+      <WaitingAssignments edge={reads} />
       {policies.error && <p role="alert">Network policies unavailable. {errorMessage(policies.error)}</p>}
       {!policies.isError && policies.data?.map((p) => (
         <React.Fragment key={inventoryKey(p.edge, p.network)}>
@@ -163,6 +168,24 @@ export function SiteNetworksPage() {
 
     </div>
   );
+}
+
+/** Assignment changes that wait because core holds an edge's configuration (`EdgeStatus.waiting`). */
+function WaitingAssignments({ edge }: Readonly<{ edge?: string }>) {
+  const status = useControllerStatus();
+  return status.data?.edges.map(({ edge: id, name, waiting }) => {
+    if (!waiting || (edge && edge !== id)) return null;
+    const profiles = `profile${waiting.profiles.length === 1 ? "" : "s"} ${waiting.profiles.join(", ")}`;
+    const until = waiting.previous_until && formatTime(waiting.previous_until);
+    return <AttentionCallout key={id} item={{
+      tone: "attention",
+      title: until ? `Assignment changes are waiting on ${escapeControl(name)}` : `Clients assigned to ${profiles} lose DNS on ${escapeControl(name)}`,
+      effect: `The edge doesn't have ${profiles} yet. ${escapeControl(waiting.reason)}`,
+      next: until
+        ? `Core keeps the previous assignments in place until ${until}. If the edge still lacks ${profiles} then, it refuses DNS to clients assigned there.`
+        : "Core now sends the current assignments. Other clients keep their DNS.",
+    }} />;
+  });
 }
 
 function BindingEditor({ row }: { row: Row }) {

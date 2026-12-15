@@ -649,14 +649,7 @@ pub fn have(edge: &Edge) -> Option<String> {
             Now::read(),
         )
         .ok()?;
-    let a = &h.assignment;
-    let served = a
-        .networks
-        .iter()
-        .flat_map(|n| n.profile.iter().chain(&n.additional))
-        .chain(a.clients.iter().flat_map(|c| &c.profiles))
-        .chain(a.devices.iter().flat_map(|d| &d.profiles))
-        .all(|p| rt.profile(p).is_some());
+    let served = h.assignment.profiles().all(|p| rt.profile(p).is_some());
     served.then(|| h.lease.id.clone())
 }
 

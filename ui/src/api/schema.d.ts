@@ -581,6 +581,26 @@ export type Area = 'traffic' | 'lists' | 'health';
  */
 export type AssignmentState = 'active' | 'pending' | 'expired' | 'missing';
 
+/**
+ * Assignment changes that wait because core holds the edge's configuration back, and that one
+ * lacks profiles they name.
+ */
+export type AssignmentWaiting = {
+    /**
+     * Until when core sends the edge its previous assignment. `None` once it sends the current
+     * one: under that one the edge refuses the DNS of clients these profiles apply to.
+     */
+    previous_until?: string | null;
+    /**
+     * The profiles the edge's configuration lacks.
+     */
+    profiles: Array<string>;
+    /**
+     * Why core holds the new configuration back.
+     */
+    reason: string;
+};
+
 export type AsyncLookup = {
     end_us?: number | null;
     outcome: string;
@@ -2646,6 +2666,10 @@ export type EdgeStatus = {
     name: string;
     site: SiteStatus;
     state: AssignmentState;
+    /**
+     * Set while assignment changes wait for a configuration core holds back.
+     */
+    waiting?: AssignmentWaiting | null;
     /**
      * The last complete read is recent and found a key whose role permits writes, and no read
      * since found more than one site.
@@ -19326,6 +19350,7 @@ export interface components {
     ArchiveRefusal: ArchiveRefusal;
     Area: Area;
     AssignmentState: AssignmentState;
+    AssignmentWaiting: AssignmentWaiting;
     AsyncLookup: AsyncLookup;
     AsyncWaterfall: AsyncWaterfall;
     Attention: Attention;

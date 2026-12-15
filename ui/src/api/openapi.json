@@ -1226,6 +1226,34 @@
           }
         ]
       },
+      "AssignmentWaiting": {
+        "description": "Assignment changes that wait because core holds the edge's configuration back, and that one\nlacks profiles they name.",
+        "properties": {
+          "previous_until": {
+            "description": "Until when core sends the edge its previous assignment. `None` once it sends the current\none: under that one the edge refuses the DNS of clients these profiles apply to.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "profiles": {
+            "description": "The profiles the edge's configuration lacks.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "reason": {
+            "description": "Why core holds the new configuration back.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "profiles",
+          "reason"
+        ],
+        "type": "object"
+      },
       "AsyncLookup": {
         "properties": {
           "end_us": {
@@ -5346,6 +5374,17 @@
           },
           "state": {
             "$ref": "#/components/schemas/AssignmentState"
+          },
+          "waiting": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/AssignmentWaiting"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Set while assignment changes wait for a configuration core holds back."
           },
           "writes_enabled": {
             "description": "The last complete read is recent and found a key whose role permits writes, and no read\nsince found more than one site.",

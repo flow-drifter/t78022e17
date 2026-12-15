@@ -417,19 +417,8 @@ async fn blocked(addr: std::net::SocketAddr, name: &str) -> bool {
     }
 }
 
-/// Bundles end to end (build-and-test.md §5 "Bundles"; bundles.md §7, edge.md §13): core builds
-/// `block-common` from a manual feed and names its head in the edge's config object; the real
-/// edge downloads the head and its blobs, verifies and activates them, reports them active, and
-/// its DNS listener blocks the name; a second version reaches it as a delta and blocks the new
-/// name too.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn the_real_edge_activates_a_bundle_and_blocks_a_name() {
-    use common::bundles::{build, put_entity, save};
-    let c = common::start_core(Some(json!({"web": {"tls": "off"}}))).await;
-    c.state.edges.hub.set_heartbeat_interval(Duration::ZERO);
-    save(&c, "manual-block", "||blocked.example^\n").await;
-    let h1 = build(&c, "block-common").await.unwrap();
-    let d = dirs();
+/// Starts the real edge in `d` against `c` and approves it. Returns it with its id.
+async fn approved(c: &common::Core, d: &Dirs) -> (service::Running, String) {
     std::fs::create_dir_all(d.config.parent().unwrap()).unwrap();
     std::fs::write(
         &d.config,
@@ -447,7 +436,7 @@ async fn the_real_edge_activates_a_bundle_and_blocks_a_name() {
             data_dir: Some(d.data.clone()),
             runtime_dir: d.run.clone(),
         },
-        tuning(&d),
+        tuning(d),
         |_| {},
     )
     .await
@@ -476,6 +465,24 @@ async fn the_real_edge_activates_a_bundle_and_blocks_a_name() {
     .await
     .unwrap()
     .id;
+    (r, id)
+}
+
+/// Bundles end to end (build-and-test.md §5 "Bundles"; bundles.md §7, edge.md §13): core builds
+/// `block-common` from a manual feed and names its head in the edge's config object; the real
+/// edge downloads the head and its blobs, verifies and activates them, reports them active, and
+/// its DNS listener blocks the name; a second version reaches it as a delta and blocks the new
+/// name too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_real_edge_activates_a_bundle_and_blocks_a_name() {
+    use common::bundles::{build, put_entity, save};
+    let c = common::start_core(Some(json!({"web": {"tls": "off"}}))).await;
+    c.state.edges.hub.set_heartbeat_interval(Duration::ZERO);
+    save(&c, "manual-block", "||blocked.example^\n").await;
+    let h1 = build(&c, "block-common").await.unwrap();
+    let d = dirs();
+    let (r, id) = approved(&c, &d).await;
+    let edge = Arc::clone(&r.edge);
     put_entity(
         &c,
         "listeners",
@@ -534,6 +541,93 @@ async fn the_real_edge_activates_a_bundle_and_blocks_a_name() {
     r.shutdown().await;
 }
 
+/// A network moved to a profile its edge doesn't have yet, because that profile's list doesn't fit
+/// the edge's budget: DNS follows the assignment before the move until the profile arrives.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_moved_network_keeps_its_dns_while_the_edges_config_is_held() {
+    use common::bundles::{build, get, put_entity, resize_bundle, save};
+    let c = common::start_core(Some(json!({"web": {"tls": "off"}}))).await;
+    save(&c, "manual-block", "||blocked.example^\n").await;
+    build(&c, "block-common").await.unwrap();
+    let d = dirs();
+    let (r, id) = approved(&c, &d).await;
+    let edge = Arc::clone(&r.edge);
+    put_entity(
+        &c,
+        "listeners",
+        "lan-dns",
+        json!({"id": "lan-dns", "name": "lan-dns", "proto": "dns",
+               "bind": format!("127.0.0.1:{}", common::free_port()), "edges": [id]}),
+    )
+    .await;
+    assert!(eventually_long(|| async { !edge.dns.listeners.local_addrs("lan-dns").is_empty() }).await);
+    let _controller = common::unifi::assign_simulated(&c, &edge, &id, "default").await;
+    let addr = edge.dns.listeners.local_addrs("lan-dns")[0];
+    assert!(eventually_long(|| async { blocked(addr, "blocked.example").await }).await);
+
+    // The new profile needs a list over the edge's budget, so core holds the edge's config.
+    common::bundles::manual_feed(&c, "large", json!({})).await;
+    save(&c, "large", "||late.example^\n").await;
+    put_entity(
+        &c,
+        "bundles",
+        "large",
+        json!({"id": "large", "name": "large", "feeds": [{"feed": "large"}]}),
+    )
+    .await;
+    let head = build(&c, "large").await.unwrap();
+    resize_bundle(&c, &head, 1 << 40).await;
+    put_entity(
+        &c,
+        "profiles",
+        "late",
+        json!({"id": "late", "name": "late", "block": ["large"]}),
+    )
+    .await;
+    let (_, bindings) = get(&c, "/unifi/bindings").await;
+    let (_, status) = get(&c, "/unifi/status").await;
+    let binding = json!({"id": bindings[0]["id"], "edge": id, "kind": "network", "profile": "late",
+        "object": bindings[0]["object"], "generation": status["edges"][0]["controller"]["generation"]});
+    let read = status["edges"][0]["site"]["read_id"].as_str().unwrap();
+    let (st, v) = common::unifi::send_ui(
+        &c,
+        reqwest::Method::POST,
+        &format!("/unifi/bindings?read_id={read}"),
+        Some(json!({"upsert": [binding]})),
+    )
+    .await;
+    assert!(st.is_success(), "{v}");
+    c.state.edges.publisher.render(&c.state, None).await.unwrap();
+
+    // The edge has applied what core sends since the move, and still follows the old assignment.
+    let rid = picket_core::edges::requests::flush(&c.state, &id, None)
+        .await
+        .unwrap();
+    assert!(
+        eventually_long(|| async {
+            let view = picket_core::edges::status::view(&c.state, &id).await.unwrap();
+            view.requests
+                .iter()
+                .any(|q| q.kind == "flush_dns" && q.request_id == rid && !q.pending)
+        })
+        .await
+    );
+    assert!(
+        blocked(addr, "blocked.example").await,
+        "by the old profile's list"
+    );
+    assert!(!blocked(addr, "late.example").await);
+
+    // Once the list fits, the config and the move arrive.
+    resize_bundle(&c, &head, 1).await;
+    c.state.edges.publisher.trigger(None);
+    assert!(
+        eventually_long(|| async { blocked(addr, "late.example").await }).await,
+        "by the new profile's list"
+    );
+    r.shutdown().await;
+}
+
 /// [`eventually`] with room for builds and activations on a slow shared machine.
 async fn eventually_long<F, Fut>(f: F) -> bool
 where
@@ -551,52 +645,8 @@ where
 async fn an_allow_the_extension_creates_on_the_real_edge_reaches_the_history() {
     let c = common::start_core(Some(json!({"web": {"tls": "off"}}))).await;
     let d = dirs();
-    std::fs::create_dir_all(d.config.parent().unwrap()).unwrap();
-    std::fs::write(
-        &d.config,
-        serde_json::to_vec_pretty(&json!({
-            "core_url": format!("https://127.0.0.1:{}", c.info.edge.port()),
-            "core_key": c.info.fingerprint,
-            "updates_enabled": false,
-        }))
-        .unwrap(),
-    )
-    .unwrap();
-    let r = service::start(
-        Options {
-            config: Some(d.config.clone()),
-            data_dir: Some(d.data.clone()),
-            runtime_dir: d.run.clone(),
-        },
-        tuning(&d),
-        |_| {},
-    )
-    .await
-    .unwrap();
+    let (r, id) = approved(&c, &d).await;
     let edge = Arc::clone(&r.edge);
-    let fp = edge.identity.fingerprint.clone();
-    assert!(
-        eventually(|| async {
-            picket_core::edges::list_pending(&c.state.db)
-                .await
-                .unwrap()
-                .iter()
-                .any(|p| p.key == fp)
-        })
-        .await
-    );
-    let id = picket_core::edges::approve_pending(
-        &c.state.config,
-        &fp,
-        picket_core::config::model::EdgeDef {
-            name: "ucg".into(),
-            ..Default::default()
-        },
-        Actor::cli(),
-    )
-    .await
-    .unwrap()
-    .id;
     let now = Timestamp::now();
     let allow = picket_edge::allows::StoredAllow {
         allow_id: "a-ext-1".into(),

@@ -45,6 +45,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use jiff::Timestamp;
+use picket_api::edge_config::EdgeConfig;
 use picket_api::unifi::{
     Adoption, Assignment, AssignmentLease, ClientAssignment, ControllerConfig, ControllerWrite,
     DeviceAssignment, NetworkAssignment, PROFILE_OBJECT_PREFIX, SiteInventory,
@@ -54,6 +55,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::config::Model;
 use crate::config::model::EdgeDef;
+use crate::edges::publish::Published;
+use crate::edges::render::EdgeState;
 use crate::error::CoreResult;
 use crate::state::AppState;
 
@@ -66,6 +69,9 @@ pub const STALE_REFRESHES: u64 = 3;
 pub const MAX_BINDINGS: usize = 4096;
 /// How far ahead of core's clock a read or snapshot may be dated and still count.
 pub const MAX_SKEW_S: i64 = 60;
+/// How long before its lease ends a previous assignment gives way to the current one
+/// ([`held_lease`]): two periodic renders, so the edge has the current one by then.
+pub const HANDOVER_S: i64 = 2 * crate::edges::publish::RENDER_EVERY.as_secs().cast_signed();
 /// The edge condition an edge holds while its assignment maps a client's groups or a
 /// device's tags to conflicting profiles.
 pub const CONFLICT_CONDITION: &str = "unifi_assignment_conflict";
@@ -522,6 +528,69 @@ pub fn issue(inputs: &Inputs, model: &Model, def: &EdgeDef) -> Option<Issued> {
         read_id: snapshot.read_id.clone(),
         observed_at: snapshot.observed_at,
     })
+}
+
+/// The profiles `assignment` names that `config` lacks: under that config its edge refuses the
+/// DNS of every client they apply to.
+pub fn lacking(assignment: &Assignment, config: &EdgeConfig) -> BTreeSet<String> {
+    assignment
+        .profiles()
+        .filter(|p| !config.profiles.contains_key(*p))
+        .map(str::to_owned)
+        .collect()
+}
+
+/// The lease to send should core hold the config `current` gives the edge. An assignment that
+/// names a profile this config lacks waits while the previous one can stay in use: nothing renews
+/// that one, so it goes out only until [`HANDOVER_S`] before its lease ends. Past the lease the
+/// edge would refuse every client, not only those of the missing profile, so the current one goes
+/// out then.
+pub async fn held_lease(
+    state: &AppState,
+    inputs: &Inputs,
+    es: &EdgeState,
+    current: Option<&Published>,
+) -> Option<AssignmentLease> {
+    let now = es.requests.assignment.clone();
+    let (Some(issued), Some(p)) = (&es.unifi_issued, current) else {
+        return now;
+    };
+    let (Some(c), Some(mut previous)) = (inputs.controller(&p.edge), p.manifest.assignment.clone()) else {
+        return now;
+    };
+    // A lifetime shortened since holds for it too.
+    let shortened = previous
+        .observed_at
+        .saturating_add(crate::util::sat_i64(c.max_age_s));
+    previous.expires_at = previous.expires_at.min(shortened);
+    if lacking(&issued.assignment, &p.config).is_empty()
+        || previous.expires_at <= inputs.now.as_second().saturating_add(HANDOVER_S)
+    {
+        return now;
+    }
+    let (edge, id) = (p.edge.clone(), previous.id.clone());
+    let read = state
+        .db
+        .read(move |db| {
+            let body = store::assignment_body(db, &edge, &id)?;
+            Ok::<_, anyhow::Error>(match body {
+                Some((b, _)) => Some(serde_json::from_slice::<Assignment>(&b)?),
+                None => None,
+            })
+        })
+        .await;
+    let usable = match read {
+        // One of a replaced controller, or that lacks a profile itself, is no better.
+        Ok(sent) => sent.is_some_and(|a| {
+            a.generation == issued.assignment.generation && lacking(&a, &p.config).is_empty()
+        }),
+        // The edge has it already; the next render looks again.
+        Err(e) => {
+            tracing::warn!(edge = %p.edge, error = %e, "reading the UniFi assignment last sent failed");
+            true
+        }
+    };
+    if usable { Some(previous) } else { now }
 }
 
 /// Loads what a render pass needs.

@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import { act, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import fixtures from "@/test/fixtures/core.json";
+import type { AssignmentWaiting } from "@/api/schema";
 import { mockApi, type Call, type Route } from "@/test/mock-api";
 import { renderApp } from "@/test/render";
 
@@ -29,7 +30,7 @@ const controller = () => ({
   generation: "current", edge: scope.edge, url: "https://console.example", api_key_secret: "key", api_key_set: true,
   updated_at: seen, refresh_s: 300, max_age_s: 86400,
 });
-function inventory(writes: boolean, extra: Route[] = []) {
+function inventory(writes: boolean, extra: Route[] = [], waiting: AssignmentWaiting | null = null) {
   const read = { edge: scope.edge, complete: true, observed_at: seen, read_id: "sample", received_at: seen, started_at: seen,
     capabilities: { groups: true, tags: true, port_history: true, nat: true, role: writes ? "admin" : "readonly" } };
   return mockApi([
@@ -39,7 +40,7 @@ function inventory(writes: boolean, extra: Route[] = []) {
       edges: [{
         ...scope, name: "North", controller: controller(), last_read: read, last_complete_read: read, writes_enabled: writes,
         site: { id: "site-a", name: "default", desc: "Campus", read_id: "sample", observed_at: seen, freshness: "fresh" },
-        assignment: "r2", applied: "r1", lease_observed_at: seen, lease_expires_at: "2026-03-11T12:00:00Z", state: "pending",
+        assignment: "r2", applied: "r1", lease_observed_at: seen, lease_expires_at: "2026-03-11T12:00:00Z", state: "pending", waiting,
       }],
     } },
     { path: "/unifi/clients", body: [client] },
@@ -215,6 +216,24 @@ describe("UniFi assignments", () => {
     expect(await screen.findByText(/Controller accepted, awaiting readback/)).toBeVisible();
     expect(screen.getByRole("button", { name: "Update membership in UniFi" })).toBeDisabled();
     expect(calls.filter((c) => c.method === "POST").map((c) => c.body)).toEqual([{ generation: "current", edge: scope.edge, op }]);
+  });
+
+  it.each([
+    { previous_until: "2026-03-12T12:00:00Z", title: "Assignment changes are waiting on North", next: /keeps the previous assignments in place until .*2026/ },
+    { previous_until: null, title: "Clients assigned to profile kids lose DNS on North", next: /Core now sends the current assignments/ },
+  ])("says why assignment changes wait: $title", async ({ title, next, previous_until }) => {
+    const user = userEvent.setup();
+    inventory(false, [], { profiles: ["kids"], reason: "The list needs 900 MiB.", previous_until });
+    renderApp("/networks");
+    const shown = async () => {
+      expect(await screen.findByText(title, {}, T)).toBeVisible();
+      expect(screen.getByText(/doesn't have profile kids yet\. The list needs 900 MiB\./)).toBeVisible();
+      expect(screen.getByText(next)).toBeVisible();
+    };
+    await shown();
+    await user.click(await screen.findByRole("button", { name: network.name }, T));
+    expect(await screen.findByRole("region", { name: network.name }, T)).toBeVisible();
+    await shown();
   });
 
   it("refuses to save a preview for a superseded assignment", async () => {
