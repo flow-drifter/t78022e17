@@ -60,8 +60,10 @@ export interface DemoBundle {
   def: BundleDef;
   head: string;
   builtAt: number;
-  /** A build in flight after a save: the new head, and when each stage completes. */
-  next?: { head: string; builtAt: number; publishedAt: number; appliedAt: number };
+  /** The DNS entries the last build read, by feed: the bundle's figures until it is built again. */
+  built: Record<string, number>;
+  /** A build in flight: the new head, what it read, and when each stage completes (`startBuild`). */
+  next?: { head: string; built: Record<string, number>; builtAt: number; publishedAt: number; appliedAt: number };
   /** The head each edge's configuration names, and the head each edge reported active. */
   named: Record<string, string>;
   active: Record<string, string>;
@@ -75,6 +77,8 @@ export interface DemoState {
   profiles: ProfileDef[];
   bundles: DemoBundle[];
   feeds: FeedDef[];
+  /** How an admin ended a feed's held update: accepted or discarded, and when. */
+  ended: Record<string, { how: "accepted" | "discarded"; at: number }>;
   devices: SeenDevice[];
   logs: LogRecord[];
   alerts: Alert[];
@@ -239,11 +243,33 @@ export function lastSeenOf(e: DemoEdge, now = Date.now()): string | null {
   return e.lastSeen ? iso(e.lastSeen) : null;
 }
 
-/** How many DNS entries a feed's applied update has: each provider feed the same, a captured manual list its own, and any other the two of the captured file it shows. */
-export function feedEntries(s: DemoState, f: FeedDef): number {
-  if (f.provider) return 184_000;
+/** The DNS entries of a provider feed's seeded update, and of the smaller one held for HaGeZi Pro (demo/lists.ts `feedStatus`). */
+export const SEEDED_ENTRIES = 184_000;
+export const HELD_ENTRIES = 114_470;
+
+/** How many DNS entries the update a feed had applied at `at` has: each provider feed the same until its held update is accepted, a captured manual list its own, and any other the two of the captured file it shows. */
+export function feedEntries(s: DemoState, f: FeedDef, at = Infinity): number {
+  if (f.provider) {
+    const ended = s.ended[f.id ?? ""];
+    return ended?.how === "accepted" && ended.at <= at ? HELD_ENTRIES : SEEDED_ENTRIES;
+  }
   const captured = (s.fixtures["/feed-status"] as { items: { feed: string; totals: { dns: number } }[] }).items;
   return captured.find((x) => x.feed === f.id)?.totals.dns ?? 2;
+}
+
+/** How long each stage of a change takes in the demo. */
+export const BUILD_MS = 3_000;
+export const PUBLISH_MS = 5_000;
+export const APPLY_MS = 9_000;
+
+/** What a build of the bundle reads now. */
+function bundleEntries(s: DemoState, b: DemoBundle): Record<string, number> {
+  return Object.fromEntries((b.def.feeds ?? []).map((m) => [m.feed ?? "", feedEntries(s, s.feeds.find((f) => f.id === m.feed) ?? {})]));
+}
+
+/** Builds the bundle again, as core does when its feeds or their entries change: demo/api.ts `settle` moves it on. */
+export function startBuild(s: DemoState, b: DemoBundle, now: number) {
+  b.next = { head: hex(`bundle:${b.def.id}:${Math.floor(now / 1000)}`), built: bundleEntries(s, b), builtAt: now + BUILD_MS, publishedAt: now + PUBLISH_MS, appliedAt: now + APPLY_MS };
 }
 
 function feed(template: FeedDef, id: string, name: string, provider: string | null, category: "security" | "privacy" | "mixed"): FeedDef {
@@ -299,7 +325,7 @@ export function seed(fixtures: Fixtures, now = Date.now(), consoleIcon?: string)
     const head = hex(`bundle:${def.id}:1`);
     const named = Object.fromEntries(edges.map((e) => [e.def.id ?? "", head]));
     const active = Object.fromEntries(edges.filter((e) => e.online).map((e) => [e.def.id ?? "", head]));
-    return { def, head, builtAt: now - builtAgo, named, active };
+    return { def, head, builtAt: now - builtAgo, built: {}, named, active };
   };
   const blockT = bundleDefs.find((b) => b.id === "block-common") ?? bundleDefs[0];
   const bundles = [
@@ -441,7 +467,8 @@ export function seed(fixtures: Fixtures, now = Date.now(), consoleIcon?: string)
   // The offline edge missed the last change: core names it, the edge has not applied it.
   config["e-cabin"] = { id: hex("config:1"), namedAt: now - 2 * HOUR, activeAt: null };
 
-  const state: DemoState = { startedAt: now, fixtures, unifi: seedUniFi(devices, now, consoleIcon), edges, profiles, bundles, feeds, devices, logs, alerts, config, configSeq: 1, extension: placeholderBuilds };
+  const state: DemoState = { startedAt: now, fixtures, unifi: seedUniFi(devices, now, consoleIcon), edges, profiles, bundles, feeds, ended: {}, devices, logs, alerts, config, configSeq: 1, extension: placeholderBuilds };
+  for (const b of bundles) b.built = bundleEntries(state, b);
   attachLogWatcher(state);
   initInvestigate(state, now);
   return state;

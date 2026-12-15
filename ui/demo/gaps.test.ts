@@ -153,3 +153,45 @@ describe("a feed's updates", () => {
     }
   });
 });
+
+describe("a bundle's figures", () => {
+  const read = (request: ReturnType<typeof demo>["request"], after: number) => {
+    const status = request<Schemas["BundleDetail"]>("GET", "/bundles/block-common/status", undefined, after).body;
+    return { keys: status.shards.reduce((n, x) => n + x.keys, 0), feeds: Object.keys(status.feed_runs).sort(), building: status.building };
+  };
+
+  it("take in an accepted update once the bundle is built again, as the feed's own count does at once", () => {
+    const { request } = demo();
+    const total = (after: number) => request<Schemas["FeedStatus"]>("GET", "/feeds/hagezi-pro/status", undefined, after).body.totals!.dns;
+    const chart = (after: number) => {
+      const { series } = request<{ series: { labels: Record<string, string>; points: [number, number][] }[] }>("GET", "/metrics?series=feed_records&window=1h", undefined, after).body;
+      return series.find((x) => x.labels.feed === "hagezi-pro")!.points.map((p) => p[1]);
+    };
+    const before = read(request, 0);
+    expect([total(0), chart(0).at(-1)]).toEqual([184_000, 184_000]);
+    request("POST", "/feeds/hagezi-pro/runs/12/accept", undefined, 1_000);
+    expect([total(1_000), chart(1_000).at(-1), chart(1_000)[0]]).toEqual([114_470, 114_470, 184_000]);
+    const runs = request<{ items: Schemas["RunRow"][] }>("GET", "/feeds/hagezi-pro/runs", undefined, 1_000).body.items;
+    expect(runs.map((r) => [r.id, r.total!.dns])).toEqual([[13, 114_470], [12, 114_470], [11, 184_000]]);
+    expect(read(request, 1_000)).toEqual({ ...before, building: true });
+    expect(read(request, 60_000)).toEqual({ ...before, keys: before.keys - 184_000 + 114_470 });
+  });
+
+  it("lose a deleted feed's entries only once the bundle is built again, whichever page deletes it", () => {
+    const deletes: [string, (request: ReturnType<typeof demo>["request"]) => { status: number }][] = [
+      ["the feed", (request) => request("DELETE", "/feeds/hagezi-tif")],
+      ["its provider's files", (request) => {
+        const provider = request<{ exclude: string[] }>("GET", "/feed-providers/hagezi").body;
+        return request("PUT", "/feed-providers/hagezi?delete_unselected=true", { ...provider, exclude: [...provider.exclude, "adblock/tif.txt"] });
+      }],
+    ];
+    for (const [by, remove] of deletes) {
+      const { state, request } = demo();
+      const before = read(request, 0);
+      expect(remove(request).status, by).toBe(200);
+      expect(read(request, 0), by).toEqual({ ...before, building: true });
+      expect(state.bundles.filter((b) => b.next).map((b) => b.def.id), by).toEqual(["block-common"]);
+      expect(read(request, 60_000), by).toEqual({ keys: before.keys - 184_000, feeds: before.feeds.filter((f) => f !== "hagezi-tif"), building: false });
+    }
+  });
+});

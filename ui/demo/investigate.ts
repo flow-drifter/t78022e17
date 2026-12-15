@@ -12,7 +12,7 @@
 import type { Alert, LogRecord } from "../src/api/types";
 import { attention } from "./attention";
 import { captureQueries } from "./unifi";
-import { EMMA, KIDS, LISTED, areaOfKind, compareKeyDesc, hex, iso, logCursorKey, observeDemoLogs, pageByKey, type DemoBundle, type DemoState } from "./seed";
+import { BUILD_MS, EMMA, KIDS, LISTED, areaOfKind, compareKeyDesc, hex, iso, logCursorKey, observeDemoLogs, pageByKey, startBuild, type DemoBundle, type DemoState } from "./seed";
 import { getEvidencePerAlert, onEvidenceCapChange } from "./system";
 
 interface Answer {
@@ -33,10 +33,6 @@ const HOUR = 60 * MIN;
 /** How long an online edge takes to confirm a revoke, and core to raise a resolved alert whose condition holds. */
 const ACK_MS = 6 * SEC;
 const RERAISE_MS = 8 * SEC;
-/** How long a bundle takes to build, be named for the edges and be applied after a list gains a rule (as demo/api.ts). */
-const BUILD_MS = 3 * SEC;
-const PUBLISH_MS = 5 * SEC;
-const APPLY_MS = 9 * SEC;
 /** The feed run the seeded bundles were built from (demo/api.ts `bundleStatus`). */
 const SEEDED_RUN = 3;
 
@@ -754,7 +750,8 @@ function evidence(inv: Investigate, s: DemoState, a: Alert, q: URLSearchParams) 
 
 /** The run of each feed a bundle's build holds: a rule added to a list is in the bundle once it is built again. */
 function feedRuns(inv: Investigate, b: DemoBundle, now: number, built: boolean) {
-  return Object.fromEntries((b.def.feeds ?? []).map((f) => [f.feed ?? "", SEEDED_RUN + (inv.appends[f.feed ?? ""] ?? []).filter((at) => !built || now >= at + BUILD_MS).length]));
+  const feeds = built ? Object.keys(b.built) : (b.def.feeds ?? []).map((f) => f.feed ?? "");
+  return Object.fromEntries(feeds.map((f) => [f, SEEDED_RUN + (inv.appends[f] ?? []).filter((at) => !built || now >= at + BUILD_MS).length]));
 }
 
 /** `GET bundles/{id}/explain`: the bundle's rules as its lists stand now, each list by the bundle's kind. */
@@ -804,8 +801,7 @@ function appendLines(s: DemoState, inv: Investigate, feed: string, body: unknown
   if (changed) {
     (inv.appends[feed] ??= []).push(now);
     for (const b of s.bundles) {
-      if (!(b.def.feeds ?? []).some((x) => x.feed === feed)) continue;
-      b.next = { head: hex(`bundle:${b.def.id}:${Math.floor(now / 1000)}`), builtAt: now + BUILD_MS, publishedAt: now + PUBLISH_MS, appliedAt: now + APPLY_MS };
+      if ((b.def.feeds ?? []).some((x) => x.feed === feed)) startBuild(s, b, now);
     }
   }
   return ok({ version: hex(`file:${feed}:${(inv.appends[feed] ?? []).length}`, 16), changed });
