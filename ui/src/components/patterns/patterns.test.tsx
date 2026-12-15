@@ -58,7 +58,12 @@ describe("CollectionTable", () => {
     await user.click(within(table).getByRole("button", { name: /Name/ }));
     await user.click(within(table).getByRole("button", { name: /Name/ }));
     expect(order()).toEqual(["office (1)", "beta", "home (2)", "gamma", "alpha"]);
-    expect(within(table).getByRole("rowheader", { name: "home (2)" })).toHaveAttribute("scope", "rowgroup");
+    // Each group is its own row group, so a heading covers only its own rows.
+    const home = within(table).getByRole("rowheader", { name: "home (2)" });
+    expect(home).toHaveAttribute("scope", "rowgroup");
+    expect(table.querySelectorAll("tbody")).toHaveLength(2);
+    expect(home.closest("tbody")).toHaveTextContent(/alpha/);
+    expect(home.closest("tbody")).not.toHaveTextContent(/beta/);
   });
 
   it("keeps the identifying, status and action columns as columns at every width; the rest fold into the row's disclosure", async () => {

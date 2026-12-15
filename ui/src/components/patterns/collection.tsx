@@ -165,6 +165,13 @@ export function CollectionTable<R>({
   }
   const arranged = group ? [...groups.values()].flat() : ordered;
   const sorted = more?.limit === undefined ? arranged : arranged.slice(0, more.limit);
+  const segments: { key?: string; rows: R[] }[] = [];
+  for (const r of sorted) {
+    const key = group?.key(r);
+    const last = segments.at(-1);
+    if (last && (!group || last.key === key)) last.rows.push(r);
+    else segments.push({ key, rows: [r] });
+  }
   const selectable = selection ? sorted.filter((r) => !selection.disabled?.(r)) : [];
   const allSelected = selection !== undefined && selectable.length > 0 && selectable.every((r) => selection.selected.has(rowKey(r)));
   const someSelected = selection !== undefined && selection.selected.size > 0;
@@ -249,50 +256,50 @@ export function CollectionTable<R>({
               )}
             </tr>
           </thead>
-          <tbody>
-            {sorted.map((r, index) => {
-              const key = rowKey(r);
-              const expanded = open.has(key);
-              const detailId = `${id}-${key}`;
-              const groupKey = group?.key(r);
-              const startsGroup = group !== undefined && (index === 0 || group.key(sorted[index - 1] as R) !== groupKey);
-              return (
-                <React.Fragment key={key}>
-                  {startsGroup && groupKey !== undefined && (
-                    <tr data-slot="row-group" className="border-b bg-muted/50">
-                      <th colSpan={span} scope="rowgroup" className="px-4 py-2 text-left text-small font-normal">
-                        {group.heading(groupKey, groups.get(groupKey) ?? [])}
-                      </th>
-                    </tr>
-                  )}
-                  <tr
-                    data-state={selectedRow === key || selection?.selected.has(key) ? "selected" : undefined}
-                    onClick={onRowClick ? () => onRowClick(r) : undefined}
-                    className={cn("border-b transition-colors last:border-0 hover:bg-muted/50 data-[state=selected]:bg-muted", onRowClick && "cursor-pointer", expanded && "border-b-0")}
-                  >
-                    {selection && (
-                      <td className="py-2 ps-4 align-top" onClick={(e) => e.stopPropagation()}>
-                        <Checkbox checked={selection.selected.has(key)} onCheckedChange={() => toggle(key)} aria-label={selection.label(r)} disabled={selection.disabled?.(r)} />
-                      </td>
-                    )}
-                    {columns.map((c, i) => (
-                      <td
-                        key={c.id}
-                        className={cn(
-                          "px-3 py-2 align-top max-sm:px-2 first:ps-4",
-                          i === columns.length - 1 && endGutter,
-                          // Long names wrap anywhere rather than widen the table past the screen.
-                          c.priority === "primary" && "min-w-0 [overflow-wrap:anywhere]",
-                          c.priority !== "action" && "max-sm:break-words",
-                          c.priority === "detail" && COLUMN_FROM[c.from ?? "sm"],
-                          c.priority !== "detail" && c.hiddenBelowSm && "max-sm:hidden",
-                          c.align === "right" && "text-right tabular-nums",
-                          c.className,
-                        )}
-                        onClick={c.priority === "action" ? (e) => e.stopPropagation() : undefined}
-                      >
-                        {c.cell(r)}
-                      </td>
+          {/* A group is its own row group (`tbody`), so its heading's `scope="rowgroup"` covers its rows only. */}
+          {segments.map((segment) => (
+            <tbody key={segment.key ?? ""} className={cn(group && "border-b last:border-0")}>
+              {group && segment.key !== undefined && (
+                <tr data-slot="row-group" className="border-b bg-muted/50">
+                  <th colSpan={span} scope="rowgroup" className="px-4 py-2 text-left text-small font-normal">
+                    {group.heading(segment.key, groups.get(segment.key) ?? [])}
+                  </th>
+                </tr>
+              )}
+              {segment.rows.map((r) => {
+                const key = rowKey(r);
+                const expanded = open.has(key);
+                const detailId = `${id}-${key}`;
+                return (
+                  <React.Fragment key={key}>
+                    <tr
+                      data-state={selectedRow === key || selection?.selected.has(key) ? "selected" : undefined}
+                      onClick={onRowClick ? () => onRowClick(r) : undefined}
+                      className={cn("border-b transition-colors last:border-0 hover:bg-muted/50 data-[state=selected]:bg-muted", onRowClick && "cursor-pointer", expanded && "border-b-0")}
+                    >
+                      {selection && (
+                        <td className="py-2 ps-4 align-top" onClick={(e) => e.stopPropagation()}>
+                          <Checkbox checked={selection.selected.has(key)} onCheckedChange={() => toggle(key)} aria-label={selection.label(r)} disabled={selection.disabled?.(r)} />
+                        </td>
+                      )}
+                      {columns.map((c, i) => (
+                        <td
+                          key={c.id}
+                          className={cn(
+                            "px-3 py-2 align-top max-sm:px-2 first:ps-4",
+                            i === columns.length - 1 && endGutter,
+                            // Long names wrap anywhere rather than widen the table past the screen.
+                            c.priority === "primary" && "min-w-0 [overflow-wrap:anywhere]",
+                            c.priority !== "action" && "max-sm:break-words",
+                            c.priority === "detail" && COLUMN_FROM[c.from ?? "sm"],
+                            c.priority !== "detail" && c.hiddenBelowSm && "max-sm:hidden",
+                            c.align === "right" && "text-right tabular-nums",
+                            c.className,
+                          )}
+                          onClick={c.priority === "action" ? (e) => e.stopPropagation() : undefined}
+                        >
+                          {c.cell(r)}
+                        </td>
                     ))}
                     {widest && (
                       <td className={cn("py-1.5 pe-4 text-right align-top", ROW_BELOW[widest])} onClick={(e) => e.stopPropagation()}>
@@ -335,6 +342,7 @@ export function CollectionTable<R>({
               );
             })}
           </tbody>
+          ))}
         </table>
       </div>
       {more?.hasMore && (

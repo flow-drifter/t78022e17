@@ -82,12 +82,12 @@ export function AssignmentList({ label, noun, column, entries, open, empty, more
         const row = entry(item);
         return <div className="flex items-center gap-3">
           <span className="flex size-7 shrink-0 items-center justify-center rounded-lg border bg-info-surface text-info-foreground sm:size-9 [&_svg]:size-4 sm:[&_svg]:size-5">{row.icon}</span>
-          <span className="min-w-0">
+          <div className="min-w-0">
             <button type="button" className="text-left font-semibold underline underline-offset-2" onClick={(e) => { e.stopPropagation(); open(row.key); }}>
               <SafeText>{row.name}</SafeText>
             </button>
-            <span className="block text-caption text-muted-foreground">{row.detail}</span>
-          </span>
+            <div className="text-caption text-muted-foreground">{row.detail}</div>
+          </div>
         </div>;
       },
     },
