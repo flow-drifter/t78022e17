@@ -198,6 +198,14 @@ exclude (
         download.return_value = b""
         self.assertIsNone(upstream.go_update("example.org/untagged", "v0.0.0-20260101000000-abcdef123456"))
 
+    @patch("upstream.fetch")
+    def test_go_commit_pins(self, fetch):
+        fetch.return_value = {"Version": "v1.2.3", "Time": days_ago(9)}
+        self.assertIsNone(upstream.go_update("example.org/lib", "v1.2.4-0.20260101000000-abcdef123456"))
+        newer = "v0.0.0-20260201000000-abcdef123456"
+        fetch.return_value = {"Version": newer, "Time": days_ago(9)}
+        self.assertEqual(upstream.go_update("example.org/untagged", "v0.0.0-20260101000000-abcdef123456"), newer)
+
     def test_group_failure_and_staleness(self):
         def run(name, result, when="2026-12-10"):
             return dict(display_title=name + " - Update #1", status="completed", conclusion=result,

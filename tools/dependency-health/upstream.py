@@ -232,7 +232,8 @@ def go_proxy(name):
 def go_update(name, pin):
     proxy = go_proxy(name)
     latest = fetch(f"{proxy}/@latest")
-    if latest["Version"] == pin:
+    # A pinned commit can be ahead of the latest tag. Commits of an untagged module all compare equal.
+    if latest["Version"] == pin or version(latest["Version"]) < version(pin):
         return None
     if aged(latest["Time"]):
         return latest["Version"]
