@@ -2479,8 +2479,7 @@
  "/instance/recovery": {
   "current": null,
   "dataset": "d-0000000000000001",
-  "recent": [],
-  "restarting": false
+  "recent": []
  },
  "/jobs": {
   "heavy_completed": 27,

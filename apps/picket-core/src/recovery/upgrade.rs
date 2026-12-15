@@ -17,11 +17,6 @@ pub(crate) fn prepare(dir: &Path) -> Result<AtStart, ExitError> {
     if marker.confirmed_release == target || at.unconfirmed.is_some() {
         return Ok(at);
     }
-    if at.validate.is_some() {
-        return Err(ExitError::config(
-            "finish the pending recovery with the previous release first",
-        ));
-    }
     crate::db::schema::check_core_using(dir, &[])?;
     at.unconfirmed = Some(
         begin(dir, target)
@@ -32,7 +27,7 @@ pub(crate) fn prepare(dir: &Path) -> Result<AtStart, ExitError> {
 
 fn begin(dir: &Path, target: &str) -> Result<String> {
     let mut state = super::read_state(dir)?;
-    let mut op = Operation::new(super::new_id(), "upgrade", 0);
+    let mut op = Operation::new(super::new_id(), "upgrade", Phase::Starting, 0);
     let prev = super::previous_dir(dir, &op.id);
     super::install::durable_dir(dir, &prev)?;
     // An interruption before write_state leaves only an orphan for at_start to

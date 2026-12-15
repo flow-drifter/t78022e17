@@ -6041,7 +6041,7 @@ export type Operation = {
      */
     received_at: string;
     /**
-     * `upload` (the UI API), `cli` (offline recovery), or `upgrade` (a new core release).
+     * `cli` (offline recovery) or `upgrade` (a new core release).
      */
     source: string;
     /**
@@ -6320,7 +6320,7 @@ export type PendingUpdate = {
 /**
  * Where a recovery operation stands (decision record 0240).
  */
-export type Phase = 'validating' | 'rejected' | 'accepted' | 'installing' | 'starting' | 'completed' | 'rolling_back' | 'failed';
+export type Phase = 'rejected' | 'accepted' | 'installing' | 'starting' | 'completed' | 'rolling_back' | 'failed';
 
 /**
  * `keep`, `disable` or `delete`.
@@ -7588,12 +7588,11 @@ export type Recovers = {
 };
 
 /**
- * `GET instance/recovery`: the recovery under way, if any, and the last ones.
+ * `GET instance/recovery`: the recovery or upgrade under way, if any, and the last ones.
  */
 export type RecoveryView = {
     /**
-     * The operation under way (`validating` or `accepted`; the others only last while core
-     * isn't serving).
+     * The operation under way, if any (only while startup has not yet confirmed an install).
      */
     current?: Operation | null;
     /**
@@ -7605,10 +7604,6 @@ export type RecoveryView = {
      * state is still kept.
      */
     recent: Array<Operation>;
-    /**
-     * Core is about to restart to install `current`.
-     */
-    restarting: boolean;
 };
 
 export type Redirect = {
@@ -15130,66 +15125,6 @@ export type GetRecoveryResponses = {
 
 export type GetRecoveryResponse = GetRecoveryResponses[keyof GetRecoveryResponses];
 
-export type StartRecoveryData = {
-    body: BackupFile;
-    headers: {
-        'X-Picket-UI': '1';
-        /**
-         * The dataset the page read (`IdentityInfo.dataset`). When it isn't the one core serves, core refuses the change with 409 (`error.code` `dataset_replaced`) before the handler runs. Left out, no dataset is checked.
-         */
-        'X-Picket-Dataset'?: string;
-    };
-    path?: never;
-    query?: never;
-    url: '/api/ui/v1/instance/recovery';
-};
-
-export type StartRecoveryErrors = {
-    /**
-     * No current session, by `error.code`: `unauthenticated`: the request carried no session cookie. `session_expired`: its cookie names no current session (signed out, idle or lifetime expiry, a password change, a restart). Neither answer sets a cookie: a `session_expired` may answer a request sent before a sign-in or a password change gave the browser a new one, so only signing out (`DELETE session`) clears it. Sign in again (`POST session`).
-     */
-    401: Error;
-    /**
-     * The upload sent nothing for 60 s.
-     */
-    408: Error;
-    /**
-     * Another upload or recovery runs (`busy`, `recovery_running`). `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again.
-     */
-    409: Error;
-    /**
-     * The file is larger than a backup this release recovers.
-     */
-    413: Error;
-    /**
-     * Another media type than application/zstd or application/octet-stream.
-     */
-    415: Error;
-    /**
-     * `starting`: core is finishing an instance recovery (decision record 0240); nothing changed. Try again in a moment.
-     */
-    503: Error;
-    /**
-     * The data disk has too little free space for the file.
-     */
-    507: Error;
-    /**
-     * Error
-     */
-    default: Error;
-};
-
-export type StartRecoveryError = StartRecoveryErrors[keyof StartRecoveryErrors];
-
-export type StartRecoveryResponses = {
-    /**
-     * Success
-     */
-    202: Operation;
-};
-
-export type StartRecoveryResponse = StartRecoveryResponses[keyof StartRecoveryResponses];
-
 export type GetJobsData = {
     body?: never;
     path?: never;
@@ -20018,7 +19953,6 @@ export interface operations {
   getIdentity: { method: "GET"; data: GetIdentityData; response: GetIdentityResponse };
   downloadBackup: { method: "GET"; data: DownloadBackupData; response: DownloadBackupResponse };
   getRecovery: { method: "GET"; data: GetRecoveryData; response: GetRecoveryResponse };
-  startRecovery: { method: "POST"; data: StartRecoveryData; response: StartRecoveryResponse };
   getJobs: { method: "GET"; data: GetJobsData; response: GetJobsResponse };
   checkListener: { method: "POST"; data: CheckListenerData; response: CheckListenerResponse };
   listListeners: { method: "GET"; data: ListListenersData; response: ListListenersResponse };
