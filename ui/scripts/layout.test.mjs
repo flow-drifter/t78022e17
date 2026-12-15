@@ -112,6 +112,33 @@ test("side-by-side fields align their labels and controls and stack on phones", 
   }
 });
 
+/**
+ * Records the page's failed UI API reads: `settled` waits until no request has been in flight for a
+ * moment, so a read that another answer leads to is seen too, and answers the failures so far.
+ */
+function watchApi(page) {
+  const api = url => new URL(url).pathname.startsWith("/api/ui/v1/");
+  const inFlight = new Set();
+  const failed = new Set();
+  let last = Date.now();
+  const ended = request => {
+    if (inFlight.delete(request)) last = Date.now();
+  };
+  page.on("request", request => {
+    if (api(request.url())) inFlight.add(request);
+  });
+  page.on("requestfinished", ended);
+  page.on("requestfailed", ended);
+  page.on("response", response => {
+    if (api(response.url()) && response.status() >= 400) failed.add(`${response.status()} ${response.request().method()} ${new URL(response.url()).pathname}`);
+  });
+  return async () => {
+    const deadline = Date.now() + 10_000;
+    while ((inFlight.size > 0 || Date.now() - last < 100) && Date.now() < deadline) await page.waitForTimeout(20);
+    return [...failed];
+  };
+}
+
 /** The visible, enabled controls on the page (or in `scope`) that a click acts on but that don't
  * show the pointer cursor, a file input's button included. */
 function controlsWithoutPointer(page, scope = "body") {
@@ -128,8 +155,9 @@ function controlsWithoutPointer(page, scope = "body") {
   }, scope);
 }
 
-test("registered pages and their linked tabs share the desktop shell gutters and title typography, and their controls show the pointer", async t => {
+test("registered pages and their linked tabs share the desktop shell gutters and title typography, their controls show the pointer, and the demo answers every read", async t => {
   const page = await browser.newPage({ baseURL, viewport: { width: 1920, height: 1080 } });
+  const failedReads = watchApi(page);
   await open(page, "/queries");
   const record = new URL(await page.locator('main a[href*="record="]').first().getAttribute("href"), baseURL).searchParams.get("record");
   assert.ok(record);
@@ -142,7 +170,7 @@ test("registered pages and their linked tabs share the desktop shell gutters and
     "/edges/$edgeId": "/edges/e-home",
     "/feed-providers/$providerId": "/feed-providers/hagezi",
     "/feeds/$feedId": "/feeds/manual-block",
-    "/forward-zones/$zoneId": "/forward-zones/layout-zone",
+    "/forward-zones/$zoneId": "/forward-zones/home-lan",
     "/listeners/$listenerId": "/listeners/lan-dns",
     "/lookup-providers/$providerId": "/lookup-providers/q9",
     "/profiles/$profileId": "/profiles/kids",
@@ -154,9 +182,6 @@ test("registered pages and their linked tabs share the desktop shell gutters and
     "/upstream-groups/$groupId": "/upstream-groups/cloudflare",
     "/upstreams/$upstreamId": "/upstreams/quad9-ecs",
   };
-  await page.route("**/api/ui/v1/forward-zones/layout-zone", route => route.fulfill({
-    json: { id: "layout-zone", zone: "example.test", group: "cloudflare", fallback: "none" },
-  }));
   const paths = await page.evaluate(async () => {
     const { routes } = await import("/src/routes/index.ts");
     return routes.filter(route => route.options.component).map(route => route.options.path);
@@ -197,6 +222,7 @@ test("registered pages and their linked tabs share the desktop shell gutters and
     assert.deepEqual(await controlsWithoutPointer(page), [], route);
     assert.ok(positions.actual.length, route);
     for (const edges of positions.actual) assert.deepEqual(edges, positions.expected, route);
+    assert.deepEqual(await failedReads(), [], route);
   }
 
   assert.ok(pages.has("/edges/e-home?tab=settings"), "Visited Edge Settings");

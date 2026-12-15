@@ -981,8 +981,8 @@ with core's refusals, the change journal, and trial results counted from the dem
 log, so the log and a trial's page agree). The Protect area's screens are taken by
 `rework/ui-shots-protect.cjs` into `rework/ui-screens/protect/`; like the shared script it
 reports a page that scrolls sideways, a touch target that is too small, and any console error.
-The Lists area's module is `demo/lists.ts`: two feed providers (one that lists files, one with a
-single file) with status, checks and a file listing, new feeds that wait for a review, files
+The Lists area's module is `demo/lists.ts`: three feed providers (one that lists files, two with a
+single file, one of them checked on SQS messages) with status, checks and a file listing, new feeds that wait for a review, files
 that got no feed, a held update with its history, safety findings, and the writes a review makes
 answered as core answers them (a provider save that would delete feeds is refused until
 `delete_unselected=true`; a new feed's alert resolves once the feed is in a bundle, off or
@@ -1010,6 +1010,15 @@ answer, a lookup scope, no rule. A rule added from a record goes into the manual
 the bundles that hold it. The demo sends no events, so a confirmed revoke or an alert raised again
 shows on the page's next read. Its screens are taken by `rework/ui-shots-investigate.cjs` into
 `rework/ui-screens/investigate/`; the steps walk journeys 1 and 7.
+
+Three smaller modules answer what no area owned. `demo/attention.ts` works out `GET /attention` from
+the demo's alerts, edges and secrets as core does, so its counts are the Alerts page's.
+`demo/diagnostics.ts` gives core's and each connected edge's diagnostic lines, some repeating up to
+now so a narrow time window has lines; an export is refused. `demo/connections.ts` holds the
+forward zones, proxies and SQS queues, which are read only. A configuration save answers with its
+`effects`, and the edges' statuses with the revision they run, so the rollout panel follows it to
+the online edges; `POST /config/impact` is answered for the client and default profile forms only.
+`test:layout` opens every page against the demo and fails when a read is refused.
 
 **Dependencies.** None added. The demo server uses Node built-ins and Vite's plugin hooks;
 screenshots use the Playwright installed on the machine and are not a project dependency.
