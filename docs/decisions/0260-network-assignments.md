@@ -60,9 +60,11 @@ stop DNS for the clients it applies to (#747). Core keeps sending the previous a
 and the networks page says which profile is missing and why.
 
 A read confirms only the assignment built from it, so nothing renews the previous one. Past its
-lease the edge would refuse every client. Core therefore sends the current assignment shortly before
-that, and only the clients of the missing profile lose DNS. It does the same when there is no usable
-previous assignment, as after a change of controller. Every other assignment change waits too while
+lease the edge would refuse every client. Core therefore sends the current assignment two minutes
+before that, and once the edge applies it only the clients of the missing profile lose DNS. An edge
+that can't reach core then refuses every client until it can. Switching earlier would survive a
+longer outage of core, but take DNS from the moved clients sooner. Core also sends the current
+assignment when there is no usable previous one, as after a change of controller. Every other assignment change waits too while
 the previous one is in use, including one that takes access away.
 
 ## Investigating a query
