@@ -1,6 +1,8 @@
 import { EdgeSelector } from "@/components/patterns/scope";
 import { useScope } from "@/features/unifi/shared";
 import { useProfileUsage } from "@/features/unifi/usage";
+import { profileColour } from "@/features/unifi/listing";
+import { cn } from "@/lib/utils";
 import { Link, useNavigate } from "@tanstack/react-router";
 import { CopyIcon, PlusIcon, ShieldCheckIcon, CircleHelpIcon } from "lucide-react";
 import { CollectionTable, type Column } from "@/components/patterns/collection";
@@ -40,8 +42,8 @@ function columns(usage: ReturnType<typeof useProfileUsage>["data"], edge?: strin
       sort: (a, b) => (a.name ?? "").localeCompare(b.name ?? ""),
       cell: (p) => (
         <div className="flex items-center gap-3">
-          <span className="hidden size-9 shrink-0 items-center justify-center rounded-lg border bg-info-surface text-info-foreground sm:flex">
-            <ShieldCheckIcon className="size-5" aria-hidden />
+          <span className={cn("flex size-7 shrink-0 items-center justify-center rounded-lg border sm:size-9", profileColour(p.id))}>
+            <ShieldCheckIcon className="size-4 sm:size-5" aria-hidden />
           </span>
           <span>
             <Link to="/profiles/$profileId" params={{ profileId: p.id ?? "" }} search={{}}
@@ -168,6 +170,7 @@ export function ProfilesPage() {
       <p className="flex items-start gap-2 text-small text-muted-foreground">
         <CircleHelpIcon className="mt-0.5 size-4 shrink-0" aria-hidden />
         Select a profile to see all assignments. The edge filter only changes the counts and details in this list.
+        Each profile’s colour marks it wherever a device or network shows its profile.
       </p>
       {usage.error && <p role="alert">Profile assignments could not be verified.</p>}
     </div>

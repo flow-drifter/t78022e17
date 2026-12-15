@@ -80,6 +80,41 @@ describe("UniFi assignments", () => {
     await user.click(await screen.findByRole("button", { name: client.name }, T));
     expect(await screen.findByRole("region", { name: client.name })).toBeVisible();
     expect(router.state.location.search).toMatchObject({ edge: scope.edge, q: "192.0.2.44" });
+    expect(router.state.location.href).toBe(`/client-devices/${scope.edge}/${client.mac}?edge=${scope.edge}&q=192.0.2.44`);
+  });
+
+  it("opens a device at its own path, reading its own edge, and goes back to the filtered list", async () => {
+    const user = userEvent.setup();
+    const { calls } = inventory(false);
+    const { router } = renderApp(`/client-devices/${scope.edge}/${client.mac}?edge=south&q=lab`);
+    const editor = within(await screen.findByRole("region", { name: client.name }, T));
+    expect(calls.find((c) => c.path === "/unifi/clients")?.query.get("edge")).toBe(scope.edge);
+    // The edge has not applied what core offers, so the panel says so rather than "Current access".
+    expect(editor.getByText("Offered access")).toBeVisible();
+    expect(editor.getByText(/The edge has not confirmed that it applies it/)).toBeVisible();
+    await user.click(editor.getByRole("button", { name: "Client Devices" }));
+    await waitFor(() => expect(router.state.location.pathname).toBe("/client-devices"));
+    expect(router.state.location.search).toMatchObject({ edge: "south", q: "lab" });
+  });
+
+  it("says when the device at a path is not listed", async () => {
+    inventory(false);
+    renderApp(`/client-devices/${scope.edge}/02:00:00:00:00:99`);
+    expect(await screen.findByText("Device not listed", {}, T)).toBeVisible();
+  });
+
+  it("says why a device path's list may be incomplete", async () => {
+    const failed = { edge: scope.edge, complete: false, observed_at: seen, read_id: "failed", received_at: seen, started_at: seen,
+      capabilities: {}, error: { code: "timeout", detail: "The controller did not answer" } };
+    inventory(false, [{ path: "/unifi/status", body: { edges: [{
+      ...scope, name: "North", controller: controller(false), last_read: failed, last_complete_read: null, writes_enabled: false,
+      site: { id: "site-a", name: "default", desc: "Campus", read_id: "sample", observed_at: seen, freshness: "stale" },
+      assignment: "r2", applied: "r1", lease_observed_at: seen, lease_expires_at: "2026-03-11T12:00:00Z", state: "pending",
+    }] } }]);
+    renderApp(`/client-devices/${scope.edge}/02:00:00:00:00:99`);
+    expect(await screen.findByText("Device not listed", {}, T)).toBeVisible();
+    expect(screen.getByRole("alert")).toHaveTextContent("The controller did not answer");
+    expect(screen.getByText("Inventory stale")).toBeVisible();
   });
 
   it("discards a draft when a replacement controller reuses the client and site", async () => {
@@ -155,7 +190,7 @@ describe("UniFi assignments", () => {
     renderApp("/networks");
     await user.click(await screen.findByRole("button", { name: network.name }, T));
     const editor = within(await screen.findByRole("region", { name: network.name }));
-    await user.click(editor.getByRole("combobox", { name: "DNS profile" }));
+    await user.click(editor.getByRole("combobox", { name: "Profile" }));
     await user.click(await screen.findByRole("option", { name: "Default" }));
     await user.click(editor.getByRole("button", { name: "Preview assignment" }));
     expect(await editor.findByText(/assignment has changed/)).toBeVisible();
@@ -173,13 +208,13 @@ describe("UniFi assignments", () => {
     await user.click(await screen.findByRole("button", { name: network.name }, T));
     const editor = within(await screen.findByRole("region", { name: network.name }));
     expect(editor.queryByRole("button", { name: "Save assignment" })).toBeNull();
-    await user.click(editor.getByRole("combobox", { name: "DNS profile" }));
+    await user.click(editor.getByRole("combobox", { name: "Profile" }));
     await user.click(await screen.findByRole("option", { name: "Default" }));
     await user.click(editor.getByRole("button", { name: "Preview assignment" }));
     expect(await editor.findByText("Lab guest")).toBeVisible();
     expect(calls.find((c) => c.path === "/unifi/preview")?.body).toMatchObject({ upsert: [{ edge: scope.edge, kind: "network", object: network.id, profile: "default" }] });
     await waitFor(() => expect(editor.getByRole("button", { name: "Save assignment" })).toBeEnabled());
-    await user.click(editor.getByRole("combobox", { name: "DNS profile" }));
+    await user.click(editor.getByRole("combobox", { name: "Profile" }));
     await user.click(await screen.findByRole("option", { name: "Blocked" }));
     await waitFor(() => expect(editor.queryByRole("button", { name: "Save assignment" })).toBeNull());
     expect(calls.some((c) => c.method !== "GET" && c.path.startsWith("/unifi/bindings"))).toBe(false);

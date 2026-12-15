@@ -8,6 +8,9 @@ import { moved, page } from "./route";
 export const routes = [
   page("/client-devices", () => import("@/features/unifi/inventory"), "ClientsPage", parseInventorySearch),
   page("/unifi-devices", () => import("@/features/unifi/inventory"), "InfrastructurePage", parseInventorySearch),
+  // One reported device: the edge whose controller reported it, then its MAC.
+  page("/client-devices/$edgeId/$mac", () => import("@/features/unifi/inventory"), "ClientsPage", parseInventorySearch),
+  page("/unifi-devices/$edgeId/$mac", () => import("@/features/unifi/inventory"), "InfrastructurePage", parseInventorySearch),
   page("/devices", () => import("@/features/devices/devices-page"), "DevicesPage", parseDevicesSearch),
   // A device's key is its client's name, its MAC or its address: one path segment, dots and
   // colons included (core serves the UI document for any path outside assets/).

@@ -2,7 +2,7 @@ import { GatewayPolicy } from "./gateway";
 import { useControllerStatus } from "@/api/queries";
 import { useMemo, useState } from "react";
 import { inventoryKey } from "./search";
-import { Link } from "@tanstack/react-router";
+import { Link, useNavigate, useParams } from "@tanstack/react-router";
 import { useQuery } from "@tanstack/react-query";
 import { DeviceIcon } from "./device-icon";
 import { useSeenDevices } from "@/features/devices/devices-page";
@@ -110,7 +110,9 @@ function DeviceEditor({ d, names, title, close, peers, selectPeer }: Readonly<{
     <div className="grid items-start gap-4 lg:grid-cols-[minmax(0,3fr)_minmax(0,2fr)]">
       {pending ? <Panel title="Pending adoption">Verify adoption in UniFi before assigning a profile tag.</Panel>
         : <Panel><MembershipEditor key={JSON.stringify([d.generation, keyOf(d)])} device={d} /></Panel>}
-      <Panel title={warning ? "Offered access" : "Effective access"} description="The edge verifies the source and network for each query.">
+      <Panel title={warning ? "Offered access" : "Current access"}
+        description={warning ? "What core offers this device. The edge has not confirmed that it applies it."
+          : "What the edge applies now. A membership change shows here once UniFi has verified it and the edge has applied it."}>
         {warning && <p className="mb-3 font-medium text-attention-foreground">{warning}</p>}
         <DnsAccess policy={d.policy} />
         {d.policy.ordinary.refusal === "group_conflict" && <p className="mt-3 text-small text-attention-foreground">
@@ -141,14 +143,33 @@ function DeviceEditor({ d, names, title, close, peers, selectPeer }: Readonly<{
   </EditorPage>;
 }
 
+/** No row for a device path. The edge's last read says whether that list may be incomplete. */
+function NotListed({ edge, status }: Readonly<{ edge: string; status: ReturnType<typeof useControllerStatus> }>) {
+  const owner = status.data?.edges.find(e => e.edge === edge);
+  return <>
+    {owner?.last_read?.error && <p role="alert">The last controller read failed: <SafeText>{owner.last_read.error.detail ?? owner.last_read.error.code}</SafeText></p>}
+    {owner && owner.site.freshness !== "fresh" && <p className="text-attention-foreground">Inventory {owner.site.freshness}</p>}
+    <Empty title="Device not listed">This edge lists no device with this MAC.</Empty>
+  </>;
+}
+
 function Inventory({ infrastructure }: { infrastructure: boolean }) {
-  const { edge, record, q, change } = useInventoryScope();
+  const { edge, q, change } = useInventoryScope();
+  const { edgeId, mac } = useParams({ strict: false });
+  const record = edgeId && mac ? inventoryKey(edgeId, mac) : undefined;
+  const navigate = useNavigate();
+  const list = infrastructure ? "/unifi-devices" : "/client-devices";
+  const show = (d?: Device) => void navigate(d
+    ? { to: `${list}/$edgeId/$mac`, params: { edgeId: d.edge, mac: d.mac }, search: { edge, q } }
+    : { to: list, search: { edge, q } });
   const [limit, setLimit] = useState(100);
-  const names = useNames(edge);
+  // A device's page reads its own edge; the list's edge filter is kept only for going back.
+  const reads = edgeId ?? edge;
+  const names = useNames(reads);
   const status = useControllerStatus();
   const title = infrastructure ? "UniFi Devices" : "Client Devices";
   const devices = useQuery({
-    ...reportQuery(infrastructure, edge),
+    ...reportQuery(infrastructure, reads),
     select: (reports): Device[] => reports.flatMap((report) => {
       const mac = report.mac;
       if (!mac) return [];
@@ -166,11 +187,15 @@ function Inventory({ infrastructure }: { infrastructure: boolean }) {
     ].some((field) => field?.toLowerCase().includes(query))) ?? [];
   }, [devices.data, q, names]);
   const current = devices.data?.find((d) => keyOf(d) === record);
-  if (current) return <DeviceEditor key={keyOf(current)} d={current} names={names} title={title} close={() => change(edge)}
-    peers={devices.data ?? []} selectPeer={peer => change(edge, keyOf(peer))} />;
+  if (current) return <DeviceEditor key={keyOf(current)} d={current} names={names} title={title} close={() => show()}
+    peers={devices.data ?? []} selectPeer={show} />;
+  // A failed refresh falls through to the list, which shows the error and a retry.
+  if (record && devices.isSuccess) return <EditorPage title={mac ?? ""} back={title} close={() => show()} description={<EdgeName edge={edgeId ?? ""} />}>
+    <NotListed edge={edgeId ?? ""} status={status} />
+  </EditorPage>;
   return (
     <div className="space-y-4">
-      <InventoryHeader title={title} description={infrastructure ? "Gateways, switches and access points require a single mapped tag profile." : "Client groups override the network profile. Select a device to review its access."} />
+      <InventoryHeader title={title} description={infrastructure ? "Gateways, switches and access points get the profile their UniFi device tags map to, and need tags that map to exactly one. Select a device to review its access." : "A device gets its network’s profile, unless it is in UniFi client groups mapped to a profile. Select a device to review its access."} />
       <form className="flex flex-wrap items-center gap-2" role="search" onSubmit={(event) => {
         event.preventDefault();
         setLimit(100);
@@ -187,7 +212,7 @@ function Inventory({ infrastructure }: { infrastructure: boolean }) {
         {(rows) => <AssignmentList label={title} noun="Device" column="Assigned by"
           limit={limit} entries={matches.map(d => ({
             edge: d.edge, name: nameOf(d), key: keyOf(d), render: () => deviceEntry(d, names, status),
-          }))} open={key => change(edge, key)}
+          }))} open={key => show(matches.find(d => keyOf(d) === key))}
           empty={rows.length ? <Empty title="No matching devices" /> : <Empty title="No devices reported">Check the selected edge and controller status.</Empty>} />}
       </QueryView>
       {matches.length > limit && <Button variant="outline" onClick={() => setLimit(limit + 100)}>Load more</Button>}

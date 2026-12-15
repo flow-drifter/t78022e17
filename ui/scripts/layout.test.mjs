@@ -137,6 +137,7 @@ test("registered pages and their linked tabs share the desktop shell gutters and
     "/alerts/$alertId": "/alerts/102",
     "/bundles/$bundleId": "/bundles/block-common",
     "/clients/$clientName": "/clients/emma-tablet",
+    "/client-devices/$edgeId/$mac": "/client-devices/e-home/02:00:00:00:00:14",
     "/devices/$deviceKey": "/devices/emma-tablet",
     "/edges/$edgeId": "/edges/e-home",
     "/feed-providers/$providerId": "/feed-providers/hagezi",
@@ -149,6 +150,7 @@ test("registered pages and their linked tabs share the desktop shell gutters and
     "/profiles/$profileId/trials/$bundleId": "/profiles/default/trials/block-social-trial",
     "/queries/$recordId": "/queries/" + encodeURIComponent(record),
     "/trust-stores/$storeId": "/trust-stores/home-ca",
+    "/unifi-devices/$edgeId/$mac": "/unifi-devices/e-home/02:00:00:00:00:01",
     "/upstream-groups/$groupId": "/upstream-groups/cloudflare",
     "/upstreams/$upstreamId": "/upstreams/quad9-ecs",
   };
