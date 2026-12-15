@@ -2483,7 +2483,7 @@ export type EdgeDef = {
      */
     created_at?: string | null;
     /**
-     * Firewall interfaces and modes, and how long an answer waits for its entries.
+     * How long an answer waits for its firewall entries.
      */
     firewall?: EdgeFirewall;
     /**
@@ -2505,7 +2505,7 @@ export type EdgeDef = {
      */
     overlay_budget_mib?: number;
     /**
-     * UniFi options (the port-53 redirect check).
+     * Per-network DNS redirection and destination access, plus the edge's controller.
      */
     unifi?: UnifiConfig;
     /**
@@ -2569,27 +2569,6 @@ export type EdgeFirewall = {
      * How long an answer waits for the firewall to let its addresses through, in ms (0–2000).
      */
     ack_wait_ms?: number;
-    interfaces?: Array<FwInterface>;
-};
-
-/**
- * Advisory check of the interface names used by an edge's firewall and UniFi redirect settings.
- */
-export type EdgeInterfaceCheck = {
-    inventory: InventoryState;
-    /**
-     * One result per requested name. Only a current, complete report can establish absence.
-     */
-    names: {
-        [key: string]: FitState;
-    };
-};
-
-export type EdgeInterfaceNames = {
-    /**
-     * Names from this edge's firewall and port-53 redirect settings.
-     */
-    names: Array<string>;
 };
 
 /**
@@ -2842,7 +2821,7 @@ export type EdgeView = {
      */
     created_at?: string | null;
     /**
-     * Firewall interfaces and modes, and how long an answer waits for its entries.
+     * How long an answer waits for its firewall entries.
      */
     firewall?: EdgeFirewall;
     /**
@@ -2869,7 +2848,7 @@ export type EdgeView = {
     overlay_budget_mib?: number;
     status?: StatusSummary | null;
     /**
-     * UniFi options (the port-53 redirect check).
+     * Per-network DNS redirection and destination access, plus the edge's controller.
      */
     unifi?: UnifiConfig;
     /**
@@ -4009,11 +3988,6 @@ export type ForwardZoneDefPage = {
 export type Freshness = 'fresh' | 'stale' | 'expired' | 'missing';
 
 export type FwGranularity = 'per_device' | 'global';
-
-export type FwInterface = {
-    mode?: FwMode;
-    name?: string;
-};
 
 export type FwMode = 'enforce' | 'monitor' | 'off';
 
@@ -7699,11 +7673,6 @@ export type RecoveryView = {
     recent: Array<Operation>;
 };
 
-export type Redirect = {
-    interfaces?: Array<string>;
-    ipv6?: boolean;
-};
-
 /**
  * How Picket handles a network's port-53 traffic.
  */
@@ -9728,14 +9697,9 @@ export type UnavailableView = {
 export type UnifiConfig = {
     /**
      * The edge's UniFi networks (#729), by controller id: DNS redirection, IPv6
-     * DNS and destination access per network, each off unless set. A
-     * non-empty list replaces `redirect` and `firewall.interfaces` (core refuses both at once).
+     * DNS and destination access per network, each off unless set.
      */
     networks?: Array<NetworkPolicy>;
-    /**
-     * The port-53 redirect check by interface name, for an edge without `networks`.
-     */
-    redirect?: Redirect | null;
 };
 
 /**
@@ -12791,60 +12755,6 @@ export type FlushEdgeResponses = {
 };
 
 export type FlushEdgeResponse = FlushEdgeResponses[keyof FlushEdgeResponses];
-
-export type CheckEdgeInterfacesData = {
-    body: EdgeInterfaceNames;
-    headers: {
-        'X-Picket-UI': '1';
-        /**
-         * The dataset the page read (`IdentityInfo.dataset`). When it isn't the one core serves, core refuses the change with 409 (`error.code` `dataset_replaced`) before the handler runs. Left out, no dataset is checked.
-         */
-        'X-Picket-Dataset'?: string;
-    };
-    path: {
-        id: string;
-    };
-    query?: never;
-    url: '/api/ui/v1/edges/{id}/interface-checks';
-};
-
-export type CheckEdgeInterfacesErrors = {
-    /**
-     * Too many interface names
-     */
-    400: Error;
-    /**
-     * No current session, by `error.code`: `unauthenticated`: the request carried no session cookie. `session_expired`: its cookie names no current session (signed out, idle or lifetime expiry, a password change, a restart). Neither answer sets a cookie: a `session_expired` may answer a request sent before a sign-in or a password change gave the browser a new one, so only signing out (`DELETE session`) clears it. Sign in again (`POST session`).
-     */
-    401: Error;
-    /**
-     * No edge with this id
-     */
-    404: Error;
-    /**
-     * `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again.
-     */
-    409: Error;
-    /**
-     * `starting`: core is finishing an instance recovery (decision record 0240); nothing changed. Try again in a moment.
-     */
-    503: Error;
-    /**
-     * Error
-     */
-    default: Error;
-};
-
-export type CheckEdgeInterfacesError = CheckEdgeInterfacesErrors[keyof CheckEdgeInterfacesErrors];
-
-export type CheckEdgeInterfacesResponses = {
-    /**
-     * Success
-     */
-    200: EdgeInterfaceCheck;
-};
-
-export type CheckEdgeInterfacesResponse = CheckEdgeInterfacesResponses[keyof CheckEdgeInterfacesResponses];
 
 export type GetEdgeResolvedData = {
     body?: never;
@@ -18524,7 +18434,7 @@ export type PutUnifiNetworkPolicyErrors = {
      */
     409: Error;
     /**
-     * `invalid`: an unknown edge or a malformed network id; or the edge's config checks (`too_many`, `networks_replace_interfaces`, …). Nothing changed.
+     * `invalid`: an unknown edge or a malformed network id; or the edge's config checks (`too_many`, …). Nothing changed.
      */
     422: Error;
     /**
@@ -19570,8 +19480,6 @@ export interface components {
     EdgeDiagRecord: EdgeDiagRecord;
     EdgeDraft: EdgeDraft;
     EdgeFirewall: EdgeFirewall;
-    EdgeInterfaceCheck: EdgeInterfaceCheck;
-    EdgeInterfaceNames: EdgeInterfaceNames;
     EdgePreview: EdgePreview;
     EdgeProcess: EdgeProcess;
     EdgeRollout: EdgeRollout;
@@ -19637,7 +19545,6 @@ export interface components {
     ForwardZoneDefPage: ForwardZoneDefPage;
     Freshness: Freshness;
     FwGranularity: FwGranularity;
-    FwInterface: FwInterface;
     FwMode: FwMode;
     Gap: Gap;
     GrantAnswer: GrantAnswer;
@@ -19846,7 +19753,6 @@ export interface components {
     RecordContext: RecordContext;
     Recovers: Recovers;
     RecoveryView: RecoveryView;
-    Redirect: Redirect;
     RedirectMode: RedirectMode;
     RefItem: RefItem;
     ReferenceSafetyFindings: ReferenceSafetyFindings;
@@ -20044,7 +19950,6 @@ export interface operations {
   revokeAllow: { method: "POST"; data: RevokeAllowData; response: RevokeAllowResponse };
   previewEdgeConfig: { method: "GET"; data: PreviewEdgeConfigData; response: PreviewEdgeConfigResponse };
   flushEdge: { method: "POST"; data: FlushEdgeData; response: FlushEdgeResponse };
-  checkEdgeInterfaces: { method: "POST"; data: CheckEdgeInterfacesData; response: CheckEdgeInterfacesResponse };
   getEdgeResolved: { method: "GET"; data: GetEdgeResolvedData; response: GetEdgeResolvedResponse };
   getEdgeStatus: { method: "GET"; data: GetEdgeStatusData; response: GetEdgeStatusResponse };
   updateEdge: { method: "POST"; data: UpdateEdgeData; response: UpdateEdgeResponse };

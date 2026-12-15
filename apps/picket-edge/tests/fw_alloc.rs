@@ -34,7 +34,7 @@ use picket_api::edge_config::{EdgeConfig, ProfileFirewall};
 use picket_edge::allows::AllowsStore;
 use picket_edge::clock::Clock;
 use picket_edge::conditions::Conditions;
-use picket_edge::dns::interfaces::Interfaces;
+use picket_edge::dns::interfaces::{Interfaces, Table};
 use picket_edge::dns::profiles::DeviceKey;
 use picket_edge::dns::{FwAddr, FwOutcome, FwRequest};
 use picket_edge::firewall::{FwClient, FwTuning};
@@ -98,13 +98,17 @@ impl Held {
         let h = helperkit::start();
         let dir = tempfile::tempdir().unwrap();
         let (logs, _rx) = LogProducer::new("b".into(), Arc::default());
+        let mut table = Table::default();
+        table.names.insert(2, Arc::from("br0"));
+        table.addrs.insert("192.168.1.1".parse().unwrap(), 2);
+        table.nets.push(("192.168.1.0/24".parse().unwrap(), 2));
         let c = FwClient::new(
             FwTuning {
                 socket: h.path.clone(),
                 ..FwTuning::default()
             },
             Neighbours::new(),
-            Interfaces::new(),
+            Interfaces::simulated(table),
             Conditions::new(logs.clone()),
             logs.clone(),
             Clock::fixed(true),
@@ -112,15 +116,25 @@ impl Held {
         );
         tokio::spawn(Arc::clone(&c).run_control());
         tokio::spawn(Arc::clone(&c).run_fast());
+        let assignments = picket_edge::testkit::assignments(picket_api::unifi::Assignment {
+            networks: vec![picket_api::unifi::NetworkAssignment {
+                id: "lan".into(),
+                subnets: vec!["192.168.1.1/24".into()],
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
         let cfg: EdgeConfig = serde_json::from_value(serde_json::json!({
+            "unifi": {
+                "networks": [{"network": "lan", "destination": "enforce"}],
+            },
             "firewall": {
-                "interfaces": [{"name": "br0", "mode": "enforce"}],
                 "ack_wait_ms": 2000,
             },
         }))
         .unwrap();
         c.prepare(&cfg).await.unwrap();
-        c.config_active(&cfg, &Default::default());
+        c.config_active(&cfg, &assignments);
         let client: IpAddr = "192.168.1.10".parse().unwrap();
         let s = Held {
             c,

@@ -611,7 +611,6 @@ pub fn render(model: &Model, edge_id: &str, state: &EdgeState) -> Result<Rendere
     let s = &edge.settings;
     cfg.cache = s.cache;
     cfg.firewall = picket_api::edge_config::FirewallConfig {
-        interfaces: s.firewall.interfaces.clone(),
         ack_wait_ms: s.firewall.ack_wait_ms,
     };
     cfg.unifi = s.unifi.clone();
@@ -939,7 +938,7 @@ mod tests {
     use super::*;
     use crate::config::model::*;
     use crate::config::system;
-    use picket_api::edge_config::{FwInterface, FwMode, ListenerProto, LookupAttachment, Redirect};
+    use picket_api::edge_config::{ListenerProto, LookupAttachment};
 
     fn model() -> Model {
         let mut m = Model::default();
@@ -1116,20 +1115,12 @@ mod tests {
         };
         kids.edge.block = vec!["block-common".into(), "adult".into()];
         m.profiles.insert("kids".into(), kids);
-        let mut edge = EdgeDef {
+        let edge = EdgeDef {
             id: "e-01".into(),
             name: "ucg".into(),
             key: "SHA256:x".into(),
             ..Default::default()
         };
-        edge.settings.firewall.interfaces = vec![FwInterface {
-            name: "br0".into(),
-            mode: FwMode::Enforce,
-        }];
-        edge.settings.unifi.redirect = Some(Redirect {
-            interfaces: vec!["br0".into()],
-            ipv6: true,
-        });
         m.edges.insert("e-01".into(), edge);
         m.edges.insert(
             "e-02".into(),

@@ -776,8 +776,7 @@
     "name": "e1"
    },
    "firewall": {
-    "ack_wait_ms": 20,
-    "interfaces": []
+    "ack_wait_ms": 20
    },
    "forward_zones": {},
    "lanca_root": "SHA256:4ec8432d929234bf8eece0779b61a7b909223190cf982cc7f601a89d813ba8e2",
@@ -870,9 +869,7 @@
      "upstream_group": "cloudflare"
     }
    },
-   "unifi": {
-    "redirect": null
-   },
+   "unifi": {},
    "upstream_groups": {
     "cloudflare": {
      "optimistic": true,

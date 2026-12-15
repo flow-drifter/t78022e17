@@ -55,7 +55,10 @@ async fn reconciled(c: &FwClient) {
 /// the test's entry missing.
 async fn started_with(c: &FwClient, cfg: &EdgeConfig) {
     c.prepare(cfg).await.unwrap();
-    c.config_active(cfg, &Assignments::default());
+    if !c.interfaces.available() {
+        c.interfaces.set(br0_table());
+    }
+    c.config_active(cfg, &matrix_assignments());
     assert!(until(T, || c.seeded.load(Relaxed)).await, "seeded");
     up(c).await;
     reconciled(c).await;
@@ -122,7 +125,8 @@ pub(super) fn manual() -> (Arc<FwClient>, mpsc::Receiver<Op>, tempfile::TempDir)
         AllowsStore::load(&d.path().join("allows.json"), logs),
     );
     c.set_needed(true);
-    c.view.store(Arc::new(View::of(&cfg(3000))));
+    let c_cfg = cfg(3000);
+    c.view.store(Arc::new(View::with(&c_cfg, &lan_ingress(&c_cfg))));
     c.fast_up.store(true, Relaxed);
     let rx = c.fast_rx.lock().unwrap().take().unwrap();
     (c, rx, d)
@@ -778,7 +782,7 @@ async fn before_seeding_confirmed_answers_work_once_the_fast_connection_is_up() 
         .insert(sets::PICKET4.into(), vec![k.entry(30), other.entry(30)]);
     let c = client(&f.path);
     c.prepare(&cfg(1000)).await.unwrap();
-    c.config_active(&cfg(1000), &Assignments::default());
+    activate_br0(&c, &cfg(1000));
     up(&c).await;
     assert!(!c.seeded.load(Relaxed), "the dump is still out");
     assert_eq!(
@@ -812,7 +816,7 @@ async fn before_seeding_with_the_helper_away_confirmed_answers_are_refused_witho
     f.stop();
     let c = client(&f.path);
     c.prepare(&cfg(1000)).await.unwrap();
-    c.config_active(&cfg(1000), &Assignments::default());
+    activate_br0(&c, &cfg(1000));
     let o = ensure(&c, &strict(), "4.4.5.7", 300)
         .now_or_never()
         .expect("refused without waiting");
@@ -844,7 +848,7 @@ fn table() -> Table {
     ];
     Table {
         names: names.iter().map(|(i, n)| (*i, Arc::from(*n))).collect(),
-        addrs: [("192.168.1.1", 2), ("192.168.2.1", 3)]
+        addrs: [("192.168.1.1", 2), ("192.168.2.1", 3), ("192.168.3.1", 4)]
             .iter()
             .map(|(a, i)| (a.parse().unwrap(), *i))
             .collect(),
@@ -853,14 +857,38 @@ fn table() -> Table {
     }
 }
 
+fn matrix_assignments() -> Assignments {
+    let net = |id: &str, subnet: &str| picket_api::unifi::NetworkAssignment {
+        id: id.into(),
+        subnets: vec![subnet.into()],
+        ..Default::default()
+    };
+    let all = Assignments::default();
+    all.store(Some(crate::assignment::Held {
+        lease: Default::default(),
+        assignment: Arc::new(picket_api::unifi::Assignment {
+            networks: vec![
+                net("lan", "192.168.1.1/24"),
+                net("iot", "192.168.2.1/24"),
+                net("guest", "192.168.3.1/24"),
+            ],
+            ..Default::default()
+        }),
+        paired: Default::default(),
+    }));
+    all
+}
+
 fn matrix_cfg() -> EdgeConfig {
     serde_json::from_value(serde_json::json!({
-        "firewall": {
-            "interfaces": [
-                {"name": "br0", "mode": "enforce"},
-                {"name": "br1", "mode": "monitor"},
-                {"name": "br2", "mode": "off"},
+        "unifi": {
+            "networks": [
+                {"network": "lan", "destination": "enforce"},
+                {"network": "iot", "destination": "monitor"},
+                {"network": "guest", "destination": "off"},
             ],
+        },
+        "firewall": {
             "ack_wait_ms": 30,
         },
     }))
@@ -876,7 +904,7 @@ async fn only_answers_on_a_path_the_rules_decide_must_be_confirmed() {
     let c = client(&f.path);
     c.interfaces.set(table());
     c.prepare(&matrix_cfg()).await.unwrap();
-    c.config_active(&matrix_cfg(), &Assignments::default());
+    c.config_active(&matrix_cfg(), &matrix_assignments());
     // UniFi's local networks behind br0, from the helper's last report.
     c.state.rcu(|cur| {
         let mut st = HelperState::clone(cur);
@@ -993,23 +1021,24 @@ async fn refresh_failure_preserves_known_firewall_classification_and_recovers() 
     let refused = Some(FwRefusal::HelperUnreachable);
     let withheld = Some(FwRefusal::AddressChanged);
 
-    // Before the first successful interface read, unknown-client fallback applies everywhere:
-    // with two interfaces protected, no client's entry can be placed.
+    // Before the first successful interface read, no network can be resolved to an interface yet,
+    // so the view stays unresolved and leaves the helper's rules alone.
     let never_read = client(&f.path);
     never_read.prepare(&matrix_cfg()).await.unwrap();
-    never_read.config_active(&matrix_cfg(), &Assignments::default());
+    never_read.config_active(&matrix_cfg(), &matrix_assignments());
+    assert!(never_read.view().unresolved);
     assert_eq!(
         ensure_from(&never_read, "192.168.2.10", &strict(), "8.8.0.2", 300)
             .await
             .refusal,
-        withheld
+        None
     );
 
     // After a successful read, populate local_dst for br0 and simulate a failed refresh.
     let c = client(&f.path);
     c.interfaces.set(table());
     c.prepare(&matrix_cfg()).await.unwrap();
-    c.config_active(&matrix_cfg(), &Assignments::default());
+    c.config_active(&matrix_cfg(), &matrix_assignments());
     c.state.rcu(|cur| {
         let mut st = HelperState::clone(cur);
         st.local_dst = LocalNets::of(&[LocalDst {

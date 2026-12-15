@@ -143,10 +143,6 @@ export function mockApi(routes: Route[] = []) {
       const edges = [...new Set(((body as { edges?: string[] } | null)?.edges ?? []).filter((e) => typeof e === "string"))].sort();
       return respond(200, { edges: edges.map((edge) => ({ edge, name: null, state: "unknown", inventory: "never", problems: [] })) });
     }
-    if (req.method === "POST" && /^\/edges\/[^/]+\/interface-checks$/.test(path)) {
-      const names = (body as { names: string[] }).names;
-      return respond(200, { inventory: "never", names: Object.fromEntries(names.map((n) => [n, "unknown"])) });
-    }
     // What needs a person (web/attention.rs), for a core that serves no route of its own for it:
     // nothing on its way to an alert, and the open alerts served here counted exactly.
     if (req.method === "GET" && path === "/attention") {
@@ -252,9 +248,9 @@ export function alertsRoute(alerts: readonly object[] | (() => readonly object[]
   };
 }
 
-/** The calls that change something: exclude GETs, the read-only listener and interface checks, and a draft's view (#12, #70: a lookup provider's, an upstream's, a group's, a feed provider's, a feed's). */
+/** The calls that change something: exclude GETs, the read-only listener checks, and a draft's view (#12, #70: a lookup provider's, an upstream's, a group's, a feed provider's, a feed's). */
 export function mutations(calls: Call[]) {
-  return calls.filter((c) => c.method !== "GET" && !(c.method === "POST" && (c.path === "/listener-checks" || c.path === "/feed-drafts/resolve" || c.path === "/profile-drafts/resolve" || c.path === "/edge-drafts/resolve" || /^\/(lookup|download)-modules\/[^/]+\/resolve$/.test(c.path) || /^\/upstream(-group)?-drafts\/resolve$/.test(c.path) || /^\/edges\/[^/]+\/interface-checks$/.test(c.path))));
+  return calls.filter((c) => c.method !== "GET" && !(c.method === "POST" && (c.path === "/listener-checks" || c.path === "/feed-drafts/resolve" || c.path === "/profile-drafts/resolve" || c.path === "/edge-drafts/resolve" || /^\/(lookup|download)-modules\/[^/]+\/resolve$/.test(c.path) || /^\/upstream(-group)?-drafts\/resolve$/.test(c.path))));
 }
 
 /**

@@ -29,9 +29,8 @@ import { IdField, idProblem, useNameAndId } from "@/features/network/id-field";
 import { useReadAgainWhenSilent, useRecheckOnInventoryChange } from "@/features/network/freshness";
 import { AddressChoices, InterfacePicker } from "@/features/network/interface-picker";
 import { inventoryOf, isInterfaceName } from "@/features/network/inventory";
-import { consumersFrom, listenerUsers } from "@/features/network/references";
 import { UnitInput, rangeText, wholeNumber } from "@/features/network/unit-input";
-import { UsedBy, useDelete } from "@/features/network/used-by";
+import { useDelete } from "@/features/network/used-by";
 import { checkDraftOnEdge, type CheckLine, type CoreFit, type EdgeCheck } from "./checks";
 import { ListenerOnEdges, useListenerOnEdges } from "./on-edges";
 import { LISTENERS_FOLLOW, listenerFollowKey, type NewListenerSearch } from "./search";
@@ -455,13 +454,13 @@ function ListenerForm({ saved, startEdge, onSaved, onDeleted }: { saved?: Listen
   useRecheckOnInventoryChange(v.edges, statuses.statuses);
   useReadAgainWhenSilent(v.edges.map((e) => statuses.statuses.get(e)));
   // Names the configuration already uses: offered while typing, and not a report from any edge.
-  const known = [...new Set([...others.flatMap((l) => l.interfaces ?? []), ...edges.flatMap((e) => (e.firewall?.interfaces ?? []).map((i) => i.name ?? ""))].filter(Boolean))];
-  const users = consumersFrom([listeners, edgeList], () => (saved ? listenerUsers(saved, others, edges) : []));
+  const known = [...new Set(others.flatMap((l) => l.interfaces ?? []).filter(Boolean))];
   const assigned = edges.filter((e) => (saved?.edges ?? []).includes(e.id ?? "")).map((e) => e.name || e.id);
   const del = useDelete({
     what: "listener",
     name: saved?.name || saved?.id || "",
-    consumers: users,
+    // No other configuration entity references a listener by id.
+    consumers: { state: "known", items: [] },
     effect:
       assigned.length > 0
         ? `It runs on ${assigned.join(", ")}. Devices that send their queries to ${saved?.bind} get no answers from it once ${assigned.length === 1 ? "that edge applies" : "those edges apply"} the change.`
@@ -736,11 +735,8 @@ export function ListenerPage() {
   const { listenerId = "" } = useParams({ strict: false });
   const navigate = useNavigate();
   const listener = useEntity("listeners", listenerId);
-  const listeners = useEntities("listeners");
-  const edges = useEdges();
   const l = listener.data;
   const on = useListenerOnEdges(l, listenerFollowKey(listenerId));
-  const users = consumersFrom([listener, listeners, edges], () => (l ? listenerUsers(l, listeners.data ?? [], edges.data ?? []) : []));
   return (
     <div className="space-y-4">
       <PageHeader
@@ -775,11 +771,6 @@ export function ListenerPage() {
           <Panel title="How devices use it">
             <Usage l={l} />
           </Panel>
-          {users.state === "known" && users.items.length > 0 && (
-            <Panel title="What depends on it" description="It cannot be deleted while these point at it.">
-              <UsedBy label="What depends on this listener" consumers={users} none="" />
-            </Panel>
-          )}
         </>
       )}
       <QueryView query={listener} what="The listener" rows={8}>

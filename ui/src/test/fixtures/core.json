@@ -878,8 +878,7 @@
     },
     "created_at": "2026-11-23T10:40:16.325971Z",
     "firewall": {
-     "ack_wait_ms": 20,
-     "interfaces": []
+     "ack_wait_ms": 20
     },
     "id": "e-cacc845b",
     "key": "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
@@ -905,9 +904,7 @@
      "last_seen": null,
      "online": false
     },
-    "unifi": {
-     "redirect": null
-    },
+    "unifi": {},
     "verdict_budget_mib": 16
    }
   ],
@@ -924,8 +921,7 @@
   },
   "created_at": "2026-11-23T10:40:16.325971Z",
   "firewall": {
-   "ack_wait_ms": 20,
-   "interfaces": []
+   "ack_wait_ms": 20
   },
   "id": "e-cacc845b",
   "key": "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
@@ -951,9 +947,7 @@
    "last_seen": null,
    "online": false
   },
-  "unifi": {
-   "redirect": null
-  },
+  "unifi": {},
   "verdict_budget_mib": 16
  },
  "/edges/e-cacc845b/config": {
@@ -972,8 +966,7 @@
     "name": "gw <img src=x onerror=alert(1)>"
    },
    "firewall": {
-    "ack_wait_ms": 20,
-    "interfaces": []
+    "ack_wait_ms": 20
    },
    "forward_zones": {},
    "limits": {
@@ -1050,9 +1043,7 @@
      "upstream_group": "cloudflare"
     }
    },
-   "unifi": {
-    "redirect": null
-   },
+   "unifi": {},
    "upstream_groups": {
     "cloudflare": {
      "optimistic": true,

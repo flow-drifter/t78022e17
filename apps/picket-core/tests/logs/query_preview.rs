@@ -5,7 +5,7 @@ mod pipeline;
 use crate::common;
 use common::bundles::{get, load, manual_feed, put_entity, ui};
 use common::edge::FakeEdge;
-use common::unifi::{CHILD, CLIENT, assign, bind};
+use common::unifi::{CHILD, CLIENT, assign, bind, generation, send_ui};
 use common::{Core, FileSave};
 use picket_core::clock::ManualTime;
 use picket_lookup::testkit::ScriptedModule;
@@ -70,6 +70,24 @@ fn profile() -> Value {
 }
 fn body(edge: &FakeEdge, name: &str) -> Value {
     json!({"edge":edge.id,"device":"192.0.2.20","name":name,"qtype":"A","policy":"serving"})
+}
+
+/// Turns destination Enforce on for `edge`'s `lan` network and waits for it to publish.
+async fn enforce_lan(c: &Core, edge: &FakeEdge) {
+    let g = generation(c, edge).await;
+    let (st, v) = send_ui(
+        c,
+        Method::PUT,
+        "/unifi/network-policies",
+        Some(json!({
+            "edge": edge.id,
+            "generation": g,
+            "policy": {"network": "lan", "destination": "enforce"}
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    common::settled(c).await;
 }
 /// Writes straight to the store, around validation, then waits for the publisher's render: data
 /// past what an edge runs, which saves refuse (decision record 0130) but an edge may still be
@@ -381,10 +399,7 @@ async fn preview_has_no_provider_upstream_grant_log_metrics_or_config_side_effec
         serde_json::to_value(&c.state.config.model().await.unwrap().profiles["preview-profile"]).unwrap();
     p["upstream_group"] = json!("preview-upstream-group");
     put_entity(&c, "profiles", "preview-profile", p).await;
-    let mut ed = serde_json::to_value(&c.state.config.model().await.unwrap().edges[&edge.id]).unwrap();
-    ed["firewall"] = json!({"interfaces":[{"name":"lan0","mode":"enforce"}]});
-    put_entity(&c, "edges", &edge.id, ed).await;
-    common::settled(&c).await;
+    enforce_lan(&c, &edge).await;
     let snapshot = |c: &Core| {
         let state = c.state.clone();
         async move {
@@ -620,9 +635,9 @@ async fn managed_children_and_any_follow_the_edges_early_paths() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn samples_use_each_edges_rrset_limit_and_rewrites_grant_only_served_types() {
     let (c, edge) = setup().await;
+    enforce_lan(&c, &edge).await;
     let mut ed = serde_json::to_value(&c.state.config.model().await.unwrap().edges[&edge.id]).unwrap();
     ed["limits"] = json!({"max_rrset_records":1});
-    ed["firewall"] = json!({"interfaces":[{"name":"lan0","mode":"enforce"}]});
     put_entity(&c, "edges", &edge.id, ed.clone()).await;
     common::settled(&c).await;
     let mut b = body(&edge, "clean.preview.demo");
@@ -878,9 +893,7 @@ async fn explanation_caps_preserve_decisions_and_proposed_reads_stop_at_the_work
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn rewrite_hints_grant_only_valid_encoded_records_of_the_query_type() {
     let (c, edge) = setup().await;
-    let mut ed = serde_json::to_value(&c.state.config.model().await.unwrap().edges[&edge.id]).unwrap();
-    ed["firewall"] = json!({"interfaces":[{"name":"lan0","mode":"enforce"}]});
-    put_entity(&c, "edges", &edge.id, ed).await;
+    enforce_lan(&c, &edge).await;
     save(&c, "||hints.preview.demo^$dnsrewrite=NOERROR;HTTPS;1 . alpn=h2 ipv4hint=192.0.2.71 ipv6hint=2001:db8::71\n||hints.preview.demo^$dnsrewrite=NOERROR;SVCB;1 . ipv4hint=192.0.2.73\n||bad-hints.preview.demo^$dnsrewrite=NOERROR;HTTPS;1 . ipv4hint=192.0.2.74 port=invalid\n||alias-hints.preview.demo^$dnsrewrite=NOERROR;HTTPS;0 alias.example ipv4hint=192.0.2.75\n").await;
     for (name, qt, expected, records) in [
         (
@@ -1003,10 +1016,7 @@ async fn sample_grants_use_the_first_scrubbed_duplicate_ttl() {
     p["ttl"] = json!({"min":0,"max":3600});
     p["firewall"] = json!({"add_entries":true,"grace_s":7,"confirm_before_answer":false});
     put_entity(&c, "profiles", "preview-profile", p).await;
-    let mut ed = serde_json::to_value(&c.state.config.model().await.unwrap().edges[&edge.id]).unwrap();
-    ed["firewall"] = json!({"interfaces":[{"name":"lan0","mode":"enforce"}]});
-    put_entity(&c, "edges", &edge.id, ed).await;
-    common::settled(&c).await;
+    enforce_lan(&c, &edge).await;
     for (qt, ip) in [("A", "192.0.2.90"), ("AAAA", "2001:db8::90")] {
         for (first, duplicate) in [(60, 600), (600, 60)] {
             let mut b = body(&edge, "clean.preview.demo");

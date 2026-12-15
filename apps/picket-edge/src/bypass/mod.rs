@@ -3872,9 +3872,8 @@ pub(crate) mod tests {
         use std::collections::BTreeMap;
 
         use picket_api::duration::DurationStr;
-        use picket_api::edge_config::{
-            EdgeConfig, FirewallConfig, FwInterface, FwMode, Profile, TemporaryAllows,
-        };
+        use picket_api::edge_config::{EdgeConfig, FwMode, Profile, TemporaryAllows};
+        use picket_api::unifi_nat::NetworkPolicy;
 
         let mut profiles = BTreeMap::new();
         profiles.insert(
@@ -3897,18 +3896,15 @@ pub(crate) mod tests {
                     generation: crate::testkit::GENERATION.into(),
                     ..Default::default()
                 }),
-                ..Default::default()
-            },
-            firewall: FirewallConfig {
-                interfaces: if enforce_br0 {
-                    vec![FwInterface {
-                        name: "br0".into(),
-                        mode: FwMode::Enforce,
+                networks: if enforce_br0 {
+                    vec![NetworkPolicy {
+                        network: crate::testkit::NETWORK.into(),
+                        destination: FwMode::Enforce,
+                        ..Default::default()
                     }]
                 } else {
                     vec![]
                 },
-                ..Default::default()
             },
             ..Default::default()
         }
@@ -4069,6 +4065,11 @@ pub(crate) mod tests {
         tbl.addrs.insert(own4, 2);
         tbl.nets.push((ipnet::IpNet::new(own4, 24).unwrap().trunc(), 2));
         tbl
+    }
+
+    fn br0_ingress(edge: &Edge, cfg: &picket_api::edge_config::EdgeConfig) -> crate::network_dns::Ingress {
+        let held = edge.assignment.held();
+        crate::network_dns::ingress(cfg, held.as_ref().map(|h| h.assignment.as_ref()), &br0_table())
     }
 
     /// A change whose source address moved to another device while it waited for its turn is
@@ -4339,7 +4340,7 @@ pub(crate) mod tests {
         let (_dir, edge, bypass, rt_on) = build_offline_test_edge(&cfg);
         let mut backend = edge
             .fw
-            .enable_manual_backend_for_test(&cfg)
+            .enable_manual_backend_for_test(&cfg, &br0_ingress(&edge, &cfg))
             .expect("manual backend available");
 
         let mac1 = crate::neighbours::parse_mac("aa:bb:cc:dd:ee:01").unwrap();
@@ -4686,7 +4687,7 @@ pub(crate) mod tests {
         let (_dir, edge, bypass, _rt_on) = build_offline_test_edge(&cfg);
         let mut backend = edge
             .fw
-            .enable_manual_backend_for_test(&cfg)
+            .enable_manual_backend_for_test(&cfg, &br0_ingress(&edge, &cfg))
             .expect("manual backend available");
 
         let mac1 = crate::neighbours::parse_mac("aa:bb:cc:dd:ee:01").unwrap();
@@ -4989,7 +4990,7 @@ pub(crate) mod tests {
             let (_dir, edge, bypass, _rt_on) = build_offline_test_edge(&cfg);
             let mut backend = edge
                 .fw
-                .enable_manual_backend_for_test(&cfg)
+                .enable_manual_backend_for_test(&cfg, &br0_ingress(&edge, &cfg))
                 .expect("manual backend available");
 
             let mac1 = crate::neighbours::parse_mac("aa:bb:cc:dd:ee:01").unwrap();
@@ -5122,7 +5123,7 @@ pub(crate) mod tests {
         let (_dir, edge, bypass, _rt_on) = build_offline_test_edge(&cfg);
         let mut backend = edge
             .fw
-            .enable_manual_backend_for_test(&cfg)
+            .enable_manual_backend_for_test(&cfg, &br0_ingress(&edge, &cfg))
             .expect("manual backend available");
 
         let mac1 = crate::neighbours::parse_mac("aa:bb:cc:dd:ee:01").unwrap();
@@ -5410,7 +5411,7 @@ pub(crate) mod tests {
             let (_dir, edge, bypass, rt_on) = build_offline_test_edge(&cfg);
             let mut backend = edge
                 .fw
-                .enable_manual_backend_for_test(&cfg)
+                .enable_manual_backend_for_test(&cfg, &br0_ingress(&edge, &cfg))
                 .expect("manual backend available");
 
             // Start with inactive policy (`dns: None`) and unloaded interface inventory, matching
@@ -5616,7 +5617,7 @@ pub(crate) mod tests {
             let (_dir, edge, bypass, rt_short) = build_offline_test_edge(&cfg_short);
             let mut backend = edge
                 .fw
-                .enable_manual_backend_for_test(&cfg_short)
+                .enable_manual_backend_for_test(&cfg_short, &br0_ingress(&edge, &cfg_short))
                 .expect("manual backend available");
             edge.active.store(Arc::new(ActiveState::default()));
 
@@ -5722,7 +5723,7 @@ pub(crate) mod tests {
             let (_dir, edge, bypass, rt_off) = build_offline_test_edge(&cfg_off);
             let mut backend = edge
                 .fw
-                .enable_manual_backend_for_test(&cfg_off)
+                .enable_manual_backend_for_test(&cfg_off, &br0_ingress(&edge, &cfg_off))
                 .expect("manual backend available");
             edge.active.store(Arc::new(ActiveState::default()));
             edge.neighbours.replace(&[(src1, mac1), (src_kept, mac1)]);
@@ -5786,7 +5787,7 @@ pub(crate) mod tests {
             let (_dir, edge, bypass, rt_on) = build_offline_test_edge(&cfg);
             let mut backend = edge
                 .fw
-                .enable_manual_backend_for_test(&cfg)
+                .enable_manual_backend_for_test(&cfg, &br0_ingress(&edge, &cfg))
                 .expect("manual backend available");
             edge.active.store(Arc::new(ActiveState::default()));
             edge.neighbours.replace(&[(src1, mac1), (src_kept, mac1)]);
@@ -6035,7 +6036,7 @@ pub(crate) mod tests {
             let (dir, edge, bypass, _rt_on) = build_offline_test_edge(&cfg);
             let mut backend = edge
                 .fw
-                .enable_manual_backend_for_test(&cfg)
+                .enable_manual_backend_for_test(&cfg, &br0_ingress(&edge, &cfg))
                 .expect("manual backend available");
             edge.dns.interfaces.set_with_local_uncertainty(br0_table(), false);
             edge.neighbours
@@ -6139,7 +6140,7 @@ pub(crate) mod tests {
         let (dir, edge, bypass, _rt_on) = build_offline_test_edge(&cfg);
         let mut backend = edge
             .fw
-            .enable_manual_backend_for_test(&cfg)
+            .enable_manual_backend_for_test(&cfg, &br0_ingress(&edge, &cfg))
             .expect("manual backend available");
         edge.dns.interfaces.set_with_local_uncertainty(br0_table(), false);
         edge.neighbours
@@ -6311,7 +6312,7 @@ pub(crate) mod tests {
         let (_dir, edge, bypass, _rt_on) = build_offline_test_edge(&cfg);
         let mut backend = edge
             .fw
-            .enable_manual_backend_for_test(&cfg)
+            .enable_manual_backend_for_test(&cfg, &br0_ingress(&edge, &cfg))
             .expect("manual backend available");
         edge.dns.interfaces.set_with_local_uncertainty(br0_table(), false);
         edge.neighbours
@@ -6402,7 +6403,7 @@ pub(crate) mod tests {
         let (_dir, edge, bypass, rt_short) = build_offline_test_edge(&cfg_short);
         let mut backend = edge
             .fw
-            .enable_manual_backend_for_test(&cfg_short)
+            .enable_manual_backend_for_test(&cfg_short, &br0_ingress(&edge, &cfg_short))
             .expect("manual backend available");
         edge.active.store(Arc::new(ActiveState::default()));
         edge.neighbours
@@ -6529,7 +6530,7 @@ pub(crate) mod tests {
         let (_dir, edge, bypass, rt_off) = build_offline_test_edge(&cfg_off);
         let mut backend = edge
             .fw
-            .enable_manual_backend_for_test(&cfg_off)
+            .enable_manual_backend_for_test(&cfg_off, &br0_ingress(&edge, &cfg_off))
             .expect("manual backend available");
         edge.active.store(Arc::new(ActiveState::default()));
         edge.neighbours.replace_on(&on_br0(&[(src1, mac1)]));
@@ -6609,7 +6610,7 @@ pub(crate) mod tests {
             let (_dir, edge, bypass, rt_short) = build_offline_test_edge(&cfg_short);
             let mut backend = edge
                 .fw
-                .enable_manual_backend_for_test(&cfg_short)
+                .enable_manual_backend_for_test(&cfg_short, &br0_ingress(&edge, &cfg_short))
                 .expect("manual backend available");
             edge.active.store(Arc::new(ActiveState::default()));
             edge.neighbours.replace(&[(src1, mac1), (src_new, mac1)]);
@@ -6735,7 +6736,7 @@ pub(crate) mod tests {
             let (_dir, edge, bypass, _rt_on) = build_offline_test_edge(&cfg);
             let mut backend = edge
                 .fw
-                .enable_manual_backend_for_test(&cfg)
+                .enable_manual_backend_for_test(&cfg, &br0_ingress(&edge, &cfg))
                 .expect("manual backend available");
             edge.active.store(Arc::new(ActiveState::default()));
             edge.neighbours
@@ -6940,7 +6941,7 @@ pub(crate) mod tests {
             let (_dir, edge, bypass, rt_on) = build_offline_test_edge(&cfg);
             let mut backend = edge
                 .fw
-                .enable_manual_backend_for_test(&cfg)
+                .enable_manual_backend_for_test(&cfg, &br0_ingress(&edge, &cfg))
                 .expect("manual backend available");
             edge.active.store(Arc::new(ActiveState::default()));
             edge.neighbours.replace(&[(src1, mac1), (src_a, mac1)]);
@@ -7077,7 +7078,7 @@ pub(crate) mod tests {
             let (_dir, edge, bypass, _rt_on) = build_offline_test_edge(&cfg);
             let mut backend = edge
                 .fw
-                .enable_manual_backend_for_test(&cfg)
+                .enable_manual_backend_for_test(&cfg, &br0_ingress(&edge, &cfg))
                 .expect("manual backend available");
             edge.dns.interfaces.set_with_local_uncertainty(br0_table(), false);
             edge.neighbours
@@ -7188,7 +7189,7 @@ pub(crate) mod tests {
             let (_dir, edge, bypass, _rt_on) = build_offline_test_edge(&cfg);
             let mut backend = edge
                 .fw
-                .enable_manual_backend_for_test(&cfg)
+                .enable_manual_backend_for_test(&cfg, &br0_ingress(&edge, &cfg))
                 .expect("manual backend available");
             edge.dns.interfaces.set_with_local_uncertainty(br0_table(), false);
             edge.neighbours
@@ -7259,7 +7260,7 @@ pub(crate) mod tests {
             let (_dir, edge, bypass, _rt_on) = build_offline_test_edge(&cfg);
             let mut backend = edge
                 .fw
-                .enable_manual_backend_for_test(&cfg)
+                .enable_manual_backend_for_test(&cfg, &br0_ingress(&edge, &cfg))
                 .expect("manual backend available");
             edge.dns.interfaces.set_with_local_uncertainty(br0_table(), false);
             edge.neighbours
@@ -7326,7 +7327,7 @@ pub(crate) mod tests {
             let (_dir, edge, bypass, _rt_on) = build_offline_test_edge(&cfg);
             let mut backend = edge
                 .fw
-                .enable_manual_backend_for_test(&cfg)
+                .enable_manual_backend_for_test(&cfg, &br0_ingress(&edge, &cfg))
                 .expect("manual backend available");
             edge.dns.interfaces.set_with_local_uncertainty(br0_table(), false);
             edge.neighbours
@@ -7380,7 +7381,7 @@ pub(crate) mod tests {
             let (_dir, edge, bypass, _rt_on) = build_offline_test_edge(&cfg);
             let mut backend = edge
                 .fw
-                .enable_manual_backend_for_test(&cfg)
+                .enable_manual_backend_for_test(&cfg, &br0_ingress(&edge, &cfg))
                 .expect("manual backend available");
             edge.dns.interfaces.set_with_local_uncertainty(br0_table(), false);
             edge.neighbours
@@ -7439,7 +7440,7 @@ pub(crate) mod tests {
             let (_dir, edge, bypass, _rt_on) = build_offline_test_edge(&cfg);
             let mut backend = edge
                 .fw
-                .enable_manual_backend_for_test(&cfg)
+                .enable_manual_backend_for_test(&cfg, &br0_ingress(&edge, &cfg))
                 .expect("manual backend available");
             edge.dns.interfaces.set_with_local_uncertainty(br0_table(), false);
             edge.neighbours
@@ -7481,7 +7482,7 @@ pub(crate) mod tests {
             let (_dir, edge, bypass, _rt_on) = build_offline_test_edge(&cfg);
             let mut backend = edge
                 .fw
-                .enable_manual_backend_for_test(&cfg)
+                .enable_manual_backend_for_test(&cfg, &br0_ingress(&edge, &cfg))
                 .expect("manual backend available");
             edge.dns.interfaces.set_with_local_uncertainty(br0_table(), false);
             edge.neighbours
@@ -7595,7 +7596,7 @@ pub(crate) mod tests {
             let (_dir, edge, bypass, rt_on) = build_offline_test_edge(&cfg);
             let mut backend = edge
                 .fw
-                .enable_manual_backend_for_test(&cfg)
+                .enable_manual_backend_for_test(&cfg, &br0_ingress(&edge, &cfg))
                 .expect("manual backend available");
             edge.dns.interfaces.set_with_local_uncertainty(br0_table(), false);
             edge.neighbours.replace_on(&on_br0(&[(src1, mac1)]));
@@ -7665,7 +7666,7 @@ pub(crate) mod tests {
             let (_dir, edge, bypass, rt_on) = build_offline_test_edge(&cfg);
             let mut backend = edge
                 .fw
-                .enable_manual_backend_for_test(&cfg)
+                .enable_manual_backend_for_test(&cfg, &br0_ingress(&edge, &cfg))
                 .expect("manual backend available");
             edge.dns.interfaces.set_with_local_uncertainty(br0_table(), false);
             edge.neighbours.replace_on(&on_br0(&[(src1, mac1)]));
@@ -7755,7 +7756,7 @@ pub(crate) mod tests {
             let (_dir, edge, bypass, rt_on) = build_offline_test_edge(&cfg);
             let mut backend = edge
                 .fw
-                .enable_manual_backend_for_test(&cfg)
+                .enable_manual_backend_for_test(&cfg, &br0_ingress(&edge, &cfg))
                 .expect("manual backend available");
             edge.dns.interfaces.set_with_local_uncertainty(br0_table(), false);
             edge.neighbours.replace_on(&on_br0(&[(src1, mac1)]));
@@ -7830,7 +7831,7 @@ pub(crate) mod tests {
             let (_dir, edge, bypass, rt_on) = build_offline_test_edge(&cfg);
             let mut backend = edge
                 .fw
-                .enable_manual_backend_for_test(&cfg)
+                .enable_manual_backend_for_test(&cfg, &br0_ingress(&edge, &cfg))
                 .expect("manual backend available");
             edge.dns.interfaces.set_with_local_uncertainty(br0_table(), false);
             edge.neighbours.replace_on(&on_br0(&[(src1, mac1)]));
@@ -7960,7 +7961,7 @@ pub(crate) mod tests {
         let (_dir, edge, bypass, rt_on) = build_offline_test_edge(&cfg);
         let mut backend = edge
             .fw
-            .enable_manual_backend_for_test(&cfg)
+            .enable_manual_backend_for_test(&cfg, &br0_ingress(&edge, &cfg))
             .expect("manual backend available");
         edge.dns.interfaces.set_with_local_uncertainty(br0_table(), false);
         edge.neighbours.replace_on(&on_br0(&[(src1, mac1)]));
@@ -8062,7 +8063,7 @@ pub(crate) mod tests {
         let (_dir, edge, bypass, rt_on) = build_offline_test_edge(&cfg);
         let mut backend = edge
             .fw
-            .enable_manual_backend_for_test(&cfg)
+            .enable_manual_backend_for_test(&cfg, &br0_ingress(&edge, &cfg))
             .expect("manual backend available");
         edge.dns.interfaces.set_with_local_uncertainty(br0_table(), false);
         edge.neighbours.replace_on(&on_br0(&[(src1, mac1)]));
@@ -8167,7 +8168,7 @@ pub(crate) mod tests {
             let (_dir, edge, bypass, rt_on) = build_offline_test_edge(&cfg);
             let mut backend = edge
                 .fw
-                .enable_manual_backend_for_test(&cfg)
+                .enable_manual_backend_for_test(&cfg, &br0_ingress(&edge, &cfg))
                 .expect("manual backend available");
             edge.dns.interfaces.set_with_local_uncertainty(br0_table(), false);
             edge.neighbours.replace_on(&on_br0(&[(src1, mac1)]));
@@ -8222,7 +8223,7 @@ pub(crate) mod tests {
             let (_dir, edge, bypass, rt_on) = build_offline_test_edge(&cfg);
             let mut backend = edge
                 .fw
-                .enable_manual_backend_for_test(&cfg)
+                .enable_manual_backend_for_test(&cfg, &br0_ingress(&edge, &cfg))
                 .expect("manual backend available");
             edge.dns.interfaces.set_with_local_uncertainty(br0_table(), false);
             edge.neighbours.replace_on(&on_br0(&[(src1, mac1)]));
@@ -8306,7 +8307,7 @@ pub(crate) mod tests {
             bypass.timeout_retry_base_ms.store(20, Ordering::SeqCst);
             let mut backend = edge
                 .fw
-                .enable_manual_backend_for_test(&cfg)
+                .enable_manual_backend_for_test(&cfg, &br0_ingress(&edge, &cfg))
                 .expect("manual backend available");
             edge.dns.interfaces.mark_unavailable();
             edge.neighbours.replace(&[(src1, mac1), (src_new, mac1)]);
@@ -8376,7 +8377,7 @@ pub(crate) mod tests {
             bypass.timeout_retry_base_ms.store(10, Ordering::SeqCst);
             let mut backend = edge
                 .fw
-                .enable_manual_backend_for_test(&cfg)
+                .enable_manual_backend_for_test(&cfg, &br0_ingress(&edge, &cfg))
                 .expect("manual backend available");
             edge.dns.interfaces.mark_unavailable();
             edge.neighbours.replace(&[(src1, mac1), (src_new, mac1)]);
@@ -8450,7 +8451,7 @@ pub(crate) mod tests {
         );
         let mut backend = edge
             .fw
-            .enable_manual_backend_for_test(&cfg)
+            .enable_manual_backend_for_test(&cfg, &br0_ingress(&edge, &cfg))
             .expect("manual backend available");
         edge.dns.interfaces.set_with_local_uncertainty(br0_table(), false);
         edge.neighbours
@@ -8535,7 +8536,7 @@ pub(crate) mod tests {
         );
         let mut backend = edge
             .fw
-            .enable_manual_backend_for_test(&cfg)
+            .enable_manual_backend_for_test(&cfg, &br0_ingress(&edge, &cfg))
             .expect("manual backend available");
         edge.dns.interfaces.set_with_local_uncertainty(br0_table(), false);
         edge.neighbours.replace_on(&on_br0(&[(src, mac), (src_new, mac)]));
@@ -8628,7 +8629,7 @@ pub(crate) mod tests {
             let (_dir, edge, bypass, _rt_on) = build_offline_test_edge(&cfg);
             let mut backend = edge
                 .fw
-                .enable_manual_backend_for_test(&cfg)
+                .enable_manual_backend_for_test(&cfg, &br0_ingress(&edge, &cfg))
                 .expect("manual backend available");
             edge.dns.interfaces.set_with_local_uncertainty(br0_table(), false);
             edge.neighbours
@@ -8737,7 +8738,7 @@ pub(crate) mod tests {
             let (_dir, edge, bypass, rt_on) = build_offline_test_edge(&cfg);
             let mut backend = edge
                 .fw
-                .enable_manual_backend_for_test(&cfg)
+                .enable_manual_backend_for_test(&cfg, &br0_ingress(&edge, &cfg))
                 .expect("manual backend available");
             edge.dns.interfaces.set_with_local_uncertainty(br0_table(), false);
             edge.neighbours.replace_on(&on_br0(&[(src1, mac1)]));
@@ -8878,7 +8879,7 @@ pub(crate) mod tests {
         let (_dir, edge, bypass, rt_on) = build_offline_test_edge(&cfg);
         let mut backend = edge
             .fw
-            .enable_manual_backend_for_test(&cfg)
+            .enable_manual_backend_for_test(&cfg, &br0_ingress(&edge, &cfg))
             .expect("manual backend available");
         edge.dns.interfaces.set_with_local_uncertainty(br0_table(), false);
         edge.neighbours.replace_on(&on_br0(&[(src1, mac1)]));
@@ -8964,7 +8965,7 @@ pub(crate) mod tests {
         let (_dir, edge, bypass, rt_on) = build_offline_test_edge(&cfg);
         let mut backend = edge
             .fw
-            .enable_manual_backend_for_test(&cfg)
+            .enable_manual_backend_for_test(&cfg, &br0_ingress(&edge, &cfg))
             .expect("manual backend available");
         edge.dns.interfaces.set_with_local_uncertainty(br0_table(), false);
         edge.neighbours.replace_on(&on_br0(&[(src1, mac1)]));

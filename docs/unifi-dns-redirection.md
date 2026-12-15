@@ -7,10 +7,9 @@ IPv6 DNS defaults to rejection.
 | --- | --- | --- |
 | `redirect` | `off`, `check`, `manage` | `check` proves coverage on the gateway and reads the controller's NAT rules without writing. `manage` also keeps Picket's own port-53 DNAT rule per family in UniFi. |
 | `ipv6` | `reject`, `redirect` | With `reject`, the helper rejects IPv6 DNS on the network. With `redirect`, IPv6 DNS needs its own rule and an IPv6 gateway address on the network. |
-| `destination` | `off`, `monitor`, `enforce` | As for firewall interfaces. Enforce opens destinations only above a verified UniFi block. |
+| `destination` | `off`, `monitor`, `enforce` | Monitor counts misses without opening destinations; Enforce opens destinations only above a verified UniFi block. |
 
-A non-empty list replaces `firewall.interfaces` and `unifi.redirect` on that edge. Core refuses
-both at once. An edge sets at most 64 network policies; each redirected family is one NAT
+An edge sets at most 64 network policies; each redirected family is one NAT
 intent in that edge's own manifest.
 
 ## Before enabling a network

@@ -2171,9 +2171,15 @@ async fn the_firewall_changes_only_when_the_config_goes_live() {
     let b1 = build_bundle("b", &["||one.example^"], None);
     let id1 = publish(&core, &b1.head, &b1.blobs);
     let mut c1 = config(&up, json!({"b": id1}));
-    c1["firewall"] = json!({"interfaces": [{"name": "br0", "mode": "enforce"}], "ack_wait_ms": 1000});
+    c1["unifi"] = json!({"networks": [{"network": picket_edge::testkit::NETWORK, "destination": "enforce"}]});
+    c1["firewall"] = json!({"ack_wait_ms": 1000});
     let cfg1 = core.set_config(&c1);
     let mut t = tuning(&d, true);
+    // Name the simulated LAN link `br0`, which the helper's UniFi filter fixture routes into
+    // `UBIOS_LAN_WAN_USER`.
+    t.interfaces = Some(picket_edge::dns::interfaces::Interfaces::simulated(
+        picket_edge::testkit::link_table("br0"),
+    ));
     t.firewall.socket = h.path.clone();
     t.firewall.seed_wait = Duration::from_millis(500);
     let r = start(&d, t).await;

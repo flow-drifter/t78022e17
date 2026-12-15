@@ -64,8 +64,8 @@ fn ok_upstream() -> impl Fn(&Msg, &[u8]) -> Act + Send + Sync + 'static {
     }
 }
 
-fn config(up: &FakeUpstream, head: &str, bypass: Value, firewall: Value) -> Value {
-    json!({
+fn config(up: &FakeUpstream, head: &str, bypass: Value, enforce_ack_ms: Option<u32>) -> Value {
+    let mut cfg = json!({
         "edge": {"id": "e-01", "name": "test-edge"},
         "listeners": [
             {"id": "lan-dns", "proto": "dns", "bind": "127.0.0.1:0"},
@@ -77,9 +77,14 @@ fn config(up: &FakeUpstream, head: &str, bypass: Value, firewall: Value) -> Valu
         "upstreams": {"up1": plain_upstream(up, "udp")},
         "upstream_groups": {"g": {"upstreams": ["up1"], "strategy": "failover"}},
         "bundles": {"b": head},
-        "firewall": firewall,
         "logging": {"spool_after_s": 1},
-    })
+    });
+    if let Some(ack_wait_ms) = enforce_ack_ms {
+        cfg["unifi"] =
+            json!({"networks": [{"network": picket_edge::testkit::NETWORK, "destination": "enforce"}]});
+        cfg["firewall"] = json!({"ack_wait_ms": ack_wait_ms});
+    }
+    cfg
 }
 
 struct Env {
@@ -91,7 +96,7 @@ struct Env {
     _d: Dirs,
 }
 
-async fn env(bypass: Value, firewall: Value, socket: Option<PathBuf>) -> Env {
+async fn env(bypass: Value, enforce_ack_ms: Option<u32>, socket: Option<PathBuf>) -> Env {
     let up = FakeUpstream::plain(ok_upstream()).await;
     let core = MockCore::start().await;
     let signer = CsrSigner::new(&[SNI, &format!("*.{SNI}")], &[], (2026, 1, 1));
@@ -109,7 +114,7 @@ async fn env(bypass: Value, firewall: Value, socket: Option<PathBuf>) -> Env {
     let head = publish(&core, &b.head, &b.blobs);
     let d = dirs();
     write_edge_json(&d.config, Some(&core), json!({}));
-    let id = core.set_config(&config(&up, &head, bypass, firewall));
+    let id = core.set_config(&config(&up, &head, bypass, enforce_ack_ms));
     let sock = socket.unwrap_or_else(|| d.run.join("no-helper.sock"));
     let r = service::start(
         Options {
@@ -123,12 +128,16 @@ async fn env(bypass: Value, firewall: Value, socket: Option<PathBuf>) -> Env {
     .await
     .unwrap();
     let edge = Arc::clone(&r.edge);
+    let enforced = enforce_ack_ms.is_some();
     assert!(
         wait_until(T, || crate::support::live(&edge, id.as_str())
             && !edge.dns.listeners.local_addrs("lan-dns").is_empty()
             && edge.dns.certs.slot("lan-doh").is_some_and(|s| s.has_cert())
             && !edge.dns.listeners.local_addrs("lan-doh").is_empty()
-            && edge.dns.interfaces.has_fresh_complete_local_table())
+            && edge.dns.interfaces.has_fresh_complete_local_table()
+            && (!enforced
+                || edge.fw.view().modes.get("lo")
+                    == Some(&picket_api::edge_config::FwMode::Enforce)))
         .await,
         "config live, listeners bound, interface inventory ready"
     );
@@ -283,7 +292,7 @@ fn now() -> i64 {
 async fn the_ring_answers_probes_and_dns_allows_follow_every_limit() {
     let e = env(
         json!({"self_service": true, "max_duration": "1h", "ips": false, "max_active": 2, "rate_per_hour": 3}),
-        json!({"interfaces": []}),
+        None,
         None,
     )
     .await;
@@ -427,7 +436,7 @@ async fn with_block_ttl_600(e: &Env, bypass: Value) {
 }
 
 async fn with_block_ttl(e: &Env, bypass: Value, ttl: u32) {
-    let mut cfg = config(&e.up, &e.head, bypass, json!({"interfaces": []}));
+    let mut cfg = config(&e.up, &e.head, bypass, None);
     cfg["profiles"]["default"]["block_response"] = json!({"type": "nxdomain", "ttl": ttl});
     let id = e.core.set_config(&cfg);
     e.core.changed(&id);
@@ -440,7 +449,7 @@ async fn with_block_ttl(e: &Env, bypass: Value, ttl: u32) {
 /// minimum and the countdown.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_earlier_block_with_a_longer_hold_governs_a_dns_allow() {
-    let e = env(json!({"self_service": false}), json!({"interfaces": []}), None).await;
+    let e = env(json!({"self_service": false}), None, None).await;
     let bypass = json!({"self_service": true, "max_duration": "1h", "rate_per_hour": 10});
     with_block_ttl(&e, bypass.clone(), 600).await;
     let m = udp_q(e.dns(), &Q::new("blocked.example", 1)).await;
@@ -477,7 +486,7 @@ async fn an_earlier_block_with_a_longer_hold_governs_a_dns_allow() {
 /// compatible one reports the full hold as its countdown.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_dns_allow_that_ends_inside_its_blocks_cache_hold_is_refused() {
-    let e = env(json!({"self_service": false}), json!({"interfaces": []}), None).await;
+    let e = env(json!({"self_service": false}), None, None).await;
     // A fresh 600 s block under a 5 min maximum: the grant would be shortened to 300 s.
     with_block_ttl_600(
         &e,
@@ -564,7 +573,7 @@ async fn a_dns_allow_that_ends_inside_its_blocks_cache_hold_is_refused() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn bypass_off_is_refused_and_core_revokes_allows() {
-    let e = env(json!({"self_service": false}), json!({"interfaces": []}), None).await;
+    let e = env(json!({"self_service": false}), None, None).await;
     let bid = block_id(&udp_q(e.dns(), &Q::new("blocked.example", 1)).await);
     let (st, v) = e
         .ext(
@@ -580,7 +589,7 @@ async fn bypass_off_is_refused_and_core_revokes_allows() {
         &up,
         &e.head,
         json!({"self_service": true, "max_duration": "1h"}),
-        json!({"interfaces": []}),
+        None,
     );
     cfg["upstreams"] = json!({"up1": plain_upstream(&e.up, "udp")});
     let id = e.core.set_config(&cfg);
@@ -660,7 +669,7 @@ async fn bypass_off_is_refused_and_core_revokes_allows() {
 async fn core_grants_are_made_once_and_refusals_are_reported() {
     let e = env(
         json!({"self_service": true, "max_duration": "1h", "max_active": 1}),
-        json!({"interfaces": []}),
+        None,
         None,
     )
     .await;
@@ -678,7 +687,7 @@ async fn core_grants_are_made_once_and_refusals_are_reported() {
         &e.up,
         &e.head,
         json!({"self_service": true, "max_duration": "1h", "max_active": 1}),
-        json!({"interfaces": []}),
+        None,
     );
     cfg["granted_allows"] = json!([
         grant("g-000000000001", "blocked.example", None, now() + 7200),
@@ -757,7 +766,7 @@ async fn ip_allows_go_through_the_firewall_and_the_ptr_probe_sees_them() {
     let h = helperkit::start();
     let e = env(
         json!({"self_service": true, "max_duration": "1h", "ips": true}),
-        json!({"interfaces": [{"name": "lo", "mode": "enforce"}], "ack_wait_ms": 1000}),
+        Some(1000),
         Some(h.path.clone()),
     )
     .await;
@@ -849,7 +858,7 @@ async fn an_ip_allow_the_helper_can_not_take_is_refused_with_503_and_not_recorde
     let d = dirs();
     let e = env(
         json!({"self_service": true, "max_duration": "1h", "ips": true}),
-        json!({"interfaces": [{"name": "lo", "mode": "enforce"}], "ack_wait_ms": 100}),
+        Some(100),
         Some(d.run.join("nobody.sock")),
     )
     .await;
@@ -876,7 +885,7 @@ async fn block_of(e: &Env, name: &str) -> String {
 async fn duplicate_entries_for_one_allow_count_once_and_conflicting_ones_are_refused() {
     let e = env(
         json!({"self_service": true, "max_duration": "1h", "ips": false, "max_active": 2, "rate_per_hour": 50}),
-        json!({"interfaces": []}),
+        None,
         None,
     )
     .await;
@@ -942,7 +951,7 @@ async fn a_failed_batch_leaves_existing_ip_allows_as_they_were() {
     let h = helperkit::start();
     let e = env(
         json!({"self_service": true, "max_duration": "1h", "ips": true}),
-        json!({"interfaces": [{"name": "lo", "mode": "enforce"}], "ack_wait_ms": 1000}),
+        Some(1000),
         Some(h.path.clone()),
     )
     .await;
@@ -993,7 +1002,7 @@ async fn a_failed_batch_leaves_existing_ip_allows_as_they_were() {
 async fn a_huge_max_duration_is_bounded_and_never_panics() {
     let e = env(
         json!({"self_service": true, "max_duration": "18446744073709551615", "ips": false}),
-        json!({"interfaces": []}),
+        None,
         None,
     )
     .await;
@@ -1047,7 +1056,7 @@ async fn stalled_patch(e: &Env, len: usize) -> Result<u16, ()> {
 async fn bypass_bodies_are_charged_to_the_shared_body_budget_before_they_are_read() {
     let e = env(
         json!({"self_service": true, "max_duration": "1h", "ips": false}),
-        json!({"interfaces": []}),
+        None,
         None,
     )
     .await;
@@ -1110,7 +1119,7 @@ async fn a_cancelled_ip_allow_request_still_ends_cleanly() {
     let _h = mute_helper(&sock);
     let e = env(
         json!({"self_service": true, "max_duration": "1h", "ips": true}),
-        json!({"interfaces": [{"name": "lo", "mode": "enforce"}], "ack_wait_ms": 100}),
+        Some(100),
         Some(sock.clone()),
     )
     .await;
@@ -1147,7 +1156,7 @@ async fn a_moved_address_never_gets_the_old_devices_ip_allow_back() {
     let h = helperkit::start();
     let e = env(
         json!({"self_service": true, "max_duration": "1h", "ips": true}),
-        json!({"interfaces": [{"name": "lo", "mode": "enforce"}], "ack_wait_ms": 1000}),
+        Some(1000),
         Some(h.path.clone()),
     )
     .await;
@@ -1685,9 +1694,7 @@ async fn one_dns_allow(e: &Env) -> String {
 
 /// Activates the env's config with `bypass` as the default profile's.
 async fn activate_bypass(e: &Env, bypass: Value) {
-    let id = e
-        .core
-        .set_config(&config(&e.up, &e.head, bypass, json!({"interfaces": []})));
+    let id = e.core.set_config(&config(&e.up, &e.head, bypass, None));
     e.core.changed(&id);
     let edge = Arc::clone(&e.r.edge);
     assert!(wait_until(T, || crate::support::live(&edge, id.as_str())).await);
@@ -1703,12 +1710,7 @@ fn revoked_by_config(e: &Env) -> bool {
 /// skipped runs once the clock syncs (edge.md §12 "After each config activation").
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_recheck_skipped_while_the_clock_is_unsynchronised_runs_once_it_syncs() {
-    let e = env(
-        json!({"self_service": true, "max_duration": "1h"}),
-        json!({"interfaces": []}),
-        None,
-    )
-    .await;
+    let e = env(json!({"self_service": true, "max_duration": "1h"}), None, None).await;
     let edge = Arc::clone(&e.r.edge);
     one_dns_allow(&e).await;
     edge.clock.set(false);
@@ -1732,12 +1734,7 @@ async fn a_recheck_skipped_while_the_clock_is_unsynchronised_runs_once_it_syncs(
 /// retried until it lands (edge.md §12; README §2 Restarts).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_rechecks_failed_allows_json_write_holds_in_memory_and_is_retried() {
-    let e = env(
-        json!({"self_service": true, "max_duration": "1h"}),
-        json!({"interfaces": []}),
-        None,
-    )
-    .await;
+    let e = env(json!({"self_service": true, "max_duration": "1h"}), None, None).await;
     let edge = Arc::clone(&e.r.edge);
     one_dns_allow(&e).await;
     // A non-empty directory where allows.json goes: no rename replaces it, not even root's.
@@ -1777,7 +1774,7 @@ async fn missed_neighbour_events_are_made_up_by_a_full_recheck() {
     let h = helperkit::start();
     let e = env(
         json!({"self_service": true, "max_duration": "1h", "ips": true}),
-        json!({"interfaces": [{"name": "lo", "mode": "enforce"}], "ack_wait_ms": 1000}),
+        Some(1000),
         Some(h.path.clone()),
     )
     .await;
@@ -1812,15 +1809,15 @@ async fn missed_neighbour_events_are_made_up_by_a_full_recheck() {
 }
 
 /// Activates the env's config with `bypass` as the default profile's and `firewall` as is.
-async fn activate_with(e: &Env, bypass: Value, firewall: Value) {
-    let id = e.core.set_config(&config(&e.up, &e.head, bypass, firewall));
+async fn activate_with(e: &Env, bypass: Value, enforce_ack_ms: Option<u32>) {
+    let id = e.core.set_config(&config(&e.up, &e.head, bypass, enforce_ack_ms));
     e.core.changed(&id);
     let edge = Arc::clone(&e.r.edge);
     assert!(wait_until(T, || crate::support::live(&edge, id.as_str())).await);
 }
 
-fn enforce_lo() -> Value {
-    json!({"interfaces": [{"name": "lo", "mode": "enforce"}], "ack_wait_ms": 1000})
+fn enforce_lo() -> Option<u32> {
+    Some(1000)
 }
 
 /// An IP allow expanded to an address the device gained holds that address in memory even when
@@ -2023,7 +2020,7 @@ async fn unifi_local_networks_get_no_firewall_block_and_no_ip_allow() {
     );
     let e = env(
         json!({"self_service": true, "max_duration": "1h", "ips": true, "max_active": 1, "rate_per_hour": 1}),
-        json!({"interfaces": [{"name": "lo", "mode": "enforce"}], "ack_wait_ms": 1000}),
+        Some(1000),
         Some(h.path.clone()),
     )
     .await;
@@ -2129,7 +2126,7 @@ async fn response_stage_temp_allow_sets_temp_allowed_on_query_log() {
         &up,
         &head,
         json!({"self_service": true, "max_duration": "1h", "max_active": 10, "rate_per_hour": 10}),
-        json!({}),
+        None,
     ));
     let r = service::start(
         Options {

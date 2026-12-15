@@ -2255,7 +2255,7 @@ pub fn routes() -> Routes {
             .body::<NetworkPolicyBody>()
             .ok::<super::nat::PolicyRow>()
             .err("409", "`no_controller`, `controller_changed` (read again), `no_snapshot`, `object_missing` (only off is taken for a network gone from the read), `network_disabled`, `network_routed`, and for manage `read_only` or `unsupported`. Nothing changed.")
-            .err("422", "`invalid`: an unknown edge or a malformed network id; or the edge's config checks (`too_many`, `networks_replace_interfaces`, …). Nothing changed."),
+            .err("422", "`invalid`: an unknown edge or a malformed network id; or the edge's config checks (`too_many`, …). Nothing changed."),
             put_network_policy,
         )
         .route(

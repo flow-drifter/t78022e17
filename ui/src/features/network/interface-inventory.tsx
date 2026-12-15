@@ -1,17 +1,13 @@
-import { Link } from "@tanstack/react-router";
 import { CollectionTable, type Column } from "@/components/patterns/collection";
 import { Panel } from "@/components/patterns/page";
 import { StatusText, type Tone } from "@/components/patterns/status";
-import { Button } from "@/components/ui/button";
 import { RefetchError } from "@/components/patterns/states";
 import { SafeText } from "@/components/patterns/text";
 import { useNow } from "@/components/patterns/time";
-import { useEdgeInterfaceCheck } from "@/api/queries";
 import type { EdgeStatusView, EdgeView, ListenerDef } from "@/api/types";
 import { formatRelative, formatTime } from "@/lib/format";
-import { inventorySignature } from "./freshness";
 import { inventoryOf, linkWords, type EdgeInterface, type Inventory } from "./inventory";
-import { edgeInterfaceNames, edgeInterfaceUses, interfaceUses } from "./references";
+import { interfaceUses } from "./references";
 import { UsedBy } from "./used-by";
 
 export interface InventoryLine {
@@ -88,31 +84,14 @@ function NameAndAddresses({ it, none }: Readonly<{ it: EdgeInterface; none: stri
 
 export type ListenersQuery = { data: ListenerDef[] | undefined; error: unknown; refetch: () => unknown };
 
-/**
- * What in the configuration names one reported interface: listeners assigned to this edge and the
- * edge's own settings. While listeners are loading or could not be read, the edge's own settings
- * are still shown alongside that status rather than hidden.
- */
+/** Listeners assigned to this edge that use one reported interface. */
 function InterfaceUsesCell({ it, edge, listeners }: Readonly<{ it: EdgeInterface; edge: EdgeView; listeners: ListenersQuery }>) {
   const label = "What uses " + it.name;
   if (listeners.data !== undefined) {
     return <UsedBy consumers={{ state: "known", items: interfaceUses(it, edge, listeners.data) }} none="—" label={label} />;
   }
-  const own = edgeInterfaceUses(it.name, edge);
-  if (own.length === 0) {
-    const state = listeners.error ? ({ state: "unknown", why: "the listeners could not be read" } as const) : ({ state: "loading" } as const);
-    return <UsedBy consumers={state} none="—" label={label} />;
-  }
-  return (
-    <div className="space-y-1">
-      <UsedBy consumers={{ state: "known", items: own }} none="—" label={label} />
-      {listeners.error ? (
-        <p className="text-small text-attention-foreground">Listeners could not be read.</p>
-      ) : (
-        <p className="text-small text-muted-foreground">Checking whether any listener uses it…</p>
-      )}
-    </div>
-  );
+  const state = listeners.error ? ({ state: "unknown", why: "the listeners could not be read" } as const) : ({ state: "loading" } as const);
+  return <UsedBy consumers={state} none="—" label={label} />;
 }
 
 /**
@@ -134,70 +113,10 @@ function inventoryColumns(current: boolean, none: string, edge: EdgeView, listen
   ];
 }
 
-/** Show core's check of saved names on the overview, or the current field's names in the editor. */
-export function SettingsInterfaceCheck({ check, names, reportState, edge }: Readonly<{ check: ReturnType<typeof useEdgeInterfaceCheck>; names: string[]; reportState: Inventory["state"]; edge?: EdgeView }>) {
-  if (names.length === 0) return null;
-  if (check.isError) return (
-    <div className="flex items-center gap-2">
-      <StatusText tone="attention">Could not check these interface names with core.</StatusText>
-      <Button type="button" variant="outline" size="sm" onClick={() => void check.refetch()}>Retry interface check</Button>
-    </div>
-  );
-  if (!check.data) return null;
-  const { inventory, names: verdicts } = check.data;
-  const missing = names.filter((n) => verdicts[n] === "problem");
-  const unknown = names.filter((n) => verdicts[n] === "unknown");
-  const showUnknown = inventory === "ok" || inventory !== reportState || (!edge && inventory === "stale");
-  return (
-    <>
-      {showUnknown && unknown.length > 0 && <p className="text-small text-muted-foreground">
-        {inventory === "ok" ? "The report was cut short. Core could not verify " : "Core has no current report to verify "}
-        <SafeText mono>{unknown.join(", ")}</SafeText>.
-      </p>}
-      {missing.length > 0 && <MissingInterfaces missing={missing} edge={edge} />}
-    </>
-  );
-}
-
-function MissingInterfaces({ missing, edge }: Readonly<{ missing: string[]; edge?: EdgeView }>) {
-  if (!edge) return <StatusText tone="attention">Named but not reported: <SafeText mono>{missing.join(", ")}</SafeText></StatusText>;
-  const one = missing.length === 1;
-  return (
-    <div className="space-y-1">
-      <p className="text-small">
-        <StatusText tone="attention">Named but not reported</StatusText>{" "}
-        <span className="text-muted-foreground">
-          This edge's own settings name {one ? "an interface" : "interfaces"} its current report does not list, so those settings do nothing for {one ? "it" : "them"} on this edge.{" "}
-          {one ? "Check the name in " : "Check the names in "}
-          <Link to="/edges/$edgeId" params={{ edgeId: edge.id ?? "" }} search={{ tab: "settings" }} className="underline underline-offset-2">
-            Settings
-          </Link>
-          {one ? ", or whether the network is still there." : ", or whether those networks are still there."}
-        </span>
-      </p>
-      <ul aria-label="Interfaces the edge's settings name that it does not report" className="space-y-0.5 text-small">
-        {missing.map((n) => (
-          <li key={n}>
-            <SafeText mono>{n}</SafeText>
-            <span className="text-muted-foreground">
-              {" — "}
-              {edgeInterfaceUses(n, edge)
-                .map((c) => c.label)
-                .join(", ")}
-            </span>
-          </li>
-        ))}
-      </ul>
-    </div>
-  );
-}
-
 /**
  * An edge's network interfaces as it reports them (`EdgeStatusView.interfaces`, #7): each with its
  * addresses, link state, kind and hardware address, under how current the report is, and beside
- * each what the configuration uses it for. It is what the edge found, never what a configuration
- * asks for: a name only the configuration has is said under the table, never as a row here, and
- * nothing here changes a listener.
+ * each which listeners use it.
  *
  * `listeners`: the listeners query (`data` and `error`), so "Used by" says when listeners are
  * still being read or could not be read rather than saying nothing uses an interface.
@@ -205,15 +124,13 @@ function MissingInterfaces({ missing, edge }: Readonly<{ missing: string[]; edge
 export function InterfaceInventory({ status, edge, listeners }: Readonly<{ status: EdgeStatusView; edge: EdgeView; listeners: ListenersQuery }>) {
   const now = useNow();
   const inv = inventoryOf(status);
-  const names = edgeInterfaceNames(edge);
-  const check = useEdgeInterfaceCheck(edge.id ?? "", names, inventorySignature(status));
   const lines = inventoryWords(inv, status.online, now);
   const listed = inv.state === "ok" || inv.state === "stale" || inv.state === "unavailable";
   const items = listed ? (inv.items ?? []) : [];
   // A report cut short may leave an interface's addresses out: an empty list then proves nothing.
   const none = listed && inv.truncated ? "None reported" : "None";
   return (
-    <Panel title="Network interfaces" description="The interfaces the edge reports, the addresses each holds, and which listeners and settings use each interface.">
+    <Panel title="Network interfaces" description="The interfaces the edge reports, the addresses each holds, and which listeners use each interface.">
       <div className="panel-table-group space-y-3">
         <ul aria-label="How current the interface report is" className="space-y-0.5">
           {lines.map((w) => (
@@ -227,7 +144,6 @@ export function InterfaceInventory({ status, edge, listeners }: Readonly<{ statu
         {listed && (inv.state !== "ok" || inv.truncated) && items.length > 0 && (
           <p className="text-small text-muted-foreground">{inv.truncated ? "IP-bound listeners are shown only for addresses included in this report." : "IP-bound listeners are matched against the last reported addresses."}</p>
         )}
-        <SettingsInterfaceCheck check={check} names={names} reportState={inv.state} edge={edge} />
       </div>
     </Panel>
   );

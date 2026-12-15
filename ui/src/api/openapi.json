@@ -4968,10 +4968,9 @@
           "firewall": {
             "$ref": "#/components/schemas/EdgeFirewall",
             "default": {
-              "ack_wait_ms": 20,
-              "interfaces": []
+              "ack_wait_ms": 20
             },
-            "description": "Firewall interfaces and modes, and how long an answer waits for its entries."
+            "description": "How long an answer waits for its firewall entries."
           },
           "id": {
             "default": "",
@@ -5015,10 +5014,8 @@
           },
           "unifi": {
             "$ref": "#/components/schemas/UnifiConfig",
-            "default": {
-              "redirect": null
-            },
-            "description": "UniFi options (the port-53 redirect check)."
+            "default": {},
+            "description": "Per-network DNS redirection and destination access, plus the edge's controller."
           },
           "verdict_budget_mib": {
             "default": 16,
@@ -5124,51 +5121,8 @@
             "format": "uint32",
             "minimum": 0,
             "type": "integer"
-          },
-          "interfaces": {
-            "default": [],
-            "items": {
-              "$ref": "#/components/schemas/FwInterface"
-            },
-            "type": "array"
           }
         },
-        "type": "object"
-      },
-      "EdgeInterfaceCheck": {
-        "description": "Advisory check of the interface names used by an edge's firewall and UniFi redirect settings.",
-        "properties": {
-          "inventory": {
-            "$ref": "#/components/schemas/InventoryState"
-          },
-          "names": {
-            "additionalProperties": {
-              "$ref": "#/components/schemas/FitState"
-            },
-            "description": "One result per requested name. Only a current, complete report can establish absence.",
-            "type": "object"
-          }
-        },
-        "required": [
-          "inventory",
-          "names"
-        ],
-        "type": "object"
-      },
-      "EdgeInterfaceNames": {
-        "properties": {
-          "names": {
-            "description": "Names from this edge's firewall and port-53 redirect settings.",
-            "items": {
-              "type": "string"
-            },
-            "maxItems": 128,
-            "type": "array"
-          }
-        },
-        "required": [
-          "names"
-        ],
         "type": "object"
       },
       "EdgePreview": {
@@ -5731,10 +5685,9 @@
           "firewall": {
             "$ref": "#/components/schemas/EdgeFirewall",
             "default": {
-              "ack_wait_ms": 20,
-              "interfaces": []
+              "ack_wait_ms": 20
             },
-            "description": "Firewall interfaces and modes, and how long an answer waits for its entries."
+            "description": "How long an answer waits for its firewall entries."
           },
           "id": {
             "default": "",
@@ -5795,10 +5748,8 @@
           },
           "unifi": {
             "$ref": "#/components/schemas/UnifiConfig",
-            "default": {
-              "redirect": null
-            },
-            "description": "UniFi options (the port-53 redirect check)."
+            "default": {},
+            "description": "Per-network DNS redirection and destination access, plus the edge's controller."
           },
           "verdict_budget_mib": {
             "default": 16,
@@ -7911,19 +7862,6 @@
           "global"
         ],
         "type": "string"
-      },
-      "FwInterface": {
-        "properties": {
-          "mode": {
-            "$ref": "#/components/schemas/FwMode",
-            "default": "monitor"
-          },
-          "name": {
-            "default": "",
-            "type": "string"
-          }
-        },
-        "type": "object"
       },
       "FwMode": {
         "enum": [
@@ -17059,22 +16997,6 @@
         ],
         "type": "object"
       },
-      "Redirect": {
-        "properties": {
-          "interfaces": {
-            "default": [],
-            "items": {
-              "type": "string"
-            },
-            "type": "array"
-          },
-          "ipv6": {
-            "default": true,
-            "type": "boolean"
-          }
-        },
-        "type": "object"
-      },
       "RedirectMode": {
         "description": "How Picket handles a network's port-53 traffic.",
         "oneOf": [
@@ -21804,23 +21726,11 @@
       "UnifiConfig": {
         "properties": {
           "networks": {
-            "description": "The edge's UniFi networks (#729), by controller id: DNS redirection, IPv6\nDNS and destination access per network, each off unless set. A\nnon-empty list replaces `redirect` and `firewall.interfaces` (core refuses both at once).",
+            "description": "The edge's UniFi networks (#729), by controller id: DNS redirection, IPv6\nDNS and destination access per network, each off unless set.",
             "items": {
               "$ref": "#/components/schemas/NetworkPolicy"
             },
             "type": "array"
-          },
-          "redirect": {
-            "anyOf": [
-              {
-                "$ref": "#/components/schemas/Redirect"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "default": null,
-            "description": "The port-53 redirect check by interface name, for an edge without `networks`."
           }
         },
         "type": "object"
@@ -27229,102 +27139,6 @@
           }
         ],
         "summary": "Flush the edge's DNS cache, or one lookup provider's RAM tier (409 not_on_edge for a provider the edge doesn't run: no profile uses it for lookups while answering)",
-        "tags": [
-          "edges"
-        ]
-      }
-    },
-    "/api/ui/v1/edges/{id}/interface-checks": {
-      "post": {
-        "operationId": "checkEdgeInterfaces",
-        "parameters": [
-          {
-            "in": "path",
-            "name": "id",
-            "required": true,
-            "schema": {
-              "type": "string"
-            }
-          },
-          {
-            "$ref": "#/components/parameters/UiMutationHeader"
-          },
-          {
-            "$ref": "#/components/parameters/DatasetHeader"
-          }
-        ],
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/EdgeInterfaceNames"
-              }
-            }
-          },
-          "required": true
-        },
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/EdgeInterfaceCheck"
-                }
-              }
-            },
-            "description": "Success"
-          },
-          "400": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            },
-            "description": "Too many interface names"
-          },
-          "401": {
-            "$ref": "#/components/responses/Unauthenticated"
-          },
-          "404": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            },
-            "description": "No edge with this id"
-          },
-          "409": {
-            "$ref": "#/components/responses/DatasetReplaced"
-          },
-          "503": {
-            "$ref": "#/components/responses/Starting"
-          },
-          "default": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            },
-            "description": "Error"
-          }
-        },
-        "security": [
-          {
-            "session": [],
-            "ui": []
-          },
-          {
-            "sessionPlain": [],
-            "ui": []
-          }
-        ],
-        "summary": "Check the firewall and redirect interface names in saved or draft settings against this edge's report",
         "tags": [
           "edges"
         ]
@@ -36354,7 +36168,7 @@
                 }
               }
             },
-            "description": "`invalid`: an unknown edge or a malformed network id; or the edge's config checks (`too_many`, `networks_replace_interfaces`, …). Nothing changed."
+            "description": "`invalid`: an unknown edge or a malformed network id; or the edge's config checks (`too_many`, …). Nothing changed."
           },
           "503": {
             "$ref": "#/components/responses/Starting"

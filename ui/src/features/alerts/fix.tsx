@@ -143,7 +143,7 @@ const FIX: Record<string, (a: Alert, d: Details, deviceId: string | null) => Fix
   edge_crash_loop: (a) => ({ how: "Read the edge's log for why it stops.", places: [edgeLog(a), edge(a, "Open the edge")] }),
   edge_panic: (a) => ({ how: "This is a fault in Picket. Keep the edge's log for a report, then resolve the alert.", places: [edgeLog(a), edge(a, "Open the edge")] }),
   edge_key_mismatch: (a) => ({ how: "If you reinstalled the edge's device, replace its key. Otherwise find the machine that claims its name: its address is below, as core recorded it.", places: [edge(a, "Replace the edge's key", "settings")] }),
-  edge_redirect_missing: (a) => ({ how: "Check the networks' DNS redirection, and the port-53 rules in UniFi.", places: [networks(a), edge(a, "Change the redirect check", "settings")] }),
+  edge_redirect_missing: (a) => ({ how: "Check the networks' DNS redirection, and the port-53 rules in UniFi.", places: [networks(a)] }),
   edge_helper_disabled: helper,
   edge_helper_unreachable: helper,
   edge_ssd_unavailable: disk,

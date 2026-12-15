@@ -73,13 +73,12 @@
 //! - **Address moves** (edge-firewall.md §1, edge.md §12): an address that moves to another MAC
 //!   loses the old device's DNS grants and IP allows (the stored allow stops listing it) before
 //!   the new owner's grants are backfilled, within its share and the set's room.
-//! - **No helper:** a config with no firewall interfaces, no `unifi.redirect` and no UniFi
-//!   network policy that checks DNS or destination access runs without the helper: no
-//!   connection, entries, seeding, reconcile or helper conditions. It replaces a config that
-//!   used the helper only once the helper acks an `apply` with no interfaces. From the moment
-//!   that `apply` is asked for, the running config's rules are held back ([`ReleaseHold`]): a
-//!   re-apply still due (a wake taken late, a reconnect) can't put the jumps back behind it. If
-//!   the empty `apply` fails, the running config's rules go out again.
+//! - **No helper:** a config with no UniFi network policy that checks DNS or destination access
+//!   runs without the helper: no connection, entries, seeding, reconcile or helper conditions. It
+//!   replaces a config that used the helper only once the helper acks an `apply` with no
+//!   interfaces. From the moment that `apply` is asked for, the running config's rules are held
+//!   back ([`ReleaseHold`]): a re-apply still due (a wake taken late, a reconnect) can't put the
+//!   jumps back behind it. If the empty `apply` fails, the running config's rules go out again.
 //! - **Helper unreachable:** answers go out after `ack_wait_ms` (new IPs then hit the firewall,
 //!   failing closed) and `helper_unreachable` holds while the helper can't be reached. It is
 //!   temporary: the connections retry with backoff, a config still goes live after `seed_wait`
@@ -108,12 +107,11 @@ use arc_swap::ArcSwap;
 use async_trait::async_trait;
 use tokio::sync::{Notify, mpsc, oneshot, watch};
 
-use picket_api::edge_config::{EdgeConfig, FwGranularity, FwMode, ListenerProto, OnFull};
+use picket_api::edge_config::{EdgeConfig, FwGranularity, FwMode, OnFull};
 use picket_api::helper::{
     ApplyRequest, ApplyResponse, Conditions as HelperConditions, DeleteRequest, DumpRequest, DumpResponse,
     EnsureRequest, EnsureResponse, Frame, HelloRequest, HelloResponse, IfName, InterfaceMode, MAX_DUMP_LIMIT,
-    MAX_TIMEOUT_S, PROTO_VERSION, RedirectCheck, RulesRepaired, SetFull, StatusResponse, error_code, kind,
-    sets,
+    MAX_TIMEOUT_S, PROTO_VERSION, RulesRepaired, SetFull, StatusResponse, error_code, kind, sets,
 };
 use picket_api::logs::event_kind;
 use picket_api::session::{FwStats, condition_kind};
@@ -235,45 +233,10 @@ impl View {
         View::with(cfg, &crate::network_dns::Ingress::default())
     }
 
-    /// The view of `cfg`. A config with network policies takes its interfaces and
-    /// redirect checks from them, on the networks `ingress` resolves ([`crate::network_dns`]);
-    /// any other config from `firewall.interfaces` and `unifi.redirect`.
+    /// The view of `cfg`, taking its interfaces and redirect checks from its UniFi network
+    /// policies on the networks `ingress` resolves ([`crate::network_dns`]).
     pub fn with(cfg: &EdgeConfig, ingress: &crate::network_dns::Ingress) -> View {
-        let (interfaces, redirect) = if !cfg.unifi.networks.is_empty() {
-            crate::network_dns::apply_parts(cfg, ingress)
-        } else {
-            let redirect = cfg.unifi.redirect.as_ref().map(|r| {
-                // The `dns` listener covering the redirect interfaces gives the port, and the
-                // address when it binds a specific one.
-                let bind = cfg
-                    .listeners
-                    .iter()
-                    .filter(|l| l.proto == ListenerProto::Dns)
-                    .filter(|l| {
-                        l.interfaces.is_empty() || r.interfaces.iter().all(|i| l.interfaces.contains(i))
-                    })
-                    .find_map(|l| l.bind.parse::<std::net::SocketAddr>().ok());
-                RedirectCheck {
-                    interfaces: r.interfaces.clone(),
-                    port: bind.map_or(53, |a| a.port()),
-                    addr: bind
-                        .map(|a| a.ip().to_canonical())
-                        .filter(|ip| !picket_api::is_unspecified(*ip)),
-                    ipv6: r.ipv6,
-                    ipv6_listener: None,
-                }
-            });
-            let interfaces = cfg
-                .firewall
-                .interfaces
-                .iter()
-                .map(|i| InterfaceMode {
-                    name: i.name.clone(),
-                    mode: i.mode,
-                })
-                .collect();
-            (interfaces, redirect.into_iter().collect())
-        };
+        let (interfaces, redirect) = crate::network_dns::apply_parts(cfg, ingress);
         let cap_s = cfg
             .profiles
             .values()
@@ -1382,9 +1345,11 @@ impl FwClient {
     pub(crate) fn enable_manual_backend_for_test(
         self: &Arc<Self>,
         cfg: &EdgeConfig,
+        ingress: &crate::network_dns::Ingress,
     ) -> Option<ManualFastBackend> {
         self.set_needed(true);
-        self.view.store(Arc::new(View::of(cfg)));
+        self.ingress.store(Arc::new(ingress.clone()));
+        self.view.store(Arc::new(View::with(cfg, ingress)));
         self.fast_up.store(true, std::sync::atomic::Ordering::Release);
         self.bump_helper_ready();
         let rx = self
@@ -5635,9 +5600,50 @@ mod tests {
 
     fn cfg(ack_wait_ms: u32) -> EdgeConfig {
         serde_json::from_value(serde_json::json!({
-            "firewall": {"interfaces": [{"name": "br0", "mode": "enforce"}], "ack_wait_ms": ack_wait_ms},
+            "unifi": {"networks": [{"network": "lan", "destination": "enforce"}]},
+            "firewall": {"ack_wait_ms": ack_wait_ms},
         }))
         .unwrap()
+    }
+
+    /// `br0` holding `lan`'s gateway (`192.168.1.1/24`).
+    fn br0_table() -> crate::dns::interfaces::Table {
+        crate::dns::interfaces::Table {
+            names: [(2, Arc::from("br0"))].into_iter().collect(),
+            addrs: [("192.168.1.1".parse().unwrap(), 2)].into_iter().collect(),
+            nets: vec![("192.168.1.0/24".parse().unwrap(), 2)],
+            ..Default::default()
+        }
+    }
+
+    /// An assignment with `lan` on `192.168.1.1/24`.
+    fn lan_assignments() -> Assignments {
+        let all = Assignments::default();
+        all.store(Some(crate::assignment::Held {
+            lease: Default::default(),
+            assignment: Arc::new(picket_api::unifi::Assignment {
+                networks: vec![picket_api::unifi::NetworkAssignment {
+                    id: "lan".into(),
+                    subnets: vec!["192.168.1.1/24".into()],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }),
+            paired: Default::default(),
+        }));
+        all
+    }
+
+    fn lan_ingress(cfg: &EdgeConfig) -> crate::network_dns::Ingress {
+        let a = lan_assignments();
+        let held = a.held();
+        crate::network_dns::ingress(cfg, held.as_ref().map(|h| h.assignment.as_ref()), &br0_table())
+    }
+
+    /// Activates `cfg` with `br0` holding `lan`.
+    fn activate_br0(c: &FwClient, cfg: &EdgeConfig) {
+        c.interfaces.set(br0_table());
+        c.config_active(cfg, &lan_assignments());
     }
 
     #[test]
@@ -5645,10 +5651,10 @@ mod tests {
         let view = |bind: &str| {
             let c: EdgeConfig = serde_json::from_value(serde_json::json!({
                 "listeners": [{"id": "d", "proto": "dns", "bind": bind, "interfaces": ["br0"]}],
-                "unifi": {"redirect": {"interfaces": ["br0"]}},
+                "unifi": {"networks": [{"network": "lan", "redirect": "check"}]},
             }))
             .unwrap();
-            View::of(&c).apply.redirect[0].clone()
+            View::with(&c, &lan_ingress(&c)).apply.redirect[0].clone()
         };
         let r = view("10.20.1.1:5335");
         assert_eq!((r.port, r.addr), (5335, Some("10.20.1.1".parse().unwrap())));
@@ -6364,7 +6370,7 @@ mod tests {
         let f = fake(Duration::ZERO);
         let c = client(&f.path);
         c.prepare(&cfg(1000)).await.unwrap();
-        c.config_active(&cfg(1000), &Assignments::default());
+        activate_br0(&c, &cfg(1000));
         let fw = ProfileFirewall::default();
         let o = ensure(&c, &fw, "1.1.1.1", 300).await;
         assert_eq!((o.added, o.late, o.servfail()), (1, false, false));
@@ -6395,7 +6401,7 @@ mod tests {
         let f = fake(Duration::from_millis(300));
         let c = client(&f.path);
         c.prepare(&cfg(50)).await.unwrap();
-        c.config_active(&cfg(50), &Assignments::default());
+        activate_br0(&c, &cfg(50));
         let fw = ProfileFirewall::default();
         let started = Instant::now();
         let o = ensure(&c, &fw, "2.2.2.2", 300).await;
@@ -6447,7 +6453,7 @@ mod tests {
 
     async fn ready(c: &FwClient) {
         c.prepare(&cfg(1000)).await.unwrap();
-        c.config_active(&cfg(1000), &Assignments::default());
+        activate_br0(c, &cfg(1000));
         assert!(
             until(Duration::from_secs(5), || c.seeded.load(Relaxed)).await,
             "seeded"
@@ -8677,7 +8683,7 @@ mod tests {
         assert!(r.as_ref().is_err_and(|e| e.contains("speaks protocol")), "{r:?}");
         assert!(t0.elapsed() < Duration::from_millis(400), "{:?}", t0.elapsed());
         assert!(c.incompatible().is_some());
-        c.config_active(&cfg(50), &Assignments::default());
+        activate_br0(&c, &cfg(50));
         let fw = ProfileFirewall::default();
         let _ = ensure(&c, &fw, "4.4.4.4", 300).await;
         tokio::time::sleep(Duration::from_millis(300)).await;
@@ -8858,7 +8864,7 @@ mod tests {
             f.st().pause_dump = Some(Arc::clone(&dump));
             c.reconcile_soon();
             assert!(until(Duration::from_secs(5), || f.st().dumps_held > 0).await);
-            c.config_active(&with, &Assignments::default());
+            activate_br0(&c, &with);
             // The session's own `apply` is held at the helper while the next config arrives.
             let apply = Arc::new(Notify::new());
             f.st().pause_apply = Some(Arc::clone(&apply));
@@ -8947,7 +8953,7 @@ mod tests {
         let f = fake(Duration::from_millis(300));
         let c = client(&f.path);
         c.prepare(&cfg(50)).await.unwrap();
-        c.config_active(&cfg(50), &Assignments::default());
+        activate_br0(&c, &cfg(50));
         assert!(until(Duration::from_secs(5), || c.seeded.load(Relaxed)).await);
         let fw = ProfileFirewall::default();
         let o = ensure(&c, &fw, "2.2.2.2", 300).await;
@@ -8999,7 +9005,7 @@ mod tests {
         let (c, _ctl) = client_t(&path, |t| {
             t.reconnect = (Duration::from_millis(20), Duration::from_secs(10));
         });
-        c.config_active(&cfg(50), &Assignments::default());
+        activate_br0(&c, &cfg(50));
         let mut hellos = Vec::new();
         tokio::time::timeout(Duration::from_secs(20), async {
             while hellos.len() < 6 {
@@ -9512,7 +9518,12 @@ mod tests {
 
         // Start helper connection with `Interfaces` not read yet: `session()` completes
         // `seed()`, raises `request_replay()`, and MUST NOT prematurely run `replay_allows()`.
-        ready(&c).await;
+        c.prepare(&cfg(1000)).await.unwrap();
+        c.config_active(&cfg(1000), &lan_assignments());
+        assert!(
+            until(Duration::from_secs(5), || c.seeded.load(Relaxed)).await,
+            "seeded"
+        );
         tokio::time::timeout(Duration::from_secs(2), c.wait_replay())
             .await
             .expect("initial seed must request serialized replay");
@@ -9539,6 +9550,7 @@ mod tests {
         );
 
         c.interfaces.set_with_local_uncertainty(make_tbl(), false);
+        c.refresh_ingress(&lan_assignments());
         c.interfaces.mark_unavailable();
         c.replay_allows();
         assert!(
@@ -9608,7 +9620,10 @@ mod tests {
 
         let edge_cfg: EdgeConfig = serde_json::from_value(serde_json::json!({
             "edge": {"id": "e-01", "name": "test-edge"},
-            "unifi": {"controller": {"generation": crate::testkit::GENERATION}},
+            "unifi": {
+                "controller": {"generation": crate::testkit::GENERATION},
+                "networks": [{"network": "lan", "destination": "enforce"}],
+            },
             "profiles": {
                 "lan": {
                     "upstream_group": "g",
@@ -9624,7 +9639,6 @@ mod tests {
             "upstreams": {"up1": {"addr": "1.1.1.1:53", "proto": "udp"}},
             "upstream_groups": {"g": {"upstreams": ["up1"], "strategy": "failover"}},
             "firewall": {
-                "interfaces": [{"name": "br0", "mode": "enforce"}],
                 "ack_wait_ms": 500
             }
         }))
@@ -9673,7 +9687,7 @@ mod tests {
         // `src_new` for good, rather than defer it until the helper is back.
         fw.prepare(&edge_cfg).await.unwrap();
         edge.active.store(Arc::new(crate::bypass::tests::active(rt)));
-        fw.config_active(&edge_cfg, &Assignments::default());
+        fw.config_active(&edge_cfg, &edge.assignment);
         bypass.recheck_all(&edge).await;
 
         assert!(
@@ -9725,7 +9739,10 @@ mod tests {
         let make_cfg = |ips: bool, max_dur_s: u64| -> EdgeConfig {
             let mut cfg: EdgeConfig = serde_json::from_value(serde_json::json!({
                 "edge": {"id": "e-01", "name": "test-edge"},
-                "unifi": {"controller": {"generation": crate::testkit::GENERATION}},
+                "unifi": {
+                    "controller": {"generation": crate::testkit::GENERATION},
+                    "networks": [{"network": "lan", "destination": "enforce"}],
+                },
                 "profiles": {
                     "lan": {
                         "upstream_group": "g",
@@ -9741,7 +9758,6 @@ mod tests {
                 "upstreams": {"up1": {"addr": "1.1.1.1:53", "proto": "udp"}},
                 "upstream_groups": {"g": {"upstreams": ["up1"], "strategy": "failover"}},
                 "firewall": {
-                    "interfaces": [{"name": "br0", "mode": "enforce"}],
                     "ack_wait_ms": 500
                 }
             }))
@@ -9784,13 +9800,14 @@ mod tests {
                     ..FwTuning::default()
                 },
             );
-            edge.dns.interfaces.mark_unavailable();
+            edge.dns.interfaces.set_with_local_uncertainty(make_tbl(), false);
             edge.allows.upsert(make_allow("a-ok", dst_ok, 1800)).unwrap();
             edge.allows
                 .upsert(make_allow("a-local", dst_local, 1800))
                 .unwrap();
             edge.active.store(Arc::new(crate::bypass::tests::active(rt)));
-            edge.fw.config_active(&cfg, &Assignments::default());
+            edge.fw.config_active(&cfg, &edge.assignment);
+            edge.dns.interfaces.mark_unavailable();
 
             let ctl = tokio::spawn(Arc::clone(&edge.fw).run_control());
             let fast = tokio::spawn(Arc::clone(&edge.fw).run_fast());
@@ -9874,10 +9891,11 @@ mod tests {
                     ..FwTuning::default()
                 },
             );
-            edge.dns.interfaces.mark_unavailable();
+            edge.dns.interfaces.set_with_local_uncertainty(make_tbl(), false);
             edge.allows.upsert(make_allow("a-worker", dst_ok, 1800)).unwrap();
             edge.active.store(Arc::new(crate::bypass::tests::active(rt)));
-            edge.fw.config_active(&cfg, &Assignments::default());
+            edge.fw.config_active(&cfg, &edge.assignment);
+            edge.dns.interfaces.mark_unavailable();
 
             let ctl = tokio::spawn(Arc::clone(&edge.fw).run_control());
             let fast = tokio::spawn(Arc::clone(&edge.fw).run_fast());
@@ -9940,7 +9958,7 @@ mod tests {
             edge.dns.interfaces.set_with_local_uncertainty(make_tbl(), false);
             edge.allows.upsert(make_allow("a-pol", dst_ok, 1800)).unwrap();
             edge.allows.upsert(make_allow("a-loc", dst_local, 1800)).unwrap();
-            edge.fw.config_active(&cfg_init, &Assignments::default());
+            edge.fw.config_active(&cfg_init, &edge.assignment);
 
             let ctl = tokio::spawn(Arc::clone(&edge.fw).run_control());
             let fast = tokio::spawn(Arc::clone(&edge.fw).run_fast());
@@ -10010,10 +10028,11 @@ mod tests {
                     ..FwTuning::default()
                 },
             );
-            edge.dns.interfaces.mark_unavailable();
+            edge.dns.interfaces.set_with_local_uncertainty(make_tbl(), false);
             edge.allows.upsert(make_allow("a-dup", dst_ok, 1800)).unwrap();
             edge.active.store(Arc::new(crate::bypass::tests::active(rt)));
-            edge.fw.config_active(&cfg, &Assignments::default());
+            edge.fw.config_active(&cfg, &edge.assignment);
+            edge.dns.interfaces.mark_unavailable();
 
             let ctl = tokio::spawn(Arc::clone(&edge.fw).run_control());
             let fast = tokio::spawn(Arc::clone(&edge.fw).run_fast());
@@ -10065,7 +10084,10 @@ mod tests {
         let make_cfg = || -> EdgeConfig {
             serde_json::from_value(serde_json::json!({
                 "edge": {"id": "e-01", "name": "test-edge"},
-                "unifi": {"controller": {"generation": crate::testkit::GENERATION}},
+                "unifi": {
+                    "controller": {"generation": crate::testkit::GENERATION},
+                    "networks": [{"network": "lan", "destination": "enforce"}],
+                },
                 "profiles": {
                     "lan": {
                         "upstream_group": "g",
@@ -10081,7 +10103,6 @@ mod tests {
                 "upstreams": {"up1": {"addr": "1.1.1.1:53", "proto": "udp"}},
                 "upstream_groups": {"g": {"upstreams": ["up1"], "strategy": "failover"}},
                 "firewall": {
-                    "interfaces": [{"name": "br0", "mode": "enforce"}],
                     "ack_wait_ms": 500
                 }
             }))
@@ -10121,7 +10142,7 @@ mod tests {
                     ..FwTuning::default()
                 },
             );
-            edge.dns.interfaces.mark_unavailable();
+            edge.dns.interfaces.set_with_local_uncertainty(make_tbl(), false);
             edge.neighbours
                 .replace_on(&crate::bypass::tests::on_br0(&[(src1, mac), (src_new, mac)]));
             let mut stored =
@@ -10132,7 +10153,8 @@ mod tests {
             stored.addresses = vec![src1.to_string()];
             edge.allows.upsert(stored).unwrap();
             edge.active.store(Arc::new(crate::bypass::tests::active(rt)));
-            edge.fw.config_active(&cfg, &Assignments::default());
+            edge.fw.config_active(&cfg, &edge.assignment);
+            edge.dns.interfaces.mark_unavailable();
 
             let ctl = tokio::spawn(Arc::clone(&edge.fw).run_control());
             let fast = tokio::spawn(Arc::clone(&edge.fw).run_fast());
@@ -10285,7 +10307,7 @@ mod tests {
                     ..FwTuning::default()
                 },
             );
-            edge.dns.interfaces.mark_unavailable();
+            edge.dns.interfaces.set_with_local_uncertainty(make_tbl(), false);
             edge.neighbours
                 .replace_on(&crate::bypass::tests::on_br0(&[(src1, mac), (src_new, mac)]));
             let mut stored = crate::allows::tests::allow("a-cap-rec", picket_api::logs::AllowKind::Ip, 1800);
@@ -10295,7 +10317,8 @@ mod tests {
             stored.addresses = vec![src1.to_string()];
             edge.allows.upsert(stored).unwrap();
             edge.active.store(Arc::new(crate::bypass::tests::active(rt)));
-            edge.fw.config_active(&cfg, &Assignments::default());
+            edge.fw.config_active(&cfg, &edge.assignment);
+            edge.dns.interfaces.mark_unavailable();
 
             let ctl = tokio::spawn(Arc::clone(&edge.fw).run_control());
             let fast = tokio::spawn(Arc::clone(&edge.fw).run_fast());
@@ -11248,15 +11271,9 @@ mod tests {
             unavailable: None,
         }];
         let c = client(&f.path);
-        let open_cfg: EdgeConfig = serde_json::from_value(serde_json::json!({
-            "firewall": {
-                "interfaces": [{"name": "br0", "mode": "enforce"}],
-                "ack_wait_ms": 1000,
-            }
-        }))
-        .unwrap();
+        let open_cfg = cfg(1000);
         c.prepare(&open_cfg).await.unwrap();
-        c.config_active(&open_cfg, &Assignments::default());
+        activate_br0(&c, &open_cfg);
         assert!(
             until(Duration::from_secs(5), || c.seeded.load(Relaxed)).await,
             "seeded"
@@ -11545,7 +11562,10 @@ mod tests {
 
         let cfg: EdgeConfig = serde_json::from_value(serde_json::json!({
             "edge": {"id": "e-01", "name": "test-edge"},
-            "unifi": {"controller": {"generation": crate::testkit::GENERATION}},
+            "unifi": {
+                "controller": {"generation": crate::testkit::GENERATION},
+                "networks": [{"network": "lan", "destination": "enforce"}],
+            },
             "profiles": {
                 "lan": {
                     "upstream_group": "g",
@@ -11561,7 +11581,6 @@ mod tests {
             "upstreams": {"up1": {"addr": "1.1.1.1:53", "proto": "udp"}},
             "upstream_groups": {"g": {"upstreams": ["up1"], "strategy": "failover"}},
             "firewall": {
-                "interfaces": [{"name": "br0", "mode": "enforce"}],
                 "ack_wait_ms": 500
             }
         }))
@@ -11577,10 +11596,13 @@ mod tests {
                 ..FwTuning::default()
             },
         );
-        let mut tbl = crate::dns::interfaces::Table::default();
-        tbl.names.insert(2, Arc::from("br0"));
-        tbl.addrs.insert("192.168.1.1".parse().unwrap(), 2);
-        edge.dns.interfaces.mark_unavailable();
+        let make_tbl = || {
+            let mut tbl = crate::dns::interfaces::Table::default();
+            tbl.names.insert(2, Arc::from("br0"));
+            tbl.addrs.insert("192.168.1.1".parse().unwrap(), 2);
+            tbl
+        };
+        edge.dns.interfaces.set_with_local_uncertainty(make_tbl(), false);
         edge.neighbours.replace_on(&crate::bypass::tests::on_br0(&[
             (src_a1, mac_a),
             (src_a2, mac_a),
@@ -11593,7 +11615,8 @@ mod tests {
         stored.addresses = vec![src_a1.to_string()];
         edge.allows.upsert(stored).unwrap();
         edge.active.store(Arc::new(crate::bypass::tests::active(rt)));
-        edge.fw.config_active(&cfg, &Assignments::default());
+        edge.fw.config_active(&cfg, &edge.assignment);
+        edge.dns.interfaces.mark_unavailable();
 
         // Fill device A's exact per-device share (SHARE = 4096) in shadow, including `(src_a1, dst)`
         // so only `src_a2` is an expansion candidate; total fill = 4096 << 75%.
@@ -11637,7 +11660,7 @@ mod tests {
             })
             .await
         );
-        edge.dns.interfaces.set_with_local_uncertainty(tbl, false);
+        edge.dns.interfaces.set_with_local_uncertainty(make_tbl(), false);
         assert!(
             until(Duration::from_secs(3), || bypass.catchups_completed_for_test()
                 == 1)
@@ -11692,7 +11715,10 @@ mod tests {
 
         let cfg: EdgeConfig = serde_json::from_value(serde_json::json!({
             "edge": {"id": "e-01", "name": "test-edge"},
-            "unifi": {"controller": {"generation": crate::testkit::GENERATION}},
+            "unifi": {
+                "controller": {"generation": crate::testkit::GENERATION},
+                "networks": [{"network": "lan", "destination": "enforce"}],
+            },
             "profiles": {
                 "lan": {
                     "upstream_group": "g",
@@ -11708,7 +11734,6 @@ mod tests {
             "upstreams": {"up1": {"addr": "1.1.1.1:53", "proto": "udp"}},
             "upstream_groups": {"g": {"upstreams": ["up1"], "strategy": "failover"}},
             "firewall": {
-                "interfaces": [{"name": "br0", "mode": "enforce"}],
                 "ack_wait_ms": 500
             }
         }))
@@ -11724,10 +11749,13 @@ mod tests {
                 ..FwTuning::default()
             },
         );
-        let mut tbl = crate::dns::interfaces::Table::default();
-        tbl.names.insert(2, Arc::from("br0"));
-        tbl.addrs.insert("192.168.1.1".parse().unwrap(), 2);
-        edge.dns.interfaces.mark_unavailable();
+        let make_tbl = || {
+            let mut tbl = crate::dns::interfaces::Table::default();
+            tbl.names.insert(2, Arc::from("br0"));
+            tbl.addrs.insert("192.168.1.1".parse().unwrap(), 2);
+            tbl
+        };
+        edge.dns.interfaces.set_with_local_uncertainty(make_tbl(), false);
         edge.neighbours
             .replace_on(&crate::bypass::tests::on_br0(&[(src1, mac), (src_new, mac)]));
         let mut stored = crate::allows::tests::allow("a-noset-rec", picket_api::logs::AllowKind::Ip, 1800);
@@ -11737,7 +11765,8 @@ mod tests {
         stored.addresses = vec![src1.to_string()];
         edge.allows.upsert(stored).unwrap();
         edge.active.store(Arc::new(crate::bypass::tests::active(rt)));
-        edge.fw.config_active(&cfg, &Assignments::default());
+        edge.fw.config_active(&cfg, &edge.assignment);
+        edge.dns.interfaces.mark_unavailable();
 
         let ctl = tokio::spawn(Arc::clone(&edge.fw).run_control());
         let fast = tokio::spawn(Arc::clone(&edge.fw).run_fast());
@@ -11749,7 +11778,7 @@ mod tests {
             .await
         );
         let hellos_before = f.st().hellos;
-        edge.dns.interfaces.set_with_local_uncertainty(tbl, false);
+        edge.dns.interfaces.set_with_local_uncertainty(make_tbl(), false);
         assert!(
             until(Duration::from_secs(3), || bypass.catchups_completed_for_test()
                 == 1)

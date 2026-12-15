@@ -31,6 +31,11 @@ fn tuning(d: &Dirs, socket: PathBuf) -> Tuning {
         ..Default::default()
     };
     picket_edge::testkit::simulate(&mut t);
+    // Name the simulated LAN link `br0`, which the helper's UniFi filter fixture routes into
+    // `UBIOS_LAN_WAN_USER`.
+    t.interfaces = Some(picket_edge::dns::interfaces::Interfaces::simulated(
+        picket_edge::testkit::link_table("br0"),
+    ));
     t.session.heartbeat = Duration::from_millis(300);
     t.session.backoff_min = Duration::from_millis(50);
     t.session.backoff_max = Duration::from_millis(300);
@@ -54,8 +59,8 @@ fn ok_upstream() -> impl Fn(&Msg, &[u8]) -> Act + Send + Sync + 'static {
     }
 }
 
-fn config(up: &FakeUpstream, interfaces: Value) -> Value {
-    json!({
+fn config(up: &FakeUpstream, destination: Option<&str>) -> Value {
+    let mut cfg = json!({
         "edge": {"id": "e-01", "name": "test-edge"},
         "listeners": [{"id": "lan-dns", "proto": "dns", "bind": "127.0.0.1:0"}],
         "lan": "default",
@@ -63,9 +68,13 @@ fn config(up: &FakeUpstream, interfaces: Value) -> Value {
             "firewall": {"add_entries": true, "granularity": "per_device", "grace_s": 120}}},
         "upstreams": {"up1": plain_upstream(up, "udp")},
         "upstream_groups": {"g": {"upstreams": ["up1"], "strategy": "failover"}},
-        "firewall": {"interfaces": interfaces, "ack_wait_ms": 1000},
+        "firewall": {"ack_wait_ms": 1000},
         "logging": {"spool_after_s": 1},
-    })
+    });
+    if let Some(mode) = destination {
+        cfg["unifi"] = json!({"networks": [{"network": picket_edge::testkit::NETWORK, "destination": mode}]});
+    }
+    cfg
 }
 
 async fn start(d: &Dirs, t: Tuning) -> Running {
@@ -115,30 +124,24 @@ fn addr(r: &Running) -> std::net::SocketAddr {
     *r.edge.dns.listeners.local_addrs("lan-dns").first().unwrap()
 }
 
-/// A per-device key: a loopback client's on `lo` (where its queries and traffic arrive), any
-/// other's on br0.
+/// A per-device key on `br0` (where this host's simulated LAN clients arrive).
 fn key(src: &str, dst: &str) -> FwKey {
     let src: IpAddr = src.parse().unwrap();
     FwKey {
         set: SetId::P4,
-        ingress: picket_api::helper::IfName::new(if src.is_loopback() { "lo" } else { "br0" }),
+        ingress: picket_api::helper::IfName::new("br0"),
         src: Some(src),
         dst: dst.parse().unwrap(),
     }
 }
 
-/// Until the edge's `apply` gave the helper `lo`'s per-device sets: the test's client is on
-/// `lo`, and an entry for an interface without its set is refused.
-async fn lo_sets_ready(h: &helperkit::Helper) {
+/// Until the edge's `apply` gave the helper `br0`'s per-device sets: an entry for an interface
+/// without its set is refused.
+async fn br0_sets_ready(h: &helperkit::Helper) {
     assert!(
-        wait_until(T, || h.b.st().sets.contains_key("picket4-lo")).await,
-        "lo's per-device set"
+        wait_until(T, || h.b.st().sets.contains_key("picket4-br0")).await,
+        "br0's per-device set"
     );
-}
-
-/// br0 and, for this host's loopback clients, `lo`: both enforcing.
-fn br0_and_lo() -> Value {
-    json!([{"name": "br0", "mode": "enforce"}, {"name": "lo", "mode": "enforce"}])
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -149,8 +152,10 @@ async fn seeding_apply_and_answers_in_the_set_before_the_reply() {
     let _: picket_api::helper::ApplyResponse = h
         .call(
             kind::APPLY,
-            &serde_json::from_value::<picket_api::helper::ApplyRequest>(json!({"interfaces": br0_and_lo()}))
-                .unwrap(),
+            &serde_json::from_value::<picket_api::helper::ApplyRequest>(
+                json!({"interfaces": [{"name": "br0", "mode": "enforce"}]}),
+            )
+            .unwrap(),
         )
         .await;
     let r0: EnsureResponse = h
@@ -172,7 +177,7 @@ async fn seeding_apply_and_answers_in_the_set_before_the_reply() {
     let core = MockCore::start().await;
     let d = dirs();
     write_edge_json(&d.config, Some(&core), json!({}));
-    let id = core.set_config(&config(&up, br0_and_lo()));
+    let id = core.set_config(&config(&up, Some("enforce")));
     let r = start(&d, tuning(&d, h.path.clone())).await;
     live(&r, &id).await;
     // `apply` once the config is active: the jump sits above the Block All.
@@ -229,10 +234,10 @@ async fn the_reconcile_deletes_unknown_entries_and_a_recreated_set_is_refilled()
     let core = MockCore::start().await;
     let d = dirs();
     write_edge_json(&d.config, Some(&core), json!({}));
-    let id = core.set_config(&config(&up, br0_and_lo()));
+    let id = core.set_config(&config(&up, Some("enforce")));
     let r = start(&d, tuning(&d, h.path.clone())).await;
     live(&r, &id).await;
-    lo_sets_ready(&h).await;
+    br0_sets_ready(&h).await;
     let _ = udp_q(addr(&r), &Q::new("www.example.com", 1)).await;
     assert!(h.has("picket4", Some("127.0.0.1"), "93.184.216.34"));
     // An entry the edge never asked for: the reconcile deletes it and holds `fw_drift`.
@@ -266,7 +271,7 @@ async fn the_reconcile_deletes_unknown_entries_and_a_recreated_set_is_refilled()
     );
     // The set is destroyed behind the helper's back (a reboot-like loss): the helper recreates
     // it empty and reports it; the edge re-sends its live entries.
-    h.b.destroy_behind_back("picket4-lo");
+    h.b.destroy_behind_back("picket4-br0");
     assert!(
         wait_until(T, || h.has("picket4", Some("127.0.0.1"), "93.184.216.34")).await,
         "refilled after rules_repaired"
@@ -288,11 +293,11 @@ async fn a_config_without_the_helper_replaces_one_with_it_only_after_an_empty_ap
     let core = MockCore::start().await;
     let d = dirs();
     write_edge_json(&d.config, Some(&core), json!({}));
-    let id = core.set_config(&config(&up, br0_and_lo()));
+    let id = core.set_config(&config(&up, Some("enforce")));
     let r = start(&d, tuning(&d, h.path.clone())).await;
     live(&r, &id).await;
     assert!(wait_until(T, || h.rules(WAN).iter().any(|x| x.contains("PICKET-FWD"))).await);
-    let id2 = core.set_config(&config(&up, json!([])));
+    let id2 = core.set_config(&config(&up, None));
     core.changed(&id2);
     live(&r, &id2).await;
     assert!(
@@ -313,11 +318,13 @@ async fn an_unreachable_helper_holds_its_condition_and_dns_keeps_answering() {
     let core = MockCore::start().await;
     let d = dirs();
     write_edge_json(&d.config, Some(&core), json!({}));
-    let id = core.set_config(&config(&up, br0_and_lo()));
+    let id = core.set_config(&config(&up, Some("enforce")));
     let mut t = tuning(&d, d.run.join("nobody-listens.sock"));
     t.firewall.seed_wait = Duration::from_millis(200);
     let r = start(&d, t).await;
     live(&r, &id).await;
+    let enforces = picket_api::edge_config::FwMode::Enforce;
+    assert!(wait_until(T, || r.edge.fw.view().modes.get("br0") == Some(&enforces)).await);
     assert!(
         wait_until(T, || r.edge.conditions.is_set("helper_unreachable", None)).await,
         "helper_unreachable"
@@ -383,7 +390,7 @@ async fn restarts_seed_a_healthy_helper_at_once_and_refuse_an_incompatible_one()
     let core = MockCore::start().await;
     let d = dirs();
     write_edge_json(&d.config, Some(&core), json!({}));
-    let id = core.set_config(&config(&up, br0_and_lo()));
+    let id = core.set_config(&config(&up, Some("enforce")));
     let t = || {
         let t = tuning(&d, h.path.clone());
         assert_eq!(t.firewall.seed_wait, Duration::from_secs(5), "the default wait");
@@ -482,8 +489,8 @@ fn contains(hay: &[u8], needle: &[u8]) -> bool {
 
 /// [`config`] with `firewall.confirm_before_answer` on the profile (#133), and an upstream that
 /// gives each name asked for its own address.
-fn confirming(up: &FakeUpstream, interfaces: Value) -> Value {
-    let mut cfg = config(up, interfaces);
+fn confirming(up: &FakeUpstream, destination: Option<&str>) -> Value {
+    let mut cfg = config(up, destination);
     cfg["profiles"]["default"]["firewall"]["confirm_before_answer"] = json!(true);
     cfg
 }
@@ -510,16 +517,16 @@ async fn a_confirming_profile_fails_the_query_when_the_entry_cant_be_added() {
     let d = dirs();
     write_edge_json(&d.config, Some(&core), json!({}));
     // The test's client is 127.0.0.1: the interface it is on enforces.
-    let id = core.set_config(&confirming(&up, json!([{"name": "lo", "mode": "enforce"}])));
+    let id = core.set_config(&confirming(&up, Some("enforce")));
     let r = start(&d, tuning(&d, h.path.clone())).await;
     live(&r, &id).await;
-    lo_sets_ready(&h).await;
+    br0_sets_ready(&h).await;
     assert!(wait_until(T, || r.edge.fw.state.load().connected).await);
     let m = udp_q(addr(&r), &Q::new("www.example.com", 1)).await;
     assert_eq!((m.rcode, m.ede()), (0, vec![]));
     assert!(h.has("picket4", Some("127.0.0.1"), "93.184.216.34"));
     // No room for another entry.
-    let room = |n: u32| h.b.st().sets.get_mut("picket4-lo").unwrap().maxelem = n;
+    let room = |n: u32| h.b.st().sets.get_mut("picket4-br0").unwrap().maxelem = n;
     room(h.members("picket4").len() as u32);
     let m = udp_q(addr(&r), &Q::new("full.example", 1)).await;
     assert_eq!(m.rcode, 2, "SERVFAIL, not an answer the client couldn't use");
@@ -565,23 +572,25 @@ async fn with_the_helper_away_a_confirming_profile_fails_queries_only_where_the_
     let core = MockCore::start().await;
     let d = dirs();
     write_edge_json(&d.config, Some(&core), json!({}));
-    let id = core.set_config(&confirming(&up, json!([{"name": "lo", "mode": "enforce"}])));
+    let id = core.set_config(&confirming(&up, Some("enforce")));
     let mut t = tuning(&d, d.run.join("nobody-listens.sock"));
     t.firewall.seed_wait = Duration::from_millis(200);
     let r = start(&d, t).await;
     live(&r, &id).await;
+    let enforces = picket_api::edge_config::FwMode::Enforce;
+    assert!(wait_until(T, || r.edge.fw.view().modes.get("br0") == Some(&enforces)).await);
     let m = udp_q(addr(&r), &Q::new("www.example.com", 1)).await;
     assert_eq!(m.rcode, 2);
     assert_eq!(m.ede(), vec![(14, "cause=fw_helper_unreachable".to_string())]);
     let snap = r.edge.metrics.snapshot();
     assert_eq!((snap.fw_servfail["helper_unreachable"], snap.fw_ack_late), (1, 0));
     // The same profile on an interface that only monitors: nothing there depends on the entry.
-    let id2 = core.set_config(&confirming(&up, json!([{"name": "lo", "mode": "monitor"}])));
+    let id2 = core.set_config(&confirming(&up, Some("monitor")));
     core.changed(&id2);
     live(&r, &id2).await;
     // The firewall takes a config's modes as the last step of its activation.
     let monitors = picket_api::edge_config::FwMode::Monitor;
-    assert!(wait_until(T, || r.edge.fw.view().modes.get("lo") == Some(&monitors)).await);
+    assert!(wait_until(T, || r.edge.fw.view().modes.get("br0") == Some(&monitors)).await);
     let m = udp_q(addr(&r), &Q::new("www.example.com", 1)).await;
     assert_eq!((m.rcode, m.ede()), (0, vec![]));
     let snap = r.edge.metrics.snapshot();
