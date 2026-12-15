@@ -1016,6 +1016,7 @@ default via fe80::1 dev eth4 table 201 proto ra metric 1024
         let tmp = tempfile::tempdir().unwrap();
         let paths = CspPaths {
             http_config_dir: tmp.path(),
+            vendor_http_dir: None,
             network_images_dir: None,
         };
         let cfg = crate::config::parse_config_str("{}").unwrap();
