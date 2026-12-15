@@ -466,8 +466,7 @@ fn parse_target_table_line(
         return Ok(false);
     }
     if let Some(rest) = line.strip_prefix("-A ") {
-        let mut parts = rest.split_whitespace();
-        let (Some(chain), Some(_arg)) = (parts.next(), parts.next()) else {
+        let Some(chain) = rest.split_whitespace().next() else {
             bail!("malformed rule line in *{expected_table} output: {line:?}");
         };
         rules_by_chain
@@ -1479,11 +1478,21 @@ mod tests {
         let dup = "*nat\n:POSTROUTING ACCEPT [0:0]\nCOMMIT\n*nat\n:POSTROUTING ACCEPT [0:0]\nCOMMIT\n";
         assert!(parse_table_save(dup, "nat", Some("POSTROUTING")).is_err());
 
-        // Unexpected stdout line outside or inside table
+        // Unexpected stdout line outside or inside table (including `-A` with no chain name)
         let outside_garbage = "Warning: error\n*nat\n:POSTROUTING ACCEPT [0:0]\nCOMMIT\n";
         assert!(parse_table_save(outside_garbage, "nat", Some("POSTROUTING")).is_err());
         let inside_garbage = "*nat\n:POSTROUTING ACCEPT [0:0]\n[0:0] -A POSTROUTING -j ACCEPT\nCOMMIT\n";
         assert!(parse_table_save(inside_garbage, "nat", Some("POSTROUTING")).is_err());
+        let bare_append = "*raw\n:OUTPUT ACCEPT [0:0]\n-A \nCOMMIT\n";
+        assert!(parse_table_save(bare_append, "raw", Some("OUTPUT")).is_err());
+
+        // Counter-only accounting rules (`-A PREROUTING` with no extra tokens) are valid iptables-save output.
+        let counter_only = "*raw\n:PREROUTING ACCEPT [0:0]\n:OUTPUT ACCEPT [0:0]\n-A PREROUTING\nCOMMIT\n";
+        let raw_counter = parse_table_save(counter_only, "raw", Some("OUTPUT")).unwrap();
+        assert_eq!(
+            raw_counter.chain_rules("PREROUTING"),
+            &["-A PREROUTING".to_string()]
+        );
 
         // Multi-table dump selects only the requested table and ignores other tables' rules.
         let multi = "\
