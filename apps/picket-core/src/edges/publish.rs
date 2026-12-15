@@ -632,7 +632,7 @@ impl Publisher {
                 .granted_allows
                 .retain(|g| es.requests.granted_allows.contains(g));
             // The UniFi lease and writes don't wait for the held config (#729): a lease that
-            // isn't renewed expires on the edge.
+            // isn't renewed expires on the edge. The lease is one `unifi::lease_beside` chose.
             manifest.assignment.clone_from(&es.requests.assignment);
             manifest
                 .requests
@@ -863,6 +863,23 @@ impl Publisher {
             }
             // Bundle heads within the edge's budget (bundles.md §2 Budget).
             let current = self.current(edge);
+            // The assignment to send should the edge keep this config.
+            let held_lease = match (&es.unifi_issued, &current) {
+                (Some(issued), Some(p)) => {
+                    let previous = p.manifest.assignment.as_ref();
+                    match crate::unifi::lease_beside(state, &shared.unifi, edge, issued, &p.config, previous)
+                        .await
+                    {
+                        Ok(lease) => Some(lease),
+                        Err(e) => {
+                            tracing::warn!(edge, error = %e, "reading the UniFi assignment last sent failed");
+                            failed = Some(e);
+                            continue;
+                        }
+                    }
+                }
+                _ => es.requests.assignment.clone(),
+            };
             let named = current.as_ref().map(|p| &p.manifest.bundles);
             // Both budgets, against what the edge would run (bundles.md §2 Budget, §5).
             let resolved = crate::compiler::budget::resolve(
@@ -893,7 +910,10 @@ impl Publisher {
                 // Over its budgets (a bundle new to the edge, or the verdict directories): its
                 // config and targets stay as they are, and the decision says why; its secrets,
                 // release offer and requests still go out (#154).
-                (Some(_), Some(p)) => keep(&model, edge, (*p.config).clone(), p.targets(), &es),
+                (Some(_), Some(p)) => {
+                    es.requests.assignment.clone_from(&held_lease);
+                    keep(&model, edge, (*p.config).clone(), p.targets(), &es)
+                }
                 // Its first policy waits, but an update can still go out.
                 (Some(_), None) => {
                     changed.extend(self.hold(state, def, &es, None, decision, &mut retire));
@@ -916,6 +936,7 @@ impl Publisher {
                     // The edge keeps its policy, and the decision says why.
                     Some(held) => {
                         tracing::warn!(edge, error = %e, "keeping the previous edge configuration");
+                        es.requests.assignment = held_lease;
                         changed.extend(self.hold(
                             state,
                             def,

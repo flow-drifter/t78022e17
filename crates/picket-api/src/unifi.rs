@@ -791,6 +791,16 @@ impl Topology {
 }
 
 impl Assignment {
+    /// Every profile it names, repeated as often as it names it.
+    pub fn profiles(&self) -> impl Iterator<Item = &str> {
+        self.networks
+            .iter()
+            .flat_map(|n| n.profile.iter().chain(&n.additional))
+            .chain(self.clients.iter().flat_map(|c| &c.profiles))
+            .chain(self.devices.iter().flat_map(|d| &d.profiles))
+            .map(String::as_str)
+    }
+
     /// The canonical bytes an edge fetches (`assignments/<fp>/<id>.json`) and core stores.
     pub fn canonical_bytes(&self) -> Vec<u8> {
         crate::ids::canonical_json(&serde_json::to_value(self).unwrap_or_default())

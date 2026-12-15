@@ -52,6 +52,19 @@ edge with the kernel's interface and neighbour tables replaced by one LAN on the
 `picket-test-edge controller` serves the controller that lists it. Core, assignments, bundles and the
 DNS path are the real ones.
 
+## While a configuration is held
+
+Core can hold an edge's new configuration back, for example over its memory budget, while
+assignments keep changing. An assignment that names a profile the held configuration lacks would
+stop DNS for the clients it applies to (#747). Core keeps sending the previous assignment instead,
+and the networks page says which profile is missing and why.
+
+A read confirms only the assignment built from it, so nothing renews the previous one. Past its
+lease the edge would refuse every client. Core therefore sends the current assignment shortly before
+that, and only the clients of the missing profile lose DNS. It does the same when there is no usable
+previous assignment, as after a change of controller. Every other assignment change waits too while
+the previous one is in use, including one that takes access away.
+
 ## Investigating a query
 
 Keep the exact applied assignment revision and reason with the permitted record.

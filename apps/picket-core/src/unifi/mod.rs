@@ -45,6 +45,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use jiff::Timestamp;
+use picket_api::edge_config::EdgeConfig;
 use picket_api::unifi::{
     Adoption, Assignment, AssignmentLease, ClientAssignment, ControllerConfig, ControllerWrite,
     DeviceAssignment, NetworkAssignment, PROFILE_OBJECT_PREFIX, SiteInventory,
@@ -66,6 +67,9 @@ pub const STALE_REFRESHES: u64 = 3;
 pub const MAX_BINDINGS: usize = 4096;
 /// How far ahead of core's clock a read or snapshot may be dated and still count.
 pub const MAX_SKEW_S: i64 = 60;
+/// How long before its lease ends a previous assignment gives way to the current one
+/// ([`lease_beside`]): two periodic renders, so the edge has the current one by then.
+pub const HANDOVER_S: i64 = 2 * crate::edges::publish::RENDER_EVERY.as_secs().cast_signed();
 /// The edge condition an edge holds while its assignment maps a client's groups or a
 /// device's tags to conflicting profiles.
 pub const CONFLICT_CONDITION: &str = "unifi_assignment_conflict";
@@ -522,6 +526,60 @@ pub fn issue(inputs: &Inputs, model: &Model, def: &EdgeDef) -> Option<Issued> {
         read_id: snapshot.read_id.clone(),
         observed_at: snapshot.observed_at,
     })
+}
+
+/// The profiles `assignment` names that `config` lacks: under that config its edge refuses the
+/// DNS of every client they apply to.
+pub fn lacking(assignment: &Assignment, config: &EdgeConfig) -> BTreeSet<String> {
+    assignment
+        .profiles()
+        .filter(|p| !config.profiles.contains_key(*p))
+        .map(str::to_owned)
+        .collect()
+}
+
+/// The lease to send beside `config` should core hold it, when `issued` is the assignment
+/// now and `previous` the one last sent. One that names a profile `config` lacks waits while the
+/// previous one can stay in use: nothing renews that one, so it goes out only until
+/// [`HANDOVER_S`] before its lease ends. Past the lease the edge would refuse every client,
+/// not only those of the missing profile, so `issued` goes out then.
+pub async fn lease_beside(
+    state: &AppState,
+    inputs: &Inputs,
+    edge: &str,
+    issued: &Issued,
+    config: &EdgeConfig,
+    previous: Option<&AssignmentLease>,
+) -> CoreResult<AssignmentLease> {
+    let current = || issued.lease.clone();
+    if lacking(&issued.assignment, config).is_empty() {
+        return Ok(current());
+    }
+    let (Some(c), Some(previous)) = (inputs.controller(edge), previous) else {
+        return Ok(current());
+    };
+    let mut lease = previous.clone();
+    // A lifetime shortened since holds for it too.
+    lease.expires_at = lease.expires_at.min(
+        lease
+            .observed_at
+            .saturating_add(crate::util::sat_i64(c.max_age_s)),
+    );
+    if lease.expires_at <= inputs.now.as_second().saturating_add(HANDOVER_S) {
+        return Ok(current());
+    }
+    let (e, id) = (edge.to_owned(), lease.id.clone());
+    let Some((body, _)) = state
+        .db
+        .read(move |db| store::assignment_body(db, &e, &id).map_err(crate::error::CoreError::from))
+        .await?
+    else {
+        return Ok(current());
+    };
+    let sent: Assignment = serde_json::from_slice(&body).map_err(anyhow::Error::from)?;
+    // One of a replaced controller, or that lacks a profile itself, is no better.
+    let usable = sent.generation == issued.assignment.generation && lacking(&sent, config).is_empty();
+    Ok(if usable { lease } else { current() })
 }
 
 /// Loads what a render pass needs.

@@ -319,6 +319,35 @@ pub enum AssignmentState {
     Missing,
 }
 
+/// Assignment changes that wait because core holds the edge's configuration back, and that one
+/// lacks profiles they name.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, JsonSchema)]
+pub struct AssignmentWaiting {
+    /// The profiles the edge's configuration lacks.
+    pub profiles: Vec<String>,
+    /// Why core holds the new configuration back.
+    pub reason: String,
+    /// Until when the edge can follow its previous assignment. `None` once it has the current
+    /// one: it then refuses the DNS of clients these profiles apply to.
+    pub previous_until: Option<String>,
+}
+
+fn waiting(s: &AppState, edge: &str, issued: &super::Issued) -> Option<AssignmentWaiting> {
+    let (served, decision) = s.edges.publisher.served(edge);
+    let (served, held) = (served?, decision.held?);
+    let profiles = super::lacking(&issued.assignment, &served.config);
+    (!profiles.is_empty()).then(|| AssignmentWaiting {
+        profiles: profiles.into_iter().collect(),
+        reason: held.message,
+        previous_until: served
+            .manifest
+            .assignment
+            .as_ref()
+            .filter(|l| l.id != issued.lease.id)
+            .map(|l| ts_of(l.expires_at)),
+    })
+}
+
 /// An edge: its controller, its reads and snapshot, and its assignment.
 #[derive(Clone, Debug, Serialize, JsonSchema)]
 pub struct EdgeStatus {
@@ -339,6 +368,8 @@ pub struct EdgeStatus {
     pub applied: Option<String>,
     pub applied_at: Option<String>,
     pub state: AssignmentState,
+    /// Set while assignment changes wait for a configuration core holds back.
+    pub waiting: Option<AssignmentWaiting>,
 }
 
 /// `GET unifi/status`.
@@ -427,6 +458,7 @@ async fn status(State(s): State<SharedState>) -> ApiResult<Json<StatusView>> {
                 applied,
                 applied_at,
                 state,
+                waiting: issued.as_ref().and_then(|i| waiting(&s, &def.id, i)),
             })
         })
         .collect();
