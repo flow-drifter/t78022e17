@@ -25,6 +25,9 @@ export function DevicePicker({ id, value, onChange }: Readonly<{ id: string; val
   // Kept between renders: a new object for the same device would put its name back over what is typed.
   const read = known.data !== undefined;
   const selected = React.useMemo(() => (value ? (devices.find((d) => d.id === value) ?? { id: value, mac: "", edge: "", name: read ? `${value} (not found)` : value }) : null), [devices, value, read]);
+  let none = "No device matches. Use Source address for one no controller lists.";
+  if (known.isPending) none = "Reading the devices…";
+  if (known.isError) none = "The devices could not be read.";
   return (
     <Combobox.Root
       items={devices}
@@ -45,7 +48,7 @@ export function DevicePicker({ id, value, onChange }: Readonly<{ id: string; val
         <Combobox.Positioner align="start" sideOffset={4} className="z-50">
           <Combobox.Popup className="max-h-[min(20rem,var(--available-height))] min-w-(--anchor-width) max-w-(--available-width) overflow-y-auto rounded-md border bg-popover p-1 text-popover-foreground shadow-md outline-none">
             <Combobox.Empty className="text-small text-muted-foreground">
-              <span className="block px-2 py-1.5">{known.error ? "The devices could not be read." : known.isPending ? "Reading the devices…" : "No device matches. Use Source address for one no controller lists."}</span>
+              <span className="block px-2 py-1.5">{none}</span>
             </Combobox.Empty>
             <Combobox.List aria-label="Devices">
               {(d: KnownDevice) => (

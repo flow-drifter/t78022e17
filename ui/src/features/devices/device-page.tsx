@@ -114,15 +114,13 @@ export function DevicePage() {
     return (
       <div className="space-y-4">
         <PageHeader title={title} crumbs={crumbs} />
-        {device === null ? (
+        {device === null && (
           <Empty title="Device not listed">
             No edge&apos;s UniFi controller lists a device with this ID now. A controller gives a device it forgot and found again a new ID.
           </Empty>
-        ) : read.error ? (
-          <ErrorState error={read.error} onRetry={() => void read.refetch()} />
-        ) : (
-          <LoadingState rows={6} />
         )}
+        {read.isPending && <LoadingState rows={6} />}
+        {device === undefined && read.error && <ErrorState error={read.error} onRetry={() => void read.refetch()} />}
       </div>
     );
   const edge = device.edge ?? undefined;
@@ -171,9 +169,9 @@ export function DevicePage() {
         <Panel title="Identity" description="How the edges tell this device from others.">
           <Facts
             items={[
-              ["MAC addresses", <DeviceMacs device={device} />],
-              ["Source addresses", device.addresses.length ? <SafeText mono>{device.addresses.join(", ")}</SafeText> : "—"],
-              ["Seen by", device.edge ? <SafeText>{device.edge}</SafeText> : "—"],
+              ["MAC addresses", <DeviceMacs key="macs" device={device} />],
+              ["Source addresses", device.addresses.length ? <SafeText key="addresses" mono>{device.addresses.join(", ")}</SafeText> : "—"],
+              ["Seen by", device.edge ? <SafeText key="edge">{device.edge}</SafeText> : "—"],
             ]}
           />
         </Panel>
