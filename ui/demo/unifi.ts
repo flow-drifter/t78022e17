@@ -17,6 +17,17 @@ const sites: Record<string, { id: string; name: string }> = {
   [home]: { id: "home", name: "Home" },
   [cabin]: { id: "cabin", name: "Cabin" },
 };
+/** UniFi object IDs, which a real controller gives as UUIDs. */
+export const ids = {
+  main: "17ead656-8770-4e69-9b67-0a8b415df2e7",
+  guests: "7a01a071-f262-4116-8224-626ffecb7141",
+  lab: "b0053f85-acb2-4ac7-b285-199fb5acea26",
+  family: "e9c68645-69dd-4480-8a7f-f7218f71b238",
+  work: "4222e8f3-8954-454c-b7b2-36bcb8003473",
+  infra: "053a3234-f291-4ad0-bbf7-3160aa4b9adc",
+  cabinLan: "1db0981e-6823-4a8a-91b3-00ff8c683d43",
+  cabinTag: "6266ce97-a971-44f5-8c0e-35e7875304c6",
+};
 const mac = (n: number) => "02:00:00:00:00:" + n.toString(16).padStart(2, "0");
 const port = (n: number, label: string) => ({ switch_mac: mac(2), port: n, port_name: label });
 const desk = port(7, "Office desk");
@@ -25,8 +36,8 @@ const ok = (body: unknown, status = 200): Answer => ({ body, status });
 const refuse = (message: string): Answer => ({ status: 409, body: { error: { code: "conflict", message } } });
 
 export const homePolicies: NetworkPolicy[] = [
-  { network: "main", redirect: "check", ipv6: "reject", destination: "enforce" },
-  { network: "guests", redirect: "check", ipv6: "reject", destination: "monitor" },
+  { network: ids.main, redirect: "check", ipv6: "reject", destination: "enforce" },
+  { network: ids.guests, redirect: "check", ipv6: "reject", destination: "monitor" },
 ];
 
 type Station = (ClientView | DeviceView) & { mac: string; name: string };
@@ -44,17 +55,17 @@ export function seedUniFi(devices: SeenDevice[], now: number, consoleIcon?: stri
   const base = { edge: home, generation: controllers[home].generation };
   const atCabin = { edge: cabin, generation: controllers[cabin].generation };
   const networks: NetworkView[] = [
-    { ...base, id: "main", name: "Home", vlan: 1, subnets: ["192.0.2.1/24"], ipv6_pd: true, enabled: true, bindings: [] },
-    { ...base, id: "guests", name: "Guest Wi-Fi", vlan: 20, subnets: ["198.51.100.1/24"], enabled: true, bindings: [] },
-    { ...base, id: "lab", name: "Lab", vlan: 40, subnets: ["203.0.113.1/24"], enabled: true, bindings: [] },
+    { ...base, id: ids.main, name: "Home", vlan: 1, subnets: ["192.0.2.1/24"], ipv6_pd: true, enabled: true, bindings: [] },
+    { ...base, id: ids.guests, name: "Guest Wi-Fi", vlan: 20, subnets: ["198.51.100.1/24"], enabled: true, bindings: [] },
+    { ...base, id: ids.lab, name: "Lab", vlan: 40, subnets: ["203.0.113.1/24"], enabled: true, bindings: [] },
   ];
   const groups: GroupView[] = [
-    { ...base, id: "family", name: "Family devices", kind: "client_group", members: [], bindings: [] },
-    { ...base, id: "work", name: "Work", kind: "client_group", members: [], bindings: [] },
-    { ...base, id: "infra", name: "Network infrastructure", kind: "device_tag", members: [], bindings: [] },
+    { ...base, id: ids.family, name: "Family devices", kind: "client_group", members: [], bindings: [] },
+    { ...base, id: ids.work, name: "Work", kind: "client_group", members: [], bindings: [] },
+    { ...base, id: ids.infra, name: "Network infrastructure", kind: "device_tag", members: [], bindings: [] },
   ];
-  networks.push({ ...atCabin, id: "cabin-lan", name: "Cabin LAN", vlan: 1, enabled: true, bindings: [] });
-  groups.push({ ...atCabin, kind: "device_tag", id: "cabin-tag", name: "Gateway", members: [], bindings: [] });
+  networks.push({ ...atCabin, id: ids.cabinLan, name: "Cabin LAN", vlan: 1, enabled: true, bindings: [] });
+  groups.push({ ...atCabin, kind: "device_tag", id: ids.cabinTag, name: "Gateway", members: [], bindings: [] });
   const bindings: BindingView[] = [];
   function bind(object: string, profile: string, additional = false, ctag?: string) {
     const row = [...networks, ...groups].find(r => r.id === object)!;
@@ -64,34 +75,34 @@ export function seedUniFi(devices: SeenDevice[], now: number, consoleIcon?: stri
       created_at: iso(now), updated_at: iso(now), misleading_name: false, renamed: false,
     });
   }
-  bind("main", "default");
-  bind("main", "guests", true);
-  bind("guests", "guests");
-  bind("family", "kids", false, "family");
-  bind("work", "guests");
-  bind("infra", "default", false, "infrastructure");
+  bind(ids.main, "default");
+  bind(ids.main, "guests", true);
+  bind(ids.guests, "guests");
+  bind(ids.family, "kids", false, "family");
+  bind(ids.work, "guests");
+  bind(ids.infra, "default", false, "infrastructure");
 
-  bind("cabin-lan", "default");
-  bind("cabin-tag", "default");
+  bind(ids.cabinLan, "default");
+  bind(ids.cabinTag, "default");
   const stations: Station[] = [];
   const prefixes = { main: "192.0.2.", lab: "203.0.113.", guests: "198.51.100." };
   function client(n: number, name: string, network: keyof typeof prefixes, uplink: ClientView["uplink"], groups: string[] = [], device?: SeenDevice) {
     stations.push({
       ...base, name, icon: device?.key === "kids-console" ? consoleIcon : undefined, mac: device?.mac ?? mac(n), hostname: device?.key ?? name.toLowerCase().replaceAll(" ", "-"),
       ips: device?.addresses ?? [prefixes[network] + n],
-      groups, network_id: network, active: n !== 25, wired: !!uplink?.switch_mac, uplink,
+      groups, network_id: ids[network], active: n !== 25, wired: !!uplink?.switch_mac, uplink,
       last_seen: n === 25 ? seen - 3600 : seen, effective: [],
     });
   }
   client(20, "Office workstation", "main", desk);
   client(21, "Build VM", "main", desk);
   client(22, "Test VM", "main", desk);
-  client(23, "Kids console", "main", port(5, "Living room"), ["family"], devices.find(d => d.key === "kids-console"));
-  client(24, "Family tablet", "main", { ap_mac: mac(3), essid: "Home" }, ["family"], devices.find(d => d.key === "emma-tablet"));
+  client(23, "Kids console", "main", port(5, "Living room"), [ids.family], devices.find(d => d.key === "kids-console"));
+  client(24, "Family tablet", "main", { ap_mac: mac(3), essid: "Home" }, [ids.family], devices.find(d => d.key === "emma-tablet"));
   client(25, "Guest laptop", "guests", { ap_mac: mac(3), essid: "Guest" });
   client(26, "Lab sensor", "lab", port(8, "Workbench"));
   client(27, "Living room TV", "main", port(4, "TV cabinet"), [], devices.find(d => d.dhcp_name === "living-room-tv"));
-  client(28, "Family laptop", "main", { ap_mac: mac(3), essid: "Home" }, ["family", "work"]);
+  client(28, "Family laptop", "main", { ap_mac: mac(3), essid: "Home" }, [ids.family, ids.work]);
   const infrastructure = [
     { name: "Home gateway", model: "Gateway" },
     { name: "Office switch", model: "Switch", uplink: { switch_mac: mac(1), port: 1 } },
@@ -101,14 +112,14 @@ export function seedUniFi(devices: SeenDevice[], now: number, consoleIcon?: stri
   for (const [i, { name, model, uplink, pending }] of infrastructure.entries()) {
     stations.push({
       ...base, mac: mac(i + 1), name, model, uplink,
-      is_gateway: model === "Gateway", adoption: pending ? "pending" : "adopted", tags: pending ? [] : ["infra"],
+      is_gateway: model === "Gateway", adoption: pending ? "pending" : "adopted", tags: pending ? [] : [ids.infra],
       connected: true, ips: ["192.0.2." + (i + 1)], last_seen: seen, effective: [],
     });
   }
   stations.push(
     { ...atCabin, name: "Cabin gateway", mac: mac(50), is_gateway: true, adoption: "adopted",
-      tags: ["cabin-tag"], connected: false, last_seen: seen - 11520, effective: [] },
-    { ...atCabin, name: "Weather station", mac: mac(51), network_id: "cabin-lan",
+      tags: [ids.cabinTag], connected: false, last_seen: seen - 11520, effective: [] },
+    { ...atCabin, name: "Weather station", mac: mac(51), network_id: ids.cabinLan,
       active: false, groups: [], wired: true, uplink: { switch_mac: mac(50), port: 2 }, last_seen: seen - 11520, effective: [] },
   );
   return {

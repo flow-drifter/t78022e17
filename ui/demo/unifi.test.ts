@@ -4,6 +4,7 @@ import core from "../src/test/fixtures/core.json";
 import wave5 from "../src/test/fixtures/w5.json";
 import { handle } from "./api";
 import { seed } from "./seed";
+import { ids } from "./unifi";
 
 function demo() {
   const state = seed({ ...wave5, ...core });
@@ -37,7 +38,7 @@ describe("UniFi demo", () => {
 
   it("previews a change without saving, then updates only the intended clients", () => {
     const { get, request, home, clients } = demo();
-    const binding = get<BindingView[]>("bindings").find(b => b.object === "main" && !b.additional)!;
+    const binding = get<BindingView[]>("bindings").find(b => b.object === ids.main && !b.additional)!;
     const change = { ...binding, generation: home().controller.generation, profile: "kids" };
     const before = clients();
     const duplicate = { ...change, id: undefined };
@@ -58,8 +59,8 @@ describe("UniFi demo", () => {
 
   it("saves a network's additional profiles together", () => {
     const { get, request, home } = demo();
-    const guests = () => get<BindingView[]>("bindings").filter(b => b.object === "guests");
-    const add = (profile: string) => ({ generation: home().controller.generation, edge: "e-home", kind: "network", object: "guests", profile, additional: true });
+    const guests = () => get<BindingView[]>("bindings").filter(b => b.object === ids.guests);
+    const add = (profile: string) => ({ generation: home().controller.generation, edge: "e-home", kind: "network", object: ids.guests, profile, additional: true });
     const url = () => "/unifi/bindings?read_id=" + encodeURIComponent(home().last_complete_read!.read_id);
     // One refused change refuses the set.
     expect(request("POST", url(), { upsert: [add("kids"), add("guests")] }).status).toBe(409);
@@ -95,7 +96,7 @@ describe("UniFi demo", () => {
     const { request, home, clients } = demo();
     const d = clients().find(d => d.name === "Family laptop")!;
     const config = home().controller;
-    const write = { generation: config.generation, edge: d.edge, op: { set_client_groups: { mac: d.mac, remove: ["work"] } } };
+    const write = { generation: config.generation, edge: d.edge, op: { set_client_groups: { mac: d.mac, remove: [ids.work] } } };
     expect(request("POST", "/unifi/writes", write).status).toBe(202);
     expect(clients().find(c => c.mac === d.mac)?.effective[0].ordinary.profile).toBe("kids");
     expect(request("PUT", "/unifi/controllers/e-home", { ...config, writes: false }).status).toBe(200);
@@ -107,7 +108,7 @@ describe("UniFi demo", () => {
 
   it("shows family coverage and gateway preflight, suspending network policy on controller replacement", () => {
     const { request, get, home } = demo();
-    const read = () => get<PolicyRow[]>("network-policies?edge=e-home").find(n => n.network === "main")!;
+    const read = () => get<PolicyRow[]>("network-policies?edge=e-home").find(n => n.network === ids.main)!;
     expect(read().status?.families?.map(f => f.dns)).toEqual(["redirect", "reject"]);
     expect(request("GET", "/edges/e-home/status").body).toMatchObject({
       gateway: { state: "monitoring", families: [{ state: "verified" }, { state: "verified" }] },
