@@ -1423,7 +1423,7 @@ export type ClientView = {
     icon?: string | null;
     /**
      * The controller's `_id` of its record, which addresses its page; `None` when the controller
-     * gave none (a member only its group lists). Everything else keys by MAC.
+     * gave none. Everything else keys by MAC.
      */
     id?: string | null;
     ips?: Array<string>;
@@ -1582,6 +1582,7 @@ export type ControllerError = {
      * `truncated` (a list over its bound), `no_secret` (the API key isn't available),
      * `multi_site_unsupported` (the controller lists more than one site),
      * `not_granted`, `read_only`, `invalid`, `mismatch` (a write's read-back differs),
+     * `client_known` (a write for a client without a record found one),
      * `http_<status>`.
      */
     code?: string;
@@ -10209,6 +10210,11 @@ export type WriteOp = {
         profile?: string | null;
     };
 } | {
+    remove_member: {
+        group: string;
+        mac: string;
+    };
+} | {
     create_group: {
         kind: GroupKind;
         name: string;
@@ -10247,6 +10253,11 @@ export type WriteRequest = {
          * Its profile; none leaves a client its network's, and refuses a UniFi device's plain DNS.
          */
         profile?: string | null;
+    };
+} | {
+    remove_member: {
+        group: string;
+        mac: string;
     };
 };
 
@@ -10452,7 +10463,7 @@ export type ListAlertsData = {
         /**
          * An alert kind.
          */
-        kind?: 'dnssec_bogus' | 'upstream_disagrees' | 'category_answered' | 'category_blocked' | 'broad_allow' | 'upstream_invalid_spike' | 'edge_key_mismatch' | 'feed_rules_dropped' | 'feed_redirect_added' | 'ui_auth_failures' | 'edge_offline' | 'edge_update_failed' | 'edge_activation_failed' | 'recovery_unavailable' | 'edge_listener_rejected' | 'edge_listener_failed' | 'edge_upstream_down' | 'edge_spool_evicting' | 'edge_memory_low' | 'edge_fw_set_full' | 'edge_fw_repairs' | 'edge_fw_drift' | 'edge_helper_unreachable' | 'edge_ssd_unavailable' | 'edge_diag_off_ssd' | 'edge_spool_off_ssd' | 'edge_cold_unchecked' | 'edge_crash_loop' | 'edge_panic' | 'edge_redirect_missing' | 'edge_unifi_conflict' | 'edge_fw_layout_unknown' | 'edge_fw_catch_all' | 'edge_helper_disabled' | 'edge_page_file_refetched' | 'edge_tls_version_refused' | 'edge_firmware_unsupported' | 'edge_firmware_check_failed' | 'edge_secrets_unavailable' | 'edge_oom_killed' | 'edge_unifi_assignment' | 'edge_unifi_nat' | 'edge_unifi_controller' | 'edge_unifi_assignment_conflict' | 'unifi_read_failed' | 'unifi_snapshot_stale' | 'unifi_snapshot_expired' | 'unifi_profile_object' | 'edge_proxy_unreachable' | 'edge_external_health_failed' | 'edge_external_health_repaired' | 'proxy_unreachable' | 'release_invalid' | 'feed_provider_down' | 'feed_down' | 'feed_stale' | 'feed_added' | 'sqs_queue_down' | 'feed_provider_listing_incomplete' | 'feed_limit_reached' | 'feed_held' | 'feed_rebuilt' | 'bundle_build_failed' | 'bundle_over_budget' | 'bundle_cold_share' | 'broad_block' | 'allow_override' | 'bundle_guardrail' | 'safety_finding' | 'lookup_provider_down' | 'lookup_self_test_failed' | 'dnssec_unavailable' | 'lanca_listener_other_root' | 'trust_store_certificate_expiring' | 'trust_store_certificate_expired' | 'attribution_mismatch' | 'attribution_unavailable' | 'wire_mismatch' | 'transition_false_block' | 'transition_false_allow' | 'core_disk_low' | 'alert_evidence_full';
+        kind?: 'dnssec_bogus' | 'upstream_disagrees' | 'category_answered' | 'category_blocked' | 'broad_allow' | 'upstream_invalid_spike' | 'edge_key_mismatch' | 'feed_rules_dropped' | 'feed_redirect_added' | 'ui_auth_failures' | 'edge_offline' | 'edge_update_failed' | 'edge_activation_failed' | 'recovery_unavailable' | 'edge_listener_rejected' | 'edge_listener_failed' | 'edge_upstream_down' | 'edge_spool_evicting' | 'edge_memory_low' | 'edge_fw_set_full' | 'edge_fw_repairs' | 'edge_fw_drift' | 'edge_helper_unreachable' | 'edge_ssd_unavailable' | 'edge_diag_off_ssd' | 'edge_spool_off_ssd' | 'edge_cold_unchecked' | 'edge_crash_loop' | 'edge_panic' | 'edge_redirect_missing' | 'edge_unifi_conflict' | 'edge_fw_layout_unknown' | 'edge_fw_catch_all' | 'edge_helper_disabled' | 'edge_page_file_refetched' | 'edge_tls_version_refused' | 'edge_firmware_unsupported' | 'edge_firmware_check_failed' | 'edge_secrets_unavailable' | 'edge_oom_killed' | 'edge_unifi_assignment' | 'edge_unifi_nat' | 'edge_unifi_controller' | 'edge_unifi_assignment_conflict' | 'unifi_read_failed' | 'unifi_snapshot_stale' | 'unifi_snapshot_expired' | 'unifi_profile_object' | 'unifi_member_without_client' | 'edge_proxy_unreachable' | 'edge_external_health_failed' | 'edge_external_health_repaired' | 'proxy_unreachable' | 'release_invalid' | 'feed_provider_down' | 'feed_down' | 'feed_stale' | 'feed_added' | 'sqs_queue_down' | 'feed_provider_listing_incomplete' | 'feed_limit_reached' | 'feed_held' | 'feed_rebuilt' | 'bundle_build_failed' | 'bundle_over_budget' | 'bundle_cold_share' | 'broad_block' | 'allow_override' | 'bundle_guardrail' | 'safety_finding' | 'lookup_provider_down' | 'lookup_self_test_failed' | 'dnssec_unavailable' | 'lanca_listener_other_root' | 'trust_store_certificate_expiring' | 'trust_store_certificate_expired' | 'attribution_mismatch' | 'attribution_unavailable' | 'wire_mismatch' | 'transition_false_block' | 'transition_false_allow' | 'core_disk_low' | 'alert_evidence_full';
         /**
          * Items per page (default 100, 1 to 500; else 400).
          */
@@ -18777,11 +18788,11 @@ export type CreateUnifiWriteErrors = {
      */
     401: Error;
     /**
-     * `no_controller`, `controller_changed` (reload the inventory), `multi_site_unsupported` (the latest read lists more than one site), `read_only` (no complete read found a key that may write), `stale_read` (no recent complete read), `no_snapshot` (none within its maximum age), `unsupported` (the controller lacks client groups or device tags), `not_ready` (Picket hasn't made the profile's group or tag yet), `too_many_writes`, `changed` (the controller changed meanwhile). Nothing changed. `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again.
+     * `no_controller`, `controller_changed` (reload the inventory), `multi_site_unsupported` (the latest read lists more than one site), `read_only` (no complete read found a key that may write), `stale_read` (no recent complete read), `no_snapshot` (none within its maximum age), `unsupported` (the controller lacks client groups or device tags), `not_ready` (Picket hasn't made the profile's group or tag yet), `membership_changed` (the last complete read has a record of the client to remove, or the group no longer lists it), `too_many_writes`, `changed` (the controller changed meanwhile). Nothing changed. `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again.
      */
     409: Error;
     /**
-     * `invalid`: an unknown edge, client, device or profile, a malformed op, or profiles it has already. Nothing changed.
+     * `invalid`: an unknown edge, client, device or profile, or a malformed op. Nothing changed.
      */
     422: Error;
     /**

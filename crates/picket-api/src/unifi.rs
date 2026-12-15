@@ -195,6 +195,7 @@ pub struct ControllerError {
     /// `truncated` (a list over its bound), `no_secret` (the API key isn't available),
     /// `multi_site_unsupported` (the controller lists more than one site),
     /// `not_granted`, `read_only`, `invalid`, `mismatch` (a write's read-back differs),
+    /// `client_known` (a write for a client without a record found one),
     /// `http_<status>`.
     pub code: String,
     /// Short text, never a secret.
@@ -329,7 +330,7 @@ pub struct ClientInfo {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub icon: Option<String>,
     /// The controller's `_id` of its record, which addresses its page; `None` when the controller
-    /// gave none (a member only its group lists). Everything else keys by MAC.
+    /// gave none. Everything else keys by MAC.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub id: Option<String>,
     /// Lowercase `aa:bb:cc:dd:ee:ff`.
@@ -350,6 +351,11 @@ pub struct ClientInfo {
     pub last_seen: Option<i64>,
     /// Ids of the client groups it is a member of (all of them, mapped or not).
     pub groups: Vec<String>,
+    /// Only its groups list it: it is in neither the saved nor the active client list. Its groups
+    /// still give it their profiles. `GET unifi/clients` leaves these out, so its schema does too.
+    #[schemars(skip)]
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub group_only: bool,
     pub uplink: Uplink,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub oui: Option<String>,
@@ -514,6 +520,9 @@ pub enum WriteOp {
         #[serde(default)]
         allowed: Vec<String>,
     },
+    /// Take a client the controller has no saved or active record of out of client group `group`,
+    /// any group: a membership left behind (`client_known` once there is a record).
+    RemoveMember { mac: String, group: String },
     /// Create an empty group or tag with this name, one of Picket's.
     CreateGroup { kind: GroupKind, name: String },
     /// Move the members of `from` into `keep`, then delete `from`: two groups or tags that both

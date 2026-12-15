@@ -62,6 +62,14 @@ UniFi and check the next complete read before retrying. Membership changes
 must preserve unrelated groups, and Picket changes only existing clients and
 devices, and only its own groups and tags.
 
+UniFi keeps the group memberships of a client that was forgotten, and the
+group's policy still applies if the device returns. Once two complete reads in
+a row find no saved or active record of a group member, Core raises **UniFi
+group member has no client record** under **Alerts → System health**. Each
+membership can be removed there, also from a group that isn't Picket's. The
+edge checks for a record again right before it removes one. Resolving the
+alert changes nothing in UniFi.
+
 A write is verified by a complete read that started after the edge made it,
 even when that read reaches Core before the edge reports the write. It is
 active on an edge only while that edge applies the current, unexpired

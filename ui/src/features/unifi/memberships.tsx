@@ -40,6 +40,7 @@ function operation(op: WriteView["op"]) {
   if ("merge_groups" in op) return "Merge duplicates of " + op.merge_groups.name;
   if ("delete_group" in op) return "Delete " + op.delete_group.name;
   if ("rename_client" in op) return "Rename " + op.rename_client.mac;
+  if ("remove_member" in op) return "Remove " + op.remove_member.mac + " from a group";
   return "Change profiles of " + op.set_profiles.mac;
 }
 

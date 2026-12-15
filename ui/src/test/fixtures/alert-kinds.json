@@ -1216,6 +1216,31 @@
   "keeps_evidence": false
  },
  {
+  "kind": "unifi_member_without_client",
+  "title": "UniFi group member has no client record",
+  "description": "A UniFi client group lists a MAC address that is in neither the saved nor the active clients of the controller, such as a client that was forgotten. The group's policy still applies if the device reconnects. The details name the groups and the profiles they map to.",
+  "area": "health",
+  "type": "operational",
+  "delay": {
+   "applicable": false,
+   "default_s": null,
+   "effective_s": null,
+   "overridden": false,
+   "min_s": null,
+   "max_s": null,
+   "measures": null,
+   "reason": "Raised, per edge and MAC address, once two complete reads in a row find no record."
+  },
+  "boundary": null,
+  "resolves": {
+   "how": "condition",
+   "condition": null,
+   "when": "Resolved when a complete read finds a client record again, or no client group lists the MAC address any more."
+  },
+  "from_query_records": false,
+  "keeps_evidence": false
+ },
+ {
   "kind": "edge_proxy_unreachable",
   "title": "Edge can't reach a proxy",
   "description": "An edge can't connect to a proxy its upstream groups or lookup providers route through, so they fail there; nothing connects directly instead. A wrong reachable_from on the proxy shows here.",

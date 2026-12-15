@@ -821,6 +821,19 @@ pub const KINDS: &[KindDef] = &[
         NotRaised,
     ),
     k(
+        "unifi_member_without_client",
+        O,
+        H,
+        "UniFi group member has no client record",
+        "A UniFi client group lists a MAC address that is in neither the saved nor the active clients of the controller, such as a client that was forgotten. The group's policy still applies if the device reconnects. The details name the groups and the profiles they map to.",
+        Now("Raised, per edge and MAC address, once two complete reads in a row find no record."),
+        Condition(
+            None,
+            "Resolved when a complete read finds a client record again, or no client group lists the MAC address any more.",
+        ),
+        NotRaised,
+    ),
+    k(
         "edge_proxy_unreachable",
         O,
         H,

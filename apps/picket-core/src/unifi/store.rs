@@ -336,17 +336,7 @@ fn keep_deletions(tx: &Transaction<'_>, id: &str, now: Timestamp) -> CoreResult<
     let names = ObjectRole::ALL.map(|r| r.object_name(id));
     let mut found: Vec<(String, String, GroupKind, String, String)> = Vec::new();
     for c in controllers(tx)? {
-        let body: Option<String> = tx
-            .query_row(
-                "SELECT body_json FROM unifi_sites WHERE edge_id = ?1",
-                [&c.edge],
-                |r| r.get(0),
-            )
-            .optional()?;
-        let inv: SiteInventory = body
-            .as_deref()
-            .and_then(|b| serde_json::from_str(b).ok())
-            .unwrap_or_default();
+        let inv = snapshot_inventory(tx, &c.edge)?.unwrap_or_default();
         for (kind, list) in super::objects::lists(&inv) {
             for g in list.iter().filter(|g| names.contains(&g.name)) {
                 found.push((
@@ -481,11 +471,7 @@ pub fn prune_deletions(c: &mut Connection) -> CoreResult<()> {
                         .any(|(k, l)| *k == d.kind && l.iter().any(|g| g.id == d.id))
                 });
             let again = match ObjectRole::of(&d.name) {
-                Some((_, p)) => {
-                    tx.query_row("SELECT EXISTS (SELECT 1 FROM profiles WHERE id = ?1)", [p], |r| {
-                        r.get(0)
-                    })?
-                }
+                Some((_, p)) => profile_exists(&tx, p)?,
                 None => true,
             };
             if gone || again {
@@ -781,6 +767,18 @@ pub fn snapshot_site(c: &Connection, edge: &str) -> rusqlite::Result<Option<Stri
     .optional()
 }
 
+/// The lists of `edge`'s snapshot.
+pub fn snapshot_inventory(c: &Connection, edge: &str) -> rusqlite::Result<Option<SiteInventory>> {
+    let body: Option<String> = c
+        .query_row(
+            "SELECT body_json FROM unifi_sites WHERE edge_id = ?1",
+            [edge],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(body.and_then(|b| serde_json::from_str(&b).ok()))
+}
+
 /// Stores `s` as `edge`'s snapshot.
 pub fn put_site(
     tx: &Transaction<'_>,
@@ -906,6 +904,7 @@ pub fn op_kind(op: &WriteOp) -> (&'static str, &str) {
     match op {
         WriteOp::RenameClient { mac, .. } => ("rename_client", mac),
         WriteOp::SetProfiles { mac, .. } => ("set_profiles", mac),
+        WriteOp::RemoveMember { mac, .. } => ("remove_member", mac),
         WriteOp::CreateGroup { name, .. } => ("create_group", name),
         WriteOp::MergeGroups { name, .. } => ("merge_groups", name),
         WriteOp::DeleteGroup { name, .. } => ("delete_group", name),
@@ -947,12 +946,15 @@ fn still_wanted(c: &Connection, op: &WriteOp) -> rusqlite::Result<bool> {
         _ => return Ok(true),
     };
     let profile = ObjectRole::of(name).map_or("", |(_, p)| p);
-    let exists: bool = c.query_row(
+    Ok(profile_exists(c, profile)? != deletes)
+}
+
+pub fn profile_exists(c: &Connection, id: &str) -> rusqlite::Result<bool> {
+    c.query_row(
         "SELECT EXISTS (SELECT 1 FROM profiles WHERE id = ?1)",
-        [profile],
+        [id],
         |r| r.get(0),
-    )?;
-    Ok(exists != deletes)
+    )
 }
 
 /// The writes `edge` is asked to make now. The edge asks again right before it makes each.
@@ -1157,6 +1159,10 @@ pub fn shows(inv: &SiteInventory, op: &WriteOp) -> bool {
             profile,
             allowed,
         } => gives_access(list(kind), mac, &access_names(profile.as_deref(), allowed)),
+        WriteOp::RemoveMember { mac, group } => {
+            let mut held = inv.groups.iter().filter(|g| g.members.contains(mac));
+            !held.any(|g| g.id == *group)
+        }
         WriteOp::CreateGroup { kind, name } => list(kind).iter().any(|g| &g.name == name),
         WriteOp::MergeGroups { kind, from: id, .. } | WriteOp::DeleteGroup { kind, id, .. } => {
             !list(kind).iter().any(|g| &g.id == id)

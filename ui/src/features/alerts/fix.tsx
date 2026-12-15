@@ -10,6 +10,7 @@ import type { Alert, AlertKindView } from "@/api/types";
 import { deviceFilter } from "@/features/devices/link";
 import { useFeedStatus } from "@/features/feeds/data";
 import { PendingActions } from "@/features/feeds/updates";
+import { LeftBehindMemberships } from "@/features/unifi/left-behind";
 import { escapeControl } from "@/lib/text";
 import { detailsOf, num, text } from "./kinds";
 
@@ -167,6 +168,7 @@ const FIX: Record<string, (a: Alert, d: Details, deviceId: string | null) => Fix
   unifi_snapshot_stale: controller,
   unifi_snapshot_expired: controller,
   unifi_profile_object: (a) => ({ how: "If it matches no profile, its name is like one of Picket’s but not exactly Picket:Profile: or Picket:Allow: and a profile’s ID, capitals included: rename or delete it in UniFi. Otherwise Picket could not make a change, and the details say why.", places: [{ label: "Open profiles", to: "/profiles" }, edge(a, "Open its UniFi tab", "unifi")] }),
+  unifi_member_without_client: (a) => ({ how: "Remove the device from each group if it should no longer get the group's policy. Resolving this alert changes nothing in UniFi.", places: [networks(a)] }),
   release_invalid: () => ({ how: "Install core again from a release you trust: the edge release it came with does not pass its check.", places: [STATUS] }),
   lanca_listener_other_root: (a) => ({ how: "Check that core's clock is synchronised and that the edge asks for new certificates.", places: [{ label: "Open the LAN CA", to: "/lan-ca" }, edge(a, "Open the edge")] }),
 
@@ -216,6 +218,7 @@ export function FixPanel({ alert: a, deviceId, kind, onActed }: Readonly<{ alert
       <div className="space-y-3 text-body">
         <p>{fix.how}</p>
         {a.kind === "feed_held" && a.feed && <HeldUpdate key={run} feedId={a.feed} run={run} onActed={onActed} />}
+        {a.kind === "unifi_member_without_client" && <LeftBehindMemberships key={a.id} alert={a} />}
         {fix.places.length > 0 && (
           <div className="flex flex-wrap gap-2">
             {fix.places.map((p) => (

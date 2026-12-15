@@ -762,8 +762,7 @@ async fn an_assignment_waits_for_a_held_configs_missing_profile() {
     let publisher = &c.state.edges.publisher;
     let observed = Timestamp::now() - jiff::SignedDuration::from_secs(850);
     post_read(&c, &edge, &read("r1", observed, true, false, "Emma")).await;
-    let network =
-        |object: &str, profile: &str| json!({"object": object, "profile": profile});
+    let network = |object: &str, profile: &str| json!({"object": object, "profile": profile});
     bind(&c, &edge, network("iot", "kids")).await;
     let lan = bind(&c, &edge, network("lan", "home")).await;
     let home = |a: &Value| a["networks"][0]["profile"] == "home" && a["networks"][1]["profile"] == "kids";
@@ -1459,6 +1458,198 @@ async fn an_untracked_group_and_a_failed_change_are_reported() {
     assert_eq!(alerts[0]["details"]["name"], op["create_group"]["name"]);
     assert_eq!(alerts[0]["details"]["error"]["code"], "http_500");
     assert!(!asked(&c, &e1).await.iter().any(|(_, o)| *o == op));
+}
+
+const GONE: &str = "aa:00:00:00:00:09";
+const OPEN: &str = "&state=open";
+
+/// [`read`] by an admin's key now, whose `groups` (of `g-kids` and `g-tv`) also list [`GONE`],
+/// which has no client record. Client 1 is offline, and client 2 (in `g-tv`) has no id.
+fn read_with_gone(read_id: &str, groups: &[&str]) -> Value {
+    let mut r = read(read_id, Timestamp::now(), true, true, "Emma");
+    let site = &mut r["site"];
+    site["clients"][0]["active"] = json!(false);
+    site["clients"][1]["groups"] = json!(["g-tv"]);
+    if !groups.is_empty() {
+        let gone = json!({"mac": GONE, "groups": groups, "group_only": true});
+        site["clients"].as_array_mut().unwrap().push(gone);
+    }
+    let members = |id: &str, known: &str| match groups.contains(&id) {
+        true => json!([known, GONE]),
+        false => json!([known]),
+    };
+    site["groups"] = json!([
+        {"id": "g-kids", "name": "Picket:Profile:kids", "members": members("g-kids", MAC1)},
+        {"id": "g-tv", "name": "TV", "members": members("g-tv", MAC2)}
+    ]);
+    r
+}
+
+/// The alerts about group members without a client record, `filter`ed (`&state=open`).
+async fn without_client(c: &common::Core, filter: &str) -> Vec<Value> {
+    let q = format!("/alerts?kind=unifi_member_without_client{filter}");
+    get(c, &q).await.1["items"].as_array().unwrap().clone()
+}
+
+/// A group member without a saved or active record is an alert once two complete reads in a row
+/// find none, not a listed client. Failed reads change nothing; the alert follows the memberships
+/// and ends with the last one, or with a record.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_group_member_without_a_record_is_an_alert_not_a_client() {
+    let (c, e1, _) = setup(json!({})).await;
+    let post = async |r: Value| {
+        let (st, v) = post_read(&c, &e1, &r).await;
+        assert_eq!(st, StatusCode::OK, "{v}");
+        v["stored"].as_bool().unwrap()
+    };
+    let failed = |id: &str, groups: &[&str]| {
+        let mut r = read_with_gone(id, groups);
+        r["complete"] = json!(false);
+        r["error"] = json!({"code": "timeout", "detail": ""});
+        r
+    };
+    let both = ["g-kids", "g-tv"];
+
+    // Gone in one read and back in the next: never raised, however the reads between them fail.
+    assert!(post(read_with_gone("r1", &both)).await);
+    assert!(!post(failed("r2", &both)).await);
+    assert!(without_client(&c, OPEN).await.is_empty());
+    assert!(post(read_with_gone("r3", &[])).await);
+    assert!(post(read_with_gone("r4", &both)).await);
+    assert!(without_client(&c, "").await.is_empty());
+
+    assert!(post(read_with_gone("r5", &both)).await);
+    assert!(post(read_with_gone("r6", &both)).await);
+    let open = without_client(&c, OPEN).await;
+    assert_eq!(open.len(), 1, "only the member without a record, once: {open:?}");
+    let a = &open[0];
+    assert_eq!(
+        (&a["title"], &a["severity"], &a["area"], &a["edge"], &a["count"]),
+        (
+            &json!("UniFi group member has no client record"),
+            &json!("warning"),
+            &json!("health"),
+            &json!(e1.id),
+            &json!(1)
+        ),
+        "{a}"
+    );
+    let kids = json!({"id": "g-kids", "name": "Picket:Profile:kids", "profile": "kids"});
+    assert_eq!(a["details"]["mac"], GONE);
+    assert_eq!(
+        a["details"]["groups"],
+        json!([kids, {"id": "g-tv", "name": "TV", "profile": null}])
+    );
+
+    // Not a client, though the group still gives it its profile; the offline one and the one
+    // without an id are.
+    let (_, clients) = get(&c, "/unifi/clients").await;
+    let macs: Vec<_> = clients.as_array().unwrap().iter().map(|c| &c["mac"]).collect();
+    assert_eq!(macs, [MAC1, MAC2]);
+    assigned(&e1, |a| {
+        let mut clients = a["clients"].as_array().into_iter().flatten();
+        clients.any(|c| c["mac"] == GONE && c["profiles"] == json!(["kids"]))
+    })
+    .await;
+
+    // A failed read that no longer lists it ends nothing; a complete one takes a group off.
+    assert!(!post(failed("r7", &[])).await);
+    assert_eq!(without_client(&c, OPEN).await, open);
+    assert!(post(read_with_gone("r8", &["g-kids"])).await);
+    let now = without_client(&c, OPEN).await;
+    assert_eq!(
+        (&now[0]["id"], &now[0]["details"]["groups"]),
+        (&a["id"], &json!([kids]))
+    );
+
+    // Resolved by hand while it lasts, it is raised again, as the same alert.
+    let (st, _) = send_ui(&c, Method::POST, &format!("/alerts/{}/resolve", a["id"]), None).await;
+    assert_eq!(st, StatusCode::OK);
+    let (_, writes) = get(&c, "/unifi/writes").await;
+    assert_eq!(writes, json!([]), "resolving changes nothing in UniFi");
+    assert!(post(read_with_gone("r9", &["g-kids"])).await);
+    assert_eq!(without_client(&c, OPEN).await[0]["id"], a["id"]);
+
+    // The record returns, and the client is listed; then it goes again, and so does its last group.
+    let mut back = read_with_gone("r10", &["g-kids"]);
+    back["site"]["clients"][2]["group_only"] = json!(false);
+    assert!(post(back).await);
+    assert!(without_client(&c, OPEN).await.is_empty());
+    assert_eq!(get(&c, "/unifi/clients").await.1.as_array().unwrap().len(), 3);
+    for id in ["r11", "r12"] {
+        assert!(without_client(&c, OPEN).await.is_empty());
+        assert!(post(read_with_gone(id, &["g-kids"])).await);
+    }
+    assert_eq!(without_client(&c, OPEN).await.len(), 1);
+    // Under a new key, a read without client groups doesn't show the membership gone.
+    let key = Some(json!({"value": "k-456"}));
+    let (st, _) = send_ui(&c, Method::PUT, "/secrets/unifi_key", key).await;
+    assert!(st.is_success(), "{st}");
+    let mut no_groups = read("no-groups", Timestamp::now(), true, true, "Emma");
+    no_groups["capabilities"]["groups"] = json!(false);
+    no_groups["site"]["groups"] = json!([]);
+    no_groups["site"]["clients"][0]["groups"] = json!([]);
+    assert!(post(no_groups).await);
+    assert_eq!(without_client(&c, OPEN).await.len(), 1);
+    assert!(post(read_with_gone("r13", &[])).await);
+    assert!(without_client(&c, OPEN).await.is_empty());
+    assert_eq!(without_client(&c, "").await.len(), 1);
+}
+
+/// A membership left behind is removed by `remove_member`, from a group without a profile too, and only while the last complete read shows it. A failed removal leaves
+/// its alert as it was.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_membership_left_behind_is_removed_by_an_ordinary_write() {
+    let (c, e1, _) = setup(json!({})).await;
+    let both = ["g-kids", "g-tv"];
+    let mut read_only = read_with_gone("r1", &both);
+    read_only["capabilities"]["role"] = json!("readonly");
+    post_read(&c, &e1, &read_only).await;
+    let current = generation(&c, &e1).await;
+    let write = async |op: Value| {
+        let body = json!({"generation": current, "edge": e1.id, "op": {"remove_member": op}});
+        let (st, v) = send_ui(&c, Method::POST, "/unifi/writes", Some(body)).await;
+        (st, v["error"]["code"].as_str().unwrap_or_default().to_owned(), v)
+    };
+    let remove = |mac: &str, group: &str| json!({"mac": mac, "group": group});
+    let (st, code, _) = write(remove(GONE, "g-tv")).await;
+    assert_eq!((st, code.as_str()), (StatusCode::CONFLICT, "read_only"));
+
+    post_read(&c, &e1, &read_with_gone("r2", &both)).await;
+    let before = without_client(&c, OPEN).await;
+    assert_eq!(before.len(), 1);
+    // A client with a record, and a group that doesn't list the member.
+    for op in [remove(MAC2, "g-tv"), remove(GONE, "g-none")] {
+        let (st, code, v) = write(op).await;
+        assert_eq!(
+            (st, code.as_str()),
+            (StatusCode::CONFLICT, "membership_changed"),
+            "{v}"
+        );
+    }
+    let (st, _, w) = write(remove(GONE, "g-tv")).await;
+    assert_eq!(st, StatusCode::ACCEPTED, "{w}");
+    until("the removal in the manifest", || async {
+        !e1.manifest(None).await.2["requests"]["controller_writes"].is_null()
+    })
+    .await;
+    assert_eq!(
+        e1.manifest(None).await.2["requests"]["controller_writes"][0]["op"]["remove_member"],
+        json!({"mac": GONE, "group": "g-tv"})
+    );
+
+    let (mut ws, _) = e1.session(hello("b1")).await;
+    let mut hb = heartbeat("b1", Timestamp::now(), 1000, 0);
+    let error = json!({"code": "client_known", "detail": ""});
+    hb["applied"] = json!({"controller_writes": {w["id"].as_str().unwrap(): {"state": "failed", "error": error,
+        "at": Timestamp::now().as_second()}}});
+    send(&mut ws, json!({"type": "heartbeat", "data": hb})).await;
+    until("the removal failed", || async {
+        get(&c, "/unifi/writes").await.1[0]["state"] == "failed"
+    })
+    .await;
+    assert_eq!(without_client(&c, OPEN).await, before);
+    assert_eq!(write(remove(GONE, "g-tv")).await.0, StatusCode::ACCEPTED);
 }
 
 /// A controller that reports another site under the same settings is another controller: its

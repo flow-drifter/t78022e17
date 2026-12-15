@@ -966,7 +966,8 @@ async fn clients(
     for (edge, snap) in selected_snapshots(&l.inputs, &l.model, q.edge.as_deref())? {
         let assignments = edge_assignment(&l.inputs, &l.model, edge);
         let mut granted = super::objects::granted(&snap.inventory.groups, &l.model);
-        for c in &snap.inventory.clients {
+        // A member only its groups list has no client record: it is an alert (`super::orphans`).
+        for c in snap.inventory.clients.iter().filter(|c| !c.group_only) {
             let effective = assignments
                 .iter()
                 .map(|(e, id, a)| {
@@ -1540,6 +1541,9 @@ pub enum WriteRequest {
         #[serde(default)]
         allowed: Vec<String>,
     },
+    /// Take a client without a saved or active record out of a client group that still lists it,
+    /// Picket's or not.
+    RemoveMember { mac: String, group: String },
 }
 
 fn write_view(
@@ -1628,6 +1632,19 @@ pub fn write_op(
             return Ok(WriteOp::RenameClient {
                 mac: mac.clone(),
                 name: name.clone(),
+            });
+        }
+        WriteRequest::RemoveMember { mac, group } => {
+            let left_behind = |c: &ClientInfo| &c.mac == mac && c.group_only && c.groups.contains(group);
+            if !inv.clients.iter().any(left_behind) {
+                return Err(CoreError::ConflictCode(
+                    "membership_changed",
+                    "the client has a record again, or it left the group: nothing is left to remove".into(),
+                ));
+            }
+            return Ok(WriteOp::RemoveMember {
+                mac: mac.clone(),
+                group: group.clone(),
             });
         }
         WriteRequest::SetProfiles {
@@ -2200,14 +2217,14 @@ pub fn routes() -> Routes {
             Op::post(
                 "/unifi/writes",
                 "createUnifiWrite",
-                "Ask an edge to write to its controller: rename a client, or set the profiles a client or UniFi device gets of its own (through Picket's groups or tags; other memberships stay). Needs a recent complete read whose key may write. Answered once queued (202); follow it in GET unifi/writes",
+                "Ask an edge to write to its controller: rename a client, set the profiles a client or UniFi device gets of its own (through Picket's groups or tags; other memberships stay), or remove a client without a record from a group that lists it. Needs a recent complete read whose key may write. Answered once queued (202); follow it in GET unifi/writes",
                 T,
             )
             .body::<WriteBody>()
             .ok::<WriteView>()
             .status("202")
-            .err("409", "`no_controller`, `controller_changed` (reload the inventory), `multi_site_unsupported` (the latest read lists more than one site), `read_only` (no complete read found a key that may write), `stale_read` (no recent complete read), `no_snapshot` (none within its maximum age), `unsupported` (the controller lacks client groups or device tags), `not_ready` (Picket hasn't made the profile's group or tag yet), `too_many_writes`, `changed` (the controller changed meanwhile). Nothing changed.")
-            .err("422", "`invalid`: an unknown edge, client, device or profile, a malformed op, or profiles it has already. Nothing changed."),
+            .err("409", "`no_controller`, `controller_changed` (reload the inventory), `multi_site_unsupported` (the latest read lists more than one site), `read_only` (no complete read found a key that may write), `stale_read` (no recent complete read), `no_snapshot` (none within its maximum age), `unsupported` (the controller lacks client groups or device tags), `not_ready` (Picket hasn't made the profile's group or tag yet), `membership_changed` (the last complete read has a record of the client to remove, or the group no longer lists it), `too_many_writes`, `changed` (the controller changed meanwhile). Nothing changed.")
+            .err("422", "`invalid`: an unknown edge, client, device or profile, or a malformed op. Nothing changed."),
             create_write,
         )
         .route(

@@ -232,6 +232,7 @@ pub async fn store(state: &SharedState, edge: &str, inv: Inventory) -> Result<In
             super::store::insert_read(&tx, &edge, &inv, &observed_s, &now_s)?;
             let ahead = now.as_second().saturating_add(super::MAX_SKEW_S);
             let mut lost = false;
+            let mut ch = crate::alerts::Changes::default();
             if inv.complete
                 && let Some(s) = &inv.site
             {
@@ -242,6 +243,10 @@ pub async fn store(state: &SharedState, edge: &str, inv: Inventory) -> Result<In
                     && super::store::site_capabilities(&tx, &edge)?
                         .is_some_and(|had| lost_capability(&had, &inv.capabilities));
                 if newer && !lost {
+                    // A read that found no client groups on the controller says nothing of them.
+                    if inv.capabilities.groups {
+                        super::orphans::follow(&tx, &alerts, &controller, s, &mut ch)?;
+                    }
                     super::store::put_site(&tx, &edge, s, &inv.read_id, &observed_s, controller.max_age_s)?;
                     super::topology::store_membership(
                         &tx,
@@ -263,7 +268,6 @@ pub async fn store(state: &SharedState, edge: &str, inv: Inventory) -> Result<In
                 }
             }
             super::store::prune_reads(&tx, &edge)?;
-            let mut ch = crate::alerts::Changes::default();
             let key = format!("{READ_FAILED}:{edge}");
             let error = match (&inv.error, inv.complete) {
                 (None, true) if !lost => None,

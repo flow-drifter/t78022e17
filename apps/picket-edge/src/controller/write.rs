@@ -12,6 +12,9 @@
 //!   `accepted` with the error: the read-back and later reads say what took effect.
 //! - A member is never added to a group (or tag) at [`MAX_GROUP_MEMBERS`]: no read could take
 //!   it whole after that.
+//! - The removal of a membership left behind ([`WriteOp::RemoveMember`]) reads the saved and
+//!   active client lists right before its requests, and is refused (`client_known`) once either
+//!   lists the client.
 //! - A client's alias is set on its known-client record (`rest/user/<_id>`).
 //! - A group or tag Picket creates, merges or deletes has a name Picket owns
 //!   ([`ObjectRole`]). The controller takes two of one name, so a create first looks for one and
@@ -71,6 +74,11 @@ pub fn check(w: &ControllerWrite) -> Result<(), ControllerError> {
                 return bad("a profile id isn't one");
             }
         }
+        WriteOp::RemoveMember { mac, group } => {
+            if !is_mac(mac) || !is_object_id(group) {
+                return bad("not a lowercase MAC and a group id");
+            }
+        }
         WriteOp::CreateGroup { name, .. }
         | WriteOp::MergeGroups { name, .. }
         | WriteOp::DeleteGroup { name, .. } => {
@@ -97,6 +105,7 @@ pub fn check(w: &ControllerWrite) -> Result<(), ControllerError> {
 pub fn supported(op: &WriteOp, caps: &picket_api::unifi::Capabilities) -> bool {
     match op {
         WriteOp::RenameClient { .. } => true,
+        WriteOp::RemoveMember { .. } => caps.groups,
         WriteOp::SetProfiles { kind, .. }
         | WriteOp::CreateGroup { kind, .. }
         | WriteOp::MergeGroups { kind, .. }
@@ -125,6 +134,10 @@ pub fn confirms(op: &WriteOp, site: &SiteInventory) -> bool {
             profile,
             allowed,
         } => gives_access(list(kind), mac, &access_names(profile.as_deref(), allowed)),
+        WriteOp::RemoveMember { mac, group } => {
+            let mut held = site.groups.iter().filter(|g| g.members.contains(mac));
+            !held.any(|g| g.id == *group)
+        }
         WriteOp::CreateGroup { kind, name } => list(kind).iter().any(|g| g.name == *name),
         WriteOp::MergeGroups { kind, from: id, .. } | WriteOp::DeleteGroup { kind, id, .. } => {
             !list(kind).iter().any(|g| g.id == *id)
@@ -202,6 +215,7 @@ pub async fn apply(
             let names = access_names(profile.as_deref(), allowed);
             set_profiles(client, gate, name, *kind, mac, &names).await
         }
+        WriteOp::RemoveMember { mac, group } => remove_member(client, gate, name, mac, group).await,
         WriteOp::CreateGroup { kind, name: n } => create(client, gate, name, *kind, n).await,
         WriteOp::MergeGroups {
             kind,
@@ -237,8 +251,30 @@ async fn send(
     Ok(v)
 }
 
+/// Refuses (`client_known`) when the saved or the active client list has `target`.
+async fn no_record(client: &ControllerClient, site: &str, target: &str) -> Result<(), ControllerError> {
+    for list in ["rest/user", "stat/sta"] {
+        let listed = client_list(client, site, list).await?;
+        if listed.iter().any(|c| mac(&c.mac).as_deref() == Some(target)) {
+            return Err(ControllerError::new(
+                code::CLIENT_KNOWN,
+                "the controller has a record of the client again; nothing was changed",
+            ));
+        }
+    }
+    Ok(())
+}
+
 async fn known_clients(client: &ControllerClient, site: &str) -> Result<Vec<WClient>, ControllerError> {
-    let p = legacy(site, "rest/user");
+    client_list(client, site, "rest/user").await
+}
+
+async fn client_list(
+    client: &ControllerClient,
+    site: &str,
+    list: &str,
+) -> Result<Vec<WClient>, ControllerError> {
+    let p = legacy(site, list);
     client
         .get::<Legacy<WClient>>(&p, MAX_LIST_BYTES)
         .await?
@@ -509,6 +545,33 @@ async fn set_profiles(
         Ok(gives_access(&now, target, names))
     });
     Ok(Done::read_back(None, after, partial))
+}
+
+/// Takes `target`, a client without a record, out of client group `id`.
+async fn remove_member(
+    client: &ControllerClient,
+    gate: &dyn Gate,
+    site: &str,
+    target: &str,
+    id: &str,
+) -> Result<Done, ControllerError> {
+    let kind = GroupKind::ClientGroup;
+    let o = Objects { client, site, kind };
+    no_record(client, site, target).await?;
+    let one = [target.to_owned()];
+    // The group while it lists the client: a group that is gone lists no one.
+    let holds = |l: &[Value]| match only(l, id_key(kind), id, "client group") {
+        Ok(g) => Ok(members(g, field(kind))?.contains(&one[0]).then(|| g.clone())),
+        Err(e) if e.code == code::NOT_FOUND => Ok(None),
+        Err(e) => Err(e),
+    };
+    let Some(g) = holds(&o.list().await?)? else {
+        return Ok(nothing_to_do(None));
+    };
+    let body = change(kind, &g, &[], &one)?;
+    send(client, gate, Method::PUT, &o.path(Some(id)), &body).await?;
+    let after = o.list().await.and_then(|l| Ok(holds(&l)?.is_none()));
+    Ok(Done::read_back(None, after, None))
 }
 
 /// What a write finds already done.

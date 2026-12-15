@@ -29,6 +29,8 @@
 //!   snapshot dated ahead of core's clock issues nothing).
 //! - **Writes** ([`store`]): listed in the edge's manifest until it reports them, then verified
 //!   by core when a complete read shows their effect.
+//! - **Memberships without a client** ([`orphans`]): an alert for each group member that two
+//!   complete reads in a row found no client record of.
 //!
 //! - **Topology** ([`topology`]): each edge's timestamped moves, joined with a record on its
 //!   edge, device and time for queries and alerts.
@@ -41,6 +43,7 @@ mod icons;
 pub mod ingest;
 pub mod nat;
 pub mod objects;
+mod orphans;
 pub mod store;
 pub mod topology;
 
