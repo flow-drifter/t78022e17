@@ -1206,19 +1206,21 @@ pub fn client_differs(reference: &[Seen], queries: &[ObjectQuery]) -> bool {
 /// Whether some query's answer turns on a `$ctag` rule: its profile's bundles, read in order to the
 /// first that decides, decide it otherwise without the profile's tag.
 pub fn tag_decides(rev: &ObjectRevision, queries: &[ObjectQuery]) -> bool {
+    // Without the padding: parsing it for every query would take minutes, and none asks its names.
+    let rules: BTreeMap<&String, Vec<&str>> = rev
+        .bundles
+        .iter()
+        .map(|(b, spec)| {
+            let own = spec.rules.iter().map(String::as_str);
+            (b, own.filter(|r| !r.contains(".pad-")).collect())
+        })
+        .collect();
     let decided = |p: &ProfileSpec, q: &ObjectQuery, tags: &[&str]| {
-        let ladder = p.allow.iter().chain(&p.block);
         // A name answered through an alias has no rule of its own: the alias's decide it.
         let name = via_of(&q.name).unwrap_or(&q.name);
-        ladder.filter_map(|b| rev.bundles.get(b)).find_map(|spec| {
-            // The name's own rules: the padding holds no name a query asks.
-            let own: Vec<&str> = spec
-                .rules
-                .iter()
-                .map(String::as_str)
-                .filter(|r| r.contains(name))
-                .collect();
-            let o = outcome_with(spec.purpose, &own, name, q.client, tags);
+        p.allow.iter().chain(&p.block).find_map(|b| {
+            let purpose = rev.bundles.get(b)?.purpose;
+            let o = outcome_with(purpose, &rules[b], name, q.client, tags);
             (!matches!(o, Outcome::None | Outcome::Exception)).then_some(o)
         })
     };
