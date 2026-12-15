@@ -1499,7 +1499,7 @@
       },
       "BindingBody": {
         "additionalProperties": false,
-        "description": "`POST unifi/bindings`; also an `upsert` of `POST unifi/preview`.",
+        "description": "A binding to add or change.",
         "properties": {
           "additional": {
             "default": false,
@@ -1524,7 +1524,7 @@
           },
           "id": {
             "default": null,
-            "description": "In a preview: the binding this one replaces. Not taken by `POST bindings`.",
+            "description": "The binding this one changes: its object stays, and it is confirmed under the controller\nin force. Absent for a new one, whose id core sets.",
             "type": [
               "string",
               "null"
@@ -1548,6 +1548,28 @@
           "object",
           "profile"
         ],
+        "type": "object"
+      },
+      "BindingChanges": {
+        "additionalProperties": false,
+        "description": "Binding changes, deletions first: `POST unifi/preview` tries them, `POST unifi/bindings` saves\nthem.",
+        "properties": {
+          "delete": {
+            "default": [],
+            "description": "Ids of bindings to remove.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "upsert": {
+            "description": "Bindings to add, or (with `id`) to put in place of an existing one.",
+            "items": {
+              "$ref": "#/components/schemas/BindingBody"
+            },
+            "type": "array"
+          }
+        },
         "type": "object"
       },
       "BindingKind": {
@@ -1598,31 +1620,6 @@
             "type": "string"
           }
         ]
-      },
-      "BindingUpdate": {
-        "additionalProperties": false,
-        "description": "`PUT unifi/bindings/{id}`.",
-        "properties": {
-          "ctag": {
-            "default": null,
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "generation": {
-            "description": "Controller generation that supplied the inventory row.",
-            "type": "string"
-          },
-          "profile": {
-            "type": "string"
-          }
-        },
-        "required": [
-          "generation",
-          "profile"
-        ],
-        "type": "object"
       },
       "BindingView": {
         "description": "A binding with where it stands.",
@@ -15032,28 +15029,6 @@
           "device",
           "name"
         ],
-        "type": "object"
-      },
-      "PreviewBody2": {
-        "additionalProperties": false,
-        "description": "`POST unifi/preview`: binding changes to try, never saved.",
-        "properties": {
-          "delete": {
-            "default": [],
-            "description": "Ids of bindings to remove.",
-            "items": {
-              "type": "string"
-            },
-            "type": "array"
-          },
-          "upsert": {
-            "description": "Bindings to add, or (with `id`) to put in place of an existing one.",
-            "items": {
-              "$ref": "#/components/schemas/BindingBody"
-            },
-            "type": "array"
-          }
-        },
         "type": "object"
       },
       "PreviewChange": {
@@ -36691,7 +36666,7 @@
         ]
       },
       "post": {
-        "operationId": "createUnifiBinding",
+        "operationId": "saveUnifiBindings",
         "parameters": [
           {
             "description": "The edge's controller read from the preview. Use an empty value only for removal without a\ncurrent snapshot.",
@@ -36713,182 +36688,7 @@
           "content": {
             "application/json": {
               "schema": {
-                "$ref": "#/components/schemas/BindingBody"
-              }
-            }
-          },
-          "required": true
-        },
-        "responses": {
-          "201": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/BindingView"
-                }
-              }
-            },
-            "description": "Success"
-          },
-          "401": {
-            "$ref": "#/components/responses/Unauthenticated"
-          },
-          "409": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            },
-            "description": "`no_controller` (the edge has none), `no_snapshot`, `object_missing`, `network_disabled` (a disabled or WAN network), `binding_exists`, `needs_network_profile` (an additional profile before the network's own), `too_many_bindings`, `controller_changed` or `snapshot_changed` (the controller or its snapshot changed meanwhile: check again). Nothing changed. `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again."
-          },
-          "422": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            },
-            "description": "`invalid`: an unknown edge or profile, `additional` on a group or tag, a `ctag` on a network or out of format. Nothing changed."
-          },
-          "503": {
-            "$ref": "#/components/responses/Starting"
-          },
-          "default": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            },
-            "description": "Error"
-          }
-        },
-        "security": [
-          {
-            "session": [],
-            "ui": []
-          },
-          {
-            "sessionPlain": [],
-            "ui": []
-          }
-        ],
-        "summary": "Bind an existing network, client group or device tag of an edge's controller to a profile, by its id",
-        "tags": [
-          "unifi"
-        ]
-      }
-    },
-    "/api/ui/v1/unifi/bindings/{id}": {
-      "delete": {
-        "operationId": "deleteUnifiBinding",
-        "parameters": [
-          {
-            "in": "path",
-            "name": "id",
-            "required": true,
-            "schema": {
-              "type": "string"
-            }
-          },
-          {
-            "description": "The edge's controller read from the preview. Use an empty value only for removal without a\ncurrent snapshot.",
-            "in": "query",
-            "name": "read_id",
-            "required": true,
-            "schema": {
-              "type": "string"
-            }
-          },
-          {
-            "$ref": "#/components/parameters/UiMutationHeader"
-          },
-          {
-            "$ref": "#/components/parameters/DatasetHeader"
-          }
-        ],
-        "responses": {
-          "204": {
-            "description": "Success"
-          },
-          "401": {
-            "$ref": "#/components/responses/Unauthenticated"
-          },
-          "409": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            },
-            "description": "`snapshot_changed` (preview again) or `has_additional` (remove additional profiles first). `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again."
-          },
-          "503": {
-            "$ref": "#/components/responses/Starting"
-          },
-          "default": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            },
-            "description": "Error"
-          }
-        },
-        "security": [
-          {
-            "session": [],
-            "ui": []
-          },
-          {
-            "sessionPlain": [],
-            "ui": []
-          }
-        ],
-        "summary": "Remove a binding",
-        "tags": [
-          "unifi"
-        ]
-      },
-      "put": {
-        "operationId": "updateUnifiBinding",
-        "parameters": [
-          {
-            "in": "path",
-            "name": "id",
-            "required": true,
-            "schema": {
-              "type": "string"
-            }
-          },
-          {
-            "description": "The edge's controller read from the preview. Use an empty value only for removal without a\ncurrent snapshot.",
-            "in": "query",
-            "name": "read_id",
-            "required": true,
-            "schema": {
-              "type": "string"
-            }
-          },
-          {
-            "$ref": "#/components/parameters/UiMutationHeader"
-          },
-          {
-            "$ref": "#/components/parameters/DatasetHeader"
-          }
-        ],
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/BindingUpdate"
+                "$ref": "#/components/schemas/BindingChanges"
               }
             }
           },
@@ -36899,7 +36699,10 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/BindingView"
+                  "items": {
+                    "$ref": "#/components/schemas/BindingView"
+                  },
+                  "type": "array"
                 }
               }
             },
@@ -36916,7 +36719,7 @@
                 }
               }
             },
-            "description": "`binding_exists`, and as `POST unifi/bindings` for the object in the current snapshot. `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again."
+            "description": "`no_controller` (the edge has none), `no_snapshot`, `object_missing`, `network_disabled` (a disabled or WAN network), `binding_exists`, `needs_network_profile` (an additional profile before the network's own), `has_additional` (a network's own profile removed before its additional ones), `too_many_bindings`, `controller_changed` or `snapshot_changed` (the controller, its snapshot or the edge's bindings changed meanwhile: preview again). Nothing changed. `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again."
           },
           "422": {
             "content": {
@@ -36926,7 +36729,7 @@
                 }
               }
             },
-            "description": "`invalid`: an unknown profile or a ctag out of format."
+            "description": "`invalid`: an unknown edge, profile or binding id, `additional` on a group or tag, a `ctag` on a network or out of format, an `id` of another object's binding, or changes of no edge or several. Nothing changed."
           },
           "503": {
             "$ref": "#/components/responses/Starting"
@@ -36952,7 +36755,7 @@
             "ui": []
           }
         ],
-        "summary": "Change a binding's profile or ctag, and confirm it under the controller in force (a binding made under another generation applies only once confirmed)",
+        "summary": "Save a previewed set of changes to one edge's bindings, all or none; gives the bindings added or changed",
         "tags": [
           "unifi"
         ]
@@ -37690,7 +37493,7 @@
           "content": {
             "application/json": {
               "schema": {
-                "$ref": "#/components/schemas/PreviewBody2"
+                "$ref": "#/components/schemas/BindingChanges"
               }
             }
           },

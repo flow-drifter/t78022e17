@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import { act, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import fixtures from "@/test/fixtures/core.json";
-import { mockApi, type Route } from "@/test/mock-api";
+import { mockApi, type Call, type Route } from "@/test/mock-api";
 import { renderApp } from "@/test/render";
 
 const T = { timeout: 5000 };
@@ -48,6 +48,8 @@ function inventory(writes: boolean, extra: Route[] = []) {
     { path: "/unifi/groups", body: [group, { ...group, id: "unmapped", name: "Other", bindings: [] }] },
   ]);
 }
+
+const saves = (calls: Call[]) => calls.filter((c) => c.method === "POST" && c.path === "/unifi/bindings");
 
 describe("UniFi assignments", () => {
   it("keeps reads scoped to the selected edge and shows controller permissions separately from activation", async () => {
@@ -229,6 +231,68 @@ describe("UniFi assignments", () => {
   });
 });
 
+describe("Additional profiles", () => {
+  const named = (id: string, profile: string, extra = {}) =>
+    ({ ...binding, id, profile, kind: "network", object: network.id, name: network.name, name_at_bind: network.name, additional: true, ...extra });
+  const profiles = { path: "/profiles", body: { items: ["default", "kids", "guests", "office"].map((id) => ({ id, name: id.charAt(0).toUpperCase() + id.slice(1) })), next_cursor: null } };
+  const bound = (...extras: object[]): Route[] => [
+    profiles,
+    { path: "/unifi/networks", body: [{ ...network, bindings: [named("own", "default", { additional: false }), ...extras] }] },
+    { method: "POST", path: "/unifi/preview", body: { bindings: [], edges: [{ ...scope, read_id: "sample", before: "r2", after: "r3", changes: [], truncated: false }] } },
+    { method: "POST", path: "/unifi/bindings", body: [] },
+  ];
+
+  it("previews and saves every ticked and unticked profile together", async () => {
+    const user = userEvent.setup();
+    const { calls } = inventory(false, bound(named("n-kids", "kids")));
+    renderApp("/networks/north/network/net1");
+    const box = (name: string) => screen.getByRole("checkbox", { name });
+    expect(await screen.findByRole("checkbox", { name: "Guests" }, T)).not.toBeChecked();
+    expect(box("Kids")).toBeChecked();
+    await user.click(box("Guests"));
+    await user.click(box("Office"));
+    await user.click(box("Kids"));
+    expect(box("Guests")).toBeChecked();
+    expect(box("Office")).toBeChecked();
+    expect(box("Kids")).not.toBeChecked();
+    await user.click(screen.getByRole("button", { name: "Preview assignment" }));
+    await waitFor(() => expect(screen.getByRole("button", { name: "Save assignment" })).toBeEnabled());
+    await user.click(screen.getByRole("button", { name: "Save assignment" }));
+    await waitFor(() => expect(saves(calls)).toHaveLength(1));
+    const added = { generation: "current", edge: "north", kind: "network", object: "net1", additional: true };
+    expect(saves(calls)[0]!.body).toEqual({ upsert: [{ ...added, profile: "guests" }, { ...added, profile: "office" }], delete: ["n-kids"] });
+    expect(calls.find((c) => c.path === "/unifi/preview")?.body).toEqual(saves(calls)[0]!.body);
+  });
+
+  it("needs a new preview after another tick, and none once the ticks are undone", async () => {
+    const user = userEvent.setup();
+    inventory(false, bound());
+    renderApp("/networks/north/network/net1");
+    await user.click(await screen.findByRole("checkbox", { name: "Guests" }, T));
+    await user.click(screen.getByRole("button", { name: "Preview assignment" }));
+    expect(await screen.findByRole("button", { name: "Save assignment" })).toBeVisible();
+    await user.click(screen.getByRole("checkbox", { name: "Office" }));
+    expect(screen.queryByRole("button", { name: "Save assignment" })).toBeNull();
+    await user.click(screen.getByRole("checkbox", { name: "Office" }));
+    await user.click(screen.getByRole("checkbox", { name: "Guests" }));
+    expect(screen.queryByRole("button", { name: "Preview assignment" })).toBeNull();
+  });
+
+  it("confirms or removes a profile left inactive by a replaced controller", async () => {
+    const user = userEvent.setup();
+    const { calls } = inventory(false, bound(named("n-kids", "kids", { state: "controller_changed" })));
+    renderApp("/networks/north/network/net1");
+    const kids = await screen.findByRole("checkbox", { name: /Kids/ }, T);
+    expect(kids).not.toBeChecked();
+    expect(screen.getByRole("button", { name: "Preview removal" })).toBeEnabled();
+    await user.click(kids);
+    await user.click(screen.getByRole("button", { name: "Preview assignment" }));
+    await waitFor(() => expect(screen.getByRole("button", { name: "Save assignment" })).toBeEnabled());
+    await user.click(screen.getByRole("button", { name: "Save assignment" }));
+    await waitFor(() => expect(saves(calls)).toMatchObject([{ body: { upsert: [{ id: "n-kids", profile: "kids" }], delete: [] } }]));
+  });
+});
+
 describe("Network paths", () => {
   it("opens a network at its own path and goes back to the filtered list", async () => {
     const user = userEvent.setup();
@@ -334,7 +398,7 @@ describe("UniFi configuration", () => {
     const { calls } = inventory(false, [
       { path: "/unifi/groups", body: [{ ...group, bindings: [old] }] },
       { method: "POST", path: "/unifi/preview", body: { bindings: [binding], edges: [{ ...scope, read_id: "sample", before: "r2", after: "r3", changes: [], truncated: false }] } },
-      { method: "PUT", path: "/unifi/bindings/b1", body: binding },
+      { method: "POST", path: "/unifi/bindings", body: [binding] },
     ]);
     renderApp("/networks");
     const button = await screen.findByRole("button", { name: group.name }, T);
@@ -345,11 +409,9 @@ describe("UniFi configuration", () => {
     expect(editor.getByRole("alert")).toHaveTextContent("different controller");
     await user.click(editor.getByRole("button", { name: "Preview assignment" }));
     await waitFor(() => expect(editor.getByRole("button", { name: "Save assignment" })).toBeEnabled());
-    expect(calls.some((c) => c.method === "PUT")).toBe(false);
+    expect(saves(calls)).toEqual([]);
     await user.click(editor.getByRole("button", { name: "Save assignment" }));
-    await waitFor(() => expect(calls.find((c) => c.method === "PUT")).toMatchObject({
-      path: "/unifi/bindings/b1", body: { profile: "kids", ctag: null },
-    }));
+    await waitFor(() => expect(saves(calls)).toMatchObject([{ body: { upsert: [{ id: "b1", profile: "kids", ctag: null }] } }]));
   });
 
   it("updates a binding with the previewed tag and retains its stable ID after a rename", async () => {
@@ -358,7 +420,7 @@ describe("UniFi configuration", () => {
     const { calls } = inventory(false, [
       { method: "GET", path: "/unifi/groups", body: [{ ...group, bindings: [existing] }] },
       { method: "POST", path: "/unifi/preview", body: { bindings: [], edges: [{ ...scope, read_id: "sample", before: "r2", after: "r3", changes: [], truncated: false }] } },
-      { method: "PUT", path: "/unifi/bindings/b1", body: { ...existing, ctag: "campus" } },
+      { method: "POST", path: "/unifi/bindings", body: [{ ...existing, ctag: "campus" }] },
     ]);
     renderApp("/networks");
     expect(await screen.findByText("Previous name", {}, T)).toBeVisible();
@@ -369,10 +431,11 @@ describe("UniFi configuration", () => {
     await user.click(editor.getByRole("button", { name: "Preview assignment" }));
     await waitFor(() => expect(editor.getByRole("button", { name: "Save assignment" })).toBeEnabled());
     await user.click(editor.getByRole("button", { name: "Save assignment" }));
-    await waitFor(() => expect(calls.filter((c) => c.method === "PUT")).toHaveLength(1));
-    expect(calls.find((c) => c.method === "PUT")?.query.get("read_id")).toBe("sample");
-    expect(calls.find((c) => c.method === "PUT")).toMatchObject({ path: "/unifi/bindings/b1", body: { profile: "kids", ctag: "campus" } });
-    expect(calls.find((c) => c.method === "POST")?.body).toMatchObject({ upsert: [{ id: "b1", ctag: "campus", object: group.id }] });
+    await waitFor(() => expect(saves(calls)).toHaveLength(1));
+    expect(saves(calls)[0]!.query.get("read_id")).toBe("sample");
+    expect(saves(calls)[0]!.body).toMatchObject({ upsert: [{ id: "b1", profile: "kids", ctag: "campus", object: group.id }] });
+    // What is saved is what was previewed.
+    expect(calls.find((c) => c.path === "/unifi/preview")?.body).toEqual(saves(calls)[0]!.body);
   });
 });
 

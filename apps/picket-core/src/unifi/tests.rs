@@ -5,7 +5,7 @@ use picket_api::unifi::{
     Adoption, ClientInfo, DeviceInfo, Group, Network, SiteInventory, Source, WriteOp, effective, select,
 };
 
-use super::api::{BindingBody, ControllerBody, PreviewBody, check_binding, check_controller, preview};
+use super::api::{BindingBody, BindingChanges, ControllerBody, check_binding, check_controller, preview};
 use super::*;
 use crate::error::CoreError;
 
@@ -454,7 +454,7 @@ fn a_preview_lists_what_would_change_on_the_edges_touched() {
     let m = model();
     let i = inputs(standard());
     let p = preview(
-        &PreviewBody {
+        &BindingChanges {
             upsert: vec![BindingBody {
                 generation: "gen1".into(),
                 id: Some("b1".into()),
@@ -486,7 +486,7 @@ fn a_preview_lists_what_would_change_on_the_edges_touched() {
     // Nothing stored: the inputs are as they were.
     assert_eq!(i.bindings, standard());
     // Deleting the network's own profile first is refused like the API refuses it.
-    let mut changes = PreviewBody {
+    let mut changes = BindingChanges {
         upsert: vec![],
         delete: vec!["b1".into()],
     };
@@ -497,7 +497,7 @@ fn a_preview_lists_what_would_change_on_the_edges_touched() {
     changes.delete.push("b2".into());
     assert!(preview(&changes, &m, &i, "now").is_ok());
     let bad = preview(
-        &PreviewBody {
+        &BindingChanges {
             upsert: vec![],
             delete: vec!["nope".into()],
         },

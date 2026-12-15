@@ -42,20 +42,34 @@ describe("UniFi demo", () => {
     const before = clients();
     const duplicate = { ...change, id: undefined };
     expect(request("POST", "/unifi/preview", { upsert: [duplicate] }).status).toBe(409);
-    expect(request("POST", "/unifi/bindings", duplicate).status).toBe(400);
+    expect(request("POST", "/unifi/bindings", { upsert: [duplicate] }).status).toBe(400);
     const result = request("POST", "/unifi/preview", { upsert: [change] }).body as PreviewView;
     const names = result.edges[0].changes.map(c => c.name);
     expect(names).toContain("Build VM");
     expect(names).not.toContain("Kids console");
     expect(clients()).toEqual(before);
-    const url = "/unifi/bindings/" + binding.id;
-    const reviewed = "?read_id=" + encodeURIComponent(result.edges[0].read_id);
-    expect(request("POST", "/unifi/bindings" + reviewed, duplicate).status).toBe(409);
-    expect(request("PUT", url, change).status).toBe(400);
-    expect(request("PUT", url + reviewed, change).status).toBe(200);
-    expect(request("DELETE", url + reviewed).status).toBe(409);
+    const url = "/unifi/bindings?read_id=" + encodeURIComponent(result.edges[0].read_id);
+    expect(request("POST", url, { upsert: [duplicate] }).status).toBe(409);
+    expect(request("POST", url, { upsert: [change] }).status).toBe(200);
+    expect(request("POST", url, { delete: [binding.id] }).status).toBe(409);
     expect(clients().find(d => d.name === "Build VM")!.effective[0].ordinary.profile).toBe("kids");
     expect(request("DELETE", "/profiles/guests").status).toBe(409);
+  });
+
+  it("saves a network's additional profiles together", () => {
+    const { get, request, home } = demo();
+    const guests = () => get<BindingView[]>("bindings").filter(b => b.object === "guests");
+    const add = (profile: string) => ({ generation: home().controller.generation, edge: "e-home", kind: "network", object: "guests", profile, additional: true });
+    const url = () => "/unifi/bindings?read_id=" + encodeURIComponent(home().last_complete_read!.read_id);
+    // One refused change refuses the set.
+    expect(request("POST", url(), { upsert: [add("kids"), add("guests")] }).status).toBe(409);
+    expect(guests().map(b => b.profile)).toEqual(["guests"]);
+    expect(request("POST", url(), { upsert: [add("default"), add("kids")] }).status).toBe(200);
+    expect(guests().map(b => b.profile)).toEqual(["guests", "default", "kids"]);
+    expect(new Set(guests().map(b => b.id)).size).toBe(3);
+    const removed = guests().filter(b => b.additional).map(b => b.id);
+    expect(request("POST", url(), { delete: removed }).status).toBe(200);
+    expect(guests().map(b => b.profile)).toEqual(["guests"]);
   });
 
   it("keeps historical evidence when the client moves, is renamed and the record expires", () => {

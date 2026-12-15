@@ -5,7 +5,7 @@
 //! | `GET controllers`, `GET`, `PUT`, `DELETE controllers/{edge}` | each integrated edge's own single-site controller |
 //! | `GET status` | per integrated edge: its controller's reads, its snapshot's age, its assignment |
 //! | `GET networks`, `clients`, `devices`, `groups` (`?edge=`) | the snapshots' objects, with bindings and effective profiles |
-//! | `GET bindings` (`?edge=`), `POST bindings`, `PUT`/`DELETE bindings/{id}` | the bindings |
+//! | `GET bindings` (`?edge=`), `POST bindings` | the bindings; a previewed set of changes saved, all or none |
 //! | `POST preview` | what binding changes would change, without saving them |
 //! | `GET profile-usage` (`?profile=`) | the bindings and edges each profile serves |
 //! | `GET writes`, `POST writes` (`202`) | controller writes and how far each got |
@@ -508,13 +508,14 @@ fn binding_view(b: &Binding, model: &Model, inputs: &Inputs, all: &[Binding]) ->
     }
 }
 
-/// `POST unifi/bindings`; also an `upsert` of `POST unifi/preview`.
+/// A binding to add or change.
 #[derive(Clone, Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct BindingBody {
     /// Controller generation that supplied the inventory row.
     pub generation: String,
-    /// In a preview: the binding this one replaces. Not taken by `POST bindings`.
+    /// The binding this one changes: its object stays, and it is confirmed under the controller
+    /// in force. Absent for a new one, whose id core sets.
     #[serde(default)]
     pub id: Option<String>,
     /// The integrated edge that owns it; the object is of its controller.
@@ -527,17 +528,6 @@ pub struct BindingBody {
     #[serde(default)]
     pub additional: bool,
     /// Groups and tags only: the `$ctag` value its members carry, 1 to 64 of `a-z0-9_-`.
-    #[serde(default)]
-    pub ctag: Option<String>,
-}
-
-/// `PUT unifi/bindings/{id}`.
-#[derive(Clone, Debug, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct BindingUpdate {
-    /// Controller generation that supplied the inventory row.
-    pub generation: String,
-    pub profile: String,
     #[serde(default)]
     pub ctag: Option<String>,
 }
@@ -669,71 +659,6 @@ fn snapshot_read(inputs: &Inputs, edge: &str) -> String {
         .unwrap_or_default()
 }
 
-/// Checks `b` again in the transaction that stores it, against what that transaction sees: the
-/// controller generation, the snapshot it was checked against (`read_id`), its profile, and the
-/// other bindings of its object (without `replacing`). A change in between is refused, never
-/// stored half-checked.
-fn recheck(
-    tx: &rusqlite::Transaction<'_>,
-    b: &Binding,
-    read_id: &str,
-    replacing: Option<&str>,
-) -> CoreResult<()> {
-    if replacing.is_none() {
-        let count: usize = tx.query_row("SELECT count(*) FROM unifi_bindings", [], |r| r.get(0))?;
-        check_limit(count)?;
-    }
-    if store::generation(tx, &b.edge)?.as_deref() != Some(b.generation.as_str()) {
-        return Err(CoreError::ConflictCode(
-            "controller_changed",
-            "the UniFi controller changed meanwhile: check the binding again".into(),
-        ));
-    }
-    let current: Option<String> = rusqlite::OptionalExtension::optional(tx.query_row(
-        "SELECT read_id FROM unifi_sites WHERE edge_id = ?1",
-        [&b.edge],
-        |r| r.get(0),
-    ))?;
-    if current.as_deref() != Some(read_id) {
-        return Err(CoreError::ConflictCode(
-            "snapshot_changed",
-            "a newer controller read arrived meanwhile: check the binding again".into(),
-        ));
-    }
-    let profile: bool = tx.query_row(
-        "SELECT EXISTS (SELECT 1 FROM profiles WHERE id = ?1)",
-        [&b.profile],
-        |r| r.get(0),
-    )?;
-    if !profile {
-        return Err(CoreError::Invalid(format!("profile: no profile {:?}", b.profile)));
-    }
-    let others: Vec<Binding> = store::bindings(tx, Some(&b.edge))?
-        .into_iter()
-        .filter(|x| x.kind == b.kind && x.object == b.object && Some(x.id.as_str()) != replacing)
-        .collect();
-    if others
-        .iter()
-        .any(|x| x.profile == b.profile || (!x.additional && !b.additional))
-    {
-        return Err(CoreError::ConflictCode(
-            "binding_exists",
-            "the object already has this binding".into(),
-        ));
-    }
-    if b.additional
-        && !others
-            .iter()
-            .any(|x| !x.additional && x.generation == b.generation)
-    {
-        return Err(CoreError::ConflictCode(
-            "needs_network_profile",
-            "an additional profile needs the network's own profile first".into(),
-        ));
-    }
-    Ok(())
-}
-
 fn new_binding_id() -> String {
     format!("b-{:012x}", rand::random::<u64>() & 0xffff_ffff_ffff)
 }
@@ -780,145 +705,83 @@ impl Reviewed {
     }
 }
 
-async fn create_binding(
+/// Saves every change of `body`, or none. They are worked out as the preview works them out, so
+/// what is stored is what it showed; the transaction then refuses if anything they were worked
+/// out from has changed meanwhile.
+async fn save_bindings(
     State(s): State<SharedState>,
     ApiQuery(reviewed): ApiQuery<Reviewed>,
-    ApiJson(body): ApiJson<BindingBody>,
-) -> ApiResult<(StatusCode, Json<BindingView>)> {
-    if body.id.is_some() {
-        return Err(ApiError::unprocessable("id: set by core"));
-    }
+    ApiJson(body): ApiJson<BindingChanges>,
+) -> ApiResult<Json<Vec<BindingView>>> {
+    body.check_size()?;
     let model = s.config.model().await?;
     let inputs = super::inputs(&s).await?;
-    let now = s.clock.now_ts();
-    let b = check_binding(&body, new_binding_id(), &model, &inputs, &inputs.bindings, &now)?;
-    let read_id = snapshot_read(&inputs, &b.edge);
-    reviewed.check(&read_id)?;
-    let stored = b.clone();
-    s.db.write(move |c| {
-        let tx = c.transaction()?;
-        recheck(&tx, &stored, &read_id, None)?;
-        store::insert_binding(&tx, &stored)?;
-        tx.commit()?;
-        Ok::<_, CoreError>(())
-    })
-    .await?;
-    s.edges.publisher.trigger(Some(&b.edge));
-    let mut all = inputs.bindings.clone();
-    all.push(b.clone());
-    Ok((StatusCode::CREATED, Json(binding_view(&b, &model, &inputs, &all))))
-}
-
-async fn update_binding(
-    State(s): State<SharedState>,
-    ApiPath(id): ApiPath<String>,
-    ApiQuery(reviewed): ApiQuery<Reviewed>,
-    ApiJson(body): ApiJson<BindingUpdate>,
-) -> ApiResult<Json<BindingView>> {
-    let model = s.config.model().await?;
-    let inputs = super::inputs(&s).await?;
-    let old = inputs
-        .bindings
-        .iter()
-        .find(|b| b.id == id)
-        .cloned()
-        .ok_or_else(|| ApiError::not_found("no such binding"))?;
-    match &body.ctag {
-        Some(_) if old.kind == BindingKind::Network => {
-            return Err(ApiError::unprocessable("ctag: groups and tags only"));
-        }
-        Some(t) if !is_ctag(t) => return Err(ApiError::unprocessable("ctag: 1 to 64 of a-z, 0-9, _ and -")),
-        _ => {}
-    }
-    // Checked as a new binding of the same object: saving it confirms it under the controller in
-    // force, so the object must be in the edge's snapshot of that controller now.
-    let others: Vec<Binding> = inputs
-        .bindings
-        .iter()
-        .filter(|x| x.id != old.id)
-        .cloned()
-        .collect();
-    let checked = check_binding(
-        &BindingBody {
-            generation: body.generation,
-            id: None,
-            edge: old.edge.clone(),
-            kind: old.kind,
-            object: old.object.clone(),
-            profile: body.profile,
-            additional: old.additional,
-            ctag: body.ctag,
-        },
-        old.id.clone(),
-        &model,
-        &inputs,
-        &others,
-        &s.clock.now_ts(),
-    )?;
-    let b = Binding {
-        created_at: old.created_at,
-        name_at_bind: old.name_at_bind,
-        ..checked
+    let applied = apply(&body, &model, &inputs, &s.clock.now_ts())?;
+    let mut edges = applied.edges.iter();
+    let (Some(edge), None) = (edges.next().cloned(), edges.next()) else {
+        return Err(ApiError::unprocessable(
+            "changes of exactly one edge: read_id names that edge's read",
+        ));
     };
-    let read_id = snapshot_read(&inputs, &b.edge);
-    reviewed.check(&read_id)?;
-    let stored = b.clone();
+    let of_edge =
+        |all: &[Binding]| -> Vec<Binding> { all.iter().filter(|b| b.edge == edge).cloned().collect() };
+    let (before, after) = (of_edge(&inputs.bindings), of_edge(&applied.bindings));
+    let generation = inputs.generation(&edge).map(str::to_owned);
+    let (id, upserted, delete) = (edge.clone(), applied.upserted.clone(), body.delete);
     s.db.write(move |c| {
         let tx = c.transaction()?;
-        if store::binding(&tx, &stored.id)?.is_none() {
-            return Err(CoreError::NotFound("no such binding".into()));
+        if store::generation(&tx, &id)? != generation {
+            return Err(CoreError::ConflictCode(
+                "controller_changed",
+                "the UniFi controller changed meanwhile: check the bindings again".into(),
+            ));
         }
-        recheck(&tx, &stored, &read_id, Some(&stored.id))?;
-        store::update_binding(&tx, &stored)?;
+        // An inactive binding can outlive its controller's snapshot: it is removed against an
+        // empty read.
+        let current: Option<String> = rusqlite::OptionalExtension::optional(tx.query_row(
+            "SELECT read_id FROM unifi_sites WHERE edge_id = ?1",
+            [&id],
+            |r| r.get(0),
+        ))?;
+        reviewed.check(current.as_deref().unwrap_or_default())?;
+        if store::bindings(&tx, Some(&id))? != before {
+            return Err(CoreError::ConflictCode(
+                "snapshot_changed",
+                "The assignments have changed. Preview again before saving.".into(),
+            ));
+        }
+        for d in &delete {
+            store::delete_binding(&tx, d)?;
+        }
+        for b in after.iter().filter(|b| upserted.contains(&b.id)) {
+            let profile: bool = tx.query_row(
+                "SELECT EXISTS (SELECT 1 FROM profiles WHERE id = ?1)",
+                [&b.profile],
+                |r| r.get(0),
+            )?;
+            if !profile {
+                return Err(CoreError::Invalid(format!("profile: no profile {:?}", b.profile)));
+            }
+            if before.iter().any(|x| x.id == b.id) {
+                store::update_binding(&tx, b)?;
+            } else {
+                check_limit(tx.query_row("SELECT count(*) FROM unifi_bindings", [], |r| r.get(0))?)?;
+                store::insert_binding(&tx, b)?;
+            }
+        }
         tx.commit()?;
         Ok::<_, CoreError>(())
     })
     .await?;
-    s.edges.publisher.trigger(Some(&b.edge));
-    let mut all = others;
-    all.push(b.clone());
-    Ok(Json(binding_view(&b, &model, &inputs, &all)))
-}
-
-async fn delete_binding(
-    State(s): State<SharedState>,
-    ApiPath(id): ApiPath<String>,
-    ApiQuery(reviewed): ApiQuery<Reviewed>,
-) -> ApiResult<StatusCode> {
-    let edge =
-        s.db.write(move |c| {
-            let tx = c.transaction()?;
-            let Some(b) = store::binding(&tx, &id)? else {
-                return Err(CoreError::NotFound("no such binding".into()));
-            };
-            // Preview evaluates the edge's current snapshot. An inactive binding can outlive its
-            // controller, or the edge's integration altogether.
-            let current = rusqlite::OptionalExtension::optional(tx.query_row(
-                "SELECT read_id FROM unifi_sites WHERE edge_id = ?1",
-                [&b.edge],
-                |r| r.get::<_, String>(0),
-            ))?;
-            reviewed.check(current.as_deref().unwrap_or_default())?;
-            // A network's own profile goes last: additional ones need it.
-            if b.kind == BindingKind::Network && !b.additional {
-                let others = store::bindings(&tx, Some(&b.edge))?;
-                if others
-                    .iter()
-                    .any(|x| x.kind == b.kind && x.object == b.object && x.additional)
-                {
-                    return Err(CoreError::ConflictCode(
-                        "has_additional",
-                        "delete the network's additional profiles first".into(),
-                    ));
-                }
-            }
-            store::delete_binding(&tx, &id)?;
-            tx.commit()?;
-            Ok::<_, CoreError>(b.edge)
-        })
-        .await?;
     s.edges.publisher.trigger(Some(&edge));
-    Ok(StatusCode::NO_CONTENT)
+    Ok(Json(
+        applied
+            .bindings
+            .iter()
+            .filter(|b| applied.upserted.contains(&b.id))
+            .map(|b| binding_view(b, &model, &inputs, &applied.bindings))
+            .collect(),
+    ))
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1235,16 +1098,35 @@ async fn groups(
 // ---------------------------------------------------------------------------------------------
 // Preview
 
-/// `POST unifi/preview`: binding changes to try, never saved.
+/// Binding changes, deletions first: `POST unifi/preview` tries them, `POST unifi/bindings` saves
+/// them.
 #[derive(Clone, Debug, Default, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-pub struct PreviewBody {
+pub struct BindingChanges {
     /// Bindings to add, or (with `id`) to put in place of an existing one.
     #[serde(default)]
     pub upsert: Vec<BindingBody>,
     /// Ids of bindings to remove.
     #[serde(default)]
     pub delete: Vec<String>,
+}
+
+impl BindingChanges {
+    fn check_size(&self) -> ApiResult<()> {
+        if self.upsert.len() + self.delete.len() > 256 {
+            return Err(ApiError::unprocessable("at most 256 changes at once"));
+        }
+        Ok(())
+    }
+}
+
+/// The bindings as [`BindingChanges`] would leave them.
+struct Applied {
+    bindings: Vec<Binding>,
+    /// Ids of those added or changed.
+    upserted: BTreeSet<String>,
+    /// Edges with a binding added, changed or removed.
+    edges: BTreeSet<String>,
 }
 
 /// What a network, client or device would get differently.
@@ -1299,10 +1181,11 @@ fn preview_outcome(a: Option<&Assignment>, source: Source<'_>) -> PreviewOutcome
     PreviewOutcome { ordinary, named }
 }
 
-/// The preview of `body` (module docs).
-pub fn preview(body: &PreviewBody, model: &Model, inputs: &Inputs, now: &str) -> CoreResult<PreviewView> {
+/// Applies `body` to the bindings of `inputs`, checking each change against those before it.
+fn apply(body: &BindingChanges, model: &Model, inputs: &Inputs, now: &str) -> CoreResult<Applied> {
     let mut after: Vec<Binding> = inputs.bindings.clone();
     let mut touched: BTreeSet<String> = BTreeSet::new();
+    let mut upserted: BTreeSet<String> = BTreeSet::new();
     for id in &body.delete {
         let Some(i) = after.iter().position(|b| &b.id == id) else {
             return Err(CoreError::Invalid(format!("delete: no binding {id:?}")));
@@ -1310,21 +1193,34 @@ pub fn preview(body: &PreviewBody, model: &Model, inputs: &Inputs, now: &str) ->
         touched.insert(after.remove(i).edge);
     }
     for (n, u) in body.upsert.iter().enumerate() {
-        let id = match &u.id {
+        let old = match &u.id {
             Some(id) => {
                 let Some(i) = after.iter().position(|b| &b.id == id) else {
                     return Err(CoreError::Invalid(format!("upsert[{n}].id: no binding {id:?}")));
                 };
-                touched.insert(after.remove(i).edge);
-                id.clone()
+                Some(after.remove(i))
             }
-            None => format!("preview-{n}"),
+            None => None,
         };
-        let b = check_binding(u, id, model, inputs, &after, now).map_err(|e| match e {
+        let id = old.as_ref().map_or_else(new_binding_id, |b| b.id.clone());
+        let mut b = check_binding(u, id, model, inputs, &after, now).map_err(|e| match e {
             CoreError::Invalid(m) => CoreError::Invalid(format!("upsert[{n}]: {m}")),
             other => other,
         })?;
+        if let Some(old) = old {
+            if (&old.edge, old.kind, &old.object, old.additional)
+                != (&b.edge, b.kind, &b.object, b.additional)
+            {
+                return Err(CoreError::Invalid(format!(
+                    "upsert[{n}].id: binding {:?} is of another object",
+                    old.id
+                )));
+            }
+            b.created_at = old.created_at;
+            b.name_at_bind = old.name_at_bind;
+        }
         touched.insert(b.edge.clone());
+        upserted.insert(b.id.clone());
         after.push(b);
     }
     for b in inputs
@@ -1343,6 +1239,20 @@ pub fn preview(body: &PreviewBody, model: &Model, inputs: &Inputs, now: &str) ->
             ));
         }
     }
+    Ok(Applied {
+        bindings: after,
+        upserted,
+        edges: touched,
+    })
+}
+
+/// The preview of `body` (module docs).
+pub fn preview(body: &BindingChanges, model: &Model, inputs: &Inputs, now: &str) -> CoreResult<PreviewView> {
+    let Applied {
+        bindings: after,
+        edges: touched,
+        ..
+    } = apply(body, model, inputs, now)?;
     let changed = Inputs {
         bindings: after.clone(),
         ..inputs.clone()
@@ -1440,11 +1350,9 @@ pub fn preview(body: &PreviewBody, model: &Model, inputs: &Inputs, now: &str) ->
 
 async fn post_preview(
     State(s): State<SharedState>,
-    ApiJson(body): ApiJson<PreviewBody>,
+    ApiJson(body): ApiJson<BindingChanges>,
 ) -> ApiResult<Json<PreviewView>> {
-    if body.upsert.len() + body.delete.len() > 256 {
-        return Err(ApiError::unprocessable("at most 256 changes in one preview"));
-    }
+    body.check_size()?;
     let model = s.config.model().await?;
     let inputs = super::inputs(&s).await?;
     Ok(Json(preview(&body, &model, &inputs, &s.clock.now_ts())?))
@@ -2239,38 +2147,16 @@ pub fn routes() -> Routes {
         .route(
             Op::post(
                 "/unifi/bindings",
-                "createUnifiBinding",
-                "Bind an existing network, client group or device tag of an edge's controller to a profile, by its id",
+                "saveUnifiBindings",
+                "Save a previewed set of changes to one edge's bindings, all or none; gives the bindings added or changed",
                 T,
             )
             .query::<Reviewed>()
-            .body::<BindingBody>()
-            .ok::<BindingView>()
-            .status("201")
-            .err("409", "`no_controller` (the edge has none), `no_snapshot`, `object_missing`, `network_disabled` (a disabled or WAN network), `binding_exists`, `needs_network_profile` (an additional profile before the network's own), `too_many_bindings`, `controller_changed` or `snapshot_changed` (the controller or its snapshot changed meanwhile: check again). Nothing changed.")
-            .err("422", "`invalid`: an unknown edge or profile, `additional` on a group or tag, a `ctag` on a network or out of format. Nothing changed."),
-            create_binding,
-        )
-        .route(
-            Op::put(
-                "/unifi/bindings/{id}",
-                "updateUnifiBinding",
-                "Change a binding's profile or ctag, and confirm it under the controller in force (a binding made under another generation applies only once confirmed)",
-                T,
-            )
-                .query::<Reviewed>()
-                .body::<BindingUpdate>()
-                .ok::<BindingView>()
-                .err("409", "`binding_exists`, and as `POST unifi/bindings` for the object in the current snapshot.")
-                .err("422", "`invalid`: an unknown profile or a ctag out of format."),
-            update_binding,
-        )
-        .route(
-            Op::delete("/unifi/bindings/{id}", "deleteUnifiBinding", "Remove a binding", T)
-                .query::<Reviewed>()
-                .no_content()
-                .err("409", "`snapshot_changed` (preview again) or `has_additional` (remove additional profiles first)."),
-            delete_binding,
+            .body::<BindingChanges>()
+            .ok::<Vec<BindingView>>()
+            .err("409", "`no_controller` (the edge has none), `no_snapshot`, `object_missing`, `network_disabled` (a disabled or WAN network), `binding_exists`, `needs_network_profile` (an additional profile before the network's own), `has_additional` (a network's own profile removed before its additional ones), `too_many_bindings`, `controller_changed` or `snapshot_changed` (the controller, its snapshot or the edge's bindings changed meanwhile: preview again). Nothing changed.")
+            .err("422", "`invalid`: an unknown edge, profile or binding id, `additional` on a group or tag, a `ctag` on a network or out of format, an `id` of another object's binding, or changes of no edge or several. Nothing changed."),
+            save_bindings,
         )
         .route(
             Op::post(
@@ -2279,7 +2165,7 @@ pub fn routes() -> Routes {
                 "What binding changes would change on each edge they touch (assignment ids, and each network, client and device whose profiles would differ); saves nothing",
                 T,
             )
-            .body::<PreviewBody>()
+            .body::<BindingChanges>()
             .ok::<PreviewView>()
             .err("409", "As `POST unifi/bindings`, for the first upsert refused.")
             .err("422", "`invalid`: an unknown binding id, or as `POST unifi/bindings`; the message names the upsert."),
