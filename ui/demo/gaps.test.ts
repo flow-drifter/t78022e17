@@ -97,6 +97,10 @@ describe("a write's preview", () => {
     expect(moved.profiles).toEqual(["default", "guests"]);
     expect(moved.devices_changed!.items.map((d) => d.key)).toEqual(["10.0.10.31"]);
     expect(preview({ kind: "client", op: "create", body: { name: "emma-tablet" } })).toMatchObject({ accepted: false, refusal: { status: 409, code: "conflict" } });
+    // A rename can't take another entry's name either, and the refused save changes neither.
+    const clients = structuredClone(state.clients);
+    expect(request("PUT", "/clients/guest-wifi", { ...clients[3], name: "emma-tablet" }).status).toBe(409);
+    expect(state.clients).toEqual(clients);
   });
 });
 
@@ -131,7 +135,7 @@ describe("the SQS queues", () => {
     expect(status("staging")).toMatchObject({ subscribers: [], polled: false, received: 0 });
     const provider = request<object>("GET", "/feed-providers/partner-threats").body;
     expect(request("PUT", "/feed-providers/partner-threats", { ...provider, enabled: false }).status).toBe(200);
-    expect(status("lists")).toMatchObject({ subscribers: ["partner-threats"], polled: false });
+    expect(status("lists")).toMatchObject({ subscribers: ["partner-threats"], polled: false, received: 214 });
     expect(request("DELETE", "/secrets/sqs_lists_secret_key").status).toBe(409);
   });
 });
@@ -142,6 +146,17 @@ describe("a feed's updates", () => {
     const held = request<{ items: Schemas["FeedStatus"][] }>("GET", "/feed-status").body.items.filter((f) => f.pending_update);
     expect(held.map((f) => f.feed)).toEqual(["hagezi-pro"]);
     expect(request<Schemas["FeedStatus"]>("GET", "/feeds/hagezi-pro/status").body.pending_update).toEqual(held[0].pending_update);
+  });
+
+  it("come from the checks its provider made, with as many failures", () => {
+    const { state, request } = demo();
+    for (const f of state.feeds.filter((x) => x.provider)) {
+      const results = (path: string) => request<{ items: { id: number; ok: boolean; t: string }[] }>("GET", `${path}/checks?limit=500`).body.items;
+      const own = results(`/feeds/${f.id}`);
+      expect(own.map((c) => [c.id, c.ok]), f.id).toEqual(results(`/feed-providers/${f.provider}`).map((c) => [c.id, c.ok]));
+      const failed = own.filter((c) => !c.ok && Date.parse(c.t) >= state.startedAt - 86_400_000).length;
+      expect(request("GET", `/feeds/${f.id}/status`), f.id).toMatchObject({ body: { failures_24h: failed } });
+    }
   });
 
   it("open for every feed that lists them", () => {

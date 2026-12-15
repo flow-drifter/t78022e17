@@ -140,7 +140,7 @@ function publishConfig(s: DemoState, now: number) {
 
 /** A bundle's entries as its build stored them: shards in memory, none on disk. */
 function bundleShards(s: DemoState, b: DemoBundle) {
-  const keys = (b.def.feeds ?? []).reduce((n, m) => n + feedEntries(s.feeds.find((f) => f.id === m.feed) ?? {}), 0);
+  const keys = (b.def.feeds ?? []).reduce((n, m) => n + feedEntries(s, s.feeds.find((f) => f.id === m.feed) ?? {}), 0);
   const count = Math.ceil(keys / 200_000);
   return Array.from({ length: count }, (_, shard) => {
     const mine = Math.floor(keys / count) + (shard < keys % count ? 1 : 0);
@@ -397,14 +397,19 @@ function seenDevices(s: DemoState, clients = s.clients, defaultProfile = s.defau
   );
 }
 
+const nameTaken = (def: ClientDef): Answer => ({ status: 409, body: { error: { code: "conflict", message: `a client named ${def.name} exists` } } });
+
 /** The client entries after a write, or core's refusal of it: a save and its preview work it out alike. */
 function changedClients(clients: ClientDef[], op: "create" | "put" | "delete", id: string | null | undefined, def: ClientDef): ClientDef[] | Answer {
+  // A name is an entry's id: a new entry or a rename can't take another's.
+  const taken = op !== "delete" && def.name !== id && clients.some((c) => c.name === def.name);
   if (op === "create") {
     if (!def.name) return { status: 422, body: { error: { code: "invalid", message: "a client needs a name", issues: [{ path: "name", message: "is required" }] } } };
-    if (clients.some((c) => c.name === def.name)) return { status: 409, body: { error: { code: "conflict", message: `a client named ${def.name} exists` } } };
+    if (taken) return nameTaken(def);
     return [...clients, { ...def, position: clients.length }];
   }
   if (!clients.some((c) => c.name === id)) return notFound("client");
+  if (taken) return nameTaken(def);
   return op === "delete" ? clients.filter((c) => c.name !== id) : clients.map((c) => (c.name === id ? { ...def, position: c.position } : c));
 }
 

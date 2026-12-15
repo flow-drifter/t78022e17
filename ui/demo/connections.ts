@@ -44,6 +44,11 @@ export const SQS_QUEUES: Schemas["SqsQueueDef"][] = [
   },
 ];
 
+/** What core read from a queue so far: the staging queue never had a subscriber. */
+const RECEIVED: Record<string, { received: number; matched: number; unmatched: number; unreadable: number; last_unreadable: string }> = {
+  lists: { received: 214, matched: 198, unmatched: 16, unreadable: 1, last_unreadable: "the body isn't JSON" },
+};
+
 const COLLECTIONS = new Map<string, { what: string; items: { id?: string }[] }>([
   ["forward-zones", { what: "forward zone", items: FORWARD_ZONES }],
   ["proxies", { what: "proxy", items: PROXIES }],
@@ -71,13 +76,9 @@ export function queueStatus(id: string, providers: FeedProviderDef[], now: numbe
     subscribers: subscribers.map((p) => p.id ?? ""),
     polled,
     alert: false,
-    received: polled ? 214 : 0,
-    matched: polled ? 198 : 0,
-    unmatched: polled ? 16 : 0,
-    unreadable: polled ? 1 : 0,
-    last_unreadable: polled ? "the body isn't JSON" : null,
-    last_receive_at: polled ? iso(now - 12_000) : null,
-    last_message_at: polled ? iso(now - 47 * MIN) : null,
+    ...(RECEIVED[id] ?? { received: 0, matched: 0, unmatched: 0, unreadable: 0, last_unreadable: null }),
+    last_receive_at: id in RECEIVED ? iso(now - 12_000) : null,
+    last_message_at: id in RECEIVED ? iso(now - 47 * MIN) : null,
     last_error: null,
     last_error_at: null,
     receive_failing_since: null,

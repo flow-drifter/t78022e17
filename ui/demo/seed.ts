@@ -237,8 +237,12 @@ export function lastSeenOf(e: DemoEdge, now = Date.now()): string | null {
   return e.lastSeen ? iso(e.lastSeen) : null;
 }
 
-/** How many DNS entries a feed's applied update has: each provider feed the same, each manual list the captured file's two. */
-export const feedEntries = (f: FeedDef): number => (f.provider ? 184_000 : 2);
+/** How many DNS entries a feed's applied update has: each provider feed the same, a captured manual list its own, and any other the two of the captured file it shows. */
+export function feedEntries(s: DemoState, f: FeedDef): number {
+  if (f.provider) return 184_000;
+  const captured = (s.fixtures["/feed-status"] as { items: { feed: string; totals: { dns: number } }[] }).items;
+  return captured.find((x) => x.feed === f.id)?.totals.dns ?? 2;
+}
 
 function feed(template: FeedDef, id: string, name: string, provider: string | null, category: "security" | "privacy" | "mixed"): FeedDef {
   return { ...template, id, name, provider, category, system: false, safety_check_against: null, rule_policy: provider ? { redirects: null, client_rules: null, browser_changes: null } : template.rule_policy, file: provider ? `adblock/${id.replace(`${provider}-`, "")}.txt` : null } as FeedDef;

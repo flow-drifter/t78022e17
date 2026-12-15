@@ -341,10 +341,18 @@ const CORE_SERIES: Record<string, (q: URLSearchParams, now: number, s: DemoState
   "upstream.rtt_ms.p99": (q, now) => ["cloudflare--doh-v4a", "cloudflare--dot-v4a"].map((upstream, k) => line("upstream.rtt_ms.p99", { upstream }, q, now, [61, 88][k], flat(0.25, k))),
   "upstream.scrubbed": (q, now) => [line("upstream.scrubbed", { upstream: "cloudflare--doh-v4a", reason: "padding" }, q, now, 30, flat(0.4))],
   // What each feed holds and what its checks found (feeds/metrics.rs); a manual list is not checked.
-  feed_records: (q, now, s) => s.feeds.map((f) => line("feed_records", { feed: f.id ?? "", type: "dns" }, q, now, feedEntries(f), growing(0))),
+  feed_records: (q, now, s) => s.feeds.map((f) => line("feed_records", { feed: f.id ?? "", type: "dns" }, q, now, feedEntries(s, f), growing(0))),
   feed_records_added: (q, now, s) => providerFeeds(s).map((f) => line("feed_records_added", { feed: f, type: "dns" }, q, now, 310, daily)),
   feed_records_deleted: (q, now, s) => providerFeeds(s).map((f) => line("feed_records_deleted", { feed: f, type: "dns" }, q, now, 120, daily)),
-  feed_checks: (q, now, s) => providerFeeds(s).flatMap((feed) => [line("feed_checks", { feed, result: "ok" }, q, now, 1, (i) => (i % 2 ? 1 : 0)), line("feed_checks", { feed, result: "failed" }, q, now, 1, (i, n) => (n - i === 18 || n - i === 20 ? 1 : 0))]),
+  feed_checks: (q, now, s) =>
+    s.feeds
+      .filter((f) => f.provider)
+      .flatMap((f) => {
+        const feed = f.id ?? "";
+        // Only HaGeZi's checks failed (demo/lists.ts `checksOf`).
+        const failed = f.provider === "hagezi" ? 1 : 0;
+        return [line("feed_checks", { feed, result: "ok" }, q, now, 1, (i) => i % 2), line("feed_checks", { feed, result: "failed" }, q, now, failed, (i, n) => (n - i === 18 || n - i === 20 ? 1 : 0))];
+      }),
   feed_parse_errors: (q, now, s) => providerFeeds(s).map((feed) => line("feed_parse_errors", { feed }, q, now, 0, flat(0))),
   feed_held_runs: (q, now) => [line("feed_held_runs", { feed: "hagezi-pro" }, q, now, 1, (i, n) => (n - i === 8 ? 1 : 0))],
   feed_hits: (q, now, s) =>
@@ -367,7 +375,7 @@ const CORE_SERIES: Record<string, (q: URLSearchParams, now: number, s: DemoState
         ["lookup_call_ms.p50", {}, 14, 0.2],
         ["lookup_call_ms.p99", {}, 61, 0.3],
         ["lookup_queue", {}, 1, 0.9],
-        ["lookup_dropped", { reason: "full" }, 0, 0],
+        ["lookup_dropped", { reason: "attempts" }, 0, 0],
         ["recheck_blocks", {}, 0, 0],
         ["lookup_breaker_open", {}, 0, 0],
         ["lookup_paused", {}, 0, 0],
@@ -379,7 +387,7 @@ const CORE_SERIES: Record<string, (q: URLSearchParams, now: number, s: DemoState
     ).map(([name, labels, base, wobble]) => [name, (q: URLSearchParams, now: number) => [line(name, { provider: "q9", ...labels }, q, now, base, flat(wobble))]]),
   ),
   lookup_verdicts: (q, now) => ([["clean", 22], ["block", 2]] as const).map(([result, base], k) => line("lookup_verdicts", { provider: "q9", result }, q, now, base, flat(0.4, k))),
-  rechecks: (q, now) => ([["clean", 5]] as const).map(([result, base]) => line("rechecks", { provider: "q9", result }, q, now, base, flat(0.4))),
+  rechecks: (q, now) => [line("rechecks", { provider: "q9", result: "run" }, q, now, 5, flat(0.4))],
   cold_missed_blocks: (q, now, s) => s.bundles.map((b) => line("cold_missed_blocks", { bundle: b.def.id ?? "" }, q, now, 0, flat(0))),
 };
 
