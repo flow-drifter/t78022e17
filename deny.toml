@@ -48,7 +48,7 @@ deny = [
     # module builds and tests with the SDK alone. Each host crate names the crates that may depend
     # on it directly; the SDK and the module crates are on no list (`dns` keeps picket-wire).
     { crate = "picket-download", wrappers = ["picket-core", "picket-provider-run"], reason = "#323: host crate; modules use picket-provider-sdk" },
-    { crate = "picket-lookup", wrappers = ["picket-core", "picket-edge", "picket-provider-run"], reason = "#323: host crate; modules use picket-provider-sdk" },
+    { crate = "picket-lookup", wrappers = ["picket-core", "picket-edge"], reason = "#323: host crate; modules use picket-provider-sdk" },
     { crate = "picket-proxy", wrappers = ["picket-core", "picket-download", "picket-edge", "picket-provider-run"], reason = "#323: host crate; modules never see a proxy" },
     { crate = "picket-api", wrappers = [
         "picket-bundle",
