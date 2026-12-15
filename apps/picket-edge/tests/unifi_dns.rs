@@ -1920,6 +1920,7 @@ async fn gateways_own_answers_never_enter_client_firewall_sets() {
     )
     .await;
     let edge = Arc::clone(env.edge());
+    edge.dns.interfaces.set(table());
     let mut cfg = config(&env.up, None);
     cfg["profiles"]["home"]["firewall"] = json!({"add_entries": true, "granularity": "per_device"});
     cfg["profiles"]["infra"]["firewall"] = json!({
@@ -1938,7 +1939,10 @@ async fn gateways_own_answers_never_enter_client_firewall_sets() {
     env.bundles();
     assert!(
         wait_until(T, || edge.dns.hooks.firewall.load().enabled()
-            && h.shared.snapshot().rules_ok)
+            && edge.fw.view().modes.contains_key("br10")
+            && edge.fw.state.load().rules_ok
+            && h.shared.snapshot().rules_ok
+            && h.b.st().sets.contains_key("picket4-br10"))
         .await
     );
 
