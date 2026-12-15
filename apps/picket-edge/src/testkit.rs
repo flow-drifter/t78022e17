@@ -31,16 +31,21 @@ pub fn mac(ip: IpAddr) -> Mac {
     }
 }
 
-/// Puts the edge on the simulated LAN, its clients `127.0.0.1` to `127.0.1.255` and `::1`.
-/// Storage is the data directory alone.
-pub fn simulate(t: &mut Tuning) {
+/// An interface table placing [`SUBNETS`] on [`LINK`] named `name`.
+pub fn link_table(name: &str) -> Table {
     let mut table = Table::default();
-    table.names.insert(LINK, "lo".into());
+    table.names.insert(LINK, name.into());
     for net in SUBNETS.iter().filter_map(|s| s.parse::<ipnet::IpNet>().ok()) {
         table.addrs.insert(net.addr(), LINK);
         table.nets.push((net, LINK));
     }
-    t.interfaces = Some(Interfaces::simulated(table));
+    table
+}
+
+/// Puts the edge on the simulated LAN, its clients `127.0.0.1` to `127.0.1.255` and `::1`.
+/// Storage is the data directory alone.
+pub fn simulate(t: &mut Tuning) {
+    t.interfaces = Some(Interfaces::simulated(link_table("lo")));
     let neighbours = Neighbours::new();
     let clients = (1..512u16).map(|n| {
         let [m, n] = n.to_be_bytes();
@@ -97,17 +102,28 @@ pub fn assignment(profile: &str, additional: Vec<String>) -> Assignment {
     }
 }
 
-/// Applies `a` for a day beside config `config`, as if core had leased it: for an edge without
-/// core.
-pub fn hold(edge: &Edge, a: Assignment, config: &str) {
+fn held(a: Assignment, paired: Paired) -> Held {
     let now = picket_api::time::Timestamp::now().as_second();
-    edge.assignment.store(Some(Held {
+    Held {
         lease: picket_api::unifi::AssignmentLease {
             id: "simulated".into(),
             observed_at: now,
             expires_at: now.saturating_add(86_400),
         },
         assignment: std::sync::Arc::new(a),
-        paired: Paired::with(config),
-    }));
+        paired,
+    }
+}
+
+/// Applies `a` for a day beside config `config`, as if core had leased it: for an edge without
+/// core.
+pub fn hold(edge: &Edge, a: Assignment, config: &str) {
+    edge.assignment.store(Some(held(a, Paired::with(config))));
+}
+
+/// An [`crate::assignment::Assignments`] holding `a` (for standalone firewall tests).
+pub fn assignments(a: Assignment) -> crate::assignment::Assignments {
+    let all = crate::assignment::Assignments::default();
+    all.store(Some(held(a, Paired::default())));
+    all
 }

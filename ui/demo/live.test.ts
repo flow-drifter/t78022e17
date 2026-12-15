@@ -42,7 +42,7 @@ describe("the demo's profiles and edges (#71)", () => {
     const { state, request } = demo();
     const e = state.edges[0]!.def;
     const id = e.id ?? "";
-    const put = request("PUT", `/edges/${id}`, { name: e.name, key: e.key, cache: { size_mib: 8 }, firewall: { interfaces: [] } });
+    const put = request("PUT", `/edges/${id}`, { name: e.name, key: e.key, cache: { size_mib: 8 } });
     expect(put.status).toBe(200);
     const view = request("GET", `/edges/${id}/resolved`).body as View;
     expect(view.provenance["cache.size_mib"]?.source).toBe("override");
@@ -75,7 +75,7 @@ describe("the demo's profiles and edges (#71)", () => {
     expect(request("GET", `/edges/${id}`).body as Rec).toHaveProperty("status");
   });
 
-  it("follow core's durations for the log retention, approve an edge with the default budget and no interfaces, and answer a save without listeners", () => {
+  it("follow core's durations for the log retention, approve an edge with the default budget, and answer a save without listeners", () => {
     const { state, request } = demo();
     for (const [retention, hours] of [["1w", 168], ["1d12h", 36]] as const) {
       expect(request("PUT", "/settings", { retention: { query_logs: retention } }).status).toBe(200);
@@ -91,8 +91,8 @@ describe("the demo's profiles and edges (#71)", () => {
       const id = (approved.body as { id: string }).id;
       const read = request("GET", `/edges/${id}`).body as Rec;
       expect(read.overlay_budget_mib).toBe(16);
-      expect((read.firewall as Rec).interfaces).toEqual([]);
-      expect((read.unifi as Rec).redirect).toBeNull();
+      expect((read.firewall as Rec).ack_wait_ms).toBe(20);
+      expect(read.unifi).toEqual({});
       const view = request("GET", `/edges/${id}/resolved`).body as View;
       expect(view.provenance.overlay_budget_mib?.source).toBe("default");
     }

@@ -2,9 +2,9 @@
 //! core resolves its settings on every read: the code defaults (`EdgeSettings`'), then the edge's
 //! overrides.
 //!
-//! - **Managed** fields never inherit: identity (`id`, `name`, `key`, `created_at`), what names this host's own interfaces (`firewall.interfaces`, and
-//!   `unifi`, whose redirect names interfaces), and `logging.retention_h`, which follows core's
-//!   `retention.query_logs` whatever is stored.
+//! - **Managed** fields never inherit: identity (`id`, `name`, `key`, `created_at`), `unifi`
+//!   (this edge's UniFi network policies and controller), and `logging.retention_h`, which follows
+//!   core's `retention.query_logs` whatever is stored.
 //! - Everything else inherits key by key: `auto_update`, the memory budgets, `cache`, `limits`,
 //!   `logging`'s spool and batch settings and `firewall.ack_wait_ms`.
 //!
@@ -22,7 +22,7 @@ use super::model::EdgeDef;
 pub const MANAGED: &[&str] = &["id", "name", "key", "created_at", "unifi"];
 
 /// The edge's own fields inside its settings' objects.
-pub const MANAGED_PATHS: &[&str] = &["firewall.interfaces", "logging.retention_h"];
+pub const MANAGED_PATHS: &[&str] = &["logging.retention_h"];
 
 fn all_managed() -> impl Iterator<Item = &'static str> {
     MANAGED.iter().chain(MANAGED_PATHS).copied()
@@ -192,7 +192,7 @@ mod tests {
 
     fn body(settings: Value) -> Value {
         let mut b = json!({"id": "e1", "name": "e1", "key": "SHA256:x",
-            "firewall": {"interfaces": [{"name": "br0"}]}});
+            "unifi": {"networks": [{"network": "lan", "destination": "enforce"}]}});
         b = layers::overlay(&b, &settings);
         b
     }
@@ -222,15 +222,14 @@ mod tests {
         let (managed, stored) = split(&body(
             json!({"firewall": {"ack_wait_ms": 50}, "logging": {"retention_h": 12}}),
         ));
-        assert!(layers::at(&stored, "firewall.interfaces").is_none());
+        assert!(layers::at(&stored, "unifi").is_none());
         assert!(layers::at(&stored, "logging.retention_h").is_none());
         assert_eq!(stored["firewall"], json!({"ack_wait_ms": 50}));
         assert!(stored.get("logging").is_none(), "{stored}");
         let (e, r) = resolve(&managed, &stored).unwrap();
-        assert_eq!(e.settings.firewall.interfaces.len(), 1);
+        assert_eq!(e.settings.unifi.networks.len(), 1);
         assert_eq!(e.settings.firewall.ack_wait_ms, 50);
         assert_eq!(e.settings.logging.retention_h, 12);
-        assert!(!r.provenance.contains_key("firewall.interfaces"));
         assert!(!r.provenance.contains_key("logging.retention_h"));
         assert!(!r.provenance.contains_key("unifi"));
     }
@@ -252,7 +251,7 @@ mod tests {
         };
         let stored = stored_of(&e);
         assert_eq!(stored["cache"]["size_mib"], json!(8));
-        assert!(stored.get("key").is_none() && layers::at(&stored, "firewall.interfaces").is_none());
+        assert!(stored.get("key").is_none() && stored.get("unifi").is_none());
         let v = view(&managed_of(&e), &stored);
         assert_eq!(v.provenance["cache.size_mib"].source, Source::Override);
         assert_eq!(v.chain.len(), 2);

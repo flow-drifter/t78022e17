@@ -205,53 +205,10 @@ export function zoneUsers(id: string, profiles: ProfileDef[]): Consumer[] {
 }
 
 /**
- * What depends on a listener existing: each UniFi edge whose port-53 redirect needs a plain-DNS
- * listener on the edge that accepts the redirected networks, when this is the only one that does.
- */
-export function listenerUsers(l: ListenerDef, listeners: ListenerDef[], edges: EdgeView[]): Consumer[] {
-  const out: Consumer[] = [];
-  for (const e of edges) {
-    const nets = e.unifi?.redirect?.interfaces ?? [];
-    if (nets.length === 0) continue;
-    const covers = (x: ListenerDef) => x.proto === "dns" && (x.edges ?? []).includes(e.id ?? "") && nets.every((n) => (x.interfaces ?? []).includes(n));
-    if (covers(l) && !listeners.some((x) => x.id !== l.id && covers(x))) {
-      out.push({ kind: "Edge", label: e.name || e.id || "", to: "/edges/$edgeId" as const, params: { edgeId: e.id ?? "" }, effect: "its port-53 redirect sends queries to this listener" });
-    }
-  }
-  return out;
-}
-
-/** What the destination firewall does on a network it covers, by its mode (`FwMode`). */
-const FIREWALL_EFFECT: Record<string, string> = {
-  enforce: "lets devices on it connect only to addresses a DNS answer gave them",
-  monitor: "watches connections on it without blocking any",
-  off: "names it, with the firewall turned off on it",
-};
-
-/**
- * What an edge's own settings use an interface for: the networks its destination firewall covers
- * (`firewall.interfaces`) and the ones its port-53 redirect check covers
- * (`unifi.redirect.interfaces`). Configuration only: whether the edge reports an interface of that
- * name is checked separately by core.
- */
-export function edgeInterfaceUses(name: string, edge: Pick<EdgeView, "firewall" | "unifi">): Consumer[] {
-  const out: Consumer[] = [];
-  const fw = (edge.firewall?.interfaces ?? []).find((i) => (i.name ?? "") === name);
-  if (fw) out.push({ kind: "Setting", label: "Destination firewall", effect: FIREWALL_EFFECT[fw.mode ?? "monitor"] });
-  if ((edge.unifi?.redirect?.interfaces ?? []).includes(name)) out.push({ kind: "Setting", label: "Port-53 redirect check", effect: "expects the gateway to send its port-53 traffic to this edge" });
-  return out;
-}
-
-/** The interface names an edge's own settings use, each once. */
-export function edgeInterfaceNames(edge: Pick<EdgeView, "firewall" | "unifi">): string[] {
-  return [...new Set([...(edge.firewall?.interfaces ?? []).map((i) => i.name ?? ""), ...(edge.unifi?.redirect?.interfaces ?? [])])].filter((n) => n !== "").sort((a, b) => a.localeCompare(b));
-}
-
-/**
  * Listeners assigned to this edge can use an interface by name, by its bind IP, or both.
  * Use host addresses from the report, including IPv6 written differently in a listener.
  */
-export function interfaceUses(it: EdgeInterface, edge: Pick<EdgeView, "id" | "firewall" | "unifi">, listeners: ListenerDef[]): Consumer[] {
+export function interfaceUses(it: EdgeInterface, edge: Pick<EdgeView, "id">, listeners: ListenerDef[]): Consumer[] {
   const addresses = new Set(it.addresses.map((a) => canonicalIp(addressOnly(a))));
   const uses: Consumer[] = [];
   for (const l of listeners) {
@@ -265,7 +222,7 @@ export function interfaceUses(it: EdgeInterface, edge: Pick<EdgeView, "id" | "fi
     if (named) effects.push("accepts queries from it");
     uses.push({ kind: "Listener", label: l.name || l.id || "", to: "/listeners/$listenerId", params: { listenerId: l.id ?? "" }, effect: effects.join(" and ") });
   }
-  return [...uses, ...edgeInterfaceUses(it.name, edge)];
+  return uses;
 }
 
 const PLAIN = new Set(["udp", "tcp"]);

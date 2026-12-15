@@ -44,13 +44,21 @@ fn networks(
     );
     c.set_needed(true);
     let cfg: EdgeConfig = serde_json::from_value(serde_json::json!({
+        "unifi": {
+            "networks": [
+                {"network": "iot", "destination": modes.0},
+                {"network": "lan", "destination": modes.1},
+            ],
+        },
         "firewall": {
-            "interfaces": [{"name": "br0", "mode": modes.0}, {"name": "br10", "mode": modes.1}],
             "ack_wait_ms": 3000,
         },
     }))
     .unwrap();
-    c.view.store(Arc::new(View::of(&cfg)));
+    let a = site();
+    let held = a.held();
+    let ing = crate::network_dns::ingress(&cfg, held.as_ref().map(|h| h.assignment.as_ref()), &links());
+    c.view.store(Arc::new(View::with(&cfg, &ing)));
     c.interfaces.set(Table {
         names: [(BR0, Arc::from("br0")), (BR10, Arc::from("br10"))]
             .into_iter()

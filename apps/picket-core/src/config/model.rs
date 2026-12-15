@@ -12,8 +12,8 @@ use std::net::{IpAddr, SocketAddr};
 
 use picket_api::DurationStr;
 use picket_api::edge_config::{
-    CacheSettings, FirewallConfig, FwInterface, GroupStrategy, Limits, ListenerLimits, ListenerProto,
-    ListenerTls, LoggingConfig, LookupSettings, Profile, UnifiConfig, UpstreamProtocol, ZoneFallback,
+    CacheSettings, FirewallConfig, GroupStrategy, Limits, ListenerLimits, ListenerProto, ListenerTls,
+    LoggingConfig, LookupSettings, Profile, UnifiConfig, UpstreamProtocol, ZoneFallback,
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -82,9 +82,9 @@ pub struct EdgeSettings {
     pub overlay_budget_mib: u32,
     /// The UI warns when the edge's sync lookup providers' `max_mib` total passes this.
     pub verdict_budget_mib: u32,
-    /// Firewall interfaces and modes, and how long an answer waits for its entries.
+    /// How long an answer waits for its firewall entries.
     pub firewall: EdgeFirewall,
-    /// UniFi options (the port-53 redirect check).
+    /// Per-network DNS redirection and destination access, plus the edge's controller.
     pub unifi: UnifiConfig,
     pub cache: CacheSettings,
     /// Spool and batch settings; `retention_h` always follows core's `retention.query_logs`.
@@ -113,7 +113,6 @@ impl Default for EdgeSettings {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(default)]
 pub struct EdgeFirewall {
-    pub interfaces: Vec<FwInterface>,
     /// How long an answer waits for the firewall to let its addresses through, in ms (0–2000).
     pub ack_wait_ms: u32,
 }
@@ -121,7 +120,6 @@ pub struct EdgeFirewall {
 impl Default for EdgeFirewall {
     fn default() -> Self {
         Self {
-            interfaces: vec![],
             ack_wait_ms: FirewallConfig::default().ack_wait_ms,
         }
     }

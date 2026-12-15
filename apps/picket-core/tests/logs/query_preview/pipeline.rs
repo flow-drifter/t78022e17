@@ -1,8 +1,8 @@
 //! One published policy and one answer fixture drive both the HTTP preview and the DNS pipeline.
 use std::sync::Arc;
 
-use super::{RULES, body, load, preview, profile, put_entity, save, setup};
-use crate::common::{self, unifi::bind, zones::name};
+use super::{RULES, body, enforce_lan, load, preview, profile, put_entity, save, setup};
+use crate::common::{unifi::bind, zones::name};
 use hickory_proto::op::{Edns, Message, Query};
 use hickory_proto::rr::{
     Name, RData, Record, RecordType,
@@ -92,10 +92,7 @@ async fn published_policy_and_sample_agree_with_wire_replies() {
         let b = json!({"kind": "network", "object": "lan", "profile": p, "additional": true});
         bind(&c, &registered, b).await;
     }
-    let mut ed = serde_json::to_value(&c.state.config.model().await.unwrap().edges[&registered.id]).unwrap();
-    ed["firewall"] = json!({"interfaces":[{"name":"lan0","mode":"enforce"}]});
-    put_entity(&c, "edges", &registered.id, ed).await;
-    common::settled(&c).await;
+    enforce_lan(&c, &registered).await;
 
     let module = ScriptedModule::new("http_json", |_, _, _| {
         Box::pin(async {

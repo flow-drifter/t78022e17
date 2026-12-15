@@ -11,9 +11,9 @@ import { netCore } from "@/test/net-core";
 import { SYSTEM_GROUP } from "@/test/net-model";
 import { renderApp } from "@/test/render";
 import { clearFollows } from "@/features/rollout/follow";
-import { crosscheckConflicts, encryptedGroupProblem, forwardingGroupProblem, forwardingUpstreams, groupTransport, groupUsers, listenerUsers, lookupGroupProblem, upstreamUsers, zoneUsers } from "@/features/network/references";
+import { crosscheckConflicts, encryptedGroupProblem, forwardingGroupProblem, forwardingUpstreams, groupTransport, groupUsers, lookupGroupProblem, upstreamUsers, zoneUsers } from "@/features/network/references";
 import { isIpAddress, isUnspecified, joinBind, nameInZones, parsePort, splitBind } from "@/features/network/addresses";
-import type { EdgeView, ListenerDef, ProfileDef, UpstreamDef } from "@/api/types";
+import type { ProfileDef, UpstreamDef } from "@/api/types";
 
 const T = { timeout: 8000 };
 afterEach(() => clearFollows());
@@ -821,15 +821,6 @@ describe("what uses a Network object", () => {
     expect(groupUsers("g", [], [], off).map((c) => `${c.label}: ${c.effect}`)).toEqual(["DNSSEC audit: names it (the audit is off)"]);
     expect(groupUsers("other", [], [], more)).toEqual([]);
     expect(zoneUsers("z", [profile("p1", "g", ["z"]), profile("p2", "g")]).map((c) => c.label)).toEqual(["p1"]);
-  });
-
-  it("a listener is needed by a redirect only it serves", () => {
-    const dns = (id: string, interfaces: string[]) => ({ id, proto: "dns", edges: ["e1"], interfaces }) as ListenerDef;
-    const edge = { id: "e1", name: "gw", unifi: { redirect: { interfaces: ["br0"], ipv6: true } } } as EdgeView;
-    const l = dns("dns-lan", ["br0", "br1"]);
-    expect(listenerUsers(l, [l], [edge]).map((c) => c.label)).toEqual(["gw"]);
-    // Another plain-DNS listener on the edge that accepts the redirected network takes over.
-    expect(listenerUsers(l, [l, dns("dns-2", ["br0"])], [edge])).toEqual([]);
   });
 
   it("a group's transport is encrypted, plain, or a mix core refuses", () => {

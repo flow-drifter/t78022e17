@@ -111,21 +111,6 @@ pub fn limit_warnings(cfg: &EdgeConfig) -> Vec<String> {
             shared::GROUP_UPSTREAMS,
         );
     }
-    // The helper refuses more interfaces outright (`picket-edge-helper` rules).
-    for (what, n) in [
-        ("firewall.interfaces", cfg.firewall.interfaces.len()),
-        (
-            "unifi.redirect.interfaces",
-            cfg.unifi.redirect.as_ref().map_or(0, |r| r.interfaces.len()),
-        ),
-    ] {
-        if n > shared::FIREWALL_INTERFACES {
-            w.push(format!(
-                "{what}: {n} listed; the firewall helper takes at most {} and refuses them all",
-                shared::FIREWALL_INTERFACES
-            ));
-        }
-    }
     let mut range = |what: &str, v: u64, r: RangeInclusive<u64>| {
         if !r.contains(&v) {
             let to = v.clamp(*r.start(), *r.end());

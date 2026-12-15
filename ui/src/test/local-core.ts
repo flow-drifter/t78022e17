@@ -16,7 +16,7 @@ type Rec = Record<string, unknown>;
 const PROFILE_MANAGED = ["id", "name", "system", "allow", "block", "upstream_group", "forward_zones", "lookup_providers", "trial_bundles"];
 const PROFILE_LEAVES = ["block_response", "ttl"];
 const EDGE_MANAGED = ["id", "name", "key", "created_at", "unifi"];
-const EDGE_MANAGED_PATHS = [["firewall", "interfaces"], ["logging", "retention_h"]];
+const EDGE_MANAGED_PATHS = [["logging", "retention_h"]];
 
 function without(v: unknown, keys: string[]): Rec {
   const out: Rec = {};
@@ -145,9 +145,8 @@ export function edgeIntentView(stored: Rec, retentionH: number = edgeRetentionH(
     for (const [k, o] of Object.entries(own)) out[k] = isPlain(o) && isPlain(out[k]) ? { ...(out[k]), ...o } : o;
     return out;
   };
-  // What it runs with has every field the definition reads: the edge's own fields it leaves out
-  // are their defaults (no interface covered, no redirect check).
-  const ownDefaults: Rec = { unifi: { redirect: null }, firewall: { interfaces: [] } };
+  // What it runs with has every field the definition reads: an absent `unifi` defaults to `{}`.
+  const ownDefaults: Rec = { unifi: {} };
   const effective = merge(v.effective);
   for (const [k, d] of Object.entries(ownDefaults)) effective[k] = isPlain(d) && isPlain(effective[k]) ? { ...d, ...effective[k] } : (effective[k] ?? d);
   return { ...v, stored: merge(v.stored), effective };
@@ -159,7 +158,7 @@ export function edgeView(entity: Rec) {
   const inherited = edgeDefaults();
   const served = known(rest, inherited);
   const overrides = (difference(inherited, served, []) as Rec | undefined) ?? {};
-  const v = edgeIntentView({ ...own, ...overrides, ...(isPlain(own.firewall) || isPlain(overrides.firewall) ? { firewall: { ...(overrides.firewall as Rec | undefined), ...(own.firewall as Rec | undefined) } } : {}) });
+  const v = edgeIntentView({ ...own, ...overrides });
   // What it runs with is what a read of it answers, less what the list adds for display.
   const { status: _status, listeners: _listeners, ...def } = entity;
   return { ...v, effective: def };

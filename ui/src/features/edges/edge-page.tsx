@@ -780,7 +780,7 @@ export function EdgePage() {
       )}
       {(settingsSeen || tab === "settings") && (
         <div {...tabPanelProps("settings")} hidden={tab !== "settings"} className="outline-none">
-          <EdgeSettings key={edge.id} edge={edge} active={tab === "settings"} status={s} statusLoading={status.data === undefined && !status.error} guard={guard} onDeleted={() => void navigate({ to: "/edges" })} />
+          <EdgeSettings key={edge.id} edge={edge} guard={guard} onDeleted={() => void navigate({ to: "/edges" })} />
         </div>
       )}
       {tab === "unifi" && (

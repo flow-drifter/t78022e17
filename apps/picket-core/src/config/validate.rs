@@ -823,35 +823,6 @@ fn edge_rules(m: &Model, o: &mut Out) {
             );
         }
         let fw = &s.firewall;
-        check_edge_len(
-            o,
-            e,
-            id,
-            "firewall.interfaces",
-            fw.interfaces.len(),
-            edge_limits::FIREWALL_INTERFACES,
-        );
-        let mut ifs = HashSet::new();
-        for i in &fw.interfaces {
-            if !is_ifname(&i.name) {
-                o.err(
-                    e,
-                    id,
-                    Some("firewall.interfaces"),
-                    "bad_interface",
-                    format!("{:?} is not an interface name", i.name),
-                );
-            }
-            if !ifs.insert(&i.name) {
-                o.err(
-                    e,
-                    id,
-                    Some("firewall.interfaces"),
-                    "duplicate_interface",
-                    format!("interface {:?} is listed twice", i.name),
-                );
-            }
-        }
         if fw.ack_wait_ms > 2000 {
             o.err(
                 e,
@@ -864,10 +835,6 @@ fn edge_rules(m: &Model, o: &mut Out) {
         // UniFi networks (#729): by controller id, each once. They apply once
         // the edge has its controller (`PUT unifi/controllers/{edge}`) and each is confirmed.
         if !s.unifi.networks.is_empty() {
-            if s.unifi.redirect.is_some() || !fw.interfaces.is_empty() {
-                o.err(e, id, Some("unifi.networks"), "networks_replace_interfaces",
-                    "an edge with UniFi networks sets redirection and destination access per network, not by interface; remove unifi.redirect and firewall.interfaces".into());
-            }
             check_edge_len(
                 o,
                 e,
@@ -905,51 +872,6 @@ fn edge_rules(m: &Model, o: &mut Out) {
                 "controller_managed",
                 "the controller is set with PUT unifi/controllers/{edge}; core gives it to that edge".into(),
             );
-        }
-        if let Some(r) = &s.unifi.redirect {
-            // edge.md §9: a redirect needs the helper, which needs firewall interfaces.
-            if fw.interfaces.is_empty() {
-                o.err(e, id, Some("unifi.redirect"), "redirect_needs_firewall",
-                    "a UniFi redirect needs firewall interfaces (the helper checks it); add interfaces or remove the redirect".into());
-            }
-            if r.interfaces.is_empty() {
-                o.err(
-                    e,
-                    id,
-                    Some("unifi.redirect.interfaces"),
-                    "redirect_empty",
-                    "the redirect needs the networks its rule covers".into(),
-                );
-            }
-            check_edge_len(
-                o,
-                e,
-                id,
-                "unifi.redirect.interfaces",
-                r.interfaces.len(),
-                edge_limits::FIREWALL_INTERFACES,
-            );
-            for i in &r.interfaces {
-                if !is_ifname(i) {
-                    o.err(
-                        e,
-                        id,
-                        Some("unifi.redirect.interfaces"),
-                        "bad_interface",
-                        format!("{i:?} is not an interface name"),
-                    );
-                }
-            }
-            // edge-unifi.md §3: all in one `dns` listener's interfaces on this edge.
-            let covered = m.listeners.values().any(|l| {
-                l.proto == ListenerProto::Dns
-                    && l.edges.iter().any(|x| x == id)
-                    && r.interfaces.iter().all(|i| l.interfaces.contains(i))
-            });
-            if !r.interfaces.is_empty() && !covered {
-                o.err(e, id, Some("unifi.redirect.interfaces"), "redirect_listener",
-                    "the redirect's interfaces must all be in one dns listener's interfaces assigned to this edge".into());
-            }
         }
         let c = &s.cache;
         check_edge_range(

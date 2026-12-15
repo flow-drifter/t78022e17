@@ -580,7 +580,7 @@ export function withNetwork(inner: Inner, publish: (s: DemoState, now: number) =
         const def = body as { name?: string };
         const id = `e-${hex(p.key, 8)}`;
         // Core stores what the approval names and nothing else (#71): every setting inherits
-        // from the defaults, and no interface is covered yet.
+        // from the defaults.
         const intent = { id, name: def.name ?? "", key: p.key };
         intents(s, "edges").set(id, intent);
         const runs = edgeIntentView(intent, demoRetentionH(s)).effective as Record<string, unknown>;
@@ -589,22 +589,6 @@ export function withNetwork(inner: Inner, publish: (s: DemoState, now: number) =
         for (const b of s.bundles) b.named[id] = b.head;
         return { status: 201, body: { id, warnings: [] } };
       }
-    }
-
-    if (method === "POST" && seg[0] === "edges" && seg.length === 3 && seg[2] === "interface-checks") {
-      const e = s.edges.find((x) => x.def.id === seg[1]);
-      if (!e) return refuse(404, "not_found", "no such edge");
-      const names = (body as { names?: unknown } | null)?.names;
-      if (!Array.isArray(names) || !names.every((name) => typeof name === "string")) return refuse(422, "invalid", "expected an array of interface names");
-      if (names.length > 128) return refuse(400, "bad_request", "at most 128 interface names");
-      const inv = interfacesOf(seg[1], e.online, e.lastSeen ? iso(e.lastSeen) : null, now);
-      const reported = new Set((inv.items as { name: string }[]).map((i) => i.name));
-      const fit = (name: string) => {
-        if (inv.state !== "ok") return "unknown";
-        if (reported.has(name)) return "ok";
-        return inv.truncated ? "unknown" : "problem";
-      };
-      return ok({ inventory: inv.state, names: Object.fromEntries(names.map((name: string) => [name, fit(name)])) });
     }
 
     // Core's check of a listener draft on its edges (every edge when it names none): it changes nothing.

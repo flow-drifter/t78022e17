@@ -1,8 +1,7 @@
 //! UniFi network DNS redirection and destination access (#729).
 //!
 //! The edge's config lists network policies by controller network id
-//! ([`picket_api::unifi_nat::NetworkPolicy`]); a non-empty list replaces `firewall.interfaces`
-//! and `unifi.redirect`, which serve an edge without one. This module turns them into what the helper
+//! ([`picket_api::unifi_nat::NetworkPolicy`]). This module turns them into what the helper
 //! enforces and reports what it proved:
 //!
 //! - **Ingress** ([`ingress`]): a network's interface is the one link holding the gateway

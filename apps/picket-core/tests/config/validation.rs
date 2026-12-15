@@ -656,37 +656,6 @@ fn lookup_scopes() {
     );
 }
 
-#[test]
-fn unifi_redirect_rules() {
-    let mut c = Cfg::new();
-    let fp = picket_api::ids::fingerprint_spki(b"e");
-    c.ok(EntityKind::Edge, json!({"id": "e1", "name": "e1", "key": fp}));
-    refused(
-        c.update(
-            EntityKind::Edge,
-            "e1",
-            json!({"name": "e1", "key": fp, "unifi": {"redirect": {"interfaces": ["br0"]}}}),
-        ),
-        "redirect_needs_firewall",
-    );
-    let fw = json!({"interfaces": [{"name": "br0", "mode": "monitor"}]});
-    refused(
-        c.update(
-            EntityKind::Edge,
-            "e1",
-            json!({"name": "e1", "key": fp, "firewall": fw, "unifi": {"redirect": {"interfaces": ["br0"]}}}),
-        ),
-        "redirect_listener",
-    );
-    c.ok(EntityKind::Listener, json!({"id": "lan-dns", "name": "dns", "proto": "dns", "bind": "[::]:5335", "interfaces": ["br0", "br2"], "edges": ["e1"]}));
-    c.update(EntityKind::Edge, "e1", json!({"name": "e1", "key": fp, "firewall": fw, "unifi": {"redirect": {"interfaces": ["br0", "br2"]}}})).unwrap();
-    // The listener drops an interface the redirect needs: refused (the other order).
-    refused(
-        c.update(EntityKind::Listener, "lan-dns", json!({"name": "dns", "proto": "dns", "bind": "[::]:5335", "interfaces": ["br0"], "edges": ["e1"]})),
-        "redirect_listener",
-    );
-}
-
 /// #11: the cross-check names a shared upstream group. Each member is checked against the
 /// upstreams that forward queries (the profiles' groups and their forward zones' groups), in
 /// either order; an upstream that only sits in the registry, the checker's own included, never
@@ -940,9 +909,6 @@ fn core_accepts_exactly_what_an_edge_runs() {
 
     fn at_limits() -> Model {
         let mut m = Model::default();
-        let fw: Vec<Value> = (0..lim::FIREWALL_INTERFACES)
-            .map(|i| json!({"name": format!("eth{i}"), "mode": "enforce"}))
-            .collect();
         m.edges.insert(
             "e1".into(),
             serde_json::from_value(json!({"id": "e1", "name": "e1", "key": format!("SHA256:{}", "A".repeat(43)),
@@ -950,8 +916,7 @@ fn core_accepts_exactly_what_an_edge_runs() {
                     "stale_max_s": lim::TTL_MAX_S, "prefetch_min_hits": lim::CACHE_PREFETCH_MIN_HITS.end()},
                 "limits": {"client_qps": lim::CLIENT_QPS.end(), "client_inflight": lim::CLIENT_INFLIGHT.end()},
                 "logging": {"spool_after_s": lim::LOG_SPOOL_AFTER_S.end(), "spool_max_mib": lim::LOG_SPOOL_MIB.end(),
-                    "batch_max": lim::LOG_BATCH_MAX.end()},
-                "firewall": {"interfaces": fw}}))
+                    "batch_max": lim::LOG_BATCH_MAX.end()}}))
             .unwrap(),
         );
         for i in 0..lim::LISTENERS {
@@ -1047,7 +1012,7 @@ fn core_accepts_exactly_what_an_edge_runs() {
     };
 
     type Change = fn(&mut Model);
-    let past: [(&str, Option<&str>, &str, Change); 22] = [
+    let past: [(&str, Option<&str>, &str, Change); 21] = [
         ("edge", None, "too_many_listeners", |m| {
             let mut l = m.listeners["l01"].clone();
             l.id = "l99".into();
@@ -1151,12 +1116,6 @@ fn core_accepts_exactly_what_an_edge_runs() {
         ("edge", Some("logging.batch_max"), "range", |m| {
             m.edges.get_mut("e1").unwrap().settings.logging.batch_max += 1;
         }),
-        ("edge", Some("firewall.interfaces"), "too_many", |m| {
-            let fw = &mut m.edges.get_mut("e1").unwrap().settings.firewall;
-            let mut i = fw.interfaces[0].clone();
-            i.name = "wg9".into();
-            fw.interfaces.push(i);
-        }),
     ];
     for (entity, field, code, change) in past {
         let mut m = at_limits();
@@ -1174,43 +1133,29 @@ fn core_accepts_exactly_what_an_edge_runs() {
         );
     }
 
-    // Bounds that need more than a step from `at_limits`: each is checked at the bound, then one
-    // past it.
-    type OfSize = Box<dyn Fn(usize) -> Model>;
-    let at_and_past: [(&str, Option<&str>, OfSize, usize); 1] = [
-        // The UniFi redirect's networks, on an edge whose dns listener covers them.
-        (
-            "edge",
-            Some("unifi.redirect.interfaces"),
-            Box::new(|n| {
-                let mut m = at_limits();
-                let e = m.edges.get_mut("e1").unwrap();
-                e.settings.unifi = serde_json::from_value(json!({"redirect": {
-                    "interfaces": (0..n).map(|i| format!("br{i}")).collect::<Vec<_>>()}}))
-                .unwrap();
-                m
-            }),
-            lim::FIREWALL_INTERFACES,
-        ),
-    ];
-    for (entity, field, model, max) in at_and_past {
-        let m = model(max);
-        let brought = new_errors(&before, &validate(&m, jiff::Timestamp::now()));
-        assert!(brought.is_empty(), "{entity} {field:?} at {max}: {brought:?}");
-        assert_eq!(limit_warnings(&render(&m)), none, "{entity} {field:?} at {max}");
-        let m = model(max + 1);
-        let brought = new_errors(&before, &validate(&m, jiff::Timestamp::now()));
-        assert!(
-            brought
-                .iter()
-                .any(|i| i.entity == entity && i.field.as_deref() == field && i.code == "too_many"),
-            "{entity} {field:?} past {max}: {brought:?}"
-        );
-        assert!(
-            edge_changes(&m),
-            "{entity} {field:?} past {max}: the edge would cut it too"
-        );
-    }
+    // `unifi.networks` is bounded by `MAX_NETWORK_POLICIES` (the helper's interface cap):
+    // at the bound it is accepted, one past is refused with `too_many`.
+    let make_nets = |n: usize| -> Vec<picket_api::unifi_nat::NetworkPolicy> {
+        (0..n)
+            .map(|i| {
+                serde_json::from_value(json!({"network": format!("n{i:02}"), "destination": "monitor"}))
+                    .unwrap()
+            })
+            .collect()
+    };
+    let mut at_nets = at_limits();
+    at_nets.edges.get_mut("e1").unwrap().settings.unifi.networks =
+        make_nets(picket_api::unifi_nat::MAX_NETWORK_POLICIES);
+    assert!(new_errors(&before, &validate(&at_nets, jiff::Timestamp::now())).is_empty());
+    at_nets.edges.get_mut("e1").unwrap().settings.unifi.networks =
+        make_nets(picket_api::unifi_nat::MAX_NETWORK_POLICIES + 1);
+    let brought = new_errors(&before, &validate(&at_nets, jiff::Timestamp::now()));
+    assert!(
+        brought.iter().any(|i| i.entity == "edge"
+            && i.field.as_deref() == Some("unifi.networks")
+            && i.code == "too_many"),
+        "expected unifi.networks too_many: {brought:?}"
+    );
 }
 
 /// As many forward zones as a profile may name.

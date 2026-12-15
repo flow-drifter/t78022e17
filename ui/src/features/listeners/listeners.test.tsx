@@ -450,11 +450,8 @@ describe("a listener's page", () => {
       ...INTERFACES,
       items: [{ name: "br0", index: 3, up: true, carrier: true, kind: "bridge", mac: null, addresses: ["192.168.1.1/24", "192.168.2.1/24", "192.168.3.1/24", "192.168.4.1/24", "192.168.5.1/24", "fd00::1/64"] }],
     };
-    const edge = {
-      ...EDGE,
-      firewall: { ack_wait_ms: 20, interfaces: [{ name: "br0", mode: "monitor" }, { name: "br50", mode: "monitor" }] },
-    };
-    networkCore({ edges: [edge], statuses: { [EDGE_ID]: edgeStatus({ interfaces: many }) } });
+    const other = { ...LISTENER, id: "other-dns", name: "Other DNS", bind: "0.0.0.0:53", interfaces: ["br0", "br50"] };
+    networkCore({ listeners: [LISTENER, other], statuses: { [EDGE_ID]: edgeStatus({ interfaces: many }) } });
     renderApp("/listeners/doh-lan");
     const form = await screen.findByRole("form", { name: "Edit listener" }, T);
     const picker = await within(form).findByRole("group", { name: /^Networks it accepts queries from/ }, T);
@@ -733,20 +730,42 @@ describe("a listener's page", () => {
     expect(mutations(calls)[0]).toMatchObject({ method: "PUT", path: "/listeners/doh-lan", body: { bind: "192.168.1.1:8443", edges: [EDGE_ID, "e-b"] } });
   });
 
-  it("cannot be deleted while the DNSSEC validator or a port-53 redirect points at it, and says what does", async () => {
+  it("says status is being read while status is loading, keeps the unlisted input open after removing a saved planned interface, and preserves an in-progress draft when status lands (#7)", async () => {
     const user = userEvent.setup();
-    const dns = { ...LISTENER, id: "lan-dns", name: "LAN DNS", proto: "dns", bind: "0.0.0.0:53", tls: null, api: false, interfaces: ["br0"] };
-    const redirecting = { ...EDGE, firewall: { ...(EDGE.firewall as object), interfaces: [{ name: "br0", mode: "enforce" }] }, unifi: { redirect: { interfaces: ["br0"] } } };
-    const { calls } = networkCore({ edges: [redirecting], listeners: [LISTENER, dns] });
-    renderApp("/listeners/lan-dns");
+    let resolveStatus!: (v: unknown) => void;
+    networkCore(
+      { listeners: [{ ...LISTENER, interfaces: ["br40"] }] },
+      [{ method: "GET", path: `/edges/${EDGE_ID}/status`, body: () => new Promise((r) => (resolveStatus = r)) }],
+    );
+    const view = renderApp("/listeners/doh-lan");
     const form = await screen.findByRole("form", { name: "Edit listener" }, T);
-    await waitFor(() => expect(screen.getByRole("list", { name: "What depends on this listener" })).toBeInTheDocument(), T);
-    await user.click(within(form).getByRole("button", { name: "Delete listener" }));
-    const dialog = await screen.findByRole("alertdialog", { name: "The listener LAN DNS is in use and cannot be deleted yet" }, T);
-    expect(within(dialog).getByRole("link", { name: /gw <img/ })).toHaveAttribute("href", `/edges/${EDGE_ID}`);
-    expect(within(dialog).queryByRole("button", { name: /Delete/ })).toBeNull();
-    await user.click(within(dialog).getByRole("button", { name: "Close" }));
-    expect(mutations(calls)).toHaveLength(0);
+    expect(within(form).getByText(/^Reading what gw <img src=x onerror=alert\(1\)> reports…$/)).toBeInTheDocument();
+    expect(within(form).queryByText(/status that could not be read/)).toBeNull();
+    resolveStatus(edgeStatus({ interfaces: INTERFACES }));
+    const picker = await within(form).findByRole("group", { name: /^Networks it accepts queries from/ }, T);
+    // Saved unlisted interface br40 opens the field automatically without stealing focus, and removing it keeps the field open.
+    const unlisted = await waitFor(() => within(picker).getByLabelText("Planned or unlisted interfaces"), T);
+    expect(unlisted).not.toHaveFocus();
+    await user.click(within(picker).getByRole("button", { name: "Remove br40" }));
+    expect(within(picker).getByPlaceholderText("A planned or unlisted name")).toBeInTheDocument();
+    expect(within(picker).queryByRole("button", { name: "Add a planned or unlisted interface" })).toBeNull();
+    view.unmount();
+
+    // Typing an uncommitted draft while status is still loading keeps the input mounted and text intact once status lands.
+    let resolveSecond!: (v: unknown) => void;
+    networkCore(
+      { listeners: [{ ...LISTENER, interfaces: [] }] },
+      [{ method: "GET", path: `/edges/${EDGE_ID}/status`, body: () => new Promise((r) => (resolveSecond = r)) }],
+    );
+    renderApp("/listeners/doh-lan");
+    const secondForm = await screen.findByRole("form", { name: "Edit listener" }, T);
+    const rawInput = within(secondForm).getByLabelText(/^Networks it accepts queries from/);
+    await user.type(rawInput, "br99");
+    resolveSecond(edgeStatus({ interfaces: INTERFACES }));
+    const secondPicker = await within(secondForm).findByRole("group", { name: /^Networks it accepts queries from/ }, T);
+    const stillTyping = await waitFor(() => within(secondPicker).getByLabelText("Planned or unlisted interfaces"), T);
+    expect(stillTyping).toHaveValue("br99");
+    expect(stillTyping).toHaveFocus();
   });
 
   it("deletes a listener nothing depends on after saying which edges stop answering", async () => {

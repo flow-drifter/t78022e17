@@ -294,24 +294,21 @@ fn reported_links(c: &Condition, field: &str) -> Vec<String> {
 }
 
 /// Recovery steps for the administrator.
-fn condition_steps(
-    c: &Condition,
-    edge: Option<&crate::config::model::EdgeDef>,
-    model: Option<&crate::config::Model>,
-) -> Option<String> {
+fn condition_steps(c: &Condition) -> Option<String> {
     match c.kind.as_str() {
         "redirect_missing" => {
             let family = c.key.as_deref().unwrap_or("ipv4");
-            let redirect = edge.and_then(|e| e.settings.unifi.redirect.as_ref());
             let links = reported_links(c, "interfaces");
-            let nets = redirect
-                .map(|r| r.interfaces.join(", "))
-                .unwrap_or_else(|| links.join(", "));
+            let nets = if links.is_empty() {
+                String::new()
+            } else {
+                format!(" ({})", links.join(", "))
+            };
             let bypass =
                 "so clients on these networks may use another resolver and bypass Picket's DNS filtering";
             if c.detail.as_ref().is_some_and(|d| d["reason"].is_string()) {
                 return Some(format!(
-                    "Picket couldn't check {family} DNS interception on the redirected networks ({nets}) at all, {bypass}. \
+                    "Picket couldn't check {family} DNS interception on the redirected networks{nets} at all, {bypass}. \
                      It checks again every few seconds; if this persists, see picket-edge-helper's log on the edge."
                 ));
             }
@@ -330,48 +327,13 @@ fn condition_steps(
                 }
                 return Some(steps);
             }
-            if family == "ipv6" && redirect.is_some_and(|r| !r.ipv6) {
-                // No IPv6 redirect: the edge's helper rejects IPv6 DNS instead.
-                return Some(format!(
-                    "Picket couldn't verify that every IPv6 port-53 query and DNS-over-TLS connection on the \
-                     redirected networks ({nets}) meets its IPv6 DNS reject, {bypass}. In the UniFi Network app, \
-                     check that no firewall policy accepts that traffic ahead of the gateway's user hooks."
-                ));
-            }
-            // The listener the edge checks against: the first `dns` one covering the redirect's
-            // interfaces.
-            let bind = model.zip(edge).zip(redirect).and_then(|((m, e), r)| {
-                m.listeners
-                    .values()
-                    .filter(|l| {
-                        l.edges.contains(&e.id) && l.proto == picket_api::edge_config::ListenerProto::Dns
-                    })
-                    .filter(|l| {
-                        l.interfaces.is_empty() || r.interfaces.iter().all(|i| l.interfaces.contains(i))
-                    })
-                    .find_map(|l| l.bind_addr())
-            });
-            let port = bind
-                .map(|a| a.port().to_string())
-                .unwrap_or_else(|| "the dns listener's port".into());
-            // A listener on a specific address is reached only through that address.
-            let target = match bind.map(|a| a.ip()).filter(|ip| !picket_api::is_unspecified(*ip)) {
-                Some(ip) if ip.is_ipv6() != (family == "ipv6") => {
-                    return Some(format!(
-                        "The dns listener the redirected networks ({nets}) use is bound to {ip} only, so \
-                         it can't receive {family} queries, {bypass}."
-                    ));
-                }
-                Some(ip) => format!("{ip}, the address the dns listener is bound to,"),
-                None => format!("the gateway's own {family} address on that network,"),
-            };
             Some(format!(
-                "Picket couldn't verify that every TCP and UDP port-53 flow on the redirected networks ({nets}) \
-                 reaches {target} port {port}, {bypass}. In the UniFi Network app, under Settings → Policy \
-                 Table, check that each of these networks has a Destination NAT rule for both TCP and UDP port \
-                 53 to that address and port, and that no earlier NAT rule sends some port-53 traffic \
-                 elsewhere. Picket checks a limited number of NAT rules, so a long chain of earlier rules can \
-                 also stop it verifying the redirect."
+                "Picket couldn't verify that every TCP and UDP port-53 flow on the redirected networks{nets} \
+                 reaches the gateway's own {family} address on that network, the dns listener's port, {bypass}. \
+                 In the UniFi Network app, under Settings → Policy Table, check that each of these networks \
+                 has a Destination NAT rule for both TCP and UDP port 53 to that address and port, and that \
+                 no earlier NAT rule sends some port-53 traffic elsewhere. Picket checks a limited number of \
+                 NAT rules, so a long chain of earlier rules can also stop it verifying the redirect."
             ))
         }
         "fw_catch_all" => Some(format!(
@@ -424,28 +386,17 @@ pub struct ConditionAlert {
 }
 
 /// What an edge's condition alerts are built from besides the conditions: read before the
-/// writer transaction (the model only for the conditions whose alert gives steps; README §2: no
-/// full reads per heartbeat otherwise).
+/// writer transaction.
 struct ConditionContext {
     edge: String,
     name: String,
-    model: Option<crate::config::Model>,
     settings: Arc<crate::settings::Snapshot>,
 }
 
-async fn condition_context(state: &AppState, edge: &str, list: &[Condition]) -> ConditionContext {
-    let needs_model = list
-        .iter()
-        .any(|c| c.kind == picket_api::session::condition_kind::REDIRECT_MISSING);
-    let model = if needs_model {
-        state.config.model().await.ok()
-    } else {
-        None
-    };
+fn condition_context(state: &AppState, edge: &str) -> ConditionContext {
     ConditionContext {
         edge: edge.to_string(),
         name: state.edges.hub.name_of(edge).unwrap_or_else(|| edge.to_string()),
-        model,
         settings: state.settings(),
     }
 }
@@ -453,7 +404,6 @@ async fn condition_context(state: &AppState, edge: &str, list: &[Condition]) -> 
 impl ConditionContext {
     fn alerts(&self, list: &[Condition]) -> Vec<ConditionAlert> {
         let edge = self.edge.as_str();
-        let def = self.model.as_ref().and_then(|m| m.edges.get(edge));
         let mut out = Vec::new();
         for c in list {
             let Some((delayed, severity)) = condition_alert(&c.kind) else {
@@ -461,7 +411,7 @@ impl ConditionContext {
             };
             let kind = delayed.kind();
             let mut details = json!({"edge": edge, "condition": c.kind, "key": c.key, "since": crate::util::ts(&c.since), "detail": c.detail});
-            if let Some(steps) = condition_steps(c, def, self.model.as_ref()) {
+            if let Some(steps) = condition_steps(c) {
                 details["steps"] = Value::String(steps);
             }
             let spec = RaiseSpec::new(
@@ -485,8 +435,8 @@ impl ConditionContext {
 }
 
 /// The alerts of a condition snapshot, built before the writer transaction.
-pub async fn condition_alerts(state: &AppState, edge: &str, list: &[Condition]) -> Vec<ConditionAlert> {
-    condition_context(state, edge, list).await.alerts(list)
+pub fn condition_alerts(state: &AppState, edge: &str, list: &[Condition]) -> Vec<ConditionAlert> {
+    condition_context(state, edge).alerts(list)
 }
 
 /// A held condition's alert in `tx`: raised once past its threshold, and while open its title
@@ -780,7 +730,7 @@ pub async fn on_hello(
                 || p.arch != info.arch
                 || p.lookup_modules != info.lookup_modules
         });
-    let specs = condition_alerts(state, &edge.id, &hello.conditions).await;
+    let specs = condition_alerts(state, &edge.id, &hello.conditions);
     let hub = state.edges.hub.clone();
     let alerts = state.alerts.clone();
     let coalesced = state.events.coalesced().clone();
@@ -1045,7 +995,7 @@ pub async fn on_heartbeat(
         .clone()
         .or_else(|| prev.interfaces_unsaved.then(|| prev.interfaces.clone()).flatten());
     let (hub2, lost) = (hub.clone(), interfaces.clone());
-    let specs = condition_alerts(state, &edge.id, &hb.conditions).await;
+    let specs = condition_alerts(state, &edge.id, &hb.conditions);
     let spike = spike_decision(state, &edge.id, prev.heartbeat.as_deref(), &hb);
     let alerts = state.alerts.clone();
     let coalesced = state.events.coalesced().clone();
@@ -1793,7 +1743,7 @@ async fn offline_tick(
 /// writer against the stored snapshot: a condition a heartbeat cleared and resolved first is
 /// never raised again here.
 async fn condition_tick(state: &AppState, edge: &str, live: &[Condition]) -> CoreResult<()> {
-    let ctx = condition_context(state, edge, live).await;
+    let ctx = condition_context(state, edge);
     let alerts = state.alerts.clone();
     let clock = state.clock.clone();
     let live: Vec<(String, Option<String>)> = live.iter().map(|c| (c.kind.clone(), c.key.clone())).collect();
@@ -2377,77 +2327,34 @@ mod tests {
 
     #[test]
     fn redirect_steps_for_the_ipv6_reject_and_an_unreadable_table() {
-        let edge: crate::config::model::EdgeDef = serde_json::from_value(serde_json::json!({
-            "id": "e1", "unifi": {"redirect": {"interfaces": ["br0"], "ipv6": false}},
-        }))
-        .unwrap();
         let c = |key: &str, detail: Option<Value>| Condition {
             kind: "redirect_missing".into(),
             key: Some(key.into()),
             since: Timestamp::UNIX_EPOCH,
             detail,
         };
-        let s = condition_steps(&c("ipv6", None), Some(&edge), None).unwrap();
-        assert!(s.contains("meets its IPv6 DNS reject"), "{s}");
+        let reject_only = condition_steps(&c(
+            "ipv6",
+            Some(json!({"interfaces": ["br0"], "reject_interfaces": ["br0"]})),
+        ))
+        .unwrap();
+        assert!(reject_only.contains("IPv6 DNS reject on br0"), "{reject_only}");
+        assert!(!reject_only.contains("Destination NAT"), "{reject_only}");
         let detail = json!({"interfaces":["br0","br1"], "reject_interfaces":["br0"]});
-        let mixed = condition_steps(&c("ipv6", Some(detail)), None, None).unwrap();
+        let mixed = condition_steps(&c("ipv6", Some(detail))).unwrap();
         assert!(
             mixed.contains("reject on br0") && mixed.contains("NAT rule on br1"),
             "{mixed}"
         );
-        assert!(!s.contains("Destination NAT"), "{s}");
-        let s = condition_steps(
-            &c("ipv4", Some(json!({"interfaces": ["br0"], "reason": "x"}))),
-            Some(&edge),
-            None,
-        )
-        .unwrap();
+        let s = condition_steps(&c("ipv4", Some(json!({"interfaces": ["br0"], "reason": "x"})))).unwrap();
         assert!(s.contains("couldn't check ipv4 DNS interception"), "{s}");
-        let s = condition_steps(&c("ipv4", None), Some(&edge), None).unwrap();
+        assert!(s.contains("(br0)"), "{s}");
+        let s = condition_steps(&c("ipv4", Some(json!({"interfaces": ["br0"]})))).unwrap();
         assert!(s.contains("Destination NAT rule"), "{s}");
+        assert!(s.contains("(br0)"), "{s}");
         assert!(!s.contains("monitor and off"), "{s}");
-    }
-
-    #[test]
-    fn redirect_steps_name_a_specific_listener_address() {
-        let steps = |bind: &str, family: &str| {
-            let edge: crate::config::model::EdgeDef = serde_json::from_value(serde_json::json!({
-                "id": "e1", "unifi": {"redirect": {"interfaces": ["br0"]}},
-            }))
-            .unwrap();
-            let mut model = crate::config::Model::default();
-            model.listeners.insert(
-                "d".into(),
-                serde_json::from_value(serde_json::json!({
-                    "id": "d", "proto": "dns", "bind": bind, "interfaces": ["br0"], "edges": ["e1"],
-                }))
-                .unwrap(),
-            );
-            let c = Condition {
-                kind: "redirect_missing".into(),
-                key: Some(family.into()),
-                since: Timestamp::UNIX_EPOCH,
-                detail: None,
-            };
-            condition_steps(&c, Some(&edge), Some(&model)).unwrap()
-        };
-        let s = steps("10.20.1.1:5335", "ipv4");
-        assert!(
-            s.contains("reaches 10.20.1.1, the address the dns listener is bound to, port 5335"),
-            "{s}"
-        );
-        let s = steps("[::]:5335", "ipv4");
-        assert!(
-            s.contains("reaches the gateway's own ipv4 address on that network, port 5335"),
-            "{s}"
-        );
-        let s = steps("10.20.1.1:5335", "ipv6");
-        assert!(
-            s.contains("bound to 10.20.1.1 only, so it can't receive ipv6 queries"),
-            "{s}"
-        );
-        let s = steps("[fd00::1]:5335", "ipv4");
-        assert!(s.contains("can't receive ipv4 queries"), "{s}");
+        let no_detail = condition_steps(&c("ipv4", None)).unwrap();
+        assert!(!no_detail.contains("()"), "{no_detail}");
     }
 
     #[test]

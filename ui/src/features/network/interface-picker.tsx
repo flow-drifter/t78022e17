@@ -198,8 +198,8 @@ function UnlistedInterfaces({
 }
 
 /**
- * Chooses network interfaces by name, for a listener's accepted networks, an edge's firewall
- * networks and its port-53 redirect. Where an edge reports its interfaces they are offered to
+ * Chooses network interfaces by name, for a listener's accepted networks. Where an edge reports
+ * its interfaces they are offered to
  * pick, each with its link state, kind and addresses on each edge, under when the edge reported
  * them. A chosen name a current report does not list is flagged (unless the report is cut short:
  * then the name may be among those left out); a name a stale report does not list is "not
@@ -215,7 +215,6 @@ export function InterfacePicker({
   suggestions = [],
   control,
   placeholder = "br0",
-  selectionCheck,
 }: Readonly<{
   value: string[];
   onChange: (v: string[]) => void;
@@ -224,8 +223,6 @@ export function InterfacePicker({
   suggestions?: string[];
   control: ControlProps;
   placeholder?: string;
-  /** Core checks the selected names for an edge settings field. */
-  selectionCheck?: React.ReactNode;
 }>) {
   const now = useNow();
   const reporting = sources.filter((s) => hasInventory(s.inventory));
@@ -237,7 +234,7 @@ export function InterfacePicker({
   const note = inventoryNote(sources);
   // A chosen name that an edge which reports its interfaces does not list: missing from a current
   // report, not known from a stale one. A report cut short proves nothing missing.
-  const missing = selectionCheck === undefined ? value.flatMap((v) => reporting.filter((s) => hasInventory(s.inventory) && !s.inventory.truncated && !s.inventory.items.some((it) => it.name === v)).map((s) => ({ name: v, source: s, stale: s.inventory.state === "stale" }))) : [];
+  const missing = value.flatMap((v) => reporting.filter((s) => hasInventory(s.inventory) && !s.inventory.truncated && !s.inventory.items.some((it) => it.name === v)).map((s) => ({ name: v, source: s, stale: s.inventory.state === "stale" })));
   const cut = reporting.filter((s) => hasInventory(s.inventory) && s.inventory.truncated).map((s) => s.name);
   const when = reporting.map((s) => ({ edge: s.edge, words: reportWords(s, now) }));
   const named = sources.length > 1;
@@ -309,7 +306,6 @@ export function InterfacePicker({
         suggestions={suggestions.filter((s) => !value.includes(s) && !reported.has(s))}
         placeholder={placeholder}
       />
-      {selectionCheck}
       {missing.length > 0 && (
         <ul className="space-y-0.5" aria-label="Interfaces an edge does not report">
           {missing.map((m) => (

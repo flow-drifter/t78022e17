@@ -23,10 +23,11 @@ describe("core's profiles and edges for the tests (#71)", () => {
     expect(p.stored).toEqual({ id: "kids", name: "Kids", block: ["b"], query_log: "none", firewall: { add_entries: false } });
     expect(p.provenance.query_log?.source).toBe("override");
     expect(p.provenance["firewall.grace_s"]?.source).toBe("default");
-    const e = edgeView({ id: "e1", name: "e1", key: "SHA256:x", cache: { size_mib: 32, stale_ttl_s: 30 }, firewall: { interfaces: [{ name: "br0" }], ack_wait_ms: 20 }, listeners: ["l1"] });
+    const e = edgeView({ id: "e1", name: "e1", key: "SHA256:x", cache: { size_mib: 32, stale_ttl_s: 30 }, firewall: { ack_wait_ms: 20 }, unifi: { networks: [{ network: "lan", destination: "enforce" }] }, listeners: ["l1"] });
     expect(e.provenance["cache.size_mib"]?.source).toBe("override");
     expect(e.provenance.overlay_budget_mib?.source).toBe("default");
-    expect((e.stored as Record<string, unknown>).firewall).toEqual({ interfaces: [{ name: "br0" }] });
+    expect((e.stored as Record<string, unknown>).firewall).toBeUndefined();
+    expect((e.stored as Record<string, unknown>).unifi).toEqual({ networks: [{ network: "lan", destination: "enforce" }] });
     expect((e.inherited as Record<string, unknown>).overlay_budget_mib).toBe(16);
   });
 

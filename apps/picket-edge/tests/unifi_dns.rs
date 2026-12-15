@@ -1927,10 +1927,8 @@ async fn gateways_own_answers_never_enter_client_firewall_sets() {
         "granularity": "per_device",
         "confirm_before_answer": true
     });
-    cfg["firewall"] = json!({
-        "interfaces": [{"name": "br10", "mode": "enforce"}],
-        "ack_wait_ms": 1000
-    });
+    cfg["unifi"]["networks"] = json!([{"network": "lan", "destination": "enforce"}]);
+    cfg["firewall"] = json!({"ack_wait_ms": 1000});
     let (id, _, m) = env.publish(&assignment(), 3600, cfg, None);
     assert!(
         wait_until(T, || edge.active().object_id.as_deref() == Some(m.as_str())

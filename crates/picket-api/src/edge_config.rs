@@ -63,16 +63,13 @@ pub struct EdgeConfig {
 }
 
 impl EdgeConfig {
-    /// True when this config needs picket-edge-helper (edge.md §9): any firewall interface or a
-    /// UniFi redirect, or a UniFi network policy that checks DNS or destination access.
+    /// True when this config needs picket-edge-helper: any UniFi network policy that checks DNS
+    /// or destination access.
     pub fn needs_helper(&self) -> bool {
-        !self.firewall.interfaces.is_empty()
-            || self.unifi.redirect.is_some()
-            || self
-                .unifi
-                .networks
-                .iter()
-                .any(crate::unifi_nat::NetworkPolicy::needs_helper)
+        self.unifi
+            .networks
+            .iter()
+            .any(crate::unifi_nat::NetworkPolicy::needs_helper)
     }
 }
 
@@ -920,37 +917,23 @@ pub enum FwMode {
     Off,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(default)]
-pub struct FwInterface {
-    pub name: String,
-    pub mode: FwMode,
-}
-
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(default)]
 pub struct FirewallConfig {
-    pub interfaces: Vec<FwInterface>,
     pub ack_wait_ms: u32,
 }
 
 impl Default for FirewallConfig {
     fn default() -> Self {
-        Self {
-            interfaces: vec![],
-            ack_wait_ms: 20,
-        }
+        Self { ack_wait_ms: 20 }
     }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(default)]
 pub struct UnifiConfig {
-    /// The port-53 redirect check by interface name, for an edge without `networks`.
-    pub redirect: Option<Redirect>,
     /// The edge's UniFi networks (#729), by controller id: DNS redirection, IPv6
-    /// DNS and destination access per network, each off unless set. A
-    /// non-empty list replaces `redirect` and `firewall.interfaces` (core refuses both at once).
+    /// DNS and destination access per network, each off unless set.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub networks: Vec<crate::unifi_nat::NetworkPolicy>,
     /// The edge's own UniFi controller (#729), which core renders from the controller set for
@@ -967,22 +950,6 @@ impl UnifiConfig {
     /// only under the generation it was built for.
     pub fn generation(&self) -> Option<&str> {
         self.controller.as_ref().map(|c| c.generation.as_str())
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(default)]
-pub struct Redirect {
-    pub interfaces: Vec<String>,
-    pub ipv6: bool,
-}
-
-impl Default for Redirect {
-    fn default() -> Self {
-        Self {
-            interfaces: vec![],
-            ipv6: true,
-        }
     }
 }
 
