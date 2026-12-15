@@ -1,11 +1,11 @@
-import { useEffect, useRef } from "react";
+import { useEffect, useRef, type ReactNode } from "react";
 import { ProfilePill } from "./listing";
 import { assignmentReason } from "./reasons";
 import { Link, useNavigate, useSearch } from "@tanstack/react-router";
 import { useQueryClient } from "@tanstack/react-query";
 import { useControllerStatus } from "@/api/queries";
 import type { EffectiveView } from "@/api/schema";
-import { PageHeader } from "@/components/patterns/page";
+import { Empty, PageHeader } from "@/components/patterns/page";
 import { EdgeSelector } from "@/components/patterns/scope";
 import { StatusText } from "@/components/patterns/status";
 import { SafeText } from "@/components/patterns/text";
@@ -15,9 +15,9 @@ import { formatTime } from "@/lib/format";
 import { errorMessage } from "@/api/errors";
 
 export function useScope() {
-  const search: { edge?: string; record?: string; q?: string } = useSearch({ strict: false });
+  const search: { edge?: string; q?: string } = useSearch({ strict: false });
   const navigate = useNavigate();
-  const change = (edge?: string, record?: string, q = search.q) => void navigate({ to: ".", search: { edge, record, q: q || undefined } });
+  const change = (edge?: string, q = search.q) => void navigate({ to: ".", search: { edge, q: q || undefined } });
   return { ...search, change };
 }
 
@@ -85,6 +85,17 @@ export function InventoryHeader({ title, description }: { title: string; descrip
       )}
     </>
   );
+}
+
+/** No row for an object's path. The edge's last read says whether its list may be incomplete. */
+export function NotListed({ edge, title, children }: Readonly<{ edge: string; title: string; children: ReactNode }>) {
+  const status = useControllerStatus();
+  const owner = status.data?.edges.find(e => e.edge === edge);
+  return <>
+    {owner?.last_read?.error && <p role="alert">The last controller read failed: <SafeText>{owner.last_read.error.detail ?? owner.last_read.error.code}</SafeText></p>}
+    {owner && owner.site.freshness !== "fresh" && <p className="text-attention-foreground">Inventory {owner.site.freshness}</p>}
+    <Empty title={title}>{children}</Empty>
+  </>;
 }
 
 export function DnsAccess({ policy }: { policy: Pick<EffectiveView, "ordinary" | "named"> }) {

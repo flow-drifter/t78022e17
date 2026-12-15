@@ -10,14 +10,10 @@ describe("UniFi inventory links", () => {
       inventoryKey("a", "b%2Fc", "device_tag", "d"),
     ];
     expect(new Set(keys).size).toBe(4);
-    for (const record of keys) {
-      const query = new URLSearchParams({ edge: "all", record });
-      expect(parseInventorySearch(Object.fromEntries(new URLSearchParams(query.toString())))).toEqual({ edge: undefined, record });
-    }
   });
 
   it("ignores malformed and oversized URL values", () => {
-    expect(parseInventorySearch({ edge: [], record: {} })).toEqual({ edge: undefined, record: undefined });
-    expect(parseInventorySearch({ edge: "a".repeat(129), record: "r".repeat(2049) })).toEqual({ edge: undefined, record: undefined });
+    expect(parseInventorySearch({ edge: [], q: {} })).toEqual({ edge: undefined, q: undefined });
+    expect(parseInventorySearch({ edge: "a".repeat(129), q: "q".repeat(129) })).toEqual({ edge: undefined, q: undefined });
   });
 });

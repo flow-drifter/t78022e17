@@ -1,6 +1,7 @@
 import { Cleanup, MissingPolicy, NetworkPolicyEditor, policySummary, useNetworkPolicies } from "./network-policy";
 import { inventoryKey } from "./search";
 import * as React from "react";
+import { useNavigate, useParams } from "@tanstack/react-router";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { client, unwrap } from "@/api/http";
 import { useControllerStatus, useEntities } from "@/api/queries";
@@ -15,7 +16,7 @@ import { QueryView } from "@/components/patterns/states";
 import { SafeText } from "@/components/patterns/text";
 import { Input } from "@/components/ui/input";
 import { Button } from "@/components/ui/button";
-import { DnsAccess, EdgeName, InventoryHeader, useInventoryScope } from "./shared";
+import { DnsAccess, EdgeName, InventoryHeader, NotListed, useInventoryScope } from "./shared";
 import { ControllerWrite, useGroups } from "./memberships";
 
 type Row = (NetworkView | GroupView) & { edge: string; id: string; name: string };
@@ -69,32 +70,40 @@ function groupIcon(kind: string) {
 }
 
 export function SiteNetworksPage() {
-  const { edge, record, change } = useInventoryScope();
+  const { edge } = useInventoryScope();
+  const { edgeId, kind, object } = useParams({ strict: false });
+  const record = edgeId && kind && object ? inventoryKey(edgeId, kind, object) : undefined;
+  // An object's page reads its own edge; the list's edge filter is kept only for going back.
+  const reads = edgeId ?? edge;
+  const navigate = useNavigate();
   const networks = useQuery({
-    queryKey: ["unifi", "networks", edge],
-    queryFn: ({ signal }) => unwrap(client.GET("/api/ui/v1/unifi/networks", { signal, params: { query: { edge } } })),
+    queryKey: ["unifi", "networks", reads],
+    queryFn: ({ signal }) => unwrap(client.GET("/api/ui/v1/unifi/networks", { signal, params: { query: { edge: reads } } })),
   });
-  const groups = useGroups(edge);
-  const policies = useNetworkPolicies(edge);
+  const groups = useGroups(reads);
+  const policies = useNetworkPolicies(reads);
   const policyOf = (r: Row) => policies.data?.find((p) => p.generation === r.generation && p.edge === r.edge && p.network === r.id);
   const status = useControllerStatus();
   const assignments = useQuery({
-    queryKey: ["unifi", "bindings", edge],
-    queryFn: ({ signal }) => unwrap(client.GET("/api/ui/v1/unifi/bindings", { signal, params: { query: { edge } } })),
+    queryKey: ["unifi", "bindings", reads],
+    queryFn: ({ signal }) => unwrap(client.GET("/api/ui/v1/unifi/bindings", { signal, params: { query: { edge: reads } } })),
   });
   const inactive = assignments.data?.filter((b) => b.state !== "active");
   // Each object is of one edge's controller, with that edge's bindings.
   const byEdge = (objects: (NetworkView | GroupView)[]): Row[] => objects.flatMap((obj) => {
     const id = obj.id;
-    if (!id || (edge && edge !== obj.edge)) return [];
+    if (!id || (reads && reads !== obj.edge)) return [];
     return [{ ...obj, id, name: obj.name || id }];
   });
   const networkRows = byEdge(networks.data ?? []);
   const groupRows = byEdge(groups.data ?? []);
   const current = [...networkRows, ...groupRows].find((row) => keyOf(row) === record);
   const policy = current && !("kind" in current) && !policies.isError ? policyOf(current) : undefined;
-  const open = (key: string) => change(edge, key);
-  const close = () => change(edge);
+  const open = (key: string) => {
+    const row = [...networkRows, ...groupRows].find((r) => keyOf(r) === key);
+    if (row) void navigate({ to: "/networks/$edgeId/$kind/$object", params: { edgeId: row.edge, kind: "kind" in row ? row.kind : "network", object: row.id }, search: { edge } });
+  };
+  const close = () => void navigate({ to: "/networks", search: { edge } });
   if (current) return <EditorPage title={current.name} back="Networks" close={close} description={<>
     <EdgeName edge={current.edge} /> · {"kind" in current ? kindLabel(current) : networkDetail(current, true)}
   </>}>
@@ -103,6 +112,13 @@ export function SiteNetworksPage() {
     </Panel>
     {policy && <Panel><NetworkPolicyEditor key={JSON.stringify([policy.generation, keyOf(current), policy.policy, policy.suspended])} view={policy} name={current.name} /></Panel>}
     {policies.error && <p role="alert">Network policies unavailable. {errorMessage(policies.error)}</p>}
+  </EditorPage>;
+  // An object's path stays on its page while its edge's lists load or fail, so the page never mixes
+  // the path's edge with the list's filter.
+  if (record) return <EditorPage title={object ?? ""} back="Networks" close={close} description={<EdgeName edge={edgeId ?? ""} />}>
+    <QueryView query={networks} what="Networks">{() => <QueryView query={groups} what="Groups and tags">
+      {() => <NotListed edge={edgeId ?? ""} title="Not listed">This edge lists no network, client group or device tag with this ID.</NotListed>}
+    </QueryView>}</QueryView>
   </EditorPage>;
   return (
     <div className="space-y-4">

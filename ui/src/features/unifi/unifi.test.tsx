@@ -103,6 +103,14 @@ describe("UniFi assignments", () => {
     expect(await screen.findByText("Device not listed", {}, T)).toBeVisible();
   });
 
+  it("stays on a device's page with a retry when its edge's list cannot be read", async () => {
+    inventory(false, [{ path: "/unifi/clients", status: 500, body: { code: "internal", message: "down" } }]);
+    renderApp(`/client-devices/${scope.edge}/${client.mac}?edge=south`);
+    const page = within(await screen.findByRole("region", { name: client.mac }, T));
+    expect(await page.findByRole("button", { name: /Retry/ }, T)).toBeVisible();
+    expect(screen.queryByRole("combobox", { name: "Edge" })).toBeNull();
+  });
+
   it("says why a device path's list may be incomplete", async () => {
     const failed = { edge: scope.edge, complete: false, observed_at: seen, read_id: "failed", received_at: seen, started_at: seen,
       capabilities: {}, error: { code: "timeout", detail: "The controller did not answer" } };
@@ -218,6 +226,43 @@ describe("UniFi assignments", () => {
     await user.click(await screen.findByRole("option", { name: "Blocked" }));
     await waitFor(() => expect(editor.queryByRole("button", { name: "Save assignment" })).toBeNull());
     expect(calls.some((c) => c.method !== "GET" && c.path.startsWith("/unifi/bindings"))).toBe(false);
+  });
+});
+
+describe("Network paths", () => {
+  it("opens a network at its own path and goes back to the filtered list", async () => {
+    const user = userEvent.setup();
+    inventory(false);
+    const { router } = renderApp("/networks?edge=north");
+    await user.click(await screen.findByRole("button", { name: network.name }, T));
+    const editor = within(await screen.findByRole("region", { name: network.name }));
+    expect(router.state.location.href).toBe(`/networks/${scope.edge}/network/${network.id}?edge=${scope.edge}`);
+    await user.click(editor.getByRole("button", { name: "Networks" }));
+    await waitFor(() => expect(router.state.location.pathname).toBe("/networks"));
+    expect(router.state.location.search).toMatchObject({ edge: scope.edge });
+  });
+
+  it("reads the edge in an object's path, not the list's filter", async () => {
+    const { calls } = inventory(false);
+    renderApp(`/networks/${scope.edge}/client_group/${group.id}?edge=south`);
+    expect(await screen.findByRole("region", { name: group.name }, T)).toBeVisible();
+    for (const path of ["/unifi/groups", "/unifi/networks", "/unifi/network-policies", "/unifi/bindings"]) {
+      expect(calls.find((c) => c.path === path)?.query.get("edge"), path).toBe(scope.edge);
+    }
+  });
+
+  it("stays on an object's page with a retry when its edge's list cannot be read", async () => {
+    inventory(false, [{ path: "/unifi/networks", status: 500, body: { code: "internal", message: "down" } }]);
+    renderApp(`/networks/${scope.edge}/network/${network.id}`);
+    const page = within(await screen.findByRole("region", { name: network.id }, T));
+    expect(await page.findByRole("button", { name: /Retry/ }, T)).toBeVisible();
+    expect(screen.queryByRole("combobox", { name: "Edge" })).toBeNull();
+  });
+
+  it("says when the object at a path is not listed", async () => {
+    inventory(false);
+    renderApp(`/networks/${scope.edge}/network/missing`);
+    expect(await screen.findByText("Not listed", {}, T)).toBeVisible();
   });
 });
 

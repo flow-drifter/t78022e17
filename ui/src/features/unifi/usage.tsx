@@ -1,5 +1,4 @@
 import { NetworkIcon, TagIcon, UsersIcon } from "lucide-react";
-import { inventoryKey } from "./search";
 import { useQuery } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
 import { client, unwrap } from "@/api/http";
@@ -35,7 +34,7 @@ export function ProfileAssignments({ profile }: { profile: string }) {
                 return <li key={b.id} className="flex items-center gap-3 rounded-md border px-3 py-2">
                   <Icon className="size-4 shrink-0 text-muted-foreground" aria-hidden />
                   <div className="min-w-0">
-                    <Link className="underline underline-offset-2" to="/networks" search={{ edge: b.edge, record: inventoryKey(b.edge, b.kind, b.object) }}>
+                    <Link className="underline underline-offset-2" to="/networks/$edgeId/$kind/$object" params={{ edgeId: b.edge, kind: b.kind, object: b.object }}>
                       <SafeText>{b.name || b.object}</SafeText>
                     </Link>
                     {b.additional && " · Named DNS only"}

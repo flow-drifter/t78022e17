@@ -17,7 +17,7 @@ import { QueryView } from "@/components/patterns/states";
 
 import { SafeText } from "@/components/patterns/text";
 import { TimeAgo } from "@/components/patterns/time";
-import { DnsAccess, EdgeName, InventoryHeader, useInventoryScope } from "./shared";
+import { DnsAccess, EdgeName, InventoryHeader, NotListed, useInventoryScope } from "./shared";
 import { MembershipEditor } from "./memberships";
 
 import { locationOf, reportQuery, useNames, type Names, type Report } from "./reports";
@@ -143,16 +143,6 @@ function DeviceEditor({ d, names, title, close, peers, selectPeer }: Readonly<{
   </EditorPage>;
 }
 
-/** No row for a device path. The edge's last read says whether that list may be incomplete. */
-function NotListed({ edge, status }: Readonly<{ edge: string; status: ReturnType<typeof useControllerStatus> }>) {
-  const owner = status.data?.edges.find(e => e.edge === edge);
-  return <>
-    {owner?.last_read?.error && <p role="alert">The last controller read failed: <SafeText>{owner.last_read.error.detail ?? owner.last_read.error.code}</SafeText></p>}
-    {owner && owner.site.freshness !== "fresh" && <p className="text-attention-foreground">Inventory {owner.site.freshness}</p>}
-    <Empty title="Device not listed">This edge lists no device with this MAC.</Empty>
-  </>;
-}
-
 function Inventory({ infrastructure }: { infrastructure: boolean }) {
   const { edge, q, change } = useInventoryScope();
   const { edgeId, mac } = useParams({ strict: false });
@@ -189,9 +179,12 @@ function Inventory({ infrastructure }: { infrastructure: boolean }) {
   const current = devices.data?.find((d) => keyOf(d) === record);
   if (current) return <DeviceEditor key={keyOf(current)} d={current} names={names} title={title} close={() => show()}
     peers={devices.data ?? []} selectPeer={show} />;
-  // A failed refresh falls through to the list, which shows the error and a retry.
-  if (record && devices.isSuccess) return <EditorPage title={mac ?? ""} back={title} close={() => show()} description={<EdgeName edge={edgeId ?? ""} />}>
-    <NotListed edge={edgeId ?? ""} status={status} />
+  // A device's path stays on its page while its edge's list loads or fails, so the page never mixes
+  // the path's edge with the list's filter.
+  if (record) return <EditorPage title={mac ?? ""} back={title} close={() => show()} description={<EdgeName edge={edgeId ?? ""} />}>
+    <QueryView query={devices} what={title}>
+      {() => <NotListed edge={edgeId ?? ""} title="Device not listed">This edge lists no device with this MAC.</NotListed>}
+    </QueryView>
   </EditorPage>;
   return (
     <div className="space-y-4">
@@ -200,12 +193,12 @@ function Inventory({ infrastructure }: { infrastructure: boolean }) {
         event.preventDefault();
         setLimit(100);
         const input = new FormData(event.currentTarget).get("q");
-        if (typeof input === "string") change(edge, undefined, input.trim());
+        if (typeof input === "string") change(edge, input.trim());
       }}>
         <Input key={q ?? ""} name="q" type="search" className="max-w-sm" aria-label="Find a device" maxLength={128}
           defaultValue={q} placeholder="Name, MAC, IP, port or profile" autoComplete="off" spellCheck={false} />
         <Button variant="outline" type="submit">Search</Button>
-        {q && <Button variant="ghost" type="button" onClick={() => change(edge, undefined, "")}>Clear search</Button>}
+        {q && <Button variant="ghost" type="button" onClick={() => change(edge, "")}>Clear search</Button>}
       {!infrastructure && <Link className="text-small text-primary hover:underline sm:ml-auto" to="/devices">Logged activity and standalone clients</Link>}
       </form>
       <QueryView query={devices} what={title} rows={5}>
