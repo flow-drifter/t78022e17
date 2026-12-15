@@ -1429,6 +1429,50 @@ async fn temporary_allows_keep_the_device_and_its_link() {
     env.r.shutdown().await;
 }
 
+/// A device that is asleep or away keeps its allow through config and assignment changes
+/// (#758), while other devices are known: it can't be judged until it is seen. Once it is, the
+/// allow lifts its block again, or ends if the device may no longer use the profile.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_allow_waits_while_its_device_is_away() {
+    let env = start().await;
+    let edge = Arc::clone(env.edge());
+    let held = || edge.allows.list().iter().any(|a| a.allow_id == "own");
+    let ip = "192.168.10.5".parse().unwrap();
+    let away = || edge.neighbours.apply_on(&[(Change::Remove { ip }, LAN)]);
+    let back = || {
+        edge.neighbours
+            .apply_on(&[(Change::Upsert { ip, mac: mac(1) }, LAN)]);
+    };
+    let ask = || env.ask("192.168.10.5", Some(LAN), Proto::Udp, None, "blocked.example");
+    env.assign(&assignment(), 3600).await;
+    edge.allows
+        .upsert(allow("own", 1, "kids", "192.168.10.5"))
+        .unwrap();
+    assert_eq!(ask().await, Heard::Answered);
+
+    away();
+    let mut next = assignment();
+    next.clients.push(client(60, &["adults"]));
+    env.assign(&next, 3600).await;
+    edge.bypass.recheck_all(&edge).await;
+    assert!(held(), "the device can't be judged while it is away");
+    assert_eq!(ask().await, Heard::Refused, "nor may anyone use its address");
+    back();
+    edge.bypass.recheck_all(&edge).await;
+    assert!(held());
+    assert_eq!(ask().await, Heard::Answered);
+
+    // Its profile is withdrawn while it is away: the allow ends as it returns.
+    away();
+    next.clients.retain(|c| c.mac != mac_text(1));
+    env.assign(&next, 3600).await;
+    edge.bypass.recheck_all(&edge).await;
+    assert!(held());
+    back();
+    assert!(wait_until(T, || !held()).await, "seen, and kids withdrawn");
+    env.r.shutdown().await;
+}
+
 /// An assignment grants only under a config a manifest paired it with. The same assignment
 /// named with a new config keeps granting without a gap while that config activates. Another
 /// assignment named with a config that can't be fetched is never fetched or paired with the

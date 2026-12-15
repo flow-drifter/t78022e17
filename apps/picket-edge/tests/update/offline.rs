@@ -6,6 +6,7 @@ use crate::bundlekit::{build_bundle, parse_rules, publish};
 use crate::dnsh::{Act, Ans, FakeUpstream, Q, a, plain_upstream, udp_q};
 use picket_bundle::compile::{BuildOptions, CompileOptions, build, compile_rules};
 use picket_edge::bundles::record::Record;
+use picket_edge::dns::interfaces::{Interfaces, Table};
 use picket_edge::hooks::{Activation, ActivationTarget, Activator};
 use picket_edge_update::{
     release::{HANDOFF, Handoff},
@@ -138,6 +139,64 @@ async fn trial_waits_for_a_slow_ssd_before_loading_its_only_copy_of_the_filters(
     candidate.shutdown().await;
 }
 
+/// A trial activates its stored config before anything reads the interfaces, so no device can
+/// be placed yet: a running temporary allow waits for that instead of ending (#758).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_running_allow_survives_the_update_trial() {
+    let up =
+        FakeUpstream::plain(|m, _| Act::Answer(Ans::records(vec![a(&m.qname, "93.184.216.34", 0)]))).await;
+    let d = dirs();
+    let policy = offline_handoff(&d, &up).await;
+    let now = picket_api::time::Timestamp::now();
+    let client = "127.0.0.1".parse().unwrap();
+    let allow = picket_edge::allows::StoredAllow {
+        allow_id: "own".into(),
+        kind: picket_api::logs::AllowKind::Dns,
+        device: picket_edge::neighbours::format_mac(&picket_edge::testkit::mac(client)),
+        device_name: None,
+        source_addr: "127.0.0.1".into(),
+        target: "blocked.example".into(),
+        subdomains: None,
+        block_id: Some("k3j9q2".into()),
+        profile: Some("default".into()),
+        block_time: None,
+        block_ttl: None,
+        addresses: vec![],
+        created_at: now,
+        expires_at: now + jiff::SignedDuration::from_secs(3600),
+        extra: Default::default(),
+    };
+    let (logs, _rx) = picket_edge::logs::LogProducer::new("b".into(), Arc::default());
+    picket_edge::allows::AllowsStore::load(&d.data.join("allows.json"), logs)
+        .upsert(allow)
+        .unwrap();
+
+    trial(&d, policy);
+    let mut settings = tuning(&d);
+    let links = settings.interfaces.take().unwrap().snapshot();
+    let links = links.last_table();
+    settings.interfaces = Some(Interfaces::simulated(Table::default()));
+    let candidate = restart_with(&d, None, settings).await;
+    let edge = &candidate.edge;
+    let held = || edge.allows.list().iter().any(|a| a.allow_id == "own");
+    assert!(edge.active().config.is_some(), "the trial runs the stored policy");
+    edge.bypass.recheck_all(edge).await;
+    assert!(held(), "no interface is known yet");
+    edge.dns.interfaces.set(Table {
+        names: links.names.clone(),
+        addrs: links.addrs.clone(),
+        nets: links.nets.clone(),
+        ..Table::default()
+    });
+    edge.bypass.recheck_all(edge).await;
+    assert!(held(), "judged on its network, and still allowed");
+    let listeners = &edge.dns.listeners;
+    assert!(wait_until(T, || !listeners.local_addrs("lan").is_empty()).await);
+    let addr = listeners.local_addrs("lan")[0];
+    assert_eq!(udp_q(addr, &Q::new("blocked.example", 1)).await.rcode, 0);
+    candidate.shutdown().await;
+}
+
 async fn assert_admin_waiting(d: &Dirs) {
     let socket = d.run.join(picket_edge::paths::ADMIN_SOCKET);
     let status = tokio::time::timeout(
@@ -181,7 +240,8 @@ async fn serving(d: &Dirs, core: &MockCore, up: &FakeUpstream, memory_only: bool
         "listeners":[{"id":"lan","proto":"dns","bind":"127.0.0.1:0"}],
         "lan":"default",
         "profiles":{"default":{"upstream_group":"g","allow":["a"],"block":["b"],
-            "block_response":{"type":"nxdomain","ttl":10}}},
+            "block_response":{"type":"nxdomain","ttl":10},
+            "temporary_allows":{"self_service":true,"max_duration":"1d"}}},
         "upstreams":{"up":plain_upstream(up,"udp")},
         "upstream_groups":{"g":{"upstreams":["up"],"strategy":"failover"}},
         "bundles":{"a":a,"b":b},
