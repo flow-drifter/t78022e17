@@ -16,15 +16,13 @@ import { SecretField } from "@/features/secrets/secret-fields";
 import { TrustStorePicker } from "@/features/trust-stores/trust-store-picker";
 import { TimeAgo } from "@/components/patterns/time";
 import { RecentWrites } from "./memberships";
+import { NEW_KEY, keyRefused } from "./reasons";
 
 function connectionLabel(configured: boolean, complete?: boolean) {
   if (!configured) return "Not connected: the edge refuses DNS";
   if (complete === undefined) return "Waiting for the first read";
   return complete ? "Connected" : "Incomplete read";
 }
-
-/** What a read fails with when UniFi refuses the API key. */
-const REFUSED = new Set(["unauthorized", "forbidden"]);
 
 function capability(value: boolean) {
   return value ? "Available" : "Unavailable";
@@ -47,7 +45,7 @@ export function EdgeController({ edge }: Readonly<{ edge: string }>) {
             {current?.last_read?.error && <p role="alert"><SafeText>{current.last_read.error.code === "multi_site_unsupported"
               ? "This controller lists more than one site. Picket supports only single-site controllers, such as a UniFi gateway’s own Network application."
               : current.last_read.error.detail ?? current.last_read.error.code}</SafeText></p>}
-            {REFUSED.has(current?.last_read?.error?.code ?? "") && <p role="alert">Replace the API key with a new one of a UniFi admin.</p>}
+            {keyRefused(current?.last_read?.error) && <p role="alert">{NEW_KEY}</p>}
             {current?.last_complete_read && current.last_complete_read.capabilities.role !== "admin" && <p role="alert">This API key can only read. Replace it with a key of a UniFi admin, so Picket can manage redirects and memberships.</p>}
             {controller && <p className="text-small">Last successful read {current.last_complete_read?.observed_at ? <TimeAgo value={current.last_complete_read.observed_at} /> : "never"}</p>}
             {current?.last_read && <ul className="my-3 grid gap-2 text-small sm:grid-cols-2 lg:grid-cols-3">

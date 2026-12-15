@@ -1155,8 +1155,12 @@ async fn a_moved_address_never_gets_the_old_devices_ip_allow_back() {
     helper_takes_allows(&edge).await;
     let (a, b) = ([0x02, 0, 0, 0, 1, 0x0a], [0x02, 0, 0, 0, 1, 0x0b]);
     let (x, y): (IpAddr, IpAddr) = ("127.0.0.1".parse().unwrap(), "127.0.0.2".parse().unwrap());
-    edge.neighbours
-        .apply_on(&on_lan(&[Change::Upsert { ip: x, mac: a }]));
+    // Device a keeps another address throughout: one left with none loses the allow itself.
+    let z: IpAddr = "127.0.0.3".parse().unwrap();
+    edge.neighbours.apply_on(&on_lan(&[
+        Change::Upsert { ip: x, mac: a },
+        Change::Upsert { ip: z, mac: a },
+    ]));
     let (st, v) = e
         .ext(
             "PATCH",
@@ -1183,7 +1187,7 @@ async fn a_moved_address_never_gets_the_old_devices_ip_allow_back() {
     assert!(
         wait_until(T, || !h.has("picket4", Some("127.0.0.1"), "1.2.3.4")
             && !h.has("picket4", Some("127.0.0.1"), "93.184.216.34")
-            && stored().addresses.is_empty())
+            && stored().addresses == ["127.0.0.3"])
         .await,
         "{:?} {:?}",
         h.members("picket4"),
@@ -1215,7 +1219,9 @@ async fn a_moved_address_never_gets_the_old_devices_ip_allow_back() {
         "b got a's allow back: {:?}",
         h.members("picket4")
     );
-    assert_eq!(stored().addresses, vec!["127.0.0.2".to_owned()]);
+    let mut addresses = stored().addresses;
+    addresses.sort();
+    assert_eq!(addresses, ["127.0.0.2", "127.0.0.3"]);
     e.r.shutdown().await;
 }
 

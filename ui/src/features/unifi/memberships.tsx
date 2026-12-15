@@ -14,6 +14,7 @@ import { QueryView } from "@/components/patterns/states";
 import { SafeText } from "@/components/patterns/text";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
+import { NEW_KEY, keyRefused } from "./reasons";
 
 export function useGroups(edge?: string) {
   return useQuery({
@@ -35,7 +36,7 @@ function pendingWrite(write: WriteView) {
 function WriteStatus({ write }: { write: WriteView }) {
   return (
     <output>
-      {WRITE_STATES[write.state]} <SafeText>{write.error?.detail ?? write.error?.code}</SafeText>
+      {WRITE_STATES[write.state]} <SafeText>{write.error?.detail ?? write.error?.code}</SafeText> {keyRefused(write.error) && NEW_KEY}
       {write.state === "verified" && write.activation.map((e) => (
         <span className="block" key={e.edge}><SafeText>{e.edge}</SafeText> · {e.active ? "Active on the edge" : "Awaiting edge activation"}</span>
       ))}

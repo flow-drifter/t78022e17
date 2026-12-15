@@ -688,6 +688,8 @@ async fn a_source_is_placed_refused_or_unknown() {
         (CLIENT, None, None, "network_profile", "answer"),
         (unknown, Some("192.0.2.99"), None, "network_profile", "answer"),
         ("203.0.113.9", None, None, "routed_network", "answer"),
+        // Its group gives it a profile, but not over the VPN.
+        (CHILD, Some("203.0.113.9"), None, "routed_network", "answer"),
         (CLIENT, None, Some("preview-profile"), "named_network", "answer"),
         (CHILD, None, Some("preview-profile"), "named_group", "answer"),
         (CLIENT, None, Some("default"), "named_not_permitted", "refused"),

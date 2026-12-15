@@ -17,3 +17,7 @@ const REASONS: Record<string, string> = {
 export function assignmentReason(value: string): string {
   return Object.hasOwn(REASONS, value) ? REASONS[value] ?? value : value;
 }
+
+/** Whether a controller read or write failed because UniFi refused the API key. */
+export const keyRefused = (error: { code?: string } | null | undefined) => error?.code === "unauthorized" || error?.code === "forbidden";
+export const NEW_KEY = "Replace the API key with a new one of a UniFi admin.";

@@ -703,11 +703,11 @@ fn place<'a>(
         })
     });
     let by_address = holding.next().filter(|_| holding.next().is_none());
-    let Some(mac) = mac else {
-        return by_address
-            .filter(|n| n.routed)
-            .map(|n| Source::Routed { network: Some(&n.id) });
-    };
+    // Over a tunnel the edge sees the address alone.
+    if let Some(n) = by_address.filter(|n| n.routed) {
+        return Some(Source::Routed { network: Some(&n.id) });
+    }
+    let mac = mac?;
     let network = by_address.map(|n| n.id.as_str()).or_else(|| {
         let inv = &unifi.snapshots.get(edge)?.inventory;
         inv.clients.iter().find(|c| c.mac == mac)?.network_id.as_deref()
@@ -895,13 +895,16 @@ fn evaluate(
     } else {
         served_assignment.cloned()
     };
+    let placed = assigned
+        .as_ref()
+        .and_then(|(_, a)| place(a, unifi, &b.edge, mac, ip));
+    let mac = mac.filter(|_| !matches!(placed, Some(Source::Routed { .. })));
     let choice = match &assigned {
         None => Some(Err(Refusal::AssignmentMissing)),
         Some((lease, _)) if lease.expires_at <= unifi.now.as_second() => {
             Some(Err(Refusal::AssignmentExpired))
         }
-        Some((_, a)) => place(a, unifi, &b.edge, mac, ip)
-            .map(|source| picket_api::unifi::select(a, source, b.profile.as_deref())),
+        Some((_, a)) => placed.map(|source| picket_api::unifi::select(a, source, b.profile.as_deref())),
     };
     let tags = assigned
         .as_ref()
