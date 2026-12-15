@@ -4301,6 +4301,19 @@ impl FwClient {
             all.push((s, self.dump_set(c, s).await?));
         }
         let now = self.now_s();
+        // An entry a stored IP allow lists is that allow's, so ending the allow ends it, even
+        // before the first replay.
+        let allowed: HashMap<FwKey, u64> = self
+            .allows
+            .snapshot()
+            .allows
+            .iter()
+            .filter(|a| a.kind == picket_api::logs::AllowKind::Ip)
+            .flat_map(|a| {
+                let owner = owner_of(&a.device);
+                crate::bypass::allow_keys(a).into_iter().map(move |k| (k, owner))
+            })
+            .collect();
         let mut sh = self.shadow();
         for (_, entries) in all {
             for (k, t) in entries {
@@ -4313,6 +4326,11 @@ impl FwClient {
                     continue;
                 }
                 let exp = now + u64::from(t).min(cap);
+                if let Some(&owner) = allowed.get(&k.unscoped()) {
+                    sh.upsert(k, 0, Some(exp), owner, now);
+                    sh.mark_seeded(&k);
+                    continue;
+                }
                 let owner_text = k.src.map(|s| s.to_string()).unwrap_or_default();
                 let mac = k.src.and_then(|src| {
                     let nb = self.neighbours.snapshot();

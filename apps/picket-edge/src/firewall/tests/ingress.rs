@@ -692,6 +692,50 @@ async fn reconciled_at_least(c: &FwClient, n: u64) {
     assert!(until(T, || c.reconcile_asked.load(Relaxed) >= n).await);
 }
 
+/// Device B's temporary IP allow for 8.8.4.4 at `ip`, for an hour.
+fn ip_allow(ip: IpAddr) -> crate::allows::StoredAllow {
+    let at = Timestamp::now();
+    crate::allows::StoredAllow {
+        allow_id: "own".into(),
+        kind: picket_api::logs::AllowKind::Ip,
+        device: crate::neighbours::format_mac(&B),
+        device_name: None,
+        source_addr: ip.to_string(),
+        target: "8.8.4.4".into(),
+        subdomains: None,
+        block_id: None,
+        profile: None,
+        block_time: None,
+        block_ttl: None,
+        addresses: vec![ip.to_string()],
+        created_at: at,
+        expires_at: at + jiff::SignedDuration::from_secs(3600),
+        extra: Default::default(),
+    }
+}
+
+/// An allow that ends after a restart, before any replay, takes its surviving entry away: the
+/// edge knows it as the allow's from the helper's dump. A DNS grant to the same device stays.
+#[tokio::test]
+async fn an_allow_that_ends_before_the_first_replay_takes_its_entry_away() {
+    let f = fake(Duration::ZERO);
+    let c = client(&f.path);
+    let ip: IpAddr = "192.168.10.10".parse().unwrap();
+    let allow = ip_allow(ip);
+    c.allows.upsert(allow.clone()).unwrap();
+    let opened = key("192.168.10.10", "8.8.4.4", "br10");
+    let answered = key("192.168.10.10", "9.9.9.9", "br10");
+    f.st().dump.insert(
+        picket_api::helper::sets::PICKET4.into(),
+        vec![opened.entry(300), answered.entry(300)],
+    );
+    c.prepare(&network_cfg("off")).await.unwrap();
+    c.revoke_allow(&allow.device, &crate::bypass::allow_keys(&allow));
+    assert!(until(T, || f.st().deleted.iter().any(|e| e.dst == opened.dst)).await);
+    assert!(c.live_exp(&opened).is_none());
+    assert!(c.live_exp(&answered).is_some());
+}
+
 /// A replayed allow that already lasts long enough isn't sent, so the reconcile after the replay
 /// finds it missing when its interface's set is new, even within the same second.
 #[tokio::test]
@@ -700,26 +744,7 @@ async fn the_reconcile_after_a_replay_compares_an_allow_it_did_not_send() {
     let ip: IpAddr = "192.168.10.10".parse().unwrap();
     c.neighbours.replace_on(&[(ip, B, BR10)]);
     c.neighbour_event(NeighbourEvent::Gained { mac: B, ip });
-    let at = Timestamp::now();
-    c.allows
-        .upsert(crate::allows::StoredAllow {
-            allow_id: "own".into(),
-            kind: picket_api::logs::AllowKind::Ip,
-            device: crate::neighbours::format_mac(&B),
-            device_name: None,
-            source_addr: ip.to_string(),
-            target: "8.8.4.4".into(),
-            subdomains: None,
-            block_id: None,
-            profile: None,
-            block_time: None,
-            block_ttl: None,
-            addresses: vec![ip.to_string()],
-            created_at: at,
-            expires_at: at + jiff::SignedDuration::from_secs(3600),
-            extra: Default::default(),
-        })
-        .unwrap();
+    c.allows.upsert(ip_allow(ip)).unwrap();
     let k = key("192.168.10.10", "8.8.4.4", "br10");
     assert!(c.replay_allows());
     assert_eq!(drain(&c, &mut rx), vec![(OpKind::Ensure, k)]);
