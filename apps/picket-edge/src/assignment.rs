@@ -557,7 +557,8 @@ async fn stage(
 }
 
 /// [`converge`], then the temporary allows again when the assignment in use changed: another
-/// one may take a profile away from a device, and none takes them all.
+/// one may take a profile away from a device, and none takes them all. The networks first: it
+/// names their gateway addresses.
 pub async fn converge_and_recheck(
     edge: &Edge,
     client: &CoreClient,
@@ -567,6 +568,7 @@ pub async fn converge_and_recheck(
     let before = in_use(edge);
     let r = converge(edge, client, offer, generation).await;
     if in_use(edge) != before {
+        crate::network_dns::refresh_ingress(edge);
         edge.bypass.recheck_all(edge).await;
     }
     r

@@ -120,7 +120,7 @@ impl Held {
         }))
         .unwrap();
         c.prepare(&cfg).await.unwrap();
-        c.config_active(&cfg);
+        c.config_active(&cfg, None);
         let client: IpAddr = "192.168.1.10".parse().unwrap();
         let s = Held {
             c,

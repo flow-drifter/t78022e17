@@ -54,7 +54,9 @@
 //!   `ttl.max + grace_s`; a key an answer was acked for while the dump was out keeps what the
 //!   map has), then, once the clock is synchronised, active IP allows from
 //!   `allows.json` are re-sent where the kernel lacks them or holds them for less, then a
-//!   reconcile. `apply` goes out once a config is active, and again after every reconnect.
+//!   reconcile. `apply` goes out once a config is active and its UniFi networks, if it has any,
+//!   were looked up once, and again after every reconnect. An `apply` that protects another
+//!   interface is followed by the stored allows and a reconcile: that interface's set is new.
 //! - **Reconcile** every 10 minutes, and after every reconnect (ops may have failed, and a
 //!   `rules_repaired` sent meanwhile is lost): missing or shorter kernel entries are ensured,
 //!   unknown ones deleted (never adopted), longer ones ensured with the shadow map's expiry; a
@@ -95,7 +97,7 @@ pub mod conn;
 pub mod local_dst;
 pub mod shadow;
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::net::IpAddr;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
@@ -116,6 +118,7 @@ use picket_api::helper::{
 use picket_api::logs::event_kind;
 use picket_api::session::{FwStats, condition_kind};
 use picket_api::time::Timestamp;
+use picket_api::unifi::Assignment;
 
 use crate::allows::AllowsStore;
 use crate::clock::Clock;
@@ -221,6 +224,9 @@ pub struct View {
     pub redirect: bool,
     /// `firewall.ack_wait_ms`.
     pub ack_wait_ms: u32,
+    /// The config's networks were never looked up ([`crate::network_dns::Ingress`]): nothing
+    /// goes to the helper, which keeps the rules it has.
+    pub unresolved: bool,
 }
 
 impl View {
@@ -290,6 +296,7 @@ impl View {
             cap_s,
             active: false,
             ack_wait_ms: cfg.firewall.ack_wait_ms,
+            unresolved: ingress.networks.is_empty() && crate::network_dns::policies(cfg).next().is_some(),
         }
     }
 }
@@ -1277,30 +1284,39 @@ impl FwClient {
         self.ingress.load_full()
     }
 
-    /// A new resolution of the config's networks: when it changes what the helper
-    /// enforces, the live config's rules go out again with it.
-    pub fn set_ingress(&self, ing: crate::network_dns::Ingress) {
+    /// Looks the live config's networks up again: when that changes what the helper enforces,
+    /// its rules go out again.
+    pub fn refresh_ingress(&self, assignment: Option<&Assignment>) {
         let _publish = self.publishing();
-        if **self.ingress.load() == ing {
-            return;
-        }
-        self.ingress.store(Arc::new(ing));
-        let Some(cfg) = self.live_cfg.load_full() else {
+        let cur = self.view.load_full();
+        let Some(cfg) = self.live_cfg.load_full().filter(|_| cur.active) else {
             return;
         };
-        let cur = self.view.load_full();
-        if !cur.active {
-            return;
-        }
+        self.resolve(&cfg, assignment);
         let mut v = View::with(&cfg, &self.ingress.load());
         v.active = true;
-        if v.apply == cur.apply {
+        if v.apply == cur.apply && v.unresolved == cur.unresolved {
             return;
         }
         self.view.store(Arc::new(v));
         if self.needed() {
             self.apply_now.notify_one();
         }
+    }
+
+    /// Resolves `cfg`'s networks to the links holding them now. Without an assignment or a fresh
+    /// interface read the last resolution stays. Called while publishing.
+    fn resolve(&self, cfg: &EdgeConfig, assignment: Option<&Assignment>) {
+        let snap = self.interfaces.snapshot();
+        let ing = match (assignment, snap.fresh_table()) {
+            (Some(a), Some(table)) => crate::network_dns::ingress(cfg, a, table),
+            (a, _) => self.ingress.load().unverified(if a.is_none() {
+                "there is no UniFi assignment"
+            } else {
+                "the edge's interfaces can't be read now"
+            }),
+        };
+        self.ingress.store(Arc::new(ing));
     }
 
     /// The shadow map's live expiry for `k`, if any (tests, the extension's PTR probe).
@@ -1604,9 +1620,11 @@ impl FwClient {
         }
     }
 
-    /// Once a config is active: its rules go to the helper (`apply`), now and after reconnects.
-    pub fn config_active(&self, cfg: &EdgeConfig) {
+    /// Once a config is active: its rules go to the helper (`apply`), now and after reconnects,
+    /// on the links its networks have now.
+    pub fn config_active(&self, cfg: &EdgeConfig, assignment: Option<&Assignment>) {
         let publish = self.publishing();
+        self.resolve(cfg, assignment);
         let mut v = View::with(cfg, &self.ingress.load());
         v.active = true;
         self.live_cfg.store(Some(Arc::new(cfg.clone())));
@@ -4524,6 +4542,8 @@ impl FwClient {
         }
         let mut applied = false;
         let mut retry_at = None;
+        // The interfaces the helper protects by this session's last `apply`.
+        let mut protected: BTreeSet<String> = BTreeSet::new();
         let mut reconcile = tokio::time::interval(self.tuning.reconcile_every);
         reconcile.tick().await;
         loop {
@@ -4536,7 +4556,7 @@ impl FwClient {
                 return Ok(());
             }
             let v = self.view.load_full();
-            if v.active && !applied && retry_at.is_none() && !self.releasing.load(Relaxed) {
+            if v.active && !v.unresolved && !applied && retry_at.is_none() && !self.releasing.load(Relaxed) {
                 let r: ApplyResponse = c
                     .request(kind::APPLY, &v.apply, self.tuning.apply_timeout, &mut on_event)
                     .await?;
@@ -4554,6 +4574,20 @@ impl FwClient {
                     st
                 });
                 self.apply_conditions(&r.conditions);
+                if applied {
+                    let now: BTreeSet<String> = v
+                        .modes
+                        .iter()
+                        .filter(|(_, m)| **m != FwMode::Off)
+                        .map(|(name, _)| name.clone())
+                        .collect();
+                    // The helper starts a newly protected interface with an empty set: what the
+                    // stored allows and earlier answers opened there goes in again.
+                    if !now.is_subset(&protected) {
+                        self.request_replay();
+                    }
+                    protected = now;
+                }
             }
             tokio::select! {
                 req = rx.recv() => {
@@ -6300,7 +6334,7 @@ mod tests {
         let f = fake(Duration::ZERO);
         let c = client(&f.path);
         c.prepare(&cfg(1000)).await.unwrap();
-        c.config_active(&cfg(1000));
+        c.config_active(&cfg(1000), None);
         let fw = ProfileFirewall::default();
         let o = ensure(&c, &fw, "1.1.1.1", 300).await;
         assert_eq!((o.added, o.late, o.servfail()), (1, false, false));
@@ -6331,7 +6365,7 @@ mod tests {
         let f = fake(Duration::from_millis(300));
         let c = client(&f.path);
         c.prepare(&cfg(50)).await.unwrap();
-        c.config_active(&cfg(50));
+        c.config_active(&cfg(50), None);
         let fw = ProfileFirewall::default();
         let started = Instant::now();
         let o = ensure(&c, &fw, "2.2.2.2", 300).await;
@@ -6383,7 +6417,7 @@ mod tests {
 
     async fn ready(c: &FwClient) {
         c.prepare(&cfg(1000)).await.unwrap();
-        c.config_active(&cfg(1000));
+        c.config_active(&cfg(1000), None);
         assert!(
             until(Duration::from_secs(5), || c.seeded.load(Relaxed)).await,
             "seeded"
@@ -8613,7 +8647,7 @@ mod tests {
         assert!(r.as_ref().is_err_and(|e| e.contains("speaks protocol")), "{r:?}");
         assert!(t0.elapsed() < Duration::from_millis(400), "{:?}", t0.elapsed());
         assert!(c.incompatible().is_some());
-        c.config_active(&cfg(50));
+        c.config_active(&cfg(50), None);
         let fw = ProfileFirewall::default();
         let _ = ensure(&c, &fw, "4.4.4.4", 300).await;
         tokio::time::sleep(Duration::from_millis(300)).await;
@@ -8757,7 +8791,7 @@ mod tests {
         let none: EdgeConfig = serde_json::from_value(serde_json::json!({})).unwrap();
         assert!(!none.needs_helper());
         w.c.prepare(&none).await.unwrap();
-        w.c.config_active(&none);
+        w.c.config_active(&none, None);
         tokio::time::sleep(Duration::from_millis(200)).await;
         assert_eq!(f.st().hellos, 0);
         assert!(w.c.incompatible().is_none());
@@ -8794,7 +8828,7 @@ mod tests {
             f.st().pause_dump = Some(Arc::clone(&dump));
             c.reconcile_soon();
             assert!(until(Duration::from_secs(5), || f.st().dumps_held > 0).await);
-            c.config_active(&with);
+            c.config_active(&with, None);
             // The session's own `apply` is held at the helper while the next config arrives.
             let apply = Arc::new(Notify::new());
             f.st().pause_apply = Some(Arc::clone(&apply));
@@ -8883,7 +8917,7 @@ mod tests {
         let f = fake(Duration::from_millis(300));
         let c = client(&f.path);
         c.prepare(&cfg(50)).await.unwrap();
-        c.config_active(&cfg(50));
+        c.config_active(&cfg(50), None);
         assert!(until(Duration::from_secs(5), || c.seeded.load(Relaxed)).await);
         let fw = ProfileFirewall::default();
         let o = ensure(&c, &fw, "2.2.2.2", 300).await;
@@ -8935,7 +8969,7 @@ mod tests {
         let (c, _ctl) = client_t(&path, |t| {
             t.reconnect = (Duration::from_millis(20), Duration::from_secs(10));
         });
-        c.config_active(&cfg(50));
+        c.config_active(&cfg(50), None);
         let mut hellos = Vec::new();
         tokio::time::timeout(Duration::from_secs(20), async {
             while hellos.len() < 6 {
@@ -9609,7 +9643,7 @@ mod tests {
         // `src_new` for good, rather than defer it until the helper is back.
         fw.prepare(&edge_cfg).await.unwrap();
         edge.active.store(Arc::new(crate::bypass::tests::active(rt)));
-        fw.config_active(&edge_cfg);
+        fw.config_active(&edge_cfg, None);
         bypass.recheck_all(&edge).await;
 
         assert!(
@@ -9726,7 +9760,7 @@ mod tests {
                 .upsert(make_allow("a-local", dst_local, 1800))
                 .unwrap();
             edge.active.store(Arc::new(crate::bypass::tests::active(rt)));
-            edge.fw.config_active(&cfg);
+            edge.fw.config_active(&cfg, None);
 
             let ctl = tokio::spawn(Arc::clone(&edge.fw).run_control());
             let fast = tokio::spawn(Arc::clone(&edge.fw).run_fast());
@@ -9813,7 +9847,7 @@ mod tests {
             edge.dns.interfaces.mark_unavailable();
             edge.allows.upsert(make_allow("a-worker", dst_ok, 1800)).unwrap();
             edge.active.store(Arc::new(crate::bypass::tests::active(rt)));
-            edge.fw.config_active(&cfg);
+            edge.fw.config_active(&cfg, None);
 
             let ctl = tokio::spawn(Arc::clone(&edge.fw).run_control());
             let fast = tokio::spawn(Arc::clone(&edge.fw).run_fast());
@@ -9876,7 +9910,7 @@ mod tests {
             edge.dns.interfaces.set_with_local_uncertainty(make_tbl(), false);
             edge.allows.upsert(make_allow("a-pol", dst_ok, 1800)).unwrap();
             edge.allows.upsert(make_allow("a-loc", dst_local, 1800)).unwrap();
-            edge.fw.config_active(&cfg_init);
+            edge.fw.config_active(&cfg_init, None);
 
             let ctl = tokio::spawn(Arc::clone(&edge.fw).run_control());
             let fast = tokio::spawn(Arc::clone(&edge.fw).run_fast());
@@ -9949,7 +9983,7 @@ mod tests {
             edge.dns.interfaces.mark_unavailable();
             edge.allows.upsert(make_allow("a-dup", dst_ok, 1800)).unwrap();
             edge.active.store(Arc::new(crate::bypass::tests::active(rt)));
-            edge.fw.config_active(&cfg);
+            edge.fw.config_active(&cfg, None);
 
             let ctl = tokio::spawn(Arc::clone(&edge.fw).run_control());
             let fast = tokio::spawn(Arc::clone(&edge.fw).run_fast());
@@ -10068,7 +10102,7 @@ mod tests {
             stored.addresses = vec![src1.to_string()];
             edge.allows.upsert(stored).unwrap();
             edge.active.store(Arc::new(crate::bypass::tests::active(rt)));
-            edge.fw.config_active(&cfg);
+            edge.fw.config_active(&cfg, None);
 
             let ctl = tokio::spawn(Arc::clone(&edge.fw).run_control());
             let fast = tokio::spawn(Arc::clone(&edge.fw).run_fast());
@@ -10231,7 +10265,7 @@ mod tests {
             stored.addresses = vec![src1.to_string()];
             edge.allows.upsert(stored).unwrap();
             edge.active.store(Arc::new(crate::bypass::tests::active(rt)));
-            edge.fw.config_active(&cfg);
+            edge.fw.config_active(&cfg, None);
 
             let ctl = tokio::spawn(Arc::clone(&edge.fw).run_control());
             let fast = tokio::spawn(Arc::clone(&edge.fw).run_fast());
@@ -11192,7 +11226,7 @@ mod tests {
         }))
         .unwrap();
         c.prepare(&open_cfg).await.unwrap();
-        c.config_active(&open_cfg);
+        c.config_active(&open_cfg, None);
         assert!(
             until(Duration::from_secs(5), || c.seeded.load(Relaxed)).await,
             "seeded"
@@ -11529,7 +11563,7 @@ mod tests {
         stored.addresses = vec![src_a1.to_string()];
         edge.allows.upsert(stored).unwrap();
         edge.active.store(Arc::new(crate::bypass::tests::active(rt)));
-        edge.fw.config_active(&cfg);
+        edge.fw.config_active(&cfg, None);
 
         // Fill device A's exact per-device share (SHARE = 4096) in shadow, including `(src_a1, dst)`
         // so only `src_a2` is an expansion candidate; total fill = 4096 << 75%.
@@ -11673,7 +11707,7 @@ mod tests {
         stored.addresses = vec![src1.to_string()];
         edge.allows.upsert(stored).unwrap();
         edge.active.store(Arc::new(crate::bypass::tests::active(rt)));
-        edge.fw.config_active(&cfg);
+        edge.fw.config_active(&cfg, None);
 
         let ctl = tokio::spawn(Arc::clone(&edge.fw).run_control());
         let fast = tokio::spawn(Arc::clone(&edge.fw).run_fast());
