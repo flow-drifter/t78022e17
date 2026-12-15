@@ -653,7 +653,18 @@ pub fn unpack(
             return Err(invalid("the backup has data after its end"));
         }
     }
-    drop(capped);
+    let dec = capped.inner.into_frame_decoder();
+    match (dec.get_checksum_from_data(), dec.get_calculated_checksum()) {
+        (None, _) => {
+            return Err(invalid("the backup's compressed frame has no content checksum"));
+        }
+        (Some(expected), Some(actual)) if expected == actual => {}
+        (Some(_), _) => {
+            return Err(invalid(
+                "the backup is damaged: its compressed frame's checksum doesn't match",
+            ));
+        }
+    }
     if !src.fill_buf()?.is_empty() {
         return Err(invalid("the backup has data after its compressed frame"));
     }
@@ -1384,6 +1395,50 @@ mod tests {
                 &mut |_| Ok(())
             ),
             Err(Refusal::Invalid(_))
+        ));
+    }
+
+    #[test]
+    fn bad_or_missing_frame_checksum_is_refused() {
+        let src = tempfile::tempdir().unwrap();
+        let s = sources(src.path(), &[("core.db", b"db")]);
+        let m = manifest(&s);
+        let mut out = Vec::new();
+        compress(&m, s, &mut out).unwrap();
+
+        // Flip a bit in the trailing 32-bit xxHash content checksum.
+        let mut bad = out.clone();
+        *bad.last_mut().unwrap() ^= 1;
+        let p = src.path().join("bad-checksum.tar.zst");
+        fs::write(&p, &bad).unwrap();
+        assert!(matches!(
+            unpack(
+                &p,
+                &src.path().join("o1"),
+                &Limits::default(),
+                &mut no_room(),
+                &mut |_| Ok(())
+            ),
+            Err(Refusal::Invalid(msg)) if msg.contains("checksum doesn't match")
+        ));
+
+        // Clear the zstd Frame_Header_Descriptor Content_Checksum_flag (bit 2 of byte 4)
+        // and strip the 4-byte checksum so the frame decodes cleanly without a checksum.
+        let mut without = out;
+        assert_ne!(without[4] & 0x04, 0);
+        without[4] &= !0x04;
+        without.truncate(without.len() - 4);
+        let p = src.path().join("no-checksum.tar.zst");
+        fs::write(&p, &without).unwrap();
+        assert!(matches!(
+            unpack(
+                &p,
+                &src.path().join("o2"),
+                &Limits::default(),
+                &mut no_room(),
+                &mut |_| Ok(())
+            ),
+            Err(Refusal::Invalid(msg)) if msg.contains("no content checksum")
         ));
     }
 
