@@ -154,6 +154,9 @@ exclude (
         published = {"1.10.0": days_ago(1), "1.9.0": days_ago(4), "1.8.0": days_ago(9), "2.0.0-rc.1": days_ago(9)}
         self.assertEqual(upstream.newest_aged("1.7.0", published, published.__getitem__), "1.9.0")
         self.assertIsNone(upstream.newest_aged("1.9.0", published, published.__getitem__))
+        # The final release updates a pre-release pin, but a build suffix alone is no update.
+        self.assertEqual(upstream.newest_aged("1.9.0-rc.1", published, published.__getitem__), "1.9.0")
+        self.assertIsNone(upstream.newest_aged("1.9.0+build.1", published, published.__getitem__))
         # A source with only a day may mean its last minute.
         self.assertFalse(upstream.aged(days_ago(3)[:10]))
         self.assertTrue(upstream.aged(days_ago(4)[:10]))
@@ -165,11 +168,15 @@ exclude (
         def release(tag, days, **flags):
             return {"tag_name": tag, "published_at": days_ago(days), "draft": False, "prerelease": False, **flags}
 
-        github.return_value = [release("runner-9.0.0", 9), release("tool-0.9.154", 1), release("tool-0.9.153", 9),
-                               release("tool-0.9.155", 9, prerelease=True), release("tool-0.9.152", 30)]
+        latest = release("tool-0.9.154", 1)
+        github.side_effect = [latest, [
+            release("runner-9.0.0", 9), latest, release("tool-0.9.153", 9),
+            release("tool-0.9.155", 9, prerelease=True), release("tool-0.9.152", 30)]]
         self.assertEqual(upstream.github_update("tool", "0.9.152", "org/tool"), "0.9.153")
-        github.return_value = [release("renamed", 9)]
-        with self.assertRaisesRegex(ValueError, "No release data for tool"):
+        github.side_effect = [latest]
+        self.assertIsNone(upstream.github_update("tool", "0.9.154", "org/tool"))
+        github.side_effect = [release("release-0.9.155", 9)]
+        with self.assertRaisesRegex(ValueError, "Unexpected tool release: release-0.9.155"):
             upstream.github_update("tool", "0.9.152", "org/tool")
 
     def test_yanked_crate_is_not_an_update(self):

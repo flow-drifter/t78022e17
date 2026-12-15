@@ -34,8 +34,9 @@ def github(path):
 
 
 def version(value):
-    # Ignore pre-release and build suffixes, which only pins can have: candidates are STABLE.
-    return tuple(map(int, re.match(r"v?(\d+(?:\.\d+)*)", value)[1].split(".")))
+    # A pre-release sorts before its final release. Pre-releases of the same version compare equal.
+    numbers = re.match(r"v?(\d+(?:\.\d+)*)", value)[1].split(".")
+    return tuple(map(int, numbers)), "-" not in value.partition("+")[0]
 
 
 def aged(published):
@@ -50,7 +51,7 @@ def newest_aged(pin, versions, published):
 
 
 def node_status(pin, releases):
-    major = version(pin)[0]
+    major = pin.split(".")[0]
     stable = [r for r in releases if re.fullmatch(rf"v{major}\.\d+\.\d+", r["version"])]
     if not stable:
         raise ValueError(f"No release data for Node {major}")
@@ -77,10 +78,16 @@ def dependabot(runs, today):
 
 
 def github_update(tool, pin, repo):
-    published = {r["tag_name"].removeprefix(tool + "-").removeprefix("v"): r["published_at"]
-                 for r in github(f"repos/{repo}/releases?per_page=100") if not r["draft"] and not r["prerelease"]}
-    if not any(map(STABLE.fullmatch, published)):
-        raise ValueError(f"No release data for {tool}")
+    def number(release):
+        return release["tag_name"].removeprefix(tool + "-").removeprefix("v")
+
+    latest = number(github(f"repos/{repo}/releases/latest"))
+    if not STABLE.fullmatch(latest):
+        raise ValueError(f"Unexpected {tool} release: {latest}")
+    if version(latest) <= version(pin):
+        return None
+    published = {number(r): r["published_at"] for r in github(f"repos/{repo}/releases?per_page=100")
+                 if not r["draft"] and not r["prerelease"]}
     return newest_aged(pin, published, published.__getitem__)
 
 
