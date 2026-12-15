@@ -1180,8 +1180,20 @@ async fn groups_made_as_their_profile_is_deleted_are_deleted() {
         .filter(|(_, o)| o["create_group"]["name"].as_str().unwrap().ends_with(":kids"))
         .collect();
     assert_eq!(making.len(), 3, "{making:?}");
+    let set = json!({"generation": generation(&c, &e1).await, "edge": e1.id,
+        "op": {"set_profiles": {"mac": MAC2, "profile": "kids"}}});
+    let (st, v) = send_ui(&c, Method::POST, "/unifi/writes", Some(set)).await;
+    assert_eq!(st, StatusCode::ACCEPTED, "{v}");
+    let setting = async || {
+        asked(&c, &e1)
+            .await
+            .iter()
+            .any(|(_, o)| o.get("set_profiles").is_some())
+    };
+    assert!(setting().await);
     let (st, v) = send_ui(&c, Method::DELETE, "/profiles/kids", None).await;
     assert!(st.is_success(), "{v}");
+    assert!(!setting().await, "no one is given it any more");
 
     let at = Timestamp::now().as_second() - 2;
     let mut done = serde_json::Map::new();
@@ -1228,6 +1240,40 @@ async fn groups_made_as_their_profile_is_deleted_are_deleted() {
         .map(|a| &a["details"]["name"])
         .collect();
     assert_eq!(names, [&json!("Picket:Profile:kidz")], "{alerts}");
+}
+
+/// UniFi keeps the client record of a device adopted later: its row shows what its tags give it,
+/// since those are what DNS goes by and a change replaces.
+#[tokio::test]
+async fn the_client_record_of_a_unifi_device_shows_its_tags() {
+    let (c, e1, _e2) = setup(json!({})).await;
+    let mac = "dd:00:00:00:00:01";
+    let mut r = read("r1", Timestamp::now(), true, true, "Emma");
+    let site = &mut r["site"];
+    site["clients"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"id": "c-9", "mac": mac, "name": "Old name"}));
+    site["tags"] = json!([{"id": "t-9", "name": "Picket:Allow:kids", "members": [mac]}]);
+    let (st, v) = post_read(&c, &e1, &r).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    for list in ["clients", "devices"] {
+        let (_, rows) = get(&c, &format!("/unifi/{list}")).await;
+        let row = rows.as_array().unwrap().iter().find(|x| x["mac"] == mac).unwrap();
+        assert_eq!(
+            (&row["profiles"], &row["allowed"]),
+            (&json!([]), &json!(["kids"])),
+            "{list}"
+        );
+    }
+    let (_, usage) = get(&c, "/unifi/profile-usage?profile=kids").await;
+    let tagged = usage[0]["members"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["mac"] == mac)
+        .unwrap();
+    assert_eq!(tagged["name"], "Gateway");
 }
 
 /// A group Picket made for one profile and someone renamed for another goes with the second.

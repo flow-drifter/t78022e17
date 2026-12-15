@@ -966,6 +966,12 @@ async fn clients(
     for (edge, snap) in selected_snapshots(&l.inputs, &l.model, q.edge.as_deref())? {
         let assignments = edge_assignment(&l.inputs, &l.model, edge);
         let mut granted = super::objects::granted(&snap.inventory.groups, &l.model);
+        // The client record of a UniFi device: its tags decide, and are what a change replaces.
+        let tags = super::objects::granted(&snap.inventory.tags, &l.model);
+        for d in &snap.inventory.devices {
+            granted.remove(&d.mac);
+            granted.extend(tags.get(&d.mac).map(|g| (d.mac.clone(), g.clone())));
+        }
         // A member only its groups list has no client record: it is an alert (`super::orphans`).
         for c in snap.inventory.clients.iter().filter(|c| !c.group_only) {
             let effective = assignments
@@ -1416,12 +1422,12 @@ fn usage_of(
     for (edge, snap) in &inputs.snapshots {
         let inv = &snap.inventory;
         let clients: HashMap<&str, _> = inv.clients.iter().map(|c| (c.mac.as_str(), c)).collect();
-        let name_of = |mac: &str| {
-            let client = clients.get(mac);
-            let device = || inv.devices.iter().find(|d| d.mac == mac);
-            client
-                .and_then(|c| c.name.clone().or_else(|| c.hostname.clone()))
-                .or_else(|| device().map(|d| d.name.clone()))
+        let name_of = |kind, mac: &str| match kind {
+            GroupKind::ClientGroup => {
+                let c = clients.get(mac)?;
+                c.name.clone().or_else(|| c.hostname.clone())
+            }
+            GroupKind::DeviceTag => inv.devices.iter().find(|d| d.mac == mac).map(|d| d.name.clone()),
         };
         for (kind, list) in super::objects::lists(inv) {
             let supported = caps.get(edge).is_none_or(|c| match kind {
@@ -1448,7 +1454,7 @@ fn usage_of(
                     kind,
                     role,
                     mac: mac.clone(),
-                    name: name_of(mac),
+                    name: name_of(kind, mac),
                 }));
             }
         }

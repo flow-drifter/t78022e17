@@ -462,8 +462,11 @@ pub fn prune_deletions(c: &mut Connection) -> CoreResult<()> {
             .optional()?;
         let inv: Option<SiteInventory> = snap.as_ref().and_then(|(b, _)| serde_json::from_str(b).ok());
         for d in waiting {
-            let since =
-                snap.as_ref().and_then(|(_, at)| crate::util::parse_ts(at)) > crate::util::parse_ts(&d.at);
+            // The read's start is by the edge's clock, which may run ahead of core's.
+            let read = snap.as_ref().and_then(|(_, at)| crate::util::parse_ts(at));
+            let since = read
+                .zip(crate::util::parse_ts(&d.at))
+                .is_some_and(|(read, at)| read - at > jiff::SignedDuration::from_secs(super::MAX_SKEW_S));
             let gone = since
                 && inv.as_ref().is_some_and(|i| {
                     !super::objects::lists(i)
@@ -937,13 +940,21 @@ fn listed_sql(cutoff: &str) -> String {
 }
 
 /// Whether `op` still fits the profiles there are: a group is made or merged only for a profile
-/// that exists, and deleted only for one that doesn't. The profile may have been deleted, or made
-/// again, since it was asked for.
+/// that exists, and deleted only for one that doesn't, and a member gets only profiles that exist.
+/// The profile may have been deleted, or made again, since it was asked for.
 fn still_wanted(c: &Connection, op: &WriteOp) -> rusqlite::Result<bool> {
     let (name, deletes) = match op {
         WriteOp::CreateGroup { name, .. } | WriteOp::MergeGroups { name, .. } => (name, false),
         WriteOp::DeleteGroup { name, .. } => (name, true),
-        _ => return Ok(true),
+        WriteOp::SetProfiles { profile, allowed, .. } => {
+            for p in profile.iter().chain(allowed) {
+                if !profile_exists(c, p)? {
+                    return Ok(false);
+                }
+            }
+            return Ok(true);
+        }
+        WriteOp::RenameClient { .. } | WriteOp::RemoveMember { .. } => return Ok(true),
     };
     let profile = ObjectRole::of(name).map_or("", |(_, p)| p);
     Ok(profile_exists(c, profile)? != deletes)
