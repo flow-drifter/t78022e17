@@ -221,6 +221,33 @@ describe("UniFi assignments", () => {
   });
 });
 
+describe("Network paths", () => {
+  it("opens a network at its own path and goes back to the filtered list", async () => {
+    const user = userEvent.setup();
+    inventory(false);
+    const { router } = renderApp("/networks?edge=north");
+    await user.click(await screen.findByRole("button", { name: network.name }, T));
+    const editor = within(await screen.findByRole("region", { name: network.name }));
+    expect(router.state.location.href).toBe(`/networks/${scope.edge}/network/${network.id}?edge=${scope.edge}`);
+    await user.click(editor.getByRole("button", { name: "Networks" }));
+    await waitFor(() => expect(router.state.location.pathname).toBe("/networks"));
+    expect(router.state.location.search).toMatchObject({ edge: scope.edge });
+  });
+
+  it("reads the edge in an object's path, not the list's filter", async () => {
+    const { calls } = inventory(false);
+    renderApp(`/networks/${scope.edge}/client_group/${group.id}?edge=south`);
+    expect(await screen.findByRole("region", { name: group.name }, T)).toBeVisible();
+    expect(calls.find((c) => c.path === "/unifi/groups")?.query.get("edge")).toBe(scope.edge);
+  });
+
+  it("says when the object at a path is not listed", async () => {
+    inventory(false);
+    renderApp(`/networks/${scope.edge}/network/missing`);
+    expect(await screen.findByText("Not listed", {}, T)).toBeVisible();
+  });
+});
+
 describe("UniFi configuration", () => {
   it("does not fetch a missing controller or expose write actions during first setup", async () => {
     const { calls } = mockApi([{ path: "/edges", body: { items: [north], next_cursor: null } }]);

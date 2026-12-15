@@ -62,11 +62,8 @@ describe("shared assignments", () => {
     const links = within(summary).getAllByRole("link", { name: "Classes" });
     expect(links.map((link) => {
       const url = new URL(link.getAttribute("href")!, location.href);
-      return [url.pathname, url.searchParams.get("edge"), url.searchParams.get("record")];
-    })).toEqual([
-      ["/networks", "east", "east/network/room-a"],
-      ["/networks", "west", "west/network/room-b"],
-    ]);
+      return url.pathname + url.search;
+    })).toEqual(["/networks/east/network/room-a", "/networks/west/network/room-b"]);
     expect(screen.queryByText("No assignments use this profile")).toBeNull();
   });
 });
