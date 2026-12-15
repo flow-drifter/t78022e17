@@ -751,10 +751,17 @@ impl Alerts {
             .optional()?;
         let Some(id) = id else {
             // Its cause is gone: an alert resolved by hand before that is not to be reopened.
-            tx.execute(
-                "UPDATE alerts SET resolved_by_hand = 0 WHERE dedupe_key = ?1 AND resolved_by_hand = 1",
-                [dedupe_key],
-            )?;
+            let cleared = tx
+                .query_row(
+                    &format!(
+                        "UPDATE alerts SET resolved_by_hand = 0 WHERE dedupe_key = ?1 AND resolved_by_hand = 1
+                         RETURNING {ALERT_COLUMNS}"
+                    ),
+                    [dedupe_key],
+                    row_to_alert,
+                )
+                .optional()?;
+            ch.changed.extend(cleared);
             return Ok(None);
         };
         let a = resolve_in_tx(tx, id, false, detail, &self.clock.now_ts())?;
@@ -1696,7 +1703,13 @@ mod tests {
         // Resolved by hand in bulk, then its cause cleared: nothing would resolve it once reopened.
         a.raise(spec.clone()).await.unwrap();
         a.resolve_ids(vec![id]).await.unwrap();
+        a.events.coalesced().take();
         assert!(a.resolve(key, None).await.unwrap().is_none());
+        let told = a.events.coalesced().take().alert.unwrap();
+        assert_eq!(
+            told.alerts[0].id, id,
+            "an open page reads that it can't be reopened"
+        );
         assert!(matches!(a.reopen_id(id).await, Err(CoreError::Conflict(_))));
 
         // A raise after a resolve by hand starts over.

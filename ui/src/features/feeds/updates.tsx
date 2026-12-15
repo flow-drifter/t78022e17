@@ -67,10 +67,10 @@ export function resolutionText(r: Resolution): string {
 /**
  * What can be done about the update that waits (API-NEEDS A-7): accept exactly the content
  * reviewed (every gate but the change limit still judges it) or discard it. A retried accept
- * answers the same job, so a second press never applies twice. `onEnded` gets a sentence when the
- * wait ended, for a page that drops these buttons with it.
+ * answers the same job, so a second press never applies twice. `onActed` gets what the
+ * decision did, for a page that drops these buttons once the wait ends.
  */
-export function PendingActions({ feedId, pending, onEnded }: Readonly<{ feedId: string; pending: PendingUpdate; onEnded?: (text: string) => void }>) {
+export function PendingActions({ feedId, pending, onActed }: Readonly<{ feedId: string; pending: PendingUpdate; onActed?: (text: string) => void }>) {
   const qc = useQueryClient();
   const asking = useAsk();
   const done = () => {
@@ -84,14 +84,15 @@ export function PendingActions({ feedId, pending, onEnded }: Readonly<{ feedId: 
       unwrap(client.POST("/api/ui/v1/feeds/{id}/runs/{run}/accept", { params: { path: { id: feedId, run: pending.run } }, body: { blob: pending.blob ?? "" } })),
     onSuccess: (r) => {
       done();
-      if (r.state === "accepted") onEnded?.(r.accepted_as == null ? "Accepted." : `Accepted as update ${r.accepted_as}.`);
+      // Core mostly answers before it has applied the update: the other gates can still reject it.
+      if (r.state !== "rejected") onActed?.(r.accepted_as == null ? "Accepted. The alert resolves once core has applied the update." : `Accepted as update ${r.accepted_as}.`);
     },
   });
   const discard = useMutation({
     mutationFn: () => unwrap(client.POST("/api/ui/v1/feeds/{id}/runs/{run}/discard", { params: { path: { id: feedId, run: pending.run } } })),
     onSuccess: () => {
       done();
-      onEnded?.("Discarded. The feed keeps the content it has.");
+      onActed?.("Discarded. The feed keeps the content it has.");
     },
   });
   const canAccept = pending.actions.includes("accept") && !!pending.blob;

@@ -188,16 +188,19 @@ export function fixOf(a: Alert): { how: string; places: Place[] } {
   return { how: fix.how, places: fix.places.filter((p) => p !== null) };
 }
 
-/** Accept or discard of the feed's update while it waits: the same buttons as on the feed's page. */
-function HeldUpdate({ feedId, onEnded }: Readonly<{ feedId: string; onEnded: (text: string) => void }>) {
+/**
+ * Accept or discard of the update the alert is about, while it waits: the same buttons as on the
+ * feed's page. Once a newer download takes its place they go, until the alert names that one.
+ */
+function HeldUpdate({ feedId, run, onActed }: Readonly<{ feedId: string; run: number | null; onActed: (text: string) => void }>) {
   const status = useFeedStatus(feedId);
   if (status.error) return <RefetchError error={status.error} onRetry={() => void status.refetch()} />;
   const pending = status.data?.pending_update;
-  if (!pending) return null;
+  if (!pending || pending.run !== run) return null;
   return (
     <>
       {pending.reason && <p>Core&apos;s reason: {escapeControl(pending.reason)}.</p>}
-      <PendingActions feedId={feedId} pending={pending} onEnded={onEnded} />
+      <PendingActions feedId={feedId} pending={pending} onActed={onActed} />
     </>
   );
 }
@@ -205,11 +208,12 @@ function HeldUpdate({ feedId, onEnded }: Readonly<{ feedId: string; onEnded: (te
 /** The page's "What you can do": the correction, where it is made, and what then ends the alert. `onActed` gets what was done here. */
 export function FixPanel({ alert: a, kind, onActed }: Readonly<{ alert: Alert; kind: AlertKindView | undefined; onActed: (text: string) => void }>) {
   const fix = fixOf(a);
+  const run = num(detailsOf(a).run);
   return (
     <Panel title="What you can do">
       <div className="space-y-3 text-body">
         <p>{fix.how}</p>
-        {a.kind === "feed_held" && a.feed && <HeldUpdate feedId={a.feed} onEnded={onActed} />}
+        {a.kind === "feed_held" && a.feed && <HeldUpdate key={run} feedId={a.feed} run={run} onActed={onActed} />}
         {fix.places.length > 0 && (
           <div className="flex flex-wrap gap-2">
             {fix.places.map((p) => (

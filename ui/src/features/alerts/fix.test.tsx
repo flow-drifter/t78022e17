@@ -81,7 +81,7 @@ describe("acting on an alert from its page", () => {
             path: "/feeds/f1/status",
             body: { feed: "f1", pending_update: { run: 12, status: "held", gate: "change_ratio", reason: "over the limit", blob: "abc", actions: ["accept", "discard"], next: { kind: "judged_again", ways: [] }, accept: null, last_judged: null } },
           },
-          { method: "POST", path: "/feeds/f1/runs/12/accept", body: { run: 12, state: "accepted", accepted_as: 13 } },
+          { method: "POST", path: "/feeds/f1/runs/12/accept", body: { run: 12, state: "running", accepted_as: null } },
         ],
       ),
     );
@@ -93,7 +93,21 @@ describe("acting on an alert from its page", () => {
     expect(todo).toHaveTextContent("Core's reason: over the limit.");
     await user.click(within(await screen.findByRole("alertdialog", undefined, T)).getByRole("button", { name: "Accept this update" }));
     await waitFor(() => expect(mutations(calls)).toMatchObject([{ method: "POST", path: "/feeds/f1/runs/12/accept", body: { blob: "abc" } }]), T);
-    expect(await screen.findByText("Accepted as update 13.", { selector: "[data-slot=outcome] *" }, T)).toBeInTheDocument();
+    expect(await screen.findByText("Accepted. The alert resolves once core has applied the update.", { selector: "[data-slot=outcome] *" }, T)).toBeInTheDocument();
+  });
+
+  it("offers no decision on a newer update than the one the alert is about", async () => {
+    const { calls } = mockApi(
+      page(
+        () => alert("feed_held", { feed: "f1", details: { run: 12 } }),
+        [{ method: "GET", path: "/feeds/f1/status", body: { feed: "f1", pending_update: { run: 14, status: "held", gate: "change_ratio", blob: "new", actions: ["accept", "discard"], next: { kind: "judged_again", ways: [] }, accept: null, last_judged: null } } }],
+      ),
+    );
+    renderApp("/alerts/7");
+    const todo = await panel();
+    await waitFor(() => expect(calls.some((c) => c.path === "/feeds/f1/status")).toBe(true), T);
+    expect(within(todo).getByRole("link", { name: "Review the update" })).toBeInTheDocument();
+    expect(within(todo).queryByRole("button", { name: "Accept this update" })).toBeNull();
   });
 
   it("says what ends the alert, as core's catalogue does", async () => {
