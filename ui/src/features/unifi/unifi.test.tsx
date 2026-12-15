@@ -219,8 +219,8 @@ describe("UniFi assignments", () => {
   });
 
   it.each([
-    { previous_until: "2026-03-12T12:00:00Z", title: "Assignment changes are waiting on North", next: /follows its previous assignments until .*2026/ },
-    { previous_until: null, title: "North is refusing DNS for profile kids", next: "Other assignments apply." },
+    { previous_until: "2026-03-12T12:00:00Z", title: "Assignment changes are waiting on North", next: /keeps the previous assignments in place until .*2026/ },
+    { previous_until: null, title: "Clients assigned to profile kids lose DNS on North", next: /Core now sends the current assignments/ },
   ])("says why assignment changes wait: $title", async ({ title, next, previous_until }) => {
     const user = userEvent.setup();
     inventory(false, [], { profiles: ["kids"], reason: "The list needs 900 MiB.", previous_until });

@@ -795,7 +795,8 @@ async fn an_assignment_waits_for_a_held_configs_missing_profile() {
     let held = publisher.served(&edge.id).1.held.unwrap();
     assert_eq!(status["waiting"]["profiles"], json!(["late"]), "{status}");
     assert_eq!(status["waiting"]["reason"], held.message);
-    let until = Timestamp::from_second(before["expires_at"].as_i64().unwrap()).unwrap();
+    let handover = before["expires_at"].as_i64().unwrap() - picket_core::unifi::HANDOVER_S;
+    let until = Timestamp::from_second(handover).unwrap();
     assert_eq!(status["waiting"]["previous_until"], picket_core::util::ts(&until));
 
     // The shorter lifetime ends the previous lease within a minute.

@@ -327,8 +327,8 @@ pub struct AssignmentWaiting {
     pub profiles: Vec<String>,
     /// Why core holds the new configuration back.
     pub reason: String,
-    /// Until when the edge can follow its previous assignment. `None` once it has the current
-    /// one: it then refuses the DNS of clients these profiles apply to.
+    /// Until when core sends the edge its previous assignment. `None` once it sends the current
+    /// one: under that one the edge refuses the DNS of clients these profiles apply to.
     pub previous_until: Option<String>,
 }
 
@@ -344,7 +344,7 @@ fn waiting(s: &AppState, edge: &str, issued: &super::Issued) -> Option<Assignmen
             .assignment
             .as_ref()
             .filter(|l| l.id != issued.lease.id)
-            .map(|l| ts_of(l.expires_at)),
+            .map(|l| ts_of(l.expires_at.saturating_sub(super::HANDOVER_S))),
     })
 }
 

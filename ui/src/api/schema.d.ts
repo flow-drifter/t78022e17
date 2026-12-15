@@ -587,8 +587,8 @@ export type AssignmentState = 'active' | 'pending' | 'expired' | 'missing';
  */
 export type AssignmentWaiting = {
     /**
-     * Until when the edge can follow its previous assignment. `None` once it has the current
-     * one: it then refuses the DNS of clients these profiles apply to.
+     * Until when core sends the edge its previous assignment. `None` once it sends the current
+     * one: under that one the edge refuses the DNS of clients these profiles apply to.
      */
     previous_until?: string | null;
     /**

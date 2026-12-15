@@ -179,11 +179,11 @@ function WaitingAssignments({ edge }: Readonly<{ edge?: string }>) {
     const until = waiting.previous_until && formatTime(waiting.previous_until);
     return <AttentionCallout key={id} item={{
       tone: "attention",
-      title: until ? `Assignment changes are waiting on ${escapeControl(name)}` : `${escapeControl(name)} is refusing DNS for ${profiles}`,
+      title: until ? `Assignment changes are waiting on ${escapeControl(name)}` : `Clients assigned to ${profiles} lose DNS on ${escapeControl(name)}`,
       effect: `The edge doesn't have ${profiles} yet. ${escapeControl(waiting.reason)}`,
       next: until
-        ? `The edge follows its previous assignments until ${until}. If it still lacks ${profiles} then, it refuses DNS to clients assigned there.`
-        : "Other assignments apply.",
+        ? `Core keeps the previous assignments in place until ${until}. If the edge still lacks ${profiles} then, it refuses DNS to clients assigned there.`
+        : "Core now sends the current assignments. Other clients keep their DNS.",
     }} />;
   });
 }
