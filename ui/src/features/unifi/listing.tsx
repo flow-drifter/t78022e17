@@ -88,6 +88,11 @@ function assignmentColumns(noun: string, column: string, entry: (item: Entry | I
   ];
 }
 
+/** Rows under a heading per edge. */
+function byEdge(noun: string) {
+  return { key: (item: Entry | Item) => item.edge, heading: (edge: string, rows: unknown[]) => <GroupHeading edge={edge} count={rows.length} noun={noun} /> };
+}
+
 /**
  * A UniFi page's objects in the shared table, under a heading per edge: each object's profile,
  * and `column` (why it has it, or what else it controls). `entries` may defer building a row
@@ -107,7 +112,7 @@ export function AssignmentList({ label, noun, column, entries, open, empty, more
   return <Panel>
     <CollectionTable label={label} columns={assignmentColumns(noun, column, entry, open)} rows={[...entries]} empty={empty}
       rowKey={(item) => item.key} rowLabel={(item) => item.name} onRowClick={(item) => open(item.key)}
-      group={{ key: (item) => item.edge, heading: (edge, rows) => <GroupHeading edge={edge} count={rows.length} noun={noun} /> }}
+      group={byEdge(noun)}
       more={more && { limit: more.limit, hasMore: entries.length > more.limit, loading: false, onMore: more.onMore, label: "Load more" }} />
   </Panel>;
 }
