@@ -146,6 +146,13 @@ describe("UniFi assignments", () => {
     expect(screen.getByText("Inventory stale")).toBeVisible();
   });
 
+  it("says when a device is not listed and the controller status cannot be read", async () => {
+    inventory(false, [{ path: "/unifi/status", status: 500, body: { error: { code: "internal", message: "status is down" } } }]);
+    renderApp(`/client-devices/${scope.edge}/665f1c2ab7e4d90012ab34ff`);
+    expect(await screen.findByText("Device not listed", {}, T)).toBeVisible();
+    expect(await screen.findByRole("alert", {}, T)).toHaveTextContent("Cannot verify controller status.");
+  });
+
   it("discards a draft when a replacement controller reuses the client and site", async () => {
     const user = userEvent.setup();
     const { calls } = inventory(true);
