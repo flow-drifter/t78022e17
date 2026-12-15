@@ -11,7 +11,7 @@ import { lists, safetyChecks } from "./lists";
 import { protect, wouldBlocks } from "./protect";
 import { withSession } from "./session";
 import { demoRetentionH, withRevisions, withSettingsVersion, withSystem } from "./system";
-import { LISTED, feedEntries, hex, iso, lastSeenOf, logCursorKey, pageByKey, type DemoBundle, type DemoState } from "./seed";
+import { APPLY_MS, LISTED, PUBLISH_MS, hex, iso, lastSeenOf, logCursorKey, pageByKey, settleBuild, startBuild, type DemoBundle, type DemoState } from "./seed";
 import { rolloutFromNamed, rolloutItem } from "../src/test/rollout";
 import { uniFi } from "./unifi";
 import { resolveLayers } from "../src/test/layers";
@@ -85,29 +85,12 @@ function dnsDraft(fixtures: Record<string, unknown>, body: unknown) {
 const notFound = (what: string): Answer => ({ status: 404, body: { error: { code: "not_found", message: `no such ${what}` } } });
 const page = <T>(items: T[]) => ({ items, next_cursor: null });
 
-/** How long each stage of a change takes in the demo. */
-const BUILD_MS = 3_000;
-const PUBLISH_MS = 5_000;
-const APPLY_MS = 9_000;
-
 /** The ids the captured fixtures know, to answer a detail read of a seeded object with a real shape. */
 const FIXTURE_ID: Record<string, string> = { edges: "e-cacc845b", bundles: "block-common", feeds: "manual-block", "feed-providers": "hagezi", profiles: "default" };
 
 /** Moves builds and rollouts forward to `now`. */
 function settle(s: DemoState, now: number) {
-  for (const b of s.bundles) {
-    const n = b.next;
-    if (!n) continue;
-    if (now >= n.builtAt) {
-      b.head = n.head;
-      b.builtAt = n.builtAt;
-    }
-    if (now >= n.publishedAt) for (const e of s.edges) b.named[e.def.id ?? ""] = n.head;
-    if (now >= n.appliedAt) {
-      for (const e of s.edges) if (e.online) b.active[e.def.id ?? ""] = n.head;
-      b.next = undefined;
-    }
-  }
+  for (const b of s.bundles) settleBuild(s, b, now);
   for (const e of s.edges) {
     const c = s.config[e.def.id ?? ""];
     if (c && c.activeAt === null && e.online && now >= c.namedAt + APPLY_MS - PUBLISH_MS) c.activeAt = c.namedAt + APPLY_MS - PUBLISH_MS;
@@ -121,8 +104,8 @@ function publishConfig(s: DemoState, now: number) {
 }
 
 /** A bundle's entries as its build stored them: shards in memory, none on disk. */
-function bundleShards(s: DemoState, b: DemoBundle) {
-  const keys = (b.def.feeds ?? []).reduce((n, m) => n + feedEntries(s, s.feeds.find((f) => f.id === m.feed) ?? {}), 0);
+function bundleShards(b: DemoBundle) {
+  const keys = Object.values(b.built).reduce((n, x) => n + x, 0);
   const count = Math.ceil(keys / 200_000);
   return Array.from({ length: count }, (_, shard) => {
     const mine = Math.floor(keys / count) + (shard < keys % count ? 1 : 0);
@@ -131,7 +114,7 @@ function bundleShards(s: DemoState, b: DemoBundle) {
 }
 
 function bundleStatus(s: DemoState, b: DemoBundle, now: number, detail: boolean) {
-  const shards = bundleShards(s, b);
+  const shards = bundleShards(b);
   const keys = shards.reduce((n, x) => n + x.keys, 0);
   const bytes = shards.reduce((n, x) => n + x.mem_bytes, 0);
   const captured = (s.fixtures["/bundle-status"] as { bundle: string; stats: object }[]).find((x) => x.bundle === "block-common");
@@ -143,7 +126,7 @@ function bundleStatus(s: DemoState, b: DemoBundle, now: number, detail: boolean)
     built_at: iso(b.builtAt),
     bundle: b.def.id,
     error: null,
-    feed_runs: Object.fromEntries((b.def.feeds ?? []).map((f) => [f.feed ?? "", 3])),
+    feed_runs: Object.fromEntries(Object.keys(b.built).map((f) => [f, 3])),
     head: b.head,
     open_alerts: 0,
     stats: { ...captured?.stats, entries_read: keys, hot_keys: keys, hot_bytes: bytes, edge_mem_bytes: bytes, shards: shards.length },
@@ -534,8 +517,7 @@ function rest(s: DemoState, method: string, rawPath: string, q: URLSearchParams,
     const b = s.bundles.find((x) => x.def.id === seg[1]);
     if (!b) return notFound("bundle");
     b.def = { ...(body as BundleDef), id: b.def.id };
-    const version = Number(/:(\d+)$/.exec(b.next?.head ?? "")?.[1] ?? 1) + Math.floor(now / 1000);
-    b.next = { head: hex(`bundle:${b.def.id}:${version}`), builtAt: now + BUILD_MS, publishedAt: now + PUBLISH_MS, appliedAt: now + APPLY_MS };
+    startBuild(s, b, now);
     return ok({ id: b.def.id, entity: b.def, warnings: [] });
   }
   return { status: 405, body: { error: { code: "demo", message: "The demo data does not support this change. Run against a core to make it." } } };

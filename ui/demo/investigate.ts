@@ -12,7 +12,7 @@
 import type { Alert, LogRecord } from "../src/api/types";
 import { attention } from "./attention";
 import { captureQueries } from "./unifi";
-import { EMMA, KIDS, LISTED, areaOfKind, compareKeyDesc, hex, iso, logCursorKey, observeDemoLogs, pageByKey, type DemoBundle, type DemoState } from "./seed";
+import { BUILD_MS, EMMA, KIDS, LISTED, areaOfKind, compareKeyDesc, hex, iso, logCursorKey, observeDemoLogs, pageByKey, startBuild, type DemoBundle, type DemoState } from "./seed";
 import { getEvidencePerAlert, onEvidenceCapChange } from "./system";
 
 interface Answer {
@@ -33,10 +33,6 @@ const HOUR = 60 * MIN;
 /** How long an online edge takes to confirm a revoke, and core to raise a resolved alert whose condition holds. */
 const ACK_MS = 6 * SEC;
 const RERAISE_MS = 8 * SEC;
-/** How long a bundle takes to build, be named for the edges and be applied after a list gains a rule (as demo/api.ts). */
-const BUILD_MS = 3 * SEC;
-const PUBLISH_MS = 5 * SEC;
-const APPLY_MS = 9 * SEC;
 /** The feed run the seeded bundles were built from (demo/api.ts `bundleStatus`). */
 const SEEDED_RUN = 3;
 
@@ -753,12 +749,19 @@ function evidence(inv: Investigate, s: DemoState, a: Alert, q: URLSearchParams) 
 }
 
 /** The run of each feed a bundle's build holds: a rule added to a list is in the bundle once it is built again. */
-function feedRuns(inv: Investigate, b: DemoBundle, now: number, built: boolean) {
-  return Object.fromEntries((b.def.feeds ?? []).map((f) => [f.feed ?? "", SEEDED_RUN + (inv.appends[f.feed ?? ""] ?? []).filter((at) => !built || now >= at + BUILD_MS).length]));
+function feedRuns(inv: Investigate, b: DemoBundle, built: boolean) {
+  const feeds = built ? Object.keys(b.built) : (b.def.feeds ?? []).map((f) => f.feed ?? "");
+  return Object.fromEntries(feeds.map((f) => [f, SEEDED_RUN + (inv.appends[f] ?? []).filter((at) => !built || at + BUILD_MS <= b.builtAt).length]));
+}
+
+/** What a block bundle answers when the rule decides. */
+function blockOutcome(r: Rule): unknown {
+  if (r.does === "allow") return "exception";
+  return r.does === "rewrite" ? { rewrite: { cname: r.cname } } : "block";
 }
 
 /** `GET bundles/{id}/explain`: the bundle's rules as its lists stand now, each list by the bundle's kind. */
-function explain(inv: Investigate, b: DemoBundle, q: URLSearchParams, now: number) {
+function explain(inv: Investigate, b: DemoBundle, q: URLSearchParams) {
   const name = (q.get("name") ?? "").toLowerCase().replace(/\.$/, "");
   const feeds = new Set((b.def.feeds ?? []).map((f) => f.feed ?? ""));
   const hits = inv.rules.filter((r) => feeds.has(r.feed) && under(name, r.name));
@@ -774,14 +777,14 @@ function explain(inv: Investigate, b: DemoBundle, q: URLSearchParams, now: numbe
   } else {
     // In a block bundle an exception wins over a block or a replaced answer of the same bundle.
     winner = hits.find((r) => r.does === "allow") ?? hits.find((r) => r.does === "rewrite") ?? hits.find((r) => r.does === "block");
-    if (winner) outcome = winner.does === "allow" ? "exception" : winner.does === "rewrite" ? { rewrite: { cname: winner.cname } } : "block";
+    if (winner) outcome = blockOutcome(winner);
   }
   return {
     bundle: b.def.id,
     name,
     outcome,
     step: winner ? (winner.does === "rewrite" ? "rewrite" : "network") : null,
-    feed_runs: feedRuns(inv, b, now, false),
+    feed_runs: feedRuns(inv, b, false),
     matches: hits.map((r) => ({ feed: r.feed, rule: r.text, line: r.line, role: r === winner ? "decisive" : "overridden", format: "adblock", rule_type: "dns", value: name })),
   };
 }
@@ -804,8 +807,7 @@ function appendLines(s: DemoState, inv: Investigate, feed: string, body: unknown
   if (changed) {
     (inv.appends[feed] ??= []).push(now);
     for (const b of s.bundles) {
-      if (!(b.def.feeds ?? []).some((x) => x.feed === feed)) continue;
-      b.next = { head: hex(`bundle:${b.def.id}:${Math.floor(now / 1000)}`), builtAt: now + BUILD_MS, publishedAt: now + PUBLISH_MS, appliedAt: now + APPLY_MS };
+      if ((b.def.feeds ?? []).some((x) => x.feed === feed)) startBuild(s, b, now);
     }
   }
   return ok({ version: hex(`file:${feed}:${(inv.appends[feed] ?? []).length}`, 16), changed });
@@ -915,10 +917,10 @@ export function withInvestigate(inner: Inner): Inner {
 
     if (seg[0] === "bundles" && seg.length === 3 && method === "GET") {
       const b = s.bundles.find((x) => x.def.id === seg[1]);
-      if (b && seg[2] === "explain") return ok(explain(inv, b, q, now));
+      if (b && seg[2] === "explain") return ok(explain(inv, b, q));
       if (b && seg[2] === "status") {
         const a = pass();
-        return a.status === 200 ? ok({ ...(a.body as Rec), feed_runs: feedRuns(inv, b, now, true) }) : a;
+        return a.status === 200 ? ok({ ...(a.body as Rec), feed_runs: feedRuns(inv, b, true) }) : a;
       }
     }
     if (method === "GET" && path === "/bundle-status") {
@@ -927,7 +929,7 @@ export function withInvestigate(inner: Inner): Inner {
       const own = inv;
       return ok((a.body as Rec[]).map((st) => {
         const b = s.bundles.find((x) => x.def.id === st.bundle);
-        return b ? { ...st, feed_runs: feedRuns(own, b, now, true) } : st;
+        return b ? { ...st, feed_runs: feedRuns(own, b, true) } : st;
       }));
     }
     // The hold ends with the decision, and its alert with it.

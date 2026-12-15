@@ -341,7 +341,13 @@ const CORE_SERIES: Record<string, (q: URLSearchParams, now: number, s: DemoState
   "upstream.rtt_ms.p99": (q, now) => ["cloudflare--doh-v4a", "cloudflare--dot-v4a"].map((upstream, k) => line("upstream.rtt_ms.p99", { upstream }, q, now, [61, 88][k], flat(0.25, k))),
   "upstream.scrubbed": (q, now) => [line("upstream.scrubbed", { upstream: "cloudflare--doh-v4a", reason: "padding" }, q, now, 30, flat(0.4))],
   // What each feed holds and what its checks found (feeds/metrics.rs); a manual list is not checked.
-  feed_records: (q, now, s) => s.feeds.map((f) => line("feed_records", { feed: f.id ?? "", type: "dns" }, q, now, feedEntries(s, f), growing(0))),
+  feed_records: (q, now, s) =>
+    s.feeds.map((f) => {
+      const made = line("feed_records", { feed: f.id ?? "", type: "dns" }, q, now, 0, flat(0));
+      // Each point is what the feed held at its step's end, and the last what it holds now.
+      made.line.points.forEach((p, i, all) => (p[1] = feedEntries(s, f, i === all.length - 1 ? now : (p[0] + made.step) * 1000)));
+      return made;
+    }),
   feed_records_added: (q, now, s) => providerFeeds(s).map((f) => line("feed_records_added", { feed: f, type: "dns" }, q, now, 310, daily)),
   feed_records_deleted: (q, now, s) => providerFeeds(s).map((f) => line("feed_records_deleted", { feed: f, type: "dns" }, q, now, 120, daily)),
   feed_checks: (q, now, s) =>

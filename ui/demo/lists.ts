@@ -6,7 +6,7 @@
 import { feedIntentView, feedView, providerIntentView, providerView } from "../src/test/feed-core";
 import type { Alert, FeedDef, FeedProviderDef } from "../src/api/types";
 import { connections, queueStatus } from "./connections";
-import { LISTED, feedEntries, hex, iso, pageByKey, type DemoState } from "./seed";
+import { HELD_ENTRIES, LISTED, SEEDED_ENTRIES, feedEntries, hex, iso, pageByKey, startBuild, type DemoState } from "./seed";
 
 interface Answer {
   status: number;
@@ -25,8 +25,6 @@ interface Lists {
   listing: Record<string, string[]>;
   /** When "Check now" was last asked, per provider: the check runs for a few seconds. */
   checkAt: Record<string, number>;
-  /** How an admin ended a feed's held update (API-NEEDS A-7): accepted or discarded, and when. */
-  ended: Record<string, { how: "accepted" | "discarded"; at: number }>;
   /**
    * What a save stored (#70), by `feeds/<id>` and `feed-providers/<id>`: a value set here equal to
    * what is inherited stays set here, beside the definition it runs with.
@@ -75,7 +73,6 @@ function listsOf(s: DemoState): Lists {
       ],
     },
     checkAt: {},
-    ended: {},
     intents: {},
   };
   state.set(s, l);
@@ -105,6 +102,16 @@ const pending = (s: DemoState) => s.feeds.filter((f) => f.provider && f.enabled 
 function reconcile(s: DemoState) {
   const waiting = new Set(pending(s).map((f) => f.id));
   s.alerts = s.alerts.map((a) => (a.kind === "feed_added" && a.feed && a.state === "open" && !waiting.has(a.feed) ? ({ ...a, state: "resolved" } as Alert) : a));
+}
+
+/** Forgets what was decided on deleted feeds' updates, and takes the feeds out of the bundles that use them: each is built again without them. */
+function dropFeeds(s: DemoState, ids: Set<string | undefined>, now: number) {
+  for (const id of ids) Reflect.deleteProperty(s.ended, id ?? "");
+  for (const b of s.bundles) {
+    if (!(b.def.feeds ?? []).some((x) => ids.has(x.feed))) continue;
+    b.def = { ...b.def, feeds: (b.def.feeds ?? []).filter((x) => !ids.has(x.feed)) };
+    startBuild(s, b, now);
+  }
 }
 
 function providerStatus(s: DemoState, l: Lists, p: FeedProviderDef, now: number) {
@@ -189,15 +196,15 @@ function listing(s: DemoState, l: Lists, p: FeedProviderDef, q: URLSearchParams)
 }
 
 /** A seeded feed's status and updates: HaGeZi Pro has an update held by the change limit, until an admin accepts or discards it. */
-function feedStatus(s: DemoState, l: Lists, f: FeedDef, now: number) {
+function feedStatus(s: DemoState, f: FeedDef, now: number) {
   const template = (s.fixtures["/feeds/manual-block/status"] ?? {}) as Record<string, unknown> & { latest_run?: Record<string, unknown> };
   const held = f.id === "hagezi-pro";
-  const total = { browser: 0, dns: feedEntries(s, f), ip: 0 };
+  const total = { browser: 0, dns: SEEDED_ENTRIES, ip: 0 };
   const day = checksOf(f.provider, now).filter((c) => Date.parse(c.t) >= now - 24 * HOUR);
   const parse = (kept: number) => ({ ...((template.latest_run?.parse ?? {}) as object), lines: kept + 212, rule_lines: kept, kept, errors: 0, entries: { browser: 0, dns: kept, ip: 0 } });
   const applied = { ...template.latest_run, parse: parse(total.dns), id: 11, feed_id: f.id, status: "accepted", gate: null, error: null, source_run: null, total, added: { browser: 0, dns: 310, ip: 0 }, removed: { browser: 0, dns: 120, ip: 0 }, downloaded_at: iso(now - 26 * HOUR), confirmed_at: iso(now - 3 * HOUR), updated_at: iso(now - 26 * HOUR) };
-  const heldRun = { ...applied, parse: parse(114_470), id: 12, status: "held", gate: "change_ratio", error: "70310 dns changes (+390 −69920) against 184000 entries, over the limit of 36800", added: { browser: 0, dns: 390, ip: 0 }, removed: { browser: 0, dns: 69_920, ip: 0 }, total: { browser: 0, dns: 114_470, ip: 0 }, downloaded_at: iso(now - 2 * HOUR), confirmed_at: null, updated_at: iso(now - 2 * HOUR) };
-  const ended = l.ended[f.id ?? ""];
+  const heldRun = { ...applied, parse: parse(HELD_ENTRIES), id: 12, status: "held", gate: "change_ratio", error: "70310 dns changes (+390 −69920) against 184000 entries, over the limit of 36800", added: { browser: 0, dns: 390, ip: 0 }, removed: { browser: 0, dns: 69_920, ip: 0 }, total: { browser: 0, dns: HELD_ENTRIES, ip: 0 }, downloaded_at: iso(now - 2 * HOUR), confirmed_at: null, updated_at: iso(now - 2 * HOUR) };
+  const ended = s.ended[f.id ?? ""];
   const resolution = ended ? { how: ended.how, by: "admin", run: ended.how === "accepted" ? 13 : 12, at: iso(ended.at) } : null;
   const accepted = ended?.how === "accepted" ? [{ ...heldRun, id: 13, status: "accepted", gate: null, error: null, source_run: 12, resolution, updated_at: iso(ended.at) }] : [];
   const runs = held ? [...accepted, { ...heldRun, resolution }, applied] : [applied];
@@ -221,7 +228,7 @@ function feedStatus(s: DemoState, l: Lists, f: FeedDef, now: number) {
         }
       : null;
   return {
-    status: { ...template, feed: f.id, name: f.name, provider: f.provider, file: f.file, manual: !f.provider, enabled: f.enabled !== false, version: null, pending_update: pending, latest_run: runs[0], totals: total, last_change: iso(now - 26 * HOUR), last_download: iso(now - (held ? 2 : 26) * HOUR), last_check: iso(now - 22 * MIN), last_ok: iso(now - 22 * MIN), next_check: iso(now + 13 * MIN), checks_24h: day.length, failures_24h: day.filter((c) => !c.ok).length, changes_7d: 5, hits_24h: hits(s, f.id ?? "", now), k: 2, pattern: "daily, most often around 04:00 UTC; about 5 changes a week", next_ask: iso(now + 13 * MIN), delay: { median_s: 540, p90_s: 1_320, sample: { exact: 5, interval_only: 0 }, window_s: 604_800 } },
+    status: { ...template, feed: f.id, name: f.name, provider: f.provider, file: f.file, manual: !f.provider, enabled: f.enabled !== false, version: null, pending_update: pending, latest_run: runs[0], totals: { browser: 0, dns: feedEntries(s, f), ip: 0 }, last_change: iso(now - 26 * HOUR), last_download: iso(now - (held ? 2 : 26) * HOUR), last_check: iso(now - 22 * MIN), last_ok: iso(now - 22 * MIN), next_check: iso(now + 13 * MIN), checks_24h: day.length, failures_24h: day.filter((c) => !c.ok).length, changes_7d: 5, hits_24h: hits(s, f.id ?? "", now), k: 2, pattern: "daily, most often around 04:00 UTC; about 5 changes a week", next_ask: iso(now + 13 * MIN), delay: { median_s: 540, p90_s: 1_320, sample: { exact: 5, interval_only: 0 }, window_s: 604_800 } },
     runs,
   };
 }
@@ -338,13 +345,13 @@ export function lists(s: DemoState, method: string, path: string, seg: string[],
       const known = (s.fixtures["/feed-status"] as { items: Record<string, unknown>[] }).items;
       const extra = s.feeds
         .filter((f) => !known.some((k) => k.feed === f.id))
-        .map((f) => (f.provider ? feedStatus(s, l, f, now).status : { ...known[0], feed: f.id, name: f.name, totals: { browser: 0, dns: feedEntries(s, f), ip: 0 } }));
+        .map((f) => (f.provider ? feedStatus(s, f, now).status : { ...known[0], feed: f.id, name: f.name, totals: { browser: 0, dns: feedEntries(s, f), ip: 0 } }));
       return ok(page([...known, ...extra].map((st: Record<string, unknown>) => ({ ...st, hits_24h: hits(s, String(st.feed), now) }))));
     }
     const checked = seg[0] === "feeds" && seg.length === 3 ? s.feeds.find((f) => f.id === seg[1] && f.provider) : undefined;
     if (checked) {
       if (seg[2] === "checks") return ok(pageByKey(feedChecks(checked.provider, now), q, (c) => String(c.id).padStart(6, "0")));
-      if (seg[2] === "schedule") return ok({ kind: l.providers.find((p) => p.id === checked.provider)?.trigger?.kind ?? "dynamic", pattern: "daily, most often around 04:00 UTC; about 5 changes a week", period_s: 86_400, k: 2, k_chosen_at: iso(now - 40 * HOUR), next_check: iso(now + 13 * MIN), changes_7d: 5, checks_24h: feedStatus(s, l, checked, now).status.checks_24h });
+      if (seg[2] === "schedule") return ok({ kind: l.providers.find((p) => p.id === checked.provider)?.trigger?.kind ?? "dynamic", pattern: "daily, most often around 04:00 UTC; about 5 changes a week", period_s: 86_400, k: 2, k_chosen_at: iso(now - 40 * HOUR), next_check: iso(now + 13 * MIN), changes_7d: 5, checks_24h: feedStatus(s, checked, now).status.checks_24h });
     }
     if (seg[0] === "feeds" && seg.length >= 3 && (seg[2] === "status" || seg[2] === "runs")) {
       const f = s.feeds.find((x) => x.id === seg[1]);
@@ -356,7 +363,7 @@ export function lists(s: DemoState, method: string, path: string, seg: string[],
         const run = (s.fixtures["/feeds/manual-block/runs"] as { items: { id: number }[] }).items.find((r) => String(r.id) === seg[3]);
         return run ? ok({ run, policy_drops: [] }) : notFound("update");
       }
-      const view = feedStatus(s, l, f, now);
+      const view = feedStatus(s, f, now);
       if (seg[2] === "status") return ok(view.status);
       if (seg.length === 3) return ok(page(view.runs));
       const run = view.runs.find((r) => String(r.id) === seg[3]);
@@ -382,7 +389,7 @@ export function lists(s: DemoState, method: string, path: string, seg: string[],
     s.feeds.splice(i, 1);
     // A feed created again with its id starts from its defaults, not from what this one set.
     Reflect.deleteProperty(l.intents, `feeds/${f.id}`);
-    for (const b of s.bundles) b.def = { ...b.def, feeds: (b.def.feeds ?? []).filter((x) => x.feed !== f.id) };
+    dropFeeds(s, new Set([f.id]), now);
     const p = l.providers.find((x) => x.id === f.provider);
     if (p && f.file) p.exclude = [...(p.exclude ?? []), f.file.includes("*") ? f.file.replace(/[\\*]/g, "\\$&") : f.file];
     if (p) keepSelection(l, p);
@@ -400,7 +407,7 @@ export function lists(s: DemoState, method: string, path: string, seg: string[],
     const ids = new Set(gone.map((f) => f.id));
     s.feeds = s.feeds.filter((f) => !ids.has(f.id));
     for (const id of ids) Reflect.deleteProperty(l.intents, `feeds/${id}`);
-    for (const b of s.bundles) b.def = { ...b.def, feeds: (b.def.feeds ?? []).filter((x) => !ids.has(x.feed)) };
+    dropFeeds(s, ids, now);
     l.providers = l.providers.map((p) => (p.id === provider.id ? next : p));
     l.intents[`feed-providers/${provider.id ?? ""}`] = intent;
     reconcile(s);
@@ -411,17 +418,21 @@ export function lists(s: DemoState, method: string, path: string, seg: string[],
   if (method === "POST" && seg[0] === "feeds" && seg[2] === "runs" && (seg[4] === "accept" || seg[4] === "discard")) {
     const f = s.feeds.find((x) => x.id === seg[1]);
     if (!f || f.id !== "hagezi-pro" || seg[3] !== "12") return notFound("update");
-    const done = l.ended[f.id];
+    const done = s.ended[f.id];
     if (seg[4] === "accept") {
       if (done?.how === "discarded") return { status: 409, body: { error: { code: "conflict", message: "update 12 no longer waits" } } };
-      l.ended[f.id] = done ?? { how: "accepted", at: now };
+      if (!done) {
+        s.ended[f.id] = { how: "accepted", at: now };
+        // The bundles that use the feed are built again from the entries it has now.
+        for (const b of s.bundles) if ((b.def.feeds ?? []).some((x) => x.feed === f.id)) startBuild(s, b, now);
+      }
       publish();
-      return ok({ run: 12, state: "accepted", accepted_as: 13, gate: null, reason: null, resolution: { how: "accepted", by: "admin", run: 13, at: iso(l.ended[f.id].at) } });
+      return ok({ run: 12, state: "accepted", accepted_as: 13, gate: null, reason: null, resolution: { how: "accepted", by: "admin", run: 13, at: iso(s.ended[f.id].at) } });
     }
     if (done?.how === "accepted") return { status: 409, body: { error: { code: "conflict", message: "update 12 no longer waits" } } };
-    l.ended[f.id] = done ?? { how: "discarded", at: now };
+    s.ended[f.id] = done ?? { how: "discarded", at: now };
     publish();
-    return ok(feedStatus(s, l, f, now).runs.find((r) => r.id === 12));
+    return ok(feedStatus(s, f, now).runs.find((r) => r.id === 12));
   }
   if (provider && method === "POST" && seg[2] === "check") {
     l.checkAt[provider.id ?? ""] = now;
