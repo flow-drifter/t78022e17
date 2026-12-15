@@ -9604,6 +9604,10 @@ mod tests {
         tbl.names.insert(2, Arc::from("br0"));
         tbl.addrs.insert("192.168.1.1".parse().unwrap(), 2);
         edge.dns.interfaces.set_with_local_uncertainty(tbl, false);
+        // In an activation's order: `prepare` has the firewall in use before the policy is live.
+        // A catch-up that ran with the policy live and the firewall not in use would refuse
+        // `src_new` for good, rather than defer it until the helper is back.
+        fw.prepare(&edge_cfg).await.unwrap();
         edge.active.store(Arc::new(ActiveState {
             dns: Some(rt),
             ..Default::default()

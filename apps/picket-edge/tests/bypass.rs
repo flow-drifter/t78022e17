@@ -22,6 +22,7 @@ use crate::bundlekit::*;
 use crate::dnsh::*;
 use crate::support::{CsrSigner, Dirs, MockCore, dirs, wait_until, write_edge_json};
 use picket_api::time::Timestamp;
+use picket_edge::edge::Edge;
 use picket_edge::service::{self, Options, Running, Tuning};
 
 const T: Duration = Duration::from_secs(30);
@@ -135,6 +136,21 @@ async fn env(bypass: Value, firewall: Value, socket: Option<PathBuf>) -> Env {
         head,
         _d: d,
     }
+}
+
+/// Until the helper can take an IP allow: the fast connection, which sends its entry, is up, and
+/// the edge's first `apply` has made the set it goes in. `connected` alone comes before that
+/// `apply`, and the helper refuses the entry (`no_set`) until then.
+async fn helper_takes_allows(edge: &Edge) {
+    assert!(
+        wait_until(T, || {
+            let st = edge.fw.state.load();
+            st.connected && st.apply_error.is_none() && edge.fw.helper_grant_ready()
+        })
+        .await,
+        "helper connected and firewall policy applied: {:?}",
+        edge.fw.state.load()
+    );
 }
 
 impl Env {
@@ -742,10 +758,7 @@ async fn ip_allows_go_through_the_firewall_and_the_ptr_probe_sees_them() {
     )
     .await;
     let edge = Arc::clone(&e.r.edge);
-    assert!(
-        wait_until(T, || edge.fw.state.load().connected).await,
-        "helper connected"
-    );
+    helper_takes_allows(&edge).await;
     // 1.2.3.4 counts as blocked for this device: the extension's PTR probe says so.
     let p = e.probe("4.3.2.1.in-addr.arpa", 12).await;
     assert_eq!(p.rcode, 3);
@@ -930,7 +943,7 @@ async fn a_failed_batch_leaves_existing_ip_allows_as_they_were() {
     )
     .await;
     let edge = Arc::clone(&e.r.edge);
-    assert!(wait_until(T, || edge.fw.state.load().connected).await);
+    helper_takes_allows(&edge).await;
     let timeout_of = |ip: &str| {
         h.members("picket4")
             .into_iter()
@@ -1098,7 +1111,7 @@ async fn a_cancelled_ip_allow_request_still_ends_cleanly() {
     )
     .await;
     let edge = Arc::clone(&e.r.edge);
-    assert!(wait_until(T, || edge.fw.state.load().connected).await);
+    helper_takes_allows(&edge).await;
     // The request goes away (a stream reset) while it waits for the helper's ack.
     let r = tokio::time::timeout(
         Duration::from_millis(400),
@@ -1135,7 +1148,7 @@ async fn a_moved_address_never_gets_the_old_devices_ip_allow_back() {
     )
     .await;
     let edge = Arc::clone(&e.r.edge);
-    assert!(wait_until(T, || edge.fw.state.load().connected).await);
+    helper_takes_allows(&edge).await;
     let (a, b) = ([0x02, 0, 0, 0, 0, 0x0a], [0x02, 0, 0, 0, 0, 0x0b]);
     let (x, y): (IpAddr, IpAddr) = ("127.0.0.1".parse().unwrap(), "127.0.0.2".parse().unwrap());
     edge.neighbours.apply(&[Change::Upsert { ip: x, mac: a }]);
@@ -1450,7 +1463,7 @@ async fn a_refused_new_address_leaves_the_devices_other_new_address_covered() {
     )
     .await;
     let edge = Arc::clone(&e.r.edge);
-    assert!(wait_until(T, || edge.fw.state.load().connected).await);
+    helper_takes_allows(&edge).await;
     let a = [0x02, 0, 0, 0, 0, 0x0a];
     edge.neighbours.apply(&[Change::Upsert { ip: x, mac: a }]);
     let (st, v) = e
@@ -1498,7 +1511,7 @@ async fn a_listed_address_whose_entry_was_taken_is_covered_again_by_a_recheck() 
     )
     .await;
     let edge = Arc::clone(&e.r.edge);
-    assert!(wait_until(T, || edge.fw.state.load().connected).await);
+    helper_takes_allows(&edge).await;
     let a = [0x02, 0, 0, 0, 0, 0x0a];
     let x: IpAddr = "127.0.0.1".parse().unwrap();
     edge.neighbours.apply(&[Change::Upsert { ip: x, mac: a }]);
@@ -1549,7 +1562,7 @@ async fn an_address_that_moves_during_the_ack_wait_is_not_stored_with_the_allow(
     )
     .await;
     let edge = Arc::clone(&e.r.edge);
-    assert!(wait_until(T, || edge.fw.state.load().connected).await);
+    helper_takes_allows(&edge).await;
     let (a, b) = ([0x02, 0, 0, 0, 0, 0x0a], [0x02, 0, 0, 0, 0, 0x0b]);
     let (x, y): (IpAddr, IpAddr) = ("127.0.0.1".parse().unwrap(), "127.0.0.2".parse().unwrap());
     let (xs, ys) = ("127.0.0.1".to_owned(), "127.0.0.2".to_owned());
@@ -1747,7 +1760,7 @@ async fn missed_neighbour_events_are_made_up_by_a_full_recheck() {
     )
     .await;
     let edge = Arc::clone(&e.r.edge);
-    assert!(wait_until(T, || edge.fw.state.load().connected).await);
+    helper_takes_allows(&edge).await;
     let a = [0x02, 0, 0, 0, 0, 0x0a];
     let (x, y): (IpAddr, IpAddr) = ("127.0.0.1".parse().unwrap(), "127.0.0.2".parse().unwrap());
     edge.neighbours.apply(&[Change::Upsert { ip: x, mac: a }]);
@@ -1801,7 +1814,7 @@ async fn an_expansion_allows_json_cannot_take_is_still_revoked_in_full() {
     )
     .await;
     let edge = Arc::clone(&e.r.edge);
-    assert!(wait_until(T, || edge.fw.state.load().connected).await);
+    helper_takes_allows(&edge).await;
     let a = [0x02, 0, 0, 0, 0, 0x0a];
     let (x, y): (IpAddr, IpAddr) = ("127.0.0.1".parse().unwrap(), "127.0.0.2".parse().unwrap());
     edge.neighbours.apply(&[Change::Upsert { ip: x, mac: a }]);
@@ -1853,7 +1866,7 @@ async fn a_catch_up_both_shortens_and_expands_an_ip_allow() {
     )
     .await;
     let edge = Arc::clone(&e.r.edge);
-    assert!(wait_until(T, || edge.fw.state.load().connected).await);
+    helper_takes_allows(&edge).await;
     let a = [0x02, 0, 0, 0, 0, 0x0a];
     let (x, y): (IpAddr, IpAddr) = ("127.0.0.1".parse().unwrap(), "127.0.0.2".parse().unwrap());
     edge.neighbours.apply(&[Change::Upsert { ip: x, mac: a }]);
@@ -1911,7 +1924,7 @@ async fn a_move_the_firewall_missed_still_takes_the_old_devices_entries_off() {
     )
     .await;
     let edge = Arc::clone(&e.r.edge);
-    assert!(wait_until(T, || edge.fw.state.load().connected).await);
+    helper_takes_allows(&edge).await;
     let (a, b) = ([0x02, 0, 0, 0, 0, 0x0a], [0x02, 0, 0, 0, 0, 0x0b]);
     let x: IpAddr = "127.0.0.1".parse().unwrap();
     edge.neighbours.apply(&[Change::Upsert { ip: x, mac: a }]);
