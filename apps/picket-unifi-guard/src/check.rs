@@ -20,7 +20,8 @@ use crate::csp::{
     DEFAULT_UNIFI_HTTP_CONFIG_DIR, NginxControl, SystemNginx, apply_console_csp_with, verify_console_csp_with,
 };
 use crate::iptables::{
-    active_backstop_snat_sources, apply_rules, detect_local_gateway_ipv4s, verify_applied_rules,
+    TableDump, active_backstop_snat_sources, active_backstop_snat_sources_from_dump, apply_rules,
+    detect_local_gateway_ipv4s, verify_applied_rules_with_nat,
 };
 use crate::unifi::{
     HttpUnifiClient, ProvisionOptions, acquire_controller_lock, provision_unifi, read_api_key,
@@ -522,14 +523,23 @@ fn resolve_probe_user(cfg: &GuardConfig, uids: &ResolvedUids) -> Result<(u32, u3
     Ok((probe_uid, probe_gid))
 }
 
-fn check_and_repair_chains(
-    cfg: &GuardConfig,
-    uids: &ResolvedUids,
-    repair: bool,
-) -> Result<(Vec<String>, bool, Vec<String>)> {
-    let mut rule_failures = verify_applied_rules(cfg, uids);
+struct ChainCheckResult {
+    rule_failures: Vec<String>,
+    repaired: bool,
+    repaired_issues: Vec<String>,
+    nat_dump: Option<TableDump>,
+}
+
+fn check_and_repair_chains(cfg: &GuardConfig, uids: &ResolvedUids, repair: bool) -> Result<ChainCheckResult> {
+    let initial = verify_applied_rules_with_nat(cfg, uids);
+    let mut rule_failures = initial.failures;
     if !repair || rule_failures.is_empty() {
-        return Ok((rule_failures, false, Vec::new()));
+        return Ok(ChainCheckResult {
+            rule_failures,
+            repaired: false,
+            repaired_issues: Vec::new(),
+            nat_dump: initial.nat_dump,
+        });
     }
 
     eprintln!(
@@ -546,11 +556,22 @@ fn check_and_repair_chains(
         persist_status_best_effort(cfg, false, &[], &rule_failures);
         bail!("{msg}");
     }
-    let after = verify_applied_rules(cfg, uids);
-    if after.is_empty() {
-        Ok((after, true, repaired_issues))
+    // Discard pre-repair NAT snapshot and verify against fresh post-repair dumps.
+    let after = verify_applied_rules_with_nat(cfg, uids);
+    if after.failures.is_empty() {
+        Ok(ChainCheckResult {
+            rule_failures: after.failures,
+            repaired: true,
+            repaired_issues,
+            nat_dump: after.nat_dump,
+        })
     } else {
-        Ok((after, false, Vec::new()))
+        Ok(ChainCheckResult {
+            rule_failures: after.failures,
+            repaired: false,
+            repaired_issues: Vec::new(),
+            nat_dump: after.nat_dump,
+        })
     }
 }
 
@@ -599,6 +620,7 @@ fn check_and_repair_backstop_snat(
     cfg: &GuardConfig,
     repair: bool,
     prior_state_path: &Path,
+    nat_dump: Option<&TableDump>,
     rule_failures: &mut Vec<String>,
     repaired: &mut bool,
     repaired_issues: &mut Vec<String>,
@@ -617,7 +639,11 @@ fn check_and_repair_backstop_snat(
             }
         }
     };
-    let active_sources = match active_backstop_snat_sources(cfg.backstop.blackhole_ipv4) {
+    let active_sources_res = match nat_dump {
+        Some(dump) => active_backstop_snat_sources_from_dump(dump, cfg.backstop.blackhole_ipv4),
+        None => active_backstop_snat_sources(cfg.backstop.blackhole_ipv4),
+    };
+    let active_sources = match active_sources_res {
         Ok(sources) => sources,
         Err(err) => {
             rule_failures.push(format!(
@@ -791,11 +817,17 @@ pub fn run_check(
     prior_state_path: &Path,
 ) -> Result<bool> {
     let (probe_uid, probe_gid) = resolve_probe_user(cfg, uids)?;
-    let (mut rule_failures, mut repaired, mut repaired_issues) = check_and_repair_chains(cfg, uids, repair)?;
+    let ChainCheckResult {
+        mut rule_failures,
+        mut repaired,
+        mut repaired_issues,
+        nat_dump,
+    } = check_and_repair_chains(cfg, uids, repair)?;
     check_and_repair_backstop_snat(
         cfg,
         repair,
         prior_state_path,
+        nat_dump.as_ref(),
         &mut rule_failures,
         &mut repaired,
         &mut repaired_issues,
