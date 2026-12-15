@@ -3689,9 +3689,8 @@ fn replay_endpoint(
         ));
     }
 
-    // The client context for rich rules ($client, $ctag), from the record and the assignment it
-    // names.
-    let client_ctx = ClientCtx::of(env.c, r)?;
+    // The client context for rich rules ($client, $ctag), from the record.
+    let client_ctx = ClientCtx::of(r);
 
     // Resolve all allow & block bundles named by this profile at this revision's heads. A bundle
     // omitted from `manifest.bundles` (`missing_heads` in `edges/render.rs`) is skipped as no

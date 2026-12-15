@@ -51,7 +51,6 @@ use crate::compiler::source::{OrderKey, Row, View};
 use crate::compiler::spec::{self, Member, Runs, Spec};
 use crate::config::model::{BundlePurpose, Model, Tier};
 use crate::entries::{Entries, EntrySource, HEAD};
-use crate::logs::ingest::MAX_RECORD_CTAGS;
 use crate::logs::record::Rec;
 
 /// The memory every compiled pattern regex replay holds may take (core.md §6: "compiled lazily,
@@ -1795,47 +1794,6 @@ pub fn candidates(
     Ok(cands)
 }
 
-/// The `$ctag` values record `r` kept, as stored.
-pub fn recorded_ctags(r: &Rec) -> Vec<String> {
-    r.ctags
-        .as_deref()
-        .unwrap_or_default()
-        .split(' ')
-        .filter(|t| !t.is_empty())
-        .map(str::to_owned)
-        .collect()
-}
-
-/// Record `r`'s `$ctag` values exactly: its own when it kept fewer than [`MAX_RECORD_CTAGS`],
-/// else (ingest may have cut them) those the assignment it names maps to the MAC the edge
-/// verified on ingress (its `mac:` key), while core keeps that assignment. `None` when they
-/// can't be told: never another assignment's or the topology's.
-pub fn exact_ctags(c: &Connection, r: &Rec) -> rusqlite::Result<Option<Vec<String>>> {
-    let recorded = recorded_ctags(r);
-    if recorded.len() < MAX_RECORD_CTAGS {
-        return Ok(Some(recorded));
-    }
-    let mac = match (
-        r.device_key.as_deref().and_then(|k| k.split_once(':')),
-        r.mac.as_deref(),
-    ) {
-        (Some(("mac", k)), Some(m)) if k == m => m,
-        _ => return Ok(None),
-    };
-    let Some(id) = r.assignment.as_deref() else {
-        return Ok(None);
-    };
-    let Some((body, _)) = crate::unifi::store::assignment_body(c, &r.edge, id)? else {
-        return Ok(None);
-    };
-    let Ok(a) = serde_json::from_slice::<picket_api::unifi::Assignment>(&body) else {
-        return Ok(None);
-    };
-    Ok(a.device(mac)
-        .map(|d| d.ctags.clone())
-        .or_else(|| a.client(mac).map(|c| c.ctags.clone())))
-}
-
 /// A record's client context for rule conditions: `$client` against its names and address,
 /// `$ctag` against its tags.
 pub struct ClientCtx {
@@ -1843,65 +1801,48 @@ pub struct ClientCtx {
     pub names: Vec<String>,
     pub tags: Vec<String>,
     /// False when the record doesn't keep who the client was, so a rule with a `$client` name
-    /// or a `$ctag` can't be decided for it ([`ClientCtx::undetermined`]).
+    /// can't be decided for it ([`ClientCtx::undetermined`]).
     pub identity_known: bool,
-    /// A complete tag list may be unavailable even when the ingress MAC is known.
-    pub tags_known: bool,
 }
 
 impl ClientCtx {
     /// Record `r`'s context, as the edge matched it: `$client` the MAC it verified on ingress
-    /// (none for a source without one), `$ctag` the tags the assignment the record names maps to
-    /// that MAC. The tags are the record's own, or, where it may have cut them
-    /// ([`MAX_RECORD_CTAGS`]), that exact assignment's while core keeps it. Unknown for a record
-    /// that lacks a verified key or whose tags cannot be established: never another
-    /// assignment's or the topology's.
-    pub fn of(c: &Connection, r: &Rec) -> Result<ClientCtx> {
-        let ip = r.client_ip.parse().ok();
-        let known = |names: Vec<String>, tags: Vec<String>| ClientCtx {
-            ip,
-            names,
-            tags,
-            identity_known: true,
-            tags_known: true,
-        };
-        let unknown = ClientCtx {
-            ip,
-            names: Vec::new(),
-            tags: Vec::new(),
-            identity_known: false,
-            tags_known: false,
-        };
-        let names = match (
+    /// (none for a source without one), `$ctag` the profile that answered. The identity is
+    /// unknown for a record that lacks a verified key.
+    pub fn of(r: &Rec) -> ClientCtx {
+        let (names, identity_known) = match (
             r.device_key.as_deref().and_then(|k| k.split_once(':')),
             r.mac.as_deref(),
         ) {
-            (Some(("mac", k)), Some(m)) if k == m => vec![m.to_owned()],
+            (Some(("mac", k)), Some(m)) if k == m => (vec![m.to_owned()], true),
             // A routed source can have a verified address without a MAC.
-            (Some(("addr", _)), None) => Vec::new(),
-            _ => return Ok(unknown),
+            (Some(("addr", _)), None) => (Vec::new(), true),
+            _ => (Vec::new(), false),
         };
-        Ok(match exact_ctags(c, r)? {
-            Some(t) => known(names, t),
-            None => ClientCtx {
-                tags_known: false,
-                ..known(names, Vec::new())
-            },
-        })
+        ClientCtx {
+            ip: r.client_ip.parse().ok(),
+            names,
+            tags: r
+                .profile
+                .as_deref()
+                .map(picket_api::unifi::profile_ctag)
+                .into_iter()
+                .collect(),
+            identity_known,
+        }
     }
 
-    /// True when the client's identity is unknown and one of `cands` has a `$client` name or a
-    /// `$ctag`, which it could decide either way.
+    /// True when the client's identity is unknown and one of `cands` has a `$client` name, which
+    /// it could decide either way.
     pub fn undetermined(&self, cands: &Candidates) -> bool {
-        cands.rows.iter().any(|r| {
-            (!self.tags_known && r.rule.spec.ctag.is_some())
-                || !self.identity_known
-                    && r.rule
-                        .spec
-                        .client
-                        .as_ref()
-                        .is_some_and(|c| !c.permitted.names.is_empty() || !c.restricted.names.is_empty())
-        })
+        !self.identity_known
+            && cands.rows.iter().any(|r| {
+                r.rule
+                    .spec
+                    .client
+                    .as_ref()
+                    .is_some_and(|c| !c.permitted.names.is_empty() || !c.restricted.names.is_empty())
+            })
     }
 
     /// Matches `value` against `cands` for this client and record type.
@@ -2247,7 +2188,6 @@ mod tests {
             names: Vec::new(),
             tags: Vec::new(),
             identity_known: true,
-            tags_known: true,
         };
         let at_cidr = BundleAt {
             bundle: "b-cidr".into(),
@@ -2306,7 +2246,6 @@ mod tests {
             names: Vec::new(),
             tags: Vec::new(),
             identity_known: true,
-            tags_known: true,
         };
 
         // Plain IP range bundle: name must not receive IP range rows from the address entry.

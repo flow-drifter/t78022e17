@@ -70,8 +70,6 @@ pub struct Rec {
     pub assignment: Option<String>,
     pub refusal: Option<String>,
     pub device_key: Option<String>,
-    /// Space-separated `$ctag` values.
-    pub ctags: Option<String>,
     /// The referenced answer's wire, when the partition holds it.
     pub answer_wire: Option<Vec<u8>>,
 }
@@ -127,7 +125,6 @@ const COLUMNS: &[(&str, &str)] = &[
     ("assignment", "NULL"),
     ("refusal", "NULL"),
     ("device_key", "NULL"),
-    ("ctags", "NULL"),
 ];
 
 /// The SELECT that reads records from `events e` (with its version set and answer); append a
@@ -247,10 +244,9 @@ pub fn from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Rec> {
         assignment: r.get(47)?,
         refusal: r.get(48)?,
         device_key: r.get(49)?,
-        ctags: r.get(50)?,
-        versions_json: r.get::<_, Option<String>>(51)?.unwrap_or_default(),
-        versions_blake3: r.get::<_, Option<String>>(52)?.unwrap_or_default(),
-        answer_wire: r.get(53)?,
+        versions_json: r.get::<_, Option<String>>(50)?.unwrap_or_default(),
+        versions_blake3: r.get::<_, Option<String>>(51)?.unwrap_or_default(),
+        answer_wire: r.get(52)?,
     })
 }
 

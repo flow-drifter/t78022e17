@@ -163,6 +163,6 @@ pub async fn assign(c: &Core, edge: &FakeEdge, profile: &str, additional: &[&str
     for p in additional {
         bind(c, edge, network("lan", p, true)).await;
     }
-    let child = json!({"kind": "client_group", "object": "g-child", "profile": profile, "ctag": "child"});
+    let child = json!({"kind": "client_group", "object": "g-child", "profile": profile});
     bind(c, edge, child).await;
 }

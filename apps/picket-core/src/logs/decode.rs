@@ -1001,11 +1001,11 @@ mod tests {
         assert!(!q.transition_only);
     }
 
-    /// A UniFi transition check only needs one identity and the applied tags.
+    /// A UniFi transition check only needs one identity.
     #[test]
     fn transition_records_keep_only_the_identity_inputs_for_replay() {
         let c = ctx();
-        let evidence = r#""mac":"aa:00:00:00:00:01","network":"n1","device_key":"addr:192.0.2.7","ctags":["kid"],"answers""#;
+        let evidence = r#""mac":"aa:00:00:00:00:01","network":"n1","device_key":"addr:192.0.2.7","answers""#;
         let kept = Q.replace(r#""answers""#, evidence);
         let Record::Query(q) = decode_record(kept.as_bytes(), &c).unwrap() else {
             panic!()
@@ -1015,7 +1015,6 @@ mod tests {
         assert_eq!(row.mac.as_deref(), Some("aa:00:00:00:00:01"));
         assert_eq!(row.network.as_deref(), Some("n1"));
         assert_eq!(row.device_key.as_deref(), Some("addr:192.0.2.7"));
-        assert_eq!(row.ctags.as_deref(), Some("kid"));
         let line = kept
             .replace(r#""t":"q""#, r#""t":"transition""#)
             .replace(r#""answers""#, r#""attempt_id":"a1b2c3d4e5f60718","answers""#);
@@ -1025,6 +1024,5 @@ mod tests {
         let row = crate::logs::ingest::event_row("e1", q);
         assert_eq!((row.device, row.mac, row.network), (None, None, None));
         assert_eq!(row.device_key.as_deref(), Some("addr:192.0.2.7"));
-        assert_eq!(row.ctags.as_deref(), Some("kid"));
     }
 }

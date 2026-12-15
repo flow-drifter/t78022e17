@@ -451,8 +451,6 @@ pub struct BindingView {
     pub profile: String,
     /// An additional profile a network's clients may name (networks only).
     pub additional: bool,
-    /// The `$ctag` value its clients or devices carry (groups and tags only).
-    pub ctag: Option<String>,
     /// The object's name in the edge's snapshot now.
     pub name: Option<String>,
     /// Its name when it was bound.
@@ -476,7 +474,6 @@ fn binding_view(b: &Binding, model: &Model, inputs: &Inputs, all: &[Binding]) ->
         object: b.object.clone(),
         profile: b.profile.clone(),
         additional: b.additional,
-        ctag: b.ctag.clone(),
         name: name.map(str::to_owned),
         name_at_bind: b.name_at_bind.clone(),
         renamed: name.is_some_and(|n| n != b.name_at_bind),
@@ -506,16 +503,6 @@ pub struct BindingBody {
     /// Networks only: an additional profile its clients may name, beside the network's own.
     #[serde(default)]
     pub additional: bool,
-    /// Groups and tags only: the `$ctag` value its members carry, 1 to 64 of `a-z0-9_-`.
-    #[serde(default)]
-    pub ctag: Option<String>,
-}
-
-fn is_ctag(s: &str) -> bool {
-    !s.is_empty()
-        && s.len() <= 64
-        && s.bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
 }
 
 /// Checks `b` against the model, the snapshots and `all` (the other bindings, without the one it
@@ -537,11 +524,6 @@ pub fn check_binding(
     }
     if b.additional && b.kind != BindingKind::Network {
         return bad("additional: networks only".into());
-    }
-    match &b.ctag {
-        Some(_) if b.kind == BindingKind::Network => return bad("ctag: groups and tags only".into()),
-        Some(t) if !is_ctag(t) => return bad("ctag: 1 to 64 of a-z, 0-9, _ and -".into()),
-        _ => {}
     }
     let Some(generation) = inputs.generation(&b.edge).map(str::to_owned) else {
         return Err(CoreError::ConflictCode(
@@ -612,7 +594,6 @@ pub fn check_binding(
         object: b.object.clone(),
         profile: b.profile.clone(),
         additional: b.additional,
-        ctag: b.ctag.clone(),
         name_at_bind: name.to_owned(),
         created_at: now.to_owned(),
         updated_at: now.to_owned(),
@@ -791,8 +772,6 @@ pub struct EffectiveView {
     pub assignment: String,
     pub ordinary: OrdinaryView,
     pub named: NamedView,
-    /// Its `$ctag` values.
-    pub ctags: Vec<String>,
 }
 
 fn outcome(e: &wire::Effective) -> (OrdinaryView, NamedView) {
@@ -823,19 +802,13 @@ fn outcome(e: &wire::Effective) -> (OrdinaryView, NamedView) {
     (ordinary, named)
 }
 
-fn effective_view(edge: &str, id: &str, a: &Assignment, source: Source<'_>, mac: &str) -> EffectiveView {
+fn effective_view(edge: &str, id: &str, a: &Assignment, source: Source<'_>) -> EffectiveView {
     let (ordinary, named) = outcome(&wire::effective(a, source));
-    let ctags = a
-        .device(mac)
-        .map(|d| d.ctags.clone())
-        .or_else(|| a.client(mac).map(|c| c.ctags.clone()))
-        .unwrap_or_default();
     EffectiveView {
         edge: edge.to_owned(),
         assignment: id.to_owned(),
         ordinary,
         named,
-        ctags,
     }
 }
 
@@ -983,7 +956,7 @@ async fn clients(
                         network: c.network_id.as_deref(),
                         mac: &c.mac,
                     };
-                    effective_view(e, id, a, source, &c.mac)
+                    effective_view(e, id, a, source)
                 })
                 .collect();
             out.push(ClientView {
@@ -1017,7 +990,6 @@ async fn devices(
                             network: None,
                             mac: &d.mac,
                         },
-                        &d.mac,
                     )
                 })
                 .collect();
@@ -2129,7 +2101,7 @@ pub fn routes() -> Routes {
             .body::<BindingChanges>()
             .ok::<Vec<BindingView>>()
             .err("409", "`no_controller` (the edge has none), `no_snapshot`, `object_missing`, `network_disabled` (a disabled or WAN network), `binding_exists`, `needs_network_profile` (an additional profile before the network's own), `has_additional` (a network's own profile removed before its additional ones), `too_many_bindings`, `controller_changed` or `snapshot_changed` (the controller, its snapshot or the edge's bindings changed meanwhile: preview again). Nothing changed.")
-            .err("422", "`invalid`: an unknown edge, profile or binding id, `additional` on a group or tag, a `ctag` on a network or out of format, an `id` of another object's binding or given twice, or changes of no edge or several. Nothing changed."),
+            .err("422", "`invalid`: an unknown edge, profile or binding id, `additional` on a group or tag, an `id` of another object's binding or given twice, or changes of no edge or several. Nothing changed."),
             save_bindings,
         )
         .route(

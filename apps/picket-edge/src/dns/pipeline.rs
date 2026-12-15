@@ -215,7 +215,7 @@ struct QLog<'a> {
     q: &'a Query,
     active: &'a ActiveState,
     /// The query's source and choice (#729), for the record's `device`, `device_key`, `mac`,
-    /// `network`, `assignment`, `refusal` and `ctags`.
+    /// `network`, `assignment` and `refusal`.
     assigned: &'a Resolved,
     profile: Option<Arc<str>>,
     /// The reply's rcode, if a reply was made.
@@ -281,7 +281,6 @@ impl<'a> QLog<'a> {
             assignment: None,
             refusal: None,
             device_key: None,
-            ctags: vec![],
             qname: String::new(),
             qtype: String::new(),
             dnssec_ok: q.do_bit(),
@@ -396,8 +395,8 @@ impl<'a> QLog<'a> {
     }
 
     /// Fills the fields every kept record carries. The record names the versions of the active
-    /// state the query loaded. A UniFi transition check needs the assignment, device key
-    /// and tags for replay. The query log also shows the network and separate MAC.
+    /// state the query loaded. A UniFi transition check needs the assignment and device
+    /// key for replay. The query log also shows the network and separate MAC.
     fn fill(&mut self, kept: bool) {
         let r = &mut self.rec;
         r.listener = self.inb.listener.to_owned();
@@ -420,7 +419,6 @@ impl<'a> QLog<'a> {
             r.mac = a.device.log_name();
             r.network = a.network().map(str::to_owned);
         }
-        r.ctags = a.ctags().to_vec();
         r.device_key = Some(record_key(&a.key));
         r.profile = self.profile.as_deref().map(str::to_owned);
         // A later step that decided (a block in the response checks) set its own reason.
@@ -757,7 +755,6 @@ async fn handle(edge: &Edge, inb: Inbound<'_>, buf: Vec<u8>, delivery: Option<&m
         trace,
         cold: ColdBudget::new(&edge.dns.cold),
         client: resolved.device.mac.as_ref().map(MacText::new),
-        ctags: resolved.ctags(),
         gateway: resolved.gateway,
     };
     let out = ctx.run(&mut log).await;
@@ -875,8 +872,6 @@ struct Ctx<'a> {
     cold: ColdBudget<'a>,
     /// `$client`: the verified MAC (#729).
     client: Option<MacText>,
-    /// `$ctag`: the mapped tags.
-    ctags: &'a [String],
     /// The gateway's own query (#729): its answers are the gateway's grants.
     gateway: bool,
 }
@@ -898,10 +893,10 @@ impl<'a> Ctx<'a> {
         self.profile.cfg.ttl.clamp(t)
     }
 
-    fn who_names(&self) -> (smallvec::SmallVec<[&str; 2]>, smallvec::SmallVec<[&str; 8]>) {
+    fn who_names(&self) -> (smallvec::SmallVec<[&str; 2]>, [&str; 1]) {
         (
             self.client.iter().map(MacText::as_str).collect(),
-            self.ctags.iter().map(String::as_str).collect(),
+            [&self.profile.ctag],
         )
     }
 

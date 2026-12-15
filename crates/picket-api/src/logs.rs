@@ -774,10 +774,6 @@ pub struct QueryRecord {
     /// own records. `None` when the edge doesn't say.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub device_key: Option<String>,
-    /// The `$ctag` values the applied assignment gives the device (its mapped groups' or tags'
-    /// policy tags), sorted; empty when none.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub ctags: Vec<String>,
     /// Log-text name (`names` module).
     #[serde(default)]
     pub qname: String,

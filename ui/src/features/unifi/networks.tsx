@@ -14,7 +14,6 @@ import { Empty, Panel } from "@/components/patterns/page";
 import { IdSelect } from "@/components/patterns/select";
 import { QueryView } from "@/components/patterns/states";
 import { SafeText } from "@/components/patterns/text";
-import { Input } from "@/components/ui/input";
 import { Button } from "@/components/ui/button";
 import { DnsAccess, EdgeName, InventoryHeader, NotListed, useInventoryScope } from "./shared";
 import { ControllerWrite, useGroups } from "./memberships";
@@ -171,15 +170,14 @@ function BindingEditor({ row }: { row: Row }) {
   const main = primary(row);
   const extras = additional(row);
   const [profile, setProfile] = React.useState<string | null>(main?.profile ?? null);
-  const [tag, setTag] = React.useState(main?.ctag ?? "");
 
   const kind = "kind" in row ? row.kind : "network";
   const base = { generation: row.generation, edge: row.edge, kind, object: row.id } as const;
   const options = (profiles.data ?? []).filter((p) => !extras.some((b) => b.profile === p.id))
     .map((p) => ({ value: p.id ?? "", label: p.name || p.id }));
-  const change = profile ? { upsert: [{ ...base, profile, ctag: tag || null, id: main?.id }] } : main && { delete: [main.id] };
+  const change = profile ? { upsert: [{ ...base, profile, id: main?.id }] } : main && { delete: [main.id] };
   const reconfirm = main?.state === "controller_changed";
-  const changed = profile !== (main?.profile ?? null) || tag !== (main?.ctag ?? "");
+  const changed = profile !== (main?.profile ?? null);
   return (
     <div className="space-y-4">
       <p className="text-caption text-muted-foreground">UniFi object ID · <SafeText mono>{row.id}</SafeText></p>
@@ -188,9 +186,6 @@ function BindingEditor({ row }: { row: Row }) {
         {(control) => <IdSelect {...control} nullable={!extras.length} noneLabel={kind === "network" ? "Blocked" : "Unmapped"}
           value={profile} options={options} onChange={setProfile} />}
       </Field>
-      {kind !== "network" && profile && <Field label="Policy tag ($ctag)" help="Use a stable rule tag independent of the display name.">
-        {(c) => <Input {...c} maxLength={64} value={tag} onChange={(e) => setTag(e.target.value)} />}
-      </Field>}
       {profiles.error && <p role="alert">{errorMessage(profiles.error)}</p>}
       {reconfirm && <p role="alert">This assignment came from a different controller connection. Check the object ID before confirming access.</p>}
       {(changed || reconfirm) && change && <ChangeBinding key={JSON.stringify(change)} change={change} />}

@@ -145,7 +145,6 @@ pub struct Asker {
     pub assignment: Option<String>,
     pub refusal: Option<String>,
     pub device_key: Option<String>,
-    pub ctags: Option<String>,
 }
 
 impl AnswerRef {
@@ -167,7 +166,6 @@ impl AnswerRef {
             assignment: a.assignment.clone(),
             refusal: a.refusal.clone(),
             device_key: a.device_key.clone(),
-            ctags: a.ctags.clone(),
             ..Default::default()
         }
     }
@@ -994,7 +992,6 @@ pub fn scan_answers(
                 "assignment",
                 "refusal",
                 "device_key",
-                "ctags",
             ]
             .map(|col| if have.contains(col) { col } else { "NULL" })
             .join(", ");
@@ -1025,7 +1022,6 @@ pub fn scan_answers(
                         assignment: r.get(11)?,
                         refusal: r.get(12)?,
                         device_key: r.get(13)?,
-                        ctags: r.get(14)?,
                     },
                 })
             })?

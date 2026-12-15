@@ -438,7 +438,7 @@ async fn complete_reads_lease_each_edge_its_own_assignment() {
     let group = bind(
         &c,
         &e1,
-        json!({"kind": "client_group", "object": "g-kids", "profile": "kids", "ctag": "school"}),
+        json!({"kind": "client_group", "object": "g-kids", "profile": "kids"}),
     )
     .await;
     assert_eq!(group["state"], "active", "{group}");
@@ -463,7 +463,7 @@ async fn complete_reads_lease_each_edge_its_own_assignment() {
     // Each edge's lease once its assignment holds its bindings: a lease issued before them may
     // still be in its manifest.
     let (l1, _) = assigned(&e1, |a| {
-        a["networks"][0]["profile"] == "home" && a["clients"][0]["ctags"] == json!(["school"])
+        a["networks"][0]["profile"] == "home" && a["clients"][0]["profiles"] == json!(["kids"])
     })
     .await;
     let (l2, _) = assigned(&e2, |a| {
@@ -480,10 +480,7 @@ async fn complete_reads_lease_each_edge_its_own_assignment() {
     assert!(l1["observed_at"].as_i64().unwrap() <= Timestamp::now().as_second());
     let a1 = assignment(&e1, l1["id"].as_str().unwrap()).await;
     assert_eq!(a1["networks"][0]["profile"], "home", "{a1}");
-    assert_eq!(
-        a1["clients"],
-        json!([{"mac": MAC1, "profiles": ["kids"], "ctags": ["school"]}])
-    );
+    assert_eq!(a1["clients"], json!([{"mac": MAC1, "profiles": ["kids"]}]));
     let a2 = assignment(&e2, l2["id"].as_str().unwrap()).await;
     assert_eq!(a2["clients"], json!([]), "e2 maps no group: {a2}");
     // Another edge's assignment is its own.
@@ -511,7 +508,6 @@ async fn complete_reads_lease_each_edge_its_own_assignment() {
         eff(MAC1)["ordinary"],
         json!({"profile": "kids", "selected": "group_profile", "refusal": null})
     );
-    assert_eq!(eff(MAC1)["ctags"], json!(["school"]));
     assert_eq!(eff(MAC2)["ordinary"]["selected"], "network_profile");
     let (_, devices) = get(&c, &format!("/unifi/devices?edge={}", e1.id)).await;
     assert_eq!(devices[0]["edge"], e1.id.as_str());

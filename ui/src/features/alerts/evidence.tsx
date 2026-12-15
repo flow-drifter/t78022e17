@@ -112,7 +112,6 @@ function CopyDetail({ copy: it, alertId }: { copy: Copy; alertId: number }) {
       ),
     ],
   ];
-  if (it.assignment) items.push(["Policy tags ($ctag)", <><SafeText>{it.ctags.join(", ") || (it.ctags_complete ? "None" : "Unknown")}</SafeText>{!it.ctags_complete && " (incomplete)"}</>]);
   if (it.device && it.source_addr) items.push(["Source address", <SafeText mono>{it.source_addr}</SafeText>]);
   if (it.profile)
     items.push([

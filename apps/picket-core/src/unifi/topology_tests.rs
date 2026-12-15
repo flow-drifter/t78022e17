@@ -156,7 +156,6 @@ fn rec(at: i64, mac: Option<&str>, ip: &str) -> Rec {
         selected: Some("network_profile".into()),
         profile: Some("home".into()),
         device_key: mac.map(|m| format!("mac:{m}")),
-        ctags: Some("kids school".into()),
         ..Default::default()
     }
 }
@@ -204,7 +203,6 @@ fn replays_at_24_48_and_near_72_hours() {
     assert_eq!(l24.identity, Identity::Observed);
     assert_eq!(l24.confidence, Confidence::Observed);
     assert_eq!(l24.site.as_deref(), Some(SITE));
-    assert_eq!(l24.ctags, ["kids", "school"]);
     assert_eq!(l24.assignment.as_deref(), Some(ASSIGNMENT));
     assert_eq!(l24.located_at, Some(ts(T0 + H)));
     let l48 = at(&c, &rec(T0 + 48 * H, Some(LAPTOP), "192.168.1.10"));
@@ -645,7 +643,6 @@ fn alert_context_is_enriched_late_and_survives_purge() {
         .unwrap();
     let kept = load(&c, a).unwrap().unwrap();
     assert_eq!(kept, filled);
-    assert_eq!(kept.ctags, ["kids", "school"]);
 }
 
 /// A record without UniFi evidence gets no context: topology never names a
@@ -832,77 +829,6 @@ fn memberships_and_port_labels_at_the_record_time() {
     assert_eq!(kept.icon, Some("a".repeat(64)));
     assert_eq!(kept.port_name.as_deref(), Some("Desk"));
     assert_eq!(kept.parents[1].port_name.as_deref(), Some("Uplink"));
-}
-
-/// A record that kept 16 `$ctag` values may have had more. The alert's context takes the exact
-/// set from the assignment the record names, for the MAC the edge verified; where that assignment
-/// can't give it, or the MAC is not the record's own, it keeps what the record kept and says
-/// `ctags_truncated`, as the record's view says `ctags_complete: false`.
-#[test]
-fn cut_ctags_come_from_the_exact_assignment_or_are_flagged() {
-    use picket_api::unifi::{Assignment, ClientAssignment};
-    let c = db();
-    let tags = |n: usize| -> Vec<String> { (0..n).map(|i| format!("t{i:02}")).collect() };
-    let mut r = rec(T0 + H, Some(LAPTOP), "192.168.1.10");
-    r.ctags = Some(tags(16).join(" "));
-    assert!(!crate::logs::query::record_view(&r).ctags_complete);
-    let flagged = |ctx: &DeviceContext| ctx.flags.iter().any(|f| f == "ctags_truncated");
-
-    // The assignment core keeps lists nothing for the device.
-    let a = alert(&c, "k1");
-    capture_in(&c, a, &r, &ts(T0 + H)).unwrap();
-    let ctx = load(&c, a).unwrap().unwrap();
-    assert!(flagged(&ctx), "{:?}", ctx.flags);
-    assert_eq!(ctx.ctags, tags(16));
-
-    // The record's own assignment holds all 18.
-    let body = Assignment {
-        site: SITE.into(),
-        generation: GEN.into(),
-        clients: vec![ClientAssignment {
-            mac: LAPTOP.into(),
-            profiles: vec!["home".into()],
-            ctags: tags(18),
-        }],
-        ..Default::default()
-    };
-    let bytes = body.canonical_bytes();
-    let id = picket_api::ids::object_id(&bytes);
-    c.execute(
-        "INSERT INTO unifi_assignments(edge_id, assignment_id, generation, site_id, created_at, body_json)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-        params![EDGE, id, GEN, SITE, ts(T0), String::from_utf8(bytes).unwrap()],
-    )
-    .unwrap();
-    r.assignment = Some(id);
-    let b = alert(&c, "k2");
-    capture_in(&c, b, &r, &ts(T0 + H)).unwrap();
-    let ctx = load(&c, b).unwrap().unwrap();
-    assert!(!flagged(&ctx), "{:?}", ctx.flags);
-    assert_eq!(ctx.ctags, tags(18));
-
-    // A source without the MAC on ingress: the assignment's entry for the MAC its address
-    // points to is not its own.
-    store(
-        &c,
-        &snapshot(
-            "s1",
-            T0,
-            vec![observed("s:1", T0, LAPTOP, port(SW1, 3), &["192.168.1.10"])],
-        ),
-    );
-    let mut by_addr = r.clone();
-    by_addr.mac = None;
-    by_addr.device_key = Some("addr:192.168.1.10".into());
-    let d = alert(&c, "k3");
-    capture_in(&c, d, &by_addr, &ts(T0 + H)).unwrap();
-    let ctx = load(&c, d).unwrap().unwrap();
-    assert_eq!(
-        (ctx.mac.as_deref(), ctx.identity),
-        (Some(LAPTOP), Identity::Inferred)
-    );
-    assert!(flagged(&ctx), "{:?}", ctx.flags);
-    assert_eq!(ctx.ctags, tags(16));
 }
 
 #[test]

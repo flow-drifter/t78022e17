@@ -85,24 +85,19 @@ pub const ALLOW: [&str; 2] = ["w", "x"];
 pub const BLOCK: [&str; 3] = ["a", "b", "c"];
 pub const PROFILES: [&str; 3] = ["default", "home", "kids"];
 
-/// The simulated LAN's devices with mapped groups: (address, the groups' profile, if they give
-/// one, and their tags). `$client` rules match the MAC, `$ctag` rules the tags (rules.md §4). One
-/// assignment covers every revision: core changes it apart from the config.
-pub const CLIENTS: [(&str, Option<&str>, &[&str]); 5] = [
-    ("127.0.0.1", Some("kids"), &["kids"]),
-    ("127.0.0.2", None, &["adults"]),
-    ("127.0.0.3", None, &["lab"]),
-    ("127.0.0.4", None, &["lab", "kids"]),
-    ("127.0.0.6", Some("home"), &[]),
-];
+/// The simulated LAN's devices with a mapped group: (address, the group's profile). `$client`
+/// rules match the MAC, `$ctag` rules the profile that answers. One assignment covers every
+/// revision: core changes it apart from the config.
+pub const CLIENTS: [(&str, &str); 2] = [("127.0.0.1", "kids"), ("127.0.0.6", "home")];
 
-/// The MAC `$client` rules name (`127.0.0.2`'s), and the tag `$ctag` rules ask for: the two
-/// traits that tell one client of a profile from another ([`client_differs`]).
+/// The MAC `$client` rules name (`127.0.0.2`'s): what tells one client of a profile from another
+/// ([`client_differs`]).
 pub const CLIENT_NAMED: &str = "02:00:00:00:00:02";
-pub const CLIENT_TAG: &str = "kids";
+/// The tag `$ctag` rules ask for: the `kids` profile's ([`tag_decides`]).
+pub const CLIENT_TAG: &str = "picket_kids";
 
-/// The addresses queries come from: each device's, and one in no group (the network's profile,
-/// and no tag).
+/// The addresses queries come from: each device's, and those in no group (the network's
+/// profile).
 pub const SOURCES: [&str; 6] = [
     "127.0.0.1",
     "127.0.0.2",
@@ -269,8 +264,9 @@ impl ObjectRevision {
                     // other block bundles' layers are what the gate is for.
                     *rng.pick(&["", "", "||D^", "@@||D^", "HOST D", "||D^$dnsrewrite=10.8.I.J"])
                 } else {
-                    // `$client` and `$ctag` rules decide by client, so two sources on one profile
-                    // get different answers (rules.md §4; `rich.json`).
+                    // `$client` rules decide by client, so two sources on one profile get
+                    // different answers, and `$ctag` rules by profile, so one bundle decides a
+                    // name differently for two profiles (`rich.json`).
                     *rng.pick(&[
                         "",
                         "",
@@ -576,12 +572,7 @@ impl ObjectRevision {
             .collect();
         let clients: serde_json::Map<String, Value> = CLIENTS
             .iter()
-            .map(|(ip, profile, tags)| {
-                (
-                    (*ip).to_owned(),
-                    json!({"profiles": profile.iter().collect::<Vec<_>>(), "ctags": tags}),
-                )
-            })
+            .map(|(ip, profile)| ((*ip).to_owned(), json!({"profiles": [profile]})))
             .collect();
         let providers = match &self.provider {
             Some(pr) => json!({PROVIDER: {
@@ -837,7 +828,7 @@ impl ObjectPublication {
 
 /// The profile serving a query from `source`: its groups' profile, else the network's.
 pub fn profile_of(source: IpAddr) -> &'static str {
-    entry_of(source).and_then(|i| CLIENTS[i].1).unwrap_or(PROFILES[0])
+    entry_of(source).map_or(PROFILES[0], |i| CLIENTS[i].1)
 }
 
 /// True when `spec` writes a rule that bears on `name`: one for the name itself, for a parent of
@@ -896,7 +887,7 @@ fn read_unshielded(rev: &ObjectRevision, profiles: &BTreeSet<String>) -> BTreeSe
 fn entry_of(source: IpAddr) -> Option<usize> {
     CLIENTS
         .iter()
-        .position(|(ip, _, _)| ip.parse::<IpAddr>().is_ok_and(|ip| ip == source))
+        .position(|(ip, _)| ip.parse::<IpAddr>().is_ok_and(|ip| ip == source))
 }
 
 /// The MAC `source` has on the simulated LAN.
@@ -912,12 +903,12 @@ fn outcome_of(spec: &BundleSpec, name: &str, source: IpAddr) -> Outcome {
     let m = BundleMatcher::new(spec.purpose, crate::bundlekit::parse_rules(&refs));
     let mac = mac_of(source);
     let names = [mac.as_str()];
-    let tags = entry_of(source).map_or(&[][..], |i| CLIENTS[i].2);
+    let tag = picket_api::unifi::profile_ctag(profile_of(source));
     let ctx = QueryCtx {
         qtype: 1,
         client_ip: None,
         client_names: &names,
-        client_tags: tags,
+        client_tags: &[&tag],
     };
     m.match_dotted(name, &ctx).outcome
 }
@@ -1191,36 +1182,32 @@ pub fn verdict_set_blocked(rev: &ObjectRevision, reference: &[Seen], queries: &[
     })
 }
 
-/// Whether some name answers two ways under one revision to two clients of one profile that differ only
-/// in the `$client` rules' name, and whether to two that differ only in the `kids` tag. With the
-/// same profile and the same bundles, only a `$client` rule can decide the first pair apart and
-/// only a `$ctag` rule the second, so each stands for its own modifier (`reference` is what an
-/// edge started fresh on `rev` answered).
-pub fn client_differs(reference: &[Seen], queries: &[ObjectQuery]) -> (bool, bool) {
-    let named = |ip: IpAddr| mac_of(ip) == CLIENT_NAMED;
-    let tagged = |ip: IpAddr| entry_of(ip).is_some_and(|i| CLIENTS[i].2.contains(&CLIENT_TAG));
-    // By (profile, name): what each client saw, with the two traits that can tell them apart.
-    /// (named by `$client`, carrying the `$ctag` tag, what it saw).
-    type Saw<'a> = (bool, bool, &'a Seen);
-    let mut by: BTreeMap<(&str, &str), Vec<Saw<'_>>> = BTreeMap::new();
-    for (q, s) in queries.iter().zip(reference) {
-        by.entry((profile_of(q.client), q.name.as_str()))
-            .or_default()
-            .push((named(q.client), tagged(q.client), s));
-    }
-    let mut differs = (false, false);
-    for seen in by.values() {
-        for a in seen {
-            for b in seen {
-                if a.2 == b.2 {
-                    continue;
-                }
-                differs.0 |= a.0 != b.0 && a.1 == b.1;
-                differs.1 |= a.1 != b.1 && a.0 == b.0;
-            }
-        }
-    }
-    differs
+/// Whether some name answers two ways under one revision to two clients of one profile. With the
+/// same profile and the same bundles, only a `$client` rule can decide them apart (`reference` is
+/// what an edge started fresh on `rev` answered).
+pub fn client_differs(reference: &[Seen], queries: &[ObjectQuery]) -> bool {
+    let mut by: BTreeMap<(&str, &str), &Seen> = BTreeMap::new();
+    queries
+        .iter()
+        .zip(reference)
+        .any(|(q, s)| *by.entry((profile_of(q.client), q.name.as_str())).or_insert(s) != s)
+}
+
+/// Whether a client on `kids` asks a name that a `$ctag` rule of its block bundles decides.
+pub fn tag_decides(rev: &ObjectRevision, queries: &[ObjectQuery]) -> bool {
+    let Some(kids) = rev.profiles.get("kids") else {
+        return false;
+    };
+    queries
+        .iter()
+        .filter(|q| profile_of(q.client) == "kids")
+        .any(|q| {
+            let rule = format!("||{}^$ctag={CLIENT_TAG}", q.name);
+            kids.block
+                .iter()
+                .filter_map(|b| rev.bundles.get(b))
+                .any(|spec| spec.rules.iter().any(|r| r.ends_with(&rule)))
+        })
 }
 
 /// Violations of the gate, gathered over every seed so a failing run names them all.

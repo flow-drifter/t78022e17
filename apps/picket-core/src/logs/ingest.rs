@@ -1188,7 +1188,6 @@ pub fn event_row(edge: &str, q: decode::Query) -> EventRow {
         assignment: who.assignment,
         refusal: who.refusal,
         device_key: who.device_key,
-        ctags: who.ctags,
         transition_only,
     }
 }
@@ -1206,7 +1205,6 @@ pub fn asker_of(q: &picket_api::logs::QueryRecord) -> crate::lookups::answered::
         assignment: q.assignment.clone().filter(|a| crate::unifi::api::is_hex64(a)),
         refusal: q.refusal.map(|r| r.as_str().to_string()),
         device_key: q.device_key.clone().filter(|k| valid_device_key(k)),
-        ctags: ctags_text(&q.ctags),
     }
 }
 
@@ -1218,26 +1216,6 @@ pub fn valid_device_key(k: &str) -> bool {
         && ["mac:", "addr:"]
             .iter()
             .any(|p| k.strip_prefix(p).is_some_and(|v| !v.is_empty() && v.trim() == v))
-}
-
-/// Most `$ctag` values a record keeps.
-pub const MAX_RECORD_CTAGS: usize = 16;
-
-/// A record's `$ctag` values as stored: sorted, distinct, space-separated; values that aren't
-/// tags (lowercase letters, digits, `_` and `-`, at most 64 bytes) are left out.
-pub fn ctags_text(tags: &[String]) -> Option<String> {
-    let set: std::collections::BTreeSet<&str> = tags
-        .iter()
-        .map(String::as_str)
-        .filter(|t| {
-            !t.is_empty()
-                && t.len() <= 64
-                && t.bytes()
-                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
-        })
-        .take(MAX_RECORD_CTAGS)
-        .collect();
-    (!set.is_empty()).then(|| set.into_iter().collect::<Vec<_>>().join(" "))
 }
 
 /// What storing the non-query records did.

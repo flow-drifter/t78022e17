@@ -1631,7 +1631,6 @@ async fn integrated_blocks_keep_event_time_device_context() {
         r["assignment"] = json!(assignment);
         r["selected"] = json!("group_profile");
         r["device_key"] = json!(format!("mac:{mac}"));
-        r["ctags"] = json!(["kids", "Not A Tag"]);
         r
     };
     s.post(vec![integrated(1, MAC1), integrated(2, MAC2)]).await;
@@ -1663,7 +1662,6 @@ async fn integrated_blocks_keep_event_time_device_context() {
     assert_eq!(ctx["identity"], "observed");
     assert_eq!(ctx["confidence"], "observed");
     assert_eq!(ctx["site"], "s1");
-    assert_eq!(ctx["ctags"], json!(["kids"]), "only tags are kept");
     assert_eq!(ctx["record"], d["record"]);
 
     // The query log keeps the evidence, and joins the topology at the record's time.
@@ -1673,7 +1671,8 @@ async fn integrated_blocks_keep_event_time_device_context() {
     assert_eq!(q["mac"], MAC1);
     assert_eq!(q["assignment"], json!(assignment));
     assert_eq!(q["device_key"], json!(format!("mac:{MAC1}")));
-    assert_eq!(q["ctags"], json!(["kids"]));
+    let tag = format!("picket_{}", q["profile"].as_str().unwrap().replace('-', "_"));
+    assert_eq!(q["ctag"], json!(tag));
     assert_eq!(q["device_context"]["port"], 3, "{q}");
 
     // Purged history: the alert keeps what it saw.

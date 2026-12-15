@@ -70,11 +70,8 @@ pub struct LogRecord {
     /// The device's edge-scoped stable key (`mac:…` or `addr:…`): limits,
     /// temporary allows and alert grouping use it.
     pub device_key: Option<String>,
-    /// The `$ctag` values the applied assignment gave the device, sorted.
-    pub ctags: Vec<String>,
-    /// False when `ctags` may not be all of them: the record kept 16, the most it keeps, and
-    /// (in a record's detail) the assignment it names can no longer give them exactly.
-    pub ctags_complete: bool,
+    /// The `$ctag` value rules saw: the profile's. Null without a profile.
+    pub ctag: Option<String>,
     pub qname: String,
     pub qtype: String,
     pub rcode: String,
@@ -133,7 +130,6 @@ pub fn record_view(r: &Rec) -> LogRecord {
 }
 
 fn record_with_timings(r: &Rec, us: Option<Json>) -> LogRecord {
-    let ctags = super::replay::recorded_ctags(r);
     LogRecord {
         id: r.api_id(),
         ts: r.ts.clone(),
@@ -151,8 +147,7 @@ fn record_with_timings(r: &Rec, us: Option<Json>) -> LogRecord {
         network: r.network.clone(),
         assignment: r.assignment.clone(),
         device_key: r.device_key.clone(),
-        ctags_complete: ctags.len() < super::ingest::MAX_RECORD_CTAGS,
-        ctags,
+        ctag: r.profile.as_deref().map(picket_api::unifi::profile_ctag),
         qname: r.qname.clone(),
         qtype: r.qtype.clone(),
         rcode: r.rcode.clone(),
@@ -1349,11 +1344,8 @@ pub fn detail(store: &LogStore, core: &Connection, id: &str, now: &str) -> Resul
     };
     let trace = value
         .and_then(|v| picket_api::logs::RequestTrace::from_json(v, us.as_ref()?.get("total")?.as_u64()?));
-    let mut record = record_with_timings(&r, us);
-    let facts = crate::unifi::topology::Facts::exact(core, &r)?;
-    // The exact tags, from the assignment the record names, where it may have cut them.
-    record.ctags.clone_from(&facts.ctags);
-    record.ctags_complete = facts.ctags_complete;
+    let record = record_with_timings(&r, us);
+    let facts = crate::unifi::topology::Facts::of(&r);
     let model = crate::config::store::load_model(core)?;
     let context = context(core, &model, &record, &r.versions_json)?;
     let device_context = if facts.recorded() {

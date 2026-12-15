@@ -382,7 +382,7 @@ pub fn attribute(env: &Env<'_>, cold: &cold::Access<'_>, r: &Rec) -> anyhow::Res
         fx.unavailable = gone;
         return Ok(Some(fx));
     }
-    let client = ClientCtx::of(env.c, r)?;
+    let client = ClientCtx::of(r);
     let qtype = r.qtype_num();
     let response_phase = reason.step == 5;
     // The values: the query name, and for a response-phase block the answer's. A value is
@@ -436,9 +436,7 @@ pub fn attribute(env: &Env<'_>, cold: &cold::Access<'_>, r: &Rec) -> anyhow::Res
                 fx.attribution.unavailable.push(UnavailableView {
                     bundle: at.bundle.clone(),
                     head: at.head_id().unwrap_or_default().to_owned(),
-                    reason:
-                        "a rule turns on the client's $client name or $ctag, which the record doesn't keep"
-                            .into(),
+                    reason: "a rule turns on the client's $client name, which the record doesn't keep".into(),
                 });
                 return Ok(Some(fx));
             }

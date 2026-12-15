@@ -83,14 +83,13 @@ pub struct EventRow {
     /// True when a response-stage temporary allow decided an item of this query (#153 §4).
     pub temp_allowed: bool,
     /// An edge's evidence (#729): the MAC seen on ingress, the UniFi network, the
-    /// assignment the choice was made under, why it refused, the device's edge-scoped key and
-    /// its `$ctag` values (space-separated). Checked at ingest; `events` only.
+    /// assignment the choice was made under, why it refused and the device's edge-scoped
+    /// key. Checked at ingest; `events` only.
     pub mac: Option<String>,
     pub network: Option<String>,
     pub assignment: Option<String>,
     pub refusal: Option<String>,
     pub device_key: Option<String>,
-    pub ctags: Option<String>,
     /// Only the transition replay takes it (decision record 0043): it goes to
     /// [`super::partition::TRANSITION_ONLY`], not `events`.
     pub transition_only: bool,
@@ -565,7 +564,6 @@ fn insert_transition_row(
         ("assignment", &row.assignment),
         ("refusal", &row.refusal),
         ("device_key", &row.device_key),
-        ("ctags", &row.ctags),
     ];
     p.insert(TRANSITION_ONLY, &values, false)?;
     Ok(RowOutcome::Inserted {
@@ -669,7 +667,6 @@ fn insert_row(
         ("assignment", &row.assignment),
         ("refusal", &row.refusal),
         ("device_key", &row.device_key),
-        ("ctags", &row.ctags),
     ];
     p.insert("events", &values, false)?;
     Ok(RowOutcome::Inserted {

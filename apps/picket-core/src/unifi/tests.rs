@@ -176,7 +176,6 @@ fn bind(id: &str, edge: &str, kind: BindingKind, object: &str, profile: &str, ad
         object: object.into(),
         profile: profile.into(),
         additional,
-        ctag: (kind != BindingKind::Network).then(|| format!("{profile}-tag")),
         name_at_bind: "old name".into(),
         created_at: String::new(),
         updated_at: String::new(),
@@ -219,7 +218,6 @@ fn an_assignment_holds_only_what_is_bound() {
             (mac(9).as_str(), &["kids".to_owned()][..])
         ]
     );
-    assert_eq!(a.clients[0].ctags, ["kids-tag"]);
     assert_eq!(a.devices[0].profiles, ["infra"]);
     // e2 has its own controller and its own bindings only.
     let b = issue(&i, &m, &m.edges["e2"]).unwrap().assignment;
@@ -375,7 +373,6 @@ fn bindings_are_checked() {
         object: object.into(),
         profile: profile.into(),
         additional,
-        ctag: None,
     };
     let code = |r: CoreResult<Binding>| match r {
         Err(CoreError::ConflictCode(c, _)) => c.to_string(),
@@ -433,9 +430,6 @@ fn bindings_are_checked() {
         )),
         "no_controller"
     );
-    let mut with_ctag = body("e1", BindingKind::Network, "iot", "kids", false);
-    with_ctag.ctag = Some("x".into());
-    assert_eq!(check(with_ctag), "invalid");
     let ok = check_binding(
         &body("e1", BindingKind::ClientGroup, "g-adults", "adults", false),
         "x".into(),
@@ -462,7 +456,6 @@ fn a_preview_lists_what_would_change_on_the_edges_touched() {
                 object: "lan".into(),
                 profile: "adults".into(),
                 additional: false,
-                ctag: None,
             }],
             delete: vec![],
         },
@@ -698,7 +691,6 @@ fn disabled_networks_are_neither_offered_nor_assigned() {
         object: "iot".into(),
         profile: "kids".into(),
         additional: false,
-        ctag: None,
     };
     for object in ["iot", "wan1"] {
         let r = check_binding(

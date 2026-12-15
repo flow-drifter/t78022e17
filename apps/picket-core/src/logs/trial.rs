@@ -336,7 +336,7 @@ pub fn check_bundles(
             values.push((s, v.clone()));
         }
     }
-    let client = ClientCtx::of(env.c, r)?;
+    let client = ClientCtx::of(r);
     for bundle in bundles {
         if let Some(wb) = stored.iter().find(|wb| wb.bundle == *bundle) {
             out.would_blocks.push(wb.clone());

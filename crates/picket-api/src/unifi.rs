@@ -33,6 +33,13 @@ pub fn profile_object_name(profile: &str) -> String {
     format!("{PROFILE_OBJECT_PREFIX}{profile}")
 }
 
+/// The `$ctag` value of every query `profile` answers: `picket_<profile>`, each `-` as `_`, since a
+/// rule's tag takes only `a-z`, `0-9` and `_`. A profile id has no `_`, so no two profiles share one,
+/// and the prefix keeps them apart from the tags published lists use (`device_phone`).
+pub fn profile_ctag(profile: &str) -> String {
+    format!("picket_{}", profile.replace('-', "_"))
+}
+
 /// The error code of a read of a controller that lists more than one site: only single-site
 /// controllers are supported.
 pub const MULTI_SITE: &str = "multi_site_unsupported";
@@ -406,8 +413,6 @@ pub struct ClientAssignment {
     pub mac: String,
     /// The distinct profiles its mapped groups give, sorted; unrelated groups are left out.
     pub profiles: Vec<String>,
-    /// `$ctag` values: the policy tags of its mapped groups, sorted.
-    pub ctags: Vec<String>,
 }
 
 /// A UniFi device's state and mapped tags.
@@ -419,7 +424,6 @@ pub struct DeviceAssignment {
     pub is_gateway: bool,
     /// The distinct profiles its mapped tags give, sorted.
     pub profiles: Vec<String>,
-    pub ctags: Vec<String>,
 }
 
 /// The manifest's reference to an edge's assignment, with its lease. Ends `max_age` after the
@@ -1373,14 +1377,12 @@ mod tests {
         let client = |mac: &str, profiles: &[&str]| ClientAssignment {
             mac: mac.into(),
             profiles: profiles.iter().map(|s| (*s).into()).collect(),
-            ctags: vec![],
         };
         let device = |mac: &str, adoption: Adoption, profiles: &[&str]| DeviceAssignment {
             mac: mac.into(),
             adoption,
             is_gateway: false,
             profiles: profiles.iter().map(|s| (*s).into()).collect(),
-            ctags: vec![],
         };
         Assignment {
             site: "s1".into(),
@@ -1647,8 +1649,14 @@ mod tests {
         let a = assignment();
         let mut b = a.clone();
         assert_eq!(a.id(), b.id());
-        b.clients[0].ctags.push("school".into());
+        b.clients[0].profiles.push("school".into());
         assert_ne!(a.id(), b.id());
+    }
+
+    #[test]
+    fn a_profiles_tag_is_one_a_rule_can_name() {
+        assert_eq!(profile_ctag("kids"), "picket_kids");
+        assert_eq!(profile_ctag("young-kids"), "picket_young_kids");
     }
 
     #[test]
