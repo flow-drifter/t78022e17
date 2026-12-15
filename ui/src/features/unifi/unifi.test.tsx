@@ -23,7 +23,7 @@ const client = {
   generation: "current", edge: scope.edge, id: "665f1c2ab7e4d90012ab34cd", mac: "02:00:00:00:00:01", name: "Lab guest", hostname: "guest", ips: ["192.0.2.44"],
   network_id: network.id, active: true, wired: true, last_seen: Date.parse(seen) / 1000,
   uplink: { switch_mac: "02:00:00:00:00:02", port: 3, port_name: "Lab bench" },
-  groups: ["unmapped"], oui: null, effective: [{ ...refused, assignment: "r2", edge: scope.edge, ctags: [] }],
+  groups: ["unmapped"], oui: null, effective: [{ ...refused, assignment: "r2", edge: scope.edge }],
 };
 const controller = () => ({
   generation: "current", edge: scope.edge, url: "https://console.example", api_key_secret: "key", api_key_set: true,
@@ -438,29 +438,30 @@ describe("UniFi configuration", () => {
     await waitFor(() => expect(editor.getByRole("button", { name: "Save assignment" })).toBeEnabled());
     expect(saves(calls)).toEqual([]);
     await user.click(editor.getByRole("button", { name: "Save assignment" }));
-    await waitFor(() => expect(saves(calls)).toMatchObject([{ body: { upsert: [{ id: "b1", profile: "kids", ctag: null }] } }]));
+    await waitFor(() => expect(saves(calls)).toMatchObject([{ body: { upsert: [{ id: "b1", profile: "kids" }] } }]));
   });
 
-  it("updates a binding with the previewed tag and retains its stable ID after a rename", async () => {
+  it("changes a renamed binding by its stable ID and saves what was previewed", async () => {
     const user = userEvent.setup();
     const existing = { ...binding, renamed: true, name_at_bind: "Previous name", misleading_name: true };
     const { calls } = inventory(false, [
       { method: "GET", path: "/unifi/groups", body: [{ ...group, bindings: [existing] }] },
       { method: "POST", path: "/unifi/preview", body: { bindings: [], edges: [{ ...scope, read_id: "sample", before: "r2", after: "r3", changes: [], truncated: false }] } },
-      { method: "POST", path: "/unifi/bindings", body: [{ ...existing, ctag: "campus" }] },
+      { method: "POST", path: "/unifi/bindings", body: [{ ...existing, profile: "default" }] },
     ]);
     renderApp("/networks");
     expect(await screen.findByText("Previous name", {}, T)).toBeVisible();
     expect(screen.getByText(/Name conflicts/)).toBeVisible();
     await user.click(screen.getByRole("button", { name: group.name }));
     const editor = within(await screen.findByRole("region", { name: group.name }));
-    await user.type(editor.getByLabelText("Policy tag ($ctag)"), "campus");
+    await user.click(editor.getByRole("combobox", { name: "Profile" }));
+    await user.click(await screen.findByRole("option", { name: "Default" }));
     await user.click(editor.getByRole("button", { name: "Preview assignment" }));
     await waitFor(() => expect(editor.getByRole("button", { name: "Save assignment" })).toBeEnabled());
     await user.click(editor.getByRole("button", { name: "Save assignment" }));
     await waitFor(() => expect(saves(calls)).toHaveLength(1));
     expect(saves(calls)[0]!.query.get("read_id")).toBe("sample");
-    expect(saves(calls)[0]!.body).toMatchObject({ upsert: [{ id: "b1", profile: "kids", ctag: "campus", object: group.id }] });
+    expect(saves(calls)[0]!.body).toMatchObject({ upsert: [{ id: "b1", profile: "default", object: group.id }] });
     // What is saved is what was previewed.
     expect(calls.find((c) => c.path === "/unifi/preview")?.body).toEqual(saves(calls)[0]!.body);
   });
@@ -472,7 +473,7 @@ describe("Site-specific device details", () => {
     inventory(false, [{ path: "/unifi/devices", body: [{
       generation: "current", edge: scope.edge, id: "665f1c2ab7e4d90012ab3402", name: "Gateway A", model: "Test model", mac: client.uplink.switch_mac, type: "udm", connected: true,
       adoption: "pending", tags: [], is_gateway: true, ips: ["192.0.2.1"], last_seen: client.last_seen,
-      effective: [{ edge: scope.edge, assignment: "r2", ctags: [], ordinary: { refusal: "pending_adoption" }, named: { profiles: [], refusal: "pending_adoption" } }],
+      effective: [{ edge: scope.edge, assignment: "r2", ordinary: { refusal: "pending_adoption" }, named: { profiles: [], refusal: "pending_adoption" } }],
     }] }]);
     renderApp("/unifi-devices?edge=north");
     expect(await screen.findByText("Gateway · Test model · pending", {}, T)).toBeVisible();

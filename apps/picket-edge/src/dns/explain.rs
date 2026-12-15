@@ -137,7 +137,7 @@ pub async fn explain(edge: Arc<Edge>, args: Value) -> Result<Value, AdminError> 
     }
     let mac = device.mac.as_ref().map(super::assigned::MacText::new);
     let names: Vec<&str> = mac.iter().map(super::assigned::MacText::as_str).collect();
-    let tags: Vec<&str> = r.ctags().iter().map(String::as_str).collect();
+    let tags: [&str; 1] = [&profile.ctag];
     let who = Who {
         ip: src,
         names: &names,

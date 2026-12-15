@@ -72,7 +72,7 @@ describe("a profile's changes since a record (unit)", () => {
 
 describe("the record's page", () => {
   it("explains the recorded UniFi assignment without reselecting from current client rules", async () => {
-    const body = { ...recordDetail(2), assignment: "original-revision", ctags: [], network: "lab", selected: "group_profile", mac: "02:00:00:00:00:01" };
+    const body = { ...recordDetail(2), assignment: "original-revision", network: "lab", selected: "group_profile", mac: "02:00:00:00:00:01" };
     mockApi([{ path: `/logs/${recordId(2)}`, body }]);
     renderApp(`/queries/${recordId(2)}`);
     const why = await panel("DNS assignment at query time");
@@ -83,7 +83,7 @@ describe("the record's page", () => {
   });
 
   it("keeps a missing policy revision explicit on refusal", async () => {
-    const body = { ...recordDetail(2), assignment: null, ctags: [], refusal: "assignment_missing", decision: "refused", mac: null, network: null };
+    const body = { ...recordDetail(2), assignment: null, refusal: "assignment_missing", decision: "refused", mac: null, network: null };
     mockApi([{ path: `/logs/${recordId(2)}`, body }]);
     renderApp(`/queries/${recordId(2)}`);
     const why = await panel("DNS assignment at query time");

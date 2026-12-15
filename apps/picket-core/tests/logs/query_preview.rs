@@ -15,7 +15,7 @@ use picket_rules::matcher::{Outcome, host_mapping_rewrites};
 use reqwest::{Method, StatusCode};
 use serde_json::{Value, json};
 
-const RULES: &str = "|exact.preview.demo|\n||tree.preview.demo^\n@@||safe.tree.preview.demo^\n||cancelled.preview.demo^\n||cancelled.preview.demo^$badfilter\n192.0.2.9 mapped.preview.demo\n||typed.preview.demo^$dnstype=AAAA\n||tagged.preview.demo^$ctag=child\n||alias-target.preview.demo^\n||allowed.preview.demo^\n";
+const RULES: &str = "|exact.preview.demo|\n||tree.preview.demo^\n@@||safe.tree.preview.demo^\n||cancelled.preview.demo^\n||cancelled.preview.demo^$badfilter\n192.0.2.9 mapped.preview.demo\n||typed.preview.demo^$dnstype=AAAA\n||tagged.preview.demo^$ctag=picket_preview_profile\n||alias-target.preview.demo^\n||allowed.preview.demo^\n";
 
 async fn save(c: &Core, text: &str) {
     save_feed(c, "preview-feed", text).await;
@@ -340,10 +340,11 @@ async fn serving_proposed_historical_and_source_selection_are_explicit() {
         r["before"]["selection"],
         json!({"profile":"preview-profile","reason":"group_profile"})
     );
-    assert_eq!(r["before"]["outcome"], "block_response", "its group's tag: {r}");
+    assert_eq!(r["before"]["outcome"], "block_response", "its profile's tag: {r}");
+    // The tag is the profile's, however it was chosen.
     let r = preview(&c, body(&edge, "tagged.preview.demo")).await;
     assert_eq!(r["before"]["selection"]["reason"], "network_profile", "{r}");
-    assert_eq!(r["before"]["outcome"], "answer", "{r}");
+    assert_eq!(r["before"]["outcome"], "block_response", "{r}");
     c.stop.cancel();
 }
 
@@ -798,7 +799,7 @@ async fn explanation_caps_preserve_decisions_and_proposed_reads_stop_at_the_work
         b
     };
     let rules = (0..140)
-        .map(|i| format!("||cap.preview.demo^$ctag=child|tag{i}\n"))
+        .map(|i| format!("||cap.preview.demo^$ctag=picket_preview_profile|tag{i}\n"))
         .collect::<String>();
     save(&c, &rules).await;
     let r = preview(&c, child("cap.preview.demo")).await;

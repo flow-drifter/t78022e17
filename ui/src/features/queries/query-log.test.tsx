@@ -1006,7 +1006,7 @@ describe("a record (GET logs/{id})", () => {
     expect(gets(calls, "/bundles/b1/explain")).toHaveLength(0);
     await user.click(within(today).getByRole("button", { name: "Check b1 now" }));
     expect(await within(today).findByText("With today's lists, no rule of the bundle b1 matches this name.", undefined, T)).toBeInTheDocument();
-    expect(Object.fromEntries(gets(calls, "/bundles/b1/explain")[0]!.query)).toEqual({ name: "ads.example", qtype: "A", source_addr: "192.0.2.10" });
+    expect(Object.fromEntries(gets(calls, "/bundles/b1/explain")[0]!.query)).toEqual({ name: "ads.example", qtype: "A", source_addr: "192.0.2.10", tags: "picket_p1" });
     // The record above still says it was blocked.
     expect(screen.getByText(/so the query was blocked/)).toBeInTheDocument();
     outcome = "block";

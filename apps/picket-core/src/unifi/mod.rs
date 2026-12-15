@@ -153,7 +153,6 @@ pub struct Binding {
     pub object: String,
     pub profile: String,
     pub additional: bool,
-    pub ctag: Option<String>,
     pub name_at_bind: String,
     pub created_at: String,
     pub updated_at: String,
@@ -442,26 +441,24 @@ pub fn build(
             }
         })
         .collect();
-    let mapped = |kind: BindingKind| -> BTreeMap<&str, (&str, Option<&str>)> {
+    let mapped = |kind: BindingKind| -> BTreeMap<&str, &str> {
         mine.iter()
             .filter(|b| b.kind == kind)
-            .map(|b| (b.object.as_str(), (b.profile.as_str(), b.ctag.as_deref())))
+            .map(|b| (b.object.as_str(), b.profile.as_str()))
             .collect()
     };
     let (groups, tags) = (mapped(BindingKind::ClientGroup), mapped(BindingKind::DeviceTag));
     // Membership as the groups list it (offline members too). A stored read's two sides agree
     // (`Inventory::check`), so a client's own list adds nothing.
-    type Mapped = BTreeMap<String, (BTreeSet<String>, BTreeSet<String>)>;
-    fn add(mac: &str, (profile, ctag): (&str, Option<&str>), into: &mut Mapped) {
-        let e = into.entry(mac.to_owned()).or_default();
-        e.0.insert(profile.to_owned());
-        e.1.extend(ctag.map(str::to_owned));
+    type Mapped = BTreeMap<String, BTreeSet<String>>;
+    fn add(mac: &str, profile: &str, into: &mut Mapped) {
+        into.entry(mac.to_owned()).or_default().insert(profile.to_owned());
     }
     let mut by_client = Mapped::new();
     for g in &inv.groups {
         if let Some(m) = groups.get(g.id.as_str()) {
             for mac in &g.members {
-                add(mac, *m, &mut by_client);
+                add(mac, m, &mut by_client);
             }
         }
     }
@@ -469,7 +466,7 @@ pub fn build(
     for t in &inv.tags {
         if let Some(m) = tags.get(t.id.as_str()) {
             for mac in &t.members {
-                add(mac, *m, &mut by_device);
+                add(mac, m, &mut by_device);
             }
         }
     }
@@ -477,7 +474,7 @@ pub fn build(
         .devices
         .iter()
         .map(|d| {
-            let (profiles, ctags) = by_device.get(&d.mac).cloned().unwrap_or_default();
+            let profiles = by_device.get(&d.mac).cloned().unwrap_or_default();
             DeviceAssignment {
                 mac: d.mac.clone(),
                 adoption: if snapshot.adoption {
@@ -487,7 +484,6 @@ pub fn build(
                 },
                 is_gateway: d.is_gateway,
                 profiles: profiles.into_iter().collect(),
-                ctags: ctags.into_iter().collect(),
             }
         })
         .collect();
@@ -500,10 +496,9 @@ pub fn build(
         networks,
         clients: by_client
             .into_iter()
-            .map(|(mac, (profiles, ctags))| ClientAssignment {
+            .map(|(mac, profiles)| ClientAssignment {
                 mac,
                 profiles: profiles.into_iter().collect(),
-                ctags: ctags.into_iter().collect(),
             })
             .collect(),
         devices,

@@ -139,9 +139,11 @@ pub struct Schema {
 /// Version 49: every edge is a UniFi gateway (#769): `clients` and `edges.platform` are gone.
 /// Version 50: an alert records that it was resolved by hand (`alerts.resolved_by_hand`), so it
 /// can be reopened.
+/// Version 51: `$ctag` follows from the profile, so `unifi_bindings.ctag` and
+/// `alert_device_context.ctags` are gone.
 pub const CORE: Schema = Schema {
     name: "core.db",
-    version: 50,
+    version: 51,
     sql: CORE_SQL,
 };
 
@@ -2233,7 +2235,6 @@ CREATE TABLE unifi_bindings (
     object_id TEXT NOT NULL,
     profile_id TEXT NOT NULL,
     additional INTEGER NOT NULL DEFAULT 0,
-    ctag TEXT,
     name_at_bind TEXT NOT NULL,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
@@ -2498,7 +2499,6 @@ CREATE TABLE alert_device_context (
     profile_id TEXT,
     selected TEXT,
     refusal TEXT,
-    ctags TEXT,
     identity TEXT NOT NULL,
     location TEXT NOT NULL,
     name TEXT,

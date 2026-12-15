@@ -766,7 +766,7 @@ async fn session(
 
 /// Takes a test config's `lan` out: the profile the simulated LAN's clients get
 /// (`picket_edge::testkit`), or `{"profile", "additional": […], "clients": {"127.0.0.2":
-/// {"profiles": […], "ctags": […]}}}`. The config gets a controller, and a lease on the assignment this
+/// {"profiles": […]}}}`. The config gets a controller, and a lease on the assignment this
 /// returns with its id.
 pub fn lan_assignment(v: &mut serde_json::Value) -> Option<(String, Vec<u8>)> {
     static NOW: std::sync::OnceLock<i64> = std::sync::OnceLock::new();
@@ -779,7 +779,6 @@ pub fn lan_assignment(v: &mut serde_json::Value) -> Option<(String, Vec<u8>)> {
         a.clients.push(picket_api::unifi::ClientAssignment {
             mac: picket_edge::neighbours::format_mac(&picket_edge::testkit::mac(ip.parse().unwrap())),
             profiles: texts(&c["profiles"]),
-            ctags: texts(&c["ctags"]),
         });
     }
     let bytes = serde_json::to_vec(&a).unwrap();

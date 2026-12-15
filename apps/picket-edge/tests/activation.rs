@@ -7937,9 +7937,8 @@ struct ObjectCoverage {
     /// Those blocking a CNAMED query although no bundle of the profile's ladder writes a rule for
     /// the queried name: the response stage decided it, on the alias the answer goes through.
     cname_blocked: usize,
-    /// Those where one name answers two ways to two clients of one profile that differ only in
-    /// which one `$client` names, and those where they differ only in the `kids` tag: with
-    /// the same profile and bundles, only a `$client` or a `$ctag` rule can do that.
+    /// Those where one name answers two ways to two clients of one profile, which only a `$client`
+    /// rule can do, and those where an answer turns on a `$ctag` rule.
     client_named: usize,
     client_tagged: usize,
     /// Publications with a bundle in union mode.
@@ -7987,9 +7986,8 @@ impl ObjectCoverage {
         self.provider_scoped += usize::from(rev.attaches() && rev.scoped());
         self.cname_blocked += usize::from(objects::cname_stage_block(rev, reference, queries));
         self.verdict_blocked += usize::from(objects::verdict_set_blocked(rev, reference, queries));
-        let (by_name, by_tag) = objects::client_differs(reference, queries);
-        self.client_named += usize::from(by_name);
-        self.client_tagged += usize::from(by_tag);
+        self.client_named += usize::from(objects::client_differs(reference, queries));
+        self.client_tagged += usize::from(objects::tag_decides(rev, queries));
     }
 
     /// A publication the assertion held queries at, against `revisions`. `union_held` counts the
@@ -8292,7 +8290,7 @@ async fn object_transitions_under_random_headroom_never_block_what_every_revisio
 /// `a` of `default`'s running block list writes a rule for it only in the target. Every query
 /// is held, as the lists allow it; whether `a` is what the lists keep from blocking it follows
 /// the naming client (the most specific entry holding the address, with or without a profile,
-/// supplies `$client` names and `$ctag` tags, whichever entry supplies the profile) and the
+/// supplies the `$client` name), their profile's `$ctag` and the
 /// ladder's first terminal decision (an earlier rewrite answers before `a` is reached).
 #[test]
 fn transitional_candidates_follow_the_naming_client_and_the_ladders_first_decision() {
@@ -8370,9 +8368,10 @@ fn transitional_candidates_follow_the_naming_client_and_the_ladders_first_decisi
     let named = objects::CLIENT_NAMED;
     let excepted = [filler("a"), block.clone(), format!("@@||{n}^$client='{named}'")];
     assert_eq!(candidates(&[], &excepted), [false, true, true, true]);
-    // A target block for the tag: the third alone carries `kids`.
-    let tagged = [filler("a"), format!("||{n}^$ctag=kids")];
-    assert_eq!(candidates(&[], &tagged), [false, false, true, false]);
+    // A target block for a profile's tag: all of them are on `default`, none on `kids`.
+    let tagged = |profile: &str| [filler("a"), format!("||{n}^$ctag=picket_{profile}")];
+    assert_eq!(candidates(&[], &tagged("default")), [true; 4]);
+    assert_eq!(candidates(&[], &tagged("kids")), [false; 4]);
     // An earlier rewrite in the running ladder answers before `a`: no candidate, and with it
     // gone, every client is one.
     let plain = [filler("a"), block.clone()];

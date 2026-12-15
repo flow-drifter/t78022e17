@@ -72,9 +72,9 @@ function Today({ r }: { r: LogDetail }) {
   const matched = inAnswer && reason.value ? reason.value.replace(/\.$/, "") : null;
   const name = matched ?? r.qname.replace(/\.$/, "");
   const subject = matched && isIpAddress(matched) ? "this address" : "this name";
-  // Rules can ask for the source address, the MAC and the tags the record was answered with.
+  // Rules can ask for the source address, the MAC and the profile the record was answered with.
   const m = useMutation({
-    mutationFn: (id: string) => fetchExplain(id, name, r.qtype, undefined, { sourceAddr: r.source_addr, client: r.mac ?? undefined, tags: r.ctags.join(",") }),
+    mutationFn: (id: string) => fetchExplain(id, name, r.qtype, undefined, { sourceAddr: r.source_addr, client: r.mac ?? undefined, tags: r.ctag ?? undefined }),
   });
   return (
     <Panel
@@ -121,7 +121,6 @@ function Today({ r }: { r: LogDetail }) {
                   ))}
                 </ul>
               )}
-              {!r.ctags_complete && <Explain>The record doesn&apos;t hold all of this device&apos;s policy tags, so a rule for a tag (<SafeText mono>$ctag</SafeText>) may apply differently.</Explain>}
               <Explain>
                 This reads the feeds as they stand now. Edges use it once the bundle is built, published and applied; see{" "}
                 <Link to="/bundles/$bundleId" params={{ bundleId: bundle }} className="underline underline-offset-2">

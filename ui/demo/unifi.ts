@@ -69,20 +69,20 @@ export function seedUniFi(devices: SeenDevice[], now: number, consoleIcon?: stri
   networks.push({ ...atCabin, id: ids.cabinLan, name: "Cabin LAN", vlan: 1, enabled: true, bindings: [] });
   groups.push({ ...atCabin, kind: "device_tag", id: ids.cabinTag, name: "Gateway", members: [], bindings: [] });
   const bindings: BindingView[] = [];
-  function bind(object: string, profile: string, additional = false, ctag?: string) {
+  function bind(object: string, profile: string, additional = false) {
     const row = [...networks, ...groups].find(r => r.id === object)!;
     bindings.push({
       id: "binding-" + bindings.length, edge: row.edge, object, name: row.name, name_at_bind: row.name ?? object,
-      kind: "kind" in row ? row.kind : "network", profile, ctag, additional, state: "active",
+      kind: "kind" in row ? row.kind : "network", profile, additional, state: "active",
       created_at: iso(now), updated_at: iso(now), misleading_name: false, renamed: false,
     });
   }
   bind(ids.main, "default");
   bind(ids.main, "guests", true);
   bind(ids.guests, "guests");
-  bind(ids.family, "kids", false, "family");
+  bind(ids.family, "kids");
   bind(ids.work, "guests");
-  bind(ids.infra, "default", false, "infrastructure");
+  bind(ids.infra, "default");
 
   bind(ids.cabinLan, "default");
   bind(ids.cabinTag, "default");
@@ -143,7 +143,7 @@ function groupAccess(profiles: string[], networkProfile?: string): EffectiveView
 function access(d: Station, bindings: BindingView[], revision: string, edge = home): EffectiveView {
   const member = bindings.filter(b => b.state === "active" && memberships(d).includes(b.object));
   const profiles = [...new Set(member.map(b => b.profile))];
-  const base = { edge, assignment: revision, ctags: member.flatMap(b => b.ctag ? [b.ctag] : []) };
+  const base = { edge, assignment: revision };
   const blocked = (refusal: string) => ({ ...base, ordinary: { refusal }, named: { profiles: [], refusal } });
   if ("tags" in d) {
     if (d.adoption === "pending") return blocked("pending_adoption");
@@ -171,7 +171,7 @@ export function captureQueries(s: DemoState) {
     const link: ClientView["uplink"] = earlier ? desk : d.uplink;
     const policy = access(d, u.bindings, earlier ? "home-41" : assignment(u));
     const facts = { mac: d.mac, device_key: "mac:" + d.mac, assignment: policy.assignment, network: d.network_id,
-      ctags: policy.ctags, selected: policy.ordinary.selected };
+      selected: policy.ordinary.selected };
     Object.assign(r, facts);
     const neighbours = u.stations.filter(other => other !== d && link?.port != null &&
       other.uplink?.port === link.port && other.uplink.switch_mac === link.switch_mac)

@@ -217,6 +217,8 @@ pub struct SyncAttachment {
 #[derive(Debug)]
 pub struct ProfileRt {
     pub id: Arc<str>,
+    /// `$ctag` for the queries it answers ([`picket_api::unifi::profile_ctag`]).
+    pub ctag: Box<str>,
     pub cfg: Profile,
     pub zones: ZoneTrie,
     /// The profile's upstream group.
@@ -492,6 +494,7 @@ impl DnsRuntime {
                 id.clone(),
                 Arc::new(ProfileRt {
                     id: id.as_str().into(),
+                    ctag: picket_api::unifi::profile_ctag(id).into(),
                     cfg: sane_profile(p),
                     zones,
                     group: p.upstream_group.as_str().into(),

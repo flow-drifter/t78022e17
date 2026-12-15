@@ -640,7 +640,6 @@ fn the_profile_choice_allocates_nothing_after_decoding() {
         clients: vec![ClientAssignment {
             mac: "02:00:00:00:00:01".into(),
             profiles: vec!["kids".into()],
-            ctags: vec!["kid".into(), "school".into()],
         }],
         devices: vec![],
     };

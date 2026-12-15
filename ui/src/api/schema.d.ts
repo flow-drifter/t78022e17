@@ -683,10 +683,6 @@ export type BindingBody = {
      */
     additional?: boolean;
     /**
-     * Groups and tags only: the `$ctag` value its members carry, 1 to 64 of `a-z0-9_-`.
-     */
-    ctag?: string | null;
-    /**
      * The edge that owns it; the object is of its controller.
      */
     edge: string;
@@ -741,10 +737,6 @@ export type BindingView = {
      */
     additional: boolean;
     created_at: string;
-    /**
-     * The `$ctag` value its clients or devices carry (groups and tags only).
-     */
-    ctag?: string | null;
     /**
      * The edge that owns it; the object is of its controller.
      */
@@ -1865,7 +1857,6 @@ export type DeviceContext = {
      */
     at: string;
     confidence: Confidence;
-    ctags: Array<string>;
     /**
      * A UniFi device rather than a client; null when unknown.
      */
@@ -1874,9 +1865,7 @@ export type DeviceContext = {
     edge: string;
     essid?: string | null;
     /**
-     * `address_reused`, `clock_ambiguous`, `disconnected`, `neighbours_truncated`, and
-     * `ctags_truncated` (the record kept 16 tags, which may be cut, and the assignment it names
-     * no longer gives them exactly: `ctags` is not the complete set).
+     * `address_reused`, `clock_ambiguous`, `disconnected`, `neighbours_truncated`.
      */
     flags: Array<string>;
     /**
@@ -2906,10 +2895,6 @@ export type EffectiveView = {
      * The assignment it was worked out from.
      */
     assignment: string;
-    /**
-     * Its `$ctag` values.
-     */
-    ctags: Array<string>;
     edge: string;
     named: NamedView;
     ordinary: OrdinaryView;
@@ -3132,14 +3117,9 @@ export type EvidenceRecord = {
      */
     cold_unchecked: Array<string>;
     /**
-     * The `$ctag` values the applied assignment gave the device, sorted.
+     * The `$ctag` value rules saw: the profile's. Null without a profile.
      */
-    ctags: Array<string>;
-    /**
-     * False when `ctags` may not be all of them: the record kept 16, the most it keeps, and
-     * (in a record's detail) the assignment it names can no longer give them exactly.
-     */
-    ctags_complete: boolean;
+    ctag?: string | null;
     /**
      * `allow`, `block`, `rewrite`, `refused` or `servfail`.
      */
@@ -5087,14 +5067,9 @@ export type LogDetail = {
      */
     context: RecordContext;
     /**
-     * The `$ctag` values the applied assignment gave the device, sorted.
+     * The `$ctag` value rules saw: the profile's. Null without a profile.
      */
-    ctags: Array<string>;
-    /**
-     * False when `ctags` may not be all of them: the record kept 16, the most it keeps, and
-     * (in a record's detail) the assignment it names can no longer give them exactly.
-     */
-    ctags_complete: boolean;
+    ctag?: string | null;
     /**
      * `allow`, `block`, `rewrite`, `refused` or `servfail`.
      */
@@ -5233,14 +5208,9 @@ export type LogRecord = {
      */
     cold_unchecked: Array<string>;
     /**
-     * The `$ctag` values the applied assignment gave the device, sorted.
+     * The `$ctag` value rules saw: the profile's. Null without a profile.
      */
-    ctags: Array<string>;
-    /**
-     * False when `ctags` may not be all of them: the record kept 16, the most it keeps, and
-     * (in a record's detail) the assignment it names can no longer give them exactly.
-     */
-    ctags_complete: boolean;
+    ctag?: string | null;
     /**
      * `allow`, `block`, `rewrite`, `refused` or `servfail`.
      */
@@ -18266,7 +18236,7 @@ export type SaveUnifiBindingsErrors = {
      */
     409: Error;
     /**
-     * `invalid`: an unknown edge, profile or binding id, `additional` on a group or tag, a `ctag` on a network or out of format, an `id` of another object's binding or given twice, or changes of no edge or several. Nothing changed.
+     * `invalid`: an unknown edge, profile or binding id, `additional` on a group or tag, an `id` of another object's binding or given twice, or changes of no edge or several. Nothing changed.
      */
     422: Error;
     /**

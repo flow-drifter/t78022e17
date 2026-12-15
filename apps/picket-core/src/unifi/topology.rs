@@ -604,7 +604,6 @@ pub struct DeviceContext {
     pub profile: Option<String>,
     pub selected: Option<String>,
     pub refusal: Option<String>,
-    pub ctags: Vec<String>,
     pub identity: Identity,
     pub location: Location,
     pub confidence: Confidence,
@@ -637,9 +636,7 @@ pub struct DeviceContext {
     /// reasons), `not_observed` (no read covers it), `no_assignment` (the record names no
     /// assignment), `assignment_unknown` (core no longer keeps the one it names), `no_identity`.
     pub gap: Option<String>,
-    /// `address_reused`, `clock_ambiguous`, `disconnected`, `neighbours_truncated`, and
-    /// `ctags_truncated` (the record kept 16 tags, which may be cut, and the assignment it names
-    /// no longer gives them exactly: `ctags` is not the complete set).
+    /// `address_reused`, `clock_ambiguous`, `disconnected`, `neighbours_truncated`.
     pub flags: Vec<String>,
     /// When core worked it out.
     pub resolved_at: String,
@@ -660,31 +657,12 @@ pub struct Facts {
     pub profile: Option<String>,
     pub selected: Option<String>,
     pub refusal: Option<String>,
-    pub ctags: Vec<String>,
-    /// False when `ctags` may be cut (the record kept [`crate::logs::ingest::MAX_RECORD_CTAGS`])
-    /// and the assignment it names can't give them exactly: the context flags
-    /// `ctags_truncated`.
-    pub ctags_complete: bool,
 }
 
 impl Facts {
-    /// Record `r`'s facts with its exact `$ctag` values ([`crate::logs::replay::exact_ctags`]),
-    /// else those it kept, marked incomplete.
-    pub fn exact(c: &Connection, r: &Rec) -> rusqlite::Result<Self> {
-        let mut f = Self::of(r);
-        if !f.ctags_complete
-            && let Some(t) = crate::logs::replay::exact_ctags(c, r)?
-        {
-            f.ctags = t;
-            f.ctags_complete = true;
-        }
-        Ok(f)
-    }
-
-    /// Record `r`'s facts as it keeps them: tags it may have cut are marked incomplete.
+    /// Record `r`'s facts.
     pub fn of(r: &Rec) -> Self {
         let hour = crate::util::parse_ts(&r.ts);
-        let ctags = crate::logs::replay::recorded_ctags(r);
         Self {
             edge: r.edge.clone(),
             at: r.ts.clone(),
@@ -698,8 +676,6 @@ impl Facts {
             profile: r.profile.clone(),
             selected: r.selected.clone(),
             refusal: r.refusal.clone(),
-            ctags_complete: ctags.len() < crate::logs::ingest::MAX_RECORD_CTAGS,
-            ctags,
         }
     }
 
@@ -788,14 +764,10 @@ pub fn context_at(c: &Connection, f: &Facts, now: &str) -> rusqlite::Result<Devi
         profile: f.profile.clone(),
         selected: f.selected.clone(),
         refusal: f.refusal.clone(),
-        ctags: f.ctags.clone(),
         resolved_at: now.to_owned(),
         ..Default::default()
     };
     let mut flags = BTreeSet::new();
-    if !f.ctags_complete {
-        flags.insert("ctags_truncated");
-    }
     let key_mac = f
         .device_key
         .as_deref()
@@ -1126,12 +1098,12 @@ fn save(c: &Connection, alert_id: i64, f: &Facts, ctx: &DeviceContext) -> rusqli
         (ctx.confidence != Confidence::Observed && ctx.site.is_some()).then_some(f.at_ms + ENRICH_MS);
     c.prepare_cached(
         "INSERT OR REPLACE INTO alert_device_context(alert_id, edge_id, site_id, at, at_ms, record_id, source_addr,
-            mac, device_key, network_id, assignment_id, profile_id, selected, refusal, ctags, identity, location,
+            mac, device_key, network_id, assignment_id, profile_id, selected, refusal, identity, location,
             name, device, wired, switch_mac, port, ap_mac, essid, located_at_ms, gap_reason, flags,
             enrich_until_ms, resolved_at, generation, port_name, membership, membership_at_ms, icon,
             record_network_id)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20,
-            ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30, ?31, ?32, ?33, ?34, ?35)",
+            ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30, ?31, ?32, ?33, ?34)",
     )?
     .execute(params![
         alert_id,
@@ -1148,7 +1120,6 @@ fn save(c: &Connection, alert_id: i64, f: &Facts, ctx: &DeviceContext) -> rusqli
         ctx.profile,
         ctx.selected,
         ctx.refusal,
-        join_list(&ctx.ctags),
         identity_str(ctx.identity),
         location_str(ctx.location),
         ctx.name,
@@ -1199,7 +1170,7 @@ fn save(c: &Connection, alert_id: i64, f: &Facts, ctx: &DeviceContext) -> rusqli
 /// at or before `r`'s time: records can arrive out of order, and the alert shows its earliest.
 /// A record without evidence of its device or place gets none.
 pub fn capture_in(c: &Connection, alert_id: i64, r: &Rec, now: &str) -> rusqlite::Result<()> {
-    let f = Facts::exact(c, r)?;
+    let f = Facts::of(r);
     if !f.recorded() {
         return Ok(());
     }
@@ -1218,18 +1189,18 @@ pub fn load(c: &Connection, alert_id: i64) -> rusqlite::Result<Option<DeviceCont
     let ctx = c
         .prepare_cached(
             "SELECT edge_id, site_id, at, record_id, source_addr, mac, device_key, network_id, assignment_id,
-                profile_id, selected, refusal, ctags, identity, location, name, device, wired, switch_mac, port,
+                profile_id, selected, refusal, identity, location, name, device, wired, switch_mac, port,
                 ap_mac, essid, located_at_ms, gap_reason, flags, resolved_at, generation, port_name, membership,
                 membership_at_ms, icon
              FROM alert_device_context WHERE alert_id = ?1",
         )?
         .query_row([alert_id], |r| {
-            let identity = match r.get::<_, String>(13)?.as_str() {
+            let identity = match r.get::<_, String>(12)?.as_str() {
                 "observed" => Identity::Observed,
                 "inferred" => Identity::Inferred,
                 _ => Identity::Unknown,
             };
-            let location = match r.get::<_, String>(14)?.as_str() {
+            let location = match r.get::<_, String>(13)?.as_str() {
                 "observed" => Location::Observed,
                 "stale" => Location::Stale,
                 _ => Location::Unknown,
@@ -1247,26 +1218,25 @@ pub fn load(c: &Connection, alert_id: i64) -> rusqlite::Result<Option<DeviceCont
                 profile: r.get(9)?,
                 selected: r.get(10)?,
                 refusal: r.get(11)?,
-                ctags: split_list(r.get(12)?),
                 identity,
                 location,
                 confidence: confidence(identity, location),
-                name: r.get(15)?,
-                device: r.get::<_, Option<i64>>(16)?.map(|d| d != 0),
-                wired: r.get::<_, Option<i64>>(17)?.map(|w| w != 0),
-                switch_mac: r.get(18)?,
-                port: r.get::<_, Option<i64>>(19)?.and_then(|p| u16::try_from(p).ok()),
-                ap_mac: r.get(20)?,
-                essid: r.get(21)?,
-                located_at: r.get::<_, Option<i64>>(22)?.map(ts_ms),
-                gap: r.get(23)?,
-                flags: split_list(r.get(24)?),
-                resolved_at: r.get(25)?,
-                generation: r.get(26)?,
-                port_name: r.get(27)?,
-                membership: split_list(r.get(28)?),
-                membership_at: r.get::<_, Option<i64>>(29)?.map(ts_ms),
-                icon: r.get(30)?,
+                name: r.get(14)?,
+                device: r.get::<_, Option<i64>>(15)?.map(|d| d != 0),
+                wired: r.get::<_, Option<i64>>(16)?.map(|w| w != 0),
+                switch_mac: r.get(17)?,
+                port: r.get::<_, Option<i64>>(18)?.and_then(|p| u16::try_from(p).ok()),
+                ap_mac: r.get(19)?,
+                essid: r.get(20)?,
+                located_at: r.get::<_, Option<i64>>(21)?.map(ts_ms),
+                gap: r.get(22)?,
+                flags: split_list(r.get(23)?),
+                resolved_at: r.get(24)?,
+                generation: r.get(25)?,
+                port_name: r.get(26)?,
+                membership: split_list(r.get(27)?),
+                membership_at: r.get::<_, Option<i64>>(28)?.map(ts_ms),
+                icon: r.get(29)?,
                 ..Default::default()
             })
         })
@@ -1313,7 +1283,7 @@ pub fn enrich_in(c: &Connection, generation: &str, site: &str, now_ms: i64) -> r
     let rows: Vec<(i64, Facts, i64)> = c
         .prepare_cached(
             "SELECT alert_id, edge_id, at, at_ms, record_id, source_addr, mac, device_key, record_network_id,
-                assignment_id, profile_id, selected, refusal, ctags, enrich_attempts
+                assignment_id, profile_id, selected, refusal, enrich_attempts
              FROM alert_device_context WHERE generation = ?1 AND site_id = ?2 AND enrich_until_ms IS NOT NULL
              ORDER BY enrich_attempts, at_ms, alert_id LIMIT ?3",
         )?
@@ -1333,18 +1303,14 @@ pub fn enrich_in(c: &Connection, generation: &str, site: &str, now_ms: i64) -> r
                     profile: r.get(10)?,
                     selected: r.get(11)?,
                     refusal: r.get(12)?,
-                    ctags: split_list(r.get(13)?),
-                    ctags_complete: true,
                 },
-                r.get(14)?,
+                r.get(13)?,
             ))
         })?
         .collect::<rusqlite::Result<_>>()?;
     let mut n = 0;
     for (id, mut f, attempts) in rows {
         let Some(old) = load(c, id)? else { continue };
-        // The tags were resolved at capture: still incomplete when it said so.
-        f.ctags_complete = !old.flags.iter().any(|x| x == "ctags_truncated");
         // Only the record's own MAC is evidence. Late snapshots can invalidate an inference.
         if old.identity != Identity::Observed {
             f.mac = None;

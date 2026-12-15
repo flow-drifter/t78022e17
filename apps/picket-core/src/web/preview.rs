@@ -906,15 +906,6 @@ fn evaluate(
         }
         Some((_, a)) => placed.map(|source| picket_api::unifi::select(a, source, b.profile.as_deref())),
     };
-    let tags = assigned
-        .as_ref()
-        .zip(mac)
-        .and_then(|((_, a), m)| {
-            a.device(m)
-                .map(|d| d.ctags.clone())
-                .or_else(|| a.client(m).map(|c| c.ctags.clone()))
-        })
-        .unwrap_or_default();
     let mut ev = Evaluator::new(
         c,
         entries,
@@ -925,9 +916,12 @@ fn evaluate(
         replay::ClientCtx {
             ip,
             names: mac.map(str::to_owned).into_iter().collect(),
-            tags,
+            tags: choice
+                .iter()
+                .flatten()
+                .map(|c| picket_api::unifi::profile_ctag(&c.profile))
+                .collect(),
             identity_known: true,
-            tags_known: true,
         },
     );
     if is_proposed {
@@ -1427,7 +1421,6 @@ mod tests {
             names: vec![],
             tags: vec![],
             identity_known: true,
-            tags_known: true,
         };
         let mut ev = Evaluator::new(&c, &entries, &caches, &model, BTreeMap::new(), true, ctx);
         let profile = picket_api::edge_config::Profile {

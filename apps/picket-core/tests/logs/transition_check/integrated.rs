@@ -11,7 +11,12 @@ const MAC2: &str = "aa:00:00:00:00:02";
 async fn integrated_window_replays_each_records_own_choice_and_tags() {
     let s = Setup::new(None).await;
     manual_feed(&s.c, "f-tag", json!({"category": "security"})).await;
-    save(&s.c, "f-tag", "||kids.example^$ctag=kids\n").await;
+    save(
+        &s.c,
+        "f-tag",
+        &format!("||kids.example^$client='{MAC1}'\n||tagged.example^$ctag=picket_p_int\n"),
+    )
+    .await;
     put_entity(
         &s.c,
         "bundles",
@@ -50,7 +55,7 @@ async fn integrated_window_replays_each_records_own_choice_and_tags() {
     let aid = "4444444444444444";
     let versions = json!({"config": short(&cfg_o), "bundles": {}});
     let assignment = "c".repeat(64);
-    let rec = |seq: u64, qname: &str, decision: &str, reason: Value, mac: Option<&str>, ctags: &[&str]| {
+    let rec = |seq: u64, qname: &str, decision: &str, reason: Value, mac: Option<&str>| {
         let mut r = q_with(&s, "boot-1", seq, t0, "p-int", qname, decision, reason, Some(aid));
         r["versions"] = versions.clone();
         r["selected"] = json!("group_profile");
@@ -60,7 +65,6 @@ async fn integrated_window_replays_each_records_own_choice_and_tags() {
                 r["mac"] = json!(m);
                 r["network"] = json!("lan");
                 r["device_key"] = json!(format!("mac:{m}"));
-                r["ctags"] = json!(ctags);
             }
             // A transition record with no verified identity.
             None => r["t"] = json!("transition"),
@@ -69,20 +73,21 @@ async fn integrated_window_replays_each_records_own_choice_and_tags() {
     };
     let tag_block =
         json!({"step": 3, "bundle": "b-tag", "key": "kids.example", "kind": "subs", "stage": "query"});
-    let mut check = rec(25, "kids.example", "block", tag_block.clone(), None, &[]);
+    let mut tagged = tag_block.clone();
+    tagged["key"] = json!("tagged.example");
+    let mut check = rec(25, "tagged.example", "block", tagged, None);
     check["device_key"] = json!(format!("mac:{MAC1}"));
-    check["ctags"] = json!(["kids"]);
     s.post(vec![
         ev("boot-1", 20, t0, "activation_started", json!({"attempt_id": aid, "previous_object": obj_o, "target_object": obj_t, "seq_start": 20})),
-        // Blocked for its `kids` tag: both revisions block it too.
-        rec(21, "kids.example", "block", tag_block, Some(MAC1), &["kids"]),
-        // Untagged: both revisions allow it.
-        rec(22, "kids.example", "allow", Value::Null, Some(MAC2), &[]),
+        // Blocked for its MAC: both revisions block it too.
+        rec(21, "kids.example", "block", tag_block, Some(MAC1)),
+        // Another client: both revisions allow it.
+        rec(22, "kids.example", "allow", Value::Null, Some(MAC2)),
         // Transition-only: who asked decides, and the record doesn't say.
-        rec(23, "kids.example", "allow", Value::Null, None, &[]),
+        rec(23, "kids.example", "allow", Value::Null, None),
         // Transition-only, no rule on who asked: a false allow.
-        rec(24, "ads.example", "allow", Value::Null, None, &[]),
-        // The temporary check carries exactly the key and tags the edge applied.
+        rec(24, "ads.example", "allow", Value::Null, None),
+        // Transition-only and blocked for its profile's tag, which the record does say.
         check,
         ev("boot-1", 26, t0, "activation_completed", json!({"attempt_id": aid, "previous_object": obj_o, "target_object": obj_t, "seq_start": 20, "seq_end": 26})),
     ])

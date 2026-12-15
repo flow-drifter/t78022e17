@@ -130,7 +130,6 @@ function DeviceEditor({ d, names, title, close, peers, selectPeer }: Readonly<{
         ["Last seen", lastSeen(d)],
         ["Last reported location", <SafeText key="location">{location || "Unknown"}</SafeText>],
         ["Offered assignment", <SafeText key="assignment" mono>{d.policy.assignment}</SafeText>],
-        ["Policy tags ($ctag)", <SafeText key="ctags">{d.policy.ctags.join(", ") || "None"}</SafeText>],
       ]} />
       {!!others.length && <div className="mt-3 border-t pt-3 text-small">
         <h3 className="font-medium">Also reported on this port</h3>

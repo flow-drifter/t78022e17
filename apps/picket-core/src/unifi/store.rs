@@ -214,7 +214,8 @@ fn snapshots(c: &Connection) -> rusqlite::Result<Vec<SnapshotRow>> {
     .collect()
 }
 
-const BINDING_COLUMNS: &str = "id, edge_id, kind, object_id, profile_id, additional, ctag, name_at_bind, created_at, updated_at, generation";
+const BINDING_COLUMNS: &str =
+    "id, edge_id, kind, object_id, profile_id, additional, name_at_bind, created_at, updated_at, generation";
 
 fn binding_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Binding> {
     Ok(Binding {
@@ -224,11 +225,10 @@ fn binding_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Binding> {
         object: r.get(3)?,
         profile: r.get(4)?,
         additional: r.get(5)?,
-        ctag: r.get(6)?,
-        name_at_bind: r.get(7)?,
-        created_at: r.get(8)?,
-        updated_at: r.get(9)?,
-        generation: r.get(10)?,
+        name_at_bind: r.get(6)?,
+        created_at: r.get(7)?,
+        updated_at: r.get(8)?,
+        generation: r.get(9)?,
     })
 }
 
@@ -253,7 +253,7 @@ pub fn binding(c: &Connection, id: &str) -> rusqlite::Result<Option<Binding>> {
 pub fn insert_binding(c: &Connection, b: &Binding) -> rusqlite::Result<()> {
     c.execute(
         &format!(
-            "INSERT INTO unifi_bindings({BINDING_COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)"
+            "INSERT INTO unifi_bindings({BINDING_COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)"
         ),
         params![
             b.id,
@@ -262,7 +262,6 @@ pub fn insert_binding(c: &Connection, b: &Binding) -> rusqlite::Result<()> {
             b.object,
             b.profile,
             b.additional,
-            b.ctag,
             b.name_at_bind,
             b.created_at,
             b.updated_at,
@@ -274,8 +273,8 @@ pub fn insert_binding(c: &Connection, b: &Binding) -> rusqlite::Result<()> {
 
 pub fn update_binding(c: &Connection, b: &Binding) -> rusqlite::Result<()> {
     c.execute(
-        "UPDATE unifi_bindings SET profile_id = ?2, ctag = ?3, updated_at = ?4, generation = ?5 WHERE id = ?1",
-        params![b.id, b.profile, b.ctag, b.updated_at, b.generation],
+        "UPDATE unifi_bindings SET profile_id = ?2, updated_at = ?3, generation = ?4 WHERE id = ?1",
+        params![b.id, b.profile, b.updated_at, b.generation],
     )?;
     Ok(())
 }

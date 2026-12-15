@@ -177,11 +177,12 @@ which interface or device sent a request. It then reports
 **Source identity unverified**. Use a retained query to see what the
 edge actually decided.
 
-Replay uses the MAC and policy tags from the query. A record holds up to
-16 tags. At that limit Core checks the complete set against the assignment
-revision named in the query. If that revision is unavailable, Core cannot
-verify a match that depends on the missing identity information. Renaming a
-client or changing its group today cannot supply yesterday’s identity.
+Replay uses the MAC and profile from the query. Renaming a client or
+changing its group today cannot supply yesterday’s identity.
+
+A filter rule can name the profile that answers with `$ctag=picket_` and the
+profile’s ID, each `-` written as `_`: `||example.com^$ctag=picket_kids`
+applies only while the `kids` profile answers.
 
 ### What logging changes
 
@@ -191,9 +192,9 @@ still run. A lookup check sends Core the name, type and profile without
 identifying the device.
 
 During a rule update, Core also checks queries that the log skips. The
-edge sends the device key once, along with the applied policy
-tags, assignment revision and DNS decision. This lets Core evaluate
-`$client` and `$ctag` without a second MAC field or a topology lookup.
+edge sends the device key once, along with the assignment revision
+and DNS decision. This lets Core evaluate `$client` without a second MAC
+field or a topology lookup.
 These records follow the [temporary replay retention rules](decisions/0043-transition-replay-without-query-records.md).
 A replay alert can keep a copy as evidence.
 
@@ -207,15 +208,12 @@ See [what leaves Picket](decisions/0042-checks-without-query-records.md#internal
 
 Delayed feed and provider matches are grouped by device and serving edge.
 Each alert counts and retains only its own matches. Provider answers without
-a retained query stay separate and anonymous. A saved evidence copy can have
-an incomplete tag list even if the query detail can recover the full list
-from the original assignment. Picket marks those copies as incomplete.
+a retained query stay separate and anonymous.
 
 Start with the alert’s **Device at the first matching query** panel. Use the
 individual query details to investigate a later match. Check the edge, time,
 source, profile and assignment revision before looking up the device in the
-current inventory. The profile and policy tags describe the decision at the
-edge. Membership IDs describe what the controller last reported at or before
+current inventory. The profile describes the decision at the edge. Membership IDs describe what the controller last reported at or before
 that time. A change between reads can make these differ.
 
 A switch port identifies a place to investigate. Several bridged guests can

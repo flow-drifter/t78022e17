@@ -27,8 +27,8 @@
 //!   verified local origin gets the gateway's row: its sole tag profile.
 //! - **Device.** Limits, temporary allows and the log's `device` key a source by its verified
 //!   MAC, else its address; `$client` is that MAC (never a display name) and `$ctag` the
-//!   mapped tags of the applied assignment, so renames and unrelated memberships don't change
-//!   filtering.
+//!   profile that answers ([`picket_api::unifi::profile_ctag`]), so renames and unrelated
+//!   memberships don't change filtering.
 //!
 //! An unresolved identity asks the neighbour watch for a re-read (and an unknown link the
 //! interface reader), rate-limited there; an unknown network or adoption asks for a controller
@@ -229,8 +229,6 @@ pub fn identify(ip: IpAddr, ingress: Option<u32>, nb: &NeighbourMap, t: &Table, 
 pub struct Pick<'a> {
     pub profile: &'a str,
     pub selected: Selected,
-    /// `$ctag` values.
-    pub ctags: &'a [String],
 }
 
 /// [`select`]'s answer.
@@ -337,17 +335,11 @@ pub fn select<'a>(c: &Compiled, a: &'a Assignment, s: &Source, named: Option<&st
             Verdict::Shared => Who::Refused(Refusal::SharedResolver),
             Verdict::Unproven => Who::Refused(Refusal::GatewayUnverified),
         };
-        let ctags: &'a [String] = match who {
-            Who::Device(d) => &d.ctags,
-            _ => &[],
-        };
         return Selection {
             network: None,
-            result: rights(a, who).choose(named).map(|(profile, selected)| Pick {
-                profile,
-                selected,
-                ctags,
-            }),
+            result: rights(a, who)
+                .choose(named)
+                .map(|(profile, selected)| Pick { profile, selected }),
         };
     }
     if s.ambiguous {
@@ -368,10 +360,10 @@ pub fn select<'a>(c: &Compiled, a: &'a Assignment, s: &Source, named: Option<&st
     // Infrastructure first: a UniFi device by its tags alone, on whatever network. The gateway's
     // MAC proves nothing (a resolver there forwards any client's query, a NAT hides many): its
     // row needs a verified origin, which nothing here gives.
-    let (network, who, ctags): (Option<u16>, Who<'a>, &'a [String]) = match (device, net) {
-        (Some(d), net) if d.is_gateway => (net.ok(), Who::Refused(Refusal::GatewayUnverified), &[]),
-        (Some(d), net) => (net.ok(), Who::Device(d), &d.ctags),
-        (None, Err(r)) => (None, Who::Refused(r), &[]),
+    let (network, who) = match (device, net) {
+        (Some(d), net) if d.is_gateway => (net.ok(), Who::Refused(Refusal::GatewayUnverified)),
+        (Some(d), net) => (net.ok(), Who::Device(d)),
+        (None, Err(r)) => (None, Who::Refused(r)),
         (None, Ok(i)) => match a.networks.get(usize::from(i)) {
             Some(n) => (
                 Some(i),
@@ -380,18 +372,15 @@ pub fn select<'a>(c: &Compiled, a: &'a Assignment, s: &Source, named: Option<&st
                     groups: client.map_or(&[], |c| c.profiles.as_slice()),
                     routed: s.mac.is_none(),
                 },
-                client.map_or(&[], |c| c.ctags.as_slice()),
             ),
-            None => (None, Who::Refused(Refusal::UnknownNetwork), &[]),
+            None => (None, Who::Refused(Refusal::UnknownNetwork)),
         },
     };
     Selection {
         network,
-        result: rights(a, who).choose(named).map(|(profile, selected)| Pick {
-            profile,
-            selected,
-            ctags,
-        }),
+        result: rights(a, who)
+            .choose(named)
+            .map(|(profile, selected)| Pick { profile, selected }),
     }
 }
 
@@ -464,14 +453,6 @@ pub struct Resolved {
     /// gateway's grants, never a client's.
     pub gateway: bool,
     network: Option<u16>,
-    tags: Tags,
-}
-
-#[derive(Clone, Copy, Debug)]
-enum Tags {
-    None,
-    Client(u32),
-    Device(u32),
 }
 
 impl Resolved {
@@ -479,17 +460,6 @@ impl Resolved {
     pub fn network(&self) -> Option<&str> {
         let a = &self.held.as_ref()?.assignment;
         Some(a.networks.get(usize::from(self.network?))?.id.as_str())
-    }
-
-    /// `$ctag` values.
-    pub fn ctags(&self) -> &[String] {
-        let Some(h) = &self.held else { return &[] };
-        let a = &h.assignment;
-        match self.tags {
-            Tags::None => &[],
-            Tags::Client(i) => a.clients.get(i as usize).map_or(&[], |c| c.ctags.as_slice()),
-            Tags::Device(i) => a.devices.get(i as usize).map_or(&[], |d| d.ctags.as_slice()),
-        }
     }
 
     /// The assignment's id.
@@ -529,7 +499,6 @@ pub fn resolve_arrived(
         held: None,
         gateway: false,
         network: None,
-        tags: Tags::None,
     };
     let generation = rt.config.unifi.generation();
     let held = match edge.assignment.checked(
@@ -575,7 +544,6 @@ pub fn resolve_arrived(
     match sel.result {
         Ok(p) => {
             out.gateway = s.local && s.origin == Verdict::Gateway;
-            out.tags = applied_tags(&s, &c, a);
             match rt.profile(p.profile) {
                 Some(pr) => {
                     out.choice = Choice::Profile(Arc::clone(&pr.id));
@@ -635,21 +603,6 @@ fn clear_group_conflict(edge: &Edge, mac: &Mac) {
     {
         edge.conditions
             .clear(UNIFI_ASSIGNMENT_CONFLICT, Some(key.as_str()));
-    }
-}
-
-fn applied_tags(s: &Source, c: &Compiled, a: &Assignment) -> Tags {
-    if s.local {
-        return (0u32..)
-            .zip(&a.devices)
-            .find(|(_, d)| d.is_gateway)
-            .map_or(Tags::None, |(i, _)| Tags::Device(i));
-    }
-    let Some(mac) = s.mac else { return Tags::None };
-    match (c.devices.get(&mac), c.clients.get(&mac)) {
-        (Some(&i), _) => Tags::Device(i),
-        (None, Some(&i)) => Tags::Client(i),
-        _ => Tags::None,
     }
 }
 
@@ -849,11 +802,10 @@ mod tests {
         }
     }
 
-    fn client(m: Mac, profiles: &[&str], ctags: &[&str]) -> ClientAssignment {
+    fn client(m: Mac, profiles: &[&str]) -> ClientAssignment {
         ClientAssignment {
             mac: format_mac(&m),
             profiles: profiles.iter().map(|s| s.to_string()).collect(),
-            ctags: ctags.iter().map(|s| s.to_string()).collect(),
         }
     }
 
@@ -863,7 +815,6 @@ mod tests {
             adoption,
             is_gateway: false,
             profiles: profiles.iter().map(|s| s.to_string()).collect(),
-            ctags: vec!["infra".into()],
         }
     }
 
@@ -888,9 +839,9 @@ mod tests {
                 net("s2s", &["10.50.0.1/16"], Some("remote"), &[], true),
             ],
             clients: vec![
-                client(mac(1), &["kids"], &["kid"]),
-                client(mac(2), &["home", "kids"], &["kid", "family"]),
-                client(mac(3), &["adults", "kids"], &[]),
+                client(mac(1), &["kids"]),
+                client(mac(2), &["home", "kids"]),
+                client(mac(3), &["adults", "kids"]),
             ],
             devices: vec![
                 device(mac(10), Adoption::Adopted, &["infra"]),
@@ -1048,10 +999,6 @@ mod tests {
         let mut b = assignment();
         b.adoption_known = false;
         assert_eq!(sel(&b, dev(mac(10)), None), Err(Refusal::AdoptionUnknown));
-        // The device's ctags come with it.
-        let c = compiled(&a);
-        let p = select(&c, &a, &dev(mac(10)), None).result.unwrap();
-        assert_eq!(p.ctags, ["infra".to_string()]);
     }
 
     /// A query whose link-layer source is the gateway (a resolver there forwarding a LAN

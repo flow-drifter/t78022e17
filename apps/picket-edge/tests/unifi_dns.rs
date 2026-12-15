@@ -118,11 +118,10 @@ fn net(id: &str, subnet: &str, profile: Option<&str>, additional: &[&str]) -> Ne
     }
 }
 
-fn client(n: u8, profiles: &[&str], ctags: &[&str]) -> ClientAssignment {
+fn client(n: u8, profiles: &[&str]) -> ClientAssignment {
     ClientAssignment {
         mac: mac_text(n),
         profiles: profiles.iter().map(|s| s.to_string()).collect(),
-        ctags: ctags.iter().map(|s| s.to_string()).collect(),
     }
 }
 
@@ -132,7 +131,6 @@ fn device(n: u8, adoption: Adoption, profiles: &[&str]) -> DeviceAssignment {
         adoption,
         is_gateway: false,
         profiles: profiles.iter().map(|s| s.to_string()).collect(),
-        ctags: vec![],
     }
 }
 
@@ -153,10 +151,10 @@ fn assignment() -> Assignment {
             },
         ],
         clients: vec![
-            client(1, &["kids"], &["kid"]),
-            client(2, &["home", "kids"], &[]),
-            client(3, &["adults", "kids"], &[]),
-            client(4, &["quiet"], &["school"]),
+            client(1, &["kids"]),
+            client(2, &["home", "kids"]),
+            client(3, &["adults", "kids"]),
+            client(4, &["quiet"]),
         ],
         devices: vec![
             device(10, Adoption::Adopted, &["infra"]),
@@ -272,7 +270,7 @@ impl Env {
                     bundle(
                         "tags",
                         BundlePurpose::Block,
-                        &["||tagged.example^$ctag=kid", &client],
+                        &["||tagged.example^$ctag=picket_kids", &client],
                     ),
                 ),
             ],
@@ -572,9 +570,8 @@ async fn the_assignment_matrix_decides_every_source() {
     assert_eq!(r["device"], mac_text(50), "the verified MAC");
     assert_eq!(r["network"], "lan");
     assert_eq!(r["assignment"], id.as_str());
-    // The key the edge counts the device by, and no `$ctag` values for an ungrouped client.
+    // The key the edge counts the device by.
     assert_eq!(r["device_key"], format!("mac:{}", mac_text(50)));
-    assert!(r.get("ctags").is_none(), "{r}");
     // A blocked network refuses.
     assert_eq!(udp("192.168.20.8", IOT, "iot.example").await, Refused);
     let r = env.record("q", "iot.example").await;
@@ -772,12 +769,10 @@ async fn the_assignment_matrix_decides_every_source() {
         "unknown_network"
     );
 
-    // `$ctag` comes from the mapped groups, `$client` from the verified MAC; the kept record
-    // carries both as the edge applied them.
+    // `$ctag` is the profile that answers, `$client` the verified MAC.
     assert_eq!(udp("192.168.10.5", LAN, "tagged.example").await, Blocked);
     let r = env.record("q", "tagged.example").await;
     assert_eq!(r["device_key"], format!("mac:{}", mac_text(1)));
-    assert_eq!(r["ctags"], json!(["kid"]));
     assert_eq!(udp("192.168.10.8", LAN, "tagged.example").await, Answered);
     assert_eq!(udp("192.168.10.8", LAN, "client.example").await, Blocked);
     assert_eq!(udp("192.168.10.6", LAN, "client.example").await, Answered);
@@ -804,7 +799,6 @@ async fn the_assignment_matrix_decides_every_source() {
     assert_eq!(t["profile"], "quiet");
     assert!(t["device"].is_null(), "{t}");
     assert_eq!(t["device_key"], format!("mac:{}", mac_text(4)));
-    assert_eq!(t["ctags"], json!(["school"]));
     assert!(["mac", "network"].iter().all(|k| t.get(*k).is_none()), "{t}");
     assert!(
         env.records("q")
@@ -1000,7 +994,7 @@ async fn assignments_that_stop_granting_end_their_allows() {
     // Back on s1 with an assignment naming a profile the config doesn't serve: it grants what
     // the config serves, but isn't reported applied.
     let mut ahead = assignment();
-    ahead.clients.push(client(60, &["teens"], &[]));
+    ahead.clients.push(client(60, &["teens"]));
     let ahead_id = env.assign(&ahead, 3600).await;
     assert!(edge.assignment.held().is_some_and(|h| h.lease.id == ahead_id));
     assert_eq!(ask("192.168.10.8", "ahead.example").await, Answered);
@@ -1055,7 +1049,7 @@ async fn a_replaced_assignment_grants_without_a_gap() {
         })
     };
     let mut next = assignment();
-    next.clients.push(client(60, &["adults"], &[]));
+    next.clients.push(client(60, &["adults"]));
     let (id, _, _) = env.publish(
         &next,
         3600,
@@ -1143,7 +1137,7 @@ async fn a_replacement_never_pairs_the_old_assignment_with_a_new_config_or_outli
     let mut cfg = config(&env.up, None);
     cfg["logging"]["spool_after_s"] = 2.into();
     let mut next = assignment();
-    next.clients.push(client(60, &["adults"], &[]));
+    next.clients.push(client(60, &["adults"]));
     let (id, _, m) = env.publish(&next, 3600, cfg.clone(), Some(Duration::from_secs(3)));
     assert!(
         wait_until(T, || edge.active().object_id.as_deref() == Some(m.as_str())
@@ -1168,7 +1162,7 @@ async fn a_replacement_never_pairs_the_old_assignment_with_a_new_config_or_outli
         .upsert(allow("own", 1, "kids", "192.168.10.5"))
         .unwrap();
     let mut failing = next.clone();
-    failing.clients.push(client(61, &["adults"], &[]));
+    failing.clients.push(client(61, &["adults"]));
     // Under the same config, so only the failed fetch can stop the old assignment.
     let (bad, _, _) = env.publish(&failing, 3600, cfg, Some(Duration::MAX));
     assert!(
@@ -1267,7 +1261,7 @@ async fn an_old_lease_that_cant_be_taken_out_stops_granting() {
     // A directory where the file was: every write of `state.json` fails.
     std::fs::create_dir(&state).unwrap();
     let mut next = assignment();
-    next.clients.push(client(60, &["adults"], &[]));
+    next.clients.push(client(60, &["adults"]));
     let (id, _, _) = env.publish(&next, 3600, config(&env.up, None), None);
     assert!(
         wait_until(T, || edge.assignment.held().is_none()).await,
@@ -1337,7 +1331,7 @@ async fn temporary_allows_keep_the_device_and_its_link() {
     );
     // An unrelated change keeps it: the device is itself at each address on its own link.
     let mut next = assignment();
-    next.clients.push(client(60, &["adults"], &[]));
+    next.clients.push(client(60, &["adults"]));
     env.assign(&next, 3600).await;
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert!(held(&own), "{:?}", edge.allows.list());
@@ -1348,7 +1342,7 @@ async fn temporary_allows_keep_the_device_and_its_link() {
         .block("192.168.10.8", Some(LAN), Proto::Udp, None, "client.example")
         .await;
     let mut kids = next.clone();
-    kids.clients.push(client(50, &["kids"], &[]));
+    kids.clients.push(client(50, &["kids"]));
     env.assign(&kids, 3600).await;
     let err = env.lift(50, "192.168.10.8", None, &block).await.unwrap_err();
     assert!(err.contains("may not use the block's profile"), "{err}");
@@ -1388,7 +1382,7 @@ async fn temporary_allows_keep_the_device_and_its_link() {
     );
     // Rechecked on the next change: it stays while kids may be named, and ends once it can't.
     let mut more = kids.clone();
-    more.clients.push(client(61, &["adults"], &[]));
+    more.clients.push(client(61, &["adults"]));
     env.assign(&more, 3600).await;
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert!(held(&named) && held(&own));
@@ -1491,7 +1485,7 @@ async fn an_assignment_grants_only_under_the_config_it_was_paired_with() {
     let mut cfg = config(&env.up, None);
     cfg["logging"]["spool_after_s"] = 3.into();
     let mut next = assignment();
-    next.clients.push(client(60, &["adults"], &[]));
+    next.clients.push(client(60, &["adults"]));
     let bytes = serde_json::to_vec(&next).unwrap();
     let next_id = picket_api::ids::object_id(&bytes);
     let fp = edge.identity.fp_path();
