@@ -342,8 +342,8 @@ async fn a_pending_read_holds_up_nothing_else_and_one_edge_takes_one_at_a_time()
     c.state
         .config
         .apply(
-            picket_core::config::model::EntityKind::Client,
-            picket_core::config::Op::Create(json!({"name": "diag-pc", "macs": ["02:00:00:00:00:d1"]})),
+            picket_core::config::model::EntityKind::Profile,
+            picket_core::config::Op::Create(json!({"id": "diag", "name": "diag"})),
             picket_core::config::Actor::cli(),
             None,
         )

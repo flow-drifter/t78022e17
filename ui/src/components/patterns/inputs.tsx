@@ -41,40 +41,17 @@ function Problems({ id, what, items }: { id: string; what: string; items: string
 
 const describedBy = (control: Partial<ControlProps>, extra: string | false) => [control["aria-describedby"], extra].filter(Boolean).join(" ") || undefined;
 
-const isMac = (text: string) => normalizeMac(text) !== null;
-
 /**
  * A list of addresses and address ranges (CIDR). Entries that are neither are named under the
- * input. With `macs`, MAC addresses are taken too, stored in core's form (a network's entries).
+ * input.
  */
-export function AddressListInput({ value, onChange, disabled, macs = false, placeholder = macs ? "192.168.1.0/24, 192.168.1.20 or aa:bb:cc:dd:ee:ff" : "192.168.1.20 or 192.168.1.0/24", ...control }: { value: string[]; onChange: (v: string[]) => void; disabled?: boolean; macs?: boolean; placeholder?: string } & Partial<ControlProps>) {
+export function AddressListInput({ value, onChange, disabled, placeholder = "192.168.1.20 or 192.168.1.0/24", ...control }: { value: string[]; onChange: (v: string[]) => void; disabled?: boolean; placeholder?: string } & Partial<ControlProps>) {
   const own = React.useId();
-  const bad = value.filter((v) => !isAddressOrRange(v) && !(macs && isMac(v)));
-  const change = macs ? (v: string[]) => onChange([...new Set(v.map((x) => (isMac(x) ? (normalizeMac(x) ?? x) : x)))]) : onChange;
+  const bad = value.filter((v) => !isAddressOrRange(v));
   return (
     <div className="space-y-1.5">
-      <TagInput id={control.id} value={value} onChange={change} disabled={disabled} placeholder={placeholder} invalid={bad.length > 0 || control["aria-invalid"]} aria-describedby={describedBy(control, bad.length > 0 && own)} />
-      <Problems id={own} what={macs ? "Not an address, an address range or a MAC address" : "Not an address or an address range"} items={bad} />
-    </div>
-  );
-}
-
-/** A list of MAC addresses, stored in core's form (`AA-BB-…` is taken as `aa:bb:…`). */
-export function MacListInput({ value, onChange, disabled, ...control }: { value: string[]; onChange: (v: string[]) => void; disabled?: boolean } & Partial<ControlProps>) {
-  const own = React.useId();
-  const bad = value.filter((m) => !normalizeMac(m));
-  return (
-    <div className="space-y-1.5">
-      <TagInput
-        id={control.id}
-        value={value}
-        onChange={(v) => onChange(v.map((m) => normalizeMac(m) ?? m))}
-        disabled={disabled}
-        placeholder="aa:bb:cc:dd:ee:ff"
-        invalid={bad.length > 0 || control["aria-invalid"]}
-        aria-describedby={describedBy(control, bad.length > 0 && own)}
-      />
-      <Problems id={own} what="Not a MAC address" items={bad} />
+      <TagInput id={control.id} value={value} onChange={onChange} disabled={disabled} placeholder={placeholder} invalid={bad.length > 0 || control["aria-invalid"]} aria-describedby={describedBy(control, bad.length > 0 && own)} />
+      <Problems id={own} what="Not an address or an address range" items={bad} />
     </div>
   );
 }

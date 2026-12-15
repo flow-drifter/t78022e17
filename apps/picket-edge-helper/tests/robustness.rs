@@ -26,7 +26,7 @@ use picket_edge_helper::fast::to_op;
 use picket_edge_helper::ipset::CreateSpec;
 use picket_edge_helper::ipset::proto::{self, Reply, SetHeader};
 use picket_edge_helper::iptables::exec::{parse_ip_addr_json, restore_bytes, save_text};
-use picket_edge_helper::iptables::layout::{self, Platform};
+use picket_edge_helper::iptables::layout;
 use picket_edge_helper::iptables::model::Table;
 use picket_edge_helper::iptables::nat::redirect_present;
 use picket_edge_helper::iptables::plan::{Family, Want, plan};
@@ -93,7 +93,7 @@ fn mutate(rng: &mut Rng, base: &[u8]) -> Vec<u8> {
     v
 }
 
-const TABLES: [&str; 22] = [
+const TABLES: [&str; 21] = [
     "filter-allow-all-above.rules",
     "filter-negated-dnat-deny-above.rules",
     "filter-zone-chain-diverts.rules",
@@ -101,7 +101,6 @@ const TABLES: [&str; 22] = [
     "filter-dispatch-without-interface.rules",
     "filter-block-all-reject.rules",
     "filter-block-all-state-limited.rules",
-    "filter-debian-final-reject.rules",
     "filter-ends-in-return.rules",
     "filter-objects-below-block-all.rules",
     "filter-policy-between-jump.rules",
@@ -118,7 +117,7 @@ const TABLES: [&str; 22] = [
     "id-tags/nat-redirect-present.rules",
 ];
 
-fn network_scopes(t: &Table, platform: Platform) -> layout::Scopes {
+fn network_scopes(t: &Table) -> layout::Scopes {
     // The networks' subnets, and every source set the blocks name read as covering
     // br0's: network-specific placement is walked as well as the chain catch-all.
     let mut scopes = layout::Scopes::default();
@@ -130,7 +129,7 @@ fn network_scopes(t: &Table, platform: Platform) -> layout::Scopes {
         .subnets
         .insert("br10".into(), vec!["10.0.10.0/24".parse().unwrap()]);
     for i in ["br0", "br10"] {
-        for n in layout::source_sets(t, platform, i) {
+        for n in layout::source_sets(t, i) {
             scopes.sets.insert(n, Ok(vec!["192.168.0.0/16".parse().unwrap()]));
         }
     }
@@ -154,14 +153,13 @@ fn iptables_text_and_everything_on_it() {
             let text = save_text(bytes.clone());
             assert_eq!(restore_bytes(&text), bytes);
             let Ok(t) = Table::parse(&text) else { continue };
-            for platform in [Platform::Unifi, Platform::Debian] {
-                let scopes = network_scopes(&t, platform);
+            {
+                let scopes = network_scopes(&t);
                 for (family, d) in [(Family::V4, &[][..]), (Family::V6, &dns6[..])] {
                     let p = plan(
                         &t,
                         &Want {
                             family,
-                            platform,
                             interfaces: &ifs,
                             dns6: d,
                             disabled: false,
@@ -180,8 +178,8 @@ fn iptables_text_and_everything_on_it() {
                         }
                     }
                 }
-                let _ = layout::place(&t, platform, "br0");
-                let _ = layout::place_network(&t, platform, "br0", &scopes);
+                let _ = layout::place(&t, "br0");
+                let _ = layout::place_network(&t, "br0", &scopes);
             }
             for f in [Family::V4, Family::V6] {
                 let _ = redirect_present(

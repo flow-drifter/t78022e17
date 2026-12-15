@@ -101,9 +101,9 @@ fn bundle(name: &str, seed: u64, n: usize) -> picket_bundle::compile::BuiltBundl
 
 fn config(up: &FakeUpstream, bundle: &str, head: &str, budget_mib: usize) -> Value {
     json!({
-        "edge": {"id": "e-01", "name": "test-edge", "platform": "debian"},
+        "edge": {"id": "e-01", "name": "test-edge"},
         "listeners": [{"id": "lan-dns", "proto": "dns", "bind": "127.0.0.1:0"}],
-        "default_profile": "default",
+        "lan": "default",
         "profiles": {"default": {"upstream_group": "g", "block": [bundle], "block_response": {"type": "nxdomain", "ttl": 10}}},
         "upstreams": {"up1": plain_upstream(up, "udp")},
         "upstream_groups": {"g": {"upstreams": ["up1"], "strategy": "failover"}},
@@ -133,13 +133,13 @@ async fn replacing_a_large_bundle_never_holds_both_and_keeps_the_running_one() {
     write_edge_json(&cfg_path, Some(&core), json!({}));
     let cfg1 = core.set_config(&config(&up, "x", &idx, 256));
     let mut t = Tuning {
-        platform: Some(picket_edge::paths::HostPlatform::Debian),
         clock: Some(picket_edge::clock::Clock::fixed(true)),
         update_result: Some(data.join("no-update-result.json")),
         service: Some(false),
         firmware_file: data.join("no-such-version-file"),
         ..Default::default()
     };
+    picket_edge::testkit::simulate(&mut t);
     t.session.heartbeat = Duration::from_millis(300);
     t.session.backoff_min = Duration::from_millis(50);
     t.session.backoff_max = Duration::from_millis(300);
@@ -158,7 +158,7 @@ async fn replacing_a_large_bundle_never_holds_both_and_keeps_the_running_one() {
     .await
     .unwrap();
     let edge = Arc::clone(&r.edge);
-    assert!(wait_until(T, || edge.active().object_id.as_deref() == Some(cfg1.as_str())).await);
+    assert!(wait_until(T, || crate::support::live(&edge, cfg1.as_str())).await);
     let mx = edge.active().bundles.get("x").unwrap().memory_usage();
     assert!(mx >= 3 * MIB, "x takes {} KiB: too small to measure", mx >> 10);
     // A budget that fits one of them (with room to spare), not both.
@@ -205,7 +205,7 @@ async fn replacing_a_large_bundle_never_holds_both_and_keeps_the_running_one() {
     let cfg3 = core.set_config(&config(&up, "y", &idy, (mx * 3).div_ceil(MIB) + 1));
     core.changed(&cfg3);
     assert!(
-        wait_until(T, || edge.active().object_id.as_deref() == Some(cfg3.as_str())
+        wait_until(T, || crate::support::live(&edge, cfg3.as_str())
             && edge.active().bundles.get("x").is_none())
         .await,
         "the new config goes live; convergence {:?}",

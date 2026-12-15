@@ -9,7 +9,7 @@ use picket_edge_update::hostinfo::{
     auto_ssd_mount_usable, firmware_minimums, firmware_warning, parse_mountinfo, parse_usr_lib_version,
     ssd_mount_usable,
 };
-use picket_edge_update::platform::{Layout, Platform, check_data_dir, check_dir_setting, check_ssd_dir};
+use picket_edge_update::platform::{LAYOUT, check_data_dir, check_dir_setting, check_ssd_dir};
 
 fuzz_target!(|data: &[u8]| {
     let text = String::from_utf8_lossy(data);
@@ -23,19 +23,18 @@ fuzz_target!(|data: &[u8]| {
     }
     let _ = parse_usr_lib_version(&text);
     let _ = firmware_warning(Some(&text), &firmware_minimums());
-    let layout = Layout::for_platform(Platform::Unifi);
     for line in text.lines().take(4) {
         if check_dir_setting("data_dir", line).is_ok() {
             assert!(line.starts_with('/') && !line.contains(char::is_whitespace) && !line.contains('%'));
             // The edge's directories never reach a root-owned one.
-            if check_data_dir(&layout, line).is_ok() {
+            if check_data_dir(&LAYOUT, line).is_ok() {
                 let d = Path::new(line);
-                for root_owned in [layout.bin_dir, layout.config_dir, layout.helper_dir] {
+                for root_owned in [LAYOUT.bin_dir, LAYOUT.config_dir, LAYOUT.helper_dir] {
                     let r = Path::new(root_owned);
                     assert!(!d.starts_with(r) && !r.starts_with(d), "{line}");
                 }
             }
-            let _ = check_ssd_dir(&layout, line, layout.default_data_dir);
+            let _ = check_ssd_dir(&LAYOUT, line, LAYOUT.default_data_dir);
         }
     }
 });

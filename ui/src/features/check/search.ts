@@ -11,8 +11,6 @@ export interface CheckSearch {
   name?: string;
   qtype?: string;
   profile?: string;
-  /** The client entry whose name and tags rules can ask for ($client, $ctag). */
-  client?: string;
   /** The source address rules limited to an address or range look at ($client=192.168.1.0/24). */
   address?: string;
 }
@@ -26,7 +24,6 @@ export function parseCheckSearch(s: Record<string, unknown>): CheckSearch {
     name: name === undefined ? undefined : isAddress(name) ? name : (wireName(name) ?? name),
     qtype: qtype && /^[A-Z0-9]+$/.test(qtype) && qtype !== "A" ? qtype : undefined,
     profile: searchText(s.profile, 128),
-    client: searchText(s.client, 256),
     address: address && isIpAddress(address) ? address : undefined,
   };
 }

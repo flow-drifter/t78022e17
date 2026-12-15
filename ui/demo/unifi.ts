@@ -1,4 +1,4 @@
-// Simulated controllers, one per integrated edge. All writes, including policy previews, stay in
+// Simulated controllers, one per connected edge. All writes, including policy previews, stay in
 // this demo instance.
 import type {
   BindingChanges, BindingView, ClientView, ControllerBody, ControllerView,
@@ -12,7 +12,7 @@ import type { DemoState } from "./seed";
 
 const home = "e-home";
 const cabin = "e-cabin";
-/** Each integrated edge's controller has one site. */
+/** Each edge's controller has one site. */
 const sites: Record<string, { id: string; name: string }> = {
   [home]: { id: "home", name: "Home" },
   [cabin]: { id: "cabin", name: "Cabin" },
@@ -46,7 +46,7 @@ export function seedUniFi(devices: SeenDevice[], now: number, consoleIcon?: stri
   const seen = Math.floor(now / 1000) - 30;
   const controller = (edge: string, url: string): ControllerView => ({
     generation: "demo-" + edge, edge, url, api_key_secret: "unifi_key",
-    api_key_set: true, writes: true, refresh_s: 300, max_age_s: 86400, updated_at: iso(now),
+    api_key_set: true, refresh_s: 300, max_age_s: 86400, updated_at: iso(now),
   });
   const controllers: Record<string, ControllerView> = {
     [home]: controller(home, "https://console.example"),
@@ -88,7 +88,7 @@ export function seedUniFi(devices: SeenDevice[], now: number, consoleIcon?: stri
   const prefixes = { main: "192.0.2.", lab: "203.0.113.", guests: "198.51.100." };
   function client(n: number, name: string, network: keyof typeof prefixes, uplink: ClientView["uplink"], groups: string[] = [], device?: SeenDevice) {
     stations.push({
-      ...base, name, icon: device?.key === "kids-console" ? consoleIcon : undefined, mac: device?.mac ?? mac(n), hostname: device?.key ?? name.toLowerCase().replaceAll(" ", "-"),
+      ...base, name, icon: device?.dhcp_name === "kids-console" ? consoleIcon : undefined, mac: device?.mac ?? mac(n), hostname: device?.dhcp_name ?? device?.key ?? name.toLowerCase().replaceAll(" ", "-"),
       ips: device?.addresses ?? [prefixes[network] + n],
       groups, network_id: ids[network], active: n !== 25, wired: !!uplink?.switch_mac, uplink,
       last_seen: n === 25 ? seen - 3600 : seen, effective: [],
@@ -97,8 +97,8 @@ export function seedUniFi(devices: SeenDevice[], now: number, consoleIcon?: stri
   client(20, "Office workstation", "main", desk);
   client(21, "Build VM", "main", desk);
   client(22, "Test VM", "main", desk);
-  client(23, "Kids console", "main", port(5, "Living room"), [ids.family], devices.find(d => d.key === "kids-console"));
-  client(24, "Family tablet", "main", { ap_mac: mac(3), essid: "Home" }, [ids.family], devices.find(d => d.key === "emma-tablet"));
+  client(23, "Kids console", "main", port(5, "Living room"), [ids.family], devices.find(d => d.dhcp_name === "kids-console"));
+  client(24, "Family tablet", "main", { ap_mac: mac(3), essid: "Home" }, [ids.family], devices.find(d => d.dhcp_name === "emma-tablet"));
   client(25, "Guest laptop", "guests", { ap_mac: mac(3), essid: "Guest" });
   client(26, "Lab sensor", "lab", port(8, "Workbench"));
   client(27, "Living room TV", "main", port(4, "TV cabinet"), [], devices.find(d => d.dhcp_name === "living-room-tv"));
@@ -196,11 +196,11 @@ function delivery(s: DemoState, now: number): StatusView {
     if (!def.id || !controller) return [];
     const read = {
       edge: def.id, complete: true, started_at: observed, observed_at: observed, received_at: observed,
-      read_id: assignment(u), capabilities: { role: "admin" as const, groups: true, tags: true, writes: true, port_history: true, nat: true, adoption: true },
+      read_id: assignment(u), capabilities: { role: "admin" as const, groups: true, tags: true, port_history: true, nat: true, adoption: true },
     };
     const site = sites[def.id];
     return [{ edge: def.id, name: def.name || def.id, controller, last_read: read, last_complete_read: read,
-      writes_enabled: controller.writes,
+      writes_enabled: true,
       site: { id: site?.id, name: site?.id, desc: site?.name, read_id: read.read_id, observed_at: observed, age_s: 30,
         expires_at: iso(now - 30000 + 1000 * controller.max_age_s), freshness: "fresh" },
       assignment: assignment(u), applied: online ? assignment(u) : null, state: online ? "active" : "pending",
@@ -273,7 +273,7 @@ function preview(u: Inventory, bindings: BindingView[], edge: string): PreviewVi
 
 function write(u: Inventory, { op, generation, edge }: WriteBody, status: StatusView, now: number): Answer {
   const controller = u.controllers[edge];
-  if (!controller?.writes || generation !== controller.generation) return refuse("Controller writes unavailable.");
+  if (generation !== controller?.generation) return refuse("Controller writes unavailable.");
   const id = "change-" + u.revision;
   if ("create_group" in op) {
     u.groups.push({ ...op.create_group, edge, generation, id, members: [], bindings: [] });
@@ -369,16 +369,16 @@ function configureController(s: DemoState, method: string, edge: string, body: u
     replaceController(s, edge, generation);
   }
   u.controllers[edge] = { ...c, edge, generation, refresh_s: c.refresh_s ?? 300, max_age_s: c.max_age_s ?? 86400,
-    writes: !!c.writes, api_key_set: true, updated_at: iso(now) };
+    api_key_set: true, updated_at: iso(now) };
   return ok(u.controllers[edge]);
 }
 
 function savePolicy(s: DemoState, request: NetworkPolicyBody, status: StatusView, now: number): Answer {
   const settings = s.edges.find(e => e.def.id === request.edge)?.def.unifi;
-  const integrated = status.edges.find(e => e.edge === request.edge);
-  if (!settings || request.generation !== integrated?.controller.generation ||
+  const connected = status.edges.find(e => e.edge === request.edge);
+  if (!settings || request.generation !== connected?.controller.generation ||
     !s.unifi.networks.some(n => n.id === request.policy.network && n.edge === request.edge)) return refuse("Refresh the network.");
-  if (request.policy.redirect === "manage" && !integrated.writes_enabled) return refuse("Controller writes unavailable.");
+  if (request.policy.redirect === "manage" && !connected.writes_enabled) return refuse("Controller writes unavailable.");
   s.unifi.suspended.delete(policyKey(request.edge, request.generation, request.policy.network));
   settings.networks = [...(settings.networks ?? []).filter(p => p.network !== request.policy.network), request.policy];
   const intent = intents(s, "edges").get(request.edge);

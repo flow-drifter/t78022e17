@@ -7,17 +7,13 @@
 //! - **Directly:** the endpoint is one of Picket's own listeners (a local address, or any local
 //!   address for a wildcard bind, on its port).
 //! - **Through a local resolver:** the endpoint is a resolver on this host (port 53 on a local
-//!   address) whose configured forwarders (dnsmasq's `server=` lines, read on UniFi) include
-//!   one of Picket's listeners. On a UniFi gateway that resolver is shared: Picket refuses what
+//!   address) whose configured forwarders (dnsmasq's `server=` lines) include one of Picket's
+//!   listeners. That resolver is shared: Picket refuses what
 //!   it forwards without the client's identity, so the edge's own lookups would fail too.
-//! - **Through the gateway:** on an integrated edge, the endpoint is port 53 on the UniFi gateway of one of
-//!   the site's networks, reached from another host. That gateway's DNS serves the clients
-//!   Picket filters: it is intercepted to or forwarded through Picket, so it can't be the
-//!   edge's own upstream.
 //!
 //! Only what can be shown from this host counts. A listener on port 0 has no known port and
 //! matches nothing; an unreadable resolver config shows no forwarders. The bootstrap path
-//! counts only for an integrated edge whose controller URL names a host, the one lookup the
+//! counts only when the controller URL names a host, the one lookup the
 //! edge makes through the host's resolver.
 
 use std::collections::HashSet;
@@ -37,8 +33,6 @@ pub const RESOLV_CONF: &str = "/etc/resolv.conf";
 pub struct Context {
     /// The host's own addresses (loopback always counts as local).
     pub local: HashSet<IpAddr>,
-    /// The gateway addresses of the site's networks (from the held assignment).
-    pub gateways: HashSet<IpAddr>,
     /// The host resolver's nameservers (`/etc/resolv.conf`).
     pub nameservers: Vec<IpAddr>,
     /// Where the local resolver (dnsmasq) forwards to.
@@ -66,16 +60,13 @@ fn is_picket(ctx: &Context, own: &[SocketAddr], to: SocketAddr) -> bool {
 }
 
 /// Why `to` loops back to Picket, if it does.
-fn why(cfg: &EdgeConfig, ctx: &Context, own: &[SocketAddr], to: SocketAddr) -> Option<&'static str> {
+fn why(ctx: &Context, own: &[SocketAddr], to: SocketAddr) -> Option<&'static str> {
     let ip = to.ip().to_canonical();
     if is_picket(ctx, own, to) {
         return Some("one of this edge's own listeners");
     }
     if ctx.is_local(ip) && to.port() == 53 && ctx.forwarders.iter().any(|f| is_picket(ctx, own, *f)) {
         return Some("this host's resolver, which forwards to this edge");
-    }
-    if cfg.unifi.integrated() && to.port() == 53 && !ctx.is_local(ip) && ctx.gateways.contains(&ip) {
-        return Some("the UniFi gateway, whose DNS is intercepted to or forwarded through this edge");
     }
     None
 }
@@ -86,7 +77,7 @@ pub fn find(cfg: &EdgeConfig, ctx: &Context) -> Vec<String> {
     let mut out = Vec::new();
     for (id, u) in &cfg.upstreams {
         let to = SocketAddr::new(u.ip, u.port);
-        if let Some(w) = why(cfg, ctx, &own, to) {
+        if let Some(w) = why(ctx, &own, to) {
             out.push(format!("upstream {id:?} ({to}) is {w}"));
         }
     }
@@ -96,7 +87,7 @@ pub fn find(cfg: &EdgeConfig, ctx: &Context) -> Vec<String> {
         };
         for u in g.upstreams.iter().filter_map(|u| cfg.upstreams.get(u)) {
             let to = SocketAddr::new(u.ip, u.port);
-            if let Some(w) = why(cfg, ctx, &own, to) {
+            if let Some(w) = why(ctx, &own, to) {
                 out.push(format!("forward zone {id:?} ({}) goes through {to}, {w}", z.zone));
             }
         }
@@ -109,7 +100,7 @@ pub fn find(cfg: &EdgeConfig, ctx: &Context) -> Vec<String> {
     if by_name {
         for ns in &ctx.nameservers {
             let to = SocketAddr::new(*ns, 53);
-            if let Some(w) = why(cfg, ctx, &own, to) {
+            if let Some(w) = why(ctx, &own, to) {
                 out.push(format!(
                     "the controller's host name resolves through nameserver {ns}, which is {w}"
                 ));
@@ -197,7 +188,7 @@ fn nameservers(path: &Path) -> Vec<IpAddr> {
 }
 
 /// What this edge's host shows now.
-fn context(edge: &crate::edge::Edge, assignment: Option<&picket_api::unifi::Assignment>) -> Context {
+fn context(edge: &crate::edge::Edge) -> Context {
     let local = edge
         .dns
         .interfaces
@@ -207,45 +198,27 @@ fn context(edge: &crate::edge::Edge, assignment: Option<&picket_api::unifi::Assi
         .keys()
         .copied()
         .collect();
-    let gateways = assignment
-        .map(|a| {
-            a.networks
-                .iter()
-                .flat_map(|n| &n.subnets)
-                .filter_map(|s| s.trim().parse::<ipnet::IpNet>().ok())
-                .map(|n| n.addr().to_canonical())
-                .collect()
-        })
-        .unwrap_or_default();
     let nameservers = nameservers(Path::new(RESOLV_CONF));
-    let forwarders = if edge.platform == crate::paths::HostPlatform::Unifi {
-        read_dnsmasq(&crate::unifi::DNSMASQ_CONFIG)
-    } else {
-        Vec::new()
-    };
+    let forwarders = read_dnsmasq(&crate::unifi::DNSMASQ_CONFIG);
     Context {
         local,
-        gateways,
         nameservers,
         forwarders,
     }
 }
 
-/// Refuses `cfg`, config `config` (its id), when it would loop here (the activation's reason).
-/// Only an assignment that may grant under that config counts: one paired with another config
-/// never applies to it, and the one paired with it is checked once fetched ([`check_with`]).
-pub fn check(edge: &crate::edge::Edge, cfg: &EdgeConfig, config: &str) -> Result<(), String> {
-    let held = edge.assignment.held();
-    let assignment = held
-        .as_ref()
-        .filter(|h| h.paired.grants_under(Some(config)))
-        .map(|h| h.assignment.as_ref())
-        .filter(|a| Some(a.generation.as_str()) == cfg.unifi.generation());
-    check_with(edge, cfg, assignment)
+/// Refuses `cfg` when it would loop here (the activation's reason).
+pub fn check(edge: &crate::edge::Edge, cfg: &EdgeConfig) -> Result<(), String> {
+    let found = find(cfg, &context(edge));
+    if found.is_empty() {
+        Ok(())
+    } else {
+        Err(format!("resolver loop: {}", found.join("; ")))
+    }
 }
 
 /// An explicit self-reference needs a config edit. A loop that depends on the
-/// current addresses, resolver files or gateway can disappear on the next read.
+/// current addresses or resolver files can disappear on the next read.
 pub fn activation_failure(cfg: &EdgeConfig, reason: String) -> crate::hooks::Activation {
     use crate::hooks::{Activation, Component};
     let at = Box::new(Component::config());
@@ -257,25 +230,10 @@ pub fn activation_failure(cfg: &EdgeConfig, reason: String) -> crate::hooks::Act
     }
 }
 
-/// The first assignment and a site network change can introduce a gateway
-/// that was absent when the resolver configuration was activated.
-pub fn check_with(
-    edge: &crate::edge::Edge,
-    cfg: &EdgeConfig,
-    assignment: Option<&picket_api::unifi::Assignment>,
-) -> Result<(), String> {
-    let found = find(cfg, &context(edge, assignment));
-    if found.is_empty() {
-        Ok(())
-    } else {
-        Err(format!("resolver loop: {}", found.join("; ")))
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use picket_api::edge_config::{ForwardZone, Listener, Upstream, UpstreamGroup};
+    use picket_api::edge_config::{Listener, Upstream};
     use picket_api::unifi::ControllerConfig;
 
     fn ip(s: &str) -> IpAddr {
@@ -310,7 +268,6 @@ mod tests {
     fn ctx() -> Context {
         Context {
             local: HashSet::from([ip("192.168.1.1"), ip("fd00::1")]),
-            gateways: HashSet::from([ip("192.168.1.1"), ip("192.168.20.1")]),
             nameservers: vec![],
             forwarders: vec![],
         }
@@ -388,45 +345,6 @@ mod tests {
         let f = find(&c, &x);
         assert_eq!(f.len(), 1);
         assert!(f[0].contains("forwards to this edge"), "{f:?}");
-    }
-
-    #[test]
-    fn the_gateway_loops_for_an_integrated_edge_on_another_host() {
-        let mut c = cfg(
-            &["10.0.0.5:53"],
-            &[("gw", "192.168.20.1", 53), ("dot", "192.168.20.1", 853)],
-        );
-        let x = Context {
-            local: HashSet::from([ip("10.0.0.5")]),
-            ..ctx()
-        };
-        assert!(find(&c, &x).is_empty(), "standalone: nothing shows a loop");
-        c.unifi.controller = Some(picket_api::unifi::ControllerConfig::default());
-        let f = find(&c, &x);
-        assert_eq!(f.len(), 1, "{f:?}");
-        assert!(f[0].contains("UniFi gateway") && f[0].contains(":53)"));
-        // A forward zone through it says so too.
-        c.upstream_groups.insert(
-            "g".into(),
-            UpstreamGroup {
-                upstreams: vec!["gw".into()],
-                ..Default::default()
-            },
-        );
-        c.forward_zones.insert(
-            "corp".into(),
-            ForwardZone {
-                zone: "corp.example".into(),
-                group: "g".into(),
-                ..Default::default()
-            },
-        );
-        let f = find(&c, &x);
-        assert!(
-            f.iter()
-                .any(|l| l.starts_with("forward zone \"corp\" (corp.example)")),
-            "{f:?}"
-        );
     }
 
     #[test]

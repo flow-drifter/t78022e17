@@ -622,11 +622,11 @@ async fn an_unreadable_profile_intent_gives_no_view_and_edge_drafts_follow_core_
         &c,
         Method::POST,
         "/edge-drafts/resolve",
-        json!({"platform": "debian", "logging": {"retention_h": 5}}),
+        json!({"logging": {"retention_h": 5}}),
     )
     .await;
     assert_eq!(v["effective"]["logging"]["retention_h"], 48, "{v}");
-    assert_eq!(v["effective"]["overlay_budget_mib"], 4);
+    assert_eq!(v["effective"]["overlay_budget_mib"], 16);
 }
 
 /// #71 review: an edge whose `intent_json` is a JSON array gives no view (`409`), not a view of its
@@ -640,7 +640,7 @@ async fn an_edge_intent_that_isn_t_an_object_gives_no_view_and_survives_a_restar
         &c,
         Method::POST,
         "/edges",
-        json!({"name": "e1", "key": key, "platform": "debian", "cache": {"size_mib": 32}}),
+        json!({"name": "e1", "key": key, "cache": {"size_mib": 32}}),
     )
     .await;
     let id = out["id"].as_str().unwrap().to_string();
@@ -669,7 +669,7 @@ async fn an_edge_intent_that_isn_t_an_object_gives_no_view_and_survives_a_restar
         &c,
         Method::PUT,
         &format!("/edges/{id}"),
-        json!({"name": "e1", "key": key, "platform": "debian", "cache": {"size_mib": 32}}),
+        json!({"name": "e1", "key": key, "cache": {"size_mib": 32}}),
     )
     .await;
     let v = ok(&c, Method::GET, &format!("/edges/{id}/resolved"), Value::Null).await;
@@ -742,13 +742,7 @@ async fn a_save_composed_from_a_read_is_refused_once_the_entity_changed() {
     assert_eq!(st, StatusCode::BAD_REQUEST);
 
     let key = format!("SHA256:{}A", "D".repeat(42));
-    let out = ok(
-        &c,
-        Method::POST,
-        "/edges",
-        json!({"name": "e1", "key": key, "platform": "debian"}),
-    )
-    .await;
+    let out = ok(&c, Method::POST, "/edges", json!({"name": "e1", "key": key})).await;
     let id = out["id"].as_str().unwrap().to_string();
     let rev = ok(&c, Method::GET, &format!("/edges/{id}/resolved"), Value::Null).await["revision"]
         .as_str()
@@ -758,91 +752,20 @@ async fn a_save_composed_from_a_read_is_refused_once_the_entity_changed() {
         &c,
         Method::PUT,
         &format!("/edges/{id}"),
-        json!({"name": "e1", "key": key, "platform": "debian", "cache": {"size_mib": 8}}),
+        json!({"name": "e1", "key": key, "cache": {"size_mib": 8}}),
     )
     .await;
     let (st, v) = send(
         &c,
         Method::PUT,
         &format!("/edges/{id}?base_revision={rev}"),
-        json!({"name": "e2", "key": key, "platform": "debian"}),
+        json!({"name": "e2", "key": key}),
     )
     .await;
     assert_eq!(st, StatusCode::CONFLICT, "{v}");
     assert_eq!(v["error"]["code"], "intent_changed");
     let (_, e) = get(&c, &format!("/edges/{id}")).await;
     assert_eq!(e["name"], "e1");
-}
-
-/// #266: a client entry as read carries its `revision`. A save sent with it is refused
-/// (`409 intent_changed`) once another writer changed the entry (its selectors here), and changes
-/// nothing; sent with the revision read now, it goes through. A body's own `revision` is ignored.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_client_save_is_refused_once_the_entry_changed_since_its_read() {
-    let c = common::start_core(Some(json!({"web": {"tls": "off"}}))).await;
-    ok(
-        &c,
-        Method::POST,
-        "/profiles",
-        json!({"id": "kids", "name": "Kids"}),
-    )
-    .await;
-    ok(
-        &c,
-        Method::POST,
-        "/clients",
-        json!({"name": "tablet", "macs": ["aa:bb:cc:dd:ee:01"]}),
-    )
-    .await;
-    let (_, read) = get(&c, "/clients/tablet").await;
-    let rev = read["revision"].as_str().unwrap().to_string();
-    assert_eq!(rev.len(), 32);
-    let (_, list) = get(&c, "/clients").await;
-    assert_eq!(list["items"][0]["revision"], read["revision"], "{list}");
-    // Another writer widens the entry's selectors.
-    ok(
-        &c,
-        Method::PUT,
-        "/clients/tablet",
-        json!({"name": "tablet", "macs": ["aa:bb:cc:dd:ee:01"], "source_ips": ["10.0.0.0/8"]}),
-    )
-    .await;
-    let mut previewed = read.clone();
-    previewed["profile"] = json!("kids");
-    let (st, v) = send(
-        &c,
-        Method::PUT,
-        &format!("/clients/tablet?base_revision={rev}"),
-        previewed,
-    )
-    .await;
-    assert_eq!(st, StatusCode::CONFLICT, "{v}");
-    assert_eq!(v["error"]["code"], "intent_changed");
-    let (_, now) = get(&c, "/clients/tablet").await;
-    assert!(now["profile"].is_null(), "nothing changed: {now}");
-    assert_eq!(now["source_ips"], json!(["10.0.0.0/8"]), "{now}");
-    assert_ne!(now["revision"], read["revision"]);
-    // Made again from what it holds now, it goes through.
-    let rev = now["revision"].as_str().unwrap().to_string();
-    let mut body = now.clone();
-    body["profile"] = json!("kids");
-    let out = ok(
-        &c,
-        Method::PUT,
-        &format!("/clients/tablet?base_revision={rev}"),
-        body,
-    )
-    .await;
-    let (_, saved) = get(&c, "/clients/tablet").await;
-    assert_eq!(saved["profile"], "kids", "{saved}");
-    assert_eq!(out["entity"]["revision"], saved["revision"], "{out}");
-    let (_, page) = get(&c, "/config-changes?entity=client&entity_id=tablet").await;
-    let changed = &page["items"][0]["diff"]["changes"];
-    assert_eq!(
-        changed.as_object().unwrap().keys().collect::<Vec<_>>(),
-        ["profile"],
-        "{page}"
-    );
 }
 
 /// #66: a group's route is an override no preset sets, with provenance: left out it inherits

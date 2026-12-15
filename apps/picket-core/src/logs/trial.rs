@@ -336,10 +336,7 @@ pub fn check_bundles(
             values.push((s, v.clone()));
         }
     }
-    // The record's client context, from its published config when core still has it.
-    let cfg = replay::parse_versions(&r.versions_json)
-        .and_then(|v| env.caches.config(env.c, &r.edge, &v.config).ok().flatten());
-    let client = ClientCtx::of(env.c, cfg.as_deref(), r)?;
+    let client = ClientCtx::of(env.c, r)?;
     for bundle in bundles {
         if let Some(wb) = stored.iter().find(|wb| wb.bundle == *bundle) {
             out.would_blocks.push(wb.clone());

@@ -23,7 +23,7 @@ use tokio::sync::oneshot;
 
 use crate::backend::{Backend, kernel_set};
 use crate::ipset::{CreateSpec, SetFamily, SetHeader, SetType};
-use crate::iptables::layout::{self, CatchAll, DNS6, FWD, Found, MON, Platform, Scopes};
+use crate::iptables::layout::{self, CatchAll, DNS6, FWD, Found, MON, Scopes};
 use crate::iptables::model::{Rule, Table};
 use crate::iptables::nat::{IfAddr, redirect_coverage};
 use crate::iptables::plan::{self, IfFinding, Obj, ObjState, Want};
@@ -169,7 +169,6 @@ struct LocalSetWalk {
 pub struct Engine<B: Backend> {
     b: Arc<B>,
     shared: Arc<Shared>,
-    platform: Platform,
     desired: Desired,
     has_rules: bool,
     /// The bytes of `rules.json` as last read or written: an unchanged file isn't rewritten
@@ -247,11 +246,10 @@ fn compatible(h: &SetHeader, d: &SetDef) -> bool {
 }
 
 impl<B: Backend> Engine<B> {
-    pub fn new(b: Arc<B>, shared: Arc<Shared>, platform: Platform) -> Self {
+    pub fn new(b: Arc<B>, shared: Arc<Shared>) -> Self {
         Self {
             b,
             shared,
-            platform,
             desired: Desired::default(),
             has_rules: false,
             disabled: false,
@@ -912,7 +910,7 @@ impl<B: Backend> Engine<B> {
                 continue;
             }
             sc.subnets.insert(iface.clone(), subnets_of(iface));
-            for name in layout::source_sets(table, self.platform, iface) {
+            for name in layout::source_sets(table, iface) {
                 if let std::collections::hash_map::Entry::Vacant(e) = sc.sets.entry(name) {
                     let members = self
                         .read_local_set(f, e.key())
@@ -1441,7 +1439,6 @@ impl<B: Backend> Engine<B> {
         let scopes = self.scopes(f, &table, now);
         let want = Want {
             family: f,
-            platform: self.platform,
             interfaces,
             dns6,
             disabled: self.disabled,

@@ -1,7 +1,7 @@
 # Signed release metadata in pending.json starts the updater before payload transfer.
 [Unit]
 Description=Picket edge update trigger
-RequiresMountsFor={{INSTALL_DIR}} {{DATA_DIR}}
+RequiresMountsFor=/data/picket {{DATA_DIR}}
 
 [Path]
 PathExists={{DATA_DIR}}/releases/pending.json

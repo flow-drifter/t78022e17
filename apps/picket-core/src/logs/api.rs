@@ -151,12 +151,10 @@ async fn top(
 /// `GET devices` (UI need A-28).
 #[derive(Clone, Debug, Default, Deserialize, JsonSchema)]
 pub struct DeviceQuery {
-    /// Part of the key, the client name, an address or a MAC (case-insensitive).
+    /// Part of the key, an address or a MAC (case-insensitive).
     pub q: Option<String>,
     /// Devices whose records in the range name this profile.
     pub profile: Option<String>,
-    /// Devices the client entry with this name names now.
-    pub client: Option<String>,
     /// Records of this edge only.
     pub edge: Option<String>,
     #[schemars(length(min = 1))]
@@ -175,7 +173,6 @@ async fn devices(
     State(s): State<SharedState>,
     ApiQuery(q): ApiQuery<DeviceQuery>,
 ) -> ApiResult<Json<query::DeviceList>> {
-    let model = s.config.model().await?;
     let store = s.logs.writer().store().clone();
     let limit = crate::web::api::limit_param(q.limit, DEVICES_MAX, DEVICES_MAX)?;
     let offset = match q.cursor.as_deref() {
@@ -198,12 +195,11 @@ async fn devices(
         key: None,
         q: q.q.clone(),
         profile: q.profile.clone(),
-        client: q.client.clone(),
         edge: q.edge.clone().filter(|e| e != "all"),
         from: range.map(|r| r.from),
         to: range.map(|r| r.to),
     };
-    let (items, complete) = tokio::task::spawn_blocking(move || query::devices(&store, &model, &f))
+    let (items, complete) = tokio::task::spawn_blocking(move || query::devices(&store, &f))
         .await
         .map_err(|e| ApiError::from(anyhow::anyhow!("devices task: {e}")))?
         .map_err(map_err)?;
@@ -229,13 +225,12 @@ async fn device(
     State(s): State<SharedState>,
     ApiPath(key): ApiPath<String>,
 ) -> ApiResult<Json<query::Device>> {
-    let model = s.config.model().await?;
     let store = s.logs.writer().store().clone();
     let f = query::DeviceFilter {
         key: Some(key),
         ..Default::default()
     };
-    let (items, _) = tokio::task::spawn_blocking(move || query::devices(&store, &model, &f))
+    let (items, _) = tokio::task::spawn_blocking(move || query::devices(&store, &f))
         .await
         .map_err(|e| ApiError::from(anyhow::anyhow!("device task: {e}")))?
         .map_err(map_err)?;
@@ -265,7 +260,6 @@ async fn device_protection(
     ApiQuery(q): ApiQuery<ProtectionQuery>,
 ) -> ApiResult<Json<super::protection::Protection>> {
     let (sc, used) = scope(&s, q.window.as_deref(), &q.range, q.edge.as_deref())?;
-    let model = s.config.model().await?;
     let store = s.logs.writer().store().clone();
     let k = key.clone();
     let sc2 = sc.clone();
@@ -277,18 +271,8 @@ async fn device_protection(
     if !seen.complete {
         used.cut("row_cap");
     }
-    // A device seen only on integrated edges: their UniFi assignment chooses, so this
-    // configuration's client entries name it nowhere.
-    let (configured, client) = if seen.only_integrated {
-        (super::protection::by_unifi_assignment(), None)
-    } else {
-        let (mac, ip, client) = super::protection::identity(&model, &key, seen.last_ip.as_deref());
-        (super::protection::configured(&model, mac.as_deref(), ip), client)
-    };
     Ok(Json(super::protection::Protection {
-        configured,
         device: key,
-        client,
         observed: seen.observed,
         complete: seen.complete,
         range: used,
@@ -317,13 +301,6 @@ async fn profile_reach(
         used.cut("row_cap");
     }
     Ok(Json(super::protection::Reach {
-        clients: model
-            .clients
-            .iter()
-            .filter(|c| c.profile.as_deref() == Some(id.as_str()))
-            .map(|c| c.name.clone())
-            .collect(),
-        is_default: model.settings.default_profile.as_deref() == Some(id.as_str()),
         profile: id,
         devices,
         by_reason,
@@ -335,7 +312,7 @@ async fn profile_reach(
 
 #[derive(Clone, Debug, Deserialize, JsonSchema)]
 pub struct SummaryQuery {
-    /// A device key (its client name, MAC or address).
+    /// A device key (its MAC or address).
     pub device: Option<String>,
     /// A profile id (instead of device).
     pub profile: Option<String>,
@@ -556,7 +533,7 @@ pub fn routes() -> Routes {
             Op::get(
                 "/devices",
                 "listDevices",
-                "The devices in the logged records of the range (else the retention window), filtered by q, profile, client and edge, paged; each with its blocked count and what the configuration gives it now",
+                "The devices in the logged records of the range (else the retention window), filtered by q, profile and edge, paged; each with its blocked count",
                 "logs",
             )
             .query::<DeviceQuery>()
@@ -588,7 +565,7 @@ pub fn routes() -> Routes {
             Op::get(
                 "/profiles/{id}/reach",
                 "getProfileReach",
-                "The devices whose records name the profile in the range, by how the edge chose it (A-4), with the client entries and default that give it now",
+                "The devices whose records name the profile in the range, by how the edge chose it (A-4)",
                 "logs",
             )
             .query::<ProtectionQuery>()

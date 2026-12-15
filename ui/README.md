@@ -288,6 +288,5 @@ edits in memory until the server restarts. Use sample values only.
 - In **Profiles**, open Default to review block bundles, blocked replies
   and assignments across both edges. The edge filter limits the list
   counts. Edits still affect every assignment of the shared profile.
-  Cabin is offline and has not confirmed activation. Office is a standalone edge.
-- In **Controller settings**, turn writes off to try read-only access.
-  Demo writes simulate immediate verification. They never reach UniFi.
+  Cabin is offline and has not confirmed activation.
+- Demo writes simulate immediate verification. They never reach UniFi.

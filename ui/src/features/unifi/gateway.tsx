@@ -41,14 +41,14 @@ function Preflight({ report }: { report?: GatewayStatus | null }) {
 
 export function GatewayPolicy({ edge }: { edge: string }) {
   const settings = useEdgeResolved(edge);
-  const integrated = useEdgeUnifi(edge);
-  const unsupported = integrated?.gateway_unavailable;
+  const controller = useEdgeUnifi(edge);
+  const unsupported = controller?.gateway_unavailable;
   const status = useEdgeStatus(edge, 10_000);
   const view = settings.data;
   const effective = view?.effective as EdgeDef | undefined;
   if (settings.error) return <p role="alert">{errorMessage(settings.error)}</p>;
   if (!view || !effective) return <p>Reading gateway settings…</p>;
-  if (effective.platform !== "unifi" || !integrated) return <p>Gateway destination access requires a UniFi edge connected to this gateway’s controller.</p>;
+  if (!controller) return <p>Gateway destination access requires this gateway’s controller to be connected.</p>;
   const report = !status.isError && status.data?.online ? status.data.gateway : null;
   return <section className="space-y-3 border-t pt-4">
     <h3 className="font-medium">Gateway destination access</h3>

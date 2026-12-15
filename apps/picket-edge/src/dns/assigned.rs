@@ -1,7 +1,5 @@
-//! Profile choice on an integrated edge (#729): who a query comes from and which profile the
-//! applied UniFi assignment ([`crate::assignment`]) gives it. A standalone edge keeps
-//! [`super::profiles`]; on an integrated edge the default profile, client entries and
-//! `admitted_sources` don't apply, and neither do any address lists.
+//! Profile choice (#729): who a query comes from and which profile the applied UniFi assignment
+//! ([`crate::assignment`]) gives it.
 //!
 //! - **Link.** The link a query came in on: UDP's `IP_PKTINFO`, or a link-local IPv6 peer's
 //!   scope. A stream (TCP, DoT, DoH) has neither; its handshake proved the peer answers on the
@@ -197,10 +195,9 @@ pub(crate) fn route_link(t: &Table, ip: IpAddr) -> Result<Option<u32>, ()> {
 }
 
 /// The source of a query from `ip`, arrived on `ingress` when the transport knows it, under the
-/// interface read `t`.
+/// interface read `t`. `local`: the address is this host's own ([`super::interfaces::Snapshot::is_own`]).
 pub fn identify(ip: IpAddr, ingress: Option<u32>, nb: &NeighbourMap, t: &Table, local: bool) -> Source {
     let ip = ip.to_canonical();
-    let local = local || ip.is_loopback();
     let mut s = Source {
         ip,
         link: None,
@@ -429,11 +426,6 @@ impl Cache {
     }
 }
 
-/// Whether `rt` is an integrated edge's config (it has its UniFi controller).
-pub fn integrated(rt: &DnsRuntime) -> bool {
-    rt.config.unifi.integrated()
-}
-
 /// The source of a query from `ip` (arrived on `ingress`) under one interface snapshot, with the
 /// device it is: its verified MAC, else its address.
 fn identity_in(
@@ -445,26 +437,21 @@ fn identity_in(
     let ip = ip.to_canonical();
     // A stale table still knows the edge's own addresses: they stay local.
     let table = snap.last_table();
-    let local = table.addrs.contains_key(&ip);
+    let local = snap.is_own(ip);
     let s = identify(ip, ingress, &edge.neighbours.snapshot(), table, local);
-    let device = Device {
-        ip,
-        mac: s.mac,
-        mac_client: None,
-        range_client: None,
-    };
+    let device = Device { ip, mac: s.mac };
     let key = s.mac.map_or(DeviceKey::Addr(ip), DeviceKey::Mac);
     (s, device, key)
 }
 
-/// The device a source is on an integrated edge: its MAC verified on its link, else its address.
+/// The device a source is: its MAC verified on its link, else its address.
 /// `ingress`: the transport's ([`Inbound::ingress`](super::pipeline::Inbound), or
 /// [`peer_ingress`] for a stream).
 pub fn identity(edge: &Edge, ip: IpAddr, ingress: Option<u32>) -> (Source, Device, DeviceKey) {
     identity_in(edge, &edge.dns.interfaces.snapshot(), ip, ingress)
 }
 
-/// A query's source and choice on an integrated edge, with what its record says of them.
+/// A query's source and choice, with what its record says of them.
 pub struct Resolved {
     pub device: Device,
     pub key: DeviceKey,
@@ -512,8 +499,9 @@ impl Resolved {
 }
 
 /// Choose under the config captured for this query. A live request carries
-/// an origin verdict (unproven for ordinary clients). Explanations carry
-/// none and have no side effects.
+/// an origin verdict (unproven for ordinary clients). Explanations and re-checks of a temporary
+/// allow's policy carry none and have no side effects. They judge by the last interface table
+/// read: a failed read grants no query, but doesn't end what was allowed either.
 pub fn resolve_arrived(
     edge: &Edge,
     rt: &DnsRuntime,
@@ -563,10 +551,11 @@ pub fn resolve_arrived(
             return out;
         }
     };
-    let Some(table) = snap.fresh_table() else {
-        if origin.is_some() {
-            edge.dns.interfaces.ask_refresh();
-        }
+    let Some(table) = snap
+        .fresh_table()
+        .or_else(|| origin.is_none().then(|| snap.last_table()))
+    else {
+        edge.dns.interfaces.ask_refresh();
         out.refusal = Some(Refusal::UnknownNetwork);
         out.held = Some(held);
         return out;
@@ -749,7 +738,7 @@ pub fn sweep_conflicts(edge: &Edge, usable: Option<&Assignment>) {
     }
 }
 
-/// The profile a device gets without a name in its request, on an integrated edge: for a
+/// The profile a device gets without a name in its request: for a
 /// temporary allow's governing profiles. Only a MAC verified at `ip` on its link (`link`, the
 /// one its neighbour entry is on; else the route back's) counts (an address alone never
 /// carries an allow); `None` when it isn't, or the choice refuses.
@@ -1111,7 +1100,7 @@ mod tests {
         let mut s = on(LAN, "192.168.1.81", Some(mac(1)));
         s.ambiguous = true;
         assert_eq!(sel(&a, s, None), Err(Refusal::UnresolvedIdentity));
-        let lo = identify(ip("127.0.0.1"), Some(1), &nb, &t, false);
+        let lo = identify(ip("127.0.0.1"), Some(1), &nb, &t, true);
         assert_eq!(sel(&a, lo, None), Err(Refusal::GatewayUnverified));
         let own = identify(ip("192.168.1.1"), Some(LAN), &nb, &t, true);
         assert_eq!(

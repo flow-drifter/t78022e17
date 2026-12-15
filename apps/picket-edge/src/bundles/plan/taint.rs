@@ -226,8 +226,7 @@ fn differing(a: &Map<String, Value>, b: &Map<String, Value>) -> Vec<String> {
 }
 
 /// Rule 1: the global fields that changed. Every field but those that never taint and those the
-/// other rules read: `profiles` (only a profile added or removed, and any profile's
-/// `admitted_sources`, are global), `lookup_providers` (the provider units), and `upstreams`,
+/// other rules read: `profiles` (only a profile added or removed is global), `lookup_providers` (the provider units), and `upstreams`,
 /// `upstream_groups` and `forward_zones` (rule 3). `listeners` count without their `limits`, and
 /// `limits` without `client_qps` and `client_inflight`. A field this list doesn't name taints.
 pub fn global_changes(old: &EdgeConfig, new: &EdgeConfig) -> Vec<String> {
@@ -272,28 +271,13 @@ pub fn global_changes(old: &EdgeConfig, new: &EdgeConfig) -> Vec<String> {
     if names(old) != names(new) {
         out.push("profiles".to_owned());
     }
-    for (name, p) in &new.profiles {
-        if old
-            .profiles
-            .get(name)
-            .is_some_and(|o| o.admitted_sources != p.admitted_sources)
-        {
-            out.push(format!("profiles.{name}.admitted_sources"));
-        }
-    }
     out
 }
 
 /// Rule 2: the profile's own fields that changed, other than those that never taint (`ttl`,
-/// `firewall`, `query_log`, `temporary_allows`) and `admitted_sources` (global).
+/// `firewall`, `query_log`, `temporary_allows`).
 pub fn profile_changes(old: &Profile, new: &Profile) -> Vec<String> {
-    const SKIP: [&str; 5] = [
-        "ttl",
-        "firewall",
-        "query_log",
-        "temporary_allows",
-        "admitted_sources",
-    ];
+    const SKIP: [&str; 4] = ["ttl", "firewall", "query_log", "temporary_allows"];
     let strip = |p: &Profile| {
         let mut m = object(serde_json::to_value(p))?;
         for k in SKIP {
@@ -724,15 +708,6 @@ mod tests {
         assert!(global_changes(&a, &b).is_empty(), "{:?}", global_changes(&a, &b));
         b.limits.max_rrset_records = 3;
         assert_eq!(global_changes(&a, &b), vec!["limits".to_owned()]);
-        let mut c = a.clone();
-        c.default_profile = Some("home".into());
-        assert_eq!(global_changes(&a, &c), vec!["default_profile".to_owned()]);
-        let mut d = a.clone();
-        d.profiles.get_mut("home").unwrap().admitted_sources = vec!["10.0.0.0/8".into()];
-        assert_eq!(
-            global_changes(&a, &d),
-            vec!["profiles.home.admitted_sources".to_owned()]
-        );
         // A profile's ttl never taints; its block response does.
         let (mut x, y) = (profile(&[], &["ads"]), profile(&[], &["ads"]));
         x.ttl.min = 9;
@@ -745,10 +720,10 @@ mod tests {
         );
     }
 
-    /// A routine block update taints nothing; a client-table change taints every profile, whose
+    /// A routine block update taints nothing; a global change taints every profile, whose
     /// changing ladder bundles then stage.
     #[test]
-    fn a_client_change_taints_every_profile() {
+    fn a_global_change_taints_every_profile() {
         let a = cfg(&[
             ("home", profile(&[], &["ads"])),
             ("kids", profile(&[], &["games"])),
@@ -760,11 +735,7 @@ mod tests {
         let t = closure(Some(&a), &a, &facts, &BTreeSet::new());
         assert_eq!(t, Tainted::default());
         let mut b = a.clone();
-        b.clients.push(picket_api::edge_config::Client {
-            name: "tablet".into(),
-            profile: Some("kids".into()),
-            ..Default::default()
-        });
+        b.limits.max_rrset_records += 1;
         let t = closure(Some(&a), &b, &facts, &BTreeSet::new());
         assert_eq!(t.profiles.len(), 2);
         assert_eq!(

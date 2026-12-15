@@ -28,7 +28,7 @@ use picket_edge_helper::fast;
 use picket_edge_helper::ipset::{SetFamily, SetType};
 use picket_edge_helper::iptables::exec::parse_ip_addr_json;
 use picket_edge_helper::iptables::nat::IfAddr;
-use picket_edge_helper::iptables::{ExecError, Family, Platform, TableName};
+use picket_edge_helper::iptables::{ExecError, Family, TableName};
 use picket_edge_helper::rules::Desired;
 use picket_edge_helper::server::{self, Server, ServerConfig};
 use picket_edge_helper::shared::{Mailbox, Shared};
@@ -78,7 +78,7 @@ impl Harness {
             watcher.is_healthy(),
             "lock watcher should arm on tempdir lock file"
         );
-        let mut e = Engine::new(b.clone(), shared.clone(), Platform::Unifi);
+        let mut e = Engine::new(b.clone(), shared.clone());
         e.startup();
         let mut req = lan();
         if with_nat {
@@ -408,7 +408,7 @@ fn udapi_state_atomic_replace_triggers_repair() {
     let shared = Shared::new();
     let (etx, erx) = sync_channel::<Cmd>(engine::CMD_QUEUE);
     let _udapi = watch_udapi(&state_path, shared.clone(), etx.clone()).expect("udapi watcher arms");
-    let mut e = Engine::new(b.clone(), shared.clone(), Platform::Unifi);
+    let mut e = Engine::new(b.clone(), shared.clone());
     e.startup();
     assert!(e.apply(&lan()).unwrap().rules_ok);
     let _ = shared.take_wake();
@@ -463,7 +463,7 @@ async fn lock_and_state_burst_never_causes_busy_on_disable() {
     let (etx, erx) = sync_channel::<Cmd>(engine::CMD_QUEUE);
     let _udapi = watch_udapi(&state_path, shared.clone(), etx.clone()).unwrap();
     let watcher = LockWatch::new(lock_path.clone(), shared.clone(), etx.clone());
-    let mut e = Engine::new(b.clone(), shared.clone(), Platform::Unifi);
+    let mut e = Engine::new(b.clone(), shared.clone());
     e.startup();
     assert!(e.apply(&lan()).unwrap().rules_ok);
     let _ = shared.take_wake();
@@ -588,7 +588,7 @@ fn lock_created_during_apply_stays_on_two_second_reassert() {
     let (etx, erx) = sync_channel::<Cmd>(engine::CMD_QUEUE);
     let watcher = LockWatch::new(lock_path.clone(), shared.clone(), etx.clone());
     assert!(!watcher.is_healthy());
-    let mut e = Engine::new(b.clone(), shared.clone(), Platform::Unifi);
+    let mut e = Engine::new(b.clone(), shared.clone());
     e.startup();
     let engine_thread = std::thread::spawn(move || engine::run_with_watcher(e, erx, Some(watcher)));
 
@@ -715,7 +715,7 @@ fn address_read_failure_leaves_rules_ok_true_when_filter_verifies() {
     );
     b.st().addrs = fixture_addrs();
     let shared = Shared::new();
-    let mut e = Engine::new(b.clone(), shared, Platform::Unifi);
+    let mut e = Engine::new(b.clone(), shared);
     e.startup();
     let mut r = lan();
     r.redirect = vec![redirect(true)];

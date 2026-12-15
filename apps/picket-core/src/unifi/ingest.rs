@@ -1,4 +1,4 @@
-//! `POST /v1/unifi/inventory`: an integrated edge's read of its own controller (module docs of
+//! `POST /v1/unifi/inventory`: an edge's read of its own controller (module docs of
 //! [`crate::unifi`]). Gzip JSON (`Content-Encoding: gzip`) or plain JSON, at most
 //! [`MAX_INVENTORY_BYTES`] decoded.
 //!

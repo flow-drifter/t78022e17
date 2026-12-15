@@ -34,7 +34,7 @@ pub const REREAD_EVERY: Duration = Duration::from_secs(2);
 
 /// `aa:bb:cc:dd:ee:ff`.
 pub fn format_mac(m: &Mac) -> String {
-    m.iter().map(|b| format!("{b:02x}")).collect::<Vec<_>>().join(":")
+    crate::dns::assigned::MacText::new(m).as_str().to_owned()
 }
 
 /// Parses `aa:bb:cc:dd:ee:ff` (any case).

@@ -1,8 +1,7 @@
 // What the pages read that the demo works out from its own state: the delivery of a configuration
-// save, what needs attention, a write's preview, the diagnostic lines and the SQS queues.
+// save, what needs attention, the diagnostic lines and the SQS queues.
 import { describe, expect, it } from "vitest";
 import type { components } from "../src/api/schema";
-import type { SeenDevice } from "../src/api/types";
 import core from "../src/test/fixtures/core.json";
 import kinds from "../src/test/fixtures/alert-kinds.json";
 import wave5 from "../src/test/fixtures/w5.json";
@@ -26,7 +25,7 @@ describe("a configuration save's delivery", () => {
     const { state, request } = demo();
     const status = (edge: string, after: number) => request<Schemas["EdgeStatusView"]>("GET", `/edges/${edge}/status`, undefined, after).body;
     const before = status("e-home", 0);
-    const saved = request<Schemas["Outcome"]>("PUT", "/clients/emma-tablet", { ...state.clients[0], tags: ["tablet"] });
+    const saved = request<Schemas["Outcome"]>("PUT", "/profiles/kids", { ...state.profiles[1], query_log: "none" });
     const effects = saved.body.effects!;
     expect(effects).toMatchObject({ edges: ["e-home", "e-office", "e-cabin"], blocked: {}, none: false });
     expect(effects.revision).toBeGreaterThan(before.config_revision!);
@@ -37,14 +36,12 @@ describe("a configuration save's delivery", () => {
     expect(status("e-cabin", 60_000).rollout.config).toMatchObject({ published: effects.edge_configs["e-cabin"], state: "pending", reason: "offline" });
   });
 
-  it("gives a listener, profile, order and default profile save effects, and says when a save changes no edge", () => {
+  it("gives a listener and a profile save effects, and says when a save changes no edge", () => {
     const { state, request } = demo();
     const listener = request<{ items: object[] }>("GET", "/listeners").body.items[0];
     const writes: [string, unknown][] = [
       ["/listeners/lan-dns", listener],
       ["/profiles/kids", { ...state.profiles[1], query_log: "none" }],
-      ["/clients/order", { names: state.clients.map((c) => c.name).reverse() }],
-      ["/settings", { default_profile: "kids" }],
     ];
     for (const [path, body] of writes) {
       const { status, body: answer } = request<{ effects?: Schemas["Effects"] }>("PUT", path, body);
@@ -73,34 +70,10 @@ describe("what needs attention", () => {
   it("watches an approved edge that has not connected until its alert is due", () => {
     const { request } = demo();
     const pending = request<{ items: { key_path: string }[] }>("GET", "/edges/pending").body.items[0];
-    const { id } = request<{ id: string }>("POST", `/edges/pending/${pending.key_path}/approve`, { name: "Garage", platform: "unifi" }).body;
+    const { id } = request<{ id: string }>("POST", `/edges/pending/${pending.key_path}/approve`, { name: "Garage" }).body;
     const watched = (after: number) => request<Schemas["Attention"]>("GET", "/attention", undefined, after).body.watched;
     expect(watched(60_000)).toMatchObject([{ alert_kind: "edge_offline", edge: id, alert_after_s: 300 }]);
     expect(watched(301_000)).toEqual([]);
-  });
-});
-
-describe("a write's preview", () => {
-  it("names the devices a save then moves, changes nothing, and gives the save's refusal", () => {
-    const { state, request } = demo();
-    const configured = () => Object.fromEntries(request<{ items: SeenDevice[] }>("GET", "/devices").body.items.map((d) => [d.key, d.configured]));
-    const preview = (body: Schemas["ImpactBody"]) => request<Schemas["Impact"]>("POST", "/config/impact", body).body;
-    const before = configured();
-    const printers = { ...state.clients[2], profile: "kids" };
-    const items = preview({ kind: "client", op: "put", id: "office-printers", body: printers }).affected.devices_changed!.items;
-    expect(items.map((d) => d.key)).toEqual(["10.0.20.5"]);
-    expect(configured()).toEqual(before);
-    request("PUT", "/clients/office-printers", printers);
-    expect(configured()["10.0.20.5"]).toEqual(items[0].after);
-
-    const moved = preview({ kind: "settings", op: "put", body: { default_profile: "guests" } }).affected;
-    expect(moved.profiles).toEqual(["default", "guests"]);
-    expect(moved.devices_changed!.items.map((d) => d.key)).toEqual(["10.0.10.31"]);
-    expect(preview({ kind: "client", op: "create", body: { name: "emma-tablet" } })).toMatchObject({ accepted: false, refusal: { status: 409, code: "conflict" } });
-    // A rename can't take another entry's name either, and the refused save changes neither.
-    const clients = structuredClone(state.clients);
-    expect(request("PUT", "/clients/guest-wifi", { ...clients[3], name: "emma-tablet" }).status).toBe(409);
-    expect(state.clients).toEqual(clients);
   });
 });
 

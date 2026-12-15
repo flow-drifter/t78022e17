@@ -1,10 +1,9 @@
-//! The config object as the DNS data path compiles it (api.md §4; core is untrusted as seen by
-//! the edge): the runtime (profiles, clients, allowed sources, forward zones, listeners), the
-//! upstream pool's configuration (trust stores parsed, plain upstreams refused to public IPs),
-//! and profile choice and special names over addresses and names drawn from the input.
+//! The config object as the DNS data path compiles it (core is untrusted as seen by the edge): the
+//! runtime (profiles, forward zones, listeners), the upstream pool's configuration (trust stores
+//! parsed, plain upstreams refused to public IPs), and special names over names drawn from the
+//! input.
 #![no_main]
 
-use std::net::IpAddr;
 use std::sync::Arc;
 
 use libfuzzer_sys::fuzz_target;
@@ -21,18 +20,7 @@ fuzz_target!(|data: &[u8]| {
     let Ok(rt) = DnsRuntime::build(Arc::clone(&cfg)) else {
         return;
     };
-    let ip: IpAddr = match rest.len() {
-        n if n >= 17 => IpAddr::from(<[u8; 16]>::try_from(&rest[1..17]).unwrap()),
-        n if n >= 5 => IpAddr::from(<[u8; 4]>::try_from(&rest[1..5]).unwrap()),
-        _ => IpAddr::from([192, 168, 1, 10]),
-    };
-    let mac = (rest.len() >= 23).then(|| <[u8; 6]>::try_from(&rest[17..23]).unwrap());
-    let d = rt.device(ip, mac);
-    let _ = d.key();
-    let _ = rt.clients.log_name(&d);
     let named = std::str::from_utf8(rest).ok().filter(|s| s.len() < 64);
-    let _ = rt.choose(None, &d);
-    let _ = rt.choose(named, &d);
     if let Some(n) = named
         && let Ok(w) = picket_wire::WireName::from_text(n)
     {

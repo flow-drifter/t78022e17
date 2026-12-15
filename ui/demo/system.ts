@@ -158,7 +158,7 @@ export const DEMO_SECRETS = [
 ];
 
 /** The settings core stores as one value each although they are objects (settings.rs `KEYS`). The cross-check is stored per field (#71). */
-const WHOLE = new Set(["resolver", "default_profile"]);
+const WHOLE = new Set(["resolver"]);
 
 /** Keys deeper in a section that core stores whole although they may be objects (settings.rs `KEYS`). */
 const WHOLE_PATHS = new Set(["alerts.delays", "web.tls"]);
@@ -400,12 +400,12 @@ export function withSystem(inner: Inner): Inner {
     const st = system(s);
     const path = rawPath.replace(/\/$/, "") || "/";
     const seg = path.split("/").filter(Boolean).map(decodeURIComponent);
-    /** The settings view: the inner one with the stored settings. Sections another part of the demo keeps (the default profile, the LAN CA's zones) stay its own. */
+    /** The settings view: the inner one with the stored settings. Sections another part of the demo keeps (the LAN CA's zones) stay its own. */
     const settingsView = (): Answer => {
       const a = inner(s, "GET", "/settings", new URLSearchParams(), undefined, now);
       if (a.status !== 200) return a;
       const v = a.body as { settings: Rec };
-      return ok({ ...v, settings: { ...st.settings, default_profile: v.settings.default_profile, lanca: v.settings.lanca }, stored: [...st.stored].sort((a, b) => a.localeCompare(b)) });
+      return ok({ ...v, settings: { ...st.settings, lanca: v.settings.lanca }, stored: [...st.stored].sort((a, b) => a.localeCompare(b)) });
     };
 
     if (method === "GET") {
@@ -458,13 +458,8 @@ export function withSystem(inner: Inner): Inner {
       // Core refuses null at a section, but the cross-check's, which resets each of its fields (#71).
       const nulled = Object.entries(patch).filter(([k, v]) => v === null && !WHOLE.has(k) && k !== "crosscheck" && typeof st.fresh[k] === "object" && st.fresh[k] !== null);
       if (nulled.length > 0) return refuse(422, "invalid", `${nulled.map(([k]) => k).join(", ")}: a section can't be reset whole; reset its settings one by one`);
-      // The default profile and the LAN CA's zones are changed on their own pages (demo/api.ts, demo/network.ts).
-      if ("default_profile" in patch || "lanca" in patch) {
-        const a = inner(s, method, rawPath, q, body, now);
-        // The default profile is a stored key like any other, once the delegated write took it.
-        if (a.status === 200 && "default_profile" in patch) markStored(st, "default_profile", patch.default_profile !== null);
-        return a;
-      }
+      // The LAN CA's zones are changed on their own page (demo/network.ts).
+      if ("lanca" in patch) return inner(s, method, rawPath, q, body, now);
       const issues = settingsIssues(patch);
       if (issues.length > 0) return refuse(422, "invalid", "the settings were refused", issues);
       applyPatch(st, patch);
@@ -535,30 +530,6 @@ export function withRevisions(inner: Inner): Inner {
     }
     const a = inner(s, method, rawPath, q, body, now);
     if (method === "GET" && a.status === 200 && /^\/(profiles|edges)\/[^/]+\/resolved$/.test(path)) return ok({ ...(a.body as object), revision: revisionOf(a.body as { stored?: unknown; effective?: unknown }) });
-    return a;
-  };
-}
-
-/**
- * Client entries (#266): an entry as read carries its revision, and a save sent with an older one
- * (`base_revision`) is refused (`409 intent_changed`), nothing changed, as core refuses it.
- */
-export function withClientRevisions(inner: Inner): Inner {
-  // The revision of what is stored, whatever revision a save sent back with the entry it read.
-  const revisionOf = (c: unknown) => hex(`client:${JSON.stringify({ ...(c as object), revision: undefined })}`, 32);
-  const revised = (c: unknown) => ({ ...(c as object), revision: revisionOf(c) });
-  return (s, method, rawPath, q, body, now) => {
-    const path = rawPath.replace(/\/$/, "") || "/";
-    const one = /^\/clients\/[^/]+$/.test(path) && path !== "/clients/order";
-    const base = q.get("base_revision");
-    if (method === "PUT" && one && base !== null) {
-      const cur = inner(s, "GET", path, new URLSearchParams(), undefined, now);
-      if (cur.status === 200 && revisionOf(cur.body) !== base) return refuse(409, "intent_changed", "this client changed since it was read: read it again and save on what it holds now");
-    }
-    const a = inner(s, method, rawPath, q, body, now);
-    if (method !== "GET" || a.status !== 200) return a;
-    if (one) return ok(revised(a.body));
-    if (path === "/clients") return ok({ ...(a.body as object), items: (a.body as { items: unknown[] }).items.map(revised) });
     return a;
   };
 }

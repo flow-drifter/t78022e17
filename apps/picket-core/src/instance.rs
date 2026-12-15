@@ -441,10 +441,6 @@ fn create_databases(dir: &Path, settings: &crate::settings::Settings, hash: &str
             "lanca.zones".into(),
             Some(serde_json::json!(settings.lanca.zones)),
         ),
-        (
-            "default_profile".into(),
-            Some(serde_json::json!(crate::config::system::DEFAULT_PROFILE)),
-        ),
     ];
     if settings.metrics.enabled {
         rows.push(("metrics.enabled".into(), Some(serde_json::json!(true))));

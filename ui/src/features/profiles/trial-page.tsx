@@ -32,7 +32,8 @@ import { stageText } from "@/features/queries/reason";
 import { endFollow, followEffects, type Follow } from "@/features/rollout/follow";
 import { ConfigRollout, followConfigChange, useEdgeStatuses } from "@/features/rollout/rollout";
 import { CHANGES_READ, TRIAL_SERIES, getProfileResolved, profileFollowKey, trialCount, trialLines, useNewestChanges, useReach, useTrialCounts, useTrialResults } from "./data";
-import { endpointLine, reachConsumers, reachLines } from "./impact";
+import { useProfileUsage } from "@/features/unifi/usage";
+import { assignmentConsumers, reachLine } from "./impact";
 import { TRIAL_FACTS, awaitingFirstBuild, enforceTrial, intentOf, stopTrial, trialCoverage, trialDevices, trialNames, trialStart, trialTotal, unknownLimits } from "./model";
 import type { TrialSearch } from "./search";
 
@@ -58,7 +59,8 @@ function Decide({ profile, bundleId, onTrial }: { profile: ProfileDef; bundleId:
   React.useEffect(() => {
     latestEdges.current = edges;
   });
-  const { reach, failed } = useReach(id);
+  const reach = useReach(id);
+  const usage = useProfileUsage();
   const action = useOutcome();
   const [asking, setAsking] = React.useState<"enforce" | "stop" | null>(null);
   // The profile changed between this page's read and the confirmation: it is read again and the
@@ -105,7 +107,6 @@ function Decide({ profile, bundleId, onTrial }: { profile: ProfileDef; bundleId:
     if (again.status === "success" && (again.data.trial_bundles ?? []).includes(bundleId)) setAsking(what);
   };
   const changedNote = changed === "read" ? "The profile was changed elsewhere after this page read it, so nothing was saved. It has been read again, and this asks again for the profile as it is now. " : "";
-  const who = reach ? reachLines(reach) : [failed ? "Who gets this profile could not be read." : "Who gets this profile is still being read."];
   return (
     <Panel title="Decide" description="A trial runs until you stop it or enforce the bundle. Nothing here changes a reply until you confirm.">
       <div className="space-y-3">
@@ -128,7 +129,7 @@ function Decide({ profile, bundleId, onTrial }: { profile: ProfileDef; bundleId:
                 <span className="font-medium">Enforce.</span> The bundle moves to the end of the profile&apos;s block list. Names it matches are then blocked for every device that gets this profile, not only the devices listed above.
               </li>
             </ul>
-            <p className="text-small text-muted-foreground">{who.join(" ")}</p>
+            <p className="text-small text-muted-foreground">{reachLine(reach)}</p>
             {changed && (
               <p role="alert" className="rounded-md border border-attention/50 bg-attention-surface p-2 text-body text-attention-foreground">
                 {changed === "read"
@@ -163,9 +164,9 @@ function Decide({ profile, bundleId, onTrial }: { profile: ProfileDef; bundleId:
         open={asking === "enforce"}
         onOpenChange={(o) => !o && setAsking(null)}
         title={`Enforce ${bundleId} for the whole profile ${profile.name || id}?`}
-        effect={`${changedNote}The bundle leaves the trial list and joins the end of the block list. Names it matches are blocked for every device that gets this profile, once the edges apply the change. ${endpointLine(reach?.endpoint)}`}
-        consumers={reachConsumers(reach, failed, "names the bundle matches are blocked")}
-        none="No client entry assigns this profile and no seen device gets it as the default."
+        effect={`${changedNote}The bundle leaves the trial list and joins the end of the block list. Names it matches are blocked for every device that gets this profile, once the edges apply the change. ${reachLine(reach)}`}
+        consumers={assignmentConsumers(usage, id, "names the bundle matches are blocked")}
+        none="No assignment uses this profile."
         confirmLabel="Enforce for the whole profile"
         onConfirm={() => {
           setAsking(null);
@@ -201,7 +202,7 @@ export function TrialPage() {
   const statuses = useBundleStatuses();
   const devices = useSeenDevices();
   const since = useTrialSince(profileId, bundleId);
-  const { reach } = useReach(profileId);
+  const reach = useReach(profileId);
   const p = profile.data;
   const onTrial = (p?.trial_bundles ?? []).includes(bundleId);
   const waiting = onTrial && awaitingFirstBuild(bundleId, statuses.data) === true;
@@ -346,7 +347,7 @@ export function TrialPage() {
           item={{
             tone: "info",
             title: `You came here from the device ${escapeControl(labelOf(search.device))}`,
-            effect: `A trial, and enforcing it, cover the whole profile, not this device alone.${reach ? ` ${reachLines(reach)[0]}` : ""}`,
+            effect: ["A trial, and enforcing it, cover the whole profile, not this device alone.", reach && reachLine(reach)].filter(Boolean).join(" "),
             next: results.data
               ? results.data.devices.some((d) => d.key === search.device)
                 ? "It is marked in the list of devices below."

@@ -46,7 +46,7 @@ function statuses(by: Record<string, EdgeStatusView | "unread" | "loading">): Ed
   return { edges: Object.keys(by).map(edge), statuses: m, loading: Object.values(by).includes("loading"), unread: Object.keys(by).filter((id) => by[id] === "unread"), error: null };
 }
 
-const follow = (baseline?: Record<string, string | null>): Follow => ({ what: "Client entry saved", since: SAVED, baseline: baseline ? new Map(Object.entries(baseline)) : undefined });
+const follow = (baseline?: Record<string, string | null>): Follow => ({ what: "Profile saved", since: SAVED, baseline: baseline ? new Map(Object.entries(baseline)) : undefined });
 /** `f` once core answered: the save, made at revision 7, changes edge `a` once its builds are in. */
 const answered = (f: Follow): Follow => ({ ...f, effects: { builds: ["b"], edges: ["a"], edge_configs: {}, blocked: {}, revision: 7, none: false } });
 
@@ -261,13 +261,13 @@ describe("following a change", () => {
     let order!: Follow;
     let deletion!: Follow;
     act(() => void (order = startFollow("clients:list", { what: "Order saved" })));
-    act(() => void (deletion = startFollow("clients:list", { what: "Client entry tablet deleted" })));
+    act(() => void (deletion = startFollow("clients:list", { what: "Profile kids deleted" })));
     act(() => followEffects("clients:list", effects(8), order));
     act(() => endFollow("clients:list", order));
-    expect(here.result.current).toMatchObject({ what: "Client entry tablet deleted" });
+    expect(here.result.current).toMatchObject({ what: "Profile kids deleted" });
     expect(here.result.current?.effects).toBeUndefined();
     act(() => followEffects("clients:list", effects(9), deletion));
-    expect(here.result.current).toMatchObject({ what: "Client entry tablet deleted", effects: { revision: 9 } });
+    expect(here.result.current).toMatchObject({ what: "Profile kids deleted", effects: { revision: 9 } });
     // What is followed now is readable outside React, as it was started, so a save can tell whether
     // another one started there: its effects arriving don't make it another.
     expect(followed("clients:list")).toBe(deletion);
@@ -279,8 +279,8 @@ describe("following a change", () => {
     const here = renderHook(() => useFollow("client:tablet"));
     const other = renderHook(() => useFollow("bundle:b1"));
     expect(here.result.current).toBeNull();
-    act(() => void startFollow("client:tablet", { what: "Client entry saved", since: SAVED }));
-    expect(here.result.current).toMatchObject({ what: "Client entry saved", since: SAVED });
+    act(() => void startFollow("client:tablet", { what: "Profile saved", since: SAVED }));
+    expect(here.result.current).toMatchObject({ what: "Profile saved", since: SAVED });
     expect(other.result.current).toBeNull();
     // A page mounted after the save (the one the save navigated to) sees it too.
     expect(renderHook(() => useFollow("client:tablet")).result.current).not.toBeNull();

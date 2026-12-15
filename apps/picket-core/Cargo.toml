@@ -139,7 +139,8 @@ futures-util.workspace = true
 # a signed test release (core.md §5)
 minisign.workspace = true
 # the end-to-end test runs the real edge foundation against this core (api.md §2–§5)
-picket-edge.workspace = true
+picket-edge = { workspace = true, features = ["testkit"] }
+picket-unifi = { workspace = true, features = ["testkit"] }
 # scripted lookup modules for core's async-lookup tests (core.md §7)
 picket-lookup = { workspace = true, features = ["testkit"] }
 # `/metrics` read by a Prometheus text parser (build-and-test.md §5 Metrics; never in runtime code)

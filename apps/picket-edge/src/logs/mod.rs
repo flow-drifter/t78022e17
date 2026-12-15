@@ -959,7 +959,7 @@ pub(crate) mod tests {
             source_addr: "192.168.1.140".into(),
             device: None,
             profile: Some("kids".into()),
-            selected: Some(picket_api::logs::Selected::ClientRange),
+            selected: Some(picket_api::logs::Selected::NetworkProfile),
             mac: None,
             network: None,
             assignment: None,

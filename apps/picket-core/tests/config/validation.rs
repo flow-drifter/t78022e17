@@ -685,12 +685,6 @@ fn unifi_redirect_rules() {
         c.update(EntityKind::Listener, "lan-dns", json!({"name": "dns", "proto": "dns", "bind": "[::]:5335", "interfaces": ["br0"], "edges": ["e1"]})),
         "redirect_listener",
     );
-    // Debian edges have no UniFi options.
-    let fp2 = picket_api::ids::fingerprint_spki(b"e2");
-    refused(
-        c.create(EntityKind::Edge, json!({"id": "e2", "name": "e2", "key": fp2, "platform": "debian", "firewall": fw, "unifi": {"redirect": {"interfaces": ["br0"]}}})),
-        "redirect_not_unifi",
-    );
 }
 
 /// #729: the gateway's destination access is UniFi's, its protected destinations and
@@ -731,13 +725,6 @@ fn unifi_gateway_destination_rules() {
         ),
         "bad_management",
     );
-    let fp2 = picket_api::ids::fingerprint_spki(b"g2");
-    refused(
-        c.create(EntityKind::Edge, json!({"id": "g2", "name": "g2", "key": fp2, "platform": "debian", "unifi": {"gateway": {"mode": "monitor"}}})),
-        "gateway_not_unifi",
-    );
-    // Off on any platform.
-    c.ok(EntityKind::Edge, json!({"id": "g3", "name": "g3", "key": picket_api::ids::fingerprint_spki(b"g3"), "platform": "debian", "unifi": {"gateway": {"mode": "off"}}}));
     // Within each list's limit, but no room for what the edge adds itself (Core among the
     // management endpoints; Core, time, the controller and the edge's upstreams among the
     // protected destinations): refused here, not turned into an unavailable Enforce on the edge.
@@ -875,70 +862,6 @@ fn crosscheck_group_independence_in_either_order() {
 }
 
 #[test]
-fn references_clients_and_settings() {
-    let mut c = Cfg::new();
-    // One bad reference rejects the save.
-    refused(
-        c.create(
-            EntityKind::Client,
-            json!({"name": "pc", "macs": ["aa:bb:cc:dd:ee:01"], "profile": "nope"}),
-        ),
-        "unknown_profile",
-    );
-    refused(c.create(EntityKind::Client, json!({"name": "pc"})), "no_devices");
-    refused(
-        c.create(EntityKind::Client, json!({"name": "pc", "macs": ["zz"]})),
-        "bad_mac",
-    );
-    c.ok(
-        EntityKind::Client,
-        json!({"name": "pc", "macs": ["AA-BB-CC-DD-EE-01"], "profile": "default", "tags": ["office"]}),
-    );
-    refused(
-        c.create(
-            EntityKind::Client,
-            json!({"name": "pc2", "macs": ["aa:bb:cc:dd:ee:01"]}),
-        ),
-        "duplicate_mac",
-    );
-    // admitted_sources holds address ranges, addresses and MACs, nothing that names an object.
-    c.ok(
-        EntityKind::Profile,
-        json!({"id": "adults", "name": "A", "admitted_sources": ["192.168.1.0/24", "10.0.0.7", "aa:bb:cc:dd:ee:02", "fd00::/8"]}),
-    );
-    for bad in ["pc", "AA-BB-CC-DD-EE-02", " 10.0.0.1", "10.0.0.0/33"] {
-        refused(
-            c.create(
-                EntityKind::Profile,
-                json!({"id": "x", "name": "x", "admitted_sources": [bad]}),
-            ),
-            "bad_source",
-        );
-    }
-    refused(
-        c.create(
-            EntityKind::Profile,
-            json!({"id": "x", "name": "x", "admitted_sources": ["10.0.0.0/8", "10.0.0.0/8"]}),
-        ),
-        "duplicate",
-    );
-    assert!(
-        c.create(
-            EntityKind::Profile,
-            json!({"id": "x", "name": "x", "admitted_sources": [{"network": "office"}]}),
-        )
-        .is_err(),
-        "a reference is no longer an entry"
-    );
-    // Deleting a referenced profile is refused.
-    refused(
-        c.apply(EntityKind::Profile, Op::Delete("default".into())),
-        "unknown_profile",
-    );
-    refused(c.settings(json!({"default_profile": "nope"})), "unknown_profile");
-}
-
-#[test]
 fn system_objects_and_journal() {
     let mut c = Cfg::new();
     for (kind, id) in [
@@ -1045,36 +968,8 @@ fn a_problem_left_by_an_older_release_doesnt_block_other_saves() {
     );
 }
 
-#[test]
-fn client_names_cant_look_like_sources() {
-    // admitted_sources mixes ranges, MACs and client names, so a client name must be neither.
-    let mut c = Cfg::new();
-    for name in [
-        "192.168.1.5",
-        "10.0.0.0/8",
-        "fd00::1",
-        "aa:bb:cc:dd:ee:ff",
-        "AA-BB-CC-DD-EE-FF",
-        " pc",
-        "pc ",
-    ] {
-        refused(
-            c.create(
-                EntityKind::Client,
-                json!({"name": name, "macs": ["aa:bb:cc:dd:ee:01"]}),
-            ),
-            "bad_client_name",
-        );
-    }
-    c.ok(
-        EntityKind::Client,
-        json!({"name": "office pc", "macs": ["aa:bb:cc:dd:ee:01"]}),
-    );
-}
-
-/// `GET /edges/pending` and `PUT /clients/order` are operations of their own: an edge with the
-/// id `pending`, or a client named `order`, could never be read, replaced or deleted under its
-/// own path, so neither can be saved. Only that exact spelling is taken.
+/// `GET /edges/pending` is an operation of its own: an edge with the id `pending` could never be
+/// read, replaced or deleted under its own path, so it can't be saved.
 #[test]
 fn ids_the_api_uses_for_its_own_paths_are_refused() {
     let mut c = Cfg::new();
@@ -1082,32 +977,12 @@ fn ids_the_api_uses_for_its_own_paths_are_refused() {
     refused(
         c.create(
             EntityKind::Edge,
-            json!({"id": "pending", "name": "an edge", "key": key, "platform": "debian"}),
+            json!({"id": "pending", "name": "an edge", "key": key}),
         ),
         "reserved_id",
-    );
-    refused(
-        c.create(
-            EntityKind::Client,
-            json!({"name": "order", "macs": ["aa:bb:cc:dd:ee:01"]}),
-        ),
-        "reserved_id",
-    );
-    c.ok(
-        EntityKind::Client,
-        json!({"name": "Order", "macs": ["aa:bb:cc:dd:ee:01"]}),
-    );
-    c.ok(
-        EntityKind::Client,
-        json!({"name": "pending", "macs": ["aa:bb:cc:dd:ee:02"]}),
     );
     // Every literal segment the API routes beside an entity's `{id}` is reserved for it.
-    for (entity, id) in picket_core::config::validate::RESERVED_IDS {
-        assert!(
-            [("edge", "pending"), ("client", "order")].contains(&(*entity, *id)),
-            "{entity} {id}"
-        );
-    }
+    assert_eq!(picket_core::config::validate::RESERVED_IDS, [("edge", "pending")]);
 }
 
 #[test]
@@ -1154,17 +1029,12 @@ fn core_accepts_exactly_what_an_edge_runs() {
 
     fn at_limits() -> Model {
         let mut m = Model::default();
-        // As many admitted sources as an edge takes.
-        let nets: Vec<String> = (0..lim::PROFILE_SOURCES)
-            .map(|i| format!("10.1.{}.{}/32", i / 256, i % 256))
-            .collect();
         let fw: Vec<Value> = (0..lim::FIREWALL_INTERFACES)
             .map(|i| json!({"name": format!("eth{i}"), "mode": "enforce"}))
             .collect();
         m.edges.insert(
             "e1".into(),
-            serde_json::from_value(json!({"id": "e1", "name": "e1", "platform": "debian",
-                "key": format!("SHA256:{}", "A".repeat(43)),
+            serde_json::from_value(json!({"id": "e1", "name": "e1", "key": format!("SHA256:{}", "A".repeat(43)),
                 "cache": {"size_mib": lim::CACHE_SIZE_MIB.end(), "stale_ttl_s": lim::CACHE_STALE_TTL_S.end(),
                     "stale_max_s": lim::TTL_MAX_S, "prefetch_min_hits": lim::CACHE_PREFETCH_MIN_HITS.end()},
                 "limits": {"client_qps": lim::CLIENT_QPS.end(), "client_inflight": lim::CLIENT_INFLIGHT.end()},
@@ -1237,25 +1107,12 @@ fn core_accepts_exactly_what_an_edge_runs() {
         m.profiles.insert(
             "p".into(),
             serde_json::from_value(json!({"id": "p", "name": "p", "upstream_group": "g0",
-                "admitted_sources": nets, "forward_zones": zones, "lookup_providers": sync,
+                "forward_zones": zones, "lookup_providers": sync,
                 "ttl": {"min": 0, "max": lim::TTL_MAX_S},
                 "temporary_allows": {"self_service": true, "max_duration": format!("{}s", lim::BYPASS_MAX_DURATION_S)}}))
             .unwrap(),
         );
-        m.clients.push(
-            serde_json::from_value(json!({"name": "c",
-                "macs": (0..lim::CLIENT_SOURCES).map(|i| format!("02:00:00:00:{:02x}:{:02x}", i / 256, i % 256)).collect::<Vec<_>>(),
-                "source_ips": (0..lim::CLIENT_SOURCES).map(|i| format!("10.0.{}.{}/32", i / 256, i % 256)).collect::<Vec<_>>(),
-                "tags": (0..lim::CLIENT_TAGS).map(|i| format!("t{i}")).collect::<Vec<_>>()}))
-            .unwrap(),
-        );
         m
-    }
-    /// One more client of its own, the `n`th.
-    fn client(n: usize) -> picket_core::config::model::ClientDef {
-        serde_json::from_value(json!({"name": format!("c{n}"),
-            "source_ips": [format!("10.2.{}.{}/32", n / 256, n % 256)]}))
-        .unwrap()
     }
 
     let base = at_limits();
@@ -1279,7 +1136,7 @@ fn core_accepts_exactly_what_an_edge_runs() {
     };
 
     type Change = fn(&mut Model);
-    let past: [(&str, Option<&str>, &str, Change); 26] = [
+    let past: [(&str, Option<&str>, &str, Change); 22] = [
         ("edge", None, "too_many_listeners", |m| {
             let mut l = m.listeners["l01"].clone();
             l.id = "l99".into();
@@ -1304,19 +1161,6 @@ fn core_accepts_exactly_what_an_edge_runs() {
         }),
         ("listener", Some("limits.udp_payload"), "range", |m| {
             m.listeners.get_mut("l00").unwrap().limits.udp_payload += 1;
-        }),
-        ("client", Some("tags"), "too_many", |m| {
-            m.clients[0].tags.push("one-more".into())
-        }),
-        ("client", Some("macs"), "too_many", |m| {
-            m.clients[0].macs.push("02:00:00:ff:ff:ff".into())
-        }),
-        ("client", Some("source_ips"), "too_many", |m| {
-            m.clients[0].source_ips.push("10.3.0.1/32".into());
-        }),
-        ("profile", Some("admitted_sources"), "too_many", |m| {
-            let p = m.profiles.get_mut("p").unwrap();
-            p.edge.admitted_sources.push("10.3.0.2/32".into());
         }),
         ("profile", Some("ttl"), "range", |m| {
             m.profiles.get_mut("p").unwrap().edge.ttl.max += 1
@@ -1422,26 +1266,14 @@ fn core_accepts_exactly_what_an_edge_runs() {
     // Bounds that need more than a step from `at_limits`: each is checked at the bound, then one
     // past it.
     type OfSize = Box<dyn Fn(usize) -> Model>;
-    let at_and_past: [(&str, Option<&str>, OfSize, usize); 2] = [
-        // Every edge gets every client.
-        (
-            "client",
-            None,
-            Box::new(|n| {
-                let mut m = at_limits();
-                m.clients.extend((1..n).map(client));
-                m
-            }),
-            lim::CLIENTS,
-        ),
-        // The UniFi redirect's networks, on a unifi edge whose dns listener covers them.
+    let at_and_past: [(&str, Option<&str>, OfSize, usize); 1] = [
+        // The UniFi redirect's networks, on an edge whose dns listener covers them.
         (
             "edge",
             Some("unifi.redirect.interfaces"),
             Box::new(|n| {
                 let mut m = at_limits();
                 let e = m.edges.get_mut("e1").unwrap();
-                e.platform = serde_json::from_value(json!("unifi")).unwrap();
                 e.settings.unifi = serde_json::from_value(json!({"redirect": {
                     "interfaces": (0..n).map(|i| format!("br{i}")).collect::<Vec<_>>()}}))
                 .unwrap();
@@ -1470,28 +1302,59 @@ fn core_accepts_exactly_what_an_edge_runs() {
     }
 }
 
+/// As many forward zones as a profile may name.
+fn full_zones() -> Vec<picket_core::config::model::ForwardZoneDef> {
+    (0..picket_api::edge_limits::PROFILE_FORWARD_ZONES)
+        .map(|i| {
+            serde_json::from_value(
+                json!({"id": format!("z{i:03}"), "zone": format!("z{i:03}.example"),
+                "group": "default"}),
+            )
+            .unwrap()
+        })
+        .collect()
+}
+
+/// `n` profiles, each naming every one of [`full_zones`].
+fn full_profiles(n: usize) -> Vec<picket_core::config::model::ProfileDef> {
+    let zones: Vec<String> = full_zones().into_iter().map(|z| z.id).collect();
+    (0..n)
+        .map(|i| {
+            serde_json::from_value(json!({"id": format!("p{i:03}"), "name": format!("p{i}"),
+                "upstream_group": "default", "forward_zones": zones}))
+            .unwrap()
+        })
+        .collect()
+}
+
 /// #172: an edge's whole config object stays within what an edge accepts: past the values an
 /// object may hold (less room for what core adds when it publishes), the save is refused.
 #[test]
 fn an_edge_config_object_past_the_edge_bounds_is_refused() {
-    use picket_api::edge_limits as lim;
     use picket_core::config::validate::validate;
     let mut m = picket_core::config::Model::default();
     m.edges.insert(
         "e1".into(),
-        serde_json::from_value(json!({"id": "e1", "name": "e1", "platform": "debian",
-            "key": format!("SHA256:{}", "A".repeat(43))}))
+        serde_json::from_value(
+            json!({"id": "e1", "name": "e1", "key": format!("SHA256:{}", "A".repeat(43))}),
+        )
         .unwrap(),
     );
-    // 16 clients of 4,096 ranges: each within its own bounds, together more values than an
-    // object may hold.
-    for c in 0..16u32 {
-        let ranges: Vec<String> = (0..lim::CLIENT_SOURCES as u32)
-            .map(|i| format!("10.{c}.{}.{}/32", i / 256, i % 256))
-            .collect();
-        m.clients
-            .push(serde_json::from_value(json!({"name": format!("c{c}"), "source_ips": ranges})).unwrap());
-    }
+    // Each profile within its own bounds, together more values than an object may hold.
+    let (zones, profiles) = (full_zones(), full_profiles(250));
+    m.upstreams.insert(
+        "u".into(),
+        serde_json::from_value(json!({"id": "u", "name": "u", "protocol": "udp",
+            "ip": "192.0.2.53", "port": 53, "operator": "example"}))
+        .unwrap(),
+    );
+    m.upstream_groups.insert(
+        "default".into(),
+        serde_json::from_value(json!({"id": "default", "name": "d", "upstreams": ["u"]})).unwrap(),
+    );
+    m.forward_zones
+        .extend(zones.into_iter().map(|z| (z.id.clone(), z)));
+    m.profiles.extend(profiles.into_iter().map(|p| (p.id.clone(), p)));
     let issues = validate(&m, jiff::Timestamp::now());
     assert!(
         issues
@@ -1500,12 +1363,10 @@ fn an_edge_config_object_past_the_edge_bounds_is_refused() {
         "{:?}",
         issues.iter().map(|i| &i.code).collect::<Vec<_>>()
     );
-    assert!(
-        !issues
-            .iter()
-            .any(|i| i.entity == "client" && i.code == "too_many")
-    );
-    m.clients.truncate(8);
+    assert!(!issues.iter().any(|i| i.code == "too_many"));
+    for n in 100..250 {
+        m.profiles.remove(&format!("p{n:03}"));
+    }
     assert!(
         !validate(&m, jiff::Timestamp::now())
             .iter()
@@ -1735,17 +1596,6 @@ fn forward_zones_conflict_only_within_a_profile() {
 #[test]
 fn profile_warnings() {
     let mut c = Cfg::new();
-    let out = c
-        .create(
-            EntityKind::Profile,
-            json!({"id": "nobody", "name": "n", "admitted_sources": []}),
-        )
-        .unwrap();
-    assert!(
-        out.warnings.iter().any(|w| w.code == "no_sources"),
-        "{:?}",
-        out.warnings
-    );
     // Block answers open no firewall entries, so a custom_ip block page under enforcement needs a
     // local network or a UniFi exception.
     let out = c
@@ -2479,7 +2329,7 @@ fn feed_providers_reference_secrets_like_lookup_providers() {
 
 #[test]
 fn every_kind_has_a_cap() {
-    // README §2 Bounded: every table has an admission bound, not only edges and clients.
+    // README §2 Bounded: every table has an admission bound, not only edges.
     let mut m = picket_core::config::Model::default();
     for i in 0..10_007 {
         let id = format!("u{i}");
@@ -2763,8 +2613,7 @@ fn saves_render_only_the_new_models_affected_edges() {
         take_render_count();
         c.ok(
             EntityKind::Edge,
-            json!({"id": id, "name": id, "platform": "debian",
-            "key": picket_api::ids::fingerprint_spki(id.as_bytes())}),
+            json!({"id": id, "name": id, "key": picket_api::ids::fingerprint_spki(id.as_bytes())}),
         );
         assert_eq!(take_render_count(), 1, "only the new edge, once");
     }
@@ -2773,8 +2622,7 @@ fn saves_render_only_the_new_models_affected_edges() {
     c.update(
         EntityKind::Edge,
         "e1",
-        json!({"name": "renamed", "platform": "debian",
-        "key": picket_api::ids::fingerprint_spki(b"e1")}),
+        json!({"name": "renamed", "key": picket_api::ids::fingerprint_spki(b"e1")}),
     )
     .unwrap();
     assert_eq!(take_render_count(), 1, "no before-model or warning renders");
@@ -2808,26 +2656,18 @@ fn saves_render_only_the_new_models_affected_edges() {
 #[test]
 fn an_existing_edge_object_error_allows_incremental_changes() {
     use picket_core::edges::render::testkit::take_render_count;
+    const MANY: usize = 250;
     let mut c = Cfg::new();
     c.ok(
         EntityKind::Edge,
-        json!({"id": "e1", "name": "e1", "platform": "debian",
-        "key": picket_api::ids::fingerprint_spki(b"e1")}),
+        json!({"id": "e1", "name": "e1", "key": picket_api::ids::fingerprint_spki(b"e1")}),
     );
-    let profile = store::load_model(&c.conn)
-        .unwrap()
-        .settings
-        .default_profile
-        .clone();
     store::with_tx(&mut c.conn, |tx| {
-        for n in 0..18 {
-            let sources: Vec<String> = (0..picket_api::edge_limits::CLIENT_SOURCES)
-                .map(|i| format!("10.{n}.{}.{}/32", i / 256, i % 256))
-                .collect();
-            let client = serde_json::from_value(json!({"name": format!("c{n}"),
-                "source_ips": sources, "profile": profile}))
-            .unwrap();
-            store::write_client(tx, &client)?;
+        for z in full_zones() {
+            store::write_zone(tx, &z)?;
+        }
+        for p in full_profiles(MANY) {
+            store::write_profile(tx, &p)?;
         }
         Ok(())
     })
@@ -2839,38 +2679,24 @@ fn an_existing_edge_object_error_allows_incremental_changes() {
     };
     assert!(too_large(&c));
     take_render_count();
-    c.apply(EntityKind::Client, Op::Delete("c0".into())).unwrap();
+    c.apply(EntityKind::Profile, Op::Delete("p000".into())).unwrap();
     assert_eq!(
         take_render_count(),
         2,
         "a failing new object checks only its old counterpart for comparison with existing errors"
     );
     assert!(too_large(&c), "one change need not remove an existing error");
-    for n in 1..10 {
-        c.apply(EntityKind::Client, Op::Delete(format!("c{n}"))).unwrap();
-    }
-    assert!(!too_large(&c));
-    // Growing back past the limit still introduces a new error and is refused.
-    // Use several additional clients: the precise transition depends on the system profiles.
-    let mut refused_new_error = false;
-    for n in 0..8 {
-        let sources: Vec<String> = (0..picket_api::edge_limits::CLIENT_SOURCES)
-            .map(|i| format!("192.{n}.{}.{}/32", i / 256, i % 256))
-            .collect();
-        let out = c.create(
-            EntityKind::Client,
-            json!({"name": format!("new{n}"),
-            "source_ips": sources, "profile": profile}),
-        );
-        match out {
-            Ok(_) => {}
-            Err(CoreError::Validation(issues)) => {
-                assert!(issues.iter().any(|i| i.code == "config_too_large"));
-                refused_new_error = true;
-                break;
-            }
-            Err(e) => panic!("unexpected refusal: {e}"),
-        }
-    }
-    assert!(refused_new_error);
+    // Once it fits again, the change that would grow it back past the limit is refused.
+    let last = (1..MANY)
+        .find(|n| {
+            c.apply(EntityKind::Profile, Op::Delete(format!("p{n:03}")))
+                .unwrap();
+            !too_large(&c)
+        })
+        .expect("fewer profiles fit");
+    let again = serde_json::to_value(&full_profiles(last + 1)[last].edge).unwrap();
+    let mut body = json!({"id": "again", "name": "again"});
+    body["upstream_group"] = again["upstream_group"].clone();
+    body["forward_zones"] = again["forward_zones"].clone();
+    refused(c.create(EntityKind::Profile, body), "config_too_large");
 }

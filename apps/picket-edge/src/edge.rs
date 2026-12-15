@@ -25,7 +25,7 @@ use crate::logs::LogProducer;
 use crate::logs::shipper::LogControl;
 use crate::metrics::Metrics;
 use crate::neighbours::Neighbours;
-use crate::paths::{DataLayout, HostPlatform};
+use crate::paths::DataLayout;
 use crate::state::StateStore;
 use crate::storage::Storage;
 use crate::supervisor::Supervisor;
@@ -127,7 +127,6 @@ pub struct ConvergenceStatus {
 pub struct Edge {
     pub boot: String,
     pub started: Instant,
-    pub platform: HostPlatform,
     pub config_path: PathBuf,
     pub local: LocalConfig,
     pub layout: DataLayout,
@@ -154,9 +153,9 @@ pub struct Edge {
     pub fw: Arc<crate::firewall::FwClient>,
     /// Temporary allows and the recent-blocks ring (edge.md §12).
     pub bypass: Arc<crate::bypass::Bypass>,
-    /// Core's controller requests and hints for an integrated edge's UniFi worker (#729).
+    /// Core's controller requests and hints for the UniFi worker (#729).
     pub controller: Arc<crate::controller::Controller>,
-    /// The UniFi assignment an integrated edge holds, with its lease (#729).
+    /// The UniFi assignment the edge holds, with its lease (#729).
     pub assignment: Arc<crate::assignment::Assignments>,
     /// Which local DNS queries are the gateway's own (#729).
     pub origins: Arc<crate::gateway::origin::Origins>,

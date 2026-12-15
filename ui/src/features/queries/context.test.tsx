@@ -1,15 +1,13 @@
 // A query record against today's configuration (features/queries/context.tsx; DESIGN §6.11):
-// which profile the client list gives the source now, and what is known to have changed since.
-// Core serves neither (API-NEEDS A-17), so the panels say what they compare with and never that
-// the decision would differ.
+// what is known to have changed since. Core doesn't serve it (API-NEEDS A-17), so the panels say
+// what they compare with and never that the decision would differ.
 import { describe, expect, it } from "vitest";
 import { screen, within } from "@testing-library/react";
 import { mockApi } from "@/test/mock-api";
 import { renderApp } from "@/test/render";
 import { recordDetail, recordId } from "@/test/core-w5";
 import fixtures from "@/test/fixtures/core.json";
-import type { ClientDef, ConfigChange, LookupProviderDef, ProfileDef } from "@/api/types";
-import { chooseProfile } from "./chooser";
+import type { ConfigChange, LookupProviderDef, ProfileDef } from "@/api/types";
 import { bundlesOfProfile, profileChangesSince, versionAgainstHead } from "./context";
 
 const T = { timeout: 8000 };
@@ -18,7 +16,6 @@ const page = (items: unknown[]) => ({ items, next_cursor: null });
 const record = recordDetail(2) as { ts: string; source_addr: string; device: string; profile: string; versions: { bundles: Record<string, string> } };
 // The record's profile exists and admits everyone: the edge passes over a profile that does not exist.
 const stock = (fixtures as unknown as Record<string, { items: Rec[] }>)["/profiles"]!.items[0]!;
-const withProfile = { method: "GET", path: "/profiles", body: page([stock, { ...stock, id: record.profile, name: "Kids" }]) };
 const panel = async (title: string) => (await screen.findByRole("heading", { name: title }, T)).closest("section") as HTMLElement;
 
 describe("a recorded bundle version against core's built head (unit)", () => {
@@ -73,66 +70,6 @@ describe("a profile's changes since a record (unit)", () => {
   });
 });
 
-describe("the profile the client list gives a source, in the edge's order (unit)", () => {
-  const client = (name: string, macs: string[], source_ips: string[], profile: string | null): ClientDef => ({ name, macs, source_ips, profile, tags: [] });
-  const profile = (id: string, sources?: string[]): ProfileDef => ({ id, admitted_sources: sources });
-  const profiles = [profile("kids"), profile("adults"), profile("tv"), profile("lan-profile"), profile("fallback")];
-
-  it("a device the edge named by an entry that lists MACs gets that entry's profile, not a range entry's", () => {
-    // The record holds the entry's name, not the MAC: the entry is found by its name.
-    const clients = [client("lan", [], ["192.168.1.0/24"], "lan-profile"), client("kids-tablet", ["aa:bb:cc:dd:ee:02"], [], "kids")];
-    expect(chooseProfile({ device: "kids-tablet", address: "192.168.1.50" }, clients, profiles, "fallback")).toMatchObject({ profileId: "kids", through: { kind: "mac_entry", entry: "kids-tablet" }, passedOver: [] });
-    // Another device at the same address, named by the range entry.
-    expect(chooseProfile({ device: "lan", address: "192.168.1.50" }, clients, profiles, "fallback")).toMatchObject({ profileId: "lan-profile", through: { kind: "range_entry", entry: "lan", range: "192.168.1.0/24" } });
-    // A MAC the edge logged, which an entry lists now.
-    expect(chooseProfile({ device: "AA-BB-CC-DD-EE-02", address: "10.9.9.9" }, clients, profiles, null)).toMatchObject({ profileId: "kids", through: { kind: "mac_entry", entry: "kids-tablet" } });
-  });
-
-  it("uses the recorded identity after a client rename or display name reuse", () => {
-    const clients = [client("renamed", ["02:00:00:00:00:01"], [], "kids"), client("old", ["02:00:00:00:00:02"], [], "adults")];
-    const source = { device: "old", address: "192.0.2.8" };
-    expect(chooseProfile({ ...source, deviceKey: "mac:02:00:00:00:00:01" }, clients, profiles, "fallback").profileId).toBe("kids");
-    expect(chooseProfile({ ...source, deviceKey: "addr:192.0.2.8" }, clients, profiles, "fallback").profileId).toBe("fallback");
-  });
-
-  it("a MAC entry without a profile falls through to the range entries, the most specific range first, then to the default", () => {
-    const clients = [client("named-only", ["aa:bb:cc:dd:ee:09"], [], null), client("kids-network", [], ["192.168.1.128/25"], "kids"), client("tv-room", [], ["192.168.1.192/26"], "tv")];
-    expect(chooseProfile({ device: "named-only", address: "192.168.1.200" }, clients, profiles, "fallback")).toMatchObject({
-      profileId: "tv",
-      through: { kind: "range_entry", entry: "tv-room", range: "192.168.1.192/26" },
-      passedOver: [{ entry: "named-only", why: "no_profile" }],
-    });
-    // List order decides between ranges of the same length only.
-    expect(chooseProfile({ device: null, address: "192.168.1.130" }, clients, profiles, "fallback")).toMatchObject({ profileId: "kids", through: { kind: "range_entry", entry: "kids-network" } });
-    expect(chooseProfile({ device: "named-only", address: "10.0.0.1" }, clients, profiles, "fallback")).toMatchObject({ profileId: "fallback", through: { kind: "default" }, passedOver: [{ entry: "named-only", why: "no_profile" }] });
-    expect(chooseProfile({ device: null, address: "10.0.0.1" }, clients, profiles, null)).toMatchObject({ profileId: null, through: { kind: "none" }, passedOver: [] });
-  });
-
-  it("passes over a profile that does not admit the source, or does not exist, at each step", () => {
-    const admitted = [profile("kids", ["192.168.1.128/25"]), profile("tv", ["192.168.1.192/26"]), profile("adults", ["aa:bb:cc:dd:ee:01"]), profile("fallback", ["10.0.0.0/8"])];
-    const clients = [client("office-pc", ["aa:bb:cc:dd:ee:01"], [], "adults"), client("tv-room", [], ["192.168.1.192/26"], "tv"), client("kids-network", [], ["192.168.1.128/25"], "kids"), client("stale", [], ["192.168.1.0/24"], "gone")];
-    // Admitted by a MAC the entry lists, then by two ranges.
-    expect(chooseProfile({ device: "office-pc", address: "192.168.1.7" }, clients, admitted, "fallback").profileId).toBe("adults");
-    expect(chooseProfile({ device: "tv-room", address: "192.168.1.200" }, clients, admitted, "fallback").profileId).toBe("tv");
-    expect(chooseProfile({ device: "kids-network", address: "192.168.1.130" }, clients, admitted, "fallback").profileId).toBe("kids");
-    // A profile that does not exist is passed over; the default does not admit this address: refused.
-    expect(chooseProfile({ device: "stale", address: "192.168.1.7" }, clients, admitted, "fallback")).toMatchObject({
-      profileId: null,
-      passedOver: [{ entry: "stale", why: "profile_missing", profile: "gone" }],
-      defaultPassedOver: "not_admitted",
-    });
-    // A range entry whose profile admits another range only.
-    const moved = [client("kids-network", [], ["192.168.1.0/24"], "kids")];
-    expect(chooseProfile({ device: "kids-network", address: "192.168.1.7" }, moved, admitted, null)).toMatchObject({ profileId: null, passedOver: [{ entry: "kids-network", why: "not_admitted", profile: "kids" }] });
-  });
-
-  it("says when the answer depends on a MAC the record does not hold", () => {
-    const clients = [client("two-macs", ["aa:bb:cc:dd:ee:01", "aa:bb:cc:dd:ee:02"], [], "adults")];
-    const some = [profile("adults", ["aa:bb:cc:dd:ee:01"])];
-    expect(chooseProfile({ device: "two-macs", address: "192.168.1.7" }, clients, some, null)).toMatchObject({ profileId: null, dependsOnMac: { profile: "adults", entry: "two-macs" } });
-  });
-});
-
 describe("the record's page", () => {
   it("explains the recorded UniFi assignment without reselecting from current client rules", async () => {
     const body = { ...recordDetail(2), assignment: "original-revision", ctags: [], network: "lab", selected: "group_profile", mac: "02:00:00:00:00:01" };
@@ -143,7 +80,6 @@ describe("the record's page", () => {
     expect(why).toHaveTextContent("Client group");
     expect(why).toHaveTextContent("lab");
     expect(why).toHaveTextContent(body.mac);
-    expect(screen.queryByText("By the client list now")).toBeNull();
   });
 
   it("keeps a missing policy revision explicit on refusal", async () => {
@@ -154,60 +90,6 @@ describe("the record's page", () => {
     expect(why).toHaveTextContent("No verified assignment");
     expect(why).toHaveTextContent("Unavailable");
     expect(why).not.toHaveTextContent(record.profile);
-    expect(screen.queryByText("By the client list now")).toBeNull();
-  });
-
-  it("says which profile the client list gives the source now, beside the one the edge applied", async () => {
-    mockApi([withProfile, { method: "GET", path: "/clients", body: page([{ name: "tablet", position: 0, macs: [], source_ips: [`${record.source_addr}/32`], tags: [], profile: record.profile }]) }]);
-    renderApp(`/queries/${recordId(2)}`);
-    const why = await panel("Why this profile");
-    const now = (await within(why).findByText("By the client list now", { selector: "dt" }, T)).nextElementSibling as HTMLElement;
-    expect(now).toHaveTextContent(`${record.profile}, through the client entry tablet (its source range ${record.source_addr}/32 holds the address)`);
-    expect(within(why).getByText(/a client entry of that name exists now/)).toBeInTheDocument();
-    // The same profile: nothing to explain.
-    expect(within(why).queryByText(/This differs from the profile applied then/)).toBeNull();
-    // It says what it compares with: the edge does not report which entry it used.
-    expect(within(why).getByText(/It does not report which entry it used; this compares with the client list as it is now, in the order the edge uses/)).toBeInTheDocument();
-  });
-
-  it("a device named by an entry that lists its MAC is given that entry's profile, whatever range entry holds its address", async () => {
-    // The edge logs the entry's name as the device; another entry covers the whole network.
-    mockApi([
-      withProfile,
-      {
-        method: "GET",
-        path: "/clients",
-        body: page([
-          { name: "lan", position: 0, macs: [], source_ips: ["0.0.0.0/0"], tags: [], profile: "elsewhere" },
-          { name: record.device, position: 1, macs: ["aa:bb:cc:dd:ee:02"], source_ips: [], tags: [], profile: record.profile },
-        ]),
-      },
-    ]);
-    renderApp(`/queries/${recordId(2)}`);
-    const why = await panel("Why this profile");
-    const now = (await within(why).findByText("By the client list now", { selector: "dt" }, T)).nextElementSibling as HTMLElement;
-    expect(now).toHaveTextContent(`${record.profile}, through the client entry ${record.device} (it lists the device's MAC)`);
-    expect(within(why).queryByText(/This differs from the profile applied then/)).toBeNull();
-  });
-
-  it("names an entry that names the source and gives it no profile, instead of saying no entry names it", async () => {
-    mockApi([{ method: "GET", path: "/clients", body: page([{ name: record.device, position: 0, macs: ["aa:bb:cc:dd:ee:02"], source_ips: [], tags: [], profile: null }]) }]);
-    renderApp(`/queries/${recordId(2)}`);
-    const why = await panel("Why this profile");
-    const now = (await within(why).findByText("By the client list now", { selector: "dt" }, T)).nextElementSibling as HTMLElement;
-    expect(now).toHaveTextContent(/no client entry that names this source gives it a profile/);
-    expect(within(why).getByRole("list", { name: "Client entries passed over" })).toHaveTextContent(`${record.device} names this source and sets no profile.`);
-  });
-
-  it("a different profile now is said as a difference with its possible causes, not as a change", async () => {
-    // The captured core's client list has no entry for this source: the default profile applies now.
-    mockApi();
-    renderApp(`/queries/${recordId(2)}`);
-    const why = await panel("Why this profile");
-    const now = (await within(why).findByText("By the client list now", { selector: "dt" }, T)).nextElementSibling as HTMLElement;
-    expect(now).toHaveTextContent(/the default profile: no client entry names this source/);
-    expect(within(why).getByText(/This differs from the profile applied then\. That does not have to be a change/)).toBeInTheDocument();
-    expect(within(why).getByText(/no client entry has that name now/)).toBeInTheDocument();
   });
 
   it("says what is known to have changed since: core's built versions and the profile's journal, and what it does not cover", async () => {
@@ -240,7 +122,7 @@ describe("the record's page", () => {
     expect(within(since).getByRole("link", { name: "Its history" })).toHaveAttribute("href", expect.stringContaining(`/profiles/${record.profile}`));
     // It never says the decision would differ, and names what it cannot see.
     expect(within(since).getByText(/it does not say whether the decision would differ/)).toBeInTheDocument();
-    expect(within(since).getByText(/Not covered: the client list, the default profile, which feeds a bundle holds, forward zones and lookup providers\./)).toBeInTheDocument();
+    expect(within(since).getByText(/Not covered: UniFi assignments, which feeds a bundle holds, forward zones and lookup providers\./)).toBeInTheDocument();
     app.unmount();
 
     // Another head that core had built before the request: the edge was behind, nothing was built since.

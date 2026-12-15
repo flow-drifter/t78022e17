@@ -1,4 +1,4 @@
-//! The UniFi assignment an integrated edge applies (#729): fetched by the id the manifest names,
+//! The UniFi assignment the edge applies (#729): fetched by the id the manifest names,
 //! verified, stored, and used only while its lease holds.
 //!
 //! - **Fetch:** `assignments/<fp>/<id>.json`, at most [`MAX_ASSIGNMENT`] bytes; its BLAKE3 must
@@ -31,7 +31,7 @@
 //!   [`FLOOR_EVERY`] (and a check) later, ending a lease early rather than late. A restart
 //!   never renews a lease: the stored one keeps its end, and a manifest's older lease for the
 //!   same assignment doesn't replace a newer one.
-//!   `unifi_assignment` says why integrated access is refused: `missing`, `expired` or
+//!   `unifi_assignment` says why DNS is refused: `missing`, `expired` or
 //!   `unverifiable`.
 //! - **Applied:** `have.assignment` names the assignment only while it grants under the active
 //!   config and that config serves every profile it names: one that waits for its config, a
@@ -71,7 +71,7 @@ pub const MAX_SKEW_S: i64 = 60;
 /// reboot the edge counts it as having run this long (and a check) past what was stored.
 pub const FLOOR_EVERY: i64 = 15 * 60;
 
-/// Why integrated access is refused (`unifi_assignment`'s key).
+/// Why DNS is refused (`unifi_assignment`'s key).
 pub mod refusal {
     pub const MISSING: &str = "missing";
     pub const EXPIRED: &str = "expired";
@@ -303,7 +303,7 @@ impl Assignments {
         })
     }
 
-    fn store(&self, h: Option<Held>) {
+    pub(crate) fn store(&self, h: Option<Held>) {
         self.held.store(h.map(Arc::new));
         self.changed.notify_one();
     }
@@ -384,7 +384,7 @@ async fn drop_held(edge: &Edge) -> Result<()> {
 }
 
 /// Brings the held assignment to what the manifest offers. `generation`: the edge's controller
-/// generation when it is integrated. Called on every convergence round; does nothing when they agree already.
+/// generation. Called on every convergence round; does nothing when they agree already.
 ///
 /// The same assignment is paired with the offer's config: alone once that config runs, and
 /// besides the one it ran under while it doesn't yet.
@@ -528,13 +528,9 @@ async fn stage(
         Err(e) => return Err(anyhow!("fetching the assignment: {e}")),
     };
     let a = verify(&bytes, &lease.id, generation)?;
-    let active = edge.active();
-    let cfg = active
-        .config
-        .as_ref()
-        .filter(|_| active.config_version.as_deref() == Some(config))
-        .ok_or_else(|| anyhow!("the assignment's configuration is no longer active"))?;
-    crate::gateway::loops::check_with(edge, &cfg.policy, Some(&a)).map_err(anyhow::Error::msg)?;
+    if edge.active().config_version.as_deref() != Some(config) {
+        return Err(anyhow!("the assignment's configuration is no longer active"));
+    }
     let layout = edge.layout.clone();
     let id = lease.id.clone();
     tokio::task::spawn_blocking(move || -> Result<()> {
@@ -590,18 +586,12 @@ pub(crate) fn in_use(edge: &Edge) -> Option<String> {
         .map(|h| h.lease.id.clone())
 }
 
-/// The generation of the active config's UniFi controller: the edge is integrated when it has
-/// one.
+/// The generation of the active config's UniFi controller, once it has one.
 pub fn active_generation(edge: &Edge) -> Option<String> {
     edge.active()
         .config
         .as_ref()
         .and_then(|c| c.policy.unifi.generation().map(str::to_owned))
-}
-
-/// Whether the active config makes this edge integrated (gives it its controller).
-pub fn integrated(edge: &Edge) -> bool {
-    active_generation(edge).is_some()
 }
 
 /// Holds or clears `unifi_assignment` for the state now; true while the assignment grants.

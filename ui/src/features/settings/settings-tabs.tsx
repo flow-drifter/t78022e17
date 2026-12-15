@@ -419,7 +419,7 @@ function newer(a: string, b: string): boolean {
   return false;
 }
 
-export function EdgesTab({ api, defaultProfile }: { api: SettingsFormApi; defaultProfile: string | null | undefined }) {
+export function EdgesTab({ api }: { api: SettingsFormApi }) {
   const rows = (api.v["edges.min_firmware"] as FirmwareMin[] | null) ?? [];
   const release = schemaDefault("Settings", "edges.min_firmware") as FirmwareMin[];
   const set = (next: FirmwareMin[]) => api.set("edges.min_firmware", next);
@@ -457,21 +457,6 @@ export function EdgesTab({ api, defaultProfile }: { api: SettingsFormApi; defaul
             </div>
           )}
         </Setting>
-      </FormSection>
-      <FormSection title="Default profile">
-        <SettingField
-          label="Default profile"
-          help="The profile for devices that no client entry, DoH path or DoT name assigns one to."
-          provenance={{ source: "managed", reason: "Which profile a device gets is an assignment: it is changed under Devices, where its effect on every device is shown first." }}
-          effective={
-            <span className="flex flex-wrap items-center gap-x-3">
-              <span className="font-medium">{defaultProfile ?? "None: such devices are refused"}</span>
-              <Link to="/devices" search={{ tab: "clients" } as never} className="underline underline-offset-2">
-                Change under Devices
-              </Link>
-            </span>
-          }
-        />
       </FormSection>
     </>
   );

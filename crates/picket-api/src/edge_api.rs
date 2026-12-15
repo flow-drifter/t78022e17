@@ -11,9 +11,9 @@ pub mod paths {
     pub const SESSION: &str = "/v1/session";
     pub const LOGS: &str = "/v1/logs";
     pub const CSR: &str = "/v1/csr";
-    /// An integrated edge's read of its UniFi controller (#729): gzip JSON `unifi::Inventory`.
+    /// The edge's read of its UniFi controller (#729): gzip JSON `unifi::Inventory`.
     pub const UNIFI_INVENTORY: &str = "/v1/unifi/inventory";
-    /// An integrated edge's timestamped topology changes (#729): gzip JSON `unifi::Topology`,
+    /// The edge's timestamped topology changes (#729): gzip JSON `unifi::Topology`,
     /// sent separately from the inventory.
     pub const UNIFI_TOPOLOGY: &str = "/v1/unifi/topology";
     /// Prefix of the path-style S3 bucket `objects`.

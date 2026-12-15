@@ -2307,7 +2307,7 @@ async fn an_unsupported_method_gets_the_error_shape_and_allow() {
     for (method, path, allowed) in [
         (reqwest::Method::DELETE, "/api/ui/v1/identity", vec!["GET"]),
         (reqwest::Method::PATCH, "/api/ui/v1/settings", vec!["GET", "PUT"]),
-        (reqwest::Method::PATCH, "/api/ui/v1/clients", vec!["GET", "POST"]),
+        (reqwest::Method::PATCH, "/api/ui/v1/profiles", vec!["GET", "POST"]),
     ] {
         let r = ui(&c, method.clone(), path)
             .header("Content-Type", "application/json")

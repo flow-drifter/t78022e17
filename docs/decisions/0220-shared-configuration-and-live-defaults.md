@@ -1,7 +1,8 @@
 # 0220. Shared DNS configuration and live defaults
 
 > [Decision 0260](0260-network-assignments.md) supersedes the related parts of this record.
-> Network Lists and their selectors have been retired. Standalone profiles admit addresses, prefixes and MACs directly. Integrated edges use per-site assignments.
+> Network Lists, the profiles' `admitted_sources`, the client list and the edges' `platform` have been
+> retired: every edge runs on a UniFi gateway and takes its profiles from its controller's assignments.
 
 Issues: #11 (shared configuration), #12 (live defaults and provenance). Related: #14 and PR #38
 (outbound proxies, decision record 0210), #5 (UI), #7 (edge interfaces), #9 (protection

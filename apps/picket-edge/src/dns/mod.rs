@@ -171,7 +171,7 @@ pub struct BlockNote<'a> {
 pub trait RecentBlocks: Send + Sync {
     /// A DoH query with `X-Picket-Client: extension` from `client`, checked against the device's
     /// ring first. `Some(reply)` answers it (a hit as its block did, a miss with NOERROR and no
-    /// records); `None` lets it through the pipeline. On an integrated edge `profile` is the
+    /// records); `None` lets it through the pipeline. `profile` is the
     /// query's profile: only allows made under it lift a block, as on the data path.
     fn extension_probe(
         &self,
@@ -179,7 +179,7 @@ pub trait RecentBlocks: Send + Sync {
         client: IpAddr,
         query: &Query,
         msg: &[u8],
-        profile: Option<&str>,
+        profile: &str,
     ) -> Option<Vec<u8>>;
     /// Records a DNS block for the device.
     fn record_block(&self, device: &DeviceKey, note: &BlockNote<'_>);
@@ -189,14 +189,7 @@ pub trait RecentBlocks: Send + Sync {
 pub struct NoRing;
 
 impl RecentBlocks for NoRing {
-    fn extension_probe(
-        &self,
-        _: &DeviceKey,
-        _: IpAddr,
-        _: &Query,
-        _: &[u8],
-        _: Option<&str>,
-    ) -> Option<Vec<u8>> {
+    fn extension_probe(&self, _: &DeviceKey, _: IpAddr, _: &Query, _: &[u8], _: &str) -> Option<Vec<u8>> {
         None
     }
     fn record_block(&self, _: &DeviceKey, _: &BlockNote<'_>) {}
@@ -291,7 +284,7 @@ pub struct Dns {
     pub tuning: DnsTuning,
     /// Shared with the recent-blocks ring, whose probes look up temporary allows too.
     pub allow_index: Arc<AllowIndexCache>,
-    /// The applied UniFi assignment compiled for the query path (integrated edges, #729).
+    /// The applied UniFi assignment compiled for the query path (#729).
     pub assigned: assigned::Cache,
 }
 
@@ -343,6 +336,7 @@ impl Dns {
         logs: LogProducer,
         tuning: DnsTuning,
         registry: Option<Arc<picket_lookup::Registry>>,
+        interfaces: Arc<interfaces::Interfaces>,
     ) -> Arc<Self> {
         let cold = cold::Cold::new(
             Arc::clone(&conditions),
@@ -374,7 +368,7 @@ impl Dns {
             limiter: DeviceLimiter::new(),
             listeners: listeners::ListenerManager::new(),
             certs: certs::Certs::new(),
-            interfaces: interfaces::Interfaces::new(),
+            interfaces,
             cold,
             hooks: DnsHooks::default(),
             tuning,

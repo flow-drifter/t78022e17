@@ -11,13 +11,11 @@ import { StatusText } from "@/components/patterns/status";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
-import { useEntities, useFeedStatuses, useModifyEntity, useSettings } from "@/api/queries";
+import { useEntities, useFeedStatuses, useModifyEntity } from "@/api/queries";
 import { LockNote } from "@/features/lists/edit-frame";
 import type { BundleDef, BundleDetail, BundleFeed, FeedDef, FeedStatus } from "@/api/types";
 import { formatCompact } from "@/lib/format";
 import { CATEGORY, RULE_TYPE, TIER, label } from "@/lib/terms";
-import { useSeenDevices } from "@/features/devices/devices-page";
-import { devicesUsingProfile } from "@/features/devices/protection";
 import { startFollow } from "@/features/rollout/follow";
 import { bundleFollowKey, profilesUsing } from "./delivery";
 
@@ -41,15 +39,8 @@ function BuiltState({ feed, status, d }: { feed: string; status: FeedStatus | un
 /** What a staged change of the bundle's feeds does, before it is saved (DESIGN §6.9). */
 function Impact({ bundle, added, removed }: { bundle: BundleDef; added: string[]; removed: string[] }) {
   const profiles = useEntities("profiles");
-  const clients = useEntities("clients");
-  const devices = useSeenDevices();
-  const settings = useSettings();
   const purpose = bundle.purpose ?? "block";
   const uses = profiles.data ? profilesUsing(bundle.id ?? "", profiles.data).filter((u) => u.use !== "trial") : null;
-  const reached =
-    uses && clients.data && devices.data && settings.data
-      ? new Set(uses.flatMap((u) => devicesUsingProfile(u.profile.id ?? "", devices.data.items).map((x) => x.key))).size
-      : null;
   const verb = purpose === "allow" ? "allowed" : "blocked";
   const filters = purpose === "block" || purpose === "allow";
   return (
@@ -62,7 +53,7 @@ function Impact({ bundle, added, removed }: { bundle: BundleDef; added: string[]
           ? "Which profiles use this bundle is not known yet."
           : uses.length === 0
             ? "No profile uses this bundle to block or allow, so no reply changes."
-            : `Used by ${uses.map((u) => u.profile.id).join(", ")}${reached === null ? "" : `, which ${reached} seen ${reached === 1 ? "device gets" : "devices get"}`}.`,
+            : `Used by ${uses.map((u) => u.profile.id).join(", ")}.`,
         "The bundle is rebuilt. Edges keep the current version until the new one is built, published and applied; an offline edge follows when it reconnects.",
       ]}
     />

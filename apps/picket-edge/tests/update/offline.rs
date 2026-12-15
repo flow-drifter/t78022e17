@@ -177,9 +177,9 @@ async fn serving(d: &Dirs, core: &MockCore, up: &FakeUpstream, memory_only: bool
     let a = publish(core, &allow.head, &allow.blobs);
     let b = publish(core, &block.head, &block.blobs);
     let id = core.set_config(&json!({
-        "edge":{"id":"e-01","name":"test-edge","platform":"debian"},
+        "edge":{"id":"e-01","name":"test-edge"},
         "listeners":[{"id":"lan","proto":"dns","bind":"127.0.0.1:0"}],
-        "default_profile":"default",
+        "lan":"default",
         "profiles":{"default":{"upstream_group":"g","allow":["a"],"block":["b"],
             "block_response":{"type":"nxdomain","ttl":10}}},
         "upstreams":{"up":plain_upstream(up,"udp")},
@@ -198,7 +198,7 @@ async fn serving(d: &Dirs, core: &MockCore, up: &FakeUpstream, memory_only: bool
     } else {
         start(d, core, &rel.pk).await
     };
-    assert!(wait_until(T, || r.edge.active().object_id.as_deref() == Some(&id)).await);
+    assert!(wait_until(T, || crate::support::live(&r.edge, &id)).await);
     r
 }
 
@@ -270,7 +270,7 @@ async fn stale_restart_selection_defers_handoff_until_repaired() {
     record.save(&root).unwrap();
 
     // A failed promotion can leave a usable older config ahead of the running one.
-    let bytes = br#"{"edge":{"id":"e-01","name":"older","platform":"debian"},"listeners":[]}"#;
+    let bytes = br#"{"edge":{"id":"e-01","name":"older"},"listeners":[]}"#;
     let hash = picket_api::ids::object_id(bytes);
     let path = edge.layout.config_dir().join(format!("{hash}.json"));
     fs::write(&path, bytes).unwrap();

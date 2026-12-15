@@ -563,7 +563,6 @@ pub fn sanitize_hello(h: &mut Hello) -> Result<(), MessageError> {
         arch,
         os,
         kernel,
-        platform,
         firmware,
         mem_total: _,
         mem_available: _,
@@ -584,7 +583,6 @@ pub fn sanitize_hello(h: &mut Hello) -> Result<(), MessageError> {
     cut(arch, 32);
     cut(os, 128);
     cut(kernel, 128);
-    cut(platform, 32);
     // At most 128 bytes (api.md §3); a longer value is cut, so it reads as what it starts with.
     cut_opt(firmware, 128);
     lookup_modules.retain(|m| is_label(m));

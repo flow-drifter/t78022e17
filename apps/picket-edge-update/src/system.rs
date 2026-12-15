@@ -16,8 +16,6 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
-use crate::platform::Platform;
-
 /// A finished command.
 #[derive(Clone, Debug, Default)]
 pub struct CmdOutput {
@@ -69,9 +67,9 @@ pub trait System {
     fn analyze_verify(&self, units: &[PathBuf]) -> io::Result<CmdOutput>;
     /// `ubnt-device-info model` (edge-unifi.md §1).
     fn device_model(&self) -> io::Result<String>;
-    /// Runs `<exe> units --platform <p>` as root: 10 s timeout, 1 MiB output cap (edge.md §14
+    /// Runs `<exe> units` as root: 10 s timeout, 1 MiB output cap (edge.md §14
     /// step 3). Returns stdout of a successful run.
-    fn run_units(&self, exe: &Path, platform: Platform) -> Result<Vec<u8>, RunError>;
+    fn run_units(&self, exe: &Path) -> Result<Vec<u8>, RunError>;
     /// Effective UID 0.
     fn is_root(&self) -> bool;
     /// The system was booted with systemd (`/run/systemd/system` is a directory, as `sd_booted`).
@@ -207,9 +205,9 @@ impl System for RealSystem {
         Ok(out.stdout.trim().to_string())
     }
 
-    fn run_units(&self, exe: &Path, platform: Platform) -> Result<Vec<u8>, RunError> {
+    fn run_units(&self, exe: &Path) -> Result<Vec<u8>, RunError> {
         let mut cmd = tool(&exe.to_string_lossy());
-        cmd.arg("units").arg("--platform").arg(platform.as_str());
+        cmd.arg("units");
         let out = run_bounded(cmd, self.units_timeout, self.units_cap)?;
         if !out.status.success() {
             return Err(RunError::Io(io::Error::other(format!(
@@ -625,44 +623,32 @@ mod tests {
         // with ETXTBSY until that child execs; try again then.
         struct Retrying(RealSystem);
         impl Retrying {
-            fn run_units(&self, exe: &Path, platform: Platform) -> Result<Vec<u8>, RunError> {
+            fn run_units(&self, exe: &Path) -> Result<Vec<u8>, RunError> {
                 for _ in 0..100 {
-                    match self.0.run_units(exe, platform) {
+                    match self.0.run_units(exe) {
                         Err(RunError::Spawn(e)) if e.raw_os_error() == Some(26) => {
                             thread::sleep(Duration::from_millis(10));
                         }
                         r => return r,
                     }
                 }
-                self.0.run_units(exe, platform)
+                self.0.run_units(exe)
             }
         }
         let sys = Retrying(real);
         let ok = write(
             "ok",
-            "#!/bin/sh\n[ \"$1 $2 $3\" = \"units --platform debian\" ] || exit 9\nprintf '{\"format\":1,\"units\":{}}'\n",
+            "#!/bin/sh\n[ \"$*\" = \"units\" ] || exit 9\nprintf '{\"format\":1,\"units\":{}}'\n",
         );
-        assert_eq!(
-            sys.run_units(&ok, Platform::Debian).unwrap(),
-            br#"{"format":1,"units":{}}"#
-        );
+        assert_eq!(sys.run_units(&ok).unwrap(), br#"{"format":1,"units":{}}"#);
         let big = write("big", "#!/bin/sh\nhead -c 4096 /dev/zero\n");
-        assert!(matches!(
-            sys.run_units(&big, Platform::Unifi),
-            Err(RunError::OutputTooLarge)
-        ));
+        assert!(matches!(sys.run_units(&big), Err(RunError::OutputTooLarge)));
         let slow = write("slow", "#!/bin/sh\nexec sleep 30\n");
-        assert!(matches!(
-            sys.run_units(&slow, Platform::Unifi),
-            Err(RunError::Timeout)
-        ));
+        assert!(matches!(sys.run_units(&slow), Err(RunError::Timeout)));
         let bad = write("bad", "#!/bin/sh\necho no >&2\nexit 3\n");
+        assert!(matches!(sys.run_units(&bad), Err(RunError::Io(_))));
         assert!(matches!(
-            sys.run_units(&bad, Platform::Unifi),
-            Err(RunError::Io(_))
-        ));
-        assert!(matches!(
-            sys.run_units(&tmp.path().join("missing"), Platform::Unifi),
+            sys.run_units(&tmp.path().join("missing")),
             Err(RunError::Spawn(_))
         ));
         // The environment is clean: only the fixed PATH and locale.
@@ -670,7 +656,7 @@ mod tests {
             "env",
             "#!/bin/sh\nenv | grep -v '^PWD=' | grep -v '^SHLVL=' | grep -v '^_=' | sort | tr '\\n' ' '\n",
         );
-        let out = sys.run_units(&env, Platform::Unifi).unwrap();
+        let out = sys.run_units(&env).unwrap();
         let out = String::from_utf8(out).unwrap();
         assert!(out.contains("PATH=/usr/local/sbin"), "{out}");
         assert!(!out.contains("HOME="), "{out}");

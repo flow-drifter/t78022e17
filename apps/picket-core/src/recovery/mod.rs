@@ -1261,8 +1261,8 @@ mod tests {
             .collect()
     }
 
-    const EDGES: &str = "INSERT INTO edges(id, name, key_sha256, platform, settings_json, created_at) VALUES
-        ('e1', 'one', 'k1', 'x', '{}', 'now'), ('e2', 'two', 'k2', 'x', '{}', 'now');";
+    const EDGES: &str = "INSERT INTO edges(id, name, key_sha256, settings_json, created_at) VALUES
+        ('e1', 'one', 'k1', '{}', 'now'), ('e2', 'two', 'k2', '{}', 'now');";
 
     /// An edge's own state is carried when the candidate has it with the same id and key; the
     /// candidate's own rows for it are replaced, and those of an edge with another key kept.

@@ -18,9 +18,9 @@ pub struct QueryCtx<'a> {
     pub qtype: u16,
     /// The client's address, if known. IPv4-mapped IPv6 is treated as IPv4.
     pub client_ip: Option<IpAddr>,
-    /// Names `$client` may match: the client entry's `name` and, in replay, the device name.
+    /// Names `$client` may match: the device's MAC, as the edge logs it.
     pub client_names: &'a [&'a str],
-    /// The client entry's `tags`, for `$ctag`.
+    /// The policy tags the assignment gives the device, for `$ctag`.
     pub client_tags: &'a [&'a str],
 }
 
@@ -154,7 +154,7 @@ pub fn client_net_matches(net: &str, canonical: IpAddr) -> bool {
     !net.starts_with(V4_MAPPED_PREFIX) && IpRange::parse(net).is_some_and(|r| r.contains(canonical))
 }
 
-/// How an IPv4-mapped client entry is written (`::ffff:10.0.0.1/128`); such entries never match.
+/// How an IPv4-mapped `$client` address is written (`::ffff:10.0.0.1/128`); such entries never match.
 const V4_MAPPED_PREFIX: &str = "::ffff:";
 
 fn cidr_text(r: &IpRange) -> String {

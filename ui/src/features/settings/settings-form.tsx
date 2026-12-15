@@ -85,7 +85,7 @@ export function useSettingsForm(view: SettingsView | undefined): SettingsFormApi
         } catch (e) {
           if (!(e instanceof StaleSettings)) throw settingsRefusal(e);
           // Core checks the settings as a whole. When none of the settings this form holds
-          // moved (the default profile or the LAN CA's zones did, or a change was undone), the
+          // moved (the LAN CA's zones did, or a change was undone), the
           // draft still stands on what it was edited from: the save is sent again on the
           // version the settings have now.
           const heldMoved = e.current ? movedKeys(base, valuesOf(e.current.settings, e.current.stored)).length > 0 : true;

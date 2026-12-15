@@ -1200,9 +1200,8 @@ async fn check_intents(c: &Core, edge_id: &str) {
     );
     assert_eq!(src("limits.client_qps"), "override");
     assert_eq!(src("limits.client_inflight"), "default");
-    assert_eq!(src("overlay_budget_mib"), "preset");
-    assert_eq!(e["provenance"]["overlay_budget_mib"]["preset"], "debian");
-    assert_eq!(e["effective"]["overlay_budget_mib"], 4);
+    assert_eq!(src("overlay_budget_mib"), "default");
+    assert_eq!(e["effective"]["overlay_budget_mib"], 16);
     assert_eq!(e["effective"]["limits"]["client_qps"], 50);
     assert_eq!(e["effective"]["limits"]["client_inflight"], 64);
 }
@@ -1227,10 +1226,8 @@ async fn profile_and_edge_intents_survive_a_recovery() {
     assert_eq!(r.status(), StatusCode::CREATED, "{}", r.text().await.unwrap());
     let edge = FakeEdge::new(&a, "e1");
     let r = ui(&a, Method::POST, "/edges")
-        .json(
-            &json!({"name": "e1", "key": edge.fingerprint, "platform": "debian",
-                      "cache": {"size_mib": 8}, "limits": {"client_qps": 50}}),
-        )
+        .json(&json!({"name": "e1", "key": edge.fingerprint,
+                      "cache": {"size_mib": 8}, "limits": {"client_qps": 50}}))
         .send()
         .await
         .unwrap();

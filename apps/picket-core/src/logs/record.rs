@@ -64,7 +64,7 @@ pub struct Rec {
     pub publication_id: Option<i64>,
     /// True when a response-stage temporary allow decided an item of this query (#153 §4).
     pub temp_allowed: bool,
-    /// An integrated edge's evidence (#729; `None` in partitions before log schema 8).
+    /// An edge's evidence (#729; `None` in partitions before log schema 8).
     pub mac: Option<String>,
     pub network: Option<String>,
     pub assignment: Option<String>,

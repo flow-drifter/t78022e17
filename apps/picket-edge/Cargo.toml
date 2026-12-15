@@ -16,6 +16,12 @@ path = "src/lib.rs"
 name = "picket-edge"
 path = "src/main.rs"
 
+# The edge on a simulated LAN, for integration tests on any host: never part of a release.
+[[bin]]
+name = "picket-test-edge"
+path = "src/test_edge.rs"
+required-features = ["testkit"]
+
 [[example]]
 name = "archive_release"
 test = true
@@ -56,8 +62,8 @@ path = "tests/watchdog.rs"
 workspace = true
 
 [features]
-# Observe bundle publications from integration tests.
-testkit = []
+# Observe bundle publications from integration tests, and run on a simulated LAN (`testkit`).
+testkit = ["picket-unifi/testkit"]
 
 [dependencies]
 picket-api = { workspace = true, features = ["envelope", "roots"] }
@@ -79,8 +85,6 @@ socket2.workspace = true
 quinn-udp.workspace = true
 # the DNS cache: S3-FIFO with a byte weigher (edge.md §8)
 quick_cache.workspace = true
-# client source ranges: longest-prefix match (edge.md §5)
-prefix-trie.workspace = true
 ipnet.workspace = true
 # upstream trust store default: the Mozilla roots (edge.md §6)
 smallvec.workspace = true

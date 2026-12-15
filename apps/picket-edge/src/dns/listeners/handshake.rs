@@ -346,44 +346,27 @@ impl TlsRefusals {
     }
 }
 
-/// Logs each due event: the listener, transport, client address, device (its name from
-/// `clients`, else its MAC, else null, as on `q` records) and MAC as the edge knows them now,
+/// Logs each due event: the listener, transport, client address, device and MAC (the one verified
+/// on its link, else null, as on `q` records) as the edge knows them now,
 /// the SNI when the client sent one, what it offered, and the counts.
 fn log(edge: &Edge, dues: Vec<Due>) {
     if dues.is_empty() {
         return;
     }
-    let active = edge.active();
     for d in dues {
         let ip = d.refusal.client.ip().to_canonical();
-        // An integrated edge names a device only by the MAC verified on its link (#729).
-        let (mac, device) = match active.dns.as_ref() {
-            Some(rt) if crate::dns::assigned::integrated(rt) => {
-                let mac = crate::dns::assigned::identity(
-                    edge,
-                    ip,
-                    crate::dns::assigned::peer_ingress(&d.refusal.client),
-                )
-                .1
-                .mac;
-                (mac, mac.map(|m| crate::neighbours::format_mac(&m)))
-            }
-            Some(rt) => {
-                let mac = edge.neighbours.mac_of(&ip);
-                (mac, rt.clients.log_name(&rt.device(ip, mac)))
-            }
-            None => (edge.neighbours.mac_of(&ip), None),
-        };
+        let ingress = crate::dns::assigned::peer_ingress(&d.refusal.client);
+        let mac = crate::dns::assigned::identity(edge, ip, ingress).1.log_name();
         let mut f = fields(&[
             ("listener", d.listener.to_string().into()),
             ("transport", d.refusal.transport.as_str().into()),
             ("source_addr", picket_wire::log::ip_text(ip).into()),
-            ("device", device.into()),
+            ("device", mac.clone().into()),
             ("offered", d.refusal.offered.into()),
             ("refused", d.refused.into()),
         ]);
         if let Some(m) = mac {
-            f.insert("mac".into(), crate::neighbours::format_mac(&m).into());
+            f.insert("mac".into(), m.into());
         }
         if let Some(s) = d.refusal.sni {
             f.insert("sni".into(), s.into());

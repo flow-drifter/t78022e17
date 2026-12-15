@@ -265,16 +265,13 @@ describe("a profile's page: one draft across its tabs", () => {
     renderApp("/profiles/kids");
     expect(await screen.findByRole("heading", { name: "Kids", level: 1 }, T)).toBeInTheDocument();
     expect(tab(/^Overview/)).toHaveAttribute("aria-selected", "true");
-    const entries = await screen.findByRole("list", { name: "Client entries that assign this profile" }, T);
-    expect(within(entries).getByRole("link", { name: "tablet" })).toHaveAttribute("href", "/clients/tablet");
     // Addresses clients can use to request the named profile.
     const addresses = await screen.findByRole("list", { name: "Addresses that select this profile" }, T);
     expect(addresses).toHaveTextContent("https://dns.home.arpa/dns-query/kids");
     expect(within(addresses).getByRole("button", { name: "Copy the DoH URL of DoH LAN" })).toBeInTheDocument();
-    // Who chose it by an endpoint is core's count from the records (API-NEEDS A-4).
-    expect(await screen.findByText(/No device chose it by its DoH URL or DoT name in the last 24 hours of logged queries/, undefined, T)).toBeInTheDocument();
+    // Who got it is core's count from the records (API-NEEDS A-4).
+    expect(await screen.findByText(/No logged query got it in the last 24 hours/, undefined, T)).toBeInTheDocument();
     expect(screen.getByRole("link", { name: "See its devices and what they asked" })).toHaveAttribute("href", "/profiles/kids/devices");
-    expect(screen.getByRole("link", { name: /New client with this profile/ })).toHaveAttribute("href", "/new/client?profile=kids");
     expect(screen.getByRole("link", { name: /block-new/ })).toHaveAttribute("href", "/profiles/kids/trials/block-new");
     // A tab that only reads, with nothing unsaved, has no Save button under it.
     expect(screen.queryByRole("button", { name: "Save profile" })).toBeNull();
@@ -300,8 +297,7 @@ describe("a profile's page: one draft across its tabs", () => {
     expect(screen.getByRole("group", { name: "Bundles on trial" })).toHaveTextContent("No bundle is on trial.");
     expect(puts(calls)).toHaveLength(0);
     expect(impact()).toHaveTextContent("block-new: from trial to enforcing. Names it matches are blocked for every device that gets this profile.");
-    await waitFor(() => expect(impact()).toHaveTextContent(/1 client entry assigns it\. \d+ seen devices? gets? it that way\./), T);
-    await waitFor(() => expect(impact()).toHaveTextContent("No device chose it by its DoH URL or DoT name in the last 24 hours of logged queries."), T);
+    await waitFor(() => expect(impact()).toHaveTextContent("No logged query got it in the last 24 hours."), T);
     expect(tab(/^Protection/)).toHaveAccessibleName("Protection · unsaved");
 
     // Another tab of the same page is not leaving: no question, the draft and its impact stay.

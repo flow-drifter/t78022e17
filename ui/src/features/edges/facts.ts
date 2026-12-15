@@ -1,4 +1,4 @@
-import type { EdgeStatusView, EdgeView, LookupProviderDef, ProfileDef } from "@/api/types";
+import type { EdgeStatusView, LookupProviderDef, ProfileDef } from "@/api/types";
 import { DIAG_LOG_REASON, EDGE_CONDITION, EDGE_EVENT, SECRETS_UNAVAILABLE_REASON, label, term } from "@/lib/terms";
 
 // What an edge's status says, as the pages word it. Pure, so the wording is tested by itself.
@@ -184,6 +184,3 @@ export function verdictTotal(profiles: ProfileDef[] | undefined, providers: Look
   for (const lp of providers) if (ids.has(lp.id ?? "")) total += lp.cache?.max_mib ?? 2;
   return total;
 }
-
-/** The overlay budget an edge uses when none is set: the platform's own (16 MiB on UniFi, 4 on Debian). */
-export const overlayDefault = (platform: EdgeView["platform"]): number => (platform === "debian" ? 4 : 16);

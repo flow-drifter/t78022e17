@@ -1136,7 +1136,7 @@ mod tests {
         let (logs, _rx) = crate::logs::LogProducer::new("b".into(), Arc::default());
         let pool = UpstreamPool::new(Metrics::new(), Conditions::new(logs));
         let cfg: EdgeConfig = serde_json::from_value(serde_json::json!({
-            "edge": {"id": "e-01", "name": "test-edge", "platform": "debian"},
+            "edge": {"id": "e-01", "name": "test-edge"},
             "listeners": [],
             "upstreams": {"u": {"protocol": "udp", "ip": "127.0.0.1", "port": port}},
             "upstream_groups": {"g": {"upstreams": ["u"], "strategy": "failover"}},
@@ -1172,7 +1172,7 @@ mod tests {
         let v = fake_upstream(3, 3).await;
         let cfg = |max: u32| -> EdgeConfig {
             serde_json::from_value(serde_json::json!({
-                "edge": {"id": "e-01", "name": "test-edge", "platform": "debian"},
+                "edge": {"id": "e-01", "name": "test-edge"},
                 "listeners": [],
                 "upstreams": {"v": {"protocol": "udp", "ip": "127.0.0.1", "port": v}},
                 "upstream_groups": {"g": {"upstreams": ["v"], "strategy": "failover"}},
@@ -1212,7 +1212,7 @@ mod tests {
         let pool = UpstreamPool::new(Metrics::new(), Conditions::new(logs));
         let cfg = |order: [&str; 2]| -> EdgeConfig {
             serde_json::from_value(serde_json::json!({
-                "edge": {"id": "e-01", "name": "test-edge", "platform": "debian"},
+                "edge": {"id": "e-01", "name": "test-edge"},
                 "listeners": [],
                 "upstreams": {
                     "u": {"protocol": "udp", "ip": "127.0.0.1", "port": u},
@@ -1359,7 +1359,7 @@ mod tests {
         let (logs, _rx) = crate::logs::LogProducer::new("b".into(), Arc::default());
         let pool = UpstreamPool::new(Metrics::new(), Conditions::new(logs));
         let cfg: EdgeConfig = serde_json::from_value(serde_json::json!({
-            "edge": {"id": "e-01", "name": "test-edge", "platform": "debian"},
+            "edge": {"id": "e-01", "name": "test-edge"},
             "listeners": [],
             "upstreams": {
                 "u": {"protocol": "udp", "ip": "127.0.0.1", "port": bad},
@@ -1434,7 +1434,7 @@ mod tests {
         let (logs, _rx) = crate::logs::LogProducer::new("b".into(), Arc::default());
         let pool = UpstreamPool::new(Metrics::new(), Conditions::new(logs));
         let cfg: EdgeConfig = serde_json::from_value(serde_json::json!({
-            "edge": {"id": "e-01", "name": "test-edge", "platform": "debian"},
+            "edge": {"id": "e-01", "name": "test-edge"},
             "listeners": [],
             "upstreams": {
                 "u": {"protocol": "udp", "ip": "127.0.0.1", "port": 5399},
@@ -1499,7 +1499,7 @@ mod tests {
         let mut pool = UpstreamPool::new(Metrics::new(), Arc::clone(&conditions));
         Arc::get_mut(&mut pool).unwrap().down_after = Duration::ZERO;
         let cfg: EdgeConfig = serde_json::from_value(serde_json::json!({
-            "edge": {"id": "e-01", "name": "test-edge", "platform": "debian"},
+            "edge": {"id": "e-01", "name": "test-edge"},
             "listeners": [],
             "upstreams": {"u": {"protocol": "udp", "ip": "127.0.0.1", "port": 5399}},
             "upstream_groups": {"g": {"upstreams": ["u"], "strategy": "failover"}},

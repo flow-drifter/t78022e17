@@ -1,6 +1,7 @@
 # 0260. Network assignments and device evidence
 
-Issue #729; since #741 each integrated edge has its own single-site controller. This decision
+Issue #729; since #741 each edge has its own single-site controller, and since #769 every edge
+runs on a UniFi gateway. This decision
 supersedes the address lists in
 [0220](0220-shared-configuration-and-live-defaults.md) and the manual exemptions in
 [0050](0050-confirm-before-answer.md). It leaves profile filtering and confirmation
@@ -35,20 +36,21 @@ profile. Selection refusal returns REFUSED on DNS and DoT and HTTP 403 on named 
 Check a temporary allow against the requesting device and the authorised profile
 again after a policy change.
 
-## Standalone edges
+## Every edge has a controller
 
-An edge without a UniFi controller uses the local client rules and default profile.
-A shared address range can select a profile for many devices. Count and
-group each device by the observed MAC on that edge, or by its address
-when no MAC is visible. The client rule’s display name identifies the
-rule only. For a routed source the address alone cannot distinguish two
-successive holders without additional evidence.
+The assignment is the only way an edge chooses a profile (#769). Earlier, an edge without a
+controller chose one by address rules on the client list, a default profile and each profile's
+admitted sources, on UniFi or on Debian. That was a second selector to keep in step in the edge,
+core's preview and the UI, for a host nobody runs an edge on. An edge whose controller is not
+connected yet has no assignment and refuses DNS.
 
-Set **Admitted sources** on the profile using IP addresses, prefixes or
-MAC addresses. The default covers IPv4 and IPv6. An empty list admits
-nobody on standalone edges. Edges with a UniFi controller ignore this
-list, the client rules and the default profile. Use **Networks** to
-preview their permissions before enabling the new assignments.
+There is no switch for controller writes. Whether Picket can write follows from the API key's role
+on each read. A key that is refused or may only read is reported, and the remedy is a new key.
+
+Tests need no UniFi gateway. `picket-test-edge` (`apps/picket-edge`, feature `testkit`) is the same
+edge with the kernel's interface and neighbour tables replaced by one LAN on the loopback link, and
+`picket-test-edge controller` serves the controller that lists it. Core, assignments, bundles and the
+DNS path are the real ones.
 
 ## Investigating a query
 
@@ -76,8 +78,8 @@ after ordinary query history expires.
 - Only an edge communicates with its own controller, and only with a single-site
   controller (one that lists more than one site is refused). Read access covers
   the site, networks, known and active clients, groups, device tags, adoption,
-  topology, port history and firewall state. Enable write access separately for
-  renames, membership edits and managed redirects. Verify writes by reading back.
+  topology, port history and firewall state. Renames, membership edits and managed
+  redirects need an admin's key. Verify writes by reading back.
   A controller accepting an edit and an edge activating it are separate events.
 - Treat internal Network API capabilities as version-dependent. Partial reads
   cannot replace a complete snapshot. Failure to read adoption state cannot

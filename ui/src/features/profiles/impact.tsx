@@ -3,49 +3,32 @@
 import { ImpactNote, type Consumers } from "@/components/patterns/impact";
 import type { ProfileDef } from "@/api/types";
 import { formatNumber } from "@/lib/format";
-import { deviceLabel } from "@/features/devices/mac";
 import { QueryPreviewTrigger } from "@/features/preview/query-preview";
 import { useProfileUsage } from "@/features/unifi/usage";
 import { SafeText } from "@/components/patterns/text";
-import { useReach } from "./data";
-import { bodyOf, changeLines, type ProfileValues, type Reach } from "./model";
+import { useReach, type Reach } from "./data";
+import { bodyOf, changeLines, type ProfileValues } from "./model";
 
-/** When core's count of the devices that choose the profile by an endpoint could not be read. */
-export const ENDPOINT_CAVEAT = "Devices that choose this profile by its DoH URL or DoT name could not be counted.";
+const count = (n: number) => `${formatNumber(n)} ${n === 1 ? "device" : "devices"}`;
 
-/** The devices that chose the profile by its DoH URL or DoT name, as core counts them from their records (API-NEEDS A-4). */
-export function endpointLine(e: { devices: number; complete: boolean } | null | undefined): string {
-  if (!e) return ENDPOINT_CAVEAT;
-  const atLeast = e.complete ? "" : "at least ";
-  if (e.devices === 0) return "No device chose it by its DoH URL or DoT name in the last 24 hours of logged queries.";
-  return `${atLeast}${count(e.devices, "device")} chose it by its DoH URL or DoT name in the last 24 hours of logged queries.`.replace(/^./, (c) => c.toUpperCase());
+/** Who got the profile lately, as core counts it from the records, in one sentence. */
+export function reachLine(r: Reach | null | undefined): string {
+  if (r === undefined) return "Who got this profile lately is still being read.";
+  if (r === null) return "Who got this profile lately could not be read.";
+  const atLeast = r.complete ? "" : "At least ";
+  if (r.devices === 0) return "No logged query got it in the last 24 hours.";
+  const named = r.named > 0 ? `, ${formatNumber(r.named)} by its DoH URL or DoT name` : "";
+  return `${atLeast}${count(r.devices)} got it in the last 24 hours of logged queries${named}.`;
 }
 
-const count = (n: number, one: string, many = `${one}s`) => `${formatNumber(n)} ${n === 1 ? one : many}`;
-
-/** Who gets the profile by the client list and the default, in sentences. */
-export function reachLines(r: Reach): string[] {
-  const how =
-    r.isDefault && r.entries.length > 0
-      ? `It is the default profile, and ${count(r.entries.length, "client entry assigns", "client entries assign")} it.`
-      : r.isDefault
-        ? "It is the default profile: every device gets it unless a client entry gives it another profile."
-        : r.entries.length > 0
-          ? `${count(r.entries.length, "client entry assigns", "client entries assign")} it.`
-          : "No client entry assigns it, and it is not the default profile.";
-  const devices = r.devices.length === 0 ? "No device seen in the retained query log gets it that way." : `${count(r.devices.length, "seen device gets", "seen devices get")} it that way.`;
-  return [`${how} ${devices}`, endpointLine(r.endpoint)];
-}
-
-/** The objects a change to the profile reaches, for a confirmation: the client entries that assign it, then the seen devices that get it. */
-export function reachConsumers(r: Reach | null, failed: boolean, effect: string): Consumers {
-  if (!r) return failed ? { state: "unknown", why: "the client list or the seen devices could not be read" } : { state: "loading" };
+/** The UniFi assignments that give the profile, for a confirmation. */
+export function assignmentConsumers(usage: ReturnType<typeof useProfileUsage>, profileId: string, effect: string): Consumers {
+  if (usage.error) return { state: "unknown", why: "the profile assignments could not be read" };
+  if (!usage.data) return { state: "loading" };
+  const bindings = usage.data.find((row) => row.profile === profileId)?.bindings ?? [];
   return {
     state: "known",
-    items: [
-      ...r.entries.map((c) => ({ kind: "Client entry", label: c.name ?? "", to: "/clients/$clientName" as const, params: { clientName: c.name ?? "" } })),
-      ...r.devices.map((d) => ({ kind: "Device", label: deviceLabel(d), to: "/devices/$deviceKey" as const, params: { deviceKey: d.key }, effect })),
-    ],
+    items: bindings.map((b) => ({ kind: b.kind.replaceAll("_", " ").replace(/^./, (c) => c.toUpperCase()), label: b.name || b.object, to: "/networks" as const, search: { edge: b.edge }, effect })),
   };
 }
 
@@ -63,7 +46,7 @@ export function ProfileImpact({
   draft: ProfileValues;
   creating: boolean;
 }) {
-  const { reach, failed } = useReach(profileId);
+  const reach = useReach(profileId);
   const usage = useProfileUsage();
   const bindings = usage.data?.find((row) => row.profile === profileId)?.bindings;
   if (creating) {
@@ -88,8 +71,6 @@ export function ProfileImpact({
     );
   }
   const changes = changeLines(saved, draft);
-  // What changes is known from the form alone; who it reaches is said as not known while it is.
-  const who = reach ? reachLines(reach) : [failed ? "Who gets this profile could not be read, so who this change reaches is not known." : "Who gets this profile is still being read."];
   return (
     <ImpactNote
       title="What saving changes"
@@ -97,7 +78,7 @@ export function ProfileImpact({
         ...changes,
         usage.isError && "Assignments could not be verified.",
         !!bindings?.length && <>Shared assignments affected · <SafeText>{bindings.map((b) => [b.edge, b.name || b.object].join(" / ")).join(", ")}</SafeText></>,
-        ...who.map((line) => "Standalone edges · " + line),
+        reachLine(reach),
         "Edges use the change once they apply it. Offline edges follow when they reconnect.",
       ]}
       action={

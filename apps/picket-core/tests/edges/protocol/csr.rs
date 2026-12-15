@@ -1464,13 +1464,13 @@ async fn an_edge_renews_its_certificates_while_another_edges_row_cant_be_read() 
     assert_eq!(post_csr(&a).await.unwrap().status(), 200);
     let ia = incarnation(&c, &a.id, &a.fingerprint);
     let key = |n: u32| test_key(0, u64::from(n));
-    let cols = "(id, name, key_sha256, platform, settings_json, created_at)";
+    let cols = "(id, name, key_sha256, settings_json, created_at)";
     // (A row whose id can't be read is in the hub's own test: while one is there, an edge's
     // deletion can't be told from it, so a re-creation is the same lineage.)
     let bad = format!(
         "INSERT INTO edges {cols} VALUES
-           ('edge-name', CAST(X'FF' AS TEXT), '{}', 'debian', '{{}}', '2026-01-01T00:00:00Z'),
-           ('edge-key', 'edge-key', CAST(X'FE' AS TEXT), 'debian', '{{}}', '2026-01-01T00:00:00Z');",
+           ('edge-name', CAST(X'FF' AS TEXT), '{}', '{{}}', '2026-01-01T00:00:00Z'),
+           ('edge-key', 'edge-key', CAST(X'FE' AS TEXT), '{{}}', '2026-01-01T00:00:00Z');",
         key(3)
     );
     assert!(

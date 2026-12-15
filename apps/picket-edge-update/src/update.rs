@@ -20,9 +20,7 @@ use crate::api::{self, Outcome, Pending, UpdateResult, compare_versions, is_rele
 use crate::error::{Context, Result};
 use crate::fsx::{self, Dir, ReadError, Root, is_link_or_not_dir};
 use crate::lock::{self, LOCK_WAIT};
-use crate::platform::{
-    Layout, Platform, Purpose, Settings, check_data_dir, check_dir_setting, load_settings,
-};
+use crate::platform::{LAYOUT, Layout, Purpose, Settings, check_data_dir, check_dir_setting, load_settings};
 use crate::release;
 use crate::snapshot::{self, Manifest, Snapshot};
 use crate::system::System;
@@ -63,11 +61,10 @@ pub enum RunEnd {
     RestorePending(UpdateResult),
 }
 
-/// The host and platform a run works on.
+/// The host a run works on.
 pub struct Env<'a> {
     pub root: &'a Root,
     pub sys: &'a dyn System,
-    pub platform: Platform,
     /// `--data-dir`: the `data_dir` the units were written for, which the path unit watches.
     /// It wins over `edge.json`'s, which may since have changed or become unreadable.
     pub data_dir: Option<String>,
@@ -128,12 +125,11 @@ struct Run<'a> {
 
 /// Runs one update.
 pub fn run(env: &Env) -> Result<RunEnd> {
-    let layout = Layout::for_platform(env.platform);
+    let layout = LAYOUT;
     let bin = Dir::open(env.root, layout.bin_dir).with_context(|| {
         format!(
-            "can't open {} (is picket-edge installed for {}? run `picket-edge-update install` first)",
-            layout.bin_dir,
-            layout.platform.as_str()
+            "can't open {} (is picket-edge installed? run `picket-edge-update install` first)",
+            layout.bin_dir
         )
     })?;
     // Only the lock owner can end a request. A contender must never
@@ -320,7 +316,7 @@ impl Run<'_> {
         );
         let new_units = match self
             .sys
-            .run_units(&exe, self.layout.platform)
+            .run_units(&exe)
             .map_err(|e| format!("{version}'s `units`: {e}"))
             .and_then(|raw| units::parse_units_output(&raw).map_err(|e| format!("{version}'s `units`: {e}")))
         {

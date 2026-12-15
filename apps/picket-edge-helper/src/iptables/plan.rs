@@ -13,7 +13,7 @@ use ipnet::IpNet;
 use picket_api::edge_config::FwMode;
 use picket_api::helper::{IfName, sets};
 
-use super::layout::{self, CatchAll, DNS6, FWD, Found, MON, NetPlace, OUR_CHAINS, Platform, Scopes, is_ours};
+use super::layout::{self, CatchAll, DNS6, FWD, Found, MON, NetPlace, OUR_CHAINS, Scopes, is_ours};
 use super::model::{Chain, Table, norm_text};
 use super::nat;
 
@@ -132,7 +132,6 @@ pub fn dns6_rules(iface: &str, forward: bool) -> Vec<String> {
 #[derive(Clone, Copy, Debug)]
 pub struct Want<'a> {
     pub family: Family,
-    pub platform: Platform,
     pub interfaces: &'a [(String, FwMode)],
     /// Redirect interfaces that get the IPv6 DNS reject (IPv6 with `redirect.ipv6: false`).
     pub dns6: &'a [String],
@@ -400,7 +399,7 @@ pub fn plan(t: &Table, w: &Want<'_>) -> Plan {
         if *mode == FwMode::Off {
             continue;
         }
-        let place = layout::place_network(t, w.platform, iface, w.scopes);
+        let place = layout::place_network(t, iface, w.scopes);
         let ca = place.catch_all.clone();
         p.shadowed |= place.shadowed;
         let withheld = *mode == FwMode::Enforce && place.unsafe_reason.is_some();
@@ -442,8 +441,8 @@ pub fn plan(t: &Table, w: &Want<'_>) -> Plan {
                 }
             }
         }
-        let local_set = match (&ca, w.platform, *mode) {
-            (CatchAll::At { chain, .. }, Platform::Unifi, FwMode::Enforce) if !withheld && !no_block => {
+        let local_set = match (&ca, *mode) {
+            (CatchAll::At { chain, .. }, FwMode::Enforce) if !withheld && !no_block => {
                 Some(layout::unifi_local_set(t, iface, chain))
             }
             _ => None,
@@ -458,7 +457,7 @@ pub fn plan(t: &Table, w: &Want<'_>) -> Plan {
         });
     }
     if !w.disabled && w.family == Family::V6 {
-        let (input, forward) = layout::dns6_hooks(w.platform);
+        let (input, forward) = layout::DNS6_HOOKS;
         for iface in w.dns6 {
             for (hook, fwd) in [(input, false), (forward, true)] {
                 if t.has_chain(hook) {
@@ -583,7 +582,7 @@ pub fn plan(t: &Table, w: &Want<'_>) -> Plan {
         p.states.push((Obj::Jump(iface.clone()), state));
     }
     if !w.disabled && w.family == Family::V6 {
-        let (input, forward) = layout::dns6_hooks(w.platform);
+        let (input, forward) = layout::DNS6_HOOKS;
         for iface in w.dns6 {
             let hooks = [(input, false), (forward, true)];
             let all_ok = hooks
@@ -659,6 +658,12 @@ pub fn final_return_packets(t: &Table, family: Family, chain: &str, pairs: &[IfN
 mod tests {
     use super::*;
 
+    /// eth1's zone and its chain to External, up to the administrator's block.
+    const ZONE: &str = "-P FORWARD ACCEPT\n-N UBIOS_FORWARD_IN_USER\n-N Z\n-N ZW\n\
+-A UBIOS_FORWARD_IN_USER -i eth1 -j Z\n-A Z -m set ! --match-set UBIOS_local_zoned_subnets dst -j ZW\n\
+-A ZW -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT\n";
+    const BLOCK_ALL: &str = "-A ZW -m comment --comment \"FIREWALL_POLICY 30000 Block All\" -j REJECT\n";
+
     fn eth1() -> Vec<IfName> {
         vec![IfName::new("eth1").unwrap()]
     }
@@ -681,8 +686,12 @@ mod tests {
     #[test]
     fn the_dns6_reject_needs_its_chain_and_the_networks_subnets() {
         let table = |dns6_chain: &[String]| {
-            let mut text = String::from("-P INPUT ACCEPT\n-P FORWARD ACCEPT\n-N PICKET-DNS6\n");
-            for (hook, fwd) in [("INPUT", false), ("FORWARD", true)] {
+            let (input, forward) = layout::DNS6_HOOKS;
+            let mut text = format!(
+                "-P INPUT ACCEPT\n-P FORWARD ACCEPT\n-N PICKET-DNS6\n-N {input}\n-N {forward}\n\
+-A INPUT -j {input}\n-A FORWARD -j {forward}\n"
+            );
+            for (hook, fwd) in [(input, false), (forward, true)] {
                 for r in dns6_rules("br0", fwd) {
                     text.push_str(&format!("-A {hook} {r}\n"));
                 }
@@ -700,7 +709,6 @@ mod tests {
         let reached = |t: &Table, scopes: &Scopes| {
             let w = Want {
                 family: Family::V6,
-                platform: Platform::Debian,
                 interfaces: &[],
                 dns6: &dns6,
                 disabled: false,
@@ -723,13 +731,11 @@ mod tests {
     }
 
     #[test]
-    fn debian_places_above_final_reject_and_is_idempotent() {
-        let base = "-P FORWARD ACCEPT\n-A FORWARD -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT\n-A FORWARD -j REJECT --reject-with icmp-port-unreachable\n";
-        let t = Table::parse(&format!("{base}{}", picket_chains(Family::V4))).unwrap();
+    fn jumps_go_above_the_block_and_stay_there() {
+        let t = Table::parse(&format!("{ZONE}{BLOCK_ALL}{}", picket_chains(Family::V4))).unwrap();
         let ifs = vec![("eth1".to_string(), FwMode::Enforce)];
         let w = Want {
             family: Family::V4,
-            platform: Platform::Debian,
             interfaces: &ifs,
             dns6: &[],
             disabled: false,
@@ -738,11 +744,11 @@ mod tests {
         let p = plan(&t, &w);
         assert_eq!(
             p.restore.as_deref(),
-            Some("*filter\n-I FORWARD 2 -i eth1 -j PICKET-FWD\nCOMMIT\n")
+            Some("*filter\n-I ZW 2 -i eth1 -j PICKET-FWD\nCOMMIT\n")
         );
         assert_eq!(p.findings[0].found(), None);
         // Already in place: nothing to do.
-        let placed = "-P FORWARD ACCEPT\n-A FORWARD -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT\n-A FORWARD -i eth1 -j PICKET-FWD\n-A FORWARD -j REJECT --reject-with icmp-port-unreachable\n";
+        let placed = format!("{ZONE}-A ZW -i eth1 -j PICKET-FWD\n{BLOCK_ALL}");
         let t = Table::parse(&format!("{placed}{}", picket_chains(Family::V4))).unwrap();
         let p = plan(&t, &w);
         assert_eq!(p.restore, None);
@@ -751,12 +757,11 @@ mod tests {
 
     #[test]
     fn disabled_only_deletes_jumps() {
-        let placed = "-P FORWARD ACCEPT\n-A FORWARD -i eth1 -j PICKET-MON\n-A FORWARD -j REJECT\n";
+        let placed = format!("{ZONE}-A ZW -i eth1 -j PICKET-MON\n{BLOCK_ALL}");
         let t = Table::parse(&format!("{placed}{}", picket_chains(Family::V4))).unwrap();
         let ifs = vec![("eth1".to_string(), FwMode::Monitor)];
         let w = Want {
             family: Family::V4,
-            platform: Platform::Debian,
             interfaces: &ifs,
             dns6: &[],
             disabled: true,
@@ -765,7 +770,7 @@ mod tests {
         let p = plan(&t, &w);
         assert_eq!(
             p.restore.as_deref(),
-            Some("*filter\n-D FORWARD -i eth1 -j PICKET-MON\nCOMMIT\n")
+            Some("*filter\n-D ZW -i eth1 -j PICKET-MON\nCOMMIT\n")
         );
     }
 
@@ -774,7 +779,6 @@ mod tests {
         let t = Table::parse("-P FORWARD ACCEPT\n-A FORWARD -j REJECT\n").unwrap();
         let w = Want {
             family: Family::V6,
-            platform: Platform::Debian,
             interfaces: &[],
             dns6: &[],
             disabled: false,
@@ -787,65 +791,6 @@ mod tests {
         assert!(!r.contains("src,dst"));
         assert!(r.contains("-A PICKET-MON -m set --match-set picket-g6 dst -j RETURN\n"));
         assert!(!r.contains("PICKET-DNS6"));
-    }
-
-    #[test]
-    fn firewall_jump_above_the_dns6_jumps_is_misplaced() {
-        // edge-firewall.md §2: the IPv6 DNS reject goes first in FORWARD; a PICKET-FWD jump above
-        // it would accept DNS to a granted or static destination before the reject.
-        let mut chains = picket_chains(Family::V6);
-        chains.push_str(&format!("-N {DNS6}\n"));
-        for r in chain_rules(Family::V6, DNS6, &[]) {
-            chains.push_str(&format!("-A {DNS6} {r}\n"));
-        }
-        let ifs = vec![("eth1".to_string(), FwMode::Enforce)];
-        let dns6 = vec!["eth1".to_string()];
-        let w = Want {
-            family: Family::V6,
-            platform: Platform::Debian,
-            interfaces: &ifs,
-            dns6: &dns6,
-            disabled: false,
-            scopes: &Scopes::default(),
-        };
-        let jump = "-i eth1 -j PICKET-FWD".to_string();
-        let input: String = dns6_rules("eth1", false)
-            .iter()
-            .map(|r| format!("-A INPUT {r}\n"))
-            .collect();
-        let table = |fwd: &[String]| {
-            let mut s = format!("-P INPUT ACCEPT\n-P FORWARD ACCEPT\n{input}");
-            for r in fwd {
-                s.push_str(&format!("-A FORWARD {r}\n"));
-            }
-            s.push_str("-A FORWARD -j REJECT\n");
-            Table::parse(&format!("{s}{chains}")).unwrap()
-        };
-        let mut good = dns6_rules("eth1", true);
-        good.push(jump.clone());
-        let p = plan(&table(&good), &w);
-        assert!(p.all_ok() && p.restore.is_none(), "{p:?}");
-        // The same rules with the firewall jump first, or between the DNS6 jumps.
-        let mut first = vec![jump.clone()];
-        first.extend(dns6_rules("eth1", true));
-        let mut between = dns6_rules("eth1", true);
-        between.insert(1, jump.clone());
-        for bad in [first, between] {
-            let p = plan(&table(&bad), &w);
-            assert!(!p.all_ok(), "{bad:?}");
-            assert!(
-                p.states
-                    .contains(&(Obj::Dns6("eth1".into()), ObjState::Misplaced)),
-                "{:?}",
-                p.states
-            );
-            let r = p.restore.expect("repaired");
-            assert!(
-                r.contains(&format!("-I FORWARD 1 {}", dns6_rules("eth1", true)[0])),
-                "{r}"
-            );
-            assert!(r.contains(&format!("-I FORWARD 4 {jump}")), "{r}");
-        }
     }
 
     #[test]

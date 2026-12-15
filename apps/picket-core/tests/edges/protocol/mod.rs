@@ -24,13 +24,12 @@ fn ts(t: Timestamp) -> String {
     picket_api::time::format_micros(&t)
 }
 
-async fn add_client(c: &common::Core, name: &str) {
-    let mac = format!("02:00:00:00:00:{:02x}", name.len() as u8 + name.as_bytes()[0]);
+async fn add_profile(c: &common::Core, id: &str) {
     c.state
         .config
         .apply(
-            EntityKind::Client,
-            Op::Create(json!({"name": name, "macs": [mac]})),
+            EntityKind::Profile,
+            Op::Create(json!({"id": id, "name": id})),
             Actor::cli(),
             None,
         )

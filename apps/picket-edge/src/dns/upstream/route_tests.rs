@@ -308,7 +308,7 @@ pub(super) fn edge_config(
     proxies: serde_json::Value,
 ) -> EdgeConfig {
     serde_json::from_value(serde_json::json!({
-        "edge": {"id": "e-01", "name": "test-edge", "platform": "debian"},
+        "edge": {"id": "e-01", "name": "test-edge"},
         "listeners": [],
         "upstreams": upstreams,
         "upstream_groups": groups,

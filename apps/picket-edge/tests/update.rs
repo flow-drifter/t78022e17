@@ -15,13 +15,13 @@ const REQ: &str = "0123456789abcdef";
 
 fn tuning(d: &Dirs) -> Tuning {
     let mut t = Tuning {
-        platform: Some(picket_edge::paths::HostPlatform::Debian),
         clock: Some(picket_edge::clock::Clock::fixed(true)),
         update_result: Some(d.data.join("no-update-result.json")),
         service: Some(false),
         firmware_file: d.data.join("no-such-version-file"),
         ..Default::default()
     };
+    picket_edge::testkit::simulate(&mut t);
     t.session.backoff_min = Duration::from_millis(50);
     t.session.backoff_max = Duration::from_millis(300);
     t.convergence.retry_min = Duration::from_millis(50);
@@ -110,7 +110,7 @@ fn updater(d: &Dirs) {
 
 fn config(release: Value) -> Value {
     json!({
-        "edge": {"id": "e-01", "name": "test-edge", "platform": "debian"},
+        "edge": {"id": "e-01", "name": "test-edge"},
         "listeners": [],
         "release": release,
     })
@@ -269,7 +269,7 @@ async fn install_now_downloads_verifies_and_hands_over_once() {
     ));
     let r = start(&d, &core, &rel.pk).await;
     let edge = Arc::clone(&r.edge);
-    assert!(wait_until(T, || edge.active().object_id.as_deref() == Some(id.as_str())).await);
+    assert!(wait_until(T, || crate::support::live(&edge, id.as_str())).await);
     assert!(
         wait_until(T, || pending(&d).is_some()).await,
         "pending.json written"
@@ -390,7 +390,7 @@ async fn a_release_signed_for_another_version_is_never_handed_over() {
     ));
     let r = start(&d, &core, &rel.pk).await;
     let edge = Arc::clone(&r.edge);
-    assert!(wait_until(T, || edge.active().object_id.as_deref() == Some(id.as_str())).await);
+    assert!(wait_until(T, || crate::support::live(&edge, id.as_str())).await);
     tokio::time::sleep(Duration::from_millis(800)).await;
     assert!(pending(&d).is_none(), "nothing handed over");
     assert_ne!(edge.state.get().applied.install_now.as_deref(), Some(REQ));
@@ -412,7 +412,7 @@ async fn auto_update_hands_over_without_a_request_id() {
     ));
     let r = start(&d, &core, &rel.pk).await;
     let edge = Arc::clone(&r.edge);
-    assert!(wait_until(T, || edge.active().object_id.as_deref() == Some(id.as_str())).await);
+    assert!(wait_until(T, || crate::support::live(&edge, id.as_str())).await);
     assert!(
         wait_until(T, || pending(&d).is_some()).await,
         "pending.json written"
@@ -436,7 +436,7 @@ async fn auto_update_hands_over_without_a_request_id() {
         ));
         let r = start(&d, &core, &rel.pk).await;
         let edge = Arc::clone(&r.edge);
-        assert!(wait_until(T, || edge.active().object_id.as_deref() == Some(id.as_str())).await);
+        assert!(wait_until(T, || crate::support::live(&edge, id.as_str())).await);
         tokio::time::sleep(Duration::from_millis(600)).await;
         assert!(pending(&d).is_none(), "rollback {rollback}");
         assert!(!d.data.join("releases/0.0.1").exists(), "nothing downloaded");
@@ -483,7 +483,7 @@ async fn a_downgrade_is_installed_only_on_an_operators_request_from_the_running_
         ));
         let r = start(&d, &core, &rel.pk).await;
         let edge = Arc::clone(&r.edge);
-        assert!(wait_until(T, || edge.active().object_id.as_deref() == Some(id.as_str())).await);
+        assert!(wait_until(T, || crate::support::live(&edge, id.as_str())).await);
         assert!(
             wait_until(T, || edge.state.get().applied.install_now.as_deref() == Some(REQ)).await,
             "{what}: the request is answered"
@@ -529,7 +529,7 @@ async fn only_a_local_install_rechecks_a_corrected_signature() {
     let id = core.set_config(&config(offer.clone()));
     let r = start(&d, &core, &rel.pk).await;
     let edge = &r.edge;
-    assert!(wait_until(T, || edge.active().object_id.as_deref() == Some(&id)).await);
+    assert!(wait_until(T, || crate::support::live(edge, &id)).await);
     let manifest = manifest_key("9.9.9");
     let signature = format!("{manifest}.minisig");
     for attempt in 1..=2 {
@@ -545,7 +545,7 @@ async fn only_a_local_install_rechecks_a_corrected_signature() {
     offer["install_now"] = json!({"id": REQ, "version": "9.9.9", "blake3": rel.blake3});
     let id = core.set_config(&config(offer));
     core.changed(&id);
-    assert!(wait_until(T, || edge.active().object_id.as_deref() == Some(&id)).await);
+    assert!(wait_until(T, || crate::support::live(edge, &id)).await);
     assert_eq!(gets(&core, &manifest), 2);
     assert!(pending(&d).is_none());
 
@@ -582,7 +582,7 @@ async fn a_failed_auto_update_download_backs_off() {
     t.convergence.every = Duration::from_millis(100);
     let r = start_t(&d, &core, &rel.pk, t).await;
     let edge = Arc::clone(&r.edge);
-    assert!(wait_until(T, || edge.active().object_id.as_deref() == Some(id.as_str())).await);
+    assert!(wait_until(T, || crate::support::live(&edge, id.as_str())).await);
     let key = manifest_key("9.9.9");
     assert!(wait_until(T, || gets(&core, &key) >= 1).await);
     // Many convergence rounds later: no second download (README §2 Bounded: retries back off).
@@ -609,7 +609,7 @@ async fn a_slow_release_download_never_holds_up_convergence() {
     let started = std::time::Instant::now();
     let r = start(&d, &core, &rel.pk).await;
     let edge = Arc::clone(&r.edge);
-    assert!(wait_until(T, || edge.active().object_id.as_deref() == Some(id.as_str())).await);
+    assert!(wait_until(T, || crate::support::live(&edge, id.as_str())).await);
     assert!(
         started.elapsed() < Duration::from_secs(3),
         "the first config waited {:?} for the download",
@@ -622,7 +622,7 @@ async fn a_slow_release_download_never_holds_up_convergence() {
     let id2 = core.set_config(&c2);
     core.changed(&id2);
     let t2 = std::time::Instant::now();
-    assert!(wait_until(T, || edge.active().object_id.as_deref() == Some(id2.as_str())).await);
+    assert!(wait_until(T, || crate::support::live(&edge, id2.as_str())).await);
     assert!(
         t2.elapsed() < Duration::from_secs(2),
         "convergence waited {:?} for the download",
@@ -651,7 +651,7 @@ async fn the_cli_install_shares_the_services_handoff() {
     ));
     let r = start(&d, &core, &rel.pk).await;
     let edge = Arc::clone(&r.edge);
-    assert!(wait_until(T, || edge.active().object_id.as_deref() == Some(id.as_str())).await);
+    assert!(wait_until(T, || crate::support::live(&edge, id.as_str())).await);
     assert!(wait_until(T, || gets(&core, &key) == 1).await);
     let v = picket_edge::release::update_command(&edge, true).await.unwrap();
     assert_eq!(gets(&core, &key), 1, "no second download");
@@ -686,7 +686,7 @@ async fn a_cli_install_cut_off_by_the_admin_timeout_still_hands_over() {
     ));
     let r = start(&d, &core, &rel.pk).await;
     let edge = Arc::clone(&r.edge);
-    assert!(wait_until(T, || edge.active().object_id.as_deref() == Some(id.as_str())).await);
+    assert!(wait_until(T, || crate::support::live(&edge, id.as_str())).await);
     edge.admin.set_timeout(Duration::from_millis(600));
     let reply = edge
         .admin
@@ -735,7 +735,7 @@ async fn a_cancelled_cli_install_still_hands_over() {
     ));
     let r = start(&d, &core, &rel.pk).await;
     let edge = Arc::clone(&r.edge);
-    assert!(wait_until(T, || edge.active().object_id.as_deref() == Some(id.as_str())).await);
+    assert!(wait_until(T, || crate::support::live(&edge, id.as_str())).await);
     let e = Arc::clone(&edge);
     let cli = tokio::spawn(async move { picket_edge::release::update_command(&e, true).await });
     assert!(wait_until(T, || gets(&core, &key) == 1).await, "download started");
@@ -767,7 +767,7 @@ async fn concurrent_installs_start_one_download() {
     ));
     let r = start(&d, &core, &rel.pk).await;
     let edge = Arc::clone(&r.edge);
-    assert!(wait_until(T, || edge.active().object_id.as_deref() == Some(id.as_str())).await);
+    assert!(wait_until(T, || crate::support::live(&edge, id.as_str())).await);
     let releases = d.data.join("releases");
     let mut transfers = std::collections::HashSet::new();
     for round in 0..60 {
@@ -917,7 +917,7 @@ async fn a_staging_failure_does_not_block_the_release() {
         ));
         let r = start_with_result(&d, &core, &rel.pk, stage, "9.9.9").await;
         let edge = Arc::clone(&r.edge);
-        assert!(wait_until(T, || edge.active().object_id.as_deref() == Some(id.as_str())).await);
+        assert!(wait_until(T, || crate::support::live(&edge, id.as_str())).await);
         let v = picket_edge::release::update_command(&edge, false).await.unwrap();
         assert_eq!(v["installable"], handed_over, "{stage}: {v}");
         if !handed_over {

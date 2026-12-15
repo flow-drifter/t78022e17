@@ -85,7 +85,7 @@ describe("what a save sends", () => {
   it("counts a pin or unpin of a setting the form holds as moved, and says when a save undoes it (#249)", () => {
     const read = (...stored: string[]) => valuesOf({}, stored);
     // Keys managed on other pages are not the form's.
-    expect(movedKeys(read(), read("lanca.zones", "default_profile"))).toEqual([]);
+    expect(movedKeys(read(), read("lanca.zones"))).toEqual([]);
     expect(movedKeys(read(), read("crosscheck.max_per_minute", "retention.metrics"))).toEqual(["retention.metrics", "crosscheck"]);
     expect(movedKeys(read("web.port"), read())).toEqual(["web.port"]);
     const pinned = pinMoves("crosscheck", read("crosscheck.enabled"), read("crosscheck.enabled", "crosscheck.max_per_minute"));

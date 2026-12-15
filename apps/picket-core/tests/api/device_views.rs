@@ -1,5 +1,5 @@
-//! Devices as the UI shows them (api.md §7): MACs of client-named devices, only the MACs core
-//! currently knows, and the logs' device filter taking the device key.
+//! Devices as the UI shows them: their MACs, the MAC hint of an address-keyed one, and the logs'
+//! device filter taking the device key.
 
 use crate::common;
 use common::bundles::get;
@@ -7,185 +7,54 @@ use common::edge::FakeEdge;
 use common::logs::ts;
 use common::views::{core, post, q_rec};
 use jiff::Timestamp;
-use picket_core::config::{Actor, EntityKind, Op};
 use reqwest::StatusCode;
 use serde_json::{Value, json};
 
-/// C4 (core.md §12 Clients; api.md §5 `device`): a device the edges key by its client name gets
-/// the MACs core knows for it: its client entry's, which are authoritative (not a MAC logged at
-/// its address before the entry named it); an address-keyed device lists the MAC logged for its
-/// address as a hint, with no `mac`.
+/// A device the edge saw a MAC for has it as its key and `mac`. An address-keyed one lists the MAC
+/// logged at its address by the same edge as a hint, never as its `mac`; another edge's records at
+/// that address (another network) give none.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn devices_keyed_by_a_client_name_carry_their_macs() {
+async fn device_macs_are_their_keys_or_a_hint() {
     let c = core().await;
-    for (name, mac) in [("office-pc", "aa:bb:cc:dd:ee:01"), ("tv", "AA:BB:CC:DD:EE:02")] {
-        c.state
-            .config
-            .apply(
-                EntityKind::Client,
-                Op::Create(json!({"name": name, "macs": [mac]})),
-                Actor::cli(),
-                None,
-            )
-            .await
-            .unwrap();
-    }
-    let edge = FakeEdge::registered(&c, "e1").await;
+    let e1 = FakeEdge::registered(&c, "e1").await;
+    let e2 = FakeEdge::registered(&c, "e2").await;
     post(
-        &edge,
+        &e1,
         &[
             q_rec(1, "a.example", "192.168.1.50", Some("02:11:22:33:44:55"), "kids"),
-            q_rec(2, "b.example", "192.168.1.50", Some("office-pc"), "kids"),
-            q_rec(3, "c.example", "192.168.1.60", Some("tv"), "kids"),
-            q_rec(4, "d.example", "192.168.1.70", Some("02:66:77:88:99:aa"), "kids"),
-            q_rec(5, "e.example", "192.168.1.70", None, "kids"),
+            q_rec(2, "b.example", "192.168.1.70", Some("02:66:77:88:99:aa"), "kids"),
+            q_rec(3, "c.example", "192.168.1.70", None, "kids"),
+            q_rec(4, "d.example", "192.168.1.90", None, "kids"),
+        ],
+    )
+    .await;
+    post(
+        &e2,
+        &[
+            q_rec(1, "a.example", "192.168.1.70", Some("02:00:00:00:e2:70"), "kids"),
+            q_rec(2, "a.example", "192.168.1.90", Some("02:00:00:00:e2:90"), "kids"),
         ],
     )
     .await;
     let (st, v) = get(&c, "/devices").await;
     assert_eq!(st, StatusCode::OK, "{v}");
-    let dev = |key: &str| {
-        v["items"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|d| d["key"] == key)
-            .cloned()
-            .unwrap_or_else(|| panic!("no device {key}: {v}"))
-    };
-    // Its client entry's MACs are authoritative (review Q2): the MAC logged at its address
-    // earlier isn't listed.
-    let pc = dev("office-pc");
-    assert_eq!(pc["mac"], "aa:bb:cc:dd:ee:01", "{pc}");
-    assert_eq!(pc["macs"], json!(["aa:bb:cc:dd:ee:01"]), "{pc}");
-    assert_eq!(pc["client"], "office-pc");
-    let tv = dev("tv");
-    assert_eq!(tv["mac"], "aa:bb:cc:dd:ee:02", "{tv}");
-    // An address-keyed device lists the MAC logged at its address but has no `mac`.
-    let by_ip = dev("192.168.1.70");
-    assert_eq!(by_ip["macs"], json!(["02:66:77:88:99:aa"]), "{by_ip}");
-    assert!(by_ip["mac"].is_null(), "{by_ip}");
-    let mac_keyed = dev("02:11:22:33:44:55");
-    assert_eq!(mac_keyed["mac"], "02:11:22:33:44:55");
-    assert_eq!(mac_keyed["macs"], json!(["02:11:22:33:44:55"]));
-}
-
-/// F5 (core.md §12 Clients: the private-MAC mark acts on a device's MAC): a client-named device
-/// has only a MAC core currently knows, its client entry's now. One whose entry names it by
-/// `source_ips` has none, though a MAC was logged at its address before the entry named it (the
-/// address may have changed hands since); another edge's records at the same address (another
-/// network) give none either. When the entry's MACs are removed, or the entry is renamed, the
-/// name in older records has no MAC any more: the mapping that put it there is gone. An
-/// address-keyed device lists the MAC logged at its address as a hint, never as its `mac`.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn device_macs_are_only_those_core_currently_knows() {
-    let c = core().await;
-    let client = |op: Op| {
-        let c = &c;
-        async move {
-            c.state
-                .config
-                .apply(EntityKind::Client, op, Actor::cli(), None)
-                .await
-                .unwrap();
-        }
-    };
-    for body in [
-        json!({"name": "laptop", "source_ips": ["192.168.1.80"]}),
-        json!({"name": "printer", "source_ips": ["192.168.1.90"]}),
-        json!({"name": "phone", "macs": ["02:00:00:00:00:a1"]}),
-        json!({"name": "tablet", "macs": ["02:00:00:00:00:b1"]}),
+    for (key, mac, macs) in [
+        (
+            "02:11:22:33:44:55",
+            json!("02:11:22:33:44:55"),
+            json!(["02:11:22:33:44:55"]),
+        ),
+        ("192.168.1.70", Value::Null, json!(["02:66:77:88:99:aa"])),
+        ("192.168.1.90", Value::Null, json!([])),
     ] {
-        client(Op::Create(body)).await;
-    }
-    let e1 = FakeEdge::registered(&c, "e1").await;
-    let e2 = FakeEdge::registered(&c, "e2").await;
-    let base = Timestamp::now() - jiff::SignedDuration::from_mins(30);
-    let at = |seq: u64, client: &str, device: Option<&str>, mins: i64| {
-        let mut v = q_rec(seq, "x.example", client, device, "kids");
-        v["ts"] = json!(ts(base + jiff::SignedDuration::from_mins(mins)));
-        v
-    };
-    post(
-        &e1,
-        &[
-            // laptop: its address under a MAC, then named there by its entry's source_ips.
-            at(1, "192.168.1.80", Some("02:00:00:00:00:80"), 3),
-            at(2, "192.168.1.80", Some("laptop"), 4),
-            // printer: named, then its address went to a device the edge keys by MAC.
-            at(3, "192.168.1.90", Some("printer"), 5),
-            at(4, "192.168.1.90", Some("02:00:00:00:00:90"), 6),
-            // phone and tablet: named by their entries' MACs.
-            at(5, "192.168.1.100", Some("02:00:00:00:00:a1"), 7),
-            at(6, "192.168.1.100", Some("phone"), 8),
-            at(7, "192.168.1.110", Some("tablet"), 8),
-            // An address-keyed device, with a MAC logged at its address before.
-            at(8, "192.168.1.70", Some("02:66:77:88:99:aa"), 8),
-            at(9, "192.168.1.70", None, 9),
-        ],
-    )
-    .await;
-    // Another network: the same addresses under other MACs, later, on e2.
-    post(
-        &e2,
-        &[
-            at(1, "192.168.1.80", Some("02:00:00:00:e2:80"), 10),
-            at(2, "192.168.1.90", Some("02:00:00:00:e2:90"), 10),
-            // The address-keyed device's address under another MAC there: its hint stays e1's.
-            at(3, "192.168.1.70", Some("02:00:00:00:e2:70"), 10),
-        ],
-    )
-    .await;
-    let devices = || {
-        let c = &c;
-        async move {
-            let (st, v) = get(c, "/devices").await;
-            assert_eq!(st, StatusCode::OK, "{v}");
-            v
-        }
-    };
-    let dev = |v: &Value, key: &str| {
-        v["items"]
+        let d = v["items"]
             .as_array()
             .unwrap()
             .iter()
             .find(|d| d["key"] == key)
-            .cloned()
-            .unwrap_or_else(|| panic!("no device {key}: {v}"))
-    };
-    let v = devices().await;
-    for key in ["laptop", "printer"] {
-        let d = dev(&v, key);
-        assert!(d["mac"].is_null(), "{d}");
-        assert_eq!(d["macs"], json!([]), "{d}");
-        assert_eq!(d["client"], key, "{d}");
+            .unwrap_or_else(|| panic!("no device {key}: {v}"));
+        assert_eq!((&d["mac"], &d["macs"]), (&mac, &macs), "{d}");
     }
-    let phone = dev(&v, "phone");
-    assert_eq!(phone["mac"], "02:00:00:00:00:a1", "{phone}");
-    assert_eq!(phone["macs"], json!(["02:00:00:00:00:a1"]), "{phone}");
-    let by_ip = dev(&v, "192.168.1.70");
-    assert_eq!(by_ip["macs"], json!(["02:66:77:88:99:aa"]), "{by_ip}");
-    assert!(by_ip["mac"].is_null(), "{by_ip}");
-    // The phone's entry loses its MAC (it names the phone by address now), and the tablet's
-    // entry gives way to one of another name: the names in the older records have no MAC any
-    // more.
-    client(Op::Update(
-        "phone".into(),
-        json!({"name": "phone", "source_ips": ["192.168.1.100"]}),
-    ))
-    .await;
-    client(Op::Delete("tablet".into())).await;
-    client(Op::Create(
-        json!({"name": "slate", "macs": ["02:00:00:00:00:b1"]}),
-    ))
-    .await;
-    let v = devices().await;
-    for key in ["phone", "tablet"] {
-        let d = dev(&v, key);
-        assert!(d["mac"].is_null(), "{key}: {d}");
-        assert_eq!(d["macs"], json!([]), "{key}: {d}");
-    }
-    assert!(dev(&v, "tablet")["client"].is_null(), "no entry has the old name");
 }
 
 /// `GET devices/{key}` gives a device as the whole list does (its last seen, counts, addresses and
@@ -194,16 +63,6 @@ async fn device_macs_are_only_those_core_currently_knows() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_device_is_read_by_its_key_whatever_its_age() {
     let c = core().await;
-    c.state
-        .config
-        .apply(
-            EntityKind::Client,
-            Op::Create(json!({"name": "living room", "source_ips": ["192.168.1.50"]})),
-            Actor::cli(),
-            None,
-        )
-        .await
-        .unwrap();
     let edge = FakeEdge::registered(&c, "e1").await;
     let old = Timestamp::now() - jiff::SignedDuration::from_hours(30);
     let at = |seq: u64, t: Timestamp, client: &str, device: Option<&str>| {
@@ -212,31 +71,31 @@ async fn a_device_is_read_by_its_key_whatever_its_age() {
         v
     };
     let before = old - jiff::SignedDuration::from_hours(2);
-    let mut blocked = at(2, old, "192.168.1.51", Some("living room"));
+    let mut blocked = at(2, old, "192.168.1.51", Some("02:00:00:00:00:50"));
     blocked["decision"] = json!("block");
     post(
         &edge,
         &[
-            at(1, before, "192.168.1.50", Some("living room")),
+            at(1, before, "192.168.1.50", Some("02:00:00:00:00:50")),
             blocked,
             at(3, before, "192.168.1.70", Some("02:66:77:88:99:aa")),
             at(4, old, "192.168.1.70", None),
-            at(5, Timestamp::now(), "192.168.1.80", Some("new")),
+            at(5, Timestamp::now(), "192.168.1.80", Some("02:00:00:00:00:80")),
         ],
     )
     .await;
     let (_, first) = get(&c, "/devices?limit=1").await;
-    assert_eq!(first["items"][0]["key"], "new", "{first}");
+    assert_eq!(first["items"][0]["key"], "02:00:00:00:00:80", "{first}");
     let (_, all) = get(&c, "/devices").await;
     let items = all["items"].as_array().unwrap();
     assert_eq!(items.len(), 4, "{all}");
     for d in items {
-        let key = d["key"].as_str().unwrap().replace(' ', "%20");
+        let key = d["key"].as_str().unwrap();
         let (st, one) = get(&c, &format!("/devices/{key}")).await;
         assert_eq!(st, StatusCode::OK, "{one}");
         assert_eq!(&one, d);
     }
-    let (_, d) = get(&c, "/devices/living%20room").await;
+    let (_, d) = get(&c, "/devices/02:00:00:00:00:50").await;
     assert_eq!(d["addresses"], json!(["192.168.1.51", "192.168.1.50"]), "{d}");
     assert_eq!((d["queries"].as_i64(), d["blocked"].as_i64()), (Some(2), Some(1)));
     assert_eq!(d["last_seen"], json!(ts(old)));
@@ -250,8 +109,8 @@ async fn a_device_is_read_by_its_key_whatever_its_age() {
 }
 
 /// UI Investigate review: `GET logs?device=` takes the device list's key, `coalesce(device,
-/// client_ip)`: an address-keyed device (no client name or MAC from the edge) finds its queries
-/// by its address, and only the unnamed ones; a named device by its name, not its address.
+/// client_ip)`: an address-keyed device (no MAC from the edge) finds its queries by its address,
+/// and only those without a MAC; any other device by its MAC, not its address.
 /// Every key `GET devices` lists finds as many records as the device view counts.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_logs_device_filter_takes_the_device_key() {
@@ -262,8 +121,14 @@ async fn the_logs_device_filter_takes_the_device_key() {
         &[
             q_rec(1, "a.example", "192.168.1.141", None, "kids"),
             q_rec(2, "b.example", "192.168.1.141", None, "kids"),
-            q_rec(3, "c.example", "192.168.1.141", Some("tv"), "kids"),
-            q_rec(4, "d.example", "192.168.1.20", Some("dad-pc"), "adults"),
+            q_rec(3, "c.example", "192.168.1.141", Some("02:00:00:00:00:03"), "kids"),
+            q_rec(
+                4,
+                "d.example",
+                "192.168.1.20",
+                Some("02:00:00:00:00:04"),
+                "adults",
+            ),
         ],
     )
     .await;
@@ -280,13 +145,13 @@ async fn the_logs_device_filter_takes_the_device_key() {
     let (st, v) = get(&c, "/logs?device=192.168.1.141").await;
     assert_eq!(st, StatusCode::OK, "{v}");
     assert_eq!(names(&v), ["a.example", "b.example"], "{v}");
-    let (_, v) = get(&c, "/logs?device=tv").await;
+    let (_, v) = get(&c, "/logs?device=02:00:00:00:00:03").await;
     assert_eq!(names(&v), ["c.example"], "{v}");
     let (_, v) = get(&c, "/logs?device=192.168.1.20").await;
     assert_eq!(
         names(&v),
         Vec::<String>::new(),
-        "a named device isn't keyed by its address: {v}"
+        "a device with a MAC isn't keyed by its address: {v}"
     );
     let (_, v) = get(&c, "/logs?source_addr=192.168.1.141").await;
     assert_eq!(

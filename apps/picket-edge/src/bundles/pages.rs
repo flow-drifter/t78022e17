@@ -1,5 +1,4 @@
-//! Reading page files (bundles.md §4 "Page file", §6 "Cold lookup"; edge.md §10): cold shard
-//! bases and verdict-set bases stay on the SSD (or Debian's `data_dir`) and are read one 4 KiB page
+//! Reading page files: cold shard bases and verdict-set bases stay on the SSD and are read one 4 KiB page
 //! at a time: open, `pread`, close, in the caller's blocking thread. The edge keeps no file open
 //! between reads (edge-unifi.md §1 "Never hold the drive") and has no page cache of its own.
 //!

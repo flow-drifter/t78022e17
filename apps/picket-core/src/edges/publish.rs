@@ -872,7 +872,7 @@ impl Publisher {
                     verdict_directories: shared.verdict_directories,
                     ..crate::compiler::budget::Budgets::of_mib(
                         def.settings.bundle_budget_mib,
-                        def.settings.overlay_budget(def.platform),
+                        def.settings.overlay_budget_mib,
                     )
                 },
                 &shared.needed,

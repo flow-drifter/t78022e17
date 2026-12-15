@@ -20,10 +20,10 @@ function demo() {
 }
 
 describe("UniFi demo", () => {
-  it("separates live, offline and standalone edges and includes named, refused and pending access", () => {
+  it("separates live, offline and unconnected edges and includes named, refused and pending access", () => {
     const { status, get, clients } = demo();
     expect(status().edges.map(e => e.state)).toEqual(["active", "pending"]);
-    // Each integrated edge reads its own controller.
+    // Each connected edge reads its own controller.
     expect(status().edges.map(e => e.controller.url)).toEqual(["https://console.example", "https://cabin.example"]);
     expect(get("clients?edge=e-office")).toEqual([]);
     expect(get("clients?edge=e-cabin")).toMatchObject([{ name: "Weather station", effective: [{ edge: "e-cabin" }] }]);
@@ -92,18 +92,13 @@ describe("UniFi demo", () => {
     expect(request("GET", "/alerts/" + alert.id).body).toMatchObject({ device_context: { name: "Kids console", port: 7 } });
   });
 
-  it("applies membership changes in memory and revokes writes independently of profile assignments", () => {
+  it("applies membership changes in memory", () => {
     const { request, home, clients } = demo();
     const d = clients().find(d => d.name === "Family laptop")!;
     const config = home().controller;
     const write = { generation: config.generation, edge: d.edge, op: { set_client_groups: { mac: d.mac, remove: [ids.work] } } };
     expect(request("POST", "/unifi/writes", write).status).toBe(202);
     expect(clients().find(c => c.mac === d.mac)?.effective[0].ordinary.profile).toBe("kids");
-    expect(request("PUT", "/unifi/controllers/e-home", { ...config, writes: false }).status).toBe(200);
-    expect(home().writes_enabled).toBe(false);
-    expect(request("POST", "/unifi/writes", write).status).toBe(409);
-    expect(clients().find(c => c.mac === d.mac)?.effective[0].ordinary.profile).toBe("kids");
-    expect(demo().home().writes_enabled).toBe(true);
   });
 
   it("shows family coverage and gateway preflight, suspending network policy on controller replacement", () => {

@@ -97,7 +97,6 @@ pub fn status(edge: &Edge) -> Value {
         "edge_version": picket_api::release_version(),
         "boot": edge.boot,
         "up_ms": edge.up_ms(),
-        "platform": edge.platform.as_str(),
         "firmware": edge.firmware,
         "name": edge.identity.name,
         "fingerprint": edge.identity.fingerprint,

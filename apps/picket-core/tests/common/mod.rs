@@ -28,6 +28,7 @@ pub mod github;
 pub mod logs;
 pub mod prom;
 pub mod proxy;
+pub mod unifi;
 pub mod views;
 pub mod wait;
 pub mod zones;

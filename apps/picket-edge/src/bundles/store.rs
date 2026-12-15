@@ -7,8 +7,8 @@
 //!   the SSD while it passes its checks, the eMMC copy in `data_dir` during an SSD failure (or its
 //!   only place without `ssd_dir`), or memory only in the first 10 minutes after start.
 //! - **Cold files** (cold shard manifests, cold filters, page files, cold deltas):
-//!   `<cold root>/bundles/<bundle>/cold/<blake3>`, only where cold parts can live (the SSD;
-//!   `data_dir` on Debian without `ssd_dir`), never in the eMMC copy or in memory.
+//!   `<cold root>/bundles/<bundle>/cold/<blake3>`, only where cold parts can live (the SSD),
+//!   never in the eMMC copy or in memory.
 //! - **Verdict sets:** `<cold root>/verdicts/<provider>/heads/<head>.json` and `…/blobs/<blake3>`.
 //!
 //! Every file is named by its BLAKE3 and verified before use, so a file can come from the SSD,
@@ -141,8 +141,8 @@ pub fn hot_write_root(edge: &Edge) -> Option<PathBuf> {
     }
 }
 
-/// Every directory hot files may be read from: the eMMC copy (or Debian's `data_dir`), then the
-/// SSD while it passes. A file is verified whatever its source.
+/// Every directory hot files may be read from: the eMMC copy, then the SSD while
+/// it passes. A file is verified whatever its source.
 pub fn hot_read_roots(edge: &Edge) -> Vec<PathBuf> {
     let mut v = vec![edge.layout.bundles_dir()];
     if let Some(s) = &edge.storage.ssd

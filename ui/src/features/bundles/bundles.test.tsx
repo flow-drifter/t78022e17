@@ -71,7 +71,7 @@ describe("adding feeds to a bundle", () => {
     const impact = document.querySelector<HTMLElement>("[data-slot=impact]")!;
     expect(impact).toHaveTextContent("What this change does");
     expect(impact).toHaveTextContent("Names listed by OISD small, Hagezi light become blocked for the profiles that use this bundle.");
-    await waitFor(() => expect(impact).toHaveTextContent(/Used by default, which \d+ seen devices? gets?\./), T);
+    await waitFor(() => expect(impact).toHaveTextContent(/Used by default\./), T);
     expect(impact).toHaveTextContent("Edges keep the current version until the new one is built, published and applied");
 
     // One of them is taken back before saving.

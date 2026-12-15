@@ -309,8 +309,8 @@ mod tests {
                     allow: "feed1".into(),
                     answers: "safe".into(),
                 },
-                Taint::Global("clients".into()),
-                Taint::Global("default_profile".into()),
+                Taint::Global("listeners".into()),
+                Taint::Global("cache".into()),
             ],
         );
         plan.tainted

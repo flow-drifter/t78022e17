@@ -95,8 +95,7 @@ fn config(listed: &[(&str, &str, Value)], attached: &[&str]) -> EdgeConfig {
         .map(|p| json!({"provider": p, "timing": "before_answer"}))
         .collect();
     serde_json::from_value(json!({
-        "edge": {"id": "e-01", "name": "test-edge", "platform": "debian"},
-        "default_profile": "default",
+        "edge": {"id": "e-01", "name": "test-edge"},
         "profiles": {"default": {"upstream_group": "g", "lookup_providers": attachments,
             "block_response": {"type": "nxdomain", "ttl": 10}}},
         "upstream_groups": {"g": {"upstreams": [], "strategy": "failover"}},

@@ -9,7 +9,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr};
 
-use picket_api::edge_config::{BlockResponseType, ListenerProto, LookupTiming, Platform, UpstreamProtocol};
+use picket_api::edge_config::{BlockResponseType, ListenerProto, LookupTiming, UpstreamProtocol};
 use picket_api::edge_limits;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -94,14 +94,12 @@ pub const MAX_NAME: usize = 128;
 pub const MAX_DESCRIPTION: usize = 500;
 
 /// Entities per kind (README §2, Bounded). Every save loads, validates and clones the whole
-/// model, and an edge's config carries every profile and client and what they reference, so
+/// model, and an edge's config carries every profile and what they reference, so
 /// each kind has a cap; a create past it is refused. The spec leaves the numbers open; these
-/// are far above what one household's Picket needs. Clients are what one edge runs
-/// ([`edge_limits::CLIENTS`]): every edge gets every client.
+/// are far above what one household's Picket needs.
 pub fn max_entities(kind: EntityKind) -> usize {
     match kind {
         EntityKind::Edge => MAX_ENTITIES,
-        EntityKind::Client => edge_limits::CLIENTS,
         EntityKind::Proxy | EntityKind::Listener | EntityKind::Profile | EntityKind::UpstreamGroup => 256,
         EntityKind::Upstream | EntityKind::Bundle | EntityKind::Secret => 512,
         EntityKind::ForwardZone | EntityKind::Feed => 1024,
@@ -116,8 +114,6 @@ pub fn max_entities(kind: EntityKind) -> usize {
 
 // Every edge gets every profile: core never holds more than one edge runs.
 const _: () = assert!(256 <= edge_limits::PROFILES);
-// `check_cidrs` bounds a client's `source_ips` to no more than an edge reads.
-const _: () = assert!(MAX_LIST <= edge_limits::CLIENT_SOURCES);
 
 /// The issue a model with too many entities of `kind` has.
 pub fn too_many(kind: EntityKind) -> Issue {
@@ -138,7 +134,6 @@ pub fn too_many(kind: EntityKind) -> Issue {
 const ALL_KINDS: &[EntityKind] = &[
     EntityKind::Edge,
     EntityKind::Listener,
-    EntityKind::Client,
     EntityKind::Profile,
     EntityKind::Upstream,
     EntityKind::Proxy,
@@ -214,11 +209,10 @@ fn size_rules(m: &Model, o: &mut Out) {
         .iter()
         .map(|(id, f)| (id, super::feed_live::stored_of_feed(f)))
         .collect();
-    let parts: [&dyn erased::Json; 19] = [
+    let parts: [&dyn erased::Json; 18] = [
         &m.settings.settings,
         &m.edges,
         &m.listeners,
-        &m.clients,
         &m.profiles,
         &m.upstreams,
         &m.proxies,
@@ -327,7 +321,6 @@ pub fn preset_issues(m: &Model, kind: EntityKind, id: &str) -> Vec<Issue> {
             .and_then(|p| super::feed_live::preset_layer(&p.module, p.preset.as_ref()).err()),
         EntityKind::Edge
         | EntityKind::Listener
-        | EntityKind::Client
         | EntityKind::Profile
         | EntityKind::Proxy
         | EntityKind::SqsQueue
@@ -369,7 +362,6 @@ pub fn credential_issues(m: &Model, kind: EntityKind, id: &str) -> Vec<Issue> {
         }
         EntityKind::Edge
         | EntityKind::Listener
-        | EntityKind::Client
         | EntityKind::Profile
         | EntityKind::Upstream
         | EntityKind::Proxy
@@ -408,8 +400,7 @@ pub(crate) fn model_issues(m: &Model, now: Timestamp) -> Vec<Issue> {
 /// old model. Only failing objects need their old counterpart checked to distinguish existing
 /// errors from those a change introduces; unrelated edges and warning collection never render.
 pub fn change_errors(before: &Model, after: &Model, now: Timestamp) -> Vec<Issue> {
-    let shared_changed = before.clients != after.clients
-        || before.profiles != after.profiles
+    let shared_changed = before.profiles != after.profiles
         || before.upstreams != after.upstreams
         || before.trust_stores != after.trust_stores
         || before.upstream_groups != after.upstream_groups
@@ -417,7 +408,6 @@ pub fn change_errors(before: &Model, after: &Model, now: Timestamp) -> Vec<Issue
         || before.proxies != after.proxies
         || before.lookup_providers != after.lookup_providers
         || before.bundles != after.bundles
-        || before.settings.default_profile != after.settings.default_profile
         || before.settings.retention.query_logs != after.settings.retention.query_logs;
     let listeners_changed = before.listeners != after.listeners;
     let affected = after.edges.iter().filter_map(|(id, edge)| {
@@ -451,7 +441,6 @@ fn validate_edges<'a>(m: &Model, edges: impl IntoIterator<Item = &'a str>, now: 
     settings_rules(m, &mut o);
     edge_rules(m, &mut o);
     listener_rules(m, &mut o);
-    client_rules(m, &mut o);
     profile_rules(m, &mut o);
     upstream_rules(m, &mut o);
     proxy_rules(m, &mut o);
@@ -529,60 +518,6 @@ fn is_ifname(s: &str) -> bool {
     !s.is_empty() && s.len() <= 15 && s.bytes().all(|b| b.is_ascii_graphic() && b != b'/' && b != b':')
 }
 
-/// A client name must not read as an address range or a MAC: a record's `device` names a client
-/// or a MAC, and nothing could tell the two apart. It also has no leading or trailing whitespace.
-pub fn client_name_problem(name: &str) -> Option<&'static str> {
-    if name.trim() != name {
-        return Some("a client name can't start or end with whitespace");
-    }
-    if crate::net::parse_net(name).is_some() || crate::net::normalize_mac(name).is_some() {
-        return Some("a client name can't look like an address, a range or a MAC");
-    }
-    None
-}
-
-/// One `admitted_sources` entry as a standalone edge reads it: an address range (CIDR), a single
-/// address, or a MAC address written `aa:bb:cc:dd:ee:ff`. Nothing else, so no entry names
-/// another object.
-pub fn is_admitted_source(s: &str) -> bool {
-    s.trim() == s
-        && (crate::net::parse_net(s).is_some()
-            || (s.split(':').count() == 6 && crate::net::normalize_mac(s).is_some()))
-}
-
-/// A profile's `admitted_sources`: within what an edge takes, each an address range, an address
-/// or a MAC, each once.
-fn admitted_source_rules(o: &mut Out, id: &str, list: &[String]) {
-    let (e, f) = ("profile", Some("admitted_sources"));
-    if list.len() > edge_limits::PROFILE_SOURCES {
-        o.err(
-            e,
-            id,
-            f,
-            "too_many",
-            format!(
-                "admitted_sources holds more than the {} entries an edge takes",
-                edge_limits::PROFILE_SOURCES
-            ),
-        );
-    }
-    for s in list.iter().filter(|s| !is_admitted_source(s)) {
-        o.err(
-            e,
-            id,
-            f,
-            "bad_source",
-            format!(
-                "{:?} is not an address range, an address or a MAC address (aa:bb:cc:dd:ee:ff)",
-                s.chars().take(64).collect::<String>()
-            ),
-        );
-    }
-    for d in dupes(list) {
-        o.err(e, id, f, "duplicate", format!("{d:?} is listed twice"));
-    }
-}
-
 /// An operator name: 1–64 of letters, digits, `.`, `_` and `-` (`cloudflare`, `quad9`, …).
 pub fn is_operator(s: &str) -> bool {
     !s.is_empty()
@@ -591,11 +526,10 @@ pub fn is_operator(s: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
 }
 
-/// Ids (for clients: names) the API's own paths take. `GET /edges/pending` lists the keys
-/// waiting for approval and `PUT /clients/order` reorders the clients, so an edge or client so
-/// named couldn't be read, replaced or deleted at `/edges/{id}` or `/clients/{name}`: those
-/// requests would reach the other operation. Refused when the entity is saved.
-pub const RESERVED_IDS: &[(&str, &str)] = &[("edge", "pending"), ("client", "order")];
+/// Ids the API's own paths take. `GET /edges/pending` lists the keys waiting for approval, so an
+/// edge so named couldn't be read, replaced or deleted at `/edges/{id}`: those requests would
+/// reach the other operation. Refused when the entity is saved.
+pub const RESERVED_IDS: &[(&str, &str)] = &[("edge", "pending")];
 
 /// Why `id` can't name an `entity`, when the API uses it for a path of its own.
 fn check_reserved(o: &mut Out, entity: &str, id: &str, field: &str) {
@@ -665,25 +599,10 @@ fn check_len<T>(o: &mut Out, entity: &str, id: &str, field: &str, list: &[T]) {
 
 /// A list longer than one edge uses ([`edge_limits`]): the edge would cut it, so it is refused
 /// here (#172).
-/// The gateway's destination access (#729): UniFi only, with protected destinations and
+/// The gateway's destination access (#729), with protected destinations and
 /// management endpoints the helper can use.
-fn check_gateway(
-    o: &mut Out,
-    e: &str,
-    id: &str,
-    platform: Platform,
-    g: &picket_api::gateway::GatewayDestination,
-) {
-    use picket_api::gateway::{GatewayMode, MAX_MANAGEMENT, MAX_PROTECTED};
-    if g.mode != GatewayMode::Off && platform != Platform::Unifi {
-        o.err(
-            e,
-            id,
-            Some("unifi.gateway.mode"),
-            "gateway_not_unifi",
-            "the gateway's destination access applies only to platform unifi".into(),
-        );
-    }
+fn check_gateway(o: &mut Out, e: &str, id: &str, g: &picket_api::gateway::GatewayDestination) {
+    use picket_api::gateway::{MAX_MANAGEMENT, MAX_PROTECTED};
     check_edge_len(o, e, id, "unifi.gateway.protect", g.protect.len(), MAX_PROTECTED);
     check_edge_len(
         o,
@@ -742,8 +661,7 @@ fn check_gateway(
 /// The request the edge builds from the setting must fit the helper whole, with what the edge
 /// adds itself (Core, the edge's upstreams and proxies, the controller and time); the edge would
 /// otherwise ask for off and report Enforce unavailable. Checked against the edge's rendered
-/// config by the edge's own builder, with Core and the controller (which only an integrated
-/// edge gets) counted as addresses.
+/// config by the edge's own builder, with Core and the controller counted as addresses.
 fn check_gateway_request(
     m: &Model,
     o: &mut Out,
@@ -809,21 +727,6 @@ fn check_edge_range<T: PartialOrd + std::fmt::Display>(
     }
 }
 
-fn check_cidrs(o: &mut Out, entity: &str, id: &str, field: &str, list: &[String]) {
-    check_len(o, entity, id, field, list);
-    for c in list {
-        if crate::net::parse_net(c).is_none() {
-            o.err(
-                entity,
-                id,
-                Some(field),
-                "bad_cidr",
-                format!("{c:?} is not an address range"),
-            );
-        }
-    }
-}
-
 fn dupes<'a>(items: impl IntoIterator<Item = &'a String>) -> Vec<&'a String> {
     let mut seen = HashSet::new();
     let mut out = Vec::new();
@@ -842,17 +745,6 @@ fn settings_rules(m: &Model, o: &mut Out) {
         o.err("settings", &key, None, "bad_setting", msg);
     }
     let s = &m.settings;
-    if let Some(p) = &s.default_profile
-        && !m.profiles.contains_key(p)
-    {
-        o.err(
-            "settings",
-            "default_profile",
-            None,
-            "unknown_profile",
-            format!("default_profile names no profile {p:?}"),
-        );
-    }
     // #11, #72: core's resolver, the cross-check and the DNSSEC audit name shared upstream groups,
     // all DoT or DoH. The audit has no independence rule: its queries carry DO=1 and CD=1 and
     // core validates against the root trust anchor, so who returns the data can't change a verdict.
@@ -1007,9 +899,7 @@ fn edge_rules(m: &Model, o: &mut Out) {
                 "bundle_budget_mib must be 16–65536".into(),
             );
         }
-        if let Some(b) = s.overlay_budget_mib
-            && !(1..=4096).contains(&b)
-        {
+        if !(1..=4096).contains(&s.overlay_budget_mib) {
             o.err(
                 e,
                 id,
@@ -1066,18 +956,9 @@ fn edge_rules(m: &Model, o: &mut Out) {
                 "ack_wait_ms must be at most 2000".into(),
             );
         }
-        // UniFi networks (#729): by controller id, each once, on a UniFi edge. They apply once
+        // UniFi networks (#729): by controller id, each once. They apply once
         // the edge has its controller (`PUT unifi/controllers/{edge}`) and each is confirmed.
         if !s.unifi.networks.is_empty() {
-            if edge.platform != Platform::Unifi {
-                o.err(
-                    e,
-                    id,
-                    Some("unifi.networks"),
-                    "networks_not_unifi",
-                    "UniFi options apply only to platform unifi".into(),
-                );
-            }
             if s.unifi.redirect.is_some() || !fw.interfaces.is_empty() {
                 o.err(e, id, Some("unifi.networks"), "networks_replace_interfaces",
                     "an edge with UniFi networks sets redirection and destination access per network, not by interface; remove unifi.redirect and firewall.interfaces".into());
@@ -1120,22 +1001,13 @@ fn edge_rules(m: &Model, o: &mut Out) {
                 "the controller is set with PUT unifi/controllers/{edge}; core gives it to that edge".into(),
             );
         }
-        check_gateway(o, e, id, edge.platform, &s.unifi.gateway);
+        check_gateway(o, e, id, &s.unifi.gateway);
         check_gateway_request(m, o, e, id, &s.unifi.gateway);
         if let Some(r) = &s.unifi.redirect {
             // edge.md §9: a redirect needs the helper, which needs firewall interfaces.
             if fw.interfaces.is_empty() {
                 o.err(e, id, Some("unifi.redirect"), "redirect_needs_firewall",
                     "a UniFi redirect needs firewall interfaces (the helper checks it); add interfaces or remove the redirect".into());
-            }
-            if edge.platform != Platform::Unifi {
-                o.err(
-                    e,
-                    id,
-                    Some("unifi.redirect"),
-                    "redirect_not_unifi",
-                    "UniFi options apply only to platform unifi".into(),
-                );
             }
             if r.interfaces.is_empty() {
                 o.err(
@@ -1624,92 +1496,6 @@ fn managed_name_conflict(name: &str, zones: &[String], web_names: &[String]) -> 
     None
 }
 
-fn client_rules(m: &Model, o: &mut Out) {
-    let e = "client";
-    let mut names = HashSet::new();
-    let mut macs: BTreeMap<String, &str> = BTreeMap::new();
-    for c in &m.clients {
-        let id = c.name.as_str();
-        check_name(o, e, id, &c.name);
-        if let Some(msg) = client_name_problem(&c.name) {
-            o.err(e, id, Some("name"), "bad_client_name", msg.into());
-        }
-        check_reserved(o, e, id, "name");
-        if !names.insert(c.name.as_str()) {
-            o.err(
-                e,
-                id,
-                Some("name"),
-                "duplicate_name",
-                format!("two clients are named {:?}", c.name),
-            );
-        }
-        if c.macs.is_empty() && c.source_ips.is_empty() {
-            o.err(
-                e,
-                id,
-                None,
-                "no_devices",
-                "a client names its devices by macs or source_ips".into(),
-            );
-        }
-        check_edge_len(o, e, id, "macs", c.macs.len(), edge_limits::CLIENT_SOURCES);
-        for mac in &c.macs {
-            match crate::net::normalize_mac(mac) {
-                Some(n) => {
-                    if let Some(other) = macs.insert(n.clone(), id)
-                        && other != id
-                    {
-                        o.err(
-                            e,
-                            id,
-                            Some("macs"),
-                            "duplicate_mac",
-                            format!("{n} is already client {other:?}'s"),
-                        );
-                    }
-                }
-                None => o.err(
-                    e,
-                    id,
-                    Some("macs"),
-                    "bad_mac",
-                    format!("{mac:?} is not a MAC address"),
-                ),
-            }
-        }
-        // At most what an edge reads: `check_cidrs` refuses more than MAX_LIST (asserted above).
-        check_cidrs(o, e, id, "source_ips", &c.source_ips);
-        if let Some(p) = &c.profile
-            && !m.profiles.contains_key(p)
-        {
-            o.err(
-                e,
-                id,
-                Some("profile"),
-                "unknown_profile",
-                format!("no profile {p:?}"),
-            );
-        }
-        check_edge_len(o, e, id, "tags", c.tags.len(), edge_limits::CLIENT_TAGS);
-        for t in &c.tags {
-            if t.is_empty()
-                || t.len() > 64
-                || t.chars()
-                    .any(|ch| ch.is_whitespace() || ch.is_control() || ch == ',' || ch == '|')
-            {
-                o.err(
-                    e,
-                    id,
-                    Some("tags"),
-                    "bad_tag",
-                    format!("{t:?} is not a tag (1–64 characters, no spaces, commas or |)"),
-                );
-            }
-        }
-    }
-}
-
 fn profile_rules(m: &Model, o: &mut Out) {
     let e = "profile";
     for (id, p) in &m.profiles {
@@ -1719,7 +1505,6 @@ fn profile_rules(m: &Model, o: &mut Out) {
         }
         check_name(o, e, id, &p.name);
         let ep = &p.edge;
-        admitted_source_rules(o, id, &ep.admitted_sources);
         for (field, list, want) in [
             ("allow", &ep.allow, BundlePurpose::Allow),
             ("block", &ep.block, BundlePurpose::Block),
@@ -2026,15 +1811,6 @@ fn profile_rules(m: &Model, o: &mut Out) {
                     );
                 }
             }
-        }
-        if ep.admitted_sources.is_empty() {
-            o.warn(
-                e,
-                id,
-                Some("admitted_sources"),
-                "no_sources",
-                "admitted_sources is empty: the profile admits no one".into(),
-            );
         }
         if br.kind == BlockResponseType::CustomIp && ep.firewall.add_entries {
             // core.md §12: block answers open no firewall entries.

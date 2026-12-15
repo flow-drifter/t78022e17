@@ -1,4 +1,4 @@
-//! Jump placement and classification on recorded-style UniFi layouts and a Debian host
+//! Jump placement and classification on recorded-style UniFi layouts
 //! (edge-unifi.md §4, edge-firewall.md §4 "Jump placement"; build-and-test.md §4 stimuli).
 
 #![allow(
@@ -19,7 +19,7 @@ use picket_api::helper::{ApplyRequest, CatchAllFinding, RedirectCheck};
 use picket_edge_helper::engine::Mode;
 use picket_edge_helper::ipset::{SetFamily, SetType};
 use picket_edge_helper::iptables::plan::chain_rules;
-use picket_edge_helper::iptables::{Family, Platform, TableName};
+use picket_edge_helper::iptables::{Family, TableName};
 
 const WAN: &str = "UBIOS_LAN_WAN_USER";
 
@@ -243,7 +243,6 @@ fn zone_dispatch_without_an_interface_match_is_an_unknown_layout() {
     // A dispatch on a source set, with no `-i`, sends some of every interface's traffic to the
     // External zone's chain before br0's and br10's own jumps: neither has a place.
     let mut g = env(
-        Platform::Unifi,
         "filter-dispatch-without-interface.rules",
         "filter6-block-all-reject.rules",
     );
@@ -264,7 +263,6 @@ fn a_zone_chain_rule_that_can_take_external_traffic_elsewhere_is_an_unknown_layo
     // sends one host's traffic, external destinations included, to another chain, which then
     // decides it without ever reaching Picket's jump.
     let mut g = env(
-        Platform::Unifi,
         "filter-zone-chain-diverts.rules",
         "filter6-block-all-reject.rules",
     );
@@ -294,7 +292,6 @@ fn a_return_above_the_zone_dispatch_is_an_unknown_layout() {
     // UBIOS_FORWARD_IN_USER sends every interface's packets back before their zone dispatch, so
     // they would never reach Picket's jump.
     let mut g = env(
-        Platform::Unifi,
         "filter-return-above-dispatch.rules",
         "filter6-block-all-reject.rules",
     );
@@ -314,7 +311,6 @@ fn an_accept_above_one_interfaces_dispatch_makes_only_its_layout_unknown() {
     // traffic never matches it. A RELATED,ESTABLISHED accept above both is harmless: only new
     // connections are checked (edge-firewall.md §2).
     let mut g = env(
-        Platform::Unifi,
         "filter-accept-above-dispatch.rules",
         "filter6-block-all-reject.rules",
     );
@@ -335,7 +331,6 @@ fn a_dnat_or_snat_state_accept_above_the_dispatch_can_take_new_connections() {
     // on it above the dispatch lets new connections out past Picket for every interface; only
     // INVALID, ESTABLISHED, RELATED and UNTRACKED leave NEW out (edge-unifi.md §4).
     let mut g = env(
-        Platform::Unifi,
         "filter-dnat-accept-above-dispatch.rules",
         "filter6-block-all-reject.rules",
     );
@@ -356,7 +351,7 @@ fn an_accept_or_return_above_the_zone_external_dispatch_is_an_unknown_layout() {
         "filter-zone-accept-above-external.rules",
         "filter-zone-return-above-external.rules",
     ] {
-        let mut g = env(Platform::Unifi, f, "filter6-block-all-reject.rules");
+        let mut g = env(f, "filter6-block-all-reject.rules");
         let r = g.apply(&lan());
         assert_eq!(
             r.conditions.fw_layout_unknown,
@@ -398,54 +393,6 @@ fn chain_ending_in_return_is_not_an_allow_catch_all() {
     );
     assert!(r.conditions.fw_catch_all.is_empty());
     assert!(!g.chain(Family::V4, WAN).iter().any(|x| x.contains("PICKET")));
-}
-
-#[test]
-fn debian_forward_with_final_reject() {
-    let mut g = env(
-        Platform::Debian,
-        "filter-debian-final-reject.rules",
-        "filter-debian-final-reject.rules",
-    );
-    let r = g.apply(&req(&[("eth1", FwMode::Enforce)]));
-    for f in [Family::V4, Family::V6] {
-        let rules = g.chain(f, "FORWARD");
-        assert_eq!(
-            rules.last().unwrap(),
-            "-j REJECT --reject-with icmp-port-unreachable"
-        );
-        assert_eq!(rules[rules.len() - 2], "-i eth1 -j PICKET-FWD");
-    }
-    assert_eq!(findings(&r.conditions), Default::default());
-    assert!(r.rules_ok);
-}
-
-#[test]
-fn debian_without_final_rule_reports_policy() {
-    let mut g = env(
-        Platform::Debian,
-        "filter-debian-final-reject.rules",
-        "filter-debian-final-reject.rules",
-    );
-    g.b.set_table(
-        Family::V4,
-        TableName::Filter,
-        "-P FORWARD ACCEPT\n-A FORWARD -i eth0 -o eth1 -j ACCEPT\n",
-    );
-    let r = g.apply(&req(&[("eth1", FwMode::Enforce)]));
-    // The chain policy accepts: nothing for an accepting jump to stand in for.
-    assert!(
-        !g.chain(Family::V4, "FORWARD")
-            .iter()
-            .any(|r| r.contains("PICKET"))
-    );
-    assert_eq!(r.conditions.fw_catch_all, vec![found("eth1", "allow")]);
-    // Monitor still counts what would miss, last in the chain.
-    g.apply(&req(&[("eth1", FwMode::Monitor)]));
-    assert_eq!(
-        g.chain(Family::V4, "FORWARD").last().unwrap(),
-        "-i eth1 -j PICKET-MON"
-    );
 }
 
 #[test]
@@ -710,19 +657,6 @@ fn ids_unknown_layout() {
             .flat_map(|c| &c.rules)
             .all(|(r, _)| !r.contains("PICKET"))
     );
-}
-
-#[test]
-fn ids_debian_drop_policy_with_final_reject() {
-    let f = "id-tags/debian-forward-reject.rules";
-    let mut g = env(Platform::Debian, f, f);
-    let r = g.apply(&req(&[("ens4", FwMode::Enforce)]));
-    assert_eq!(findings(&r.conditions), Default::default());
-    for fam in [Family::V4, Family::V6] {
-        let rules = g.chain(fam, "FORWARD");
-        assert_eq!(rules[rules.len() - 2], "-i ens4 -j PICKET-FWD");
-        assert!(rules[rules.len() - 1].contains("REJECT"));
-    }
 }
 
 fn ids_redirect(nat4: &str, nat6: &str, interfaces: &[&str], ipv6: bool, port: u16) -> Vec<String> {

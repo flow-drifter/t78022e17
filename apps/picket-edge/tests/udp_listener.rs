@@ -109,6 +109,22 @@ fn bench(workers: usize, log: &str, upstream: Option<SocketAddr>, inline_run: u3
     std::fs::create_dir_all(dir.path().join("dev")).unwrap();
     std::fs::write(dir.path().join("dev/edge.json"), br#"{"updates_enabled": false}"#).unwrap();
     let up = upstream.unwrap_or_else(|| SocketAddr::from((Ipv4Addr::LOCALHOST, 9)));
+    let mut t = picket_edge::service::Tuning {
+        clock: Some(picket_edge::clock::Clock::fixed(true)),
+        service: Some(false),
+        firmware_file: dir.path().join("none"),
+        dns: picket_edge::dns::DnsTuning {
+            udp_inline_run: inline_run,
+            watchdog_every: Duration::from_secs(3600),
+            ..Default::default()
+        },
+        shipper: picket_edge::logs::shipper::Timings {
+            tick: Duration::from_secs(3600),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    picket_edge::testkit::simulate(&mut t);
     let (running, edge, dns) = rt.block_on(async {
         let running = picket_edge::service::start(
             picket_edge::service::Options {
@@ -116,30 +132,14 @@ fn bench(workers: usize, log: &str, upstream: Option<SocketAddr>, inline_run: u3
                 data_dir: Some(dir.path().join("dev/edge")),
                 runtime_dir: dir.path().join("dev/run"),
             },
-            picket_edge::service::Tuning {
-                platform: Some(picket_edge::paths::HostPlatform::Debian),
-                clock: Some(picket_edge::clock::Clock::fixed(true)),
-                neighbours: Some(picket_edge::neighbours::Neighbours::new()),
-                service: Some(false),
-                firmware_file: dir.path().join("none"),
-                dns: picket_edge::dns::DnsTuning {
-                    udp_inline_run: inline_run,
-                    watchdog_every: Duration::from_secs(3600),
-                    ..Default::default()
-                },
-                shipper: picket_edge::logs::shipper::Timings {
-                    tick: Duration::from_secs(3600),
-                    ..Default::default()
-                },
-                ..Default::default()
-            },
+            t,
             |_| {},
         )
         .await
         .unwrap();
         let edge = Arc::clone(&running.edge);
         let cfg: picket_api::edge_config::EdgeConfig = serde_json::from_value(serde_json::json!({
-            "default_profile": "default",
+            "unifi": {"controller": {"generation": picket_edge::testkit::GENERATION}},
             "profiles": {"default": {"upstream_group": "g", "block": ["block-common"], "query_log": log}},
             "upstreams": {"up1": {"protocol": "udp", "ip": up.ip().to_string(), "port": up.port()}},
             "upstream_groups": {"g": {"upstreams": ["up1"]}},
@@ -174,6 +174,11 @@ fn bench(workers: usize, log: &str, upstream: Option<SocketAddr>, inline_run: u3
                     &["||ads.example.com^", "||tracker.example^"],
                 ),
             )],
+        );
+        picket_edge::testkit::hold(
+            &edge,
+            picket_edge::testkit::assignment("default", vec![]),
+            &t.config_version,
         );
         picket_edge::dns::listeners::reconcile(&edge, 0).await;
         let dns = *edge

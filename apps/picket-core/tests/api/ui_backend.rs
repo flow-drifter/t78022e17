@@ -366,11 +366,10 @@ async fn a_change_says_what_it_sets_in_motion() {
     );
 }
 
-/// #251: the default profile's save (`PUT settings`) and the clients' order (`PUT
-/// clients/order`) move the configuration revision on and say what they set in motion, as other
-/// configuration writes do, so the UI can tell their configuration from an earlier one.
+/// #251: a settings save moves the configuration revision on and says what it sets in motion, as
+/// other configuration writes do, so the UI can tell its configuration from an earlier one.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn settings_and_client_order_say_what_they_set_in_motion() {
+async fn a_settings_save_says_what_it_sets_in_motion() {
     let c = core().await;
     let edge = FakeEdge::registered(&c, "garage").await;
     let (st, out) = send(
@@ -381,39 +380,23 @@ async fn settings_and_client_order_say_what_they_set_in_motion() {
     )
     .await;
     assert_eq!(st, StatusCode::CREATED, "{out}");
-    let mut revision = out["effects"]["revision"].as_i64().expect("a revision");
-    for (name, mac) in [("lan", "02:00:00:00:00:01"), ("tablet", "02:00:00:00:00:02")] {
-        let (st, out) = send(
-            &c,
-            Method::POST,
-            "/clients",
-            json!({"name": name, "macs": [mac], "profile": "kids"}),
-        )
-        .await;
-        assert_eq!(st, StatusCode::CREATED, "{out}");
-        revision = out["effects"]["revision"].as_i64().expect("a revision");
-    }
+    let revision = out["effects"]["revision"].as_i64().expect("a revision");
     let path = format!("/edges/{}/status", edge.id);
-    for (m, p, body) in [
-        (Method::PUT, "/settings", json!({"default_profile": "kids"})),
-        (Method::PUT, "/clients/order", json!({"names": ["tablet", "lan"]})),
-    ] {
-        let (st, out) = send(&c, m, p, body).await;
-        assert_eq!(st, StatusCode::OK, "{p}: {out}");
-        let effects = &out["effects"];
-        assert_eq!(effects["revision"], revision + 1, "{p}: a later revision: {out}");
-        revision += 1;
-        assert_eq!(effects["edges"], json!([edge.id]), "{p}: {out}");
-        let target = effects["edge_configs"][&edge.id]
-            .as_str()
-            .unwrap_or_else(|| panic!("{p}: the edge's new configuration: {out}"))
-            .to_string();
-        common::bundles::wait("the edge's status to name the write's configuration", || async {
-            let (_, st) = get(&c, &path).await;
-            st["config"] == target.as_str() && st["config_revision"].as_i64().is_some_and(|r| r >= revision)
-        })
-        .await;
-    }
+    let body = json!({"retention": {"query_logs": "48h"}});
+    let (st, out) = send(&c, Method::PUT, "/settings", body).await;
+    assert_eq!(st, StatusCode::OK, "{out}");
+    let effects = &out["effects"];
+    assert_eq!(effects["revision"], revision + 1, "a later revision: {out}");
+    assert_eq!(effects["edges"], json!([edge.id]), "{out}");
+    let target = effects["edge_configs"][&edge.id]
+        .as_str()
+        .unwrap_or_else(|| panic!("the edge's new configuration: {out}"))
+        .to_string();
+    common::bundles::wait("the edge's status to name the write's configuration", || async {
+        let (_, st) = get(&c, &path).await;
+        st["config"] == target.as_str() && st["config_revision"].as_i64().is_some_and(|r| r > revision)
+    })
+    .await;
     let (_, read) = get(&c, "/settings").await;
     assert_eq!(
         read["effects"],
@@ -500,73 +483,56 @@ async fn a_change_reports_an_edge_it_cannot_render_for_as_blocked() {
     assert_eq!(out["effects"]["none"], false, "{out}");
 }
 
-/// A-4, A-28: a device's protection says what the configuration gives it now and why, and what
-/// its records show with how the edge chose each profile; a profile's reach counts devices by
+/// A-4, A-28: a device's protection says what its records show, with how the edge chose each
+/// profile; a profile's reach counts devices by
 /// way; the device list filters and pages.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn protection_says_why_and_reach_counts_by_way() {
     let s = common::logs::Setup::new(None).await;
-    common::bundles::put_entity(
-        &s.c,
-        "clients",
-        "tablet",
-        json!({"name": "tablet", "macs": ["aa:bb:cc:dd:ee:02"], "profile": "p1"}),
-    )
-    .await;
     let now = jiff::Timestamp::now() - jiff::SignedDuration::from_secs(60);
     let mut a = s.block("b1", 1, now, "ads.example", "ads.example");
-    a["selected"] = json!("client_mac");
+    a["selected"] = json!("group_profile");
     let mut b = s.q("b1", 2, now, "news.example", "allow", Value::Null);
-    b["selected"] = json!("client_mac");
+    b["selected"] = json!("group_profile");
     let mut guest = s.q("b1", 3, now, "news.example", "allow", Value::Null);
     (guest["profile"], guest["selected"], guest["listener"]) =
-        (json!("p2"), json!("listener_endpoint"), json!("doh-guest"));
+        (json!("p2"), json!("named_network"), json!("doh-guest"));
     let old = s.q("b1", 4, now, "old.example", "allow", Value::Null);
     let mut phone = s.q("b1", 5, now, "news.example", "allow", Value::Null);
     (phone["device"], phone["source_addr"], phone["selected"]) =
-        (json!(null), json!("192.0.2.77"), json!("default"));
+        (json!(null), json!("192.0.2.77"), json!("network_profile"));
     s.post(vec![a, b, guest, old, phone]).await;
     let (st, p) = get(&s.c, "/devices/tablet/protection?window=1h").await;
     assert_eq!(st, StatusCode::OK, "{p}");
-    assert_eq!(p["client"], "tablet");
-    assert_eq!(
-        (
-            p["configured"]["profile"].as_str(),
-            p["configured"]["reason"].as_str()
-        ),
-        (Some("p1"), Some("client_mac")),
-        "{p}"
-    );
     let rows = p["observed"].as_array().unwrap();
     let find = |profile: &str, sel: Value| {
         rows.iter()
             .find(|r| r["profile"] == profile && r["selected"] == sel)
             .cloned()
     };
-    assert_eq!(find("p1", json!("client_mac")).unwrap()["queries"], 2, "{p}");
+    assert_eq!(find("p1", json!("group_profile")).unwrap()["queries"], 2, "{p}");
     assert_eq!(
-        find("p2", json!("listener_endpoint")).unwrap()["listener"],
+        find("p2", json!("named_network")).unwrap()["listener"],
         "doh-guest"
     );
     assert_eq!(
         find("p1", Value::Null).unwrap()["queries"],
         1,
-        "an older record says nothing"
+        "a record that doesn't say"
     );
     assert_eq!(p["range"]["complete"], true);
     let (st, r) = get(&s.c, "/profiles/p1/reach?window=1h").await;
     assert_eq!(st, StatusCode::OK, "{r}");
-    assert_eq!(r["by_reason"]["client_mac"], 1, "{r}");
-    assert_eq!(r["by_reason"]["default"], 1);
+    assert_eq!(r["by_reason"]["group_profile"], 1, "{r}");
+    assert_eq!(r["by_reason"]["network_profile"], 1);
     assert_eq!(r["by_reason"]["not_recorded"], 1);
     assert_eq!(r["devices_total"], 2);
-    assert_eq!(r["clients"], json!(["tablet"]));
     let (st, _) = get(&s.c, "/profiles/nope/reach").await;
     assert_eq!(st, StatusCode::NOT_FOUND);
     // The record's own field.
     let (_, logs) = get(&s.c, "/logs?profile=p2").await;
-    assert_eq!(logs["items"][0]["selected"], "listener_endpoint", "{logs}");
-    // The device list: filters, a blocked count, the configured profile, pages.
+    assert_eq!(logs["items"][0]["selected"], "named_network", "{logs}");
+    // The device list: filters, a blocked count, pages.
     let (_, d) = get(&s.c, "/devices?profile=p2").await;
     let keys: Vec<&str> = d["items"]
         .as_array()
@@ -576,7 +542,6 @@ async fn protection_says_why_and_reach_counts_by_way() {
         .collect();
     assert_eq!(keys, vec!["tablet"], "{d}");
     assert_eq!(d["items"][0]["blocked"], 1);
-    assert_eq!(d["items"][0]["configured"]["reason"], "client_mac");
     let (_, d) = get(&s.c, "/devices?limit=1").await;
     assert_eq!(
         (d["items"].as_array().unwrap().len(), d["total"].as_u64()),
@@ -589,122 +554,6 @@ async fn protection_says_why_and_reach_counts_by_way() {
     assert!(d2["next_cursor"].is_null());
     let (_, d) = get(&s.c, "/devices?q=192.0.2.77").await;
     assert_eq!(d["items"][0]["key"], "192.0.2.77", "{d}");
-}
-
-/// #729: a device seen only on integrated edges is given its profile by their UniFi assignment.
-/// Its protection and its row in the device list say so (`unifi_assignment`, no profile) rather
-/// than what a standalone edge's client entries and default would give it now, even when a client
-/// entry carries its name or range; a device also seen on a standalone edge keeps that answer.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn integrated_devices_are_not_given_standalone_protection() {
-    let s = common::logs::Setup::new(None).await;
-    common::bundles::put_entity(
-        &s.c,
-        "clients",
-        "tablet",
-        json!({"name": "tablet", "source_ips": ["192.0.2.0/24"], "profile": "p1"}),
-    )
-    .await;
-    let now = jiff::Timestamp::now() - jiff::SignedDuration::from_secs(60);
-    let mut unifi = s.q("b1", 1, now, "news.example", "allow", Value::Null);
-    (
-        unifi["mac"],
-        unifi["network"],
-        unifi["selected"],
-        unifi["device_key"],
-    ) = (
-        json!("aa:00:00:00:00:01"),
-        json!("lan"),
-        json!("network_profile"),
-        json!("mac:aa:00:00:00:00:01"),
-    );
-    let mut standalone = s.q("b1", 2, now, "news.example", "allow", Value::Null);
-    (standalone["device"], standalone["source_addr"]) = (json!("laptop"), json!("192.0.2.20"));
-    s.post(vec![unifi, standalone]).await;
-    let (st, p) = get(&s.c, "/devices/tablet/protection?window=1h").await;
-    assert_eq!(st, StatusCode::OK, "{p}");
-    assert_eq!(
-        p["configured"],
-        json!({"profile": null, "reason": "unifi_assignment", "client": null}),
-        "{p}"
-    );
-    assert!(p["client"].is_null(), "{p}");
-    assert_eq!(p["observed"][0]["selected"], "network_profile");
-    let (_, d) = get(&s.c, "/devices?window=1h").await;
-    let item = |key: &str| {
-        d["items"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|x| x["key"] == key)
-            .cloned()
-            .unwrap_or_else(|| panic!("{key}: {d}"))
-    };
-    assert_eq!(item("tablet")["configured"]["reason"], "unifi_assignment", "{d}");
-    assert!(item("tablet")["client"].is_null(), "{d}");
-    assert_eq!(item("laptop")["configured"]["reason"], "client_range", "{d}");
-
-    s.post(vec![s.q("b1", 3, now, "news.example", "allow", Value::Null)])
-        .await;
-    let (_, p) = get(&s.c, "/devices/tablet/protection?window=1h").await;
-    assert_eq!(p["configured"]["reason"], "client_range", "{p}");
-    let (_, mixed) = get(&s.c, "/devices?window=1h").await;
-    let tablet = mixed["items"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|d| d["key"] == "tablet")
-        .unwrap();
-    assert_eq!(tablet["configured"], p["configured"]);
-}
-
-/// #145: a client entry's preview lists the seen devices whose configured profile it changes, by
-/// core's selection (the most specific source range wins wherever the entry is in the list), and
-/// a change that selects no profile lists none.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_client_preview_lists_the_devices_whose_profile_changes() {
-    let s = common::logs::Setup::new(None).await;
-    common::bundles::put_entity(
-        &s.c,
-        "clients",
-        "lan",
-        json!({"name": "lan", "source_ips": ["192.168.0.0/16"], "profile": "p1"}),
-    )
-    .await;
-    let now = jiff::Timestamp::now() - jiff::SignedDuration::from_secs(60);
-    let at = |seq: u64, addr: &str| {
-        let mut r = s.q("b1", seq, now, "news.example", "allow", Value::Null);
-        (r["device"], r["source_addr"]) = (json!(null), json!(addr));
-        r
-    };
-    s.post(vec![at(1, "192.168.1.50"), at(2, "192.168.2.50")]).await;
-    let (st, v) = send(
-        &s.c,
-        Method::POST,
-        "/config/impact",
-        json!({"kind": "client", "op": "create",
-        "body": {"name": "office", "source_ips": ["192.168.1.0/24"], "profile": "p2"}}),
-    )
-    .await;
-    assert_eq!(st, StatusCode::OK, "{v}");
-    let changed = &v["affected"]["devices_changed"];
-    assert_eq!(changed["complete"], true, "{v}");
-    assert_eq!(
-        changed["items"],
-        json!([{"key": "192.168.1.50",
-                "before": {"profile": "p1", "reason": "client_range", "client": "lan"},
-                "after": {"profile": "p2", "reason": "client_range", "client": "office"}}]),
-        "{v}"
-    );
-    let (_, v) = send(
-        &s.c,
-        Method::POST,
-        "/config/impact",
-        json!({"kind": "bundle", "id": "b1", "op": "put",
-        "body": {"id": "b1", "name": "B1", "feeds": [{"feed": "f-sec"}]}}),
-    )
-    .await;
-    assert!(v["affected"]["devices_changed"].is_null(), "{v}");
 }
 
 /// A-20, A-9: one read says what needs a person, with exact counts; a selection of alerts is
@@ -844,15 +693,7 @@ async fn references_and_impact_preview() {
         &c,
         Method::POST,
         "/profiles",
-        json!({"id": "kids", "name": "Kids", "block": ["b"], "admitted_sources": ["192.168.1.0/24"]}),
-    )
-    .await;
-    assert_eq!(st, StatusCode::CREATED, "{out}");
-    let (st, out) = send(
-        &c,
-        Method::POST,
-        "/clients",
-        json!({"name": "tablet", "macs": ["02:00:00:00:00:01"], "profile": "kids"}),
+        json!({"id": "kids", "name": "Kids", "block": ["b"]}),
     )
     .await;
     assert_eq!(st, StatusCode::CREATED, "{out}");
@@ -873,15 +714,6 @@ async fn references_and_impact_preview() {
     );
     assert_eq!(r["uses"][0]["id"], "mine");
     assert_eq!(r["uses"][0]["role"], "member");
-    let (_, r) = get(&c, "/references?kind=profile&id=kids").await;
-    assert!(
-        r["used_by"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|u| u["kind"] == "client" && u["id"] == "tablet"),
-        "{r}"
-    );
     let (st, _) = get(&c, "/references?kind=bundle&id=nope").await;
     assert_eq!(st, StatusCode::NOT_FOUND);
 
@@ -892,7 +724,6 @@ async fn references_and_impact_preview() {
     let mut targets: Vec<(K, String)> = Vec::new();
     targets.extend(m.edges.keys().map(|i| (K::Edge, i.clone())));
     targets.extend(m.listeners.keys().map(|i| (K::Listener, i.clone())));
-    targets.extend(m.clients.iter().map(|c| (K::Client, c.name.clone())));
     targets.extend(m.profiles.keys().map(|i| (K::Profile, i.clone())));
     targets.extend(m.proxies.keys().map(|i| (K::Proxy, i.clone())));
     targets.extend(m.sqs_queues.keys().map(|i| (K::SqsQueue, i.clone())));
@@ -911,11 +742,6 @@ async fn references_and_impact_preview() {
         let gone = match kind {
             K::Edge => cut.edges.remove(&id).is_some(),
             K::Listener => cut.listeners.remove(&id).is_some(),
-            K::Client => {
-                let n = cut.clients.len();
-                cut.clients.retain(|c| c.name != id);
-                n != cut.clients.len()
-            }
             K::Profile => cut.profiles.remove(&id).is_some(),
             K::Proxy => cut.proxies.remove(&id).is_some(),
             K::SqsQueue => cut.sqs_queues.remove(&id).is_some(),
@@ -951,59 +777,6 @@ async fn references_and_impact_preview() {
             );
         }
     }
-
-    // A refused write: what it would add, and nothing changed.
-    let (st, v) = send(
-        &c,
-        Method::POST,
-        "/config/impact",
-        json!({"kind": "bundle", "id": "b", "op": "delete"}),
-    )
-    .await;
-    assert_eq!(st, StatusCode::OK, "{v}");
-    assert_eq!(v["accepted"], false, "{v}");
-    assert_eq!(v["refusal"]["status"], 422);
-    assert_eq!(v["issues"][0]["code"], "unknown_bundle", "{v}");
-    assert_eq!(
-        get(&c, "/bundles/b").await.0,
-        StatusCode::OK,
-        "nothing was deleted"
-    );
-    // An accepted one: who and what it reaches.
-    let (st, v) = send(
-        &c,
-        Method::POST,
-        "/config/impact",
-        json!({"kind": "bundle", "id": "b", "op": "put",
-               "body": {"id": "b", "name": "B", "purpose": "block", "feeds": [{"feed": "other"}]}}),
-    )
-    .await;
-    assert_eq!(st, StatusCode::OK, "{v}");
-    assert_eq!(v["accepted"], true, "{v}");
-    assert_eq!(v["affected"]["profiles"], json!(["kids"]), "{v}");
-    assert_eq!(v["affected"]["clients"], json!(["tablet"]), "{v}");
-    assert_eq!(v["affected"]["builds"], json!(["b"]), "{v}");
-    assert_eq!(v["affected"]["devices_seen"]["window_s"], 259200, "{v}");
-    let (_, b) = get(&c, "/bundles/b").await;
-    assert_eq!(b["feeds"][0]["feed"], "mine", "a preview changes nothing: {b}");
-    let (st, v) = send(
-        &c,
-        Method::POST,
-        "/config/impact",
-        json!({"kind": "settings", "op": "put",
-        "body": {"default_profile": "kids"}}),
-    )
-    .await;
-    assert_eq!(st, StatusCode::OK, "{v}");
-    assert!(
-        v["affected"]["profiles"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|p| p == "kids"),
-        "{v}"
-    );
-    assert!(v["notes"][0].as_str().unwrap().contains("default"), "{v}");
 }
 
 /// A-2, A-15: an edge's disk limit is its file system's size as the edge reports it, the meaning
@@ -1105,15 +878,8 @@ async fn applicability_is_served() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_record_says_its_context_and_explain_reads_its_head() {
     let s = common::logs::Setup::new(None).await;
-    common::bundles::put_entity(
-        &s.c,
-        "clients",
-        "tablet",
-        json!({"name": "tablet", "macs": ["aa:bb:cc:dd:ee:02"], "profile": "p1"}),
-    )
-    .await;
     let mut a = s.block("b1", 1, jiff::Timestamp::now(), "ads.example", "ads.example");
-    a["selected"] = json!("client_mac");
+    a["selected"] = json!("group_profile");
     s.post(vec![a]).await;
     let (_, logs) = get(&s.c, "/logs?profile=p1").await;
     let id = logs["items"][0]["id"].as_str().unwrap().to_string();
@@ -1122,7 +888,7 @@ async fn a_record_says_its_context_and_explain_reads_its_head() {
     let cx = &d["context"];
     assert_eq!(
         cx["profile_selection"],
-        json!({"reason": "client_mac", "listener": "lan-dns", "client": "tablet"})
+        json!({"reason": "group_profile", "listener": "lan-dns"})
     );
     assert_eq!(cx["policy"]["edge_config"], s.config.as_str(), "{cx}");
     assert_eq!(cx["policy"]["bundles"]["b1"]["head"], s.b1.as_str());

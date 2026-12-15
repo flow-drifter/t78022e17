@@ -8,7 +8,7 @@
 //! picket-core probe URL --expect-identity SHA256:…
 //! picket-core passwd [--data-dir DIR] [--generate]
 //! picket-core reset-listeners [--data-dir DIR]
-//! picket-core edges add [--data-dir DIR] --name N --key SHA256:… [--platform unifi|debian]
+//! picket-core edges add [--data-dir DIR] --name N --key SHA256:…
 //! picket-core backup [--data-dir DIR] --output FILE
 //! picket-core recover [--data-dir DIR] --archive FILE
 //! picket-core retry-upgrade [--data-dir DIR]
@@ -165,8 +165,6 @@ pub enum EdgesCmd {
         name: String,
         #[arg(long)]
         key: String,
-        #[arg(long, default_value = "unifi")]
-        platform: String,
     },
 }
 
@@ -270,14 +268,8 @@ fn dispatch_with_modules(cli: Cli, modules: crate::modules::Catalogues) -> Resul
         Cmd::Recover { dir, archive } => recover(&dir.data_dir, &archive, &modules),
         Cmd::RetryUpgrade { dir } => retry_upgrade(&dir.data_dir),
         Cmd::Edges {
-            cmd:
-                EdgesCmd::Add {
-                    dir,
-                    name,
-                    key,
-                    platform,
-                },
-        } => edges_add(&dir.data_dir, &name, &key, &platform, &modules),
+            cmd: EdgesCmd::Add { dir, name, key },
+        } => edges_add(&dir.data_dir, &name, &key, &modules),
         Cmd::CheckFeed {
             file,
             format,
@@ -731,18 +723,14 @@ fn edges_add(
     data_dir: &Path,
     name: &str,
     key: &str,
-    platform: &str,
     modules: &crate::modules::Catalogues,
 ) -> Result<(), ExitError> {
     let (_lock, _) = lock_offline(data_dir)?;
     // core.db only, with the data directory as the last workspace, as for `passwd`.
     crate::db::schema::check_core_using(data_dir, &[data_dir.to_path_buf()])?;
-    let platform: picket_api::edge_config::Platform =
-        serde_json::from_value(serde_json::Value::String(platform.into()))
-            .map_err(|_| ExitError::new(2, "--platform is unifi or debian"))?;
     let key = crate::edges::normalize_key(key).map_err(|e| ExitError::new(2, e.to_string()))?;
     // The edge's intent (#71): every setting inherits.
-    let edge = serde_json::json!({"name": name, "key": key, "platform": platform});
+    let edge = serde_json::json!({"name": name, "key": key});
     let opts = crate::db::DbOptions::core(data_dir);
     let mut conn =
         crate::db::open_connection(&opts, 2048).map_err(|e| ExitError::new(1, format!("{e:#}")))?;

@@ -1,7 +1,7 @@
 //! What core asks an edge to run (api.md §4; decision record 0131), in separate channels with
 //! their own identities:
 //!
-//! - [`EdgeConfig`]: the edge's configuration (its policy), fully expanded: listeners, clients,
+//! - [`EdgeConfig`]: the edge's configuration (its policy), fully expanded: listeners,
 //!   profiles, upstreams, lookup providers with `${secret:name}` references, never secret values.
 //!   Its id is the BLAKE3 of its canonical bytes, served at `configs/<fp>/<id>.json` and stored
 //!   as served by core and by the edge (`config/<id>.json`). `versions.config` and
@@ -28,9 +28,6 @@ use crate::DurationStr;
 pub struct EdgeConfig {
     pub edge: EdgeInfo,
     pub listeners: Vec<Listener>,
-    /// Profile for clients no DoH path, DoT name or client entry assigns (edge.md §5).
-    pub default_profile: Option<String>,
-    pub clients: Vec<Client>,
     pub profiles: BTreeMap<String, Profile>,
     /// What core checks after the answer for profiles whose `query_log` keeps no `q` record of a query
     /// (edge.md §11; decision record 0042): derived by core from what each profile enables, so
@@ -103,10 +100,9 @@ pub struct Manifest {
     /// (`requests.install_now`), never part of the offer.
     pub release: Option<ReleaseOffer>,
     pub requests: Requests,
-    /// The UniFi assignment an integrated edge applies (#729), fetched by id from
+    /// The UniFi assignment the edge applies (#729), fetched by id from
     /// `assignments/<fp>/<id>.json`, with the lease that bounds how long it may grant access.
-    /// `None`: no complete controller read for the edge's site yet (or the edge isn't
-    /// integrated); an integrated edge then refuses integrated access.
+    /// `None`: no complete read of the edge's controller yet; the edge then refuses DNS.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub assignment: Option<crate::unifi::AssignmentLease>,
 }
@@ -142,19 +138,19 @@ pub struct Requests {
     /// expires or it is revoked. Left out when empty.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub granted_allows: Vec<GrantedAllow>,
-    /// Controller writes for an integrated edge to make on its controller (#729), at most
+    /// Controller writes for the edge to make on its controller (#729), at most
     /// [`crate::unifi::MAX_CONTROLLER_WRITES`]; each reported in `applied.controller_writes`.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub controller_writes: Vec<crate::unifi::ControllerWrite>,
-    /// Read the controller now (an integrated edge): an id the edge reports in
+    /// Read the controller now: an id the edge reports in
     /// `applied.controller_refresh` once the read it started has been sent.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub controller_refresh: Option<String>,
-    /// An integrated edge's right to write to its controller now (#729): writes, NAT rules
+    /// The edge's right to write to its controller now (#729): writes, NAT rules
     /// and their removal need it as well as the config's `writes`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub controller_authority: Option<crate::unifi::ControllerAuthority>,
-    /// An integrated edge's NAT work (#729), at most [`crate::unifi_nat::MAX_NAT_INTENTS`]:
+    /// The edge's NAT work (#729), at most [`crate::unifi_nat::MAX_NAT_INTENTS`]:
     /// the port-53 redirect of each of its networks that checks or manages one, each
     /// reported in `applied.controller_nat`. Desired state, not one-shot commands; a missing
     /// intent removes nothing.
@@ -171,15 +167,6 @@ pub struct Requests {
 pub struct EdgeInfo {
     pub id: String,
     pub name: String,
-    pub platform: Platform,
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "lowercase")]
-pub enum Platform {
-    #[default]
-    Unifi,
-    Debian,
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -245,26 +232,11 @@ impl Default for ListenerLimits {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Clients and profiles (edge.md §5, rules.md §5)
-
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(default)]
-pub struct Client {
-    pub name: String,
-    /// Lowercase `aa:bb:cc:dd:ee:ff`.
-    pub macs: Vec<String>,
-    /// Address ranges (CIDR, or a bare address).
-    pub source_ips: Vec<String>,
-    /// `None`: the client only names its devices.
-    pub profile: Option<String>,
-    pub tags: Vec<String>,
-}
+// Profiles
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(default)]
 pub struct Profile {
-    /// Address ranges, addresses and MACs admitted on a standalone edge; default everyone.
-    pub admitted_sources: Vec<String>,
     /// Allow bundles, in order (ladder step 2).
     pub allow: Vec<String>,
     /// Block bundles, in order (ladder step 3).
@@ -296,7 +268,6 @@ pub struct Profile {
 impl Default for Profile {
     fn default() -> Self {
         Self {
-            admitted_sources: vec!["0.0.0.0/0".into(), "::/0".into()],
             allow: vec![],
             block: vec![],
             forward_zones: vec![],
@@ -932,7 +903,8 @@ pub struct LookupProviderConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub proxy: Option<String>,
     /// HTTP modules: the upstream group its host names resolve through when it connects
-    /// directly (#66); `None`: the edge's default (the default profile's group).
+    /// directly (#66); `None`: the edge's default (`cloudflare`, else the first group
+    /// it has).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub dns_group: Option<String>,
     #[serde(flatten)]
@@ -979,16 +951,15 @@ impl Default for FirewallConfig {
 pub struct UnifiConfig {
     /// The port-53 redirect check by interface name, for an edge without `networks`.
     pub redirect: Option<Redirect>,
-    /// An integrated edge's UniFi networks (#729), by controller id: DNS redirection, IPv6
-    /// DNS and destination access per network, each off unless set. On an integrated edge, a
+    /// The edge's UniFi networks (#729), by controller id: DNS redirection, IPv6
+    /// DNS and destination access per network, each off unless set. A
     /// non-empty list replaces `redirect` and `firewall.interfaces` (core refuses both at once).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub networks: Vec<crate::unifi_nat::NetworkPolicy>,
     /// The edge's own UniFi controller (#729), which core renders from the controller set for
-    /// this edge (`PUT unifi/controllers/{edge}`), never from its settings. Set, the edge is
-    /// integrated: its profile choice follows the assignment built from its controller's one
-    /// site (networks, client groups, device tags), and the default profile, client entries and
-    /// `admitted_sources` don't apply. Unset: standalone.
+    /// this edge (`PUT unifi/controllers/{edge}`), never from its settings. The edge's profile
+    /// choice follows the assignment built from its controller's one site (networks, client
+    /// groups, device tags). Unset until an operator connects it: the edge then refuses DNS.
     #[serde(skip_serializing_if = "Option::is_none")]
     #[schemars(skip)]
     pub controller: Option<crate::unifi::ControllerConfig>,
@@ -998,12 +969,7 @@ pub struct UnifiConfig {
 }
 
 impl UnifiConfig {
-    /// The edge is integrated: it has its own controller.
-    pub fn integrated(&self) -> bool {
-        self.controller.is_some()
-    }
-
-    /// The generation of the edge's controller, when it is integrated: an assignment applies
+    /// The generation of the edge's controller, once it is connected: an assignment applies
     /// only under the generation it was built for.
     pub fn generation(&self) -> Option<&str> {
         self.controller.as_ref().map(|c| c.generation.as_str())
@@ -1232,13 +1198,11 @@ mod tests {
     #[test]
     fn example_parses_with_defaults() {
         let doc = r#"{
-          "edge": {"id": "e-01", "name": "ucg-fiber", "platform": "unifi"},
+          "edge": {"id": "e-01", "name": "ucg-fiber"},
           "listeners": [
             {"id": "lan-dns", "proto": "dns", "bind": "[::]:5335", "interfaces": ["br0"]},
             {"id": "lan-doh", "proto": "doh", "bind": "192.168.1.1:9853", "tls": {"managed": "dns.home.arpa"}, "api": true}
           ],
-          "default_profile": "kids",
-          "clients": [{"name": "office-pc", "macs": ["aa:bb:cc:dd:ee:01"], "profile": "adults", "tags": ["pc"]}],
           "profiles": {"adults": {"allow": ["allow-common"], "block": ["block-common"],
               "lookup_providers": [{"provider": "am-rt", "timing": "before_answer", "exclude_bundles": ["my-domains"]}],
               "temporary_allows": {"self_service": true, "max_duration": "24h", "ips": true}}},
@@ -1250,7 +1214,6 @@ mod tests {
         }"#;
         let c: EdgeConfig = serde_json::from_str(doc).unwrap();
         let p = &c.profiles["adults"];
-        assert_eq!(p.admitted_sources, vec!["0.0.0.0/0", "::/0"]);
         assert_eq!(p.lookup_providers.len(), 1);
         assert_eq!(p.lookup_providers[0].provider, "am-rt");
         assert_eq!(p.before_answer_budget_ms, 150);

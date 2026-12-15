@@ -3,11 +3,11 @@
 # at every boot. The helper and edge units want it and start after it.
 [Unit]
 Description=Picket system accounts
-RequiresMountsFor={{INSTALL_DIR}} {{DATA_DIR}} {{CONFIG_DIR}}
+RequiresMountsFor=/data/picket {{DATA_DIR}} /data/picket/etc
 After=systemd-sysusers.service
 Before=picket-edge-helper.service picket-edge.service
 
 [Service]
 Type=oneshot
 RemainAfterExit=yes
-ExecStart=/usr/bin/systemd-sysusers {{CONFIG_DIR}}/sysusers.conf
+ExecStart=/usr/bin/systemd-sysusers /data/picket/etc/sysusers.conf

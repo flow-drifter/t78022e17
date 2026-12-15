@@ -1,18 +1,18 @@
-//! An integrated edge's port-53 NAT rules on its controller (#729): what core's intents
+//! The edge's port-53 NAT rules on its controller (#729): what core's intents
 //! (`requests.controller_nat`) ask of the controller, one pass at a time on the worker's one
 //! connection, never from the DNS path.
 //!
 //! Endpoint (UniFi Network 11.1.61): `GET`/`POST /proxy/network/v2/api/site/<site>/nat`,
 //! `PUT`/`DELETE …/nat/<id>`. A `manage` intent gets one network-scoped DNAT rule per family:
 //! ingress the network's id, any source, any destination address, TCP and UDP to port 53,
-//! translated to the integrated edge's proven listener. The body Picket sends is its best
+//! translated to the edge's proven listener. The body Picket sends is its best
 //! reading of the controller's own rules ([`desired_body`]); nothing is taken as done until a
 //! read-back shows a rule with the wanted meaning ([`Rule::is_wanted`]), and a controller that
 //! normalises it into anything else is reported `accepted` (with `mismatch`), never `verified`.
 //!
 //! - **Authority.** Only intents of the controller generation the config is in are acted on (the
-//!   manifest can run ahead of the config, or behind it). Writes need Picket's switch on in both
-//!   the config and core's grant ([`super::may_write`]), checked again right before each write
+//!   manifest can run ahead of the config, or behind it). Writes need core's grant for the
+//!   controller the config names ([`super::may_write`]), checked again right before each write
 //!   request: a pass that loses its grant stops before its next one. Core not answering to
 //!   confirm the grant fails the write unsent, and the pass is retried soon.
 //! - **Ownership** is proven on every pass, never assumed: a rule is Picket's only while it is
@@ -35,13 +35,13 @@
 //!   network's port-53 traffic is a `conflict`: Picket then writes nothing for that intent, and
 //!   says which of them carry Picket's label without being proven Picket's.
 //! - **Check** reads and reports (`present`, `missing`, `conflict`) and writes nothing; neither
-//!   does a key whose role is read-only, or a controller with Picket's writes off.
+//!   does a key whose role is read-only.
 //! - **Update in place:** a rule Picket owns that differs from what is wanted (a new listener,
 //!   a drift) is put back with `PUT` under the same id, every other field as read.
 //! - **Removal** happens only when core asks for it by marker ([`NatRule::remove`]): a missing
 //!   intent removes nothing, so a manifest cut short or out of date can't. The deletion counts
 //!   once a read-back no longer lists the rule. An intent without a target (no proven listener)
-//!   leaves an owned rule as it is, so an integrated edge's outage keeps the redirect and its
+//!   leaves an owned rule as it is, so the edge's outage keeps the redirect and its
 //!   queries fail closed.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -74,22 +74,12 @@ pub trait Store: Send + Sync {
     async fn may_write(&self) -> Result<(), ControllerError>;
 }
 
-/// The state a refused write leaves: `writes_disabled` for a grant that is gone, else failed
-/// (core didn't confirm it), to be retried.
-fn refused(e: &ControllerError) -> NatState {
-    if e.code == code::WRITES_DISABLED {
-        NatState::WritesDisabled
-    } else {
-        NatState::Failed
-    }
-}
-
 /// The pass's gates before a write: [`Context::write_gate`], then the store's grant.
 async fn gate(ctx: &Context, store: &dyn Store) -> Option<(NatState, ControllerError)> {
     if let Some(g) = ctx.write_gate() {
         return Some(g);
     }
-    store.may_write().await.err().map(|e| (refused(&e), e))
+    store.may_write().await.err().map(|e| (NatState::Failed, e))
 }
 
 /// What a pass may do.
@@ -97,8 +87,6 @@ async fn gate(ctx: &Context, store: &dyn Store) -> Option<(NatState, ControllerE
 pub struct Context {
     /// The name the controller's site's API paths use, from the last complete read.
     pub site: Option<String>,
-    /// Picket's controller writes are on.
-    pub writes: bool,
     /// The key's role, from the last complete read.
     pub role: Role,
     /// The controller generation of the config in force.
@@ -109,19 +97,12 @@ pub struct Context {
 
 impl Context {
     fn write_gate(&self) -> Option<(NatState, ControllerError)> {
-        if !self.writes {
-            Some((
-                NatState::WritesDisabled,
-                ControllerError::new(code::WRITES_DISABLED, "writes are off for this controller"),
-            ))
-        } else if self.role != Role::Admin {
-            Some((
+        (self.role != Role::Admin).then(|| {
+            (
                 NatState::ReadOnly,
                 ControllerError::new(code::READ_ONLY, "the API key's role doesn't permit writes"),
-            ))
-        } else {
-            None
-        }
+            )
+        })
     }
 }
 
@@ -970,7 +951,7 @@ async fn one(
         Err(e) => {
             // A create whose answer was lost keeps its marker: the next pass finds the rule by
             // it, or creates anew.
-            res.state = refused(&e);
+            res.state = NatState::Failed;
             res.error = Some(e);
             return res;
         }

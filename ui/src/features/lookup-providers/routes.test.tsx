@@ -25,7 +25,7 @@ describe("an HTTP lookup provider's routes", () => {
     // Direct by default, and its names resolve through the inherited group.
     const proxy = await within(form).findByRole("button", { name: "Proxy" }, T);
     expect(proxy).toHaveTextContent("Direct connection (no proxy)");
-    expect(within(form).getByText(/Inherited: core's resolver on core, the default profile's group on an edge/)).toBeInTheDocument();
+    expect(within(form).getByText(/Inherited: core's resolver on core; on an edge its Cloudflare group, else its first group/)).toBeInTheDocument();
     await user.click(proxy);
     const picker = within(await screen.findByRole("dialog", { name: "Choose a proxy" }, T));
     await user.type(picker.getByLabelText("Search proxies"), "egr");
@@ -65,9 +65,9 @@ describe("an HTTP lookup provider's routes", () => {
     await user.type(within(form).getByLabelText(/^Name/), "Risk");
     await user.click(within(form).getByRole("combobox", { name: "Module" }));
     await user.click(await screen.findByRole("option", { name: "http_json" }));
-    // Inherited: the help says where (core's resolver on core, the default profile's group on an edge).
+    // Inherited: the help says where (core's resolver on core, an edge's Cloudflare or first group).
     const routes = () => [...form.querySelectorAll("[data-slot=effective-route]")].map((e) => e.textContent);
-    expect(await within(form).findByText(/Inherited: core's resolver on core, the default profile's group on an edge/, {}, T)).toBeInTheDocument();
+    expect(await within(form).findByText(/Inherited: core's resolver on core; on an edge its Cloudflare group, else its first group/, {}, T)).toBeInTheDocument();
     expect(routes()).toEqual([]);
     // Chosen: the chosen group's route, here and on edges.
     await user.click(within(form).getByRole("button", { name: /Names resolve through/ }));

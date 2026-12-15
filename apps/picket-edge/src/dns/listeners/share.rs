@@ -177,17 +177,9 @@ impl Drop for BodyCharge {
     }
 }
 
-/// The source a peer address is: the device the pipeline would key it by under the active
-/// config, else the address itself.
+/// The source a peer address is: the device the pipeline would key it by.
 pub fn source_key(edge: &Edge, peer: SocketAddr) -> DeviceKey {
-    let ip = peer.ip().to_canonical();
-    match edge.active().dns.as_ref() {
-        Some(rt) if crate::dns::assigned::integrated(rt) => {
-            crate::dns::assigned::identity(edge, ip, crate::dns::assigned::peer_ingress(&peer)).2
-        }
-        Some(rt) => rt.device(ip, edge.neighbours.mac_of(&ip)).key(),
-        None => DeviceKey::Addr(ip),
-    }
+    crate::dns::assigned::identity(edge, peer.ip(), crate::dns::assigned::peer_ingress(&peer)).2
 }
 
 #[cfg(test)]

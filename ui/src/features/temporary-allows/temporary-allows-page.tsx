@@ -76,7 +76,7 @@ function AllowState({ allow: a }: { allow: TempAllowView }) {
   );
 }
 
-/** Who an allow is for: the device (its client entry's name or MAC), with the address it was made from. */
+/** Who an allow is for: the device (its name or MAC), with the address it was made from. */
 function AllowDevice({ allow: a, range }: { allow: TempAllowView; range?: boolean }) {
   const key = a.device ?? a.source_addr;
   if (!key) return <span className="text-muted-foreground">Not reported</span>;

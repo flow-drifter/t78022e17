@@ -295,30 +295,16 @@ applies only through what the records show.
 always-null `ptr`/`dhcp_name`. The UI shows the best name with a paired badge `Name source |
 DHCP` and its age.
 
-## A-6 References and change impact — P1
+## A-6 References — P1
 
 **Issues:** #123, #129, #136.
 
-1. `GET /references?kind=bundle&id=block-common` →
-   `{ "used_by": [{kind, id, name, field, role}], "uses": [...], "complete": true }`, covering
-   references inside module config, provider templates and attachments (#136). `role` is how it
-   is used (`block`, `allow`, `trial`, `safety_check`, `lookup_scope`, `upstream_group`, …).
-2. `POST /config/impact` with a proposed write `{kind, id, op: "put"|"delete", body}` → no
-   change made:
+`GET /references?kind=bundle&id=block-common` →
+`{ "used_by": [{kind, id, name, field, role}], "uses": [...], "complete": true }`, covering
+references inside module config, provider templates and attachments (#136). `role` is how it
+is used (`block`, `allow`, `trial`, `safety_check`, `lookup_scope`, `upstream_group`, …).
 
-   ```json
-   { "issues": [], "affected": {
-       "profiles": ["kids","default"], "clients": ["kids-tablet"],
-       "devices_seen": {"count": 14, "window_s": 259200, "complete": true},
-       "edges": ["e-1","e-2"], "builds": ["block-common"] },
-     "notes": ["Profile kids is also selected by listener doh-kids"] }
-   ```
-
-**Until then:** `ui/src/features/impact/` computes profiles/clients/devices from the entity lists
-and `/devices`; it cannot see module-config references and says "references inside provider
-settings are not checked".
-
-Trust stores (#11) do too (`features/trust-stores/usage.ts`): the upstreams, feed providers, lookup
+Trust stores (#11) are read here too (`features/trust-stores/usage.ts`): the upstreams, feed providers, lookup
 providers and HTTPS proxies whose `trust_store` names the store; core's references list the same
 (role `trust`), refuse the delete while any does (409, naming them), and the page names them first.
 
@@ -337,21 +323,16 @@ with, try or scope a lookup by a bundle, the profiles that ask a lookup provider
 verdicts, and a provider's feeds. Where core would refuse a delete (a bundle or a lookup provider
 a profile names, a provider that has feeds) the page names what to change first instead of
 offering it. A provider's settings save that would stop selecting feeds is learnt from core's
-`409` and asked about then, since only core knows which files a pattern matches; an impact
-preview (2) would say it before the save.
+`409` and asked about then, since only core knows which files a pattern matches.
 
-Deleting a profile: core refuses the delete while a client entry or `settings.default_profile`
-names it (the change would add `unknown_profile` errors). The profile page works that out from the
-client list and the settings and lists what to change first, instead of offering a delete that
-fails; `used_by` would make that list core's own and complete.
+Deleting a profile: core refuses the delete while a UniFi binding maps to it. The profile page
+lists what to change first, instead of offering a delete that fails.
 
-**Served** (`apps/picket-core/src/config/refs.rs`, `config::impact`): `GET /references?kind&id`
+**Served** (`apps/picket-core/src/config/refs.rs`, `web::impact`): `GET /references?kind&id`
 answers `used_by` and `uses` (kind, id, name, field, role, `exists`), worked out from the whole
 model, module configs and secrets included; a test deletes each object in turn and checks the
-validator's errors appear exactly where `used_by` said. `POST /config/impact` runs the proposed
-write in a transaction it rolls back and answers the real write's refusal or what it sets in
-motion: builds, edges, profiles and clients reached, and devices seen with those profiles in the
-last three days (`complete: false` when the query log's cap cut it). Difference: a separate read,
+validator's errors appear exactly where `used_by` said. `POST /preview`
+takes a proposed change to preview a query under it. Difference: a separate read,
 not a `used_by` field on each entity view, so a form that writes back what it read never sends
 derived fields.
 

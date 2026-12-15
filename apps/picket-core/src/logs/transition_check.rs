@@ -49,10 +49,9 @@ use anyhow::Result;
 use hickory_proto::op::Message;
 use hickory_proto::rr::RData;
 use hickory_proto::serialize::binary::{BinEncodable, BinEncoder};
-use ipnet::{IpNet, Ipv4Net};
 use jiff::Timestamp;
 use picket_api::edge_config::{
-    BlockResponseType, Client, FailMode, LookupAttachment, LookupTiming, Manifest, PrivateReverse, Profile,
+    BlockResponseType, FailMode, LookupAttachment, LookupTiming, Manifest, PrivateReverse, Profile,
     ResponseChecks,
 };
 use picket_api::logs::{
@@ -3640,26 +3639,21 @@ fn replay_endpoint(
         return Ok(EndpointOutcome::IndeterminateEarly("bad_qname"));
     };
     let qtype = r.qtype_num();
-    let Some(client_ip) = r.client_ip.parse::<IpAddr>().ok().map(|ip| ip.to_canonical()) else {
+    if r.client_ip.parse::<IpAddr>().is_err() {
         return Ok(EndpointOutcome::IndeterminateEarly("bad_client_ip"));
-    };
+    }
 
-    // Whether an integrated edge served the record: its own config says, or its evidence.
     let record_cfg = super::replay::parse_versions(&r.versions_json)
         .map(|v| env.caches.config(env.c, &r.edge, &v.config))
         .transpose()?
         .flatten();
-    let served_integrated = super::replay::integrated(record_cfg.as_deref(), r);
     let served_generation = record_cfg.as_ref().and_then(|cfg| cfg.unifi.generation());
 
-    // 1. Choose profile in this revision (respecting admitted_sources, clients, default_profile;
-    // on an integrated edge, the record's own choice under its assignment).
-    let (profile_id, profile, matched_client) =
-        match choose_profile(&rev.config, r, client_ip, served_integrated, served_generation) {
-            ProfileChoice::Chosen(pid, prof, client) => (pid, prof, client),
-            ProfileChoice::Refused => return Ok(EndpointOutcome::IndeterminateEarly("profile_refused")),
-            ProfileChoice::Indeterminate(why) => return Ok(EndpointOutcome::IndeterminateEarly(why)),
-        };
+    // 1. The record's own profile in this revision.
+    let (profile_id, profile) = match chosen_profile(&rev.config, r, served_generation) {
+        Ok(p) => p,
+        Err(why) => return Ok(EndpointOutcome::IndeterminateEarly(why)),
+    };
 
     // 2. Non-bundle special names and forward zones in this revision.
     let qlabels = match &qval {
@@ -3695,14 +3689,9 @@ fn replay_endpoint(
         ));
     }
 
-    // Build client context for rich rules ($client, $ctag) strictly from this revision's matched
-    // client (mirroring the edge's `who_names()`); an integrated edge's from the record and the
-    // assignment it names.
-    let client_ctx = if served_integrated {
-        ClientCtx::integrated(env.c, r)?
-    } else {
-        build_client_ctx(client_ip, matched_client)
-    };
+    // The client context for rich rules ($client, $ctag), from the record and the assignment it
+    // names.
+    let client_ctx = ClientCtx::of(env.c, r)?;
 
     // Resolve all allow & block bundles named by this profile at this revision's heads. A bundle
     // omitted from `manifest.bundles` (`missing_heads` in `edges/render.rs`) is skipped as no
@@ -3926,13 +3915,11 @@ fn replay_endpoint(
                 let Some(other) = other_rev else {
                     return Ok(true);
                 };
-                // Corroborate with the paired revision using its own resolved profile and client
-                // context; missing data in this probe leaves execution unconfirmed rather than
-                // aborting replay before the paired endpoint runs.
-                let other_choice =
-                    choose_profile(&other.config, r, client_ip, served_integrated, served_generation);
-                Ok(match other_choice {
-                    ProfileChoice::Chosen(other_pid, other_prof, other_client) if other_pid == profile_id => {
+                // Corroborate with the paired revision using its own profile; missing data in this
+                // probe leaves execution unconfirmed rather than aborting replay before the paired
+                // endpoint runs.
+                Ok(match chosen_profile(&other.config, r, served_generation) {
+                    Ok((other_pid, other_prof)) if other_pid == profile_id => {
                         let other_att = other_prof.lookup_providers.iter().find(|oa| {
                             oa.provider == att.provider && oa.timing == LookupTiming::BeforeAnswer
                         });
@@ -3943,11 +3930,6 @@ fn replay_endpoint(
                             .filter(|opc| opc.cache_generation == pcfg.cache_generation);
                         match (other_att, other_pcfg) {
                             (Some(oa), Some(opc)) => {
-                                let other_client_ctx = if served_integrated {
-                                    ClientCtx::integrated(env.c, r)?
-                                } else {
-                                    build_client_ctx(client_ip, other_client)
-                                };
                                 matches!(
                                     provider_in_scope(
                                         env,
@@ -3956,7 +3938,7 @@ fn replay_endpoint(
                                         opc,
                                         oa,
                                         &qval,
-                                        &other_client_ctx,
+                                        &client_ctx,
                                         qtype,
                                     )?,
                                     ScopeResult::InScope
@@ -4351,275 +4333,23 @@ fn value_matches_text(val: &Value, text: &str) -> bool {
 // ---------------------------------------------------------------------------------------------
 // Profile choice, special names, forward zones, and rewrite comparison
 
-fn is_mac(s: &str) -> bool {
-    s.len() == 17
-        && s.split(':').count() == 6
-        && s.split(':').all(|p| {
-            p.len() == 2
-                && p.bytes()
-                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-        })
-}
-
-fn parse_range(s: &str) -> Option<IpNet> {
-    let s = s.trim();
-    if let Ok(n) = s.parse::<IpNet>() {
-        return Some(canonical_net(n.trunc()));
-    }
-    s.parse::<IpAddr>().ok().map(|ip| IpNet::from(ip.to_canonical()))
-}
-
-fn canonical_net(n: IpNet) -> IpNet {
-    match n {
-        IpNet::V6(v6) if v6.prefix_len() >= 96 => match v6.addr().to_ipv4_mapped() {
-            Some(v4) => Ipv4Net::new(v4, v6.prefix_len() - 96).map(IpNet::V4).unwrap_or(n),
-            None => n,
-        },
-        _ => n,
-    }
-}
-
-fn net_contains(n: IpNet, ip: IpAddr) -> bool {
-    match (n, ip.to_canonical()) {
-        (IpNet::V4(net), IpAddr::V4(v4)) => net.contains(&v4),
-        (IpNet::V6(net), IpAddr::V6(v6)) => net.contains(&v6),
-        _ => false,
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Admit {
-    Yes,
-    No,
-    /// Admission depends on a MAC entry (raw MAC or client MACs) while the record does not carry
-    /// the device's raw MAC.
-    UnknownMac,
-}
-
-enum ProfileChoice<'a> {
-    Chosen(&'a str, &'a Profile, Option<&'a Client>),
-    Refused,
-    Indeterminate(&'static str),
-}
-
-/// Evaluates `profile.admitted_sources` exactly like the edge's `Clients::admission` (ranges and
-/// MACs). Returns `Admit::UnknownMac` when `mac` is unavailable (`None`), no IP range admitted
-/// `ip`, and at least one MAC entry exists on `profile`.
-fn profile_admits(profile: &Profile, ip: IpAddr, mac: Option<&str>) -> Admit {
-    let ip = ip.to_canonical();
-    let mut has_mac_entry = false;
-    for entry in &profile.admitted_sources {
-        if let Some(net) = parse_range(entry) {
-            if net_contains(net, ip) {
-                return Admit::Yes;
-            }
-        } else if is_mac(&entry.to_ascii_lowercase()) {
-            has_mac_entry = true;
-            if mac.is_some_and(|m| m.eq_ignore_ascii_case(entry)) {
-                return Admit::Yes;
-            }
-        }
-    }
-    if mac.is_none() && has_mac_entry {
-        Admit::UnknownMac
-    } else {
-        Admit::No
-    }
-}
-
-fn matching_ranges(cfg: &PublishedConfig, client_ip: IpAddr) -> Vec<(u8, usize, &Client)> {
-    // First-client-per-prefix mapping matching `Clients::build` + `Clients::range_clients` in
-    // `apps/picket-edge/src/dns/profiles.rs`: each normalized CIDR belongs solely to the first
-    // client that lists it, and `range_matches` iterates every matching prefix in that map,
-    // sorted most specific first (ties: first listed client).
-    let mut prefix_owner: HashMap<IpNet, (usize, &Client)> = HashMap::new();
-    for (idx, c) in cfg
-        .clients
-        .iter()
-        .take(picket_api::edge_limits::CLIENTS)
-        .enumerate()
-    {
-        for s in c.source_ips.iter().take(picket_api::edge_limits::CLIENT_SOURCES) {
-            if let Some(net) = parse_range(s) {
-                prefix_owner.entry(net).or_insert((idx, c));
-            }
-        }
-    }
-    let mut range_matches: Vec<(u8, usize, &Client)> = prefix_owner
-        .into_iter()
-        .filter(|(net, _)| net_contains(*net, client_ip))
-        .map(|(net, (idx, c))| {
-            let plen = match net {
-                IpNet::V4(v4) => v4.prefix_len(),
-                IpNet::V6(v6) => v6.prefix_len(),
-            };
-            (plen, idx, c)
-        })
-        .collect();
-    range_matches.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
-
-    range_matches
-}
-
-/// Chooses the profile and matching client entry in `cfg` for `r`.
-/// Returns `ProfileChoice::Indeterminate` whenever profile selection or admission depends on a
-/// device MAC that the log record does not carry (the edge logs a known client's name instead of
-/// its raw MAC).
-fn choose_profile<'a>(
+/// The profile `cfg` serves `r` with, or why that can't be told. The record keeps the choice its
+/// UniFi assignment made: a revision that has that profile serves it the same, and one that
+/// doesn't refuses it. Another controller's revision chooses in a way the record can't replay.
+fn chosen_profile<'a>(
     cfg: &'a PublishedConfig,
     r: &Rec,
-    client_ip: IpAddr,
-    served_integrated: bool,
     served_generation: Option<&str>,
-) -> ProfileChoice<'a> {
-    // An integrated edge chooses from its UniFi assignment, never from client entries, the
-    // default profile or `admitted_sources`. The record keeps the choice the assignment it was
-    // served under made; a revision that serves that profile serves it the same, and one that
-    // doesn't refuses it. A revision of the other kind chooses in a way the record can't replay.
-    if served_integrated != cfg.unifi.controller.is_some() || served_generation != cfg.unifi.generation() {
-        return ProfileChoice::Indeterminate("integration_changed");
+) -> std::result::Result<(&'a str, &'a Profile), &'static str> {
+    if served_generation != cfg.unifi.generation() {
+        return Err("controller_changed");
     }
-    if served_integrated {
-        if r.refusal.is_some() {
-            return ProfileChoice::Refused;
-        }
-        return match r.profile.as_deref().and_then(|p| cfg.profiles.get_key_value(p)) {
-            Some((k, p)) => ProfileChoice::Chosen(k.as_str(), p, None),
-            None => ProfileChoice::Refused,
-        };
-    }
-    standalone_profile(cfg, r, client_ip)
-}
-
-fn standalone_profile<'a>(cfg: &'a PublishedConfig, r: &Rec, client_ip: IpAddr) -> ProfileChoice<'a> {
-    let dev_mac = r.device.as_deref().filter(|d| is_mac(&d.to_ascii_lowercase()));
-
-    let range_matches = matching_ranges(cfg, client_ip);
-    let mac_client = dev_mac.and_then(|m| {
-        cfg.clients
-            .iter()
-            .take(picket_api::edge_limits::CLIENTS)
-            .find(|c| {
-                c.macs
-                    .iter()
-                    .take(picket_api::edge_limits::CLIENT_SOURCES)
-                    .any(|cm| cm.eq_ignore_ascii_case(m))
-            })
-    });
-    let naming_client = mac_client.or_else(|| range_matches.first().map(|(_, _, c)| *c));
-
-    // Helper: check admission of `pid`, surfacing `UnknownMac` as indeterminate rather than
-    // silently rejecting and falling through to another profile.
-    enum TryProfile<'a> {
-        Admitted(&'a str, &'a Profile),
-        Rejected,
-        UnknownMac,
-    }
-    let try_profile = |pid: &str| -> TryProfile<'a> {
-        let Some((k, p)) = cfg.profiles.get_key_value(pid) else {
-            return TryProfile::Rejected;
-        };
-        match profile_admits(p, client_ip, dev_mac) {
-            Admit::Yes => TryProfile::Admitted(k.as_str(), p),
-            Admit::No => TryProfile::Rejected,
-            Admit::UnknownMac => TryProfile::UnknownMac,
-        }
-    };
-
-    // When the record lacks a raw MAC, any client with configured MACs (with or without a profile,
-    // since MAC-matched clients also supply `$client`/`$ctag` names and tags even on
-    // `listener_endpoint`) could match the packet if a client name hid the MAC (or
-    // `selected == client_mac`). If `r.device` is `None`, the edge's `log_name` saw neither a
-    // naming client nor a MAC.
-    if dev_mac.is_none()
-        && (r.selected.as_deref() == Some("client_mac") || r.device.is_some())
-        && cfg.clients.iter().any(|c| !c.macs.is_empty())
-    {
-        return ProfileChoice::Indeterminate("mac_identity_unavailable");
-    }
-
-    // 1. Named listener endpoint (DoH path or DoT SNI).
-    if r.selected.as_deref() == Some("listener_endpoint") {
-        let Some(pid) = r.profile.as_deref() else {
-            return ProfileChoice::Refused;
-        };
-        return match try_profile(pid) {
-            TryProfile::Admitted(k, p) => ProfileChoice::Chosen(k, p, naming_client),
-            TryProfile::Rejected => ProfileChoice::Refused,
-            TryProfile::UnknownMac => ProfileChoice::Indeterminate("mac_admission_unavailable"),
-        };
-    }
-
-    // 2. Client by MAC.
-    if let Some(c) = mac_client
-        && let Some(pid) = c.profile.as_deref()
-    {
-        match try_profile(pid) {
-            TryProfile::Admitted(k, p) => return ProfileChoice::Chosen(k, p, Some(c)),
-            TryProfile::UnknownMac => return ProfileChoice::Indeterminate("mac_admission_unavailable"),
-            TryProfile::Rejected => {}
-        }
-    }
-
-    // 3. Clients by source IP range (most specific first).
-    for (_, _, c) in &range_matches {
-        if let Some(pid) = c.profile.as_deref() {
-            match try_profile(pid) {
-                TryProfile::Admitted(k, p) => {
-                    return ProfileChoice::Chosen(k, p, naming_client.or(Some(*c)));
-                }
-                TryProfile::UnknownMac => {
-                    return ProfileChoice::Indeterminate("mac_admission_unavailable");
-                }
-                TryProfile::Rejected => {}
-            }
-        }
-    }
-
-    // 4. Default profile.
-    if let Some(dp) = cfg.default_profile.as_deref() {
-        match try_profile(dp) {
-            TryProfile::Admitted(k, p) => return ProfileChoice::Chosen(k, p, naming_client),
-            TryProfile::UnknownMac => return ProfileChoice::Indeterminate("mac_admission_unavailable"),
-            TryProfile::Rejected => {}
-        }
-    }
-
-    // Fallback for minimal scripted records/configs that omit `selected` and `default_profile`:
-    // use the record's logged profile if present and admitted in this config.
-    if r.selected.is_none()
-        && let Some(pid) = r.profile.as_deref()
-    {
-        match try_profile(pid) {
-            TryProfile::Admitted(k, p) => {
-                return ProfileChoice::Chosen(
-                    k,
-                    p,
-                    naming_client.or_else(|| cfg.client(r.device.as_deref())),
-                );
-            }
-            TryProfile::UnknownMac => return ProfileChoice::Indeterminate("mac_admission_unavailable"),
-            TryProfile::Rejected => {}
-        }
-    }
-
-    ProfileChoice::Refused
-}
-
-fn build_client_ctx(ip: IpAddr, client: Option<&Client>) -> ClientCtx {
-    let mut names = Vec::new();
-    let mut tags = Vec::new();
-    if let Some(c) = client {
-        names.push(c.name.clone());
-        tags.extend(c.tags.iter().cloned());
-    }
-    ClientCtx {
-        ip: Some(ip),
-        names,
-        tags,
-        identity_known: true,
-        tags_known: true,
-    }
+    r.profile
+        .as_deref()
+        .filter(|_| r.refusal.is_none())
+        .and_then(|p| cfg.profiles.get_key_value(p))
+        .map(|(k, p)| (k.as_str(), p))
+        .ok_or("profile_refused")
 }
 
 fn is_managed_listener_name(cfg: &PublishedConfig, name: picket_wire::name::NameRef<'_>) -> bool {

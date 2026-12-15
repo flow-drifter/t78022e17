@@ -35,7 +35,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
-use picket_api::edge_config::{Client, ForwardZone, Listener, LookupProviderConfig, Manifest, Profile};
+use picket_api::edge_config::{ForwardZone, Listener, LookupProviderConfig, Manifest, Profile};
 use picket_api::logs::{BundleVersion, ColdShardVersion, Versions};
 use picket_bundle::hash::KeyHash;
 use picket_bundle::head::Head;
@@ -170,13 +170,9 @@ pub struct PublishedConfig {
     #[serde(skip)]
     pub id: String,
     #[serde(default)]
-    pub default_profile: Option<String>,
-    #[serde(default)]
     pub listeners: Vec<Listener>,
     #[serde(default)]
     pub profiles: BTreeMap<String, Profile>,
-    #[serde(default)]
-    pub clients: Vec<Client>,
     #[serde(default)]
     pub forward_zones: BTreeMap<String, ForwardZone>,
     #[serde(default)]
@@ -193,8 +189,7 @@ pub struct PublishedConfig {
     pub unifi: PublishedUnifi,
 }
 
-/// The UniFi part of a published config: the edge's own controller makes it integrated,
-/// choosing profiles and `$client`/`$ctag` from its assignment instead of its client entries.
+/// The UniFi part of a published config.
 #[derive(Clone, Debug, Default, Deserialize)]
 pub struct PublishedUnifi {
     #[serde(default)]
@@ -209,7 +204,7 @@ pub struct PublishedController {
 }
 
 impl PublishedUnifi {
-    /// The generation of the edge's controller, when the config makes it integrated.
+    /// The generation of the edge's controller, once it is connected.
     pub fn generation(&self) -> Option<&str> {
         self.controller.as_ref().map(|c| c.generation.as_str())
     }
@@ -227,25 +222,6 @@ pub struct PublishedRevision {
 pub struct PublishedCache {
     #[serde(default)]
     pub stale_ttl_s: u32,
-}
-
-impl PublishedConfig {
-    /// The client entry a record's `device` names (its client name; a MAC names none).
-    pub fn client(&self, device: Option<&str>) -> Option<&Client> {
-        let d = device?;
-        self.clients.iter().find(|c| c.name == d)
-    }
-}
-
-/// Whether an integrated edge served `r`: the config it names has a UniFi controller, or it
-/// carries an integrated edge's evidence.
-pub fn integrated(cfg: Option<&PublishedConfig>, r: &Rec) -> bool {
-    cfg.is_some_and(|c| c.unifi.controller.is_some())
-        || r.assignment.is_some()
-        || r.refusal.is_some()
-        || r.mac.is_some()
-        || r.network.is_some()
-        || r.ctags.is_some()
 }
 
 /// The published config `short` (the record's `versions.config`) of `edge`.
@@ -1833,7 +1809,7 @@ pub fn recorded_ctags(r: &Rec) -> Vec<String> {
 /// Record `r`'s `$ctag` values exactly: its own when it kept fewer than [`MAX_RECORD_CTAGS`],
 /// else (ingest may have cut them) those the assignment it names maps to the MAC the edge
 /// verified on ingress (its `mac:` key), while core keeps that assignment. `None` when they
-/// can't be told: never another assignment's, a client entry's or the topology's.
+/// can't be told: never another assignment's or the topology's.
 pub fn exact_ctags(c: &Connection, r: &Rec) -> rusqlite::Result<Option<Vec<String>>> {
     let recorded = recorded_ctags(r);
     if recorded.len() < MAX_RECORD_CTAGS {
@@ -1874,34 +1850,13 @@ pub struct ClientCtx {
 }
 
 impl ClientCtx {
-    /// Record `r`'s context under `cfg`, the config it names. A standalone edge's: the record's
-    /// device as a name, and the tags of the client entry that name gives in `cfg`. An integrated
-    /// edge's: [`ClientCtx::integrated`], never a client entry's.
-    pub fn of(c: &Connection, cfg: Option<&PublishedConfig>, r: &Rec) -> Result<ClientCtx> {
-        if integrated(cfg, r) {
-            return Self::integrated(c, r);
-        }
-        let device = r.device.as_deref();
-        let tags = cfg
-            .and_then(|c| c.client(device))
-            .map(|c| c.tags.clone())
-            .unwrap_or_default();
-        Ok(ClientCtx {
-            ip: r.client_ip.parse().ok(),
-            names: device.map(str::to_string).into_iter().collect(),
-            tags,
-            identity_known: true,
-            tags_known: true,
-        })
-    }
-
-    /// An integrated edge's record, as the edge matched it: `$client` the MAC it verified on
-    /// ingress (none for a source without one), `$ctag` the tags the assignment the record names
-    /// maps to that MAC. The tags are the record's own, or, where it may have cut them
+    /// Record `r`'s context, as the edge matched it: `$client` the MAC it verified on ingress
+    /// (none for a source without one), `$ctag` the tags the assignment the record names maps to
+    /// that MAC. The tags are the record's own, or, where it may have cut them
     /// ([`MAX_RECORD_CTAGS`]), that exact assignment's while core keeps it. Unknown for a record
-    /// that lacks a verified key or whose tags cannot be established: never
-    /// another assignment's, a client entry's or the topology's.
-    pub fn integrated(c: &Connection, r: &Rec) -> Result<ClientCtx> {
+    /// that lacks a verified key or whose tags cannot be established: never another
+    /// assignment's or the topology's.
+    pub fn of(c: &Connection, r: &Rec) -> Result<ClientCtx> {
         let ip = r.client_ip.parse().ok();
         let known = |names: Vec<String>, tags: Vec<String>| ClientCtx {
             ip,

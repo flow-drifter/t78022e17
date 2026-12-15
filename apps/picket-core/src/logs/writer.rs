@@ -82,7 +82,7 @@ pub struct EventRow {
     pub publication_id: Option<i64>,
     /// True when a response-stage temporary allow decided an item of this query (#153 §4).
     pub temp_allowed: bool,
-    /// An integrated edge's evidence (#729): the MAC seen on ingress, the UniFi network, the
+    /// An edge's evidence (#729): the MAC seen on ingress, the UniFi network, the
     /// assignment the choice was made under, why it refused, the device's edge-scoped key and
     /// its `$ctag` values (space-separated). Checked at ingest; `events` only.
     pub mac: Option<String>,

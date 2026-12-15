@@ -57,6 +57,7 @@ fn rec(
     let mut r = s.q("b-a", seq, at, qname, decision, reason);
     r["profile"] = json!(profile);
     r["versions"] = versions.clone();
+    r["device_key"] = json!("addr:192.0.2.10");
     r
 }
 

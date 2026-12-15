@@ -6,13 +6,13 @@ import { mockApi, reply, type Call } from "@/test/mock-api";
 import type { components } from "@/api/schema";
 import { QueryPreview, sampleRecords } from "./query-preview";
 
-const source: components["schemas"]["PreviewSource"] = { address: "192.0.2.20", address_from: "last_seen", last_seen_at: "2026-11-01T00:20:00Z", mac: "02:00:00:00:00:01", mac_from: "client_first_mac" };
+const source: components["schemas"]["PreviewSource"] = { address: "192.0.2.20", address_from: "last_seen", last_seen_at: "2026-11-01T00:20:00Z", mac: "02:00:00:00:00:01", mac_from: "controller" };
 const stage: components["schemas"]["MatcherStage"] = { stage: "query", value: "example.org", qtype: "A", bundle: "block", outcome: "exception", matches: [{ rule: "@@||example.org^", feed: "manual", how: "pattern", role: "decisive" }, { rule: "||example.org^", feed: "manual", how: "pattern", role: { overridden: "badfilter" } }] };
 
 function result(kind: components["schemas"]["PreviewKind"] = "serving"): components["schemas"]["PreviewResult"] {
   return {
-    policy: { kind, configuration: "a".repeat(64), serving_configuration: "a".repeat(64), applied_configuration: "b".repeat(64), serving_heads: { block: "c".repeat(64) }, applied_heads: {}, evaluated_heads: { block: "c".repeat(64) }, confirmation: "unconfirmed", online: false, proposed_feed_runs: {} },
-    selection: { profile: "default", reason: "default", client: null }, outcome: "unknown", response: { source: "sample_or_upstream", upstream_group: "default" }, winning_rule: stage,
+    policy: { kind, configuration: "a".repeat(64), assignment: "d".repeat(64), serving_configuration: "a".repeat(64), applied_configuration: "b".repeat(64), serving_heads: { block: "c".repeat(64) }, applied_heads: {}, evaluated_heads: { block: "c".repeat(64) }, confirmation: "unconfirmed", online: false, proposed_feed_runs: {} },
+    selection: { profile: "default", reason: "network_profile" }, outcome: "unknown", response: { source: "sample_or_upstream", upstream_group: "default" }, winning_rule: stage,
     stages: [stage], providers: [{ provider: "reputation", in_scope: true, cached_verdict_unknown: true, fail_mode: "open", would_consult: true, called: false }], sample_returned: null,
     host_mapping_rewrites: false, grants: [{ address: "192.0.2.5", client_ttl: 60, timeout_s: 180, granularity: "per_device" }], unknowns: ["Provider reputation verdict is unknown"], notes: [],
   };
@@ -42,7 +42,7 @@ describe("offline query preview", () => {
     await user.click(within(dialog).getByRole("button", { name: "Preview query" }));
     expect(await within(dialog).findByText("Provider reputation verdict is unknown")).toBeVisible();
     expect(within(dialog).getByText(/last seen on this edge/)).toHaveTextContent(source.last_seen_at!);
-    expect(within(dialog).getByText(/first MAC in the client entry/)).toHaveTextContent(source.mac!);
+    expect(within(dialog).getByText(/UniFi inventory/)).toHaveTextContent(source.mac!);
     expect(within(dialog).getByText(/Edge unconfirmed/)).toBeVisible();
     expect(within(dialog).getByText("Deciding rule")).toBeVisible();
     expect(within(dialog).getAllByText(/Overridden.*by \$badfilter/)[0]).toBeVisible();
@@ -57,18 +57,18 @@ describe("offline query preview", () => {
   });
 
   it("explains unknown source-dependent admission without claiming a refusal", async () => {
-    const before = { ...result(), selection: { profile: null, reason: "unknown_address", client: null } };
+    const before = { ...result(), selection: { profile: null, reason: "unknown_source" } };
     mockApi([edgeRoute, { method: "POST", path: "/preview", body: { name: "example.org", qtype: "A", source: { ...source, address: null, address_from: "unknown", last_seen_at: null }, before } }]);
     mount();
     const { user, dialog } = await open();
     await user.click(within(dialog).getByRole("button", { name: "Preview query" }));
-    expect(await within(dialog).findByText(/Source identity unverified/)).toBeVisible();
-    expect(within(dialog).queryByText(/No profile admits|No profile applies/)).toBeNull();
+    expect(await within(dialog).findByText(/The UniFi inventory doesn’t place this device/)).toBeVisible();
+    expect(within(dialog).queryByText(/None: refused/)).toBeNull();
   });
 
   it("shows the ingress limitation even when the source address is known", async () => {
     const before = {
-      ...result(), selection: { profile: null, reason: "unknown_address", client: null },
+      ...result(), selection: { profile: null, reason: "unknown_source" },
       response: { source: "unknown_admission" }, stages: [], providers: [], grants: [], winning_rule: null,
       unknowns: ["The edge verifies the network and MAC on ingress before applying its UniFi assignment."],
     };
@@ -76,9 +76,9 @@ describe("offline query preview", () => {
     mount();
     const { user, dialog } = await open();
     await user.click(within(dialog).getByRole("button", { name: "Preview query" }));
-    expect(await within(dialog).findByText(/Source identity unverified/)).toBeVisible();
+    expect(await within(dialog).findByText(/The UniFi inventory doesn’t place this device/)).toBeVisible();
     expect(within(dialog).getByText(/verifies the network and MAC on ingress/)).toBeVisible();
-    expect(within(dialog).queryByText(/No profile admits|No profile applies|Depends on the source address/)).toBeNull();
+    expect(within(dialog).queryByText(/None: refused/)).toBeNull();
   });
 
   it("compares the pending profile draft and reports a missing historical version", async () => {
@@ -132,8 +132,8 @@ describe("preview form state regressions", () => {
     expect(requests[1]!.body).toMatchObject({ profile: "next-profile" });
   });
 
-  it.each(["bundle", "client"] as const)("compares a pending %s edit with serving policy", async (kind) => {
-    const change = { kind, op: "put" as const, id: "pending", body: { name: "Pending edit" } };
+  it("compares a pending edit with serving policy", async () => {
+    const change = { kind: "bundle" as const, op: "put" as const, id: "pending", body: { name: "Pending edit" } };
     const { calls } = mockApi([edgeRoute, { method: "POST", path: "/preview", body: { name: "example.org", qtype: "A", source, before: result(), after: result("proposed") } }]);
     mount({ compact: true, proposedChange: change });
     const { user, dialog } = await open();

@@ -1,5 +1,5 @@
 // A profile's model (features/profiles/model.ts): values and provenance, the checks core makes,
-// the moves between the trial and the block list, reach, staged changes in words, and how far a
+// the moves between the trial and the block list, staged changes in words, and how far a
 // trial's figures can be trusted.
 import { describe, expect, it } from "vitest";
 import type { BundleDef, ConfigChange, LookupProviderDef, ProfileDef } from "@/api/types";
@@ -21,8 +21,6 @@ import {
   overridesOf,
   profileWarnings,
   provenanceOf,
-  reachOf,
-  reachWords,
   soundValues,
   stopTrial,
   trialChoices,
@@ -45,11 +43,11 @@ const base = (over: Partial<ProfileDef> = {}, overrides: string[] = []): Profile
 describe("a profile's values", () => {
   it("fills in core's defaults, and sends back the saved profile's own keys", () => {
     const v = valuesOf({ id: "kids", name: "Kids" });
-    expect(v).toMatchObject({ upstream_group: "cloudflare", query_log: "all", before_answer_budget_ms: 150, block_response: { type: "null_ip", ttl: 10, ipv4: null, ipv6: null }, ttl: { min: 0, max: 300 }, traffic_alerts: { lookup_providers: null }, admitted_sources: ["0.0.0.0/0", "::/0"] });
+    expect(v).toMatchObject({ upstream_group: "cloudflare", query_log: "all", before_answer_budget_ms: 150, block_response: { type: "null_ip", ttl: 10, ipv4: null, ipv6: null }, ttl: { min: 0, max: 300 }, traffic_alerts: { lookup_providers: null } });
     // A save sends the profile's intent (#71): its identity and relationships, nothing it inherits.
-    expect(bodyOf({ ...v, name: " Kids " }, { id: "kids", system: true })).toEqual({ id: "kids", name: "Kids", admitted_sources: ["0.0.0.0/0", "::/0"], allow: [], block: [], upstream_group: "cloudflare", forward_zones: [], lookup_providers: [], trial_bundles: [] });
+    expect(bodyOf({ ...v, name: " Kids " }, { id: "kids", system: true })).toEqual({ id: "kids", name: "Kids", allow: [], block: [], upstream_group: "cloudflare", forward_zones: [], lookup_providers: [], trial_bundles: [] });
     // A list set to empty stays empty: it is a choice, not a missing value.
-    expect(valuesOf({ traffic_alerts: { lookup_providers: [] }, admitted_sources: [] })).toMatchObject({ traffic_alerts: { lookup_providers: [] }, admitted_sources: [] });
+    expect(valuesOf({ traffic_alerts: { lookup_providers: [] } })).toMatchObject({ traffic_alerts: { lookup_providers: [] } });
   });
 
   it("copies a profile as a new one: everything but what identifies it, with an id from its new name", () => {
@@ -278,23 +276,7 @@ describe("trial and block list", () => {
   });
 });
 
-describe("who a profile reaches, and what a change does", () => {
-  const clients = [{ name: "tablet", macs: ["02:11:22:33:44:55"], profile: "kids" }, { name: "lan", source_ips: ["192.0.2.0/24"], profile: null }];
-  const devices = [
-    { key: "02:11:22:33:44:55", mac: "02:11:22:33:44:55", addresses: ["192.0.2.9"], configured: { profile: "kids", reason: "client_mac", client: "tablet" } },
-    { key: "192.0.2.12", mac: null, addresses: ["192.0.2.12"], configured: { profile: "default", reason: "default", client: null } },
-  ] as never[];
-
-  it("counts the client entries that assign it and the seen devices that get it, never endpoint users", () => {
-    const kids = reachOf("kids", clients, devices, "default");
-    expect(kids).toMatchObject({ isDefault: false, entries: [{ name: "tablet" }] });
-    expect(kids.devices).toHaveLength(1);
-    expect(reachWords(kids)).toBe("1 client entry: 1 seen device");
-    const def = reachOf("default", clients, devices, "default");
-    expect(reachWords(def)).toBe("The default profile: 1 seen device");
-    expect(reachWords(reachOf("spare", clients, devices, "default"))).toBe("No client entry, and not the default: 0 seen devices");
-  });
-
+describe("what a change does", () => {
   it("says each staged change in a sentence, and an enforcement as one", () => {
     const saved = base({ block: ["a", "b"], trial_bundles: ["t"], allow: ["ok"] });
     expect(changeLines(saved, saved)).toEqual([]);

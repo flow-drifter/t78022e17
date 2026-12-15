@@ -341,12 +341,6 @@ export const POLICY_OPTION: Terms = {
   keep: { label: "Keep" },
 };
 
-
-export const PLATFORM: Terms = {
-  unifi: { label: "UniFi gateway" },
-  debian: { label: "Debian" },
-};
-
 export const PRIVATE_REVERSE: Terms = {
   nxdomain: { label: "Answer locally (no such name)" },
   upstream: { label: "Send to the upstream group" },
@@ -507,18 +501,6 @@ export const MATCH_ROLE: Terms = {
  * Why a request got its profile: the edge's way (`selected` on a query record, `Observed.selected`,
  * `Reach.by_reason`) and core's for a plain request (`Configured.reason`), API-NEEDS A-4.
  */
-export const PROFILE_REASON = {
-  listener_endpoint: { label: "The listener's endpoint names it", help: "The DNS-over-HTTPS path or DNS-over-TLS name the device used selects this profile." },
-  client: { label: "A client assigns it", help: "A client entry that names this device assigns this profile." },
-  client_mac: { label: "A client assigns it by MAC", help: "A client entry that lists the device's MAC address assigns this profile." },
-  client_range: { label: "A client assigns it by address", help: "A client entry whose source range holds the device's address assigns this profile." },
-  not_recorded: { label: "Not recorded", help: "The record does not say how the profile was chosen: the edge's release or the log partition is older." },
-  default: { label: "It is the default profile", help: "No endpoint or client entry assigns a profile, so the default applies." },
-  unifi_assignment: { label: "Requires UniFi identity at the edge", help: "UniFi selection depends on the network and device verified when the query arrives." },
-  unknown_address: { label: "Source identity unverified", help: "The preview needs more information to select a profile. A UniFi assignment also depends on the network and device the edge observes." },
-  none: { label: "No profile applies", help: "No client assigns one and no default profile is set." },
-} satisfies Terms;
-
 /** Where an effective setting value comes from (DESIGN §6.3). */
 export const PROVENANCE: Terms = {
   override: { label: "Set here", help: "This value is set on this object." },
@@ -728,7 +710,7 @@ export const QUERY_PREVIEW_ADDRESS_FROM: Terms = {
   last_seen: { label: "last seen on this edge" }, unknown: { label: "unknown" },
 };
 export const QUERY_PREVIEW_MAC_FROM: Terms = {
-  device_key: { label: "device key" }, client_first_mac: { label: "first MAC in the client entry" }, unknown: { label: "unknown" },
+  device_key: { label: "device key" }, controller: { label: "UniFi inventory" }, unknown: { label: "unknown" },
 };
 export const QUERY_PREVIEW_STAGE: Terms = {
   query: { label: "Query name" }, cname: { label: "CNAME target" },

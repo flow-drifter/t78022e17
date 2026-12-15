@@ -6,7 +6,7 @@
 //!
 //! picket-edge is untrusted as seen by the updater (README §2): everything it writes is checked
 //! for size and syntax, opened with `O_NOFOLLOW` relative to a directory the updater opened, and
-//! never written to. Paths are UniFi's; Debian's are in [`platform::Layout`].
+//! never written to. The paths are in [`platform::LAYOUT`].
 //!
 //! **The edge writes** (under `data_dir`, from `edge.json`, default `/data/picket/var`):
 //! - `releases/pending.json` carries the signed manifest, signature, offer digest,
@@ -36,8 +36,8 @@
 //!   previous versions are kept.
 //! - The units in `/etc/systemd/system` ([`units`]): the edge runs as
 //!   `bin/current/picket-edge run --config <edge.json> --data-dir <data_dir>`, `Type=notify`; the
-//!   update service as `bin/current/picket-edge-update --platform <unifi|debian> --data-dir
-//!   <data_dir>`, the platform and `data_dir` its units were written for ([`cli`]).
+//!   update service as `bin/current/picket-edge-update --data-dir <data_dir>`, the `data_dir` its units
+//!   were written for ([`cli`]).
 //! - On `install` only: `<data_dir>/ssd-id` and `<ssd_dir>/.picket-ssd`, both `picket:picket`
 //!   0640 holding the same 32 lowercase hex digits and a newline (edge-unifi.md §1).
 //!

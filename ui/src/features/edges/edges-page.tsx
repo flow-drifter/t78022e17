@@ -4,7 +4,6 @@ import { CollectionTable, type Column } from "@/components/patterns/collection";
 import { Confirm } from "@/components/patterns/confirm";
 import { OutcomeNote, useOutcome } from "@/components/patterns/outcome";
 import { Empty, Explain, PageHeader } from "@/components/patterns/page";
-import { PairBadge } from "@/components/patterns/pair-badge";
 import type { EdgeRollout } from "@/components/patterns/rollout";
 import { QueryView } from "@/components/patterns/states";
 import { StatusText, type Tone } from "@/components/patterns/status";
@@ -15,7 +14,7 @@ import { Button } from "@/components/ui/button";
 import { client, unwrap } from "@/api/http";
 import { useEdgeMutation, useEdges, useEntities, usePendingEdges } from "@/api/queries";
 import type { EdgeView, ListenerDef, PendingEdge } from "@/api/types";
-import { EDGE_CONDITION, PLATFORM, label } from "@/lib/terms";
+import { EDGE_CONDITION, label } from "@/lib/terms";
 import { configRollout, useEdgeStatuses, type EdgeStatuses } from "@/features/rollout/rollout";
 import { CopyValue } from "@/features/network/copy";
 import { conditionsOf, connectionWords } from "./facts";
@@ -120,7 +119,6 @@ function Edges({ edges, statuses, listeners }: { edges: EdgeView[]; statuses: Ed
         );
       },
     },
-    { id: "platform", header: "Platform", priority: "detail", from: "lg", cell: (e) => <PairBadge k="Platform">{label(PLATFORM, e.platform)}</PairBadge> },
     {
       id: "version",
       header: "Software",
@@ -141,7 +139,7 @@ function Edges({ edges, statuses, listeners }: { edges: EdgeView[]; statuses: Ed
       rowLabel={(e) => e.name || e.id || ""}
       empty={
         <Empty title="No edges." action={<AddEdge />}>
-          Nothing is filtered until an edge is added. Install picket-edge on the gateway or a server of the network, then add it here by its key.
+          Nothing is filtered until an edge is added. Install picket-edge on the UniFi gateway, then add it here by its key.
         </Empty>
       }
     />

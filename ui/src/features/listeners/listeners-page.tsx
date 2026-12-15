@@ -98,7 +98,7 @@ export function ListenersPage() {
     <div className="space-y-4">
       <PageHeader
         title="Listeners"
-        description="A listener is an address and port on which edges answer DNS queries: plain DNS, DNS over TLS or DNS over HTTPS. A listener gives no profile by itself: the client list, the path or name a device used, or the default profile decides."
+        description="A listener is an address and port on which edges answer DNS queries: plain DNS, DNS over TLS or DNS over HTTPS. A listener gives no profile by itself: the path or name a device used, or the profile assigned to its group or network, decides."
         actions={<NewListener />}
       />
       <ConfigRollout followKey={LISTENERS_FOLLOW} title="The change's way to the edges" />

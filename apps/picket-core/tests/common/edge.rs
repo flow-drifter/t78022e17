@@ -329,8 +329,8 @@ impl FakeEdge {
 
 /// A minimal hello, reporting the built-in lookup modules as a real edge does.
 pub fn hello(boot: &str) -> Value {
-    json!({"edge_version": picket_api::VERSION, "arch": "x86_64", "os": "debian", "kernel": "6.1",
-           "platform": "debian", "boot": boot, "allowed_binds": ["*"], "updates_enabled": true,
+    json!({"edge_version": picket_api::VERSION, "arch": "x86_64", "os": "unifi", "kernel": "6.1",
+           "boot": boot, "allowed_binds": ["*"], "updates_enabled": true,
            "lookup_modules": picket_core::modules::lookup::builtin().ids().collect::<Vec<_>>(),
            "have": {}, "starts": 0, "conditions": [], "applied": {}})
 }

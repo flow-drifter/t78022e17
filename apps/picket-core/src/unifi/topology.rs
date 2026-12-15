@@ -1,4 +1,4 @@
-//! UniFi event-time topology on core (#729): each integrated edge's timestamped moves
+//! UniFi event-time topology on core (#729): each edge's timestamped moves
 //! (`POST /v1/unifi/topology`), and a record's device context at its own time.
 //!
 //! - **Storage** ([`store_batch`]): one `unifi_topology` row per change of where a MAC is
@@ -703,8 +703,8 @@ impl Facts {
         }
     }
 
-    /// The record carries an integrated edge's evidence.
-    pub fn integrated(&self) -> bool {
+    /// The record carries evidence of the device or its place (or of why it was refused).
+    pub fn recorded(&self) -> bool {
         self.assignment.is_some() || self.refusal.is_some() || self.mac.is_some() || self.network.is_some()
     }
 }
@@ -1197,10 +1197,10 @@ fn save(c: &Connection, alert_id: i64, f: &Facts, ctx: &DeviceContext) -> rusqli
 
 /// Keeps the context of record `r` with alert `alert_id`, unless the alert has one of a record
 /// at or before `r`'s time: records can arrive out of order, and the alert shows its earliest.
-/// Only an integrated edge's records get one.
+/// A record without evidence of its device or place gets none.
 pub fn capture_in(c: &Connection, alert_id: i64, r: &Rec, now: &str) -> rusqlite::Result<()> {
     let f = Facts::exact(c, r)?;
-    if !f.integrated() {
+    if !f.recorded() {
         return Ok(());
     }
     let has = c

@@ -9,6 +9,8 @@ use axum::Json;
 use axum::extract::State;
 use axum::http::StatusCode;
 use picket_api::edge_config::{BlockResponseType, EdgeConfig, LookupTiming, ResponseChecks};
+use picket_api::logs::Refusal;
+use picket_api::unifi::{Assignment, AssignmentLease, Source};
 use picket_rules::matcher::{Outcome, host_mapping_rewrites};
 use picket_rules::rewrite::{RewriteAnswer, RewriteValue};
 use rusqlite::{Connection, OptionalExtension};
@@ -94,36 +96,6 @@ fn validate(b: &PreviewBody) -> ApiResult<u16> {
         }
     }
     Ok(qt)
-}
-
-/// Build the selector's model from the exact served config, rather than today's assignments.
-fn selection_model(current: &Model, cfg: &EdgeConfig) -> Model {
-    let mut m = current.clone();
-    m.settings.default_profile = cfg.default_profile.clone();
-    m.clients = cfg
-        .clients
-        .iter()
-        .map(|c| crate::config::model::ClientDef {
-            name: c.name.clone(),
-            macs: c.macs.clone(),
-            source_ips: c.source_ips.clone(),
-            profile: c.profile.clone(),
-            tags: c.tags.clone(),
-            ..Default::default()
-        })
-        .collect();
-    m.profiles.clear();
-    for (id, p) in &cfg.profiles {
-        m.profiles.insert(
-            id.clone(),
-            crate::config::model::ProfileDef {
-                id: id.clone(),
-                edge: p.clone(),
-                ..Default::default()
-            },
-        );
-    }
-    m
 }
 
 fn unavailable(message: impl Into<String>) -> ApiError {
@@ -593,17 +565,18 @@ pub async fn preview(
             .proposed_change
             .clone()
             .ok_or_else(|| ApiError::bad_request("proposed_change is required for proposed policy"))?;
-        let result = s.config.preview(change.proposed()?).await?;
-        Some(result.result?.1)
+        Some(s.config.preview(change.proposed()?).await?)
     } else {
         None
     };
+    let unifi = crate::unifi::inputs(&s).await?;
     let entries = s.entries.diagnostic();
     let state = s.clone();
     let store = s.logs.writer().store().clone();
     let out =
         s.db.read(move |c| {
-            let source = preview_source(&store, &state, &b, &selection_model(&current, &served.config))?;
+            let source = preview_source(&store, &state, &b, &unifi)?;
+            let assigned = served_assignment(c, &b.edge, served.manifest.assignment.as_ref())?;
             let caches = replay::ReplayCaches::new(entries.clone());
             let evaluate = |policy: &PreviewPolicy| {
                 // Read observed edge state after acquiring the database reader, for this result.
@@ -616,6 +589,8 @@ pub async fn preview(
                     &caches,
                     &current,
                     proposed.as_ref(),
+                    &unifi,
+                    assigned.as_ref(),
                     &served.config_id,
                     &served.config,
                     &served.manifest.bundles,
@@ -642,11 +617,24 @@ pub async fn preview(
     Ok(Json(out))
 }
 
+/// The assignment the serving manifest names, as core issued it.
+fn served_assignment(
+    c: &Connection,
+    edge: &str,
+    lease: Option<&AssignmentLease>,
+) -> anyhow::Result<Option<(AssignmentLease, Assignment)>> {
+    let Some(lease) = lease else { return Ok(None) };
+    let Some((body, _)) = crate::unifi::store::assignment_body(c, edge, &lease.id)? else {
+        return Ok(None);
+    };
+    Ok(Some((lease.clone(), serde_json::from_slice(&body)?)))
+}
+
 fn preview_source(
     store: &crate::logs::partition::LogStore,
     state: &SharedState,
     b: &PreviewBody,
-    serving: &Model,
+    unifi: &crate::unifi::Inputs,
 ) -> ApiResult<PreviewSource> {
     let (address, address_from, last_seen_at) = if let Some(address) = &b.address {
         (address.parse::<IpAddr>().ok(), AddressFrom::Request, None)
@@ -667,19 +655,68 @@ fn preview_source(
             None => (None, AddressFrom::Unknown, None),
         }
     };
-    let (mac, _, _) = protection::identity(serving, &b.device, None);
-    let mac_from = match &mac {
-        Some(_) if protection::is_mac_key(&b.device) => MacFrom::DeviceKey,
-        Some(_) => MacFrom::ClientFirstMac,
-        None => MacFrom::Unknown,
+    let address = address.map(|ip| ip.to_canonical());
+    let (mac, mac_from) = if protection::is_mac_key(&b.device) {
+        (Some(b.device.to_ascii_lowercase()), MacFrom::DeviceKey)
+    } else {
+        match address.and_then(|ip| mac_at(unifi, &b.edge, ip)) {
+            Some(mac) => (Some(mac), MacFrom::Controller),
+            None => (None, MacFrom::Unknown),
+        }
     };
     Ok(PreviewSource {
-        address: address.map(|ip| ip.to_canonical()),
+        address,
         address_from,
         last_seen_at,
         mac,
         mac_from,
     })
+}
+
+/// The MAC of the one UniFi client or device the controller lists at `ip`.
+fn mac_at(unifi: &crate::unifi::Inputs, edge: &str, ip: IpAddr) -> Option<String> {
+    let inv = &unifi.snapshots.get(edge)?.inventory;
+    let clients = inv.clients.iter().map(|c| (&c.mac, &c.ips));
+    let mut at = clients
+        .chain(inv.devices.iter().map(|d| (&d.mac, &d.ips)))
+        .filter(|(_, ips)| ips.contains(&ip))
+        .map(|(mac, _)| mac);
+    let mac = at.next()?;
+    at.all(|m| m == mac).then(|| mac.clone())
+}
+
+/// Places the source in `a` as the edge would: on the network that holds its address, else the
+/// one the controller lists the client on. `None` when it can't be placed: the edge reads the
+/// MAC and the network from its own links, and a gateway's profile needs proof that the query is
+/// the gateway's own.
+fn place<'a>(
+    a: &'a Assignment,
+    unifi: &'a crate::unifi::Inputs,
+    edge: &str,
+    mac: Option<&'a str>,
+    ip: Option<IpAddr>,
+) -> Option<Source<'a>> {
+    let mut holding = a.networks.iter().filter(|n| {
+        n.subnets.iter().any(|s| {
+            s.parse::<ipnet::IpNet>()
+                .is_ok_and(|net| ip.is_some_and(|ip| net.contains(&ip)))
+        })
+    });
+    let by_address = holding.next().filter(|_| holding.next().is_none());
+    // Over a tunnel the edge sees the address alone.
+    if let Some(n) = by_address.filter(|n| n.routed) {
+        return Some(Source::Routed { network: Some(&n.id) });
+    }
+    let mac = mac?;
+    let network = by_address.map(|n| n.id.as_str()).or_else(|| {
+        let inv = &unifi.snapshots.get(edge)?.inventory;
+        inv.clients.iter().find(|c| c.mac == mac)?.network_id.as_deref()
+    });
+    let device = a.device(mac);
+    if device.is_some_and(|d| d.is_gateway) {
+        return None;
+    }
+    (network.is_some() || device.is_some()).then_some(Source::Local { network, mac })
 }
 
 /// Route an IN question without resolving it, including a CNAME rewrite's target.
@@ -784,6 +821,8 @@ fn evaluate(
     caches: &replay::ReplayCaches,
     current: &Model,
     proposed: Option<&Model>,
+    unifi: &crate::unifi::Inputs,
+    served_assignment: Option<&(AssignmentLease, Assignment)>,
     config_id: &str,
     served: &EdgeConfig,
     served_heads: &BTreeMap<String, String>,
@@ -816,7 +855,6 @@ fn evaluate(
                             .is_some_and(|def| live.hello_key.as_ref() == Some(&def.key))
                     })
                     .map(|hello| hello.lookup_modules.clone()),
-                // The edge's controller makes it integrated, as it serves.
                 unifi_controller: crate::unifi::store::controller(c, &b.edge)
                     .map_err(anyhow::Error::from)?
                     .map(|ctl| crate::unifi::controller_config(&ctl, m)),
@@ -849,34 +887,34 @@ fn evaluate(
         p.ttl.max = p.ttl.max.min(picket_api::edge_limits::TTL_MAX_S);
         p.ttl.min = p.ttl.min.min(p.ttl.max);
     }
-    let mut model = selection_model(source_model, &cfg);
-    // Match Clients::build/admission (`picket_api::edge_limits`; core's validation refuses more).
-    // Identity was resolved from the full serving snapshot above.
-    {
-        use picket_api::edge_limits as lim;
-        model.clients.truncate(lim::CLIENTS);
-        for client in &mut model.clients {
-            client.macs.truncate(lim::CLIENT_SOURCES);
-            client.source_ips.truncate(lim::CLIENT_SOURCES);
-            client.tags.truncate(lim::CLIENT_TAGS);
+    // A proposed change gets the assignment core would issue with it.
+    let assigned = if is_proposed {
+        let def = source_model.edges.get(&b.edge);
+        def.and_then(|def| crate::unifi::issue(unifi, source_model, def))
+            .map(|i| (i.lease, i.assignment))
+    } else {
+        served_assignment.cloned()
+    };
+    let placed = assigned
+        .as_ref()
+        .and_then(|(_, a)| place(a, unifi, &b.edge, mac, ip));
+    let mac = mac.filter(|_| !matches!(placed, Some(Source::Routed { .. })));
+    let choice = match &assigned {
+        None => Some(Err(Refusal::AssignmentMissing)),
+        Some((lease, _)) if lease.expires_at <= unifi.now.as_second() => {
+            Some(Err(Refusal::AssignmentExpired))
         }
-        // A profile's admitted sources were cut to what the edge reads in `selection_model`.
-    }
-    let mut selected = protection::configured(&model, mac, ip);
-    if let Some(id) = &b.profile {
-        let mut named = model.clone();
-        named.clients.iter_mut().for_each(|c| c.profile = None);
-        named.settings.default_profile = Some(id.clone());
-        selected = protection::configured(&named, mac, ip);
-        if selected.profile.is_some() {
-            selected.reason = "listener_endpoint".into();
-        }
-    }
-    let admission_unknown = ip.is_none()
-        && protection::missing_address_can_change_profile(&model, mac, b.profile.as_deref(), &selected);
-    let naming = protection::naming_client(&model, mac, ip);
-    let tags = naming.map(|c| c.tags.clone()).unwrap_or_default();
-    let client = naming.map(|c| c.name.clone());
+        Some((_, a)) => placed.map(|source| picket_api::unifi::select(a, source, b.profile.as_deref())),
+    };
+    let tags = assigned
+        .as_ref()
+        .zip(mac)
+        .and_then(|((_, a), m)| {
+            a.device(m)
+                .map(|d| d.ctags.clone())
+                .or_else(|| a.client(m).map(|c| c.ctags.clone()))
+        })
+        .unwrap_or_default();
     let mut ev = Evaluator::new(
         c,
         entries,
@@ -886,7 +924,7 @@ fn evaluate(
         is_proposed,
         replay::ClientCtx {
             ip,
-            names: client.into_iter().collect(),
+            names: mac.map(str::to_owned).into_iter().collect(),
             tags,
             identity_known: true,
             tags_known: true,
@@ -900,6 +938,7 @@ fn evaluate(
     let confirmed = online
         && kind == PreviewKind::Serving
         && applied_config.as_ref().is_some_and(|h| h.len() >= 16 && config_id.starts_with(h))
+        && live.have.assignment.as_deref() == assigned.as_ref().map(|(lease, _)| lease.id.as_str())
         && heads.iter().all(|(id, h)| {
             versions
                 .and_then(|v| v.bundles.get(id))
@@ -909,6 +948,7 @@ fn evaluate(
         kind,
         configuration: (!is_proposed).then(|| config_id.to_string()),
         proposed_feed_runs: BTreeMap::new(),
+        assignment: assigned.as_ref().map(|(lease, _)| lease.id.clone()),
         serving_configuration: config_id.into(),
         applied_configuration: applied_config,
         serving_heads: served_heads.clone(),
@@ -923,7 +963,10 @@ fn evaluate(
     };
     let mut out = PreviewResult {
         policy: label,
-        selection: selected,
+        selection: PreviewSelection {
+            profile: None,
+            reason: "unknown_source".into(),
+        },
         outcome: PreviewOutcome::Refused,
         response: PreviewResponse::Admission {
             rcode: "REFUSED".into(),
@@ -942,44 +985,36 @@ fn evaluate(
             "Source address is unknown: supply address for source-dependent selection and modifiers".into(),
         );
     }
-    // An integrated edge chooses the profile, `$client` and `$ctag` by its UniFi assignment from
-    // the network and MAC it verifies on ingress, which an offline preview can't establish; its
-    // client entries, default profile and admitted sources don't apply.
-    let integrated = cfg.unifi.integrated();
-    if admission_unknown || integrated {
-        out.selection.profile = None;
-        out.selection.reason = if integrated {
-            "unifi_assignment"
-        } else {
-            "unknown_address"
-        }
-        .into();
-        out.selection.client = None;
+    let Some(choice) = choice else {
         out.outcome = PreviewOutcome::Unknown;
         out.response = PreviewResponse::UnknownAdmission;
         out.sample_returned = None;
-        ev.unknown(if integrated {
-            "This edge chooses profiles from its UniFi assignment by the network and MAC it verifies on ingress; profile selection and its decision are unknown"
-        } else {
-            "The missing source address can admit an earlier profile; profile selection and its decision are unknown"
-        });
-        return Ok(ev.finish(out));
-    }
-    let Some(p) = out.selection.profile.as_ref().and_then(|id| cfg.profiles.get(id)) else {
-        let missing_named = b
-            .profile
-            .as_ref()
-            .is_some_and(|id| !cfg.profiles.contains_key(id));
-        if ip.is_none() && !missing_named {
-            out.selection.reason = "unknown_address".into();
-            out.outcome = PreviewOutcome::Unknown;
-            out.response = PreviewResponse::UnknownAdmission;
-            out.sample_returned = None;
-        }
+        ev.unknown("The edge chooses the profile by the network and MAC it sees for the source, and the controller's inventory can't prove this one");
         return Ok(ev.finish(out));
     };
-    if mac.is_none() {
-        ev.unknown("Edge neighbour MAC identity is unknown for this address; a MAC assignment could select another profile or rule context");
+    let chosen = match choice {
+        Ok(c) => c,
+        Err(refusal) => {
+            out.selection.reason = refusal.as_str().into();
+            return Ok(ev.finish(out));
+        }
+    };
+    // The edge refuses a profile its configuration does not hold.
+    let Some(p) = cfg.profiles.get(&chosen.profile) else {
+        out.selection.reason = match b.profile {
+            Some(_) => Refusal::NamedNotPermitted,
+            None => Refusal::NetworkUnassigned,
+        }
+        .as_str()
+        .into();
+        return Ok(ev.finish(out));
+    };
+    out.selection = PreviewSelection {
+        profile: Some(chosen.profile.clone()),
+        reason: chosen.selected.as_str().into(),
+    };
+    if mac.is_some() && !protection::is_mac_key(&b.device) {
+        ev.unknown("The MAC address is the controller's: the edge refuses the query until it has seen it for this address on its own link");
     }
     ev.unknown("Edge temporary allows, cache freshness, cold-part availability and in-progress activations are unknown");
     let qn = name(&b.name)?;

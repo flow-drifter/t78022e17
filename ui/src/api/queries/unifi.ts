@@ -10,7 +10,7 @@ export function useControllerStatus() {
   });
 }
 
-/** One integrated edge's entry of the UniFi status: its controller, reads, snapshot and lease. */
+/** One edge's entry of the UniFi status: its controller, reads, snapshot and lease. */
 export function useEdgeUnifi(edge?: string): EdgeStatus | undefined {
   return useControllerStatus().data?.edges.find((e) => e.edge === edge);
 }

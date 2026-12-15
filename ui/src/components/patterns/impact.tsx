@@ -44,7 +44,7 @@ export function ImpactNote({
 
 /** Something that uses the object about to change: a profile that lists a bundle, a device an entry names. */
 export interface Consumer {
-  /** What it is, as a noun: "Profile", "Device", "Client entry". */
+  /** What it is, as a noun: "Profile", "Device", "Bundle". */
   kind: string;
   label: string;
   /** Where it can be looked at. */
@@ -52,7 +52,7 @@ export interface Consumer {
   params?: Record<string, string>;
   /** The page's search, where it opens on a part of the page (a Settings tab). */
   search?: Record<string, string>;
-  /** What happens to it: "follows the default profile instead". */
+  /** What happens to it: "gets another profile". */
   effect?: string;
 }
 

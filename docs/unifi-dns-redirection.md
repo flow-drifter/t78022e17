@@ -1,7 +1,6 @@
 # DNS redirection and destination access per UniFi network
 
-An integrated edge (one with its own single-site UniFi controller) sets three things for each UniFi network, by the
-network's controller id. Redirection and destination access start off. When redirection is enabled,
+An edge sets three things for each UniFi network, by the network's controller id. Redirection and destination access start off. When redirection is enabled,
 IPv6 DNS defaults to rejection.
 
 | Setting | Values | Effect |
@@ -18,7 +17,7 @@ intent in that edge's own manifest.
 
 Select the edge in **Networks**. Check the network, choose a DNS
 profile, then configure interception and destination access separately.
-Use Check for existing redirects. Manage requires write access. Check both
+Use Check for existing redirects. Manage needs an API key that may write. Check both
 families on the reporting edge before relying on the change. Monitor and
 Off leave UniFi blocks in effect. Moving from Enforce to either mode can
 therefore interrupt traffic.
@@ -35,7 +34,7 @@ whose settings did not change.
 ## API
 
 - `GET /api/ui/v1/unifi/network-policies?edge=` (edge optional) lists one row per network of
-  each integrated edge's controller (WAN networks left out), plus a row for each network whose
+  each edge's controller (WAN networks left out), plus a row for each network whose
   policy names a network gone from the read, and for each network with Picket rules left over
   from a controller or network gone. A row carries `edge`, `network`, `name`, `policy`,
   `status` (what the edge last reported under its controller generation in force, or null),
@@ -46,7 +45,7 @@ whose settings did not change.
 - `PUT /api/ui/v1/unifi/network-policies` takes `{edge, generation, policy}` from a row.
   Core checks the edge's controller generation is still that one, the network is in the edge's
   latest read,
-  enabled, not routed, and for `manage` that writes are on, the key may write and the read found
+  enabled, not routed, and for `manage` that the key may write and the read found
   a NAT endpoint. It then saves the edge with that one policy changed, through the edge's usual
   config checks. Setting both redirection and destination access to Off removes
   the policy regardless of the IPv6 choice. A missing, disabled or routed network
@@ -79,7 +78,7 @@ helper's current pass counts. A failed table or address read leaves the family u
 missing helper makes every family unavailable.
 
 The edge reports each NAT intent separately (`verified`, `present`, `missing`,
-`conflict`, `read_only`, `writes_disabled`, `unsupported`, `no_target`, `failed`) and each rule
+`conflict`, `read_only`, `unsupported`, `no_target`, `failed`) and each rule
 Picket created (`owned`, `creating`, `removed`, `unproven`, `released`, `unknown`). A rule the
 controller accepted is not protection until the edge proves the traffic reaches its listener.
 

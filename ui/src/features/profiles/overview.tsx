@@ -1,23 +1,20 @@
 // A profile at a glance (DESIGN §3 object page): what needs attention, who gets it and how, what
 // it does, and the addresses it is reached and subscribed at. It shows the profile as saved.
 import { Link } from "@tanstack/react-router";
-import { UserPlusIcon } from "lucide-react";
 import { AttentionCallout } from "@/components/patterns/attention";
 import { Explain, Facts, Panel } from "@/components/patterns/page";
 import { SafeText } from "@/components/patterns/text";
 import { TimeAgo } from "@/components/patterns/time";
-import { Button } from "@/components/ui/button";
 import { useIdentity, useBrowserLists, useConfigIssues, useEntities } from "@/api/queries";
 import type { BrowserListView, ProfileDef } from "@/api/types";
-import { formatCompact, formatNumber } from "@/lib/format";
-import { BROWSER_LIST_NOTE, BROWSER_LIST_VARIANTS, PROFILE_REASON } from "@/lib/terms";
+import { formatCompact } from "@/lib/format";
+import { BROWSER_LIST_NOTE, BROWSER_LIST_VARIANTS } from "@/lib/terms";
 import { escapeControl } from "@/lib/text";
 import { ProfileSummary } from "@/features/devices/device-page";
 import { CopyValue } from "./copy";
 import { useProfileUsage } from "@/features/unifi/usage";
 import { useReach } from "./data";
-import { useEndpointDevices } from "./data";
-import { endpointLine } from "./impact";
+import { reachLine } from "./impact";
 import { FIELDS, fieldOf, profileEndpoints, valuesOf } from "./model";
 
 const tabLink = (profileId: string, tab: "protection" | "settings") => (children: React.ReactNode, className: string) => (
@@ -30,12 +27,11 @@ const tabLink = (profileId: string, tab: "protection" | "settings") => (children
 function Attention({ profile }: { profile: ProfileDef }) {
   const id = profile.id ?? "";
   const issues = useConfigIssues();
-  const { reach } = useReach(id);
   const v = valuesOf(profile);
   const mine = (issues.data ?? []).filter((i) => i.entity === "profile" && i.id === id);
   const blocksNothing = v.block.length === 0 && v.lookup_providers.every((a) => a.timing !== "before_answer");
   const usage = useProfileUsage();
-  const unused = usage.isSuccess && !usage.data.some((row) => row.profile === id && row.bindings.length) && reach !== null && !reach.isDefault && reach.entries.length === 0;
+  const unused = usage.isSuccess && !usage.data.some((row) => row.profile === id && row.bindings.length);
   return (
     <>
       {mine.map((i) => {
@@ -84,76 +80,31 @@ function Attention({ profile }: { profile: ProfileDef }) {
   );
 }
 
-/** The three ways a device comes to a profile (terminology: endpoint, client entry, default), each with what is known about it. */
+/** Who got the profile lately, and the addresses that name it. Its assignments are above (`ProfileAssignments`). */
 function WhoGetsIt({ profile }: { profile: ProfileDef }) {
   const id = profile.id ?? "";
-  const endpoint = useEndpointDevices(id);
   const listeners = useEntities("listeners");
-  const { reach, failed } = useReach(id);
+  const reach = useReach(id);
   const endpoints = listeners.data ? profileEndpoints(id, listeners.data) : null;
-  const unknown = failed ? "Could not be read." : "Reading…";
   return (
     <Panel
       title="Who gets this profile"
-      description="UniFi assignments determine access on connected sites. The client list and default shown here apply only to standalone edges."
-      actions={
-        <Button asChild variant="outline" size="sm">
-          <Link to="/new/client" search={{ profile: id }}>
-            <UserPlusIcon /> New client with this profile
-          </Link>
-        </Button>
-      }
+      description="UniFi assignments decide who may use it: a network's, a client group's or a device tag's."
     >
       <Facts
         items={[
           [
-            PROFILE_REASON.client.label,
-            reach === null ? (
-              <span className="text-muted-foreground">{unknown}</span>
-            ) : reach.entries.length === 0 ? (
-              "No client entry assigns it."
-            ) : (
-              <ul className="flex flex-wrap gap-x-3 gap-y-0.5" aria-label="Client entries that assign this profile">
-                {reach.entries.map((c) => (
-                  <li key={c.name}>
-                    <Link to="/clients/$clientName" params={{ clientName: c.name ?? "" }} className="underline underline-offset-2">
-                      <SafeText>{c.name}</SafeText>
-                    </Link>
-                  </li>
-                ))}
-              </ul>
-            ),
+            "Devices that got it",
+            <>
+              {reachLine(reach)}{" "}
+              <Link to="/profiles/$profileId/devices" params={{ profileId: id }} className="underline underline-offset-2">
+                See its devices and what they asked
+              </Link>
+              .
+            </>,
           ],
           [
-            PROFILE_REASON.default.label,
-            reach === null ? (
-              <span className="text-muted-foreground">{unknown}</span>
-            ) : (
-              <>
-                {reach.isDefault ? "Yes: every device no client entry gives another profile gets this one." : "No."}{" "}
-                <Link to="/devices" search={{ tab: "clients" }} className="underline underline-offset-2">
-                  The default is set with the client list
-                </Link>
-                .
-              </>
-            ),
-          ],
-          [
-            "Seen devices that get it",
-            reach === null ? (
-              <span className="text-muted-foreground">{unknown}</span>
-            ) : (
-              <>
-                {reach.devices.length === 0 ? "None, by the client list and the default." : `${formatNumber(reach.devices.length)}, by the client list and the default.`}{" "}
-                <Link to="/profiles/$profileId/devices" params={{ profileId: id }} className="underline underline-offset-2">
-                  See its devices and what they asked
-                </Link>
-                .
-              </>
-            ),
-          ],
-          [
-            PROFILE_REASON.listener_endpoint.label,
+            "Addresses that name it",
             endpoints === null ? (
               <span className="text-muted-foreground">{listeners.error ? "The listeners could not be read." : "Reading…"}</span>
             ) : endpoints.length === 0 ? (
@@ -176,7 +127,7 @@ function WhoGetsIt({ profile }: { profile: ProfileDef }) {
                     </li>
                   ))}
                 </ul>
-                <p className="text-small text-muted-foreground">The edge checks whether the device may use this named profile. {endpointLine(endpoint)}</p>
+                <p className="text-small text-muted-foreground">The edge checks whether the device may use this named profile.</p>
               </div>
             ),
           ],

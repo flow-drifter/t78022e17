@@ -23,7 +23,7 @@ use common::fx;
 use picket_edge_helper::engine::{self, Cmd, Engine};
 use picket_edge_helper::fake::FakeBackend;
 use picket_edge_helper::fast::{self, FastHandle};
-use picket_edge_helper::iptables::{Family, Platform, TableName};
+use picket_edge_helper::iptables::{Family, TableName};
 use picket_edge_helper::server::{self, Server, ServerConfig, codec};
 use picket_edge_helper::shared::Shared;
 use serde_json::{Value, json};
@@ -61,7 +61,7 @@ fn harness(cfg: ServerConfig) -> H {
         &fx("filter6-block-all-reject.rules"),
     );
     let shared = Shared::new();
-    let mut e = Engine::new(b.clone(), shared.clone(), Platform::Unifi);
+    let mut e = Engine::new(b.clone(), shared.clone());
     e.startup();
     let (etx, erx) = sync_channel::<Cmd>(16);
     std::thread::spawn(move || engine::run(e, erx));

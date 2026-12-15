@@ -12,7 +12,7 @@
 import type { Alert, LogRecord } from "../src/api/types";
 import { attention } from "./attention";
 import { captureQueries } from "./unifi";
-import { LISTED, areaOfKind, compareKeyDesc, hex, iso, logCursorKey, observeDemoLogs, pageByKey, type DemoBundle, type DemoState } from "./seed";
+import { EMMA, KIDS, LISTED, areaOfKind, compareKeyDesc, hex, iso, logCursorKey, observeDemoLogs, pageByKey, type DemoBundle, type DemoState } from "./seed";
 import { getEvidencePerAlert, onEvidenceCapChange } from "./system";
 
 interface Answer {
@@ -255,9 +255,9 @@ function seedInvestigate(s: DemoState, now: number): Investigate {
     }) as Alert;
 
   // A name a device reached that a list has blocked since: the alert that offers "Add to manual block feed".
-  const answered = addRecords(s, now, { device: "kids-console", qname: "telemetry.badcdn.example", decision: "allow", minutesAgo: [24 * 60 + 10, 48 * 60 + 10] });
+  const answered = addRecords(s, now, { device: KIDS, qname: "telemetry.badcdn.example", decision: "allow", minutesAgo: [24 * 60 + 10, 48 * 60 + 10] });
   // The answers the DNSSEC audit checked.
-  addRecords(s, now, { device: "emma-tablet", qname: "www.dnssec-failed.example", decision: "allow", minutesAgo: [52, 58] });
+  addRecords(s, now, { device: EMMA, qname: "www.dnssec-failed.example", decision: "allow", minutesAgo: [52, 58] });
   s.alerts.push(
     alert(
       {
@@ -267,7 +267,7 @@ function seedInvestigate(s: DemoState, now: number): Investigate {
         title: "kids-console reached telemetry.badcdn.example, which a feed lists since",
         edge: "e-home",
         count: 2,
-        details: { by: "feed", answered_at: answered[1].ts, source_addr: answered[1].source_addr, device: "kids-console", domain: "telemetry.badcdn.example", name: "telemetry.badcdn.example", edge: "e-home", profile: "kids", feeds: [{ category: "security", feed: "hagezi-tif" }], record: answered[1].id },
+        details: { by: "feed", answered_at: answered[1].ts, source_addr: answered[1].source_addr, device: KIDS, domain: "telemetry.badcdn.example", name: "telemetry.badcdn.example", edge: "e-home", profile: "kids", feeds: [{ category: "security", feed: "hagezi-tif" }], record: answered[1].id },
       },
       10 * MIN,
       10 * MIN,
@@ -328,7 +328,7 @@ function seedInvestigate(s: DemoState, now: number): Investigate {
         title: "emma-tablet was blocked from malware-c2.example.org by a feed its profile alerts on",
         edge: "e-home",
         state: "resolved",
-        details: { source_addr: "192.168.1.140", device: "emma-tablet", domain: "malware-c2.example.org", name: "malware-c2.example.org", edge: "e-home", profile: "kids", feeds: [{ category: "security", feed: "hagezi-tif" }] },
+        details: { source_addr: "192.168.1.140", device: EMMA, domain: "malware-c2.example.org", name: "malware-c2.example.org", edge: "e-home", profile: "kids", feeds: [{ category: "security", feed: "hagezi-tif" }] },
       },
       49 * HOUR,
       48 * HOUR,
@@ -356,12 +356,12 @@ function seedInvestigate(s: DemoState, now: number): Investigate {
   });
   const allows: Allow[] = [
     // The allow the query log's "temporary allow" answers name (demo/seed.ts: a-19).
-    allow({ edge: "e-home", allow_id: "a-19", source_addr: "192.168.1.140", device: "emma-tablet", kind: "dns", target: "videos.example.tv", state: "active", madeAgo: 25 * MIN, expiresIn: 35 * MIN }),
-    allow({ edge: "e-home", allow_id: "a-20", source_addr: "192.168.1.150", device: "kids-console", kind: "dns", target: "chat.example.social", state: "active", madeAgo: 8 * MIN, expiresIn: 112 * MIN }),
+    allow({ edge: "e-home", allow_id: "a-19", source_addr: "192.168.1.140", device: EMMA, kind: "dns", target: "videos.example.tv", state: "active", madeAgo: 25 * MIN, expiresIn: 35 * MIN }),
+    allow({ edge: "e-home", allow_id: "a-20", source_addr: "192.168.1.150", device: KIDS, kind: "dns", target: "chat.example.social", state: "active", madeAgo: 8 * MIN, expiresIn: 112 * MIN }),
     // On the offline edge: as it last reported. A revoke waits for the edge to come back.
     allow({ edge: "e-cabin", allow_id: "a-3", source_addr: "192.168.7.12", device: null, kind: "ip", target: "203.0.113.77", state: "active", madeAgo: 4 * HOUR, expiresIn: 4 * HOUR }),
-    allow({ edge: "e-home", allow_id: "a-18", source_addr: "192.168.1.140", device: "emma-tablet", kind: "dns", target: "videos.example.tv", state: "revoked", madeAgo: 5 * HOUR, expiresIn: -4 * HOUR, ackedAgo: 4 * HOUR + 30 * MIN }),
-    allow({ edge: "e-home", allow_id: "a-17", source_addr: "192.168.1.150", device: "kids-console", kind: "dns", target: "videos.example.tv", state: "ended", madeAgo: 22 * HOUR, expiresIn: -21 * HOUR, endedAgo: 21 * HOUR }),
+    allow({ edge: "e-home", allow_id: "a-18", source_addr: "192.168.1.140", device: EMMA, kind: "dns", target: "videos.example.tv", state: "revoked", madeAgo: 5 * HOUR, expiresIn: -4 * HOUR, ackedAgo: 4 * HOUR + 30 * MIN }),
+    allow({ edge: "e-home", allow_id: "a-17", source_addr: "192.168.1.150", device: KIDS, kind: "dns", target: "videos.example.tv", state: "ended", madeAgo: 22 * HOUR, expiresIn: -21 * HOUR, endedAgo: 21 * HOUR }),
     allow({ edge: "e-office", allow_id: "a-6", source_addr: "10.0.10.31", device: null, kind: "ip", target: "198.51.100.20", state: "expired", madeAgo: 9 * HOUR, expiresIn: -8 * HOUR }),
   ];
 
@@ -377,7 +377,7 @@ function seedInvestigate(s: DemoState, now: number): Investigate {
     proof: null,
     group: "cloudflare",
     edges: ["e-home"],
-    clients: ["emma-tablet"],
+    clients: [EMMA],
     groups: ["cloudflare"],
     answer_id: hex(`answer:${n}`, 16),
     received_at: iso(now - agoMs - 90 * SEC),
@@ -387,9 +387,9 @@ function seedInvestigate(s: DemoState, now: number): Investigate {
   const results = [
     result(12, "www.dnssec-failed.example.", "A", "bogus", 50 * MIN, { zone: "dnssec-failed.example.", ede: 6, ede_text: "DNSSEC Bogus", proof: "The signature over the A records has expired." }),
     result(11, "portal.broken-chain.example.", "AAAA", "bogus", 3 * HOUR, { kind: "fallback", zone: "broken-chain.example.", ede: 9, ede_text: "DNSKEY Missing", proof: "No DNSKEY matches the DS record at the parent.", received_at: null, edges: ["e-office"], clients: ["10.0.10.31"] }),
-    result(10, "slow-ns.example.net.", "A", "indeterminate", 4 * HOUR, { proof: "The zone's name servers did not answer the DNSKEY query.", edges: ["e-home", "e-office"], clients: ["emma-tablet", "10.0.20.5"] }),
+    result(10, "slow-ns.example.net.", "A", "indeterminate", 4 * HOUR, { proof: "The zone's name servers did not answer the DNSKEY query.", edges: ["e-home", "e-office"], clients: [EMMA, "10.0.20.5"] }),
     result(9, "www.example.com.", "A", "insecure", 5 * HOUR),
-    result(8, "cdn.example.net.", "A", "insecure", 6 * HOUR, { clients: ["kids-console", "a4:83:e7:01:02:03"] }),
+    result(8, "cdn.example.net.", "A", "insecure", 6 * HOUR, { clients: [KIDS, "a4:83:e7:01:02:03"] }),
     result(7, "mail.example.org.", "A", "secure", 6 * HOUR + 10 * MIN, { edges: ["e-office"], clients: ["10.0.10.31"] }),
     result(6, "docs.example.dev.", "AAAA", "secure", 8 * HOUR),
     result(5, "time.example.pool.", "A", "secure", 11 * HOUR, { kind: "servfail", received_at: null }),
@@ -403,7 +403,7 @@ function seedInvestigate(s: DemoState, now: number): Investigate {
     queued_at: iso(now - 4 * MIN),
     received_at: kind === "answer" ? iso(now - 5 * MIN) : null,
     edges: ["e-home"],
-    clients: ["emma-tablet"],
+    clients: [EMMA],
     groups: ["cloudflare"],
     records,
   });

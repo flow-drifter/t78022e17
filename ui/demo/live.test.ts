@@ -5,7 +5,7 @@ import { describe, expect, it } from "vitest";
 import core from "../src/test/fixtures/core.json";
 import wave5 from "../src/test/fixtures/w5.json";
 import { handle } from "./api";
-import { seed } from "./seed";
+import { EMMA, seed } from "./seed";
 
 type Rec = Record<string, unknown>;
 type View = { stored: Rec; effective: Rec; provenance: Record<string, { source: string }> };
@@ -42,7 +42,7 @@ describe("the demo's profiles and edges (#71)", () => {
     const { state, request } = demo();
     const e = state.edges[0]!.def;
     const id = e.id ?? "";
-    const put = request("PUT", `/edges/${id}`, { name: e.name, key: e.key, platform: e.platform, cache: { size_mib: 8 }, firewall: { interfaces: [] } });
+    const put = request("PUT", `/edges/${id}`, { name: e.name, key: e.key, cache: { size_mib: 8 }, firewall: { interfaces: [] } });
     expect(put.status).toBe(200);
     const view = request("GET", `/edges/${id}/resolved`).body as View;
     expect(view.provenance["cache.size_mib"]?.source).toBe("override");
@@ -64,9 +64,9 @@ describe("the demo's profiles and edges (#71)", () => {
     const e = state.edges[0]!.def;
     const id = e.id ?? "";
     expect(request("PUT", "/settings", { retention: { query_logs: "2d" } }).status).toBe(200);
-    const draft = request("POST", "/edge-drafts/resolve", { platform: "debian", logging: { retention_h: 5 } }).body as View;
+    const draft = request("POST", "/edge-drafts/resolve", { logging: { retention_h: 5 } }).body as View;
     expect((draft.effective.logging as Rec).retention_h).toBe(48);
-    const put = request("PUT", `/edges/${id}`, { name: e.name, key: e.key, platform: e.platform, limits: { client_qps: 50 } });
+    const put = request("PUT", `/edges/${id}`, { name: e.name, key: e.key, limits: { client_qps: 50 } });
     expect(put.status).toBe(200);
     const entity = (put.body as { entity: Rec }).entity;
     expect((entity.logging as Rec).retention_h).toBe(48);
@@ -75,29 +75,29 @@ describe("the demo's profiles and edges (#71)", () => {
     expect(request("GET", `/edges/${id}`).body as Rec).toHaveProperty("status");
   });
 
-  it("follow core's durations for the log retention, approve a Debian edge with its own budget and no interfaces, and answer a save without listeners", () => {
+  it("follow core's durations for the log retention, approve an edge with the default budget and no interfaces, and answer a save without listeners", () => {
     const { state, request } = demo();
     for (const [retention, hours] of [["1w", 168], ["1d12h", 36]] as const) {
       expect(request("PUT", "/settings", { retention: { query_logs: retention } }).status).toBe(200);
-      expect(((request("POST", "/edge-drafts/resolve", { platform: "unifi" }).body as View).effective.logging as Rec).retention_h).toBe(hours);
+      expect(((request("POST", "/edge-drafts/resolve", {}).body as View).effective.logging as Rec).retention_h).toBe(hours);
       const e = state.edges[0]!.def;
       expect(((request("GET", `/edges/${e.id ?? ""}`).body as Rec).logging as Rec).retention_h).toBe(hours);
     }
     const pending = (request("GET", "/edges/pending").body as { items: { key_path?: string }[] }).items[0];
     expect(pending?.key_path).toBeTruthy();
     {
-      const approved = request("POST", `/edges/pending/${pending?.key_path ?? ""}/approve`, { name: "deb", platform: "debian" });
+      const approved = request("POST", `/edges/pending/${pending?.key_path ?? ""}/approve`, { name: "new" });
       expect(approved.status).toBe(201);
       const id = (approved.body as { id: string }).id;
       const read = request("GET", `/edges/${id}`).body as Rec;
-      expect(read.overlay_budget_mib).toBe(4);
+      expect(read.overlay_budget_mib).toBe(16);
       expect((read.firewall as Rec).interfaces).toEqual([]);
       expect((read.unifi as Rec).redirect).toBeNull();
       const view = request("GET", `/edges/${id}/resolved`).body as View;
-      expect(view.provenance.overlay_budget_mib?.source).toBe("preset");
+      expect(view.provenance.overlay_budget_mib?.source).toBe("default");
     }
     const e = state.edges[0]!.def;
-    const put = request("PUT", `/edges/${e.id ?? ""}`, { name: e.name, key: e.key, platform: e.platform });
+    const put = request("PUT", `/edges/${e.id ?? ""}`, { name: e.name, key: e.key });
     const entity = (put.body as { entity: Rec }).entity;
     expect(entity).not.toHaveProperty("listeners");
     expect(entity).not.toHaveProperty("status");
@@ -112,14 +112,14 @@ describe("the demo's profiles and edges (#71)", () => {
     // Two tabs read the edge; the first saves an override on its read.
     const [first, second] = [read(), read()];
     expect(first).toBe(second);
-    expect(handle(state, "PUT", `/edges/${id}`, at(first), { name: e.name, key: e.key, platform: e.platform, cache: { size_mib: 8 } }).status).toBe(200);
+    expect(handle(state, "PUT", `/edges/${id}`, at(first), { name: e.name, key: e.key, cache: { size_mib: 8 } }).status).toBe(200);
     // The second, on the older read, would drop it: refused, nothing changed.
-    const stale = handle(state, "PUT", `/edges/${id}`, at(second), { name: e.name, key: e.key, platform: e.platform, limits: { client_qps: 50 } });
+    const stale = handle(state, "PUT", `/edges/${id}`, at(second), { name: e.name, key: e.key, limits: { client_qps: 50 } });
     expect(stale.status).toBe(409);
     expect((stale.body as { error: { code: string } }).error.code).toBe("intent_changed");
     expect(((handle(state, "GET", `/edges/${id}/resolved`, new URLSearchParams(), undefined).body as View).stored.cache as Rec).size_mib).toBe(8);
     // Read again, it goes through.
-    expect(handle(state, "PUT", `/edges/${id}`, at(read()), { name: e.name, key: e.key, platform: e.platform, cache: { size_mib: 8 }, limits: { client_qps: 50 } }).status).toBe(200);
+    expect(handle(state, "PUT", `/edges/${id}`, at(read()), { name: e.name, key: e.key, cache: { size_mib: 8 }, limits: { client_qps: 50 } }).status).toBe(200);
     const p = state.profiles[0]!;
     const pid = p.id ?? "";
     const pread = () => (handle(state, "GET", `/profiles/${pid}/resolved`, new URLSearchParams(), undefined).body as { revision: string }).revision;
@@ -128,41 +128,18 @@ describe("the demo's profiles and edges (#71)", () => {
     expect(handle(state, "PUT", `/profiles/${pid}`, at(old), { id: pid, name: p.name, block: p.block ?? [], allow: p.allow ?? [], trial_bundles: p.trial_bundles ?? [] }).status).toBe(409);
   });
 
-  it("refuse a client save sent on an older read of the entry, as core does (#459)", () => {
-    const { state } = demo();
-    const name = state.clients[0]!.name ?? "";
-    const read = () => handle(state, "GET", `/clients/${name}`, new URLSearchParams(), undefined).body as Rec & { revision: string };
-    const at = (rev: string) => new URLSearchParams({ base_revision: rev });
-    const old = read();
-    expect((handle(state, "GET", "/clients", new URLSearchParams(), undefined).body as { items: Rec[] }).items[0]!.revision).toBe(old.revision);
-    // The entry as read, sent back with its revision, goes through and moves the revision on.
-    expect(handle(state, "PUT", `/clients/${name}`, at(old.revision), { ...old, tags: ["one"] }).status).toBe(200);
-    expect(read().revision).not.toBe(old.revision);
-    // A second save on the older read is refused, nothing changed; without base_revision it is not.
-    const stale = handle(state, "PUT", `/clients/${name}`, at(old.revision), { ...old, tags: ["two"] });
-    expect(stale.status).toBe(409);
-    expect((stale.body as { error: { code: string } }).error.code).toBe("intent_changed");
-    expect(read().tags).toEqual(["one"]);
-    expect(handle(state, "PUT", `/clients/${name}`, new URLSearchParams(), { ...old, tags: ["two"] }).status).toBe(200);
-  });
-
   it("track the stored settings by the keys core declares", () => {
     const { request } = demo();
     const stored = () => (request("GET", "/settings").body as { stored: string[] }).stored;
     // What `picket-core init` stores, and the demo's own name for this page.
-    expect(stored()).toEqual(["default_profile", "edge_api.port", "lanca.zones", "web.addresses", "web.names", "web.port"]);
+    expect(stored()).toEqual(["edge_api.port", "lanca.zones", "web.addresses", "web.names", "web.port"]);
     expect(request("PUT", "/settings", { crosscheck: { max_per_minute: 30 }, dnssec: { audit: { enabled: true } }, alerts: { delays: { edge_offline: "10m" } } }).status).toBe(200);
     // Nested keys whole (`dnssec.audit.enabled`), a key stored whole as one (`alerts.delays`).
     expect(stored()).toEqual(expect.arrayContaining(["alerts.delays", "crosscheck.max_per_minute", "dnssec.audit.enabled", "web.port"]));
-    expect(stored()).toHaveLength(9);
+    expect(stored()).toHaveLength(8);
     expect(request("PUT", "/settings", { crosscheck: null }).status).toBe(200);
     // The reset takes every stored field of the cross-check with it.
     expect(stored().filter((k) => k.startsWith("crosscheck"))).toEqual([]);
-    // The default profile, written by the profiles' part of the demo, is stored too once it is taken.
-    expect(request("PUT", "/settings", { default_profile: "default" }).status).toBe(200);
-    expect(stored()).toContain("default_profile");
-    expect(request("PUT", "/settings", { default_profile: null }).status).toBe(200);
-    expect(stored()).not.toContain("default_profile");
     expect(request("PUT", "/settings", { web: { port: null } }).status).toBe(200);
     expect(stored()).not.toContain("web.port");
     // The capture set the port (18443); its reset brings back core's default, not the capture's.
@@ -199,20 +176,13 @@ describe("the demo's profiles and edges (#71)", () => {
 });
 
 describe("the demo's devices", () => {
-  it("read by key as the list gives them, with the profile the configuration gives each", () => {
+  it("read by key as the list gives them, with the profiles their queries got", () => {
     const now = Date.now();
     const state = seed({ ...wave5, ...core }, now);
     const get = (path: string) => handle(state, "GET", path, new URLSearchParams(), undefined, now);
-    const { items } = get("/devices").body as { items: { key: string; configured: unknown }[] };
-    expect(items.find((d) => d.key === "emma-tablet")?.configured).toEqual({ reason: "unifi_assignment" });
-    expect(get("/devices/emma-tablet/protection").body).toMatchObject({
-      observed: [{ profile: "kids", selected: "group_profile" }],
-    });
-    expect(items).toContainEqual(expect.objectContaining({ configured: expect.objectContaining({ client: "office-printers" }) }));
-    for (const d of items) {
-      expect(get(`/devices/${encodeURIComponent(d.key)}`).body).toEqual(d);
-      expect((get(`/devices/${encodeURIComponent(d.key)}/protection`).body as { configured: unknown }).configured).toEqual(d.configured);
-    }
+    const { items } = get("/devices").body as { items: { key: string }[] };
+    expect(get(`/devices/${EMMA}/protection`).body).toMatchObject({ observed: [{ profile: "kids", selected: "group_profile" }] });
+    for (const d of items) expect(get(`/devices/${encodeURIComponent(d.key)}`).body).toEqual(d);
     expect(get("/devices/nope").status).toBe(404);
   });
 });

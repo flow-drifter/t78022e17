@@ -5,7 +5,6 @@ use std::path::Path;
 use super::mutating;
 use crate::api::{Outcome, UnitsOutput};
 use crate::cli;
-use crate::platform::Platform;
 use crate::release::BINARIES;
 use crate::testing::World;
 use crate::units::{self, UPDATE_SERVICE};
@@ -19,7 +18,7 @@ fn run(w: &World, exe_dir: Option<&Path>, args: &[&str]) -> (u8, String) {
 
 #[test]
 fn units_prints_what_install_writes_and_changes_nothing() {
-    let w = World::new(Platform::Unifi);
+    let w = World::new();
     w.write_edge_json(Some("/volume1/.picket"));
     let (code, out) = run(&w, None, &["units"]);
     assert_eq!(code, 0);
@@ -34,15 +33,11 @@ fn units_prints_what_install_writes_and_changes_nothing() {
         assert_eq!(w.unit_text(name).as_ref(), Some(text), "{name}");
     }
     assert!(printed.units[crate::units::EDGE].contains("ReadWritePaths=-/volume1\n"));
-    // --platform picks the other layout.
-    let (code, out) = run(&w, None, &["units", "--platform", "debian"]);
-    assert_eq!(code, 0);
-    assert!(out.contains("/opt/picket/bin/current/picket-edge-update --platform debian"));
 }
 
 #[test]
 fn units_refuses_a_bad_edge_json() {
-    let w = World::new(Platform::Unifi);
+    let w = World::new();
     std::fs::write(w.real("/data/picket/etc/edge.json"), "{ nope").unwrap();
     let (code, out) = run(&w, None, &["units"]);
     assert_eq!((code, out.as_str()), (1, ""));
@@ -50,10 +45,10 @@ fn units_refuses_a_bad_edge_json() {
 
 #[test]
 fn bad_arguments_exit_2_and_change_nothing() {
-    let w = World::new(Platform::Unifi);
+    let w = World::new();
     for args in [
         &["bogus"][..],
-        &["install", "--platform", "macos"],
+        &["install", "extra"],
         &["units", "--force"],
         &["--force"],
     ] {
@@ -69,14 +64,14 @@ fn bad_arguments_exit_2_and_change_nothing() {
 
 #[test]
 fn install_takes_the_binaries_next_to_it() {
-    let w = World::new(Platform::Unifi);
+    let w = World::new();
     for b in BINARIES {
         std::fs::write(w.src.path().join(b), format!("#!{b} cli\n")).unwrap();
     }
-    let (code, out) = run(&w, Some(w.src.path()), &["install", "--platform", "unifi"]);
+    let (code, out) = run(&w, Some(w.src.path()), &["install"]);
     assert_eq!(code, 0, "{out}");
     assert!(
-        out.contains(&format!("picket-edge {} installed for unifi", crate::VERSION)),
+        out.contains(&format!("picket-edge {} installed", crate::VERSION)),
         "{out}"
     );
     assert_eq!(w.current().as_deref(), Some(crate::VERSION));
@@ -93,49 +88,15 @@ fn install_takes_the_binaries_next_to_it() {
     assert_eq!(run(&w, None, &["install"]).0, 1);
 }
 
-/// The update service passes the platform its units were written for, so an update works even
-/// where detection would now pick the other one (a firmware that moved UniFi's udapi directory,
-/// or a root filesystem without it).
-#[test]
-fn the_update_service_passes_its_platform() {
-    let w = World::new(Platform::Unifi);
-    w.install("1.4.0", false).unwrap();
-    std::fs::remove_dir_all(w.real("/data/udapi-config")).unwrap();
-    assert_eq!(Platform::detect(&w.root).unwrap(), Platform::Debian);
-    w.release("1.5.0", None);
-    w.pending("1.5.0", Some("req"), false);
-    // The arguments the unit runs the updater with.
-    let text = w.unit_text(UPDATE_SERVICE).unwrap();
-    let exec = text.lines().find_map(|l| l.strip_prefix("ExecStart=")).unwrap();
-    let args: Vec<&str> = exec.split_whitespace().skip(1).collect();
-    assert_eq!(args, ["--platform", "unifi", "--data-dir", "/data/picket/var"]);
-    // Detection alone looks for a Debian install, fails and leaves the request.
-    assert_eq!(run(&w, None, &[]).0, 1);
-    assert!(w.pending_path().exists());
-    w.sys.set_active(UPDATE_SERVICE, "activating");
-    let (code, _) = run(&w, None, &args);
-    w.sys.set_active(UPDATE_SERVICE, "inactive");
-    assert_eq!(code, 0);
-    let r = w.result().unwrap();
-    assert_eq!(
-        (r.outcome, r.version.as_str(), r.request_id.as_deref()),
-        (Outcome::Ok, "1.5.0", Some("req"))
-    );
-    assert_eq!(w.current().as_deref(), Some("1.5.0"));
-    assert!(!w.pending_path().exists());
-    w.assert_own_service_untouched();
-}
-
 #[test]
 fn update_needs_root_and_an_install() {
-    let w = World::new(Platform::Unifi);
+    let w = World::new();
     w.pending("1.5.0", None, false);
     // No install: nothing to lock or report into, and the error says what to do.
-    assert_eq!(run(&w, None, &["--platform", "unifi"]).0, 1);
+    assert_eq!(run(&w, None, &[]).0, 1);
     let e = update::run(&Env {
         root: &w.root,
         sys: &w.sys,
-        platform: Platform::Unifi,
         data_dir: None,
     })
     .unwrap_err()
@@ -145,7 +106,7 @@ fn update_needs_root_and_an_install() {
     w.install("1.4.0", false).unwrap();
     w.sys.st.borrow_mut().is_root = false;
     w.sys.clear_calls();
-    assert_eq!(run(&w, None, &["--platform", "unifi"]).0, 1);
+    assert_eq!(run(&w, None, &[]).0, 1);
     assert!(w.result().is_none());
     assert!(w.pending_path().exists());
     assert!(mutating(&w.sys.calls()).is_empty());
@@ -157,7 +118,7 @@ fn update_needs_root_and_an_install() {
 /// Interrupted update; README §2 Bounded).
 #[test]
 fn the_update_service_passes_its_data_dir() {
-    let w = World::new(Platform::Unifi);
+    let w = World::new();
     std::fs::write(
         w.real("/data/picket/etc/edge.json"),
         format!(
@@ -198,17 +159,13 @@ fn the_update_service_passes_its_data_dir() {
 /// `systemctl status` show it, and `pending.json` stays for the next run (edge.md §14).
 #[test]
 fn an_unwritten_result_fails_the_service_and_keeps_the_request() {
-    let w = World::new(Platform::Unifi);
+    let w = World::new();
     w.install("1.4.0", false).unwrap();
     w.release("1.5.0", None);
     w.pending("1.5.0", Some("req"), false);
     std::fs::create_dir(w.real("/data/picket/bin/update-result.json")).unwrap();
     w.sys.set_active(UPDATE_SERVICE, "activating");
-    let (code, _) = run(
-        &w,
-        None,
-        &["--platform", "unifi", "--data-dir", "/data/picket/var"],
-    );
+    let (code, _) = run(&w, None, &["--data-dir", "/data/picket/var"]);
     w.sys.set_active(UPDATE_SERVICE, "inactive");
     assert_eq!(code, 1);
     assert!(w.pending_path().exists());
@@ -219,11 +176,11 @@ fn an_unwritten_result_fails_the_service_and_keeps_the_request() {
 fn a_failed_request_removal_preserves_the_automatic_trial_result() {
     use std::os::unix::fs::PermissionsExt;
 
-    let w = World::new(Platform::Unifi);
+    let w = World::new();
     w.install("1.4.0", false).unwrap();
     w.release("1.5.0", None);
     w.pending("1.5.0", None, false);
-    let args = ["--platform", "unifi", "--data-dir", "/data/picket/var"];
+    let args = ["--data-dir", "/data/picket/var"];
     w.sys.set_active(UPDATE_SERVICE, "activating");
 
     let pending = w.pending_path();
@@ -262,7 +219,7 @@ fn a_failed_request_removal_preserves_the_automatic_trial_result() {
 
 #[test]
 fn failed_recovery_reports_the_interrupted_run_once() {
-    let w = World::new(Platform::Unifi);
+    let w = World::new();
     w.install("1.4.0", false).unwrap();
     w.release("1.5.0", None);
     w.pending("1.5.0", Some("req-1"), false);
@@ -277,7 +234,7 @@ fn failed_recovery_reports_the_interrupted_run_once() {
     w.pending("1.6.0", Some("req-2"), false);
     let trigger = std::fs::read(w.pending_path()).unwrap();
     w.sys.fail("systemctl reenable picket-edge.service", 8);
-    let args = ["--platform", "unifi", "--data-dir", "/data/picket/var"];
+    let args = ["--data-dir", "/data/picket/var"];
     assert_eq!(run(&w, None, &args).0, 1);
     let failed = w.result().expect("report failed recovery to the edge");
     assert_eq!(failed.result_id, snapshot.result_id);
@@ -307,14 +264,14 @@ fn a_failed_helper_restart_keeps_the_boot_trigger_until_recovery() {
 }
 
 fn check_restart_recovery(unit: &str, next_failure: &str) {
-    let w = World::new(Platform::Unifi);
+    let w = World::new();
     w.install("1.4.0", false).unwrap();
     w.release("1.5.0", None);
     w.pending("1.5.0", (unit == units::HELPER).then_some("req-1"), false);
     let trigger = std::fs::read(w.pending_path()).unwrap();
     w.sys.clear_calls();
     w.sys.fail(&format!("systemctl restart {unit}"), 5); // switch, then four rollback attempts
-    let args = ["--platform", "unifi", "--data-dir", "/data/picket/var"];
+    let args = ["--data-dir", "/data/picket/var"];
     w.sys.set_active(UPDATE_SERVICE, "activating");
     assert_eq!(run(&w, None, &args).0, 1);
     assert!(w.snapshot_exists());
@@ -360,34 +317,12 @@ fn check_restart_recovery(unit: &str, next_failure: &str) {
     assert!(!calls.iter().any(|c| c.starts_with("units ")));
 }
 
-/// An unreadable UniFi marker must fail platform detection instead of silently selecting the
-/// Debian install layout; an explicit `--platform` still works.
+/// `install` runs only on a UniFi gateway, and touches nothing on any other host.
 #[test]
-fn unreadable_unifi_marker_refuses_implicit_debian_fallback() {
-    let w = World::new(Platform::Unifi);
-    let marker = w.real("/data/udapi-config/ubios-udapi-server");
-    std::fs::remove_dir(&marker).unwrap();
-    std::os::unix::fs::symlink(&marker, &marker).unwrap();
-
-    // `units` without `--platform` fails rather than printing Debian units.
-    let (code, out) = run(&w, None, &["units"]);
-    assert_eq!(code, 1);
-    assert!(out.is_empty());
-
-    // `install` without `--platform` fails and touches neither layout.
+fn install_refuses_a_host_that_is_no_unifi_gateway() {
+    let w = World::new();
+    std::fs::remove_dir_all(w.real("/data/udapi-config")).unwrap();
     let err = w.install("1.4.0", false).unwrap_err();
-    assert!(
-        err.to_string().contains("UniFi marker"),
-        "expected UniFi marker error, got: {err}"
-    );
-    assert!(!w.exists("/opt/picket"));
+    assert!(err.to_string().contains("isn't a UniFi gateway"), "{err}");
     assert!(!w.exists("/data/picket/bin"));
-
-    // Passing `--platform unifi` explicitly still succeeds and pins the platform in generated units.
-    let (code, out) = run(&w, None, &["units", "--platform", "unifi"]);
-    assert_eq!(code, 0);
-    assert!(out.contains("/data/picket/bin/current/picket-edge-update --platform unifi"));
-    assert!(out.contains(
-        "/data/picket/bin/current/picket-edge-helper run --platform unifi --state-dir /data/picket/helper"
-    ));
 }

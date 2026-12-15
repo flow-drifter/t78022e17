@@ -25,7 +25,7 @@ use picket_edge_helper::fake::FakeBackend;
 use picket_edge_helper::ipset::{CreateSpec, Elem};
 use picket_edge_helper::iptables::layout::{DNS6, FWD, MON};
 use picket_edge_helper::iptables::plan::chain_rules;
-use picket_edge_helper::iptables::{ExecError, Family, Platform, TableName};
+use picket_edge_helper::iptables::{ExecError, Family, TableName};
 use picket_edge_helper::rules::{RULES_FILE, RulesFile};
 use picket_edge_helper::shared::Shared;
 use picket_edge_helper::snapshot::{self, SNAP_FILE};
@@ -153,7 +153,7 @@ fn reactivating_an_interface_after_interrupted_cleanup_starts_empty() {
     g.b.st()
         .files
         .insert(RULES_FILE.into(), serde_json::to_vec(&file).unwrap());
-    let mut restarted = Engine::new(g.b.clone(), Shared::new(), Platform::Unifi);
+    let mut restarted = Engine::new(g.b.clone(), Shared::new());
     restarted.startup();
     assert!(restarted.apply(&lan()).unwrap().rules_ok);
     assert_eq!(g.b.members(&pair(true, "br0")).len(), 1);
@@ -178,7 +178,7 @@ fn startup_while_disabled_creates_no_set_and_no_rule() {
         .files
         .insert(RULES_FILE.into(), serde_json::to_vec(&file).unwrap());
     snapshot_with(&b, &[(sets::PICKET4, Some("192.168.1.10"), "1.1.1.1", 300)]);
-    let mut e = Engine::new(b.clone(), Shared::new(), Platform::Unifi);
+    let mut e = Engine::new(b.clone(), Shared::new());
     let rep = e.startup();
     assert!(b.st().sets.is_empty());
     assert!(b.st().restores.is_empty());
@@ -199,7 +199,7 @@ fn temporary_files_are_deleted_at_start() {
     let b = Arc::new(FakeBackend::new());
     b.st().files.insert("rules.json.tmp".into(), b"x".to_vec());
     b.st().files.insert("snap.json.tmp".into(), b"x".to_vec());
-    Engine::new(b.clone(), Shared::new(), Platform::Debian).startup();
+    Engine::new(b.clone(), Shared::new()).startup();
     assert!(b.st().files.is_empty());
 }
 
@@ -219,7 +219,7 @@ fn oversized_rules_json_is_not_trusted() {
     b.st()
         .files
         .insert(RULES_FILE.into(), serde_json::to_vec(&file).unwrap());
-    let mut e = Engine::new(b.clone(), Shared::new(), Platform::Debian);
+    let mut e = Engine::new(b.clone(), Shared::new());
     e.startup();
     assert!(e.desired().interfaces.is_empty());
 }
@@ -277,7 +277,7 @@ fn rules_on_br0(b: &Arc<FakeBackend>) {
 }
 
 fn boot(b: &Arc<FakeBackend>) -> Engine<FakeBackend> {
-    let mut e = Engine::new(b.clone(), Shared::new(), Platform::Debian);
+    let mut e = Engine::new(b.clone(), Shared::new());
     e.startup();
     e
 }
@@ -558,7 +558,7 @@ fn disable_removes_jumps_keeps_sets_and_chains_and_survives_restart() {
     // The flag survives a restart.
     let file: RulesFile = serde_json::from_slice(&g.b.st().files[RULES_FILE]).unwrap();
     assert!(file.disabled);
-    let mut e2 = Engine::new(g.b.clone(), Shared::new(), Platform::Unifi);
+    let mut e2 = Engine::new(g.b.clone(), Shared::new());
     assert!(e2.startup().conditions.helper_disabled);
     // Enable re-adds the jumps (the chains came back too).
     let r = e2.enable();
@@ -589,7 +589,7 @@ fn enable_after_disabled_boot_reports_created_sets() {
         .insert(RULES_FILE.into(), serde_json::to_vec(&file).unwrap());
     let shared = Shared::new();
     let m = shared.subscribe();
-    let mut e = Engine::new(b.clone(), shared.clone(), Platform::Unifi);
+    let mut e = Engine::new(b.clone(), shared.clone());
     e.startup();
     e.enable();
     let ev = m.take().repaired.expect("rules_repaired");
@@ -955,56 +955,6 @@ fn ipv6_dns_reject_installed_with_ipv6_false() {
 }
 
 #[test]
-fn dns6_reject_stays_above_the_firewall_jump_on_debian() {
-    // edge-firewall.md §2, §4: on a Debian FORWARD holding only its final REJECT, the IPv6 DNS
-    // reject and the firewall jump are adjacent; a PICKET-FWD jump moved above them would
-    // accept DNS to a granted or static destination before the reject. Re-assert repairs it.
-    let b = Arc::new(FakeBackend::new());
-    for f in Family::BOTH {
-        b.set_table(
-            f,
-            TableName::Filter,
-            "-P INPUT ACCEPT\n-P FORWARD ACCEPT\n-P OUTPUT ACCEPT\n-A FORWARD -j REJECT\n",
-        );
-    }
-    let shared = Shared::new();
-    let events = shared.subscribe();
-    let mut e = Engine::new(b.clone(), shared, Platform::Debian);
-    e.startup();
-    let mut r = req(&[("eth1", FwMode::Enforce)]);
-    r.redirect = vec![picket_api::helper::RedirectCheck {
-        interfaces: vec!["eth1".into()],
-        port: 5335,
-        addr: None,
-        ipv6: false,
-        ipv6_listener: None,
-    }];
-    assert!(e.apply(&r).unwrap().rules_ok);
-    let fwd = b.rules(Family::V6, "FORWARD");
-    assert!(fwd[..3].iter().all(|x| x.ends_with("-j PICKET-DNS6")), "{fwd:#?}");
-    assert_eq!(fwd[3], "-i eth1 -j PICKET-FWD");
-    let _ = events.take();
-    // The firewall jump lands first, behind the helper's back.
-    let mut t = b.table(Family::V6, TableName::Filter);
-    let c = t.chains.iter_mut().find(|c| c.name == "FORWARD").unwrap();
-    let j = c.rules.remove(3);
-    c.rules.insert(0, j);
-    b.st().tables.insert((Family::V6, TableName::Filter), t);
-    b.advance(Duration::from_secs(2));
-    let rep = e.pass(Mode::Reassert);
-    assert!(rep.rules_ok, "{rep:?}");
-    assert!(
-        rep.repaired.contains(&"moved-dns6:eth1".to_string()),
-        "{:?}",
-        rep.repaired
-    );
-    let fwd = b.rules(Family::V6, "FORWARD");
-    assert!(fwd[..3].iter().all(|x| x.ends_with("-j PICKET-DNS6")), "{fwd:#?}");
-    assert_eq!(fwd[3], "-i eth1 -j PICKET-FWD");
-    assert!(events.take().repaired.is_some());
-}
-
-#[test]
 fn unchanged_rules_are_not_rewritten() {
     let mut g = unifi("filter-block-all-reject.rules");
     g.apply(&lan());
@@ -1142,7 +1092,7 @@ fn rules_json_is_applied_at_start_after_a_reboot() {
         &fx("filter6-block-all-reject.rules"),
     );
     b.st().files.insert(RULES_FILE.into(), saved);
-    let mut e = Engine::new(b.clone(), Shared::new(), Platform::Unifi);
+    let mut e = Engine::new(b.clone(), Shared::new());
     let rep = e.startup();
     assert!(rep.rules_ok, "{:?}", rep.pending);
     for f in [Family::V4, Family::V6] {
@@ -1162,7 +1112,7 @@ fn timed_set_first_created_after_startup_is_named_in_recreated_sets() {
     b.st().create_fail = vec![pair(true, "br0")];
     let shared = Shared::new();
     let events = shared.subscribe();
-    let mut e = Engine::new(b.clone(), shared, Platform::Debian);
+    let mut e = Engine::new(b.clone(), shared);
     let rep = e.startup();
     assert!(
         rep.pending
@@ -1195,7 +1145,7 @@ fn corrupt_rules_and_snapshot_files_are_survived() {
         r#"{{"version":1,"written_at_ms":{wall},"sets":[{{"set":"picket-g4","entries":[[null,"1.1.1.1",300],[null,5]]}}]}}"#
     );
     b.st().files.insert(SNAP_FILE.into(), snap.into_bytes());
-    let mut e = Engine::new(b.clone(), Shared::new(), Platform::Unifi);
+    let mut e = Engine::new(b.clone(), Shared::new());
     let rep = e.startup();
     assert!(
         e.desired().interfaces.is_empty(),
@@ -1456,11 +1406,7 @@ fn an_unguarded_jump_into_the_external_chain_makes_local_networks_unavailable() 
         "{}-A UBIOS_LAN_IN_USER -m set --match-set UBIOS_ADDRv4_Internal dst -j {WAN}\n",
         fx("filter-block-all-reject.rules")
     );
-    let mut g = env(
-        Platform::Unifi,
-        "filter-block-all-reject.rules",
-        "filter6-block-all-reject.rules",
-    );
+    let mut g = env("filter-block-all-reject.rules", "filter6-block-all-reject.rules");
     g.b.set_table(Family::V4, TableName::Filter, &t);
     local_sets(&g.b);
     g.apply(&lan());
@@ -1532,18 +1478,6 @@ fn a_failed_restore_drops_that_familys_local_networks() {
     assert_eq!(c[0].family, "ipv6");
     let c = g.e.pass(Mode::Reassert).conditions.local_dst;
     assert_eq!(c.len(), 2, "back once a write is verified: {c:#?}");
-}
-
-#[test]
-fn debian_reports_no_local_networks() {
-    let mut g = env(
-        Platform::Debian,
-        "filter-debian-final-reject.rules",
-        "filter-debian-final-reject.rules",
-    );
-    local_sets(&g.b);
-    g.apply(&lan());
-    assert!(g.e.pass(Mode::Reassert).conditions.local_dst.is_empty());
 }
 
 #[test]

@@ -199,7 +199,7 @@ function Inventory({ infrastructure }: { infrastructure: boolean }) {
           defaultValue={q} placeholder="Name, MAC, IP, port or profile" autoComplete="off" spellCheck={false} />
         <Button variant="outline" type="submit">Search</Button>
         {q && <Button variant="ghost" type="button" onClick={() => change(edge, "")}>Clear search</Button>}
-      {!infrastructure && <Link className="text-small text-primary hover:underline sm:ml-auto" to="/devices">Logged activity and standalone clients</Link>}
+      {!infrastructure && <Link className="text-small text-primary hover:underline sm:ml-auto" to="/devices">Logged activity</Link>}
       </form>
       <QueryView query={devices} what={title} rows={5}>
         {(rows) => <AssignmentList label={title} noun="Device" column="Assigned by"

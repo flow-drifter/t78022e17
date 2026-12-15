@@ -208,7 +208,7 @@ async fn verdict_delta_at_the_wire_reader_limit_replays_and_one_byte_over_rebuil
     .await;
     let state = &s.c.state;
     let mut edge = state.config.model().await.unwrap().edges[&s.edge.id].clone();
-    edge.settings.overlay_budget_mib = Some(128);
+    edge.settings.overlay_budget_mib = 128;
     state
         .config
         .apply(
@@ -225,7 +225,7 @@ async fn verdict_delta_at_the_wire_reader_limit_replays_and_one_byte_over_rebuil
             && state.lookups.model().edges[&s.edge.id]
                 .settings
                 .overlay_budget_mib
-                == Some(128)
+                == 128
     })
     .await;
 

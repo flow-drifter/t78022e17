@@ -5,13 +5,12 @@ use std::path::Path;
 
 use super::{mode, mutating};
 use crate::accounts::{PICKET_GID, PICKET_UID, SYSUSERS_CONF};
-use crate::platform::Platform;
 use crate::system::System;
 use crate::testing::World;
 use crate::units::{ACCOUNTS, EDGE, HELPER, UPDATE_PATH, UPDATE_SERVICE};
 
 fn ssd_world() -> World {
-    let w = World::new(Platform::Unifi);
+    let w = World::new();
     w.write_edge_json(Some("/volume1/.picket"));
     w
 }
@@ -127,14 +126,13 @@ fn second_run_changes_and_restarts_nothing() {
 #[test]
 fn rerun_from_bin_current_is_a_no_op() {
     // `/data/picket/bin/current/picket-edge-update install`: the source is bin/<version>/.
-    let w = World::new(Platform::Unifi);
+    let w = World::new();
     w.install("1.4.0", false).unwrap();
     w.sys.clear_calls();
     let rep = crate::install::install(
         &w.root,
         &w.sys,
         &crate::install::InstallOptions {
-            platform: None,
             force: false,
             src_dir: w.real("/data/picket/bin/1.4.0"),
             version: "1.4.0".into(),
@@ -147,7 +145,7 @@ fn rerun_from_bin_current_is_a_no_op() {
 
 #[test]
 fn repair_rewrites_deleted_and_edited_units() {
-    let w = World::new(Platform::Unifi);
+    let w = World::new();
     w.install("1.4.0", false).unwrap();
     let edge = w.unit_text(EDGE).unwrap();
     std::fs::remove_file(w.real("/etc/systemd/system/picket-edge-update.path")).unwrap();
@@ -179,7 +177,7 @@ fn repair_rewrites_deleted_and_edited_units() {
 /// (edge-unifi.md §2 steps 2, 5 and 6).
 #[test]
 fn repair_replaces_a_symlinked_unit_and_a_corrupted_binary() {
-    let w = World::new(Platform::Unifi);
+    let w = World::new();
     w.install("1.4.0", false).unwrap();
     let accounts = w.unit_text(ACCOUNTS).unwrap();
     std::fs::write(w.real("/acc.service"), &accounts).unwrap();
@@ -219,7 +217,7 @@ fn repair_replaces_a_symlinked_unit_and_a_corrupted_binary() {
 #[test]
 fn the_lock_file_is_repaired_to_root_only() {
     use std::os::unix::fs::PermissionsExt;
-    let w = World::new(Platform::Unifi);
+    let w = World::new();
     w.install("1.4.0", false).unwrap();
     let lock = w.real("/data/picket/bin/.lock");
     std::fs::set_permissions(&lock, std::fs::Permissions::from_mode(0o666)).unwrap();
@@ -231,7 +229,7 @@ fn the_lock_file_is_repaired_to_root_only() {
 
 #[test]
 fn changed_install_section_leaves_no_stale_link() {
-    let w = World::new(Platform::Unifi);
+    let w = World::new();
     w.install("1.4.0", false).unwrap();
     let edge = w.unit_text(EDGE).unwrap();
     // An older version's [Install] section, enabled.
@@ -253,7 +251,7 @@ fn changed_install_section_leaves_no_stale_link() {
 
 #[test]
 fn upgrade_restarts_only_what_changed_and_keeps_two_versions() {
-    let w = World::new(Platform::Unifi);
+    let w = World::new();
     w.install("1.4.0", false).unwrap();
     w.sys.clear_calls();
     w.install("1.5.0", false).unwrap();
@@ -272,7 +270,7 @@ fn upgrade_restarts_only_what_changed_and_keeps_two_versions() {
 
 #[test]
 fn newer_current_refused_unless_forced() {
-    let w = World::new(Platform::Unifi);
+    let w = World::new();
     w.install("1.6.0", false).unwrap();
     w.sys.clear_calls();
     let e = w.install("1.4.0", false).unwrap_err().to_string();
@@ -288,7 +286,7 @@ fn newer_current_refused_unless_forced() {
 
 #[test]
 fn root_and_systemd_checks_apply_even_with_force() {
-    let w = World::new(Platform::Unifi);
+    let w = World::new();
     w.sys.st.borrow_mut().is_root = false;
     assert!(w.install("1.4.0", true).unwrap_err().to_string().contains("root"));
     w.sys.st.borrow_mut().is_root = true;
@@ -304,7 +302,7 @@ fn root_and_systemd_checks_apply_even_with_force() {
 
 #[test]
 fn lock_held_by_an_update_then_its_holder_dies() {
-    let w = World::new(Platform::Unifi);
+    let w = World::new();
     w.install("1.4.0", false).unwrap();
     let holder = std::fs::File::open(w.real("/data/picket/bin/.lock")).unwrap();
     holder.lock().unwrap();
@@ -346,7 +344,7 @@ fn lock_held_by_an_update_then_its_holder_dies() {
 
 #[test]
 fn retires_unlisted_units_but_not_core_or_masks_and_deletes_a_leftover_snapshot() {
-    let w = World::new(Platform::Unifi);
+    let w = World::new();
     w.install("1.4.0", false).unwrap();
     w.write_unit(
         "picket-edge-old.timer",
@@ -402,7 +400,7 @@ fn retires_unlisted_units_but_not_core_or_masks_and_deletes_a_leftover_snapshot(
 
 #[test]
 fn masked_unit_is_left_alone() {
-    let w = World::new(Platform::Unifi);
+    let w = World::new();
     std::os::unix::fs::symlink("/dev/null", w.real("/etc/systemd/system/picket-edge-update.path")).unwrap();
     let rep = w.install("1.4.0", false).unwrap();
     assert!(
@@ -425,7 +423,7 @@ fn masked_unit_is_left_alone() {
 
 #[test]
 fn accounts_with_other_ids_are_refused() {
-    let w = World::new(Platform::Unifi);
+    let w = World::new();
     w.sys.st.borrow_mut().sysusers_conflict = true;
     let e = w.install("1.4.0", false).unwrap_err().to_string();
     assert!(e.contains("user picket is 1234:880"), "{e}");
@@ -435,7 +433,7 @@ fn accounts_with_other_ids_are_refused() {
 
 #[test]
 fn model_and_firmware_warnings_carry_on() {
-    let w = World::new(Platform::Unifi);
+    let w = World::new();
     w.sys.st.borrow_mut().model = Some("UniFi Dream Machine Pro".into());
     std::fs::write(w.real("/usr/lib/version"), "UCGF.ipq9574.v6.0.16.abc.1\n").unwrap();
     let rep = w.install("1.4.0", false).unwrap();
@@ -443,25 +441,6 @@ fn model_and_firmware_warnings_carry_on() {
     assert!(rep.warnings[0].contains("UniFi Dream Machine Pro"));
     assert!(rep.warnings[1].contains("below the minimum 6.0.17"));
     assert_eq!(w.current().as_deref(), Some("1.4.0"));
-}
-
-#[test]
-fn debian_install() {
-    let w = World::new(Platform::Debian);
-    w.sys.st.borrow_mut().model = None;
-    let rep = w.install("1.4.0", false).unwrap();
-    assert!(rep.warnings.is_empty(), "{:?}", rep.warnings);
-    assert_eq!(rep.platform, Some(Platform::Debian));
-    assert!(w.exists("/opt/picket/bin/1.4.0/picket-edge"));
-    assert_eq!(w.sys.owner_of("/var/lib/picket"), (880, 880));
-    assert_eq!(w.sys.owner_of("/var/lib/picket-helper"), (881, 881));
-    assert_eq!(w.sys.owner_of("/etc/picket"), (0, 880));
-    assert!(w.exists("/etc/picket/sysusers.conf"));
-    let edge = w.unit_text(EDGE).unwrap();
-    assert!(edge.contains(
-        "/opt/picket/bin/current/picket-edge run --config /etc/picket/edge.json --data-dir /var/lib/picket"
-    ));
-    assert!(!edge.contains("OOMScoreAdjust"));
 }
 
 /// `data_dir` and `ssd_dir` belong to the edge: one that overlaps a root-owned path would hand
@@ -479,7 +458,7 @@ fn data_dir_or_ssd_dir_overlapping_root_owned_paths_is_refused() {
         ("/volume1/.picket/var", Some("/volume1/.picket")),
         ("/data/picket/var", Some("/data/picket/var/ssd")),
     ] {
-        let w = World::new(Platform::Unifi);
+        let w = World::new();
         let ssd = ssd_dir
             .map(|s| format!("\"{s}\""))
             .unwrap_or_else(|| "null".into());
@@ -509,7 +488,7 @@ fn data_dir_or_ssd_dir_overlapping_root_owned_paths_is_refused() {
 #[test]
 fn a_data_dir_under_a_directory_another_user_can_change_is_refused() {
     for loose in ["owned", "writable"] {
-        let w = World::new(Platform::Unifi);
+        let w = World::new();
         std::fs::create_dir_all(w.real("/srv/edge")).unwrap();
         if loose == "owned" {
             w.sys.set_owner("/srv/edge", 880, 880);
@@ -550,7 +529,7 @@ fn a_data_dir_under_a_directory_another_user_can_change_is_refused() {
 /// which refuses a directory group or others can write, accepts them.
 #[test]
 fn a_data_dirs_missing_parents_are_created_0755_and_accepted_again() {
-    let w = World::new(Platform::Unifi);
+    let w = World::new();
     std::fs::write(
         w.real("/data/picket/etc/edge.json"),
         format!(
@@ -583,7 +562,7 @@ fn set_data_dir(w: &World, data_dir: &str) {
 /// controls anywhere, systemd's unit directory included.
 #[test]
 fn a_data_dir_through_a_link_into_a_directory_another_user_can_change_is_refused() {
-    let w = World::new(Platform::Unifi);
+    let w = World::new();
     std::fs::create_dir_all(w.real("/etc/systemd/system")).unwrap();
     std::fs::create_dir_all(w.real("/home/picket")).unwrap();
     w.sys.set_owner("/home/picket", 880, 880);
@@ -610,7 +589,7 @@ fn a_data_dir_through_a_link_into_a_directory_another_user_can_change_is_refused
 /// the links lead, are created there.
 #[test]
 fn a_data_dir_behind_root_only_links_installs_with_missing_parents() {
-    let w = World::new(Platform::Unifi);
+    let w = World::new();
     std::fs::create_dir_all(w.real("/vol/a")).unwrap();
     std::os::unix::fs::symlink("vol/a", w.real("/state-link")).unwrap();
     std::os::unix::fs::symlink("/state-link", w.real("/via-link")).unwrap();
@@ -626,7 +605,7 @@ fn a_data_dir_behind_root_only_links_installs_with_missing_parents() {
 /// A link loop on the way to `data_dir` fails with an error, before a release is selected.
 #[test]
 fn a_data_dir_behind_a_link_loop_is_refused() {
-    let w = World::new(Platform::Unifi);
+    let w = World::new();
     std::os::unix::fs::symlink("/loop-b", w.real("/loop-a")).unwrap();
     std::os::unix::fs::symlink("/loop-a", w.real("/loop-b")).unwrap();
     set_data_dir(&w, "/loop-a/picket");
@@ -641,7 +620,7 @@ fn a_data_dir_behind_a_link_loop_is_refused() {
 /// Missing parents too deep for the next run's walk are refused before any is created.
 #[test]
 fn a_data_dir_too_many_levels_deep_is_refused_before_creating_anything() {
-    let w = World::new(Platform::Unifi);
+    let w = World::new();
     std::fs::create_dir_all(w.real("/srv")).unwrap();
     set_data_dir(&w, &format!("/srv/{}var", "a/".repeat(64)));
     let e = w.install("1.4.0", false).unwrap_err().to_string();
@@ -655,7 +634,7 @@ fn a_data_dir_too_many_levels_deep_is_refused_before_creating_anything() {
 #[test]
 fn a_data_dir_through_a_link_to_a_non_utf8_name_is_refused() {
     use std::os::unix::ffi::OsStrExt;
-    let w = World::new(Platform::Unifi);
+    let w = World::new();
     std::fs::create_dir_all(w.real("/vol")).unwrap();
     std::os::unix::fs::symlink(std::ffi::OsStr::from_bytes(b"vol/\xff"), w.real("/state-link")).unwrap();
     set_data_dir(&w, "/state-link/new/var");
@@ -672,7 +651,7 @@ fn a_data_dir_through_a_link_to_a_non_utf8_name_is_refused() {
 /// leaves it unfinished (root, 1700), and the re-run finishes it rather than keeping it (#625).
 #[test]
 fn a_data_dir_left_unfinished_is_finished_by_the_rerun() {
-    let w = World::new(Platform::Unifi);
+    let w = World::new();
     let data = "/data/picket/var";
     w.sys.st.borrow_mut().fail_chown.insert(data.into());
     w.install("1.4.0", false).unwrap_err();
@@ -684,7 +663,7 @@ fn a_data_dir_left_unfinished_is_finished_by_the_rerun() {
     assert_eq!(w.sys.owner_of(data), (PICKET_UID, PICKET_GID));
 
     // Cut short after the chown, before the mode: picket's, still 1700.
-    let w = World::new(Platform::Unifi);
+    let w = World::new();
     std::fs::create_dir(w.real(data)).unwrap();
     std::fs::set_permissions(w.real(data), std::fs::Permissions::from_mode(0o1700)).unwrap();
     w.sys.set_owner(data, PICKET_UID, PICKET_GID);
@@ -705,7 +684,7 @@ fn an_existing_data_dir_keeps_its_mode_and_owner() {
         (0, 0o1700, Some(utf8)),
         (0, 0o1700, Some(not_utf8)),
     ] {
-        let w = World::new(Platform::Unifi);
+        let w = World::new();
         let data = "/data/picket/var";
         std::fs::create_dir(w.real(data)).unwrap();
         if let Some(name) = file {
@@ -720,7 +699,7 @@ fn an_existing_data_dir_keeps_its_mode_and_owner() {
     }
 
     // The same for a parent on the way to a custom `data_dir`.
-    let w = World::new(Platform::Unifi);
+    let w = World::new();
     std::fs::create_dir_all(w.real("/srv/private")).unwrap();
     std::fs::write(
         w.real("/srv/private").join(std::ffi::OsStr::from_bytes(not_utf8)),
@@ -736,7 +715,7 @@ fn an_existing_data_dir_keeps_its_mode_and_owner() {
 /// The same for a missing parent of a custom `data_dir` that the cut-short run created.
 #[test]
 fn a_data_dir_parent_left_unfinished_is_finished_by_the_rerun() {
-    let w = World::new(Platform::Unifi);
+    let w = World::new();
     set_data_dir(&w, "/srv/new/deep/picket");
     w.sys.st.borrow_mut().fail_chown.insert("/srv/new/deep".into());
     w.install("1.4.0", false).unwrap_err();
@@ -749,7 +728,7 @@ fn a_data_dir_parent_left_unfinished_is_finished_by_the_rerun() {
     assert_eq!(mode(&w.real("/srv/new/deep/picket")), 0o750);
 
     // Under a setgid parent the new directory inherits the bit (3700); it is still finished.
-    let w = World::new(Platform::Unifi);
+    let w = World::new();
     std::fs::create_dir_all(w.real("/srv")).unwrap();
     std::fs::set_permissions(w.real("/srv"), std::fs::Permissions::from_mode(0o2755)).unwrap();
     set_data_dir(&w, "/srv/new/picket");
@@ -765,7 +744,7 @@ fn a_data_dir_parent_left_unfinished_is_finished_by_the_rerun() {
 /// directory of the same name elsewhere (edge-unifi.md §2).
 #[test]
 fn a_current_link_aimed_outside_bin_is_repaired() {
-    let w = World::new(Platform::Unifi);
+    let w = World::new();
     w.install("1.4.0", false).unwrap();
     std::fs::create_dir_all(w.real("/elsewhere/1.4.0")).unwrap();
     let cur = w.real("/data/picket/bin/current");
@@ -787,7 +766,7 @@ fn a_current_link_aimed_outside_bin_is_repaired() {
 /// it (edge-unifi.md §2 step 4).
 #[test]
 fn a_missing_edge_json_is_not_created_and_named_in_a_warning() {
-    let w = World::new(Platform::Unifi);
+    let w = World::new();
     std::fs::remove_file(w.real("/data/picket/etc/edge.json")).unwrap();
     let rep = w.install("1.4.0", false).unwrap();
     assert!(!w.exists("/data/picket/etc/edge.json"));
@@ -808,7 +787,7 @@ fn a_missing_edge_json_is_not_created_and_named_in_a_warning() {
 
 #[test]
 fn edge_json_link_is_refused() {
-    let w = World::new(Platform::Unifi);
+    let w = World::new();
     std::fs::remove_file(w.real("/data/picket/etc/edge.json")).unwrap();
     std::os::unix::fs::symlink("/etc/passwd", w.real("/data/picket/etc/edge.json")).unwrap();
     let e = w.install("1.4.0", false).unwrap_err().to_string();
@@ -840,7 +819,7 @@ mod ssd {
         // The unit still lists the mount point, so a drive mounted later is visible.
         assert!(w.unit_text(EDGE).unwrap().contains("ReadWritePaths=-/volume1\n"));
 
-        let w = World::new(Platform::Unifi);
+        let w = World::new();
         w.write_edge_json(Some("/data/.picket"));
         let rep = w.install("1.4.0", false).unwrap();
         assert!(
@@ -1017,7 +996,7 @@ mod ssd {
 ";
 
         // 1. Nested path under `/volume/<uuid>`: `/volume/<uuid>/.srv/picket`.
-        let w = World::new(Platform::Unifi);
+        let w = World::new();
         std::fs::create_dir_all(w.real(format!("{VOL}/.srv"))).unwrap();
         w.sys.st.borrow_mut().mountinfo = MOUNTINFO.into();
         w.write_edge_json(Some(&format!("{VOL}/.srv/picket")));
@@ -1032,7 +1011,7 @@ mod ssd {
         assert!(!w.unit_text(EDGE).unwrap().contains(".srv"));
 
         // 2. Symlinked `/srv -> /volume/<uuid>/.srv` with `ssd_dir = "/srv/picket"`.
-        let w = World::new(Platform::Unifi);
+        let w = World::new();
         std::fs::create_dir_all(w.real(format!("{VOL}/.srv"))).unwrap();
         std::os::unix::fs::symlink(format!("{VOL}/.srv"), w.real("/srv")).unwrap();
         w.sys.st.borrow_mut().mountinfo = MOUNTINFO.into();
@@ -1047,7 +1026,7 @@ mod ssd {
         assert!(!w.unit_text(EDGE).unwrap().contains("ReadWritePaths=-/srv"));
 
         // 3. Symlinked `/srv` when the SSD isn't mounted (dangling link): warns & skips SSD prep.
-        let w = World::new(Platform::Unifi);
+        let w = World::new();
         std::os::unix::fs::symlink(format!("{VOL}/.srv"), w.real("/srv")).unwrap();
         w.sys.st.borrow_mut().mountinfo = "\
 22 1 179:2 / / rw,relatime shared:1 - ext4 /dev/root rw
@@ -1072,7 +1051,7 @@ mod ssd {
         // 4. Symlinked `/srv` escaping into a root-owned directory is refused and emits NO
         // `ReadWritePaths` for either `/data` or `/srv` (preventing systemd from following `/srv`
         // into a root-owned path under `ProtectSystem=strict`).
-        let w = World::new(Platform::Unifi);
+        let w = World::new();
         std::fs::create_dir_all(w.real("/data/picket/helper")).unwrap();
         std::os::unix::fs::symlink("/data/picket/helper", w.real("/srv")).unwrap();
         w.sys.st.borrow_mut().mountinfo = MOUNTINFO.into();
@@ -1090,7 +1069,7 @@ mod ssd {
         assert!(!w.units()[EDGE].contains("ReadWritePaths=-/srv"));
 
         // 5. Even a dangling `/srv` pointing into a root-owned directory emits NO `ReadWritePaths=-/srv`.
-        let w = World::new(Platform::Unifi);
+        let w = World::new();
         std::os::unix::fs::symlink("/etc/systemd/system/missing", w.real("/srv")).unwrap();
         w.sys.st.borrow_mut().mountinfo = MOUNTINFO.into();
         w.write_edge_json(Some("/srv/picket"));
@@ -1099,34 +1078,9 @@ mod ssd {
         assert!(!unit.contains("ReadWritePaths=-/srv"), "{unit}");
         assert!(!w.units()[EDGE].contains("ReadWritePaths=-/srv"));
 
-        // 6. A separate non-root mount whose mount point itself overlaps a root-owned directory
-        // (e.g. Debian `/opt` containing both `/opt/picket` and `/opt/ssd/picket`) is refused and
-        // never emits `ReadWritePaths=-/opt` or `ReadWritePaths=-/opt/ssd`.
-        let w = World::new(Platform::Debian);
-        std::fs::create_dir_all(w.real("/opt/ssd")).unwrap();
-        w.sys.st.borrow_mut().mountinfo = "\
-22 1 8:1 / / rw - ext4 /dev/sda1 rw
-30 22 8:2 / /var/lib/picket rw - ext4 /dev/sda2 rw
-40 22 8:3 / /opt rw - ext4 /dev/sda3 rw
-"
-        .into();
-        w.write_edge_json(Some("/opt/ssd/picket"));
-        let rep = w.install("1.4.0", false).unwrap();
-        assert!(
-            rep.warnings
-                .iter()
-                .any(|x| x.contains("not safe for ReadWritePaths") && x.contains("overlaps /opt/picket")),
-            "{:?}",
-            rep.warnings
-        );
-        assert!(!w.exists("/opt/ssd/picket"));
-        let unit = w.unit_text(EDGE).unwrap();
-        assert!(!unit.contains("ReadWritePaths=-/opt"), "{unit}");
-        assert!(!w.units()[EDGE].contains("ReadWritePaths=-/opt"));
-
         // 7. Symlinked `/srv` pointing onto `data_dir`'s filesystem (`/data/other`) emits NO
         // `ReadWritePaths=-/srv`.
-        let w = World::new(Platform::Unifi);
+        let w = World::new();
         std::fs::create_dir_all(w.real("/data/other")).unwrap();
         std::os::unix::fs::symlink("/data/other", w.real("/srv")).unwrap();
         w.sys.st.borrow_mut().mountinfo = MOUNTINFO.into();
@@ -1144,34 +1098,20 @@ mod ssd {
         assert!(!w.units()[EDGE].contains("ReadWritePaths=-/srv"));
 
         // 8. Unmounted symlinked `/srv` resolving to `/` or an ancestor of root-owned paths
-        // (`/etc`, Debian `/opt`, or `/missing/../link_to_etc`) must NOT fall back to
+        // (`/etc`, or `/missing/../link_to_etc`) must NOT fall back to
         // `ReadWritePaths=-/srv` (systemd follows symlinks in `ReadWritePaths=`).
         let unmounted_unifi = "\
 22 1 179:2 / / rw - ext4 /dev/root rw
 30 22 179:5 / /data rw - ext4 /dev/mmcblk0p5 rw
 ";
-        let unmounted_debian = "\
-22 1 8:1 / / rw - ext4 /dev/sda1 rw
-30 22 8:2 / /var/lib/picket rw - ext4 /dev/sda2 rw
-";
-        for (platform, mountinfo, target, ssd_dir) in [
-            (Platform::Unifi, unmounted_unifi, "/etc", "/srv/picket"),
-            (Platform::Unifi, unmounted_unifi, "/", "/srv/picket"),
-            (Platform::Debian, unmounted_debian, "/opt", "/srv/foo"),
-            (
-                Platform::Unifi,
-                unmounted_unifi,
-                "/missing/../etc_link",
-                "/srv/picket",
-            ),
-        ] {
-            let w = World::new(platform);
+        for target in ["/etc", "/", "/missing/../etc_link"] {
+            let w = World::new();
             if target.contains("etc_link") {
                 std::os::unix::fs::symlink("/etc", w.real("/etc_link")).unwrap();
             }
             std::os::unix::fs::symlink(target, w.real("/srv")).unwrap();
-            w.sys.st.borrow_mut().mountinfo = mountinfo.into();
-            w.write_edge_json(Some(ssd_dir));
+            w.sys.st.borrow_mut().mountinfo = unmounted_unifi.into();
+            w.write_edge_json(Some("/srv/picket"));
             let _rep = w.install("1.4.0", false).unwrap();
             let unit = w.unit_text(EDGE).unwrap();
             assert!(!unit.contains("ReadWritePaths=-/srv"), "{target}: {unit}");
@@ -1197,7 +1137,7 @@ mod ssd {
         // 1. Swapping an intermediate directory `a` with a symlink to `/etc` right after
         // validation cannot redirect preparation to `/etc/systemd/system/picket`: `ssd()` operates
         // on the retained directory handle, never reopening by pathname.
-        let w = World::new(Platform::Unifi);
+        let w = World::new();
         let orig_a = w.real(format!("{VOL}/user/a"));
         let moved_a = w.real(format!("{VOL}/user/a.orig"));
         std::fs::create_dir_all(w.real(format!("{VOL}/user/a/systemd/system"))).unwrap();
@@ -1221,7 +1161,7 @@ mod ssd {
         );
 
         // 2. Unmount between opening the parent and checking mountinfo refuses without writing.
-        let w = World::new(Platform::Unifi);
+        let w = World::new();
         std::fs::create_dir_all(w.real(format!("{VOL}/.srv"))).unwrap();
         w.sys.st.borrow_mut().mountinfo = MOUNTINFO.into();
         w.write_edge_json(Some(&format!("{VOL}/.srv/picket")));
@@ -1244,7 +1184,7 @@ mod ssd {
 
         // 3. Parent opened on rootfs (mount id 22) while mountinfo claims SSD (mount id 40)
         // (unmounted at open, remounted before mountinfo) is caught by the opened handle's mount ID.
-        let w = World::new(Platform::Unifi);
+        let w = World::new();
         std::fs::create_dir_all(w.real(format!("{VOL}/.srv"))).unwrap();
         w.sys.st.borrow_mut().mountinfo = MOUNTINFO.into();
         w.sys.set_mount_id(&format!("{VOL}/.srv"), 22);
@@ -1266,7 +1206,7 @@ mod ssd {
             ((880, 880), "is on mount 30 instead of"),
             ((0, 0), "owned by uid 0"),
         ] {
-            let w = World::new(Platform::Unifi);
+            let w = World::new();
             std::fs::create_dir_all(w.real(format!("{VOL}/.srv/picket"))).unwrap();
             w.sys.st.borrow_mut().mountinfo = MOUNTINFO.into();
             w.sys.set_owner(&format!("{VOL}/.srv/picket"), owner.0, owner.1);
@@ -1298,7 +1238,7 @@ mod ssd {
 40 22 259:1 / /volume/00000000-0000-4000-8000-00000000000a rw,relatime shared:9 - ext4 /dev/md3 rw
 41 22 259:2 / /volume/00000000-0000-4000-8000-00000000000b rw,relatime shared:10 - ext4 /dev/md4 rw
 ";
-        let w = World::new(Platform::Unifi);
+        let w = World::new();
         std::fs::create_dir_all(w.real(format!("{VOL_A}/.srv"))).unwrap();
         std::fs::create_dir_all(w.real(format!("{VOL_B}/.srv"))).unwrap();
         std::os::unix::fs::symlink(format!("{VOL_A}/.srv"), w.real("/srv")).unwrap();
@@ -1321,7 +1261,7 @@ mod ssd {
         // the resolved `data_dir` sits on a separate mount: `install` reaches `ssd()` and emits
         // the resolved-data overlap warning without preparing the SSD, and neither `install` nor
         // `units` emits `ReadWritePaths=-{VOL}`.
-        let w = World::new(Platform::Unifi);
+        let w = World::new();
         std::fs::create_dir_all(w.real(format!("{VOL}/.srv/picket/var"))).unwrap();
         w.sys.set_owner("/state-link/var", 880, 880);
         std::os::unix::fs::symlink(
@@ -1357,7 +1297,7 @@ mod ssd {
 
         // 7. An overmount at `VOL` (id 50) hiding an older mount (id 40) and its child mount at
         // `VOL/.srv` (id 41) still validates and prepares on the visible overmount (id 50).
-        let w = World::new(Platform::Unifi);
+        let w = World::new();
         std::fs::create_dir_all(w.real(format!("{VOL}/.srv"))).unwrap();
         w.sys.st.borrow_mut().mountinfo = format!(
             "22 1 179:2 / / rw - ext4 /dev/root rw\n\
@@ -1378,7 +1318,7 @@ mod ssd {
 
         // 8. An unreadable mount table is treated as `Forbidden`, never falling back to
         // `ReadWritePaths=-<parent>` (since filesystem separation from `data_dir` can't be verified).
-        let w = World::new(Platform::Unifi);
+        let w = World::new();
         std::fs::create_dir_all(w.real(format!("{VOL}/.srv"))).unwrap();
         w.sys.st.borrow_mut().fail_mountinfo = true;
         w.write_edge_json(Some(&format!("{VOL}/.srv/picket")));
@@ -1402,7 +1342,7 @@ mod ssd {
         // unreadable mount table cannot stall update recovery.
         let s = crate::platform::load_settings(
             &w.root,
-            &crate::platform::Layout::for_platform(Platform::Unifi),
+            &crate::platform::LAYOUT,
             &w.sys,
             crate::platform::Purpose::Update,
         )
@@ -1418,7 +1358,7 @@ mod ssd {
 30 22 179:5 / /data rw - ext4 /dev/mmcblk0p5 rw
 31 22 0:25 / /run rw - tmpfs tmpfs rw
 ";
-        let w = World::new(Platform::Unifi);
+        let w = World::new();
         std::fs::create_dir_all(w.real("/run/media/ssd")).unwrap();
         w.sys.st.borrow_mut().mountinfo = tmpfs_mounts.into();
         w.write_edge_json(Some("/run/media/ssd/picket"));
@@ -1432,7 +1372,7 @@ mod ssd {
         assert!(!w.unit_text(EDGE).unwrap().contains("ReadWritePaths=-/run\n"));
         assert!(!w.units()[EDGE].contains("ReadWritePaths=-/run\n"));
 
-        let w = World::new(Platform::Unifi);
+        let w = World::new();
         std::fs::create_dir_all(w.real("/run")).unwrap();
         w.sys.st.borrow_mut().mountinfo = tmpfs_mounts.into();
         w.write_edge_json(Some("/run/picket"));
@@ -1453,7 +1393,7 @@ mod ssd {
 /// (edge-unifi.md §2: a re-run repairs an install; step 6; README §2 Restarts).
 #[test]
 fn a_rerun_makes_the_restarts_an_interrupted_install_owed() {
-    let w = World::new(Platform::Unifi);
+    let w = World::new();
     w.install("1.4.0", false).unwrap();
     w.sys.fail("systemctl restart picket-edge.service", 1);
     assert!(w.install("1.5.0", false).is_err());
@@ -1504,7 +1444,7 @@ fn a_rerun_makes_the_restarts_an_interrupted_install_owed() {
 /// and 6).
 #[test]
 fn a_rerun_reloads_and_restarts_units_an_interrupted_install_wrote() {
-    let w = World::new(Platform::Unifi);
+    let w = World::new();
     w.install("1.4.0", false).unwrap();
     let edge = w.unit_text(EDGE).unwrap();
     // An edit an admin loaded.
@@ -1537,14 +1477,13 @@ fn a_source_directory_others_can_change_is_refused() {
             &w.root,
             &w.sys,
             &crate::install::InstallOptions {
-                platform: None,
                 force: false,
                 src_dir: src.to_path_buf(),
                 version: "1.4.0".into(),
             },
         )
     };
-    let w = World::new(Platform::Unifi);
+    let w = World::new();
     // The fake keeps owners by path; install checks the resolved one.
     let parent = std::fs::canonicalize(w.src.path()).unwrap();
     let src = parent.join("picket-edge-1.4.0");
@@ -1687,7 +1626,7 @@ mod auto_ssd {
 
     /// A gateway with `/srv -> <vol>/.srv/` and this mount table.
     fn world(vol: &str, mountinfo: &str) -> World {
-        let w = World::new(Platform::Unifi);
+        let w = World::new();
         link_srv(&w, vol, mountinfo);
         w
     }
@@ -1752,7 +1691,7 @@ mod auto_ssd {
 
     #[test]
     fn a_gateway_without_a_usable_drive_is_quiet() {
-        assert_no_ssd(&World::new(Platform::Unifi), "/srv missing");
+        assert_no_ssd(&World::new(), "/srv missing");
 
         let w = world(VOL, NO_DRIVE);
         std::fs::remove_dir_all(w.real("/volume")).unwrap();
@@ -1777,20 +1716,12 @@ mod auto_ssd {
             assert_no_ssd(&w, vol);
             assert!(!w.exists(format!("{vol}/.srv/picket")), "{vol}");
         }
-
-        // Debian finds nothing on its own.
-        let w = World::new(Platform::Debian);
-        link_srv(&w, VOL, &mounted(VOL, "ext4", "/dev/md3"));
-        w.install("1.4.0", false).unwrap();
-        assert!(!w.exists(format!("{VOL}/.srv/picket")));
-        assert!(!w.exists("/var/lib/picket/ssd-id"));
-        assert_eq!(granted(&w), None);
     }
 
     /// Only `install` picks up a drive: `units`, which an automatic update runs, doesn't.
     #[test]
     fn a_drive_added_later_waits_for_install() {
-        let w = World::new(Platform::Unifi);
+        let w = World::new();
         w.install("1.4.0", false).unwrap();
         link_srv(&w, VOL, &mounted(VOL, "ext4", "/dev/md3"));
         w.sys.st.borrow_mut().fail_mountinfo = true;

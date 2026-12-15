@@ -448,7 +448,8 @@ sign_in "https://127.0.0.1:8443" "{pw_file}"
                 '*/tools/workload) mkdir -p "$CARGO_TARGET_DIR/release"\n'
                 '  cp "$FAKE_LOAD" "$CARGO_TARGET_DIR/release/picket-workload" ;;\n'
                 f'*) mkdir -p "$CARGO_TARGET_DIR/{arch}-unknown-linux-gnu/release"\n'
-                f'  echo "$RUSTFLAGS" > "$CARGO_TARGET_DIR/{arch}-unknown-linux-gnu/release/picket-edge" ;;\n'
+                f'  cd "$CARGO_TARGET_DIR/{arch}-unknown-linux-gnu/release"\n'
+                '  echo "$RUSTFLAGS" | tee picket-edge > picket-test-edge ;;\n'
                 "esac",
             ),
             (self.root / "load", 'echo counters > "$LLVM_PROFILE_FILE"'),
@@ -474,6 +475,7 @@ sign_in "https://127.0.0.1:8443" "{pw_file}"
             )
             self.assertEqual(res.returncode == 0, passes, res.stderr)
             self.assertEqual(built.exists(), passes)
+            self.assertEqual((target / "release" / "picket-test-edge").exists(), passes)
             self.assertEqual(sorted(p.name for p in target.iterdir()), ["pgo", "release"])
             self.assertTrue((target / "pgo" / "kept").exists())
         self.assertRegex(built.read_text(encoding="utf-8"), "^-Ccaller -Cprofile-use=")
@@ -481,7 +483,11 @@ sign_in "https://127.0.0.1:8443" "{pw_file}"
     def test_profile_must_be_of_this_build_and_recorded_under_load(self) -> None:
         profile = self.root / "profile.txt"
         symbols = self.root / "symbols.txt"
-        symbols.write_text("0001 T _RNvCsAb1_11picket_edge4main\n", encoding="utf-8")
+        # The library, which the profile has, and the binary's own crate, which it hasn't.
+        symbols.write_text(
+            "0001 T _RNvNtCsAb1_11picket_edge3dns5serve\n0002 T _RNvCsBb2_11picket_edge4main\n",
+            encoding="utf-8",
+        )
         for crate, count, error in (
             ("CsAb1", 419270448, None),
             ("CsZz9", 419270448, "the profile is of another build"),

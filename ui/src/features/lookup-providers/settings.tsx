@@ -402,8 +402,8 @@ export function LookupConnection({ api, module }: { api: LookupForm; module?: Lo
 /**
  * An HTTP provider's two routes (#66), each with where its value comes from: its own proxy for
  * its requests (the proxy resolves the destination's name), and, when direct, the upstream group
- * its names resolve through (inherited: core's resolver on core, the default profile's group on
- * an edge), and so that group's route. The two are independent.
+ * its names resolve through (inherited: core's resolver on core; on an edge its Cloudflare group,
+ * else its first), and so that group's route. The two are independent.
  */
 function LookupRoutes({ api, live }: Readonly<{ api: LookupForm; live: boolean }>) {
   const proxy = typeof api.v.proxy === "string" ? api.v.proxy : null;
@@ -433,7 +433,7 @@ function LookupRoutes({ api, live }: Readonly<{ api: LookupForm; live: boolean }
           label={LOOKUP_LABELS.dns_group ?? "Names resolve through"}
           help={
             group === null
-              ? "Inherited: core's resolver on core, the default profile's group on an edge. Choose a group to resolve the provider's names through it everywhere, and through its route."
+              ? "Inherited: core's resolver on core; on an edge its Cloudflare group, else its first group. Choose a group to resolve the provider's names through it everywhere, and through its route."
               : "Its names resolve through this group, on core and on edges, and through the group's route. Clear it to inherit again."
           }
           purpose="The provider's host names resolve through this group's upstreams, on core and on every edge that runs it, through the group's route. Groups of encrypted upstreams are offered."
@@ -441,7 +441,7 @@ function LookupRoutes({ api, live }: Readonly<{ api: LookupForm; live: boolean }
           value={group}
           onChange={(id) => (id === null ? api.reset("dns_group") : api.set("dns_group", id))}
           problem={encryptedGroupProblem}
-          noneLabel="Inherited (core's resolver, the default profile's group on an edge)"
+          noneLabel="Inherited (core's resolver, an edge's Cloudflare or first group)"
         >
           {(g) => (
             <div className="flex flex-wrap items-center gap-x-3 gap-y-2">

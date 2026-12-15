@@ -10,7 +10,7 @@ use picket_api::helper::{ApplyRequest, ApplyResponse, IfName, InterfaceMode, Red
 use picket_edge_helper::engine::Engine;
 use picket_edge_helper::fake::FakeBackend;
 use picket_edge_helper::iptables::exec::parse_ip_addr_json;
-use picket_edge_helper::iptables::{Family, Platform, TableName};
+use picket_edge_helper::iptables::{Family, TableName};
 use picket_edge_helper::shared::{Mailbox, Pending, Shared};
 
 pub fn fx(name: &str) -> String {
@@ -26,22 +26,22 @@ pub struct Env {
 }
 
 /// A fake gateway with these filter tables, after start-up step 1.
-pub fn env(platform: Platform, f4: &str, f6: &str) -> Env {
-    env_with(platform, f4, f6, "ip-addr.json")
+pub fn env(f4: &str, f6: &str) -> Env {
+    env_with(f4, f6, "ip-addr.json")
 }
 
 /// The second rendering of the UniFi layouts (`fixtures/unifi/id-tags/`): the same layout in
 /// iptables and ip6tables, and that gateway's addresses.
 pub fn ids(f: &str) -> Env {
     let f = format!("id-tags/{f}");
-    env_with(Platform::Unifi, &f, &f, "id-tags/ip-addr.json")
+    env_with(&f, &f, "id-tags/ip-addr.json")
 }
 
 /// UCG-Fiber 6.0.19 layouts reconstructed from issue #254 excerpts (`fixtures/unifi/ucgf-6.0.19/`).
 pub fn ucgf(f4: &str, f6: &str) -> Env {
     let f4 = format!("ucgf-6.0.19/{f4}");
     let f6 = format!("ucgf-6.0.19/{f6}");
-    env_with(Platform::Unifi, &f4, &f6, "ucgf-6.0.19/ip-addr.json")
+    env_with(&f4, &f6, "ucgf-6.0.19/ip-addr.json")
 }
 
 /// Loads a minimal `ipset save` fixture (`create <name> hash:net family inet|inet6 ...` /
@@ -117,20 +117,20 @@ pub fn load_ipset_save(b: &FakeBackend, text: &str) {
     }
 }
 
-fn env_with(platform: Platform, f4: &str, f6: &str, addrs: &str) -> Env {
+fn env_with(f4: &str, f6: &str, addrs: &str) -> Env {
     let b = Arc::new(FakeBackend::new());
     b.set_table(Family::V4, TableName::Filter, &fx(f4));
     b.set_table(Family::V6, TableName::Filter, &fx(f6));
     b.st().addrs = parse_ip_addr_json(fx(addrs).as_bytes()).unwrap();
     let shared = Shared::new();
     let events = shared.subscribe();
-    let mut e = Engine::new(b.clone(), shared.clone(), platform);
+    let mut e = Engine::new(b.clone(), shared.clone());
     e.startup();
     Env { b, shared, e, events }
 }
 
 pub fn unifi(f4: &str) -> Env {
-    env(Platform::Unifi, f4, "filter6-block-all-reject.rules")
+    env(f4, "filter6-block-all-reject.rules")
 }
 
 pub fn ifs(list: &[(&str, FwMode)]) -> Vec<InterfaceMode> {

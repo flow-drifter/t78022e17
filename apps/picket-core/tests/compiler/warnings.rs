@@ -107,7 +107,7 @@ async fn the_overlay_budget_holds_for_an_edge_added_later() {
             name: "e1".into(),
             key: e.fingerprint.clone(),
             settings: picket_core::config::model::EdgeSettings {
-                overlay_budget_mib: Some(1),
+                overlay_budget_mib: 1,
                 ..Default::default()
             },
             ..Default::default()

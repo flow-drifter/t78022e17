@@ -13,7 +13,6 @@
 
 use std::path::Path;
 
-use picket_edge_update::platform::Platform;
 use picket_edge_update::system::{RealSystem, System};
 use picket_edge_update::units::{HELPER, UPDATE_PATH, UPDATE_SERVICE, parse_units_output};
 
@@ -21,18 +20,11 @@ use picket_edge_update::units::{HELPER, UPDATE_PATH, UPDATE_SERVICE, parse_units
 fn units_from_the_real_binary_pass_the_updaters_check() {
     let exe = Path::new(env!("CARGO_BIN_EXE_picket-edge-update"));
     let sys = RealSystem::default();
-    for platform in [Platform::Unifi, Platform::Debian] {
-        let out = sys.run_units(exe, platform).expect("units ran");
-        let units = parse_units_output(&out).expect("units accepted");
-        assert!(units.contains_key(UPDATE_PATH));
-        let exec = format!("picket-edge-update --platform {} --data-dir ", platform.as_str());
-        assert!(units[UPDATE_SERVICE].contains(&exec), "{platform:?}");
-        let helper_exec = format!(
-            "picket-edge-helper run --platform {} --state-dir ",
-            platform.as_str()
-        );
-        assert!(units[HELPER].contains(&helper_exec), "{platform:?}");
-    }
+    let out = sys.run_units(exe).expect("units ran");
+    let units = parse_units_output(&out).expect("units accepted");
+    assert!(units.contains_key(UPDATE_PATH));
+    assert!(units[UPDATE_SERVICE].contains("picket-edge-update --data-dir "));
+    assert!(units[HELPER].contains("picket-edge-helper run --state-dir "));
 }
 
 #[test]

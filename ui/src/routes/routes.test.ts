@@ -48,19 +48,12 @@ describe("links", () => {
 describe("old addresses", () => {
   it.each([
     ["/query-log", "/queries"],
-    ["/clients", "/devices"],
   ])("%s goes to %s", async (from, to) => {
     const r = createAppRouter(makeQueryClient({ retry: false }), createMemoryHistory({ initialEntries: [from] }));
     await r.load();
     expect(r.state.location.pathname).toBe(to);
   });
 
-  it("keeps a client's page for any name, also one that reads like a page", async () => {
-    const r = createAppRouter(makeQueryClient({ retry: false }), createMemoryHistory({ initialEntries: ["/clients/profile"] }));
-    await r.load();
-    expect(r.state.location.pathname).toBe("/clients/profile");
-    expect(r.state.matches.at(-1)?.routeId).toBe("/clients/$clientName");
-  });
 });
 
 describe("the sidebar", () => {
@@ -99,9 +92,6 @@ describe("the sidebar", () => {
     expect(navItemFor("/")).toBe("/");
     expect(navItemFor("/queries")).toBe("/queries");
     expect(navItemFor("/devices/02:aa:bb:cc:dd:01")).toBe("/client-devices");
-    // A client entry and its create page are reached from Devices.
-    expect(navItemFor("/clients/tablet")).toBe("/client-devices");
-    expect(navItemFor("/new/client")).toBe("/client-devices");
     expect(navItemFor("/new/profile")).toBe("/profiles");
     // A profile's devices are a page of the profile.
     expect(navItemFor("/profiles/p1/devices")).toBe("/profiles");

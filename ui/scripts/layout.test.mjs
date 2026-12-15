@@ -72,14 +72,11 @@ async function checkFieldRows(surface, expected, width, state) {
 }
 
 test("side-by-side fields align their labels and controls and stack on phones", async t => {
-  // Query preview is available on standalone edges only.
-  const devices = await (await fetch(new URL("/api/ui/v1/devices", baseURL))).json();
-  const printer = devices.items.find(d => d.client === "office-printers");
   const forms = [
     { path: "/sqs-queues", button: "New queue", name: "New SQS queue", pairs: [["Name", "ID"]] },
     { path: "/proxies", button: "New proxy", name: "New proxy", pairs: [["Name", "ID"], ["Protocol", "Proxy address"]] },
     { path: "/new/upstream", name: "New upstream", pairs: [["IP address", "Port"]] },
-    { path: "/devices/" + encodeURIComponent(printer.key), button: "Preview a query", name: "Preview a query", pairs: [["Edge", "Device"], ["Source address", "Name"], ["Query type", "Compare with"]] },
+    { path: "/devices/10.0.20.5", button: "Preview a query", name: "Preview a query", pairs: [["Edge", "Device"], ["Source address", "Name"], ["Query type", "Compare with"]] },
   ];
   for (const width of [1440, 640, 390]) {
     const page = await browser.newPage({ baseURL, isMobile: width === 390, viewport: { width, height: 900 } });
@@ -164,9 +161,8 @@ test("registered pages and their linked tabs share the desktop shell gutters and
   const detailPages = {
     "/alerts/$alertId": "/alerts/102",
     "/bundles/$bundleId": "/bundles/block-common",
-    "/clients/$clientName": "/clients/emma-tablet",
     "/client-devices/$edgeId/$mac": "/client-devices/e-home/02:00:00:00:00:14",
-    "/devices/$deviceKey": "/devices/emma-tablet",
+    "/devices/$deviceKey": "/devices/3c:22:fb:10:20:30",
     "/edges/$edgeId": "/edges/e-home",
     "/feed-providers/$providerId": "/feed-providers/hagezi",
     "/feeds/$feedId": "/feeds/manual-block",
@@ -319,7 +315,7 @@ test("dense tables fit on either side of the sidebar breakpoint and expose their
 // scrollbars in headless Chromium still reserves a classic scrollbar gutter.
 test("the profile selector, its popup and row actions stay within a phone viewport", async () => {
   const page = await browser.newPage({ baseURL, isMobile: true, viewport: { width: 320, height: 720 } });
-  await open(page, "/new/client");
+  await open(page, "/check");
   const select = page.getByRole("combobox", { name: "Profile", exact: true });
   const trigger = await select.boundingBox();
   const value = await select.locator("[data-slot=select-value]").boundingBox();
@@ -602,7 +598,7 @@ test("desktop object links, numeric columns and primary actions use the same pre
     assert.equal((await action.boundingBox()).height, 36, name);
   }
   for (const [path, title] of [
-    ["/devices/emma-tablet", "Decisions over time"],
+    ["/devices/3c:22:fb:10:20:30", "Decisions over time"],
     ["/profiles/default/trials/block-social-trial", "Would have blocked over time"],
   ]) {
     await open(page, path);
@@ -805,7 +801,7 @@ test("scrollbar changes and overlays preserve the background on long and short p
   await toggleOverlay(page, page.getByRole("button", { name: "Theme" }), page.getByRole("menu"));
 
   await page.setViewportSize({ width: 1150, height: 1600 });
-  await open(page, "/new/client");
+  await open(page, "/check");
   const profile = page.getByRole("combobox", { name: "Profile", exact: true });
   await profile.waitFor();
   assert.ok(await page.evaluate(() => document.documentElement.scrollHeight <= innerHeight));
@@ -869,9 +865,9 @@ test("UniFi demo shows the moved console at its current port and keeps the earli
   await page.getByText(/Office switch · Port 5 · Living room/).filter({ visible: true }).first().waitFor();
   const activity = page.getByRole("link", { name: "Activity and temporary allows" });
   await activity.waitFor();
-  assert.equal(await activity.getAttribute("href"), "/devices/kids-console");
+  assert.equal(await activity.getAttribute("href"), "/devices/7c:bb:8a:44:55:66");
   const { items } = await (await page.request.get("/api/ui/v1/alerts")).json();
-  const replay = items.find(a => a.kind === "category_answered" && a.details.device === "kids-console");
+  const replay = items.find(a => a.kind === "category_answered" && a.details.device === "7c:bb:8a:44:55:66");
   await open(page, "/alerts/" + replay.id);
   const context = page.getByRole("region", { name: "Device at the first matching query" });
   await context.getByText(/Port 7 · Office desk/).first().waitFor();

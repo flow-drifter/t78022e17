@@ -10,7 +10,7 @@ use anyhow::{Context, Result, ensure};
 use clap::Parser;
 use minisign::{PublicKey, SignatureBox};
 use picket_api::VERSION;
-use picket_edge_update::platform::{Layout, Platform, Settings};
+use picket_edge_update::platform::{LAYOUT, Settings};
 use picket_edge_update::{release, snapshot, units, update};
 
 #[derive(Parser)]
@@ -43,14 +43,8 @@ fn signed(src: &Path, dest: &Path, key: &PublicKey, comment: &str) -> Result<()>
 }
 
 fn fixtures(out: &Path) -> Result<()> {
-    for platform in [Platform::Debian, Platform::Unifi] {
-        let layout = Layout::for_platform(platform);
-        let data = units::units_output(&layout, &Settings::defaults(&layout));
-        fs::write(
-            out.join(format!("units-{}.json", platform.as_str())),
-            serde_json::to_vec(&data)?,
-        )?;
-    }
+    let data = units::units_output(&Settings::defaults(&LAYOUT));
+    fs::write(out.join("units.json"), serde_json::to_vec(&data)?)?;
     let result_id = "0123456789abcdef".to_owned();
     let ready = update::StateReady {
         result_id: result_id.clone(),
@@ -411,10 +405,7 @@ mod tests {
         let ready = update::parse_ready_version(&fs::read(out.join("ready.json"))?)
             .context("missing ready version")?;
         assert_eq!(ready.ready_version, VERSION);
-        for platform in ["debian", "unifi"] {
-            let bytes = fs::read(out.join(format!("units-{platform}.json")))?;
-            assert!(units::parse_units_output(&bytes).is_ok());
-        }
+        assert!(units::parse_units_output(&fs::read(out.join("units.json"))?).is_ok());
         Ok(())
     }
 }

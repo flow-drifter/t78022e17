@@ -35,7 +35,7 @@ use crate::conditions::Conditions;
 use crate::fsutil;
 use crate::logs::Class;
 use crate::logs::spool::{Loc, SpoolDirs, SpoolEnv, SsdSpace};
-use crate::paths::{DataLayout, HostPlatform, SsdLayout};
+use crate::paths::{DataLayout, SsdLayout};
 
 /// How long after start the SSD may take to pass before hot bundle files go to an eMMC copy.
 pub const START_WINDOW: Duration = Duration::from_secs(600);
@@ -85,7 +85,7 @@ pub enum BundlesLocation {
     /// stay in memory only; cold page files and verdict sets wait.
     MemoryOnly,
     /// `<data_dir>/bundles`: the eMMC copy of hot parts during an SSD failure, or their only
-    /// place without `ssd_dir` (on Debian, cold parts too: `data_dir` counts as an SSD).
+    /// place without `ssd_dir`.
     DataDir(PathBuf),
 }
 
@@ -99,6 +99,9 @@ pub struct StorageTuning {
     pub start_window: Duration,
     /// Replaces the four checks when set.
     pub ssd_check: Option<SsdCheckFn>,
+    /// Without an SSD, keep cold page files and verdict sets in `data_dir` (a test host's, which
+    /// isn't a gateway's eMMC).
+    pub cold_in_data_dir: bool,
 }
 
 impl Default for StorageTuning {
@@ -106,6 +109,7 @@ impl Default for StorageTuning {
         Self {
             start_window: START_WINDOW,
             ssd_check: None,
+            cold_in_data_dir: false,
         }
     }
 }
@@ -551,7 +555,7 @@ pub fn count_bytes(roots: &[PathBuf]) -> u64 {
 
 /// The storage service: SSD state, locations, disk use.
 pub struct Storage {
-    pub platform: HostPlatform,
+    cold_in_data_dir: std::sync::atomic::AtomicBool,
     pub data: DataLayout,
     pub ssd: Option<SsdLayout>,
     checker: Option<SsdChecker>,
@@ -574,7 +578,6 @@ pub struct Storage {
 
 impl Storage {
     pub fn new(
-        platform: HostPlatform,
         data: DataLayout,
         ssd_dir: Option<PathBuf>,
         mounts: MountTables,
@@ -593,7 +596,7 @@ impl Storage {
             SsdState::NotConfigured
         };
         Arc::new(Self {
-            platform,
+            cold_in_data_dir: std::sync::atomic::AtomicBool::new(false),
             data,
             ssd,
             checker,
@@ -616,6 +619,7 @@ impl Storage {
     pub fn tune(&self, t: &StorageTuning) {
         *self.start_window.lock().unwrap_or_else(|p| p.into_inner()) = t.start_window;
         *self.check_override.lock().unwrap_or_else(|p| p.into_inner()) = t.ssd_check.clone();
+        self.cold_in_data_dir.store(t.cold_in_data_dir, Relaxed);
     }
 
     pub fn ssd_state(&self) -> SsdState {
@@ -673,22 +677,20 @@ impl Storage {
     }
 
     /// Where cold page files and verdict sets live, if anywhere usable now: the SSD while it
-    /// passes; `data_dir` on Debian without `ssd_dir` (taken to be an SSD, edge-unifi.md §9);
-    /// nowhere otherwise (cold lookups go unchecked, lookups skip verdict sets).
+    /// passes; nowhere otherwise (cold lookups go unchecked, lookups skip verdict sets).
     pub fn cold_root(&self) -> Option<PathBuf> {
         match (&self.ssd, self.ssd_state()) {
             (Some(s), SsdState::Passing) => Some(s.root.clone()),
             (Some(_), _) => None,
-            (None, _) if self.platform == HostPlatform::Debian => Some(self.data.root.clone()),
+            (None, _) if self.cold_in_data_dir.load(Relaxed) => Some(self.data.root.clone()),
             (None, _) => None,
         }
     }
 
-    /// True when this edge has somewhere to keep cold page files by its configuration: an SSD,
-    /// or Debian's `data_dir`. Without one, cold parts are never loaded, which is how such an
+    /// True when this edge has somewhere to keep cold page files by its configuration: an SSD. Without one, cold parts are never loaded, which is how such an
     /// edge runs and not a fault of its storage.
     pub fn cold_configured(&self) -> bool {
-        self.ssd.is_some() || self.platform == HostPlatform::Debian
+        self.ssd.is_some() || self.cold_in_data_dir.load(Relaxed)
     }
 
     /// Runs the checks now and publishes the result.
@@ -1387,7 +1389,6 @@ mod tests {
         let (p, _rx) = LogProducer::new("b".into(), Arc::default());
         let conds = Conditions::new(p);
         let s = Storage::new(
-            HostPlatform::Unifi,
             DataLayout::new(d.path().join("var")),
             Some(d.path().join("volume1/.picket")),
             MountTables {
@@ -1441,7 +1442,6 @@ mod tests {
         let (p, _rx) = LogProducer::new("b".into(), Arc::default());
         let storage = |ssd: Option<PathBuf>| {
             Storage::new(
-                HostPlatform::Unifi,
                 DataLayout::new(d.path().join("var")),
                 ssd,
                 MountTables {
@@ -1485,7 +1485,6 @@ mod tests {
         let (p, _rx) = LogProducer::new("b".into(), Arc::default());
         let conds = Conditions::new(p);
         let s = Storage::new(
-            HostPlatform::Unifi,
             DataLayout::new(d.path().join("var")),
             Some(d.path().join("volume1/.picket")),
             MountTables {
@@ -1503,13 +1502,17 @@ mod tests {
         assert_eq!(s.cold_root(), None);
         assert!(s.dirs().ssd.is_none());
         let deb = Storage::new(
-            HostPlatform::Debian,
             DataLayout::new(d.path().join("var")),
             None,
             MountTables::default(),
             conds,
             Clock::fixed(true),
         );
+        assert_eq!(deb.cold_root(), None);
+        deb.tune(&StorageTuning {
+            cold_in_data_dir: true,
+            ..Default::default()
+        });
         assert_eq!(deb.cold_root(), Some(d.path().join("var")));
         assert_eq!(
             deb.bundles_location(),
@@ -1522,7 +1525,6 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let (p, _rx) = LogProducer::new("b".into(), Arc::default());
         let s = Storage::new(
-            HostPlatform::Unifi,
             DataLayout::new(d.path().join("var")),
             Some(d.path().join("volume1/.picket")),
             MountTables::default(),
@@ -1554,7 +1556,6 @@ mod tests {
         std::fs::write(seg_dir.join(fsutil::tmp_name("8.jsonl.gz")), b"x").unwrap();
         let (p, _rx) = LogProducer::new("b".into(), Arc::default());
         let s = Storage::new(
-            HostPlatform::Unifi,
             DataLayout::new(d.path().join("var")),
             Some(ssd),
             MountTables::default(),
@@ -1585,7 +1586,6 @@ mod tests {
         let (p, _rx) = LogProducer::new("b".into(), Arc::default());
         let conds = Conditions::new(p);
         let s = Storage::new(
-            HostPlatform::Unifi,
             DataLayout::new(d.path().join("var")),
             Some(d.path().join("volume1/.picket")),
             MountTables::default(),
@@ -1638,7 +1638,6 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let storage = |ssd: Option<PathBuf>| {
             Storage::new(
-                HostPlatform::Unifi,
                 DataLayout::new(d.path().join("var")),
                 ssd,
                 MountTables::default(),
@@ -1668,7 +1667,6 @@ mod tests {
         let (p, _rx) = LogProducer::new("b".into(), Arc::default());
         let conds = Conditions::new(p);
         let s = Storage::new(
-            HostPlatform::Unifi,
             DataLayout::new(d.path()),
             None,
             MountTables::default(),

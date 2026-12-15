@@ -17,8 +17,8 @@
 //! - **Logging, `query_log: all`:** the log step builds the `q` record's fields (with a copy of
 //!   `versions`), its reason and preview, serializes its JSON line and enqueues it, synchronously
 //!   before `serve_with` returns. Its operations are the difference between a fixture with
-//!   `query_log: all` and the same fixture with `query_log: none`: at most [`LOG_FULL_CEILING`] (32) on these
-//!   fixtures, so at most 34 in all with the serving budget, and at most the measured
+//!   `query_log: all` and the same fixture with `query_log: none`: at most [`LOG_FULL_CEILING`] (36) on these
+//!   fixtures, so at most 38 in all with the serving budget, and at most the measured
 //!   per-fixture regression thresholds [`LOG_FULL_BLOCK`] and [`LOG_FULL_HIT`]. These are
 //!   baseline regression budgets for these fixtures, not a maximum for every configuration:
 //!   richer previews, longer names and larger bundle-version sets allocate more.
@@ -68,13 +68,14 @@ use picket_wire::{AnswerLimits, CacheValue, SentQuery};
 
 /// The most allocation operations the log step may add on the baseline fixtures (`query_log: all`
 /// over `query_log: none`).
-const LOG_FULL_CEILING: usize = 32;
+const LOG_FULL_CEILING: usize = 36;
 /// The log step's committed regression thresholds per fixture, measured with this metric
-/// (allocations plus reallocations) at 26 (block reply) and 28 (cache hit), with and without
-/// temporary allows, plus about 5 % rounded up. A change that needs more raises these in the same
+/// (allocations plus reallocations) at 31 (block reply) and 33 (cache hit), with and without
+/// temporary allows, plus about 5 % rounded up. Every record carries its device's MAC and key,
+/// its network and its assignment. A change that needs more raises these in the same
 /// commit, reviewed like code, within [`LOG_FULL_CEILING`].
-const LOG_FULL_BLOCK: usize = 28;
-const LOG_FULL_HIT: usize = 30;
+const LOG_FULL_BLOCK: usize = 33;
+const LOG_FULL_HIT: usize = 35;
 /// What the firewall step may add to a cache hit under `query_log: none`: the hook's boxed future.
 const FW_STEP: usize = 1;
 
@@ -85,7 +86,7 @@ async fn activate(edge: &Edge, log: &str, n: u8) {
 /// [`activate`] with `limits` (the config's `limits` object).
 async fn activate_with(edge: &Edge, log: &str, n: u8, limits: serde_json::Value, waterfall: bool) {
     let cfg: picket_api::edge_config::EdgeConfig = serde_json::from_value(serde_json::json!({
-        "default_profile": "default",
+        "unifi": {"controller": {"generation": picket_edge::testkit::GENERATION}},
         "profiles": {"default": {"upstream_group": "g", "block": ["block-common"], "query_log": log}},
         "upstreams": {"up1": {"protocol": "udp", "ip": "127.0.0.1", "port": 9}},
         "upstream_groups": {"g": {"upstreams": ["up1"]}},
@@ -109,6 +110,11 @@ async fn activate_with(edge: &Edge, log: &str, n: u8, limits: serde_json::Value,
             .activate(edge, &t)
             .await,
         Activation::Active
+    );
+    picket_edge::testkit::hold(
+        edge,
+        picket_edge::testkit::assignment("default", vec![]),
+        &t.config_version,
     );
     dnsh::set_bundles(
         edge,
@@ -218,11 +224,11 @@ fn set_hook(edge: &Edge, hook: Option<Arc<AcceptAll>>) {
     edge.dns.hooks.firewall.store(Arc::new(h));
 }
 
-/// A DNS allow for `device` (its address text) in `allows.json`, as the bypass API stores it.
+/// A DNS allow for `device` (its MAC) in `allows.json`, as the bypass API stores it.
 fn stored_dns_allow(id: &str, device: &str, target: &str) -> picket_edge::allows::StoredAllow {
     serde_json::from_value(serde_json::json!({
-        "allow_id": id, "kind": "dns", "device": device, "source_addr": device,
-        "target": target, "created_at": "2026-01-01T00:00:00.000000Z",
+        "allow_id": id, "kind": "dns", "device": device, "source_addr": "127.0.0.1",
+        "target": target, "profile": "default", "created_at": "2026-01-01T00:00:00.000000Z",
         "expires_at": "2099-01-01T00:00:00.000000Z",
     }))
     .unwrap()
@@ -256,7 +262,7 @@ fn warm_cache(edge: &Edge) {
 }
 
 fn inbound(msg: &[u8]) -> Inbound<'_> {
-    inbound_from(msg, SocketAddr::from(([192, 168, 1, 140], 53000)))
+    inbound_from(msg, SocketAddr::from(([127, 0, 0, 1], 53000)))
 }
 
 fn inbound_from(msg: &[u8], client: SocketAddr) -> Inbound<'_> {
@@ -307,30 +313,30 @@ fn least<P, R>(mut prep: impl FnMut() -> P, mut f: impl FnMut(P) -> R) -> usize 
 
 /// Starts an edge in process (no core) with its files under `dir`.
 async fn start_edge(dir: &std::path::Path) -> picket_edge::service::Running {
-    start_edge_with(dir, None).await
+    start_edge_with(dir, picket_edge::testkit::simulate).await
 }
 
-/// [`start_edge`] with the test's neighbour table (none: the kernel's).
+/// [`start_edge`] with the test's own network.
 async fn start_edge_with(
     dir: &std::path::Path,
-    neighbours: Option<Arc<picket_edge::neighbours::Neighbours>>,
+    network: impl FnOnce(&mut picket_edge::service::Tuning),
 ) -> picket_edge::service::Running {
     std::fs::create_dir_all(dir.join("dev")).unwrap();
     std::fs::write(dir.join("dev/edge.json"), br#"{"updates_enabled": false}"#).unwrap();
+    let mut t = picket_edge::service::Tuning {
+        clock: Some(picket_edge::clock::Clock::fixed(true)),
+        service: Some(false),
+        firmware_file: dir.join("none"),
+        ..Default::default()
+    };
+    network(&mut t);
     picket_edge::service::start(
         picket_edge::service::Options {
             config: Some(dir.join("dev/edge.json")),
             data_dir: Some(dir.join("dev/edge")),
             runtime_dir: dir.join("dev/run"),
         },
-        picket_edge::service::Tuning {
-            platform: Some(picket_edge::paths::HostPlatform::Debian),
-            clock: Some(picket_edge::clock::Clock::fixed(true)),
-            service: Some(false),
-            firmware_file: dir.join("none"),
-            neighbours,
-            ..Default::default()
-        },
+        t,
         |_| {},
     )
     .await
@@ -364,8 +370,8 @@ fn cache_hit_and_block_reply_budgets_on_the_real_serving_path() {
             warm_cache(&edge);
             if allows {
                 for (id, device, target) in [
-                    ("a1", "192.168.1.140", "allowed.example"),
-                    ("a2", "192.168.1.99", "x.ads.example.com"),
+                    ("a1", "02:00:00:00:00:01", "allowed.example"),
+                    ("a2", "02:00:00:00:00:02", "x.ads.example.com"),
                 ] {
                     edge.allows.upsert(stored_dns_allow(id, device, target)).unwrap();
                 }
@@ -607,12 +613,12 @@ fn waterfall_capture_cost() {
     });
 }
 
-/// An integrated edge's profile choice (#729) adds nothing to the serving budget: identity on
+/// The profile choice (#729) adds nothing to the serving budget: identity on
 /// the ingress link (a datagram's) or the route back (a stream's), the network, the assignment's
 /// matrix, `$client` and `$ctag`, on a block reply and a cache hit with `query_log: none`. The
 /// assignment is the one the last run stored, as a start without core applies it.
 #[test]
-fn integrated_choice_allocates_nothing_after_decoding() {
+fn the_profile_choice_allocates_nothing_after_decoding() {
     use picket_api::unifi::{Assignment, ClientAssignment, NetworkAssignment};
     const LAN: u32 = 10;
     let rt = tokio::runtime::Builder::new_current_thread()
@@ -657,12 +663,11 @@ fn integrated_choice_allocates_nothing_after_decoding() {
     .unwrap();
     rt.block_on(async {
         let nb = picket_edge::neighbours::Neighbours::new();
-        let running = start_edge_with(dir.path(), Some(Arc::clone(&nb))).await;
+        let running = start_edge_with(dir.path(), |t| t.neighbours = Some(Arc::clone(&nb))).await;
         let edge = Arc::clone(&running.edge);
         let profile =
             |block: &[&str]| serde_json::json!({"upstream_group": "g", "block": block, "query_log": "none"});
         let cfg: picket_api::edge_config::EdgeConfig = serde_json::from_value(serde_json::json!({
-            "default_profile": "home",
             "profiles": {"home": profile(&[]), "kids": profile(&["block-common"])},
             "upstreams": {"up1": {"protocol": "udp", "ip": "127.0.0.1", "port": 9}},
             "upstream_groups": {"g": {"upstreams": ["up1"]}},
@@ -731,7 +736,7 @@ fn integrated_choice_allocates_nothing_after_decoding() {
             let decode_hit = least(|| (), |_| picket_wire::check_query(&hit_msg).unwrap());
             let block = least(lend, |b| ask(&block_msg, b));
             let hit = least(lend, |b| ask(&hit_msg, b));
-            eprintln!("integrated, ingress {ingress:?}: block reply {block}, cache hit {hit}");
+            eprintln!("ingress {ingress:?}: block reply {block}, cache hit {hit}");
             assert_eq!(
                 block, decode_block,
                 "{ingress:?}: a block reply after decoding allocates nothing"

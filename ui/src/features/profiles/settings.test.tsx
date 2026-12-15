@@ -17,18 +17,6 @@ const section = (name: RegExp) => screen.getByRole("button", { name, expanded: f
 const PROFILES = ["config", "profiles"];
 
 describe("a profile's settings", () => {
-  it("saves standalone admitted sources as addresses, prefixes and MACs", async () => {
-    const user = userEvent.setup();
-    const { calls } = core([DEFAULT, VALIDATOR, { ...KIDS, admitted_sources: [] }]);
-    renderApp("/profiles/kids?tab=settings");
-    await user.click(await screen.findByRole("button", { name: /^Admitted sources/, expanded: false }, T));
-    expect(screen.getByText(/Only standalone edges use this list/)).toBeVisible();
-    const input = screen.getByLabelText("Admitted sources");
-    await user.type(input, "192.0.2.4{Enter}2001:db8::/64{Enter}02-00-00-00-00-AB{Enter}");
-    await user.click(screen.getByRole("button", { name: "Save profile" }));
-    await waitFor(() => expect(puts(calls)).toHaveLength(1), T);
-    expect(puts(calls)[0]?.body).toMatchObject({ admitted_sources: ["192.0.2.4", "2001:db8::/64", "02:00:00:00:00:ab"] });
-  });
 
   it("shows where each value comes from, and Reset writes the default back", async () => {
     const user = userEvent.setup();
@@ -601,23 +589,6 @@ describe("a profile's intent changed elsewhere (#71)", () => {
 });
 
 describe("deleting a profile", () => {
-  it("says what still names the profile instead of offering a delete core refuses", async () => {
-    core();
-    renderApp("/profiles/kids?tab=settings");
-    const panel = (await screen.findByRole("heading", { name: "Delete this profile" }, T)).closest("section")!;
-    await waitFor(() => expect(panel).toHaveTextContent("Core refuses to delete a profile that is still named."), T);
-    expect(within(panel).getByRole("link", { name: "tablet" })).toHaveAttribute("href", "/clients/tablet");
-    expect(within(panel).queryByRole("button", { name: /Delete profile/ })).toBeNull();
-  });
-
-  it("says that the default profile needs another default first", async () => {
-    core();
-    renderApp("/profiles/default?tab=settings");
-    const panel = (await screen.findByRole("heading", { name: "Delete this profile" }, T)).closest("section")!;
-    await waitFor(() => expect(panel).toHaveTextContent("It is the default profile"), T);
-    expect(within(panel).getByRole("link", { name: "Choose another default" })).toHaveAttribute("href", "/devices?tab=clients");
-  });
-
   it("deletes a profile nothing names, after saying what it does, and follows the change", async () => {
     const user = userEvent.setup();
     const c = core([DEFAULT, VALIDATOR, { ...KIDS, id: "spare", name: "Spare" }]);
@@ -625,7 +596,7 @@ describe("deleting a profile", () => {
     await user.click(await screen.findByRole("button", { name: /Delete profile/ }, T));
     const dialog = await screen.findByRole("alertdialog", { name: "Delete the profile Spare?" }, T);
     expect(dialog).toHaveTextContent("A device set up with this profile's DoH URL or DoT name is refused at that address afterwards");
-    expect(dialog).toHaveTextContent("No client entry assigns it and it is not the default profile.");
+    expect(dialog).toHaveTextContent("No assignment uses it.");
     await user.click(within(dialog).getByRole("button", { name: "Delete profile" }));
     await waitFor(() => expect(router.state.location.pathname).toBe("/profiles"), T);
     expect(mutations(c.calls).map((m) => `${m.method} ${m.path}`)).toEqual(["DELETE /profiles/spare"]);

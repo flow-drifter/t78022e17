@@ -71,7 +71,7 @@ async fn edge_with_overlay(c: &Core, name: &str, overlay_mib: u32) -> common::ed
             name: name.into(),
             key: e.fingerprint.clone(),
             settings: picket_core::config::model::EdgeSettings {
-                overlay_budget_mib: Some(overlay_mib),
+                overlay_budget_mib: overlay_mib,
                 ..Default::default()
             },
             ..Default::default()

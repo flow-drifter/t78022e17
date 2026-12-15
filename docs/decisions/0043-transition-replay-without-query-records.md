@@ -107,7 +107,7 @@ What the operator is told, in the choices' help (decision record 0002):
 
 - **Client identity.** A lookup `check` needs only a name, type and profile. Replay also
   needs the client address and enough identity to reproduce the original decision.
-  Standalone edges send the original device name. Integrated edges send the device key,
+  Edges send the device key,
   assignment revision and applied tags for `$client` and `$ctag`. They omit the duplicate
   MAC, display name and network. These fields serve internal replay only. See
   [what external services can receive](0042-checks-without-query-records.md#internal-processing-and-external-privacy).

@@ -239,12 +239,6 @@ export function protect(s: DemoState, method: string, path: string, seg: string[
   if (method === "DELETE") {
     if (s.unifi.bindings.some(b => b.profile === seg[1])) return { status: 409, body: { error: { code: "conflict", message: "The profile has UniFi assignments." } } };
     if (before.system) return { status: 409, body: { error: { code: "conflict", message: "a system profile cannot be deleted" } } };
-    // Core refuses a change that leaves a reference to nothing.
-    const named = [
-      ...(s.defaultProfile === seg[1] ? [{ field: "default_profile", code: "unknown_profile", message: `settings.default_profile names the profile ${seg[1]}, which does not exist` }] : []),
-      ...s.clients.filter((c) => c.profile === seg[1]).map((c) => ({ field: "profile", code: "unknown_profile", message: `the client ${c.name} names the profile ${seg[1]}, which does not exist` })),
-    ];
-    if (named.length > 0) return refused(named, seg[1]);
     s.profiles.splice(i, 1);
     intents(s, "profiles").delete(seg[1]);
     followTrials(p, seg[1], before.trial_bundles ?? [], [], now);

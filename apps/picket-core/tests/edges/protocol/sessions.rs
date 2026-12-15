@@ -53,19 +53,14 @@ async fn session_flow_changed_after_an_edit_and_one_session_per_edge() {
 
     // A config edit → `changed` with the new ETag; the edge fetches it with If-None-Match. Each
     // `changed` names the object current when it was sent; the edit's is the one whose object
-    // holds the client (any other publication is skipped, as the edge would refetch).
-    add_client(&c, "office-pc").await;
+    // holds the profile (any other publication is skipped, as the edge would refetch).
+    add_profile(&c, "office").await;
     let mut last = etag1.clone();
     let etag2 = loop {
         let etag2 = recv_changed(&mut ws, &last).await.expect("changed");
         let (st, etag, body) = a.config(Some(&etag1)).await;
         assert_eq!(st, 200);
-        let has = body["clients"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|x| x["name"] == "office-pc");
-        if has && etag.as_deref() == Some(etag2.as_str()) {
+        if body["profiles"]["office"].is_object() && etag.as_deref() == Some(etag2.as_str()) {
             break etag2;
         }
         last = etag2;
@@ -75,7 +70,7 @@ async fn session_flow_changed_after_an_edit_and_one_session_per_edge() {
     // A newer session replaces the older, which is closed; the newer gets `changed`.
     let (mut ws2, _) = a.session(hello("b1")).await;
     assert!(closed(&mut ws).await, "the older session closes");
-    add_client(&c, "tablet").await;
+    add_profile(&c, "tablet").await;
     recv_changed(&mut ws2, &etag2)
         .await
         .expect("changed on the newer session");

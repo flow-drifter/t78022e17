@@ -61,8 +61,7 @@ pub struct Hello {
     pub arch: String,
     pub os: String,
     pub kernel: String,
-    pub platform: String,
-    /// First line of `/usr/lib/version` on UniFi (≤ 128 bytes), else `None`.
+    /// First line of `/usr/lib/version` (≤ 128 bytes), when it can be read.
     pub firmware: Option<String>,
     pub mem_total: Option<u64>,
     pub mem_available: Option<u64>,
@@ -371,7 +370,7 @@ pub struct Heartbeat {
     /// its mode is off and nothing is reported.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub gateway: Option<crate::gateway::GatewayStatus>,
-    /// An integrated edge's UniFi network policies as applied (#729): ingress, DNS
+    /// The edge's UniFi network policies as applied (#729): ingress, DNS
     /// interception and destination access per family, and each redirect's target.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub unifi_networks: Vec<crate::unifi_nat::NetworkStatus>,
@@ -677,7 +676,7 @@ pub mod condition_kind {
     /// SSD, once the spool holds none of the class's records on `data_dir` (checked each minute),
     /// or while the SSD doesn't pass (`ssd_unavailable` says so).
     pub const SPOOL_OFF_SSD: &str = "spool_off_ssd";
-    /// An integrated edge can't grant integrated access (#729): key `missing` (no assignment
+    /// The edge can't answer DNS (#729): key `missing` (no assignment
     /// yet), `expired` (its lease ended) or `unverifiable` (the clock isn't synchronised, so the
     /// lease can't be checked). Detail `{"assignment": id?, "expires_at": s?}`.
     pub const UNIFI_ASSIGNMENT: &str = "unifi_assignment";
@@ -686,17 +685,17 @@ pub mod condition_kind {
     /// the helper unreachable, an unsupported host) or `rolled_back` (management was lost under
     /// Enforce and Picket's rules were taken out). Detail `{"mode": …, "reasons": [...]}`.
     pub const GATEWAY_DESTINATION: &str = "gateway_destination";
-    /// An integrated edge's controller read or write failed (#729): key the error code
+    /// The edge's controller read or write failed (#729): key the error code
     /// (`unauthorized`, `tls_untrusted`, …); detail `{"detail": …}`.
     pub const UNIFI_CONTROLLER: &str = "unifi_controller";
     /// A client's assignment conflicts (#729): key `group:<mac>` (groups map to several
     /// profiles, none the network's) or `tag:<mac>` (a device's tags do).
     pub const UNIFI_ASSIGNMENT_CONFLICT: &str = "unifi_assignment_conflict";
-    /// An integrated edge's port-53 NAT work on its controller needs attention (#729): key `conflict` (an
+    /// The edge's port-53 NAT work on its controller needs attention (#729): key `conflict` (an
     /// administrator's rule also handles the network's port 53), `cleanup_pending` (a rule
     /// Picket created couldn't be removed yet, or can't be proven gone), `failed`, `unverified`
     /// (accepted, read-back differs), `missing` (check mode found no redirect), `read_only`,
-    /// `writes_disabled` or `unsupported`. Detail `{"keys": [...]}`: the intent keys or rule
+    /// `unsupported`. Detail `{"keys": [...]}`: the intent keys or rule
     /// markers, at most 16.
     pub const UNIFI_NAT: &str = "unifi_nat";
     /// A local external health drop-in file under `/run/picket-health/*.json` reported a failure,
@@ -733,7 +732,7 @@ pub struct Applied {
     /// The last `controller_refresh` request whose read was sent.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub controller_refresh: Option<String>,
-    /// An integrated edge's NAT work on its controller (#729), by intent key: each intent of the manifest whose
+    /// The edge's NAT work on its controller (#729), by intent key: each intent of the manifest whose
     /// generation is the config's.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub controller_nat: BTreeMap<String, crate::unifi_nat::NatResult>,

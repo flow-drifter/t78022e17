@@ -1,4 +1,4 @@
-//! Platforms, their paths, and what the updater reads from `edge.json`: `data_dir`, `ssd_dir`
+//! The install's paths, and what the updater reads from `edge.json`: `data_dir`, `ssd_dir`
 //! and `release_keys` only (edge.md §2; edge-unifi.md §2, §9).
 
 use std::os::unix::fs::MetadataExt;
@@ -10,63 +10,13 @@ use crate::error::{Context, Result};
 use crate::fsx::{self, Dir, ReadError, Root};
 use crate::system::System;
 
-/// `--platform unifi|debian` (edge-unifi.md §2).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Platform {
-    Unifi,
-    Debian,
-}
-
-impl Platform {
-    pub fn parse(s: &str) -> Option<Platform> {
-        match s {
-            "unifi" => Some(Platform::Unifi),
-            "debian" => Some(Platform::Debian),
-            _ => None,
-        }
-    }
-
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Platform::Unifi => "unifi",
-            Platform::Debian => "debian",
-        }
-    }
-
-    /// The default: `unifi` if `/data/udapi-config/ubios-udapi-server/` exists as a directory,
-    /// `debian` if it is absent (or not a directory), and an error if probing it fails with an
-    /// unexpected I/O or permission error.
-    pub fn detect(root: &Root) -> Result<Platform> {
-        let marker = root.real("/data/udapi-config/ubios-udapi-server");
-        match std::fs::metadata(&marker) {
-            Ok(m) if m.is_dir() => Ok(Platform::Unifi),
-            Ok(_) => Ok(Platform::Debian),
-            Err(e)
-                if matches!(
-                    e.kind(),
-                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
-                ) =>
-            {
-                Ok(Platform::Debian)
-            }
-            Err(e) => Err(e).with_context(|| {
-                format!(
-                    "detecting platform via {}: cannot inspect UniFi marker (pass --platform explicitly to override)",
-                    marker.display()
-                )
-            }),
-        }
-    }
-}
-
-/// Where systemd units go on both platforms: they survive firmware upgrades there
-/// (edge-unifi.md §1) and load before `/data` is mounted (§2 step 5).
+/// Where systemd units go: they survive firmware upgrades there and load before `/data` is
+/// mounted.
 pub const UNIT_DIR: &str = "/etc/systemd/system";
 
-/// The fixed paths of a platform (edge-unifi.md §2 and §9).
+/// The fixed paths of an install on a UniFi gateway.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Layout {
-    pub platform: Platform,
     /// The root-owned install directory; `bin/` lives under it.
     pub install_dir: &'static str,
     pub bin_dir: &'static str,
@@ -78,28 +28,29 @@ pub struct Layout {
     pub default_data_dir: &'static str,
 }
 
-impl Layout {
-    pub fn for_platform(platform: Platform) -> Layout {
-        match platform {
-            Platform::Unifi => Layout {
-                platform,
-                install_dir: "/data/picket",
-                bin_dir: "/data/picket/bin",
-                config_dir: "/data/picket/etc",
-                edge_json: "/data/picket/etc/edge.json",
-                helper_dir: "/data/picket/helper",
-                default_data_dir: "/data/picket/var",
-            },
-            Platform::Debian => Layout {
-                platform,
-                install_dir: "/opt/picket",
-                bin_dir: "/opt/picket/bin",
-                config_dir: "/etc/picket",
-                edge_json: "/etc/picket/edge.json",
-                helper_dir: "/var/lib/picket-helper",
-                default_data_dir: "/var/lib/picket",
-            },
+pub const LAYOUT: Layout = Layout {
+    install_dir: "/data/picket",
+    bin_dir: "/data/picket/bin",
+    config_dir: "/data/picket/etc",
+    edge_json: "/data/picket/etc/edge.json",
+    helper_dir: "/data/picket/helper",
+    default_data_dir: "/data/picket/var",
+};
+
+/// Refuses a host that isn't a UniFi gateway: one without the UniFi OS configuration directory.
+pub fn check_host(root: &Root) -> Result<()> {
+    let marker = root.real("/data/udapi-config/ubios-udapi-server");
+    match std::fs::metadata(&marker) {
+        Ok(m) if m.is_dir() => Ok(()),
+        Err(e)
+            if !matches!(
+                e.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+            ) =>
+        {
+            Err(e).with_context(|| format!("can't inspect the UniFi marker {}", marker.display()))
         }
+        _ => crate::bail!("this isn't a UniFi gateway: {} is missing", marker.display()),
     }
 }
 
@@ -142,7 +93,7 @@ pub struct Settings {
     pub data_dir: String,
     /// The SSD directory: `edge.json`'s, or [`AUTO_SSD_DIR`] with `ssd_auto`.
     pub ssd_dir: Option<String>,
-    /// `edge.json` names no `ssd_dir` on UniFi, so the drive must pass the stricter rules of
+    /// `edge.json` names no `ssd_dir`, so the drive must pass the stricter rules of
     /// [`crate::hostinfo::auto_ssd_mount_usable`].
     pub ssd_auto: bool,
     /// Resolved SSD mount state for `ReadWritePaths=-<path>`.
@@ -500,7 +451,7 @@ pub fn load_settings(root: &Root, layout: &Layout, sys: &dyn System, purpose: Pu
         }
     }
     // An update renders no units of its own, so it needs no SSD.
-    if parsed.ssd_dir.is_none() && layout.platform == Platform::Unifi && purpose != Purpose::Update {
+    if parsed.ssd_dir.is_none() && purpose != Purpose::Update {
         if purpose == Purpose::Install {
             s.ssd_dir = Some(AUTO_SSD_DIR.into());
             s.ssd_auto = true;
@@ -637,7 +588,7 @@ mod tests {
 
     #[test]
     fn edge_dirs_never_overlap_root_owned_paths() {
-        let u = Layout::for_platform(Platform::Unifi);
+        let u = LAYOUT;
         check_data_dir(&u, "/data/picket/var").unwrap();
         check_data_dir(&u, "/data/picket/var2").unwrap();
         check_data_dir(&u, "/data/picket/helperx").unwrap();
@@ -664,12 +615,6 @@ mod tests {
             assert!(check_ssd_dir(&u, bad, "/data/picket/var").is_err(), "{bad}");
         }
         assert!(check_ssd_dir(&u, "/volume1/.picket", "/volume1/.picket/var").is_err());
-        let d = Layout::for_platform(Platform::Debian);
-        check_data_dir(&d, "/var/lib/picket").unwrap();
-        check_ssd_dir(&d, "/mnt/ssd/.picket", "/var/lib/picket").unwrap();
-        assert!(check_data_dir(&d, "/var/lib/picket-helper").is_err());
-        assert!(check_data_dir(&d, "/opt").is_err());
-        assert!(check_data_dir(&d, "/etc/picket/var").is_err());
     }
 
     /// `install` and `units` refuse an overlapping directory; an update falls back to the
@@ -678,7 +623,7 @@ mod tests {
     fn overlapping_dirs_per_purpose() {
         let tmp = tempfile::tempdir().unwrap();
         let root = Root::new(tmp.path());
-        let layout = Layout::for_platform(Platform::Unifi);
+        let layout = LAYOUT;
         std::fs::create_dir_all(tmp.path().join("data/picket/etc")).unwrap();
         std::fs::write(
             tmp.path().join("data/picket/etc/edge.json"),
@@ -697,31 +642,23 @@ mod tests {
     }
 
     #[test]
-    fn layouts() {
-        let u = Layout::for_platform(Platform::Unifi);
-        assert_eq!(u.bin_dir, "/data/picket/bin");
-        assert_eq!(u.edge_json, "/data/picket/etc/edge.json");
-        let d = Layout::for_platform(Platform::Debian);
-        assert_eq!(d.edge_json, "/etc/picket/edge.json");
-        assert_eq!(d.helper_dir, "/var/lib/picket-helper");
-        assert_eq!(Platform::parse("unifi"), Some(Platform::Unifi));
-        assert_eq!(Platform::parse("UniFi"), None);
-    }
-
-    #[test]
-    fn detection() {
+    fn only_a_unifi_gateway_is_accepted() {
         let tmp = tempfile::tempdir().unwrap();
         let root = Root::new(tmp.path());
-        assert_eq!(Platform::detect(&root).unwrap(), Platform::Debian);
+        assert!(
+            check_host(&root)
+                .unwrap_err()
+                .to_string()
+                .contains("isn't a UniFi gateway")
+        );
         let marker = tmp.path().join("data/udapi-config/ubios-udapi-server");
         std::fs::create_dir_all(&marker).unwrap();
-        assert_eq!(Platform::detect(&root).unwrap(), Platform::Unifi);
+        check_host(&root).unwrap();
 
-        // An unreadable marker (e.g. symlink loop / ELOOP) must error instead of silently
-        // selecting Debian paths.
+        // An unreadable marker (e.g. symlink loop / ELOOP) is an error too.
         std::fs::remove_dir(&marker).unwrap();
         std::os::unix::fs::symlink(&marker, &marker).unwrap();
-        let err = Platform::detect(&root).unwrap_err();
+        let err = check_host(&root).unwrap_err();
         assert!(
             err.to_string().contains("UniFi marker"),
             "expected UniFi marker error, got: {err}"

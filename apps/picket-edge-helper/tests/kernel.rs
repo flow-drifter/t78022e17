@@ -46,7 +46,7 @@ use picket_edge_helper::ipset::{CreateSpec, Elem, SetFamily, SetType};
 use picket_edge_helper::iptables::layout::{DNS6, FWD, MON};
 use picket_edge_helper::iptables::model::Table;
 use picket_edge_helper::iptables::plan::{chain_rules, dns6_rules};
-use picket_edge_helper::iptables::{Family, Platform, TableName};
+use picket_edge_helper::iptables::{Family, TableName};
 use picket_edge_helper::shared::Shared;
 use picket_edge_helper::snapshot;
 
@@ -156,13 +156,12 @@ fn kernel_inner() {
     }
     let dir = tempfile::tempdir().unwrap();
     let b = Arc::new(RealBackend::new(dir.path().to_path_buf()));
-    // A Debian-like host: FORWARD ends in a REJECT.
     for f in Family::BOTH {
-        b.restore(f, "*filter\n-A FORWARD -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT\n-A FORWARD -j REJECT\nCOMMIT\n")
-            .unwrap();
+        let t = minimal_gateway(&b, f, &["lo", "eth9"], "");
+        b.restore(f, &t).unwrap();
     }
     let shared = Shared::new();
-    let mut e = Engine::new(b.clone(), shared.clone(), Platform::Debian);
+    let mut e = Engine::new(b.clone(), shared.clone());
     let rep = e.startup();
     assert!(
         rep.pending.is_empty(),
@@ -213,19 +212,9 @@ fn kernel_inner() {
         assert_eq!(rules(&b, f, MON), chain_rules(f, MON, &pairs), "{f:?}");
     }
     for f in Family::BOTH {
-        let fwd = rules(&b, f, "FORWARD");
+        let fwd = rules(&b, f, WAN);
         let n = fwd.len();
-        assert_eq!(
-            fwd[n - 1],
-            "-j REJECT --reject-with icmp-port-unreachable".replace(
-                "icmp-port-unreachable",
-                if f == Family::V4 {
-                    "icmp-port-unreachable"
-                } else {
-                    "icmp6-port-unreachable"
-                },
-            )
-        );
+        assert!(fwd[n - 1].contains("Block All"), "{fwd:#?}");
         let mut jumps = fwd[n - 3..n - 1].to_vec();
         jumps.sort();
         assert_eq!(
@@ -361,8 +350,8 @@ fn kernel_inner() {
         .unwrap();
     assert_eq!(left, vec![host]);
 
-    // The IPv6 DNS reject (redirect.ipv6: false) as the real ip6tables prints it: first in INPUT
-    // and FORWARD, and stable across passes.
+    // The IPv6 DNS reject (redirect.ipv6: false) as the real ip6tables prints it: first in
+    // UniFi's hooks, and stable across passes.
     let mut with_dns6 = req_lo_eth9.clone();
     with_dns6.redirect = vec![RedirectCheck {
         interfaces: vec!["eth9".into()],
@@ -374,12 +363,12 @@ fn kernel_inner() {
     let r = e.apply(&with_dns6).unwrap();
     assert!(r.rules_ok, "{r:?}");
     assert_eq!(rules(&b, Family::V6, DNS6), chain_rules(Family::V6, DNS6, &[]));
-    let input = rules(&b, Family::V6, "INPUT");
+    let input = rules(&b, Family::V6, INPUT_HOOK);
     assert_eq!(&input[..2], &dns6_rules("eth9", false)[..], "{input:#?}");
-    let fwd6 = rules(&b, Family::V6, "FORWARD");
+    let fwd6 = rules(&b, Family::V6, FORWARD_HOOK);
     assert_eq!(&fwd6[..3], &dns6_rules("eth9", true)[..], "{fwd6:#?}");
     assert!(
-        !rules(&b, Family::V4, "INPUT")
+        !rules(&b, Family::V4, INPUT_HOOK)
             .iter()
             .any(|r| r.contains("PICKET"))
     );
@@ -394,13 +383,9 @@ fn kernel_inner() {
     // Disable removes the jumps, the IPv6 DNS reject's included; enable puts them back.
     let r = e.disable();
     assert!(r.conditions.helper_disabled);
+    assert!(!rules(&b, Family::V4, WAN).iter().any(|r| r.contains("PICKET")));
     assert!(
-        !rules(&b, Family::V4, "FORWARD")
-            .iter()
-            .any(|r| r.contains("PICKET"))
-    );
-    assert!(
-        !rules(&b, Family::V6, "INPUT")
+        !rules(&b, Family::V6, INPUT_HOOK)
             .iter()
             .any(|r| r.contains("PICKET"))
     );
@@ -409,8 +394,11 @@ fn kernel_inner() {
     assert!(r.rules_ok, "{r:?}");
 
     // The jumps removed behind the helper's back are repaired and reported.
-    b.restore(Family::V4, "*filter\n-D FORWARD -i lo -j PICKET-FWD\nCOMMIT\n")
-        .unwrap();
+    b.restore(
+        Family::V4,
+        "*filter\n-D UBIOS_LAN_WAN_USER -i lo -j PICKET-FWD\nCOMMIT\n",
+    )
+    .unwrap();
     std::thread::sleep(Duration::from_millis(20));
     let rep = e.pass(Mode::Reassert);
     assert_eq!(rep.repaired, vec!["jump4:lo".to_string()]);
@@ -754,16 +742,14 @@ fn kernel_grants() {
     }
     let (a, b, recv) = grant_namespaces();
     // The gateway: established traffic, the administrator's exception, then the block.
-    for n in [NET4, NET6] {
-        let t = format!(
-            "*filter\n-A FORWARD -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT\n-A FORWARD -d {} -j ACCEPT\n-A FORWARD -j REJECT\nCOMMIT\n",
-            n.exception
-        );
-        assert!(restore_raw(n.f, t.as_bytes(), true), "{t}");
-    }
     let dir = tempfile::tempdir().unwrap();
     let back = Arc::new(RealBackend::new(dir.path().to_path_buf()));
-    let mut e = Engine::new(back.clone(), Shared::new(), Platform::Debian);
+    for n in [NET4, NET6] {
+        let exception = format!("-A {WAN} -d {} -j ACCEPT\n", n.exception);
+        let t = minimal_gateway(&back, n.f, &["a0", "b0"], &exception);
+        assert!(restore_raw(n.f, t.as_bytes(), true), "{t}");
+    }
+    let mut e = Engine::new(back.clone(), Shared::new());
     e.startup();
     let both = ApplyRequest {
         interfaces: vec![
@@ -856,6 +842,47 @@ fn kernel_grants() {
 }
 
 const WAN: &str = "UBIOS_LAN_WAN_USER";
+const INPUT_HOOK: &str = "UBIOS_INPUT_USER_HOOK";
+const FORWARD_HOOK: &str = "UBIOS_FORWARD_USER_HOOK";
+
+/// A UniFi gateway's chains for one zone of `interfaces`, as `iptables-restore --noflush` input:
+/// established traffic, `policies`, then the Block All. Creates the local-networks set it names.
+fn minimal_gateway(b: &RealBackend, f: Family, interfaces: &[&str], policies: &str) -> String {
+    let (set, family) = match f {
+        Family::V4 => ("MIN_local_zoned_subnets", SetFamily::Inet),
+        Family::V6 => ("MIN6_local_zoned_subnets", SetFamily::Inet6),
+    };
+    b.ipset_create(&CreateSpec {
+        name: set.into(),
+        set_type: SetType::HashNet,
+        family,
+        revision: 0,
+        timeout: None,
+        maxelem: 1024,
+    })
+    .unwrap();
+    let zone: String = interfaces
+        .iter()
+        .map(|i| format!("-A UBIOS_FORWARD_IN_USER -i {i} -j UBIOS_LAN_IN_USER\n"))
+        .collect();
+    let chains: String = [
+        INPUT_HOOK,
+        FORWARD_HOOK,
+        "UBIOS_FORWARD_IN_USER",
+        "UBIOS_LAN_IN_USER",
+        WAN,
+    ]
+    .iter()
+    .map(|c| format!(":{c} - [0:0]\n"))
+    .collect();
+    format!(
+        "*filter\n{chains}-A INPUT -j {INPUT_HOOK}\n-A FORWARD -j {FORWARD_HOOK}\n\
+-A FORWARD -j UBIOS_FORWARD_IN_USER\n{zone}\
+-A UBIOS_LAN_IN_USER -m set ! --match-set {set} dst -j {WAN}\n\
+-A {WAN} -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT\n{policies}\
+-A {WAN} -m comment --comment \"FIREWALL_POLICY 30000 Block All\" -j REJECT\nCOMMIT\n"
+    )
+}
 const BLOCK_ALL_LOG: &str = "[FIREWALL_POLICY-R-30000]";
 
 /// Feeds `text` to `iptables-restore` (or ip6tables), as bytes; `--noflush` or a full replace.
@@ -953,7 +980,7 @@ fn unifi_layouts() {
         let t = unifi_table(f, "filter-block-all-reject.rules");
         assert!(restore_raw(f, t.as_bytes(), false), "{t}");
     }
-    let mut e = Engine::new(b.clone(), Shared::new(), Platform::Unifi);
+    let mut e = Engine::new(b.clone(), Shared::new());
     e.startup();
     let lan = ApplyRequest {
         interfaces: vec![

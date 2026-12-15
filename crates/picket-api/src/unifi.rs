@@ -1,9 +1,9 @@
-//! The UniFi integration (#729): what an integrated edge reads from its own controller and sends
+//! The UniFi integration (#729): what an edge reads from its own controller and sends
 //! to core ([`Inventory`]), the assignment core issues it ([`Assignment`] with its
 //! [`AssignmentLease`]), and the controller writes core asks it to make ([`ControllerWrite`],
 //! answered by [`WriteResult`]).
 //!
-//! Each integrated edge has its own controller, which has a single site (a UniFi gateway's
+//! Each edge has its own controller, which has a single site (a UniFi gateway's
 //! built-in Network application): a controller listing more than one site is refused
 //! ([`MULTI_SITE`]).
 //!
@@ -13,7 +13,7 @@
 //!
 //! An assignment is complete or it isn't used: core builds one only from a complete controller
 //! read, and an edge applies it whole. Its lease ends `max_age` after that read
-//! ([`AssignmentLease::expires_at`]); an edge refuses integrated access once it ends or when it
+//! ([`AssignmentLease::expires_at`]); an edge refuses DNS once it ends or when it
 //! can't tell (an unsynchronised clock), never falling back to broader permissions.
 
 use std::net::IpAddr;
@@ -70,7 +70,7 @@ pub const RETRY_S: u32 = 10;
 // ---------------------------------------------------------------------------------------------
 // The controller, as its edge reaches it (`EdgeConfig.unifi.controller`)
 
-/// The controller an integrated edge reads and writes. Rendered only into that edge's config, so
+/// The controller an edge reads and writes. Rendered only into that edge's config, so
 /// the API key's secret reaches only its envelope.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(default)]
@@ -101,15 +101,12 @@ pub struct ControllerConfig {
     /// 64 lowercase hex digits. A self-signed console certificate needs this or a trust store.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pin_sha256: Option<String>,
-    /// Picket may write to the controller (renames, memberships, groups it creates). Writes also
-    /// need a key whose role permits them.
-    pub writes: bool,
     /// Periodic reconciliation in seconds, whether or not a hint arrived.
     pub refresh_s: u32,
 }
 
 // ---------------------------------------------------------------------------------------------
-// Inventory: integrated edge → core (`POST /v1/unifi/inventory`)
+// Inventory: edge → core (`POST /v1/unifi/inventory`)
 
 /// The role the controller grants the API key, read from the site list.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
@@ -136,10 +133,8 @@ pub struct Capabilities {
     pub port_history: bool,
     /// The NAT rule endpoint is readable.
     pub nat: bool,
-    /// The key's role on the site read.
+    /// The key's role on the site read: Picket writes only with an admin's.
     pub role: Role,
-    /// Writes are enabled in Picket and the role permits them.
-    pub writes: bool,
 }
 
 /// Why a controller read or write failed.
@@ -150,7 +145,7 @@ pub struct ControllerError {
     /// `not_found`, `incompatible` (an endpoint answered something this release can't read),
     /// `truncated` (a list over its bound), `no_secret` (the API key isn't available),
     /// `multi_site_unsupported` (the controller lists more than one site),
-    /// `writes_disabled`, `read_only`, `invalid`, `mismatch` (a write's read-back differs),
+    /// `not_granted`, `read_only`, `invalid`, `mismatch` (a write's read-back differs),
     /// `http_<status>`.
     pub code: String,
     /// Short text, never a secret.
@@ -355,9 +350,9 @@ pub struct Group {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Assignment: core → integrated edge (`assignments/<fp>/<id>.json`, leased by the manifest)
+// Assignment: core → edge (`assignments/<fp>/<id>.json`, leased by the manifest)
 
-/// The complete assignment of one integrated edge, built by core from the last complete read of
+/// The complete assignment of one edge, built by core from the last complete read of
 /// its site and its bindings. Its id is the BLAKE3 of its canonical bytes ([`Assignment::id`]): a
 /// query record names it, and core keeps it for replay. It carries no freshness, nor the read it
 /// came from: the lease does, so a later read that changes nothing renews the lease and keeps the
@@ -433,7 +428,7 @@ pub struct AssignmentLease {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Controller writes: core → integrated edge (manifest requests), answered in `applied`
+// Controller writes: core → edge (manifest requests), answered in `applied`
 
 /// Client group or device tag.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
@@ -470,20 +465,17 @@ pub enum WriteOp {
     CreateGroup { kind: GroupKind, name: String },
 }
 
-/// What core lets an integrated edge do to its controller now (`requests.controller_authority`).
+/// What core lets an edge do to its controller now (`requests.controller_authority`).
 /// It travels with the requests, apart from the config: a config core holds back, or one the
 /// edge fails to activate, keeps the controller it names, but never the right to write to it.
-/// The edge writes only while this names the generation of the config it runs, with `writes`
-/// on in both.
+/// The edge writes only while this names the generation of the config it runs.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct ControllerAuthority {
     /// The controller generation in force ([`ControllerConfig::generation`]).
     pub generation: String,
-    /// Picket's writes are on for that controller now.
-    pub writes: bool,
 }
 
-/// A write core asks an integrated edge to make on its controller. The id is the idempotency key: the edge makes
+/// A write core asks an edge to make on its controller. The id is the idempotency key: the edge makes
 /// each once and reports it in `applied.controller_writes` until the manifest drops it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct ControllerWrite {
@@ -523,13 +515,13 @@ pub struct WriteResult {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Topology: integrated edge → core (`POST /v1/unifi/topology`)
+// Topology: edge → core (`POST /v1/unifi/topology`)
 
 /// Most events one topology batch carries.
 pub const MAX_TOPOLOGY_EVENTS: usize = 16_384;
 /// Most gaps one batch reports.
 pub const MAX_TOPOLOGY_GAPS: usize = 64;
-/// How far back an integrated edge reads the controller's history: the usual query-log window.
+/// How far back an edge reads the controller's history: the usual query-log window.
 /// A longer interruption leaves an explicit gap.
 pub const TOPOLOGY_BACKFILL_MS: i64 = 72 * 3_600_000;
 /// How far each history read reaches back before the last one it delivered, so an event the
@@ -891,7 +883,7 @@ fn bound(what: &str, n: usize, max: usize) -> Result<(), String> {
 }
 
 impl Inventory {
-    /// Checks the read against this release's bounds and formats: what an integrated edge may
+    /// Checks the read against this release's bounds and formats: what an edge may
     /// send and core accepts. An error names the first problem.
     pub fn check(&self) -> Result<(), String> {
         id("read_id", &self.read_id)?;
@@ -1034,9 +1026,9 @@ fn check_memberships(s: &SiteInventory) -> Result<(), String> {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Profile selection: the rules an integrated edge applies, and core previews, from an assignment
+// Profile selection: the rules an edge applies, and core previews, from an assignment
 
-/// A query's source as an integrated edge resolved it from trusted local ingress. A stale
+/// A query's source as an edge resolved it from trusted local ingress. A stale
 /// controller location or a listener address alone never resolves one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Source<'a> {

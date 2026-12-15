@@ -2,7 +2,7 @@
 use std::sync::Arc;
 
 use super::{RULES, body, load, preview, profile, put_entity, save, setup};
-use crate::common::{self, zones::name};
+use crate::common::{self, unifi::bind, zones::name};
 use hickory_proto::op::{Edns, Message, Query};
 use hickory_proto::rr::{
     Name, RData, Record, RecordType,
@@ -69,12 +69,8 @@ async fn published_policy_and_sample_agree_with_wire_replies() {
     .await;
     put_entity(&c,"lookup-providers","reputation",json!({"id":"reputation","name":"Reputation","module":"http_json","config":{"url":"https://lookup.example/{domain}","verdict":{"path":"$.risk","block_if":">= 7"}},"recheck":{"enabled":false}})).await;
     save(&c, &format!("{RULES}||192.0.2.88^\n||rewrite.preview.demo^$dnsrewrite=192.0.2.70\n||rewrite.preview.demo^$dnsrewrite=2001:db8::70\n||negative.preview.demo^$dnsrewrite=NXDOMAIN\n")).await;
-    for id in [
-        "preview-profile",
-        "check-everything",
-        "no-filter",
-        "with-provider",
-    ] {
+    const NAMED: [&str; 3] = ["check-everything", "no-filter", "with-provider"];
+    for id in ["preview-profile"].into_iter().chain(NAMED) {
         let mut p = profile();
         p["id"] = json!(id);
         p["upstream_group"] = json!("sample");
@@ -91,6 +87,10 @@ async fn published_policy_and_sample_agree_with_wire_replies() {
             _ => {}
         }
         put_entity(&c, "profiles", id, p).await;
+    }
+    for p in NAMED {
+        let b = json!({"kind": "network", "object": "lan", "profile": p, "additional": true});
+        bind(&c, &registered, b).await;
     }
     let mut ed = serde_json::to_value(&c.state.config.model().await.unwrap().edges[&registered.id]).unwrap();
     ed["firewall"] = json!({"interfaces":[{"name":"lan0","mode":"enforce"}]});
@@ -111,19 +111,20 @@ async fn published_policy_and_sample_agree_with_wire_replies() {
     let mut registry = picket_core::modules::lookup::builtin();
     registry.insert(module.clone());
     let dir = tempfile::tempdir().unwrap();
+    let mut tuning = service::Tuning {
+        clock: Some(picket_edge::clock::Clock::fixed(true)),
+        service: Some(false),
+        lookup_registry: Some(Arc::new(registry)),
+        ..Default::default()
+    };
+    picket_edge::testkit::simulate(&mut tuning);
     let running = service::start(
         service::Options {
             config: Some(dir.path().join("edge.json")),
             data_dir: Some(dir.path().join("data")),
             runtime_dir: dir.path().join("run"),
         },
-        service::Tuning {
-            platform: Some(picket_edge::paths::HostPlatform::Debian),
-            clock: Some(picket_edge::clock::Clock::fixed(true)),
-            service: Some(false),
-            lookup_registry: Some(Arc::new(registry)),
-            ..Default::default()
-        },
+        tuning,
         |_| {},
     )
     .await
@@ -152,11 +153,15 @@ async fn published_policy_and_sample_agree_with_wire_replies() {
     // so the state captures them as an activation's publication does.
     edge.active.store(Arc::new(ActiveState {
         config: Some(cfg),
+        config_version: Some("served".into()),
         bundles: Arc::new(active),
         dns: Some(Arc::new(rt)),
         services: Arc::new(picket_edge::dns::services::Services::capture(&edge.dns)),
         ..Default::default()
     }));
+    let mut a = picket_edge::testkit::assignment("preview-profile", NAMED.map(Into::into).to_vec());
+    a.generation = serving.config.unifi.generation().unwrap().to_owned();
+    picket_edge::testkit::hold(edge, a, "served");
 
     for (id, host, qt, expected_source) in [
         ("preview-profile", "clean.preview.demo", RecordType::A, "block"),
@@ -238,8 +243,8 @@ async fn published_policy_and_sample_agree_with_wire_replies() {
             edge,
             pipeline::Inbound {
                 msg: &q.to_vec().unwrap(),
-                client: "192.0.2.20:55555".parse().unwrap(),
-                ingress: None,
+                client: "127.0.0.2:55555".parse().unwrap(),
+                ingress: Some(picket_edge::testkit::LINK),
                 local: None,
                 listener: "lan-dns",
                 udp_payload: 1232,

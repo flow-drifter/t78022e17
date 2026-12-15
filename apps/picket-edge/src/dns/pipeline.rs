@@ -64,7 +64,7 @@ pub struct Inbound<'a> {
     pub msg: &'a [u8],
     pub client: SocketAddr,
     /// The interface (index) the query arrived on, where the transport says (UDP's
-    /// `IP_PKTINFO`, a link-local IPv6 stream peer's scope): an integrated edge resolves the
+    /// `IP_PKTINFO`, a link-local IPv6 stream peer's scope): the edge resolves the
     /// source's network and MAC on that link. `None` for any other stream, whose link is its
     /// route back's ([`super::assigned`]).
     pub ingress: Option<u32>,
@@ -109,12 +109,7 @@ pub fn admit_early(
     let Some(rt) = active.dns.as_ref() else {
         return Ok(None);
     };
-    let src = client.ip().to_canonical();
-    let key = if super::assigned::integrated(rt) {
-        super::assigned::identity(edge, src, super::assigned::peer_ingress(&client)).2
-    } else {
-        rt.device(src, edge.neighbours.mac_of(&src)).key()
-    };
+    let key = super::assigned::identity(edge, client.ip(), super::assigned::peer_ingress(&client)).2;
     edge.dns
         .limiter
         .admit(
@@ -219,14 +214,9 @@ struct QLog<'a> {
     inb: &'a Inbound<'a>,
     q: &'a Query,
     active: &'a ActiveState,
-    /// The device, for the record's `device`.
-    device: Option<(&'a DnsRuntime, &'a Device)>,
-    /// An integrated edge's source and choice (#729), for the record's `mac`, `network`,
-    /// `assignment`, `refusal` and `ctags`.
-    assigned: Option<&'a Resolved>,
-    /// The key the edge counts the device's limits and holds its temporary allows by, for the
-    /// record's `device_key`.
-    dkey: Option<&'a DeviceKey>,
+    /// The query's source and choice (#729), for the record's `device`, `device_key`, `mac`,
+    /// `network`, `assignment`, `refusal` and `ctags`.
+    assigned: &'a Resolved,
     profile: Option<Arc<str>>,
     /// The reply's rcode, if a reply was made.
     rcode: Option<u16>,
@@ -277,7 +267,7 @@ impl PassReason {
 }
 
 impl<'a> QLog<'a> {
-    fn new(inb: &'a Inbound<'a>, q: &'a Query, active: &'a ActiveState) -> Self {
+    fn new(inb: &'a Inbound<'a>, q: &'a Query, active: &'a ActiveState, assigned: &'a Resolved) -> Self {
         let rec = QueryRecord {
             h: crate::logs::placeholder_header(),
             listener: String::new(),
@@ -327,9 +317,7 @@ impl<'a> QLog<'a> {
             inb,
             q,
             active,
-            device: None,
-            assigned: None,
-            dkey: None,
+            assigned,
             profile: None,
             rcode: None,
             pass: None,
@@ -423,24 +411,17 @@ impl<'a> QLog<'a> {
         if let Some(rc) = self.rcode {
             r.rcode = picket_wire::types::RcodeText(rc).to_string();
         }
-        // The integrated device key already names the MAC. Only the log needs a display name.
-        if (kept || self.assigned.is_none())
-            && let Some((rt, d)) = self.device
-        {
-            r.device = rt.clients.log_name(d);
+        let a = self.assigned;
+        r.assignment = a.assignment().map(str::to_owned);
+        r.refusal = a.refusal;
+        if kept {
+            // The device key already names the MAC. Only the log needs a display name.
+            r.device = a.device.log_name();
+            r.mac = a.device.log_name();
+            r.network = a.network().map(str::to_owned);
         }
-        if let Some(a) = self.assigned {
-            r.assignment = a.assignment().map(str::to_owned);
-            r.refusal = a.refusal;
-            if kept {
-                r.mac = a.device.mac.map(|m| crate::neighbours::format_mac(&m));
-                r.network = a.network().map(str::to_owned);
-            }
-            r.ctags = a.ctags().to_vec();
-        }
-        if kept || self.assigned.is_some() {
-            r.device_key = self.dkey.map(record_key);
-        }
+        r.ctags = a.ctags().to_vec();
+        r.device_key = Some(record_key(&a.key));
         r.profile = self.profile.as_deref().map(str::to_owned);
         // A later step that decided (a block in the response checks) set its own reason.
         if r.reason.is_none()
@@ -673,30 +654,17 @@ async fn handle(edge: &Edge, inb: Inbound<'_>, buf: Vec<u8>, delivery: Option<&m
     };
     let dns = &edge.dns;
     let src = inb.client.ip().to_canonical();
-    // An integrated edge's choice follows the applied UniFi assignment (#729).
-    let resolved = if super::assigned::integrated(&rt) {
-        let origin = origin_of(edge, &inb).await;
-        let config = active.config_version.as_deref();
-        Some(super::assigned::resolve_arrived(
-            edge,
-            &rt,
-            config,
-            src,
-            inb.ingress,
-            inb.named_profile,
-            Some(origin),
-        ))
-    } else {
-        None
-    };
-    let (device, dkey) = match &resolved {
-        Some(r) => (r.device.clone(), r.key.clone()),
-        None => {
-            let d = rt.device(src, edge.neighbours.mac_of(&src));
-            let k = d.key();
-            (d, k)
-        }
-    };
+    let origin = origin_of(edge, &inb).await;
+    let resolved = super::assigned::resolve_arrived(
+        edge,
+        &rt,
+        active.config_version.as_deref(),
+        src,
+        inb.ingress,
+        inb.named_profile,
+        Some(origin),
+    );
+    let (device, dkey) = (&resolved.device, &resolved.key);
     let _slot = match inb.admitted {
         Admitted::Here => match dns.limiter.admit(
             dkey.clone(),
@@ -714,10 +682,7 @@ async fn handle(edge: &Edge, inb: Inbound<'_>, buf: Vec<u8>, delivery: Option<&m
         },
         Admitted::Held => None,
     };
-    let (choice, selected) = match &resolved {
-        Some(r) => (r.choice.clone(), r.selected),
-        None => rt.choose_why(inb.named_profile, &device),
-    };
+    let (choice, selected) = (resolved.choice.clone(), resolved.selected);
     if inb.internal {
         // edge.md §16: past the listener, the limiter and the profile choice, the test query is
         // for a name the edge answers itself, whatever profile its own address gets.
@@ -737,10 +702,7 @@ async fn handle(edge: &Edge, inb: Inbound<'_>, buf: Vec<u8>, delivery: Option<&m
     } else {
         "refused"
     });
-    let mut log = QLog::new(&inb, &q, &active);
-    log.device = Some((&rt, &device));
-    log.assigned = resolved.as_ref();
-    log.dkey = Some(&dkey);
+    let mut log = QLog::new(&inb, &q, &active, &resolved);
 
     let pid = match choice {
         Choice::Profile(p) => p,
@@ -768,13 +730,11 @@ async fn handle(edge: &Edge, inb: Inbound<'_>, buf: Vec<u8>, delivery: Option<&m
 
     // The extension's recent-blocks probe (edge.md §12).
     if inb.extension
-        && let Some(r) = dns.hooks.recent_blocks.load().extension_probe(
-            &dkey,
-            src,
-            &q,
-            inb.msg,
-            resolved.as_ref().map(|_| &*profile.id),
-        )
+        && let Some(r) = dns
+            .hooks
+            .recent_blocks
+            .load()
+            .extension_probe(dkey, src, &q, inb.msg, &profile.id)
     {
         return Outbound {
             reply: Some(r),
@@ -789,18 +749,16 @@ async fn handle(edge: &Edge, inb: Inbound<'_>, buf: Vec<u8>, delivery: Option<&m
         profile: &profile,
         q: &q,
         to,
-        device: &device,
-        dkey: &dkey,
+        device,
+        dkey,
         ingress: inb.ingress,
         tstart,
         buf: &rb,
         trace,
         cold: ColdBudget::new(&edge.dns.cold),
-        integrated: resolved.as_ref().map(|r| Integrated {
-            client: r.device.mac.as_ref().map(MacText::new),
-            ctags: r.ctags(),
-            gateway: r.gateway,
-        }),
+        client: resolved.device.mac.as_ref().map(MacText::new),
+        ctags: resolved.ctags(),
+        gateway: resolved.gateway,
     };
     let out = ctx.run(&mut log).await;
     finish(
@@ -915,14 +873,9 @@ struct Ctx<'a> {
     trace: Trace<'a>,
     /// What this query may still wait on cold reads, over all its ladder passes (#120).
     cold: ColdBudget<'a>,
-    /// An integrated edge's `$client` and `$ctag` (#729); its temporary allows hold only under
-    /// the profile they were made for.
-    integrated: Option<Integrated<'a>>,
-}
-
-/// `$client` (the verified MAC) and `$ctag` (the mapped tags) on an integrated edge.
-struct Integrated<'a> {
+    /// `$client`: the verified MAC (#729).
     client: Option<MacText>,
+    /// `$ctag`: the mapped tags.
     ctags: &'a [String],
     /// The gateway's own query (#729): its answers are the gateway's grants.
     gateway: bool,
@@ -941,33 +894,15 @@ impl<'a> Ctx<'a> {
         out
     }
 
-    /// The temporary allows this query may use: on an integrated edge only those made under
-    /// its profile.
-    fn allows<'b>(&'b self, all: &'b dyn filter::TempAllows) -> filter::Scoped<'b> {
-        filter::Scoped {
-            inner: all,
-            profile: self.integrated.as_ref().map(|_| &*self.profile.id),
-        }
-    }
-
     fn ttl(&self, t: u32) -> u32 {
         self.profile.cfg.ttl.clamp(t)
     }
 
     fn who_names(&self) -> (smallvec::SmallVec<[&str; 2]>, smallvec::SmallVec<[&str; 8]>) {
-        if let Some(i) = &self.integrated {
-            return (
-                i.client.iter().map(MacText::as_str).collect(),
-                i.ctags.iter().map(String::as_str).collect(),
-            );
-        }
-        match self.rt.clients.naming_client(self.device) {
-            Some(c) => (
-                smallvec::smallvec![&*c.name],
-                c.tags.iter().map(|t| &**t).collect(),
-            ),
-            None => (smallvec::SmallVec::new(), smallvec::SmallVec::new()),
-        }
+        (
+            self.client.iter().map(MacText::as_str).collect(),
+            self.ctags.iter().map(String::as_str).collect(),
+        )
     }
 
     fn local(&self, log: &mut QLog<'_>, out: Option<(Vec<u8>, reply::Reply)>) -> Outbound {
@@ -1049,8 +984,7 @@ impl<'a> Ctx<'a> {
             names: &names,
             tags: &tags,
         };
-        let all = self.edge.dns.temp_allows(self.edge);
-        let allows = self.allows(&*all);
+        let allows = self.edge.dns.temp_allows(self.edge);
         let filter = self.trace.begin("query_filter", None);
         let fstart = Instant::now();
         let lad = filter::ladder(
@@ -1058,7 +992,7 @@ impl<'a> Ctx<'a> {
             profile,
             &who,
             self.dkey,
-            &allows,
+            &*allows,
             Target::Name(q.qname()),
             q.qtype,
             &self.cold,
@@ -1420,7 +1354,7 @@ impl<'a> Ctx<'a> {
     /// The gateway's own query while its mode is Monitor or Enforce (#729): the answer's
     /// addresses become the gateway's grants instead of any client's entries.
     fn gateway_grants(&self) -> bool {
-        self.integrated.as_ref().is_some_and(|i| i.gateway) && self.edge.gateway.granting()
+        self.gateway && self.edge.gateway.granting()
     }
 
     /// The firewall ensure point (edge.md §9, edge-firewall.md §3): each address with the
@@ -1431,9 +1365,9 @@ impl<'a> Ctx<'a> {
     /// mapped answers all come through here. The record's `fw` says what happened; a refused
     /// answer's record is kept at `query_log: blocked_and_problems` too.
     async fn firewall(&self, log: &mut QLog<'_>, addrs: &[FwAddr]) -> Option<FwRefusal> {
-        if self.integrated.as_ref().is_some_and(|i| i.gateway) {
+        if self.gateway {
             // The gateway's own answer: its grants, best effort (UniFi's block decides what a
-            // missed one means); never a client entry.
+            // missed one means).
             if self.gateway_grants() && !addrs.is_empty() {
                 let span = self.trace.begin("gateway grant", None);
                 let ok = self.edge.gateway.grant(self.edge, addrs).await;
@@ -1919,8 +1853,7 @@ impl<'a> Ctx<'a> {
     ) -> Option<Outbound> {
         let span = self.trace.begin("response_checks", None);
         let facts = entry.value.facts();
-        let all = self.edge.dns.temp_allows(self.edge);
-        let allows = self.allows(&*all);
+        let allows = self.edge.dns.temp_allows(self.edge);
         let bundles = &self.active.bundles;
         let profile = self.profile;
         for name in &facts.chain {
@@ -1932,7 +1865,7 @@ impl<'a> Ctx<'a> {
                 profile,
                 who,
                 self.dkey,
-                &allows,
+                &*allows,
                 Target::Name(&qn),
                 rtype::CNAME,
                 &self.cold,
@@ -1969,7 +1902,7 @@ impl<'a> Ctx<'a> {
                 profile,
                 who,
                 self.dkey,
-                &allows,
+                &*allows,
                 Target::Addr(ip),
                 rt,
                 &self.cold,
@@ -2003,7 +1936,7 @@ impl<'a> Ctx<'a> {
                 profile,
                 who,
                 self.dkey,
-                &allows,
+                &*allows,
                 Target::Name(&qn),
                 self.q.qtype,
                 &self.cold,

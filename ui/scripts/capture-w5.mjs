@@ -273,9 +273,6 @@ await manualFeed("f-trial", "security", "||trial.example^\n@@||ok.trial.example^
 await ok("POST", "/bundles", { id: "b1", name: "b1", purpose: "block", feeds: [{ feed: "f-sec" }, { feed: "f-priv" }] });
 await ok("POST", "/bundles", { id: "trial-b", name: "trial-b", purpose: "block", feeds: [{ feed: "f-trial" }] });
 await ok("POST", "/profiles", { id: "p1", name: "p1", block: ["b1"], trial_bundles: ["trial-b"], ttl: { min: 30, max: 120 }, traffic_alerts: { feed_categories: ["security"] } });
-await ok("POST", "/clients", { name: "tablet", macs: ["02:11:22:33:44:55"], source_ips: ["192.0.2.10/32"], profile: "p1" });
-// A client entry that lists no MACs: the device keyed by its name has no `mac` (core 07acc1c).
-await ok("POST", "/clients", { name: "phone", macs: [], source_ips: ["192.0.2.13/32"] });
 // A disabled feed provider (it never downloads here), for the backtest's `days` and `k`.
 const provider = await ui("POST", "/feed-providers", { id: "hagezi", name: "HaGeZi", module: "github", enabled: false, config: { owner: "hagezi", repo: "dns-blocklists", branch: "main" }, files: [{ match: "adblock/tif.txt", feed: { category: "security", format: "adblock" } }], trigger: { kind: "dynamic", min_interval: "2m" } });
 if (provider.status >= 300) console.log("feed provider:", provider.status, provider.buf.toString().slice(0, 300));
@@ -439,13 +436,11 @@ const more = [
   // More copies for malware.example's security alert (its evidence pages).
   q(13, now + 11000, "malware.example", "block", { step: 3, bundle: "b1", key: "malware.example", kind: "subs", stage: "query" }, { answers: ["0.0.0.0"] }),
   q(14, now + 12000, "www.malware.example", "block", { step: 3, bundle: "b1", key: "malware.example", kind: "subs", stage: "query" }, { answers: ["0.0.0.0"] }),
-  // A MAC no client names, logged at the address of a device that is keyed by its address
+  // A MAC logged at the address of a device that is keyed by its address
   // (192.0.2.11): core lists it in that device's `macs` but never as its `mac` (core c58ba80).
   q(15, now + 12500, "mac2.example", "allow", null, { answers: ["192.0.2.9"], source_addr: "192.0.2.11", device: "02:aa:bb:cc:dd:02" }),
-  // A device keyed by a client name no entry has now (renamed or deleted): no MAC, no client
-  // (core 07acc1c; its address is no entry's either), so it can be added as a client.
+  // Devices keyed by a name, not a MAC or an address: core knows no MAC for them.
   q(16, now + 12600, "laptop.example", "allow", null, { answers: ["192.0.2.20"], source_addr: "192.0.2.12", device: "laptop", profile: "default" }),
-  // A device keyed by the name of a client entry that lists no MACs: the entry's, without a MAC.
   q(17, now + 12700, "phone.example", "allow", null, { answers: ["192.0.2.21"], source_addr: "192.0.2.13", device: "phone", profile: "default" }),
 ];
 const body2 = zlib.gzipSync(Buffer.from(more.map((l) => JSON.stringify(l) + "\n").join("")));
@@ -512,7 +507,7 @@ keep("/alerts/{paged}/evidence (old cursor)", { status: old.status, body: old.js
 // The edge's session (api.md §3): a hello, then heartbeats every few seconds so it stays online.
 // `cert_roots` (api.md §3): the root behind each managed listener's certificate, once it has one.
 let certRoots = {};
-const hello = () => ({ type: "hello", data: { edge_version: identity.version, arch: "x86_64", os: "debian", kernel: "6.1", platform: "debian", boot: "b-cap", allowed_binds: ["*"], updates_enabled: false, have: {}, starts: 0, conditions: [], applied: {}, cert_roots: certRoots } });
+const hello = () => ({ type: "hello", data: { edge_version: identity.version, arch: "x86_64", os: "unifi", kernel: "6.1", boot: "b-cap", allowed_binds: ["*"], updates_enabled: false, have: {}, starts: 0, conditions: [], applied: {}, cert_roots: certRoots } });
 let edgeWs = await wsConnect(EDGE, "/v1/session", {}, edgeOpts);
 edgeWs.send(hello());
 await edgeWs.next((f) => f.type === "welcome");

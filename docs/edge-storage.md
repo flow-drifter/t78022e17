@@ -18,12 +18,12 @@ the edge falls back to `data_dir` (or memory) and reports why.
 
 | `--ssd-dir` | `ssd_dir` | The edge uses |
 |---|---|---|
-| `auto` | absent or `null` | UniFi: `/srv/picket`, once `install` has found a drive. Debian: no SSD |
-| `none` | `"none"` | no SSD, even on UniFi with a drive |
-| a path | the path | that folder, on UniFi or Debian |
+| `auto` | absent or `null` | `/srv/picket`, once `install` has found a drive |
+| `none` | `"none"` | no SSD, even with a drive |
+| a path | the path | that folder |
 
 UniFi OS mounts its drive at `/volume/<uuid>` and keeps `/srv` as a link to `.srv` on it. With no
-`ssd_dir` on UniFi, `picket-edge-update install` uses the drive if `/srv` is `/volume/<uuid>/.srv`
+`ssd_dir`, `picket-edge-update install` uses the drive if `/srv` is `/volume/<uuid>/.srv`
 on a mount at `/volume/<uuid>`, and that mount's source is a block device other than internal flash
 or a virtual one (`/dev/mmcblk*`, `/dev/mtdblock*`, `/dev/loop*`, `/dev/zram*`). It then prepares
 `/srv/picket` and records the drive in `<data_dir>/ssd-id`:

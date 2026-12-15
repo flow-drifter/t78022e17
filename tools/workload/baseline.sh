@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Builds picket-core and picket-edge (release) at each given commit in a scratch directory,
+# Builds picket-core and picket-test-edge (release) at each given commit in a scratch directory,
 # runs the workload harness against each build, alternating the builds run by run in ABBA order
 # (the order reverses every round, so neither build always runs first or on a machine that has
 # drifted further), and writes one results directory per build plus a comparison of each build
@@ -13,7 +13,7 @@
 #   --out DIR       results root (default tools/workload/results)
 #   --scratch DIR   where sources, targets and binaries go (default: a new temp directory,
 #                   deleted at the end unless --keep)
-#   --bins DIR      reuse binaries from DIR/<short-commit>/picket-{core,edge} when present
+#   --bins DIR      reuse binaries from DIR/<short-commit>/picket-{core,test-edge} when present
 #   --harness BIN   reuse a prebuilt picket-workload binary instead of building the harness
 #   --harness-rev R immutable harness revision passed to picket-workload (default: HEAD full SHA)
 #   --compare-base C commit to use as the comparison baseline (default: first COMMIT argument)
@@ -155,9 +155,9 @@ for c in "${commits[@]}"; do
   seen_prefix_sha["$short"]="$sha"
   labels+=("$short")
   dest="$scratch/bins/$short"
-  if [[ -n "$bins" && -x "$bins/$short/picket-core" && -x "$bins/$short/picket-edge" ]]; then
+  if [[ -n "$bins" && -x "$bins/$short/picket-core" && -x "$bins/$short/picket-test-edge" ]]; then
     mkdir -p "$dest"
-    cp "$bins/$short/picket-core" "$bins/$short/picket-edge" "$dest/"
+    cp "$bins/$short/picket-core" "$bins/$short/picket-test-edge" "$dest/"
     echo "== $short: reusing prebuilt binaries"
     continue
   fi
@@ -166,9 +166,9 @@ for c in "${commits[@]}"; do
   rm -rf "$src" && mkdir -p "$src"
   git -C "$repo" archive "$sha" | tar -x -C "$src"
   run_child env -C "$src" CARGO_TARGET_DIR="$scratch/target-$short" \
-    cargo build --release --locked -p picket-core -p picket-edge
+    cargo build --release --locked -p picket-core -p picket-edge --features picket-edge/testkit
   mkdir -p "$dest"
-  cp "$scratch/target-$short/release/picket-core" "$scratch/target-$short/release/picket-edge" "$dest/"
+  cp "$scratch/target-$short/release/picket-core" "$scratch/target-$short/release/picket-test-edge" "$dest/"
   rm -rf "$src" "$scratch/target-$short"
   echo "$sha" > "$dest/COMMIT"
 done
@@ -202,9 +202,9 @@ for ((i = 1; i <= repeat; i++)); do
     fi
     run_child "$harness" run \
       --core-bin "$scratch/bins/$short/picket-core" \
-      --edge-bin "$scratch/bins/$short/picket-edge" \
+      --edge-bin "$scratch/bins/$short/picket-test-edge" \
       --out "$out/$short" --label "$short" --commit "$sha" \
-      --build "cargo build --release --locked; $rustc_v; RUSTFLAGS=${RUSTFLAGS:-}" \
+      --build "cargo build --release --locked --features picket-edge/testkit; $rustc_v; RUSTFLAGS=${RUSTFLAGS:-}" \
       --harness-rev "$harness_rev" \
       --profile "$profile" --repeat 1 --repeat-start "$i" \
       --work-dir "$scratch/work" \

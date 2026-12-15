@@ -14,7 +14,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use crate::api::UpdateResult;
 use crate::fsx::Root;
 use crate::install::{InstallOptions, InstallReport, install};
-use crate::platform::{Layout, Platform, Purpose, UNIT_DIR, load_settings};
+use crate::platform::{LAYOUT, Layout, Purpose, UNIT_DIR, load_settings};
 use crate::release::BINARIES;
 use crate::system::{CmdOutput, RunError, System};
 use crate::units::{self, UPDATE_SERVICE};
@@ -596,16 +596,13 @@ impl System for FakeSystem {
             .ok_or_else(|| io::Error::other("ubnt-device-info: not found"))
     }
 
-    fn run_units(&self, exe: &Path, platform: Platform) -> Result<Vec<u8>, RunError> {
+    fn run_units(&self, exe: &Path) -> Result<Vec<u8>, RunError> {
         let version = exe
             .parent()
             .and_then(Path::file_name)
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
-        self.st
-            .borrow_mut()
-            .calls
-            .push(format!("units {version} --platform {}", platform.as_str()));
+        self.st.borrow_mut().calls.push(format!("units {version}"));
         if !exe.is_file() {
             return Err(RunError::Spawn(io::Error::other("no such file")));
         }
@@ -769,23 +766,21 @@ pub struct World {
 }
 
 impl World {
-    pub fn new(platform: Platform) -> World {
+    pub fn new() -> World {
         let tmp = tempfile::tempdir().unwrap();
         let root = Root::new(tmp.path());
-        let layout = Layout::for_platform(platform);
+        let layout = LAYOUT;
         for d in ["etc/systemd/system", "volume1", "run/systemd/system", "usr/lib"] {
             std::fs::create_dir_all(tmp.path().join(d)).unwrap();
         }
         std::fs::write(tmp.path().join("etc/passwd"), "root:x:0:0::/root:/bin/sh\n").unwrap();
         std::fs::write(tmp.path().join("etc/group"), "root:x:0:\n").unwrap();
-        if platform == Platform::Unifi {
-            std::fs::create_dir_all(tmp.path().join("data/udapi-config/ubios-udapi-server")).unwrap();
-            std::fs::write(
-                tmp.path().join("usr/lib/version"),
-                "UCGF.ipq9574.v6.0.17.1a2b3c4.250430.1720\n",
-            )
-            .unwrap();
-        }
+        std::fs::create_dir_all(tmp.path().join("data/udapi-config/ubios-udapi-server")).unwrap();
+        std::fs::write(
+            tmp.path().join("usr/lib/version"),
+            "UCGF.ipq9574.v6.0.17.1a2b3c4.250430.1720\n",
+        )
+        .unwrap();
         let sys = FakeSystem::new(tmp.path(), &layout);
         let w = World {
             src: tempfile::tempdir().unwrap(),
@@ -829,7 +824,6 @@ impl World {
             &self.root,
             &self.sys,
             &InstallOptions {
-                platform: None,
                 force,
                 src_dir: self.src.path().to_path_buf(),
                 version: version.into(),
@@ -840,7 +834,7 @@ impl World {
     /// The units this version writes for the current `edge.json`.
     pub fn units(&self) -> BTreeMap<String, String> {
         let s = load_settings(&self.root, &self.layout, &self.sys, Purpose::Units).unwrap();
-        units::render(&self.layout, &s)
+        units::render(&s)
     }
 
     pub fn units_json(units: &BTreeMap<String, String>) -> Vec<u8> {
@@ -924,7 +918,6 @@ impl World {
         let r = update::run(&Env {
             root: &self.root,
             sys: &self.sys,
-            platform: self.layout.platform,
             data_dir: None,
         })
         .expect("update run");
@@ -940,7 +933,6 @@ impl World {
             update::run(&Env {
                 root: &self.root,
                 sys: &self.sys,
-                platform: self.layout.platform,
                 data_dir: None,
             })
         }));

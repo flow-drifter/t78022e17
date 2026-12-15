@@ -49,8 +49,7 @@ pub struct AllowsFile {
 pub struct StoredAllow {
     pub allow_id: String,
     pub kind: AllowKind,
-    /// The device: its MAC, else its address (never a client entry: a range can hold many
-    /// devices).
+    /// The device: its MAC, else its address.
     pub device: String,
     /// The device's name in logs (client name, else MAC), if any.
     #[serde(default, skip_serializing_if = "Option::is_none")]

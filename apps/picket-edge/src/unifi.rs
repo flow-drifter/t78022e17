@@ -20,7 +20,7 @@
 //! The helper's `DNSFILTER` chain check, where it runs, may still see Ad Blocking.
 //!
 //! [`DNSMASQ_CONFIG`] covers UCG-Fiber 6.0.19 (`/run/dnsmasq.dns.conf.d/main.conf` and
-//! `/run/dnsmasq.dhcp.conf.d/`), older UniFi OS (`/run/dnsmasq.conf.d`), and Debian defaults.
+//! `/run/dnsmasq.dhcp.conf.d/`), older UniFi OS (`/run/dnsmasq.conf.d`), and dnsmasq's defaults.
 //! Turning Encrypted DNS off leaves a stale `/run/dnscrypt-proxy-doh-0.toml` on disk, so
 //! detection reads dnsmasq config files rather than checking for `.toml` files. Similarly,
 //! `/run/utm_dns_filtering.sock` and `/run/utm_content_filtering_log.sock` exist permanently at
@@ -47,7 +47,7 @@ pub const DNSFILTER_FILES: [&str; 3] = [
     DNSFILTER_FILE,
 ];
 /// dnsmasq's config files and `conf-dir`s: `/run/dnsmasq.dns.conf.d` (UCG-Fiber 6.0.19
-/// `main.conf`), `/run/dnsmasq.conf.d`, `/run/dnsmasq.dhcp.conf.d`, and Debian defaults.
+/// `main.conf`), `/run/dnsmasq.conf.d`, `/run/dnsmasq.dhcp.conf.d`, and dnsmasq's defaults.
 pub const DNSMASQ_CONFIG: [&str; 5] = [
     "/run/dnsmasq.dns.conf.d",
     "/run/dnsmasq.conf.d",

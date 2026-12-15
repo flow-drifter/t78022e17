@@ -22,7 +22,7 @@ import { useDeleteEntity, useEntity } from "@/api/queries";
 import type { ProfileDef, ResolvedView } from "@/api/types";
 import { endFollow, followEffects } from "@/features/rollout/follow";
 import { ConfigRollout, followConfigChange, useEdgeStatuses } from "@/features/rollout/rollout";
-import { profileFollowKey, useProfileCopySource, useProfileResolved, useReach } from "./data";
+import { profileFollowKey, useProfileCopySource, useProfileResolved } from "./data";
 import { ProfileHistory } from "./history";
 import { ProfileImpact } from "./impact";
 import { FIELDS, bodyOf, copyOf, fieldOf, overridesOf } from "./model";
@@ -61,7 +61,6 @@ function SaveWarnings({ api }: { api: ProfileFormApi }) {
 function DeleteProfile({ profile, allowNext }: { profile: ProfileDef; allowNext: () => void }) {
   const id = profile.id ?? "";
   const navigate = useNavigate();
-  const { reach, failed, defaultProfile } = useReach(id);
   const edges = useEdgeStatuses();
   const remove = useDeleteEntity("profiles");
   const assignments = useProfileUsage();
@@ -73,33 +72,6 @@ function DeleteProfile({ profile, allowNext }: { profile: ProfileDef; allowNext:
   else if (assignments.isPending) body = <Explain>Checking profile assignments…</Explain>;
   else if (assignments.isError) body = <Explain>Cannot check the assignments that use this profile.</Explain>;
   else if (bound) body = <Explain>Remove this profile’s assignments in <Link className="underline" to="/networks">Networks</Link> before deleting it.</Explain>;
-  else if (!reach) body = <Explain>{failed ? "Whether anything still uses this profile could not be read. Core refuses the delete if a client entry assigns it or it is the default." : "Checking what uses this profile…"}</Explain>;
-  else if (reach.isDefault || reach.entries.length > 0)
-    body = (
-      <div className="space-y-1.5 text-body">
-        <p>Core refuses to delete a profile that is still named. Change these first:</p>
-        <ul className="list-disc space-y-0.5 pl-5">
-          {reach.isDefault && (
-            <li>
-              It is the default profile ({defaultProfile}).{" "}
-              <Link to="/devices" search={{ tab: "clients" }} className="underline underline-offset-2">
-                Choose another default
-              </Link>
-              .
-            </li>
-          )}
-          {reach.entries.map((c) => (
-            <li key={c.name}>
-              The client entry{" "}
-              <Link to="/clients/$clientName" params={{ clientName: c.name ?? "" }} className="underline underline-offset-2">
-                <SafeText>{c.name}</SafeText>
-              </Link>{" "}
-              assigns it.
-            </li>
-          ))}
-        </ul>
-      </div>
-    );
   else
     body = (
       <div className="space-y-2">
@@ -119,7 +91,7 @@ function DeleteProfile({ profile, allowNext }: { profile: ProfileDef; allowNext:
         title={`Delete the profile ${profile.name || id}?`}
         effect="A device set up with this profile's DoH URL or DoT name is refused at that address afterwards; which devices use those is not known here. Its queries already in the query log stay until retention removes them."
         consumers={{ state: "known", items: [] }}
-        none="No client entry assigns it and it is not the default profile."
+        none="No assignment uses it."
         confirmLabel="Delete profile"
         destructive
         onConfirm={() => {
@@ -207,7 +179,6 @@ export function ProfilePage() {
   const profile = useEntity("profiles", profileId);
   // What it sets here and what it inherits (#71): the form's provenance and what a save sends.
   const resolved = useProfileResolved(profileId);
-  const { defaultProfile } = useReach(profileId);
   const p = profile.data;
   return (
     <div className="space-y-4">
@@ -220,7 +191,6 @@ export function ProfilePage() {
             <PairBadge k="Profile id" mono>
               {profileId}
             </PairBadge>
-            {defaultProfile === profileId && <StatusBadge tone="info">Default profile</StatusBadge>}
             {p?.system && <StatusBadge title="Picket made this profile and needs it. It can be edited in part, not deleted.">System</StatusBadge>}
           </PairBadges>
         }
@@ -286,7 +256,7 @@ export function NewProfilePage() {
       <PageHeader
         title="New profile"
         crumbs={[{ label: "Profiles", to: "/profiles" }, { label: "New profile" }]}
-        description="Choose how this profile handles DNS. Assign it in Networks through a UniFi network, client group or device tag. Standalone edges use their own assignments."
+        description="Choose how this profile handles DNS. Assign it in Networks through a UniFi network, client group or device tag."
       />
       {search.from ? (
         <QueryView query={{ data: source ?? (copy.error ? undefined : copy.data), isPending: copy.isPending, error: source ? null : copy.error, refetch: copy.refetch }} what="The profile to copy" rows={6}>

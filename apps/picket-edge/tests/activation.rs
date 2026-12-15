@@ -59,13 +59,13 @@ fn dirs() -> Dirs {
 
 fn tuning(d: &Dirs, synced: bool) -> Tuning {
     let mut t = Tuning {
-        platform: Some(picket_edge::paths::HostPlatform::Debian),
         clock: Some(picket_edge::clock::Clock::fixed(synced)),
         update_result: Some(d.data.join("no-update-result.json")),
         service: Some(false),
         firmware_file: d.data.join("no-such-version-file"),
         ..Default::default()
     };
+    picket_edge::testkit::simulate(&mut t);
     t.session.heartbeat = Duration::from_millis(300);
     t.session.backoff_min = Duration::from_millis(50);
     t.session.backoff_max = Duration::from_millis(300);
@@ -110,9 +110,9 @@ fn ok_upstream() -> impl Fn(&Msg, &[u8]) -> Act + Send + Sync + 'static {
 
 fn config(up: &FakeUpstream, bundles: Value) -> Value {
     json!({
-        "edge": {"id": "e-01", "name": "test-edge", "platform": "debian"},
+        "edge": {"id": "e-01", "name": "test-edge"},
         "listeners": [{"id": "lan-dns", "proto": "dns", "bind": "127.0.0.1:0"}],
-        "default_profile": "default",
+        "lan": "default",
         "profiles": {"default": {"upstream_group": "g", "block": ["b"], "block_response": {"type": "nxdomain", "ttl": 10}}},
         "upstreams": {"up1": plain_upstream(up, "udp")},
         "upstream_groups": {"g": {"upstreams": ["up1"], "strategy": "failover"}},
@@ -138,7 +138,7 @@ async fn blocked(r: &Running, name: &str) -> bool {
 async fn wait_live(r: &Running, id: &str) {
     let edge = Arc::clone(&r.edge);
     assert!(
-        wait_until(T, || edge.active().object_id.as_deref() == Some(id)
+        wait_until(T, || crate::support::live(&edge, id)
             && !edge.dns.listeners.local_addrs("lan-dns").is_empty())
         .await,
         "object {id} live; convergence {:?}",
@@ -273,7 +273,7 @@ async fn base_deltas_hot_cold_moves_and_a_head_without_a_cold_part() {
             .is_some_and(|c| c.page_reads > 0),
         "cold keys were read from the page file"
     );
-    // The files are on disk (Debian: data_dir holds hot and cold parts), with active.json.
+    // The files are on disk (`cold_in_data_dir`: data_dir holds hot and cold parts), with active.json.
     assert!(d.data.join("bundles/active.json").exists());
     assert!(d.data.join(format!("bundles/b/heads/{id1}.json")).exists());
     for f in page_files(&b1.head, &b1.blobs) {
@@ -1421,10 +1421,10 @@ async fn verdict_sets_wait_for_a_synchronised_clock() {
     let addr = *r.edge.dns.listeners.local_addrs("lan-dns").first().unwrap();
     let m = udp_q(addr, &Q::new("listed.example", 1)).await;
     assert_eq!(
-        m.rcode, 0,
-        "a record's expiry can't be judged yet: the set answers nothing"
+        m.rcode, 5,
+        "the assignment's lease can't be judged yet: every query is refused"
     );
-    assert_eq!(module.calls(), 1, "the provider answers instead");
+    assert_eq!(module.calls(), 0);
     r.shutdown().await;
 }
 
@@ -5092,7 +5092,7 @@ async fn unavailable_sync_module_preserves_the_active_dns_configuration() {
     let d = dirs();
     write_edge_json(&d.config, None, json!({}));
     let r = start(&d, tuning(&d, true)).await;
-    let mut cfg = json!({"default_profile":"main","profiles":{"main":{"upstream_group":"g"}},
+    let mut cfg = json!({"lan":"main","profiles":{"main":{"upstream_group":"g"}},
         "upstreams":{"u":{"protocol":"udp","ip":"127.0.0.1","port":9}},"upstream_groups":{"g":{"upstreams":["u"]}}});
     let target = |v, n: u8| ActivationTarget {
         object_id: format!("{n:064x}"),
@@ -6665,8 +6665,8 @@ fn an_edge_at_60_percent_of_its_overlay_budget_plans_a_routine_delta_as_normal()
 /// The policy of [`config`] without its upstream (the planner reads no upstream).
 fn config_policy() -> Value {
     json!({
-        "edge": {"id": "e-01", "name": "test-edge", "platform": "debian"},
-        "default_profile": "default",
+        "edge": {"id": "e-01", "name": "test-edge"},
+        "lan": "default",
         "profiles": {"default": {"upstream_group": "g", "block": ["b"], "block_response": {"type": "nxdomain", "ttl": 10}}},
         "upstream_groups": {"g": {"upstreams": [], "strategy": "failover"}},
     })
@@ -7894,7 +7894,6 @@ struct ObjectCoverage {
     /// Some query's client-visible result differs between the revisions.
     differs: usize,
     profiles_changed: usize,
-    clients_changed: usize,
     /// An injected failure fired `activation_failed`.
     failed: usize,
     /// A failure injected after the attempt published a state of its own (not O exactly).
@@ -7939,7 +7938,7 @@ struct ObjectCoverage {
     /// the queried name: the response stage decided it, on the alias the answer goes through.
     cname_blocked: usize,
     /// Those where one name answers two ways to two clients of one profile that differ only in
-    /// which one `$client=laptop` names, and those where they differ only in the `kids` tag: with
+    /// which one `$client` names, and those where they differ only in the `kids` tag: with
     /// the same profile and bundles, only a `$client` or a `$ctag` rule can do that.
     client_named: usize,
     client_tagged: usize,
@@ -7988,7 +7987,7 @@ impl ObjectCoverage {
         self.provider_scoped += usize::from(rev.attaches() && rev.scoped());
         self.cname_blocked += usize::from(objects::cname_stage_block(rev, reference, queries));
         self.verdict_blocked += usize::from(objects::verdict_set_blocked(rev, reference, queries));
-        let (by_name, by_tag) = objects::client_differs(rev, reference, queries);
+        let (by_name, by_tag) = objects::client_differs(reference, queries);
         self.client_named += usize::from(by_name);
         self.client_tagged += usize::from(by_tag);
     }
@@ -8133,7 +8132,6 @@ fn a_destination_head_is_served_only_in_exactly_its_parts() {
         let rev = objects::ObjectRevision {
             bundles: [("a".to_owned(), spec)].into(),
             profiles: Default::default(),
-            clients: vec![None; objects::CLIENTS.len()],
             provider: None,
         };
         let b = rev.build("a");
@@ -8237,7 +8235,7 @@ enum Gate {
 }
 
 /// The parity gate over object-level transitions (#153 §3.11, step 6's first commit): random old
-/// and new objects whose allow and block bundles, profile lists and client table change, every
+/// and new objects whose allow and block bundles and profile lists change, every
 /// publication's client-visible result checked on the DNS pipeline. Forward, with a failure at a
 /// random part reverting to O (then the retry, or the rollback first; or core skipping the failed
 /// target for another, the edge going from O to that one), and the way back.
@@ -8279,7 +8277,7 @@ async fn object_transitions_degraded_never_block_what_the_split_leaves_alone() {
 /// 1.7 MiB in shards of 30 to 110 KiB, and `p`, whose sixteen shards of about 80 KiB each swap
 /// on their own, under a `bundle_budget_mib` drawn per seed for each way, from what either
 /// revision holds (a plan refused for it is offered again with 1 MiB more) to ample. Half the
-/// seeds keep `a`, `b` and the client table as O has them, so the staged groups stay small. So
+/// seeds keep `a` and `b` as O has them, so the staged groups stay small. So
 /// an attempt runs at once, in random batches as planned, or degraded where a staged group
 /// doesn't fit. Every seed fails, at a padded bundle's last shard, and reverts under a revert
 /// budget drawn per seed (its attempt's, or more), as the batches went out or several at once.
@@ -8313,8 +8311,6 @@ fn transitional_candidates_follow_the_naming_client_and_the_ladders_first_decisi
             .into_iter()
             .collect(),
     };
-    // tablet and laptop and lab-pi have no profile; lab, the /24 lab-pi is inside, has one.
-    let clients = vec![None, None, Some("default".to_owned()), None];
     let filler = |b: &str| format!("||filler-{b}.demo^");
     let revisions = |c: &[String], a: &[String]| {
         let mut block = vec!["a".to_owned()];
@@ -8332,7 +8328,6 @@ fn transitional_candidates_follow_the_naming_client_and_the_ladders_first_decisi
         let old = ObjectRevision {
             bundles: bundles.clone(),
             profiles: [("default".to_owned(), profile(&[]))].into(),
-            clients: clients.clone(),
             provider: None,
         };
         bundles.insert("a".to_owned(), spec(BundlePurpose::Block, a));
@@ -8340,12 +8335,12 @@ fn transitional_candidates_follow_the_naming_client_and_the_ladders_first_decisi
         let new = ObjectRevision {
             bundles,
             profiles: [("default".to_owned(), profile(&["x"]))].into(),
-            clients: clients.clone(),
             provider: None,
         };
         (old, new)
     };
-    let sources = ["10.0.0.2", "10.0.1.5", "10.0.1.7", "192.168.9.9"];
+    // All four on the network's profile.
+    let sources = ["127.0.0.2", "127.0.0.3", "127.0.0.4", "127.0.0.5"];
     let queries: Vec<ObjectQuery> = sources
         .iter()
         .map(|s| ObjectQuery {
@@ -8371,11 +8366,11 @@ fn transitional_candidates_follow_the_naming_client_and_the_ladders_first_decisi
             .collect::<Vec<bool>>()
     };
     let block = format!("||{n}^");
-    // A target exception for the named client: the laptop (no profile of its own) gets it.
-    let excepted = [filler("a"), block.clone(), format!("@@||{n}^$client=laptop")];
+    // A target exception for the named client: the first gets it.
+    let named = objects::CLIENT_NAMED;
+    let excepted = [filler("a"), block.clone(), format!("@@||{n}^$client='{named}'")];
     assert_eq!(candidates(&[], &excepted), [false, true, true, true]);
-    // A target block for the tag: lab-pi, more specific than the lab range whose profile it is
-    // served by, names the client and carries `kids`; the rest of the lab doesn't.
+    // A target block for the tag: the third alone carries `kids`.
     let tagged = [filler("a"), format!("||{n}^$ctag=kids")];
     assert_eq!(candidates(&[], &tagged), [false, false, true, false]);
     // An earlier rewrite in the running ladder answers before `a`: no candidate, and with it
@@ -8404,7 +8399,7 @@ async fn object_gate(gate: Gate) {
         violations.summary()
     );
     assert!(
-        coverage.differs > 0 && coverage.profiles_changed > 0 && coverage.clients_changed > 0,
+        coverage.differs > 0 && coverage.profiles_changed > 0,
         "{coverage:?}"
     );
     assert!(
@@ -8846,8 +8841,7 @@ async fn check_object_transition(
     while new == old {
         new = ObjectRevision::random(&mut rng, Some(&old));
     }
-    // Under random headroom, half the seeds keep `a`, `b` and the client table as O has them (the
-    // client table is a global field: a change taints every profile, `pad` too). The staged
+    // Under random headroom, half the seeds keep `a` and `b` as O has them. The staged
     // groups are then small, and `p`'s shards swap on their own, in batches as planned with no
     // group split.
     let keep = headroom && rng.below(2) == 0;
@@ -8857,7 +8851,6 @@ async fn check_object_transition(
                 rev.bundles.insert(name.to_owned(), spec.clone());
             }
         }
-        rev.clients.clone_from(&o.clients);
     }
     if keep {
         kept(&mut new, &old);
@@ -8872,7 +8865,7 @@ async fn check_object_transition(
     let rollback = rng.below(2) == 0;
     // Half the degraded seeds keep one profile out of the split: `kids` lists only the bundles the
     // transition leaves as they are or adds or drops whole (the same in both revisions, or in one
-    // only), and the tablet is on it in both. Its queries are those the split leaves alone.
+    // only), which one client is on. Its queries are those the split leaves alone.
     if degraded && rng.below(2) == 0 {
         let whole = |b: &String| match (old.bundles.get(b), new.bundles.get(b)) {
             (Some(o), Some(n)) => o == n,
@@ -8900,7 +8893,6 @@ async fn check_object_transition(
                 p.include.retain(whole);
                 p.exclude.retain(whole);
             }
-            r.clients[0] = Some("kids".to_owned());
         }
         if o != n {
             (old, new) = (o, n);
@@ -8981,7 +8973,6 @@ async fn check_object_transition(
     };
     cov.seeds += 1;
     cov.profiles_changed += usize::from(old.profiles != new.profiles);
-    cov.clients_changed += usize::from(old.clients != new.clients);
 
     let queries = Arc::new(objects::corpus());
     // A CNAMED name's answer goes through its alias, so the response stage has a name of its own.
@@ -9050,12 +9041,11 @@ async fn check_object_transition(
         send,
     }));
     let r = start(&d, t).await;
-    let Some(at_old) = until_object(&mut recv, &cfg_old, |_| {}).await else {
-        v.0.push(phase("initial: O never went live"));
-        r.shutdown().await;
-        return;
-    };
-    let ref_old = at_old.seen.clone();
+    wait_live(&r, &cfg_old).await;
+    activation_ended(&r).await;
+    let ref_old = objects::evaluate(&r.edge, &queries).await;
+    let at_old = objects::ObjectPublication::of(&r.edge, &r.edge.active(), ref_old.clone());
+    while recv.try_recv().is_ok() {}
     let old_versions = at_old.versions.clone();
     if headroom {
         // Each way's budget: from what either revision holds (less than a MiB of headroom, 1 MiB
@@ -9776,7 +9766,7 @@ impl Watch {
         let queries = names
             .iter()
             .map(|n| objects::ObjectQuery {
-                client: "10.0.0.1".parse().unwrap(),
+                client: "127.0.0.1".parse().unwrap(),
                 name: n.clone(),
             })
             .collect();
@@ -11244,7 +11234,7 @@ impl LeftoverAnswers {
         let queries = names
             .into_iter()
             .map(|name| objects::ObjectQuery {
-                client: "10.0.0.1".parse().unwrap(),
+                client: "127.0.0.1".parse().unwrap(),
                 name,
             })
             .collect();

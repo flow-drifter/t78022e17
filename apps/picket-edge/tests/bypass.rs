@@ -28,16 +28,20 @@ use picket_edge::service::{self, Options, Running, Tuning};
 const T: Duration = Duration::from_secs(30);
 const SNI: &str = "dns.home.arpa";
 
+/// Neighbour changes on the simulated LAN.
+fn on_lan(changes: &[picket_edge::neighbours::Change]) -> Vec<(picket_edge::neighbours::Change, u32)> {
+    changes.iter().map(|c| (*c, picket_edge::testkit::LINK)).collect()
+}
+
 fn tuning(d: &Dirs, socket: PathBuf) -> Tuning {
     let mut t = Tuning {
-        platform: Some(picket_edge::paths::HostPlatform::Debian),
         clock: Some(picket_edge::clock::Clock::fixed(true)),
-        neighbours: Some(picket_edge::neighbours::Neighbours::new()),
         update_result: Some(d.data.join("no-update-result.json")),
         service: Some(false),
         firmware_file: d.data.join("no-such-version-file"),
         ..Default::default()
     };
+    picket_edge::testkit::simulate(&mut t);
     t.session.heartbeat = Duration::from_millis(300);
     t.session.backoff_min = Duration::from_millis(50);
     t.session.backoff_max = Duration::from_millis(300);
@@ -62,12 +66,12 @@ fn ok_upstream() -> impl Fn(&Msg, &[u8]) -> Act + Send + Sync + 'static {
 
 fn config(up: &FakeUpstream, head: &str, bypass: Value, firewall: Value) -> Value {
     json!({
-        "edge": {"id": "e-01", "name": "test-edge", "platform": "debian"},
+        "edge": {"id": "e-01", "name": "test-edge"},
         "listeners": [
             {"id": "lan-dns", "proto": "dns", "bind": "127.0.0.1:0"},
             {"id": "lan-doh", "proto": "doh", "bind": "127.0.0.1:0", "tls": {"managed": SNI}, "api": true},
         ],
-        "default_profile": "default",
+        "lan": "default",
         "profiles": {"default": {"upstream_group": "g", "block": ["b"], "temporary_allows": bypass,
             "block_response": {"type": "null_ip", "ttl": 10}}},
         "upstreams": {"up1": plain_upstream(up, "udp")},
@@ -120,7 +124,7 @@ async fn env(bypass: Value, firewall: Value, socket: Option<PathBuf>) -> Env {
     .unwrap();
     let edge = Arc::clone(&r.edge);
     assert!(
-        wait_until(T, || edge.active().object_id.as_deref() == Some(id.as_str())
+        wait_until(T, || crate::support::live(&edge, id.as_str())
             && !edge.dns.listeners.local_addrs("lan-dns").is_empty()
             && edge.dns.certs.slot("lan-doh").is_some_and(|s| s.has_cert())
             && !edge.dns.listeners.local_addrs("lan-doh").is_empty()
@@ -428,7 +432,7 @@ async fn with_block_ttl(e: &Env, bypass: Value, ttl: u32) {
     let id = e.core.set_config(&cfg);
     e.core.changed(&id);
     let edge = Arc::clone(&e.r.edge);
-    assert!(wait_until(T, || edge.active().object_id.as_deref() == Some(id.as_str())).await);
+    assert!(wait_until(T, || crate::support::live(&edge, id.as_str())).await);
 }
 
 /// A browser may still hold an earlier block answer for the name with a longer hold than the
@@ -582,7 +586,7 @@ async fn bypass_off_is_refused_and_core_revokes_allows() {
     let id = e.core.set_config(&cfg);
     e.core.changed(&id);
     let edge = Arc::clone(&e.r.edge);
-    assert!(wait_until(T, || edge.active().object_id.as_deref() == Some(id.as_str())).await);
+    assert!(wait_until(T, || crate::support::live(&edge, id.as_str())).await);
     let (st, v) = e
         .ext(
             "PATCH",
@@ -1149,9 +1153,14 @@ async fn a_moved_address_never_gets_the_old_devices_ip_allow_back() {
     .await;
     let edge = Arc::clone(&e.r.edge);
     helper_takes_allows(&edge).await;
-    let (a, b) = ([0x02, 0, 0, 0, 0, 0x0a], [0x02, 0, 0, 0, 0, 0x0b]);
+    let (a, b) = ([0x02, 0, 0, 0, 1, 0x0a], [0x02, 0, 0, 0, 1, 0x0b]);
     let (x, y): (IpAddr, IpAddr) = ("127.0.0.1".parse().unwrap(), "127.0.0.2".parse().unwrap());
-    edge.neighbours.apply(&[Change::Upsert { ip: x, mac: a }]);
+    // Device a keeps another address throughout: one left with none loses the allow itself.
+    let z: IpAddr = "127.0.0.3".parse().unwrap();
+    edge.neighbours.apply_on(&on_lan(&[
+        Change::Upsert { ip: x, mac: a },
+        Change::Upsert { ip: z, mac: a },
+    ]));
     let (st, v) = e
         .ext(
             "PATCH",
@@ -1173,18 +1182,20 @@ async fn a_moved_address_never_gets_the_old_devices_ip_allow_back() {
         h.members("picket4")
     );
     // The address moves to device b: a's allow and grant stop covering it.
-    edge.neighbours.apply(&[Change::Upsert { ip: x, mac: b }]);
+    edge.neighbours
+        .apply_on(&on_lan(&[Change::Upsert { ip: x, mac: b }]));
     assert!(
         wait_until(T, || !h.has("picket4", Some("127.0.0.1"), "1.2.3.4")
             && !h.has("picket4", Some("127.0.0.1"), "93.184.216.34")
-            && stored().addresses.is_empty())
+            && stored().addresses == ["127.0.0.3"])
         .await,
         "{:?} {:?}",
         h.members("picket4"),
         stored().addresses
     );
     // Device a gains another address: its allow and grant cover that one, and b's stays out.
-    edge.neighbours.apply(&[Change::Upsert { ip: y, mac: a }]);
+    edge.neighbours
+        .apply_on(&on_lan(&[Change::Upsert { ip: y, mac: a }]));
     // The synchronisation point for the checks below is each of the change's two handlers having
     // finished, shown by its positive effect alone (never by the absence of b's entries, which
     // would wait a regression out): the bypass re-check's entry for a's new address and its
@@ -1208,7 +1219,9 @@ async fn a_moved_address_never_gets_the_old_devices_ip_allow_back() {
         "b got a's allow back: {:?}",
         h.members("picket4")
     );
-    assert_eq!(stored().addresses, vec!["127.0.0.2".to_owned()]);
+    let mut addresses = stored().addresses;
+    addresses.sort();
+    assert_eq!(addresses, ["127.0.0.2", "127.0.0.3"]);
     e.r.shutdown().await;
 }
 
@@ -1464,8 +1477,9 @@ async fn a_refused_new_address_leaves_the_devices_other_new_address_covered() {
     .await;
     let edge = Arc::clone(&e.r.edge);
     helper_takes_allows(&edge).await;
-    let a = [0x02, 0, 0, 0, 0, 0x0a];
-    edge.neighbours.apply(&[Change::Upsert { ip: x, mac: a }]);
+    let a = [0x02, 0, 0, 0, 1, 0x0a];
+    edge.neighbours
+        .apply_on(&on_lan(&[Change::Upsert { ip: x, mac: a }]));
     let (st, v) = e
         .ext(
             "PATCH",
@@ -1476,8 +1490,10 @@ async fn a_refused_new_address_leaves_the_devices_other_new_address_covered() {
     let id = v[0]["allow_id"].as_str().unwrap().to_owned();
     let stored = || edge.allows.list().into_iter().find(|s| s.allow_id == id).unwrap();
     // The device gains two addresses at once; the helper refuses y's entry.
-    edge.neighbours
-        .apply(&[Change::Upsert { ip: y, mac: a }, Change::Upsert { ip: z, mac: a }]);
+    edge.neighbours.apply_on(&on_lan(&[
+        Change::Upsert { ip: y, mac: a },
+        Change::Upsert { ip: z, mac: a },
+    ]));
     // A device re-check of its own, whatever the one the event started has done: it takes the
     // bypass lock, so the expansion has finished once it returns.
     edge.bypass.recheck_device(&edge, &format_mac(&a)).await;
@@ -1512,9 +1528,10 @@ async fn a_listed_address_whose_entry_was_taken_is_covered_again_by_a_recheck() 
     .await;
     let edge = Arc::clone(&e.r.edge);
     helper_takes_allows(&edge).await;
-    let a = [0x02, 0, 0, 0, 0, 0x0a];
+    let a = [0x02, 0, 0, 0, 1, 0x0a];
     let x: IpAddr = "127.0.0.1".parse().unwrap();
-    edge.neighbours.apply(&[Change::Upsert { ip: x, mac: a }]);
+    edge.neighbours
+        .apply_on(&on_lan(&[Change::Upsert { ip: x, mac: a }]));
     let (st, v) = e
         .ext(
             "PATCH",
@@ -1563,21 +1580,23 @@ async fn an_address_that_moves_during_the_ack_wait_is_not_stored_with_the_allow(
     .await;
     let edge = Arc::clone(&e.r.edge);
     helper_takes_allows(&edge).await;
-    let (a, b) = ([0x02, 0, 0, 0, 0, 0x0a], [0x02, 0, 0, 0, 0, 0x0b]);
-    let (x, y): (IpAddr, IpAddr) = ("127.0.0.1".parse().unwrap(), "127.0.0.2".parse().unwrap());
-    let (xs, ys) = ("127.0.0.1".to_owned(), "127.0.0.2".to_owned());
+    let (a, b) = ([0x02, 0, 0, 0, 1, 0x0a], [0x02, 0, 0, 0, 1, 0x0b]);
+    let (x, y): (IpAddr, IpAddr) = ("127.0.0.2".parse().unwrap(), "127.0.0.1".parse().unwrap());
+    let (xs, ys) = ("127.0.0.2".to_owned(), "127.0.0.1".to_owned());
     // One request while `x` moves from a to b, its acks held back until the move is through.
     let moving = |entry: Value| {
         let (edge, gate, h) = (Arc::clone(&edge), &gate, &h);
         let e = &e;
         async move {
-            edge.neighbours.apply(&[Change::Upsert { ip: x, mac: a }]);
+            edge.neighbours
+                .apply_on(&on_lan(&[Change::Upsert { ip: x, mac: a }]));
             gate.held.store(0, Ordering::SeqCst);
             gate.hold.send_replace(true);
             let req = e.ext("PATCH", Some(json!([entry])));
             let mover = async {
                 assert!(wait_until(T, || gate.held.load(Ordering::SeqCst) > 0).await);
-                edge.neighbours.apply(&[Change::Upsert { ip: x, mac: b }]);
+                edge.neighbours
+                    .apply_on(&on_lan(&[Change::Upsert { ip: x, mac: b }]));
                 // The firewall has handled the move once the old device's allow no longer
                 // covers the address in its own view (the kernel follows after the ack).
                 assert!(
@@ -1592,15 +1611,17 @@ async fn an_address_that_moves_during_the_ack_wait_is_not_stored_with_the_allow(
             let ((st, v), ()) = tokio::join!(req, mover);
             assert_eq!(st, 200, "{v}");
             assert!(
-                wait_until(T, || !h.has("picket4", Some("127.0.0.1"), "1.2.3.4")).await,
+                wait_until(T, || !h.has("picket4", Some("127.0.0.2"), "1.2.3.4")).await,
                 "b got a's allow: {:?}",
                 h.members("picket4")
             );
             v
         }
     };
-    edge.neighbours
-        .apply(&[Change::Upsert { ip: x, mac: a }, Change::Upsert { ip: y, mac: a }]);
+    edge.neighbours.apply_on(&on_lan(&[
+        Change::Upsert { ip: x, mac: a },
+        Change::Upsert { ip: y, mac: a },
+    ]));
     // A new allow: made for both of a's addresses, stored with only the one a still holds.
     let v = moving(json!({"ip": "1.2.3.4", "expires_at": now() + 600})).await;
     let id = v[0]["allow_id"].as_str().unwrap().to_owned();
@@ -1608,16 +1629,17 @@ async fn an_address_that_moves_during_the_ack_wait_is_not_stored_with_the_allow(
     assert_eq!(stored().addresses, vec![ys.clone()]);
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert!(
-        !h.has("picket4", Some("127.0.0.1"), "1.2.3.4"),
+        !h.has("picket4", Some("127.0.0.2"), "1.2.3.4"),
         "b got a's allow: {:?}",
         h.members("picket4")
     );
-    assert!(h.has("picket4", Some("127.0.0.2"), "1.2.3.4"));
+    assert!(h.has("picket4", Some("127.0.0.1"), "1.2.3.4"));
     // Device a gets x back (it gains it again): a re-check lists it again.
-    edge.neighbours.apply(&[Change::Upsert { ip: x, mac: a }]);
+    edge.neighbours
+        .apply_on(&on_lan(&[Change::Upsert { ip: x, mac: a }]));
     assert!(
         wait_until(T, || stored().addresses.contains(&xs)
-            && h.has("picket4", Some("127.0.0.1"), "1.2.3.4"))
+            && h.has("picket4", Some("127.0.0.2"), "1.2.3.4"))
         .await,
         "{:?} {:?}",
         stored().addresses,
@@ -1630,11 +1652,11 @@ async fn an_address_that_moves_during_the_ack_wait_is_not_stored_with_the_allow(
     assert_eq!(stored().expires_at.as_second(), until);
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert!(
-        !h.has("picket4", Some("127.0.0.1"), "1.2.3.4"),
+        !h.has("picket4", Some("127.0.0.2"), "1.2.3.4"),
         "b got a's allow: {:?}",
         h.members("picket4")
     );
-    assert!(h.has("picket4", Some("127.0.0.2"), "1.2.3.4"));
+    assert!(h.has("picket4", Some("127.0.0.1"), "1.2.3.4"));
     // allows.json holds the same.
     let file: Value = serde_json::from_slice(&std::fs::read(e._d.data.join("allows.json")).unwrap()).unwrap();
     let rec = file["allows"]
@@ -1668,7 +1690,7 @@ async fn activate_bypass(e: &Env, bypass: Value) {
         .set_config(&config(&e.up, &e.head, bypass, json!({"interfaces": []})));
     e.core.changed(&id);
     let edge = Arc::clone(&e.r.edge);
-    assert!(wait_until(T, || edge.active().object_id.as_deref() == Some(id.as_str())).await);
+    assert!(wait_until(T, || crate::support::live(&edge, id.as_str())).await);
 }
 
 fn revoked_by_config(e: &Env) -> bool {
@@ -1761,9 +1783,10 @@ async fn missed_neighbour_events_are_made_up_by_a_full_recheck() {
     .await;
     let edge = Arc::clone(&e.r.edge);
     helper_takes_allows(&edge).await;
-    let a = [0x02, 0, 0, 0, 0, 0x0a];
+    let a = [0x02, 0, 0, 0, 1, 0x0a];
     let (x, y): (IpAddr, IpAddr) = ("127.0.0.1".parse().unwrap(), "127.0.0.2".parse().unwrap());
-    edge.neighbours.apply(&[Change::Upsert { ip: x, mac: a }]);
+    edge.neighbours
+        .apply_on(&on_lan(&[Change::Upsert { ip: x, mac: a }]));
     let (st, v) = e
         .ext(
             "PATCH",
@@ -1776,10 +1799,10 @@ async fn missed_neighbour_events_are_made_up_by_a_full_recheck() {
     for i in 0..3000u32 {
         burst.push(Change::Upsert {
             ip: IpAddr::from([10, 99, (i >> 8) as u8, i as u8]),
-            mac: [0x02, 0, 0, 0, 1, (i % 200) as u8],
+            mac: [0x02, 0, 0, 0, 2, (i % 200) as u8],
         });
     }
-    edge.neighbours.apply(&burst);
+    edge.neighbours.apply_on(&on_lan(&burst));
     assert!(
         wait_until(T, || h.has("picket4", Some("127.0.0.2"), "1.2.3.4")).await,
         "{:?}",
@@ -1793,7 +1816,7 @@ async fn activate_with(e: &Env, bypass: Value, firewall: Value) {
     let id = e.core.set_config(&config(&e.up, &e.head, bypass, firewall));
     e.core.changed(&id);
     let edge = Arc::clone(&e.r.edge);
-    assert!(wait_until(T, || edge.active().object_id.as_deref() == Some(id.as_str())).await);
+    assert!(wait_until(T, || crate::support::live(&edge, id.as_str())).await);
 }
 
 fn enforce_lo() -> Value {
@@ -1815,9 +1838,10 @@ async fn an_expansion_allows_json_cannot_take_is_still_revoked_in_full() {
     .await;
     let edge = Arc::clone(&e.r.edge);
     helper_takes_allows(&edge).await;
-    let a = [0x02, 0, 0, 0, 0, 0x0a];
+    let a = [0x02, 0, 0, 0, 1, 0x0a];
     let (x, y): (IpAddr, IpAddr) = ("127.0.0.1".parse().unwrap(), "127.0.0.2".parse().unwrap());
-    edge.neighbours.apply(&[Change::Upsert { ip: x, mac: a }]);
+    edge.neighbours
+        .apply_on(&on_lan(&[Change::Upsert { ip: x, mac: a }]));
     let (st, v) = e
         .ext(
             "PATCH",
@@ -1829,7 +1853,8 @@ async fn an_expansion_allows_json_cannot_take_is_still_revoked_in_full() {
     let path = e._d.data.join("allows.json");
     std::fs::remove_file(&path).unwrap();
     std::fs::create_dir_all(path.join("x")).unwrap();
-    edge.neighbours.apply(&[Change::Upsert { ip: y, mac: a }]);
+    edge.neighbours
+        .apply_on(&on_lan(&[Change::Upsert { ip: y, mac: a }]));
     assert!(
         wait_until(T, || h.has("picket4", Some("127.0.0.2"), "1.2.3.4")).await,
         "{:?}",
@@ -1867,9 +1892,10 @@ async fn a_catch_up_both_shortens_and_expands_an_ip_allow() {
     .await;
     let edge = Arc::clone(&e.r.edge);
     helper_takes_allows(&edge).await;
-    let a = [0x02, 0, 0, 0, 0, 0x0a];
+    let a = [0x02, 0, 0, 0, 1, 0x0a];
     let (x, y): (IpAddr, IpAddr) = ("127.0.0.1".parse().unwrap(), "127.0.0.2".parse().unwrap());
-    edge.neighbours.apply(&[Change::Upsert { ip: x, mac: a }]);
+    edge.neighbours
+        .apply_on(&on_lan(&[Change::Upsert { ip: x, mac: a }]));
     let (st, v) = e
         .ext(
             "PATCH",
@@ -1888,7 +1914,8 @@ async fn a_catch_up_both_shortens_and_expands_an_ip_allow() {
         enforce_lo(),
     )
     .await;
-    edge.neighbours.apply(&[Change::Upsert { ip: y, mac: a }]);
+    edge.neighbours
+        .apply_on(&on_lan(&[Change::Upsert { ip: y, mac: a }]));
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert_eq!(stored().addresses, vec!["127.0.0.1".to_owned()]);
     assert!(stored().expires_at.as_second() > now() + 2000);
@@ -1925,9 +1952,10 @@ async fn a_move_the_firewall_missed_still_takes_the_old_devices_entries_off() {
     .await;
     let edge = Arc::clone(&e.r.edge);
     helper_takes_allows(&edge).await;
-    let (a, b) = ([0x02, 0, 0, 0, 0, 0x0a], [0x02, 0, 0, 0, 0, 0x0b]);
+    let (a, b) = ([0x02, 0, 0, 0, 1, 0x0a], [0x02, 0, 0, 0, 1, 0x0b]);
     let x: IpAddr = "127.0.0.1".parse().unwrap();
-    edge.neighbours.apply(&[Change::Upsert { ip: x, mac: a }]);
+    edge.neighbours
+        .apply_on(&on_lan(&[Change::Upsert { ip: x, mac: a }]));
     let (st, v) = e
         .ext(
             "PATCH",
@@ -1941,17 +1969,21 @@ async fn a_move_the_firewall_missed_still_takes_the_old_devices_entries_off() {
     for i in 0..3000u32 {
         burst.push(Change::Upsert {
             ip: IpAddr::from([10, 99, (i >> 8) as u8, i as u8]),
-            mac: [0x02, 0, 0, 0, 1, (i % 200) as u8],
+            mac: [0x02, 0, 0, 0, 2, (i % 200) as u8],
         });
     }
-    edge.neighbours.apply(&burst);
+    edge.neighbours.apply_on(&on_lan(&burst));
     assert!(
         wait_until(T, || !h.has("picket4", Some("127.0.0.1"), "1.2.3.4")).await,
         "the new owner kept the old device's allow: {:?}",
         h.members("picket4")
     );
-    let stored = edge.allows.list().into_iter().find(|s| s.allow_id == id).unwrap();
-    assert!(stored.addresses.is_empty(), "{:?}", stored.addresses);
+    // The device's re-check may end the allow altogether: its source address isn't its own now.
+    let stored = edge.allows.list().into_iter().find(|s| s.allow_id == id);
+    assert!(
+        stored.as_ref().is_none_or(|s| s.addresses.is_empty()),
+        "{stored:?}"
+    );
     e.r.shutdown().await;
 }
 
@@ -2112,7 +2144,7 @@ async fn response_stage_temp_allow_sets_temp_allowed_on_query_log() {
     .unwrap();
     let edge = Arc::clone(&r.edge);
     assert!(
-        wait_until(T, || edge.active().object_id.as_deref() == Some(id.as_str())
+        wait_until(T, || crate::support::live(&edge, id.as_str())
             && !edge.dns.listeners.local_addrs("lan-dns").is_empty()
             && edge.dns.certs.slot("lan-doh").is_some_and(|s| s.has_cert())
             && !edge.dns.listeners.local_addrs("lan-doh").is_empty())

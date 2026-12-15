@@ -178,7 +178,7 @@ struct Tracked {
 /// per episode.
 ///
 /// The callers leave out what isn't a fault: on an edge with nowhere to keep cold parts by its
-/// configuration (no SSD, not Debian), a cold part that isn't loaded is how it runs, and neither
+/// configuration (no SSD), a cold part that isn't loaded is how it runs, and neither
 /// [`Self::note`] nor [`Self::sync`] is told of it.
 pub struct ColdHealth {
     conditions: Arc<Conditions>,

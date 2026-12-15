@@ -101,13 +101,6 @@ describe("Check a name", () => {
     await waitFor(() => expect(explains(calls).length).toBe(before + 2), T);
   });
 
-  it("passes the client entry's name and tags, for rules that ask for them", async () => {
-    const { calls } = mockApi(explainRoutes(blocked));
-    renderApp("/check?name=ads.example&profile=default&client=phone");
-    const head = await screen.findByRole("region", { name: "What the lists say" }, T);
-    expect(within(head).getByText("phone")).toBeInTheDocument();
-    expect(Object.fromEntries(explains(calls)[0]!.query)).toEqual({ name: "ads.example", qtype: "A", client: "phone", tags: "kids" });
-  });
 
   it("refuses an address: lists are checked by the name a device asks for", async () => {
     const user = userEvent.setup();
