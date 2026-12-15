@@ -18758,7 +18758,7 @@ export type SaveUnifiBindingsErrors = {
      */
     409: Error;
     /**
-     * `invalid`: an unknown edge, profile or binding id, `additional` on a group or tag, a `ctag` on a network or out of format, an `id` of another object's binding, or changes of no edge or several. Nothing changed.
+     * `invalid`: an unknown edge, profile or binding id, `additional` on a group or tag, a `ctag` on a network or out of format, an `id` of another object's binding or given twice, or changes of no edge or several. Nothing changed.
      */
     422: Error;
     /**

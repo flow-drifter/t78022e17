@@ -234,7 +234,7 @@ describe("UniFi assignments", () => {
 describe("Additional profiles", () => {
   const named = (id: string, profile: string, extra = {}) =>
     ({ ...binding, id, profile, kind: "network", object: network.id, name: network.name, name_at_bind: network.name, additional: true, ...extra });
-  const profiles = { path: "/profiles", body: { items: ["default", "kids", "guests", "office"].map((id) => ({ id, name: id.charAt(0).toUpperCase() + id.slice(1) })), next_cursor: null } };
+  const profiles = { path: "/profiles", body: { items: ["default", "kids", "guests", "office", "constructor"].map((id) => ({ id, name: id.charAt(0).toUpperCase() + id.slice(1) })), next_cursor: null } };
   const bound = (...extras: object[]): Route[] => [
     profiles,
     { path: "/unifi/networks", body: [{ ...network, bindings: [named("own", "default", { additional: false }), ...extras] }] },
@@ -249,6 +249,7 @@ describe("Additional profiles", () => {
     const box = (name: string) => screen.getByRole("checkbox", { name });
     expect(await screen.findByRole("checkbox", { name: "Guests" }, T)).not.toBeChecked();
     expect(box("Kids")).toBeChecked();
+    expect(box("Constructor")).not.toBeChecked();
     await user.click(box("Guests"));
     await user.click(box("Office"));
     await user.click(box("Kids"));

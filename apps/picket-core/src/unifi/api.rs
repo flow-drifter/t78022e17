@@ -716,13 +716,9 @@ async fn save_bindings(
     body.check_size()?;
     let model = s.config.model().await?;
     let inputs = super::inputs(&s).await?;
+    let edge = body.edge(&inputs)?;
+    reviewed.check(&snapshot_read(&inputs, &edge))?;
     let applied = apply(&body, &model, &inputs, &s.clock.now_ts())?;
-    let mut edges = applied.edges.iter();
-    let (Some(edge), None) = (edges.next().cloned(), edges.next()) else {
-        return Err(ApiError::unprocessable(
-            "changes of exactly one edge: read_id names that edge's read",
-        ));
-    };
     let of_edge =
         |all: &[Binding]| -> Vec<Binding> { all.iter().filter(|b| b.edge == edge).cloned().collect() };
     let (before, after) = (of_edge(&inputs.bindings), of_edge(&applied.bindings));
@@ -1118,6 +1114,23 @@ impl BindingChanges {
         }
         Ok(())
     }
+
+    /// The one edge a save changes.
+    fn edge(&self, inputs: &Inputs) -> CoreResult<String> {
+        let mut edges: BTreeSet<&str> = self.upsert.iter().map(|u| u.edge.as_str()).collect();
+        for id in &self.delete {
+            let Some(b) = inputs.bindings.iter().find(|b| &b.id == id) else {
+                return Err(CoreError::Invalid(format!("delete: no binding {id:?}")));
+            };
+            edges.insert(&b.edge);
+        }
+        match (edges.pop_first(), edges.is_empty()) {
+            (Some(edge), true) => Ok(edge.to_owned()),
+            _ => Err(CoreError::Invalid(
+                "changes of exactly one edge: read_id names that edge's read".into(),
+            )),
+        }
+    }
 }
 
 /// The bindings as [`BindingChanges`] would leave them.
@@ -1194,6 +1207,11 @@ fn apply(body: &BindingChanges, model: &Model, inputs: &Inputs, now: &str) -> Co
     }
     for (n, u) in body.upsert.iter().enumerate() {
         let old = match &u.id {
+            Some(id) if upserted.contains(id) => {
+                return Err(CoreError::Invalid(format!(
+                    "upsert[{n}].id: {id:?} is changed twice"
+                )));
+            }
             Some(id) => {
                 let Some(i) = after.iter().position(|b| &b.id == id) else {
                     return Err(CoreError::Invalid(format!("upsert[{n}].id: no binding {id:?}")));
@@ -2155,7 +2173,7 @@ pub fn routes() -> Routes {
             .body::<BindingChanges>()
             .ok::<Vec<BindingView>>()
             .err("409", "`no_controller` (the edge has none), `no_snapshot`, `object_missing`, `network_disabled` (a disabled or WAN network), `binding_exists`, `needs_network_profile` (an additional profile before the network's own), `has_additional` (a network's own profile removed before its additional ones), `too_many_bindings`, `controller_changed` or `snapshot_changed` (the controller, its snapshot or the edge's bindings changed meanwhile: preview again). Nothing changed.")
-            .err("422", "`invalid`: an unknown edge, profile or binding id, `additional` on a group or tag, a `ctag` on a network or out of format, an `id` of another object's binding, or changes of no edge or several. Nothing changed."),
+            .err("422", "`invalid`: an unknown edge, profile or binding id, `additional` on a group or tag, a `ctag` on a network or out of format, an `id` of another object's binding or given twice, or changes of no edge or several. Nothing changed."),
             save_bindings,
         )
         .route(

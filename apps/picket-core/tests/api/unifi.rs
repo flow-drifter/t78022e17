@@ -302,10 +302,20 @@ async fn binding_changes_save_together_or_not_at_all() {
     let set = json!({"delete":[of("guests")], "upsert":[other]});
     let (st, v) = save_bindings(&c, "r1", set).await;
     assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY, "{v}");
+    let (_, v) = get(&c, &format!("/unifi/bindings?edge={}", e2.id)).await;
+    assert_eq!(v, json!([]));
     assert_eq!(
         save_bindings(&c, "r1", json!({})).await.0,
         StatusCode::UNPROCESSABLE_ENTITY
     );
+    // A binding is changed once in a set, so it is stored in the order it was checked.
+    let twice = |profile: &str| {
+        let mut b = extra(profile);
+        b["id"] = of("guests");
+        b
+    };
+    let (st, v) = save_bindings(&c, "r1", json!({"upsert":[twice("guests"), twice("guests")]})).await;
+    assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY, "{v}");
     other = extra("home");
     other["additional"] = json!(false);
     other["object"] = json!("iot");
@@ -336,7 +346,7 @@ async fn binding_saves_require_the_preview_read() {
     other["object"] = json!("iot");
     for body in [
         json!({"upsert":[other]}),
-        json!({"upsert":[update]}),
+        json!({"upsert":[update.clone()]}),
         remove.clone(),
     ] {
         let (st, _) = send_ui(&c, Method::POST, "/unifi/bindings", Some(body.clone())).await;
@@ -350,6 +360,15 @@ async fn binding_saves_require_the_preview_read() {
     let (_, remaining) = get(&c, "/unifi/bindings").await;
     assert_eq!(remaining.as_array().unwrap().len(), 1);
     assert_eq!(remaining[0]["profile"], "home");
+    // Still the old read's refusal when the removal no longer fits the bindings either.
+    let mut extra = update.clone();
+    extra["additional"] = json!(true);
+    extra.as_object_mut().unwrap().remove("id");
+    let extra = bind(&c, &edge, extra).await;
+    let (_, error) = save_bindings(&c, "r1", remove.clone()).await;
+    assert_eq!(error["error"]["code"], "snapshot_changed", "{error}");
+    let (st, v) = save_bindings(&c, "r2", json!({"delete":[extra["id"]]})).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
     // The binding remains removable once the edge's controller is gone.
     let (st, _) = send_ui(
         &c,

@@ -201,7 +201,7 @@ function BindingEditor({ row }: { row: Row }) {
 
 function NamedProfiles({ row }: Readonly<{ row: Row }>) {
   const profiles = useEntities("profiles");
-  const [edits, setEdits] = React.useState<Record<string, boolean>>({});
+  const [edits, setEdits] = React.useState<ReadonlyMap<string, boolean>>(new Map());
   const main = primary(row);
   const extras = additional(row);
   const active = main?.state === "active";
@@ -213,7 +213,7 @@ function NamedProfiles({ row }: Readonly<{ row: Row }>) {
   const options = Array.from(names, ([id, name]) => {
     const binding = extras.find(b => b.profile === id);
     const assigned = binding?.state === "active";
-    return { id, name, binding, assigned, checked: edits[id] ?? assigned };
+    return { id, name, binding, assigned, checked: edits.get(id) ?? assigned };
   });
   const base = { generation: row.generation, edge: row.edge, kind: "network", object: row.id, additional: true } as const;
   const change = {
@@ -228,7 +228,7 @@ function NamedProfiles({ row }: Readonly<{ row: Row }>) {
         <label key={id} className="inline-flex min-w-0 items-center gap-2 rounded-md border px-3 py-2 text-small has-checked:border-primary/50 has-checked:bg-accent/40">
           <input type="checkbox" className="size-4 shrink-0 accent-primary" checked={checked}
             disabled={!!binding && !assigned && !(active && binding.state === "controller_changed")}
-            onChange={(e) => setEdits({ ...edits, [id]: e.target.checked })} />
+            onChange={(e) => setEdits(new Map(edits).set(id, e.target.checked))} />
           <SafeText>{name}</SafeText>
           {binding && !assigned && <span className="text-attention-foreground">Inactive</span>}
         </label>)}

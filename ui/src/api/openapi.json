@@ -1611,7 +1611,7 @@
           },
           {
             "const": "controller_changed",
-            "description": "Made under another controller (generation): confirm it again (`PUT bindings/{id}`) for\nit to apply.",
+            "description": "Made under another controller (generation): confirm it again (an `upsert` with its `id`) for\nit to apply.",
             "type": "string"
           },
           {
@@ -36729,7 +36729,7 @@
                 }
               }
             },
-            "description": "`invalid`: an unknown edge, profile or binding id, `additional` on a group or tag, a `ctag` on a network or out of format, an `id` of another object's binding, or changes of no edge or several. Nothing changed."
+            "description": "`invalid`: an unknown edge, profile or binding id, `additional` on a group or tag, a `ctag` on a network or out of format, an `id` of another object's binding or given twice, or changes of no edge or several. Nothing changed."
           },
           "503": {
             "$ref": "#/components/responses/Starting"
