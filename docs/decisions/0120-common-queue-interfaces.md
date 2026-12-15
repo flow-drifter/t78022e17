@@ -74,7 +74,8 @@ Share per-record attempt accounting and count skips when a record exhausts its b
 A caller can observe completion through its particular cursor.
 
 Each queue implements `QueueReport`. One registry supplies lane totals, queue depth and
-drop metrics, and the two Queues endpoints in [A-22 and A-23](../../ui/API-NEEDS.md#a-22-queues--p2).
+drop metrics, and the two Queues endpoints (`GET /api/ui/v1/queues` and
+`GET /api/ui/v1/queues/{id}`).
 The list shows ready, delayed and in-flight counts, oldest ready age, status, and drops
 over the selected window. Gates use the same waiting reasons as component status, including
 provider rate limiting, an open circuit, an offline edge, or an unsynchronised clock.
