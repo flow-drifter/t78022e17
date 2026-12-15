@@ -70,7 +70,7 @@ export function resolutionText(r: Resolution): string {
  * answers the same job, so a second press never applies twice. `onEnded` gets a sentence when the
  * wait ended, for a page that drops these buttons with it.
  */
-export function PendingActions({ feedId, pending, onEnded }: { feedId: string; pending: PendingUpdate; onEnded?: (text: string) => void }) {
+export function PendingActions({ feedId, pending, onEnded }: Readonly<{ feedId: string; pending: PendingUpdate; onEnded?: (text: string) => void }>) {
   const qc = useQueryClient();
   const asking = useAsk();
   const done = () => {
@@ -84,7 +84,7 @@ export function PendingActions({ feedId, pending, onEnded }: { feedId: string; p
       unwrap(client.POST("/api/ui/v1/feeds/{id}/runs/{run}/accept", { params: { path: { id: feedId, run: pending.run } }, body: { blob: pending.blob ?? "" } })),
     onSuccess: (r) => {
       done();
-      if (r.state === "accepted") onEnded?.(`Accepted${r.accepted_as != null ? ` as update ${r.accepted_as}` : ""}.`);
+      if (r.state === "accepted") onEnded?.(r.accepted_as == null ? "Accepted." : `Accepted as update ${r.accepted_as}.`);
     },
   });
   const discard = useMutation({

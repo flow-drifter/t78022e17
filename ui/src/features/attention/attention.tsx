@@ -218,7 +218,9 @@ function itemAction(a: Alert, count: number): AttentionItem["action"] {
     };
   }
   // The filter of what they share, as they are grouped: the bundle, or the edge when that is all they name.
-  const about = a.feed ? {} : a.bundle ? { bundle: a.bundle } : a.edge && !a.feed_provider ? { edge: a.edge } : {};
+  const about: { bundle?: string; edge?: string } = {};
+  if (!a.feed && a.bundle) about.bundle = a.bundle;
+  else if (!a.feed && !a.feed_provider && a.edge) about.edge = a.edge;
   return {
     label: `Open ${count} alerts`,
     link: (c, cls) => (
