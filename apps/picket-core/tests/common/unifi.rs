@@ -34,10 +34,15 @@ async fn put_controller(c: &Core, edge: &str, key: &str, body: Value) -> String 
     v["generation"].as_str().unwrap().to_owned()
 }
 
-/// Connects the real `edge`, which runs on the simulated LAN, to a controller that lists it, and
-/// gives its clients `profile` once the edge has read the controller. The controller serves until
-/// dropped.
-pub async fn assign_simulated(c: &Core, edge: &str, profile: &str) -> picket_unifi::testkit::Server {
+/// Connects the real edge `running`, whose id is `edge` and which runs on the simulated LAN, to a
+/// controller that lists it, and gives its clients `profile`; returns once the edge holds that
+/// assignment. The controller serves until dropped.
+pub async fn assign_simulated(
+    c: &Core,
+    running: &picket_edge::edge::Edge,
+    edge: &str,
+    profile: &str,
+) -> picket_unifi::testkit::Server {
     let server = picket_edge::testkit::controller(&picket_edge::testkit::SUBNETS).await;
     let conn = picket_edge::testkit::connection(&server);
     let body =
@@ -58,6 +63,15 @@ pub async fn assign_simulated(c: &Core, edge: &str, profile: &str) -> picket_uni
     let path = format!("/unifi/bindings?read_id={}", read().await.unwrap());
     let (st, v) = send_ui(c, Method::POST, &path, Some(json!({"upsert":[binding]}))).await;
     assert_eq!(st, StatusCode::OK, "{v}");
+    // The assignment of the first read has no profile yet: the edge refuses DNS under that one.
+    let gives = || {
+        let held = running.assignment.held()?;
+        held.assignment.networks.first()?.profile.clone()
+    };
+    assert!(
+        super::edge::eventually(|| async { gives().as_deref() == Some(profile) }).await,
+        "the edge holds the assignment that gives {profile}"
+    );
     server
 }
 

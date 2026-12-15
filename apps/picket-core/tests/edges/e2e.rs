@@ -498,11 +498,7 @@ async fn the_real_edge_activates_a_bundle_and_blocks_a_name() {
         "the edge runs block-common {h1} with its listener up: versions {:?}",
         edge.active().versions
     );
-    let _controller = common::unifi::assign_simulated(&c, &id, "default").await;
-    assert!(
-        eventually(|| async { edge.assignment.held().is_some() }).await,
-        "the edge holds its assignment"
-    );
+    let _controller = common::unifi::assign_simulated(&c, &edge, &id, "default").await;
     let addr = edge.dns.listeners.local_addrs("lan-dns")[0];
     assert!(
         blocked(addr, "blocked.example").await,

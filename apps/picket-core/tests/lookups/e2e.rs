@@ -529,11 +529,7 @@ async fn a_txt_query_first_never_holds_back_the_lookup_of_the_a() {
         .await,
         "the edge runs the default profile's checks with its listener up"
     );
-    let _controller = common::unifi::assign_simulated(&c, &id, "default").await;
-    assert!(
-        eventually(|| async { edge.assignment.held().is_some() }).await,
-        "the edge holds its assignment"
-    );
+    let _controller = common::unifi::assign_simulated(&c, &edge, &id, "default").await;
     let addr = edge.dns.listeners.local_addrs("lan-dns")[0];
     assert!(
         ask_dns(addr, 0x4242, "late.example.org", 16).await,
