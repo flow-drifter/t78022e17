@@ -1,7 +1,8 @@
-import { useEffect, useRef, useState, type ReactNode } from "react";
-import { ArrowLeftIcon, ArrowDownIcon, ArrowUpIcon, ArrowUpDownIcon, ChevronRightIcon, RouterIcon } from "lucide-react";
+import { useEffect, useRef, type ReactNode } from "react";
+import { ArrowLeftIcon, RouterIcon } from "lucide-react";
 import { useControllerStatus, useEntities } from "@/api/queries";
-import { PageHeader } from "@/components/patterns/page";
+import { CollectionTable, type Column } from "@/components/patterns/collection";
+import { PageHeader, Panel } from "@/components/patterns/page";
 import { SafeText } from "@/components/patterns/text";
 import { escapeControl } from "@/lib/text";
 import { cn } from "@/lib/utils";
@@ -44,86 +45,71 @@ function GroupHeading({ edge, count, noun }: Readonly<{ edge: string; count: num
   const owner = status.data?.edges.find(e => e.edge === edge);
   const site = owner?.site;
   const pending = owner?.state === "pending";
-  return <tr className="border-b bg-muted/70 max-sm:block"><th colSpan={3} scope="rowgroup" className="max-sm:block px-4 py-2 text-left text-small">
-    <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
-      <RouterIcon className="size-4 text-muted-foreground" aria-hidden />
-      <SafeText className="font-semibold">{owner?.name || edge}</SafeText>
-      {site && site.freshness !== "fresh" && <span className="text-attention-foreground">Inventory {site.freshness}</span>}
-      {owner?.state !== "active" && <span className="font-medium text-attention-foreground">
-        {pending ? "Awaiting activation" : owner?.state ?? "Unverified"}
-      </span>}
-      <span className="ml-auto font-normal text-caption text-muted-foreground">{count} {noun === "Group or tag" ? "mapping" : noun.toLowerCase()}{count === 1 ? "" : "s"}</span>
-    </div>
-  </th></tr>;
-}
-
-function EntryRow({ row, open, names }: Readonly<{ row: Entry; open: (key: string) => void; names: Map<string, string> }>) {
-  return <tr className="relative border-b last:border-b-0 max-sm:grid max-sm:grid-cols-[56%_44%] hover:bg-accent/50 focus-within:bg-accent/50">
-    <td className="pt-3 pl-3 pr-2 sm:pb-3 sm:pl-4">
-      <div className="flex items-center gap-3">
-        <span className="hidden size-7 sm:size-9 shrink-0 items-center justify-center rounded-lg border bg-info-surface text-info-foreground min-[368px]:flex [&_svg]:mt-0 [&_svg]:text-inherit">{row.icon}</span>
-        <div className="min-w-0">
-          <button type="button" className="text-left font-semibold after:absolute after:inset-0 focus-visible:after:ring-2 focus-visible:after:ring-inset focus-visible:after:ring-ring" onClick={() => open(row.key)}>
-            <SafeText>{row.name}</SafeText>
-          </button>
-          <div className="text-caption text-muted-foreground">{row.detail}</div>
-        </div>
-      </div>
-    </td>
-    <td className="py-3 pl-2 pr-7 sm:pr-2 max-sm:row-span-2 max-sm:self-center">
-      <ProfilePill id={row.profile} name={row.profile ? undefined : row.fallback} />
-      {!!row.more?.length && <div className="mt-0.5 text-caption text-muted-foreground">+ <SafeText>{row.more.map(id => names.get(id) || id).join(", ")}</SafeText> via DoH / DoT</div>}
-      {row.warning && <div className="text-caption text-attention-foreground">{row.warning}</div>}
-      <ChevronRightIcon aria-hidden className="pointer-events-none absolute right-2 top-1/2 size-4 -translate-y-1/2 text-muted-foreground sm:right-4" />
-    </td>
-    <td className="pb-3 pl-3 pr-2 text-caption min-[368px]:pl-13 sm:py-3 sm:pl-2 sm:pr-10 sm:text-small">{row.source}</td>
-  </tr>;
+  return <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
+    <RouterIcon className="size-4 text-muted-foreground" aria-hidden />
+    <SafeText className="font-semibold">{owner?.name || edge}</SafeText>
+    {site && site.freshness !== "fresh" && <span className="text-attention-foreground">Inventory {site.freshness}</span>}
+    {owner?.state !== "active" && <span className="font-medium text-attention-foreground">
+      {pending ? "Awaiting activation" : owner?.state ?? "Unverified"}
+    </span>}
+    <span className="ml-auto text-caption text-muted-foreground">{count} {noun === "Group or tag" ? "mapping" : noun.toLowerCase()}{count === 1 ? "" : "s"}</span>
+  </div>;
 }
 
 type Item = Pick<Entry, "key" | "edge" | "name"> & { render: () => Entry };
 
-export function AssignmentList({ label, noun, column, entries, open, empty, limit = entries.length }: Readonly<{
-  label: string; noun: string; column: string; entries: (Entry | Item)[]; limit?: number; open: (key: string) => void; empty: ReactNode;
+/**
+ * A UniFi page's objects in the shared table, under a heading per edge: each object's profile,
+ * and `column` (why it has it, or what else it controls). `entries` may defer building a row
+ * (`render`) until the row is shown.
+ */
+export function AssignmentList({ label, noun, column, entries, open, empty, more }: Readonly<{
+  label: string; noun: string; column: string; entries: (Entry | Item)[]; open: (key: string) => void; empty: ReactNode;
+  more?: { limit: number; onMore: () => void };
 }>) {
-  const [sort, setSort] = useState(0);
   const names = useProfileNames();
-  const groups = new Map<string, (Entry | Item)[]>();
-  for (const item of entries) {
-    const group = groups.get(item.edge);
-    if (group) group.push(item);
-    else groups.set(item.edge, [item]);
-  }
-  if (!entries.length) return empty;
-  const visible = [];
-  let remaining = limit;
-  for (const [edge, items] of groups) {
-    if (remaining <= 0) break;
-    if (sort) items.sort((a, b) => sort * a.name.localeCompare(b.name));
-    visible.push({ edge, count: items.length, rows: items.slice(0, remaining) });
-    remaining -= items.length;
-  }
-  const direction = (["descending", "none", "ascending"] as const)[sort + 1];
-  const SortIcon = [ArrowDownIcon, ArrowUpDownIcon, ArrowUpIcon][sort + 1] ?? ArrowUpDownIcon;
-  return <div className="overflow-hidden rounded-lg border bg-card">
-    <table className="w-full max-sm:block table-fixed text-left text-body wrap-anywhere" aria-label={label}>
-      <thead className="border-b text-small text-muted-foreground max-sm:block">
-        <tr className="max-sm:grid max-sm:grid-cols-[56%_44%] max-sm:items-center">
-          <th className="pl-3 sm:w-[42%] sm:pl-4" aria-sort={direction}>
-            <button type="button" className="flex items-center gap-1 py-2.5 font-semibold" onClick={() => setSort(sort === 1 ? -1 : 1)}>
-              {noun}<SortIcon className="size-3.5" aria-hidden />
+  const built = new Map<string, Entry>();
+  const entry = (item: Entry | Item) => {
+    if (!("render" in item)) return item;
+    const done = built.get(item.key) ?? item.render();
+    built.set(item.key, done);
+    return done;
+  };
+  const columns: Column<Entry | Item>[] = [
+    {
+      id: "name", header: noun, priority: "primary", sort: (a, b) => a.name.localeCompare(b.name),
+      cell: (item) => {
+        const row = entry(item);
+        return <div className="flex items-center gap-3">
+          <span className="flex size-7 shrink-0 items-center justify-center rounded-lg border bg-info-surface text-info-foreground sm:size-9 [&_svg]:size-4 sm:[&_svg]:size-5">{row.icon}</span>
+          <span className="min-w-0">
+            <button type="button" className="text-left font-semibold underline underline-offset-2" onClick={(e) => { e.stopPropagation(); open(row.key); }}>
+              <SafeText>{row.name}</SafeText>
             </button>
-          </th>
-          <th className="pl-2 font-semibold sm:w-[32%]">Profile</th>
-          <th className="hidden pl-2 font-semibold sm:table-cell">{column}</th>
-        </tr>
-      </thead>
-      {visible.map(({ edge, rows, count }) => <tbody key={edge} className="border-b last:border-b-0 max-sm:block">
-        <GroupHeading edge={edge} count={count} noun={noun} />
-        {rows.map(row =>
-          <EntryRow key={row.key} row={"render" in row ? row.render() : row} open={open} names={names} />)}
-      </tbody>)}
-    </table>
-  </div>;
+            <span className="block text-caption text-muted-foreground">{row.detail}</span>
+          </span>
+        </div>;
+      },
+    },
+    {
+      id: "profile", header: "Profile", priority: "status", className: "sm:w-1/4",
+      cell: (item) => {
+        const row = entry(item);
+        return <>
+          <ProfilePill id={row.profile} name={row.profile ? undefined : row.fallback} />
+          {!!row.more?.length && <div className="mt-0.5 text-caption text-muted-foreground">+ <SafeText>{row.more.map(id => names.get(id) || id).join(", ")}</SafeText> via DoH / DoT</div>}
+          {row.warning && <div className="text-caption text-attention-foreground">{row.warning}</div>}
+        </>;
+      },
+    },
+    { id: "source", header: column, priority: "detail", className: "sm:w-1/4", cell: (item) => entry(item).source },
+  ];
+  return <Panel>
+    <CollectionTable label={label} columns={columns} rows={[...entries]} empty={empty}
+      rowKey={(item) => item.key} rowLabel={(item) => item.name} onRowClick={(item) => open(item.key)}
+      group={{ key: (item) => item.edge, heading: (edge, rows) => <GroupHeading edge={edge} count={rows.length} noun={noun} /> }}
+      more={more && { limit: more.limit, hasMore: entries.length > more.limit, loading: false, onMore: more.onMore, label: "Load more" }} />
+  </Panel>;
 }
 
 export function EditorPage({ back, close, title, description, children }: Readonly<{

@@ -108,6 +108,7 @@ export function CollectionTable<R>({
   selectedRow,
   onRowClick,
   more,
+  group,
   className,
 }: {
   /** The table's accessible name. */
@@ -129,6 +130,11 @@ export function CollectionTable<R>({
   onRowClick?: (row: R) => void;
   /** For a complete local dataset, limit rendering after sorting so later rows remain searchable. */
   more?: { limit?: number; hasMore: boolean; loading: boolean; onMore: () => void; label: string };
+  /**
+   * Rows in groups, each under a heading row (a site's rows under its edge). Groups keep the order
+   * they first appear in `rows`; a sort orders the rows within each group.
+   */
+  group?: { key: (row: R) => string; heading: (key: string, rows: R[]) => React.ReactNode };
   className?: string;
 }) {
   const [ownSort, setOwnSort] = React.useState<Sort | null>(null);
@@ -152,7 +158,13 @@ export function CollectionTable<R>({
 
   if (rows.length === 0 && empty) return <>{empty}</>;
 
-  const sorted = more?.limit === undefined ? ordered : ordered.slice(0, more.limit);
+  const groups = new Map<string, R[]>();
+  if (group) {
+    for (const r of rows) groups.set(group.key(r), []);
+    for (const r of ordered) groups.get(group.key(r))?.push(r);
+  }
+  const arranged = group ? [...groups.values()].flat() : ordered;
+  const sorted = more?.limit === undefined ? arranged : arranged.slice(0, more.limit);
   const selectable = selection ? sorted.filter((r) => !selection.disabled?.(r)) : [];
   const allSelected = selection !== undefined && selectable.length > 0 && selectable.every((r) => selection.selected.has(rowKey(r)));
   const someSelected = selection !== undefined && selection.selected.size > 0;
@@ -238,12 +250,21 @@ export function CollectionTable<R>({
             </tr>
           </thead>
           <tbody>
-            {sorted.map((r) => {
+            {sorted.map((r, index) => {
               const key = rowKey(r);
               const expanded = open.has(key);
               const detailId = `${id}-${key}`;
+              const groupKey = group?.key(r);
+              const startsGroup = group !== undefined && (index === 0 || group.key(sorted[index - 1] as R) !== groupKey);
               return (
                 <React.Fragment key={key}>
+                  {startsGroup && groupKey !== undefined && (
+                    <tr data-slot="row-group" className="border-b bg-muted/50">
+                      <th colSpan={span} scope="rowgroup" className="px-4 py-2 text-left text-small font-normal">
+                        {group.heading(groupKey, groups.get(groupKey) ?? [])}
+                      </th>
+                    </tr>
+                  )}
                   <tr
                     data-state={selectedRow === key || selection?.selected.has(key) ? "selected" : undefined}
                     onClick={onRowClick ? () => onRowClick(r) : undefined}

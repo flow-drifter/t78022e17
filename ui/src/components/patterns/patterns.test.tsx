@@ -48,6 +48,19 @@ const names = (table: HTMLElement) =>
     .map((a) => a.textContent);
 
 describe("CollectionTable", () => {
+  it("puts grouped rows under a heading per group, groups in first-seen order and the sort within each", async () => {
+    const user = userEvent.setup();
+    render(<CollectionTable label="Things" columns={COLUMNS} rows={ROWS} rowKey={(r) => r.id} rowLabel={(r) => r.name}
+      group={{ key: (r) => r.owner, heading: (owner, rows) => `${owner} (${rows.length})` }} />);
+    const table = screen.getByRole("table", { name: "Things" });
+    const order = () => within(table).getAllByRole("row").slice(1).map((row) => row.textContent.match(/^(office|home) \(\d\)|alpha|beta|gamma/)?.[0]);
+    expect(order()).toEqual(["office (1)", "beta", "home (2)", "alpha", "gamma"]);
+    await user.click(within(table).getByRole("button", { name: /Name/ }));
+    await user.click(within(table).getByRole("button", { name: /Name/ }));
+    expect(order()).toEqual(["office (1)", "beta", "home (2)", "gamma", "alpha"]);
+    expect(within(table).getByRole("rowheader", { name: "home (2)" })).toHaveAttribute("scope", "rowgroup");
+  });
+
   it("keeps the identifying, status and action columns as columns at every width; the rest fold into the row's disclosure", async () => {
     const user = userEvent.setup();
     render(<CollectionTable label="Things" columns={COLUMNS} rows={ROWS} rowKey={(r) => r.id} rowLabel={(r) => r.name} />);
