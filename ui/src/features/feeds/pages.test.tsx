@@ -277,6 +277,37 @@ describe("a held update (journey 4)", () => {
     expect(await within(detail).findByText(/The accept ended in a rejection by the update gate/, undefined, T)).toHaveTextContent("more entries than the feed allows");
   });
 
+  it("follows the feed's status once an accept is queued, so an update another gate then rejects can be discarded", async () => {
+    const user = userEvent.setup();
+    const status = { ...(base()["/feeds/manual-block/status"] as Rec), feed: "pro" };
+    let pending: unknown = PENDING;
+    core({
+      runs: [HELD],
+      extra: [
+        { path: "/feeds/pro/status", body: () => ({ ...status, pending_update: pending }) },
+        {
+          method: "POST",
+          path: "/feeds/pro/runs/7/accept",
+          body: () => {
+            pending = { ...PENDING, accept: "running" };
+            return { run: 7, state: "queued" };
+          },
+        },
+      ],
+    });
+    renderApp("/feeds/pro?tab=updates&update=7");
+    const detail = await sheet();
+    await user.click(await within(detail).findByRole("button", { name: "Accept this update" }, T));
+    await user.click(within(await screen.findByRole("alertdialog", undefined, T)).getByRole("button", { name: "Accept this update" }));
+    expect(await within(detail).findByText(/core is applying it now/, undefined, T)).toBeInTheDocument();
+    expect(within(detail).getByRole("button", { name: "Discard it" })).toBeDisabled();
+    // The accept ends in a rejection that keeps the run's number; no event says core has freed the feed.
+    pending = { ...PENDING, status: "rejected", gate: "entries", since: null, actions: ["discard"], last_judged: { how: "rejected", by: "admin", run: 7, gate: "entries", at: "2026-11-24T11:00:00Z" } };
+    await waitFor(() => expect(within(detail).getByRole("button", { name: "Discard it" })).toBeEnabled(), T);
+    expect(within(detail).queryByText(/core is applying it now/)).toBeNull();
+    expect(detail).toHaveTextContent("Last time it was judged again: Judged again (an admin) and rejected by the update gate");
+  });
+
   it("says how a wait ended on the run's row, and that a rejected update is not accepted by hand (A-7)", async () => {
     core({
       status: { pending_update: { ...PENDING, status: "rejected", since: null, actions: ["discard"], next: { kind: "none", ways: [], explanation: "" } } },
