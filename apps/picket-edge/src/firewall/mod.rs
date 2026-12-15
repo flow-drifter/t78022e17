@@ -1304,19 +1304,25 @@ impl FwClient {
         }
     }
 
-    /// Resolves `cfg`'s networks to the links holding them now. Without an assignment or a fresh
-    /// interface read the last resolution stays. Called while publishing, so both are read then:
-    /// a later call never publishes an older assignment.
+    /// Resolves `cfg`'s networks to the links holding them now. Without a fresh interface read the
+    /// last resolution stays, and so does having none while no assignment came since the start.
+    /// Called while publishing, so both are read then: a later call never publishes an older
+    /// assignment.
     fn resolve(&self, cfg: &EdgeConfig, assignments: &Assignments) {
         let held = assignments.held();
+        let last = self.ingress.load();
         let snap = self.interfaces.snapshot();
-        let ing = match (&held, snap.fresh_table()) {
-            (Some(h), Some(table)) => crate::network_dns::ingress(cfg, &h.assignment, table),
-            (h, _) => self.ingress.load().unverified(if h.is_none() {
-                "there is no UniFi assignment"
-            } else {
-                "the edge's interfaces can't be read now"
-            }),
+        let ing = match snap.fresh_table() {
+            Some(_) if held.is_none() && last.networks.is_empty() => return,
+            Some(table) => {
+                let assignment = held.as_ref().map(|h| h.assignment.as_ref());
+                crate::network_dns::ingress(cfg, assignment, table)
+            }
+            // The helper keeps the last resolution; nothing is proven from it.
+            None => crate::network_dns::Ingress {
+                stale: true,
+                ..(**last).clone()
+            },
         };
         self.ingress.store(Arc::new(ing));
     }

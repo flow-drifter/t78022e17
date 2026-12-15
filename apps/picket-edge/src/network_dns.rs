@@ -8,14 +8,13 @@
 //! - **Ingress** ([`ingress`]): a network's interface is the one link holding the gateway
 //!   addresses its subnets name in the assignment, from a fresh interface read. A network whose
 //!   addresses are on no link, on several, or on a link another policy's network also resolves
-//!   to, gets no interface, and nothing is applied for it. A controller location never decides.
-//!   Networks are resolved as their config goes live, and again when the interfaces or the
-//!   assignment change.
-//!   While no fresh read or no assignment is at hand the last resolution stays (the jumps and
-//!   IPv6 reject in force stay in force), but it proves nothing: no network is reported
-//!   verified, no target is offered and no held port is released until a fresh read resolves it
-//!   again. Until the first resolution after a start the helper is asked for nothing, so it
-//!   keeps the rules the edge's last run left.
+//!   to, gets no interface, and nothing is applied for it. Networks are resolved as their config
+//!   goes live, and again when the interfaces or the assignment change; until the first
+//!   resolution after a start the helper is asked for nothing, so it keeps the rules the edge's
+//!   last run left. A controller location never decides,
+//!   and while no fresh read is at hand the last resolution stays (the jumps and IPv6 reject in
+//!   force stay in force), but it proves nothing: no network is reported verified, no target
+//!   is offered and no held port is released until a fresh read resolves it again.
 //! - **Helper** ([`apply_parts`]): each resolved network's destination mode becomes its
 //!   interface's [`FwMode`]; each network that checks or manages its redirect gets a redirect
 //!   check toward the `dns` listener that serves its interface in each family (one listener
@@ -74,10 +73,9 @@ pub struct Link {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Ingress {
     pub networks: BTreeMap<String, Result<Link, String>>,
-    /// Why the networks can't be looked up now: the links are the last resolution (none, if they
-    /// never could since the start), kept for what the helper enforces but proving nothing
-    /// ([`Self::verified`]).
-    pub unverified: Option<&'static str>,
+    /// The last interface read failed: the links are the last resolution, kept for what the
+    /// helper enforces but proving nothing ([`Self::verified`]).
+    pub stale: bool,
 }
 
 impl Ingress {
@@ -92,18 +90,12 @@ impl Ingress {
 
     /// The network's link from a fresh interface read: what may be reported or proven.
     pub fn verified(&self, network: &str) -> Result<&Link, String> {
-        if let Some(why) = self.unverified {
-            return Err(format!("{why}: the network's ingress isn't verified"));
+        if self.stale {
+            return Err(
+                "the edge's interfaces can't be read now: the network's ingress isn't verified".into(),
+            );
         }
         self.link(network)
-    }
-
-    /// This resolution, kept while the networks can't be looked up because of `why`.
-    pub fn unverified(&self, why: &'static str) -> Ingress {
-        Ingress {
-            networks: self.networks.clone(),
-            unverified: Some(why),
-        }
     }
 }
 
@@ -120,12 +112,13 @@ fn gateway(subnet: &str) -> Option<IpAddr> {
 /// Resolves each policy's network to the link holding its gateway addresses in `table` (a
 /// fresh read). `assignment`: the site's last complete read, lease or not (its subnets map the
 /// network; it grants nothing here).
-pub fn ingress(cfg: &EdgeConfig, assignment: &Assignment, table: &Table) -> Ingress {
+pub fn ingress(cfg: &EdgeConfig, assignment: Option<&Assignment>, table: &Table) -> Ingress {
     let mut out = Ingress::default();
     let mut by_link: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for p in policies(cfg) {
         let r = (|| {
-            let n = assignment
+            let a = assignment.ok_or("no UniFi assignment yet")?;
+            let n = a
                 .network(&p.network)
                 .ok_or("the network isn't in the site's last complete read")?;
             if n.routed {
@@ -741,7 +734,7 @@ mod tests {
             "0.0.0.0:53",
         );
         let a = assignment();
-        let ing = ingress(&c, &a, &t);
+        let ing = ingress(&c, Some(&a), &t);
         let l = ing.link("n10").unwrap();
         assert_eq!(l.interface, "br10");
         assert_eq!(l.gateways.len(), 2);
@@ -750,6 +743,12 @@ mod tests {
         assert!(ing.link("vpn").unwrap_err().contains("routed"));
         assert!(ing.link("gone").unwrap_err().contains("last complete read"));
         assert!(!ing.networks.contains_key("idle"));
+        assert!(
+            ingress(&c, None, &t)
+                .link("n10")
+                .unwrap_err()
+                .contains("no UniFi assignment")
+        );
 
         let (modes, checks) = apply_parts(&c, &ing);
         assert_eq!(
@@ -785,7 +784,7 @@ mod tests {
             ],
             "0.0.0.0:53",
         );
-        let ing = ingress(&c, &assignment(), &t);
+        let ing = ingress(&c, Some(&assignment()), &t);
         assert!(ing.link("n10").unwrap_err().contains("several interfaces"));
         assert_eq!(ing.link("n20").unwrap().interface, "br20");
         let (modes, _) = apply_parts(&c, &ing);
@@ -808,7 +807,7 @@ mod tests {
             ],
             "0.0.0.0:53",
         );
-        let ing = ingress(&c, &assignment(), &t);
+        let ing = ingress(&c, Some(&assignment()), &t);
         assert!(
             ing.link("n10")
                 .unwrap_err()
@@ -1068,7 +1067,8 @@ mod tests {
 
         // The last interface read failed: the helper keeps the last resolution, but nothing is
         // proven, reported verified or offered as a target.
-        let stale_ing = ing.unverified("the edge's interfaces can't be read now");
+        let mut stale_ing = ing.clone();
+        stale_ing.stale = true;
         assert_eq!(apply_parts(&c, &stale_ing), apply_parts(&c, &ing));
         assert_eq!(
             proven_redirects(&c, &stale_ing, &both, &l, &probed),

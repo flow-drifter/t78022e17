@@ -62,11 +62,10 @@ sharing an interface with another configured network gets nothing applied. Its s
 A routed (VPN) network has no local ingress to redirect.
 
 The edge looks networks up as a config goes live, and again when its interfaces or its UniFi
-assignment change. While it can't read its interfaces or holds no assignment, each network stays
-on the interface last found for it, and the status reports it as unverified. A config that goes
-live meanwhile applies to those interfaces; a network not found yet waits. After a start, the
-helper keeps the rules of the edge's earlier run until the first lookup, so a restart doesn't
-interrupt an enforced network.
+assignment change. While it can't read its interfaces, each network stays on the interface last
+found for it, and the status reports it as unverified. After a start, the helper keeps the rules
+of the edge's earlier run until the first lookup, so a restart doesn't interrupt an enforced
+network.
 
 For a LAN using IPv6 prefix delegation, a controller read can omit the
 current prefix. For queries that reach the edge, it uses a connected global

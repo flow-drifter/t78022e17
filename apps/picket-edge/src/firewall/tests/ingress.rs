@@ -623,7 +623,7 @@ fn applied(f: &Fake) -> Vec<Vec<String>> {
 
 /// After a start the helper is asked for nothing until the config's networks could be looked
 /// up, so it keeps the rules of the edge's last run (#746). Once they were, a failed interface
-/// read or a missing assignment changes nothing either.
+/// read changes nothing either, but an assignment core withdrew takes the rules out.
 #[tokio::test]
 async fn networks_that_cant_be_looked_up_leave_the_helpers_rules_alone() {
     let f = fake(Duration::ZERO);
@@ -638,7 +638,7 @@ async fn networks_that_cant_be_looked_up_leave_the_helpers_rules_alone() {
     // The control session takes one request at a time: this answer comes after any `apply`.
     c.snapshot().await;
     assert!(f.st().applies.is_empty(), "{:?}", f.st().applies);
-    assert!(c.ingress().verified("lan").unwrap_err().contains("assignment"));
+    assert!(c.ingress().verified("lan").is_err());
 
     c.refresh_ingress(&a);
     assert!(until(T, || applied(&f) == vec![vec!["br10".to_string()]]).await);
@@ -647,10 +647,11 @@ async fn networks_that_cant_be_looked_up_leave_the_helpers_rules_alone() {
     c.interfaces.mark_unavailable();
     c.refresh_ingress(&a);
     assert!(c.ingress().verified("lan").unwrap_err().contains("interfaces"));
-    c.interfaces.set(links());
-    c.refresh_ingress(&Assignments::default());
     c.snapshot().await;
     assert_eq!(applied(&f).len(), 1, "the rules stay: {:?}", applied(&f));
+    c.interfaces.set(links());
+    c.refresh_ingress(&Assignments::default());
+    assert!(until(T, || applied(&f).last().is_some_and(Vec::is_empty)).await);
 }
 
 /// The helper starts a newly protected interface with an empty set, so the stored allows are
