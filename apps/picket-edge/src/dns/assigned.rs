@@ -24,7 +24,7 @@
 //! - **Choice:** [`picket_api::unifi::rights`], the rules core previews and replays too, on
 //!   what was resolved here. The gateway's MAC gets nothing ([`Refusal::GatewayUnverified`]):
 //!   a resolver there forwards any client's query, and a MAC can't tell who asked. Only a
-//!   verified local origin gets the gateway's row: its sole tag profile.
+//!   verified local origin gets the gateway's row: its tags'.
 //! - **Device.** Limits, temporary allows and the log's `device` key a source by its verified
 //!   MAC, else its address; `$client` is that MAC (never a display name) and `$ctag` the
 //!   profile that answers ([`picket_api::unifi::profile_ctag`]), so renames and unrelated
@@ -369,7 +369,7 @@ pub fn select<'a>(c: &Compiled, a: &'a Assignment, s: &Source, named: Option<&st
                 Some(i),
                 Who::Client {
                     network: n,
-                    groups: client.map_or(&[], |c| c.profiles.as_slice()),
+                    groups: client,
                     routed: s.mac.is_none(),
                 },
             ),
@@ -548,13 +548,6 @@ pub fn resolve_arrived(
                 Some(pr) => {
                     out.choice = Choice::Profile(Arc::clone(&pr.id));
                     out.selected = Some(p.selected);
-                    if origin.is_some()
-                        && named.is_none()
-                        && p.selected == Selected::GroupsIncludeNetwork
-                        && let Some(mac) = out.device.mac
-                    {
-                        clear_group_conflict(edge, &mac);
-                    }
                 }
                 // A profile this edge doesn't serve is no profile.
                 None => {
@@ -593,17 +586,6 @@ pub fn resolve_arrived(
     }
     out.held = Some(held);
     out
-}
-
-fn clear_group_conflict(edge: &Edge, mac: &Mac) {
-    let key = ConflictKey::new(false, mac);
-    if edge
-        .conditions
-        .is_set(UNIFI_ASSIGNMENT_CONFLICT, Some(key.as_str()))
-    {
-        edge.conditions
-            .clear(UNIFI_ASSIGNMENT_CONFLICT, Some(key.as_str()));
-    }
 }
 
 /// Raises `unifi_assignment_conflict` for `m` once (the key is built on the stack: a device
@@ -662,8 +644,8 @@ impl ConflictKey {
     }
 }
 
-/// Clears the conflicts the assignment usable now no longer has: a client whose mapped groups
-/// give at most one profile, a device whose tags do, and all of them when none is usable.
+/// Clears the conflicts the assignment usable now no longer has: a client in at most one
+/// `Picket:Profile:` group, a device with at most one such tag, and all of them when none is usable.
 pub fn sweep_conflicts(edge: &Edge, usable: Option<&Assignment>) {
     for c in edge.conditions.snapshot() {
         if c.kind != UNIFI_ASSIGNMENT_CONFLICT {
@@ -671,15 +653,7 @@ pub fn sweep_conflicts(edge: &Edge, usable: Option<&Assignment>) {
         }
         let Some(key) = c.key.as_deref() else { continue };
         let still = usable.is_some_and(|a| match key.split_once(':') {
-            Some(("group", mac)) => {
-                let profile = c
-                    .detail
-                    .as_ref()
-                    .and_then(|v| v.get("network")?.as_str())
-                    .and_then(|id| a.network(id)?.profile.as_ref());
-                a.client(mac)
-                    .is_some_and(|x| x.profiles.len() > 1 && profile.is_none_or(|p| !x.profiles.contains(p)))
-            }
+            Some(("group", mac)) => a.client(mac).is_some_and(|x| x.profiles.len() > 1),
             Some(("tag", mac)) => a
                 .device(mac)
                 .is_some_and(|x| x.adoption == Adoption::Adopted && x.profiles.len() > 1),
@@ -806,6 +780,7 @@ mod tests {
         ClientAssignment {
             mac: format_mac(&m),
             profiles: profiles.iter().map(|s| s.to_string()).collect(),
+            allowed: vec![],
         }
     }
 
@@ -815,6 +790,7 @@ mod tests {
             adoption,
             is_gateway: false,
             profiles: profiles.iter().map(|s| s.to_string()).collect(),
+            allowed: vec![],
         }
     }
 
@@ -904,7 +880,7 @@ mod tests {
     #[test]
     fn ordinary_dns_follows_the_assignment_matrix() {
         let a = assignment();
-        // Without mapped groups: the network's profile, or refused on a blocked network.
+        // Without a group of Picket's: the network's profile, or refused on a blocked network.
         assert_eq!(
             sel(&a, on(LAN, "192.168.1.50", Some(mac(50))), None),
             Ok(("home", Selected::NetworkProfile))
@@ -921,7 +897,8 @@ mod tests {
         // Several: the network's if among them, else refused.
         assert_eq!(
             sel(&a, on(LAN, "192.168.1.52", Some(mac(2))), None),
-            Ok(("home", Selected::GroupsIncludeNetwork))
+            Err(Refusal::GroupConflict),
+            "though one of them is the network's"
         );
         assert_eq!(
             sel(&a, on(LAN, "192.168.1.53", Some(mac(3))), None),
@@ -930,7 +907,6 @@ mod tests {
         assert_eq!(
             sel(&a, on(IOT, "192.168.20.52", Some(mac(2))), None),
             Err(Refusal::GroupConflict),
-            "the iot network has no profile to break the tie"
         );
     }
 
@@ -986,7 +962,10 @@ mod tests {
             Err(Refusal::NamedNotPermitted)
         );
         assert_eq!(sel(&a, dev(mac(11)), None), Err(Refusal::TagConflict));
-        assert_eq!(sel(&a, dev(mac(11)), Some("infra")), Err(Refusal::TagConflict));
+        assert_eq!(
+            sel(&a, dev(mac(11)), Some("infra")),
+            Ok(("infra", Selected::NamedTag))
+        );
         assert_eq!(sel(&a, dev(mac(12)), None), Err(Refusal::DeviceUntagged));
         assert_eq!(sel(&a, dev(mac(13)), None), Err(Refusal::PendingAdoption));
         assert_eq!(sel(&a, dev(mac(14)), None), Err(Refusal::AdoptionUnknown));

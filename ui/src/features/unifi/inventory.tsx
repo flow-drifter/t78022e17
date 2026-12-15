@@ -17,11 +17,11 @@ import { QueryView } from "@/components/patterns/states";
 import { SafeText } from "@/components/patterns/text";
 import { TimeAgo } from "@/components/patterns/time";
 import { DnsAccess, EdgeName, InventoryHeader, NotListed, useInventoryScope } from "./shared";
-import { MembershipEditor } from "./memberships";
+import { AccessEditor } from "./memberships";
 
-import { locationOf, reportQuery, useNames, type Names, type Report } from "./reports";
+import { isUniFiDevice, locationOf, reportQuery, useNames, type Names, type Report } from "./reports";
 type Device = Report & { edge: string; mac: string; policy: EffectiveView };
-const nameOf = (d: Device) => d.name || (!("tags" in d) && d.hostname) || d.mac;
+const nameOf = (d: Device) => d.name || (!isUniFiDevice(d) && d.hostname) || d.mac;
 const keyOf = (d: Device) => inventoryKey(d.edge, d.mac);
 const lastSeen = (d: Device) => {
   const time = new Date((d.last_seen ?? 0) * 1000);
@@ -37,7 +37,7 @@ export function InfrastructurePage() {
 }
 
 function networkOf(d: Device, names: Names) {
-  if ("tags" in d || !d.network_id) return "";
+  if (isUniFiDevice(d) || !d.network_id) return "";
   return names.networks.get(inventoryKey(d.generation, d.edge, d.network_id)) ?? d.network_id;
 }
 
@@ -45,14 +45,14 @@ function Connection({ device: d, names }: Readonly<{ device: Device; names: Name
   const network = networkOf(d, names);
   const location = locationOf(d, names);
   return <>
-    {"tags" in d && <SafeText>{[d.is_gateway && d.model !== "Gateway" && "Gateway", d.model, d.adoption].filter(Boolean).join(" · ")}</SafeText>}
+    {isUniFiDevice(d) && <SafeText>{[d.is_gateway && d.model !== "Gateway" && "Gateway", d.model, d.adoption].filter(Boolean).join(" · ")}</SafeText>}
     {network && <><SafeText>{network}</SafeText> · </>}
-    {!("tags" in d) && <SafeText>{location || "Location unknown"}</SafeText>}
+    {!isUniFiDevice(d) && <SafeText>{location || "Location unknown"}</SafeText>}
   </>;
 }
 
 function deviceKind(d: Device) {
-  if ("tags" in d) return d.is_gateway ? "gateway" : "infrastructure";
+  if (isUniFiDevice(d)) return d.is_gateway ? "gateway" : "infrastructure";
   return d.wired ? "wired" : "wireless";
 }
 
@@ -62,7 +62,7 @@ function connectedLabel(connected?: boolean | null) {
 }
 
 function deviceEntry(d: Device, names: Names, status: ReturnType<typeof useControllerStatus>) {
-  const connected = "tags" in d ? d.connected : d.active;
+  const connected = isUniFiDevice(d) ? d.connected : d.active;
   const { ordinary, named } = d.policy;
   const reason = ordinary.refusal ?? ordinary.selected;
 
@@ -96,34 +96,31 @@ function Activity({ device }: Readonly<{ device: Device }>) {
 function DeviceEditor({ d, names, title, close, peers, selectPeer }: Readonly<{
   d: Device; names: Names; title: string; close: () => void; peers: Device[]; selectPeer: (peer: Device) => void;
 }>) {
-  const connected = "tags" in d ? d.connected : d.active;
+  const connected = isUniFiDevice(d) ? d.connected : d.active;
   const location = locationOf(d, names);
   const warning = activationWarning(d, useControllerStatus());
   const others = d.uplink?.switch_mac && d.uplink.port != null ? peers.filter(other =>
     other.edge === d.edge && other.mac !== d.mac &&
     other.uplink?.switch_mac === d.uplink?.switch_mac && other.uplink?.port === d.uplink?.port) : [];
-  const pending = "tags" in d && d.adoption !== "adopted";
+  const pending = isUniFiDevice(d) && d.adoption !== "adopted";
   return <EditorPage title={nameOf(d)} back={title} close={close} description={<>
     <EdgeName edge={d.edge} /> · <Connection device={d} names={names} />
   </>}>
     <div className="grid items-start gap-4 lg:grid-cols-[minmax(0,3fr)_minmax(0,2fr)]">
-      {pending ? <Panel title="Pending adoption">Verify adoption in UniFi before assigning a profile tag.</Panel>
-        : <Panel><MembershipEditor key={JSON.stringify([d.generation, keyOf(d)])} device={d} /></Panel>}
+      {pending ? <Panel title="Pending adoption">Verify adoption in UniFi before giving it a profile.</Panel>
+        : <Panel><AccessEditor key={JSON.stringify([d.generation, keyOf(d)])} device={d} /></Panel>}
       <Panel title={warning ? "Offered access" : "Current access"}
         description={warning ? "What core offers this device. The edge has not confirmed that it applies it."
-          : "What the edge applies now. A membership change shows here once UniFi has verified it and the edge has applied it."}>
+          : "What the edge applies now. A change shows here once UniFi has verified it and the edge has applied it."}>
         {warning && <p className="mb-3 font-medium text-attention-foreground">{warning}</p>}
         <DnsAccess policy={d.policy} />
-        {d.policy.ordinary.refusal === "group_conflict" && <p className="mt-3 text-small text-attention-foreground">
-          No group matches the network profile. Ordinary DNS is refused and the edge raises an operations alert.
-        </p>}
       </Panel>
     </div>
     <Panel title="Device details" actions={<Activity device={d} />}>
       <Facts items={[
         ["Device identity ($client)", <SafeText key="mac" mono>{d.mac}</SafeText>],
         ["Reported addresses", <SafeText key="ips" mono>{d.ips?.join(", ") || "Unknown"}</SafeText>],
-        ["tags" in d ? "Model" : "Hostname", <SafeText key="host">{"tags" in d ? d.model : d.hostname}</SafeText>],
+        [isUniFiDevice(d) ? "Model" : "Hostname", <SafeText key="host">{isUniFiDevice(d) ? d.model : d.hostname}</SafeText>],
         ["Connected", connectedLabel(connected)],
         ["Last seen", lastSeen(d)],
         ["Last reported location", <SafeText key="location">{location || "Unknown"}</SafeText>],
@@ -168,7 +165,7 @@ function Inventory({ infrastructure }: { infrastructure: boolean }) {
     const query = q?.trim().toLowerCase();
     if (!query) return devices.data ?? [];
     return devices.data?.filter((d) => [
-      d.name, d.mac, networkOf(d, names), locationOf(d, names), ...d.ips ?? [], "tags" in d ? d.model : d.hostname,
+      d.name, d.mac, networkOf(d, names), locationOf(d, names), ...d.ips ?? [], isUniFiDevice(d) ? d.model : d.hostname,
       d.uplink?.essid, d.uplink?.port_name, d.uplink?.switch_mac, d.uplink?.ap_mac,
       d.uplink?.port != null ? `Port ${d.uplink.port}` : null,
       d.policy.ordinary.profile, ...d.policy.named.profiles,
@@ -186,7 +183,7 @@ function Inventory({ infrastructure }: { infrastructure: boolean }) {
   </EditorPage>;
   return (
     <div className="space-y-4">
-      <InventoryHeader title={title} description={infrastructure ? "Gateways, switches and access points get the profile their UniFi device tags map to, and need tags that map to exactly one. Select a device to review its access." : "A device gets its network’s profile, unless it is in UniFi client groups mapped to a profile. Select a device to review its access."} />
+      <InventoryHeader title={title} description={infrastructure ? "Gateways, switches and access points have no DNS until they are given a profile. Select a device to review or change its access." : "A device gets its network’s profile, unless it is given one of its own. Select a device to review or change its access."} />
       <form className="flex flex-wrap items-center gap-2" role="search" onSubmit={(event) => {
         event.preventDefault();
         setLimit(100);

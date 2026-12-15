@@ -404,10 +404,10 @@ async fn writes_change_only_what_they_name_and_are_read_back() {
     );
     let done = write::apply(&c, "default", &create, &open).await.unwrap();
     assert!(done.verified && done.created.is_some());
-    // The same name again: nothing is made, nothing bound by name.
+    // The same name again: it is there already, and nothing is made.
     let before = f.writes_seen().len();
-    let e = write::apply(&c, "default", &create, &open).await.unwrap_err();
-    assert_eq!(e.code, code::INVALID);
+    let again = write::apply(&c, "default", &create, &open).await.unwrap();
+    assert_eq!(again, done);
     assert_eq!(f.writes_seen().len(), before);
 
     // A group that isn't there: nothing is written.
@@ -431,14 +431,9 @@ async fn writes_change_only_what_they_name_and_are_read_back() {
 
     // A later read confirms what a write did.
     let inv = read::read(&c, &cfg, "r1".into()).await;
-    assert!(write::confirms(
-        &create.op,
-        inv.site.as_ref().unwrap(),
-        done.created.as_deref()
-    ));
+    assert!(write::confirms(&create.op, inv.site.as_ref().unwrap()));
 
-    // A creation the controller answers without the new id is accepted, never verified by
-    // finding an object of its name: that could be another's.
+    // A creation the controller answers without the new id is verified by its name.
     f.with(|s| s.anonymous_creates = true);
     let anonymous = w(
         "w6",
@@ -452,20 +447,131 @@ async fn writes_change_only_what_they_name_and_are_read_back() {
         done,
         write::Done {
             created: None,
-            verified: false,
+            verified: true,
             error: None,
         }
     );
-    let inv = read::read(&c, &cfg, "r2".into()).await;
-    assert!(
-        inv.site
-            .as_ref()
-            .unwrap()
-            .groups
-            .iter()
-            .any(|g| g.name == "Picket:Profile:visitors")
+}
+
+/// Two groups, or two tags, of one name become one: the members of both in the one kept, and the
+/// other deleted only once the controller shows them there.
+#[tokio::test]
+async fn duplicates_are_merged_without_losing_a_member() {
+    let mac = |n: u8| format!("aa:bb:cc:00:00:{n:02x}");
+    let name = "Picket:Profile:kids";
+    let start = || async {
+        let mut s = site("s1", "default", "admin");
+        s.groups = vec![
+            json!({"id": "g1", "name": name, "type": "CLIENTS", "members": [mac(1)], "extra": 1}),
+            json!({"id": "g2", "name": name, "type": "CLIENTS", "members": [mac(1), mac(2)]}),
+        ];
+        s.tags = Some(vec![
+            json!({"_id": "t1", "name": name, "member_device_macs": []}),
+            json!({"_id": "t2", "name": name, "member_device_macs": ["f0:00:00:00:00:02"]}),
+        ]);
+        Fixture::start(vec![s], Duration::ZERO).await
+    };
+    let merge = |kind, keep: &str, from: &str| {
+        w(
+            "m",
+            WriteOp::MergeGroups {
+                kind,
+                name: name.into(),
+                keep: keep.into(),
+                from: from.into(),
+            },
+        )
+    };
+    let groups = merge(GroupKind::ClientGroup, "g1", "g2");
+    let f = start().await;
+    let c = client(&f.config());
+    for op in [&groups, &merge(GroupKind::DeviceTag, "t1", "t2")] {
+        assert!(write::apply(&c, "default", op, &open).await.unwrap().verified);
+        // Asked again: nothing left to do, nothing sent.
+        let sent = f.writes_seen().len();
+        assert!(write::apply(&c, "default", op, &open).await.unwrap().verified);
+        assert_eq!(f.writes_seen().len(), sent);
+    }
+    assert_eq!(
+        f.with(|s| (s.sites[0].groups.clone(), s.sites[0].tags.clone().unwrap())),
+        (
+            vec![
+                json!({"id": "g1", "name": name, "type": "CLIENTS", "members": [mac(1), mac(2)], "extra": 1})
+            ],
+            vec![json!({"_id": "t1", "name": name, "member_device_macs": ["f0:00:00:00:00:02"]})],
+        )
     );
-    assert!(!write::confirms(&anonymous.op, inv.site.as_ref().unwrap(), None));
+
+    // Stopped between the two requests: both stay, the kept one with every member.
+    let f = start().await;
+    let c = client(&f.config());
+    let left = AtomicUsize::new(1);
+    let once = || {
+        if left.fetch_sub(1, SeqCst) == 1 {
+            Ok(())
+        } else {
+            Err(ControllerError::new(code::NOT_GRANTED, "revoked"))
+        }
+    };
+    let done = write::apply(&c, "default", &groups, &once).await.unwrap();
+    assert_eq!(
+        (done.verified, done.error.unwrap().code),
+        (false, code::NOT_GRANTED.into())
+    );
+    let now = f.with(|s| s.sites[0].groups.clone());
+    assert_eq!(now.len(), 2);
+    assert_eq!(now[0]["members"], json!([mac(1), mac(2)]));
+
+    // One renamed since it was read is someone's own now: nothing is sent.
+    for renamed in [0, 1] {
+        let f = start().await;
+        let c = client(&f.config());
+        f.with(|s| s.sites[0].groups[renamed]["name"] = json!("Kids"));
+        let e = write::apply(&c, "default", &groups, &open).await.unwrap_err();
+        assert_eq!(e.code, code::MISMATCH);
+        assert!(f.writes_seen().is_empty());
+    }
+}
+
+/// A deleted profile's group goes by its id, members or not, while it still has its name.
+#[tokio::test]
+async fn a_group_is_deleted_by_id_while_it_has_its_name() {
+    let f = Fixture::start(vec![site("s1", "default", "admin")], Duration::ZERO).await;
+    let cfg = f.config();
+    let c = client(&cfg);
+    let delete = |id: &str| {
+        w(
+            "d",
+            WriteOp::DeleteGroup {
+                kind: GroupKind::ClientGroup,
+                id: id.into(),
+                name: "Picket:Profile:kids".into(),
+            },
+        )
+    };
+    // `g2` is the administrator's own.
+    let e = write::apply(&c, "default", &delete("g2"), &open)
+        .await
+        .unwrap_err();
+    assert_eq!(e.code, code::MISMATCH);
+    assert!(f.writes_seen().is_empty());
+    let op = delete("g1");
+    assert!(write::apply(&c, "default", &op, &open).await.unwrap().verified);
+    let inv = read::read(&c, &cfg, "r1".into()).await;
+    let left: Vec<&str> = inv
+        .site
+        .as_ref()
+        .unwrap()
+        .groups
+        .iter()
+        .map(|g| g.id.as_str())
+        .collect();
+    assert_eq!(left, ["g2"]);
+    assert!(write::confirms(&op.op, inv.site.as_ref().unwrap()));
+    // Gone already: done.
+    let sent = f.writes_seen().len();
+    assert!(write::apply(&c, "default", &op, &open).await.unwrap().verified);
+    assert_eq!(f.writes_seen().len(), sent);
 }
 
 /// What a read can't trust makes it incomplete, never a complete read with less in it: two
@@ -1410,10 +1516,9 @@ async fn a_closed_gate_stops_a_write_between_requests() {
     assert_eq!(f.writes_seen().len(), 1, "{:?}", f.writes_seen());
 }
 
-/// A creation the controller accepted keeps the id its reply gave when the read-back fails, so
-/// a later read verifies it.
+/// A creation the controller accepted stands when the read-back fails: a later read verifies it.
 #[tokio::test]
-async fn a_created_groups_id_outlives_a_failed_read_back() {
+async fn a_later_read_verifies_a_creation_whose_read_back_failed() {
     let f = Fixture::start(vec![site("s1", "default", "admin")], Duration::ZERO).await;
     let cfg = f.config();
     let c = client(&cfg);
@@ -1428,13 +1533,12 @@ async fn a_created_groups_id_outlives_a_failed_read_back() {
     let done = write::apply(&c, "default", &create, &open).await.unwrap();
     assert!(!done.verified);
     assert!(done.error.is_some());
-    let id = done.created.clone().expect("the reply's id is kept");
     let inv = read::read(&c, &cfg, "r1".into()).await;
-    assert!(write::confirms(&create.op, inv.site.as_ref().unwrap(), Some(&id)));
+    assert!(write::confirms(&create.op, inv.site.as_ref().unwrap()));
 }
 
 #[tokio::test]
-async fn a_successful_create_with_an_oversized_body_is_accepted_once_and_unverified() {
+async fn a_successful_create_with_an_oversized_body_is_made_once() {
     let f = Fixture::start(vec![site("s1", "default", "admin")], Duration::ZERO).await;
     let c = client(&f.config());
     f.with(|s| s.oversized_create = true);
@@ -1446,8 +1550,7 @@ async fn a_successful_create_with_an_oversized_body_is_accepted_once_and_unverif
         },
     );
     let done = write::apply(&c, "default", &create, &open).await.unwrap();
-    assert!(!done.verified);
-    assert!(done.created.is_none());
+    assert!(done.verified && done.created.is_none());
     assert_eq!(f.writes_seen().len(), 1);
 }
 

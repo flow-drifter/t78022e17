@@ -596,11 +596,31 @@ describe("deleting a profile", () => {
     await user.click(await screen.findByRole("button", { name: /Delete profile/ }, T));
     const dialog = await screen.findByRole("alertdialog", { name: "Delete the profile Spare?" }, T);
     expect(dialog).toHaveTextContent("A device set up with this profile's DoH URL or DoT name is refused at that address afterwards");
-    expect(dialog).toHaveTextContent("No assignment uses it.");
+    expect(dialog).toHaveTextContent("No client or UniFi device has it as its own.");
+    expect(dialog).toHaveTextContent("Its groups and tags are deleted in UniFi on every edge");
     await user.click(within(dialog).getByRole("button", { name: "Delete profile" }));
     await waitFor(() => expect(router.state.location.pathname).toBe("/profiles"), T);
     expect(mutations(c.calls).map((m) => `${m.method} ${m.path}`)).toEqual(["DELETE /profiles/spare"]);
     expect(await screen.findByRole("region", { name: "The profile list's way to the edges" }, T)).toHaveTextContent("Profile spare deleted");
+  });
+
+  it("lists who loses a profile, which a network's use alone holds back", async () => {
+    const user = userEvent.setup();
+    const at = { edge: "north", mac: "02:00:00:00:00:01" };
+    core([DEFAULT, VALIDATOR, { ...KIDS, id: "spare", name: "Spare" }], [{ path: "/unifi/profile-usage", body: [{
+      profile: "spare", edges: ["north"], bindings: [], objects: [], members: [
+        { ...at, kind: "client_group", role: "profile", name: "Tablet" },
+        { ...at, kind: "client_group", role: "allow", name: "Laptop" },
+        { ...at, kind: "device_tag", role: "profile", name: "Switch" },
+      ],
+    }] }]);
+    renderApp("/profiles/spare?tab=settings");
+    await user.click(await screen.findByRole("button", { name: /Delete profile/ }, T));
+    const dialog = await screen.findByRole("alertdialog", { name: "Delete the profile Spare?" }, T);
+    const row = (name: string) => within(dialog).getByText(name).closest("li");
+    expect(row("Tablet")).toHaveTextContent("goes back to its network’s profile, or is blocked without one");
+    expect(row("Laptop")).toHaveTextContent("can no longer ask for it over DoH or DoT");
+    expect(row("Switch")).toHaveTextContent("has its DNS blocked");
   });
 });
 

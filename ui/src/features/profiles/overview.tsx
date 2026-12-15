@@ -12,7 +12,7 @@ import { BROWSER_LIST_NOTE, BROWSER_LIST_VARIANTS } from "@/lib/terms";
 import { escapeControl } from "@/lib/text";
 import { ProfileSummary } from "@/features/devices/device-page";
 import { CopyValue } from "./copy";
-import { useProfileUsage } from "@/features/unifi/usage";
+import { isUsed, useProfileUsage } from "@/features/unifi/usage";
 import { useReach } from "./data";
 import { reachLine } from "./impact";
 import { FIELDS, fieldOf, profileEndpoints, valuesOf } from "./model";
@@ -31,7 +31,7 @@ function Attention({ profile }: { profile: ProfileDef }) {
   const mine = (issues.data ?? []).filter((i) => i.entity === "profile" && i.id === id);
   const blocksNothing = v.block.length === 0 && v.lookup_providers.every((a) => a.timing !== "before_answer");
   const usage = useProfileUsage();
-  const unused = usage.isSuccess && !usage.data.some((row) => row.profile === id && row.bindings.length);
+  const unused = usage.isSuccess && !isUsed(usage.data.find((row) => row.profile === id));
   return (
     <>
       {mine.map((i) => {

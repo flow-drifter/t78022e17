@@ -158,11 +158,12 @@ const FIX: Record<string, (a: Alert, d: Details) => Fix> = {
   edge_unifi_assignment: trafficRefusal,
   edge_unifi_conflict: trafficRefusal,
   edge_unifi_nat: (a) => ({ how: "Correct the rule conflicts the networks show, in UniFi.", places: [networks(a), edge(a, "Open its UniFi tab", "unifi")] }),
-  edge_unifi_assignment_conflict: (a) => ({ how: "Leave the device in one mapped group or tag only, or map them to the same profile.", places: [networks(a), { label: "Open client devices", to: "/client-devices", search: { edge: a.edge ?? undefined } }] }),
+  edge_unifi_assignment_conflict: (a) => ({ how: "Open the device and choose its profile: in UniFi it is in several of Picket’s profile groups or tags.", places: [networks(a), { label: "Open client devices", to: "/client-devices", search: { edge: a.edge ?? undefined } }] }),
   edge_unifi_controller: controller,
   unifi_read_failed: controller,
   unifi_snapshot_stale: controller,
   unifi_snapshot_expired: controller,
+  unifi_profile_object: (a) => ({ how: "In UniFi, rename or delete the group or tag the details name, unless it ends in exactly a profile’s ID. If Picket could not make a change, the details say why.", places: [{ label: "Open profiles", to: "/profiles" }, edge(a, "Open its UniFi tab", "unifi")] }),
   release_invalid: () => ({ how: "Install core again from a release you trust: the edge release it came with does not pass its check.", places: [STATUS] }),
   lanca_listener_other_root: (a) => ({ how: "Check that core's clock is synchronised and that the edge asks for new certificates.", places: [{ label: "Open the LAN CA", to: "/lan-ca" }, edge(a, "Open the edge")] }),
 

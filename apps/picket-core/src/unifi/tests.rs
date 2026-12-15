@@ -2,10 +2,14 @@ use std::sync::Arc;
 
 use picket_api::logs::{Refusal, Selected};
 use picket_api::unifi::{
-    Adoption, ClientInfo, DeviceInfo, Group, Network, SiteInventory, Source, WriteOp, effective, select,
+    Adoption, Capabilities, ClientInfo, DeviceInfo, Group, GroupKind, Network, ObjectRole, SiteInventory,
+    Source, WriteOp, effective, select,
 };
 
-use super::api::{BindingBody, BindingChanges, ControllerBody, check_binding, check_controller, preview};
+use super::api::{
+    BindingBody, BindingChanges, ControllerBody, WriteRequest, check_binding, check_controller, preview,
+    write_op,
+};
 use super::*;
 use crate::error::CoreError;
 
@@ -104,7 +108,7 @@ fn site() -> SiteInventory {
         groups: vec![
             Group {
                 id: "g-kids".into(),
-                name: "Kids".into(),
+                name: "Picket:Profile:kids".into(),
                 members: vec![mac(1), mac(9)],
             },
             Group {
@@ -114,13 +118,13 @@ fn site() -> SiteInventory {
             },
             Group {
                 id: "g-adults".into(),
-                name: "Picket:Profile:kids".into(),
+                name: "Picket:Profile:Adults".into(),
                 members: vec![mac(1)],
             },
         ],
         tags: vec![Group {
             id: "t-infra".into(),
-            name: "Infra".into(),
+            name: "Picket:Profile:infra".into(),
             members: vec!["dd:00:00:00:00:01".into()],
         }],
         ..SiteInventory::default()
@@ -166,12 +170,11 @@ fn inputs(bindings: Vec<Binding>) -> Inputs {
     }
 }
 
-fn bind(id: &str, edge: &str, kind: BindingKind, object: &str, profile: &str, additional: bool) -> Binding {
+fn bind(id: &str, edge: &str, object: &str, profile: &str, additional: bool) -> Binding {
     Binding {
         id: id.into(),
         generation: "gen1".into(),
         edge: edge.into(),
-        kind,
         object: object.into(),
         profile: profile.into(),
         additional,
@@ -183,11 +186,9 @@ fn bind(id: &str, edge: &str, kind: BindingKind, object: &str, profile: &str, ad
 
 fn standard() -> Vec<Binding> {
     vec![
-        bind("b1", "e1", BindingKind::Network, "lan", "home", false),
-        bind("b2", "e1", BindingKind::Network, "lan", "kids", true),
-        bind("b3", "e1", BindingKind::ClientGroup, "g-kids", "kids", false),
-        bind("b4", "e1", BindingKind::DeviceTag, "t-infra", "infra", false),
-        bind("b5", "e2", BindingKind::Network, "lan", "adults", false),
+        bind("b1", "e1", "lan", "home", false),
+        bind("b2", "e1", "lan", "kids", true),
+        bind("b5", "e2", "lan", "adults", false),
     ]
 }
 
@@ -203,8 +204,8 @@ fn an_assignment_holds_only_what_is_bound() {
     assert_eq!(a.networks[0].profile.as_deref(), Some("home"));
     assert_eq!(a.networks[0].additional, ["kids"]);
     assert_eq!(a.networks[1].profile, None);
-    // The client's own groups and the group's offline member; the unrelated group and the
-    // unbound one named like a Picket group are left out.
+    // The members of the group named for `kids`, offline ones too; the unrelated group and the
+    // one whose name isn't exactly a profile's are left out.
     let clients: Vec<(&str, &[String])> = a
         .clients
         .iter()
@@ -218,22 +219,20 @@ fn an_assignment_holds_only_what_is_bound() {
         ]
     );
     assert_eq!(a.devices[0].profiles, ["infra"]);
-    // e2 has its own controller and its own bindings only.
+    // e2 has its own controller and its own bindings only; its groups are read alike.
     let b = issue(&i, &m, &m.edges["e2"]).unwrap().assignment;
     assert_eq!(b.networks[0].profile.as_deref(), Some("adults"));
-    assert!(b.clients.is_empty());
-    assert!(b.devices[0].profiles.is_empty());
+    assert_eq!(b.clients, a.clients);
     // No controller: nothing to issue.
     assert!(issue(&i, &m, &m.edges["e3"]).is_none());
 }
 
 #[test]
-fn renames_and_unrelated_memberships_keep_the_assignment() {
+fn network_renames_and_unrelated_memberships_keep_the_assignment() {
     let m = model();
     let before = issue(&inputs(standard()), &m, &m.edges["e1"]).unwrap();
     let mut i = inputs(standard());
     let mut inv = site();
-    inv.groups[0].name = "Children".into();
     inv.networks[0].name = "Home LAN".into();
     inv.clients[0].name = Some("Emma's tablet".into());
     inv.clients[1].groups.push("g-unrelated".into());
@@ -250,23 +249,24 @@ fn renames_and_unrelated_memberships_keep_the_assignment() {
 }
 
 #[test]
-fn a_replaced_object_is_never_bound_by_its_name() {
+fn a_replaced_network_is_never_bound_by_its_name() {
     let m = model();
     let mut i = inputs(standard());
     let mut inv = site();
-    // The group is deleted and another made under the same name.
-    inv.groups[0].id = "g-kids-2".into();
-    inv.clients[0].groups = vec!["g-adults".into(), "g-kids-2".into(), "g-unrelated".into()];
+    // The network is deleted and another made under the same name.
+    inv.networks[0].id = "lan-2".into();
     i.snapshots.get_mut("e1").unwrap().inventory = Arc::new(inv);
     let a = issue(&i, &m, &m.edges["e1"]).unwrap().assignment;
-    assert!(a.clients.is_empty(), "{a:?}");
+    assert!(a.networks.iter().all(|n| n.profile.is_none()), "{a:?}");
     let s1 = i.snapshots.get("e1");
     assert_eq!(
-        binding_state(&i.bindings[2], s1, &m, &i.bindings, Some("gen1")),
+        binding_state(&i.bindings[0], s1, &m, &i.bindings, Some("gen1")),
         BindingState::ObjectMissing
     );
     // An additional profile without the network's own doesn't apply.
-    let lone = vec![bind("b2", "e1", BindingKind::Network, "lan", "kids", true)];
+    let i = inputs(standard());
+    let s1 = i.snapshots.get("e1");
+    let lone = vec![bind("b2", "e1", "lan", "kids", true)];
     assert_eq!(
         binding_state(&lone[0], s1, &m, &lone, Some("gen1")),
         BindingState::NeedsNetworkProfile
@@ -275,9 +275,185 @@ fn a_replaced_object_is_never_bound_by_its_name() {
         binding_state(&lone[0], None, &m, &lone, Some("gen1")),
         BindingState::NoSnapshot
     );
-    assert!(misleading_name("Picket:Profile:kids", "home"));
-    assert!(!misleading_name("Picket:Profile:kids", "kids"));
-    assert!(!misleading_name("Kids", "home"));
+}
+
+fn group(id: &str, name: &str, members: &[u8]) -> Group {
+    Group {
+        id: id.into(),
+        name: name.into(),
+        members: members.iter().map(|n| mac(*n)).collect(),
+    }
+}
+
+/// A site with every object of every profile of [`model`].
+fn complete_site() -> SiteInventory {
+    let mut inv = site();
+    for list in [&mut inv.groups, &mut inv.tags] {
+        list.clear();
+        for p in model().profiles.keys() {
+            for r in ObjectRole::ALL {
+                list.push(group(&format!("{r:?}-{p}"), &r.object_name(p), &[]));
+            }
+        }
+    }
+    inv
+}
+
+#[test]
+fn the_plan_makes_one_object_per_profile_role_and_kind() {
+    let m = model();
+    let caps = Capabilities {
+        groups: true,
+        tags: true,
+        ..Capabilities::default()
+    };
+    let mut inv = complete_site();
+    assert_eq!(objects::plan(&inv, &caps, &m, &[]), []);
+    // Missing: created, of the kind it is missing from.
+    inv.tags.retain(|t| t.name != "Picket:Allow:kids");
+    let create = WriteOp::CreateGroup {
+        kind: GroupKind::DeviceTag,
+        name: "Picket:Allow:kids".into(),
+    };
+    assert_eq!(objects::plan(&inv, &caps, &m, &[]), [create]);
+    // A controller without device tags isn't asked for any.
+    let no_tags = Capabilities {
+        tags: false,
+        ..caps.clone()
+    };
+    assert_eq!(objects::plan(&inv, &no_tags, &m, &[]), []);
+    // Three of one name: one pair at a time, into the lowest id, whatever their order. The wrong
+    // case is another name.
+    let mut inv = complete_site();
+    inv.groups.retain(|g| g.name != "Picket:Profile:kids");
+    for (id, name) in [
+        ("c", "Picket:Profile:kids"),
+        ("a", "Picket:Profile:kids"),
+        ("b", "Picket:Profile:kids"),
+        ("d", "Picket:Profile:Kids"),
+    ] {
+        inv.groups.push(group(id, name, &[1]));
+    }
+    let merge = WriteOp::MergeGroups {
+        kind: GroupKind::ClientGroup,
+        name: "Picket:Profile:kids".into(),
+        keep: "a".into(),
+        from: "b".into(),
+    };
+    assert_eq!(objects::plan(&inv, &caps, &m, &[]), [merge]);
+}
+
+#[test]
+fn only_a_deleted_profiles_own_objects_are_deleted() {
+    let m = model();
+    let caps = Capabilities {
+        groups: true,
+        tags: true,
+        ..Capabilities::default()
+    };
+    let mut inv = complete_site();
+    inv.groups.push(group("old", "Picket:Profile:teens", &[1]));
+    inv.groups.push(group("typed", "Picket:Profile:teens", &[2]));
+    let deletion = |id: &str, name: &str| objects::Deletion {
+        edge: "e1".into(),
+        generation: "gen1".into(),
+        kind: GroupKind::ClientGroup,
+        id: id.into(),
+        name: name.into(),
+        at: "2026-01-01T00:00:00Z".into(),
+    };
+    // Without a record of the profile, the name alone deletes nothing.
+    assert_eq!(objects::plan(&inv, &caps, &m, &[]), []);
+    let delete = WriteOp::DeleteGroup {
+        kind: GroupKind::ClientGroup,
+        id: "old".into(),
+        name: "Picket:Profile:teens".into(),
+    };
+    let teens = [deletion("old", "Picket:Profile:teens")];
+    assert_eq!(objects::plan(&inv, &caps, &m, &teens), [delete]);
+    // Renamed since, or of a profile made again: it stays.
+    let renamed = [deletion("old", "Picket:Profile:tweens")];
+    assert_eq!(objects::plan(&inv, &caps, &m, &renamed), []);
+    let again = [deletion("Profile-kids", "Picket:Profile:kids")];
+    assert_eq!(objects::plan(&inv, &caps, &m, &again), []);
+}
+
+#[test]
+fn a_change_of_profiles_touches_only_pickets_own_groups() {
+    let m = model();
+    let caps = Capabilities {
+        groups: true,
+        tags: true,
+        ..Capabilities::default()
+    };
+    let mut inv = complete_site();
+    inv.groups.push(group("mine", "Printers", &[1]));
+    inv.groups.push(group("typo", "Picket:Profile:Kids", &[1]));
+    for g in &mut inv.groups {
+        if ["Picket:Profile:kids", "Picket:Allow:adults"].contains(&g.name.as_str()) {
+            g.members.push(mac(1));
+        }
+    }
+    let set = |mac: String, profile: Option<&str>, allowed: &[&str]| {
+        write_op(
+            &WriteRequest::SetProfiles {
+                mac,
+                profile: profile.map(Into::into),
+                allowed: allowed.iter().map(|p| (*p).into()).collect(),
+            },
+            &m,
+            &inv,
+            &caps,
+        )
+    };
+    assert_eq!(
+        set(mac(1), Some("home"), &["adults", "infra", "home"]).unwrap(),
+        WriteOp::SetClientGroups {
+            mac: mac(1),
+            add: vec!["Profile-home".into(), "Allow-infra".into()],
+            remove: vec!["Profile-kids".into()],
+        }
+    );
+    assert_eq!(
+        set(mac(1), None, &[]).unwrap(),
+        WriteOp::SetClientGroups {
+            mac: mac(1),
+            add: vec![],
+            remove: vec!["Allow-adults".into(), "Profile-kids".into()],
+        }
+    );
+    let gateway = "dd:00:00:00:00:01".to_owned();
+    assert_eq!(
+        set(gateway.clone(), Some("infra"), &[]).unwrap(),
+        WriteOp::SetDeviceTags {
+            mac: gateway,
+            add: vec!["Profile-infra".into()],
+            remove: vec![],
+        }
+    );
+    for bad in [
+        set(mac(1), Some("kids"), &["adults"]),
+        set(mac(1), Some("nope"), &[]),
+        set(mac(77), Some("kids"), &[]),
+    ] {
+        assert!(matches!(bad, Err(CoreError::Invalid(_))), "{bad:?}");
+    }
+    // Not made yet: refused, never half done.
+    inv.groups.retain(|g| g.name != "Picket:Allow:infra");
+    let early = write_op(
+        &WriteRequest::SetProfiles {
+            mac: mac(1),
+            profile: Some("home".into()),
+            allowed: vec!["infra".into()],
+        },
+        &m,
+        &inv,
+        &caps,
+    );
+    assert!(
+        matches!(early, Err(CoreError::ConflictCode("not_ready", _))),
+        "{early:?}"
+    );
 }
 
 #[test]
@@ -305,7 +481,7 @@ fn selection_from_a_built_assignment() {
             mac: &mac(2),
         },
     );
-    assert_eq!(e.named.unwrap().0, ["home", "kids"]);
+    assert_eq!(e.named.unwrap(), ["home", "kids"]);
 }
 
 #[test]
@@ -364,11 +540,10 @@ fn each_integrated_edge_gets_its_own_controller() {
 fn bindings_are_checked() {
     let m = model();
     let i = inputs(standard());
-    let body = |edge: &str, kind, object: &str, profile: &str, additional| BindingBody {
+    let body = |edge: &str, object: &str, profile: &str, additional| BindingBody {
         generation: "gen1".into(),
         id: None,
         edge: edge.into(),
-        kind,
         object: object.into(),
         profile: profile.into(),
         additional,
@@ -380,47 +555,23 @@ fn bindings_are_checked() {
         Ok(_) => "ok".into(),
     };
     let check = |b: BindingBody| code(check_binding(&b, "x".into(), &m, &i, &i.bindings, "now"));
+    assert_eq!(check(body("e1", "iot", "kids", false)), "ok");
+    assert_eq!(check(body("e1", "iot", "kids", true)), "needs_network_profile");
+    assert_eq!(check(body("e1", "lan", "adults", false)), "binding_exists");
+    assert_eq!(check(body("e1", "lan", "kids", true)), "binding_exists");
+    assert_eq!(check(body("e1", "lan", "adults", true)), "ok");
     assert_eq!(
-        check(body("e1", BindingKind::Network, "iot", "kids", false)),
-        "ok"
+        check(body("e1", "g-kids", "kids", false)),
+        "object_missing",
+        "a group isn't bound"
     );
-    assert_eq!(
-        check(body("e1", BindingKind::Network, "iot", "kids", true)),
-        "needs_network_profile"
-    );
-    assert_eq!(
-        check(body("e1", BindingKind::Network, "lan", "adults", false)),
-        "binding_exists"
-    );
-    assert_eq!(
-        check(body("e1", BindingKind::Network, "lan", "kids", true)),
-        "binding_exists"
-    );
-    assert_eq!(
-        check(body("e1", BindingKind::Network, "lan", "adults", true)),
-        "ok"
-    );
-    assert_eq!(
-        check(body("e1", BindingKind::ClientGroup, "g-nope", "kids", false)),
-        "object_missing"
-    );
-    assert_eq!(
-        check(body("e1", BindingKind::ClientGroup, "g-adults", "kids", true)),
-        "invalid"
-    );
-    assert_eq!(
-        check(body("e1", BindingKind::ClientGroup, "g-adults", "nope", false)),
-        "invalid"
-    );
-    assert_eq!(
-        check(body("e3", BindingKind::Network, "lan", "kids", false)),
-        "no_controller"
-    );
+    assert_eq!(check(body("e1", "iot", "nope", false)), "invalid");
+    assert_eq!(check(body("e3", "lan", "kids", false)), "no_controller");
     let mut none = inputs(standard());
     none.controllers.clear();
     assert_eq!(
         code(check_binding(
-            &body("e1", BindingKind::Network, "iot", "kids", false),
+            &body("e1", "iot", "kids", false),
             "x".into(),
             &m,
             &none,
@@ -430,7 +581,7 @@ fn bindings_are_checked() {
         "no_controller"
     );
     let ok = check_binding(
-        &body("e1", BindingKind::ClientGroup, "g-adults", "adults", false),
+        &body("e1", "iot", "adults", false),
         "x".into(),
         &m,
         &i,
@@ -438,7 +589,7 @@ fn bindings_are_checked() {
         "now",
     )
     .unwrap();
-    assert_eq!(ok.name_at_bind, "Picket:Profile:kids");
+    assert_eq!(ok.name_at_bind, "IoT");
 }
 
 #[test]
@@ -451,7 +602,6 @@ fn a_preview_lists_what_would_change_on_the_edges_touched() {
                 generation: "gen1".into(),
                 id: Some("b1".into()),
                 edge: "e1".into(),
-                kind: BindingKind::Network,
                 object: "lan".into(),
                 profile: "adults".into(),
                 additional: false,
@@ -583,33 +733,46 @@ fn reads_show_writes() {
         mac: mac(2),
         name: "Printer".into(),
     };
-    assert!(!store::shows(&inv, &rename, None));
+    assert!(!store::shows(&inv, &rename));
     inv.clients[1].name = Some("Printer".into());
-    assert!(store::shows(&inv, &rename, None));
+    assert!(store::shows(&inv, &rename));
     let join = WriteOp::SetClientGroups {
         mac: mac(2),
         add: vec!["g-kids".into()],
         remove: vec!["g-unrelated".into()],
     };
     inv.groups[1].members.push(mac(2));
-    assert!(!store::shows(&inv, &join, None));
+    assert!(!store::shows(&inv, &join));
     inv.groups[0].members.push(mac(2));
-    assert!(!store::shows(&inv, &join, None), "still in g-unrelated");
+    assert!(!store::shows(&inv, &join), "still in g-unrelated");
     inv.groups[1].members.clear();
-    assert!(store::shows(&inv, &join, None));
+    assert!(store::shows(&inv, &join));
     let create = WriteOp::CreateGroup {
         kind: picket_api::unifi::GroupKind::DeviceTag,
         name: "Picket:Profile:kids".into(),
     };
-    assert!(!store::shows(&inv, &create, Some("t-new")));
+    assert!(!store::shows(&inv, &create));
     inv.tags.push(Group {
         id: "t-new".into(),
         name: "Picket:Profile:kids".into(),
         members: vec![],
     });
-    assert!(store::shows(&inv, &create, Some("t-new")));
-    // Without the id the controller returned, a name proves nothing.
-    assert!(!store::shows(&inv, &create, None));
+    assert!(store::shows(&inv, &create));
+    let (kind, name) = (picket_api::unifi::GroupKind::DeviceTag, "Picket:Profile:kids");
+    let merge = WriteOp::MergeGroups {
+        kind,
+        name: name.into(),
+        keep: "t-old".into(),
+        from: "t-new".into(),
+    };
+    let delete = WriteOp::DeleteGroup {
+        kind,
+        id: "t-new".into(),
+        name: name.into(),
+    };
+    assert!(!store::shows(&inv, &merge) && !store::shows(&inv, &delete));
+    inv.tags.retain(|t| t.id != "t-new");
+    assert!(store::shows(&inv, &merge) && store::shows(&inv, &delete));
 }
 
 #[test]
@@ -620,7 +783,8 @@ fn bindings_of_another_controller_generation_grant_nothing() {
     i.controllers.get_mut("e1").unwrap().generation = "gen2".into();
     let a = issue(&i, &m, &m.edges["e1"]).unwrap().assignment;
     assert!(a.networks.iter().all(|n| n.profile.is_none()), "{a:?}");
-    assert!(a.clients.is_empty() && a.devices.iter().all(|d| d.profiles.is_empty()));
+    // Groups and tags map by name, on whatever console holds them.
+    assert_eq!(a.devices[0].profiles, ["infra"]);
     assert_eq!(
         binding_state(
             &i.bindings[0],
@@ -686,7 +850,6 @@ fn disabled_networks_are_neither_offered_nor_assigned() {
         generation: "gen1".into(),
         id: None,
         edge: "e1".into(),
-        kind: BindingKind::Network,
         object: "iot".into(),
         profile: "kids".into(),
         additional: false,
@@ -708,7 +871,7 @@ fn disabled_networks_are_neither_offered_nor_assigned() {
             "{object}: {r:?}"
         );
     }
-    let mut b = bind("b9", "e1", BindingKind::Network, "iot", "kids", false);
+    let mut b = bind("b9", "e1", "iot", "kids", false);
     b.generation = "gen1".into();
     assert_eq!(
         binding_state(&b, i.snapshots.get("e1"), &m, &i.bindings, Some("gen1")),

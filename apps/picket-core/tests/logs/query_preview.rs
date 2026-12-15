@@ -261,7 +261,7 @@ async fn sample_checks_cname_chain_mappings_allow_and_profile_bypass() {
     )
     .await;
     common::settled(&c).await;
-    let extra = json!({"kind": "network", "object": "lan", "profile": "preview-bypass", "additional": true});
+    let extra = json!({"object": "lan", "profile": "preview-bypass", "additional": true});
     bind(&c, &edge, extra).await;
     common::settled(&c).await;
     b["profile"] = json!("preview-bypass");

@@ -17,7 +17,7 @@ afterEach(() => clearFollows());
 
 
 const activeBinding = {
-  profile: "kids", additional: false, state: "active", renamed: false, misleading_name: false,
+  profile: "kids", additional: false, state: "active", renamed: false,
   created_at: "2026-03-10T12:00:00Z", updated_at: "2026-03-10T12:00:00Z",
 };
 
@@ -25,19 +25,18 @@ describe("the profiles collection", () => {
   it("lists each profile with who gets it, what it blocks with and what is on trial", async () => {
     core(undefined, [{ path: "/unifi/profile-usage", body: [
       { profile: "kids", edges: ["north", "south"], bindings: [
-        { ...activeBinding, id: "b-north", name_at_bind: "Classroom", edge: "north", kind: "network", object: "n1", name: "Classroom" },
-        { ...activeBinding, id: "b-south", name_at_bind: "Tablets", edge: "south", kind: "client_group", object: "g2", name: "Tablets" },
-      ] },
+        { ...activeBinding, id: "b-north", name_at_bind: "Classroom", edge: "north", object: "n1", name: "Classroom" },
+      ], objects: [], members: [{ edge: "south", kind: "client_group", role: "profile", mac: "02:00:00:00:00:01", name: "Tablet" }] },
     ] }]);
     renderApp("/profiles");
     const table = await screen.findByRole("table", { name: "Profiles" }, T);
     const kids = within(table).getByRole("link", { name: "Kids" }).closest("tr")!;
-    await waitFor(() => expect(kids).toHaveTextContent("2 assignments"), T);
+    await waitFor(() => expect(kids).toHaveTextContent("1 network · 1 device"), T);
     expect(kids).toHaveTextContent("2 edges");
     expect(within(kids).getByRole("link", { name: "Kids" })).toHaveAttribute("href", "/profiles/kids");
     await userEvent.setup().click(within(kids).getByRole("button", { name: "More about Kids" }));
     const detail = kids.nextElementSibling as HTMLElement;
-    expect(detail).toHaveTextContent("north · Classroom, south · Tablets");
+    expect(detail).toHaveTextContent("north · Classroom, south · Tablet");
     expect(within(detail).getByRole("link", { name: "block-common" })).toHaveAttribute("href", "/bundles/block-common");
     // A trial observes: its link leads to what it would have blocked.
     expect(within(detail).getByRole("link", { name: "block-new" })).toHaveAttribute("href", "/profiles/kids/trials/block-new");
@@ -53,9 +52,13 @@ describe("shared assignments", () => {
   it("lists every edge affected by an edit and links the binding by edge and stable object ID", async () => {
     core(undefined, [{ path: "/unifi/profile-usage", body: [
       { profile: "kids", edges: ["east", "west"], bindings: [
-        { ...activeBinding, id: "b-east", name_at_bind: "Classes", edge: "east", kind: "network", object: "room-a", name: "Classes" },
-        { ...activeBinding, id: "b-west", name_at_bind: "Classes", edge: "west", kind: "network", object: "room-b", name: "Classes" },
-      ] },
+        { ...activeBinding, id: "b-east", name_at_bind: "Classes", edge: "east", object: "room-a", name: "Classes" },
+        { ...activeBinding, id: "b-west", name_at_bind: "Classes", edge: "west", object: "room-b", name: "Classes" },
+      ], objects: [
+        { edge: "west", kind: "client_group", role: "profile", state: "missing" },
+        { edge: "west", kind: "client_group", role: "allow", state: "ready" },
+        { edge: "east", kind: "client_group", role: "profile", state: "duplicated" },
+      ], members: [{ edge: "west", kind: "device_tag", role: "allow", mac: "02:00:00:00:00:02", name: "Switch" }] },
     ] }]);
     renderApp("/profiles/kids");
     const summary = (await screen.findByRole("heading", { name: "Used on 2 edges" }, T)).closest("section")!;
@@ -63,8 +66,12 @@ describe("shared assignments", () => {
     expect(links.map((link) => {
       const url = new URL(link.getAttribute("href")!, location.href);
       return url.pathname + url.search;
-    })).toEqual(["/networks/east/network/room-a", "/networks/west/network/room-b"]);
-    expect(screen.queryByText("No assignments use this profile")).toBeNull();
+    })).toEqual(["/networks/east/room-a", "/networks/west/room-b"]);
+    expect(summary).toHaveTextContent("1 of 2 not in UniFi yet. Picket creates them.");
+    expect(summary).toHaveTextContent("Duplicates in UniFi. Picket merges them.");
+    await userEvent.setup().click(within(summary).getByText("1 device has it as its own"));
+    expect(within(summary).getByRole("link", { name: "Switch" })).toHaveAttribute("href", "/unifi-devices?edge=west&q=02%3A00%3A00%3A00%3A00%3A02");
+    expect(summary).toHaveTextContent("Switch · Named DNS only");
   });
 });
 
@@ -88,7 +95,7 @@ describe("creating a profile", () => {
     await user.type(id, "tablets");
     await user.type(name, "!");
     expect(id).toHaveValue("tablets");
-    expect(document.querySelector("[data-slot=impact]")).toHaveTextContent("Assign the new profile in Networks");
+    expect(document.querySelector("[data-slot=impact]")).toHaveTextContent("Give it to a network, client or UniFi device to use it");
     await user.click(screen.getByRole("button", { name: "Create profile" }));
     await waitFor(() => expect(router.state.location.pathname).toBe("/profiles/tablets"), T);
     const post = mutations(calls).find((c) => c.path === "/profiles")!;

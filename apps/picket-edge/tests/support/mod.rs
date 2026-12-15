@@ -779,6 +779,7 @@ pub fn lan_assignment(v: &mut serde_json::Value) -> Option<(String, Vec<u8>)> {
         a.clients.push(picket_api::unifi::ClientAssignment {
             mac: picket_edge::neighbours::format_mac(&picket_edge::testkit::mac(ip.parse().unwrap())),
             profiles: texts(&c["profiles"]),
+            ..Default::default()
         });
     }
     let bytes = serde_json::to_vec(&a).unwrap();

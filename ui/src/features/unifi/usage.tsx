@@ -1,7 +1,8 @@
-import { NetworkIcon, TagIcon, UsersIcon } from "lucide-react";
+import { NetworkIcon } from "lucide-react";
 import { useQuery } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
 import { client, unwrap } from "@/api/http";
+import type { ProfileMember, ProfileObject, ProfileUsage } from "@/api/schema";
 import { SafeText } from "@/components/patterns/text";
 import { QueryView } from "@/components/patterns/states";
 import { Panel } from "@/components/patterns/page";
@@ -14,7 +15,21 @@ export function useProfileUsage() {
   });
 }
 
-const icons = { network: NetworkIcon, client_group: UsersIcon, device_tag: TagIcon };
+/** Whether a network, client or UniFi device uses the profile. */
+export const isUsed = (usage: ProfileUsage | undefined) => !!usage && usage.bindings.length + usage.members.length > 0;
+
+/** Where a member is listed, found by its MAC. */
+export const memberPage = (m: ProfileMember) => m.kind === "device_tag" ? "/unifi-devices" as const : "/client-devices" as const;
+
+/** What is left to do for one edge's groups and tags, or nothing. */
+function unfinished(objects: ProfileObject[]) {
+  const count = (state: ProfileObject["state"]) => objects.filter((o) => o.state === state).length;
+  return [
+    count("missing") > 0 && `${count("missing")} of ${objects.length} not in UniFi yet. Picket creates them.`,
+    count("duplicated") > 0 && "Duplicates in UniFi. Picket merges them.",
+    count("unsupported") > 0 && "This controller does not offer all of them.",
+  ].filter(Boolean).join(" ");
+}
 
 export function ProfileAssignments({ profile }: { profile: string }) {
   const usage = useProfileUsage();
@@ -22,30 +37,41 @@ export function ProfileAssignments({ profile }: { profile: string }) {
     <QueryView query={usage} what="Profile assignments">
       {(data) => {
         const usage = data.find((p) => p.profile === profile);
-        if (!usage?.bindings.length) return null;
-        const bindings = usage.bindings;
+        if (!usage) return null;
+        const { bindings, members, objects } = usage;
         const count = usage.edges.length;
+        const edges = [...new Set(objects.map((o) => o.edge))];
+        const problems = edges.flatMap((edge) => {
+          const text = unfinished(objects.filter((o) => o.edge === edge));
+          return text ? [{ edge, text }] : [];
+        });
+        if (!isUsed(usage) && !problems.length) return null;
         return (
-          <Panel title={`Used on ${count} ${count === 1 ? "edge" : "edges"}`}
-            description="Editing this shared profile affects every assignment below. Change an assignment in Networks to limit its scope.">
+          <Panel title={isUsed(usage) ? `Used on ${count} ${count === 1 ? "edge" : "edges"}` : "UniFi groups and tags"}
+            description={isUsed(usage) ? "Editing this shared profile affects everything below. Change a network, client or UniFi device on its own page." : undefined}>
             <ul className="grid gap-2 text-small md:grid-cols-2">
-              {bindings.map((b) => {
-                const Icon = icons[b.kind];
-                return <li key={b.id} className="flex items-center gap-3 rounded-md border px-3 py-2">
-                  <Icon className="size-4 shrink-0 text-muted-foreground" aria-hidden />
-                  <div className="min-w-0">
-                    <Link className="underline underline-offset-2" to="/networks/$edgeId/$kind/$object" params={{ edgeId: b.edge, kind: b.kind, object: b.object }}>
-                      <SafeText>{b.name || b.object}</SafeText>
-                    </Link>
-                    {b.additional && " · Named DNS only"}
-                    {b.state !== "active" && <> · <SafeText>{b.state.replaceAll("_", " ")}</SafeText></>}
-                    <div className="text-caption text-muted-foreground">
-                      <EdgeName edge={b.edge} /> · <SafeText>{b.kind.replaceAll("_", " ")}</SafeText>
-                    </div>
-                  </div>
-                </li>;
-              })}
+              {bindings.map((b) => <li key={b.id} className="flex items-center gap-3 rounded-md border px-3 py-2">
+                <NetworkIcon className="size-4 shrink-0 text-muted-foreground" aria-hidden />
+                <div className="min-w-0">
+                  <Link className="underline underline-offset-2" to="/networks/$edgeId/$object" params={{ edgeId: b.edge, object: b.object }}>
+                    <SafeText>{b.name || b.object}</SafeText>
+                  </Link>
+                  {b.additional && " · Named DNS only"}
+                  {b.state !== "active" && <> · <SafeText>{b.state.replaceAll("_", " ")}</SafeText></>}
+                  <div className="text-caption text-muted-foreground"><EdgeName edge={b.edge} /> · network</div>
+                </div>
+              </li>)}
             </ul>
+            {!!members.length && <details className="mt-3 text-small">
+              <summary className="w-fit cursor-pointer font-medium">{members.length} {members.length === 1 ? "device has" : "devices have"} it as {members.length === 1 ? "its" : "their"} own</summary>
+              <ul className="mt-2 grid gap-1 md:grid-cols-2">
+                {members.map((m) => <li key={[m.edge, m.kind, m.role, m.mac].join(" ")}>
+                  <Link className="underline underline-offset-2" to={memberPage(m)} search={{ edge: m.edge, q: m.mac }}><SafeText>{m.name || m.mac}</SafeText></Link>
+                  {m.role === "allow" && " · Named DNS only"} · <EdgeName edge={m.edge} />
+                </li>)}
+              </ul>
+            </details>}
+            {problems.map(({ edge, text }) => <p key={edge} className="mt-3 text-small text-attention-foreground"><EdgeName edge={edge} /> · UniFi groups and tags: {text}</p>)}
           </Panel>
         );
       }}

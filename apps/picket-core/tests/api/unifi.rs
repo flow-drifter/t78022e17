@@ -65,7 +65,7 @@ fn read(read_id: &str, at: Timestamp, complete: bool, admin: bool, alias: &str) 
             ],
             "devices": [{"id": "d-1", "mac": "dd:00:00:00:00:01", "name": "Gateway", "type": "udm", "adoption": "adopted",
                          "is_gateway": true, "connected": true}],
-            "groups": [{"id": "g-kids", "name": "Kids", "members": [MAC1]}],
+            "groups": [{"id": "g-kids", "name": "Picket:Profile:kids", "members": [MAC1]}],
             "tags": [{"id": "t-infra", "name": "Infra", "members": ["dd:00:00:00:00:01"]}]
         }
     })
@@ -177,15 +177,10 @@ async fn binding_changes_save_together_or_not_at_all() {
         json!({"id": "guests", "name": "guests"}),
     )
     .await;
-    let lan = bind(
-        &c,
-        &e1,
-        json!({"kind":"network", "object":"lan", "profile":"home"}),
-    )
-    .await;
+    let lan = bind(&c, &e1, json!({"object":"lan", "profile":"home"})).await;
     let current = generation(&c, &e1).await;
     let extra = |profile: &str| {
-        json!({"generation":current, "edge":e1.id, "kind":"network", "object":"lan",
+        json!({"generation":current, "edge":e1.id, "object":"lan",
             "profile":profile, "additional":true})
     };
     let profiles = || async {
@@ -247,7 +242,7 @@ async fn binding_changes_save_together_or_not_at_all() {
 
     // One read is reviewed, so one edge is changed; and a binding keeps its object.
     let mut other = json!({"generation":generation(&c, &e2).await, "edge":e2.id,
-        "kind":"network", "object":"lan", "profile":"home"});
+        "object":"lan", "profile":"home"});
     let set = json!({"delete":[of("guests")], "upsert":[other]});
     let (st, v) = save_bindings(&c, "r1", set).await;
     assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY, "{v}");
@@ -281,7 +276,7 @@ async fn binding_saves_require_the_preview_read() {
     let (c, edge, _) = setup(json!({})).await;
     post_read(&c, &edge, &read("r1", Timestamp::now(), true, false, "Test")).await;
     let create = json!({"generation":generation(&c, &edge).await, "edge":edge.id,
-        "kind":"network", "object":"lan", "profile":"home"});
+        "object":"lan", "profile":"home"});
     let binding = bind(&c, &edge, create.clone()).await;
     let mut update = create.clone();
     update["id"] = binding["id"].clone();
@@ -412,7 +407,9 @@ async fn complete_reads_lease_each_edge_its_own_assignment() {
     let (st, v) = post_read(&c, &e1, &first).await;
     assert_eq!(st, StatusCode::OK, "{v}");
     assert_eq!(v["stored"], true);
-    let (st, v) = post_read(&c, &e2, &read("r1b", now, true, false, "Emma")).await;
+    let mut second = read("r1b", now, true, false, "Emma");
+    second["site"]["groups"][0]["name"] = json!("Children");
+    let (st, v) = post_read(&c, &e2, &second).await;
     assert_eq!((st, &v["stored"]), (StatusCode::OK, &json!(true)), "{v}");
     let s1 = edge_status(&c, &e1).await;
     assert_eq!(s1["site"]["name"], "default");
@@ -420,30 +417,14 @@ async fn complete_reads_lease_each_edge_its_own_assignment() {
     // Bindings: by id, on each edge.
     let (_, nets) = get(&c, &format!("/unifi/networks?edge={}", e1.id)).await;
     assert_eq!(nets.as_array().unwrap().len(), 2, "{nets}");
-    bind(
-        &c,
-        &e1,
-        json!({"kind": "network", "object": "lan", "profile": "home"}),
-    )
-    .await;
-    let group = bind(
-        &c,
-        &e1,
-        json!({"kind": "client_group", "object": "g-kids", "profile": "kids"}),
-    )
-    .await;
-    assert_eq!(group["state"], "active", "{group}");
-    assert_eq!(group["name_at_bind"], "Kids");
-    bind(
-        &c,
-        &e2,
-        json!({"kind": "network", "object": "lan", "profile": "home"}),
-    )
-    .await;
+    let lan = bind(&c, &e1, json!({"object": "lan", "profile": "home"})).await;
+    assert_eq!(lan["state"], "active", "{lan}");
+    assert_eq!(lan["name_at_bind"], "LAN");
+    bind(&c, &e2, json!({"object": "lan", "profile": "home"})).await;
     let (st, v) = save_bindings(
         &c,
         "r1",
-        json!({"upsert": [{"generation": generation(&c, &e1).await, "edge": e1.id, "kind": "client_group", "object": "g-missing", "profile": "kids"}]}),
+        json!({"upsert": [{"generation": generation(&c, &e1).await, "edge": e1.id, "object": "g-kids", "profile": "kids"}]}),
     )
     .await;
     assert_eq!(
@@ -451,8 +432,8 @@ async fn complete_reads_lease_each_edge_its_own_assignment() {
         (StatusCode::CONFLICT, &json!("object_missing"))
     );
 
-    // Each edge's lease once its assignment holds its bindings: a lease issued before them may
-    // still be in its manifest.
+    // Each edge's lease once its assignment holds its bindings (a lease issued before them may
+    // still be in its manifest), and what its own controller's group names give.
     let (l1, _) = assigned(&e1, |a| {
         a["networks"][0]["profile"] == "home" && a["clients"][0]["profiles"] == json!(["kids"])
     })
@@ -471,9 +452,16 @@ async fn complete_reads_lease_each_edge_its_own_assignment() {
     assert!(l1["observed_at"].as_i64().unwrap() <= Timestamp::now().as_second());
     let a1 = assignment(&e1, l1["id"].as_str().unwrap()).await;
     assert_eq!(a1["networks"][0]["profile"], "home", "{a1}");
-    assert_eq!(a1["clients"], json!([{"mac": MAC1, "profiles": ["kids"]}]));
+    assert_eq!(
+        a1["clients"],
+        json!([{"mac": MAC1, "profiles": ["kids"], "allowed": []}])
+    );
     let a2 = assignment(&e2, l2["id"].as_str().unwrap()).await;
-    assert_eq!(a2["clients"], json!([]), "e2 maps no group: {a2}");
+    assert_eq!(
+        a2["clients"],
+        json!([]),
+        "no group there has a profile's name: {a2}"
+    );
     // Another edge's assignment is its own.
     let r = e2
         .get(&format!(
@@ -519,30 +507,36 @@ async fn complete_reads_lease_each_edge_its_own_assignment() {
         &c,
         Method::POST,
         "/unifi/preview",
-        Some(json!({"delete": [group["id"]]})),
+        Some(json!({"delete": [lan["id"]]})),
     )
     .await;
     assert_eq!(st, StatusCode::OK, "{p}");
     assert_eq!(p["edges"].as_array().unwrap().len(), 1);
     assert_eq!(p["edges"][0]["read_id"], "r1");
-    let (st, _) = save_bindings(&c, "outdated", json!({"delete": [group["id"]]})).await;
+    let (st, _) = save_bindings(&c, "outdated", json!({"delete": [lan["id"]]})).await;
     assert_eq!(st, StatusCode::CONFLICT);
-    assert_eq!(p["edges"][0]["changes"][0]["id"], MAC1, "{p}");
+    let changed: Vec<&Value> = p["edges"][0]["changes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|x| &x["id"])
+        .collect();
+    assert_eq!(changed, ["lan", MAC2], "the kids client keeps its own: {p}");
     assert_eq!(
-        p["edges"][0]["changes"][0]["after"]["ordinary"]["profile"],
-        "home"
+        p["edges"][0]["changes"][0]["after"]["ordinary"]["refusal"],
+        "network_unassigned"
     );
     let (_, usage) = get(&c, "/unifi/profile-usage?profile=home").await;
     assert_eq!(usage[0]["edges"].as_array().unwrap().len(), 2, "{usage}");
 
-    // A profile a binding maps to isn't deleted; nor is the API key's secret.
-    let (st, _) = send_ui(&c, Method::DELETE, "/profiles/kids", None).await;
+    // A profile a network uses isn't deleted; nor is the API key's secret.
+    let (st, _) = send_ui(&c, Method::DELETE, "/profiles/home", None).await;
     assert_eq!(st, StatusCode::CONFLICT);
     let (st, _) = send_ui(&c, Method::DELETE, "/secrets/unifi_key", None).await;
     assert_eq!(st, StatusCode::CONFLICT);
 
-    // Changing e1's membership mapping changes only e1's assignment.
-    let (st, _) = save_bindings(&c, "r1", json!({"delete": [group["id"]]})).await;
+    // Changing e1's network changes only e1's assignment.
+    let (st, _) = save_bindings(&c, "r1", json!({"delete": [lan["id"]]})).await;
     assert_eq!(st, StatusCode::OK);
     let l1b = lease(&e1, l1["id"].as_str()).await;
     assert_ne!(l1b["id"], l1["id"]);
@@ -777,7 +771,7 @@ async fn writes_are_accepted_by_the_controller_then_verified_by_a_read() {
         &c,
         Method::POST,
         "/unifi/writes",
-        Some(json!({"generation": generation(&c, &e1).await, "edge": e1.id, "op": {"create_group": {"kind": "client_group", "name": "Picket:Profile:nope"}}})),
+        Some(json!({"generation": generation(&c, &e1).await, "edge": e1.id, "op": {"create_group": {"kind": "client_group", "name": "Picket:Profile:kids"}}})),
     )
     .await;
     assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY, "{v}");
@@ -857,18 +851,7 @@ async fn a_replaced_controller_inherits_nothing() {
     let (c, e1, _e2) = setup(json!({})).await;
     let old = generation(&c, &e1).await;
     post_read(&c, &e1, &read("r1", Timestamp::now(), true, true, "Emma")).await;
-    let lan = bind(
-        &c,
-        &e1,
-        json!({"kind": "network", "object": "lan", "profile": "home"}),
-    )
-    .await;
-    bind(
-        &c,
-        &e1,
-        json!({"kind": "client_group", "object": "g-kids", "profile": "kids"}),
-    )
-    .await;
+    let lan = bind(&c, &e1, json!({"object": "lan", "profile": "home"})).await;
     let (l1, _) = assigned(&e1, |a| {
         a["networks"][0]["profile"] == "home" && a["clients"].as_array().is_some_and(|c| !c.is_empty())
     })
@@ -908,13 +891,13 @@ async fn a_replaced_controller_inherits_nothing() {
         (StatusCode::CONFLICT, &json!("stale_generation")),
         "{v}"
     );
-    // The new console's read: the old bindings grant nothing.
+    // The new console's read: the old bindings grant nothing, and its own group names apply.
     let (st, v) = post_read(&c, &e1, &read("r3", Timestamp::now(), true, true, "Emma")).await;
     assert_eq!((st, &v["stored"]), (StatusCode::OK, &json!(true)), "{v}");
     let l2 = lease(&e1, None).await;
     let a2 = assignment(&e1, l2["id"].as_str().unwrap()).await;
     assert!(a2["networks"][0]["profile"].is_null(), "{a2}");
-    assert_eq!(a2["clients"], json!([]), "{a2}");
+    assert_eq!(a2["clients"][0]["profiles"], json!(["kids"]), "{a2}");
     let (_, bindings) = get(&c, &format!("/unifi/bindings?edge={}", e1.id)).await;
     assert!(
         bindings
@@ -927,7 +910,7 @@ async fn a_replaced_controller_inherits_nothing() {
     // A form opened on the previous console cannot authorise the replacement.
     let confirm = |generation: &str| {
         json!({"upsert": [{"id": lan["id"], "generation": generation, "edge": e1.id,
-            "kind": "network", "object": "lan", "profile": "home"}]})
+            "object": "lan", "profile": "home"}]})
     };
     for (path, body) in [
         ("/unifi/bindings?read_id=r3", confirm(&old)),
@@ -946,8 +929,7 @@ async fn a_replaced_controller_inherits_nothing() {
     // An operator confirms the network's binding: it applies again.
     let (st, v) = save_bindings(&c, "r3", confirm(&generation(&c, &e1).await)).await;
     assert_eq!((st, &v[0]["state"]), (StatusCode::OK, &json!("active")), "{v}");
-    let (l3, a3) = assigned(&e1, |a| a["networks"][0]["profile"] == "home").await;
-    assert_eq!(a3["clients"], json!([]), "the group isn't confirmed: {a3}");
+    let (l3, _) = assigned(&e1, |a| a["networks"][0]["profile"] == "home").await;
     // Changing only the refresh period keeps the controller and what it said.
     connect(&c, &e1, json!({"url": "https://192.168.1.2", "refresh_s": 120})).await;
     assert_eq!(generation(&c, &e1).await, new);
@@ -1051,10 +1033,32 @@ async fn a_read_before_the_report_verifies_the_write_and_activation_is_proven() 
     assert!(!active(&l, &e1.id), "{l}");
 }
 
-/// Writes go only to existing clients and to groups bound to a profile, and only on a recent
-/// read's role and capabilities.
+/// One check of the integration, as the edge watcher makes it.
+async fn check(c: &common::Core) {
+    let model = c.state.config.model().await.unwrap();
+    picket_core::unifi::watch(&c.state, &model).await.unwrap();
+}
+
+/// The writes `edge` is asked to make now: their ids by what they do.
+async fn asked(c: &common::Core, edge: &FakeEdge) -> Vec<(String, Value)> {
+    let e = edge.id.clone();
+    let l = c
+        .state
+        .db
+        .read(move |t| {
+            Ok::<_, picket_core::CoreError>(picket_core::unifi::listed_writes(t, &e, Timestamp::now())?)
+        })
+        .await
+        .unwrap();
+    l.into_iter()
+        .map(|w| (w.id, serde_json::to_value(w.op).unwrap()))
+        .collect()
+}
+
+/// A client's or device's profiles are set through Picket's own groups, on a recent read's role
+/// and capabilities, and only for an existing client, device and profile.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn writes_are_limited_to_mapped_objects_and_existing_clients() {
+async fn profiles_are_set_through_pickets_groups() {
     let (c, e1, _e2) = setup(json!({})).await;
     post_read(&c, &e1, &read("r1", Timestamp::now(), true, true, "Emma")).await;
     let write = |op: Value| {
@@ -1069,37 +1073,30 @@ async fn writes_are_limited_to_mapped_objects_and_existing_clients() {
             .await
         }
     };
-    let (st, v) = write(json!({"set_client_groups": {"mac": MAC2, "add": ["g-kids"]}})).await;
+    let set = |mac: &str, profile: &str| json!({"set_profiles": {"mac": mac, "profile": profile}});
+    let (st, v) = write(set(MAC2, "home")).await;
     assert_eq!(
         (st, &v["error"]["code"]),
-        (StatusCode::CONFLICT, &json!("not_mapped")),
+        (StatusCode::CONFLICT, &json!("not_ready")),
         "{v}"
     );
-    let kids = json!({"kind": "client_group", "object": "g-kids", "profile": "kids"});
-    let group = bind(&c, &e1, kids.clone()).await;
-    let (st, v) = write(json!({"set_client_groups": {"mac": "aa:00:00:00:00:77", "add": ["g-kids"]}})).await;
-    assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY, "an unknown client: {v}");
-    let (st, v) = write(json!({"set_client_groups": {"mac": MAC2, "add": ["g-kids"]}})).await;
+    for op in [
+        set("aa:00:00:00:00:77", "kids"),
+        set(MAC2, "nope"),
+        set(MAC1, "kids"),
+    ] {
+        let (st, v) = write(op).await;
+        assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY, "{v}");
+    }
+    let (st, v) = write(set(MAC2, "kids")).await;
     assert_eq!(st, StatusCode::ACCEPTED, "{v}");
-    // It waits for the edge only while the group is mapped.
-    let listed = || async {
-        let edge = e1.id.clone();
-        c.state
-            .db
-            .read(move |t| {
-                Ok::<_, picket_core::CoreError>(
-                    picket_core::unifi::listed_writes(t, &edge, Timestamp::now())?.len(),
-                )
-            })
-            .await
-            .unwrap()
-    };
-    assert_eq!(listed().await, 1);
-    let (st, v) = save_bindings(&c, "r1", json!({"delete": [group["id"]]})).await;
-    assert!(st.is_success(), "{v}");
-    assert_eq!(listed().await, 0, "the group lost its last binding");
-    bind(&c, &e1, kids).await;
-    assert_eq!(listed().await, 1);
+    assert_eq!(
+        v["op"],
+        json!({"set_client_groups": {"mac": MAC2, "add": ["g-kids"], "remove": []}})
+    );
+    let (_, clients) = get(&c, &format!("/unifi/clients?edge={}", e1.id)).await;
+    assert_eq!(clients[0]["profiles"], json!(["kids"]), "{clients}");
+    assert_eq!(clients[0]["allowed"], json!([]));
     // A read without client groups: the snapshot that had them stays, and group writes wait.
     let mut no_groups = read("r2", Timestamp::now(), true, true, "Emma");
     no_groups["capabilities"]["groups"] = json!(false);
@@ -1112,12 +1109,212 @@ async fn writes_are_limited_to_mapped_objects_and_existing_clients() {
         alerts["items"][0]["details"]["code"], "capability_lost",
         "{alerts}"
     );
-    let (st, v) = write(json!({"set_client_groups": {"mac": MAC2, "remove": ["g-kids"]}})).await;
+    let (st, v) = write(set(MAC2, "kids")).await;
     assert_eq!(
         (st, &v["error"]["code"]),
         (StatusCode::CONFLICT, &json!("unsupported")),
         "{v}"
     );
+}
+
+/// Every profile gets its groups and tags without being asked for, each once; a deleted profile's
+/// are deleted by their ids, and one made again keeps them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn every_profile_gets_its_groups_and_tags_and_a_deleted_one_loses_them() {
+    let (c, e1, _e2) = setup(json!({})).await;
+    // A key that can't write: nothing is asked.
+    post_read(&c, &e1, &read("r0", Timestamp::now(), true, false, "Emma")).await;
+    check(&c).await;
+    assert_eq!(asked(&c, &e1).await, []);
+
+    post_read(&c, &e1, &read("r1", Timestamp::now(), true, true, "Emma")).await;
+    check(&c).await;
+    let first = asked(&c, &e1).await;
+    let names = |l: &[(String, Value)], op: &str| {
+        let mut v: Vec<String> = l
+            .iter()
+            .filter_map(|(_, o)| o.get(op))
+            .map(|o| format!("{} {}", o["kind"].as_str().unwrap(), o["name"].as_str().unwrap()))
+            .collect();
+        v.sort();
+        v
+    };
+    let mut all: Vec<String> = Vec::new();
+    for p in ["default", "home", "kids"] {
+        for role in ["Profile", "Allow"] {
+            for kind in ["client_group", "device_tag"] {
+                all.push(format!("{kind} Picket:{role}:{p}"));
+            }
+        }
+    }
+    all.retain(|n| n != "client_group Picket:Profile:kids");
+    all.sort();
+    assert_eq!(names(&first, "create_group"), all, "all but the one it has");
+    // Asked once, while they wait.
+    check(&c).await;
+    assert_eq!(asked(&c, &e1).await, first);
+
+    // The edge made them, and a read shows them all: nothing left to do.
+    let complete = |id: &str| {
+        let mut r = read(id, Timestamp::now(), true, true, "Emma");
+        let mut lists = [vec![], vec![]];
+        for p in ["default", "home", "kids"] {
+            for role in ["Profile", "Allow"] {
+                let name = format!("Picket:{role}:{p}");
+                for (list, prefix) in lists.iter_mut().zip(["g", "t"]) {
+                    let held = prefix == "g" && name == "Picket:Profile:kids";
+                    let (id, members) = if held {
+                        ("g-kids".to_owned(), vec![MAC1])
+                    } else {
+                        (format!("{prefix}-{role}-{p}"), vec![])
+                    };
+                    list.push(json!({"id": id, "name": name, "members": members}));
+                }
+            }
+        }
+        let [groups, tags] = lists;
+        r["site"]["groups"] = json!(groups);
+        r["site"]["tags"] = json!(tags);
+        r
+    };
+    let (mut ws, _) = e1.session(hello("b1")).await;
+    let ack = |l: &[(String, Value)], result: Value| {
+        let mut hb = heartbeat("b1", Timestamp::now(), 1000, 0);
+        let done: serde_json::Map<String, Value> =
+            l.iter().map(|(id, _)| (id.clone(), result.clone())).collect();
+        hb["applied"] = json!({"controller_writes": done});
+        json!({"type": "heartbeat", "data": hb})
+    };
+    let before = Timestamp::now().as_second() - 2;
+    send(&mut ws, ack(&first, json!({"state": "verified", "at": before}))).await;
+    until("the creations acknowledged", || async {
+        asked(&c, &e1).await.is_empty()
+    })
+    .await;
+    let (st, v) = post_read(&c, &e1, &complete("r2")).await;
+    assert_eq!((st, &v["stored"]), (StatusCode::OK, &json!(true)), "{v}");
+    check(&c).await;
+    assert_eq!(asked(&c, &e1).await, []);
+    let (_, usage) = get(&c, "/unifi/profile-usage?profile=kids").await;
+    let objects = usage[0]["objects"].as_array().unwrap();
+    assert_eq!(objects.len(), 4, "{usage}");
+    assert!(objects.iter().all(|o| o["state"] == "ready"), "{usage}");
+    assert_eq!(
+        usage[0]["members"],
+        json!([{"edge": e1.id, "kind": "client_group", "role": "profile", "mac": MAC1, "name": "Emma"}])
+    );
+
+    // Deleted with a member: its four objects go, by id.
+    let (st, v) = send_ui(&c, Method::DELETE, "/profiles/kids", None).await;
+    assert!(st.is_success(), "{v}");
+    check(&c).await;
+    let gone = asked(&c, &e1).await;
+    let mut ids: Vec<&str> = gone
+        .iter()
+        .map(|(_, o)| o["delete_group"]["id"].as_str().unwrap())
+        .collect();
+    ids.sort_unstable();
+    assert_eq!(
+        ids,
+        ["g-Allow-kids", "g-kids", "t-Allow-kids", "t-Profile-kids"],
+        "{gone:?}"
+    );
+    let (_, alerts) = get(&c, "/alerts?kind=unifi_profile_object&state=open").await;
+    assert_eq!(alerts["items"], json!([]), "going isn't untracked: {alerts}");
+    // Made again before they went: they are its again, and the edge is no longer asked.
+    put_entity(&c, "profiles", "kids", json!({"id": "kids", "name": "kids"})).await;
+    assert_eq!(asked(&c, &e1).await, []);
+    check(&c).await;
+    assert_eq!(asked(&c, &e1).await, []);
+    let (st, v) = send_ui(&c, Method::DELETE, "/profiles/kids", None).await;
+    assert!(st.is_success(), "{v}");
+    // A read without them ends it; the record goes, so one of that name made by hand later is
+    // only reported.
+    let mut back = hello("b2");
+    back["applied"] = ack(&gone, json!({"state": "verified", "at": before}))["data"]["applied"].clone();
+    let (_ws, _) = e1.session(back).await;
+    let mut without = complete("r3");
+    for list in ["groups", "tags"] {
+        let l = without["site"][list].as_array_mut().unwrap();
+        l.retain(|g| !g["name"].as_str().unwrap().ends_with(":kids"));
+    }
+    without["site"]["clients"][0]["groups"] = json!([]);
+    post_read(&c, &e1, &without).await;
+    check(&c).await;
+    until("no deletion left", || async { asked(&c, &e1).await.is_empty() }).await;
+    let mut typed = without.clone();
+    typed["read_id"] = json!("r4");
+    let t = picket_api::time::format_micros(&Timestamp::now());
+    (typed["started_at"], typed["observed_at"]) = (json!(t), json!(t));
+    let groups = typed["site"]["groups"].as_array_mut().unwrap();
+    groups.push(json!({"id": "g-typed", "name": "Picket:Profile:kids", "members": []}));
+    post_read(&c, &e1, &typed).await;
+    check(&c).await;
+    assert_eq!(asked(&c, &e1).await, []);
+    let (_, alerts) = get(&c, "/alerts?kind=unifi_profile_object&state=open").await;
+    assert_eq!(alerts["items"][0]["details"]["id"], "g-typed", "{alerts}");
+}
+
+/// A group with a name like Picket's that is no profile's is only reported, until it is renamed
+/// or gone; and so is a change of Picket's own that failed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_untracked_group_and_a_failed_change_are_reported() {
+    let (c, e1, _e2) = setup(json!({})).await;
+    let with = |id: &str, name: &str| {
+        let mut r = read(id, Timestamp::now(), true, true, "Emma");
+        let groups = r["site"]["groups"].as_array_mut().unwrap();
+        groups.push(json!({"id": "g-typo", "name": name, "members": [MAC2]}));
+        r["site"]["clients"][1]["groups"] = json!(["g-typo"]);
+        r
+    };
+    let open = || async {
+        let (_, v) = get(&c, "/alerts?kind=unifi_profile_object&state=open").await;
+        v["items"].as_array().unwrap().clone()
+    };
+    post_read(&c, &e1, &with("r1", "picket:profile:Kids")).await;
+    check(&c).await;
+    let alerts = open().await;
+    assert_eq!(alerts.len(), 1, "{alerts:?}");
+    let d = &alerts[0]["details"];
+    assert_eq!(
+        (&d["edge"], &d["kind"], &d["id"], &d["name"], &d["reason"]),
+        (
+            &json!(e1.id),
+            &json!("client_group"),
+            &json!("g-typo"),
+            &json!("picket:profile:Kids"),
+            &json!("untracked")
+        )
+    );
+    let (_, clients) = get(&c, &format!("/unifi/clients?edge={}", e1.id)).await;
+    assert_eq!(clients[1]["profiles"], json!([]), "{clients}");
+    assert!(
+        asked(&c, &e1)
+            .await
+            .iter()
+            .all(|(_, o)| o.get("create_group").is_some()),
+        "it is neither merged nor deleted"
+    );
+    post_read(&c, &e1, &with("r2", "Children")).await;
+    check(&c).await;
+    assert_eq!(open().await, Vec::<Value>::new());
+
+    // The controller refuses one creation: reported, and not asked again at once.
+    let (id, op) = asked(&c, &e1).await.remove(0);
+    let (mut ws, _) = e1.session(hello("b1")).await;
+    let mut hb = heartbeat("b1", Timestamp::now(), 1000, 0);
+    hb["applied"] = json!({"controller_writes": {id: {"state": "failed", "at": 1, "error": {"code": "http_500", "detail": "no"}}}});
+    send(&mut ws, json!({"type": "heartbeat", "data": hb})).await;
+    until("the failure", || async {
+        !asked(&c, &e1).await.iter().any(|(_, o)| *o == op)
+    })
+    .await;
+    check(&c).await;
+    let alerts = open().await;
+    assert_eq!(alerts.len(), 1, "{alerts:?}");
+    assert_eq!(alerts[0]["details"]["name"], op["create_group"]["name"]);
+    assert_eq!(alerts[0]["details"]["error"]["code"], "http_500");
+    assert!(!asked(&c, &e1).await.iter().any(|(_, o)| *o == op));
 }
 
 /// A controller that reports another site under the same settings is another controller: its
@@ -1126,12 +1323,7 @@ async fn writes_are_limited_to_mapped_objects_and_existing_clients() {
 async fn another_site_under_the_same_settings_starts_a_new_generation() {
     let (c, e1, _e2) = setup(json!({})).await;
     post_read(&c, &e1, &read("r1", Timestamp::now(), true, false, "Emma")).await;
-    bind(
-        &c,
-        &e1,
-        json!({"kind": "network", "object": "lan", "profile": "home"}),
-    )
-    .await;
+    bind(&c, &e1, json!({"object": "lan", "profile": "home"})).await;
     let old = generation(&c, &e1).await;
     let mut other = read("r2", Timestamp::now(), true, false, "Emma");
     other["site"]["id"] = json!("s2");
@@ -1364,7 +1556,7 @@ async fn replacing_credentials_in_place_suspends_controller_approvals() {
     .await;
     let old = generation(&c, &e).await;
     post_read(&c, &e, &read("r1", Timestamp::now(), true, true, "Emma")).await;
-    bind(&c, &e, json!({"kind":"network","object":"lan","profile":"home"})).await;
+    bind(&c, &e, json!({"object":"lan","profile":"home"})).await;
     put_entity(&c, "trust-stores", "private", store("B", "")).await;
     assert_eq!(old, generation(&c, &e).await);
     let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();

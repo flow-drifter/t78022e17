@@ -1191,6 +1191,31 @@
   "keeps_evidence": false
  },
  {
+  "kind": "unifi_profile_object",
+  "title": "UniFi group or tag needs attention",
+  "description": "A client group or device tag on an edge's controller has one of Picket's name prefixes (Picket:Profile: or Picket:Allow:) but not exactly a profile's ID after it, so Picket leaves it alone; or Picket couldn't create, merge or delete one of its own. The detail says which.",
+  "area": "health",
+  "type": "operational",
+  "delay": {
+   "applicable": false,
+   "default_s": null,
+   "effective_s": null,
+   "overridden": false,
+   "min_s": null,
+   "max_s": null,
+   "measures": null,
+   "reason": "Raised by core's check every 15 seconds."
+  },
+  "boundary": null,
+  "resolves": {
+   "how": "condition",
+   "condition": null,
+   "when": "Resolved when the group or tag is renamed or removed in UniFi, or the change goes through."
+  },
+  "from_query_records": false,
+  "keeps_evidence": false
+ },
+ {
   "kind": "edge_proxy_unreachable",
   "title": "Edge can't reach a proxy",
   "description": "An edge can't connect to a proxy its upstream groups or lookup providers route through, so they fail there; nothing connects directly instead. A wrong reachable_from on the proxy shows here.",

@@ -808,6 +808,19 @@ pub const KINDS: &[KindDef] = &[
         NotRaised,
     ),
     k(
+        "unifi_profile_object",
+        O,
+        H,
+        "UniFi group or tag needs attention",
+        "A client group or device tag on an edge's controller has one of Picket's name prefixes (Picket:Profile: or Picket:Allow:) but not exactly a profile's ID after it, so Picket leaves it alone; or Picket couldn't create, merge or delete one of its own. The detail says which.",
+        Now("Raised by core's check every 15 seconds."),
+        Condition(
+            None,
+            "Resolved when the group or tag is renamed or removed in UniFi, or the change goes through.",
+        ),
+        NotRaised,
+    ),
+    k(
         "edge_proxy_unreachable",
         O,
         H,

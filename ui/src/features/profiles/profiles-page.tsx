@@ -60,12 +60,17 @@ function columns(usage: ReturnType<typeof useProfileUsage>["data"], edge?: strin
       id: "reach", header: "Usage", priority: "status", className: "sm:w-1/3",
       cell: (p) => {
         if (!usage) return <span className="text-muted-foreground">Unknown</span>;
-        const rows = usage.find(u => u.profile === p.id)?.bindings.filter(b => !edge || edge === b.edge);
-        if (!rows?.length) return edge ? "None on this edge" : "Unassigned";
-        const count = new Set(rows.map(b => b.edge)).size;
+        const used = usage.find(u => u.profile === p.id);
+        const rows = used?.bindings.filter(b => !edge || edge === b.edge) ?? [];
+        const members = used?.members.filter(m => !edge || edge === m.edge) ?? [];
+        if (!rows.length && !members.length) return edge ? "None on this edge" : "Unassigned";
+        const count = new Set([...rows, ...members].map(b => b.edge)).size;
         const inactive = rows.filter(b => b.state !== "active").length;
         return <>
-          <div className="font-medium">{rows.length} <span className="max-sm:sr-only">{rows.length === 1 ? "assignment" : "assignments"}</span></div>
+          <div className="font-medium">{[
+            rows.length > 0 && `${rows.length} ${rows.length === 1 ? "network" : "networks"}`,
+            members.length > 0 && `${members.length} ${members.length === 1 ? "device" : "devices"}`,
+          ].filter(Boolean).join(" · ")}</div>
           <span className="text-caption text-muted-foreground">{count} {count === 1 ? "edge" : "edges"}</span>
           {inactive > 0 && <span className="text-caption text-attention-foreground"> · {inactive} inactive</span>}
         </>;
@@ -74,8 +79,9 @@ function columns(usage: ReturnType<typeof useProfileUsage>["data"], edge?: strin
     {
       id: "locations", header: "Assigned to", priority: "detail", from: "more",
       cell: (p) => {
-        const rows = usage?.find(u => u.profile === p.id)?.bindings.filter(b => !edge || edge === b.edge);
-        return <SafeText>{rows?.map(b => [b.edge, b.name || b.object].join(" · ")).join(", ")}</SafeText>;
+        const used = usage?.find(u => u.profile === p.id);
+        const rows = [...(used?.bindings ?? []).map(b => ({ edge: b.edge, name: b.name || b.object })), ...(used?.members ?? []).map(m => ({ edge: m.edge, name: m.name || m.mac }))];
+        return <SafeText>{rows.filter(r => !edge || edge === r.edge).map(r => [r.edge, r.name].join(" · ")).join(", ")}</SafeText>;
       },
     },
     { id: "key", header: "Profile ID", priority: "detail", from: "more", cell: p => <SafeText mono>{p.id}</SafeText> },

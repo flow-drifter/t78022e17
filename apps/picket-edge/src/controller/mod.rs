@@ -928,7 +928,7 @@ impl Worker {
                 .site
                 .as_ref()
                 .filter(|s| s.id == w.site)
-                .is_some_and(|s| write::confirms(&w.op, s, r.created.as_deref()))
+                .is_some_and(|s| write::confirms(&w.op, s))
             {
                 verified.push(w.id.clone());
             }

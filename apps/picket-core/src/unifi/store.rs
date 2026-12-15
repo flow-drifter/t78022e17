@@ -4,12 +4,13 @@ use std::collections::BTreeMap;
 
 use jiff::Timestamp;
 use picket_api::unifi::{
-    Capabilities, ControllerError, ControllerWrite, Inventory, Role, SiteInventory, WriteOp, WriteResult,
-    WriteState,
+    Capabilities, ControllerError, ControllerWrite, GroupKind, Inventory, ObjectRole, Role, SiteInventory,
+    WriteOp, WriteResult, WriteState,
 };
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 
-use super::{Binding, BindingKind, Controller, Issued, WRITE_TTL_S};
+use super::objects::Deletion;
+use super::{Binding, Controller, Issued, WRITE_TTL_S};
 use crate::error::{CoreError, CoreResult};
 
 /// A stored snapshot before it is parsed.
@@ -212,20 +213,19 @@ fn snapshots(c: &Connection) -> rusqlite::Result<Vec<SnapshotRow>> {
 }
 
 const BINDING_COLUMNS: &str =
-    "id, edge_id, kind, object_id, profile_id, additional, name_at_bind, created_at, updated_at, generation";
+    "id, edge_id, object_id, profile_id, additional, name_at_bind, created_at, updated_at, generation";
 
 fn binding_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Binding> {
     Ok(Binding {
         id: r.get(0)?,
         edge: r.get(1)?,
-        kind: BindingKind::parse(&r.get::<_, String>(2)?).unwrap_or(BindingKind::Network),
-        object: r.get(3)?,
-        profile: r.get(4)?,
-        additional: r.get(5)?,
-        name_at_bind: r.get(6)?,
-        created_at: r.get(7)?,
-        updated_at: r.get(8)?,
-        generation: r.get(9)?,
+        object: r.get(2)?,
+        profile: r.get(3)?,
+        additional: r.get(4)?,
+        name_at_bind: r.get(5)?,
+        created_at: r.get(6)?,
+        updated_at: r.get(7)?,
+        generation: r.get(8)?,
     })
 }
 
@@ -233,7 +233,7 @@ fn binding_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Binding> {
 pub fn bindings(c: &Connection, edge: Option<&str>) -> rusqlite::Result<Vec<Binding>> {
     let mut st = c.prepare(&format!(
         "SELECT {BINDING_COLUMNS} FROM unifi_bindings WHERE (?1 IS NULL OR edge_id = ?1)
-         ORDER BY edge_id, kind, object_id, additional, profile_id"
+         ORDER BY edge_id, object_id, additional, profile_id"
     ))?;
     st.query_map([edge], binding_row)?.collect()
 }
@@ -249,13 +249,10 @@ pub fn binding(c: &Connection, id: &str) -> rusqlite::Result<Option<Binding>> {
 
 pub fn insert_binding(c: &Connection, b: &Binding) -> rusqlite::Result<()> {
     c.execute(
-        &format!(
-            "INSERT INTO unifi_bindings({BINDING_COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)"
-        ),
+        &format!("INSERT INTO unifi_bindings({BINDING_COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)"),
         params![
             b.id,
             b.edge,
-            b.kind.as_str(),
             b.object,
             b.profile,
             b.additional,
@@ -282,13 +279,19 @@ pub fn delete_binding(c: &Connection, id: &str) -> rusqlite::Result<bool> {
 
 /// Refuses a configuration delete that would leave the integration naming what is gone: a
 /// profile a binding maps to, a controller's trust store. Deleting an edge deletes its controller,
-/// bindings and assignment state. Call in the delete's transaction.
-pub fn check_delete(tx: &Transaction<'_>, kind: crate::config::EntityKind, id: &str) -> CoreResult<()> {
+/// bindings and assignment state; deleting a profile keeps which groups and tags go with it. Call in
+/// the delete's transaction.
+pub fn check_delete(
+    tx: &Transaction<'_>,
+    kind: crate::config::EntityKind,
+    id: &str,
+    now: Timestamp,
+) -> CoreResult<()> {
     use crate::config::EntityKind as K;
     let exists = |sql: &str| -> rusqlite::Result<bool> { tx.query_row(sql, [id], |r| r.get(0)) };
     let refused = match kind {
         K::Profile => exists("SELECT EXISTS (SELECT 1 FROM unifi_bindings WHERE profile_id = ?1)")?
-            .then(|| format!("UniFi bindings map to profile {id:?}: delete or change them first")),
+            .then(|| format!("UniFi networks use profile {id:?}: change their profiles first")),
         K::TrustStore => exists("SELECT EXISTS (SELECT 1 FROM unifi_controllers WHERE trust_store_id = ?1)")?
             .then(|| format!("a UniFi controller trusts trust store {id:?}: change the controller first")),
         _ => None,
@@ -296,8 +299,12 @@ pub fn check_delete(tx: &Transaction<'_>, kind: crate::config::EntityKind, id: &
     if let Some(m) = refused {
         return Err(CoreError::Conflict(m));
     }
+    if kind == K::Profile {
+        keep_deletions(tx, id, now)?;
+    }
     if kind == K::Edge {
         forget_controller(tx, id)?;
+        tx.execute("DELETE FROM unifi_deletions WHERE edge_id = ?1", [id])?;
         tx.execute("DELETE FROM unifi_controllers WHERE edge_id = ?1", [id])?;
         tx.execute("DELETE FROM unifi_bindings WHERE edge_id = ?1", [id])?;
         tx.execute("DELETE FROM unifi_edge_state WHERE edge_id = ?1", [id])?;
@@ -313,6 +320,158 @@ pub fn secret_in_use(tx: &Transaction<'_>, name: &str) -> rusqlite::Result<bool>
         [name],
         |r| r.get(0),
     )
+}
+
+/// Keeps the ids of deleted profile `id`'s groups and tags (`unifi_deletions`), on every edge: those
+/// its snapshot holds, and those made since it was read.
+fn keep_deletions(tx: &Transaction<'_>, id: &str, now: Timestamp) -> CoreResult<()> {
+    let now = crate::util::ts(&now);
+    let names = ObjectRole::ALL.map(|r| r.object_name(id));
+    let mut found: Vec<(String, String, GroupKind, String, String)> = Vec::new();
+    for c in controllers(tx)? {
+        let body: Option<String> = tx
+            .query_row(
+                "SELECT body_json FROM unifi_sites WHERE edge_id = ?1",
+                [&c.edge],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let inv: SiteInventory = body
+            .as_deref()
+            .and_then(|b| serde_json::from_str(b).ok())
+            .unwrap_or_default();
+        for (kind, list) in super::objects::lists(&inv) {
+            for g in list.iter().filter(|g| names.contains(&g.name)) {
+                found.push((
+                    c.edge.clone(),
+                    c.generation.clone(),
+                    kind,
+                    g.id.clone(),
+                    g.name.clone(),
+                ));
+            }
+        }
+        let mut st = tx.prepare(&format!(
+            "SELECT {WRITE_COLUMNS} FROM unifi_writes
+             WHERE edge_id = ?1 AND generation = ?2 AND op_kind = 'create_group' AND created_object IS NOT NULL"
+        ))?;
+        for w in st.query_map(params![c.edge, c.generation], write_row)? {
+            if let Some(w) = w?
+                && let (WriteOp::CreateGroup { kind, name }, Some(object)) = (w.op, w.created)
+                && names.contains(&name)
+            {
+                found.push((c.edge.clone(), c.generation.clone(), kind, object, name));
+            }
+        }
+    }
+    for (edge, generation, kind, object, name) in found {
+        tx.execute(
+            "INSERT OR REPLACE INTO unifi_deletions(edge_id, generation, kind, object_id, name, at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![edge, generation, kind_str(kind), object, name, now],
+        )?;
+    }
+    Ok(())
+}
+
+fn kind_str(k: GroupKind) -> &'static str {
+    match k {
+        GroupKind::ClientGroup => "client_group",
+        GroupKind::DeviceTag => "device_tag",
+    }
+}
+
+/// The groups and tags of deleted profiles still to delete on `edge`'s controller `generation`.
+pub fn deletions(c: &Connection, edge: &str, generation: &str) -> rusqlite::Result<Vec<Deletion>> {
+    let mut st = c.prepare(
+        "SELECT kind, object_id, name, at FROM unifi_deletions WHERE edge_id = ?1 AND generation = ?2
+         ORDER BY kind, object_id",
+    )?;
+    st.query_map(params![edge, generation], |r| {
+        Ok(Deletion {
+            edge: edge.to_owned(),
+            generation: generation.to_owned(),
+            kind: if r.get::<_, String>(0)? == "device_tag" {
+                GroupKind::DeviceTag
+            } else {
+                GroupKind::ClientGroup
+            },
+            id: r.get(1)?,
+            name: r.get(2)?,
+            at: r.get(3)?,
+        })
+    })?
+    .collect()
+}
+
+/// Drops the deletions that are done: of a controller no longer in force, of an object a snapshot
+/// read since no longer holds, or whose profile exists again (the object is its again).
+pub fn prune_deletions(c: &mut Connection) -> CoreResult<()> {
+    let tx = c.transaction()?;
+    tx.execute(
+        "DELETE FROM unifi_deletions WHERE NOT EXISTS (SELECT 1 FROM unifi_controllers u
+           WHERE u.edge_id = unifi_deletions.edge_id AND u.generation = unifi_deletions.generation)",
+        [],
+    )?;
+    for c in controllers(&tx)? {
+        let waiting = deletions(&tx, &c.edge, &c.generation)?;
+        if waiting.is_empty() {
+            continue;
+        }
+        let snap: Option<(String, String)> = tx
+            .query_row(
+                "SELECT s.body_json, r.started_at FROM unifi_sites s JOIN unifi_reads r ON r.read_id = s.read_id
+                 WHERE s.edge_id = ?1",
+                [&c.edge],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let inv: Option<SiteInventory> = snap.as_ref().and_then(|(b, _)| serde_json::from_str(b).ok());
+        for d in waiting {
+            let since =
+                snap.as_ref().and_then(|(_, at)| crate::util::parse_ts(at)) > crate::util::parse_ts(&d.at);
+            let gone = since
+                && inv.as_ref().is_some_and(|i| {
+                    !super::objects::lists(i)
+                        .iter()
+                        .any(|(k, l)| *k == d.kind && l.iter().any(|g| g.id == d.id))
+                });
+            let again = match ObjectRole::of(&d.name) {
+                Some((_, p)) => {
+                    tx.query_row("SELECT EXISTS (SELECT 1 FROM profiles WHERE id = ?1)", [p], |r| {
+                        r.get(0)
+                    })?
+                }
+                None => true,
+            };
+            if gone || again {
+                tx.execute(
+                    "DELETE FROM unifi_deletions WHERE edge_id = ?1 AND kind = ?2 AND object_id = ?3",
+                    params![d.edge, kind_str(d.kind), d.id],
+                )?;
+            }
+        }
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+/// `edge`'s writes of controller `generation` asked for lately, newest first: within a day, so one
+/// that failed is still known when it is due again.
+pub fn recent_writes(
+    c: &Connection,
+    edge: &str,
+    generation: &str,
+    now: Timestamp,
+) -> rusqlite::Result<Vec<WriteRow>> {
+    let since = crate::util::ts(&(now - jiff::SignedDuration::from_hours(24)));
+    let mut st = c.prepare(&format!(
+        "SELECT {WRITE_COLUMNS} FROM unifi_writes WHERE edge_id = ?1 AND generation = ?2 AND requested_at > ?3
+         ORDER BY requested_at DESC, write_id DESC"
+    ))?;
+    st.query_map(params![edge, generation, since], write_row)?
+        .filter_map(Result::transpose)
+        .collect()
 }
 
 /// Keeps `issued` as `edge`'s current assignment: its body (once), and the edge's state. One
@@ -639,10 +798,10 @@ pub fn site_times(c: &Connection) -> rusqlite::Result<BTreeMap<String, (Timestam
     .collect()
 }
 
-pub fn open_snapshot_alerts(c: &Connection) -> CoreResult<Vec<String>> {
+pub fn open_alerts(c: &Connection) -> CoreResult<Vec<String>> {
     let mut st = c.prepare(
         "SELECT dedupe_key FROM alerts WHERE state = 'open'
-           AND kind IN ('unifi_snapshot_stale', 'unifi_snapshot_expired')",
+           AND kind IN ('unifi_snapshot_stale', 'unifi_snapshot_expired', 'unifi_profile_object')",
     )?;
     Ok(st.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?)
 }
@@ -705,6 +864,8 @@ pub fn op_kind(op: &WriteOp) -> (&'static str, &str) {
         WriteOp::SetClientGroups { mac, .. } => ("set_client_groups", mac),
         WriteOp::SetDeviceTags { mac, .. } => ("set_device_tags", mac),
         WriteOp::CreateGroup { name, .. } => ("create_group", name),
+        WriteOp::MergeGroups { name, .. } => ("merge_groups", name),
+        WriteOp::DeleteGroup { name, .. } => ("delete_group", name),
     }
 }
 
@@ -733,22 +894,26 @@ fn listed_sql(cutoff: &str) -> String {
     format!("w.state = 'requested' AND w.requested_at > {cutoff} AND {CURRENT}")
 }
 
-/// The writes `edge` is asked to make now. A membership change whose groups or tags lost their
-/// last binding since it was asked for isn't: Picket changes only the memberships it maps.
-pub fn listed_writes(c: &Connection, edge: &str, now: Timestamp) -> rusqlite::Result<Vec<ControllerWrite>> {
-    let bindings = bindings(c, None)?;
-    let mapped = |w: &WriteRow| {
-        let (kind, add, remove) = match &w.op {
-            WriteOp::SetClientGroups { add, remove, .. } => (BindingKind::ClientGroup, add, remove),
-            WriteOp::SetDeviceTags { add, remove, .. } => (BindingKind::DeviceTag, add, remove),
-            WriteOp::RenameClient { .. } | WriteOp::CreateGroup { .. } => return true,
-        };
-        add.iter().chain(remove).all(|id| {
-            bindings.iter().any(|b| {
-                b.kind == kind && b.edge == w.edge && b.object == *id && b.generation == w.generation
-            })
-        })
+/// Whether `op` still fits the profiles there are: a group is made or merged only for a profile
+/// that exists, and deleted only for one that doesn't. The profile may have been deleted, or made
+/// again, since it was asked for.
+fn still_wanted(c: &Connection, op: &WriteOp) -> rusqlite::Result<bool> {
+    let (name, deletes) = match op {
+        WriteOp::CreateGroup { name, .. } | WriteOp::MergeGroups { name, .. } => (name, false),
+        WriteOp::DeleteGroup { name, .. } => (name, true),
+        _ => return Ok(true),
     };
+    let profile = ObjectRole::of(name).map_or("", |(_, p)| p);
+    let exists: bool = c.query_row(
+        "SELECT EXISTS (SELECT 1 FROM profiles WHERE id = ?1)",
+        [profile],
+        |r| r.get(0),
+    )?;
+    Ok(exists != deletes)
+}
+
+/// The writes `edge` is asked to make now. The edge asks again right before it makes each.
+pub fn listed_writes(c: &Connection, edge: &str, now: Timestamp) -> rusqlite::Result<Vec<ControllerWrite>> {
     let mut st = c.prepare(&format!(
         "SELECT {WRITE_COLUMNS} FROM unifi_writes w WHERE w.edge_id = ?1 AND {} ORDER BY w.requested_at, w.write_id LIMIT ?3",
         listed_sql("?2")
@@ -763,7 +928,9 @@ pub fn listed_writes(c: &Connection, edge: &str, now: Timestamp) -> rusqlite::Re
     )?;
     let mut out = Vec::new();
     for r in rows {
-        if let Some(w) = r?.filter(mapped) {
+        if let Some(w) = r?
+            && still_wanted(c, &w.op)?
+        {
             out.push(ControllerWrite {
                 id: w.id,
                 generation: w.generation,
@@ -912,7 +1079,7 @@ fn verify_by_snapshot(tx: &Transaction<'_>, id: &str) -> rusqlite::Result<()> {
     let Ok(inv) = serde_json::from_str::<SiteInventory>(&body) else {
         return Ok(());
     };
-    if shows(&inv, &w.op, w.created.as_deref()) {
+    if shows(&inv, &w.op) {
         tx.execute(
             "UPDATE unifi_writes SET state = 'verified', verified_read_id = ?2, verified_observed_at = ?3
              WHERE write_id = ?1 AND verified_read_id IS NULL",
@@ -929,9 +1096,12 @@ fn made_before(written_at: Option<i64>, started: Timestamp) -> bool {
     written_at.is_some_and(|w| started.as_second() > w)
 }
 
-/// Whether `inv` shows the effect of `op`. A group or tag created shows only by the id the
-/// controller returned: never by its name.
-pub fn shows(inv: &SiteInventory, op: &WriteOp, created: Option<&str>) -> bool {
+/// Whether `inv` shows the effect of `op`.
+pub fn shows(inv: &SiteInventory, op: &WriteOp) -> bool {
+    let list = |kind: &GroupKind| match kind {
+        GroupKind::ClientGroup => &inv.groups,
+        GroupKind::DeviceTag => &inv.tags,
+    };
     let member = |groups: &[picket_api::unifi::Group], g: &str, mac: &str| {
         groups
             .iter()
@@ -949,12 +1119,9 @@ pub fn shows(inv: &SiteInventory, op: &WriteOp, created: Option<&str>) -> bool {
         WriteOp::SetDeviceTags { mac, add, remove } => {
             add.iter().all(|g| member(&inv.tags, g, mac)) && !remove.iter().any(|g| member(&inv.tags, g, mac))
         }
-        WriteOp::CreateGroup { kind, name } => {
-            let list = match kind {
-                picket_api::unifi::GroupKind::ClientGroup => &inv.groups,
-                picket_api::unifi::GroupKind::DeviceTag => &inv.tags,
-            };
-            created.is_some_and(|id| list.iter().any(|g| &g.name == name && g.id == id))
+        WriteOp::CreateGroup { kind, name } => list(kind).iter().any(|g| &g.name == name),
+        WriteOp::MergeGroups { kind, from: id, .. } | WriteOp::DeleteGroup { kind, id, .. } => {
+            !list(kind).iter().any(|g| &g.id == id)
         }
     }
 }
@@ -982,7 +1149,7 @@ pub fn verify_writes(
     };
     let mut n = 0;
     for w in rows {
-        if made_before(w.written_at, started_at) && shows(inv, &w.op, w.created.as_deref()) {
+        if made_before(w.written_at, started_at) && shows(inv, &w.op) {
             n += tx.execute(
                 "UPDATE unifi_writes SET state = 'verified', verified_read_id = ?2, verified_observed_at = ?3
                  WHERE write_id = ?1",

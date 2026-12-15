@@ -41,9 +41,10 @@ of that object, including other applications.
    access available.
 5. In **Networks**, select the edge, assign an ordinary DNS profile and
    preview the effect before saving. Add named profiles only where needed.
-   Leave networks blocked if only a specific group should use DNS. Review
-   **Client Devices** and **UniFi Devices** separately. Infrastructure,
-   including the gateway, needs a single distinct mapped tag profile.
+   Leave a network blocked if only some of its clients should use DNS. Give
+   those a profile of their own in **Client Devices**. Do the same in
+   **UniFi Devices** for infrastructure, including the gateway: it has no DNS
+   until it has a profile.
 6. Compare the offered revision with the revision the edge reports as applied.
    An accepted write still needs a matching controller read and activation on
    the edge. Check the applied revision again after a reconnect.
@@ -59,9 +60,7 @@ site. If the controller refuses the key, or reports a lesser role, save a new
 key under the same secret. If a read times out or a write is interrupted, inspect the object in
 UniFi and check the next complete read before retrying. Membership changes
 must preserve unrelated groups, and Picket changes only existing clients and
-devices, and only groups and tags bound to a profile. A new object with the
-old name needs an explicit binding to its own ID. A group or tag Picket creates
-counts as verified only by the ID the controller returned for it.
+devices, and only its own groups and tags.
 
 A write is verified by a complete read that started after the edge made it,
 even when that read reaches Core before the edge reports the write. It is
@@ -72,6 +71,28 @@ The edge checks the key's role again before each change. A request already
 sent may still finish. Core records the first result the edge reports
 for that request, even after it expires. If the API key changes, collection pauses
 until the active configuration and the secret refer to the same key revision.
+
+## Picket's groups and tags
+
+Within a few minutes of a connection, Picket creates four objects for each profile on the
+controller: a client group and a device tag named `Picket:Profile:` and the profile's ID, and one of
+each named `Picket:Allow:` and the ID. `Profile` gives its members the profile. `Allow` lets them ask
+for it by name over DoH or DoT besides. Change them on a client's or UniFi device's page in Picket,
+or add and remove members in UniFi.
+
+Leave the names as they are. Picket reads the profile from the name, so renaming
+`Picket:Profile:kids` takes that profile from its members, and Picket creates a new, empty group.
+If you make a second group with exactly the same name, Picket moves its members into one and deletes
+the other. Use only Picket's own group in a UniFi firewall or traffic rule, not a duplicate you made:
+a rule can be left naming a group that is gone.
+
+A group or tag with one of these prefixes and anything else after it, such as
+`Picket:Profile:Kids` with a capital, raises the alert **UniFi group or tag needs attention**.
+Picket does not use or change it. Rename or delete it in UniFi.
+
+Deleting a profile in Picket deletes its groups and tags on every edge's controller, even if they
+have members. On an edge that is offline this happens once it reconnects. The page lists who loses
+the profile before you confirm. A profile that a network uses cannot be deleted.
 
 ## Replacing the controller
 
@@ -84,9 +105,10 @@ starts a new generation. Renaming the store keeps its existing approvals.
 Plan for DNS refusals while you confirm assignments and network policies.
 
 Picket discards the old generation's snapshot and reads and refuses any read
-or write made under it. Bindings remain but grant nothing until you confirm
+or write made under it. Network bindings remain but grant nothing until you confirm
 each one against the new console's snapshot, even when its object IDs match
-the old ones. In **Networks**, check the edge, object ID and previous name. Preview the assignment and save it to confirm. For networks,
+the old ones. Picket's groups and tags need no confirmation: those on the new
+console apply by their names, and Picket creates the missing ones. In **Networks**, check the edge, object ID and previous name. Preview the assignment and save it to confirm. For networks,
 confirm the ordinary profile before reviewing each additional named profile.
 Remove obsolete assignments in **Inactive assignments**. Changing only
 the refresh period or the maximum age keeps the generation. See the

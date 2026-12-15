@@ -89,7 +89,7 @@ async fn published_policy_and_sample_agree_with_wire_replies() {
         put_entity(&c, "profiles", id, p).await;
     }
     for p in NAMED {
-        let b = json!({"kind": "network", "object": "lan", "profile": p, "additional": true});
+        let b = json!({"object": "lan", "profile": p, "additional": true});
         bind(&c, &registered, b).await;
     }
     let mut ed = serde_json::to_value(&c.state.config.model().await.unwrap().edges[&registered.id]).unwrap();

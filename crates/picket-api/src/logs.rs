@@ -90,13 +90,11 @@ pub enum Proto {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Selected {
-    /// The network's profile: a client without mapped groups.
+    /// The network's profile: a client without a `Picket:Profile:` group.
     NetworkProfile,
-    /// The one profile the client's mapped groups give.
+    /// The client's `Picket:Profile:` group.
     GroupProfile,
-    /// The client's mapped groups give several profiles, the network's among them.
-    GroupsIncludeNetwork,
-    /// The sole profile an adopted UniFi device's tags give.
+    /// An adopted UniFi device's `Picket:Profile:` tag.
     DeviceTag,
     /// A routed (or VPN) client without a device match: the one network whose subnets hold the
     /// address.
@@ -104,9 +102,9 @@ pub enum Selected {
     /// Named in the DoH path or DoT name, permitted by the network (its profile or an
     /// additional one).
     NamedNetwork,
-    /// Named, permitted by the client's mapped groups.
+    /// Named, permitted by one of the client's Picket groups.
     NamedGroup,
-    /// Named, the device's sole tag profile.
+    /// Named, permitted by one of the device's Picket tags.
     NamedTag,
 }
 
@@ -118,10 +116,9 @@ fn selected_token<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Selec
 }
 
 impl Selected {
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 7] = [
         Self::NetworkProfile,
         Self::GroupProfile,
-        Self::GroupsIncludeNetwork,
         Self::DeviceTag,
         Self::RoutedNetwork,
         Self::NamedNetwork,
@@ -133,7 +130,6 @@ impl Selected {
         match self {
             Self::NetworkProfile => "network_profile",
             Self::GroupProfile => "group_profile",
-            Self::GroupsIncludeNetwork => "groups_include_network",
             Self::DeviceTag => "device_tag",
             Self::RoutedNetwork => "routed_network",
             Self::NamedNetwork => "named_network",
@@ -154,11 +150,11 @@ impl Selected {
 pub enum Refusal {
     /// The client's network has no profile (UniFi networks start blocked).
     NetworkUnassigned,
-    /// The client's mapped groups give several profiles, none the network's.
+    /// The client is in several `Picket:Profile:` groups.
     GroupConflict,
-    /// An adopted device's tags give several profiles.
+    /// An adopted device has several `Picket:Profile:` tags.
     TagConflict,
-    /// An adopted device whose tags give no profile.
+    /// An adopted device without a `Picket:Profile:` tag.
     DeviceUntagged,
     /// A device the controller lists as pending adoption.
     PendingAdoption,

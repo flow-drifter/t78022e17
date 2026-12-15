@@ -1,6 +1,6 @@
 //! The UniFi integration on core (#729): each edge's own controller, the snapshot
-//! its complete reads leave, the bindings that map networks, client groups and device tags to
-//! profiles, the assignment the edge gets with its lease, and the controller writes core asks it
+//! its complete reads leave, the bindings that map networks to profiles, Picket's own client groups
+//! and device tags, the assignment the edge gets with its lease, and the controller writes core asks it
 //! to make.
 //!
 //! - **Controller** (`unifi_controllers`, [`api`]): one per edge, set on the edge
@@ -17,11 +17,13 @@
 //!   new, or the read lost a capability the snapshot had; an incomplete or failed one updates
 //!   status alone, so the last complete snapshot stays in force across failed and truncated reads
 //!   and restarts. A read dated ahead of core is refused.
-//! - **Bindings** (`unifi_bindings`): an object of an edge's controller, by its id, mapped to a
-//!   profile. Only an object an operator binds maps: never one by its name alone, so a
+//! - **Bindings** (`unifi_bindings`): a network of an edge's controller, by its id, mapped to a
+//!   profile. Only a network an operator binds maps: never one by its name alone, so a
 //!   same-name replacement isn't bound, and a rename keeps the binding.
+//! - **Groups and tags** ([`objects`]): what maps a client or UniFi device to a profile. Picket
+//!   makes them and owns their names, so there the name is the mapping.
 //! - **Assignment** ([`build`]): what an edge applies, worked out at each render from
-//!   its snapshot and its bindings. Its lease ends `max_age_s` after the read it rests on
+//!   its snapshot, its bindings and Picket's groups and tags. Its lease ends `max_age_s` after the read it rests on
 //!   ([`issue`]), the shorter of the lifetime when the read was stored and now: only a newer
 //!   complete read renews it, never a restart, a longer `max_age_s` or a clock set back (a
 //!   snapshot dated ahead of core's clock issues nothing).
@@ -38,6 +40,7 @@ pub mod api;
 mod icons;
 pub mod ingest;
 pub mod nat;
+pub mod objects;
 pub mod store;
 pub mod topology;
 
@@ -47,7 +50,7 @@ use std::sync::Arc;
 use jiff::Timestamp;
 use picket_api::unifi::{
     Adoption, Assignment, AssignmentLease, ClientAssignment, ControllerConfig, ControllerWrite,
-    DeviceAssignment, NetworkAssignment, PROFILE_OBJECT_PREFIX, SiteInventory,
+    DeviceAssignment, NetworkAssignment, SiteInventory,
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -66,8 +69,8 @@ pub const STALE_REFRESHES: u64 = 3;
 pub const MAX_BINDINGS: usize = 4096;
 /// How far ahead of core's clock a read or snapshot may be dated and still count.
 pub const MAX_SKEW_S: i64 = 60;
-/// The edge condition an edge holds while its assignment maps a client's groups or a
-/// device's tags to conflicting profiles.
+/// The edge condition an edge holds while a client is in several of Picket's Profile groups, or a
+/// device has several such tags.
 pub const CONFLICT_CONDITION: &str = "unifi_assignment_conflict";
 /// A conflict an edge newly reports asks it for a read at most this often.
 pub const CONFLICT_RETRY_S: i64 = 10;
@@ -117,31 +120,6 @@ pub async fn conflict_refresh(
     }
 }
 
-/// What a binding maps.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum BindingKind {
-    Network,
-    ClientGroup,
-    DeviceTag,
-}
-
-impl BindingKind {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Network => "network",
-            Self::ClientGroup => "client_group",
-            Self::DeviceTag => "device_tag",
-        }
-    }
-
-    pub fn parse(s: &str) -> Option<Self> {
-        [Self::Network, Self::ClientGroup, Self::DeviceTag]
-            .into_iter()
-            .find(|k| k.as_str() == s)
-    }
-}
-
 /// A stored binding.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Binding {
@@ -149,7 +127,7 @@ pub struct Binding {
     /// The controller generation it was made or last confirmed under.
     pub generation: String,
     pub edge: String,
-    pub kind: BindingKind,
+    /// The network's controller id.
     pub object: String,
     pub profile: String,
     pub additional: bool,
@@ -332,10 +310,10 @@ pub fn binding_state(
     let Some(s) = snapshot else {
         return BindingState::NoSnapshot;
     };
-    if object_name(&s.inventory, b.kind, &b.object).is_none() {
+    if network_name(&s.inventory, &b.object).is_none() {
         return BindingState::ObjectMissing;
     }
-    if b.kind == BindingKind::Network && !network_usable(&s.inventory, &b.object) {
+    if !network_usable(&s.inventory, &b.object) {
         return BindingState::ObjectDisabled;
     }
     if !model.profiles.contains_key(&b.profile) {
@@ -345,7 +323,6 @@ pub fn binding_state(
         && !all.iter().any(|p| {
             p.edge == b.edge
                 && p.generation == b.generation
-                && p.kind == BindingKind::Network
                 && p.object == b.object
                 && !p.additional
                 && model.profiles.contains_key(&p.profile)
@@ -356,13 +333,9 @@ pub fn binding_state(
     BindingState::Active
 }
 
-/// The current name of an object of the site, when the snapshot holds it.
-pub fn object_name<'a>(inv: &'a SiteInventory, kind: BindingKind, id: &str) -> Option<&'a str> {
-    match kind {
-        BindingKind::Network => inv.networks.iter().find(|n| n.id == id).map(|n| n.name.as_str()),
-        BindingKind::ClientGroup => inv.groups.iter().find(|g| g.id == id).map(|g| g.name.as_str()),
-        BindingKind::DeviceTag => inv.tags.iter().find(|g| g.id == id).map(|g| g.name.as_str()),
-    }
+/// The current name of a network of the site, when the snapshot holds it.
+pub fn network_name<'a>(inv: &'a SiteInventory, id: &str) -> Option<&'a str> {
+    inv.networks.iter().find(|n| n.id == id).map(|n| n.name.as_str())
 }
 
 /// Whether the site's network `id` can carry a profile: enabled, and not a WAN.
@@ -372,20 +345,13 @@ pub fn network_usable(inv: &SiteInventory, id: &str) -> bool {
         .any(|n| n.id == id && n.enabled && n.purpose != "wan")
 }
 
-/// A name that says the object is another profile's (`Picket:Profile:<other>`): flagged, never
-/// acted on.
-pub fn misleading_name(name: &str, profile: &str) -> bool {
-    name.strip_prefix(PROFILE_OBJECT_PREFIX)
-        .is_some_and(|p| p != profile)
-}
-
 /// Remote-user VPN and site-to-site networks: their clients arrive routed.
 pub(crate) fn routed(purpose: &str) -> bool {
     matches!(purpose, "remote-user-vpn" | "site-vpn" | "vpn-client")
 }
 
-/// The assignment of an edge from its snapshot and its bindings (module docs). Only
-/// active bindings count; unrelated memberships are left out.
+/// The assignment of an edge from its snapshot, its bindings and Picket's groups and tags (module
+/// docs). Only active bindings count; unrelated memberships are left out.
 pub fn build(
     snapshot: &Snapshot,
     bindings: &[Binding],
@@ -409,9 +375,7 @@ pub fn build(
         .map(|n| {
             let of = |additional: bool| {
                 mine.iter()
-                    .filter(move |b| {
-                        b.kind == BindingKind::Network && b.object == n.id && b.additional == additional
-                    })
+                    .filter(move |b| b.object == n.id && b.additional == additional)
                     .map(|b| b.profile.clone())
             };
             let profile = of(false).next();
@@ -428,40 +392,14 @@ pub fn build(
             }
         })
         .collect();
-    let mapped = |kind: BindingKind| -> BTreeMap<&str, &str> {
-        mine.iter()
-            .filter(|b| b.kind == kind)
-            .map(|b| (b.object.as_str(), b.profile.as_str()))
-            .collect()
-    };
-    let (groups, tags) = (mapped(BindingKind::ClientGroup), mapped(BindingKind::DeviceTag));
     // Membership as the groups list it (offline members too). A stored read's two sides agree
     // (`Inventory::check`), so a client's own list adds nothing.
-    type Mapped = BTreeMap<String, BTreeSet<String>>;
-    fn add(mac: &str, profile: &str, into: &mut Mapped) {
-        into.entry(mac.to_owned()).or_default().insert(profile.to_owned());
-    }
-    let mut by_client = Mapped::new();
-    for g in &inv.groups {
-        if let Some(m) = groups.get(g.id.as_str()) {
-            for mac in &g.members {
-                add(mac, m, &mut by_client);
-            }
-        }
-    }
-    let mut by_device = Mapped::new();
-    for t in &inv.tags {
-        if let Some(m) = tags.get(t.id.as_str()) {
-            for mac in &t.members {
-                add(mac, m, &mut by_device);
-            }
-        }
-    }
+    let mut by_device = objects::granted(&inv.tags, model);
     let mut devices: Vec<DeviceAssignment> = inv
         .devices
         .iter()
         .map(|d| {
-            let profiles = by_device.get(&d.mac).cloned().unwrap_or_default();
+            let given = by_device.remove(&d.mac).unwrap_or_default();
             DeviceAssignment {
                 mac: d.mac.clone(),
                 adoption: if snapshot.adoption {
@@ -470,7 +408,8 @@ pub fn build(
                     Adoption::Unknown
                 },
                 is_gateway: d.is_gateway,
-                profiles: profiles.into_iter().collect(),
+                profiles: given.profiles.into_iter().collect(),
+                allowed: given.allowed.into_iter().collect(),
             }
         })
         .collect();
@@ -481,11 +420,12 @@ pub fn build(
         generation: generation.to_owned(),
         adoption_known: snapshot.adoption,
         networks,
-        clients: by_client
+        clients: objects::granted(&inv.groups, model)
             .into_iter()
-            .map(|(mac, profiles)| ClientAssignment {
+            .map(|(mac, given)| ClientAssignment {
                 mac,
-                profiles: profiles.into_iter().collect(),
+                profiles: given.profiles.into_iter().collect(),
+                allowed: given.allowed.into_iter().collect(),
             })
             .collect(),
         devices,
@@ -606,8 +546,9 @@ pub fn listed_writes(
     store::listed_writes(c, edge, now)
 }
 
-/// One round of the integration's alerts (from the edge watcher): `unifi_snapshot_stale` and
-/// `unifi_snapshot_expired` per edge.
+/// One round of the integration's checks (from the edge watcher): Picket's groups and tags are
+/// reconciled ([`objects`]), and its alerts raised and resolved: `unifi_snapshot_stale` and
+/// `unifi_snapshot_expired` per edge, and `unifi_profile_object`.
 pub async fn watch(state: &AppState, model: &Model) -> CoreResult<()> {
     use crate::alerts::{RaiseSpec, Severity};
     let (controllers, times, open) = state
@@ -616,7 +557,7 @@ pub async fn watch(state: &AppState, model: &Model) -> CoreResult<()> {
             Ok::<_, crate::error::CoreError>((
                 store::controllers(c)?,
                 store::site_times(c)?,
-                store::open_snapshot_alerts(c)?,
+                store::open_alerts(c)?,
             ))
         })
         .await?;
@@ -658,6 +599,11 @@ pub async fn watch(state: &AppState, model: &Model) -> CoreResult<()> {
             None
         };
         if let Some(spec) = spec {
+            state.alerts.raise(spec).await?;
+        }
+    }
+    for spec in objects::reconcile(state, model, &inputs(state).await?).await? {
+        if want.insert(spec.dedupe_key.clone()) && !open.contains(&spec.dedupe_key) {
             state.alerts.raise(spec).await?;
         }
     }

@@ -1435,11 +1435,11 @@
         "properties": {
           "additional": {
             "default": false,
-            "description": "Networks only: an additional profile its clients may name, beside the network's own.",
+            "description": "An additional profile its clients may name, beside the network's own.",
             "type": "boolean"
           },
           "edge": {
-            "description": "The edge that owns it; the object is of its controller.",
+            "description": "The edge that owns it; the network is of its controller.",
             "type": "string"
           },
           "generation": {
@@ -1454,11 +1454,8 @@
               "null"
             ]
           },
-          "kind": {
-            "$ref": "#/components/schemas/BindingKind"
-          },
           "object": {
-            "description": "The object's controller id (from `GET unifi/networks` or `groups`).",
+            "description": "The network's controller id (from `GET unifi/networks`).",
             "type": "string"
           },
           "profile": {
@@ -1468,7 +1465,6 @@
         "required": [
           "generation",
           "edge",
-          "kind",
           "object",
           "profile"
         ],
@@ -1495,15 +1491,6 @@
           }
         },
         "type": "object"
-      },
-      "BindingKind": {
-        "description": "What a binding maps.",
-        "enum": [
-          "network",
-          "client_group",
-          "device_tag"
-        ],
-        "type": "string"
       },
       "BindingState": {
         "description": "Why a binding doesn't apply now, or `None` when it does.",
@@ -1549,7 +1536,7 @@
         "description": "A binding with where it stands.",
         "properties": {
           "additional": {
-            "description": "An additional profile a network's clients may name (networks only).",
+            "description": "An additional profile the network's clients may name.",
             "type": "boolean"
           },
           "created_at": {
@@ -1562,15 +1549,8 @@
           "id": {
             "type": "string"
           },
-          "kind": {
-            "$ref": "#/components/schemas/BindingKind"
-          },
-          "misleading_name": {
-            "description": "The name says `Picket:Profile:<another profile>`: misleading, never acted on.",
-            "type": "boolean"
-          },
           "name": {
-            "description": "The object's name in the edge's snapshot now.",
+            "description": "The network's name in the edge's snapshot now.",
             "type": [
               "string",
               "null"
@@ -1581,7 +1561,7 @@
             "type": "string"
           },
           "object": {
-            "description": "The object's controller id.",
+            "description": "The network's controller id.",
             "type": "string"
           },
           "profile": {
@@ -1601,13 +1581,11 @@
         "required": [
           "id",
           "edge",
-          "kind",
           "object",
           "profile",
           "additional",
           "name_at_bind",
           "renamed",
-          "misleading_name",
           "state",
           "created_at",
           "updated_at"
@@ -2782,6 +2760,13 @@
             "description": "In the active list at the read.",
             "type": "boolean"
           },
+          "allowed": {
+            "description": "The additional profiles it may name over DoH or DoT.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
           "edge": {
             "description": "The edge whose controller reported it.",
             "type": "string"
@@ -2865,6 +2850,13 @@
               "null"
             ]
           },
+          "profiles": {
+            "description": "Its profile: one, unless someone put it in several `Picket:Profile:` groups or tags in\nUniFi.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
           "uplink": {
             "$ref": "#/components/schemas/Uplink",
             "default": {}
@@ -2877,6 +2869,8 @@
         "required": [
           "generation",
           "edge",
+          "profiles",
+          "allowed",
           "effective"
         ],
         "type": "object"
@@ -3947,6 +3941,13 @@
             "$ref": "#/components/schemas/Adoption",
             "default": "unknown"
           },
+          "allowed": {
+            "description": "The additional profiles it may name over DoH or DoT.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
           "connected": {
             "default": false,
             "type": "boolean"
@@ -4010,8 +4011,8 @@
             "default": "",
             "type": "string"
           },
-          "tags": {
-            "description": "The device tags it carries (ids).",
+          "profiles": {
+            "description": "Its profile: one, unless someone put it in several `Picket:Profile:` groups or tags in\nUniFi.",
             "items": {
               "type": "string"
             },
@@ -4031,7 +4032,8 @@
         "required": [
           "generation",
           "edge",
-          "tags",
+          "profiles",
+          "allowed",
           "effective"
         ],
         "type": "object"
@@ -8009,50 +8011,6 @@
           "failover"
         ],
         "type": "string"
-      },
-      "GroupView": {
-        "description": "A client group or a device tag.",
-        "properties": {
-          "bindings": {
-            "items": {
-              "$ref": "#/components/schemas/BindingView"
-            },
-            "type": "array"
-          },
-          "edge": {
-            "description": "The edge whose controller reported it.",
-            "type": "string"
-          },
-          "generation": {
-            "description": "Controller generation that supplied the inventory row.",
-            "type": "string"
-          },
-          "id": {
-            "type": "string"
-          },
-          "kind": {
-            "$ref": "#/components/schemas/GroupKind"
-          },
-          "members": {
-            "items": {
-              "type": "string"
-            },
-            "type": "array"
-          },
-          "name": {
-            "type": "string"
-          }
-        },
-        "required": [
-          "generation",
-          "edge",
-          "kind",
-          "id",
-          "name",
-          "members",
-          "bindings"
-        ],
-        "type": "object"
       },
       "HeavyQueue": {
         "properties": {
@@ -12840,13 +12798,6 @@
               "string",
               "null"
             ]
-          },
-          "selected": {
-            "description": "Why they are permitted (`named_network`, `named_group`, `named_tag`).",
-            "type": [
-              "string",
-              "null"
-            ]
           }
         },
         "required": [
@@ -13226,6 +13177,21 @@
         },
         "type": "object"
       },
+      "ObjectRole": {
+        "description": "What a client group or device tag of Picket's does for its members. Its whole meaning is its\nname, the prefix and a profile's exact id: `Picket:Profile:kids`. Picket makes both, of both\nkinds, for every profile on every controller, and owns the prefixes.",
+        "oneOf": [
+          {
+            "const": "profile",
+            "description": "The member's profile: plain DNS, and that profile by name. Replaces a client's network's.",
+            "type": "string"
+          },
+          {
+            "const": "allow",
+            "description": "Also lets the member name the profile over DoH or DoT.",
+            "type": "string"
+          }
+        ]
+      },
       "Observed": {
         "description": "Profiles the device's records name in the range, by how the edge chose them.",
         "properties": {
@@ -13390,7 +13356,7 @@
             ]
           },
           "selected": {
-            "description": "How it was chosen (`network_profile`, `group_profile`, `groups_include_network`,\n`device_tag`, `routed_network`).",
+            "description": "How it was chosen (`network_profile`, `group_profile`,\n`device_tag`, `routed_network`).",
             "type": [
               "string",
               "null"
@@ -15349,6 +15315,85 @@
         ],
         "type": "object"
       },
+      "ProfileMember": {
+        "description": "A client or UniFi device in a profile's groups or tags.",
+        "properties": {
+          "edge": {
+            "type": "string"
+          },
+          "kind": {
+            "$ref": "#/components/schemas/GroupKind",
+            "description": "`client_group`: a client; `device_tag`: a UniFi device."
+          },
+          "mac": {
+            "type": "string"
+          },
+          "name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "role": {
+            "$ref": "#/components/schemas/ObjectRole"
+          }
+        },
+        "required": [
+          "edge",
+          "kind",
+          "role",
+          "mac"
+        ],
+        "type": "object"
+      },
+      "ProfileObject": {
+        "description": "Where one of a profile's groups or tags stands on an edge's controller.",
+        "properties": {
+          "edge": {
+            "type": "string"
+          },
+          "kind": {
+            "$ref": "#/components/schemas/GroupKind"
+          },
+          "role": {
+            "$ref": "#/components/schemas/ObjectRole"
+          },
+          "state": {
+            "$ref": "#/components/schemas/ProfileObjectState"
+          }
+        },
+        "required": [
+          "edge",
+          "kind",
+          "role",
+          "state"
+        ],
+        "type": "object"
+      },
+      "ProfileObjectState": {
+        "oneOf": [
+          {
+            "const": "ready",
+            "description": "The controller has it.",
+            "type": "string"
+          },
+          {
+            "const": "missing",
+            "description": "Not there yet: Picket creates it.",
+            "type": "string"
+          },
+          {
+            "const": "duplicated",
+            "description": "There more than once: each counts until Picket has merged them.",
+            "type": "string"
+          },
+          {
+            "const": "unsupported",
+            "description": "The controller has no client groups, or no device tags.",
+            "type": "string"
+          }
+        ]
+      },
       "ProfileSelection": {
         "description": "How the edge chose the record's profile (A-4's `selected`).",
         "properties": {
@@ -15373,15 +15418,23 @@
         "description": "What a profile serves through UniFi: editing it changes every edge listed.",
         "properties": {
           "bindings": {
+            "description": "Its networks.",
             "items": {
               "$ref": "#/components/schemas/BindingView"
             },
             "type": "array"
           },
           "edges": {
-            "description": "The edges whose bindings map to it.",
+            "description": "The edges where a network, client or device uses it.",
             "items": {
               "type": "string"
+            },
+            "type": "array"
+          },
+          "members": {
+            "description": "The clients and UniFi devices in them: who loses it when it is deleted.",
+            "items": {
+              "$ref": "#/components/schemas/ProfileMember"
             },
             "type": "array"
           },
@@ -15391,6 +15444,13 @@
               "null"
             ]
           },
+          "objects": {
+            "description": "Its groups and tags on each connected edge's controller.",
+            "items": {
+              "$ref": "#/components/schemas/ProfileObject"
+            },
+            "type": "array"
+          },
           "profile": {
             "type": "string"
           }
@@ -15398,7 +15458,9 @@
         "required": [
           "profile",
           "edges",
-          "bindings"
+          "bindings",
+          "objects",
+          "members"
         ],
         "type": "object"
       },
@@ -22568,7 +22630,7 @@
             "type": "string"
           },
           "op": {
-            "$ref": "#/components/schemas/WriteOp"
+            "$ref": "#/components/schemas/WriteRequest"
           }
         },
         "required": [
@@ -22678,7 +22740,7 @@
           },
           {
             "additionalProperties": false,
-            "description": "Create an empty group or tag with this name (`Picket:Profile:<profile>`).",
+            "description": "Create an empty group or tag with this name, one of Picket's.",
             "properties": {
               "create_group": {
                 "properties": {
@@ -22698,6 +22760,136 @@
             },
             "required": [
               "create_group"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "description": "Move the members of `from` into `keep`, then delete `from`: two groups or tags that both\nhave this name.",
+            "properties": {
+              "merge_groups": {
+                "properties": {
+                  "from": {
+                    "type": "string"
+                  },
+                  "keep": {
+                    "type": "string"
+                  },
+                  "kind": {
+                    "$ref": "#/components/schemas/GroupKind"
+                  },
+                  "name": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "name",
+                  "keep",
+                  "from"
+                ],
+                "type": "object"
+              }
+            },
+            "required": [
+              "merge_groups"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "description": "Delete the group or tag `id`, whatever its members, while it still has this name.",
+            "properties": {
+              "delete_group": {
+                "properties": {
+                  "id": {
+                    "type": "string"
+                  },
+                  "kind": {
+                    "$ref": "#/components/schemas/GroupKind"
+                  },
+                  "name": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "id",
+                  "name"
+                ],
+                "type": "object"
+              }
+            },
+            "required": [
+              "delete_group"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "WriteRequest": {
+        "description": "What an operator asks of a controller.",
+        "oneOf": [
+          {
+            "additionalProperties": false,
+            "description": "Set a client's alias (empty clears it).",
+            "properties": {
+              "rename_client": {
+                "additionalProperties": false,
+                "properties": {
+                  "mac": {
+                    "type": "string"
+                  },
+                  "name": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "mac",
+                  "name"
+                ],
+                "type": "object"
+              }
+            },
+            "required": [
+              "rename_client"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "description": "Set what a client or UniFi device gets of its own, through Picket's groups or tags. Its\nother memberships stay.",
+            "properties": {
+              "set_profiles": {
+                "additionalProperties": false,
+                "properties": {
+                  "allowed": {
+                    "default": [],
+                    "description": "The additional profiles it may name over DoH or DoT.",
+                    "items": {
+                      "type": "string"
+                    },
+                    "type": "array"
+                  },
+                  "mac": {
+                    "type": "string"
+                  },
+                  "profile": {
+                    "description": "Its profile; none leaves a client its network's, and refuses a UniFi device's plain DNS.",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  }
+                },
+                "required": [
+                  "mac"
+                ],
+                "type": "object"
+              }
+            },
+            "required": [
+              "set_profiles"
             ],
             "type": "object"
           }
@@ -23166,6 +23358,7 @@
                 "unifi_read_failed",
                 "unifi_snapshot_stale",
                 "unifi_snapshot_expired",
+                "unifi_profile_object",
                 "edge_proxy_unreachable",
                 "edge_external_health_failed",
                 "edge_external_health_repaired",
@@ -35563,7 +35756,7 @@
             "description": "Error"
           }
         },
-        "summary": "Bindings of networks, client groups and device tags to profiles, with where each stands",
+        "summary": "Bindings of networks to profiles, with where each stands",
         "tags": [
           "unifi"
         ]
@@ -35632,7 +35825,7 @@
                 }
               }
             },
-            "description": "`invalid`: an unknown edge, profile or binding id, `additional` on a group or tag, an `id` of another object's binding or given twice, or changes of no edge or several. Nothing changed."
+            "description": "`invalid`: an unknown edge, profile or binding id, an `id` of another network's binding or given twice, or changes of no edge or several. Nothing changed."
           },
           "503": {
             "$ref": "#/components/responses/Starting"
@@ -35944,53 +36137,6 @@
           }
         },
         "summary": "The UniFi devices (gateways included) of the edges' snapshots, with their adoption, tags and profiles",
-        "tags": [
-          "unifi"
-        ]
-      }
-    },
-    "/api/ui/v1/unifi/groups": {
-      "get": {
-        "operationId": "listUnifiGroups",
-        "parameters": [
-          {
-            "in": "query",
-            "name": "edge",
-            "required": false,
-            "schema": {
-              "type": "string"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "items": {
-                    "$ref": "#/components/schemas/GroupView"
-                  },
-                  "type": "array"
-                }
-              }
-            },
-            "description": "Success"
-          },
-          "401": {
-            "$ref": "#/components/responses/Unauthenticated"
-          },
-          "default": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            },
-            "description": "Error"
-          }
-        },
-        "summary": "The client groups and device tags of the edges' snapshots, with their bindings",
         "tags": [
           "unifi"
         ]
@@ -36440,7 +36586,7 @@
             "description": "Error"
           }
         },
-        "summary": "Each bound profile (or the one asked for), the edges and bindings it serves: editing it changes them all",
+        "summary": "Each profile (or the one asked for): the networks it serves, where its groups and tags stand on each edge and who is in them: editing it changes them all",
         "tags": [
           "unifi"
         ]
@@ -36568,7 +36714,7 @@
                 }
               }
             },
-            "description": "`no_controller`, `controller_changed` (reload the inventory), `multi_site_unsupported` (the latest read lists more than one site), `read_only` (no complete read found a key that may write), `stale_read` (no recent complete read), `no_snapshot` (none within its maximum age), `unsupported` (the controller lacks client groups or device tags), `not_mapped` (a group or tag bound to no profile), `exists` (a group or tag of that name: bind it explicitly), `too_many_writes`, `changed` (the controller changed meanwhile). Nothing changed. `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again."
+            "description": "`no_controller`, `controller_changed` (reload the inventory), `multi_site_unsupported` (the latest read lists more than one site), `read_only` (no complete read found a key that may write), `stale_read` (no recent complete read), `no_snapshot` (none within its maximum age), `unsupported` (the controller lacks client groups or device tags), `not_ready` (Picket hasn't made the profile's group or tag yet), `too_many_writes`, `changed` (the controller changed meanwhile). Nothing changed. `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again."
           },
           "422": {
             "content": {
@@ -36578,7 +36724,7 @@
                 }
               }
             },
-            "description": "`invalid`: an unknown edge, client, device, group, tag or profile, or a malformed op. Nothing changed."
+            "description": "`invalid`: an unknown edge, client, device or profile, a malformed op, or profiles it has already. Nothing changed."
           },
           "503": {
             "$ref": "#/components/responses/Starting"
@@ -36604,7 +36750,7 @@
             "ui": []
           }
         ],
-        "summary": "Ask an edge to write to its controller: rename a client, change an existing client's groups or device's tags among those bound to a profile (other memberships stay), or create a Picket:Profile:<profile> group or tag. Needs a recent complete read whose key may write. Answered once queued (202); follow it in GET unifi/writes",
+        "summary": "Ask an edge to write to its controller: rename a client, or set the profiles a client or UniFi device gets of its own (through Picket's groups or tags; other memberships stay). Needs a recent complete read whose key may write. Answered once queued (202); follow it in GET unifi/writes",
         "tags": [
           "unifi"
         ]
