@@ -365,11 +365,44 @@ fn keep_deletions(tx: &Transaction<'_>, id: &str, now: Timestamp) -> CoreResult<
         }
     }
     for (edge, generation, kind, object, name) in found {
-        tx.execute(
-            "INSERT OR REPLACE INTO unifi_deletions(edge_id, generation, kind, object_id, name, at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            params![edge, generation, kind_str(kind), object, name, now],
-        )?;
+        keep_deletion(tx, &edge, &generation, kind, &object, &name, &now)?;
+    }
+    Ok(())
+}
+
+fn keep_deletion(
+    c: &Connection,
+    edge: &str,
+    generation: &str,
+    kind: GroupKind,
+    object: &str,
+    name: &str,
+    at: &str,
+) -> rusqlite::Result<()> {
+    c.execute(
+        "INSERT OR REPLACE INTO unifi_deletions(edge_id, generation, kind, object_id, name, at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        params![edge, generation, kind_str(kind), object, name, at],
+    )?;
+    Ok(())
+}
+
+/// Keeps for deletion the object that write `id` made, when its profile was deleted before the
+/// edge reported it.
+fn keep_late_creation(c: &Connection, id: &str, now: &str) -> rusqlite::Result<()> {
+    let w = c
+        .query_row(
+            &format!("SELECT {WRITE_COLUMNS} FROM unifi_writes WHERE write_id = ?1"),
+            [id],
+            write_row,
+        )
+        .optional()?
+        .flatten();
+    if let Some(w) = w
+        && let (WriteOp::CreateGroup { kind, name }, Some(object)) = (&w.op, &w.created)
+        && !still_wanted(c, &w.op)?
+    {
+        keep_deletion(c, &w.edge, &w.generation, *kind, object, name, now)?;
     }
     Ok(())
 }
@@ -1030,6 +1063,7 @@ pub fn ack_writes(
         }
     }
     for id in made {
+        keep_late_creation(tx, &id, now)?;
         verify_by_snapshot(tx, &id)?;
         tx.execute(
             "UPDATE unifi_controllers SET refresh_id = ?1, refresh_at = ?2

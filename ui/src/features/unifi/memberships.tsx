@@ -131,7 +131,8 @@ export function AccessEditor({ device: d }: Readonly<{ device: (ClientView | Dev
   const list = (ids: string[]) => ids.map(named).join(", ") || "None";
   // A profile that is already its own needs no permission beside.
   const allowed = draft.allowed.filter((id) => id !== draft.profile);
-  const changed = conflict || draft.profile !== saved.profile || JSON.stringify([...allowed].sort()) !== JSON.stringify([...saved.allowed].sort());
+  const changed = conflict || draft.profile !== saved.profile || draft.allowed.length !== saved.allowed.length
+    || draft.allowed.some((id) => !saved.allowed.includes(id));
   const name = draft.name.trim();
   return (
     <div className="space-y-4">

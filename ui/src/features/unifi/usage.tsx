@@ -39,7 +39,7 @@ export function ProfileAssignments({ profile }: { profile: string }) {
         const usage = data.find((p) => p.profile === profile);
         if (!usage) return null;
         const { bindings, members, objects } = usage;
-        const count = usage.edges.length;
+        const edgeCount = usage.edges.length === 1 ? "1 edge" : `${usage.edges.length} edges`;
         const edges = [...new Set(objects.map((o) => o.edge))];
         const problems = edges.flatMap((edge) => {
           const text = unfinished(objects.filter((o) => o.edge === edge));
@@ -47,7 +47,7 @@ export function ProfileAssignments({ profile }: { profile: string }) {
         });
         if (!isUsed(usage) && !problems.length) return null;
         return (
-          <Panel title={isUsed(usage) ? `Used on ${count} ${count === 1 ? "edge" : "edges"}` : "UniFi groups and tags"}
+          <Panel title={isUsed(usage) ? `Used on ${edgeCount}` : "UniFi groups and tags"}
             description={isUsed(usage) ? "Editing this shared profile affects everything below. Change a network, client or UniFi device on its own page." : undefined}>
             <ul className="grid gap-2 text-small md:grid-cols-2">
               {bindings.map((b) => <li key={b.id} className="flex items-center gap-3 rounded-md border px-3 py-2">

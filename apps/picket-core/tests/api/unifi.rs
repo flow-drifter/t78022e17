@@ -1117,6 +1117,53 @@ async fn profiles_are_set_through_pickets_groups() {
     );
 }
 
+/// A profile deleted while the edge makes its groups: the ids come after the delete, and they go.
+#[tokio::test]
+async fn groups_made_as_their_profile_is_deleted_are_deleted() {
+    let (c, e1, _e2) = setup(json!({})).await;
+    post_read(&c, &e1, &read("r1", Timestamp::now(), true, true, "Emma")).await;
+    check(&c).await;
+    let making: Vec<(String, Value)> = asked(&c, &e1)
+        .await
+        .into_iter()
+        .filter(|(_, o)| o["create_group"]["name"].as_str().unwrap().ends_with(":kids"))
+        .collect();
+    assert_eq!(making.len(), 3, "{making:?}");
+    let (st, v) = send_ui(&c, Method::DELETE, "/profiles/kids", None).await;
+    assert!(st.is_success(), "{v}");
+
+    let at = Timestamp::now().as_second() - 2;
+    let mut done = serde_json::Map::new();
+    let mut shown = read("r2", Timestamp::now(), true, true, "Emma");
+    for (n, (id, o)) in making.iter().enumerate() {
+        let (object, made) = (format!("new-{n}"), &o["create_group"]);
+        done.insert(
+            id.clone(),
+            json!({"state": "verified", "at": at, "created": object}),
+        );
+        let list = if made["kind"] == "device_tag" {
+            "tags"
+        } else {
+            "groups"
+        };
+        let l = shown["site"][list].as_array_mut().unwrap();
+        l.push(json!({"id": object, "name": made["name"], "members": []}));
+    }
+    let mut hi = hello("b1");
+    hi["applied"] = json!({"controller_writes": done});
+    let (_ws, _) = e1.session(hi).await;
+    let (st, v) = post_read(&c, &e1, &shown).await;
+    assert_eq!((st, &v["stored"]), (StatusCode::OK, &json!(true)), "{v}");
+    check(&c).await;
+    let mut gone: Vec<String> = asked(&c, &e1)
+        .await
+        .iter()
+        .filter_map(|(_, o)| o["delete_group"]["id"].as_str().map(str::to_owned))
+        .collect();
+    gone.sort();
+    assert_eq!(gone, ["g-kids", "new-0", "new-1", "new-2"]);
+}
+
 /// Every profile gets its groups and tags without being asked for, each once; a deleted profile's
 /// are deleted by their ids, and one made again keeps them.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
