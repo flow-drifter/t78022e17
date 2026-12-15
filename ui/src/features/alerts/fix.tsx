@@ -170,7 +170,7 @@ const FIX: Record<string, (a: Alert, d: Details) => Fix> = {
 
   trust_store_certificate_expiring: certificate,
   trust_store_certificate_expired: certificate,
-  ui_auth_failures: () => ({ how: "If it was not you, change the password and limit which addresses can reach this page. The address is below, as core recorded it.", places: [settings("Change the password", "password"), settings("Limit access", "web")] }),
+  ui_auth_failures: () => ({ how: "If it was not you, change the password, and limit in your firewall which addresses can reach this page. The address that tried is below, as core recorded it.", places: [settings("Change the password", "password")] }),
   core_disk_low: () => ({ how: "Free space on core's disk, or keep recorded data for a shorter time.", places: [settings("Change how long data is kept", "retention"), STATUS] }),
   alert_evidence_full: () => ({ how: "Delete alerts you no longer need: their evidence goes with them. Or let evidence take more room.", places: [{ label: "Open resolved alerts", to: "/alerts", search: { state: "resolved" } }, settings("Change the evidence limit", "alerts")] }),
 
