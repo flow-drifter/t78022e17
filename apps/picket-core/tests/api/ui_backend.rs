@@ -488,7 +488,9 @@ async fn a_change_reports_an_edge_it_cannot_render_for_as_blocked() {
 /// way; the device list filters and pages.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn protection_says_why_and_reach_counts_by_way() {
+    const TABLET: &str = "02:00:00:00:00:10";
     let s = common::logs::Setup::new(None).await;
+    common::unifi::list_clients(&s.c, &[(&s.edge, &[("c-tablet", TABLET)])]).await;
     let now = jiff::Timestamp::now() - jiff::SignedDuration::from_secs(60);
     let mut a = s.block("b1", 1, now, "ads.example", "ads.example");
     a["selected"] = json!("group_profile");
@@ -497,12 +499,15 @@ async fn protection_says_why_and_reach_counts_by_way() {
     let mut guest = s.q("b1", 3, now, "news.example", "allow", Value::Null);
     (guest["profile"], guest["selected"], guest["listener"]) =
         (json!("p2"), json!("named_network"), json!("doh-guest"));
-    let old = s.q("b1", 4, now, "old.example", "allow", Value::Null);
+    let mut old = s.q("b1", 4, now, "old.example", "allow", Value::Null);
     let mut phone = s.q("b1", 5, now, "news.example", "allow", Value::Null);
     (phone["device"], phone["source_addr"], phone["selected"]) =
         (json!(null), json!("192.0.2.77"), json!("network_profile"));
+    for r in [&mut a, &mut b, &mut guest, &mut old] {
+        r["device"] = json!(TABLET);
+    }
     s.post(vec![a, b, guest, old, phone]).await;
-    let (st, p) = get(&s.c, "/devices/tablet/protection?window=1h").await;
+    let (st, p) = get(&s.c, "/devices/c-tablet/protection?window=1h").await;
     assert_eq!(st, StatusCode::OK, "{p}");
     let rows = p["observed"].as_array().unwrap();
     let find = |profile: &str, sel: Value| {
@@ -540,7 +545,7 @@ async fn protection_says_why_and_reach_counts_by_way() {
         .iter()
         .map(|x| x["key"].as_str().unwrap())
         .collect();
-    assert_eq!(keys, vec!["tablet"], "{d}");
+    assert_eq!(keys, vec![TABLET], "{d}");
     assert_eq!(d["items"][0]["blocked"], 1);
     let (_, d) = get(&s.c, "/devices?limit=1").await;
     assert_eq!(

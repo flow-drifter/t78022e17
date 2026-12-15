@@ -2030,3 +2030,33 @@ async fn a_policy_is_turned_off_whatever_became_of_its_network() {
             .is_empty()
     );
 }
+
+/// A MAC the controller lists both as a client and as a UniFi device is found by either ID, and the
+/// next complete read's IDs replace the last one's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn known_devices_follow_the_snapshot_in_force() {
+    const GATEWAY: &str = "dd:00:00:00:00:01";
+    let (c, e1, _e2) = setup(json!({})).await;
+    let mac_of = async |id: &str| {
+        let (st, v) = get(&c, &format!("/devices/{id}")).await;
+        (st == StatusCode::OK).then(|| v["mac"].as_str().unwrap().to_owned())
+    };
+    assert_eq!(mac_of("c-1").await, None, "no read yet");
+    let at = c.state.clock.now() - jiff::SignedDuration::from_secs(30);
+    let mut first = read("known-1", at, true, true, "Tablet");
+    let client = json!({"id": "c-gateway", "mac": GATEWAY, "active": true});
+    first["site"]["clients"].as_array_mut().unwrap().push(client);
+    let (st, v) = post_read(&c, &e1, &first).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    assert_eq!(mac_of("c-1").await.as_deref(), Some(MAC1));
+    for id in ["c-gateway", "d-1"] {
+        assert_eq!(mac_of(id).await.as_deref(), Some(GATEWAY), "{id}");
+    }
+    let later = at + jiff::SignedDuration::from_secs(10);
+    let mut second = read("known-2", later, true, true, "Tablet");
+    second["site"]["clients"][0]["id"] = json!("c-again");
+    let (st, v) = post_read(&c, &e1, &second).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    assert_eq!(mac_of("c-again").await.as_deref(), Some(MAC1));
+    assert_eq!((mac_of("c-1").await, mac_of("c-gateway").await), (None, None));
+}

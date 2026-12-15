@@ -12,6 +12,7 @@ use crate::common;
 use base64::Engine;
 use common::bundles::{build, get, manual_feed, put_entity, save, ui, wait};
 use common::logs::{Setup, answer_record, answer_wire, run_retention, short, ts};
+use common::unifi::list_clients;
 use jiff::Timestamp;
 use reqwest::Method;
 use serde_json::{Value, json};
@@ -342,9 +343,12 @@ async fn trial_bundles_would_block() {
         "allow",
         json!({"step": 2, "bundle": "allow-common", "key": "w.trial.example", "kind": "exact", "stage": "query"}),
     );
+    const PHONE: &str = "02:00:00:00:00:20";
+    let mut first = s.q("b-t", 1, now, "trial.example", "allow", Value::Null);
+    first["device"] = json!(PHONE);
     let config_before = s.config.clone();
     s.post(vec![
-        s.q("b-t", 1, now, "trial.example", "allow", Value::Null),
+        first,
         cname,
         addr,
         s.q("b-t", 4, now, "ok.trial.example", "allow", Value::Null),
@@ -429,6 +433,7 @@ async fn trial_bundles_would_block() {
         config_before
     );
     // The trial view.
+    list_clients(&s.c, &[(&s.edge, &[("c-phone", PHONE)])]).await;
     let (st, v) = get(&s.c, "/trial-results?profile=p1&bundle=trial-b&window=1h").await;
     assert_eq!(st, 200, "{v}");
     assert_eq!(v["total"], 3);
@@ -439,14 +444,26 @@ async fn trial_bundles_would_block() {
             .iter()
             .any(|n| n["name"] == "chain.example" && n["stage"] == "cname")
     );
-    assert_eq!(v["devices"][0]["key"], "tablet");
+    assert_eq!(
+        v["devices"],
+        json!([{"key": "tablet", "count": 2}, {"key": PHONE, "id": "c-phone", "count": 1}])
+    );
+    let (_, one) = get(
+        &s.c,
+        "/trial-results?profile=p1&bundle=trial-b&window=1h&device=c-phone",
+    )
+    .await;
+    assert_eq!(
+        (&one["total"], &one["names"][0]["name"]),
+        (&json!(1), &json!("trial.example"))
+    );
     assert_eq!(v["limits"].as_array().unwrap().len(), 3);
     // #128: every count is whole here, and the coverage is the profile's query log.
     assert_eq!(v["complete"], true, "{v}");
     assert_eq!(v["partial"], json!([]));
     assert_eq!(
         (v["names_total"].as_i64(), v["devices_total"].as_i64()),
-        (Some(3), Some(1))
+        (Some(3), Some(2))
     );
     assert_eq!(v["unattributed"], 0);
     assert_eq!(v["coverage"]["query_log"], "all");
@@ -582,7 +599,10 @@ async fn retro_match_raises_category_answered_for_the_enforcing_profile() {
 /// mid-analysis loses nothing and stores nothing twice.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn query_log_api_and_restart() {
+    const TABLET: &str = "02:00:00:00:00:10";
+    const PHONE: &str = "02:00:00:00:00:20";
     let s = Setup::new(None).await;
+    list_clients(&s.c, &[(&s.edge, &[("c-tablet", TABLET), ("c-phone", PHONE)])]).await;
     let now = Timestamp::now() - jiff::SignedDuration::from_secs(60);
     let mut lines = Vec::new();
     for i in 0..7u64 {
@@ -593,6 +613,7 @@ async fn query_log_api_and_restart() {
             "ads.example",
             "ads.example",
         ));
+        lines[i as usize]["device"] = json!(TABLET);
     }
     let mut other = s.q("b-q", 20, now, "news.example", "allow", Value::Null);
     let trace = json!({"truncated": false, "spans": [
@@ -602,7 +623,7 @@ async fn query_log_api_and_restart() {
     other["us"] = json!({"total":15,"filter":1,"trace":trace});
     // An invalid optional trace must leave its query usable.
     lines[0]["us"] = json!({"total":4,"trace":trace});
-    other["device"] = json!("phone");
+    other["device"] = json!(PHONE);
     other["source_addr"] = json!("192.0.2.20");
     lines.push(other);
     s.post(lines).await;
@@ -633,7 +654,7 @@ async fn query_log_api_and_restart() {
         })
         .collect();
     assert_eq!(seqs, vec![7, 6, 5, 4, 3, 2, 1], "newest first, each once");
-    let (_, v) = get(&s.c, "/logs?qname=example&match=substring&device=phone").await;
+    let (_, v) = get(&s.c, "/logs?qname=example&match=substring&device=c-phone").await;
     assert_eq!(v["items"].as_array().unwrap().len(), 1);
     let row = &v["items"][0];
     assert_eq!(row["us"], json!({"total":15,"filter":1}));
@@ -682,7 +703,7 @@ async fn query_log_api_and_restart() {
     assert_eq!(st, 200, "{t}");
     assert_eq!(t["items"][0], json!({"key": "ads.example", "count": 7}));
     let (_, t) = get(&s.c, "/top?kind=clients&window=1h&limit=1").await;
-    assert_eq!(t["items"], json!([{"key": "tablet", "count": 7}]));
+    assert_eq!(t["items"], json!([{"key": TABLET, "id": "c-tablet", "count": 7}]));
     let (_, t) = get(&s.c, "/top?kind=allowed&window=1h").await;
     assert_eq!(t["items"][0]["key"], "news.example");
     let (st, _) = get(&s.c, "/top?kind=blocked&window=72h").await;
@@ -697,8 +718,8 @@ async fn query_log_api_and_restart() {
         .iter()
         .map(|x| x["key"].as_str().unwrap())
         .collect();
-    assert!(keys.contains(&"tablet") && keys.contains(&"phone"), "{d}");
-    let (st, sum) = get(&s.c, "/query-summary?device=tablet&window=1h").await;
+    assert!(keys.contains(&TABLET) && keys.contains(&PHONE), "{d}");
+    let (st, sum) = get(&s.c, "/query-summary?device=c-tablet&window=1h").await;
     assert_eq!(st, 200, "{sum}");
     assert_eq!(sum["queries"], 7);
     assert_eq!(sum["blocked"], 7);
@@ -721,7 +742,7 @@ async fn query_log_api_and_restart() {
             .await
             .is_err()
     );
-    let key = picket_core::alerts::category_blocked_key("tablet", "ads.example");
+    let key = picket_core::alerts::category_blocked_key(TABLET, "ads.example");
     assert!(s.alert(&key).await.is_none(), "no effect before the commit");
     // The stopped core may keep its directory's lock while this process runs (see
     // `common::snapshot_dir`), so the restart runs on a snapshot taken after the stop.
@@ -1272,12 +1293,14 @@ async fn sync_lookup_blocks_raise_category_blocked_per_traffic_alerts_lookup_pro
         r["lookups"] = lookups;
         r
     };
+    const LISTED: &str = "02:00:00:00:00:01";
+    list_clients(&s.c, &[(&s.edge, &[("c-listed", LISTED)])]).await;
     let records = vec![
         // Unset: every security provider alerts (warning), a privacy one doesn't.
         rec(
             1,
             "p-unset",
-            "dev-1",
+            LISTED,
             "www.bad.example",
             json!([item("q-sec"), clean.clone()]),
         ),
@@ -1299,7 +1322,7 @@ async fn sync_lookup_blocks_raise_category_blocked_per_traffic_alerts_lookup_pro
 
     let key = |d: &str, n: &str| picket_core::alerts::category_blocked_key(d, n);
     let a = s
-        .alert(&key("dev-1", "www.bad.example"))
+        .alert(&key(LISTED, "www.bad.example"))
         .await
         .expect("unset traffic_alerts.lookup_providers: a security provider's Block alerts");
     assert_eq!(a["severity"], "warning", "{a}");
@@ -1333,7 +1356,14 @@ async fn sync_lookup_blocks_raise_category_blocked_per_traffic_alerts_lookup_pro
     .await;
     let (_, ev) = get(&s.c, &format!("/alerts/{id}/evidence")).await;
     assert_eq!(ev["items"][0]["qname"], "www.bad.example", "{ev}");
-    assert_eq!(ev["rule"]["device"], "dev-1", "{ev}");
+    assert_eq!(ev["rule"]["device"], LISTED, "{ev}");
+    // The alert and its copies keep the MAC; what is read names the device's ID beside it.
+    assert_eq!(ev["items"][0]["device"], LISTED, "{ev}");
+    assert_eq!(ev["items"][0]["device_id"], "c-listed", "{ev}");
+    let (_, copy) = get(&s.c, &format!("/alerts/{id}/evidence/{rid}")).await;
+    assert_eq!(copy["item"]["device_id"], "c-listed", "{copy}");
+    let (_, detail) = get(&s.c, &format!("/alerts/{id}")).await;
+    assert_eq!(detail["device_id"], "c-listed", "{detail}");
     assert_eq!(ev["rule"]["domain"], "bad.example", "{ev}");
 
     assert!(

@@ -534,6 +534,8 @@ pub struct TempAllowView {
     pub allow_id: String,
     pub source_addr: Option<String>,
     pub device: Option<String>,
+    /// The controller's ID of `device` now; null when none lists it.
+    pub device_id: Option<String>,
     /// `dns` or `ip`.
     pub kind: Option<String>,
     pub target: Option<String>,
@@ -700,6 +702,7 @@ async fn temp_allows(
                         allow_id: r.get(1)?,
                         source_addr: r.get(2)?,
                         device: r.get(3)?,
+                        device_id: None,
                         kind: r.get(4)?,
                         target: r.get(5)?,
                         created_at: r.get(6)?,
@@ -724,6 +727,10 @@ async fn temp_allows(
     let more = rows.len() > limit;
     let mut items = rows;
     items.truncate(limit);
+    let known = crate::unifi::known_devices(&s).await?;
+    for a in &mut items {
+        a.device_id = known.id(Some(&a.edge), a.device.as_deref());
+    }
     let next_cursor = more.then(|| {
         items.last().map(|v| {
             encode_cursor(&format!(

@@ -40,7 +40,7 @@ describe("links", () => {
   });
 
   it("finds the forms a link target is written in, and leaves other `to`s alone", () => {
-    expect(literalTargets(`<Link to="/queries" /> navigate({ to: "/devices/$deviceKey" }) <Link to={"/alerts"} />`)).toEqual(["/queries", "/devices/$deviceKey", "/alerts"]);
+    expect(literalTargets(`<Link to="/queries" /> navigate({ to: "/devices/$id" }) <Link to={"/alerts"} />`)).toEqual(["/queries", "/devices/$id", "/alerts"]);
     expect(literalTargets(`{ from: a, to: "2026-11-29T00:00:00Z" } to={target} to={\`/x/\${id}\`}`)).toEqual([]);
   });
 });
@@ -91,7 +91,7 @@ describe("the sidebar", () => {
   it("marks the item a page belongs to: its own, one beneath it, or one it owns", () => {
     expect(navItemFor("/")).toBe("/");
     expect(navItemFor("/queries")).toBe("/queries");
-    expect(navItemFor("/devices/02:aa:bb:cc:dd:01")).toBe("/client-devices");
+    expect(navItemFor("/devices/c-tablet")).toBe("/client-devices");
     expect(navItemFor("/new/profile")).toBe("/profiles");
     // A profile's devices are a page of the profile.
     expect(navItemFor("/profiles/p1/devices")).toBe("/profiles");

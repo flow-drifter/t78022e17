@@ -612,7 +612,7 @@ describe("the temporary allows page", () => {
     const confirm = await screen.findByRole("alertdialog", { name: "Revoke the allow for ads.example?" }, T);
     expect(confirm).toHaveTextContent(/is blocked again for this device as soon as the edge .* applies the revoke/);
     expect(confirm).toHaveTextContent(/An edge that is offline applies it\s+when it reconnects; until then the allow stays in force and shows as Revoke requested/);
-    expect(within(confirm).getByRole("link", { name: /tablet/ })).toHaveAttribute("href", "/devices/tablet");
+    expect(within(confirm).getByRole("link", { name: /tablet/ })).toHaveAttribute("href", "/devices/c-tablet");
     // Nothing is sent until the reader confirms.
     expect(mutations(calls)).toHaveLength(0);
     await user.click(within(confirm).getByRole("button", { name: "Revoke" }));
@@ -666,21 +666,21 @@ describe("the temporary allows page", () => {
     for (const c of gets(calls, "/temp-allows")) expect(c.query.get("edge")).toBe(one.edge);
   });
 
-  it("links an allow's device to its page and to its queries for the allowed name; an address-only device by its key too", async () => {
-    const byAddress = { ...one, allow_id: "a-2", device: null, source_addr: "192.0.2.77", target: "cdn.example" };
+  it("links an allow's device to its page and to its queries for the allowed name; an address-only device to its address's queries", async () => {
+    const byAddress = { ...one, allow_id: "a-2", device: null, device_id: null, source_addr: "192.0.2.77", target: "cdn.example" };
     mockApi([{ method: "GET", path: "/temp-allows", body: (c: Call) => (c.query.get("state") === "active" ? { items: [one, byAddress], next_cursor: null } : { items: [], next_cursor: null }) }]);
     renderApp("/temporary-allows");
     const active = await screen.findByRole("table", { name: "Active temporary allows" }, T);
     const rows = within(active).getAllByRole("row").slice(1);
-    expect(within(rows[0]!).getByRole("link", { name: "tablet" })).toHaveAttribute("href", "/devices/tablet");
+    expect(within(rows[0]!).getByRole("link", { name: "tablet" })).toHaveAttribute("href", "/devices/c-tablet");
     const named = within(rows[0]!).getByRole("link", { name: "Its queries for this name and below" }).getAttribute("href")!;
-    expect(named).toContain("device=tablet");
+    expect(named).toContain("device=c-tablet");
     expect(named).toContain("name=ads.example");
     expect(within(rows[1]!).getByText("Known by its source address")).toBeInTheDocument();
-    // The address is the device's key: core's device filter matches it (A-60).
-    const address = within(rows[1]!).getByRole("link", { name: "Its queries for this name and below" }).getAttribute("href")!;
-    expect(address).toContain("device=192.0.2.77");
-    expect(address).not.toContain("source=");
+    expect(within(rows[1]!).queryByRole("link", { name: "192.0.2.77" })).toBeNull();
+    const address = within(rows[1]!).getByRole("link", { name: "Its queries for this name and below (by its address)" }).getAttribute("href")!;
+    expect(address).toContain("source=192.0.2.77");
+    expect(address).not.toContain("device=");
     // Nothing in force is said as that, not as an empty table.
     expect(screen.getByText("No temporary allow ended recently.")).toBeInTheDocument();
   });

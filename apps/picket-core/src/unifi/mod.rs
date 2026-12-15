@@ -257,6 +257,8 @@ pub struct Runtime {
     /// Per edge, the assignment and read last kept ([`keep_issued`]): a render that issues the
     /// same writes nothing.
     kept: std::sync::Mutex<BTreeMap<String, (String, String)>>,
+    /// The last [`known_devices`].
+    known: std::sync::Mutex<Arc<KnownDevices>>,
 }
 
 impl Runtime {
@@ -627,6 +629,95 @@ pub async fn inputs(state: &AppState) -> CoreResult<Inputs> {
         nat_rules: rows.nat_rules,
         approvals: rows.approvals,
     })
+}
+
+/// A client or UniFi device an edge's controller lists with an ID.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, JsonSchema)]
+pub struct KnownDevice {
+    /// The controller's ID of it: what device pages and filters take.
+    pub id: String,
+    /// The edge whose controller lists it.
+    pub edge: String,
+    pub mac: String,
+    /// The controller's name for it, else a client's hostname.
+    pub name: Option<String>,
+}
+
+/// The clients and devices the edges' snapshots list with an ID now. Pages address a device by its
+/// ID, and everything core stores names it by its MAC: this goes from one to the other.
+#[derive(Debug, Default)]
+pub struct KnownDevices {
+    /// The read each edge's snapshot is, by edge.
+    reads: BTreeMap<String, String>,
+    list: Vec<KnownDevice>,
+    /// (MAC, edge) → ID. A UniFi device's own ID, where the controller also keeps a client record
+    /// of its MAC: either finds it.
+    ids: BTreeMap<(String, String), String>,
+}
+
+impl KnownDevices {
+    fn of(snapshots: &BTreeMap<String, Snapshot>) -> Self {
+        let mut known = Self::default();
+        for (edge, snapshot) in snapshots {
+            known.reads.insert(edge.clone(), snapshot.read_id.clone());
+            let inv = &snapshot.inventory;
+            let clients = inv
+                .clients
+                .iter()
+                .map(|c| (&c.id, &c.mac, c.name.as_ref().or(c.hostname.as_ref())));
+            let devices = inv.devices.iter().map(|d| (&d.id, &d.mac, Some(&d.name)));
+            for (id, mac, name) in clients.chain(devices) {
+                let Some(id) = id else { continue };
+                known.ids.insert((mac.clone(), edge.clone()), id.clone());
+                known.list.push(KnownDevice {
+                    id: id.clone(),
+                    edge: edge.clone(),
+                    mac: mac.clone(),
+                    name: name.filter(|n| !n.is_empty()).cloned(),
+                });
+            }
+        }
+        known
+    }
+
+    pub fn list(&self) -> &[KnownDevice] {
+        &self.list
+    }
+
+    /// The MAC of the device with this ID.
+    pub fn mac(&self, id: &str) -> Option<&str> {
+        self.list.iter().find(|d| d.id == id).map(|d| d.mac.as_str())
+    }
+
+    /// The ID of the device with this MAC: `edge`'s controller's, else any other's that lists it.
+    /// `None` for an address, or a MAC no controller lists with an ID.
+    pub fn id(&self, edge: Option<&str>, mac: Option<&str>) -> Option<String> {
+        let mac = mac?;
+        edge.and_then(|e| self.ids.get(&(mac.to_owned(), e.to_owned())))
+            .or_else(|| {
+                let ((m, _), id) = self.ids.range((mac.to_owned(), String::new())..).next()?;
+                (m == mac).then_some(id)
+            })
+            .cloned()
+    }
+}
+
+/// The [`KnownDevices`] of the snapshots in force, worked out again only when one is replaced.
+pub async fn known_devices(state: &AppState) -> CoreResult<Arc<KnownDevices>> {
+    let reads = state
+        .db
+        .read(|c| store::snapshot_reads(c).map_err(crate::error::CoreError::from))
+        .await?;
+    if let Ok(k) = state.unifi.known.lock()
+        && k.reads == reads
+    {
+        return Ok(k.clone());
+    }
+    let known = Arc::new(KnownDevices::of(&inputs(state).await?.snapshots));
+    if let Ok(mut k) = state.unifi.known.lock() {
+        *k = known.clone();
+    }
+    Ok(known)
 }
 
 /// The edge's render inputs from the integration: its lease and assignment, and its controller.

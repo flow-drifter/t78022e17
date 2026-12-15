@@ -187,19 +187,47 @@ describe("the list (GET logs)", () => {
     expect(router.state.location.search).toMatchObject({ range: "6h", name: "ads.example" });
   });
 
-  it("searches a device keyed by its address by its key, says what the list then holds, and offers every query from the address", async () => {
-    const { calls } = mockApi();
-    renderApp("/queries?device=192.0.2.10");
+  it("filters by a device picked by its name or MAC, with the controller's ID in the URL", async () => {
+    const user = userEvent.setup();
+    const { calls } = mockApi([
+      {
+        method: "GET",
+        path: "/unifi/known-devices",
+        body: [
+          { id: "c-tv", edge: "e1", mac: "02:00:00:00:00:21", name: "Living room TV" },
+          { id: "c-tablet", edge: "e1", mac: "02:00:00:00:00:22", name: "Emma's tablet" },
+          { id: "c-plain", edge: "e1", mac: "02:00:00:00:00:23", name: null },
+        ],
+      },
+    ]);
+    const { router } = renderApp("/queries");
     await screen.findByRole("table", { name: "Queries" }, T);
-    // Core's device filter matches the key `/devices` lists, an address key included (A-60).
-    const q = gets(calls, "/logs")[0]!.query;
-    expect(q.get("device")).toBe("192.0.2.10");
-    expect(q.get("client")).toBeNull();
-    const note = screen.getByText(/Queries of the device known by its address/);
-    expect(note).toHaveTextContent("Queries of the device known by its address 192.0.2.10: the ones the edges attributed to no named device. All queries from this address also shows those of a named device that used it.");
-    const all = new URL(within(note).getByRole("link", { name: "All queries from this address" }).getAttribute("href")!, "http://x");
-    expect(all.searchParams.get("source")).toBe("192.0.2.10");
-    expect(all.searchParams.has("device")).toBe(false);
+    await user.click(screen.getByText(/More filters/));
+    const box = screen.getByRole("combobox", { name: "Device" });
+    await user.type(box, "00:23");
+    await waitFor(() => expect(screen.getAllByRole("option")).toHaveLength(1), T);
+    expect(screen.getByRole("option")).toHaveTextContent("02:00:00:00:00:23");
+    await user.clear(box);
+    await user.type(box, "emma");
+    await user.click(await screen.findByRole("option", { name: /Emma's tablet/ }, T));
+    await user.click(screen.getByRole("button", { name: /Search/ }));
+    await waitFor(() => expect(gets(calls, "/logs").some((c) => c.query.get("device") === "c-tablet")).toBe(true), T);
+    expect(router.state.location.search).toMatchObject({ device: "c-tablet" });
+    expect(screen.getByRole("combobox", { name: "Device" })).toHaveValue("Emma's tablet");
+    // Cleared, the list is every device's again.
+    await user.click(screen.getByRole("button", { name: "Any device" }));
+    await user.click(screen.getByRole("button", { name: /Search/ }));
+    await waitFor(() => expect(router.state.location.search.device).toBeUndefined(), T);
+  });
+
+  it("keeps an ID no controller lists visible, with core's reason for refusing it", async () => {
+    mockApi([
+      { method: "GET", path: "/unifi/known-devices", body: [] },
+      { method: "GET", path: "/logs", status: 400, body: { error: { code: "bad_request", message: "device: no edge's UniFi controller lists a device with this ID" } } },
+    ]);
+    renderApp("/queries?device=gone");
+    expect(await screen.findByText(/no edge's UniFi controller lists a device with this ID/, undefined, T)).toBeInTheDocument();
+    await waitFor(() => expect(screen.getByRole("combobox", { name: "Device" })).toHaveValue("gone (not found)"), T);
   });
 
   it("a source address is sent as the source: every query from it, a named device's included", async () => {
@@ -209,34 +237,6 @@ describe("the list (GET logs)", () => {
     expect(gets(calls, "/logs")[0]!.query.get("source_addr")).toBe("192.0.2.10");
     expect(gets(calls, "/logs")[0]!.query.get("device")).toBeNull();
     expect(screen.getByText(/All queries from the address/)).toHaveTextContent("All queries from the address 192.0.2.10, including any attributed to a named device.");
-  });
-
-  it("a source address and a device keyed by another address match no record: core is asked with both, and the page says why its list is empty", async () => {
-    // Core's answer to the two filters together: no record has both.
-    const { calls, fetchMock } = mockApi([{ method: "GET", path: "/logs", body: { items: [], next_cursor: null } }]);
-    const first = renderApp("/queries?device=192.0.2.10&source=192.0.2.99");
-    expect(await screen.findByText("No records match.", undefined, T)).toBeInTheDocument();
-    expect(screen.getByText(/The filters name two source addresses/)).toHaveTextContent("The filters name two source addresses: 192.0.2.99 as the source address, and the device 192.0.2.10, which is known by its address.");
-    expect(screen.queryByText(/All queries from the address/)).toBeNull();
-    expect(Object.fromEntries(gets(calls, "/logs")[0]!.query)).toMatchObject({ device: "192.0.2.10", source_addr: "192.0.2.99" });
-    first.unmount();
-    fetchMock.mockClear();
-    // The same address twice names one address: no such note.
-    const again = mockApi();
-    renderApp("/queries?device=192.0.2.10&source=192.0.2.10");
-    await screen.findByRole("table", { name: "Queries" }, T);
-    await waitFor(() => expect(gets(again.calls, "/logs").length).toBeGreaterThan(0), T);
-    expect(Object.fromEntries(gets(again.calls, "/logs")[0]!.query)).toMatchObject({ device: "192.0.2.10", source_addr: "192.0.2.10" });
-    expect(screen.queryByText(/The filters name two source addresses/)).toBeNull();
-  });
-
-  it("a named device or a MAC is searched as the device, with no note about addresses", async () => {
-    const { calls } = mockApi();
-    renderApp("/queries?device=tablet");
-    await screen.findByRole("table", { name: "Queries" }, T);
-    expect(gets(calls, "/logs")[0]!.query.get("device")).toBe("tablet");
-    expect(gets(calls, "/logs")[0]!.query.get("source_addr")).toBeNull();
-    expect(screen.queryByText(/All queries from the address/)).toBeNull();
   });
 
   it("says why nothing is listed: no match with filters, nothing logged without", async () => {
@@ -972,7 +972,7 @@ describe("a record (GET logs/{id})", () => {
     const at = within(sheet).getByRole("heading", { name: "At the time" }).closest("section") as HTMLElement;
     expect(within(at).getByRole("link", { name: "Bundle: b1" })).toHaveAttribute("href", "/bundles/b1");
     expect(within(at).getByRole("link", { name: "Profile: p1" })).toHaveAttribute("href", "/profiles/p1");
-    expect(within(at).getByRole("link", { name: "Device: tablet" })).toHaveAttribute("href", "/devices/tablet");
+    expect(within(at).getByRole("link", { name: "Device: tablet" })).toHaveAttribute("href", "/devices/c-tablet");
     expect(within(at).getByText("step 3 · b1 · subs")).toBeInTheDocument();
     // The actions on the name, and how a temporary allow is made.
     expect(within(sheet).getByRole("button", { name: /Allow permanently/ })).toBeEnabled();

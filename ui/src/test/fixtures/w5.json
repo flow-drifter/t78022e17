@@ -1572,7 +1572,8 @@
     "complete": false,
     "profile_changed": null
    }
-  }
+  },
+  "device_id": "c-tablet"
  },
  "/logs/{seq 3}": {
   "id": "MjAyNi0xMS0yNVQwMQllLTVmZTlmYmU0CWItY2FwCTM",
@@ -1677,7 +1678,8 @@
     "complete": false,
     "profile_changed": null
    }
-  }
+  },
+  "device_id": "c-tablet"
  },
  "/logs/{seq 4}": {
   "id": "MjAyNi0xMS0yNVQwMQllLTVmZTlmYmU0CWItY2FwCTQ",
@@ -1778,7 +1780,8 @@
     "complete": false,
     "profile_changed": null
    }
-  }
+  },
+  "device_id": "c-tablet"
  },
  "/logs/{seq 5}": {
   "id": "MjAyNi0xMS0yNVQwMQllLTVmZTlmYmU0CWItY2FwCTU",
@@ -1885,7 +1888,8 @@
     "complete": false,
     "profile_changed": null
    }
-  }
+  },
+  "device_id": "c-tablet"
  },
  "/logs/{seq 6}": {
   "id": "MjAyNi0xMS0yNVQwMQllLTVmZTlmYmU0CWItY2FwCTY",
@@ -1998,7 +2002,8 @@
     "complete": false,
     "profile_changed": null
    }
-  }
+  },
+  "device_id": "c-tablet"
  },
  "/logs/{seq 9}": {
   "id": "MjAyNi0xMS0yNVQwMQllLTVmZTlmYmU0CWItY2FwCTk",
@@ -2097,7 +2102,8 @@
     "complete": false,
     "profile_changed": null
    }
-  }
+  },
+  "device_id": "c-tablet"
  },
  "record ids": {
   "2": "MjAyNi0xMS0yNVQwMQllLTVmZTlmYmU0CWItY2FwCTI",
@@ -2149,6 +2155,7 @@
   "items": [
    {
     "key": "tablet",
+    "id": "c-tablet",
     "count": 6
    },
    {
@@ -2161,6 +2168,7 @@
   "items": [
    {
     "key": "phone",
+    "id": "c-phone",
     "mac": null,
     "macs": [],
     "addresses": [
@@ -2174,6 +2182,7 @@
    },
    {
     "key": "laptop",
+    "id": "c-laptop",
     "mac": null,
     "macs": [],
     "addresses": [
@@ -2187,6 +2196,7 @@
    },
    {
     "key": "02:aa:bb:cc:dd:02",
+    "id": "c-02",
     "mac": "02:aa:bb:cc:dd:02",
     "macs": [
      "02:aa:bb:cc:dd:02"
@@ -2202,6 +2212,7 @@
    },
    {
     "key": "tablet",
+    "id": "c-tablet",
     "mac": "02:11:22:33:44:55",
     "macs": [
      "02:11:22:33:44:55"
@@ -2217,6 +2228,7 @@
    },
    {
     "key": "02:aa:bb:cc:dd:01",
+    "id": "c-01",
     "mac": "02:aa:bb:cc:dd:01",
     "macs": [
      "02:aa:bb:cc:dd:01"
@@ -2232,6 +2244,7 @@
    },
    {
     "key": "192.0.2.11",
+    "id": null,
     "mac": null,
     "macs": [
      "02:aa:bb:cc:dd:02"
@@ -7078,21 +7091,25 @@
   "devices": [
    {
     "key": "tablet",
+    "id": "c-tablet",
     "queries": 8,
     "blocked": 4
    },
    {
     "key": "192.0.2.11",
+    "id": null,
     "queries": 2,
     "blocked": 1
    },
    {
     "key": "02:aa:bb:cc:dd:01",
+    "id": "c-01",
     "queries": 1,
     "blocked": 0
    },
    {
     "key": "02:aa:bb:cc:dd:02",
+    "id": "c-02",
     "queries": 1,
     "blocked": 0
    }
@@ -7133,6 +7150,7 @@
    },
    {
     "key": "tablet",
+    "id": "c-tablet",
     "count": 1
    }
   ],
@@ -7149,6 +7167,7 @@
     "allow_id": "a-2",
     "source_addr": "192.0.2.11",
     "device": null,
+    "device_id": null,
     "kind": "ip",
     "target": "198.51.100.7",
     "created_at": "2026-11-25T01:18:17.278000Z",
@@ -7164,6 +7183,7 @@
     "allow_id": "a-1",
     "source_addr": "192.0.2.10",
     "device": "tablet",
+    "device_id": "c-tablet",
     "kind": "dns",
     "target": "ads.example",
     "created_at": "2026-11-25T01:18:16.278000Z",
@@ -7184,6 +7204,7 @@
     "allow_id": "a-1",
     "source_addr": "192.0.2.10",
     "device": "tablet",
+    "device_id": "c-tablet",
     "kind": "dns",
     "target": "ads.example",
     "created_at": "2026-11-25T01:18:16.278000Z",
@@ -7204,6 +7225,7 @@
     "allow_id": "a-2",
     "source_addr": "192.0.2.11",
     "device": null,
+    "device_id": null,
     "kind": "ip",
     "target": "198.51.100.7",
     "created_at": "2026-11-25T01:18:17.278000Z",
@@ -7224,6 +7246,7 @@
     "allow_id": "a-2",
     "source_addr": "192.0.2.11",
     "device": null,
+    "device_id": null,
     "kind": "ip",
     "target": "198.51.100.7",
     "created_at": "2026-11-25T01:18:17.278000Z",
@@ -7461,7 +7484,8 @@
      "record": "MjAyNi0xMS0yNVQwMQllLTVmZTlmYmU0CWItY2FwCTI"
     }
    }
-  ]
+  ],
+  "device_id": "c-tablet"
  },
  "/alerts/{category_blocked}/evidence": {
   "items": [
@@ -7517,7 +7541,8 @@
      },
      "config": "71e0e5d28b4ca83b"
     },
-    "wire_check": null
+    "wire_check": null,
+    "device_id": "c-tablet"
    }
   ],
   "next_cursor": null,
@@ -7583,7 +7608,8 @@
      "release": "unknown"
     }
    }
-  ]
+  ],
+  "device_id": null
  },
  "/alerts/{wire_mismatch}/evidence": {
   "items": [],
@@ -7704,7 +7730,8 @@
      "warning": "cross_feed_cancellation"
     }
    }
-  ]
+  ],
+  "device_id": null
  },
  "/alerts/{bundle_guardrail}/evidence": {
   "items": [],
@@ -7827,7 +7854,8 @@
      "record": "MjAyNi0xMS0yNVQwMQllLWFmYzg3MjMxCWItY2FwMgkx"
     }
    }
-  ]
+  ],
+  "device_id": "c-tablet"
  },
  "/alerts/{paged}/evidence": {
   "items": [
@@ -7883,7 +7911,8 @@
      },
      "config": "9485d08356aa8554"
     },
-    "wire_check": null
+    "wire_check": null,
+    "device_id": "c-tablet"
    },
    {
     "age_s": null,
@@ -7937,7 +7966,8 @@
      },
      "config": "71e0e5d28b4ca83b"
     },
-    "wire_check": null
+    "wire_check": null,
+    "device_id": "c-tablet"
    },
    {
     "age_s": null,
@@ -7991,7 +8021,8 @@
      },
      "config": "71e0e5d28b4ca83b"
     },
-    "wire_check": null
+    "wire_check": null,
+    "device_id": "c-tablet"
    },
    {
     "age_s": null,
@@ -8045,7 +8076,8 @@
      },
      "config": "71e0e5d28b4ca83b"
     },
-    "wire_check": null
+    "wire_check": null,
+    "device_id": "c-tablet"
    }
   ],
   "next_cursor": null,
@@ -8121,7 +8153,8 @@
      },
      "config": "9485d08356aa8554"
     },
-    "wire_check": null
+    "wire_check": null,
+    "device_id": "c-tablet"
    },
    {
     "age_s": null,
@@ -8175,7 +8208,8 @@
      },
      "config": "71e0e5d28b4ca83b"
     },
-    "wire_check": null
+    "wire_check": null,
+    "device_id": "c-tablet"
    }
   ],
   "next_cursor": "NA",
@@ -8251,7 +8285,8 @@
      },
      "config": "71e0e5d28b4ca83b"
     },
-    "wire_check": null
+    "wire_check": null,
+    "device_id": "c-tablet"
    },
    {
     "age_s": null,
@@ -8305,7 +8340,8 @@
      },
      "config": "71e0e5d28b4ca83b"
     },
-    "wire_check": null
+    "wire_check": null,
+    "device_id": "c-tablet"
    }
   ],
   "next_cursor": null,
@@ -8340,6 +8376,7 @@
     "allow_id": "a-1",
     "source_addr": "192.0.2.10",
     "device": "tablet",
+    "device_id": "c-tablet",
     "kind": "dns",
     "target": "ads.example",
     "created_at": "2026-11-25T01:18:16.278000Z",
@@ -8360,6 +8397,7 @@
     "allow_id": "a-2",
     "source_addr": "192.0.2.11",
     "device": null,
+    "device_id": null,
     "kind": "ip",
     "target": "198.51.100.7",
     "created_at": "2026-11-25T01:18:17.278000Z",
@@ -8375,6 +8413,7 @@
     "allow_id": "a-1",
     "source_addr": "192.0.2.10",
     "device": "tablet",
+    "device_id": "c-tablet",
     "kind": "dns",
     "target": "ads.example",
     "created_at": "2026-11-25T01:18:16.278000Z",
@@ -8399,6 +8438,7 @@
     "allow_id": "a-2",
     "source_addr": "192.0.2.11",
     "device": null,
+    "device_id": null,
     "kind": "ip",
     "target": "198.51.100.7",
     "created_at": "2026-11-25T01:18:17.278000Z",
@@ -8414,6 +8454,7 @@
     "allow_id": "a-1",
     "source_addr": "192.0.2.10",
     "device": "tablet",
+    "device_id": "c-tablet",
     "kind": "dns",
     "target": "ads.example",
     "created_at": "2026-11-25T01:18:16.278000Z",
@@ -10860,21 +10901,25 @@
   "devices": [
    {
     "key": "tablet",
+    "id": "c-tablet",
     "queries": 9,
     "blocked": 5
    },
    {
     "key": "192.0.2.11",
+    "id": null,
     "queries": 2,
     "blocked": 1
    },
    {
     "key": "02:aa:bb:cc:dd:01",
+    "id": "c-01",
     "queries": 1,
     "blocked": 0
    },
    {
     "key": "02:aa:bb:cc:dd:02",
+    "id": "c-02",
     "queries": 1,
     "blocked": 0
    }
@@ -14592,7 +14637,8 @@
      "record": "MjAyNi0xMS0yNVQwMQllLTVmZTlmYmU0CWItY2FwCTE4"
     }
    }
-  ]
+  ],
+  "device_id": "c-tablet"
  },
  "/alerts/{lookup block}/evidence": {
   "items": [
@@ -14663,7 +14709,8 @@
      },
      "config": "71e0e5d28b4ca83b"
     },
-    "wire_check": null
+    "wire_check": null,
+    "device_id": "c-tablet"
    }
   ],
   "next_cursor": null,
@@ -14787,7 +14834,8 @@
     "complete": false,
     "profile_changed": null
    }
-  }
+  },
+  "device_id": "c-tablet"
  },
  "DELETE /alerts (burst)": {
   "deleted": 100

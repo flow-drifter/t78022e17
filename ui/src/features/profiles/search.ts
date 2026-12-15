@@ -18,7 +18,7 @@ export function parseNewProfileSearch(s: Record<string, unknown>): NewProfileSea
   return { from: str(s.from, 128) };
 }
 
-/** A trial's results: the range and edge every investigation page shares, and the device the reader came from. */
+/** A trial's results: the range and edge every investigation page shares, and the device the reader came from, by the controller's ID of it. */
 export interface TrialSearch extends InvestigationSearch {
   device?: string;
 }

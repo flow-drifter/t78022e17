@@ -1,10 +1,10 @@
 import { QueryPreview } from "@/features/preview/query-preview";
 import { Link, useParams } from "@tanstack/react-router";
 import { useQuery } from "@tanstack/react-query";
-import { LoadingState, RefetchError } from "@/components/patterns/states";
+import { ErrorState, LoadingState, RefetchError } from "@/components/patterns/states";
 import { SafeText } from "@/components/patterns/text";
 import { AttentionCallout } from "@/components/patterns/attention";
-import { Explain, Facts, PageHeader, Panel } from "@/components/patterns/page";
+import { Empty, Explain, Facts, PageHeader, Panel, type Crumb } from "@/components/patterns/page";
 import { PairBadge, PairBadges } from "@/components/patterns/pair-badge";
 import { ModeBadge } from "@/components/patterns/status";
 import { ApiError, NO_SUCH_ENDPOINT } from "@/api/errors";
@@ -15,7 +15,7 @@ import { assignmentReason } from "../unifi/reasons";
 import { LOOKUP_TIMING, QUERY_LOG, label } from "@/lib/terms";
 import type { components } from "@/api/schema";
 import { Activity } from "./activity";
-import { DeviceMacs, MacBadges, deviceLabel, normalizeMac } from "./mac";
+import { DeviceMacs, MacBadges, deviceLabel } from "./mac";
 
 /** What a profile does, in the terms an operator chose it for. */
 export function ProfileSummary({ profile }: Readonly<{ profile: ProfileDef }>) {
@@ -58,13 +58,13 @@ export function ProfileSummary({ profile }: Readonly<{ profile: ProfileDef }>) {
   );
 }
 
-/** The device by its key, from all its retained records (`GET /devices/{key}`); null when none is retained. */
-function useDevice(key: string) {
+/** The device by its controller's ID, from all its retained records (`GET /devices/{id}`); null when no controller lists it. */
+function useDevice(id: string) {
   return useQuery({
-    queryKey: ["devices", key],
+    queryKey: ["devices", id],
     queryFn: async ({ signal }): Promise<SeenDevice | null> => {
       try {
-        return await unwrap(client.GET("/api/ui/v1/devices/{key}", { params: { path: { key } }, signal }));
+        return await unwrap(client.GET("/api/ui/v1/devices/{id}", { params: { path: { id } }, signal }));
       } catch (e) {
         if (e instanceof ApiError && e.status === 404 && e.message !== NO_SUCH_ENDPOINT) return null;
         throw e;
@@ -75,11 +75,12 @@ function useDevice(key: string) {
 
 type ProtectionAnswer = components["schemas"]["Protection"];
 
-/** What a device's records say of its profiles (`GET /devices/{key}/protection`). */
-function useProtection(key: string) {
+/** What a device's records say of its profiles (`GET /devices/{id}/protection`). */
+function useProtection(id: string, listed: boolean) {
   return useQuery({
-    queryKey: ["devices", key, "protection"],
-    queryFn: ({ signal }) => unwrap(client.GET("/api/ui/v1/devices/{key}/protection", { params: { path: { key } }, signal })),
+    queryKey: ["devices", id, "protection"],
+    queryFn: ({ signal }) => unwrap(client.GET("/api/ui/v1/devices/{id}/protection", { params: { path: { id } }, signal })),
+    enabled: listed,
   });
 }
 
@@ -102,22 +103,35 @@ function Observed({ answer }: Readonly<{ answer: ProtectionAnswer }>) {
 }
 
 export function DevicePage() {
-  const { deviceKey = "" } = useParams({ strict: false });
-  const read = useDevice(deviceKey);
-  const seen = read.data;
-  const prot = useProtection(deviceKey);
-  // A device that is not in the retained log is still a subject: its key is all that is known.
-  const device: SeenDevice = seen ?? { key: deviceKey, addresses: [], macs: [], queries: 0, blocked: 0, mac: normalizeMac(deviceKey) };
-  const edge = seen?.edge ?? undefined;
-  const name = deviceLabel(device);
+  const { id = "" } = useParams({ strict: false });
+  const read = useDevice(id);
+  const device = read.data;
+  const prot = useProtection(id, !!device);
+  const name = device ? deviceLabel(device) : id;
+  const title = <SafeText>{name}</SafeText>;
+  const crumbs: Crumb[] = [{ label: "Devices", to: "/devices" }, { label: title }];
+  if (!device)
+    return (
+      <div className="space-y-4">
+        <PageHeader title={title} crumbs={crumbs} />
+        {device === null && (
+          <Empty title="Device not listed">
+            No edge&apos;s UniFi controller lists a device with this ID now. A controller gives a device it forgot and found again a new ID.
+          </Empty>
+        )}
+        {read.isPending && <LoadingState rows={6} />}
+        {read.error && <ErrorState error={read.error} onRetry={() => void read.refetch()} />}
+      </div>
+    );
+  const edge = device.edge ?? undefined;
   return (
     <div className="space-y-4">
       <PageHeader
-        title={<SafeText>{name}</SafeText>}
-        crumbs={[{ label: "Devices", to: "/devices" }, { label: <SafeText>{name}</SafeText> }]}
+        title={title}
+        crumbs={crumbs}
         badges={
           <PairBadges label="Device">
-            <PairBadge k="Key" mono>
+            <PairBadge k="MAC" mono>
               {device.key}
             </PairBadge>
             {device.edge && (
@@ -125,12 +139,12 @@ export function DevicePage() {
                 {device.edge}
               </PairBadge>
             )}
-            {seen?.last_seen && <PairBadge k="Last seen">{formatRelative(seen.last_seen)}</PairBadge>}
-            {normalizeMac(device.key) && <MacBadges mac={device.key} />}
+            {device.last_seen && <PairBadge k="Last seen">{formatRelative(device.last_seen)}</PairBadge>}
+            <MacBadges mac={device.key} />
           </PairBadges>
         }
       />
-      {seen === null && (
+      {device.queries === 0 && (
         <AttentionCallout
           item={{
             tone: "info",
@@ -151,21 +165,21 @@ export function DevicePage() {
           {!prot.error && (prot.data ? <Observed answer={prot.data} /> : <LoadingState rows={3} />)}
         </div>
       </Panel>
-      {seen && (
+      {device.queries > 0 && (
         <Panel title="Identity" description="How the edges tell this device from others.">
           <Facts
             items={[
-              ["MAC addresses", <DeviceMacs device={seen} />],
-              ["Source addresses", seen.addresses.length ? <SafeText mono>{seen.addresses.join(", ")}</SafeText> : "—"],
-              ["Seen by", seen.edge ? <SafeText>{seen.edge}</SafeText> : "—"],
+              ["MAC addresses", <DeviceMacs key="macs" device={device} />],
+              ["Source addresses", device.addresses.length ? <SafeText key="addresses" mono>{device.addresses.join(", ")}</SafeText> : "—"],
+              ["Seen by", device.edge ? <SafeText key="edge">{device.edge}</SafeText> : "—"],
             ]}
           />
         </Panel>
       )}
-      {!read.isPending && <QueryPreview key={device.key} device={device.key} edge={device.edge ?? ""} />}
+      <QueryPreview key={device.key} device={device.key} edge={device.edge ?? ""} />
       <section aria-label="Activity" className="space-y-3">
         <h2 className="text-section font-semibold">Activity</h2>
-        <Activity subject={{ device: deviceKey }} what="The device's activity" />
+        <Activity subject={{ device: id }} what="The device's activity" />
       </section>
     </div>
   );

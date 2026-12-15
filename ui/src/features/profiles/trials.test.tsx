@@ -35,20 +35,19 @@ describe("a trial's results", () => {
     expect(Object.fromEntries(name.searchParams)).toMatchObject({ name: "sub.trial.example", match: "exact", profile: "kids", range: "24h" });
     const devices = screen.getByRole("table", { name: "Devices it would have affected" });
     const all = new URL(within(devices).getByRole("link", { name: "All queries of tablet under this profile" }).getAttribute("href")!, "http://x");
-    expect(Object.fromEntries(all.searchParams)).toMatchObject({ device: "tablet", profile: "kids" });
+    expect(Object.fromEntries(all.searchParams)).toMatchObject({ device: "c-tablet", profile: "kids" });
     expect(all.searchParams.has("source")).toBe(false);
     expect(screen.getByText(/All its queries opens every query of the device under this profile, not only the matches/)).toBeInTheDocument();
-    // Core keys a match the edges tied to no device by its source address. That key is a device's
-    // too (core lists the device under it), so its page opens; the row says what the key is, and
-    // its queries are asked by that key, which core's device filter matches (A-60).
-    const address = within(devices).getByRole("link", { name: "192.0.2.11" });
-    expect(address).toHaveAttribute("href", expect.stringMatching(/^\/devices\/192\.0\.2\.11\?/));
+    // Core keys a match the edges tied to no device by its source address: it has no page, the row
+    // says what the key is, and its queries are asked by that address.
+    const address = within(devices).getByText("192.0.2.11");
+    expect(address.closest("a")).toBeNull();
     expect(address.closest("td")).toHaveTextContent("Source address: the edges did not identify the device");
     expect(within(devices).getByRole("link", { name: "tablet" }).closest("td")).not.toHaveTextContent("Source address");
     const from = new URL(within(devices).getByRole("link", { name: "All queries of 192.0.2.11 under this profile" }).getAttribute("href")!, "http://x");
     expect(from.pathname).toBe("/queries");
-    expect(Object.fromEntries(from.searchParams)).toMatchObject({ device: "192.0.2.11", profile: "kids", range: "24h" });
-    expect(from.searchParams.has("source")).toBe(false);
+    expect(Object.fromEntries(from.searchParams)).toMatchObject({ source: "192.0.2.11", profile: "kids", range: "24h" });
+    expect(from.searchParams.has("device")).toBe(false);
 
     expect(figure("Would have blocked")).toHaveTextContent("2");
     expect(figure("Checked now")).toHaveTextContent("All queries");
@@ -130,20 +129,22 @@ describe("a trial's results", () => {
     expect(screen.getByText(`2 devices would have been affected in this time range. ${TRIAL_DEVICE_ROWS}`)).toBeInTheDocument();
   });
 
-  it("shows a seen device's name for an address key, with the address, and nothing to open for a record without either", async () => {
+  it("shows a seen device's name for an address key, with the address, and nothing to open for one no controller lists or a record without either", async () => {
     core(undefined, [
-      results({ ...RESULTS, total: 3, devices: [{ key: "192.0.2.11", count: 1 }, { key: "02:aa:bb:cc:dd:02", count: 1 }, { key: "", count: 1 }] }),
+      results({ ...RESULTS, total: 4, devices: [{ key: "192.0.2.11", count: 1 }, { key: "02:aa:bb:cc:dd:02", id: "c-02", count: 1 }, { key: "02:aa:bb:cc:dd:03", count: 1 }, { key: "", count: 1 }] }),
       { method: "GET", path: "/devices", body: { items: [{ key: "192.0.2.11", addresses: ["192.0.2.11"], macs: [], queries: 4, ptr: "printer.lan" }], truncated: false } },
     ]);
     renderApp(TRIAL);
     const devices = await screen.findByRole("table", { name: "Devices it would have affected" }, T);
-    const named = await within(devices).findByRole("link", { name: "printer.lan" }, T);
-    expect(named).toHaveAttribute("href", expect.stringMatching(/^\/devices\/192\.0\.2\.11\?/));
+    const named = await within(devices).findByText("printer.lan", undefined, T);
+    expect(named.closest("a")).toBeNull();
     expect(named.closest("td")).toHaveTextContent("Source address 192.0.2.11: the edges did not identify the device");
-    // A MAC address has an address's letters: it is a device's key, asked for as the device.
+    // A MAC address has an address's letters: it is never taken for one.
     const mac = within(devices).getByRole("link", { name: "02:aa:bb:cc:dd:02" });
     expect(mac.closest("td")).not.toHaveTextContent("Source address");
-    expect(new URL(within(devices).getByRole("link", { name: "All queries of 02:aa:bb:cc:dd:02 under this profile" }).getAttribute("href")!, "http://x").searchParams.get("device")).toBe("02:aa:bb:cc:dd:02");
+    expect(new URL(within(devices).getByRole("link", { name: "All queries of 02:aa:bb:cc:dd:02 under this profile" }).getAttribute("href")!, "http://x").searchParams.get("device")).toBe("c-02");
+    // One no controller lists has neither a page nor a query filter.
+    expect(within(within(devices).getByText("02:aa:bb:cc:dd:03").closest("tr") as HTMLElement).queryByRole("link")).toBeNull();
     const none = within(devices).getByText("No device or source address recorded").closest("tr") as HTMLElement;
     expect(within(none).queryByRole("link")).toBeNull();
   });
@@ -196,7 +197,7 @@ describe("a trial's results", () => {
 
   it("marks the device the reader came from, and says the trial is the whole profile's", async () => {
     core();
-    renderApp(`${TRIAL}?device=tablet`);
+    renderApp(`${TRIAL}?device=c-tablet`);
     expect(await screen.findByText("You came here from the device tablet", undefined, T)).toBeInTheDocument();
     expect(screen.getByText(/A trial, and enforcing it, cover the whole profile, not this device alone\./)).toBeInTheDocument();
     const devices = await screen.findByRole("table", { name: "Devices it would have affected" }, T);

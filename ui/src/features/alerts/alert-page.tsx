@@ -18,6 +18,7 @@ import { qk, useAlertMutation } from "@/api/queries";
 import { client, unwrap } from "@/api/http";
 import type { Alert } from "@/api/types";
 import { alertEffect } from "@/features/attention/attention";
+import { DeviceLink, DeviceQueries } from "@/features/devices/link";
 import { NameRuleButton } from "@/features/queries/name-rule";
 import { formatNumber, formatTime } from "@/lib/format";
 import { ALERT_AREA } from "@/lib/terms";
@@ -74,7 +75,7 @@ function assignmentFacts(d: ReturnType<typeof detailsOf>) {
   return items;
 }
 
-function Request({ alert: a }: { alert: Alert }) {
+function Request({ alert: a, deviceId }: Readonly<{ alert: Alert; deviceId: string | null }>) {
   const d = detailsOf(a);
   const device = text(d.device) ?? text(d.source_addr);
   const profile = text(d.profile);
@@ -93,13 +94,12 @@ function Request({ alert: a }: { alert: Alert }) {
     items.push([
       "Device",
       <span className="flex flex-wrap items-baseline gap-x-3">
-        <Link to="/devices/$deviceKey" params={{ deviceKey: device }} search={scope} className={link}>
+        <DeviceLink id={deviceId} search={scope} className={link}>
           <SafeText>{device}</SafeText>
-        </Link>
-        {/* By the device's key, an address key included: core matches the key `/devices` lists (A-60). */}
-        <Link to="/queries" search={{ ...scope, device }} className={`text-small ${link}`}>
+        </DeviceLink>
+        <DeviceQueries id={deviceId} address={text(d.source_addr)} search={scope} className={`text-small ${link}`}>
           {scope.from ? "View surrounding queries" : "Its queries"}
-        </Link>
+        </DeviceQueries>
       </span>,
     ]);
   if (profile)
@@ -224,7 +224,7 @@ export function AlertDetailPage() {
     setNote(text);
   };
   if (q.data === undefined || kind === undefined) return q.error ? <ErrorState error={q.error} onRetry={() => void q.refetch()} /> : <LoadingState rows={8} />;
-  const { alert: a, history } = q.data;
+  const { alert: a, history, device_id: deviceId = null } = q.data;
   const details = detailsOf(a);
   const area = areaOfAlert(a);
   const origin = originOf(a);
@@ -346,8 +346,8 @@ export function AlertDetailPage() {
       </Panel>
 
       {/* Once core saw the cause clear there is nothing left to correct; one resolved by hand may still have its cause. */}
-      {(a.state === "open" || a.resolved_by_hand) && <FixPanel alert={a} kind={kindView} onActed={acted} />}
-      {area === "traffic" && <Request alert={a} />}
+      {(a.state === "open" || a.resolved_by_hand) && <FixPanel alert={a} deviceId={deviceId} kind={kindView} onActed={acted} />}
+      {area === "traffic" && <Request alert={a} deviceId={deviceId} />}
       {a.kind === "category_blocked" && <BlockedBy details={details} />}
       {a.kind === "bundle_cold_share" && <ColdShare details={details} />}
       {a.kind === "bundle_guardrail" && details.warning === "public_suffix" && <PublicSuffixes details={details} />}

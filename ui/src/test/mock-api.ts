@@ -134,7 +134,7 @@ export function mockApi(routes: Route[] = []) {
     // A device, and its protection, from the devices and profiles served here (test/devices.ts).
     const devicesToo = (p: string) => lookup(p) ?? (p === "/devices" ? w5Get(p, new URLSearchParams()) : undefined);
     const device = req.method === "GET" ? deviceAnswer(path, devicesToo) : undefined;
-    if (device !== undefined) return device ? respond(200, device) : respond(404, { error: { code: "not_found", message: "no logged query from this device is retained" } });
+    if (device !== undefined) return device ? respond(200, device) : respond(404, { error: { code: "not_found", message: "no edge's UniFi controller lists a device with this ID" } });
     const protection = req.method === "GET" ? (protectionAnswer(path, devicesToo) ?? reachAnswer(path, devicesToo)) : undefined;
     if (protection !== undefined) return respond(200, protection);
     // A listener draft's check by a core whose edges have reported nothing yet (web/api.rs

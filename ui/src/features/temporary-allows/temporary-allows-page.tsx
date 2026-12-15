@@ -21,6 +21,7 @@ import { ApiError } from "@/api/errors";
 import { client, unwrap } from "@/api/http";
 import { useConnection } from "@/api/events";
 import type { TempAllowView } from "@/api/types";
+import { DeviceLink, DeviceQueries } from "@/features/devices/link";
 import { formatTime } from "@/lib/format";
 import { escapeControl } from "@/lib/text";
 import { allowStatus } from "./allow-state";
@@ -80,14 +81,14 @@ function AllowState({ allow: a }: { allow: TempAllowView }) {
 function AllowDevice({ allow: a, range }: { allow: TempAllowView; range?: boolean }) {
   const key = a.device ?? a.source_addr;
   if (!key) return <span className="text-muted-foreground">Not reported</span>;
-  // The queries behind the allow, by the device's key: core matches the key `/devices` lists, an address key included (A-60).
+  // The queries behind the allow: the device's, or its address's when no controller lists it.
   // Whether the allow covers the names below is not served (API-NEEDS A-26), so the link shows the name and below.
   const name = a.kind === "dns" && a.target ? { name: a.target, match: "suffix" as const } : {};
   return (
     <span className="flex flex-col gap-0.5">
-      <Link to="/devices/$deviceKey" params={{ deviceKey: key }} className="underline underline-offset-2">
+      <DeviceLink id={a.device_id} className="underline underline-offset-2">
         <SafeText>{key}</SafeText>
-      </Link>
+      </DeviceLink>
       {a.device && a.source_addr && (
         <span className="text-caption text-muted-foreground">
           from <SafeText mono>{a.source_addr}</SafeText>
@@ -95,10 +96,10 @@ function AllowDevice({ allow: a, range }: { allow: TempAllowView; range?: boolea
       )}
       {!a.device && <span className="text-caption text-muted-foreground">Known by its source address</span>}
       {range && (
-        <Link to="/queries" search={{ ...name, device: key }} className="text-caption underline underline-offset-2">
+        <DeviceQueries id={a.device_id} address={a.source_addr} search={name} className="text-caption underline underline-offset-2">
           Its queries
           {a.kind === "dns" && a.target ? " for this name and below" : ""}
-        </Link>
+        </DeviceQueries>
       )}
     </span>
   );
@@ -278,7 +279,7 @@ function AllowSection({ state, edge, pointAt }: { state: Wanted; edge: string; p
           }
           consumers={{
             state: "known",
-            items: revoking.device || revoking.source_addr ? [{ kind: "Device", label: revoking.device ?? revoking.source_addr ?? "", to: "/devices/$deviceKey", params: { deviceKey: revoking.device ?? revoking.source_addr ?? "" }, effect: "loses this allow" }] : [],
+            items: revoking.device || revoking.source_addr ? [{ kind: "Device", label: revoking.device ?? revoking.source_addr ?? "", ...(revoking.device_id ? { to: "/devices/$id", params: { id: revoking.device_id } } : {}), effect: "loses this allow" }] : [],
           }}
           none="The edge did not report which device the allow is for."
           confirmLabel="Revoke"

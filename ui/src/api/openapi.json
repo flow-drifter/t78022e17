@@ -584,6 +584,13 @@
             ],
             "description": "The device context of the edge's record that raised the alert first, worked\nout at that record's time and kept with the alert (#729); null otherwise."
           },
+          "device_id": {
+            "description": "The controller's ID now of the device the alert's `details.device` names by its MAC; null\nwhen it names none, or none lists it.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "history": {
             "description": "Every raise and resolve core keeps: the first row and the newest, 1,000 in all.",
             "items": {
@@ -3650,6 +3657,13 @@
               "null"
             ]
           },
+          "id": {
+            "description": "The controller's ID of it now, which addresses its page; null for an address-keyed\ndevice, or a MAC no edge's controller lists. Filled by the API.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "key": {
             "description": "The device's key in logs: its MAC, else its address.",
             "type": "string"
@@ -3909,6 +3923,13 @@
           "blocked": {
             "format": "int64",
             "type": "integer"
+          },
+          "id": {
+            "description": "The controller's ID of the device with this MAC now, when there is one. Filled by the API.",
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "key": {
             "type": "string"
@@ -6329,6 +6350,13 @@
           },
           "device": {
             "description": "The device's MAC, else null.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "device_id": {
+            "description": "The controller's ID of `device` now; null when none lists it. Added when the copy is read.",
             "type": [
               "string",
               "null"
@@ -9042,6 +9070,35 @@
         ],
         "type": "object"
       },
+      "KnownDevice": {
+        "description": "A client or UniFi device an edge's controller lists with an ID.",
+        "properties": {
+          "edge": {
+            "description": "The edge whose controller lists it.",
+            "type": "string"
+          },
+          "id": {
+            "description": "The controller's ID of it: what device pages and filters take.",
+            "type": "string"
+          },
+          "mac": {
+            "type": "string"
+          },
+          "name": {
+            "description": "The controller's name for it, else a client's hostname.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "id",
+          "edge",
+          "mac"
+        ],
+        "type": "object"
+      },
       "LaggedEvent": {
         "description": "A `lagged` frame's data: this socket missed `missed` events (it closes next; refetch).",
         "properties": {
@@ -9912,6 +9969,13 @@
               }
             ],
             "description": "Its device and where it was at the record's time, from the UniFi topology core still\nkeeps; null for a record without the evidence to place one."
+          },
+          "device_id": {
+            "description": "The controller's ID of `device` now; null when none lists it. Filled by the API.",
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "device_key": {
             "description": "The device's edge-scoped stable key (`mac:…` or `addr:…`): limits,\ntemporary allows and alert grouping use it.",
@@ -15437,13 +15501,14 @@
         "type": "object"
       },
       "Protection": {
-        "description": "`GET /devices/{key}/protection`.",
+        "description": "`GET /devices/{id}/protection`.",
         "properties": {
           "complete": {
             "description": "False when the 1,000-row cap cut `observed`.",
             "type": "boolean"
           },
           "device": {
+            "description": "The device's MAC.",
             "type": "string"
           },
           "observed": {
@@ -20792,6 +20857,13 @@
               "null"
             ]
           },
+          "device_id": {
+            "description": "The controller's ID of `device` now; null when none lists it.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "edge": {
             "type": "string"
           },
@@ -20907,6 +20979,13 @@
           "count": {
             "format": "int64",
             "type": "integer"
+          },
+          "id": {
+            "description": "In a list of devices: the controller's ID of the one with this MAC now, when there is one.\nFilled by the API.",
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "key": {
             "type": "string"
@@ -25126,13 +25205,13 @@
         ]
       }
     },
-    "/api/ui/v1/devices/{key}": {
+    "/api/ui/v1/devices/{id}": {
       "get": {
         "operationId": "getDevice",
         "parameters": [
           {
             "in": "path",
-            "name": "key",
+            "name": "id",
             "required": true,
             "schema": {
               "type": "string"
@@ -25164,19 +25243,19 @@
             "description": "Error"
           }
         },
-        "summary": "One device by its key, as /devices lists it, from all its retained records; 404 when none is retained",
+        "summary": "One client or UniFi device by its controller's ID, as /devices lists it, from all its retained records (zero counts when none is retained); 404 when no edge's controller lists it now",
         "tags": [
           "logs"
         ]
       }
     },
-    "/api/ui/v1/devices/{key}/protection": {
+    "/api/ui/v1/devices/{id}/protection": {
       "get": {
         "operationId": "getDeviceProtection",
         "parameters": [
           {
             "in": "path",
-            "name": "key",
+            "name": "id",
             "required": true,
             "schema": {
               "type": "string"
@@ -31404,7 +31483,7 @@
             }
           },
           {
-            "description": "A device key, as `GET devices` gives it: the MAC an edge saw for the client, or its\naddress when the edge saw none (a MAC-keyed device's records are not found by its\naddress: `source_addr` finds them).",
+            "description": "The controller's ID of a client or UniFi device (400 when no edge's controller lists it\nnow): the records that name its MAC. `source_addr` finds the rest by their address.",
             "in": "query",
             "name": "device",
             "required": false,
@@ -31562,7 +31641,7 @@
             }
           },
           {
-            "description": "A device key, as `GET devices` gives it.",
+            "description": "The controller's ID of a client or UniFi device (400 when no edge's controller lists it\nnow).",
             "in": "query",
             "name": "device",
             "required": false,
@@ -33593,7 +33672,7 @@
         "operationId": "getQuerySummary",
         "parameters": [
           {
-            "description": "A device key (its MAC or address).",
+            "description": "The controller's ID of a client or UniFi device (400 when no edge's controller lists it\nnow).",
             "in": "query",
             "name": "device",
             "required": false,
@@ -35037,7 +35116,7 @@
             }
           },
           {
-            "description": "Only this device's would-blocks: a device key as `/devices` lists it (A-19).",
+            "description": "Only this device's would-blocks: the controller's ID of a client or UniFi device (400 when\nno edge's controller lists it now).",
             "in": "query",
             "name": "device",
             "required": false,
@@ -35957,6 +36036,43 @@
           }
         },
         "summary": "A cached UniFi device thumbnail",
+        "tags": [
+          "unifi"
+        ]
+      }
+    },
+    "/api/ui/v1/unifi/known-devices": {
+      "get": {
+        "operationId": "listKnownDevices",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/KnownDevice"
+                  },
+                  "type": "array"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "summary": "The clients and UniFi devices the edges' controllers list with an ID, with their names: the devices the query log can be filtered by",
         "tags": [
           "unifi"
         ]
