@@ -32,15 +32,21 @@ fn map_err(e: anyhow::Error) -> ApiError {
 }
 
 /// The MAC of the device a filter names by its controller's ID; the log names devices by MAC.
+async fn filter_mac(s: &SharedState, id: &str) -> ApiResult<String> {
+    crate::unifi::known_devices(s)
+        .await?
+        .mac(id)
+        .map(str::to_owned)
+        .ok_or_else(|| {
+            ApiError::bad_request("device: no edge's UniFi controller lists a device with this ID")
+        })
+}
+
+/// [`filter_mac`] of an optional filter.
 async fn device_filter(s: &SharedState, id: Option<String>) -> ApiResult<Option<String>> {
-    let Some(id) = id.filter(|id| !id.is_empty()) else {
-        return Ok(None);
-    };
-    match crate::unifi::known_devices(s).await?.mac(&id) {
-        Some(mac) => Ok(Some(mac.to_owned())),
-        None => Err(ApiError::bad_request(
-            "device: no edge's UniFi controller lists a device with this ID",
-        )),
+    match id.filter(|id| !id.is_empty()) {
+        Some(id) => Ok(Some(filter_mac(s, &id).await?)),
+        None => Ok(None),
     }
 }
 
@@ -375,7 +381,7 @@ async fn summary(
         q.device.filter(|d| !d.is_empty()),
         q.profile.filter(|p| !p.is_empty()),
     ) {
-        (Some(d), None) => Subject::Device(device_filter(&s, Some(d)).await?.unwrap_or_default()),
+        (Some(d), None) => Subject::Device(filter_mac(&s, &d).await?),
         (None, Some(p)) if p.len() <= 128 => Subject::Profile(p),
         _ => return Err(ApiError::bad_request("name one device or one profile")),
     };
@@ -529,7 +535,8 @@ async fn evidence_copy(
                     "alert {id} keeps no such copy (it may never have been copied, or the alert was deleted)"
                 ))
             })?;
-    set_copy_device_id(&crate::unifi::known_devices(&s).await?, &mut v.item);
+    let known = crate::unifi::known_devices(&s).await?;
+    set_copy_device_id(&known, &mut v.item);
     Ok(Json(v))
 }
 

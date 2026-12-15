@@ -45,10 +45,17 @@ const full = (kind: string) =>
   });
 
 describe("what corrects an alert", () => {
+  it("links an alert's device by its ID, else to its address's queries, else nowhere", () => {
+    const first = (source_addr: string | undefined, id: string | null) => fixOf(alert("category_blocked", { details: { device: "02:00:00:00:00:01", source_addr } }), id).places[0];
+    expect(first("192.0.2.1", "c-tv")).toMatchObject({ to: "/devices/$id", params: { id: "c-tv" } });
+    expect(first("192.0.2.1", null)).toMatchObject({ to: "/queries", search: { source: "192.0.2.1" } });
+    expect(first(undefined, null)).toBeUndefined();
+  });
+
   it("every kind core raises says what corrects it and links to a page that exists", () => {
     const router = createAppRouter(new QueryClient());
     for (const { kind } of CATALOGUE) {
-      const { how, places } = fixOf(full(kind));
+      const { how, places } = fixOf(full(kind), "c-tv");
       expect(how, kind).not.toBe("Check what it is about.");
       expect(places.length, kind).toBeGreaterThan(0);
       for (const p of places) {

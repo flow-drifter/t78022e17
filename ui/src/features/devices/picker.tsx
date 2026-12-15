@@ -22,7 +22,9 @@ export function DevicePicker({ id, value, onChange }: Readonly<{ id: string; val
   const known = useKnownDevices();
   const devices = React.useMemo(() => [...(known.data ?? [])].sort((a, b) => labelOf(a).localeCompare(labelOf(b))), [known.data]);
   // An ID no controller lists stays visible as itself, as does any ID until the list is read.
-  const selected = value ? (devices.find((d) => d.id === value) ?? { id: value, mac: "", edge: "", name: known.data ? `${value} (not found)` : value }) : null;
+  // Kept between renders: a new object for the same device would put its name back over what is typed.
+  const read = known.data !== undefined;
+  const selected = React.useMemo(() => (value ? (devices.find((d) => d.id === value) ?? { id: value, mac: "", edge: "", name: read ? `${value} (not found)` : value }) : null), [devices, value, read]);
   return (
     <Combobox.Root
       items={devices}
@@ -45,7 +47,7 @@ export function DevicePicker({ id, value, onChange }: Readonly<{ id: string; val
             <Combobox.Empty className="text-small text-muted-foreground">
               <span className="block px-2 py-1.5">{known.error ? "The devices could not be read." : known.isPending ? "Reading the devices…" : "No device matches. Use Source address for one no controller lists."}</span>
             </Combobox.Empty>
-            <Combobox.List>
+            <Combobox.List aria-label="Devices">
               {(d: KnownDevice) => (
                 <Combobox.Item key={`${d.edge}/${d.id}`} value={d} className="rounded-sm px-2 py-1.5 text-sm [overflow-wrap:anywhere] outline-hidden select-none data-[highlighted]:bg-accent data-[highlighted]:text-accent-foreground">
                   {labelOf(d)}

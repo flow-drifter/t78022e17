@@ -1010,7 +1010,7 @@ async fn devices(
 }
 
 async fn known_devices(State(s): State<SharedState>) -> ApiResult<Json<Vec<super::KnownDevice>>> {
-    Ok(Json(super::known_devices(&s).await?.into_list()))
+    Ok(Json(super::known_devices(&s).await?.list().to_vec()))
 }
 
 async fn groups(
