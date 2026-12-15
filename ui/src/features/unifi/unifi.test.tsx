@@ -83,6 +83,26 @@ describe("UniFi assignments", () => {
     expect(router.state.location.href).toBe(`/client-devices/${scope.edge}/${client.mac}?edge=${scope.edge}&q=192.0.2.44`);
   });
 
+  it("opens a device at its own path, reading its own edge, and goes back to the filtered list", async () => {
+    const user = userEvent.setup();
+    const { calls } = inventory(false);
+    const { router } = renderApp(`/client-devices/${scope.edge}/${client.mac}?edge=south&q=lab`);
+    const editor = within(await screen.findByRole("region", { name: client.name }, T));
+    expect(calls.find((c) => c.path === "/unifi/clients")?.query.get("edge")).toBe(scope.edge);
+    // The edge has not applied what core offers, so the panel says so rather than "Current access".
+    expect(editor.getByText("Offered access")).toBeVisible();
+    expect(editor.getByText(/The edge has not confirmed that it applies it/)).toBeVisible();
+    await user.click(editor.getByRole("button", { name: "Client Devices" }));
+    await waitFor(() => expect(router.state.location.pathname).toBe("/client-devices"));
+    expect(router.state.location.search).toMatchObject({ edge: "south", q: "lab" });
+  });
+
+  it("says when the device at a path is not reported", async () => {
+    inventory(false);
+    renderApp(`/client-devices/${scope.edge}/02:00:00:00:00:99`);
+    expect(await screen.findByText("Device not reported", {}, T)).toBeVisible();
+  });
+
   it("discards a draft when a replacement controller reuses the client and site", async () => {
     const user = userEvent.setup();
     const { calls } = inventory(true);

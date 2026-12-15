@@ -111,7 +111,8 @@ function DeviceEditor({ d, names, title, close, peers, selectPeer }: Readonly<{
       {pending ? <Panel title="Pending adoption">Verify adoption in UniFi before assigning a profile tag.</Panel>
         : <Panel><MembershipEditor key={JSON.stringify([d.generation, keyOf(d)])} device={d} /></Panel>}
       <Panel title={warning ? "Offered access" : "Current access"}
-        description="What the edge applies now. A membership change shows here once UniFi has verified it and the edge has applied it.">
+        description={warning ? "What core offers this device. The edge has not confirmed that it applies it."
+          : "What the edge applies now. A membership change shows here once UniFi has verified it and the edge has applied it."}>
         {warning && <p className="mb-3 font-medium text-attention-foreground">{warning}</p>}
         <DnsAccess policy={d.policy} />
         {d.policy.ordinary.refusal === "group_conflict" && <p className="mt-3 text-small text-attention-foreground">
@@ -152,11 +153,13 @@ function Inventory({ infrastructure }: { infrastructure: boolean }) {
     ? { to: `${list}/$edgeId/$mac`, params: { edgeId: d.edge, mac: d.mac }, search: { edge, q } }
     : { to: list, search: { edge, q } });
   const [limit, setLimit] = useState(100);
-  const names = useNames(edge);
+  // A device's page reads its own edge; the list's edge filter is kept only for going back.
+  const reads = edgeId ?? edge;
+  const names = useNames(reads);
   const status = useControllerStatus();
   const title = infrastructure ? "UniFi Devices" : "Client Devices";
   const devices = useQuery({
-    ...reportQuery(infrastructure, edge),
+    ...reportQuery(infrastructure, reads),
     select: (reports): Device[] => reports.flatMap((report) => {
       const mac = report.mac;
       if (!mac) return [];
@@ -181,7 +184,7 @@ function Inventory({ infrastructure }: { infrastructure: boolean }) {
   </EditorPage>;
   return (
     <div className="space-y-4">
-      <InventoryHeader title={title} description={infrastructure ? "Gateways, switches and access points need exactly one UniFi device tag mapped to a profile. Select a device to review its access." : "A device gets its network’s profile, unless it is in a UniFi client group mapped to one. Select a device to review its access."} />
+      <InventoryHeader title={title} description={infrastructure ? "Gateways, switches and access points get the profile their UniFi device tags map to, and need tags that map to exactly one. Select a device to review its access." : "A device gets its network’s profile, unless it is in UniFi client groups mapped to a profile. Select a device to review its access."} />
       <form className="flex flex-wrap items-center gap-2" role="search" onSubmit={(event) => {
         event.preventDefault();
         setLimit(100);

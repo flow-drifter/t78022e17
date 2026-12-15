@@ -154,8 +154,8 @@ export function MembershipEditor({ device: d }: { device: (ClientView | DeviceVi
           <fieldset className="space-y-2" disabled={!canEditMemberships || groups.isError}>
             <legend className="text-section font-semibold">{clientDevice ? "UniFi client groups" : "UniFi device tags"}</legend>
             <p className="text-small text-muted-foreground">{clientDevice
-              ? "Groups on this edge’s UniFi controller that Networks maps to a profile. A device in a mapped group gets the group’s profile; in none, its network’s."
-              : "Tags on this edge’s UniFi controller that Networks maps to a profile. Gateways, switches and access points need exactly one."}</p>
+              ? "Groups on this edge’s UniFi controller that Networks maps to a profile. A device in mapped groups gets their profile instead of its network’s. Groups with different profiles conflict: the network’s profile applies if it is one of them, otherwise ordinary DNS is refused."
+              : "Tags on this edge’s UniFi controller that Networks maps to a profile. A device’s mapped tags must all map to one profile, otherwise its DNS is refused."}</p>
             {writable && !canEditMemberships && <p className="text-small">The controller did not report this capability.</p>}
             {mapped.length === 0 && <p className="text-small">Associate a profile under Networks first.</p>}
             {!!mapped.length && <MembershipChoices groups={mapped} clientDevice={clientDevice}

@@ -42,8 +42,8 @@ function columns(usage: ReturnType<typeof useProfileUsage>["data"], edge?: strin
       sort: (a, b) => (a.name ?? "").localeCompare(b.name ?? ""),
       cell: (p) => (
         <div className="flex items-center gap-3">
-          <span className={cn("hidden size-9 shrink-0 items-center justify-center rounded-lg border sm:flex", profileColour(p.id))}>
-            <ShieldCheckIcon className="size-5" aria-hidden />
+          <span className={cn("flex size-7 shrink-0 items-center justify-center rounded-lg border sm:size-9", profileColour(p.id))}>
+            <ShieldCheckIcon className="size-4 sm:size-5" aria-hidden />
           </span>
           <span>
             <Link to="/profiles/$profileId" params={{ profileId: p.id ?? "" }} search={{}}
