@@ -557,9 +557,7 @@ pub async fn run(edge: Arc<Edge>) -> anyhow::Result<()> {
 
 /// Looks the active config's networks up again ([`crate::firewall::FwClient::refresh_ingress`]).
 pub(crate) fn refresh_ingress(edge: &Edge) {
-    let held = edge.assignment.held();
-    edge.fw
-        .refresh_ingress(held.as_ref().map(|h| h.assignment.as_ref()));
+    edge.fw.refresh_ingress(&edge.assignment);
 }
 
 /// One pass of [`run`].

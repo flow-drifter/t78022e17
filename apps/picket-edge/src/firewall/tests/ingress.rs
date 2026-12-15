@@ -568,16 +568,22 @@ fn network_cfg(iot: &str) -> EdgeConfig {
     .unwrap()
 }
 
-fn site() -> Assignment {
+fn site() -> Assignments {
     let net = |id: &str, subnet: &str| picket_api::unifi::NetworkAssignment {
         id: id.into(),
         subnets: vec![subnet.into()],
         ..Default::default()
     };
-    Assignment {
-        networks: vec![net("lan", "192.168.10.1/24"), net("iot", "192.168.1.1/24")],
-        ..Default::default()
-    }
+    let all = Assignments::default();
+    all.store(Some(crate::assignment::Held {
+        lease: Default::default(),
+        assignment: Arc::new(picket_api::unifi::Assignment {
+            networks: vec![net("lan", "192.168.10.1/24"), net("iot", "192.168.1.1/24")],
+            ..Default::default()
+        }),
+        paired: Default::default(),
+    }));
+    all
 }
 
 /// br0 and br10 with their gateway addresses.
@@ -626,23 +632,23 @@ async fn networks_that_cant_be_looked_up_leave_the_helpers_rules_alone() {
     let cfg = network_cfg("off");
     c.prepare(&cfg).await.unwrap();
     // No interface read yet, then no assignment.
-    c.config_active(&cfg, Some(&a));
+    c.config_active(&cfg, &a);
     c.interfaces.set(links());
-    c.refresh_ingress(None);
+    c.refresh_ingress(&Assignments::default());
     // The control session takes one request at a time: this answer comes after any `apply`.
     c.snapshot().await;
     assert!(f.st().applies.is_empty(), "{:?}", f.st().applies);
     assert!(c.ingress().verified("lan").unwrap_err().contains("assignment"));
 
-    c.refresh_ingress(Some(&a));
+    c.refresh_ingress(&a);
     assert!(until(T, || applied(&f) == vec![vec!["br10".to_string()]]).await);
     assert_eq!(c.ingress().verified("lan").unwrap().interface, "br10");
 
     c.interfaces.mark_unavailable();
-    c.refresh_ingress(Some(&a));
+    c.refresh_ingress(&a);
     assert!(c.ingress().verified("lan").unwrap_err().contains("interfaces"));
     c.interfaces.set(links());
-    c.refresh_ingress(None);
+    c.refresh_ingress(&Assignments::default());
     c.snapshot().await;
     assert_eq!(applied(&f).len(), 1, "the rules stay: {:?}", applied(&f));
 }
@@ -658,7 +664,7 @@ async fn a_newly_protected_interface_asks_for_the_stored_allows_again() {
     let due = || c.replay_due.load(Relaxed);
     let cfg = network_cfg("off");
     c.prepare(&cfg).await.unwrap();
-    c.config_active(&cfg, Some(&a));
+    c.config_active(&cfg, &a);
     assert!(until(T, || applied(&f).len() == 1 && due()).await);
     assert!(until(T, || c.seeded.load(Relaxed)).await);
     // The replay asked for at startup too, once the clock counted as synchronised.
@@ -666,16 +672,16 @@ async fn a_newly_protected_interface_asks_for_the_stored_allows_again() {
     c.replay_due.store(false, Relaxed);
 
     let cfg = network_cfg("enforce");
-    c.config_active(&cfg, Some(&a));
+    c.config_active(&cfg, &a);
     assert!(until(T, || applied(&f).last().is_some_and(|i| i.len() == 2) && due()).await);
     c.replay_due.store(false, Relaxed);
 
     // One fewer, then the same again: nothing new is protected.
     let cfg = network_cfg("off");
-    c.config_active(&cfg, Some(&a));
+    c.config_active(&cfg, &a);
     assert!(until(T, || applied(&f).len() == 3).await);
     let sent = f.st().applies.len();
-    c.config_active(&cfg, Some(&a));
+    c.config_active(&cfg, &a);
     assert!(until(T, || f.st().applies.len() > sent).await);
     c.snapshot().await;
     assert!(!due());
