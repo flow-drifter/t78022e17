@@ -38,6 +38,8 @@ export function ProfilePill({ id, name }: Readonly<{ id?: string | null; name?: 
 type Entry = {
   key: string; edge: string; name: string; icon: ReactNode; detail: ReactNode; profile?: string | null;
   fallback?: string; more?: string[]; source: ReactNode; warning?: ReactNode;
+  /** It has no page to open, so neither its name nor its row opens one. */
+  noPage?: boolean;
 };
 
 function GroupHeading({ edge, count, noun }: Readonly<{ edge: string; count: number; noun: string }>) {
@@ -56,15 +58,15 @@ function GroupHeading({ edge, count, noun }: Readonly<{ edge: string; count: num
   </div>;
 }
 
-type Item = Pick<Entry, "key" | "edge" | "name"> & { render: () => Entry };
+type Item = Pick<Entry, "key" | "edge" | "name" | "noPage"> & { render: () => Entry };
 
-function NameCell({ row, open }: Readonly<{ row: Entry; open: (key: string) => void }>) {
+function NameCell({ row, noPage, open }: Readonly<{ row: Entry; noPage?: boolean; open: (key: string) => void }>) {
   return <div className="flex items-center gap-3">
     <span className="flex size-7 shrink-0 items-center justify-center rounded-lg border bg-info-surface text-info-foreground sm:size-9 [&_svg]:size-4 sm:[&_svg]:size-5">{row.icon}</span>
     <div className="min-w-0">
-      <button type="button" className="text-left font-semibold underline underline-offset-2" onClick={(e) => { e.stopPropagation(); open(row.key); }}>
+      {noPage ? <SafeText className="font-semibold">{row.name}</SafeText> : <button type="button" className="text-left font-semibold underline underline-offset-2" onClick={(e) => { e.stopPropagation(); open(row.key); }}>
         <SafeText>{row.name}</SafeText>
-      </button>
+      </button>}
       <div className="text-caption text-muted-foreground">{row.detail}</div>
     </div>
   </div>;
@@ -82,7 +84,7 @@ function ProfileCell({ row }: Readonly<{ row: Entry }>) {
 /** The columns of an `AssignmentList`; `entry` builds (once) a row whose building was deferred. */
 function assignmentColumns(noun: string, column: string, entry: (item: Entry | Item) => Entry, open: (key: string) => void): Column<Entry | Item>[] {
   return [
-    { id: "name", header: noun, priority: "primary", sort: (a, b) => a.name.localeCompare(b.name), cell: (item) => <NameCell row={entry(item)} open={open} /> },
+    { id: "name", header: noun, priority: "primary", sort: (a, b) => a.name.localeCompare(b.name), cell: (item) => <NameCell row={entry(item)} noPage={item.noPage} open={open} /> },
     { id: "profile", header: "Profile", priority: "status", className: "sm:w-1/4", cell: (item) => <ProfileCell row={entry(item)} /> },
     { id: "source", header: column, priority: "detail", className: "sm:w-1/4", cell: (item) => entry(item).source },
   ];
@@ -111,7 +113,7 @@ export function AssignmentList({ label, noun, column, entries, open, empty, more
   };
   return <Panel>
     <CollectionTable label={label} columns={assignmentColumns(noun, column, entry, open)} rows={[...entries]} empty={empty}
-      rowKey={(item) => item.key} rowLabel={(item) => item.name} onRowClick={(item) => open(item.key)}
+      rowKey={(item) => item.key} rowLabel={(item) => item.name} onRowClick={(item) => open(item.key)} rowClickable={(item) => !item.noPage}
       group={byEdge(noun)}
       more={more && { limit: more.limit, hasMore: entries.length > more.limit, loading: false, onMore: more.onMore, label: "Load more" }} />
   </Panel>;

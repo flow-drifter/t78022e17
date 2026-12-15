@@ -218,6 +218,8 @@ pub struct WDeviceUplink {
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
 pub struct WDevice {
+    #[serde(rename = "_id")]
+    pub id: Option<String>,
     pub mac: String,
     pub name: Option<String>,
     pub model: String,

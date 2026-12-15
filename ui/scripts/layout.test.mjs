@@ -161,7 +161,7 @@ test("registered pages and their linked tabs share the desktop shell gutters and
   const detailPages = {
     "/alerts/$alertId": "/alerts/102",
     "/bundles/$bundleId": "/bundles/block-common",
-    "/client-devices/$edgeId/$mac": "/client-devices/e-home/02:00:00:00:00:14",
+    "/client-devices/$edgeId/$id": "/client-devices/e-home/5d1c7a40-3b8e-4f26-9a71-6e0b52c4d914",
     "/devices/$deviceKey": "/devices/3c:22:fb:10:20:30",
     "/edges/$edgeId": "/edges/e-home",
     "/feed-providers/$providerId": "/feed-providers/hagezi",
@@ -175,7 +175,7 @@ test("registered pages and their linked tabs share the desktop shell gutters and
     "/profiles/$profileId/trials/$bundleId": "/profiles/default/trials/block-social-trial",
     "/queries/$recordId": "/queries/" + encodeURIComponent(record),
     "/trust-stores/$storeId": "/trust-stores/home-ca",
-    "/unifi-devices/$edgeId/$mac": "/unifi-devices/e-home/02:00:00:00:00:01",
+    "/unifi-devices/$edgeId/$id": "/unifi-devices/e-home/5d1c7a40-3b8e-4f26-9a71-6e0b52c4d901",
     "/upstream-groups/$groupId": "/upstream-groups/cloudflare",
     "/upstreams/$upstreamId": "/upstreams/quad9-ecs",
   };

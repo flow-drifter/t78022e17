@@ -28,6 +28,8 @@ export const ids = {
   cabinLan: "1db0981e-6823-4a8a-91b3-00ff8c683d43",
   cabinTag: "6266ce97-a971-44f5-8c0e-35e7875304c6",
 };
+/** A client's or device's ID; `n` is the last byte of its usual MAC. */
+const stationId = (n: number) => "5d1c7a40-3b8e-4f26-9a71-" + (0x6e0b52c4d900 + n).toString(16);
 const mac = (n: number) => "02:00:00:00:00:" + n.toString(16).padStart(2, "0");
 const port = (n: number, label: string) => ({ switch_mac: mac(2), port: n, port_name: label });
 const desk = port(7, "Office desk");
@@ -88,7 +90,7 @@ export function seedUniFi(devices: SeenDevice[], now: number, consoleIcon?: stri
   const prefixes = { main: "192.0.2.", lab: "203.0.113.", guests: "198.51.100." };
   function client(n: number, name: string, network: keyof typeof prefixes, uplink: ClientView["uplink"], groups: string[] = [], device?: SeenDevice) {
     stations.push({
-      ...base, name, icon: device?.dhcp_name === "kids-console" ? consoleIcon : undefined, mac: device?.mac ?? mac(n), hostname: device?.dhcp_name ?? device?.key ?? name.toLowerCase().replaceAll(" ", "-"),
+      ...base, id: stationId(n), name, icon: device?.dhcp_name === "kids-console" ? consoleIcon : undefined, mac: device?.mac ?? mac(n), hostname: device?.dhcp_name ?? device?.key ?? name.toLowerCase().replaceAll(" ", "-"),
       ips: device?.addresses ?? [prefixes[network] + n],
       groups, network_id: ids[network], active: n !== 25, wired: !!uplink?.switch_mac, uplink,
       last_seen: n === 25 ? seen - 3600 : seen, effective: [],
@@ -111,15 +113,15 @@ export function seedUniFi(devices: SeenDevice[], now: number, consoleIcon?: stri
   ];
   for (const [i, { name, model, uplink, pending }] of infrastructure.entries()) {
     stations.push({
-      ...base, mac: mac(i + 1), name, model, uplink,
+      ...base, id: stationId(i + 1), mac: mac(i + 1), name, model, uplink,
       is_gateway: model === "Gateway", adoption: pending ? "pending" : "adopted", tags: pending ? [] : [ids.infra],
       connected: true, ips: ["192.0.2." + (i + 1)], last_seen: seen, effective: [],
     });
   }
   stations.push(
-    { ...atCabin, name: "Cabin gateway", mac: mac(50), is_gateway: true, adoption: "adopted",
+    { ...atCabin, id: stationId(50), name: "Cabin gateway", mac: mac(50), is_gateway: true, adoption: "adopted",
       tags: [ids.cabinTag], connected: false, last_seen: seen - 11520, effective: [] },
-    { ...atCabin, name: "Weather station", mac: mac(51), network_id: ids.cabinLan,
+    { ...atCabin, id: stationId(51), name: "Weather station", mac: mac(51), network_id: ids.cabinLan,
       active: false, groups: [], wired: true, uplink: { switch_mac: mac(50), port: 2 }, last_seen: seen - 11520, effective: [] },
   );
   return {

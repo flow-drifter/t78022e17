@@ -95,12 +95,12 @@ it("compares the saved port only with a report for this edge and site from the c
   const user = userEvent.setup();
   const { edge, site, mac } = context;
   const generation = "current";
-  const report = { generation, edge, mac, effective: [{ edge }], active: false };
+  const report = { generation, edge, mac, id: "665f1c2ab7e4d90012ab34cd", effective: [{ edge }], active: false };
   mockApi([
     { path: `/logs/${recordId(2)}`, body: { ...recordDetail(2), device_context: context } },
     { path: "/unifi/status", body: { edges: [{ edge, controller: { generation }, site: { id: site, freshness: "stale", observed_at: at } }] } },
     { path: "/unifi/clients", body: [
-      { ...report, name: "Old controller", generation: "retired" },
+      { ...report, id: "old", name: "Old controller", generation: "retired" },
       { ...report, name: "Other edge", edge: "south", effective: [{ edge: "south" }] },
       { ...report, name: "Latest guest", uplink: { port: 4 } },
     ] },
@@ -110,9 +110,27 @@ it("compares the saved port only with a report for this edge and site from the c
   renderApp(`/queries/${recordId(2)}`);
   await user.click(await screen.findByRole("button", { name: "Compare current location" }));
   const saved = screen.getByRole("region", { name: "Device location at query time" });
-  expect(await within(saved).findByRole("link", { name: "Latest guest" })).toBeVisible();
+  expect(await within(saved).findByRole("link", { name: "Latest guest" })).toHaveAttribute("href", `/client-devices/${edge}/${report.id}?edge=${edge}`);
   expect(saved).toHaveTextContent("Offline · Inventory stale");
   expect(saved).toHaveTextContent("Port 4");
   expect(saved).toHaveTextContent("Port 7");
   expect(saved).toHaveTextContent("Bridged guest");
+});
+
+it("names the current device without a link while the controller gives it no ID", async () => {
+  const user = userEvent.setup();
+  const { edge, site, mac } = context;
+  const generation = "current";
+  mockApi([
+    { path: `/logs/${recordId(2)}`, body: { ...recordDetail(2), device_context: context } },
+    { path: "/unifi/status", body: { edges: [{ edge, controller: { generation }, site: { id: site, freshness: "fresh", observed_at: at } }] } },
+    { path: "/unifi/clients", body: [{ generation, edge, mac, name: "Latest guest", effective: [{ edge }], active: true }] },
+    { path: "/unifi/devices", body: [] },
+    { path: "/unifi/networks", body: [] },
+  ]);
+  renderApp(`/queries/${recordId(2)}`);
+  await user.click(await screen.findByRole("button", { name: "Compare current location" }));
+  const saved = screen.getByRole("region", { name: "Device location at query time" });
+  expect(await within(saved).findByText("Latest guest")).toBeVisible();
+  expect(within(saved).queryByRole("link", { name: "Latest guest" })).toBeNull();
 });

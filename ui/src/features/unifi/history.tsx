@@ -47,10 +47,10 @@ function LatestLocation({ context: c }: Readonly<{ context: DeviceContext }>) {
     <p className="text-caption text-muted-foreground">
       {online === false && "Offline · "}Inventory {site.freshness} · {formatTime(found.last_seen || site.observed_at)}
     </p>
-    <Link className="text-primary underline underline-offset-2" to={c.device ? "/unifi-devices/$edgeId/$mac" : "/client-devices/$edgeId/$mac"}
-      params={{ edgeId: c.edge, mac: found.mac }} search={{ edge: c.edge }}>
+    {found.id ? <Link className="text-primary underline underline-offset-2" to={c.device ? "/unifi-devices/$edgeId/$id" : "/client-devices/$edgeId/$id"}
+      params={{ edgeId: c.edge, id: found.id }} search={{ edge: c.edge }}>
       <SafeText>{found.name || found.mac}</SafeText>
-    </Link>
+    </Link> : <SafeText>{found.name || found.mac}</SafeText>}
   </>;
 }
 

@@ -130,6 +130,7 @@ export function CollectionTable<R>({
   selection,
   selectedRow,
   onRowClick,
+  rowClickable = () => true,
   more,
   group,
   className,
@@ -151,6 +152,8 @@ export function CollectionTable<R>({
   selectedRow?: string;
   /** Opens the row (its detail). The row's primary cell must still hold a link or button for the keyboard. */
   onRowClick?: (row: R) => void;
+  /** Whether `onRowClick` applies to a row; every row by default. */
+  rowClickable?: (row: R) => boolean;
   /** For a complete local dataset, limit rendering after sorting so later rows remain searchable. */
   more?: { limit?: number; hasMore: boolean; loading: boolean; onMore: () => void; label: string };
   /**
@@ -280,12 +283,13 @@ export function CollectionTable<R>({
                 const key = rowKey(r);
                 const expanded = open.has(key);
                 const detailId = `${id}-${key}`;
+                const click = onRowClick && rowClickable(r) ? () => onRowClick(r) : undefined;
                 return (
                   <React.Fragment key={key}>
                     <tr
                       data-state={selectedRow === key || selection?.selected.has(key) ? "selected" : undefined}
-                      onClick={onRowClick ? () => onRowClick(r) : undefined}
-                      className={cn("border-b transition-colors last:border-0 hover:bg-muted/50 data-[state=selected]:bg-muted", onRowClick && "cursor-pointer", expanded && "border-b-0")}
+                      onClick={click}
+                      className={cn("border-b transition-colors last:border-0 hover:bg-muted/50 data-[state=selected]:bg-muted", click && "cursor-pointer", expanded && "border-b-0")}
                     >
                       {selection && (
                         <td className="py-2 ps-4 align-top" onClick={(e) => e.stopPropagation()}>

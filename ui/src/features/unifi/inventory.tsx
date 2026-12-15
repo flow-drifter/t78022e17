@@ -134,9 +134,9 @@ function DeviceEditor({ d, names, title, close, peers, selectPeer }: Readonly<{
       ]} />
       {!!others.length && <div className="mt-3 border-t pt-3 text-small">
         <h3 className="font-medium">Also reported on this port</h3>
-        {others.map(o => <button type="button" key={keyOf(o)} className="mr-3 py-1 text-primary underline" onClick={() => selectPeer(o)}>
+        {others.map(o => o.id ? <button type="button" key={keyOf(o)} className="mr-3 py-1 text-primary underline" onClick={() => selectPeer(o)}>
           <SafeText>{nameOf(o)}</SafeText>
-        </button>)}
+        </button> : <SafeText key={keyOf(o)} className="mr-3">{nameOf(o)}</SafeText>)}
         <p className="text-muted-foreground">Sharing a port does not establish which computer hosts a virtual machine.</p>
       </div>}
     </Panel>
@@ -145,13 +145,14 @@ function DeviceEditor({ d, names, title, close, peers, selectPeer }: Readonly<{
 
 function Inventory({ infrastructure }: { infrastructure: boolean }) {
   const { edge, q, change } = useInventoryScope();
-  const { edgeId, mac } = useParams({ strict: false });
-  const record = edgeId && mac ? inventoryKey(edgeId, mac) : undefined;
+  const { edgeId, id } = useParams({ strict: false });
   const navigate = useNavigate();
   const list = infrastructure ? "/unifi-devices" : "/client-devices";
-  const show = (d?: Device) => void navigate(d
-    ? { to: `${list}/$edgeId/$mac`, params: { edgeId: d.edge, mac: d.mac }, search: { edge, q } }
-    : { to: list, search: { edge, q } });
+  const close = () => void navigate({ to: list, search: { edge, q } });
+  // A device the controller gave no ID has no page.
+  const show = (d?: Device) => {
+    if (d?.id) void navigate({ to: `${list}/$edgeId/$id`, params: { edgeId: d.edge, id: d.id }, search: { edge, q } });
+  };
   const [limit, setLimit] = useState(100);
   // A device's page reads its own edge; the list's edge filter is kept only for going back.
   const reads = edgeId ?? edge;
@@ -176,14 +177,14 @@ function Inventory({ infrastructure }: { infrastructure: boolean }) {
       d.policy.ordinary.profile, ...d.policy.named.profiles,
     ].some((field) => field?.toLowerCase().includes(query))) ?? [];
   }, [devices.data, q, names]);
-  const current = devices.data?.find((d) => keyOf(d) === record);
-  if (current) return <DeviceEditor key={keyOf(current)} d={current} names={names} title={title} close={() => show()}
+  const current = id ? devices.data?.find((d) => d.edge === edgeId && d.id === id) : undefined;
+  if (current) return <DeviceEditor key={keyOf(current)} d={current} names={names} title={title} close={close}
     peers={devices.data ?? []} selectPeer={show} />;
   // A device's path stays on its page while its edge's list loads or fails, so the page never mixes
   // the path's edge with the list's filter.
-  if (record) return <EditorPage title={mac ?? ""} back={title} close={() => show()} description={<EdgeName edge={edgeId ?? ""} />}>
+  if (id) return <EditorPage title={id} back={title} close={close} description={<EdgeName edge={edgeId ?? ""} />}>
     <QueryView query={devices} what={title}>
-      {() => <NotListed edge={edgeId ?? ""} title="Device not listed">This edge lists no device with this MAC.</NotListed>}
+      {() => <NotListed edge={edgeId ?? ""} title="Device not listed">This edge lists no device with this ID.</NotListed>}
     </QueryView>
   </EditorPage>;
   return (
@@ -204,7 +205,7 @@ function Inventory({ infrastructure }: { infrastructure: boolean }) {
       <QueryView query={devices} what={title} rows={5}>
         {(rows) => <AssignmentList label={title} noun="Device" column="Assigned by"
           more={{ limit, onMore: () => setLimit(limit + 100) }} entries={matches.map(d => ({
-            edge: d.edge, name: nameOf(d), key: keyOf(d), render: () => deviceEntry(d, names, status),
+            edge: d.edge, name: nameOf(d), key: keyOf(d), noPage: !d.id, render: () => deviceEntry(d, names, status),
           }))} open={key => show(matches.find(d => keyOf(d) === key))}
           empty={rows.length ? <Empty title="No matching devices" /> : <Empty title="No devices reported">Check the selected edge and controller status.</Empty>} />}
       </QueryView>

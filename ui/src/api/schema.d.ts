@@ -1411,6 +1411,11 @@ export type ClientView = {
      * SHA-256 of the local thumbnail, when available.
      */
     icon?: string | null;
+    /**
+     * The controller's `_id` of its record, which addresses its page; `None` when the controller
+     * gave none (a member only its group lists). Everything else keys by MAC.
+     */
+    id?: string | null;
     ips?: Array<string>;
     /**
      * Unix seconds.
@@ -1984,6 +1989,11 @@ export type DeviceView = {
      * SHA-256 of the local thumbnail, when available.
      */
     icon?: string | null;
+    /**
+     * The controller's `_id` of its record, which addresses its page; `None` when the controller
+     * gave none. Everything else keys by MAC.
+     */
+    id?: string | null;
     ips?: Array<string>;
     is_gateway?: boolean;
     last_seen?: number | null;

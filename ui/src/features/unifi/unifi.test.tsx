@@ -20,7 +20,7 @@ const binding = {
 };
 const group = { generation: "current", edge: scope.edge, kind: "client_group", id: "group-a", name: "Pupils", members: [], bindings: [binding] };
 const client = {
-  generation: "current", edge: scope.edge, mac: "02:00:00:00:00:01", name: "Lab guest", hostname: "guest", ips: ["192.0.2.44"],
+  generation: "current", edge: scope.edge, id: "665f1c2ab7e4d90012ab34cd", mac: "02:00:00:00:00:01", name: "Lab guest", hostname: "guest", ips: ["192.0.2.44"],
   network_id: network.id, active: true, wired: true, last_seen: Date.parse(seen) / 1000,
   uplink: { switch_mac: "02:00:00:00:00:02", port: 3, port_name: "Lab bench" },
   groups: ["unmapped"], oui: null, effective: [{ ...refused, assignment: "r2", edge: scope.edge, ctags: [] }],
@@ -72,7 +72,7 @@ describe("UniFi assignments", () => {
   it("finds a device by address beyond the first page and preserves the filter in details", async () => {
     const user = userEvent.setup();
     const clients = Array.from({ length: 100 }, (_, index) => ({
-      ...client, name: "Station " + String(index), ips: [], mac: "02:00:00:00:01:" + index.toString(16).padStart(2, "0"),
+      ...client, id: "station-" + String(index), name: "Station " + String(index), ips: [], mac: "02:00:00:00:01:" + index.toString(16).padStart(2, "0"),
     }));
     inventory(false, [{ path: "/unifi/clients", body: [...clients, client] }]);
     const { router } = renderApp("/client-devices?edge=north");
@@ -82,33 +82,52 @@ describe("UniFi assignments", () => {
     await user.click(await screen.findByRole("button", { name: client.name }, T));
     expect(await screen.findByRole("region", { name: client.name })).toBeVisible();
     expect(router.state.location.search).toMatchObject({ edge: scope.edge, q: "192.0.2.44" });
-    expect(router.state.location.href).toBe(`/client-devices/${scope.edge}/${client.mac}?edge=${scope.edge}&q=192.0.2.44`);
+    expect(router.state.location.href).toBe(`/client-devices/${scope.edge}/${client.id}?edge=${scope.edge}&q=192.0.2.44`);
   });
 
   it("opens a device at its own path, reading its own edge, and goes back to the filtered list", async () => {
     const user = userEvent.setup();
     const { calls } = inventory(false);
-    const { router } = renderApp(`/client-devices/${scope.edge}/${client.mac}?edge=south&q=lab`);
+    const { router } = renderApp(`/client-devices/${scope.edge}/${client.id}?edge=south&q=lab`);
     const editor = within(await screen.findByRole("region", { name: client.name }, T));
     expect(calls.find((c) => c.path === "/unifi/clients")?.query.get("edge")).toBe(scope.edge);
     // The edge has not applied what core offers, so the panel says so rather than "Current access".
     expect(editor.getByText("Offered access")).toBeVisible();
+    expect(editor.getByText(client.mac)).toBeVisible();
     expect(editor.getByText(/The edge has not confirmed that it applies it/)).toBeVisible();
     await user.click(editor.getByRole("button", { name: "Client Devices" }));
     await waitFor(() => expect(router.state.location.pathname).toBe("/client-devices"));
     expect(router.state.location.search).toMatchObject({ edge: "south", q: "lab" });
   });
 
+  it("lists a device the controller gave no ID, without a page to open", async () => {
+    const user = userEvent.setup();
+    const unidentified = { ...client, id: undefined, name: "New arrival", mac: "02:00:00:00:00:05" };
+    inventory(false, [{ path: "/unifi/clients", body: [client, unidentified] }]);
+    const { router } = renderApp("/client-devices?edge=north");
+    const name = await screen.findByText("New arrival", {}, T);
+    expect(name.closest("tr")).not.toHaveClass("cursor-pointer");
+    expect(screen.getByRole("button", { name: client.name }).closest("tr")).toHaveClass("cursor-pointer");
+    await user.click(name);
+    expect(router.state.location.pathname).toBe("/client-devices");
+    expect(screen.queryByRole("button", { name: "New arrival" })).toBeNull();
+    // Nor is it a link from the page of a device on the same port.
+    await user.click(screen.getByRole("button", { name: client.name }));
+    const editor = within(await screen.findByRole("region", { name: client.name }));
+    expect(editor.getByText("New arrival")).toBeVisible();
+    expect(editor.queryByRole("button", { name: "New arrival" })).toBeNull();
+  });
+
   it("says when the device at a path is not listed", async () => {
     inventory(false);
-    renderApp(`/client-devices/${scope.edge}/02:00:00:00:00:99`);
+    renderApp(`/client-devices/${scope.edge}/665f1c2ab7e4d90012ab34ff`);
     expect(await screen.findByText("Device not listed", {}, T)).toBeVisible();
   });
 
   it("stays on a device's page with a retry when its edge's list cannot be read", async () => {
     inventory(false, [{ path: "/unifi/clients", status: 500, body: { code: "internal", message: "down" } }]);
-    renderApp(`/client-devices/${scope.edge}/${client.mac}?edge=south`);
-    const page = within(await screen.findByRole("region", { name: client.mac }, T));
+    renderApp(`/client-devices/${scope.edge}/${client.id}?edge=south`);
+    const page = within(await screen.findByRole("region", { name: client.id }, T));
     expect(await page.findByRole("button", { name: /Retry/ }, T)).toBeVisible();
     expect(screen.queryByRole("combobox", { name: "Edge" })).toBeNull();
   });
@@ -121,7 +140,7 @@ describe("UniFi assignments", () => {
       site: { id: "site-a", name: "default", desc: "Campus", read_id: "sample", observed_at: seen, freshness: "stale" },
       assignment: "r2", applied: "r1", lease_observed_at: seen, lease_expires_at: "2026-03-11T12:00:00Z", state: "pending",
     }] } }]);
-    renderApp(`/client-devices/${scope.edge}/02:00:00:00:00:99`);
+    renderApp(`/client-devices/${scope.edge}/665f1c2ab7e4d90012ab34ff`);
     expect(await screen.findByText("Device not listed", {}, T)).toBeVisible();
     expect(screen.getByRole("alert")).toHaveTextContent("The controller did not answer");
     expect(screen.getByText("Inventory stale")).toBeVisible();
@@ -444,7 +463,7 @@ describe("Site-specific device details", () => {
   it("keeps a gateway separate from the client list and shows a refused adoption state", async () => {
     const user = userEvent.setup();
     inventory(false, [{ path: "/unifi/devices", body: [{
-      generation: "current", edge: scope.edge, name: "Gateway A", model: "Test model", mac: client.uplink.switch_mac, type: "udm", connected: true,
+      generation: "current", edge: scope.edge, id: "665f1c2ab7e4d90012ab3402", name: "Gateway A", model: "Test model", mac: client.uplink.switch_mac, type: "udm", connected: true,
       adoption: "pending", tags: [], is_gateway: true, ips: ["192.0.2.1"], last_seen: client.last_seen,
       effective: [{ edge: scope.edge, assignment: "r2", ctags: [], ordinary: { refusal: "pending_adoption" }, named: { profiles: [], refusal: "pending_adoption" } }],
     }] }]);

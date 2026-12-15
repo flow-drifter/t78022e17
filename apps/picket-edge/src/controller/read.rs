@@ -114,6 +114,12 @@ fn object_id(what: &str, s: &str) -> Result<String, ControllerError> {
     }
 }
 
+/// The id of a client's or device's own record, when it has a usable one. It only addresses the
+/// object's page, so a missing or odd one never fails the read.
+fn record_id(s: Option<&str>) -> Option<String> {
+    s.filter(|s| is_object_id(s)).map(str::to_owned)
+}
+
 fn bound(what: &str, n: usize, max: usize) -> Result<(), ControllerError> {
     if n > max {
         return Err(ControllerError::new(
@@ -220,6 +226,7 @@ fn site_devices(l: &SiteLists) -> Result<(Vec<DeviceInfo>, bool), ControllerErro
                 custom_url: None,
             }),
             icon: None,
+            id: record_id(d.id.as_deref()),
             mac: m,
             name: clean(d.name.as_deref().unwrap_or("")),
             model: clean(&d.model),
@@ -460,6 +467,8 @@ fn merge_client(e: &mut ClientInfo, c: &WClient, active: bool) -> Result<(), Con
             *dst = Some(v);
         }
     };
+    // The known-client record's id, which is merged first; an active client without one has its own.
+    e.id = e.id.take().or_else(|| record_id(c.id.as_deref()));
     set(&mut e.name, c.name.as_deref());
     set(&mut e.hostname, c.hostname.as_deref());
     set(&mut e.oui, c.oui.as_deref());
@@ -743,6 +752,40 @@ mod tests {
         assert_eq!(info.network_id.as_deref(), Some("prior"));
         merge_client(&mut info, &c, true).unwrap();
         assert_eq!(info.network_id, None);
+    }
+
+    #[test]
+    fn clients_and_devices_carry_their_controller_ids() {
+        fn json<T: serde::de::DeserializeOwned>(v: serde_json::Value) -> T {
+            serde_json::from_value(v).unwrap()
+        }
+        let (site, _) = assemble(SiteLists {
+            site: json(serde_json::json!({"_id": "site", "name": "default"})),
+            known: json(serde_json::json!([{"_id": "known-1", "mac": "02:00:00:00:00:01"}])),
+            active: json(serde_json::json!([
+                {"_id": "active-1", "mac": "02:00:00:00:00:01"},
+                {"_id": "active-2", "mac": "02:00:00:00:00:02"},
+                {"_id": "not/an id", "mac": "02:00:00:00:00:03"},
+            ])),
+            groups: Some(json(serde_json::json!([
+                {"id": "g1", "type": "CLIENTS", "members": ["02:00:00:00:00:04"]},
+            ]))),
+            devices: json(serde_json::json!([
+                {"_id": "device-1", "mac": "02:00:00:00:00:11", "type": "udm"},
+                {"mac": "02:00:00:00:00:12", "type": "uap"},
+                {"_id": "not/an id", "mac": "02:00:00:00:00:13", "type": "usw"},
+            ])),
+            ..Default::default()
+        })
+        .unwrap();
+        let clients: Vec<_> = site.clients.iter().map(|c| c.id.as_deref()).collect();
+        assert_eq!(
+            clients,
+            [Some("known-1"), Some("active-2"), None, None],
+            "the known record's id first; none that is unusable, or for a member only its group lists"
+        );
+        let devices: Vec<_> = site.devices.iter().map(|d| d.id.as_deref()).collect();
+        assert_eq!(devices, [Some("device-1"), None, None]);
     }
 
     fn client(mac: &str, groups: &[&str]) -> WClient {
