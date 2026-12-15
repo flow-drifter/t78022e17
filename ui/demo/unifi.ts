@@ -264,13 +264,9 @@ function write(u: Inventory, { op, generation, edge }: WriteBody, status: Status
     const { mac, profile, allowed = [] } = op.set_profiles;
     const d = u.stations.find(d => d.edge === edge && d.mac === mac);
     if (!d) return refuse("Device unavailable.");
-    const names = (x: { profiles: string[]; allowed: string[] }) => [...x.profiles.map(p => "Profile:" + p), ...x.allowed.map(p => "Allow:" + p)];
-    const before = names(d);
     d.profiles = profile ? [profile] : [];
     d.allowed = allowed.filter(p => p !== profile);
-    const after = names(d);
-    const change = { mac, add: after.filter(n => !before.includes(n)), remove: before.filter(n => !after.includes(n)) };
-    made = isDevice(d) ? { set_device_tags: change } : { set_client_groups: change };
+    made = { set_profiles: { kind: isDevice(d) ? "device_tag" : "client_group", mac, profile, allowed: d.allowed } };
   }
   u.revision++;
   const receipt: WriteView = { id, edge, op: made, state: "verified", requested_at: iso(now), verified_at: iso(now),

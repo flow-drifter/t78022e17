@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use jiff::Timestamp;
 use picket_api::unifi::{
     Capabilities, ControllerError, ControllerWrite, GroupKind, Inventory, ObjectRole, Role, SiteInventory,
-    WriteOp, WriteResult, WriteState,
+    WriteOp, WriteResult, WriteState, access_names, gives_access,
 };
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 
@@ -356,9 +356,13 @@ fn keep_deletions(tx: &Transaction<'_>, id: &str, now: Timestamp) -> CoreResult<
              WHERE edge_id = ?1 AND generation = ?2 AND op_kind = 'create_group' AND created_object IS NOT NULL"
         ))?;
         for w in st.query_map(params![c.edge, c.generation], write_row)? {
+            // One the snapshot holds goes by its name there.
             if let Some(w) = w?
                 && let (WriteOp::CreateGroup { kind, name }, Some(object)) = (w.op, w.created)
                 && names.contains(&name)
+                && !super::objects::lists(&inv)
+                    .iter()
+                    .any(|(k, l)| *k == kind && l.iter().any(|g| g.id == object))
             {
                 found.push((c.edge.clone(), c.generation.clone(), kind, object, name));
             }
@@ -894,8 +898,7 @@ fn write_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Option<WriteRow>> {
 pub fn op_kind(op: &WriteOp) -> (&'static str, &str) {
     match op {
         WriteOp::RenameClient { mac, .. } => ("rename_client", mac),
-        WriteOp::SetClientGroups { mac, .. } => ("set_client_groups", mac),
-        WriteOp::SetDeviceTags { mac, .. } => ("set_device_tags", mac),
+        WriteOp::SetProfiles { mac, .. } => ("set_profiles", mac),
         WriteOp::CreateGroup { name, .. } => ("create_group", name),
         WriteOp::MergeGroups { name, .. } => ("merge_groups", name),
         WriteOp::DeleteGroup { name, .. } => ("delete_group", name),
@@ -1136,23 +1139,17 @@ pub fn shows(inv: &SiteInventory, op: &WriteOp) -> bool {
         GroupKind::ClientGroup => &inv.groups,
         GroupKind::DeviceTag => &inv.tags,
     };
-    let member = |groups: &[picket_api::unifi::Group], g: &str, mac: &str| {
-        groups
-            .iter()
-            .any(|x| x.id == g && x.members.iter().any(|m| m == mac))
-    };
     match op {
         WriteOp::RenameClient { mac, name } => inv
             .clients
             .iter()
             .any(|c| &c.mac == mac && c.name.as_deref().unwrap_or("") == name),
-        WriteOp::SetClientGroups { mac, add, remove } => {
-            add.iter().all(|g| member(&inv.groups, g, mac))
-                && !remove.iter().any(|g| member(&inv.groups, g, mac))
-        }
-        WriteOp::SetDeviceTags { mac, add, remove } => {
-            add.iter().all(|g| member(&inv.tags, g, mac)) && !remove.iter().any(|g| member(&inv.tags, g, mac))
-        }
+        WriteOp::SetProfiles {
+            kind,
+            mac,
+            profile,
+            allowed,
+        } => gives_access(list(kind), mac, &access_names(profile.as_deref(), allowed)),
         WriteOp::CreateGroup { kind, name } => list(kind).iter().any(|g| &g.name == name),
         WriteOp::MergeGroups { kind, from: id, .. } | WriteOp::DeleteGroup { kind, id, .. } => {
             !list(kind).iter().any(|g| &g.id == id)

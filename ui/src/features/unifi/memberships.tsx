@@ -40,7 +40,7 @@ function operation(op: WriteView["op"]) {
   if ("merge_groups" in op) return "Merge duplicates of " + op.merge_groups.name;
   if ("delete_group" in op) return "Delete " + op.delete_group.name;
   if ("rename_client" in op) return "Rename " + op.rename_client.mac;
-  return "Change profiles of " + ("set_client_groups" in op ? op.set_client_groups.mac : op.set_device_tags.mac);
+  return "Change profiles of " + op.set_profiles.mac;
 }
 
 /** The recent writes to `edge`'s controller. */

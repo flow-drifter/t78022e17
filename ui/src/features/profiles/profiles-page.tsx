@@ -1,6 +1,6 @@
 import { EdgeSelector } from "@/components/patterns/scope";
 import { useScope } from "@/features/unifi/shared";
-import { useProfileUsage } from "@/features/unifi/usage";
+import { deviceCount, useProfileUsage } from "@/features/unifi/usage";
 import { profileColour } from "@/features/unifi/listing";
 import { cn } from "@/lib/utils";
 import { Link, useNavigate } from "@tanstack/react-router";
@@ -65,11 +65,12 @@ function columns(usage: ReturnType<typeof useProfileUsage>["data"], edge?: strin
         const members = used?.members.filter(m => !edge || edge === m.edge) ?? [];
         if (!rows.length && !members.length) return edge ? "None on this edge" : "Unassigned";
         const count = new Set([...rows, ...members].map(b => b.edge)).size;
+        const devices = deviceCount(members);
         const inactive = rows.filter(b => b.state !== "active").length;
         return <>
           <div className="font-medium">{[
             rows.length > 0 && `${rows.length} ${rows.length === 1 ? "network" : "networks"}`,
-            members.length > 0 && `${members.length} ${members.length === 1 ? "device" : "devices"}`,
+            devices > 0 && `${devices} ${devices === 1 ? "device" : "devices"}`,
           ].filter(Boolean).join(" · ")}</div>
           <span className="text-caption text-muted-foreground">{count} {count === 1 ? "edge" : "edges"}</span>
           {inactive > 0 && <span className="text-caption text-attention-foreground"> · {inactive} inactive</span>}

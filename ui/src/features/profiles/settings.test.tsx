@@ -618,7 +618,7 @@ describe("deleting a profile", () => {
     await user.click(await screen.findByRole("button", { name: /Delete profile/ }, T));
     const dialog = await screen.findByRole("alertdialog", { name: "Delete the profile Spare?" }, T);
     const row = (name: string) => within(dialog).getByText(name).closest("li");
-    expect(row("Tablet")).toHaveTextContent("goes back to its network’s profile, or is blocked without one");
+    expect(row("Tablet")).toHaveTextContent("goes back to its network’s profile unless another Profile group gives it one, or is blocked without either");
     expect(row("Laptop")).toHaveTextContent("can no longer ask for it over DoH or DoT");
     expect(row("Switch")).toHaveTextContent("has its DNS blocked");
   });

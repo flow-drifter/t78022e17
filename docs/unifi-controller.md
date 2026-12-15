@@ -82,13 +82,18 @@ or add and remove members in UniFi.
 
 Leave the names as they are. Picket reads the profile from the name, so renaming
 `Picket:Profile:kids` takes that profile from its members, and Picket creates a new, empty group.
-If you make a second group with exactly the same name, Picket moves its members into one and deletes
-the other. Use only Picket's own group in a UniFi firewall or traffic rule, not a duplicate you made:
-a rule can be left naming a group that is gone.
+If there are two with exactly the same name, Picket keeps the one with the lowest ID, moves the
+other's members into it and deletes the other, whoever made them. Before you use one in a UniFi
+firewall or traffic rule, check that it has no duplicate: a rule can be left naming a group that is
+gone.
+
+Saving a client's or device's profiles in Picket puts it in exactly those groups or tags, and takes
+it out of every other one whose name starts with `Picket:Profile:` or `Picket:Allow:`. Its other
+groups and tags stay.
 
 A group or tag with one of these prefixes and anything else after it, such as
 `Picket:Profile:Kids` with a capital, raises the alert **UniFi group or tag needs attention**.
-Picket does not use or change it. Rename or delete it in UniFi.
+Picket does not use, merge or delete it. Rename or delete it in UniFi.
 
 Deleting a profile in Picket deletes its groups and tags on every edge's controller, even if they
 have members. On an edge that is offline this happens once it reconnects. The page lists who loses

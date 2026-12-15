@@ -22670,71 +22670,41 @@
           },
           {
             "additionalProperties": false,
-            "description": "Add the client to and remove it from client groups, leaving its other memberships.",
+            "description": "Give a client or UniFi device these profiles through Picket's groups or tags: it is in those of\nthem, and in no other that Picket's names claim. Its other memberships stay.",
             "properties": {
-              "set_client_groups": {
+              "set_profiles": {
                 "properties": {
-                  "add": {
+                  "allowed": {
                     "default": [],
+                    "description": "The profiles it may name besides.",
                     "items": {
                       "type": "string"
                     },
                     "type": "array"
+                  },
+                  "kind": {
+                    "$ref": "#/components/schemas/GroupKind"
                   },
                   "mac": {
                     "type": "string"
                   },
-                  "remove": {
-                    "default": [],
-                    "items": {
-                      "type": "string"
-                    },
-                    "type": "array"
+                  "profile": {
+                    "default": null,
+                    "type": [
+                      "string",
+                      "null"
+                    ]
                   }
                 },
                 "required": [
+                  "kind",
                   "mac"
                 ],
                 "type": "object"
               }
             },
             "required": [
-              "set_client_groups"
-            ],
-            "type": "object"
-          },
-          {
-            "additionalProperties": false,
-            "description": "Add the device to and remove it from device tags, leaving its other tags.",
-            "properties": {
-              "set_device_tags": {
-                "properties": {
-                  "add": {
-                    "default": [],
-                    "items": {
-                      "type": "string"
-                    },
-                    "type": "array"
-                  },
-                  "mac": {
-                    "type": "string"
-                  },
-                  "remove": {
-                    "default": [],
-                    "items": {
-                      "type": "string"
-                    },
-                    "type": "array"
-                  }
-                },
-                "required": [
-                  "mac"
-                ],
-                "type": "object"
-              }
-            },
-            "required": [
-              "set_device_tags"
+              "set_profiles"
             ],
             "type": "object"
           },

@@ -1080,11 +1080,7 @@ async fn profiles_are_set_through_pickets_groups() {
         (StatusCode::CONFLICT, &json!("not_ready")),
         "{v}"
     );
-    for op in [
-        set("aa:00:00:00:00:77", "kids"),
-        set(MAC2, "nope"),
-        set(MAC1, "kids"),
-    ] {
+    for op in [set("aa:00:00:00:00:77", "kids"), set(MAC2, "nope")] {
         let (st, v) = write(op).await;
         assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY, "{v}");
     }
@@ -1092,7 +1088,7 @@ async fn profiles_are_set_through_pickets_groups() {
     assert_eq!(st, StatusCode::ACCEPTED, "{v}");
     assert_eq!(
         v["op"],
-        json!({"set_client_groups": {"mac": MAC2, "add": ["g-kids"], "remove": []}})
+        json!({"set_profiles": {"kind": "client_group", "mac": MAC2, "profile": "kids", "allowed": []}})
     );
     let (_, clients) = get(&c, &format!("/unifi/clients?edge={}", e1.id)).await;
     assert_eq!(clients[0]["profiles"], json!(["kids"]), "{clients}");
@@ -1162,6 +1158,51 @@ async fn groups_made_as_their_profile_is_deleted_are_deleted() {
         .collect();
     gone.sort();
     assert_eq!(gone, ["g-kids", "new-0", "new-1", "new-2"]);
+
+    // One renamed to no profile's name is no longer deleted, so it is reported.
+    let mut renamed = read("r3", Timestamp::now(), true, true, "Emma");
+    renamed["site"] = shown["site"].take();
+    renamed["site"]["groups"][0]["name"] = json!("Picket:Profile:kidz");
+    post_read(&c, &e1, &renamed).await;
+    check(&c).await;
+    let (_, alerts) = get(&c, "/alerts?kind=unifi_profile_object&state=open").await;
+    let names: Vec<&Value> = alerts["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|a| &a["details"]["name"])
+        .collect();
+    assert_eq!(names, [&json!("Picket:Profile:kidz")], "{alerts}");
+}
+
+/// A group Picket made for one profile and someone renamed for another goes with the second.
+#[tokio::test]
+async fn a_renamed_group_is_deleted_with_the_profile_it_names() {
+    let (c, e1, _e2) = setup(json!({})).await;
+    post_read(&c, &e1, &read("r1", Timestamp::now(), true, true, "Emma")).await;
+    check(&c).await;
+    let kids = json!({"create_group": {"kind": "client_group", "name": "Picket:Allow:kids"}});
+    let (id, _) = asked(&c, &e1)
+        .await
+        .into_iter()
+        .find(|(_, o)| *o == kids)
+        .unwrap();
+    let mut hi = hello("b1");
+    let at = Timestamp::now().as_second() - 2;
+    hi["applied"] = json!({"controller_writes": {id: {"state": "verified", "at": at, "created": "x"}}});
+    let (_ws, _) = e1.session(hi).await;
+    let mut r = read("r2", Timestamp::now(), true, true, "Emma");
+    let groups = r["site"]["groups"].as_array_mut().unwrap();
+    groups.push(json!({"id": "x", "name": "Picket:Allow:home", "members": []}));
+    post_read(&c, &e1, &r).await;
+    for p in ["home", "kids"] {
+        let (st, v) = send_ui(&c, Method::DELETE, &format!("/profiles/{p}"), None).await;
+        assert!(st.is_success(), "{v}");
+    }
+    check(&c).await;
+    let delete = json!({"delete_group": {"kind": "client_group", "id": "x", "name": "Picket:Allow:home"}});
+    let all = asked(&c, &e1).await;
+    assert!(all.iter().any(|(_, o)| *o == delete), "{all:?}");
 }
 
 /// Every profile gets its groups and tags without being asked for, each once; a deleted profile's

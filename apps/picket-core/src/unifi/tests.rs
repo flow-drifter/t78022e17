@@ -379,7 +379,7 @@ fn only_a_deleted_profiles_own_objects_are_deleted() {
 }
 
 #[test]
-fn a_change_of_profiles_touches_only_pickets_own_groups() {
+fn a_change_of_profiles_is_checked_against_the_site() {
     let m = model();
     let caps = Capabilities {
         groups: true,
@@ -387,13 +387,6 @@ fn a_change_of_profiles_touches_only_pickets_own_groups() {
         ..Capabilities::default()
     };
     let mut inv = complete_site();
-    inv.groups.push(group("mine", "Printers", &[1]));
-    inv.groups.push(group("typo", "Picket:Profile:Kids", &[1]));
-    for g in &mut inv.groups {
-        if ["Picket:Profile:kids", "Picket:Allow:adults"].contains(&g.name.as_str()) {
-            g.members.push(mac(1));
-        }
-    }
     let set = |mac: String, profile: Option<&str>, allowed: &[&str]| {
         write_op(
             &WriteRequest::SetProfiles {
@@ -406,34 +399,25 @@ fn a_change_of_profiles_touches_only_pickets_own_groups() {
             &caps,
         )
     };
+    let op = |kind, mac: String, profile: Option<&str>, allowed: &[&str]| WriteOp::SetProfiles {
+        kind,
+        mac,
+        profile: profile.map(Into::into),
+        allowed: allowed.iter().map(|p| (*p).into()).collect(),
+    };
+    // Its own profile isn't allowed besides. The kind is the one DNS goes by.
     assert_eq!(
-        set(mac(1), Some("home"), &["adults", "infra", "home"]).unwrap(),
-        WriteOp::SetClientGroups {
-            mac: mac(1),
-            add: vec!["Profile-home".into(), "Allow-infra".into()],
-            remove: vec!["Profile-kids".into()],
-        }
-    );
-    assert_eq!(
-        set(mac(1), None, &[]).unwrap(),
-        WriteOp::SetClientGroups {
-            mac: mac(1),
-            add: vec![],
-            remove: vec!["Allow-adults".into(), "Profile-kids".into()],
-        }
+        set(mac(1), Some("home"), &["infra", "adults", "home"]).unwrap(),
+        op(GroupKind::ClientGroup, mac(1), Some("home"), &["adults", "infra"])
     );
     let gateway = "dd:00:00:00:00:01".to_owned();
     assert_eq!(
         set(gateway.clone(), Some("infra"), &[]).unwrap(),
-        WriteOp::SetDeviceTags {
-            mac: gateway,
-            add: vec!["Profile-infra".into()],
-            remove: vec![],
-        }
+        op(GroupKind::DeviceTag, gateway, Some("infra"), &[])
     );
     for bad in [
-        set(mac(1), Some("kids"), &["adults"]),
         set(mac(1), Some("nope"), &[]),
+        set(mac(1), None, &["nope"]),
         set(mac(77), Some("kids"), &[]),
     ] {
         assert!(matches!(bad, Err(CoreError::Invalid(_))), "{bad:?}");
@@ -736,15 +720,21 @@ fn reads_show_writes() {
     assert!(!store::shows(&inv, &rename));
     inv.clients[1].name = Some("Printer".into());
     assert!(store::shows(&inv, &rename));
-    let join = WriteOp::SetClientGroups {
+    // In the profile's group and in no other of Picket's; someone else's group is no matter.
+    let join = WriteOp::SetProfiles {
+        kind: GroupKind::ClientGroup,
         mac: mac(2),
-        add: vec!["g-kids".into()],
-        remove: vec!["g-unrelated".into()],
+        profile: Some("kids".into()),
+        allowed: vec![],
     };
-    inv.groups[1].members.push(mac(2));
+    inv.groups = vec![
+        group("g1", "Picket:Profile:kids", &[]),
+        group("g2", "Picket:Allow:home", &[2]),
+        group("g3", "Printers", &[2]),
+    ];
     assert!(!store::shows(&inv, &join));
     inv.groups[0].members.push(mac(2));
-    assert!(!store::shows(&inv, &join), "still in g-unrelated");
+    assert!(!store::shows(&inv, &join), "still in another of Picket's");
     inv.groups[1].members.clear();
     assert!(store::shows(&inv, &join));
     let create = WriteOp::CreateGroup {

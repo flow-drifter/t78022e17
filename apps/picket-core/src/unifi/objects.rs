@@ -175,7 +175,9 @@ fn problems(
     let mut out = Vec::new();
     for (kind, list) in lists(inv) {
         for g in list {
-            let going = deletions.iter().any(|d| d.kind == kind && d.id == g.id);
+            let going = deletions
+                .iter()
+                .any(|d| d.kind == kind && d.id == g.id && d.name == g.name);
             if !claims(&g.name) || owned(g, model).is_some() || going {
                 continue;
             }
@@ -236,11 +238,17 @@ pub async fn reconcile(state: &AppState, model: &Model, inputs: &Inputs) -> Core
         };
         let inv = &snap.inventory;
         let want = plan(inv, &caps, model, &deletions);
-        // The newest request for the same change decides: asked lately, or failed.
+        // The newest request for the same change decides when to ask again, and the newest the edge
+        // answered whether it failed.
         let last = |op: &WriteOp| recent.iter().find(|w| &w.op == op);
+        let answered = |op: &WriteOp| {
+            recent
+                .iter()
+                .find(|w| &w.op == op && !["requested", "expired"].contains(&w.state.as_str()))
+        };
         let failed: Vec<_> = want
             .iter()
-            .filter_map(|op| last(op).filter(|w| w.state == "failed").map(|w| (op, w)))
+            .filter_map(|op| answered(op).filter(|w| w.state == "failed").map(|w| (op, w)))
             .collect();
         alerts.extend(problems(edge, inv, model, &deletions, &failed));
         let usable = super::api::writable_read(&c, multi_site, reads.1.as_ref(), now).is_ok()

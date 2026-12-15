@@ -163,7 +163,7 @@ const FIX: Record<string, (a: Alert, d: Details) => Fix> = {
   unifi_read_failed: controller,
   unifi_snapshot_stale: controller,
   unifi_snapshot_expired: controller,
-  unifi_profile_object: (a) => ({ how: "In UniFi, rename or delete the group or tag the details name, unless it ends in exactly a profile’s ID. If Picket could not make a change, the details say why.", places: [{ label: "Open profiles", to: "/profiles" }, edge(a, "Open its UniFi tab", "unifi")] }),
+  unifi_profile_object: (a) => ({ how: "If it matches no profile, its name is like one of Picket’s but not exactly Picket:Profile: or Picket:Allow: and a profile’s ID, capitals included: rename or delete it in UniFi. Otherwise Picket could not make a change, and the details say why.", places: [{ label: "Open profiles", to: "/profiles" }, edge(a, "Open its UniFi tab", "unifi")] }),
   release_invalid: () => ({ how: "Install core again from a release you trust: the edge release it came with does not pass its check.", places: [STATUS] }),
   lanca_listener_other_root: (a) => ({ how: "Check that core's clock is synchronised and that the edge asks for new certificates.", places: [{ label: "Open the LAN CA", to: "/lan-ca" }, edge(a, "Open the edge")] }),
 

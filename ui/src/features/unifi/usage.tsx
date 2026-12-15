@@ -21,14 +21,17 @@ export const isUsed = (usage: ProfileUsage | undefined) => !!usage && usage.bind
 /** Where a member is listed, found by its MAC. */
 export const memberPage = (m: ProfileMember) => m.kind === "device_tag" ? "/unifi-devices" as const : "/client-devices" as const;
 
-/** What is left to do for one edge's groups and tags, or nothing. */
-function unfinished(objects: ProfileObject[]) {
+/** How many clients and UniFi devices these are: one can be listed as both profile and allowed. */
+export const deviceCount = (members: ProfileMember[]) => new Set(members.map((m) => [m.edge, m.kind, m.mac].join(" "))).size;
+
+/** Whether one edge's groups and tags are there, and what is left to do. */
+function readiness(objects: ProfileObject[]) {
   const count = (state: ProfileObject["state"]) => objects.filter((o) => o.state === state).length;
   return [
     count("missing") > 0 && `${count("missing")} of ${objects.length} not in UniFi yet. Picket creates them.`,
     count("duplicated") > 0 && "Duplicates in UniFi. Picket merges them.",
     count("unsupported") > 0 && "This controller does not offer all of them.",
-  ].filter(Boolean).join(" ");
+  ].filter(Boolean).join(" ") || "Ready.";
 }
 
 export function ProfileAssignments({ profile }: { profile: string }) {
@@ -40,12 +43,9 @@ export function ProfileAssignments({ profile }: { profile: string }) {
         if (!usage) return null;
         const { bindings, members, objects } = usage;
         const edgeCount = usage.edges.length === 1 ? "1 edge" : `${usage.edges.length} edges`;
+        const devices = deviceCount(members);
         const edges = [...new Set(objects.map((o) => o.edge))];
-        const problems = edges.flatMap((edge) => {
-          const text = unfinished(objects.filter((o) => o.edge === edge));
-          return text ? [{ edge, text }] : [];
-        });
-        if (!isUsed(usage) && !problems.length) return null;
+        if (!isUsed(usage) && !edges.length) return null;
         return (
           <Panel title={isUsed(usage) ? `Used on ${edgeCount}` : "UniFi groups and tags"}
             description={isUsed(usage) ? "Editing this shared profile affects everything below. Change a network, client or UniFi device on its own page." : undefined}>
@@ -63,7 +63,7 @@ export function ProfileAssignments({ profile }: { profile: string }) {
               </li>)}
             </ul>
             {!!members.length && <details className="mt-3 text-small">
-              <summary className="w-fit cursor-pointer font-medium">{members.length} {members.length === 1 ? "device has" : "devices have"} it as {members.length === 1 ? "its" : "their"} own</summary>
+              <summary className="w-fit cursor-pointer font-medium">{devices} {devices === 1 ? "device has" : "devices have"} it as {devices === 1 ? "its" : "their"} own</summary>
               <ul className="mt-2 grid gap-1 md:grid-cols-2">
                 {members.map((m) => <li key={[m.edge, m.kind, m.role, m.mac].join(" ")}>
                   <Link className="underline underline-offset-2" to={memberPage(m)} search={{ edge: m.edge, q: m.mac }}><SafeText>{m.name || m.mac}</SafeText></Link>
@@ -71,7 +71,7 @@ export function ProfileAssignments({ profile }: { profile: string }) {
                 </li>)}
               </ul>
             </details>}
-            {problems.map(({ edge, text }) => <p key={edge} className="mt-3 text-small text-attention-foreground"><EdgeName edge={edge} /> · UniFi groups and tags: {text}</p>)}
+            {edges.map((edge) => <p key={edge} className="mt-3 text-small"><EdgeName edge={edge} /> · UniFi groups and tags: {readiness(objects.filter((o) => o.edge === edge))}</p>)}
           </Panel>
         );
       }}

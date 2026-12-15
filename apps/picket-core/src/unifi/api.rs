@@ -12,7 +12,7 @@
 //! | `GET network-policies` (`?edge=`), `PUT network-policies` | each network's DNS redirection and destination access, with what the edges proved and the NAT work; one policy changed |
 //! | `DELETE network-policies/cleanup/{marker}` | dismiss a NAT rule Picket can't prove gone |
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use axum::Json;
 use axum::extract::State;
@@ -1377,12 +1377,13 @@ fn usage_of(
     let (mut objects, mut members) = (Vec::new(), Vec::new());
     for (edge, snap) in &inputs.snapshots {
         let inv = &snap.inventory;
+        let clients: HashMap<&str, _> = inv.clients.iter().map(|c| (c.mac.as_str(), c)).collect();
         let name_of = |mac: &str| {
-            let client = inv.clients.iter().find(|c| c.mac == mac);
-            let device = inv.devices.iter().find(|d| d.mac == mac);
+            let client = clients.get(mac);
+            let device = || inv.devices.iter().find(|d| d.mac == mac);
             client
                 .and_then(|c| c.name.clone().or_else(|| c.hostname.clone()))
-                .or_else(|| device.map(|d| d.name.clone()))
+                .or_else(|| device().map(|d| d.name.clone()))
         };
         for (kind, list) in super::objects::lists(inv) {
             let supported = caps.get(edge).is_none_or(|c| match kind {
@@ -1568,8 +1569,7 @@ pub(super) fn new_write_id() -> String {
 }
 
 /// `r` as the edge makes it, checked against the edge's snapshot `inv`, the read's capabilities and
-/// the model. A change of profiles becomes the difference in Picket's own groups or tags: the
-/// others are UniFi's.
+/// the model. A MAC in both lists is a UniFi device, as it is for DNS.
 pub fn write_op(
     r: &WriteRequest,
     model: &Model,
@@ -1603,10 +1603,10 @@ pub fn write_op(
     if !device && !inv.clients.iter().any(|c| &c.mac == mac) {
         return bad(format!("op.mac: site has no client or device {mac:?}"));
     }
-    let (list, can, what) = if device {
-        (&inv.tags, caps.tags, "device tags")
+    let (kind, list, can, what) = if device {
+        (GroupKind::DeviceTag, &inv.tags, caps.tags, "device tags")
     } else {
-        (&inv.groups, caps.groups, "client groups")
+        (GroupKind::ClientGroup, &inv.groups, caps.groups, "client groups")
     };
     if !can {
         return Err(CoreError::ConflictCode(
@@ -1622,45 +1622,23 @@ pub fn write_op(
         return bad(format!("op: no profile {p:?}"));
     }
     // A profile that is already its own needs no permission beside.
-    let wanted: BTreeSet<(wire::ObjectRole, &str)> = profile
-        .iter()
-        .map(|p| (wire::ObjectRole::Profile, p.as_str()))
-        .chain(
-            allowed
-                .iter()
-                .filter(|p| Some(*p) != profile.as_ref())
-                .map(|p| (wire::ObjectRole::Allow, p.as_str())),
-        )
-        .collect();
-    let mut add = Vec::new();
-    for (role, p) in &wanted {
-        let name = role.object_name(p);
-        let mut named: Vec<&wire::Group> = list.iter().filter(|g| g.name == name).collect();
-        named.sort_by(|a, b| a.id.cmp(&b.id));
-        let Some(first) = named.first() else {
+    let mut allowed = allowed.clone();
+    allowed.retain(|p| Some(p) != profile.as_ref());
+    allowed.sort();
+    allowed.dedup();
+    for name in wire::access_names(profile.as_deref(), &allowed) {
+        if !list.iter().any(|g| g.name == name) {
             return Err(CoreError::ConflictCode(
                 "not_ready",
                 format!("{name:?} isn't in UniFi yet: Picket is creating it, try again shortly"),
             ));
-        };
-        if !named.iter().any(|g| g.members.contains(mac)) {
-            add.push(first.id.clone());
         }
     }
-    let remove: Vec<String> = list
-        .iter()
-        .filter(|g| g.members.contains(mac))
-        .filter(|g| super::objects::owned(g, model).is_some_and(|o| !wanted.contains(&o)))
-        .map(|g| g.id.clone())
-        .collect();
-    if add.is_empty() && remove.is_empty() {
-        return bad("op: it has these profiles already".into());
-    }
-    let mac = mac.clone();
-    Ok(if device {
-        WriteOp::SetDeviceTags { mac, add, remove }
-    } else {
-        WriteOp::SetClientGroups { mac, add, remove }
+    Ok(WriteOp::SetProfiles {
+        kind,
+        mac: mac.clone(),
+        profile: profile.clone(),
+        allowed,
     })
 }
 

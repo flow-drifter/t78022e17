@@ -59,6 +59,21 @@ impl ObjectRole {
     }
 }
 
+/// The names of the groups or tags that give `profile` and `allowed`.
+pub fn access_names(profile: Option<&str>, allowed: &[String]) -> Vec<String> {
+    let allow = allowed.iter().map(|p| ObjectRole::Allow.object_name(p));
+    let own = profile.map(|p| ObjectRole::Profile.object_name(p));
+    own.into_iter().chain(allow).collect()
+}
+
+/// Whether `list` gives `mac` exactly [`access_names`]: in one of each name, and in no other of
+/// Picket's.
+pub fn gives_access(list: &[Group], mac: &str, names: &[String]) -> bool {
+    let mut held = list.iter().filter(|g| g.members.iter().any(|m| m == mac));
+    let others = |g: &Group| ObjectRole::of(&g.name).is_some() && !names.contains(&g.name);
+    names.iter().all(|n| held.clone().any(|g| &g.name == n)) && !held.any(others)
+}
+
 /// The `$ctag` value of every query `profile` answers: `picket_<profile>`, each `-` as `_`, since a
 /// rule's tag takes only `a-z`, `0-9` and `_`. A profile id has no `_`, so no two profiles share one,
 /// and the prefix keeps them apart from the tags published lists use (`device_phone`).
@@ -488,21 +503,16 @@ pub enum GroupKind {
 pub enum WriteOp {
     /// Set a client's alias (empty clears it).
     RenameClient { mac: String, name: String },
-    /// Add the client to and remove it from client groups, leaving its other memberships.
-    SetClientGroups {
+    /// Give a client or UniFi device these profiles through Picket's groups or tags: it is in those of
+    /// them, and in no other that Picket's names claim. Its other memberships stay.
+    SetProfiles {
+        kind: GroupKind,
         mac: String,
         #[serde(default)]
-        add: Vec<String>,
+        profile: Option<String>,
+        /// The profiles it may name besides.
         #[serde(default)]
-        remove: Vec<String>,
-    },
-    /// Add the device to and remove it from device tags, leaving its other tags.
-    SetDeviceTags {
-        mac: String,
-        #[serde(default)]
-        add: Vec<String>,
-        #[serde(default)]
-        remove: Vec<String>,
+        allowed: Vec<String>,
     },
     /// Create an empty group or tag with this name, one of Picket's.
     CreateGroup { kind: GroupKind, name: String },
@@ -1384,14 +1394,15 @@ mod tests {
             id: "w-0123456789ab".into(),
             generation: "g1".into(),
             site: "5f00aa".into(),
-            op: WriteOp::SetClientGroups {
+            op: WriteOp::SetProfiles {
+                kind: GroupKind::ClientGroup,
                 mac: "aa:bb:cc:dd:ee:01".into(),
-                add: vec!["g1".into()],
-                remove: vec![],
+                profile: Some("kids".into()),
+                allowed: vec![],
             },
         };
         let v = serde_json::to_value(&w).unwrap();
-        assert_eq!(v["op"]["set_client_groups"]["add"][0], "g1", "{v}");
+        assert_eq!(v["op"]["set_profiles"]["profile"], "kids", "{v}");
         let back: ControllerWrite = serde_json::from_value(v).unwrap();
         assert_eq!(back, w);
         let c: WriteOp =

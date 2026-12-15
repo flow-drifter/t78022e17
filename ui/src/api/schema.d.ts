@@ -10127,16 +10127,14 @@ export type WriteOp = {
         name: string;
     };
 } | {
-    set_client_groups: {
-        add?: Array<string>;
+    set_profiles: {
+        /**
+         * The profiles it may name besides.
+         */
+        allowed?: Array<string>;
+        kind: GroupKind;
         mac: string;
-        remove?: Array<string>;
-    };
-} | {
-    set_device_tags: {
-        add?: Array<string>;
-        mac: string;
-        remove?: Array<string>;
+        profile?: string | null;
     };
 } | {
     create_group: {

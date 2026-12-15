@@ -198,7 +198,7 @@ describe("UniFi assignments", () => {
 
   it("gives a client a profile and additional ones in one change, and distinguishes accepted from activated", async () => {
     const user = userEvent.setup();
-    const op = { set_client_groups: { mac: client.mac, add: ["g1", "g2"], remove: [] } };
+    const op = { set_profiles: { kind: "client_group", mac: client.mac, profile: "kids", allowed: ["guests"] } };
     const accepted = { ...scope, id: "command1", requested_at: seen, op, state: "accepted", error: null, created: null, activation: [{ edge: scope.edge, active: false }] };
     const { calls } = inventory(true, [
       { method: "POST", path: "/unifi/writes", status: 202, body: accepted },

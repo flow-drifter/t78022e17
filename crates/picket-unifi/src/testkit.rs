@@ -88,6 +88,8 @@ pub struct State {
     /// Creations answer without the new object's id.
     pub anonymous_creates: bool,
     pub oversized_create: bool,
+    /// Changes of a group's or tag's members are answered 200 and not made.
+    pub ignore_member_changes: bool,
     /// The next NAT create is refused (500), and nothing is made.
     pub refuse_nat_create: bool,
     /// The next NAT create is made but answered 502 (an answer lost on the way).
@@ -543,6 +545,9 @@ impl State {
                 }
                 _ => status(404),
             },
+            ("PUT", "device-tags" | "network-members-group", Some(_)) if self.ignore_member_changes => {
+                ok(body)
+            }
             ("PUT", "device-tags", Some(id)) => site.update_tag(id, &body),
             ("DELETE", "device-tags", Some(id)) => {
                 let tags = site.tags.as_mut().map(|t| (t.len(), t));

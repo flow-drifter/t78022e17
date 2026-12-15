@@ -5,7 +5,7 @@ import type { ProfileMember, ProfileUsage } from "@/api/schema";
 import type { ProfileDef } from "@/api/types";
 import { formatNumber } from "@/lib/format";
 import { QueryPreviewTrigger } from "@/features/preview/query-preview";
-import { memberPage, useProfileUsage } from "@/features/unifi/usage";
+import { deviceCount, memberPage, useProfileUsage } from "@/features/unifi/usage";
 import { SafeText } from "@/components/patterns/text";
 import { useReach, type Reach } from "./data";
 import { bodyOf, changeLines, type ProfileValues } from "./model";
@@ -48,7 +48,7 @@ export function deletionConsumers(usage: ProfileUsage | undefined): Consumers {
     state: "known",
     items: members(usage, (m) => {
       if (m.role === "allow") return "can no longer ask for it over DoH or DoT";
-      return m.kind === "device_tag" ? "has its DNS blocked" : "goes back to its network’s profile, or is blocked without one";
+      return m.kind === "device_tag" ? "has its DNS blocked, unless another Profile tag gives it one" : "goes back to its network’s profile unless another Profile group gives it one, or is blocked without either";
     }),
   };
 }
@@ -99,7 +99,7 @@ export function ProfileImpact({
         ...changes,
         usage.isError && "Assignments could not be verified.",
         !!row?.bindings.length && <>Networks affected · <SafeText>{row.bindings.map((b) => [b.edge, b.name || b.object].join(" / ")).join(", ")}</SafeText></>,
-        !!row?.members.length && `Clients and UniFi devices with it as their own · ${formatNumber(row.members.length)}`,
+        !!row?.members.length && `Clients and UniFi devices with it as their own · ${formatNumber(deviceCount(row.members))}`,
         reachLine(reach),
         "Edges use the change once they apply it. Offline edges follow when they reconnect.",
       ]}
