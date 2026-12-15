@@ -387,7 +387,10 @@ async fn status(State(s): State<SharedState>) -> ApiResult<Json<StatusView>> {
                 .collect::<rusqlite::Result<_>>()?;
             let mut reads = BTreeMap::new();
             for e in edges {
-                let r = store::last_reads(c, &e)?;
+                let r = (
+                    store::last_reads(c, &e)?,
+                    store::multi_site_since_complete(c, &e)?,
+                );
                 reads.insert(e, r);
             }
             Ok::<_, CoreError>((reads, store::edge_states(c)?, names))
@@ -432,13 +435,13 @@ async fn status(State(s): State<SharedState>) -> ApiResult<Json<StatusView>> {
                 Some(i) if applied.as_deref() == Some(i.lease.id.as_str()) => AssignmentState::Active,
                 Some(_) => AssignmentState::Pending,
             };
-            let (last, complete) = reads.remove(&c.edge).unwrap_or_default();
+            let ((last, complete), multi_site) = reads.remove(&c.edge).unwrap_or_default();
             Some(EdgeStatus {
                 edge: def.id.clone(),
                 name: def.name.clone(),
                 controller: controller_view(c, &model),
                 gateway_unavailable: inputs.gateway_unavailable(&c.edge),
-                writes_enabled: c.writes && writable_read(c, last.as_ref(), complete.as_ref(), now).is_ok(),
+                writes_enabled: c.writes && writable_read(c, multi_site, complete.as_ref(), now).is_ok(),
                 last_read: last.map(read_view),
                 last_complete_read: complete.map(read_view),
                 site,
@@ -1757,18 +1760,18 @@ async fn list_writes(
     ))
 }
 
+/// `multi_site`: a read since the newest complete one reported more than one site
+/// ([`store::multi_site_since_complete`]).
 fn writable_read<'a>(
     c: &Controller,
-    last: Option<&store::ReadRow>,
+    multi_site: bool,
     complete: Option<&'a store::ReadRow>,
     now: jiff::Timestamp,
 ) -> CoreResult<&'a store::ReadRow> {
     // A controller that now lists more than one site is no longer one Picket supports: the
-    // snapshot keeps its lease, but nothing new is written until a supported read succeeds.
-    if last
-        .and_then(|r| r.error.as_ref())
-        .is_some_and(|e| e.code == wire::MULTI_SITE)
-    {
+    // snapshot keeps its lease, but nothing new is written until a supported read succeeds,
+    // whatever other reads fail meanwhile.
+    if multi_site {
         return Err(CoreError::ConflictCode(
             "multi_site_unsupported",
             "the controller's latest read lists more than one site; Picket supports only single-site controllers"
@@ -1827,13 +1830,18 @@ async fn create_write(
         .into());
     }
     let e = body.edge.clone();
-    let (last, complete) =
-        s.db.read(move |c| store::last_reads(c, &e).map_err(CoreError::from))
-            .await?;
+    let ((_, complete), multi_site) =
+        s.db.read(move |c| {
+            Ok::<_, CoreError>((
+                store::last_reads(c, &e)?,
+                store::multi_site_since_complete(c, &e)?,
+            ))
+        })
+        .await?;
     // The role as a recent complete read of this controller found it: one from before a
     // reconciliation stopped, or from another controller (its reads are gone), says nothing.
     let now = inputs.now;
-    let complete = writable_read(&c, last.as_ref(), complete.as_ref(), now)?;
+    let complete = writable_read(&c, multi_site, complete.as_ref(), now)?;
     let Some(snap) = inputs
         .snapshots
         .get(&body.edge)

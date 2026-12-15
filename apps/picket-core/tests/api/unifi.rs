@@ -1215,6 +1215,49 @@ async fn inconsistent_reads_are_refused() {
     );
 }
 
+/// After a read reports more than one site, nothing new is written until a supported read
+/// completes, even when later reads fail for another reason; the snapshot keeps its lease.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn writes_wait_for_a_supported_read_after_a_multi_site_one() {
+    let (c, e1, _e2) = setup(json!({"writes": true})).await;
+    post_read(&c, &e1, &read("r1", Timestamp::now(), true, true, "Emma")).await;
+    let rename = |name: &str| json!({"generation": "", "edge": e1.id, "op": {"rename_client": {"mac": MAC2, "name": name}}});
+    let write = |name: &'static str| {
+        let (c, e1) = (&c, &e1);
+        async move {
+            let mut body = rename(name);
+            body["generation"] = json!(generation(c, e1).await);
+            send_ui(c, Method::POST, "/unifi/writes", Some(body)).await
+        }
+    };
+    assert_eq!(write("A").await.0, StatusCode::ACCEPTED);
+    assert_eq!(edge_status(&c, &e1).await["writes_enabled"], true);
+    let failed = |id: &str, code: &str| {
+        let mut r = read(id, Timestamp::now(), false, true, "Emma");
+        r.as_object_mut().unwrap().remove("site");
+        r["error"] = json!({"code": code, "detail": "read failed"});
+        r
+    };
+    for (id, code) in [("r2", "multi_site_unsupported"), ("r3", "timeout")] {
+        post_read(&c, &e1, &failed(id, code)).await;
+        let (st, v) = write("B").await;
+        assert_eq!(
+            (st, &v["error"]["code"]),
+            (StatusCode::CONFLICT, &json!("multi_site_unsupported")),
+            "after {code}: {v}"
+        );
+        assert_eq!(edge_status(&c, &e1).await["writes_enabled"], false);
+        assert_eq!(
+            edge_status(&c, &e1).await["site"]["read_id"],
+            "r1",
+            "the snapshot stays"
+        );
+    }
+    post_read(&c, &e1, &read("r4", Timestamp::now(), true, true, "Emma")).await;
+    assert_eq!(edge_status(&c, &e1).await["writes_enabled"], true);
+    assert_eq!(write("C").await.0, StatusCode::ACCEPTED);
+}
+
 /// An integrated edge that reports an assignment conflict makes core ask it for a read of its own
 /// controller (`requests.controller_refresh`), so a membership change that resolves it is seen
 /// soon; another conflict moments later shares that request, and another edge's controller is

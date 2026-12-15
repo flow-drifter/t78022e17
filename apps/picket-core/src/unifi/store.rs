@@ -499,6 +499,18 @@ fn read_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<ReadRow> {
     })
 }
 
+/// Whether a read of `edge`'s controller since its newest complete one reported more than one
+/// site: until a supported read completes, nothing new is written.
+pub fn multi_site_since_complete(c: &Connection, edge: &str) -> rusqlite::Result<bool> {
+    c.query_row(
+        "SELECT EXISTS (SELECT 1 FROM unifi_reads WHERE edge_id = ?1 AND error_code = ?2
+           AND received_at >= coalesce((SELECT max(received_at) FROM unifi_reads
+               WHERE edge_id = ?1 AND complete = 1), ''))",
+        params![edge, picket_api::unifi::MULTI_SITE],
+        |r| r.get(0),
+    )
+}
+
 /// `edge`'s newest read, and its newest complete one.
 pub fn last_reads(c: &Connection, edge: &str) -> rusqlite::Result<(Option<ReadRow>, Option<ReadRow>)> {
     let q = |filter: &str| {
