@@ -480,6 +480,44 @@ async fn writes_change_only_what_they_name_and_are_read_back() {
     assert!(done.verified && done.created.as_deref() != Some("n1"), "{done:?}");
 }
 
+/// A UniFi device is found and read back in `stat/device`, and renamed by its id. One without a name
+/// is listed with its model's: the reply shows it cleared, and a later read holds nothing against it.
+#[tokio::test]
+async fn a_unifi_device_is_renamed_and_its_name_cleared() {
+    const ID: &str = "3f1b2c4d-0a1b-4c2d-8e3f-5a6b7c8d9e0f";
+    let mut s = site("s1", "default", "admin");
+    s.devices[1]["_id"] = json!(ID);
+    let f = Fixture::start(vec![s], Duration::ZERO).await;
+    let c = client(&f.config());
+    let rename = |mac: &str, name: &str| {
+        let (mac, name) = (mac.into(), name.into());
+        w("w1", WriteOp::RenameDevice { mac, name })
+    };
+    let name = || f.with(|s| s.sites[0].devices[1]["name"].clone());
+    for (to, shown) in [("Hall AP", "Hall AP"), ("", "U7")] {
+        let op = rename("f0:00:00:00:00:02", to);
+        let done = write::apply(&c, "default", &op, &open).await.unwrap();
+        assert!(done.verified, "{to:?}: {done:?}");
+        assert_eq!(name(), shown);
+        let inv = read::read(&c, &f.config(), "r1".into()).await;
+        assert!(write::confirms(&op.op, inv.site.as_ref().unwrap()), "{to:?}");
+    }
+    let path = format!("/proxy/network/api/s/default/rest/device/{ID}");
+    let sent = f.writes_seen();
+    assert_eq!(sent, [(Method::PUT, path.clone()), (Method::PUT, path)]);
+    // A client's MAC, and a device without an id.
+    for (mac, want) in [
+        ("aa:bb:cc:00:00:01", code::NOT_FOUND),
+        ("f0:00:00:00:00:01", code::INCOMPATIBLE),
+    ] {
+        let e = write::apply(&c, "default", &rename(mac, "x"), &open)
+            .await
+            .unwrap_err();
+        assert_eq!(e.code, want);
+    }
+    assert_eq!(f.writes_seen().len(), 2);
+}
+
 /// A save from an older page, or two at once: the last one counts whole, and never adds to the other.
 #[tokio::test]
 async fn the_last_profile_set_is_the_only_one() {

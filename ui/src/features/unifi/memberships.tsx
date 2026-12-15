@@ -40,6 +40,7 @@ function operation(op: WriteView["op"]) {
   if ("merge_groups" in op) return "Merge duplicates of " + op.merge_groups.name;
   if ("delete_group" in op) return "Delete " + op.delete_group.name;
   if ("rename_client" in op) return "Rename " + op.rename_client.mac;
+  if ("rename_device" in op) return "Rename " + op.rename_device.mac;
   if ("remove_member" in op) return "Remove " + op.remove_member.mac + " from a group";
   return "Change profiles of " + op.set_profiles.mac;
 }
@@ -154,13 +155,15 @@ export function AccessEditor({ device: d }: Readonly<{ device: (ClientView | Dev
           </>}
           body={{ generation: d.generation, edge: d.edge, op: { set_profiles: { mac: d.mac, profile: draft.profile, allowed } } }} />
       </fieldset>
-      {!infrastructure && (
-        <div className="flex flex-wrap items-end gap-2 border-t pt-4">
-          <Field className="grow" label="Client alias">{(control) => <Input {...control} disabled={!writable} value={draft.name} onChange={(e) => setDraft({ ...draft, name: e.target.value })} />}</Field>
-          <ControllerWrite disabled={!writable || name === saved.name} label="Rename in UniFi"
-            preview={<p><SafeText>{d.name || d.mac}</SafeText> → <SafeText>{name || "Remove alias"}</SafeText></p>} body={{ generation: d.generation, edge: d.edge, op: { rename_client: { mac: d.mac, name } } }} />
-        </div>
-      )}
+      <div className="flex flex-wrap items-end gap-2 border-t pt-4">
+        <Field className="grow" label={infrastructure ? "Device name" : "Client alias"}>{(control) => <Input {...control} disabled={!writable} value={draft.name} onChange={(e) => setDraft({ ...draft, name: e.target.value })} />}</Field>
+        <ControllerWrite disabled={!writable || name === saved.name} label="Rename in UniFi"
+          preview={<>
+            <p><SafeText>{d.name || d.mac}</SafeText> → <SafeText>{name || (infrastructure ? "Remove name" : "Remove alias")}</SafeText></p>
+            {infrastructure && <p>The device will briefly re-provision.</p>}
+          </>}
+          body={{ generation: d.generation, edge: d.edge, op: infrastructure ? { rename_device: { mac: d.mac, name } } : { rename_client: { mac: d.mac, name } } }} />
+      </div>
     </div>
   );
 }

@@ -62,6 +62,10 @@ UniFi and check the next complete read before retrying. Membership changes
 must preserve unrelated groups, and Picket changes only existing clients and
 devices, and only its own groups and tags.
 
+Renaming a client or UniFi device in Picket renames it in UniFi. A UniFi
+device provisions again for a moment afterwards. Without a name, UniFi shows
+it by its model.
+
 UniFi keeps the group memberships of a client that was forgotten, and the
 group's policy still applies if the device returns. Once two complete reads in
 a row find no saved or active record of a group member, Core raises **UniFi

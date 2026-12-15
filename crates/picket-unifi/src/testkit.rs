@@ -390,6 +390,19 @@ impl Site {
         ok(json!({"data": data}))
     }
 
+    /// The reply has the name as sent; the list then shows a cleared one as the model's.
+    fn rename_device(&mut self, id: &str, body: &Value) -> Answer {
+        let Some(d) = by_id(&mut self.devices, id) else {
+            return status(404);
+        };
+        d["name"] = body["name"].clone();
+        let reply = legacy(std::slice::from_ref(d));
+        if d["name"] == "" {
+            d["name"] = d["model"].clone();
+        }
+        reply
+    }
+
     fn rename_client(&mut self, id: &str, body: &Value) -> Answer {
         let Some(u) = by_id(&mut self.users, id) else {
             return status(404);
@@ -521,6 +534,7 @@ impl State {
                 ("GET", "rest/tag") => legacy_error(400, "api.err.InvalidObject"),
                 (m, r) => match (m, r.strip_prefix("rest/user/"), r.strip_prefix("rest/")) {
                     ("PUT", Some(id), _) => site.rename_client(id, &body),
+                    ("PUT", _, Some(d)) if d.starts_with("device/") => site.rename_device(&d[7..], &body),
                     (_, _, Some(r)) => site.rest(method, r, &new_id, &body),
                     _ => status(404),
                 },

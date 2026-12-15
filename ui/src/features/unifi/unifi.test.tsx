@@ -250,6 +250,26 @@ describe("UniFi assignments", () => {
     await waitFor(() => expect(calls.filter((c) => c.method === "POST").map((c) => c.body)).toMatchObject([{ op: { set_profiles: { mac: device.mac, profile: null, allowed: ["kids"] } } }]));
   });
 
+  it("renames a UniFi device, saying that it re-provisions", async () => {
+    const user = userEvent.setup();
+    const device = { generation: "current", edge: scope.edge, id: "sw1", name: "Office switch", model: "Switch", mac: "02:00:00:00:00:02", connected: true,
+      adoption: "adopted", is_gateway: false, profiles: ["default"], allowed: [], ips: [], last_seen: client.last_seen,
+      effective: [{ edge: scope.edge, assignment: "r2", ordinary: { profile: "default", selected: "device_tag" }, named: { profiles: ["default"] } }] };
+    const { calls } = inventory(true, [{ path: "/unifi/devices", body: [device] }, { method: "POST", path: "/unifi/writes", status: 202, body: {} }]);
+    renderApp("/unifi-devices");
+    await user.click(await screen.findByRole("button", { name: device.name }, T));
+    const name = await screen.findByLabelText("Device name");
+    await waitFor(() => expect(name).toBeEnabled());
+    expect(screen.getByRole("button", { name: "Rename in UniFi" })).toBeDisabled();
+    await user.clear(name);
+    await user.type(name, "Desk switch");
+    await user.click(screen.getByRole("button", { name: "Rename in UniFi" }));
+    const review = within(await screen.findByRole("alertdialog"));
+    expect(review.getByText("The device will briefly re-provision.")).toBeVisible();
+    await user.click(review.getByRole("button", { name: "Send to UniFi" }));
+    await waitFor(() => expect(calls.filter((c) => c.method === "POST").map((c) => c.body)).toMatchObject([{ op: { rename_device: { mac: device.mac, name: "Desk switch" } } }]));
+  });
+
   it("shows several profiles set in UniFi as a conflict that choosing one resolves", async () => {
     const user = userEvent.setup();
     const { calls } = inventory(true, [

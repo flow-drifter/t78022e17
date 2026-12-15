@@ -10164,6 +10164,11 @@ export type WriteOp = {
         name: string;
     };
 } | {
+    rename_device: {
+        mac: string;
+        name: string;
+    };
+} | {
     set_profiles: {
         /**
          * The profiles it may name besides.
@@ -10203,6 +10208,11 @@ export type WriteOp = {
  */
 export type WriteRequest = {
     rename_client: {
+        mac: string;
+        name: string;
+    };
+} | {
+    rename_device: {
         mac: string;
         name: string;
     };

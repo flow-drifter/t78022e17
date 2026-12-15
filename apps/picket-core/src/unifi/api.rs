@@ -1537,6 +1537,8 @@ pub struct WriteBody {
 pub enum WriteRequest {
     /// Set a client's alias (empty clears it).
     RenameClient { mac: String, name: String },
+    /// Set a UniFi device's name (empty clears it).
+    RenameDevice { mac: String, name: String },
     /// Set what a client or UniFi device gets of its own, through Picket's groups or tags. Its
     /// other memberships stay.
     SetProfiles {
@@ -1625,8 +1627,12 @@ pub fn write_op(
 ) -> CoreResult<WriteOp> {
     let bad = |m: String| Err(CoreError::Invalid(m));
     let (mac, profile, allowed) = match r {
-        WriteRequest::RenameClient { mac, name } => {
-            if !inv.clients.iter().any(|c| &c.mac == mac) {
+        WriteRequest::RenameClient { mac, name } | WriteRequest::RenameDevice { mac, name } => {
+            let device = matches!(r, WriteRequest::RenameDevice { .. });
+            if device && !inv.devices.iter().any(|d| &d.mac == mac) {
+                return bad(format!("op.mac: site has no device {mac:?}"));
+            }
+            if !device && !inv.clients.iter().any(|c| &c.mac == mac) {
                 return bad(format!("op.mac: site has no client {mac:?}"));
             }
             if name.len() > wire::MAX_TEXT || name.chars().any(char::is_control) {
@@ -1635,9 +1641,11 @@ pub fn write_op(
                     wire::MAX_TEXT
                 ));
             }
-            return Ok(WriteOp::RenameClient {
-                mac: mac.clone(),
-                name: name.clone(),
+            let (mac, name) = (mac.clone(), name.clone());
+            return Ok(if device {
+                WriteOp::RenameDevice { mac, name }
+            } else {
+                WriteOp::RenameClient { mac, name }
             });
         }
         WriteRequest::RemoveMember { mac, group } => {
@@ -2223,7 +2231,7 @@ pub fn routes() -> Routes {
             Op::post(
                 "/unifi/writes",
                 "createUnifiWrite",
-                "Ask an edge to write to its controller: rename a client, set the profiles a client or UniFi device gets of its own (through Picket's groups or tags; other memberships stay), or remove a client without a record from a group that lists it. Needs a recent complete read whose key may write. Answered once queued (202); follow it in GET unifi/writes",
+                "Ask an edge to write to its controller: rename a client or UniFi device, set the profiles a client or UniFi device gets of its own (through Picket's groups or tags; other memberships stay), or remove a client without a record from a group that lists it. Needs a recent complete read whose key may write. Answered once queued (202); follow it in GET unifi/writes",
                 T,
             )
             .body::<WriteBody>()
