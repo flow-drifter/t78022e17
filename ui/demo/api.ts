@@ -2,15 +2,16 @@
 // state, applies the changes the validated journeys make (clients, the default profile, profiles, a
 // bundle's feeds) and lets them travel to the edges over a few seconds, the way a real save is
 // built, published and applied. Everything else is answered from core's captured fixtures.
-import type { BundleDef, ClientDef, LogRecord } from "../src/api/types";
-import type { Protection } from "../src/api/schema";
+import type { BundleDef, ClientDef, LogRecord, SeenDevice } from "../src/api/types";
+import type { components, Protection } from "../src/api/schema";
+import { diagnostics } from "./diagnostics";
 import { withInvestigate } from "./investigate";
 import { withNetwork } from "./network";
 import { lists, safetyChecks } from "./lists";
 import { protect, wouldBlocks } from "./protect";
 import { withSession } from "./session";
 import { demoRetentionH, withClientRevisions, withRevisions, withSettingsVersion, withSystem } from "./system";
-import { LISTED, hex, iso, logCursorKey, pageByKey, type DemoBundle, type DemoState } from "./seed";
+import { LISTED, feedEntries, hex, iso, lastSeenOf, logCursorKey, pageByKey, type DemoBundle, type DemoState } from "./seed";
 import { rolloutFromNamed, rolloutItem } from "../src/test/rollout";
 import { uniFi } from "./unifi";
 import { deviceAnswers, type EntryFor } from "../src/test/device-answers";
@@ -137,7 +138,22 @@ function publishConfig(s: DemoState, now: number) {
   for (const e of s.edges) s.config[e.def.id ?? ""] = { id: hex(`config:${s.configSeq}`), namedAt: now, activeAt: null };
 }
 
-function bundleStatus(b: DemoBundle, now: number, detail: boolean, online: Record<string, boolean> = {}, checks: unknown[] = []) {
+/** A bundle's entries as its build stored them: shards in memory, none on disk. */
+function bundleShards(s: DemoState, b: DemoBundle) {
+  const keys = (b.def.feeds ?? []).reduce((n, m) => n + feedEntries(s.feeds.find((f) => f.id === m.feed) ?? {}), 0);
+  const count = Math.ceil(keys / 200_000);
+  return Array.from({ length: count }, (_, shard) => {
+    const mine = Math.floor(keys / count) + (shard < keys % count ? 1 : 0);
+    return { part: "hot", shard, keys: mine, base: hex(`shard:${b.def.id}:${shard}`), created_at: iso(b.builtAt - 3 * 86_400_000), deltas: 2, overlay_entries: Math.min(mine, 310), mem_bytes: mine * 11, disk_bytes: 0 };
+  });
+}
+
+function bundleStatus(s: DemoState, b: DemoBundle, now: number, detail: boolean) {
+  const shards = bundleShards(s, b);
+  const keys = shards.reduce((n, x) => n + x.keys, 0);
+  const bytes = shards.reduce((n, x) => n + x.mem_bytes, 0);
+  const captured = (s.fixtures["/bundle-status"] as { bundle: string; stats: object }[]).find((x) => x.bundle === "block-common");
+  const online = Object.fromEntries(s.edges.map((e) => [e.def.id ?? "", e.online]));
   return {
     purpose: b.def.purpose,
     browser_list: null,
@@ -148,9 +164,9 @@ function bundleStatus(b: DemoBundle, now: number, detail: boolean, online: Recor
     feed_runs: Object.fromEntries((b.def.feeds ?? []).map((f) => [f.feed ?? "", 3])),
     head: b.head,
     open_alerts: 0,
-    stats: null,
+    stats: { ...captured?.stats, entries_read: keys, hot_keys: keys, hot_bytes: bytes, edge_mem_bytes: bytes, shards: shards.length },
     status: "ok",
-    ...(detail ? { edges: bundleEdges(b, online), ip_shards: [], shards: [], dry_run: null, safety_checks: checks } : {}),
+    ...(detail ? { edges: bundleEdges(b, online), ip_shards: [], shards, dry_run: null, safety_checks: safetyChecks(s, b.def.id ?? "") } : {}),
   };
 }
 
@@ -183,12 +199,12 @@ function edgeStatus(s: DemoState, id: string, template: Record<string, unknown>)
   const state = { enforce: "enforcing", monitor: "monitoring", off: "off" }[mode ?? "off"];
   const gateway = mode && { mode, state, uplinks: ["WAN"], reasons: [],
     families: ["ipv4", "ipv6"].map(family => ({ family, state: mode === "off" ? "off" : "verified", misses: 0 })) };
-  return { ...template, gateway, edge: id, name: e.def.name, online: e.online, last_seen: iso(e.online ? Date.now() - 15_000 : e.lastSeen), config: c.id, config_published_at: iso(c.namedAt), named, rollout: rolloutFromNamed(named, e.online) };
+  return { ...template, gateway, edge: id, name: e.def.name, online: e.online, last_seen: lastSeenOf(e), config: c.id, config_revision: s.configSeq, config_published_at: iso(c.namedAt), named, rollout: rolloutFromNamed(named, e.online) };
 }
 
 function edgeView(e: DemoState["edges"][number], s: DemoState) {
   // The log retention is core's, as the renderer sends it from the settings (#71).
-  return { ...e.def, logging: { ...e.def.logging, retention_h: demoRetentionH(s) }, status: { conditions: [], edge: e.def.id, last_seen: iso(e.online ? Date.now() - 15_000 : e.lastSeen), online: e.online } };
+  return { ...e.def, logging: { ...e.def.logging, retention_h: demoRetentionH(s) }, status: { conditions: [], edge: e.def.id, last_seen: lastSeenOf(e), online: e.online } };
 }
 
 function detailOf(s: DemoState, r: LogRecord) {
@@ -337,14 +353,101 @@ function fixture(s: DemoState, path: string, q: URLSearchParams): Answer | null 
  * area's (demo/system.ts) around everything else. Each answers what is its own and passes on the rest.
  */
 export function handle(s: DemoState, method: string, rawPath: string, q: URLSearchParams, body: unknown, now = Date.now()): Answer {
-  return withSession(withInvestigate(withClientRevisions(withRevisions(withSettingsVersion(withNetwork(withSystem(rest), publishConfig))))))(s, method, rawPath, q, body, now);
+  const before = { ...s.config };
+  const a = withSession(withInvestigate(withClientRevisions(withRevisions(withSettingsVersion(withNetwork(withSystem(rest), publishConfig))))))(s, method, rawPath, q, body, now);
+  return method === "GET" ? a : withEffects(s, rawPath, before, a);
+}
+
+/**
+ * A configuration write's answer with what the change sets in motion (`Effects`): the edges it named
+ * a new configuration for, and the revision their statuses report from then on. A bundle's save has
+ * none: it reaches the edges with its build, not with a configuration.
+ */
+function withEffects(s: DemoState, path: string, before: DemoState["config"], a: Answer): Answer {
+  const changed = Object.entries(s.config).filter(([edge, c]) => c.id !== before[edge]?.id);
+  const outcome = Array.isArray((a.body as { warnings?: unknown } | undefined)?.warnings) && !path.startsWith("/bundles");
+  if (a.status >= 300 || !(outcome || (path === "/settings" && changed.length > 0))) return a;
+  const effects: components["schemas"]["Effects"] = {
+    builds: [],
+    edges: changed.map(([edge]) => edge),
+    edge_configs: Object.fromEntries(changed.map(([edge, c]) => [edge, c.id])),
+    blocked: {},
+    none: changed.length === 0,
+    revision: s.configSeq,
+  };
+  return { ...a, body: { ...(a.body as object), effects } };
+}
+
+/** The seen devices with the profile the clients and the default profile give each (`configured`, A-4). */
+function seenDevices(s: DemoState, clients = s.clients, defaultProfile = s.defaultProfile): SeenDevice[] {
+  const lookup = (p: string): unknown => (p === "/clients" ? { items: clients } : p === "/settings" ? { settings: { default_profile: defaultProfile } } : undefined);
+  // An edge with its own controller is integrated.
+  return s.devices.map((d) =>
+    d.edge && s.unifi.controllers[d.edge] ? { ...d, client: null, configured: { reason: "unifi_assignment" } } : { ...d, configured: configuredFor(d, lookup) },
+  );
+}
+
+/** The client entries after a write, or core's refusal of it: a save and its preview work it out alike. */
+function changedClients(clients: ClientDef[], op: "create" | "put" | "delete", id: string | null | undefined, def: ClientDef): ClientDef[] | Answer {
+  if (op === "create") {
+    if (!def.name) return { status: 422, body: { error: { code: "invalid", message: "a client needs a name", issues: [{ path: "name", message: "is required" }] } } };
+    if (clients.some((c) => c.name === def.name)) return { status: 409, body: { error: { code: "conflict", message: `a client named ${def.name} exists` } } };
+    return [...clients, { ...def, position: clients.length }];
+  }
+  if (!clients.some((c) => c.name === id)) return notFound("client");
+  return op === "delete" ? clients.filter((c) => c.name !== id) : clients.map((c) => (c.name === id ? { ...def, position: c.position } : c));
+}
+
+const IMPACT_WINDOW_S = 3 * 86_400;
+
+/**
+ * `POST config/impact` for the writes the device, client and default profile forms preview: which
+ * seen devices get another profile. Null for any other write, which the demo doesn't work out.
+ */
+function impact(s: DemoState, change: components["schemas"]["ImpactBody"], now: number): Answer | null {
+  const none = { feeds_added: [], feeds_deleted: [], notes: [] };
+  const patch = (change.body ?? {}) as ClientDef & { default_profile?: string | null };
+  let clients = s.clients;
+  let defaultProfile = s.defaultProfile;
+  if (change.kind === "client") {
+    const after = changedClients(clients, change.op, change.id, patch);
+    if (!Array.isArray(after)) {
+      const { issues = [], ...error } = (after.body as { error: { code: string; message: string; issues?: unknown[] } }).error;
+      return ok({ accepted: false, refusal: { status: after.status, ...error }, issues, affected: { profiles: [], clients: [], edges: [], builds: [] }, ...none });
+    }
+    clients = after;
+  } else if (change.kind === "settings" && change.op === "put" && patch.default_profile !== undefined) defaultProfile = patch.default_profile;
+  else return null;
+  const profiles = defaultProfile === s.defaultProfile ? [] : [s.defaultProfile, defaultProfile].filter((p) => p !== null).sort();
+  const edited = change.kind === "client" ? [change.id, patch.name] : [];
+  const seen = new Set(s.logs.filter((r) => profiles.includes(r.profile ?? "") && Date.parse(r.ts) >= now - IMPACT_WINDOW_S * 1000).map((r) => r.device ?? r.source_addr));
+  const after = new Map(seenDevices(s, clients, defaultProfile).map((d) => [d.key, d.configured]));
+  const items = seenDevices(s)
+    .map((d) => ({ key: d.key, last_seen: d.last_seen ?? "", before: d.configured, after: after.get(d.key) }))
+    .filter((d) => JSON.stringify(d.before) !== JSON.stringify(d.after))
+    .sort((a, b) => b.last_seen.localeCompare(a.last_seen))
+    .map(({ last_seen: _last_seen, ...d }) => d);
+  return ok({
+    accepted: true,
+    refusal: null,
+    issues: [],
+    affected: {
+      profiles,
+      clients: [...new Set([...s.clients, ...clients].filter((c) => edited.includes(c.name) || profiles.includes(c.profile ?? "")).map((c) => c.name ?? ""))].sort(),
+      devices_seen: profiles.length > 0 ? { count: seen.size, window_s: IMPACT_WINDOW_S, complete: true } : null,
+      devices_changed: { items, window_s: IMPACT_WINDOW_S, complete: true },
+      edges: s.edges.map((e) => e.def.id),
+      builds: [],
+    },
+    ...none,
+    notes: profiles.map((p) => `Profile ${p} is the default for devices without a matching client entry on standalone edges`),
+  });
 }
 
 function rest(s: DemoState, method: string, rawPath: string, q: URLSearchParams, body: unknown, now: number): Answer {
   settle(s, now);
   const path = rawPath.replace(/\/$/, "") || "/";
   const seg = path.split("/").filter(Boolean).map(decodeURIComponent);
-  const items = <T>(p: string) => (s.fixtures[p] as { items: T[] }).items;
 
   if (seg[0] === "unifi") return uniFi(s, method, seg, q, body, now);
 
@@ -400,13 +503,9 @@ function rest(s: DemoState, method: string, rawPath: string, q: URLSearchParams,
       return c ? ok(c) : notFound("client");
     }
     // What each device gets is core's (`configured`, a device's protection, a profile's reach: A-4).
-    const lookup = (p: string): unknown => (p === "/clients" ? { items: s.clients } : p === "/settings" ? { settings: { default_profile: s.defaultProfile } } : p === "/devices" ? { items: devices() } : undefined);
-    // An edge with its own controller is integrated.
-    const devices = () => s.devices.map((d) => d.edge && s.unifi.controllers[d.edge]
-      ? { ...d, client: null, configured: { reason: "unifi_assignment" } }
-      : { ...d, configured: configuredFor(d, lookup) });
+    const lookup = (p: string): unknown => (p === "/clients" ? { items: s.clients } : p === "/settings" ? { settings: { default_profile: s.defaultProfile } } : p === "/devices" ? { items: seenDevices(s) } : undefined);
     if (path === "/devices") {
-      const items = devices();
+      const items = seenDevices(s);
       return ok({ items, total: items.length, complete: true, next_cursor: null });
     }
     const device = deviceAnswer(path, lookup);
@@ -431,21 +530,14 @@ function rest(s: DemoState, method: string, rawPath: string, q: URLSearchParams,
       const f = s.feeds.find((x) => x.id === seg[1]);
       return f ? ok(f) : notFound("feed");
     }
-    if (path === "/feed-status") {
-      const known = items<Record<string, unknown>>("/feed-status");
-      const template = known[0];
-      const extra = s.feeds
-        .filter((f) => !known.some((k) => k.feed === f.id))
-        .map((f) => ({ ...template, feed: f.id, name: f.name, provider: f.provider, manual: !f.provider, pending_update: null, totals: { browser: 0, dns: f.id?.startsWith("hagezi") ? 184_000 : 240, ip: 0 } }));
-      return ok(page([...known, ...extra]));
-    }
+    if (seg[0] === "diagnostics") return diagnostics(s, seg, q, now) ?? notFound("UI API endpoint");
     if (path === "/bundles") return ok(page(s.bundles.map((b) => b.def)));
-    if (path === "/bundle-status") return ok(s.bundles.map((b) => bundleStatus(b, now, false)));
+    if (path === "/bundle-status") return ok(s.bundles.map((b) => bundleStatus(s, b, now, false)));
     if (seg[0] === "bundles" && seg.length >= 2) {
       const b = s.bundles.find((x) => x.def.id === seg[1]);
       if (!b) return notFound("bundle");
       if (seg.length === 2) return ok(b.def);
-      if (seg[2] === "status") return ok(bundleStatus(b, now, true, Object.fromEntries(s.edges.map((e) => [e.def.id ?? "", e.online])), safetyChecks(s, b.def.id ?? "")));
+      if (seg[2] === "status") return ok(bundleStatus(s, b, now, true));
       if (seg[2] === "explain") {
         const name = (q.get("name") ?? "").toLowerCase().replace(/\.$/, "");
         const l = LISTED[name];
@@ -516,23 +608,24 @@ function rest(s: DemoState, method: string, rawPath: string, q: URLSearchParams,
     }
     const def = body as ClientDef;
     if (method === "POST" && seg.length === 1) {
-      if (!def.name) return { status: 422, body: { error: { code: "invalid", message: "a client needs a name", issues: [{ path: "name", message: "is required" }] } } };
-      if (s.clients.some((c) => c.name === def.name)) return { status: 409, body: { error: { code: "conflict", message: `a client named ${def.name} exists` } } };
-      const created = { ...def, position: s.clients.length };
-      s.clients.push(created);
+      const after = changedClients(s.clients, "create", null, def);
+      if (!Array.isArray(after)) return after;
+      s.clients = after;
       publishConfig(s, now);
-      return ok({ id: created.name, entity: created, warnings: [] });
+      return ok({ id: def.name, entity: after.at(-1), warnings: [] });
     }
-    const i = s.clients.findIndex((c) => c.name === seg[1]);
-    if (i < 0) return notFound("client");
     if (method === "PUT") {
-      s.clients[i] = { ...def, position: s.clients[i].position };
+      const after = changedClients(s.clients, "put", seg[1], def);
+      if (!Array.isArray(after)) return after;
+      s.clients = after;
       for (const d of s.devices) if (d.client === seg[1]) d.client = def.name ?? d.client;
       publishConfig(s, now);
-      return ok({ id: def.name, entity: s.clients[i], warnings: [] });
+      return ok({ id: def.name, entity: after.find((c) => c.name === def.name), warnings: [] });
     }
     if (method === "DELETE") {
-      s.clients.splice(i, 1);
+      const after = changedClients(s.clients, "delete", seg[1], {});
+      if (!Array.isArray(after)) return after;
+      s.clients = after;
       for (const d of s.devices) if (d.client === seg[1]) d.client = null;
       publishConfig(s, now);
       return ok({ id: seg[1], entity: null, warnings: [] });
@@ -545,6 +638,10 @@ function rest(s: DemoState, method: string, rawPath: string, q: URLSearchParams,
       publishConfig(s, now);
       return ok({});
     }
+  }
+  if (method === "POST" && path === "/config/impact") {
+    const preview = impact(s, body as components["schemas"]["ImpactBody"], now);
+    if (preview) return preview;
   }
   // A `dns` draft's view (#12): its overrides applied over what it inherits. Saving a provider is
   // not part of the demo; a preset the demo cannot build is not supported (the answer at the end).

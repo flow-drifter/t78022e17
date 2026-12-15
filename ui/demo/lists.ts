@@ -1,11 +1,12 @@
-// The demo's stand-in for what the Lists pages read and write beyond bundles (DESIGN §10): two
+// The demo's stand-in for what the Lists pages read and write beyond bundles (DESIGN §10): three
 // feed providers with their status, checks and file listing, new feeds waiting for a review,
 // files that got no feed, a held update with its history, and the writes the review makes
 // (a feed turned off or deleted, a provider save that deletes several feeds), answered the way
 // core answers them.
 import { feedIntentView, feedView, providerIntentView, providerView } from "../src/test/feed-core";
 import type { Alert, FeedDef, FeedProviderDef } from "../src/api/types";
-import { hex, iso, type DemoState } from "./seed";
+import { connections, queueStatus } from "./connections";
+import { LISTED, feedEntries, hex, iso, pageByKey, type DemoState } from "./seed";
 
 interface Answer {
   status: number;
@@ -56,6 +57,7 @@ function listsOf(s: DemoState): Lists {
     providers: [
       { ...template, id: "hagezi", name: "HaGeZi", enabled: true, files: [{ match: "adblock/*.txt", feed: { format: "adblock" } }], exclude: ["adblock/legacy-*.txt", "adblock/doh.txt", "adblock/gambling.txt"] },
       { ...template, id: "oisd-big", name: "OISD big", module: "http", enabled: true, config: { url: "https://big.oisd.nl/" }, files: [{ match: "response", feed: { format: "adblock" } }], exclude: [], trigger: { kind: "cron", cron: "17 */6 * * *", min_interval: "2m" } } as FeedProviderDef,
+      { ...template, id: "partner-threats", name: "Partner threat list", module: "http", enabled: true, config: { url: "https://lists.partner.example/threats.txt" }, files: [{ match: "response", feed: { category: "security", format: "adblock" } }], exclude: [], trigger: { kind: "sqs", queue: "lists", match: [{ path: "$.list", is: '== "threats"' }], min_interval: "2m", backstop: "1h" } } as FeedProviderDef,
     ],
     listing: {
       hagezi: [
@@ -128,6 +130,7 @@ function providerStatus(s: DemoState, l: Lists, p: FeedProviderDef, now: number)
     listing: lists ? { files: l.listing[p.id ?? ""]?.length ?? 0, whole: true } : null,
     listing_incomplete: false,
     paused_until: null,
+    sqs: p.trigger?.kind === "sqs" ? { queue: p.trigger.queue, last_nudge_at: iso(now - 47 * MIN), last_nudge_message: "8c1f2a64-0b7e-4d53-9c1a-5e0f7b2d6a91", queue_status: queueStatus(p.trigger.queue, l.providers, now) } : null,
   };
 }
 
@@ -138,6 +141,22 @@ function checks(now: number) {
     return { id: 500 - i, t: iso(now - 22 * MIN - i * 35 * MIN), cause: i === 3 ? "check_now" : "trigger", ok: !failed, duration_ms: failed ? 30_000 : 380 + ((i * 37) % 240), error: failed ? "github: 503 Service Unavailable" : null };
   });
 }
+
+/** A provider feed's own checks, one per check of its provider (`checks`): five found the file changed this week. */
+function feedChecks(now: number) {
+  return checks(now).map((c, i) => {
+    const changed = c.ok && i % 25 === 4;
+    return { id: c.id, t: c.t, ok: c.ok, changed: c.ok ? changed : null, method: changed ? "full" : "probe", bytes: changed ? 4_210_000 : 0, duration_ms: c.duration_ms, error: c.error };
+  });
+}
+
+/** What the last day's blocks say of a feed: its entries decided them (`feed_hits`). */
+function hits(s: DemoState, feed: string, now: number) {
+  return { decisive: feedBlocks(s, feed).filter((r) => Date.parse(r.ts) >= now - 24 * HOUR).length, also_matched: 0 };
+}
+
+/** The blocks in the query log that a feed's entry decided. */
+export const feedBlocks = (s: DemoState, feed: string) => s.logs.filter((r) => r.decision === "block" && LISTED[r.qname]?.feed === feed);
 
 /** core's listing: a folder's folders and files (`delimiter=/`), or a search of every path. */
 function listing(s: DemoState, l: Lists, p: FeedProviderDef, q: URLSearchParams) {
@@ -170,7 +189,7 @@ function listing(s: DemoState, l: Lists, p: FeedProviderDef, q: URLSearchParams)
 function feedStatus(s: DemoState, l: Lists, f: FeedDef, now: number) {
   const template = (s.fixtures["/feeds/manual-block/status"] ?? {}) as Record<string, unknown> & { latest_run?: Record<string, unknown> };
   const held = f.id === "hagezi-pro";
-  const total = { browser: 0, dns: f.provider ? 184_000 : 240, ip: 0 };
+  const total = { browser: 0, dns: feedEntries(f), ip: 0 };
   const parse = (kept: number) => ({ ...((template.latest_run?.parse ?? {}) as object), lines: kept + 212, rule_lines: kept, kept, errors: 0, entries: { browser: 0, dns: kept, ip: 0 } });
   const applied = { ...template.latest_run, parse: parse(total.dns), id: 11, feed_id: f.id, status: "accepted", gate: null, error: null, source_run: null, total, added: { browser: 0, dns: 310, ip: 0 }, removed: { browser: 0, dns: 120, ip: 0 }, downloaded_at: iso(now - 26 * HOUR), confirmed_at: iso(now - 3 * HOUR), updated_at: iso(now - 26 * HOUR) };
   const heldRun = { ...applied, parse: parse(114_470), id: 12, status: "held", gate: "change_ratio", error: "70310 dns changes (+390 −69920) against 184000 entries, over the limit of 36800", added: { browser: 0, dns: 390, ip: 0 }, removed: { browser: 0, dns: 69_920, ip: 0 }, total: { browser: 0, dns: 114_470, ip: 0 }, downloaded_at: iso(now - 2 * HOUR), confirmed_at: null, updated_at: iso(now - 2 * HOUR) };
@@ -198,7 +217,7 @@ function feedStatus(s: DemoState, l: Lists, f: FeedDef, now: number) {
         }
       : null;
   return {
-    status: { ...template, feed: f.id, name: f.name, provider: f.provider, file: f.file, manual: !f.provider, enabled: f.enabled !== false, version: null, pending_update: pending, latest_run: runs[0], totals: total, last_change: iso(now - 26 * HOUR), last_download: iso(now - (held ? 2 : 26) * HOUR), last_check: iso(now - 22 * MIN), last_ok: iso(now - 22 * MIN), next_check: iso(now + 13 * MIN), checks_24h: 41, failures_24h: 2, changes_7d: 5 },
+    status: { ...template, feed: f.id, name: f.name, provider: f.provider, file: f.file, manual: !f.provider, enabled: f.enabled !== false, version: null, pending_update: pending, latest_run: runs[0], totals: total, last_change: iso(now - 26 * HOUR), last_download: iso(now - (held ? 2 : 26) * HOUR), last_check: iso(now - 22 * MIN), last_ok: iso(now - 22 * MIN), next_check: iso(now + 13 * MIN), checks_24h: 41, failures_24h: 2, changes_7d: 5, hits_24h: hits(s, f.id ?? "", now), k: 2, pattern: "daily, most often around 04:00 UTC; about 5 changes a week", next_ask: iso(now + 13 * MIN), delay: { median_s: 540, p90_s: 1_320, sample: { exact: 5, interval_only: 0 }, window_s: 604_800 } },
     runs,
   };
 }
@@ -305,9 +324,33 @@ export function lists(s: DemoState, method: string, path: string, seg: string[],
       if (seg[2] === "listing") return ok(listing(s, l, provider, q));
       return null;
     }
+    const connection = connections(seg);
+    if (connection) return connection;
+    if (seg[0] === "sqs-queues" && seg[2] === "status" && seg.length === 3) {
+      const status = queueStatus(seg[1], l.providers, now);
+      return status ? ok(status) : notFound("SQS queue");
+    }
+    if (path === "/feed-status") {
+      const known = (s.fixtures["/feed-status"] as { items: Record<string, unknown>[] }).items;
+      const extra = s.feeds
+        .filter((f) => !known.some((k) => k.feed === f.id))
+        .map((f) => (f.provider ? feedStatus(s, l, f, now).status : { ...known[0], feed: f.id, name: f.name, totals: { browser: 0, dns: feedEntries(f), ip: 0 } }));
+      return ok(page([...known, ...extra].map((st: Record<string, unknown>) => ({ ...st, hits_24h: hits(s, String(st.feed), now) }))));
+    }
+    if (seg[0] === "feeds" && seg.length === 3 && s.feeds.some((f) => f.id === seg[1] && f.provider)) {
+      if (seg[2] === "checks") return ok(pageByKey(feedChecks(now), q, (c) => String(c.id).padStart(6, "0")));
+      if (seg[2] === "schedule") return ok({ kind: l.providers.find((p) => p.id === s.feeds.find((f) => f.id === seg[1])?.provider)?.trigger?.kind ?? "dynamic", pattern: "daily, most often around 04:00 UTC; about 5 changes a week", period_s: 86_400, k: 2, k_chosen_at: iso(now - 40 * HOUR), next_check: iso(now + 13 * MIN), changes_7d: 5, checks_24h: 41 });
+    }
     if (seg[0] === "feeds" && seg.length >= 3 && (seg[2] === "status" || seg[2] === "runs")) {
       const f = s.feeds.find((x) => x.id === seg[1]);
-      if (!f || !f.provider) return null;
+      if (!f) return null;
+      if (!f.provider) {
+        // Every manual list reads the captured one's status and updates (demo/api.ts `fixture`).
+        if (seg[2] === "status") return ok({ ...(s.fixtures["/feeds/manual-block/status"] as object), hits_24h: hits(s, f.id ?? "", now) });
+        if (seg.length !== 4) return null;
+        const run = (s.fixtures["/feeds/manual-block/runs"] as { items: { id: number }[] }).items.find((r) => String(r.id) === seg[3]);
+        return run ? ok({ run, policy_drops: [] }) : notFound("update");
+      }
       const view = feedStatus(s, l, f, now);
       if (seg[2] === "status") return ok(view.status);
       if (seg.length === 3) return ok(page(view.runs));

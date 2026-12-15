@@ -3,7 +3,7 @@
 // trial results and the trial metric counted from the seeded queries, and one lookup provider.
 // A trial counts from when it starts and never looks back, as in core.
 import type { ConfigChange, LogRecord, ProfileDef } from "../src/api/types";
-import { LISTED, iso, type DemoState } from "./seed";
+import { LISTED, hex, iso, type DemoState } from "./seed";
 import { intents } from "./intents";
 import { profileIntentView } from "../src/test/local-core";
 
@@ -179,6 +179,24 @@ export function protect(s: DemoState, method: string, path: string, seg: string[
       const older = (s.fixtures["/config-changes"] as { items: ConfigChange[] }).items;
       const limit = Math.min(Number(q.get("limit") ?? 100) || 100, 500);
       return ok({ items: [...p.journal, ...older].slice(0, limit), next_cursor: null });
+    }
+    if (path === "/lookup-providers/q9/status") {
+      const captured = s.fixtures[path] as { cache_generation: string; last_self_test: object };
+      return ok({
+        ...captured,
+        calls: 2_310,
+        errors: 4,
+        timeouts: 3,
+        error_rate: 4 / 2_310,
+        latency_ms: { p50: 14, p99: 61 },
+        queue: 1,
+        queue_by_reason: { recheck: 1 },
+        verdicts: 1_846,
+        tombstones: 6,
+        blocks: 37,
+        verdict_set: { head: hex("verdict-set:q9"), generation: captured.cache_generation, seq: 12, base_records: 1_610, overlay_entries: 236, overlay_bytes: 18_400, base_at: iso(now - 31 * HOUR), published_at: iso(now - HOUR / 4) },
+        last_self_test: { ...captured.last_self_test, at: iso(Math.floor(now / HOUR) * HOUR), next_at: iso(Math.ceil((now + 1) / HOUR) * HOUR) },
+      });
     }
     if (path === "/lookup-providers") return ok({ items: [s.fixtures["/lookup-providers/q9"]], next_cursor: null });
     return null;

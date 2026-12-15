@@ -8,9 +8,10 @@
 import { edgeRetentionH } from "../src/test/local-core";
 import type { components } from "../src/api/schema";
 import type { SecretView } from "../src/api/types";
-import { hex, iso, type DemoState } from "./seed";
+import { PROXIES, SQS_QUEUES } from "./connections";
+import { feedEntries, hex, iso, type DemoState } from "./seed";
 import { providerView } from "../src/test/feed-core";
-import { savedIntent } from "./lists";
+import { feedBlocks, savedIntent } from "./lists";
 import openapi from "../src/api/openapi.json";
 
 interface Answer {
@@ -276,6 +277,10 @@ function line(name: string, labels: Record<string, string>, q: URLSearchParams, 
 const flat = (wobble: number, phase = 0) => (i: number) => 1 + Math.sin(i * 0.37 + phase) * wobble;
 const growing = (by: number) => (i: number, n: number) => 1 + (by * i) / Math.max(1, n - 1);
 
+/** One change in a day's points, as a list that is published once a day has. */
+const daily = (i: number) => (i % 96 === 40 ? 1 : 0);
+const providerFeeds = (s: DemoState) => s.feeds.filter((f) => f.provider).map((f) => f.id ?? "");
+
 /** A line core keeps per edge: the edge is the line's own, as core answers it. */
 function perEdge(name: string, edge: string, q: URLSearchParams, now: number, base: number, shape: (i: number, n: number) => number): ReturnType<typeof line> {
   const made = line(name, { edge }, q, now, base, shape);
@@ -283,7 +288,7 @@ function perEdge(name: string, edge: string, q: URLSearchParams, now: number, ba
 }
 
 /** The series of core's own state the demo gives values to. Any other series is the inner answer's. */
-const CORE_SERIES: Record<string, (q: URLSearchParams, now: number) => ReturnType<typeof line>[]> = {
+const CORE_SERIES: Record<string, (q: URLSearchParams, now: number, s: DemoState) => ReturnType<typeof line>[]> = {
   core_rss: (q, now) => [line("core_rss", {}, q, now, 182 * MIB, flat(0.04))],
   core_cpu_ms: (q, now) => [line("core_cpu_ms", {}, q, now, 4_200, flat(0.5))],
   core_disk_used: (q, now) => [line("core_disk_used", {}, q, now, 2_300 * MIB, growing(0.03))],
@@ -335,6 +340,47 @@ const CORE_SERIES: Record<string, (q: URLSearchParams, now: number) => ReturnTyp
   "upstream.rtt_ms.p50": (q, now) => ["cloudflare--doh-v4a", "cloudflare--dot-v4a"].map((upstream, k) => line("upstream.rtt_ms.p50", { upstream }, q, now, [14, 19][k], flat(0.15, k))),
   "upstream.rtt_ms.p99": (q, now) => ["cloudflare--doh-v4a", "cloudflare--dot-v4a"].map((upstream, k) => line("upstream.rtt_ms.p99", { upstream }, q, now, [61, 88][k], flat(0.25, k))),
   "upstream.scrubbed": (q, now) => [line("upstream.scrubbed", { upstream: "cloudflare--doh-v4a", reason: "padding" }, q, now, 30, flat(0.4))],
+  // What each feed holds and what its checks found (feeds/metrics.rs); a manual list is not checked.
+  feed_records: (q, now, s) => s.feeds.map((f) => line("feed_records", { feed: f.id ?? "", type: "dns" }, q, now, feedEntries(f), growing(0))),
+  feed_records_added: (q, now, s) => providerFeeds(s).map((f) => line("feed_records_added", { feed: f, type: "dns" }, q, now, 310, daily)),
+  feed_records_deleted: (q, now, s) => providerFeeds(s).map((f) => line("feed_records_deleted", { feed: f, type: "dns" }, q, now, 120, daily)),
+  feed_checks: (q, now, s) => providerFeeds(s).flatMap((feed) => [line("feed_checks", { feed, result: "ok" }, q, now, 1, (i) => (i % 2 ? 1 : 0)), line("feed_checks", { feed, result: "failed" }, q, now, 1, (i, n) => (n - i === 18 || n - i === 20 ? 1 : 0))]),
+  feed_parse_errors: (q, now, s) => providerFeeds(s).map((feed) => line("feed_parse_errors", { feed }, q, now, 0, flat(0))),
+  feed_held_runs: (q, now) => [line("feed_held_runs", { feed: "hagezi-pro" }, q, now, 1, (i, n) => (n - i === 8 ? 1 : 0))],
+  feed_hits: (q, now, s) =>
+    s.feeds.map((f) => {
+      const made = line("feed_hits", { feed: f.id ?? "", role: "decisive" }, q, now, 0, flat(0));
+      for (const r of feedBlocks(s, f.id ?? "")) {
+        const point = made.line.points[Math.floor((Date.parse(r.ts) / 1000 - made.line.points[0][0]) / made.step)];
+        if (point) point[1] += 1;
+      }
+      return made;
+    }),
+  // Core's own calls to the lookup provider (metrics/mod.rs `CORE_SERIES`).
+  ...Object.fromEntries(
+    (
+      [
+        ["lookup_calls", {}, 24, 0.4],
+        ["lookup_timeouts", {}, 0, 0],
+        ["lookup_errors", {}, 0, 0],
+        ["lookup_rejected", {}, 0, 0],
+        ["lookup_call_ms.p50", {}, 14, 0.2],
+        ["lookup_call_ms.p99", {}, 61, 0.3],
+        ["lookup_queue", {}, 1, 0.9],
+        ["lookup_dropped", { reason: "full" }, 0, 0],
+        ["recheck_blocks", {}, 0, 0],
+        ["lookup_breaker_open", {}, 0, 0],
+        ["lookup_paused", {}, 0, 0],
+        ["verdict_set_records", {}, 1_840, 0.02],
+        ["verdict_set_overlay_bytes", {}, 18_400, 0.1],
+        ["verdict_set_bases", {}, 0, 0],
+        ["verdict_set_deltas", {}, 2, 0.6],
+      ] as const
+    ).map(([name, labels, base, wobble]) => [name, (q: URLSearchParams, now: number) => [line(name, { provider: "q9", ...labels }, q, now, base, flat(wobble))]]),
+  ),
+  lookup_verdicts: (q, now) => ([["clean", 22], ["block", 2]] as const).map(([result, base], k) => line("lookup_verdicts", { provider: "q9", result }, q, now, base, flat(0.4, k))),
+  rechecks: (q, now) => ([["clean", 5]] as const).map(([result, base]) => line("rechecks", { provider: "q9", result }, q, now, base, flat(0.4))),
+  cold_missed_blocks: (q, now, s) => s.bundles.map((b) => line("cold_missed_blocks", { bundle: b.def.id ?? "" }, q, now, 0, flat(0))),
 };
 
 /**
@@ -393,7 +439,7 @@ export function withSystem(inner: Inner): Inner {
         const m = a.body as { step_s: number; series: { name: string }[] };
         const names = (q.get("series") ?? "").split(",").filter((n) => n in CORE_SERIES);
         if (names.length === 0) return a;
-        const made = names.flatMap((n) => CORE_SERIES[n](q, now));
+        const made = names.flatMap((n) => CORE_SERIES[n](q, now, s));
         return ok({ ...m, series: [...m.series.filter((l) => !names.includes(l.name)), ...made.map((x) => x.line)] });
       }
       return a;
@@ -434,6 +480,8 @@ export function withSystem(inner: Inner): Inner {
         const providers = inner(s, "GET", "/feed-providers", new URLSearchParams(), undefined, now).body as { items?: Rec[] } | undefined;
         const user = (providers?.items ?? []).map(tokenOf(s)).find((p) => refs([p.config, p.trigger]).has(name));
         if (user) return refuse(409, "conflict", `feed provider ${String(user.id)} refers to the secret ${name}`);
+        const connection = [...PROXIES, ...SQS_QUEUES].find((c) => refs(c).has(name));
+        if (connection) return refuse(409, "conflict", `${connection.name} refers to the secret ${name}`);
         st.secrets.splice(at, 1);
         return done;
       }

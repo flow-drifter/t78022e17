@@ -6,6 +6,7 @@
 import { intents } from "./intents";
 import { edgeIntentView } from "../src/test/local-core";
 import { demoRetentionH } from "./system";
+import { diagLog } from "./diagnostics";
 import { createHash, X509Certificate } from "node:crypto";
 import type { EdgeDef, ListenerDef } from "../src/api/types";
 import { hex, iso, type DemoState } from "./seed";
@@ -338,6 +339,7 @@ function withReports(s: DemoState, id: string, status: Rec, now: number): Rec {
     conditions: conditions(id, now),
     listeners: mine.map((l) => ({ id: l.id, bind: l.bind, allowed: (ALLOWED[id] ?? ["*"]).includes("*") || (ALLOWED[id] ?? []).includes(l.bind ?? ""), fit: listenerFit(l, id, interfaces, true) })),
     interfaces,
+    diag_log: diagLog(id, status.last_seen),
     events,
     requests: n.requests[id] ?? [],
     release: { version: OFFERED },
@@ -471,12 +473,6 @@ export function withNetwork(inner: Inner, publish: (s: DemoState, now: number) =
       if (seg[0] === "trust-stores" && seg.length === 2) {
         const t = n.trustStores.find((x) => x.id === seg[1]);
         return t ? ok(t) : refuse(404, "not_found", "no such trust store");
-      }
-      // One forward zone: from the captured collection (core's fixtures hold the list).
-      if (seg[0] === "forward-zones" && seg.length === 2) {
-        const all = (s.fixtures[`/${seg[0]}`] as { items: { id?: string }[] } | undefined)?.items ?? [];
-        const one = all.find((x) => x.id === seg[1]);
-        return one ? ok(one) : refuse(404, "not_found", `no such ${seg[0].replace(/s$/, "").replace("-", " ")}`);
       }
       const a = inner(s, method, rawPath, q, body, now);
       if (a.status !== 200) return a;

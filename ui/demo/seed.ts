@@ -231,6 +231,12 @@ function profile(template: ProfileDef, over: Partial<ProfileDef>): ProfileDef {
   return { ...template, ...over };
 }
 
+/** When core last heard from an edge: null for one that never connected. */
+export const lastSeenOf = (e: DemoEdge, now = Date.now()): string | null => (e.online ? iso(now - 15_000) : e.lastSeen ? iso(e.lastSeen) : null);
+
+/** How many DNS entries a feed's applied update has: each provider feed the same, each manual list the captured file's two. */
+export const feedEntries = (f: FeedDef): number => (f.provider ? 184_000 : 2);
+
 function feed(template: FeedDef, id: string, name: string, provider: string | null, category: "security" | "privacy" | "mixed"): FeedDef {
   return { ...template, id, name, provider, category, system: false, safety_check_against: null, rule_policy: provider ? { redirects: null, client_rules: null, browser_changes: null } : template.rule_policy, file: provider ? `adblock/${id.replace(`${provider}-`, "")}.txt` : null } as FeedDef;
 }
@@ -252,7 +258,7 @@ export function seed(fixtures: Fixtures, now = Date.now(), consoleIcon?: string)
   ];
 
   const profiles = [
-    profile(profileT, { id: "default", name: "Default", block: ["block-common"], allow: ["allow-common"], trial_bundles: ["block-social-trial"] }),
+    profile(profileT, { id: "default", name: "Default", block: ["block-common"], allow: ["allow-common"], trial_bundles: ["block-social-trial"], forward_zones: ["home-lan"] }),
     profile(profileT, {
       id: "kids",
       name: "Kids",
@@ -281,6 +287,8 @@ export function seed(fixtures: Fixtures, now = Date.now(), consoleIcon?: string)
     feed(feedT, "hagezi-fake", "HaGeZi Fake", "hagezi", "security"),
     feed(feedT, "hagezi-popupads", "HaGeZi Pop-up Ads", "hagezi", "privacy"),
     { ...feed(feedT, "oisd-big", "OISD big", "oisd-big", "mixed"), file: "response" } as FeedDef,
+    // From the provider that is checked when an SQS message arrives (demo/lists.ts).
+    { ...feed(feedT, "partner-threats", "Partner threat list", "partner-threats", "security"), file: "response" } as FeedDef,
     feed(feedT, "kids-video", "Video sites", null, "mixed"),
     feed(feedT, "kids-social", "Social networks", null, "mixed"),
   ];
@@ -294,7 +302,7 @@ export function seed(fixtures: Fixtures, now = Date.now(), consoleIcon?: string)
   const blockT = bundleDefs.find((b) => b.id === "block-common") ?? bundleDefs[0];
   const bundles = [
     ...bundleDefs.map((b) =>
-      bundleOf(b.id === "block-common" ? { ...b, feeds: [{ feed: "manual-block" }, { feed: "canaries" }, { feed: "hagezi-light" }, { feed: "hagezi-tif" }, { feed: "hagezi-pro" }] } : b, 5 * HOUR),
+      bundleOf(b.id === "block-common" ? { ...b, feeds: [{ feed: "manual-block" }, { feed: "canaries" }, { feed: "hagezi-light" }, { feed: "hagezi-tif" }, { feed: "hagezi-pro" }, { feed: "partner-threats" }] } : b, 5 * HOUR),
     ),
     bundleOf({ ...blockT, id: "block-kids", name: "Kids: video and social", system: false, feeds: [{ feed: "kids-video" }, { feed: "kids-social" }] }, 26 * HOUR),
     bundleOf({ ...blockT, id: "block-social-trial", name: "Social networks (trial)", system: false, feeds: [{ feed: "kids-social" }] }, 30 * HOUR),

@@ -10,6 +10,7 @@
 // holding the list are built again for. Explain is seeded with a block, an allow, an exception, a
 // replaced answer and a name in a lookup's scope, so Check a name has each case to show.
 import type { Alert, LogRecord } from "../src/api/types";
+import { attention } from "./attention";
 import { captureQueries } from "./unifi";
 import { LISTED, areaOfKind, compareKeyDesc, hex, iso, logCursorKey, observeDemoLogs, pageByKey, type DemoBundle, type DemoState } from "./seed";
 import { getEvidencePerAlert, onEvidenceCapChange } from "./system";
@@ -868,6 +869,11 @@ export function withInvestigate(inner: Inner): Inner {
         return done;
       }
       return pass();
+    }
+
+    if (method === "GET" && path === "/attention") {
+      const items = <T>(p: string) => (inner(s, "GET", p, new URLSearchParams(), undefined, now).body as { items: T[] }).items;
+      return ok(attention(s.alerts, items, now));
     }
 
     if (method === "GET" && path === "/temp-allows") {
