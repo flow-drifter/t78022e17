@@ -1357,7 +1357,6 @@ name = "picket-edge-fuzz"
 version = "0.0.0"
 dependencies = [
  "bytes",
- "futures-util",
  "jiff",
  "libfuzzer-sys",
  "picket-api",

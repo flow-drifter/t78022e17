@@ -21,6 +21,10 @@ picket-api = { path = "../../crates/picket-api" }
 hickory-proto = { version = "0.26", features = ["dnssec-aws-lc-rs"] }
 domain = { version = "0.13", default-features = false, features = ["std"] }
 
+[package.metadata.cargo-machete]
+# domain is used in picket-wire's src/tests/oracle.rs, which src/lib.rs includes by `#[path]`.
+ignored = ["domain"]
+
 [lib]
 path = "src/lib.rs"
 

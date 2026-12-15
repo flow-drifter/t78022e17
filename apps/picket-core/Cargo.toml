@@ -117,9 +117,6 @@ percent-encoding.workspace = true
 # `dnssec-aws-lc-rs`, core only) and the messages its adapter reads and writes
 hickory-net.workspace = true
 hickory-proto.workspace = true
-# the Mozilla roots for feed downloads and core's resolver (core.md §11 `resolver`)
-# `date_line_regex` (providers.md §3 `http`)
-regex.workspace = true
 rustix = { workspace = true, features = ["termios", "param"] }
 # the wire check's independent decode of logged answers (core.md §6; build-and-test.md §2: core only)
 domain.workspace = true

@@ -19,7 +19,6 @@ path = "src/main.rs"
 picket-core.workspace = true
 picket-api.workspace = true
 picket-download.workspace = true
-picket-lookup.workspace = true
 picket-proxy.workspace = true
 picket-provider-sdk.workspace = true
 # which lines of a list are comments, and its `picket-first-seen` directives
