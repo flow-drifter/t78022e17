@@ -6,7 +6,7 @@ import { renderApp } from "@/test/render";
 import { EDGE, EDGE_ID, edgeStatus, networkCore } from "@/features/network/testing";
 
 const gateway = {
-  generation: "current", connected: true, name: "Campus gateway", edge: EDGE_ID, adoption: "adopted", is_gateway: true, tags: [], mac: "02:00:00:00:00:08",
+  generation: "current", id: "665f1c2ab7e4d90012ab3408", connected: true, name: "Campus gateway", edge: EDGE_ID, adoption: "adopted", is_gateway: true, tags: [], mac: "02:00:00:00:00:08",
   effective: [{ edge: EDGE_ID, assignment: "rev", ctags: [], ordinary: { profile: "infra", selected: "device_tag" },
     named: { profiles: ["infra"], selected: "named_tag" } }],
 };

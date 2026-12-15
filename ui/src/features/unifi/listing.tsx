@@ -38,6 +38,8 @@ export function ProfilePill({ id, name }: Readonly<{ id?: string | null; name?: 
 type Entry = {
   key: string; edge: string; name: string; icon: ReactNode; detail: ReactNode; profile?: string | null;
   fallback?: string; more?: string[]; source: ReactNode; warning?: ReactNode;
+  /** It has no page to open, so its name is not a button. */
+  noPage?: boolean;
 };
 
 function GroupHeading({ edge, count, noun }: Readonly<{ edge: string; count: number; noun: string }>) {
@@ -62,9 +64,9 @@ function NameCell({ row, open }: Readonly<{ row: Entry; open: (key: string) => v
   return <div className="flex items-center gap-3">
     <span className="flex size-7 shrink-0 items-center justify-center rounded-lg border bg-info-surface text-info-foreground sm:size-9 [&_svg]:size-4 sm:[&_svg]:size-5">{row.icon}</span>
     <div className="min-w-0">
-      <button type="button" className="text-left font-semibold underline underline-offset-2" onClick={(e) => { e.stopPropagation(); open(row.key); }}>
+      {row.noPage ? <SafeText className="font-semibold">{row.name}</SafeText> : <button type="button" className="text-left font-semibold underline underline-offset-2" onClick={(e) => { e.stopPropagation(); open(row.key); }}>
         <SafeText>{row.name}</SafeText>
-      </button>
+      </button>}
       <div className="text-caption text-muted-foreground">{row.detail}</div>
     </div>
   </div>;

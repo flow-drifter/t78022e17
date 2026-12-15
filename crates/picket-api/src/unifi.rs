@@ -279,6 +279,10 @@ pub struct ClientInfo {
     /// SHA-256 of the local thumbnail, when available.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub icon: Option<String>,
+    /// The controller's `_id` of its record, which addresses its page; `None` when the controller
+    /// gave none (a member only its group lists). Everything else keys by MAC.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
     /// Lowercase `aa:bb:cc:dd:ee:ff`.
     pub mac: String,
     /// The alias an operator gave it.
@@ -324,6 +328,10 @@ pub struct DeviceInfo {
     /// SHA-256 of the local thumbnail, when available.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub icon: Option<String>,
+    /// The controller's `_id` of its record, which addresses its page; `None` when the controller
+    /// gave none. Everything else keys by MAC.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
     pub mac: String,
     pub name: String,
     pub model: String,
@@ -976,9 +984,15 @@ fn check_members(s: &SiteInventory) -> Result<(), String> {
         if let Some(n) = &c.network_id {
             id("client.network_id", n)?;
         }
+        if let Some(i) = &c.id {
+            id("client.id", i)?;
+        }
     }
     for d in &s.devices {
         mac("device.mac", &d.mac)?;
+        if let Some(i) = &d.id {
+            id("device.id", i)?;
+        }
         text("device.name", &d.name)?;
         text("device.model", &d.model)?;
         text("device.type", &d.kind)?;

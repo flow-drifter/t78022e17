@@ -60,10 +60,10 @@ fn read(read_id: &str, at: Timestamp, complete: bool, admin: bool, alias: &str) 
                 {"id": "iot", "name": "IoT", "purpose": "corporate", "subnets": ["192.168.20.1/24"], "enabled": true}
             ],
             "clients": [
-                {"mac": MAC1, "name": alias, "network_id": "lan", "groups": ["g-kids"], "active": true},
+                {"id": "c-1", "mac": MAC1, "name": alias, "network_id": "lan", "groups": ["g-kids"], "active": true},
                 {"mac": MAC2, "network_id": "lan", "active": true}
             ],
-            "devices": [{"mac": "dd:00:00:00:00:01", "name": "Gateway", "type": "udm", "adoption": "adopted",
+            "devices": [{"id": "d-1", "mac": "dd:00:00:00:00:01", "name": "Gateway", "type": "udm", "adoption": "adopted",
                          "is_gateway": true, "connected": true}],
             "groups": [{"id": "g-kids", "name": "Kids", "members": [MAC1]}],
             "tags": [{"id": "t-infra", "name": "Infra", "members": ["dd:00:00:00:00:01"]}]
@@ -515,6 +515,13 @@ async fn complete_reads_lease_each_edge_its_own_assignment() {
     assert_eq!(eff(MAC2)["ordinary"]["selected"], "network_profile");
     let (_, devices) = get(&c, &format!("/unifi/devices?edge={}", e1.id)).await;
     assert_eq!(devices[0]["edge"], e1.id.as_str());
+    // The controller's own ids, as the read gave them.
+    let id = |mac: &str| {
+        let all = clients.as_array().unwrap();
+        all.iter().find(|x| x["mac"] == mac).unwrap()["id"].clone()
+    };
+    assert_eq!((id(MAC1), id(MAC2)), (json!("c-1"), Value::Null), "{clients}");
+    assert_eq!(devices[0]["id"], "d-1", "{devices}");
     assert_eq!(
         devices[0]["effective"][0]["ordinary"]["refusal"], "device_untagged",
         "{devices}"
@@ -1158,7 +1165,8 @@ async fn another_site_under_the_same_settings_starts_a_new_generation() {
     assert_eq!(bindings[0]["state"], "controller_changed", "{bindings}");
 }
 
-/// Reads whose two sides of a membership disagree, or that list an object twice, are refused.
+/// Reads whose two sides of a membership disagree, that list an object twice, or that give an
+/// object an id the controller couldn't have issued, are refused.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn inconsistent_reads_are_refused() {
     let (c, e1, _e2) = setup(json!({})).await;
@@ -1175,6 +1183,12 @@ async fn inconsistent_reads_are_refused() {
     twice["site"]["networks"].as_array_mut().unwrap().push(n);
     let (st, _) = post_read(&c, &e1, &twice).await;
     assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY);
+    for list in ["clients", "devices"] {
+        let mut bad = read("r5", Timestamp::now(), true, false, "Emma");
+        bad["site"][list][0]["id"] = json!("not/an id");
+        let (st, _) = post_read(&c, &e1, &bad).await;
+        assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY, "{list}");
+    }
     // A complete read without its site isn't one either.
     let mut siteless = read("r3", Timestamp::now(), true, false, "Emma");
     siteless.as_object_mut().unwrap().remove("site");
