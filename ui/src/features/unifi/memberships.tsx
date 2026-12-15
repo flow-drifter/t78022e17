@@ -51,7 +51,7 @@ function operation(op: WriteBody["op"]) {
 }
 
 /** The recent writes to `edge`'s controller. */
-export function RecentWrites({ edge }: { edge: string }) {
+export function RecentWrites({ edge }: Readonly<{ edge: string }>) {
   const writes = useQuery({
     queryKey: ["unifi", "writes", edge],
     queryFn: ({ signal }) => unwrap(client.GET("/api/ui/v1/unifi/writes", { signal, params: { query: { edge } } })),

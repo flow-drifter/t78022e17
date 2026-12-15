@@ -47,6 +47,10 @@ export function InventoryHeader({ title, description }: { title: string; descrip
   const { edge, change } = useScope();
   const status = useControllerStatus();
   const edges = status.data?.edges.filter((e) => !edge || edge === e.edge) ?? [];
+  const writable = edges.filter((e) => e.writes_enabled).length;
+  let delivery = "Read-only access";
+  if (writable === edges.length) delivery = "Controller writes enabled";
+  else if (writable > 0) delivery = "Controller writes enabled on some edges";
   return (
     <>
       <PageHeader title={title} description={description} actions={
@@ -61,7 +65,7 @@ export function InventoryHeader({ title, description }: { title: string; descrip
       {!!edges.length && !status.isError && (
         <details className="space-y-2 text-small">
           <summary className="w-fit cursor-pointer text-muted-foreground">
-            Policy delivery · {edges.every((e) => e.writes_enabled) ? "Controller writes enabled" : edges.some((e) => e.writes_enabled) ? "Controller writes enabled on some edges" : "Read-only access"}
+            Policy delivery · {delivery}
           </summary>
           {edges.map((e) => {
             const site = e.site;

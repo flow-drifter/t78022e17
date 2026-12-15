@@ -321,6 +321,22 @@ function readInventory(s: DemoState, resource: string, id: string | undefined, q
   }
 }
 
+/** The same console, key and trust: what it said can still be believed. */
+function sameController(previous: ControllerView | undefined, c: ControllerBody): previous is ControllerView {
+  return previous?.url === c.url && previous.api_key_secret === c.api_key_secret &&
+    (previous.pin_sha256 ?? null) === (c.pin_sha256 ?? null) && (previous.trust_store ?? null) === (c.trust_store ?? null);
+}
+
+/** Another controller on `edge`: its objects, bindings, policies and writes start over. */
+function replaceController(s: DemoState, edge: string, generation: string) {
+  const u = s.unifi;
+  for (const item of [...u.networks, ...u.groups, ...u.stations]) if (item.edge === edge) item.generation = generation;
+  u.bindings = u.bindings.map(b => b.edge === edge ? { ...b, state: "controller_changed" } : b);
+  const def = s.edges.find(e => e.def.id === edge)?.def;
+  for (const p of def?.unifi?.networks ?? []) u.suspended.add(policyKey(edge, generation, p.network));
+  u.writes = u.writes.filter(w => w.edge !== edge);
+}
+
 function configureController(s: DemoState, method: string, edge: string, body: unknown, now: number, revision: string | null): Answer {
   const u = s.unifi;
   if (!s.edges.some(e => e.def.id === edge)) return refuse("No such edge.");
@@ -334,16 +350,12 @@ function configureController(s: DemoState, method: string, edge: string, body: u
   const previous = u.controllers[edge];
   const current = previous ? previous.generation + "@" + previous.updated_at : "new";
   if (revision && revision !== current) return refuse("Reload the controller settings before saving.");
-  const sameController = previous?.url === c.url &&
-    previous.api_key_secret === c.api_key_secret && (previous.pin_sha256 ?? null) === (c.pin_sha256 ?? null) &&
-    (previous.trust_store ?? null) === (c.trust_store ?? null);
-  const generation = sameController ? previous.generation : "demo-" + ++u.revision;
-  if (!sameController) {
-    for (const item of [...u.networks, ...u.groups, ...u.stations]) if (item.edge === edge) item.generation = generation;
-    u.bindings = u.bindings.map(b => b.edge === edge ? { ...b, state: "controller_changed" } : b);
-    const def = s.edges.find(e => e.def.id === edge)?.def;
-    for (const p of def?.unifi?.networks ?? []) u.suspended.add(policyKey(edge, generation, p.network));
-    u.writes = u.writes.filter(w => w.edge !== edge);
+  let generation: string;
+  if (sameController(previous, c)) {
+    generation = previous.generation;
+  } else {
+    generation = "demo-" + ++u.revision;
+    replaceController(s, edge, generation);
   }
   u.controllers[edge] = { ...c, edge, generation, refresh_s: c.refresh_s ?? 300, max_age_s: c.max_age_s ?? 86400,
     writes: !!c.writes, api_key_set: true, updated_at: iso(now) };
@@ -353,7 +365,7 @@ function configureController(s: DemoState, method: string, edge: string, body: u
 function savePolicy(s: DemoState, request: NetworkPolicyBody, status: StatusView, now: number): Answer {
   const settings = s.edges.find(e => e.def.id === request.edge)?.def.unifi;
   const integrated = status.edges.find(e => e.edge === request.edge);
-  if (!settings || !integrated || request.generation !== integrated.controller.generation ||
+  if (!settings || request.generation !== integrated?.controller.generation ||
     !s.unifi.networks.some(n => n.id === request.policy.network && n.edge === request.edge)) return refuse("Refresh the network.");
   if (request.policy.redirect === "manage" && !integrated.writes_enabled) return refuse("Controller writes unavailable.");
   s.unifi.suspended.delete(policyKey(request.edge, request.generation, request.policy.network));

@@ -34,7 +34,7 @@ function capability(value: boolean) {
  * controller's one site. Only single-site controllers, such as the gateway's own UniFi Network,
  * are supported.
  */
-export function EdgeController({ edge }: { edge: string }) {
+export function EdgeController({ edge }: Readonly<{ edge: string }>) {
   const status = useControllerStatus();
   const current = useEdgeUnifi(edge);
   const controller = current?.controller;
@@ -73,7 +73,7 @@ function controllerRevision(controller?: ControllerView | null) {
   return controller ? controller.generation + "@" + controller.updated_at : "new";
 }
 
-function ControllerForm({ edge, initial }: { edge: string; initial?: ControllerView | null }) {
+function ControllerForm({ edge, initial }: Readonly<{ edge: string; initial?: ControllerView | null }>) {
   const qc = useQueryClient();
   const [draft, setDraft] = React.useState<ControllerBody>(() => initial ? ({
     url: initial.url, api_key_secret: initial.api_key_secret,
