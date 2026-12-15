@@ -40,6 +40,13 @@ impl Family {
         }
     }
 
+    pub fn save_bin(self) -> &'static str {
+        match self {
+            Self::V4 => "iptables-save",
+            Self::V6 => "ip6tables-save",
+        }
+    }
+
     pub fn label(self) -> &'static str {
         match self {
             Self::V4 => "IPv4",
@@ -420,13 +427,156 @@ fn extract_expected_chains(rendered_restore: &str, chains: &[&str]) -> BTreeMap<
     map
 }
 
-/// Pure verifier for one table snapshot (parent chain + managed child chains).
+/// Parsed, fail-closed snapshot of one table from `iptables-save -t <table>` /
+/// `ip6tables-save -t <table>`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TableDump {
+    pub table: String,
+    pub declared_chains: BTreeSet<String>,
+    pub rules_by_chain: BTreeMap<String, Vec<String>>,
+}
+
+impl TableDump {
+    pub fn chain_rules(&self, chain: &str) -> &[String] {
+        self.rules_by_chain.get(chain).map_or(&[], Vec::as_slice)
+    }
+
+    pub fn all_rules(&self) -> impl Iterator<Item = &str> {
+        self.rules_by_chain
+            .values()
+            .flat_map(|rules| rules.iter().map(String::as_str))
+    }
+}
+
+fn parse_target_table_line(
+    line: &str,
+    expected_table: &str,
+    declared_chains: &mut BTreeSet<String>,
+    rules_by_chain: &mut BTreeMap<String, Vec<String>>,
+) -> Result<bool> {
+    if line == "COMMIT" {
+        return Ok(true);
+    }
+    if let Some(rest) = line.strip_prefix(':') {
+        let mut parts = rest.split_whitespace();
+        let (Some(chain), Some(_policy)) = (parts.next(), parts.next()) else {
+            bail!("malformed chain declaration in *{expected_table} output: {line:?}");
+        };
+        declared_chains.insert(chain.to_string());
+        return Ok(false);
+    }
+    if let Some(rest) = line.strip_prefix("-A ") {
+        let Some(chain) = rest.split_whitespace().next() else {
+            bail!("malformed rule line in *{expected_table} output: {line:?}");
+        };
+        rules_by_chain
+            .entry(chain.to_string())
+            .or_default()
+            .push(line.to_string());
+        return Ok(false);
+    }
+    bail!("unexpected line in *{expected_table} iptables-save output: {line:?}")
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SaveSection {
+    Outside,
+    Target,
+    Other,
+}
+
+fn enter_save_table_section(
+    line: &str,
+    expected_table: &str,
+    expected_header: &str,
+    current: SaveSection,
+    completed: bool,
+) -> Result<SaveSection> {
+    if current == SaveSection::Target {
+        bail!("unterminated *{expected_table} section before '{line}' in iptables-save output");
+    }
+    if line != expected_header {
+        return Ok(SaveSection::Other);
+    }
+    if completed {
+        bail!("duplicate *{expected_table} section in iptables-save output");
+    }
+    Ok(SaveSection::Target)
+}
+
+/// Parses `iptables-save -t <table>` / `ip6tables-save -t <table>` output (without `-c`).
+/// Fails closed on empty, truncated, duplicate, or malformed output, or if `required_parent`
+/// is missing from the table's `:CHAIN` declarations.
+pub fn parse_table_save(
+    stdout: &str,
+    expected_table: &str,
+    required_parent: Option<&str>,
+) -> Result<TableDump> {
+    let expected_header = format!("*{expected_table}");
+    let mut section = SaveSection::Outside;
+    let mut completed = false;
+    let mut declared_chains = BTreeSet::new();
+    let mut rules_by_chain: BTreeMap<String, Vec<String>> = BTreeMap::new();
+
+    for line in stdout.lines().map(str::trim) {
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if line.starts_with('*') {
+            section = enter_save_table_section(line, expected_table, &expected_header, section, completed)?;
+            continue;
+        }
+
+        match section {
+            SaveSection::Outside => {
+                bail!("unexpected line outside table in iptables-save output: {line:?}");
+            }
+            SaveSection::Other if line == "COMMIT" => section = SaveSection::Outside,
+            SaveSection::Other => {}
+            SaveSection::Target
+                if parse_target_table_line(
+                    line,
+                    expected_table,
+                    &mut declared_chains,
+                    &mut rules_by_chain,
+                )? =>
+            {
+                completed = true;
+                section = SaveSection::Outside;
+            }
+            SaveSection::Target => {}
+        }
+    }
+
+    if section == SaveSection::Target || !completed {
+        bail!(
+            "incomplete *{expected_table} iptables-save output (missing *{expected_table} section or COMMIT)"
+        );
+    }
+    if let Some(parent) = required_parent
+        && !declared_chains.contains(parent)
+    {
+        bail!("*{expected_table} iptables-save output missing parent chain :{parent}");
+    }
+
+    Ok(TableDump {
+        table: expected_table.to_string(),
+        declared_chains,
+        rules_by_chain,
+    })
+}
+
+fn dump_live_table(family: Family, table: &str, required_parent: Option<&str>) -> Result<TableDump> {
+    let stdout = run_checked(family.save_bin(), &["-t", table], None)?;
+    parse_table_save(&stdout, table, required_parent)
+}
+
+/// Pure verifier for one parsed `iptables-save` table snapshot (parent chain + managed chains).
 pub fn verify_table_snapshot(
     label: &str,
     parent_chain: &str,
     chains: &[&str],
-    parent_stdout: &str,
-    chain_stdouts: &BTreeMap<String, String>,
+    dump: &TableDump,
     rendered_restore: &str,
 ) -> Vec<String> {
     let mut failures = Vec::new();
@@ -435,7 +585,7 @@ pub fn verify_table_snapshot(
     };
 
     let expected_jump = format!("-A {parent_chain} -j {top_chain}");
-    let parent_rules = parse_chain_rules(parent_stdout, parent_chain);
+    let parent_rules = dump.chain_rules(parent_chain);
     let jump_count = parent_rules.iter().filter(|r| *r == &expected_jump).count();
     if !parent_rules.first().is_some_and(|r| r == &expected_jump) {
         failures.push(format!(
@@ -449,13 +599,14 @@ pub fn verify_table_snapshot(
 
     let expected_map = extract_expected_chains(rendered_restore, chains);
     for chain in chains {
-        let Some(actual_stdout) = chain_stdouts.get(*chain) else {
+        if !dump.declared_chains.contains(*chain) {
             failures.push(format!("{label}: chain {chain} is missing"));
             continue;
-        };
-        let actual_rules: Vec<String> = parse_chain_rules(actual_stdout, chain)
-            .into_iter()
-            .map(|l| canonicalize_rule_line(&l))
+        }
+        let actual_rules: Vec<String> = dump
+            .chain_rules(chain)
+            .iter()
+            .map(|l| canonicalize_rule_line(l))
             .collect();
         let expected_rules = expected_map.get(*chain).cloned().unwrap_or_default();
         if actual_rules != expected_rules {
@@ -470,80 +621,80 @@ pub fn verify_table_snapshot(
     failures
 }
 
-fn verify_live_table(
-    family: Family,
-    table: &str,
-    parent_chain: &str,
-    chains: &[&str],
-    rendered_restore: &str,
-) -> Vec<String> {
-    let label = format!("{} *{table}", family.label());
-    let ipt = family.iptables_bin();
-    let parent_out = match run_checked(ipt, &["-w", "10", "-t", table, "-S", parent_chain], None) {
-        Ok(s) => s,
-        Err(err) => return vec![format!("{label}: failed reading {parent_chain}: {err}")],
-    };
-
-    let mut chain_stdouts = BTreeMap::new();
-    for chain in chains {
-        if let Ok(out) = run_cmd(ipt, &["-w", "10", "-t", table, "-S", chain], None)
-            && out.status.success()
-        {
-            chain_stdouts.insert(
-                (*chain).to_string(),
-                String::from_utf8_lossy(&out.stdout).into_owned(),
-            );
-        }
-    }
-
-    verify_table_snapshot(
-        &label,
-        parent_chain,
-        chains,
-        &parent_out,
-        &chain_stdouts,
-        rendered_restore,
-    )
+pub struct VerifiedRules {
+    pub failures: Vec<String>,
+    pub nat_dump: Option<TableDump>,
 }
 
-pub fn verify_applied_rules(cfg: &GuardConfig, uids: &ResolvedUids) -> Vec<String> {
+/// Verifies IPv4 `*raw`, IPv6 `*raw`, and IPv4 `*nat` via three lock-free `*-save` snapshots.
+/// Returns the parsed IPv4 `*nat` snapshot when available so `check` can reuse it for Layer 2
+/// SNAT coverage inspection within the same verification pass.
+pub fn verify_applied_rules_with_nat(cfg: &GuardConfig, uids: &ResolvedUids) -> VerifiedRules {
     let mut failures = Vec::new();
     for family in [Family::V4, Family::V6] {
         let rendered = render_raw_rules(cfg, uids, family);
-        failures.extend(verify_live_table(family, "raw", "OUTPUT", &RAW_CHAINS, &rendered));
-    }
-    let need_nat = cfg.backstop.enabled
-        || match has_active_backstop_snat(cfg.backstop.blackhole_ipv4) {
-            Ok(active) => active,
-            Err(err) => {
-                failures.push(format!(
-                    "IPv4 *nat: could not inspect existing SNAT rules: {err:#}"
+        let label = format!("{} *raw", family.label());
+        match dump_live_table(family, "raw", Some("OUTPUT")) {
+            Ok(dump) => {
+                failures.extend(verify_table_snapshot(
+                    &label,
+                    "OUTPUT",
+                    &RAW_CHAINS,
+                    &dump,
+                    &rendered,
                 ));
-                true
             }
-        };
-    if need_nat {
-        let rendered_nat = render_nat_exemption(cfg, uids);
-        failures.extend(verify_live_table(
-            Family::V4,
-            "nat",
-            "POSTROUTING",
-            &[NAT_CHAIN],
-            &rendered_nat,
-        ));
+            Err(err) => failures.push(format!("{label}: failed reading table: {err:#}")),
+        }
     }
-    failures
+
+    let nat_dump = match dump_live_table(Family::V4, "nat", Some("POSTROUTING")) {
+        Ok(dump) => {
+            let need_nat =
+                cfg.backstop.enabled || table_has_active_backstop_snat(&dump, cfg.backstop.blackhole_ipv4);
+            if need_nat {
+                let rendered_nat = render_nat_exemption(cfg, uids);
+                failures.extend(verify_table_snapshot(
+                    "IPv4 *nat",
+                    "POSTROUTING",
+                    &[NAT_CHAIN],
+                    &dump,
+                    &rendered_nat,
+                ));
+            }
+            Some(dump)
+        }
+        Err(err) => {
+            failures.push(format!(
+                "IPv4 *nat: could not inspect existing NAT/SNAT rules: {err:#}"
+            ));
+            None
+        }
+    };
+
+    VerifiedRules { failures, nat_dump }
 }
 
 /// Returns true iff IPv4 `*nat POSTROUTING` has `PICKET-EGRESS-NAT` at position 1 and its
-/// rules match the rendered NAT exemption chain.
+/// rules match the rendered NAT exemption chain. Returns false on any inspection failure.
 pub fn nat_exemption_active(cfg: &GuardConfig, uids: &ResolvedUids) -> bool {
+    let Ok(dump) = dump_live_table(Family::V4, "nat", Some("POSTROUTING")) else {
+        return false;
+    };
     let rendered_nat = render_nat_exemption(cfg, uids);
-    verify_live_table(Family::V4, "nat", "POSTROUTING", &[NAT_CHAIN], &rendered_nat).is_empty()
+    verify_table_snapshot("IPv4 *nat", "POSTROUTING", &[NAT_CHAIN], &dump, &rendered_nat).is_empty()
 }
 
-/// Returns true iff an `iptables -t nat -S` rule line jumps to `SNAT` with `--to-source`
-/// targeting `blackhole_ipv4` (matching exact IP boundary, never a prefix such as `.10`).
+/// Returns true iff a parsed IPv4 `*nat` snapshot contains any SNAT rule targeting `blackhole_ipv4`.
+pub fn table_has_active_backstop_snat(nat_dump: &TableDump, blackhole_ipv4: Ipv4Addr) -> bool {
+    nat_dump
+        .all_rules()
+        .any(|line| line_targets_snat_blackhole(line, blackhole_ipv4))
+}
+
+/// Returns true iff an `iptables -t nat -S` / `iptables-save -t nat` rule line jumps to `SNAT`
+/// with `--to-source` targeting `blackhole_ipv4` (matching exact IP boundary, never a prefix such
+/// as `.10`).
 pub fn line_targets_snat_blackhole(line: &str, blackhole_ipv4: Ipv4Addr) -> bool {
     let tokens: Vec<&str> = line.split_whitespace().collect();
     let has_snat_jump = tokens.windows(2).any(|w| w[0] == "-j" && w[1] == "SNAT");
@@ -564,10 +715,8 @@ pub fn line_targets_snat_blackhole(line: &str, blackhole_ipv4: Ipv4Addr) -> bool
 }
 
 pub fn has_active_backstop_snat(blackhole_ipv4: Ipv4Addr) -> Result<bool> {
-    let stdout = run_checked("iptables", &["-w", "10", "-t", "nat", "-S"], None)?;
-    Ok(stdout
-        .lines()
-        .any(|line| line_targets_snat_blackhole(line, blackhole_ipv4)))
+    let dump = dump_live_table(Family::V4, "nat", Some("POSTROUTING"))?;
+    Ok(table_has_active_backstop_snat(&dump, blackhole_ipv4))
 }
 
 /// Parses `ip -4 -o addr show scope global` output into the sorted, deduplicated set of
@@ -610,9 +759,12 @@ pub fn detect_local_gateway_ipv4s(blackhole_ipv4: Ipv4Addr) -> Result<Vec<Ipv4Ad
 
 /// Extracts every positive `/32` source IPv4 address matched by active kernel SNAT backstop
 /// rules targeting `blackhole_ipv4` (ignoring inverted `! -s` rules).
-pub fn parse_backstop_snat_sources(nat_s_stdout: &str, blackhole_ipv4: Ipv4Addr) -> BTreeSet<Ipv4Addr> {
+pub fn parse_backstop_snat_sources<'a>(
+    lines: impl IntoIterator<Item = &'a str>,
+    blackhole_ipv4: Ipv4Addr,
+) -> BTreeSet<Ipv4Addr> {
     let mut covered = BTreeSet::new();
-    for line in nat_s_stdout.lines() {
+    for line in lines {
         if !line_targets_snat_blackhole(line, blackhole_ipv4) {
             continue;
         }
@@ -638,9 +790,12 @@ pub fn parse_backstop_snat_sources(nat_s_stdout: &str, blackhole_ipv4: Ipv4Addr)
 
 /// Extracts non-inverted source ipset names (`-m set --match-set <name> src`) from active
 /// kernel SNAT backstop rules targeting `blackhole_ipv4`.
-pub fn extract_backstop_snat_match_sets(nat_s_stdout: &str, blackhole_ipv4: Ipv4Addr) -> BTreeSet<String> {
+pub fn extract_backstop_snat_match_sets<'a>(
+    lines: impl IntoIterator<Item = &'a str>,
+    blackhole_ipv4: Ipv4Addr,
+) -> BTreeSet<String> {
     let mut sets = BTreeSet::new();
-    for line in nat_s_stdout.lines() {
+    for line in lines {
         if !line_targets_snat_blackhole(line, blackhole_ipv4) {
             continue;
         }
@@ -698,33 +853,46 @@ pub fn parse_ipset_listing(ipset_stdout: &str) -> (BTreeSet<Ipv4Addr>, Vec<Strin
     (members, child_sets)
 }
 
-fn read_ipset_ipv4_members(set_name: &str) -> BTreeSet<Ipv4Addr> {
-    let Ok(out) = run_cmd("ipset", &["list", set_name], None) else {
-        return BTreeSet::new();
-    };
-    if !out.status.success() {
-        return BTreeSet::new();
-    }
-    let (mut members, child_sets) = parse_ipset_listing(&String::from_utf8_lossy(&out.stdout));
+fn read_ipset_ipv4_members_with(
+    set_name: &str,
+    list_set: &mut impl FnMut(&str) -> Result<String>,
+) -> Result<BTreeSet<Ipv4Addr>> {
+    let stdout = list_set(set_name).with_context(|| format!("failed listing ipset '{set_name}'"))?;
+    let (mut members, child_sets) = parse_ipset_listing(&stdout);
     // Expand 1 level of `list:set` (UniFi's `UBIOS_fw_group_N` wraps `UBIOS4fw_group_N` + `UBIOS6fw_group_N`).
     for child in child_sets {
-        if let Ok(child_out) = run_cmd("ipset", &["list", &child], None)
-            && child_out.status.success()
-        {
-            let (child_ips, _) = parse_ipset_listing(&String::from_utf8_lossy(&child_out.stdout));
-            members.extend(child_ips);
-        }
+        let child_stdout = list_set(&child)
+            .with_context(|| format!("failed listing child ipset '{child}' referenced by '{set_name}'"))?;
+        let (child_ips, _) = parse_ipset_listing(&child_stdout);
+        members.extend(child_ips);
     }
-    members
+    Ok(members)
+}
+
+fn active_backstop_snat_sources_from_dump_with(
+    nat_dump: &TableDump,
+    blackhole_ipv4: Ipv4Addr,
+    list_set: &mut impl FnMut(&str) -> Result<String>,
+) -> Result<BTreeSet<Ipv4Addr>> {
+    let mut covered = parse_backstop_snat_sources(nat_dump.all_rules(), blackhole_ipv4);
+    for set_name in extract_backstop_snat_match_sets(nat_dump.all_rules(), blackhole_ipv4) {
+        covered.extend(read_ipset_ipv4_members_with(&set_name, list_set)?);
+    }
+    Ok(covered)
+}
+
+pub fn active_backstop_snat_sources_from_dump(
+    nat_dump: &TableDump,
+    blackhole_ipv4: Ipv4Addr,
+) -> Result<BTreeSet<Ipv4Addr>> {
+    active_backstop_snat_sources_from_dump_with(nat_dump, blackhole_ipv4, &mut |name| {
+        run_checked("ipset", &["list", name], None)
+    })
 }
 
 pub fn active_backstop_snat_sources(blackhole_ipv4: Ipv4Addr) -> Result<BTreeSet<Ipv4Addr>> {
-    let stdout = run_checked("iptables", &["-w", "10", "-t", "nat", "-S"], None)?;
-    let mut covered = parse_backstop_snat_sources(&stdout, blackhole_ipv4);
-    for set_name in extract_backstop_snat_match_sets(&stdout, blackhole_ipv4) {
-        covered.extend(read_ipset_ipv4_members(&set_name));
-    }
-    Ok(covered)
+    let dump = dump_live_table(Family::V4, "nat", Some("POSTROUTING"))?;
+    active_backstop_snat_sources_from_dump(&dump, blackhole_ipv4)
 }
 
 fn apply_table_atomic(
@@ -1212,7 +1380,7 @@ mod tests {
     }
 
     #[test]
-    fn verify_table_snapshot_catches_emptied_chain_or_missing_drop() {
+    fn verify_table_snapshot_catches_missing_emptied_and_displaced_hooks() {
         let cfg = parse_config_str("{}").unwrap();
         let uids = ResolvedUids {
             picket_uid: 880,
@@ -1220,50 +1388,318 @@ mod tests {
             extra_uids: BTreeMap::new(),
         };
         let rendered = render_raw_rules(&cfg, &uids, Family::V4);
-        let parent_ok = "-P OUTPUT ACCEPT\n-A OUTPUT -j PICKET-EGRESS\n";
-
-        let mut chains_ok = BTreeMap::new();
-        for chain in RAW_CHAINS {
-            let mut buf = format!("-N {chain}\n");
-            for line in rendered.lines() {
-                if line.starts_with(&format!("-A {chain} ")) {
-                    buf.push_str(line);
-                    buf.push('\n');
-                }
-            }
-            chains_ok.insert(chain.to_string(), buf);
-        }
-        assert!(
-            verify_table_snapshot(
-                "IPv4 *raw",
-                "OUTPUT",
-                &RAW_CHAINS,
-                parent_ok,
-                &chains_ok,
-                &rendered
-            )
-            .is_empty()
+        let save_ok = format!(
+            "# Generated by iptables-save v1.8.7\n\
+             *raw\n\
+             :PREROUTING ACCEPT [0:0]\n\
+             :OUTPUT ACCEPT [0:0]\n\
+             {}\n\
+             -A OUTPUT -j PICKET-EGRESS\n\
+             {}\n\
+             COMMIT\n\
+             # Completed\n",
+            RAW_CHAINS
+                .iter()
+                .map(|c| format!(":{c} - [0:0]"))
+                .collect::<Vec<_>>()
+                .join("\n"),
+            rendered
+                .lines()
+                .filter(|l| l.starts_with("-A "))
+                .collect::<Vec<_>>()
+                .join("\n"),
         );
+        let dump_ok = parse_table_save(&save_ok, "raw", Some("OUTPUT")).unwrap();
+        assert!(verify_table_snapshot("IPv4 *raw", "OUTPUT", &RAW_CHAINS, &dump_ok, &rendered).is_empty());
 
-        // Emptying PICKET-EGRESS while keeping top jump must fail verification
-        let mut emptied = chains_ok.clone();
-        emptied.insert("PICKET-EGRESS".to_string(), "-N PICKET-EGRESS\n".to_string());
-        let fails = verify_table_snapshot("IPv4 *raw", "OUTPUT", &RAW_CHAINS, parent_ok, &emptied, &rendered);
+        // Emptying PICKET-EGRESS while keeping its :PICKET-EGRESS declaration must report rule drift, not missing chain.
+        let mut emptied = dump_ok.clone();
+        emptied.rules_by_chain.remove("PICKET-EGRESS");
+        let fails = verify_table_snapshot("IPv4 *raw", "OUTPUT", &RAW_CHAINS, &emptied, &rendered);
         assert_eq!(fails.len(), 1);
-        assert!(fails[0].contains("PICKET-EGRESS"));
+        assert!(fails[0].contains("PICKET-EGRESS rules differ"));
 
-        // Displaced top jump must fail verification
-        let parent_displaced = "-P OUTPUT ACCEPT\n-A OUTPUT -j OTHER\n-A OUTPUT -j PICKET-EGRESS\n";
-        let fails2 = verify_table_snapshot(
-            "IPv4 *raw",
-            "OUTPUT",
-            &RAW_CHAINS,
-            parent_displaced,
-            &chains_ok,
-            &rendered,
+        // Removing the :PICKET-EGRESS-UNIFI declaration must report the chain as missing.
+        let mut missing_chain = dump_ok.clone();
+        missing_chain.declared_chains.remove("PICKET-EGRESS-UNIFI");
+        missing_chain.rules_by_chain.remove("PICKET-EGRESS-UNIFI");
+        let fails_missing =
+            verify_table_snapshot("IPv4 *raw", "OUTPUT", &RAW_CHAINS, &missing_chain, &rendered);
+        assert_eq!(fails_missing.len(), 1);
+        assert!(fails_missing[0].contains("chain PICKET-EGRESS-UNIFI is missing"));
+
+        // Displaced top jump must fail verification.
+        let mut displaced = dump_ok.clone();
+        displaced.rules_by_chain.insert(
+            "OUTPUT".to_string(),
+            vec![
+                "-A OUTPUT -j OTHER".to_string(),
+                "-A OUTPUT -j PICKET-EGRESS".to_string(),
+            ],
         );
-        assert_eq!(fails2.len(), 1);
-        assert!(fails2[0].contains("position 1"));
+        let fails_displaced =
+            verify_table_snapshot("IPv4 *raw", "OUTPUT", &RAW_CHAINS, &displaced, &rendered);
+        assert_eq!(fails_displaced.len(), 1);
+        assert!(fails_displaced[0].contains("position 1"));
+
+        // Duplicate top jump must fail verification.
+        let mut duplicated = dump_ok;
+        duplicated.rules_by_chain.insert(
+            "OUTPUT".to_string(),
+            vec![
+                "-A OUTPUT -j PICKET-EGRESS".to_string(),
+                "-A OUTPUT -j PICKET-EGRESS".to_string(),
+            ],
+        );
+        let fails_dup = verify_table_snapshot("IPv4 *raw", "OUTPUT", &RAW_CHAINS, &duplicated, &rendered);
+        assert_eq!(fails_dup.len(), 1);
+        assert!(fails_dup[0].contains("found 2"));
+    }
+
+    #[test]
+    fn parse_table_save_fails_closed_on_empty_truncated_and_malformed_dumps() {
+        // Empty stdout (for example, exit 0 when iptable_raw/iptable_nat module is not loaded)
+        assert!(parse_table_save("", "nat", Some("POSTROUTING")).is_err());
+        assert!(parse_table_save("# comment only\n", "raw", Some("OUTPUT")).is_err());
+
+        // Missing COMMIT (truncated dump)
+        let truncated = "*nat\n:POSTROUTING ACCEPT [0:0]\n-A POSTROUTING -j PICKET-EGRESS-NAT\n";
+        assert!(parse_table_save(truncated, "nat", Some("POSTROUTING")).is_err());
+
+        // Wrong table only
+        let wrong_table = "*filter\n:OUTPUT ACCEPT [0:0]\nCOMMIT\n";
+        assert!(parse_table_save(wrong_table, "raw", Some("OUTPUT")).is_err());
+
+        // Missing required parent chain declaration
+        let no_parent = "*nat\n:PREROUTING ACCEPT [0:0]\nCOMMIT\n";
+        assert!(parse_table_save(no_parent, "nat", Some("POSTROUTING")).is_err());
+
+        // Duplicate target table section
+        let dup = "*nat\n:POSTROUTING ACCEPT [0:0]\nCOMMIT\n*nat\n:POSTROUTING ACCEPT [0:0]\nCOMMIT\n";
+        assert!(parse_table_save(dup, "nat", Some("POSTROUTING")).is_err());
+
+        // Unexpected stdout line outside or inside table (including `-A` with no chain name)
+        let outside_garbage = "Warning: error\n*nat\n:POSTROUTING ACCEPT [0:0]\nCOMMIT\n";
+        assert!(parse_table_save(outside_garbage, "nat", Some("POSTROUTING")).is_err());
+        let inside_garbage = "*nat\n:POSTROUTING ACCEPT [0:0]\n[0:0] -A POSTROUTING -j ACCEPT\nCOMMIT\n";
+        assert!(parse_table_save(inside_garbage, "nat", Some("POSTROUTING")).is_err());
+        let bare_append = "*raw\n:OUTPUT ACCEPT [0:0]\n-A \nCOMMIT\n";
+        assert!(parse_table_save(bare_append, "raw", Some("OUTPUT")).is_err());
+
+        // Counter-only accounting rules (`-A PREROUTING` with no extra tokens) are valid iptables-save output.
+        let counter_only = "*raw\n:PREROUTING ACCEPT [0:0]\n:OUTPUT ACCEPT [0:0]\n-A PREROUTING\nCOMMIT\n";
+        let raw_counter = parse_table_save(counter_only, "raw", Some("OUTPUT")).unwrap();
+        assert_eq!(
+            raw_counter.chain_rules("PREROUTING"),
+            &["-A PREROUTING".to_string()]
+        );
+
+        // Multi-table dump selects only the requested table and ignores other tables' rules.
+        let multi = "\
+*filter
+:OUTPUT ACCEPT [0:0]
+-A OUTPUT -j SNAT --to-source 192.0.2.1
+COMMIT
+*nat
+:POSTROUTING ACCEPT [10:20]
+:PICKET-EGRESS-NAT - [0:0]
+-A POSTROUTING -j PICKET-EGRESS-NAT
+-A POSTROUTING -j UBIOS_POSTROUTING_JUMP
+COMMIT
+";
+        let nat = parse_table_save(multi, "nat", Some("POSTROUTING")).unwrap();
+        assert!(!table_has_active_backstop_snat(&nat, Ipv4Addr::new(192, 0, 2, 1)));
+        assert_eq!(nat.chain_rules("POSTROUTING").len(), 2);
+    }
+
+    #[test]
+    fn verify_table_snapshot_matches_real_legacy_iptables_save_formatting() {
+        // Exercises realistic legacy iptables-save v1.8.7 output across comments (single-word
+        // unquoted & multi-word quoted), owner ranges, TCP flags, LOG prefixes, address masks,
+        // IPv6 NDP/ICMPv6, and NAT SNAT/ipset rules.
+        let cfg = parse_config_str(
+            r#"{
+                "mode": "monitor",
+                "lan_interfaces": ["br+"],
+                "picket": {
+                    "allow_v4": ["tcp:198.51.100.10/32:8443"],
+                    "allow_v6": ["tcp:[2001:db8::10/128]:443"]
+                },
+                "unifi": {
+                    "allow_dhcp": true,
+                    "wan_sla_icmp": ["198.51.100.1", "2001:db8::1"],
+                    "ntp_servers": ["198.51.100.2", "2001:db8::2"],
+                    "extra_allow": [
+                        {"kernel": true, "proto": "udp", "dst": "198.51.100.20/32", "dport": 51820, "comment": "wg-peer"},
+                        {"user": "root", "proto": "tcp", "dst": "198.51.100.21/32", "dport": 443, "comment": "mgmt check"}
+                    ]
+                }
+            }"#,
+        )
+        .unwrap();
+        let uids = ResolvedUids {
+            picket_uid: 880,
+            ntp_uid: Some(105),
+            extra_uids: BTreeMap::from([(1, 0)]),
+        };
+
+        let raw_v4_save = "\
+# Generated by iptables-save v1.8.7 on Tue Dec 15 15:25:50 2026
+*raw
+:PREROUTING ACCEPT [54304:38084984]
+:OUTPUT ACCEPT [0:0]
+:PICKET-EGRESS - [0:0]
+:PICKET-EGRESS-BASE - [0:0]
+:PICKET-EGRESS-SELF - [0:0]
+:PICKET-EGRESS-UNIFI - [0:0]
+-A OUTPUT -j PICKET-EGRESS
+-A PICKET-EGRESS -j PICKET-EGRESS-BASE
+-A PICKET-EGRESS -m owner --uid-owner 880 -j PICKET-EGRESS-SELF
+-A PICKET-EGRESS -j PICKET-EGRESS-UNIFI
+-A PICKET-EGRESS -m limit --limit 10/min --limit-burst 20 -j LOG --log-prefix \"PICKET-EGRESS-MON: \"
+-A PICKET-EGRESS -j ACCEPT
+-A PICKET-EGRESS-BASE -o lo -j ACCEPT
+-A PICKET-EGRESS-BASE -o br+ -j ACCEPT
+-A PICKET-EGRESS-BASE -p tcp -m tcp ! --tcp-flags FIN,SYN,RST,ACK SYN -m owner ! --uid-owner 0-4294967294 -j ACCEPT
+-A PICKET-EGRESS-BASE -p icmp -m icmp --icmp-type 3 -m owner ! --uid-owner 0-4294967294 -j ACCEPT
+-A PICKET-EGRESS-BASE -p icmp -m icmp --icmp-type 11 -m owner ! --uid-owner 0-4294967294 -j ACCEPT
+-A PICKET-EGRESS-BASE -p icmp -m icmp --icmp-type 12 -m owner ! --uid-owner 0-4294967294 -j ACCEPT
+-A PICKET-EGRESS-SELF -d 198.51.100.10/32 -p tcp -m tcp --dport 8443 -j ACCEPT
+-A PICKET-EGRESS-SELF -m limit --limit 10/min --limit-burst 20 -j LOG --log-prefix \"PICKET-EGRESS-SELF-MON: \"
+-A PICKET-EGRESS-SELF -j ACCEPT
+-A PICKET-EGRESS-UNIFI -p udp -m udp --sport 68 --dport 67 -m owner --uid-owner 0 -j ACCEPT
+-A PICKET-EGRESS-UNIFI -d 198.51.100.1/32 -p icmp -m icmp --icmp-type 8 -m owner --uid-owner 0 -j ACCEPT
+-A PICKET-EGRESS-UNIFI -d 198.51.100.2/32 -p udp -m udp --dport 123 -m owner --uid-owner 105 -j ACCEPT
+-A PICKET-EGRESS-UNIFI -d 198.51.100.20/32 -p udp -m udp --dport 51820 -m owner ! --uid-owner 0-4294967294 -m comment --comment wg-peer -j ACCEPT
+-A PICKET-EGRESS-UNIFI -d 198.51.100.21/32 -p tcp -m tcp --dport 443 -m owner --uid-owner 0 -m comment --comment \"mgmt check\" -j ACCEPT
+COMMIT
+# Completed on Tue Dec 15 15:25:50 2026
+";
+        let dump_v4 = parse_table_save(raw_v4_save, "raw", Some("OUTPUT")).unwrap();
+        let rendered_v4 = render_raw_rules(&cfg, &uids, Family::V4);
+        assert!(verify_table_snapshot("IPv4 *raw", "OUTPUT", &RAW_CHAINS, &dump_v4, &rendered_v4).is_empty());
+
+        let raw_v6_save = "\
+# Generated by ip6tables-save v1.8.7 on Tue Dec 15 15:25:50 2026
+*raw
+:PREROUTING ACCEPT [5290:1842123]
+:OUTPUT ACCEPT [0:0]
+:PICKET-EGRESS - [0:0]
+:PICKET-EGRESS-BASE - [0:0]
+:PICKET-EGRESS-SELF - [0:0]
+:PICKET-EGRESS-UNIFI - [0:0]
+-A OUTPUT -j PICKET-EGRESS
+-A PICKET-EGRESS -j PICKET-EGRESS-BASE
+-A PICKET-EGRESS -m owner --uid-owner 880 -j PICKET-EGRESS-SELF
+-A PICKET-EGRESS -j PICKET-EGRESS-UNIFI
+-A PICKET-EGRESS -m limit --limit 10/min --limit-burst 20 -j LOG --log-prefix \"PICKET-EGRESS-MON: \"
+-A PICKET-EGRESS -j ACCEPT
+-A PICKET-EGRESS-BASE -o lo -j ACCEPT
+-A PICKET-EGRESS-BASE -o br+ -j ACCEPT
+-A PICKET-EGRESS-BASE -d fe80::/10 -j ACCEPT
+-A PICKET-EGRESS-BASE -d ff02::/16 -j ACCEPT
+-A PICKET-EGRESS-BASE -p ipv6-icmp -m icmp6 --icmpv6-type 133 -m owner ! --uid-owner 0-4294967294 -j ACCEPT
+-A PICKET-EGRESS-BASE -p ipv6-icmp -m icmp6 --icmpv6-type 134 -m owner ! --uid-owner 0-4294967294 -j ACCEPT
+-A PICKET-EGRESS-BASE -p ipv6-icmp -m icmp6 --icmpv6-type 135 -m owner ! --uid-owner 0-4294967294 -j ACCEPT
+-A PICKET-EGRESS-BASE -p ipv6-icmp -m icmp6 --icmpv6-type 136 -m owner ! --uid-owner 0-4294967294 -j ACCEPT
+-A PICKET-EGRESS-BASE -p tcp -m tcp ! --tcp-flags FIN,SYN,RST,ACK SYN -m owner ! --uid-owner 0-4294967294 -j ACCEPT
+-A PICKET-EGRESS-BASE -p ipv6-icmp -m icmp6 --icmpv6-type 1 -m owner ! --uid-owner 0-4294967294 -j ACCEPT
+-A PICKET-EGRESS-BASE -p ipv6-icmp -m icmp6 --icmpv6-type 2 -m owner ! --uid-owner 0-4294967294 -j ACCEPT
+-A PICKET-EGRESS-BASE -p ipv6-icmp -m icmp6 --icmpv6-type 3 -m owner ! --uid-owner 0-4294967294 -j ACCEPT
+-A PICKET-EGRESS-BASE -p ipv6-icmp -m icmp6 --icmpv6-type 4 -m owner ! --uid-owner 0-4294967294 -j ACCEPT
+-A PICKET-EGRESS-SELF -d 2001:db8::10/128 -p tcp -m tcp --dport 443 -j ACCEPT
+-A PICKET-EGRESS-SELF -m limit --limit 10/min --limit-burst 20 -j LOG --log-prefix \"PICKET-EGRESS-SELF-MON: \"
+-A PICKET-EGRESS-SELF -j ACCEPT
+-A PICKET-EGRESS-UNIFI -p udp -m udp --sport 546 --dport 547 -m owner --uid-owner 0 -j ACCEPT
+-A PICKET-EGRESS-UNIFI -d 2001:db8::1/128 -p ipv6-icmp -m icmp6 --icmpv6-type 128 -m owner --uid-owner 0 -j ACCEPT
+-A PICKET-EGRESS-UNIFI -d 2001:db8::2/128 -p udp -m udp --dport 123 -m owner --uid-owner 105 -j ACCEPT
+COMMIT
+# Completed on Tue Dec 15 15:25:50 2026
+";
+        let dump_v6 = parse_table_save(raw_v6_save, "raw", Some("OUTPUT")).unwrap();
+        let rendered_v6 = render_raw_rules(&cfg, &uids, Family::V6);
+        assert!(verify_table_snapshot("IPv6 *raw", "OUTPUT", &RAW_CHAINS, &dump_v6, &rendered_v6).is_empty());
+
+        let nat_save = "\
+*nat
+:POSTROUTING ACCEPT [1797:221602]
+:PICKET-EGRESS-NAT - [0:0]
+:UBIOS_POSTROUTING_JUMP - [0:0]
+:UBIOS_POSTROUTING_USER_HOOK - [0:0]
+-A POSTROUTING -j PICKET-EGRESS-NAT
+-A POSTROUTING -j UBIOS_POSTROUTING_JUMP
+-A PICKET-EGRESS-NAT -o lo -j RETURN
+-A PICKET-EGRESS-NAT -o br+ -j RETURN
+-A PICKET-EGRESS-NAT -p udp -m udp --sport 68 --dport 67 -m owner --uid-owner 0 -j ACCEPT
+-A PICKET-EGRESS-NAT -m owner --uid-owner 880 -j MASQUERADE
+-A UBIOS_POSTROUTING_USER_HOOK -o eth4 -m set --match-set UBIOS_fw_group_1 src -m comment --comment 00000001095216660486 -j SNAT --to-source 192.0.2.1 --persistent
+COMMIT
+";
+        let dump_nat = parse_table_save(nat_save, "nat", Some("POSTROUTING")).unwrap();
+        let rendered_nat = render_nat_exemption(&cfg, &uids);
+        assert!(
+            verify_table_snapshot("IPv4 *nat", "POSTROUTING", &[NAT_CHAIN], &dump_nat, &rendered_nat)
+                .is_empty()
+        );
+        assert!(table_has_active_backstop_snat(
+            &dump_nat,
+            Ipv4Addr::new(192, 0, 2, 1)
+        ));
+    }
+
+    #[test]
+    fn active_backstop_snat_sources_propagates_ipset_list_failures() {
+        let nat_save = "\
+*nat
+:POSTROUTING ACCEPT [0:0]
+:UBIOS_POSTROUTING_USER_HOOK - [0:0]
+-A UBIOS_POSTROUTING_USER_HOOK -o eth4 -m set --match-set UBIOS_fw_group_1 src -j SNAT --to-source 192.0.2.1 --persistent
+COMMIT
+";
+        let dump = parse_table_save(nat_save, "nat", Some("POSTROUTING")).unwrap();
+        let bh = Ipv4Addr::new(192, 0, 2, 1);
+
+        // Parent set failure must return Err instead of an empty set.
+        let parent_err = active_backstop_snat_sources_from_dump_with(&dump, bh, &mut |name| {
+            anyhow::bail!("ipset list {name} failed")
+        })
+        .unwrap_err();
+        assert!(format!("{parent_err:#}").contains("UBIOS_fw_group_1"));
+
+        // Child set failure inside a list:set must return Err instead of partial membership.
+        let child_err = active_backstop_snat_sources_from_dump_with(&dump, bh, &mut |name| match name {
+            "UBIOS_fw_group_1" => Ok(
+                "Name: UBIOS_fw_group_1\nType: list:set\nMembers:\nUBIOS4fw_group_1\nUBIOS6fw_group_1\n"
+                    .to_string(),
+            ),
+            "UBIOS4fw_group_1" => {
+                Ok("Name: UBIOS4fw_group_1\nType: hash:net\nMembers:\n198.51.100.10\n".to_string())
+            }
+            other => anyhow::bail!("ipset list {other} failed"),
+        })
+        .unwrap_err();
+        assert!(format!("{child_err:#}").contains("UBIOS6fw_group_1"));
+
+        // Successful parent + child expansion collects IPv4 members and ignores IPv6 sets cleanly.
+        let ok = active_backstop_snat_sources_from_dump_with(&dump, bh, &mut |name| match name {
+            "UBIOS_fw_group_1" => Ok(
+                "Name: UBIOS_fw_group_1\nType: list:set\nMembers:\nUBIOS4fw_group_1\nUBIOS6fw_group_1\n"
+                    .to_string(),
+            ),
+            "UBIOS4fw_group_1" => Ok(
+                "Name: UBIOS4fw_group_1\nType: hash:net\nMembers:\n198.51.100.10\n203.0.113.1/32\n"
+                    .to_string(),
+            ),
+            "UBIOS6fw_group_1" => {
+                Ok("Name: UBIOS6fw_group_1\nType: hash:net\nMembers:\n2001:db8::1\n".to_string())
+            }
+            other => anyhow::bail!("unexpected set {other}"),
+        })
+        .unwrap();
+        assert_eq!(
+            ok,
+            BTreeSet::from([Ipv4Addr::new(198, 51, 100, 10), Ipv4Addr::new(203, 0, 113, 1)])
+        );
     }
 
     #[test]
@@ -1328,7 +1764,7 @@ mod tests {
             "-A UBIOS_POSTROUTING_USER_HOOK -s 203.0.113.1/32 -o eth4 -j SNAT --to-source 192.0.2.1:1024-65535",
             Ipv4Addr::new(192, 0, 2, 1),
         ));
-        let covered = parse_backstop_snat_sources(nat_out, Ipv4Addr::new(192, 0, 2, 1));
+        let covered = parse_backstop_snat_sources(nat_out.lines(), Ipv4Addr::new(192, 0, 2, 1));
         assert_eq!(
             covered,
             BTreeSet::from([Ipv4Addr::new(198, 51, 100, 10), Ipv4Addr::new(203, 0, 113, 1),])
@@ -1340,7 +1776,7 @@ mod tests {
 -A UBIOS_POSTROUTING_USER_HOOK -o eth4 -m set --match-set UBIOS_dst_only dst -j SNAT --to-source 192.0.2.1
 ";
         assert_eq!(
-            extract_backstop_snat_match_sets(set_nat_out, Ipv4Addr::new(192, 0, 2, 1)),
+            extract_backstop_snat_match_sets(set_nat_out.lines(), Ipv4Addr::new(192, 0, 2, 1)),
             BTreeSet::from(["UBIOS_fw_group_1".to_string()])
         );
         let list_set_out = "\

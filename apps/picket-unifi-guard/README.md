@@ -103,6 +103,15 @@ UniFi's `Gateway IPs` group in sync on DHCP WAN IP or VLAN changes without polli
   outbound packet still leaves the WAN interface (one-way UDP payloads could leave without a reply).
   Layer 1 `*raw OUTPUT` is the primary control that prevents any packet from leaving; Layer 2 is a
   persistent defense-in-depth backstop.
+- **Periodic firewall drift detection window:** On current UniFi OS releases, `ubios-udapi-server`
+  does not manage `*raw` and updates `*nat` via `iptables-restore --noflush`, leaving both
+  `PICKET-EGRESS*` and `PICKET-EGRESS-NAT` intact across cold reboots, controller reprovisions, and
+  WAN bounces. `picket-unifi-guard` therefore verifies firewall chains via lock-free `iptables-save`
+  / `ip6tables-save` snapshots on the 10-minute `picket-unifi-guard-check.timer` rather than
+  watching `/run/xtables.lock`. If a future UniFi OS firmware change were ever to flush `*raw` or
+  displace `PICKET-EGRESS-NAT`, drift would persist until the next timer run (up to ~11.5 minutes
+  including systemd's 30s randomized delay and 1-minute accuracy slack), which is especially relevant
+  for IPv6 where Layer 2 SNAT provides no fallback.
 - **Dynamic WAN IP rotation:** Layer 1 (`*raw OUTPUT`) blocks gateway egress by Linux UID and is
   unaffected by DHCP WAN IP changes. For Layer 2 SNAT, `picket-unifi-guard-watch.service` reacts to
   Linux IPv4 address events within seconds (5s debounce + ~4–10s UniFi ipset reload) to update
@@ -143,9 +152,13 @@ Copy the built `picket-unifi-guard` binary to the gateway and run:
 
 This installs `/data/picket-unifi-guard/picket-unifi-guard`, creates
 `/data/picket-unifi-guard/egress.json` (preserving any existing file), writes systemd units and the
-`unifi-core.service.d/picket-unifi-guard-csp.conf` drop-in into `/etc/systemd/system/`, and enables
+`unifi-core.service.d/picket-unifi-guard-csp.conf` drop-in into `/etc/systemd/system/`, enables
 `picket-unifi-guard.service`, `picket-unifi-guard-check.timer`, and
-`picket-unifi-guard-watch.service`.
+`picket-unifi-guard-watch.service`, and runs `systemctl try-restart picket-unifi-guard-watch.service`.
+On a fresh install before provisioning, `try-restart` leaves `watch` stopped; when re-running
+`install` to upgrade an already-active gateway, it refreshes `watch` onto the new binary immediately
+(which performs a startup reconcile against the controller). The oneshot guard service, check timer,
+and `unifi-core.service` are not restarted automatically during `install`.
 
 1. Store a local UniFi admin API key (only needed for `provision-unifi`):
 

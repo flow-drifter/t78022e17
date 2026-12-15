@@ -163,6 +163,27 @@ pub fn render_unifi_core_csp_dropin(install_dir: &Path, config_path: &Path) -> R
     ))
 }
 
+fn enable_and_refresh_units_with(run_systemctl: &mut impl FnMut(&[&str]) -> Result<()>) -> Result<()> {
+    run_systemctl(&["daemon-reload"]).context("failed running systemctl daemon-reload")?;
+    run_systemctl(&["enable", GUARD_UNIT, CHECK_TIMER, WATCH_UNIT])
+        .context("failed enabling systemd units")?;
+    println!("Enabled {GUARD_UNIT}, {CHECK_TIMER}, and {WATCH_UNIT}.");
+    run_systemctl(&["try-restart", WATCH_UNIT])
+        .with_context(|| format!("installed binary and units, but failed refreshing active {WATCH_UNIT}"))?;
+    Ok(())
+}
+
+fn run_systemctl_status(args: &[&str]) -> Result<()> {
+    let status = Command::new("systemctl")
+        .args(args)
+        .status()
+        .with_context(|| format!("failed spawning systemctl {}", args.join(" ")))?;
+    if !status.success() {
+        bail!("systemctl {} failed ({status})", args.join(" "));
+    }
+    Ok(())
+}
+
 fn copy_if_different(src: &Path, dst: &Path) -> Result<()> {
     let same = match (fs::canonicalize(src), fs::canonicalize(dst)) {
         (Ok(a), Ok(b)) => a == b,
@@ -240,21 +261,7 @@ pub fn run_install(install_dir: &Path, config_path: &Path, systemd_dir: &Path, e
     );
 
     if enable {
-        let status = Command::new("systemctl")
-            .arg("daemon-reload")
-            .status()
-            .context("failed running systemctl daemon-reload")?;
-        if !status.success() {
-            bail!("systemctl daemon-reload failed ({status})");
-        }
-        let status2 = Command::new("systemctl")
-            .args(["enable", GUARD_UNIT, CHECK_TIMER, WATCH_UNIT])
-            .status()
-            .context("failed enabling systemd units")?;
-        if !status2.success() {
-            bail!("systemctl enable failed ({status2})");
-        }
-        println!("Enabled {GUARD_UNIT}, {CHECK_TIMER}, and {WATCH_UNIT}.");
+        enable_and_refresh_units_with(&mut run_systemctl_status)?;
     }
 
     Ok(())
@@ -474,5 +481,34 @@ mod tests {
         remove_unifi_core_csp_dropin(sysd).unwrap();
         assert!(!dir.join(UNIFI_CORE_CSP_DROPIN).try_exists().unwrap());
         assert!(dir.join("other.conf").try_exists().unwrap());
+    }
+
+    #[test]
+    fn enable_and_refresh_runs_daemon_reload_enable_and_try_restart_watch() {
+        let mut calls: Vec<Vec<String>> = Vec::new();
+        enable_and_refresh_units_with(&mut |args| {
+            calls.push(args.iter().map(|s| (*s).to_string()).collect());
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(
+            calls,
+            vec![
+                vec!["daemon-reload"],
+                vec!["enable", GUARD_UNIT, CHECK_TIMER, WATCH_UNIT],
+                vec!["try-restart", WATCH_UNIT],
+            ]
+        );
+
+        let err = enable_and_refresh_units_with(&mut |args| {
+            if args.first() == Some(&"try-restart") {
+                bail!("systemctl try-restart failed (exit status: 1)");
+            }
+            Ok(())
+        })
+        .unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("installed binary and units"));
+        assert!(msg.contains(WATCH_UNIT));
     }
 }
