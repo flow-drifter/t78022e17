@@ -51,7 +51,7 @@ const alert = (over: Partial<Alert>): Alert => ({
  * bundle), PRO is in block-common, and "old" is off. A provider save answers as core does: one
  * that stops selecting feeds is refused (409) unless `delete_unselected=true`, and then deletes them.
  */
-function core(opts: { alerts?: Alert[]; review?: Rec[]; status?: Partial<ProviderStatus>; checks?: Rec[]; extra?: Route[]; noNew?: boolean; /** The files the provider takes (default: every feed's). */ takes?: string[] } = {}) {
+function core(opts: { alerts?: Alert[]; review?: Rec[]; status?: Partial<ProviderStatus>; checks?: Rec[]; extra?: Route[]; noNew?: boolean; /** The files the provider takes (default: every feed's). */ takes?: string[]; /** Core refuses a save that deletes feeds only once this resolves. */ held?: Promise<void> } = {}) {
   const b = base();
   const manual = (b["/feeds"] as { items: Rec[] }).items.find((f) => f.id === "manual-block")!;
   const feed = (id: string, name: string, file: string, over: Rec = {}) => ({ ...manual, id, name, provider: "hagezi", file, system: false, category: "security", enabled: true, ...over });
@@ -82,8 +82,10 @@ function core(opts: { alerts?: Alert[]; review?: Rec[]; status?: Partial<Provide
         const taken = new Set((next.files ?? []).map((f) => f.match));
         const out = new Set(next.exclude ?? []);
         const gone = mine().filter((f) => !taken.has(f.file as string) || out.has(f.file as string));
-        if (gone.length > 0 && c.query.get("delete_unselected") !== "true")
-          return reply(409, { error: { code: "conflict", message: `this edit stops selecting feeds ${gone.map((f) => f.id).join(", ")}; they will be deleted: save again with delete_unselected=true to confirm` } });
+        if (gone.length > 0 && c.query.get("delete_unselected") !== "true") {
+          const refused = reply(409, { error: { code: "conflict", message: `this edit stops selecting feeds ${gone.map((f) => f.id).join(", ")}; they will be deleted: save again with delete_unselected=true to confirm` } });
+          return opts.held ? opts.held.then(() => refused) : refused;
+        }
         for (const f of gone) feeds.remove(f.id as string);
         providers.elsewhere("hagezi", () => next);
         return { id: "hagezi", entity: next, warnings: [], feeds_deleted: gone.map((f) => f.id) };
@@ -284,11 +286,15 @@ describe("reviewing what a provider discovered (journey 9)", () => {
 
   it("does not say feeds were deleted when nothing was sent, and returns the focus to the button after Cancel", async () => {
     const user = userEvent.setup();
-    const { calls, providers, feeds } = core();
+    let answer!: () => void;
+    const { calls, providers, feeds } = core({ held: new Promise<void>((resolve) => (answer = resolve)) });
     renderApp("/feed-providers/hagezi?tab=files&show=review");
     await review();
     const button = () => screen.getByRole("button", { name: "Delete HaGeZi TIF" });
     await user.click(button());
+    // The button is disabled while core is asked, and a disabled button loses the focus at the next frame.
+    await waitFor(() => expect(document.body).toHaveFocus(), T);
+    answer();
     await user.click(within(await screen.findByRole("alertdialog", undefined, T)).getByRole("button", { name: "Cancel" }));
     await waitFor(() => expect(screen.queryByRole("alertdialog")).toBeNull(), T);
     await waitFor(() => expect(button()).toHaveFocus(), T);

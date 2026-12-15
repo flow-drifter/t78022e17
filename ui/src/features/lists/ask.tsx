@@ -32,9 +32,13 @@ function returnFocusTo(opener: Element | null, e: Event) {
   if (lost && opener instanceof HTMLElement && opener.isConnected && opener !== document.body) opener.focus();
 }
 
-/** `onCloseAutoFocus` for a dialog that is mounted when it opens. */
-export function useReturnFocus() {
-  const [opener] = React.useState(() => document.activeElement);
+/**
+ * `onCloseAutoFocus` for a dialog that is mounted when it opens. `from` is what had the focus when
+ * the dialog was asked for, for one that opens only after an answer from core: a button disabled
+ * while that is awaited has lost the focus by the time the dialog mounts.
+ */
+export function useReturnFocus(from?: Element | null) {
+  const [opener] = React.useState(() => from ?? document.activeElement);
   return React.useCallback((e: Event) => returnFocusTo(opener, e), [opener]);
 }
 
