@@ -1,9 +1,9 @@
 // Simulated controllers, one per integrated edge. All writes, including policy previews, stay in
 // this demo instance.
 import type {
-  BindingBody, BindingUpdate, BindingView, ClientView, ControllerBody, ControllerView,
+  BindingChanges, BindingView, ClientView, ControllerBody, ControllerView,
   DeviceContext, DeviceView, EdgeStatus, EffectiveView, GroupView, NetworkPolicy, NetworkPolicyBody,
-  NetworkView, PolicyRow, PreviewBody2, PreviewView, StatusView, WriteBody, WriteView,
+  NetworkView, PolicyRow, PreviewView, StatusView, WriteBody, WriteView,
 } from "../src/api/schema";
 import type { SeenDevice } from "../src/api/types";
 import type { Answer } from "./api";
@@ -226,19 +226,19 @@ function policies(s: DemoState, status: StatusView, now: number): PolicyRow[] {
   });
 }
 
-function editBindings(u: Inventory, change: PreviewBody2, now: number) {
+function editBindings(u: Inventory, change: BindingChanges, now: number) {
   const next = u.bindings.filter(b => !change.delete?.includes(b.id));
-  for (const edit of change.upsert ?? []) {
+  for (const [i, edit] of (change.upsert ?? []).entries()) {
     const row = [...u.networks, ...u.groups].find(r => r.id === edit.object && r.edge === edit.edge);
     if (!row || edit.generation !== u.controllers[edit.edge]?.generation) return null;
     const old = next.findIndex(b => b.id === edit.id);
     const binding: BindingView = {
-      ...edit, id: edit.id ?? "new-" + u.revision, state: "active", additional: !!edit.additional,
+      ...edit, id: edit.id ?? "new-" + u.revision + "-" + i, state: "active", additional: !!edit.additional,
       name: row.name, name_at_bind: row.name ?? edit.object, renamed: false, misleading_name: false,
       created_at: next[old]?.created_at ?? iso(now), updated_at: iso(now),
     };
     if (old < 0 && edit.id) return null;
-    if (next.some((b, i) => i !== old && b.edge === binding.edge &&
+    if (next.some((b, at) => at !== old && b.edge === binding.edge &&
       b.kind === binding.kind && b.object === binding.object &&
       ((!b.additional && !binding.additional) || b.profile === binding.profile))) return null;
     if (old < 0) next.push(binding);
@@ -375,28 +375,19 @@ function savePolicy(s: DemoState, request: NetworkPolicyBody, status: StatusView
   return ok(policies(s, status, now).find(p => p.edge === request.edge && p.network === request.policy.network));
 }
 
-function previewBindings(u: Inventory, change: PreviewBody2, now: number): Answer {
+function previewBindings(u: Inventory, change: BindingChanges, now: number): Answer {
   const target = change.upsert?.[0] ?? u.bindings.find(b => b.id === change.delete?.[0]);
   const next = editBindings(u, change, now);
   return next && target ? ok(preview(u, next, target.edge)) : refuse("Refresh the assignment.");
 }
 
-function saveBinding(u: Inventory, method: string, id: string | undefined, body: unknown, now: number): Answer {
-  const existing = u.bindings.find(b => b.id === id);
-  if (id && !existing) return refuse("Assignment no longer exists.");
-  let change: PreviewBody2;
-  if (method === "DELETE") {
-    if (!existing) return refuse("Assignment no longer exists.");
-    change = { delete: [existing.id] };
-  } else {
-    change = { upsert: [existing ? { ...existing, ...body as BindingUpdate } : body as BindingBody] };
-  }
+function saveBindings(u: Inventory, change: BindingChanges, now: number): Answer {
   const next = editBindings(u, change, now);
   if (!next) return refuse("Refresh the assignment.");
+  const added = next.filter(b => !u.bindings.includes(b));
   u.bindings = next;
   u.revision++;
-  if (method === "DELETE") return ok(undefined, 204);
-  return id ? ok(next.find(b => b.id === id)) : ok(next.at(-1), 201);
+  return ok(added);
 }
 
 export function uniFi(s: DemoState, method: string, seg: string[], q: URLSearchParams, body: unknown, now: number): Answer {
@@ -406,11 +397,11 @@ export function uniFi(s: DemoState, method: string, seg: string[], q: URLSearchP
   if (resource === "controllers" && id) return configureController(s, method, id, body, now, q.get("revision"));
   if (resource === "writes") return write(u, body as WriteBody, status, now);
   if (resource === "network-policies" && method === "PUT") return savePolicy(s, body as NetworkPolicyBody, status, now);
-  if (resource === "preview") return previewBindings(u, body as PreviewBody2, now);
+  if (resource === "preview") return previewBindings(u, body as BindingChanges, now);
   if (resource === "bindings") {
     if (!q.has("read_id")) return ok({ error: { code: "bad_request", message: "A preview read is required." } }, 400);
     if (q.get("read_id") !== assignment(u)) return ok({ error: { code: "snapshot_changed", message: "Preview again after the inventory change." } }, 409);
-    return saveBinding(u, method, id, body, now);
+    return saveBindings(u, body as BindingChanges, now);
   }
   return refuse("Unavailable in this demo.");
 }

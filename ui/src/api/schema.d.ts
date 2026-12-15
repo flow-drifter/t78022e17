@@ -703,7 +703,7 @@ export type BackupInfo = {
 };
 
 /**
- * `POST unifi/bindings`; also an `upsert` of `POST unifi/preview`.
+ * A binding to add or change.
  */
 export type BindingBody = {
     /**
@@ -723,7 +723,8 @@ export type BindingBody = {
      */
     generation: string;
     /**
-     * In a preview: the binding this one replaces. Not taken by `POST bindings`.
+     * The binding this one changes: its object stays, and it is confirmed under the controller
+     * in force. Absent for a new one, whose id core sets.
      */
     id?: string | null;
     kind: BindingKind;
@@ -735,6 +736,21 @@ export type BindingBody = {
 };
 
 /**
+ * Binding changes, deletions first: `POST unifi/preview` tries them, `POST unifi/bindings` saves
+ * them.
+ */
+export type BindingChanges = {
+    /**
+     * Ids of bindings to remove.
+     */
+    delete?: Array<string>;
+    /**
+     * Bindings to add, or (with `id`) to put in place of an existing one.
+     */
+    upsert?: Array<BindingBody>;
+};
+
+/**
  * What a binding maps.
  */
 export type BindingKind = 'network' | 'client_group' | 'device_tag';
@@ -743,18 +759,6 @@ export type BindingKind = 'network' | 'client_group' | 'device_tag';
  * Why a binding doesn't apply now, or `None` when it does.
  */
 export type BindingState = 'active' | 'no_snapshot' | 'object_missing' | 'profile_missing' | 'needs_network_profile' | 'controller_changed' | 'object_disabled';
-
-/**
- * `PUT unifi/bindings/{id}`.
- */
-export type BindingUpdate = {
-    ctag?: string | null;
-    /**
-     * Controller generation that supplied the inventory row.
-     */
-    generation: string;
-    profile: string;
-};
 
 /**
  * A binding with where it stands.
@@ -6910,20 +6914,6 @@ export type PreviewBody = {
      */
     qtype?: string;
     sample_answer?: Array<SampleRecord> | null;
-};
-
-/**
- * `POST unifi/preview`: binding changes to try, never saved.
- */
-export type PreviewBody2 = {
-    /**
-     * Ids of bindings to remove.
-     */
-    delete?: Array<string>;
-    /**
-     * Bindings to add, or (with `id`) to put in place of an existing one.
-     */
-    upsert?: Array<BindingBody>;
 };
 
 /**
@@ -18738,8 +18728,8 @@ export type ListUnifiBindingsResponses = {
 
 export type ListUnifiBindingsResponse = ListUnifiBindingsResponses[keyof ListUnifiBindingsResponses];
 
-export type CreateUnifiBindingData = {
-    body: BindingBody;
+export type SaveUnifiBindingsData = {
+    body: BindingChanges;
     headers: {
         'X-Picket-UI': '1';
         /**
@@ -18758,17 +18748,17 @@ export type CreateUnifiBindingData = {
     url: '/api/ui/v1/unifi/bindings';
 };
 
-export type CreateUnifiBindingErrors = {
+export type SaveUnifiBindingsErrors = {
     /**
      * No current session, by `error.code`: `unauthenticated`: the request carried no session cookie. `session_expired`: its cookie names no current session (signed out, idle or lifetime expiry, a password change, a restart). Neither answer sets a cookie: a `session_expired` may answer a request sent before a sign-in or a password change gave the browser a new one, so only signing out (`DELETE session`) clears it. Sign in again (`POST session`).
      */
     401: Error;
     /**
-     * `no_controller` (the edge has none), `no_snapshot`, `object_missing`, `network_disabled` (a disabled or WAN network), `binding_exists`, `needs_network_profile` (an additional profile before the network's own), `too_many_bindings`, `controller_changed` or `snapshot_changed` (the controller or its snapshot changed meanwhile: check again). Nothing changed. `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again.
+     * `no_controller` (the edge has none), `no_snapshot`, `object_missing`, `network_disabled` (a disabled or WAN network), `binding_exists`, `needs_network_profile` (an additional profile before the network's own), `has_additional` (a network's own profile removed before its additional ones), `too_many_bindings`, `controller_changed` or `snapshot_changed` (the controller, its snapshot or the edge's bindings changed meanwhile: preview again). Nothing changed. `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again.
      */
     409: Error;
     /**
-     * `invalid`: an unknown edge or profile, `additional` on a group or tag, a `ctag` on a network or out of format. Nothing changed.
+     * `invalid`: an unknown edge, profile or binding id, `additional` on a group or tag, a `ctag` on a network or out of format, an `id` of another object's binding or given twice, or changes of no edge or several. Nothing changed.
      */
     422: Error;
     /**
@@ -18781,124 +18771,16 @@ export type CreateUnifiBindingErrors = {
     default: Error;
 };
 
-export type CreateUnifiBindingError = CreateUnifiBindingErrors[keyof CreateUnifiBindingErrors];
+export type SaveUnifiBindingsError = SaveUnifiBindingsErrors[keyof SaveUnifiBindingsErrors];
 
-export type CreateUnifiBindingResponses = {
+export type SaveUnifiBindingsResponses = {
     /**
      * Success
      */
-    201: BindingView;
+    200: Array<BindingView>;
 };
 
-export type CreateUnifiBindingResponse = CreateUnifiBindingResponses[keyof CreateUnifiBindingResponses];
-
-export type DeleteUnifiBindingData = {
-    body?: never;
-    headers: {
-        'X-Picket-UI': '1';
-        /**
-         * The dataset the page read (`IdentityInfo.dataset`). When it isn't the one core serves, core refuses the change with 409 (`error.code` `dataset_replaced`) before the handler runs. Left out, no dataset is checked.
-         */
-        'X-Picket-Dataset'?: string;
-    };
-    path: {
-        id: string;
-    };
-    query: {
-        /**
-         * The edge's controller read from the preview. Use an empty value only for removal without a
-         * current snapshot.
-         */
-        read_id: string;
-    };
-    url: '/api/ui/v1/unifi/bindings/{id}';
-};
-
-export type DeleteUnifiBindingErrors = {
-    /**
-     * No current session, by `error.code`: `unauthenticated`: the request carried no session cookie. `session_expired`: its cookie names no current session (signed out, idle or lifetime expiry, a password change, a restart). Neither answer sets a cookie: a `session_expired` may answer a request sent before a sign-in or a password change gave the browser a new one, so only signing out (`DELETE session`) clears it. Sign in again (`POST session`).
-     */
-    401: Error;
-    /**
-     * `snapshot_changed` (preview again) or `has_additional` (remove additional profiles first). `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again.
-     */
-    409: Error;
-    /**
-     * `starting`: core is finishing an instance recovery (decision record 0240); nothing changed. Try again in a moment.
-     */
-    503: Error;
-    /**
-     * Error
-     */
-    default: Error;
-};
-
-export type DeleteUnifiBindingError = DeleteUnifiBindingErrors[keyof DeleteUnifiBindingErrors];
-
-export type DeleteUnifiBindingResponses = {
-    /**
-     * Success
-     */
-    204: void;
-};
-
-export type DeleteUnifiBindingResponse = DeleteUnifiBindingResponses[keyof DeleteUnifiBindingResponses];
-
-export type UpdateUnifiBindingData = {
-    body: BindingUpdate;
-    headers: {
-        'X-Picket-UI': '1';
-        /**
-         * The dataset the page read (`IdentityInfo.dataset`). When it isn't the one core serves, core refuses the change with 409 (`error.code` `dataset_replaced`) before the handler runs. Left out, no dataset is checked.
-         */
-        'X-Picket-Dataset'?: string;
-    };
-    path: {
-        id: string;
-    };
-    query: {
-        /**
-         * The edge's controller read from the preview. Use an empty value only for removal without a
-         * current snapshot.
-         */
-        read_id: string;
-    };
-    url: '/api/ui/v1/unifi/bindings/{id}';
-};
-
-export type UpdateUnifiBindingErrors = {
-    /**
-     * No current session, by `error.code`: `unauthenticated`: the request carried no session cookie. `session_expired`: its cookie names no current session (signed out, idle or lifetime expiry, a password change, a restart). Neither answer sets a cookie: a `session_expired` may answer a request sent before a sign-in or a password change gave the browser a new one, so only signing out (`DELETE session`) clears it. Sign in again (`POST session`).
-     */
-    401: Error;
-    /**
-     * `binding_exists`, and as `POST unifi/bindings` for the object in the current snapshot. `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again.
-     */
-    409: Error;
-    /**
-     * `invalid`: an unknown profile or a ctag out of format.
-     */
-    422: Error;
-    /**
-     * `starting`: core is finishing an instance recovery (decision record 0240); nothing changed. Try again in a moment.
-     */
-    503: Error;
-    /**
-     * Error
-     */
-    default: Error;
-};
-
-export type UpdateUnifiBindingError = UpdateUnifiBindingErrors[keyof UpdateUnifiBindingErrors];
-
-export type UpdateUnifiBindingResponses = {
-    /**
-     * Success
-     */
-    200: BindingView;
-};
-
-export type UpdateUnifiBindingResponse = UpdateUnifiBindingResponses[keyof UpdateUnifiBindingResponses];
+export type SaveUnifiBindingsResponse = SaveUnifiBindingsResponses[keyof SaveUnifiBindingsResponses];
 
 export type ListUnifiClientsData = {
     body?: never;
@@ -19362,7 +19244,7 @@ export type ListUnifiNetworksResponses = {
 export type ListUnifiNetworksResponse = ListUnifiNetworksResponses[keyof ListUnifiNetworksResponses];
 
 export type PreviewUnifiBindingsData = {
-    body: PreviewBody2;
+    body: BindingChanges;
     headers: {
         'X-Picket-UI': '1';
         /**
@@ -20211,9 +20093,9 @@ export interface components {
     BackupFile: BackupFile;
     BackupInfo: BackupInfo;
     BindingBody: BindingBody;
+    BindingChanges: BindingChanges;
     BindingKind: BindingKind;
     BindingState: BindingState;
-    BindingUpdate: BindingUpdate;
     BindingView: BindingView;
     BlockResponse: BlockResponse;
     BlockResponseType: BlockResponseType;
@@ -20529,7 +20411,6 @@ export interface components {
     PresetViewList: PresetViewList;
     Preview: Preview;
     PreviewBody: PreviewBody;
-    PreviewBody2: PreviewBody2;
     PreviewChange: PreviewChange;
     PreviewConfirmation: PreviewConfirmation;
     PreviewKind: PreviewKind;
@@ -20923,9 +20804,7 @@ export interface operations {
   getTrustStores: { method: "GET"; data: GetTrustStoresData; response: GetTrustStoresResponse };
   putTrustStores: { method: "PUT"; data: PutTrustStoresData; response: PutTrustStoresResponse };
   listUnifiBindings: { method: "GET"; data: ListUnifiBindingsData; response: ListUnifiBindingsResponse };
-  createUnifiBinding: { method: "POST"; data: CreateUnifiBindingData; response: CreateUnifiBindingResponse };
-  deleteUnifiBinding: { method: "DELETE"; data: DeleteUnifiBindingData; response: DeleteUnifiBindingResponse };
-  updateUnifiBinding: { method: "PUT"; data: UpdateUnifiBindingData; response: UpdateUnifiBindingResponse };
+  saveUnifiBindings: { method: "POST"; data: SaveUnifiBindingsData; response: SaveUnifiBindingsResponse };
   listUnifiClients: { method: "GET"; data: ListUnifiClientsData; response: ListUnifiClientsResponse };
   listUnifiControllers: { method: "GET"; data: ListUnifiControllersData; response: ListUnifiControllersResponse };
   deleteUnifiController: { method: "DELETE"; data: DeleteUnifiControllerData; response: DeleteUnifiControllerResponse };

@@ -326,7 +326,7 @@ pub enum BindingState {
     ProfileMissing,
     /// An additional network profile without the network's own profile.
     NeedsNetworkProfile,
-    /// Made under another controller (generation): confirm it again (`PUT bindings/{id}`) for
+    /// Made under another controller (generation): confirm it again (an `upsert` with its `id`) for
     /// it to apply.
     ControllerChanged,
     /// A network the controller reports disabled, or a WAN.

@@ -5,7 +5,7 @@ import { useNavigate, useParams } from "@tanstack/react-router";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { client, unwrap } from "@/api/http";
 import { useControllerStatus, useEntities } from "@/api/queries";
-import type { BindingBody, NetworkView, GroupView } from "@/api/schema";
+import type { BindingChanges, NetworkView, GroupView } from "@/api/schema";
 import { ApiError, errorMessage } from "@/api/errors";
 import { AssignmentList, EditorPage } from "./listing";
 import { CircleHelpIcon, NetworkIcon, TagIcon, UsersIcon } from "lucide-react";
@@ -158,7 +158,7 @@ export function SiteNetworksPage() {
       {!!inactive?.length && <Panel title="Inactive assignments" description="A replacement with the same name does not inherit an assignment.">
         {inactive.map((b) => <div key={b.id} className="space-y-2">
           <EdgeName edge={b.edge} /> · <SafeText>{b.name_at_bind}</SafeText> → <SafeText>{b.profile}</SafeText> · {b.state.replaceAll("_", " ")}
-          <ChangeBinding change={{ remove: b.id }} />
+          <ChangeBinding change={{ delete: [b.id] }} />
         </div>)}
       </Panel>}
 
@@ -177,7 +177,7 @@ function BindingEditor({ row }: { row: Row }) {
   const base = { generation: row.generation, edge: row.edge, kind, object: row.id } as const;
   const options = (profiles.data ?? []).filter((p) => !extras.some((b) => b.profile === p.id))
     .map((p) => ({ value: p.id ?? "", label: p.name || p.id }));
-  const change = profile ? { upsert: { ...base, profile, ctag: tag || null, id: main?.id } } : main && { remove: main.id };
+  const change = profile ? { upsert: [{ ...base, profile, ctag: tag || null, id: main?.id }] } : main && { delete: [main.id] };
   const reconfirm = main?.state === "controller_changed";
   const changed = profile !== (main?.profile ?? null) || tag !== (main?.ctag ?? "");
   return (
@@ -201,60 +201,54 @@ function BindingEditor({ row }: { row: Row }) {
 
 function NamedProfiles({ row }: Readonly<{ row: Row }>) {
   const profiles = useEntities("profiles");
-  const [choice, setChoice] = React.useState<string>();
+  const [edits, setEdits] = React.useState<ReadonlyMap<string, boolean>>(new Map());
   const main = primary(row);
   const extras = additional(row);
-  const selected = extras.find(b => b.profile === choice);
   const active = main?.state === "active";
   if (!active && !extras.length) return null;
-  const options = new Map(extras.map(b => [b.profile, b.profile]));
+  const names = new Map(extras.map(b => [b.profile, b.profile]));
   for (const p of profiles.data ?? []) {
-    if (p.id && p.id !== main?.profile && (active || options.has(p.id))) options.set(p.id, p.name || p.id);
+    if (p.id && p.id !== main?.profile && (active || names.has(p.id))) names.set(p.id, p.name || p.id);
   }
+  const options = Array.from(names, ([id, name]) => {
+    const binding = extras.find(b => b.profile === id);
+    const assigned = binding?.state === "active";
+    return { id, name, binding, assigned, checked: edits.get(id) ?? assigned };
+  });
   const base = { generation: row.generation, edge: row.edge, kind: "network", object: row.id, additional: true } as const;
+  const change = {
+    upsert: options.filter(o => o.checked && !o.assigned).map(o => ({ ...base, profile: o.id, id: o.binding?.id })),
+    delete: options.flatMap(o => o.assigned && !o.checked && o.binding ? [o.binding.id] : []),
+  };
   return <fieldset className="space-y-3 border-t pt-3">
     <h3 className="font-semibold">Additional DoH and DoT profiles</h3>
-    <p className="text-small text-muted-foreground">Browsers and apps may request these profiles by name. Preview and save one change at a time.</p>
+    <p className="text-small text-muted-foreground">Browsers and apps may request these profiles by name.</p>
     <div className="flex flex-wrap gap-2">
-      {Array.from(options, ([id, name]) => {
-        const binding = extras.find(b => b.profile === id);
-        const assigned = binding?.state === "active";
-        return <label key={id} className="inline-flex min-w-0 items-center gap-2 rounded-md border px-3 py-2 text-small has-checked:border-primary/50 has-checked:bg-accent/40">
-          <input type="checkbox" className="size-4 shrink-0 accent-primary" checked={choice === id ? !assigned : assigned}
-            disabled={!!choice && choice !== id} onChange={() => setChoice(choice ? undefined : id)} />
+      {options.map(({ id, name, binding, assigned, checked }) =>
+        <label key={id} className="inline-flex min-w-0 items-center gap-2 rounded-md border px-3 py-2 text-small has-checked:border-primary/50 has-checked:bg-accent/40">
+          <input type="checkbox" className="size-4 shrink-0 accent-primary" checked={checked}
+            disabled={!!binding && !assigned && !(active && binding.state === "controller_changed")}
+            onChange={(e) => setEdits(new Map(edits).set(id, e.target.checked))} />
           <SafeText>{name}</SafeText>
           {binding && !assigned && <span className="text-attention-foreground">Inactive</span>}
-        </label>;
-      })}
+        </label>)}
     </div>
     {!!extras.length && <p className="text-small text-muted-foreground">Remove additional profiles before blocking the network.</p>}
-    {choice && <NamedChange key={choice} binding={selected} body={{ ...base, profile: choice }} active={active} />}
+    {!!(change.upsert.length || change.delete.length) && <ChangeBinding key={JSON.stringify(change)} change={change} />}
+    {options.map(({ id, name, binding, assigned }) => binding && !assigned && <div key={id} className="space-y-2">
+      <p className="text-small"><SafeText>{name}</SafeText> is inactive.{binding.state === "controller_changed" && active && " Select it to confirm it on the replacement controller, or remove it."}</p>
+      <ChangeBinding change={{ delete: [binding.id] }} />
+    </div>)}
   </fieldset>;
 }
 
-function NamedChange({ binding, body, active }: Readonly<{
-  binding?: Row["bindings"][number]; body: BindingBody; active: boolean;
-}>) {
-  if (!binding) return <ChangeBinding change={{ upsert: body }} />;
-  return <>
-    {binding.state === "controller_changed" && active && <>
-      <p>This named profile needs confirmation on the replacement controller.</p>
-      <ChangeBinding change={{ upsert: { ...body, id: binding.id } }} />
-    </>}
-    <ChangeBinding change={{ remove: binding.id }} />
-  </>;
-}
-
-type Change = { remove: string } | { upsert: BindingBody };
-
-function ChangeBinding({ change }: { change: Change }) {
+/** Previews `change`, then saves all of it or none. */
+function ChangeBinding({ change }: Readonly<{ change: BindingChanges }>) {
   const qc = useQueryClient();
-  const remove = "remove" in change;
+  const remove = !change.upsert?.length;
   const status = useControllerStatus();
   const preview = useMutation({
-    mutationFn: () => unwrap(client.POST("/api/ui/v1/unifi/preview", {
-      body: remove ? { delete: [change.remove] } : { upsert: [change.upsert] },
-    })),
+    mutationFn: () => unwrap(client.POST("/api/ui/v1/unifi/preview", { body: change })),
   });
   const save = useMutation({
     mutationFn: async () => {
@@ -263,14 +257,7 @@ function ChangeBinding({ change }: { change: Change }) {
       if (read === undefined && !(remove && preview.data?.edges.length === 0)) {
         throw new Error("Preview the assignment before saving.");
       }
-      const query = { read_id: read ?? "" };
-      if (remove) {
-        await unwrap(client.DELETE("/api/ui/v1/unifi/bindings/{id}", { params: { path: { id: change.remove }, query } }));
-      } else {
-        const { id, generation, profile, ctag } = change.upsert;
-        if (id) await unwrap(client.PUT("/api/ui/v1/unifi/bindings/{id}", { params: { path: { id }, query }, body: { generation, profile, ctag } }));
-        else await unwrap(client.POST("/api/ui/v1/unifi/bindings", { params: { query }, body: change.upsert }));
-      }
+      await unwrap(client.POST("/api/ui/v1/unifi/bindings", { params: { query: { read_id: read ?? "" } }, body: change }));
     },
     onError: (error) => {
       if (error instanceof ApiError && ["controller_changed", "snapshot_changed"].includes(error.code)) {
