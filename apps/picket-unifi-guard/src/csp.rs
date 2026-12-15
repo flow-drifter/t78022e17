@@ -14,6 +14,8 @@ pub const DEFAULT_UNIFI_VENDOR_HTTP_DIR: &str = "/usr/share/unifi-core/http";
 pub const DEFAULT_UNIFI_NETWORK_IMAGES_DIR: &str = "/usr/lib/unifi/webapps/ROOT/app-unifi/react/images";
 pub const CSP_CONFIG_FILENAME: &str = "shared-runnable-picket-csp.conf";
 const REQUIRED_VENDOR_HTTP_INCLUDES: [&str; 3] = ["cors.conf", "security.conf", "auth.conf"];
+const CONSOLE_CSP_TEMPLATE: &str = include_str!("../nginx/console-csp.conf");
+const NETWORK_ICON_FALLBACK_TEMPLATE: &str = include_str!("../nginx/network-icon-fallback.conf");
 pub const NGINX_PID_PATH: &str = "/run/nginx.pid";
 /// `add_header_inherit merge` was introduced in nginx 1.29.3.
 pub const MIN_NGINX_VERSION: (u32, u32, u32) = (1, 29, 3);
@@ -157,9 +159,9 @@ impl Default for CspPaths<'static> {
     }
 }
 
-/// Renders the managed nginx drop-in, optionally appending local UniFi Network icon fallback
-/// `location` blocks when both the required UniFi nginx include snippets and bundled image
-/// assets exist on disk.
+/// Renders the managed nginx drop-in from `nginx/console-csp.conf`, appending
+/// `nginx/network-icon-fallback.conf` when both the required UniFi nginx include snippets and the
+/// bundled `uidb/` icon directory exist on disk.
 ///
 /// Under a local-only CSP, UniFi Network's `DeviceImage` component falls back from
 /// `images.svc.ui.com` to bundled local PNGs, exposing two upstream UniFi UI bugs:
@@ -169,66 +171,37 @@ impl Default for CspPaths<'static> {
 ///   without `imagePath` or `theme`, requesting `/network/<site>/undefined/uidb/..._192.png`
 ///   and `/network/<site>/undefined/ui_topology_fallback_undefined.png`.
 ///
-/// Each `try_files` checks the exact requested filename first so any future UniFi update that
-/// ships the requested size or updated icon hash is served directly without shadowing.
+/// Each `try_files` checks the exact requested filename first (and ends in `=404`), so any future
+/// UniFi update that ships the requested size or updated icon hash is served directly without
+/// shadowing.
 pub fn render_csp_nginx_conf(cfg: &ConsoleCspConfig, paths: CspPaths<'_>) -> String {
     let header = if cfg.report_only {
         "Content-Security-Policy-Report-Only"
     } else {
         "Content-Security-Policy"
     };
-    let mut out = format!(
-        "# Managed by picket-unifi-guard; do not edit manually.\n\
-         add_header_inherit merge;\n\
-         add_header {header} \"{}\" always;\n",
-        cfg.policy
-    );
+    let mut out = CONSOLE_CSP_TEMPLATE
+        .replace("{{CSP_HEADER}}", header)
+        .replace("{{CSP_POLICY}}", &cfg.policy);
 
     let (Some(vendor_dir), Some(images_dir)) = (paths.vendor_http_dir, paths.network_images_dir) else {
         return out;
     };
-    if !REQUIRED_VENDOR_HTTP_INCLUDES
+    let vendor_includes_present = REQUIRED_VENDOR_HTTP_INCLUDES
         .iter()
-        .all(|name| fs::metadata(vendor_dir.join(name)).is_ok_and(|meta| meta.is_file()))
-    {
+        .all(|name| fs::metadata(vendor_dir.join(name)).is_ok_and(|meta| meta.is_file()));
+    let uidb_dir_present = fs::metadata(images_dir.join("uidb")).is_ok_and(|meta| meta.is_dir());
+    if !vendor_includes_present || !uidb_dir_present {
         return out;
     }
 
-    let vendor_includes = REQUIRED_VENDOR_HTTP_INCLUDES
-        .iter()
-        .map(|name| format!("    include {};\n", vendor_dir.join(name).display()))
-        .collect::<String>();
-
-    let uidb_dir = images_dir.join("uidb");
-    if fs::metadata(&uidb_dir).is_ok_and(|meta| meta.is_dir()) {
-        out.push_str(&format!(
-            "\n\
-             location ~ \"^/(?:app-assets/network/react/images|network/[^/]+/undefined)/uidb/(?<uidb_base>[0-9a-f-]+_(?:default|nopadding|topology|left-nopadding|right-nopadding)_[0-9a-f]+)_(?<uidb_size>[0-9]{{2,4}})\\.png$\" {{\n\
-             {vendor_includes}\
-             \n\
-             \x20   root {};\n\
-             \x20   expires -1;\n\
-             \x20   try_files /${{uidb_base}}_${{uidb_size}}.png /${{uidb_base}}_96.png /${{uidb_base}}_64.png =404;\n\
-             }}\n",
-            uidb_dir.display()
-        ));
-    }
-
-    let fallback_dark = images_dir.join("ui_topology_fallback_dark.png");
-    if fs::metadata(&fallback_dark).is_ok_and(|meta| meta.is_file()) {
-        out.push_str(&format!(
-            "\n\
-             location ~ \"^/network/[^/]+/undefined/ui_topology_fallback_undefined\\.png$\" {{\n\
-             {vendor_includes}\
-             \n\
-             \x20   root {};\n\
-             \x20   expires -1;\n\
-             \x20   try_files /ui_topology_fallback_undefined.png /ui_topology_fallback_dark.png =404;\n\
-             }}\n",
-            images_dir.display()
-        ));
-    }
-
+    let vendor_dir_str = vendor_dir.display().to_string();
+    let images_dir_str = images_dir.display().to_string();
+    let fallback = NETWORK_ICON_FALLBACK_TEMPLATE
+        .replace("{{VENDOR_HTTP_DIR}}", vendor_dir_str.trim_end_matches('/'))
+        .replace("{{IMAGES_DIR}}", images_dir_str.trim_end_matches('/'));
+    out.push('\n');
+    out.push_str(&fallback);
     out
 }
 
@@ -605,14 +578,16 @@ mod tests {
         assert!(enforce.contains("add_header Content-Security-Policy \"default-src 'self';"));
         assert!(!enforce.contains("Report-Only"));
         assert!(!enforce.contains("location ~"));
+        assert!(!enforce.contains("{{"));
 
         let report_only = render_csp_nginx_conf(&default_csp(true, true), paths);
         assert!(report_only.contains("add_header_inherit merge;\n"));
         assert!(report_only.contains("add_header Content-Security-Policy-Report-Only \"default-src 'self';"));
+        assert!(!report_only.contains("{{"));
     }
 
     #[test]
-    fn renders_local_icon_fallback_locations_only_when_includes_and_assets_exist() {
+    fn renders_local_icon_fallback_locations_only_when_includes_and_uidb_exist() {
         let cfg = default_csp(true, false);
         let tmp = tempfile::tempdir().unwrap();
         let vendor_dir = tmp.path().join("vendor-http");
@@ -623,13 +598,12 @@ mod tests {
             network_images_dir: Some(&images_dir),
         };
 
-        // Missing vendor includes and images directory: emits CSP header only
+        // Missing vendor includes and uidb directory: emits CSP header only
         assert!(!render_csp_nginx_conf(&cfg, paths).contains("location ~"));
 
-        // Present assets without required vendor includes: still degrades to CSP header only
+        // Present uidb directory without required vendor includes: degrades to CSP header only
         let uidb_dir = images_dir.join("uidb");
         fs::create_dir_all(&uidb_dir).unwrap();
-        fs::write(images_dir.join("ui_topology_fallback_dark.png"), b"png").unwrap();
         assert!(!render_csp_nginx_conf(&cfg, paths).contains("location ~"));
 
         // Partial vendor includes (missing auth.conf): still degrades to CSP header only
@@ -638,28 +612,52 @@ mod tests {
         fs::write(vendor_dir.join("security.conf"), b"").unwrap();
         assert!(!render_csp_nginx_conf(&cfg, paths).contains("location ~"));
 
-        // All required vendor includes present, uidb directory only: emits uidb location only
+        // All required vendor includes present, but uidb removed: degrades to CSP header only
         fs::write(vendor_dir.join("auth.conf"), b"").unwrap();
-        fs::remove_file(images_dir.join("ui_topology_fallback_dark.png")).unwrap();
-        let uidb_only = render_csp_nginx_conf(&cfg, paths);
-        assert!(uidb_only.contains("app-assets/network/react/images|network/[^/]+/undefined"));
-        assert!(uidb_only.contains(&format!("include {};", vendor_dir.join("auth.conf").display())));
-        assert!(uidb_only.contains(&format!("root {};", uidb_dir.display())));
-        assert!(uidb_only.contains(
-            "try_files /${uidb_base}_${uidb_size}.png /${uidb_base}_96.png /${uidb_base}_64.png =404;"
-        ));
-        assert!(!uidb_only.contains("ui_topology_fallback_undefined"));
+        fs::remove_dir(&uidb_dir).unwrap();
+        assert!(!render_csp_nginx_conf(&cfg, paths).contains("location ~"));
 
-        // Both uidb directory and dark fallback PNG present: emits both locations
-        fs::write(images_dir.join("ui_topology_fallback_dark.png"), b"png").unwrap();
-        let both = render_csp_nginx_conf(&cfg, paths);
-        assert!(both.contains("ui_topology_fallback_undefined"));
-        assert!(both.contains(&format!("root {};", images_dir.display())));
-        assert!(
-            both.contains(
-                "try_files /ui_topology_fallback_undefined.png /ui_topology_fallback_dark.png =404;"
-            )
+        // All required vendor includes + uidb directory present: emits exact expected nginx output
+        fs::create_dir_all(&uidb_dir).unwrap();
+        let rendered = render_csp_nginx_conf(&cfg, paths);
+        let expected = format!(
+            "# Managed by picket-unifi-guard; do not edit manually.\n\
+             add_header_inherit merge;\n\
+             add_header Content-Security-Policy \"{DEFAULT_CONSOLE_CSP}\" always;\n\
+             \n\
+             location ~ \"^/(?:app-assets/network/react/images|network/[^/]+/undefined)/uidb/(?<uidb_base>[0-9a-f-]+_(?:default|nopadding|topology|left-nopadding|right-nopadding)_[0-9a-f]+)_(?<uidb_size>[0-9]{{2,4}})\\.png$\" {{\n\
+             \x20   include {vendor}/cors.conf;\n\
+             \x20   include {vendor}/security.conf;\n\
+             \x20   include {vendor}/auth.conf;\n\
+             \n\
+             \x20   root {images}/uidb;\n\
+             \x20   expires -1;\n\
+             \x20   try_files /${{uidb_base}}_${{uidb_size}}.png /${{uidb_base}}_96.png /${{uidb_base}}_64.png =404;\n\
+             }}\n\
+             \n\
+             location ~ \"^/network/[^/]+/undefined/ui_topology_fallback_undefined\\.png$\" {{\n\
+             \x20   include {vendor}/cors.conf;\n\
+             \x20   include {vendor}/security.conf;\n\
+             \x20   include {vendor}/auth.conf;\n\
+             \n\
+             \x20   root {images};\n\
+             \x20   expires -1;\n\
+             \x20   try_files /ui_topology_fallback_undefined.png /ui_topology_fallback_dark.png =404;\n\
+             }}\n",
+            vendor = vendor_dir.display(),
+            images = images_dir.display(),
         );
+        assert_eq!(rendered, expected);
+
+        // Trailing slashes on input directories do not introduce double slashes
+        let vendor_slash = PathBuf::from(format!("{}/", vendor_dir.display()));
+        let images_slash = PathBuf::from(format!("{}/", images_dir.display()));
+        let slash_paths = CspPaths {
+            http_config_dir: tmp.path(),
+            vendor_http_dir: Some(&vendor_slash),
+            network_images_dir: Some(&images_slash),
+        };
+        assert_eq!(render_csp_nginx_conf(&cfg, slash_paths), expected);
     }
 
     #[test]
