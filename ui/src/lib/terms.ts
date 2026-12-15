@@ -616,6 +616,7 @@ export const ALERT_KIND: Record<string, string> = {
   unifi_read_failed: "UniFi controller read failed",
   unifi_snapshot_stale: "UniFi reconciliation stopped",
   unifi_snapshot_expired: "UniFi snapshot expired",
+  unifi_profile_object: "UniFi group or tag needs attention",
   unifi_member_without_client: "UniFi group member has no client record",
   edge_unifi_conflict: "UniFi setting conflicts with Picket",
   edge_update_failed: "Edge software update failed",

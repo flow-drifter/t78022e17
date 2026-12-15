@@ -4,16 +4,16 @@
 //! |---|---|
 //! | `GET controllers`, `GET`, `PUT controllers/{edge}` | each edge's own single-site controller |
 //! | `GET status` | per edge: its controller's reads, its snapshot's age, its assignment |
-//! | `GET networks`, `clients`, `devices`, `groups` (`?edge=`) | the snapshots' objects, with bindings and effective profiles |
+//! | `GET networks`, `clients`, `devices` (`?edge=`) | the snapshots' objects, with bindings and effective profiles |
 //! | `GET known-devices` | every client and device with an ID, by name: what a device filter offers |
 //! | `GET bindings` (`?edge=`), `POST bindings` | the bindings; a previewed set of changes saved, all or none |
 //! | `POST preview` | what binding changes would change, without saving them |
-//! | `GET profile-usage` (`?profile=`) | the bindings and edges each profile serves |
+//! | `GET profile-usage` (`?profile=`) | what each profile serves: its networks, its groups and tags and their members |
 //! | `GET writes`, `POST writes` (`202`) | controller writes and how far each got |
 //! | `GET network-policies` (`?edge=`), `PUT network-policies` | each network's DNS redirection and destination access, with what the edges proved and the NAT work; one policy changed |
 //! | `DELETE network-policies/cleanup/{marker}` | dismiss a NAT rule Picket can't prove gone |
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use axum::Json;
 use axum::extract::State;
@@ -25,7 +25,7 @@ use picket_api::unifi::{
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use super::{Binding, BindingKind, BindingState, Controller, Inputs, Snapshot, store};
+use super::{Binding, BindingState, Controller, Inputs, Snapshot, store};
 use crate::config::Model;
 use crate::error::{CoreError, CoreResult};
 use crate::state::{AppState, SharedState};
@@ -39,8 +39,6 @@ pub const MAX_REFRESH_S: u32 = 3600;
 pub const MAX_PREVIEW_CHANGES: usize = 500;
 /// Most writes `GET writes` lists.
 pub const MAX_WRITES_LISTED: usize = 200;
-/// Most groups one membership write adds or removes.
-pub const MAX_WRITE_GROUPS: usize = 16;
 
 // ---------------------------------------------------------------------------------------------
 // Controller
@@ -475,20 +473,17 @@ pub struct BindingView {
     pub id: String,
     /// The edge that owns it; the object is of its controller.
     pub edge: String,
-    pub kind: BindingKind,
-    /// The object's controller id.
+    /// The network's controller id.
     pub object: String,
     pub profile: String,
-    /// An additional profile a network's clients may name (networks only).
+    /// An additional profile the network's clients may name.
     pub additional: bool,
-    /// The object's name in the edge's snapshot now.
+    /// The network's name in the edge's snapshot now.
     pub name: Option<String>,
     /// Its name when it was bound.
     pub name_at_bind: String,
     /// The name differs from the one it had when bound (the binding holds).
     pub renamed: bool,
-    /// The name says `Picket:Profile:<another profile>`: misleading, never acted on.
-    pub misleading_name: bool,
     pub state: BindingState,
     pub created_at: String,
     pub updated_at: String,
@@ -496,18 +491,16 @@ pub struct BindingView {
 
 fn binding_view(b: &Binding, model: &Model, inputs: &Inputs, all: &[Binding]) -> BindingView {
     let snap = inputs.snapshots.get(&b.edge);
-    let name = snap.and_then(|s| super::object_name(&s.inventory, b.kind, &b.object));
+    let name = snap.and_then(|s| super::network_name(&s.inventory, &b.object));
     BindingView {
         id: b.id.clone(),
         edge: b.edge.clone(),
-        kind: b.kind,
         object: b.object.clone(),
         profile: b.profile.clone(),
         additional: b.additional,
         name: name.map(str::to_owned),
         name_at_bind: b.name_at_bind.clone(),
         renamed: name.is_some_and(|n| n != b.name_at_bind),
-        misleading_name: name.is_some_and(|n| super::misleading_name(n, &b.profile)),
         state: super::binding_state(b, snap, model, all, inputs.generation(&b.edge)),
         created_at: b.created_at.clone(),
         updated_at: b.updated_at.clone(),
@@ -524,13 +517,12 @@ pub struct BindingBody {
     /// in force. Absent for a new one, whose id core sets.
     #[serde(default)]
     pub id: Option<String>,
-    /// The edge that owns it; the object is of its controller.
+    /// The edge that owns it; the network is of its controller.
     pub edge: String,
-    pub kind: BindingKind,
-    /// The object's controller id (from `GET unifi/networks` or `groups`).
+    /// The network's controller id (from `GET unifi/networks`).
     pub object: String,
     pub profile: String,
-    /// Networks only: an additional profile its clients may name, beside the network's own.
+    /// An additional profile its clients may name, beside the network's own.
     #[serde(default)]
     pub additional: bool,
 }
@@ -552,9 +544,6 @@ pub fn check_binding(
     if !model.profiles.contains_key(&b.profile) {
         return bad(format!("profile: no profile {:?}", b.profile));
     }
-    if b.additional && b.kind != BindingKind::Network {
-        return bad("additional: networks only".into());
-    }
     let Some(generation) = inputs.generation(&b.edge).map(str::to_owned) else {
         return Err(CoreError::ConflictCode(
             "no_controller",
@@ -573,18 +562,13 @@ pub fn check_binding(
             format!("no complete read of edge {:?}'s controller yet", b.edge),
         ));
     };
-    let Some(name) = super::object_name(&snap.inventory, b.kind, &b.object) else {
+    let Some(name) = super::network_name(&snap.inventory, &b.object) else {
         return Err(CoreError::ConflictCode(
             "object_missing",
-            format!(
-                "edge {:?}'s controller has no {} {:?}",
-                b.edge,
-                b.kind.as_str().replace('_', " "),
-                b.object
-            ),
+            format!("edge {:?}'s controller has no network {:?}", b.edge, b.object),
         ));
     };
-    if b.kind == BindingKind::Network && !super::network_usable(&snap.inventory, &b.object) {
+    if !super::network_usable(&snap.inventory, &b.object) {
         return Err(CoreError::ConflictCode(
             "network_disabled",
             format!(
@@ -593,7 +577,7 @@ pub fn check_binding(
             ),
         ));
     }
-    let same = |x: &&Binding| x.edge == b.edge && x.kind == b.kind && x.object == b.object;
+    let same = |x: &&Binding| x.edge == b.edge && x.object == b.object;
     if all
         .iter()
         .filter(same)
@@ -601,7 +585,7 @@ pub fn check_binding(
     {
         return Err(CoreError::ConflictCode(
             "binding_exists",
-            "the object already maps to this profile, or already has its profile on this edge".into(),
+            "the network already has this profile, or a profile of its own".into(),
         ));
     }
     if b.additional
@@ -620,7 +604,6 @@ pub fn check_binding(
         id,
         generation,
         edge: b.edge.clone(),
-        kind: b.kind,
         object: b.object.clone(),
         profile: b.profile.clone(),
         additional: b.additional,
@@ -777,7 +760,7 @@ async fn save_bindings(
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, JsonSchema)]
 pub struct OrdinaryView {
     pub profile: Option<String>,
-    /// How it was chosen (`network_profile`, `group_profile`, `groups_include_network`,
+    /// How it was chosen (`network_profile`, `group_profile`,
     /// `device_tag`, `routed_network`).
     pub selected: Option<String>,
     /// Why it is refused (`network_unassigned`, `group_conflict`, `tag_conflict`,
@@ -789,8 +772,6 @@ pub struct OrdinaryView {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, JsonSchema)]
 pub struct NamedView {
     pub profiles: Vec<String>,
-    /// Why they are permitted (`named_network`, `named_group`, `named_tag`).
-    pub selected: Option<String>,
     pub refusal: Option<String>,
 }
 
@@ -818,14 +799,12 @@ fn outcome(e: &wire::Effective) -> (OrdinaryView, NamedView) {
         },
     };
     let named = match &e.named {
-        Ok((p, sel)) => NamedView {
+        Ok(p) => NamedView {
             profiles: p.clone(),
-            selected: Some(sel.as_str().into()),
             refusal: None,
         },
         Err(r) => NamedView {
             profiles: vec![],
-            selected: None,
             refusal: Some(r.as_str().into()),
         },
     };
@@ -883,6 +862,26 @@ pub struct NetworkView {
     pub bindings: Vec<BindingView>,
 }
 
+/// What Picket's groups or tags give a client or device ([`ObjectRole`](wire::ObjectRole)).
+#[derive(Clone, Debug, Serialize, JsonSchema)]
+pub struct GrantedView {
+    /// Its profile: one, unless someone put it in several `Picket:Profile:` groups or tags in
+    /// UniFi.
+    pub profiles: Vec<String>,
+    /// The additional profiles it may name over DoH or DoT.
+    pub allowed: Vec<String>,
+}
+
+impl From<Option<super::objects::Granted>> for GrantedView {
+    fn from(g: Option<super::objects::Granted>) -> Self {
+        let g = g.unwrap_or_default();
+        Self {
+            profiles: g.profiles.into_iter().collect(),
+            allowed: g.allowed.into_iter().collect(),
+        }
+    }
+}
+
 /// A client of an edge's controller.
 #[derive(Clone, Debug, Serialize, JsonSchema)]
 pub struct ClientView {
@@ -892,6 +891,8 @@ pub struct ClientView {
     pub edge: String,
     #[serde(flatten)]
     pub client: ClientInfo,
+    #[serde(flatten)]
+    pub granted: GrantedView,
     /// What it gets on the edge, on the network the controller places it in.
     pub effective: Vec<EffectiveView>,
 }
@@ -905,23 +906,9 @@ pub struct DeviceView {
     pub edge: String,
     #[serde(flatten)]
     pub device: DeviceInfo,
-    /// The device tags it carries (ids).
-    pub tags: Vec<String>,
+    #[serde(flatten)]
+    pub granted: GrantedView,
     pub effective: Vec<EffectiveView>,
-}
-
-/// A client group or a device tag.
-#[derive(Clone, Debug, Serialize, JsonSchema)]
-pub struct GroupView {
-    /// Controller generation that supplied the inventory row.
-    pub generation: String,
-    /// The edge whose controller reported it.
-    pub edge: String,
-    pub kind: GroupKind,
-    pub id: String,
-    pub name: String,
-    pub members: Vec<String>,
-    pub bindings: Vec<BindingView>,
 }
 
 struct Lists {
@@ -942,11 +929,11 @@ async fn lists(s: &AppState) -> CoreResult<Lists> {
     })
 }
 
-fn bindings_of(l: &Lists, edge: &str, kind: BindingKind, object: &str) -> Vec<BindingView> {
+fn bindings_of(l: &Lists, edge: &str, object: &str) -> Vec<BindingView> {
     l.inputs
         .bindings
         .iter()
-        .filter(|b| b.edge == edge && b.kind == kind && b.object == object)
+        .filter(|b| b.edge == edge && b.object == object)
         .map(|b| binding_view(b, &l.model, &l.inputs, &l.inputs.bindings))
         .collect()
 }
@@ -963,7 +950,7 @@ async fn networks(
                 generation: l.generation(edge),
                 edge: edge.clone(),
                 network: n.clone(),
-                bindings: bindings_of(&l, edge, BindingKind::Network, &n.id),
+                bindings: bindings_of(&l, edge, &n.id),
             });
         }
     }
@@ -978,6 +965,13 @@ async fn clients(
     let mut out = Vec::new();
     for (edge, snap) in selected_snapshots(&l.inputs, &l.model, q.edge.as_deref())? {
         let assignments = edge_assignment(&l.inputs, &l.model, edge);
+        let mut granted = super::objects::granted(&snap.inventory.groups, &l.model);
+        // The client record of a UniFi device: its tags decide, and are what a change replaces.
+        let tags = super::objects::granted(&snap.inventory.tags, &l.model);
+        for d in &snap.inventory.devices {
+            granted.remove(&d.mac);
+            granted.extend(tags.get(&d.mac).map(|g| (d.mac.clone(), g.clone())));
+        }
         // A member only its groups list has no client record: it is an alert (`super::orphans`).
         for c in snap.inventory.clients.iter().filter(|c| !c.group_only) {
             let effective = assignments
@@ -994,6 +988,7 @@ async fn clients(
                 generation: l.generation(edge),
                 edge: edge.clone(),
                 client: c.clone(),
+                granted: granted.remove(&c.mac).into(),
                 effective,
             });
         }
@@ -1009,6 +1004,7 @@ async fn devices(
     let mut out = Vec::new();
     for (edge, snap) in selected_snapshots(&l.inputs, &l.model, q.edge.as_deref())? {
         let assignments = edge_assignment(&l.inputs, &l.model, edge);
+        let mut granted = super::objects::granted(&snap.inventory.tags, &l.model);
         for d in &snap.inventory.devices {
             let effective = assignments
                 .iter()
@@ -1028,13 +1024,7 @@ async fn devices(
                 generation: l.generation(edge),
                 edge: edge.clone(),
                 device: d.clone(),
-                tags: snap
-                    .inventory
-                    .tags
-                    .iter()
-                    .filter(|t| t.members.contains(&d.mac))
-                    .map(|t| t.id.clone())
-                    .collect(),
+                granted: granted.remove(&d.mac).into(),
                 effective,
             });
         }
@@ -1044,37 +1034,6 @@ async fn devices(
 
 async fn known_devices(State(s): State<SharedState>) -> ApiResult<Json<Vec<super::KnownDevice>>> {
     Ok(Json(super::known_devices(&s).await?.list().to_vec()))
-}
-
-async fn groups(
-    State(s): State<SharedState>,
-    ApiQuery(q): ApiQuery<EdgeFilter>,
-) -> ApiResult<Json<Vec<GroupView>>> {
-    let l = lists(&s).await?;
-    let mut out = Vec::new();
-    for (edge, snap) in selected_snapshots(&l.inputs, &l.model, q.edge.as_deref())? {
-        for (kind, list, bk) in [
-            (
-                GroupKind::ClientGroup,
-                &snap.inventory.groups,
-                BindingKind::ClientGroup,
-            ),
-            (GroupKind::DeviceTag, &snap.inventory.tags, BindingKind::DeviceTag),
-        ] {
-            for g in list {
-                out.push(GroupView {
-                    generation: l.generation(edge),
-                    edge: edge.clone(),
-                    kind,
-                    id: g.id.clone(),
-                    name: g.name.clone(),
-                    members: g.members.clone(),
-                    bindings: bindings_of(&l, edge, bk, &g.id),
-                });
-            }
-        }
-    }
-    Ok(Json(out))
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1212,11 +1171,9 @@ fn apply(body: &BindingChanges, model: &Model, inputs: &Inputs, now: &str) -> Co
             other => other,
         })?;
         if let Some(old) = old {
-            if (&old.edge, old.kind, &old.object, old.additional)
-                != (&b.edge, b.kind, &b.object, b.additional)
-            {
+            if (&old.edge, &old.object, old.additional) != (&b.edge, &b.object, b.additional) {
                 return Err(CoreError::Invalid(format!(
-                    "upsert[{n}].id: binding {:?} is of another object",
+                    "upsert[{n}].id: binding {:?} is of another network",
                     old.id
                 )));
             }
@@ -1230,11 +1187,11 @@ fn apply(body: &BindingChanges, model: &Model, inputs: &Inputs, now: &str) -> Co
     for b in inputs
         .bindings
         .iter()
-        .filter(|b| b.kind == BindingKind::Network && !b.additional && body.delete.contains(&b.id))
+        .filter(|b| !b.additional && body.delete.contains(&b.id))
     {
         let mut remaining = after
             .iter()
-            .filter(|x| x.edge == b.edge && x.kind == b.kind && x.object == b.object)
+            .filter(|x| x.edge == b.edge && x.object == b.object)
             .peekable();
         if remaining.peek().is_some() && remaining.all(|x| x.additional) {
             return Err(CoreError::ConflictCode(
@@ -1375,9 +1332,47 @@ pub struct ProfileFilter {
 pub struct ProfileUsage {
     pub profile: String,
     pub name: Option<String>,
-    /// The edges whose bindings map to it.
+    /// The edges where a network, client or device uses it.
     pub edges: Vec<String>,
+    /// Its networks.
     pub bindings: Vec<BindingView>,
+    /// Its groups and tags on each connected edge's controller.
+    pub objects: Vec<ProfileObject>,
+    /// The clients and UniFi devices in them: who loses it when it is deleted.
+    pub members: Vec<ProfileMember>,
+}
+
+/// Where one of a profile's groups or tags stands on an edge's controller.
+#[derive(Clone, Debug, Serialize, JsonSchema)]
+pub struct ProfileObject {
+    pub edge: String,
+    pub kind: GroupKind,
+    pub role: wire::ObjectRole,
+    pub state: ProfileObjectState,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ProfileObjectState {
+    /// The controller has it.
+    Ready,
+    /// Not there yet: Picket creates it.
+    Missing,
+    /// There more than once: each counts until Picket has merged them.
+    Duplicated,
+    /// The controller has no client groups, or no device tags.
+    Unsupported,
+}
+
+/// A client or UniFi device in a profile's groups or tags.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, JsonSchema)]
+pub struct ProfileMember {
+    pub edge: String,
+    /// `client_group`: a client; `device_tag`: a UniFi device.
+    pub kind: GroupKind,
+    pub role: wire::ObjectRole,
+    pub mac: String,
+    pub name: Option<String>,
 }
 
 async fn profile_usage(
@@ -1386,30 +1381,97 @@ async fn profile_usage(
 ) -> ApiResult<Json<Vec<ProfileUsage>>> {
     let model = s.config.model().await?;
     let inputs = super::inputs(&s).await?;
-    let mut ids: BTreeSet<String> = inputs.bindings.iter().map(|b| b.profile.clone()).collect();
+    let edges: Vec<String> = inputs.snapshots.keys().cloned().collect();
+    let caps: BTreeMap<String, Capabilities> =
+        s.db.read(move |c| {
+            let mut out = BTreeMap::new();
+            for e in edges {
+                if let Some(r) = store::last_reads(c, &e)?.1 {
+                    out.insert(e, r.capabilities);
+                }
+            }
+            Ok::<_, CoreError>(out)
+        })
+        .await?;
+    let mut ids: BTreeSet<String> = model.profiles.keys().cloned().collect();
+    ids.extend(inputs.bindings.iter().map(|b| b.profile.clone()));
     if let Some(p) = &q.profile {
         ids.retain(|x| x == p);
         ids.insert(p.clone());
     }
     Ok(Json(
         ids.into_iter()
-            .map(|p| {
-                let bindings: Vec<BindingView> = inputs
-                    .bindings
-                    .iter()
-                    .filter(|b| b.profile == p)
-                    .map(|b| binding_view(b, &model, &inputs, &inputs.bindings))
-                    .collect();
-                let edges: BTreeSet<String> = bindings.iter().map(|b| b.edge.clone()).collect();
-                ProfileUsage {
-                    name: model.profiles.get(&p).map(|x| x.name.clone()),
-                    profile: p,
-                    edges: edges.into_iter().collect(),
-                    bindings,
-                }
-            })
+            .map(|p| usage_of(p, &model, &inputs, &caps))
             .collect(),
     ))
+}
+
+fn usage_of(
+    profile: String,
+    model: &Model,
+    inputs: &Inputs,
+    caps: &BTreeMap<String, Capabilities>,
+) -> ProfileUsage {
+    let bindings: Vec<BindingView> = inputs
+        .bindings
+        .iter()
+        .filter(|b| b.profile == profile)
+        .map(|b| binding_view(b, model, inputs, &inputs.bindings))
+        .collect();
+    let (mut objects, mut members) = (Vec::new(), Vec::new());
+    for (edge, snap) in &inputs.snapshots {
+        let inv = &snap.inventory;
+        let clients: HashMap<&str, _> = inv.clients.iter().map(|c| (c.mac.as_str(), c)).collect();
+        let name_of = |kind, mac: &str| match kind {
+            GroupKind::ClientGroup => {
+                let c = clients.get(mac)?;
+                c.name.clone().or_else(|| c.hostname.clone())
+            }
+            GroupKind::DeviceTag => inv.devices.iter().find(|d| d.mac == mac).map(|d| d.name.clone()),
+        };
+        for (kind, list) in super::objects::lists(inv) {
+            let supported = caps.get(edge).is_none_or(|c| match kind {
+                GroupKind::ClientGroup => c.groups,
+                GroupKind::DeviceTag => c.tags,
+            });
+            for role in wire::ObjectRole::ALL {
+                let name = role.object_name(&profile);
+                let named: Vec<&wire::Group> = list.iter().filter(|g| g.name == name).collect();
+                objects.push(ProfileObject {
+                    edge: edge.clone(),
+                    kind,
+                    role,
+                    state: match named.len() {
+                        _ if !supported => ProfileObjectState::Unsupported,
+                        0 => ProfileObjectState::Missing,
+                        1 => ProfileObjectState::Ready,
+                        _ => ProfileObjectState::Duplicated,
+                    },
+                });
+                let macs: BTreeSet<&String> = named.iter().flat_map(|g| &g.members).collect();
+                members.extend(macs.into_iter().map(|mac| ProfileMember {
+                    edge: edge.clone(),
+                    kind,
+                    role,
+                    mac: mac.clone(),
+                    name: name_of(kind, mac),
+                }));
+            }
+        }
+    }
+    let edges: BTreeSet<String> = bindings
+        .iter()
+        .map(|b| b.edge.clone())
+        .chain(members.iter().map(|m: &ProfileMember| m.edge.clone()))
+        .collect();
+    ProfileUsage {
+        name: model.profiles.get(&profile).map(|x| x.name.clone()),
+        profile,
+        edges: edges.into_iter().collect(),
+        bindings,
+        objects,
+        members,
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1466,7 +1528,28 @@ pub struct WriteBody {
     pub generation: String,
     /// The edge whose controller to write to.
     pub edge: String,
-    pub op: WriteOp,
+    pub op: WriteRequest,
+}
+
+/// What an operator asks of a controller.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum WriteRequest {
+    /// Set a client's alias (empty clears it).
+    RenameClient { mac: String, name: String },
+    /// Set what a client or UniFi device gets of its own, through Picket's groups or tags. Its
+    /// other memberships stay.
+    SetProfiles {
+        mac: String,
+        /// Its profile; none leaves a client its network's, and refuses a UniFi device's plain DNS.
+        profile: Option<String>,
+        /// The additional profiles it may name over DoH or DoT.
+        #[serde(default)]
+        allowed: Vec<String>,
+    },
+    /// Take a client without a saved or active record out of a client group that still lists it,
+    /// Picket's or not.
+    RemoveMember { mac: String, group: String },
 }
 
 fn write_view(
@@ -1506,10 +1589,8 @@ fn write_view(
                         i.lease.expires_at > now.as_second()
                             && applied == Some(i.lease.id.as_str())
                             && i.observed_at >= v
-                            && snap.is_some_and(|x| {
-                                x.read_id == i.read_id
-                                    && store::shows(&x.inventory, &w.op, w.created.as_deref())
-                            })
+                            && snap
+                                .is_some_and(|x| x.read_id == i.read_id && store::shows(&x.inventory, &w.op))
                     })
                 }),
         })
@@ -1530,158 +1611,95 @@ fn write_view(
     }
 }
 
-fn check_membership(
-    b: &WriteBody,
-    inputs: &Inputs,
-    add: &[String],
-    remove: &[String],
-    list: &[wire::Group],
-    kind: BindingKind,
-) -> CoreResult<()> {
-    let what = "op";
-    let generation = inputs.generation(&b.edge);
-    // By a binding of the edge, under its controller in force.
-    let mapped = |kind: BindingKind, id: &str| {
-        inputs.bindings.iter().any(|x| {
-            x.edge == b.edge && x.kind == kind && x.object == id && Some(x.generation.as_str()) == generation
-        })
-    };
-    if add.is_empty() && remove.is_empty() {
-        return Err(CoreError::Invalid(format!("{what}: add or remove at least one")));
-    }
-    if add.len() + remove.len() > MAX_WRITE_GROUPS {
-        return Err(CoreError::Invalid(format!(
-            "{what}: at most {MAX_WRITE_GROUPS} at once"
-        )));
-    }
-    for g in add.iter().chain(remove) {
-        if !list.iter().any(|x| &x.id == g) {
-            return Err(CoreError::Invalid(format!("{what}: site has no {g:?}")));
-        }
-        if !mapped(kind, g) {
-            return Err(CoreError::ConflictCode(
-                "not_mapped",
-                format!("{g:?} is bound to no profile: Picket edits only the memberships it maps"),
-            ));
-        }
-    }
-    if add.iter().any(|g| remove.contains(g)) {
-        return Err(CoreError::Invalid(format!(
-            "{what}: one id both added and removed"
-        )));
-    }
-    Ok(())
+pub(super) fn new_write_id() -> String {
+    format!("w-{:012x}", rand::random::<u64>() & 0xffff_ffff_ffff)
 }
 
-/// Checks the removal of a client without a record (`if_no_record`): the snapshot has none either,
-/// and each group lists it.
-fn check_left_behind(
-    inv: &wire::SiteInventory,
-    mac: &str,
-    add: &[String],
-    remove: &[String],
-) -> CoreResult<()> {
-    if !add.is_empty() || remove.is_empty() || remove.len() > MAX_WRITE_GROUPS {
-        return Err(CoreError::Invalid(format!(
-            "op: if_no_record removes 1 to {MAX_WRITE_GROUPS} groups and adds none"
-        )));
-    }
-    let left_behind =
-        |c: &ClientInfo| c.mac == mac && c.group_only && remove.iter().all(|g| c.groups.contains(g));
-    if !inv.clients.iter().any(left_behind) {
-        return Err(CoreError::ConflictCode(
-            "membership_changed",
-            "the client has a record again, or it left the group: nothing is left to remove".into(),
-        ));
-    }
-    Ok(())
-}
-
-/// Checks a write against its edge's snapshot, the read's capabilities, the bindings of the
-/// controller in force and the model. A membership write names an existing client or device and
-/// only groups or tags bound to a profile on the edge: Picket edits the memberships it maps, and
-/// leaves others to UniFi. Only the removal of a client without a record (`if_no_record`) may name
-/// any group that lists it.
-pub fn check_write(
-    b: &WriteBody,
+/// `r` as the edge makes it, checked against the edge's snapshot `inv`, the read's capabilities and
+/// the model. A MAC in both lists is a UniFi device, as it is for DNS.
+pub fn write_op(
+    r: &WriteRequest,
     model: &Model,
-    snap: &Snapshot,
+    inv: &wire::SiteInventory,
     caps: &Capabilities,
-    inputs: &Inputs,
-) -> CoreResult<()> {
+) -> CoreResult<WriteOp> {
     let bad = |m: String| Err(CoreError::Invalid(m));
-    let inv = &snap.inventory;
-    let text_ok = |s: &str| s.len() <= wire::MAX_TEXT && !s.chars().any(char::is_control);
-    let unsupported = |what: &str| {
-        Err(CoreError::ConflictCode(
-            "unsupported",
-            format!("the last complete read found no {what} on this controller"),
-        ))
-    };
-    match &b.op {
-        WriteOp::RenameClient { mac, name } => {
+    let (mac, profile, allowed) = match r {
+        WriteRequest::RenameClient { mac, name } => {
             if !inv.clients.iter().any(|c| &c.mac == mac) {
                 return bad(format!("op.mac: site has no client {mac:?}"));
             }
-            if !text_ok(name) {
+            if name.len() > wire::MAX_TEXT || name.chars().any(char::is_control) {
                 return bad(format!(
                     "op.name: at most {} bytes, no control characters",
                     wire::MAX_TEXT
                 ));
             }
+            return Ok(WriteOp::RenameClient {
+                mac: mac.clone(),
+                name: name.clone(),
+            });
         }
-        WriteOp::SetClientGroups {
-            mac,
-            add,
-            remove,
-            if_no_record,
-        } => {
-            if !caps.groups {
-                return unsupported("client groups");
-            }
-            if *if_no_record {
-                return check_left_behind(inv, mac, add, remove);
-            }
-            if !inv.clients.iter().any(|c| &c.mac == mac) {
-                return bad(format!("op.mac: site has no client {mac:?}"));
-            }
-            check_membership(b, inputs, add, remove, &inv.groups, BindingKind::ClientGroup)?;
-        }
-        WriteOp::SetDeviceTags { mac, add, remove } => {
-            if !caps.tags {
-                return unsupported("device tags");
-            }
-            if !inv.devices.iter().any(|d| &d.mac == mac) {
-                return bad(format!("op.mac: site has no device {mac:?}"));
-            }
-            check_membership(b, inputs, add, remove, &inv.tags, BindingKind::DeviceTag)?;
-        }
-        WriteOp::CreateGroup { kind, name } => {
-            let Some(p) = name.strip_prefix(wire::PROFILE_OBJECT_PREFIX) else {
-                return bad(format!("op.name: {}<profile id>", wire::PROFILE_OBJECT_PREFIX));
-            };
-            if !model.profiles.contains_key(p) {
-                return bad(format!("op.name: no profile {p:?}"));
-            }
-            let (list, can) = match kind {
-                GroupKind::ClientGroup => (&inv.groups, caps.groups),
-                GroupKind::DeviceTag => (&inv.tags, caps.tags),
-            };
-            if !can {
-                return unsupported(match kind {
-                    GroupKind::ClientGroup => "client groups",
-                    GroupKind::DeviceTag => "device tags",
-                });
-            }
-            if list.iter().any(|g| &g.name == name) {
+        WriteRequest::RemoveMember { mac, group } => {
+            let left_behind = |c: &ClientInfo| &c.mac == mac && c.group_only && c.groups.contains(group);
+            if !inv.clients.iter().any(left_behind) {
                 return Err(CoreError::ConflictCode(
-                    "exists",
-                    format!("the site already has {name:?}: bind that one explicitly"),
+                    "membership_changed",
+                    "the client has a record again, or it left the group: nothing is left to remove".into(),
                 ));
             }
+            return Ok(WriteOp::RemoveMember {
+                mac: mac.clone(),
+                group: group.clone(),
+            });
+        }
+        WriteRequest::SetProfiles {
+            mac,
+            profile,
+            allowed,
+        } => (mac, profile, allowed),
+    };
+    let device = inv.devices.iter().any(|d| &d.mac == mac);
+    if !device && !inv.clients.iter().any(|c| &c.mac == mac) {
+        return bad(format!("op.mac: site has no client or device {mac:?}"));
+    }
+    let (kind, list, can, what) = if device {
+        (GroupKind::DeviceTag, &inv.tags, caps.tags, "device tags")
+    } else {
+        (GroupKind::ClientGroup, &inv.groups, caps.groups, "client groups")
+    };
+    if !can {
+        return Err(CoreError::ConflictCode(
+            "unsupported",
+            format!("the last complete read found no {what} on this controller"),
+        ));
+    }
+    if let Some(p) = profile
+        .iter()
+        .chain(allowed)
+        .find(|p| !model.profiles.contains_key(*p))
+    {
+        return bad(format!("op: no profile {p:?}"));
+    }
+    // A profile that is already its own needs no permission beside.
+    let mut allowed = allowed.clone();
+    allowed.retain(|p| Some(p) != profile.as_ref());
+    allowed.sort();
+    allowed.dedup();
+    for name in wire::access_names(profile.as_deref(), &allowed) {
+        if !list.iter().any(|g| g.name == name) {
+            return Err(CoreError::ConflictCode(
+                "not_ready",
+                format!("{name:?} isn't in UniFi yet: Picket is creating it, try again shortly"),
+            ));
         }
     }
-    Ok(())
+    Ok(WriteOp::SetProfiles {
+        kind,
+        mac: mac.clone(),
+        profile: profile.clone(),
+        allowed,
+    })
 }
 
 async fn list_writes(
@@ -1707,7 +1725,7 @@ async fn list_writes(
 
 /// `multi_site`: a read since the newest complete one reported more than one site
 /// ([`store::multi_site_since_complete`]).
-fn writable_read<'a>(
+pub(super) fn writable_read<'a>(
     c: &Controller,
     multi_site: bool,
     complete: Option<&'a store::ReadRow>,
@@ -1791,12 +1809,12 @@ async fn create_write(
         )
         .into());
     };
-    check_write(&body, &model, snap, &complete.capabilities, &inputs)?;
+    let op = write_op(&body.op, &model, &snap.inventory, &complete.capabilities)?;
     let w = ControllerWrite {
-        id: format!("w-{:012x}", rand::random::<u64>() & 0xffff_ffff_ffff),
+        id: new_write_id(),
         generation: c.generation.clone(),
         site: snap.site.clone(),
-        op: body.op,
+        op,
     };
     let (edge, w2, now_s) = (c.edge.clone(), w.clone(), crate::util::ts(&now));
     let (row, states) =
@@ -2152,13 +2170,7 @@ pub fn routes() -> Routes {
             known_devices,
         )
         .route(
-            Op::get("/unifi/groups", "listUnifiGroups", "The client groups and device tags of the edges' snapshots, with their bindings", T)
-                .query::<EdgeFilter>()
-                .ok::<Vec<GroupView>>(),
-            groups,
-        )
-        .route(
-            Op::get("/unifi/bindings", "listUnifiBindings", "Bindings of networks, client groups and device tags to profiles, with where each stands", T)
+            Op::get("/unifi/bindings", "listUnifiBindings", "Bindings of networks to profiles, with where each stands", T)
                 .query::<EdgeFilter>()
                 .ok::<Vec<BindingView>>(),
             list_bindings,
@@ -2174,7 +2186,7 @@ pub fn routes() -> Routes {
             .body::<BindingChanges>()
             .ok::<Vec<BindingView>>()
             .err("409", "`no_controller` (the edge has none), `no_snapshot`, `object_missing`, `network_disabled` (a disabled or WAN network), `binding_exists`, `needs_network_profile` (an additional profile before the network's own), `has_additional` (a network's own profile removed before its additional ones), `too_many_bindings`, `controller_changed` or `snapshot_changed` (the controller, its snapshot or the edge's bindings changed meanwhile: preview again). Nothing changed.")
-            .err("422", "`invalid`: an unknown edge, profile or binding id, `additional` on a group or tag, an `id` of another object's binding or given twice, or changes of no edge or several. Nothing changed."),
+            .err("422", "`invalid`: an unknown edge, profile or binding id, an `id` of another network's binding or given twice, or changes of no edge or several. Nothing changed."),
             save_bindings,
         )
         .route(
@@ -2194,7 +2206,7 @@ pub fn routes() -> Routes {
             Op::get(
                 "/unifi/profile-usage",
                 "getUnifiProfileUsage",
-                "Each bound profile (or the one asked for), the edges and bindings it serves: editing it changes them all",
+                "Each profile (or the one asked for): the networks it serves, where its groups and tags stand on each edge and who is in them: editing it changes them all",
                 T,
             )
             .query::<ProfileFilter>()
@@ -2211,14 +2223,14 @@ pub fn routes() -> Routes {
             Op::post(
                 "/unifi/writes",
                 "createUnifiWrite",
-                "Ask an edge to write to its controller: rename a client, change an existing client's groups or device's tags among those bound to a profile (other memberships stay), remove a client without a record from any group that lists it (if_no_record), or create a Picket:Profile:<profile> group or tag. Needs a recent complete read whose key may write. Answered once queued (202); follow it in GET unifi/writes",
+                "Ask an edge to write to its controller: rename a client, set the profiles a client or UniFi device gets of its own (through Picket's groups or tags; other memberships stay), or remove a client without a record from a group that lists it. Needs a recent complete read whose key may write. Answered once queued (202); follow it in GET unifi/writes",
                 T,
             )
             .body::<WriteBody>()
             .ok::<WriteView>()
             .status("202")
-            .err("409", "`no_controller`, `controller_changed` (reload the inventory), `multi_site_unsupported` (the latest read lists more than one site), `read_only` (no complete read found a key that may write), `stale_read` (no recent complete read), `no_snapshot` (none within its maximum age), `unsupported` (the controller lacks client groups or device tags), `not_mapped` (a group or tag bound to no profile), `membership_changed` (with if_no_record: the last complete read has a record of the client, or a group no longer lists it), `exists` (a group or tag of that name: bind it explicitly), `too_many_writes`, `changed` (the controller changed meanwhile). Nothing changed.")
-            .err("422", "`invalid`: an unknown edge, client, device, group, tag or profile, or a malformed op. Nothing changed."),
+            .err("409", "`no_controller`, `controller_changed` (reload the inventory), `multi_site_unsupported` (the latest read lists more than one site), `read_only` (no complete read found a key that may write), `stale_read` (no recent complete read), `no_snapshot` (none within its maximum age), `unsupported` (the controller lacks client groups or device tags), `not_ready` (Picket hasn't made the profile's group or tag yet), `membership_changed` (the last complete read has a record of the client to remove, or the group no longer lists it), `too_many_writes`, `changed` (the controller changed meanwhile). Nothing changed.")
+            .err("422", "`invalid`: an unknown edge, client, device or profile, or a malformed op. Nothing changed."),
             create_write,
         )
         .route(

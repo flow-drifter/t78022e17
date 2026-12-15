@@ -1,7 +1,7 @@
 //! `unifi_member_without_client`: a client group lists a MAC the controller has no client record
 //! of, saved or active (a client forgotten in UniFi keeps its memberships). One alert per edge and
 //! MAC. The membership itself stays as it is, and so does the policy it gives, until an operator
-//! removes it (`POST unifi/writes` with `if_no_record`).
+//! removes it (`remove_member`).
 //!
 //! Only complete reads that replace the snapshot count: the first one without a record may have
 //! caught a change halfway, so the alert waits until the read before it found none either. An open
@@ -10,11 +10,11 @@
 
 use std::collections::BTreeSet;
 
-use picket_api::unifi::SiteInventory;
+use picket_api::unifi::{ObjectRole, SiteInventory};
 use rusqlite::{Transaction, params};
 use serde_json::{Value, json};
 
-use super::{BindingKind, Controller, store};
+use super::{Controller, store};
 use crate::alerts::{Alerts, Changes, RaiseSpec, Severity};
 
 const KIND: &str = "unifi_member_without_client";
@@ -53,22 +53,21 @@ pub fn follow(
         .filter(|m| m.group_only)
         .map(|m| m.mac.as_str())
         .collect();
-    let bindings = store::bindings(tx, Some(edge))?;
     for m in members {
         let groups: Vec<Value> = now
             .groups
             .iter()
             .filter(|g| m.groups.contains(&g.id))
             .map(|g| {
-                let profile = bindings
-                    .iter()
-                    .find(|b| {
-                        b.kind == BindingKind::ClientGroup && b.object == g.id && b.generation == c.generation
-                    })
-                    .map(|b| &b.profile);
-                json!({"id": g.id, "name": g.name, "profile": profile})
+                let mut profile = ObjectRole::of(&g.name).map(|(_, p)| p);
+                if let Some(p) = profile
+                    && !store::profile_exists(tx, p)?
+                {
+                    profile = None;
+                }
+                Ok(json!({"id": g.id, "name": g.name, "profile": profile}))
             })
-            .collect();
+            .collect::<rusqlite::Result<_>>()?;
         let spec = RaiseSpec::new(
             KIND,
             Severity::Warning,

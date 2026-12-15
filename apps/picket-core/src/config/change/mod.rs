@@ -650,7 +650,7 @@ fn apply_kind<H: Handler>(
         Op::Delete(id) => {
             check_delete::<H>(&before, &id)?;
             // What the UniFi integration names (#729): kept outside the model.
-            crate::unifi::store::check_delete(tx, kind, &id)?;
+            crate::unifi::store::check_delete(tx, kind, &id, now)?;
             H::remove(&mut after, &id, &mut cascade);
             id
         }

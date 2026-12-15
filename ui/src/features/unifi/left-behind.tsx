@@ -30,7 +30,7 @@ export function LeftBehindMemberships({ alert }: Readonly<{ alert: Alert }>) {
               label="Remove from group"
               disabled={!writable}
               preview={<p>Remove client <SafeText mono>{mac}</SafeText> from <SafeText>{g.name || g.id}</SafeText>. Its other groups stay unchanged.</p>}
-              body={{ generation, edge, op: { set_client_groups: { mac, add: [], remove: [g.id], if_no_record: true } } }}
+              body={{ generation, edge, op: { remove_member: { mac, group: g.id } } }}
             />
           </li>
         ))}

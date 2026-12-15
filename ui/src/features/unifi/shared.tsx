@@ -102,14 +102,12 @@ export function NotListed({ edge, title, children }: Readonly<{ edge: string; ti
 export function DnsAccess({ policy }: { policy: Pick<EffectiveView, "ordinary" | "named"> }) {
   const { ordinary, named } = policy;
   const reason = ordinary.refusal ?? ordinary.selected;
-  const namedReason = named.refusal ?? named.selected;
   return (
     <div className="space-y-0.5">
       <div className="mb-1 text-caption text-muted-foreground">Ordinary DNS</div>
       <ProfilePill id={ordinary.profile} />
       <div className="text-small"><SafeText>{reason && assignmentReason(reason)}</SafeText></div>
-      <div className="text-caption text-muted-foreground">Named DoH / DoT · <SafeText>{named.profiles.join(", ") || "None"}</SafeText>
-        {namedReason && namedReason !== reason && <> · <SafeText>{assignmentReason(namedReason)}</SafeText></>}</div>
+      <div className="text-caption text-muted-foreground">Named DoH / DoT · <SafeText>{named.profiles.join(", ") || "None"}</SafeText></div>
     </div>
   );
 }

@@ -765,7 +765,7 @@ describe("an alert's page", () => {
     renderApp(`/alerts/${id}`);
     const who = (await screen.findByRole("heading", { name: "Who asked for what" }, T)).closest("section")!;
     expect(who).toHaveTextContent("rev-at-answer");
-    expect(who).toHaveTextContent("Client group");
+    expect(who).toHaveTextContent("Its own profile");
     expect(who).toHaveTextContent("lab-at-answer");
     for (const name of ["tablet", "View surrounding queries", "Queries for this name"]) {
       const href = within(who).getByRole("link", { name }).getAttribute("href")!;

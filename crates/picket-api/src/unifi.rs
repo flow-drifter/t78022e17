@@ -8,7 +8,8 @@
 //! ([`MULTI_SITE`]).
 //!
 //! Ownership: UniFi owns membership, names and network boundaries; Picket owns the profile each
-//! network, client group and device tag maps to (core's bindings) and the DNS decision. Only the
+//! network maps to (core's bindings), the groups and tags it names for profiles ([`ObjectRole`]) and
+//! the DNS decision. Only the
 //! edge's controller worker talks to the controller; nothing on the DNS path does.
 //!
 //! An assignment is complete or it isn't used: core builds one only from a complete controller
@@ -23,14 +24,54 @@ use serde::{Deserialize, Serialize};
 
 use crate::time::Timestamp;
 
-/// Prefix of the name of a client group or device tag Picket creates for a profile:
-/// `Picket:Profile:<profile id>`. The name is a label only: bindings hold the object's id, and an
-/// existing object, whatever its name, maps only once an operator binds it.
-pub const PROFILE_OBJECT_PREFIX: &str = "Picket:Profile:";
+/// What a client group or device tag of Picket's does for its members. Its whole meaning is its
+/// name, the prefix and a profile's exact id: `Picket:Profile:kids`. Picket makes both, of both
+/// kinds, for every profile on every controller, and owns the prefixes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ObjectRole {
+    /// The member's profile: plain DNS, and that profile by name. Replaces a client's network's.
+    Profile,
+    /// Also lets the member name the profile over DoH or DoT.
+    Allow,
+}
 
-/// The name Picket gives a group or tag it creates for `profile`.
-pub fn profile_object_name(profile: &str) -> String {
-    format!("{PROFILE_OBJECT_PREFIX}{profile}")
+impl ObjectRole {
+    pub const ALL: [Self; 2] = [Self::Profile, Self::Allow];
+
+    pub fn prefix(self) -> &'static str {
+        match self {
+            Self::Profile => "Picket:Profile:",
+            Self::Allow => "Picket:Allow:",
+        }
+    }
+
+    /// The name of `profile`'s group or tag.
+    pub fn object_name(self, profile: &str) -> String {
+        format!("{}{profile}", self.prefix())
+    }
+
+    /// The role `name` claims and the rest of it: a profile's id, when the object is Picket's.
+    pub fn of(name: &str) -> Option<(Self, &str)> {
+        Self::ALL
+            .into_iter()
+            .find_map(|r| name.strip_prefix(r.prefix()).map(|p| (r, p)))
+    }
+}
+
+/// The names of the groups or tags that give `profile` and `allowed`.
+pub fn access_names(profile: Option<&str>, allowed: &[String]) -> Vec<String> {
+    let allow = allowed.iter().map(|p| ObjectRole::Allow.object_name(p));
+    let own = profile.map(|p| ObjectRole::Profile.object_name(p));
+    own.into_iter().chain(allow).collect()
+}
+
+/// Whether `list` gives `mac` exactly [`access_names`]: in one of each name, and in no other of
+/// Picket's.
+pub fn gives_access(list: &[Group], mac: &str, names: &[String]) -> bool {
+    let mut held = list.iter().filter(|g| g.members.iter().any(|m| m == mac));
+    let others = |g: &Group| ObjectRole::of(&g.name).is_some() && !names.contains(&g.name);
+    names.iter().all(|n| held.clone().any(|g| &g.name == n)) && !held.any(others)
 }
 
 /// The `$ctag` value of every query `profile` answers: `picket_<profile>`, each `-` as `_`, since a
@@ -49,8 +90,9 @@ pub const MAX_SITE_NETWORKS: usize = 256;
 pub const MAX_SITE_CLIENTS: usize = 8192;
 /// Most UniFi devices per site.
 pub const MAX_SITE_DEVICES: usize = 1024;
-/// Most client groups, and device tags, per site.
-pub const MAX_SITE_GROUPS: usize = 512;
+/// Most client groups, and device tags, per site: Picket's own two for each of the most profiles an
+/// edge takes, and the administrator's.
+pub const MAX_SITE_GROUPS: usize = 2 * crate::edge_limits::PROFILES + 512;
 /// Most members read per group or tag.
 pub const MAX_GROUP_MEMBERS: usize = 8192;
 /// Most addresses per client or device.
@@ -390,7 +432,7 @@ pub struct Assignment {
     /// device's assignment is refused.
     pub adoption_known: bool,
     pub networks: Vec<NetworkAssignment>,
-    /// Clients with at least one mapped group, by MAC, sorted.
+    /// Clients in at least one of Picket's groups, by MAC, sorted.
     pub clients: Vec<ClientAssignment>,
     /// Every UniFi device of the site, by MAC, sorted.
     pub devices: Vec<DeviceAssignment>,
@@ -412,24 +454,28 @@ pub struct NetworkAssignment {
     pub additional: Vec<String>,
 }
 
-/// A client's mapped groups.
+/// What a client's Picket groups give it.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(default)]
 pub struct ClientAssignment {
     pub mac: String,
-    /// The distinct profiles its mapped groups give, sorted; unrelated groups are left out.
+    /// The profiles of its [`ObjectRole::Profile`] groups, sorted: one, unless someone put it in
+    /// several.
     pub profiles: Vec<String>,
+    /// The profiles of its [`ObjectRole::Allow`] groups, sorted.
+    pub allowed: Vec<String>,
 }
 
-/// A UniFi device's state and mapped tags.
+/// A UniFi device's state and what its Picket tags give it.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(default)]
 pub struct DeviceAssignment {
     pub mac: String,
     pub adoption: Adoption,
     pub is_gateway: bool,
-    /// The distinct profiles its mapped tags give, sorted.
+    /// As a client's, from its tags.
     pub profiles: Vec<String>,
+    pub allowed: Vec<String>,
 }
 
 /// The manifest's reference to an edge's assignment, with its lease. Ends `max_age` after the
@@ -463,29 +509,36 @@ pub enum GroupKind {
 pub enum WriteOp {
     /// Set a client's alias (empty clears it).
     RenameClient { mac: String, name: String },
-    /// Add the client to and remove it from client groups, leaving its other memberships.
-    SetClientGroups {
+    /// Give a client or UniFi device these profiles through Picket's groups or tags: it is in those of
+    /// them, and in no other that Picket's names claim. Its other memberships stay.
+    SetProfiles {
+        kind: GroupKind,
         mac: String,
         #[serde(default)]
-        add: Vec<String>,
+        profile: Option<String>,
+        /// The profiles it may name besides.
         #[serde(default)]
-        remove: Vec<String>,
-        /// Make the change only while the controller has no saved or active record of the client
-        /// (`client_known` otherwise): the removal of a membership left behind. It may name groups
-        /// bound to no profile, and adds none.
-        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-        if_no_record: bool,
+        allowed: Vec<String>,
     },
-    /// Add the device to and remove it from device tags, leaving its other tags.
-    SetDeviceTags {
-        mac: String,
-        #[serde(default)]
-        add: Vec<String>,
-        #[serde(default)]
-        remove: Vec<String>,
-    },
-    /// Create an empty group or tag with this name (`Picket:Profile:<profile>`).
+    /// Take a client the controller has no saved or active record of out of client group `group`,
+    /// any group: a membership left behind (`client_known` once there is a record).
+    RemoveMember { mac: String, group: String },
+    /// Create an empty group or tag with this name, one of Picket's.
     CreateGroup { kind: GroupKind, name: String },
+    /// Move the members of `from` into `keep`, then delete `from`: two groups or tags that both
+    /// have this name.
+    MergeGroups {
+        kind: GroupKind,
+        name: String,
+        keep: String,
+        from: String,
+    },
+    /// Delete the group or tag `id`, whatever its members, while it still has this name.
+    DeleteGroup {
+        kind: GroupKind,
+        id: String,
+        name: String,
+    },
 }
 
 /// What core lets an edge do to its controller now (`requests.controller_authority`).
@@ -807,8 +860,16 @@ impl Assignment {
         self.networks
             .iter()
             .flat_map(|n| n.profile.iter().chain(&n.additional))
-            .chain(self.clients.iter().flat_map(|c| &c.profiles))
-            .chain(self.devices.iter().flat_map(|d| &d.profiles))
+            .chain(
+                self.clients
+                    .iter()
+                    .flat_map(|c| c.profiles.iter().chain(&c.allowed)),
+            )
+            .chain(
+                self.devices
+                    .iter()
+                    .flat_map(|d| d.profiles.iter().chain(&d.allowed)),
+            )
             .map(String::as_str)
     }
 
@@ -1090,67 +1151,46 @@ pub enum Who<'a> {
     Refused(crate::logs::Refusal),
     /// A UniFi device, matched by its verified MAC (on any network).
     Device(&'a DeviceAssignment),
-    /// A client on `network`; `groups` the profiles of its mapped groups (empty without any).
+    /// A client on `network`; `groups` what its Picket groups give it, when it is in any.
     /// `routed`: a client without a link-layer identity, admitted only on a routed network.
     Client {
         network: &'a NetworkAssignment,
-        groups: &'a [String],
+        groups: Option<&'a ClientAssignment>,
         routed: bool,
     },
 }
 
 /// The profiles a source may name in a DoH path or DoT name.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Named<'a> {
-    /// Only this one (a device's sole tag profile, a client's sole group profile).
-    One(&'a str, crate::logs::Selected),
-    /// The client's group profiles.
-    Groups(&'a [String]),
-    /// The network's profile and its additional ones.
-    Network(&'a str, &'a [String]),
+pub struct Named<'a> {
+    /// Its network's profile and additional ones, for a client without a profile of its own.
+    network: Option<(&'a str, &'a [String])>,
+    /// Those of its own Profile and Allow groups or tags.
+    own: [&'a [String]; 2],
+    /// Why its own permit one ([`NamedGroup`](crate::logs::Selected::NamedGroup) or
+    /// [`NamedTag`](crate::logs::Selected::NamedTag)).
+    by: crate::logs::Selected,
 }
 
 impl<'a> Named<'a> {
-    /// `want` when it is one of them, with why.
-    pub fn permits(&self, want: &str) -> Option<(&'a str, crate::logs::Selected)> {
-        use crate::logs::Selected as S;
-        match *self {
-            Named::One(p, s) => (p == want).then_some((p, s)),
-            Named::Groups(g) => g.iter().find(|p| *p == want).map(|p| (p.as_str(), S::NamedGroup)),
-            Named::Network(p, add) => {
-                if p == want {
-                    return Some((p, S::NamedNetwork));
-                }
-                add.iter()
-                    .find(|p| *p == want)
-                    .map(|p| (p.as_str(), S::NamedNetwork))
-            }
-        }
+    fn iter(&self) -> impl Iterator<Item = (&'a str, crate::logs::Selected)> {
+        let by = self.by;
+        self.network
+            .into_iter()
+            .flat_map(|(p, add)| std::iter::once(p).chain(add.iter().map(String::as_str)))
+            .map(|p| (p, crate::logs::Selected::NamedNetwork))
+            .chain(self.own.into_iter().flatten().map(move |p| (p.as_str(), by)))
     }
 
-    /// Why a named request it permits is.
-    pub fn selected(&self) -> crate::logs::Selected {
-        use crate::logs::Selected as S;
-        match *self {
-            Named::One(_, s) => s,
-            Named::Groups(_) => S::NamedGroup,
-            Named::Network(..) => S::NamedNetwork,
-        }
+    /// `want` when it is one of them, with why.
+    pub fn permits(&self, want: &str) -> Option<(&'a str, crate::logs::Selected)> {
+        self.iter().find(|(p, _)| *p == want)
     }
 
     /// Every profile it permits, sorted and distinct (for previews; allocates).
     pub fn list(&self) -> Vec<String> {
-        let mut v: Vec<String> = match *self {
-            Named::One(p, _) => vec![p.to_owned()],
-            Named::Groups(g) => g.to_vec(),
-            Named::Network(p, add) => std::iter::once(p)
-                .chain(add.iter().map(String::as_str))
-                .map(str::to_owned)
-                .collect(),
-        };
-        v.sort();
-        v.dedup();
-        v
+        let set: std::collections::BTreeSet<&str> = self.iter().map(|(p, _)| p).collect();
+        set.into_iter().map(str::to_owned).collect()
     }
 }
 
@@ -1167,6 +1207,29 @@ impl<'a> Rights<'a> {
         Self {
             ordinary: Err(r),
             named: Err(r),
+        }
+    }
+
+    /// A known source's rights: it may name what its own groups or tags and its network give, and
+    /// is refused as its ordinary DNS is when they give nothing.
+    fn own(
+        profiles: &'a [String],
+        allowed: &'a [String],
+        by: crate::logs::Selected,
+        network: Option<(&'a str, &'a [String])>,
+        ordinary: Result<(&'a str, crate::logs::Selected), crate::logs::Refusal>,
+    ) -> Self {
+        let named = Named {
+            network,
+            own: [profiles, allowed],
+            by,
+        };
+        Self {
+            ordinary,
+            named: match (named.iter().next(), ordinary) {
+                (None, Err(r)) => Err(r),
+                _ => Ok(named),
+            },
         }
     }
 
@@ -1192,11 +1255,11 @@ impl<'a> Rights<'a> {
 /// | Source | Ordinary DNS | Named DoH or DoT |
 /// |---|---|---|
 /// | unresolved identity, unknown network | refused | refused |
-/// | adopted UniFi device, the gateway too | its sole tag profile, or refused | only that profile |
-/// | pending adoption, unknown adoption, conflicting tags | refused | refused |
-/// | client with one mapped group profile | that profile | only that profile |
-/// | client with several | the network's if among them, else refused | only the group profiles |
-/// | client without mapped groups | the network's, or refused | the network's and its additional ones |
+/// | pending or unknown adoption | refused | refused |
+/// | adopted UniFi device, the gateway too | its Profile tag's, or refused | its Profile and Allow tags' |
+/// | client with a Profile group | that profile | its Profile and Allow groups' |
+/// | client without one | the network's, or refused | the network's and its additional ones, and its Allow groups' |
+/// | several Profile groups or tags | refused | as above |
 /// | routed client without a device match | a routed network's, as above; on another network refused | the same |
 ///
 /// Unresolved sources are refused before anything else, and UniFi devices are matched before
@@ -1217,14 +1280,17 @@ pub fn rights<'a>(a: &Assignment, who: Who<'a>) -> Rights<'a> {
             if d.adoption == Adoption::Pending {
                 return Rights::refused(R::PendingAdoption);
             }
-            match d.profiles.as_slice() {
-                [] => Rights::refused(R::DeviceUntagged),
-                [p] => Rights {
-                    ordinary: Ok((p.as_str(), S::DeviceTag)),
-                    named: Ok(Named::One(p.as_str(), S::NamedTag)),
+            Rights::own(
+                &d.profiles,
+                &d.allowed,
+                S::NamedTag,
+                None,
+                match d.profiles.as_slice() {
+                    [] => Err(R::DeviceUntagged),
+                    [p] => Ok((p.as_str(), S::DeviceTag)),
+                    _ => Err(R::TagConflict),
                 },
-                _ => Rights::refused(R::TagConflict),
-            }
+            )
         }
         Who::Client {
             network: n, routed, ..
@@ -1233,33 +1299,24 @@ pub fn rights<'a>(a: &Assignment, who: Who<'a>) -> Rights<'a> {
             network: n,
             groups,
             routed,
-        } => match groups {
-            [] => match n.profile.as_deref() {
-                None => Rights::refused(R::NetworkUnassigned),
-                Some(p) => Rights {
-                    ordinary: Ok((
-                        p,
-                        if routed {
-                            S::RoutedNetwork
-                        } else {
-                            S::NetworkProfile
-                        },
-                    )),
-                    named: Ok(Named::Network(p, &n.additional)),
-                },
-            },
-            [p] => Rights {
-                ordinary: Ok((p.as_str(), S::GroupProfile)),
-                named: Ok(Named::One(p.as_str(), S::NamedGroup)),
-            },
-            several => Rights {
-                ordinary: match n.profile.as_deref() {
-                    Some(p) if several.iter().any(|g| g == p) => Ok((p, S::GroupsIncludeNetwork)),
-                    _ => Err(R::GroupConflict),
-                },
-                named: Ok(Named::Groups(several)),
-            },
-        },
+        } => {
+            let (profiles, allowed): (&[String], &[String]) =
+                groups.map_or((&[], &[]), |g| (&g.profiles, &g.allowed));
+            let (network, ordinary) = match (profiles, n.profile.as_deref()) {
+                ([], None) => (None, Err(R::NetworkUnassigned)),
+                ([], Some(p)) => {
+                    let why = if routed {
+                        S::RoutedNetwork
+                    } else {
+                        S::NetworkProfile
+                    };
+                    (Some((p, n.additional.as_slice())), Ok((p, why)))
+                }
+                ([p], _) => (None, Ok((p.as_str(), S::GroupProfile))),
+                _ => (None, Err(R::GroupConflict)),
+            };
+            Rights::own(profiles, allowed, S::NamedGroup, network, ordinary)
+        }
     }
 }
 
@@ -1271,7 +1328,7 @@ pub fn who<'a>(a: &'a Assignment, source: Source<'_>) -> Who<'a> {
         Source::Routed { network } => match network.and_then(|i| a.network(i)) {
             Some(n) => Who::Client {
                 network: n,
-                groups: &[],
+                groups: None,
                 routed: true,
             },
             None => Who::Refused(R::UnknownNetwork),
@@ -1283,7 +1340,7 @@ pub fn who<'a>(a: &'a Assignment, source: Source<'_>) -> Who<'a> {
             match network.and_then(|i| a.network(i)) {
                 Some(n) => Who::Client {
                     network: n,
-                    groups: a.client(mac).map_or(&[], |c| c.profiles.as_slice()),
+                    groups: a.client(mac),
                     routed: false,
                 },
                 None => Who::Refused(R::UnknownNetwork),
@@ -1304,7 +1361,7 @@ pub struct Choice {
 pub struct Effective {
     pub ordinary: Result<Choice, crate::logs::Refusal>,
     /// Sorted; `Ok` is never empty.
-    pub named: Result<(Vec<String>, crate::logs::Selected), crate::logs::Refusal>,
+    pub named: Result<Vec<String>, crate::logs::Refusal>,
 }
 
 /// [`rights`] for `source`, owned.
@@ -1315,7 +1372,7 @@ pub fn effective(a: &Assignment, source: Source<'_>) -> Effective {
             profile: p.to_owned(),
             selected,
         }),
-        named: r.named.map(|n| (n.list(), n.selected())),
+        named: r.named.map(|n| n.list()),
     }
 }
 
@@ -1358,21 +1415,45 @@ pub fn is_object_id(s: &str) -> bool {
 mod tests {
     use super::*;
 
+    /// An edge whose config lacks any of these can't serve the assignment whole.
+    #[test]
+    fn an_assignment_names_the_profiles_it_allows_too() {
+        let own = |p: &str, a: &str| (vec![p.to_owned()], vec![a.to_owned()]);
+        let ((cp, ca), (dp, da)) = (own("kids", "guests"), own("infra", "iot"));
+        let a = Assignment {
+            clients: vec![ClientAssignment {
+                profiles: cp,
+                allowed: ca,
+                ..ClientAssignment::default()
+            }],
+            devices: vec![DeviceAssignment {
+                profiles: dp,
+                allowed: da,
+                ..DeviceAssignment::default()
+            }],
+            ..Assignment::default()
+        };
+        assert_eq!(
+            a.profiles().collect::<Vec<_>>(),
+            ["kids", "guests", "infra", "iot"]
+        );
+    }
+
     #[test]
     fn write_ops_round_trip() {
         let w = ControllerWrite {
             id: "w-0123456789ab".into(),
             generation: "g1".into(),
             site: "5f00aa".into(),
-            op: WriteOp::SetClientGroups {
+            op: WriteOp::SetProfiles {
+                kind: GroupKind::ClientGroup,
                 mac: "aa:bb:cc:dd:ee:01".into(),
-                add: vec!["g1".into()],
-                remove: vec![],
-                if_no_record: false,
+                profile: Some("kids".into()),
+                allowed: vec![],
             },
         };
         let v = serde_json::to_value(&w).unwrap();
-        assert_eq!(v["op"]["set_client_groups"]["add"][0], "g1", "{v}");
+        assert_eq!(v["op"]["set_profiles"]["profile"], "kids", "{v}");
         let back: ControllerWrite = serde_json::from_value(v).unwrap();
         assert_eq!(back, w);
         let c: WriteOp =
@@ -1382,7 +1463,7 @@ mod tests {
             c,
             WriteOp::CreateGroup {
                 kind: GroupKind::DeviceTag,
-                name: profile_object_name("kids")
+                name: ObjectRole::Profile.object_name("kids")
             }
         );
     }
@@ -1399,12 +1480,14 @@ mod tests {
         let client = |mac: &str, profiles: &[&str]| ClientAssignment {
             mac: mac.into(),
             profiles: profiles.iter().map(|s| (*s).into()).collect(),
+            allowed: vec![],
         };
         let device = |mac: &str, adoption: Adoption, profiles: &[&str]| DeviceAssignment {
             mac: mac.into(),
             adoption,
             is_gateway: false,
             profiles: profiles.iter().map(|s| (*s).into()).collect(),
+            allowed: vec![],
         };
         Assignment {
             site: "s1".into(),
@@ -1420,6 +1503,14 @@ mod tests {
                 client("aa:00:00:00:00:01", &["kids"]),
                 client("aa:00:00:00:00:02", &["adults", "home"]),
                 client("aa:00:00:00:00:03", &["adults", "kids"]),
+                ClientAssignment {
+                    allowed: vec!["adults".into()],
+                    ..client("aa:00:00:00:00:04", &["kids"])
+                },
+                ClientAssignment {
+                    allowed: vec!["adults".into()],
+                    ..client("aa:00:00:00:00:05", &[])
+                },
             ],
             devices: vec![
                 device("dd:00:00:00:00:01", Adoption::Adopted, &["infra"]),
@@ -1430,6 +1521,14 @@ mod tests {
                 DeviceAssignment {
                     is_gateway: true,
                     ..device("dd:00:00:00:00:06", Adoption::Adopted, &["infra"])
+                },
+                DeviceAssignment {
+                    allowed: vec!["kids".into()],
+                    ..device("dd:00:00:00:00:07", Adoption::Adopted, &["infra"])
+                },
+                DeviceAssignment {
+                    allowed: vec!["kids".into()],
+                    ..device("dd:00:00:00:00:08", Adoption::Adopted, &[])
                 },
             ],
         }
@@ -1444,7 +1543,7 @@ mod tests {
             mac,
         };
         let pick = |src, named| select(&a, src, named).map(|c| (c.profile, c.selected));
-        // No mapped groups: the network's profile; named: it and its additional profiles.
+        // No Picket groups: the network's profile; named: it and its additional profiles.
         assert_eq!(
             pick(local("lan", "cc:00:00:00:00:09"), None),
             Ok(("home".into(), S::NetworkProfile))
@@ -1479,10 +1578,11 @@ mod tests {
             pick(local("lan", "aa:00:00:00:00:01"), Some("kids")),
             Ok(("kids".into(), S::NamedGroup))
         );
-        // Several: the network's when among them, else refused; named: only the group profiles.
+        // Several Profile groups: plain DNS is refused, though one is the network's; named: only
+        // theirs.
         assert_eq!(
             pick(local("lan", "aa:00:00:00:00:02"), None),
-            Ok(("home".into(), S::GroupsIncludeNetwork))
+            Err(R::GroupConflict)
         );
         assert_eq!(
             pick(local("lan", "aa:00:00:00:00:03"), None),
@@ -1496,7 +1596,34 @@ mod tests {
             pick(local("lan", "aa:00:00:00:00:02"), Some("kids")),
             Err(R::NamedNotPermitted)
         );
-        // UniFi devices come before client rules, on any network.
+        // An Allow group adds a profile to name: to the client's own, or to its network's.
+        let named = |src| effective(&a, src).named;
+        let own = local("lan", "aa:00:00:00:00:04");
+        assert_eq!(pick(own, None), Ok(("kids".into(), S::GroupProfile)));
+        assert_eq!(pick(own, Some("adults")), Ok(("adults".into(), S::NamedGroup)));
+        assert_eq!(named(own), Ok(vec!["adults".into(), "kids".into()]));
+        let networks = local("lan", "aa:00:00:00:00:05");
+        assert_eq!(pick(networks, None), Ok(("home".into(), S::NetworkProfile)));
+        assert_eq!(
+            pick(networks, Some("adults")),
+            Ok(("adults".into(), S::NamedGroup))
+        );
+        assert_eq!(
+            named(networks),
+            Ok(vec!["adults".into(), "home".into(), "kids".into()])
+        );
+        // On a blocked network only what is allowed, and only by name.
+        let blocked = local("iot", "aa:00:00:00:00:05");
+        assert_eq!(pick(blocked, None), Err(R::NetworkUnassigned));
+        assert_eq!(named(blocked), Ok(vec!["adults".into()]));
+        // UniFi devices come before client rules, on any network, and follow the same rules but
+        // for the network's profile.
+        let device = local("lan", "dd:00:00:00:00:07");
+        assert_eq!(pick(device, None), Ok(("infra".into(), S::DeviceTag)));
+        assert_eq!(pick(device, Some("kids")), Ok(("kids".into(), S::NamedTag)));
+        let untagged = local("lan", "dd:00:00:00:00:08");
+        assert_eq!(pick(untagged, None), Err(R::DeviceUntagged));
+        assert_eq!(named(untagged), Ok(vec!["kids".into()]));
         assert_eq!(
             pick(local("iot", "dd:00:00:00:00:01"), None),
             Ok(("infra".into(), S::DeviceTag))
@@ -1560,10 +1687,10 @@ mod tests {
         );
         // Previews list what a named request may use.
         let e = effective(&a, local("lan", "cc:00:00:00:00:09"));
-        assert_eq!(e.named, Ok((vec!["home".into(), "kids".into()], S::NamedNetwork)));
+        assert_eq!(e.named, Ok(vec!["home".into(), "kids".into()]));
         let e = effective(&a, local("lan", "aa:00:00:00:00:03"));
         assert_eq!(e.ordinary, Err(R::GroupConflict));
-        assert_eq!(e.named, Ok((vec!["adults".into(), "kids".into()], S::NamedGroup)));
+        assert_eq!(e.named, Ok(vec!["adults".into(), "kids".into()]));
         // Without adoption reports, every device is refused.
         let mut no_adoption = a.clone();
         no_adoption.adoption_known = false;

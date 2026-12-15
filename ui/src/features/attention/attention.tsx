@@ -132,6 +132,7 @@ const EFFECT: Record<string, { effect: string; next?: string }> = {
   unifi_read_failed: { effect: "Core kept the previous snapshot because a controller read failed. Existing permissions expire at the end of that snapshot’s lease." },
   unifi_snapshot_stale: { effect: "This site has missed three refresh intervals. Its assignments are approaching expiry.", next: "Check the last complete read in controller settings." },
   unifi_snapshot_expired: { effect: "No current snapshot of the edge’s controller is available. The edge refuses DNS until it has read the controller again." },
+  unifi_profile_object: { effect: "The devices in it may not get the profile its name suggests: Picket uses only its own groups and tags, named with a profile’s exact ID." },
   unifi_member_without_client: {
     effect: "A UniFi client group still lists a device that the controller has no saved or active record of, for example one that was forgotten. The group's policy may still apply if the device reconnects.",
     next: "Remove the device from the group if it should no longer get that policy.",

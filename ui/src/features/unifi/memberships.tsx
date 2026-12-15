@@ -7,20 +7,12 @@ import { errorMessage } from "@/api/errors";
 import { Confirm } from "@/components/patterns/confirm";
 import { Panel } from "@/components/patterns/page";
 import { TimeAgo } from "@/components/patterns/time";
-import { ProfilePill, useProfileNames } from "./listing";
-import { IdSelect } from "@/components/patterns/select";
+import { isUniFiDevice } from "./reports";
+import { AdditionalProfiles, OwnProfile, useProfileOptions } from "./profile-fields";
 import { Field } from "@/components/patterns/field";
-import { QueryView } from "@/components/patterns/states";
 import { SafeText } from "@/components/patterns/text";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
-
-export function useGroups(edge?: string) {
-  return useQuery({
-    queryKey: ["unifi", "groups", edge],
-    queryFn: ({ signal }) => unwrap(client.GET("/api/ui/v1/unifi/groups", { signal, params: { query: { edge } } })),
-  });
-}
 
 const WRITE_STATES = {
   requested: "Queued for the edge", accepted: "Controller accepted, awaiting readback",
@@ -43,11 +35,13 @@ function WriteStatus({ write }: { write: WriteView }) {
   );
 }
 
-function operation(op: WriteBody["op"]) {
+function operation(op: WriteView["op"]) {
   if ("create_group" in op) return "Create " + op.create_group.name;
+  if ("merge_groups" in op) return "Merge duplicates of " + op.merge_groups.name;
+  if ("delete_group" in op) return "Delete " + op.delete_group.name;
   if ("rename_client" in op) return "Rename " + op.rename_client.mac;
-  if ("set_client_groups" in op) return "Update groups for " + op.set_client_groups.mac;
-  return "Update tags for " + op.set_device_tags.mac;
+  if ("remove_member" in op) return "Remove " + op.remove_member.mac + " from a group";
+  return "Change profiles of " + op.set_profiles.mac;
 }
 
 /** The recent writes to `edge`'s controller. */
@@ -114,91 +108,59 @@ export function ControllerWrite({ body, label, disabled, preview }: {
   );
 }
 
-export function MembershipEditor({ device: d }: { device: (ClientView | DeviceView) & { edge: string; mac: string } }) {
-  const clientDevice = !("tags" in d);
-  const memberships = clientDevice ? d.groups ?? [] : d.tags;
-  const groups = useGroups(d.edge);
-  const names = useProfileNames();
+/** What a client or UniFi device gets of its own, kept in Picket's groups or tags in UniFi. */
+export function AccessEditor({ device: d }: Readonly<{ device: (ClientView | DeviceView) & { edge: string; mac: string } }>) {
+  const infrastructure = isUniFiDevice(d);
+  const { options, error } = useProfileOptions();
   const status = useControllerStatus();
   const unifi = useEdgeUnifi(d.edge);
   const writable = unifi?.writes_enabled && !status.error;
   const capabilities = unifi?.last_complete_read?.capabilities;
-  const canEditMemberships = writable && (clientDevice ? capabilities?.groups : capabilities?.tags);
-  const [alias, setAlias] = React.useState(d.name ?? "");
-  const [edits, setEdits] = React.useState<Record<string, boolean>>({});
+  const supported = infrastructure ? capabilities?.tags : capabilities?.groups;
+  const conflict = d.profiles.length > 1;
+  const saved = { name: d.name ?? "", profile: conflict ? null : d.profiles[0] ?? null, allowed: d.allowed };
+  const [draft, setDraft] = React.useState(saved);
   // Keep write receipts visible across refreshes, but never offer to undo
-  // an external rename or membership change using an old draft.
-  const source = JSON.stringify([d.name, [...memberships].sort((a, b) => a.localeCompare(b))]);
+  // an external rename or change of profiles using an old draft.
+  const source = JSON.stringify([d.name, d.profiles, d.allowed]);
   const [previous, setPrevious] = React.useState(source);
   if (source !== previous) {
     setPrevious(source);
-    setAlias(d.name ?? "");
-    setEdits({});
+    setDraft(saved);
   }
-  const kind = clientDevice ? "client_group" : "device_tag";
-  const mapped = groups.data?.flatMap((g) => {
-    const binding = g.bindings.find((b) => b.edge === d.edge && b.state === "active");
-    return g.generation === d.generation && g.edge === d.edge && g.kind === kind && binding ? [{ ...g, profile: binding.profile }] : [];
-  }) ?? [];
-  const member = (id: string) => memberships.includes(id);
-  const changes = {
-    mac: d.mac,
-    add: mapped.filter((g) => edits[g.id] === true && !member(g.id)).map((g) => g.id),
-    remove: mapped.filter((g) => edits[g.id] === false && member(g.id)).map((g) => g.id),
-  };
+  const named = (id: string | null) => options.find((p) => p.id === id)?.name ?? id ?? (infrastructure ? "None (DNS blocked)" : "Use the network’s profile");
+  const list = (ids: string[]) => ids.map(named).join(", ") || "None";
+  // A profile that is already its own needs no permission beside.
+  const allowed = draft.allowed.filter((id) => id !== draft.profile);
+  const changed = conflict || draft.profile !== saved.profile || draft.allowed.length !== saved.allowed.length
+    || draft.allowed.some((id) => !saved.allowed.includes(id));
+  const name = draft.name.trim();
   return (
     <div className="space-y-4">
       {!writable && <p className="text-small">Read only. Controller write permission has not been verified.</p>}
-      <QueryView query={groups} what="Memberships">
-        {() => (
-          <fieldset className="space-y-2" disabled={!canEditMemberships || groups.isError}>
-            <legend className="text-section font-semibold">{clientDevice ? "UniFi client groups" : "UniFi device tags"}</legend>
-            <p className="text-small text-muted-foreground">{clientDevice
-              ? "Groups on this edge’s UniFi controller that Networks maps to a profile. A device in mapped groups gets their profile instead of its network’s. Groups with different profiles conflict: the network’s profile applies if it is one of them, otherwise ordinary DNS is refused."
-              : "Tags on this edge’s UniFi controller that Networks maps to a profile. A device’s mapped tags must all map to one profile, otherwise its DNS is refused."}</p>
-            {writable && !canEditMemberships && <p className="text-small">The controller did not report this capability.</p>}
-            {mapped.length === 0 && <p className="text-small">Associate a profile under Networks first.</p>}
-            {!!mapped.length && <MembershipChoices groups={mapped} clientDevice={clientDevice}
-              selected={mapped.filter(g => edits[g.id] ?? member(g.id)).map(g => g.id)}
-              multiple={mapped.filter(g => member(g.id)).length > 1}
-              change={ids => setEdits(Object.fromEntries(mapped.map(g => [g.id, ids.includes(g.id)])))} />}
-            <p className="text-small text-muted-foreground">Unrelated memberships stay unchanged.</p>
-            <ControllerWrite disabled={!canEditMemberships || groups.isError || (!changes.add.length && !changes.remove.length)} label="Update membership in UniFi"
-              preview={<>
-                <p><SafeText>{d.name || d.mac}</SafeText> · <SafeText>{d.mac}</SafeText></p>
-                {mapped.filter((g) => changes.add.includes(g.id) || changes.remove.includes(g.id)).map((g) => (
-                  <p key={g.id}>{member(g.id) ? "Leave" : "Join"} <SafeText>{g.name}</SafeText> · <SafeText>{names.get(g.profile) || g.profile}</SafeText> on <SafeText>{d.edge}</SafeText></p>
-                ))}
-              </>}
-              body={{ generation: d.generation, edge: d.edge, op: clientDevice ? { set_client_groups: changes } : { set_device_tags: changes } }} />
-          </fieldset>
-        )}
-      </QueryView>
-      {clientDevice && (
+      {writable && !supported && <p className="text-small">The controller did not report this capability.</p>}
+      {error && <p role="alert">{errorMessage(error)}</p>}
+      {conflict && <p role="alert">In UniFi it has several profiles: <SafeText>{list(d.profiles)}</SafeText>. Ordinary DNS is refused until it has one.</p>}
+      <fieldset className="space-y-4" disabled={!writable || !supported}>
+        <OwnProfile value={draft.profile} options={options} onChange={(profile) => setDraft({ ...draft, profile })}
+          none={named(null)} help="Used for ordinary DNS and requests that name this profile." />
+        <AdditionalProfiles options={options.filter((p) => p.id !== draft.profile).map((p) => ({ ...p, checked: allowed.includes(p.id) }))}
+          onChange={(id, checked) => setDraft({ ...draft, allowed: checked ? [...allowed, id] : allowed.filter((x) => x !== id) })} />
+        <ControllerWrite disabled={!supported || !changed} label="Save profiles"
+          preview={<>
+            <p><SafeText>{d.name || d.mac}</SafeText> · <SafeText>{d.mac}</SafeText></p>
+            <p>Profile · <SafeText>{conflict ? list(d.profiles) : named(saved.profile)}</SafeText> → <SafeText>{named(draft.profile)}</SafeText></p>
+            <p>Additional · <SafeText>{list(saved.allowed)}</SafeText> → <SafeText>{list(allowed)}</SafeText></p>
+          </>}
+          body={{ generation: d.generation, edge: d.edge, op: { set_profiles: { mac: d.mac, profile: draft.profile, allowed } } }} />
+      </fieldset>
+      {!infrastructure && (
         <div className="flex flex-wrap items-end gap-2 border-t pt-4">
-          <Field className="grow" label="Client alias">{(control) => <Input {...control} disabled={!writable} value={alias} onChange={(e) => setAlias(e.target.value)} />}</Field>
-          <ControllerWrite disabled={!writable || alias.trim() === (d.name ?? "")} label="Rename in UniFi"
-            preview={<p><SafeText>{d.name || d.mac}</SafeText> → <SafeText>{alias.trim() || "Remove alias"}</SafeText></p>} body={{ generation: d.generation, edge: d.edge, op: { rename_client: { mac: d.mac, name: alias.trim() } } }} />
+          <Field className="grow" label="Client alias">{(control) => <Input {...control} disabled={!writable} value={draft.name} onChange={(e) => setDraft({ ...draft, name: e.target.value })} />}</Field>
+          <ControllerWrite disabled={!writable || name === saved.name} label="Rename in UniFi"
+            preview={<p><SafeText>{d.name || d.mac}</SafeText> → <SafeText>{name || "Remove alias"}</SafeText></p>} body={{ generation: d.generation, edge: d.edge, op: { rename_client: { mac: d.mac, name } } }} />
         </div>
       )}
     </div>
   );
-}
-
-function MembershipChoices({ groups, clientDevice, selected, multiple, change }: Readonly<{
-  groups: { id: string; name?: string | null; profile: string }[];
-  clientDevice: boolean; selected: string[]; multiple: boolean; change: (ids: string[]) => void;
-}>) {
-  const names = useProfileNames();
-  return clientDevice || multiple ? <div className="flex flex-wrap gap-2">
-      {groups.map(g => <label key={g.id} className="flex min-w-0 items-center gap-2 rounded-md border px-3 py-2 text-small has-checked:border-primary/50 has-checked:bg-accent/40">
-        <input type="checkbox" className="size-4 shrink-0 accent-primary" checked={selected.includes(g.id)}
-          onChange={e => change(e.target.checked ? [...selected, g.id] : selected.filter(id => id !== g.id))} />
-        <SafeText>{g.name || g.id}</SafeText>
-        <ProfilePill id={g.profile} />
-      </label>)}
-    </div> : <Field label="Device tag">
-      {control => <IdSelect {...control} nullable noneLabel="No mapped tag" value={selected[0]} onChange={id => change(id ? [id] : [])}
-        options={groups.map(g => ({ value: g.id, label: (g.name || g.id) + " · " + (names.get(g.profile) || g.profile) }))} />}
-    </Field>;
 }

@@ -11,10 +11,28 @@ modes independent of how an edge selects the profile.
 
 A profile is shared. Its assignments belong to an edge, whose own controller has
 one site. A change to the profile affects every edge using it. A membership change
-belongs to the controller that reported it. Creating or choosing an object establishes its binding by ID. A name
-like `Picket:Profile:work` helps operators recognise the object. Copying that name
-does not grant access. Report a deleted or misleadingly renamed binding and require
-explicit selection of any replacement.
+belongs to the controller that reported it. A network is bound to a profile by its
+controller ID, so a rename keeps the binding and a same-name replacement is not bound.
+
+A client or UniFi device gets profiles of its own through client groups and device tags that
+Picket owns (#782). For every profile, every controller has two of each kind:
+
+| Name | What it gives its members |
+| --- | --- |
+| `Picket:Profile:<profile ID>` | The profile: plain DNS, and that profile by name. It replaces a client's network's profiles. |
+| `Picket:Allow:<profile ID>` | That profile by name over DoH or DoT, besides what the member has already |
+
+Here the name is the mapping. Earlier, an operator bound each group by its ID and a name granted
+nothing, so every profile needed a group made, verified and bound by hand on every edge. Anyone who
+can create a group in UniFi can add members to one, so a second step in Picket protected nothing. A
+name counts only with exactly a profile's ID. Renaming such a group therefore takes the profile from
+its members, as deleting it does.
+
+Picket makes the groups and tags that are missing. UniFi's API accepts two groups of one name: both
+count until Picket has moved the members of one into the other, read that back and deleted the
+emptied one. Deleting a profile deletes its groups and tags, members or not, by the IDs recorded with
+the deletion. A group or tag with one of the prefixes and anything but a profile's ID after it, in
+any case, is reported (`unifi_profile_object`) and never used, merged or deleted.
 
 Start with an unassigned network, including the built-in Default network. An SSID
 identifies a wireless connection and has no role in admission. Treat an unverified
@@ -24,13 +42,17 @@ listener address, a vendor prefix or the last known switch port as proof.
 
 | Verified source | Ordinary DNS and unnamed DoH or DoT | Named DoH or DoT |
 | --- | --- | --- |
-| Client with no mapped group | Network profile, otherwise refuse | That profile and explicitly allowed additional profiles |
-| Client with one distinct mapped profile | Group profile, even on an unassigned network | Only the group profile |
-| Client with several mapped profiles | Network profile if among them, otherwise refuse and alert | Only those group profiles |
-| Adopted infrastructure, including a gateway | Sole mapped tag profile | Only that profile |
-| Pending adoption, ambiguous identity or infrastructure without a unique profile | Refuse | Refuse |
+| Client without a Profile group | Network profile, otherwise refuse | That profile and the network's additional profiles, and those of its Allow groups |
+| Client with a Profile group | That group's profile, even on an unassigned network | That profile and those of its Allow groups |
+| Adopted infrastructure, including a gateway | Its Profile tag's profile, otherwise refuse | That profile and those of its Allow tags |
+| Several Profile groups or tags | Refuse and alert | All of theirs and those of the Allow ones |
+| Pending adoption or ambiguous identity | Refuse | Refuse |
 
-Collapse duplicate grants for the same profile. Additional network profiles require
+Infrastructure never takes its network's profile: a gateway is on every network, and what it may
+use should be a deliberate choice. `$ctag` in a filter rule is the profile that answers
+(`picket_<profile ID>`), however it was chosen.
+
+Additional network profiles require
 an ordinary network profile. A named request must never fall back to an ordinary
 profile. Selection refusal returns REFUSED on DNS and DoT and HTTP 403 on named DoH.
 Check a temporary allow against the requesting device and the authorised profile

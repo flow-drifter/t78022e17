@@ -30,7 +30,8 @@ describe("UniFi demo", () => {
     const byName = (name: string) => clients().find(d => d.name === name)!.effective[0];
     expect(byName("Build VM").named.profiles).toEqual(["default", "guests"]);
     expect(byName("Lab sensor").ordinary.refusal).toBe("network_unassigned");
-    expect(byName("Family laptop")).toMatchObject({ ordinary: { refusal: "group_conflict" }, named: { profiles: ["kids", "guests"] } });
+    expect(byName("Family laptop")).toMatchObject({ ordinary: { refusal: "group_conflict" }, named: { profiles: ["guests", "kids"] } });
+    expect(byName("Living room TV")).toMatchObject({ ordinary: { profile: "default" }, named: { profiles: ["default", "guests", "kids"] } });
     const pending = get<DeviceView[]>("devices").find(d => d.adoption === "pending")!;
     expect(pending.effective[0].ordinary.refusal).toBe("pending_adoption");
     expect(get("profile-usage")).toContainEqual(expect.objectContaining({ profile: "default", edges: ["e-home", "e-cabin"] }));
@@ -60,7 +61,7 @@ describe("UniFi demo", () => {
   it("saves a network's additional profiles together", () => {
     const { get, request, home } = demo();
     const guests = () => get<BindingView[]>("bindings").filter(b => b.object === ids.guests);
-    const add = (profile: string) => ({ generation: home().controller.generation, edge: "e-home", kind: "network", object: ids.guests, profile, additional: true });
+    const add = (profile: string) => ({ generation: home().controller.generation, edge: "e-home", object: ids.guests, profile, additional: true });
     const url = () => "/unifi/bindings?read_id=" + encodeURIComponent(home().last_complete_read!.read_id);
     // One refused change refuses the set.
     expect(request("POST", url(), { upsert: [add("kids"), add("guests")] }).status).toBe(409);
@@ -92,13 +93,16 @@ describe("UniFi demo", () => {
     expect(request("GET", "/alerts/" + alert.id).body).toMatchObject({ device_context: { name: "Kids console", port: 7 } });
   });
 
-  it("applies membership changes in memory", () => {
+  it("gives a client its own profile in memory, and takes a deleted one away", () => {
     const { request, home, clients } = demo();
     const d = clients().find(d => d.name === "Family laptop")!;
     const config = home().controller;
-    const write = { generation: config.generation, edge: d.edge, op: { set_client_groups: { mac: d.mac, remove: [ids.work] } } };
+    const write = { generation: config.generation, edge: d.edge, op: { set_profiles: { mac: d.mac, profile: "kids", allowed: ["guests"] } } };
     expect(request("POST", "/unifi/writes", write).status).toBe(202);
-    expect(clients().find(c => c.mac === d.mac)?.effective[0].ordinary.profile).toBe("kids");
+    const now = () => clients().find(c => c.mac === d.mac)!;
+    expect(now()).toMatchObject({ profiles: ["kids"], allowed: ["guests"], effective: [{ ordinary: { profile: "kids" }, named: { profiles: ["guests", "kids"] } }] });
+    expect(request("DELETE", "/profiles/kids").status).toBe(200);
+    expect(now()).toMatchObject({ profiles: [], effective: [{ ordinary: { profile: "default" } }] });
   });
 
   it("shows family coverage, suspending network policy on controller replacement", () => {

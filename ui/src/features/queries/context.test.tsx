@@ -77,7 +77,7 @@ describe("the record's page", () => {
     renderApp(`/queries/${recordId(2)}`);
     const why = await panel("DNS assignment at query time");
     expect(why).toHaveTextContent("original-revision");
-    expect(why).toHaveTextContent("Client group");
+    expect(why).toHaveTextContent("Its own profile");
     expect(why).toHaveTextContent("lab");
     expect(why).toHaveTextContent(body.mac);
   });

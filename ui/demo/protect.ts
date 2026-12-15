@@ -238,9 +238,14 @@ export function protect(s: DemoState, method: string, path: string, seg: string[
     return ok({ id: seg[1], entity: after, warnings: [] });
   }
   if (method === "DELETE") {
-    if (s.unifi.bindings.some(b => b.profile === seg[1])) return { status: 409, body: { error: { code: "conflict", message: "The profile has UniFi assignments." } } };
+    if (s.unifi.bindings.some(b => b.profile === seg[1])) return { status: 409, body: { error: { code: "conflict", message: "A network uses the profile." } } };
     if (before.system) return { status: 409, body: { error: { code: "conflict", message: "a system profile cannot be deleted" } } };
     s.profiles.splice(i, 1);
+    // Its groups and tags go with it.
+    for (const d of s.unifi.stations) {
+      d.profiles = d.profiles.filter(p => p !== seg[1]);
+      d.allowed = d.allowed.filter(p => p !== seg[1]);
+    }
     intents(s, "profiles").delete(seg[1]);
     followTrials(p, seg[1], before.trial_bundles ?? [], [], now);
     p.journal.unshift(change(++p.seq, now, seg[1], { op: "delete", before }));

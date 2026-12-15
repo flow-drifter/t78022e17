@@ -299,6 +299,9 @@ async fn writes_change_only_what_they_name_and_are_read_back() {
     s.tags = Some(vec![
         json!({"_id": "t1", "name": "Picket:Profile:iot", "member_device_macs": ["f0:00:00:00:00:02"]}),
     ]);
+    s.groups[1]["name"] = json!("Picket:Profile:home");
+    let own = json!({"id": "g3", "name": "Streaming", "type": "CLIENTS", "members": ["aa:bb:cc:00:00:02"]});
+    s.groups.push(own.clone());
     let f = Fixture::start(vec![s], Duration::ZERO).await;
     let cfg = f.config();
     let c = client(&cfg);
@@ -307,11 +310,11 @@ async fn writes_change_only_what_they_name_and_are_read_back() {
         "default",
         &w(
             "w1",
-            WriteOp::SetClientGroups {
+            WriteOp::SetProfiles {
+                kind: GroupKind::ClientGroup,
                 mac: "aa:bb:cc:00:00:02".into(),
-                add: vec!["g2".into()],
-                remove: vec!["g1".into()],
-                if_no_record: false,
+                profile: Some("home".into()),
+                allowed: vec![],
             },
         ),
         &open,
@@ -329,7 +332,11 @@ async fn writes_change_only_what_they_name_and_are_read_back() {
         groups[1]["members"],
         json!(["aa:bb:cc:00:00:01", "aa:bb:cc:00:00:02"])
     );
-    assert_eq!(groups[1]["name"], "Streaming", "the rest of the group as it was");
+    assert_eq!(
+        groups[1]["name"], "Picket:Profile:home",
+        "the rest of the group as it was"
+    );
+    assert_eq!(groups[2], own, "a group that isn't Picket's");
 
     let done = write::apply(
         &c,
@@ -352,10 +359,11 @@ async fn writes_change_only_what_they_name_and_are_read_back() {
         "default",
         &w(
             "w3",
-            WriteOp::SetDeviceTags {
+            WriteOp::SetProfiles {
+                kind: GroupKind::DeviceTag,
                 mac: "f0:00:00:00:00:01".into(),
-                add: vec!["t1".into()],
-                remove: vec![],
+                profile: Some("iot".into()),
+                allowed: vec![],
             },
         ),
         &open,
@@ -370,10 +378,11 @@ async fn writes_change_only_what_they_name_and_are_read_back() {
 
     let remove = w(
         "remove",
-        WriteOp::SetDeviceTags {
+        WriteOp::SetProfiles {
+            kind: GroupKind::DeviceTag,
             mac: "f0:00:00:00:00:01".into(),
-            add: vec![],
-            remove: vec!["t1".into()],
+            profile: None,
+            allowed: vec![],
         },
     );
     assert!(
@@ -405,10 +414,10 @@ async fn writes_change_only_what_they_name_and_are_read_back() {
     );
     let done = write::apply(&c, "default", &create, &open).await.unwrap();
     assert!(done.verified && done.created.is_some());
-    // The same name again: nothing is made, nothing bound by name.
+    // The same name again: it is there already, and nothing is made.
     let before = f.writes_seen().len();
-    let e = write::apply(&c, "default", &create, &open).await.unwrap_err();
-    assert_eq!(e.code, code::INVALID);
+    let again = write::apply(&c, "default", &create, &open).await.unwrap();
+    assert_eq!(again, done);
     assert_eq!(f.writes_seen().len(), before);
 
     // A group that isn't there: nothing is written.
@@ -417,11 +426,11 @@ async fn writes_change_only_what_they_name_and_are_read_back() {
         "default",
         &w(
             "w5",
-            WriteOp::SetClientGroups {
+            WriteOp::SetProfiles {
+                kind: GroupKind::ClientGroup,
                 mac: "aa:bb:cc:00:00:02".into(),
-                add: vec!["gone".into()],
-                remove: vec![],
-                if_no_record: false,
+                profile: Some("gone".into()),
+                allowed: vec![],
             },
         ),
         &open,
@@ -433,14 +442,9 @@ async fn writes_change_only_what_they_name_and_are_read_back() {
 
     // A later read confirms what a write did.
     let inv = read::read(&c, &cfg, "r1".into()).await;
-    assert!(write::confirms(
-        &create.op,
-        inv.site.as_ref().unwrap(),
-        done.created.as_deref()
-    ));
+    assert!(write::confirms(&create.op, inv.site.as_ref().unwrap()));
 
-    // A creation the controller answers without the new id is accepted, never verified by
-    // finding an object of its name: that could be another's.
+    // A creation the controller answers without the new id is verified by its name.
     f.with(|s| s.anonymous_creates = true);
     let anonymous = w(
         "w6",
@@ -453,21 +457,209 @@ async fn writes_change_only_what_they_name_and_are_read_back() {
     assert_eq!(
         done,
         write::Done {
-            created: None,
-            verified: false,
+            created: f.with(|s| s.sites[0].groups.last().unwrap()["id"].as_str().map(Into::into)),
+            verified: true,
             error: None,
         }
     );
-    let inv = read::read(&c, &cfg, "r2".into()).await;
-    assert!(
-        inv.site
-            .as_ref()
-            .unwrap()
+
+    // A group of another type by that name is not it.
+    f.with(|s| {
+        s.sites[0]
             .groups
-            .iter()
-            .any(|g| g.name == "Picket:Profile:visitors")
+            .push(json!({"id": "n1", "name": "Picket:Profile:nets", "type": "NETWORKS"}))
+    });
+    let nets = w(
+        "w7",
+        WriteOp::CreateGroup {
+            kind: GroupKind::ClientGroup,
+            name: "Picket:Profile:nets".into(),
+        },
     );
-    assert!(!write::confirms(&anonymous.op, inv.site.as_ref().unwrap(), None));
+    let done = write::apply(&c, "default", &nets, &open).await.unwrap();
+    assert!(done.verified && done.created.as_deref() != Some("n1"), "{done:?}");
+}
+
+/// A save from an older page, or two at once: the last one counts whole, and never adds to the other.
+#[tokio::test]
+async fn the_last_profile_set_is_the_only_one() {
+    let mut s = site("s1", "default", "admin");
+    for (id, name) in [
+        ("g3", "Picket:Profile:home"),
+        ("g4", "Picket:Allow:home"),
+        ("g5", "Picket:Allow:kids"),
+    ] {
+        s.groups
+            .push(json!({"id": id, "name": name, "type": "CLIENTS", "members": []}));
+    }
+    let f = Fixture::start(vec![s], Duration::ZERO).await;
+    let c = client(&f.config());
+    let mac = "aa:bb:cc:00:00:01";
+    let holds = || {
+        f.with(|s| {
+            let l = s.sites[0].groups.iter();
+            let held = l.filter(|g| g["members"].as_array().unwrap().contains(&json!(mac)));
+            held.map(|g| g["name"].as_str().unwrap().to_owned())
+                .collect::<Vec<_>>()
+        })
+    };
+    let sets: [(Option<&str>, &[&str], &[&str]); 4] = [
+        (
+            Some("home"),
+            &["kids"],
+            &["Streaming", "Picket:Profile:home", "Picket:Allow:kids"],
+        ),
+        (
+            Some("kids"),
+            &["home"],
+            &["Picket:Profile:kids", "Streaming", "Picket:Allow:home"],
+        ),
+        (Some("home"), &[], &["Streaming", "Picket:Profile:home"]),
+        (None, &[], &["Streaming"]),
+    ];
+    for (profile, allowed, want) in sets {
+        let op = w(
+            "w1",
+            WriteOp::SetProfiles {
+                kind: GroupKind::ClientGroup,
+                mac: mac.into(),
+                profile: profile.map(Into::into),
+                allowed: allowed.iter().map(|p| (*p).into()).collect(),
+            },
+        );
+        assert!(write::apply(&c, "default", &op, &open).await.unwrap().verified);
+        assert_eq!(holds(), want);
+        let inv = read::read(&c, &f.config(), "r1".into()).await;
+        assert!(write::confirms(&op.op, inv.site.as_ref().unwrap()));
+    }
+}
+
+/// Two groups, or two tags, of one name become one: the members of both in the one kept, and the
+/// other deleted only once the controller shows them there.
+#[tokio::test]
+async fn duplicates_are_merged_without_losing_a_member() {
+    let mac = |n: u8| format!("aa:bb:cc:00:00:{n:02x}");
+    let name = "Picket:Profile:kids";
+    let start = || async {
+        let mut s = site("s1", "default", "admin");
+        s.groups = vec![
+            json!({"id": "g1", "name": name, "type": "CLIENTS", "members": [mac(1)], "extra": 1}),
+            json!({"id": "g2", "name": name, "type": "CLIENTS", "members": [mac(1), mac(2)]}),
+        ];
+        s.tags = Some(vec![
+            json!({"_id": "t1", "name": name, "member_device_macs": []}),
+            json!({"_id": "t2", "name": name, "member_device_macs": ["f0:00:00:00:00:02"]}),
+        ]);
+        Fixture::start(vec![s], Duration::ZERO).await
+    };
+    let merge = |kind, keep: &str, from: &str| {
+        w(
+            "m",
+            WriteOp::MergeGroups {
+                kind,
+                name: name.into(),
+                keep: keep.into(),
+                from: from.into(),
+            },
+        )
+    };
+    let groups = merge(GroupKind::ClientGroup, "g1", "g2");
+    let f = start().await;
+    let c = client(&f.config());
+    for op in [&groups, &merge(GroupKind::DeviceTag, "t1", "t2")] {
+        assert!(write::apply(&c, "default", op, &open).await.unwrap().verified);
+        // Asked again: nothing left to do, nothing sent.
+        let sent = f.writes_seen().len();
+        assert!(write::apply(&c, "default", op, &open).await.unwrap().verified);
+        assert_eq!(f.writes_seen().len(), sent);
+    }
+    assert_eq!(
+        f.with(|s| (s.sites[0].groups.clone(), s.sites[0].tags.clone().unwrap())),
+        (
+            vec![
+                json!({"id": "g1", "name": name, "type": "CLIENTS", "members": [mac(1), mac(2)], "extra": 1})
+            ],
+            vec![json!({"_id": "t1", "name": name, "member_device_macs": ["f0:00:00:00:00:02"]})],
+        )
+    );
+
+    // Stopped between the two requests: both stay, the kept one with every member.
+    let f = start().await;
+    let c = client(&f.config());
+    let left = AtomicUsize::new(1);
+    let once = || {
+        if left.fetch_sub(1, SeqCst) == 1 {
+            Ok(())
+        } else {
+            Err(ControllerError::new(code::NOT_GRANTED, "revoked"))
+        }
+    };
+    let e = write::apply(&c, "default", &groups, &once).await.unwrap_err();
+    assert_eq!(e.code, code::NOT_GRANTED);
+    let now = f.with(|s| s.sites[0].groups.clone());
+    assert_eq!(now.len(), 2);
+    assert_eq!(now[0]["members"], json!([mac(1), mac(2)]));
+
+    // The controller says it added the member and didn't: nothing is deleted.
+    let f = start().await;
+    let c = client(&f.config());
+    f.with(|s| s.ignore_member_changes = true);
+    for op in [&groups, &merge(GroupKind::DeviceTag, "t1", "t2")] {
+        let e = write::apply(&c, "default", op, &open).await.unwrap_err();
+        assert_eq!(e.code, code::MISMATCH);
+    }
+    assert!(f.writes_seen().iter().all(|(m, _)| m != Method::DELETE));
+
+    // One renamed since it was read is someone's own now: nothing is sent.
+    for renamed in [0, 1] {
+        let f = start().await;
+        let c = client(&f.config());
+        f.with(|s| s.sites[0].groups[renamed]["name"] = json!("Kids"));
+        let e = write::apply(&c, "default", &groups, &open).await.unwrap_err();
+        assert_eq!(e.code, code::MISMATCH);
+        assert!(f.writes_seen().is_empty());
+    }
+}
+
+/// A deleted profile's group goes by its id, members or not, while it still has its name.
+#[tokio::test]
+async fn a_group_is_deleted_by_id_while_it_has_its_name() {
+    let f = Fixture::start(vec![site("s1", "default", "admin")], Duration::ZERO).await;
+    let cfg = f.config();
+    let c = client(&cfg);
+    let delete = |id: &str| {
+        w(
+            "d",
+            WriteOp::DeleteGroup {
+                kind: GroupKind::ClientGroup,
+                id: id.into(),
+                name: "Picket:Profile:kids".into(),
+            },
+        )
+    };
+    // `g2` is the administrator's own.
+    let e = write::apply(&c, "default", &delete("g2"), &open)
+        .await
+        .unwrap_err();
+    assert_eq!(e.code, code::MISMATCH);
+    assert!(f.writes_seen().is_empty());
+    let op = delete("g1");
+    assert!(write::apply(&c, "default", &op, &open).await.unwrap().verified);
+    let inv = read::read(&c, &cfg, "r1".into()).await;
+    let left: Vec<&str> = inv
+        .site
+        .as_ref()
+        .unwrap()
+        .groups
+        .iter()
+        .map(|g| g.id.as_str())
+        .collect();
+    assert_eq!(left, ["g2"]);
+    assert!(write::confirms(&op.op, inv.site.as_ref().unwrap()));
+    // Gone already: done.
+    let sent = f.writes_seen().len();
+    assert!(write::apply(&c, "default", &op, &open).await.unwrap().verified);
+    assert_eq!(f.writes_seen().len(), sent);
 }
 
 /// What a read can't trust makes it incomplete, never a complete read with less in it: two
@@ -637,13 +829,13 @@ async fn an_integrated_edge_reads_writes_and_refreshes() {
 
     // Writes, and a refresh.
     let writes = json!([
-        {"id": "w1", "generation": "gen1", "site": "s1", "op": {"set_client_groups": {"mac": "aa:bb:cc:00:00:02", "add": ["g2"]}}},
+        {"id": "w1", "generation": "gen1", "site": "s1", "op": {"set_profiles": {"kind": "client_group", "mac": "aa:bb:cc:00:00:02"}}},
         {"id": "w2", "generation": "gen1", "site": "s1", "op": {"rename_client": {"mac": "aa:bb:cc:00:00:01", "name": "Kids tablet"}}},
         {"id": "w3", "generation": "gen1", "site": "s9", "op": {"rename_client": {"mac": "aa:bb:cc:00:00:01", "name": "x"}}},
         // Asked under another controller: never made with this one, nor reported.
         {"id": "w4", "generation": "gen0", "site": "s1", "op": {"rename_client": {"mac": "aa:bb:cc:00:00:01", "name": "old"}}},
         // The controller has no device tags: failed with nothing sent.
-        {"id": "w5", "generation": "gen1", "site": "s1", "op": {"set_device_tags": {"mac": "f0:00:00:00:00:01", "add": ["t1"]}}}
+        {"id": "w5", "generation": "gen1", "site": "s1", "op": {"set_profiles": {"kind": "device_tag", "mac": "f0:00:00:00:00:01", "profile": "iot"}}}
     ]);
     let controller = serde_json::to_value(f.config()).unwrap();
     let m = core.set_config(&doc(json!({
@@ -772,7 +964,7 @@ async fn a_read_only_key_never_writes_and_is_reported() {
         "secrets": {"id": env}, "unifi": {"controller": controller},
         "controller_authority": grant("gen1"),
         "controller_writes": [
-            {"id": "w1", "generation": "gen1", "site": "s1", "op": {"set_client_groups": {"mac": "aa:bb:cc:00:00:02", "add": ["g2"]}}},
+            {"id": "w1", "generation": "gen1", "site": "s1", "op": {"set_profiles": {"kind": "client_group", "mac": "aa:bb:cc:00:00:02"}}},
             {"id": "w2", "generation": "gen1", "site": "s1", "op": {"create_group": {"kind": "client_group", "name": "Picket:Profile:x"}}}
         ]
     })));
@@ -1318,17 +1510,18 @@ async fn port_events_win_over_a_stale_read() {
 #[tokio::test]
 async fn memberships_change_only_from_whole_reads() {
     let mut s = site("s1", "default", "admin");
-    s.tags = Some(vec![json!({"_id": "t1", "name": "iot"})]);
+    s.tags = Some(vec![json!({"_id": "t1", "name": "Picket:Profile:iot"})]);
+    s.groups[1]["name"] = json!("Picket:Profile:home");
     let f = Fixture::start(vec![s], Duration::ZERO).await;
     let c = client(&f.config());
     let groups = |mac: &str| {
         w(
             "w1",
-            WriteOp::SetClientGroups {
+            WriteOp::SetProfiles {
+                kind: GroupKind::ClientGroup,
                 mac: mac.into(),
-                add: vec!["g2".into()],
-                remove: vec![],
-                if_no_record: false,
+                profile: Some("home".into()),
+                allowed: vec![],
             },
         )
     };
@@ -1361,10 +1554,11 @@ async fn memberships_change_only_from_whole_reads() {
         "default",
         &w(
             "w2",
-            WriteOp::SetDeviceTags {
+            WriteOp::SetProfiles {
+                kind: GroupKind::DeviceTag,
                 mac: "f0:00:00:00:00:01".into(),
-                add: vec!["t1".into()],
-                remove: vec![],
+                profile: Some("iot".into()),
+                allowed: vec![],
             },
         ),
         &open,
@@ -1393,11 +1587,9 @@ async fn a_client_with_a_record_keeps_the_membership_left_behind() {
     let c = client(&f.config());
     let remove = w(
         "w1",
-        WriteOp::SetClientGroups {
+        WriteOp::RemoveMember {
             mac: GONE.into(),
-            add: vec![],
-            remove: vec!["g2".into()],
-            if_no_record: true,
+            group: "g2".into(),
         },
     );
     let record = json!({"mac": "AA:BB:CC:00:00:09"});
@@ -1432,15 +1624,17 @@ async fn a_client_with_a_record_keeps_the_membership_left_behind() {
 /// next.
 #[tokio::test]
 async fn a_closed_gate_stops_a_write_between_requests() {
-    let f = Fixture::start(vec![site("s1", "default", "admin")], Duration::ZERO).await;
+    let mut s = site("s1", "default", "admin");
+    s.groups[1]["name"] = json!("Picket:Profile:home");
+    let f = Fixture::start(vec![s], Duration::ZERO).await;
     let c = client(&f.config());
     let both = w(
         "w1",
-        WriteOp::SetClientGroups {
+        WriteOp::SetProfiles {
+            kind: GroupKind::ClientGroup,
             mac: "aa:bb:cc:00:00:02".into(),
-            add: vec!["g2".into()],
-            remove: vec!["g1".into()],
-            if_no_record: false,
+            profile: Some("home".into()),
+            allowed: vec![],
         },
     );
     let closed = || Err(ControllerError::new(code::NOT_GRANTED, "revoked"));
@@ -1462,10 +1656,9 @@ async fn a_closed_gate_stops_a_write_between_requests() {
     assert_eq!(f.writes_seen().len(), 1, "{:?}", f.writes_seen());
 }
 
-/// A creation the controller accepted keeps the id its reply gave when the read-back fails, so
-/// a later read verifies it.
+/// A creation the controller accepted stands when the read-back fails: a later read verifies it.
 #[tokio::test]
-async fn a_created_groups_id_outlives_a_failed_read_back() {
+async fn a_later_read_verifies_a_creation_whose_read_back_failed() {
     let f = Fixture::start(vec![site("s1", "default", "admin")], Duration::ZERO).await;
     let cfg = f.config();
     let c = client(&cfg);
@@ -1480,13 +1673,12 @@ async fn a_created_groups_id_outlives_a_failed_read_back() {
     let done = write::apply(&c, "default", &create, &open).await.unwrap();
     assert!(!done.verified);
     assert!(done.error.is_some());
-    let id = done.created.clone().expect("the reply's id is kept");
     let inv = read::read(&c, &cfg, "r1".into()).await;
-    assert!(write::confirms(&create.op, inv.site.as_ref().unwrap(), Some(&id)));
+    assert!(write::confirms(&create.op, inv.site.as_ref().unwrap()));
 }
 
 #[tokio::test]
-async fn a_successful_create_with_an_oversized_body_is_accepted_once_and_unverified() {
+async fn a_successful_create_with_an_oversized_body_is_made_once() {
     let f = Fixture::start(vec![site("s1", "default", "admin")], Duration::ZERO).await;
     let c = client(&f.config());
     f.with(|s| s.oversized_create = true);
@@ -1498,8 +1690,9 @@ async fn a_successful_create_with_an_oversized_body_is_accepted_once_and_unverif
         },
     );
     let done = write::apply(&c, "default", &create, &open).await.unwrap();
-    assert!(!done.verified);
-    assert!(done.created.is_none());
+    // The reply was cut; the list names it.
+    let made = f.with(|s| s.sites[0].groups.last().unwrap()["id"].clone());
+    assert!(done.verified && done.created.as_deref() == made.as_str());
     assert_eq!(f.writes_seen().len(), 1);
 }
 

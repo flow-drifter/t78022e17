@@ -58,8 +58,8 @@ pub async fn assign_simulated(
         "the edge reads its controller: {}",
         get(c, "/unifi/status").await.1
     );
-    let binding = json!({"edge": edge, "generation": generation, "kind": "network",
-        "object": conn["network"], "profile": profile});
+    let binding =
+        json!({"edge": edge, "generation": generation, "object": conn["network"], "profile": profile});
     let path = format!("/unifi/bindings?read_id={}", read().await.unwrap());
     let (st, v) = send_ui(c, Method::POST, &path, Some(json!({"upsert":[binding]}))).await;
     assert_eq!(st, StatusCode::OK, "{v}");
@@ -148,7 +148,7 @@ pub async fn list_clients(c: &Core, edges: &[(&FakeEdge, &[(&str, &str)])]) {
 
 /// The MAC of the client [`assign`] lists at 192.0.2.20.
 pub const CLIENT: &str = "02:00:00:00:00:20";
-/// Another at 192.0.2.21, in the group tagged `child`.
+/// Another at 192.0.2.21, in the profile's own group.
 pub const CHILD: &str = "02:00:00:00:00:21";
 
 /// Connects `edge` and gives its clients `profile`: the networks `lan` (192.0.2.0/24, with
@@ -174,19 +174,17 @@ pub async fn assign(c: &Core, edge: &FakeEdge, profile: &str, additional: &[&str
                 {"mac": CHILD, "network_id": "lan", "ips": ["192.0.2.21"], "groups": ["g-child"], "active": true}
             ],
             "devices": [],
-            "groups": [{"id": "g-child", "name": "Child", "members": [CHILD]}],
+            "groups": [{"id": "g-child", "name": format!("Picket:Profile:{profile}"), "members": [CHILD]}],
             "tags": []
         }
     });
     let (st, v) = post_read(c, edge, &read).await;
     assert_eq!((st, &v["stored"]), (StatusCode::OK, &json!(true)), "{v}");
-    let network = |object: &str, profile: &str, additional: bool| json!({"kind": "network", "object": object, "profile": profile, "additional": additional});
+    let network = |object: &str, profile: &str, additional: bool| json!({"object": object, "profile": profile, "additional": additional});
     for object in ["lan", "iot", "vpn"] {
         bind(c, edge, network(object, profile, false)).await;
     }
     for p in additional {
         bind(c, edge, network("lan", p, true)).await;
     }
-    let child = json!({"kind": "client_group", "object": "g-child", "profile": profile});
-    bind(c, edge, child).await;
 }

@@ -123,6 +123,7 @@ fn client(n: u8, profiles: &[&str]) -> ClientAssignment {
     ClientAssignment {
         mac: mac_text(n),
         profiles: profiles.iter().map(|s| s.to_string()).collect(),
+        allowed: vec![],
     }
 }
 
@@ -132,11 +133,12 @@ fn device(n: u8, adoption: Adoption, profiles: &[&str]) -> DeviceAssignment {
         adoption,
         is_gateway: false,
         profiles: profiles.iter().map(|s| s.to_string()).collect(),
+        allowed: vec![],
     }
 }
 
 /// lan (home, may name adults), iot (blocked) and a site-to-site subnet (adults, routed, no
-/// local gateway); clients 1 kids, 2 home+kids, 3 adults+kids, 4 quiet; devices 10 adopted
+/// local gateway); clients 1 kids, 2 home (kids allowed), 3 adults+kids, 4 quiet; devices 10 adopted
 /// infra, 11 conflicting tags, 13 pending, 15 the gateway (tagged infra).
 fn assignment() -> Assignment {
     Assignment {
@@ -153,7 +155,10 @@ fn assignment() -> Assignment {
         ],
         clients: vec![
             client(1, &["kids"]),
-            client(2, &["home", "kids"]),
+            ClientAssignment {
+                allowed: vec!["kids".into()],
+                ..client(2, &["home"])
+            },
             client(3, &["adults", "kids"]),
             client(4, &["quiet"]),
         ],
@@ -585,12 +590,12 @@ async fn the_assignment_matrix_decides_every_source() {
         (r["profile"].as_str(), r["selected"].as_str()),
         (Some("kids"), Some("group_profile"))
     );
-    // Several including the network's: the network's.
+    // A Profile group with another profile allowed: plain DNS is the Profile group's.
     assert_eq!(udp("192.168.10.6", LAN, "both.example").await, Answered);
     let r = env.record("q", "both.example").await;
     assert_eq!(
         (r["profile"].as_str(), r["selected"].as_str()),
-        (Some("home"), Some("groups_include_network"))
+        (Some("home"), Some("group_profile"))
     );
     // Explaining a conflict must not create an alert for a simulated query.
     let key = format!("group:{}", mac_text(3));
@@ -807,9 +812,9 @@ async fn the_assignment_matrix_decides_every_source() {
             .all(|r| r["qname"] != "quiet.example" && r["qname"] != "replay.example")
     );
 
-    // The groups stay mapped but now include the network's profile.
+    // Taken out of one of its two Profile groups.
     let mut resolved = assignment();
-    resolved.networks[0].profile = Some("kids".into());
+    resolved.clients[2].profiles = vec!["kids".into()];
     env.assign(&resolved, 3600).await;
     assert!(wait_until(T, || !edge.conditions.is_set(CONFLICT, Some(&key))).await);
     assert_eq!(udp("192.168.10.7", LAN, "resolved.example").await, Answered);
@@ -901,8 +906,8 @@ async fn temporary_allows_hold_per_device_and_authorised_profile() {
         .unwrap();
     let mut next = assignment();
     next.clients.retain(|c| c.mac != mac_text(1));
-    next.clients[0].profiles = vec!["home".into()];
     assert_eq!(next.clients[0].mac, mac_text(2));
+    next.clients[0].allowed.clear();
     env.assign(&next, 3600).await;
     assert!(
         wait_until(T, || {

@@ -586,7 +586,7 @@ async fn a_moved_network_keeps_its_dns_while_the_edges_config_is_held() {
     .await;
     let (_, bindings) = get(&c, "/unifi/bindings").await;
     let (_, status) = get(&c, "/unifi/status").await;
-    let binding = json!({"id": bindings[0]["id"], "edge": id, "kind": "network", "profile": "late",
+    let binding = json!({"id": bindings[0]["id"], "edge": id, "profile": "late",
         "object": bindings[0]["object"], "generation": status["edges"][0]["controller"]["generation"]});
     let read = status["edges"][0]["site"]["read_id"].as_str().unwrap();
     let (st, v) = common::unifi::send_ui(

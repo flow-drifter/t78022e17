@@ -141,9 +141,11 @@ pub struct Schema {
 /// can be reopened.
 /// Version 51: `$ctag` follows from the profile, so `unifi_bindings.ctag` and
 /// `alert_device_context.ctags` are gone.
+/// Version 52: groups and tags map by name, so `unifi_bindings` holds networks only;
+/// `unifi_deletions` keeps those of deleted profiles.
 pub const CORE: Schema = Schema {
     name: "core.db",
-    version: 51,
+    version: 52,
     sql: CORE_SQL,
 };
 
@@ -2222,16 +2224,14 @@ CREATE TABLE unifi_sites (
     body_json TEXT NOT NULL
 ) STRICT;
 
--- A network, client group or device tag of an edge's controller mapped to a profile, by the object's
--- controller id (a rename keeps it). name_at_bind: the object's name when bound. A network has
--- one profile (additional = 0) and any number of additional ones; a group or tag one profile.
--- generation: the controller's when the binding was made or last confirmed; under another
--- controller it doesn't apply until an operator confirms it again.
+-- A network of an edge's controller mapped to a profile, by its controller id (a rename keeps it).
+-- name_at_bind: its name when bound. A network has one profile (additional = 0) and any number of
+-- additional ones. generation: the controller's when the binding was made or last confirmed; under
+-- another controller it doesn't apply until an operator confirms it again.
 CREATE TABLE unifi_bindings (
     id TEXT PRIMARY KEY,
     generation TEXT NOT NULL,
     edge_id TEXT NOT NULL,
-    kind TEXT NOT NULL,
     object_id TEXT NOT NULL,
     profile_id TEXT NOT NULL,
     additional INTEGER NOT NULL DEFAULT 0,
@@ -2239,9 +2239,21 @@ CREATE TABLE unifi_bindings (
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
 ) STRICT;
-CREATE UNIQUE INDEX unifi_bindings_object ON unifi_bindings(edge_id, kind, object_id, profile_id);
-CREATE UNIQUE INDEX unifi_bindings_primary ON unifi_bindings(edge_id, kind, object_id) WHERE additional = 0;
+CREATE UNIQUE INDEX unifi_bindings_object ON unifi_bindings(edge_id, object_id, profile_id);
+CREATE UNIQUE INDEX unifi_bindings_primary ON unifi_bindings(edge_id, object_id) WHERE additional = 0;
 CREATE INDEX unifi_bindings_profile ON unifi_bindings(profile_id);
+
+-- The client groups and device tags of deleted profiles that a controller may still hold, by their
+-- controller ids: deleted there, then dropped here once a read that started after `at` lacks them.
+CREATE TABLE unifi_deletions (
+    edge_id TEXT NOT NULL,
+    generation TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    object_id TEXT NOT NULL,
+    name TEXT NOT NULL,
+    at TEXT NOT NULL,
+    PRIMARY KEY (edge_id, kind, object_id)
+) STRICT, WITHOUT ROWID;
 
 -- The assignments core issued (`assignments/<fp>/<id>.json`), as served: assignment_id is the
 -- BLAKE3 of body_json. Kept while an edge may still fetch or report one (query-log retention
@@ -2359,7 +2371,7 @@ CREATE TABLE unifi_nat_rules (
     updated_at TEXT NOT NULL
 ) STRICT;
 
--- Controller writes requested from the UI, listed in the edge's manifest while
+-- Controller writes requested from the UI or by core (its groups and tags), listed in the edge's manifest while
 -- `requested` and younger than the write lifetime; then `accepted`, `verified` or `failed` as
 -- the edge reports, and `verified` once a complete read shows it. op_json: the `unifi::WriteOp`.
 CREATE TABLE unifi_writes (
@@ -2702,6 +2714,7 @@ mod tests {
         "unifi_assignments",
         "unifi_bindings",
         "unifi_controllers",
+        "unifi_deletions",
         "unifi_edge_state",
         "unifi_membership",
         "unifi_nat_results",

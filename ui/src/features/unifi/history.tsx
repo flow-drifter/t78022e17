@@ -3,7 +3,7 @@ import { useQuery } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
 import { useControllerStatus } from "@/api/queries";
 import { Button } from "@/components/ui/button";
-import { locationOf, reportQuery, useNames } from "./reports";
+import { isUniFiDevice, locationOf, reportQuery, useNames } from "./reports";
 import type { DeviceContext } from "@/api/schema";
 import { Facts, Panel } from "@/components/patterns/page";
 import { SafeText } from "@/components/patterns/text";
@@ -40,7 +40,7 @@ function LatestLocation({ context: c }: Readonly<{ context: DeviceContext }>) {
   const generation = integrated?.controller.generation;
   const found = reports.data.find(d => d.mac === c.mac && d.edge === c.edge && d.generation === generation);
   if (!generation || !site || !found?.mac) return <p>No matching device in the latest inventory for this edge and site.</p>;
-  const online = "tags" in found ? found.connected : found.active;
+  const online = isUniFiDevice(found) ? found.connected : found.active;
   return <>
     <p className="font-medium"><SafeText>{locationOf(found, names) || "Location unknown"}</SafeText></p>
     <p className="text-caption text-muted-foreground">

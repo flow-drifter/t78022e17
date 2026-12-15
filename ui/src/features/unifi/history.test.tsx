@@ -32,7 +32,7 @@ it.each([
   renderApp("/alerts/5");
   const panel = (await screen.findByRole("heading", { name: "Device at the first matching query" })).closest("section")!;
   expect(panel.querySelector("img")).toHaveAttribute("src", "/api/ui/v1/unifi/icons/" + context.icon);
-  for (const value of [formatTime(at), context.mac, "Bridged guest", "Classroom switch", "Port 7", "Bench outlet", "group-at-query", "Other guest", "Only some devices", "revision-at-query", "students", "Client group"]) {
+  for (const value of [formatTime(at), context.mac, "Bridged guest", "Classroom switch", "Port 7", "Bench outlet", "group-at-query", "Other guest", "Only some devices", "revision-at-query", "students", "Its own profile"]) {
     expect(panel).toHaveTextContent(value);
   }
   expect(calls.some((c) => c.path.startsWith("/logs/") || c.path.startsWith("/unifi/"))).toBe(false);

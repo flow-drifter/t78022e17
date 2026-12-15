@@ -24,7 +24,7 @@ import { endFollow, followEffects } from "@/features/rollout/follow";
 import { ConfigRollout, followConfigChange, useEdgeStatuses } from "@/features/rollout/rollout";
 import { profileFollowKey, useProfileCopySource, useProfileResolved } from "./data";
 import { ProfileHistory } from "./history";
-import { ProfileImpact } from "./impact";
+import { deletionConsumers, ProfileImpact } from "./impact";
 import { FIELDS, bodyOf, copyOf, fieldOf, overridesOf } from "./model";
 import { ProfileOverview } from "./overview";
 import { useProfileForm, type ProfileFormApi } from "./profile-form";
@@ -64,18 +64,18 @@ function DeleteProfile({ profile, allowNext }: { profile: ProfileDef; allowNext:
   const edges = useEdgeStatuses();
   const remove = useDeleteEntity("profiles");
   const assignments = useProfileUsage();
-  const bound = assignments.data?.find((row) => row.profile === id)?.bindings.length;
+  const usage = assignments.data?.find((row) => row.profile === id);
   const removal = useOutcome();
   const [confirming, setConfirming] = React.useState(false);
   let body: React.ReactNode;
   if (profile.system) body = <Explain>Picket made this profile and needs it: a system profile cannot be deleted.</Explain>;
   else if (assignments.isPending) body = <Explain>Checking profile assignments…</Explain>;
   else if (assignments.isError) body = <Explain>Cannot check the assignments that use this profile.</Explain>;
-  else if (bound) body = <Explain>Remove this profile’s assignments in <Link className="underline" to="/networks">Networks</Link> before deleting it.</Explain>;
+  else if (usage?.bindings.length) body = <Explain>Change the profile of each network that uses it in <Link className="underline" to="/networks">Networks</Link> before deleting it.</Explain>;
   else
     body = (
       <div className="space-y-2">
-        <Explain>No assignment uses this profile. Core checks again when you delete it.</Explain>
+        <Explain>No network uses this profile. Core checks again when you delete it.</Explain>
         <Button type="button" variant="outline" className="text-critical-foreground" onClick={() => setConfirming(true)} disabled={removal.busy}>
           <Trash2Icon /> Delete profile
         </Button>
@@ -89,9 +89,9 @@ function DeleteProfile({ profile, allowNext }: { profile: ProfileDef; allowNext:
         open={confirming}
         onOpenChange={setConfirming}
         title={`Delete the profile ${profile.name || id}?`}
-        effect="A device set up with this profile's DoH URL or DoT name is refused at that address afterwards; which devices use those is not known here. Its queries already in the query log stay until retention removes them."
-        consumers={{ state: "known", items: [] }}
-        none="No assignment uses it."
+        effect="Its groups and tags are deleted in UniFi on every edge, on an offline edge once it reconnects. A device set up with this profile's DoH URL or DoT name is refused at that address afterwards; which devices use those is not known here. Its queries already in the query log stay until retention removes them."
+        consumers={deletionConsumers(usage)}
+        none="No client or UniFi device has it as its own."
         confirmLabel="Delete profile"
         destructive
         onConfirm={() => {

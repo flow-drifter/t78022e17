@@ -6,6 +6,9 @@ import { inventoryKey } from "./search";
 
 export type Report = ClientView | DeviceView;
 
+/** A gateway, switch or access point rather than a client: only these have an adoption state. */
+export const isUniFiDevice = (d: Report): d is DeviceView => "adoption" in d;
+
 export function reportQuery(infrastructure: boolean, edge?: string) {
   return {
     queryKey: ["unifi", infrastructure ? "devices" : "clients", edge],

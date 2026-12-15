@@ -16,7 +16,7 @@ const alert: Alert = {
   details: { edge: "north", generation: "current", mac, groups: [{ id: "group-a", name: "Pupils", profile: "kids" }, { id: "group-b", name: "Printers", profile: null }] },
   edge: "north", feed_provider: null, feed: null, bundle: null, first_seen: seen, last_seen: seen, count: 1, state: "open", resolved_by_hand: false,
 };
-const op = { set_client_groups: { mac, add: [], remove: ["group-b"], if_no_record: true } };
+const op = { remove_member: { mac, group: "group-b" } };
 
 function open(writes: boolean, more: Route[] = []) {
   const read = { edge: "north", complete: true, observed_at: seen, read_id: "sample", received_at: seen, started_at: seen,

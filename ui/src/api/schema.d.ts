@@ -704,11 +704,11 @@ export type BackupInfo = {
  */
 export type BindingBody = {
     /**
-     * Networks only: an additional profile its clients may name, beside the network's own.
+     * An additional profile its clients may name, beside the network's own.
      */
     additional?: boolean;
     /**
-     * The edge that owns it; the object is of its controller.
+     * The edge that owns it; the network is of its controller.
      */
     edge: string;
     /**
@@ -720,9 +720,8 @@ export type BindingBody = {
      * in force. Absent for a new one, whose id core sets.
      */
     id?: string | null;
-    kind: BindingKind;
     /**
-     * The object's controller id (from `GET unifi/networks` or `groups`).
+     * The network's controller id (from `GET unifi/networks`).
      */
     object: string;
     profile: string;
@@ -744,11 +743,6 @@ export type BindingChanges = {
 };
 
 /**
- * What a binding maps.
- */
-export type BindingKind = 'network' | 'client_group' | 'device_tag';
-
-/**
  * Why a binding doesn't apply now, or `None` when it does.
  */
 export type BindingState = 'active' | 'no_snapshot' | 'object_missing' | 'profile_missing' | 'needs_network_profile' | 'controller_changed' | 'object_disabled';
@@ -758,7 +752,7 @@ export type BindingState = 'active' | 'no_snapshot' | 'object_missing' | 'profil
  */
 export type BindingView = {
     /**
-     * An additional profile a network's clients may name (networks only).
+     * An additional profile the network's clients may name.
      */
     additional: boolean;
     created_at: string;
@@ -767,13 +761,8 @@ export type BindingView = {
      */
     edge: string;
     id: string;
-    kind: BindingKind;
     /**
-     * The name says `Picket:Profile:<another profile>`: misleading, never acted on.
-     */
-    misleading_name: boolean;
-    /**
-     * The object's name in the edge's snapshot now.
+     * The network's name in the edge's snapshot now.
      */
     name?: string | null;
     /**
@@ -781,7 +770,7 @@ export type BindingView = {
      */
     name_at_bind: string;
     /**
-     * The object's controller id.
+     * The network's controller id.
      */
     object: string;
     profile: string;
@@ -1408,6 +1397,10 @@ export type ClientView = {
      */
     active?: boolean;
     /**
+     * The additional profiles it may name over DoH or DoT.
+     */
+    allowed: Array<string>;
+    /**
      * The edge whose controller reported it.
      */
     edge: string;
@@ -1448,6 +1441,11 @@ export type ClientView = {
     name?: string | null;
     network_id?: string | null;
     oui?: string | null;
+    /**
+     * Its profile: one, unless someone put it in several `Picket:Profile:` groups or tags in
+     * UniFi.
+     */
+    profiles: Array<string>;
     uplink?: Uplink;
     wired?: boolean;
 };
@@ -1999,6 +1997,10 @@ export type DeviceList = {
  */
 export type DeviceView = {
     adoption?: Adoption;
+    /**
+     * The additional profiles it may name over DoH or DoT.
+     */
+    allowed: Array<string>;
     connected?: boolean;
     /**
      * The edge whose controller reported it.
@@ -2025,9 +2027,10 @@ export type DeviceView = {
     model?: string;
     name?: string;
     /**
-     * The device tags it carries (ids).
+     * Its profile: one, unless someone put it in several `Picket:Profile:` groups or tags in
+     * UniFi.
      */
-    tags: Array<string>;
+    profiles: Array<string>;
     /**
      * The controller's type: `ugw`, `udm`, `usw`, `uap`, …
      */
@@ -4080,25 +4083,6 @@ export type GroupRef = {
 
 export type GroupStrategy = 'fastest' | 'failover';
 
-/**
- * A client group or a device tag.
- */
-export type GroupView = {
-    bindings: Array<BindingView>;
-    /**
-     * The edge whose controller reported it.
-     */
-    edge: string;
-    /**
-     * Controller generation that supplied the inventory row.
-     */
-    generation: string;
-    id: string;
-    kind: GroupKind;
-    members: Array<string>;
-    name: string;
-};
-
 export type HeavyQueue = {
     running?: QueueJob | null;
     /**
@@ -5859,10 +5843,6 @@ export type NamedVersion = {
 export type NamedView = {
     profiles: Array<string>;
     refusal?: string | null;
-    /**
-     * Why they are permitted (`named_network`, `named_group`, `named_tag`).
-     */
-    selected?: string | null;
 };
 
 /**
@@ -6056,6 +6036,13 @@ export type NotLoadedPart = {
 };
 
 /**
+ * What a client group or device tag of Picket's does for its members. Its whole meaning is its
+ * name, the prefix and a profile's exact id: `Picket:Profile:kids`. Picket makes both, of both
+ * kinds, for every profile on every controller, and owns the prefixes.
+ */
+export type ObjectRole = 'profile' | 'allow';
+
+/**
  * Profiles the device's records name in the range, by how the edge chose them.
  */
 export type Observed = {
@@ -6131,7 +6118,7 @@ export type OrdinaryView = {
      */
     refusal?: string | null;
     /**
-     * How it was chosen (`network_profile`, `group_profile`, `groups_include_network`,
+     * How it was chosen (`network_profile`, `group_profile`,
      * `device_tag`, `routed_network`).
      */
     selected?: string | null;
@@ -6948,6 +6935,32 @@ export type ProfileLookupScopes = {
 };
 
 /**
+ * A client or UniFi device in a profile's groups or tags.
+ */
+export type ProfileMember = {
+    edge: string;
+    /**
+     * `client_group`: a client; `device_tag`: a UniFi device.
+     */
+    kind: GroupKind;
+    mac: string;
+    name?: string | null;
+    role: ObjectRole;
+};
+
+/**
+ * Where one of a profile's groups or tags stands on an edge's controller.
+ */
+export type ProfileObject = {
+    edge: string;
+    kind: GroupKind;
+    role: ObjectRole;
+    state: ProfileObjectState;
+};
+
+export type ProfileObjectState = 'ready' | 'missing' | 'duplicated' | 'unsupported';
+
+/**
  * How the edge chose the record's profile (A-4's `selected`).
  */
 export type ProfileSelection = {
@@ -6965,12 +6978,23 @@ export type ProfileSelection = {
  * What a profile serves through UniFi: editing it changes every edge listed.
  */
 export type ProfileUsage = {
+    /**
+     * Its networks.
+     */
     bindings: Array<BindingView>;
     /**
-     * The edges whose bindings map to it.
+     * The edges where a network, client or device uses it.
      */
     edges: Array<string>;
+    /**
+     * The clients and UniFi devices in them: who loses it when it is deleted.
+     */
+    members: Array<ProfileMember>;
     name?: string | null;
+    /**
+     * Its groups and tags on each connected edge's controller.
+     */
+    objects: Array<ProfileObject>;
     profile: string;
 };
 
@@ -10164,7 +10188,7 @@ export type WriteBody = {
      * Controller generation that supplied the inventory row.
      */
     generation: string;
-    op: WriteOp;
+    op: WriteRequest;
 };
 
 /**
@@ -10176,27 +10200,64 @@ export type WriteOp = {
         name: string;
     };
 } | {
-    set_client_groups: {
-        add?: Array<string>;
+    set_profiles: {
         /**
-         * Make the change only while the controller has no saved or active record of the client
-         * (`client_known` otherwise): the removal of a membership left behind. It may name groups
-         * bound to no profile, and adds none.
+         * The profiles it may name besides.
          */
-        if_no_record?: boolean;
+        allowed?: Array<string>;
+        kind: GroupKind;
         mac: string;
-        remove?: Array<string>;
+        profile?: string | null;
     };
 } | {
-    set_device_tags: {
-        add?: Array<string>;
+    remove_member: {
+        group: string;
         mac: string;
-        remove?: Array<string>;
     };
 } | {
     create_group: {
         kind: GroupKind;
         name: string;
+    };
+} | {
+    merge_groups: {
+        from: string;
+        keep: string;
+        kind: GroupKind;
+        name: string;
+    };
+} | {
+    delete_group: {
+        id: string;
+        kind: GroupKind;
+        name: string;
+    };
+};
+
+/**
+ * What an operator asks of a controller.
+ */
+export type WriteRequest = {
+    rename_client: {
+        mac: string;
+        name: string;
+    };
+} | {
+    set_profiles: {
+        /**
+         * The additional profiles it may name over DoH or DoT.
+         */
+        allowed?: Array<string>;
+        mac: string;
+        /**
+         * Its profile; none leaves a client its network's, and refuses a UniFi device's plain DNS.
+         */
+        profile?: string | null;
+    };
+} | {
+    remove_member: {
+        group: string;
+        mac: string;
     };
 };
 
@@ -10402,7 +10463,7 @@ export type ListAlertsData = {
         /**
          * An alert kind.
          */
-        kind?: 'dnssec_bogus' | 'upstream_disagrees' | 'category_answered' | 'category_blocked' | 'broad_allow' | 'upstream_invalid_spike' | 'edge_key_mismatch' | 'feed_rules_dropped' | 'feed_redirect_added' | 'ui_auth_failures' | 'edge_offline' | 'edge_update_failed' | 'edge_activation_failed' | 'recovery_unavailable' | 'edge_listener_rejected' | 'edge_listener_failed' | 'edge_upstream_down' | 'edge_spool_evicting' | 'edge_memory_low' | 'edge_fw_set_full' | 'edge_fw_repairs' | 'edge_fw_drift' | 'edge_helper_unreachable' | 'edge_ssd_unavailable' | 'edge_diag_off_ssd' | 'edge_spool_off_ssd' | 'edge_cold_unchecked' | 'edge_crash_loop' | 'edge_panic' | 'edge_redirect_missing' | 'edge_unifi_conflict' | 'edge_fw_layout_unknown' | 'edge_fw_catch_all' | 'edge_helper_disabled' | 'edge_page_file_refetched' | 'edge_tls_version_refused' | 'edge_firmware_unsupported' | 'edge_firmware_check_failed' | 'edge_secrets_unavailable' | 'edge_oom_killed' | 'edge_unifi_assignment' | 'edge_unifi_nat' | 'edge_unifi_controller' | 'edge_unifi_assignment_conflict' | 'unifi_read_failed' | 'unifi_snapshot_stale' | 'unifi_snapshot_expired' | 'unifi_member_without_client' | 'edge_proxy_unreachable' | 'edge_external_health_failed' | 'edge_external_health_repaired' | 'proxy_unreachable' | 'release_invalid' | 'feed_provider_down' | 'feed_down' | 'feed_stale' | 'feed_added' | 'sqs_queue_down' | 'feed_provider_listing_incomplete' | 'feed_limit_reached' | 'feed_held' | 'feed_rebuilt' | 'bundle_build_failed' | 'bundle_over_budget' | 'bundle_cold_share' | 'broad_block' | 'allow_override' | 'bundle_guardrail' | 'safety_finding' | 'lookup_provider_down' | 'lookup_self_test_failed' | 'dnssec_unavailable' | 'lanca_listener_other_root' | 'trust_store_certificate_expiring' | 'trust_store_certificate_expired' | 'attribution_mismatch' | 'attribution_unavailable' | 'wire_mismatch' | 'transition_false_block' | 'transition_false_allow' | 'core_disk_low' | 'alert_evidence_full';
+        kind?: 'dnssec_bogus' | 'upstream_disagrees' | 'category_answered' | 'category_blocked' | 'broad_allow' | 'upstream_invalid_spike' | 'edge_key_mismatch' | 'feed_rules_dropped' | 'feed_redirect_added' | 'ui_auth_failures' | 'edge_offline' | 'edge_update_failed' | 'edge_activation_failed' | 'recovery_unavailable' | 'edge_listener_rejected' | 'edge_listener_failed' | 'edge_upstream_down' | 'edge_spool_evicting' | 'edge_memory_low' | 'edge_fw_set_full' | 'edge_fw_repairs' | 'edge_fw_drift' | 'edge_helper_unreachable' | 'edge_ssd_unavailable' | 'edge_diag_off_ssd' | 'edge_spool_off_ssd' | 'edge_cold_unchecked' | 'edge_crash_loop' | 'edge_panic' | 'edge_redirect_missing' | 'edge_unifi_conflict' | 'edge_fw_layout_unknown' | 'edge_fw_catch_all' | 'edge_helper_disabled' | 'edge_page_file_refetched' | 'edge_tls_version_refused' | 'edge_firmware_unsupported' | 'edge_firmware_check_failed' | 'edge_secrets_unavailable' | 'edge_oom_killed' | 'edge_unifi_assignment' | 'edge_unifi_nat' | 'edge_unifi_controller' | 'edge_unifi_assignment_conflict' | 'unifi_read_failed' | 'unifi_snapshot_stale' | 'unifi_snapshot_expired' | 'unifi_profile_object' | 'unifi_member_without_client' | 'edge_proxy_unreachable' | 'edge_external_health_failed' | 'edge_external_health_repaired' | 'proxy_unreachable' | 'release_invalid' | 'feed_provider_down' | 'feed_down' | 'feed_stale' | 'feed_added' | 'sqs_queue_down' | 'feed_provider_listing_incomplete' | 'feed_limit_reached' | 'feed_held' | 'feed_rebuilt' | 'bundle_build_failed' | 'bundle_over_budget' | 'bundle_cold_share' | 'broad_block' | 'allow_override' | 'bundle_guardrail' | 'safety_finding' | 'lookup_provider_down' | 'lookup_self_test_failed' | 'dnssec_unavailable' | 'lanca_listener_other_root' | 'trust_store_certificate_expiring' | 'trust_store_certificate_expired' | 'attribution_mismatch' | 'attribution_unavailable' | 'wire_mismatch' | 'transition_false_block' | 'transition_false_allow' | 'core_disk_low' | 'alert_evidence_full';
         /**
          * Items per page (default 100, 1 to 500; else 400).
          */
@@ -18135,7 +18196,7 @@ export type SaveUnifiBindingsErrors = {
      */
     409: Error;
     /**
-     * `invalid`: an unknown edge, profile or binding id, `additional` on a group or tag, an `id` of another object's binding or given twice, or changes of no edge or several. Nothing changed.
+     * `invalid`: an unknown edge, profile or binding id, an `id` of another network's binding or given twice, or changes of no edge or several. Nothing changed.
      */
     422: Error;
     /**
@@ -18339,37 +18400,6 @@ export type ListUnifiDevicesResponses = {
 };
 
 export type ListUnifiDevicesResponse = ListUnifiDevicesResponses[keyof ListUnifiDevicesResponses];
-
-export type ListUnifiGroupsData = {
-    body?: never;
-    path?: never;
-    query?: {
-        edge?: string;
-    };
-    url: '/api/ui/v1/unifi/groups';
-};
-
-export type ListUnifiGroupsErrors = {
-    /**
-     * No current session, by `error.code`: `unauthenticated`: the request carried no session cookie. `session_expired`: its cookie names no current session (signed out, idle or lifetime expiry, a password change, a restart). Neither answer sets a cookie: a `session_expired` may answer a request sent before a sign-in or a password change gave the browser a new one, so only signing out (`DELETE session`) clears it. Sign in again (`POST session`).
-     */
-    401: Error;
-    /**
-     * Error
-     */
-    default: Error;
-};
-
-export type ListUnifiGroupsError = ListUnifiGroupsErrors[keyof ListUnifiGroupsErrors];
-
-export type ListUnifiGroupsResponses = {
-    /**
-     * Success
-     */
-    200: Array<GroupView>;
-};
-
-export type ListUnifiGroupsResponse = ListUnifiGroupsResponses[keyof ListUnifiGroupsResponses];
 
 export type GetUnifiIconData = {
     body?: never;
@@ -18758,11 +18788,11 @@ export type CreateUnifiWriteErrors = {
      */
     401: Error;
     /**
-     * `no_controller`, `controller_changed` (reload the inventory), `multi_site_unsupported` (the latest read lists more than one site), `read_only` (no complete read found a key that may write), `stale_read` (no recent complete read), `no_snapshot` (none within its maximum age), `unsupported` (the controller lacks client groups or device tags), `not_mapped` (a group or tag bound to no profile), `membership_changed` (with if_no_record: the last complete read has a record of the client, or a group no longer lists it), `exists` (a group or tag of that name: bind it explicitly), `too_many_writes`, `changed` (the controller changed meanwhile). Nothing changed. `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again.
+     * `no_controller`, `controller_changed` (reload the inventory), `multi_site_unsupported` (the latest read lists more than one site), `read_only` (no complete read found a key that may write), `stale_read` (no recent complete read), `no_snapshot` (none within its maximum age), `unsupported` (the controller lacks client groups or device tags), `not_ready` (Picket hasn't made the profile's group or tag yet), `membership_changed` (the last complete read has a record of the client to remove, or the group no longer lists it), `too_many_writes`, `changed` (the controller changed meanwhile). Nothing changed. `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again.
      */
     409: Error;
     /**
-     * `invalid`: an unknown edge, client, device, group, tag or profile, or a malformed op. Nothing changed.
+     * `invalid`: an unknown edge, client, device or profile, or a malformed op. Nothing changed.
      */
     422: Error;
     /**
@@ -19450,7 +19480,6 @@ export interface components {
     BackupInfo: BackupInfo;
     BindingBody: BindingBody;
     BindingChanges: BindingChanges;
-    BindingKind: BindingKind;
     BindingState: BindingState;
     BindingView: BindingView;
     BlockResponse: BlockResponse;
@@ -19618,7 +19647,6 @@ export interface components {
     GroupKind: GroupKind;
     GroupRef: GroupRef;
     GroupStrategy: GroupStrategy;
-    GroupView: GroupView;
     HeavyQueue: HeavyQueue;
     HelloInfo: HelloInfo;
     HistoryEntry: HistoryEntry;
@@ -19724,6 +19752,7 @@ export interface components {
     NetworkView: NetworkView;
     Next: Next;
     NotLoadedPart: NotLoadedPart;
+    ObjectRole: ObjectRole;
     Observed: Observed;
     OnFull: OnFull;
     Operation: Operation;
@@ -19776,6 +19805,9 @@ export interface components {
     ProfileDraft: ProfileDraft;
     ProfileFirewall: ProfileFirewall;
     ProfileLookupScopes: ProfileLookupScopes;
+    ProfileMember: ProfileMember;
+    ProfileObject: ProfileObject;
+    ProfileObjectState: ProfileObjectState;
     ProfileSelection: ProfileSelection;
     ProfileUsage: ProfileUsage;
     Protection: Protection;
@@ -19946,6 +19978,7 @@ export interface components {
     WriteActivation: WriteActivation;
     WriteBody: WriteBody;
     WriteOp: WriteOp;
+    WriteRequest: WriteRequest;
     WriteView: WriteView;
     WriteViewState: WriteViewState;
     ZoneFallback: ZoneFallback;
@@ -20144,7 +20177,6 @@ export interface operations {
   getUnifiController: { method: "GET"; data: GetUnifiControllerData; response: GetUnifiControllerResponse };
   putUnifiController: { method: "PUT"; data: PutUnifiControllerData; response: PutUnifiControllerResponse };
   listUnifiDevices: { method: "GET"; data: ListUnifiDevicesData; response: ListUnifiDevicesResponse };
-  listUnifiGroups: { method: "GET"; data: ListUnifiGroupsData; response: ListUnifiGroupsResponse };
   getUnifiIcon: { method: "GET"; data: GetUnifiIconData; response: GetUnifiIconResponse };
   listKnownDevices: { method: "GET"; data: ListKnownDevicesData; response: ListKnownDevicesResponse };
   listUnifiNetworkPolicies: { method: "GET"; data: ListUnifiNetworkPoliciesData; response: ListUnifiNetworkPoliciesResponse };
