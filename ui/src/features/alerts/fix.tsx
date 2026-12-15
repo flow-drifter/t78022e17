@@ -71,7 +71,7 @@ const disk = (a: Alert): Fix => ({ how: "Check the disk on the edge's device: th
 const memory = (a: Alert): Fix => ({ how: "Give Picket's data a smaller memory budget on this edge, or have its profiles use fewer or smaller bundles.", places: [edge(a, "Change its memory budget", "settings"), { label: "Open bundles", to: "/bundles" }] });
 const listenerFix = (a: Alert, d: Details): Fix => ({ how: "Check the listener's address and port, and that nothing else on the edge's device uses them.", places: [listener(text(d.listener) ?? text(d.key)), edge(a, "Open the edge")] });
 const externalHealth = (a: Alert): Fix => ({ how: "Look at the check on the edge's device. What it reported is below, as core recorded it.", places: [edge(a, "Open the edge"), edgeLog(a)] });
-const controller = (a: Alert): Fix => ({ how: "Check the controller's address, certificate and API key.", places: [edge(a, "Open its controller settings", "unifi")] });
+const controller = (a: Alert): Fix => ({ how: "Check the controller's address and certificate, and that its API key is an admin's: one that can only read is refused.", places: [edge(a, "Open its controller settings", "unifi")] });
 const certificate = (_: Alert, d: Details): Fix => ({ how: "Put the certificate's replacement in the trust store and take the old one out.", places: [trustStore(d)] });
 /** A disagreement between two parts of Picket: no setting corrects it. */
 const picketFault = (a: Alert): Fix => ({
@@ -159,7 +159,7 @@ const FIX: Record<string, (a: Alert, d: Details) => Fix> = {
   edge_unifi_assignment: trafficRefusal,
   edge_unifi_conflict: trafficRefusal,
   edge_unifi_nat: (a) => ({ how: "Correct the rule conflicts the networks show, in UniFi.", places: [networks(a), edge(a, "Open its UniFi tab", "unifi")] }),
-  edge_unifi_assignment_conflict: (a) => ({ how: "Leave the device in one mapped group or tag only, or map them to the same profile.", places: [networks(a), DEVICES] }),
+  edge_unifi_assignment_conflict: (a) => ({ how: "Leave the device in one mapped group or tag only, or map them to the same profile.", places: [networks(a), { label: "Open client devices", to: "/client-devices", search: { edge: a.edge ?? undefined } }] }),
   edge_gateway_destination: (a) => ({ how: "Check the gateway's connections and firewall in UniFi.", places: [unifiDevices(a), edge(a, "Open its UniFi tab", "unifi")] }),
   edge_unifi_controller: controller,
   unifi_read_failed: controller,
