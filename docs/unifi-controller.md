@@ -122,6 +122,13 @@ temporary permissions. A restart during the download cannot restore the
 superseded assignment. Check connectivity to Core and the applied revision
 on the affected edge before creating a new temporary permission.
 
+Core can also hold an edge's new configuration back, for example when its lists
+need more memory than the edge may use. If you then assign a profile the edge
+doesn't have yet, all assignment changes on that edge wait, including ones that
+take access away. **Networks** names the missing profile, the reason and how long
+the edge can follow its previous assignments. After that the changes apply, and
+clients of the missing profile lose DNS until the edge has it.
+
 ## Movement and inventory refreshes
 
 An edge can request another inventory read when it learns a
