@@ -24,15 +24,15 @@ case "$tool:$platform" in
         url="https://github.com/rust-cross/cargo-zigbuild/releases/download/v$version/cargo-zigbuild-x86_64-unknown-linux-musl.tar.xz"
         ;;
     cargo-nextest:Linux-x86_64)
-        version=0.9.152
+        version=0.9.154
         requested=${CARGO_NEXTEST_VERSION:-$version}
-        checksum=521c5f790ed07ee69d0a88403d9d86a8c8ab27977f12fc73f22aa4e7e14a0f71
+        checksum=20e8811cceb5e48aadaec635b5f8429933d358ab701891f2eebb31a8e1c080a1
         url="https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-$version/cargo-nextest-$version-x86_64-unknown-linux-musl.tar.gz"
         ;;
     cargo-nextest:Linux-aarch64)
-        version=0.9.152
+        version=0.9.154
         requested=${CARGO_NEXTEST_VERSION:-$version}
-        checksum=f168dbfe9c9c3a4b247cf10d9c260f3dac90a1373f5c4b1bfd3b0b8ac8d77095
+        checksum=175cfa276c1a5f13e26ea45ff75fed7e97e22b38d06bcd1dd0645d9c420c6358
         url="https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-$version/cargo-nextest-$version-aarch64-unknown-linux-musl.tar.gz"
         ;;
     cargo-llvm-cov:Linux-x86_64)
