@@ -130,7 +130,7 @@ function providerStatus(s: DemoState, l: Lists, p: FeedProviderDef, now: number)
     listing: lists ? { files: l.listing[p.id ?? ""]?.length ?? 0, whole: true } : null,
     listing_incomplete: false,
     paused_until: null,
-    sqs: p.trigger?.kind === "sqs" ? { queue: p.trigger.queue, last_nudge_at: iso(now - 47 * MIN), last_nudge_message: "8c1f2a64-0b7e-4d53-9c1a-5e0f7b2d6a91", queue_status: queueStatus(p.trigger.queue, l.providers, now) } : null,
+    sqs: p.trigger?.kind === "sqs" ? { queue: p.trigger.queue, last_nudge_at: iso(s.startedAt - 47 * MIN), last_nudge_message: "8c1f2a64-0b7e-4d53-9c1a-5e0f7b2d6a91", queue_status: queueStatus(s, p.trigger.queue, l.providers, now) } : null,
   };
 }
 
@@ -331,7 +331,7 @@ export function lists(s: DemoState, method: string, path: string, seg: string[],
     const connection = connections(seg);
     if (connection) return connection;
     if (seg[0] === "sqs-queues" && seg[2] === "status" && seg.length === 3) {
-      const status = queueStatus(seg[1], l.providers, now);
+      const status = queueStatus(s, seg[1], l.providers, now);
       return status ? ok(status) : notFound("SQS queue");
     }
     if (path === "/feed-status") {

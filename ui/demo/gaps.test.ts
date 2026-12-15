@@ -130,12 +130,13 @@ describe("the diagnostic lines", () => {
 describe("the SQS queues", () => {
   it("are read while a provider that is on subscribes, and hold their secrets in use", () => {
     const { request } = demo();
-    const status = (id: string) => request<Schemas["QueueStatus"]>("GET", `/sqs-queues/${id}/status`).body;
+    const status = (id: string, after = 0) => request<Schemas["QueueStatus"]>("GET", `/sqs-queues/${id}/status`, undefined, after).body;
     expect(status("lists")).toMatchObject({ subscribers: ["partner-threats"], polled: true });
     expect(status("staging")).toMatchObject({ subscribers: [], polled: false, received: 0 });
     const provider = request<object>("GET", "/feed-providers/partner-threats").body;
     expect(request("PUT", "/feed-providers/partner-threats", { ...provider, enabled: false }).status).toBe(200);
     expect(status("lists")).toMatchObject({ subscribers: ["partner-threats"], polled: false, received: 214 });
+    expect(status("lists", 3_600_000).last_receive_at).toBe(status("lists").last_receive_at);
     expect(request("DELETE", "/secrets/sqs_lists_secret_key").status).toBe(409);
   });
 });

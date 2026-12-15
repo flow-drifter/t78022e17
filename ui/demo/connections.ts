@@ -2,7 +2,7 @@
 // seeded and read only: the demo refuses a change to them, like any write it doesn't simulate.
 import type { components } from "../src/api/schema";
 import type { FeedProviderDef } from "../src/api/types";
-import { iso } from "./seed";
+import { iso, type DemoState } from "./seed";
 
 type Schemas = components["schemas"];
 
@@ -65,7 +65,7 @@ export function connections(seg: string[]): { status: number; body: unknown } | 
 }
 
 /** `GET sqs-queues/{id}/status`: core reads a queue while a provider that is on subscribes to it. */
-export function queueStatus(id: string, providers: FeedProviderDef[], now: number): Schemas["QueueStatus"] | null {
+export function queueStatus(s: DemoState, id: string, providers: FeedProviderDef[], now: number): Schemas["QueueStatus"] | null {
   const queue = SQS_QUEUES.find((q) => q.id === id);
   if (!queue) return null;
   const subscribers = providers.filter((p) => p.trigger?.kind === "sqs" && p.trigger.queue === id);
@@ -77,8 +77,9 @@ export function queueStatus(id: string, providers: FeedProviderDef[], now: numbe
     polled,
     alert: false,
     ...(RECEIVED[id] ?? { received: 0, matched: 0, unmatched: 0, unreadable: 0, last_unreadable: null }),
-    last_receive_at: id in RECEIVED ? iso(now - 12_000) : null,
-    last_message_at: id in RECEIVED ? iso(now - 47 * MIN) : null,
+    // Moves on only while core reads the queue.
+    last_receive_at: id in RECEIVED ? iso(polled ? now - 12_000 : s.startedAt) : null,
+    last_message_at: id in RECEIVED ? iso(s.startedAt - 47 * MIN) : null,
     last_error: null,
     last_error_at: null,
     receive_failing_since: null,
