@@ -8,7 +8,7 @@ import { client, unwrap } from "@/api/http";
 import type { SeenDevice } from "@/api/types";
 import { formatCompact } from "@/lib/format";
 import { DeviceLink } from "./link";
-import { DeviceMacs, deviceLabel, sourceAddressOf } from "./mac";
+import { DeviceMacs, deviceLabel } from "./mac";
 
 /** The devices the edges saw in the retained query log. */
 export function useSeenDevices(enabled = true) {
@@ -22,7 +22,7 @@ const columns: Column<SeenDevice>[] = [
     priority: "primary",
     sort: (a, b) => deviceLabel(a).localeCompare(deviceLabel(b)),
     cell: (dev) => (
-      <DeviceLink id={dev.id} address={sourceAddressOf(dev.key)} className="font-medium hover:underline">
+      <DeviceLink id={dev.id} address={dev.addresses[0]} className="font-medium hover:underline">
         <SafeText>{deviceLabel(dev)}</SafeText>
       </DeviceLink>
     ),

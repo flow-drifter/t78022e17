@@ -22,12 +22,16 @@ function core(extra: Route[] = []) {
 
 describe("seen devices", () => {
   it("lists each device with its MACs and addresses, and opens its page", async () => {
-    core();
+    const seen = W5["/devices"] as { items: Rec[] };
+    const unlisted = { ...seen.items[0]!, key: "02:00:00:00:00:77", id: null, mac: "02:00:00:00:00:77", macs: ["02:00:00:00:00:77"], addresses: ["192.0.2.77"] };
+    core([{ method: "GET", path: "/devices", body: { ...seen, items: [...seen.items, unlisted] } }]);
     renderApp("/devices");
     const table = await screen.findByRole("table", { name: "Seen devices" }, T);
     // A source with no MAC has no page: its name opens the queries from its address.
     const address = within(table).getByRole("link", { name: "192.0.2.11" });
     expect(address).toHaveAttribute("href", "/queries?source=192.0.2.11");
+    // One whose MAC no controller lists has none either.
+    expect(within(table).getByRole("link", { name: "02:00:00:00:00:77" })).toHaveAttribute("href", "/queries?source=192.0.2.77");
     const link = within(table).getByRole("link", { name: "02:aa:bb:cc:dd:02" });
     expect(link).toHaveAttribute("href", "/devices/c-02");
     await userEvent.setup().click(link);

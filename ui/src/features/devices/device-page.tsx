@@ -120,7 +120,7 @@ export function DevicePage() {
           </Empty>
         )}
         {read.isPending && <LoadingState rows={6} />}
-        {device === undefined && read.error && <ErrorState error={read.error} onRetry={() => void read.refetch()} />}
+        {read.error && <ErrorState error={read.error} onRetry={() => void read.refetch()} />}
       </div>
     );
   const edge = device.edge ?? undefined;
