@@ -58,6 +58,36 @@ function GroupHeading({ edge, count, noun }: Readonly<{ edge: string; count: num
 
 type Item = Pick<Entry, "key" | "edge" | "name"> & { render: () => Entry };
 
+function NameCell({ row, open }: Readonly<{ row: Entry; open: (key: string) => void }>) {
+  return <div className="flex items-center gap-3">
+    <span className="flex size-7 shrink-0 items-center justify-center rounded-lg border bg-info-surface text-info-foreground sm:size-9 [&_svg]:size-4 sm:[&_svg]:size-5">{row.icon}</span>
+    <div className="min-w-0">
+      <button type="button" className="text-left font-semibold underline underline-offset-2" onClick={(e) => { e.stopPropagation(); open(row.key); }}>
+        <SafeText>{row.name}</SafeText>
+      </button>
+      <div className="text-caption text-muted-foreground">{row.detail}</div>
+    </div>
+  </div>;
+}
+
+function ProfileCell({ row }: Readonly<{ row: Entry }>) {
+  const names = useProfileNames();
+  return <>
+    <ProfilePill id={row.profile} name={row.profile ? undefined : row.fallback} />
+    {!!row.more?.length && <div className="mt-0.5 text-caption text-muted-foreground">+ <SafeText>{row.more.map(id => names.get(id) || id).join(", ")}</SafeText> via DoH / DoT</div>}
+    {row.warning && <div className="text-caption text-attention-foreground">{row.warning}</div>}
+  </>;
+}
+
+/** The columns of an `AssignmentList`; `entry` builds (once) a row whose building was deferred. */
+function assignmentColumns(noun: string, column: string, entry: (item: Entry | Item) => Entry, open: (key: string) => void): Column<Entry | Item>[] {
+  return [
+    { id: "name", header: noun, priority: "primary", sort: (a, b) => a.name.localeCompare(b.name), cell: (item) => <NameCell row={entry(item)} open={open} /> },
+    { id: "profile", header: "Profile", priority: "status", className: "sm:w-1/4", cell: (item) => <ProfileCell row={entry(item)} /> },
+    { id: "source", header: column, priority: "detail", className: "sm:w-1/4", cell: (item) => entry(item).source },
+  ];
+}
+
 /**
  * A UniFi page's objects in the shared table, under a heading per edge: each object's profile,
  * and `column` (why it has it, or what else it controls). `entries` may defer building a row
@@ -67,7 +97,6 @@ export function AssignmentList({ label, noun, column, entries, open, empty, more
   label: string; noun: string; column: string; entries: (Entry | Item)[]; open: (key: string) => void; empty: ReactNode;
   more?: { limit: number; onMore: () => void };
 }>) {
-  const names = useProfileNames();
   const built = new Map<string, Entry>();
   const entry = (item: Entry | Item) => {
     if (!("render" in item)) return item;
@@ -75,37 +104,8 @@ export function AssignmentList({ label, noun, column, entries, open, empty, more
     built.set(item.key, done);
     return done;
   };
-  const columns: Column<Entry | Item>[] = [
-    {
-      id: "name", header: noun, priority: "primary", sort: (a, b) => a.name.localeCompare(b.name),
-      cell: (item) => {
-        const row = entry(item);
-        return <div className="flex items-center gap-3">
-          <span className="flex size-7 shrink-0 items-center justify-center rounded-lg border bg-info-surface text-info-foreground sm:size-9 [&_svg]:size-4 sm:[&_svg]:size-5">{row.icon}</span>
-          <div className="min-w-0">
-            <button type="button" className="text-left font-semibold underline underline-offset-2" onClick={(e) => { e.stopPropagation(); open(row.key); }}>
-              <SafeText>{row.name}</SafeText>
-            </button>
-            <div className="text-caption text-muted-foreground">{row.detail}</div>
-          </div>
-        </div>;
-      },
-    },
-    {
-      id: "profile", header: "Profile", priority: "status", className: "sm:w-1/4",
-      cell: (item) => {
-        const row = entry(item);
-        return <>
-          <ProfilePill id={row.profile} name={row.profile ? undefined : row.fallback} />
-          {!!row.more?.length && <div className="mt-0.5 text-caption text-muted-foreground">+ <SafeText>{row.more.map(id => names.get(id) || id).join(", ")}</SafeText> via DoH / DoT</div>}
-          {row.warning && <div className="text-caption text-attention-foreground">{row.warning}</div>}
-        </>;
-      },
-    },
-    { id: "source", header: column, priority: "detail", className: "sm:w-1/4", cell: (item) => entry(item).source },
-  ];
   return <Panel>
-    <CollectionTable label={label} columns={columns} rows={[...entries]} empty={empty}
+    <CollectionTable label={label} columns={assignmentColumns(noun, column, entry, open)} rows={[...entries]} empty={empty}
       rowKey={(item) => item.key} rowLabel={(item) => item.name} onRowClick={(item) => open(item.key)}
       group={{ key: (item) => item.edge, heading: (edge, rows) => <GroupHeading edge={edge} count={rows.length} noun={noun} /> }}
       more={more && { limit: more.limit, hasMore: entries.length > more.limit, loading: false, onMore: more.onMore, label: "Load more" }} />

@@ -86,6 +86,29 @@ const CELL_BELOW: Record<Breakpoint, string> = { sm: "sm:hidden", md: "md:hidden
 const ROW_BELOW: Record<Breakpoint, string> = { sm: "sm:hidden", md: "md:hidden", lg: "lg:hidden", xl: "xl:hidden", more: "" };
 
 /**
+ * The rows to show, in order: `ordered` (the sorted rows) grouped by `groupOf` with groups in the
+ * order they first appear in `rows`, then cut to `limit`; and the runs of shown rows that share a
+ * group (one run of all of them without groups).
+ */
+function arrange<R>(rows: R[], ordered: R[], groupOf?: (row: R) => string, limit?: number) {
+  const groups = new Map<string, R[]>();
+  if (groupOf) {
+    for (const r of rows) groups.set(groupOf(r), []);
+    for (const r of ordered) groups.get(groupOf(r))?.push(r);
+  }
+  const arranged = groupOf ? [...groups.values()].flat() : ordered;
+  const sorted = limit === undefined ? arranged : arranged.slice(0, limit);
+  const segments: { key?: string; rows: R[] }[] = [];
+  for (const r of sorted) {
+    const key = groupOf?.(r);
+    const last = segments.at(-1);
+    if (last && last.key === key) last.rows.push(r);
+    else segments.push({ key, rows: [r] });
+  }
+  return { groups, sorted, segments };
+}
+
+/**
  * The table every collection uses (DESIGN §6.12). One table in the document at every width: the
  * identifying column, the status column and the row's action are always visible; lower-priority
  * columns fold into a per-row disclosure below their breakpoint, so nothing scrolls sideways at
@@ -158,20 +181,7 @@ export function CollectionTable<R>({
 
   if (rows.length === 0 && empty) return <>{empty}</>;
 
-  const groups = new Map<string, R[]>();
-  if (group) {
-    for (const r of rows) groups.set(group.key(r), []);
-    for (const r of ordered) groups.get(group.key(r))?.push(r);
-  }
-  const arranged = group ? [...groups.values()].flat() : ordered;
-  const sorted = more?.limit === undefined ? arranged : arranged.slice(0, more.limit);
-  const segments: { key?: string; rows: R[] }[] = [];
-  for (const r of sorted) {
-    const key = group?.key(r);
-    const last = segments.at(-1);
-    if (last && (!group || last.key === key)) last.rows.push(r);
-    else segments.push({ key, rows: [r] });
-  }
+  const { groups, sorted, segments } = arrange(rows, ordered, group?.key, more?.limit);
   const selectable = selection ? sorted.filter((r) => !selection.disabled?.(r)) : [];
   const allSelected = selection !== undefined && selectable.length > 0 && selectable.every((r) => selection.selected.has(rowKey(r)));
   const someSelected = selection !== undefined && selection.selected.size > 0;
