@@ -449,7 +449,7 @@ function DeleteEdgeConfirm({ edge, open, onOpenChange, listeners, assigned, onCo
       title={`Delete the edge ${edge.name || (edge.id ?? "")}?`}
       effect={[
         "Core forgets its key, so the machine can no longer connect or receive changes. Core removes it from every assigned listener.",
-        "The running edge refuses DNS once its assignment expires.",
+        "The running edge refuses DNS once its assignment expires. Check Networks for outstanding redirect cleanup before stopping the edge.",
         edge.unifi?.networks?.some((p) => p.redirect === "manage")
           ? "Managed redirects can still send DNS to this edge. Turn them off and verify removal in UniFi first."
           : "",
