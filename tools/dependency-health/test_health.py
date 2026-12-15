@@ -6,12 +6,16 @@ import os
 import subprocess
 from tempfile import NamedTemporaryFile
 import unittest
-from datetime import date
+from datetime import date, datetime, timedelta, timezone
 from unittest.mock import patch
 
 import check
 import report
 import upstream
+
+
+def days_ago(days):
+    return (datetime.now(timezone.utc) - timedelta(days=days)).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 class HealthTests(unittest.TestCase):
@@ -98,7 +102,7 @@ source = "registry"
         self.assertEqual(report.inventory("package-lock.json", json.dumps({"packages": packages})),
                          {("actual", "2"): "MIT"})
 
-    @patch("upstream.fetch", return_value={"Version": "v1.2.3"})
+    @patch("upstream.fetch", return_value={"Version": "v1.2.3", "Time": days_ago(9)})
     @patch("upstream.GO")
     def test_go_inventory_and_weekly_check_use_the_same_requirements(self, go, fetch):
         go.read_text.return_value = """
@@ -113,7 +117,7 @@ exclude (
         expected = {("example.org/lib", "v1.0.0"), ("github.com/org/pkg", "v1.2.3")}
         self.assertEqual(set(report.inventory("go.mod", go.read_text())), expected)
         repos = {}
-        self.assertEqual(list(upstream.go_packages(repos)), ["Go example.org/lib v1.0.0, latest v1.2.3"])
+        self.assertEqual(list(upstream.go_packages(repos)), ["Go example.org/lib update: v1.0.0 -> v1.2.3"])
         self.assertEqual(repos, {"example.org/lib": None, "github.com/org/pkg": "github.com/org/pkg"})
         self.assertEqual(fetch.call_count, 2)
 
@@ -130,13 +134,84 @@ exclude (
 
     def test_security_release_between_current_and_latest(self):
         releases = [
-            {"version": "v27.1.0", "security": True},
-            {"version": "v26.16.0", "security": False},
-            {"version": "v26.15.0", "security": True},
+            {"version": "v27.1.0", "security": True, "date": days_ago(9)[:10]},
+            {"version": "v26.16.0", "security": False, "date": days_ago(9)[:10]},
+            {"version": "v26.15.0", "security": True, "date": days_ago(9)[:10]},
             {"version": "v0.1.0-alpha"},
         ]
         self.assertIn("security", next(upstream.node_status("26.13.1", releases)))
         self.assertEqual(list(upstream.node_status("26.16.0", releases)), [])
+
+    def test_only_node_security_releases_skip_the_minimum_age(self):
+        today = days_ago(0)[:10]
+        security = {"version": "v26.15.0", "security": True, "date": today}
+        routine = {"version": "v26.16.0", "security": False, "date": today}
+        self.assertEqual(list(upstream.node_status("26.13.1", [routine, security])),
+                         ["Node security release available on pinned major: 26.13.1 -> v26.15.0"])
+        self.assertEqual(list(upstream.node_status("26.15.0", [routine, security])), [])
+
+    def test_newest_release_past_the_minimum_age(self):
+        published = {"1.10.0": days_ago(1), "1.9.0": days_ago(4), "1.8.0": days_ago(9), "2.0.0-rc.1": days_ago(9)}
+        self.assertEqual(upstream.newest_aged("1.7.0", published, published.__getitem__), "1.9.0")
+        self.assertIsNone(upstream.newest_aged("1.9.0", published, published.__getitem__))
+        # The final release updates a pre-release pin, but a build suffix alone is no update.
+        self.assertEqual(upstream.newest_aged("1.9.0-rc.1", published, published.__getitem__), "1.9.0")
+        self.assertIsNone(upstream.newest_aged("1.9.0+build.1", published, published.__getitem__))
+        # A source with only a day may mean its last minute.
+        self.assertFalse(upstream.aged(days_ago(3)[:10]))
+        self.assertTrue(upstream.aged(days_ago(4)[:10]))
+        with self.assertRaises(KeyError):
+            upstream.newest_aged("1.0.0", ["1.1.0"], {}.__getitem__)
+
+    @patch("upstream.github")
+    def test_tool_release_tags(self, github):
+        def release(tag, days, **flags):
+            return {"tag_name": tag, "published_at": days_ago(days), "draft": False, "prerelease": False, **flags}
+
+        latest = release("tool-0.9.154", 1)
+        github.side_effect = [latest, [
+            release("runner-9.0.0", 9), latest, release("tool-0.9.153", 9),
+            release("tool-0.9.155", 9, prerelease=True), release("tool-0.9.152", 30)]]
+        self.assertEqual(upstream.github_update("tool", "0.9.152", "org/tool"), "0.9.153")
+        github.side_effect = [latest]
+        self.assertIsNone(upstream.github_update("tool", "0.9.154", "org/tool"))
+        github.side_effect = [release("release-0.9.155", 9)]
+        with self.assertRaisesRegex(ValueError, "Unexpected tool release: release-0.9.155"):
+            upstream.github_update("tool", "0.9.152", "org/tool")
+
+    def test_yanked_crate_is_not_an_update(self):
+        versions = [{"num": "1.2.0", "created_at": days_ago(9), "yanked": True},
+                    {"num": "1.1.0", "created_at": days_ago(9), "yanked": False}]
+        self.assertEqual(upstream.crate_update("1.0.0", {"versions": versions}), "1.1.0")
+
+    @patch("upstream.fetch")
+    def test_npm_update_stays_on_the_latest_channel(self, fetch):
+        self.assertIsNone(upstream.npm_update("pkg", "1.0.0", "1.0.0"))
+        fetch.assert_not_called()
+        fetch.return_value = {
+            "versions": {"1.0.0": {}, "1.1.0": {}, "1.2.0": {"deprecated": "broken"}, "1.3.0": {}, "2.0.0": {}},
+            "time": {"1.1.0": days_ago(9), "1.2.0": days_ago(9), "1.3.0": days_ago(1), "2.0.0": days_ago(9)},
+        }
+        self.assertEqual(upstream.npm_update("pkg", "1.0.0", "1.3.0"), "1.1.0")
+
+    @patch("upstream.download")
+    @patch("upstream.fetch")
+    def test_go_module_falls_back_to_an_older_tag(self, fetch, download):
+        times = {"@latest": {"Version": "v1.2.0", "Time": days_ago(1)}, "v1.2.0.info": {"Time": days_ago(1)},
+                 "v1.1.0.info": {"Time": days_ago(9)}}
+        fetch.side_effect = lambda url: times[url.rsplit("/", 1)[1]]
+        download.return_value = b"v1.2.0\nv1.0.0\nv1.1.0\n"
+        self.assertEqual(upstream.go_update("example.org/lib", "v1.0.0"), "v1.1.0")
+        download.return_value = b""
+        self.assertIsNone(upstream.go_update("example.org/untagged", "v0.0.0-20260101000000-abcdef123456"))
+
+    @patch("upstream.fetch")
+    def test_go_commit_pins(self, fetch):
+        fetch.return_value = {"Version": "v1.2.3", "Time": days_ago(9)}
+        self.assertIsNone(upstream.go_update("example.org/lib", "v1.2.4-0.20260101000000-abcdef123456"))
+        newer = "v0.0.0-20260201000000-abcdef123456"
+        fetch.return_value = {"Version": newer, "Time": days_ago(9)}
+        self.assertEqual(upstream.go_update("example.org/untagged", "v0.0.0-20260101000000-abcdef123456"), newer)
 
     def test_group_failure_and_staleness(self):
         def run(name, result, when="2026-12-10"):

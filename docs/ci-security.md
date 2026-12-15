@@ -229,6 +229,10 @@ The separate `dependency-health.yml` workflow checks the whole inventory on a sc
   For mapped GitHub projects it checks archival, recent pushes and phrases in the default
   README indicating maintenance has ended. Review unmapped projects and upstream issues
   manually. A quiet project or a version difference alone is no reason to replace a package.
+- **Minimum age:** both scans report a new version only after 3 full days (UTC), like Dependabot's
+  `cooldown`, because the pinned checksums come from the release itself. If the latest version is
+  newer than that, they report the newest one that is old enough. Node security releases are
+  reported immediately. Packages added in a pull request have no minimum age.
 
 On scheduled findings or a failed scan a separate job with no checkout opens or refreshes
 one bot-owned issue per cadence. If a scan fails without confirming a new Node security
