@@ -92,6 +92,7 @@ export function NotListed({ edge, title, children }: Readonly<{ edge: string; ti
   const status = useControllerStatus();
   const owner = status.data?.edges.find(e => e.edge === edge);
   return <>
+    {status.error && <p role="alert">Cannot verify controller status. {errorMessage(status.error)}</p>}
     {owner?.last_read?.error && <p role="alert">The last controller read failed: <SafeText>{owner.last_read.error.detail ?? owner.last_read.error.code}</SafeText></p>}
     {owner && owner.site.freshness !== "fresh" && <p className="text-attention-foreground">Inventory {owner.site.freshness}</p>}
     <Empty title={title}>{children}</Empty>
