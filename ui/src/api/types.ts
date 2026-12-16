@@ -50,6 +50,7 @@ export type ProxyDef = S["ProxyDef"];
 export type SqsQueueDef = S["SqsQueueDef"];
 /** An SQS queue's subscribers, counts, errors and alert. */
 export type QueueStatus = S["QueueStatus"];
+export type OverrideCounts = S["OverrideCounts"];
 export type ProfileDef = S["ProfileDef"];
 export type ProviderCheckView = S["ProviderCheckView"];
 export type ProviderFile = S["ProviderFile"];

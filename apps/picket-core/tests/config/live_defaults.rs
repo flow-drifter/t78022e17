@@ -823,3 +823,61 @@ async fn a_groups_route_has_provenance_and_survives_a_preset_the_release_cant_bu
     assert_eq!(g.proxy.as_deref(), Some("relay"), "the last route, never direct");
     assert_eq!(g.upstreams.len(), 2, "its last members");
 }
+
+/// `GET override-counts` counts the settings an admin overrides: a module setting or an object a
+/// kind replaces whole once, an explicit `null` like any value, and neither a `dns` provider's own
+/// upstream group nor what an object inherits.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn override_counts_count_the_settings_each_object_overrides() {
+    let c = common::start_core(Some(json!({"web": {"tls": "off"}}))).await;
+    let (_, v) = get(&c, "/override-counts").await;
+    let none = json!({"edges": {}, "feed_providers": {}, "feeds": {}, "lookup_providers": {},
+        "profiles": {}, "upstream_groups": {}, "upstreams": {}});
+    assert_eq!(v, none, "the system's own objects override nothing");
+    quad9_group(&c, "q9", "dot").await;
+    let lookup = |config: Value| json!({"id": "lp", "name": "Lp", "module": "dns", "preset": {"id": "quad9", "params": {}}, "config": config});
+    ok(
+        &c,
+        Method::POST,
+        "/lookup-providers",
+        lookup(json!({"servers": {"group": "q9"}})),
+    )
+    .await;
+    assert_eq!(get(&c, "/override-counts").await.1, none);
+    ok(
+        &c,
+        Method::PUT,
+        "/lookup-providers/lp",
+        lookup(json!({"servers": {"group": "q9"}, "self_test": {"name": "a.example", "cron": "0 3 * * *"}, "qtype": "A"})),
+    )
+    .await;
+    ok(
+        &c,
+        Method::POST,
+        "/upstreams",
+        json!({"id": "ecs", "name": "Ecs", "preset": {"id": "quad9", "params": {}}, "ip": "9.9.9.11", "tls_host": "dns11.quad9.net"}),
+    )
+    .await;
+    ok(
+        &c,
+        Method::PUT,
+        "/upstream-groups/cloudflare",
+        json!({"id": "cloudflare", "name": "Cloudflare", "preset": {"id": "cloudflare", "params": {}}, "exclude": ["dot-v6a"], "proxy": null}),
+    )
+    .await;
+    ok(
+        &c,
+        Method::POST,
+        "/profiles",
+        json!({"id": "kids", "name": "Kids", "block": ["block-common"], "ttl": {"min": 5, "max": 60},
+            "temporary_allows": {"self_service": true, "max_active": 5}}),
+    )
+    .await;
+    let (_, v) = get(&c, "/override-counts").await;
+    let mut want = none;
+    want["lookup_providers"] = json!({"lp": 2});
+    want["upstreams"] = json!({"ecs": 2});
+    want["upstream_groups"] = json!({"cloudflare": 1});
+    want["profiles"] = json!({"kids": 3});
+    assert_eq!(v, want);
+}

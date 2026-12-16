@@ -168,7 +168,7 @@ export function ProtectionFields({ api }: { api: ProfileFormApi }) {
         warning={blocksNothing ? "With no block bundle and no lookup asked before answering, this profile blocks nothing." : null}
       >
         <Field
-          label={<span className="sr-only">Block bundles</span>}
+          label="Block bundles" labelHidden
           help="Checked in this order after the allow bundles. The first that blocks or rewrites a name decides the reply, so the order matters only for names several bundles match."
           {...api.field("block")}
         >
@@ -200,7 +200,7 @@ export function ProtectionFields({ api }: { api: ProfileFormApi }) {
         warning={coverage}
       >
         <Field
-          label={<span className="sr-only">Bundles on trial</span>}
+          label="Bundles on trial" labelHidden
           help="A trial counts from when it starts; it does not look back. A bundle here is never sent to an edge for this profile."
           {...api.field("trial_bundles")}
           after={
@@ -265,7 +265,7 @@ export function ProtectionFields({ api }: { api: ProfileFormApi }) {
       </FormSection>
 
       <FormSection title="Allow bundles" description="Names in these bundles are answered even when a block bundle lists them." errors={api.errorsIn("allow")}>
-        <Field label={<span className="sr-only">Allow bundles</span>} help="Checked before the block bundles. Any of them that matches a name allows it, so their order changes no reply." {...api.field("allow")}>
+        <Field label="Allow bundles" labelHidden help="Checked before the block bundles. Any of them that matches a name allows it, so their order changes no reply." {...api.field("allow")}>
           {(control) => (
             <OrderedIdList
               {...control}
@@ -290,7 +290,7 @@ export function ProtectionFields({ api }: { api: ProfileFormApi }) {
         description="A lookup provider is asked about a name while the device waits, or afterwards. Asked before answering it can block; asked after answering it can only raise an alert."
         errors={api.errorsIn("lookups")}
       >
-        <Field label={<span className="sr-only">Lookup providers</span>} help="Asked in this order. Each row says when it is asked, whether that can change a reply, and which names it is asked about." {...api.field("lookup_providers")}>
+        <Field label="Lookup providers" labelHidden help="Asked in this order. Each row says when it is asked, whether that can change a reply, and which names it is asked about." {...api.field("lookup_providers")}>
           {(control) => (
             <OrderedIdList
               {...control}

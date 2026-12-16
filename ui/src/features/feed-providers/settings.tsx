@@ -10,9 +10,8 @@ import { FormSection } from "@/components/patterns/form";
 import { Explain } from "@/components/patterns/page";
 import { IdSelect } from "@/components/patterns/select";
 import { RichText } from "@/components/patterns/text";
-import { ProvenanceAside, liveClass, liveState } from "@/components/patterns/setting-field";
+import { SettingBlock } from "@/components/patterns/setting-field";
 import { humanize } from "@/lib/format";
-import { cn } from "@/lib/utils";
 import { at, isPlain, keysOf, under } from "@/features/lists/inherit";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -186,7 +185,7 @@ export function ModuleConfigForm({
   );
 }
 
-/** A module setting's or a trigger's value in words, for what Reset brings back. */
+/** A module setting's or a trigger's value in words, for what Inherit brings back. */
 export function valueWords(v: unknown): string {
   if (typeof v === "string") return v || "empty";
   if (typeof v === "number" || typeof v === "boolean") return String(v);
@@ -207,27 +206,16 @@ function triggerWords(t: Record<string, unknown>): string {
   return `dynamic${min}`;
 }
 
-/**
- * A setting with where its value comes from (#70): From preset …, Default, or Set here with a
- * Reset that says what it brings back. Set here, it is marked with an accent bar; an inherited one
- * reads muted, and any edit makes it an override.
- */
-export function OriginNote({ api, path, name, required, children }: Readonly<{ api: ProviderForm; path: string; name: string; /** The module needs it: without a value from a preset, there is nothing to reset it to. */ required?: boolean; children: React.ReactNode }>) {
+/** A setting with where its value comes from (#70) and Inherit; any edit makes an inherited one an override. */
+export function OriginNote({ api, path, name, required, children }: Readonly<{ api: ProviderForm; path: string; name: string; /** The module needs it: without a value from a preset, there is nothing to inherit. */ required?: boolean; children: React.ReactNode }>) {
   const prov = api.prov(path, valueWords);
   if (!prov || !api.inheritance) return <>{children}</>;
-  const resettable = !required || at(api.inheritance.view?.inherited, path) !== undefined;
+  const inherits = !required || at(api.inheritance.view?.inherited, path) !== undefined;
   const inside = api.inheritance.overrides.filter((p) => under(p, path) && p !== path).map((p) => humanize(keysOf(p.slice(path.length + 1)).join(" ")).toLowerCase());
-  const state = liveState(true, prov);
   return (
-    <div className={cn("space-y-1", liveClass(state))} data-live={state} data-path={path}>
+    <SettingBlock label={name} path={path} provenance={prov} onReset={inherits ? () => api.reset(path) : undefined} inside={inside} without="The module's own default applies.">
       {children}
-      <p className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-caption text-muted-foreground" data-slot="origin" data-path={path}>
-        <ProvenanceAside label={name} provenance={prov} onReset={resettable ? () => api.reset(path) : undefined} live />
-        {prov.source === "override" && inside.length > 0 && <span>({inside.join(", ")})</span>}
-        {prov.source === "override" && resettable && prov.inherited === undefined && <span>Without it, the module&apos;s own default applies.</span>}
-        {prov.source === "override" && prov.inherited !== undefined && prov.inherited.length > 40 && <span>{`${prov.inheritedFrom ?? "The default"} would be ${prov.inherited}.`}</span>}
-      </p>
-    </div>
+    </SettingBlock>
   );
 }
 

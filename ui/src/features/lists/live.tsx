@@ -8,6 +8,7 @@ import { useQuery } from "@tanstack/react-query";
 import { ArrowRightIcon } from "lucide-react";
 import { Field } from "@/components/patterns/field";
 import { IdSelect } from "@/components/patterns/select";
+import { CompareOverrides, overriddenOf, type Overridden } from "@/components/patterns/overrides";
 import { Panel } from "@/components/patterns/page";
 import { SchemaForm } from "@/components/schema-form/schema-form";
 import { Button } from "@/components/ui/button";
@@ -48,7 +49,7 @@ export function PresetName({ title, id, className }: { title: string; id?: strin
 function layerChip(l: ResolvedLayer, own: string, set: number, preset: (l: ResolvedLayer) => React.ReactNode) {
   if (l.layer === "defaults") return "Picket's defaults";
   if (l.layer === "preset") return preset(l);
-  return set === 0 ? `${own} (nothing set here)` : `${own} (${set} set here)`;
+  return set === 0 ? `${own} (nothing overridden)` : `${own} (${set} overridden)`;
 }
 
 /**
@@ -78,7 +79,8 @@ export function InheritsPanel({
   view,
   own,
   what,
-  setLabels,
+  items,
+  onInherit,
   preset,
   problem,
   children,
@@ -89,8 +91,10 @@ export function InheritsPanel({
   own: string;
   /** The object in a sentence: "group". */
   what: string;
-  /** The settings set here, by label. */
-  setLabels: string[];
+  /** The settings it overrides. */
+  items: Overridden[];
+  /** Takes these overrides out of the draft, in one change. */
+  onInherit: (keys: string[]) => void;
   preset?: (l: ResolvedLayer) => React.ReactNode;
   /** Why the preset it names is not applied. */
   problem?: React.ReactNode;
@@ -99,15 +103,18 @@ export function InheritsPanel({
   return (
     <Panel
       title="Inherits from"
-      description={`Core works out what this ${what} runs with from these layers, a later one winning where it sets a value. A Picket release that changes a default or the preset changes every setting the ${what} inherits, with no save here; a setting set here keeps its value.`}
+      description={`A later layer wins where it sets a value. What this ${what} inherits follows Picket's releases with no save here; what it overrides stays as it is.`}
     >
       <div className="space-y-2">
-        <InheritsChain chain={view.chain} own={own} set={setLabels.length} preset={preset} />
+        <InheritsChain chain={view.chain} own={own} set={items.length} preset={preset} />
         <p className="text-small text-muted-foreground" data-slot="set-here">
-          {setLabels.length === 0 ? "Nothing is set here: every setting is inherited." : `Set here: ${setLabels.join(", ")}.`}
+          {items.length === 0 ? "Nothing is overridden: every setting is inherited." : `Overridden: ${items.map((i) => i.label).join(", ")}.`}
         </p>
         {problem}
-        {children && <div className="flex flex-wrap items-center gap-2 pt-1">{children}</div>}
+        <div className="flex flex-wrap items-center gap-2 pt-1">
+          <CompareOverrides what={what} items={items} onInherit={onInherit} />
+          {children}
+        </div>
       </div>
     </Panel>
   );
@@ -285,7 +292,7 @@ function ChangeList({ changes, empty }: { changes: ReturnType<typeof changesOf>;
       {changes.map((c) => (
         <li key={c.path}>
           <span className="font-medium">{c.label}</span>: {c.from} → {c.to}
-          {c.kept && <span className="text-muted-foreground"> (set here: it keeps its own value)</span>}
+          {c.kept && <span className="text-muted-foreground"> (overridden: it keeps its own value)</span>}
         </li>
       ))}
     </ul>
@@ -436,7 +443,7 @@ export function RemovePresetDialog({
           <DialogDescription>
             {description ?? (
               <>
-                {title} stops being inherited from the save on. Where nothing is set here, Picket&apos;s defaults apply instead, and a later release&apos;s change to the preset no longer reaches it.
+                {title} stops being inherited from the save on. Where nothing is overridden, Picket&apos;s defaults apply instead, and a later release&apos;s change to the preset no longer reaches it.
               </>
             )}
           </DialogDescription>
@@ -468,45 +475,49 @@ export function presetOfView(view: Pick<ResolvedView, "chain"> | undefined): { t
 /** A form's fields with live defaults, each set here (in `own`) or inherited (from `view`). */
 export interface LiveFields<K extends string> {
   isSet: (k: K) => boolean;
-  /** What the field inherits now (Reset brings it back). */
+  /** What the field inherits now (Inherit brings it back). */
   inherited: (k: K) => unknown;
   origin: (k: K) => Origin;
   /** The value in effect: set here, else inherited. */
   value: (k: K) => unknown;
   /** Sets the field here: an override, even when it equals what is inherited. */
   set: (k: K, v: unknown) => void;
-  /** Takes the field's override out: it inherits again. */
-  reset: (k: K) => void;
-  /** Where the value comes from, for a `SettingField`; `say` words what Reset brings back. */
+  /** Takes the fields' overrides out: they inherit again. */
+  reset: (...k: K[]) => void;
+  /** Where the value comes from, for a `SettingField`; `say` words what Inherit brings back. */
   prov: (k: K, say: (v: unknown) => string) => Provenance;
   /** Where these fields' values come from, in words for a section's head. */
   tally: (keys: readonly K[]) => string | undefined;
+  /** These fields that are overridden, for the comparison. */
+  overridden: (fields: readonly { key: K; label: string; say: (v: unknown) => string }[]) => Overridden[];
 }
 
 /**
  * The fields of a form that keeps an entity's overrides as they are (`own`: only what is set
  * here, as typed) over what it inherits (#12): an upstream's endpoint, a group's strategy. A field
- * not in `own` shows what core's view says it inherits, and Reset takes a field out of `own`.
+ * not in `own` shows what core's view says it inherits, and Inherit takes a field out of `own`.
  */
 export function liveFields<K extends string>({ own, onChange, view, layers }: { own: Partial<Record<K, unknown>>; onChange: (own: Partial<Record<K, unknown>>) => void; view: ResolvedView | undefined; layers: Layers }): LiveFields<K> {
   const isSet = (k: K) => Object.hasOwn(own, k);
   const inherited = (k: K) => at(view?.inherited, k);
   const origin = (k: K) => originOf(view, k, layers.presetGives);
-  return {
+  const fields: LiveFields<K> = {
     isSet,
     inherited,
     origin,
     value: (k) => (isSet(k) ? own[k] : inherited(k)),
     set: (k, v) => onChange({ ...own, [k]: v }),
-    reset: (k) => onChange(Object.fromEntries(Object.entries(own).filter(([x]) => x !== k)) as Partial<Record<K, unknown>>),
+    reset: (...ks) => onChange(Object.fromEntries(Object.entries(own).filter(([x]) => !ks.includes(x as K))) as Partial<Record<K, unknown>>),
     prov: (k, say) => {
       const o = origin(k);
       if (isSet(k)) {
         const back = inherited(k);
-        return { source: "override", inherited: back === undefined ? undefined : say(back), inheritedFrom: o.source === "preset" ? `The preset ${o.preset}` : undefined };
+        return { source: "override", inherited: back === undefined ? undefined : say(back), preset: o.source === "preset" ? o.preset : undefined };
       }
       return o.source === "preset" ? { source: "preset", preset: o.preset, id: o.id } : { source: "default" };
     },
     tally: (keys) => tallyWords(tallyOf(keys, (p) => isSet(p as K), (p) => origin(p as K))) || undefined,
+    overridden: (list) => overriddenOf(list.map(({ key, label, say }) => ({ key, label, now: say(fields.value(key)), provenance: fields.prov(key, say) }))),
   };
+  return fields;
 }

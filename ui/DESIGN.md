@@ -263,7 +263,7 @@ a tone (neutral, attention, critical, ok, observing) only adds an icon and a bor
 badges wraps; it is read by screen readers as "Format: Adblock". No label syntax is asked of
 users.
 
-### 6.3 Fields, effective value, provenance, reset (`patterns/field.tsx`, `patterns/setting-field.tsx`)
+### 6.3 Fields, effective value, provenance, inheriting (`patterns/field.tsx`, `patterns/setting-field.tsx`)
 
 A `Field` is a label, help that is always visible, the control, and its error. The control is a
 function of the props the field hands it (`id`, `aria-describedby`, `aria-invalid`,
@@ -271,19 +271,28 @@ function of the props the field hands it (`id`, `aria-describedby`, `aria-invali
 help and error with the control and never with a wrapper. "(required)" stands beside the label,
 not in it. `SettingField` is a `Field` with provenance.
 
-Every setting shows the value in effect and where it comes from: **Set here**, **From preset
-_name_**, **Default**, or **Managed by Picket**. Never "Not set". When "Set here", the inherited
-value is shown beneath ("Default would be 300 s", "The preset Quad9 would be …") with **Reset**.
+In a form section a field is a row: its name with the value's source under it on the left, its help
+and control on the right, so a section's names and sources read down one column. Where the section
+is narrow (a phone, a dialog) the two stack. A field that is all of its section keeps its label
+for a screen reader only (`labelHidden`) and takes the section's width.
+
+Every setting shows the value in effect and, under its name, where it comes from: **Overridden**,
+**Inherited from** preset _name_, **Picket default**, or **Managed by Picket**. Never "Not set". An
+overridden one has **Inherit** under its control, with the value that comes back and its source
+("Answer anyway, Picket default"). A list of choices marks the one that would be inherited
+("Security (preset)"). An object that stores its defaults as a copy (a listener, a bundle's
+sizing: `copied`) does not follow a later default, so it says **Changed** or **Default**, with **Use the
+default**.
 Saving unrelated edits never turns an inherited value into an override: an object that stores its
 intent is sent its overrides only. Effective values that depend on runtime context say so instead
 of showing a schema default. A collapsed form section lists the consequential settings inside it
-that are set here (or differ from the default, below), and any warning or validation error inside
+that are overridden (or differ from the default, below), and any warning or validation error inside
 it, so a section explains behaviour without being opened.
 
 A block of settings that may be off (an optional object in a module's schema, such as a `dns`
 provider's Self test) is switched like every on/off setting: the app's Switch, named by the
 block's label and saying "On: with the settings below" or "Off", the block's fields shown while on.
-Off stores null, which over a preset's block is a value set here, with its provenance and Reset
+Off stores null, which over a preset's block is an override, with its source and Inherit
 for the whole block. A choice of a few values is `Choice` (radio rows, as a protocol or a
 strategy), a preset's two-value parameter included.
 
@@ -297,40 +306,44 @@ form reads the entity's `/resolved` view and shows `effective`; it keeps what is
 the values (the leaves of `stored` outside the managed fields; lists, scalars, `null` and a value of
 another type are leaves, and so is an object a kind declares one: a feed provider's `trigger`, a
 feed's `modes.dns`). An edit sets the leaves it changed and nothing else; inside a declared leaf, the
-whole of it, and Reset there brings all of it back. **Reset** removes
+whole of it, and Inherit there brings all of it back. **Inherit** removes
 what is set at the path and inside it and puts back the inherited value; a save sends the managed
 fields and what is set here as a sparse object, `null` included as a value. "Save mine over it"
 merges the stored intents path by path, and a save checks that the stored intent is still the one
 the draft started from. Intents are compared strictly (`sameJson`): an explicit `null` is a value
 set here, never the same as a key left out.
 
-How it looks, everywhere live defaults show (`SettingField live`, `ProvenanceAside`, `Choice
-aside`, `FormSection tally`):
+How it looks, the same on every page whose settings inherit, Settings included:
 
-- **Every inheritable field is editable.** An inherited value shows in its control in a muted
-  style with a small "From preset Quad9 (`quad9`)" or "Default" tag (`data-live="inherited"`).
-  Typing or choosing a value makes it an override at once; there is no unlock step.
-- **Overrides stand out**: an accent bar at the field's left (`data-live="override"`), normal
-  text, a "Set here" tag, and a Reset that says what it brings back ("Reset to 853 from the preset
-  Quad9"; a value too long for a button is said under the control instead).
-- **Each section's head says where its values come from**, open or closed: "2 set here · 3 from
+- **Every inheritable field is editable.** An inherited value shows muted in its control
+  (`data-live="inherited"`). Typing or choosing a value overrides it at once; there is no unlock step.
+- **Overrides stand out**: a bar at the section's edge beside the row (`data-live="override"`),
+  "Overridden" under the name, and Inherit under the control.
+- **Each section's head says where its values come from**, open or closed: "2 overridden · 3 from
   preset · 1 default".
-- **"Inherits from"** shows the chain — Picket's defaults → Preset: Quad9 (`quad9`) → this group
-  (2 set here) — with what is set here, why a named preset is not applied (`preset_problem`), and
-  the preset's actions: **Change preset…** (the presets with their parameters, previewed through
-  core's draft endpoint before anything is saved, listing each inherited value that changes and
-  which ones are set here and keep their value) and **Remove preset** (confirming what stops being
-  inherited, from core's view of the draft without it, and, for a group, that its members go).
-  Both change the draft; the save sends the reference. A new entity chooses its preset in a
-  "Start from" section instead.
+- **"Inherits from"** (`InheritsPanel`) shows the chain — Picket's defaults → Preset: Quad9
+  (`quad9`) → this group (2 overridden) — with what is overridden, why a named preset is not applied
+  (`preset_problem`), and **Compare overrides** (`patterns/overrides.tsx`): each override beside what
+  it would inherit, with Inherit for one or all of them, as one change of the draft. Where a kind
+  has presets, also **Change preset…** (the presets with their parameters, previewed through core's
+  draft endpoint before anything is saved, listing each inherited value that changes and which ones
+  are overridden and keep their value) and **Remove preset** (confirming what stops being inherited,
+  from core's view of the draft without it, and, for a group, that its members go). Both change the
+  draft; the save sends the reference. A new entity chooses its preset in a "Start from" section
+  instead.
+- **The save bar says what a save does to the overrides**: "Unsaved changes · 1 new override · 2
+  back to inherited".
+- **Lists say how many settings each object overrides** (core's `GET override-counts`). What is the
+  object's own choice is no override: a `dns` provider's upstream group, a group's own upstreams and
+  the members it leaves out.
 - A preset is always named **"Preset: _title_ (`id`)"**, never "Inherits from _title_" (next to an
   object of the same name that read as one object inheriting from another), and the name links to
   the preset's entry in the **preset picker** (`features/presets/preset-link.tsx`).
 
 Lookup providers: a new provider names its preset by reference only; `POST
 /lookup-modules/{module}/resolve` with `{preset}` says what it inherits, and the draft follows it
-under the paths set here. A module setting shows where its value comes from under it. **Reset the
-connection to the preset** saves the intent without the module settings at once, keeping the
+under the paths set here. A module setting shows where its value comes from under it. **Inherit
+the whole connection** saves the intent without the module settings at once, keeping the
 upstream group a `dns` provider names. A `dns` provider's servers are an upstream group and only
 that (`servers_group_only`): one required group picker, no server list and no transport (it
 follows the group's members). Its "New upstream group" starts on the group preset of the same
@@ -341,25 +354,25 @@ shows the chain (Picket's defaults → Preset: OISD big (`oisd-big`) → this pr
 preset…** (the feed presets of its module, previewed through `POST
 download-modules/{module}/resolve`) and **Remove preset**, which keeps what the preset gave, set
 here, so the provider goes on reading the same files on the same schedule. Each module setting and
-the trigger show their source under them, with Reset; the trigger is one value (`FEED_PROVIDER_LAYERS.leaves`).
+the trigger show their source under them, with Inherit; the trigger is one value (`FEED_PROVIDER_LAYERS.leaves`).
 `files` and `exclude` are the provider's own: a preset's were copied once, at its install, and the
 feeds a `files` entry adds take its settings as their own. A new provider asks core what a provider of
 the chosen module inherits, and choosing another module puts its defaults in place of the old
 module's settings.
 
 Feeds (`features/feeds/feed-page.tsx`, `new-feed.tsx`, `settings.tsx`, `rule-handling.tsx`; #70): the parsing settings and update
-gates show "Default" or "Set here" by core's view (`GET feeds/{id}/resolved`), with Reset; the
+gates show their source by core's view (`GET feeds/{id}/resolved`), with Inherit; the
 three keep-or-drop choices are no longer compared with their defaults. The format is the feed's own;
 a format chosen in the draft is resolved through `POST feed-drafts/resolve` (a plain list's names
 match exactly unless set otherwise), and a `domains_as` set here goes when the format is no longer
-`plain`. A rule type's mode and its expiry are one setting with one source and one Reset; a mode
+`plain`. A rule type's mode and its expiry are one setting with one source and one Inherit; a mode
 that does not keep adding drops the expiry. A new manual list sends only what is set on it, and a
 `files` entry's feed settings leave an option "not set" out rather than sending `null`. The Review
 tab's Turn off and Delete change a feed's or a provider's own fields from its stored intent.
 
 Upstreams (`features/upstreams/upstream-page.tsx`): a standalone upstream may name an upstream
 preset (a service's address by slot, over DoT or DoH); protocol, address, port, TLS name, path,
-operator and block page addresses each show their source with Reset; the name stays the
+operator and block page addresses each show their source with Inherit; the name stays the
 upstream's own. A group's member (`owner`, `<group>--<slot>`) is read-only: a banner says it is a
 member of the group, built from its preset, and how to leave it out; there is no Save or Delete.
 The Upstreams list badges members "From group _X_" after the admin's own upstreams.
@@ -367,7 +380,7 @@ The Upstreams list badges members "From group _X_" after the admin's own upstrea
 Upstream groups (`features/upstreams/group-page.tsx`): a group may name a group preset. The
 preset's members are read-only rows (slot, address, protocol, TLS name, a link to the member),
 each with **Leave out / Include** (`exclude`); the group's own upstreams are a separate ordered
-list (the stored `upstreams`); strategy and the cache setting show their source with Reset. The
+list (the stored `upstreams`); strategy and the cache setting show their source with Inherit. The
 group picker lists each group by name and id, with its member count, transport and preset badge;
 **New upstream group** starts from a preset choice (the group presets, or "Start empty"), its
 parameters, a name and id, and a preview of the members core will build. The API gives a group's
@@ -389,17 +402,17 @@ feed preset's provider and feeds. Core is asked for them only when Details opens
 
 Profiles and edge settings (#71) keep their own forms: `$overrides` in the form's values holds the
 paths set here (`features/profiles/model.ts`, `features/edges/settings.tsx`), a change sets its
-path, Reset takes it out and writes back what core says is inherited, and a save sends the
+path, Inherit takes it out and writes back what core says is inherited, and a save sends the
 managed fields and those paths only.
 
 **Elsewhere, until A-11 covers the kind** (`lib/provenance.ts`: listeners, bundle sizing). The other kinds store a default
 the same way as a value typed in and core does not say which fields the admin set.
 `schemaProvenance(component, path, value)` therefore answers only what the document can tell:
-**Default** when the value equals the default the OpenAPI document states, **Set here** when it
-differs, with the default in words for "Default would be". Reset writes that default back; it is
+**Default** when the value equals the default the OpenAPI document states, **Changed** when it
+differs, with the default in words. **Use the default** writes that default back; it is
 offered only where core would accept the result. What this cannot tell is a value typed in that
 happens to equal the default (shown as Default), and a default that changes with a core upgrade
-(the stored value stays and turns into "Set here"). A field gets no provenance where a default is
+(the stored value stays and turns into "Changed"). A field gets no provenance where a default is
 not a setting: a name, a reference to another object (a profile's upstream), or a list core
 resolves (lookup providers for alerts). The **managed** and **preset** sources of these kinds are
 an object's own rules and stay with its feature until A-10 serves them
@@ -935,7 +948,7 @@ provenance or a metric chart; they are covered by `patterns.test.tsx` and their 
 is the Lists and System areas. They may change with that first use, through the lead.
 
 `SettingField` with provenance and `FormSection` are in use since the Protect area
-(`features/profiles/`): a profile's settings show Default or Set here with Reset, the DNSSEC
+(`features/profiles/`): a profile's settings show their source with Inherit, the DNSSEC
 validator's fixed settings as Managed by Picket with the reason, and its advanced sections
 collapse with their summary. Two parts written there are candidates for `patterns/` once a
 second area needs them: `CopyValue` (`features/profiles/copy.tsx`, a value with a named copy
@@ -954,7 +967,7 @@ core's issues, a newer saved value, a save checked against the entity its draft 
 (`useFormState`'s `source`), a problem no control on the page holds said by its field's name
 and not as a link (`unshown`, read from which controls the document has), and an optional
 `save` override for a write that core asks to confirm); `Setting` and `SettingsSection` (a setting written as data: label, help, control
-with its unit, provenance, Reset, and whether it applies); `NameIdFields` (the id follows the
+with its unit, source, Inherit, and whether it applies); `NameIdFields` (the id follows the
 name until it is typed; a refused id stays at the field); `EditFrame` (one form above an
 object's tabs, the tabs marked while it holds changes, counting text a control holds that is
 not a value yet); `DeleteObject`; `AddToBundleDialog` (one or several feeds, one bundle save);
@@ -1049,7 +1062,7 @@ keeps `useWindowState` for the old pages that still import it).
 - **Settings** is one draft across its form tabs. A tab's label says "· changed" or "· 2 problems"
   as text; above the save bar a list names the changed settings by tab and what of them takes
   effect only after a restart. A save sends the changed **stored keys** only, each whole (the
-  cross-check, the resolver and the map of alert delays are one key each); Reset sends a key as
+  cross-check, the resolver and the map of alert delays are one key each); Inherit sends a key as
   `null`, and a value typed in that equals the default is sent as typed. A change that can cut
   this browser off (`web.*`) is confirmed first. The page's own checks keep core's bounds
   (settings.rs `validate`; `model.test.ts` holds them), so a value core stores never blocks a
@@ -1109,7 +1122,7 @@ keeps `useWindowState` for the old pages that still import it).
   list taking the room left. Password and Backup and restore sit after a divider in the
   tab row and outside the save bar. At phone width the tabs are one row that scrolls.
 - **Delay before alerting** (Settings → Alerts) offers a typed duration for the kinds that honour
-  one, with the default and Reset; see API-NEEDS A-9 for how the kinds are known today.
+  one, with the default and Inherit; see API-NEEDS A-9 for how the kinds are known today.
 - **Backup and restore**: "Export configuration" says what an export leaves out. "Restore
   configuration (replaces the current one)" reads the chosen file in the browser and lists, before
   anything is sent, what is replaced, removed and kept compared with what core has now; it is

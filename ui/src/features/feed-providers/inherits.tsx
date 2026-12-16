@@ -12,6 +12,7 @@ import type { ModuleInfo, ResolvedView } from "@/api/types";
 import { humanize } from "@/lib/format";
 import type { SchemaRoot } from "@/lib/schema";
 import { keysOf, leafPaths, presetRefOf, presetTitle, sameJson, under } from "@/features/lists/inherit";
+import { moduleSettingOf, overriddenIn } from "@/features/lists/settings";
 import { ChangePresetDialog, InheritsPanel, RemovePresetDialog, presetOfView, presetText, type PresetField } from "@/features/lists/live";
 import { presetLayerLink } from "@/features/presets/preset-link";
 import { resolveProviderDraft, useModulePresets } from "./data";
@@ -48,8 +49,8 @@ export function keptOnRemove(source: ResolvedView, broken: ResolvedView | null, 
 /** What a draft's preset choice makes the provider inherit from, in words. */
 export function presetNote(preset: unknown): string {
   return preset
-    ? "Saving makes the provider inherit from this preset: its source and when it is checked follow the preset wherever nothing is set here. Its files stay as they are."
-    : "Without a preset, the source and schedule it gave are no longer inherited: where nothing is set here, Picket's and the module's own defaults apply.";
+    ? "Saving makes the provider inherit from this preset: its source and when it is checked follow the preset wherever nothing is overridden. Its files stay as they are."
+    : "Without a preset, the source and schedule it gave are no longer inherited: where nothing is overridden, Picket's and the module's own defaults apply.";
 }
 
 export function ProviderInherits({ view, source, api, module }: Readonly<{ view: ResolvedView; /** What the draft inherits now (another preset's view while one is chosen). */ source: ResolvedView; api: ProviderForm; module: ModuleInfo | undefined }>) {
@@ -76,7 +77,7 @@ export function ProviderInherits({ view, source, api, module }: Readonly<{ view:
   // nothing can be kept from it yet.
   const pending = changed && draftPreset !== null && source === view;
   return (
-    <InheritsPanel view={source} own="This provider" what="provider" setLabels={(api.inheritance?.overrides ?? []).map(providerSettingLabel)} preset={presetLayerLink("feed")}>
+    <InheritsPanel view={source} own="This provider" what="provider" onInherit={(keys) => keys.forEach(api.reset)} items={overriddenIn(api, { settingOf: moduleSettingOf, label: providerSettingLabel, say: (_, v) => valueWords(v) })} preset={presetLayerLink("feed")}>
       {view.preset_problem && (
         <AttentionCallout
           className="w-full"
@@ -106,7 +107,7 @@ export function ProviderInherits({ view, source, api, module }: Readonly<{ view:
       {open === "change" && (
         <ChangePresetDialog
           heading={draftPreset ? "Change preset" : "Inherit from a preset"}
-          description="The source and the schedule follow the preset you choose wherever nothing is set here. The provider's files stay as they are. Nothing is saved until you save the provider."
+          description="The source and the schedule follow the preset you choose wherever nothing is overridden. The provider's files stay as they are. Nothing is saved until you save the provider."
           presets={presets}
           current={draftPreset}
           view={source}

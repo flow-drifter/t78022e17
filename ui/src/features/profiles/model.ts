@@ -2,6 +2,7 @@
 // every default filled in, where each value comes from, the checks core makes (so a save round
 // trip is saved; core's answer stays the authority), the moves between the trial and the block
 // list, who a profile reaches, and how far a trial's figures can be trusted.
+import type { Overridden } from "@/components/patterns/overrides";
 import type { Provenance } from "@/components/patterns/setting-field";
 import type { DataValue } from "@/components/patterns/data-state";
 import type { BundleDef, BundleStatus, ConfigChange, ListenerDef, LookupProviderDef, ProfileDef, ResolvedView } from "@/api/types";
@@ -352,7 +353,7 @@ export function durationWords(d: string | null | undefined): string {
 }
 
 /**
- * Where a field's value comes from, for `SettingField` (#71): Set here when the profile's intent
+ * Where a field's value comes from, for `SettingField` (#71): an override when the profile's intent
  * sets it (core's `stored`, kept in `$overrides`), with what Reset brings back, even when that
  * equals the inherited value; Default otherwise. Identity and relationships (the upstream group,
  * the bundles) have no provenance: undefined, and the field shows no tag.
@@ -367,6 +368,34 @@ export function provenanceOf(path: string, v: ProfileValues, inherited: ProfileV
 
 /** What a new profile inherits: the release's defaults, as core's document states them. */
 const INHERITED_DEFAULTS = valuesOf(undefined);
+
+/** The values with the overrides at these paths taken out: what the profile inherits there (a blocked reply or the TTL range whole). */
+export function inheritIn(v: ProfileValues, paths: readonly string[], inherited: ProfileValues): ProfileValues {
+  let next = v;
+  for (const path of paths) {
+    const key = overrideKey(path) ?? path;
+    const at = key.indexOf(".");
+    const back = defaultOf(key, inherited);
+    const top = (at < 0 ? key : key.slice(0, at)) as keyof ProfileValues;
+    next = withOverride({ ...next, [top]: at < 0 ? back : { ...(next[top] as object), [key.slice(at + 1)]: back } }, key, false);
+  }
+  return next;
+}
+
+/** The objects a profile overrides whole, by name, and their value in words. */
+const LEAF: Record<(typeof PROFILE_LEAVES)[number], { label: string; say: (v: ProfileValues) => string }> = {
+  block_response: { label: "Blocked replies", say: (v) => `${valueWords("block_response.type", v)}, kept ${valueWords("block_response.ttl", v)}` },
+  ttl: { label: "Answer lifetimes", say: (v) => `${valueWords("ttl.min", v)} to ${valueWords("ttl.max", v)}` },
+};
+
+/** The settings the draft overrides, each with its value and what it would inherit. */
+export function overriddenSettings(v: ProfileValues, inherited: ProfileValues): Overridden[] {
+  return v.$overrides.map((path) => {
+    const leaf = Object.hasOwn(LEAF, path) ? LEAF[path as keyof typeof LEAF] : undefined;
+    const say = leaf?.say ?? ((x: ProfileValues) => valueWords(path, x));
+    return { key: path, label: leaf?.label ?? (isField(path) ? FIELDS[path].label : path), now: say(v), provenance: { source: "override", inherited: say(inherited) } };
+  });
+}
 
 /** The value Reset writes back: what the profile inherits (the release's default). */
 export function defaultOf(path: string, inherited: ProfileValues = INHERITED_DEFAULTS): unknown {

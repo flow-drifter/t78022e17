@@ -111,7 +111,7 @@ export function EditFrame<K extends ListsKind>({
   return (
     <div onClickCapture={onProblemLink} className="space-y-4" data-slot="edit-frame">
       {framed ? (
-        <FormShell key="form" form={form} label={label} labels={api.labels} unshown={api.unshown} saveLabel={saveLabel} guard={api.guard} actions={actions}>
+        <FormShell key="form" form={form} label={label} labels={api.labels} unshown={api.unshown} saveLabel={saveLabel} guard={api.guard} actions={actions} changes={api.changes}>
           {settings}
           {(form.dirty || showImpact) && impact}
         </FormShell>

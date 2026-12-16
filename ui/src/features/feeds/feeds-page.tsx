@@ -21,6 +21,7 @@ import { CATEGORY, FEED_FORMAT, label } from "@/lib/terms";
 import { escapeControl } from "@/lib/text";
 import { PresetPicker, PresetsButton } from "@/features/presets/preset-picker";
 import { FEED_LIST_VIEWS, feedListView } from "@/features/lists/search";
+import { OverrideCount } from "@/features/lists/override-count";
 import { FEED_STATE, bundlesOf, feedState, sum, type FeedState } from "./data";
 
 type Row = FeedDef & { st?: FeedStatus; state: FeedState | null; bundles: BundleDef[] | null };
@@ -43,6 +44,7 @@ function columns(reading: boolean): Column<Row>[] {
             {f.system && <StatusBadge>System</StatusBadge>}
           </span>
           <span className="font-mono text-caption text-muted-foreground">{escapeControl(f.id ?? "")}</span>
+          <OverrideCount kind="feeds" id={f.id} />
         </span>
       ),
     },

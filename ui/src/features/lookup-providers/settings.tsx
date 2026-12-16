@@ -6,8 +6,7 @@ import { Link } from "@tanstack/react-router";
 import { SchemaForm, blockOverride, type FieldOverride, type FieldRenderProps } from "@/components/schema-form/schema-form";
 import { AttentionCallout } from "@/components/patterns/attention";
 import { FormSection } from "@/components/patterns/form";
-import { ProvenanceAside, SettingField, liveClass, liveState } from "@/components/patterns/setting-field";
-import { cn } from "@/lib/utils";
+import { SettingBlock, SettingField } from "@/components/patterns/setting-field";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import { useEntities } from "@/api/queries";
@@ -26,7 +25,7 @@ import { WithSecretFields } from "@/features/secrets/secret-fields";
 import { GroupPicker } from "@/features/upstreams/group-picker";
 import { TrustStorePicker } from "@/features/trust-stores/trust-store-picker";
 import { Field } from "@/components/patterns/field";
-import { Setting, SettingsSection, type SettingSpec } from "@/features/lists/settings";
+import { Setting, SettingsSection, sayValue, type SettingSpec } from "@/features/lists/settings";
 import { MAX_TTL_S, plainDnsWarning, type LookupModule } from "./data";
 
 export type LookupForm = ListsFormApi<"lookup-providers">;
@@ -151,7 +150,7 @@ function listWords(v: unknown[]): string {
   return ips.every((x) => x !== null) ? `${counted(v.length, "server", "servers")} (${ips.join(", ")})` : counted(v.length, "entry", "entries");
 }
 
-/** A module setting's value in words, for what Reset brings back. */
+/** A module setting's value in words, for what Inherit brings back. */
 export function configWords(v: unknown): string {
   if (typeof v === "string") return v || "empty";
   if (isScalar(v)) return String(v);
@@ -162,6 +161,13 @@ export function configWords(v: unknown): string {
     .filter(([, x]) => isScalar(x))
     .map(([k, x]) => `${humanize(k).toLowerCase()} ${String(x)}`)
     .join(", ");
+}
+
+/** A provider setting's value in words, by its path. */
+export function sayLookup(v: LookupProviderDef, path: string, value: unknown): string {
+  const s = [...BASICS, ...failure(v), ...LIMITS, ...BREAKER, ...CACHE, ...RECHECK].find((x) => x.path === path);
+  if (s) return sayValue(s, value);
+  return Array.isArray(value) && value.every((x) => typeof x === "string") ? value.join(", ") || "none" : configWords(value);
 }
 
 /** Whether a module setting is shown as a group of controls (labelled by a span, not for one control), as the schema form decides. */
@@ -201,26 +207,15 @@ function ServersField({ p, module, suggest }: { p: FieldRenderProps; module?: Lo
   );
 }
 
-/**
- * A module setting with where its value comes from (#12): From preset …, Default, or Set here with
- * a Reset that says what it brings back. Set here, the setting is marked with an accent bar; an
- * inherited one reads muted, and any edit makes it an override.
- */
+/** A module setting with where its value comes from (#12) and Inherit; any edit makes an inherited one an override. */
 function ConfigSetting({ api, path, name, children }: { api: LookupForm; path: string; name: string; children: React.ReactNode }) {
   const prov = api.prov(path, configWords);
   if (!prov) return <>{children}</>;
   const inside = (api.inheritance?.overrides ?? []).filter((p) => under(p, path) && p !== path).map((p) => humanize(keysOf(p.slice(path.length + 1)).join(" ")).toLowerCase());
-  const state = liveState(true, prov);
   return (
-    <div className={cn("space-y-1", liveClass(state))} data-live={state} data-path={path}>
+    <SettingBlock label={name} path={path} provenance={prov} onReset={() => api.reset(path)} inside={inside} without="The module's own default applies.">
       {children}
-      <p className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-caption text-muted-foreground" data-slot="origin" data-path={path}>
-        <ProvenanceAside label={name} provenance={prov} onReset={() => api.reset(path)} live />
-        {prov.source === "override" && inside.length > 0 && <span>({inside.join(", ")})</span>}
-        {prov.source === "override" && prov.inherited === undefined && <span>Without it, the module&apos;s own default applies.</span>}
-        {prov.source === "override" && prov.inherited !== undefined && prov.inherited.length > 40 && <span>{`${prov.inheritedFrom ?? "The module's default"} would be ${prov.inherited}.`}</span>}
-      </p>
-    </div>
+    </SettingBlock>
   );
 }
 
@@ -293,7 +288,7 @@ function BundlePicker({ api, path, help }: { api: LookupForm; path: "scope.inclu
   const known = [...(bundles.data ?? [])].sort((a, b) => Number(b.purpose === "lookup_scope") - Number(a.purpose === "lookup_scope") || (a.id ?? "").localeCompare(b.id ?? ""));
   const gone = value.filter((id) => bundles.data && !known.some((b) => b.id === id));
   return (
-    <SettingField label={LOOKUP_LABELS[path] ?? path} help={help} id={f.id} error={f.error} provenance={api.prov(path, (def) => (def as string[]).join(", ") || "none")} onReset={() => api.reset(path)} live={!!api.inheritance} effective={value.length === 0 ? "No bundle chosen." : undefined}>
+    <SettingField label={LOOKUP_LABELS[path] ?? path} help={help} id={f.id} error={f.error} provenance={api.prov(path, (def) => (def as string[]).join(", ") || "none")} onReset={() => api.reset(path)} effective={value.length === 0 ? "No bundle chosen." : undefined}>
       {(control) => (
         <div {...control} role="group" aria-labelledby={`${control.id}-label`} className="flex flex-wrap gap-x-4 gap-y-1.5 rounded-md border p-2">
           {bundles.data === undefined && <span className="text-small text-muted-foreground">{bundles.error ? "The bundles could not be read." : "Reading the bundles…"}</span>}
@@ -394,7 +389,7 @@ export function LookupConnection({ api, module }: { api: LookupForm; module?: Lo
           )}
         </Field>
       )}
-      {(api.v.module ?? "") !== "" && api.v.module !== "dns" && <LookupRoutes api={api} live={live} />}
+      {(api.v.module ?? "") !== "" && api.v.module !== "dns" && <LookupRoutes api={api} />}
     </FormSection>
   );
 }
@@ -405,7 +400,7 @@ export function LookupConnection({ api, module }: { api: LookupForm; module?: Lo
  * its names resolve through (inherited: core's resolver on core; on an edge its Cloudflare group,
  * else its first), and so that group's route. The two are independent.
  */
-function LookupRoutes({ api, live }: Readonly<{ api: LookupForm; live: boolean }>) {
+function LookupRoutes({ api }: Readonly<{ api: LookupForm }>) {
   const proxy = typeof api.v.proxy === "string" ? api.v.proxy : null;
   const group = typeof api.v.dns_group === "string" ? api.v.dns_group : null;
   return (
@@ -415,7 +410,6 @@ function LookupRoutes({ api, live }: Readonly<{ api: LookupForm; live: boolean }
         help="Its HTTPS requests, on core and on every edge that runs it, go through this proxy, which resolves the service's name itself. Direct: they connect from where the lookup runs."
         provenance={api.prov("proxy", (x) => (typeof x === "string" ? x : "Direct"))}
         onReset={() => api.reset("proxy")}
-        live={live}
         {...api.field("proxy")}
       >
         {(control) => (

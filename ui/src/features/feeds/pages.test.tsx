@@ -511,7 +511,7 @@ describe("a feed's settings", () => {
     expect(match).toHaveTextContent("The name itself");
     expect(match).not.toHaveTextContent("Choose");
     await user.click(match);
-    await user.click(await screen.findByRole("option", { name: "The name itself" }));
+    await user.click(await screen.findByRole("option", { name: "The name itself (default)" }));
     expect(form).not.toHaveTextContent("that update's entries replace all the feed has");
     expect(feeds.get("pro")?.format_options).toEqual({});
     // Another way of matching reads the file as other entries.
@@ -525,7 +525,7 @@ describe("a feed's settings", () => {
     await user.click(within(screen.getByRole("alertdialog")).getByRole("button", { name: "Keep editing" }));
     await waitFor(() => expect(screen.queryByRole("alertdialog")).toBeNull(), T);
     await user.click(within(form).getByRole("combobox", { name: /^Names match/ }));
-    await user.click(await screen.findByRole("option", { name: "The name itself" }));
+    await user.click(await screen.findByRole("option", { name: "The name itself (default)" }));
     expect(form).not.toHaveTextContent("that update's entries replace all the feed has");
   });
 
@@ -601,10 +601,10 @@ describe("a feed's live defaults (#70)", () => {
     const form = await screen.findByRole("form", { name: "Edit feed" }, T);
     // The change limit and the fewest entries are set on this feed; the large-drop gate follows
     // the release's default.
-    expect(await within(form).findByRole("button", { name: /^Reset Change limit/ }, T)).toBeInTheDocument();
-    expect(within(form).getByRole("button", { name: /^Reset Fewest entries/ })).toBeInTheDocument();
-    expect(within(form).queryByRole("button", { name: /^Reset Large drop/ })).toBeNull();
-    await user.click(within(form).getByRole("button", { name: /^Reset Change limit/ }));
+    expect(await within(form).findByRole("button", { name: /^Inherit Change limit/ }, T)).toBeInTheDocument();
+    expect(within(form).getByRole("button", { name: /^Inherit Fewest entries/ })).toBeInTheDocument();
+    expect(within(form).queryByRole("button", { name: /^Inherit Large drop/ })).toBeNull();
+    await user.click(within(form).getByRole("button", { name: /^Inherit Change limit/ }));
     await waitFor(() => expect(within(form).getByLabelText(/^Change limit/)).toHaveValue("50"), T);
     await user.click(within(form).getByRole("button", { name: "Save feed" }));
     await waitFor(() => expect(mutations(calls)).toHaveLength(1), T);
@@ -657,9 +657,9 @@ describe("rule handling defaults (feeds.md §8)", () => {
     const form = await screen.findByRole("form", { name: "Edit feed" }, T);
     // Rules for single devices are kept here though a provider's feed drops them: set here. The
     // other two state their defaults.
-    expect(await within(form).findByRole("button", { name: /^Reset Rules for single devices/ }, T)).toBeInTheDocument();
-    expect(within(form).queryByRole("button", { name: /^Reset Redirects/ })).toBeNull();
-    expect(within(form).queryByRole("button", { name: /^Reset Browser changes/ })).toBeNull();
+    expect(await within(form).findByRole("button", { name: /^Inherit Rules for single devices/ }, T)).toBeInTheDocument();
+    expect(within(form).queryByRole("button", { name: /^Inherit Redirects/ })).toBeNull();
+    expect(within(form).queryByRole("button", { name: /^Inherit Browser changes/ })).toBeNull();
   });
 });
 

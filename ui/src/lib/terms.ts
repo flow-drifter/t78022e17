@@ -503,9 +503,9 @@ export const MATCH_ROLE: Terms = {
  */
 /** Where an effective setting value comes from (DESIGN §6.3). */
 export const PROVENANCE: Terms = {
-  override: { label: "Set here", help: "This value is set on this object." },
-  preset: { label: "From preset", help: "This value comes from the preset the object was made from." },
-  default: { label: "Default", help: "Nothing is set here; Picket's default applies." },
+  override: { label: "Overridden", help: "This value is set on this object." },
+  preset: { label: "Inherited from", help: "This value comes from the preset the object was made from." },
+  default: { label: "Picket default", help: "Nothing is overridden here; Picket's default applies." },
   managed: { label: "Managed by Picket", help: "Picket computes or protects this value; it cannot be changed here." },
 };
 

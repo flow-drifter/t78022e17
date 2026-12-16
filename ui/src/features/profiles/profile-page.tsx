@@ -21,6 +21,7 @@ import { Button } from "@/components/ui/button";
 import { useDeleteEntity, useEntity } from "@/api/queries";
 import type { ProfileDef, ResolvedView } from "@/api/types";
 import { endFollow, followEffects } from "@/features/rollout/follow";
+import { InheritsPanel } from "@/features/lists/live";
 import { ConfigRollout, followConfigChange, useEdgeStatuses } from "@/features/rollout/rollout";
 import { profileFollowKey, useProfileCopySource, useProfileResolved } from "./data";
 import { ProfileHistory } from "./history";
@@ -138,6 +139,7 @@ function ProfileBody({ profile, view }: { profile: ProfileDef; view: ResolvedVie
   const panel = (
     <div {...tabPanelProps(tab)} className="space-y-4 outline-none">
       {tab === "overview" && <ProfileOverview profile={profile} dirty={api.form.dirty} />}
+      {(tab === "protection" || tab === "settings") && <InheritsPanel view={view} own="This profile" what="profile" items={api.overridden} onInherit={api.inherit} />}
       {tab === "protection" && <ProtectionFields api={api} />}
       {tab === "settings" && (
         <>
@@ -161,7 +163,7 @@ function ProfileBody({ profile, view }: { profile: ProfileDef; view: ResolvedVie
       <SaveWarnings api={api} />
       <ObjectTabs tabs={tabs} value={tab} label="Profile" />
       {framed ? (
-        <FormShell form={api.form} label="Edit profile" labels={api.labels} unshown={api.unshown} saveLabel="Save profile" guard={api.guard}>
+        <FormShell form={api.form} label="Edit profile" labels={api.labels} unshown={api.unshown} saveLabel="Save profile" guard={api.guard} changes={api.changes}>
           {panel}
           {api.form.dirty && <ProfileImpact profileId={id} savedProfile={profile} saved={api.savedValues} draft={api.v} creating={false} />}
         </FormShell>

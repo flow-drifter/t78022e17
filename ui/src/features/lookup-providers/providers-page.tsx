@@ -15,6 +15,7 @@ import { CATEGORY, LOOKUP_FAIL_MODE, LOOKUP_TIMING, SELF_TEST_RESULT, label } fr
 import { escapeControl } from "@/lib/text";
 import { PresetOf } from "@/features/presets/preset-link";
 import { PresetPicker, PresetsButton } from "@/features/presets/preset-picker";
+import { OverrideCount } from "@/features/lists/override-count";
 import { SELF_TEST_TONE, profilesAsking, providerWarnings, selfTestOf, useLookupModules, type LookupModule, type Network } from "./data";
 
 function AskedByCell({ id, profiles }: { id: string; profiles: ProfileDef[] | null }) {
@@ -52,6 +53,7 @@ function columns(modules: LookupModule[], profiles: ProfileDef[] | null, net: Ne
           </span>
           <span className="font-mono text-caption text-muted-foreground">{escapeControl(p.id ?? "")}</span>
           <PresetOf kind="lookup" module={p.module} def={p} presets={modules.find((m) => m.id === p.module)?.presets} />
+          <OverrideCount kind="lookup_providers" id={p.id} />
         </span>
       ),
     },

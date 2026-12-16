@@ -211,6 +211,7 @@ export function FormShell<T>({
   savingLabel = "Saving…",
   guard,
   actions,
+  changes,
   children,
   className,
 }: {
@@ -231,6 +232,8 @@ export function FormShell<T>({
   guard?: ReturnType<typeof usePageDraftGuard>;
   /** Other actions in the save bar (Delete), at its far end. */
   actions?: React.ReactNode;
+  /** What the save does beyond the values, beside "Unsaved changes": "1 new override". */
+  changes?: string;
   children: React.ReactNode;
   className?: string;
 }) {
@@ -321,7 +324,7 @@ export function FormShell<T>({
           </Button>
         )}
         <span className="text-small text-muted-foreground" role="status">
-          {purpose === "save" && form.dirty ? "Unsaved changes" : ""}
+          {purpose === "save" && form.dirty ? `Unsaved changes${changes ? ` · ${changes}` : ""}` : ""}
         </span>
         {actions && <span className="ml-auto flex flex-wrap items-center gap-2">{actions}</span>}
       </div>

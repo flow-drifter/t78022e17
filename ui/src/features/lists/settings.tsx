@@ -6,6 +6,7 @@ import { useDraft } from "@/components/patterns/drafts";
 import { FormSection, type Applies } from "@/components/patterns/form";
 import { DurationInput } from "@/components/patterns/inputs";
 import { IdSelect, type SelectOption } from "@/components/patterns/select";
+import { overriddenOf, type Overridden } from "@/components/patterns/overrides";
 import { SettingField } from "@/components/patterns/setting-field";
 import { TagInput } from "@/components/patterns/tag-input";
 import { Input } from "@/components/ui/input";
@@ -55,6 +56,19 @@ export function sayValue(spec: Pick<SettingSpec, "control">, value: unknown): st
   if (c.kind === "tags") return (value as string[] | null | undefined)?.join(", ") || "none";
   return scalarText(value) || "empty";
 }
+
+/**
+ * What a form overrides, setting by setting: `settingOf` is the setting a path belongs to (a module
+ * setting for a path inside it), or null for one that is the object's own choice and inherits from
+ * nothing. `say` words a setting's value.
+ */
+export function overriddenIn<K extends ListsKind>(api: ListsFormApi<K>, { settingOf = (p) => p, label, say }: { settingOf?: (path: string) => string | null; label: (path: string) => string; say: (path: string, v: unknown) => string }): Overridden[] {
+  const paths = [...new Set((api.inheritance?.overrides ?? []).map(settingOf).filter((p): p is string => p !== null))];
+  return overriddenOf(paths.map((p) => ({ key: p, label: label(p), now: say(p, api.get(p)), provenance: api.prov(p, (v) => say(p, v)) })));
+}
+
+/** The module setting a path of a provider's `config` is in (`config.rules`), or the path itself. */
+export const moduleSettingOf = (path: string) => (path.startsWith("config.") ? path.split(".").slice(0, 2).join(".") : path);
 
 /** A number typed as text: what was typed stays while it is not a number, and the value follows when it is. */
 function NumberText({
@@ -109,6 +123,13 @@ function NumberText({
   );
 }
 
+/** The option a choice would inherit, and from where, for the list to mark. */
+function inheritedOption<K extends ListsKind>(api: ListsFormApi<K>, path: string) {
+  const i = api.inheritance;
+  const value = i?.inherited(path);
+  return i && typeof value === "string" ? { value, from: i.origin(path).source } : undefined;
+}
+
 /** One setting, from its spec, bound to the form. */
 export function Setting<K extends ListsKind>({ api, spec }: { api: ListsFormApi<K>; spec: SettingSpec }) {
   const value = api.get(spec.path);
@@ -125,7 +146,7 @@ export function Setting<K extends ListsKind>({ api, spec }: { api: ListsFormApi<
       error={f.error}
       provenance={spec.own ? undefined : api.prov(spec.path, (def) => sayValue(spec, def))}
       onReset={spec.own ? undefined : () => api.reset(spec.path)}
-      live={!!api.inheritance && !spec.own}
+      copied={!api.inheritance}
     >
       {(control) => {
         if (c.kind === "text") return <Input {...control} value={(value as string | null) ?? ""} placeholder={c.placeholder} className={cn("max-w-xl", c.mono && "font-mono")} autoComplete="off" onChange={(e) => set(e.target.value)} />;
@@ -139,7 +160,7 @@ export function Setting<K extends ListsKind>({ api, spec }: { api: ListsFormApi<
               <span>{value ? c.on : c.off}</span>
             </span>
           );
-        if (c.kind === "select") return <IdSelect {...control} value={(value as string | null | undefined) ?? c.unset ?? ""} onChange={(x) => set(x)} options={c.options} className="w-full sm:w-80" />;
+        if (c.kind === "select") return <IdSelect {...control} value={(value as string | null | undefined) ?? c.unset ?? ""} onChange={(x) => set(x)} options={c.options} inherited={spec.own ? undefined : inheritedOption(api, spec.path)} className="w-full sm:w-80" />;
         return <TagInput id={control.id} aria-describedby={control["aria-describedby"]} invalid={control["aria-invalid"]} value={(value as string[] | null) ?? []} onChange={set} placeholder={c.placeholder} suggestions={c.suggestions} />;
       }}
     </SettingField>

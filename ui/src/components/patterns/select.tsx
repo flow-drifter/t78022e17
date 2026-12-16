@@ -23,6 +23,7 @@ export function IdSelect({
   optionsReady = true,
   disabled,
   className,
+  inherited,
   ...control
 }: {
   value: string | null | undefined;
@@ -34,6 +35,8 @@ export function IdSelect({
   optionsReady?: boolean;
   disabled?: boolean;
   className?: string;
+  /** The option the setting would inherit, marked in the list: "Security (preset)". */
+  inherited?: { value: string; from: "preset" | "default" };
 } & Partial<ControlProps>) {
   const NONE = "__none__";
   const known = options.some((o) => o.value === value);
@@ -48,6 +51,7 @@ export function IdSelect({
         {options.map((o) => (
           <SelectItem key={o.value} value={o.value} disabled={o.disabled}>
             {escapeControl(o.label ?? o.value)}
+            {inherited?.value === o.value && ` (${inherited.from})`}
           </SelectItem>
         ))}
       </SelectContent>

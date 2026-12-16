@@ -6098,6 +6098,36 @@ export type Outcome = {
 export type OverriddenBy = 'exception' | 'badfilter' | 'rewrite_exception';
 
 /**
+ * How many settings each object overrides, by kind.
+ */
+export type OverrideCounts = {
+    edges: {
+        [key: string]: number;
+    };
+    feed_providers: {
+        [key: string]: number;
+    };
+    feeds: {
+        [key: string]: number;
+    };
+    lookup_providers: {
+        [key: string]: number;
+    };
+    profiles: {
+        [key: string]: number;
+    };
+    upstream_groups: {
+        [key: string]: number;
+    };
+    /**
+     * An upstream a group's preset builds (`owner`) overrides nothing.
+     */
+    upstreams: {
+        [key: string]: number;
+    };
+};
+
+/**
  * A page of items.
  */
 export type Page = {
@@ -16137,6 +16167,35 @@ export type GetOpenApiResponses = {
 
 export type GetOpenApiResponse = GetOpenApiResponses[keyof GetOpenApiResponses];
 
+export type GetOverrideCountsData = {
+    body?: never;
+    path?: never;
+    query?: never;
+    url: '/api/ui/v1/override-counts';
+};
+
+export type GetOverrideCountsErrors = {
+    /**
+     * No current session, by `error.code`: `unauthenticated`: the request carried no session cookie. `session_expired`: its cookie names no current session (signed out, idle or lifetime expiry, a password change, a restart). Neither answer sets a cookie: a `session_expired` may answer a request sent before a sign-in or a password change gave the browser a new one, so only signing out (`DELETE session`) clears it. Sign in again (`POST session`).
+     */
+    401: Error;
+    /**
+     * Error
+     */
+    default: Error;
+};
+
+export type GetOverrideCountsError = GetOverrideCountsErrors[keyof GetOverrideCountsErrors];
+
+export type GetOverrideCountsResponses = {
+    /**
+     * Success
+     */
+    200: OverrideCounts;
+};
+
+export type GetOverrideCountsResponse = GetOverrideCountsResponses[keyof GetOverrideCountsResponses];
+
 export type PreviewQueryData = {
     body: PreviewBody;
     headers: {
@@ -19584,6 +19643,7 @@ export interface components {
     OrdinaryView: OrdinaryView;
     Outcome: Outcome;
     OverriddenBy: OverriddenBy;
+    OverrideCounts: OverrideCounts;
     Page: Page;
     ParseSummary: ParseSummary;
     PasswordChange: PasswordChange;
@@ -19946,6 +20006,7 @@ export interface operations {
   testLookupProvider: { method: "POST"; data: TestLookupProviderData; response: TestLookupProviderResponse };
   getMetrics: { method: "GET"; data: GetMetricsData; response: GetMetricsResponse };
   getOpenApi: { method: "GET"; data: GetOpenApiData; response: GetOpenApiResponse };
+  getOverrideCounts: { method: "GET"; data: GetOverrideCountsData; response: GetOverrideCountsResponse };
   previewQuery: { method: "POST"; data: PreviewQueryData; response: PreviewQueryResponse };
   resolveProfileDraft: { method: "POST"; data: ResolveProfileDraftData; response: ResolveProfileDraftResponse };
   listProfiles: { method: "GET"; data: ListProfilesData; response: ListProfilesResponse };

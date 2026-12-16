@@ -17,7 +17,8 @@ import { useListFocus } from "@/components/patterns/list-focus";
 import { PageHeader, Panel } from "@/components/patterns/page";
 import { PairBadge, PairBadges } from "@/components/patterns/pair-badge";
 import { IdSelect } from "@/components/patterns/select";
-import { ProvenanceAside, SettingField, liveClass, liveState } from "@/components/patterns/setting-field";
+import { overrideChanges, type Overridden } from "@/components/patterns/overrides";
+import { InheritAction, ProvenanceTag, SettingField, liveState } from "@/components/patterns/setting-field";
 import { ErrorState, LoadingState, QueryView } from "@/components/patterns/states";
 import { Mono, SafeText } from "@/components/patterns/text";
 import { Button } from "@/components/ui/button";
@@ -501,7 +502,7 @@ function PresetActions({ presets, v, view, source, members, onPreset, isSet }: {
       {open === "change" && (
         <ChangePresetDialog
           heading={v.preset ? "Change preset" : "Inherit from a preset"}
-          description="The group takes the preset's members and follows its settings where nothing is set here. Nothing is saved until you save the group."
+          description="The group takes the preset's members and follows its settings where nothing is overridden. Nothing is saved until you save the group."
           presets={presets}
           current={v.preset}
           view={source ?? view}
@@ -616,14 +617,15 @@ function useGroupDelete(saved: UpstreamGroupDef | undefined, hasPreset: boolean,
 }
 
 /** A saved group's "Inherits from": the chain, what is set here, the preset's actions, and what a save does to the preset. */
-function GroupInherits({ v, view, source, isSet, children }: { v: GroupValues; view: ResolvedView; source: ResolvedView | undefined; isSet: (k: string) => boolean; children: React.ReactNode }) {
+function GroupInherits({ v, view, source, items, onInherit, children }: { items: Overridden[]; onInherit: (keys: string[]) => void; v: GroupValues; view: ResolvedView; source: ResolvedView | undefined; children: React.ReactNode }) {
   const problem = source?.preset_problem;
   return (
     <InheritsPanel
       view={source ?? view}
       own="This group"
       what="group"
-      setLabels={(["strategy", "optimistic"] as const).filter((k) => isSet(k)).map((k) => LABELS[k])}
+      items={items}
+      onInherit={onInherit}
       preset={presetLayerLink("group")}
       problem={
         problem ? (
@@ -636,7 +638,7 @@ function GroupInherits({ v, view, source, isSet, children }: { v: GroupValues; v
       {children}
       {!sameJson(v.preset, presetRefOf(view.stored)) && (
         <span className="text-small text-muted-foreground" data-slot="preset-note">
-          {v.preset ? "Saving makes the group inherit from this preset: its members and every setting not set here follow it." : "Saving removes the preset and its members: where nothing is set here, Picket's defaults apply."}
+          {v.preset ? "Saving makes the group inherit from this preset: its members and every setting not overridden follow it." : "Saving removes the preset and its members: where nothing is overridden, Picket's defaults apply."}
         </span>
       )}
     </InheritsPanel>
@@ -753,14 +755,19 @@ function GroupFormBody({
   };
   const strategyProv = live.prov("strategy", (x) => label(GROUP_STRATEGY, typeof x === "string" ? x : ""));
   const showOwn = !compact || !v.preset;
+  const overridden = live.overridden([
+    { key: "strategy", label: LABELS.strategy, say: (x) => label(GROUP_STRATEGY, typeof x === "string" ? x : "") },
+    { key: "proxy", label: LABELS.proxy, say: (x) => (typeof x === "string" ? `through ${proxies.data?.find((p) => p.id === x)?.name ?? x}` : "directly") },
+    { key: "optimistic", label: LABELS.optimistic, say: (x) => (x ? "on" : "off") },
+  ]);
   return (
     <>
       {saved && view && (
-        <GroupInherits v={v} view={view} source={source} isSet={(k) => live.isSet(k as Live)}>
+        <GroupInherits v={v} view={view} source={source} items={overridden} onInherit={(keys) => live.reset(...(keys as Live[]))}>
           {presets.data && <PresetActions presets={presets.data} v={v} view={view} source={source} members={members} onPreset={setPresetIn} isSet={(k) => live.isSet(k as Live)} />}
         </GroupInherits>
       )}
-      <FormShell form={form} label={words.label} labels={LABELS} saveLabel={words.save} guard={guard} actions={<GroupFormActions saved={saved} system={system} del={del.button} onCancel={onCancel} />}>
+      <FormShell form={form} label={words.label} labels={LABELS} saveLabel={words.save} guard={guard} actions={<GroupFormActions saved={saved} system={system} del={del.button} onCancel={onCancel} />} changes={overrideChanges(new Map(Object.entries(start.own)), new Map(Object.entries(v.own)))}>
         {!saved && presets.data && <StartFrom presets={presets.data} value={v.preset} onChange={setPresetIn} field={form.field("preset")} />}
         <FormSection title="Basics">
           <Field label="Name" required help="How profiles, forward zones and lookup providers list the group." {...form.field("name")}>
@@ -799,8 +806,8 @@ function GroupFormBody({
               onChange={(s) => live.set("strategy", s)}
               field={form.field("strategy")}
               live={liveState(true, strategyProv)}
-              className={liveClass(liveState(true, strategyProv))}
-              aside={<ProvenanceAside label={LABELS.strategy} provenance={strategyProv} onReset={() => live.reset("strategy")} live />}
+              source={<ProvenanceTag provenance={strategyProv} />}
+              after={<InheritAction label={LABELS.strategy} provenance={strategyProv} onReset={() => live.reset("strategy")} />}
             />
           </FormSection>
         )}
@@ -811,7 +818,6 @@ function GroupFormBody({
               help="How every consumer of the group reaches its upstreams: directly, or through a saved proxy, to each upstream's own address with its own certificate check. Edges forwarding queries, core's resolver, the cross-check, the DNSSEC audit and DNS lookup providers all follow it."
               provenance={live.prov("proxy", (x) => (typeof x === "string" ? x : "Direct"))}
               onReset={() => live.reset("proxy")}
-              live
               {...form.field("proxy")}
             >
               {(control) => (
@@ -833,7 +839,6 @@ function GroupFormBody({
               help="A name asked again just after its cached answer expired gets that answer at once while the edge fetches a fresh one. Off: the device waits for the upstream."
               provenance={live.prov("optimistic", (d) => (d ? "on" : "off"))}
               onReset={() => live.reset("optimistic")}
-              live
               {...form.field("optimistic")}
             >
               {(control) => (

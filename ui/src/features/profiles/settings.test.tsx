@@ -26,7 +26,7 @@ describe("a profile's settings", () => {
     // Name and the upstream group are choices, not settings with a default: no provenance, no Reset.
     expect(fieldOf("Name").querySelector("[data-provenance]")).toBeNull();
     expect(fieldOf("Upstream group").querySelector("[data-provenance]")).toBeNull();
-    expect(fieldOf("Query log").querySelector("[data-provenance]")).toHaveTextContent("Default");
+    expect(fieldOf("Query log").querySelector("[data-provenance]")).toHaveTextContent("Picket default");
     // The id is shown, not offered for editing.
     expect(fieldOf("Id")).toHaveTextContent("kids");
     expect(fieldOf("Id")).toHaveTextContent("Managed by Picket");
@@ -41,20 +41,20 @@ describe("a profile's settings", () => {
     await user.click(blocked);
     const ttl = screen.getByLabelText("Blocked reply lifetime");
     expect(ttl).toHaveValue(10);
-    expect(fieldOf("Blocked reply lifetime").querySelector("[data-provenance]")).toHaveTextContent("Default");
-    expect(screen.queryByRole("button", { name: "Reset Blocked reply lifetime" })).toBeNull();
+    expect(fieldOf("Blocked reply lifetime").querySelector("[data-provenance]")).toHaveTextContent("Picket default");
+    expect(screen.queryByRole("button", { name: /^Inherit Blocked reply lifetime/ })).toBeNull();
     await user.clear(ttl);
     await user.type(ttl, "60");
-    expect(fieldOf("Blocked reply lifetime").querySelector("[data-provenance]")).toHaveTextContent("Set here");
-    expect(fieldOf("Blocked reply lifetime")).toHaveTextContent("Default would be 10 seconds.");
+    expect(fieldOf("Blocked reply lifetime").querySelector("[data-provenance]")).toHaveTextContent("Overridden");
+    expect(fieldOf("Blocked reply lifetime")).toHaveTextContent("10 seconds, Picket default");
     // Closed again, the section names what is set in it.
     await user.click(screen.getByRole("button", { name: /^Blocked replies/, expanded: true }));
     // A blocked reply is set here whole (#71): its type with its lifetime.
     expect(section(/^Blocked replies/)).toHaveTextContent(/Changed from default: .*Blocked reply lifetime 60 seconds/);
     await user.click(section(/^Blocked replies/));
-    await user.click(screen.getByRole("button", { name: "Reset Blocked reply lifetime" }));
+    await user.click(screen.getByRole("button", { name: /^Inherit Blocked reply lifetime/ }));
     expect(screen.getByLabelText("Blocked reply lifetime")).toHaveValue(10);
-    expect(fieldOf("Blocked reply lifetime").querySelector("[data-provenance]")).toHaveTextContent("Default");
+    expect(fieldOf("Blocked reply lifetime").querySelector("[data-provenance]")).toHaveTextContent("Picket default");
     // Back at what is saved: nothing to save.
     expect(screen.queryByText("Unsaved changes")).toBeNull();
     expect(mutations(calls)).toHaveLength(0);
@@ -160,12 +160,12 @@ describe("a profile's settings", () => {
     await user.click(await screen.findByRole("button", { name: /^Traffic alert rules/ }, T));
     const field = fieldOf("Lookup providers that alert");
     await waitFor(() => expect(field).toHaveTextContent("Now: q9. A security lookup provider added later is included."), T);
-    expect(field.querySelector("[data-provenance]")).toHaveTextContent("Default");
+    expect(field.querySelector("[data-provenance]")).toHaveTextContent("Picket default");
     await user.click(within(await optionsOf(user, "Lookup providers that alert")).getByRole("option", { name: "Only the providers listed here" }));
     // The list starts from what applied until now.
     expect(within(field).getByRole("button", { name: "Remove q9 from Lookup providers that alert" })).toBeInTheDocument();
-    expect(field.querySelector("[data-provenance]")).toHaveTextContent("Set here");
-    expect(field).toHaveTextContent("Default would be every security lookup provider.");
+    expect(field.querySelector("[data-provenance]")).toHaveTextContent("Overridden");
+    expect(field).toHaveTextContent("every security lookup provider, Picket default");
   });
 
   it("shows what core warned about on a save that went through", async () => {
@@ -565,7 +565,7 @@ describe("a profile's intent changed elsewhere (#71)", () => {
     const c = core([DEFAULT, VALIDATOR, { ...KIDS, query_log: "none" }]);
     renderApp("/profiles/kids?tab=settings");
     const field = (await screen.findByText("Query log", { selector: "label" }, T)).closest("[data-slot=field]") as HTMLElement;
-    await user.click(within(field).getByRole("button", { name: /^Reset/ }));
+    await user.click(within(field).getByRole("button", { name: /^Inherit / }));
     c.elsewhereIntent("kids", (i) => ({ ...i, query_log: "all" }));
     await user.click(screen.getByRole("button", { name: "Save profile" }));
     await user.click(await screen.findByRole("button", { name: "Save mine over it" }, T));

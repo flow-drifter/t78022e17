@@ -1,96 +1,104 @@
 import * as React from "react";
-import { LockIcon, RotateCcwIcon } from "lucide-react";
+import { LockIcon } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { PROVENANCE } from "@/lib/terms";
 import { cn } from "@/lib/utils";
-import { Field, type ControlProps } from "./field";
+import { Field, FieldRows, markClass, rowClasses, type ControlProps } from "./field";
 
 /** Where an effective value comes from (terminology §4 "Setting provenance"). */
 export type Provenance =
-  | { source: "override"; /** What applies when this is reset, in words. */ inherited?: string; /** Where that comes from. */ inheritedFrom?: string }
+  | { source: "override"; /** The value it would inherit, in words. */ inherited?: string; /** The preset that gives it; none: Picket's default. */ preset?: string }
   | { source: "preset"; preset: string; /** The preset's id, shown beside its title. */ id?: string }
   | { source: "default" }
   | { source: "managed"; reason: string };
 
-function provenanceLabel(p: Provenance): string {
-  if (p.source === "preset") return `${PROVENANCE.preset?.label ?? "From preset"} ${p.preset}`;
-  return PROVENANCE[p.source]?.label ?? p.source;
-}
-
 /**
- * The provenance of a value as words beside it: Set here, From preset … (with the preset's id
- * where it is known), Default, Managed by Picket. Never "Not set".
+ * The source of a value in words: Overridden, Inherited from its preset (with
+ * the preset's id where it is known), Picket default, Managed by Picket. Never "Not set".
+ * `copied` is a value of an object that stores its defaults as a copy (a listener, a bundle's sizing):
+ * Changed or Default, since it does not follow a later release's default.
  */
-export function ProvenanceTag({ provenance, className }: { provenance: Provenance; className?: string }) {
-  const id = provenance.source === "preset" && provenance.id && provenance.id !== provenance.preset ? provenance.id : null;
+export function ProvenanceTag({ provenance, copied, className }: { provenance: Provenance; copied?: boolean; className?: string }) {
+  let words: React.ReactNode = PROVENANCE[provenance.source]?.label ?? provenance.source;
+  if (copied) words = provenance.source === "override" ? "Changed" : provenance.source === "default" ? "Default" : words;
+  if (provenance.source === "preset") {
+    const { preset, id } = provenance;
+    words = (
+      <>
+        {words} preset {preset}
+        {id && id !== preset && <span className="font-mono"> ({id})</span>}
+      </>
+    );
+  }
   return (
-    <span
-      data-provenance={provenance.source}
-      className={cn(
-        "text-caption text-muted-foreground",
-        provenance.source === "override" && "rounded-sm bg-primary/10 px-1.5 font-medium text-foreground",
-        className,
-      )}
-    >
+    <span data-provenance={provenance.source} className={cn("text-caption text-muted-foreground", provenance.source === "override" && "font-semibold text-foreground", className)}>
       {provenance.source === "managed" && <LockIcon className="mr-1 inline size-3 align-[-2px]" aria-hidden />}
-      {provenanceLabel(provenance)}
-      {id && <span className="font-mono"> ({id})</span>}
+      {words}
     </span>
   );
 }
 
-/** The longest inherited value Reset says in its own words; a longer one is said under the control. */
-const SHORT = 40;
+/** Where the value an override replaced comes from, in words. */
+const from = (p: Extract<Provenance, { source: "override" }>) => (p.preset ? `from preset ${p.preset}` : "Picket default");
 
 /**
- * What Reset brings back, in its own words (#12, DESIGN §6.3 "Live defaults"): "Reset to 853 from
- * the preset Quad9", or plain "Reset" when there is nothing to say or the value is too long to
- * fit a button (it is then said under the control).
+ * Under an overridden setting: **Inherit**, which takes the override out, and the value that comes
+ * back with where it is from ("Answer anyway, Picket default"). `copied`: it writes the default over
+ * the copy the object keeps.
  */
-function resetWords(p: Extract<Provenance, { source: "override" }>): string {
-  if (p.inherited === undefined || p.inherited.length > SHORT) return "Reset";
-  const from = p.inheritedFrom ? `from ${lowerFirst(p.inheritedFrom)}` : "(default)";
-  return `Reset to ${p.inherited} ${from}`;
+export function InheritAction({ label, provenance, onReset, copied }: { label: string; provenance?: Provenance; onReset?: () => void; copied?: boolean }) {
+  if (provenance?.source !== "override" || !onReset) return null;
+  const { inherited } = provenance;
+  const back = copied ? inherited : inherited === undefined ? undefined : `${inherited}, ${from(provenance)}`;
+  return (
+    <span className="flex min-w-0 flex-wrap items-center gap-x-2.5 gap-y-1">
+      <Button type="button" variant="outline" size="sm" className="h-7 px-2.5 text-caption" onClick={onReset} aria-label={`${copied ? "Use the default for" : "Inherit"} ${label}${back === undefined ? "" : `: ${back}`}`}>
+        {copied ? "Use the default" : "Inherit"}
+      </Button>
+      {back !== undefined && <span className="min-w-0 wrap-anywhere text-caption text-muted-foreground">{back}</span>}
+    </span>
+  );
 }
 
-const lowerFirst = (s: string) => (s.startsWith("The ") ? `t${s.slice(1)}` : s);
-
-/** Where a live setting's value comes from (#12), as `data-live` and the classes that mark it: an override with an accent bar, an inherited value muted. */
+/** Where a live setting's value comes from (#12), as `data-live`. */
 export function liveState(live: boolean | undefined, provenance: Provenance | undefined): "inherited" | "override" | undefined {
   if (!live || !provenance || provenance.source === "managed") return undefined;
   return provenance.source === "override" ? "override" : "inherited";
 }
 
-export function liveClass(state: "inherited" | "override" | undefined): string | undefined {
-  if (state === "override") return "border-l-2 border-primary pl-3";
-  if (state === "inherited") return "[&_[role=combobox]]:text-muted-foreground [&_input]:text-muted-foreground [&_textarea]:text-muted-foreground";
-  return undefined;
-}
+/** An inherited value reads muted in its control; an override is marked by its row (`patterns/field.tsx`). */
+export const inheritedClass = "[&_[role=combobox]]:text-muted-foreground [&_input]:text-muted-foreground [&_textarea]:text-muted-foreground";
 
-/** A setting's source and, when it is set here, Reset (saying what it brings back for a live one): what goes beside its label. */
-export function ProvenanceAside({ label, provenance, onReset, live }: { label: string; provenance?: Provenance; onReset?: () => void; live?: boolean }) {
-  const override = provenance?.source === "override" ? provenance : null;
+/**
+ * A block of controls that is one setting (a module's setting drawn from its schema, with its own
+ * label and help): its source and Inherit under it, and the mark of an override. `inside` names the
+ * parts of it that are overridden, when not the whole is.
+ */
+export function SettingBlock({ label, path, provenance, onReset, inside = [], without, children }: { label: string; path: string; provenance: Provenance; onReset?: () => void; inside?: string[]; /** What applies once the override is out, when no inherited value is known. */ without?: string; children: React.ReactNode }) {
+  const rows = React.useContext(FieldRows);
+  const state = liveState(true, provenance);
+  const override = provenance.source === "override";
   return (
-    <span className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-0.5">
-      {provenance && <ProvenanceTag provenance={provenance} />}
-      {override && onReset && (
-        <Button type="button" variant="ghost" size="sm" className="h-auto min-w-0 px-1.5 py-0.5 text-left text-caption whitespace-normal" onClick={onReset} aria-label={live ? `Reset ${label}${resetWords(override).slice("Reset".length)}` : `Reset ${label}`}>
-          <RotateCcwIcon className="size-3" /> {live ? resetWords(override) : "Reset"}
-        </Button>
-      )}
-    </span>
+    <div data-live={state} data-path={path} className={cn("space-y-1.5", rows ? cn("relative border-t pt-4 first:border-t-0 first:pt-0", override && markClass) : rowClasses(false, override).row, state === "inherited" && inheritedClass)}>
+      {/* The block's own controls keep the stacked layout: they are parts of one setting. */}
+      <FieldRows value={false}>{children}</FieldRows>
+      <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1" data-slot="origin" data-path={path}>
+        <ProvenanceTag provenance={provenance} />
+        {override && inside.length > 0 && <span className="text-caption text-muted-foreground">({inside.join(", ")})</span>}
+        <InheritAction label={label} provenance={provenance} onReset={onReset} />
+        {override && onReset && provenance.inherited === undefined && without && <span className="text-caption text-muted-foreground">{without}</span>}
+      </div>
+    </div>
   );
 }
 
 /**
- * One setting (DESIGN §6.3): its label, what it does, the value in effect, where that value comes
- * from, and Reset when it is set here. A managed setting shows its value read-only with the
+ * One setting (DESIGN §6.3): its name with the value's source under it, what it does, the value in
+ * effect, and Inherit when it is overridden. A managed setting shows its value read-only with the
  * reason, rather than a control whose edits core would refuse. The control gets its id, help and
  * error through `children(control)` (patterns/field.tsx).
  *
- * `live` is an entity with live defaults (#12): every inheritable value stays editable; an
- * inherited one shows muted with where it comes from, and typing makes it an override, which
- * stands out with an accent bar, "Set here" and a Reset that says what it brings back.
+ * Every inheritable value stays editable: an inherited one shows muted, and typing overrides it.
  */
 export function SettingField({
   label,
@@ -103,14 +111,14 @@ export function SettingField({
   effective,
   className,
   required,
-  live,
+  copied,
 }: {
   label: string;
   /** One or two sentences: what the setting does and where it applies. Always visible, not a tooltip. */
   help?: React.ReactNode;
   id?: string;
   provenance?: Provenance;
-  /** Removes the value set here so the inherited one applies. Offered only for "Set here". */
+  /** Takes the override out so the inherited value applies. Offered only for an overridden value. */
   onReset?: () => void;
   error?: string | null;
   /** The control, given the props to spread on it. Left out for a managed setting: `effective` is shown instead. */
@@ -119,13 +127,11 @@ export function SettingField({
   effective?: React.ReactNode;
   className?: string;
   required?: boolean;
-  /** The setting is one of an entity with live defaults (#12): inherited values muted, overrides marked. */
-  live?: boolean;
+  /** The object stores its defaults as a copy: the value does not follow a later default. */
+  copied?: boolean;
 }) {
   const managed = provenance?.source === "managed";
-  const override = provenance?.source === "override" ? provenance : null;
-  const state = liveState(live, provenance);
-  const longInherited = override?.inherited !== undefined && (!live || override.inherited.length > SHORT);
+  const state = liveState(!copied, provenance);
   return (
     <Field
       label={label}
@@ -134,16 +140,12 @@ export function SettingField({
       error={managed ? null : error}
       required={required}
       live={state}
-      className={cn(liveClass(state), className)}
-      aside={<ProvenanceAside label={label} provenance={provenance} onReset={onReset} live={live} />}
+      className={cn(state === "inherited" && inheritedClass, className)}
+      source={provenance && <ProvenanceTag provenance={provenance} copied={copied} />}
       after={
         <>
           {!managed && effective && <p className="text-small text-muted-foreground">{effective}</p>}
-          {longInherited && (
-            <p className="text-caption text-muted-foreground">
-              {override.inheritedFrom ?? "Default"} would be {override.inherited}.
-            </p>
-          )}
+          {!managed && <InheritAction label={label} provenance={provenance} onReset={onReset} copied={copied} />}
         </>
       }
     >

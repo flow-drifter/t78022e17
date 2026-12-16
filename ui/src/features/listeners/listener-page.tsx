@@ -604,6 +604,7 @@ function ListenerForm({ saved, startEdge, onSaved, onDeleted }: { saved?: Listen
         <When applies={v.proto === "doh"}>
           <FormSection title="Temporary allows">
             <SettingField
+              copied
               label="Temporary-allow endpoint"
               help="Also serves the endpoint the block page and the browser extension use to allow a blocked name for a while, for profiles that permit it."
               provenance={schemaProvenance("ListenerDef", "api", v.api, (d) => (d ? "on" : "off")) ?? undefined}
@@ -626,18 +627,19 @@ function ListenerForm({ saved, startEdge, onSaved, onDeleted }: { saved?: Listen
               {form.field("limits").error}
             </p>
           )}
-          <SettingField label="Connections at once" help="TCP, TLS and HTTPS connections the listener keeps open at the same time. More are refused." provenance={v.max_connections === "512" ? { source: "default" } : { source: "override", inherited: "512" }} onReset={() => form.set("max_connections", "512")} {...form.field("max_connections")}>
+          <SettingField copied label="Connections at once" help="TCP, TLS and HTTPS connections the listener keeps open at the same time. More are refused." provenance={v.max_connections === "512" ? { source: "default" } : { source: "override", inherited: "512" }} onReset={() => form.set("max_connections", "512")} {...form.field("max_connections")}>
             {(control) => <UnitInput {...control} value={v.max_connections} onChange={(x) => form.set("max_connections", x)} unit="connections" />}
           </SettingField>
-          <SettingField label="Close an idle connection after" help="How long a connection with nothing on it stays open." provenance={v.idle_timeout_s === "10" ? { source: "default" } : { source: "override", inherited: "10 seconds" }} onReset={() => form.set("idle_timeout_s", "10")} {...form.field("idle_timeout_s")}>
+          <SettingField copied label="Close an idle connection after" help="How long a connection with nothing on it stays open." provenance={v.idle_timeout_s === "10" ? { source: "default" } : { source: "override", inherited: "10 seconds" }} onReset={() => form.set("idle_timeout_s", "10")} {...form.field("idle_timeout_s")}>
             {(control) => <UnitInput {...control} value={v.idle_timeout_s} onChange={(x) => form.set("idle_timeout_s", x)} unit="seconds" />}
           </SettingField>
           <When applies={v.proto === "dns"}>
-            <SettingField label="Largest UDP answer" help="An answer larger than this is cut short over UDP, and the device asks again over TCP." provenance={v.udp_payload === "1232" ? { source: "default" } : { source: "override", inherited: "1232 bytes" }} onReset={() => form.set("udp_payload", "1232")} {...form.field("udp_payload")}>
+            <SettingField copied label="Largest UDP answer" help="An answer larger than this is cut short over UDP, and the device asks again over TCP." provenance={v.udp_payload === "1232" ? { source: "default" } : { source: "override", inherited: "1232 bytes" }} onReset={() => form.set("udp_payload", "1232")} {...form.field("udp_payload")}>
               {(control) => <UnitInput {...control} value={v.udp_payload} onChange={(x) => form.set("udp_payload", x)} unit="bytes" />}
             </SettingField>
           </When>
           <SettingField
+            copied
             label={LABELS.ips}
             help={deviceIpHelp(v)}
             provenance={v.ips.length === 0 ? { source: "default" } : { source: "override", inherited: v.where === "one" ? "the address it listens on" : "none" }}

@@ -30,6 +30,8 @@ import { DeleteObject, useUses } from "@/features/lists/delete";
 import { EditFrame, marked } from "@/features/lists/edit-frame";
 import { useListsForm, type Inherit } from "@/features/lists/entity-form";
 import { FEED_LAYERS } from "@/features/lists/inherit";
+import { InheritsPanel } from "@/features/lists/live";
+import { overriddenIn } from "@/features/lists/settings";
 import type { FeedSearch } from "@/features/lists/search";
 import { FeedAdvanced } from "./advanced";
 import { FEED_STATE, bundlesOf, effectivePolicy, feedFollowKey, feedState, getFeedResolved, replacesEntries, rereadFileOut, useFeedDraftResolved, useResolvedFeed } from "./data";
@@ -39,7 +41,7 @@ import { ManualFileEditor } from "./manual-file";
 import { createLine, replaced } from "./manual-line";
 import { FeedOverview } from "./overview";
 import { RuleHandling, type FeedForm } from "./rule-handling";
-import { FEED_LABELS, FeedBasics, SafetyCheckSetting, UpdateGates } from "./settings";
+import { FEED_LABELS, FeedBasics, SafetyCheckSetting, UpdateGates, feedSettingLabel, sayFeed } from "./settings";
 import { Updates } from "./updates";
 
 /**
@@ -336,6 +338,7 @@ function FeedBody({ feed, view }: Readonly<{ feed: FeedDef; view: ResolvedView }
         impact={<FeedImpact api={api} saved={feed} />}
         fields={
           <>
+            <InheritsPanel view={view} own="This feed" what="feed" onInherit={(keys) => keys.forEach(api.reset)} items={overriddenIn(api, { label: feedSettingLabel, say: (p, x) => sayFeed(api.v, p, x) })} />
             <FeedBasics api={api} formats={moduleFormats(module)} formatsNote={formatsNote(module)} />
             <RuleHandling api={api} />
             <SafetyCheckSetting api={api} />

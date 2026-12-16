@@ -177,23 +177,23 @@ describe("an upstream", () => {
     const chain = await screen.findByRole("list", { name: "Where its settings come from" }, T);
     expect(chain).toHaveTextContent("Picket's defaults");
     expect(within(chain).getByRole("link", { name: "Preset: Quad9 (quad9)" })).toBeInTheDocument();
-    expect(chain).toHaveTextContent("This upstream (2 set here)");
+    expect(chain).toHaveTextContent("This upstream (2 overridden)");
     // Set here: marked, with what Reset brings back. Inherited: muted, with where it comes from.
     const ip = fieldOf(form, /^IP address/);
     expect(ip).toHaveAttribute("data-live", "override");
     expect(within(ip).getByLabelText(/^IP address/)).toHaveValue("9.9.9.11");
-    expect(within(ip).getByRole("button", { name: "Reset IP address to 9.9.9.9 from the preset Quad9" })).toHaveTextContent("Reset to 9.9.9.9 from the preset Quad9");
+    expect(within(ip).getByRole("button", { name: "Inherit IP address: 9.9.9.9, from preset Quad9" })).toHaveTextContent("Inherit");
     const port = fieldOf(form, /^Port/);
     expect(port).toHaveAttribute("data-live", "inherited");
-    expect(port).toHaveTextContent("From preset Quad9 (quad9)");
+    expect(port).toHaveTextContent("Inherited from preset Quad9 (quad9)");
     expect(within(port).getByLabelText(/^Port/)).toHaveValue("853");
     // The section says what is custom at a glance.
-    expect(within(form).getByText("2 set here · 3 from preset")).toHaveAttribute("data-slot", "section-tally");
+    expect(within(form).getByText("2 overridden · 3 from preset")).toHaveAttribute("data-slot", "section-tally");
     // Typing makes a value set here at once.
     await user.clear(within(port).getByLabelText(/^Port/));
     await user.type(within(port).getByLabelText(/^Port/), "8853");
     expect(fieldOf(form, /^Port/)).toHaveAttribute("data-live", "override");
-    await user.click(within(ip).getByRole("button", { name: /^Reset IP address/ }));
+    await user.click(within(ip).getByRole("button", { name: /^Inherit IP address/ }));
     expect(within(form).getByLabelText(/^IP address/)).toHaveValue("9.9.9.9");
     await user.click(within(form).getByRole("button", { name: "Save upstream" }));
     await waitFor(() => expect(mutations(calls)).toHaveLength(1), T);
@@ -238,7 +238,7 @@ describe("an upstream", () => {
     await waitFor(() => expect(within(form).getByLabelText(/^Port/)).toHaveValue("853"), T);
     await user.click(within(form).getByRole("radio", { name: "Plain DNS (UDP)" }));
     expect(within(form).getByLabelText(/^Port/)).toHaveValue("53");
-    await user.click(within(form).getByRole("button", { name: /^Reset Protocol/ }));
+    await user.click(within(form).getByRole("button", { name: /^Inherit Protocol/ }));
     expect(within(form).getByLabelText(/^Port/)).toHaveValue("853");
   });
 
@@ -295,7 +295,7 @@ describe("an upstream", () => {
     await user.click(await screen.findByRole("option", { name: "Second IPv4 address" }, T));
     // What the preset gives, as core builds it, from preset.
     await waitFor(() => expect(within(form).getByLabelText(/^IP address/)).toHaveValue("149.112.112.112"), T);
-    expect(fieldOf(form, /^TLS name/)).toHaveTextContent("From preset Quad9 (quad9)");
+    expect(fieldOf(form, /^TLS name/)).toHaveTextContent("Inherited from preset Quad9 (quad9)");
     expect(within(form).getByLabelText(/^Operator/)).toHaveValue("quad9");
     await user.type(within(form).getByLabelText("Name"), "Quad9 second");
     await user.click(within(form).getByRole("button", { name: "Create upstream" }));
@@ -312,7 +312,7 @@ describe("an upstream", () => {
     const dialog = within(await screen.findByRole("dialog", { name: "Change preset" }, T));
     await user.click(dialog.getByRole("radio", { name: "Preset: Cloudflare (cloudflare)" }));
     const changes = await dialog.findByRole("region", { name: "What changes" }, T);
-    await waitFor(() => expect(changes).toHaveTextContent("TLS name: dns.quad9.net → one.one.one.one (set here: it keeps its own value)"), T);
+    await waitFor(() => expect(changes).toHaveTextContent("TLS name: dns.quad9.net → one.one.one.one (overridden: it keeps its own value)"), T);
     expect(changes).toHaveTextContent("Operator: quad9 → cloudflare");
     await user.click(dialog.getByRole("button", { name: "Use this preset" }));
     const form = screen.getByRole("form", { name: "Edit upstream" });
@@ -338,7 +338,7 @@ describe("an upstream", () => {
     // Every field from the preset, and nothing to save or delete.
     const endpoint = screen.getByRole("region", { name: "Endpoint" });
     expect(endpoint).toHaveTextContent("2606:4700:4700::1111");
-    expect(endpoint).toHaveTextContent("From preset Cloudflare (cloudflare)");
+    expect(endpoint).toHaveTextContent("Inherited from preset Cloudflare (cloudflare)");
     expect(screen.queryByRole("form")).toBeNull();
     expect(screen.queryByRole("button", { name: /Save|Delete/ })).toBeNull();
     expect(mutations(calls)).toHaveLength(0);
@@ -432,7 +432,7 @@ describe("an upstream group", () => {
     const chain = await screen.findByRole("list", { name: "Where its settings come from" }, T);
     expect(chain).toHaveTextContent("Picket's defaults");
     expect(within(chain).getByRole("link", { name: "Preset: Cloudflare (cloudflare)" })).toHaveAttribute("href", "/upstreams?presets=group-cloudflare");
-    expect(chain).toHaveTextContent("This group (nothing set here)");
+    expect(chain).toHaveTextContent("This group (nothing overridden)");
     // The preset's members, read-only, each a link to the member, in the preset's order.
     const members = await within(form).findByRole("list", { name: "Members from the preset" }, T);
     await waitFor(() => expect(within(members).getAllByRole("listitem")).toHaveLength(5), T);
@@ -451,10 +451,10 @@ describe("an upstream group", () => {
     // The strategy is the preset's until chosen here; Reset gives it back.
     const strategy = within(form).getByRole("group", { name: "How an upstream is picked" });
     expect(strategy).toHaveAttribute("data-live", "inherited");
-    expect(strategy.parentElement).toHaveTextContent("From preset Cloudflare (cloudflare)");
+    expect(strategy.parentElement).toHaveTextContent("Inherited from preset Cloudflare (cloudflare)");
     await user.click(within(strategy).getByRole("radio", { name: "In order" }));
     expect(within(form).getByRole("group", { name: "How an upstream is picked" })).toHaveAttribute("data-live", "override");
-    expect(within(form).getByRole("button", { name: "Reset How an upstream is picked to Fastest from the preset Cloudflare" })).toBeInTheDocument();
+    expect(within(form).getByRole("button", { name: "Inherit How an upstream is picked: Fastest, from preset Cloudflare" })).toBeInTheDocument();
     await user.click(within(form).getByRole("button", { name: "Save upstream group" }));
     await waitFor(() => expect(mutations(calls)).toHaveLength(1), T);
     // The stored form: its own upstreams, the slots it leaves out, what it sets; never the members.

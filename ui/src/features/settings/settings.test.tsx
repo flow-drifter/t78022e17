@@ -142,11 +142,11 @@ describe("the settings draft", () => {
     renderApp("/settings?tab=web");
     // The fixture's port differs from core's default: Set here, with what the default would be.
     const field = (await screen.findByLabelText("Web port", undefined, T)).closest("[data-slot=field]") as HTMLElement;
-    expect(within(field).getByText("Set here")).toBeInTheDocument();
-    expect(field).toHaveTextContent("Default would be 8443.");
-    await user.click(within(field).getByRole("button", { name: "Reset Web port" }));
+    expect(within(field).getByText("Overridden")).toBeInTheDocument();
+    expect(field).toHaveTextContent("8443, Picket default");
+    await user.click(within(field).getByRole("button", { name: /^Inherit Web port/ }));
     expect(screen.getByLabelText("Web port")).toHaveValue(8443);
-    expect(within(field).getByText("Default")).toBeInTheDocument();
+    expect(within(field).getByText("Picket default")).toBeInTheDocument();
     await save(user, true);
     await waitFor(() => expect(puts(calls)).toHaveLength(1), T);
     expect(puts(calls)[0]!.body).toEqual({ web: { port: null } });
@@ -159,9 +159,9 @@ describe("the settings draft", () => {
     const { calls } = mockApi([{ method: "GET", path: "/settings", body: stored }, { method: "PUT", path: "/settings", body: VIEW }, ...NET]);
     renderApp("/settings?tab=dnssec");
     const field = (await screen.findByLabelText("Cross-check", undefined, T)).closest("[data-slot=field]") as HTMLElement;
-    expect(within(field).getByText("Set here")).toBeInTheDocument();
-    await user.click(within(field).getByRole("button", { name: /^Reset/ }));
-    expect(within(field).getByText("Default")).toBeInTheDocument();
+    expect(within(field).getByText("Overridden")).toBeInTheDocument();
+    await user.click(within(field).getByRole("button", { name: /^Inherit / }));
+    expect(within(field).getByText("Picket default")).toBeInTheDocument();
     await save(user);
     await waitFor(() => expect(puts(calls)).toHaveLength(1), T);
     expect(puts(calls)[0]!.body).toEqual({ crosscheck: null });
@@ -175,12 +175,12 @@ describe("the settings draft", () => {
     renderApp("/settings?tab=dnssec");
     const field = (label: string) => screen.getByLabelText(label).closest("[data-slot=field]") as HTMLElement;
     await screen.findByLabelText("Cross-check lookup limit", undefined, T);
-    await user.click(within(field("Cross-check lookup limit")).getByRole("button", { name: /^Reset/ }));
-    expect(within(field("Cross-check lookup limit")).getByText("Default")).toBeInTheDocument();
+    await user.click(within(field("Cross-check lookup limit")).getByRole("button", { name: /^Inherit / }));
+    expect(within(field("Cross-check lookup limit")).getByText("Picket default")).toBeInTheDocument();
     // The other field set here stays so; edited to what it inherits, it is still set here.
     const negative = "Check answers that say a name does not exist";
     await user.click(screen.getByLabelText(negative));
-    expect(within(field(negative)).getByText("Set here")).toBeInTheDocument();
+    expect(within(field(negative)).getByText("Overridden")).toBeInTheDocument();
     await save(user);
     await waitFor(() => expect(puts(calls)).toHaveLength(1), T);
     expect(puts(calls)[0]!.body).toEqual({ crosscheck: { max_per_minute: null, negative: true } });
@@ -240,7 +240,7 @@ describe("the settings draft", () => {
     const { calls } = mockApi([...core.routes, ...NET]);
     renderApp("/settings?tab=dnssec");
     const field = (await screen.findByLabelText("Cross-check", undefined, T)).closest("[data-slot=field]") as HTMLElement;
-    await user.click(within(field).getByRole("button", { name: /^Reset/ }));
+    await user.click(within(field).getByRole("button", { name: /^Inherit / }));
     // Another admin pins a field of it at its default: no value changes.
     core.elsewhere({ crosscheck: { max_per_minute: 60 } });
     await save(user);
@@ -548,22 +548,22 @@ describe("the tabs", () => {
     renderApp("/settings?tab=alerts");
     const offline = (await screen.findByLabelText("An edge is offline", undefined, T)).closest("[data-slot=field]") as HTMLElement;
     expect(screen.getByLabelText("An edge is offline")).toHaveValue("10");
-    expect(within(offline).getByText("Set here")).toBeInTheDocument();
+    expect(within(offline).getByText("Overridden")).toBeInTheDocument();
     expect(offline).toHaveTextContent("The alert opens once the condition has held for 10 min");
     // A kind at its default says so; no kind of temporary allow is offered (an allow is history).
     const feed = screen.getByLabelText("A feed cannot be downloaded").closest("[data-slot=field]") as HTMLElement;
-    expect(within(feed).getByText("Default")).toBeInTheDocument();
+    expect(within(feed).getByText("Picket default")).toBeInTheDocument();
     expect(screen.queryByLabelText(/allow/i)).toBeNull();
     // A row whose number was cleared says so by the row's name, and nothing is sent.
     await user.clear(screen.getByLabelText("A feed cannot be downloaded"));
     await save(user);
-    expect(await screen.findByText('"A feed cannot be downloaded" has no time: enter one, or Reset it to its default.', { selector: "[role=alert]" }, T)).toBeInTheDocument();
+    expect(await screen.findByText('"A feed cannot be downloaded" has no time: enter one, or inherit the default.', { selector: "[role=alert]" }, T)).toBeInTheDocument();
     expect(puts(calls)).toHaveLength(0);
-    await user.click(within(feed).getByRole("button", { name: "Reset A feed cannot be downloaded" }));
+    await user.click(within(feed).getByRole("button", { name: /^Inherit A feed cannot be downloaded/ }));
     // A delay stored for a kind the page cannot say honours one: shown, with Remove.
     const others = document.querySelector("[data-slot=other-delays]") as HTMLElement;
     expect(others).toHaveTextContent("core_disk_low");
-    await user.click(within(offline).getByRole("button", { name: "Reset An edge is offline" }));
+    await user.click(within(offline).getByRole("button", { name: /^Inherit An edge is offline/ }));
     expect(screen.getByLabelText("An edge is offline")).toHaveValue("5");
     await save(user);
     await waitFor(() => expect(puts(calls)).toHaveLength(1), T);

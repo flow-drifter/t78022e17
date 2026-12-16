@@ -42,7 +42,6 @@ function PolicySetting({ api, option, manual }: Readonly<{ api: FeedForm; option
       error={f.error}
       provenance={api.prov(path, (v) => label(POLICY_OPTION, typeof v === "string" ? v : policyDefault(option, manual)))}
       onReset={() => api.reset(path)}
-      live={!!api.inheritance}
     >
       {(control) => <IdSelect {...control} value={value} onChange={(v) => (v === null ? api.reset(path) : api.set(path, v))} options={["keep", "drop"].map((v) => ({ value: v, label: label(POLICY_OPTION, v) }))} className="w-full sm:w-80" />}
     </SettingField>
@@ -50,7 +49,7 @@ function PolicySetting({ api, option, manual }: Readonly<{ api: FeedForm; option
 }
 
 /** A rule type's handling in words: its mode, and an aggregate's expiry. */
-function modeWords(v: unknown): string {
+export function modeWords(v: unknown): string {
   const spec = (v ?? {}) as { mode?: string; expire_after?: string | null };
   const mode = label(FEED_MODE, spec.mode ?? "replace");
   return spec.mode === "aggregate" && spec.expire_after ? `${mode}, removed after ${formatSeconds(parseDuration(spec.expire_after))}` : mode;
@@ -81,7 +80,6 @@ function ModeSetting({ api, type }: Readonly<{ api: FeedForm; type: (typeof RULE
       error={f.error}
       provenance={api.prov(path, modeWords)}
       onReset={() => api.reset(path)}
-      live={!!api.inheritance}
     >
       {(control) => (
         <div className="space-y-2">

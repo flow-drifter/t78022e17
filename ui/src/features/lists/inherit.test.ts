@@ -195,7 +195,7 @@ describe("upstreams and groups (#12, decision record 0220)", () => {
     const set = new Set(["a", "b"]);
     const t = tallyOf(["a", "b", "c", "d", "e"], (p) => set.has(p), (p) => (p === "e" ? { source: "default" } : { source: "preset", preset: "Quad9" }));
     expect(t).toEqual({ set: 2, preset: 2, default: 1 });
-    expect(tallyWords(t)).toBe("2 set here · 2 from preset · 1 default");
+    expect(tallyWords(t)).toBe("2 overridden · 2 from preset · 1 default");
     expect(tallyWords({ set: 0, preset: 0, default: 3 })).toBe("3 defaults");
   });
 });

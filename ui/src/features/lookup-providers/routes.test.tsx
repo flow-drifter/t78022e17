@@ -34,7 +34,7 @@ describe("an HTTP lookup provider's routes", () => {
     // The proxy resolves its names: no DNS group is offered.
     expect(within(form).queryByText(/Inherited: core's resolver on core/)).toBeNull();
     // Set here, with Reset back to direct.
-    await user.click(within(form).getByRole("button", { name: /^Reset Proxy/ }));
+    await user.click(within(form).getByRole("button", { name: /^Inherit Proxy/ }));
     expect(within(form).getByRole("button", { name: "Proxy" })).toHaveTextContent("Direct connection (no proxy)");
     // Choosing the dns module drops the HTTP routes set here (core refuses them on it); back on
     // an HTTP module they start direct again.
@@ -80,7 +80,7 @@ describe("an HTTP lookup provider's routes", () => {
     await user.click(picker.getByRole("button", { name: /Egress/ }));
     expect(routes()).toEqual(["Its names: resolved by proxy egress, never by a DNS group."]);
     // Reset to direct: the chosen group's route again.
-    await user.click(within(form).getByRole("button", { name: /^Reset Proxy/ }));
+    await user.click(within(form).getByRole("button", { name: /^Inherit Proxy/ }));
     expect(routes()).toEqual(["Its names resolve through the group's upstreams through proxy Egress (egress)."]);
     // Reset the group: inherited again.
     await user.click(within(form).getByRole("button", { name: "Inherit again" }));

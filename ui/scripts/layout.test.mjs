@@ -75,7 +75,6 @@ test("side-by-side fields align their labels and controls and stack on phones", 
   const forms = [
     { path: "/sqs-queues", button: "New queue", name: "New SQS queue", pairs: [["Name", "ID"]] },
     { path: "/proxies", button: "New proxy", name: "New proxy", pairs: [["Name", "ID"], ["Protocol", "Proxy address"]] },
-    { path: "/new/upstream", name: "New upstream", pairs: [["IP address", "Port"]] },
     { path: "/devices/5d1c7a40-3b8e-4f26-9a71-6e0b52c4d917", button: "Preview a query", name: "Preview a query", pairs: [["Edge", "Device"], ["Source address", "Name"], ["Query type", "Compare with"]] },
   ];
   for (const width of [1440, 640, 390]) {
@@ -380,7 +379,7 @@ test("presets, a group's preset members and the new-group dialog fit a phone vie
   assert.ok(await members.evaluate(list => [...list.querySelectorAll("button")].every(b => b.getBoundingClientRect().right <= list.getBoundingClientRect().right)), "Leave out and Include stay inside their rows");
   await fits("group page");
   await open(page, "/upstreams/quad9-ecs");
-  await page.getByRole("button", { name: /^Reset IP address/ }).waitFor();
+  await page.getByRole("button", { name: /^Inherit IP address/ }).waitFor();
   await fits("upstream page");
   await open(page, "/lookup-providers/q9?tab=settings");
   await page.getByRole("button", { name: "Upstream group", exact: true }).click();
