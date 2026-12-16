@@ -78,7 +78,7 @@
     const style = document.createElement("style");
     style.textContent = `
       :host {
-        font-family: Inter, "UI Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+        font-family: "UI Sans", Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
         font-size: 12px;
         line-height: 1.4;
         -webkit-font-smoothing: antialiased;
@@ -300,23 +300,23 @@
         display: flex;
         justify-content: space-between;
         gap: 12px;
-        padding: 2px 0;
-        font-size: 11.5px;
+        padding: 3px 0;
+        font-size: 12.5px;
       }
-      .pop-k { color: var(--pg-muted); }
+      .pop-k {
+        color: var(--pg-key);
+        font-weight: 400;
+      }
       .pop-v {
-        color: var(--pg-fg);
-        font-weight: 500;
+        color: var(--pg-val);
+        font-weight: 400;
         text-align: right;
-      }
-      .pop-v.mono {
-        font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-        font-size: 11px;
+        font-variant-numeric: tabular-nums;
       }
       .pop-note {
         margin-top: 6px;
-        font-size: 11px;
-        color: var(--pg-muted);
+        font-size: 11.5px;
+        color: var(--pg-val);
         word-break: break-word;
       }
       .pop-note.warn {
@@ -389,8 +389,9 @@
       lastDark = dark;
       const vars = dark
         ? {
-            "--pg-fg": "#eef0f4",
-            "--pg-muted": "#9aa3b2",
+            "--pg-fg": "#f9fafa",
+            "--pg-key": "#dee0e3",
+            "--pg-val": "rgba(255, 255, 255, 0.65)",
             "--pg-login-muted": "#9aa3b2",
             "--pg-icon": "#9aa3b2",
             "--pg-hover-bg": "rgba(255, 255, 255, 0.08)",
@@ -409,7 +410,8 @@
           }
         : {
             "--pg-fg": "#212327",
-            "--pg-muted": "#5c6470",
+            "--pg-key": "#212327",
+            "--pg-val": "#5c6470",
             "--pg-login-muted": "#6b7280",
             "--pg-icon": "#808893",
             "--pg-hover-bg": "rgba(33, 35, 39, 0.06)",
@@ -546,14 +548,14 @@
       };
     }
 
-    function kvRow(label, value, mono) {
+    function kvRow(label, value) {
       const row = document.createElement("div");
       row.className = "pop-row";
       const k = document.createElement("span");
       k.className = "pop-k";
       k.textContent = label;
       const v = document.createElement("span");
-      v.className = mono ? "pop-v mono" : "pop-v";
+      v.className = "pop-v";
       v.textContent = value;
       row.append(k, v);
       return row;
@@ -615,7 +617,7 @@
         secHead.append(secTitle, chipEl(st.edgeActive ? "Running" : "Stopped", st.edgeActive));
         edgeSec.appendChild(secHead);
         if (st.edgeVersion) {
-          edgeSec.appendChild(kvRow("Version", st.edgeVersion, true));
+          edgeSec.appendChild(kvRow("Version", st.edgeVersion));
         }
         popover.appendChild(edgeSec);
       }
@@ -628,16 +630,16 @@
       gTitle.textContent = "Picket Guard";
       gHead.append(gTitle, chipEl(st.guardBadge, st.guardOk));
       guardSec.appendChild(gHead);
-      guardSec.appendChild(kvRow("Mode", st.mode, false));
+      guardSec.appendChild(kvRow("Mode", st.mode));
       if (st.guardVersion) {
-        guardSec.appendChild(kvRow("Version", st.guardVersion, true));
+        guardSec.appendChild(kvRow("Version", st.guardVersion));
       }
       const checkedLabel = st.checkedAtUnix
         ? `${st.age} (${new Date(st.checkedAtUnix * 1000).toLocaleTimeString()})`
         : st.age;
-      guardSec.appendChild(kvRow("Last self-test", checkedLabel, false));
+      guardSec.appendChild(kvRow("Last self-test", checkedLabel));
       if (st.repairCount !== null) {
-        guardSec.appendChild(kvRow("Repairs", String(st.repairCount), false));
+        guardSec.appendChild(kvRow("Repairs", String(st.repairCount)));
       }
       if (st.failures.length > 0) {
         const note = document.createElement("div");
