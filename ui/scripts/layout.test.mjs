@@ -75,7 +75,6 @@ test("side-by-side fields align their labels and controls and stack on phones", 
   const forms = [
     { path: "/sqs-queues", button: "New queue", name: "New SQS queue", pairs: [["Name", "ID"]] },
     { path: "/proxies", button: "New proxy", name: "New proxy", pairs: [["Name", "ID"], ["Protocol", "Proxy address"]] },
-    { path: "/new/upstream", name: "New upstream", pairs: [["IP address", "Port"]] },
     { path: "/devices/5d1c7a40-3b8e-4f26-9a71-6e0b52c4d917", button: "Preview a query", name: "Preview a query", pairs: [["Edge", "Device"], ["Source address", "Name"], ["Query type", "Compare with"]] },
   ];
   for (const width of [1440, 640, 390]) {
@@ -380,7 +379,7 @@ test("presets, a group's preset members and the new-group dialog fit a phone vie
   assert.ok(await members.evaluate(list => [...list.querySelectorAll("button")].every(b => b.getBoundingClientRect().right <= list.getBoundingClientRect().right)), "Leave out and Include stay inside their rows");
   await fits("group page");
   await open(page, "/upstreams/quad9-ecs");
-  await page.getByRole("button", { name: /^Reset IP address/ }).waitFor();
+  await page.getByRole("button", { name: /^Inherit IP address/ }).waitFor();
   await fits("upstream page");
   await open(page, "/lookup-providers/q9?tab=settings");
   await page.getByRole("button", { name: "Upstream group", exact: true }).click();
@@ -392,7 +391,7 @@ test("presets, a group's preset members and the new-group dialog fit a phone vie
   // A preset's two-value parameter is the app's radio group, as the preset itself is chosen: rows
   // of the same height and border, inside the dialog.
   await dialog.getByRole("radio", { name: "Quad9 (quad9)" }).check();
-  const transport = dialog.getByRole("group", { name: "Transport" });
+  const transport = dialog.getByRole("radiogroup", { name: "Transport" });
   await transport.getByRole("radio", { name: "DNS over TLS" }).waitFor();
   const rows = async group => group.evaluate(el => [...el.querySelectorAll("input[type=radio]")].map(r => {
     const row = r.parentElement;
@@ -400,7 +399,7 @@ test("presets, a group's preset members and the new-group dialog fit a phone vie
     return { height: Math.round(row.getBoundingClientRect().height), border: cs.borderTopWidth, radius: cs.borderTopLeftRadius, right: row.getBoundingClientRect().right };
   }));
   const params = await rows(transport);
-  const presets = await rows(dialog.getByRole("group", { name: "Start from" }));
+  const presets = await rows(dialog.getByRole("radiogroup", { name: "Start from" }));
   assert.equal(params.length, 2);
   assert.ok(params.every(r => r.border === presets[0].border && r.radius === presets[0].radius), "the same border as the preset's choice");
   assert.ok(params.every(r => r.right <= box.x + box.width), "the parameter's rows stay inside the dialog");

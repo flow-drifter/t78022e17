@@ -1,7 +1,7 @@
 // Where a setting's value comes from, as far as core's document tells it (DESIGN §6.3,
 // terminology §4 "Setting provenance"). Core does not yet report which fields were set by the
 // admin (API-NEEDS A-11), and stores a default the same way as a value typed in. So "Default"
-// here means "the same as the default the OpenAPI document states", and "Set here" means "differs
+// here means "the same as the default the OpenAPI document states", and "Changed" means "differs
 // from it": honest about the value in effect, and all the document can tell. The managed and
 // preset sources are an object's own rules and stay with its feature, as does leaving out a field
 // whose default is a reference to another object rather than a setting.
@@ -12,7 +12,7 @@ import { classify, clone, type JSONSchema, type SchemaRoot } from "./schema";
 /** A field inside a schema: `"log"`, `"block_response.ttl"`, or its keys as a list. */
 export type FieldPath = string | readonly string[];
 
-/** "Default" or "Set here", in the shape `SettingField` takes as `provenance`. */
+/** "Default" or "Changed", in the shape `SettingField` takes as `provenance`. */
 export type SchemaProvenance = { source: "default" } | { source: "override"; /** The default, in words. */ inherited?: string };
 
 const MAX_DEPTH = 32;
@@ -81,7 +81,7 @@ const cache = new Map<string, unknown>();
 /**
  * The default core's OpenAPI document states for a field of a component: `schemaDefault(
  * "ProfileDef", "block_response.ttl")` is 10. Undefined when the document states none. The value
- * is a copy: it can be written into a form as the Reset value.
+ * is a copy: it can be written into a form as the default.
  */
 export function schemaDefault(component: string, path: FieldPath = []): unknown {
   const id = `${component}\n${keys(path).join("\n")}`;
@@ -102,7 +102,7 @@ export function isSchemaDefault(component: string, path: FieldPath, value: unkno
 
 /**
  * The provenance of a field's value for `SettingField`: Default when it equals the document's
- * default, else Set here, with the default in words (`say`) as what Reset would bring back. Null
+ * default, else Changed, with the default in words (`say`). Null
  * when the document states no default: then nothing is claimed, and the field shows no tag.
  */
 export function schemaProvenance(component: string, path: FieldPath, value: unknown, say?: (def: unknown) => string): SchemaProvenance | null {

@@ -21,11 +21,34 @@ export interface ControlProps {
  */
 export function FieldGrid({ children, className }: { children: React.ReactNode; className?: string }) {
   return (
-    <div className={cn("grid gap-3 sm:grid-cols-2 sm:*:row-span-2 sm:*:grid-rows-subgrid sm:*:*:grid", className)}>
-      {children}
-    </div>
+    <FieldRows value={false}>
+      <div className={cn("grid gap-3 sm:grid-cols-2 sm:*:row-span-2 sm:*:grid-rows-subgrid sm:*:*:grid", className)}>{children}</div>
+    </FieldRows>
   );
 }
+
+/**
+ * Whether fields are rows of a form section (`patterns/form.tsx`): the name, with the value's source
+ * under it, on the left, and the help and the control on the right, so a section's names and
+ * sources read down one column. Where the section is narrow (a phone, a dialog) the two stack.
+ */
+export const FieldRows = React.createContext(false);
+
+/** A field as a row of its section: its frame, its two sides, and the mark of an override at the section's edge. */
+export const ROW = {
+  row: "relative grid min-w-0 gap-x-8 gap-y-1.5 border-t pt-4 first:border-t-0 first:pt-0 @2xl:grid-cols-[13rem_minmax(0,1fr)]",
+  name: "grid min-w-0 content-start gap-0.5",
+  value: "grid min-w-0 max-w-3xl content-start gap-1.5",
+  mark: "before:absolute before:top-4 before:bottom-0 before:-left-4 before:w-[3px] before:bg-primary first:before:top-0",
+};
+
+/** A field outside a form section: its parts under each other. */
+export const STACKED = {
+  row: "grid min-w-0 max-w-3xl gap-1.5",
+  name: "contents content-start gap-1.5",
+  value: "contents content-start gap-1.5",
+  mark: "border-l-2 border-primary pl-3",
+};
 
 /**
  * A labelled control with its help always visible and its error beside it. `children` is a
@@ -36,20 +59,23 @@ export function Field({
   help,
   error,
   required,
-  aside,
+  source,
   after,
   id: idProp,
   live,
+  labelHidden,
   children,
   className,
 }: {
   label: React.ReactNode;
+  /** The section's title already names its one field: the label is for a screen reader alone, and the control takes the section's width. */
+  labelHidden?: boolean;
   /** One or two sentences: what the setting does and where it applies. Not a tooltip. */
   help?: React.ReactNode;
   error?: string | null;
   required?: boolean;
-  /** Shown at the end of the label's line: provenance, Reset. */
-  aside?: React.ReactNode;
+  /** Where the value comes from, under the label (`patterns/setting-field.tsx`). */
+  source?: React.ReactNode;
   /** Shown under the control: the effective value in words, what is inherited. */
   after?: React.ReactNode;
   /** The control's id, when a test or a link needs a stable one. */
@@ -68,12 +94,19 @@ export function Field({
   if (describedBy) control["aria-describedby"] = describedBy;
   if (error) control["aria-invalid"] = true;
   if (required) control["aria-required"] = true;
+  const rows = React.useContext(FieldRows) && !labelHidden;
+  const at = rows ? ROW : STACKED;
+  const helpText = help && (
+    <p id={helpId} className="text-small text-muted-foreground">
+      {help}
+    </p>
+  );
   return (
-    <div data-slot="field" data-invalid={error ? "" : undefined} data-live={live} className={cn("grid min-w-0 max-w-3xl gap-1.5", className)}>
-      <div className="contents content-start gap-1.5">
+    <div data-slot="field" data-invalid={error ? "" : undefined} data-live={live} className={cn(at.row, live === "override" && at.mark, className)}>
+      <div className={at.name}>
         <div className="flex flex-wrap items-baseline gap-x-3 gap-y-0.5">
           <span>
-            <label id={`${id}-label`} htmlFor={id} className="text-body font-medium">
+            <label id={`${id}-label`} htmlFor={id} className={labelHidden ? "sr-only" : "text-body font-medium"}>
               {label}
             </label>
             {/* Beside the label, not in it: the control's name stays the label's text; `aria-required` says the rest. */}
@@ -84,15 +117,12 @@ export function Field({
               </span>
             )}
           </span>
-          {aside}
+          {!rows && source}
         </div>
-        {help && (
-          <p id={helpId} className="text-small text-muted-foreground">
-            {help}
-          </p>
-        )}
+        {rows ? source : helpText}
       </div>
-      <div className="contents content-start gap-1.5">
+      <div className={at.value}>
+        {rows && helpText}
         {children(control)}
         {after}
         {error && (

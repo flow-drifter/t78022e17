@@ -8,7 +8,7 @@
 // shown as one setting but stored per field (`crosscheck.enabled`, …; #71): the page sends the
 // fields that changed only, so the others keep following core's defaults. Core answers
 // the value in effect and which keys it stores (`SettingsView.stored`, API-NEEDS A-11): a stored
-// key, or one the draft changes, is "Set here", even at its default (#71). Reset is the one way to remove a
+// key, or one the draft changes, is overridden, even at its default (#71). Inherit is the one way to remove a
 // stored value: it sends `null` for the key, and the setting then follows core's default, also
 // when a later version changes it. A value typed in that happens to equal the default is sent as
 // typed.
@@ -253,6 +253,16 @@ export function defaultWords(key: string): string | undefined {
   return valueWords(key, defaultOf(key));
 }
 
+/** A setting's value in words, one its tab draws itself included. */
+export function storedWords(key: string, value: unknown): string {
+  const plain = valueWords(key, value);
+  if (plain !== undefined) return plain;
+  if (key === "web.tls") return value === "file" ? "a certificate from files" : "a certificate from the LAN CA";
+  if (typeof value === "string" || typeof value === "number") return String(value);
+  if (value !== null && typeof value === "object" && "group" in value) return `the upstream group ${String(value.group)}`;
+  return "changed";
+}
+
 /** The keys whose value differs between two sets of values. */
 export function changedKeys(base: Values, values: Values): string[] {
   return SETTINGS.map((s) => s.key).filter((k) => !sameValue(k, base[k], values[k]));
@@ -439,7 +449,7 @@ export function validate(v: Values): Record<string, string> {
   for (const [kind, d] of Object.entries(delays ?? {})) {
     const secs = parseDuration(d);
     // A row whose number was cleared holds no time: say which one, by the name the row shows.
-    if (secs === null) badDelays.push(`"${delayLabel(kind)}" has no time: enter one, or Reset it to its default`);
+    if (secs === null) badDelays.push(`"${delayLabel(kind)}" has no time: enter one, or inherit the default`);
     else if (secs > 7 * 86_400) badDelays.push(`the delay for "${delayLabel(kind)}" must be at most 7 days`);
   }
   if (badDelays.length > 0) bad["alerts.delays"] = `${badDelays.join("; ")}.`.replace(/^./, (c) => c.toUpperCase());

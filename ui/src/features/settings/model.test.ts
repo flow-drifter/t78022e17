@@ -175,7 +175,7 @@ describe("the page's own checks keep core's bounds (settings.rs `validate`)", ()
 
   it("names a delay that has no time by the words its row shows, and keeps core's 7 days", () => {
     expect(problems({ "alerts.delays": { edge_offline: "7d", feed_down: "0s" } })).toEqual({});
-    expect(problems({ "alerts.delays": { edge_offline: "" } })["alerts.delays"]).toBe('"An edge is offline" has no time: enter one, or Reset it to its default.');
+    expect(problems({ "alerts.delays": { edge_offline: "" } })["alerts.delays"]).toBe('"An edge is offline" has no time: enter one, or inherit the default.');
     expect(problems({ "alerts.delays": { feed_down: "8d" } })["alerts.delays"]).toBe('The delay for "A feed cannot be downloaded" must be at most 7 days.');
   });
 

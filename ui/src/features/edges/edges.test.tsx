@@ -169,7 +169,7 @@ describe("an edge's settings, checked before saving", () => {
     expect(edgeProvenance("bundle_budget_mib", at(["bundle_budget_mib"]), view)).toEqual({ source: "override", inherited: "384 MiB" });
     expect(edgeProvenance("overlay_budget_mib", at(["overlay_budget_mib"]), { inherited: { overlay_budget_mib: 16 } })).toEqual({ source: "override", inherited: "16 MiB" });
     expect(edgeProvenance("logging.ssd_spool_max_mib", at(), view)).toEqual({ source: "default" });
-    expect(edgeProvenance("auto_update", at(["auto_update"]), view)).toEqual({ source: "override", inherited: "on" });
+    expect(edgeProvenance("auto_update", at(["auto_update"]), view)).toEqual({ source: "override", inherited: "On" });
   });
 });
 
@@ -902,8 +902,8 @@ describe("an edge's settings", () => {
     await user.clear(bundle);
     await user.type(bundle, "512");
     expect(bundle.closest("[data-slot=field]")?.querySelector("[data-provenance]")).toHaveAttribute("data-provenance", "override");
-    expect(within(form).getByText("Default would be 384 MiB.")).toBeInTheDocument();
-    await user.click(within(form).getByRole("button", { name: "Reset Memory for bundles" }));
+    expect(within(form).getByText("384 MiB, Picket default")).toBeInTheDocument();
+    await user.click(within(form).getByRole("button", { name: "Inherit Memory for bundles: 384 MiB, Picket default" }));
     expect(bundle).toHaveValue("384");
     // The log retention follows Settings: shown, with the reason, and not editable here.
     await user.click(within(form).getByRole("button", { name: /Query log delivery/ }));
@@ -1016,15 +1016,15 @@ describe("an edge's settings", () => {
     renderApp(`/edges/${EDGE_ID}?tab=settings`);
     const form = await screen.findByRole("form", { name: "Edge settings" }, T);
     const memory = within(form).getByRole("button", { name: /^Memory/ });
-    expect(memory).toHaveTextContent("Set here: Memory for bundles 384 MiB, the same as it would inherit");
+    expect(memory).toHaveTextContent("Overridden: Memory for bundles 384 MiB, the same as it would inherit");
     expect(memory).not.toHaveTextContent("Memory planned for lookup verdicts");
     const cache = within(form).getByRole("button", { name: /^Answer cache/ });
-    expect(cache).toHaveTextContent("Set here: Answer cache size 32 MiB");
+    expect(cache).toHaveTextContent("Overridden: Answer cache size 32 MiB");
     expect(cache).not.toHaveTextContent("the same as it would inherit");
     const delivery = within(form).getByRole("button", { name: /^Query log delivery/ });
     expect(delivery).toHaveTextContent("Request waterfalls Off, the same as it would inherit");
     // Nothing set here: says so.
-    expect(within(form).getByRole("button", { name: /^Limits per device/ })).toHaveTextContent("Nothing here is set on this object: everything is inherited.");
+    expect(within(form).getByRole("button", { name: /^Limits per device/ })).toHaveTextContent("Everything here is inherited.");
     // Pinning a value at what it inherits, here, is set here too.
     await user.click(within(form).getByRole("button", { name: /^Limits per device/ }));
     const qps = within(form).getByLabelText(/^Queries a second per device/);

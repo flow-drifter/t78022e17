@@ -8,6 +8,7 @@ import type { SettingsView } from "@/api/types";
 import { usePageDraftGuard } from "@/components/patterns/drafts";
 import { DraftMark, FormShell } from "@/components/patterns/form-shell";
 import { ImpactNote } from "@/components/patterns/impact";
+import { CompareOverrides, overriddenOf, type Overridden } from "@/components/patterns/overrides";
 import { Facts, PageHeader, Panel } from "@/components/patterns/page";
 import { ErrorState, RefetchError } from "@/components/patterns/states";
 import { Mono } from "@/components/patterns/text";
@@ -15,7 +16,7 @@ import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, 
 import { Skeleton } from "@/components/ui/skeleton";
 import { ObjectTabs } from "@/components/patterns/tabs";
 import { BackupTab } from "./backup";
-import { APPLIES_TEXT, FIELD_KEYS, FORM_TABS, LABELS, OLD_TABS, SETTING, SETTINGS_TABS, appliesLater, validate, type SettingsTab } from "./model";
+import { APPLIES_TEXT, FIELD_KEYS, FORM_TABS, LABELS, OLD_TABS, SETTING, SETTINGS, SETTINGS_TABS, appliesLater, storedWords, validate, type SettingsTab } from "./model";
 import { PasswordTab } from "./password";
 import { useSettingsForm, type MovedSetting, type SettingsFormApi } from "./settings-form";
 import { AUDIT_KEYS, AccessTab, AlertsTab, AuditsTab, DownloadsTab, RetentionTab } from "./settings-tabs";
@@ -243,6 +244,7 @@ function SettingsBody({ settings, tab }: { settings: ReturnType<typeof useSettin
           // Fields the sticky save bar would cover are scrolled clear of it when focused.
           <FormShell form={api.form} label="Settings" labels={LABELS} unshown={unshown} saveLabel="Save settings" savingLabel="Saving…" className="[&_:is(input,select,textarea,button,[tabindex])]:scroll-mb-28">
             <MovedNote api={api} />
+            <CompareOverrides what="installation" items={overriddenSettings(api)} onInherit={(keys) => api.reset(...keys)} />
             {tab === "web" && <AccessTab api={api} />}
             {tab === "retention" && <RetentionTab api={api} />}
             {tab === "alerts" && <AlertsTab api={api} />}
@@ -271,6 +273,11 @@ function SettingsBody({ settings, tab }: { settings: ReturnType<typeof useSettin
       </AlertDialog>
     </div>
   );
+}
+
+/** Every setting of the form's tabs that is stored or changed here, beside its default. */
+function overriddenSettings(api: SettingsFormApi): Overridden[] {
+  return overriddenOf(SETTINGS.map((s) => ({ key: s.key, label: s.label, now: storedWords(s.key, api.v[s.key]), provenance: api.prov(s.key) })));
 }
 
 export function SettingsPage() {

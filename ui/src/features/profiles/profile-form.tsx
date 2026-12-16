@@ -9,6 +9,7 @@ import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, 
 import { usePageDraftGuard } from "@/components/patterns/drafts";
 import type { SectionNote } from "@/components/patterns/form";
 import { useFormState, type FormApi } from "@/components/patterns/form-shell";
+import { overrideChanges, type Overridden } from "@/components/patterns/overrides";
 import type { Provenance } from "@/components/patterns/setting-field";
 import { qk, useEntities, useSaveEntity } from "@/api/queries";
 import { StaleEntity } from "@/api/errors";
@@ -19,7 +20,7 @@ import { at, mergeIntents, overlapsOf, sameJson } from "@/features/lists/inherit
 import { endFollow, followEffects, type Follow } from "@/features/rollout/follow";
 import { followConfigChange, useEdgeStatuses } from "@/features/rollout/rollout";
 import { getProfileResolved, profileFollowKey } from "./data";
-import { FIELDS, PROFILE_LAYERS, bodyOf, soundValues, changeLines, replacedLine, withoutSystem, changedFields, defaultOf, fieldOf, hiddenWhy, inheritedValues, overrideKey, overridesOf, provenanceOf, validateProfile, valueWords, valuesOf, withOverride, type ProfileField, type ProfileTab, type ProfileValues } from "./model";
+import { FIELDS, PROFILE_LAYERS, bodyOf, soundValues, changeLines, replacedLine, withoutSystem, changedFields, fieldOf, hiddenWhy, inheritIn, inheritedValues, overrideKey, overridesOf, overriddenSettings, provenanceOf, validateProfile, valueAt, valueWords, valuesOf, withOverride, type ProfileField, type ProfileTab, type ProfileValues } from "./model";
 
 /** Both sides changed these paths: the reader is asked before mine replaces theirs (#71). */
 /** The firewall settings core checks together: confirming needs entries added. */
@@ -35,6 +36,9 @@ function withPath(intent: Record<string, unknown>, path: string, value: unknown)
   const next = withPath(inner !== null && typeof inner === "object" && !Array.isArray(inner) ? (inner as Record<string, unknown>) : {}, rest.join("."), value);
   return Object.keys(next).length === 0 ? others : { ...others, [head]: next };
 }
+
+/** The paths a profile's values set here, with their values. */
+const overrideMap = (v: ProfileValues) => new Map(v.$overrides.map((p) => [p, valueAt(v, p)]));
 
 class NeedsConfirmation extends Error {
   constructor(
@@ -91,6 +95,12 @@ export interface ProfileFormApi {
   warnings: Issue[];
   /** Brings a problem's field into view: its tab, then the focus. Given to the page's click handler. */
   onProblemLink: (e: React.MouseEvent) => void;
+  /** The settings it overrides, each beside what it would inherit. */
+  overridden: Overridden[];
+  /** Takes these overrides out of the draft, in one change. */
+  inherit: (paths: string[]) => void;
+  /** What a save does to the overrides, for the save bar. */
+  changes: string;
   /** The dialogs the form may raise. */
   dialogs: React.ReactNode;
 }
@@ -135,7 +145,7 @@ export function useProfileForm({
   const savedOverrides = React.useMemo(() => overridesOf(view?.stored), [view]);
   const start = React.useMemo(() => valuesOf(saved ?? initial, saved ? savedOverrides : (initialOverrides ?? [])), [saved, initial, savedOverrides, initialOverrides]);
   const savedValues = React.useMemo(() => valuesOf(saved, savedOverrides), [saved, savedOverrides]);
-  // What the profile inherits: Reset brings it back, and "Set here" says it beside the value.
+  // What the profile inherits: Inherit brings it back, and says it beside an override.
   const inherited = React.useMemo(() => inheritedValues(view), [view]);
   const existingIds = React.useMemo(() => (profiles.data ?? []).map((p) => p.id ?? ""), [profiles.data]);
   const [asking, setAsking] = React.useState<{ lines: string[]; coupled: boolean; answer: (ok: boolean) => void } | null>(null);
@@ -292,14 +302,7 @@ export function useProfileForm({
     },
     [write, mark],
   );
-  const reset = (path: string) => {
-    const key = overrideKey(path);
-    if (key !== null && key !== path) {
-      // A blocked reply or the TTL range is inherited whole.
-      form.set(key as keyof ProfileValues, defaultOf(key, inherited) as never);
-    } else write(path, defaultOf(path, inherited));
-    mark(path, false);
-  };
+  const inherit = (paths: string[]) => form.update((x) => inheritIn(x, paths, inherited));
 
   // Core's problems by the field that shows them; the form's own are keyed by field already. A
   // problem whose field the form does not show with the profile's choices as they are, or that
@@ -397,7 +400,10 @@ export function useProfileForm({
     set,
     field,
     prov: (path) => provenanceOf(path, v, inherited),
-    reset,
+    overridden: overriddenSettings(v, inherited),
+    inherit,
+    changes: overrideChanges(overrideMap(start), overrideMap(v)),
+    reset: (path) => inherit([path]),
     errorsIn,
     notesIn: (paths) =>
       paths

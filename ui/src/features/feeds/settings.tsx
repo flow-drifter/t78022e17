@@ -12,12 +12,12 @@ import { Switch } from "@/components/ui/switch";
 import { useEntities } from "@/api/queries";
 import type { FeedDef } from "@/api/types";
 import { FEED_FORMATS } from "@/lib/feed-formats";
-import { CATEGORY, DOMAINS_AS, FEED_FORMAT, label, term } from "@/lib/terms";
+import { CATEGORY, DOMAINS_AS, FEED_FORMAT, POLICY_OPTION, label, term } from "@/lib/terms";
 import { escapeControl } from "@/lib/text";
 import { NameIdFields } from "@/features/lists/id-field";
-import { Setting, SettingsSection, type SettingSpec } from "@/features/lists/settings";
+import { Setting, SettingsSection, sayValue, type SettingSpec } from "@/features/lists/settings";
 import { bundlesOf, checkedAgainst } from "./data";
-import type { FeedForm } from "./rule-handling";
+import { POLICY_OPTION_NAME, modeWords, type FeedForm } from "./rule-handling";
 
 export const FEED_LABELS: Record<string, string> = {
   name: "Name",
@@ -48,6 +48,19 @@ export const FEED_LABELS: Record<string, string> = {
 const options = (terms: Record<string, { label: string }>) => Object.entries(terms).map(([value, t]) => ({ value, label: t.label }));
 const spec = (path: string, help: React.ReactNode, control: SettingSpec["control"], applies?: SettingSpec["applies"]): SettingSpec => ({ path, label: FEED_LABELS[path] ?? path, help, control, applies });
 const no = (reason: string) => ({ applies: false as const, reason });
+
+/** A feed setting's name, by its path. */
+export const feedSettingLabel = (path: string) => FEED_LABELS[path] ?? POLICY_OPTION_NAME[path.replace(/^rule_policy\./, "")] ?? path;
+
+/** A feed setting's value in words, by its path. */
+export function sayFeed(v: FeedDef, path: string, value: unknown): string {
+  const gate = gateSpecs(v).find((s) => s.path === path);
+  if (gate) return sayValue(gate, value);
+  if (path === "format_options.strict_hostnames") return value ? "Require IDNA2008 hostnames" : "Use compatible hostname matching";
+  if (path === "format_options.domains_as") return label(DOMAINS_AS, typeof value === "string" ? value : "exact");
+  if (path.startsWith("modes.")) return modeWords(value);
+  return label(POLICY_OPTION, typeof value === "string" ? value : "");
+}
 
 /** Name, id (while creating), whether it is on, its category and its format. */
 export function FeedBasics({

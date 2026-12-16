@@ -117,7 +117,7 @@ export function RetentionTab({ api }: { api: SettingsFormApi }) {
 
 function delayWords(value: string | null | undefined): string {
   const s = parseDuration(value);
-  if (s === null) return "No time entered: enter one, or Reset to the default.";
+  if (s === null) return "No time entered: enter one, or inherit the default.";
   return s === 0 ? "Alert immediately: the alert opens as soon as the condition is seen." : `The alert opens once the condition has held for ${formatSeconds(s)}.`;
 }
 

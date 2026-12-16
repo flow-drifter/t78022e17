@@ -7,6 +7,7 @@
 //! | `POST profile-drafts/resolve` | the view of a draft profile (a new one, a copy); changes nothing |
 //! | `GET edges/{id}/resolved` | an edge's intent, what it inherits from the defaults, what it runs with, each setting's source |
 //! | `POST edge-drafts/resolve` | the view of a draft edge; changes nothing |
+//! | `GET override-counts` | how many settings each object of every kind that inherits overrides |
 
 use axum::Json;
 use axum::extract::State;
@@ -14,6 +15,7 @@ use axum::http::StatusCode;
 use serde_json::Value;
 
 use crate::config::live::View;
+use crate::config::overrides::{self, OverrideCounts};
 use crate::config::{EntityKind, edge_live, layers, profile_live};
 use crate::state::SharedState;
 use crate::web::error::{ApiError, ApiJson, ApiPath, ApiResult};
@@ -79,6 +81,11 @@ fn draft(body: &Value, what: &str) -> ApiResult<()> {
     Ok(())
 }
 
+/// `GET override-counts`: one read for every list, so a list names it beside the objects it shows.
+async fn override_counts(State(s): State<SharedState>) -> ApiResult<Json<OverrideCounts>> {
+    Ok(Json(overrides::counts(&s.config.model().await?)))
+}
+
 async fn profile_draft(ApiJson(body): ApiJson<Value>) -> ApiResult<Json<View>> {
     draft(&body, "profile")?;
     let (managed, stored) = profile_live::split(&body);
@@ -113,6 +120,16 @@ fn edge_draft_schema(c: &mut Components) -> Value {
 /// The routes, with their operations (`web::openapi`).
 pub fn routes() -> Routes {
     Routes::new()
+        .route(
+            Op::get(
+                "/override-counts",
+                "getOverrideCounts",
+                "How many settings each object overrides, by kind and id, for every kind that inherits from defaults or a preset; an object that overrides none is left out",
+                "config",
+            )
+            .ok::<OverrideCounts>(),
+            override_counts,
+        )
         .route(
             Op::get(
                 "/profiles/{id}/resolved",

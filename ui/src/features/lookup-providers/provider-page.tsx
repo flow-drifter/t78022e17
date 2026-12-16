@@ -32,6 +32,7 @@ import { ConfigRollout } from "@/features/rollout/rollout";
 import { DeleteObject, useUses } from "@/features/lists/delete";
 import { EditFrame, LockNote, draftLock, marked } from "@/features/lists/edit-frame";
 import { useListsForm, type Inherit } from "@/features/lists/entity-form";
+import { moduleSettingOf, overriddenIn } from "@/features/lists/settings";
 import { checkNameId } from "@/features/lists/id-field";
 import { LOOKUP_LAYERS, keysOf, overridesOf, presetLayer, presetRefOf, presetTitle, rebase, sameJson, under, type PresetRef } from "@/features/lists/inherit";
 import { ChangePresetDialog, InheritsPanel, PresetParams, RemovePresetDialog, presetOfView, type PresetField } from "@/features/lists/live";
@@ -41,7 +42,7 @@ import type { NewFromPresetSearch } from "@/features/presets/search";
 import { LookupActivity } from "./activity";
 import { getResolved, lookupFollowKey, profilesAsking, providerWarnings, resetConnection, resolveDraft, useDraftResolved, useLookupModules, useResolvedProvider, type LookupModule, type Network } from "./data";
 import { LookupOverview } from "./overview";
-import { LOOKUP_LABELS, LookupBasics, LookupBehaviour, LookupConnection, configWords, validateLookup, type LookupForm } from "./settings";
+import { LOOKUP_LABELS, LookupBasics, LookupBehaviour, LookupConnection, configWords, sayLookup, validateLookup, type LookupForm } from "./settings";
 
 /** The profiles that ask the provider, as the things a change to it reaches. */
 function useConsumers(id: string, effect: (timing: "before_answer" | "after_answer") => string): Consumers {
@@ -70,7 +71,7 @@ function LookupImpact({ id, clear, reconnects, inherits }: { id: string; clear: 
           (consumers.items.length === 0
             ? "No profile asks this provider, so no query is checked differently."
             : `Asked by ${consumers.items.map((c) => `${c.label} (${c.effect})`).join(", ")}: their lookups use the saved settings.`),
-        inherits && `Once saved, it inherits from ${inherits}: every setting not set here follows that, now and when a release changes it.`,
+        inherits && `Once saved, it inherits from ${inherits}: every setting not overridden follows that, now and when a release changes it.`,
         "Edges use the settings once they apply the change; core uses them at once and runs the self-test.",
         clear
           ? "Cached verdicts are cleared: every edge and core ask the provider again about each name."
@@ -123,7 +124,7 @@ function ProviderInherits({ view, source, api, module, locked }: { view: Resolve
       view={source}
       own="This provider"
       what="provider"
-      setLabels={(api.inheritance?.overrides ?? set).map(settingLabel)}
+      onInherit={(keys) => keys.forEach(api.reset)} items={overriddenIn(api, { settingOf: (x) => (under(x, "config.servers") ? null : moduleSettingOf(x)), label: settingLabel, say: (x, v) => sayLookup(api.v, x, v) })}
       preset={presetLayerLink("lookup", module?.id)}
     >
       {view.preset_problem && (
@@ -156,7 +157,7 @@ function ProviderInherits({ view, source, api, module, locked }: { view: Resolve
           title={locked ?? undefined}
           onClick={() =>
             void action.run(
-              { doing: "Resetting the connection to the preset…", done: `The connection follows the preset ${title} again`, failed: "The connection was not reset" },
+              { doing: "Taking the connection's overrides out…", done: `The connection follows the preset ${title} again`, failed: "The connection was not changed" },
               async () => {
                 const outcome = await resetConnection(id);
                 invalidateConfig(qc, "lookup-providers");
@@ -165,7 +166,7 @@ function ProviderInherits({ view, source, api, module, locked }: { view: Resolve
             )
           }
         >
-          <RotateCcwIcon /> Reset the connection to the preset
+          <RotateCcwIcon /> Inherit the whole connection
         </Button>
       )}
       {changed && (
@@ -176,16 +177,16 @@ function ProviderInherits({ view, source, api, module, locked }: { view: Resolve
       {savedPreset && !changed && (
         <p className="w-full text-small text-muted-foreground">
           {inConnection.length === 0
-            ? `Nothing in the connection is set here: it is the preset ${title}'s.`
-            : `Reset the connection saves at once: the ${connectionCount(inConnection.length)} set here go, and the preset ${title}'s apply. Verdicts already cached stay until they expire; Flush cached verdicts on Overview has every name asked again.`}
+            ? `Nothing in the connection is overridden: it is the preset ${title}'s.`
+            : `Inherit the whole connection saves at once: the ${connectionCount(inConnection.length)} overridden here go, and the preset ${title}'s apply. Verdicts already cached stay until they expire; Flush cached verdicts on Overview has every name asked again.`}
         </p>
       )}
-      {locked && savedPreset && !changed && <LockNote locked={locked} what="resetting the connection saves this provider too" />}
+      {locked && savedPreset && !changed && <LockNote locked={locked} what="inheriting the whole connection saves this provider too" />}
       <OutcomeNote outcome={action.outcome} onDismiss={action.clear} className="w-full" />
       {open === "change" && module && (
         <ChangePresetDialog
           heading={draftPreset ? "Change preset" : "Inherit from a preset"}
-          description="Every setting not set here follows the preset you choose. Nothing is saved until you save the provider."
+          description="Every setting not overridden follows the preset you choose. Nothing is saved until you save the provider."
           presets={module.presets}
           current={draftPreset}
           view={source}
@@ -386,7 +387,7 @@ function StartFrom({ modules, module, value, onChange, problem, field }: { modul
   return (
     <FormSection
       title="Start from"
-      description="A preset gives the connection settings and the category from a few parameters. The provider inherits them as Picket builds them: a later release's change to the preset reaches it without a save, except where a setting is set here."
+      description="A preset gives the connection settings and the category from a few parameters. The provider inherits them as Picket builds them: a later release's change to the preset reaches it without a save, except where it overrides a setting."
       errors={problem ? 1 : 0}
     >
       <Choice
@@ -523,7 +524,7 @@ function NewProviderForm({ modules, unavailable, from }: { modules: LookupModule
         title="What creating this provider does"
         lines={[
           "No query is checked with it until a profile attaches it, to be asked before or after answering.",
-          choice.preset ? "Only what is set here is saved with the preset's name: the preset's settings stay the preset's, and a later release's change to them reaches this provider." : null,
+          choice.preset ? "Only what is overridden is saved with the preset's name: the preset's settings stay the preset's, and a later release's change to them reaches this provider." : null,
           "Core runs its self-test right after it is created; the result is on its page.",
         ]}
       />
@@ -574,6 +575,6 @@ function inheritsWords(preset: { id: string } | null | undefined, module: Lookup
 /** What saving a changed preset choice does. */
 function presetNote(preset: unknown): string {
   return preset
-    ? "Saving makes the provider inherit from this preset: every setting not set here follows it."
-    : "Without a preset, the settings it gave are no longer inherited: where nothing is set here, Picket's and the module's own defaults apply.";
+    ? "Saving makes the provider inherit from this preset: every setting not overridden follows it."
+    : "Without a preset, the settings it gave are no longer inherited: where nothing is overridden, Picket's and the module's own defaults apply.";
 }

@@ -565,8 +565,8 @@ left out was left out on purpose (rules removed, a self-test turned off), so it 
 leaving it out meant: the module's default, or `null`. A feed provider or a feed without an
 intent stores its `config` and `trigger`, or every parsing setting and
 gate, as set here, the same way, and so does a profile or an edge (#71): every behaviour field or
-setting it holds. A bulk "reset everything to inherited" is
-not offered yet; fields and sections reset one by one. After that, later default and preset
+setting it holds. An object's page compares everything it overrides with what it would inherit, and
+takes one or all of the overrides out (#865). After that, later default and preset
 changes reach whatever it inherits.
 
 ## What else the issues list

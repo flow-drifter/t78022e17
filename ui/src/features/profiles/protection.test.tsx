@@ -148,11 +148,11 @@ describe("protection lists", () => {
     const budget = screen.getByLabelText("Lookup time budget");
     expect(budget).toHaveValue(150);
     const setting = budget.closest("[data-slot=field]") as HTMLElement;
-    expect(within(setting).getByText("Default")).toBeInTheDocument();
+    expect(within(setting).getByText("Picket default")).toBeInTheDocument();
     await user.clear(budget);
     await user.type(budget, "250");
-    expect(within(setting).getByText("Set here")).toBeInTheDocument();
-    expect(setting).toHaveTextContent("Default would be 150 ms.");
+    expect(within(setting).getByText("Overridden")).toBeInTheDocument();
+    expect(setting).toHaveTextContent("150 ms, Picket default");
 
     // Asked after answering it only observes, and the budget no longer applies.
     await user.click(within(await optionsOf(user, "When q9 is asked")).getByRole("option", { name: "After answering: alerts only" }));

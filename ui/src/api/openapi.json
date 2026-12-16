@@ -13414,6 +13414,78 @@
           }
         ]
       },
+      "OverrideCounts": {
+        "description": "How many settings each object overrides, by kind.",
+        "properties": {
+          "edges": {
+            "additionalProperties": {
+              "format": "uint",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "type": "object"
+          },
+          "feed_providers": {
+            "additionalProperties": {
+              "format": "uint",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "type": "object"
+          },
+          "feeds": {
+            "additionalProperties": {
+              "format": "uint",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "type": "object"
+          },
+          "lookup_providers": {
+            "additionalProperties": {
+              "format": "uint",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "type": "object"
+          },
+          "profiles": {
+            "additionalProperties": {
+              "format": "uint",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "type": "object"
+          },
+          "upstream_groups": {
+            "additionalProperties": {
+              "format": "uint",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "type": "object"
+          },
+          "upstreams": {
+            "additionalProperties": {
+              "format": "uint",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "description": "An upstream a group's preset builds (`owner`) overrides nothing.",
+            "type": "object"
+          }
+        },
+        "required": [
+          "edges",
+          "feed_providers",
+          "feeds",
+          "lookup_providers",
+          "profiles",
+          "upstream_groups",
+          "upstreams"
+        ],
+        "type": "object"
+      },
       "Page": {
         "description": "A page of items.",
         "properties": {
@@ -32577,6 +32649,40 @@
         "summary": "This document: the UI API's OpenAPI 3.1 contract",
         "tags": [
           "system"
+        ]
+      }
+    },
+    "/api/ui/v1/override-counts": {
+      "get": {
+        "operationId": "getOverrideCounts",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OverrideCounts"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "summary": "How many settings each object overrides, by kind and id, for every kind that inherits from defaults or a preset; an object that overrides none is left out",
+        "tags": [
+          "config"
         ]
       }
     },

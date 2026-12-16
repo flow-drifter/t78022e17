@@ -208,14 +208,14 @@ describe("Field and SettingField", () => {
     const user = userEvent.setup();
     const reset = vi.fn();
     const { rerender } = render(
-      <SettingField label="Refresh" help="How often the feed is downloaded." provenance={{ source: "override", inherited: "24 h", inheritedFrom: "The provider's preset" }} onReset={reset}>
+      <SettingField label="Refresh" help="How often the feed is downloaded." provenance={{ source: "override", inherited: "24 h", preset: "HaGeZi" }} onReset={reset}>
         {(control) => <Input {...control} defaultValue="6h" />}
       </SettingField>,
     );
     expect(screen.getByLabelText("Refresh")).toHaveAccessibleDescription("How often the feed is downloaded.");
-    expect(screen.getByText("Set here")).toBeInTheDocument();
-    expect(screen.getByText("The provider's preset would be 24 h.")).toBeInTheDocument();
-    await user.click(screen.getByRole("button", { name: "Reset Refresh" }));
+    expect(screen.getByText("Overridden")).toBeInTheDocument();
+    expect(screen.getByText("24 h, from preset HaGeZi")).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: /^Inherit Refresh/ }));
     expect(reset).toHaveBeenCalledOnce();
     rerender(
       <SettingField label="Refresh" provenance={{ source: "managed", reason: "Picket maintains this bundle; it cannot be edited." }} effective="Every 6 hours" onReset={reset}>
@@ -223,7 +223,7 @@ describe("Field and SettingField", () => {
       </SettingField>,
     );
     expect(screen.queryByRole("textbox")).toBeNull();
-    expect(screen.queryByRole("button", { name: "Reset Refresh" })).toBeNull();
+    expect(screen.queryByRole("button", { name: /^Inherit Refresh/ })).toBeNull();
     expect(screen.getByLabelText("Refresh")).toHaveTextContent("Every 6 hoursPicket maintains this bundle; it cannot be edited.");
   });
 });

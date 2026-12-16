@@ -1,6 +1,7 @@
 import * as React from "react";
 import { ChevronDownIcon, TriangleAlertIcon } from "lucide-react";
 import { cn } from "@/lib/utils";
+import { FieldRows } from "./field";
 
 /**
  * Whether a control applies to the object in front of the user (DESIGN §6.8; #123). A control
@@ -50,12 +51,12 @@ export function FormSection({
   notes?: SectionNote[];
   /**
    * The object inherits its values (#12, lookup providers): `notes` are the settings set on the
-   * object, and the summary says "Set here" and "inherited" rather than "default".
+   * object, and the summary says "Overridden" and "inherited" rather than "default".
    */
   inherits?: boolean;
   /**
-   * Where the section's values come from, said in its head whether it is open or not (#12): "2 set
-   * here · 4 from preset Quad9", so a reviewer sees what is custom at a glance.
+   * Where the section's values come from, said in its head whether it is open or not (#12): "2
+   * overridden · 4 from preset", so a reviewer sees what is custom at a glance.
    */
   tally?: React.ReactNode;
   /** Validation errors inside the section. */
@@ -90,10 +91,10 @@ export function FormSection({
       {advanced && !open && (
         <p className="mt-1 text-small" data-slot="section-summary">
           {notes.length === 0 ? (
-            <span className="text-muted-foreground">{inherits ? "Nothing here is set on this object: everything is inherited." : "Everything here is at its default."}</span>
+            <span className="text-muted-foreground">{inherits ? "Everything here is inherited." : "Everything here is at its default."}</span>
           ) : (
             <>
-              <span className="text-muted-foreground">{inherits ? "Set here: " : "Changed from default: "}</span>
+              <span className="text-muted-foreground">{inherits ? "Overridden: " : "Changed from default: "}</span>
               {notes.map((n, i) => (
                 <span key={n.label}>
                   {i > 0 && <span className="text-muted-foreground"> · </span>}
@@ -129,8 +130,8 @@ export function FormSection({
         <div className="px-4 pt-3.5">{head}</div>
       )}
       {open && (
-        <div id={id} className={cn("space-y-4 px-4 pb-4", advanced ? "pt-1" : "pt-3")}>
-          {children}
+        <div id={id} className={cn("@container space-y-4 px-4 pb-4", advanced ? "pt-1" : "pt-3")}>
+          <FieldRows value>{children}</FieldRows>
         </div>
       )}
     </section>

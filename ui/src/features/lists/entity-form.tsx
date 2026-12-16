@@ -12,6 +12,7 @@ import { useQueryClient } from "@tanstack/react-query";
 import { useHeldText, usePageDraftGuard } from "@/components/patterns/drafts";
 import type { SectionNote } from "@/components/patterns/form";
 import { useFormState, type FormApi } from "@/components/patterns/form-shell";
+import { overrideChanges } from "@/components/patterns/overrides";
 import type { Provenance } from "@/components/patterns/setting-field";
 import { ENTITY_SCHEMA, getEntity, type EntityTypes, type SaveFlags } from "@/api/entities";
 import { ApiError, StaleEntity } from "@/api/errors";
@@ -74,7 +75,7 @@ export interface Inheritance {
   isSet: (path: string) => boolean;
   /** Where the value at a path comes from while nothing is set there. */
   origin: (path: string) => Origin;
-  /** What the path would be without the draft's value (Reset brings it back). */
+  /** What the path would be without the draft's value (Inherit brings it back). */
   inherited: (path: string) => unknown;
   /**
    * Sets the path here with the value it has now, an inherited one included (a `dns` provider's
@@ -89,6 +90,8 @@ export interface Inheritance {
 }
 
 export interface ListsFormApi<K extends ListsKind> {
+  /** What a save does to the overrides, for the save bar; empty outside the inheritance mode. */
+  changes: string;
   kind: K;
   form: FormApi<EntityTypes[K]>;
   v: EntityTypes[K];
@@ -100,7 +103,7 @@ export interface ListsFormApi<K extends ListsKind> {
   /** What a `Field` needs for the field at a path: the id the error summary links to, and its problem. */
   field: (path: string) => { id: string; error: string | null };
   /**
-   * Where a value comes from: Set here (with what Reset brings back), From preset …, or Default.
+   * Where a value comes from: Overridden (with what Inherit brings back), its preset, or Picket's default.
    * In the inheritance mode by core's provenance; otherwise by core's API document.
    */
   prov: (path: string, say?: (def: unknown) => string) => Provenance | undefined;
@@ -187,8 +190,6 @@ function words(v: unknown): string {
   return JSON.stringify(v);
 }
 
-/** "Default would be …", or "The preset Quad9 would be …". */
-export const inheritedFrom = (o: Origin) => (o.source === "preset" ? `The preset ${o.preset}` : undefined);
 
 type WriteArgs<K extends ListsKind> = { id?: string; body: EntityTypes[K]; base?: EntityTypes[K]; flags?: SaveFlags; check?: () => Promise<void> };
 
@@ -479,9 +480,13 @@ export function useListsForm<K extends ListsKind>({
       }
     : undefined;
 
+  // The overrides a save starts from and the ones it writes, by path.
+  const overrideMap = (values: EntityTypes[K]) => new Map(overridesIn(values).map((p) => [p, at(values, p)]));
+
   return {
     kind,
     form: shown,
+    changes: layers && form.dirty ? overrideChanges(overrideMap(initial), overrideMap(v)) : "",
     v,
     saved,
     creating,
@@ -496,7 +501,7 @@ export function useListsForm<K extends ListsKind>({
         const back = inheritedAt(path);
         let inherited: string | undefined;
         if (back !== undefined) inherited = say ? say(back) : words(back);
-        return { source: "override", inherited, inheritedFrom: inheritedFrom(o) };
+        return { source: "override", inherited, preset: o.source === "preset" ? o.preset : undefined };
       }
       return o.source === "preset" ? { source: "preset", preset: o.preset, id: o.id } : { source: "default" };
     },

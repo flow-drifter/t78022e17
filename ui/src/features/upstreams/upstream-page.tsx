@@ -6,14 +6,15 @@ import * as React from "react";
 import { Link, useNavigate, useParams, useSearch } from "@tanstack/react-router";
 import { InfoIcon, PencilIcon, XIcon } from "lucide-react";
 import { usePageDraftGuard } from "@/components/patterns/drafts";
-import { Field, FieldGrid } from "@/components/patterns/field";
+import { Field } from "@/components/patterns/field";
 import { FormSection, When } from "@/components/patterns/form";
 import { FormShell, useFormState } from "@/components/patterns/form-shell";
 import { ImpactNote, consumerKey } from "@/components/patterns/impact";
 import { AddressListInput } from "@/components/patterns/inputs";
 import { Facts, PageHeader, Panel } from "@/components/patterns/page";
 import { PairBadge, PairBadges } from "@/components/patterns/pair-badge";
-import { ProvenanceAside, ProvenanceTag, SettingField, liveClass, liveState } from "@/components/patterns/setting-field";
+import { overrideChanges, type Overridden } from "@/components/patterns/overrides";
+import { InheritAction, ProvenanceTag, SettingField, liveState } from "@/components/patterns/setting-field";
 import { ErrorState, QueryView } from "@/components/patterns/states";
 import { Mono, SafeText } from "@/components/patterns/text";
 import { Button } from "@/components/ui/button";
@@ -265,7 +266,7 @@ const PRESET_FIELDS: PresetField[] = LIVE.filter((k) => k !== "trust_store").map
 function StartFrom({ presets, value, onChange, error }: { presets: PresetInfo[]; value: PresetRef | null; onChange: (p: PresetRef | null) => void; error: { id: string; error: string | null } }) {
   const info = presets.find((p) => p.id === value?.id);
   return (
-    <FormSection title="Start from" description="A preset gives the endpoint of one of a service's resolver addresses. The upstream inherits it as Picket builds it: a release that changes the service's address, TLS name or path changes this upstream too, except where a field is set here.">
+    <FormSection title="Start from" description="A preset gives the endpoint of one of a service's resolver addresses. The upstream inherits it as Picket builds it: a release that changes the service's address, TLS name or path changes this upstream too, except where it overrides a field.">
       <Choice
         legend="Preset"
         options={[...presets.map((p) => ({ value: p.id, label: `${p.title} (${p.id})`, help: p.description })), { value: "", label: "No preset", help: "Type the resolver's address, protocol and TLS name yourself." }]}
@@ -295,7 +296,7 @@ function PresetActions({ presets, v, view, source, set, isSet }: { presets: Pres
       {open === "change" && (
         <ChangePresetDialog
           heading={v.preset ? "Change preset" : "Inherit from a preset"}
-          description="Every field not set here follows the preset you choose. Nothing is saved until you save the upstream."
+          description="Every field not overridden follows the preset you choose. Nothing is saved until you save the upstream."
           presets={presets}
           current={v.preset}
           view={source ?? view}
@@ -391,14 +392,15 @@ function endpointFields(shown: Shown): Live[] {
 }
 
 /** A saved upstream's "Inherits from": the chain, what is set here, Change and Remove preset, and what a save does to the preset. */
-function UpstreamInherits({ v, view, source, presets, isSet, setPreset }: { v: UpstreamValues; view: ResolvedView; source: ResolvedView | undefined; presets: PresetInfo[] | undefined; isSet: (k: string) => boolean; setPreset: (p: PresetRef | null) => void }) {
+function UpstreamInherits({ v, view, source, presets, items, onInherit, isSet, setPreset }: { items: Overridden[]; onInherit: (keys: string[]) => void; v: UpstreamValues; view: ResolvedView; source: ResolvedView | undefined; presets: PresetInfo[] | undefined; isSet: (k: string) => boolean; setPreset: (p: PresetRef | null) => void }) {
   const problem = source?.preset_problem;
   return (
     <InheritsPanel
       view={source ?? view}
       own="This upstream"
       what="upstream"
-      setLabels={LIVE.filter((k) => isSet(k)).map((k) => LABELS[k] ?? k)}
+      items={items}
+      onInherit={onInherit}
       preset={presetLayerLink("upstream")}
       problem={
         problem ? (
@@ -411,7 +413,7 @@ function UpstreamInherits({ v, view, source, presets, isSet, setPreset }: { v: U
       {presets && <PresetActions presets={presets} v={v} view={view} source={source} set={setPreset} isSet={isSet} />}
       {!sameJson(v.preset, presetRefOf(view.stored)) && (
         <span className="text-small text-muted-foreground" data-slot="preset-note">
-          {v.preset ? "Saving makes it inherit from this preset: every field not set here follows it." : "Saving removes the preset: where nothing is set here, Picket's defaults apply."}
+          {v.preset ? "Saving makes it inherit from this preset: every field not overridden follows it." : "Saving removes the preset: where nothing is overridden, Picket's defaults apply."}
         </span>
       )}
     </InheritsPanel>
@@ -420,7 +422,7 @@ function UpstreamInherits({ v, view, source, presets, isSet, setPreset }: { v: U
 
 /** The block page addresses in effect when there are none, in words: set so here, the preset's, or the default. */
 function noBlockPage(isSet: boolean, fromPreset: boolean): string {
-  if (isSet) return "None: set here.";
+  if (isSet) return "None: overridden here.";
   return fromPreset ? "None: the preset says this resolver doesn't answer with a block page." : "None.";
 }
 
@@ -494,7 +496,7 @@ function UpstreamForm({ saved, view, suggest, onSaved, onDeleted }: { saved?: Up
   const encrypted = !isPlainUpstream(shown);
   const setText = (k: Live, x: string | string[]) => live.set(k, x);
   const prov = (k: Live) => live.prov(k, (x) => sayField(k, x));
-  const fieldProps = (k: Live) => ({ live: true, provenance: prov(k), onReset: () => live.reset(k), ...form.field(k) });
+  const fieldProps = (k: Live) => ({ provenance: prov(k), onReset: () => live.reset(k), ...form.field(k) });
   const del = useUpstreamDelete(saved, () => {
     guard.allowNext();
     onDeleted?.();
@@ -511,8 +513,8 @@ function UpstreamForm({ saved, view, suggest, onSaved, onDeleted }: { saved?: Up
   const presetName = presetOfView(source);
   return (
     <>
-      {saved && view && <UpstreamInherits v={v} view={view} source={source} presets={presets.data} isSet={(k) => live.isSet(k as Live)} setPreset={(p) => form.set("preset", p)} />}
-      <FormShell form={form} label={saved ? "Edit upstream" : "New upstream"} labels={LABELS} saveLabel={saved ? "Save upstream" : "Create upstream"} guard={guard} actions={saved && del.button}>
+      {saved && view && <UpstreamInherits v={v} view={view} source={source} presets={presets.data} items={live.overridden(LIVE.map((key) => ({ key, label: LABELS[key] ?? key, say: (x) => sayField(key, x) })))} onInherit={(keys) => live.reset(...(keys as Live[]))} isSet={(k) => live.isSet(k as Live)} setPreset={(p) => form.set("preset", p)} />}
+      <FormShell form={form} label={saved ? "Edit upstream" : "New upstream"} labels={LABELS} saveLabel={saved ? "Save upstream" : "Create upstream"} guard={guard} actions={saved && del.button} changes={overrideChanges(new Map(Object.entries(start.own)), new Map(Object.entries(v.own)))}>
         {!saved && presets.data && <StartFrom presets={presets.data} value={v.preset} onChange={(p) => form.set("preset", p)} error={form.field("preset")} />}
         {changed && !draftView && draft.error ? <ErrorState error={draft.error} onRetry={() => void draft.refetch()} /> : null}
         <FormSection title="Basics">
@@ -527,7 +529,7 @@ function UpstreamForm({ saved, view, suggest, onSaved, onDeleted }: { saved?: Up
           description={
             presetName ? (
               <>
-                Where the resolver is and who runs it. Each field follows <PresetLink kind="upstream" title={presetName.title} id={presetName.id} /> until you type a value of your own; Reset gives it back.
+                Where the resolver is and who runs it. Each field follows <PresetLink kind="upstream" title={presetName.title} id={presetName.id} /> until you type a value of your own; Inherit gives it back.
               </>
             ) : (
               "Where the resolver is and who runs it."
@@ -546,29 +548,27 @@ function UpstreamForm({ saved, view, suggest, onSaved, onDeleted }: { saved?: Up
             }}
             field={form.field("protocol")}
             live={liveState(true, prov("protocol"))}
-            className={liveClass(liveState(true, prov("protocol")))}
-            aside={<ProvenanceAside label="Protocol" provenance={prov("protocol")} onReset={resetProtocol} live />}
+            source={<ProvenanceTag provenance={prov("protocol")} />}
+            after={<InheritAction label="Protocol" provenance={prov("protocol")} onReset={resetProtocol} />}
           />
-          <FieldGrid className="max-w-xl gap-4 sm:grid-cols-[minmax(0,1fr)_8rem]">
-            <SettingField
-              {...fieldProps("ip")}
-              label="IP address"
-              required
-              help={
-                encrypted
-                  ? "The resolver's address. An upstream is reached by address and never looked up by name, so resolving never depends on itself."
-                  : "The resolver's address on your own network: core accepts a plain upstream only on a private or loopback address."
-              }
-            >
-              {(control) => <Input {...control} value={shown.ip} onChange={(e) => setText("ip", e.target.value)} autoComplete="off" spellCheck={false} placeholder={encrypted ? "1.1.1.1" : "192.168.1.2"} className="font-mono" />}
-            </SettingField>
-            <SettingField {...fieldProps("port")} label="Port" required>
-              {(control) => <Input {...control} value={shown.port} onChange={(e) => {
-                setText("port", e.target.value);
-                form.set("autoPort", false);
-              }} inputMode="numeric" autoComplete="off" className="max-w-32 font-mono" />}
-            </SettingField>
-          </FieldGrid>
+          <SettingField
+            {...fieldProps("ip")}
+            label="IP address"
+            required
+            help={
+              encrypted
+                ? "The resolver's address. An upstream is reached by address and never looked up by name, so resolving never depends on itself."
+                : "The resolver's address on your own network: core accepts a plain upstream only on a private or loopback address."
+            }
+          >
+            {(control) => <Input {...control} value={shown.ip} onChange={(e) => setText("ip", e.target.value)} autoComplete="off" spellCheck={false} placeholder={encrypted ? "1.1.1.1" : "192.168.1.2"} className="font-mono" />}
+          </SettingField>
+          <SettingField {...fieldProps("port")} label="Port" required>
+            {(control) => <Input {...control} value={shown.port} onChange={(e) => {
+              setText("port", e.target.value);
+              form.set("autoPort", false);
+            }} inputMode="numeric" autoComplete="off" className="max-w-32 font-mono" />}
+          </SettingField>
           <When applies={encrypted}>
             <SettingField {...fieldProps("tls_host")} label="TLS name" required help="The name on the upstream's certificate, such as one.one.one.one. The edge refuses the upstream when its certificate does not carry this name.">
               {(control) => <Input {...control} value={shown.tls_host} onChange={(e) => setText("tls_host", e.target.value)} autoComplete="off" spellCheck={false} className="max-w-md font-mono" />}

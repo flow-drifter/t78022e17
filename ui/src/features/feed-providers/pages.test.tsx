@@ -390,11 +390,11 @@ describe("a provider's live defaults (#70)", () => {
     expect(panel).toHaveTextContent("Picket's defaults");
     expect(panel).toHaveTextContent(/Preset: HaGeZi .* \(hagezi\)/);
     // The preset names the repository; the branch is the provider's own; the trigger is the default.
-    expect(panel).toHaveTextContent("Set here: The module's settings: branch.");
+    expect(panel).toHaveTextContent("Overridden: The module's settings: branch.");
     const origin = (path: string) => form.querySelector(`[data-slot=origin][data-path="${path}"]`) as HTMLElement;
-    expect(origin("config.repo")).toHaveTextContent(/From preset HaGeZi/);
-    expect(origin("config.branch")).toHaveTextContent("Set here");
-    expect(origin("trigger")).toHaveTextContent("Default");
+    expect(origin("config.repo")).toHaveTextContent(/Inherited from preset HaGeZi/);
+    expect(origin("config.branch")).toHaveTextContent("Overridden");
+    expect(origin("trigger")).toHaveTextContent("Picket default");
     // Removed, the preset's values stay as they were, set here: the provider reads the same files.
     await user.click(within(panel).getByRole("button", { name: "Remove preset" }));
     const remove = within(await screen.findByRole("dialog", { name: "Remove the preset?" }, T));
@@ -455,16 +455,16 @@ describe("a provider's live defaults (#70)", () => {
     const trigger = form.querySelector(`[data-slot=origin][data-path="trigger"]`)!.parentElement!;
     await user.clear(within(trigger).getByLabelText(/^Min interval/));
     await user.type(within(trigger).getByLabelText(/^Min interval/), "10m");
-    await waitFor(() => expect(form.querySelector(`[data-slot=origin][data-path="trigger"]`)).toHaveTextContent("Set here"), T);
+    await waitFor(() => expect(form.querySelector(`[data-slot=origin][data-path="trigger"]`)).toHaveTextContent("Overridden"), T);
     await user.click(within(form).getByRole("button", { name: "Save feed provider" }));
     await waitFor(() => expect(mutations(calls)).toHaveLength(1), T);
     // The whole trigger is sent: its kind with the interval, never one field of it.
     expect((mutations(calls)[0]!.body as Rec).trigger).toEqual({ kind: "dynamic", min_interval: "10m" });
     // Reset gives the whole trigger back: the next save sends none.
     const origin = () => form.querySelector(`[data-slot=origin][data-path="trigger"]`) as HTMLElement;
-    await waitFor(() => expect(origin()).toHaveTextContent("Set here"), T);
-    await user.click(within(origin()).getByRole("button", { name: /^Reset When it is checked/ }));
-    await waitFor(() => expect(origin()).toHaveTextContent("Default"), T);
+    await waitFor(() => expect(origin()).toHaveTextContent("Overridden"), T);
+    await user.click(within(origin()).getByRole("button", { name: /^Inherit When it is checked/ }));
+    await waitFor(() => expect(origin()).toHaveTextContent("Picket default"), T);
     await user.click(within(form).getByRole("button", { name: "Save feed provider" }));
     await waitFor(() => expect(mutations(calls)).toHaveLength(2), T);
     expect(mutations(calls)[1]!.body as Rec).not.toHaveProperty("trigger");

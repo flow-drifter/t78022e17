@@ -30,7 +30,7 @@ export interface SettingsFormApi {
   saved: Values;
   set: (key: string, value: unknown) => void;
   /** Back to core's default: the save removes the stored value. */
-  reset: (key: string) => void;
+  reset: (...keys: string[]) => void;
   prov: (key: string) => Provenance;
   /**
    * One field of a setting stored per field (#71, `crosscheck.max_per_minute`): where its value
@@ -138,10 +138,7 @@ export function useSettingsForm(view: SettingsView | undefined): SettingsFormApi
     v,
     saved: base,
     set,
-    reset: (key) => {
-      form.set(key, defaultOf(key));
-      if (!resetKeys(v).includes(key)) form.set(RESET, [...resetKeys(v), key]);
-    },
+    reset: (...keys) => form.update((x) => ({ ...x, ...Object.fromEntries(keys.map((k) => [k, defaultOf(k)])), [RESET]: [...new Set([...resetKeys(x), ...keys])] })),
     // Real provenance (#71): a setting core stores (`SettingsView.stored`; for the cross-check, any
     // of its fields), or one this draft changes, is set here, even to its default; a Reset one
     // follows the default again.

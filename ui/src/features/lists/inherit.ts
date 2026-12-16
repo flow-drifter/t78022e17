@@ -151,7 +151,7 @@ export interface Layers {
   /**
    * Objects replaced whole, as core declares them (`config::layers::resolve_with`): a tagged
    * union (a feed provider's `trigger`) or fields that only make sense together (a feed's
-   * `modes.dns`). An edit inside one sets it all here; Reset brings it all back.
+   * `modes.dns`). An edit inside one sets it all here; Inherit brings it all back.
    */
   leaves?: readonly string[];
 }
@@ -420,7 +420,7 @@ export function tallyOf(paths: readonly string[], isSet: (path: string) => boole
   return t;
 }
 
-/** A tally in words, for a section's head: "2 set here · 4 from preset · 1 default"; empty for no settings. */
+/** A tally in words, for a section's head: "2 overridden · 4 from preset · 1 default"; empty for no settings. */
 export function tallyWords(t: Tally): string {
-  return [t.set > 0 && `${t.set} set here`, t.preset > 0 && `${t.preset} from preset`, t.default > 0 && `${t.default} ${t.default === 1 ? "default" : "defaults"}`].filter(Boolean).join(" · ");
+  return [t.set > 0 && `${t.set} overridden`, t.preset > 0 && `${t.preset} from preset`, t.default > 0 && `${t.default} ${t.default === 1 ? "default" : "defaults"}`].filter(Boolean).join(" · ");
 }

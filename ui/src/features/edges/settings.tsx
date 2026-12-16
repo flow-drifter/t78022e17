@@ -7,6 +7,7 @@ import { FormSection, type SectionNote } from "@/components/patterns/form";
 import { FormShell, useFormState, type FormApi } from "@/components/patterns/form-shell";
 import { ConfirmImpact, ImpactNote, type Consumer } from "@/components/patterns/impact";
 import { OutcomeNote, useOutcome } from "@/components/patterns/outcome";
+import { overrideChanges, type Overridden } from "@/components/patterns/overrides";
 import { SettingField, type Provenance } from "@/components/patterns/setting-field";
 import { Mono } from "@/components/patterns/text";
 import { Button } from "@/components/ui/button";
@@ -19,6 +20,7 @@ import type { Composed } from "@/api/queries/entities";
 import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle } from "@/components/ui/alert-dialog";
 import { deepEqual } from "@/lib/merge";
 import { at, mergeIntents, overlapsOf, sameJson } from "@/features/lists/inherit";
+import { InheritsPanel } from "@/features/lists/live";
 import { usableIntent } from "@/features/profiles/data";
 import type { EdgeDef, EdgeView, ListenerDef, ResolvedView } from "@/api/types";
 import { QueryView } from "@/components/patterns/states";
@@ -192,18 +194,25 @@ function overrideValue(v: EdgeValues, f: InheritedField): unknown {
 
 const withUnit = (n: number, unit: string) => `${n.toLocaleString("en-US")} ${unit}`;
 
+/** An edge setting's value as the form holds it, in words. */
+function settingWords(f: InheritedField, x: string | boolean): string {
+  if (f === "auto_update" || f === "logging.query_waterfall") return x === true ? "On" : "Off";
+  // The SSD spool without a number has no limit of its own.
+  if (f === "logging.ssd_spool_max_mib") return x === "" ? "no limit beyond the SSD's free space" : withUnit(Number(x), "MiB");
+  return withUnit(Number(x) || 0, NUMBERS[f].unit);
+}
+
+/** What the edge would inherit, in words. */
+const inheritedWords = (view: Pick<ResolvedView, "inherited"> | undefined, f: InheritedField) => settingWords(f, inheritedText(view, f));
+
 /**
- * Where an edge setting's value comes from (#71): Set here when the edge's intent sets it (core's
- * `stored`, kept in `$overrides`), even when that equals what it inherits, with what Reset brings
+ * Where an edge setting's value comes from (#71): an override when the edge's intent sets it (core's
+ * `stored`, kept in `$overrides`), even when that equals what it inherits, with what Inherit brings
  * back; otherwise Default. The log
  * retention is managed from Settings and has no provenance here.
  */
 export function edgeProvenance(path: InheritedField, v: Pick<EdgeValues, "$overrides">, view: Pick<ResolvedView, "inherited"> | undefined): Provenance | undefined {
-  if (!v.$overrides.includes(path)) return { source: "default" };
-  const x = inheritedAt(view, path);
-  if (path === "logging.ssd_spool_max_mib") return { source: "override", inherited: typeof x === "number" ? withUnit(x, "MiB") : "no limit beyond the SSD's free space" };
-  if (path === "auto_update" || path === "logging.query_waterfall") return { source: "override", inherited: x === true ? "on" : "off" };
-  return { source: "override", inherited: typeof x === "number" ? withUnit(x, NUMBERS[path].unit) : undefined };
+  return v.$overrides.includes(path) ? { source: "override", inherited: inheritedWords(view, path) } : { source: "default" };
 }
 
 /**
@@ -249,7 +258,7 @@ class KeptOpen extends Error {
   }
 }
 
-/** Live defaults for the edge form (#71): what Reset brings back, and marking a change as set here. */
+/** Live defaults for the edge form (#71): what Inherit brings back, and marking a change as an override. */
 interface EdgeLive {
   view: ResolvedView | undefined;
   reset: (path: InheritedField) => void;
@@ -278,28 +287,21 @@ function GroupError({ form, name }: { form: FormApi<EdgeValues>; name: string })
 type NoteField = NumberField | "logging.ssd_spool_max_mib" | "logging.query_waterfall";
 
 /**
- * The settings of a section set here (#71), for its collapsed summary ("Set here: …"): each with
+ * The settings of a section set here (#71), for its collapsed summary ("Overridden: …"): each with
  * its value, and said to be the same as what it would inherit where it is, so a value pinned at
  * its default reads apart from one changed.
  */
 function changed(v: EdgeValues, fields: NoteField[], view: Pick<ResolvedView, "inherited"> | undefined): SectionNote[] {
-  const words = (f: NoteField) => {
-    if (f === "logging.query_waterfall") return v[f] ? "On" : "Off";
-    if (Object.hasOwn(NUMBERS, f)) return withUnit(Number(v[f]) || 0, NUMBERS[f as NumberField].unit);
-    if (v[f] !== "") return `${v[f]} MiB`;
-    // The SSD spool set here to null has no limit of its own.
-    return "no limit";
-  };
-  const asInherited = (f: NoteField) => {
-    const x = inheritedAt(view, f);
-    if (f === "logging.query_waterfall") return v[f] === (x === true);
-    if (f === "logging.ssd_spool_max_mib") return v[f] !== "" && Number(v[f]) === x;
-    return v[f].trim() !== "" && Number(v[f]) === x;
-  };
-  return fields.filter((f) => v.$overrides.includes(f)).map((f) => ({ label: LABELS[f] ?? f, value: asInherited(f) ? `${words(f)}, the same as it would inherit` : words(f) }));
+  return fields.filter((f) => v.$overrides.includes(f)).map((f) => {
+    const now = settingWords(f, v[f]);
+    return { label: LABELS[f] ?? f, value: now === inheritedWords(view, f) ? `${now}, the same as it would inherit` : now };
+  });
 }
 
 const errorsIn = (form: FormApi<EdgeValues>, prefix: string) => Object.keys(form.errors).filter((k) => k === prefix || k.startsWith(`${prefix}.`)).length;
+
+/** The settings an edge's values set here, with their values. */
+const overrideMap = (v: EdgeValues) => new Map(INHERITED_FIELDS.filter((f) => v.$overrides.includes(f)).map((f) => [f, v[f]] as const));
 
 function edgeImpact(v: EdgeValues, edge: EdgeView) {
   return [
@@ -523,6 +525,12 @@ function EdgeSettingsForm({ edge, view, guard, onDeleted }: Readonly<{ edge: Edg
   const budget = wholeNumber(v.verdict_budget_mib, 1, 4096);
   const over = total !== null && budget !== null && total > budget;
   const assigned = consumersOf(id, listeners.data);
+  const overridden: Overridden[] = INHERITED_FIELDS.filter((f) => v.$overrides.includes(f)).map((f) => ({
+    key: f,
+    label: LABELS[f] ?? f,
+    now: settingWords(f, v[f]),
+    provenance: { source: "override", inherited: inheritedWords(view, f) },
+  }));
   const budgetNotes = changed(v, ["bundle_budget_mib", "overlay_budget_mib", "verdict_budget_mib"], live.view);
   const cacheNotes = changed(v, ["cache.size_mib", "cache.stale_ttl_s", "cache.stale_max_s", "cache.prefetch_min_hits"], live.view);
   const limitNotes = changed(v, ["limits.client_qps", "limits.client_inflight", "limits.max_rrset_records"], live.view);
@@ -535,12 +543,14 @@ function EdgeSettingsForm({ edge, view, guard, onDeleted }: Readonly<{ edge: Edg
         labels={LABELS}
         saveLabel="Save settings"
         guard={guard}
+        changes={overrideChanges(overrideMap(start), overrideMap(v))}
         actions={
           <Button type="button" variant="outline" className="text-critical-foreground" onClick={() => setDeleting(true)} disabled={out.busy}>
             <Trash2Icon /> Delete edge
           </Button>
         }
       >
+        <InheritsPanel view={view} own="This edge" what="edge" items={overridden} onInherit={(keys) => keys.filter(isInherited).forEach(live.reset)} />
         <FormSection title="The edge">
           <Field label="Name" required help="How the edge is shown in lists, alerts and the query log's scope." {...form.field("name")}>
             {(control) => <Input {...control} value={v.name} onChange={(e) => form.set("name", e.target.value)} autoComplete="off" className="max-w-md" />}

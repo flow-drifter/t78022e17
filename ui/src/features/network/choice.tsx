@@ -1,4 +1,5 @@
 import * as React from "react";
+import { FieldRows, ROW, STACKED } from "@/components/patterns/field";
 import { cn } from "@/lib/utils";
 
 export interface ChoiceOption<T extends string> {
@@ -22,8 +23,8 @@ export function Choice<T extends string>({
   onChange,
   field,
   disabled,
-  className,
-  aside,
+  source,
+  after,
   live,
 }: {
   legend: string;
@@ -33,24 +34,34 @@ export function Choice<T extends string>({
   onChange: (v: T) => void;
   field: { id: string; error: string | null };
   disabled?: boolean;
-  className?: string;
-  /** Beside the legend: where the value comes from, and Reset (#12). */
-  aside?: React.ReactNode;
-  /** A choice with live defaults (#12): whether its value is inherited or set here (`data-live`). */
+  /** Under the legend: where the value comes from (#12). */
+  source?: React.ReactNode;
+  /** Under the options: Inherit (#12). */
+  after?: React.ReactNode;
+  /** A choice with live defaults (#12): whether its value is inherited or overridden (`data-live`). */
   live?: "inherited" | "override";
 }) {
   const helpId = help ? `${field.id}-help` : undefined;
   const errId = field.error ? `${field.id}-error` : undefined;
+  const rows = React.useContext(FieldRows);
+  const at = rows ? ROW : STACKED;
+  const helpText = help && (
+    <p id={helpId} className="text-small text-muted-foreground">
+      {help}
+    </p>
+  );
   return (
-    <fieldset id={field.id} tabIndex={-1} aria-describedby={[helpId, errId].filter(Boolean).join(" ") || undefined} aria-invalid={field.error ? true : undefined} disabled={disabled} className={cn("grid min-w-0 max-w-3xl gap-1.5 outline-none", className)} data-slot="choice" data-live={live}>
-      <legend className="mb-1.5 text-body font-medium">{legend}</legend>
-      {/* Out of the legend, so the group's name stays its question. */}
-      {aside && <div className="-mt-1.5">{aside}</div>}
-      {help && (
-        <p id={helpId} className="text-small text-muted-foreground">
-          {help}
-        </p>
-      )}
+    // Named by its question, not a fieldset: a legend cannot sit beside its options.
+    <div role="radiogroup" id={field.id} tabIndex={-1} aria-labelledby={`${field.id}-legend`} aria-describedby={[helpId, errId].filter(Boolean).join(" ") || undefined} aria-invalid={field.error ? true : undefined} className={cn(at.row, live === "override" && at.mark, "outline-none")} data-slot="choice" data-live={live}>
+      <div className={at.name}>
+        <span id={`${field.id}-legend`} className="text-body font-medium">
+          {legend}
+        </span>
+        {source}
+        {!rows && helpText}
+      </div>
+      <div className={at.value}>
+        {rows && helpText}
       <div className="grid gap-1.5">
         {options.map((o) => {
           const id = `${field.id}-${o.value}`;
@@ -63,7 +74,7 @@ export function Choice<T extends string>({
               }}
               className={cn("flex items-start gap-2.5 rounded-md border px-3 py-2", !disabled && "cursor-pointer", o.value === value ? "border-primary bg-accent/40" : "border-border")}
             >
-              <input type="radio" id={id} name={field.id} value={o.value} checked={o.value === value} onChange={() => onChange(o.value)} aria-describedby={o.help ? `${id}-help` : undefined} className="mt-1 size-4 shrink-0 accent-primary" />
+              <input type="radio" id={id} name={field.id} value={o.value} checked={o.value === value} disabled={disabled} onChange={() => onChange(o.value)} aria-describedby={o.help ? `${id}-help` : undefined} className="mt-1 size-4 shrink-0 accent-primary" />
               <div className="min-w-0">
                 <label htmlFor={id} className={cn("text-body font-medium", !disabled && "cursor-pointer")}>
                   {o.label}
@@ -78,11 +89,13 @@ export function Choice<T extends string>({
           );
         })}
       </div>
+      {after}
       {field.error && (
         <p id={errId} role="alert" className="text-small text-critical-foreground">
           {field.error}
         </p>
       )}
-    </fieldset>
+      </div>
+    </div>
   );
 }

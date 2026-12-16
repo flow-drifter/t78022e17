@@ -219,7 +219,7 @@ describe("the trust store picker", () => {
     await user.click(screen.getByRole("button", { name: "Save upstream" }));
     await waitFor(() => expect(ups.get("lan-dot")?.trust_store).toBe("resolver-ca"));
     // An upstream's trust store is one of its overrides (decision record 0220): set here, and Reset gives the public roots back.
-    const reset = await screen.findByRole("button", { name: /^Reset Trust store/ }, T);
+    const reset = await screen.findByRole("button", { name: /^Inherit Trust store/ }, T);
     await user.click(reset);
     expect(screen.getByRole("button", { name: /^Trust store/ })).toHaveTextContent("Public certificate authorities (Mozilla's list)");
   });
