@@ -9,6 +9,11 @@ Type=oneshot
 RemainAfterExit=yes
 ExecStart=/data/picket-unifi-guard/picket-unifi-guard --config /data/picket-unifi-guard/egress.json apply-files
 ExecReload=/data/picket-unifi-guard/picket-unifi-guard --config /data/picket-unifi-guard/egress.json apply-files
+Environment=MALLOC_ARENA_MAX=2
+MemoryHigh=64M
+MemoryMax=96M
+MemorySwapMax=0
+TasksMax=64
 
 [Install]
 WantedBy=multi-user.target

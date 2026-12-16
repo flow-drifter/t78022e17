@@ -19,7 +19,7 @@ const GUARD_UNIT: &str = "picket-unifi-guard.service";
 const FILES_UNIT: &str = "picket-unifi-guard-files.service";
 const CHECK_UNIT: &str = "picket-unifi-guard-check.service";
 const CHECK_TIMER: &str = "picket-unifi-guard-check.timer";
-const WATCH_UNIT: &str = "picket-unifi-guard-watch.service";
+pub const WATCH_UNIT: &str = "picket-unifi-guard-watch.service";
 const UNIFI_CORE_DROPIN_DIR: &str = "unifi-core.service.d";
 const UNIFI_CORE_FILES_DROPIN: &str = "picket-unifi-guard-files.conf";
 
@@ -96,6 +96,11 @@ pub fn render_unit_guard(install_dir: &Path, config_path: &Path) -> Result<Strin
          RestartSec=5\n\
          ExecStart={bin} --config {cfg} apply\n\
          ExecReload={bin} --config {cfg} apply\n\
+         Environment=MALLOC_ARENA_MAX=2\n\
+         MemoryHigh=48M\n\
+         MemoryMax=64M\n\
+         MemorySwapMax=0\n\
+         TasksMax=32\n\
          \n\
          [Install]\n\
          WantedBy=sysinit.target\n"
@@ -118,6 +123,11 @@ pub fn render_unit_files_service(install_dir: &Path, config_path: &Path) -> Resu
          RemainAfterExit=yes\n\
          ExecStart={bin} --config {cfg} apply-files\n\
          ExecReload={bin} --config {cfg} apply-files\n\
+         Environment=MALLOC_ARENA_MAX=2\n\
+         MemoryHigh=64M\n\
+         MemoryMax=96M\n\
+         MemorySwapMax=0\n\
+         TasksMax=64\n\
          \n\
          [Install]\n\
          WantedBy=multi-user.target\n"
@@ -136,7 +146,13 @@ pub fn render_unit_check_service(install_dir: &Path, config_path: &Path) -> Resu
          \n\
          [Service]\n\
          Type=oneshot\n\
-         ExecStart={bin} --config {cfg} check --repair\n"
+         ExecStart={bin} --config {cfg} check --repair\n\
+         Environment=MALLOC_ARENA_MAX=2\n\
+         MemoryHigh=64M\n\
+         MemoryMax=96M\n\
+         MemorySwapMax=0\n\
+         CPUQuota=50%\n\
+         TasksMax=64\n"
     ))
 }
 
@@ -163,12 +179,20 @@ pub fn render_unit_watch_service(install_dir: &Path, config_path: &Path) -> Resu
          Description=UniFi gateway IP address watcher for Picket egress backstop\n\
          After={GUARD_UNIT} network-online.target\n\
          RequiresMountsFor={mounts}\n\
+         StartLimitIntervalSec=300\n\
+         StartLimitBurst=5\n\
          \n\
          [Service]\n\
          Type=simple\n\
          ExecStart={bin} --config {cfg} watch\n\
          Restart=on-failure\n\
          RestartSec=10\n\
+         Environment=MALLOC_ARENA_MAX=2\n\
+         MemoryHigh=32M\n\
+         MemoryMax=48M\n\
+         MemorySwapMax=0\n\
+         CPUQuota=25%\n\
+         TasksMax=32\n\
          \n\
          [Install]\n\
          WantedBy=multi-user.target\n"
@@ -443,6 +467,11 @@ mod tests {
         assert!(guard_unit.contains("Restart=on-failure"));
         assert!(guard_unit.contains("RestartSec=5"));
         assert!(guard_unit.contains("RequiresMountsFor="));
+        assert!(guard_unit.contains("Environment=MALLOC_ARENA_MAX=2"));
+        assert!(guard_unit.contains("MemoryHigh=48M"));
+        assert!(guard_unit.contains("MemoryMax=64M"));
+        assert!(guard_unit.contains("MemorySwapMax=0"));
+        assert!(guard_unit.contains("TasksMax=32"));
         assert!(!guard_unit.contains("ExecStop="));
 
         let files_unit = fs::read_to_string(sysd_dir.join(FILES_UNIT)).unwrap();
@@ -453,14 +482,33 @@ mod tests {
         ));
         assert!(files_unit.contains("apply-files\n"));
         assert!(files_unit.contains("RequiresMountsFor="));
+        assert!(files_unit.contains("Environment=MALLOC_ARENA_MAX=2"));
+        assert!(files_unit.contains("MemoryHigh=64M"));
+        assert!(files_unit.contains("MemoryMax=96M"));
+        assert!(files_unit.contains("MemorySwapMax=0"));
+        assert!(files_unit.contains("TasksMax=64"));
 
         let check_unit = fs::read_to_string(sysd_dir.join(CHECK_UNIT)).unwrap();
         assert!(check_unit.contains("check --repair"));
+        assert!(check_unit.contains("Environment=MALLOC_ARENA_MAX=2"));
+        assert!(check_unit.contains("MemoryHigh=64M"));
+        assert!(check_unit.contains("MemoryMax=96M"));
+        assert!(check_unit.contains("MemorySwapMax=0"));
+        assert!(check_unit.contains("CPUQuota=50%"));
+        assert!(check_unit.contains("TasksMax=64"));
 
         let watch_unit = fs::read_to_string(sysd_dir.join(WATCH_UNIT)).unwrap();
         assert!(watch_unit.contains(" watch\n"));
+        assert!(watch_unit.contains("StartLimitIntervalSec=300"));
+        assert!(watch_unit.contains("StartLimitBurst=5"));
         assert!(watch_unit.contains("Restart=on-failure"));
         assert!(watch_unit.contains("RequiresMountsFor="));
+        assert!(watch_unit.contains("Environment=MALLOC_ARENA_MAX=2"));
+        assert!(watch_unit.contains("MemoryHigh=32M"));
+        assert!(watch_unit.contains("MemoryMax=48M"));
+        assert!(watch_unit.contains("MemorySwapMax=0"));
+        assert!(watch_unit.contains("CPUQuota=25%"));
+        assert!(watch_unit.contains("TasksMax=32"));
 
         let files_dropin =
             fs::read_to_string(sysd_dir.join(UNIFI_CORE_DROPIN_DIR).join(UNIFI_CORE_FILES_DROPIN)).unwrap();
@@ -469,6 +517,15 @@ mod tests {
         assert!(
             !files_dropin.contains("RequiresMountsFor="),
             "unifi-core drop-in must not add hard mount requirements onto unifi-core.service"
+        );
+        assert!(
+            !files_dropin.contains("MemoryHigh=")
+                && !files_dropin.contains("MemoryMax=")
+                && !files_dropin.contains("MemorySwapMax=")
+                && !files_dropin.contains("CPUQuota=")
+                && !files_dropin.contains("TasksMax=")
+                && !files_dropin.contains("Environment="),
+            "unifi-core drop-in must never impose resource limits onto unifi-core.service"
         );
 
         // Re-install must preserve customized config

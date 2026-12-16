@@ -60,7 +60,15 @@ UniFi's `Gateway IPs` group in sync on DHCP WAN IP or VLAN changes without polli
      ipset/rules as a periodic fallback: on steady state it makes zero UniFi API calls, and if
      drift occurs it updates the `Gateway IPs` Address Group in place (when `backstop.gateway_ips`
      is pinned to a non-empty list, auto-discovery is disabled in both `watch` and `check --repair`,
-     and operators must update that list and re-run `provision-unifi`).
+     and operators must update that list and re-run `provision-unifi`). When Layer 2 auto-sync is
+     enabled on a systemd host with `picket-unifi-guard-watch.service` enabled, `check` also
+     verifies that `picket-unifi-guard-watch.service` is `active/running` and surfaces failed,
+     stopped, or restarting states through the health status drop-in (if a crash loop hits the
+     start limit, clear and restart it with
+     `systemctl reset-failed picket-unifi-guard-watch.service && systemctl start picket-unifi-guard-watch.service`).
+   - All `picket-unifi-guard` systemd service units enforce cgroup memory (`MemoryHigh`/`MemoryMax`,
+     `MemorySwapMax=0`) and `TasksMax` caps sized for UniFi OS gateways (with `CPUQuota` on `watch`
+     and `check`, plus start-limit crash-loop bounds on `watch.service`).
    - Layer 2 is **IPv4-only**; IPv6 enforcement relies on Layer 1 (`ip6tables *raw OUTPUT`).
 
 3. **Add-Only UniFi OS Integration Files (`picket-unifi-guard-files.service`, `apply-files` / `remove-files`):**
