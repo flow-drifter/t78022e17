@@ -1,7 +1,8 @@
 //! `picket-test-edge`: the real edge on a simulated UniFi LAN, for integration tests on any host
 //! (x86 included). Every `picket-edge` command works as usual; only the kernel's interface and
 //! neighbour tables are stood in for ([`picket_edge::testkit`]), and there is no firewall helper.
-//! The clients are `127.0.0.1` to `127.0.1.255`.
+//! The clients are `127.0.0.1` to `127.0.1.255`. It answers plain DNS at `PICKET_TEST_DNS`
+//! (`ip:port`; by default a free port of 127.0.0.1), so that several share a host.
 //!
 //! `picket-test-edge controller [SUBNET]` serves a UniFi controller that lists that LAN, or the
 //! network of SUBNET (`10.77.0.1/24`) for a real edge, until it is stopped. It prints one line of
@@ -18,6 +19,13 @@ fn main() -> ExitCode {
     }
     let mut tuning = Tuning::default();
     testkit::simulate(&mut tuning);
+    if let Ok(at) = std::env::var("PICKET_TEST_DNS") {
+        let Ok(at) = at.parse() else {
+            eprintln!("PICKET_TEST_DNS is not ip:port");
+            return ExitCode::FAILURE;
+        };
+        tuning.dns.dns_bind = Some(at);
+    }
     cli::main_with(tuning)
 }
 

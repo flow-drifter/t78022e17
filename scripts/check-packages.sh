@@ -1370,10 +1370,10 @@ edge_update() {
 # core goes back to $v while the edge runs $vn; core offers $v and leaves the newer edge alone.
 
 E2_EDGE=e2-edge
-# High ports: 5353 (mDNS) and 5355 (LLMNR) may be taken on the runner.
 E2_GATEWAY=10.77.0.1
 E2_CLIENT=10.77.0.2
-E2_LISTEN=$E2_GATEWAY:15353
+# The port every edge answers plain DNS on.
+E2_LISTEN=$E2_GATEWAY:5335
 E2_CONTROLLER=/run/picket-e2-controller.json
 E2_UPSTREAM_PORT=15399
 E2_UPSTREAM_LOG=/run/picket-e2-upstream.log
@@ -1507,8 +1507,8 @@ core_offline() {
 	e2 enroll "$E2_EDGE" > "$work/edge-id" || die "the edge's key never showed up as pending"
 	record "the edge's key is pending at core; approved as $E2_EDGE" pass
 	edge=$(cat "$work/edge-id")
-	check "policy: local resolver group, listener $E2_LISTEN, blocked.e2.picket.example.org in manual block, automatic updates off" \
-		e2 policy "$edge" "$E2_UPSTREAM_PORT" "$E2_LISTEN" "$E2_CONTROLLER"
+	check "policy: local resolver group, blocked.e2.picket.example.org in manual block, automatic updates off" \
+		e2 policy "$edge" "$E2_UPSTREAM_PORT" "$E2_CONTROLLER"
 	check "the edge runs core's config and bundles" e2 wait-applied "$edge" 300
 	e2_answers "core $v, edge $v"
 	check "core $v, edge $v: the same release" e2 versions "$edge" "$v" "$v" same none
@@ -1738,8 +1738,8 @@ EOF
 	edge=$(e2_at "$local_core_base" enroll "$E2_EDGE") ||
 		die "the edge's key never showed up as pending"
 	record "edge enrolled at local core" pass
-	check "policy: local resolver, listener $E2_LISTEN, blocked.e2.picket.example.org blocked" \
-		e2_at "$local_core_base" policy "$edge" "$E2_UPSTREAM_PORT" "$E2_LISTEN" "$E2_CONTROLLER"
+	check "policy: local resolver, blocked.e2.picket.example.org blocked" \
+		e2_at "$local_core_base" policy "$edge" "$E2_UPSTREAM_PORT" "$E2_CONTROLLER"
 	check "edge runs core's config and bundles" \
 		e2_at "$local_core_base" wait-applied "$edge" 300
 	check "readiness: state.json reports ready_version $v" wait_edge_ready /data/picket/var/state.json "$v" 60
@@ -2379,7 +2379,7 @@ core_reboot() {
 		systemd-run --unit=test-e2-controller --property=StandardOutput=file:$E2_CONTROLLER \\
 			/root/picket-check/picket-test-edge controller $E2_GATEWAY/24
 		i=0; until [ -s $E2_CONTROLLER ]; do i=\$((i + 1)); [ \$i -lt 30 ]; sleep 1; done
-		/root/picket-check/e2 policy '$edge_id' '$E2_UPSTREAM_PORT' '$E2_LISTEN' '$E2_CONTROLLER'
+		/root/picket-check/e2 policy '$edge_id' '$E2_UPSTREAM_PORT' '$E2_CONTROLLER'
 		/root/picket-check/e2 wait-applied '$edge_id' 300"
 	check "boot 1: edge reports ready_version $v" guest_wait_edge_ready "$v" 60
 	check "boot 1: allowed and blocked DNS queries answered before reboot" guest_run /bin/sh -c "

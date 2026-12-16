@@ -97,6 +97,9 @@ export function AccessTab({ api }: { api: SettingsFormApi }) {
         <Setting api={api} k="edge_api.port" />
         <Setting api={api} k="edge_api.bind" />
       </FormSection>
+      <FormSection title="DNS on edges" description="Applies to every edge. An edge that cannot open the port raises an alert.">
+        <Setting api={api} k="edge_dns.port" />
+      </FormSection>
     </>
   );
 }

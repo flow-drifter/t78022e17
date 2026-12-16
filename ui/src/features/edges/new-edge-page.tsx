@@ -79,7 +79,7 @@ function AddByKey() {
       <ImpactNote
         lines={[
           "The machine that holds this key can connect as this edge and gets the configuration: every profile and the lists.",
-          "It answers no queries until a listener is assigned to it and its UniFi controller is connected.",
+          "It answers no queries until its UniFi controller is connected and a network has a DNS profile.",
         ]}
       />
     </FormShell>
@@ -184,7 +184,7 @@ function Approve({ pending }: { pending: PendingEdge }) {
         <ImpactNote
           lines={[
             "Whoever holds this key can connect as this edge and gets the configuration: every profile and the lists.",
-            "It answers no queries until a listener is assigned to it and its UniFi controller is connected.",
+            "It answers no queries until its UniFi controller is connected and a network has a DNS profile.",
           ]}
         />
       </FormShell>

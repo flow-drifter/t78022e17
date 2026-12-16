@@ -954,15 +954,16 @@ fn edge_rules(m: &Model, o: &mut Out) {
             .values()
             .filter(|l| l.edges.iter().any(|x| x == id))
             .count();
-        if listeners > edge_limits::LISTENERS {
+        // The built-in plain DNS listener is one of them.
+        if listeners >= edge_limits::LISTENERS {
             o.err(
                 e,
                 id,
                 None,
                 "too_many_listeners",
                 format!(
-                    "more than {} listeners are assigned to this edge, the most an edge runs",
-                    edge_limits::LISTENERS
+                    "more than {} listeners are assigned to this edge, the most an edge runs beside its own plain DNS",
+                    edge_limits::LISTENERS - 1
                 ),
             );
         }
@@ -1014,6 +1015,15 @@ fn listener_rules(m: &Model, o: &mut Out) {
     let mut binds: BTreeMap<(&str, u16), Vec<(SocketAddr, &ListenerDef)>> = BTreeMap::new();
     for (id, l) in &m.listeners {
         check_id(o, e, id);
+        if id == picket_api::edge_config::DNS_LISTENER {
+            o.err(
+                e,
+                id,
+                Some("id"),
+                "reserved_id",
+                format!("{id:?} is every edge's own plain DNS"),
+            );
+        }
         check_name(o, e, id, &l.name);
         match l.bind.parse::<SocketAddr>() {
             Ok(sa) if sa.port() != 0 => {}
@@ -1026,8 +1036,6 @@ fn listener_rules(m: &Model, o: &mut Out) {
             ),
         }
         // edge.md §16 "Not an open resolver": a wildcard bind must be restricted by `interfaces`.
-        // The edge refuses to open one that isn't, so a listener assigned to an edge is refused
-        // here, at save time, rather than found later from a `listener_failed` alert.
         let wildcard = l
             .bind
             .parse::<SocketAddr>()
@@ -1188,6 +1196,21 @@ fn listener_rules(m: &Model, o: &mut Out) {
             lim.idle_timeout_ms,
             &edge_limits::LISTENER_IDLE_TIMEOUT_MS,
         );
+        if !l.edges.is_empty()
+            && l.bind_addr()
+                .is_some_and(|a| a.port() == m.settings.edge_dns.port)
+        {
+            o.err(
+                e,
+                id,
+                Some("bind"),
+                "bind_conflict",
+                format!(
+                    "every edge answers plain DNS on port {} (edge_dns.port)",
+                    m.settings.edge_dns.port
+                ),
+            );
+        }
         for d in dupes(&l.edges) {
             o.err(
                 e,

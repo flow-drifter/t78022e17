@@ -72,7 +72,7 @@ test controller (`picket-test-edge controller`) and gives its network the defaul
 - three manual feeds: `bench-hot`, an adblock list in the hot tier; `bench-cold`, a plain list in
   the cold tier; and `bench-allow`, an adblock allow list;
 - a block bundle and an allow bundle over them, attached to the default profile;
-- one DNS listener on 127.0.0.1 per edge.
+- plain DNS on a 127.0.0.1 port of its own for each edge (`PICKET_TEST_DNS`).
 
 The phases (`src/scenario.rs`):
 
@@ -134,7 +134,7 @@ The phases (`src/scenario.rs`):
    records dropped from its 10,000-record buffer, reach core only in heartbeats (every 30 s).
 
 **Fan-out** (`fanout` profile): three edges, `edge`, `edge-2` and `edge-3`, each registered with
-its own key and data directory and serving its own listener. The loads go to `edge`; every
+its own key and data directory and answering DNS at its own address. The loads go to `edge`; every
 change is probed on all three. Per change the run records each edge's `config` and `apply` and
 when it answered, and core's CPU from the commit to the last edge answering. Figures:
 `churn.change.apply_last` (the slowest edge's apply), `config_last`, `apply_spread` (first edge

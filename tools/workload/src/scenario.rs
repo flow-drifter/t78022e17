@@ -121,7 +121,7 @@ pub struct Profile {
     /// Seconds without a new ingested log record that end the drain.
     pub drain_quiet_s: f64,
     pub drain_max_s: f64,
-    /// Edges on the one core, each with a plain-DNS listener of its own. The loads go to the
+    /// Edges on the one core, each answering at an address of its own. The loads go to the
     /// first; churn times every edge's apply.
     #[serde(default = "one")]
     pub edges: usize,
@@ -1155,6 +1155,7 @@ async fn setup(args: &RunArgs, p: &Profile, work: &Path, sampler: &Sampler) -> R
         let child = Command::new(&inst.edge_bin)
             .args(&edge_args)
             .env("PICKET_CLOCK_SYNCED", "1")
+            .env("PICKET_TEST_DNS", e.dns.to_string())
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(log_file(&work.join(format!("{}.log", e.name)))?)
@@ -1249,7 +1250,7 @@ async fn assign(inst: &Instance) -> Result<()> {
 }
 
 /// The run's configuration through core's UI API: the local upstream, the three manual feeds,
-/// two bundles over them, the default profile, and each edge's limits and listener.
+/// two bundles over them, the default profile, and each edge's limits.
 async fn configure(inst: &Instance) -> Result<()> {
     let a = &inst.api;
     a.put_entity(
@@ -1291,7 +1292,7 @@ async fn configure(inst: &Instance) -> Result<()> {
     // The firewall helper isn't part of this harness (#156 owns reply-side firewall costs).
     prof["firewall"]["add_entries"] = json!(false);
     a.send(reqwest::Method::PUT, "/profiles/default", &prof).await?;
-    for (i, e) in inst.edges.iter().enumerate() {
+    for e in &inst.edges {
         // The per-client admission limit (100 q/s by default) would make the saturate phase
         // measure REFUSED answers. 100,000 is current core's maximum and stays above
         // the generated rate; the results still report refusals if it ever binds (README).
@@ -1304,13 +1305,6 @@ async fn configure(inst: &Instance) -> Result<()> {
         edge["limits"]["client_qps"] = json!(100_000);
         a.send(reqwest::Method::PUT, &format!("/edges/{}", e.id), &edge)
             .await?;
-        let lid = format!("bench-dns{}", edge_suffix(i));
-        a.put_entity(
-            "listeners",
-            &lid,
-            json!({"id": lid, "name": lid, "proto": "dns", "bind": e.dns.to_string(), "edges": [e.id]}),
-        )
-        .await?;
     }
     Ok(())
 }

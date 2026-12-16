@@ -558,8 +558,17 @@ fn servfail_reply(msg: &[u8], proto: Proto, payload: u16) -> Outbound {
     ReplyBuf::new(Vec::new()).rcode(&to, rcode::SERVFAIL, &[])
 }
 
-/// A disallowed named profile over DoH returns HTTP 403. Other profile refusals get a DNS reply.
-fn profile_refusal(named: bool, proto: Proto, to: &ReplyTo<'_>, rb: &ReplyBuf, trace: Trace<'_>) -> Outbound {
+/// A disallowed named profile over DoH returns HTTP 403. Other profile refusals get a DNS reply. A
+/// `stranger`, a source on no network of the assignment, gets no reason over UDP: its address may
+/// be forged, and a reply longer than its query would amplify what reaches the victim.
+fn profile_refusal(
+    named: bool,
+    stranger: bool,
+    proto: Proto,
+    to: &ReplyTo<'_>,
+    rb: &ReplyBuf,
+    trace: Trace<'_>,
+) -> Outbound {
     if named && proto == Proto::Doh {
         return Outbound {
             reply: None,
@@ -572,7 +581,9 @@ fn profile_refusal(named: bool, proto: Proto, to: &ReplyTo<'_>, rb: &ReplyBuf, t
         EdeOption::not_permitted()
     };
     let span = trace.begin("reply", None);
-    let out = rb.rcode(to, rcode::REFUSED, &[ede]);
+    let why = [ede];
+    let silent = stranger && proto == Proto::Udp;
+    let out = rb.rcode(to, rcode::REFUSED, if silent { &[] } else { &why });
     span.end(if out.reply.is_some() { "ready" } else { "error" });
     out
 }
@@ -705,7 +716,9 @@ async fn handle(edge: &Edge, inb: Inbound<'_>, buf: Vec<u8>, delivery: Option<&m
     let pid = match choice {
         Choice::Profile(p) => p,
         refused => {
-            let out = profile_refusal(refused == Choice::NamedRefused, inb.proto, &to, &rb, trace);
+            let named = refused == Choice::NamedRefused;
+            let stranger = resolved.refusal == Some(picket_api::logs::Refusal::UnknownNetwork);
+            let out = profile_refusal(named, stranger, inb.proto, &to, &rb, trace);
             log.rec.decision = Decision::Refused;
             log.rcode = Some(rcode::REFUSED);
             finish(

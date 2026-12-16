@@ -363,6 +363,21 @@ fn managed_names_under_lanca_zones() {
         ),
         "tls_missing",
     );
+    // Every edge's own plain DNS has this id, and its port on every address.
+    refused(
+        c.create(
+            EntityKind::Listener,
+            json!({"id": "dns", "name": "dns", "proto": "dns", "bind": "192.168.1.1:5400"}),
+        ),
+        "reserved_id",
+    );
+    refused(
+        c.create(
+            EntityKind::Listener,
+            json!({"id": "y", "name": "y", "proto": "dns", "bind": "192.168.1.1:5335", "edges": ["e1"]}),
+        ),
+        "bind_conflict",
+    );
     refused(
         c.create(
             EntityKind::Listener,
@@ -919,7 +934,8 @@ fn core_accepts_exactly_what_an_edge_runs() {
                     "batch_max": lim::LOG_BATCH_MAX.end()}}))
             .unwrap(),
         );
-        for i in 0..lim::LISTENERS {
+        // One fewer than an edge runs: its own plain DNS is the other.
+        for i in 0..lim::LISTENERS - 1 {
             let id = format!("l{i:02}");
             let (ips, ifs) = if i == 0 {
                 (lim::LISTENER_IPS, lim::LISTENER_INTERFACES)

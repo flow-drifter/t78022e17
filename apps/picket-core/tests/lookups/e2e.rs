@@ -528,14 +528,6 @@ async fn a_txt_query_first_never_holds_back_the_lookup_of_the_a() {
     .await
     .unwrap()
     .id;
-    put_entity(
-        &c,
-        "listeners",
-        "lan-dns",
-        json!({"id": "lan-dns", "name": "lan-dns", "proto": "dns",
-               "bind": format!("127.0.0.1:{}", common::free_port()), "edges": [id]}),
-    )
-    .await;
     assert!(
         eventually(|| async {
             let a = edge.active();
@@ -544,13 +536,13 @@ async fn a_txt_query_first_never_holds_back_the_lookup_of_the_a() {
                     .get("default")
                     .is_some_and(|k| k.allowed_late.iter().any(|t| t == "A"))
             });
-            checks_a && !edge.dns.listeners.local_addrs("lan-dns").is_empty()
+            checks_a && !edge.dns.listeners.local_addrs("dns").is_empty()
         })
         .await,
         "the edge runs the default profile's checks with its listener up"
     );
     let _controller = common::unifi::assign_simulated(&c, &edge, &id, "default").await;
-    let addr = edge.dns.listeners.local_addrs("lan-dns")[0];
+    let addr = edge.dns.listeners.local_addrs("dns")[0];
     assert!(
         ask_dns(addr, 0x4242, "late.example.org", 16).await,
         "the TXT query is answered"

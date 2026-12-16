@@ -104,7 +104,8 @@ an administrator's conflicting redirect, or Picket's own rule that a create woul
 
 On Network 11.1.61 the rule is a DNAT with the network's id as ingress, any source and
 destination address, TCP and UDP to port 53, translated to the network's gateway address and
-the `dns` listener's port. The rule's description carries a random 16-digit marker that Picket
+the port every edge answers plain DNS on (`edge_dns.port`, 5335 by default). UniFi OS holds
+port 53 itself. The rule's description carries a random 16-digit marker that Picket
 records with the rule's id. Picket changes only rules it proves its own, with `PUT` under the
 same id.
 
@@ -131,7 +132,10 @@ same id.
 
 ## Lifecycle
 
-- **Listener change**. IPv4 and IPv6 can use different listeners. The edge
+- **Port in use.** An edge that can't open its DNS port raises the critical alert
+  `edge_listener_failed`, naming the port. It keeps trying, and its networks get no DNS until it
+  succeeds or the port is changed.
+- **Port change.** The edge
   requires a DNS answer over both UDP and TCP at each target address and port. It keeps the old listeners until a fresh
   interface read, successful probes and helper checks prove that every
   redirected family on every network reaches its current listener. Proof

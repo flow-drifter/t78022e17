@@ -11,9 +11,8 @@
 //! - A listener `allowed_binds` doesn't allow isn't opened and logs a `listener_rejected` event; a
 //!   bind that fails holds `listener_failed` (key: the listener) and is retried. Ports in use are
 //!   reported this way at start (edge-unifi.md §3).
-//! - **Not an open resolver** (edge.md §16): a listener binds to a LAN address, or to a wildcard
-//!   (`[::]`, `0.0.0.0`) restricted by `interfaces`. A wildcard bind without `interfaces` isn't
-//!   opened and holds `listener_failed` with the reason until the config changes.
+//! - **Not an open resolver:** a wildcard listener takes queries from anywhere UniFi's firewall
+//!   lets through. A source on no network of the assignment is refused ([`super::assigned`]).
 //! - The first bind starts the watchdog's internal test query. An update waits for every
 //!   previously working listener before publishing `ready_version`. The query is a loopback
 //!   datagram to the first `dns` listener's UDP socket ([`ListenerManager::self_test_target`]),
@@ -41,7 +40,7 @@ use arc_swap::ArcSwap;
 use serde::Serialize;
 use tokio::sync::{Notify, watch};
 
-use picket_api::edge_config::ListenerProto;
+use picket_api::edge_config::{DNS_LISTENER, ListenerProto};
 use picket_api::logs::event_kind;
 use picket_api::session::condition_kind;
 
@@ -435,17 +434,9 @@ impl ListenerManager {
     }
 }
 
-fn allowed(binds: &[String], text: &str) -> bool {
-    binds.iter().any(|b| b == "*" || b == text)
-}
-
-/// Why a wildcard listener without `interfaces` isn't opened.
-pub const OPEN_WILDCARD: &str = "a wildcard bind needs interfaces (Picket is not an open resolver)";
-
-/// A wildcard bind no `interfaces` restricts: it would answer every network that reaches it
-/// (edge.md §16).
-pub fn open_wildcard(spec: &ListenerSpec) -> bool {
-    spec.interfaces.is_empty() && spec.bind.is_some_and(|a| picket_api::is_unspecified(a.ip()))
+/// Whether `edge.json` lets listener `id` bind `text`. Plain DNS is every edge's own.
+fn allowed(binds: &[String], id: &str, text: &str) -> bool {
+    id == DNS_LISTENER || binds.iter().any(|b| b == "*" || b == text)
 }
 
 fn tls_status(slot: Option<&Arc<CertSlot>>) -> Option<serde_json::Value> {
@@ -680,7 +671,7 @@ async fn retain_redirects(
     // Close what is gone or rebinds elsewhere first, so a moved listener can take its port.
     let keep: HashSet<Arc<str>> = desired
         .iter()
-        .filter(|s| s.bind.is_some() && allowed(binds, &s.bind_text) && !open_wildcard(s))
+        .filter(|s| s.bind.is_some() && allowed(binds, &s.id, &s.bind_text))
         .filter(|s| bound.get(&s.id).is_some_and(|b| b.spec.load().same_sockets(s)))
         .map(|s| Arc::clone(&s.id))
         .collect();
@@ -699,8 +690,7 @@ async fn retain_redirects(
         desired.iter().any(|s| {
             s.proto == ListenerProto::Dns
                 && s.bind.is_some_and(|a| replaces(local, &held, a))
-                && allowed(binds, &s.bind_text)
-                && !open_wildcard(s)
+                && allowed(binds, &s.id, &s.bind_text)
         })
     };
     let before = retained.live.len();
@@ -710,7 +700,7 @@ async fn retain_redirects(
         let Some(&at) = r.local.first() else { continue };
         if !serves_held(&r.local, &held)
             || wanted(&r.local)
-            || !allowed(binds, &r.bind)
+            || !allowed(binds, &r.id, &r.bind)
             || bound.values().any(|b| b.local.contains(&at))
             || (retained.live.len() + retained.pending.len()) >= super::runtime::bounds::MAX_LISTENERS
         {
@@ -781,7 +771,7 @@ pub async fn reconcile(edge: &Arc<Edge>, required_listeners: u64) -> bool {
             api: spec.api,
             tls: tls_status(slots.get(&spec.id)),
         };
-        if !allowed(binds, &spec.bind_text) {
+        if !allowed(binds, &spec.id, &spec.bind_text) {
             st.state = ListenerState::Rejected;
             let key = (spec.id.to_string(), spec.bind_text.clone());
             let first = mgr
@@ -819,24 +809,18 @@ pub async fn reconcile(edge: &Arc<Edge>, required_listeners: u64) -> bool {
             status.push(st);
             continue;
         };
-        if open_wildcard(spec) {
-            st.state = ListenerState::Failed;
-            st.error = Some(OPEN_WILDCARD.into());
-            tracing::warn!("listener {} ({}): {OPEN_WILDCARD}", spec.id, spec.bind_text);
-            edge.conditions.set(
-                condition_kind::LISTENER_FAILED,
-                Some(&spec.id),
-                Some(OPEN_WILDCARD.into()),
-            );
-            status.push(st);
-            continue;
-        }
         if let Some(b) = bound.get(&spec.id) {
             b.spec.store(Arc::clone(spec));
             st.local = Some(b.local.clone());
             status.push(st);
             continue;
         }
+        // Test edges share a host, so each has plain DNS at an address of its own.
+        #[cfg(feature = "testkit")]
+        let addr = match edge.dns.tuning.dns_bind {
+            Some(at) if *spec.id == *DNS_LISTENER => at,
+            _ => addr,
+        };
         match bind(edge, spec, addr, slots.get(&spec.id).cloned()) {
             Ok(b) => {
                 st.local = Some(b.local.clone());
