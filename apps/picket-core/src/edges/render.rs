@@ -18,12 +18,13 @@
 //! the release offer and the requests.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 
 use picket_api::EdgeConfig;
 use picket_api::edge_config::{
-    DNS_LISTENER, DOH_LISTENER, DOT_LISTENER, EdgeInfo, InstallNow, Listener, ListenerProto,
-    LookupProviderConfig, LookupTiming, Manifest, MemoryConfig, ReleaseOffer, RevokedAllows, Upstream,
-    UpstreamGroup,
+    CoreUi, CoreUiScheme, DNS_LISTENER, DOH_LISTENER, DOT_LISTENER, EdgeInfo, InstallNow, Listener,
+    ListenerProto, LookupProviderConfig, LookupTiming, Manifest, MemoryConfig, ReleaseOffer, RevokedAllows,
+    Upstream, UpstreamGroup,
 };
 use serde::{Deserialize, Serialize};
 
@@ -88,6 +89,13 @@ pub fn supports_lookup(reported: Option<&[String]>, module: &str) -> bool {
     reported.is_some_and(|ids| ids.iter().any(|id| id == module))
 }
 
+/// The running administration listener this core process actually bound (`state.services`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CoreWebListener {
+    pub admin: SocketAddr,
+    pub tls: bool,
+}
+
 /// Per-edge inputs besides the model.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct EdgeState {
@@ -108,6 +116,8 @@ pub struct EdgeState {
     /// The LAN CA's current root: edges replace managed certificates another root issued
     /// (`EdgeConfig.lanca_root`; core.md §11, edge.md §5).
     pub lanca_root: Option<String>,
+    /// The administration port this core run actually bound, for `EdgeConfig.core_ui`.
+    pub web_listener: Option<CoreWebListener>,
     /// The edge's own UniFi controller, once it is connected (`crate::unifi::controller_config`).
     pub unifi_controller: Option<picket_api::unifi::ControllerConfig>,
     /// The UniFi assignment issued to the edge now, whose lease is `requests.assignment`.
@@ -158,6 +168,17 @@ impl EdgeState {
                 })
                 .collect(),
             lanca_root: Some(head),
+            web_listener: Some(CoreWebListener {
+                admin: SocketAddr::new(
+                    model
+                        .settings
+                        .web
+                        .bind
+                        .unwrap_or(IpAddr::V6(Ipv6Addr::UNSPECIFIED)),
+                    model.settings.web.port,
+                ),
+                tls: model.settings.web.tls != crate::settings::WebTls::Off,
+            }),
             ..EdgeState::default()
         }
     }
@@ -412,6 +433,45 @@ pub fn log_retention_h(settings: &crate::settings::Settings) -> u32 {
         .max(1)
 }
 
+fn core_ui_of(web: &crate::settings::WebSettings, listener: Option<CoreWebListener>) -> Option<CoreUi> {
+    let listener = listener?;
+    let bind_ip = listener.admin.ip().to_canonical();
+    if bind_ip.is_loopback() {
+        // Core only listens on loopback; no remote edge or LAN browser can reach it.
+        return None;
+    }
+    let scheme = if listener.tls {
+        CoreUiScheme::Https
+    } else {
+        CoreUiScheme::Http
+    };
+    let named_host = web
+        .names
+        .iter()
+        .map(|s| s.trim().trim_end_matches('.'))
+        .find(|s| !s.is_empty())
+        .map(str::to_owned);
+    let host = if picket_api::is_unspecified(bind_ip) {
+        named_host.or_else(|| {
+            web.addresses
+                .iter()
+                .filter_map(|s| s.trim().parse::<IpAddr>().ok())
+                .map(|ip| ip.to_canonical())
+                .find(|ip| !ip.is_loopback() && !picket_api::is_unspecified(*ip))
+                .map(|ip| ip.to_string())
+        })
+    } else {
+        // Core bound a specific non-loopback address: prefer a configured DNS name and
+        // otherwise use that bound address directly rather than an arbitrary web.addresses entry.
+        named_host.or_else(|| Some(bind_ip.to_string()))
+    };
+    Some(CoreUi {
+        scheme,
+        host,
+        port: listener.admin.port(),
+    })
+}
+
 pub fn render(model: &Model, edge_id: &str, state: &EdgeState) -> Result<Rendered, RenderError> {
     #[cfg(feature = "testkit")]
     testkit::count_render();
@@ -425,6 +485,7 @@ pub fn render(model: &Model, edge_id: &str, state: &EdgeState) -> Result<Rendere
             id: edge.id.clone(),
             name: edge.name.clone(),
         },
+        core_ui: core_ui_of(&settings.web, state.web_listener),
         lanca_root: state.lanca_root.clone(),
         ..EdgeConfig::default()
     };
@@ -1353,6 +1414,90 @@ mod tests {
         assert_eq!(c.config_id, a.config_id);
         assert_eq!(c.secrets["am_rt"], "r-am-2");
         assert_ne!(c.manifest, a.manifest);
+    }
+
+    #[test]
+    fn renders_core_ui_metadata_from_running_listener_and_web_settings() {
+        let mut m = model();
+        let mut s = state();
+
+        // No running listener bound yet -> None
+        assert_eq!(render(&m, "e-01", &s).unwrap().config.core_ui, None);
+
+        // Wildcard bind on 8443 TLS -> https, no explicit host (edge falls back to core_url host)
+        s.web_listener = Some(CoreWebListener {
+            admin: "[::]:8443".parse().unwrap(),
+            tls: true,
+        });
+        let r = render(&m, "e-01", &s).unwrap();
+        assert_eq!(
+            r.config.core_ui,
+            Some(CoreUi {
+                scheme: CoreUiScheme::Https,
+                host: None,
+                port: 8443,
+            })
+        );
+
+        // Saved restart-only web.port / web.tls changes must NOT alter core_ui until restart
+        m.settings.web.port = 9443;
+        m.settings.web.tls = crate::settings::WebTls::Off;
+        assert_eq!(render(&m, "e-01", &s).unwrap().config.core_ui, r.config.core_ui);
+
+        // Loopback bind -> no link (core is unreachable from edge / LAN)
+        s.web_listener = Some(CoreWebListener {
+            admin: "127.0.0.1:8443".parse().unwrap(),
+            tls: true,
+        });
+        assert_eq!(render(&m, "e-01", &s).unwrap().config.core_ui, None);
+
+        // Specific non-loopback bind prefers bound IP over web.addresses, and web.names over both
+        s.web_listener = Some(CoreWebListener {
+            admin: "192.0.2.5:8443".parse().unwrap(),
+            tls: true,
+        });
+        m.settings.web.addresses = vec!["192.0.2.20".into()];
+        assert_eq!(
+            render(&m, "e-01", &s)
+                .unwrap()
+                .config
+                .core_ui
+                .unwrap()
+                .host
+                .as_deref(),
+            Some("192.0.2.5")
+        );
+
+        // Wildcard bind skips loopback/unspecified web.addresses entries, uses the first
+        // routable address when web.names is empty, and prefers web.names when set
+        s.web_listener = Some(CoreWebListener {
+            admin: "0.0.0.0:8080".parse().unwrap(),
+            tls: false,
+        });
+        m.settings.web.addresses = vec!["127.0.0.1".into(), "::1".into()];
+        assert_eq!(render(&m, "e-01", &s).unwrap().config.core_ui.unwrap().host, None);
+        m.settings.web.addresses = vec!["127.0.0.1".into(), "0.0.0.0".into(), "192.0.2.20".into()];
+        assert_eq!(
+            render(&m, "e-01", &s)
+                .unwrap()
+                .config
+                .core_ui
+                .unwrap()
+                .host
+                .as_deref(),
+            Some("192.0.2.20")
+        );
+        m.settings.web.names = vec!["picket.home.arpa.".into()];
+        let r_named = render(&m, "e-01", &s).unwrap();
+        assert_eq!(
+            r_named.config.core_ui,
+            Some(CoreUi {
+                scheme: CoreUiScheme::Http,
+                host: Some("picket.home.arpa".into()),
+                port: 8080,
+            })
+        );
+        assert_ne!(r_named.config_id, r.config_id);
     }
 
     /// #66: a routed group takes its proxy to the edge with credential references only (the

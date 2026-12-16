@@ -827,7 +827,7 @@ fn parse_console_csp_config(raw: RawConsoleCspConfig) -> Result<ConsoleCspConfig
     })
 }
 
-fn validate_picket_ui_url(raw: &str) -> Result<Option<String>> {
+pub(crate) fn validate_picket_ui_url(raw: &str) -> Result<Option<String>> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Ok(None);
@@ -907,6 +907,71 @@ fn validate_status_file_path(raw: &str) -> Result<String> {
         );
     }
     Ok(normalized_str.to_string())
+}
+
+fn update_bool_section(
+    root: &mut serde_json::Map<String, serde_json::Value>,
+    section: &str,
+    enabled: bool,
+) -> Result<()> {
+    let entry = root
+        .entry(section.to_string())
+        .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()));
+    if entry.is_null() {
+        *entry = serde_json::Value::Object(serde_json::Map::new());
+    }
+    let obj = entry
+        .as_object_mut()
+        .with_context(|| format!("config field {section:?} must be a JSON object"))?;
+    obj.insert("enabled".to_string(), serde_json::Value::Bool(enabled));
+    Ok(())
+}
+
+/// Updates `console_badge.enabled` and/or `console_csp.enabled` in an existing `config_path`,
+/// validates the resulting configuration, and writes it atomically while preserving unrelated
+/// keys, file permissions, and ownership (following symlinks to their target file).
+pub fn set_console_ui_enabled(
+    config_path: &Path,
+    enabled: bool,
+    update_badge: bool,
+    update_csp: bool,
+) -> Result<GuardConfig> {
+    use std::os::unix::fs::MetadataExt;
+
+    let target_path = fs::canonicalize(config_path)
+        .with_context(|| format!("cannot read config file {}", config_path.display()))?;
+    let meta = fs::metadata(&target_path)
+        .with_context(|| format!("cannot stat config file {}", target_path.display()))?;
+    let text = fs::read_to_string(&target_path)
+        .with_context(|| format!("cannot read config file {}", target_path.display()))?;
+    let mut doc: serde_json::Value =
+        serde_json::from_str(&text).with_context(|| format!("invalid JSON in {}", target_path.display()))?;
+
+    let root = doc
+        .as_object_mut()
+        .with_context(|| format!("config root in {} must be a JSON object", target_path.display()))?;
+    if update_badge {
+        update_bool_section(root, "console_badge", enabled)?;
+    }
+    if update_csp {
+        update_bool_section(root, "console_csp", enabled)?;
+    }
+
+    let rendered = format!(
+        "{}\n",
+        serde_json::to_string_pretty(&doc).context("failed serializing updated config JSON")?
+    );
+    let parsed = parse_config_str(&rendered)
+        .with_context(|| format!("updated config for {} failed validation", target_path.display()))?;
+
+    crate::csp::atomic_write_bytes_with_mode(
+        &target_path,
+        rendered.as_bytes(),
+        meta.mode() & 0o777,
+        Some((meta.uid(), meta.gid())),
+    )?;
+
+    Ok(parsed)
 }
 
 fn validate_uidb_source_path(raw: &str) -> Result<String> {
@@ -1355,5 +1420,70 @@ mod tests {
         let no_ntp = parse_config_str(r#"{"unifi":{"ntp_user":"does-not-exist","ntp_servers":[]}}"#).unwrap();
         let no_ntp_uids = resolve_uids_with_passwd(&no_ntp, &db).unwrap();
         assert_eq!(no_ntp_uids.ntp_uid, None);
+    }
+
+    #[test]
+    fn toggles_console_ui_config_preserving_other_fields_and_mode() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg_path = tmp.path().join("egress.json");
+        fs::write(
+            &cfg_path,
+            r#"{
+  "mode": "monitor",
+  "console_badge": {
+    "hide_remote_access_notice": false,
+    "picket_ui_url": "https://picket.example.test:8443"
+  },
+  "console_csp": {
+    "report_only": true
+  }
+}
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&cfg_path, fs::Permissions::from_mode(0o600)).unwrap();
+
+        // Disable both while keeping unrelated fields and file permissions intact
+        let disabled = set_console_ui_enabled(&cfg_path, false, true, true).unwrap();
+        assert_eq!(disabled.mode, Mode::Monitor);
+        assert!(!disabled.console_badge.enabled);
+        assert!(!disabled.console_badge.hide_remote_access_notice);
+        assert_eq!(
+            disabled.console_badge.picket_ui_url.as_deref(),
+            Some("https://picket.example.test:8443")
+        );
+        assert!(!disabled.console_csp.enabled);
+        assert!(disabled.console_csp.report_only);
+        assert_eq!(
+            fs::metadata(&cfg_path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+
+        // Re-enable badge only -> CSP remains disabled
+        let badge_only = set_console_ui_enabled(&cfg_path, true, true, false).unwrap();
+        assert!(badge_only.console_badge.enabled);
+        assert!(!badge_only.console_csp.enabled);
+
+        // Re-enable CSP only -> both enabled
+        let both_on = set_console_ui_enabled(&cfg_path, true, false, true).unwrap();
+        assert!(both_on.console_badge.enabled);
+        assert!(both_on.console_csp.enabled);
+
+        // Symlinked config path updates the target file without replacing the symlink
+        use std::os::unix::fs::symlink;
+        let cfg_link = tmp.path().join("egress-link.json");
+        symlink(&cfg_path, &cfg_link).unwrap();
+        let via_link = set_console_ui_enabled(&cfg_link, false, true, false).unwrap();
+        assert!(!via_link.console_badge.enabled);
+        assert!(via_link.console_csp.enabled);
+        assert!(fs::symlink_metadata(&cfg_link).unwrap().file_type().is_symlink());
+        assert!(!load_config(&cfg_path).unwrap().console_badge.enabled);
+
+        // Missing config file must be refused rather than creating one with default enforce mode
+        let missing_path = tmp.path().join("missing/egress.json");
+        assert!(set_console_ui_enabled(&missing_path, false, true, true).is_err());
+        assert!(!missing_path.try_exists().unwrap());
     }
 }

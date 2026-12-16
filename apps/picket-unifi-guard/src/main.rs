@@ -21,6 +21,7 @@ use crate::check::{
 use crate::config::{
     DEFAULT_BLACKHOLE_IPV4, DEFAULT_CONFIG_PATH, DEFAULT_INSTALL_DIR, DEFAULT_PUBLIC_STATUS_FILE,
     DEFAULT_STATUS_FILE, DEFAULT_SYSTEMD_DIR, Mode, load_config, parse_probe_target, resolve_uids,
+    set_console_ui_enabled,
 };
 use crate::files::{
     ApplyFilesOptions, apply_managed_files, print_managed_files_status, remove_managed_files,
@@ -72,6 +73,11 @@ enum Commands {
     },
     /// Remove managed UniFi OS integration files without touching firewall rules.
     RemoveFiles,
+    /// Enable or disable UniFi OS console web/nginx injections (status badge and CSP) for troubleshooting.
+    ConsoleUi {
+        #[command(subcommand)]
+        action: ConsoleUiAction,
+    },
     /// Remove PICKET-EGRESS* (*raw), PICKET-EGRESS-NAT (*nat), and managed UniFi OS integration files.
     Remove {
         /// Remove PICKET-EGRESS-NAT even if Layer 2 UniFi SNAT backstop rules appear active.
@@ -148,6 +154,28 @@ enum Commands {
         target: String,
         #[arg(long)]
         timeout_ms: u64,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum ConsoleUiAction {
+    /// Disable console web/nginx injections in egress.json and immediately remove them from nginx.
+    Disable {
+        /// Only disable console_badge (keep console_csp unchanged).
+        #[arg(long, conflicts_with = "csp_only")]
+        badge_only: bool,
+        /// Only disable console_csp (keep console_badge unchanged).
+        #[arg(long, conflicts_with = "badge_only")]
+        csp_only: bool,
+    },
+    /// Enable console web/nginx injections in egress.json and immediately re-apply them to nginx.
+    Enable {
+        /// Only enable console_badge (keep console_csp unchanged).
+        #[arg(long, conflicts_with = "csp_only")]
+        badge_only: bool,
+        /// Only enable console_csp (keep console_badge unchanged).
+        #[arg(long, conflicts_with = "badge_only")]
+        csp_only: bool,
     },
 }
 
@@ -281,6 +309,81 @@ fn cmd_remove_files() -> Result<bool> {
             "Removed {} managed UniFi OS integration file(s).",
             summary.removed_paths.len()
         );
+    }
+    Ok(true)
+}
+
+#[derive(Clone, Copy)]
+enum ConsoleUiTarget {
+    Both,
+    Badge,
+    Csp,
+}
+
+impl ConsoleUiTarget {
+    fn from_flags(badge_only: bool, csp_only: bool) -> Self {
+        match (badge_only, csp_only) {
+            (true, false) => Self::Badge,
+            (false, true) => Self::Csp,
+            _ => Self::Both,
+        }
+    }
+
+    fn update_badge(self) -> bool {
+        matches!(self, Self::Both | Self::Badge)
+    }
+
+    fn update_csp(self) -> bool {
+        matches!(self, Self::Both | Self::Csp)
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Both => "console_badge and console_csp",
+            Self::Badge => "console_badge",
+            Self::Csp => "console_csp",
+        }
+    }
+}
+
+fn cmd_console_ui(config_path: &Path, enabled: bool, target: ConsoleUiTarget) -> Result<bool> {
+    let cfg = set_console_ui_enabled(config_path, enabled, target.update_badge(), target.update_csp())?;
+    if !cfg.console_badge.enabled {
+        remove_public_status_file(Path::new(DEFAULT_PUBLIC_STATUS_FILE))?;
+    }
+    let summary = apply_managed_files(
+        &cfg,
+        ApplyFilesOptions {
+            dry_run: false,
+            reload: true,
+            http_only: true,
+        },
+    )?;
+    let state_word = if enabled { "Enabled" } else { "Disabled" };
+    println!(
+        "{state_word} {} in {} (console_badge.enabled={}, console_csp.enabled={}).",
+        target.label(),
+        config_path.display(),
+        cfg.console_badge.enabled,
+        cfg.console_csp.enabled
+    );
+    if !summary.changed_paths.is_empty() {
+        println!("Updated {} managed file(s).", summary.changed_paths.len());
+    }
+    if !summary.removed_paths.is_empty() {
+        println!("Removed {} managed file(s).", summary.removed_paths.len());
+    }
+    if summary.nginx_reloaded {
+        println!("Reloaded nginx.");
+    }
+    if summary.nginx_skipped_not_running {
+        println!("NOTE: nginx is not running; console nginx config updates were skipped.");
+    }
+    if summary.badge_skipped_unsupported {
+        println!("NOTE: nginx lacks http_sub_module (or nginx -V failed); console status badge was skipped.");
+    }
+    if enabled && cfg.console_badge.enabled {
+        println!("Run 'picket-unifi-guard check' to refresh console badge status immediately.");
     }
     Ok(true)
 }
@@ -451,6 +554,18 @@ fn run(cli: Cli) -> Result<bool> {
             http_only,
         } => cmd_apply_files(&cli.config, dry_run, no_reload, http_only),
         Commands::RemoveFiles => cmd_remove_files(),
+        Commands::ConsoleUi { action } => match action {
+            ConsoleUiAction::Disable { badge_only, csp_only } => cmd_console_ui(
+                &cli.config,
+                false,
+                ConsoleUiTarget::from_flags(badge_only, csp_only),
+            ),
+            ConsoleUiAction::Enable { badge_only, csp_only } => cmd_console_ui(
+                &cli.config,
+                true,
+                ConsoleUiTarget::from_flags(badge_only, csp_only),
+            ),
+        },
         Commands::Status => cmd_status(&cli.config),
         Commands::Check { repair } => cmd_check(&cli.config, repair),
         Commands::ProvisionUnifi {

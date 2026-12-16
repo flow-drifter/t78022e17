@@ -78,7 +78,7 @@
     const style = document.createElement("style");
     style.textContent = `
       :host {
-        font-family: "UI Sans", Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+        font-family: Inter, "UI Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
         font-size: 12px;
         line-height: 1.4;
         -webkit-font-smoothing: antialiased;
@@ -299,12 +299,17 @@
       .status-text.warn {
         color: var(--pg-warn-fg);
       }
-      .pop-sec {
-        padding: 7px 0;
-        border-bottom: 1px solid var(--pg-divider);
+      .status-text.muted {
+        color: var(--pg-val);
       }
-      .pop-sec:first-of-type { padding-top: 0; }
-      .pop-sec:last-of-type { border-bottom: 0; padding-bottom: 0; }
+      .pop-sec {
+        padding: 8px 0;
+      }
+      .pop-head + .pop-sec { padding-top: 0; }
+      .pop-sec:last-child { padding-bottom: 0; }
+      .pop-sec + .pop-sec {
+        border-top: 1px solid var(--pg-divider);
+      }
       .pop-sec-head {
         display: flex;
         align-items: center;
@@ -313,6 +318,9 @@
         margin-bottom: 4px;
         font-size: 12px;
         font-weight: 600;
+      }
+      .pop-sec-head:last-child {
+        margin-bottom: 0;
       }
       .pop-row {
         display: flex;
@@ -341,7 +349,7 @@
         color: var(--pg-warn-fg);
       }
       .pop-foot {
-        margin-top: 9px;
+        margin-top: 2px;
         padding-top: 8px;
         border-top: 1px solid var(--pg-divider);
         display: flex;
@@ -477,6 +485,7 @@
       if (!latestData || typeof latestData !== "object") {
         return {
           healthy: false,
+          edgeKnown: false,
           edgeInstalled: false,
           edgeActive: false,
           edgeVersion: null,
@@ -546,6 +555,7 @@
 
       return {
         healthy,
+        edgeKnown: Boolean(edgeObj),
         edgeInstalled,
         edgeActive,
         edgeVersion,
@@ -603,7 +613,7 @@
 
       const popKey = JSON.stringify([
         st.healthy,
-        st.name,
+        st.edgeKnown,
         st.edgeInstalled,
         st.edgeActive,
         st.edgeVersion,
@@ -629,22 +639,30 @@
       title.className = "pop-title";
       title.innerHTML = FENCE_SVG;
       const titleText = document.createElement("span");
-      titleText.textContent = st.name;
+      titleText.textContent = "Picket";
       title.appendChild(titleText);
       head.append(title, statusDotEl(st.healthy ? "Healthy" : "Needs attention", st.healthy));
       popover.appendChild(head);
 
-      if (st.edgeInstalled) {
+      if (st.edgeKnown) {
         const edgeSec = document.createElement("div");
         edgeSec.className = "pop-sec";
         const secHead = document.createElement("div");
         secHead.className = "pop-sec-head";
         const secTitle = document.createElement("span");
         secTitle.textContent = "Picket Edge";
-        secHead.append(secTitle, statusTextEl(st.edgeActive ? "Running" : "Stopped", st.edgeActive));
-        edgeSec.appendChild(secHead);
-        if (st.edgeVersion) {
-          edgeSec.appendChild(kvRow("Version", st.edgeVersion));
+        if (st.edgeInstalled) {
+          secHead.append(secTitle, statusTextEl(st.edgeActive ? "Running" : "Stopped", st.edgeActive));
+          edgeSec.appendChild(secHead);
+          if (st.edgeVersion) {
+            edgeSec.appendChild(kvRow("Version", st.edgeVersion));
+          }
+        } else {
+          const notInstalled = document.createElement("span");
+          notInstalled.className = "status-text muted";
+          notInstalled.textContent = "Not installed";
+          secHead.append(secTitle, notInstalled);
+          edgeSec.appendChild(secHead);
         }
         popover.appendChild(edgeSec);
       }

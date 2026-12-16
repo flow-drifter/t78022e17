@@ -53,6 +53,9 @@ pub struct EdgeConfig {
     pub logging: LoggingConfig,
     pub limits: Limits,
     pub memory: MemoryConfig,
+    /// Core's Web UI metadata so local integrations on the edge can link to Picket Core's UI.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub core_ui: Option<CoreUi>,
     /// The fingerprint (`ids::cert_fingerprint`) of the LAN CA root that signs TLS listener
     /// certificates now. A `lanca.zones` change makes a new root (core.md §11); the edge then
     /// replaces each managed certificate another root issued (edge.md §5). Null: no check.
@@ -158,6 +161,28 @@ pub struct Requests {
 pub struct EdgeInfo {
     pub id: String,
     pub name: String,
+}
+
+/// URL scheme for Picket Core's administration Web UI.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum CoreUiScheme {
+    Http,
+    Https,
+}
+
+/// Core's running Web UI metadata so local integrations on an edge can build a direct link to
+/// Picket Core's UI.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct CoreUi {
+    /// Whether core's running administration port serves HTTPS or plain HTTP.
+    pub scheme: CoreUiScheme,
+    /// Preferred UI hostname or bound IP literal; `None` lets local integrations combine `scheme`
+    /// and `port` with the edge's own `core_url` host when core binds a wildcard address.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<String>,
+    /// The administration port core actually bound.
+    pub port: u16,
 }
 
 // ---------------------------------------------------------------------------------------------

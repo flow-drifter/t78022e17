@@ -657,6 +657,12 @@ pub fn serve_with(
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Services {
     pub admin: SocketAddr,
+    /// Administration port advertised in `EdgeConfig.core_ui`: equals `admin.port()` in normal
+    /// runs, and keeps the configured `web.port` when started with `any_port` in tests so
+    /// rendered edge configs stay deterministic across restarts.
+    pub admin_ui_port: u16,
+    /// True when the administration port was started with TLS enabled (`web.tls != off`).
+    pub tls: bool,
     pub downloads: SocketAddr,
     /// The plain-HTTP downloads port, when `downloads.http_port` was set at start.
     pub downloads_http: Option<SocketAddr>,
@@ -664,13 +670,43 @@ pub struct Services {
     pub metrics: Option<SocketAddr>,
 }
 
-/// Starts core's HTTP ports ([module docs](self)) and records them in the state
-/// ([`crate::state::AppState::services`]). With `any_port`, each binds port 0 instead (tests).
-/// Called inside the runtime (it spawns the servers).
-pub fn start(state: SharedState, any_port: bool) -> Result<Services> {
+/// Bound HTTP listeners ready to accept connections ([`bind_services`]).
+pub struct BoundServices {
+    services: Services,
+    admin: TcpListener,
+    downloads: TcpListener,
+    downloads_http: Option<TcpListener>,
+    metrics: Option<TcpListener>,
+    tls: Option<Arc<rustls::ServerConfig>>,
+}
+
+impl BoundServices {
+    /// Spawns the HTTP servers on the already-bound listeners until shutdown.
+    pub fn serve(self, state: SharedState) -> Services {
+        let shutdown = || state.shutdown.clone();
+        serve(self.admin, self.tls.clone(), router(state.clone()), shutdown());
+        serve(
+            self.downloads,
+            self.tls.clone(),
+            downloads_router(state.clone()),
+            shutdown(),
+        );
+        if let Some(l) = self.downloads_http {
+            serve(l, None, http_router(state.clone()), shutdown());
+        }
+        if let Some(l) = self.metrics {
+            serve(l, self.tls, metrics_router(state.clone()), shutdown());
+        }
+        self.services
+    }
+}
+
+/// Binds core's HTTP ports, resolves TLS, and records [`Services`] in
+/// [`crate::state::AppState::services`] without starting to accept connections yet.
+/// With `any_port`, each socket binds port 0 instead (tests).
+pub fn bind_services(state: &SharedState, any_port: bool) -> Result<BoundServices> {
     let s = state.settings();
     let port = |p: u16| if any_port { 0 } else { p };
-    let shutdown = || state.shutdown.clone();
     // Every port binds before any serves: a port that can't be bound stops the start whole.
     let admin = bind(s.web.bind, port(s.web.port)).context("the administration port")?;
     let downloads = bind(s.downloads.bind, port(s.downloads.port)).context("the downloads port")?;
@@ -684,13 +720,7 @@ pub fn start(state: SharedState, any_port: bool) -> Result<Services> {
         .enabled
         .then(|| bind(s.metrics.bind, port(s.metrics.port)).context("the metrics port"))
         .transpose()?;
-    let services = Services {
-        admin: admin.local_addr()?,
-        downloads: downloads.local_addr()?,
-        downloads_http: downloads_http.as_ref().map(TcpListener::local_addr).transpose()?,
-        metrics: metrics.as_ref().map(TcpListener::local_addr).transpose()?,
-    };
-    let tls = tls_config(&state)?;
+    let tls = tls_config(state)?;
     match &tls {
         None => tracing::warn!("web.tls is off: the UI's credentials cross the network in clear"),
         Some((_, swap)) if s.web.tls == WebTls::Managed => {
@@ -700,22 +730,32 @@ pub fn start(state: SharedState, any_port: bool) -> Result<Services> {
         Some(_) => {}
     }
     let tls = tls.map(|(c, _)| c);
+    let admin_addr = admin.local_addr()?;
+    let services = Services {
+        admin: admin_addr,
+        admin_ui_port: if any_port { s.web.port } else { admin_addr.port() },
+        tls: tls.is_some(),
+        downloads: downloads.local_addr()?,
+        downloads_http: downloads_http.as_ref().map(TcpListener::local_addr).transpose()?,
+        metrics: metrics.as_ref().map(TcpListener::local_addr).transpose()?,
+    };
     #[expect(clippy::let_underscore_must_use, reason = "OnceLock: one start per state")]
     let _ = state.services.set(services);
-    serve(admin, tls.clone(), router(state.clone()), shutdown());
-    serve(
+    Ok(BoundServices {
+        services,
+        admin,
         downloads,
-        tls.clone(),
-        downloads_router(state.clone()),
-        shutdown(),
-    );
-    if let Some(l) = downloads_http {
-        serve(l, None, http_router(state.clone()), shutdown());
-    }
-    if let Some(l) = metrics {
-        serve(l, tls, metrics_router(state.clone()), shutdown());
-    }
-    Ok(services)
+        downloads_http,
+        metrics,
+        tls,
+    })
+}
+
+/// Starts core's HTTP ports ([module docs](self)) and records them in the state
+/// ([`crate::state::AppState::services`]). With `any_port`, each binds port 0 instead (tests).
+/// Called inside the runtime (it spawns the servers).
+pub fn start(state: SharedState, any_port: bool) -> Result<Services> {
+    Ok(bind_services(&state, any_port)?.serve(state))
 }
 
 /// The base URLs of the service ports this run listens on, for the UI to link downloads and the
