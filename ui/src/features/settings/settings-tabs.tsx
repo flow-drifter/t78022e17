@@ -36,7 +36,7 @@ function Choice<T extends string>({ value, onChange, options, ...control }: { va
 }
 
 const TLS: Record<string, { label: string; help: string }> = {
-  managed: { label: "Certificate from the LAN CA", help: "Picket issues and renews the certificate itself, for the names and private addresses of this server. Devices that trust the LAN CA see a valid certificate." },
+  managed: { label: "Certificate from the LAN CA", help: "Picket issues and renews the certificate itself, for this server's names. Devices that trust the LAN CA see a valid certificate when they open it by name, and a warning when they open it by IP address." },
   file: { label: "Certificate from files", help: "Core serves the certificate and key in the two files below. Renewing them is up to you." },
   off: { label: "No encryption (HTTP)", help: "The admin password, the session cookie and everything on this page cross the network in clear." },
 };

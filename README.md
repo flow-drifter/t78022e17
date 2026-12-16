@@ -45,7 +45,8 @@ See [edge activation](docs/edge-activation.md) for staged updates, recovery and 
 
 ## Reaching core through NAT or a port forward (containers, WSL)
 
-Core's `Host` allowlist accepts `web.names` and the addresses of core's own interfaces. When
+Core's `Host` allowlist accepts its names (`web.names`, or `picket.home.arpa` while none is set:
+`picket.` and the first LAN CA zone) and the addresses of core's own interfaces. When
 clients reach core at an address that belongs to another machine — a container port published on
 the host's `192.168.1.50`, or a Windows port forward to core inside WSL — declare that address in
 `web.addresses`, or core answers `403 forbidden: unknown Host`. A fresh instance can declare it
@@ -65,13 +66,15 @@ addresses. `::ffff:192.168.1.50` and `192.168.1.50` are the same entry. Unknown 
 refused even when they resolve to a declared address. Set service bind addresses separately. Restrict inbound connections with
 the network or host firewall.
 
-With managed TLS (the default), declared RFC 1918 and ULA addresses join the web certificate's IP
-SANs, re-issued as soon as the setting is saved, so a client that trusts the LAN CA root verifies
-`https://192.168.1.50:<port>/`. Install the root (`/lanca/ca.pem`, or `/lanca/ca.crt`) on each
-client, fetched over a connection you trust and checked against the fingerprint under Settings →
-LAN CA. The LAN CA never signs other addresses: core still accepts them as `Host`, but verified
-HTTPS by such an address needs `web.tls = file` with a certificate that covers it, or access by
-one of `web.names`. Edges' certificates carry no addresses.
+Edges answer core's names with the addresses in `web.addresses`, or with core's own private
+addresses when none is set. In a container those are the container's, so declare the host's.
+
+With managed TLS (the default), the certificate covers core's names and no addresses: the LAN CA
+can't sign any. Install its root (`/lanca/ca.pem`, or `/lanca/ca.crt`) on each client, fetched over
+a connection you trust and checked against the fingerprint under Settings → LAN CA, and open
+`https://picket.home.arpa:8443/`. A client that doesn't use an edge for DNS needs a DNS record for
+that name. Opening core by address still works, with a certificate warning;
+verified HTTPS by address needs `web.tls = file` with a certificate that covers it.
 
 ## Isolating Core services
 
@@ -90,8 +93,8 @@ rules, including for IPv6. Check every published port if using a container.
 
 These are the default ports. Set bind addresses and ports in Settings → Access,
 then restart Core. Give each service a distinct port and update client URLs
-when changing a port. When a service binds to a specific address, check that
-its TLS certificate covers the IP address in the generated download or metrics URL.
+when changing a port. With a certificate from files, check that it covers the
+host in the generated download or metrics URL.
 
 For local recovery, check the host firewall before broadening the bind
 addresses. Stop Core and run `picket-core reset-listeners --data-dir /path/to/data`.
@@ -145,7 +148,7 @@ gzip-compressed (`Content-Encoding: gzip`). A feed export (`<id>.json`) is impor
 `application/json`. Use `--data-binary`: curl's `-d` drops line breaks.
 
 ```sh
-B=https://core.home.arpa:8443/api/ui/v1
+B=https://picket.home.arpa:8443/api/ui/v1
 # sign-in.json: {"user": "admin", "password": "…"}; the jar keeps the session cookie
 curl -c jar -H 'X-Picket-UI: 1' -H 'Content-Type: application/json' --data-binary @sign-in.json "$B/session"
 # replace a manual feed's file: base_version is the version GET $B/feeds/<id>/file gives

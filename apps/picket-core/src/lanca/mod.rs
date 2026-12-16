@@ -1,8 +1,7 @@
-//! The LAN CA (security.md §2): an ECDSA P-256 root in `lanca/ca.{key,crt}` (0600),
-//! name-constrained to `lanca.zones` and the LAN ranges (RFC 1918, ULA). It signs edge listener
-//! certificates from CSRs (api.md §2, edge.md §5) and core's web certificate (core.md §11). Every
-//! certificate it issues carries only names under the zones and IPs in the LAN ranges; anything
-//! else is refused before signing.
+//! The LAN CA: an ECDSA P-256 root in `lanca/ca.{key,crt}` (0600), name-constrained to
+//! `lanca.zones`, with every IP address excluded. It signs edge listener certificates from CSRs
+//! and core's web certificate. Every certificate it issues carries only names under the zones;
+//! anything else is refused before signing.
 //!
 //! Changing `lanca.zones` makes a new root (core.md §11): [`rotation`] commits it with the
 //! settings in place of the old one (no previous root is kept, #160: core trusts the current root
@@ -12,7 +11,7 @@
 pub mod rotation;
 
 use std::fs;
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -103,9 +102,7 @@ pub enum SignError {
     NameOutsideZones(String, String),
     #[error("{0:?} is not a valid DNS name")]
     BadName(String),
-    #[error("{0} is not in the LAN ranges (RFC 1918, ULA)")]
-    IpOutsideLan(IpAddr),
-    #[error("a certificate needs at least one name or IP")]
+    #[error("a certificate needs at least one name")]
     Empty,
     #[error("a leaf certificate lasts between 1 day and 398 days")]
     BadValidity,
@@ -179,17 +176,17 @@ impl LanCa {
             }
         }
         params.serial_number = Some(random_serial());
-        let mut permitted: Vec<GeneralSubtree> =
-            zones.iter().map(|z| GeneralSubtree::DnsName(z.clone())).collect();
-        for net in crate::net::lan_ranges() {
-            permitted.push(GeneralSubtree::IpAddress(CidrSubnet::from_addr_prefix(
-                net.network(),
-                net.prefix_len(),
-            )));
-        }
+        // Addresses are excluded, not just left out: RFC 5280 (§4.2.1.10) leaves a kind of name
+        // that no subtree mentions unrestricted, and a device that trusts this root would then
+        // take its certificate for any address on the network.
         params.name_constraints = Some(NameConstraints {
-            permitted_subtrees: permitted,
-            excluded_subtrees: vec![],
+            permitted_subtrees: zones.iter().map(|z| GeneralSubtree::DnsName(z.clone())).collect(),
+            excluded_subtrees: [
+                IpAddr::from(Ipv4Addr::UNSPECIFIED),
+                IpAddr::from(Ipv6Addr::UNSPECIFIED),
+            ]
+            .map(|any| GeneralSubtree::IpAddress(CidrSubnet::from_addr_prefix(any, 0)))
+            .into(),
         });
         let cert = params.self_signed(&key).context("self-sign LAN CA")?;
         Ok(Self {
@@ -276,20 +273,12 @@ impl LanCa {
         name_under_zones(name, &self.zones)
     }
 
-    /// Checks names and IPs against the constraints (also used by config validation for
-    /// `edge_dns.name` and `web.names`).
-    pub fn check_sans(&self, names: &[String], ips: &[IpAddr]) -> Result<(), SignError> {
-        check_sans(&self.zones, names, ips)
-    }
-
-    /// Signs a server-auth leaf for `names` and `ips` with the public key from `csr_pem`
-    /// (api.md §2). The CSR's signature is verified; its subject, SANs and extensions are
-    /// ignored: only its public key is used. The leaf has no CA flag and EKU `serverAuth`.
+    /// Signs a server-auth leaf for `names` with the public key from `csr_pem`. The CSR's signature
+    /// is verified; its subject, SANs and extensions are ignored: only its public key is used. The leaf has no CA flag and EKU `serverAuth`.
     pub fn sign_leaf(
         &self,
         csr_pem: &str,
         names: &[String],
-        ips: &[IpAddr],
         validity: Duration,
         now: Timestamp,
     ) -> Result<IssuedCert, SignError> {
@@ -298,7 +287,7 @@ impl LanCa {
         }
         let der = pem_to_der(csr_pem, "CERTIFICATE REQUEST").map_err(|_| SignError::BadCsr)?;
         let spki = csr_public_key(&der)?;
-        self.issue(&spki, names, ips, validity, now)
+        self.issue(&spki, names, validity, now)
     }
 
     /// Issues a leaf for a key core holds itself (the web certificate in `managed` mode).
@@ -306,7 +295,6 @@ impl LanCa {
     pub fn issue_with_new_key(
         &self,
         names: &[String],
-        ips: &[IpAddr],
         validity: Duration,
         now: Timestamp,
     ) -> Result<(IssuedCert, String), SignError> {
@@ -315,7 +303,7 @@ impl LanCa {
         let spki =
             rcgen::SubjectPublicKeyInfo::from_der(&rcgen::PublicKeyData::subject_public_key_info(&key))
                 .map_err(|e| SignError::Signing(e.to_string()))?;
-        let cert = self.issue(&spki, names, ips, validity, now)?;
+        let cert = self.issue(&spki, names, validity, now)?;
         Ok((cert, key.serialize_pem()))
     }
 
@@ -323,11 +311,10 @@ impl LanCa {
         &self,
         public_key: &rcgen::SubjectPublicKeyInfo,
         names: &[String],
-        ips: &[IpAddr],
         validity: Duration,
         now: Timestamp,
     ) -> Result<IssuedCert, SignError> {
-        self.check_sans(names, ips)?;
+        check_names(&self.zones, names)?;
         if !(MIN_LEAF_VALIDITY..=MAX_LEAF_VALIDITY).contains(&validity) {
             return Err(SignError::BadValidity);
         }
@@ -341,11 +328,6 @@ impl LanCa {
             let ia5 = rcgen::string::Ia5String::try_from(n.to_ascii_lowercase())
                 .map_err(|_| SignError::BadName(n.clone()))?;
             params.subject_alt_names.push(SanType::DnsName(ia5));
-        }
-        for ip in ips {
-            params
-                .subject_alt_names
-                .push(SanType::IpAddress(crate::net::canonical_ip(*ip)));
         }
         params.is_ca = IsCa::ExplicitNoCa;
         params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
@@ -421,9 +403,9 @@ pub fn name_under_zones(name: &str, zones: &[String]) -> bool {
         .any(|z| base == z || base.ends_with(&format!(".{z}")))
 }
 
-/// Checks SANs against zones and LAN ranges.
-pub fn check_sans(zones: &[String], names: &[String], ips: &[IpAddr]) -> Result<(), SignError> {
-    if names.is_empty() && ips.is_empty() {
+/// Checks names against the zones.
+fn check_names(zones: &[String], names: &[String]) -> Result<(), SignError> {
+    if names.is_empty() {
         return Err(SignError::Empty);
     }
     for n in names {
@@ -433,11 +415,6 @@ pub fn check_sans(zones: &[String], names: &[String], ips: &[IpAddr]) -> Result<
         }
         if !name_under_zones(n, zones) {
             return Err(SignError::NameOutsideZones(n.clone(), zones.join(", ")));
-        }
-    }
-    for ip in ips {
-        if !crate::net::is_lan_ip(ip) {
-            return Err(SignError::IpOutsideLan(*ip));
         }
     }
     Ok(())
@@ -523,7 +500,7 @@ mod tests {
     fn a_bootstrap_roots_leaves_are_dated_by_the_signing_clock() {
         let (_d, ca) = ca();
         let (issued, _) = ca
-            .issue_with_new_key(&["core.home.arpa".into()], &[], LEAF_VALIDITY, Timestamp::now())
+            .issue_with_new_key(&["core.home.arpa".into()], LEAF_VALIDITY, Timestamp::now())
             .unwrap();
         let der = crate::identity::pem_to_der(&issued.cert_pem, "CERTIFICATE").unwrap();
         let (_, cert) = x509_parser::parse_x509_certificate(&der).unwrap();
@@ -543,7 +520,14 @@ mod tests {
         assert!(cert.is_ca());
         let nc = cert.name_constraints().unwrap().unwrap();
         let permitted = nc.value.permitted_subtrees.as_ref().unwrap();
-        assert_eq!(permitted.len(), 5); // home.arpa + 3 RFC 1918 + ULA
+        assert_eq!(permitted.len(), 1, "home.arpa");
+        let excluded = nc.value.excluded_subtrees.as_ref().unwrap();
+        let any = |len: usize| x509_parser::extensions::GeneralName::IPAddress(&[0; 32][..len]);
+        assert_eq!(
+            excluded.iter().map(|s| &s.base).collect::<Vec<_>>(),
+            [&any(8), &any(32)],
+            "every IPv4 and IPv6 address, with its mask"
+        );
     }
 
     #[test]
@@ -555,7 +539,6 @@ mod tests {
             .sign_leaf(
                 &csr,
                 &["dns.home.arpa".into(), "*.dns.home.arpa".into()],
-                &["192.168.1.1".parse().unwrap()],
                 LEAF_VALIDITY,
                 Timestamp::now(),
             )
@@ -573,61 +556,28 @@ mod tests {
     }
 
     #[test]
-    fn refuses_outside_zones_and_ranges() {
+    fn refuses_names_outside_zones() {
         let (_d, ca) = ca();
         let csr = csr_for(&["x"]);
         assert!(matches!(
-            ca.sign_leaf(
-                &csr,
-                &["dns.example.com".into()],
-                &[],
-                LEAF_VALIDITY,
-                Timestamp::now()
-            ),
+            ca.sign_leaf(&csr, &["dns.example.com".into()], LEAF_VALIDITY, Timestamp::now()),
             Err(SignError::NameOutsideZones(..))
         ));
         assert!(matches!(
             ca.sign_leaf(
                 &csr,
                 &["home.arpa.evil.com".into()],
-                &[],
                 LEAF_VALIDITY,
                 Timestamp::now()
             ),
             Err(SignError::NameOutsideZones(..))
         ));
         assert!(matches!(
-            ca.sign_leaf(
-                &csr,
-                &["evilhome.arpa".into()],
-                &[],
-                LEAF_VALIDITY,
-                Timestamp::now()
-            ),
+            ca.sign_leaf(&csr, &["evilhome.arpa".into()], LEAF_VALIDITY, Timestamp::now()),
             Err(SignError::NameOutsideZones(..))
         ));
         assert!(matches!(
-            ca.sign_leaf(
-                &csr,
-                &["dns.home.arpa".into()],
-                &["8.8.8.8".parse().unwrap()],
-                LEAF_VALIDITY,
-                Timestamp::now()
-            ),
-            Err(SignError::IpOutsideLan(_))
-        ));
-        assert!(matches!(
-            ca.sign_leaf(
-                &csr,
-                &[],
-                &["2001:db8::1".parse().unwrap()],
-                LEAF_VALIDITY,
-                Timestamp::now()
-            ),
-            Err(SignError::IpOutsideLan(_))
-        ));
-        assert!(matches!(
-            ca.sign_leaf(&csr, &[], &[], LEAF_VALIDITY, Timestamp::now()),
+            ca.sign_leaf(&csr, &[], LEAF_VALIDITY, Timestamp::now()),
             Err(SignError::Empty)
         ));
     }
@@ -640,22 +590,22 @@ mod tests {
         for v in [0, 3600, 399 * 86_400, u64::MAX] {
             assert!(
                 matches!(
-                    ca.sign_leaf(&csr, &names, &[], Duration::from_secs(v), Timestamp::now()),
+                    ca.sign_leaf(&csr, &names, Duration::from_secs(v), Timestamp::now()),
                     Err(SignError::BadValidity)
                 ),
                 "{v}"
             );
             assert!(matches!(
-                ca.issue_with_new_key(&names, &[], Duration::from_secs(v), Timestamp::now()),
+                ca.issue_with_new_key(&names, Duration::from_secs(v), Timestamp::now()),
                 Err(SignError::BadValidity)
             ));
         }
         assert!(
-            ca.sign_leaf(&csr, &names, &[], Duration::from_secs(86_400), Timestamp::now())
+            ca.sign_leaf(&csr, &names, Duration::from_secs(86_400), Timestamp::now())
                 .is_ok()
         );
         assert!(
-            ca.sign_leaf(&csr, &names, &[], LEAF_VALIDITY, Timestamp::now())
+            ca.sign_leaf(&csr, &names, LEAF_VALIDITY, Timestamp::now())
                 .is_ok()
         );
     }
@@ -667,7 +617,6 @@ mod tests {
             ca.sign_leaf(
                 "garbage",
                 &["a.home.arpa".into()],
-                &[],
                 LEAF_VALIDITY,
                 Timestamp::now()
             ),
@@ -684,13 +633,7 @@ mod tests {
             base64::engine::general_purpose::STANDARD.encode(&der)
         );
         assert!(matches!(
-            ca.sign_leaf(
-                &pem,
-                &["a.home.arpa".into()],
-                &[],
-                LEAF_VALIDITY,
-                Timestamp::now()
-            ),
+            ca.sign_leaf(&pem, &["a.home.arpa".into()], LEAF_VALIDITY, Timestamp::now()),
             Err(SignError::BadSignature) | Err(SignError::BadCsr)
         ));
     }

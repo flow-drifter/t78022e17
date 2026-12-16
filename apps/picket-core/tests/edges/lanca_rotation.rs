@@ -1292,17 +1292,12 @@ fn web_pair_matches(dir: &Path) -> bool {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_mismatched_web_pair_on_disk_is_reissued() {
     let c = common::start_core(None).await; // managed web TLS
-    let (names, ips) = picket_core::web::web_cert_sans(&c.state);
+    let names = picket_core::web::web_cert_names(&c.state);
     let (_, other_key) = c
         .state
         .lanca
         .load()
-        .issue_with_new_key(
-            &names,
-            &ips,
-            picket_core::lanca::LEAF_VALIDITY,
-            jiff::Timestamp::now(),
-        )
+        .issue_with_new_key(&names, picket_core::lanca::LEAF_VALIDITY, jiff::Timestamp::now())
         .unwrap();
     std::fs::write(c.dir.path().join("lanca/web.key"), other_key).unwrap();
     assert!(!web_pair_matches(c.dir.path()));
@@ -1514,11 +1509,8 @@ fn write_badly_dated_web_pair(c: &common::Core, not_before: i64, not_after: i64)
         picket_core::identity::pem_to_der(&ca_pem, "CERTIFICATE").unwrap(),
     );
     let issuer = rcgen::Issuer::from_ca_cert_der(&ca_der, &ca_key).unwrap();
-    let (names, ips) = picket_core::web::web_cert_sans(&c.state);
+    let names = picket_core::web::web_cert_names(&c.state);
     let mut params = rcgen::CertificateParams::new(names).unwrap();
-    for ip in ips {
-        params.subject_alt_names.push(rcgen::SanType::IpAddress(ip));
-    }
     params.not_before = rcgen::date_time_ymd(1970, 1, 1) + std::time::Duration::from_secs(not_before as u64);
     params.not_after = rcgen::date_time_ymd(1970, 1, 1) + std::time::Duration::from_secs(not_after as u64);
     let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();

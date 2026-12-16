@@ -545,12 +545,11 @@ async fn start_opened(
     Ok(info)
 }
 
-/// Core's addresses change (DHCP, interfaces): re-read them every minute, and keep the managed
-/// web certificate in step with them and, as soon as a change is saved, with `web.names` and
-/// `web.addresses`.
+/// Core's addresses change (DHCP, interfaces): re-read them every minute. Keeps the managed web
+/// certificate in step with `web.names` as soon as a change is saved.
 fn spawn_ip_refresh(state: SharedState) {
     let mut changes = state.config.subscribe();
-    let mut web = state.settings().web.clone();
+    let mut names = state.settings().web_names();
     tokio::spawn(async move {
         let mut t = tokio::time::interval(Duration::from_secs(60));
         t.tick().await;
@@ -559,15 +558,21 @@ fn spawn_ip_refresh(state: SharedState) {
                 _ = state.shutdown.cancelled() => return,
                 _ = t.tick() => {
                     let ips = tokio::task::spawn_blocking(crate::net::local_ips).await.unwrap_or_default();
-                    if !ips.is_empty() {
+                    if !ips.is_empty() && ips != **state.core_ips.load() {
+                        let lan = crate::net::local_lan_ips(&ips);
+                        let moved = lan != crate::net::local_lan_ips(&state.core_ips());
                         state.core_ips.store(Arc::new(ips));
+                        if moved {
+                            // The edges answer core's names with them.
+                            state.edges.publisher.trigger(None);
+                        }
                     }
                 }
                 changed = changes.changed() => {
                     if changed.is_err() { return; }
-                    let current = state.settings().web.clone();
-                    if current.names == web.names && current.addresses == web.addresses { continue; }
-                    web = current;
+                    let current = state.settings().web_names();
+                    if current == names { continue; }
+                    names = current;
                 }
             }
             // Also retry failed refreshes and renew on the periodic tick.

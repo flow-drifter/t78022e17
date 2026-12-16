@@ -7,7 +7,7 @@
    "home.arpa"
   ],
   "lanca_fingerprint": "SHA256:4ec8432d929234bf8eece0779b61a7b909223190cf982cc7f601a89d813ba8e2",
-  "services": {"downloads": "https://core.example:8444", "downloads_http": null, "metrics": null},
+  "services": {"downloads": "https://core.example:8444", "root": "https://core.example:8444", "downloads_http": null, "metrics": null},
   "lanca_download": "/lanca/ca.crt",
   "ui_embedded": true,
   "plain_http": false
@@ -26927,7 +26927,7 @@
    "lan.example"
   ],
   "lanca_fingerprint": "SHA256:e21808c3addeb6727d703487c00a5d5170f11a12d6b51bd45dc10921055dfde9",
-  "services": {"downloads": "https://core.example:8444", "downloads_http": null, "metrics": null},
+  "services": {"downloads": "https://core.example:8444", "root": "https://core.example:8444", "downloads_http": null, "metrics": null},
   "lanca_download": "/lanca/ca.crt",
   "ui_embedded": true,
   "plain_http": false

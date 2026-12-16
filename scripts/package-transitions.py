@@ -275,8 +275,7 @@ class _CoreHTTPSConnection(http.client.HTTPSConnection):
         http.client.HTTPConnection.connect(self)
         sock = self._core_tls.context.wrap_socket(self.sock, server_hostname=self._core_tls.name)
         self.sock = sock
-        # With no web.names, core's name is the synthesized core.<zone>, which an edge's listener
-        # certificate from the same root may also carry: only core's own certificate will do.
+        # The same root signs the edges' certificates: only core's own certificate will do.
         if sock.getpeercert(binary_form=True) != _first_cert_der(self._core_tls.cert_file):
             sock.close()
             raise ssl.SSLCertVerificationError(1, f"core's certificate is not the one in {self._core_tls.cert_file}")

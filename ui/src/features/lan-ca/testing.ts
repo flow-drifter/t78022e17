@@ -84,5 +84,5 @@ export async function rotate(user: ReturnType<typeof userEvent.setup>) {
 export const bootstrap = {
   method: "GET",
   path: "/identity",
-  body: { ...(W5["/identity"] as object), services: { downloads: "https://core.example:8444", downloads_http: "http://downloads.example:8080", metrics: null } },
+  body: { ...(W5["/identity"] as object), services: { downloads: "https://core.example:8444", root: "https://core.example:8444", downloads_http: "http://downloads.example:8080", metrics: null } },
 } as const;

@@ -2,7 +2,7 @@
 //!
 //! 0. the audience ([`audience`]): a port answers `404` to the paths of another port's audience
 //!    (`web::Listener`), before anything else;
-//! 1. the `Host` allowlist (`web.names`, declared addresses and core's IPs; defeats DNS rebinding);
+//! 1. the `Host` allowlist (core's names, declared addresses and core's IPs; defeats DNS rebinding);
 //! 2. no CORS: preflights are refused and no CORS header is ever sent;
 //! 3. mutating requests need `X-Picket-UI: 1`, else `403` (a cross-site form can't send it, and
 //!    a cross-origin script can't without a preflight core never approves), and, when the browser
@@ -119,19 +119,15 @@ pub fn request_authority(uri: &Uri, headers: &HeaderMap) -> Option<String> {
     })
 }
 
-/// True when the `Host` (or HTTP/2 `:authority`) names core: one of `web.names`, declared addresses or core's IPs.
+/// True when the `Host` (or HTTP/2 `:authority`) names core: one of its names ([`crate::settings::Settings::web_names`]), declared addresses
+/// or IPs.
 pub fn host_allowed(state: &SharedState, req: &Request) -> bool {
     let authority = request_authority(req.uri(), req.headers());
     let Some(host) = authority.as_deref().and_then(crate::net::host_without_port) else {
         return false;
     };
     let settings = state.settings();
-    if settings
-        .web
-        .names
-        .iter()
-        .any(|n| n.trim_end_matches('.').eq_ignore_ascii_case(&host))
-    {
+    if settings.web_names().iter().any(|n| n.eq_ignore_ascii_case(&host)) {
         return true;
     }
     match host.parse::<IpAddr>() {

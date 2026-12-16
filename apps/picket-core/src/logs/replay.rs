@@ -35,7 +35,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
-use picket_api::edge_config::{ForwardZone, Listener, LookupProviderConfig, Manifest, Profile};
+use picket_api::edge_config::{CoreNames, ForwardZone, Listener, LookupProviderConfig, Manifest, Profile};
 use picket_api::logs::{BundleVersion, ColdShardVersion, Versions};
 use picket_bundle::hash::KeyHash;
 use picket_bundle::head::Head;
@@ -170,6 +170,8 @@ pub struct PublishedConfig {
     pub id: String,
     #[serde(default)]
     pub listeners: Vec<Listener>,
+    #[serde(default)]
+    pub core: CoreNames,
     #[serde(default)]
     pub profiles: BTreeMap<String, Profile>,
     #[serde(default)]

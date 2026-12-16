@@ -140,8 +140,7 @@ async fn a_session_where_needed_and_nowhere_else() {
         .unwrap();
     assert_eq!(doc["openapi"], "3.1.0");
     // The managed certificate comes from the LAN CA.
-    let (names, _) = picket_core::web::web_cert_sans(&c.state);
-    assert!(!names.is_empty() || !picket_core::net::local_lan_ips(&c.state.core_ips()).is_empty());
+    assert_eq!(picket_core::web::web_cert_names(&c.state), ["picket.home.arpa"]);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1788,10 +1787,10 @@ fn served_names(c: &Core) -> Vec<String> {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn managed_web_certificate_follows_web_names_while_running() {
-    // core.md §11: the managed certificate covers web.names and core's LAN IPs; a change to
-    // them is served without a restart, and so is a renewal before it runs out.
+    // The managed certificate covers core's names; a change to them is served without a restart,
+    // and so is a renewal before it runs out.
     let c = start_core(None).await;
-    assert!(!served_names(&c).contains(&"ui.home.arpa".to_string()));
+    assert_eq!(served_names(&c), ["picket.home.arpa"], "the default name");
     let r = ui(&c, reqwest::Method::PUT, "/api/ui/v1/settings")
         .json(&json!({"web": {"names": ["ui.home.arpa"]}}))
         .send()
@@ -2336,8 +2335,7 @@ async fn an_unsupported_method_gets_the_error_shape_and_allow() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn forwarded_addresses_allow_hosts_and_refresh_verified_tls() {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+async fn declared_addresses_are_hosts_but_never_in_the_certificate() {
     let c = start_core(None).await;
     let patch =
         json!({"web": {"addresses": ["192.168.42.5", "::ffff:192.168.42.5", "fd00::5", "203.0.113.5"]}});
@@ -2372,6 +2370,7 @@ async fn forwarded_addresses_allow_hosts_and_refresh_verified_tls() {
         ("[::ffff:192.168.42.5]:9999", StatusCode::OK),
         ("[fd00::5]:9999", StatusCode::OK),
         ("203.0.113.5:9999", StatusCode::OK),
+        ("picket.home.arpa:9999", StatusCode::OK),
         ("192.168.42.6:9999", StatusCode::FORBIDDEN),
         ("evil.example:9999", StatusCode::FORBIDDEN),
     ] {
@@ -2398,22 +2397,7 @@ async fn forwarded_addresses_allow_hosts_and_refresh_verified_tls() {
             "{authority}"
         );
     }
-    let expected = "192.168.42.5".parse().unwrap();
-    let has_ip = || async {
-        let swap = c.state.web_cert.get().unwrap();
-        let key = swap.0.load_full();
-        let (_, cert) = x509_parser::parse_x509_certificate(key.cert[0].as_ref()).unwrap();
-        cert.subject_alternative_name().unwrap().unwrap().value.general_names.iter().any(|g| matches!(g, x509_parser::extensions::GeneralName::IPAddress(ip) if *ip == [192, 168, 42, 5]))
-    };
-    assert!(
-        common::wait::poll_within(Duration::from_secs(10), has_ip).await,
-        "certificate refresh"
-    );
-    let (_, ips) = picket_core::web::web_cert_sans(&c.state);
-    assert!(ips.contains(&expected));
-    assert!(ips.contains(&"fd00::5".parse().unwrap()));
-    assert!(!ips.contains(&"203.0.113.5".parse().unwrap()));
-
+    // The LAN CA signs names alone: opened by an address, the page has a certificate warning.
     let mut roots = rustls::RootCertStore::empty();
     roots
         .add(rustls_pki_types::CertificateDer::from(
@@ -2428,43 +2412,24 @@ async fn forwarded_addresses_allow_hosts_and_refresh_verified_tls() {
     .with_root_certificates(roots)
     .with_no_client_auth();
     let connector = tokio_rustls::TlsConnector::from(std::sync::Arc::new(cfg));
-    for (ip, host) in [
-        ("192.168.42.5", "192.168.42.5:9999"),
-        ("fd00::5", "[fd00::5]:9999"),
+    for (name, trusted) in [
+        ("picket.home.arpa", true),
+        ("192.168.42.5", false),
+        ("fd00::5", false),
     ] {
         let tcp = tokio::net::TcpStream::connect(c.web()).await.unwrap();
-        let name = rustls_pki_types::ServerName::IpAddress(ip.parse::<std::net::IpAddr>().unwrap().into());
-        let mut tls = connector.connect(name, tcp).await.unwrap();
-        tls.write_all(
-            format!("GET /healthz HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n").as_bytes(),
-        )
-        .await
-        .unwrap();
-        let mut response = Vec::new();
-        #[expect(
-            clippy::let_underscore_must_use,
-            reason = "test mock server/client I/O where peer may disconnect"
-        )]
-        let _ = tls.read_to_end(&mut response).await;
-        assert!(String::from_utf8_lossy(&response).starts_with("HTTP/1.1 200"));
+        let server = rustls_pki_types::ServerName::try_from(name).unwrap();
+        assert_eq!(connector.connect(server, tcp).await.is_ok(), trusted, "{name}");
     }
-    let tcp = tokio::net::TcpStream::connect(c.web()).await.unwrap();
-    let public = rustls_pki_types::ServerName::IpAddress(std::net::Ipv4Addr::new(203, 0, 113, 5).into());
-    assert!(connector.connect(public, tcp).await.is_err());
-
-    let r = ui(&c, reqwest::Method::PUT, "/api/ui/v1/settings")
-        .json(&json!({"web": {"addresses": []}}))
-        .send()
-        .await
-        .unwrap();
-    assert!(r.status().is_success());
-    let refused = || async {
-        let tcp = tokio::net::TcpStream::connect(c.web()).await.unwrap();
-        let name = rustls_pki_types::ServerName::IpAddress(std::net::Ipv4Addr::new(192, 168, 42, 5).into());
-        connector.connect(name, tcp).await.is_err()
+    // The links to HTTPS ports carry core's name; the root's the address the browser came by, as it
+    // may not find core by name before it has the root.
+    let port = c.info.web.downloads.port();
+    let named = format!("https://picket.home.arpa:{port}");
+    let links = |host| {
+        let s = picket_core::web::service_urls(&c.state, Some(host), true);
+        (s.downloads.unwrap(), s.root.unwrap())
     };
-    assert!(
-        common::wait::poll_within(Duration::from_secs(10), refused).await,
-        "certificate refresh after removal"
-    );
+    let by_address = format!("https://192.168.42.5:{port}");
+    assert_eq!(links("192.168.42.5"), (named.clone(), by_address));
+    assert_eq!(links("picket.home.arpa"), (named.clone(), named));
 }

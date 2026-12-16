@@ -14,7 +14,7 @@ import { nameInZones } from "@/features/network/addresses";
 export { answerLost } from "@/api/queries";
 
 /** Core's web settings as far as a rotation concerns this browser: its certificate, the plain-HTTP port and core's names. */
-export type WebTls = { tls?: string | null; downloads_http?: string | null; downloads?: string | null; names?: string[] | null } | undefined;
+export type WebTls = { tls?: string | null; downloads_http?: string | null; root?: string | null; names?: string[] | null } | undefined;
 
 /** Where core's web certificate comes from: the LAN CA (`managed`, core's default), files, or none (plain HTTP). */
 export function webCertificate(web: WebTls): "managed" | "file" | "off" {
@@ -35,14 +35,15 @@ export function plainRootUrl(web: WebTls, download: string): string | null {
  * lanca::rotation), said before it is made, for core's web settings: the devices fail as soon as
  * their edge re-issues its certificates, and with `web.tls` managed core's web certificate is
  * re-issued at once, so this browser loses the page on its next connection. `rename`: the edges'
- * name before and after, when it follows the zones (`edgeRename`).
+ * name before and after, when it follows the zones (`edgeRename`); `core` is core's own (`coreRename`).
  */
-export function rotationSteps(web: WebTls, rename: { from: string; to: string } | null = null): string[] {
+export function rotationSteps(web: WebTls, rename: Rename | null = null, core: Rename | null = null): string[] {
   const steps = [
     "Core makes a new CA root for the new zones. Each edge re-issues its DoT and DoH certificates from it by itself, an online edge within moments, an offline one when it reconnects; devices using encrypted DNS fail as soon as it does, until they trust the new root. Install it on each device right after the change.",
   ];
   if (rename)
     steps.push(`The edges' name for encrypted DNS changes from ${rename.from} to ${rename.to}, as it follows the first zone. Devices set to the old name lose DNS until you change it on them. To keep the name, set it under Settings first; it has to be under one of the new zones.`);
+  if (core) steps.push(`Core's own name changes from ${core.from} to ${core.to}, as it follows the first zone. Core refuses the old name at once: open Picket by the new one, or by its IP address.`);
   if (managedWeb(web))
     steps.push(
       `Core's web certificate is re-issued from the new root at once: this browser loses this page on its next connection to core. The new root can't be installed beforehand, since core makes it with this change: this page keeps the new root from the response for you to save and install${web?.downloads_http ? `; it is also served over the plain-HTTP port ${new URL(web.downloads_http).port || "80"}` : ""}.`,
@@ -55,9 +56,11 @@ export function rotationSteps(web: WebTls, rename: { from: string; to: string } 
 
 /**
  * What a zones change means for the browser showing this page, by where core's web certificate
- * comes from. Only a certificate from the LAN CA (`managed`) changes with the root.
+ * comes from. Only a certificate from the LAN CA (`managed`) changes with the root. `lost` is core's
+ * name changing while this page is open under it.
  */
-export function browserEffect(web: WebTls): { affected: boolean; text: string } {
+export function browserEffect(web: WebTls, lost: Rename | null = null): { affected: boolean; text: string } {
+  if (lost && !managedWeb(web)) return { affected: true, text: `This page is open under ${lost.from}, which core refuses from then on. Open Picket by ${lost.to}, or by its IP address.` };
   switch (webCertificate(web)) {
     case "file":
       return { affected: false, text: "Core's web certificate comes from certificate files (web.tls is file), not from the LAN CA: this browser keeps working through a zones change." };
@@ -100,6 +103,12 @@ export function recoverySteps(web: WebTls, download: string): WayBack[] {
 /** A way back in as one string (its address written out). */
 export const wayBackText = (w: WayBack) => `${w.text}${w.link?.label ?? ""}${w.rest ?? ""}`;
 
+/** A name before and after a zones change. */
+export interface Rename {
+  from: string;
+  to: string;
+}
+
 /** A name in use that the new zones would not cover. */
 export interface Uncovered {
   name: string;
@@ -130,12 +139,20 @@ export function uncoveredNames(zones: string[], web: WebTls, edges: string | nul
  * How a zones change renames the edges for encrypted DNS: their name follows the first zone unless
  * it is set. Null when it stays.
  */
-export function edgeRename(view: Pick<SettingsView, "settings" | "stored">, zones: string[]): { from: string; to: string } | null {
+export function edgeRename(view: Pick<SettingsView, "settings" | "stored">, zones: string[]): Rename | null {
   const from = view.settings.edge_dns?.name ?? "";
   const first = normalizeZones(zones)[0];
   if (!first || view.stored.includes("edge_dns.name")) return null;
   const to = `dns.${first}`;
   return to === from ? null : { from, to };
+}
+
+/** The same for core's own name, which follows the first zone while `web.names` is empty. */
+export function coreRename(view: Pick<SettingsView, "settings">, zones: string[]): Rename | null {
+  const [from] = normalizeZones(view.settings.lanca?.zones ?? []);
+  const [to] = normalizeZones(zones);
+  if (!from || !to || from === to || (view.settings.web?.names ?? []).length > 0) return null;
+  return { from: `picket.${from}`, to: `picket.${to}` };
 }
 
 /** A root certificate as the LAN CA page holds it: its DER, and a PEM made from exactly those bytes. */

@@ -416,7 +416,7 @@ function rest(s: DemoState, method: string, rawPath: string, q: URLSearchParams,
   if (listed) return listed;
 
   if (method === "GET") {
-    if (path === "/identity") return ok({ ...(s.fixtures["/identity"] as object), services: { downloads: "", downloads_http: null, metrics: null }, version: "0.1.0-demo" });
+    if (path === "/identity") return ok({ ...(s.fixtures["/identity"] as object), services: { downloads: "", root: "", downloads_http: null, metrics: null }, version: "0.1.0-demo" });
     if (path === "/browser-extension") return ok({ items: s.extension().map((b) => b.view) });
     if (path === "/edges") return ok(page(s.edges.map((e) => edgeView(e, s))));
     if (path === "/edges/pending") return ok(page([]));

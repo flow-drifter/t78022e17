@@ -12,8 +12,7 @@ pub const LINK_LOCAL_RANGES: [&str; 2] = ["169.254.0.0/16", "fe80::/10"];
 /// Carrier-grade NAT's shared address space (RFC 6598).
 pub const CGNAT_RANGE: &str = "100.64.0.0/10";
 
-/// The LAN ranges the LAN CA may sign and the web certificate covers: RFC 1918 and ULA
-/// (security.md §2).
+/// The LAN ranges: RFC 1918 and ULA.
 pub fn lan_ranges() -> Vec<IpNet> {
     LAN_RANGES
         .iter()
@@ -197,8 +196,7 @@ pub fn nets_contain(nets: &[IpNet], ip: IpAddr) -> bool {
     nets.iter().any(|n| n.contains(&ip))
 }
 
-/// Core's own addresses: the IPs of the `Host` allowlist and the web certificate (README §3,
-/// core.md §11). Read from `/proc/net/fib_trie` (local IPv4
+/// Core's own addresses: the IPs of the `Host` allowlist, and where edges say core is. Read from `/proc/net/fib_trie` (local IPv4
 /// routes) and `/proc/net/if_inet6`, without root, `unsafe` or another crate; when neither gives
 /// an address, the one the kernel would use to reach the Internet. Loopback is included (it is
 /// one of core's addresses and local tools reach the UI through it).
@@ -254,12 +252,17 @@ fn parse_fib_trie_locals(text: &str) -> Vec<IpAddr> {
     out
 }
 
-/// The addresses in `/proc/net/if_inet6` (32 hex digits first on each line).
+/// The lasting addresses in `/proc/net/if_inet6` (32 hex digits first on each line, flags fifth).
+/// Left out: temporary (privacy), deprecated and tentative ones, and those another host holds.
+/// Edges tell devices where core is, and each change is a new configuration.
 fn parse_if_inet6(text: &str) -> Vec<IpAddr> {
+    const PASSING: u8 = 0x01 | 0x08 | 0x20 | 0x40;
     text.lines()
         .filter_map(|l| {
-            let hex = l.split_whitespace().next()?;
-            if hex.len() != 32 {
+            let mut fields = l.split_whitespace();
+            let hex = fields.next()?;
+            let flags = u8::from_str_radix(fields.nth(3)?, 16).ok()?;
+            if hex.len() != 32 || flags & PASSING != 0 {
                 return None;
             }
             u128::from_str_radix(hex, 16)
@@ -269,7 +272,7 @@ fn parse_if_inet6(text: &str) -> Vec<IpAddr> {
         .collect()
 }
 
-/// Core's addresses that may go into the web certificate: those in the LAN ranges.
+/// Those of core's addresses that are in the LAN ranges.
 pub fn local_lan_ips(all: &[IpAddr]) -> Vec<IpAddr> {
     all.iter().copied().filter(is_lan_ip).collect()
 }
@@ -397,10 +400,11 @@ mod tests {
                 "192.168.1.20".parse().unwrap()
             ]
         );
-        let v6 = "fe800000000000000000000000000001 02 40 20 80 eth0\nfd000000000000000000000000000002 03 40 00 80 eth0\nbad line\n";
+        let v6 = "fe800000000000000000000000000001 02 40 20 80 eth0\nfd000000000000000000000000000002 03 40 00 80 eth0\nfd000000000000000000000000000003 03 40 00 01 eth0\nfd000000000000000000000000000004 03 40 00 a0 eth0\nbad line\n";
         assert_eq!(
             parse_if_inet6(v6),
-            vec!["fe80::1".parse::<IpAddr>().unwrap(), "fd00::2".parse().unwrap()]
+            vec!["fe80::1".parse::<IpAddr>().unwrap(), "fd00::2".parse().unwrap()],
+            "not the temporary or the deprecated one"
         );
         let ips = local_ips();
         assert!(ips.contains(&IpAddr::from([127, 0, 0, 1])));

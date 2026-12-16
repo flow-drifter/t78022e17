@@ -11,9 +11,9 @@
 //! network's to decide (a bind address, a firewall, a Core VLAN): core doesn't filter peers.
 //!
 //! `web.tls` applies to every port but the plain-HTTP one: `managed` serves a LAN-CA certificate
-//! for `web.names`, declared addresses and core's LAN IPs (`lanca/web.{crt,key}`, re-issued when
-//! its names change, or, on a synchronised clock, when its root changes, it nears expiry or starts
-//! in the future), `file` serves `web.cert_file`/`web.key_file`, `off` serves plain HTTP.
+//! for core's names (`lanca/web.{crt,key}`, re-issued when they change, or, on a synchronised
+//! clock, when its root changes, it nears expiry or starts in the future), `file` serves
+//! `web.cert_file`/`web.key_file`, `off` serves plain HTTP.
 
 pub mod api;
 pub mod assets;
@@ -58,7 +58,7 @@ use tower::ServiceExt;
 
 use crate::lanca;
 use crate::settings::WebTls;
-use crate::state::SharedState;
+use crate::state::{AppState, SharedState};
 use protect::PeerAddr;
 
 /// UI API request bodies (JSON) are capped; manual-feed uploads stream on their own routes.
@@ -213,42 +213,15 @@ impl ResolvesServerCert for SwapCert {
     }
 }
 
-/// The names and IPs the managed web certificate covers: `web.names` and core's IPs in the LAN
-/// ranges, including declared reachable IPs. With neither, `core.<first zone>` so TLS still works (set `web.names`).
-pub fn web_cert_sans(state: &SharedState) -> (Vec<String>, Vec<IpAddr>) {
-    let s = state.settings();
-    let mut names: Vec<String> = s
-        .web
-        .names
-        .iter()
-        .map(|n| n.trim_end_matches('.').to_ascii_lowercase())
-        .collect();
-    let mut ips: Vec<IpAddr> = state
-        .core_ips()
-        .iter()
-        .copied()
-        .chain(s.web.addresses.iter().filter_map(|a| a.parse::<IpAddr>().ok()))
-        .map(crate::net::canonical_ip)
-        .filter(crate::net::is_lan_ip)
-        .collect();
-    ips.sort();
-    ips.dedup();
-    if names.is_empty() && ips.is_empty() {
-        let zone = state
-            .lanca
-            .load()
-            .zones()
-            .first()
-            .cloned()
-            .unwrap_or_else(|| "home.arpa".into());
-        names.push(format!("core.{zone}"));
-    }
+/// The names the managed web certificate covers: core's, sorted.
+pub fn web_cert_names(state: &AppState) -> Vec<String> {
+    let mut names = state.settings().web_names();
     names.sort();
     names.dedup();
-    (names, ips)
+    names
 }
 
-/// Loads or (re)issues `lanca/web.{crt,key}` for the current SANs, one issue at a time
+/// Loads or (re)issues `lanca/web.{crt,key}` for the current names, one issue at a time
 /// ([`crate::lanca::rotation::Runtime::web_cert_lock`]).
 pub fn managed_web_cert(
     state: &SharedState,
@@ -267,7 +240,7 @@ fn load_or_issue_web_cert(
     provider: &rustls::crypto::CryptoProvider,
 ) -> Result<Arc<CertifiedKey>> {
     let dir = lanca::lanca_dir(&state.data_dir);
-    let (names, ips) = web_cert_sans(state);
+    let names = web_cert_names(state);
     let now = state.clock.synced().then(|| state.clock.now());
     let crt = dir.join(lanca::WEB_CERT);
     let key = dir.join(lanca::WEB_KEY);
@@ -277,7 +250,7 @@ fn load_or_issue_web_cert(
     let lanca = state.lanca.load_full();
     if let Some((c, k)) = &current
         && crate::identity::pem_to_der(c, "CERTIFICATE")
-            .is_ok_and(|der| web_cert_current(&der, &names, &ips, now, &lanca))
+            .is_ok_and(|der| web_cert_current(&der, &names, now, &lanca))
     {
         match certified_key(c, k, provider) {
             Ok(ck) if ck.keys_match().is_ok() => return Ok(ck),
@@ -290,18 +263,18 @@ fn load_or_issue_web_cert(
         }
     }
     let (issued, key_pem) = lanca
-        .issue_with_new_key(&names, &ips, lanca::LEAF_VALIDITY, state.clock.now())
+        .issue_with_new_key(&names, lanca::LEAF_VALIDITY, state.clock.now())
         .map_err(|e| anyhow::anyhow!("issue the web certificate: {e}"))?;
     let chain = format!("{}{}", issued.cert_pem, issued.chain_pem);
     crate::util::write_atomic(&key, key_pem.as_bytes(), 0o600)?;
     crate::util::write_atomic(&crt, chain.as_bytes(), 0o600)?;
-    tracing::info!(names = ?names, ips = ?ips, "issued the web certificate from the LAN CA");
+    tracing::info!(names = ?names, "issued the web certificate from the LAN CA");
     certified_key(&chain, &key_pem, provider)
 }
 
-/// Re-issues the managed web certificate when it isn't current ([`web_cert_current`]): the names
-/// or LAN IPs it should cover changed, or, on a synchronised clock, the LAN CA's current root
-/// didn't sign it (a rotation, core.md §11), it has under 30 days left or starts in the future;
+/// Re-issues the managed web certificate when it isn't current ([`web_cert_current`]): core's names
+/// changed, or, on a synchronised clock, the LAN CA's current root didn't sign it (a rotation), it
+/// has under 30 days left or starts in the future;
 /// and swaps it into the running web port. One at a time, with the check: two refreshes never
 /// both issue. `Ok(false)` when nothing needed doing (or the web port doesn't serve a managed
 /// certificate).
@@ -310,14 +283,14 @@ pub fn refresh_web_cert(state: &SharedState) -> Result<bool> {
         return Ok(false);
     };
     let _one = state.lanca_rt.web_cert_lock();
-    let (names, ips) = web_cert_sans(state);
+    let names = web_cert_names(state);
     let current = swap.0.load_full();
     let lanca = state.lanca.load_full();
     let now = state.clock.synced().then(|| state.clock.now());
     if current
         .cert
         .first()
-        .is_some_and(|c| web_cert_current(c.as_ref(), &names, &ips, now, &lanca))
+        .is_some_and(|c| web_cert_current(c.as_ref(), &names, now, &lanca))
     {
         return Ok(false);
     }
@@ -327,27 +300,21 @@ pub fn refresh_web_cert(state: &SharedState) -> Result<bool> {
 }
 
 /// True when the web certificate `der` needs no re-issue at `now` (`None`: the clock isn't
-/// synchronised): it covers exactly these SANs and passes the time checks ([`der_matches`]), and,
+/// synchronised): it covers exactly these names and passes the time checks ([`der_matches`]), and,
 /// on a synchronised clock, the LAN CA's current root signed it. Issuing dates a certificate, so
 /// before the clock is synchronised only the names decide (README §2 Clocks): after a rotation the
 /// certificate from the previous root, dated while the clock was synchronised, stays (devices that
 /// trust that root keep accepting it) until the clock is synchronised again, and the minute refresh
 /// then re-issues it from the new root.
-fn web_cert_current(
-    der: &[u8],
-    names: &[String],
-    ips: &[IpAddr],
-    now: Option<Timestamp>,
-    lanca: &lanca::LanCa,
-) -> bool {
-    der_matches(der, names, ips, now) && (now.is_none() || lanca.signed(der))
+fn web_cert_current(der: &[u8], names: &[String], now: Option<Timestamp>, lanca: &lanca::LanCa) -> bool {
+    der_matches(der, names, now) && (now.is_none() || lanca.signed(der))
 }
 
-/// True when the DER certificate covers exactly these SANs and, on a synchronised clock, has over
+/// True when the DER certificate covers exactly these names and, on a synchronised clock, has over
 /// 30 days left and has started: one issued while the clock was ahead starts in the future and no
 /// browser accepts it yet. Before the clock is synchronised no date decides (README §2 Clocks), so
 /// a wrong clock never replaces a good certificate with a badly dated one.
-fn der_matches(der: &[u8], names: &[String], ips: &[IpAddr], now: Option<Timestamp>) -> bool {
+fn der_matches(der: &[u8], names: &[String], now: Option<Timestamp>) -> bool {
     let Ok((_, cert)) = x509_parser::parse_x509_certificate(der) else {
         return false;
     };
@@ -357,28 +324,16 @@ fn der_matches(der: &[u8], names: &[String], ips: &[IpAddr], now: Option<Timesta
     {
         return false;
     }
-    let mut have_names = Vec::new();
-    let mut have_ips = Vec::new();
+    let mut have: Vec<String> = Vec::new();
     if let Ok(Some(san)) = cert.subject_alternative_name() {
         for g in &san.value.general_names {
-            match g {
-                x509_parser::extensions::GeneralName::DNSName(n) => have_names.push(n.to_ascii_lowercase()),
-                x509_parser::extensions::GeneralName::IPAddress(b) => {
-                    if let Ok(a) = <[u8; 4]>::try_from(*b) {
-                        have_ips.push(IpAddr::from(a));
-                    } else if let Ok(a) = <[u8; 16]>::try_from(*b) {
-                        have_ips.push(IpAddr::from(a));
-                    }
-                }
-                _ => {}
+            if let x509_parser::extensions::GeneralName::DNSName(n) = g {
+                have.push(n.to_ascii_lowercase());
             }
         }
     }
-    have_names.sort();
-    let mut want_ips: Vec<IpAddr> = ips.iter().map(|i| crate::net::canonical_ip(*i)).collect();
-    want_ips.sort();
-    have_ips.sort();
-    have_names == names && have_ips == want_ips
+    have.sort();
+    have == names
 }
 
 /// Builds a rustls key from PEM chain + key text.
@@ -760,12 +715,15 @@ pub fn start(state: SharedState, any_port: bool) -> Result<Services> {
 
 /// The base URLs of the service ports this run listens on, for the UI to link downloads and the
 /// metrics export (`GET identity`). Paths the API gives for downloads (`/lists/…`,
-/// `/lanca/ca.crt`, `/browser-extension/…`) are relative to `downloads` (lists and the LAN CA
-/// root also to `downloads_http`).
+/// `/browser-extension/…`) are relative to `downloads`, and `/lanca/ca.crt` to `root` (it and lists
+/// also to `downloads_http`).
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, schemars::JsonSchema)]
 pub struct ServiceUrls {
     /// The configured public HTTPS origin, otherwise the running downloads listener.
     pub downloads: Option<String>,
+    /// The same for the LAN CA's root, at the address the browser used: until it trusts the root
+    /// and gets DNS from an edge, it may not find core by name.
+    pub root: Option<String>,
     /// The plain-HTTP downloads port, when `downloads.http_port` is set.
     pub downloads_http: Option<String>,
     /// The metrics export (`…/metrics`), when `metrics.enabled` is set.
@@ -775,7 +733,8 @@ pub struct ServiceUrls {
 /// [`ServiceUrls`] for a browser that reached the administration port at `authority` (its
 /// `Host`), over TLS or not (`tls`: every port but the plain-HTTP one started with the same
 /// `web.tls`). A port bound to one address is named by that address; a port on every address by
-/// the host the browser used. Nothing before the ports start, or without a usable `Host`.
+/// the host the browser used. With the LAN CA's certificate the HTTPS ports are named by core's
+/// name, which is all it covers. Nothing before the ports start, or without a usable `Host`.
 pub fn service_urls(state: &SharedState, authority: Option<&str>, tls: bool) -> ServiceUrls {
     let (Some(running), Some(host)) = (
         state.services.get(),
@@ -783,8 +742,17 @@ pub fn service_urls(state: &SharedState, authority: Option<&str>, tls: bool) -> 
     ) else {
         return ServiceUrls::default();
     };
-    let url = |scheme: &str, at: SocketAddr| {
-        let host = if picket_api::is_unspecified(at.ip()) {
+    // The managed certificate covers core's names alone, whatever the browser used.
+    let by_name = (tls && state.web_cert.get().is_some())
+        .then(|| match host.parse::<IpAddr>() {
+            Ok(_) => state.settings().web_names().into_iter().next(),
+            Err(_) => Some(host.clone()),
+        })
+        .flatten();
+    let url = |scheme: &str, at: SocketAddr, name: Option<&String>| {
+        let host = if let Some(name) = name {
+            name.clone()
+        } else if picket_api::is_unspecified(at.ip()) {
             match host.parse::<IpAddr>() {
                 Ok(IpAddr::V6(v6)) => format!("[{v6}]"),
                 _ => host.clone(),
@@ -798,13 +766,20 @@ pub fn service_urls(state: &SharedState, authority: Option<&str>, tls: bool) -> 
         format!("{scheme}://{host}:{}", at.port())
     };
     let scheme = if tls { "https" } else { "http" };
-    ServiceUrls {
-        downloads: Some(state.settings().downloads.public_url.as_deref().map_or_else(
-            || url(scheme, running.downloads),
+    let settings = state.settings();
+    let downloads = |name: Option<&String>| {
+        settings.downloads.public_url.as_deref().map_or_else(
+            || url(scheme, running.downloads, name),
             |u| u.trim_end_matches('/').to_owned(),
-        )),
-        downloads_http: running.downloads_http.map(|a| url("http", a)),
-        metrics: running.metrics.map(|a| format!("{}/metrics", url(scheme, a))),
+        )
+    };
+    ServiceUrls {
+        downloads: Some(downloads(by_name.as_ref())),
+        root: Some(downloads(by_name.as_ref().filter(|n| **n == host))),
+        downloads_http: running.downloads_http.map(|a| url("http", a, None)),
+        metrics: running
+            .metrics
+            .map(|a| format!("{}/metrics", url(scheme, a, by_name.as_ref()))),
     }
 }
 
@@ -836,10 +811,10 @@ mod tests {
         let ending = leaf(now - 380 * day, now + 10 * day);
         for synced in [true, false] {
             let at = synced.then(Timestamp::now);
-            assert!(der_matches(&good, &names, &[], at));
-            assert_eq!(der_matches(&future, &names, &[], at), !synced, "synced={synced}");
-            assert_eq!(der_matches(&ending, &names, &[], at), !synced, "synced={synced}");
-            assert!(!der_matches(&good, &["other.home.arpa".into()], &[], at));
+            assert!(der_matches(&good, &names, at));
+            assert_eq!(der_matches(&future, &names, at), !synced, "synced={synced}");
+            assert_eq!(der_matches(&ending, &names, at), !synced, "synced={synced}");
+            assert!(!der_matches(&good, &["other.home.arpa".into()], at));
         }
     }
 

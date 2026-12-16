@@ -70,8 +70,9 @@ function middleware(state: DemoState, icon: Buffer, iconId: string) {
         res.setHeader("content-type", "application/json");
         // The demo serves its sample downloads alongside the UI.
         if (url.pathname === PREFIX + "/identity" && a.status === 200) {
-          const identity = a.body as { services: { downloads: string } };
+          const identity = a.body as { services: { downloads: string; root: string } };
           identity.services.downloads = url.origin;
+          identity.services.root = url.origin;
         }
         res.end(JSON.stringify(a.body));
       })

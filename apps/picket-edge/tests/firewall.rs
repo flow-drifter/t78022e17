@@ -177,7 +177,9 @@ async fn seeding_apply_and_answers_in_the_set_before_the_reply() {
     let core = MockCore::start().await;
     let d = dirs();
     write_edge_json(&d.config, Some(&core), json!({}));
-    let id = core.set_config(&config(&up, Some("enforce")));
+    let mut cfg = config(&up, Some("enforce"));
+    cfg["core"] = json!({"names": ["picket.home.arpa"], "addresses": ["198.51.100.9", "2001:db8::9"]});
+    let id = core.set_config(&cfg);
     let r = start(&d, tuning(&d, h.path.clone())).await;
     live(&r, &id).await;
     // `apply` once the config is active: the jump sits above the Block All.
@@ -219,7 +221,15 @@ async fn seeding_apply_and_answers_in_the_set_before_the_reply() {
     );
     let _ = udp_q(addr(&r), &Q::new("www.example.com", 1)).await;
     assert!(r.edge.fw.live_exp(&key("127.0.0.1", "93.184.216.34")).is_some());
-    // A heartbeat carries the helper's numbers (api.md §3 `fw`).
+    // Core's own name too: its address may be off the LAN.
+    let m = udp_q(addr(&r), &Q::new("picket.home.arpa", 1)).await;
+    assert_eq!(m.ips(), ["198.51.100.9".parse::<IpAddr>().unwrap()]);
+    assert!(
+        h.has("picket4", Some("127.0.0.1"), "198.51.100.9"),
+        "{:?}",
+        h.members("picket4")
+    );
+    // A heartbeat carries the helper's numbers.
     assert!(
         wait_until(T, || core.with(|s| s.heartbeats.iter().any(|hb| hb.fw.is_some()))).await,
         "fw in heartbeats"

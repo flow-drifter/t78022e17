@@ -1137,7 +1137,7 @@ pub struct IdentityInfo {
     /// The current LAN CA root's fingerprint (`SHA256:` and the hex SHA-256 of its certificate,
     /// as `lanca.fingerprint` in `GET settings`); a rotation replaces it (a `lanca` UI event).
     pub lanca_fingerprint: String,
-    /// The current root's download path on the downloads port (`services.downloads`; also on
+    /// The current root's download path on the downloads port (`services.root`; also on
     /// `services.downloads_http` when set).
     pub lanca_download: String,
     /// The service ports this run listens on, to link downloads and the metrics export.

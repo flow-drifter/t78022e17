@@ -1,5 +1,5 @@
-//! `LanCa::sign_leaf` with arbitrary CSR text (an edge's `POST /v1/csr`, api.md §2): never
-//! panics, and anything it signs carries only the names and IPs core chose.
+//! `LanCa::sign_leaf` with arbitrary CSR text (an edge's `POST /v1/csr`): never panics, and
+//! anything it signs carries only the names core chose.
 #![no_main]
 
 use std::sync::OnceLock;
@@ -25,7 +25,6 @@ fuzz_target!(|data: &[u8]| {
     let _ = ca().sign_leaf(
         text,
         &["dns.home.arpa".into()],
-        &[],
         LEAF_VALIDITY,
         jiff::Timestamp::UNIX_EPOCH,
     );
@@ -33,7 +32,6 @@ fuzz_target!(|data: &[u8]| {
     let _ = ca().sign_leaf(
         &wrapped,
         &["dns.home.arpa".into()],
-        &[],
         LEAF_VALIDITY,
         jiff::Timestamp::UNIX_EPOCH,
     );

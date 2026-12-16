@@ -991,16 +991,33 @@ impl<'a> Ctx<'a> {
         let to = &self.to;
         let profile = self.profile;
 
-        let local = |log: &mut QLog<'_>, ips: Option<&[IpAddr]>| {
+        let write = |ips: Option<&[IpAddr]>| {
             let ttl = self.ttl(LOCAL_TTL);
-            let out = self.write_reply(to, 512 + ips.map_or(0, |a| 32 * a.len()), |b| match ips {
+            self.write_reply(to, 512 + ips.map_or(0, |a| 32 * a.len()), |b| match ips {
                 Some(ips) => reply::write_local_answer(b, to, ips, ttl),
                 None => reply::write_negative(b, to, NegativeKind::Nxdomain, ttl, &[]),
-            });
-            self.local(log, out)
+            })
         };
+        let local = |log: &mut QLog<'_>, ips: Option<&[IpAddr]>| self.local(log, write(ips));
         match self.rt.route(profile, qn, q.qclass) {
             NameRoute::Edge => return local(log, Some(&self.edge_ips())),
+            NameRoute::Core(ips) => {
+                let out = write(Some(ips));
+                // Core may be off the LAN (another site): the client needs the firewall open to it.
+                if self.wants_firewall() {
+                    let asked = |ip: &&IpAddr| match q.qtype {
+                        rtype::A => ip.is_ipv4(),
+                        rtype::AAAA => ip.is_ipv6(),
+                        _ => false,
+                    };
+                    let ttl = self.ttl(LOCAL_TTL);
+                    let addrs = served_addrs(out.as_ref(), ips.iter().filter(asked).map(|ip| (*ip, ttl)));
+                    if let Some(why) = self.firewall(log, &addrs).await {
+                        return self.fw_servfail(log, why);
+                    }
+                }
+                return self.local(log, out);
+            }
             NameRoute::Local(ips) => return local(log, ips),
             NameRoute::Zone(zone, fallback) => {
                 log.pass = Some(PassReason::Forward(Arc::clone(&zone.id)));
@@ -1569,6 +1586,7 @@ impl<'a> Ctx<'a> {
             NameRoute::Edge => {
                 return self.local_cname(log, target, Some(&self.edge_ips()), ttl).await;
             }
+            NameRoute::Core(ips) => return self.local_cname(log, target, Some(ips), ttl).await,
             NameRoute::Local(ips) => return self.local_cname(log, target, ips, ttl).await,
             NameRoute::Zone(zone, fallback) => self.fetch_zone(target, zone, fallback).await,
             NameRoute::Default => self.fetch_name(&self.profile.group, target, false).await,

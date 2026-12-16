@@ -315,6 +315,15 @@ async fn serving_proposed_historical_and_source_selection_are_explicit() {
             .block,
         vec!["preview-block"]
     );
+    // Core's own name: a proposal answers it with the addresses the edge gives.
+    let ips = ["127.0.0.1", "10.99.0.5"].map(|ip| ip.parse().unwrap());
+    c.state.core_ips.store(std::sync::Arc::new(ips.to_vec()));
+    c.state.edges.publisher.render(&c.state, None).await.unwrap();
+    let mut core_name = b.clone();
+    core_name["name"] = json!("picket.home.arpa");
+    let r = preview(&c, core_name).await;
+    assert_eq!(r["before"]["response"], r["after"]["response"]);
+    assert!(r["before"]["response"].to_string().contains("10.99.0.5"), "{r}");
     let mut bundle_change = body(&edge, "exact.preview.demo");
     bundle_change["after"] = json!("proposed");
     bundle_change["proposed_change"] = json!({"kind":"bundle","id":"preview-block","op":"put","body":{"id":"preview-block","name":"Empty proposal","purpose":"block","feeds":[]}});
