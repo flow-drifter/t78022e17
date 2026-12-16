@@ -449,11 +449,11 @@ describe("an upstream group", () => {
     expect(await screen.findByRole("option", { name: /^Router .*this group is encrypted/ }, T)).toHaveAttribute("aria-disabled", "true");
     await user.click(screen.getByRole("option", { name: /^Quad9 DoH/ }));
     // The strategy is the preset's until chosen here; Reset gives it back.
-    const strategy = within(form).getByRole("group", { name: "How an upstream is picked" });
+    const strategy = within(form).getByRole("radiogroup", { name: "How an upstream is picked" });
     expect(strategy).toHaveAttribute("data-live", "inherited");
     expect(strategy.parentElement).toHaveTextContent("Inherited from preset Cloudflare (cloudflare)");
     await user.click(within(strategy).getByRole("radio", { name: "In order" }));
-    expect(within(form).getByRole("group", { name: "How an upstream is picked" })).toHaveAttribute("data-live", "override");
+    expect(within(form).getByRole("radiogroup", { name: "How an upstream is picked" })).toHaveAttribute("data-live", "override");
     expect(within(form).getByRole("button", { name: "Inherit How an upstream is picked: Fastest, from preset Cloudflare" })).toBeInTheDocument();
     await user.click(within(form).getByRole("button", { name: "Save upstream group" }));
     await waitFor(() => expect(mutations(calls)).toHaveLength(1), T);

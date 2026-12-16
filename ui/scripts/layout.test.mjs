@@ -391,7 +391,7 @@ test("presets, a group's preset members and the new-group dialog fit a phone vie
   // A preset's two-value parameter is the app's radio group, as the preset itself is chosen: rows
   // of the same height and border, inside the dialog.
   await dialog.getByRole("radio", { name: "Quad9 (quad9)" }).check();
-  const transport = dialog.getByRole("group", { name: "Transport" });
+  const transport = dialog.getByRole("radiogroup", { name: "Transport" });
   await transport.getByRole("radio", { name: "DNS over TLS" }).waitFor();
   const rows = async group => group.evaluate(el => [...el.querySelectorAll("input[type=radio]")].map(r => {
     const row = r.parentElement;
@@ -399,7 +399,7 @@ test("presets, a group's preset members and the new-group dialog fit a phone vie
     return { height: Math.round(row.getBoundingClientRect().height), border: cs.borderTopWidth, radius: cs.borderTopLeftRadius, right: row.getBoundingClientRect().right };
   }));
   const params = await rows(transport);
-  const presets = await rows(dialog.getByRole("group", { name: "Start from" }));
+  const presets = await rows(dialog.getByRole("radiogroup", { name: "Start from" }));
   assert.equal(params.length, 2);
   assert.ok(params.every(r => r.border === presets[0].border && r.radius === presets[0].radius), "the same border as the preset's choice");
   assert.ok(params.every(r => r.right <= box.x + box.width), "the parameter's rows stay inside the dialog");

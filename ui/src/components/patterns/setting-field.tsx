@@ -12,6 +12,9 @@ export type Provenance =
   | { source: "default" }
   | { source: "managed"; reason: string };
 
+/** The words for a value an object keeps a copy of: nothing is inherited. */
+const COPIED: Partial<Record<Provenance["source"], string>> = { override: "Changed", default: "Default" };
+
 /**
  * The source of a value in words: Overridden, Inherited from its preset (with
  * the preset's id where it is known), Picket default, Managed by Picket. Never "Not set".
@@ -19,8 +22,7 @@ export type Provenance =
  * Changed or Default, since it does not follow a later release's default.
  */
 export function ProvenanceTag({ provenance, copied, className }: { provenance: Provenance; copied?: boolean; className?: string }) {
-  let words: React.ReactNode = PROVENANCE[provenance.source]?.label ?? provenance.source;
-  if (copied) words = provenance.source === "override" ? "Changed" : provenance.source === "default" ? "Default" : words;
+  let words: React.ReactNode = (copied && COPIED[provenance.source]) || (PROVENANCE[provenance.source]?.label ?? provenance.source);
   if (provenance.source === "preset") {
     const { preset, id } = provenance;
     words = (
@@ -49,10 +51,11 @@ const from = (p: Extract<Provenance, { source: "override" }>) => (p.preset ? `fr
 export function InheritAction({ label, provenance, onReset, copied }: { label: string; provenance?: Provenance; onReset?: () => void; copied?: boolean }) {
   if (provenance?.source !== "override" || !onReset) return null;
   const { inherited } = provenance;
-  const back = copied ? inherited : inherited === undefined ? undefined : `${inherited}, ${from(provenance)}`;
+  const back = copied || inherited === undefined ? inherited : `${inherited}, ${from(provenance)}`;
+  const name = `${copied ? "Use the default for" : "Inherit"} ${label}`;
   return (
     <span className="flex min-w-0 flex-wrap items-center gap-x-2.5 gap-y-1">
-      <Button type="button" variant="outline" size="sm" className="h-7 px-2.5 text-caption" onClick={onReset} aria-label={`${copied ? "Use the default for" : "Inherit"} ${label}${back === undefined ? "" : `: ${back}`}`}>
+      <Button type="button" variant="outline" size="sm" className="h-7 px-2.5 text-caption" onClick={onReset} aria-label={back === undefined ? name : `${name}: ${back}`}>
         {copied ? "Use the default" : "Inherit"}
       </Button>
       {back !== undefined && <span className="min-w-0 wrap-anywhere text-caption text-muted-foreground">{back}</span>}

@@ -51,8 +51,8 @@ export function Choice<T extends string>({
     </p>
   );
   return (
-    // A group named by its question, not a fieldset: a legend cannot sit beside its options.
-    <div role="group" id={field.id} tabIndex={-1} aria-labelledby={`${field.id}-legend`} aria-describedby={[helpId, errId].filter(Boolean).join(" ") || undefined} aria-invalid={field.error ? true : undefined} className={cn(at.row, "outline-none")} data-slot="choice" data-live={live}>
+    // Named by its question, not a fieldset: a legend cannot sit beside its options.
+    <div role="radiogroup" id={field.id} tabIndex={-1} aria-labelledby={`${field.id}-legend`} aria-describedby={[helpId, errId].filter(Boolean).join(" ") || undefined} aria-invalid={field.error ? true : undefined} className={cn(at.row, "outline-none")} data-slot="choice" data-live={live}>
       <div className={at.name}>
         <span id={`${field.id}-legend`} className="text-body font-medium">
           {legend}

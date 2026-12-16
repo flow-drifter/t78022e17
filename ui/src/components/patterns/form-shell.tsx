@@ -324,7 +324,7 @@ export function FormShell<T>({
           </Button>
         )}
         <span className="text-small text-muted-foreground" role="status">
-          {purpose === "save" && form.dirty ? `Unsaved changes${changes ? ` · ${changes}` : ""}` : ""}
+          {purpose === "save" && form.dirty && ["Unsaved changes", changes].filter(Boolean).join(" · ")}
         </span>
         {actions && <span className="ml-auto flex flex-wrap items-center gap-2">{actions}</span>}
       </div>
