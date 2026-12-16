@@ -1,3 +1,4 @@
+import { EdgePage } from "@/features/edges/edge-page";
 import { useControllerStatus } from "@/api/queries";
 import { useMemo, useState } from "react";
 import { inventoryKey } from "./search";
@@ -5,7 +6,7 @@ import { Link, useNavigate, useParams } from "@tanstack/react-router";
 import { useQuery } from "@tanstack/react-query";
 import { DeviceIcon } from "./device-icon";
 import type { EffectiveView } from "@/api/schema";
-import { AssignmentList, EditorPage } from "./listing";
+import { AssignmentList, EditorPage, GroupHeading } from "./listing";
 import { assignmentReason } from "./reasons";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -15,11 +16,11 @@ import { QueryView } from "@/components/patterns/states";
 
 import { SafeText } from "@/components/patterns/text";
 import { TimeAgo } from "@/components/patterns/time";
-import { DnsAccess, EdgeName, InventoryHeader, NotListed, useInventoryScope } from "./shared";
+import { DnsAccess, EdgeName, InventoryHeader, NotListed, useInventoryScope, useScope } from "./shared";
 import { AccessEditor } from "./memberships";
 
-import { isUniFiDevice, locationOf, reportQuery, useNames, type Names, type Report } from "./reports";
-type Device = Report & { edge: string; mac: string; policy: EffectiveView };
+import { gateways, isUniFiDevice, locationOf, reportQuery, useNames, type Names, type Report } from "./reports";
+type Device = Report & { edge: string; mac: string; parent?: boolean; policy?: EffectiveView };
 const nameOf = (d: Device) => d.name || (!isUniFiDevice(d) && d.hostname) || d.mac;
 const keyOf = (d: Device) => inventoryKey(d.edge, d.mac);
 const lastSeen = (d: Device) => {
@@ -62,12 +63,16 @@ function connectedLabel(connected?: boolean | null) {
 
 function deviceEntry(d: Device, names: Names, status: ReturnType<typeof useControllerStatus>) {
   const connected = isUniFiDevice(d) ? d.connected : d.active;
+  const identity = {
+    key: keyOf(d), edge: d.edge, name: nameOf(d), icon: <DeviceIcon id={d.icon} kind={deviceKind(d)} />,
+    detail: <>{connected === false && "Offline · "}<Connection device={d} names={names} /></>,
+  };
+  if (!d.policy) return { ...identity, fallback: "Unavailable", source: "No assignment" };
   const { ordinary, named } = d.policy;
   const reason = ordinary.refusal ?? ordinary.selected;
 
   return {
-    key: keyOf(d), edge: d.edge, name: nameOf(d), icon: <DeviceIcon id={d.icon} kind={deviceKind(d)} />,
-    detail: <>{connected === false && "Offline · "}<Connection device={d} names={names} /></>,
+    ...identity,
     profile: ordinary.profile, more: named.profiles.filter(id => id !== ordinary.profile),
     source: <span className={ordinary.refusal ? "text-attention-foreground" : undefined}>
       <SafeText>{reason ? assignmentReason(reason) : "Unknown"}</SafeText>
@@ -79,7 +84,7 @@ function deviceEntry(d: Device, names: Names, status: ReturnType<typeof useContr
 function activationWarning(d: Device, status: ReturnType<typeof useControllerStatus>) {
   const owner = status.data?.edges.find(e => e.edge === d.edge);
   if (owner?.state === "expired") return "Expired";
-  if (status.isError || owner?.state !== "active" || owner.applied !== d.policy.assignment) return "Activation unconfirmed";
+  if (status.isError || owner?.state !== "active" || owner.applied !== d.policy?.assignment) return "Activation unconfirmed";
 }
 
 function Activity({ device }: Readonly<{ device: Device }>) {
@@ -90,20 +95,11 @@ function Activity({ device }: Readonly<{ device: Device }>) {
   </div>;
 }
 
-function DeviceEditor({ d, names, title, close, peers, selectPeer }: Readonly<{
-  d: Device; names: Names; title: string; close: () => void; peers: Device[]; selectPeer: (peer: Device) => void;
-}>) {
-  const connected = isUniFiDevice(d) ? d.connected : d.active;
-  const location = locationOf(d, names);
+function DeviceAccess({ d }: Readonly<{ d: Device }>) {
   const warning = activationWarning(d, useControllerStatus());
-  const others = d.uplink?.switch_mac && d.uplink.port != null ? peers.filter(other =>
-    other.edge === d.edge && other.mac !== d.mac &&
-    other.uplink?.switch_mac === d.uplink?.switch_mac && other.uplink?.port === d.uplink?.port) : [];
+  if (!d.policy) return <Empty title="No DNS assignment available">Check the UniFi connection and activation status.</Empty>;
   const pending = isUniFiDevice(d) && d.adoption !== "adopted";
-  return <EditorPage title={nameOf(d)} back={title} close={close} description={<>
-    <EdgeName edge={d.edge} /> · <Connection device={d} names={names} />
-  </>}>
-    <div className="grid items-start gap-4 lg:grid-cols-[minmax(0,3fr)_minmax(0,2fr)]">
+  return <div className="grid items-start gap-4 lg:grid-cols-[minmax(0,3fr)_minmax(0,2fr)]">
       {pending ? <Panel title="Pending adoption">Verify adoption in UniFi before giving it a profile.</Panel>
         : <Panel><AccessEditor key={JSON.stringify([d.generation, keyOf(d)])} device={d} /></Panel>}
       <Panel title={warning ? "Offered access" : "Current access"}
@@ -112,8 +108,19 @@ function DeviceEditor({ d, names, title, close, peers, selectPeer }: Readonly<{
         {warning && <p className="mb-3 font-medium text-attention-foreground">{warning}</p>}
         <DnsAccess policy={d.policy} />
       </Panel>
-    </div>
-    <Panel title="Device details" actions={<Activity device={d} />}>
+    </div>;
+}
+
+function DeviceEditor({ d, names, title, close, peers, selectPeer }: Readonly<{
+  d: Device; names: Names; title: string; close: () => void; peers: Device[]; selectPeer: (peer: Device) => void;
+}>) {
+  const connected = isUniFiDevice(d) ? d.connected : d.active;
+  const location = locationOf(d, names);
+  const others = d.uplink?.switch_mac && d.uplink.port != null ? peers.filter(other =>
+    other.edge === d.edge && other.mac !== d.mac &&
+    other.uplink?.switch_mac === d.uplink?.switch_mac && other.uplink?.port === d.uplink?.port) : [];
+  const { edge, q, edgesOnly } = useScope();
+  const details = <Panel title="Device details" actions={<Activity device={d} />}>
       <Facts items={[
         ["Device identity ($client)", <SafeText key="mac" mono>{d.mac}</SafeText>],
         ["Reported addresses", <SafeText key="ips" mono>{d.ips?.join(", ") || "Unknown"}</SafeText>],
@@ -121,7 +128,7 @@ function DeviceEditor({ d, names, title, close, peers, selectPeer }: Readonly<{
         ["Connected", connectedLabel(connected)],
         ["Last seen", lastSeen(d)],
         ["Last reported location", <SafeText key="location">{location || "Unknown"}</SafeText>],
-        ["Offered assignment", <SafeText key="assignment" mono>{d.policy.assignment}</SafeText>],
+        ["Offered assignment", <SafeText key="assignment" mono>{d.policy?.assignment ?? "Unavailable"}</SafeText>],
       ]} />
       {!!others.length && <div className="mt-3 border-t pt-3 text-small">
         <h3 className="font-medium">Also reported on this port</h3>
@@ -130,19 +137,27 @@ function DeviceEditor({ d, names, title, close, peers, selectPeer }: Readonly<{
         </button> : <SafeText key={keyOf(o)} className="mr-3">{nameOf(o)}</SafeText>)}
         <p className="text-muted-foreground">Sharing a port does not establish which computer hosts a virtual machine.</p>
       </div>}
-    </Panel>
+    </Panel>;
+  const access = <DeviceAccess d={d} />;
+  if (d.parent) return <EdgePage gateway={{ name: nameOf(d), details, access, search: { edge, q, edgesOnly } }} />;
+  return <EditorPage title={nameOf(d)} back={title} close={close} description={<>
+    <EdgeName edge={d.edge} /> · <Connection device={d} names={names} />
+  </>}>
+    {access}
+    {details}
   </EditorPage>;
 }
 
 function Inventory({ infrastructure }: { infrastructure: boolean }) {
-  const { edge, q, change } = useInventoryScope();
+  const { edge, q, edgesOnly, change } = useInventoryScope();
   const { edgeId, id } = useParams({ strict: false });
   const navigate = useNavigate();
   const list = infrastructure ? "/unifi-devices" : "/client-devices";
-  const close = () => void navigate({ to: list, search: { edge, q } });
-  // A device the controller gave no ID has no page.
+  const close = () => void navigate({ to: list, search: { edge, q, edgesOnly } });
+  // An edge remains manageable even without a controller device ID.
   const show = (d?: Device) => {
-    if (d?.id) void navigate({ to: `${list}/$edgeId/$id`, params: { edgeId: d.edge, id: d.id }, search: { edge, q } });
+    if (d?.parent && !d.id) void navigate({ to: "/edges/$edgeId", params: { edgeId: d.edge } });
+    else if (d?.id) void navigate({ to: `${list}/$edgeId/$id`, params: { edgeId: d.edge, id: d.id }, search: { edge, q, edgesOnly } });
   };
   const [limit, setLimit] = useState(100);
   // A device's page reads its own edge; the list's edge filter is kept only for going back.
@@ -150,27 +165,41 @@ function Inventory({ infrastructure }: { infrastructure: boolean }) {
   const names = useNames(reads);
   const status = useControllerStatus();
   const title = infrastructure ? "UniFi Devices" : "Client Devices";
-  const devices = useQuery({
-    ...reportQuery(infrastructure, reads),
-    select: (reports): Device[] => reports.flatMap((report) => {
+  const devices = useQuery(reportQuery(infrastructure, reads));
+  const rows = useMemo(() => {
+    const reports = devices.data ?? [];
+    const parents = gateways(reports);
+    return reports.flatMap((report): Device[] => {
       const mac = report.mac;
       if (!mac) return [];
+      if (parents.get(report.edge) === report) {
+        return [{ ...report, mac, parent: true, policy: report.effective.find(p => p.edge === report.edge) }];
+      }
       return report.effective.map((policy) => ({ ...report, mac, policy, edge: policy.edge }));
-    }),
-  });
+    });
+  }, [devices.data]);
   const matches = useMemo(() => {
     const query = q?.trim().toLowerCase();
-    if (!query) return devices.data ?? [];
-    return devices.data?.filter((d) => [
+    const filtered = rows.filter((d) => (!edgesOnly || d.parent) && (!query || [
       d.name, d.mac, networkOf(d, names), locationOf(d, names), ...d.ips ?? [], isUniFiDevice(d) ? d.model : d.hostname,
       d.uplink?.essid, d.uplink?.port_name, d.uplink?.switch_mac, d.uplink?.ap_mac,
       d.uplink?.port != null ? `Port ${d.uplink.port}` : null,
-      d.policy.ordinary.profile, ...d.policy.named.profiles,
-    ].some((field) => field?.toLowerCase().includes(query))) ?? [];
-  }, [devices.data, q, names]);
-  const current = id ? devices.data?.find((d) => d.edge === edgeId && d.id === id) : undefined;
+      d.policy?.ordinary.profile, ...d.policy?.named.profiles ?? [],
+    ].some((field) => field?.toLowerCase().includes(query))));
+    const matchingEdges = new Set(filtered.map(d => d.edge));
+    const visible = new Set(filtered);
+    const devices = rows.filter(d => d.parent ? matchingEdges.has(d.edge) : visible.has(d));
+    const counts = new Map<string, number>();
+    const parents = new Set<string>();
+    for (const d of devices) {
+      counts.set(d.edge, (counts.get(d.edge) ?? 0) + 1);
+      if (d.parent) parents.add(d.edge);
+    }
+    return { devices, counts, parents };
+  }, [rows, q, names, edgesOnly]);
+  const current = id ? rows.find((d) => d.edge === edgeId && d.id === id) : undefined;
   if (current) return <DeviceEditor key={keyOf(current)} d={current} names={names} title={title} close={close}
-    peers={devices.data ?? []} selectPeer={show} />;
+    peers={rows} selectPeer={show} />;
   // A device's path stays on its page while its edge's list loads or fails, so the page never mixes
   // the path's edge with the list's filter.
   if (id) return <EditorPage title={id} back={title} close={close} description={<EdgeName edge={edgeId ?? ""} />}>
@@ -180,7 +209,7 @@ function Inventory({ infrastructure }: { infrastructure: boolean }) {
   </EditorPage>;
   return (
     <div className="space-y-4">
-      <InventoryHeader title={title} description={infrastructure ? "Gateways, switches and access points have no DNS until they are given a profile. Select a device to review or change its access." : "A device gets its network’s profile, unless it is given one of its own. Select a device to review or change its access."} />
+      <InventoryHeader title={title} description={infrastructure ? "Select a gateway to manage its edge or any device to review its DNS access. Devices need a profile to use DNS." : "A device gets its network’s profile, unless it is given one of its own. Select a device to review or change its access."} />
       <form className="flex flex-wrap items-center gap-2" role="search" onSubmit={(event) => {
         event.preventDefault();
         setLimit(100);
@@ -191,13 +220,23 @@ function Inventory({ infrastructure }: { infrastructure: boolean }) {
           defaultValue={q} placeholder="Name, MAC, IP, port or profile" autoComplete="off" spellCheck={false} />
         <Button variant="outline" type="submit">Search</Button>
         {q && <Button variant="ghost" type="button" onClick={() => change(edge, "")}>Clear search</Button>}
+      {infrastructure && <>
+        <Button type="button" variant={edgesOnly ? "default" : "outline"} aria-pressed={!!edgesOnly}
+          onClick={() => void navigate({ to: "/unifi-devices", search: { edge, q, edgesOnly: !edgesOnly || undefined } })}>Edges only</Button>
+        <Button asChild variant="outline" className="sm:ml-auto"><Link to="/edges">Edge status and setup</Link></Button>
+      </>}
       {!infrastructure && <Link className="text-small text-primary hover:underline sm:ml-auto" to="/devices">Logged activity</Link>}
       </form>
       <QueryView query={devices} what={title} rows={5}>
-        {(rows) => <AssignmentList label={title} noun="Device" column="Assigned by"
-          more={{ limit, onMore: () => setLimit(limit + 100) }} entries={matches.map(d => ({
-            edge: d.edge, name: nameOf(d), key: keyOf(d), noPage: !d.id, render: () => deviceEntry(d, names, status),
-          }))} open={key => show(matches.find(d => keyOf(d) === key))}
+        {() => <AssignmentList label={title} noun="Device" column="Assigned by"
+          more={{ limit, onMore: () => setLimit(limit + 100) }} entries={matches.devices.map(d => ({
+            edge: d.edge, name: nameOf(d), key: keyOf(d), parent: d.parent, noPage: !d.id && !d.parent,
+            render: () => {
+              const entry = deviceEntry(d, names, status);
+              return { ...entry, parent: d.parent, child: !d.parent && matches.parents.has(d.edge),
+                detail: <>{entry.detail}{d.parent && <GroupHeading embedded edge={d.edge} count={matches.counts.get(d.edge) ?? 1} noun="Device" />}</> };
+            },
+          }))} open={key => show(matches.devices.find(d => keyOf(d) === key))}
           empty={rows.length ? <Empty title="No matching devices" /> : <Empty title="No devices reported">Check the selected edge and controller status.</Empty>} />}
       </QueryView>
     </div>

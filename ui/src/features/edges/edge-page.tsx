@@ -40,6 +40,7 @@ import { EdgeController } from "@/features/unifi/controller";
 
 const TABS = [
   { id: "overview", label: "Overview" },
+  { id: "access", label: "DNS access" },
   { id: "traffic", label: "Traffic" },
   { id: "settings", label: "Settings" },
   { id: "unifi", label: "UniFi" },
@@ -701,7 +702,9 @@ function Advanced({ edge, status }: { edge: EdgeView; status: EdgeStatusView | u
  * on it, then Overview (connection, its listeners, what it runs of what core published), Traffic
  * (its measurements over the shared range), Settings, UniFi (its own controller), History and Advanced.
  */
-export function EdgePage() {
+export function EdgePage({ gateway }: Readonly<{ gateway?: {
+  name: string; details: React.ReactNode; access: React.ReactNode; search: Record<string, unknown>;
+} }>) {
   const { edgeId = "" } = useParams({ strict: false });
   const navigate = useNavigate();
   const edges = useEdges();
@@ -709,9 +712,12 @@ export function EdgePage() {
   // Core sends no event when an edge stops counting as current: its status is read again then.
   useReadAgainWhenSilent([status.data]);
   const listeners = useEntities("listeners");
-  const tab = useTab(TABS);
+  const tabs = gateway ? TABS : TABS.filter(t => t.id !== "access");
+  const tab = useTab(tabs);
   // The Settings form stays mounted, out of sight, while it holds a draft: another tab is not leaving.
   const guard = usePageDraftGuard({ staysOnPage: true });
+  const [accessSeen, setAccessSeen] = React.useState(false);
+  if (tab === "access" && !accessSeen) setAccessSeen(true);
   const [settingsSeen, setSettingsSeen] = React.useState(false);
   if (tab === "settings" && !settingsSeen) setSettingsSeen(true);
   const edge = edges.data?.find((e) => e.id === edgeId);
@@ -735,14 +741,13 @@ export function EdgePage() {
     <div className="space-y-4">
       {edges.error && <RefetchError error={edges.error} onRetry={() => void edges.refetch()} />}
       <PageHeader
-        title={
-          <span>
-            Edge <SafeText>{edge.name || edge.id}</SafeText>
-          </span>
-        }
-        crumbs={[{ label: "Edges", to: "/edges" }, { label: <SafeText>{edge.name || edge.id}</SafeText> }]}
+        title={gateway ? <SafeText>{gateway.name}</SafeText> : <span>Edge <SafeText>{edge.name || edge.id}</SafeText></span>}
+        crumbs={gateway
+          ? [{ label: "UniFi Devices", to: "/unifi-devices", search: gateway.search }, { label: "Edge" }]
+          : [{ label: "Edges", to: "/edges" }, { label: <SafeText>{edge.name || edge.id}</SafeText> }]}
         badges={
           <PairBadges label="This edge">
+            {gateway && edge.name && edge.name !== gateway.name && <PairBadge k="Edge"><SafeText>{edge.name}</SafeText></PairBadge>}
             <PairBadge k="Connection" tone={c.tone}>
               {c.word}
             </PairBadge>
@@ -760,18 +765,22 @@ export function EdgePage() {
       />
       <ConfigRollout followKey={edgeFollowKey(edgeId)} title="These settings' way to the edge" />
       {s && <Attention status={s} />}
-      <ObjectTabs tabs={TABS} value={tab} label="Parts of this edge" />
+      <ObjectTabs tabs={tabs} value={tab} label="Parts of this edge" />
       {guard.dirty && tab !== "settings" && (
         <p role="status" className="text-small text-attention-foreground">
           Settings has unsaved changes. They are kept while you look at another tab.
         </p>
       )}
       {tab === "overview" && (
-        <div {...tabPanelProps("overview")} className="outline-none">
+        <div {...tabPanelProps("overview")} className="space-y-4 outline-none">
+          {gateway?.details}
           <QueryView query={status} what="The edge's status" rows={6}>
             {(st) => <Overview edge={edge} status={st} listeners={listeners} />}
           </QueryView>
         </div>
+      )}
+      {(accessSeen || tab === "access") && (
+        <div {...tabPanelProps("access")} hidden={tab !== "access"} className="outline-none">{gateway?.access}</div>
       )}
       {tab === "traffic" && (
         <div {...tabPanelProps("traffic")} className="outline-none">

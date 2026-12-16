@@ -222,7 +222,7 @@ test("registered pages and their linked tabs share the desktop shell gutters and
     assert.deepEqual(await failedReads(), [], route);
   }
 
-  assert.ok(pages.has("/edges/e-home?tab=settings"), "Visited Edge Settings");
+  assert.ok(pages.has(detailPages["/unifi-devices/$edgeId/$id"] + "?tab=settings"), "Visited Edge Settings");
   t.diagnostic(`Checked ${routeCount} pages and ${pages.size - routeCount} linked tabs`);
 
   await open(page, "/profiles");
@@ -904,7 +904,8 @@ test("Protect lists and their editors fit a phone and keep the chosen device in 
     await entry.click();
     await page.getByRole("heading", { name: item, exact: true }).waitFor();
     await fits();
-    await page.getByRole("button", { name: title, exact: true }).click();
+    if (path === "/unifi-devices") await page.getByRole("navigation", { name: "Breadcrumb" }).getByRole("link", { name: title }).click();
+    else await page.getByRole("button", { name: title, exact: true }).click();
     await entry.waitFor();
   }
   await open(page, "/profiles");

@@ -1,14 +1,23 @@
-import { RouterIcon } from "lucide-react";
+import { createRoute, lazyRouteComponent, redirect } from "@tanstack/react-router";
+import { gateways, reportQuery } from "@/features/unifi/reports";
 import { parseEdgeSearch, parseEdgesSearch, parseNewEdgeSearch } from "@/features/edges/search";
-import type { NavEntry } from "@/nav/types";
-import { page } from "./route";
+import { page, rootRoute } from "./route";
 
 /** Edges: where filtering is enforced. */
 export const routes = [
   page("/edges", () => import("@/features/edges/edges-page"), "EdgesPage", parseEdgesSearch),
-  // The old page's tabs (`?tab=system`, `events`, `config`, `listeners`) are read as the new ones.
-  page("/edges/$edgeId", () => import("@/features/edges/edge-page"), "EdgePage", parseEdgeSearch),
+  createRoute({
+    getParentRoute: () => rootRoute,
+    path: "/edges/$edgeId",
+    validateSearch: parseEdgeSearch,
+    component: lazyRouteComponent(() => import("@/features/edges/edge-page"), "EdgePage"),
+    beforeLoad: async ({ context, params: { edgeId }, search, cause }) => {
+      // Resolve on entry only. A first controller read must not interrupt an open settings form.
+      if (cause === "stay") return;
+      const reports = await context.queryClient.query({ ...reportQuery(true, edgeId), retry: false }).catch(() => []);
+      const id = gateways(reports).get(edgeId)?.id;
+      if (id) redirect({ to: "/unifi-devices/$edgeId/$id", params: { edgeId, id }, search, replace: true, throw: true });
+    },
+  }),
   page("/new/edge", () => import("@/features/edges/new-edge-page"), "NewEdgePage", parseNewEdgeSearch),
 ];
-
-export const nav: NavEntry[] = [{ group: "network", order: 10, to: "/edges", label: "Edges", icon: RouterIcon, owns: ["/new/edge"] }];

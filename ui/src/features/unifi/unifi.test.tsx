@@ -552,21 +552,59 @@ describe("UniFi configuration", () => {
 });
 
 describe("Site-specific device details", () => {
-  it("keeps a gateway separate from the client list and shows a refused adoption state", async () => {
+  const gateway = {
+    generation: "current", edge: scope.edge, id: "665f1c2ab7e4d90012ab3402", name: "Gateway A", model: "Test model", mac: client.uplink.switch_mac, type: "udm", connected: true,
+    adoption: "pending", profiles: [], allowed: [], is_gateway: true, ips: ["192.0.2.1"], last_seen: client.last_seen,
+    effective: [{ edge: scope.edge, assignment: "r2", ordinary: { refusal: "pending_adoption" }, named: { profiles: [], refusal: "pending_adoption" } }],
+  };
+  const other = { ...gateway, name: "Access point", mac: client.mac, id: "ap", is_gateway: false, model: "AP" };
+
+  it("opens edge management and DNS access on the gateway device", async () => {
     const user = userEvent.setup();
-    inventory(false, [{ path: "/unifi/devices", body: [{
-      generation: "current", edge: scope.edge, id: "665f1c2ab7e4d90012ab3402", name: "Gateway A", model: "Test model", mac: client.uplink.switch_mac, type: "udm", connected: true,
-      adoption: "pending", profiles: [], allowed: [], is_gateway: true, ips: ["192.0.2.1"], last_seen: client.last_seen,
-      effective: [{ edge: scope.edge, assignment: "r2", ordinary: { refusal: "pending_adoption" }, named: { profiles: [], refusal: "pending_adoption" } }],
-    }] }]);
+    inventory(false, [{ path: "/unifi/devices", body: [gateway] }]);
     renderApp("/unifi-devices?edge=north");
     expect(await screen.findByText("Gateway · Test model · pending", {}, T)).toBeVisible();
     expect(screen.getByText("Pending adoption")).toBeVisible();
     expect(screen.getByText("Activation unconfirmed")).toBeVisible();
     await user.click(screen.getByRole("button", { name: "Gateway A" }));
-    const editor = within(await screen.findByRole("region", { name: "Gateway A" }));
-    expect(editor.getByText(client.uplink.switch_mac)).toBeVisible();
-    expect(editor.queryByLabelText("Client alias")).toBeNull();
+    expect(await screen.findByRole("heading", { name: "Gateway A" }, T)).toBeVisible();
+    expect(screen.getByText(client.uplink.switch_mac)).toBeVisible();
+    expect(screen.getByRole("tab", { name: "Settings" })).toBeVisible();
+    await user.click(screen.getByRole("tab", { name: "DNS access" }));
+    expect(await screen.findByText(/Verify adoption in UniFi/)).toBeVisible();
+    expect(screen.queryByLabelText("Client alias")).toBeNull();
+  });
+
+  it("pins one gateway above matching children and filters to edges", async () => {
+    const user = userEvent.setup();
+    inventory(false, [{ path: "/unifi/devices", body: [other, gateway] }]);
+    renderApp("/unifi-devices?q=point");
+    const table = within(await screen.findByRole("table", { name: "UniFi Devices" }, T));
+    expect(table.getByText("Edge")).toBeVisible();
+    expect(table.queryByText("North")).toBeNull();
+    expect(table.getByText("2 devices")).toBeVisible();
+    await user.click(table.getByRole("button", { name: /Device/ }));
+    expect(table.getAllByRole("row")[1]).toHaveTextContent("Gateway A");
+    await user.click(screen.getByRole("button", { name: "Clear search" }));
+    await user.click(screen.getByRole("button", { name: "Edges only" }));
+    await waitFor(() => expect(table.queryByText("Access point")).toBeNull());
+    expect(table.getByText("Gateway A")).toBeVisible();
+  });
+
+  it("resolves an edge link with its tab and range even without an assignment", async () => {
+    inventory(false, [{ path: "/unifi/devices", body: [{ ...gateway, effective: [] }] }]);
+    const { router } = renderApp("/edges/north?tab=access&range=24h");
+    expect(await screen.findByText("No DNS assignment available", {}, T)).toBeVisible();
+    expect(router.state.location.pathname).toBe(`/unifi-devices/north/${gateway.id}`);
+    expect(router.state.location.search).toMatchObject({ tab: "access", range: "24h" });
+  });
+
+  it("keeps edge management separate when the controller reports two gateways", async () => {
+    inventory(false, [{ path: "/unifi/devices", body: [gateway, { ...other, is_gateway: true }] }]);
+    const { router } = renderApp("/edges/north?tab=unifi");
+    expect(await screen.findByRole("tab", { name: "UniFi" }, T)).toHaveAttribute("aria-selected", "true");
+    expect(router.state.location.pathname).toBe("/edges/north");
+    expect(screen.queryByRole("tab", { name: "DNS access" })).toBeNull();
   });
 
   it("reports the edge's activation after reopening its controller tab", async () => {

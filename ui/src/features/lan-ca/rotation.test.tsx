@@ -218,8 +218,8 @@ describe("a draft and the root it was edited against", () => {
     expect(within(zones.parentElement!).getByText("lan.example")).toBeInTheDocument();
     expect(within(zones.parentElement!).queryByText("x.example")).toBeNull();
     expect(screen.queryByRole("button", { name: "Undo" })).toBeNull();
-    await user.click(screen.getByRole("link", { name: "Edges" }));
-    await waitFor(() => expect(router.state.location.pathname).toBe("/edges"), T);
+    await user.click(screen.getByRole("link", { name: "UniFi Devices" }));
+    await waitFor(() => expect(router.state.location.pathname).toBe("/unifi-devices"), T);
     expect(screen.queryByRole("alertdialog")).toBeNull();
   });
 
