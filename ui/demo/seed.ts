@@ -311,16 +311,17 @@ export function seed(fixtures: Fixtures, now = Date.now(), consoleIcon?: string)
 
   const temporary_allows = { ...profileT.temporary_allows, self_service: true };
   const profiles = [
-    profile(profileT, { id: "default", temporary_allows: { ...temporary_allows, ips: true }, name: "Default", block: ["block-common"], allow: ["allow-common"], trial_bundles: ["block-social-trial"], forward_zones: ["home-lan"] }),
+    profile(profileT, { id: "default", colour: "teal", temporary_allows: { ...temporary_allows, ips: true }, name: "Default", block: ["block-common"], allow: ["allow-common"], trial_bundles: ["block-social-trial"], forward_zones: ["home-lan"] }),
     profile(profileT, {
       id: "kids",
       name: "Kids",
+      colour: "orange",
       block: ["block-common", "block-kids"],
       allow: ["allow-common"],
       trial_bundles: [],
       temporary_allows,
     }),
-    profile(profileT, { id: "guests", name: "Guests", block: ["block-common"], allow: [], trial_bundles: [], query_log: "blocked_and_problems" }),
+    profile(profileT, { id: "guests", name: "Guests", colour: "indigo", block: ["block-common"], allow: [], trial_bundles: [], query_log: "blocked_and_problems" }),
   ];
 
   const feeds = [

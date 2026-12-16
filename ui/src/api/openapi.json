@@ -15077,6 +15077,20 @@
           }
         ]
       },
+      "ProfileColour": {
+        "description": "The colour a profile is shown in wherever it is named. None is a colour a state is shown in\n(green, amber, red, blue, purple), so a profile never reads as working or failed.",
+        "enum": [
+          "teal",
+          "indigo",
+          "orange",
+          "pink",
+          "olive",
+          "cyan",
+          "magenta",
+          "brown"
+        ],
+        "type": "string"
+      },
       "ProfileDef": {
         "description": "A profile: the edge's fields plus core-only ones.",
         "properties": {
@@ -15115,6 +15129,11 @@
             "default": {
               "enabled": false
             }
+          },
+          "colour": {
+            "$ref": "#/components/schemas/ProfileColour",
+            "default": "teal",
+            "description": "What it is shown in on every page. Nothing but the UI reads it."
           },
           "firewall": {
             "$ref": "#/components/schemas/ProfileFirewall",

@@ -8,7 +8,7 @@ const without = (v: unknown, keys: string[]) => Object.fromEntries(Object.entrie
 
 describe("core's profiles and edges for the tests (#71)", () => {
   it("inherit the defaults core's document states", () => {
-    const profile = without(schemaDefault("ProfileDef"), ["id", "name", "system", "allow", "block", "upstream_group", "forward_zones", "lookup_providers", "trial_bundles"]);
+    const profile = without(schemaDefault("ProfileDef"), ["id", "name", "colour", "system", "allow", "block", "upstream_group", "forward_zones", "lookup_providers", "trial_bundles"]);
     // Core leaves out a blocked reply's addresses where there are none; the document states them null.
     profile.block_response = without(profile.block_response, ["ipv4", "ipv6"]);
     expect(profileIntentView({ id: "p" }).inherited).toEqual(profile);

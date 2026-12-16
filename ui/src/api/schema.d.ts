@@ -6769,6 +6769,12 @@ export type PrivateReverse = 'nxdomain' | 'upstream';
 export type ProblemCode = 'bind_not_permitted' | 'interface_missing' | 'address_missing' | 'bind_conflict';
 
 /**
+ * The colour a profile is shown in wherever it is named. None is a colour a state is shown in
+ * (green, amber, red, blue, purple), so a profile never reads as working or failed.
+ */
+export type ProfileColour = 'teal' | 'indigo' | 'orange' | 'pink' | 'olive' | 'cyan' | 'magenta' | 'brown';
+
+/**
  * A profile: the edge's fields plus core-only ones.
  */
 export type ProfileDef = {
@@ -6787,6 +6793,10 @@ export type ProfileDef = {
     block?: Array<string>;
     block_response?: BlockResponse;
     browser_list?: BrowserList;
+    /**
+     * What it is shown in on every page. Nothing but the UI reads it.
+     */
+    colour?: ProfileColour;
     firewall?: ProfileFirewall;
     forward_zones?: Array<string>;
     /**
@@ -19649,6 +19659,7 @@ export interface components {
     Previous: Previous;
     PrivateReverse: PrivateReverse;
     ProblemCode: ProblemCode;
+    ProfileColour: ProfileColour;
     ProfileDef: ProfileDef;
     ProfileDefPage: ProfileDefPage;
     ProfileDraft: ProfileDraft;

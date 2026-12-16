@@ -12,12 +12,12 @@ import { ConfirmImpact } from "@/components/patterns/impact";
 import { OutcomeNote, useOutcome } from "@/components/patterns/outcome";
 import { Explain, PageHeader, Panel } from "@/components/patterns/page";
 import { PairBadge, PairBadges } from "@/components/patterns/pair-badge";
-import { QueryView } from "@/components/patterns/states";
+import { LoadingState, QueryView } from "@/components/patterns/states";
 import { StatusBadge } from "@/components/patterns/status";
 import { ObjectTabs, tabPanelProps, useTab } from "@/components/patterns/tabs";
 import { SafeText } from "@/components/patterns/text";
 import { Button } from "@/components/ui/button";
-import { useDeleteEntity, useEntity } from "@/api/queries";
+import { useDeleteEntity, useEntities, useEntity } from "@/api/queries";
 import type { ProfileDef, ResolvedView } from "@/api/types";
 import { endFollow, followEffects } from "@/features/rollout/follow";
 import { InheritsPanel } from "@/features/lists/live";
@@ -25,7 +25,7 @@ import { ConfigRollout, followConfigChange, useEdgeStatuses } from "@/features/r
 import { profileFollowKey, useProfileCopySource, useProfileResolved } from "./data";
 import { ProfileHistory } from "./history";
 import { deletionConsumers, ProfileImpact } from "./impact";
-import { FIELDS, copyOf, fieldOf, overridesOf } from "./model";
+import { FIELDS, copyOf, fieldOf, nextColour, overridesOf } from "./model";
 import { ProfileOverview } from "./overview";
 import { useProfileForm, type ProfileFormApi } from "./profile-form";
 import { PROFILES_FOLLOW } from "./profiles-page";
@@ -226,9 +226,20 @@ export function ProfilePage() {
   );
 }
 
-function NewProfileForm({ initial, initialOverrides }: Readonly<{ initial?: Partial<ProfileDef>; initialOverrides?: string[] }>) {
+type NewProfile = Readonly<{ initial?: Partial<ProfileDef>; initialOverrides?: string[] }>;
+
+/** The form of a new profile, once the others are read: it starts with a colour none of them has. */
+function NewProfileForm(start: NewProfile) {
+  const profiles = useEntities("profiles");
+  return profiles.isPending ? <LoadingState rows={6} /> : <NewProfileEditor {...start} others={profiles.data ?? []} />;
+}
+
+function NewProfileEditor({ initial, initialOverrides, others }: NewProfile & Readonly<{ others: ProfileDef[] }>) {
   const navigate = useNavigate();
-  const api = useProfileForm({ initial, initialOverrides, onSaved: (id) => void navigate({ to: "/profiles/$profileId", params: { profileId: id } }) });
+  // Chosen once: a profile made elsewhere meanwhile does not change the form under the reader.
+  const [colour] = React.useState(() => nextColour(others));
+  const start = React.useMemo(() => ({ ...initial, colour }), [initial, colour]);
+  const api = useProfileForm({ initial: start, initialOverrides, onSaved: (id) => void navigate({ to: "/profiles/$profileId", params: { profileId: id } }) });
   return (
     <div className="space-y-4" onClickCapture={api.onProblemLink}>
       <FormShell form={api.form} label="New profile" labels={api.labels} unshown={api.unshown} saveLabel="Create profile" savingLabel="Creating…" guard={api.guard}>
