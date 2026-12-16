@@ -38,7 +38,7 @@ function Setting({
   help: React.ReactNode;
   /** The value in words: under the control, or in its place when Picket manages the setting. */
   effective?: React.ReactNode;
-  details?: readonly React.ReactNode[];
+  details?: readonly string[];
   children: (control: ControlProps) => React.ReactNode;
 }) {
   const provenance = api.prov(path);

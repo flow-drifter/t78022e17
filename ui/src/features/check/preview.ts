@@ -314,8 +314,8 @@ export function previewFromLists(input: PreviewInput, lookups: LookupScope[] = [
     decision.kind === "none"
       ? "Explain reads at most 200,000 pattern rules of a bundle: for a larger bundle “no rule” is not guaranteed."
       : "Explain reads at most 200,000 pattern rules of a bundle: in a larger bundle, a rule it did not read can change this.",
+    "A rule limited to certain clients does not match in this check. Preview a query on a device's page counts them for that device.",
   );
-  could.push("A rule limited to certain clients does not match in this check. Preview a query on a device's page counts them for that device.");
 
   // Explain reads current feed content; an edge matches the version it has applied, and skips a bundle it does not hold.
   const stale = steps.filter((s) => s.built === "differs" || s.built === "not_built").map((s) => s.id);

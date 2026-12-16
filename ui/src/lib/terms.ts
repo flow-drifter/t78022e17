@@ -92,11 +92,6 @@ export const LOOKUP_TIMING = {
   after_answer: { label: "After answering", help: "Core asks after the device got its answer, whether or not the query log keeps the query. It can raise an alert but not block.", mode: "observing" },
 } satisfies Terms;
 
-/**
- * Which of a profile's queries core keeps as records (`ProfileDef.query_log`): what the query log and everything
- * that reads it can see. Checks get the queries they need under every choice: lookups (decision record 0042) and
- * the check of each rule update, which takes every query served during the update (decision record 0043).
- */
 /** What core gets and keeps of a profile's queries that its log does not keep, under either choice that leaves some out. */
 const UNLOGGED = [
   "For lookups, the edge sends core the name, type and profile of each query they need, never the device. Core asks the lookup providers about the names in their scope and keeps only what the checks need: the names, their verdicts and, per name, profile and edge, how many answers there were and when they were first and last seen.",
@@ -105,6 +100,11 @@ const UNLOGGED = [
   "An alert that check raises keeps copies of the records it concerns until the alert is deleted.",
 ];
 
+/**
+ * Which of a profile's queries core keeps as records (`ProfileDef.query_log`): what the query log and everything
+ * that reads it can see. Checks get the queries they need under every choice: lookups (decision record 0042) and
+ * the check of each rule update, which takes every query served during the update (decision record 0043).
+ */
 export const QUERY_LOG: Terms = {
   all: {
     label: "All queries",

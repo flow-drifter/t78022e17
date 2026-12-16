@@ -131,7 +131,7 @@ export function SettingField({
   /** The value in effect, in words, when the control alone does not show it (or there is none). */
   effective?: React.ReactNode;
   /** What else the value in effect means, under Details. */
-  details?: readonly React.ReactNode[];
+  details?: readonly string[];
   className?: string;
   required?: boolean;
   /** The object stores its defaults as a copy: the value does not follow a later default. */
