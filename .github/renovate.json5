@@ -41,7 +41,7 @@
     },
     {
       customType: "regex",
-      managerFilePatterns: ["scripts/ci-versions.env"],
+      managerFilePatterns: ["scripts/ci-versions.env", "scripts/renovate-image.env"],
       matchStrings: ["_IMAGE=(?<depName>[^:\\s]+):(?<currentValue>[^@\\s]+)@(?<currentDigest>sha256:[a-f0-9]{64})"],
       datasourceTemplate: "docker",
     },

@@ -93,8 +93,8 @@ its workflow changes. GitHub gives a fork PR a read-only token and no secrets ei
 Actions are pinned to commit SHAs, checkout does not retain Git credentials, and Dependabot
 maintains those pins. Tool binaries (cargo-deny, cargo-zigbuild, cargo-nextest, cargo-llvm-cov,
 typos, zizmor) are downloaded at pinned versions and checked against pinned SHA-256 sums
-(`scripts/install-ci-tool.sh`). `scripts/ci-versions.env` pins Zig, cargo-deb and the container
-images CI runs.
+(`scripts/install-ci-tool.sh`). `scripts/ci-versions.env` pins Zig, cargo-deb and the browser
+tests' image, and `scripts/renovate-image.env` pins Renovate's.
 
 ## SonarQube Cloud SARIF sync
 
@@ -151,8 +151,9 @@ two never open a pull request for the same version:
 
 - The tools in `scripts/install-ci-tool.sh`, with their SHA-256 sums. cargo-deny is updated by hand,
   because Renovate 45 gets its sum wrong. The daily dependency health check reports new versions.
-- Zig, cargo-deb and Renovate's own image in `scripts/ci-versions.env`.
-- Playwright's image there, always together with `@playwright/test` and `playwright-core`.
+- Zig and cargo-deb in `scripts/ci-versions.env`, and Renovate's own image in
+  `scripts/renovate-image.env`.
+- Playwright's image in `scripts/ci-versions.env`, always together with `@playwright/test` and `playwright-core`.
   `browser-extension/test/ci.test.ts` rejects a mismatch. A security update of those two packages
   still comes from Dependabot, and then needs the image changed in the same PR.
 
