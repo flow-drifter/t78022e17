@@ -8,6 +8,8 @@ use std::process::Command;
 
 use anyhow::{Context, Result, bail};
 
+use crate::check::remove_public_status_file;
+use crate::config::DEFAULT_PUBLIC_STATUS_FILE;
 use crate::files::remove_managed_files;
 use crate::iptables::{ensure_safe_to_remove_nat, remove_rules};
 
@@ -374,6 +376,10 @@ pub fn run_uninstall(
                 status_path.display()
             )),
         }
+    }
+
+    if let Err(err) = remove_public_status_file(Path::new(DEFAULT_PUBLIC_STATUS_FILE)) {
+        errors.push(format!("{err:#}"));
     }
 
     if let Err(err) = remove_rules(blackhole_ipv4, force) {

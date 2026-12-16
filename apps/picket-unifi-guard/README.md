@@ -81,6 +81,23 @@ UniFi's `Gateway IPs` group in sync on DHCP WAN IP or VLAN changes without polli
      then falling back to `_96.png` / `_64.png`, and covering the `/network/<site>/undefined/...`
      fallback bug). Set `"console_csp": { "report_only": true }` to audit blocks in DevTools first,
      or `"console_csp": { "enabled": false }` to disable.
+   - **Local Console Status Badge (`console_badge`):** writes an add-only nginx snippet at
+     `/data/unifi-core/config/http/shared-runnable-picket-ui.conf` (when nginx is compiled with
+     `http_sub_module`) and a self-contained Shadow DOM script at
+     `/data/picket-unifi-guard/console-badge.js`. Using server-level `sub_filter '</body></html>'`
+     (no hardcoded portal paths, failing open on future UniFi HTML changes), it surfaces live
+     Picket Guard (and Picket Edge, when installed) status on both `/login` and authenticated
+     console pages:
+     - Unauthenticated `/picket-guard/public.json` (`/run/picket-unifi-guard/public-status.json`)
+       exposes only coarse state (`status`, `mode`, timestamps, and whether `picket-edge` is
+       installed/active) — never failure details, versions, or URLs.
+     - Authenticated `/picket-guard/status.json` (emitted when `/usr/share/unifi-core/http/auth.conf`
+       and `check.status_file` exist) serves the full health report behind UniFi OS auth for the
+       top-right status popover, including an optional `Open Picket` link when
+       `console_badge.picket_ui_url` is set.
+     - When `console_badge.hide_remote_access_notice` is `true` (default), a CSS rule hides the
+       `unifi.ui.com` remote-access promotional box on `/login` while leaving ISP outage notices
+       untouched. Set `"console_badge": { "enabled": false }` to disable.
    - **UniFi Core Loopback UI DB (`uidb_loopback`):** when gateway egress is blocked, `unifi-core`
      retries `https://static.ui.com/fingerprint/ui/public.json` roughly every 10.5 seconds because
      its error handler resets the 1-hour throttle window. `uidb_loopback` serves a local mirror
@@ -97,8 +114,9 @@ UniFi's `Gateway IPs` group in sync on DHCP WAN IP or VLAN changes without polli
    - **UniFi Core `pre-start` recovery:** because `unifi-core.service`'s `hooks/pre-start` wipes
      `/data/unifi-core/config/http/*` on every start/reboot, `install` adds
      `/etc/systemd/system/unifi-core.service.d/picket-unifi-guard-files.conf` with
-     `ExecStartPre=+-... apply-files --http-only --no-reload` so both nginx snippets
-     (`shared-runnable-picket-csp.conf` and `site-picket-uidb.conf`) are recreated immediately
+     `ExecStartPre=+-... apply-files --http-only --no-reload` so the managed nginx snippets
+     (`shared-runnable-picket-csp.conf`, `shared-runnable-picket-ui.conf`, and
+     `site-picket-uidb.conf`) and console badge script are recreated immediately
      after the wipe and picked up on `unifi-core`'s first `nginx -s reload`. The `+-` prefix
      ensures a config error never prevents `unifi-core.service` from booting.
    - **Blocked-egress log-loop filters (`log_filters`):**

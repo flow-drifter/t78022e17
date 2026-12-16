@@ -14,6 +14,8 @@ pub const DEFAULT_INSTALL_DIR: &str = "/data/picket-unifi-guard";
 pub const DEFAULT_CONFIG_PATH: &str = "/data/picket-unifi-guard/egress.json";
 pub const DEFAULT_API_KEY_FILE: &str = "/data/picket-unifi-guard/unifi-api-key";
 pub const DEFAULT_STATUS_FILE: &str = "/run/picket-health/picket-unifi-guard.json";
+pub const DEFAULT_PUBLIC_STATUS_FILE: &str = "/run/picket-unifi-guard/public-status.json";
+pub const DEFAULT_CONSOLE_BADGE_JS_PATH: &str = "/data/picket-unifi-guard/console-badge.js";
 pub const DEFAULT_SYSTEMD_DIR: &str = "/etc/systemd/system";
 pub const DEFAULT_UIDB_LOOPBACK_PORT: u16 = 11440;
 pub const DEFAULT_UIDB_SOURCE_PATH: &str = "/data/picket-unifi-guard/uidb.json";
@@ -24,6 +26,8 @@ pub const MAX_UNIFI_NAME_LEN: usize = 32;
 pub const MAX_UNIFI_RULE_PREFIX_LEN: usize = 16;
 const MAX_CONSOLE_CSP_LEN: usize = 2048;
 const MAX_UIDB_SOURCE_PATH_LEN: usize = 512;
+const MAX_STATUS_FILE_PATH_LEN: usize = 512;
+const MAX_PICKET_UI_URL_LEN: usize = 256;
 const MIN_UNPRIVILEGED_PORT: u16 = 1024;
 const PASSWD_MAX_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_UNIFI_NTP_SERVERS: usize = 4;
@@ -131,6 +135,13 @@ pub struct ConsoleCspConfig {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ConsoleBadgeConfig {
+    pub enabled: bool,
+    pub hide_remote_access_notice: bool,
+    pub picket_ui_url: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct UidbLoopbackConfig {
     pub enabled: bool,
     pub listen_port: u16,
@@ -160,6 +171,7 @@ pub struct GuardConfig {
     pub unifi: UnifiConfig,
     pub backstop: BackstopConfig,
     pub console_csp: ConsoleCspConfig,
+    pub console_badge: ConsoleBadgeConfig,
     pub uidb_loopback: UidbLoopbackConfig,
     pub log_filters: LogFiltersConfig,
     pub check: CheckConfig,
@@ -234,6 +246,8 @@ struct RawConfig {
     #[serde(default)]
     console_csp: RawConsoleCspConfig,
     #[serde(default)]
+    console_badge: RawConsoleBadgeConfig,
+    #[serde(default)]
     uidb_loopback: RawUidbLoopbackConfig,
     #[serde(default)]
     log_filters: RawLogFiltersConfig,
@@ -297,6 +311,14 @@ struct RawConsoleCspConfig {
     enabled: Option<bool>,
     report_only: Option<bool>,
     policy: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawConsoleBadgeConfig {
+    enabled: Option<bool>,
+    hide_remote_access_notice: Option<bool>,
+    picket_ui_url: Option<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -805,6 +827,88 @@ fn parse_console_csp_config(raw: RawConsoleCspConfig) -> Result<ConsoleCspConfig
     })
 }
 
+fn validate_picket_ui_url(raw: &str) -> Result<Option<String>> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if trimmed.len() > MAX_PICKET_UI_URL_LEN {
+        bail!("console_badge.picket_ui_url exceeds max length ({MAX_PICKET_UI_URL_LEN} bytes)");
+    }
+    if !trimmed
+        .bytes()
+        .all(|b| (0x21..=0x7E).contains(&b) && !matches!(b, b'"' | b'\'' | b'\\' | b'<' | b'>'))
+    {
+        bail!("console_badge.picket_ui_url contains disallowed characters: {trimmed:?}");
+    }
+    let rest = trimmed
+        .strip_prefix("https://")
+        .or_else(|| trimmed.strip_prefix("http://"))
+        .ok_or_else(|| {
+            anyhow::anyhow!("console_badge.picket_ui_url must start with https:// or http://: {trimmed:?}")
+        })?;
+    let host_port = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if host_port.is_empty() || host_port.starts_with(':') {
+        bail!("console_badge.picket_ui_url must include a host: {trimmed:?}");
+    }
+    Ok(Some(trimmed.to_string()))
+}
+
+fn parse_console_badge_config(raw: RawConsoleBadgeConfig) -> Result<ConsoleBadgeConfig> {
+    let enabled = raw.enabled.unwrap_or(true);
+    let hide_remote_access_notice = raw.hide_remote_access_notice.unwrap_or(true);
+    let picket_ui_url = match raw.picket_ui_url {
+        Some(text) => validate_picket_ui_url(&text)?,
+        None => None,
+    };
+    Ok(ConsoleBadgeConfig {
+        enabled,
+        hide_remote_access_notice,
+        picket_ui_url,
+    })
+}
+
+fn validate_status_file_path(raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    if trimmed.len() > MAX_STATUS_FILE_PATH_LEN {
+        bail!("check.status_file exceeds max length ({MAX_STATUS_FILE_PATH_LEN} bytes)");
+    }
+    if trimmed.ends_with('/') {
+        bail!("check.status_file must be a file path, not a directory: {trimmed:?}");
+    }
+    if !trimmed
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'.' | b'_' | b'-' | b'+'))
+    {
+        bail!(
+            "check.status_file contains disallowed characters (only ASCII letters, digits, '/', '.', '_', '-', '+' are permitted): {trimmed:?}"
+        );
+    }
+    let path = Path::new(trimmed);
+    if !path.is_absolute() {
+        bail!("check.status_file must be an absolute path: {trimmed:?}");
+    }
+    let mut normalized = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                bail!("check.status_file must not contain '..': {trimmed:?}");
+            }
+            other => normalized.push(other),
+        }
+    }
+    let normalized_str = normalized
+        .to_str()
+        .with_context(|| format!("invalid check.status_file: {trimmed:?}"))?;
+    if normalized_str == DEFAULT_PUBLIC_STATUS_FILE {
+        bail!(
+            "check.status_file must not be the reserved public console status path ({DEFAULT_PUBLIC_STATUS_FILE})"
+        );
+    }
+    Ok(normalized_str.to_string())
+}
+
 fn validate_uidb_source_path(raw: &str) -> Result<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.len() > MAX_UIDB_SOURCE_PATH_LEN {
@@ -897,11 +1001,7 @@ fn parse_check_config(raw: RawCheckConfig) -> Result<CheckConfig> {
     let status_file = if raw_status_file.trim().is_empty() {
         None
     } else {
-        let trimmed = raw_status_file.trim();
-        if !Path::new(trimmed).is_absolute() {
-            bail!("check.status_file must be an absolute path: {trimmed:?}");
-        }
-        Some(trimmed.to_string())
+        Some(validate_status_file_path(&raw_status_file)?)
     };
     Ok(CheckConfig {
         probe_user,
@@ -923,6 +1023,7 @@ pub fn parse_config_str(json_text: &str) -> Result<GuardConfig> {
     let unifi = parse_unifi_config(raw.unifi)?;
     let backstop = parse_backstop_config(raw.backstop, unifi.ntp_servers.len())?;
     let console_csp = parse_console_csp_config(raw.console_csp)?;
+    let console_badge = parse_console_badge_config(raw.console_badge)?;
     let uidb_loopback = parse_uidb_loopback_config(raw.uidb_loopback)?;
     let log_filters = parse_log_filters_config(raw.log_filters);
     let check = parse_check_config(raw.check)?;
@@ -934,6 +1035,7 @@ pub fn parse_config_str(json_text: &str) -> Result<GuardConfig> {
         unifi,
         backstop,
         console_csp,
+        console_badge,
         uidb_loopback,
         log_filters,
         check,
@@ -1064,6 +1166,9 @@ mod tests {
         assert!(cfg.console_csp.enabled);
         assert!(!cfg.console_csp.report_only);
         assert_eq!(cfg.console_csp.policy, DEFAULT_CONSOLE_CSP);
+        assert!(cfg.console_badge.enabled);
+        assert!(cfg.console_badge.hide_remote_access_notice);
+        assert_eq!(cfg.console_badge.picket_ui_url, None);
         assert!(cfg.uidb_loopback.enabled);
         assert_eq!(cfg.uidb_loopback.listen_port, DEFAULT_UIDB_LOOPBACK_PORT);
         assert_eq!(cfg.uidb_loopback.source_path, DEFAULT_UIDB_SOURCE_PATH);
@@ -1148,7 +1253,40 @@ mod tests {
         assert!(parse_config_str(r#"{"backstop":{"gateway_ips":["127.0.0.1"]}}"#).is_err());
         assert!(parse_config_str(r#"{"backstop":{"gateway_ips":["198.51.100.1"]}}"#).is_ok());
         assert!(parse_config_str(r#"{"check":{"status_file":"relative/status.json"}}"#).is_err());
+        assert!(parse_config_str(r#"{"check":{"status_file":"/run/../etc/passwd"}}"#).is_err());
+        assert!(parse_config_str(r#"{"check":{"status_file":"/run/status.json; return 200;"}}"#).is_err());
         assert!(parse_config_str(r#"{"check":{"status_file":""}}"#).is_ok());
+        let folded =
+            parse_config_str(r#"{"check":{"status_file":"/run/./picket-health//guard.json"}}"#).unwrap();
+        assert_eq!(
+            folded.check.status_file.as_deref(),
+            Some("/run/picket-health/guard.json")
+        );
+        assert!(
+            parse_config_str(r#"{"check":{"status_file":"/run/picket-unifi-guard/public-status.json"}}"#)
+                .is_err()
+        );
+        assert!(
+            parse_config_str(r#"{"check":{"status_file":"/run/picket-unifi-guard/./public-status.json"}}"#)
+                .is_err()
+        );
+        assert!(
+            parse_config_str(r#"{"check":{"status_file":"/run/picket-unifi-guard/status.json"}}"#).is_ok()
+        );
+        assert!(parse_config_str(r#"{"console_badge":{"enabled":false}}"#).is_ok());
+        assert!(
+            parse_config_str(
+                r#"{"console_badge":{"hide_remote_access_notice":false,"picket_ui_url":"https://picket.example.test"}}"#
+            )
+            .is_ok()
+        );
+        assert!(parse_config_str(r#"{"console_badge":{"picket_ui_url":""}}"#).is_ok());
+        assert!(parse_config_str(r#"{"console_badge":{"picket_ui_url":"javascript:alert(1)"}}"#).is_err());
+        assert!(parse_config_str(r#"{"console_badge":{"picket_ui_url":"https://"}}"#).is_err());
+        assert!(parse_config_str(r#"{"console_badge":{"picket_ui_url":"https://a b"}}"#).is_err());
+        assert!(
+            parse_config_str(r#"{"console_badge":{"picket_ui_url":"https://picket.test/\"x"}}"#).is_err()
+        );
         assert!(parse_config_str(r#"{"console_csp":{"enabled":false}}"#).is_ok());
         assert!(parse_config_str(r#"{"console_csp":{"report_only":true}}"#).is_ok());
         assert!(parse_config_str(r#"{"console_csp":{"policy":"default-src 'self';"}}"#).is_ok());

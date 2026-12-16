@@ -31,6 +31,11 @@
     "enabled": true,
     "report_only": false
   },
+  "console_badge": {
+    "enabled": true,
+    "hide_remote_access_notice": true,
+    "picket_ui_url": null
+  },
   "uidb_loopback": {
     "enabled": true,
     "listen_port": 11440,
