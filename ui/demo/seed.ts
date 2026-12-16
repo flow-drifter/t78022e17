@@ -309,9 +309,9 @@ export function seed(fixtures: Fixtures, now = Date.now(), consoleIcon?: string)
     edge(edgeT, "e-cabin", "Cabin", false, now - 3 * HOUR - 12 * MIN, { unifi: {}, firewall: { ack_wait_ms: 20 } }),
   ];
 
-  const temporary_allows = { ...profileT.temporary_allows, self_service: true, ips: true };
+  const temporary_allows = { ...profileT.temporary_allows, self_service: true };
   const profiles = [
-    profile(profileT, { id: "default", temporary_allows, name: "Default", block: ["block-common"], allow: ["allow-common"], trial_bundles: ["block-social-trial"], forward_zones: ["home-lan"] }),
+    profile(profileT, { id: "default", temporary_allows: { ...temporary_allows, ips: true }, name: "Default", block: ["block-common"], allow: ["allow-common"], trial_bundles: ["block-social-trial"], forward_zones: ["home-lan"] }),
     profile(profileT, {
       id: "kids",
       name: "Kids",
