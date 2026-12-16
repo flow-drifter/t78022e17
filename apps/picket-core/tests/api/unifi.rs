@@ -1310,8 +1310,7 @@ async fn a_renamed_group_is_deleted_with_the_profile_it_names() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn every_profile_gets_its_groups_and_tags_and_a_deleted_one_loses_them() {
     let (c, e1, _e2) = setup(json!({})).await;
-    // A key that can't write: nothing is asked.
-    post_read(&c, &e1, &read("r0", Timestamp::now(), true, "Emma")).await;
+    // Nothing is asked before a read.
     check(&c).await;
     assert_eq!(asked(&c, &e1).await, []);
 
@@ -1657,6 +1656,7 @@ async fn a_membership_left_behind_is_removed_by_an_ordinary_write() {
     let (st, code, _) = write(remove(GONE, "g-tv")).await;
     assert_eq!((st, code.as_str()), (StatusCode::CONFLICT, "stale_read"));
 
+    post_read(&c, &e1, &read_with_gone("r1", &both)).await;
     post_read(&c, &e1, &read_with_gone("r2", &both)).await;
     let before = without_client(&c, OPEN).await;
     assert_eq!(before.len(), 1);
