@@ -5373,6 +5373,8 @@ async fn a_moved_listener_closes_its_old_port_and_is_probed_at_once() {
         t.firewall.seed_wait = Duration::from_millis(50);
         // Only a new target sends a heartbeat within this test.
         t.session.heartbeat = Duration::from_secs(60);
+        // The watchdog's query to a port that closes meanwhile holds up the probe until it times out.
+        t.dns.watchdog_every = Duration::from_secs(60);
     })
     .await;
     let listeners = &env.edge().dns.listeners;
