@@ -49,7 +49,7 @@ interface Choice {
 
 /** The objects that have the setting, read when one is to be chosen. */
 function useChoices({ holder, fits }: FoundSetting & { holder: Holder }) {
-  const edges = useEdges();
+  const edges = useEdges(undefined, holder.entity === "edges");
   const entities = useEntities(holder.entity === "edges" ? "profiles" : holder.entity, { enabled: holder.entity !== "edges" });
   const q = holder.entity === "edges" ? edges : entities;
   const list: { id?: string; name?: string; zone?: string }[] | undefined = q.data;
