@@ -72,7 +72,7 @@
 
     const host = document.createElement("div");
     host.id = "picket-guard-ui-host";
-    host.style.cssText = "position:fixed;inset:0;pointer-events:none;z-index:100;";
+    host.style.cssText = "position:fixed;inset:0;pointer-events:none;z-index:99999;";
     const shadow = host.attachShadow({ mode: "open" });
 
     const style = document.createElement("style");
