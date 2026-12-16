@@ -400,10 +400,11 @@ sign_in "https://127.0.0.1:8443" "{pw_file}"
             "egress.example.json",
             "README.md",
             "systemd/picket-unifi-guard.service",
+            "systemd/picket-unifi-guard-files.service",
             "systemd/picket-unifi-guard-check.service",
             "systemd/picket-unifi-guard-check.timer",
             "systemd/picket-unifi-guard-watch.service",
-            "systemd/unifi-core.service.d/picket-unifi-guard-csp.conf",
+            "systemd/unifi-core.service.d/picket-unifi-guard-files.conf",
         ):
             asset = unpacked_dir / rel_path
             self.assertTrue(asset.is_file(), f"missing {rel_path}")

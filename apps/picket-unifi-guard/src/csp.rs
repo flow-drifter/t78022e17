@@ -13,6 +13,7 @@ pub const DEFAULT_UNIFI_HTTP_CONFIG_DIR: &str = "/data/unifi-core/config/http";
 pub const DEFAULT_UNIFI_VENDOR_HTTP_DIR: &str = "/usr/share/unifi-core/http";
 pub const DEFAULT_UNIFI_NETWORK_IMAGES_DIR: &str = "/usr/lib/unifi/webapps/ROOT/app-unifi/react/images";
 pub const CSP_CONFIG_FILENAME: &str = "shared-runnable-picket-csp.conf";
+pub const MANAGED_HEADER: &str = "# Managed by picket-unifi-guard; do not edit manually.";
 const REQUIRED_VENDOR_HTTP_INCLUDES: [&str; 3] = ["cors.conf", "security.conf", "auth.conf"];
 const CONSOLE_CSP_TEMPLATE: &str = include_str!("../nginx/console-csp.conf");
 const NETWORK_ICON_FALLBACK_TEMPLATE: &str = include_str!("../nginx/network-icon-fallback.conf");
@@ -40,15 +41,6 @@ frame-src 'self' blob:; \
 object-src 'none';";
 
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum CspApplyOutcome {
-    DryRun,
-    Unchanged,
-    Written,
-    Removed,
-    SkippedNginxNotRunning,
-}
 
 pub trait NginxControl {
     fn is_running(&self) -> bool;
@@ -215,7 +207,7 @@ fn nginx_pid_is_alive(pid_path: &Path) -> bool {
     pid > 0 && fs::symlink_metadata(format!("/proc/{pid}")).is_ok()
 }
 
-fn read_existing_file(path: &Path) -> Result<Option<String>> {
+pub(crate) fn read_existing_file(path: &Path) -> Result<Option<String>> {
     match fs::read_to_string(path) {
         Ok(text) => Ok(Some(text)),
         Err(err) if err.kind() == ErrorKind::NotFound => Ok(None),
@@ -223,22 +215,22 @@ fn read_existing_file(path: &Path) -> Result<Option<String>> {
     }
 }
 
-fn atomic_write_0644(path: &Path, content: &str) -> Result<()> {
+pub(crate) fn atomic_write_bytes_0644(path: &Path, content: &[u8]) -> Result<()> {
     let parent = path
         .parent()
         .with_context(|| format!("path has no parent directory: {}", path.display()))?;
-    // Hidden temp filename that does NOT end in `.conf`, so nginx's `shared-runnable-*.conf`
-    // glob never picks it up mid-write.
+    // Hidden temp filename that does NOT end in `.conf` or `.yaml`, so nginx, systemd,
+    // syslog-ng, and node-config globs never pick it up mid-write.
     let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp = parent.join(format!(".picket-csp.tmp.{}.{seq}", std::process::id()));
+    let tmp = parent.join(format!(".picket-managed.tmp.{}.{seq}", std::process::id()));
     let mut file = fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .open(&tmp)
-        .with_context(|| format!("cannot create temp CSP file {}", tmp.display()))?;
+        .with_context(|| format!("cannot create temp file {}", tmp.display()))?;
     if let Err(err) = file
-        .set_permissions(fs::Permissions::from_mode(0o644)) // NOSONAR: nginx config snippet must be readable by nginx/unifi-core
-        .and_then(|()| file.write_all(content.as_bytes()))
+        .set_permissions(fs::Permissions::from_mode(0o644)) // NOSONAR: managed host integration files must be readable by nginx/unifi-core/systemd/syslog-ng
+        .and_then(|()| file.write_all(content))
         .and_then(|()| file.sync_all())
     {
         drop(file);
@@ -253,12 +245,16 @@ fn atomic_write_0644(path: &Path, content: &str) -> Result<()> {
     Ok(())
 }
 
-fn rollback_csp_file(path: &Path, prev: Option<&str>) {
+pub(crate) fn atomic_write_0644(path: &Path, content: &str) -> Result<()> {
+    atomic_write_bytes_0644(path, content.as_bytes())
+}
+
+pub(crate) fn rollback_file(path: &Path, prev: Option<&str>, label: &str) {
     match prev {
         Some(old) => {
             if let Err(err) = atomic_write_0644(path, old) {
                 eprintln!(
-                    "WARNING: failed restoring previous CSP config {}: {err:#}",
+                    "WARNING: failed restoring previous {label} {}: {err:#}",
                     path.display()
                 );
             }
@@ -268,7 +264,7 @@ fn rollback_csp_file(path: &Path, prev: Option<&str>) {
                 && err.kind() != ErrorKind::NotFound
             {
                 eprintln!(
-                    "WARNING: failed removing rolled-back CSP config {}: {err}",
+                    "WARNING: failed removing rolled-back {label} {}: {err}",
                     path.display()
                 );
             }
@@ -276,259 +272,9 @@ fn rollback_csp_file(path: &Path, prev: Option<&str>) {
     }
 }
 
-pub fn apply_console_csp_with(
-    cfg: &ConsoleCspConfig,
-    paths: CspPaths<'_>,
-    nginx: &dyn NginxControl,
-    dry_run: bool,
-    reload: bool,
-) -> Result<CspApplyOutcome> {
-    let target = csp_config_path(paths.http_config_dir);
-
-    if dry_run {
-        if cfg.enabled {
-            println!(
-                "=== Console CSP nginx snippet ({}) ===\n{}",
-                target.display(),
-                render_csp_nginx_conf(cfg, paths).trim_end()
-            );
-        } else {
-            println!("=== Console CSP disabled (would remove {}) ===", target.display());
-        }
-        return Ok(CspApplyOutcome::DryRun);
-    }
-
-    if !cfg.enabled {
-        let prev = read_existing_file(&target)?;
-        let Some(old_text) = prev else {
-            return Ok(CspApplyOutcome::Unchanged);
-        };
-        fs::remove_file(&target)
-            .with_context(|| format!("failed removing console CSP config {}", target.display()))?;
-        if reload && nginx.is_running() {
-            if let Err(err) = nginx.test_config() {
-                rollback_csp_file(&target, Some(&old_text));
-                return Err(
-                    err.context("nginx rejected config after removing console CSP; restored prior file")
-                );
-            }
-            if let Err(err) = nginx.reload() {
-                rollback_csp_file(&target, Some(&old_text));
-                return Err(
-                    err.context("nginx reload failed after removing console CSP; restored prior file")
-                );
-            }
-        }
-        return Ok(CspApplyOutcome::Removed);
-    }
-
-    if reload && !nginx.is_running() {
-        return Ok(CspApplyOutcome::SkippedNginxNotRunning);
-    }
-
-    let version = nginx.version()?;
-    if !supports_add_header_inherit(version) {
-        if let Err(err) = fs::remove_file(&target)
-            && err.kind() != ErrorKind::NotFound
-        {
-            eprintln!(
-                "WARNING: failed removing stale CSP config {}: {err}",
-                target.display()
-            );
-        }
-        bail!(
-            "console_csp requires nginx >= {}.{}.{} for `add_header_inherit merge`, found {}.{}.{} \
-             (set console_csp.enabled=false to disable)",
-            MIN_NGINX_VERSION.0,
-            MIN_NGINX_VERSION.1,
-            MIN_NGINX_VERSION.2,
-            version.0,
-            version.1,
-            version.2
-        );
-    }
-
-    let desired = render_csp_nginx_conf(cfg, paths);
-    let prev = read_existing_file(&target)?;
-    if prev.as_deref() == Some(desired.as_str()) {
-        return Ok(CspApplyOutcome::Unchanged);
-    }
-
-    if !fs::metadata(paths.http_config_dir).is_ok_and(|meta| meta.is_dir()) {
-        bail!(
-            "UniFi nginx HTTP config directory does not exist: {} \
-             (set console_csp.enabled=false on non-UniFi hosts)",
-            paths.http_config_dir.display()
-        );
-    }
-
-    atomic_write_0644(&target, &desired)?;
-    if reload {
-        if let Err(err) = nginx.test_config() {
-            rollback_csp_file(&target, prev.as_deref());
-            return Err(err.context("nginx rejected console CSP config; rolled back"));
-        }
-        if let Err(err) = nginx.reload() {
-            rollback_csp_file(&target, prev.as_deref());
-            return Err(err.context("nginx reload failed after writing console CSP config; rolled back"));
-        }
-    }
-    Ok(CspApplyOutcome::Written)
-}
-
-pub fn apply_console_csp(cfg: &ConsoleCspConfig, dry_run: bool, reload: bool) -> Result<CspApplyOutcome> {
-    let nginx = SystemNginx::default();
-    apply_console_csp_with(cfg, CspPaths::default(), &nginx, dry_run, reload)
-}
-
-pub fn remove_console_csp_with(http_config_dir: &Path, nginx: &dyn NginxControl) -> Result<bool> {
-    let disabled = ConsoleCspConfig {
-        enabled: false,
-        report_only: false,
-        policy: DEFAULT_CONSOLE_CSP.to_string(),
-    };
-    let paths = CspPaths {
-        http_config_dir,
-        vendor_http_dir: None,
-        network_images_dir: None,
-    };
-    Ok(matches!(
-        apply_console_csp_with(&disabled, paths, nginx, false, true)?,
-        CspApplyOutcome::Removed
-    ))
-}
-
-pub fn remove_console_csp() -> Result<bool> {
-    let nginx = SystemNginx::default();
-    remove_console_csp_with(Path::new(DEFAULT_UNIFI_HTTP_CONFIG_DIR), &nginx)
-}
-
-pub fn verify_console_csp_with(
-    cfg: &ConsoleCspConfig,
-    paths: CspPaths<'_>,
-    nginx: &dyn NginxControl,
-) -> Vec<String> {
-    let target = csp_config_path(paths.http_config_dir);
-    let mut failures = Vec::new();
-    match read_existing_file(&target) {
-        Ok(Some(actual)) if cfg.enabled => {
-            let expected = render_csp_nginx_conf(cfg, paths);
-            if actual != expected {
-                failures.push(format!(
-                    "console CSP config drifted at {} (run 'apply' or 'check --repair')",
-                    target.display()
-                ));
-            }
-        }
-        Ok(None) if cfg.enabled => {
-            failures.push(format!(
-                "console CSP config missing at {} (run 'apply' or 'check --repair')",
-                target.display()
-            ));
-        }
-        Ok(Some(_)) => {
-            failures.push(format!(
-                "stale console CSP config present at {} while console_csp.enabled=false (run 'apply' or 'check --repair')",
-                target.display()
-            ));
-        }
-        Ok(None) => {}
-        Err(err) => {
-            failures.push(format!(
-                "cannot read console CSP config {}: {err:#}",
-                target.display()
-            ));
-        }
-    }
-    if cfg.enabled && !nginx.is_running() {
-        failures.push("console CSP enabled, but nginx is not running".to_string());
-    }
-    failures
-}
-
-pub fn print_console_csp_status(cfg: &ConsoleCspConfig) {
-    let paths = CspPaths::default();
-    let target = csp_config_path(paths.http_config_dir);
-    let nginx = SystemNginx::default();
-    let mode_label = if !cfg.enabled {
-        "disabled"
-    } else if cfg.report_only {
-        "report-only"
-    } else {
-        "enforce"
-    };
-    let expected = render_csp_nginx_conf(cfg, paths);
-    let state = match read_existing_file(&target) {
-        Ok(Some(actual)) if cfg.enabled && actual == expected => "active (in sync)",
-        Ok(Some(_)) if cfg.enabled => "drifted",
-        Ok(Some(_)) => "stale file present",
-        Ok(None) if cfg.enabled => "missing",
-        Ok(None) => "absent (OK)",
-        Err(_) => "unreadable",
-    };
-    println!("\n=== Console CSP ===");
-    println!("mode: {mode_label}");
-    println!("nginx snippet: {} ({state})", target.display());
-    println!("nginx running: {}", if nginx.is_running() { "yes" } else { "no" });
-}
-
 #[cfg(test)]
 mod tests {
-    use std::cell::RefCell;
-
     use super::*;
-
-    struct FakeNginx {
-        running: bool,
-        version: Result<(u32, u32, u32), String>,
-        test_ok: bool,
-        reload_ok: bool,
-        calls: RefCell<Vec<&'static str>>,
-    }
-
-    impl FakeNginx {
-        fn healthy(running: bool) -> Self {
-            Self {
-                running,
-                version: Ok((1, 30, 7)),
-                test_ok: true,
-                reload_ok: true,
-                calls: RefCell::new(Vec::new()),
-            }
-        }
-    }
-
-    impl NginxControl for FakeNginx {
-        fn is_running(&self) -> bool {
-            self.running
-        }
-
-        fn version(&self) -> Result<(u32, u32, u32)> {
-            self.calls.borrow_mut().push("version");
-            match &self.version {
-                Ok(v) => Ok(*v),
-                Err(msg) => bail!("{msg}"),
-            }
-        }
-
-        fn test_config(&self) -> Result<()> {
-            self.calls.borrow_mut().push("test");
-            if self.test_ok {
-                Ok(())
-            } else {
-                bail!("simulated nginx -t failure")
-            }
-        }
-
-        fn reload(&self) -> Result<()> {
-            self.calls.borrow_mut().push("reload");
-            if self.reload_ok {
-                Ok(())
-            } else {
-                bail!("simulated nginx -s reload failure")
-            }
-        }
-    }
 
     fn default_csp(enabled: bool, report_only: bool) -> ConsoleCspConfig {
         ConsoleCspConfig {
@@ -658,173 +404,5 @@ mod tests {
             network_images_dir: Some(&images_slash),
         };
         assert_eq!(render_csp_nginx_conf(&cfg, slash_paths), expected);
-    }
-
-    #[test]
-    fn apply_writes_verifies_is_idempotent_and_removes() {
-        let tmp = tempfile::tempdir().unwrap();
-        let paths = test_paths(tmp.path());
-        let nginx = FakeNginx::healthy(true);
-        let cfg = default_csp(true, false);
-
-        assert_eq!(
-            apply_console_csp_with(&cfg, paths, &nginx, false, true).unwrap(),
-            CspApplyOutcome::Written
-        );
-        assert_eq!(*nginx.calls.borrow(), vec!["version", "test", "reload"]);
-        assert!(verify_console_csp_with(&cfg, paths, &nginx).is_empty());
-
-        // Second apply with identical config must be a no-op (no nginx -t / reload)
-        nginx.calls.borrow_mut().clear();
-        assert_eq!(
-            apply_console_csp_with(&cfg, paths, &nginx, false, true).unwrap(),
-            CspApplyOutcome::Unchanged
-        );
-        assert_eq!(*nginx.calls.borrow(), vec!["version"]);
-
-        // Disabling removes the file and reloads nginx
-        nginx.calls.borrow_mut().clear();
-        let disabled = default_csp(false, false);
-        assert_eq!(
-            apply_console_csp_with(&disabled, paths, &nginx, false, true).unwrap(),
-            CspApplyOutcome::Removed
-        );
-        assert_eq!(*nginx.calls.borrow(), vec!["test", "reload"]);
-        assert!(!csp_config_path(tmp.path()).try_exists().unwrap());
-        assert!(verify_console_csp_with(&disabled, paths, &nginx).is_empty());
-    }
-
-    #[test]
-    fn skips_at_early_boot_when_nginx_not_running_but_writes_for_no_reload() {
-        let tmp = tempfile::tempdir().unwrap();
-        let paths = test_paths(tmp.path());
-        let nginx = FakeNginx::healthy(false);
-        let cfg = default_csp(true, false);
-
-        // `apply` with reload=true skips cleanly before nginx has started
-        assert_eq!(
-            apply_console_csp_with(&cfg, paths, &nginx, false, true).unwrap(),
-            CspApplyOutcome::SkippedNginxNotRunning
-        );
-        assert!(!csp_config_path(tmp.path()).try_exists().unwrap());
-        assert!(nginx.calls.borrow().is_empty());
-
-        // `apply-console-csp --no-reload` (unifi-core ExecStartPre) writes without reloading
-        assert_eq!(
-            apply_console_csp_with(&cfg, paths, &nginx, false, false).unwrap(),
-            CspApplyOutcome::Written
-        );
-        assert!(csp_config_path(tmp.path()).try_exists().unwrap());
-        assert_eq!(*nginx.calls.borrow(), vec!["version"]);
-    }
-
-    #[test]
-    fn rolls_back_on_nginx_test_failure_and_rejects_old_nginx() {
-        let tmp = tempfile::tempdir().unwrap();
-        let paths = test_paths(tmp.path());
-        let cfg_v1 = default_csp(true, false);
-        let cfg_v2 = default_csp(true, true);
-
-        // First install v1 cleanly
-        let ok_nginx = FakeNginx::healthy(true);
-        apply_console_csp_with(&cfg_v1, paths, &ok_nginx, false, true).unwrap();
-        let v1_text = fs::read_to_string(csp_config_path(tmp.path())).unwrap();
-
-        // Failing nginx -t on update to v2 must restore v1 verbatim
-        let mut bad_test = FakeNginx::healthy(true);
-        bad_test.test_ok = false;
-        assert!(apply_console_csp_with(&cfg_v2, paths, &bad_test, false, true).is_err());
-        assert_eq!(fs::read_to_string(csp_config_path(tmp.path())).unwrap(), v1_text);
-
-        // Failing nginx -t on fresh install must remove the newly written file
-        let fresh_tmp = tempfile::tempdir().unwrap();
-        assert!(
-            apply_console_csp_with(&cfg_v1, test_paths(fresh_tmp.path()), &bad_test, false, true).is_err()
-        );
-        assert!(!csp_config_path(fresh_tmp.path()).try_exists().unwrap());
-
-        // Old nginx (< 1.29.3) must be rejected and any stale file cleaned up
-        let mut old_nginx = FakeNginx::healthy(true);
-        old_nginx.version = Ok((1, 24, 0));
-        let err = apply_console_csp_with(&cfg_v1, paths, &old_nginx, false, true).unwrap_err();
-        assert!(format!("{err:#}").contains("1.29.3"));
-        assert!(!csp_config_path(tmp.path()).try_exists().unwrap());
-    }
-
-    #[test]
-    fn rolls_back_on_nginx_reload_failure_for_write_and_remove() {
-        let tmp = tempfile::tempdir().unwrap();
-        let paths = test_paths(tmp.path());
-        let ok_nginx = FakeNginx::healthy(true);
-        let cfg_v1 = default_csp(true, true);
-        let cfg_v2 = default_csp(true, false);
-        let disabled = default_csp(false, false);
-
-        // Fresh install where nginx -s reload fails must remove the new file so a retry activates it
-        let mut bad_reload = FakeNginx::healthy(true);
-        bad_reload.reload_ok = false;
-        assert!(apply_console_csp_with(&cfg_v1, paths, &bad_reload, false, true).is_err());
-        assert!(!csp_config_path(tmp.path()).try_exists().unwrap());
-
-        // Succeed with v1 (report-only)
-        assert_eq!(
-            apply_console_csp_with(&cfg_v1, paths, &ok_nginx, false, true).unwrap(),
-            CspApplyOutcome::Written
-        );
-        let v1_text = fs::read_to_string(csp_config_path(tmp.path())).unwrap();
-
-        // Update v1 -> v2 where nginx -s reload fails must restore v1 so retry applies v2
-        assert!(apply_console_csp_with(&cfg_v2, paths, &bad_reload, false, true).is_err());
-        assert_eq!(fs::read_to_string(csp_config_path(tmp.path())).unwrap(), v1_text);
-        assert_eq!(
-            apply_console_csp_with(&cfg_v2, paths, &ok_nginx, false, true).unwrap(),
-            CspApplyOutcome::Written
-        );
-        let v2_text = fs::read_to_string(csp_config_path(tmp.path())).unwrap();
-
-        // Removal where nginx -s reload fails must restore v2 so retry unloads it
-        assert!(apply_console_csp_with(&disabled, paths, &bad_reload, false, true).is_err());
-        assert_eq!(fs::read_to_string(csp_config_path(tmp.path())).unwrap(), v2_text);
-        assert_eq!(
-            apply_console_csp_with(&disabled, paths, &ok_nginx, false, true).unwrap(),
-            CspApplyOutcome::Removed
-        );
-        assert!(!csp_config_path(tmp.path()).try_exists().unwrap());
-    }
-
-    #[test]
-    fn verify_detects_missing_drifted_stale_and_stopped_nginx() {
-        let tmp = tempfile::tempdir().unwrap();
-        let paths = test_paths(tmp.path());
-        let running = FakeNginx::healthy(true);
-        let stopped = FakeNginx::healthy(false);
-        let enabled = default_csp(true, false);
-        let disabled = default_csp(false, false);
-
-        // Missing file when enabled
-        let fails = verify_console_csp_with(&enabled, paths, &running);
-        assert_eq!(fails.len(), 1);
-        assert!(fails[0].contains("missing"));
-
-        // Drifted file when enabled
-        fs::write(csp_config_path(tmp.path()), "# modified\n").unwrap();
-        let fails = verify_console_csp_with(&enabled, paths, &running);
-        assert_eq!(fails.len(), 1);
-        assert!(fails[0].contains("drifted"));
-
-        // Stale file when disabled
-        let fails = verify_console_csp_with(&disabled, paths, &running);
-        assert_eq!(fails.len(), 1);
-        assert!(fails[0].contains("stale"));
-
-        // File in sync, but nginx stopped
-        fs::write(
-            csp_config_path(tmp.path()),
-            render_csp_nginx_conf(&enabled, paths),
-        )
-        .unwrap();
-        let fails = verify_console_csp_with(&enabled, paths, &stopped);
-        assert_eq!(fails.len(), 1);
-        assert!(fails[0].contains("nginx is not running"));
     }
 }

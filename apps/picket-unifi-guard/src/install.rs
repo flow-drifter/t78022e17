@@ -8,17 +8,18 @@ use std::process::Command;
 
 use anyhow::{Context, Result, bail};
 
-use crate::csp::remove_console_csp;
+use crate::files::remove_managed_files;
 use crate::iptables::{ensure_safe_to_remove_nat, remove_rules};
 
 const EXAMPLE_CONFIG: &str = include_str!("../egress.example.json");
 const BIN_NAME: &str = "picket-unifi-guard";
 const GUARD_UNIT: &str = "picket-unifi-guard.service";
+const FILES_UNIT: &str = "picket-unifi-guard-files.service";
 const CHECK_UNIT: &str = "picket-unifi-guard-check.service";
 const CHECK_TIMER: &str = "picket-unifi-guard-check.timer";
 const WATCH_UNIT: &str = "picket-unifi-guard-watch.service";
 const UNIFI_CORE_DROPIN_DIR: &str = "unifi-core.service.d";
-const UNIFI_CORE_CSP_DROPIN: &str = "picket-unifi-guard-csp.conf";
+const UNIFI_CORE_FILES_DROPIN: &str = "picket-unifi-guard-files.conf";
 
 fn normalize_absolute(path: &Path) -> Result<PathBuf> {
     let abs = if path.is_absolute() {
@@ -99,6 +100,28 @@ pub fn render_unit_guard(install_dir: &Path, config_path: &Path) -> Result<Strin
     ))
 }
 
+pub fn render_unit_files_service(install_dir: &Path, config_path: &Path) -> Result<String> {
+    let bin = validate_systemd_path(&install_dir.join(BIN_NAME), "binary path")?;
+    let cfg = validate_systemd_path(config_path, "config path")?;
+    let mounts = mounts_for(install_dir, config_path)?;
+    Ok(format!(
+        "[Unit]\n\
+         Description=UniFi OS host integration files for Picket egress guard\n\
+         After={GUARD_UNIT} sysinit.target\n\
+         RequiresMountsFor={mounts}\n\
+         Before=syslog-ng.service linkcheck.service mcagent.service unifi-core.service unifi.service\n\
+         \n\
+         [Service]\n\
+         Type=oneshot\n\
+         RemainAfterExit=yes\n\
+         ExecStart={bin} --config {cfg} apply-files\n\
+         ExecReload={bin} --config {cfg} apply-files\n\
+         \n\
+         [Install]\n\
+         WantedBy=multi-user.target\n"
+    ))
+}
+
 pub fn render_unit_check_service(install_dir: &Path, config_path: &Path) -> Result<String> {
     let bin = validate_systemd_path(&install_dir.join(BIN_NAME), "binary path")?;
     let cfg = validate_systemd_path(config_path, "config path")?;
@@ -106,7 +129,7 @@ pub fn render_unit_check_service(install_dir: &Path, config_path: &Path) -> Resu
     Ok(format!(
         "[Unit]\n\
          Description=UniFi gateway egress guard leak self-test and repair\n\
-         After={GUARD_UNIT} network-online.target\n\
+         After={GUARD_UNIT} {FILES_UNIT} network-online.target\n\
          RequiresMountsFor={mounts}\n\
          \n\
          [Service]\n\
@@ -150,7 +173,7 @@ pub fn render_unit_watch_service(install_dir: &Path, config_path: &Path) -> Resu
     ))
 }
 
-pub fn render_unifi_core_csp_dropin(install_dir: &Path, config_path: &Path) -> Result<String> {
+pub fn render_unifi_core_files_dropin(install_dir: &Path, config_path: &Path) -> Result<String> {
     let bin = validate_systemd_path(&install_dir.join(BIN_NAME), "binary path")?;
     let cfg = validate_systemd_path(config_path, "config path")?;
     // Omit RequiresMountsFor= intentionally: adding a hard mount requirement onto
@@ -159,15 +182,15 @@ pub fn render_unifi_core_csp_dropin(install_dir: &Path, config_path: &Path) -> R
     // orders after local-fs.target via DefaultDependencies=yes.
     Ok(format!(
         "[Service]\n\
-         ExecStartPre=+-{bin} --config {cfg} apply-console-csp --no-reload\n"
+         ExecStartPre=+-{bin} --config {cfg} apply-files --http-only --no-reload\n"
     ))
 }
 
 fn enable_and_refresh_units_with(run_systemctl: &mut impl FnMut(&[&str]) -> Result<()>) -> Result<()> {
     run_systemctl(&["daemon-reload"]).context("failed running systemctl daemon-reload")?;
-    run_systemctl(&["enable", GUARD_UNIT, CHECK_TIMER, WATCH_UNIT])
+    run_systemctl(&["enable", GUARD_UNIT, FILES_UNIT, CHECK_TIMER, WATCH_UNIT])
         .context("failed enabling systemd units")?;
-    println!("Enabled {GUARD_UNIT}, {CHECK_TIMER}, and {WATCH_UNIT}.");
+    println!("Enabled {GUARD_UNIT}, {FILES_UNIT}, {CHECK_TIMER}, and {WATCH_UNIT}.");
     run_systemctl(&["try-restart", WATCH_UNIT])
         .with_context(|| format!("installed binary and units, but failed refreshing active {WATCH_UNIT}"))?;
     Ok(())
@@ -218,9 +241,10 @@ pub fn run_install(install_dir: &Path, config_path: &Path, systemd_dir: &Path, e
     let abs_systemd = normalize_absolute(systemd_dir)?;
 
     let guard_unit = render_unit_guard(&abs_install, &abs_config)?;
+    let files_unit = render_unit_files_service(&abs_install, &abs_config)?;
     let check_unit = render_unit_check_service(&abs_install, &abs_config)?;
     let watch_unit = render_unit_watch_service(&abs_install, &abs_config)?;
-    let csp_dropin = render_unifi_core_csp_dropin(&abs_install, &abs_config)?;
+    let files_dropin = render_unifi_core_files_dropin(&abs_install, &abs_config)?;
 
     let created_install_dir = !abs_install.try_exists()?;
     fs::create_dir_all(&abs_install).with_context(|| format!("cannot create {}", abs_install.display()))?;
@@ -249,14 +273,15 @@ pub fn run_install(install_dir: &Path, config_path: &Path, systemd_dir: &Path, e
 
     fs::create_dir_all(&abs_systemd).with_context(|| format!("cannot create {}", abs_systemd.display()))?;
     fs::write(abs_systemd.join(GUARD_UNIT), guard_unit)?;
+    fs::write(abs_systemd.join(FILES_UNIT), files_unit)?;
     fs::write(abs_systemd.join(CHECK_UNIT), check_unit)?;
     fs::write(abs_systemd.join(CHECK_TIMER), render_unit_check_timer())?;
     fs::write(abs_systemd.join(WATCH_UNIT), watch_unit)?;
     let dropin_dir = abs_systemd.join(UNIFI_CORE_DROPIN_DIR);
     fs::create_dir_all(&dropin_dir).with_context(|| format!("cannot create {}", dropin_dir.display()))?;
-    fs::write(dropin_dir.join(UNIFI_CORE_CSP_DROPIN), csp_dropin)?;
+    fs::write(dropin_dir.join(UNIFI_CORE_FILES_DROPIN), files_dropin)?;
     println!(
-        "Installed binary, systemd units, and unifi-core CSP drop-in into {}",
+        "Installed binary, systemd units, and unifi-core integration drop-in into {}",
         abs_systemd.display()
     );
 
@@ -279,10 +304,18 @@ pub fn run_uninstall(
 
     let mut errors = Vec::new();
 
-    // Stop timer, watcher, any in-flight check service, and the guard service before deleting the
-    // status drop-in and iptables chains so nothing can race uninstall.
+    // Stop timer, watcher, any in-flight check service, files service, and the guard service
+    // before deleting the status drop-in, iptables chains, and managed files so nothing can race
+    // uninstall.
     for args in [
-        &["disable", "--now", CHECK_TIMER, WATCH_UNIT, GUARD_UNIT][..],
+        &[
+            "disable",
+            "--now",
+            CHECK_TIMER,
+            WATCH_UNIT,
+            FILES_UNIT,
+            GUARD_UNIT,
+        ][..],
         &["stop", CHECK_UNIT][..],
     ] {
         match Command::new("systemctl").args(args).output() {
@@ -308,13 +341,13 @@ pub fn run_uninstall(
         }
     }
 
-    for unit in [GUARD_UNIT, CHECK_UNIT, CHECK_TIMER, WATCH_UNIT] {
+    for unit in [GUARD_UNIT, FILES_UNIT, CHECK_UNIT, CHECK_TIMER, WATCH_UNIT] {
         let path = systemd_dir.join(unit);
         if path.try_exists()? {
             fs::remove_file(&path).with_context(|| format!("failed removing {}", path.display()))?;
         }
     }
-    if let Err(err) = remove_unifi_core_csp_dropin(systemd_dir) {
+    if let Err(err) = remove_unifi_core_files_dropin(systemd_dir) {
         errors.push(format!("{err:#}"));
     }
 
@@ -347,8 +380,10 @@ pub fn run_uninstall(
         errors.push(format!("{err:#}"));
     }
 
-    if let Err(err) = remove_console_csp() {
-        errors.push(format!("failed removing console CSP config: {err:#}"));
+    if let Err(err) = remove_managed_files() {
+        errors.push(format!(
+            "failed removing managed UniFi OS integration files: {err:#}"
+        ));
     }
 
     if !errors.is_empty() {
@@ -362,9 +397,9 @@ pub fn run_uninstall(
     Ok(())
 }
 
-fn remove_unifi_core_csp_dropin(systemd_dir: &Path) -> Result<()> {
+fn remove_unifi_core_files_dropin(systemd_dir: &Path) -> Result<()> {
     let dropin_dir = systemd_dir.join(UNIFI_CORE_DROPIN_DIR);
-    let dropin_path = dropin_dir.join(UNIFI_CORE_CSP_DROPIN);
+    let dropin_path = dropin_dir.join(UNIFI_CORE_FILES_DROPIN);
     if dropin_path.try_exists()? {
         fs::remove_file(&dropin_path)
             .with_context(|| format!("failed removing {}", dropin_path.display()))?;
@@ -404,6 +439,15 @@ mod tests {
         assert!(guard_unit.contains("RequiresMountsFor="));
         assert!(!guard_unit.contains("ExecStop="));
 
+        let files_unit = fs::read_to_string(sysd_dir.join(FILES_UNIT)).unwrap();
+        assert!(files_unit.contains(&format!("After={GUARD_UNIT} sysinit.target")));
+        assert!(!files_unit.contains("Requires="));
+        assert!(files_unit.contains(
+            "Before=syslog-ng.service linkcheck.service mcagent.service unifi-core.service unifi.service"
+        ));
+        assert!(files_unit.contains("apply-files\n"));
+        assert!(files_unit.contains("RequiresMountsFor="));
+
         let check_unit = fs::read_to_string(sysd_dir.join(CHECK_UNIT)).unwrap();
         assert!(check_unit.contains("check --repair"));
 
@@ -412,12 +456,12 @@ mod tests {
         assert!(watch_unit.contains("Restart=on-failure"));
         assert!(watch_unit.contains("RequiresMountsFor="));
 
-        let csp_dropin =
-            fs::read_to_string(sysd_dir.join(UNIFI_CORE_DROPIN_DIR).join(UNIFI_CORE_CSP_DROPIN)).unwrap();
-        assert!(csp_dropin.contains("ExecStartPre=+-"));
-        assert!(csp_dropin.contains("apply-console-csp --no-reload"));
+        let files_dropin =
+            fs::read_to_string(sysd_dir.join(UNIFI_CORE_DROPIN_DIR).join(UNIFI_CORE_FILES_DROPIN)).unwrap();
+        assert!(files_dropin.contains("ExecStartPre=+-"));
+        assert!(files_dropin.contains("apply-files --http-only --no-reload"));
         assert!(
-            !csp_dropin.contains("RequiresMountsFor="),
+            !files_dropin.contains("RequiresMountsFor="),
             "unifi-core drop-in must not add hard mount requirements onto unifi-core.service"
         );
 
@@ -445,6 +489,10 @@ mod tests {
             render_unit_guard(default_dir, default_cfg).unwrap()
         );
         assert_eq!(
+            fs::read_to_string(root.join(FILES_UNIT)).unwrap(),
+            render_unit_files_service(default_dir, default_cfg).unwrap()
+        );
+        assert_eq!(
             fs::read_to_string(root.join(CHECK_UNIT)).unwrap(),
             render_unit_check_service(default_dir, default_cfg).unwrap()
         );
@@ -457,29 +505,29 @@ mod tests {
             render_unit_watch_service(default_dir, default_cfg).unwrap()
         );
         assert_eq!(
-            fs::read_to_string(root.join(UNIFI_CORE_DROPIN_DIR).join(UNIFI_CORE_CSP_DROPIN)).unwrap(),
-            render_unifi_core_csp_dropin(default_dir, default_cfg).unwrap()
+            fs::read_to_string(root.join(UNIFI_CORE_DROPIN_DIR).join(UNIFI_CORE_FILES_DROPIN)).unwrap(),
+            render_unifi_core_files_dropin(default_dir, default_cfg).unwrap()
         );
     }
 
     #[test]
-    fn remove_csp_dropin_cleans_empty_dir_and_preserves_siblings() {
+    fn remove_files_dropin_cleans_empty_dir_and_preserves_siblings() {
         let tmp = tempfile::tempdir().unwrap();
         let sysd = tmp.path();
         let dir = sysd.join(UNIFI_CORE_DROPIN_DIR);
         fs::create_dir_all(&dir).unwrap();
-        fs::write(dir.join(UNIFI_CORE_CSP_DROPIN), "[Service]\n").unwrap();
+        fs::write(dir.join(UNIFI_CORE_FILES_DROPIN), "[Service]\n").unwrap();
 
-        remove_unifi_core_csp_dropin(sysd).unwrap();
+        remove_unifi_core_files_dropin(sysd).unwrap();
         assert!(!dir.try_exists().unwrap());
 
         // When another drop-in exists in the same directory, only ours is removed.
         fs::create_dir_all(&dir).unwrap();
-        fs::write(dir.join(UNIFI_CORE_CSP_DROPIN), "[Service]\n").unwrap();
+        fs::write(dir.join(UNIFI_CORE_FILES_DROPIN), "[Service]\n").unwrap();
         fs::write(dir.join("other.conf"), "[Service]\n").unwrap();
 
-        remove_unifi_core_csp_dropin(sysd).unwrap();
-        assert!(!dir.join(UNIFI_CORE_CSP_DROPIN).try_exists().unwrap());
+        remove_unifi_core_files_dropin(sysd).unwrap();
+        assert!(!dir.join(UNIFI_CORE_FILES_DROPIN).try_exists().unwrap());
         assert!(dir.join("other.conf").try_exists().unwrap());
     }
 
@@ -495,7 +543,7 @@ mod tests {
             calls,
             vec![
                 vec!["daemon-reload"],
-                vec!["enable", GUARD_UNIT, CHECK_TIMER, WATCH_UNIT],
+                vec!["enable", GUARD_UNIT, FILES_UNIT, CHECK_TIMER, WATCH_UNIT],
                 vec!["try-restart", WATCH_UNIT],
             ]
         );
