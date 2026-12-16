@@ -58,7 +58,8 @@
     { matchManagers: ["custom.regex"], groupName: "CI tools" },
     {
       // Its .sha256 file holds only the checksum, and Renovate 45 then returns the checksum of that
-      // file. The daily dependency health check reports new versions.
+      // file. The daily dependency health check reports new versions after 3 days
+      // (`daily` in tools/dependency-health/upstream.py).
       matchPackageNames: ["EmbarkStudios/cargo-deny"],
       enabled: false,
     },

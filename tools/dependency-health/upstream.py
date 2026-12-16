@@ -15,6 +15,9 @@ from report import (CARGO_LOCK, GO, NODE_ROOTS, NPM_LOCK, TOOLS, files, go_requi
 
 # Routine releases wait as long as Dependabot's cooldown in .github/dependabot.yml.
 MINIMUM_AGE = timedelta(days=3)
+# Renovate proposes most tools' releases within 10 days (a 3-day wait and weekly runs). One still
+# pending after this was missed or not merged.
+RENOVATE_AGE = timedelta(days=14)
 ACCEPTED = toml(TOOLS / "accepted.toml")
 STABLE = re.compile(r"v?\d+(?:\.\d+)+(?:\+.*)?")
 
@@ -45,15 +48,15 @@ def version(value):
     return tuple(map(int, numbers)), "-" not in value.partition("+")[0]
 
 
-def aged(published):
+def aged(published, age=MINIMUM_AGE):
     # Some sources give only the day, so count whole days after it.
-    return date.fromisoformat(published[:10]) < datetime.now(timezone.utc).date() - MINIMUM_AGE
+    return date.fromisoformat(published[:10]) < datetime.now(timezone.utc).date() - age
 
 
-def newest_aged(pin, versions, published):
+def newest_aged(pin, versions, published, age=MINIMUM_AGE):
     """The newest stable version above the pin that is old enough. `published` looks up a version's date."""
     updates = [v for v in versions if STABLE.fullmatch(v) and version(v) > version(pin)]
-    return next((v for v in sorted(updates, key=version, reverse=True) if aged(published(v))), None)
+    return next((v for v in sorted(updates, key=version, reverse=True) if aged(published(v), age)), None)
 
 
 def node_status(pin, releases):
@@ -83,7 +86,7 @@ def dependabot(runs, today):
             yield f'Dependabot {ecosystem} {run["conclusion"]}: {run["html_url"]}'
 
 
-def github_update(tool, pin, repo):
+def github_update(tool, pin, repo, age=MINIMUM_AGE):
     def number(release):
         return release["tag_name"].removeprefix(tool + "-").removeprefix("v")
 
@@ -94,12 +97,12 @@ def github_update(tool, pin, repo):
         return None
     published = {number(r): r["published_at"] for r in github(f"repos/{repo}/releases?per_page=100")
                  if not r["draft"] and not r["prerelease"]}
-    return newest_aged(pin, published, published.__getitem__)
+    return newest_aged(pin, published, published.__getitem__, age)
 
 
-def crate_update(pin, data):
+def crate_update(pin, data, age=MINIMUM_AGE):
     published = {v["num"]: v["created_at"] for v in data["versions"] if not v["yanked"]}
-    return newest_aged(pin, published, published.__getitem__)
+    return newest_aged(pin, published, published.__getitem__, age)
 
 
 def go_toolchain_date(release):
@@ -112,13 +115,16 @@ def daily(pins):
     go = [r["version"].removeprefix("go") for r in fetch("https://go.dev/dl/?mode=json&include=all") if r["stable"]]
     zig = fetch("https://ziglang.org/download/index.json")
     updates = {"Go": newest_aged(pins["Go"], go, go_toolchain_date),
-               "Zig": newest_aged(pins["Zig"], zig, lambda v: zig[v]["date"]),
+               "Zig": newest_aged(pins["Zig"], zig, lambda v: zig[v]["date"], RENOVATE_AGE),
                "Rust": github_update("Rust", pins["Rust"], "rust-lang/rust")}
     installer = Path("scripts/install-ci-tool.sh").read_text()
     for tool, repo in re.findall(r'^ {4}([\w-]+):Linux-x86_64\).*?url="https://github.com/([^/]+/[^/]+)/',
                                  installer, re.M | re.S):
-        updates[tool] = github_update(tool, pins[tool], repo)
-    updates["cargo-deb"] = crate_update(pins["cargo-deb"], fetch("https://crates.io/api/v1/crates/cargo-deb"))
+        # Renovate leaves cargo-deny out (.github/renovate.json5).
+        age = MINIMUM_AGE if tool == "cargo-deny" else RENOVATE_AGE
+        updates[tool] = github_update(tool, pins[tool], repo, age)
+    updates["cargo-deb"] = crate_update(pins["cargo-deb"], fetch("https://crates.io/api/v1/crates/cargo-deb"),
+                                        RENOVATE_AGE)
     for tool, update in updates.items():
         if update:
             yield f"{tool} update: {pins[tool]} -> {update}"
