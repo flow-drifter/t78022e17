@@ -33,6 +33,9 @@ const lastSeen = (d: Device) => {
   return d.last_seen && Number.isFinite(time.getTime()) ? <TimeAgo value={time.toISOString()} /> : "Unknown";
 };
 
+/** A device of an edge without an assignment: it has no row in the list, but a page, and its activity there. */
+const unassigned = (report?: Report): Device | undefined => (report?.mac ? { ...report, mac: report.mac } : undefined);
+
 export function ClientsPage() {
   return <Inventory infrastructure={false} />;
 }
@@ -211,9 +214,8 @@ function Inventory({ infrastructure }: { infrastructure: boolean }) {
     }
     return { devices, counts, parents };
   }, [rows, q, names, edgesOnly]);
-  // One an edge without an assignment lists has no row, but still a page: its activity is kept.
-  const reported = devices.data?.find((d) => d.edge === edgeId && d.id === id);
-  const current = id ? rows.find((d) => d.edge === edgeId && d.id === id) ?? (reported?.mac ? { ...reported, mac: reported.mac } : undefined) : undefined;
+  const chosen = (d: Report) => !!id && d.id === id && d.edge === edgeId;
+  const current = rows.find(chosen) ?? unassigned(devices.data?.find(chosen));
   if (current) return <DeviceEditor key={keyOf(current)} d={current} names={names} title={title} close={close}
     peers={rows} selectPeer={show} />;
   // A device's path stays on its page while its edge's list loads or fails, so the page never mixes

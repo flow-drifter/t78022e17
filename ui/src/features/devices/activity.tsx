@@ -169,13 +169,13 @@ function Summary({
  * range bar offers those windows and has nothing to pause; dragging across the chart opens the
  * queries of exactly that span, which the query list can read.
  */
-export function Activity({ subject, edge: fixed, what, children }: {
+export function Activity({ subject, edge: fixed, what, children }: Readonly<{
   subject: { device: string } | { profile: string };
   /** The one edge the subject is on: there is none to choose. */
   edge?: string;
   what: string;
   children?: (s: QuerySummary, search: Record<string, string | undefined>, window: Window) => React.ReactNode;
-}) {
+}>) {
   const navigate = useNavigate();
   const requested: { from?: string; to?: string; range?: string } = useSearch({ strict: false });
   const inv = useInvestigation({ sources: ["logs"], windowsOnly: true });
