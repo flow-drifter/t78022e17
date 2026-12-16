@@ -182,7 +182,7 @@ Rules:
 | `/dnssec` | DNSSEC audit (`?outcome=`, `?result=` opens a result); in the Network group of the navigation | Investigate |
 | `/system`, `/system/queues`, `/system/logs` | Status, queues, application logs | System |
 | `/secrets` | Secrets: which have a value, what uses each, names used but not stored | System |
-| `/settings` | Settings (tabs: Identity, Access, Retention, Alerts, Audits, Downloads and lookups, Edges; apart from the form: Password, Backup and restore) | System |
+| `/settings` | Settings (tabs: Identity, Access, Retention, Alerts, Audits, Downloads and lookups; apart from the form: Password, Backup and restore) | System |
 | `/history` | The change journal for every object (A-32) | System |
 | `/browser-extension` | | System |
 | `/new/<kind>` | Create: `/new/profile`, `/new/bundle` (`?purpose=`), `/new/feed` (`?start=manual\|import`), `/new/feed-provider` (`?start=preset\|url\|module`), `/new/lookup-provider`, `/new/network` today; `listener`, `edge`, `upstream`, … as their areas land. Each is its own route, declared by the area that owns the kind. | owner of the kind |

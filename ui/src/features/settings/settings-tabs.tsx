@@ -1,10 +1,9 @@
 // The settings tabs that share the draft (DESIGN §6.3, §6.8): Access, Retention, Alerts, Audits,
-// Downloads and lookups, Edges. Each setting says what it does, where its value comes from and
+// Downloads and lookups. Each setting says what it does, where its value comes from and
 // when a change takes effect; a control that does not apply to the other choices is not shown.
 import { Link } from "@tanstack/react-router";
 import { useEntities, useIdentity, useSessionDetails } from "@/api/queries";
 import type { ControlProps } from "@/components/patterns/field";
-import { Field } from "@/components/patterns/field";
 import { FormSection, When } from "@/components/patterns/form";
 import { DurationInput } from "@/components/patterns/inputs";
 import { Explain } from "@/components/patterns/page";
@@ -13,14 +12,13 @@ import { AttentionCallout } from "@/components/patterns/attention";
 import { useNow } from "@/components/patterns/time";
 import { Button } from "@/components/ui/button";
 import { escapeControl } from "@/lib/text";
-import { Input } from "@/components/ui/input";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Switch } from "@/components/ui/switch";
 import { formatSeconds, parseDuration, parseTime } from "@/lib/format";
 import { schemaDefault } from "@/lib/provenance";
 import { delayRows } from "./alert-delays";
 import { NumberInput, Setting, type SettingsFormApi } from "./settings-form";
-import { SETTING, firmwareVersion, type Crosscheck, type FirmwareMin, type ResolverGroup, type ResolverValue } from "./model";
+import { SETTING, type Crosscheck, type ResolverGroup, type ResolverValue } from "./model";
 import { MAX_ASKED_MEMBERS, crosscheckConflicts, encryptedGroupProblem, forwardingUpstreams } from "@/features/network/references";
 import { GroupPicker } from "@/features/upstreams/group-picker";
 
@@ -404,59 +402,6 @@ export function DownloadsTab({ api }: { api: SettingsFormApi }) {
       <FormSection title="Lookups and browser lists">
         <Setting api={api} k="lookups.verdict_delta_s" />
         <Setting api={api} k="lists.profile_recheck_interval" />
-      </FormSection>
-    </>
-  );
-}
-
-/** `a` newer than `b`, by dotted version numbers (a leading `v` aside, as core reads them). A version that is not one is never newer. */
-function newer(a: string, b: string): boolean {
-  const x = firmwareVersion(a) ?? [];
-  const y = firmwareVersion(b) ?? [];
-  for (let i = 0; i < Math.max(x.length, y.length); i++) {
-    if ((x[i] ?? 0) !== (y[i] ?? 0)) return (x[i] ?? 0) > (y[i] ?? 0);
-  }
-  return false;
-}
-
-export function EdgesTab({ api }: { api: SettingsFormApi }) {
-  const rows = (api.v["edges.min_firmware"] as FirmwareMin[] | null) ?? [];
-  const release = schemaDefault("Settings", "edges.min_firmware") as FirmwareMin[];
-  const set = (next: FirmwareMin[]) => api.set("edges.min_firmware", next);
-  const { id } = api.field("edges.min_firmware");
-  return (
-    <>
-      <FormSection title="Supported devices">
-        <Setting api={api} k="edges.min_firmware">
-          {() => (
-            <div className="space-y-2" id={id} tabIndex={-1}>
-              {rows.map((r, i) => {
-                const rel = release.find((x) => x.target === r.target);
-                const inEffect = rel && newer(rel.min, r.min) ? rel.min : r.min;
-                return (
-                  <div key={i} className="flex flex-wrap items-end gap-2">
-                    <Field label="Device model" id={`${id}-target-${i}`} className="w-32">
-                      {(c) => <Input {...c} className="font-mono" value={r.target} onChange={(e) => set(rows.map((x, j) => (j === i ? { ...x, target: e.target.value.trim() } : x)))} placeholder="UCGF" />}
-                    </Field>
-                    <Field label="Oldest version" id={`${id}-min-${i}`} className="w-36">
-                      {(c) => <Input {...c} className="font-mono" value={r.min} onChange={(e) => set(rows.map((x, j) => (j === i ? { ...x, min: e.target.value.trim() } : x)))} placeholder="6.0.17" />}
-                    </Field>
-                    <span className="pb-2 text-small text-muted-foreground">
-                      In effect: {inEffect}
-                      {rel ? ` (this release needs at least ${rel.min})` : ""}
-                    </span>
-                    <Button type="button" variant="ghost" size="sm" className="mb-0.5" onClick={() => set(rows.filter((_, j) => j !== i))} aria-label={`Remove ${r.target || "this row"}`}>
-                      Remove
-                    </Button>
-                  </div>
-                );
-              })}
-              <Button type="button" variant="outline" size="sm" onClick={() => set([...rows, { target: "", min: "" }])}>
-                Add a device model
-              </Button>
-            </div>
-          )}
-        </Setting>
       </FormSection>
     </>
   );

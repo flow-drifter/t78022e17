@@ -158,7 +158,7 @@ const FIX: Record<string, (a: Alert, d: Details, deviceId: string | null) => Fix
   edge_external_health_repaired: externalHealth,
   edge_tls_version_refused: (_, d, id) => ({ how: "Update the device, or have it use plain DNS.", places: [device(d, id), DEVICES] }),
   edge_firmware_check_failed: (a) => ({ how: "Check what the edge reports since the firmware changed, and run its installer again if parts are missing.", places: [edge(a, "Open the edge"), edgeLog(a)] }),
-  edge_firmware_unsupported: (a) => ({ how: "Update the device's firmware, or change the minimum core accepts.", places: [settings("Change the supported firmware", "edges"), edge(a, "Open the edge")] }),
+  edge_firmware_unsupported: (a) => ({ how: "Update the device's UniFi OS. No update helps if this Picket release does not support the device's model.", places: [edge(a, "Open the edge")] }),
   edge_unifi_assignment: trafficRefusal,
   edge_unifi_conflict: trafficRefusal,
   edge_unifi_nat: (a) => ({ how: "Correct the rule conflicts the networks show, in UniFi.", places: [networks(a), edge(a, "Open its UniFi tab", "unifi")] }),

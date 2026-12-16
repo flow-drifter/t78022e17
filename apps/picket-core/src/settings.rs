@@ -82,7 +82,6 @@ pub const KEYS: &[&str] = &[
     "alerts.evidence_total_mib",
     "alerts.delays",
     "alerts.feed_stale_days",
-    "edges.min_firmware",
 ];
 
 /// Sections stored per field that `null` resets whole in a patch (`{"crosscheck": null}`): the
@@ -113,7 +112,6 @@ pub struct Settings {
     pub dnssec: DnssecSettings,
     pub crosscheck: Crosscheck,
     pub alerts: AlertsSettings,
-    pub edges: EdgesSettings,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -532,55 +530,13 @@ impl AlertsSettings {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+/// The oldest UniFi OS this release supports on one device model.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 pub struct FirmwareMin {
     /// The UniFi hardware target (e.g. `UCGF`).
     pub target: String,
     /// The minimum UniFi OS version.
     pub min: String,
-}
-
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
-#[serde(default)]
-pub struct EdgesSettings {
-    /// Minimum UniFi OS version per target; a release or an admin raises it.
-    pub min_firmware: Vec<FirmwareMin>,
-}
-
-impl Default for EdgesSettings {
-    fn default() -> Self {
-        Self {
-            min_firmware: compiled_min_firmware(),
-        }
-    }
-}
-
-impl EdgesSettings {
-    /// The minimum each target must run: the higher of the release's compiled-in minimum and
-    /// the admin's (core.md §11: a release or an admin raises it, never lowers it). Targets in
-    /// target order.
-    pub fn effective_min_firmware(&self) -> Vec<FirmwareMin> {
-        self.effective_min_firmware_with(&compiled_min_firmware())
-    }
-
-    /// [`Self::effective_min_firmware`] against a given compiled-in list (tests).
-    pub fn effective_min_firmware_with(&self, compiled: &[FirmwareMin]) -> Vec<FirmwareMin> {
-        let mut out: BTreeMap<String, (Vec<u64>, String)> = BTreeMap::new();
-        for m in compiled.iter().chain(self.min_firmware.iter()) {
-            let Some(v) = parse_firmware_version(&m.min) else {
-                continue;
-            };
-            match out.get(&m.target) {
-                Some((cur, _)) if *cur >= v => {}
-                _ => {
-                    out.insert(m.target.clone(), (v, m.min.clone()));
-                }
-            }
-        }
-        out.into_iter()
-            .map(|(target, (_, min))| FirmwareMin { target, min })
-            .collect()
-    }
 }
 
 /// The compiled-in `packaging/firmware.json`.
@@ -1117,29 +1073,6 @@ pub fn validate(s: &Settings) -> Vec<SettingIssue> {
             err("alerts.delays", format!("the threshold of {kind} is over 7d"));
         }
     }
-    let compiled = compiled_min_firmware();
-    for m in &s.edges.min_firmware {
-        if m.target.trim().is_empty() || m.target.len() > 64 {
-            err("edges.min_firmware", "each entry needs a target".into());
-        }
-        let Some(v) = parse_firmware_version(&m.min) else {
-            err("edges.min_firmware", format!("{:?} is not a version", m.min));
-            continue;
-        };
-        if let Some(c) = compiled.iter().find(|c| c.target == m.target)
-            && let Some(cv) = parse_firmware_version(&c.min)
-            && v < cv
-        {
-            err(
-                "edges.min_firmware",
-                format!(
-                    "{} can't go below the release's minimum {} (it can only be raised)",
-                    m.target, c.min
-                ),
-            );
-        }
-    }
-    // A target left out keeps its compiled-in minimum (`EdgesSettings::effective_min_firmware`).
     out
 }
 
@@ -1245,7 +1178,6 @@ mod tests {
         assert_eq!(s.retention.query_logs.as_secs(), 72 * 3600);
         assert_eq!(s.retention.feed_checks.as_secs(), 60 * 86_400);
         assert!(!s.crosscheck.enabled);
-        assert_eq!(s.edges.min_firmware[0].target, "UCGF");
         assert!(validate(&s).is_empty(), "{:?}", validate(&s));
         let v = serde_json::to_value(&s).unwrap();
         let back: Settings = serde_json::from_value(v).unwrap();
@@ -1333,18 +1265,9 @@ mod tests {
         s.web.names = vec!["core.example.com".into()];
         s.edge_api.port = 8443;
         s.crosscheck.enabled = true;
-        s.edges.min_firmware = vec![FirmwareMin {
-            target: "UCGF".into(),
-            min: "5.0.0".into(),
-        }];
         let issues = validate(&s);
         let keys: Vec<&str> = issues.iter().map(|(k, _)| k.as_str()).collect();
-        for k in [
-            "web.names",
-            "edge_api.port",
-            "crosscheck.group",
-            "edges.min_firmware",
-        ] {
+        for k in ["web.names", "edge_api.port", "crosscheck.group"] {
             assert!(keys.contains(&k), "{k} in {issues:?}");
         }
     }
@@ -1481,40 +1404,6 @@ mod tests {
         // build.rs copies packaging/firmware.json verbatim (no fallback policy).
         assert_eq!(FIRMWARE_JSON, include_str!("../../../packaging/firmware.json"));
         assert!(!compiled_min_firmware().is_empty());
-    }
-
-    #[test]
-    fn compiled_firmware_minimum_always_applies() {
-        // core.md §11: "a release or an admin raises it": the effective minimum per target is
-        // the higher of the compiled-in one and the admin's.
-        let fm = |t: &str, v: &str| FirmwareMin {
-            target: t.into(),
-            min: v.into(),
-        };
-        let compiled = vec![fm("UCGF", "6.1.0")];
-        let mut e = EdgesSettings {
-            min_firmware: vec![fm("UCGF", "6.0.20")],
-        };
-        // Stored by an admin under an older release, then this release raised the minimum.
-        assert_eq!(
-            e.effective_min_firmware_with(&compiled),
-            vec![fm("UCGF", "6.1.0")]
-        );
-        e.min_firmware = vec![fm("UCGF", "6.2.0")];
-        assert_eq!(
-            e.effective_min_firmware_with(&compiled),
-            vec![fm("UCGF", "6.2.0")]
-        );
-        e.min_firmware = vec![fm("UDMPRO", "4.0.0")];
-        assert_eq!(
-            e.effective_min_firmware_with(&compiled),
-            vec![fm("UCGF", "6.1.0"), fm("UDMPRO", "4.0.0")]
-        );
-        // Leaving a target out isn't an error: its compiled minimum applies anyway.
-        let mut s = Settings::default();
-        s.edges.min_firmware = vec![];
-        assert!(validate(&s).is_empty(), "{:?}", validate(&s));
-        assert_eq!(s.edges.effective_min_firmware(), compiled_min_firmware());
     }
 
     #[test]

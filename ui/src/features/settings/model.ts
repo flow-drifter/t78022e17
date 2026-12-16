@@ -31,14 +31,13 @@ export const SETTINGS_TABS = [
   { id: "alerts", label: "Alerts" },
   { id: "dnssec", label: "Audits" },
   { id: "feeds", label: "Downloads and lookups" },
-  { id: "edges", label: "Edges" },
   { id: "export", label: "Backup and recovery" },
 ] as const;
 
 export type SettingsTab = (typeof SETTINGS_TABS)[number]["id"];
 
 /** The tabs whose settings share one draft and one save. The others act on their own. */
-export const FORM_TABS: readonly SettingsTab[] = ["web", "retention", "alerts", "dnssec", "feeds", "edges"];
+export const FORM_TABS: readonly SettingsTab[] = ["web", "retention", "alerts", "dnssec", "feeds"];
 
 /** Tab ids of the old Settings page that links and bookmarks may still carry. */
 export const OLD_TABS: Record<string, SettingsTab> = { resolver: "feeds", crosscheck: "dnssec" };
@@ -147,8 +146,6 @@ export const SETTINGS: SettingDef[] = [
   { key: "feeds.max_per_provider", tab: "feeds", label: "Most feeds per provider", help: "A feed provider that lists more files than this gets only this many feeds, and an alert says so.", control: { kind: "int", unit: "feeds", min: 1, max: 1000 } },
   { key: "lookups.verdict_delta_s", tab: "feeds", label: "Send new lookup verdicts to edges every", help: "How often verdicts from lookup providers that changed are sent to edges. Shorter reacts faster and sends more often.", control: { kind: "int", unit: "seconds", min: 10, max: 86_400 } },
   { key: "lists.profile_recheck_interval", tab: "feeds", label: "Rebuild browser lists at most every", help: "A browser list is trimmed to the names that still resolve. This is the most often a DNS change rebuilds it.", control: { kind: "duration", units: ["m", "h", "d"], minS: 60, maxS: null, range: "of at least 1 minute" } },
-  // Edges
-  { key: "edges.min_firmware", tab: "edges", label: "Oldest supported UniFi OS", help: "An edge on a device with older UniFi OS than this is reported as unsupported. A Picket release can raise the minimum; it cannot be set lower than the release's own.", control: { kind: "custom" } },
 ];
 
 /**
@@ -380,13 +377,6 @@ function isUnicast(text: string): boolean {
   return !/^[0:]+$/.test(t) && !/^ff[0-9a-f]{2}:/.test(t);
 }
 
-/** A UniFi OS version as core reads it: numbers joined by dots, a leading `v` allowed (settings.rs `parse_firmware_version`). */
-export function firmwareVersion(text: string): number[] | null {
-  const t = text.trim().replace(/^v+/, "");
-  if (!/^\d+(\.\d+)*$/.test(t) || t.length > 64) return null;
-  return t.split(".").map(Number);
-}
-
 /**
  * The page's own checks, the same rules core applies (settings.rs `validate`), so a typo is
  * named beside its field without a round trip. Core's answer stays the authority.
@@ -443,8 +433,6 @@ export function validate(v: Values): Record<string, string> {
   }
   const r = v.resolver as ResolverValue | undefined;
   if (r && r !== "system" && !r.group.trim()) bad.resolver = "Choose the upstream group core asks, or use the host's resolver.";
-  const fw = v["edges.min_firmware"] as FirmwareMin[] | undefined;
-  if (fw?.some((f) => !f.target.trim() || f.target.length > 64 || firmwareVersion(f.min) === null)) bad["edges.min_firmware"] = "Each row needs a device model and a version such as 6.0.17.";
   const delays = v["alerts.delays"] as Record<string, string> | undefined;
   const badDelays: string[] = [];
   for (const [kind, d] of Object.entries(delays ?? {})) {
@@ -468,7 +456,6 @@ export type Crosscheck = NonNullable<Settings["crosscheck"]> & {
 export type ResolverValue = NonNullable<Settings["resolver"]>;
 /** Core's resolver as a shared upstream group (#11): `{"group": "<id>"}`. */
 export type ResolverGroup = Exclude<ResolverValue, string>;
-export type FirmwareMin = { target: string; min: string };
 
 /** The settings a change to which takes effect later or reaches open sign-ins, among `keys`. */
 export function appliesLater(keys: string[]): { key: string; label: string; applies: Applies }[] {

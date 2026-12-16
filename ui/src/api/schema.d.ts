@@ -2868,13 +2868,6 @@ export type EdgeViewPage = {
     next_cursor: string | null;
 };
 
-export type EdgesSettings = {
-    /**
-     * Minimum UniFi OS version per target; a release or an admin raises it.
-     */
-    min_firmware?: Array<FirmwareMin>;
-};
-
 /**
  * The scope a profile's attachment of a lookup provider has, as the edge (sync) and core
  * (async) apply it (A-27; `lookups::scope::in_scope`).
@@ -3877,17 +3870,6 @@ export type FileSelect = {
      * else a path.
      */
     match: string;
-};
-
-export type FirmwareMin = {
-    /**
-     * The minimum UniFi OS version.
-     */
-    min: string;
-    /**
-     * The UniFi hardware target (e.g. `UCGF`).
-     */
-    target: string;
 };
 
 /**
@@ -8664,7 +8646,6 @@ export type Settings = {
     dnssec?: DnssecSettings;
     downloads?: DownloadsSettings;
     edge_api?: EdgeApiSettings;
-    edges?: EdgesSettings;
     feeds?: FeedsSettings;
     lanca?: LancaSettings;
     lists?: ListsSettings;
@@ -8776,12 +8757,6 @@ export type SettingsPatch = {
          * The edge API port (mTLS).
          */
         port?: number | null;
-    };
-    edges?: {
-        /**
-         * Minimum UniFi OS version per target; a release or an admin raises it.
-         */
-        min_firmware?: Array<FirmwareMin> | null;
     };
     feeds?: {
         /**
@@ -19510,7 +19485,6 @@ export interface components {
     EdgeUpdateRequest: EdgeUpdateRequest;
     EdgeView: EdgeView;
     EdgeViewPage: EdgeViewPage;
-    EdgesSettings: EdgesSettings;
     EffectiveScope: EffectiveScope;
     EffectiveView: EffectiveView;
     Effects: Effects;
@@ -19554,7 +19528,6 @@ export interface components {
     FileBody: FileBody;
     FilePrefix: FilePrefix;
     FileSelect: FileSelect;
-    FirmwareMin: FirmwareMin;
     FitState: FitState;
     FleetRollout: FleetRollout;
     FlushRequest: FlushRequest;

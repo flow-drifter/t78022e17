@@ -5,7 +5,6 @@ import { cn } from "@/lib/utils";
 export interface ObjectTab<T extends string> {
   id: T;
   label: string;
-  groupStart?: boolean;
   /**
    * A figure beside the label: how many are inside. Null: not read yet (shown as nothing). A count
    * that is not exact says so: `atLeast` when the read behind it stopped at its bound, `unknown`
@@ -122,7 +121,6 @@ export function ObjectTabs<T extends string>({
             className={cn(
               "inline-flex min-h-9 shrink-0 items-center gap-1.5 border-b-2 px-3 py-1.5 text-body whitespace-nowrap transition-colors focus-visible:-outline-offset-2 max-sm:px-2.5",
               selected ? "border-primary font-medium text-foreground" : "border-transparent text-muted-foreground hover:text-foreground",
-              t.groupStart && "relative before:absolute before:inset-y-2 before:-start-0.5 before:border-s",
             )}
           >
             {t.label}

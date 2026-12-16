@@ -935,7 +935,7 @@
   "resolves": {
    "how": "condition",
    "condition": null,
-   "when": "Resolved once the firmware the edge reported meets the minimum (its next hello, or a lower minimum)."
+   "when": "Resolved once the firmware the edge reported meets the minimum (its next hello)."
   },
   "from_query_records": false,
   "keeps_evidence": false

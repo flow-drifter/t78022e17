@@ -65,8 +65,8 @@ describe("Default or Set here", () => {
   });
 
   it("claims nothing where the document states no default", () => {
-    expect(schemaDefault("FirmwareMin", "target")).toBeUndefined();
-    expect(schemaProvenance("FirmwareMin", "target", "UCGF")).toBeNull();
-    expect(isSchemaDefault("FirmwareMin", "target", "UCGF")).toBe(false);
+    expect(schemaDefault("BindingBody", "object")).toBeUndefined();
+    expect(schemaProvenance("BindingBody", "object", "group-1")).toBeNull();
+    expect(isSchemaDefault("BindingBody", "object", "group-1")).toBe(false);
   });
 });
