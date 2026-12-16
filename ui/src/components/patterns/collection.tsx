@@ -101,7 +101,7 @@ function arrange<R>(rows: R[], ordered: R[], groupOf?: (row: R) => string, limit
     }
   }
   const arranged = groupOf ? [...groups.values()].flat() : ordered;
-  const sorted = limit === undefined ? arranged : arranged.slice(0, limit);
+  const sorted = arranged.slice(0, limit);
   const segments: { key?: string; rows: R[] }[] = [];
   for (const r of sorted) {
     const key = groupOf?.(r);
