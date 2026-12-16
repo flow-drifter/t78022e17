@@ -6,35 +6,16 @@ import { client, unwrap } from "@/api/http";
 import { qk } from "@/api/queries";
 import type { ResolvedView, UpstreamDef } from "@/api/types";
 import { isPlain, presetRefOf, sameJson, type PresetRef } from "@/features/lists/inherit";
-import type { PresetInfo } from "@/features/lists/live";
 
-/** `GET upstream-presets`: each with a sentence of what it is. */
+/** `GET upstream-presets`. */
 export function useUpstreamPresets() {
-  return useQuery({ queryKey: ["upstream-presets"], queryFn: ({ signal }) => unwrap(client.GET("/api/ui/v1/upstream-presets", { signal })).then((l) => l.map(withHelp("upstream"))), staleTime: Infinity });
+  return useQuery({ queryKey: ["upstream-presets"], queryFn: ({ signal }) => unwrap(client.GET("/api/ui/v1/upstream-presets", { signal })), staleTime: Infinity });
 }
 
 /** `GET upstream-group-presets`. */
 export function useGroupPresets() {
-  return useQuery({ queryKey: ["upstream-group-presets"], queryFn: ({ signal }) => unwrap(client.GET("/api/ui/v1/upstream-group-presets", { signal })).then((l) => l.map(withHelp("group"))), staleTime: Infinity });
+  return useQuery({ queryKey: ["upstream-group-presets"], queryFn: ({ signal }) => unwrap(client.GET("/api/ui/v1/upstream-group-presets", { signal })), staleTime: Infinity });
 }
-
-/** What each service's preset is, in a sentence (the API gives a title only). */
-const HELP: Record<"upstream" | "group", Record<string, string>> = {
-  group: {
-    quad9: "Quad9's four resolvers (9.9.9.9, 149.112.112.112 and two IPv6 addresses). Quad9 refuses names of known malware and phishing sites.",
-    nextdns: "Your NextDNS profile's four resolvers, with the filtering you set up at NextDNS.",
-    cloudflare: "1.1.1.1 and 1.0.0.1 over IPv4 and IPv6, by DNS over TLS, and DNS over HTTPS to 1.1.1.1. No filtering.",
-  },
-  upstream: {
-    quad9: "One of Quad9's resolver addresses, over DNS over TLS or DNS over HTTPS.",
-    nextdns: "One of your NextDNS profile's resolver addresses.",
-    cloudflare: "One of Cloudflare's resolver addresses (1.1.1.1, 1.0.0.1 or IPv6).",
-  },
-};
-
-const withHelp =
-  (kind: "upstream" | "group") =>
-  (p: { id: string; title: string; params_schema: unknown }): PresetInfo => ({ ...p, help: HELP[kind][p.id] });
 
 export const upstreamResolvedKey = (id: string) => [...qk.entity("upstreams", id), "resolved"] as const;
 export const groupResolvedKey = (id: string) => [...qk.entity("upstream-groups", id), "resolved"] as const;

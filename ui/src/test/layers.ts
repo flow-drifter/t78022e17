@@ -83,6 +83,23 @@ function overrideProv(inherited: Rec, path: string, presetId: string | null): Pr
   return prov;
 }
 
+/** The preset layer of a view core resolved: the leaves it says come from the preset, at their paths. */
+export function presetLayerOf(view: { inherited: Rec; provenance: Record<string, { source: string }> }): Rec {
+  const layer: Rec = {};
+  for (const [path, p] of Object.entries(view.provenance)) {
+    if (p.source !== "preset") continue;
+    const keys = keysOf(path);
+    const last = keys.pop() ?? "";
+    let in_ = layer;
+    for (const k of keys) {
+      in_[k] ??= {};
+      in_ = in_[k] as Rec;
+    }
+    in_[last] = at(view.inherited, path);
+  }
+  return layer;
+}
+
 /** The layers resolved: what is inherited (defaults, then the preset), what is in effect, and each leaf's provenance. */
 export function resolveLayers(defaults: unknown, preset: { id: string; layer: unknown } | null, stored: unknown, leaves: readonly string[] = []): { inherited: Rec; effective: Rec; provenance: Record<string, Prov> } {
   const presetLayer = preset?.layer ?? {};

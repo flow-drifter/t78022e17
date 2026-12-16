@@ -11,15 +11,15 @@
 import { W5 } from "./core-w5";
 import { reply, type Call, type Route } from "./mock-api";
 import { LOOKUP_LAYERS, isPlain } from "@/features/lists/inherit";
-import { resolveLayers } from "./layers";
+import { presetLayerOf, resolveLayers } from "./layers";
 import { deepEqual } from "@/lib/merge";
 
 type Rec = Record<string, unknown>;
 
 /** The code defaults core resolved for a draft without a preset. */
 const DEFAULTS = (W5["POST /lookup-providers/resolve (dns)"] as { body: { inherited: Rec } }).body.inherited;
-/** What the quad9 preset builds with no parameters. */
-const QUAD9 = (W5["POST /lookup-modules/dns/presets/quad9"] as { body: { config: Rec; category: string | null } }).body;
+/** What the quad9 preset gives with no parameters. */
+const QUAD9 = presetLayerOf((W5["POST /lookup-providers/resolve (quad9)"] as { body: Parameters<typeof presetLayerOf>[0] }).body);
 
 const isManaged = (k: string) => LOOKUP_LAYERS.managed.includes(k);
 
@@ -27,7 +27,7 @@ const isManaged = (k: string) => LOOKUP_LAYERS.managed.includes(k);
 function presetOf(ref: unknown): { layer: Rec | null; problem: string | null; id: string | null } {
   if (!isPlain(ref)) return { layer: null, problem: null, id: null };
   const id = typeof ref.id === "string" ? ref.id : "";
-  if (id === "quad9" && deepEqual(ref.params ?? {}, {})) return { layer: { config: QUAD9.config, ...(QUAD9.category ? { category: QUAD9.category } : {}) }, problem: null, id };
+  if (id === "quad9" && deepEqual(ref.params ?? {}, {})) return { layer: QUAD9, problem: null, id };
   return { layer: null, problem: id === "quad9" ? "parameters this mock core has no capture for" : `the module has no preset ${id}`, id };
 }
 

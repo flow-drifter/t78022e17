@@ -15,6 +15,7 @@ import { joinBind } from "@/features/network/addresses";
 import { groupTransport, groupUsers, readState, upstreamUsers, zoneUsers, type GroupNamers } from "@/features/network/references";
 import type { PresetInfo } from "@/features/lists/live";
 import { PresetOf } from "@/features/presets/preset-link";
+import { PresetPicker, PresetsButton } from "@/features/presets/preset-picker";
 import { useGroupPresets, useUpstreamPresets } from "./data";
 import { TRANSPORT_WORD } from "./group-page";
 import { UPSTREAMS_FOLLOW } from "./upstream-page";
@@ -309,19 +310,13 @@ export function UpstreamsPage() {
       <PageHeader
         title="Upstreams"
         description="An upstream is one resolver the edges ask, reached by IP address. A profile gets its answers through an upstream group; a forward zone sends the names of one DNS zone to a group of its own."
+        actions={<PresetsButton />}
       />
       <ConfigRollout followKey={UPSTREAMS_FOLLOW} title="The change's way to the edges" />
       <Panel
         title="Upstream groups"
         description="What a profile resolves through. A group's upstreams are all encrypted or all plain. A group may start from a preset, which gives it members and follows the service's changes."
-        actions={
-          <>
-            <Button asChild variant="ghost" size="sm">
-              <Link to="/presets">Presets</Link>
-            </Button>
-            <New to="/new/upstream-group">New upstream group</New>
-          </>
-        }
+        actions={<New to="/new/upstream-group">New upstream group</New>}
       >
         <QueryView query={groups} what="Upstream groups" rows={3}>
           {(list) => <Groups groups={list} upstreams={upstreams.data ?? []} profiles={profiles.data ?? []} zones={zones.data ?? []} namers={namers} users={groupUsersRead} presets={groupPresets.data} />}
@@ -361,6 +356,7 @@ export function UpstreamsPage() {
         </Link>
         .
       </Explain>
+      <PresetPicker page="upstreams" />
     </div>
   );
 }

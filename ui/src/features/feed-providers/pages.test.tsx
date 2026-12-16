@@ -119,7 +119,7 @@ describe("the provider collection", () => {
     expect(screen.getByText("2 new feeds to review")).toBeInTheDocument();
     expect(screen.getByRole("link", { name: "Review HaGeZi (2)" })).toHaveAttribute("href", "/feed-providers/hagezi?tab=files&show=review");
     // Adding one is a page, with the way to start in the address.
-    expect(screen.getByRole("link", { name: /Install a preset/ })).toHaveAttribute("href", "/new/feed-provider?start=preset");
+    expect(screen.getByRole("link", { name: "Presets" })).toHaveAttribute("href", "/feed-providers?presets=all");
     expect(screen.getByRole("link", { name: /Add a list by URL/ })).toHaveAttribute("href", "/new/feed-provider?start=url");
     expect(screen.getByRole("link", { name: /New provider/ })).toHaveAttribute("href", "/new/feed-provider?start=module");
   });

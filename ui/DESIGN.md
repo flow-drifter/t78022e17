@@ -39,7 +39,7 @@ tasks, not schema objects. On narrow screens the sidebar becomes a sheet behind 
 | **Protect** | Devices · Profiles | Who gets which protection? |
 | **Lists and lookups** | Feed providers · Feeds · Bundles · Safety checks · Lookup providers | What do we block, and where does it come from? |
 | **Network** | Edges · Listeners · Networks · Upstreams · DNSSEC audit · *LAN CA* | Where is it enforced, and how do answers get resolved? |
-| **System** | Status · Secrets (#122) · *Queues* (A-22) · Proxies · Presets · *Application logs* (A-23) · Browser extension · Settings · History | Is Picket itself healthy? What does this release ship? |
+| **System** | Status · Secrets (#122) · *Queues* (A-22) · Proxies · *Application logs* (A-23) · Browser extension · Settings · History | Is Picket itself healthy? |
 
 Items in italics appear when their page exists. Changes from today:
 
@@ -325,7 +325,7 @@ aside`, `FormSection tally`):
   "Start from" section instead.
 - A preset is always named **"Preset: _title_ (`id`)"**, never "Inherits from _title_" (next to an
   object of the same name that read as one object inheriting from another), and the name links to
-  the preset's entry on the **Presets** page (`features/presets/preset-link.tsx`).
+  the preset's entry in the **preset picker** (`features/presets/preset-link.tsx`).
 
 Lookup providers: a new provider names its preset by reference only; `POST
 /lookup-modules/{module}/resolve` with `{preset}` says what it inherits, and the draft follows it
@@ -374,13 +374,18 @@ parameters, a name and id, and a preview of the members core will build. The API
 members by id only, so a member core has not built yet (a draft's, one left out) is described from
 core's view of its upstream preset (API-NEEDS A-11, "Upstreams and groups").
 
-**Presets** (`features/presets/presets-page.tsx`, `/presets`, under System): every preset the
-release ships, one tab per kind (upstream groups, upstreams, lookup providers, feed providers),
-each entry with its title and id, its parameters, what it sets (a group preset's members and an
-upstream preset's endpoint from the draft endpoints with default parameters, a NextDNS preset once
-a profile ID is typed; a lookup preset's settings from `POST lookup-modules/{module}/resolve`; a
-feed preset's provider and feeds) and **Used by** (from the entity lists' `preset` fields).
-Read-only; an object chooses a preset on its own page.
+**The preset picker** (`features/presets/preset-picker.tsx`): the presets a page's objects can
+start from, in a sheet over the list, opened by the same **Presets** button in the header of
+Upstreams (groups and single upstreams), Lookup providers, Feed providers and Feeds (the presets
+that make a manual list). `?presets=all` opens it and `?presets=lookup-dns-quad9` opens it on one
+preset, where every preset badge leads. An entry says what the preset is (core's `description`)
+and **Used by** (from the entity lists' `preset` fields), and starts an object from it: **Use**
+opens the create page with the preset chosen (`?preset=quad9`, with `module=` for a lookup
+provider), **Install** or **Restore** sets a feed preset up in place and keeps what it did under
+the entry. **Details** has the parameters and what it sets: a group preset's members and an
+upstream preset's endpoint from the draft endpoints with default parameters (a NextDNS preset once
+a profile ID is typed), a lookup preset's settings from `POST lookup-modules/{module}/resolve`, a
+feed preset's provider and feeds. Core is asked for them only when Details opens.
 
 Profiles and edge settings (#71) keep their own forms: `$overrides` in the form's values holds the
 paths set here (`features/profiles/model.ts`, `features/edges/settings.tsx`), a change sets its

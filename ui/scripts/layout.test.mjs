@@ -366,14 +366,14 @@ test("the profile selector, its popup and row actions stay within a phone viewpo
 test("presets, a group's preset members and the new-group dialog fit a phone viewport (#12)", async () => {
   const page = await browser.newPage({ baseURL, isMobile: true, viewport: { width: 400, height: 800 } });
   const fits = async what => assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), 400, what);
-  for (const tab of ["groups", "upstreams", "lookup", "feeds"]) {
-    await open(page, `/presets?tab=${tab}`);
-    await page.getByRole("tabpanel").locator("[id]").first().waitFor();
-    await fits(`/presets?tab=${tab}`);
+  // The picker scrolls down, never sideways, with the longest entry's details open.
+  for (const [path, member] of [["/upstreams?presets=group-cloudflare", "one.one.one.one"], ["/upstreams?presets=upstream-quad9", "dns.quad9.net"], ["/lookup-providers?presets=lookup-dns-quad9", "Category: Security"], ["/feed-providers?presets=feed-hagezi", "HaGeZi Multi ULTIMATE"], ["/feeds?presets=feed-private-ipv4", "A manual list"]]) {
+    await open(page, path);
+    const picker = page.getByRole("dialog", { name: /^Presets for / });
+    await picker.getByText(member).first().waitFor();
+    assert.ok(await picker.evaluate(el => el.scrollWidth <= el.clientWidth), `${path} fits its sheet`);
+    await fits(path);
   }
-  await open(page, "/presets?tab=groups");
-  await page.getByRole("list", { name: "Members it gives" }).first().getByText("one.one.one.one").first().waitFor();
-  await fits("group preset members");
   await open(page, "/upstream-groups/quad9");
   const members = page.getByRole("list", { name: "Members from the preset" });
   await members.getByRole("button", { name: /^Include / }).first().waitFor();

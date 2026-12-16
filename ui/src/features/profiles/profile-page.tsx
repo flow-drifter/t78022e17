@@ -235,6 +235,13 @@ function NewProfileForm({ initial, initialOverrides }: Readonly<{ initial?: Part
   );
 }
 
+/**
+ * What a new profile starts with, as the profile core makes at the first setup does
+ * (`default_profile`, apps/picket-core/src/config/system.rs): the two system bundles of common
+ * allows and blocks, which cannot be deleted. Starting without any, it would block nothing.
+ */
+const STARTER: Partial<ProfileDef> = { allow: ["allow-common"], block: ["block-common"] };
+
 export function NewProfilePage() {
   const search: NewProfileSearch = useSearch({ strict: false });
   // The copy is drawn from one read of core's view of the original, made for this page: what it
@@ -273,7 +280,7 @@ export function NewProfilePage() {
           }}
         </QueryView>
       ) : (
-        <NewProfileForm />
+        <NewProfileForm initial={STARTER} />
       )}
     </div>
   );

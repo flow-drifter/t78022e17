@@ -1,28 +1,25 @@
-// "Preset: Quad9 (`quad9`)" wherever an object names a preset, linking to the preset's entry on the
-// Presets page (every preset the release ships, by kind: features/presets/presets-page.tsx).
-import { Link } from "@tanstack/react-router";
+// "Preset: Quad9 (`quad9`)" wherever an object names a preset, linking to the preset's entry in
+// the picker of the page that lists such objects (features/presets/preset-picker.tsx).
+import { Link, useLocation } from "@tanstack/react-router";
 import type { ResolvedLayer } from "@/api/types";
 import { presetRefOf } from "@/features/lists/inherit";
 import { PresetName } from "@/features/lists/live";
 import { cn } from "@/lib/utils";
+import { presetAnchor, type PresetKind } from "./search";
 
-/** The kinds of presets, each a tab of the Presets page. */
-export type PresetKind = "group" | "upstream" | "lookup" | "feed";
+/** The page whose picker holds a kind of preset. */
+const PRESET_PAGE = { group: "/upstreams", upstream: "/upstreams", lookup: "/lookup-providers", feed: "/feed-providers" } as const satisfies Record<PresetKind, string>;
 
-/** The Presets page's tab for a kind of preset. */
-export const PRESET_TAB = { group: "groups", upstream: "upstreams", lookup: "lookup", feed: "feeds" } as const satisfies Record<PresetKind, string>;
-export type PresetsTab = (typeof PRESET_TAB)[PresetKind];
-
-/** The anchor of a preset on the Presets page (a lookup module's presets are per module). */
-export const presetAnchor = (kind: PresetKind, id: string, module?: string) => (module ? `${kind}-${module}-${id}` : `${kind}-${id}`);
-
-/** A preset by title and id, linking to its entry on the Presets page; `badge` draws it as a chip. */
+/** A preset by title and id, linking to its entry in the picker; `badge` draws it as a chip. */
 export function PresetLink({ kind, title, id, module, badge, className }: { kind: PresetKind; title: string; id: string; module?: string; badge?: boolean; className?: string }) {
+  const to = PRESET_PAGE[kind];
+  // On the page itself its filters stay: the picker opens over the list as it is.
+  const here = useLocation({ select: (l) => l.pathname === to });
   return (
     <Link
-      to="/presets"
-      search={{ tab: PRESET_TAB[kind] }}
-      hash={presetAnchor(kind, id, module)}
+      to={to}
+      search={(prev) => ({ ...(here ? prev : {}), presets: presetAnchor(kind, id, module) })}
+      resetScroll={!here}
       className={cn(badge ? "inline-flex items-center rounded-md border px-1.5 py-0.5 text-caption hover:bg-accent" : "underline-offset-2 hover:underline", className)}
       data-slot="preset-link"
     >

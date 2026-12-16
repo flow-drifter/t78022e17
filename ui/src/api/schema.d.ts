@@ -5336,20 +5336,13 @@ export type LookupModuleInfo = {
 export type LookupModuleInfoList = Array<LookupModuleInfo>;
 
 /**
- * A preset's built config: it fills the form and is saved like one typed by hand.
- */
-export type LookupPresetBuilt = {
-    /**
-     * The category the preset suggests: `security`, `privacy` or `mixed`.
-     */
-    category?: string | null;
-    config: unknown;
-};
-
-/**
  * A lookup module preset.
  */
 export type LookupPresetInfo = {
+    /**
+     * What it is, in a sentence or two for an admin.
+     */
+    description: string;
     id: string;
     /**
      * The parameters' JSON Schema (the UI renders the form from it).
@@ -6497,13 +6490,6 @@ export type PolicyRow = {
      * edge applies the default one until a `PUT` of the policy confirms it again.
      */
     suspended?: string | null;
-};
-
-/**
- * A lookup module preset's parameters, as its params_schema describes them.
- */
-export type PresetParams = {
-    [key: string]: unknown;
 };
 
 /**
@@ -9860,6 +9846,10 @@ export type UpstreamGroupDraft = {
  * A preset as `GET upstream-presets` and `GET upstream-group-presets` list it.
  */
 export type UpstreamPresetInfo = {
+    /**
+     * What it is, in a sentence or two for an admin.
+     */
+    description: string;
     id: string;
     /**
      * The JSON schema of its parameters.
@@ -15651,53 +15641,6 @@ export type ListLookupModulesResponses = {
 
 export type ListLookupModulesResponse = ListLookupModulesResponses[keyof ListLookupModulesResponses];
 
-export type BuildLookupPresetData = {
-    body: PresetParams;
-    headers: {
-        'X-Picket-UI': '1';
-        /**
-         * The dataset the page read (`IdentityInfo.dataset`). When it isn't the one core serves, core refuses the change with 409 (`error.code` `dataset_replaced`) before the handler runs. Left out, no dataset is checked.
-         */
-        'X-Picket-Dataset'?: string;
-    };
-    path: {
-        module: string;
-        preset: string;
-    };
-    query?: never;
-    url: '/api/ui/v1/lookup-modules/{module}/presets/{preset}';
-};
-
-export type BuildLookupPresetErrors = {
-    /**
-     * No current session, by `error.code`: `unauthenticated`: the request carried no session cookie. `session_expired`: its cookie names no current session (signed out, idle or lifetime expiry, a password change, a restart). Neither answer sets a cookie: a `session_expired` may answer a request sent before a sign-in or a password change gave the browser a new one, so only signing out (`DELETE session`) clears it. Sign in again (`POST session`).
-     */
-    401: Error;
-    /**
-     * `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again.
-     */
-    409: Error;
-    /**
-     * `starting`: core is finishing an instance recovery (decision record 0240); nothing changed. Try again in a moment.
-     */
-    503: Error;
-    /**
-     * Error
-     */
-    default: Error;
-};
-
-export type BuildLookupPresetError = BuildLookupPresetErrors[keyof BuildLookupPresetErrors];
-
-export type BuildLookupPresetResponses = {
-    /**
-     * Success
-     */
-    200: LookupPresetBuilt;
-};
-
-export type BuildLookupPresetResponse = BuildLookupPresetResponses[keyof BuildLookupPresetResponses];
-
 export type ResolveLookupProviderDraftData = {
     body: LookupProviderDraft;
     headers: {
@@ -19599,7 +19542,6 @@ export interface components {
     LookupLimits: LookupLimits;
     LookupModuleInfo: LookupModuleInfo;
     LookupModuleInfoList: LookupModuleInfoList;
-    LookupPresetBuilt: LookupPresetBuilt;
     LookupPresetInfo: LookupPresetInfo;
     LookupProviderDef: LookupProviderDef;
     LookupProviderDefPage: LookupProviderDefPage;
@@ -19660,7 +19602,6 @@ export interface components {
     PolicyLabel: PolicyLabel;
     PolicyOption: PolicyOption;
     PolicyRow: PolicyRow;
-    PresetParams: PresetParams;
     PresetView: PresetView;
     PresetViewList: PresetViewList;
     Preview: Preview;
@@ -19993,7 +19934,6 @@ export interface operations {
   getLogTotals: { method: "GET"; data: GetLogTotalsData; response: GetLogTotalsResponse };
   getLogRecord: { method: "GET"; data: GetLogRecordData; response: GetLogRecordResponse };
   listLookupModules: { method: "GET"; data: ListLookupModulesData; response: ListLookupModulesResponse };
-  buildLookupPreset: { method: "POST"; data: BuildLookupPresetData; response: BuildLookupPresetResponse };
   resolveLookupProviderDraft: { method: "POST"; data: ResolveLookupProviderDraftData; response: ResolveLookupProviderDraftResponse };
   listLookupProviders: { method: "GET"; data: ListLookupProvidersData; response: ListLookupProvidersResponse };
   createLookupProviders: { method: "POST"; data: CreateLookupProvidersData; response: CreateLookupProvidersResponse };

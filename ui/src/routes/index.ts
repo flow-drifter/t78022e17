@@ -22,7 +22,6 @@ import * as dnssec from "./dnssec";
 import * as system from "./system";
 import * as browserExtension from "./browser-extension";
 import * as settings from "./settings";
-import * as presets from "./presets";
 import type { NavEntry } from "@/nav/types";
 
 /** Spread one by one, so the router keeps each route's path, parameters and search as types. */
@@ -47,7 +46,6 @@ export const routes = [
   ...system.routes,
   ...browserExtension.routes,
   ...settings.routes,
-  ...presets.routes,
 ];
 
 export const navEntries: NavEntry[] = [
@@ -70,5 +68,4 @@ export const navEntries: NavEntry[] = [
   ...system.nav,
   ...browserExtension.nav,
   ...settings.nav,
-  ...presets.nav,
 ];

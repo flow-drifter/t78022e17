@@ -5,7 +5,7 @@
 // A save sends the stored form: the managed fields, its own upstreams, the slots it leaves out and
 // its overrides.
 import * as React from "react";
-import { Link, useNavigate, useParams } from "@tanstack/react-router";
+import { Link, useNavigate, useParams, useSearch } from "@tanstack/react-router";
 import { useQueryClient } from "@tanstack/react-query";
 import { ArrowDownIcon, ArrowUpIcon, EyeOffIcon, PencilIcon, PlusIcon, XIcon } from "lucide-react";
 import { usePageDraftGuard } from "@/components/patterns/drafts";
@@ -18,7 +18,7 @@ import { PageHeader, Panel } from "@/components/patterns/page";
 import { PairBadge, PairBadges } from "@/components/patterns/pair-badge";
 import { IdSelect } from "@/components/patterns/select";
 import { ProvenanceAside, SettingField, liveClass, liveState } from "@/components/patterns/setting-field";
-import { ErrorState, QueryView } from "@/components/patterns/states";
+import { ErrorState, LoadingState, QueryView } from "@/components/patterns/states";
 import { Mono, SafeText } from "@/components/patterns/text";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
@@ -36,10 +36,12 @@ import { ChangePresetDialog, InheritsPanel, PresetParams, RemovePresetDialog, li
 import { joinBind } from "@/features/network/addresses";
 import { Choice } from "@/features/network/choice";
 import { IdField, idProblem, useNameAndId } from "@/features/network/id-field";
+import { slugFromName } from "@/lib/ids";
 import { MAX_ASKED_MEMBERS, consumersFrom, encryptedGroupProblem, groupTransport, groupUsers, isPlainUpstream, lookupGroupOf, lookupGroupProblem, resolverGroupOf, type GroupNamers } from "@/features/network/references";
 import { UsedBy, useDelete } from "@/features/network/used-by";
 import { MAX_PRESET_GROUP_ID, OWNED_SEP, getGroupResolved, resolveGroupDraft, useDraftView, useGroupPresets, useGroupResolved, usePresetMembers, type PresetMember } from "./data";
 import { PresetLink, presetLayerLink } from "@/features/presets/preset-link";
+import type { NewFromPresetSearch } from "@/features/presets/search";
 import { ProxyPicker } from "@/features/proxies/proxy-picker";
 import { UPSTREAMS_FOLLOW } from "./upstream-page";
 
@@ -128,8 +130,10 @@ function idError(id: string, hasPreset: boolean): string | null {
 }
 
 function presetError(v: GroupValues, presets: PresetInfo[] | undefined): string | null {
-  const schema = presets?.find((p) => p.id === v.preset?.id)?.params_schema;
-  return v.preset && schema ? paramsProblem(schema, v.preset.params) : null;
+  if (!v.preset || !presets) return null;
+  const info = presets.find((p) => p.id === v.preset?.id);
+  // An address can name any preset (`?preset=`).
+  return info ? paramsProblem(info.params_schema, v.preset.params) : `This release has no preset ${v.preset.id}. Choose another, or none.`;
 }
 
 /** The group's upstreams: at least one (unless its preset's members are still being read), all of one kind, and only encrypted ones through a proxy. */
@@ -438,7 +442,7 @@ function StartFrom({ presets, value, onChange, field }: { presets: PresetInfo[];
     <FormSection title="Start from" description="A preset gives the group its upstreams and settings, and the group follows the preset's later changes. You can still leave members out, add upstreams of your own, and set any setting yourself." errors={field.error ? 1 : 0}>
       <Choice
         legend="Start from"
-        options={[...presets.map((p) => ({ value: p.id, label: `${p.title} (${p.id})`, help: p.help })), { value: "", label: "Start empty", help: "Choose your own upstreams, from those under Upstreams." }]}
+        options={[...presets.map((p) => ({ value: p.id, label: `${p.title} (${p.id})`, help: p.description })), { value: "", label: "Start empty", help: "Choose your own upstreams, from those under Upstreams." }]}
         value={value?.id ?? ""}
         onChange={(id) => onChange(id ? { id, params: {} } : null)}
         field={{ id: `${field.id}-choice`, error: null }}
@@ -645,7 +649,14 @@ function GroupInherits({ v, view, source, isSet, children }: { v: GroupValues; v
  * closes; `onSaved` gets the new group's id; `compact` keeps to what making one needs; `suggest`
  * is the preset it starts on).
  */
-export function GroupForm({
+export function GroupForm(props: React.ComponentProps<typeof GroupFormBody>) {
+  const presets = useGroupPresets();
+  // A group made from a suggested preset starts with the preset's name.
+  if (props.suggest && presets.isPending) return <LoadingState rows={4} />;
+  return <GroupFormBody {...props} />;
+}
+
+function GroupFormBody({
   saved,
   view,
   onSaved,
@@ -669,7 +680,12 @@ export function GroupForm({
   const edges = useEdgeStatuses();
   const save = useSaveEntity("upstream-groups");
   const guard = usePageDraftGuard();
-  const start = React.useMemo(() => (view ? valuesOf(view) : { ...START, preset: suggest ? { id: suggest, params: {} } : null }), [view, suggest]);
+  const start = React.useMemo(() => {
+    if (view) return valuesOf(view);
+    const preset = suggest ? { id: suggest, params: {} } : null;
+    const name = suggestedName(presets.data, preset);
+    return { ...START, preset, name, id: slugFromName(name) };
+  }, [view, suggest, presets.data]);
   // What the draft inherits: core's view of the saved group, or of the draft while it names
   // another preset (or is new).
   const [preset, setPreset] = React.useState<PresetRef | null>(start.preset);
@@ -735,12 +751,6 @@ export function GroupForm({
     // A name that is still the one the previous preset suggested follows the new one.
     if (!saved && (v.name === "" || v.name === suggestedName(presets.data, v.preset))) names.setName(suggestedName(presets.data, p));
   };
-  React.useEffect(() => {
-    // A group made from a suggested preset starts with its name.
-    if (!saved && start.preset && v.name === "" && presets.data) names.setName(suggestedName(presets.data, start.preset));
-    // Once, when the presets are read.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [presets.data]);
   const strategyProv = live.prov("strategy", (x) => label(GROUP_STRATEGY, typeof x === "string" ? x : ""));
   const showOwn = !compact || !v.preset;
   return (
@@ -866,10 +876,11 @@ const CRUMB = { label: "Upstreams", to: "/upstreams" } as const;
 
 export function NewUpstreamGroupPage() {
   const navigate = useNavigate();
+  const { preset }: NewFromPresetSearch = useSearch({ strict: false });
   return (
     <div className="space-y-4">
       <PageHeader title="New upstream group" crumbs={[CRUMB, { label: "New upstream group" }]} description="An upstream group is the set of resolvers a profile, or a forward zone, gets its answers from." />
-      <GroupForm onSaved={(id) => void navigate({ to: "/upstream-groups/$groupId", params: { groupId: id } })} />
+      <GroupForm suggest={preset} onSaved={(id) => void navigate({ to: "/upstream-groups/$groupId", params: { groupId: id } })} />
     </div>
   );
 }

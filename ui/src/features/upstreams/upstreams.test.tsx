@@ -88,7 +88,7 @@ describe("the Upstreams page", () => {
     expect(within(row).getByRole("link", { name: "Cloudflare DoT 1.1.1.1" })).toHaveAttribute("href", "/upstreams/cloudflare--dot-v4a");
     expect(within(row).getByText(/Encrypted · picks: Fastest/)).toBeInTheDocument();
     // Its preset by title and id, linking to the preset's entry on the Presets page.
-    await waitFor(() => expect(within(row).getByRole("link", { name: "Preset: Cloudflare (cloudflare)" })).toHaveAttribute("href", "/presets?tab=groups#group-cloudflare"), T);
+    await waitFor(() => expect(within(row).getByRole("link", { name: "Preset: Cloudflare (cloudflare)" })).toHaveAttribute("href", "/upstreams?presets=group-cloudflare"), T);
     await waitFor(() => expect(within(row).getByRole("link", { name: "Default" })).toHaveAttribute("href", "/profiles/default"), T);
     const upstreams = screen.getByRole("table", { name: "Upstreams" });
     const router = within(upstreams).getByRole("link", { name: "Router" }).closest("tr") as HTMLElement;
@@ -97,7 +97,7 @@ describe("the Upstreams page", () => {
     const member = within(upstreams).getByRole("link", { name: "Cloudflare DoH 1.1.1.1" }).closest("tr") as HTMLElement;
     expect(within(member).getByRole("link", { name: "From group Cloudflare" })).toHaveAttribute("href", "/upstream-groups/cloudflare");
     const ecs = within(upstreams).getByRole("link", { name: "Quad9 ECS" }).closest("tr") as HTMLElement;
-    expect(within(ecs).getByRole("link", { name: "Preset: Quad9 (quad9)" })).toHaveAttribute("href", "/presets?tab=upstreams#upstream-quad9");
+    expect(within(ecs).getByRole("link", { name: "Preset: Quad9 (quad9)" })).toHaveAttribute("href", "/upstreams?presets=upstream-quad9");
     // The admin's own come first, the members after.
     expect(within(upstreams).getAllByRole("row")[1]).toHaveTextContent("Router");
     const zones = screen.getByRole("table", { name: "Forward zones" });
@@ -431,7 +431,7 @@ describe("an upstream group", () => {
     const form = await screen.findByRole("form", { name: "Edit upstream group" }, T);
     const chain = await screen.findByRole("list", { name: "Where its settings come from" }, T);
     expect(chain).toHaveTextContent("Picket's defaults");
-    expect(within(chain).getByRole("link", { name: "Preset: Cloudflare (cloudflare)" })).toHaveAttribute("href", "/presets?tab=groups#group-cloudflare");
+    expect(within(chain).getByRole("link", { name: "Preset: Cloudflare (cloudflare)" })).toHaveAttribute("href", "/upstreams?presets=group-cloudflare");
     expect(chain).toHaveTextContent("This group (nothing set here)");
     // The preset's members, read-only, each a link to the member, in the preset's order.
     const members = await within(form).findByRole("list", { name: "Members from the preset" }, T);

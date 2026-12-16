@@ -1,7 +1,7 @@
 // One lookup provider (DESIGN §3 object page): Overview (who asks it, its self-test, its state on
 // core, Test now and Flush), Settings, and Activity. Creating one is a page at /new/lookup-provider.
 import * as React from "react";
-import { Link, useNavigate, useParams } from "@tanstack/react-router";
+import { Link, useNavigate, useParams, useSearch } from "@tanstack/react-router";
 import { useQueryClient } from "@tanstack/react-query";
 import { PencilIcon, RotateCcwIcon, XIcon } from "lucide-react";
 import { AttentionCallout } from "@/components/patterns/attention";
@@ -33,9 +33,11 @@ import { DeleteObject, useUses } from "@/features/lists/delete";
 import { EditFrame, LockNote, draftLock, marked } from "@/features/lists/edit-frame";
 import { useListsForm, type Inherit } from "@/features/lists/entity-form";
 import { checkNameId } from "@/features/lists/id-field";
-import { LOOKUP_LAYERS, keysOf, overridesOf, presetLayer, presetRefOf, presetTitle, sameJson, under, type PresetRef } from "@/features/lists/inherit";
+import { LOOKUP_LAYERS, keysOf, overridesOf, presetLayer, presetRefOf, presetTitle, rebase, sameJson, under, type PresetRef } from "@/features/lists/inherit";
 import { ChangePresetDialog, InheritsPanel, PresetParams, RemovePresetDialog, presetOfView, type PresetField } from "@/features/lists/live";
+import { Choice } from "@/features/network/choice";
 import { PresetOf, presetLayerLink } from "@/features/presets/preset-link";
+import type { NewFromPresetSearch } from "@/features/presets/search";
 import { LookupActivity } from "./activity";
 import { getResolved, lookupFollowKey, profilesAsking, providerWarnings, resetConnection, resolveDraft, useDraftResolved, useLookupModules, useResolvedProvider, type LookupModule, type Network } from "./data";
 import { LookupOverview } from "./overview";
@@ -369,39 +371,35 @@ export function LookupProviderPage() {
   );
 }
 
+/** A lookup module's preset as one choice: presets are per module, so the choice names both. */
+const choiceOf = (module: string, preset: string) => `${module}/${preset}`;
+
 /**
- * A preset the new provider inherits from (#12): only the reference is saved. Core builds its
- * connection settings and category from the parameters, as each release does; what it gives
- * shows in the settings below as "From preset …".
+ * "Start from": a preset of any module, or none. A preset says which module the provider is of, so
+ * it is chosen first; only its reference is saved. Core builds its connection settings and category
+ * from the parameters, as each release does, and what it gives shows in the settings below.
  */
-function PresetChoice({ module, value, onChange, problem, note }: { module: LookupModule; value: PresetRef | null; onChange: (p: PresetRef | null) => void; problem: string | null | undefined; /** What choosing it changes here (a saved provider's preset changed). */ note?: string | null }) {
-  const preset = module.presets.find((p) => p.id === value?.id);
-  const schema = preset?.params_schema as SchemaRoot | undefined;
-  if (module.presets.length === 0) return null;
+function StartFrom({ modules, module, value, onChange, problem, field }: { modules: LookupModule[]; module: string; value: PresetRef | null; onChange: (module: string, p: PresetRef | null) => void; problem: string | null | undefined; field: { id: string; error: string | null } }) {
+  const all = modules.flatMap((m) => m.presets.map((p) => ({ m, p })));
+  if (all.length === 0) return null;
+  const preset = all.find(({ m, p }) => m.id === module && p.id === value?.id)?.p;
   return (
     <FormSection
-      title="Inherit from a preset"
-      description="Optional. A preset gives the connection settings and the category from a few parameters. The provider inherits them as Picket builds them: a later release's change to the preset reaches it without a save, except where a setting is set here."
+      title="Start from"
+      description="A preset gives the connection settings and the category from a few parameters. The provider inherits them as Picket builds them: a later release's change to the preset reaches it without a save, except where a setting is set here."
+      errors={problem ? 1 : 0}
     >
-      <Field label="Preset">
-        {(control) => (
-          <IdSelect
-            {...control}
-            value={value?.id ?? null}
-            onChange={(id) => onChange(id ? { id, params: {} } : null)}
-            nullable
-            noneLabel="No preset"
-            options={module.presets.map((p) => ({ value: p.id, label: p.title }))}
-            className="w-full sm:w-80"
-          />
-        )}
-      </Field>
-      {schema && value && <PresetParams schema={schema} value={value.params} onChange={(params) => onChange({ id: value.id, params })} idPrefix="preset" />}
-      {note && (
-        <p className="text-small text-muted-foreground" data-slot="preset-note">
-          {note}
-        </p>
-      )}
+      <Choice
+        legend="Start from"
+        options={[...all.map(({ m, p }) => ({ value: choiceOf(m.id, p.id), label: `${p.title} (${p.id})`, help: p.description })), { value: "", label: "No preset", help: "Choose the module and set how the service is asked yourself." }]}
+        value={value ? choiceOf(module, value.id) : ""}
+        onChange={(x) => {
+          const to = all.find(({ m, p }) => choiceOf(m.id, p.id) === x);
+          onChange(to?.m.id ?? module, to ? { id: to.p.id, params: {} } : null);
+        }}
+        field={field}
+      />
+      {preset && value && <PresetParams schema={preset.params_schema} value={value.params} onChange={(params) => onChange(module, { id: value.id, params })} idPrefix="preset" />}
       {problem && (
         <p role="alert" className="text-small text-critical-foreground" data-slot="preset-problem">
           Core cannot apply this preset: {problem}
@@ -411,14 +409,20 @@ function PresetChoice({ module, value, onChange, problem, note }: { module: Look
   );
 }
 
-function NewProviderForm({ modules, unavailable }: { modules: LookupModule[]; unavailable: unknown }) {
+function NewProviderForm({ modules, unavailable, from }: { modules: LookupModule[]; unavailable: unknown; /** What the address asks to start from: a preset, and core's view of a draft with it. */ from: { module: string; preset: PresetRef; view: ResolvedView | undefined } | null }) {
   const navigate = useNavigate();
   const all = useEntities("lookup-providers");
   const taken = React.useMemo(() => (all.data ?? []).map((p) => p.id ?? ""), [all.data]);
-  const start = React.useMemo(() => schemaDefault("LookupProviderDef") as LookupProviderDef, []);
+  // Started from a preset, the form begins with what the preset gives: nothing is unsaved yet.
+  const start = React.useMemo(() => {
+    const none = schemaDefault("LookupProviderDef") as LookupProviderDef;
+    if (!from) return none;
+    const named = { ...none, module: from.module, preset: from.preset };
+    return from.view ? rebase(named, [], from.view.inherited, LOOKUP_LAYERS, moduleDisplay(modules.find((m) => m.id === from.module))) : named;
+  }, [from, modules]);
   // The module and the preset, as core is asked what they give (`POST lookup-modules/{module}/resolve`).
   // They follow the form's values (set below), so Discard changes puts them back too.
-  const [choice, setChoice] = React.useState<{ module: string; preset: PresetRef | null }>({ module: "", preset: null });
+  const [choice, setChoice] = React.useState<{ module: string; preset: PresetRef | null }>({ module: from?.module ?? "", preset: from?.preset ?? null });
   const draft = useDraftResolved(choice.module || undefined, choice.preset);
   // Core's answer for this module and preset (not an earlier choice's, kept while this one is read).
   const drafted = draft.data && (draft.data.stored as { module?: unknown } | null)?.module === choice.module && sameJson(presetRefOf(draft.data.stored), choice.preset) ? draft.data : undefined;
@@ -446,7 +450,6 @@ function NewProviderForm({ modules, unavailable }: { modules: LookupModule[]; un
   const f = api.field("module");
   const now = { module: api.v.module ?? "", preset: presetRefOf(api.v) };
   if (!sameJson(now, choice)) setChoice(now);
-  const setPreset = (preset: PresetRef | null) => api.set("preset", preset);
   // What a dns provider doesn't take, set while another module was chosen: a trust store (its
   // servers carry their own) and the HTTP routes (#66: its queries follow its servers' group).
   // Core refuses each; between HTTP modules they stay.
@@ -455,49 +458,63 @@ function NewProviderForm({ modules, unavailable }: { modules: LookupModule[]; un
     api.reset("proxy");
     api.reset("dns_group");
   };
+  const setModule = (id: string) => {
+    if (id === (api.v.module ?? "")) return;
+    api.set("module", id);
+    // A dns provider's servers carry their own trust: core refuses a store on it.
+    if (id === "dns") clearForDns();
+    // Another module's settings set here mean nothing to this one.
+    api.reset("config");
+  };
   return (
     <FormShell form={api.form} unshown={api.unshown} label="New lookup provider" labels={api.labels} saveLabel="Create lookup provider" savingLabel="Creating…" guard={api.guard}>
       {api.held.scope(
         <>
+          <StartFrom
+            modules={modules}
+            module={choice.module}
+            value={choice.preset}
+            onChange={(m, preset) => {
+              setModule(m);
+              api.set("preset", preset);
+            }}
+            problem={drafted?.preset_problem}
+            field={api.field("preset")}
+          />
           <LookupBasics api={api} />
-          <FormSection title="Module" errors={api.errorsIn(["module"])}>
-            <Field id={f.id} label="Module" required error={f.error} help="The kind of service: how it is asked and how its answers are read. It cannot be changed after the provider is created.">
-              {(control) =>
-                modules.length > 0 ? (
-                  <IdSelect
-                    {...control}
-                    value={api.v.module || null}
-                    nullable
-                    noneLabel="Choose a module"
-                    className="w-full sm:w-80"
-                    options={modules.map((m) => ({ value: m.id }))}
-                    onChange={(v) => {
-                      api.set("module", v ?? "");
-                      api.set("preset", null);
-                      // A dns provider's servers carry their own trust: core refuses a store on it.
-                      if (v === "dns") clearForDns();
-                      // Another module's settings set here mean nothing to this one.
-                      api.reset("config");
-                    }}
-                  />
-                ) : (
-                  <input
-                    {...control}
-                    className="h-9 w-full rounded-md border bg-background px-3 font-mono text-body sm:w-80"
-                    value={api.v.module ?? ""}
-                    onChange={(e) => {
-                      api.set("module", e.target.value);
-                      if (e.target.value === "dns") clearForDns();
-                    }}
-                    placeholder="http_json"
-                    autoComplete="off"
-                  />
-                )
-              }
-            </Field>
-            {unavailable ? <Explain>Core's lookup modules could not be read ({errorMessage(unavailable)}), so the module is typed and its settings are edited as JSON.</Explain> : null}
-          </FormSection>
-          {module && <PresetChoice key={module.id} module={module} value={choice.preset} onChange={setPreset} problem={drafted?.preset_problem} />}
+          {/* A preset is of one module: there is nothing to choose while one is named. */}
+          {!choice.preset && (
+            <FormSection title="Module" errors={api.errorsIn(["module"])}>
+              <Field id={f.id} label="Module" required error={f.error} help="The kind of service: how it is asked and how its answers are read. It cannot be changed after the provider is created.">
+                {(control) =>
+                  modules.length > 0 ? (
+                    <IdSelect
+                      {...control}
+                      value={api.v.module || null}
+                      nullable
+                      noneLabel="Choose a module"
+                      className="w-full sm:w-80"
+                      options={modules.map((m) => ({ value: m.id }))}
+                      onChange={(v) => setModule(v ?? "")}
+                    />
+                  ) : (
+                    <input
+                      {...control}
+                      className="h-9 w-full rounded-md border bg-background px-3 font-mono text-body sm:w-80"
+                      value={api.v.module ?? ""}
+                      onChange={(e) => {
+                        api.set("module", e.target.value);
+                        if (e.target.value === "dns") clearForDns();
+                      }}
+                      placeholder="http_json"
+                      autoComplete="off"
+                    />
+                  )
+                }
+              </Field>
+              {unavailable ? <Explain>Core's lookup modules could not be read ({errorMessage(unavailable)}), so the module is typed and its settings are edited as JSON.</Explain> : null}
+            </FormSection>
+          )}
           {api.v.module ? <LookupConnection api={api} module={module} /> : null}
           <LookupBehaviour api={api} />
         </>,
@@ -515,7 +532,14 @@ function NewProviderForm({ modules, unavailable }: { modules: LookupModule[]; un
 }
 
 export function NewLookupProviderPage() {
+  const search: NewFromPresetSearch = useSearch({ strict: false });
   const modules = useLookupModules();
+  // A module core does not list is ignored; a preset it lacks is said by its view (`preset_problem`).
+  const module = modules.data?.find((m) => m.id === search.module)?.id;
+  const preset = React.useMemo<PresetRef | null>(() => (search.preset ? { id: search.preset, params: {} } : null), [search.preset]);
+  const named = module !== undefined && preset !== null;
+  const view = useDraftResolved(named ? module : undefined, preset);
+  const from = React.useMemo(() => (named ? { module, preset, view: view.data } : null), [named, module, preset, view.data]);
   return (
     <div className="space-y-4">
       <PageHeader
@@ -531,7 +555,7 @@ export function NewLookupProviderPage() {
           </>
         }
       />
-      {modules.data === undefined && !modules.error ? <LoadingState rows={6} /> : <NewProviderForm modules={modules.data ?? []} unavailable={modules.data === undefined ? modules.error : null} />}
+      {(modules.data === undefined && !modules.error) || (named && view.isPending) ? <LoadingState rows={6} /> : <NewProviderForm from={from} modules={modules.data ?? []} unavailable={modules.data === undefined ? modules.error : null} />}
     </div>
   );
 }

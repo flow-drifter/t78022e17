@@ -669,7 +669,6 @@ function waveFiveRefusals(method: string, template: string, query: URLSearchPara
         break;
     }
   }
-  if (method === "POST" && template === "/lookup-modules/{module}/presets/{preset}" && JSON.stringify(body ?? null).length > 64 * 1024) bad(422, "preset parameters are limited to 64 KiB");
   if (method === "PUT" && template === "/settings") {
     // A rotation's own refusals come first; a stale base is found in the write's transaction.
     const before = out.length;

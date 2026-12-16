@@ -2873,6 +2873,7 @@
  "/upstream-presets": [
   {
    "id": "cloudflare",
+   "description": "One of Cloudflare's resolver addresses (1.1.1.1, 1.0.0.1 or IPv6).",
    "title": "Cloudflare",
    "params_schema": {
     "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -2931,6 +2932,7 @@
   },
   {
    "id": "quad9",
+   "description": "One of Quad9's resolver addresses, over DNS over TLS or DNS over HTTPS.",
    "title": "Quad9",
    "params_schema": {
     "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -2989,6 +2991,7 @@
   },
   {
    "id": "nextdns",
+   "description": "One of your NextDNS profile's resolver addresses.",
    "title": "NextDNS",
    "params_schema": {
     "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -3057,6 +3060,7 @@
  "/upstream-group-presets": [
   {
    "id": "cloudflare",
+   "description": "1.1.1.1 and 1.0.0.1 over IPv4 and IPv6, by DNS over TLS, and DNS over HTTPS to 1.1.1.1. No filtering.",
    "title": "Cloudflare",
    "params_schema": {
     "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -3068,6 +3072,7 @@
   },
   {
    "id": "quad9",
+   "description": "Quad9's four resolvers (9.9.9.9, 149.112.112.112 and two IPv6 addresses). Quad9 refuses names of known malware and phishing sites.",
    "title": "Quad9",
    "params_schema": {
     "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -3096,6 +3101,7 @@
   },
   {
    "id": "nextdns",
+   "description": "Your NextDNS profile's four resolvers, with the filtering you set up at NextDNS.",
    "title": "NextDNS",
    "params_schema": {
     "$schema": "https://json-schema.org/draft/2020-12/schema",

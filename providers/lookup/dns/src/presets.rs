@@ -163,12 +163,14 @@ pub fn presets() -> Vec<Preset> {
         Preset {
             id: "quad9",
             title: "Quad9",
+            description: "Asks Quad9 whether it blocks a name: known malware and phishing sites. Tests itself every hour.",
             params_schema: schemars::schema_for!(Quad9PresetParams),
             build: build_quad9,
         },
         Preset {
             id: "nextdns",
             title: "NextDNS",
+            description: "Asks your NextDNS profile whether it blocks a name, with the filtering you set up at NextDNS. Tests itself every hour once you name a site on your denylist.",
             params_schema: schemars::schema_for!(NextDnsPresetParams),
             build: build_nextdns,
         },

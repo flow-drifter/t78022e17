@@ -1253,7 +1253,6 @@ mod tests {
             "/api/ui/v1/bundles/{id}/explain",
             "/api/ui/v1/browser-lists",
             "/api/ui/v1/lookup-modules",
-            "/api/ui/v1/lookup-modules/{module}/presets/{preset}",
             "/api/ui/v1/lookup-providers/{id}/flush",
             "/api/ui/v1/lookup-providers/{id}/test",
             "/api/ui/v1/lookup-providers/{id}/status",

@@ -93,6 +93,8 @@ pub type PresetBuild = fn(&serde_json::Value) -> anyhow::Result<(serde_json::Val
 pub struct Preset {
     pub id: &'static str,
     pub title: &'static str,
+    /// What the service is and what the preset sets up, in a sentence or two for an admin.
+    pub description: &'static str,
     pub params_schema: schemars::Schema,
     pub build: PresetBuild,
 }

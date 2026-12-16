@@ -229,13 +229,13 @@ export function PresetParams({ schema, value, onChange, idPrefix }: { schema: un
   );
 }
 
-/** A preset to choose: what the list endpoints give, with a sentence of what it is where the page has one. */
+/** A preset to choose, as core lists it. */
 export interface PresetInfo {
   id: string;
   title: string;
+  /** What it is, in a sentence or two. */
+  description: string;
   params_schema: unknown;
-  /** What it is, in a sentence. */
-  help?: string;
 }
 
 /** One setting whose inherited value a preset change can change: its path, label and how its value is said. */
@@ -369,7 +369,7 @@ export function ChangePresetDialog({
         </DialogHeader>
         <Choice
           legend="Preset"
-          options={presets.map((p) => ({ value: p.id, label: presetText(p.title, p.id), help: p.help }))}
+          options={presets.map((p) => ({ value: p.id, label: presetText(p.title, p.id), help: p.description }))}
           value={choice.id}
           onChange={(id) => setChoice({ id, params: {} })}
           field={{ id: "change-preset-id", error: null }}

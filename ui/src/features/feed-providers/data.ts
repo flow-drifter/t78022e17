@@ -328,7 +328,7 @@ export function useModulePresets(module: string | undefined) {
   const presets = useFeedPresets();
   return (presets.data ?? [])
     .filter((p) => (p.provider as { module?: unknown } | null | undefined)?.module === module)
-    .map((p) => ({ id: p.id, title: p.title, params_schema: {}, help: p.description }));
+    .map((p) => ({ id: p.id, title: p.title, params_schema: {}, description: p.description }));
 }
 
 /** What the module's form shows where nothing is inherited: the module's own defaults (it applies them to what it isn't given). */
