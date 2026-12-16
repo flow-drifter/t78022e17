@@ -104,9 +104,9 @@ export function seedUniFi(devices: SeenDevice[], now: number, consoleIcon?: stri
     });
   }
   stations.push(
-    { ...atCabin, id: stationId(50), name: "Cabin gateway", mac: mac(50), is_gateway: true, adoption: "adopted",
+    { ...atCabin, id: stationId(50), name: "Cabin gateway", mac: mac(50), ips: ["192.168.7.1"], is_gateway: true, adoption: "adopted",
       profiles: ["default"], allowed: [], connected: false, last_seen: seen - 11520, effective: [] },
-    { ...atCabin, id: stationId(51), name: "Weather station", mac: mac(51), network_id: ids.cabinLan,
+    { ...atCabin, id: stationId(51), name: "Weather station", mac: mac(51), ips: ["192.168.7.12"], network_id: ids.cabinLan,
       active: false, profiles: [], allowed: [], wired: true, uplink: { switch_mac: mac(50), port: 2 }, last_seen: seen - 11520, effective: [] },
   );
   return {
@@ -136,32 +136,39 @@ function access(d: Station, bindings: BindingView[], revision: string, edge = ho
   return { ...base, ordinary, named: { profiles: named, refusal: named.length ? null : ordinary.refusal } };
 }
 
+/** The profile a client or device gets now, and why; the reason it gets none otherwise. */
+export const ordinaryAccess = (u: Inventory, d: Station) => access(d, u.bindings, assignment(u), d.edge).ordinary;
+
+/** The UniFi devices between a client or device and its gateway, nearest first. */
+function parentsOf(u: Inventory, uplink: Station["uplink"]): DeviceContext["parents"] {
+  const above = u.stations.find(d => uplink && d.mac === (uplink.ap_mac ?? uplink.switch_mac));
+  if (!above) return [];
+  return [{ mac: above.mac, name: above.name, port: uplink?.port, port_name: uplink?.port_name }, ...parentsOf(u, above.uplink)];
+}
+
 // Keep a snapshot for each retained query. The console moved from the office to the
 // living room an hour ago, after the answers that the delayed feed alert reports.
 export function captureQueries(s: DemoState) {
   const u = s.unifi;
   for (const r of s.logs) {
-    if (r.edge !== home || !r.device) continue;
-    const d = u.stations.find(d => d.edge === home && (d.mac === r.device || ("hostname" in d && d.hostname === r.device)));
-    if (!d || isDevice(d)) continue;
-    const earlier = d.hostname === "kids-console" && Date.parse(r.ts) < s.startedAt - 3600000;
-    const link: ClientView["uplink"] = earlier ? desk : d.uplink;
-    const policy = access(d, u.bindings, earlier ? "home-41" : assignment(u));
-    const facts = { mac: d.mac, device_key: "mac:" + d.mac, assignment: policy.assignment, network: d.network_id,
-      selected: policy.ordinary.selected };
+    const d = u.stations.find(d => d.edge === r.edge && d.mac === r.device);
+    if (!d) continue;
+    const client = isDevice(d) ? undefined : d;
+    const earlier = client?.hostname === "kids-console" && Date.parse(r.ts) < s.startedAt - 3600000;
+    const link = earlier ? desk : d.uplink;
+    const policy = access(d, u.bindings, earlier ? "home-41" : assignment(u), d.edge);
+    const facts = { mac: d.mac, device_key: "mac:" + d.mac, assignment: policy.assignment, network: client?.network_id,
+      selected: policy.ordinary.selected, refusal: policy.ordinary.refusal };
+    const located = link ? "observed" : "unknown";
     Object.assign(r, facts);
     const neighbours = u.stations.filter(other => other !== d && link?.port != null &&
       other.uplink?.port === link.port && other.uplink.switch_mac === link.switch_mac)
       .map(other => ({ name: other.name, mac: other.mac, device: isDevice(other) }));
     u.contexts.set(r.id, {
-      ...facts, ...link, site: sites[home].id, edge: r.edge, record: r.id, at: r.ts, source_addr: r.source_addr, profile: r.profile,
-      name: d.name, icon: d.icon, wired: d.wired, identity: "observed", location: "observed", confidence: "observed",
-      located_at: r.ts, resolved_at: r.ts, membership: [...d.profiles, ...d.allowed], membership_at: r.ts, flags: [], neighbours,
-      parents: [
-        ...(link?.ap_mac ? [{ mac: link.ap_mac, name: "Hall access point" }] : []),
-        { mac: mac(2), name: "Office switch", port: link?.port ?? 3, port_name: link?.port_name ?? "Hall" },
-        { mac: mac(1), name: "Home gateway", port: 1 },
-      ],
+      ...facts, ...link, site: sites[d.edge].id, edge: r.edge, record: r.id, at: r.ts, source_addr: r.source_addr, profile: r.profile,
+      name: d.name, icon: client?.icon, device: !client, wired: !!link?.switch_mac, identity: "observed", location: located, confidence: located,
+      located_at: link ? r.ts : null, resolved_at: r.ts, membership: [...d.profiles, ...d.allowed], membership_at: r.ts, flags: [], neighbours,
+      parents: parentsOf(u, link),
     });
   }
 }

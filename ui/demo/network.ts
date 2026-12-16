@@ -90,6 +90,9 @@ S78VhpPZmatLtkzIs3Tb1D18
 
 const states = new WeakMap<DemoState, Network>();
 
+/** One request an admin made of an edge (`RequestView`). */
+const request = (kind: string, state: "pending" | "applied" | "retired", at: number, more: Rec = {}): Rec => ({ kind, request_id: hex(`request:${kind}:${at}`, 16), requested_at: iso(at), state, pending: state === "pending", ...more });
+
 /** A root for the zones: a stand-in certificate (the demo signs nothing), its fingerprint computed as core computes one. */
 function makeRoot(zones: string[], now: number, n: number): Root {
   const der = Buffer.from(`Picket demo LAN CA root ${n} for ${zones.join(", ")}: a stand-in, not a certificate`);
@@ -115,7 +118,12 @@ function network(s: DemoState): Network {
     root: makeRoot(["home.arpa"], now - 41 * 24 * HOUR, 1),
     replaced: null,
     webNames: ["picket.home.arpa"],
-    requests: {},
+    // Home's were done, Office's no longer applied, and Cabin's waits for it to connect.
+    requests: {
+      "e-home": [request("flush_lookups", "applied", now - 3 * HOUR, { provider: "q9" }), request("install_now", "applied", now - 26 * HOUR - 2 * MIN, { version: RUNNING["e-home"] })],
+      "e-office": [request("flush_lookups", "retired", now - 8 * HOUR, { provider: "q9", retired_at: iso(now - 7 * HOUR), retired_reason: "provider_not_on_edge" })],
+      "e-cabin": [request("flush_dns", "pending", now - 2 * HOUR)],
+    },
     net: demoNet(),
     trustStores: [
       // Its summary is read from the PEM, as a save reads it.
@@ -271,8 +279,9 @@ function withReports(s: DemoState, id: string, status: Rec, now: number): Rec {
   const events = [
     ...(id === "e-home" ? [{ at: iso(now - 47 * MIN), kind: "condition", detail: { change: "opened", kind: "listener_failed", key: "doh", detail: "bind [::]:9853: address already in use" } }] : []),
     { at: iso(now - 5 * HOUR + 9_000), kind: "activated", detail: { config: status.config, head: status.config } },
-    ...(id !== "e-cabin" ? [{ at: iso(now - 26 * HOUR), kind: "update_ok", detail: { version: "0.1.1" } }] : []),
+    ...(id !== "e-cabin" ? [{ at: iso(now - 26 * HOUR), kind: "update_ok", detail: { version: hello.edge_version } }] : []),
   ];
+  const updated = events.find((e) => e.kind === "update_ok");
   return {
     ...status,
     hello,
@@ -282,6 +291,7 @@ function withReports(s: DemoState, id: string, status: Rec, now: number): Rec {
     diag_log: diagLog(id, status.last_seen),
     events,
     requests: n.requests[id] ?? [],
+    update: updated ? { at: updated.at, outcome: "ok", result_id: hex(`update:${id}`, 16), stage: null, version: hello.edge_version } : null,
     release: { version: OFFERED },
     release_state: releaseState(id, autoUpdate),
   };
@@ -350,6 +360,7 @@ const EDGE_SERIES: Record<string, (v: number, t: number, step: number) => number
   "fw.max": () => 65_536,
   "cgroup_mem.unit": (v) => Math.round((300 + v * 9) * MIB),
   rss: (v) => Math.round((210 + v * 7) * MIB),
+  bundle_mem: (v) => Math.round((96 + v) * MIB),
   "cgroup_mem.helper_rss": (v) => Math.round((14 + v * 0.4) * MIB),
   mem_available: (v) => Math.round((1_450 - v * 25) * MIB),
   "cpu_ms.edge": (v, _t, step) => Math.round(step * 1000 * (0.015 + v * 0.008)),
@@ -360,18 +371,40 @@ const EDGE_SERIES: Record<string, (v: number, t: number, step: number) => number
   "disk.data_dir.free": (v) => Math.round((5_300 - v) * MIB),
   "disk.ssd_dir.used": (v) => Math.round((2_100 + v * 3) * MIB),
   "disk.ssd_dir.free": (v) => Math.round((112_000 - v * 3) * MIB),
-  convergence_lag_s: (v) => Math.round((2 + v * 0.5) * 10) / 10,
-  activations_failed: () => 0,
+  "disk.data_dir.size": () => 6_144 * MIB,
+  "disk.data_dir.reserved": () => 308 * MIB,
+  "disk.data_dir.floor": () => 512 * MIB,
+  "disk.ssd_dir.size": () => 120_000 * MIB,
+  "disk.ssd_dir.reserved": () => 5_900 * MIB,
+  "disk.ssd_dir.floor": () => 2_048 * MIB,
+  host_mem_size: () => 3_000_000_000,
+  cgroup_mem_limit: () => 768 * MIB,
+  host_zram_mem_used: (v) => Math.round((28 + v) * MIB),
+  host_cpu_busy_ratio: (v) => Math.round((0.08 + v * 0.02) * 1000) / 1000,
+  host_cpu_count: () => 4,
+  cgroup_cpu_throttled_ms: (v) => (v > 9 ? Math.round(v * 6) : 0),
   tls_refused_unlogged: (v) => (v > 9 ? 1 : 0),
   panics: () => 0,
-  fw_drift: () => 0,
   fw_repairs: (v) => (v > 10 ? 1 : 0),
 };
 
-function edgeMetrics(body: { step_s: number; series: { name: string; points: [number, number][] }[] }) {
+/** The series an edge splits by a label, with its values' lines, each sized as above. */
+const SPLIT_SERIES: Record<string, { label: string; lines: Record<string, (v: number) => number> }> = {
+  convergence_lag_s: { label: "kind", lines: { config: (v) => Math.round((2 + v * 0.5) * 10) / 10, bundle: (v) => Math.round((5 + v * 0.7) * 10) / 10, verdict_set: (v) => Math.round((1 + v * 0.2) * 10) / 10 } },
+  activations_failed: { label: "kind", lines: { config: () => 0, bundle: () => 0 } },
+  fw_drift: { label: "kind", lines: { missing: () => 0, unknown: () => 0, longer: () => 0 } },
+  fw_servfail: { label: "cause", lines: { ack_timeout: (v) => (v > 10 ? 1 : 0), set_full: () => 0 } },
+  host_swap_used: { label: "backing", lines: { disk: (v) => Math.round((6 + v) * MIB), zram: (v) => Math.round((90 + v * 4) * MIB) } },
+  host_swap_size: { label: "backing", lines: { disk: () => 512 * MIB, zram: () => 1_024 * MIB } },
+  "disk.ssd_dir.parts": { label: "part", lines: { bundles: (v) => Math.round((1_950 + v * 2) * MIB), spool: (v) => Math.round(v * 48 * 1024), verdicts: () => 2 * MIB, logs: (v) => Math.round((140 + v) * MIB) } },
+};
+
+function edgeMetrics(body: { step_s: number; series: { name: string; labels: Record<string, string>; points: [number, number][] }[] }) {
   return {
     ...body,
-    series: body.series.map((l) => {
+    series: body.series.flatMap((l) => {
+      const split = SPLIT_SERIES[l.name];
+      if (split) return Object.entries(split.lines).map(([value, f]) => ({ ...l, labels: { ...l.labels, [split.label]: value }, points: l.points.map(([t, v]): [number, number] => [t, f(v)]) }));
       const f = EDGE_SERIES[l.name];
       return f ? { ...l, points: l.points.map(([t, v]): [number, number] => [t, f(v, t, body.step_s)]) } : l;
     }),
@@ -508,7 +541,7 @@ export function withNetwork(inner: Inner, publish: (s: DemoState, now: number) =
         }
       }
       const request_id = hex(`${kind}:${seg[1]}:${now}`, 16);
-      n.requests[seg[1]] = [...(n.requests[seg[1]] ?? []).filter((r) => r.kind !== kind), { kind, request_id, requested_at: iso(now), pending: true }];
+      n.requests[seg[1]] = [...(n.requests[seg[1]] ?? []).filter((r) => r.kind !== kind), request(kind, "pending", now, { request_id })];
       return ok({ request_id });
     }
 

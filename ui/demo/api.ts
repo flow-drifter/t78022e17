@@ -13,6 +13,7 @@ import { withSession } from "./session";
 import { demoRetentionH, withRevisions, withSettingsVersion, withSystem } from "./system";
 import { APPLY_MS, LISTED, PUBLISH_MS, hex, iso, lastSeenOf, logCursorKey, pageByKey, settleBuild, startBuild, type DemoBundle, type DemoState } from "./seed";
 import { rolloutFromNamed, rolloutItem } from "../src/test/rollout";
+import { lookupsOf, traceOf } from "./trace";
 import { deviceIdOf, deviceMacOf, uniFi } from "./unifi";
 import { presetLayerOf, resolveLayers } from "../src/test/layers";
 import { intents } from "./intents";
@@ -186,7 +187,8 @@ function detailOf(s: DemoState, r: LogRecord) {
           matches: [{ bundle: listed.bundle, feed: listed.feed, text: listed.rule, line: listed.line, format: "adblock", role: "decisive", rule_type: "dns", stage: "query", value: r.qname, entry: 1 }],
         }
       : null,
-    lookups: [],
+    lookups: lookupsOf(r),
+    trace: traceOf(r),
     response: {
       source: r.decision === "allow" ? "answer" : "response",
       incomplete: false,

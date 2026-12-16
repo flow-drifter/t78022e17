@@ -14,6 +14,7 @@ import { attention } from "./attention";
 import { captureQueries, deviceIdOf, deviceMacOf, mac } from "./unifi";
 import { BUILD_MS, EMMA, KIDS, LISTED, areaOfKind, compareKeyDesc, hex, iso, logCursorKey, observeDemoLogs, pageByKey, startBuild, type DemoBundle, type DemoState } from "./seed";
 import { getEvidencePerAlert, onEvidenceCapChange } from "./system";
+import { lookupsOf } from "./trace";
 
 interface Answer {
   status: number;
@@ -146,7 +147,7 @@ function fallbackLogTemplate(s: DemoState, deviceKey: string, now: number): LogR
     answer_missing: false,
     do: false,
     upstream: { cached: false, group: "cloudflare", ms: 18, stale: false, upstream: "cloudflare--dot-v4a" },
-    us: { filter: 10, total: 80 },
+    us: { filter: 10, total: 18_080 },
     cold_unchecked: [],
     wire_check: "ok",
     incomplete: false,
@@ -172,6 +173,7 @@ function addRecords(s: DemoState, now: number, like: { device: string; qname: st
       reason: like.decision === "block" ? { step: 3, bundle: like.bundle, key: like.qname, kind: "subs", stage: "query" } : null,
       answers: like.decision === "block" ? ["0.0.0.0"] : ["203.0.113.44"],
       upstream: like.decision === "block" ? null : { cached: false, group: "cloudflare", ms: 18, stale: false, upstream: "cloudflare--dot-v4a" },
+      us: { filter: 10, total: like.decision === "block" ? 80 : 18_080 },
     } as LogRecord;
   });
   Array.prototype.push.apply(s.logs, added);
@@ -742,7 +744,7 @@ function evidence(inv: Investigate, s: DemoState, a: Alert, q: URLSearchParams) 
       ? [{ answer_id: hex(`answer:${a.id}`, 16), source: "validator", wire: Buffer.from(`demo answer ${a.id}`).toString("base64"), records: ["dnssec-failed.example. 3600 IN DNSKEY 257 3 13 (demo key)", "www.dnssec-failed.example. 300 IN RRSIG A 13 3 300 (expired)"] }]
       : [];
   return {
-    items: page.items.map(({ record: r }) => ({ ...r, device_id: deviceIdOf(s, r.device), age_s: null, answer_id: null, received_at: null, lookups: [], versions: { bundles: {}, config: hex("config:1").slice(0, 16) } })),
+    items: page.items.map(({ record: r }) => ({ ...r, device_id: deviceIdOf(s, r.device), age_s: null, answer_id: null, received_at: null, lookups: lookupsOf(r), versions: { bundles: {}, config: hex("config:1").slice(0, 16) } })),
     next_cursor: page.next_cursor,
     total: rows.length,
     examples: [],
