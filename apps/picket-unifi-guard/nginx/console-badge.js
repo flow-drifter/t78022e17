@@ -266,20 +266,38 @@
         height: 15px;
         color: var(--pg-icon);
       }
-      .chip {
-        font-size: 11px;
-        font-weight: 600;
-        padding: 2px 8px;
-        border-radius: 999px;
+      .status-dot-wrap {
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+        font-size: 12px;
+        font-weight: 400;
+        color: var(--pg-key);
         white-space: nowrap;
       }
-      .chip.ok {
-        background: var(--pg-ok-bg);
+      .status-dot-wrap.warn {
+        color: var(--pg-warn);
+      }
+      .status-dot {
+        width: 7px;
+        height: 7px;
+        border-radius: 50%;
+        background: var(--pg-ok-fg);
+        flex: 0 0 auto;
+      }
+      .status-dot-wrap.warn .status-dot {
+        background: var(--pg-warn);
+      }
+      .status-text {
+        font-size: 12.5px;
+        font-weight: 400;
+        white-space: nowrap;
+      }
+      .status-text.ok {
         color: var(--pg-ok-fg);
       }
-      .chip.warn {
-        background: var(--pg-warn-bg);
-        color: var(--pg-warn-fg);
+      .status-text.warn {
+        color: var(--pg-warn);
       }
       .pop-sec {
         padding: 7px 0;
@@ -399,10 +417,8 @@
             "--pg-pop-shadow":
               "0 8px 24px 0 rgba(0, 0, 0, 0.4), 0 0 1px 0 rgba(237, 237, 237, 0.08)",
             "--pg-divider": "rgba(255, 255, 255, 0.09)",
-            "--pg-ok-bg": "rgba(55, 190, 95, 0.16)",
-            "--pg-ok-fg": "#5ce082",
+            "--pg-ok-fg": "#38cc65",
             "--pg-warn": "var(--color-orange-06, #e79913)",
-            "--pg-warn-bg": "rgba(231, 153, 19, 0.18)",
             "--pg-warn-fg": "#f5b841",
             "--pg-tri-mark": "#1e2126",
             "--pg-link": "#4797ff",
@@ -419,10 +435,8 @@
             "--pg-pop-shadow":
               "0 8px 24px 0 rgba(33, 35, 39, 0.08), 0 0 1px 0 rgba(33, 35, 39, 0.08)",
             "--pg-divider": "rgba(33, 35, 39, 0.08)",
-            "--pg-ok-bg": "rgba(56, 204, 101, 0.14)",
-            "--pg-ok-fg": "#117a3f",
+            "--pg-ok-fg": "#18984b",
             "--pg-warn": "var(--color-orange-06, #f5a524)",
-            "--pg-warn-bg": "rgba(245, 165, 36, 0.16)",
             "--pg-warn-fg": "#b45309",
             "--pg-tri-mark": "#ffffff",
             "--pg-link": "#006eff",
@@ -561,9 +575,20 @@
       return row;
     }
 
-    function chipEl(text, ok) {
+    function statusDotEl(text, ok) {
+      const wrap = document.createElement("span");
+      wrap.className = ok ? "status-dot-wrap" : "status-dot-wrap warn";
+      const dot = document.createElement("span");
+      dot.className = "status-dot";
+      const label = document.createElement("span");
+      label.textContent = text;
+      wrap.append(dot, label);
+      return wrap;
+    }
+
+    function statusTextEl(text, ok) {
       const el = document.createElement("span");
-      el.className = ok ? "chip ok" : "chip warn";
+      el.className = ok ? "status-text ok" : "status-text warn";
       el.textContent = text;
       return el;
     }
@@ -604,7 +629,7 @@
       const titleText = document.createElement("span");
       titleText.textContent = st.name;
       title.appendChild(titleText);
-      head.append(title, chipEl(st.healthy ? "Healthy" : "Needs attention", st.healthy));
+      head.append(title, statusDotEl(st.healthy ? "Healthy" : "Needs attention", st.healthy));
       popover.appendChild(head);
 
       if (st.edgeInstalled) {
@@ -614,7 +639,7 @@
         secHead.className = "pop-sec-head";
         const secTitle = document.createElement("span");
         secTitle.textContent = "Picket Edge";
-        secHead.append(secTitle, chipEl(st.edgeActive ? "Running" : "Stopped", st.edgeActive));
+        secHead.append(secTitle, statusTextEl(st.edgeActive ? "Running" : "Stopped", st.edgeActive));
         edgeSec.appendChild(secHead);
         if (st.edgeVersion) {
           edgeSec.appendChild(kvRow("Version", st.edgeVersion));
@@ -628,7 +653,7 @@
       gHead.className = "pop-sec-head";
       const gTitle = document.createElement("span");
       gTitle.textContent = "Picket Guard";
-      gHead.append(gTitle, chipEl(st.guardBadge, st.guardOk));
+      gHead.append(gTitle, statusTextEl(st.guardBadge, st.guardOk));
       guardSec.appendChild(gHead);
       guardSec.appendChild(kvRow("Mode", st.mode));
       if (st.guardVersion) {
