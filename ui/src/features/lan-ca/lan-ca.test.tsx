@@ -595,7 +595,7 @@ describe("the page", () => {
 
   it("is in the sidebar under Network", async () => {
     mockApi();
-    renderApp("/edges");
+    renderApp("/networks");
     const links = await screen.findAllByRole("link", { name: "LAN CA" }, T);
     expect(links.length).toBeGreaterThan(0);
     for (const l of links) expect(l).toHaveAttribute("href", "/lan-ca");
