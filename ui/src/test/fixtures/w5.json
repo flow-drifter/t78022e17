@@ -592,6 +592,7 @@
    "presets": [
     {
      "id": "quad9",
+     "description": "Asks Quad9 whether it blocks a name: known malware and phishing sites. Tests itself every hour.",
      "title": "Quad9",
      "params_schema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -603,6 +604,7 @@
     },
     {
      "id": "nextdns",
+     "description": "Asks your NextDNS profile whether it blocks a name, with the filtering you set up at NextDNS. Tests itself every hour once you name a site on your denylist.",
      "title": "NextDNS",
      "params_schema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -697,60 +699,6 @@
    "presets": []
   }
  ],
- "POST /lookup-modules/dns/presets/quad9": {
-  "status": 200,
-  "body": {
-   "config": {
-    "qtype": "A",
-    "rules": [
-     {
-      "id": "blocked",
-      "verdict": "block",
-      "when": {
-       "ede": [
-        15
-       ]
-      }
-     },
-     {
-      "id": "censored",
-      "verdict": "block",
-      "when": {
-       "ede": [
-        16
-       ]
-      }
-     },
-     {
-      "id": "filtered",
-      "verdict": "block",
-      "when": {
-       "ede": [
-        17
-       ]
-      }
-     },
-     {
-      "id": "nxdomain_without_soa",
-      "verdict": "unknown",
-      "when": {
-       "ede": "none",
-       "rcode": [
-        "NXDOMAIN"
-       ],
-       "soa": false
-      }
-     }
-    ],
-    "self_test": {
-     "cron": "0 * * * *",
-     "expect": "block",
-     "name": "isitblocked.org"
-    }
-   },
-   "category": "security"
-  }
- },
  "/edges/e-5fe9fbe4/config": {
   "held": null,
   "kept_bundles": [],

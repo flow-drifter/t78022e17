@@ -2,7 +2,7 @@
 // is being checked, and which of them found new feeds that wait for a review.
 import * as React from "react";
 import { Link } from "@tanstack/react-router";
-import { LinkIcon, PackagePlusIcon, PlusIcon } from "lucide-react";
+import { LinkIcon, PlusIcon } from "lucide-react";
 import { AttentionCallout } from "@/components/patterns/attention";
 import { CollectionTable, type Column } from "@/components/patterns/collection";
 import { Empty, PageHeader, Panel } from "@/components/patterns/page";
@@ -19,6 +19,7 @@ import type { FeedProviderDef, ProviderStatus } from "@/api/types";
 import { formatNumber } from "@/lib/format";
 import { escapeControl } from "@/lib/text";
 import { PresetOf } from "@/features/presets/preset-link";
+import { PresetPicker, PresetsButton } from "@/features/presets/preset-picker";
 import { PROVIDER_STATE, pendingByProvider, providerState, providerUrl, triggerLabel, useFeedPresets, type ProviderState } from "./data";
 
 type Row = FeedProviderDef & { st?: ProviderStatus; state: ProviderState | null; pending: number | null };
@@ -126,11 +127,7 @@ export function FeedProvidersPage() {
           <LinkIcon /> Add a list by URL
         </Link>
       </Button>
-      <Button asChild variant="outline">
-        <Link to="/new/feed-provider" search={{ start: "preset" }}>
-          <PackagePlusIcon /> Install a preset
-        </Link>
-      </Button>
+      <PresetsButton />
       <Button asChild>
         <Link to="/new/feed-provider" search={{ start: "module" }}>
           <PlusIcon /> New provider
@@ -206,6 +203,7 @@ export function FeedProvidersPage() {
         </QueryView>
       </Panel>
       {(feeds.error && !feeds.data) || (bundles.error && !bundles.data) ? <p className="text-small text-muted-foreground">Which feeds wait for a review could not be read, so the count shows “?”.</p> : null}
+      <PresetPicker page="feed-providers" />
     </div>
   );
 }

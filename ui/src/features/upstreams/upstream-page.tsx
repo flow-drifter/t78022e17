@@ -3,7 +3,7 @@
 // any field itself; the page shows each field's source with Reset, and a save sends only what is
 // set here. A group's member (`owner`) is built from the group's preset: read-only here.
 import * as React from "react";
-import { Link, useNavigate, useParams } from "@tanstack/react-router";
+import { Link, useNavigate, useParams, useSearch } from "@tanstack/react-router";
 import { InfoIcon, PencilIcon, XIcon } from "lucide-react";
 import { usePageDraftGuard } from "@/components/patterns/drafts";
 import { Field, FieldGrid } from "@/components/patterns/field";
@@ -32,6 +32,7 @@ import { IdField, idProblem, useNameAndId } from "@/features/network/id-field";
 import { consumersFrom, groupUsers, isPlainUpstream, upstreamUsers } from "@/features/network/references";
 import { UsedBy, useDelete } from "@/features/network/used-by";
 import { PresetLink, presetLayerLink } from "@/features/presets/preset-link";
+import type { NewFromPresetSearch } from "@/features/presets/search";
 import { PUBLIC_ROOTS } from "@/features/trust-stores/certificates";
 import { TrustStorePicker } from "@/features/trust-stores/trust-store-picker";
 import { OWNED_SEP, getUpstreamResolved, ownerOf, resolveUpstreamDraft, useDraftView, useUpstreamPresets, useUpstreamResolved } from "./data";
@@ -132,8 +133,10 @@ function idError(id: string): string | null {
 }
 
 function presetError(v: UpstreamValues, presets: PresetInfo[] | undefined): string | null {
-  const schema = presets?.find((p) => p.id === v.preset?.id)?.params_schema;
-  return v.preset && schema ? paramsProblem(schema, v.preset.params) : null;
+  if (!v.preset || !presets) return null;
+  const info = presets.find((p) => p.id === v.preset?.id);
+  // An address can name any preset (`?preset=`).
+  return info ? paramsProblem(info.params_schema, v.preset.params) : `This release has no preset ${v.preset.id}. Choose another, or none.`;
 }
 
 function ipError(ip: string): string | null {
@@ -265,7 +268,7 @@ function StartFrom({ presets, value, onChange, error }: { presets: PresetInfo[];
     <FormSection title="Start from" description="A preset gives the endpoint of one of a service's resolver addresses. The upstream inherits it as Picket builds it: a release that changes the service's address, TLS name or path changes this upstream too, except where a field is set here.">
       <Choice
         legend="Preset"
-        options={[...presets.map((p) => ({ value: p.id, label: `${p.title} (${p.id})`, help: p.help })), { value: "", label: "No preset", help: "Type the resolver's address, protocol and TLS name yourself." }]}
+        options={[...presets.map((p) => ({ value: p.id, label: `${p.title} (${p.id})`, help: p.description })), { value: "", label: "No preset", help: "Type the resolver's address, protocol and TLS name yourself." }]}
         value={value?.id ?? ""}
         onChange={(id) => onChange(id ? { id, params: {} } : null)}
         field={error}
@@ -451,12 +454,12 @@ function useUpstreamDelete(saved: UpstreamDef | undefined, onDeleted: () => void
   });
 }
 
-function UpstreamForm({ saved, view, onSaved, onDeleted }: { saved?: UpstreamDef; view?: ResolvedView; onSaved: (id: string) => void; onDeleted?: () => void }) {
+function UpstreamForm({ saved, view, suggest, onSaved, onDeleted }: { saved?: UpstreamDef; view?: ResolvedView; /** The preset a new one starts on. */ suggest?: string; onSaved: (id: string) => void; onDeleted?: () => void }) {
   const presets = useUpstreamPresets();
   const edges = useEdgeStatuses();
   const save = useSaveEntity("upstreams");
   const guard = usePageDraftGuard();
-  const start = React.useMemo(() => (view ? valuesOf(view) : START), [view]);
+  const start = React.useMemo(() => (view ? valuesOf(view) : { ...START, preset: suggest ? { id: suggest, params: {} } : null }), [view, suggest]);
   // What the draft inherits: core's view of the saved upstream, or of the draft while it names
   // another preset (or is new).
   const [preset, setPreset] = React.useState<PresetRef | null>(start.preset);
@@ -677,10 +680,11 @@ const CRUMB = { label: "Upstreams", to: "/upstreams" } as const;
 
 export function NewUpstreamPage() {
   const navigate = useNavigate();
+  const { preset }: NewFromPresetSearch = useSearch({ strict: false });
   return (
     <div className="space-y-4">
       <PageHeader title="New upstream" crumbs={[CRUMB, { label: "New upstream" }]} description="An upstream is one resolver the edges ask, reached by IP address. It answers nothing until an upstream group lists it." />
-      <UpstreamForm onSaved={(id) => void navigate({ to: "/upstreams/$upstreamId", params: { upstreamId: id } })} />
+      <UpstreamForm suggest={preset} onSaved={(id) => void navigate({ to: "/upstreams/$upstreamId", params: { upstreamId: id } })} />
     </div>
   );
 }

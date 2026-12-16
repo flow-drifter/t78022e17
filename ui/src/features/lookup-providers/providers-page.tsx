@@ -14,6 +14,7 @@ import type { LookupProviderDef, ProfileDef } from "@/api/types";
 import { CATEGORY, LOOKUP_FAIL_MODE, LOOKUP_TIMING, SELF_TEST_RESULT, label } from "@/lib/terms";
 import { escapeControl } from "@/lib/text";
 import { PresetOf } from "@/features/presets/preset-link";
+import { PresetPicker, PresetsButton } from "@/features/presets/preset-picker";
 import { SELF_TEST_TONE, profilesAsking, providerWarnings, selfTestOf, useLookupModules, type LookupModule, type Network } from "./data";
 
 function AskedByCell({ id, profiles }: { id: string; profiles: ProfileDef[] | null }) {
@@ -86,11 +87,14 @@ export function LookupProvidersPage() {
   const groups = useEntities("upstream-groups");
   const upstreams = useEntities("upstreams");
   const create = (
-    <Button asChild>
-      <Link to="/new/lookup-provider">
-        <PlusIcon /> New lookup provider
-      </Link>
-    </Button>
+    <>
+      <PresetsButton />
+      <Button asChild>
+        <Link to="/new/lookup-provider">
+          <PlusIcon /> New lookup provider
+        </Link>
+      </Button>
+    </>
   );
   return (
     <div className="space-y-4">
@@ -110,7 +114,7 @@ export function LookupProvidersPage() {
               rowLabel={(p) => p.name || p.id || ""}
               empty={
                 <Empty title="No lookup providers yet." action={create}>
-                  Blocking works from bundles alone. A lookup provider adds a live check of names no list holds yet.
+                  Blocking works from bundles alone. A lookup provider adds a live check of names no list holds yet. A preset sets one up for Quad9 or NextDNS.
                 </Empty>
               }
             />
@@ -118,6 +122,7 @@ export function LookupProvidersPage() {
         </QueryView>
       </Panel>
       {profiles.error && !profiles.data ? <p className="text-small text-muted-foreground">Which profiles ask each provider could not be read.</p> : null}
+      <PresetPicker page="lookup" />
     </div>
   );
 }

@@ -159,6 +159,8 @@ pub struct NoParams {}
 pub struct UpstreamPresetInfo {
     pub id: &'static str,
     pub title: &'static str,
+    /// What it is, in a sentence or two for an admin.
+    pub description: &'static str,
     /// The JSON schema of its parameters.
     pub params_schema: Value,
 }
@@ -186,16 +188,19 @@ pub fn upstream_presets() -> Vec<UpstreamPresetInfo> {
         UpstreamPresetInfo {
             id: CLOUDFLARE.id,
             title: CLOUDFLARE.title,
+            description: "One of Cloudflare's resolver addresses (1.1.1.1, 1.0.0.1 or IPv6).",
             params_schema: schema::<ServiceParams>(),
         },
         UpstreamPresetInfo {
             id: QUAD9.id,
             title: QUAD9.title,
+            description: "One of Quad9's resolver addresses, over DNS over TLS or DNS over HTTPS.",
             params_schema: schema::<ServiceParams>(),
         },
         UpstreamPresetInfo {
             id: NEXTDNS.id,
             title: NEXTDNS.title,
+            description: "One of your NextDNS profile's resolver addresses.",
             params_schema: schema::<NextDnsParams>(),
         },
     ]
@@ -207,16 +212,19 @@ pub fn group_presets() -> Vec<UpstreamPresetInfo> {
         UpstreamPresetInfo {
             id: CLOUDFLARE.id,
             title: CLOUDFLARE.title,
+            description: "1.1.1.1 and 1.0.0.1 over IPv4 and IPv6, by DNS over TLS, and DNS over HTTPS to 1.1.1.1. No filtering.",
             params_schema: schema::<NoParams>(),
         },
         UpstreamPresetInfo {
             id: QUAD9.id,
             title: QUAD9.title,
+            description: "Quad9's four resolvers (9.9.9.9, 149.112.112.112 and two IPv6 addresses). Quad9 refuses names of known malware and phishing sites.",
             params_schema: schema::<TransportParams>(),
         },
         UpstreamPresetInfo {
             id: NEXTDNS.id,
             title: NEXTDNS.title,
+            description: "Your NextDNS profile's four resolvers, with the filtering you set up at NextDNS.",
             params_schema: schema::<NextDnsGroupParams>(),
         },
     ]

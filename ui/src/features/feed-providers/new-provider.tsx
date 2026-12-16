@@ -4,20 +4,19 @@
 // what it made: an install can take minutes to complete, longer than a passing message lasts.
 import * as React from "react";
 import { Link, useNavigate, useSearch } from "@tanstack/react-router";
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { Field } from "@/components/patterns/field";
 import { FormSection } from "@/components/patterns/form";
 import { FormShell } from "@/components/patterns/form-shell";
 import { ImpactNote } from "@/components/patterns/impact";
 import { Explain, PageHeader, Panel } from "@/components/patterns/page";
-import { LoadingState, QueryView } from "@/components/patterns/states";
-import { StatusBadge } from "@/components/patterns/status";
-import { Mono, RichText, SafeText } from "@/components/patterns/text";
+import { LoadingState } from "@/components/patterns/states";
+import { RichText, SafeText } from "@/components/patterns/text";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { client, unwrap } from "@/api/http";
 import { errorMessage } from "@/api/errors";
-import { invalidateConfig, qk, useDownloadModules, useEntities } from "@/api/queries";
+import { invalidateConfig, useDownloadModules, useEntities } from "@/api/queries";
 import type { FeedProviderDef, Issue, ModuleInfo } from "@/api/types";
 import { schemaDefault } from "@/lib/provenance";
 import { escapeControl } from "@/lib/text";
@@ -25,19 +24,9 @@ import { useListsForm, type Inherit } from "@/features/lists/entity-form";
 import { FEED_PROVIDER_LAYERS } from "@/features/lists/inherit";
 import { checkNameId } from "@/features/lists/id-field";
 import type { NewFeedProviderSearch } from "@/features/lists/search";
-import { getProviderResolved, moduleDisplay, moduleFacts, presetPendingText, providerFollowKey, useProviderDraftResolved } from "./data";
+import { getProviderResolved, moduleDisplay, moduleFacts, providerFollowKey, useProviderDraftResolved } from "./data";
+import { FeedPresetInstalls, feedLink, providerLink } from "./preset-installs";
 import { FeedTemplateForm, PROVIDER_LABELS, ProviderBasics, ProviderFiles, ProviderSource, ProviderTrigger, providerIssueAt, validateProvider, type ProviderForm } from "./settings";
-
-const providerLink = (id: string, children: React.ReactNode) => (
-  <Link to="/feed-providers/$providerId" params={{ providerId: id }} className="font-medium underline underline-offset-2">
-    {children}
-  </Link>
-);
-const feedLink = (id: string) => (
-  <Link key={id} to="/feeds/$feedId" params={{ feedId: id }} className="font-medium underline underline-offset-2">
-    <SafeText mono>{id}</SafeText>
-  </Link>
-);
 
 function Warnings({ issues }: { issues: Issue[] }) {
   if (issues.length === 0) return null;
@@ -49,113 +38,6 @@ function Warnings({ issues }: { issues: Issue[] }) {
         </li>
       ))}
     </ul>
-  );
-}
-
-// ---------------------------------------------------------------------------------------------
-// Presets
-
-type InstallResult = { provider?: string | null; feeds: string[]; bundle_added: boolean; pending?: Parameters<typeof presetPendingText>[0] | null; /** When the answer came: a list of presets read later knows more. */ at: number };
-
-/** What an install did, kept under the preset until the page is left. */
-function InstallOutcome({ r, bundle }: { r: InstallResult | { failed: string }; bundle?: string | null }) {
-  if ("failed" in r)
-    return (
-      <p role="alert" data-slot="install-outcome" className="rounded-md border border-critical/40 bg-critical-surface p-2 text-small text-critical-foreground">
-        Not installed: {r.failed}
-      </p>
-    );
-  const waiting = r.pending?.state === "waiting";
-  return (
-    <div role="status" data-slot="install-outcome" className="space-y-1 rounded-md border bg-muted/40 p-2 text-small">
-      <p className="font-medium">{!r.pending ? "Installed." : waiting ? "Installing: the provider is set up, and its feeds follow." : "Installed, but its feeds are not in the bundle."}</p>
-      {r.feeds.length > 0 && (
-        <p>
-          {r.feeds.length === 1 ? "Feed" : "Feeds"}:{" "}
-          {r.feeds.map((f, i) => (
-            <React.Fragment key={f}>
-              {i > 0 && ", "}
-              {feedLink(f)}
-            </React.Fragment>
-          ))}
-          {r.bundle_added && bundle ? (
-            <>
-              {" "}
-              (added to the bundle <Mono>{bundle}</Mono>)
-            </>
-          ) : null}
-          .
-        </p>
-      )}
-      {r.pending && <p>{presetPendingText(r.pending)}</p>}
-      {r.provider && <p>{providerLink(r.provider, "Open the provider")}</p>}
-    </div>
-  );
-}
-
-/** The install's answer, with what still waits taken from the presets once they were read after it. */
-function outcomeOf(r: InstallResult | { failed: string }, pending: InstallResult["pending"], listReadAt: number): InstallResult | { failed: string } {
-  if ("failed" in r) return r;
-  return listReadAt > r.at ? { ...r, pending } : r;
-}
-
-function Presets() {
-  const qc = useQueryClient();
-  const presets = useQuery({
-    queryKey: qk.presets,
-    queryFn: ({ signal }) => unwrap(client.GET("/api/ui/v1/feed-presets", { signal })),
-    // A preset waiting for its feeds completes with a provider listing: poll until none waits.
-    refetchInterval: (q) => (q.state.data?.some((p) => p.pending?.state === "waiting") ? 3000 : false),
-  });
-  const [results, setResults] = React.useState<Record<string, InstallResult | { failed: string }>>({});
-  const install = useMutation({
-    mutationFn: (id: string) => unwrap(client.POST("/api/ui/v1/feed-presets/{id}", { params: { path: { id } } })),
-    onSuccess: (r, id) => {
-      setResults((prev) => ({ ...prev, [id]: { ...r, at: Date.now() } }));
-      invalidateConfig(qc);
-      void qc.invalidateQueries({ queryKey: qk.presets });
-    },
-    onError: (e, id) => setResults((prev) => ({ ...prev, [id]: { failed: errorMessage(e) } })),
-  });
-  return (
-    <Panel title="Presets" description="A preset sets up a well-known list in one step: an editable feed provider with its feeds (or a manual list), added to the bundle it names. Installing one again restores what it set up.">
-      <QueryView query={presets} what="The presets" rows={4}>
-        {(list) => (
-          <ul className="divide-y" aria-label="Presets">
-            {list.map((p) => (
-              <li key={p.id} className="space-y-2 py-3">
-                <div className="flex flex-wrap items-start justify-between gap-3">
-                  <div className="min-w-0 space-y-1">
-                    <h3 className="flex flex-wrap items-center gap-2 text-body font-medium">
-                      {p.title}
-                      {p.installed && !p.pending && <StatusBadge tone="ok">Installed</StatusBadge>}
-                      {p.pending?.state === "waiting" && <StatusBadge tone="info">Waiting for its feeds</StatusBadge>}
-                      {p.pending && p.pending.state !== "waiting" && <StatusBadge tone="attention">Needs attention</StatusBadge>}
-                    </h3>
-                    <p className="text-small text-muted-foreground">
-                      <RichText text={p.description} />
-                    </p>
-                    {p.bundle && (
-                      <p className="text-small text-muted-foreground">
-                        Its feeds go in the bundle <Mono>{p.bundle}</Mono>.
-                      </p>
-                    )}
-                    {p.pending && !results[p.id] && <p className="text-small">{presetPendingText(p.pending)}</p>}
-                  </div>
-                  <Button size="sm" variant={p.installed ? "outline" : "default"} disabled={install.isPending} onClick={() => install.mutate(p.id)} aria-label={`${p.installed ? "Restore" : "Install"} ${p.title}`}>
-                    {install.isPending && install.variables === p.id ? "Installing…" : p.installed ? "Restore" : "Install"}
-                  </Button>
-                </div>
-                {(() => {
-                  const res = results[p.id];
-                  return res ? <InstallOutcome r={outcomeOf(res, p.pending ?? null, presets.dataUpdatedAt)} bundle={p.bundle} /> : null;
-                })()}
-              </li>
-            ))}
-          </ul>
-        )}
-      </QueryView>
-    </Panel>
   );
 }
 
@@ -338,7 +220,18 @@ export function NewFeedProviderPage() {
           </Link>
         ))}
       </nav>
-      {start === "preset" ? <Presets /> : start === "url" ? <AddUrl /> : modules.data === undefined && !modules.error ? <LoadingState rows={6} /> : <NewProviderForm modules={modules.data} />}
+      {start === "preset" ? (
+        <Panel title="Presets" description="A preset sets up a well-known list in one step: an editable feed provider with its feeds, added to the bundle it names. Installing one again restores what it set up.">
+          <FeedPresetInstalls makes="provider" />
+          <p className="pt-3 text-small text-muted-foreground">
+            Presets that make a manual list are on{" "}
+            <Link to="/feeds" search={{ presets: "all" }} className="underline underline-offset-2">
+              Feeds
+            </Link>
+            .
+          </p>
+        </Panel>
+      ) : start === "url" ? <AddUrl /> : modules.data === undefined && !modules.error ? <LoadingState rows={6} /> : <NewProviderForm modules={modules.data} />}
       {start === "module" && modules.error && !modules.data ? <Explain>Core's download modules could not be read ({escapeControl(errorMessage(modules.error))}), so the module is typed and its settings are edited as JSON.</Explain> : null}
     </div>
   );

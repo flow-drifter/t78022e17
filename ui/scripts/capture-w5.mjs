@@ -299,10 +299,6 @@ keep("/bundles/b1/status", b1);
 const modules = await capture("/lookup-modules");
 const dns = modules.find((m) => m.id === "dns") ?? modules[0];
 const preset = dns?.presets?.[0];
-if (preset) {
-  const built = await ui("POST", `/lookup-modules/${dns.id}/presets/${preset.id}`, {});
-  keep(`POST /lookup-modules/${dns.id}/presets/${preset.id}`, { status: built.status, body: built.json });
-}
 
 // --- the fake edge -------------------------------------------------------------------------
 /**

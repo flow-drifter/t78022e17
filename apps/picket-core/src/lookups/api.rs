@@ -2,8 +2,7 @@
 //!
 //! | Route | What |
 //! |---|---|
-//! | `GET lookup-modules` | each lookup module with its `Config` schema and presets (id, title, parameter schema) |
-//! | `POST lookup-modules/{module}/presets/{preset}` | the parameters → `{config, category?}`; changes nothing |
+//! | `GET lookup-modules` | each lookup module with its `Config` schema and presets (id, title, description, parameter schema) |
 //! | `POST lookup-providers/{id}/flush` | flush on every edge and core: a new `cache_generation` |
 //! | `POST lookup-providers/{id}/test` | **Test now**: one self-test on core, in the light lane |
 //! | `GET lookup-providers/{id}/status` | breaker, pause, error rate, latency, queue, verdicts, verdict set, last self-test |
@@ -35,6 +34,8 @@ fn actor(peer: Option<axum::Extension<PeerAddr>>) -> Actor {
 pub struct LookupPresetInfo {
     pub id: String,
     pub title: String,
+    /// What it is, in a sentence or two for an admin.
+    pub description: String,
     /// The parameters' JSON Schema (the UI renders the form from it).
     pub params_schema: Value,
 }
@@ -47,14 +48,6 @@ pub struct LookupModuleInfo {
     /// `x-picket-warning`).
     pub config_schema: Value,
     pub presets: Vec<LookupPresetInfo>,
-}
-
-/// A preset's built config: it fills the form and is saved like one typed by hand.
-#[derive(Clone, Debug, Serialize, JsonSchema)]
-pub struct LookupPresetBuilt {
-    pub config: Value,
-    /// The category the preset suggests: `security`, `privacy` or `mixed`.
-    pub category: Option<String>,
 }
 
 /// A flush's result: the provider's new `cache_generation`.
@@ -162,37 +155,13 @@ async fn modules(State(s): State<SharedState>) -> Json<Vec<LookupModuleInfo>> {
                     .map(|p| LookupPresetInfo {
                         id: p.id.to_string(),
                         title: p.title.to_string(),
+                        description: p.description.to_string(),
                         params_schema: serde_json::to_value(&p.params_schema).unwrap_or(Value::Null),
                     })
                     .collect(),
             })
             .collect(),
     )
-}
-
-async fn build_preset(
-    State(s): State<SharedState>,
-    ApiPath((module, preset)): ApiPath<(String, String)>,
-    ApiJson(params): ApiJson<Value>,
-) -> ApiResult<Json<LookupPresetBuilt>> {
-    let r = s.lookups.modules();
-    let m = r
-        .get(&module)
-        .ok_or_else(|| ApiError::not_found("no such lookup module"))?;
-    let p = m
-        .presets()
-        .into_iter()
-        .find(|p| p.id == preset)
-        .ok_or_else(|| ApiError::not_found("no such preset"))?;
-    if params.to_string().len() > 64 * 1024 {
-        return Err(ApiError::unprocessable("preset parameters are limited to 64 KiB"));
-    }
-    let (config, category) = (p.build)(&params)
-        .map_err(|e| ApiError::unprocessable(crate::util::sanitize_for_message(&format!("{e:#}"), 400)))?;
-    Ok(Json(LookupPresetBuilt {
-        config,
-        category: category.map(|c| c.as_str().to_string()),
-    }))
 }
 
 async fn flush(
@@ -827,22 +796,11 @@ pub fn routes() -> Routes {
             Op::get(
                 "/lookup-modules",
                 "listLookupModules",
-                "Lookup modules with their config schemas and presets (id, title, parameter schema)",
+                "Lookup modules with their config schemas and presets (id, title, description, parameter schema)",
                 "lookups",
             )
             .ok_with(openapi::list::<LookupModuleInfo>),
             modules,
-        )
-        .route(
-            Op::post(
-                "/lookup-modules/{module}/presets/{preset}",
-                "buildLookupPreset",
-                "Build a preset's config from its parameters; changes nothing",
-                "lookups",
-            )
-            .body_with(preset_params)
-            .ok::<LookupPresetBuilt>(),
-            build_preset,
         )
         .route(
             Op::post(
@@ -918,13 +876,6 @@ pub fn routes() -> Routes {
             .ok::<ProfileLookupScopes>(),
             lookup_scopes,
         )
-}
-
-/// `PresetParams`: what [`build_preset`] reads.
-fn preset_params(c: &mut Components) -> Value {
-    c.define("PresetParams", |_| {
-        serde_json::json!({"type": "object", "description": "A lookup module preset's parameters, as its params_schema describes them."})
-    })
 }
 
 #[cfg(test)]

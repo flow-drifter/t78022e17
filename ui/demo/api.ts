@@ -14,7 +14,7 @@ import { demoRetentionH, withRevisions, withSettingsVersion, withSystem } from "
 import { APPLY_MS, LISTED, PUBLISH_MS, hex, iso, lastSeenOf, logCursorKey, pageByKey, settleBuild, startBuild, type DemoBundle, type DemoState } from "./seed";
 import { rolloutFromNamed, rolloutItem } from "../src/test/rollout";
 import { deviceIdOf, deviceMacOf, uniFi } from "./unifi";
-import { resolveLayers } from "../src/test/layers";
+import { presetLayerOf, resolveLayers } from "../src/test/layers";
 import { intents } from "./intents";
 import { edgeIntentView, edgeView as edgeResolvedView, profileIntentView, profileView } from "../src/test/local-core";
 
@@ -32,7 +32,7 @@ const LOOKUP_MANAGED = ["id", "name", "module", "preset", "cache_generation", "l
 
 /**
  * The preset layer a `dns` draft's reference gives, as core's presets build it (the captured
- * `quad9`; `nextdns` from the module's code, crates/picket-lookup/src/modules/dns/presets.rs), null
+ * `quad9`; `nextdns` from the module's code, providers/lookup/dns/src/presets.rs), null
  * for none, or undefined for a reference the demo cannot build.
  */
 function dnsPresetLayer(fixtures: Record<string, unknown>, preset: unknown): { id: string; layer: Rec } | null | undefined {
@@ -41,8 +41,7 @@ function dnsPresetLayer(fixtures: Record<string, unknown>, preset: unknown): { i
   const params = (ref.params ?? {}) as Rec;
   if (typeof params !== "object" || Array.isArray(params)) return undefined;
   if (ref.id === "quad9" && Object.keys(params).length === 0) {
-    const built = (fixtures["POST /lookup-modules/dns/presets/quad9"] as { body: { config: Rec; category: string | null } }).body;
-    return { id: "quad9", layer: { config: built.config, ...(built.category ? { category: built.category } : {}) } };
+    return { id: "quad9", layer: presetLayerOf((fixtures["POST /lookup-providers/resolve (quad9)"] as { body: Parameters<typeof presetLayerOf>[0] }).body) };
   }
   if (ref.id === "nextdns" && Object.keys(params).every((k) => k === "self_test")) {
     const name = typeof params.self_test === "string" ? params.self_test.trim() : "";

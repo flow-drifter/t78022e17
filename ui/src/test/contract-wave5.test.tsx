@@ -41,7 +41,5 @@ describe("the contract the mocks check for the logs, lookups, DNSSEC and setting
     expect(contractViolations("POST", "/lookup-providers/q9/flush", q(), {})).toEqual([]);
     expect(contractViolations("POST", "/lookup-providers/q9/test", q(), {})).toEqual([]);
     expect(contractViolations("POST", "/lookup-providers/q9/flush", q(), [])).toEqual([expect.stringMatching(/is array, not object/)]);
-    expect(contractViolations("POST", "/lookup-modules/dns/presets/quad9", q(), { transport: "dot" })).toEqual([]);
-    expect(contractViolations("POST", "/lookup-modules/dns/presets/quad9", q(), { x: "a".repeat(70_000) })).toEqual([expect.stringMatching(/64 KiB/)]);
   });
 });

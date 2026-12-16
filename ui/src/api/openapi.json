@@ -10528,26 +10528,13 @@
         },
         "type": "array"
       },
-      "LookupPresetBuilt": {
-        "description": "A preset's built config: it fills the form and is saved like one typed by hand.",
-        "properties": {
-          "category": {
-            "description": "The category the preset suggests: `security`, `privacy` or `mixed`.",
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "config": true
-        },
-        "required": [
-          "config"
-        ],
-        "type": "object"
-      },
       "LookupPresetInfo": {
         "description": "A lookup module preset.",
         "properties": {
+          "description": {
+            "description": "What it is, in a sentence or two for an admin.",
+            "type": "string"
+          },
           "id": {
             "type": "string"
           },
@@ -10561,6 +10548,7 @@
         "required": [
           "id",
           "title",
+          "description",
           "params_schema"
         ],
         "type": "object"
@@ -14186,10 +14174,6 @@
           "editable",
           "off_only"
         ],
-        "type": "object"
-      },
-      "PresetParams": {
-        "description": "A lookup module preset's parameters, as its params_schema describes them.",
         "type": "object"
       },
       "PresetView": {
@@ -21997,6 +21981,10 @@
       "UpstreamPresetInfo": {
         "description": "A preset as `GET upstream-presets` and `GET upstream-group-presets` list it.",
         "properties": {
+          "description": {
+            "description": "What it is, in a sentence or two for an admin.",
+            "type": "string"
+          },
           "id": {
             "type": "string"
           },
@@ -22010,6 +21998,7 @@
         "required": [
           "id",
           "title",
+          "description",
           "params_schema"
         ],
         "type": "object"
@@ -31791,91 +31780,7 @@
             "description": "Error"
           }
         },
-        "summary": "Lookup modules with their config schemas and presets (id, title, parameter schema)",
-        "tags": [
-          "lookups"
-        ]
-      }
-    },
-    "/api/ui/v1/lookup-modules/{module}/presets/{preset}": {
-      "post": {
-        "operationId": "buildLookupPreset",
-        "parameters": [
-          {
-            "in": "path",
-            "name": "module",
-            "required": true,
-            "schema": {
-              "type": "string"
-            }
-          },
-          {
-            "in": "path",
-            "name": "preset",
-            "required": true,
-            "schema": {
-              "type": "string"
-            }
-          },
-          {
-            "$ref": "#/components/parameters/UiMutationHeader"
-          },
-          {
-            "$ref": "#/components/parameters/DatasetHeader"
-          }
-        ],
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/PresetParams"
-              }
-            }
-          },
-          "required": true
-        },
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/LookupPresetBuilt"
-                }
-              }
-            },
-            "description": "Success"
-          },
-          "401": {
-            "$ref": "#/components/responses/Unauthenticated"
-          },
-          "409": {
-            "$ref": "#/components/responses/DatasetReplaced"
-          },
-          "503": {
-            "$ref": "#/components/responses/Starting"
-          },
-          "default": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            },
-            "description": "Error"
-          }
-        },
-        "security": [
-          {
-            "session": [],
-            "ui": []
-          },
-          {
-            "sessionPlain": [],
-            "ui": []
-          }
-        ],
-        "summary": "Build a preset's config from its parameters; changes nothing",
+        "summary": "Lookup modules with their config schemas and presets (id, title, description, parameter schema)",
         "tags": [
           "lookups"
         ]

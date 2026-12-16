@@ -19,6 +19,7 @@ import type { BundleDef, FeedDef, FeedStatus } from "@/api/types";
 import { formatNumber } from "@/lib/format";
 import { CATEGORY, FEED_FORMAT, label } from "@/lib/terms";
 import { escapeControl } from "@/lib/text";
+import { PresetPicker, PresetsButton } from "@/features/presets/preset-picker";
 import { FEED_LIST_VIEWS, feedListView } from "@/features/lists/search";
 import { FEED_STATE, bundlesOf, feedState, sum, type FeedState } from "./data";
 
@@ -161,6 +162,7 @@ export function FeedsPage() {
   });
   const create = (
     <>
+      <PresetsButton />
       <Button asChild variant="outline">
         <Link to="/new/feed" search={{ start: "import" }}>
           <UploadIcon /> Import a list
@@ -213,7 +215,7 @@ export function FeedsPage() {
               empty={
                 rows.length === 0 ? (
                   <Empty title="No feeds yet." action={create}>
-                    Add a feed provider to download lists, or write a manual list of your own.
+                    Add a feed provider to download lists, install a preset, or write a manual list of your own.
                   </Empty>
                 ) : (
                   <Empty title="No feed matches.">
@@ -227,6 +229,7 @@ export function FeedsPage() {
       </Panel>
       {statuses.error && !statuses.data ? <p className="text-small text-muted-foreground">The feeds' states could not be read, so each is shown as not known.</p> : null}
       {bundles.error && !bundles.data ? <p className="text-small text-muted-foreground">Which bundles use each feed could not be read.</p> : null}
+      <PresetPicker page="feeds" />
     </div>
   );
 }

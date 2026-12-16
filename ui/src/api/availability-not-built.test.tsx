@@ -33,7 +33,7 @@ describe("'not available yet' only for what core hasn't built", () => {
 
   it("lists nothing core 826b4d6 serves or records", () => {
     // Wave 5 built every endpoint and series the screens use: a 404 or unknown series is an error.
-    for (const p of ["/top", "/logs", "/logs/x", "/devices", "/query-summary", "/trial-results", "/temp-allows", "/lookup-modules", "/lookup-modules/dns/presets/quad9", "/lookup-providers/q9/flush", "/lookup-providers/q9/test", "/lookup-providers/q9/status", "/alerts/1/evidence", "/dnssec/queue", "/dnssec/results", "/browser-extension"]) {
+    for (const p of ["/top", "/logs", "/logs/x", "/devices", "/query-summary", "/trial-results", "/temp-allows", "/lookup-modules", "/lookup-modules/dns/resolve", "/lookup-providers/q9/flush", "/lookup-providers/q9/test", "/lookup-providers/q9/status", "/alerts/1/evidence", "/dnssec/queue", "/dnssec/results", "/browser-extension"]) {
       expect(isNotAvailable(notFound(p)), p).toBe(false);
     }
     for (const s of ["feed_hits", "trial_would_block", "rechecks", "recheck_blocks", "core_rss", "core_cpu_ms", "core_disk_used", "core_disk_free", "db_bytes", "queue_depth", "job_ms.p50", "evidence_bytes", "dnssec_results", "dnssec_fallback", "dnssec_answers", "dnssec_coverage", "crosscheck", "retro_hits", "wire_mismatch"]) {

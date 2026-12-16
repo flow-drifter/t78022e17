@@ -263,8 +263,8 @@ async fn self_test_errors_show_their_reason_and_alert_when_confirmed() {
     assert_eq!(v["wrong_since_pass"], false, "a pass clears it");
 }
 
-/// The UI endpoints (api.md §7, core.md §12): modules with schemas and presets, a preset's
-/// built config (nothing changes), status, temporary allows with their revoke state.
+/// The UI endpoints (api.md §7, core.md §12): modules with schemas and presets, what a
+/// draft inherits from a preset (nothing changes), status, temporary allows with their revoke state.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn ui_endpoints() {
     let s = Setup::new(
@@ -285,6 +285,7 @@ async fn ui_endpoints() {
         .as_array()
         .unwrap()
         .iter()
+        .inspect(|p| assert!(!p["description"].as_str().unwrap().is_empty(), "{p}"))
         .map(|p| p["id"].as_str().unwrap())
         .collect();
     assert!(
@@ -293,25 +294,24 @@ async fn ui_endpoints() {
     );
     assert!(dns["config_schema"].is_object());
     let changes_before: i64 = q(&s.c, "SELECT count(*) FROM config_changes").await;
-    let r = common::bundles::ui(&s.c, Method::POST, "/lookup-modules/dns/presets/quad9")
-        .json(&json!({}))
-        .send()
-        .await
-        .unwrap();
+    let resolve = |preset: &str| {
+        common::bundles::ui(&s.c, Method::POST, "/lookup-modules/dns/resolve")
+            .json(&json!({"preset": {"id": preset, "params": {}}}))
+            .send()
+    };
+    let r = resolve("quad9").await.unwrap();
     assert_eq!(r.status(), 200);
-    let built: Value = r.json().await.unwrap();
-    assert!(built["config"].is_object(), "{built}");
+    let view: Value = r.json().await.unwrap();
+    assert_eq!(view["provenance"]["config.rules"]["source"], "preset", "{view}");
+    let r = resolve("nope").await.unwrap();
+    assert_eq!(r.status(), 200);
+    let view: Value = r.json().await.unwrap();
+    assert!(view["preset_problem"].is_string(), "{view}");
     assert_eq!(
         q::<i64>(&s.c, "SELECT count(*) FROM config_changes").await,
         changes_before,
         "changes nothing"
     );
-    let r = common::bundles::ui(&s.c, Method::POST, "/lookup-modules/dns/presets/nope")
-        .json(&json!({}))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(r.status(), 404);
     // Status.
     s.post(vec![s.query("bad.status.example")]).await;
     // L16: the call count moves before the item's row goes; wait for both.

@@ -487,10 +487,9 @@ describe("a new lookup provider", () => {
     renderApp("/new/lookup-provider");
     const form = await screen.findByRole("form", { name: "New lookup provider" }, T);
     await user.type(name(form), "Quad9 check");
-    await user.click(within(form).getByRole("combobox", { name: "Module" }));
-    await user.click(await screen.findByRole("option", { name: "dns" }));
-    await user.click(within(form).getByRole("combobox", { name: "Preset" }));
-    await user.click(await screen.findByRole("option", { name: "Quad9" }));
+    // The preset says which module it is of: there is no module to choose.
+    await user.click(within(form).getByRole("radio", { name: "Quad9 (quad9)" }));
+    expect(within(form).queryByRole("combobox", { name: "Module" })).toBeNull();
     // Core says what the draft inherits; what the preset gives shows as the preset's.
     await waitFor(() => expect(calls.some((c) => c.path === "/lookup-modules/dns/resolve" && (c.body as Rec).preset !== null)).toBe(true), T);
     expect(calls.filter((c) => c.path === "/lookup-modules/dns/resolve").at(-1)!.body).toEqual({ preset: { id: "quad9", params: {} } });
@@ -526,18 +525,16 @@ describe("a new lookup provider", () => {
     renderApp("/new/lookup-provider");
     const form = await screen.findByRole("form", { name: "New lookup provider" }, T);
     await user.type(name(form), "Mine");
-    await user.click(within(form).getByRole("combobox", { name: "Module" }));
-    await user.click(await screen.findByRole("option", { name: "dns" }));
-    await user.click(within(form).getByRole("combobox", { name: "Preset" }));
-    await user.click(await screen.findByRole("option", { name: "Quad9" }));
+    // The preset says which module it is of: there is no module to choose.
+    await user.click(within(form).getByRole("radio", { name: "Quad9 (quad9)" }));
+    expect(within(form).queryByRole("combobox", { name: "Module" })).toBeNull();
     await waitFor(() => expect(form.querySelector('[data-slot=origin][data-path="config.qtype"]')).toHaveTextContent("From preset Quad9"), T);
     await chooseGroup(user, form, /^Cloudflare cloudflare/);
     const wait = within(form).getByLabelText(/^Time to wait before answering/);
     await user.clear(wait);
     await user.type(wait, "90");
     // A preset this core does not build: core says why, and the draft keeps its own settings.
-    await user.click(within(form).getByRole("combobox", { name: "Preset" }));
-    await user.click(await screen.findByRole("option", { name: "NextDNS" }));
+    await user.click(within(form).getByRole("radio", { name: "NextDNS (nextdns)" }));
     expect(await within(form).findByText(/Core cannot apply this preset/, undefined, T)).toBeInTheDocument();
     expect(within(form).getByLabelText(/^Time to wait before answering/)).toHaveValue("90");
     await user.click(within(form).getByRole("button", { name: "Create lookup provider" }));
@@ -551,13 +548,12 @@ describe("a new lookup provider", () => {
     renderApp("/new/lookup-provider");
     const form = await screen.findByRole("form", { name: "New lookup provider" }, T);
     await user.type(name(form), "Quad9");
-    await user.click(within(form).getByRole("combobox", { name: "Module" }));
-    await user.click(await screen.findByRole("option", { name: "dns" }));
-    await user.click(within(form).getByRole("combobox", { name: "Preset" }));
-    await user.click(await screen.findByRole("option", { name: "Quad9" }));
+    // The preset says which module it is of: there is no module to choose.
+    await user.click(within(form).getByRole("radio", { name: "Quad9 (quad9)" }));
+    expect(within(form).queryByRole("combobox", { name: "Module" })).toBeNull();
     await waitFor(() => expect(form.querySelector('[data-slot=origin][data-path="config.qtype"]')).toHaveTextContent("From preset Quad9"), T);
     await user.click(screen.getByRole("button", { name: "Discard changes" }));
-    await waitFor(() => expect(within(form).queryByRole("combobox", { name: "Preset" })).toBeNull(), T);
+    await waitFor(() => expect(within(form).getByRole("radio", { name: "No preset" })).toBeChecked(), T);
     expect(within(form).getByRole("combobox", { name: "Module" })).toHaveTextContent("Choose a module");
     // What it inherits is no longer the preset's either.
     const category = within(form).getByLabelText(/^Category/).closest("[data-slot=field]") as HTMLElement;
@@ -566,10 +562,25 @@ describe("a new lookup provider", () => {
     // The same module again: no preset is chosen, and nothing is the preset's.
     await user.click(within(form).getByRole("combobox", { name: "Module" }));
     await user.click(await screen.findByRole("option", { name: "dns" }));
-    expect(within(form).getByRole("combobox", { name: "Preset" })).toHaveTextContent("No preset");
+    expect(within(form).getByRole("radio", { name: "No preset" })).toBeChecked();
     expect(calls.filter((c) => c.path === "/lookup-modules/dns/resolve").map((c) => c.body)).toContainEqual({ preset: null });
     // The module's own default (a dns query for A records), as core resolves it.
     await waitFor(() => expect(form.querySelector('[data-slot=origin][data-path="config.qtype"]')).toHaveTextContent("Default"), T);
+  });
+
+  it("starts on the preset the address names, its module included", async () => {
+    const user = userEvent.setup();
+    const { calls } = mockApi([created, ...net().routes]);
+    renderApp("/new/lookup-provider?module=dns&preset=quad9");
+    const form = await screen.findByRole("form", { name: "New lookup provider" }, T);
+    expect(within(form).getByRole("radio", { name: "Quad9 (quad9)" })).toBeChecked();
+    expect(screen.queryByText("Unsaved changes")).toBeNull();
+    await waitFor(() => expect(form.querySelector('[data-slot=origin][data-path="config.rules"]')).toHaveTextContent("From preset Quad9"), T);
+    await user.type(name(form), "Quad9");
+    await chooseGroup(user, form, /^Cloudflare cloudflare/);
+    await user.click(within(form).getByRole("button", { name: "Create lookup provider" }));
+    await waitFor(() => expect(mutations(calls)).toHaveLength(1), T);
+    expect(mutations(calls)[0]!.body).toEqual({ id: "quad9", name: "Quad9", module: "dns", preset: { id: "quad9", params: {} }, config: { servers: { group: "cloudflare" } } });
   });
 
   it("names what is missing before sending anything", async () => {
@@ -685,7 +696,7 @@ describe("live defaults: a lookup provider stores what is set here (#12)", () =>
     renderApp("/lookup-providers/q9?tab=settings");
     const chain = await screen.findByRole("list", { name: "Where its settings come from" }, T);
     expect(chain).toHaveTextContent(/Picket's defaults\s*Preset: Quad9 \(quad9\)\s*This provider \(4 set here\)/);
-    expect(within(chain).getByRole("link", { name: "Preset: Quad9 (quad9)" })).toHaveAttribute("href", "/presets?tab=lookup#lookup-dns-quad9");
+    expect(within(chain).getByRole("link", { name: "Preset: Quad9 (quad9)" })).toHaveAttribute("href", "/lookup-providers?presets=lookup-dns-quad9");
     expect(document.querySelector("[data-slot=set-here]")).toHaveTextContent("Set here: Category, Connection: qtype, Connection: self test, Connection: servers group.");
     const form = screen.getByRole("form", { name: "Edit lookup provider" });
     // `null` is a value set here: the preset's self-test is off.
@@ -826,14 +837,14 @@ describe("a dns provider's servers: an upstream group, and only that (#11, #12)"
     expect(within(form).getByRole("button", { name: "Upstream group" })).toHaveTextContent("Change");
     expect(within(form).queryByRole("combobox", { name: "Upstream group" })).toBeNull();
     // The chosen group's preset by title and id, linking to its entry on the Presets page.
-    expect(within(form.querySelector("[data-slot=group-picker]") as HTMLElement).getByRole("link", { name: "Preset: Quad9 (quad9)" })).toHaveAttribute("href", "/presets?tab=groups#group-quad9");
+    expect(within(form.querySelector("[data-slot=group-picker]") as HTMLElement).getByRole("link", { name: "Preset: Quad9 (quad9)" })).toHaveAttribute("href", "/upstreams?presets=group-quad9");
     await user.click(picker());
     const dialog = within(await screen.findByRole("dialog", { name: "Choose an upstream group" }, T));
     // Each group by name and id, how many upstreams of which kind, and its preset.
     await waitFor(() => expect(dialog.getByRole("button", { name: /^Many many 9 upstreams, encrypted · not taken: it has 9 upstreams; at most 8 are taken/ })).toBeDisabled(), T);
     expect(dialog.getByRole("button", { name: /^Home router home 1 upstream, plain DNS$/ })).toBeEnabled();
     const cloudflare = dialog.getByRole("button", { name: /^Cloudflare cloudflare 5 upstreams, encrypted/ });
-    expect(within(cloudflare.closest("li") as HTMLElement).getByRole("link", { name: "Preset: Cloudflare (cloudflare)" })).toHaveAttribute("href", "/presets?tab=groups#group-cloudflare");
+    expect(within(cloudflare.closest("li") as HTMLElement).getByRole("link", { name: "Preset: Cloudflare (cloudflare)" })).toHaveAttribute("href", "/upstreams?presets=group-cloudflare");
     await user.click(cloudflare);
     expect(within(form).getByRole("list", { name: "Upstreams of Cloudflare" })).toHaveTextContent("Cloudflare DoH 1.1.1.1 · DNS over HTTPS · 1.1.1.1:443");
     await user.click(within(form).getByRole("button", { name: "Save lookup provider" }));
