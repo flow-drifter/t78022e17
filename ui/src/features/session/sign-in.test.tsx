@@ -28,7 +28,7 @@ describe("sign-in", () => {
         },
       },
     ]);
-    renderApp("/settings?tab=password");
+    renderApp("/settings/password");
     const user = userEvent.setup();
     await user.type(await screen.findByLabelText("Current password", undefined, T), "a draft");
     await waitFor(() => expect(FakeWebSocket.instances.length).toBeGreaterThan(0), T);

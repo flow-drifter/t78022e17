@@ -19,24 +19,9 @@ import { deepEqual } from "@/lib/merge";
 import { isSchemaDefault, schemaDefault } from "@/lib/provenance";
 import { isAddressOrRange } from "@/components/patterns/inputs";
 import { delayLabel } from "./alert-delays";
+import type { SettingsTab } from "./tabs";
 
 export type Settings = SettingsView["settings"];
-
-/** The tabs of Settings, in order. The first is the bare address. */
-export const SETTINGS_TABS = [
-  { id: "identity", label: "Identity" },
-  { id: "web", label: "Access" },
-  { id: "password", label: "Password" },
-  { id: "retention", label: "Retention" },
-  { id: "alerts", label: "Alerts" },
-  { id: "dnssec", label: "Audits" },
-  { id: "feeds", label: "Downloads and lookups" },
-  { id: "export", label: "Backup and recovery" },
-] as const;
-
-export type SettingsTab = (typeof SETTINGS_TABS)[number]["id"];
-
-export const tabLabel = (id: SettingsTab): string => SETTINGS_TABS.find((t) => t.id === id)?.label ?? id;
 
 /** The tabs whose settings share one draft and one save. The others act on their own. */
 export const FORM_TABS: readonly SettingsTab[] = ["web", "retention", "alerts", "dnssec", "feeds"];

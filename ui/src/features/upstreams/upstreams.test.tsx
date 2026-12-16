@@ -534,10 +534,10 @@ describe("an upstream group", () => {
     const users = await screen.findByRole("list", { name: "What uses it" }, T);
     await waitFor(() => expect(within(users).getByRole("link", { name: "Cloudflare check" })).toHaveAttribute("href", "/lookup-providers/cf-check"), T);
     expect(users).toHaveTextContent(/Lookup provider\s*Cloudflare check\s*sends its verdict queries to it/);
-    expect(within(users).getByRole("link", { name: "Core's resolver" })).toHaveAttribute("href", "/settings?tab=feeds");
-    expect(within(users).getByRole("link", { name: "Cross-check" })).toHaveAttribute("href", "/settings?tab=dnssec");
+    expect(within(users).getByRole("link", { name: "Core's resolver" })).toHaveAttribute("href", "/settings/feeds");
+    expect(within(users).getByRole("link", { name: "Cross-check" })).toHaveAttribute("href", "/settings/dnssec");
     // The audit's group is Cloudflare's by default.
-    expect(within(users).getByRole("link", { name: "DNSSEC audit" })).toHaveAttribute("href", "/settings?tab=dnssec");
+    expect(within(users).getByRole("link", { name: "DNSSEC audit" })).toHaveAttribute("href", "/settings/dnssec");
     expect(within(users).queryByRole("link", { name: "Other" })).toBeNull();
     const form = screen.getByRole("form", { name: "Edit upstream group" });
     expect(form).toHaveTextContent("Core's resolver, Cross-check and DNSSEC audit use the changed upstreams on core as soon as the group is saved.");

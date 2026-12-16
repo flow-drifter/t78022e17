@@ -33,7 +33,7 @@ function Count({ count }: { count: number | TabCount }) {
   );
 }
 
-/** The tab the URL names (`?tab=`), or the first when it names none or one that does not exist. */
+/** The tab the URL names (`tab` in the search, a place in the address: lib/addresses.ts), or the first when it names none or one that does not exist. */
 export function useTab<T extends string>(tabs: readonly ObjectTab<T>[]): T {
   const search: { tab?: unknown } = useSearch({ strict: false });
   const fallback = tabs[0];
@@ -42,7 +42,7 @@ export function useTab<T extends string>(tabs: readonly ObjectTab<T>[]): T {
 }
 
 /**
- * The tabs of an object or a collection page (DESIGN §3). The open tab is in the URL as `?tab=`
+ * The tabs of an object or a collection page (DESIGN §3). The open tab is in the URL
  * (the first tab is the bare address), so Back, reload and a shared link land on it, and each
  * tab is a link that opens in a new browser tab. Arrow keys move between tabs.
  *

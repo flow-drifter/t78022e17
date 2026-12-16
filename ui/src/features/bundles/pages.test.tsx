@@ -131,7 +131,7 @@ describe("a bundle's settings", () => {
   it("shows the bundle's description on its page and saves a new one with its name (#315)", async () => {
     const user = userEvent.setup();
     const { calls, bundles } = core();
-    renderApp("/bundles/spare?tab=settings");
+    renderApp("/bundles/spare/settings");
     await screen.findByRole("form", { name: "Edit bundle" }, T);
     expect(screen.getAllByText("Blocks kept for a later trial").length).toBeGreaterThan(0);
     const box = screen.getByLabelText("Description");
@@ -145,12 +145,12 @@ describe("a bundle's settings", () => {
 
   it("shows only what applies to the bundle's purpose", async () => {
     core();
-    const first = renderApp("/bundles/allow-common?tab=settings");
+    const first = renderApp("/bundles/allow-common/settings");
     await screen.findByRole("form", { name: "Edit bundle" }, T);
     expect(screen.getByText("How each feed is taken")).toBeInTheDocument();
     expect(screen.queryByText(/entries live on an edge/)).toBeNull();
     first.unmount();
-    renderApp("/bundles/block-common?tab=settings");
+    renderApp("/bundles/block-common/settings");
     await screen.findByRole("form", { name: "Edit bundle" }, T);
     expect(screen.getByLabelText("Where manual-block's entries live on an edge")).toBeInTheDocument();
   });
@@ -158,7 +158,7 @@ describe("a bundle's settings", () => {
   it("saves where a feed's entries live, saying who the change reaches first, and marks the tab while unsaved", async () => {
     const user = userEvent.setup();
     const { calls, bundles } = core();
-    renderApp("/bundles/block-common?tab=settings");
+    renderApp("/bundles/block-common/settings");
     await screen.findByRole("form", { name: "Edit bundle" }, T);
     const list = await optionsOf(user, "Where manual-block's entries live on an edge");
     await user.click(within(list).getByRole("option", { name: "On disk" }));
@@ -178,7 +178,7 @@ describe("a bundle's settings", () => {
         body: { bundle: "block-common", name: "ads.example", outcome: "block", step: null, feed_runs: { "manual-block": 7 }, matches: [{ feed: "manual-block", rule: "||ads.example^", line: 3, role: "decisive", level: null }] },
       },
     ]);
-    renderApp("/bundles/block-common?tab=settings");
+    renderApp("/bundles/block-common/settings");
     await screen.findByRole("form", { name: "Edit bundle" }, T);
     const list = await optionsOf(user, "Where manual-block's entries live on an edge");
     await user.click(within(list).getByRole("option", { name: "On disk" }));
@@ -201,7 +201,7 @@ describe("a bundle's settings", () => {
   it("does not change the bundle's feeds from the Overview while the settings hold a draft, and says why", async () => {
     const user = userEvent.setup();
     const { calls } = core();
-    renderApp("/bundles/spare?tab=settings");
+    renderApp("/bundles/spare/settings");
     await screen.findByRole("form", { name: "Edit bundle" }, T);
     const list = await optionsOf(user, "Where manual-block's entries live on an edge");
     await user.click(within(list).getByRole("option", { name: "On disk" }));
@@ -220,7 +220,7 @@ describe("a bundle's settings", () => {
   it("lets a number that must be set be cleared and typed again: the empty box says so and nothing is put in it", async () => {
     const user = userEvent.setup();
     const { calls } = core();
-    renderApp("/bundles/block-common?tab=settings");
+    renderApp("/bundles/block-common/settings");
     const form = await screen.findByRole("form", { name: "Edit bundle" }, T);
     await user.click(within(form).getByRole("button", { name: /^Size and memory/ }));
     const box = within(form).getByRole("textbox", { name: /^Entries per shard/ });
@@ -239,7 +239,7 @@ describe("a bundle's settings", () => {
   it("counts a number field's text that is not a number as unsaved work, does not save past it, and Discard changes drops it", async () => {
     const user = userEvent.setup();
     const { calls } = core();
-    renderApp("/bundles/block-common?tab=settings");
+    renderApp("/bundles/block-common/settings");
     const form = await screen.findByRole("form", { name: "Edit bundle" }, T);
     await user.click(within(form).getByRole("button", { name: /^Size and memory/ }));
     await user.type(within(form).getByRole("textbox", { name: /^Entries per shard/ }), "x");
@@ -255,7 +255,7 @@ describe("a bundle's settings", () => {
   it("takes only the chosen rule types of a feed", async () => {
     const user = userEvent.setup();
     const { bundles } = core();
-    renderApp("/bundles/spare?tab=settings");
+    renderApp("/bundles/spare/settings");
     await screen.findByRole("form", { name: "Edit bundle" }, T);
     const feed = screen.getByRole("group", { name: "Rule types taken from manual-block" });
     expect(feed).toHaveTextContent("Every type the feed stores.");
@@ -267,15 +267,15 @@ describe("a bundle's settings", () => {
   it("does not offer to delete a system bundle, nor one a profile still names, and says where to change that", async () => {
     const { calls, profiles } = core();
     profiles.elsewhere("default", (p) => ({ ...p, block: ["block-common", "spare"] }));
-    const first = renderApp("/bundles/block-common?tab=settings");
+    const first = renderApp("/bundles/block-common/settings");
     expect(await screen.findByText(/a system bundle cannot be deleted/, undefined, T)).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: /Delete bundle/ })).toBeNull();
     first.unmount();
-    renderApp("/bundles/spare?tab=settings");
+    renderApp("/bundles/spare/settings");
     // Core validates the whole configuration after a delete: a profile naming a bundle that is gone is refused.
     const why = await screen.findByText(/Core refuses to delete a bundle that something still names/, undefined, T);
     const panel = why.closest("section") ?? why.parentElement!.parentElement!;
-    expect(within(panel).getByRole("link", { name: "Default" })).toHaveAttribute("href", "/profiles/default?tab=settings&step=block");
+    expect(within(panel).getByRole("link", { name: "Default" })).toHaveAttribute("href", "/profiles/default/settings/block");
     expect(panel).toHaveTextContent("Profile Default blocks with it.");
     expect(screen.queryByRole("button", { name: /Delete bundle/ })).toBeNull();
     expect(mutations(calls)).toHaveLength(0);
@@ -284,7 +284,7 @@ describe("a bundle's settings", () => {
   it("deletes a bundle nothing names after a confirmation that says what is removed, and returns to the collection", async () => {
     const user = userEvent.setup();
     const { calls } = core();
-    renderApp("/bundles/spare?tab=settings");
+    renderApp("/bundles/spare/settings");
     expect(await screen.findByText(/Nothing names this bundle, so core accepts deleting it/, undefined, T)).toBeInTheDocument();
     await user.click(screen.getByRole("button", { name: /Delete bundle/ }));
     const dialog = await screen.findByRole("alertdialog");
@@ -397,7 +397,7 @@ describe("safety checks", () => {
     expect(row("kids")).toHaveTextContent("Waiting");
     expect(row("kids")).toHaveTextContent("The block bundle's build, which checks what it changes, runs or waits; nothing from this check is recorded yet.");
     expect(screen.queryByText(/API-NEEDS/)).toBeNull();
-    expect(screen.getByRole("link", { name: /Overrides of.*allow-common/ })).toHaveAttribute("href", "/bundles/allow-common?tab=findings");
+    expect(screen.getByRole("link", { name: /Overrides of.*allow-common/ })).toHaveAttribute("href", "/bundles/allow-common/findings");
   });
 
   it("counts a block bundle's findings by kind and narrows them by kind on core's side", async () => {
@@ -412,7 +412,7 @@ describe("safety checks", () => {
       },
     ]);
     const user = userEvent.setup();
-    renderApp("/bundles/block-common?tab=findings");
+    renderApp("/bundles/block-common/findings");
     const all = await screen.findByRole("button", { name: "All (5)" }, T);
     expect(all).toHaveAttribute("aria-pressed", "true");
     await user.click(screen.getByRole("button", { name: "Overridden by an allow bundle (2)" }));
@@ -432,7 +432,7 @@ describe("safety checks", () => {
   it("says on an allow bundle that its findings mean entries that do not block, and where they come from", async () => {
     const finding = { id: 2, kind: "allow", value: "cdn.example", raw: "||cdn.example^", feed: "manual-block", bundle: "block-common", by_feed: "allow-feed", by_bundle: "allow-common", first_seen: "2026-11-23T00:00:00Z", last_seen: "2026-11-23T00:00:00Z", status: "open" };
     core([{ path: "/bundles/allow-common/safety-findings", body: { alerts: [], findings: { items: [finding], next_cursor: null } } }]);
-    renderApp("/bundles/allow-common?tab=findings");
+    renderApp("/bundles/allow-common/findings");
     const table = await screen.findByRole("table", { name: "Block entries this bundle overrides" }, T);
     expect(table).toHaveTextContent("Overridden by an allow bundle: does not block where both are used");
     expect(screen.getByText(/Only this bundle's feeds that come from a feed provider are compared/)).toBeInTheDocument();

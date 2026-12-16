@@ -80,7 +80,7 @@ describe("Find a setting", () => {
   it("stays on the object that is open, keeping its draft", async () => {
     const user = userEvent.setup();
     core();
-    const { router } = renderApp("/profiles/kids?tab=settings");
+    const { router } = renderApp("/profiles/kids/settings");
     await user.type(await screen.findByLabelText("Name", undefined, T), " two");
     await user.click(screen.getByRole("button", { name: "Find a setting" }));
     await user.type(await screen.findByRole("textbox", { name: "Find a setting" }, T), "grace");
@@ -93,7 +93,7 @@ describe("Find a setting", () => {
   it("gives the focus back when it is closed without a choice", async () => {
     const user = userEvent.setup();
     core();
-    renderApp("/profiles/kids?tab=settings");
+    renderApp("/profiles/kids/settings");
     const name = await screen.findByLabelText("Name", undefined, T);
     name.focus();
     await user.keyboard("{Control>}k{/Control}");

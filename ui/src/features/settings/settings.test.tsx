@@ -102,7 +102,7 @@ describe("the settings draft", () => {
   it("is one draft across the tabs: a tab says it holds changes, and one save sends every changed key", async () => {
     const user = userEvent.setup();
     const { calls } = mockApi([{ method: "PUT", path: "/settings", body: VIEW }]);
-    renderApp("/settings?tab=web");
+    renderApp("/settings/web");
     await retype(user, "Web port", "9443");
     await user.click(screen.getByRole("tab", { name: "Retention" }));
     await retype(user, "Charts", "5");
@@ -125,7 +125,7 @@ describe("the settings draft", () => {
   it("asks before saving a change that can cut this browser off, and saves nothing when declined", async () => {
     const user = userEvent.setup();
     const { calls } = mockApi([{ method: "PUT", path: "/settings", body: VIEW }]);
-    renderApp("/settings?tab=web");
+    renderApp("/settings/web");
     await retype(user, "Web port", "9443");
     await user.click(screen.getByRole("button", { name: "Save settings" }));
     const dialog = await screen.findByRole("alertdialog", undefined, T);
@@ -139,7 +139,7 @@ describe("the settings draft", () => {
   it("Reset removes the stored value: the key is sent as null", async () => {
     const user = userEvent.setup();
     const { calls } = mockApi([{ method: "PUT", path: "/settings", body: VIEW }]);
-    renderApp("/settings?tab=web");
+    renderApp("/settings/web");
     // The fixture's port differs from core's default: Set here, with what the default would be.
     const field = (await screen.findByLabelText("Web port", undefined, T)).closest("[data-slot=field]") as HTMLElement;
     expect(within(field).getByText("Overridden")).toBeInTheDocument();
@@ -157,7 +157,7 @@ describe("the settings draft", () => {
     // The cross-check is stored per field: here `enabled`, explicitly false, which is its default.
     const stored = { ...VIEW, stored: ["crosscheck.enabled"] };
     const { calls } = mockApi([{ method: "GET", path: "/settings", body: stored }, { method: "PUT", path: "/settings", body: VIEW }, ...NET]);
-    renderApp("/settings?tab=dnssec");
+    renderApp("/settings/dnssec");
     const field = (await screen.findByLabelText("Cross-check", undefined, T)).closest("[data-slot=field]") as HTMLElement;
     expect(within(field).getByText("Overridden")).toBeInTheDocument();
     await user.click(within(field).getByRole("button", { name: /^Inherit / }));
@@ -172,7 +172,7 @@ describe("the settings draft", () => {
     const cc = { ...VIEW.settings.crosscheck, enabled: true, group: "quad9", max_per_minute: 120, negative: false };
     const view = { ...VIEW, settings: { ...VIEW.settings, crosscheck: cc }, stored: ["crosscheck.enabled", "crosscheck.group", "crosscheck.max_per_minute", "crosscheck.negative"] };
     const { calls } = mockApi([{ method: "GET", path: "/settings", body: view }, { method: "PUT", path: "/settings", body: view }, ...NET]);
-    renderApp("/settings?tab=dnssec");
+    renderApp("/settings/dnssec");
     const field = (label: string) => screen.getByLabelText(label).closest("[data-slot=field]") as HTMLElement;
     await screen.findByLabelText("Cross-check lookup limit", undefined, T);
     await user.click(within(field("Cross-check lookup limit")).getByRole("button", { name: /^Inherit / }));
@@ -190,7 +190,7 @@ describe("the settings draft", () => {
     const user = userEvent.setup();
     const core = settingsCore();
     const { calls } = mockApi(core.routes);
-    renderApp("/settings?tab=retention");
+    renderApp("/settings/retention");
     await retype(user, "Charts", "5");
     // Someone else changes another setting. Core checks the settings as a whole: this save is refused.
     core.elsewhere({ feeds: { max_download_mib: 512 } });
@@ -238,7 +238,7 @@ describe("the settings draft", () => {
     const core = settingsCore();
     core.elsewhere({ crosscheck: { enabled: false } });
     const { calls } = mockApi([...core.routes, ...NET]);
-    renderApp("/settings?tab=dnssec");
+    renderApp("/settings/dnssec");
     const field = (await screen.findByLabelText("Cross-check", undefined, T)).closest("[data-slot=field]") as HTMLElement;
     await user.click(within(field).getByRole("button", { name: /^Inherit / }));
     // Another admin pins a field of it at its default: no value changes.
@@ -263,7 +263,7 @@ describe("the settings draft", () => {
     const core = settingsCore();
     core.elsewhere({ retention: { query_logs: "3d" } });
     const { calls } = mockApi(core.routes);
-    const { queryClient } = renderApp("/settings?tab=retention");
+    const { queryClient } = renderApp("/settings/retention");
     await retype(user, "Charts", "5");
     core.elsewhere({ retention: { query_logs: null } });
     await act(() => queryClient.refetchQueries({ queryKey: qk.settings }));
@@ -281,7 +281,7 @@ describe("the settings draft", () => {
     const user = userEvent.setup();
     const core = settingsCore();
     const { calls } = mockApi(core.routes);
-    renderApp("/settings?tab=retention");
+    renderApp("/settings/retention");
     await retype(user, "Charts", "5");
     // The LAN CA's zones are changed on its own page: no setting of this form moved.
     core.elsewhere({ lanca: { zones: ["home.arpa", "lab.arpa"] } });
@@ -299,7 +299,7 @@ describe("the settings draft", () => {
     const user = userEvent.setup();
     const core = settingsCore();
     const { calls } = mockApi(core.routes);
-    const { queryClient } = renderApp("/settings?tab=retention");
+    const { queryClient } = renderApp("/settings/retention");
     await retype(user, "Charts", "5");
     // An event reads the settings again while the draft is open (a session's start or end: the LAN CA view).
     core.elsewhere({ lanca: { zones: ["home.arpa", "lab.arpa"] } });
@@ -338,7 +338,7 @@ describe("the settings draft", () => {
         : r,
     );
     const { calls } = mockApi(routes);
-    renderApp("/settings?tab=retention");
+    renderApp("/settings/retention");
     await retype(user, "Charts", "5");
     await save(user);
     expect(await screen.findByText(/The settings kept changing while this was saved \(3 times\), though none on this page did\. Nothing was saved; save again\./, undefined, T)).toBeInTheDocument();
@@ -353,7 +353,7 @@ describe("the settings draft", () => {
     const core = settingsCore();
     let fail = false;
     mockApi([{ method: "GET", path: "/settings", refuses: true, body: () => (fail ? reply(500, { error: { code: "internal", message: "store unavailable" } }) : core.view) }, core.routes[1]!]);
-    renderApp("/settings?tab=retention");
+    renderApp("/settings/retention");
     await retype(user, "Charts", "5");
     core.elsewhere({ feeds: { max_download_mib: 512 } });
     fail = true;
@@ -367,7 +367,7 @@ describe("the settings draft", () => {
     const user = userEvent.setup();
     let fail = false;
     mockApi([{ method: "GET", path: "/settings", refuses: true, body: () => (fail ? reply(500, { error: { code: "internal", message: "store unavailable" } }) : VIEW) }]);
-    const { queryClient } = renderApp("/settings?tab=retention");
+    const { queryClient } = renderApp("/settings/retention");
     await retype(user, "Charts", "5");
     fail = true;
     await queryClient.refetchQueries({ queryKey: ["settings"] }).catch(() => undefined);
@@ -379,7 +379,7 @@ describe("the settings draft", () => {
     const user = userEvent.setup();
     const refusal = { error: { code: "validation", message: "invalid settings", issues: [{ severity: "error", entity: "settings", id: "retention.metrics", field: null, code: "bad_setting", message: "a retention window must be between 1h and 366d" }] } };
     mockApi([{ method: "PUT", path: "/settings", refuses: true, body: () => reply(422, refusal) }]);
-    renderApp("/settings?tab=retention");
+    renderApp("/settings/retention");
     await retype(user, "Charts", "5");
     await save(user);
     const summary = (await screen.findByText("1 problem keeps this from being saved", undefined, T)).closest("[data-slot=error-summary]") as HTMLElement;
@@ -415,7 +415,7 @@ describe("the settings draft", () => {
   it("checks a value before sending it, in words", async () => {
     const user = userEvent.setup();
     const { calls } = mockApi([{ method: "PUT", path: "/settings", body: VIEW }]);
-    renderApp("/settings?tab=feeds");
+    renderApp("/settings/feeds");
     await retype(user, "Largest feed download", "0");
     await save(user);
     expect(await screen.findByText("Enter a whole number from 1 to 4,096.", { selector: "[role=alert]" }, T)).toBeInTheDocument();
@@ -439,7 +439,7 @@ describe("a problem in a setting the page does not show now", () => {
       { method: "GET", path: "/settings", body: withSettings({ dnssec: { ...VIEW.settings.dnssec, audit: { enabled: false } } }) },
       { method: "PUT", path: "/settings", refuses: true, body: () => reply(422, refusal) },
     ]);
-    renderApp("/settings?tab=retention");
+    renderApp("/settings/retention");
     await retype(user, "Charts", "5");
     await save(user);
     const summary = (await screen.findByText("1 problem keeps this from being saved", undefined, T)).closest("[data-slot=error-summary]") as HTMLElement;
@@ -456,7 +456,7 @@ describe("a problem in a setting the page does not show now", () => {
   it("says at the cross-check's switch that its values are shown while it is on", async () => {
     const user = userEvent.setup();
     const { calls } = mockApi([{ method: "PUT", path: "/settings", body: VIEW }, ...NET]);
-    renderApp("/settings?tab=dnssec");
+    renderApp("/settings/dnssec");
     await user.click(await screen.findByLabelText("Cross-check", undefined, T));
     await pickGroup(user, "Upstream group that answers the cross-check", /^Quad9/);
     await retype(user, "Cross-check lookup limit", "0");
@@ -473,7 +473,7 @@ describe("a problem in a setting the page does not show now", () => {
 describe("the tabs", () => {
   it("each tab names the panel it controls only while that panel is on the page", async () => {
     mockApi();
-    renderApp("/settings?tab=retention");
+    renderApp("/settings/retention");
     const open = await screen.findByRole("tab", { name: "Retention" }, T);
     expect(open).toHaveAttribute("aria-selected", "true");
     expect(document.getElementById(open.getAttribute("aria-controls")!)).toBe(screen.getByRole("tabpanel"));
@@ -483,7 +483,7 @@ describe("the tabs", () => {
   it("reads this browser's session again after a save: the sign-in limits are settings", async () => {
     const user = userEvent.setup();
     const { calls } = mockApi([{ method: "PUT", path: "/settings", body: VIEW }]);
-    renderApp("/settings?tab=retention");
+    renderApp("/settings/retention");
     await retype(user, "Charts", "5");
     await waitFor(() => expect(calls.some((c) => c.path === "/session")).toBe(true), T);
     const before = calls.filter((c) => c.method === "GET" && c.path === "/session").length;
@@ -494,7 +494,7 @@ describe("the tabs", () => {
 
   it("Access has no control for the LAN CA's zones: a change there would be a new root, made on the LAN CA page", async () => {
     mockApi();
-    renderApp("/settings?tab=web");
+    renderApp("/settings/web");
     const panel = await screen.findByRole("tabpanel", { name: "Access" }, T);
     await within(panel).findByLabelText("Names of this server", undefined, T);
     expect(within(panel).queryByLabelText(/zones/i)).toBeNull();
@@ -504,7 +504,7 @@ describe("the tabs", () => {
   it("can bind only the edge API without changing other audiences", async () => {
     const user = userEvent.setup();
     const { calls } = mockApi([{ method: "PUT", path: "/settings", body: VIEW }]);
-    renderApp("/settings?tab=web");
+    renderApp("/settings/web");
     await user.type(await screen.findByLabelText("Edge API bind address", undefined, T), "2001:db8::2");
     await save(user);
     await waitFor(() => expect(puts(calls)).toHaveLength(1), T);
@@ -514,7 +514,7 @@ describe("the tabs", () => {
   it("Access edits the extra addresses of this server, and sends the list whole", async () => {
     const user = userEvent.setup();
     const { calls } = mockApi([{ method: "PUT", path: "/settings", body: VIEW }]);
-    renderApp("/settings?tab=web");
+    renderApp("/settings/web");
     await user.type(await screen.findByLabelText("Extra addresses of this server", undefined, T), "192.168.42.5{Enter}");
     await save(user, true);
     await waitFor(() => expect(puts(calls)).toHaveLength(1), T);
@@ -524,7 +524,7 @@ describe("the tabs", () => {
   it("shows the certificate files only for a certificate from files, and warns when encryption is off", async () => {
     const user = userEvent.setup();
     mockApi();
-    renderApp("/settings?tab=web");
+    renderApp("/settings/web");
     const tls = await screen.findByLabelText("HTTPS certificate", undefined, T);
     expect(screen.queryByLabelText("Certificate file")).toBeNull();
     await user.click(tls);
@@ -545,7 +545,7 @@ describe("the tabs", () => {
       { method: "GET", path: "/settings", body: view, pure: true },
       { method: "PUT", path: "/settings", body: (c: Call) => ((delays = (c.body as { alerts: { delays: unknown } }).alerts.delays), view()) },
     ]);
-    renderApp("/settings?tab=alerts");
+    renderApp("/settings/alerts");
     const offline = (await screen.findByLabelText("An edge is offline", undefined, T)).closest("[data-slot=field]") as HTMLElement;
     expect(screen.getByLabelText("An edge is offline")).toHaveValue("10");
     expect(within(offline).getByText("Overridden")).toBeInTheDocument();
@@ -577,7 +577,7 @@ describe("the tabs", () => {
   it("Audits shows the cross-check's details only while it is on, and sends the cross-check whole with its upstream group (#11)", async () => {
     const user = userEvent.setup();
     const { calls } = mockApi([{ method: "PUT", path: "/settings", body: VIEW }, ...NET]);
-    renderApp("/settings?tab=dnssec");
+    renderApp("/settings/dnssec");
     const on = await screen.findByLabelText("Cross-check", undefined, T);
     expect(screen.queryByRole("button", { name: "Upstream group that answers the cross-check" })).toBeNull();
     await user.click(on);
@@ -611,7 +611,7 @@ describe("the tabs", () => {
   it("Audits names the DNSSEC audit's upstream group: Cloudflare's by default, any encrypted group, with no listener or source addresses (#72)", async () => {
     const user = userEvent.setup();
     const { calls } = mockApi([{ method: "PUT", path: "/settings", body: VIEW }, ...NET]);
-    renderApp("/settings?tab=dnssec");
+    renderApp("/settings/dnssec");
     expect(await screen.findByRole("list", { name: "Upstreams of Cloudflare" }, T)).toBeInTheDocument();
     expect(screen.getByText("The audit's upstreams see every name it checks")).toBeInTheDocument();
     expect(screen.queryByText(/Listener used for audit lookups|Addresses core's lookups come from/)).toBeNull();
@@ -630,7 +630,7 @@ describe("the tabs", () => {
   it("says a cross-check group whose upstreams forward queries, or share their operator, is refused (#11)", async () => {
     const user = userEvent.setup();
     mockApi(NET);
-    renderApp("/settings?tab=dnssec");
+    renderApp("/settings/dnssec");
     await user.click(await screen.findByLabelText("Cross-check", undefined, T));
     // The captured profiles forward through cloudflare: its own upstreams can't check its answers.
     await pickGroup(user, "Upstream group that answers the cross-check", /^Cloudflare/);
@@ -641,7 +641,7 @@ describe("the tabs", () => {
 
   it("shows core's resolver as a shared upstream group with its upstreams, and offers only encrypted groups of up to 8 (#11)", async () => {
     mockApi([{ method: "GET", path: "/settings", body: withSettings({ resolver: { group: "quad9" } }) }, ...NET]);
-    renderApp("/settings?tab=feeds");
+    renderApp("/settings/feeds");
     const choice = await screen.findByLabelText("Resolver for Picket's own lookups", undefined, T);
     expect(choice).toHaveTextContent("A shared upstream group");
     expect(await screen.findByRole("list", { name: "Upstreams of Quad9" }, T)).toHaveTextContent("Quad9 DoT · DNS over TLS · 9.9.9.9:853");
@@ -655,7 +655,7 @@ describe("the tabs", () => {
   it("sends core's resolver as a group reference, after asking for the group (#11)", async () => {
     const user = userEvent.setup();
     const { calls } = mockApi([{ method: "PUT", path: "/settings", body: VIEW }, ...NET]);
-    renderApp("/settings?tab=feeds");
+    renderApp("/settings/feeds");
     await user.click(await screen.findByLabelText("Resolver for Picket's own lookups", undefined, T));
     await user.click(await screen.findByRole("option", { name: "A shared upstream group" }, T));
     await save(user);
@@ -685,7 +685,7 @@ describe("the tabs", () => {
       },
       NET[1]!,
     ]);
-    renderApp("/settings?tab=feeds");
+    renderApp("/settings/feeds");
     await user.click(await screen.findByLabelText("Resolver for Picket's own lookups", undefined, T));
     await user.click(await screen.findByRole("option", { name: "A shared upstream group" }, T));
     await user.click(screen.getByRole("button", { name: "Upstream group core asks" }));
@@ -713,7 +713,7 @@ describe("the tabs", () => {
       NET[0]!,
       { method: "GET", path: "/upstreams", refuses: true, body: () => (failing ? reply(503, { error: { code: "busy", message: "core is busy" } }) : NET[1]!.body) },
     ]);
-    renderApp("/settings?tab=feeds");
+    renderApp("/settings/feeds");
     await user.click(await screen.findByLabelText("Resolver for Picket's own lookups", undefined, T));
     await user.click(await screen.findByRole("option", { name: "A shared upstream group" }, T));
     await user.click(screen.getByRole("button", { name: "Upstream group core asks" }));
@@ -745,7 +745,7 @@ describe("the tabs", () => {
       },
       NET[1]!,
     ]);
-    renderApp("/settings?tab=feeds");
+    renderApp("/settings/feeds");
     await user.click(await screen.findByLabelText("Resolver for Picket's own lookups", undefined, T));
     await user.click(await screen.findByRole("option", { name: "A shared upstream group" }, T));
     await user.click(screen.getByRole("button", { name: "Upstream group core asks" }));

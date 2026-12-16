@@ -185,7 +185,7 @@ function BrowserLists({ profile }: { profile: ProfileDef }) {
 export function ProfileOverview({ profile, dirty }: { profile: ProfileDef; dirty: boolean }) {
   return (
     <div className="space-y-4">
-      {dirty && <Explain>This tab shows the profile as it is saved. Your unsaved changes are on the other tabs, with what they do above the Save button.</Explain>}
+      {dirty && <Explain>This tab shows the profile as it is saved. Your unsaved changes are under Settings, with what they do above the Save button.</Explain>}
       <Attention profile={profile} />
       <WhoGetsIt profile={profile} />
       <Panel title="What it does">

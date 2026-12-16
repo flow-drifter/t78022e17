@@ -7,9 +7,10 @@ Issue: #183.
 `POST /api/ui/v1/preview` takes an edge, device key or address, name, query type,
 optional source address and named listener profile, and a policy. `before` and
 `after` compare policies for the same inputs. A proposed policy takes a
-proposed write (`ImpactBody`). The device and profile pages open a small
-preview sheet; pending bundle and profile changes can also open it from
-their impact summary, comparing the draft with serving policy.
+proposed write (`ImpactBody`). The device page opens a small preview
+sheet; a pending bundle change can also open it from its impact summary,
+comparing the draft with serving policy. The profile page does not: what a
+profile's lists say about a name is under **Check a name**.
 
 The normal UI session, authorization, same-origin and `X-Picket-UI: 1` checks
 apply. This is a POST because its bounded request contains a sample answer and

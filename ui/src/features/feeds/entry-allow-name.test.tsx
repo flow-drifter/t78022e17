@@ -33,7 +33,7 @@ describe("an entry's Allow writes the entry's own name", () => {
       },
       { method: "POST", path: "/feeds/manual-allow/file/lines", body: { version: "v2", changed: true } },
     ]);
-    renderApp("/feeds/manual-block?tab=entries");
+    renderApp("/feeds/manual-block/entries");
     const allows = await screen.findAllByRole("button", { name: "Allow" }, T);
     expect(allows).toHaveLength(1); // a pattern decides no single name
     await user.click(allows[0]!);

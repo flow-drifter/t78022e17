@@ -52,7 +52,7 @@ describe("views kept fresh only by events read once more when the event socket f
   it("an open manual feed: its definition and export size read once more; its file (the editor decides) doesn't", async () => {
     const { calls } = mockApi();
     // The export and its size are on the Overview tab; the file is the editor's, on the File tab.
-    const { queryClient } = renderApp("/feeds/manual-block?tab=overview");
+    const { queryClient } = renderApp("/feeds/manual-block/overview");
     await screen.findByRole("heading", { name: "Export" }, T);
     const reads = ["/feeds/manual-block", "/feeds/manual-block/export-size", "/feeds/manual-block/file"].map((p) => () => gets(calls, p).length);
     expect(await openAfterReads(queryClient, reads)).toEqual([1, 1, 0]);

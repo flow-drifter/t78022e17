@@ -20,7 +20,7 @@ describe("a provider with feeds can't be deleted", () => {
     const feeds = structuredClone(fixtures["/feeds"]) as { items: Record<string, unknown>[] };
     feeds.items.push({ ...feeds.items[0], id: "hagezi-tif", provider: "hagezi", file: "adblock/tif.txt", system: false });
     mockApi([{ method: "GET", path: "/feeds", body: feeds }]);
-    renderApp("/feed-providers/hagezi?tab=settings");
+    renderApp("/feed-providers/hagezi/settings");
     expect(await screen.findByText(/cannot be deleted while it has feeds \(hagezi-tif\)/, undefined, T)).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: /Delete/ })).toBeNull();
   });

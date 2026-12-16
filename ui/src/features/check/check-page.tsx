@@ -18,7 +18,6 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { useBundleStatuses, useEntities } from "@/api/queries";
 import { ApiError, NO_SUCH_ENDPOINT, errorMessage } from "@/api/errors";
 import type { Explanation, ProfileDef } from "@/api/types";
-import { isIpAddress } from "@/features/network/addresses";
 import { effectiveScope } from "@/features/profiles/model";
 import { fetchExplain } from "@/features/queries/explain";
 import { escapeControl } from "@/lib/text";
@@ -75,25 +74,22 @@ export function CheckNamePage() {
   const [name, setName] = React.useState(search.name ?? "");
   const [qtype, setQtype] = React.useState(search.qtype ?? "A");
   const [profile, setProfile] = React.useState<string | null>(search.profile ?? null);
-  const [source, setSource] = React.useState(search.address ?? "");
   // The form follows the URL (a link, Back), and the URL follows the form on Check.
-  const urlKey = `${search.name ?? ""}\n${search.qtype ?? ""}\n${search.profile ?? ""}\n${search.address ?? ""}`;
+  const urlKey = `${search.name ?? ""}\n${search.qtype ?? ""}\n${search.profile ?? ""}`;
   const [at, setAt] = React.useState(urlKey);
   if (at !== urlKey) {
     setAt(urlKey);
     setName(search.name ?? "");
     setQtype(search.qtype ?? "A");
     setProfile(search.profile ?? null);
-    setSource(search.address ?? "");
   }
-  const sourceProblem = source.trim() && !isIpAddress(source.trim()) ? "This is not an address." : null;
   const address = isAddress(name);
   const wire = address ? null : wireName(name);
   const problem = !name.trim() ? null : address ? "This is an address. Lists are checked here by the name a device asks for; an address is matched only inside an answer." : wire === null ? "This is not a name a device can ask for." : null;
   const submit = (e: React.SubmitEvent) => {
     e.preventDefault();
-    if (!wire || !profile || sourceProblem) return;
-    void navigate({ to: "/check", search: { name: wire, qtype: qtype === "A" ? undefined : qtype, profile, address: source.trim() || undefined } });
+    if (!wire || !profile) return;
+    void navigate({ to: "/check", search: { name: wire, qtype: qtype === "A" ? undefined : qtype, profile } });
   };
   const asked = search.name && search.profile && !isAddress(search.name) ? { name: search.name, qtype: search.qtype ?? "A", profile: search.profile } : null;
   const chosen = asked ? (profiles.data ?? []).find((p) => p.id === asked.profile) : undefined;
@@ -105,11 +101,11 @@ export function CheckNamePage() {
       />
       <Panel>
         <form onSubmit={submit} className="flex flex-wrap items-end gap-3" aria-label="Check a name">
-          <div className="min-w-0 flex-1 basis-64 space-y-1.5">
+          <div className="min-w-0 flex-1 basis-64 grid gap-1.5">
             <Label htmlFor="check-name">Name</Label>
             <Input id="check-name" value={name} onChange={(e) => setName(e.target.value)} placeholder="ads.example.com" className="font-mono" autoComplete="off" spellCheck={false} aria-invalid={problem ? true : undefined} aria-describedby={problem ? "check-name-problem" : undefined} />
           </div>
-          <div className="space-y-1.5">
+          <div className="grid gap-1.5">
             <Label htmlFor="check-qtype">Type</Label>
             <Select value={qtype} onValueChange={setQtype}>
               <SelectTrigger id="check-qtype" aria-label="Type" className="w-28 min-w-0">
@@ -124,15 +120,11 @@ export function CheckNamePage() {
               </SelectContent>
             </Select>
           </div>
-          <div className="min-w-0 basis-56 space-y-1.5">
+          <div className="min-w-0 basis-56 grid gap-1.5">
             <Label htmlFor="check-profile">Profile</Label>
             <IdSelect id="check-profile" value={profile} onChange={setProfile} options={(profiles.data ?? []).map((p) => ({ value: p.id ?? "", label: p.name ? `${p.name} (${p.id})` : p.id }))} />
           </div>
-          <div className="min-w-0 basis-48 space-y-1.5">
-            <Label htmlFor="check-source">From the address (optional)</Label>
-            <Input id="check-source" value={source} onChange={(e) => setSource(e.target.value)} placeholder="192.168.1.50" className="font-mono" autoComplete="off" spellCheck={false} aria-invalid={sourceProblem ? true : undefined} aria-describedby={sourceProblem ? "check-source-problem" : undefined} />
-          </div>
-          <Button type="submit" disabled={!wire || !profile || !!sourceProblem}>
+          <Button type="submit" disabled={!wire || !profile}>
             <SearchIcon /> Check
           </Button>
         </form>
@@ -141,17 +133,11 @@ export function CheckNamePage() {
             {problem}
           </p>
         )}
-        {sourceProblem && (
-          <p id="check-source-problem" role="alert" className="mt-2 text-small text-critical-foreground">
-            {sourceProblem}
-          </p>
-        )}
         {wire && wire !== name.trim().replace(/\.$/, "").toLowerCase() && (
           <p className="mt-2 text-small text-muted-foreground">
             Checked as <SafeText mono>{wire}</SafeText>, the form the name has in a DNS request.
           </p>
         )}
-        <p className="mt-2 text-small text-muted-foreground">A few rules apply only to some clients. Those that ask for a source address or range count when you give one; to have a device’s MAC and tags count, use Preview on its page.</p>
         {profiles.error && (
           <p role="alert" className="mt-2 text-small text-critical-foreground">
             The profiles could not be read: {errorMessage(profiles.error)}
@@ -169,7 +155,7 @@ export function CheckNamePage() {
       ) : !chosen ? (
         <Empty title={`There is no profile ${escapeControl(asked.profile)}.`}>Choose one of the profiles above.</Empty>
       ) : (
-        <Result name={asked.name} qtype={asked.qtype} profile={chosen} address={search.address} />
+        <Result name={asked.name} qtype={asked.qtype} profile={chosen} />
       )}
     </div>
   );
@@ -177,7 +163,7 @@ export function CheckNamePage() {
 
 type Answers = Record<string, Explanation | { error: unknown }>;
 
-function Result({ name, qtype, profile, address }: Readonly<{ name: string; qtype: string; profile: ProfileDef; address: string | undefined }>) {
+function Result({ name, qtype, profile }: Readonly<{ name: string; qtype: string; profile: ProfileDef }>) {
   const zones = useEntities("forward-zones");
   const providers = useEntities("lookup-providers");
   const statuses = useBundleStatuses();
@@ -196,7 +182,7 @@ function Result({ name, qtype, profile, address }: Readonly<{ name: string; qtyp
   // One bundle at a time: each Explain reads up to 200,000 pattern rules. For the same reason the
   // answers are read once per check, not again on every return to the window: "Check again" asks anew.
   const answers = useQuery({
-    queryKey: ["bundle-explain", name, qtype, address ?? "", bundles],
+    queryKey: ["bundle-explain", name, qtype, bundles],
     enabled: lookups !== null,
     staleTime: Infinity,
     gcTime: 0,
@@ -206,7 +192,7 @@ function Result({ name, qtype, profile, address }: Readonly<{ name: string; qtyp
       const out: Answers = {};
       for (const b of bundles) {
         try {
-          out[b] = await fetchExplain(b, name, qtype, signal, { sourceAddr: address });
+          out[b] = await fetchExplain(b, name, qtype, signal);
         } catch (error) {
           if (signal.aborted) throw error;
           out[b] = { error };
@@ -248,7 +234,7 @@ function Result({ name, qtype, profile, address }: Readonly<{ name: string; qtyp
     else explanations[b] = a;
   }
   const byBundle = Object.fromEntries((statuses.data ?? []).map((s) => [s.bundle, s]));
-  const preview = previewFromLists({ name, profile, forwardZones: zones.data, explanations, statuses: statuses.data ? byBundle : undefined, missing, qtype, sourceAddress: !!address }, lookups);
+  const preview = previewFromLists({ name, profile, forwardZones: zones.data, explanations, statuses: statuses.data ? byBundle : undefined, missing, qtype }, lookups);
   const said = headline(preview, name, profileName);
   return (
     <>
@@ -263,11 +249,6 @@ function Result({ name, qtype, profile, address }: Readonly<{ name: string; qtyp
             <SafeText>{profileName}</SafeText>
           </Link>
           , type {escapeControl(qtype)}
-          {address ? (
-            <>
-              , from <SafeText mono>{address}</SafeText>
-            </>
-          ) : null}
           . Not a reply any device got: see below for what can differ.
         </p>
         {answers.isFetching && <p className="text-small text-foreground/80">Checking again…</p>}

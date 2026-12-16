@@ -128,37 +128,11 @@ describe("Check a name", () => {
     expect(explains(calls)[0]!.query.get("name")).toBe("xn--bcher-kva.example");
   });
 
-  it("sends the source address when one is given, and says what does not match without one", async () => {
-    const user = userEvent.setup();
-    const { calls } = mockApi(explainRoutes(blocked));
-    const { router } = renderApp("/check?name=ads.example&profile=default");
+  it("says that rules limited to certain clients are not counted, and where they are", async () => {
+    mockApi(explainRoutes(blocked));
+    renderApp("/check?name=ads.example&profile=default");
     await screen.findByRole("region", { name: "What the lists say" }, T);
-    expect(explains(calls)[0]!.query.get("source_addr")).toBeNull();
-    expect(screen.getByText("No source address is given: a rule limited to a client's address or address range does not match in this check.")).toBeInTheDocument();
-    // What is no address is refused before anything is asked.
-    const source = screen.getByRole("textbox", { name: "From the address (optional)" });
-    await user.type(source, "192.168.1.500");
-    expect(screen.getByRole("alert")).toHaveTextContent("This is not an address.");
-    expect(source).toHaveAttribute("aria-invalid", "true");
-    expect(screen.getByRole("button", { name: "Check" })).toBeDisabled();
-    await user.clear(source);
-    await user.type(source, "192.168.1.50");
-    const before = explains(calls).length;
-    await user.click(screen.getByRole("button", { name: "Check" }));
-    await waitFor(() => expect(explains(calls).length).toBe(before + 2), T);
-    expect(router.state.location.search).toMatchObject({ name: "ads.example", profile: "default", address: "192.168.1.50" });
-    expect(Object.fromEntries(explains(calls)[before]!.query)).toEqual({ name: "ads.example", qtype: "A", source_addr: "192.168.1.50" });
-    const head = await screen.findByRole("region", { name: "What the lists say" }, T);
-    await waitFor(() => expect(within(head).getByText("192.168.1.50")).toBeInTheDocument(), T);
-    await waitFor(() => expect(screen.queryByText(/No source address is given/)).toBeNull(), T);
-  });
-
-  it("does not send what is no address from a link", async () => {
-    const { calls } = mockApi(explainRoutes(blocked));
-    const { router } = renderApp("/check?name=ads.example&profile=default&address=not-an-address");
-    await screen.findByRole("region", { name: "What the lists say" }, T);
-    expect(explains(calls)[0]!.query.get("source_addr")).toBeNull();
-    expect(router.state.location.search.address).toBeUndefined();
+    expect(screen.getByText("A rule limited to certain clients does not match in this check. Preview a query on a device's page counts them for that device.")).toBeInTheDocument();
   });
 
   it("asks once per check: coming back to the window does not ask every bundle again", async () => {

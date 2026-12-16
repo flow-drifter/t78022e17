@@ -103,8 +103,8 @@ const PAGES: { path: string; wait: string; routes?: Route[] }[] = [
     // The cross-check panels show while it is on (core.md §12 System → DNSSEC).
     routes: [{ method: "GET", path: "/settings", body: { ...settings, settings: { ...settings.settings, crosscheck: { ...settings.settings.crosscheck, enabled: true } } } }],
   },
-  { path: "/feeds/manual-block?tab=advanced", wait: "Entries added and removed" },
-  { path: "/bundles/block-common?tab=advanced", wait: "Blocks an edge missed" },
+  { path: "/feeds/manual-block/advanced", wait: "Entries added and removed" },
+  { path: "/bundles/block-common/advanced", wait: "Blocks an edge missed" },
   {
     path: "/lookup-providers/q9?tab=charts",
     wait: "Verdict-set publishes",

@@ -101,7 +101,7 @@ describe("what a feed provider found", () => {
     await waitFor(() => expect(needs).toHaveTextContent("2 new feeds to review from hagezi"), T);
     expect(needs).toHaveTextContent("7 selected files of hagezi got no feed");
     const hrefs = [...needs.querySelectorAll("a")].map((a) => a.getAttribute("href"));
-    expect(hrefs.filter((h) => h === "/feed-providers/hagezi?tab=files&show=review")).toHaveLength(1);
+    expect(hrefs.filter((h) => h === "/feed-providers/hagezi/files?show=review")).toHaveLength(1);
     expect(hrefs).toContain("/alerts/3");
     expect(hrefs).toContain("/alerts/4");
   });
@@ -123,7 +123,7 @@ describe("where an alert's item leads", () => {
     const needs = (await screen.findByRole("heading", { name: "Needs attention" }, T)).closest("section") as HTMLElement;
     await waitFor(() => expect(needs).toHaveTextContent("Open 2 alerts"), T);
     const hrefs = [...needs.querySelectorAll("li a")].map((a) => a.getAttribute("href"));
-    expect(hrefs).toEqual(expect.arrayContaining(["/alerts/1", "/alerts/2", "/alerts/3", "/alerts?tab=health&kind=edge_listener_failed&edge=home"]));
+    expect(hrefs).toEqual(expect.arrayContaining(["/alerts/1", "/alerts/2", "/alerts/3", "/alerts/health?kind=edge_listener_failed&edge=home"]));
   });
 });
 

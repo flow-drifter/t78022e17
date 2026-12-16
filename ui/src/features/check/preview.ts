@@ -79,8 +79,6 @@ export interface PreviewInput {
   missing?: string[];
   /** The query type asked about: a lookup provider is called only for the types of its scope. */
   qtype?: string;
-  /** Whether a source address went to Explain: without one, rules limited to an address or range do not match. */
-  sourceAddress?: boolean;
 }
 
 const labels = (name: string) => name.toLowerCase().replace(/\.$/, "").split(".");
@@ -317,7 +315,7 @@ export function previewFromLists(input: PreviewInput, lookups: LookupScope[] = [
       ? "Explain reads at most 200,000 pattern rules of a bundle: for a larger bundle “no rule” is not guaranteed."
       : "Explain reads at most 200,000 pattern rules of a bundle: in a larger bundle, a rule it did not read can change this.",
   );
-  if (!input.sourceAddress) could.push("No source address is given: a rule limited to a client's address or address range does not match in this check.");
+  could.push("A rule limited to certain clients does not match in this check. Preview a query on a device's page counts them for that device.");
 
   // Explain reads current feed content; an edge matches the version it has applied, and skips a bundle it does not hold.
   const stale = steps.filter((s) => s.built === "differs" || s.built === "not_built").map((s) => s.id);

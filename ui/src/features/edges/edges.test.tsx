@@ -215,7 +215,7 @@ describe("the Edges page", () => {
         },
       },
     ]);
-    renderApp("/edges?tab=waiting");
+    renderApp("/waiting-edges");
     const table = await screen.findByRole("table", { name: "Keys waiting for approval" }, T);
     // The whole fingerprint: it is compared character by character.
     expect(within(table).getByText(WAITING.key)).toBeInTheDocument();
@@ -284,7 +284,7 @@ describe("a new edge", () => {
     renderApp("/new/edge?pending=gone");
     expect(await screen.findByText("This key is not waiting any more.", undefined, T)).toBeInTheDocument();
     expect(screen.queryByRole("form")).toBeNull();
-    expect(screen.getByRole("link", { name: "See the keys that are waiting" })).toHaveAttribute("href", "/edges?tab=waiting");
+    expect(screen.getByRole("link", { name: "See the keys that are waiting" })).toHaveAttribute("href", "/waiting-edges");
   });
 });
 
@@ -521,7 +521,7 @@ describe("an edge's page", () => {
 
   it("includes the raw interface report on the Advanced tab (#7)", async () => {
     networkCore({ statuses: { [EDGE_ID]: edgeStatus({ interfaces: INTERFACES_OK }) } });
-    renderApp(`/edges/${EDGE_ID}?tab=advanced`);
+    renderApp(`/edges/${EDGE_ID}/advanced`);
     const panel = await screen.findByRole("region", { name: "The edge's reports as received" }, T);
     await waitFor(() => expect(panel).toHaveTextContent(/"interfaces":\s*\{/), T);
     expect(panel).toHaveTextContent(/"name":\s*"br0"/);
@@ -710,7 +710,7 @@ describe("an edge's page", () => {
         },
       },
     ]);
-    renderApp(`/edges/${EDGE_ID}?tab=advanced`);
+    renderApp(`/edges/${EDGE_ID}/advanced`);
     expect(await screen.findByText("A newer configuration does not fit this edge's memory budgets", undefined, T)).toBeInTheDocument();
     expect(screen.getByText(/Bundle block-common doesn't fit/)).toBeInTheDocument();
     expect(screen.getByText(/keep this bundle back/)).toHaveTextContent("block-common kept on the version it has");
@@ -736,7 +736,7 @@ describe("an edge's page", () => {
         },
       },
     ]);
-    renderApp(`/edges/${EDGE_ID}?tab=advanced`);
+    renderApp(`/edges/${EDGE_ID}/advanced`);
     expect(await screen.findByText("This edge's first configuration needs a lookup module the edge does not have", undefined, T)).toBeInTheDocument();
     expect(screen.queryByText(/A newer configuration/)).not.toBeInTheDocument();
     expect(screen.getByText("Core serves this edge no configuration yet.")).toBeInTheDocument();
@@ -745,7 +745,7 @@ describe("an edge's page", () => {
   it("draws a limit only where one is known: the unit's memory limits on UniFi, the spool's size from the edge's settings", async () => {
     const lines = (names: string[]) => ({ step_s: 300, series: names.map((name) => ({ name, labels: {}, edge: EDGE_ID, points: [[1763890000, 1], [1763890300, 2]] })) });
     networkCore({}, [{ method: "GET", path: "/metrics", body: (c: Call) => lines((c.query.get("series") ?? "").split(",")) }]);
-    renderApp(`/edges/${EDGE_ID}?tab=traffic`);
+    renderApp(`/edges/${EDGE_ID}/traffic`);
     await waitFor(() => expect(screen.getAllByRole("list", { name: "Reference values" }).length).toBeGreaterThanOrEqual(3), T);
     const text = screen.getAllByRole("list", { name: "Reference values" }).map((l) => l.textContent).join("\n");
     expect(text).toMatch(/Limit: Memory the unit is stopped at \(MemoryMax\)/);
@@ -783,7 +783,7 @@ describe("an edge's page", () => {
         },
       },
     ]);
-    renderApp(`/edges/${EDGE_ID}?tab=traffic`);
+    renderApp(`/edges/${EDGE_ID}/traffic`);
     const heading = await screen.findByRole("heading", { name: "Swap of the machine" }, T);
     const panel = heading.closest("section, [data-slot=card]") as HTMLElement;
     const legend = await within(panel).findByRole("list", { name: "Series" }, T);
@@ -807,7 +807,7 @@ describe("an edge's page", () => {
       { kind: "flush_lookups", provider: "q9", request_id: "r2", requested_at: "2026-11-23T10:05:00Z", pending: false, state: "retired", retired_at: "2026-11-23T10:06:00Z", retired_reason: "provider_not_on_edge" },
     ];
     networkCore({ statuses: { [EDGE_ID]: edgeStatus({ events, requests }) } });
-    renderApp(`/edges/${EDGE_ID}?tab=history`);
+    renderApp(`/edges/${EDGE_ID}/history`);
     const list = await screen.findByRole("list", { name: "Events of this edge" }, T);
     const items = within(list).getAllByRole("listitem");
     expect(items[0]).toHaveTextContent("Could not apply a version");
@@ -854,7 +854,7 @@ describe("an edge's settings", () => {
   it("keep their draft while another tab shows, and say so", async () => {
     const user = userEvent.setup();
     networkCore();
-    renderApp(`/edges/${EDGE_ID}?tab=settings`);
+    renderApp(`/edges/${EDGE_ID}/settings`);
     const name = await screen.findByLabelText(/^Name/, undefined, T);
     await user.clear(name);
     await user.type(name, "gw-renamed");
@@ -874,7 +874,7 @@ describe("an edge's settings", () => {
     const user = userEvent.setup();
     let failing = false;
     networkCore({}, [{ method: "GET", path: "/edges", body: () => (failing ? reply(503, { error: { code: "busy", message: "temporary failure" } }) : page([EDGE])) }]);
-    const { queryClient } = renderApp(`/edges/${EDGE_ID}?tab=settings`);
+    const { queryClient } = renderApp(`/edges/${EDGE_ID}/settings`);
     const name = await screen.findByLabelText(/^Name/, undefined, T);
     await user.clear(name);
     await user.type(name, "Draft name");
@@ -891,7 +891,7 @@ describe("an edge's settings", () => {
   it("show where each value comes from, and what is managed", async () => {
     const user = userEvent.setup();
     networkCore();
-    renderApp(`/edges/${EDGE_ID}?tab=settings`);
+    renderApp(`/edges/${EDGE_ID}/settings`);
     const form = await screen.findByRole("form", { name: "Edge settings" }, T);
     expect(within(form).queryByText("Port-53 redirect check")).toBeNull();
     await user.click(card(/^Destination firewall/));
@@ -918,7 +918,7 @@ describe("an edge's settings", () => {
     const user = userEvent.setup();
     const networks = [{ network: "office", destination: "monitor" as const }];
     const { calls } = networkCore({ edges: [{ ...EDGE, unifi: { networks } }], statuses: { [EDGE_ID]: edgeStatus() } });
-    renderApp(`/edges/${EDGE_ID}?tab=settings`);
+    renderApp(`/edges/${EDGE_ID}/settings`);
     const form = within(await screen.findByRole("form", { name: "Edge settings" }, T));
     await user.type(form.getByLabelText("Name"), " updated");
     await user.click(form.getByRole("button", { name: "Save settings" }));
@@ -932,11 +932,11 @@ describe("an edge's settings", () => {
     const { calls } = networkCore({ statuses: { [EDGE_ID]: edgeStatus() } }, [
       { path: "/unifi/status", body: { edges: [{ edge: EDGE_ID, controller: { generation: "g1" }, site: { freshness: "fresh" } }] } },
     ]);
-    renderApp(`/edges/${EDGE_ID}?tab=settings&step=firewall`);
+    renderApp(`/edges/${EDGE_ID}/settings/firewall`);
     const form = within(await screen.findByRole("form", { name: "Edge settings" }, T));
     expect(await form.findByText(/This edge reads its own UniFi controller/)).toBeInTheDocument();
     expect(form.queryByLabelText(/UniFi site/)).toBeNull();
-    expect(form.getByRole("link", { name: "UniFi tab", hidden: true }).getAttribute("href")).toContain("tab=unifi");
+    expect(form.getByRole("link", { name: "UniFi tab", hidden: true }).getAttribute("href")).toContain("/unifi");
     expect(form.queryByText("Port-53 redirect check")).toBeNull();
     expect(form.getByRole("link", { name: "Networks" }).getAttribute("href")).toContain("edge=" + EDGE_ID);
     await user.click(card(/^The edge/));
@@ -949,7 +949,7 @@ describe("an edge's settings", () => {
   it("save what was changed and follow it to the edge", async () => {
     const user = userEvent.setup();
     const { calls } = networkCore({ statuses: { [EDGE_ID]: edgeStatus() } });
-    renderApp(`/edges/${EDGE_ID}?tab=settings`);
+    renderApp(`/edges/${EDGE_ID}/settings`);
     const form = await screen.findByRole("form", { name: "Edge settings" }, T);
     await user.click(card(/^Destination firewall/));
     const ack = within(form).getByLabelText(/^Wait for the firewall before answering/);
@@ -998,7 +998,7 @@ describe("an edge's settings", () => {
         body: { error: { code: "validation", message: "validation failed", issues: [{ severity: "error", entity: "edge", id: EDGE_ID, field: "name", code: "duplicate", message: 'edge "e-b" already has the name "Office"' }] } },
       },
     ]);
-    renderApp(`/edges/${EDGE_ID}?tab=settings`);
+    renderApp(`/edges/${EDGE_ID}/settings`);
     const form = await screen.findByRole("form", { name: "Edge settings" }, T);
     await user.clear(within(form).getByLabelText(/^Name/));
     await user.type(within(form).getByLabelText(/^Name/), "Office");
@@ -1016,7 +1016,7 @@ describe("an edge's settings", () => {
     const view = edgeView(EDGE);
     const stored = { ...view.stored, bundle_budget_mib: 384, cache: { size_mib: 32 }, logging: { ...(view.stored.logging as object), query_waterfall: false } };
     networkCore({ statuses: { [EDGE_ID]: edgeStatus() } }, [{ method: "GET", path: `/edges/${EDGE_ID}/resolved`, body: { ...view, stored, effective: { ...view.effective, cache: { ...(view.effective.cache as object), size_mib: 32 } } } }]);
-    renderApp(`/edges/${EDGE_ID}?tab=settings`);
+    renderApp(`/edges/${EDGE_ID}/settings`);
     const form = await screen.findByRole("form", { name: "Edge settings" }, T);
     // The cards count them, a value pinned at what it would inherit included.
     expect(card(/^Memory/)).toHaveTextContent("1 overridden");
@@ -1044,7 +1044,7 @@ describe("an edge's settings", () => {
     const { calls } = networkCore({ statuses: { [EDGE_ID]: edgeStatus() } }, [
       { method: "GET", path: `/edges/${EDGE_ID}/resolved`, body: () => ({ ...base, stored, effective: { ...base.effective, overlay_budget_mib: stored.overlay_budget_mib ?? 16 } }) },
     ]);
-    renderApp(`/edges/${EDGE_ID}?tab=settings&step=memory`);
+    renderApp(`/edges/${EDGE_ID}/settings/memory`);
     const form = await screen.findByRole("form", { name: "Edge settings" }, T);
     const budget = within(form).getByLabelText(/^Memory for recent changes/);
     await user.clear(budget);
@@ -1119,7 +1119,7 @@ describe("an edge's settings", () => {
   it("do not write over a change that lands between the read a save composes from and its write (#71)", async () => {
     const user = userEvent.setup();
     const { calls, st, elsewhere } = revisedCore();
-    renderApp(`/edges/${EDGE_ID}?tab=settings`);
+    renderApp(`/edges/${EDGE_ID}/settings`);
     const form = await screen.findByRole("form", { name: "Edge settings" }, T);
     await user.clear(within(form).getByLabelText(/^Name/));
     await user.type(within(form).getByLabelText(/^Name/), "Mine");
@@ -1135,7 +1135,7 @@ describe("an edge's settings", () => {
   it("compose again on what core has when a write lands under a save of mine over it (#71)", async () => {
     const user = userEvent.setup();
     const { calls, st, elsewhere } = revisedCore();
-    renderApp(`/edges/${EDGE_ID}?tab=settings`);
+    renderApp(`/edges/${EDGE_ID}/settings`);
     const form = await screen.findByRole("form", { name: "Edge settings" }, T);
     await user.clear(within(form).getByLabelText(/^Name/));
     await user.type(within(form).getByLabelText(/^Name/), "Mine");
@@ -1152,7 +1152,7 @@ describe("an edge's settings", () => {
     const base = edgeView(EDGE);
     let stored: Record<string, unknown> = { ...base.stored };
     const { calls } = networkCore({ statuses: { [EDGE_ID]: edgeStatus() } }, [{ method: "GET", path: `/edges/${EDGE_ID}/resolved`, body: () => ({ ...base, stored, effective: { ...base.effective, overlay_budget_mib: stored.overlay_budget_mib ?? 16 } }) }]);
-    const first = renderApp(`/edges/${EDGE_ID}?tab=settings&step=memory`);
+    const first = renderApp(`/edges/${EDGE_ID}/settings/memory`);
     let form = await screen.findByRole("form", { name: "Edge settings" }, T);
     await user.type(within(form).getByLabelText(/^Memory for recent changes/), "8");
     stored = { ...stored, overlay_budget_mib: 12 };
@@ -1160,7 +1160,7 @@ describe("an edge's settings", () => {
     await user.click(await within(form).findByRole("button", { name: "Save mine over it" }, T));
     await screen.findByRole("alertdialog", undefined, T);
     first.unmount();
-    renderApp(`/edges/${EDGE_ID}?tab=settings`);
+    renderApp(`/edges/${EDGE_ID}/settings`);
     form = await screen.findByRole("form", { name: "Edge settings" }, T);
     await user.clear(within(form).getByLabelText(/^Name/));
     await user.type(within(form).getByLabelText(/^Name/), "Renamed");
@@ -1174,7 +1174,7 @@ describe("an edge's settings", () => {
     // Core's view: the cache set here to 32 MiB; the edges' list read is older (8 MiB).
     const newer = { ...EDGE, cache: { ...(EDGE.cache as object), size_mib: 32 } };
     const { calls } = networkCore({ edges: [newer], statuses: { [EDGE_ID]: edgeStatus() } }, [{ method: "GET", path: "/edges", body: page([EDGE]) }, { method: "GET", path: `/edges/${EDGE_ID}`, body: EDGE }]);
-    renderApp(`/edges/${EDGE_ID}?tab=settings`);
+    renderApp(`/edges/${EDGE_ID}/settings`);
     const form = await screen.findByRole("form", { name: "Edge settings" }, T);
     await user.clear(within(form).getByLabelText(/^Name/));
     await user.type(within(form).getByLabelText(/^Name/), "Renamed");
@@ -1186,7 +1186,7 @@ describe("an edge's settings", () => {
   it("are not written over a change made elsewhere: a save asks first, whether or not the page has read the change", async () => {
     const user = userEvent.setup();
     const { calls, state } = networkCore({ statuses: { [EDGE_ID]: edgeStatus() } });
-    const { queryClient } = renderApp(`/edges/${EDGE_ID}?tab=settings`);
+    const { queryClient } = renderApp(`/edges/${EDGE_ID}/settings`);
     const form = await screen.findByRole("form", { name: "Edge settings" }, T);
     await user.clear(within(form).getByLabelText(/^Name/));
     await user.type(within(form).getByLabelText(/^Name/), "Mine");
@@ -1213,7 +1213,7 @@ describe("an edge's settings", () => {
   it("are saved without a question when only the edge's status or listeners changed meanwhile", async () => {
     const user = userEvent.setup();
     const { calls, state } = networkCore({ statuses: { [EDGE_ID]: edgeStatus() } });
-    renderApp(`/edges/${EDGE_ID}?tab=settings`);
+    renderApp(`/edges/${EDGE_ID}/settings`);
     const form = await screen.findByRole("form", { name: "Edge settings" }, T);
     await user.clear(within(form).getByLabelText(/^Name/));
     await user.type(within(form).getByLabelText(/^Name/), "Mine");
@@ -1229,7 +1229,7 @@ describe("an edge's settings", () => {
   it("can still be deleted while core can't read what the edge sets (#71)", async () => {
     const user = userEvent.setup();
     const { calls } = networkCore({}, [{ method: "GET", path: `/edges/${EDGE_ID}/resolved`, body: () => reply(409, { error: { code: "intent_unreadable", message: "this edge's stored intent can't be read" } }) }]);
-    const { router } = renderApp(`/edges/${EDGE_ID}?tab=settings`);
+    const { router } = renderApp(`/edges/${EDGE_ID}/settings`);
     await user.click(await screen.findByRole("button", { name: "Delete edge" }, T));
     const dialog = await screen.findByRole("alertdialog", { name: `Delete the edge ${NAME}?` }, T);
     expect(await within(dialog).findByRole("list", { name: "Affected objects" }, T)).toHaveTextContent("DoH LAN");
@@ -1243,7 +1243,7 @@ describe("an edge's settings", () => {
     const both = { ...LISTENER, id: "lan-dns", name: "LAN DNS", proto: "dns", bind: "192.168.1.1:53", tls: null, api: false, edges: [EDGE_ID, "e-b"] };
     const unifi = { networks: [{ network: "lab", destination: "monitor" as const }] };
     const { calls, state } = networkCore({ edges: [{ ...EDGE, unifi }, EDGE_B], listeners: [LISTENER, both] });
-    const { router, queryClient } = renderApp(`/edges/${EDGE_ID}?tab=settings`);
+    const { router, queryClient } = renderApp(`/edges/${EDGE_ID}/settings`);
     const form = await screen.findByRole("form", { name: "Edge settings" }, T);
     await user.click(within(form).getByRole("button", { name: "Delete edge" }));
     const dialog = await screen.findByRole("alertdialog", { name: `Delete the edge ${NAME}?` }, T);
@@ -1270,7 +1270,7 @@ describe("an edge's settings", () => {
       { method: "GET", path: "/profiles", body: page([{ id: "default", name: "Default", lookup_providers: [{ provider: "q9", timing: "before_answer" }] }]) },
       { method: "GET", path: "/lookup-providers", body: page([{ id: "q9", name: "Quad9", cache: { max_mib: 64 } }]) },
     ]);
-    renderApp(`/edges/${EDGE_ID}?tab=settings`);
+    renderApp(`/edges/${EDGE_ID}/settings`);
     const form = await screen.findByRole("form", { name: "Edge settings" }, T);
     // Marked on the card too, so it is seen without opening it.
     await waitFor(() => expect(card(/^Memory/)).toHaveTextContent("Warning"), T);

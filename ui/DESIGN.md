@@ -91,7 +91,13 @@ Detail that belongs to a row (a query record, a feed update) opens in a side she
 (`patterns/detail-sheet.tsx`) and has its own URL, so it can be linked and the list keeps its
 scroll, filters and loaded pages. Closing it returns focus to the row's link.
 
-An object's tabs are links with `?tab=` (`patterns/tabs.tsx`); the first tab is the bare path.
+An object's tabs are places in its address (`patterns/tabs.tsx`): `/profiles/guests/settings`, and
+`/profiles/guests/settings/firewall` for the open part of Settings (§6.8 "Steps"); the first tab is the
+bare path. Inside, the tab and the part are search state (`tab`, `step`), so a page and its draft stay
+as they are while they change, and a `Link` names them as any other search. The router translates
+each way (`lib/addresses.ts`), from one table of the pages with tabs: a page that gets tabs is added
+there. No place may take an address an object could have, so the edges that wait for approval are at
+`/waiting-edges`.
 Below `sm` the strip is one line that scrolls inside its own box, with the open tab brought into
 view, so a tab marked as holding unsaved changes never pushes the strip onto a second line; wider,
 it wraps. A tab that an old address named opens the tab that holds its content now (a bundle's
@@ -168,7 +174,7 @@ Rules:
 | `/` | Overview | System |
 | `/queries` | Query log (`?record=` opens a record) | Investigate |
 | `/queries/$recordId` | Query record (standalone) | Investigate |
-| `/alerts`, `/alerts/$alertId` | Alerts (`?tab=` Traffic, Lists, System health; on an alert `?copy=` opens an evidence copy) | Investigate |
+| `/alerts`, `/alerts/$alertId` | Alerts (Traffic, `/alerts/lists`, `/alerts/health`; on an alert `?copy=` opens an evidence copy) | Investigate |
 | `/check` | Check a name (`?name=&qtype=&profile=&client=&address=`; A-16) | Investigate |
 | `/devices` | Seen devices | Protect |
 | `/devices/$id` | Device | Protect |
@@ -271,7 +277,9 @@ users.
 
 ### 6.3 Fields, effective value, provenance, inheriting (`patterns/field.tsx`, `patterns/setting-field.tsx`)
 
-A `Field` is a label, help that is always visible, the control, and its error. The control is a
+A `Field` is a label, help that is always visible, the control, and its error. Help is a sentence or
+two. What is true but not needed each time (what core still gets of a query it does not log) goes
+under **Details** (`Details`, a term's `details`), closed until asked for. The control is a
 function of the props the field hands it (`id`, `aria-describedby`, `aria-invalid`,
 `aria-required`), spread on the focusable element itself, so a screen reader announces label,
 help and error with the control and never with a wrapper. "(required)" stands beside the label,
@@ -575,7 +583,10 @@ and the open part's settings beside the cards (below them on a narrow page).
 - Where things happen in an order, the cards are drawn in it, with what happens at the same time
   grouped, and what they lead to at the end. The order is the code's, named at the head of each
   `features/<area>/steps.tsx`; a change to the pipeline changes the cards.
-- A card is a link (`?step=`), so Back, a reload and a shared link keep the part open.
+- A card is a link (its part is in the address), so Back, a reload and a shared link keep the part
+  open. What it says can be selected and copied.
+- Beside the cards, the open part stays in view while they are scrolled through, and one taller than
+  the window scrolls by itself. Below the cards, on a narrow page, choosing one scrolls to it.
 - Every part stays mounted. `focusField` opens the part a field is in before focusing it: the error
   summary's links use it, and anything else that leads to a field must.
 - Inside a part no section is collapsed. A page that creates an object has no cards: it shows its
@@ -599,7 +610,7 @@ save attempt, and core's (`ApiError.fieldErrors()`, also for a path inside a lis
 - unsaved changes count as a draft: leaving the page asks first.
 
 **One form across tabs.** An object is edited on one tab, Settings: two tabs over one set of cards
-would be two ways to the same place. The page holds its `useFormState` above its tabs. Tabs are links (`?tab=`),
+would be two ways to the same place. The page holds its `useFormState` above its tabs. Tabs are links,
 so the page's draft guard is `usePageDraftGuard({ staysOnPage: true })`: a move that keeps the
 pathname passes, leaving the page still asks. The rules that keep one draft honest over several
 tabs:
@@ -1194,9 +1205,9 @@ keeps `useWindowState` for the old pages that still import it).
   feed and line, and whether the bundle as built holds that content yet. It follows the edge where
   the edge skips: a bundle or a lookup provider the profile names that does not exist is "not
   consulted" with that reason, a lookup provider is "asked" only for the query types of its scope,
-  and a trial counts after a rewrite that answers with records. An optional source address goes
-  to Explain, for rules limited to an address or a range; without one the page says those rules
-  do not match here. It is never worded or badged as a decision: under the statement it lists
+  and a trial counts after a rewrite that answers with records. Rules limited to certain
+  clients do not match here, and the page says so: a device's own page previews with its address,
+  MAC and tags. It is never worded or badged as a decision: under the statement it lists
   what can still differ on an edge (the bundle versions the edge has applied, a temporary allow,
   the edge's own names, a lookup provider, the checks of the answer, Explain's cap of 200,000
   pattern rules, for every statement). The bundles are asked once per check, not again on a

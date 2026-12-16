@@ -32,7 +32,7 @@ describe("bundle detail: the tiering dry run and the stats layout", () => {
       { method: "GET", path: "/bundles/b1/versions", body: { items: [], next_cursor: null } },
       { method: "GET", path: "/bundles/b1/safety-findings", body: { items: [], next_cursor: null } },
     ]);
-    renderApp("/bundles/b1?tab=advanced");
+    renderApp("/bundles/b1/advanced");
     const run = await screen.findByTestId("dry-run", undefined, T);
     expect(within(run).getByText("50 (25.0 %)")).toBeInTheDocument();
     expect(within(run).getByText("Complete")).toBeInTheDocument();

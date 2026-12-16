@@ -113,17 +113,22 @@ describe("wording rules", () => {
     expect(T.term(T.LOOKUP_TIMING, "after_answer")).toMatchObject({ label: "After answering", mode: "observing" });
   });
 
-  it("query log says what core still gets and keeps", () => {
-    expect(T.QUERY_LOG.none!.help).toMatch(/Temporary-allow audit events/);
+  it("query log says in a line that checks go on, and in its details what core still gets and keeps", () => {
     expect(T.QUERY_LOG.blocked_and_problems!.label).toBe("Blocked and problem queries");
+    expect(T.QUERY_LOG.none!.details!.join(" ")).toMatch(/Temporary allows are still recorded on core/);
     for (const v of ["blocked_and_problems", "none"]) {
-      expect(T.QUERY_LOG[v]!.help).toMatch(/never the device/);
-      expect(T.QUERY_LOG[v]!.help).toMatch(/only what the checks need/);
-      expect(T.QUERY_LOG[v]!.help).not.toMatch(/stores nowhere/);
+      expect(T.QUERY_LOG[v]!.help).toMatch(/Lookups and rule updates still check .* on core\.$/);
+      const details = T.QUERY_LOG[v]!.details!.join(" ");
+      expect(details).toMatch(/never the device/);
+      expect(details).toMatch(/only what the checks need/);
       // Decision record 0043: a rule update's check takes every query, the device's address included.
-      expect(T.QUERY_LOG[v]!.help).toMatch(/During a rule update the edge sends core every query, with the device's address/);
-      expect(T.QUERY_LOG[v]!.help).toMatch(/only until the update is checked/);
+      expect(details).toMatch(/During a rule update the edge sends core every query, with the device's address/);
+      expect(details).toMatch(/only until the update is checked/);
     }
+  });
+
+  it("what is read beside a control each time is short", () => {
+    for (const t of Object.values(T.QUERY_LOG)) expect(t.help!.length).toBeLessThan(120);
   });
 
   it("shows a value without an entry as readable text", () => {

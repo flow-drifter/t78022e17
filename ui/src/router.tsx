@@ -3,6 +3,7 @@ import type { QueryClient } from "@tanstack/react-query";
 import { AppShell } from "@/components/layout/app-shell";
 import { PageError, PagePending } from "@/components/layout/route-states";
 import { NotFoundPage } from "@/pages/not-found";
+import { addressIn, addressOut } from "@/lib/addresses";
 import { routes } from "@/routes";
 import { rootRoute } from "@/routes/route";
 
@@ -19,6 +20,7 @@ export function createAppRouter(queryClient: QueryClient, history?: RouterHistor
     history,
     defaultPreload: "intent",
     scrollRestoration: true,
+    rewrite: { input: addressIn, output: addressOut },
     // A page that fails to load or render says so inside the shell, with a way on (DESIGN §3).
     defaultErrorComponent: PageError,
     defaultPendingComponent: PagePending,

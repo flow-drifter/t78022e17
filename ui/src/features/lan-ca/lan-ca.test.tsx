@@ -515,7 +515,7 @@ describe("names in use the new zones would not cover", () => {
     expect(names[0]).toHaveTextContent("dns.home.arpa: the LAN CA name of listener doh-lan.");
     expect(within(names[0]!).getByRole("link", { name: "doh-lan" })).toHaveAttribute("href", "/listeners/doh-lan");
     expect(names[1]).toHaveTextContent("picket.home.arpa: one of core's own names");
-    expect(within(names[1]!).getByRole("link", { name: "Settings, Web and access" })).toHaveAttribute("href", "/settings?tab=web");
+    expect(within(names[1]!).getByRole("link", { name: "Settings, Web and access" })).toHaveAttribute("href", "/settings/web");
     expect(uncovered).toHaveTextContent(/add the new zone next to the old one, rename, then remove the old zone/);
     const button = screen.getByRole("button", { name: /Change zones/ });
     expect(button).toBeDisabled();
@@ -571,7 +571,7 @@ describe("the page", () => {
 
   it("links the Identity tab's LAN CA to it", async () => {
     mockApi();
-    renderApp("/settings?tab=identity");
+    renderApp("/settings/identity");
     // The sidebar has the page too: the link in the tab's text.
     const tab = await screen.findByRole("tabpanel", { name: "Identity" }, T);
     expect(await within(tab).findByRole("link", { name: "LAN CA" }, T)).toHaveAttribute("href", "/lan-ca");

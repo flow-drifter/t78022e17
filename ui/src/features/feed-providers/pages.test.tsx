@@ -115,9 +115,9 @@ describe("the provider collection", () => {
     const table = await screen.findByRole("table", { name: "Feed providers" }, T);
     const row = within(table).getByRole("link", { name: "HaGeZi" }).closest("tr")!;
     await waitFor(() => expect(row).toHaveTextContent("Checks working"), T);
-    await waitFor(() => expect(within(row).getByRole("link", { name: "2 new feeds" })).toHaveAttribute("href", "/feed-providers/hagezi?tab=files&show=review"), T);
+    await waitFor(() => expect(within(row).getByRole("link", { name: "2 new feeds" })).toHaveAttribute("href", "/feed-providers/hagezi/files?show=review"), T);
     expect(screen.getByText("2 new feeds to review")).toBeInTheDocument();
-    expect(screen.getByRole("link", { name: "Review HaGeZi (2)" })).toHaveAttribute("href", "/feed-providers/hagezi?tab=files&show=review");
+    expect(screen.getByRole("link", { name: "Review HaGeZi (2)" })).toHaveAttribute("href", "/feed-providers/hagezi/files?show=review");
     // Adding one is a page, with the way to start in the address.
     expect(screen.getByRole("link", { name: "Presets" })).toHaveAttribute("href", "/feed-providers?presets=all");
     expect(screen.getByRole("link", { name: /Add a list by URL/ })).toHaveAttribute("href", "/new/feed-provider?start=url");
@@ -136,7 +136,7 @@ describe("a provider's page", () => {
     core({ alerts: [alert({ id: 9, details: { skipped: ["adblock/a.txt"], count: 1 } })] });
     const first = renderApp("/feed-providers/hagezi");
     expect(await screen.findByText("2 new feeds to review", undefined, T)).toBeInTheDocument();
-    expect(screen.getByRole("link", { name: "Review them" })).toHaveAttribute("href", "/feed-providers/hagezi?tab=files&show=review");
+    expect(screen.getByRole("link", { name: "Review them" })).toHaveAttribute("href", "/feed-providers/hagezi/files?show=review");
     expect(await screen.findByText("1 selected file got no feed", undefined, T)).toBeInTheDocument();
     expect(screen.getByText("When it is checked")).toBeInTheDocument();
     expect(tab(/^Files/)).toHaveTextContent("2");
@@ -168,7 +168,7 @@ describe("a provider's page", () => {
     let answer: (v: unknown) => void = () => {};
     const held = new Promise((resolve) => (answer = resolve));
     core({ extra: [{ path: "/download-modules", body: () => held }] });
-    const first = renderApp("/feed-providers/hagezi?tab=files&show=review");
+    const first = renderApp("/feed-providers/hagezi/files?show=review");
     expect(await review()).toBeInTheDocument();
     await act(async () => {
       answer(modules);
@@ -178,7 +178,7 @@ describe("a provider's page", () => {
     first.unmount();
     // The same address for a provider whose module has one file shows its overview: there is no Files tab.
     core({ extra: [{ path: "/download-modules", body: () => modules.map((m) => (m.id === "github" ? { ...m, lists_files: false } : m)) }] });
-    renderApp("/feed-providers/hagezi?tab=files&show=review");
+    renderApp("/feed-providers/hagezi/files?show=review");
     expect(await screen.findByText("When it is checked", undefined, T)).toBeInTheDocument();
     expect(screen.queryByRole("table", { name: "Feeds to review" })).toBeNull();
     expect(screen.queryByRole("tab", { name: /^Files/ })).toBeNull();
@@ -197,21 +197,21 @@ describe("a provider's page", () => {
 describe("reviewing what a provider discovered (journey 9)", () => {
   it("lists the feeds that are on and in no bundle, whatever the alerts say, with when each was found if core says", async () => {
     core({ review: [{ feed: "hagezi-tif", name: "HaGeZi TIF", alert: 3, provider: "hagezi", file: FILES.tif, since: "2026-11-23T10:00:00Z" }] });
-    renderApp("/feed-providers/hagezi?tab=files&show=review");
+    renderApp("/feed-providers/hagezi/files?show=review");
     const table = await review();
     const rows = within(table).getAllByRole("row").slice(1);
     expect(rows.map((r) => within(r).getAllByRole("link")[0]!.textContent)).toEqual(["HaGeZi TIF", "HaGeZi ULTIMATE"]);
     // ULTIMATE has no open alert (dismissed, or never raised): it still waits.
     expect(rows[1]).toHaveTextContent("Not known");
     expect(screen.getByRole("link", { name: "To review (2)" })).toHaveAttribute("aria-current", "page");
-    expect(screen.getByRole("link", { name: "Its feeds (4)" })).toHaveAttribute("href", "/feed-providers/hagezi?tab=files");
+    expect(screen.getByRole("link", { name: "Its feeds (4)" })).toHaveAttribute("href", "/feed-providers/hagezi/files");
     expect(screen.getByText(/Nothing is dismissed without one of those/)).toBeInTheDocument();
   });
 
   it("adds several feeds to a bundle with one save of the bundle, says what happened, and moves focus to it", async () => {
     const user = userEvent.setup();
     const { calls, bundles } = core();
-    renderApp("/feed-providers/hagezi?tab=files&show=review");
+    renderApp("/feed-providers/hagezi/files?show=review");
     await review();
     await select(user, "HaGeZi TIF");
     await select(user, "HaGeZi ULTIMATE");
@@ -235,7 +235,7 @@ describe("reviewing what a provider discovered (journey 9)", () => {
   it("deletes several feeds with one save of the provider, after showing which and what else changes", async () => {
     const user = userEvent.setup();
     const { calls, providers, feeds } = core();
-    renderApp("/feed-providers/hagezi?tab=files");
+    renderApp("/feed-providers/hagezi/files");
     const table = await screen.findByRole("table", { name: "Feeds of this provider" }, T);
     expect(within(table).getAllByRole("row")).toHaveLength(5);
     await select(user, "HaGeZi TIF");
@@ -268,7 +268,7 @@ describe("reviewing what a provider discovered (journey 9)", () => {
     const user = userEvent.setup();
     // The provider no longer takes the old feed's file: a confirmed save deletes that feed as well.
     const { feeds } = core({ takes: [FILES.tif, FILES.ult, FILES.pro] });
-    renderApp("/feed-providers/hagezi?tab=files&show=review");
+    renderApp("/feed-providers/hagezi/files?show=review");
     await review();
     await user.click(screen.getByRole("button", { name: "Delete HaGeZi TIF" }));
     const dialog = await screen.findByRole("alertdialog", undefined, T);
@@ -288,7 +288,7 @@ describe("reviewing what a provider discovered (journey 9)", () => {
     const user = userEvent.setup();
     let answer!: () => void;
     const { calls, providers, feeds } = core({ held: new Promise<void>((resolve) => (answer = resolve)) });
-    renderApp("/feed-providers/hagezi?tab=files&show=review");
+    renderApp("/feed-providers/hagezi/files?show=review");
     await review();
     const button = () => screen.getByRole("button", { name: "Delete HaGeZi TIF" });
     await user.click(button());
@@ -313,7 +313,7 @@ describe("reviewing what a provider discovered (journey 9)", () => {
   it("acts on the rows that are listed only: a selection made under Its feeds is not carried into To review", async () => {
     const user = userEvent.setup();
     const { calls } = core();
-    renderApp("/feed-providers/hagezi?tab=files");
+    renderApp("/feed-providers/hagezi/files");
     await screen.findByRole("table", { name: "Feeds of this provider" }, T);
     await select(user, "HaGeZi PRO");
     await select(user, "HaGeZi TIF");
@@ -330,7 +330,7 @@ describe("reviewing what a provider discovered (journey 9)", () => {
   it("says a feed that could not be turned off, with core's reason, where the outcome is said", async () => {
     const user = userEvent.setup();
     core({ extra: [{ method: "PUT", path: "/feeds/hagezi-tif", refuses: true, body: () => reply(500, { error: { code: "internal", message: "disk full" } }) }] });
-    renderApp("/feed-providers/hagezi?tab=files&show=review");
+    renderApp("/feed-providers/hagezi/files?show=review");
     await review();
     await user.click(screen.getByRole("button", { name: "Turn off HaGeZi TIF" }));
     await waitFor(() => expect(note()).toHaveTextContent(/Turned off 0 of 1 feed\. Not turned off: hagezi-tif: .*disk full/), T);
@@ -341,7 +341,7 @@ describe("reviewing what a provider discovered (journey 9)", () => {
   it("turns one feed off from its row, and says what happened where the row was", async () => {
     const user = userEvent.setup();
     const { calls, feeds } = core();
-    renderApp("/feed-providers/hagezi?tab=files&show=review");
+    renderApp("/feed-providers/hagezi/files?show=review");
     await review();
     await user.click(screen.getByRole("button", { name: "Turn off HaGeZi TIF" }));
     await waitFor(() => expect(mutations(calls).map((c) => `${c.method} ${c.path}`)).toEqual(["PUT /feeds/hagezi-tif"]), T);
@@ -365,7 +365,7 @@ describe("reviewing what a provider discovered (journey 9)", () => {
         alert({ id: 8, feed: "hagezi-tif", details: {} }),
       ],
     });
-    renderApp("/feed-providers/hagezi?tab=files&show=review");
+    renderApp("/feed-providers/hagezi/files?show=review");
     // A finished review hides nothing: no feed waits, and the skipped files are still listed.
     expect(await screen.findByText("No feed waits for a review.", undefined, T)).toBeInTheDocument();
     const cap = await screen.findByRole("region", { name: "Skipped past the provider's feed cap" }, T);
@@ -384,7 +384,7 @@ describe("a provider's live defaults (#70)", () => {
     const user = userEvent.setup();
     const { calls, providers } = core();
     providers.elsewhere("hagezi", (p) => ({ ...p, preset: { id: "hagezi" } }));
-    renderApp("/feed-providers/hagezi?tab=settings");
+    renderApp("/feed-providers/hagezi/settings");
     const form = await screen.findByRole("form", { name: "Edit feed provider" }, T);
     const panel = within(form).getByRole("region", { name: "Inherits from" });
     expect(panel).toHaveTextContent("Picket's defaults");
@@ -427,7 +427,7 @@ describe("a provider's live defaults (#70)", () => {
       };
       const { providers } = core({ extra: [draft] });
       providers.elsewhere("hagezi", (p) => ({ ...p, preset: { id: "hagezi" } }));
-      const app = renderApp("/feed-providers/hagezi?tab=settings");
+      const app = renderApp("/feed-providers/hagezi/settings");
       const form = await screen.findByRole("form", { name: "Edit feed provider" }, T);
       expect(within(form).getByRole("region", { name: "Inherits from" })).toBeInTheDocument();
       await user.click(await presetItem(user, /^Change preset/));
@@ -452,7 +452,7 @@ describe("a provider's live defaults (#70)", () => {
   it("sets the trigger here as one value, and Reset gives it back to the default", async () => {
     const user = userEvent.setup();
     const { calls } = core();
-    renderApp("/feed-providers/hagezi?tab=settings&step=trigger");
+    renderApp("/feed-providers/hagezi/settings/trigger");
     const form = await screen.findByRole("form", { name: "Edit feed provider" }, T);
     const trigger = form.querySelector(`[data-slot=origin][data-path="trigger"]`)!.parentElement!;
     await user.clear(within(trigger).getByLabelText(/^Min interval/));
@@ -477,7 +477,7 @@ describe("a provider's settings", () => {
   it("names the feeds a save would delete and asks; nothing more is sent on no, and the confirmed save deletes them", async () => {
     const user = userEvent.setup();
     const { calls, feeds } = core();
-    renderApp("/feed-providers/hagezi?tab=settings&step=files");
+    renderApp("/feed-providers/hagezi/settings/files");
     const form = await screen.findByRole("form", { name: "Edit feed provider" }, T);
     await user.click(within(form).getByRole("button", { name: "Remove entry 1" }));
     expect(form).toHaveTextContent("If feeds would be deleted, the form names them and asks first.");
@@ -506,7 +506,7 @@ describe("a provider's settings", () => {
   it("does not take or delete files from the Files tab while the settings hold a draft, and says why; other decisions stay", async () => {
     const user = userEvent.setup();
     const { calls } = core();
-    renderApp("/feed-providers/hagezi?tab=settings");
+    renderApp("/feed-providers/hagezi/settings");
     const form = await screen.findByRole("form", { name: "Edit feed provider" }, T);
     await user.type(within(form).getByRole("textbox", { name: /^Name/ }), " lists");
     await user.click(tab(/^Files/));
@@ -537,7 +537,7 @@ describe("a provider's settings", () => {
         },
       ],
     });
-    renderApp("/feed-providers/hagezi?tab=settings");
+    renderApp("/feed-providers/hagezi/settings");
     const form = await screen.findByRole("form", { name: "Edit feed provider" }, T);
     await user.type(within(form).getByRole("textbox", { name: /^Name/ }), " lists");
     await user.click(within(form).getByRole("button", { name: "Save feed provider" }));
@@ -565,7 +565,7 @@ describe("a provider's settings", () => {
     const user = userEvent.setup();
     const modules = (base()["/download-modules"] as Rec[]).map((m) => (m.id === "github" ? { ...m, formats: ["hosts", "plain"] } : m));
     const { calls } = core({ takes: [FILES.tif], extra: [{ path: "/download-modules", body: () => modules }] });
-    renderApp("/feed-providers/hagezi?tab=settings&step=files");
+    renderApp("/feed-providers/hagezi/settings/files");
     const form = await screen.findByRole("form", { name: "Edit feed provider" }, T);
     const entry = within(form).getByRole("textbox", { name: /^Files to take \(entry 1\)/ });
     await user.click(card(/^Basics/));
@@ -587,12 +587,12 @@ describe("a provider's settings", () => {
   it("does not offer to delete a provider that has feeds, and deletes one that has none", async () => {
     const user = userEvent.setup();
     const { calls, feeds } = core();
-    const first = renderApp("/feed-providers/hagezi?tab=settings");
+    const first = renderApp("/feed-providers/hagezi/settings");
     expect(await screen.findByText(/A provider cannot be deleted while it has feeds \(hagezi-tif, hagezi-ult, hagezi-pro, hagezi-old\)/, undefined, T)).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: /Delete feed provider/ })).toBeNull();
     first.unmount();
     for (const id of ["hagezi-tif", "hagezi-ult", "hagezi-pro", "hagezi-old"]) feeds.remove(id);
-    renderApp("/feed-providers/hagezi?tab=settings");
+    renderApp("/feed-providers/hagezi/settings");
     await user.click(await screen.findByRole("button", { name: /Delete feed provider/ }, T));
     const dialog = await screen.findByRole("alertdialog", undefined, T);
     await user.click(within(dialog).getByRole("button", { name: /Delete/ }));
@@ -609,7 +609,7 @@ describe("a provider's activity", () => {
         { id: 1, t: "2026-11-23T08:30:00Z", cause: "first", ok: true, duration_ms: null, error: null },
       ],
     });
-    renderApp("/feed-providers/hagezi?tab=activity");
+    renderApp("/feed-providers/hagezi/activity");
     const table = await screen.findByRole("table", { name: "Provider checks" }, T);
     const rows = within(table).getAllByRole("row").slice(1);
     expect(rows).toHaveLength(3);
@@ -628,7 +628,7 @@ describe("a provider's activity", () => {
         { id: 1, t: "2026-11-23T08:30:00Z", cause: "first", ok: false, duration_ms: 80, error: "connection refused", archive_refusal: null },
       ],
     });
-    renderApp("/feed-providers/hagezi?tab=activity");
+    renderApp("/feed-providers/hagezi/activity");
     const table = await screen.findByRole("table", { name: "Provider checks" }, T);
     const [refused, other] = within(table).getAllByRole("row").slice(1);
     expect(refused).toHaveTextContent("Nested archive");

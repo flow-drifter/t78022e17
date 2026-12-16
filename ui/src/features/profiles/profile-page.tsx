@@ -1,5 +1,4 @@
 import { ProfileAssignments, useProfileUsage } from "@/features/unifi/usage";
-import { QueryPreview } from "@/features/preview/query-preview";
 // One profile (DESIGN §3 object page): Overview, Settings and History. Settings edits a draft held
 // above the tabs, so a tab switch keeps it; while it holds unsaved changes the Save bar and what
 // saving changes are on every tab, and the Settings tab says when it holds unsaved changes or
@@ -26,7 +25,7 @@ import { ConfigRollout, followConfigChange, useEdgeStatuses } from "@/features/r
 import { profileFollowKey, useProfileCopySource, useProfileResolved } from "./data";
 import { ProfileHistory } from "./history";
 import { deletionConsumers, ProfileImpact } from "./impact";
-import { FIELDS, bodyOf, copyOf, fieldOf, overridesOf } from "./model";
+import { FIELDS, copyOf, fieldOf, overridesOf } from "./model";
 import { ProfileOverview } from "./overview";
 import { useProfileForm, type ProfileFormApi } from "./profile-form";
 import { PROFILES_FOLLOW } from "./profiles-page";
@@ -172,12 +171,11 @@ function ProfileBody({ profile, view }: { profile: ProfileDef; view: ResolvedVie
       {framed ? (
         <FormShell form={api.form} label="Edit profile" labels={api.labels} unshown={api.unshown} saveLabel="Save profile" guard={api.guard} changes={api.changes}>
           {panel}
-          {api.form.dirty && <ProfileImpact profileId={id} savedProfile={profile} saved={api.savedValues} draft={api.v} creating={false} />}
+          {api.form.dirty && <ProfileImpact profileId={id} saved={api.savedValues} draft={api.v} creating={false} />}
         </FormShell>
       ) : (
         panel
       )}
-      <QueryPreview profile={id} proposedChange={api.form.dirty ? { kind: "profile", id, op: "put", body: bodyOf(api.v, profile) } : undefined} />
       {api.dialogs}
     </div>
   );

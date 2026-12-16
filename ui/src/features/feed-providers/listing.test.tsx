@@ -119,7 +119,7 @@ describe("a provider's files by folder", () => {
     const user = userEvent.setup();
     const data = rows();
     const { calls } = mockApi([{ method: "GET", path: PATH, body: (c: Call) => list(data, c) }]);
-    const { router } = renderApp("/feed-providers/hagezi?tab=files&show=all");
+    const { router } = renderApp("/feed-providers/hagezi/files?show=all");
     await screen.findByRole("link", { name: "adblock/" }, T);
     expect(names()).toEqual(["adblock/", "big/", "README.md", "hosts.txt"]);
     expect(within(rowOf("adblock/")).getByText("3 files, 1 feed")).toBeInTheDocument();
@@ -151,7 +151,7 @@ describe("a provider's files by folder", () => {
     const user = userEvent.setup();
     const data = rows();
     const { calls } = mockApi([{ method: "GET", path: PATH, body: (c: Call) => list(data, c) }]);
-    renderApp("/feed-providers/hagezi?tab=files&prefix=big%2F");
+    renderApp("/feed-providers/hagezi/files?prefix=big%2F");
     await screen.findByText("f499.txt", undefined, T);
     expect(names()).toHaveLength(500);
     expect(screen.queryByText("f500.txt")).toBeNull();
@@ -167,7 +167,7 @@ describe("a provider's files by folder", () => {
     const user = userEvent.setup();
     const data = rows();
     const { calls } = mockApi([{ method: "GET", path: PATH, body: (c: Call) => list(data, c) }]);
-    renderApp("/feed-providers/hagezi?tab=files&show=all");
+    renderApp("/feed-providers/hagezi/files?show=all");
     await screen.findByRole("link", { name: "adblock/" }, T);
     const name = () => screen.getByRole("button", { name: "Name" });
     expect(name().closest("th")).toHaveAttribute("aria-sort", "ascending");
@@ -208,7 +208,7 @@ describe("a provider's files by folder", () => {
         },
       },
     ]);
-    renderApp("/feed-providers/hagezi?tab=files&prefix=big%2F");
+    renderApp("/feed-providers/hagezi/files?prefix=big%2F");
     await user.click(await screen.findByRole("button", { name: "Load more" }, T));
     await screen.findByText("f550.txt", undefined, T);
     await user.click(within(rowOf("f550.txt")).getByRole("button", { name: /Add as feed/ }));
@@ -235,7 +235,7 @@ describe("a provider's files by folder", () => {
         body: () => (refuse ? reply(422, { error: { code: "validation", message: refused.message, issues: [refused] } }) : { id: "hagezi", warnings: [], feeds_added: ["hagezi-hosts"] }),
       },
     ]);
-    renderApp("/feed-providers/hagezi?tab=files&show=all");
+    renderApp("/feed-providers/hagezi/files?show=all");
     await screen.findByText("hosts.txt", undefined, T);
     const picker = screen.getByRole("combobox", { name: "Format for added feeds" });
     await waitFor(() => expect(picker).toHaveTextContent("Hosts"), T);
@@ -262,7 +262,7 @@ describe("a provider's files by folder", () => {
     const user = userEvent.setup();
     const data = rows();
     const { calls } = mockApi([{ method: "GET", path: PATH, body: (c: Call) => list(data, c) }]);
-    const { router } = renderApp("/feed-providers/hagezi?tab=files&prefix=adblock%2F");
+    const { router } = renderApp("/feed-providers/hagezi/files?prefix=adblock%2F");
     await screen.findByText("pro.txt", undefined, T);
     const search = screen.getByRole("textbox", { name: "Search files" });
     expect(search).toHaveAttribute("maxLength", "256");
@@ -293,7 +293,7 @@ describe("a provider's files by folder", () => {
     const user = userEvent.setup();
     const data = [...rows(), { file: "docs/École.txt", selected: false, feed: null }];
     mockApi([{ method: "GET", path: PATH, body: (c: Call) => list(data, c) }]);
-    const { router } = renderApp("/feed-providers/hagezi?tab=files&prefix=adblock%2F");
+    const { router } = renderApp("/feed-providers/hagezi/files?prefix=adblock%2F");
     await screen.findByText("pro.txt", undefined, T);
     await user.type(screen.getByRole("textbox", { name: "Search files" }), "éCOLE{Enter}");
     const matches = await screen.findByRole("table", { name: "Matching files" }, T);
@@ -311,7 +311,7 @@ describe("a provider's files by folder", () => {
     const user = userEvent.setup();
     const data: Row[] = ["hosts.d/b.txt", "hosts-extra/c.txt", "hosts/a.txt", "hosts.txt"].map((file) => ({ file, selected: false, feed: null }));
     mockApi([{ method: "GET", path: PATH, body: (c: Call) => list(data, c) }]);
-    renderApp("/feed-providers/hagezi?tab=files&show=all");
+    renderApp("/feed-providers/hagezi/files?show=all");
     await screen.findByRole("link", { name: "hosts/" }, T);
     expect(names()).toEqual(["hosts/", "hosts-extra/", "hosts.d/", "hosts.txt"]);
     await user.click(screen.getByRole("button", { name: "Name" }));
@@ -321,15 +321,15 @@ describe("a provider's files by folder", () => {
   it("names a folder named nothing (empty), and reads a typed prefix without its last / as that folder", async () => {
     const data: Row[] = ["a//b.txt", "a/x.txt", "adblock/sub/deep.txt", "adblock/pro.txt"].map((file) => ({ file, selected: false, feed: null }));
     const { calls } = mockApi([{ method: "GET", path: PATH, body: (c: Call) => list(data, c) }]);
-    const first = renderApp("/feed-providers/hagezi?tab=files&prefix=a%2F");
+    const first = renderApp("/feed-providers/hagezi/files?prefix=a%2F");
     await screen.findByText("x.txt", undefined, T);
     expect(names()).toEqual(["(empty)/", "x.txt"]);
     first.unmount();
-    renderApp("/feed-providers/hagezi?tab=files&prefix=a%2F%2F");
+    renderApp("/feed-providers/hagezi/files?prefix=a%2F%2F");
     await screen.findByText("b.txt", undefined, T);
     expect(crumbs()).toEqual(["HaGeZi", "a", "(empty)"]);
     cleanup();
-    renderApp("/feed-providers/hagezi?tab=files&prefix=adblock");
+    renderApp("/feed-providers/hagezi/files?prefix=adblock");
     await screen.findByText("pro.txt", undefined, T);
     expect(names()).toEqual(["sub/", "pro.txt"]);
     expect(gets(calls).at(-1)?.query.get("prefix")).toBe("adblock/");
@@ -350,7 +350,7 @@ describe("a provider's files by folder", () => {
       { method: "GET", path: "/feed-providers/fh/status", body: { ...(fixtures["/feed-providers/hagezi/status"] as object), provider: "fh", module: "http", feeds: ["fh"] } },
     ]);
     // A link to its Files tab shows the overview.
-    renderApp("/feed-providers/fh?tab=files&show=all");
+    renderApp("/feed-providers/fh/files?show=all");
     expect(await screen.findByRole("link", { name: "fh" }, T)).toHaveAttribute("href", "/feeds/fh");
     expect(screen.getByText("https://lists.example/big/list.txt?v=1")).toBeInTheDocument();
     expect(screen.queryByRole("tab", { name: "Files" })).toBeNull();
@@ -468,7 +468,7 @@ describe("a provider's files by folder", () => {
       { method: "GET", path: "/download-modules", refuses: true, body: reply(500, { error: { code: "internal", message: "core failed" } }) },
       { method: "GET", path: PATH, body: (c: Call) => list(data, c) },
     ]);
-    renderApp("/feed-providers/hagezi?tab=files&show=all");
+    renderApp("/feed-providers/hagezi/files?show=all");
     expect(await screen.findByRole("tab", { name: "Files" }, T)).toHaveAttribute("aria-selected", "true");
     await screen.findByText("README.md", undefined, T);
   });
@@ -476,25 +476,25 @@ describe("a provider's files by folder", () => {
   it("reads a hand-typed q or prefix that looks like a number as text", async () => {
     const data = [...rows(), { file: "123/x.txt", selected: false, feed: null }, { file: "a-123.txt", selected: false, feed: null }];
     const { calls } = mockApi([{ method: "GET", path: PATH, body: (c: Call) => list(data, c) }]);
-    const first = renderApp("/feed-providers/hagezi?tab=files&q=123");
+    const first = renderApp("/feed-providers/hagezi/files?q=123");
     expect(await screen.findByRole("table", { name: "Matching files" }, T)).toBeInTheDocument();
     expect(gets(calls).at(-1)?.query.get("q")).toBe("123");
     expect(screen.getByRole("textbox", { name: "Search files" })).toHaveValue("123");
     first.unmount();
-    renderApp("/feed-providers/hagezi?tab=files&prefix=123");
+    renderApp("/feed-providers/hagezi/files?prefix=123");
     await screen.findByText("x.txt", undefined, T);
     expect(gets(calls).at(-1)?.query.get("prefix")).toBe("123/");
   });
 
   it("says when there's no listing yet", async () => {
     mockApi([{ method: "GET", path: PATH, body: (c: Call) => list([], c, null) }]);
-    renderApp("/feed-providers/hagezi?tab=files&show=all");
+    renderApp("/feed-providers/hagezi/files?show=all");
     expect(await screen.findByText("No listing yet: it arrives with the provider's next check.", undefined, T)).toBeInTheDocument();
   });
 
   it("a folder's link before the first listing says there's no listing yet, not an empty folder", async () => {
     mockApi([{ method: "GET", path: PATH, body: (c: Call) => list([], c, null) }]);
-    renderApp("/feed-providers/hagezi?tab=files&prefix=adblock%2F");
+    renderApp("/feed-providers/hagezi/files?prefix=adblock%2F");
     expect(await screen.findByText("No listing yet: it arrives with the provider's next check.", undefined, T)).toBeInTheDocument();
     expect(screen.queryByText("Nothing under this folder in the latest listing.")).toBeNull();
     expect(crumbs()).toEqual(["HaGeZi", "adblock"]);
@@ -504,7 +504,7 @@ describe("a provider's files by folder", () => {
     const user = userEvent.setup();
     const data = rows();
     mockApi([{ method: "GET", path: PATH, body: (c: Call) => list(data, c) }]);
-    const { router } = renderApp("/feed-providers/hagezi?tab=files&show=all");
+    const { router } = renderApp("/feed-providers/hagezi/files?show=all");
     await screen.findByRole("link", { name: "adblock/" }, T);
     const name = () => screen.getByRole("button", { name: "Name" });
     await user.click(name());
@@ -526,7 +526,7 @@ describe("a provider's files by folder", () => {
   it("an unknown folder lists nothing; a limited listing says so", async () => {
     const data = rows();
     mockApi([{ method: "GET", path: PATH, body: (c: Call) => list(data, c, { files: data.length, whole: false }) }]);
-    renderApp("/feed-providers/hagezi?tab=files&prefix=gone%2F");
+    renderApp("/feed-providers/hagezi/files?prefix=gone%2F");
     expect(await screen.findByText("Nothing under this folder in the latest listing.", undefined, T)).toBeInTheDocument();
     expect(screen.getByText("The module limited the listing to what files can select")).toBeInTheDocument();
     expect(crumbs()).toEqual(["HaGeZi", "gone"]);
@@ -544,7 +544,7 @@ describe("a provider's files by folder", () => {
         body: (c: Call) => (fail && c.query.get("cursor") ? reply(500, { error: { code: "internal", message: "boom" } }) : list(data, c)),
       },
     ]);
-    renderApp("/feed-providers/hagezi?tab=files&prefix=big%2F");
+    renderApp("/feed-providers/hagezi/files?prefix=big%2F");
     await screen.findByText("f499.txt", undefined, T);
     fail = true;
     await user.click(screen.getByRole("button", { name: "Load more" }));
@@ -614,7 +614,7 @@ describe("a selected file without a feed", () => {
       { method: "GET", path: PATH, body: (c: Call) => list(rowsNow, c) },
       { method: "GET", path: "/alerts", body: { items: [cap, limit], next_cursor: null } },
     ]);
-    renderApp("/feed-providers/hagezi?tab=files&show=all&prefix=adblock%2F");
+    renderApp("/feed-providers/hagezi/files?show=all&prefix=adblock%2F");
     await screen.findByText("tif.txt", undefined, T);
     await waitFor(() => expect(rowOf("tif.txt")).toHaveTextContent("No feed: the provider has as many feeds as one provider may have"), T);
     expect(rowOf("lim.txt")).toHaveTextContent("No feed: the installation has as many feeds as it may have");
@@ -622,10 +622,10 @@ describe("a selected file without a feed", () => {
     for (const name of ["tif.txt", "lim.txt", "later.txt"]) expect(within(rowOf(name)).queryByRole("button", { name: /Add as feed/ })).toBeNull();
     expect(within(rowOf("plain.txt")).getByRole("button", { name: /Add as feed/ })).toBeInTheDocument();
     // What to do is where the provider's feeds are reviewed, and said above the table.
-    for (const name of ["tif.txt", "lim.txt"]) expect(within(rowOf(name)).getByRole("link", { name: "What makes room" })).toHaveAttribute("href", "/feed-providers/hagezi?tab=files&show=review");
+    for (const name of ["tif.txt", "lim.txt"]) expect(within(rowOf(name)).getByRole("link", { name: "What makes room" })).toHaveAttribute("href", "/feed-providers/hagezi/files?show=review");
     expect(within(rowOf("later.txt")).queryByRole("link", { name: "What makes room" })).toBeNull();
     expect(screen.getByText(/Deleting a feed of this provider, or excluding files it should not take, makes room\./)).toBeInTheDocument();
-    expect(screen.getByRole("link", { name: "Files that got no feed" })).toHaveAttribute("href", "/feed-providers/hagezi?tab=files&show=review");
+    expect(screen.getByRole("link", { name: "Files that got no feed" })).toHaveAttribute("href", "/feed-providers/hagezi/files?show=review");
   });
 
   it("says so when the alerts could not be read, in a search too", async () => {
@@ -634,7 +634,7 @@ describe("a selected file without a feed", () => {
       { method: "GET", path: PATH, body: (c: Call) => list(rowsNow, c) },
       { method: "GET", path: "/alerts", body: () => reply(500, { error: { code: "internal", message: "boom" } }) },
     ]);
-    renderApp("/feed-providers/hagezi?tab=files&show=all&q=later");
+    renderApp("/feed-providers/hagezi/files?show=all&q=later");
     const matches = await screen.findByRole("table", { name: "Matching files" }, T);
     const row = within(matches).getByText("adblock/later.txt").closest("tr") as HTMLElement;
     await waitFor(() => expect(row).toHaveTextContent("No feed; the reason could not be read"), T);

@@ -82,11 +82,11 @@ describe("a failed refetch never takes away a draft", () => {
 
   const LOOKUP_PROVIDER = { id: "q9", name: "Quad9", module: "dns", category: "security", config: {} };
   it.each([
-    { name: "a feed provider", path: "/feed-providers/hagezi?tab=settings", api: "/feed-providers/hagezi", key: qk.entity("feed-providers", "hagezi") },
-    { name: "a bundle", path: "/bundles/block-common?tab=settings", api: "/bundles/block-common", key: qk.entity("bundles", "block-common") },
+    { name: "a feed provider", path: "/feed-providers/hagezi/settings", api: "/feed-providers/hagezi", key: qk.entity("feed-providers", "hagezi") },
+    { name: "a bundle", path: "/bundles/block-common/settings", api: "/bundles/block-common", key: qk.entity("bundles", "block-common") },
     // A lookup provider's form is its resolved view (#12), read with it and read again with it.
-    { name: "a lookup provider", path: "/lookup-providers/q9?tab=settings", api: "/lookup-providers/q9", key: qk.entity("lookup-providers", "q9"), body: LOOKUP_PROVIDER, also: { path: "/lookup-providers/q9/resolved", body: resolveIntent(LOOKUP_PROVIDER) } },
-    { name: "an edge", path: "/edges/e-cacc845b?tab=settings", api: "/edges", key: qk.edges },
+    { name: "a lookup provider", path: "/lookup-providers/q9/settings", api: "/lookup-providers/q9", key: qk.entity("lookup-providers", "q9"), body: LOOKUP_PROVIDER, also: { path: "/lookup-providers/q9/resolved", body: resolveIntent(LOOKUP_PROVIDER) } },
+    { name: "an edge", path: "/edges/e-cacc845b/settings", api: "/edges", key: qk.edges },
   ])("keeps $name's form draft when its page's refetch fails", async ({ path, api, key, body, also }) => {
     const user = userEvent.setup();
     let failing = false;

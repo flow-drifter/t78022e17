@@ -240,7 +240,7 @@ describe("sign-out", () => {
       },
       { method: "DELETE", path: "/session", refuses: true, body: () => (order.push("DELETE sent"), reply(204, undefined)) },
     ]);
-    renderApp("/settings?tab=password");
+    renderApp("/settings/password");
     const form = await screen.findByRole("form", { name: "Change the administrator password" }, T);
     await user.type(within(form).getByLabelText("Current password"), "the old password");
     await user.type(within(form).getByLabelText("New password"), "a new long password");
@@ -435,7 +435,7 @@ describe("a sign-out warning is about one session", () => {
       },
       { method: "DELETE", path: "/session", refuses: true, body: () => (order.push("DELETE sent"), deletes.shift()!()) },
     ]);
-    renderApp("/settings?tab=password");
+    renderApp("/settings/password");
     const form = await screen.findByRole("form", { name: "Change the administrator password" }, T);
     await user.type(within(form).getByLabelText("Current password"), "the old password");
     await user.type(within(form).getByLabelText("New password"), "a new long password");
@@ -523,7 +523,7 @@ describe("one replacement, seen once", () => {
       },
       { method: "DELETE", path: "/session", refuses: true, body: () => deletes.shift()!() },
     ]);
-    renderApp("/settings?tab=password");
+    renderApp("/settings/password");
     const form = await screen.findByRole("form", { name: "Change the administrator password" }, T);
     await user.type(within(form).getByLabelText("Current password"), "the old password");
     await user.type(within(form).getByLabelText("New password"), "a new long password");
@@ -641,7 +641,7 @@ describe("an unclear 401 is checked with core", () => {
         body: () => new Promise((resolve) => (refuse = () => resolve(reply(403, { error: { code: "forbidden", message: "the current password is wrong" } })))),
       },
     ]);
-    const { queryClient } = renderApp("/settings?tab=password");
+    const { queryClient } = renderApp("/settings/password");
     const form = await screen.findByRole("form", { name: "Change the administrator password" }, T);
     await user.type(within(form).getByLabelText("Current password"), "not the password");
     await user.type(within(form).getByLabelText("New password"), "a new long password");
@@ -899,7 +899,7 @@ describe("answers that don't come", () => {
         { method: "POST", path: "/account/password", refuses: true, body: () => new Promise((resolve) => (lateAnswer = () => resolve(reply(204, undefined)))) },
         { method: "DELETE", path: "/session", refuses: true, body: () => reply(204, undefined) },
       ]);
-      renderApp("/settings?tab=password");
+      renderApp("/settings/password");
       const form = await screen.findByRole("form", { name: "Change the administrator password" }, T);
       await user.type(within(form).getByLabelText("Current password"), "the old password");
       await user.type(within(form).getByLabelText("New password"), "a new long password");
@@ -939,7 +939,7 @@ describe("answers that don't come", () => {
         { method: "GET", path: "/session", refuses: true, body: (c: Call) => (c.query.get("activity") === "false" || mutations(calls).length > 0 ? check() : SESSION) },
         { method: "POST", path: "/account/password", refuses: true, body: () => new Promise(() => undefined) },
       ]));
-      renderApp("/settings?tab=password");
+      renderApp("/settings/password");
       const form = await screen.findByRole("form", { name: "Change the administrator password" }, T);
       await user.type(within(form).getByLabelText("Current password"), "the old password");
       await user.type(within(form).getByLabelText("New password"), "a new long password");
@@ -1107,7 +1107,7 @@ describe("a sign-out whose answer stalls", () => {
         { method: "DELETE", path: "/session", refuses: true, body: () => new Promise((resolve) => (late = () => resolve(reply(204, undefined)))) },
         { method: "POST", path: "/account/password", refuses: true, body: () => new Promise((resolve) => (changed = () => resolve(reply(204, undefined)))) },
       ]);
-      renderApp("/settings?tab=password");
+      renderApp("/settings/password");
       const form = await screen.findByRole("form", { name: "Change the administrator password" }, T);
       const signOut = await screen.findByRole("button", { name: "Sign out" }, T);
       await user.type(within(form).getByLabelText("Current password"), "the old password");
@@ -1247,7 +1247,7 @@ describe("a password change made here", () => {
           }),
       },
     ]);
-    renderApp("/settings?tab=password");
+    renderApp("/settings/password");
     await waitFor(() => expect(FakeWebSocket.instances.length).toBeGreaterThan(0), T);
     act(() => socket().open());
     const opened = FakeWebSocket.instances.length;

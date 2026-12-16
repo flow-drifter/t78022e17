@@ -238,7 +238,7 @@ describe("a held update (journey 4)", () => {
     expect(detail).toHaveTextContent("judges this update again by itself, without the change limit");
     expect(detail).toHaveTextContent("It can still be rejected then, by one of the other gates.");
     // What the reader can do.
-    expect(within(detail).getByRole("link", { name: "Change the update gates" })).toHaveAttribute("href", "/feeds/pro?tab=settings&step=gates#update-gates");
+    expect(within(detail).getByRole("link", { name: "Change the update gates" })).toHaveAttribute("href", "/feeds/pro/settings/gates#update-gates");
     expect(within(detail).getByRole("button", { name: "Accept this update" })).toBeEnabled();
     expect(within(detail).getByRole("button", { name: "Discard it" })).toBeEnabled();
     // The times it has are named for what they are.
@@ -264,7 +264,7 @@ describe("a held update (journey 4)", () => {
         },
       ],
     });
-    renderApp("/feeds/pro?tab=updates&update=7");
+    renderApp("/feeds/pro/updates?update=7");
     const detail = await sheet();
     await user.click(await within(detail).findByRole("button", { name: "Accept this update" }, T));
     const ask = await screen.findByRole("alertdialog", undefined, T);
@@ -295,7 +295,7 @@ describe("a held update (journey 4)", () => {
         },
       ],
     });
-    renderApp("/feeds/pro?tab=updates&update=7");
+    renderApp("/feeds/pro/updates?update=7");
     const detail = await sheet();
     await user.click(await within(detail).findByRole("button", { name: "Accept this update" }, T));
     await user.click(within(await screen.findByRole("alertdialog", undefined, T)).getByRole("button", { name: "Accept this update" }));
@@ -313,18 +313,18 @@ describe("a held update (journey 4)", () => {
       status: { pending_update: { ...PENDING, status: "rejected", since: null, actions: ["discard"], next: { kind: "none", ways: [], explanation: "" } } },
       runs: [run({ id: 7, status: "rejected", gate: "entries", error: "too many entries" }), run({ id: 5, status: "held", gate: "change_ratio", resolution: { how: "discarded", by: "admin", run: 5, at: "2026-11-20T10:00:00Z" } })],
     });
-    const { router } = renderApp("/feeds/pro?tab=updates&update=7");
+    const { router } = renderApp("/feeds/pro/updates?update=7");
     const detail = await sheet();
     expect(await within(detail).findByText(/A rejected update cannot be accepted by hand/, undefined, T)).toBeInTheDocument();
     expect(within(detail).queryByRole("button", { name: "Accept this update" })).toBeNull();
     expect(within(detail).getByRole("button", { name: "Discard it" })).toBeEnabled();
-    router.history.push("/feeds/pro?tab=updates&update=5");
+    router.history.push("/feeds/pro/updates?update=5");
     expect(await screen.findByText(/Discarded by an admin; the feed kept the content it had/, undefined, T)).toBeInTheDocument();
   });
 
   it("follows an old number to the update that came of it (an alert or a link names the number it had while it waited)", async () => {
     core({ runs: [run({ id: 9, status: "accepted", source_run: 7, confirmed_at: "2026-11-23T12:00:00Z" }), run({ id: 6 })] });
-    renderApp("/feeds/pro?tab=updates&update=7");
+    renderApp("/feeds/pro/updates?update=7");
     const detail = await sheet();
     expect(await within(detail).findByText("Update 7 was judged again and is now update 9, shown here.", undefined, T)).toBeInTheDocument();
     expect(detail).toHaveTextContent("Source update");
@@ -336,13 +336,13 @@ describe("a held update (journey 4)", () => {
 
   it("says a number that is no longer kept is gone, and where to look", async () => {
     core({ runs: [run({ id: 6 })] });
-    renderApp("/feeds/pro?tab=updates&update=2");
+    renderApp("/feeds/pro/updates?update=2");
     expect(await screen.findByText("Update 2 is not kept under this number.", undefined, T)).toBeInTheDocument();
   });
 
   it("does not call an update gone when it could not be read: the failure shows, with Retry", async () => {
     core({ runs: [run({ id: 6 })], extra: [{ path: "/feeds/pro/runs/2", refuses: true, body: () => reply(500, { error: { code: "internal", message: "the store is busy" } }) }] });
-    renderApp("/feeds/pro?tab=updates&update=2");
+    renderApp("/feeds/pro/updates?update=2");
     const detail = await sheet();
     expect(await within(detail).findByText(/the store is busy/, undefined, T)).toBeInTheDocument();
     expect(within(detail).getByRole("button", { name: /Retry|Try again/ })).toBeInTheDocument();
@@ -352,7 +352,7 @@ describe("a held update (journey 4)", () => {
   it("says the update is being judged again after its gates are changed, as a job that ends accepted, held or rejected", async () => {
     const user = userEvent.setup();
     const { calls } = core({ status: { pending_update: PENDING }, runs: [HELD] });
-    renderApp("/feeds/pro?tab=settings&step=gates");
+    renderApp("/feeds/pro/settings/gates");
     const form = await screen.findByRole("form", { name: "Edit feed" }, T);
     const limit = within(form).getByLabelText(/^Change limit/);
     await user.clear(limit);
@@ -371,7 +371,7 @@ describe("a rebuild of a feed's stored entries", () => {
   it("says what the damaged files still gave and how many downloads were read again", async () => {
     const parse = { ...run({}).parse, rebuild: { why: "segment 3: a block's checksum differs", records_expected: 1500, records_read: 1380, entries_before: 1400, entries_read: 1290, downloads: 2, downloads_skipped: 1 } };
     core({ runs: [run({ id: 14, status: "accepted", kind: "rebuild", parse })] });
-    renderApp("/feeds/pro?tab=updates&update=14");
+    renderApp("/feeds/pro/updates?update=14");
     const detail = await sheet();
     await within(detail).findByText("What the rebuild read back", undefined, T);
     expect(detail).toHaveTextContent("Rebuild: The stored entries were damaged on disk");
@@ -384,7 +384,7 @@ describe("a rebuild of a feed's stored entries", () => {
 describe("a rejected update, and an update no gate judged", () => {
   it("says a rejected update is not tried again by itself, and offers the gates", async () => {
     core({ runs: [run({ id: 8, status: "rejected", gate: "drop", error: "dns entries down from 1500 to 3 (−99.80 %, at least 99.00 %)" })] });
-    renderApp("/feeds/pro?tab=updates&update=8");
+    renderApp("/feeds/pro/updates?update=8");
     const detail = await sheet();
     await within(detail).findByText(/Rejected by the update gate “Large drop”/, undefined, T);
     expect(detail).toHaveTextContent("A rejected update is not tried again by itself. The next download that differs from it is judged afresh.");
@@ -400,13 +400,13 @@ describe("a rejected update, and an update no gate judged", () => {
         run({ id: 11, status: "rejected", gate: "superseded", error: null }),
       ],
     });
-    const first = renderApp("/feeds/pro?tab=updates&update=11");
+    const first = renderApp("/feeds/pro/updates?update=11");
     let detail = await sheet();
     await within(detail).findByText("Replaced by a newer download", undefined, T);
     expect(detail).toHaveTextContent("No gate rejected it, and there is nothing to do.");
     expect(within(detail).queryByRole("link", { name: "Change the update gates" })).toBeNull();
     first.unmount();
-    renderApp("/feeds/pro?tab=updates&update=12");
+    renderApp("/feeds/pro/updates?update=12");
     detail = await sheet();
     await within(detail).findByText("Import out of date", undefined, T);
     expect(detail).toHaveTextContent("This is not one of the feed's update gates");
@@ -427,7 +427,7 @@ describe("a feed's settings", () => {
   it("explains how to recover aggregate history before saving only a hostname policy change", async () => {
     const user = userEvent.setup();
     const { calls } = core();
-    renderApp("/feeds/pro?tab=settings");
+    renderApp("/feeds/pro/settings");
     const form = await screen.findByRole("form", { name: "Edit feed" }, T);
     await user.click(within(form).getByRole("switch", { name: /^Strict hostnames/ }));
     await user.click(within(form).getByRole("button", { name: "Save feed" }));
@@ -439,13 +439,13 @@ describe("a feed's settings", () => {
 
   it("shows a manual list only the gate that judges a save; a provider's feed has them all", async () => {
     core();
-    const first = renderApp("/feeds/manual-block?tab=settings");
+    const first = renderApp("/feeds/manual-block/settings");
     let form = await screen.findByRole("form", { name: "Edit feed" }, T);
     expect(within(form).getByLabelText(/^Unreadable lines/)).toBeInTheDocument();
     expect(within(form).queryByLabelText(/^Change limit/)).toBeNull();
     expect(within(form).queryByLabelText(/^Fewest entries/)).toBeNull();
     first.unmount();
-    renderApp("/feeds/pro?tab=settings");
+    renderApp("/feeds/pro/settings");
     form = await screen.findByRole("form", { name: "Edit feed" }, T);
     for (const name of [/^Unreadable lines/, /^Change limit/, /^Wait before confirming/, /^Large drop$/, /^Fewest entries/, /^Most entries/]) expect(within(form).getAllByLabelText(name).length).toBeGreaterThan(0);
     const live = (f: Partial<FeedDef>) => gateSpecs(f as FeedDef).filter((s) => !s.applies || s.applies.applies).map((s) => s.path);
@@ -456,7 +456,7 @@ describe("a feed's settings", () => {
   it("offers each kind of rule beyond a plain block with its default, saves a choice, and leaves out what cannot apply", async () => {
     const user = userEvent.setup();
     const { calls, feeds } = core();
-    renderApp("/feeds/pro?tab=settings&step=rules");
+    renderApp("/feeds/pro/settings/rules");
     const form = await screen.findByRole("form", { name: "Edit feed" }, T);
     // Browser rules are not stored for this feed, so what it would do with browser changes is not asked.
     expect(within(form).getByRole("combobox", { name: /^Browser rules/ })).toHaveTextContent("Not stored");
@@ -475,7 +475,7 @@ describe("a feed's settings", () => {
   it("asks before a format change replaces the feed's entries, and sends nothing when the answer is no", async () => {
     const user = userEvent.setup();
     const { calls, feeds } = core();
-    renderApp("/feeds/pro?tab=settings");
+    renderApp("/feeds/pro/settings");
     const form = await screen.findByRole("form", { name: "Edit feed" }, T);
     await user.click(within(form).getByRole("combobox", { name: /^Format/ }));
     await user.click(await screen.findByRole("option", { name: "Hosts" }));
@@ -503,7 +503,7 @@ describe("a feed's settings", () => {
     const user = userEvent.setup();
     const { calls, feeds } = core();
     feeds.elsewhere("pro", (f) => ({ ...f, format: "plain", format_options: {} }));
-    renderApp("/feeds/pro?tab=settings");
+    renderApp("/feeds/pro/settings");
     const form = await screen.findByRole("form", { name: "Edit feed" }, T);
     // Names matching exactly is what a plain list does when it does not say: the select shows
     // that, not an empty choice, and choosing it is no change.
@@ -550,7 +550,7 @@ describe("a feed's settings", () => {
         { method: "PUT", path: "/feeds/pro", refuses: true, body: (c: Call) => (refuse ? reply(422, { error: { code: "validation", message: refused.message, issues: [refused] } }) : { id: "pro", entity: c.body, warnings: [] }) },
       ],
     });
-    renderApp("/feeds/pro?tab=settings");
+    renderApp("/feeds/pro/settings");
     const form = await screen.findByRole("form", { name: "Edit feed" }, T);
     const format = within(form).getByRole("combobox", { name: /^Format/ });
     await waitFor(() => expect(format).toHaveAccessibleDescription(/github writes adblock or hosts files, so its feeds read them as one of those\./), T);
@@ -570,7 +570,7 @@ describe("a feed's settings", () => {
   it("offers a manual list every format, with no word about a module", async () => {
     const user = userEvent.setup();
     const { calls } = core();
-    renderApp("/feeds/manual-block?tab=settings");
+    renderApp("/feeds/manual-block/settings");
     await screen.findByRole("form", { name: "Edit feed" }, T);
     const list = await optionsOf(user, /^Format/);
     expect(within(list).getAllByRole("option").map((o) => o.textContent)).toEqual(["Adblock", "Hosts", "Plain domains", "Suricata rules", "MISP warninglist"]);
@@ -581,7 +581,7 @@ describe("a feed's settings", () => {
   it("says which reference bundles the feed is checked against, and that no check runs for a feed in no block bundle", async () => {
     const user = userEvent.setup();
     core();
-    renderApp("/feeds/pro?tab=settings&step=safety");
+    renderApp("/feeds/pro/settings/safety");
     const form = await screen.findByRole("form", { name: "Edit feed" }, T);
     expect(await within(form).findByText("Follows the category: checked against warn-common.", undefined, T)).toBeInTheDocument();
     expect(await within(form).findByText(/This feed is in no block bundle, so no safety check runs for it/, undefined, T)).toBeInTheDocument();
@@ -597,7 +597,7 @@ describe("a feed's live defaults (#70)", () => {
   it("marks each gate Default or Set here by core's view, and a Reset sends the feed without it", async () => {
     const user = userEvent.setup();
     const { calls } = core();
-    renderApp("/feeds/pro?tab=settings&step=gates");
+    renderApp("/feeds/pro/settings/gates");
     const form = await screen.findByRole("form", { name: "Edit feed" }, T);
     // The change limit and the fewest entries are set on this feed; the large-drop gate follows
     // the release's default.
@@ -621,7 +621,7 @@ describe("a rule type's mode and expiry, one setting (#70)", () => {
     const user = userEvent.setup();
     const { calls, feeds } = core();
     feeds.elsewhere("pro", (f) => ({ ...f, modes: { ...(f.modes as Rec), dns: { mode: "aggregate", expire_after: "7d" } } }));
-    renderApp("/feeds/pro?tab=settings&step=rules");
+    renderApp("/feeds/pro/settings/rules");
     const form = await screen.findByRole("form", { name: "Edit feed" }, T);
     expect(await within(form).findByText("DNS entries are removed after", undefined, T)).toBeInTheDocument();
     await user.click(within(form).getByRole("combobox", { name: /^DNS rules/ }));
@@ -653,7 +653,7 @@ describe("rule handling defaults (feeds.md §8)", () => {
   it("calls a rule option that states its default the default, not a value set here", async () => {
     const { feeds } = core();
     feeds.elsewhere("pro", (f) => ({ ...f, rule_policy: { redirects: "drop", client_rules: "keep", browser_changes: "keep" } }));
-    renderApp("/feeds/pro?tab=settings&step=rules");
+    renderApp("/feeds/pro/settings/rules");
     const form = await screen.findByRole("form", { name: "Edit feed" }, T);
     // Rules for single devices are kept here though a provider's feed drops them: set here. The
     // other two state their defaults.
@@ -668,7 +668,7 @@ describe("deleting a feed", () => {
     const user = userEvent.setup();
     const { calls, bundles } = core();
     bundles.elsewhere("block-common", (b) => ({ ...b, feeds: [...(b.feeds as Rec[]), { feed: "pro", rule_types: null }] }));
-    renderApp("/feeds/pro?tab=settings");
+    renderApp("/feeds/pro/settings");
     await screen.findByText(/Deleting this feed also takes it out of what uses it/, undefined, T);
     await user.click(screen.getByRole("button", { name: /Delete feed/ }));
     const dialog = await screen.findByRole("alertdialog");
@@ -681,7 +681,7 @@ describe("deleting a feed", () => {
 
   it("does not offer to delete a system feed, and finds the bundles a feed is in (unit)", async () => {
     core();
-    renderApp("/feeds/manual-block?tab=settings");
+    renderApp("/feeds/manual-block/settings");
     expect(await screen.findByText(/a system feed cannot be deleted/, undefined, T)).toBeInTheDocument();
     const bundle = (id: string, feeds: string[]) => ({ id, name: id, feeds: feeds.map((feed) => ({ feed })) }) as BundleDef;
     expect(feedUses("a", [bundle("one", ["a", "b"]), bundle("two", ["b"])]).map((u) => u.label)).toEqual(["one"]);
@@ -809,7 +809,7 @@ describe("importing a file into a new list", () => {
 const exportFile = (lines: string[]) => new File([["! picket-feed-export: 1", "! feed: other", ...lines, "! picket-first-seen: 2026-11-23", "ads.example", ""].join("\n")], "other.txt", { type: "text/plain" });
 
 async function openImportInto(user: ReturnType<typeof userEvent.setup>, feed: string, file: File) {
-  renderApp(`/feeds/${feed}?tab=overview`);
+  renderApp(`/feeds/${feed}/overview`);
   await user.click(await screen.findByRole("button", { name: /Import…/ }, T));
   const dialog = await screen.findByRole("dialog", undefined, T);
   await user.upload(within(dialog).getByLabelText("File"), file);

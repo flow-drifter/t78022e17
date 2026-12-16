@@ -82,7 +82,7 @@ describe("the alert list: outside text, and deleting a selection", () => {
         { method: "GET", path: "/alerts", body: { items: [alert(1), alert(2)], next_cursor: null } },
         { method: "DELETE", path: "/alerts", body: { deleted: 2 } },
       ]);
-      renderApp("/alerts?tab=health");
+      renderApp("/alerts/health");
       await screen.findByText("Feed down 1", undefined, T);
       await user.click(screen.getByRole("checkbox", { name: "Select all rows" }));
       await user.click(screen.getByRole("button", { name: /Delete 2/ }));
@@ -183,7 +183,7 @@ describe("the selection follows the filter", () => {
         { method: "GET", path: "/alerts", body: (c: Call) => ({ items: [alert(c.query.get("state") === "resolved" ? 2 : 1, c.query.get("state") ?? "open")], next_cursor: null }) },
         { method: "DELETE", path: "/alerts", body: { deleted: 1 } },
       ]);
-      renderApp("/alerts?tab=health");
+      renderApp("/alerts/health");
       await user.click(await screen.findByRole("checkbox", { name: "Select alert 1" }, T));
       expect(screen.getByRole("button", { name: "Delete 1" })).toBeInTheDocument();
       await user.click(screen.getByRole("combobox", { name: "State" }));
@@ -247,7 +247,7 @@ describe("the kind filter", () => {
       const user = userEvent.setup();
       const { calls } = mockApi();
       // Resolved alerts are read from core's list, which takes the kind; open ones are all read already.
-      renderApp("/alerts?tab=health&state=resolved");
+      renderApp("/alerts/health?state=resolved");
       await user.click(await screen.findByRole("combobox", { name: "Kind" }, T));
       // The kinds of this tab, in words; a Traffic kind is not offered under System health.
       expect(await screen.findByRole("option", { name: alertKindLabel("alert_evidence_full") })).toBeInTheDocument();
@@ -263,7 +263,7 @@ describe("the kind filter", () => {
       const user = userEvent.setup();
       const alert = (id: number, kind: string) => ({ id, type: "operational", severity: "warning", kind, area: areaOfKind(kind), dedupe_key: String(id), title: `alert ${id}`, state: "open", count: 1, first_seen: "2026-11-23T00:00:00Z", last_seen: "2026-11-23T00:00:00Z" });
       const { calls } = mockApi([{ method: "GET", path: "/alerts", body: { items: [alert(1, "feed_down"), alert(2, "wire_mismatch")], next_cursor: null } }]);
-      renderApp("/alerts?tab=health");
+      renderApp("/alerts/health");
       await screen.findByText("alert 1", undefined, T);
       await user.click(screen.getByRole("combobox", { name: "Kind" }));
       await user.click(await screen.findByRole("option", { name: alertKindLabel("wire_mismatch") }));
@@ -326,7 +326,7 @@ describe("alerts by origin", () => {
 
   it("a link that names a kind under another tab is led to the kind's own; resolved alerts are not asked for the wrong area meanwhile", async () => {
     const { calls } = mockApi([alertsRoute([alert(1, "feed_down", { state: "resolved" }), alert(2, "bundle_guardrail", { state: "resolved" })])]);
-    const { router } = renderApp("/alerts?tab=lists&kind=feed_down&state=resolved");
+    const { router } = renderApp("/alerts/lists?kind=feed_down&state=resolved");
     await screen.findByText("alert 1", undefined, T);
     expect(router.state.location.search).toEqual({ tab: "health", kind: "feed_down", state: "resolved" });
     const asked = gets(calls, "/alerts").filter((c) => c.query.get("state") === "resolved");
@@ -357,7 +357,7 @@ describe("alerts by origin", () => {
       { method: "GET", path: "/alert-kinds", body: () => reply(500, { error: { code: "internal", message: "store unavailable" } }) },
       { method: "GET", path: "/alerts", body: { items: [alert(1, "feed_down"), alert(2, "edge_offline"), alert(3, "category_blocked", { type: "security" })], next_cursor: null } },
     ]);
-    const { router } = renderApp("/alerts?tab=health&kind=feed_down");
+    const { router } = renderApp("/alerts/health?kind=feed_down");
     await screen.findByText("alert 1", undefined, T);
     // No area for the kind: the tab the address names stays.
     expect(router.state.location.search).toEqual({ tab: "health", kind: "feed_down" });
@@ -415,7 +415,7 @@ describe("alerts by origin", () => {
           },
         },
       ]);
-      renderApp("/alerts?tab=health");
+      renderApp("/alerts/health");
       await screen.findByText(/The read of the open alerts stopped at 20,000/, undefined, { timeout: 25_000 });
       expect(screen.getByText(/The read of the open alerts stopped at 20,000/)).toHaveTextContent("This tab lists its own open alerts from core, a page at a time.");
       expect(within(tab(/^System health/)).getByText("at least 20,000")).toBeInTheDocument();
@@ -440,7 +440,7 @@ describe("alerts by origin", () => {
   it("shows 200 open alerts at first and more on request, without another read: they are all read already", async () => {
     const user = userEvent.setup();
     const { calls } = mockApi([{ method: "GET", path: "/alerts", body: { items: Array.from({ length: OPEN_ALERTS_SHOWN + 50 }, (_, i) => alert(i + 1, "feed_down")), next_cursor: null } }]);
-    renderApp("/alerts?tab=health");
+    renderApp("/alerts/health");
     await waitFor(() => expect(within(screen.getByRole("table", { name: "Alerts" })).getAllByRole("row")).toHaveLength(OPEN_ALERTS_SHOWN + 1), T);
     const reads = gets(calls, "/alerts").length;
     await user.click(screen.getByRole("button", { name: "Show 50 more" }));
@@ -534,7 +534,7 @@ describe("alerts by origin", () => {
       { method: "POST", path: "/alerts/1/resolve", body: () => ((open = open.filter((a) => a.id !== 1)), { ok: true }) },
       { method: "POST", path: "/alerts/2/resolve", status: 500, body: { error: { code: "internal", message: "store is busy" } } },
     ]);
-    renderApp("/alerts?tab=health");
+    renderApp("/alerts/health");
     await user.click(await screen.findByRole("checkbox", { name: "Select alert 1" }, T));
     await user.click(screen.getByRole("checkbox", { name: "Select alert 2" }));
     const reads = gets(calls, "/alerts").length;
@@ -555,7 +555,7 @@ describe("alerts by origin", () => {
       { method: "GET", path: "/alerts", body: { items: [alert(1, "feed_down"), alert(2, "feed_down", { state: "resolved" }), alert(3, "feed_down", { state: "resolved" })], next_cursor: null } },
       { method: "POST", path: "/alerts/1/resolve", body: { ok: true } },
     ]);
-    renderApp("/alerts?tab=health&state=all");
+    renderApp("/alerts/health?state=all");
     for (const n of [1, 2, 3]) await user.click(await screen.findByRole("checkbox", { name: `Select alert ${n}` }, T));
     expect(screen.getByRole("button", { name: "Delete 3" })).toBeInTheDocument();
     await user.click(screen.getByRole("button", { name: "Resolve 1" }));
@@ -565,7 +565,7 @@ describe("alerts by origin", () => {
   it("removing the edge filter keeps focus in the filters, and a kind core does not list is still named as chosen", async () => {
     const user = userEvent.setup();
     mockApi([{ method: "GET", path: "/alerts", body: { items: [], next_cursor: null } }]);
-    const { router } = renderApp("/alerts?tab=health&edge=edge-7&kind=kind_from_later");
+    const { router } = renderApp("/alerts/health?edge=edge-7&kind=kind_from_later");
     const remove = await screen.findByRole("button", { name: "Show alerts about every edge" }, T);
     // Said once core's catalogue is read and does not list it.
     await waitFor(() => expect(screen.getByRole("combobox", { name: "Kind" })).toHaveTextContent("kind from later (not a kind this version lists)"), T);
@@ -578,7 +578,7 @@ describe("alerts by origin", () => {
   it("a kind core does not list, from the address, is said with a way to clear it; core is not asked for it (#413)", async () => {
     const user = userEvent.setup();
     const { calls } = mockApi([alertsRoute([alert(1, "feed_down", { state: "resolved" })])]);
-    const { router } = renderApp("/alerts?tab=health&state=resolved&kind=kind_from_later");
+    const { router } = renderApp("/alerts/health?state=resolved&kind=kind_from_later");
     await user.click(await screen.findByRole("button", { name: "Clear the kind filter" }, T));
     await waitFor(() => expect(router.state.location.search).toEqual({ tab: "health", state: "resolved" }), T);
     expect(await screen.findByText("alert 1", undefined, T)).toBeInTheDocument();
@@ -597,9 +597,9 @@ describe("alerts by origin", () => {
     mockApi([{ method: "GET", path: "/alerts", body: { items: [alert(1, "feed_down"), alert(2, "edge_offline"), alert(3, "category_blocked")], next_cursor: null } }]);
     renderApp("/");
     const attention = (await screen.findByRole("heading", { name: "Needs attention" }, T)).closest("section") as HTMLElement;
-    await waitFor(() => expect(within(attention).getByRole("link", { name: "All alerts" })).toHaveAttribute("href", "/alerts?tab=health"), T);
+    await waitFor(() => expect(within(attention).getByRole("link", { name: "All alerts" })).toHaveAttribute("href", "/alerts/health"), T);
     await user.click(screen.getByRole("button", { name: /need attention|needs attention/ }));
-    expect(within(await screen.findByRole("dialog", undefined, T)).getByRole("link", { name: "All alerts" })).toHaveAttribute("href", "/alerts?tab=health");
+    expect(within(await screen.findByRole("dialog", undefined, T)).getByRole("link", { name: "All alerts" })).toHaveAttribute("href", "/alerts/health");
   });
 
   it("'All alerts' is Traffic when nothing is open, when the alerts are not read, and on a tie (unit)", () => {
@@ -813,7 +813,7 @@ describe("an alert's page", () => {
     expect(within(means).getByText(/two DNS decoders disagree/)).toBeInTheDocument();
     expect(within(means).getByText(/It is not about what a device asked for\./)).toBeInTheDocument();
     expect(screen.queryByRole("heading", { name: "Who asked for what" })).toBeNull();
-    expect(within(screen.getByRole("group", { name: "About this alert" })).getByRole("link", { name: "Origin: System health" }).getAttribute("href")).toContain("tab=health");
+    expect(within(screen.getByRole("group", { name: "About this alert" })).getByRole("link", { name: "Origin: System health" }).getAttribute("href")).toContain("/alerts/health");
   });
 
   it("resolving says what resolving does; deleting goes back to the alert's tab and says there what was deleted", async () => {
