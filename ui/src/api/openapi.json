@@ -6849,7 +6849,7 @@
             "default": "ipv4"
           },
           "target": {
-            "description": "The address and port a redirect of this family must reach: the bound `dns` listener at\nthe network's gateway address (a wildcard listener) or at its own address, once a probe\nover UDP and TCP to that address and port was answered. `None` while none is proven\nthere; core then keeps the target it had.",
+            "description": "The address and port a redirect of this family must reach: the bound `dns` listener at\nthe network's gateway address, once a probe over UDP and TCP there was answered. `None` while none is proven\nthere; core then keeps the target it had.",
             "type": [
               "string",
               "null"

@@ -3,7 +3,6 @@
 
 use std::fmt;
 use std::marker::PhantomData;
-use std::net::IpAddr;
 
 use picket_api::edge_config::FwMode;
 use picket_api::helper::{ApplyRequest, InterfaceMode, RedirectCheck};
@@ -91,9 +90,7 @@ struct Redirect {
     #[serde(deserialize_with = "interfaces")]
     interfaces: Vec<Ifname>,
     port: u16,
-    addr: Option<IpAddr>,
     ipv6: bool,
-    ipv6_listener: Option<picket_api::helper::ListenerTarget>,
 }
 
 #[derive(Default, Deserialize)]
@@ -124,9 +121,7 @@ impl Apply {
                 .map(|r| RedirectCheck {
                     interfaces: r.interfaces.into_iter().map(|Ifname(s)| s).collect(),
                     port: r.port,
-                    addr: r.addr,
                     ipv6: r.ipv6,
-                    ipv6_listener: r.ipv6_listener,
                 })
                 .collect(),
         };

@@ -5657,23 +5657,6 @@ mod tests {
         c.config_active(cfg, &lan_assignments());
     }
 
-    #[test]
-    fn redirect_check_names_a_specific_listener_address() {
-        let view = |bind: &str| {
-            let c: EdgeConfig = serde_json::from_value(serde_json::json!({
-                "listeners": [{"id": "d", "proto": "dns", "bind": bind}],
-                "unifi": {"networks": [{"network": "lan", "redirect": true}]},
-            }))
-            .unwrap();
-            View::with(&c, &lan_ingress(&c)).apply.redirect[0].clone()
-        };
-        let r = view("10.20.1.1:5335");
-        assert_eq!((r.port, r.addr), (5335, Some("10.20.1.1".parse().unwrap())));
-        let r = view("[::]:5335");
-        assert_eq!((r.port, r.addr), (5335, None));
-        assert_eq!(view("0.0.0.0:53").addr, None);
-    }
-
     async fn ensure(c: &FwClient, fw: &ProfileFirewall, dst: &str, ttl: u32) -> FwOutcome {
         let dev = DeviceKey::Addr("192.168.1.10".parse().unwrap());
         let addrs = [FwAddr {

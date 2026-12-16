@@ -62,7 +62,7 @@ impl Desired {
         let mut seen = BTreeSet::new();
         let mut redirect = Vec::with_capacity(r.redirect.len());
         for rd in &r.redirect {
-            if rd.port == 0 || rd.ipv6_listener.is_some_and(|l| l.port == 0) {
+            if rd.port == 0 {
                 return Err("redirect: port 0".into());
             }
             let mut names = BTreeSet::new();
@@ -81,9 +81,7 @@ impl Desired {
             redirect.push(RedirectCheck {
                 interfaces: names.into_iter().collect(),
                 port: rd.port,
-                addr: rd.addr,
                 ipv6: rd.ipv6,
-                ipv6_listener: rd.ipv6_listener.filter(|_| rd.ipv6),
             });
         }
         Ok(Self {

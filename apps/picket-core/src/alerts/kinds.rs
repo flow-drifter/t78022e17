@@ -605,7 +605,7 @@ pub const KINDS: &[KindDef] = &[
         O,
         H,
         "Port-53 redirect unverified",
-        "An edge can't verify that every TCP and UDP port-53 flow is redirected to its DNS listener: its port, at the address it is bound to or, for a listener bound to all addresses, one of the gateway's own, so some queries on monitor and off networks may be unfiltered.",
+        "An edge can't verify that every TCP and UDP port-53 flow is redirected to its DNS port at one of the gateway's own addresses, so some queries on monitor and off networks may be unfiltered.",
         Waits(delayed::EDGE_REDIRECT_MISSING),
         edge("redirect_missing"),
         NotRaised,
