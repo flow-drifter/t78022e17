@@ -144,7 +144,7 @@ describe("creating a profile", () => {
     core();
     renderApp("/new/profile?from=kids");
     expect(await screen.findByText(/Started as a copy of/, undefined, T)).toHaveTextContent("Kids");
-    expect(screen.getByLabelText("Name")).toHaveValue("Kids copy");
+    expect(await screen.findByLabelText("Name", undefined, T)).toHaveValue("Kids copy");
     expect(screen.getByLabelText("Id")).toHaveValue("kids-copy");
     const blocks = screen.getByRole("group", { name: "Block bundles" });
     expect(within(blocks).getByRole("link", { name: "block-common" })).toBeInTheDocument();

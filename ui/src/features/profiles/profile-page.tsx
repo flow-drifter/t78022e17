@@ -226,11 +226,18 @@ export function ProfilePage() {
   );
 }
 
-function NewProfileForm({ initial, initialOverrides }: Readonly<{ initial?: Partial<ProfileDef>; initialOverrides?: string[] }>) {
+type NewProfile = Readonly<{ initial?: Partial<ProfileDef>; initialOverrides?: string[] }>;
+
+/** The form of a new profile, once the others are read: it starts with a colour none of them has. */
+function NewProfileForm(start: NewProfile) {
+  const profiles = useEntities("profiles");
+  return profiles.isPending ? <LoadingState rows={6} /> : <NewProfileEditor {...start} others={profiles.data ?? []} />;
+}
+
+function NewProfileEditor({ initial, initialOverrides, others }: NewProfile & Readonly<{ others: ProfileDef[] }>) {
   const navigate = useNavigate();
   // Chosen once: a profile made elsewhere meanwhile does not change the form under the reader.
-  const others = useEntities("profiles").data;
-  const [colour] = React.useState(() => nextColour(others ?? []));
+  const [colour] = React.useState(() => nextColour(others));
   const start = React.useMemo(() => ({ ...initial, colour }), [initial, colour]);
   const api = useProfileForm({ initial: start, initialOverrides, onSaved: (id) => void navigate({ to: "/profiles/$profileId", params: { profileId: id } }) });
   return (
@@ -255,7 +262,6 @@ const STARTER: Partial<ProfileDef> = { allow: ["allow-common"], block: ["block-c
 
 export function NewProfilePage() {
   const search: NewProfileSearch = useSearch({ strict: false });
-  const profiles = useEntities("profiles");
   // The copy is drawn from one read of core's view of the original, made for this page: what it
   // runs with and what it sets here together (#71), never an older read of the profile, nor a
   // view read for another page. A read that fails offers Retry and no form.
@@ -278,7 +284,7 @@ export function NewProfilePage() {
         description="Choose how this profile handles DNS. Assign it in Networks through a UniFi network, client group or device tag."
       />
       {search.from ? (
-        <QueryView query={{ data: profiles.isPending ? undefined : (source ?? (copy.error ? undefined : copy.data)), isPending: copy.isPending || profiles.isPending, error: source ? null : copy.error, refetch: copy.refetch }} what="The profile to copy" rows={6}>
+        <QueryView query={{ data: source ?? (copy.error ? undefined : copy.data), isPending: copy.isPending, error: source ? null : copy.error, refetch: copy.refetch }} what="The profile to copy" rows={6}>
           {(view) => {
             const profile = view.effective as ProfileDef;
             return (
@@ -291,8 +297,6 @@ export function NewProfilePage() {
             );
           }}
         </QueryView>
-      ) : profiles.isPending ? (
-        <LoadingState rows={6} />
       ) : (
         <NewProfileForm initial={STARTER} />
       )}

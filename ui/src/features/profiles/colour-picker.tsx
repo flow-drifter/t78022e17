@@ -28,11 +28,18 @@ export function ColourPicker({ value, onChange, control }: Readonly<{ value: Pro
               title={PROFILE_COLOUR[c].label}
               data-profile-colour={c}
               data-swatch
-              // A choice with the mouse closes the palette; the arrow keys move through it and leave it open.
-              onClick={(e) => e.detail > 0 && setOpen(false)}
-              className="flex size-8 cursor-pointer items-center justify-center rounded-md has-focus-visible:ring-[3px] has-focus-visible:ring-ring"
+              className="relative flex size-8 items-center justify-center rounded-md has-focus-visible:ring-[3px] has-focus-visible:ring-ring"
             >
-              <input type="radio" name={`${control.id}-colour`} aria-label={PROFILE_COLOUR[c].label} checked={c === value} onChange={() => onChange(c)} className="sr-only" />
+              <input
+                type="radio"
+                name={`${control.id}-colour`}
+                aria-label={PROFILE_COLOUR[c].label}
+                checked={c === value}
+                onChange={() => onChange(c)}
+                // A choice with the mouse closes the palette; the arrow keys move through it and leave it open.
+                onClick={(e) => e.detail > 0 && setOpen(false)}
+                className="absolute inset-0 cursor-pointer opacity-0"
+              />
               {c === value && <CheckIcon className="size-4" aria-hidden />}
             </label>
           ))}
