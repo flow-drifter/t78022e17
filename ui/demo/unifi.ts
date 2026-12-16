@@ -112,6 +112,8 @@ export function seedUniFi(devices: SeenDevice[], now: number, consoleIcon?: stri
       active: false, profiles: [], allowed: [], wired: true, uplink: { switch_mac: mac(50), port: 2 }, last_seen: seen - 11520, effective: [] },
   );
   return {
+    // Office's controller was removed: core still knows its gateway.
+    gateways: { [home]: stationId(1), [cabin]: stationId(50), [office]: stationId(60) } as Record<string, string>,
     controllers, networks, bindings, stations, revision: 42,
     suspended: new Set<string>(), writes: [] as WriteView[], contexts: new Map<string, DeviceContext>(), alerts: new Map<number, DeviceContext>(),
   };
@@ -336,7 +338,7 @@ const listed = (s: DemoState) => s.unifi.stations.filter(d => s.unifi.controller
 export const deviceIdOf = (s: DemoState, mac: unknown): string | null => listed(s).find(d => d.mac === mac)?.id ?? null;
 
 /** The controller's ID of an edge's gateway, kept when its controller is removed; null until one was connected. */
-export const gatewayOf = (s: DemoState, edge: string | undefined): string | null => s.unifi.stations.find(d => isDevice(d) && d.is_gateway && d.edge === edge)?.id ?? null;
+export const gatewayOf = (s: DemoState, edge: string | undefined): string | null => s.unifi.gateways[edge ?? ""] ?? null;
 
 /** The MAC of the client or device with this ID; null when no controller lists it. */
 export const deviceMacOf = (s: DemoState, id: string | null): string | null => listed(s).find(d => d.id === id)?.mac ?? null;
@@ -379,11 +381,12 @@ function configureController(s: DemoState, method: string, edge: string, body: u
   }
   u.controllers[edge] = { ...c, edge, generation, refresh_s: c.refresh_s ?? 300, max_age_s: c.max_age_s ?? 86400,
     api_key_set: true, updated_at: iso(now) };
-  // The first read of a new edge's controller lists its gateway.
-  if (!gatewayOf(s, edge)) {
+  // The first read of an edge's controller lists its gateway.
+  if (!u.stations.some(d => d.edge === edge)) {
     const n = 64 + u.stations.length;
+    const id = u.gateways[edge] ??= stationId(n);
     u.stations.push({
-      edge, generation, id: stationId(n), mac: mac(n), name: `${sites[edge]?.name ?? "New"} gateway`, model: "Gateway", is_gateway: true,
+      edge, generation, id, mac: mac(n), name: `${sites[edge]?.name ?? "New"} gateway`, model: "Gateway", is_gateway: true,
       adoption: "adopted", connected: true, ips: [], last_seen: Math.floor(now / 1000), profiles: ["default"], allowed: [], effective: [],
     });
   }

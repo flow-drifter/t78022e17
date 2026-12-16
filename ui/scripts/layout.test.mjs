@@ -157,12 +157,13 @@ test("registered pages and their linked tabs share the desktop shell gutters and
   await open(page, "/queries");
   const record = new URL(await page.locator('main a[href*="record="]').first().getAttribute("href"), baseURL).searchParams.get("record");
   assert.ok(record);
+  const unfinished = await (await page.request.post("/api/ui/v1/edges", { data: { name: "Garage", key: "SHA256:" + "A".repeat(43) } })).json();
   const detailPages = {
     "/alerts/$alertId": "/alerts/102",
     "/bundles/$bundleId": "/bundles/block-common",
     "/client-devices/$id": "/client-devices/5d1c7a40-3b8e-4f26-9a71-6e0b52c4d914",
     "/devices/$id": "/devices/5d1c7a40-3b8e-4f26-9a71-6e0b52c4d918",
-    "/new/edge/$edgeId": "/new/edge/e-office",
+    "/new/edge/$edgeId": "/new/edge/" + unfinished.id,
     "/feed-providers/$providerId": "/feed-providers/hagezi",
     "/feeds/$feedId": "/feeds/manual-block",
     "/forward-zones/$zoneId": "/forward-zones/home-lan",
@@ -233,6 +234,7 @@ test("registered pages and their linked tabs share the desktop shell gutters and
     return [frame.left - bounds.left, bounds.right - frame.right, frame.top - bounds.top, bounds.bottom - frame.bottom];
   });
   assert.deepEqual(gaps, [1, 1, 1, 1], "headerless table meets the four panel borders");
+  await page.request.delete("/api/ui/v1/edges/" + unfinished.id);
   await page.close();
 });
 
