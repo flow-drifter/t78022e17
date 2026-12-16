@@ -43,14 +43,17 @@ export function useInventoryScope() {
   return useScope();
 }
 
+/** Why Picket's changes to a controller are off: no recent complete read of it. */
+export const NOT_READY = "Changes are off until Picket has a recent read of this controller.";
+
 export function InventoryHeader({ title, description }: { title: string; description: string }) {
   const { edge, change } = useScope();
   const status = useControllerStatus();
   const edges = status.data?.edges.filter((e) => !edge || edge === e.edge) ?? [];
-  const writable = edges.filter((e) => e.writes_enabled).length;
-  let delivery = "Read-only access";
-  if (writable === edges.length) delivery = "Controller writes enabled";
-  else if (writable > 0) delivery = "Controller writes enabled on some edges";
+  const ready = edges.filter((e) => e.ready).length;
+  let delivery = "Waiting for a controller read";
+  if (ready === edges.length) delivery = "Ready";
+  else if (ready > 0) delivery = "Ready on some edges";
   return (
     <>
       <PageHeader title={title} description={description} actions={

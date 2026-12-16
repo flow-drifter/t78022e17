@@ -7,7 +7,7 @@
 //!
 //! | List | Endpoint | Missing (404) |
 //! |---|---|---|
-//! | sites and the key's role | `api/self/sites` | read fails |
+//! | sites, and whether the key can only read (refused) | `api/self/sites` | read fails |
 //! | version | `api/s/<site>/stat/sysinfo` | left out |
 //! | networks | `api/s/<site>/rest/networkconf` | read fails |
 //! | active clients | `api/s/<site>/stat/sta` | read fails |
@@ -38,7 +38,7 @@ use picket_api::time::Timestamp;
 use picket_api::unifi::{
     Adoption, Artwork, Capabilities, ClientInfo, ControllerConfig, ControllerError, DeviceInfo, Group,
     Inventory, MAX_ADDRESSES, MAX_GROUP_MEMBERS, MAX_SITE_CLIENTS, MAX_SITE_DEVICES, MAX_SITE_GROUPS,
-    MAX_SITE_NETWORKS, MAX_SUBNETS, MAX_TEXT, MULTI_SITE, Network, Role, SiteInventory, Uplink, is_mac,
+    MAX_SITE_NETWORKS, MAX_SUBNETS, MAX_TEXT, MULTI_SITE, Network, SiteInventory, Uplink, is_mac,
     is_object_id,
 };
 
@@ -140,15 +140,6 @@ fn subnet(s: &str) -> Option<String> {
     let a: IpAddr = a.parse().ok()?;
     let l: u8 = l.parse().ok()?;
     (l <= if a.is_ipv4() { 32 } else { 128 }).then(|| format!("{a}/{l}"))
-}
-
-/// The key's role on a site.
-pub fn role(s: Option<&str>) -> Role {
-    match s {
-        Some("admin") => Role::Admin,
-        Some("readonly") => Role::ReadOnly,
-        _ => Role::Unknown,
-    }
 }
 
 /// The gateway types: USG, UDM/UCG family, UXG.
@@ -596,7 +587,13 @@ async fn read_sites(client: &ControllerClient, inv: &mut Inventory) -> Result<()
             "a site id or name this release can't use",
         ));
     }
-    let role = role(site.role.as_deref());
+    // Picket keeps its redirects, groups and tags in UniFi: such a key is as good as refused.
+    if site.role.as_deref() == Some("readonly") {
+        return Err(ControllerError::new(
+            code::FORBIDDEN,
+            "the API key can only read; Picket needs an admin's key",
+        ));
+    }
     let name = site.name.clone();
     let p = legacy(&name, "stat/sysinfo");
     if let Ok(s) = legacy_list::<WSysinfo>(client, &p, MAX_META_BYTES).await {
@@ -641,7 +638,6 @@ async fn read_sites(client: &ControllerClient, inv: &mut Inventory) -> Result<()
         adoption,
         port_history: false,
         nat: nat_cap,
-        role,
     };
     Ok(())
 }

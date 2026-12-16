@@ -6,6 +6,7 @@ import type { Alert } from "@/api/types";
 import { detailsOf, text } from "@/features/alerts/kinds";
 import { ProfilePill } from "./listing";
 import { ControllerWrite } from "./memberships";
+import { NOT_READY } from "./shared";
 
 export function LeftBehindMemberships({ alert }: Readonly<{ alert: Alert }>) {
   const details = detailsOf(alert);
@@ -15,7 +16,7 @@ export function LeftBehindMemberships({ alert }: Readonly<{ alert: Alert }>) {
   const groups = (Array.isArray(details.groups) ? details.groups : []) as { id: string; name: string; profile: string | null }[];
   const status = useControllerStatus();
   const unifi = useEdgeUnifi(edge);
-  const writable = !!unifi?.writes_enabled && !status.error;
+  const ready = !!unifi?.ready && !status.error;
   return (
     <div className="space-y-2">
       <p>Client groups that list <SafeText mono>{mac}</SafeText>:</p>
@@ -28,14 +29,14 @@ export function LeftBehindMemberships({ alert }: Readonly<{ alert: Alert }>) {
             </span>
             <ControllerWrite
               label="Remove from group"
-              disabled={!writable}
+              disabled={!ready}
               preview={<p>Remove client <SafeText mono>{mac}</SafeText> from <SafeText>{g.name || g.id}</SafeText>. Its other groups stay unchanged.</p>}
               body={{ generation, edge, op: { remove_member: { mac, group: g.id } } }}
             />
           </li>
         ))}
       </ul>
-      {!writable && <p className="text-small">Read only. Controller write permission has not been verified.</p>}
+      {!ready && <p className="text-small">{NOT_READY}</p>}
     </div>
   );
 }

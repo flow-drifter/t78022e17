@@ -371,13 +371,7 @@ function DeleteEdgeConfirm({ edge, open, onOpenChange, listeners, assigned, onCo
       open={open}
       onOpenChange={onOpenChange}
       title={`Delete the edge ${edge.name || (edge.id ?? "")}?`}
-      effect={[
-        "Core forgets its key, so the machine can no longer connect or receive changes. Core removes it from every assigned listener.",
-        "The running edge refuses DNS once its assignment expires. Check Networks for outstanding redirect cleanup before stopping the edge.",
-        edge.unifi?.networks?.some((p) => p.redirect === "manage")
-          ? "Managed redirects can still send DNS to this edge. Turn them off and verify removal in UniFi first."
-          : "",
-      ].filter(Boolean).join(" ")}
+      effect="Core forgets its key, so the machine can no longer connect or receive changes. Core removes it from every assigned listener. The running edge refuses DNS once its assignment expires. Check Networks for outstanding redirect cleanup before stopping the edge."
       consumers={listeners.data ? { state: "known", items: assigned } : listeners.error ? { state: "unknown", why: "the listeners could not be read" } : { state: "loading" }}
       none="No listener runs on this edge."
       confirmLabel="Delete edge"
@@ -561,7 +555,7 @@ function EdgeSettingsForm({ edge, view, guard, onDeleted }: Readonly<{ edge: Edg
             <ConfirmImpact
               open={clearPolicies} onOpenChange={setClearPolicies}
               title="Clear all network policies for this edge?"
-              effect="Saving removes DNS redirection and destination settings. Picket will request cleanup of managed redirects. If the controller can’t be reached, check UniFi and remove leftover redirects before stopping the edge. UniFi blocks remain in place."
+              effect="Saving rejects IPv6 DNS on redirected networks and turns destination access off. UniFi blocks remain in place."
               consumers={{ state: "known", items: v.networks.map((p) => ({ kind: "Network", label: p.network })) }}
               none="No network policies." confirmLabel="Clear network policies" destructive
               onConfirm={() => { form.set("networks", []); setClearPolicies(false); }}
@@ -589,9 +583,9 @@ function EdgeSettingsForm({ edge, view, guard, onDeleted }: Readonly<{ edge: Edg
         >
           {connected && (
             <p className="text-small">
-              Manage DNS redirection and destination access per network in{" "}
+              Set DNS profiles, IPv6 DNS and destination access per network in{" "}
               <Link to="/networks" search={{ edge: id }} className="underline underline-offset-2">Networks</Link>.
-              Verify removal of managed redirects before stopping this edge.
+              Verify removal of DNS redirects before stopping this edge.
             </p>
           )}
           <p className="text-small text-muted-foreground">

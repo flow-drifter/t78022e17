@@ -157,18 +157,7 @@ pub struct ControllerConfig {
 // ---------------------------------------------------------------------------------------------
 // Inventory: edge → core (`POST /v1/unifi/inventory`)
 
-/// The role the controller grants the API key, read from the site list.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum Role {
-    Admin,
-    #[serde(rename = "readonly")]
-    ReadOnly,
-    #[default]
-    Unknown,
-}
-
-/// What this controller and key support, found at the read (not assumed from a version).
+/// What this controller supports, found at the read (not assumed from a version).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(default)]
 pub struct Capabilities {
@@ -182,19 +171,18 @@ pub struct Capabilities {
     pub port_history: bool,
     /// The NAT rule endpoint is readable.
     pub nat: bool,
-    /// The key's role on the site read: Picket writes only with an admin's.
-    pub role: Role,
 }
 
 /// Why a controller read or write failed.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(default)]
 pub struct ControllerError {
-    /// `unreachable`, `timeout`, `tls_untrusted`, `unauthorized` (401), `forbidden` (403),
+    /// `unreachable`, `timeout`, `tls_untrusted`, `unauthorized` (401), `forbidden` (403, or a
+    /// key that can only read),
     /// `not_found`, `incompatible` (an endpoint answered something this release can't read),
     /// `truncated` (a list over its bound), `no_secret` (the API key isn't available),
     /// `multi_site_unsupported` (the controller lists more than one site),
-    /// `not_granted`, `read_only`, `invalid`, `mismatch` (a write's read-back differs),
+    /// `not_granted`, `invalid`, `mismatch` (a write's read-back differs),
     /// `client_known` (a write for a client without a record found one),
     /// `http_<status>`.
     pub code: String,
@@ -1832,6 +1820,5 @@ mod tests {
         let site = i.site.as_ref().unwrap();
         assert_eq!(site.networks[0].vlan, Some(10));
         assert_eq!(site.devices[0].adoption, Adoption::Adopted);
-        assert_eq!(i.capabilities.role, Role::Unknown);
     }
 }

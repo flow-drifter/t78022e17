@@ -61,9 +61,11 @@ pub fn simulate(t: &mut Tuning) {
 }
 
 /// A controller with one site, whose one network has `subnets`: an IPv4 one, then any IPv6 one,
-/// each the gateway's address and prefix ([`SUBNETS`] for the simulated LAN).
+/// each the gateway's address and prefix ([`SUBNETS`] for the simulated LAN). It is listed as a VPN
+/// network: one of those is never redirected, and a test edge has no firewall helper to check a
+/// redirect.
 pub async fn controller(subnets: &[&str]) -> Server {
-    let mut lan = json!({"_id": NETWORK, "name": "LAN", "purpose": "corporate", "enabled": true,
+    let mut lan = json!({"_id": NETWORK, "name": "LAN", "purpose": "remote-user-vpn", "enabled": true,
         "ip_subnet": subnets.first()});
     if let Some(v6) = subnets.get(1) {
         lan["ipv6_interface_type"] = "static".into();

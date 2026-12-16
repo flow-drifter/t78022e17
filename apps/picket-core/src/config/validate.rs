@@ -864,15 +864,6 @@ fn edge_rules(m: &Model, o: &mut Out) {
                 }
             }
         }
-        if s.unifi.controller.is_some() {
-            o.err(
-                e,
-                id,
-                Some("unifi.controller"),
-                "controller_managed",
-                "the controller is set with PUT unifi/controllers/{edge}; core gives it to that edge".into(),
-            );
-        }
         let c = &s.cache;
         check_edge_range(
             o,

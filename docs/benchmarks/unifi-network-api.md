@@ -44,6 +44,23 @@ disconnect entries came from `system-log/all`. These formats were checked
 against redacted responses. Wireless roaming, pagination limits and live
 moves still need verification on the intended firmware.
 
+## The rule Picket sends
+
+On UniFi OS 6.0.19 with Network 11.1.61, the NAT endpoint took the IPv4 DNAT rule Picket sends
+(`apps/picket-edge/src/controller/nat.rs`, `desired_body`) with 201 and returned it as a bare
+object. Reading it back added `_id` and `is_predefined` and changed nothing. An update kept the
+`_id`. Creating, updating and deleting each reached iptables 4 to 5 s later. The rules were in
+`UBIOS_PREROUTING_USER_HOOK`, one each for UDP and TCP on the network's bridge, without a comment or
+the rule's ID. A client's queries to the gateway and to an outside resolver reached the redirect's
+target over both. The admin's key had the role `admin` on the site.
+
+On that gateway nginx held TCP 443 on every address and dnsmasq held port 53. Ports 5335, 853 and
+9853 were free, and a client on the network could reach them.
+
+Not tested: IPv6, a guest or isolated network, and whether real devices stay connected while a rule
+is applied. The client was a virtual one on the gateway, and UniFi detached it when it applied the
+rule.
+
 ## Packet-flow observations
 
 A temporary responder received TCP and UDP queries for both the gateway and
@@ -83,9 +100,6 @@ and the histories used for attribution. Verify historical coverage separately
 from current inventory. Missing history leaves a gap in location evidence.
 Missing policy-critical inventory prevents activation of a new snapshot.
 
-Leave writes disabled during discovery. Enable only operations the controller
-allows and the administrator has requested. Membership and alias writes require
-the corresponding client or device permissions. Redirect provisioning also
-requires site NAT management. Read-only operation must leave controller state
-unchanged. Treat missing endpoints, denied operations and incomplete lists as
+Membership and alias writes require the corresponding client or device permissions.
+Redirect provisioning also requires site NAT management. Treat missing endpoints, denied operations and incomplete lists as
 distinct outcomes. Never probe write support by changing a production object.

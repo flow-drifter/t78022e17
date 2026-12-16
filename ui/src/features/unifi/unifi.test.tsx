@@ -31,15 +31,15 @@ const controller = () => ({
   generation: "current", edge: scope.edge, url: "https://console.example", api_key_secret: "key", api_key_set: true,
   updated_at: seen, refresh_s: 300, max_age_s: 86400,
 });
-function inventory(writes: boolean, extra: Route[] = [], waiting: AssignmentWaiting | null = null) {
+function inventory(ready: boolean, extra: Route[] = [], waiting: AssignmentWaiting | null = null) {
   const read = { edge: scope.edge, complete: true, observed_at: seen, read_id: "sample", received_at: seen, started_at: seen,
-    capabilities: { groups: true, tags: true, port_history: true, nat: true, role: writes ? "admin" : "readonly" } };
+    capabilities: { groups: true, tags: true, port_history: true, nat: true } };
   return mockApi([
     ...extra,
     { path: "/edges", body: { items: [north], next_cursor: null } },
     { path: "/unifi/status", body: {
       edges: [{
-        ...scope, name: "North", controller: controller(), last_read: read, last_complete_read: read, writes_enabled: writes,
+        ...scope, name: "North", controller: controller(), last_read: read, last_complete_read: read, ready,
         site: { id: "site-a", name: "default", desc: "Campus", read_id: "sample", observed_at: seen, freshness: "fresh" },
         assignment: "r2", applied: "r1", lease_observed_at: seen, lease_expires_at: "2026-03-11T12:00:00Z", state: "pending", waiting,
       }],
@@ -54,7 +54,7 @@ function inventory(writes: boolean, extra: Route[] = [], waiting: AssignmentWait
 const saves = (calls: Call[]) => calls.filter((c) => c.method === "POST" && c.path === "/unifi/bindings");
 
 describe("UniFi assignments", () => {
-  it("keeps reads scoped to the selected edge and shows controller permissions separately from activation", async () => {
+  it("keeps reads scoped to the selected edge and shows whether changes are possible separately from activation", async () => {
     const user = userEvent.setup();
     const { calls } = inventory(false);
     renderApp("/client-devices?edge=north");
@@ -139,7 +139,7 @@ describe("UniFi assignments", () => {
     const failed = { edge: scope.edge, complete: false, observed_at: seen, read_id: "failed", received_at: seen, started_at: seen,
       capabilities: {}, error: { code: "timeout", detail: "The controller did not answer" } };
     inventory(false, [{ path: "/unifi/status", body: { edges: [{
-      ...scope, name: "North", controller: controller(), last_read: failed, last_complete_read: null, writes_enabled: false,
+      ...scope, name: "North", controller: controller(), last_read: failed, last_complete_read: null, ready: false,
       site: { id: "site-a", name: "default", desc: "Campus", read_id: "sample", observed_at: seen, freshness: "stale" },
       assignment: "r2", applied: "r1", lease_observed_at: seen, lease_expires_at: "2026-03-11T12:00:00Z", state: "pending",
     }] } }]);
@@ -469,12 +469,12 @@ describe("UniFi configuration", () => {
 
   it("explains that only single-site controllers are supported", async () => {
     const read = { edge: scope.edge, complete: false, observed_at: seen, read_id: "multi", received_at: seen, started_at: seen,
-      capabilities: { groups: false, tags: false, port_history: false, nat: false, role: "unknown", writes: false },
+      capabilities: { groups: false, tags: false, port_history: false, nat: false },
       error: { code: "multi_site_unsupported", detail: "the controller lists more than one site" } };
     mockApi([
       { path: "/edges", body: { items: [north], next_cursor: null } },
       { path: "/unifi/status", body: { edges: [{
-        ...scope, name: "North", controller: controller(), last_read: read, last_complete_read: null, writes_enabled: false,
+        ...scope, name: "North", controller: controller(), last_read: read, last_complete_read: null, ready: false,
         site: { freshness: "missing" }, state: "missing",
       }] } },
     ]);
@@ -484,11 +484,17 @@ describe("UniFi configuration", () => {
 
   it("asks for a new key when the key can only read, and warns before the connection is replaced", async () => {
     const user = userEvent.setup();
-    inventory(false);
+    const refused = { edge: scope.edge, complete: false, observed_at: seen, read_id: "refused", received_at: seen, started_at: seen,
+      capabilities: {}, error: { code: "forbidden", detail: "the API key can only read" } };
+    inventory(false, [{ path: "/unifi/status", body: { edges: [{
+      ...scope, name: "North", controller: controller(), last_read: refused, last_complete_read: null, ready: false,
+      site: { freshness: "missing" }, state: "missing",
+    }] } }]);
     renderApp("/edges/north?tab=unifi");
-    expect(await screen.findByText(/This API key can only read/, undefined, T)).toBeVisible();
+    expect(await screen.findByText(/the API key can only read/, undefined, T)).toBeVisible();
+    expect(screen.getByText(/Replace the API key with a new one of a UniFi admin/)).toBeVisible();
     await user.type(await screen.findByLabelText(/^Console URL/, undefined, T), "/x");
-    expect(screen.getByText(/Managed redirects can keep sending DNS/)).toBeVisible();
+    expect(screen.getByText(/Redirects can keep sending DNS/)).toBeVisible();
   });
 
   it("warns and requires explicit confirmation before replacing a controller", async () => {
@@ -633,10 +639,10 @@ describe("Site-specific device details", () => {
 
 describe("Network policies", () => {
   const path = "/unifi/network-policies";
-  const policy = { network: network.id, redirect: "check", ipv6: "redirect", destination: "enforce" };
+  const policy = { network: network.id, ipv6: "redirect", destination: "enforce" };
   const view = {
-    ...scope, generation: "current", network: network.id, name: network.name, editable: true, off_only: false, can_manage: true, status_at: seen, policy,
-    status: { ...policy, families: [
+    ...scope, generation: "current", network: network.id, name: network.name, editable: true, off_only: false, redirect: true, status_at: seen, policy,
+    status: { ...policy, redirect: true, families: [
       { family: "ipv4", dns: "redirect", destination: "active", target: "192.0.2.1:5340" },
       { family: "ipv6", dns: "missing", dns_reason: "No IPv6 rule", destination: "unavailable", destination_reason: "Helper failed" },
     ] },
@@ -654,9 +660,9 @@ describe("Network policies", () => {
     expect(editor.getByText(/Last destination check · active/)).toBeVisible();
   });
 
-  it("shows incomplete coverage even after controller acceptance and prevents managing rules with read-only keys", async () => {
+  it("shows incomplete coverage even after controller acceptance", async () => {
     const user = userEvent.setup();
-    const { calls } = inventory(false, [{ path, body: [{ ...view, can_manage: false }] }]);
+    const { calls } = inventory(false, [{ path, body: [{ ...view }] }]);
     renderApp("/networks?edge=north");
     await user.click(await screen.findByRole("button", { name: network.name }, T));
     const editor = within(await screen.findByRole("region", { name: network.name }));
@@ -664,8 +670,7 @@ describe("Network policies", () => {
     expect(editor.getByText("Helper failed")).toBeVisible();
     expect(editor.getByText(/Controller · accepted/)).toBeVisible();
     expect(editor.getByText("192.0.2.1:5340")).toBeVisible();
-    await user.click(editor.getByRole("combobox", { name: "DNS redirection" }));
-    expect(await screen.findByRole("option", { name: "Manage" })).toHaveAttribute("aria-disabled", "true");
+    expect(editor.getByText(/This network has a DNS profile/)).toBeVisible();
     expect(calls.find((c) => c.path === path)?.query.get("edge")).toBe("north");
     expect(calls.every((c) => c.method === "GET")).toBe(true);
   });
@@ -674,7 +679,7 @@ describe("Network policies", () => {
     const user = userEvent.setup();
     const { calls } = inventory(true, [{ path, body: [{ ...view, suspended: "Confirmed under another controller", status: null }] }, { path, method: "PUT", body: view }]);
     renderApp("/networks");
-    expect(await screen.findByText("Suspended · Check · Enforce", {}, T)).toBeVisible();
+    expect(await screen.findByText("Suspended · IPv6 DNS Redirect · Enforce", {}, T)).toBeVisible();
     await user.click(screen.getByRole("button", { name: network.name }));
     const editor = within(await screen.findByRole("region", { name: network.name }));
     expect(editor.getByText("Network policy suspended")).toBeVisible();
@@ -692,18 +697,17 @@ describe("Network policies", () => {
     renderApp("/networks");
     await user.click(await screen.findByRole("button", { name: network.name }, T));
     const editor = within(await screen.findByRole("region", { name: network.name }));
-    for (const [name, option] of [["DNS redirection", "Manage"], ["IPv6 DNS", "Reject"], ["Destination access", "Monitor"]] as const) {
+    for (const [name, option] of [["IPv6 DNS", "Reject"], ["Destination access", "Monitor"]] as const) {
       await user.click(await editor.findByRole("combobox", { name }));
       await user.click(await screen.findByRole("option", { name: option }));
     }
     await user.click(editor.getByRole("button", { name: "Review network policy" }));
     const review = within(await screen.findByRole("alertdialog"));
     expect(review.getByText(/Existing UniFi blocks still apply/)).toBeVisible();
-    expect(review.getByText(/Stopping the edge/)).toBeVisible();
     expect(calls.some((c) => c.method === "PUT")).toBe(false);
     await user.click(review.getByRole("button", { name: "Apply policy" }));
     await waitFor(() => expect(calls.find((c) => c.method === "PUT" && c.path === path)?.body).toEqual({
-      ...scope, generation: "current", policy: { network: network.id, redirect: "manage", ipv6: "reject", destination: "monitor" },
+      ...scope, generation: "current", policy: { network: network.id, ipv6: "reject", destination: "monitor" },
     }));
   });
 
@@ -735,19 +739,30 @@ describe("Network policies", () => {
 
   it("offers only removal for a disabled network with a saved policy", async () => {
     const user = userEvent.setup();
-    inventory(true, [{ path, body: [{ ...view, off_only: true, can_manage: false, reason: "Network disabled" }] }]);
+    inventory(true, [{ path, body: [{ ...view, off_only: true, reason: "Network disabled" }] }]);
     renderApp("/networks?edge=north");
     await user.click(await screen.findByRole("button", { name: network.name }, T));
     const editor = within(await screen.findByRole("region", { name: network.name }));
     expect(await editor.findByRole("button", { name: "Turn off policy" })).toBeEnabled();
     expect(editor.queryByRole("combobox", { name: "Destination access" })).toBeNull();
-    expect(editor.queryByRole("combobox", { name: "DNS redirection" })).toBeNull();
+    expect(editor.queryByRole("combobox", { name: "IPv6 DNS" })).toBeNull();
+  });
+
+  it("leaves port 53 of a network without a profile to UniFi, with no IPv6 choice", async () => {
+    const user = userEvent.setup();
+    inventory(true, [{ path, body: [{ ...view, redirect: false, status: null, nat: [] }] }]);
+    renderApp("/networks?edge=north");
+    await user.click(await screen.findByRole("button", { name: network.name }, T));
+    const editor = within(await screen.findByRole("region", { name: network.name }));
+    expect(await editor.findByText(/no DNS profile, so Picket leaves its port 53 to UniFi/)).toBeVisible();
+    expect(editor.getByRole("combobox", { name: "Destination access" })).toBeEnabled();
+    expect(editor.queryByRole("combobox", { name: "IPv6 DNS" })).toBeNull();
   });
 
   it("offers only removal for a saved policy missing from the latest read", async () => {
     const user = userEvent.setup();
-    const missing = { ...view, name: null, can_manage: false, status: null, nat: [] };
-    const off = { network: network.id, redirect: "off", ipv6: "reject", destination: "off" };
+    const missing = { ...view, name: null, status: null, nat: [] };
+    const off = { network: network.id, ipv6: "reject", destination: "off" };
     const { calls } = inventory(true, [{ path, body: [missing] }, { path, method: "PUT", body: { ...missing, policy: off } },
       { path: "/unifi/networks", body: [] }]);
     renderApp("/networks");

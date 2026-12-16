@@ -21,7 +21,7 @@
 //! - **Writes** ([`mod@write`]) are made once each, in manifest order, and reported in
 //!   `applied.controller_writes` until the manifest drops them. A write asked under another
 //!   controller generation than the config in force waits (core's manifest can run ahead of the
-//!   config); one needing a capability or role the last complete read didn't find fails without
+//!   config); one needing a capability the last complete read didn't find fails without
 //!   a request. Core's grant is confirmed afresh right before each write request ([`may_write`]).
 //!   A write is marked as started in
 //!   `state.json` before its request goes out: one the edge stopped during is reported
@@ -37,7 +37,7 @@
 //!   `applied.controller_nat`, each rule Picket created to `applied.controller_nat_rules`. A
 //!   rule is removed only when core asks for it by marker, and only once proven Picket's.
 //! - **Conditions:** `unifi_controller`, keyed by the last read's error code, until a complete
-//!   read (`read_only` while the key's role permits no writes); `unifi_nat`, keyed by each NAT state that needs attention.
+//!   read; `unifi_nat`, keyed by each NAT state that needs attention.
 
 pub mod client;
 pub mod hints;
@@ -63,7 +63,7 @@ use picket_api::session::condition_kind::{UNIFI_CONTROLLER, UNIFI_NAT};
 use picket_api::time::Timestamp;
 use picket_api::unifi::{
     ControllerAuthority, ControllerConfig, ControllerError, ControllerWrite, Inventory,
-    MAX_CONTROLLER_WRITES, MAX_INVENTORY_BYTES, RETRY_S, Role, WriteResult, WriteState,
+    MAX_CONTROLLER_WRITES, MAX_INVENTORY_BYTES, RETRY_S, WriteResult, WriteState,
 };
 use picket_api::unifi::{Topology, TopologyAck};
 use picket_api::unifi_nat::{NatIntent, NatResult, NatRule, NatState, RuleState};
@@ -647,7 +647,7 @@ impl Worker {
         let (Some(client), Some((cfg, _))) = (self.client.clone(), self.built.clone()) else {
             return;
         };
-        // The role and the site's path name come from a complete read (one is due on start).
+        // The site's path name comes from a complete read (one is due on start).
         let Some(last) = self.last.clone() else {
             self.soon();
             self.nat_due = None;
@@ -657,7 +657,6 @@ impl Worker {
         };
         let ctx = nat::Context {
             site: last.site.as_ref().map(|s| s.name.clone()),
-            role: last.capabilities.role,
             generation: cfg.generation.clone(),
             now: jiff::Timestamp::now().as_second(),
         };
@@ -709,9 +708,8 @@ impl Worker {
                 NatState::Failed => "failed",
                 NatState::Accepted => "unverified",
                 NatState::Missing => "missing",
-                NatState::ReadOnly => "read_only",
                 NatState::Unsupported => "unsupported",
-                NatState::Verified | NatState::Present | NatState::NoTarget => continue,
+                NatState::Verified | NatState::NoTarget => continue,
             };
             by.entry(key).or_default().push(k.as_str());
         }
@@ -780,7 +778,7 @@ impl Worker {
             return;
         };
         let mut wrote = false;
-        // The role and capabilities as a recent complete read of this controller found them.
+        // The site and capabilities as a recent complete read of this controller found them.
         let every = Duration::from_secs(u64::from(cfg.refresh_s)).max(self.t.min_refresh);
         let recent = self.last_at.is_some_and(|at| at.elapsed() < every * 3);
         for w in req.writes.iter().take(MAX_CONTROLLER_WRITES) {
@@ -798,23 +796,19 @@ impl Worker {
             if !granted(&cfg, req.authority.as_ref()) {
                 continue;
             }
-            // Gates first, with nothing sent: the write itself, then the key's role.
+            // Gates first, with nothing sent: the write itself, then what the controller can do.
             let gate = if let Err(e) = write::check(w) {
                 Some(e)
             } else {
                 match &self.last {
-                    // Wait for a complete read to learn the role (one is due on start).
+                    // Wait for a complete read (one is due on start).
                     None => {
                         self.soon();
                         return;
                     }
-                    // Reads have been failing for a while: the role it found may be gone. Wait
+                    // Reads have been failing for a while: what it found may be gone. Wait
                     // for the retries already due to succeed.
                     Some(_) if !recent => return,
-                    Some(l) if l.capabilities.role != Role::Admin => Some(ControllerError::new(
-                        code::READ_ONLY,
-                        "the API key's role doesn't permit writes",
-                    )),
                     Some(l) if !write::supported(&w.op, &l.capabilities) => Some(ControllerError::new(
                         code::UNSUPPORTED,
                         "the controller has no client groups or device tags for this write",
@@ -998,14 +992,7 @@ impl Worker {
         if !inv.complete {
             batches.clear();
         }
-        // A key that can only read keeps the profiles working, but Picket can't do its part.
-        let read_only = (inv.complete && inv.capabilities.role != Role::Admin).then(|| {
-            ControllerError::new(
-                code::READ_ONLY,
-                "the API key's role doesn't permit writes; Picket needs an admin's key",
-            )
-        });
-        self.set_condition(inv.error.as_ref().or(read_only.as_ref()));
+        self.set_condition(inv.error.as_ref());
         if inv.complete {
             self.remember_devices(&inv);
             self.reverify(&inv).await;

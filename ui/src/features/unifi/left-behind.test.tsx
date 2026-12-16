@@ -18,13 +18,13 @@ const alert: Alert = {
 };
 const op = { remove_member: { mac, group: "group-b" } };
 
-function open(writes: boolean, more: Route[] = []) {
+function open(ready: boolean, more: Route[] = []) {
   const read = { edge: "north", complete: true, observed_at: seen, read_id: "sample", received_at: seen, started_at: seen,
-    capabilities: { groups: true, tags: true, port_history: true, nat: true, role: writes ? "admin" : "readonly" } };
+    capabilities: { groups: true, tags: true, port_history: true, nat: true } };
   const api = mockApi([
     { path: "/alerts/7", body: { alert, history: [], history_dropped: 0, device_context: null } },
     { path: "/unifi/status", body: { edges: [{
-      edge: "north", name: "North", last_read: read, last_complete_read: read, writes_enabled: writes, state: "active",
+      edge: "north", name: "North", last_read: read, last_complete_read: read, ready, state: "active",
       controller: { generation: "current", edge: "north", url: "https://console.example", api_key_secret: "key", api_key_set: true, updated_at: seen, refresh_s: 300, max_age_s: 86400 },
     }] } },
     ...more,
@@ -45,10 +45,10 @@ describe("a UniFi group member without a client record", () => {
     for (const a of screen.getAllByRole("link")) expect(decodeURIComponent(a.getAttribute("href") ?? "")).not.toContain(mac);
   });
 
-  it("offers no removal with a key that can only read", async () => {
+  it("offers no removal without a recent read of the controller", async () => {
     open(false);
     expect(await removal("Pupils")).toBeDisabled();
-    expect(await screen.findByText(/^Read only\./)).toBeVisible();
+    expect(await screen.findByText(/^Changes are off/)).toBeVisible();
   });
 
   it("removes one membership once confirmed, and can be tried again after it failed", async () => {

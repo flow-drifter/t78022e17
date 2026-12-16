@@ -9,9 +9,7 @@ use std::time::Duration;
 use http::Method;
 use serde_json::{Value, json};
 
-use picket_api::unifi::{
-    ControllerConfig, ControllerError, ControllerWrite, GroupKind, Role, WriteOp, WriteState,
-};
+use picket_api::unifi::{ControllerConfig, ControllerError, ControllerWrite, GroupKind, WriteOp, WriteState};
 use picket_edge::controller::client::{ControllerClient, code};
 use picket_edge::controller::{read, write};
 use picket_edge::service::{self, Options, Running, Tuning};
@@ -134,8 +132,6 @@ async fn reads_the_site_one_request_at_a_time() {
     assert_eq!(s.id, "s1");
     let caps = &inv.capabilities;
     assert!(caps.groups && !caps.tags && caps.adoption && !caps.port_history && !caps.nat);
-    assert_eq!(caps.role, Role::Admin);
-    assert_eq!(caps.role, Role::Admin);
     assert_eq!(s.networks[1].vlan, Some(20));
     assert_eq!(s.networks[1].subnets, ["192.168.20.1/24"]);
     let tablet = s.clients.iter().find(|c| c.mac == "aa:bb:cc:00:00:01").unwrap();
@@ -205,11 +201,11 @@ async fn the_nat_capability_is_read_from_the_controller() {
     );
 }
 
-/// A list that fails part-way leaves the read incomplete with the reason; a role short of admin
-/// allows no writes.
+/// A list that fails part-way leaves the read incomplete with the reason, and so does a key that
+/// can't do what Picket needs.
 #[tokio::test]
 async fn partial_reads_are_never_complete() {
-    let f = Fixture::start(vec![site("s1", "default", "readonly")], Duration::ZERO).await;
+    let f = Fixture::start(vec![site("s1", "default", "admin")], Duration::ZERO).await;
     let cfg = f.config();
     f.with(|s| s.fail.insert("/default/stat/device".into(), 500));
     let inv = read::read(&client(&cfg), &cfg, "r1".into()).await;
@@ -219,8 +215,11 @@ async fn partial_reads_are_never_complete() {
     f.with(|s| s.fail.clear());
     let inv = read::read(&client(&cfg), &cfg, "r2".into()).await;
     assert!(inv.complete);
-    assert_eq!(inv.capabilities.role, Role::ReadOnly);
-    assert_eq!(inv.capabilities.role, Role::ReadOnly);
+    // A key that can only read.
+    f.with(|s| s.sites[0].role = "readonly".into());
+    let inv = read::read(&client(&cfg), &cfg, "r3".into()).await;
+    assert!(!inv.complete && inv.site.is_none());
+    assert_eq!(inv.error.unwrap().code, code::FORBIDDEN);
     // A wrong key: unauthorized.
     let bad = ControllerClient::new(&cfg, "wrong").unwrap();
     let inv = read::read(&bad, &cfg, "r4".into()).await;
@@ -998,7 +997,7 @@ async fn an_integrated_edge_reads_writes_and_refreshes() {
     r.shutdown().await;
 }
 
-/// A read-only key: every write fails with nothing sent, and the edge says the key needs replacing.
+/// A read-only key is refused: nothing is sent to the controller, and the edge says why.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_read_only_key_never_writes_and_is_reported() {
     let core = MockCore::start().await;
@@ -1017,20 +1016,13 @@ async fn a_read_only_key_never_writes_and_is_reported() {
     core.changed(&m);
     let edge = Arc::clone(&r.edge);
     assert!(
-        wait_until(T, || {
-            let a = edge.state.get().applied.controller_writes.clone();
-            ["w1", "w2"].iter().all(|id| {
-                a.get(*id).is_some_and(|r| {
-                    r.state == WriteState::Failed && r.error.as_ref().unwrap().code == code::READ_ONLY
-                })
-            })
-        })
-        .await,
-        "{:?}",
-        edge.state.get().applied.controller_writes
+        wait_until(T, || edge
+            .conditions
+            .is_set("unifi_controller", Some(code::FORBIDDEN)))
+        .await
     );
+    assert!(edge.state.get().applied.controller_writes.is_empty());
     assert!(f.writes_seen().is_empty(), "{:?}", f.writes_seen());
-    assert!(edge.conditions.is_set("unifi_controller", Some(code::READ_ONLY)));
     r.shutdown().await;
 }
 
@@ -1951,7 +1943,7 @@ async fn a_release_only_reply_withdraws_the_grant() {
 
 mod nat_rules {
     use super::*;
-    use picket_api::unifi_nat::{Family, NatIntent, NatRule, NatState, RedirectMode, RuleState};
+    use picket_api::unifi_nat::{Family, NatIntent, NatRule, NatState, RuleState};
     use picket_edge::controller::nat;
 
     /// What `state.json` keeps, in memory, and how many more times writing is allowed (`None`:
@@ -2050,35 +2042,27 @@ mod nat_rules {
         }
     }
 
-    fn ctx(role: Role) -> nat::Context {
+    fn ctx() -> nat::Context {
         nat::Context {
             site: Some("default".to_owned()),
-            role,
             generation: "g1".into(),
             now: 1_800_000_000,
         }
     }
 
-    fn intent(
-        key: &str,
-        network: &str,
-        family: Family,
-        mode: RedirectMode,
-        target: Option<&str>,
-    ) -> NatIntent {
+    fn intent(key: &str, network: &str, family: Family, target: Option<&str>) -> NatIntent {
         NatIntent {
             key: key.into(),
             generation: "g1".into(),
             edge: "e1".into(),
             network: network.into(),
             family,
-            mode,
             target: target.map(|t| t.parse().unwrap()),
         }
     }
 
     fn managed(key: &str, target: &str) -> NatIntent {
-        intent(key, "s1n2", Family::Ipv4, RedirectMode::Manage, Some(target))
+        intent(key, "s1n2", Family::Ipv4, Some(target))
     }
 
     /// An administrator's rule: port 443 of the Default network to a server.
@@ -2156,14 +2140,8 @@ mod nat_rules {
         let c = client(&cfg);
         let mut sim = Sim::default();
         let v4 = managed("k4", "192.168.20.1:53");
-        let v6 = intent(
-            "k6",
-            "s1n2",
-            Family::Ipv6,
-            RedirectMode::Manage,
-            Some("[fd20::1]:53"),
-        );
-        let x = ctx(Role::Admin);
+        let v6 = intent("k6", "s1n2", Family::Ipv6, Some("[fd20::1]:53"));
+        let x = ctx();
 
         let out = sim.pass(&c, &x, &[v4.clone(), v6.clone()]).await;
         assert!(!out.retry);
@@ -2253,87 +2231,25 @@ mod nat_rules {
         assert_eq!(f.max_inflight.load(SeqCst), 1, "one request at a time");
     }
 
-    /// Check mode and a read-only key read and report but never write.
+    /// An administrator's own redirect is never adopted or changed, even one just as wanted.
     #[tokio::test]
-    async fn check_mode_and_read_only_keys_never_write() {
+    async fn an_administrators_redirect_is_a_conflict() {
         let theirs = json!({
             "_id": "theirs", "type": "DNAT", "enabled": true, "in_interface": "s1n1", "ip_version": "IPV4",
             "protocol": "tcp_udp", "ip_address": "192.168.1.1", "port": "53",
             "destination_filter": {"filter_type": "ADDRESS_AND_PORT", "address": "", "port": "53"},
             "source_filter": {"filter_type": "NONE"}, "description": "DNS to gateway"
         });
-        let f = with_nat(vec![admin_rule(), theirs.clone()]).await;
+        let f = with_nat(vec![theirs.clone()]).await;
         let cfg = f.config();
-        let c = client(&cfg);
         let mut sim = Sim::default();
-        let present = intent(
-            "a",
-            "s1n1",
-            Family::Ipv4,
-            RedirectMode::Check,
-            Some("192.168.1.1:53"),
-        );
-        let missing = intent(
-            "b",
-            "s1n2",
-            Family::Ipv4,
-            RedirectMode::Check,
-            Some("192.168.20.1:53"),
-        );
-        let wrong_port = intent(
-            "c",
-            "s1n1",
-            Family::Ipv4,
-            RedirectMode::Check,
-            Some("192.168.1.1:5353"),
-        );
-        let out = sim
-            .pass(&c, &ctx(Role::Admin), &[present, missing, wrong_port])
-            .await;
-        assert_eq!(out.results["a"].state, NatState::Present);
-        assert_eq!(out.results["a"].matched.as_deref(), Some("theirs"));
+        let same = intent("a", "s1n1", Family::Ipv4, Some("192.168.1.1:53"));
+        let out = sim.pass(&client(&cfg), &ctx(), &[same]).await;
+        assert_eq!(out.results["a"].state, NatState::Conflict);
+        assert_eq!(out.results["a"].conflicts, ["theirs"]);
         assert!(sim.core.is_empty(), "a match is never adopted");
-        assert_eq!(out.results["b"].state, NatState::Missing);
-        assert_eq!(out.results["c"].state, NatState::Conflict);
-        assert_eq!(out.results["c"].conflicts, ["theirs"]);
-
-        let m = managed("m", "192.168.20.1:53");
-        let out = sim.pass(&c, &ctx(Role::ReadOnly), std::slice::from_ref(&m)).await;
-        assert_eq!(out.results["m"].state, NatState::ReadOnly);
         assert!(f.writes_seen().is_empty(), "{:?}", f.writes_seen());
-        assert_eq!(sim.store.1.load(SeqCst), 0, "nothing to own");
-        assert_eq!(rules(&f), vec![admin_rule(), theirs]);
-    }
-
-    /// A read-only key's lifecycle: a rule Picket created while it could write stays as it is
-    /// when the key loses its role, its removal waits and says why, and nothing is written until
-    /// the role is back.
-    #[tokio::test]
-    async fn a_read_only_key_keeps_owned_rules_and_waits_to_remove_them() {
-        let f = with_nat(vec![]).await;
-        let cfg = f.config();
-        let c = client(&cfg);
-        let mut sim = Sim::default();
-        let i = managed("k", "192.168.20.1:53");
-        sim.pass(&c, &ctx(Role::Admin), std::slice::from_ref(&i)).await;
-        let writes = f.writes_seen().len();
-        let ro = ctx(Role::ReadOnly);
-        // Still right: verified without a write. A new target: read-only, nothing written.
-        let out = sim.pass(&c, &ro, std::slice::from_ref(&i)).await;
-        assert_eq!(out.results["k"].state, NatState::Verified);
-        let out = sim.pass(&c, &ro, &[managed("k", "192.168.20.1:5353")]).await;
-        assert_eq!(out.results["k"].state, NatState::ReadOnly);
-        // Turned off: the removal waits, with why.
-        let out = sim.pass(&c, &ro, &[]).await;
-        let r = out.rules.values().next().unwrap();
-        assert_eq!(r.state, RuleState::Owned);
-        assert!(r.remove);
-        assert_eq!(r.error.as_ref().unwrap().code, code::READ_ONLY);
-        assert_eq!(f.writes_seen().len(), writes, "nothing written while read-only");
-        assert_eq!(rules(&f).len(), 1);
-        // The role is back: removed.
-        sim.pass(&c, &ctx(Role::Admin), &[]).await;
-        assert!(rules(&f).is_empty() && sim.core.is_empty());
+        assert_eq!(rules(&f), vec![theirs]);
     }
 
     /// An administrator's rule on the same traffic blocks Picket's writes; one elsewhere doesn't.
@@ -2347,15 +2263,9 @@ mod nat_rules {
         let cfg = f.config();
         let c = client(&cfg);
         let mut sim = Sim::default();
-        let x = ctx(Role::Admin);
+        let x = ctx();
         let blocked = managed("k", "192.168.20.1:53");
-        let free = intent(
-            "j",
-            "s1n1",
-            Family::Ipv4,
-            RedirectMode::Manage,
-            Some("192.168.1.1:53"),
-        );
+        let free = intent("j", "s1n1", Family::Ipv4, Some("192.168.1.1:53"));
         let out = sim.pass(&c, &x, &[blocked.clone(), free]).await;
         assert_eq!(out.results["k"].state, NatState::Conflict);
         assert_eq!(out.results["k"].conflicts, ["excl"]);
@@ -2398,7 +2308,7 @@ mod nat_rules {
         let cfg = f.config();
         let c = client(&cfg);
         let mut sim = Sim::default();
-        let x = ctx(Role::Admin);
+        let x = ctx();
         let i = managed("k", "192.168.20.1:53");
         for _ in 0..2 {
             let out = sim.pass(&c, &x, std::slice::from_ref(&i)).await;
@@ -2437,7 +2347,7 @@ mod nat_rules {
         let cfg = f.config();
         let c = client(&cfg);
         let store = Mem::default();
-        let x = ctx(Role::Admin);
+        let x = ctx();
         let i = managed("k", "192.168.20.1:53");
         // Core never hears of it: the edge stops before its next heartbeat.
         let out = nat::reconcile(&c, &x, std::slice::from_ref(&i), &[], &BTreeMap::new(), &store).await;
@@ -2472,7 +2382,7 @@ mod nat_rules {
         let cfg = f.config();
         let c = client(&cfg);
         let mut sim = Sim::default();
-        let x = ctx(Role::Admin);
+        let x = ctx();
         let i = managed("k", "192.168.20.1:53");
         sim.pass(&c, &x, std::slice::from_ref(&i)).await;
         let id = sim.owned()["k"].clone();
@@ -2497,7 +2407,7 @@ mod nat_rules {
         let cfg = f.config();
         let c = client(&cfg);
         let mut sim = Sim::default();
-        let x = ctx(Role::Admin);
+        let x = ctx();
         let i = managed("k", "192.168.20.1:53");
         sim.pass(&c, &x, std::slice::from_ref(&i)).await;
         let no_target = NatIntent {
@@ -2536,9 +2446,7 @@ mod nat_rules {
             generation: "g2".into(),
             ..managed("k", "192.168.20.1:53")
         };
-        let out = sim
-            .pass(&c, &ctx(Role::Admin), std::slice::from_ref(&other))
-            .await;
+        let out = sim.pass(&c, &ctx(), std::slice::from_ref(&other)).await;
         assert!(out.results.is_empty());
         assert!(f.writes_seen().is_empty());
         assert!(rules(&f).is_empty());
@@ -2555,15 +2463,15 @@ mod nat_rules {
         let c = client(&cfg);
         let mut sim = Sim::default();
         let i = managed("k", "192.168.20.1:53");
-        sim.pass(&c, &ctx(Role::Admin), std::slice::from_ref(&i)).await;
-        sim.pass(&c, &ctx(Role::Admin), std::slice::from_ref(&i)).await;
+        sim.pass(&c, &ctx(), std::slice::from_ref(&i)).await;
+        sim.pass(&c, &ctx(), std::slice::from_ref(&i)).await;
         let id = sim.owned()["k"].clone();
         let posts = count(&f, Method::POST);
 
         // An empty `state.json` under a new generation.
         let g2 = nat::Context {
             generation: "g2".into(),
-            ..ctx(Role::Admin)
+            ..ctx()
         };
         let i2 = NatIntent {
             generation: "g2".into(),
@@ -2638,7 +2546,7 @@ mod nat_rules {
         let cfg = f.config();
         let c = client(&cfg);
         let mut sim = Sim::default();
-        let x = ctx(Role::Admin);
+        let x = ctx();
         let i = managed("k", "192.168.20.1:53");
         sim.pass(&c, &x, std::slice::from_ref(&i)).await;
         f.with(|s| {
@@ -2672,7 +2580,7 @@ mod nat_rules {
         let cfg = f.config();
         let c = client(&cfg);
         let mut sim = Sim::default();
-        let x = ctx(Role::Admin);
+        let x = ctx();
         let i = managed("k", "192.168.20.1:53");
         sim.pass(&c, &x, std::slice::from_ref(&i)).await;
         let first = sim.core.values().next().unwrap().clone();
@@ -2722,7 +2630,7 @@ mod nat_rules {
         let cfg = f.config();
         let c = client(&cfg);
         let mut sim = Sim::default();
-        let x = ctx(Role::Admin);
+        let x = ctx();
         let a = managed("a", "192.168.20.1:53");
         let out = sim.pass(&c, &x, std::slice::from_ref(&a)).await;
         assert_eq!(out.results["a"].state, NatState::Verified);
@@ -2739,10 +2647,7 @@ mod nat_rules {
         );
         // No complete read of the site yet: unknown, not gone.
         f.with(|s| s.fail.clear());
-        let unread = nat::Context {
-            site: None,
-            ..ctx(Role::Admin)
-        };
+        let unread = nat::Context { site: None, ..ctx() };
         let out = sim.pass(&c, &unread, &[a]).await;
         assert_eq!(out.results["a"].state, NatState::Failed);
         assert!(out.rules.values().all(|r| r.state == RuleState::Unknown));
@@ -2755,7 +2660,7 @@ mod nat_rules {
     async fn unsupported_and_rewritten_rules_are_never_verified() {
         let f = Fixture::start(vec![site("s1", "default", "admin")], Duration::ZERO).await;
         let cfg = f.config();
-        let x = ctx(Role::Admin);
+        let x = ctx();
         let i = managed("k", "192.168.20.1:53");
         let mut sim = Sim::default();
         let out = sim.pass(&client(&cfg), &x, std::slice::from_ref(&i)).await;
@@ -2784,7 +2689,7 @@ mod nat_rules {
         let cfg = f.config();
         let c = client(&cfg);
         let store = Mem::default();
-        let x = ctx(Role::Admin);
+        let x = ctx();
         let i = managed("k", "192.168.20.1:53");
         let out = nat::reconcile(&c, &x, std::slice::from_ref(&i), &[], &BTreeMap::new(), &store).await;
         let listed = rules(&f);
@@ -2829,7 +2734,7 @@ mod nat_rules {
         let cfg = f.config();
         let c = client(&cfg);
         let store = Mem::default();
-        let x = ctx(Role::Admin);
+        let x = ctx();
         let i = managed("k", "192.168.20.1:53");
         let out = nat::reconcile(&c, &x, std::slice::from_ref(&i), &[], &BTreeMap::new(), &store).await;
         assert_eq!(out.results["k"].state, NatState::Accepted);
@@ -2856,7 +2761,7 @@ mod nat_rules {
         let store = Mem::default();
         // The marker's save, then the id's.
         *store.3.lock().unwrap() = [false, true].into();
-        let x = ctx(Role::Admin);
+        let x = ctx();
         let i = managed("k", "192.168.20.1:53");
         let out = nat::reconcile(&c, &x, std::slice::from_ref(&i), &[], &BTreeMap::new(), &store).await;
         assert_eq!(out.results["k"].state, NatState::Accepted);
@@ -2877,19 +2782,13 @@ mod nat_rules {
         let cfg = f.config();
         let c = client(&cfg);
         let mut sim = Sim::default();
-        let x = ctx(Role::Admin);
+        let x = ctx();
         sim.pass(&c, &x, &[managed("k1", "192.168.20.1:53")]).await;
         let first = sim.owned()["k1"].clone();
         // k1 goes (core asks for its rule's removal) and k2 comes: k2's create lands with the
         // administrator's edit of k1's rule.
         f.with(|s| s.strip_on_nat = Some((Method::POST, first.clone())));
-        let k2 = intent(
-            "k2",
-            "s1n1",
-            Family::Ipv4,
-            RedirectMode::Manage,
-            Some("192.168.1.1:53"),
-        );
+        let k2 = intent("k2", "s1n1", Family::Ipv4, Some("192.168.1.1:53"));
         let out = sim.pass(&c, &x, &[k2]).await;
         assert_eq!(out.results["k2"].state, NatState::Verified);
         assert_eq!(count(&f, Method::DELETE), 0, "{:?}", f.writes_seen());
@@ -2906,14 +2805,8 @@ mod nat_rules {
         let cfg = f.config();
         let c = client(&cfg);
         let mut sim = Sim::default();
-        let x = ctx(Role::Admin);
-        let k2 = intent(
-            "k2",
-            "s1n1",
-            Family::Ipv4,
-            RedirectMode::Manage,
-            Some("192.168.1.1:53"),
-        );
+        let x = ctx();
+        let k2 = intent("k2", "s1n1", Family::Ipv4, Some("192.168.1.1:53"));
         sim.pass(&c, &x, &[managed("k1", "192.168.20.1:53"), k2]).await;
         // The markers are random: whichever rule goes second is the one taken over.
         let second = sim.core.values().last().unwrap().rule_id.clone().unwrap();
@@ -2941,15 +2834,9 @@ mod nat_rules {
         let store = Mem::default();
         // One create asks twice (before its marker is saved, and before the request).
         *store.2.lock().unwrap() = Some(2);
-        let x = ctx(Role::Admin);
+        let x = ctx();
         let a = managed("a", "192.168.20.1:53");
-        let b = intent(
-            "b",
-            "s1n1",
-            Family::Ipv4,
-            RedirectMode::Manage,
-            Some("192.168.1.1:53"),
-        );
+        let b = intent("b", "s1n1", Family::Ipv4, Some("192.168.1.1:53"));
         let out = nat::reconcile(&c, &x, &[a, b], &[], &BTreeMap::new(), &store).await;
         assert_eq!(out.results["a"].state, NatState::Verified);
         assert_eq!(out.results["b"].state, NatState::Failed, "{:?}", out.results["b"]);

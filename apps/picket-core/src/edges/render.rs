@@ -112,9 +112,8 @@ pub struct EdgeState {
     pub unifi_controller: Option<picket_api::unifi::ControllerConfig>,
     /// The UniFi assignment issued to the edge now, whose lease is `requests.assignment`.
     pub unifi_issued: Option<std::sync::Arc<crate::unifi::Issued>>,
-    /// The edge's network policies that wait for an operator's confirmation
-    /// (`crate::unifi::nat::suspended`): the edge gets them with every field off.
-    pub unifi_suspended: BTreeSet<String>,
+    /// The edge's networks as it applies them now (`crate::unifi::nat::applied`).
+    pub unifi_networks: Vec<picket_api::unifi_nat::AppliedNetwork>,
     pub dns_cleanup_pending: bool,
 }
 
@@ -613,15 +612,16 @@ pub fn render(model: &Model, edge_id: &str, state: &EdgeState) -> Result<Rendere
     cfg.firewall = picket_api::edge_config::FirewallConfig {
         ack_wait_ms: s.firewall.ack_wait_ms,
     };
-    cfg.unifi = s.unifi.clone();
-    // Never from the edge's settings: the edge's own controller, when it has one (#729).
-    cfg.unifi.controller = state.unifi_controller.clone();
+    cfg.unifi = picket_api::edge_config::UnifiConfig {
+        networks: state.unifi_networks.clone(),
+        controller: state.unifi_controller.clone(),
+    };
+    cfg.dns_cleanup_pending = state.dns_cleanup_pending;
     // The key's revision binds it to this config: the envelope travels apart, and a newer key
     // must not reach the controller an older config names.
     if let Some(c) = cfg.unifi.controller.as_mut() {
         c.api_key_revision = api_key_revision(c, state).unwrap_or_default();
     }
-    suspend_networks(&mut cfg, edge, state);
     cfg.logging = s.logging;
     cfg.logging.retention_h = log_retention_h(settings);
     cfg.limits = s.limits;
@@ -670,7 +670,7 @@ pub fn keep(
         .get(edge_id)
         .ok_or_else(|| RenderError::UnknownEdge(edge_id.into()))?;
     let mut config = config;
-    suspend_networks(&mut config, edge, state);
+    withdraw_networks(&mut config, state);
     // A key rotated meanwhile goes out with this config, and gives the controller a new
     // generation: both go into it, while it still names the controller in force as it is.
     if let Some(held) = config.unifi.controller.as_mut()
@@ -697,28 +697,33 @@ fn api_key_revision(c: &picket_api::unifi::ControllerConfig, state: &EdgeState) 
     }
 }
 
-/// A budget hold can retain old bundles, but never authority over a withdrawn,
-/// changed or unconfirmed network, even when another controller uses the same IDs.
-pub(super) fn suspend_networks(cfg: &mut EdgeConfig, edge: &EdgeDef, state: &EdgeState) -> bool {
+/// Takes back what `cfg` (a held one) does to a network and the edge's networks in force don't: a
+/// hold can retain old bundles, but never authority over a withdrawn, changed or unconfirmed
+/// network, even when another controller uses the same ids. Nothing is added before its config
+/// goes out: the edge may lack the profile a new redirect is for.
+pub(super) fn withdraw_networks(cfg: &mut EdgeConfig, state: &EdgeState) -> bool {
     let same_controller =
         cfg.unifi.generation() == state.unifi_controller.as_ref().map(|c| c.generation.as_str());
-    let mut changed = cfg.dns_cleanup_pending != state.dns_cleanup_pending;
+    let before = (cfg.dns_cleanup_pending, cfg.unifi.networks.clone());
     cfg.dns_cleanup_pending = state.dns_cleanup_pending;
-    for policy in &mut cfg.unifi.networks {
-        if same_controller
-            && !state.unifi_suspended.contains(&policy.network)
-            && edge.settings.unifi.networks.contains(policy)
-        {
-            continue;
-        }
-        let off = picket_api::unifi_nat::NetworkPolicy {
-            network: policy.network.clone(),
+    for n in &mut cfg.unifi.networks {
+        let mut keep = picket_api::unifi_nat::AppliedNetwork {
+            network: n.network.clone(),
             ..Default::default()
         };
-        changed |= *policy != off;
-        *policy = off;
+        let now = state.unifi_networks.iter().find(|x| x.network == n.network);
+        if let Some(now) = now.filter(|_| same_controller) {
+            keep.redirect = n.redirect && now.redirect;
+            if now.ipv6 == n.ipv6 {
+                keep.ipv6 = n.ipv6;
+            }
+            if now.destination == n.destination {
+                keep.destination = n.destination;
+            }
+        }
+        *n = keep;
     }
-    changed
+    before != (cfg.dns_cleanup_pending, cfg.unifi.networks.clone())
 }
 
 /// The offer and request follow the same rules even when the policy cannot be published.
@@ -1649,28 +1654,53 @@ mod tests {
         assert!(render(&model(), "nope", &s2).is_err());
     }
 
+    /// A held config gives up what no longer applies to a network, and gains nothing.
     #[test]
-    fn held_networks_lose_unconfirmed_permissions() {
-        use picket_api::unifi_nat::{NetworkPolicy, RedirectMode};
-        let (mut m, mut s) = (model(), state());
+    fn held_networks_lose_withdrawn_permissions() {
+        use picket_api::edge_config::FwMode;
+        use picket_api::unifi_nat::{AppliedNetwork, Ipv6Dns};
+        let (m, mut s) = (model(), state());
         s.unifi_controller = Some(picket_api::unifi::ControllerConfig {
             generation: "g1".into(),
             ..Default::default()
         });
-        let u = &mut m.edges.get_mut("e-01").unwrap().settings.unifi;
-        u.networks.push(NetworkPolicy {
+        let lan = AppliedNetwork {
             network: "lan".into(),
-            redirect: RedirectMode::Manage,
-            ..Default::default()
-        });
+            redirect: true,
+            ipv6: Ipv6Dns::Redirect,
+            destination: FwMode::Enforce,
+        };
+        s.unifi_networks = vec![lan.clone()];
         let old = render(&m, "e-01", &s).unwrap();
-        assert!(old.config.unifi.networks[0].needs_helper());
-        s.unifi_suspended.insert("lan".into());
+        assert_eq!(old.config.unifi.networks, [lan.clone()]);
+        let held = |s: &EdgeState| keep(&m, "e-01", old.config.clone(), Targets::default(), s).unwrap();
+        assert_eq!(held(&s).manifest.config, old.config_id, "nothing changed");
+        // Its destination access changed, and another network got a profile.
+        s.unifi_networks[0].destination = FwMode::Monitor;
+        s.unifi_networks.push(AppliedNetwork {
+            network: "iot".into(),
+            ..lan.clone()
+        });
         s.dns_cleanup_pending = true;
-        let held = keep(&m, "e-01", old.config, Targets::default(), &s).unwrap();
-        assert!(!held.config.unifi.networks[0].needs_helper());
-        assert!(held.config.dns_cleanup_pending);
-        assert_ne!(old.config_id, held.manifest.config);
+        let h = held(&s);
+        let kept = AppliedNetwork {
+            destination: FwMode::Off,
+            ..lan.clone()
+        };
+        assert_eq!(h.config.unifi.networks, [kept]);
+        assert!(h.config.dns_cleanup_pending);
+        assert_ne!(old.config_id, h.manifest.config);
+        // Another controller with the same ids, or its profile taken away.
+        let none = AppliedNetwork {
+            network: "lan".into(),
+            ..Default::default()
+        };
+        s.unifi_networks = vec![lan];
+        s.unifi_controller.as_mut().unwrap().generation = "g2".into();
+        assert_eq!(held(&s).config.unifi.networks, [none.clone()]);
+        s.unifi_controller.as_mut().unwrap().generation = "g1".into();
+        s.unifi_networks.clear();
+        assert_eq!(held(&s).config.unifi.networks, [none]);
     }
 
     /// A controller key rotated while a config is held goes out with the held config, unless it

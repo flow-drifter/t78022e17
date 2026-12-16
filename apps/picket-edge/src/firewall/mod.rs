@@ -5651,7 +5651,7 @@ mod tests {
         let view = |bind: &str| {
             let c: EdgeConfig = serde_json::from_value(serde_json::json!({
                 "listeners": [{"id": "d", "proto": "dns", "bind": bind, "interfaces": ["br0"]}],
-                "unifi": {"networks": [{"network": "lan", "redirect": "check"}]},
+                "unifi": {"networks": [{"network": "lan", "redirect": true}]},
             }))
             .unwrap();
             View::with(&c, &lan_ingress(&c)).apply.redirect[0].clone()

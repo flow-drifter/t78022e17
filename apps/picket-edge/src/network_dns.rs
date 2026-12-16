@@ -1,7 +1,7 @@
 //! UniFi network DNS redirection and destination access (#729).
 //!
-//! The edge's config lists network policies by controller network id
-//! ([`picket_api::unifi_nat::NetworkPolicy`]). This module turns them into what the helper
+//! The edge's config lists networks by controller id
+//! ([`picket_api::unifi_nat::AppliedNetwork`]). This module turns them into what the helper
 //! enforces and reports what it proved:
 //!
 //! - **Ingress** ([`ingress`]): a network's interface is the one link holding the gateway
@@ -15,7 +15,7 @@
 //!   force stay in force), but it proves nothing: no network is reported verified, no target
 //!   is offered and no held port is released until a fresh read resolves it again.
 //! - **Helper** ([`apply_parts`]): each resolved network's destination mode becomes its
-//!   interface's [`FwMode`]; each network that checks or manages its redirect gets a redirect
+//!   interface's [`FwMode`]; each redirected network gets a redirect
 //!   check toward the `dns` listener that serves its interface in each family (one listener
 //!   for both, or one per family), with an IPv6 redirect or reject as its policy says. The
 //!   helper alone decides whether an Enforce network gets an accepting jump: never without a
@@ -53,7 +53,7 @@ use picket_api::helper::{
 };
 use picket_api::unifi::Assignment;
 use picket_api::unifi_nat::{
-    DestinationState, DnsState, Family, FamilyStatus, Ipv6Dns, NetworkPolicy, NetworkStatus, RedirectMode,
+    AppliedNetwork, DestinationState, DnsState, Family, FamilyStatus, Ipv6Dns, NetworkStatus,
 };
 
 use crate::dns::interfaces::Table;
@@ -99,7 +99,7 @@ impl Ingress {
 }
 
 /// The policies that ask anything of the helper.
-pub fn policies(cfg: &EdgeConfig) -> impl Iterator<Item = &NetworkPolicy> {
+pub fn policies(cfg: &EdgeConfig) -> impl Iterator<Item = &AppliedNetwork> {
     cfg.unifi.networks.iter().filter(|p| p.needs_helper())
 }
 
@@ -239,7 +239,7 @@ pub fn apply_parts(cfg: &EdgeConfig, ing: &Ingress) -> (Vec<InterfaceMode>, Vec<
                 mode: p.destination,
             });
         }
-        if p.redirect != RedirectMode::Off
+        if p.redirect
             && let Some(v4) = listener_target(cfg, link, Family::Ipv4)
         {
             let ipv6 = p.ipv6 == Ipv6Dns::Redirect;
@@ -297,7 +297,11 @@ pub fn target(
     }
 }
 
-fn status_link<'a>(ing: &'a Ingress, policy: &NetworkPolicy, status: &mut NetworkStatus) -> Option<&'a Link> {
+fn status_link<'a>(
+    ing: &'a Ingress,
+    policy: &AppliedNetwork,
+    status: &mut NetworkStatus,
+) -> Option<&'a Link> {
     if !policy.needs_helper() {
         return None;
     }
@@ -348,7 +352,7 @@ pub fn status(
                 ..Default::default()
             };
             if let Some(why) = &blocked {
-                if p.redirect != RedirectMode::Off {
+                if p.redirect {
                     fs.dns = DnsState::Unavailable;
                     fs.dns_reason = Some(why.clone());
                 }
@@ -357,7 +361,7 @@ pub fn status(
                     fs.destination_reason = Some(why.clone());
                 }
             } else if let Some(l) = link {
-                if p.redirect != RedirectMode::Off {
+                if p.redirect {
                     dns_status(&mut fs, cfg, p, helper, l, listeners, proven);
                 }
                 if p.destination != FwMode::Off {
@@ -374,7 +378,7 @@ pub fn status(
 fn dns_status(
     fs: &mut FamilyStatus,
     cfg: &EdgeConfig,
-    p: &NetworkPolicy,
+    p: &AppliedNetwork,
     helper: &HelperConditions,
     l: &Link,
     listeners: &[ListenerStatus],
@@ -484,7 +488,7 @@ pub fn report(edge: &Edge) -> Vec<NetworkStatus> {
 /// redirected family ([`target`]).
 pub fn candidates(cfg: &EdgeConfig, ing: &Ingress, listeners: &[ListenerStatus]) -> BTreeSet<SocketAddr> {
     let mut out = BTreeSet::new();
-    for p in policies(cfg).filter(|p| p.redirect != RedirectMode::Off) {
+    for p in policies(cfg).filter(|p| p.redirect) {
         let Ok(l) = ing.verified(&p.network) else { continue };
         for f in p.redirected() {
             out.extend(target(cfg, listeners, l, *f));
@@ -507,7 +511,7 @@ pub fn proven_redirects(
 ) -> (BTreeSet<SocketAddr>, bool) {
     let mut endpoints = BTreeSet::new();
     let mut all = !cfg.dns_cleanup_pending;
-    for p in policies(cfg).filter(|p| p.redirect != RedirectMode::Off) {
+    for p in policies(cfg).filter(|p| p.redirect) {
         let Ok(l) = ing.verified(&p.network) else {
             all = false;
             continue;
@@ -584,7 +588,7 @@ pub async fn step(edge: &Arc<Edge>, held: &mut BTreeSet<SocketAddr>) {
     }
     // Listener replacement: once every redirect is proven to reach its current target, hold
     // just those endpoints; until then, add the ones proven now and release nothing.
-    let wants_redirect = policies(cfg).any(|p| p.redirect != RedirectMode::Off);
+    let wants_redirect = policies(cfg).any(|p| p.redirect);
     if !wants_redirect && held.is_empty() {
         edge.dns.listeners.set_proven_targets(proven);
         return;
@@ -624,7 +628,7 @@ pub fn warn_stop(edge: &Edge) {
         return;
     };
     let managed: Vec<&str> = policies(cfg)
-        .filter(|p| p.redirect == RedirectMode::Manage)
+        .filter(|p| p.redirect)
         .map(|p| p.network.as_str())
         .collect();
     if managed.is_empty() {
@@ -676,7 +680,7 @@ mod tests {
         }
     }
 
-    fn cfg(policies: Vec<NetworkPolicy>, bind: &str) -> EdgeConfig {
+    fn cfg(policies: Vec<AppliedNetwork>, bind: &str) -> EdgeConfig {
         let mut c = EdgeConfig::default();
         c.unifi.controller = Some(picket_api::unifi::ControllerConfig::default());
         c.unifi.networks = policies;
@@ -690,8 +694,8 @@ mod tests {
         c
     }
 
-    fn pol(n: &str, redirect: RedirectMode, ipv6: Ipv6Dns, destination: FwMode) -> NetworkPolicy {
-        NetworkPolicy {
+    fn pol(n: &str, redirect: bool, ipv6: Ipv6Dns, destination: FwMode) -> AppliedNetwork {
+        AppliedNetwork {
             network: n.into(),
             redirect,
             ipv6,
@@ -723,12 +727,12 @@ mod tests {
         );
         let c = cfg(
             vec![
-                pol("n10", RedirectMode::Manage, Ipv6Dns::Redirect, FwMode::Enforce),
-                pol("n20", RedirectMode::Check, Ipv6Dns::Reject, FwMode::Off),
-                pol("n30", RedirectMode::Check, Ipv6Dns::Reject, FwMode::Off),
-                pol("vpn", RedirectMode::Check, Ipv6Dns::Reject, FwMode::Off),
-                pol("gone", RedirectMode::Check, Ipv6Dns::Reject, FwMode::Off),
-                pol("idle", RedirectMode::Off, Ipv6Dns::Reject, FwMode::Off),
+                pol("n10", true, Ipv6Dns::Redirect, FwMode::Enforce),
+                pol("n20", true, Ipv6Dns::Reject, FwMode::Off),
+                pol("n30", true, Ipv6Dns::Reject, FwMode::Off),
+                pol("vpn", true, Ipv6Dns::Reject, FwMode::Off),
+                pol("gone", true, Ipv6Dns::Reject, FwMode::Off),
+                pol("idle", false, Ipv6Dns::Reject, FwMode::Off),
             ],
             "0.0.0.0:53",
         );
@@ -778,8 +782,8 @@ mod tests {
         t.shared.insert("192.168.10.1".parse().unwrap());
         let c = cfg(
             vec![
-                pol("n10", RedirectMode::Manage, Ipv6Dns::Reject, FwMode::Enforce),
-                pol("n20", RedirectMode::Check, Ipv6Dns::Reject, FwMode::Monitor),
+                pol("n10", true, Ipv6Dns::Reject, FwMode::Enforce),
+                pol("n20", true, Ipv6Dns::Reject, FwMode::Monitor),
             ],
             "0.0.0.0:53",
         );
@@ -801,8 +805,8 @@ mod tests {
         let t = table(&[("192.168.10.1", 10), ("192.168.20.1", 10)], &[(10, "br10")]);
         let c = cfg(
             vec![
-                pol("n10", RedirectMode::Check, Ipv6Dns::Reject, FwMode::Monitor),
-                pol("n20", RedirectMode::Check, Ipv6Dns::Reject, FwMode::Enforce),
+                pol("n10", true, Ipv6Dns::Reject, FwMode::Monitor),
+                pol("n20", true, Ipv6Dns::Reject, FwMode::Enforce),
             ],
             "0.0.0.0:53",
         );
@@ -852,12 +856,7 @@ mod tests {
     #[test]
     fn each_family_reports_what_the_helper_proved() {
         let c = cfg(
-            vec![pol(
-                "n10",
-                RedirectMode::Manage,
-                Ipv6Dns::Redirect,
-                FwMode::Enforce,
-            )],
+            vec![pol("n10", true, Ipv6Dns::Redirect, FwMode::Enforce)],
             "[::]:5353",
         );
         let mut ing = Ingress::default();
@@ -996,7 +995,7 @@ mod tests {
     #[test]
     fn a_port_is_released_only_once_every_family_reaches_the_current_listener() {
         let c = cfg(
-            vec![pol("n10", RedirectMode::Manage, Ipv6Dns::Redirect, FwMode::Off)],
+            vec![pol("n10", true, Ipv6Dns::Redirect, FwMode::Off)],
             "[::]:5353",
         );
         let ing = link10();
@@ -1095,7 +1094,7 @@ mod tests {
     #[test]
     fn each_family_targets_the_listener_that_serves_it() {
         let mut c = cfg(
-            vec![pol("n10", RedirectMode::Manage, Ipv6Dns::Redirect, FwMode::Off)],
+            vec![pol("n10", true, Ipv6Dns::Redirect, FwMode::Off)],
             "192.168.10.1:53",
         );
         c.listeners.push(Listener {
@@ -1151,7 +1150,7 @@ mod tests {
         // An IPv4 wildcard serves no IPv6: no IPv6 target, and a redirect proven to its port
         // isn't IPv6 coverage.
         let c = cfg(
-            vec![pol("n10", RedirectMode::Check, Ipv6Dns::Redirect, FwMode::Off)],
+            vec![pol("n10", true, Ipv6Dns::Redirect, FwMode::Off)],
             "0.0.0.0:53",
         );
         let l = [bound("0.0.0.0:53", "0.0.0.0:53")];
@@ -1172,10 +1171,7 @@ mod tests {
         assert!(!proven_redirects(&c, &ing, &h, &l, &BTreeSet::from([t4])).1);
 
         // IPv6 rejected: only IPv4 is redirected and targeted.
-        let c = cfg(
-            vec![pol("n10", RedirectMode::Check, Ipv6Dns::Reject, FwMode::Off)],
-            "0.0.0.0:53",
-        );
+        let c = cfg(vec![pol("n10", true, Ipv6Dns::Reject, FwMode::Off)], "0.0.0.0:53");
         assert_eq!(candidates(&c, &ing, &l), BTreeSet::from([t4]));
         let h = helper(vec![
             cov("br10", "ipv4", Some(53), None),

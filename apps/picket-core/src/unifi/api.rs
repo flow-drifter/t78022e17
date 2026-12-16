@@ -355,9 +355,9 @@ pub struct EdgeStatus {
     pub controller: ControllerView,
     pub last_read: Option<ReadView>,
     pub last_complete_read: Option<ReadView>,
-    /// The last complete read is recent and found a key whose role permits writes, and no read
-    /// since found more than one site.
-    pub writes_enabled: bool,
+    /// Picket can change the controller: the last complete read is recent, and no read since found
+    /// more than one site.
+    pub ready: bool,
     pub site: SiteStatus,
     /// The assignment issued now (its id).
     pub assignment: Option<String>,
@@ -447,7 +447,7 @@ async fn status(State(s): State<SharedState>) -> ApiResult<Json<StatusView>> {
                 edge: def.id.clone(),
                 name: def.name.clone(),
                 controller: controller_view(c, &model),
-                writes_enabled: writable_read(c, multi_site, complete.as_ref(), now).is_ok(),
+                ready: recent_read(c, multi_site, complete.as_ref(), now).is_ok(),
                 last_read: last.map(read_view),
                 last_complete_read: complete.map(read_view),
                 site,
@@ -597,6 +597,16 @@ pub fn check_binding(
         return Err(CoreError::ConflictCode(
             "needs_network_profile",
             "an additional profile needs the network's own profile first".into(),
+        ));
+    }
+    let redirected = all.iter().filter(|x| x.edge == b.edge && !x.additional).count();
+    if !b.additional && redirected >= picket_api::unifi_nat::MAX_REDIRECTED_NETWORKS {
+        return Err(CoreError::ConflictCode(
+            "too_many_networks",
+            format!(
+                "an edge redirects the DNS of at most {} networks, each with a profile of its own",
+                picket_api::unifi_nat::MAX_REDIRECTED_NETWORKS
+            ),
         ));
     }
     check_limit(all.len())?;
@@ -1733,7 +1743,7 @@ async fn list_writes(
 
 /// `multi_site`: a read since the newest complete one reported more than one site
 /// ([`store::multi_site_since_complete`]).
-pub(super) fn writable_read<'a>(
+pub(super) fn recent_read<'a>(
     c: &Controller,
     multi_site: bool,
     complete: Option<&'a store::ReadRow>,
@@ -1755,19 +1765,12 @@ pub(super) fn writable_read<'a>(
             (0..crate::util::sat_i64(u64::from(c.refresh_s) * super::STALE_REFRESHES)).contains(&age)
         })
     };
-    let Some(complete) = complete.filter(|r| r.capabilities.role == wire::Role::Admin) else {
-        return Err(CoreError::ConflictCode(
-            "read_only",
-            "the last complete read didn't find a key whose role permits writes".into(),
-        ));
-    };
-    if !fresh(complete) {
-        return Err(CoreError::ConflictCode(
+    complete.filter(|r| fresh(r)).ok_or_else(|| {
+        CoreError::ConflictCode(
             "stale_read",
-            "no recent complete read confirms the key's role: wait for the next read".into(),
-        ));
-    }
-    Ok(complete)
+            "no recent complete read of the controller: wait for the next one".into(),
+        )
+    })
 }
 
 async fn create_write(
@@ -1802,10 +1805,10 @@ async fn create_write(
             ))
         })
         .await?;
-    // The role as a recent complete read of this controller found it: one from before a
+    // What a recent complete read of this controller found: one from before a
     // reconciliation stopped, or from another controller (its reads are gone), says nothing.
     let now = inputs.now;
-    let complete = writable_read(&c, multi_site, complete.as_ref(), now)?;
+    let complete = recent_read(&c, multi_site, complete.as_ref(), now)?;
     let Some(snap) = inputs
         .snapshots
         .get(&body.edge)
@@ -1829,7 +1832,7 @@ async fn create_write(
         s.db.write(move |db| {
             let tx = db.transaction()?;
             // The controller as this transaction sees it: one replaced since the checks never
-            // gets the write. (The edge checks the key's role again before writing.)
+            // gets the write.
             if store::generation(&tx, &edge)?.as_ref() != Some(&w2.generation) {
                 return Err(CoreError::ConflictCode(
                     "changed",
@@ -1860,7 +1863,7 @@ async fn create_write(
 }
 
 // ---------------------------------------------------------------------------------------------
-// Network policies (DNS redirection and destination access per network)
+// Network policies (IPv6 DNS and destination access per network)
 
 /// `PUT unifi/network-policies`: one network's policy on one edge, composed from a
 /// `GET unifi/network-policies` row.
@@ -1870,7 +1873,8 @@ pub struct NetworkPolicyBody {
     pub edge: String,
     /// The edge's controller generation, as the row named it.
     pub generation: String,
-    /// The policy; `network` names the network. Every field off removes it. Any other policy is
+    /// The policy; `network` names the network. The default one (IPv6 DNS rejected, destination
+    /// access off) removes it. Any other policy is
     /// confirmed by this request under the generation: only so does it apply (sending a
     /// suspended policy again confirms it again).
     pub policy: picket_api::unifi_nat::NetworkPolicy,
@@ -1899,13 +1903,7 @@ async fn list_network_policies(
 }
 
 /// Checks `b` against the edge, its controller in force and its latest read.
-fn check_policy(
-    b: &NetworkPolicyBody,
-    model: &Model,
-    inputs: &Inputs,
-    caps: Option<&Capabilities>,
-) -> CoreResult<()> {
-    use picket_api::unifi_nat::RedirectMode;
+fn check_policy(b: &NetworkPolicyBody, model: &Model, inputs: &Inputs) -> CoreResult<()> {
     let conflict = |code: &'static str, m: String| Err(CoreError::ConflictCode(code, m));
     if !model.edges.contains_key(&b.edge) {
         return Err(CoreError::Invalid(format!("edge: no edge {:?}", b.edge)));
@@ -1933,7 +1931,7 @@ fn check_policy(
             format!("no complete read of edge {:?}'s controller yet", b.edge),
         );
     };
-    let off = super::nat::is_off(&b.policy);
+    let off = b.policy.is_default();
     let Some(n) = snap.inventory.networks.iter().find(|n| n.id == b.policy.network) else {
         if off {
             return Ok(());
@@ -1964,17 +1962,6 @@ fn check_policy(
             ),
         );
     }
-    if b.policy.redirect == RedirectMode::Manage {
-        if caps.is_none_or(|k| k.role != wire::Role::Admin) {
-            return conflict("read_only", "Manage needs an API key whose role may write".into());
-        }
-        if caps.is_none_or(|k| !k.nat) {
-            return conflict(
-                "unsupported",
-                "Manage needs a NAT rule endpoint, and the controller's latest read found none".into(),
-            );
-        }
-    }
     Ok(())
 }
 
@@ -1990,7 +1977,7 @@ fn edge_body(
         b.extend(m);
     }
     let mut list = def.settings.unifi.networks.clone();
-    let off = super::nat::is_off(policy);
+    let off = policy.is_default();
     match list.iter().position(|p| p.network == policy.network) {
         Some(i) if off => {
             list.remove(i);
@@ -2013,11 +2000,7 @@ async fn put_network_policy(
 ) -> ApiResult<Json<super::nat::PolicyRow>> {
     let model = s.config.model().await?;
     let inputs = super::inputs(&s).await?;
-    let e = b.edge.clone();
-    let caps =
-        s.db.read(move |c| store::site_capabilities(c, &e).map_err(CoreError::from))
-            .await?;
-    check_policy(&b, &model, &inputs, caps.as_ref())?;
+    check_policy(&b, &model, &inputs)?;
     let actor = crate::config::Actor::ui(peer.map(|p| crate::net::canonical_ip(p.0.0.ip()).to_string()));
     let (edge, policy, generation) = (b.edge.clone(), b.policy.clone(), b.generation.clone());
     let (approved_edge, approved) = (edge.clone(), policy.clone());
@@ -2063,6 +2046,7 @@ async fn put_network_policy(
             network: b.policy.network.clone(),
             ..Default::default()
         },
+        redirect: false,
         suspended: None,
         status: None,
         status_at: None,
@@ -2070,7 +2054,6 @@ async fn put_network_policy(
         generation: Some(b.generation.clone()),
         editable: false,
         off_only: false,
-        can_manage: false,
         reason: Some("the network isn't in the edge's latest read".into()),
     })))
 }
@@ -2095,7 +2078,7 @@ async fn dismiss_cleanup(
                 Err(super::nat::DismissError::StillOwned) => {
                     return Err(CoreError::ConflictCode(
                         "still_owned",
-                        "Picket proves this rule its own under the controller in force: turn its policy off and its edge removes it (or delete it in UniFi)".into(),
+                        "Picket proves this rule its own under the controller in force: take the network's DNS profile away and its edge removes it (or delete it in UniFi)".into(),
                     ));
                 }
             };
@@ -2231,13 +2214,13 @@ pub fn routes() -> Routes {
             Op::post(
                 "/unifi/writes",
                 "createUnifiWrite",
-                "Ask an edge to write to its controller: rename a client or UniFi device, set the profiles a client or UniFi device gets of its own (through Picket's groups or tags; other memberships stay), or remove a client without a record from a group that lists it. Needs a recent complete read whose key may write. Answered once queued (202); follow it in GET unifi/writes",
+                "Ask an edge to write to its controller: rename a client or UniFi device, set the profiles a client or UniFi device gets of its own (through Picket's groups or tags; other memberships stay), or remove a client without a record from a group that lists it. Needs a recent complete read. Answered once queued (202); follow it in GET unifi/writes",
                 T,
             )
             .body::<WriteBody>()
             .ok::<WriteView>()
             .status("202")
-            .err("409", "`no_controller`, `controller_changed` (reload the inventory), `multi_site_unsupported` (the latest read lists more than one site), `read_only` (no complete read found a key that may write), `stale_read` (no recent complete read), `no_snapshot` (none within its maximum age), `unsupported` (the controller lacks client groups or device tags), `not_ready` (Picket hasn't made the profile's group or tag yet), `membership_changed` (the last complete read has a record of the client to remove, or the group no longer lists it), `too_many_writes`, `changed` (the controller changed meanwhile). Nothing changed.")
+            .err("409", "`no_controller`, `controller_changed` (reload the inventory), `multi_site_unsupported` (the latest read lists more than one site), `stale_read` (no recent complete read), `no_snapshot` (none within its maximum age), `unsupported` (the controller lacks client groups or device tags), `not_ready` (Picket hasn't made the profile's group or tag yet), `membership_changed` (the last complete read has a record of the client to remove, or the group no longer lists it), `too_many_writes`, `changed` (the controller changed meanwhile). Nothing changed.")
             .err("422", "`invalid`: an unknown edge, client, device or profile, or a malformed op. Nothing changed."),
             create_write,
         )
@@ -2245,7 +2228,7 @@ pub fn routes() -> Routes {
             Op::get(
                 "/unifi/network-policies",
                 "listUnifiNetworkPolicies",
-                "Every edge's networks (one edge's with edge) with their DNS redirection and destination access policy, what the edge last proved of them, its NAT results and the NAT rules still to clean up; and a row for each network whose rules are left over from a controller or network gone",
+                "Every edge's networks (one edge's with edge) with whether their DNS is redirected, their IPv6 DNS and destination access policy, what the edge last proved of them, its NAT results and the NAT rules still to clean up; and a row for each network whose rules are left over from a controller or network gone",
                 T,
             )
             .query::<EdgeFilter>()
@@ -2257,12 +2240,12 @@ pub fn routes() -> Routes {
             Op::put(
                 "/unifi/network-policies",
                 "putUnifiNetworkPolicy",
-                "Change one network's policy on one edge, as read from GET unifi/network-policies (its controller generation): checked against the edge's latest read and its controller, then saved as an edge change with the usual config checks. Every field off removes the policy. Any other policy is confirmed by this request under the generation: a policy applies only as confirmed here, so one saved any other way, or left from another controller generation, stays suspended (the row's suspended says why) until it is sent here again",
+                "Change one network's policy on one edge, as read from GET unifi/network-policies (its controller generation): checked against the edge's latest read and its controller, then saved as an edge change with the usual config checks. The default policy (IPv6 DNS rejected, destination access off) removes it. Any other policy is confirmed by this request under the generation: a policy applies only as confirmed here, so one saved any other way, or left from another controller generation, stays suspended (the row's suspended says why) until it is sent here again",
                 T,
             )
             .body::<NetworkPolicyBody>()
             .ok::<super::nat::PolicyRow>()
-            .err("409", "`no_controller`, `controller_changed` (read again), `no_snapshot`, `object_missing` (only off is taken for a network gone from the read), `network_disabled`, `network_routed`, and for manage `read_only` or `unsupported`. Nothing changed.")
+            .err("409", "`no_controller`, `controller_changed` (read again), `no_snapshot`, `object_missing` (only the default policy is taken for a network gone from the read), `network_disabled`, `network_routed`. Nothing changed.")
             .err("422", "`invalid`: an unknown edge or a malformed network id; or the edge's config checks (`too_many`, …). Nothing changed."),
             put_network_policy,
         )

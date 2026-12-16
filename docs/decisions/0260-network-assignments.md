@@ -66,8 +66,19 @@ admitted sources, on UniFi or on Debian. That was a second selector to keep in s
 core's preview and the UI, for a host nobody runs an edge on. An edge whose controller is not
 connected yet has no assignment and refuses DNS.
 
-There is no switch for controller writes. Whether Picket can write follows from the API key's role
-on each read. A key that is refused or may only read is reported, and the remedy is a new key.
+There is no switch for controller writes, and no reduced mode for a key that may only read: Picket
+keeps redirects, groups and tags in UniFi, so such a key is refused as a wrong one is.
+
+## A network's profile redirects its DNS
+
+A network with a DNS profile has its port 53 redirected to Picket, and one without is left to UniFi
+(#853). Earlier, redirection was a setting per network: off, checked against an administrator's own
+rule, or managed by Picket. Off with a profile filtered only devices that asked Picket by
+themselves, and a redirect without a profile only cut DNS off, so the profile already says which is
+wanted. Checking a rule Picket doesn't own left two ways to set up the same redirect.
+
+Redirecting every network was rejected: Picket refuses DNS on a network without a profile, so
+connecting a controller would have cut all of them off at once.
 
 Tests need no UniFi gateway. `picket-test-edge` (`apps/picket-edge`, feature `testkit`) is the same
 edge with the kernel's interface and neighbour tables replaced by one LAN on the loopback link, and

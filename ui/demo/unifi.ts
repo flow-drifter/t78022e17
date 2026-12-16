@@ -34,8 +34,8 @@ const ok = (body: unknown, status = 200): Answer => ({ body, status });
 const refuse = (message: string): Answer => ({ status: 409, body: { error: { code: "conflict", message } } });
 
 export const homePolicies: NetworkPolicy[] = [
-  { network: ids.main, redirect: "check", ipv6: "reject", destination: "enforce" },
-  { network: ids.guests, redirect: "check", ipv6: "reject", destination: "monitor" },
+  { network: ids.main, ipv6: "reject", destination: "enforce" },
+  { network: ids.guests, ipv6: "reject", destination: "monitor" },
 ];
 
 type Station = (ClientView | DeviceView) & { mac: string; name: string };
@@ -175,11 +175,11 @@ function delivery(s: DemoState, now: number): StatusView {
     if (!def.id || !controller) return [];
     const read = {
       edge: def.id, complete: true, started_at: observed, observed_at: observed, received_at: observed,
-      read_id: assignment(u), capabilities: { role: "admin" as const, groups: true, tags: true, port_history: true, nat: true, adoption: true },
+      read_id: assignment(u), capabilities: { groups: true, tags: true, port_history: true, nat: true, adoption: true },
     };
     const site = sites[def.id];
     return [{ edge: def.id, name: def.name || def.id, controller, last_read: read, last_complete_read: read,
-      writes_enabled: true,
+      ready: true,
       site: { id: site?.id, name: site?.id, desc: site?.name, read_id: read.read_id, observed_at: observed, age_s: 30,
         expires_at: iso(now - 30000 + 1000 * controller.max_age_s), freshness: "fresh" },
       assignment: assignment(u), applied: online ? assignment(u) : null, state: online ? "active" : "pending",
@@ -197,16 +197,16 @@ function policies(s: DemoState, status: StatusView, now: number): PolicyRow[] {
     const settings = s.edges.find(x => x.def.id === e.edge)?.def.unifi;
     return s.unifi.networks.filter(n => n.edge === e.edge).map(n => {
       const policy: NetworkPolicy = settings?.networks?.find(p => p.network === n.id) ??
-        { network: n.id ?? "", redirect: "off", destination: "off", ipv6: "reject" };
-      const redirect = (policy.redirect ?? "off") !== "off";
+        { network: n.id ?? "", destination: "off", ipv6: "reject" };
+      const redirect = s.unifi.bindings.some(b => b.edge === e.edge && b.object === n.id && !b.additional && b.state === "active");
       const dns = redirect ? "redirect" : "off";
       const suspended = s.unifi.suspended.has(policyKey(e.edge, n.generation, policy.network)) && settings?.networks?.some(p => p.network === n.id);
       return {
-        edge: e.edge, generation: n.generation, network: n.id ?? "", name: n.name, policy,
-        editable: true, off_only: false, can_manage: e.writes_enabled, status_at: iso(now - 30000),
+        edge: e.edge, generation: n.generation, network: n.id ?? "", name: n.name, policy, redirect,
+        editable: true, off_only: false, status_at: iso(now - 30000),
         suspended: suspended ? "Confirm this policy on the replacement controller." : null,
-        nat: !suspended && policy.redirect === "manage" ? [{ family: "ipv4", state: "verified", at: now / 1000 }] : [],
-        status: suspended || e.state !== "active" ? null : { ...policy, families: (["ipv4","ipv6"] as const).map(family => ({
+        nat: redirect ? [{ family: "ipv4", state: "verified", at: now / 1000 }] : [],
+        status: suspended || e.state !== "active" ? null : { ...policy, redirect, families: (["ipv4","ipv6"] as const).map(family => ({
           family, destination: policy.destination === "off" ? "off" : "active",
           dns: redirect && family === "ipv6" && policy.ipv6 === "reject" ? "reject" : dns,
           target: redirect && family === "ipv4" ? n.subnets?.[0].split("/")[0] + ":5340" : null,
@@ -375,7 +375,6 @@ function savePolicy(s: DemoState, request: NetworkPolicyBody, status: StatusView
   const connected = status.edges.find(e => e.edge === request.edge);
   if (!settings || request.generation !== connected?.controller.generation ||
     !s.unifi.networks.some(n => n.id === request.policy.network && n.edge === request.edge)) return refuse("Refresh the network.");
-  if (request.policy.redirect === "manage" && !connected.writes_enabled) return refuse("Controller writes unavailable.");
   s.unifi.suspended.delete(policyKey(request.edge, request.generation, request.policy.network));
   settings.networks = [...(settings.networks ?? []).filter(p => p.network !== request.policy.network), request.policy];
   const intent = intents(s, "edges").get(request.edge);

@@ -114,7 +114,7 @@ export function SiteNetworksPage() {
       {policies.error && <p role="alert">Network policies unavailable. {errorMessage(policies.error)}</p>}
       {!policies.isError && policies.data?.map((p) => (
         <React.Fragment key={inventoryKey(p.edge, p.network)}>
-          {!p.name && (p.policy.redirect && p.policy.redirect !== "off" || p.policy.destination && p.policy.destination !== "off") &&
+          {!p.name && (p.policy.ipv6 === "redirect" || p.policy.destination && p.policy.destination !== "off") &&
             <MissingPolicy view={p} />}
           {p.nat.filter((r) => r.state === "cleanup_pending").map((rule) =>
             <Cleanup key={rule.marker ?? rule.key} view={p} rule={rule} />)}

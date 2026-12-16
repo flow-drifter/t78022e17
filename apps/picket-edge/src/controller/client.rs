@@ -21,7 +21,6 @@ pub mod code {
     pub const UNSUPPORTED: &str = "unsupported";
     /// Core's grant names another controller generation, or it no longer asks for the write.
     pub const NOT_GRANTED: &str = "not_granted";
-    pub const READ_ONLY: &str = "read_only";
     pub const MISMATCH: &str = "mismatch";
     /// The controller has a record of a client the write needed it to have none of.
     pub const CLIENT_KNOWN: &str = "client_known";

@@ -1,34 +1,41 @@
 # DNS redirection and destination access per UniFi network
 
-An edge sets three things for each UniFi network, by the network's controller id. Redirection and destination access start off. When redirection is enabled,
-IPv6 DNS defaults to rejection.
+Picket redirects the port-53 traffic of every network that has a DNS profile, and leaves the
+others to UniFi. There is no switch: assign the network a profile to redirect it, and take the
+profile away to stop. For each address family the edge keeps one DNAT rule of its own in UniFi and
+proves on the gateway that queries reach it.
+
+Without a profile a network's devices get no answer from Picket, so a redirect there would only cut
+their DNS off. That is also why connecting a controller redirects nothing by itself.
+
+An edge also sets two things for each UniFi network, by the network's controller id:
 
 | Setting | Values | Effect |
 | --- | --- | --- |
-| `redirect` | `off`, `check`, `manage` | `check` proves coverage on the gateway and reads the controller's NAT rules without writing. `manage` also keeps Picket's own port-53 DNAT rule per family in UniFi. |
-| `ipv6` | `reject`, `redirect` | With `reject`, the helper rejects IPv6 DNS on the network. With `redirect`, IPv6 DNS needs its own rule and an IPv6 gateway address on the network. |
-| `destination` | `off`, `monitor`, `enforce` | Monitor counts misses without opening destinations; Enforce opens destinations only above a verified UniFi block. |
+| `ipv6` | `reject` (default), `redirect` | What happens to IPv6 DNS while the network has a profile. With `reject`, the helper rejects it. With `redirect`, it needs its own rule and an IPv6 gateway address on the network. |
+| `destination` | `off` (default), `monitor`, `enforce` | Monitor counts misses without opening destinations; Enforce opens destinations only above a verified UniFi block. |
 
-An edge sets at most 64 network policies; each redirected family is one NAT
-intent in that edge's own manifest.
+An edge sets at most 64 network policies and redirects at most 64 networks; each redirected family
+is one NAT intent in that edge's own manifest. A routed (VPN) network is never redirected.
 
-## Before enabling a network
+## Before assigning a profile
 
-Select the edge in **Networks**. Check the network, choose a DNS
-profile, then configure interception and destination access separately.
-Use Check for existing redirects. Manage needs an API key that may write. Check both
-families on the reporting edge before relying on the change. Monitor and
-Off leave UniFi blocks in effect. Moving from Enforce to either mode can
-therefore interrupt traffic.
+An administrator's own rule on the network's port 53 is a conflict: Picket writes nothing until it
+is gone. Remove it in UniFi first. Check both families on the reporting edge before relying on the
+change. A device whose profile comes from its own group is redirected only on a network with a
+profile: to answer only some devices, give the network a profile that blocks everything and those
+devices their own.
 
-The save confirms this policy for the edge and its controller generation.
+Monitor and Off leave UniFi blocks in effect. Moving from Enforce to either mode can therefore
+interrupt traffic.
+
+Saving the two settings confirms them for the edge and its controller generation.
 [Replacing the controller or its credentials](unifi-controller.md#replacing-the-controller)
-suspends it. A direct edge settings change cannot confirm a policy. Removing a
-policy and restoring the same settings does not restore its approval. During
-suspension Picket withholds the policy and retains the record of existing
-redirects. Inspect those redirects before disconnecting an edge. After a
-complete read, review and confirm each policy in Networks, including policies
-whose settings did not change.
+suspends them, and the network's profile with them. A direct edge settings change cannot confirm a
+policy. Removing a policy and restoring the same settings does not restore its approval. During
+suspension Picket withholds the policy and keeps the existing redirects. Inspect those redirects
+before disconnecting an edge. After a complete read, review and confirm each profile and policy in
+Networks, including those whose settings did not change.
 
 ## API
 
@@ -36,18 +43,16 @@ whose settings did not change.
   each edge's controller (WAN networks left out), plus a row for each network whose
   policy names a network gone from the read, and for each network with Picket rules left over
   from a controller or network gone. A row carries `edge`, `network`, `name`, `policy`,
-  `status` (what the edge last reported under its controller generation in force, or null),
+  `redirect` (whether the network has a profile in force), `status` (what the edge last reported under its controller generation in force, or null),
   `status_at`, `nat` (the edge's result per family, and a `cleanup_pending` result
-  per rule still to clean up), `generation`, `editable`, `can_manage`, `off_only`, `suspended` and
+  per rule still to clean up), `generation`, `editable`, `off_only`, `suspended` and
   `reason`. A suspended row gives the reason for suspension. Status is shown only
   for a report under the applicable policy and controller generation.
 - `PUT /api/ui/v1/unifi/network-policies` takes `{edge, generation, policy}` from a row.
   Core checks the edge's controller generation is still that one, the network is in the edge's
   latest read,
-  enabled, not routed, and for `manage` that the key may write and the read found
-  a NAT endpoint. It then saves the edge with that one policy changed, through the edge's usual
-  config checks. Setting both redirection and destination access to Off removes
-  the policy regardless of the IPv6 choice. A missing, disabled or routed network
+  enabled and not routed. It then saves the edge with that one policy changed, through the edge's
+  usual config checks. The default policy (`reject` and `off`) removes the saved one. A missing, disabled or routed network
   can still have its saved policy removed. An `off_only` row permits only removal.
   The response includes the resulting row.
 - `DELETE /api/ui/v1/unifi/network-policies/cleanup/{marker}` dismisses a rule Picket can't
@@ -82,8 +87,8 @@ destination access (`active`, `no_block`, `partial` or `unavailable`) with a rea
 helper's current pass counts. A failed table or address read leaves the family unverified. A
 missing helper makes every family unavailable.
 
-The edge reports each NAT intent separately (`verified`, `present`, `missing`,
-`conflict`, `read_only`, `unsupported`, `no_target`, `failed`) and each rule
+The edge reports each NAT intent separately (`verified`, `accepted`, `missing`,
+`conflict`, `unsupported`, `no_target`, `failed`) and each rule
 Picket created (`owned`, `creating`, `removed`, `unproven`, `released`, `unknown`). A rule the
 controller accepted is not protection until the edge proves the traffic reaches its listener.
 
@@ -136,16 +141,16 @@ same id.
 - **Outage.** Core keeps the last target of an edge that stops reporting, so the redirect stays
   and DNS on that network fails closed. A helper that is unavailable makes coverage
   `unavailable`, never a proof.
-- **Planned stop.** The edge logs `unifi_redirect_stop` naming the managed networks.
+- **Planned stop.** The edge logs `unifi_redirect_stop` naming the redirected networks.
 - **Local recovery.** On the gateway, `picket-edge-helper dns-bypass on` lets port-53 traffic
   skip every nat rule, UniFi's included, without core or the controller. Run
   `picket-edge-helper dns-bypass off` once the edge is back. The setting survives restarts, and
   no redirect is reported in place while it is on.
-- **Turning off a policy.** The intents go; the rules stay listed for removal and show as
+- **Taking a network's profile away.** The intents go; the rules stay listed for removal and show as
   `cleanup_pending` on their network's row (a row of their own when the network is gone from
   the read) until the edge reads the removal back. Removing the edge's controller leaves its
   rules for a person to remove in UniFi and dismiss; an edge can't be deleted while it has a
-  controller. A read-only key or writes turned off keep them, with the reason.
+  controller.
   Core tells the serving edge to retain old DNS listeners while a removed
   network or address family still has a recorded redirect. Cleanup on one
   network can therefore delay closing old listeners on the same edge.
@@ -158,7 +163,8 @@ same id.
 
 ## Limits
 
-- The rule body was not captured from a live controller for this release. Verification relies on
-  the read-back and on the edge's coverage check.
+- The IPv6 rule body, and a redirect on a guest network, were not tried on a live controller with
+  this release's rule ([benchmarks](benchmarks/unifi-network-api.md)). Verification relies on the
+  read-back and on the edge's coverage check.
 - A rule proven gone is forgotten only once its edge reports it; tombstones are kept
   without bound.

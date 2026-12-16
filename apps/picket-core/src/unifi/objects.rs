@@ -251,7 +251,7 @@ pub async fn reconcile(state: &AppState, model: &Model, inputs: &Inputs) -> Core
             .filter_map(|op| answered(op).filter(|w| w.state == "failed").map(|w| (op, w)))
             .collect();
         alerts.extend(problems(edge, inv, model, &deletions, &failed));
-        let usable = super::api::writable_read(&c, multi_site, reads.1.as_ref(), now).is_ok()
+        let usable = super::api::recent_read(&c, multi_site, reads.1.as_ref(), now).is_ok()
             && !snap.ahead_of(now)
             && snap.expires_at(&c) > now.as_second();
         let ops: Vec<WriteOp> = want

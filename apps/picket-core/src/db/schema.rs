@@ -144,9 +144,13 @@ pub struct Schema {
 /// Version 52: groups and tags map by name, so `unifi_bindings` holds networks only;
 /// `unifi_deletions` keeps those of deleted profiles.
 /// Version 53: `temp_allows` keeps the profile a name's allow is for.
+/// Version 54: a network's DNS is redirected while it has a DNS profile, so
+/// `unifi_network_approvals.redirect` is gone and `unifi_network_status.redirect` is a flag; a key
+/// that can only read is refused, so `unifi_reads.role` is gone; and so is
+/// `unifi_nat_results.matched`.
 pub const CORE: Schema = Schema {
     name: "core.db",
-    version: 53,
+    version: 54,
     sql: CORE_SQL,
 };
 
@@ -2201,7 +2205,6 @@ CREATE TABLE unifi_reads (
     received_at TEXT NOT NULL,
     complete INTEGER NOT NULL,
     version TEXT,
-    role TEXT NOT NULL,
     cap_groups INTEGER NOT NULL,
     cap_tags INTEGER NOT NULL,
     cap_adoption INTEGER NOT NULL,
@@ -2304,9 +2307,9 @@ CREATE TABLE unifi_network_status (
     target TEXT,
     target_at TEXT,
     reported_at TEXT NOT NULL,
-    -- The policy the edge applied when it reported this (`unifi_nat::RedirectMode`, `Ipv6Dns`,
-    -- `FwMode` as text): a report of another policy is never shown as the current one's.
-    redirect TEXT NOT NULL,
+    -- What the edge applied when it reported this (`unifi_nat::AppliedNetwork`; `Ipv6Dns` and
+    -- `FwMode` as text): a report of anything else is never shown as the current one's.
+    redirect INTEGER NOT NULL,
     ipv6 TEXT NOT NULL,
     destination TEXT NOT NULL,
     PRIMARY KEY (edge_id, network_id, family)
@@ -2315,14 +2318,13 @@ CREATE TABLE unifi_network_status (
 -- Per edge and network, the policy an operator confirmed through
 -- `PUT unifi/network-policies` (#729), under the edge's controller generation it was confirmed
 -- for. The policy in the edge's settings applies only while it equals this one and the edge's
--- controller generation in force is this one; otherwise it is suspended (the edge gets it off,
--- and core asks it for no NAT rule and removes none of its rules) until it is confirmed again.
+-- controller generation in force is this one; otherwise it is suspended (the edge gets the default
+-- one, and core removes none of the network's NAT rules) until it is confirmed again.
 -- Only that request writes it: no other save of the edge confirms anything.
 CREATE TABLE unifi_network_approvals (
     edge_id TEXT NOT NULL,
     network_id TEXT NOT NULL,
     generation TEXT NOT NULL,
-    redirect TEXT NOT NULL,
     ipv6 TEXT NOT NULL,
     destination TEXT NOT NULL,
     approved_at TEXT NOT NULL,
@@ -2342,7 +2344,6 @@ CREATE TABLE unifi_nat_results (
     state TEXT NOT NULL,
     rule_id TEXT,
     marker TEXT,
-    matched TEXT,
     conflicts TEXT NOT NULL,
     drift INTEGER NOT NULL,
     error_code TEXT,

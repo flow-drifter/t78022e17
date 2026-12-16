@@ -3,7 +3,7 @@
 //! connection, never from the DNS path.
 //!
 //! Endpoint (UniFi Network 11.1.61): `GET`/`POST /proxy/network/v2/api/site/<site>/nat`,
-//! `PUT`/`DELETE …/nat/<id>`. A `manage` intent gets one network-scoped DNAT rule per family:
+//! `PUT`/`DELETE …/nat/<id>`. An intent gets one network-scoped DNAT rule:
 //! ingress the network's id, any source, any destination address, TCP and UDP to port 53,
 //! translated to the edge's proven listener. The body Picket sends is its best
 //! reading of the controller's own rules ([`desired_body`]); nothing is taken as done until a
@@ -34,8 +34,6 @@
 //! - **Administrators' rules** are never changed. One that also redirects, or excludes, the
 //!   network's port-53 traffic is a `conflict`: Picket then writes nothing for that intent, and
 //!   says which of them carry Picket's label without being proven Picket's.
-//! - **Check** reads and reports (`present`, `missing`, `conflict`) and writes nothing; neither
-//!   does a key whose role is read-only.
 //! - **Update in place:** a rule Picket owns that differs from what is wanted (a new listener,
 //!   a drift) is put back with `PUT` under the same id, every other field as read.
 //! - **Removal** happens only when core asks for it by marker ([`NatRule::remove`]): a missing
@@ -51,10 +49,10 @@ use async_trait::async_trait;
 use http::Method;
 use serde_json::{Value, json};
 
-use picket_api::unifi::{ControllerError, Role};
+use picket_api::unifi::ControllerError;
 use picket_api::unifi_nat::{
     DNS_PORT, Family, MAX_NAT_RULES, NAT_DESCRIPTION_PREFIX, NatIntent, NatResult, NatRule, NatState,
-    RedirectMode, RuleState,
+    RuleState,
 };
 
 use picket_unifi::api::{Meta, nat_path};
@@ -74,36 +72,15 @@ pub trait Store: Send + Sync {
     async fn may_write(&self) -> Result<(), ControllerError>;
 }
 
-/// The pass's gates before a write: [`Context::write_gate`], then the store's grant.
-async fn gate(ctx: &Context, store: &dyn Store) -> Option<(NatState, ControllerError)> {
-    if let Some(g) = ctx.write_gate() {
-        return Some(g);
-    }
-    store.may_write().await.err().map(|e| (NatState::Failed, e))
-}
-
 /// What a pass may do.
 #[derive(Clone, Debug)]
 pub struct Context {
     /// The name the controller's site's API paths use, from the last complete read.
     pub site: Option<String>,
-    /// The key's role, from the last complete read.
-    pub role: Role,
     /// The controller generation of the config in force.
     pub generation: String,
     /// Unix seconds, for results.
     pub now: i64,
-}
-
-impl Context {
-    fn write_gate(&self) -> Option<(NatState, ControllerError)> {
-        (self.role != Role::Admin).then(|| {
-            (
-                NatState::ReadOnly,
-                ControllerError::new(code::READ_ONLY, "the API key's role doesn't permit writes"),
-            )
-        })
-    }
 }
 
 fn family_text(f: Family) -> &'static str {
@@ -505,12 +482,7 @@ pub async fn reconcile(
             out.retry |= r.state == NatState::Failed || r.state == NatState::Accepted;
             out.results.insert(intent.key.clone(), r);
         }
-        // Removals core asked for, and duplicates of a managed intent's rule.
-        let managed: BTreeSet<&str> = intents
-            .iter()
-            .filter(|i| i.mode == RedirectMode::Manage)
-            .map(|i| i.key.as_str())
-            .collect();
+        // Removals core asked for, and duplicates of an intent's rule.
         // The rule kept, once it is read back as wanted: until then another may be the one that works.
         let mut primary: BTreeMap<String, String> = BTreeMap::new();
         for i in &intents {
@@ -527,11 +499,10 @@ pub async fn reconcile(
             .filter(|(_, r)| r.state == RuleState::Owned)
             .filter(|(_, r)| {
                 if wanted.contains(r.key.as_str()) {
-                    // An intent still wants the key: only a second rule for a managed one goes.
-                    managed.contains(r.key.as_str())
-                        && primary
-                            .get(&r.key)
-                            .is_some_and(|id| Some(id) != r.rule_id.as_ref())
+                    // An intent still wants the key: only a second rule for it goes.
+                    primary
+                        .get(&r.key)
+                        .is_some_and(|id| Some(id) != r.rule_id.as_ref())
                 } else {
                     r.remove
                 }
@@ -671,9 +642,9 @@ async fn remove(
             r.error = e;
         }
     };
-    if let Some((state, e)) = gate(ctx, store).await {
+    if let Err(e) = store.may_write().await {
         set(out, RuleState::Owned, Some(e));
-        out.retry |= state == NatState::Failed;
+        out.retry = true;
         return;
     }
     match send(client, store, Method::DELETE, &nat_path(name, Some(&id)), None).await {
@@ -726,43 +697,11 @@ fn labelled(others: &[&Rule]) -> Option<ControllerError> {
         ControllerError::new(
             "conflict",
             format!(
-                "rule {} carries Picket's label but isn't proven Picket's (made under another controller connection, changed or copied): remove it in UniFi, or turn this network's redirect to check",
+                "rule {} carries Picket's label but isn't proven Picket's (made under another controller connection, changed or copied): remove it in UniFi",
                 ids.join(", ")
             ),
         )
     })
-}
-
-/// Report the matching rule and conflicts without adopting or changing any rule.
-fn check_only(intent: &NatIntent, own: Option<&Rule>, others: &[&Rule], mut res: NatResult) -> NatResult {
-    let matched = intent.target.and_then(|t| {
-        others
-            .iter()
-            .find(|r| r.is_wanted(intent, t))
-            .map(|r| r.id.clone())
-    });
-
-    let conflicting: Vec<&Rule> = others
-        .iter()
-        .copied()
-        .filter(|r| Some(&r.id) != matched.as_ref())
-        .collect();
-    res.conflicts = conflicting.iter().map(|r| r.id.clone()).collect();
-    res.error = labelled(&conflicting);
-    let own_ok = matches!((own, intent.target), (Some(r), Some(t)) if r.is_wanted(intent, t));
-    res.state = if !res.conflicts.is_empty() {
-        NatState::Conflict
-    } else if own_ok {
-        NatState::Verified
-    } else if matched.is_some() {
-        NatState::Present
-    } else if intent.target.is_none() {
-        NatState::NoTarget
-    } else {
-        NatState::Missing
-    };
-    res.matched = matched;
-    res
 }
 
 fn next_rule_index(rules: &[Rule]) -> Option<u64> {
@@ -864,10 +803,6 @@ async fn one(
         .iter()
         .filter(|r| !ours.contains(&r.id) && r.touches(&intent.network, intent.family))
         .collect();
-    if intent.mode != RedirectMode::Manage {
-        return check_only(intent, own.as_ref().map(|(_, rule)| rule), &others, res);
-    }
-
     res.conflicts = others.iter().map(|r| r.id.clone()).collect();
     if !res.conflicts.is_empty() {
         res.error = labelled(&others);
@@ -886,8 +821,7 @@ async fn one(
     }
     // A write is needed: Picket's own rule changed or gone, a new target, or no rule yet.
     res.drift = own.is_some();
-    if let Some((state, e)) = gate(ctx, store).await {
-        res.state = state;
+    if let Err(e) = store.may_write().await {
         res.error = Some(e);
         return res;
     }
@@ -1033,7 +967,6 @@ mod tests {
             edge: "e1".into(),
             network: "aaaaaaaaaaaaaaaaaaaaaaaa".into(),
             family: Family::Ipv4,
-            mode: RedirectMode::Manage,
             target: target.map(|t| t.parse().unwrap()),
         }
     }

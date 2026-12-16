@@ -372,9 +372,6 @@ fn sanitize_nat(
         if !id_ok(&v.rule_id) {
             v.rule_id = None;
         }
-        if !id_ok(&v.matched) {
-            v.matched = None;
-        }
         if v.marker
             .as_deref()
             .is_some_and(|m| !picket_api::unifi_nat::is_marker(m))
@@ -412,12 +409,12 @@ fn sanitize_nat(
     *controller_nat_rules = rules;
 }
 
-/// `unifi_networks` (#729): at most one entry per policy an edge may carry, ids as the
+/// `unifi_networks` (#729): at most one entry per network an edge's config names, ids as the
 /// controller makes them, two families each, bounded text.
 fn sanitize_networks(list: &mut Vec<picket_api::unifi_nat::NetworkStatus>) {
     let mut seen = std::collections::BTreeSet::new();
     list.retain(|n| picket_api::unifi::is_object_id(&n.network) && seen.insert(n.network.clone()));
-    list.truncate(picket_api::unifi_nat::MAX_NETWORK_POLICIES);
+    list.truncate(picket_api::unifi_nat::MAX_APPLIED_NETWORKS);
     for n in list.iter_mut() {
         cut(&mut n.generation, 64);
         if let Some(i) = &mut n.interface {
