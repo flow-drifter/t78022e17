@@ -343,19 +343,6 @@ function fixture(s: DemoState, path: string, q: URLSearchParams): Answer | null 
  * Investigate area's (demo/investigate.ts), the Network area's (demo/network.ts) and the System
  * area's (demo/system.ts) around everything else. Each answers what is its own and passes on the rest.
  */
-/** How many settings each object of a kind overrides, as core counts them (`config::overrides`): `read` answers a demo read. */
-function overrideCounts(kind: string, read: (path: string) => Answer): Record<string, number> {
-  const own = new Set(["config.servers", "upstreams", "exclude"]);
-  const items = (read(`/${kind}`).body as { items: { id: string; owner?: string | null }[] }).items.filter((x) => !x.owner);
-  const counts = items.map(({ id }) => {
-    const view = read(`/${kind}/${id}/resolved`);
-    const provenance = view.status === 200 ? (view.body as { provenance: Record<string, { source: string }> }).provenance : {};
-    const set = Object.entries(provenance).flatMap(([path, p]) => (p.source === "override" ? [path.replace(/^(config\.[^.]+)\..*$/, "$1")] : []));
-    return [id, new Set(set.filter((x) => !own.has(x))).size] as const;
-  });
-  return Object.fromEntries(counts.filter(([, n]) => n > 0));
-}
-
 export function handle(s: DemoState, method: string, rawPath: string, q: URLSearchParams, body: unknown, now = Date.now()): Answer {
   const before = { ...s.config };
   const a = withSession(withInvestigate(withRevisions(withSettingsVersion(withNetwork(withSystem(rest), publishConfig)))))(s, method, rawPath, q, body, now);
@@ -408,11 +395,6 @@ function rest(s: DemoState, method: string, rawPath: string, q: URLSearchParams,
     if (seg[0] === "edges" && seg[2] === "status") {
       const st = edgeStatus(s, seg[1], s.fixtures["/edges/e-cacc845b/status"] as Record<string, unknown>);
       return st ? ok(st) : notFound("edge");
-    }
-    // How many settings each object overrides, from the demo's own views of them.
-    if (path === "/override-counts") {
-      const kinds = ["edges", "feed-providers", "feeds", "lookup-providers", "profiles", "upstream-groups", "upstreams"];
-      return ok(Object.fromEntries(kinds.map((kind) => [kind.replace("-", "_"), overrideCounts(kind, (p) => rest(s, "GET", p, new URLSearchParams(), undefined, now))])));
     }
     // Profiles and edges with live defaults (#71): what each sets here, what it inherits.
     if (seg[0] === "profiles" && seg[2] === "resolved") {

@@ -93,7 +93,7 @@ const LISTENER: Holder = { one: "listener", many: "Listeners", entity: "listener
 const profileLabels = Object.fromEntries(Object.entries(FIELDS).map(([path, f]) => [path, f.label]));
 function inProfile(path: string): Place {
   const section = FIELDS[path as keyof typeof FIELDS].section as keyof typeof PROFILE_PARTS;
-  return { place: PROFILE_PARTS[section].title, search: { tab: PROFILE_PARTS[section].tab, step: section } };
+  return { place: PROFILE_PARTS[section].title, search: { tab: "settings", step: section } };
 }
 
 /** A manual list has no download to judge, so most gates are not on its page. */

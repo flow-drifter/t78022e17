@@ -36,8 +36,6 @@ export interface StepCard {
   warned?: boolean;
   /** It holds unsaved changes. */
   dirty?: boolean;
-  /** The page's tab it is on, where its settings are over more than one. */
-  tab?: string;
 }
 
 /** Cards that belong together; `order` draws them as steps that follow each other. A list inside `cards` is what happens at the same time. */
@@ -105,7 +103,7 @@ function Card({ card, current, held }: Readonly<{ card: StepCard; current: boole
   return (
     <Link
       to="."
-      search={((prev: Record<string, unknown>) => ({ ...prev, step: card.id, ...(card.tab === undefined ? {} : { tab: card.tab }) })) as never}
+      search={((prev: Record<string, unknown>) => ({ ...prev, step: card.id })) as never}
       resetScroll={false}
       aria-current={current ? "true" : undefined}
       data-slot="step-card"
@@ -175,28 +173,23 @@ function Lane({ lane, current, held }: Readonly<{ lane: StepLane; current: strin
 }
 
 /**
- * The cards and, beside them (below them on a narrow page), the settings of the chosen one. `tab` is the open tab where the cards are
- * over more than one: the chosen card is one of this tab's.
+ * The cards and, beside them (below them on a narrow page), the settings of the chosen one: the first
+ * until the address names another.
  */
 export function Steps({
   label,
   lanes,
-  tab,
-  start,
   children,
 }: Readonly<{
   /** The cards' accessible name: "What this profile does". */
   label: string;
   lanes: StepLane[];
-  tab?: string;
-  /** The card that is open until the address names one; the first by default. */
-  start?: string;
   children: React.ReactNode;
 }>) {
   const search: { step?: unknown } = useSearch({ strict: false });
   const navigate = useNavigate();
-  const here = lanes.flatMap((l) => l.cards.flat()).filter((c) => c.tab === tab);
-  const current = (here.find((c) => c.id === search.step) ?? here.find((c) => c.id === start) ?? here[0])?.id ?? "";
+  const cards = lanes.flatMap((l) => l.cards.flat());
+  const current = (cards.find((c) => c.id === search.step) ?? cards[0])?.id ?? "";
   const [held, setHeld] = React.useState<Record<string, string>>({});
   const hold = React.useCallback((key: string, step: string, on: boolean) => setHeld(({ [key]: _, ...rest }) => (on ? { ...rest, [key]: step } : rest)), []);
   const open = React.useMemo(() => ({ step: current, hold }), [current, hold]);

@@ -200,7 +200,6 @@ export function invalidateConfig(qc: ReturnType<typeof useQueryClient>, kind?: E
 function refreshConfig(qc: ReturnType<typeof useQueryClient>, kind?: EntityKind): Promise<void> {
   const own = qc.invalidateQueries({ queryKey: kind ? qk.config(kind) : ["config"] });
   void qc.invalidateQueries({ queryKey: qk.issues });
-  void qc.invalidateQueries({ queryKey: qk.overrideCounts });
   void qc.invalidateQueries({ queryKey: qk.changes });
   // Statuses derive from definitions.
   if (!kind || kind === "feeds" || kind === "feed-providers" || kind === "proxies" || kind === "sqs-queues") {

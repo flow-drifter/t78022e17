@@ -340,9 +340,8 @@ How it looks, the same on every page whose settings inherit, Settings included:
   instead.
 - **The save bar says what a save does to the overrides**: "Unsaved changes · 1 new override · 2
   back to inherited".
-- **Lists say how many settings each object overrides** (core's `GET override-counts`), but for the
-  Profiles list, which says only what each profile blocks with. What is the object's own choice is no override: a `dns` provider's upstream group, a group's own upstreams and
-  the members it leaves out.
+- **What is the object's own choice is no override**: a `dns` provider's upstream group, a group's own
+  upstreams and the members it leaves out.
 - A preset is always named **"Preset: _title_ (`id`)"**, never "Inherits from _title_" (next to an
   object of the same name that read as one object inheriting from another), and the name links to
   the preset's entry in the **preset picker** (`features/presets/preset-link.tsx`).
@@ -576,8 +575,7 @@ and the open part's settings beside the cards (below them on a narrow page).
 - Where things happen in an order, the cards are drawn in it, with what happens at the same time
   grouped, and what they lead to at the end. The order is the code's, named at the head of each
   `features/<area>/steps.tsx`; a change to the pipeline changes the cards.
-- A card is a link (`?step=`), so Back, a reload and a shared link keep the part open. A profile's
-  two editing tabs show the same cards; one of the other tab's opens it there.
+- A card is a link (`?step=`), so Back, a reload and a shared link keep the part open.
 - Every part stays mounted. `focusField` opens the part a field is in before focusing it: the error
   summary's links use it, and anything else that leads to a field must.
 - Inside a part no section is collapsed. A page that creates an object has no cards: it shows its
@@ -600,15 +598,15 @@ save attempt, and core's (`ApiError.fieldErrors()`, also for a path inside a lis
   replaced by the milder "changed while you were editing";
 - unsaved changes count as a draft: leaving the page asks first.
 
-**One form across tabs.** An object page whose tabs edit the same object holds one
-`useFormState` above its tabs (a profile's Protection and Settings). Tabs are links (`?tab=`),
+**One form across tabs.** An object is edited on one tab, Settings: two tabs over one set of cards
+would be two ways to the same place. The page holds its `useFormState` above its tabs. Tabs are links (`?tab=`),
 so the page's draft guard is `usePageDraftGuard({ staysOnPage: true })`: a move that keeps the
 pathname passes, leaving the page still asks. The rules that keep one draft honest over several
 tabs:
 
 - a tab that holds unsaved changes or problems says so in its label, and a problem's link in the
   summary switches to its tab and opens the part its field is in before focusing it;
-- `FormShell` frames the editing tabs always, and the other tabs only while the form has
+- `FormShell` frames the Settings tab always, and the other tabs only while the form has
   something of its own to show (unsaved changes, a save in progress, a conflict, a failure), so
   a read-only tab never carries a lone Save button, and unsaved changes are never out of sight;
 - what saving changes (§6.9) is stated beside the save bar on every tab while there are unsaved
@@ -650,7 +648,7 @@ words from the saved value and the draft by one function (`changeLines` in
 `features/profiles/model.ts`): what starts to block after Save, what a changed block order
 changes and what it does not, what a trial records and that it changes no answer. It is used by
 the note beside the save bar and by the question asked before saving over someone else's
-change. Enforcing a trial is offered in two places (staged in the draft on Protection, confirmed
+change. Enforcing a trial is offered in two places (staged in the draft on Settings, confirmed
 at once on the trial's page); both use one transform (`enforceTrial`) and one statement of whom
 it reaches (`reachLines`), so they cannot disagree.
 

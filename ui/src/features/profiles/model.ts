@@ -236,42 +236,40 @@ export function copyOf(p: ProfileDef): Partial<ProfileDef> {
 // ---------------------------------------------------------------------------------------------
 // Fields
 
-export type ProfileTab = "protection" | "settings";
-
 /** Every field the form renders, by its path, with its label and where it lives. */
 export const FIELDS = {
-  name: { label: "Name", tab: "settings", section: "basics" },
-  id: { label: "Id", tab: "settings", section: "basics" },
-  upstream_group: { label: "Upstream group", tab: "settings", section: "basics" },
-  query_log: { label: "Query log", tab: "settings", section: "basics" },
-  block: { label: "Block bundles", tab: "protection", section: "block" },
-  allow: { label: "Allow bundles", tab: "protection", section: "allow" },
-  trial_bundles: { label: "Bundles on trial", tab: "protection", section: "trial" },
-  lookup_providers: { label: "Lookup providers", tab: "protection", section: "lookups" },
-  before_answer_budget_ms: { label: "Lookup time budget", tab: "protection", section: "lookups" },
-  "block_response.type": { label: "Blocked reply", tab: "protection", section: "blocked" },
-  "block_response.ipv4": { label: "IPv4 address", tab: "protection", section: "blocked" },
-  "block_response.ipv6": { label: "IPv6 address", tab: "protection", section: "blocked" },
-  "block_response.ttl": { label: "Blocked reply lifetime", tab: "protection", section: "blocked" },
-  "temporary_allows.self_service": { label: "Temporary allows", tab: "settings", section: "allows" },
-  "temporary_allows.ips": { label: "Allow addresses too", tab: "settings", section: "allows" },
-  "temporary_allows.max_duration": { label: "Longest allow", tab: "settings", section: "allows" },
-  "temporary_allows.max_active": { label: "Active allows per device", tab: "settings", section: "allows" },
-  "temporary_allows.rate_per_hour": { label: "New allows per hour", tab: "settings", section: "allows" },
-  "traffic_alerts.feed_categories": { label: "Feed categories that alert", tab: "settings", section: "alerts" },
-  "traffic_alerts.lookup_providers": { label: "Lookup providers that alert", tab: "settings", section: "alerts" },
-  "firewall.add_entries": { label: "Open the firewall for answers", tab: "settings", section: "firewall" },
-  "firewall.granularity": { label: "Who an entry covers", tab: "settings", section: "firewall" },
-  "firewall.grace_s": { label: "Grace after an answer expires", tab: "settings", section: "firewall" },
-  "firewall.on_full": { label: "When the firewall set is full", tab: "settings", section: "firewall" },
-  "firewall.confirm_before_answer": { label: "Confirm the firewall before answering", tab: "settings", section: "firewall" },
-  "ttl.min": { label: "Shortest answer lifetime", tab: "settings", section: "answers" },
-  "ttl.max": { label: "Longest answer lifetime", tab: "settings", section: "answers" },
-  response_checks: { label: "Answer checks", tab: "settings", section: "answers" },
-  private_reverse: { label: "Reverse lookups of private addresses", tab: "settings", section: "answers" },
-  forward_zones: { label: "Forward zones", tab: "settings", section: "answers" },
-  "browser_list.enabled": { label: "Publish browser lists", tab: "settings", section: "browser" },
-} satisfies Record<string, { label: string; tab: ProfileTab; section: string }>;
+  name: { label: "Name", section: "basics" },
+  id: { label: "Id", section: "basics" },
+  upstream_group: { label: "Upstream group", section: "basics" },
+  query_log: { label: "Query log", section: "basics" },
+  block: { label: "Block bundles", section: "block" },
+  allow: { label: "Allow bundles", section: "allow" },
+  trial_bundles: { label: "Bundles on trial", section: "trial" },
+  lookup_providers: { label: "Lookup providers", section: "lookups" },
+  before_answer_budget_ms: { label: "Lookup time budget", section: "lookups" },
+  "block_response.type": { label: "Blocked reply", section: "blocked" },
+  "block_response.ipv4": { label: "IPv4 address", section: "blocked" },
+  "block_response.ipv6": { label: "IPv6 address", section: "blocked" },
+  "block_response.ttl": { label: "Blocked reply lifetime", section: "blocked" },
+  "temporary_allows.self_service": { label: "Temporary allows", section: "allows" },
+  "temporary_allows.ips": { label: "Allow addresses too", section: "allows" },
+  "temporary_allows.max_duration": { label: "Longest allow", section: "allows" },
+  "temporary_allows.max_active": { label: "Active allows per device", section: "allows" },
+  "temporary_allows.rate_per_hour": { label: "New allows per hour", section: "allows" },
+  "traffic_alerts.feed_categories": { label: "Feed categories that alert", section: "alerts" },
+  "traffic_alerts.lookup_providers": { label: "Lookup providers that alert", section: "alerts" },
+  "firewall.add_entries": { label: "Open the firewall for answers", section: "firewall" },
+  "firewall.granularity": { label: "Who an entry covers", section: "firewall" },
+  "firewall.grace_s": { label: "Grace after an answer expires", section: "firewall" },
+  "firewall.on_full": { label: "When the firewall set is full", section: "firewall" },
+  "firewall.confirm_before_answer": { label: "Confirm the firewall before answering", section: "firewall" },
+  "ttl.min": { label: "Shortest answer lifetime", section: "answers" },
+  "ttl.max": { label: "Longest answer lifetime", section: "answers" },
+  response_checks: { label: "Answer checks", section: "answers" },
+  private_reverse: { label: "Reverse lookups of private addresses", section: "answers" },
+  forward_zones: { label: "Forward zones", section: "answers" },
+  "browser_list.enabled": { label: "Publish browser lists", section: "browser" },
+} satisfies Record<string, { label: string; section: string }>;
 
 export type ProfileField = keyof typeof FIELDS;
 
@@ -575,7 +573,7 @@ type Lists = Pick<ProfileValues, "block" | "trial_bundles">;
 /**
  * Enforce (core.md §12): the bundle leaves the trial list and joins the end of the block list.
  * Null when it is not on trial (any more). The one transform both ways of enforcing use: the
- * staged row on a profile's Protection tab and the trial page's action.
+ * staged row on a profile's Settings tab and the trial page's action.
  */
 export function enforceTrial<T extends { block?: string[]; trial_bundles?: string[] }>(p: T, bundle: string): T | null {
   if (!(p.trial_bundles ?? []).includes(bundle)) return null;

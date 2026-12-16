@@ -1,7 +1,6 @@
-// A profile's form state (DESIGN §6.8): one draft of the whole profile, which the Protection and
-// Settings parts both edit, so every staged change is saved by one Save and its impact is said
-// once. Used by the profile's page (the parts on tabs) and by New profile (the parts one after
-// the other).
+// A profile's form state (DESIGN §6.8): one draft of the whole profile, so every staged change is
+// saved by one Save and its impact is said once. Used by the profile's page (a card for each part)
+// and by New profile (the parts one after the other).
 import * as React from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { useNavigate } from "@tanstack/react-router";
@@ -21,7 +20,7 @@ import { at, mergeIntents, overlapsOf, sameJson } from "@/features/lists/inherit
 import { endFollow, followEffects, type Follow } from "@/features/rollout/follow";
 import { followConfigChange, useEdgeStatuses } from "@/features/rollout/rollout";
 import { getProfileResolved, profileFollowKey } from "./data";
-import { FIELDS, PROFILE_LAYERS, bodyOf, soundValues, changeLines, replacedLine, withoutSystem, changedFields, fieldOf, hiddenWhy, inheritIn, inheritedValues, overrideKey, overridesOf, overriddenSettings, provenanceOf, validateProfile, valueAt, valueWords, valuesOf, withOverride, type ProfileField, type ProfileTab, type ProfileValues } from "./model";
+import { FIELDS, PROFILE_LAYERS, bodyOf, soundValues, changeLines, replacedLine, withoutSystem, changedFields, fieldOf, hiddenWhy, inheritIn, inheritedValues, overrideKey, overridesOf, overriddenSettings, provenanceOf, validateProfile, valueAt, valueWords, valuesOf, withOverride, type ProfileField, type ProfileValues } from "./model";
 
 /** Both sides changed these paths: the reader is asked before mine replaces theirs (#71). */
 /** The firewall settings core checks together: confirming needs entries added. */
@@ -92,8 +91,8 @@ export interface ProfileFormApi {
   /** Problem path → why the form shows no control for its field now, for the error summary (`FormShell`'s `unshown`). */
   unshown: Record<string, string>;
   guard: ReturnType<typeof usePageDraftGuard>;
-  /** Which tabs hold unsaved changes and problems. */
-  marks: Record<ProfileTab, { dirty: boolean; errors: number }>;
+  /** How many problems have a field on the Settings tab. */
+  problems: number;
   /** What core warned about on the last save. */
   warnings: Issue[];
   /** Brings a problem's field into view: its tab, then the focus. Given to the page's click handler. */
@@ -109,8 +108,8 @@ export interface ProfileFormApi {
 }
 
 /**
- * The form of one profile. `tab` and `onTab` let a problem's link open the tab its field is on;
- * a page without tabs leaves them out.
+ * The form of one profile. `tab` lets a problem's link open the tab the fields are on; a page
+ * without tabs leaves it out.
  */
 export function useProfileForm({
   saved,
@@ -333,10 +332,6 @@ export function useProfileForm({
     return f ? FIELDS[f].section : null;
   };
   const dirtyFields = creating ? [] : changedFields(savedValues, v);
-  const marks = {
-    protection: { dirty: dirtyFields.some((f) => FIELDS[f].tab === "protection"), errors: [...byField.keys()].filter((f) => FIELDS[f].tab === "protection").length },
-    settings: { dirty: dirtyFields.some((f) => FIELDS[f].tab === "settings"), errors: [...byField.keys()].filter((f) => FIELDS[f].tab === "settings").length },
-  };
 
   // A problem's link: the error summary names each problem by its field; that field may be on
   // another tab or in a section that opens for its problem. Show it, then focus it.
@@ -364,7 +359,7 @@ export function useProfileForm({
     }
     // On another tab: open it, and focus the field once it is there.
     wanted.current = id;
-    if (tab !== undefined && tab !== FIELDS[owner].tab) void navigate({ to: ".", search: ((prev: Record<string, unknown>) => ({ ...prev, tab: FIELDS[owner].tab })) as never });
+    if (tab !== undefined && tab !== "settings") void navigate({ to: ".", search: ((prev: Record<string, unknown>) => ({ ...prev, tab: "settings" })) as never });
   };
 
   const dialogs = (
@@ -430,7 +425,7 @@ export function useProfileForm({
     labels,
     unshown,
     guard,
-    marks,
+    problems: byField.size,
     warnings,
     onProblemLink,
     dialogs,

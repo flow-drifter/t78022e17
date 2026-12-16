@@ -1,4 +1,4 @@
-// What a profile does to a query, as the cards its two editing tabs open with
+// What a profile does to a query, as the cards its Settings tab opens with
 // (`patterns/steps.tsx`). The order is the edge's (`apps/picket-edge/src/dns/pipeline.rs`): a temporary
 // allow and the allow bundles are read before the block bundles, and the lookups asked before
 // answering run while the name is resolved. A card's id is its fields' `section` (model.ts).
@@ -6,23 +6,23 @@ import { BellIcon, BugPlayIcon, GlobeIcon, HourglassIcon, MessageSquareXIcon, Sc
 import { Steps, type StepCard, type StepLane } from "@/components/patterns/steps";
 import { formatNumber } from "@/lib/format";
 import { escapeControl } from "@/lib/text";
-import { profileWarnings, valueWords, type ProfileTab, type ProfileValues } from "./model";
+import { profileWarnings, valueWords, type ProfileValues } from "./model";
 import type { ProfileFormApi } from "./profile-form";
 
-/** The parts by id, which is the `section` of their fields, with the tab each is on. */
+/** The parts by id, which is the `section` of their fields. */
 export const PROFILE_PARTS = {
-  basics: { tab: "settings", title: "Basics", icon: SlidersHorizontalIcon },
-  allows: { tab: "settings", title: "Temporary allows", icon: HourglassIcon },
-  allow: { tab: "protection", title: "Allow bundles", icon: ShieldCheckIcon },
-  block: { tab: "protection", title: "Block bundles", icon: ShieldBanIcon },
-  lookups: { tab: "protection", title: "Lookup providers", icon: ScanSearchIcon },
-  answers: { tab: "settings", title: "Answers and resolution", icon: TimerIcon },
-  firewall: { tab: "settings", title: "Edge firewall", icon: BrickWallShieldIcon },
-  blocked: { tab: "protection", title: "Blocked replies", icon: MessageSquareXIcon },
-  trial: { tab: "protection", title: "Bundles on trial", icon: BugPlayIcon },
-  alerts: { tab: "settings", title: "Traffic alert rules", icon: BellIcon },
-  browser: { tab: "settings", title: "Browser lists", icon: GlobeIcon },
-} satisfies Record<string, { tab: ProfileTab; title: string; icon: LucideIcon }>;
+  basics: { title: "Basics", icon: SlidersHorizontalIcon },
+  allows: { title: "Temporary allows", icon: HourglassIcon },
+  allow: { title: "Allow bundles", icon: ShieldCheckIcon },
+  block: { title: "Block bundles", icon: ShieldBanIcon },
+  lookups: { title: "Lookup providers", icon: ScanSearchIcon },
+  answers: { title: "Answers and resolution", icon: TimerIcon },
+  firewall: { title: "Edge firewall", icon: BrickWallShieldIcon },
+  blocked: { title: "Blocked replies", icon: MessageSquareXIcon },
+  trial: { title: "Bundles on trial", icon: BugPlayIcon },
+  alerts: { title: "Traffic alert rules", icon: BellIcon },
+  browser: { title: "Browser lists", icon: GlobeIcon },
+} satisfies Record<string, { title: string; icon: LucideIcon }>;
 
 const few = (ids: string[]) => (ids.length <= 2 ? ids.map(escapeControl).join(", then ") : `${escapeControl(ids[0] ?? "")} and ${formatNumber(ids.length - 1)} more`);
 
@@ -50,7 +50,7 @@ const SAYS: Record<keyof typeof PROFILE_PARTS, (v: ProfileValues) => string> = {
   browser: (v) => (v.browser_list.enabled ? "Published for a browser's content blocker" : "Not published"),
 };
 
-export function ProfileSteps({ api, tab, children }: Readonly<{ api: ProfileFormApi; tab: ProfileTab; children: React.ReactNode }>) {
+export function ProfileSteps({ api, children }: Readonly<{ api: ProfileFormApi; children: React.ReactNode }>) {
   const warn = profileWarnings(api.v);
   const card = (id: keyof typeof PROFILE_PARTS): StepCard => ({ id, ...PROFILE_PARTS[id], says: SAYS[id](api.v), warned: warn[id] !== undefined, ...api.marksIn(id) });
   const lanes: StepLane[] = [
@@ -59,26 +59,15 @@ export function ProfileSteps({ api, tab, children }: Readonly<{ api: ProfileForm
       title: "What happens to a query, in order",
       ends: "Reply to the device",
       order: true,
-      cards: [
-        card("allows"),
-        card("allow"),
-        card("block"),
-        [card("lookups"), card("answers")],
-        card("firewall"),
-      ],
+      cards: [card("allows"), card("allow"), card("block"), [card("lookups"), card("answers")], card("firewall")],
     },
     {
       title: "Around it",
-      cards: [
-        card("blocked"),
-        card("trial"),
-        card("alerts"),
-        card("browser"),
-      ],
+      cards: [card("blocked"), card("trial"), card("alerts"), card("browser")],
     },
   ];
   return (
-    <Steps label="What this profile does" lanes={lanes} tab={tab} start={tab === "settings" ? "basics" : "block"}>
+    <Steps label="What this profile does" lanes={lanes}>
       {children}
     </Steps>
   );

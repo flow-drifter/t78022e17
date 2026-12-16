@@ -2873,15 +2873,6 @@
    "open_findings": 0
   }
  ],
- "/override-counts": {
-  "edges": {},
-  "feed_providers": {},
-  "feeds": {},
-  "lookup_providers": {},
-  "profiles": {},
-  "upstream_groups": {},
-  "upstreams": {}
- },
  "/upstream-presets": [
   {
    "id": "cloudflare",

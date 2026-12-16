@@ -33,10 +33,8 @@ describe("a profile's settings", () => {
     expect(fieldOf("Id")).toHaveTextContent("A profile's id never changes");
     expect(screen.queryByRole("textbox", { name: "Id" })).toBeNull();
 
-    // A card of the other tab opens it there.
     expect(card(/^Blocked replies/)).not.toHaveTextContent("overridden");
     await user.click(card(/^Blocked replies/));
-    await waitFor(() => expect(tab(/^Protection/)).toHaveAttribute("aria-selected", "true"), T);
     const ttl = screen.getByLabelText("Blocked reply lifetime");
     expect(ttl).toHaveValue(10);
     expect(fieldOf("Blocked reply lifetime").querySelector("[data-provenance]")).toHaveTextContent("Picket default");
@@ -298,13 +296,13 @@ describe("a profile changed elsewhere", () => {
   it("follows core while nothing is unsaved, so a later save keeps what was changed elsewhere", async () => {
     const user = userEvent.setup();
     const c = core();
-    const { queryClient } = renderApp("/profiles/kids?tab=protection&step=trial");
+    const { queryClient } = renderApp("/profiles/kids?tab=settings&step=trial");
     await screen.findByRole("button", { name: "Enforce block-new" }, T);
     c.elsewhere("kids", enforcedElsewhere);
     await act(() => queryClient.invalidateQueries({ queryKey: PROFILES }));
     await waitFor(() => expect(screen.getByRole("group", { name: "Bundles on trial" })).toHaveTextContent("No bundle is on trial."), T);
     expect(screen.queryByText(/changed elsewhere/)).toBeNull();
-    await user.click(tab(/^Settings/));
+    await user.click(card(/^Basics/));
     await user.type(await screen.findByLabelText("Name", undefined, T), " two");
     await user.click(screen.getByRole("button", { name: "Save profile" }));
     await waitFor(() => expect(puts(c.calls)).toHaveLength(1), T);
@@ -359,7 +357,7 @@ describe("a profile changed elsewhere", () => {
   it("says in words what saving mine replaces when both sides changed the lists core checks together", async () => {
     const user = userEvent.setup();
     const c = core();
-    renderApp("/profiles/kids?tab=protection&step=trial");
+    renderApp("/profiles/kids?tab=settings&step=trial");
     await screen.findByRole("combobox", { name: "Start a trial of a block bundle (Bundles on trial)" }, T);
     await user.click(within(await optionsOf(user, "Start a trial of a block bundle (Bundles on trial)")).getByRole("option", { name: "block-extra" }));
     c.elsewhere("kids", enforcedElsewhere);

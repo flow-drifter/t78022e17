@@ -275,7 +275,7 @@ describe("a bundle's settings", () => {
     // Core validates the whole configuration after a delete: a profile naming a bundle that is gone is refused.
     const why = await screen.findByText(/Core refuses to delete a bundle that something still names/, undefined, T);
     const panel = why.closest("section") ?? why.parentElement!.parentElement!;
-    expect(within(panel).getByRole("link", { name: "Default" })).toHaveAttribute("href", "/profiles/default?tab=protection&step=block");
+    expect(within(panel).getByRole("link", { name: "Default" })).toHaveAttribute("href", "/profiles/default?tab=settings&step=block");
     expect(panel).toHaveTextContent("Profile Default blocks with it.");
     expect(screen.queryByRole("button", { name: /Delete bundle/ })).toBeNull();
     expect(mutations(calls)).toHaveLength(0);

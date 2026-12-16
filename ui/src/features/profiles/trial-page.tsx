@@ -156,8 +156,8 @@ function Decide({ profile, bundleId, onTrial }: { profile: ProfileDef; bundleId:
           <Link to="/bundles/$bundleId" params={{ bundleId }} className="underline underline-offset-2">
             The bundle and its delivery to edges
           </Link>
-          <Link to="/profiles/$profileId" params={{ profileId: id }} search={{ tab: "protection", step: "trial" }} className="underline underline-offset-2">
-            The profile&apos;s protection
+          <Link to="/profiles/$profileId" params={{ profileId: id }} search={{ tab: "settings", step: "trial" }} className="underline underline-offset-2">
+            The profile&apos;s trials
           </Link>
         </p>
       </div>
@@ -328,7 +328,7 @@ export function TrialPage() {
         documentTitle={`Trial of ${bundleId} in ${profileId}`}
         crumbs={[
           { label: "Profiles", to: "/profiles" },
-          { label: <SafeText>{p?.name || profileId}</SafeText>, to: "/profiles/$profileId", params: { profileId }, search: { tab: "protection", step: "trial" } },
+          { label: <SafeText>{p?.name || profileId}</SafeText>, to: "/profiles/$profileId", params: { profileId }, search: { tab: "settings", step: "trial" } },
           { label: <>Trial of {escapeControl(bundleId)}</> },
         ]}
         badges={
