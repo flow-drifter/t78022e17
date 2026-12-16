@@ -6,8 +6,8 @@
 # dependency chain behind a violation.
 #
 # Usage: scripts/check-updater-deps.sh [extra cargo deny global flags, e.g. --target <triple>]
-# Needs cargo-deny (CI pins the version it installs: CARGO_DENY_VERSION in
-# .github/workflows/ci.yml). The workspace-wide policy is scripts/check-deny.sh.
+# Needs cargo-deny (CI pins the version it installs in
+# scripts/install-ci-tool.sh). The workspace-wide policy is scripts/check-deny.sh.
 set -eu
 
 cd "$(dirname "$0")/.."

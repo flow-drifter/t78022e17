@@ -4,8 +4,8 @@
 # configured in deny.toml at the repository root.
 #
 # Usage: scripts/check-deny.sh [advisories|bans|licenses|sources ...]
-# With no arguments it runs every check. Needs cargo-deny (CI pins the version it installs:
-# CARGO_DENY_VERSION in .github/workflows/ci.yml). The advisory check fetches the RustSec database
+# With no arguments it runs every check. Needs cargo-deny (CI pins the version it installs
+# in scripts/install-ci-tool.sh). The advisory check fetches the RustSec database
 # into $CARGO_HOME/advisory-dbs.
 set -eu
 

@@ -12,7 +12,7 @@ describe('CI', () => {
     const pkg = JSON.parse(read('../package.json')) as { devDependencies: Record<string, string> };
     const version = pkg.devDependencies['@playwright/test'];
     expect(version).toMatch(/^\d+\.\d+\.\d+$/);
-    const images = [...read('../../.github/workflows/ci.yml').matchAll(/mcr\.microsoft\.com\/playwright:v([0-9.]+)-\w+@sha256:[0-9a-f]{64}/g)].map((m) => m[1]);
+    const images = [...read('../../scripts/ci-versions.env').matchAll(/mcr\.microsoft\.com\/playwright:v([0-9.]+)-\w+@sha256:[0-9a-f]{64}/g)].map((m) => m[1]);
     expect(images).toEqual([version]);
   });
 });

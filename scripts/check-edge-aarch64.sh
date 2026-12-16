@@ -15,8 +15,8 @@
 # <target-dir>/aarch64-unknown-linux-gnu/release/<binary>. Safe to re-run: it writes nothing outside
 # the target directory.
 #
-# Needs: zig and cargo-zigbuild (CI pins ZIG_VERSION and CARGO_ZIGBUILD_VERSION in
-# .github/workflows/ci.yml), the toolchain's aarch64-unknown-linux-gnu target, and an objdump that
+# Needs: zig and cargo-zigbuild (CI pins them in scripts/ci-versions.env and
+# scripts/install-ci-tool.sh), the toolchain's aarch64-unknown-linux-gnu target, and an objdump that
 # reads aarch64 ELF: $OBJDUMP if set, else aarch64-linux-gnu-objdump, llvm-objdump on PATH, the
 # toolchain's llvm-objdump (`rustup component add llvm-tools`), or a multiarch objdump.
 set -eu

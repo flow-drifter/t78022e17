@@ -1,0 +1,82 @@
+name: renovate
+# Opens pull requests for the pinned versions Dependabot can't update (.github/renovate.json5;
+# docs/ci-security.md, "Renovate"). Weekly, after Dependabot's Monday runs (Australia/Sydney).
+on:
+  schedule:
+    - cron: '17 22 * * 0'
+  workflow_dispatch:
+  # A dry run for changes to the configuration or to the files it reads.
+  pull_request:
+    paths:
+      - .github/renovate.json5
+      - .github/workflows/renovate.yml
+      - scripts/ci-versions.env
+      - scripts/install-ci-tool.sh
+permissions:
+  contents: read
+env:
+  # Docker Hub refuses more, and then Renovate finds no release dates for its own image.
+  RENOVATE_DOCKER_MAX_PAGES: '10'
+concurrency:
+  group: renovate-${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  check:
+    name: Renovate dry run
+    if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository  # not on forks
+    runs-on: ubuntu-26.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Check the configuration
+        run: |
+          . scripts/ci-versions.env
+          docker run --rm -v "$PWD:/repo:ro" -w /repo "$RENOVATE_IMAGE" renovate-config-validator --strict --no-global .github/renovate.json5
+
+      # The `local` platform reads this checkout and changes nothing.
+      - name: Look up every version
+        env:
+          GITHUB_COM_TOKEN: ${{ github.token }}
+        run: |
+          . scripts/ci-versions.env
+          mkdir -m 777 "$RUNNER_TEMP/renovate"
+          docker run --rm -v "$PWD:/repo:ro" -w /repo -v "$RUNNER_TEMP/renovate:/out" \
+            -e GITHUB_COM_TOKEN -e RENOVATE_DOCKER_MAX_PAGES -e RENOVATE_PLATFORM=local \
+            -e RENOVATE_REPORT_TYPE=file -e RENOVATE_REPORT_PATH=/out/report.json "$RENOVATE_IMAGE"
+          jq -r '.repositories[].packageFiles[][].deps[] | select(.skipReason != "disabled")
+            | [.depName, .currentValue, ([.updates[]?.newValue] | join(" ")), ([.warnings[]?.message] | join(" ")), .skipReason // ""]
+            | @tsv' "$RUNNER_TEMP/renovate/report.json" | tee "$RUNNER_TEMP/versions.tsv"
+          # A version it can't find or look up would silently get no updates.
+          for dep in cargo-deb zig renovate/renovate mcr.microsoft.com/playwright @playwright/test playwright-core \
+            $(sed -n 's|.*url="https://github.com/\([^/]*/[^/]*\)/.*|\1|p' scripts/install-ci-tool.sh | grep -v /cargo-deny | sort -u); do
+            awk -F '\t' -v dep="$dep" '$1 == dep { found = 1; if ($4 $5 != "") exit 1 } END { if (!found) exit 1 }' "$RUNNER_TEMP/versions.tsv" ||
+              { echo "::error::Renovate can't look up $dep"; exit 1; }
+          done
+
+  update:
+    name: Update pinned versions
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-26.04
+    timeout-minutes: 30
+    permissions:
+      contents: write  # pushes its renovate/ branches
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Renovate
+        env:
+          RENOVATE_TOKEN: ${{ github.token }}
+          RENOVATE_REPOSITORIES: ${{ github.repository }}
+          # The built-in token can't look up its own user.
+          RENOVATE_USERNAME: github-actions[bot]
+          RENOVATE_GIT_AUTHOR: github-actions[bot] <41898282+github-actions[bot]@users.noreply.github.com>
+        run: |
+          . scripts/ci-versions.env
+          docker run --rm -e RENOVATE_TOKEN -e RENOVATE_REPOSITORIES -e RENOVATE_USERNAME -e RENOVATE_GIT_AUTHOR \
+            -e RENOVATE_DOCKER_MAX_PAGES -e RENOVATE_ONBOARDING=false -e RENOVATE_REQUIRE_CONFIG=required "$RENOVATE_IMAGE"

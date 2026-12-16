@@ -24,8 +24,6 @@ jobs:
     permissions:
       contents: read
       issues: write  # reports a failure as an issue
-    env:
-      CARGO_DENY_VERSION: 0.22.3
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -34,8 +32,8 @@ jobs:
       - name: Cache cargo-deny
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
-          path: ~/.local/cargo-deny-${{ env.CARGO_DENY_VERSION }}
-          key: cargo-deny-${{ runner.os }}-${{ runner.arch }}-${{ env.CARGO_DENY_VERSION }}-${{ hashFiles('scripts/install-ci-tool.sh') }}
+          path: ~/.local/cargo-deny-*
+          key: cargo-deny-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/install-ci-tool.sh') }}
 
       - name: Install the pinned Rust toolchain
         run: |

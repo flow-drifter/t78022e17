@@ -58,6 +58,9 @@ elevated access only where needed (unselected jobs skip before allocating a runn
   (`contents: read`, `issues: write`), `fuzz.yml` `report` (`contents: read`, `actions: read`,
   `issues: write`), `packages.yml` `report` (`issues: write` only), `activation-gates.yml`
   `report` (`issues: write` only), and `live-parity.yml` `report` (`issues: write` only).
+- `contents: write` and `pull-requests: write`: only `renovate.yml` `update`, which opens pull
+  requests for pinned versions (see [Renovate](#renovate)). It runs Renovate's pinned image and no
+  code from the repository.
 - `actions: read`: `dependency-health.yml` `upstream` (with `contents: read`), the CodeQL jobs and `fuzz.yml` `report` above, the artifact-downloading jobs in
   `packages.yml` (`core`, `edge` and `transitions`: `contents: read`, `actions: read`), and the
   `CI` gate job (`actions: read` only, to list jobs with a failed step).
@@ -90,7 +93,8 @@ its workflow changes. GitHub gives a fork PR a read-only token and no secrets ei
 Actions are pinned to commit SHAs, checkout does not retain Git credentials, and Dependabot
 maintains those pins. Tool binaries (cargo-deny, cargo-zigbuild, cargo-nextest, cargo-llvm-cov,
 typos, zizmor) are downloaded at pinned versions and checked against pinned SHA-256 sums
-(`scripts/install-ci-tool.sh`).
+(`scripts/install-ci-tool.sh`). `scripts/ci-versions.env` pins Zig, cargo-deb and the container
+images CI runs.
 
 ## SonarQube Cloud SARIF sync
 
@@ -139,9 +143,29 @@ repository settings and remain driven by alerts; the schedule, the cooldown and 
 delay them. Path selection runs the CI jobs a change needs. Updates still require successful
 checks before merging.
 
-When updating `@playwright/test`, update the Playwright container tag and digest in `ci.yml`
-in the same PR. `browser-extension/test/ci.test.ts` rejects a mismatch. Dependabot's npm update may
-need that companion image change before it passes CI.
+### Renovate
+
+`.github/workflows/renovate.yml` runs [Renovate](https://docs.renovatebot.com/) weekly for the
+versions Dependabot can't update (`.github/renovate.json5`). Dependabot keeps everything else, so the
+two never open a pull request for the same version:
+
+- The tools in `scripts/install-ci-tool.sh`, with their SHA-256 sums. cargo-deny is updated by hand,
+  because Renovate 45 gets its sum wrong. The daily dependency health check reports new versions.
+- Zig, cargo-deb and Renovate's own image in `scripts/ci-versions.env`.
+- Playwright's image there, always together with `@playwright/test` and `playwright-core`.
+  `browser-extension/test/ci.test.ts` rejects a mismatch. A security update of those two packages
+  still comes from Dependabot, and then needs the image changed in the same PR.
+
+It waits 3 days after a release too. Playwright's registry gives no release dates, so its npm packages
+decide when that group moves.
+
+It uses the built-in GitHub token, which can't change files in `.github/workflows`: keep a version it
+should update out of the workflows. The repository must allow **Settings → Actions → General → Allow
+GitHub Actions to create and approve pull requests**. GitHub holds the checks on these PRs until
+someone with write access selects **Approve workflows to run**. A PR that changes the configuration or
+the files it reads gets a dry run, which fails if a version can't be looked up.
+
+### Vulnerabilities
 
 The `Review dependency changes` job in `ci.yml` (PRs that change a manifest, a lockfile or a
 workflow) fails when a dependency change introduces a known high or critical vulnerability,
