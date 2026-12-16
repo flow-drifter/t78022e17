@@ -10,8 +10,6 @@
 // Every change to a tab is made only while the decision behind it still holds (tab-guard.ts):
 // `load` checks right before each `tabs.update`.
 
-import browser from 'webextension-polyfill';
-
 import {
   KEPT_KEY,
   MAX_INLINE_URL,
@@ -319,10 +317,8 @@ browser.runtime.onInstalled.addListener((d) => {
 });
 
 // Blocked sub-resource detection follows its optional permissions, as `permissions.contains`
-// reports them: `browser.webRequest` can't tell, since webextension-polyfill keeps the
-// namespace it first read after the permission is removed. The listener goes on the live
-// namespace (`chrome.webRequest` where it exists) and is added synchronously at start when the
-// API is there, so the browser wakes the script for its events; the check then confirms it.
+// reports them, whatever `browser.webRequest` says. The listener is added synchronously at start
+// when the API is there, so the browser wakes the script for its events; the check then confirms it.
 type RequestEvent = typeof browser.webRequest.onErrorOccurred;
 let detecting: RequestEvent | null = null;
 /** Whether a webRequest event arrived since the last grant: the restart note is then moot. */
@@ -334,12 +330,8 @@ function onRequestError(d: RequestErrorDetails): void {
   }
   subresources.onErrorOccurred(d);
 }
-function liveWebRequest(): typeof browser.webRequest | undefined {
-  const chromeNs = (globalThis as { chrome?: { webRequest?: typeof browser.webRequest } }).chrome;
-  return chromeNs?.webRequest ?? (browser as { webRequest?: typeof browser.webRequest }).webRequest;
-}
 function startDetection(): void {
-  const webRequest = liveWebRequest();
+  const { webRequest } = browser as { webRequest?: typeof browser.webRequest };
   if (detecting === null && webRequest !== undefined) {
     webRequest.onErrorOccurred.addListener(onRequestError, { urls: ['<all_urls>'] });
     detecting = webRequest.onErrorOccurred;

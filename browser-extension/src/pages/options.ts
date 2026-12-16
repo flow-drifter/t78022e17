@@ -3,8 +3,6 @@
 // optional blocked sub-resource detection, and the browser-list subscription URL (bundles.md
 // §8 "Subscribe"), which is built here and not stored.
 
-import browser from 'webextension-polyfill';
-
 import { describeError } from '../shared/api';
 import { send } from '../shared/messages';
 import { DETECTION_ON, DETECTION_ON_AFTER_RESTART, DETECTION_PERMISSIONS } from '../shared/permissions';
@@ -34,7 +32,6 @@ const defaultEnv = (): OptionsEnv => ({
   copy: (text) => navigator.clipboard.writeText(text),
   detectionNeedsRestart: browser.runtime.getURL('').startsWith('chrome-extension:'),
 });
-
 
 /**
  * A browser list (docs/decisions/0002 §3 "Browser list"): a profile's `all` browser rules (core's

@@ -1,5 +1,5 @@
-// An in-memory stand-in for the WebExtension APIs the extension uses, aliased in place of
-// webextension-polyfill (vitest.config.ts). Messages are cloned as the browser does, and carry a
+// An in-memory stand-in for the WebExtension APIs the extension uses, set as the global `browser`
+// (a setup file in vitest.config.ts). Messages are cloned as the browser does, and carry a
 // sender (this extension's id, the sending page's URL and tab).
 
 import { vi } from 'vitest';
@@ -148,6 +148,7 @@ function makeFake() {
 export type FakeBrowser = ReturnType<typeof makeFake>;
 
 const exported: FakeBrowser = makeFake();
+Object.assign(globalThis, { browser: exported });
 
 /** Puts the fake back as new (call in `beforeEach`). */
 export function resetFakeBrowser(): void {

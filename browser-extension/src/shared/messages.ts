@@ -2,8 +2,6 @@
 // script, which alone calls the edge (browser-extension.md §4). Every request is checked in the
 // background before use; every reply is a `Result`.
 
-import browser from 'webextension-polyfill';
-
 import { fail, MAX_DURATION_S, MAX_ENTRIES, MAX_ID_LENGTH, type AllowView, type Result } from './api';
 import { MAX_URL } from './block-info';
 
