@@ -262,7 +262,8 @@ The separate `dependency-health.yml` workflow checks the whole inventory on a sc
 - **Minimum age:** both scans report a new version only after 3 full days (UTC), like Dependabot's
   `cooldown`, because the pinned checksums come from the release itself. If the latest version is
   newer than that, they report the newest one that is old enough. Node security releases are
-  reported immediately. Packages added in a pull request have no minimum age.
+  reported immediately. Packages added in a pull request have no minimum age. The daily scan waits
+  14 days for the tools Renovate updates, so it reports only what Renovate missed or nobody merged.
 
 On scheduled findings or a failed scan a separate job with no checkout opens or refreshes
 one bot-owned issue per cadence. If a scan fails without confirming a new Node security

@@ -179,6 +179,26 @@ exclude (
         with self.assertRaisesRegex(ValueError, "Unexpected tool release: release-0.9.155"):
             upstream.github_update("tool", "0.9.152", "org/tool")
 
+    @patch("upstream.dependabot", return_value=[])
+    @patch("upstream.go_toolchain_date", return_value=days_ago(0))
+    @patch("upstream.github")
+    @patch("upstream.fetch")
+    def test_daily_gives_renovate_time_to_propose_its_tools(self, fetch, github, _go, _dependabot):
+        def scan(days):
+            release = {"tag_name": "v999.0.0", "published_at": days_ago(days), "draft": False, "prerelease": False}
+            crate = {"versions": [{"num": "999.0.0", "created_at": days_ago(days), "yanked": False}]}
+            fetch.side_effect = lambda url: (
+                [] if "go.dev" in url else {"999.0.0": {"date": days_ago(days)}} if "ziglang" in url
+                else crate if "crates.io" in url else [{"version": f"v{pins['Node']}", "security": False, "date": days_ago(99)}])
+            github.side_effect = lambda path: (
+                {"workflows": [{"path": "dynamic/dependabot/dependabot-updates", "id": 1}]} if path.endswith("workflows?per_page=100")
+                else {"workflow_runs": []} if "/runs" in path else release if path.endswith("latest") else [release])
+            return {finding.split(" update")[0] for finding in upstream.daily(pins)}
+
+        pins = report.pins()
+        self.assertEqual(scan(5), {"Rust", "cargo-deny"})
+        self.assertLessEqual({"Rust", "cargo-deny", "typos", "cargo-nextest", "Zig", "cargo-deb"}, scan(15))
+
     def test_yanked_crate_is_not_an_update(self):
         versions = [{"num": "1.2.0", "created_at": days_ago(9), "yanked": True},
                     {"num": "1.1.0", "created_at": days_ago(9), "yanked": False}]
