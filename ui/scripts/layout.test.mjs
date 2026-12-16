@@ -169,7 +169,6 @@ test("registered pages and their linked tabs share the desktop shell gutters and
     "/lookup-providers/$providerId": "/lookup-providers/q9",
     "/networks/$edgeId/$object": "/networks/e-home/17ead656-8770-4e69-9b67-0a8b415df2e7",
     "/profiles/$profileId": "/profiles/kids",
-    "/profiles/$profileId/devices": "/profiles/kids/devices",
     "/profiles/$profileId/trials/$bundleId": "/profiles/default/trials/block-social-trial",
     "/queries/$recordId": "/queries/" + encodeURIComponent(record),
     "/trust-stores/$storeId": "/trust-stores/home-ca",
@@ -285,7 +284,6 @@ test("panel tables meet the border while filters, empty states and nested grids 
 test("dense tables fit on either side of the sidebar breakpoint and expose their folded details", async () => {
   const page = await browser.newPage({ baseURL });
   for (const [route, name, detail] of [
-    ["/devices", "Seen devices", "MAC addresses"],
     ["/upstreams", "Upstreams", "TLS name"],
     ["/safety-checks", "Findings against warn-common", "Block entry"],
   ]) {
@@ -299,7 +297,7 @@ test("dense tables fit on either side of the sidebar breakpoint and expose their
       await table.getByRole("button", { name: /^Less about / }).first().click();
     }
   }
-  for (const [route, width] of [["/lookup-providers", 640], ["/queries", 1024], ["/devices", 1280]]) {
+  for (const [route, width] of [["/lookup-providers", 640], ["/queries", 1024], ["/client-devices", 1280]]) {
     await page.setViewportSize({ width, height: 900 });
     await open(page, route);
     const table = page.locator("main table").first();
@@ -1000,6 +998,6 @@ test("Protect lists and their editors fit a phone and keep the chosen device in 
   await page.getByRole("heading", { name: "Block bundles", exact: true }).waitFor();
   await page.getByRole("link", { name: /^Blocked replies/ }).click();
   await page.getByRole("combobox", { name: "Blocked reply", exact: true }).waitFor();
-  await page.getByRole("heading", { name: "Used on 2 edges" }).waitFor();
+  await page.getByText(/^Used by .* on 2 edges/).waitFor();
   await fits();
 });

@@ -64,8 +64,8 @@ export function DeviceActivity({ id, edge }: Readonly<{ id: string; edge: string
       {seen?.queries === 0 && (
         <AttentionCallout item={{ tone: "info", title: "Not in the retained query log", effect: "No logged query from this device is retained, so there is no activity to show." }} />
       )}
-      <Activity subject={{ device: id }} edge={edge} what="The device's activity">
-        {(_, __, window) => <Got id={id} edge={edge} window={window} />}
+      <Activity device={id} edge={edge}>
+        {(window) => <Got id={id} edge={edge} window={window} />}
       </Activity>
       {!!seen?.queries && (
         <Facts

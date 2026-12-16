@@ -49,7 +49,7 @@ describe("the profiles collection", () => {
 });
 
 describe("shared assignments", () => {
-  it("lists every edge affected by an edit and links the binding by edge and stable object ID", async () => {
+  it("says in a line what an edit reaches, and which edges' groups and tags are not ready", async () => {
     core(undefined, [{ path: "/unifi/profile-usage", body: [
       { profile: "kids", edges: ["east", "west"], bindings: [
         { ...activeBinding, id: "b-east", name_at_bind: "Classes", edge: "east", object: "room-a", name: "Classes" },
@@ -61,17 +61,10 @@ describe("shared assignments", () => {
       ], members: [{ edge: "west", kind: "device_tag", role: "allow", mac: "02:00:00:00:00:02", name: "Switch" }] },
     ] }]);
     renderApp("/profiles/kids");
-    const summary = (await screen.findByRole("heading", { name: "Used on 2 edges" }, T)).closest("section")!;
-    const links = within(summary).getAllByRole("link", { name: "Classes" });
-    expect(links.map((link) => {
-      const url = new URL(link.getAttribute("href")!, location.href);
-      return url.pathname + url.search;
-    })).toEqual(["/networks/east/room-a", "/networks/west/room-b"]);
-    expect(summary).toHaveTextContent("1 of 2 not in UniFi yet. Picket creates them.");
-    expect(summary).toHaveTextContent("Duplicates in UniFi. Picket merges them.");
-    await userEvent.setup().click(within(summary).getByText("1 device has it as its own"));
-    expect(within(summary).getByRole("link", { name: "Switch" })).toHaveAttribute("href", "/unifi-devices?edge=west&q=02%3A00%3A00%3A00%3A00%3A02");
-    expect(summary).toHaveTextContent("Switch · Named DNS only");
+    const use = (await screen.findByText(/^Used by/, undefined, T)).closest<HTMLElement>("[data-slot=profile-use]")!;
+    expect(use).toHaveTextContent("Used by 2 networks and 1 device, on 2 edges. A change here reaches all of them.");
+    expect(use).toHaveTextContent("west · UniFi groups and tags: 1 of 2 not in UniFi yet. Picket creates them.");
+    expect(use).toHaveTextContent("east · UniFi groups and tags: Duplicates in UniFi. Picket merges them.");
   });
 });
 
@@ -311,7 +304,7 @@ describe("a profile's page: one draft across its tabs", () => {
     expect(addresses).toHaveTextContent("kids.dns.home.arpa");
     // Who got it is core's count from the records (API-NEEDS A-4).
     expect(await screen.findByText(/No logged query got it in the last 24 hours/, undefined, T)).toBeInTheDocument();
-    expect(screen.getByRole("link", { name: "See its devices and what they asked" })).toHaveAttribute("href", "/profiles/kids/devices");
+    expect(screen.getByRole("link", { name: "See their queries" })).toHaveAttribute("href", "/queries?profile=kids");
     expect(screen.getByRole("link", { name: /block-new/ })).toHaveAttribute("href", "/profiles/kids/trials/block-new");
     // A tab that only reads, with nothing unsaved, has no Save button under it.
     expect(screen.queryByRole("button", { name: "Save profile" })).toBeNull();

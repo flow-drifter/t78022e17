@@ -177,10 +177,8 @@ Rules:
 | `/queries/$recordId` | Query record (standalone) | Investigate |
 | `/alerts`, `/alerts/$alertId` | Alerts (Traffic, `/alerts/lists`, `/alerts/health`; on an alert `?copy=` opens an evidence copy) | Investigate |
 | `/check` | Check a name (`?name=&qtype=&profile=&client=&address=`; A-16) | Investigate |
-| `/devices` | Seen devices | Protect |
 | `/devices/$id` | Opens the device's page, on its Activity: a record names a device by the controller's ID alone | Protect |
 | `/profiles`, `/profiles/$profileId` | Profiles | Protect |
-| `/profiles/$profileId/devices` | A profile's devices and activity | Protect |
 | `/profiles/$profileId/trials/$bundleId` | Trial results | Protect |
 | `/feed-providers`, `/feed-providers/$providerId` | Feed providers (tabs: Overview, Files with `show=review\|all`, `prefix=`, `q=`; Settings; Activity; Advanced) | Lists |
 | `/feeds`, `/feeds/$feedId` | Feeds (tabs: File for a manual list, Overview, Entries, Settings, Updates, Advanced; `?update=` opens an update) | Lists |

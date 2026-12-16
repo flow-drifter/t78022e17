@@ -243,7 +243,6 @@ function Inventory({ infrastructure }: { infrastructure: boolean }) {
           onClick={() => void navigate({ to: "/unifi-devices", search: { edge, q, edgesOnly: !edgesOnly || undefined } })}>Edges only</Button>
         <Button asChild variant="outline" className="sm:ml-auto"><Link to="/edges">Edge status and setup</Link></Button>
       </>}
-      {!infrastructure && <Link className="text-small text-primary hover:underline sm:ml-auto" to="/devices">Logged activity</Link>}
       </form>
       <QueryView query={devices} what={title} rows={5}>
         {() => <AssignmentList label={title} noun="Device" column="Assigned by"

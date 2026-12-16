@@ -4,7 +4,6 @@ import { useQuery } from "@tanstack/react-query";
 import { QueryView } from "@/components/patterns/states";
 import { Mono, SafeText } from "@/components/patterns/text";
 import { TimeAgo } from "@/components/patterns/time";
-import { EdgeSelector } from "@/components/patterns/scope";
 import { DECISION_COLOR, TimeSeriesChart } from "@/components/charts/time-series";
 import { useInvestigation } from "@/components/patterns/investigation";
 import { Explain, Figure, Panel } from "@/components/patterns/page";
@@ -20,18 +19,16 @@ import { toUrlInstant, type Resolved, type Zone } from "@/lib/time-range";
 import type { QueriesSearch } from "@/features/queries/search";
 import { AllowStateBadge } from "@/features/temporary-allows/allow-state";
 
-/** `GET query-summary`: a device's view (`device`) or a profile's (`profile`). */
-export function useQuerySummary(subject: { device: string } | { profile: string }, window: Window, edge: string, refetchInterval: number | false = false) {
+/** `GET query-summary`: what a device asked its edge for. */
+function useQuerySummary(device: string, edge: string, window: Window, refetchInterval: number | false) {
   return useQuery({
     refetchInterval,
-    queryKey: [...qk.querySummary, subject, window, edge],
-    queryFn: ({ signal }) => unwrap(client.GET("/api/ui/v1/query-summary", { params: { query: { ...subject, window, edge } }, signal })),
-    enabled: Object.values(subject)[0] !== "",
+    queryKey: [...qk.querySummary, device, edge, window],
+    queryFn: ({ signal }) => unwrap(client.GET("/api/ui/v1/query-summary", { params: { query: { device, window, edge } }, signal })),
   });
 }
 
-/** The summary as the client returns it. */
-export type QuerySummary = NonNullable<ReturnType<typeof useQuerySummary>["data"]>;
+type QuerySummary = NonNullable<ReturnType<typeof useQuerySummary>["data"]>;
 
 export function TopNames({ title, items, search }: Readonly<{ title: string; items: QuerySummary["top"]; search: QueriesSearch }>) {
   return (
@@ -64,7 +61,6 @@ export function TopNames({ title, items, search }: Readonly<{ title: string; ite
 function Summary({
   summary,
   search,
-  device,
   interval,
   zone,
   onSelectSpan,
@@ -72,7 +68,6 @@ function Summary({
 }: {
   summary: QuerySummary;
   search: Record<string, string | undefined>;
-  device: boolean;
   interval: Resolved;
   zone: Zone;
   onSelectSpan: (from: Date, to: Date) => void;
@@ -107,19 +102,8 @@ function Summary({
         title="Temporary allows"
         description={
           <>
-            {device ? "Those in force at some time in this range, newest first (the newest 50)." : "Its devices' allows in force at some time in this range, newest first (the newest 50)."} States are as of each edge&apos;s last
-            report: an allow whose revoke the edge has not confirmed yet still shows Active here (
-            {device ? (
-              "a client's Overview"
-            ) : (
-              <>
-                the device&apos;s page in{" "}
-                <Link to="/client-devices" className="underline underline-offset-2">
-                  Client Devices
-                </Link>
-              </>
-            )}{" "}
-            shows it as Revoke requested, and can revoke one).
+            Those in force at some time in this range, newest first (the newest 50). States are as of the edge&apos;s last report: an allow whose
+            revoke the edge has not confirmed yet still shows Active here (a client&apos;s Overview shows it as Revoke requested, and can revoke one).
           </>
         }
       >
@@ -130,12 +114,6 @@ function Summary({
             {summary.temporary_allows.map((a) => (
               <li key={`${a.edge}/${a.allow_id}`} className="flex flex-wrap items-center gap-2">
                 <SafeText mono>{a.target}</SafeText> <Badge variant="outline">{escapeControl(a.kind)}</Badge> <AllowStateBadge allow={a} />
-                {/* A profile's view lists several devices' allows: whose each is. */}
-                {!device && (
-                  <span className="text-small">
-                    for <SafeText>{a.device ?? a.source_addr ?? "?"}</SafeText>
-                  </span>
-                )}
                 <span className="text-muted-foreground">
                   {a.ended_at ? (
                     <>
@@ -151,9 +129,6 @@ function Summary({
                     </>
                   )}
                 </span>
-                <span className="text-small text-muted-foreground">
-                  on <SafeText>{a.edge}</SafeText>
-                </span>
               </li>
             ))}
           </ul>
@@ -164,55 +139,42 @@ function Summary({
 }
 
 /**
- * What a device, or a profile's devices, asked for in a time range. One range for every panel
- * (DESIGN §6.1), from the page's investigation; the links to Queries carry it, with the device
- * or the profile. Core's summary read takes a preset window ending now (API-NEEDS A-1), so the
+ * What a device asked its edge for in a time range: one range for every panel, and for the links
+ * to Queries. Core's summary read takes a preset window ending now, so the
  * range bar offers those windows and has nothing to pause; dragging across the chart opens the
  * queries of exactly that span, which the query list can read.
  */
-export function Activity({ subject, edge: fixed, what, children }: Readonly<{
-  subject: { device: string } | { profile: string };
-  /** The one edge the subject is on: there is none to choose. */
-  edge?: string;
-  what: string;
-  children?: (s: QuerySummary, search: Record<string, string | undefined>, window: Window) => React.ReactNode;
-}>) {
+export function Activity({ device, edge, children }: Readonly<{ device: string; edge: string; children: (window: Window) => React.ReactNode }>) {
   const navigate = useNavigate();
   const requested: { from?: string; to?: string; range?: string } = useSearch({ strict: false });
   const inv = useInvestigation({ sources: ["logs"], windowsOnly: true });
   const window = inv.window ?? "24h";
-  const q = useQuerySummary(subject, window, fixed ?? inv.edge, inv.refetchInterval);
-  const isDevice = "device" in subject;
-  const scope = isDevice ? { device: subject.device } : { profile: subject.profile };
-  const links = inv.linkSearch(fixed ? { ...scope, edge: fixed } : scope);
+  const q = useQuerySummary(device, edge, window, inv.refetchInterval);
+  const links = inv.linkSearch({ device, edge });
   // The URL asked for an interval this read cannot answer: say so, and offer the list that can.
   const substituted = (requested.from !== undefined && requested.to !== undefined) || (requested.range !== undefined && requested.range !== inv.window);
   return (
     <div className="space-y-4" data-slot="activity">
-      <div className="flex flex-wrap items-start justify-between gap-2">
-        <TimeRangeBar {...inv.bar} />
-        {!fixed && <EdgeSelector value={inv.edge} onChange={inv.setEdge} />}
-      </div>
+      <TimeRangeBar {...inv.bar} />
       {substituted && (
         <Explain>
           This summary can only be read for the last hour, 6 hours, 24 hours or 3 days; it shows the last 24 hours. The query list takes any interval:{" "}
-          <Link to="/queries" search={{ ...requested, edge: links.edge, ...scope }} className="underline underline-offset-2">
+          <Link to="/queries" search={{ ...requested, edge, device }} className="underline underline-offset-2">
             open the queries of the range you chose
           </Link>
           .
         </Explain>
       )}
-      <QueryView query={q} what={what} rows={6}>
+      <QueryView query={q} what="The device's activity" rows={6}>
         {(s) => (
           <Summary
             summary={s}
             search={links}
-            device={isDevice}
             interval={inv.interval}
             zone={inv.zone}
-            onSelectSpan={(from, to) => void navigate({ to: "/queries", search: { from: toUrlInstant(from), to: toUrlInstant(to), tz: links.tz, edge: links.edge, ...scope } })}
+            onSelectSpan={(from, to) => void navigate({ to: "/queries", search: { from: toUrlInstant(from), to: toUrlInstant(to), tz: links.tz, edge, device } })}
           >
-            {children?.(s, links, window)}
+            {children(window)}
           </Summary>
         )}
       </QueryView>

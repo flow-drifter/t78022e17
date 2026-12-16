@@ -94,7 +94,7 @@ describe("the sidebar", () => {
     expect(navItemFor("/devices/c-tablet")).toBe("/client-devices");
     expect(navItemFor("/new/profile")).toBe("/profiles");
     // A profile's devices are a page of the profile.
-    expect(navItemFor("/profiles/p1/devices")).toBe("/profiles");
+    expect(navItemFor("/profiles/p1/trials/b1")).toBe("/profiles");
     // A path that only starts with an item's letters is not beneath it.
     expect(navItemFor("/queries-old")).toBeNull();
     expect(navItemFor("/no-such-page")).toBeNull();
