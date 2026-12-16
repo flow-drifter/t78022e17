@@ -891,16 +891,17 @@ impl Hub {
 
     // -- session message rates (README §2, Bounded) -----------------------------------------
 
-    /// True when `edge`'s next heartbeat should be stored: none stored yet, or the last stored
+    /// True when `edge`'s heartbeat that arrived at `arrived` should be stored: none stored yet, or the last stored
     /// one arrived at least the interval ago. One that names a redirect target the last one didn't
     /// (`new_target`) may come sooner, once.
-    pub fn heartbeat_due(&self, edge: &str, new_target: bool) -> bool {
+    pub fn heartbeat_due(&self, edge: &str, arrived: tokio::time::Instant, new_target: bool) -> bool {
         let every = self.heartbeat_interval();
         self.stored_heartbeat
             .lock()
             .map(|m| {
-                m.get(edge)
-                    .is_none_or(|(t, early)| t.elapsed() >= every || (new_target && !early))
+                m.get(edge).is_none_or(|(t, early)| {
+                    arrived.saturating_duration_since(*t) >= every || (new_target && !early)
+                })
             })
             .unwrap_or(true)
     }
@@ -1405,16 +1406,18 @@ mod tests {
     #[test]
     fn heartbeats_are_stored_once_per_interval_and_hellos_are_rationed() {
         let hub = Hub::new();
-        assert!(hub.heartbeat_due("e1", false));
-        hub.heartbeat_stored("e1", tokio::time::Instant::now());
-        assert!(!hub.heartbeat_due("e1", false));
-        assert!(hub.heartbeat_due("e2", false));
+        let first = tokio::time::Instant::now();
+        let every = hub.heartbeat_interval();
+        assert!(hub.heartbeat_due("e1", first, false));
+        hub.heartbeat_stored("e1", first);
+        assert!(!hub.heartbeat_due("e1", first + every / 2, false));
+        assert!(hub.heartbeat_due("e2", first, false));
         // A new redirect target is stored sooner, once per interval.
-        assert!(hub.heartbeat_due("e1", true));
-        hub.heartbeat_stored("e1", tokio::time::Instant::now());
-        assert!(!hub.heartbeat_due("e1", true));
-        hub.set_heartbeat_interval(std::time::Duration::ZERO);
-        assert!(hub.heartbeat_due("e1", false));
+        let early = first + every / 2;
+        assert!(hub.heartbeat_due("e1", early, true));
+        hub.heartbeat_stored("e1", early);
+        assert!(!hub.heartbeat_due("e1", early + every / 2, true));
+        assert!(hub.heartbeat_due("e1", early + every, false));
         let admitted = (0..50).filter(|_| hub.admit_hello("e1")).count();
         assert_eq!(admitted, HELLO_BURST as usize);
         assert!(hub.admit_hello("e2"), "each edge has its own share");

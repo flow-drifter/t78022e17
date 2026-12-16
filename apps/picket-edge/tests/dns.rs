@@ -5396,7 +5396,10 @@ async fn a_moved_listener_closes_its_old_port_and_is_probed_at_once() {
     let new = env.addr("lan-dns");
     let opened = std::time::Instant::now();
     assert!(proven(new).await);
-    assert!(wait_until(T, || heartbeats() > before).await, "core is told");
+    assert!(
+        wait_until(T, || heartbeats() > before).await,
+        "a heartbeat at once"
+    );
     assert!(
         opened.elapsed() < Duration::from_secs(2),
         "{:?}",

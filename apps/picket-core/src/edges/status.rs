@@ -998,7 +998,7 @@ pub async fn on_heartbeat(
     let hub = state.edges.hub.clone();
     let hb = Arc::new(hb);
     let new_target = names_new_target(hub.live(&edge.id).heartbeat.as_deref(), &hb);
-    if !hub.heartbeat_due(&edge.id, new_target) {
+    if !hub.heartbeat_due(&edge.id, arrived, new_target) {
         // README §2, Bounded: sooner than the interval after the last stored one, a heartbeat
         // only updates the live copy; the next one after the interval is stored (its running
         // totals cover this one's time, api.md §3).
