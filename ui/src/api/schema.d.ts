@@ -9343,6 +9343,11 @@ export type TempAllowView = {
      * `dns` or `ip`.
      */
     kind?: string | null;
+    /**
+     * The profile whose block a `dns` allow lifts: it holds under that profile only. Null for an
+     * `ip` allow, which isn't tied to a profile.
+     */
+    profile?: string | null;
     revoke_acked_at?: string | null;
     /**
      * A revoke is pending: requested, not acknowledged, and the allow hasn't ended.
@@ -17683,6 +17688,11 @@ export type ListTempAllowsData = {
          * The `next_cursor` of the previous page.
          */
         cursor?: string;
+        /**
+         * One device's allows: the controller's ID of a client or UniFi device (400 when no edge's
+         * controller lists it now).
+         */
+        device?: string;
         /**
          * One edge's allows.
          */

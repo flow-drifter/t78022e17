@@ -89,6 +89,57 @@ async fn a_profile_view_lists_its_devices_temporary_allows() {
     assert_eq!(ids, [("a-1", None), ("a-2", Some("c-dad")), ("a-3", None)], "{v}");
 }
 
+/// `GET temp-allows?device=` lists one device's allows, and each name's allow says the profile it
+/// holds under: kept when it is re-timed, and known for one whose end is the first record stored.
+/// An address's allow has none.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_devices_allows_say_the_profile_they_hold_under() {
+    let c = core().await;
+    let edge = FakeEdge::registered(&c, "e1").await;
+    list_clients(&c, &[(&edge, &[("c-dad", DAD_PC), ("c-emma", EMMA_TABLET)])]).await;
+    let later = Timestamp::now() + jiff::SignedDuration::from_hours(1);
+    let under = |seq: u64, id: &str, device: &str, action: &str, profile: &str| {
+        let mut a = allow_rec(seq, id, device, "192.168.1.150", action, later);
+        a["profile"] = json!(profile);
+        a
+    };
+    let mut ip = allow_rec(4, "a-ip", DAD_PC, "192.168.1.150", "created", later);
+    ip["kind"] = json!("ip");
+    ip["target"] = json!("203.0.113.77");
+    post(
+        &edge,
+        &[
+            under(1, "a-dad", DAD_PC, "created", "adults"),
+            under(2, "a-emma", EMMA_TABLET, "created", "kids"),
+            under(3, "a-ended", DAD_PC, "revoked", "guests"),
+            ip,
+            under(5, "a-dad", DAD_PC, "changed", "adults"),
+        ],
+    )
+    .await;
+    let (st, v) = get(&c, "/temp-allows?device=c-dad").await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    let mut seen: Vec<(&str, Option<&str>)> = v["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|a| (a["allow_id"].as_str().unwrap(), a["profile"].as_str()))
+        .collect();
+    seen.sort();
+    assert_eq!(
+        seen,
+        [
+            ("a-dad", Some("adults")),
+            ("a-ended", Some("guests")),
+            ("a-ip", None)
+        ],
+        "{v}"
+    );
+    // An ID no controller lists is refused, as the other device filters refuse it.
+    let (st, _) = get(&c, "/temp-allows?device=c-nobody").await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+}
+
 /// Review Q3 (core.md §12 views per device and per profile; temporary allows are per edge,
 /// api.md §5 `allow`): a profile's view lists the allows of its devices on the edges they were
 /// seen on; the same address on another edge (another network) is another device, so its allow

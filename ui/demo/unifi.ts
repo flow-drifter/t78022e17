@@ -26,7 +26,7 @@ export const ids = {
 };
 /** A client's or device's ID; `n` is the last byte of its usual MAC. */
 const stationId = (n: number) => "5d1c7a40-3b8e-4f26-9a71-" + (0x6e0b52c4d900 + n).toString(16);
-const mac = (n: number) => "02:00:00:00:00:" + n.toString(16).padStart(2, "0");
+export const mac = (n: number) => "02:00:00:00:00:" + n.toString(16).padStart(2, "0");
 const port = (n: number, label: string) => ({ switch_mac: mac(2), port: n, port_name: label });
 const desk = port(7, "Office desk");
 const iso = (ms: number) => new Date(ms).toISOString();

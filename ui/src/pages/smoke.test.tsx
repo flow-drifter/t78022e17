@@ -26,7 +26,6 @@ const PAGES: [string, string | RegExp][] = [
   ["/new/upstream", "New upstream"],
   ["/new/upstream-group", "New upstream group"],
   ["/new/forward-zone", "New forward zone"],
-  ["/temporary-allows", "Temporary allows"],
   ["/feed-providers", "Feed providers"],
   ["/feed-providers/hagezi", "HaGeZi"],
   ["/feeds", "Feeds"],

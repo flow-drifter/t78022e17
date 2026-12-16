@@ -174,12 +174,12 @@ export const isReplaced = (ev: UiEvent) => ev.type === "resync" && (ev.data as {
 
 /**
  * Whether a `temp_allow` event (coalesced: the edges whose allows changed since the previous one)
- * concerns a temporary-allows list (qk.tempAllows: `[…, state, edge]`, "all" for every edge): the
- * list of every edge always, one edge's when the event names it or names only some of the edges.
+ * concerns a device's temporary-allows list (qk.tempAllows: `[…, state, edge, device]`): when the
+ * event names its edge, or names only some of the edges.
  */
 export function tempAllowsChanged(key: readonly unknown[], ev: Partial<TempAllowEvent>): boolean {
   const edge = key[2];
-  if (typeof edge !== "string" || edge === "all" || ev.edges_truncated !== false || !Array.isArray(ev.edges)) return true;
+  if (typeof edge !== "string" || ev.edges_truncated !== false || !Array.isArray(ev.edges)) return true;
   return ev.edges.includes(edge);
 }
 

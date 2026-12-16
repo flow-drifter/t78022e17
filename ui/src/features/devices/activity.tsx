@@ -107,11 +107,12 @@ function Summary({
         description={
           <>
             {device ? "Those in force at some time in this range, newest first (the newest 50)." : "Its devices' allows in force at some time in this range, newest first (the newest 50)."} States are as of each edge&apos;s last
-            report: an allow whose revoke the edge has not confirmed yet still shows Active here (
-            <Link to="/temporary-allows" className="underline underline-offset-2">
-              Temporary allows
+            report: an allow whose revoke the edge has not confirmed yet still shows Active here (the
+            device&apos;s page in{" "}
+            <Link to="/client-devices" className="underline underline-offset-2">
+              Client Devices
             </Link>{" "}
-            shows it as Revoke requested).
+            shows it as Revoke requested, and can revoke one).
           </>
         }
       >

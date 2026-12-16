@@ -539,6 +539,9 @@ pub struct TempAllowView {
     /// `dns` or `ip`.
     pub kind: Option<String>,
     pub target: Option<String>,
+    /// The profile whose block a `dns` allow lifts: it holds under that profile only. Null for an
+    /// `ip` allow, which isn't tied to a profile.
+    pub profile: Option<String>,
     pub created_at: Option<String>,
     /// The expiry the edge last reported (the extension can extend an allow core can't see).
     pub expires_at: Option<String>,
@@ -629,6 +632,9 @@ pub struct TempAllowQuery {
     pub state: Option<String>,
     /// One edge's allows.
     pub edge: Option<String>,
+    /// One device's allows: the controller's ID of a client or UniFi device (400 when no edge's
+    /// controller lists it now).
+    pub device: Option<String>,
     /// From and to: the allows in force at some time in the range (made before its end, and
     /// not ended before its start; A-1).
     #[serde(flatten)]
@@ -658,6 +664,7 @@ async fn temp_allows(
         return Err(ApiError::bad_request("state is active, recent or all"));
     }
     let edge = q.edge.clone();
+    let device = crate::logs::api::device_filter(&s, q.device.clone()).await?;
     let now = s.clock.now_ts();
     let rows: Vec<TempAllowView> =
         s.db.read(move |c| {
@@ -666,18 +673,19 @@ async fn temp_allows(
             // paging): active is `ACTIVE_ALLOW_SQL`, the state `allow_state` gives.
             let mut st = c.prepare(&format!(
                 "SELECT edge_id, allow_id, client, device, kind, target, created_at, expires_at, ended_at,
-                        revoke_requested_at, revoke_acked_at,
+                        revoke_requested_at, revoke_acked_at, profile,
                         coalesce(created_at, '') || char(31) || edge_id || char(31) || allow_id AS k
                  FROM temp_allows
                  WHERE (?1 IS NULL OR k < ?1) AND (?2 IS NULL OR edge_id = ?2)
                    AND (?5 = 'all' OR (?5 = 'active') = {})
                    AND (?6 IS NULL OR {}) AND (?7 IS NULL OR created_at < ?7)
+                   AND (?8 IS NULL OR device = ?8)
                  ORDER BY k DESC LIMIT ?3",
                 ACTIVE_ALLOW_SQL.replace("?now", "?4"),
                 ALLOW_SINCE_SQL.replace("?from", "?6")
             ))?;
             let mut out = Vec::new();
-            let mut rows = st.query(params![after, edge, limit + 1, now, want, from, to])?;
+            let mut rows = st.query(params![after, edge, limit + 1, now, want, from, to, device])?;
             while let Some(r) = rows.next()? {
                 let ended: Option<String> = r.get(8)?;
                 let expires: Option<String> = r.get(7)?;
@@ -696,7 +704,7 @@ async fn temp_allows(
                     continue;
                 }
                 out.push((
-                    r.get::<_, String>(11)?,
+                    r.get::<_, String>(12)?,
                     TempAllowView {
                         edge: r.get(0)?,
                         allow_id: r.get(1)?,
@@ -705,6 +713,7 @@ async fn temp_allows(
                         device_id: None,
                         kind: r.get(4)?,
                         target: r.get(5)?,
+                        profile: r.get(11)?,
                         created_at: r.get(6)?,
                         expires_at: expires,
                         ended_at,

@@ -1,4 +1,4 @@
-// A temporary allow's state in words, the same on the Temporary allows page and wherever an allow
+// A temporary allow's state in words, the same in a device's Temporary allows and wherever an allow
 // is listed beside something else (a device's and a profile's activity).
 import { Badge } from "@/components/ui/badge";
 import type { Tone } from "@/components/patterns/status";

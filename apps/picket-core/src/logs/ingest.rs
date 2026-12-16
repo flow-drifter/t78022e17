@@ -1702,13 +1702,13 @@ fn store_one(
             match a.action {
                 AllowAction::Created | AllowAction::Changed => {
                     tx.execute(
-                        "INSERT INTO temp_allows(edge_id, allow_id, client, device, kind, target, created_at, expires_at, updated_at)
-                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?7)
+                        "INSERT INTO temp_allows(edge_id, allow_id, client, device, kind, target, profile, created_at, expires_at, updated_at)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?9, ?7, ?8, ?7)
                          ON CONFLICT(edge_id, allow_id) DO UPDATE SET client = excluded.client, device = excluded.device,
-                            kind = excluded.kind, target = excluded.target, expires_at = excluded.expires_at,
+                            kind = excluded.kind, target = excluded.target, profile = excluded.profile, expires_at = excluded.expires_at,
                             created_at = coalesce(temp_allows.created_at, excluded.created_at),
                             updated_at = excluded.updated_at",
-                        params![edge, a.allow_id, a.source_addr, a.device, kind, a.target, ts, expires],
+                        params![edge, a.allow_id, a.source_addr, a.device, kind, a.target, ts, expires, a.profile],
                     )?;
                     // A grant core asked for (A-26): made, so its edge's object stops listing it.
                     if a.action == AllowAction::Created
@@ -1719,11 +1719,11 @@ fn store_one(
                 }
                 AllowAction::Revoked | AllowAction::Expired => {
                     tx.execute(
-                        "INSERT INTO temp_allows(edge_id, allow_id, client, device, kind, target, expires_at, ended_at, updated_at)
-                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?8)
+                        "INSERT INTO temp_allows(edge_id, allow_id, client, device, kind, target, profile, expires_at, ended_at, updated_at)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?9, ?7, ?8, ?8)
                          ON CONFLICT(edge_id, allow_id) DO UPDATE SET ended_at = coalesce(temp_allows.ended_at, excluded.ended_at),
                             updated_at = excluded.updated_at",
-                        params![edge, a.allow_id, a.source_addr, a.device, kind, a.target, expires, ts],
+                        params![edge, a.allow_id, a.source_addr, a.device, kind, a.target, expires, ts, a.profile],
                     )?;
                     // The edge's log shows the allow ended: it leaves the revoke list (api.md §4).
                     if crate::edges::requests::refresh_revoke_list(tx, edge, &ctx.clock.now_ts())? {

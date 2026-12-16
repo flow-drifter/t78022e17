@@ -43,7 +43,7 @@ async fn filter_mac(s: &SharedState, id: &str) -> ApiResult<String> {
 }
 
 /// [`filter_mac`] of an optional filter.
-async fn device_filter(s: &SharedState, id: Option<String>) -> ApiResult<Option<String>> {
+pub(crate) async fn device_filter(s: &SharedState, id: Option<String>) -> ApiResult<Option<String>> {
     match id.filter(|id| !id.is_empty()) {
         Some(id) => Ok(Some(filter_mac(s, &id).await?)),
         None => Ok(None),

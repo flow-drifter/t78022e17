@@ -1,17 +1,34 @@
-// Temporary allows (features/temporary-allows): the lists by core's states, the revoke, paging, and
-// how the lists stay current (core's temp_allow events; polling only while the event socket is down).
+// A device's temporary allows, on its page in Client Devices (features/temporary-allows): the lists
+// by core's states, the profile each holds under, the revoke, paging, and how the lists stay current (core's temp_allow events; polling only while the event socket is down).
 // Tests that came from the old page's round-named files keep their describe titles.
 import { describe, expect, it, vi } from "vitest";
 import { act, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { focusManager, QueryClient, type QueryKey } from "@tanstack/react-query";
-import { mockApi, reply, type Call, mutations } from "@/test/mock-api";
+import { mockApi, reply, type Call, type Route, mutations } from "@/test/mock-api";
 import { renderApp } from "@/test/render";
 import { W5, capturedEvent } from "@/test/core-w5";
 import { qk } from "@/api/queries";
-import { parseAllowsSearch } from "./search";
 import { allowStatus } from "./allow-state";
 
+const EDGE = "e-5fe9fbe4";
+const DEVICE = "c-tablet";
+const PAGE = `/client-devices/${EDGE}/${DEVICE}`;
+/** Core with the captured allows, and the tablet they are for among the edge's clients. */
+const mockDevice = (routes: Route[] = []) =>
+  mockApi([
+    ...routes,
+    {
+      method: "GET",
+      path: "/unifi/clients",
+      body: [{ generation: "g1", edge: EDGE, id: DEVICE, mac: "02:aa:bb:cc:dd:01", name: "Tablet", hostname: "tablet", ips: ["192.0.2.10"], active: true, wired: false, groups: [], profiles: [], allowed: [], oui: null, effective: [{ edge: EDGE, assignment: "r1", ordinary: { profile: "p1", selected: "network_profile" }, named: { profiles: ["p1"] } }] }],
+    },
+  ]);
+/** Opens the ended allows, which are read only then. */
+async function openEnded(user: ReturnType<typeof userEvent.setup>) {
+  await user.click(await screen.findByText("Ended allows", undefined, { timeout: 8000 }));
+  return screen.findByRole("table", { name: "Ended temporary allows" }, { timeout: 8000 });
+}
 // An allow's state is in its column and, for phone width, once more under the allowed name; a
 // stylesheet shows one of the two. These read the column's.
 const COLUMN = { ignore: "script, style, [data-slot='state-under-name'] *" };
@@ -54,7 +71,7 @@ describe("temporary allows past their first page: only the first page is read ag
 
     /** Temporary allows: two pages of active ones; `state.first` decides the first page. */
     function allowsCore(state: { first: () => unknown }) {
-      return mockApi([
+      return mockDevice([
         {
           method: "GET",
           path: "/temp-allows",
@@ -70,7 +87,7 @@ describe("temporary allows past their first page: only the first page is read ag
         const user = userEvent.setup({ advanceTimers: vi.advanceTimersByTime });
         let withNew = false;
         const { calls } = allowsCore({ first: () => ({ items: withNew ? [added, allow] : [allow], next_cursor: cursor }) });
-        const { queryClient } = renderApp("/temporary-allows");
+        const { queryClient } = renderApp(PAGE);
         const table = await screen.findByRole("table", { name: "Active temporary allows" }, T);
         await within(table).findByText("ads.example", undefined, T);
         await waitFor(() => expect(queryClient.isFetching()).toBe(0), T);
@@ -108,7 +125,7 @@ describe("temporary allows past their first page: only the first page is read ag
       const user = userEvent.setup();
       let withNew = false;
       const { calls } = allowsCore({ first: () => ({ items: withNew ? [added, allow] : [allow], next_cursor: cursor }) });
-      const { queryClient } = renderApp("/temporary-allows");
+      const { queryClient } = renderApp(PAGE);
       const table = await screen.findByRole("table", { name: "Active temporary allows" }, T);
       await within(table).findByText("ads.example", undefined, T);
       await user.click(screen.getAllByRole("button", { name: "Load more" })[0]!);
@@ -148,7 +165,7 @@ describe("temporary allows past their first page: only the first page is read ag
             return h.promise;
           },
         });
-        const { queryClient } = renderApp("/temporary-allows");
+        const { queryClient } = renderApp(PAGE);
         const table = await screen.findByRole("table", { name: "Active temporary allows" }, T);
         await within(table).findByText("ads.example", undefined, T);
         await user.click(screen.getAllByRole("button", { name: "Load more" })[0]!);
@@ -178,7 +195,7 @@ describe("temporary allows past their first page: only the first page is read ag
       const user = userEvent.setup();
       const replacement = { ...second, allow_id: "a-8", target: "replacement.example", created_at: "2026-11-24T00:30:00.000000Z" };
       let olderAllow = second;
-      mockApi([
+      mockDevice([
         {
           method: "GET",
           path: "/temp-allows",
@@ -189,7 +206,7 @@ describe("temporary allows past their first page: only the first page is read ag
           },
         },
       ]);
-      const firstView = renderApp("/temporary-allows");
+      const firstView = renderApp(PAGE);
       const firstTable = await screen.findByRole("table", { name: "Active temporary allows" }, T);
       await within(firstTable).findByText("ads.example", undefined, T);
       await user.click(screen.getAllByRole("button", { name: "Load more" })[0]!);
@@ -199,7 +216,7 @@ describe("temporary allows past their first page: only the first page is read ag
 
       olderAllow = replacement;
       act(() => void queryClient.invalidateQueries({ queryKey: qk.tempAllows, refetchType: "none" }));
-      renderApp("/temporary-allows", { queryClient });
+      renderApp(PAGE, { queryClient });
       const remountedTable = await screen.findByRole("table", { name: "Active temporary allows" }, T);
       await within(remountedTable).findByText("ads.example", undefined, T);
       await within(remountedTable).findByText("replacement.example", undefined, T);
@@ -222,7 +239,7 @@ describe("temporary allows past their first page: only the first page is read ag
           holds[key] = undefined;
           return h ? h.promise.then(() => value) : value;
         };
-        const { calls } = mockApi([
+        const { calls } = mockDevice([
           {
             method: "GET",
             path: "/temp-allows",
@@ -236,7 +253,7 @@ describe("temporary allows past their first page: only the first page is read ag
             },
           },
         ]);
-        const { queryClient } = renderApp("/temporary-allows");
+        const { queryClient } = renderApp(PAGE);
         const table = await screen.findByRole("table", { name: "Active temporary allows" }, T);
         await within(table).findByText("ads.example", undefined, T);
         // Only the active allows have more pages.
@@ -287,7 +304,7 @@ describe("temporary allows past their first page: only the first page is read ag
         const user = userEvent.setup({ advanceTimers: vi.advanceTimersByTime });
         let fail = false;
         const c2 = btoa("2026-11-24T01:00:00.000000Z\u001fe-9dc7487d\u001fa-9").replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
-        mockApi([
+        mockDevice([
           {
             method: "GET",
             path: "/temp-allows",
@@ -300,7 +317,7 @@ describe("temporary allows past their first page: only the first page is read ag
             },
           },
         ]);
-        renderApp("/temporary-allows");
+        renderApp(PAGE);
         const table = await screen.findByRole("table", { name: "Active temporary allows" }, T);
         await within(table).findByText("ads.example", undefined, T);
         await user.click(screen.getByRole("button", { name: "Load more" }));
@@ -328,7 +345,7 @@ describe("temporary allows past their first page: only the first page is read ag
       try {
         const user = userEvent.setup({ advanceTimers: vi.advanceTimersByTime });
         const { calls } = allowsCore({ first: () => ({ items: [allow], next_cursor: cursor }) });
-        const { queryClient, router } = renderApp("/temporary-allows");
+        const { queryClient, router } = renderApp(PAGE);
         const table = await screen.findByRole("table", { name: "Active temporary allows" }, T);
         await within(table).findByText("ads.example", undefined, T);
         await user.click(screen.getByRole("button", { name: "Load more" }));
@@ -373,8 +390,8 @@ describe("temporary allows read once more when the event socket first opens", ()
     }
 
     it("the temporary allows: one more read", async () => {
-      const { calls } = mockApi();
-      const { queryClient } = renderApp("/temporary-allows");
+      const { calls } = mockDevice();
+      const { queryClient } = renderApp(PAGE);
       await waitFor(() => expect(gets(calls, "/temp-allows").length).toBeGreaterThan(0), T);
       const lists = new Set(gets(calls, "/temp-allows").map((c) => c.query.toString())).size;
       expect(await openAfterReads(calls, queryClient, ["/temp-allows"])).toEqual([lists]);
@@ -408,14 +425,12 @@ describe("temporary allows poll only while the event socket is down, and keep th
     // Core 720be97 sends `temp_allow` and `dnssec` events: the re-reads on edge_status and DNSSEC
     // alerts, and the revoked badge in the active list, are replaced (ui-cf2.test.tsx, P3 and P5).
     it("polls while the event socket isn't open (core's events say what changed once it is), while one page is loaded", async () => {
-      mockApi();
-      const { queryClient } = renderApp("/temporary-allows");
+      mockDevice();
+      const { queryClient } = renderApp(PAGE);
       await screen.findByRole("table", { name: "Active temporary allows" }, T);
-      await waitFor(() => expect(refreshOf(queryClient, ["temp-allows", "active", "all"]).interval).toBe(60_000), T);
-      expect(refreshOf(queryClient, ["temp-allows", "recent", "all"]).interval).toBe(60_000);
+      await waitFor(() => expect(refreshOf(queryClient, ["temp-allows", "active", EDGE, DEVICE]).interval).toBe(60_000), T);
       act(() => socket().open());
-      await waitFor(() => expect(refreshOf(queryClient, ["temp-allows", "active", "all"]).interval).toBe(false), T);
-      expect(refreshOf(queryClient, ["temp-allows", "recent", "all"]).interval).toBe(false);
+      await waitFor(() => expect(refreshOf(queryClient, ["temp-allows", "active", EDGE, DEVICE]).interval).toBe(false), T);
     });
   });
 
@@ -425,7 +440,7 @@ describe("temporary allows poll only while the event socket is down, and keep th
       const user = userEvent.setup();
       const allow = { ...(W5["/temp-allows?state=active"] as { items: Rec[] }).items[0] };
       const cursor = (W5["/temp-allows?limit=1"] as { next_cursor: string }).next_cursor;
-      mockApi([
+      mockDevice([
         {
           method: "GET",
           path: "/temp-allows",
@@ -433,9 +448,9 @@ describe("temporary allows poll only while the event socket is down, and keep th
             c.query.get("state") === "recent" ? { items: [], next_cursor: null } : c.query.get("cursor") ? { items: [{ ...allow, allow_id: "a-9", target: "second.example" }], next_cursor: null } : { items: [allow], next_cursor: cursor },
         },
       ]);
-      const { queryClient } = renderApp("/temporary-allows");
+      const { queryClient } = renderApp(PAGE);
       await screen.findByText("ads.example", undefined, T);
-      const key = ["temp-allows", "active", "all"];
+      const key = ["temp-allows", "active", EDGE, DEVICE];
       expect(refreshOf(queryClient, key)).toEqual({ interval: 60_000, focus: true });
       await user.click(screen.getByRole("button", { name: "Load more" }));
       expect(await screen.findByText("second.example", undefined, T)).toBeInTheDocument();
@@ -465,55 +480,50 @@ describe("temporary allows: core's events, the revoked state, and who an allow i
   describe("live temp_allow events, and what still polls", () => {
 
     it("shows a revoke's acknowledgement when core's temp_allow event arrives, with no polling while the socket is open", async () => {
+      const user = userEvent.setup();
       let acked = false;
-      const { calls } = mockApi([
+      const { calls } = mockDevice([
         {
           method: "GET",
           path: "/temp-allows",
           body: (c: Call) => W5[`/temp-allows?state=${c.query.get("state")}${acked ? " (revoked)" : c.query.get("state") === "active" ? " (revoke pending)" : ""}`],
         },
       ]);
-      const { queryClient } = renderApp("/temporary-allows");
+      const { queryClient } = renderApp(PAGE);
       const active = await screen.findByRole("table", { name: "Active temporary allows" }, T);
       expect(await within(active).findByText("Revoke requested", COLUMN, T)).toBeInTheDocument();
+      await openEnded(user);
       act(() => socket().open());
-      await waitFor(() => expect(intervalOf(queryClient, ["temp-allows", "active", "all"])).toBe(false), T);
+      await waitFor(() => expect(intervalOf(queryClient, ["temp-allows", "active", EDGE, DEVICE])).toBe(false), T);
       await waitFor(() => expect(queryClient.isFetching()).toBe(0), T);
       const n = gets(calls, "/temp-allows").length;
       acked = true;
       const frame = capturedEvent("temp_allow");
       act(() => socket().emit(W5.events.temp_allow!.find((f) => f.type === "temp_allow" && f.data.revoke_acked > 0) ?? frame));
-      const recent = screen.getByRole("table", { name: "Recent temporary allows" });
+      const recent = screen.getByRole("table", { name: "Ended temporary allows" });
       const row = (await within(recent).findByText("ads.example", undefined, T)).closest("tr")!;
       expect(within(row).getByText("Revoked", COLUMN)).toBeInTheDocument();
       expect(await screen.findByText("No temporary allow is in force.", undefined, T)).toBeInTheDocument();
-      // Both lists (every edge's) read once each.
+      // Both lists read once each.
       expect(gets(calls, "/temp-allows").length).toBe(n + 2);
     });
 
   });
 
   describe("P5: temporary allows: the revoked state, who an allow is for, and the profile view's allows", () => {
-    it("lists a revoked allow under Recent with when the edge acknowledged it, its id, device and address, and no Revoke", async () => {
-      mockApi([{ method: "GET", path: "/temp-allows", body: (c: Call) => W5[`/temp-allows?state=${c.query.get("state")} (revoked)`] }]);
-      renderApp("/temporary-allows");
-      const recent = await screen.findByRole("table", { name: "Recent temporary allows" }, T);
-      const row = (await within(recent).findByText("ads.example", undefined, T)).closest("tr")!;
+    it("lists a revoked allow under Ended with when the edge acknowledged it and its profile, and no Revoke", async () => {
+      const user = userEvent.setup();
+      mockDevice([{ method: "GET", path: "/temp-allows", body: (c: Call) => W5[`/temp-allows?state=${c.query.get("state")} (revoked)`] }]);
+      renderApp(PAGE);
+      const ended = await openEnded(user);
+      const row = within(ended).getByText("ads.example").closest("tr")!;
       const badge = within(row).getByText("Revoked", COLUMN);
       expect(badge.closest("[title]")?.getAttribute("title")).toMatch(/confirmed the revoke/);
-      expect(within(row).getByText("a-1")).toBeInTheDocument();
-      // The device is under the target at phone width and in its own column from tablet width.
-      expect(within(row).getAllByText("tablet").length).toBeGreaterThan(0);
-      expect(within(row).getByText("192.0.2.10")).toBeInTheDocument();
       // Ended or revoked: the acknowledgement's time with the state, not a blank.
-      expect(row.cells[1]!.textContent).toMatch(/^Revokedconfirmed /);
-      expect(row.cells[1]!.textContent).not.toContain("—");
-      expect(within(row).queryByRole("button", { name: /^Revoke/ })).toBeNull();
-      // An expired allow made from an address no client names: the address alone.
-      const expired = within(recent).getByText("198.51.100.7").closest("tr")!;
-      expect(within(expired).getByText("Expired", COLUMN)).toBeInTheDocument();
-      expect(within(expired).getAllByText("192.0.2.11").length).toBeGreaterThan(0);
-      expect(within(expired).queryByText(/^from/)).toBeNull();
+      expect(row.cells[2]!.textContent).toMatch(/^Revokedconfirmed /);
+      expect(row.cells[2]!.textContent).not.toContain("—");
+      expect(within(row).getByRole("link", { name: "p1" })).toHaveAttribute("href", "/profiles/p1");
+      expect(within(ended).queryByRole("button", { name: /^Revoke/ })).toBeNull();
       // With no allow in force the panel says so in place of the table.
       expect(screen.queryByRole("table", { name: "Active temporary allows" })).toBeNull();
       expect(screen.getByText("No temporary allow is in force.")).toBeInTheDocument();
@@ -521,8 +531,8 @@ describe("temporary allows: core's events, the revoked state, and who an allow i
 
     it("shows a pending revoke on an active allow, without Revoke; an active allow without one offers it", async () => {
       const pending = (W5["/temp-allows?state=active (revoke pending)"] as { items: Rec[] }).items[0];
-      mockApi([{ method: "GET", path: "/temp-allows", body: (c: Call) => (c.query.get("state") === "active" ? { items: [pending, { ...pending, allow_id: "a-8", target: "other.example", revoke_pending: false, revoke_requested_at: null }], next_cursor: null } : { items: [], next_cursor: null }) }]);
-      renderApp("/temporary-allows");
+      mockDevice([{ method: "GET", path: "/temp-allows", body: (c: Call) => (c.query.get("state") === "active" ? { items: [pending, { ...pending, allow_id: "a-8", target: "other.example", revoke_pending: false, revoke_requested_at: null }], next_cursor: null } : { items: [], next_cursor: null }) }]);
+      renderApp(PAGE);
       const active = await screen.findByRole("table", { name: "Active temporary allows" }, T);
       const row = (await within(active).findByText("ads.example", undefined, T)).closest("tr")!;
       expect(within(row).getByText("Revoke requested", COLUMN)).toBeInTheDocument();
@@ -539,16 +549,17 @@ describe("temporary allows: core's state filter, the revoke and paging", () => {
   const gets = (calls: Call[], path: string) => calls.filter((c) => c.method === "GET" && c.path === path);
 
   describe("temporary allows (GET temp-allows)", () => {
-    it("lists active and recent allows by core's state filter, and revokes an active one", async () => {
+    it("lists the device's active and ended allows by core's state filter, and revokes an active one", async () => {
       const user = userEvent.setup();
-      const { calls } = mockApi([{ method: "POST", path: /^\/edges\/[^/]+\/allows\/a-1\/revoke$/, body: {} }]);
-      renderApp("/temporary-allows");
+      const { calls } = mockDevice([{ method: "POST", path: /^\/edges\/[^/]+\/allows\/a-1\/revoke$/, body: {} }]);
+      renderApp(PAGE);
       const active = await screen.findByRole("table", { name: "Active temporary allows" }, T);
       expect(await within(active).findByText("ads.example", undefined, T)).toBeInTheDocument();
-      const recent = screen.getByRole("table", { name: "Recent temporary allows" });
-      expect(await within(recent).findByText("198.51.100.7", undefined, T)).toBeInTheDocument();
-      expect(within(recent).getByText("Expired", COLUMN)).toBeInTheDocument();
-      expect(gets(calls, "/temp-allows").map((c) => c.query.get("state")).sort()).toEqual(["active", "recent"]);
+      // The ended ones are read once they are opened, and every read is for this device on its edge.
+      expect(gets(calls, "/temp-allows").map((c) => c.query.get("state"))).toEqual(["active"]);
+      const ended = await openEnded(user);
+      expect(within(ended).getByText("Expired", COLUMN)).toBeInTheDocument();
+      expect(gets(calls, "/temp-allows").map((c) => [c.query.get("state"), c.query.get("edge"), c.query.get("device")])).toEqual([["active", EDGE, DEVICE], ["recent", EDGE, DEVICE]]);
       const before = gets(calls, "/temp-allows").length;
       await user.click(within(active).getByRole("button", { name: /^Revoke/ }));
       await user.click(await screen.findByRole("button", { name: "Revoke" }));
@@ -563,7 +574,7 @@ describe("temporary allows: core's state filter, the revoke and paging", () => {
       const second = { ...one.items[0], allow_id: "a-9", target: "second.example" };
       // A cursor core gave (core refuses one it didn't: 400 bad cursor).
       const cursor = (W5["/temp-allows?limit=1"] as { next_cursor: string }).next_cursor;
-      const { calls } = mockApi([
+      const { calls } = mockDevice([
         {
           method: "GET",
           path: "/temp-allows",
@@ -571,7 +582,7 @@ describe("temporary allows: core's state filter, the revoke and paging", () => {
             c.query.get("state") === "recent" ? { items: [], next_cursor: null } : c.query.get("cursor") === cursor ? { items: [second], next_cursor: null } : { items: [pending], next_cursor: cursor },
         },
       ]);
-      renderApp("/temporary-allows");
+      renderApp(PAGE);
       const active = await screen.findByRole("table", { name: "Active temporary allows" }, T);
       expect(await within(active).findByText("Revoke requested", COLUMN, T)).toBeInTheDocument();
       expect(within(active).queryByRole("button", { name: /^Revoke/ })).toBeNull();
@@ -582,53 +593,56 @@ describe("temporary allows: core's state filter, the revoke and paging", () => {
   });
 });
 
-// ---------------------------------------------------------------------------------------------
-// The rebuilt page (DESIGN §11): what a temporary allow is and where one is made, the revoke with
-// what it does and to whom, and the edge shown kept in the URL.
-
-describe("the temporary allows page", () => {
+describe("the temporary allows of a device's page", () => {
   const T = { timeout: 8000 };
   type Rec = Record<string, unknown>;
   const gets = (calls: Call[], path: string) => calls.filter((c) => c.method === "GET" && c.path === path);
   const one = (W5["/temp-allows?state=active"] as { items: Rec[] }).items[0]!;
 
-  it("says what an allow does, where one is made, and that Picket can only revoke one from here", async () => {
-    mockApi();
-    renderApp("/temporary-allows");
-    expect(await screen.findByRole("heading", { name: "Temporary allows" }, T)).toBeInTheDocument();
-    expect(screen.getByText(/lets one device reach a blocked name or address for a limited time/)).toBeInTheDocument();
-    expect(screen.getByText(/A device makes one for itself from the block page or the browser extension/)).toBeInTheDocument();
-    expect(screen.getByText(/Picket cannot make one for a device from here yet; it can\s+revoke one\./)).toBeInTheDocument();
-    // No control that would make one.
-    expect(screen.queryByRole("button", { name: /^(Add|New|Create|Allow)/ })).toBeNull();
+  it("shows the profile each name is allowed under; an address's allow has none", async () => {
+    const ip = { ...one, allow_id: "a-2", kind: "ip", target: "203.0.113.77", profile: null };
+    mockDevice([{ method: "GET", path: "/temp-allows", body: { items: [one, ip], next_cursor: null } }]);
+    renderApp(PAGE);
+    const active = await screen.findByRole("table", { name: "Active temporary allows" }, T);
+    const name = within(active).getByText("ads.example").closest("tr")!;
+    expect(within(name).getByRole("link", { name: "p1" })).toHaveAttribute("href", "/profiles/p1");
+    const address = within(active).getByText("203.0.113.77").closest("tr")!;
+    expect(within(address).getByText("Any profile")).toBeInTheDocument();
   });
 
-  it("asks before a revoke, naming the device that loses the allow and when it takes effect, and says what was requested", async () => {
+  it("says where an allow is made, and offers no control that would make one", async () => {
+    mockDevice();
+    renderApp(PAGE);
+    const panel = await screen.findByRole("region", { name: "Temporary allows" }, T);
+    expect(panel).toHaveTextContent(/It makes them itself, from the block page or the browser extension/);
+    expect(within(panel).queryByRole("button", { name: /^(Add|New|Create|Allow)/ })).toBeNull();
+  });
+
+  it("asks before a revoke, saying when it takes effect, and says what was requested", async () => {
     const user = userEvent.setup();
-    const { calls } = mockApi([{ method: "POST", path: /^\/edges\/[^/]+\/allows\/a-1\/revoke$/, body: {} }]);
-    renderApp("/temporary-allows");
+    const { calls } = mockDevice([{ method: "POST", path: /^\/edges\/[^/]+\/allows\/a-1\/revoke$/, body: {} }]);
+    renderApp(PAGE);
     const active = await screen.findByRole("table", { name: "Active temporary allows" }, T);
-    await user.click(await within(active).findByRole("button", { name: "Revoke ads.example for tablet" }, T));
+    await user.click(await within(active).findByRole("button", { name: "Revoke ads.example" }, T));
     const confirm = await screen.findByRole("alertdialog", { name: "Revoke the allow for ads.example?" }, T);
-    expect(confirm).toHaveTextContent(/is blocked again for this device as soon as the edge .* applies the revoke/);
+    expect(confirm).toHaveTextContent(/is blocked again for this device as soon as the edge applies the revoke/);
     expect(confirm).toHaveTextContent(/An edge that is offline applies it\s+when it reconnects; until then the allow stays in force and shows as Revoke requested/);
-    expect(within(confirm).getByRole("link", { name: /tablet/ })).toHaveAttribute("href", "/devices/c-tablet");
     // Nothing is sent until the reader confirms.
     expect(mutations(calls)).toHaveLength(0);
     await user.click(within(confirm).getByRole("button", { name: "Revoke" }));
     await waitFor(() => expect(mutations(calls)).toHaveLength(1), T);
-    expect(await screen.findByText(/^Revoke requested: ads\.example for tablet\. It stays in force until .* confirms\.$/, undefined, T)).toBeInTheDocument();
+    expect(await screen.findByText(/^Revoke requested: ads\.example\. It stays in force until the edge confirms\.$/, undefined, T)).toBeInTheDocument();
   });
 
   it("says a revoke that failed was not requested, and keeps the allow as it was", async () => {
     const user = userEvent.setup();
-    const { calls } = mockApi([{ method: "POST", path: /^\/edges\/[^/]+\/allows\/a-1\/revoke$/, status: 500, body: { error: { code: "internal", message: "store is busy" } } }]);
-    renderApp("/temporary-allows");
+    const { calls } = mockDevice([{ method: "POST", path: /^\/edges\/[^/]+\/allows\/a-1\/revoke$/, status: 500, body: { error: { code: "internal", message: "store is busy" } } }]);
+    renderApp(PAGE);
     const active = await screen.findByRole("table", { name: "Active temporary allows" }, T);
     await user.click(await within(active).findByRole("button", { name: /^Revoke/ }, T));
     const reads = gets(calls, "/temp-allows").length;
     await user.click(within(await screen.findByRole("alertdialog", undefined, T)).getByRole("button", { name: "Revoke" }));
-    expect(await screen.findByText(/The revoke of ads\.example for tablet was not requested/, undefined, T)).toBeInTheDocument();
+    expect(await screen.findByText(/The revoke of ads\.example was not requested/, undefined, T)).toBeInTheDocument();
     expect(screen.getByText(/store is busy/)).toBeInTheDocument();
     expect(within(active).getByText("Active", COLUMN)).toBeInTheDocument();
     // Nothing says the row is out of date: the lists are not read again.
@@ -638,7 +652,7 @@ describe("the temporary allows page", () => {
   it("a revoke refused because the allow has ended reads the lists again: the row is not left Active with a Revoke button", async () => {
     const user = userEvent.setup();
     let ended = false;
-    mockApi([
+    mockDevice([
       {
         method: "GET",
         path: "/temp-allows",
@@ -646,43 +660,16 @@ describe("the temporary allows page", () => {
       },
       { method: "POST", path: /^\/edges\/[^/]+\/allows\/a-1\/revoke$/, status: 409, body: () => ((ended = true), { error: { code: "conflict", message: "the allow has ended" } }) },
     ]);
-    renderApp("/temporary-allows");
+    renderApp(PAGE);
     const active = await screen.findByRole("table", { name: "Active temporary allows" }, T);
     await user.click(await within(active).findByRole("button", { name: /^Revoke/ }, T));
     await user.click(within(await screen.findByRole("alertdialog", undefined, T)).getByRole("button", { name: "Revoke" }));
-    expect(await screen.findByText(/The revoke of ads\.example for tablet was not requested/, undefined, T)).toBeInTheDocument();
+    expect(await screen.findByText(/The revoke of ads\.example was not requested/, undefined, T)).toBeInTheDocument();
     expect(screen.getByText(/the allow has ended/)).toBeInTheDocument();
-    const recent = await screen.findByRole("table", { name: "Recent temporary allows" }, T);
-    expect(await within(recent).findByText("Expired", COLUMN, T)).toBeInTheDocument();
+    const list = await openEnded(user);
+    expect(await within(list).findByText("Expired", COLUMN, T)).toBeInTheDocument();
     await waitFor(() => expect(screen.queryByRole("table", { name: "Active temporary allows" })).toBeNull(), T);
     expect(screen.queryByRole("button", { name: /^Revoke/ })).toBeNull();
-  });
-
-  it("shows one edge's allows when the URL names an edge, and asks core for that edge", async () => {
-    const { calls } = mockApi();
-    renderApp(`/temporary-allows?edge=${String(one.edge)}`);
-    await screen.findByRole("table", { name: "Active temporary allows" }, T);
-    await waitFor(() => expect(gets(calls, "/temp-allows").length).toBeGreaterThanOrEqual(2), T);
-    for (const c of gets(calls, "/temp-allows")) expect(c.query.get("edge")).toBe(one.edge);
-  });
-
-  it("links an allow's device to its page and to its queries for the allowed name; an address-only device to its address's queries", async () => {
-    const byAddress = { ...one, allow_id: "a-2", device: null, device_id: null, source_addr: "192.0.2.77", target: "cdn.example" };
-    mockApi([{ method: "GET", path: "/temp-allows", body: (c: Call) => (c.query.get("state") === "active" ? { items: [one, byAddress], next_cursor: null } : { items: [], next_cursor: null }) }]);
-    renderApp("/temporary-allows");
-    const active = await screen.findByRole("table", { name: "Active temporary allows" }, T);
-    const rows = within(active).getAllByRole("row").slice(1);
-    expect(within(rows[0]!).getByRole("link", { name: "tablet" })).toHaveAttribute("href", "/devices/c-tablet");
-    const named = within(rows[0]!).getByRole("link", { name: "Its queries for this name and below" }).getAttribute("href")!;
-    expect(named).toContain("device=c-tablet");
-    expect(named).toContain("name=ads.example");
-    expect(within(rows[1]!).getByText("Known by its source address")).toBeInTheDocument();
-    expect(within(rows[1]!).queryByRole("link", { name: "192.0.2.77" })).toBeNull();
-    const address = within(rows[1]!).getByRole("link", { name: "Its queries for this name and below (by its address)" }).getAttribute("href")!;
-    expect(address).toContain("source=192.0.2.77");
-    expect(address).not.toContain("device=");
-    // Nothing in force is said as that, not as an empty table.
-    expect(screen.getByText("No temporary allow ended recently.")).toBeInTheDocument();
   });
 
   it("puts each state in words: a revoke not confirmed yet is still in force (unit)", () => {
@@ -692,6 +679,5 @@ describe("the temporary allows page", () => {
     expect(allowStatus({ state: "revoked", revoke_pending: false }).label).toBe("Revoked");
     expect(allowStatus({ state: "expired", revoke_pending: false }).label).toBe("Expired");
     expect(allowStatus({ state: "ended", revoke_pending: false }).label).toBe("Ended");
-    expect(parseAllowsSearch({ edge: "e-1", allow: "a-1", other: 1 })).toEqual({ edge: "e-1", allow: "a-1" });
   });
 });
