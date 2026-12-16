@@ -1,6 +1,7 @@
 // The URL state of the Lists area's pages (DESIGN §3, §5): the open tab, the open record, the
 // folder of a file browser, and the range and edge where a tab shows history. Addresses the old
 // pages used keep working: a tab that moved is read as the tab that holds it now.
+import { parseStep } from "@/lib/step";
 import { parseInvestigationSearch, searchText as str, type InvestigationSearch } from "@/lib/time-range";
 
 /** A tab id from the URL: one of `tabs` (not the first, which is the bare path), or what an old id became. */
@@ -60,8 +61,13 @@ export function parseFeedListSearch(s: Record<string, unknown>): { q?: string; s
   return { ...parseListFilterSearch(s), show: feedListView(s.show) };
 }
 
+/** The part of a Settings tab that is open (`patterns/steps.tsx`). */
+export interface StepSearch {
+  step?: string;
+}
+
 export const FEED_TABS = ["file", "entries", "settings", "updates", "advanced"] as const;
-export interface FeedSearch extends InvestigationSearch {
+export interface FeedSearch extends InvestigationSearch, StepSearch {
   tab?: (typeof FEED_TABS)[number] | "overview";
   /** The update whose detail is open (its id). */
   update?: string;
@@ -70,6 +76,7 @@ export function parseFeedSearch(s: Record<string, unknown>): FeedSearch {
   const update = str(typeof s.update === "number" ? String(s.update) : s.update, 32);
   return {
     ...parseInvestigationSearch(s),
+    step: parseStep(s.step),
     // A manual feed leads with its file, so its overview is a named tab; a downloaded feed's is the bare path.
     tab: tabOf(s.tab, [...FEED_TABS, "overview"] as const, { runs: "updates", checks: "advanced", metrics: "advanced" }),
     update: update && /^\d+$/.test(update) ? update : undefined,
@@ -85,7 +92,7 @@ export function parseNewFeedSearch(s: Record<string, unknown>): NewFeedSearch {
 }
 
 export const PROVIDER_TABS = ["files", "settings", "activity", "advanced"] as const;
-export interface FeedProviderSearch extends InvestigationSearch {
+export interface FeedProviderSearch extends InvestigationSearch, StepSearch {
   tab?: (typeof PROVIDER_TABS)[number];
   /** The Files tab's folder and search, so Back walks up a folder or out of a search. */
   prefix?: string;
@@ -109,6 +116,7 @@ export function parseFeedProviderSearch(s: Record<string, unknown>): FeedProvide
   const tab = tabOf(s.tab, PROVIDER_TABS, { status: undefined, overview: undefined, feeds: "files", review: "files", checks: "activity", backtest: "advanced" });
   return {
     ...parseInvestigationSearch(s),
+    step: parseStep(s.step),
     tab,
     prefix,
     q,
@@ -127,9 +135,9 @@ export function parseNewFeedProviderSearch(s: Record<string, unknown>): NewFeedP
 }
 
 export const LOOKUP_TABS = ["settings", "activity"] as const;
-export interface LookupProviderSearch extends InvestigationSearch {
+export interface LookupProviderSearch extends InvestigationSearch, StepSearch {
   tab?: (typeof LOOKUP_TABS)[number];
 }
 export function parseLookupProviderSearch(s: Record<string, unknown>): LookupProviderSearch {
-  return { ...parseInvestigationSearch(s), tab: tabOf(s.tab, LOOKUP_TABS, { status: undefined, overview: undefined, charts: "activity" }) };
+  return { ...parseInvestigationSearch(s), step: parseStep(s.step), tab: tabOf(s.tab, LOOKUP_TABS, { status: undefined, overview: undefined, charts: "activity" }) };
 }

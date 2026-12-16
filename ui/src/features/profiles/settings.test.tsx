@@ -8,7 +8,7 @@ import fixtures from "@/test/fixtures/core.json";
 import { mutations, reply, type Call } from "@/test/mock-api";
 import { renderApp } from "@/test/render";
 import { clearFollows } from "@/features/rollout/follow";
-import { DEFAULT, KIDS, Q9, T, VALIDATOR, core, optionsOf, page, profileChange, puts, tab, type Rec } from "./testing";
+import { DEFAULT, KIDS, Q9, T, VALIDATOR, card, core, optionsOf, page, profileChange, puts, tab, type Rec } from "./testing";
 
 afterEach(() => clearFollows());
 
@@ -33,12 +33,10 @@ describe("a profile's settings", () => {
     expect(fieldOf("Id")).toHaveTextContent("A profile's id never changes");
     expect(screen.queryByRole("textbox", { name: "Id" })).toBeNull();
 
-    // A closed section says that nothing in it is set.
-    await user.click(tab(/^Protection/));
-    await user.click(await screen.findByRole("button", { name: /^Blocked replies/, expanded: true }, T));
-    const blocked = section(/^Blocked replies/);
-    expect(blocked).toHaveTextContent("Everything here is at its default.");
-    await user.click(blocked);
+    // A card of the other tab opens it there.
+    expect(card(/^Blocked replies/)).not.toHaveTextContent("overridden");
+    await user.click(card(/^Blocked replies/));
+    await waitFor(() => expect(tab(/^Protection/)).toHaveAttribute("aria-selected", "true"), T);
     const ttl = screen.getByLabelText("Blocked reply lifetime");
     expect(ttl).toHaveValue(10);
     expect(fieldOf("Blocked reply lifetime").querySelector("[data-provenance]")).toHaveTextContent("Picket default");
@@ -47,11 +45,8 @@ describe("a profile's settings", () => {
     await user.type(ttl, "60");
     expect(fieldOf("Blocked reply lifetime").querySelector("[data-provenance]")).toHaveTextContent("Overridden");
     expect(fieldOf("Blocked reply lifetime")).toHaveTextContent("10 seconds, Picket default");
-    // Closed again, the section names what is set in it.
-    await user.click(screen.getByRole("button", { name: /^Blocked replies/, expanded: true }));
-    // A blocked reply is set here whole (#71): its type with its lifetime.
-    expect(section(/^Blocked replies/)).toHaveTextContent(/Changed from default: .*Blocked reply lifetime 60 seconds/);
-    await user.click(section(/^Blocked replies/));
+    // The card says what is in effect. A blocked reply is set here whole (#71): its type with its lifetime.
+    expect(card(/^Blocked replies/)).toHaveTextContent("kept 60 secondsUnsaved1 overridden");
     await user.click(screen.getByRole("button", { name: /^Inherit Blocked reply lifetime/ }));
     expect(screen.getByLabelText("Blocked reply lifetime")).toHaveValue(10);
     expect(fieldOf("Blocked reply lifetime").querySelector("[data-provenance]")).toHaveTextContent("Picket default");
@@ -62,31 +57,35 @@ describe("a profile's settings", () => {
 
   it("names a profile's forward zones on its closed section, even when nothing else there is set (#149)", async () => {
     core([DEFAULT, VALIDATOR, { ...KIDS, forward_zones: ["lan"] }]);
-    renderApp("/profiles/kids?tab=settings");
+    renderApp("/new/profile?from=kids");
     await screen.findByLabelText("Name", undefined, T);
     expect(section(/^Answers and resolution/)).toHaveTextContent("Changed from default: Forward zones lan");
   });
 
-  it("renders only the settings that apply, and warns on a closed section about what is in it", async () => {
+  it("says in a closed section of a new profile that nothing in it is set", async () => {
+    core();
+    renderApp("/new/profile");
+    await screen.findByLabelText("Name", undefined, T);
+    expect(section(/^Edge firewall/)).toHaveTextContent("Everything here is at its default.");
+  });
+
+  it("renders only the settings that apply, and marks a card about what is in it", async () => {
     const user = userEvent.setup();
     core([DEFAULT, VALIDATOR, { ...KIDS, block_response: { type: "custom_ip", ipv4: "192.168.1.2", ttl: 10 } }]);
     renderApp("/profiles/kids?tab=settings");
     await screen.findByLabelText("Name", undefined, T);
-    await user.click(tab(/^Protection/));
-    await user.click(await screen.findByRole("button", { name: /^Blocked replies/, expanded: true }, T));
-    const blocked = section(/^Blocked replies/);
-    expect(blocked).toHaveTextContent("Changed from default: Blocked reply Custom address");
-    expect(blocked).toHaveTextContent("Blocked answers open no firewall entry. Check that clients can reach the block page locally or through a permanent exception in the network firewall.");
-    await user.click(blocked);
+    expect(card(/^Blocked replies/)).toHaveTextContent("Custom address, kept 10 seconds Warning1 overridden");
+    await user.click(card(/^Blocked replies/));
+    expect(await screen.findByText("Blocked answers open no firewall entry. Check that clients can reach the block page locally or through a permanent exception in the network firewall.", undefined, T)).toBeInTheDocument();
     expect(screen.getByLabelText("IPv4 address")).toHaveValue("192.168.1.2");
     // Another kind of reply has no addresses to set.
     await user.click(within(await optionsOf(user, "Blocked reply")).getByRole("option", { name: "Null address" }));
     expect(screen.queryByLabelText("IPv4 address")).toBeNull();
     expect(screen.queryByText(/Blocked answers open no firewall entry/)).toBeNull();
+    expect(card(/^Blocked replies/)).not.toHaveTextContent("Warning");
 
-    await user.click(tab(/^Settings/));
     // Limits apply only when devices may add their own temporary allows.
-    await user.click(section(/^Temporary allows/));
+    await user.click(card(/^Temporary allows/));
     expect(screen.queryByLabelText("Active allows per device")).toBeNull();
     await user.click(screen.getByRole("switch", { name: "Temporary allows" }));
     expect(screen.getByLabelText("Active allows per device")).toHaveValue(50);
@@ -126,7 +125,7 @@ describe("a profile's settings", () => {
     const { calls } = core();
     renderApp("/profiles/kids?tab=settings");
     await screen.findByLabelText("Name", undefined, T);
-    await user.click(section(/^Edge firewall/));
+    await user.click(card(/^Edge firewall/));
     const field = fieldOf("Confirm the firewall before answering");
     expect(field).toHaveTextContent("the device gets a failed query (SERVFAIL) instead, a full firewall set included, whatever is chosen above.");
     expect(field).toHaveTextContent("Enforcing");
@@ -157,7 +156,7 @@ describe("a profile's settings", () => {
     const user = userEvent.setup();
     core(undefined, [{ method: "GET", path: "/lookup-providers", body: page([Q9]) }]);
     renderApp("/profiles/kids?tab=settings");
-    await user.click(await screen.findByRole("button", { name: /^Traffic alert rules/ }, T));
+    await user.click(await screen.findByRole("link", { name: /^Traffic alert rules/ }, T));
     const field = fieldOf("Lookup providers that alert");
     await waitFor(() => expect(field).toHaveTextContent("Now: q9. A security lookup provider added later is included."), T);
     expect(field.querySelector("[data-provenance]")).toHaveTextContent("Picket default");
@@ -199,7 +198,7 @@ describe("the limits core checks on every save", () => {
     renderApp("/profiles/kids?tab=settings");
     await screen.findByLabelText("Name", undefined, T);
     // Temporary allows: shown with Self-service, emptied, then hidden again by Off.
-    await user.click(section(/^Temporary allows/));
+    await user.click(card(/^Temporary allows/));
     await user.click(screen.getByRole("switch", { name: "Temporary allows" }));
     await user.clear(screen.getByLabelText("Active allows per device"));
     await user.clear(screen.getByLabelText("New allows per hour"));
@@ -212,7 +211,7 @@ describe("the limits core checks on every save", () => {
     // Hidden, it is nobody's problem: the summary goes with the field.
     expect(document.querySelector("[data-slot=error-summary]")).toBeNull();
     // The edge firewall's grace: emptied, then hidden by turning the firewall entries off.
-    await user.click(section(/^Edge firewall/));
+    await user.click(card(/^Edge firewall/));
     await user.clear(screen.getByLabelText("Grace after an answer expires"));
     await user.click(screen.getByRole("switch", { name: "Open the firewall for answers" }));
     expect(screen.queryByLabelText("Grace after an answer expires")).toBeNull();
@@ -234,7 +233,7 @@ describe("the limits core checks on every save", () => {
     const { calls } = core();
     renderApp("/profiles/kids?tab=settings");
     await screen.findByLabelText("Name", undefined, T);
-    await user.click(section(/^Answers and resolution/));
+    await user.click(card(/^Answers and resolution/));
     const longest = screen.getByLabelText("Longest answer lifetime");
     await user.clear(longest);
     await user.click(screen.getByRole("button", { name: "Save profile" }));
@@ -289,7 +288,7 @@ describe("the limits core checks on every save", () => {
     // Neither is a link: there is no control to go to, and no tab or section counts it.
     expect(within(summary).queryByRole("link")).toBeNull();
     expect(tab(/^Settings/)).toHaveAccessibleName("Settings · unsaved");
-    expect(section(/^Edge firewall/)).not.toHaveTextContent(/problem/);
+    expect(card(/^Edge firewall/)).not.toHaveTextContent(/problem/);
   });
 });
 
@@ -299,7 +298,7 @@ describe("a profile changed elsewhere", () => {
   it("follows core while nothing is unsaved, so a later save keeps what was changed elsewhere", async () => {
     const user = userEvent.setup();
     const c = core();
-    const { queryClient } = renderApp("/profiles/kids?tab=protection");
+    const { queryClient } = renderApp("/profiles/kids?tab=protection&step=trial");
     await screen.findByRole("button", { name: "Enforce block-new" }, T);
     c.elsewhere("kids", enforcedElsewhere);
     await act(() => queryClient.invalidateQueries({ queryKey: PROFILES }));
@@ -360,7 +359,7 @@ describe("a profile changed elsewhere", () => {
   it("says in words what saving mine replaces when both sides changed the lists core checks together", async () => {
     const user = userEvent.setup();
     const c = core();
-    renderApp("/profiles/kids?tab=protection");
+    renderApp("/profiles/kids?tab=protection&step=trial");
     await screen.findByRole("combobox", { name: "Start a trial of a block bundle (Bundles on trial)" }, T);
     await user.click(within(await optionsOf(user, "Start a trial of a block bundle (Bundles on trial)")).getByRole("option", { name: "block-extra" }));
     c.elsewhere("kids", enforcedElsewhere);
@@ -544,7 +543,7 @@ describe("a profile's intent changed elsewhere (#71)", () => {
     const c = core();
     renderApp("/profiles/kids?tab=settings");
     await screen.findByLabelText("Name", undefined, T);
-    await user.click(section(/^Edge firewall/));
+    await user.click(card(/^Edge firewall/));
     await user.click(screen.getByRole("switch", { name: "Open the firewall for answers" }));
     c.elsewhereIntent("kids", (i) => ({ ...i, firewall: { ...((i.firewall) ?? {}), confirm_before_answer: true } }));
     await user.click(screen.getByRole("button", { name: "Save profile" }));

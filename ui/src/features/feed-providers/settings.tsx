@@ -6,6 +6,7 @@ import { Link } from "@tanstack/react-router";
 import { PlusIcon, Trash2Icon } from "lucide-react";
 import { SchemaForm, blockOverride, type FieldOverride, type FieldRenderProps } from "@/components/schema-form/schema-form";
 import { Field } from "@/components/patterns/field";
+import { Step } from "@/components/patterns/steps";
 import { FormSection } from "@/components/patterns/form";
 import { Explain } from "@/components/patterns/page";
 import { IdSelect } from "@/components/patterns/select";
@@ -221,7 +222,7 @@ export function OriginNote({ api, path, name, required, children }: Readonly<{ a
 
 export function ProviderBasics({ api }: { api: ProviderForm }) {
   return (
-    <FormSection title="Basics">
+    <FormSection title="Basics" step="basics">
       {api.creating ? (
         <NameIdFields api={api} nameHelp="What people call the provider. Its feeds are named after it." namePlaceholder="HaGeZi lists" />
       ) : (
@@ -283,6 +284,7 @@ export function ProviderSource({ api, modules }: { api: ProviderForm; modules: M
   return (
     <FormSection
       title="Where its files come from"
+      step="source"
       description={api.creating ? undefined : "Changing the module or its settings makes the next check a first check: every file is downloaded again."}
       errors={api.errorsIn(["module", "config"])}
       inherits={!!api.inheritance}
@@ -359,6 +361,7 @@ export function ProviderTrigger({ api }: { api: ProviderForm }) {
   return (
     <FormSection
       title="When it is checked"
+      step="trigger"
       description="One check covers every feed of the provider that is on. Whatever is chosen, two checks are never closer together than the shortest time between checks."
       errors={api.errorsIn(["trigger"])}
       inherits={!!api.inheritance}
@@ -394,6 +397,7 @@ export function ProviderFiles({ api, module, hasListing = false }: { api: Provid
   const fixed = moduleFacts(api.v, module ? [module] : undefined, hasListing).oneFile ? module?.fixed_file : null;
   const set = (i: number, entry: FileEntry) => api.set("files", files.map((f, j) => (j === i ? entry : f)));
   return (
+    <Step id="files">
     <div id="files" className="scroll-mt-20">
     <FormSection
       title="Which files become feeds"
@@ -467,6 +471,7 @@ export function ProviderFiles({ api, module, hasListing = false }: { api: Provid
       {!api.creating && !fixed && <Explain>Saving a change that stops taking a file deletes that file's feed. The form asks first, naming the feeds.</Explain>}
     </FormSection>
     </div>
+    </Step>
   );
 }
 

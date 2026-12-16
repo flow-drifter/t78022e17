@@ -204,7 +204,7 @@ export function ForwardZonePage() {
             </PairBadges>
           )
         }
-        description="Sends the names of one DNS zone to an upstream group of its own, for the profiles that list it."
+        about="Sends the names of one DNS zone to an upstream group of its own, for the profiles that list it."
       />
       <ConfigRollout followKey={zoneFollowKey(zoneId)} title="This zone's way to the edges" />
       <Panel title="Profiles that list it">

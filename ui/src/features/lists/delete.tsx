@@ -33,12 +33,12 @@ function warnOn(feed: unknown): string[] {
   return Array.isArray(w) ? w.filter((x): x is string => typeof x === "string") : [];
 }
 
-const profile = (p: ProfileDef, how: string): Use => ({
+const profile = (p: ProfileDef, how: string, step: "block" | "allow" | "trial" | "lookups" | "alerts"): Use => ({
   kind: "Profile",
   label: p.name || p.id || "",
   to: "/profiles/$profileId",
   params: { profileId: p.id ?? "" },
-  search: { tab: "protection" },
+  search: { tab: step === "alerts" ? "settings" : "protection", step },
   how,
 });
 
@@ -50,10 +50,10 @@ const profile = (p: ProfileDef, how: string): Use => ({
 export function bundleUses(id: string, profiles: ProfileDef[], lookups: LookupProviderDef[], feeds: FeedDef[], providers: FeedProviderDef[] = []): Use[] {
   const out: Use[] = [];
   for (const p of profiles) {
-    if ((p.block ?? []).includes(id)) out.push(profile(p, "blocks with it"));
-    if ((p.allow ?? []).includes(id)) out.push(profile(p, "allows with it"));
-    if ((p.trial_bundles ?? []).includes(id)) out.push(profile(p, "has it on trial"));
-    if ((p.lookup_providers ?? []).some((a) => (a.include_bundles ?? []).includes(id) || (a.exclude_bundles ?? []).includes(id))) out.push(profile(p, "uses it to limit a lookup"));
+    if ((p.block ?? []).includes(id)) out.push(profile(p, "blocks with it", "block"));
+    if ((p.allow ?? []).includes(id)) out.push(profile(p, "allows with it", "allow"));
+    if ((p.trial_bundles ?? []).includes(id)) out.push(profile(p, "has it on trial", "trial"));
+    if ((p.lookup_providers ?? []).some((a) => (a.include_bundles ?? []).includes(id) || (a.exclude_bundles ?? []).includes(id))) out.push(profile(p, "uses it to limit a lookup", "lookups"));
   }
   for (const l of lookups)
     if ((l.scope?.include_bundles ?? []).includes(id) || (l.scope?.exclude_bundles ?? []).includes(id))
@@ -62,7 +62,7 @@ export function bundleUses(id: string, profiles: ProfileDef[], lookups: LookupPr
         label: l.name || l.id || "",
         to: "/lookup-providers/$providerId",
         params: { providerId: l.id ?? "" },
-        search: { tab: "settings" },
+        search: { tab: "settings", step: "names" },
         how: "names it in its scope",
       });
   for (const f of feeds)
@@ -72,7 +72,7 @@ export function bundleUses(id: string, profiles: ProfileDef[], lookups: LookupPr
         label: f.name || f.id || "",
         to: "/feeds/$feedId",
         params: { feedId: f.id ?? "" },
-        search: { tab: "settings" },
+        search: { tab: "settings", step: "safety" },
         how: "is checked against it",
       });
   for (const p of providers)
@@ -82,7 +82,7 @@ export function bundleUses(id: string, profiles: ProfileDef[], lookups: LookupPr
         label: p.name || p.id || "",
         to: "/feed-providers/$providerId",
         params: { providerId: p.id ?? "" },
-        search: { tab: "settings" },
+        search: { tab: "settings", step: "files" },
         how: "checks the feeds it adds against it",
       });
   return out;
@@ -92,8 +92,8 @@ export function bundleUses(id: string, profiles: ProfileDef[], lookups: LookupPr
 export function lookupProviderUses(id: string, profiles: ProfileDef[]): Use[] {
   const out: Use[] = [];
   for (const p of profiles) {
-    for (const a of p.lookup_providers ?? []) if (a.provider === id) out.push(profile(p, a.timing === "after_answer" ? "asks it after answering" : "asks it before answering"));
-    if ((p.traffic_alerts?.lookup_providers ?? []).includes(id)) out.push(profile(p, "alerts on its verdicts"));
+    for (const a of p.lookup_providers ?? []) if (a.provider === id) out.push(profile(p, a.timing === "after_answer" ? "asks it after answering" : "asks it before answering", "lookups"));
+    if ((p.traffic_alerts?.lookup_providers ?? []).includes(id)) out.push(profile(p, "alerts on its verdicts", "alerts"));
   }
   return out;
 }

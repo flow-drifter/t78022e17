@@ -762,7 +762,7 @@ export function ListenerPage() {
             </PairBadges>
           )
         }
-        description="An address and port on which its edges answer DNS queries. It gives no profile by itself: the path or name a device used, or the profile assigned to its group or network, decides."
+        about="An address and port on which its edges answer DNS queries. It gives no profile by itself: the path or name a device used, or the profile assigned to its group or network, decides."
       />
       <ConfigRollout followKey={listenerFollowKey(listenerId)} title="This listener's way to the edges" />
       {l && (

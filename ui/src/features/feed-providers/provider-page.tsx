@@ -28,11 +28,14 @@ import { PresetOf } from "@/features/presets/preset-link";
 import { ProviderActivity } from "./activity";
 import { ProviderAdvanced } from "./advanced";
 import { PROVIDER_STATE, getProviderResolved, moduleDisplay, moduleFacts, pendingReview, providerFollowKey, providerState, triggerLabel, useFeedPresets, useProviderDraftResolved, useResolvedFeedProvider } from "./data";
-import { ProviderInherits, presetNote } from "./inherits";
+import { ProviderInherits, presetNote, providerSettingLabel } from "./inherits";
 import { FileBrowser, SelectionRules } from "./files";
 import { CheckNowButton, CheckProgress, ProviderOverview, type CheckAsked } from "./overview";
 import { ProviderFeeds } from "./review";
-import { PROVIDER_LABELS, ProviderBasics, ProviderFiles, ProviderSource, ProviderTrigger, providerIssueAt, validateProvider, type ProviderForm } from "./settings";
+import { PROVIDER_LABELS, ProviderBasics, ProviderFiles, ProviderSource, ProviderTrigger, providerIssueAt, validateProvider, valueWords, type ProviderForm } from "./settings";
+import { ProviderSteps } from "./steps";
+import { Step } from "@/components/patterns/steps";
+import { moduleSettingOf, overriddenIn } from "@/features/lists/settings";
 
 /** The Files tab's three views: the provider's feeds, the ones waiting for a review, and its whole listing. */
 function FilesTab({
@@ -227,6 +230,7 @@ function ProviderBody({ provider, view, modules, search, asked, hasListing }: Re
     save: confirmedSave(ask),
   });
   live.follow(api.v);
+  const overridden = overriddenIn(api, { settingOf: moduleSettingOf, label: providerSettingLabel, say: (_, v) => valueWords(v) });
   const facts = moduleFacts(provider, modules, hasListing);
   const dynamic = (provider.trigger?.kind ?? "dynamic") === "dynamic";
   const pending = pendingReview(id, allFeeds.data ?? [], bundles.data ?? []).length;
@@ -265,12 +269,16 @@ function ProviderBody({ provider, view, modules, search, asked, hasListing }: Re
         impact={<ProviderImpact api={api} feeds={feeds?.length ?? null} inherits={live.presetChanged ? presetNote(live.preset) : null} />}
         fields={
           <>
-            <ProviderInherits view={view} source={live.draft ?? view} api={api} module={live.module} />
-            <ProviderBasics api={api} />
-            <ProviderSource api={api} modules={modules} />
-            <ProviderTrigger api={api} />
-            <ProviderFiles hasListing={hasListing} api={api} module={modules?.find((m) => m.id === api.v.module)} />
-            <DeleteProvider provider={provider} api={api} feeds={feeds} />
+            <ProviderInherits view={view} source={live.draft ?? view} api={api} module={live.module} overridden={overridden} />
+            <ProviderSteps api={api} overridden={overridden}>
+              <ProviderBasics api={api} />
+              <ProviderSource api={api} modules={modules} />
+              <ProviderTrigger api={api} />
+              <ProviderFiles hasListing={hasListing} api={api} module={modules?.find((m) => m.id === api.v.module)} />
+              <Step id="basics">
+                <DeleteProvider provider={provider} api={api} feeds={feeds} />
+              </Step>
+            </ProviderSteps>
           </>
         }
       >
@@ -330,7 +338,7 @@ export function FeedProviderPage() {
             {state && <StatusBadge tone={PROVIDER_STATE[state].tone}>{PROVIDER_STATE[state].label}</StatusBadge>}
           </PairBadges>
         }
-        description="A feed provider downloads lists from one source. Each file it takes is a feed; one check covers them all."
+        about="A feed provider downloads lists from one source. Each file it takes is a feed; one check covers them all."
         actions={p ? <CheckNowButton id={providerId} onAsked={setAsked} /> : null}
       />
       <QueryView query={provider} what="The feed provider" rows={8}>

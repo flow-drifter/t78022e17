@@ -95,7 +95,7 @@ describe("acting on an alert from its page", () => {
     renderApp("/alerts/7");
     const todo = await panel();
     expect(within(todo).getByRole("link", { name: "Review the update" })).toHaveAttribute("href", expect.stringMatching(/^\/feeds\/f1\?tab=updates&update=/));
-    expect(within(todo).getByRole("link", { name: "Change the update gates" })).toHaveAttribute("href", "/feeds/f1?tab=settings#update-gates");
+    expect(within(todo).getByRole("link", { name: "Change the update gates" })).toHaveAttribute("href", "/feeds/f1?tab=settings&step=gates#update-gates");
     await user.click(await within(todo).findByRole("button", { name: "Accept this update" }, T));
     expect(todo).toHaveTextContent("Core's reason: over the limit.");
     await user.click(within(await screen.findByRole("alertdialog", undefined, T)).getByRole("button", { name: "Accept this update" }));

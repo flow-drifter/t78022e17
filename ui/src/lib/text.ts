@@ -63,3 +63,9 @@ export function utf8Length(s: string): number {
   }
   return n;
 }
+
+/** The host an address or an address template names, without the user and password it may carry; the text itself where it names none. */
+export function hostOf(url: string): string {
+  const authority = /^[a-z]+:\/\/([^/?#]+)/i.exec(url)?.[1];
+  return authority?.slice(authority.lastIndexOf("@") + 1) ?? url;
+}

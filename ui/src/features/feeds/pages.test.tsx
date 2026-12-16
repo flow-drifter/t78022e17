@@ -238,7 +238,7 @@ describe("a held update (journey 4)", () => {
     expect(detail).toHaveTextContent("judges this update again by itself, without the change limit");
     expect(detail).toHaveTextContent("It can still be rejected then, by one of the other gates.");
     // What the reader can do.
-    expect(within(detail).getByRole("link", { name: "Change the update gates" })).toHaveAttribute("href", "/feeds/pro?tab=settings#update-gates");
+    expect(within(detail).getByRole("link", { name: "Change the update gates" })).toHaveAttribute("href", "/feeds/pro?tab=settings&step=gates#update-gates");
     expect(within(detail).getByRole("button", { name: "Accept this update" })).toBeEnabled();
     expect(within(detail).getByRole("button", { name: "Discard it" })).toBeEnabled();
     // The times it has are named for what they are.
@@ -352,7 +352,7 @@ describe("a held update (journey 4)", () => {
   it("says the update is being judged again after its gates are changed, as a job that ends accepted, held or rejected", async () => {
     const user = userEvent.setup();
     const { calls } = core({ status: { pending_update: PENDING }, runs: [HELD] });
-    renderApp("/feeds/pro?tab=settings");
+    renderApp("/feeds/pro?tab=settings&step=gates");
     const form = await screen.findByRole("form", { name: "Edit feed" }, T);
     const limit = within(form).getByLabelText(/^Change limit/);
     await user.clear(limit);
@@ -456,7 +456,7 @@ describe("a feed's settings", () => {
   it("offers each kind of rule beyond a plain block with its default, saves a choice, and leaves out what cannot apply", async () => {
     const user = userEvent.setup();
     const { calls, feeds } = core();
-    renderApp("/feeds/pro?tab=settings");
+    renderApp("/feeds/pro?tab=settings&step=rules");
     const form = await screen.findByRole("form", { name: "Edit feed" }, T);
     // Browser rules are not stored for this feed, so what it would do with browser changes is not asked.
     expect(within(form).getByRole("combobox", { name: /^Browser rules/ })).toHaveTextContent("Not stored");
@@ -581,7 +581,7 @@ describe("a feed's settings", () => {
   it("says which reference bundles the feed is checked against, and that no check runs for a feed in no block bundle", async () => {
     const user = userEvent.setup();
     core();
-    renderApp("/feeds/pro?tab=settings");
+    renderApp("/feeds/pro?tab=settings&step=safety");
     const form = await screen.findByRole("form", { name: "Edit feed" }, T);
     expect(await within(form).findByText("Follows the category: checked against warn-common.", undefined, T)).toBeInTheDocument();
     expect(await within(form).findByText(/This feed is in no block bundle, so no safety check runs for it/, undefined, T)).toBeInTheDocument();
@@ -597,7 +597,7 @@ describe("a feed's live defaults (#70)", () => {
   it("marks each gate Default or Set here by core's view, and a Reset sends the feed without it", async () => {
     const user = userEvent.setup();
     const { calls } = core();
-    renderApp("/feeds/pro?tab=settings");
+    renderApp("/feeds/pro?tab=settings&step=gates");
     const form = await screen.findByRole("form", { name: "Edit feed" }, T);
     // The change limit and the fewest entries are set on this feed; the large-drop gate follows
     // the release's default.
@@ -621,7 +621,7 @@ describe("a rule type's mode and expiry, one setting (#70)", () => {
     const user = userEvent.setup();
     const { calls, feeds } = core();
     feeds.elsewhere("pro", (f) => ({ ...f, modes: { ...(f.modes as Rec), dns: { mode: "aggregate", expire_after: "7d" } } }));
-    renderApp("/feeds/pro?tab=settings");
+    renderApp("/feeds/pro?tab=settings&step=rules");
     const form = await screen.findByRole("form", { name: "Edit feed" }, T);
     expect(await within(form).findByText("DNS entries are removed after", undefined, T)).toBeInTheDocument();
     await user.click(within(form).getByRole("combobox", { name: /^DNS rules/ }));
@@ -653,7 +653,7 @@ describe("rule handling defaults (feeds.md §8)", () => {
   it("calls a rule option that states its default the default, not a value set here", async () => {
     const { feeds } = core();
     feeds.elsewhere("pro", (f) => ({ ...f, rule_policy: { redirects: "drop", client_rules: "keep", browser_changes: "keep" } }));
-    renderApp("/feeds/pro?tab=settings");
+    renderApp("/feeds/pro?tab=settings&step=rules");
     const form = await screen.findByRole("form", { name: "Edit feed" }, T);
     // Rules for single devices are kept here though a provider's feed drops them: set here. The
     // other two state their defaults.

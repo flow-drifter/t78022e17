@@ -320,7 +320,7 @@ function BundlePicker({ api, path, help }: { api: LookupForm; path: "scope.inclu
 /** Name, id (while creating), category. */
 export function LookupBasics({ api }: { api: LookupForm }) {
   return (
-    <FormSection title="Basics" tally={api.tallyIn(BASICS.map((s) => s.path))}>
+    <FormSection title="Basics" step="basics" tally={api.tallyIn(BASICS.map((s) => s.path))}>
       {api.creating ? (
         <NameIdFields api={api} nameHelp="What people call the provider. Profiles refer to it by its id." namePlaceholder="Quad9 threat check" />
       ) : (
@@ -352,6 +352,7 @@ export function LookupConnection({ api, module }: { api: LookupForm; module?: Lo
   return (
     <FormSection
       title="Connection"
+      step="connection"
       tally={api.tallyIn(keys.map((k) => `config.${k}`))}
       description={
         servers ? (
@@ -479,8 +480,8 @@ export function LookupBehaviour({ api }: { api: LookupForm }) {
   const scope = "A profile that attaches this provider can narrow this further but never widen it: an exclusion here or on the profile wins.";
   return (
     <>
-      <SettingsSection api={api} title="When it cannot answer" specs={failure(api.v)} />
-      <FormSection title="Which names it is asked about" description={scope} tally={api.tallyIn(["scope.qtypes", "scope.include_bundles", "scope.exclude_bundles"])} errors={api.errorsIn(["scope"])}>
+      <SettingsSection api={api} title="When it cannot answer" step="failure" specs={failure(api.v)} />
+      <FormSection title="Which names it is asked about" step="names" description={scope} tally={api.tallyIn(["scope.qtypes", "scope.include_bundles", "scope.exclude_bundles"])} errors={api.errorsIn(["scope"])}>
         <Setting api={api} spec={spec("scope.qtypes", "Only queries of these types are sent to the provider. A Block verdict for a name then blocks every one of these types.", { kind: "tags", placeholder: "A", suggestions: ["A", "AAAA", "HTTPS", "CNAME", "SVCB", "MX", "TXT"] })} />
         <BundlePicker api={api} path="scope.include_bundles" help="When any bundle is chosen, only names that match one of them are sent to the provider. With none chosen, every name is, except the excluded ones." />
         <BundlePicker api={api} path="scope.exclude_bundles" help="Names that match one of these bundles are never sent to the provider: names that must not leave the network, and names already allowed." />
@@ -491,10 +492,10 @@ export function LookupBehaviour({ api }: { api: LookupForm }) {
           </Link>
         </p>
       </FormSection>
-      <SettingsSection api={api} title="Limits" description={`How hard the provider may be asked. ${WHERE}`} advanced specs={LIMITS} />
-      <SettingsSection api={api} title="Circuit breaker" description="Stops asking a provider that keeps failing, and tries again after a pause." advanced specs={BREAKER} />
-      <SettingsSection api={api} title="Verdict lifetimes and memory" description="How long each kind of verdict is reused before the provider is asked again." advanced specs={CACHE} />
-      <SettingsSection api={api} title="Rechecks" description="Core's later checks of names that were already answered. Core only." advanced specs={RECHECK} />
+      <SettingsSection api={api} title="Limits" step="limits" description={`How hard the provider may be asked. ${WHERE}`} advanced specs={LIMITS} />
+      <SettingsSection api={api} title="Circuit breaker" step="limits" description="Stops asking a provider that keeps failing, and tries again after a pause." advanced specs={BREAKER} />
+      <SettingsSection api={api} title="Verdict lifetimes and memory" step="verdicts" description="How long each kind of verdict is reused before the provider is asked again." advanced specs={CACHE} />
+      <SettingsSection api={api} title="Rechecks" step="rechecks" description="Core's later checks of names that were already answered. Core only." advanced specs={RECHECK} />
     </>
   );
 }

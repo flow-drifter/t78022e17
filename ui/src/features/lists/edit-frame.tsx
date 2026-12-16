@@ -12,6 +12,7 @@
 import * as React from "react";
 import { useNavigate } from "@tanstack/react-router";
 import { FormShell } from "@/components/patterns/form-shell";
+import { focusField } from "@/components/patterns/steps";
 import { tabPanelProps } from "@/components/patterns/tabs";
 import type { ListsFormApi, ListsKind } from "./entity-form";
 
@@ -81,7 +82,7 @@ export function EditFrame<K extends ListsKind>({
     const el = document.getElementById(wanted.current);
     if (!el) return;
     wanted.current = null;
-    el.focus();
+    focusField(el);
   });
   const onProblemLink = (e: React.MouseEvent) => {
     if (editing) return;

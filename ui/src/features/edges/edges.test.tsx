@@ -18,6 +18,7 @@ import { KEY_RE, conditionTone, conditionWords, conditionsOf, connectionWords, d
 import { parseEdgeSearch, parseEdgesSearch, parseNewEdgeSearch } from "./search";
 import { EDGE_LAYERS, edgeProvenance, validateEdge, withoutUnchangedUnifi } from "./settings";
 import { mergeIntents, overlapsOf } from "@/features/lists/inherit";
+import { card } from "@/test/helpers";
 
 const T = { timeout: 8000 };
 afterEach(() => clearFollows());
@@ -893,8 +894,9 @@ describe("an edge's settings", () => {
     renderApp(`/edges/${EDGE_ID}?tab=settings`);
     const form = await screen.findByRole("form", { name: "Edge settings" }, T);
     expect(within(form).queryByText("Port-53 redirect check")).toBeNull();
+    await user.click(card(/^Destination firewall/));
     expect(within(form).getByLabelText(/^Wait for the firewall before answering/)).toHaveValue("20");
-    await user.click(within(form).getByRole("button", { name: /Memory/ }));
+    await user.click(card(/^Memory/));
     expect(within(form).getByLabelText(/^Memory for recent changes/)).toHaveValue("16");
     const bundle = within(form).getByLabelText(/^Memory for bundles/);
     expect(bundle).toHaveValue("384");
@@ -906,7 +908,7 @@ describe("an edge's settings", () => {
     await user.click(within(form).getByRole("button", { name: "Inherit Memory for bundles: 384 MiB, Picket default" }));
     expect(bundle).toHaveValue("384");
     // The log retention follows Settings: shown, with the reason, and not editable here.
-    await user.click(within(form).getByRole("button", { name: /Query log delivery/ }));
+    await user.click(card(/^Query log delivery/));
     const managed = within(form).getByRole("group", { name: "Keep waiting records for" });
     expect(managed).toHaveTextContent("72 hours");
     expect(managed).toHaveTextContent("Follows the query log retention in Settings; it cannot be set per edge.");
@@ -930,13 +932,14 @@ describe("an edge's settings", () => {
     const { calls } = networkCore({ statuses: { [EDGE_ID]: edgeStatus() } }, [
       { path: "/unifi/status", body: { edges: [{ edge: EDGE_ID, controller: { generation: "g1" }, site: { freshness: "fresh" } }] } },
     ]);
-    renderApp(`/edges/${EDGE_ID}?tab=settings`);
+    renderApp(`/edges/${EDGE_ID}?tab=settings&step=firewall`);
     const form = within(await screen.findByRole("form", { name: "Edge settings" }, T));
-    expect(await form.findByText(/This edge reads its own UniFi controller/)).toBeVisible();
+    expect(await form.findByText(/This edge reads its own UniFi controller/)).toBeInTheDocument();
     expect(form.queryByLabelText(/UniFi site/)).toBeNull();
-    expect(form.getByRole("link", { name: "UniFi tab" }).getAttribute("href")).toContain("tab=unifi");
+    expect(form.getByRole("link", { name: "UniFi tab", hidden: true }).getAttribute("href")).toContain("tab=unifi");
     expect(form.queryByText("Port-53 redirect check")).toBeNull();
     expect(form.getByRole("link", { name: "Networks" }).getAttribute("href")).toContain("edge=" + EDGE_ID);
+    await user.click(card(/^The edge/));
     await user.type(form.getByLabelText("Name"), " updated");
     await user.click(form.getByRole("button", { name: "Save settings" }));
     await waitFor(() => expect(mutations(calls)).toHaveLength(1), T);
@@ -948,10 +951,12 @@ describe("an edge's settings", () => {
     const { calls } = networkCore({ statuses: { [EDGE_ID]: edgeStatus() } });
     renderApp(`/edges/${EDGE_ID}?tab=settings`);
     const form = await screen.findByRole("form", { name: "Edge settings" }, T);
+    await user.click(card(/^Destination firewall/));
     const ack = within(form).getByLabelText(/^Wait for the firewall before answering/);
     await user.clear(ack);
     await user.type(ack, "50");
-    await user.click(within(form).getByRole("button", { name: /Memory/ }));
+    expect(card(/^Destination firewall/)).toHaveTextContent("An answer waits up to 50 ms for itUnsaved1 overridden");
+    await user.click(card(/^Memory/));
     const bundle = within(form).getByLabelText(/^Memory for bundles/);
     await user.clear(bundle);
     await user.type(bundle, "8");
@@ -960,11 +965,9 @@ describe("an edge's settings", () => {
     expect(mutations(calls)).toHaveLength(0);
     await user.clear(bundle);
     await user.type(bundle, "512");
-    const delivery = within(form).getByRole("button", { name: /Query log delivery/ });
-    await user.click(delivery);
+    await user.click(card(/^Query log delivery/));
     await user.click(within(form).getByRole("checkbox", { name: /Record request waterfalls/ }));
-    await user.click(delivery);
-    expect(delivery).toHaveTextContent(/Request waterfalls.*On/);
+    expect(card(/^Query log delivery/)).toHaveTextContent("1 overridden");
     await user.click(within(form).getByRole("button", { name: "Save settings" }));
     await waitFor(() => expect(mutations(calls)).toHaveLength(1), T);
     const put = mutations(calls)[0]!;
@@ -1006,7 +1009,7 @@ describe("an edge's settings", () => {
     expect(screen.queryByRole("region", { name: "These settings' way to the edge" })).toBeNull();
   });
 
-  it("say in a closed section what is set here, a value pinned at what it would inherit apart from one changed (#71)", async () => {
+  it("say on the cards what is set here, a value pinned at what it would inherit included (#71)", async () => {
     const user = userEvent.setup();
     // Set here: the bundle budget at its default 384, request waterfalls explicitly off, and the
     // answer cache at 32 MiB. The rest inherits.
@@ -1015,23 +1018,22 @@ describe("an edge's settings", () => {
     networkCore({ statuses: { [EDGE_ID]: edgeStatus() } }, [{ method: "GET", path: `/edges/${EDGE_ID}/resolved`, body: { ...view, stored, effective: { ...view.effective, cache: { ...(view.effective.cache as object), size_mib: 32 } } } }]);
     renderApp(`/edges/${EDGE_ID}?tab=settings`);
     const form = await screen.findByRole("form", { name: "Edge settings" }, T);
-    const memory = within(form).getByRole("button", { name: /^Memory/ });
-    expect(memory).toHaveTextContent("Overridden: Memory for bundles 384 MiB, the same as it would inherit");
-    expect(memory).not.toHaveTextContent("Memory planned for lookup verdicts");
-    const cache = within(form).getByRole("button", { name: /^Answer cache/ });
-    expect(cache).toHaveTextContent("Overridden: Answer cache size 32 MiB");
-    expect(cache).not.toHaveTextContent("the same as it would inherit");
-    const delivery = within(form).getByRole("button", { name: /^Query log delivery/ });
-    expect(delivery).toHaveTextContent("Request waterfalls Off, the same as it would inherit");
-    // Nothing set here: says so.
-    expect(within(form).getByRole("button", { name: /^Limits per device/ })).toHaveTextContent("Everything here is inherited.");
+    // The cards count them, a value pinned at what it would inherit included.
+    expect(card(/^Memory/)).toHaveTextContent("1 overridden");
+    expect(card(/^Answer cache/)).toHaveTextContent("32 MiB of answers, kept 24 h after they expire1 overridden");
+    expect(card(/^Query log delivery/)).toHaveTextContent("1 overridden");
+    expect(card(/^Limits per device/)).not.toHaveTextContent("overridden");
     // Pinning a value at what it inherits, here, is set here too.
-    await user.click(within(form).getByRole("button", { name: /^Limits per device/ }));
+    await user.click(card(/^Limits per device/));
     const qps = within(form).getByLabelText(/^Queries a second per device/);
     await user.clear(qps);
     await user.type(qps, "100");
-    await user.click(within(form).getByRole("button", { name: /^Limits per device/, expanded: true }));
-    expect(within(form).getByRole("button", { name: /^Limits per device/ })).toHaveTextContent("Queries a second per device 100 queries a second, the same as it would inherit");
+    expect(card(/^Limits per device/)).toHaveTextContent("Unsaved1 overridden");
+    // Compared, each is beside what it would inherit, the same where it is.
+    await user.click(within(form).getByRole("button", { name: "Compare overrides (4)" }));
+    const rows = within(await screen.findByRole("dialog", undefined, T)).getAllByRole("row").slice(1).map((r) => within(r).getAllByRole("cell").slice(0, 2).map((c) => c.textContent));
+    expect(rows).toContainEqual(["384 MiB", "384 MiBPicket default"]);
+    expect(rows).toContainEqual(["32 MiB", "8 MiBPicket default"]);
   });
 
   it("ask again when the other side's overlay budget goes from left out to null while the question is open (#71)", async () => {
@@ -1042,9 +1044,8 @@ describe("an edge's settings", () => {
     const { calls } = networkCore({ statuses: { [EDGE_ID]: edgeStatus() } }, [
       { method: "GET", path: `/edges/${EDGE_ID}/resolved`, body: () => ({ ...base, stored, effective: { ...base.effective, overlay_budget_mib: stored.overlay_budget_mib ?? 16 } }) },
     ]);
-    renderApp(`/edges/${EDGE_ID}?tab=settings`);
+    renderApp(`/edges/${EDGE_ID}?tab=settings&step=memory`);
     const form = await screen.findByRole("form", { name: "Edge settings" }, T);
-    await user.click(within(form).getByRole("button", { name: /^Memory/ }));
     const budget = within(form).getByLabelText(/^Memory for recent changes/);
     await user.clear(budget);
     await user.type(budget, "8");
@@ -1151,9 +1152,8 @@ describe("an edge's settings", () => {
     const base = edgeView(EDGE);
     let stored: Record<string, unknown> = { ...base.stored };
     const { calls } = networkCore({ statuses: { [EDGE_ID]: edgeStatus() } }, [{ method: "GET", path: `/edges/${EDGE_ID}/resolved`, body: () => ({ ...base, stored, effective: { ...base.effective, overlay_budget_mib: stored.overlay_budget_mib ?? 16 } }) }]);
-    const first = renderApp(`/edges/${EDGE_ID}?tab=settings`);
+    const first = renderApp(`/edges/${EDGE_ID}?tab=settings&step=memory`);
     let form = await screen.findByRole("form", { name: "Edge settings" }, T);
-    await user.click(within(form).getByRole("button", { name: /^Memory/ }));
     await user.type(within(form).getByLabelText(/^Memory for recent changes/), "8");
     stored = { ...stored, overlay_budget_mib: 12 };
     await user.click(within(form).getByRole("button", { name: "Save settings" }));
@@ -1272,9 +1272,10 @@ describe("an edge's settings", () => {
     ]);
     renderApp(`/edges/${EDGE_ID}?tab=settings`);
     const form = await screen.findByRole("form", { name: "Edge settings" }, T);
-    // Said on the closed section too, so it is seen without opening it.
+    // Marked on the card too, so it is seen without opening it.
+    await waitFor(() => expect(card(/^Memory/)).toHaveTextContent("Warning"), T);
     expect(await within(form).findByText("Lookup providers checked before answering may take 64 MiB, above the 16 MiB planned here.", undefined, T)).toBeInTheDocument();
-    await user.click(within(form).getByRole("button", { name: /Memory/ }));
+    await user.click(card(/^Memory/));
     expect(within(form).getByText(/They are allowed 64 MiB in total now\./)).toBeInTheDocument();
   });
 });

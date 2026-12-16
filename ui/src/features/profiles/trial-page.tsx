@@ -156,7 +156,7 @@ function Decide({ profile, bundleId, onTrial }: { profile: ProfileDef; bundleId:
           <Link to="/bundles/$bundleId" params={{ bundleId }} className="underline underline-offset-2">
             The bundle and its delivery to edges
           </Link>
-          <Link to="/profiles/$profileId" params={{ profileId: id }} search={{ tab: "protection" }} className="underline underline-offset-2">
+          <Link to="/profiles/$profileId" params={{ profileId: id }} search={{ tab: "protection", step: "trial" }} className="underline underline-offset-2">
             The profile&apos;s protection
           </Link>
         </p>
@@ -328,7 +328,7 @@ export function TrialPage() {
         documentTitle={`Trial of ${bundleId} in ${profileId}`}
         crumbs={[
           { label: "Profiles", to: "/profiles" },
-          { label: <SafeText>{p?.name || profileId}</SafeText>, to: "/profiles/$profileId", params: { profileId }, search: { tab: "protection" } },
+          { label: <SafeText>{p?.name || profileId}</SafeText>, to: "/profiles/$profileId", params: { profileId }, search: { tab: "protection", step: "trial" } },
           { label: <>Trial of {escapeControl(bundleId)}</> },
         ]}
         badges={
@@ -343,7 +343,7 @@ export function TrialPage() {
             </PairBadge>
           </PairBadges>
         }
-        description="What this block bundle would have blocked for the devices that get this profile, had it been enforced. A trial changes no reply."
+        about="What this block bundle would have blocked for the devices that get this profile, had it been enforced. A trial changes no reply."
       />
       <ConfigRollout followKey={profileFollowKey(profileId)} title="This profile's way to the edges" />
 

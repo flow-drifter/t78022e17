@@ -26,7 +26,7 @@ function AskedByCell({ id, profiles }: { id: string; profiles: ProfileDef[] | nu
     <span className="flex flex-col gap-0.5">
       {uses.map(({ profile, timing }) => (
         <span key={`${profile.id}-${timing}`} className="text-small">
-          <Link to="/profiles/$profileId" params={{ profileId: profile.id ?? "" }} search={{ tab: "protection" }} className="font-mono underline underline-offset-2">
+          <Link to="/profiles/$profileId" params={{ profileId: profile.id ?? "" }} search={{ tab: "protection", step: "lookups" }} className="font-mono underline underline-offset-2">
             {escapeControl(profile.id ?? "")}
           </Link>{" "}
           <span className="text-muted-foreground">{label(LOOKUP_TIMING, timing).toLowerCase()}</span>

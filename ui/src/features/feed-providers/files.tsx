@@ -53,7 +53,7 @@ export function SelectionRules({ provider }: { provider: FeedProviderDef }) {
       description="Each file that matches a pattern below, and none of the excluded ones, is one feed. A deleted feed's file is added to the excluded ones, so it does not come back."
       actions={
         <Button asChild variant="outline" size="sm">
-          <Link to="/feed-providers/$providerId" params={{ providerId: provider.id ?? "" }} search={{ tab: "settings" }} hash="files">
+          <Link to="/feed-providers/$providerId" params={{ providerId: provider.id ?? "" }} search={{ tab: "settings", step: "files" }} hash="files">
             Change in Settings
           </Link>
         </Button>

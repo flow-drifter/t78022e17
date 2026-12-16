@@ -5,15 +5,13 @@
 // preset's changes in a later release reach the provider on their own; its `files` were copied
 // once, at its install, and stay the provider's own.
 import * as React from "react";
-import { PencilIcon, XIcon } from "lucide-react";
 import { AttentionCallout } from "@/components/patterns/attention";
-import { Button } from "@/components/ui/button";
 import type { ModuleInfo, ResolvedView } from "@/api/types";
 import { humanize } from "@/lib/format";
 import type { SchemaRoot } from "@/lib/schema";
 import { keysOf, leafPaths, presetRefOf, presetTitle, sameJson, under } from "@/features/lists/inherit";
-import { moduleSettingOf, overriddenIn } from "@/features/lists/settings";
-import { ChangePresetDialog, InheritsPanel, RemovePresetDialog, presetOfView, presetText, type PresetField } from "@/features/lists/live";
+import type { Overridden } from "@/components/patterns/overrides";
+import { ChangePresetDialog, InheritsPanel, PresetMenu, RemovePresetDialog, presetOfView, presetText, type PresetField } from "@/features/lists/live";
 import { presetLayerLink } from "@/features/presets/preset-link";
 import { resolveProviderDraft, useModulePresets } from "./data";
 import { PROVIDER_LABELS, valueWords, type ProviderForm } from "./settings";
@@ -53,7 +51,7 @@ export function presetNote(preset: unknown): string {
     : "Without a preset, the source and schedule it gave are no longer inherited: where nothing is overridden, Picket's and the module's own defaults apply.";
 }
 
-export function ProviderInherits({ view, source, api, module }: Readonly<{ view: ResolvedView; /** What the draft inherits now (another preset's view while one is chosen). */ source: ResolvedView; api: ProviderForm; module: ModuleInfo | undefined }>) {
+export function ProviderInherits({ view, source, api, module, overridden }: Readonly<{ view: ResolvedView; /** What the draft inherits now (another preset's view while one is chosen). */ source: ResolvedView; api: ProviderForm; module: ModuleInfo | undefined; overridden: Overridden[] }>) {
   const [open, setOpen] = React.useState<"change" | "remove" | null>(null);
   const stored = (view.stored ?? {}) as { id?: unknown };
   const id = typeof stored.id === "string" ? stored.id : "";
@@ -77,7 +75,9 @@ export function ProviderInherits({ view, source, api, module }: Readonly<{ view:
   // nothing can be kept from it yet.
   const pending = changed && draftPreset !== null && source === view;
   return (
-    <InheritsPanel view={source} own="This provider" what="provider" onInherit={(keys) => keys.forEach(api.reset)} items={overriddenIn(api, { settingOf: moduleSettingOf, label: providerSettingLabel, say: (_, v) => valueWords(v) })} preset={presetLayerLink("feed")}>
+    <InheritsPanel view={source} own="This provider" what="provider" onInherit={(keys) => keys.forEach(api.reset)} items={overridden} preset={presetLayerLink("feed")}
+      actions={<PresetMenu named={!!draftPreset} onChange={presets.length > 0 ? () => setOpen("change") : undefined} onRemove={() => setOpen("remove")} removeBlocked={pending ? "Core has not said yet what the chosen preset gives." : null} />}
+    >
       {view.preset_problem && (
         <AttentionCallout
           className="w-full"
@@ -88,16 +88,6 @@ export function ProviderInherits({ view, source, api, module }: Readonly<{ view:
             next: changed && draftPreset === null ? "Removed in the draft: save to run without a preset." : "Choose another preset with Change preset…, remove it, or set its source here.",
           }}
         />
-      )}
-      {presets.length > 0 && (
-        <Button type="button" variant="outline" size="sm" onClick={() => setOpen("change")}>
-          <PencilIcon /> {draftPreset ? "Change preset…" : "Inherit from a preset…"}
-        </Button>
-      )}
-      {draftPreset && (
-        <Button type="button" variant="outline" size="sm" disabled={pending} title={pending ? "Core has not said yet what the chosen preset gives" : undefined} onClick={() => setOpen("remove")}>
-          <XIcon /> Remove preset
-        </Button>
       )}
       {changed && (
         <p className="w-full text-small text-muted-foreground" data-slot="preset-note">

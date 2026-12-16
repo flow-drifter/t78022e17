@@ -1,3 +1,4 @@
+import { parseStep } from "@/lib/step";
 import { parseInvestigationSearch, searchText, type InvestigationSearch } from "@/lib/time-range";
 
 // The URL state of the edge pages, apart from the pages so the route file does not pull their
@@ -12,13 +13,15 @@ const OLD_TAB: Record<string, EdgeTab> = { system: "traffic", listeners: "overvi
 /** An edge's page: its tab, and the time range of the Traffic tab. The edge is the page itself. */
 export interface EdgeSearch extends Omit<InvestigationSearch, "edge"> {
   tab?: EdgeTab;
+  /** The part of the Settings tab that is open (`patterns/steps.tsx`). */
+  step?: string;
 }
 
 export function parseEdgeSearch(s: Record<string, unknown>): EdgeSearch {
   const { edge: _edge, ...range } = parseInvestigationSearch(s);
   const named = searchText(s.tab, 64);
   const tab = named ? (OLD_TAB[named] ?? ((EDGE_TABS as readonly string[]).includes(named) ? (named as EdgeTab) : undefined)) : undefined;
-  return { ...range, tab: tab === "overview" ? undefined : tab };
+  return { ...range, step: parseStep(s.step), tab: tab === "overview" ? undefined : tab };
 }
 
 /** `/edges`: the edges, or the keys waiting for approval. */

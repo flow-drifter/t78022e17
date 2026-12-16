@@ -3,7 +3,7 @@ import { Link } from "@tanstack/react-router";
 import { Trash2Icon } from "lucide-react";
 import type { usePageDraftGuard } from "@/components/patterns/drafts";
 import { Field } from "@/components/patterns/field";
-import { FormSection, type SectionNote } from "@/components/patterns/form";
+import { FormSection } from "@/components/patterns/form";
 import { FormShell, useFormState, type FormApi } from "@/components/patterns/form-shell";
 import { ConfirmImpact, ImpactNote, type Consumer } from "@/components/patterns/impact";
 import { OutcomeNote, useOutcome } from "@/components/patterns/outcome";
@@ -21,6 +21,7 @@ import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, 
 import { deepEqual } from "@/lib/merge";
 import { at, mergeIntents, overlapsOf, sameJson } from "@/features/lists/inherit";
 import { InheritsPanel } from "@/features/lists/live";
+import { EdgeSteps } from "./steps";
 import { usableIntent } from "@/features/profiles/data";
 import type { EdgeDef, EdgeView, ListenerDef, ResolvedView } from "@/api/types";
 import { QueryView } from "@/components/patterns/states";
@@ -53,7 +54,7 @@ type NumberField = keyof typeof NUMBERS;
 const NUMBER_FIELDS = Object.keys(NUMBERS) as NumberField[];
 
 /** The form's values: numbers as typed, keyed by the path core names a problem by. */
-type EdgeValues = Record<NumberField, string> & {
+export type EdgeValues = Record<NumberField, string> & {
   name: string;
   key: string;
   auto_update: boolean;
@@ -281,21 +282,6 @@ function GroupError({ form, name }: { form: FormApi<EdgeValues>; name: string })
       {error}
     </p>
   );
-}
-
-/** A setting a closed section can name. */
-type NoteField = NumberField | "logging.ssd_spool_max_mib" | "logging.query_waterfall";
-
-/**
- * The settings of a section set here (#71), for its collapsed summary ("Overridden: …"): each with
- * its value, and said to be the same as what it would inherit where it is, so a value pinned at
- * its default reads apart from one changed.
- */
-function changed(v: EdgeValues, fields: NoteField[], view: Pick<ResolvedView, "inherited"> | undefined): SectionNote[] {
-  return fields.filter((f) => v.$overrides.includes(f)).map((f) => {
-    const now = settingWords(f, v[f]);
-    return { label: LABELS[f] ?? f, value: now === inheritedWords(view, f) ? `${now}, the same as it would inherit` : now };
-  });
 }
 
 const errorsIn = (form: FormApi<EdgeValues>, prefix: string) => Object.keys(form.errors).filter((k) => k === prefix || k.startsWith(`${prefix}.`)).length;
@@ -531,10 +517,6 @@ function EdgeSettingsForm({ edge, view, guard, onDeleted }: Readonly<{ edge: Edg
     now: settingWords(f, v[f]),
     provenance: { source: "override", inherited: inheritedWords(view, f) },
   }));
-  const budgetNotes = changed(v, ["bundle_budget_mib", "overlay_budget_mib", "verdict_budget_mib"], live.view);
-  const cacheNotes = changed(v, ["cache.size_mib", "cache.stale_ttl_s", "cache.stale_max_s", "cache.prefetch_min_hits"], live.view);
-  const limitNotes = changed(v, ["limits.client_qps", "limits.client_inflight", "limits.max_rrset_records"], live.view);
-  const logNotes = changed(v, ["logging.query_waterfall", "logging.spool_after_s", "logging.spool_max_mib", "logging.ssd_spool_max_mib", "logging.batch_max"], live.view);
   return (
     <>
       <FormShell
@@ -551,148 +533,151 @@ function EdgeSettingsForm({ edge, view, guard, onDeleted }: Readonly<{ edge: Edg
         }
       >
         <InheritsPanel view={view} own="This edge" what="edge" items={overridden} onInherit={(keys) => keys.filter(isInherited).forEach(live.reset)} />
-        <FormSection title="The edge">
-          <Field label="Name" required help="How the edge is shown in lists, alerts and the query log's scope." {...form.field("name")}>
-            {(control) => <Input {...control} value={v.name} onChange={(e) => form.set("name", e.target.value)} autoComplete="off" className="max-w-md" />}
-          </Field>
-          <p className="text-small">
-            {connected ? "This edge reads its own UniFi controller." : "This edge refuses DNS until its UniFi controller is connected."}{" "}
-            Set the controller on the edge’s{" "}
-            <Link to="/edges/$edgeId" params={{ edgeId: id }} search={{ tab: "unifi" }} className="underline underline-offset-2">UniFi tab</Link>.
-          </p>
-          {!!v.networks?.length && <div>
-            <Button type="button" variant="outline" onClick={() => setClearPolicies(true)}>Clear network policies</Button>
-            <ConfirmImpact
-              open={clearPolicies} onOpenChange={setClearPolicies}
-              title="Clear all network policies for this edge?"
-              effect="Saving rejects IPv6 DNS on redirected networks and turns destination access off. UniFi blocks remain in place."
-              consumers={{ state: "known", items: v.networks.map((p) => ({ kind: "Network", label: p.network })) }}
-              none="No network policies." confirmLabel="Clear network policies" destructive
-              onConfirm={() => { form.set("networks", []); setClearPolicies(false); }}
-            />
-          </div>}
-          <SettingField
-            label="Software updates"
-            help="Whether the edge installs a new Picket release by itself when core offers one. When off, the update waits for the Install button on this page."
-            provenance={edgeProvenance("auto_update", v, live.view)}
-            onReset={() => live.reset("auto_update")}
-            {...form.field("auto_update")}
-          >
-            {(control) => (
-              <span className="flex items-center gap-2 text-body">
-                <Checkbox {...control} checked={v.auto_update} onCheckedChange={(c) => form.set("auto_update", c === true)} />
-                <span aria-hidden>{v.auto_update ? "Installed automatically" : "Wait for me"}</span>
-              </span>
-            )}
-          </SettingField>
-        </FormSection>
-
-        <FormSection
-          title="Destination firewall"
-          description="Enforce opens destinations from eligible DNS answers. Monitor counts misses without opening destinations. Switching to Monitor or Off leaves any UniFi block in place."
-        >
-          {connected && (
+        <EdgeSteps values={v} saved={start} errors={form.errors} warned={over}>
+          <FormSection title="The edge" step="edge">
+            <Field label="Name" required help="How the edge is shown in lists, alerts and the query log's scope." {...form.field("name")}>
+              {(control) => <Input {...control} value={v.name} onChange={(e) => form.set("name", e.target.value)} autoComplete="off" className="max-w-md" />}
+            </Field>
             <p className="text-small">
-              Set DNS profiles, IPv6 DNS and destination access per network in{" "}
-              <Link to="/networks" search={{ edge: id }} className="underline underline-offset-2">Networks</Link>.
-              Verify removal of DNS redirects before stopping this edge.
+              {connected ? "This edge reads its own UniFi controller." : "This edge refuses DNS until its UniFi controller is connected."}{" "}
+              Set the controller on the edge’s{" "}
+              <Link to="/edges/$edgeId" params={{ edgeId: id }} search={{ tab: "unifi" }} className="underline underline-offset-2">UniFi tab</Link>.
             </p>
-          )}
-          <p className="text-small text-muted-foreground">
-            Set permanent exceptions in UniFi. They do not bypass DNS interception or strict firewall confirmation.
-            With strict confirmation enabled, an unconfirmed entry can cause SERVFAIL even if UniFi permits the connection.
-          </p>
-          <NumberSetting
-            form={form}
-            name="firewall.ack_wait_ms"
-            live={live}
-            help="How long an answer waits for the firewall to let its addresses through before it is sent anyway. Longer avoids a first connection that fails; shorter keeps answers fast when the firewall is slow."
-          />
-        </FormSection>
+            {!!v.networks?.length && <div>
+              <Button type="button" variant="outline" onClick={() => setClearPolicies(true)}>Clear network policies</Button>
+              <ConfirmImpact
+                open={clearPolicies} onOpenChange={setClearPolicies}
+                title="Clear all network policies for this edge?"
+                effect="Saving rejects IPv6 DNS on redirected networks and turns destination access off. UniFi blocks remain in place."
+                consumers={{ state: "known", items: v.networks.map((p) => ({ kind: "Network", label: p.network })) }}
+                none="No network policies." confirmLabel="Clear network policies" destructive
+                onConfirm={() => { form.set("networks", []); setClearPolicies(false); }}
+              />
+            </div>}
+            <SettingField
+              label="Software updates"
+              help="Whether the edge installs a new Picket release by itself when core offers one. When off, the update waits for the Install button on this page."
+              provenance={edgeProvenance("auto_update", v, live.view)}
+              onReset={() => live.reset("auto_update")}
+              {...form.field("auto_update")}
+            >
+              {(control) => (
+                <span className="flex items-center gap-2 text-body">
+                  <Checkbox {...control} checked={v.auto_update} onCheckedChange={(c) => form.set("auto_update", c === true)} />
+                  <span aria-hidden>{v.auto_update ? "Installed automatically" : "Wait for me"}</span>
+                </span>
+              )}
+            </SettingField>
+          </FormSection>
 
-        <FormSection title="Memory" advanced inherits description="How much of the edge's memory Picket's data may take." notes={budgetNotes} errors={errorsIn(form, "bundle_budget_mib") + errorsIn(form, "overlay_budget_mib") + errorsIn(form, "verdict_budget_mib")} warning={over ? `Lookup providers checked before answering may take ${total} MiB, above the ${budget} MiB planned here.` : null}>
-          <NumberSetting form={form} name="bundle_budget_mib" live={live} help="The most memory the edge uses for the bundles it holds in memory. A bundle version that would pass it is not applied on this edge: the edge keeps the version it had and reports the failure." />
-          <NumberSetting form={form} name="overlay_budget_mib" live={live} help="The most memory for what changed in bundles and lookup verdicts since their last full version." />
-          <NumberSetting
-            form={form}
-            name="verdict_budget_mib"
-            live={live}
-            help={
-              <>
-                The memory planned for cached verdicts of lookup providers that are checked before answering. It limits nothing by itself: Picket warns when those providers together are allowed more.{" "}
-                {total === null ? "Their total is being read." : `They are allowed ${total} MiB in total now.`}
-              </>
-            }
-          />
-          {over && (
-            <output className="text-small text-attention-foreground">
-              The lookup providers checked before answering may take {total} MiB, above the {budget} MiB planned here. Raise this, or lower a provider&apos;s cache size.
-            </output>
-          )}
-        </FormSection>
-
-        <FormSection title="Answer cache" advanced inherits description="The answers the edge keeps to answer repeated queries without asking an upstream." notes={cacheNotes} errors={errorsIn(form, "cache")}>
-          <GroupError form={form} name="cache" />
-          <NumberSetting form={form} name="cache.size_mib" live={live} help="Memory for cached answers. When it is full the least used answers make room." />
-          <NumberSetting form={form} name="cache.stale_max_s" live={live} help="How long an answer is kept after it expired, to be used when every upstream fails or when a group serves expired answers while refreshing." />
-          <NumberSetting form={form} name="cache.stale_ttl_s" live={live} help="The lifetime a device is told for an expired answer, so it asks again soon." />
-          <NumberSetting form={form} name="cache.prefetch_min_hits" live={live} help="An answer used at least this often shortly before it expires is refreshed in the background, so the next query does not wait." />
-        </FormSection>
-
-        <FormSection title="Limits per device" advanced inherits description="What one device may ask of the edge. A query over a limit is refused and not logged." notes={limitNotes} errors={errorsIn(form, "limits")}>
-          <GroupError form={form} name="limits" />
-          <NumberSetting form={form} name="limits.client_qps" live={live} help="Sustained queries a second from one device. Short bursts, as when a page loads, are let through." />
-          <NumberSetting form={form} name="limits.client_inflight" live={live} help="Queries of one device that may be waiting for an answer at the same time." />
-          <NumberSetting form={form} name="limits.max_rrset_records" live={live} help="The most records of one name and type the edge accepts from an upstream. A larger answer is refused and the device gets a failure. 0 means no limit of its own." />
-        </FormSection>
-
-        <FormSection title="Query log delivery" advanced inherits description="How the edge sends its query log to core, and how much it keeps while core cannot be reached." notes={logNotes} errors={errorsIn(form, "logging")}>
-          <GroupError form={form} name="logging" />
-          <SettingField label="Record request waterfalls" help="Keep operation timings with each query its profile logs. This increases log size." provenance={edgeProvenance("logging.query_waterfall", v, live.view)} onReset={() => live.reset("logging.query_waterfall")} {...form.field("logging.query_waterfall")}>
-            {(control) => <Checkbox {...control} checked={v["logging.query_waterfall"]} onCheckedChange={(c) => form.set("logging.query_waterfall", c === true)} />}
-          </SettingField>
-          <SettingField
-            label="Keep waiting records for"
-            help="How long the edge keeps log records core has not taken yet."
-            provenance={{ source: "managed", reason: "Follows the query log retention in Settings; it cannot be set per edge." }}
-            effective={
-              <>
-                {current.logging?.retention_h ?? 72} hours.{" "}
-                <Link to="/settings" search={{ tab: "retention" }} className="underline underline-offset-2">
-                  Retention settings
-                </Link>
-              </>
-            }
-          />
-          <NumberSetting form={form} name="logging.spool_after_s" live={live} help="When core has not taken a batch for this long, the edge writes the waiting records to disk and keeps them there until core takes them." />
-          <NumberSetting form={form} name="logging.spool_max_mib" live={live} help="Disk space for those records in the edge's data folder. When it is full the oldest records are dropped and the query log has a gap." />
-          <SettingField
-            label={LABELS["logging.ssd_spool_max_mib"] ?? "SSD space for waiting log records"}
-            help="The same on the edge's SSD, where it has one."
-            provenance={edgeProvenance("logging.ssd_spool_max_mib", v, live.view)}
-            onReset={() => live.reset("logging.ssd_spool_max_mib")}
-            effective={v["logging.ssd_spool_max_mib"].trim() === "" ? "No limit beyond the SSD's free space." : undefined}
-            {...form.field("logging.ssd_spool_max_mib")}
+          <FormSection
+            title="Destination firewall"
+            step="firewall"
+            description="Enforce opens destinations from eligible DNS answers. Monitor counts misses without opening destinations. Switching to Monitor or Off leaves any UniFi block in place."
           >
-            {(control) => <UnitInput {...control} value={v["logging.ssd_spool_max_mib"]} onChange={(x) => form.set("logging.ssd_spool_max_mib", x)} unit="MiB" placeholder="No limit" />}
-          </SettingField>
-          <NumberSetting form={form} name="logging.batch_max" live={live} help="The most log records sent to core in one request." />
-        </FormSection>
+            {connected && (
+              <p className="text-small">
+                Set DNS profiles, IPv6 DNS and destination access per network in{" "}
+                <Link to="/networks" search={{ edge: id }} className="underline underline-offset-2">Networks</Link>.
+                Verify removal of DNS redirects before stopping this edge.
+              </p>
+            )}
+            <p className="text-small text-muted-foreground">
+              Set permanent exceptions in UniFi. They do not bypass DNS interception or strict firewall confirmation.
+              With strict confirmation enabled, an unconfirmed entry can cause SERVFAIL even if UniFi permits the connection.
+            </p>
+            <NumberSetting
+              form={form}
+              name="firewall.ack_wait_ms"
+              live={live}
+              help="How long an answer waits for the firewall to let its addresses through before it is sent anyway. Longer avoids a first connection that fails; shorter keeps answers fast when the firewall is slow."
+            />
+          </FormSection>
 
-        <FormSection title="Replace the key" advanced description="For a reinstalled machine that has a new key." notes={v.key !== (edge.key ?? "") ? [{ label: "Key fingerprint", value: "changed" }] : []} errors={errorsIn(form, "key")}>
-          <Field
-            label="Key fingerprint"
-            required
-            help={
-              <>
-                What <Mono>picket-edge key</Mono> prints on the machine. Core accepts only the machine that holds this key as this edge.
-              </>
-            }
-            {...form.field("key")}
-          >
-            {(control) => <Input {...control} value={v.key} onChange={(e) => form.set("key", e.target.value)} autoComplete="off" spellCheck={false} className="max-w-xl font-mono" />}
-          </Field>
-        </FormSection>
+          <FormSection title="Memory" step="memory" description="How much of the edge's memory Picket's data may take." errors={errorsIn(form, "bundle_budget_mib") + errorsIn(form, "overlay_budget_mib") + errorsIn(form, "verdict_budget_mib")} warning={over ? `Lookup providers checked before answering may take ${total} MiB, above the ${budget} MiB planned here.` : null}>
+            <NumberSetting form={form} name="bundle_budget_mib" live={live} help="The most memory the edge uses for the bundles it holds in memory. A bundle version that would pass it is not applied on this edge: the edge keeps the version it had and reports the failure." />
+            <NumberSetting form={form} name="overlay_budget_mib" live={live} help="The most memory for what changed in bundles and lookup verdicts since their last full version." />
+            <NumberSetting
+              form={form}
+              name="verdict_budget_mib"
+              live={live}
+              help={
+                <>
+                  The memory planned for cached verdicts of lookup providers that are checked before answering. It limits nothing by itself: Picket warns when those providers together are allowed more.{" "}
+                  {total === null ? "Their total is being read." : `They are allowed ${total} MiB in total now.`}
+                </>
+              }
+            />
+            {over && (
+              <output className="text-small text-attention-foreground">
+                The lookup providers checked before answering may take {total} MiB, above the {budget} MiB planned here. Raise this, or lower a provider&apos;s cache size.
+              </output>
+            )}
+          </FormSection>
+
+          <FormSection title="Answer cache" step="cache" description="The answers the edge keeps to answer repeated queries without asking an upstream." errors={errorsIn(form, "cache")}>
+            <GroupError form={form} name="cache" />
+            <NumberSetting form={form} name="cache.size_mib" live={live} help="Memory for cached answers. When it is full the least used answers make room." />
+            <NumberSetting form={form} name="cache.stale_max_s" live={live} help="How long an answer is kept after it expired, to be used when every upstream fails or when a group serves expired answers while refreshing." />
+            <NumberSetting form={form} name="cache.stale_ttl_s" live={live} help="The lifetime a device is told for an expired answer, so it asks again soon." />
+            <NumberSetting form={form} name="cache.prefetch_min_hits" live={live} help="An answer used at least this often shortly before it expires is refreshed in the background, so the next query does not wait." />
+          </FormSection>
+
+          <FormSection title="Limits per device" step="limits" description="What one device may ask of the edge. A query over a limit is refused and not logged." errors={errorsIn(form, "limits")}>
+            <GroupError form={form} name="limits" />
+            <NumberSetting form={form} name="limits.client_qps" live={live} help="Sustained queries a second from one device. Short bursts, as when a page loads, are let through." />
+            <NumberSetting form={form} name="limits.client_inflight" live={live} help="Queries of one device that may be waiting for an answer at the same time." />
+            <NumberSetting form={form} name="limits.max_rrset_records" live={live} help="The most records of one name and type the edge accepts from an upstream. A larger answer is refused and the device gets a failure. 0 means no limit of its own." />
+          </FormSection>
+
+          <FormSection title="Query log delivery" step="logging" description="How the edge sends its query log to core, and how much it keeps while core cannot be reached." errors={errorsIn(form, "logging")}>
+            <GroupError form={form} name="logging" />
+            <SettingField label="Record request waterfalls" help="Keep operation timings with each query its profile logs. This increases log size." provenance={edgeProvenance("logging.query_waterfall", v, live.view)} onReset={() => live.reset("logging.query_waterfall")} {...form.field("logging.query_waterfall")}>
+              {(control) => <Checkbox {...control} checked={v["logging.query_waterfall"]} onCheckedChange={(c) => form.set("logging.query_waterfall", c === true)} />}
+            </SettingField>
+            <SettingField
+              label="Keep waiting records for"
+              help="How long the edge keeps log records core has not taken yet."
+              provenance={{ source: "managed", reason: "Follows the query log retention in Settings; it cannot be set per edge." }}
+              effective={
+                <>
+                  {current.logging?.retention_h ?? 72} hours.{" "}
+                  <Link to="/settings" search={{ tab: "retention" }} className="underline underline-offset-2">
+                    Retention settings
+                  </Link>
+                </>
+              }
+            />
+            <NumberSetting form={form} name="logging.spool_after_s" live={live} help="When core has not taken a batch for this long, the edge writes the waiting records to disk and keeps them there until core takes them." />
+            <NumberSetting form={form} name="logging.spool_max_mib" live={live} help="Disk space for those records in the edge's data folder. When it is full the oldest records are dropped and the query log has a gap." />
+            <SettingField
+              label={LABELS["logging.ssd_spool_max_mib"] ?? "SSD space for waiting log records"}
+              help="The same on the edge's SSD, where it has one."
+              provenance={edgeProvenance("logging.ssd_spool_max_mib", v, live.view)}
+              onReset={() => live.reset("logging.ssd_spool_max_mib")}
+              effective={v["logging.ssd_spool_max_mib"].trim() === "" ? "No limit beyond the SSD's free space." : undefined}
+              {...form.field("logging.ssd_spool_max_mib")}
+            >
+              {(control) => <UnitInput {...control} value={v["logging.ssd_spool_max_mib"]} onChange={(x) => form.set("logging.ssd_spool_max_mib", x)} unit="MiB" placeholder="No limit" />}
+            </SettingField>
+            <NumberSetting form={form} name="logging.batch_max" live={live} help="The most log records sent to core in one request." />
+          </FormSection>
+
+          <FormSection title="Replace the key" step="key" description="For a reinstalled machine that has a new key." errors={errorsIn(form, "key")}>
+            <Field
+              label="Key fingerprint"
+              required
+              help={
+                <>
+                  What <Mono>picket-edge key</Mono> prints on the machine. Core accepts only the machine that holds this key as this edge.
+                </>
+              }
+              {...form.field("key")}
+            >
+              {(control) => <Input {...control} value={v.key} onChange={(e) => form.set("key", e.target.value)} autoComplete="off" spellCheck={false} className="max-w-xl font-mono" />}
+            </Field>
+          </FormSection>
+        </EdgeSteps>
 
         <ImpactNote lines={edgeImpact(v, current)} />
       </FormShell>

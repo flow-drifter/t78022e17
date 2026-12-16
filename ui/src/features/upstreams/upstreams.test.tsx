@@ -14,6 +14,7 @@ import { clearFollows } from "@/features/rollout/follow";
 import { crosscheckConflicts, encryptedGroupProblem, forwardingGroupProblem, forwardingUpstreams, groupTransport, groupUsers, lookupGroupProblem, upstreamUsers, zoneUsers } from "@/features/network/references";
 import { isIpAddress, isUnspecified, joinBind, nameInZones, parsePort, splitBind } from "@/features/network/addresses";
 import type { ProfileDef, UpstreamDef } from "@/api/types";
+import { presetItem } from "@/test/helpers";
 
 const T = { timeout: 8000 };
 afterEach(() => clearFollows());
@@ -308,7 +309,7 @@ describe("an upstream", () => {
     const { calls } = core();
     renderApp("/upstreams/q9-ecs");
     await screen.findByRole("form", { name: "Edit upstream" }, T);
-    await user.click(await screen.findByRole("button", { name: "Change preset…" }, T));
+    await user.click(await presetItem(user, /^Change preset/));
     const dialog = within(await screen.findByRole("dialog", { name: "Change preset" }, T));
     await user.click(dialog.getByRole("radio", { name: "Preset: Cloudflare (cloudflare)" }));
     const changes = await dialog.findByRole("region", { name: "What changes" }, T);
@@ -319,7 +320,7 @@ describe("an upstream", () => {
     await waitFor(() => expect(within(form).getByLabelText(/^Operator/)).toHaveValue("cloudflare"), T);
     expect(screen.getByText(/Saving makes it inherit from this preset/)).toBeInTheDocument();
     // Remove preset says what goes back to Picket's defaults.
-    await user.click(screen.getByRole("button", { name: "Remove preset" }));
+    await user.click(await presetItem(user, /^Remove preset/));
     const remove = within(await screen.findByRole("dialog", { name: "Remove the preset?" }, T));
     const gone = await remove.findByRole("region", { name: "What stops being inherited" }, T);
     await waitFor(() => expect(gone).toHaveTextContent("Operator: cloudflare → none"), T);
@@ -490,11 +491,11 @@ describe("an upstream group", () => {
     renderApp("/upstream-groups/quad9");
     const form = await screen.findByRole("form", { name: "Edit upstream group" }, T);
     await within(form).findByRole("list", { name: "Members from the preset" }, T);
-    await user.click(await screen.findByRole("button", { name: "Remove preset" }, T));
+    await user.click(await presetItem(user, /^Remove preset/));
     const remove = within(await screen.findByRole("dialog", { name: "Remove the preset?" }, T));
     await waitFor(() => expect(remove.getByText(/Its 2 members from the preset go with it/)).toHaveTextContent("Its 2 members from the preset go with it: Quad9 DoT 9.9.9.9, Quad9 DoT 149.112.112.112. Its own upstream stays."), T);
     await user.click(remove.getByRole("button", { name: "Keep the preset" }));
-    await user.click(screen.getByRole("button", { name: "Change preset…" }));
+    await user.click(await presetItem(user, /^Change preset/));
     const change = within(await screen.findByRole("dialog", { name: "Change preset" }, T));
     await user.click(change.getByRole("radio", { name: "DNS over HTTPS" }));
     await waitFor(() => expect(change.getByText(/^Members:/)).toHaveTextContent("Members: 2 now → 4 from this preset (the members left out now are included again)."), T);

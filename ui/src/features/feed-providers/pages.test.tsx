@@ -10,7 +10,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { act, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { clearFollows } from "@/features/rollout/follow";
-import { T, entityStore, page, tab, type Rec } from "@/test/helpers";
+import { T, card, entityStore, page, presetItem, tab, type Rec } from "@/test/helpers";
 import { mockApi, mutations, reply, type Call, type Route } from "@/test/mock-api";
 import { areaOfKind } from "@/test/alerts";
 import { renderApp } from "@/test/render";
@@ -390,13 +390,13 @@ describe("a provider's live defaults (#70)", () => {
     expect(panel).toHaveTextContent("Picket's defaults");
     expect(panel).toHaveTextContent(/Preset: HaGeZi .* \(hagezi\)/);
     // The preset names the repository; the branch is the provider's own; the trigger is the default.
-    expect(panel).toHaveTextContent("Overridden: The module's settings: branch.");
+    expect(panel).toHaveTextContent("This provider (1 overridden)");
     const origin = (path: string) => form.querySelector(`[data-slot=origin][data-path="${path}"]`) as HTMLElement;
     expect(origin("config.repo")).toHaveTextContent(/Inherited from preset HaGeZi/);
     expect(origin("config.branch")).toHaveTextContent("Overridden");
     expect(origin("trigger")).toHaveTextContent("Picket default");
     // Removed, the preset's values stay as they were, set here: the provider reads the same files.
-    await user.click(within(panel).getByRole("button", { name: "Remove preset" }));
+    await user.click(await presetItem(user, /^Remove preset/));
     const remove = within(await screen.findByRole("dialog", { name: "Remove the preset?" }, T));
     await remove.findByText(/What it gives is kept, set here/, undefined, T);
     await user.click(remove.getByRole("button", { name: "Remove preset" }));
@@ -429,8 +429,8 @@ describe("a provider's live defaults (#70)", () => {
       providers.elsewhere("hagezi", (p) => ({ ...p, preset: { id: "hagezi" } }));
       const app = renderApp("/feed-providers/hagezi?tab=settings");
       const form = await screen.findByRole("form", { name: "Edit feed provider" }, T);
-      const panel = within(form).getByRole("region", { name: "Inherits from" });
-      await user.click(await within(panel).findByRole("button", { name: "Change preset…" }, T));
+      expect(within(form).getByRole("region", { name: "Inherits from" })).toBeInTheDocument();
+      await user.click(await presetItem(user, /^Change preset/));
       const change = within(await screen.findByRole("dialog", { name: "Change preset" }, T));
       await user.click(change.getByRole("radio", { name: /OISD big/ }));
       await waitFor(() => expect(change.getByRole("button", { name: "Use this preset" })).toBeEnabled(), T);
@@ -442,7 +442,9 @@ describe("a provider's live defaults (#70)", () => {
         await waitFor(() => expect(refused).toBe(true), T);
         await waitFor(() => expect(app.queryClient.getQueryCache().findAll({ queryKey: ["feed-provider-resolve", "github"] }).some((q) => q.state.status === "error")).toBe(true), T);
       }
-      expect(within(panel).getByRole("button", { name: "Remove preset" })).toBeDisabled();
+      const remove = await presetItem(user, /^Remove preset/);
+      expect(remove).toHaveAttribute("aria-disabled", "true");
+      expect(remove).toHaveTextContent("Core has not said yet what the chosen preset gives.");
       app.unmount();
     }
   });
@@ -450,7 +452,7 @@ describe("a provider's live defaults (#70)", () => {
   it("sets the trigger here as one value, and Reset gives it back to the default", async () => {
     const user = userEvent.setup();
     const { calls } = core();
-    renderApp("/feed-providers/hagezi?tab=settings");
+    renderApp("/feed-providers/hagezi?tab=settings&step=trigger");
     const form = await screen.findByRole("form", { name: "Edit feed provider" }, T);
     const trigger = form.querySelector(`[data-slot=origin][data-path="trigger"]`)!.parentElement!;
     await user.clear(within(trigger).getByLabelText(/^Min interval/));
@@ -475,7 +477,7 @@ describe("a provider's settings", () => {
   it("names the feeds a save would delete and asks; nothing more is sent on no, and the confirmed save deletes them", async () => {
     const user = userEvent.setup();
     const { calls, feeds } = core();
-    renderApp("/feed-providers/hagezi?tab=settings");
+    renderApp("/feed-providers/hagezi?tab=settings&step=files");
     const form = await screen.findByRole("form", { name: "Edit feed provider" }, T);
     await user.click(within(form).getByRole("button", { name: "Remove entry 1" }));
     expect(form).toHaveTextContent("If feeds would be deleted, the form names them and asks first.");
@@ -549,22 +551,26 @@ describe("a provider's settings", () => {
     expect(unshown).toHaveTextContent("The module's settings: no such owner");
     expect(within(unshown as HTMLElement).queryByRole("link")).toBeNull();
     // A problem core names inside a files entry is said at that entry, and its link leads there.
-    const second = within(form).getByRole("textbox", { name: /^Files to take \(entry 2\)/ });
+    expect(card(/^Which files become feeds/)).toHaveTextContent("2 problems");
+    const second = within(form).getByRole("textbox", { name: /^Files to take \(entry 2\)/, hidden: true });
+    expect(second).not.toBeVisible();
+    await user.click(within(summary).getByRole("link", { name: "Files taken, entry 2" }));
+    await waitFor(() => expect(second).toHaveFocus(), T);
     expect(second).toHaveAccessibleDescription(/the feed settings \(format\): isn't a format/);
     expect(within(form).getByRole("textbox", { name: /^Files to take \(entry 3\)/ })).toHaveAccessibleDescription(/is listed twice/);
     expect(within(form).getByRole("textbox", { name: /^Files to take \(entry 1\)/ })).not.toHaveAccessibleDescription(/format/);
-    await user.click(within(summary).getByRole("link", { name: "Files taken, entry 2" }));
-    expect(second).toHaveFocus();
   });
 
   it("keeps an entry's format in view when the module does not write it, and does not send what core would refuse", async () => {
     const user = userEvent.setup();
     const modules = (base()["/download-modules"] as Rec[]).map((m) => (m.id === "github" ? { ...m, formats: ["hosts", "plain"] } : m));
     const { calls } = core({ takes: [FILES.tif], extra: [{ path: "/download-modules", body: () => modules }] });
-    renderApp("/feed-providers/hagezi?tab=settings");
+    renderApp("/feed-providers/hagezi?tab=settings&step=files");
     const form = await screen.findByRole("form", { name: "Edit feed provider" }, T);
     const entry = within(form).getByRole("textbox", { name: /^Files to take \(entry 1\)/ });
+    await user.click(card(/^Basics/));
     await user.type(within(form).getByRole("textbox", { name: /^Name/ }), " lists");
+    await user.click(card(/^Which files become feeds/));
     await user.click(within(form).getByRole("button", { name: "Save feed provider" }));
     await waitFor(() => expect(entry).toHaveAccessibleDescription(/the feed settings \(format\): a github feed's format must be hosts or plain/), T);
     expect(mutations(calls)).toHaveLength(0);

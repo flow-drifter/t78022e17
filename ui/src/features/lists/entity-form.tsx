@@ -110,7 +110,9 @@ export interface ListsFormApi<K extends ListsKind> {
   /** Puts back what is inherited (the document's default outside the inheritance mode). */
   reset: (path: string) => void;
   /** Problems under any of these paths, for a section's head. */
-  errorsIn: (paths: string[]) => number;
+  errorsIn: (paths: readonly string[]) => number;
+  /** Whether the draft changes any of these settings, or whether one is set here. */
+  dirtyIn: (paths: readonly string[]) => boolean;
   /** Where these settings' values come from, in words for a section's head (#12): "2 set here · 4 from preset"; undefined outside the inheritance mode. */
   tallyIn: (paths: string[]) => string | undefined;
   /** Which of these settings are set here (differ from the default, outside the inheritance mode), for a collapsed section's head. */
@@ -520,6 +522,7 @@ export function useListsForm<K extends ListsKind>({
       write({ ...next, [OVERRIDES]: overridesIn(cur).filter((p) => !inside(p, path)) }, path.split(".")[0]);
     },
     errorsIn: (paths) => Object.keys(form.errors).filter((e) => paths.some((p) => under(e, p))).length,
+    dirtyIn: (paths) => paths.some((p) => !sameJson(valueAt(v, p) ?? null, valueAt(initial, p) ?? null) || !sameJson(overridesIn(v).filter((o) => inside(o, p)), overridesIn(initial).filter((o) => inside(o, p)))),
     tallyIn: (paths) => (layers ? tallyWords(tallyOf(paths, isSet, origin)) || undefined : undefined),
     notesIn: (specs) =>
       specs

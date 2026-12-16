@@ -1,12 +1,15 @@
+import { parseStep } from "@/lib/step";
 import { parseInvestigationSearch, searchText as str, type InvestigationSearch } from "@/lib/time-range";
 
 /** A profile's page: the open tab. */
 export interface ProfileSearch {
   tab?: "protection" | "settings" | "history";
+  /** The part of an editing tab that is open. */
+  step?: string;
 }
 
 export function parseProfileSearch(s: Record<string, unknown>): ProfileSearch {
-  return { tab: s.tab === "protection" || s.tab === "settings" || s.tab === "history" ? s.tab : undefined };
+  return { step: parseStep(s.step), tab: s.tab === "protection" || s.tab === "settings" || s.tab === "history" ? s.tab : undefined };
 }
 
 /** `/new/profile`: the profile the new one starts as a copy of. */

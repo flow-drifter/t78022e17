@@ -7,7 +7,7 @@
 import * as React from "react";
 import { Link, useNavigate, useParams, useSearch } from "@tanstack/react-router";
 import { useQueryClient } from "@tanstack/react-query";
-import { ArrowDownIcon, ArrowUpIcon, EyeOffIcon, PencilIcon, PlusIcon, XIcon } from "lucide-react";
+import { ArrowDownIcon, ArrowUpIcon, EyeOffIcon, PlusIcon, XIcon } from "lucide-react";
 import { usePageDraftGuard } from "@/components/patterns/drafts";
 import { Field } from "@/components/patterns/field";
 import { FormSection } from "@/components/patterns/form";
@@ -33,7 +33,7 @@ import { escapeControl } from "@/lib/text";
 import { endFollow, followEffects } from "@/features/rollout/follow";
 import { ConfigRollout, followConfigChange, useEdgeStatuses } from "@/features/rollout/rollout";
 import { GROUP_LAYERS, isPlain, mergeIntents, presetRefOf, sameJson, storedIntent, type PresetRef } from "@/features/lists/inherit";
-import { ChangePresetDialog, InheritsPanel, PresetParams, RemovePresetDialog, liveFields, paramsProblem, presetOfView, type PresetField, type PresetInfo } from "@/features/lists/live";
+import { ChangePresetDialog, InheritsPanel, PresetMenu, PresetParams, RemovePresetDialog, liveFields, paramsProblem, presetOfView, type PresetField, type PresetInfo } from "@/features/lists/live";
 import { joinBind } from "@/features/network/addresses";
 import { Choice } from "@/features/network/choice";
 import { IdField, idProblem, useNameAndId } from "@/features/network/id-field";
@@ -491,14 +491,7 @@ function PresetActions({ presets, v, view, source, members, onPreset, isSet }: {
   const kept = members.filter((m) => !m.excluded);
   return (
     <>
-      <Button type="button" variant="outline" size="sm" onClick={() => setOpen("change")}>
-        <PencilIcon /> {v.preset ? "Change preset…" : "Inherit from a preset…"}
-      </Button>
-      {v.preset && (
-        <Button type="button" variant="outline" size="sm" onClick={() => setOpen("remove")}>
-          <XIcon /> Remove preset
-        </Button>
-      )}
+      <PresetMenu named={!!v.preset} onChange={() => setOpen("change")} onRemove={() => setOpen("remove")} />
       {open === "change" && (
         <ChangePresetDialog
           heading={v.preset ? "Change preset" : "Inherit from a preset"}
@@ -627,15 +620,13 @@ function GroupInherits({ v, view, source, items, onInherit, children }: { items:
       items={items}
       onInherit={onInherit}
       preset={presetLayerLink("group")}
-      problem={
-        problem ? (
-          <p role="alert" className="text-small text-critical-foreground">
-            Core cannot apply the preset {v.preset?.id}: {problem}. Change its parameters or remove it.
-          </p>
-        ) : null
-      }
+      actions={children}
     >
-      {children}
+      {problem && (
+        <p role="alert" className="text-small text-critical-foreground">
+          Core cannot apply the preset {v.preset?.id}: {problem}. Change its parameters or remove it.
+        </p>
+      )}
       {!sameJson(v.preset, presetRefOf(view.stored)) && (
         <span className="text-small text-muted-foreground" data-slot="preset-note">
           {v.preset ? "Saving makes the group inherit from this preset: its members and every setting not overridden follow it." : "Saving removes the preset and its members: where nothing is overridden, Picket's defaults apply."}
@@ -927,7 +918,7 @@ export function UpstreamGroupPage() {
             </PairBadges>
           )
         }
-        description="The set of resolvers a profile, or a forward zone, gets its answers from."
+        about="The set of resolvers a profile, or a forward zone, gets its answers from."
       />
       <ConfigRollout followKey={groupFollowKey(groupId)} title="This group's way to the edges" />
       <Panel title="What uses it" description="Profiles and forward zones, core's own resolver, the cross-check, and lookup providers whose servers are this group.">

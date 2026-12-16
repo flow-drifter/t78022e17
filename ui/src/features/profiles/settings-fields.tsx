@@ -96,7 +96,7 @@ export function BasicsFields({ api }: { api: ProfileFormApi }) {
     setIdMode("follows");
   };
   return (
-    <FormSection title="Basics" errors={api.errorsIn("basics")}>
+    <FormSection title="Basics" step="basics" errors={api.errorsIn("basics")}>
       <Field label="Name" required help="How the profile appears in lists and on the devices that get it." {...api.field("name")}>
         {(control) => <Input {...control} value={v.name} onChange={(e) => setName(e.target.value)} autoComplete="off" className="max-w-md" />}
       </Field>
@@ -163,6 +163,7 @@ export function BlockedReplies({ api }: Readonly<{ api: ProfileFormApi }>) {
       title="Blocked replies"
       description="What a device gets for a name this profile blocks."
       advanced open={open} onOpenChange={setOpen}
+      step="blocked"
       errors={api.errorsIn("blocked")}
       notes={api.notesIn(["block_response.type", "block_response.ttl"])}
       warning={profileWarnings(v).blocked}
@@ -200,6 +201,7 @@ export function AdvancedFields({ api }: { api: ProfileFormApi }) {
       title="Answers and resolution"
       description="How long answers are kept, which answers are checked, and where special names are resolved."
       advanced
+      step="answers"
       errors={api.errorsIn("answers")}
       notes={api.notesIn(["ttl.min", "ttl.max", "response_checks", "private_reverse", "forward_zones"])}
     >
@@ -245,6 +247,7 @@ export function AdvancedFields({ api }: { api: ProfileFormApi }) {
         title="Temporary allows"
         description="Whether a device may allow a blocked name for itself for a limited time."
         advanced
+        step="allows"
         errors={api.errorsIn("allows")}
         notes={api.notesIn(["temporary_allows.self_service", ...(selfService ? ["temporary_allows.ips", "temporary_allows.max_duration", "temporary_allows.max_active", "temporary_allows.rate_per_hour"] : [])])}
       >
@@ -269,6 +272,7 @@ export function AdvancedFields({ api }: { api: ProfileFormApi }) {
         title="Traffic alert rules"
         description="Which blocks of this profile raise a traffic alert. Alerts are raised from the queries the query log keeps, so they also depend on the Query log setting. Only answers a lookup provider marks bad are checked under every choice: for queries the log doesn't keep, against the providers named here or, with none named, the security providers this profile attaches."
         advanced
+        step="alerts"
         errors={api.errorsIn("alerts")}
         notes={api.notesIn(["traffic_alerts.feed_categories", "traffic_alerts.lookup_providers"])}
       >
@@ -333,6 +337,7 @@ export function AdvancedFields({ api }: { api: ProfileFormApi }) {
         title="Edge firewall"
         description="On an edge whose firewall enforces, a device can only connect to addresses a DNS answer opened for it."
         advanced
+        step="firewall"
         errors={api.errorsIn("firewall")}
         notes={api.notesIn(["firewall.add_entries", ...(fw ? ["firewall.granularity", "firewall.grace_s", "firewall.on_full", "firewall.confirm_before_answer"] : [])])}
         warning={warn.firewall}
@@ -374,6 +379,7 @@ export function AdvancedFields({ api }: { api: ProfileFormApi }) {
         title="Browser lists"
         description="A subscription for a browser's content blocker, made from this profile's bundles."
         advanced
+        step="browser"
         errors={api.errorsIn("browser")}
         notes={api.notesIn(["browser_list.enabled"])}
       >

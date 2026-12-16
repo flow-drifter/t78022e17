@@ -27,17 +27,17 @@ export function overriddenOf(settings: { key: string; label: string; now: string
  */
 export function CompareOverrides({ what, items, onInherit }: { /** The object in a sentence: "provider". */ what: string; items: Overridden[]; /** Takes these overrides out of the draft, in one change. */ onInherit: (keys: string[]) => void }) {
   const [open, setOpen] = React.useState(false);
+  if (items.length === 0) return null;
   return (
     <>
-      <Button type="button" variant="outline" size="sm" disabled={items.length === 0} onClick={() => setOpen(true)}>
+      <Button type="button" variant="outline" size="sm" onClick={() => setOpen(true)}>
         <ListChecksIcon /> Compare overrides ({items.length})
       </Button>
-      {/* The last override taken out leaves nothing to compare. */}
-      <Dialog open={open && items.length > 0} onOpenChange={setOpen}>
+      <Dialog open={open} onOpenChange={setOpen}>
         <DialogContent className="sm:max-w-3xl" data-slot="compare-overrides">
           <DialogHeader>
             <DialogTitle>What this {what} overrides</DialogTitle>
-            <DialogDescription>Each value set here, and the one it would inherit. Nothing is saved until you save.</DialogDescription>
+            <DialogDescription>Each value set here, and the one it would inherit. An inherited value follows Picket&apos;s releases with no save here. Nothing is saved until you save.</DialogDescription>
           </DialogHeader>
           <div className="overflow-x-auto">
             <table className="w-full text-body">
