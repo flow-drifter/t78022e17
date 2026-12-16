@@ -30,7 +30,7 @@ function unready(objects: ProfileObject[]) {
   ].filter(Boolean).join(" ");
 }
 
-const counted = (n: number, what: string) => `${n} ${n === 1 ? what : `${what}s`}`;
+const counted = (n: number, what: string) => `${n} ${what}${n === 1 ? "" : "s"}`;
 
 /** What a change of the profile reaches, in a line; and the edges whose UniFi groups and tags for it are not ready. */
 export function ProfileUse({ profile }: Readonly<{ profile: string }>) {
