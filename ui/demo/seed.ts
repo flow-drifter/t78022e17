@@ -4,7 +4,8 @@
 // moment the demo starts, so ranges and "last seen" read naturally.
 import type { Alert, BundleDef, EdgeView, FeedDef, LogRecord, ProfileDef, SeenDevice } from "../src/api/types";
 import { placeholderBuilds, type DemoBuild } from "./extension";
-import { seedUniFi, homePolicies } from "./unifi";
+import { STEPS_US } from "./trace";
+import { homePolicies, mac, ordinaryAccess, seedUniFi } from "./unifi";
 import { initInvestigate } from "./investigate";
 
 /** Deterministic descending comparison for keyset pagination in the demo adapter. */
@@ -212,6 +213,9 @@ export const LISTED: Record<string, { bundle: string; feed: string; rule: string
   "chat.example.social": { bundle: "block-kids", feed: "kids-social", rule: "||chat.example.social^", line: 7 },
 };
 
+/** What a network device asks for itself. */
+const DEVICE_NAMES = ["updates.os.example", "time.example.pool"];
+
 const ALLOWED_NAMES = [
   "www.example.com",
   "api.weather.example",
@@ -363,7 +367,7 @@ export function seed(fixtures: Fixtures, now = Date.now(), consoleIcon?: string)
     { key: "10.0.20.5", mac: null, macs: [], addresses: ["10.0.20.5"], edge: "e-office", last_seen: iso(now - 26 * MIN), queries: 0, blocked: 0 },
     { key: "10.0.10.31", mac: null, macs: ["00:15:5d:0a:0b:0c"], addresses: ["10.0.10.31"], edge: "e-office", last_seen: iso(now - 90_000), queries: 0, blocked: 0 },
     { key: "192.168.50.23", mac: null, macs: [], addresses: ["192.168.50.23"], edge: "e-home", last_seen: iso(now - 6 * HOUR), queries: 0, blocked: 0 },
-    { key: "192.168.7.12", mac: null, macs: [], addresses: ["192.168.7.12"], edge: "e-cabin", last_seen: iso(now - 3 * HOUR - 20 * MIN), queries: 0, blocked: 0 },
+    { key: mac(51), mac: mac(51), macs: [mac(51)], addresses: ["192.168.7.12"], edge: "e-cabin", last_seen: iso(now - 3 * HOUR - 20 * MIN), queries: 0, blocked: 0 },
   ];
   const profileOf: Record<string, string> = {
     [EMMA]: "kids",
@@ -396,14 +400,19 @@ export function seed(fixtures: Fixtures, now = Date.now(), consoleIcon?: string)
     const answers = { allow: ["203.0.113.10"], block: ["0.0.0.0"], servfail: [] };
     return { qname, decision, reason, answers: answers[decision] };
   }
-  for (let i = 0; i < 260; i++) {
-    const dev = pick(devices);
+  type Sample = { qname: string; decision: "allow" | "block" | "servfail" | "refused"; reason: unknown; answers: string[] };
+  function logQuery(dev: SeenDevice, i: number, ts: number, prof: string | null, { qname, decision, reason, answers }: Sample, plain: boolean) {
     const edgeId = dev.edge ?? "e-home";
-    const offline = edgeId === "e-cabin";
-    const ts = now - Math.floor((offline ? 3 * HOUR + 20 * MIN : 0) + rand() ** 1.6 * 26 * HOUR) - i * 137;
-    const prof = profileOf[dev.key] ?? "default";
-    const kids = prof === "kids";
-    const { qname, decision, reason, answers } = sampleQuery(kids);
+    const qtype = rand() < 0.8 ? "A" : "AAAA";
+    // An answer that failed is one no upstream gave in time.
+    const upstream = {
+      allow: () => ({ cached: rand() < 0.4, group: "cloudflare", ms: Math.floor(rand() * 40), stale: false, upstream: "cloudflare--dot-v4a" }),
+      servfail: () => ({ cached: false, group: "cloudflare", ms: 2_000, stale: false, upstream: null, cause: "timeout" }),
+      block: () => null,
+      refused: () => null,
+    }[decision]();
+    const filter = decision === "refused" ? 0 : 4 + Math.floor(rand() * 20);
+    const waited = upstream && !upstream.cached ? upstream.ms * 1000 : 0;
     const id = Buffer.from(`${iso(ts)}\t${edgeId}\tb-demo\t${i}`).toString("base64url");
     logs.push({
       id,
@@ -411,14 +420,14 @@ export function seed(fixtures: Fixtures, now = Date.now(), consoleIcon?: string)
       edge: edgeId,
       boot: "b-demo",
       seq: i,
-      ...(edgeId === "e-office" ? { listener: "dns", proto: "udp" } : { listener: "doh", proto: "doh" }),
+      ...(plain || edgeId === "e-office" ? { listener: "dns", proto: "udp" } : { listener: "doh", proto: "doh" }),
       source_addr: dev.addresses[0],
       device: dev.key,
       ctag: prof && "picket_" + prof.replaceAll("-", "_"),
       profile: prof,
       qname,
-      qtype: rand() < 0.8 ? "A" : "AAAA",
-      rcode: decision === "servfail" ? "SERVFAIL" : "NOERROR",
+      qtype,
+      rcode: { allow: "NOERROR", block: "NOERROR", servfail: "SERVFAIL", refused: "REFUSED" }[decision],
       decision,
       reason,
       answers,
@@ -428,12 +437,37 @@ export function seed(fixtures: Fixtures, now = Date.now(), consoleIcon?: string)
       tc: false,
       answer_missing: false,
       do: false,
-      upstream: decision === "allow" ? { cached: rand() < 0.4, group: "cloudflare", ms: Math.floor(rand() * 40), stale: false, upstream: "cloudflare--dot-v4a" } : null,
-      us: { filter: 4 + Math.floor(rand() * 20), total: 30 + Math.floor(rand() * 400) },
+      upstream,
+      us: { filter, total: filter + waited + STEPS_US + Math.floor(rand() * 400) },
       cold_unchecked: [],
       wire_check: "ok",
       incomplete: false,
     } as LogRecord);
+  }
+  const SEEN_QUERIES = 260;
+  for (let i = 0; i < SEEN_QUERIES; i++) {
+    const dev = pick(devices);
+    const offline = dev.edge === "e-cabin";
+    const ts = now - Math.floor((offline ? 3 * HOUR + 20 * MIN : 0) + rand() ** 1.6 * 26 * HOUR) - i * 137;
+    const prof = profileOf[dev.key] ?? "default";
+    logQuery(dev, i, ts, prof, sampleQuery(prof === "kids"), false);
+  }
+  // The other clients and devices the controllers list, over plain DNS: each gets the profile its
+  // network, group or tag gives it, and is refused where that gives none.
+  const unifi = seedUniFi(devices, now, consoleIcon);
+  for (const [n, d] of unifi.stations.entries()) {
+    if (devices.some((x) => x.key === d.mac)) continue;
+    const lastSeen = (d.last_seen ?? 0) * 1000;
+    const dev: SeenDevice = { key: d.mac, mac: d.mac, macs: [d.mac], addresses: d.ips ?? [], edge: d.edge, last_seen: iso(lastSeen), queries: 0, blocked: 0 };
+    devices.push(dev);
+    const prof = ordinaryAccess(unifi, d).profile ?? null;
+    const blocksOnly = profiles.find((p) => p.id === prof)?.query_log === "blocked_and_problems";
+    for (let i = 0; i < 24; i++) {
+      const own: Sample = "adoption" in d ? { qname: pick(DEVICE_NAMES), decision: "allow", reason: null, answers: ["203.0.113.10"] } : sampleQuery(prof === "kids");
+      if (prof && blocksOnly && own.decision === "allow") continue;
+      const ts = lastSeen - Math.floor(rand() ** 1.6 * 24 * HOUR) - i * 137;
+      logQuery(dev, SEEN_QUERIES + n * 24 + i, ts, prof, prof ? own : { ...own, decision: "refused", reason: null, answers: [] }, true);
+    }
   }
   logs.sort((a, b) => compareKeyDesc(logCursorKey(a), logCursorKey(b)));
   for (const d of devices) d.queries = logs.filter((r) => r.device === d.key).length;
@@ -485,7 +519,7 @@ export function seed(fixtures: Fixtures, now = Date.now(), consoleIcon?: string)
   // The offline edge missed the last change: core names it, the edge has not applied it.
   config["e-cabin"] = { id: hex("config:1"), namedAt: now - 2 * HOUR, activeAt: null };
 
-  const state: DemoState = { startedAt: now, fixtures, unifi: seedUniFi(devices, now, consoleIcon), edges, profiles, bundles, feeds, ended: {}, devices, logs, alerts, config, configSeq: 1, extension: placeholderBuilds };
+  const state: DemoState = { startedAt: now, fixtures, unifi, edges, profiles, bundles, feeds, ended: {}, devices, logs, alerts, config, configSeq: 1, extension: placeholderBuilds };
   for (const b of bundles) b.built = bundleEntries(state, b);
   attachLogWatcher(state);
   initInvestigate(state, now);

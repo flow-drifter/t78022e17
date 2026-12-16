@@ -282,10 +282,21 @@ const daily = (i: number) => (i % 96 === 40 ? 1 : 0);
 const providerFeeds = (s: DemoState) => s.feeds.filter((f) => f.provider).map((f) => f.id ?? "");
 
 /** A line core keeps per edge: the edge is the line's own, as core answers it. */
-function perEdge(name: string, edge: string, q: URLSearchParams, now: number, base: number, shape: (i: number, n: number) => number): ReturnType<typeof line> {
-  const made = line(name, { edge }, q, now, base, shape);
+function perEdge(name: string, edge: string, q: URLSearchParams, now: number, base: number, shape: (i: number, n: number) => number, labels: Record<string, string> = {}): ReturnType<typeof line> {
+  const made = line(name, { edge, ...labels }, q, now, base, shape);
   return { ...made, line: { ...made.line, edge } as unknown as typeof made.line };
 }
+
+type Shape = (i: number, n: number) => number;
+type Made = (q: URLSearchParams, now: number) => ReturnType<typeof line>[];
+/** A series of core's split by one label: each value's size and shape. */
+const split = (name: string, label: string, values: Record<string, [base: number, shape: Shape]>): Record<string, Made> => ({
+  [name]: (q, now) => Object.entries(values).map(([value, [base, shape]]) => line(name, { [label]: value }, q, now, base, shape)),
+});
+/** Once or twice a day. */
+const seldom = (at: number) => (i: number) => (i % 60 === at ? 1 : 0);
+/** What the DNSSEC audit made of Home's answers, by class; Office's queries are not logged whole. */
+const AUDITED: [cls: string, outcome: string, base: number][] = [["secure", "", 9], ["insecure", "", 21], ["bogus", "", 0], ["fallback", "secure", 2], ["forward_zone", "", 1], ["edge", "", 1]];
 
 /** The series of core's own state the demo gives values to. Any other series is the inner answer's. */
 const CORE_SERIES: Record<string, (q: URLSearchParams, now: number, s: DemoState) => ReturnType<typeof line>[]> = {
@@ -294,6 +305,33 @@ const CORE_SERIES: Record<string, (q: URLSearchParams, now: number, s: DemoState
   core_disk_used: (q, now) => [line("core_disk_used", {}, q, now, 2_300 * MIB, growing(0.03))],
   core_disk_free: (q, now) => [line("core_disk_free", {}, q, now, 41_000 * MIB, growing(-0.002))],
   db_bytes: (q, now) => [line("db_bytes", { db: "core" }, q, now, 38 * MIB, growing(0.01)), line("db_bytes", { db: "metrics" }, q, now, 410 * MIB, growing(0.02)), line("db_bytes", { db: "logs" }, q, now, 1_640 * MIB, growing(0.04))],
+  core_disk_size: (q, now) => [line("core_disk_size", {}, q, now, 49_000 * MIB, flat(0))],
+  core_host_mem_size: (q, now) => [line("core_host_mem_size", {}, q, now, 8_192 * MIB, flat(0))],
+  core_host_mem_available: (q, now) => [line("core_host_mem_available", {}, q, now, 5_300 * MIB, flat(0.04))],
+  core_cgroup_mem_limit: (q, now) => [line("core_cgroup_mem_limit", {}, q, now, 1_024 * MIB, flat(0))],
+  core_host_cpu_count: (q, now) => [line("core_host_cpu_count", {}, q, now, 4, flat(0))],
+  // A ratio of a few hundredths, which `line` would round away.
+  core_host_cpu_busy_ratio: (q, now) => {
+    const made = line("core_host_cpu_busy_ratio", {}, q, now, 70, flat(0.4));
+    for (const p of made.line.points) p[1] /= 1000;
+    return [made];
+  },
+  core_host_zram_mem_used: (q, now) => [line("core_host_zram_mem_used", {}, q, now, 12 * MIB, flat(0.1))],
+  ...split("core_host_swap_used", "backing", { disk: [4 * MIB, flat(0.1)], zram: [40 * MIB, flat(0.1, 1)] }),
+  ...split("core_host_swap_size", "backing", { disk: [2_048 * MIB, flat(0)], zram: [1_024 * MIB, flat(0)] }),
+  ...split("store_bytes", "part", { segments: [310 * MIB, growing(0.03)], downloads: [120 * MIB, growing(0.02)], blobs: [260 * MIB, growing(0.04)], key_sets: [45 * MIB, growing(0.02)], staging: [8 * MIB, seldom(40)] }),
+  ...split("analysis_skipped", "work", { trial_pending: [0, flat(0)], metric_outbox: [0, flat(0)] }),
+  ...split("retro_hits", "feed", { "hagezi-tif": [2, seldom(40)] }),
+  ...split("dnssec_dropped", "reason", { full: [0, flat(0)] }),
+  ...split("dnssec_results", "outcome", { secure: [9, flat(0.4)], insecure: [21, flat(0.3, 1)], bogus: [1, seldom(52)], indeterminate: [1, seldom(30)] }),
+  dnssec_fallback: (q, now) => [line("dnssec_fallback", {}, q, now, 2, flat(0.6))],
+  dnssec_answers: (q, now) => [perEdge("dnssec_answers", "e-home", q, now, 36, flat(0.3))],
+  dnssec_coverage: (q, now) => AUDITED.map(([cls, outcome, base]) => perEdge("dnssec_coverage", "e-home", q, now, base, flat(0.3), { class: cls, outcome })),
+  // Cabin's spool filled while it was away, and some of Office's records came without their answer.
+  log_dropped: (q, now) => [perEdge("log_dropped", "e-home", q, now, 0, flat(0), { reason: "store_failed" })],
+  "logs.dropped": (q, now) => [perEdge("logs.dropped", "e-cabin", q, now, 40, seldom(20), { reason: "evicted" })],
+  log_answer_missing: (q, now) => [perEdge("log_answer_missing", "e-office", q, now, 1, seldom(25))],
+  wire_mismatch: (q, now) => ["cname", "answers", "targets"].map((kind) => perEdge("wire_mismatch", "e-office", q, now, 1, (i, n) => (n - i === 28 ? 1 : 0), { kind })),
   evidence_bytes: (q, now) => [line("evidence_bytes", {}, q, now, 44 * MIB, growing(0.12))],
   // The log pipeline: records core took from each edge, and the names sent only for its checks
   // (#186: queries of profiles that do not log them; Office logs blocked and problem queries only).
@@ -321,6 +359,8 @@ const CORE_SERIES: Record<string, (q: URLSearchParams, now: number, s: DemoState
         ["skipped", "unavailable", 1],
       ] as const
     ).map(([result, reason, base], k) => line("attribution_self_checks", { result, reason }, q, now, base, flat(0.3, k))),
+  // None, as the queues themselves say (`queues`).
+  queue_dropped: (q, now) => [line("queue_dropped", { queue: "attribution", reason: "full" }, q, now, 0, flat(0))],
   queue_depth: (q, now) => QUEUE_ROWS.filter(row => row.lane === "light" || row.id === "heavy")
     .map((row, k) => line("queue_depth", { queue: row.id }, q, now, row.ready + row.in_flight, flat(0.8, k))),
   "job_ms.p50": (q, now) => ["feed_ingest", "bundle_build"].map((kind, k) => line("job_ms.p50", { kind }, q, now, [900, 2_400][k], flat(0.2, k))),
