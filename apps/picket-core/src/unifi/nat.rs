@@ -229,12 +229,16 @@ fn own_bindings<'a>(inputs: &'a Inputs, edge: &'a str) -> impl Iterator<Item = &
         .filter(move |b| b.edge == edge && !b.additional)
 }
 
+/// Whether the binding applies now.
+fn active(inputs: &Inputs, model: &Model, b: &super::Binding) -> bool {
+    let snapshot = inputs.snapshots.get(&b.edge);
+    binding_state(b, snapshot, model, &inputs.bindings, inputs.generation(&b.edge)) == BindingState::Active
+}
+
 /// Whether `b`'s network is redirected: the binding applies, and the network has a local ingress.
 fn redirects(inputs: &Inputs, model: &Model, b: &super::Binding) -> bool {
-    let snapshot = inputs.snapshots.get(&b.edge);
-    let state = binding_state(b, snapshot, model, &inputs.bindings, inputs.generation(&b.edge));
-    state == BindingState::Active
-        && snapshot.is_some_and(|s| {
+    active(inputs, model, b)
+        && inputs.snapshots.get(&b.edge).is_some_and(|s| {
             s.inventory
                 .networks
                 .iter()
@@ -288,7 +292,7 @@ pub fn wanted_keys(inputs: &Inputs, model: &Model, def: &EdgeDef) -> BTreeSet<St
     }
     let undecided = |b: &super::Binding| {
         let policy = def.settings.unifi.networks.iter().find(|p| p.network == b.object);
-        !redirects(inputs, model, b) || policy.is_some_and(|p| suspended(inputs, def, p).is_some())
+        !active(inputs, model, b) || policy.is_some_and(|p| suspended(inputs, def, p).is_some())
     };
     for b in own_bindings(inputs, &def.id).filter(|b| undecided(b)) {
         out.extend(Family::BOTH.iter().map(|f| nat_key(&def.id, &b.object, *f)));
@@ -593,9 +597,17 @@ pub fn note_networks(
         )?;
     }
     for n in networks {
+        let applied = AppliedNetwork {
+            network: n.network.clone(),
+            redirect: n.redirect,
+            ipv6: n.ipv6,
+            destination: n.destination,
+        };
         for f in &n.families {
-            // A report under another generation than the stored target's drops that target:
-            // a target is only ever used under the generation it was proven in.
+            // The stored target outlives a report without one only while the family is
+            // redirected, and under the generation it was proven in: the port may be another
+            // by the time the family is redirected again.
+            let keep = applied.redirected().contains(&f.family);
             tx.execute(
                 "INSERT INTO unifi_network_status(edge_id, network_id, family, generation, interface, ingress_reason,
                      dns_state, dns_reason, destination_state, destination_reason, target, target_at, reported_at,
@@ -608,9 +620,9 @@ pub fn note_networks(
                      dns_state = excluded.dns_state, dns_reason = excluded.dns_reason,
                      destination_state = excluded.destination_state,
                      destination_reason = excluded.destination_reason,
-                     target = CASE WHEN excluded.generation = unifi_network_status.generation
+                     target = CASE WHEN ?16 AND excluded.generation = unifi_network_status.generation
                          THEN COALESCE(excluded.target, unifi_network_status.target) ELSE excluded.target END,
-                     target_at = CASE WHEN excluded.generation = unifi_network_status.generation
+                     target_at = CASE WHEN ?16 AND excluded.generation = unifi_network_status.generation
                          THEN COALESCE(excluded.target_at, unifi_network_status.target_at) ELSE excluded.target_at END,
                      generation = excluded.generation,
                      reported_at = excluded.reported_at",
@@ -630,6 +642,7 @@ pub fn note_networks(
                     n.redirect,
                     text(&n.ipv6),
                     text(&n.destination),
+                    keep,
                 ],
             )?;
         }
@@ -1325,11 +1338,12 @@ mod tests {
         i.bindings[0].generation = "g0".into();
         assert!(redirected(&i, &m).is_empty() && requests(&i, &m, a).0.is_empty());
         assert!(removed(&i).is_empty());
-        // A VPN network has no local ingress.
+        // A VPN network has no local ingress: one that became a VPN loses its rules.
         i.bindings[0].generation = "g1".into();
         let snap = i.snapshots.get_mut("a").unwrap();
         Arc::make_mut(&mut snap.inventory).networks[0].purpose = "remote-user-vpn".into();
         assert!(redirected(&i, &m).is_empty());
+        assert_eq!(removed(&i), Family::BOTH);
         // No profile any more.
         i.bindings.clear();
         assert_eq!(removed(&i), Family::BOTH);
@@ -1673,6 +1687,7 @@ mod tests {
             vec![NetworkStatus {
                 network: "n1".into(),
                 generation: generation.into(),
+                redirect: true,
                 families: vec![FamilyStatus {
                     family: Family::Ipv4,
                     target: target.map(|t| t.parse().unwrap()),
@@ -1696,10 +1711,13 @@ mod tests {
         assert!(load_targets(&tx).unwrap().is_empty());
         assert!(note_networks(&tx, "a", &report(Some("192.168.1.1:5353"), "g2"), "t4").unwrap());
         assert_eq!(load_targets(&tx).unwrap()[&key].0, "g2");
-        assert!(
-            note_networks(&tx, "a", &[], "t5").unwrap(),
-            "no longer redirected"
-        );
+        // No longer redirected, while the network keeps a policy: no target to come back to.
+        let mut off = report(None, "g2");
+        off[0].redirect = false;
+        assert!(note_networks(&tx, "a", &off, "t5").unwrap());
+        assert!(load_targets(&tx).unwrap().is_empty());
+        assert!(note_networks(&tx, "a", &report(Some("192.168.1.1:53"), "g2"), "t6").unwrap());
+        assert!(note_networks(&tx, "a", &[], "t7").unwrap(), "the network is gone");
         assert!(load_targets(&tx).unwrap().is_empty());
     }
 }

@@ -18105,7 +18105,7 @@ export type SaveUnifiBindingsErrors = {
      */
     401: Error;
     /**
-     * `no_controller` (the edge has none), `no_snapshot`, `object_missing`, `network_disabled` (a disabled or WAN network), `binding_exists`, `needs_network_profile` (an additional profile before the network's own), `has_additional` (a network's own profile removed before its additional ones), `too_many_bindings`, `controller_changed` or `snapshot_changed` (the controller, its snapshot or the edge's bindings changed meanwhile: preview again). Nothing changed. `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again.
+     * `no_controller` (the edge has none), `no_snapshot`, `object_missing`, `network_disabled` (a disabled or WAN network), `binding_exists`, `needs_network_profile` (an additional profile before the network's own), `has_additional` (a network's own profile removed before its additional ones), `too_many_bindings`, `too_many_networks` (an edge redirects at most 64, each with a profile of its own), `controller_changed` or `snapshot_changed` (the controller, its snapshot or the edge's bindings changed meanwhile: preview again). Nothing changed. `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again.
      */
     409: Error;
     /**

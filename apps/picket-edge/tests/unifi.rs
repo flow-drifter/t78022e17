@@ -1003,7 +1003,7 @@ async fn a_read_only_key_never_writes_and_is_reported() {
     let core = MockCore::start().await;
     let d = dirs();
     let f = Fixture::start(vec![site("s1", "default", "readonly")], Duration::ZERO).await;
-    let (r, env) = integrated(&core, &d, &f, tuning(&d)).await;
+    let (r, env) = designate(&core, &d, &f, tuning(&d)).await;
     let controller = serde_json::to_value(f.config()).unwrap();
     let m = core.set_config(&doc(json!({
         "secrets": {"id": env}, "unifi": {"controller": controller},

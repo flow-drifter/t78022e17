@@ -2176,7 +2176,7 @@ pub fn routes() -> Routes {
             .query::<Reviewed>()
             .body::<BindingChanges>()
             .ok::<Vec<BindingView>>()
-            .err("409", "`no_controller` (the edge has none), `no_snapshot`, `object_missing`, `network_disabled` (a disabled or WAN network), `binding_exists`, `needs_network_profile` (an additional profile before the network's own), `has_additional` (a network's own profile removed before its additional ones), `too_many_bindings`, `controller_changed` or `snapshot_changed` (the controller, its snapshot or the edge's bindings changed meanwhile: preview again). Nothing changed.")
+            .err("409", "`no_controller` (the edge has none), `no_snapshot`, `object_missing`, `network_disabled` (a disabled or WAN network), `binding_exists`, `needs_network_profile` (an additional profile before the network's own), `has_additional` (a network's own profile removed before its additional ones), `too_many_bindings`, `too_many_networks` (an edge redirects at most 64, each with a profile of its own), `controller_changed` or `snapshot_changed` (the controller, its snapshot or the edge's bindings changed meanwhile: preview again). Nothing changed.")
             .err("422", "`invalid`: an unknown edge, profile or binding id, an `id` of another network's binding or given twice, or changes of no edge or several. Nothing changed."),
             save_bindings,
         )

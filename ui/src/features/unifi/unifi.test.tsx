@@ -338,7 +338,7 @@ describe("UniFi assignments", () => {
     expect(calls.find((c) => c.path === "/unifi/preview")?.body).toMatchObject({ upsert: [{ edge: scope.edge, object: network.id, profile: "default" }] });
     await waitFor(() => expect(editor.getByRole("button", { name: "Save assignment" })).toBeEnabled());
     await user.click(editor.getByRole("combobox", { name: "Profile" }));
-    await user.click(await screen.findByRole("option", { name: "Blocked" }));
+    await user.click(await screen.findByRole("option", { name: "None (DNS stays with UniFi)" }));
     await waitFor(() => expect(editor.queryByRole("button", { name: "Save assignment" })).toBeNull());
     expect(calls.some((c) => c.method !== "GET" && c.path.startsWith("/unifi/bindings"))).toBe(false);
   });
@@ -750,11 +750,11 @@ describe("Network policies", () => {
 
   it("leaves port 53 of a network without a profile to UniFi, with no IPv6 choice", async () => {
     const user = userEvent.setup();
-    inventory(true, [{ path, body: [{ ...view, redirect: false, status: null, nat: [] }] }]);
+    inventory(true, [{ path, body: [{ ...view, redirect: false, policy: { ...policy, ipv6: "reject" }, status: null, nat: [] }] }]);
     renderApp("/networks?edge=north");
     await user.click(await screen.findByRole("button", { name: network.name }, T));
     const editor = within(await screen.findByRole("region", { name: network.name }));
-    expect(await editor.findByText(/no DNS profile, so Picket leaves its port 53 to UniFi/)).toBeVisible();
+    expect(await editor.findByText(/does not redirect this network’s port 53 now/)).toBeVisible();
     expect(editor.getByRole("combobox", { name: "Destination access" })).toBeEnabled();
     expect(editor.queryByRole("combobox", { name: "IPv6 DNS" })).toBeNull();
   });

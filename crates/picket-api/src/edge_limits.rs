@@ -64,8 +64,8 @@ pub const CACHE_PREFETCH_MIN_HITS: RangeInclusive<u32> = 1..=1_000_000;
 pub const CLIENT_QPS: RangeInclusive<u32> = 1..=100_000;
 /// `limits.client_inflight`.
 pub const CLIENT_INFLIGHT: RangeInclusive<u32> = 1..=4_096;
-/// Maximum interfaces the firewall helper accepts, and the bound on `unifi.networks`
-/// (`MAX_NETWORK_POLICIES`).
+/// Maximum interfaces the firewall helper accepts, and so the bound on an edge's network policies
+/// and on the networks it redirects (`unifi_nat`).
 pub const FIREWALL_INTERFACES: usize = 64;
 /// Certificates one trust store holds (an upstream's or a lookup provider's `trust_store`).
 pub const TRUST_STORE_CERTS: usize = 256;

@@ -40,8 +40,9 @@ of that object, including other applications.
    access available.
 5. In **Networks**, select the edge, assign an ordinary DNS profile and
    preview the effect before saving. Add named profiles only where needed.
-   Leave a network blocked if only some of its clients should use DNS. Give
-   those a profile of their own in **Client Devices**. Do the same in
+   A network without a profile keeps UniFi's own DNS, unfiltered. If only some of
+   its clients should use DNS, give the network a profile that blocks everything
+   and those clients their own in **Client Devices**. Do the same in
    **UniFi Devices** for infrastructure, including the gateway: it has no DNS
    until it has a profile.
 6. Compare the offered revision with the revision the edge reports as applied.

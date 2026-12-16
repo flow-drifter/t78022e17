@@ -1672,7 +1672,7 @@ mod tests {
         };
         s.unifi_networks = vec![lan.clone()];
         let old = render(&m, "e-01", &s).unwrap();
-        assert_eq!(old.config.unifi.networks, [lan.clone()]);
+        assert_eq!(old.config.unifi.networks, s.unifi_networks);
         let held = |s: &EdgeState| keep(&m, "e-01", old.config.clone(), Targets::default(), s).unwrap();
         assert_eq!(held(&s).manifest.config, old.config_id, "nothing changed");
         // Its destination access changed, and another network got a profile.
@@ -1697,7 +1697,7 @@ mod tests {
         };
         s.unifi_networks = vec![lan];
         s.unifi_controller.as_mut().unwrap().generation = "g2".into();
-        assert_eq!(held(&s).config.unifi.networks, [none.clone()]);
+        assert_eq!(held(&s).config.unifi.networks, std::slice::from_ref(&none));
         s.unifi_controller.as_mut().unwrap().generation = "g1".into();
         s.unifi_networks.clear();
         assert_eq!(held(&s).config.unifi.networks, [none]);

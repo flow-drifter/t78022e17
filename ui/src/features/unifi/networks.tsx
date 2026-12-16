@@ -46,7 +46,7 @@ function networkDetail(row: NetworkView, full = false) {
 function entry(row: Row) {
   return {
     key: keyOf(row), edge: row.edge, name: row.name, icon: <NetworkIcon className="size-5" aria-hidden />,
-    profile: offered(row)?.profile, fallback: "Blocked",
+    profile: offered(row)?.profile, fallback: primary(row) ? "Blocked" : "No profile",
     more: additional(row).filter(b => b.state === "active").map(b => b.profile),
     detail: <>
       <SafeText>{networkDetail(row)}</SafeText>
@@ -109,7 +109,7 @@ export function SiteNetworksPage() {
   </EditorPage>;
   return (
     <div className="space-y-4">
-      <InventoryHeader title="Networks" description="Clients use their network’s profile unless they are given one of their own. With neither, DNS is blocked." />
+      <InventoryHeader title="Networks" description="Picket answers DNS on networks that have a profile. Clients use it unless they are given one of their own. Without a profile, a network’s DNS stays with UniFi and is not filtered." />
       <WaitingAssignments edge={reads} />
       {policies.error && <p role="alert">Network policies unavailable. {errorMessage(policies.error)}</p>}
       {!policies.isError && policies.data?.map((p) => (
@@ -175,9 +175,9 @@ function BindingEditor({ row }: { row: Row }) {
   return (
     <div className="space-y-4">
       <p className="text-caption text-muted-foreground">UniFi object ID · <SafeText mono>{row.id}</SafeText></p>
-      <OwnProfile value={profile} onChange={setProfile} nullable={!extras.length} none="Blocked"
+      <OwnProfile value={profile} onChange={setProfile} nullable={!extras.length} none="None (DNS stays with UniFi)"
         options={options.filter((p) => !extras.some((b) => b.profile === p.id))}
-        help={profile ? "Used for ordinary DNS and requests that name this profile." : "Only clients with a profile of their own can use DNS here."} />
+        help={profile ? "Used for ordinary DNS and requests that name this profile." : "Ordinary DNS here goes to UniFi and is not filtered, even for clients with a profile of their own."} />
       {error && <p role="alert">{errorMessage(error)}</p>}
       {reconfirm && <p role="alert">This assignment came from a different controller connection. Check the object ID before confirming access.</p>}
       {(changed || reconfirm) && change && <ChangeBinding key={JSON.stringify(change)} change={change} />}
@@ -212,7 +212,7 @@ function NamedProfiles({ row }: Readonly<{ row: Row }>) {
       id, name, checked, note: binding && !assigned ? "Inactive" : undefined,
       disabled: !!binding && !assigned && !(active && binding.state === "controller_changed"),
     }))}>
-    {!!extras.length && <p className="text-small text-muted-foreground">Remove additional profiles before blocking the network.</p>}
+    {!!extras.length && <p className="text-small text-muted-foreground">Remove additional profiles before removing the network’s own.</p>}
     {!!(change.upsert.length || change.delete.length) && <ChangeBinding key={JSON.stringify(change)} change={change} />}
     {options.map(({ id, name, binding, assigned }) => binding && !assigned && <div key={id} className="space-y-2">
       <p className="text-small"><SafeText>{name}</SafeText> is inactive.{binding.state === "controller_changed" && active && " Select it to confirm it on the replacement controller, or remove it."}</p>
