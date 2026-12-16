@@ -276,13 +276,13 @@
         white-space: nowrap;
       }
       .status-dot-wrap.warn {
-        color: var(--pg-warn);
+        color: var(--pg-warn-fg);
       }
       .status-dot {
         width: 7px;
         height: 7px;
         border-radius: 50%;
-        background: var(--pg-ok-fg);
+        background: var(--pg-ok-dot);
         flex: 0 0 auto;
       }
       .status-dot-wrap.warn .status-dot {
@@ -297,7 +297,7 @@
         color: var(--pg-ok-fg);
       }
       .status-text.warn {
-        color: var(--pg-warn);
+        color: var(--pg-warn-fg);
       }
       .pop-sec {
         padding: 7px 0;
@@ -417,6 +417,7 @@
             "--pg-pop-shadow":
               "0 8px 24px 0 rgba(0, 0, 0, 0.4), 0 0 1px 0 rgba(237, 237, 237, 0.08)",
             "--pg-divider": "rgba(255, 255, 255, 0.09)",
+            "--pg-ok-dot": "#38cc65",
             "--pg-ok-fg": "#38cc65",
             "--pg-warn": "var(--color-orange-06, #e79913)",
             "--pg-warn-fg": "#f5b841",
@@ -435,7 +436,8 @@
             "--pg-pop-shadow":
               "0 8px 24px 0 rgba(33, 35, 39, 0.08), 0 0 1px 0 rgba(33, 35, 39, 0.08)",
             "--pg-divider": "rgba(33, 35, 39, 0.08)",
-            "--pg-ok-fg": "#18984b",
+            "--pg-ok-dot": "#18984b",
+            "--pg-ok-fg": "#117a3f",
             "--pg-warn": "var(--color-orange-06, #f5a524)",
             "--pg-warn-fg": "#b45309",
             "--pg-tri-mark": "#ffffff",
@@ -707,29 +709,17 @@
     }
 
     function measureHeaderPlacement(header) {
-      let rightEdge = window.innerWidth - 112;
-      const flowChildren = Array.from(header.children).filter((el) => {
-        const r = el.getBoundingClientRect();
-        return r.width > 0 && r.height > 0 && getComputedStyle(el).position !== "absolute";
-      });
-      const rightGroup = flowChildren.length > 1 ? flowChildren[flowChildren.length - 1] : null;
-      if (rightGroup) {
-        const btns = Array.from(rightGroup.querySelectorAll("button"))
-          .map((b) => b.getBoundingClientRect())
-          .filter((r) => r.width > 0 && r.height > 0 && r.left > window.innerWidth / 2)
-          .sort((a, b) => a.left - b.left);
-        if (btns.length > 0) {
-          const gap =
-            btns.length >= 2 && btns[1].left > btns[0].right
-              ? Math.round(btns[1].left - btns[0].right)
-              : 16;
-          rightEdge = Math.round(btns[0].left) - gap;
-        } else {
-          const rr = rightGroup.getBoundingClientRect();
-          if (rr.left > window.innerWidth / 2) {
-            rightEdge = Math.round(rr.left) - 16;
-          }
-        }
+      let rightEdge = window.innerWidth - 96;
+      const rightBtns = Array.from(header.querySelectorAll("button"))
+        .map((b) => b.getBoundingClientRect())
+        .filter((r) => r.width > 0 && r.height > 0 && r.left > window.innerWidth / 2)
+        .sort((a, b) => a.left - b.left);
+      if (rightBtns.length > 0) {
+        const gap =
+          rightBtns.length >= 2 && rightBtns[1].left > rightBtns[0].right
+            ? Math.round(rightBtns[1].left - rightBtns[0].right)
+            : 16;
+        rightEdge = Math.round(rightBtns[0].left) - gap;
       }
       const rightOffset = Math.max(16, window.innerWidth - rightEdge);
 
@@ -746,11 +736,12 @@
           }
         }
       }
-      if (flowChildren.length > 0) {
-        const lr = flowChildren[0].getBoundingClientRect();
-        if (lr.right > 0) {
-          leftBound = Math.max(leftBound, Math.round(lr.right) + 12);
-        }
+      const leftFlow = Array.from(header.children)
+        .filter((el) => getComputedStyle(el).position !== "absolute")
+        .map((el) => el.getBoundingClientRect())
+        .filter((r) => r.width > 0 && r.height > 0 && r.left < window.innerWidth / 2);
+      for (const lr of leftFlow) {
+        leftBound = Math.max(leftBound, Math.round(lr.right) + 12);
       }
 
       return {
