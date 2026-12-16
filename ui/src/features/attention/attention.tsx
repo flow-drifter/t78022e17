@@ -125,7 +125,7 @@ const EFFECT: Record<string, { effect: string; next?: string }> = {
   edge_page_file_refetched: { effect: "The edge could not read or verify a page file used by a bundle or verdict set." },
   edge_panic: { effect: "A task on the edge failed with an internal error. The alert names the task: a query's failure answers that query with an error; other tasks restart, or stop the edge if it cannot run without them. The edge's status shows whether it is running." },
   edge_tls_version_refused: { effect: "An encrypted listener refused a device whose TLS handshake it cannot accept. That device gets no answers over DoT or DoH." },
-  edge_unifi_nat: { effect: "Port 53 traffic may miss Picket or still reach a retired listener.", next: "Check both address families in Networks and resolve any rule conflicts or pending cleanup in UniFi." },
+  edge_unifi_nat: { effect: "Port 53 traffic may miss Picket or point to a closed port.", next: "Check both address families in Networks and resolve any rule conflicts or pending cleanup in UniFi." },
   edge_unifi_assignment: { effect: "This edge refuses DNS until it can verify an assignment for its site.", next: "Check the edge clock, site and assignment expiry in Networks." },
   edge_unifi_controller: { effect: "The edge could not read or update its UniFi controller.", next: "Check the controller certificate, API key permissions and connection status." },
   edge_unifi_assignment_conflict: { effect: "Conflicting group or device tag profiles prevent ordinary DNS.", next: "Review the mapped groups or tags on the affected device." },

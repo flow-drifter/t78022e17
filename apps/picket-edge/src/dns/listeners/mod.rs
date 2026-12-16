@@ -209,8 +209,9 @@ pub struct ListenerManager {
     status: ArcSwap<Vec<ListenerStatus>>,
     bound: tokio::sync::Mutex<HashMap<Arc<str>, Bound>>,
     pub wake: Notify,
-    /// A listener was bound: [`crate::network_dns`] probes it now.
-    pub rebound: Notify,
+    /// A redirect's target may be new (a listener bound, a config or assignment in force):
+    /// [`crate::network_dns`] probes them now.
+    pub probe: Notify,
     rejected_logged: Mutex<HashSet<(String, String)>>,
     ready_marked: AtomicBool,
     /// Every listener the config wants (and `allowed_binds` allows) is bound.
@@ -252,7 +253,7 @@ impl ListenerManager {
             status: ArcSwap::from_pointee(vec![]),
             bound: tokio::sync::Mutex::new(HashMap::new()),
             wake: Notify::new(),
-            rebound: Notify::new(),
+            probe: Notify::new(),
             rejected_logged: Mutex::new(HashSet::new()),
             ready_marked: AtomicBool::new(false),
             all_bound: AtomicBool::new(false),
@@ -651,7 +652,7 @@ pub async fn reconcile(edge: &Arc<Edge>, required_listeners: u64) -> bool {
     mgr.all_bound.store(all, Relaxed);
     mgr.status.store(Arc::new(status));
     if rebound {
-        mgr.rebound.notify_one();
+        mgr.probe.notify_one();
     }
     drop(bound);
     if n_bound > 0 {

@@ -5360,8 +5360,8 @@ async fn an_answer_the_firewall_refuses_is_a_servfail_that_says_why() {
     env.shutdown().await;
 }
 
-/// A port change closes the old port as the new one opens, and the new one is probed at once:
-/// redirects can't follow it before that, so clients have no DNS until then.
+/// A port change closes the old port as the new one opens. The new one is probed and reported at
+/// once: redirects can't follow it before that, so clients have no DNS until then.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_moved_listener_closes_its_old_port_and_is_probed_at_once() {
     let up = FakeUpstream::plain(ok_upstream()).await;
@@ -5371,12 +5371,18 @@ async fn a_moved_listener_closes_its_old_port_and_is_probed_at_once() {
     let env = start(cfg.clone(), |t| {
         // There is no helper to wait for.
         t.firewall.seed_wait = Duration::from_millis(50);
+        // Only a new target sends a heartbeat within this test.
+        t.session.heartbeat = Duration::from_secs(60);
     })
     .await;
     let listeners = &env.edge().dns.listeners;
     let proven = |at| wait_until(T, move || listeners.proven_targets().iter().eq([&at]));
     let old = env.addr("lan-dns");
     cfg["listeners"][0]["bind"] = json!("127.0.0.2:0");
+    let heartbeats = || env.core.with(|s| s.heartbeats.len());
+    assert!(proven(old).await);
+    assert!(wait_until(T, || heartbeats() > 0).await);
+    let before = heartbeats();
     env.set_config(&cfg).await;
     assert!(
         wait_until(T, || listeners
@@ -5388,6 +5394,7 @@ async fn a_moved_listener_closes_its_old_port_and_is_probed_at_once() {
     let new = env.addr("lan-dns");
     let opened = std::time::Instant::now();
     assert!(proven(new).await);
+    assert!(wait_until(T, || heartbeats() > before).await, "core is told");
     assert!(
         opened.elapsed() < Duration::from_secs(2),
         "{:?}",

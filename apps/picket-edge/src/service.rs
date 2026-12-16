@@ -581,7 +581,7 @@ async fn finish_start(prepared: PreparedStart) -> Result<Running> {
         sup.spawn("unifi-controller", Kind::Background, move || {
             crate::controller::run(Arc::clone(&e), t)
         });
-        // UniFi network policies: ingress, the helper's networks, listener replacement (#729 §5).
+        // UniFi network policies: ingress, the helper's networks, the targets redirects may reach.
         let e = Arc::clone(&edge);
         sup.spawn("unifi-networks", Kind::Background, move || {
             crate::network_dns::run(Arc::clone(&e))

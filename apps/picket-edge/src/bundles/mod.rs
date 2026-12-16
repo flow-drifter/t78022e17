@@ -3312,6 +3312,7 @@ impl BundleManager {
         self.set_progress(|p| *p = Progress::default());
         // After the config is active: the firewall rules and the temporary allows it governs.
         edge.fw.config_active(&cfg, &edge.assignment);
+        edge.dns.listeners.probe.notify_one();
         edge.bypass.recheck_all(edge).await;
         // Last, what the swap replaced, on one shared deadline (#153 §3.7): the target is
         // recorded, complete and reported whatever queries still hold. The garbage goes after,

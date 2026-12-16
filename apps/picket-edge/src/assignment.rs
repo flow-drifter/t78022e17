@@ -569,6 +569,7 @@ pub async fn converge_and_recheck(
     let r = converge(edge, client, offer, generation).await;
     if in_use(edge) != before {
         crate::network_dns::refresh_ingress(edge);
+        edge.dns.listeners.probe.notify_one();
         edge.bypass.recheck_all(edge).await;
     }
     r

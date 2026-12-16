@@ -27,7 +27,8 @@
 //!   changes nothing and ends the session.
 //! - **Rates** (README §2, Bounded): a heartbeat is stored at most once per
 //!   [`crate::edges::hub::HEARTBEAT_STORE_EVERY`], counted from the arrival of the last stored
-//!   one (not its commit); one arriving sooner only updates the live copy.
+//!   one (not its commit); one arriving sooner only updates the live copy, unless it names a new
+//!   redirect target.
 //! - **Conditions → alerts** (core.md §9): a condition raises its alert once it has held for the
 //!   kind's threshold; every hello and stored heartbeat resolves each of the edge's open
 //!   condition alerts its list doesn't carry (whatever the previous report said); while the edge
@@ -43,7 +44,7 @@
 //!   longer asks that edge for the bind, and `edge_tls_version_refused` resolving after a day
 //!   without a new refusal ([`TLS_REFUSED_QUIET`]; raised in `logs::ingest`).
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -952,6 +953,18 @@ fn take_interfaces(
     })
 }
 
+/// Whether `hb` names a redirect target that `last` didn't.
+fn names_new_target(last: Option<&Heartbeat>, hb: &Heartbeat) -> bool {
+    let targets = |hb: &Heartbeat| -> BTreeSet<(String, SocketAddr)> {
+        hb.unifi_networks
+            .iter()
+            .flat_map(|n| n.families.iter().map(move |f| (n.network.clone(), f.target)))
+            .filter_map(|(n, t)| Some((n, t?)))
+            .collect()
+    };
+    !targets(hb).is_subset(&last.map(targets).unwrap_or_default())
+}
+
 /// Processes a heartbeat from session `sid`, whose hello reported `boot`. Returns false when
 /// the session is no longer the edge's (replaced, or its key no longer registered).
 pub async fn on_heartbeat(
@@ -984,7 +997,8 @@ pub async fn on_heartbeat(
     let interfaces = take_interfaces(&mut hb.interfaces, now);
     let hub = state.edges.hub.clone();
     let hb = Arc::new(hb);
-    if !hub.heartbeat_due(&edge.id) {
+    let new_target = names_new_target(hub.live(&edge.id).heartbeat.as_deref(), &hb);
+    if !hub.heartbeat_due(&edge.id, new_target) {
         // README §2, Bounded: sooner than the interval after the last stored one, a heartbeat
         // only updates the live copy; the next one after the interval is stored (its running
         // totals cover this one's time, api.md §3).

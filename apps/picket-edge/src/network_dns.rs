@@ -498,7 +498,7 @@ pub async fn run(edge: Arc<Edge>) -> anyhow::Result<()> {
         tokio::select! {
             // Not `assignment.changed`: that wakes one waiter, the assignment's own task.
             () = tokio::time::sleep(EVERY) => {}
-            () = edge.dns.listeners.rebound.notified() => {}
+            () = edge.dns.listeners.probe.notified() => {}
             r = inventory.changed() => {
                 if r.is_err() {
                     inventory = edge.dns.interfaces.subscribe_complete_inventory();
@@ -542,6 +542,8 @@ pub async fn step(edge: &Arc<Edge>) {
         }
     }
     if edge.active().config_version != active.config_version {
+        // These proofs are the last config's: probe again for the one in force.
+        edge.dns.listeners.probe.notify_one();
         return;
     }
     if edge.dns.listeners.set_proven_targets(proven) {
