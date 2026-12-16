@@ -170,18 +170,23 @@ impl SyslogNgControl for SystemSyslogNg {
     }
 
     fn reload(&self) -> Result<()> {
-        let out = Command::new("systemctl")
-            .args(["reload", "syslog-ng.service"])
+        // Reload directly via syslog-ng-ctl rather than `systemctl reload syslog-ng.service`:
+        // `picket-unifi-guard-files.service` declares `Before=syslog-ng.service`, so queueing a
+        // synchronous systemd reload job from inside `apply-files` deadlocks the systemd job queue.
+        let out = Command::new("syslog-ng-ctl")
+            .arg("reload")
             .stdin(Stdio::null())
             .output()
-            .context("failed executing `systemctl reload syslog-ng.service`")?;
+            .context("failed executing `syslog-ng-ctl reload`")?;
         if !out.status.success() {
             let stderr = String::from_utf8_lossy(&out.stderr);
-            bail!(
-                "`systemctl reload syslog-ng.service` failed ({}): {}",
-                out.status,
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let detail = if stderr.trim().is_empty() {
+                stdout.trim()
+            } else {
                 stderr.trim()
-            );
+            };
+            bail!("`syslog-ng-ctl reload` failed ({}): {detail}", out.status);
         }
         Ok(())
     }
