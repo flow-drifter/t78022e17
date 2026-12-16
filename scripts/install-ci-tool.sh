@@ -1,81 +1,70 @@
 #!/bin/sh
 # Install checksum-pinned upstream binaries without compiling CI tooling from source.
+# `tag` is the release's tag. Renovate updates it with the checksum (.github/renovate.json5).
 set -eu
 
 tool=${1:?usage: install-ci-tool.sh cargo-machete|cargo-deny|cargo-zigbuild|cargo-nextest|cargo-llvm-cov|typos|zizmor|shellcheck|actionlint|osv-scanner}
 platform="$(uname -s)-$(uname -m)"
 case "$tool:$platform" in
     cargo-machete:Linux-x86_64)
-        version=0.10.1
-        requested=$version
+        tag=v0.10.1
         checksum=785d381985140ffa172246d82089adeb7f2eb9c774d961c48f77a4494023afb5
-        url="https://github.com/bnjbvr/cargo-machete/releases/download/v$version/cargo-machete-v$version-x86_64-unknown-linux-musl.tar.gz"
+        url="https://github.com/bnjbvr/cargo-machete/releases/download/$tag/cargo-machete-$tag-x86_64-unknown-linux-musl.tar.gz"
         ;;
     cargo-deny:Linux-x86_64)
-        version=0.22.3
-        requested=${CARGO_DENY_VERSION:-$version}
+        tag=0.22.3
         checksum=f035cdae94653ba549241b4ef9e442b35649e9f7f5c1ee462381571763a9ff8c
-        url="https://github.com/EmbarkStudios/cargo-deny/releases/download/$version/cargo-deny-$version-x86_64-unknown-linux-musl.tar.gz"
+        url="https://github.com/EmbarkStudios/cargo-deny/releases/download/$tag/cargo-deny-$tag-x86_64-unknown-linux-musl.tar.gz"
         ;;
     cargo-zigbuild:Linux-x86_64)
-        version=0.25.0
-        requested=${CARGO_ZIGBUILD_VERSION:-$version}
+        tag=v0.25.0
         checksum=f9cc0d0a3d055ff276f097bf5fe0c879c674f27f1bd815fced4bdb0937264cb8
-        url="https://github.com/rust-cross/cargo-zigbuild/releases/download/v$version/cargo-zigbuild-x86_64-unknown-linux-musl.tar.xz"
+        url="https://github.com/rust-cross/cargo-zigbuild/releases/download/$tag/cargo-zigbuild-x86_64-unknown-linux-musl.tar.xz"
         ;;
     cargo-nextest:Linux-x86_64)
-        version=0.9.154
-        requested=${CARGO_NEXTEST_VERSION:-$version}
+        tag=cargo-nextest-0.9.154
         checksum=20e8811cceb5e48aadaec635b5f8429933d358ab701891f2eebb31a8e1c080a1
-        url="https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-$version/cargo-nextest-$version-x86_64-unknown-linux-musl.tar.gz"
+        url="https://github.com/nextest-rs/nextest/releases/download/$tag/$tag-x86_64-unknown-linux-musl.tar.gz"
         ;;
     cargo-nextest:Linux-aarch64)
-        version=0.9.154
-        requested=${CARGO_NEXTEST_VERSION:-$version}
+        tag=cargo-nextest-0.9.154
         checksum=175cfa276c1a5f13e26ea45ff75fed7e97e22b38d06bcd1dd0645d9c420c6358
-        url="https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-$version/cargo-nextest-$version-aarch64-unknown-linux-musl.tar.gz"
+        url="https://github.com/nextest-rs/nextest/releases/download/$tag/$tag-aarch64-unknown-linux-musl.tar.gz"
         ;;
     cargo-llvm-cov:Linux-x86_64)
-        version=0.9.4
-        requested=${CARGO_LLVM_COV_VERSION:-$version}
+        tag=v0.9.4
         checksum=bbb821cd0a04d712d80a667724b86139373fdf534e51cdbf158ece6d90613267
-        url="https://github.com/taiki-e/cargo-llvm-cov/releases/download/v$version/cargo-llvm-cov-x86_64-unknown-linux-musl.tar.gz"
+        url="https://github.com/taiki-e/cargo-llvm-cov/releases/download/$tag/cargo-llvm-cov-x86_64-unknown-linux-musl.tar.gz"
         ;;
     cargo-llvm-cov:Linux-aarch64)
-        version=0.9.4
-        requested=${CARGO_LLVM_COV_VERSION:-$version}
+        tag=v0.9.4
         checksum=b167ba9b715c7d250583b39e7f5c69ede91e68eafe0d40d2b447b13bb4278505
-        url="https://github.com/taiki-e/cargo-llvm-cov/releases/download/v$version/cargo-llvm-cov-aarch64-unknown-linux-musl.tar.gz"
+        url="https://github.com/taiki-e/cargo-llvm-cov/releases/download/$tag/cargo-llvm-cov-aarch64-unknown-linux-musl.tar.gz"
         ;;
     typos:Linux-x86_64)
-        version=1.53.0
-        requested=${TYPOS_VERSION:-$version}
+        tag=v1.53.0
         checksum=e9f7ad767336661a22b4977e929bdb8fef3d3d1ddb630e0cace651058e762681
-        url="https://github.com/crate-ci/typos/releases/download/v$version/typos-v$version-x86_64-unknown-linux-musl.tar.gz"
+        url="https://github.com/crate-ci/typos/releases/download/$tag/typos-$tag-x86_64-unknown-linux-musl.tar.gz"
         ;;
     zizmor:Linux-x86_64)
-        version=1.33.1
-        requested=${ZIZMOR_VERSION:-$version}
+        tag=v1.33.1
         checksum=3e6a301c7a820a2501915f5a9de8c0486da82bdec7965f068477538a98743d43
-        url="https://github.com/zizmorcore/zizmor/releases/download/v$version/zizmor-x86_64-unknown-linux-gnu.tar.gz"
+        url="https://github.com/zizmorcore/zizmor/releases/download/$tag/zizmor-x86_64-unknown-linux-gnu.tar.gz"
         ;;
     shellcheck:Linux-x86_64)
-        version=0.12.0
-        requested=${SHELLCHECK_VERSION:-$version}
+        tag=v0.12.0
         checksum=28827970d4166f58329182a0593f506ea54b40e34f18414ff43392baff9dc754
-        url="https://github.com/koalaman/shellcheck/releases/download/v$version/shellcheck-v$version.linux.x86_64.tar.xz"
+        url="https://github.com/koalaman/shellcheck/releases/download/$tag/shellcheck-$tag.linux.x86_64.tar.xz"
         ;;
     actionlint:Linux-x86_64)
-        version=1.7.12
-        requested=${ACTIONLINT_VERSION:-$version}
+        tag=v1.7.12
         checksum=8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8
-        url="https://github.com/rhysd/actionlint/releases/download/v$version/actionlint_${version}_linux_amd64.tar.gz"
+        url="https://github.com/rhysd/actionlint/releases/download/$tag/actionlint_${tag#v}_linux_amd64.tar.gz"
         ;;
     osv-scanner:Linux-x86_64)
-        version=2.7.1
-        requested=${OSV_SCANNER_VERSION:-$version}
+        tag=v2.7.1
         checksum=fb7dab19a8bd9bbe5c3189f09d4b7ee1820c9553a23bac202648a56efd2f6ee8
-        url="https://github.com/google/osv-scanner/releases/download/v$version/osv-scanner_linux_amd64"
+        url="https://github.com/google/osv-scanner/releases/download/$tag/osv-scanner_linux_amd64"
         ;;
     cargo-machete:* | cargo-deny:* | cargo-zigbuild:* | cargo-nextest:* | cargo-llvm-cov:* | typos:* | zizmor:* | shellcheck:* | actionlint:* | osv-scanner:*)
         echo "no pinned $tool binary for $platform" >&2
@@ -83,7 +72,7 @@ case "$tool:$platform" in
         ;;
     *) echo "unsupported CI tool: $tool" >&2; exit 1 ;;
 esac
-[ "$requested" = "$version" ] || { echo "update the pinned checksum for $tool $requested" >&2; exit 1; }
+version=${tag##*[!0-9.]}
 root="${CI_TOOLS_ROOT:-$HOME/.local}/$tool-$version"
 if [ ! -x "$root/bin/$tool" ]; then
     tmp=$(mktemp -d)

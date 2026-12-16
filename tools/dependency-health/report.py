@@ -29,17 +29,21 @@ def toml(path):
     return tomllib.loads(Path(path).read_text())
 
 
+def ci_versions():
+    return dict(re.findall(r"^(\w+)=(\S+)$", Path("scripts/ci-versions.env").read_text(), re.M))
+
+
 def pins():
-    ci = Path(".github/workflows/ci.yml").read_text()
+    ci = ci_versions()
     versions = {
         "Node": Path(".node-version").read_text().strip(),
         "Rust": toml("rust-toolchain.toml")["toolchain"]["channel"],
         "Go": re.search(r"^go (\S+)", GO.read_text(), re.M)[1],
-        "Zig": re.search(r"ZIG_VERSION: (\S+)", ci)[1],
-        "cargo-deb": re.search(r"CARGO_DEB_VERSION: (\S+)", Path(".github/workflows/packages.yml").read_text())[1],
+        "Zig": ci["ZIG_VERSION"],
+        "cargo-deb": ci["CARGO_DEB_VERSION"],
     }
     pins_file = Path("scripts/install-ci-tool.sh").read_text()
-    versions.update(re.findall(r"^ {4}([\w-]+):Linux-x86_64\)\s+version=(\S+)", pins_file, re.M))
+    versions.update(re.findall(r"^ {4}([\w-]+):Linux-x86_64\)\s+tag=[a-z-]*(\S+)", pins_file, re.M))
     return versions
 
 
@@ -69,9 +73,8 @@ def inconsistent(versions):
     images = re.findall(r"^FROM (?:\S+/)?rust:([^\s-]+)", docker, re.M)
     if images != [versions["Rust"]]:
         yield "Provider image and rust-toolchain.toml disagree"
-    ci = Path(".github/workflows/ci.yml").read_text()
     playwright = read_json("browser-extension/package.json")["devDependencies"]["@playwright/test"]
-    if f"mcr.microsoft.com/playwright:v{playwright}-" not in ci:
+    if f"mcr.microsoft.com/playwright:v{playwright}-" not in ci_versions()["PLAYWRIGHT_IMAGE"]:
         yield "Playwright test and browser image versions disagree"
 
 

@@ -1,0 +1,77 @@
+// Renovate updates only the versions Dependabot can't (docs/ci-security.md, "Renovate").
+{
+  $schema: "https://docs.renovatebot.com/renovate-schema.json",
+  enabledManagers: ["custom.regex", "npm"],
+  // Like Dependabot's cooldown.
+  minimumReleaseAge: "3 days",
+  labels: ["dependencies"],
+  semanticCommits: "disabled",
+  // Dependabot reports vulnerabilities.
+  vulnerabilityAlerts: { enabled: false },
+  prBodyNotes: ["A maintainer has to start the checks with **Approve workflows to run**."],
+  customManagers: [
+    {
+      customType: "regex",
+      managerFilePatterns: ["scripts/install-ci-tool.sh"],
+      matchStrings: [
+        'tag=(?<currentValue>\\S+)\\n\\s+checksum=(?<currentDigest>[a-f0-9]{64})\\n\\s+url="https://github\\.com/(?<depName>[^/]+/[^/]+)/releases/',
+      ],
+      datasourceTemplate: "github-release-attachments",
+      // Only stable releases, and only cargo-nextest's own tags in the nextest repository.
+      versioningTemplate: "regex:^(?:v|cargo-nextest-)?(?<major>\\d+)\\.(?<minor>\\d+)\\.(?<patch>\\d+)$",
+    },
+    {
+      customType: "regex",
+      managerFilePatterns: ["scripts/ci-versions.env"],
+      matchStrings: ["ZIG_VERSION=(?<currentValue>\\S+)\\nZIG_SHA256=(?<currentDigest>\\S+)"],
+      depNameTemplate: "zig",
+      datasourceTemplate: "custom.zig",
+      versioningTemplate: "semver",
+    },
+    {
+      customType: "regex",
+      managerFilePatterns: ["scripts/ci-versions.env"],
+      matchStrings: ["CARGO_DEB_VERSION=(?<currentValue>\\S+)"],
+      depNameTemplate: "cargo-deb",
+      datasourceTemplate: "crate",
+      versioningTemplate: "semver",
+    },
+    {
+      customType: "regex",
+      managerFilePatterns: ["scripts/ci-versions.env"],
+      matchStrings: ["_IMAGE=(?<depName>[^:\\s]+):(?<currentValue>[^@\\s]+)@(?<currentDigest>sha256:[a-f0-9]{64})"],
+      datasourceTemplate: "docker",
+    },
+  ],
+  customDatasources: {
+    zig: {
+      defaultRegistryUrlTemplate: "https://ziglang.org/download/index.json",
+      transformTemplates: [
+        '{"releases": [$each($sift($, function($v, $k) { $k != "master" }), function($v, $k) { {"version": $k, "releaseTimestamp": $v.date, "digest": $lookup($v, "x86_64-linux").shasum} })]}',
+      ],
+    },
+  },
+  packageRules: [
+    { matchManagers: ["custom.regex"], groupName: "CI tools" },
+    {
+      // Its .sha256 file holds only the checksum, and Renovate 45 then returns the checksum of that
+      // file. The daily dependency health check reports new versions.
+      matchPackageNames: ["EmbarkStudios/cargo-deny"],
+      enabled: false,
+    },
+    { matchManagers: ["npm"], enabled: false },
+    {
+      // The browser tests' image must have the browsers of the npm package's version, so these
+      // three only move together. .github/dependabot.yml leaves both npm packages to Renovate.
+      matchPackageNames: ["@playwright/test", "playwright-core", "mcr.microsoft.com/playwright"],
+      enabled: true,
+      groupName: "Playwright",
+      minimumGroupSize: 3,
+    },
+    {
+      // Its registry gives no release dates. The npm packages in its group still wait.
+      matchPackageNames: ["mcr.microsoft.com/playwright"],
+      minimumReleaseAgeBehaviour: "timestamp-optional",
+    },
+  ],
+}

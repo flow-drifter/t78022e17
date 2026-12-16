@@ -199,7 +199,7 @@ def metadata(result):
     paths = git("diff", "--name-only", "--no-renames", "-z", base, "HEAD").split("\0")
     output("scope", ",".join(usage_scope(paths)) or "none")
     if any(path.endswith((".yml", ".node-version", "rust-toolchain.toml", "Dockerfile",
-                          "package.json", "package-lock.json", "install-ci-tool.sh")) for path in paths):
+                          "package.json", "package-lock.json", "install-ci-tool.sh", "ci-versions.env")) for path in paths):
         with result.probe("tool pins"):
             result.warnings.update(report.inconsistent(report.pins()))
     previous = report.files(base)

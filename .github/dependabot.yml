@@ -96,6 +96,18 @@ updates:
       - dependency-name: typescript
         update-types:
           - version-update:semver-major
+      # Renovate updates these together with the browser tests' image (.github/renovate.json5).
+      # Update types, not a plain ignore, so security updates still come from here.
+      - dependency-name: '@playwright/test'
+        update-types:
+          - version-update:semver-major
+          - version-update:semver-minor
+          - version-update:semver-patch
+      - dependency-name: playwright-core
+        update-types:
+          - version-update:semver-major
+          - version-update:semver-minor
+          - version-update:semver-patch
   # The urlfilter parity oracle (crates/picket-rules/PARITY.md): a test tool, not shipped. An
   # update to urlfilter or golibs changes the behaviour compared against, so its PR is merged with
   # a parity run against the rebuilt oracle (PARITY.md "Maintenance"). Its PR fails parity_baseline

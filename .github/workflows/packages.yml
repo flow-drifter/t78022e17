@@ -30,6 +30,7 @@ on:
       - apps/picket-unifi-guard/egress.example.json
       - 'apps/picket-unifi-guard/systemd/**'
       - 'crates/picket-release/**'
+      - scripts/ci-versions.env
       - scripts/check-packages.sh
       - scripts/bundle-edge-releases.sh
       - scripts/package-edge-stream.py
@@ -67,8 +68,6 @@ env:
   # Runs by hand and the weekly run optimise picket-edge with a profile (#476), which takes each
   # build job about ten minutes more; a push to main doesn't wait for it.
   PICKET_PACKAGES_PGO: ${{ (github.event_name == 'workflow_dispatch' || github.event_name == 'schedule') && '1' || '0' }}
-  # The pinned cargo-deb (crates.io, --locked).
-  CARGO_DEB_VERSION: 3.8.0
 jobs:
   assemble:
     name: Assemble and check contents
@@ -109,7 +108,9 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: cargo-deb
-        run: cargo install cargo-deb --version "$CARGO_DEB_VERSION" --locked
+        run: |
+          . scripts/ci-versions.env
+          cargo install cargo-deb --version "$CARGO_DEB_VERSION" --locked
 
       - name: minisign (the run's release key for the adjacent pair)
         run: |
@@ -313,7 +314,9 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: cargo-deb
-        run: cargo install cargo-deb --version "$CARGO_DEB_VERSION" --locked
+        run: |
+          . scripts/ci-versions.env
+          cargo install cargo-deb --version "$CARGO_DEB_VERSION" --locked
 
       - name: Tools (minisign, systemd-nspawn, mmdebstrap, Debian keyring)
         run: |
