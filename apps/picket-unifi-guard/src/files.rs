@@ -539,6 +539,60 @@ fn apply_nginx_file(
     Ok(())
 }
 
+fn resolve_badge_active<'a>(
+    badge_cfg: Option<&'a GuardConfig>,
+    nginx: &dyn NginxControl,
+    skip_writes_not_running: bool,
+    summary: &mut ApplyFilesSummary,
+) -> Option<&'a GuardConfig> {
+    let cfg = badge_cfg?;
+    if skip_writes_not_running {
+        return Some(cfg);
+    }
+    match nginx.supports_sub_filter() {
+        Ok(true) => Some(cfg),
+        Ok(false) => {
+            summary.badge_skipped_unsupported = true;
+            None
+        }
+        Err(err) => {
+            eprintln!("WARNING: cannot check nginx http_sub_module support: {err:#}; skipping console badge");
+            summary.badge_skipped_unsupported = true;
+            None
+        }
+    }
+}
+
+fn reconcile_badge_script(
+    paths: ManagedFilePaths<'_>,
+    desired_badge_js: Option<&str>,
+    skip_writes_not_running: bool,
+    batch: &mut ReconcileBatch,
+) -> Result<bool> {
+    let badge_js_spec = NginxFileSpec {
+        target: paths.badge_js_path,
+        desired: desired_badge_js,
+        label: "console badge script",
+        is_nginx_config: false,
+    };
+    match apply_nginx_file(
+        paths.csp.http_config_dir,
+        &badge_js_spec,
+        skip_writes_not_running,
+        batch,
+    ) {
+        Ok(()) => Ok(true),
+        Err(err) if desired_badge_js.is_some() && !path_is_dir(paths.csp.http_config_dir) => Err(err),
+        Err(err) => {
+            eprintln!(
+                "WARNING: failed reconciling console badge script {}: {err:#}; skipping console badge",
+                paths.badge_js_path.display()
+            );
+            Ok(false)
+        }
+    }
+}
+
 fn reconcile_nginx_files(
     csp_cfg: Option<&ConsoleCspConfig>,
     badge_cfg: Option<&GuardConfig>,
@@ -559,33 +613,22 @@ fn reconcile_nginx_files(
         ensure_nginx_csp_version(nginx, &csp_path)?;
     }
 
-    let badge_active = if let Some(cfg) = badge_cfg {
-        if skip_writes_not_running {
-            Some(cfg)
-        } else {
-            match nginx.supports_sub_filter() {
-                Ok(true) => Some(cfg),
-                Ok(false) => {
-                    summary.badge_skipped_unsupported = true;
-                    None
-                }
-                Err(err) => {
-                    eprintln!(
-                        "WARNING: cannot check nginx http_sub_module support: {err:#}; skipping console badge"
-                    );
-                    summary.badge_skipped_unsupported = true;
-                    None
-                }
-            }
-        }
-    } else {
-        None
-    };
+    let badge_active = resolve_badge_active(badge_cfg, nginx, skip_writes_not_running, summary);
 
     let desired_csp = csp_cfg.map(|c| render_csp_nginx_conf(c, paths.csp));
-    let desired_ui_nginx = badge_active.map(|c| render_console_ui_nginx_conf(c, paths));
+    let mut desired_ui_nginx = badge_active.map(|c| render_console_ui_nginx_conf(c, paths));
     let desired_badge_js = badge_active.map(|c| render_console_badge_js(&c.console_badge));
     let desired_uidb = uidb_cfg.map(render_uidb_nginx_conf);
+
+    let mut batch = ReconcileBatch::new();
+    if !reconcile_badge_script(
+        paths,
+        desired_badge_js.as_deref(),
+        skip_writes_not_running,
+        &mut batch,
+    )? {
+        desired_ui_nginx = None;
+    }
 
     if skip_writes_not_running
         && (desired_csp.is_some() || desired_ui_nginx.is_some() || desired_uidb.is_some())
@@ -601,12 +644,6 @@ fn reconcile_nginx_files(
             is_nginx_config: true,
         },
         NginxFileSpec {
-            target: paths.badge_js_path,
-            desired: desired_badge_js.as_deref(),
-            label: "console badge script",
-            is_nginx_config: false,
-        },
-        NginxFileSpec {
             target: &ui_nginx_path,
             desired: desired_ui_nginx.as_deref(),
             label: "console badge nginx config",
@@ -620,7 +657,6 @@ fn reconcile_nginx_files(
         },
     ];
 
-    let mut batch = ReconcileBatch::new();
     for spec in &specs {
         if let Err(err) = apply_nginx_file(
             paths.csp.http_config_dir,
@@ -1203,38 +1239,35 @@ pub fn verify_managed_files_with(
     );
 
     // 2. Console status badge nginx drop-in + script
-    let badge_expected = if cfg.console_badge.enabled {
+    let badge_active = if cfg.console_badge.enabled {
         match controls.nginx.supports_sub_filter() {
-            Ok(supported) => Some(supported),
+            Ok(supported) => supported,
             Err(err) => {
-                failures.push(format!(
-                    "cannot check nginx http_sub_module support for console badge: {err:#}"
-                ));
-                None
+                eprintln!(
+                    "WARNING: cannot check nginx http_sub_module support: {err:#}; skipping console badge"
+                );
+                false
             }
         }
     } else {
-        Some(false)
+        false
     };
-    let badge_active = badge_expected == Some(true);
-    if let Some(expect_present) = badge_expected {
-        let ui_nginx_expected = expect_present.then(|| render_console_ui_nginx_conf(cfg, paths));
-        verify_managed_file(
-            &ui_nginx_config_path(paths.csp.http_config_dir),
-            ui_nginx_expected.as_deref(),
-            "console badge nginx config",
-            false,
-            &mut failures,
-        );
-        let badge_js_expected = expect_present.then(|| render_console_badge_js(&cfg.console_badge));
-        verify_managed_file(
-            paths.badge_js_path,
-            badge_js_expected.as_deref(),
-            "console badge script",
-            false,
-            &mut failures,
-        );
-    }
+    let ui_nginx_expected = badge_active.then(|| render_console_ui_nginx_conf(cfg, paths));
+    verify_managed_file(
+        &ui_nginx_config_path(paths.csp.http_config_dir),
+        ui_nginx_expected.as_deref(),
+        "console badge nginx config",
+        false,
+        &mut failures,
+    );
+    let badge_js_expected = badge_active.then(|| render_console_badge_js(&cfg.console_badge));
+    verify_managed_file(
+        paths.badge_js_path,
+        badge_js_expected.as_deref(),
+        "console badge script",
+        false,
+        &mut failures,
+    );
 
     // 3. UIDB loopback mirror + nginx site + UniFi Core override
     let source_path = Path::new(&cfg.uidb_loopback.source_path);
@@ -2526,6 +2559,48 @@ mod tests {
         assert!(uidb_nginx_config_path(&env.http_dir).try_exists().unwrap());
         assert!(!ui_nginx_config_path(&env.http_dir).try_exists().unwrap());
         assert!(!env.badge_js.try_exists().unwrap());
+        // Verification must match the fail-open skipped state instead of turning it into drift
+        assert!(verify_managed_files_with(&all_cfg, env.paths(), &err_sub_controls).is_empty());
+
+        // A badge script read/write error (e.g., directory at badge_js_path) must not block CSP/UIDB
+        // whether console_badge is enabled or disabled.
+        fs::remove_file(csp_config_path(&env.http_dir)).unwrap();
+        fs::remove_file(uidb_nginx_config_path(&env.http_dir)).unwrap();
+        fs::create_dir_all(&env.badge_js).unwrap();
+        let bad_js_enabled = apply_managed_files_with(
+            &all_cfg,
+            env.paths(),
+            &ok_controls,
+            ApplyFilesOptions {
+                dry_run: false,
+                reload: true,
+                http_only: false,
+            },
+        )
+        .unwrap();
+        assert!(bad_js_enabled.nginx_reloaded);
+        assert!(csp_config_path(&env.http_dir).try_exists().unwrap());
+        assert!(uidb_nginx_config_path(&env.http_dir).try_exists().unwrap());
+        assert!(!ui_nginx_config_path(&env.http_dir).try_exists().unwrap());
+
+        let mut bad_js_disabled_cfg = all_cfg.clone();
+        bad_js_disabled_cfg.console_badge.enabled = false;
+        fs::remove_file(csp_config_path(&env.http_dir)).unwrap();
+        fs::remove_file(uidb_nginx_config_path(&env.http_dir)).unwrap();
+        apply_managed_files_with(
+            &bad_js_disabled_cfg,
+            env.paths(),
+            &ok_controls,
+            ApplyFilesOptions {
+                dry_run: false,
+                reload: true,
+                http_only: false,
+            },
+        )
+        .unwrap();
+        assert!(csp_config_path(&env.http_dir).try_exists().unwrap());
+        assert!(uidb_nginx_config_path(&env.http_dir).try_exists().unwrap());
+        assert!(!ui_nginx_config_path(&env.http_dir).try_exists().unwrap());
     }
 
     #[test]

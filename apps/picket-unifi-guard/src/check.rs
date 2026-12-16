@@ -439,6 +439,33 @@ fn paths_refer_to_same_file(a: &Path, b: &Path) -> bool {
     ma.dev() == mb.dev() && ma.ino() == mb.ino()
 }
 
+fn canonicalize_existing_prefix(path: &Path) -> Option<PathBuf> {
+    let mut cur = path;
+    let mut suffix: Vec<&OsStr> = Vec::new();
+    loop {
+        if let Ok(canon) = fs::canonicalize(cur) {
+            let mut out = canon;
+            for part in suffix.into_iter().rev() {
+                out.push(part);
+            }
+            return Some(out);
+        }
+        let name = cur.file_name()?;
+        suffix.push(name);
+        cur = cur.parent()?;
+    }
+}
+
+fn paths_share_destination(a: &Path, b: &Path) -> bool {
+    if a == b || paths_refer_to_same_file(a, b) {
+        return true;
+    }
+    matches!(
+        (canonicalize_existing_prefix(a), canonicalize_existing_prefix(b)),
+        (Some(ca), Some(cb)) if ca == cb
+    )
+}
+
 pub fn detect_picket_edge_status_with(
     unit_path: &Path,
     current_link: &Path,
@@ -554,6 +581,15 @@ pub fn write_status_files_with(
     edge: Option<EdgeServiceStatus>,
     picket_ui_url: Option<String>,
 ) -> Result<()> {
+    if let (Some(primary), Some(public)) = (status_path, public_status_path)
+        && paths_share_destination(primary, public)
+    {
+        bail!(
+            "refusing to write primary and public health status to the same destination ({})",
+            primary.display()
+        );
+    }
+
     let prev: Option<HealthStatusReport> = status_path
         .and_then(|p| fs::read_to_string(p).ok())
         .and_then(|text| serde_json::from_str(&text).ok());
@@ -594,8 +630,9 @@ pub fn write_status_files_with(
     let verdict = evaluate_console_health(&status, mode, edge.as_ref());
 
     // Write the primary health report first so a failed public badge write never
-    // prevents picket-edge from receiving fresh health status.
-    if let Some(path) = status_path {
+    // prevents picket-edge from receiving fresh health status. Still publish the
+    // public verdict if the primary write fails so /login does not stay stale-green.
+    let primary_err = if let Some(path) = status_path {
         let report = HealthStatusReport {
             version: HEALTH_STATUS_VERSION,
             name: HEALTH_CHECK_NAME.to_string(),
@@ -617,8 +654,10 @@ pub fn write_status_files_with(
             edge: edge.clone(),
             picket_ui_url,
         };
-        atomic_write_json_0644(path, &report)?;
-    }
+        atomic_write_json_0644(path, &report).err()
+    } else {
+        None
+    };
 
     if let Some(pub_path) = public_status_path {
         let public_edge = edge.map(|e| EdgeServiceStatus {
@@ -646,6 +685,10 @@ pub fn write_status_files_with(
         }
     }
 
+    if let Some(err) = primary_err {
+        return Err(err);
+    }
+
     Ok(())
 }
 
@@ -665,24 +708,17 @@ pub fn clear_stale_default_status(status_file: Option<&str>) {
     }
 }
 
-pub fn write_startup_failure_status(path: &Path, write_public: bool, mode: Mode, message: &str) {
+pub fn write_startup_failure_status(path: Option<&Path>, write_public: bool, mode: Mode, message: &str) {
+    let public_path = write_public.then_some(Path::new(DEFAULT_PUBLIC_STATUS_FILE));
+    if path.is_none() && public_path.is_none() {
+        return;
+    }
     let failures = [message.to_string()];
     let edge = detect_picket_edge_status();
-    let public_path = write_public.then_some(Path::new(DEFAULT_PUBLIC_STATUS_FILE));
-    if let Err(err) = write_status_files_with(
-        Some(path),
-        public_path,
-        mode,
-        false,
-        &[],
-        &failures,
-        Some(edge),
-        None,
-    ) {
-        eprintln!(
-            "WARNING: failed writing failure status to {}: {err:#}",
-            path.display()
-        );
+    if let Err(err) =
+        write_status_files_with(path, public_path, mode, false, &[], &failures, Some(edge), None)
+    {
+        eprintln!("WARNING: failed writing failure status: {err:#}");
     }
 }
 
@@ -1579,6 +1615,116 @@ default via fe80::1 dev eth4 table 201 proto ra metric 1024
                 active: false,
                 version: Some("0.9.1".to_string()),
             }
+        );
+    }
+
+    #[test]
+    fn public_status_still_publishes_when_primary_write_fails_and_refuses_same_destination() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let primary_dir = tmp.path().join("unwritable-primary");
+        fs::create_dir_all(&primary_dir).unwrap();
+        let pub_path = tmp.path().join("public/public-status.json");
+
+        // Primary path points to a directory -> primary write fails, but public status still publishes
+        let err = write_status_files_with(
+            Some(&primary_dir),
+            Some(&pub_path),
+            Mode::Enforce,
+            false,
+            &[],
+            &["simulated check failure".to_string()],
+            None,
+            None,
+        )
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("cannot rename"));
+        let pub_report: PublicHealthStatus =
+            serde_json::from_str(&fs::read_to_string(&pub_path).unwrap()).unwrap();
+        assert_eq!(pub_report.status, "failed");
+        assert!(!pub_report.healthy);
+
+        // Public-only publication succeeds when primary path is omitted (e.g. startup failure)
+        let pub_only = tmp.path().join("public-only/public-status.json");
+        write_status_files_with(
+            None,
+            Some(&pub_only),
+            Mode::Enforce,
+            false,
+            &[],
+            &["apply failed resolving UIDs".to_string()],
+            None,
+            None,
+        )
+        .unwrap();
+        let pub_only_report: PublicHealthStatus =
+            serde_json::from_str(&fs::read_to_string(&pub_only).unwrap()).unwrap();
+        assert_eq!(pub_only_report.status, "failed");
+        assert!(!pub_only_report.healthy);
+
+        // Same destination must be refused for exact path, symlinked parent, symlinked file, and hard link
+        assert!(
+            write_status_files_with(
+                Some(&pub_path),
+                Some(&pub_path),
+                Mode::Enforce,
+                false,
+                &[],
+                &[],
+                None,
+                None
+            )
+            .is_err()
+        );
+
+        let dir_link = tmp.path().join("public-link");
+        symlink(tmp.path().join("public"), &dir_link).unwrap();
+        let via_dir_link = dir_link.join("public-status.json");
+        assert!(
+            write_status_files_with(
+                Some(&via_dir_link),
+                Some(&pub_path),
+                Mode::Enforce,
+                false,
+                &[],
+                &[],
+                None,
+                None,
+            )
+            .is_err()
+        );
+
+        let file_symlink = tmp.path().join("file-symlink.json");
+        symlink(&pub_path, &file_symlink).unwrap();
+        assert!(
+            write_status_files_with(
+                Some(&file_symlink),
+                Some(&pub_path),
+                Mode::Enforce,
+                false,
+                &[],
+                &[],
+                None,
+                None,
+            )
+            .is_err()
+        );
+
+        let hard_link = tmp.path().join("hard-link.json");
+        fs::hard_link(&pub_path, &hard_link).unwrap();
+        assert!(
+            write_status_files_with(
+                Some(&hard_link),
+                Some(&pub_path),
+                Mode::Enforce,
+                false,
+                &[],
+                &[],
+                None,
+                None,
+            )
+            .is_err()
         );
     }
 }

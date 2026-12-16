@@ -160,9 +160,7 @@ fn prior_state_path_for(config_path: &Path) -> PathBuf {
 }
 
 fn record_failure_if_enabled(status_file: Option<&str>, write_public: bool, mode: Mode, msg: &str) {
-    if let Some(sp) = status_file {
-        write_startup_failure_status(Path::new(sp), write_public, mode, msg);
-    }
+    write_startup_failure_status(status_file.map(Path::new), write_public, mode, msg);
 }
 
 fn cmd_apply(config_path: &Path, dry_run: bool) -> Result<bool> {
@@ -171,7 +169,7 @@ fn cmd_apply(config_path: &Path, dry_run: bool) -> Result<bool> {
         Err(err) => {
             if !dry_run {
                 write_startup_failure_status(
-                    Path::new(DEFAULT_STATUS_FILE),
+                    Some(Path::new(DEFAULT_STATUS_FILE)),
                     true,
                     Mode::Enforce,
                     &format!("apply failed loading config: {err:#}"),
@@ -292,7 +290,7 @@ fn cmd_check(config_path: &Path, repair: bool) -> Result<bool> {
         Ok(c) => c,
         Err(err) => {
             write_startup_failure_status(
-                Path::new(DEFAULT_STATUS_FILE),
+                Some(Path::new(DEFAULT_STATUS_FILE)),
                 true,
                 Mode::Enforce,
                 &format!("check failed loading config: {err:#}"),

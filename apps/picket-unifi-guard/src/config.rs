@@ -901,6 +901,11 @@ fn validate_status_file_path(raw: &str) -> Result<String> {
     let normalized_str = normalized
         .to_str()
         .with_context(|| format!("invalid check.status_file: {trimmed:?}"))?;
+    if normalized_str == DEFAULT_PUBLIC_STATUS_FILE {
+        bail!(
+            "check.status_file must not be the reserved public console status path ({DEFAULT_PUBLIC_STATUS_FILE})"
+        );
+    }
     Ok(normalized_str.to_string())
 }
 
@@ -1256,6 +1261,17 @@ mod tests {
         assert_eq!(
             folded.check.status_file.as_deref(),
             Some("/run/picket-health/guard.json")
+        );
+        assert!(
+            parse_config_str(r#"{"check":{"status_file":"/run/picket-unifi-guard/public-status.json"}}"#)
+                .is_err()
+        );
+        assert!(
+            parse_config_str(r#"{"check":{"status_file":"/run/picket-unifi-guard/./public-status.json"}}"#)
+                .is_err()
+        );
+        assert!(
+            parse_config_str(r#"{"check":{"status_file":"/run/picket-unifi-guard/status.json"}}"#).is_ok()
         );
         assert!(parse_config_str(r#"{"console_badge":{"enabled":false}}"#).is_ok());
         assert!(
