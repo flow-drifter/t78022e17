@@ -90,14 +90,18 @@ const ROW_BELOW: Record<Breakpoint, string> = { sm: "sm:hidden", md: "md:hidden"
  * order they first appear in `rows`, then cut to `limit`; and the runs of shown rows that share a
  * group (one run of all of them without groups).
  */
-function arrange<R>(rows: R[], ordered: R[], groupOf?: (row: R) => string, limit?: number) {
+function arrange<R>(rows: R[], ordered: R[], groupOf?: (row: R) => string, limit?: number, parent?: (row: R) => boolean) {
   const groups = new Map<string, R[]>();
   if (groupOf) {
     for (const r of rows) groups.set(groupOf(r), []);
-    for (const r of ordered) groups.get(groupOf(r))?.push(r);
+    for (const r of ordered) {
+      const group = groups.get(groupOf(r));
+      if (parent?.(r)) group?.unshift(r);
+      else group?.push(r);
+    }
   }
   const arranged = groupOf ? [...groups.values()].flat() : ordered;
-  const sorted = limit === undefined ? arranged : arranged.slice(0, limit);
+  const sorted = arranged.slice(0, limit);
   const segments: { key?: string; rows: R[] }[] = [];
   for (const r of sorted) {
     const key = groupOf?.(r);
@@ -160,7 +164,7 @@ export function CollectionTable<R>({
    * Rows in groups, each under a heading row (a site's rows under its edge). Groups keep the order
    * they first appear in `rows`; a sort orders the rows within each group.
    */
-  group?: { key: (row: R) => string; heading: (key: string, rows: R[]) => React.ReactNode };
+  group?: { parent?: (row: R) => boolean; key: (row: R) => string; heading: (key: string, rows: R[]) => React.ReactNode };
   className?: string;
 }) {
   const [ownSort, setOwnSort] = React.useState<Sort | null>(null);
@@ -184,7 +188,7 @@ export function CollectionTable<R>({
 
   if (rows.length === 0 && empty) return <>{empty}</>;
 
-  const { groups, sorted, segments } = arrange(rows, ordered, group?.key, more?.limit);
+  const { groups, sorted, segments } = arrange(rows, ordered, group?.key, more?.limit, group?.parent);
   const selectable = selection ? sorted.filter((r) => !selection.disabled?.(r)) : [];
   const allSelected = selection !== undefined && selectable.length > 0 && selectable.every((r) => selection.selected.has(rowKey(r)));
   const someSelected = selection !== undefined && selection.selected.size > 0;
@@ -272,7 +276,7 @@ export function CollectionTable<R>({
           {/* A group is its own row group (`tbody`), so its heading's `scope="rowgroup"` covers its rows only. */}
           {segments.map((segment) => (
             <tbody key={segment.key ?? ""} className={cn(group && "border-b last:border-0")}>
-              {group && segment.key !== undefined && (
+              {group && segment.key !== undefined && !(group.parent && segment.rows.some(group.parent)) && (
                 <tr data-slot="row-group" className="border-b bg-muted/50">
                   <th colSpan={span} scope="rowgroup" className="px-4 py-2 text-left text-small font-normal">
                     {group.heading(segment.key, groups.get(segment.key) ?? [])}
@@ -289,7 +293,7 @@ export function CollectionTable<R>({
                     <tr
                       data-state={selectedRow === key || selection?.selected.has(key) ? "selected" : undefined}
                       onClick={click}
-                      className={cn("border-b transition-colors last:border-0 hover:bg-muted/50 data-[state=selected]:bg-muted", click && "cursor-pointer", expanded && "border-b-0")}
+                      className={cn("border-b transition-colors last:border-0 hover:bg-muted/50 data-[state=selected]:bg-muted", group?.parent?.(r) && "bg-muted/50", click && "cursor-pointer", expanded && "border-b-0")}
                     >
                       {selection && (
                         <td className="py-2 ps-4 align-top" onClick={(e) => e.stopPropagation()}>

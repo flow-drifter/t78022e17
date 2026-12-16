@@ -40,3 +40,12 @@ export function locationOf(d: Report, names: Names) {
   const host = (mac?: string | null) => mac && (names.hosts.get(inventoryKey(d.generation, d.edge, mac)) || mac);
   return [host(loc?.switch_mac), loc?.port != null && `Port ${loc.port}`, loc?.port_name, host(loc?.ap_mac), loc?.essid].filter(Boolean).join(" · ");
 }
+
+// A controller can report several gateways. Only a unique gateway identifies the edge.
+export function gateways(reports: Report[]) {
+  const result = new Map<string, DeviceView | null>();
+  for (const report of reports) {
+    if (isUniFiDevice(report) && report.is_gateway) result.set(report.edge, result.has(report.edge) ? null : report);
+  }
+  return result;
+}

@@ -64,7 +64,6 @@ export const navEntries: NavEntry[] = [
   ...bundles.nav,
   ...safetyChecks.nav,
   ...lookupProviders.nav,
-  ...edges.nav,
   ...listeners.nav,
   ...upstreams.nav,
   ...trustStores.nav,

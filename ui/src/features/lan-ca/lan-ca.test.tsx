@@ -254,7 +254,7 @@ describe("the new root, fetched and held when the change is made", () => {
     await within(root).findByRole("button", { name: /Save the new root/ }, T);
     expect(within(root).queryByRole("button", { name: "I saved the file" })).toBeNull();
     const leave = async () => {
-      await user.click(screen.getByRole("link", { name: "Edges" }));
+      await user.click(screen.getByRole("link", { name: "UniFi Devices" }));
       const ask = await screen.findByRole("alertdialog", { name: "Leave without the new root?" }, T);
       expect(ask).toHaveTextContent(/may not open Picket again until it trusts that root/);
       expect(ask).toHaveTextContent("Copy it on this page, or save it and confirm the save there, first.");
@@ -273,8 +273,8 @@ describe("the new root, fetched and held when the change is made", () => {
     await user.click(within(root).getByRole("button", { name: "I saved the file" }));
     expect(root).toHaveTextContent(/You have the root: install it/);
     expect(within(root).queryByRole("button", { name: "I saved the file" })).toBeNull();
-    await user.click(screen.getByRole("link", { name: "Edges" }));
-    await waitFor(() => expect(router.state.location.pathname).toBe("/edges"), T);
+    await user.click(screen.getByRole("link", { name: "UniFi Devices" }));
+    await waitFor(() => expect(router.state.location.pathname).toBe("/unifi-devices"), T);
     expect(screen.queryByRole("alertdialog")).toBeNull();
   });
 
@@ -285,7 +285,7 @@ describe("the new root, fetched and held when the change is made", () => {
     await rotate(user);
     const root = within(await screen.findByTestId("lanca-rotated", undefined, T)).getByTestId("lanca-new-root");
     await waitFor(() => expect(root).toHaveTextContent(/The new root could not be fetched \(the answer holds no certificate\)/), T);
-    await user.click(screen.getByRole("link", { name: "Edges" }));
+    await user.click(screen.getByRole("link", { name: "UniFi Devices" }));
     const ask = await screen.findByRole("alertdialog", { name: "Leave without the new root?" }, T);
     expect(ask).toHaveTextContent(/It isn't held on this page yet/);
     await user.click(within(ask).getByRole("button", { name: "Stay on this page" }));
@@ -330,7 +330,7 @@ describe("the new root, fetched and held when the change is made", () => {
     expect(root).not.toHaveTextContent(/You have the root/);
     // Its save can't be confirmed: it isn't the root.
     expect(within(root).queryByRole("button", { name: "I saved the file" })).toBeNull();
-    await user.click(screen.getByRole("link", { name: "Edges" }));
+    await user.click(screen.getByRole("link", { name: "UniFi Devices" }));
     const ask = await screen.findByRole("alertdialog", { name: "Leave without the new root?" }, T);
     expect(ask).toHaveTextContent("The certificate this page fetched isn't that root: stay, and fetch it again on this page.");
     await user.click(within(ask).getByRole("button", { name: "Stay on this page" }));
@@ -352,8 +352,8 @@ describe("the new root, fetched and held when the change is made", () => {
     expect(await saved[1]!.blob.text()).toBe(PEM);
     await user.click(within(root).getByRole("button", { name: "I saved the file" }));
     expect(root).toHaveTextContent(/You have the root: install it/);
-    await user.click(screen.getByRole("link", { name: "Edges" }));
-    await waitFor(() => expect(router.state.location.pathname).toBe("/edges"), T);
+    await user.click(screen.getByRole("link", { name: "UniFi Devices" }));
+    await waitFor(() => expect(router.state.location.pathname).toBe("/unifi-devices"), T);
     expect(screen.queryByRole("alertdialog")).toBeNull();
   });
 
@@ -419,8 +419,8 @@ describe("the new root, fetched and held when the change is made", () => {
     await act(async () => writes.shift()!(true));
     expect(await within(root).findByText("Copied.", undefined, T)).toBeInTheDocument();
     expect(root).toHaveTextContent(/You have the root: install it/);
-    await user.click(screen.getByRole("link", { name: "Edges" }));
-    await waitFor(() => expect(router.state.location.pathname).toBe("/edges"), T);
+    await user.click(screen.getByRole("link", { name: "UniFi Devices" }));
+    await waitFor(() => expect(router.state.location.pathname).toBe("/unifi-devices"), T);
   });
 
   it("a certificate this browser can't check is offered, and saving it still asks before leaving", async () => {
@@ -437,11 +437,11 @@ describe("the new root, fetched and held when the change is made", () => {
       await user.click(within(root).getByRole("button", { name: /Save the new root/ }));
       expect(root).toHaveTextContent("Leaving this page keeps asking: the certificate held isn't known to be the root core reported.");
       expect(within(root).queryByRole("button", { name: "I saved the file" })).toBeNull();
-      await user.click(screen.getByRole("link", { name: "Edges" }));
+      await user.click(screen.getByRole("link", { name: "UniFi Devices" }));
       const ask = await screen.findByRole("alertdialog", { name: "Leave without the new root?" }, T);
       expect(ask).toHaveTextContent("This page can't check the certificate it holds against that root: compare its fingerprint when you install it.");
       await user.click(within(ask).getByRole("button", { name: "Leave anyway" }));
-      await waitFor(() => expect(router.state.location.pathname).toBe("/edges"), T);
+      await waitFor(() => expect(router.state.location.pathname).toBe("/unifi-devices"), T);
     } finally {
       vi.unstubAllGlobals();
     }
@@ -459,8 +459,8 @@ describe("the new root, fetched and held when the change is made", () => {
     expect(within(done).queryByRole("button", { name: "I saved the file" })).toBeNull();
     expect(done).not.toHaveTextContent(/on this browser now/);
     expect(within(done).queryByRole("list", { name: "Ways back in after the change" })).toBeNull();
-    await user.click(screen.getByRole("link", { name: "Edges" }));
-    await waitFor(() => expect(router.state.location.pathname).toBe("/edges"), T);
+    await user.click(screen.getByRole("link", { name: "UniFi Devices" }));
+    await waitFor(() => expect(router.state.location.pathname).toBe("/unifi-devices"), T);
   });
 
   it("a root replaced by a change made elsewhere is fetched and held too", async () => {
@@ -557,7 +557,7 @@ describe("the page", () => {
     const { router } = renderApp("/lan-ca");
     const zones = await screen.findByLabelText("Zones", undefined, T);
     await user.type(zones, "lan.example{Enter}");
-    await user.click(screen.getByRole("link", { name: "Edges" }));
+    await user.click(screen.getByRole("link", { name: "UniFi Devices" }));
     const ask = await screen.findByRole("alertdialog", { name: "Discard your changes?" }, T);
     await user.click(within(ask).getByRole("button", { name: "Keep editing" }));
     await waitFor(() => expect(screen.queryByRole("alertdialog")).toBeNull(), T);
@@ -565,8 +565,8 @@ describe("the page", () => {
     expect(within(zones.parentElement!).getByText("lan.example")).toBeVisible();
     // Undone, nothing is asked.
     await user.click(screen.getByRole("button", { name: "Undo" }));
-    await user.click(screen.getByRole("link", { name: "Edges" }));
-    await waitFor(() => expect(router.state.location.pathname).toBe("/edges"), T);
+    await user.click(screen.getByRole("link", { name: "UniFi Devices" }));
+    await waitFor(() => expect(router.state.location.pathname).toBe("/unifi-devices"), T);
   });
 
   it("links the Identity tab's LAN CA to it", async () => {

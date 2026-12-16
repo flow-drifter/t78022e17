@@ -39,34 +39,37 @@ type Entry = {
   key: string; edge: string; name: string; icon: ReactNode; detail: ReactNode; profile?: string | null;
   fallback?: string; more?: string[]; source: ReactNode; warning?: ReactNode;
   /** It has no page to open, so neither its name nor its row opens one. */
-  noPage?: boolean;
+  noPage?: boolean; parent?: boolean; child?: boolean;
 };
 
-function GroupHeading({ edge, count, noun }: Readonly<{ edge: string; count: number; noun: string }>) {
+export function GroupHeading({ edge, count, noun, embedded }: Readonly<{ edge: string; count: number; noun: string; embedded?: boolean }>) {
   const status = useControllerStatus();
   const owner = status.data?.edges.find(e => e.edge === edge);
   const site = owner?.site;
   const pending = owner?.state === "pending";
   return <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
-    <RouterIcon className="size-4 text-muted-foreground" aria-hidden />
-    <SafeText className="font-semibold">{owner?.name || edge}</SafeText>
+    {!embedded && <>
+      <RouterIcon className="size-4 text-muted-foreground" aria-hidden />
+      <SafeText className="font-semibold">{owner?.name || edge}</SafeText>
+    </>}
     {site && site.freshness !== "fresh" && <span className="text-attention-foreground">Inventory {site.freshness}</span>}
     {owner?.state !== "active" && <span className="font-medium text-attention-foreground">
       {pending ? "Awaiting activation" : owner?.state ?? "Unverified"}
     </span>}
-    <span className="ml-auto text-caption text-muted-foreground">{count} {noun === "Group or tag" ? "mapping" : noun.toLowerCase()}{count === 1 ? "" : "s"}</span>
+    <span className={cn("text-caption text-muted-foreground", !embedded && "ml-auto")}>{count} {noun === "Group or tag" ? "mapping" : noun.toLowerCase()}{count === 1 ? "" : "s"}</span>
   </div>;
 }
 
-type Item = Pick<Entry, "key" | "edge" | "name" | "noPage"> & { render: () => Entry };
+type Item = Pick<Entry, "key" | "edge" | "name" | "noPage" | "parent"> & { render: () => Entry };
 
 function NameCell({ row, noPage, open }: Readonly<{ row: Entry; noPage?: boolean; open: (key: string) => void }>) {
-  return <div className="flex items-center gap-3">
+  return <div className={cn("flex items-center gap-3", row.child && "ms-4 sm:ms-8")}>
     <span className="flex size-7 shrink-0 items-center justify-center rounded-lg border bg-info-surface text-info-foreground sm:size-9 [&_svg]:size-4 sm:[&_svg]:size-5">{row.icon}</span>
     <div className="min-w-0">
       {noPage ? <SafeText className="font-semibold">{row.name}</SafeText> : <button type="button" className="text-left font-semibold underline underline-offset-2" onClick={(e) => { e.stopPropagation(); open(row.key); }}>
         <SafeText>{row.name}</SafeText>
       </button>}
+      {row.parent && <span className="ms-2 rounded bg-info-surface px-1.5 py-0.5 text-caption font-semibold text-info-foreground">Edge</span>}
       <div className="text-caption text-muted-foreground">{row.detail}</div>
     </div>
   </div>;
@@ -92,7 +95,7 @@ function assignmentColumns(noun: string, column: string, entry: (item: Entry | I
 
 /** Rows under a heading per edge. */
 function byEdge(noun: string) {
-  return { key: (item: Entry | Item) => item.edge, heading: (edge: string, rows: unknown[]) => <GroupHeading edge={edge} count={rows.length} noun={noun} /> };
+  return { parent: (item: Entry | Item) => !!item.parent, key: (item: Entry | Item) => item.edge, heading: (edge: string, rows: unknown[]) => <GroupHeading edge={edge} count={rows.length} noun={noun} /> };
 }
 
 /**
