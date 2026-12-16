@@ -1,0 +1,14 @@
+[Unit]
+Description=UniFi OS host integration files for Picket egress guard
+After=picket-unifi-guard.service sysinit.target
+RequiresMountsFor=/data/picket-unifi-guard
+Before=syslog-ng.service linkcheck.service mcagent.service unifi-core.service unifi.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/data/picket-unifi-guard/picket-unifi-guard --config /data/picket-unifi-guard/egress.json apply-files
+ExecReload=/data/picket-unifi-guard/picket-unifi-guard --config /data/picket-unifi-guard/egress.json apply-files
+
+[Install]
+WantedBy=multi-user.target

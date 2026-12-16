@@ -16,7 +16,10 @@ use crate::config::{
     DEFAULT_STATUS_FILE, GuardConfig, Mode, ProbeTarget, ResolvedUids, iface_pattern_matches,
     lookup_system_user,
 };
-use crate::csp::{CspPaths, NginxControl, SystemNginx, apply_console_csp_with, verify_console_csp_with};
+use crate::files::{
+    ApplyFilesOptions, ManagedFileControls, ManagedFilePaths, apply_managed_files_with,
+    verify_managed_files_with, with_system_controls,
+};
 use crate::iptables::{
     TableDump, active_backstop_snat_sources, active_backstop_snat_sources_from_dump, apply_rules,
     detect_local_gateway_ipv4s, verify_applied_rules_with_nat,
@@ -692,64 +695,74 @@ fn check_and_repair_backstop_snat(
     }
 }
 
-fn check_and_repair_console_csp_with(
+fn check_and_repair_managed_files_with(
     cfg: &GuardConfig,
     repair: bool,
-    paths: CspPaths<'_>,
-    nginx: &dyn NginxControl,
+    paths: ManagedFilePaths<'_>,
+    controls: &ManagedFileControls<'_>,
     rule_failures: &mut Vec<String>,
     repaired: &mut bool,
     repaired_issues: &mut Vec<String>,
 ) {
-    let csp_failures = verify_console_csp_with(&cfg.console_csp, paths, nginx);
-    if csp_failures.is_empty() {
+    let file_failures = verify_managed_files_with(cfg, paths, controls);
+    if file_failures.is_empty() {
         return;
     }
     if !repair {
-        rule_failures.extend(csp_failures);
+        rule_failures.extend(file_failures);
         return;
     }
 
     eprintln!(
-        "WARNING: detected {} console CSP drift issue(s); reconciling nginx drop-in...",
-        csp_failures.len()
+        "WARNING: detected {} managed UniFi OS integration file drift issue(s); reconciling...",
+        file_failures.len()
     );
-    for issue in &csp_failures {
+    for issue in &file_failures {
         eprintln!("  drift: {issue}");
     }
-    match apply_console_csp_with(&cfg.console_csp, paths, nginx, false, true) {
+    match apply_managed_files_with(
+        cfg,
+        paths,
+        controls,
+        ApplyFilesOptions {
+            dry_run: false,
+            reload: true,
+            http_only: false,
+        },
+    ) {
         Ok(_) => {
-            let after = verify_console_csp_with(&cfg.console_csp, paths, nginx);
+            let after = verify_managed_files_with(cfg, paths, controls);
             if after.is_empty() {
                 *repaired = true;
-                repaired_issues.extend(csp_failures);
+                repaired_issues.extend(file_failures);
             } else {
                 rule_failures.extend(after);
             }
         }
         Err(err) => {
-            rule_failures.push(format!("console CSP repair failed: {err:#}"));
+            rule_failures.push(format!("managed integration file repair failed: {err:#}"));
         }
     }
 }
 
-fn check_and_repair_console_csp(
+fn check_and_repair_managed_files(
     cfg: &GuardConfig,
     repair: bool,
     rule_failures: &mut Vec<String>,
     repaired: &mut bool,
     repaired_issues: &mut Vec<String>,
 ) {
-    let nginx = SystemNginx::default();
-    check_and_repair_console_csp_with(
-        cfg,
-        repair,
-        CspPaths::default(),
-        &nginx,
-        rule_failures,
-        repaired,
-        repaired_issues,
-    );
+    with_system_controls(|controls| {
+        check_and_repair_managed_files_with(
+            cfg,
+            repair,
+            ManagedFilePaths::default(),
+            controls,
+            rule_failures,
+            repaired,
+            repaired_issues,
+        );
+    });
 }
 
 fn collect_route_failures(cfg: &GuardConfig) -> (Vec<String>, bool) {
@@ -830,7 +843,7 @@ pub fn run_check(
         &mut repaired,
         &mut repaired_issues,
     );
-    check_and_repair_console_csp(
+    check_and_repair_managed_files(
         cfg,
         repair,
         &mut rule_failures,
@@ -996,7 +1009,10 @@ default via fe80::1 dev eth4 table 201 proto ra metric 1024
     }
 
     #[test]
-    fn check_and_repair_console_csp_detects_and_heals_drift() {
+    fn check_and_repair_managed_files_detects_and_heals_drift() {
+        use crate::csp::{CspPaths, NginxControl};
+        use crate::files::{SyslogNgControl, SystemdControl};
+
         struct MockNginx;
         impl NginxControl for MockNginx {
             fn is_running(&self) -> bool {
@@ -1013,54 +1029,105 @@ default via fe80::1 dev eth4 table 201 proto ra metric 1024
             }
         }
 
-        let tmp = tempfile::tempdir().unwrap();
-        let paths = CspPaths {
-            http_config_dir: tmp.path(),
-            vendor_http_dir: None,
-            network_images_dir: None,
-        };
-        let cfg = crate::config::parse_config_str("{}").unwrap();
-        let nginx = MockNginx;
+        struct MockSystemd;
+        impl SystemdControl for MockSystemd {
+            fn version(&self) -> Result<u32> {
+                Ok(257)
+            }
+            fn daemon_reload(&self) -> Result<()> {
+                Ok(())
+            }
+        }
 
-        // Without --repair: reports missing CSP config
+        struct MockSyslogNg;
+        impl SyslogNgControl for MockSyslogNg {
+            fn is_running(&self) -> bool {
+                true
+            }
+            fn test_config(&self) -> Result<()> {
+                Ok(())
+            }
+            fn reload(&self) -> Result<()> {
+                Ok(())
+            }
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let http_dir = tmp.path().join("unifi-core/config/http");
+        let overrides_dir = tmp.path().join("unifi-core/config/overrides");
+        let seed_path = tmp.path().join("unifi-core/uidb.json");
+        let mirror_path = tmp.path().join("guard/uidb.json");
+        let systemd_dir = tmp.path().join("run/systemd/system");
+        let syslog_dir = tmp.path().join("etc/syslog-ng/conf.d");
+        fs::create_dir_all(&http_dir).unwrap();
+        fs::create_dir_all(&systemd_dir).unwrap();
+        fs::create_dir_all(&syslog_dir).unwrap();
+        fs::write(&seed_path, r#"{"devices":[]}"#).unwrap();
+
+        let paths = ManagedFilePaths {
+            csp: CspPaths {
+                http_config_dir: &http_dir,
+                vendor_http_dir: None,
+                network_images_dir: None,
+            },
+            unifi_core_overrides_dir: &overrides_dir,
+            uidb_seed_path: &seed_path,
+            systemd_runtime_dir: &systemd_dir,
+            syslog_ng_conf_d: &syslog_dir,
+        };
+        let cfg = crate::config::parse_config_str(&format!(
+            r#"{{"uidb_loopback":{{"source_path":"{}"}}}}"#,
+            mirror_path.display()
+        ))
+        .unwrap();
+        let nginx = MockNginx;
+        let systemd = MockSystemd;
+        let syslog_ng = MockSyslogNg;
+        let controls = ManagedFileControls {
+            nginx: &nginx,
+            systemd: &systemd,
+            syslog_ng: &syslog_ng,
+        };
+
+        // Without --repair: reports missing integration files
         let mut failures = Vec::new();
         let mut repaired = false;
         let mut repaired_issues = Vec::new();
-        check_and_repair_console_csp_with(
+        check_and_repair_managed_files_with(
             &cfg,
             false,
             paths,
-            &nginx,
+            &controls,
             &mut failures,
             &mut repaired,
             &mut repaired_issues,
         );
-        assert_eq!(failures.len(), 1);
+        assert_eq!(failures.len(), 7);
         assert!(!repaired);
 
-        // With --repair: restores config and records drift in repaired_issues
+        // With --repair: restores all integration files and records drift in repaired_issues
         failures.clear();
-        check_and_repair_console_csp_with(
+        check_and_repair_managed_files_with(
             &cfg,
             true,
             paths,
-            &nginx,
+            &controls,
             &mut failures,
             &mut repaired,
             &mut repaired_issues,
         );
         assert!(failures.is_empty(), "unexpected failures: {failures:?}");
         assert!(repaired);
-        assert_eq!(repaired_issues.len(), 1);
+        assert_eq!(repaired_issues.len(), 7);
 
         // Subsequent check passes cleanly with zero repair
         repaired = false;
         repaired_issues.clear();
-        check_and_repair_console_csp_with(
+        check_and_repair_managed_files_with(
             &cfg,
             true,
             paths,
-            &nginx,
+            &controls,
             &mut failures,
             &mut repaired,
             &mut repaired_issues,

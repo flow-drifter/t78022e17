@@ -63,31 +63,62 @@ UniFi's `Gateway IPs` group in sync on DHCP WAN IP or VLAN changes without polli
      and operators must update that list and re-run `provision-unifi`).
    - Layer 2 is **IPv4-only**; IPv6 enforcement relies on Layer 1 (`ip6tables *raw OUTPUT`).
 
-3. **Local Console CSP (`console_csp`) — Blocking non-local browser requests from the UniFi UI:**
-   - Even when gateway egress is blocked, opening the local UniFi console in a browser still makes
-     client-side requests to Ubiquiti/third-party hosts such as `images.svc.ui.com`, `static.ui.com`,
-     `fonts.googleapis.com`, `api.maptiler.com`, and `statsigapi.net`. Both UniFi OS and UniFi
-     Network already bundle local fallback device icons and switch to them automatically on error.
-   - `picket-unifi-guard` writes a standalone nginx snippet into UniFi OS's existing wildcard include
-     at `/data/unifi-core/config/http/shared-runnable-picket-csp.conf` using
+3. **Add-Only UniFi OS Integration Files (`picket-unifi-guard-files.service`, `apply-files` / `remove-files`):**
+   - Managed by a dedicated sibling oneshot unit (`picket-unifi-guard-files.service`, ordered
+     `After=picket-unifi-guard.service sysinit.target` and
+     `Before=syslog-ng.service linkcheck.service mcagent.service unifi-core.service unifi.service`)
+     so firewall enforcement in `picket-unifi-guard.service` stays isolated from UniFi OS service
+     names and host files. Every integration file is strictly add-only—no Ubiquiti-owned file is
+     ever modified.
+   - **Local Console CSP (`console_csp`):** writes a standalone nginx snippet at
+     `/data/unifi-core/config/http/shared-runnable-picket-csp.conf` using
      `add_header_inherit merge;` (requires `nginx >= 1.29.3`, shipped with UniFi OS 6.x) plus a
-     strict `'self'` `Content-Security-Policy` header—without modifying any Ubiquiti-owned file.
-   - When `/usr/lib/unifi/webapps/ROOT/app-unifi/react/images/uidb` is present, the snippet also
-     adds `try_files` fallbacks for UniFi Network's bundled device icons: it checks the exact
-     requested size first (so any future UniFi update that ships `_192.png` / `_512.png` or new
-     icon hashes is served directly) and falls back to the bundled `_96.png` / `_64.png` assets
-     when missing, also covering the dashboard/roaming `/network/<site>/undefined/...` fallback bug.
-   - Because `unifi-core.service`'s `hooks/pre-start` wipes `/data/unifi-core/config/http/*` on
-     every start/reboot, `install` adds `/etc/systemd/system/unifi-core.service.d/picket-unifi-guard-csp.conf`
-     with `ExecStartPre=+-... apply-console-csp --no-reload` so the snippet is recreated immediately
-     after the wipe and picked up on `unifi-core`'s first `nginx -s reload`. The `+-` prefix ensures
-     a config error never prevents `unifi-core.service` from booting.
-   - `apply` (and `systemctl reload picket-unifi-guard.service`) reconciles the snippet live when
-     nginx is running (testing with `nginx -t` and rolling back automatically on failure), and
-     `check --repair` detects and restores missing or drifted snippets. Set
-     `"console_csp": { "report_only": true }` to audit blocks in browser DevTools first, or
-     `"console_csp": { "enabled": false }` to disable (e.g. if you need MapTiler maps or run an
-     older UniFi OS release with `nginx < 1.29.3`).
+     strict `'self'` `Content-Security-Policy` header so opening the local console does not make
+     browser requests to Ubiquiti/third-party hosts (`images.svc.ui.com`, `static.ui.com`,
+     `fonts.googleapis.com`, `api.maptiler.com`, `statsigapi.net`). When
+     `/usr/lib/unifi/webapps/ROOT/app-unifi/react/images/uidb` is present, it also adds `try_files`
+     fallbacks for bundled UniFi Network device icons (checking the exact requested size first,
+     then falling back to `_96.png` / `_64.png`, and covering the `/network/<site>/undefined/...`
+     fallback bug). Set `"console_csp": { "report_only": true }` to audit blocks in DevTools first,
+     or `"console_csp": { "enabled": false }` to disable.
+   - **UniFi Core Loopback UI DB (`uidb_loopback`):** when gateway egress is blocked, `unifi-core`
+     retries `https://static.ui.com/fingerprint/ui/public.json` roughly every 10.5 seconds because
+     its error handler resets the 1-hour throttle window. `uidb_loopback` serves a local mirror
+     (`source_path`, default `/data/picket-unifi-guard/uidb.json`, seeded automatically from
+     `/data/unifi-core/uidb.json` if absent) on `http://127.0.0.1:<listen_port>/public.json`
+     (default `11440`) via `/data/unifi-core/config/http/site-picket-uidb.conf` (`etag on;`,
+     `access_log off;`) and points `unifi-core` at it via
+     `/data/unifi-core/config/overrides/production.yaml` (loaded natively through stock
+     `NODE_CONFIG_DIR`). Because `unifi-core` writes its own `/data/unifi-core/uidb.json` rather
+     than the served mirror, subsequent hourly checks return `304 Not Modified` with zero disk
+     writes, while external update jobs can atomically refresh `source_path`. Unmanaged
+     `production.yaml` files without the `# Managed by picket-unifi-guard;` header are never
+     overwritten or deleted.
+   - **UniFi Core `pre-start` recovery:** because `unifi-core.service`'s `hooks/pre-start` wipes
+     `/data/unifi-core/config/http/*` on every start/reboot, `install` adds
+     `/etc/systemd/system/unifi-core.service.d/picket-unifi-guard-files.conf` with
+     `ExecStartPre=+-... apply-files --http-only --no-reload` so both nginx snippets
+     (`shared-runnable-picket-csp.conf` and `site-picket-uidb.conf`) are recreated immediately
+     after the wipe and picked up on `unifi-core`'s first `nginx -s reload`. The `+-` prefix
+     ensures a config error never prevents `unifi-core.service` from booting.
+   - **Blocked-egress log-loop filters (`log_filters`):**
+     - `log_filters.systemd`: when `systemd >= 253` and `/run/systemd/system` exist, installs
+       runtime `LogFilterPatterns=` drop-ins at
+       `/run/systemd/system/{mcagent,linkcheck}.service.d/picket-unifi-guard-logfilter.conf` and
+       runs `systemctl daemon-reload`, suppressing the repetitive blocked-egress WAN GeoInfo lines
+       from `mcagent.service` and loopback DNS refusal lines from `linkcheck.service` at journald
+       ingestion (before both journal writes and syslog fan-out).
+     - `log_filters.syslog_ng`: when `/etc/syslog-ng/conf.d` exists, installs
+       `/etc/syslog-ng/conf.d/00-picket-unifi-guard-filter.conf` (`flags(final)`), validated via
+       `syslog-ng --syntax-only` with automatic rollback on failure, dropping the repetitive `/dpi`
+       cgroup ML lookup failure lines (`dpi-flow-stats` / `ubios-udapi-server`) before fan-out to
+       `messages`, `daemon.log`, and `error`.
+   - `apply-files` (and `systemctl reload picket-unifi-guard-files.service`) reconciles all
+     managed integration files live (testing nginx and syslog-ng configs with automatic rollback on
+     failure), and `check --repair` detects and restores missing or drifted files. Existing running
+     `unifi-core`, `mcagent`, and `linkcheck` processes are not restarted automatically during
+     `apply-files`; restart them (or reboot) once to pick up new `production.yaml` overrides or
+     systemd `LogFilterPatterns=` drop-ins.
 
 4. **Health Status Drop-in (Optional Picket Ops Alerts):**
    - Each `check` run atomically writes `/run/picket-health/picket-unifi-guard.json` (`0644`),
@@ -157,13 +188,13 @@ Copy the built `picket-unifi-guard` binary to the gateway and run:
 
 This installs `/data/picket-unifi-guard/picket-unifi-guard`, creates
 `/data/picket-unifi-guard/egress.json` (preserving any existing file), writes systemd units and the
-`unifi-core.service.d/picket-unifi-guard-csp.conf` drop-in into `/etc/systemd/system/`, enables
-`picket-unifi-guard.service`, `picket-unifi-guard-check.timer`, and
-`picket-unifi-guard-watch.service`, and runs `systemctl try-restart picket-unifi-guard-watch.service`.
+`unifi-core.service.d/picket-unifi-guard-files.conf` drop-in into `/etc/systemd/system/`, enables
+`picket-unifi-guard.service`, `picket-unifi-guard-files.service`, `picket-unifi-guard-check.timer`,
+and `picket-unifi-guard-watch.service`, and runs `systemctl try-restart picket-unifi-guard-watch.service`.
 On a fresh install before provisioning, `try-restart` leaves `watch` stopped; when re-running
 `install` to upgrade an already-active gateway, it refreshes `watch` onto the new binary immediately
-(which performs a startup reconcile against the controller). The oneshot guard service, check timer,
-and `unifi-core.service` are not restarted automatically during `install`.
+(which performs a startup reconcile against the controller). The oneshot guard and files services,
+check timer, and `unifi-core.service` are not restarted automatically during `install`.
 
 1. Store a local UniFi admin API key (only needed for `provision-unifi`):
 
@@ -203,7 +234,7 @@ and `unifi-core.service` are not restarted automatically during `install`.
 
    ```sh
    /data/picket-unifi-guard/picket-unifi-guard provision-unifi --prep-only
-   systemctl start picket-unifi-guard.service
+   systemctl start picket-unifi-guard.service picket-unifi-guard-files.service
    /data/picket-unifi-guard/picket-unifi-guard provision-unifi --dry-run
    /data/picket-unifi-guard/picket-unifi-guard provision-unifi
    systemctl start picket-unifi-guard-check.timer picket-unifi-guard-watch.service
@@ -219,7 +250,7 @@ and `unifi-core.service` are not restarted automatically during `install`.
 5. Reload atomically after editing `/data/picket-unifi-guard/egress.json`:
 
    ```sh
-   systemctl reload picket-unifi-guard.service
+   systemctl reload picket-unifi-guard.service picket-unifi-guard-files.service
    ```
 
    If disabling `backstop.enabled`, run `provision-unifi` first to delete the UniFi SNAT rules, then
@@ -228,10 +259,12 @@ and `unifi-core.service` are not restarted automatically during `install`.
 
 ## Rollback / Removal
 
-Use `uninstall` (not plain `remove`) to disable the periodic timer, remove the
-`unifi-core.service.d/picket-unifi-guard-csp.conf` drop-in and nginx CSP snippet, and stop any
-in-flight `check --repair` run; plain `remove` only clears active iptables chains and the current
-nginx CSP snippet until the next 10-minute timer tick or `unifi-core` restart re-applies them. Stop
+Use `uninstall` (not plain `remove`) to disable the periodic timer and files service, remove the
+`unifi-core.service.d/picket-unifi-guard-files.conf` drop-in and all managed UniFi OS integration
+files, and stop any in-flight `check --repair` run; plain `remove` only clears active iptables
+chains and currently installed integration files until the next 10-minute timer tick or `unifi-core`
+restart re-applies them (use `remove-files` to clear only the integration files without touching the
+firewall; `/data/picket-unifi-guard/uidb.json` is preserved under the guard data directory). Stop
 the check timer first so it cannot re-provision Layer 2 SNAT between `unprovision-unifi` and
 `uninstall`:
 

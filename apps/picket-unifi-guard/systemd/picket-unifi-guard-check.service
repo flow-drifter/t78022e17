@@ -1,6 +1,6 @@
 [Unit]
 Description=UniFi gateway egress guard leak self-test and repair
-After=picket-unifi-guard.service network-online.target
+After=picket-unifi-guard.service picket-unifi-guard-files.service network-online.target
 RequiresMountsFor=/data/picket-unifi-guard
 
 [Service]

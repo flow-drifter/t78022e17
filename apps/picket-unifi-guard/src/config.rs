@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::net::{IpAddr, Ipv4Addr};
-use std::path::Path;
+use std::path::{Component, Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 use ipnet::{IpNet, Ipv4Net, Ipv6Net};
@@ -15,11 +15,16 @@ pub const DEFAULT_CONFIG_PATH: &str = "/data/picket-unifi-guard/egress.json";
 pub const DEFAULT_API_KEY_FILE: &str = "/data/picket-unifi-guard/unifi-api-key";
 pub const DEFAULT_STATUS_FILE: &str = "/run/picket-health/picket-unifi-guard.json";
 pub const DEFAULT_SYSTEMD_DIR: &str = "/etc/systemd/system";
+pub const DEFAULT_UIDB_LOOPBACK_PORT: u16 = 11440;
+pub const DEFAULT_UIDB_SOURCE_PATH: &str = "/data/picket-unifi-guard/uidb.json";
+pub const DEFAULT_UNIFI_UIDB_SEED_PATH: &str = "/data/unifi-core/uidb.json";
 pub const DEFAULT_BLACKHOLE_IPV4: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 1);
 pub const MAX_USERSPACE_UID: u32 = 4_294_967_294;
 pub const MAX_UNIFI_NAME_LEN: usize = 32;
 pub const MAX_UNIFI_RULE_PREFIX_LEN: usize = 16;
 const MAX_CONSOLE_CSP_LEN: usize = 2048;
+const MAX_UIDB_SOURCE_PATH_LEN: usize = 512;
+const MIN_UNPRIVILEGED_PORT: u16 = 1024;
 const PASSWD_MAX_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_UNIFI_NTP_SERVERS: usize = 4;
 
@@ -125,6 +130,19 @@ pub struct ConsoleCspConfig {
     pub policy: String,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UidbLoopbackConfig {
+    pub enabled: bool,
+    pub listen_port: u16,
+    pub source_path: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LogFiltersConfig {
+    pub systemd: bool,
+    pub syslog_ng: bool,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct CheckConfig {
     pub probe_user: String,
@@ -142,6 +160,8 @@ pub struct GuardConfig {
     pub unifi: UnifiConfig,
     pub backstop: BackstopConfig,
     pub console_csp: ConsoleCspConfig,
+    pub uidb_loopback: UidbLoopbackConfig,
+    pub log_filters: LogFiltersConfig,
     pub check: CheckConfig,
 }
 
@@ -214,6 +234,10 @@ struct RawConfig {
     #[serde(default)]
     console_csp: RawConsoleCspConfig,
     #[serde(default)]
+    uidb_loopback: RawUidbLoopbackConfig,
+    #[serde(default)]
+    log_filters: RawLogFiltersConfig,
+    #[serde(default)]
     check: RawCheckConfig,
 }
 
@@ -273,6 +297,21 @@ struct RawConsoleCspConfig {
     enabled: Option<bool>,
     report_only: Option<bool>,
     policy: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawUidbLoopbackConfig {
+    enabled: Option<bool>,
+    listen_port: Option<u16>,
+    source_path: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawLogFiltersConfig {
+    systemd: Option<bool>,
+    syslog_ng: Option<bool>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -766,6 +805,75 @@ fn parse_console_csp_config(raw: RawConsoleCspConfig) -> Result<ConsoleCspConfig
     })
 }
 
+fn validate_uidb_source_path(raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > MAX_UIDB_SOURCE_PATH_LEN {
+        bail!("uidb_loopback.source_path must be 1..={MAX_UIDB_SOURCE_PATH_LEN} bytes");
+    }
+    if trimmed.ends_with('/') {
+        bail!("uidb_loopback.source_path must be a file path, not a directory: {trimmed:?}");
+    }
+    if !trimmed
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'.' | b'_' | b'-' | b'+'))
+    {
+        bail!(
+            "uidb_loopback.source_path contains disallowed characters (only ASCII letters, digits, '/', '.', '_', '-', '+' are permitted): {trimmed:?}"
+        );
+    }
+    let path = Path::new(trimmed);
+    if !path.is_absolute() {
+        bail!("uidb_loopback.source_path must be an absolute path: {trimmed:?}");
+    }
+    let mut normalized = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                bail!("uidb_loopback.source_path must not contain '..': {trimmed:?}");
+            }
+            other => normalized.push(other),
+        }
+    }
+    if normalized == Path::new(DEFAULT_UNIFI_UIDB_SEED_PATH) {
+        bail!(
+            "uidb_loopback.source_path must not point to {DEFAULT_UNIFI_UIDB_SEED_PATH} \
+             (unifi-core rewrites that file on fetch, defeating 304 caching)"
+        );
+    }
+    let normalized_str = normalized
+        .to_str()
+        .with_context(|| format!("invalid uidb_loopback.source_path: {trimmed:?}"))?;
+    if !normalized_str.ends_with(".json") {
+        bail!("uidb_loopback.source_path must end with '.json': {trimmed:?}");
+    }
+    Ok(normalized_str.to_string())
+}
+
+fn parse_uidb_loopback_config(raw: RawUidbLoopbackConfig) -> Result<UidbLoopbackConfig> {
+    let enabled = raw.enabled.unwrap_or(true);
+    let listen_port = raw.listen_port.unwrap_or(DEFAULT_UIDB_LOOPBACK_PORT);
+    if listen_port < MIN_UNPRIVILEGED_PORT {
+        bail!("uidb_loopback.listen_port must be {MIN_UNPRIVILEGED_PORT}..=65535, got {listen_port}");
+    }
+    let source_path = match raw.source_path {
+        Some(text) => validate_uidb_source_path(&text)?,
+        None => DEFAULT_UIDB_SOURCE_PATH.to_string(),
+    };
+    Ok(UidbLoopbackConfig {
+        enabled,
+        listen_port,
+        source_path,
+    })
+}
+
+fn parse_log_filters_config(raw: RawLogFiltersConfig) -> LogFiltersConfig {
+    LogFiltersConfig {
+        systemd: raw.systemd.unwrap_or(true),
+        syslog_ng: raw.syslog_ng.unwrap_or(true),
+    }
+}
+
 fn parse_check_config(raw: RawCheckConfig) -> Result<CheckConfig> {
     let probe_user = raw.probe_user.unwrap_or_else(|| "nobody".to_string());
     if probe_user.is_empty() {
@@ -815,6 +923,8 @@ pub fn parse_config_str(json_text: &str) -> Result<GuardConfig> {
     let unifi = parse_unifi_config(raw.unifi)?;
     let backstop = parse_backstop_config(raw.backstop, unifi.ntp_servers.len())?;
     let console_csp = parse_console_csp_config(raw.console_csp)?;
+    let uidb_loopback = parse_uidb_loopback_config(raw.uidb_loopback)?;
+    let log_filters = parse_log_filters_config(raw.log_filters);
     let check = parse_check_config(raw.check)?;
     Ok(GuardConfig {
         mode,
@@ -824,6 +934,8 @@ pub fn parse_config_str(json_text: &str) -> Result<GuardConfig> {
         unifi,
         backstop,
         console_csp,
+        uidb_loopback,
+        log_filters,
         check,
     })
 }
@@ -952,6 +1064,11 @@ mod tests {
         assert!(cfg.console_csp.enabled);
         assert!(!cfg.console_csp.report_only);
         assert_eq!(cfg.console_csp.policy, DEFAULT_CONSOLE_CSP);
+        assert!(cfg.uidb_loopback.enabled);
+        assert_eq!(cfg.uidb_loopback.listen_port, DEFAULT_UIDB_LOOPBACK_PORT);
+        assert_eq!(cfg.uidb_loopback.source_path, DEFAULT_UIDB_SOURCE_PATH);
+        assert!(cfg.log_filters.systemd);
+        assert!(cfg.log_filters.syslog_ng);
     }
 
     #[test]
@@ -1042,6 +1159,29 @@ mod tests {
         );
         assert!(parse_config_str(r#"{"console_csp":{"policy":"default-src $http_host"}}"#).is_err());
         assert!(parse_config_str(r#"{"console_csp":{"policy":"default-src 'self' }"}}"#).is_err());
+        assert!(parse_config_str(r#"{"uidb_loopback":{"enabled":false}}"#).is_ok());
+        assert!(parse_config_str(r#"{"uidb_loopback":{"listen_port":11440}}"#).is_ok());
+        assert!(parse_config_str(r#"{"uidb_loopback":{"listen_port":1024}}"#).is_ok());
+        assert!(parse_config_str(r#"{"uidb_loopback":{"listen_port":0}}"#).is_err());
+        assert!(parse_config_str(r#"{"uidb_loopback":{"listen_port":80}}"#).is_err());
+        assert!(parse_config_str(r#"{"uidb_loopback":{"listen_port":1023}}"#).is_err());
+        assert!(
+            parse_config_str(r#"{"uidb_loopback":{"source_path":"/data/custom/uidb-mirror.json"}}"#).is_ok()
+        );
+        assert!(parse_config_str(r#"{"uidb_loopback":{"source_path":"relative/uidb.json"}}"#).is_err());
+        assert!(parse_config_str(r#"{"uidb_loopback":{"source_path":"/data/../etc/passwd"}}"#).is_err());
+        assert!(parse_config_str(r#"{"uidb_loopback":{"source_path":"/data/dir/"}}"#).is_err());
+        assert!(
+            parse_config_str(r#"{"uidb_loopback":{"source_path":"/data/uidb.json; return 200;"}}"#).is_err()
+        );
+        assert!(
+            parse_config_str(r#"{"uidb_loopback":{"source_path":"/data/unifi-core/uidb.json"}}"#).is_err()
+        );
+        assert!(
+            parse_config_str(r#"{"uidb_loopback":{"source_path":"/data/unifi-core//./uidb.json"}}"#).is_err()
+        );
+        assert!(parse_config_str(r#"{"uidb_loopback":{"source_path":"/etc/shadow"}}"#).is_err());
+        assert!(parse_config_str(r#"{"log_filters":{"systemd":false,"syslog_ng":false}}"#).is_ok());
         assert!(parse_config_str(r#"{"unknown_field":1}"#).is_err());
     }
 

@@ -31,6 +31,15 @@
     "enabled": true,
     "report_only": false
   },
+  "uidb_loopback": {
+    "enabled": true,
+    "listen_port": 11440,
+    "source_path": "/data/picket-unifi-guard/uidb.json"
+  },
+  "log_filters": {
+    "systemd": true,
+    "syslog_ng": true
+  },
   "check": {
     "probe_user": "nobody",
     "probe_targets": ["1.1.1.1:443", "8.8.8.8:443"],
