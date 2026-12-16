@@ -2102,11 +2102,16 @@ async fn network_policies_are_listed_changed_and_followed() {
     .await;
     stored_heartbeat(&c, &e2, &mut ws2, report(&g, "192.168.1.9:53", "redirect")).await;
     assert!(nat_requests(&e2).await.0[0]["target"].is_null());
+    // A new target doesn't wait for the interval between stored heartbeats: the redirect has to
+    // follow it, and DNS fails until then.
+    let hub = &c.state.edges.hub;
+    hub.set_heartbeat_interval(Duration::from_secs(600));
     send(&mut ws2, report(&g, "192.168.1.1:5353", "redirect")).await;
     until("the proven target", || async {
         nat_requests(&e2).await.0[0]["target"] == "192.168.1.1:5353"
     })
     .await;
+    hub.set_heartbeat_interval(Duration::ZERO);
     let rows = policies(&c, &format!("?edge={id2}")).await;
     let lan2 = row(&rows, &id2, "lan");
     assert_eq!(lan2["status"]["families"][0]["dns"], "redirect", "{lan2}");

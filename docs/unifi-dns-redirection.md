@@ -135,13 +135,9 @@ same id.
 - **Port in use.** An edge that can't open its DNS port raises the critical alert
   `edge_listener_failed`, naming the port. It keeps trying, and its networks get no DNS until it
   succeeds or the port is changed.
-- **Port change.** The edge
-  requires a DNS answer over both UDP and TCP at each target address and port. It keeps the old listeners until a fresh
-  interface read, successful probes and helper checks prove that every
-  redirected family on every network reaches its current listener. Proof
-  for one family cannot release a port still used by the other. Held ports
-  and listeners are saved in `state.json` and bound again on restart.
-  The edge repeats verification after restart.
+- **Port change.** The edge closes the old port when it opens the new one. Once the new port answers
+  over both UDP and TCP at each network's gateway address, the edge reports it and Picket moves
+  the rules. DNS on redirected networks fails until UniFi has applied them, normally a few seconds.
 - **Outage.** Core keeps the last target of an edge that stops reporting, so the redirect stays
   and DNS on that network fails closed. A helper that is unavailable makes coverage
   `unavailable`, never a proof.
@@ -155,9 +151,6 @@ same id.
   the read) until the edge reads the removal back. Removing the edge's controller leaves its
   rules for a person to remove in UniFi and dismiss; an edge can't be deleted while it has a
   controller.
-  Core tells the serving edge to retain old DNS listeners while a removed
-  network or address family still has a recorded redirect. Cleanup on one
-  network can therefore delay closing old listeners on the same edge.
 - **A new controller generation.** The edge proves each listed rule again. One
   not found under the new generation is `unproven`: it may still be on the controller the old
   generation reached. One whose marker was removed is `released`, an administrator's rule from
