@@ -6,7 +6,6 @@ import userEvent from "@testing-library/user-event";
 import fixtures from "@/test/fixtures/core.json";
 import { mockApi, type Call, type Route } from "@/test/mock-api";
 import { renderApp } from "@/test/render";
-import { W5 } from "@/test/core-w5";
 
 const T = { timeout: 8000 };
 type Rec = Record<string, unknown>;
@@ -142,14 +141,5 @@ describe("a device", () => {
     expect(screen.getByText(/2\.0 d ago/)).toBeInTheDocument();
     expect(screen.queryByText("Not in the retained query log")).toBeNull();
     expect(gets(calls, "/devices")).toHaveLength(0);
-  });
-
-  it("lists its temporary allows with their state, without repeating whose they are", async () => {
-    core([{ method: "GET", path: "/query-summary", body: W5["/query-summary?device=tablet (revoked)"] }]);
-    renderApp("/devices/c-tablet");
-    const own = await screen.findByRole("list", { name: "Temporary allows" }, T);
-    const item = within(own).getByText("ads.example").closest("li")!;
-    expect(within(item).getByText("Revoked", { selector: "[data-slot=badge]" })).toBeInTheDocument();
-    expect(item).not.toHaveTextContent("for tablet");
   });
 });

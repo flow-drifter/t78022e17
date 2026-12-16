@@ -3,12 +3,10 @@ import { Link, useNavigate, useSearch } from "@tanstack/react-router";
 import { useQuery } from "@tanstack/react-query";
 import { QueryView } from "@/components/patterns/states";
 import { Mono, SafeText } from "@/components/patterns/text";
-import { TimeAgo } from "@/components/patterns/time";
 import { DECISION_COLOR, TimeSeriesChart } from "@/components/charts/time-series";
 import { useInvestigation } from "@/components/patterns/investigation";
 import { Explain, Figure, Panel } from "@/components/patterns/page";
 import { TimeRangeBar } from "@/components/patterns/time-range";
-import { Badge } from "@/components/ui/badge";
 import { qk } from "@/api/queries";
 import { client, unwrap } from "@/api/http";
 import type { Window } from "@/api/types";
@@ -17,7 +15,6 @@ import { DECISION, label } from "@/lib/terms";
 import { escapeControl } from "@/lib/text";
 import { toUrlInstant, type Resolved, type Zone } from "@/lib/time-range";
 import type { QueriesSearch } from "@/features/queries/search";
-import { AllowStateBadge } from "@/features/temporary-allows/allow-state";
 
 /** `GET query-summary`: what a device asked its edge for. */
 function useQuerySummary(device: string, edge: string, window: Window, refetchInterval: number | false) {
@@ -98,42 +95,6 @@ function Summary({
         <TopNames title="Most blocked names" items={summary.top_blocked} search={{ ...search, decision: "block" }} />
       </div>
       {children}
-      <Panel
-        title="Temporary allows"
-        description={
-          <>
-            Those in force at some time in this range, newest first (the newest 50). States are as of the edge&apos;s last report: an allow whose
-            revoke the edge has not confirmed yet still shows Active here (a client&apos;s Overview shows it as Revoke requested, and can revoke one).
-          </>
-        }
-      >
-        {summary.temporary_allows.length === 0 ? (
-          <p className="text-small text-muted-foreground">None.</p>
-        ) : (
-          <ul className="space-y-1 text-body" aria-label="Temporary allows">
-            {summary.temporary_allows.map((a) => (
-              <li key={`${a.edge}/${a.allow_id}`} className="flex flex-wrap items-center gap-2">
-                <SafeText mono>{a.target}</SafeText> <Badge variant="outline">{escapeControl(a.kind)}</Badge> <AllowStateBadge allow={a} />
-                <span className="text-muted-foreground">
-                  {a.ended_at ? (
-                    <>
-                      ended <TimeAgo value={a.ended_at} />
-                    </>
-                  ) : a.state === "revoked" && a.revoke_acked_at ? (
-                    <>
-                      confirmed <TimeAgo value={a.revoke_acked_at} />
-                    </>
-                  ) : (
-                    <>
-                      until <TimeAgo value={a.expires_at} />
-                    </>
-                  )}
-                </span>
-              </li>
-            ))}
-          </ul>
-        )}
-      </Panel>
     </div>
   );
 }
