@@ -12,8 +12,6 @@ const PAGES: [string, string | RegExp][] = [
   ["/alerts", "Alerts"],
   ["/edges", "Edges"],
   ["/edges/e-cacc845b", /gw <img/],
-  ["/devices", "Devices"],
-  ["/profiles/default/devices", /Devices of profile/],
   ["/devices/c-02", "c-02"],
   ["/profiles", "Profiles"],
   ["/new/profile", "New profile"],

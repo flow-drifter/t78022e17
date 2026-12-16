@@ -1,12 +1,11 @@
-// Devices: the seen devices, a device's one page (its access and a query preview, and its activity:
-// what its records say it asked for and got), and a profile's devices. Against core's captured answers (test/core-w5.ts).
+// A device's one page: its access and a query preview, and its activity (what its records say it
+// asked for and got). Against core's captured answers (test/core-w5.ts).
 import { describe, expect, it } from "vitest";
 import { act, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import fixtures from "@/test/fixtures/core.json";
 import { mockApi, type Call, type Route } from "@/test/mock-api";
 import { renderApp } from "@/test/render";
-import { W5 } from "@/test/core-w5";
 
 const T = { timeout: 8000 };
 type Rec = Record<string, unknown>;
@@ -33,31 +32,12 @@ function core(extra: Route[] = [], clients = CLIENTS) {
   ]);
 }
 
-describe("seen devices", () => {
-  it("lists each device with its MACs and addresses, and opens its page", async () => {
-    const seen = W5["/devices"] as { items: Rec[] };
-    const unlisted = { ...seen.items[0]!, key: "02:00:00:00:00:77", id: null, mac: "02:00:00:00:00:77", macs: ["02:00:00:00:00:77"], addresses: ["192.0.2.77"] };
-    core([{ method: "GET", path: "/devices", body: { ...seen, items: [...seen.items, unlisted] } }]);
-    renderApp("/devices");
-    const table = await screen.findByRole("table", { name: "Seen devices" }, T);
-    // A source with no MAC has no page: its name opens the queries from its address.
-    const address = within(table).getByRole("link", { name: "192.0.2.11" });
-    expect(address).toHaveAttribute("href", "/queries?source=192.0.2.11");
-    // One whose MAC no controller lists has none either.
-    expect(within(table).getByRole("link", { name: "02:00:00:00:00:77" })).toHaveAttribute("href", "/queries?source=192.0.2.77");
-    const link = within(table).getByRole("link", { name: "02:aa:bb:cc:dd:02" });
-    expect(link).toHaveAttribute("href", "/devices/c-02");
-    await userEvent.setup().click(link);
-    expect(await screen.findByRole("heading", { level: 1, name: "02:aa:bb:cc:dd:02" }, T)).toBeInTheDocument();
-  });
-});
-
 describe("a device", () => {
   it("opens at its one page from a record's link, on its activity, keeping the range", async () => {
     const { calls } = core();
     const { router } = renderApp("/devices/c-02?range=6h");
-    const panel = (await screen.findByRole("heading", { name: "What its queries got" }, T)).closest("section") as HTMLElement;
-    await waitFor(() => expect(panel).toHaveTextContent(/p1: \d+ quer(y|ies), last .* through plain-53\. How: network profile\./), T);
+    const panel = (await screen.findByRole("heading", { name: "Profiles used" }, T)).closest("section") as HTMLElement;
+    await waitFor(() => expect(panel).toHaveTextContent(/Kids ?Network profile ?\d+ quer(y|ies) through plain-53, last /), T);
     expect(router.state.location.pathname).toBe(`/client-devices/${EDGE}/c-02`);
     expect(router.state.location.search).toMatchObject({ range: "6h", tab: "activity" });
     expect(screen.getByRole("tab", { name: "Activity" })).toHaveAttribute("aria-selected", "true");
@@ -68,7 +48,7 @@ describe("a device", () => {
     await userEvent.setup().click(screen.getByRole("tab", { name: "Overview" }));
     const details = (await screen.findByRole("heading", { name: "Device details" }, T)).closest("section") as HTMLElement;
     expect(details).toHaveTextContent("02:aa:bb:cc:dd:02");
-    expect(screen.queryByRole("heading", { name: "What its queries got" })).toBeNull();
+    expect(screen.queryByRole("heading", { name: "Profiles used" })).toBeNull();
   });
 
   it("opens a UniFi device in the list that has it", async () => {
@@ -92,7 +72,7 @@ describe("a device", () => {
     renderApp(`/client-devices/${EDGE}/c-tablet`);
     const alias = await screen.findByLabelText("Client alias", undefined, T);
     await user.click(screen.getByRole("tab", { name: "Activity" }));
-    await screen.findByRole("heading", { name: "What its queries got" }, T);
+    await screen.findByRole("heading", { name: "Profiles used" }, T);
     expect(alias).toBeInTheDocument();
     expect(alias).not.toBeVisible();
     await user.click(screen.getByRole("tab", { name: "Overview" }));
@@ -144,8 +124,9 @@ describe("a device", () => {
     core([{ method: "GET", path: "/devices", body: { items: [{ key: mac, id: "c-quiet", mac, macs: [mac], addresses: [], ptr: null, dhcp_name: null, edge: null, last_seen: null, queries: 0, blocked: 0 }], total: 1, complete: true, next_cursor: null } }], [client("c-quiet", mac)]);
     renderApp("/devices/c-quiet");
     expect(await screen.findByRole("heading", { level: 1, name: mac }, T)).toBeInTheDocument();
-    expect(await screen.findByText("Not in the retained query log", undefined, T)).toBeInTheDocument();
-    expect(await screen.findByText(/No logged query from this device is retained in the last/, undefined, T)).toBeInTheDocument();
+    expect(await screen.findByText("No queries logged", undefined, T)).toBeInTheDocument();
+    // Nothing else is there to be empty.
+    expect(screen.queryByRole("heading", { name: "Queries over time" })).toBeNull();
   });
 
   it("shows a device that isn't on the first page of devices, last seen days ago, without reading that page", async () => {
@@ -159,44 +140,7 @@ describe("a device", () => {
     renderApp("/devices/c-old");
     expect(await screen.findByText("192.0.2.12, 192.0.2.99", undefined, T)).toBeInTheDocument();
     expect(screen.getByText(/2\.0 d ago/)).toBeInTheDocument();
-    expect(screen.queryByText("Not in the retained query log")).toBeNull();
+    expect(screen.queryByText("No queries logged")).toBeNull();
     expect(gets(calls, "/devices")).toHaveLength(0);
-  });
-
-  it("lists its temporary allows with their state, without repeating whose they are", async () => {
-    core([{ method: "GET", path: "/query-summary", body: W5["/query-summary?device=tablet (revoked)"] }]);
-    renderApp("/devices/c-tablet");
-    const own = await screen.findByRole("list", { name: "Temporary allows" }, T);
-    const item = within(own).getByText("ads.example").closest("li")!;
-    expect(within(item).getByText("Revoked", { selector: "[data-slot=badge]" })).toBeInTheDocument();
-    expect(item).not.toHaveTextContent("for tablet");
-  });
-});
-
-describe("a profile's devices", () => {
-  it("says what its devices asked for", async () => {
-    const { calls } = core();
-    renderApp("/profiles/p1/devices");
-    expect(await screen.findByText("8 queries, 4 blocked", undefined, T)).toBeInTheDocument();
-    expect(screen.getByText("2 queries, 1 blocked")).toBeInTheDocument();
-    expect(gets(calls, "/query-summary")[0]!.query.get("profile")).toBe("p1");
-    expect(within(screen.getByRole("list", { name: "Temporary allows" })).getByText("ads.example")).toBeInTheDocument();
-    // A device of the range links to its page, and one without a MAC to its address's queries, keeping the range.
-    expect(screen.getByRole("link", { name: "02:aa:bb:cc:dd:02" })).toHaveAttribute("href", "/devices/c-02?range=24h");
-    expect(screen.getByRole("link", { name: "192.0.2.11" })).toHaveAttribute("href", "/queries?range=24h&source=192.0.2.11");
-  });
-
-  it("lists its devices' temporary allows with whose each is and its state", async () => {
-    core([{ method: "GET", path: "/query-summary", body: W5["/query-summary?profile=p1 (revoked)"] }]);
-    renderApp("/profiles/p1/devices");
-    const allows = await screen.findByRole("list", { name: "Temporary allows" }, T);
-    const revoked = within(allows).getByText("ads.example").closest("li")!;
-    expect(within(revoked).getByText("Revoked", { selector: "[data-slot=badge]" })).toBeInTheDocument();
-    expect(revoked).toHaveTextContent("for tablet");
-    expect(revoked).toHaveTextContent(/confirmed .*ago|confirmed in/);
-    const expired = within(allows).getByText("198.51.100.7").closest("li")!;
-    expect(within(expired).getByText("Expired")).toBeInTheDocument();
-    expect(expired).toHaveTextContent("for 192.0.2.11");
-    expect(within(allows.closest("section") as HTMLElement).getByRole("link", { name: "Client Devices" })).toHaveAttribute("href", "/client-devices");
   });
 });

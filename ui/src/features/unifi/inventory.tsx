@@ -97,7 +97,7 @@ function activationWarning(d: Device, status: ReturnType<typeof useControllerSta
 
 function QueryLogLink({ device }: Readonly<{ device: Device }>) {
   if (!device.id) return null;
-  return <Link className="text-small font-medium text-primary" to="/queries" search={{ device: device.id, edge: device.edge }}>Query log and past locations</Link>;
+  return <Link className="text-small font-medium text-primary" to="/queries" search={{ device: device.id, edge: device.edge }}>See its queries</Link>;
 }
 
 function DeviceAccess({ d }: Readonly<{ d: Device }>) {
@@ -108,8 +108,8 @@ function DeviceAccess({ d }: Readonly<{ d: Device }>) {
       {pending ? <Panel title="Pending adoption">Verify adoption in UniFi before giving it a profile.</Panel>
         : <Panel><AccessEditor key={JSON.stringify([d.generation, keyOf(d)])} device={d} /></Panel>}
       <Panel title={warning ? "Offered access" : "Current access"}
-        description={warning ? "What core offers this device. The edge has not confirmed that it applies it."
-          : "What the edge applies now. A change shows here once UniFi has verified it and the edge has applied it."}>
+        description={warning ? "What this device is set to get. Its edge has not confirmed it yet."
+          : "What this device gets now. A change shows here once UniFi and the edge have both applied it."}>
         {warning && <p className="mb-3 font-medium text-attention-foreground">{warning}</p>}
         <DnsAccess policy={d.policy} />
       </Panel>
@@ -130,16 +130,16 @@ function DeviceEditor({ d, names, title, close, peers, selectPeer }: Readonly<{
   const tab = useTab(TABS);
   const details = <Panel title="Device details" actions={<QueryLogLink device={d} />}>
       <Facts items={[
-        ["Device identity ($client)", <span key="mac" className="flex flex-wrap items-center gap-1"><SafeText mono>{d.mac}</SafeText><MacBadges mac={d.mac} /></span>],
-        ["Reported addresses", <SafeText key="ips" mono>{d.ips?.join(", ") || "Unknown"}</SafeText>],
+        ["MAC address (for $client rules)", <span key="mac" className="flex flex-wrap items-center gap-1"><SafeText mono>{d.mac}</SafeText><MacBadges mac={d.mac} /></span>],
+        ["IP addresses", <SafeText key="ips" mono>{d.ips?.join(", ") || "Unknown"}</SafeText>],
         [isUniFiDevice(d) ? "Model" : "Hostname", <SafeText key="host">{isUniFiDevice(d) ? d.model : d.hostname}</SafeText>],
         ["Connected", connectedLabel(connected)],
         ["Last seen", lastSeen(d)],
-        ["Last reported location", <SafeText key="location">{location || "Unknown"}</SafeText>],
-        ["Offered assignment", <SafeText key="assignment" mono>{d.policy?.assignment ?? "Unavailable"}</SafeText>],
+        ["Location", <SafeText key="location">{location || "Unknown"}</SafeText>],
+        ["Policy revision", <SafeText key="assignment" mono>{d.policy?.assignment ?? "Unavailable"}</SafeText>],
       ]} />
       {!!others.length && <div className="mt-3 border-t pt-3 text-small">
-        <h3 className="font-medium">Also reported on this port</h3>
+        <h3 className="font-medium">Also on this port</h3>
         {others.map(o => o.id ? <button type="button" key={keyOf(o)} className="mr-3 py-1 text-primary underline" onClick={() => selectPeer(o)}>
           <SafeText>{nameOf(o)}</SafeText>
         </button> : <SafeText key={keyOf(o)} className="mr-3">{nameOf(o)}</SafeText>)}
@@ -243,7 +243,6 @@ function Inventory({ infrastructure }: { infrastructure: boolean }) {
           onClick={() => void navigate({ to: "/unifi-devices", search: { edge, q, edgesOnly: !edgesOnly || undefined } })}>Edges only</Button>
         <Button asChild variant="outline" className="sm:ml-auto"><Link to="/edges">Edge status and setup</Link></Button>
       </>}
-      {!infrastructure && <Link className="text-small text-primary hover:underline sm:ml-auto" to="/devices">Logged activity</Link>}
       </form>
       <QueryView query={devices} what={title} rows={5}>
         {() => <AssignmentList label={title} noun="Device" column="Assigned by"

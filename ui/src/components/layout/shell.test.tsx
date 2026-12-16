@@ -191,8 +191,8 @@ describe("the tab's title", () => {
     mockApi();
     const { router } = renderApp("/queries");
     await waitFor(() => expect(document.title).toBe("Queries · Picket"), T);
-    await act(() => router.navigate({ to: "/devices" }));
-    await waitFor(() => expect(document.title).toBe("Devices · Picket"), T);
+    await act(() => router.navigate({ to: "/client-devices" }));
+    await waitFor(() => expect(document.title).toBe("Client Devices · Picket"), T);
     // A page not rebuilt yet names itself too.
     await act(() => router.navigate({ to: "/alerts" }));
     await waitFor(() => expect(document.title).toBe("Alerts · Picket"), T);

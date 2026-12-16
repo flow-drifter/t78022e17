@@ -80,7 +80,7 @@ function Attention({ profile }: { profile: ProfileDef }) {
   );
 }
 
-/** Who got the profile lately, and the addresses that name it. Its assignments are above (`ProfileAssignments`). */
+/** Who got the profile lately, and the addresses that name it. Its assignments are above (`ProfileUse`). */
 function WhoGetsIt({ profile }: { profile: ProfileDef }) {
   const id = profile.id ?? "";
   const settings = useSettings();
@@ -97,8 +97,8 @@ function WhoGetsIt({ profile }: { profile: ProfileDef }) {
             "Devices that got it",
             <>
               {reachLine(reach)}{" "}
-              <Link to="/profiles/$profileId/devices" params={{ profileId: id }} className="underline underline-offset-2">
-                See its devices and what they asked
+              <Link to="/queries" search={{ profile: id }} className="underline underline-offset-2">
+                See their queries
               </Link>
               .
             </>,

@@ -1,4 +1,4 @@
-import { ProfileAssignments, useProfileUsage } from "@/features/unifi/usage";
+import { ProfileUse, useProfileUsage } from "@/features/unifi/usage";
 // One profile (DESIGN §3 object page): Overview, Settings and History. Settings edits a draft held
 // above the tabs, so a tab switch keeps it; while it holds unsaved changes the Save bar and what
 // saving changes are on every tab, and the Settings tab says when it holds unsaved changes or
@@ -201,7 +201,7 @@ export function ProfilePage() {
             {p?.system && <StatusBadge title="Picket made this profile and needs it. It can be edited in part, not deleted.">System</StatusBadge>}
           </PairBadges>
         }
-        about="Shared profile · Changes apply across all edges that use this profile."
+        about="Shared profile"
         actions={
           <Button asChild variant="outline">
             <Link to="/new/profile" search={{ from: profileId }}>
@@ -210,7 +210,7 @@ export function ProfilePage() {
           </Button>
         }
       />
-      {p && <ProfileAssignments profile={profileId} folded />}
+      {p && <ProfileUse profile={profileId} />}
       {/* The profile and where its settings come from are read together: a refresh that fails says so once, and Retry reads both. */}
       <QueryView query={{ data: profile.data, isPending: profile.isPending, error: profile.error ?? (profile.data === undefined ? null : resolved.error), refetch: () => Promise.all([profile.refetch(), resolved.refetch()]) }} what="The profile" rows={8}>
         {(saved) => (

@@ -47,7 +47,7 @@ const trustStore = (d: Details): Place => {
 };
 const settings = (label: string, tab: string): Place => ({ label, to: "/settings", search: { tab } });
 const PROXIES: Place = { label: "Open proxies", to: "/proxies" };
-const DEVICES: Place = { label: "Open devices", to: "/devices" };
+const DEVICES: Place = { label: "Open client devices", to: "/client-devices" };
 const STATUS: Place = { label: "Open Status", to: "/system" };
 const networks = (a: Alert): Place => ({ label: "Open networks", to: "/networks", search: { edge: a.edge ?? undefined } });
 /** The alert's device, by the controller's ID core found for it; else the queries of the address it asked from. */
