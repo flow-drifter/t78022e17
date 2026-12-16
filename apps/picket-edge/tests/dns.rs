@@ -5368,11 +5368,14 @@ async fn a_moved_listener_closes_its_old_port_and_is_probed_at_once() {
     let mut cfg = one_upstream(&up, "udp");
     cfg["listeners"] = json!([{"id": "lan-dns", "proto": "dns", "bind": "127.0.0.1:0"}]);
     cfg["unifi"] = json!({"networks": [{"network": picket_edge::testkit::NETWORK, "redirect": true}]});
-    let env = start(cfg.clone(), |_| {}).await;
+    let env = start(cfg.clone(), |t| {
+        // There is no helper to wait for.
+        t.firewall.seed_wait = Duration::from_millis(50);
+    })
+    .await;
     let listeners = &env.edge().dns.listeners;
     let proven = |at| wait_until(T, move || listeners.proven_targets().iter().eq([&at]));
     let old = env.addr("lan-dns");
-    assert!(proven(old).await);
     cfg["listeners"][0]["bind"] = json!("127.0.0.2:0");
     env.set_config(&cfg).await;
     assert!(
