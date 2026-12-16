@@ -368,6 +368,93 @@ fn rollback_all(backups: &[FileBackup]) {
     }
 }
 
+fn ensure_nginx_csp_version(nginx: &dyn NginxControl, csp_path: &Path) -> Result<()> {
+    let version = nginx.version()?;
+    if supports_add_header_inherit(version) {
+        return Ok(());
+    }
+    if let Err(err) = fs::remove_file(csp_path)
+        && err.kind() != ErrorKind::NotFound
+    {
+        eprintln!(
+            "WARNING: failed removing stale CSP config {}: {err}",
+            csp_path.display()
+        );
+    }
+    bail!(
+        "console_csp requires nginx >= {}.{}.{} for `add_header_inherit merge`, found {}.{}.{} \
+         (set console_csp.enabled=false to disable)",
+        MIN_NGINX_VERSION.0,
+        MIN_NGINX_VERSION.1,
+        MIN_NGINX_VERSION.2,
+        version.0,
+        version.1,
+        version.2
+    );
+}
+
+struct ReconcileBatch {
+    backups: Vec<FileBackup>,
+    written: Vec<PathBuf>,
+    removed: Vec<PathBuf>,
+}
+
+impl ReconcileBatch {
+    fn new() -> Self {
+        Self {
+            backups: Vec::new(),
+            written: Vec::new(),
+            removed: Vec::new(),
+        }
+    }
+}
+
+fn apply_nginx_file(
+    http_config_dir: &Path,
+    target: &Path,
+    desired: Option<&str>,
+    label: &'static str,
+    skip_writes_not_running: bool,
+    batch: &mut ReconcileBatch,
+) -> Result<()> {
+    let prev = read_existing_file(target)?;
+    match desired {
+        Some(content) => {
+            if skip_writes_not_running || prev.as_deref() == Some(content) {
+                return Ok(());
+            }
+            if !path_is_dir(http_config_dir) {
+                bail!(
+                    "UniFi nginx HTTP config directory does not exist: {} \
+                     (disable console_csp and uidb_loopback on non-UniFi hosts)",
+                    http_config_dir.display()
+                );
+            }
+            atomic_write_0644(target, content)?;
+            batch.backups.push(FileBackup {
+                path: target.to_path_buf(),
+                prev,
+                label,
+            });
+            batch.written.push(target.to_path_buf());
+        }
+        None => {
+            let Some(old) = prev else {
+                return Ok(());
+            };
+            fs::remove_file(target)
+                .with_context(|| format!("failed removing {label} {}", target.display()))?;
+            batch.backups.push(FileBackup {
+                path: target.to_path_buf(),
+                prev: Some(old),
+                label,
+            });
+            batch.removed.push(target.to_path_buf());
+        }
+    }
+    Ok(())
+}
+
 fn reconcile_nginx_files(
     csp_cfg: Option<&ConsoleCspConfig>,
     uidb_cfg: Option<&UidbLoopbackConfig>,
@@ -382,29 +469,8 @@ fn reconcile_nginx_files(
     let nginx_running = nginx.is_running();
     let skip_writes_not_running = reload && !nginx_running;
 
-    // Validate nginx version for console_csp when we are actually going to ensure it is present.
     if csp_cfg.is_some() && !skip_writes_not_running {
-        let version = nginx.version()?;
-        if !supports_add_header_inherit(version) {
-            if let Err(err) = fs::remove_file(&csp_path)
-                && err.kind() != ErrorKind::NotFound
-            {
-                eprintln!(
-                    "WARNING: failed removing stale CSP config {}: {err}",
-                    csp_path.display()
-                );
-            }
-            bail!(
-                "console_csp requires nginx >= {}.{}.{} for `add_header_inherit merge`, found {}.{}.{} \
-                 (set console_csp.enabled=false to disable)",
-                MIN_NGINX_VERSION.0,
-                MIN_NGINX_VERSION.1,
-                MIN_NGINX_VERSION.2,
-                version.0,
-                version.1,
-                version.2
-            );
-        }
+        ensure_nginx_csp_version(nginx, &csp_path)?;
     }
 
     let desired_csp = csp_cfg.map(|c| render_csp_nginx_conf(c, paths));
@@ -419,79 +485,35 @@ fn reconcile_nginx_files(
         (&uidb_path, desired_uidb.as_deref(), "uidb loopback nginx config"),
     ];
 
-    let mut backups: Vec<FileBackup> = Vec::new();
-    let mut written: Vec<PathBuf> = Vec::new();
-    let mut removed: Vec<PathBuf> = Vec::new();
-
+    let mut batch = ReconcileBatch::new();
     for (target, desired, label) in specs {
-        let prev = match read_existing_file(target) {
-            Ok(p) => p,
-            Err(err) => {
-                rollback_all(&backups);
-                return Err(err);
-            }
-        };
-        match desired {
-            Some(content) => {
-                if skip_writes_not_running {
-                    continue;
-                }
-                if prev.as_deref() == Some(content) {
-                    continue;
-                }
-                if !path_is_dir(paths.http_config_dir) {
-                    rollback_all(&backups);
-                    bail!(
-                        "UniFi nginx HTTP config directory does not exist: {} \
-                         (disable console_csp and uidb_loopback on non-UniFi hosts)",
-                        paths.http_config_dir.display()
-                    );
-                }
-                if let Err(err) = atomic_write_0644(target, content) {
-                    rollback_all(&backups);
-                    return Err(err);
-                }
-                backups.push(FileBackup {
-                    path: target.to_path_buf(),
-                    prev,
-                    label,
-                });
-                written.push(target.to_path_buf());
-            }
-            None => {
-                let Some(old) = prev else {
-                    continue;
-                };
-                if let Err(err) = fs::remove_file(target)
-                    .with_context(|| format!("failed removing {label} {}", target.display()))
-                {
-                    rollback_all(&backups);
-                    return Err(err);
-                }
-                backups.push(FileBackup {
-                    path: target.to_path_buf(),
-                    prev: Some(old),
-                    label,
-                });
-                removed.push(target.to_path_buf());
-            }
+        if let Err(err) = apply_nginx_file(
+            paths.http_config_dir,
+            target,
+            desired,
+            label,
+            skip_writes_not_running,
+            &mut batch,
+        ) {
+            rollback_all(&batch.backups);
+            return Err(err);
         }
     }
 
-    if !backups.is_empty() && reload && nginx_running {
+    if !batch.backups.is_empty() && reload && nginx_running {
         if let Err(err) = nginx.test_config() {
-            rollback_all(&backups);
+            rollback_all(&batch.backups);
             return Err(err.context("nginx rejected managed config; rolled back"));
         }
         if let Err(err) = nginx.reload() {
-            rollback_all(&backups);
+            rollback_all(&batch.backups);
             return Err(err.context("nginx reload failed after updating managed config; rolled back"));
         }
         summary.nginx_reloaded = true;
     }
 
-    summary.changed_paths.extend(written);
-    summary.removed_paths.extend(removed);
+    summary.changed_paths.extend(batch.written);
+    summary.removed_paths.extend(batch.removed);
     Ok(())
 }
 
@@ -546,6 +568,50 @@ fn rollback_systemd_dropins(backups: &[FileBackup], created_dirs: &[PathBuf]) {
     }
 }
 
+fn apply_systemd_dropin(
+    runtime_dir: &Path,
+    unit: &str,
+    template: &str,
+    should_install: bool,
+    batch: &mut ReconcileBatch,
+    created_dirs: &mut Vec<PathBuf>,
+) -> Result<()> {
+    let dropin_dir = runtime_dir.join(format!("{unit}.d"));
+    let target = dropin_dir.join(SYSTEMD_LOGFILTER_DROPIN);
+    let prev = read_existing_file(&target)?;
+
+    if should_install {
+        if prev.as_deref() == Some(template) {
+            return Ok(());
+        }
+        let dir_existed = dropin_dir
+            .try_exists()
+            .with_context(|| format!("cannot stat {}", dropin_dir.display()))?;
+        ensure_dir_0755(&dropin_dir)?;
+        if !dir_existed {
+            created_dirs.push(dropin_dir);
+        }
+        atomic_write_0644(&target, template)?;
+        batch.backups.push(FileBackup {
+            path: target.clone(),
+            prev,
+            label: "systemd log-filter drop-in",
+        });
+        batch.written.push(target);
+    } else if let Some(old) = prev {
+        fs::remove_file(&target)
+            .with_context(|| format!("failed removing systemd log-filter {}", target.display()))?;
+        batch.backups.push(FileBackup {
+            path: target.clone(),
+            prev: Some(old),
+            label: "systemd log-filter drop-in",
+        });
+        remove_empty_dir_best_effort(&dropin_dir)?;
+        batch.removed.push(target);
+    }
+    Ok(())
+}
+
 fn reconcile_systemd_log_filters(
     enabled: bool,
     runtime_dir: &Path,
@@ -569,73 +635,26 @@ fn reconcile_systemd_log_filters(
         false
     };
 
-    let mut backups: Vec<FileBackup> = Vec::new();
+    let mut batch = ReconcileBatch::new();
     let mut created_dirs: Vec<PathBuf> = Vec::new();
-    let mut written: Vec<PathBuf> = Vec::new();
-    let mut removed: Vec<PathBuf> = Vec::new();
 
     for (unit, template) in SYSTEMD_LOGFILTER_UNITS {
-        let dropin_dir = runtime_dir.join(format!("{unit}.d"));
-        let target = dropin_dir.join(SYSTEMD_LOGFILTER_DROPIN);
-        let prev = match read_existing_file(&target) {
-            Ok(p) => p,
-            Err(err) => {
-                rollback_systemd_dropins(&backups, &created_dirs);
-                return Err(err);
-            }
-        };
-
-        if should_install {
-            if prev.as_deref() == Some(template) {
-                continue;
-            }
-            let dir_existed = match dropin_dir.try_exists() {
-                Ok(existed) => existed,
-                Err(err) => {
-                    rollback_systemd_dropins(&backups, &created_dirs);
-                    return Err(err).with_context(|| format!("cannot stat {}", dropin_dir.display()));
-                }
-            };
-            if let Err(err) = ensure_dir_0755(&dropin_dir) {
-                rollback_systemd_dropins(&backups, &created_dirs);
-                return Err(err);
-            }
-            if !dir_existed {
-                created_dirs.push(dropin_dir);
-            }
-            if let Err(err) = atomic_write_0644(&target, template) {
-                rollback_systemd_dropins(&backups, &created_dirs);
-                return Err(err);
-            }
-            backups.push(FileBackup {
-                path: target.clone(),
-                prev,
-                label: "systemd log-filter drop-in",
-            });
-            written.push(target);
-        } else if let Some(old) = prev {
-            if let Err(err) = fs::remove_file(&target)
-                .with_context(|| format!("failed removing systemd log-filter {}", target.display()))
-            {
-                rollback_systemd_dropins(&backups, &created_dirs);
-                return Err(err);
-            }
-            backups.push(FileBackup {
-                path: target.clone(),
-                prev: Some(old),
-                label: "systemd log-filter drop-in",
-            });
-            if let Err(err) = remove_empty_dir_best_effort(&dropin_dir) {
-                rollback_systemd_dropins(&backups, &created_dirs);
-                return Err(err);
-            }
-            removed.push(target);
+        if let Err(err) = apply_systemd_dropin(
+            runtime_dir,
+            unit,
+            template,
+            should_install,
+            &mut batch,
+            &mut created_dirs,
+        ) {
+            rollback_systemd_dropins(&batch.backups, &created_dirs);
+            return Err(err);
         }
     }
 
-    if !backups.is_empty() && reload {
+    if !batch.backups.is_empty() && reload {
         if let Err(err) = systemd.daemon_reload() {
-            rollback_systemd_dropins(&backups, &created_dirs);
+            rollback_systemd_dropins(&batch.backups, &created_dirs);
             return Err(
                 err.context("systemctl daemon-reload failed after updating log-filter drop-ins; rolled back")
             );
@@ -643,8 +662,8 @@ fn reconcile_systemd_log_filters(
         summary.systemd_reloaded = true;
     }
 
-    summary.changed_paths.extend(written);
-    summary.removed_paths.extend(removed);
+    summary.changed_paths.extend(batch.written);
+    summary.removed_paths.extend(batch.removed);
     Ok(())
 }
 
