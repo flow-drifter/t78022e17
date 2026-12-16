@@ -33,8 +33,8 @@
     syncLoginNoticeStyle(isLoginPath(location.pathname));
 
     const FENCE_SVG =
-      '<svg class="ic-fence" viewBox="0 0 32 32" fill="none" aria-hidden="true">' +
-      '<path d="M9 25V7m7 18V7m7 18V7M6 12h20M6 20h20" stroke="currentColor" stroke-width="2.6" stroke-linecap="round"/>' +
+      '<svg class="ic-fence" viewBox="3 3 26 26" fill="none" aria-hidden="true">' +
+      '<path d="M9 25V7m7 18V7m7 18V7M6 12h20M6 20h20" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"/>' +
       "</svg>";
     const WARN_TRI_SVG =
       '<svg class="ic-tri" viewBox="0 0 16 16" fill="none" aria-hidden="true">' +
@@ -140,8 +140,8 @@
         outline-offset: 2px;
       }
       .ic-fence {
-        width: 18px;
-        height: 18px;
+        width: 20px;
+        height: 20px;
         flex: 0 0 auto;
         display: block;
       }
@@ -174,8 +174,8 @@
         color: var(--pg-login-muted);
         font-size: 12px;
         font-weight: 400;
-        user-select: none;
-        pointer-events: none;
+        user-select: text;
+        pointer-events: auto;
         white-space: nowrap;
       }
       .login-trigger {
@@ -208,7 +208,8 @@
         box-shadow: 0 8px 20px rgba(0, 0, 0, 0.24);
         max-width: 260px;
         display: none;
-        pointer-events: none;
+        pointer-events: auto;
+        user-select: text;
       }
       .login-tip.open { display: block; }
       .login-tip::before {
@@ -695,9 +696,21 @@
       });
       const rightGroup = flowChildren.length > 1 ? flowChildren[flowChildren.length - 1] : null;
       if (rightGroup) {
-        const rr = rightGroup.getBoundingClientRect();
-        if (rr.left > window.innerWidth / 2) {
-          rightEdge = Math.round(rr.left) - 16;
+        const btns = Array.from(rightGroup.querySelectorAll("button"))
+          .map((b) => b.getBoundingClientRect())
+          .filter((r) => r.width > 0 && r.height > 0 && r.left > window.innerWidth / 2)
+          .sort((a, b) => a.left - b.left);
+        if (btns.length > 0) {
+          const gap =
+            btns.length >= 2 && btns[1].left > btns[0].right
+              ? Math.round(btns[1].left - btns[0].right)
+              : 16;
+          rightEdge = Math.round(btns[0].left) - gap;
+        } else {
+          const rr = rightGroup.getBoundingClientRect();
+          if (rr.left > window.innerWidth / 2) {
+            rightEdge = Math.round(rr.left) - 16;
+          }
         }
       }
       const rightOffset = Math.max(16, window.innerWidth - rightEdge);

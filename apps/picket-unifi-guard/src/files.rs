@@ -1330,147 +1330,150 @@ fn describe_file_state(path: &Path, expected: Option<&str>, check_managed_header
     }
 }
 
+fn print_console_csp_status(cfg: &GuardConfig, paths: ManagedFilePaths<'_>) {
+    let csp_target = csp_config_path(paths.csp.http_config_dir);
+    let csp_mode = if !cfg.console_csp.enabled {
+        "disabled"
+    } else if cfg.console_csp.report_only {
+        "report-only"
+    } else {
+        "enforce"
+    };
+    let csp_expected = cfg
+        .console_csp
+        .enabled
+        .then(|| render_csp_nginx_conf(&cfg.console_csp, paths.csp));
+    let csp_state = describe_file_state(&csp_target, csp_expected.as_deref(), false);
+    println!("console_csp ({csp_mode}): {} ({csp_state})", csp_target.display());
+}
+
+fn print_console_badge_status(cfg: &GuardConfig, paths: ManagedFilePaths<'_>, nginx: &dyn NginxControl) {
+    let ui_nginx_target = ui_nginx_config_path(paths.csp.http_config_dir);
+    let sub_filter_supported = cfg
+        .console_badge
+        .enabled
+        .then(|| nginx.supports_sub_filter().ok())
+        .flatten();
+    let badge_active = cfg.console_badge.enabled && sub_filter_supported == Some(true);
+    let ui_nginx_expected = badge_active.then(|| render_console_ui_nginx_conf(cfg, paths));
+    let badge_js_expected = badge_active.then(|| render_console_badge_js(&cfg.console_badge));
+    let badge_label = match (cfg.console_badge.enabled, sub_filter_supported) {
+        (false, _) => "disabled",
+        (true, Some(true)) => "enabled",
+        (true, Some(false)) => "skipped (nginx lacks http_sub_module)",
+        (true, None) => "enabled (nginx module support unknown)",
+    };
+    println!("console_badge ({badge_label}):");
+    println!(
+        "  nginx snippet: {} ({})",
+        ui_nginx_target.display(),
+        describe_file_state(&ui_nginx_target, ui_nginx_expected.as_deref(), false)
+    );
+    println!(
+        "  badge script: {} ({})",
+        paths.badge_js_path.display(),
+        describe_file_state(paths.badge_js_path, badge_js_expected.as_deref(), false)
+    );
+}
+
+fn print_uidb_status(cfg: &GuardConfig, paths: ManagedFilePaths<'_>, nginx: &dyn NginxControl) {
+    let source_path = Path::new(&cfg.uidb_loopback.source_path);
+    let source_exists = path_is_file(source_path);
+    let seed_exists = path_is_file(paths.uidb_seed_path);
+    let uidb_active = cfg.uidb_loopback.enabled && (source_exists || seed_exists);
+    let uidb_nginx_target = uidb_nginx_config_path(paths.csp.http_config_dir);
+    let uidb_yaml_target = uidb_override_path(paths.unifi_core_overrides_dir);
+    let uidb_nginx_expected = uidb_active.then(|| render_uidb_nginx_conf(&cfg.uidb_loopback));
+    let uidb_yaml_expected = uidb_active.then(|| render_uidb_override_yaml(&cfg.uidb_loopback));
+
+    let uidb_mode = if !cfg.uidb_loopback.enabled {
+        "disabled"
+    } else if uidb_active {
+        "enabled"
+    } else {
+        "skipped (no uidb.json)"
+    };
+    println!(
+        "uidb_loopback ({uidb_mode}, 127.0.0.1:{}): mirror={} ({})",
+        cfg.uidb_loopback.listen_port,
+        source_path.display(),
+        if source_exists { "present" } else { "missing" }
+    );
+    println!(
+        "  nginx site: {} ({})",
+        uidb_nginx_target.display(),
+        describe_file_state(&uidb_nginx_target, uidb_nginx_expected.as_deref(), false)
+    );
+    println!(
+        "  unifi-core override: {} ({})",
+        uidb_yaml_target.display(),
+        describe_file_state(&uidb_yaml_target, uidb_yaml_expected.as_deref(), true)
+    );
+    println!("nginx running: {}", if nginx.is_running() { "yes" } else { "no" });
+}
+
+fn print_systemd_log_filters_status(
+    cfg: &GuardConfig,
+    paths: ManagedFilePaths<'_>,
+    systemd: &dyn SystemdControl,
+) {
+    let systemd_dir_present = path_is_dir(paths.systemd_runtime_dir);
+    let systemd_ver = systemd.version().ok();
+    let systemd_supported =
+        systemd_dir_present && systemd_ver.is_some_and(|v| v >= MIN_SYSTEMD_LOG_FILTER_VERSION);
+    let systemd_label = if !cfg.log_filters.systemd {
+        "disabled".to_string()
+    } else if !systemd_dir_present {
+        "skipped (no /run/systemd/system)".to_string()
+    } else if let Some(v) = systemd_ver {
+        if v >= MIN_SYSTEMD_LOG_FILTER_VERSION {
+            format!("enabled (systemd {v})")
+        } else {
+            format!("skipped (systemd {v} < {MIN_SYSTEMD_LOG_FILTER_VERSION})")
+        }
+    } else {
+        "enabled (systemd version unknown)".to_string()
+    };
+    println!("log_filters.systemd ({systemd_label}):");
+    for (unit, template) in SYSTEMD_LOGFILTER_UNITS {
+        let target = systemd_logfilter_path(paths.systemd_runtime_dir, unit);
+        let expected = (cfg.log_filters.systemd && systemd_supported).then_some(template);
+        println!(
+            "  {unit}: {} ({})",
+            target.display(),
+            describe_file_state(&target, expected, false)
+        );
+    }
+}
+
+fn print_syslog_ng_status(cfg: &GuardConfig, paths: ManagedFilePaths<'_>, syslog_ng: &dyn SyslogNgControl) {
+    let syslog_target = syslog_ng_filter_path(paths.syslog_ng_conf_d);
+    let syslog_expected =
+        (cfg.log_filters.syslog_ng && path_is_dir(paths.syslog_ng_conf_d)).then(render_syslog_ng_filter_conf);
+    let syslog_label = if !cfg.log_filters.syslog_ng {
+        "disabled"
+    } else if !path_is_dir(paths.syslog_ng_conf_d) {
+        "skipped (no conf.d)"
+    } else {
+        "enabled"
+    };
+    println!(
+        "log_filters.syslog_ng ({syslog_label}): {} ({}), active: {}",
+        syslog_target.display(),
+        describe_file_state(&syslog_target, syslog_expected, false),
+        if syslog_ng.is_running() { "yes" } else { "no" }
+    );
+}
+
 pub fn print_managed_files_status(cfg: &GuardConfig) {
     with_system_controls(|controls| {
         let paths = ManagedFilePaths::default();
-
-        // Console CSP
-        let csp_target = csp_config_path(paths.csp.http_config_dir);
-        let csp_mode = if !cfg.console_csp.enabled {
-            "disabled"
-        } else if cfg.console_csp.report_only {
-            "report-only"
-        } else {
-            "enforce"
-        };
-        let csp_expected = cfg
-            .console_csp
-            .enabled
-            .then(|| render_csp_nginx_conf(&cfg.console_csp, paths.csp));
-        let csp_state = describe_file_state(&csp_target, csp_expected.as_deref(), false);
-
         println!("\n=== Managed UniFi OS Integration Files ===");
-        println!("console_csp ({csp_mode}): {} ({csp_state})", csp_target.display());
-
-        // Console status badge
-        let ui_nginx_target = ui_nginx_config_path(paths.csp.http_config_dir);
-        let sub_filter_supported = if cfg.console_badge.enabled {
-            controls.nginx.supports_sub_filter().ok()
-        } else {
-            None
-        };
-        let badge_active = cfg.console_badge.enabled && sub_filter_supported == Some(true);
-        let ui_nginx_expected = badge_active.then(|| render_console_ui_nginx_conf(cfg, paths));
-        let badge_js_expected = badge_active.then(|| render_console_badge_js(&cfg.console_badge));
-        let badge_label = if !cfg.console_badge.enabled {
-            "disabled"
-        } else if sub_filter_supported == Some(true) {
-            "enabled"
-        } else if sub_filter_supported == Some(false) {
-            "skipped (nginx lacks http_sub_module)"
-        } else {
-            "enabled (nginx module support unknown)"
-        };
-        println!("console_badge ({badge_label}):");
-        println!(
-            "  nginx snippet: {} ({})",
-            ui_nginx_target.display(),
-            describe_file_state(&ui_nginx_target, ui_nginx_expected.as_deref(), false)
-        );
-        println!(
-            "  badge script: {} ({})",
-            paths.badge_js_path.display(),
-            describe_file_state(paths.badge_js_path, badge_js_expected.as_deref(), false)
-        );
-
-        // UIDB loopback
-        let source_path = Path::new(&cfg.uidb_loopback.source_path);
-        let source_exists = path_is_file(source_path);
-        let seed_exists = path_is_file(paths.uidb_seed_path);
-        let uidb_active = cfg.uidb_loopback.enabled && (source_exists || seed_exists);
-        let uidb_nginx_target = uidb_nginx_config_path(paths.csp.http_config_dir);
-        let uidb_yaml_target = uidb_override_path(paths.unifi_core_overrides_dir);
-        let uidb_nginx_expected = uidb_active.then(|| render_uidb_nginx_conf(&cfg.uidb_loopback));
-        let uidb_yaml_expected = uidb_active.then(|| render_uidb_override_yaml(&cfg.uidb_loopback));
-
-        let uidb_mode = if !cfg.uidb_loopback.enabled {
-            "disabled"
-        } else if uidb_active {
-            "enabled"
-        } else {
-            "skipped (no uidb.json)"
-        };
-        println!(
-            "uidb_loopback ({uidb_mode}, 127.0.0.1:{}): mirror={} ({})",
-            cfg.uidb_loopback.listen_port,
-            source_path.display(),
-            if source_exists { "present" } else { "missing" }
-        );
-        println!(
-            "  nginx site: {} ({})",
-            uidb_nginx_target.display(),
-            describe_file_state(&uidb_nginx_target, uidb_nginx_expected.as_deref(), false)
-        );
-        println!(
-            "  unifi-core override: {} ({})",
-            uidb_yaml_target.display(),
-            describe_file_state(&uidb_yaml_target, uidb_yaml_expected.as_deref(), true)
-        );
-        println!(
-            "nginx running: {}",
-            if controls.nginx.is_running() { "yes" } else { "no" }
-        );
-
-        // Systemd runtime log filters
-        let systemd_dir_present = path_is_dir(paths.systemd_runtime_dir);
-        let systemd_ver = controls.systemd.version().ok();
-        let systemd_supported =
-            systemd_dir_present && systemd_ver.is_some_and(|v| v >= MIN_SYSTEMD_LOG_FILTER_VERSION);
-        let systemd_label = if !cfg.log_filters.systemd {
-            "disabled".to_string()
-        } else if !systemd_dir_present {
-            "skipped (no /run/systemd/system)".to_string()
-        } else if let Some(v) = systemd_ver {
-            if v >= MIN_SYSTEMD_LOG_FILTER_VERSION {
-                format!("enabled (systemd {v})")
-            } else {
-                format!("skipped (systemd {v} < {MIN_SYSTEMD_LOG_FILTER_VERSION})")
-            }
-        } else {
-            "enabled (systemd version unknown)".to_string()
-        };
-        println!("log_filters.systemd ({systemd_label}):");
-        for (unit, template) in SYSTEMD_LOGFILTER_UNITS {
-            let target = systemd_logfilter_path(paths.systemd_runtime_dir, unit);
-            let expected = (cfg.log_filters.systemd && systemd_supported).then_some(template);
-            println!(
-                "  {unit}: {} ({})",
-                target.display(),
-                describe_file_state(&target, expected, false)
-            );
-        }
-
-        // syslog-ng drop filter
-        let syslog_target = syslog_ng_filter_path(paths.syslog_ng_conf_d);
-        let syslog_expected = (cfg.log_filters.syslog_ng && path_is_dir(paths.syslog_ng_conf_d))
-            .then(render_syslog_ng_filter_conf);
-        let syslog_label = if !cfg.log_filters.syslog_ng {
-            "disabled"
-        } else if !path_is_dir(paths.syslog_ng_conf_d) {
-            "skipped (no conf.d)"
-        } else {
-            "enabled"
-        };
-        println!(
-            "log_filters.syslog_ng ({syslog_label}): {} ({}), active: {}",
-            syslog_target.display(),
-            describe_file_state(&syslog_target, syslog_expected, false),
-            if controls.syslog_ng.is_running() {
-                "yes"
-            } else {
-                "no"
-            }
-        );
+        print_console_csp_status(cfg, paths);
+        print_console_badge_status(cfg, paths, controls.nginx);
+        print_uidb_status(cfg, paths, controls.nginx);
+        print_systemd_log_filters_status(cfg, paths, controls.systemd);
+        print_syslog_ng_status(cfg, paths, controls.syslog_ng);
     });
 }
 
