@@ -35,7 +35,7 @@ import { useListsForm, type Inherit } from "@/features/lists/entity-form";
 import { checkNameId } from "@/features/lists/id-field";
 import { LOOKUP_LAYERS, keysOf, overridesOf, presetLayer, presetRefOf, presetTitle, sameJson, under, type PresetRef } from "@/features/lists/inherit";
 import { ChangePresetDialog, InheritsPanel, PresetParams, RemovePresetDialog, presetOfView, type PresetField } from "@/features/lists/live";
-import { presetLayerLink } from "@/features/presets/preset-link";
+import { PresetOf, presetLayerLink } from "@/features/presets/preset-link";
 import { LookupActivity } from "./activity";
 import { getResolved, lookupFollowKey, profilesAsking, providerWarnings, resetConnection, resolveDraft, useDraftResolved, useLookupModules, useResolvedProvider, type LookupModule, type Network } from "./data";
 import { LookupOverview } from "./overview";
@@ -351,6 +351,7 @@ export function LookupProviderPage() {
                 {p.module}
               </PairBadge>
             )}
+            {p && <PresetOf kind="lookup" module={p.module} def={p} presets={modules.data?.find((m) => m.id === p.module)?.presets} />}
             {p && <PairBadge k="Category">{label(CATEGORY, p.category ?? "security")}</PairBadge>}
             {warnings.length > 0 && <StatusBadge tone="attention">Unencrypted</StatusBadge>}
           </PairBadges>

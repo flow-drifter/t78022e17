@@ -53,7 +53,7 @@ function listsOf(s: DemoState): Lists {
   const mine = s.feeds.filter((f) => f.provider === "hagezi");
   l = {
     providers: [
-      { ...template, id: "hagezi", name: "HaGeZi", enabled: true, files: [{ match: "adblock/*.txt", feed: { format: "adblock" } }], exclude: ["adblock/legacy-*.txt", "adblock/doh.txt", "adblock/gambling.txt"] },
+      { ...template, id: "hagezi", name: "HaGeZi", preset: { id: "hagezi" }, enabled: true, files: [{ match: "adblock/*.txt", feed: { format: "adblock" } }], exclude: ["adblock/legacy-*.txt", "adblock/doh.txt", "adblock/gambling.txt"] },
       { ...template, id: "oisd-big", name: "OISD big", module: "http", enabled: true, config: { url: "https://big.oisd.nl/" }, files: [{ match: "response", feed: { format: "adblock" } }], exclude: [], trigger: { kind: "cron", cron: "17 */6 * * *", min_interval: "2m" } } as FeedProviderDef,
       { ...template, id: "partner-threats", name: "Partner threat list", module: "http", enabled: true, config: { url: "https://lists.partner.example/threats.txt" }, files: [{ match: "response", feed: { category: "security", format: "adblock" } }], exclude: [], trigger: { kind: "sqs", queue: "lists", match: [{ path: "$.list", is: '== "threats"' }], min_interval: "2m", backstop: "1h" } } as FeedProviderDef,
     ],

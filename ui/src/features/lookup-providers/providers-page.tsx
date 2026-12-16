@@ -13,6 +13,7 @@ import { useEntities } from "@/api/queries";
 import type { LookupProviderDef, ProfileDef } from "@/api/types";
 import { CATEGORY, LOOKUP_FAIL_MODE, LOOKUP_TIMING, SELF_TEST_RESULT, label } from "@/lib/terms";
 import { escapeControl } from "@/lib/text";
+import { PresetOf } from "@/features/presets/preset-link";
 import { SELF_TEST_TONE, profilesAsking, providerWarnings, selfTestOf, useLookupModules, type LookupModule, type Network } from "./data";
 
 function AskedByCell({ id, profiles }: { id: string; profiles: ProfileDef[] | null }) {
@@ -41,7 +42,7 @@ function columns(modules: LookupModule[], profiles: ProfileDef[] | null, net: Ne
       priority: "primary",
       sort: (a, b) => (a.name || a.id || "").localeCompare(b.name || b.id || ""),
       cell: (p) => (
-        <span className="flex min-w-0 flex-col gap-0.5">
+        <span className="flex min-w-0 flex-col items-start gap-0.5">
           <span className="flex flex-wrap items-center gap-x-2 gap-y-0.5">
             <Link to="/lookup-providers/$providerId" params={{ providerId: p.id ?? "" }} className="font-medium underline underline-offset-2">
               <SafeText>{p.name || p.id}</SafeText>
@@ -49,6 +50,7 @@ function columns(modules: LookupModule[], profiles: ProfileDef[] | null, net: Ne
             {providerWarnings(p, modules, net).length > 0 && <StatusBadge tone="attention">Unencrypted</StatusBadge>}
           </span>
           <span className="font-mono text-caption text-muted-foreground">{escapeControl(p.id ?? "")}</span>
+          <PresetOf kind="lookup" module={p.module} def={p} presets={modules.find((m) => m.id === p.module)?.presets} />
         </span>
       ),
     },

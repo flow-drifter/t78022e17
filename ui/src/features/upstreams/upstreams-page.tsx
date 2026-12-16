@@ -13,19 +13,11 @@ import { GROUP_STRATEGY, UPSTREAM_PROTOCOL, ZONE_FALLBACK, label } from "@/lib/t
 import { ConfigRollout } from "@/features/rollout/rollout";
 import { joinBind } from "@/features/network/addresses";
 import { groupTransport, groupUsers, readState, upstreamUsers, zoneUsers, type GroupNamers } from "@/features/network/references";
-import { presetRefOf } from "@/features/lists/inherit";
 import type { PresetInfo } from "@/features/lists/live";
-import { PresetLink } from "@/features/presets/preset-link";
+import { PresetOf } from "@/features/presets/preset-link";
 import { useGroupPresets, useUpstreamPresets } from "./data";
 import { TRANSPORT_WORD } from "./group-page";
 import { UPSTREAMS_FOLLOW } from "./upstream-page";
-
-/** An object's preset as a link to the Presets page, by its title from core's list (its id while that is read). */
-function PresetOf({ kind, def, presets }: { kind: "group" | "upstream"; def: { preset?: unknown }; presets: PresetInfo[] | undefined }) {
-  const ref = presetRefOf(def);
-  if (!ref) return null;
-  return <PresetLink kind={kind} id={ref.id} title={presets?.find((p) => p.id === ref.id)?.title ?? ref.id} badge />;
-}
 
 /** How many of a row's related objects are named before "and N more". */
 const SHOWN = 5;
