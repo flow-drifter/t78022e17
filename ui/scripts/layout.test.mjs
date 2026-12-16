@@ -429,6 +429,49 @@ test("a settings page shows its cards beside the open part, and a phone brings t
   }
 });
 
+test("Find a setting brings the setting into view, and its button fits the narrowest phone", async () => {
+  const page = await browser.newPage({ baseURL, viewport: { width: 320, height: 700 } });
+  await open(page, "/profiles");
+  assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), "the top bar fits");
+  await page.setViewportSize({ width: 1280, height: 800 });
+  // Far down a page that is open already, and on an edge, whose address leads to its gateway's page.
+  for (const [at, typed, label] of [["/settings?tab=web", "dns port on edges", "DNS port on edges"], ["/", "wait for the firewall", "Wait for the firewall before answering"]]) {
+    await open(page, at);
+    await page.keyboard.press("Control+k");
+    await page.getByRole("textbox", { name: "Find a setting" }).fill(typed);
+    await page.keyboard.press("Enter");
+    const control = page.getByLabel(label).and(page.locator("input"));
+    if (at === "/") await page.getByRole("list", { name: /^Edges with/ }).getByRole("button").first().click();
+    await control.waitFor();
+    await page.waitForFunction(() => {
+      const box = document.activeElement?.tagName === "INPUT" ? document.activeElement.getBoundingClientRect() : null;
+      return box && box.top > 48 && box.bottom < innerHeight - 60;
+    });
+    assert.ok(await control.evaluate(el => el === document.activeElement), `${label} has the focus`);
+  }
+  // On the gateway's page that is open, another of its edge's settings keeps the draft and the address.
+  const { pathname } = new URL(page.url());
+  assert.ok(pathname.startsWith("/unifi-devices/"), pathname);
+  await page.keyboard.type("5");
+  await page.keyboard.press("Control+k");
+  await page.getByRole("textbox", { name: "Find a setting" }).fill("answer cache size");
+  await page.keyboard.press("Enter");
+  await page.waitForFunction(() => document.activeElement?.id.endsWith("-cache.size_mib"));
+  assert.equal(new URL(page.url()).pathname, pathname);
+  assert.equal(await page.getByText("Discard your changes?").count(), 0);
+  await page.getByText(/^Unsaved changes/).waitFor();
+  // A manual list that is open does not have a gate for downloads: the search asks for one that has.
+  const other = await browser.newPage({ baseURL, viewport: { width: 1280, height: 800 } });
+  await open(other, "/feeds/manual-block?tab=settings");
+  await other.keyboard.press("Control+k");
+  await other.getByRole("textbox", { name: "Find a setting" }).fill("change limit");
+  await other.keyboard.press("Enter");
+  await other.getByRole("list", { name: "Feeds with Change limit" }).getByRole("button").first().waitFor();
+  assert.equal(await other.getByRole("list", { name: "Feeds with Change limit" }).getByRole("button", { name: /Manual block/ }).count(), 0);
+  await other.close();
+  await page.close();
+});
+
 test("the secret picker is a dialog on a desktop and a full-height sheet at phone width, its long list scrolling (#122)", async () => {
   let page = await browser.newPage({ baseURL, viewport: { width: 1280, height: 900 } });
   await open(page, "/feed-providers/hagezi?tab=settings&step=source");

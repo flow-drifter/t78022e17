@@ -8,9 +8,10 @@ import type { EdgeDef, EdgeView, PendingEdge } from "../types";
 import { composedWrite, serialised, type Composed } from "./entities";
 import { qk } from "./keys";
 
-export function useEdges(refetchInterval?: number) {
+export function useEdges(refetchInterval?: number, enabled = true) {
   return useQuery({
     refetchInterval,
+    enabled,
     queryKey: qk.edges,
     queryFn: ({ signal }) =>
       fetchAllPages<EdgeView>((cursor) => unwrap(client.GET("/api/ui/v1/edges", { params: { query: { cursor, limit: 500 } }, signal }))),

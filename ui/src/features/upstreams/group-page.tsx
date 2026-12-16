@@ -68,7 +68,7 @@ interface GroupValues {
   exclude: string[];
 }
 
-const LABELS = {
+export const LABELS = {
   id: "Id",
   name: "Name",
   preset: "Preset",
@@ -777,12 +777,12 @@ function GroupFormBody({
             presetId={presetName?.id ?? v.preset.id}
             linked={!!saved && sameJson(v.preset, presetRefOf(view?.stored))}
             onToggle={(slot) => form.set("exclude", toggled(v.exclude, slot))}
-            field={v.upstreams.length === 0 ? form.field("upstreams") : { id: "preset-members", error: null }}
+            field={{ id: form.field("exclude").id, error: v.upstreams.length === 0 ? form.field("upstreams").error : null }}
           />
         )}
         {showOwn && (
           <FormSection title={v.preset ? "Your own upstreams" : "Upstreams"} tally={ownTally(v)}>
-            <Field label={v.preset ? "Your own upstreams" : "Upstreams"} required={!v.preset} help={membersHelp(strategy, !!v.preset)} {...(v.preset && v.upstreams.length === 0 ? { id: "own-upstreams", error: null } : form.field("upstreams"))} after={<TransportNote ids={ids} all={known} />}>
+            <Field label={v.preset ? "Your own upstreams" : "Upstreams"} required={!v.preset} help={membersHelp(strategy, !!v.preset)} {...form.field("upstreams")} {...(v.preset && v.upstreams.length === 0 ? { error: null } : {})} after={<TransportNote ids={ids} all={known} />}>
               {(control) => (all ? <Members value={v.upstreams} onChange={(x) => form.set("upstreams", x)} all={all} strategy={strategy} control={control} kindOf={known ? groupTransport(ids, known) : undefined} own={!!v.preset} /> : <p className="text-small text-muted-foreground">Reading the upstreams…</p>)}
             </Field>
             <RefusalsNote refusals={refusals} />

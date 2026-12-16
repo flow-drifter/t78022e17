@@ -1,4 +1,5 @@
 import * as React from "react";
+import { useLocation } from "@tanstack/react-router";
 import { TriangleAlertIcon } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { ApiError, StaleEntity, errorMessage } from "@/api/errors";
@@ -259,6 +260,7 @@ export function FormShell<T>({
       }}
     >
       <DraftMark dirty={purpose === "save" && form.dirty} />
+      {purpose === "save" && <WantedField form={form} />}
       {(problems.length > 0 || form.failure !== null) && (
         <div ref={summary} tabIndex={-1} role="alert" data-slot="error-summary" className="rounded-md border border-critical/40 bg-critical-surface p-3 text-body outline-none focus-visible:ring-[3px] focus-visible:ring-ring/50">
           <p className="flex items-center gap-2 font-medium text-critical-foreground">
@@ -350,6 +352,28 @@ function controlOf<T>(form: FormApi<T>, path: string): HTMLElement | null {
     const el = document.getElementById(form.field(p).id);
     if (el) return el;
   }
+  return null;
+}
+
+declare module "@tanstack/react-router" {
+  interface HistoryState {
+    /** The field the page that opens is to focus, by its path: how a search leads to a setting. */
+    field?: string;
+  }
+}
+
+/** Focuses the field a link to this page asked for, once its control is there: once for each time the link is followed. */
+function WantedField<T>({ form }: Readonly<{ form: FormApi<T> }>) {
+  const { field, entry } = useLocation({ select: (l) => ({ field: l.state.field, entry: l.state.__TSR_key }) });
+  const done = React.useRef<string | undefined>(undefined);
+  React.useEffect(() => {
+    if (field === undefined || done.current === entry) return;
+    const el = controlOf(form, field);
+    if (!el) return;
+    done.current = entry;
+    focusField(el);
+    el.scrollIntoView({ block: "center" });
+  });
   return null;
 }
 

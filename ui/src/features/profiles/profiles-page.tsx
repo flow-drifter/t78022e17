@@ -16,7 +16,6 @@ import type { ProfileDef } from "@/api/types";
 import { QUERY_LOG, label } from "@/lib/terms";
 import { escapeControl } from "@/lib/text";
 import { ConfigRollout } from "@/features/rollout/rollout";
-import { OverrideCount } from "@/features/lists/override-count";
 
 /** The key a change to the profile list as a whole (a deleted profile) is followed under. */
 export const PROFILES_FOLLOW = "profiles:list";
@@ -53,7 +52,6 @@ function columns(usage: ReturnType<typeof useProfileUsage>["data"], edge?: strin
             </Link>
             {p.system && <StatusBadge title="Picket requires this profile. Some settings are fixed.">System</StatusBadge>}
             <span className="block text-caption text-muted-foreground">{p.block?.length ?? 0} blocking {p.block?.length === 1 ? "bundle" : "bundles"}</span>
-            <OverrideCount kind="profiles" id={p.id} />
           </span>
         </div>
       ),

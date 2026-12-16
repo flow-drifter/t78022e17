@@ -8,7 +8,7 @@ import { describe, expect, it, vi } from "vitest";
 import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { createPortal } from "react-dom";
-import { RouterProvider, createMemoryHistory, createRootRoute, createRoute, createRouter } from "@tanstack/react-router";
+import { RouterContextProvider, RouterProvider, createMemoryHistory, createRootRoute, createRoute, createRouter } from "@tanstack/react-router";
 import { ApiError, StaleEntity } from "@/api/errors";
 import { Input } from "@/components/ui/input";
 import { TooltipProvider } from "@/components/ui/tooltip";
@@ -233,6 +233,12 @@ interface Values {
   macs: string[];
 }
 
+/** A form reads the address it was opened with. */
+function InRouter({ children }: { children: React.ReactNode }) {
+  const [router] = React.useState(() => createRouter({ routeTree: createRootRoute(), history: createMemoryHistory() }));
+  return <RouterContextProvider router={router as never}>{children}</RouterContextProvider>;
+}
+
 function TestForm({ save, purpose, initial = { name: "", macs: [] } }: { save: (v: Values, o: { overwrite: boolean }) => Promise<void>; initial?: Values; purpose?: "save" | "preview" }) {
   const form = useFormState<Values>({ initial, purpose, validate: (v): Record<string, string> => (v.name ? {} : { name: "Give it a name." }), save });
   return (
@@ -251,7 +257,7 @@ describe("the form shell", () => {
   it("keeps diagnostic inputs out of the save and conflict flow", async () => {
     const user = userEvent.setup();
     const save = vi.fn(async () => { throw new Error("Policy unavailable"); });
-    const view = render(<TestForm save={save} purpose="preview" />);
+    const view = render(<TestForm save={save} purpose="preview" />, { wrapper: InRouter });
     await user.type(screen.getByLabelText("Name"), "example.org");
     view.rerender(<TestForm save={save} purpose="preview" initial={{ name: "new", macs: [] }} />);
     expect(screen.getByLabelText("Name")).toHaveValue("example.org");
@@ -263,7 +269,7 @@ describe("the form shell", () => {
   it("lists what keeps the form from being saved, moves focus there, and links each problem to its field", async () => {
     const user = userEvent.setup();
     const save = vi.fn(async () => undefined);
-    render(<TestForm save={save} />);
+    render(<TestForm save={save} />, { wrapper: InRouter });
     await user.click(screen.getByRole("button", { name: "Save thing" }));
     const summary = document.querySelector("[data-slot=error-summary]") as HTMLElement;
     expect(summary).toHaveTextContent("1 problem keeps this from being saved");
@@ -299,7 +305,7 @@ describe("the form shell", () => {
         </FormShell>
       );
     }
-    render(<Page />);
+    render(<Page />, { wrapper: InRouter });
     await user.click(screen.getByRole("button", { name: "Find" }));
     expect(found).toHaveBeenCalledTimes(1);
     expect(save).not.toHaveBeenCalled();
@@ -323,7 +329,7 @@ describe("the form shell", () => {
         </FormShell>
       );
     }
-    render(<Partly />);
+    render(<Partly />, { wrapper: InRouter });
     await user.click(screen.getByRole("button", { name: "Save thing" }));
     const summary = document.querySelector("[data-slot=error-summary]") as HTMLElement;
     expect(summary).toHaveTextContent("3 problems keep this from being saved");
@@ -341,7 +347,7 @@ describe("the form shell", () => {
         { field: "name", message: "already in use", severity: "error" },
       ] as never);
     });
-    render(<TestForm save={save} initial={{ name: "tablet", macs: ["zz"] }} />);
+    render(<TestForm save={save} initial={{ name: "tablet", macs: ["zz"] }} />, { wrapper: InRouter });
     await user.type(screen.getByLabelText("Name"), "!");
     await user.click(screen.getByRole("button", { name: "Save thing" }));
     await waitFor(() => expect(screen.getByLabelText("MAC addresses")).toHaveAccessibleDescription("not a MAC address"));
@@ -363,7 +369,7 @@ describe("the form shell", () => {
     const save = vi.fn(async (_: Values, o: { overwrite: boolean }) => {
       if (!o.overwrite) throw new ApiError(409, "conflict", "changed");
     });
-    const { rerender } = render(<TestForm save={save} initial={{ name: "tablet", macs: [] }} />);
+    const { rerender } = render(<TestForm save={save} initial={{ name: "tablet", macs: [] }} />, { wrapper: InRouter });
     await user.type(screen.getByLabelText("Name"), "2");
     expect(screen.getByText("Unsaved changes")).toBeInTheDocument();
     await user.click(screen.getByRole("button", { name: "Save thing" }));
@@ -391,7 +397,7 @@ describe("the form shell", () => {
       const save = vi.fn(async (_: Values, o: { overwrite: boolean }) => {
         if (!o.overwrite) throw new StaleEntity({ name: "slate", macs: [] });
       });
-      render(<TestForm save={save} initial={{ name: "tablet", macs: [] }} />);
+      render(<TestForm save={save} initial={{ name: "tablet", macs: [] }} />, { wrapper: InRouter });
       await user.type(screen.getByLabelText("Name"), "2");
       await user.click(screen.getByRole("button", { name: "Save thing" }));
       // The choice, not a bare failure: the changes stay and can be saved over what is there.
@@ -409,7 +415,7 @@ describe("the form shell", () => {
   it("takes a newer saved value while nothing is unsaved, and says so when it arrives under an edit", async () => {
     const user = userEvent.setup();
     const save = vi.fn(async () => undefined);
-    const { rerender } = render(<TestForm save={save} initial={{ name: "one", macs: [] }} />);
+    const { rerender } = render(<TestForm save={save} initial={{ name: "one", macs: [] }} />, { wrapper: InRouter });
     rerender(<TestForm save={save} initial={{ name: "two", macs: [] }} />);
     expect(screen.getByLabelText("Name")).toHaveValue("two");
     await user.type(screen.getByLabelText("Name"), "!");
@@ -446,7 +452,7 @@ describe("the form shell", () => {
     }
     const user = userEvent.setup();
     const one: Thing = { name: "one", macs: [], rev: 1 };
-    const { rerender } = render(<EntityForm saved={one} />);
+    const { rerender } = render(<EntityForm saved={one} />, { wrapper: InRouter });
     await user.type(screen.getByLabelText("Name"), "!");
     // A read that changed nothing the form holds: the draft now stands on that object.
     const noted: Thing = { ...one, rev: 2, note: "set elsewhere" };

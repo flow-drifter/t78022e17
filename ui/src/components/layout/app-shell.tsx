@@ -13,6 +13,7 @@ import { resync, useEventStream, type ConnectionState } from "@/api/events";
 import { notePageDataset } from "@/api/dataset";
 import { useIdentity, useOpenAlerts } from "@/api/queries";
 import { busiestAreaSearch } from "@/features/alerts/search";
+import { FindSettingButton } from "@/features/find-setting/button";
 import { useAttention, type Attention } from "@/features/attention/attention";
 import { page } from "@/lib/page";
 import { escapeControl } from "@/lib/text";
@@ -321,8 +322,9 @@ export function AppShell({ children }: { children?: React.ReactNode }) {
               <NavLinks onNavigate={() => setOpen(false)} />
             </SheetContent>
           </Sheet>
-          <span className="font-semibold lg:hidden">Picket</span>
+          <span className="hidden font-semibold min-[25rem]:inline lg:hidden">Picket</span>
           <div className="ml-auto flex items-center min-[22rem]:gap-2 sm:gap-3">
+            <FindSettingButton />
             <AttentionButton {...attention} />
             {identity.data && <span className="hidden text-caption text-muted-foreground md:inline">core {identity.data.version}</span>}
             <ConnectionIndicator state={live} />

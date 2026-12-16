@@ -25,7 +25,7 @@ interface Values {
   pem: string;
 }
 
-const LABELS: Record<string, string> = { id: "Id", name: "Name", mozilla_roots: "Trust Mozilla's roots too", pem: "Certificates" };
+export const LABELS: Record<string, string> = { id: "Id", name: "Name", mozilla_roots: "Trust Mozilla's roots too", pem: "Certificates" };
 
 // A new store trusts Mozilla's roots too, as core's default does (#73).
 const valuesOf = (t: TrustStoreDef | undefined): Values => ({ id: t?.id ?? "", name: t?.name ?? "", mozilla_roots: t ? addsMozilla(t) : true, pem: t?.pem ?? "" });
