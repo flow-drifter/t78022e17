@@ -694,7 +694,7 @@ pub const KINDS: &[KindDef] = &[
         Now("Raised from the firmware version the edge reports when it connects."),
         Condition(
             None,
-            "Resolved once the firmware the edge reported meets the minimum (its next hello, or a lower minimum).",
+            "Resolved once the firmware the edge reported meets the minimum (its next hello).",
         ),
         NotRaised,
     ),

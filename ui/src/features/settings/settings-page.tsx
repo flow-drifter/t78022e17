@@ -18,7 +18,7 @@ import { BackupTab } from "./backup";
 import { APPLIES_TEXT, FIELD_KEYS, FORM_TABS, LABELS, OLD_TABS, SETTING, SETTINGS_TABS, appliesLater, validate, type SettingsTab } from "./model";
 import { PasswordTab } from "./password";
 import { useSettingsForm, type MovedSetting, type SettingsFormApi } from "./settings-form";
-import { AUDIT_KEYS, AccessTab, AlertsTab, AuditsTab, DownloadsTab, EdgesTab, RetentionTab } from "./settings-tabs";
+import { AUDIT_KEYS, AccessTab, AlertsTab, AuditsTab, DownloadsTab, RetentionTab } from "./settings-tabs";
 
 /** Where the old page's other tabs went. */
 const MOVED = new Map<string, "/lan-ca" | "/secrets" | "/history">([
@@ -42,14 +42,13 @@ function useSettingsTab(): { tab: SettingsTab; moved: "/lan-ca" | "/secrets" | "
 
 /**
  * The page's tabs: one row that scrolls sideways when it does not fit (a phone), the tabs that
- * act on their own after a divider. A tab holding unsaved changes or problems says so in words.
+ * act on their own last. A tab holding unsaved changes or problems says so in words.
  */
 function SettingsTabs({ value, marks }: { value: SettingsTab; marks: Partial<Record<SettingsTab, string>> }) {
   const ordered = [...SETTINGS_TABS.filter(t => !OWN_TABS.includes(t.id)), ...SETTINGS_TABS.filter(t => OWN_TABS.includes(t.id))];
   const tabs = ordered.map(t => ({
     id: t.id,
     label: marks[t.id] ? `${t.label} · ${marks[t.id]}` : t.label,
-    groupStart: t.id === OWN_TABS[0],
   }));
   return <ObjectTabs tabs={tabs} value={value} label="Settings" />;
 }
@@ -249,7 +248,6 @@ function SettingsBody({ settings, tab }: { settings: ReturnType<typeof useSettin
             {tab === "alerts" && <AlertsTab api={api} />}
             {tab === "dnssec" && <AuditsTab api={api} />}
             {tab === "feeds" && <DownloadsTab api={api} />}
-            {tab === "edges" && <EdgesTab api={api} />}
             <ChangeList api={api} />
           </FormShell>
         )}

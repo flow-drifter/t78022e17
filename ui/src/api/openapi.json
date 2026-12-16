@@ -5787,24 +5787,6 @@
         ],
         "type": "object"
       },
-      "EdgesSettings": {
-        "properties": {
-          "min_firmware": {
-            "default": [
-              {
-                "min": "6.0.17",
-                "target": "UCGF"
-              }
-            ],
-            "description": "Minimum UniFi OS version per target; a release or an admin raises it.",
-            "items": {
-              "$ref": "#/components/schemas/FirmwareMin"
-            },
-            "type": "array"
-          }
-        },
-        "type": "object"
-      },
       "EffectiveScope": {
         "description": "The scope a profile's attachment of a lookup provider has, as the edge (sync) and core\n(async) apply it (A-27; `lookups::scope::in_scope`).",
         "properties": {
@@ -7642,23 +7624,6 @@
         },
         "required": [
           "match"
-        ],
-        "type": "object"
-      },
-      "FirmwareMin": {
-        "properties": {
-          "min": {
-            "description": "The minimum UniFi OS version.",
-            "type": "string"
-          },
-          "target": {
-            "description": "The UniFi hardware target (e.g. `UCGF`).",
-            "type": "string"
-          }
-        },
-        "required": [
-          "target",
-          "min"
         ],
         "type": "object"
       },
@@ -19089,17 +19054,6 @@
               "port": 7443
             }
           },
-          "edges": {
-            "$ref": "#/components/schemas/EdgesSettings",
-            "default": {
-              "min_firmware": [
-                {
-                  "min": "6.0.17",
-                  "target": "UCGF"
-                }
-              ]
-            }
-          },
           "feeds": {
             "$ref": "#/components/schemas/FeedsSettings",
             "default": {
@@ -19515,32 +19469,6 @@
                   }
                 ],
                 "description": "The edge API port (mTLS)."
-              }
-            },
-            "type": "object"
-          },
-          "edges": {
-            "properties": {
-              "min_firmware": {
-                "anyOf": [
-                  {
-                    "default": [
-                      {
-                        "min": "6.0.17",
-                        "target": "UCGF"
-                      }
-                    ],
-                    "description": "Minimum UniFi OS version per target; a release or an admin raises it.",
-                    "items": {
-                      "$ref": "#/components/schemas/FirmwareMin"
-                    },
-                    "type": "array"
-                  },
-                  {
-                    "type": "null"
-                  }
-                ],
-                "description": "Minimum UniFi OS version per target; a release or an admin raises it."
               }
             },
             "type": "object"

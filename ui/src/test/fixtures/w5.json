@@ -80,14 +80,6 @@
     "evidence_total_mib": 128,
     "delays": {},
     "feed_stale_days": 30
-   },
-   "edges": {
-    "min_firmware": [
-     {
-      "target": "UCGF",
-      "min": "6.0.17"
-     }
-    ]
    }
   },
   "version": "45decc691964f866",
@@ -26599,14 +26591,6 @@
      "evidence_total_mib": 128,
      "delays": {},
      "feed_stale_days": 30
-    },
-    "edges": {
-     "min_firmware": [
-      {
-       "target": "UCGF",
-       "min": "6.0.17"
-      }
-     ]
     }
    },
    "version": "521d34322ebd643a",
@@ -26712,14 +26696,6 @@
     "evidence_total_mib": 128,
     "delays": {},
     "feed_stale_days": 30
-   },
-   "edges": {
-    "min_firmware": [
-     {
-      "target": "UCGF",
-      "min": "6.0.17"
-     }
-    ]
    }
   },
   "version": "521d34322ebd643a",
@@ -26834,14 +26810,6 @@
     "evidence_total_mib": 128,
     "delays": {},
     "feed_stale_days": 30
-   },
-   "edges": {
-    "min_firmware": [
-     {
-      "target": "UCGF",
-      "min": "6.0.17"
-     }
-    ]
    }
   },
   "version": "521d34322ebd643a",
@@ -26939,14 +26907,6 @@
     "evidence_total_mib": 128,
     "delays": {},
     "feed_stale_days": 30
-   },
-   "edges": {
-    "min_firmware": [
-     {
-      "target": "UCGF",
-      "min": "6.0.17"
-     }
-    ]
    }
   },
   "version": "521d34322ebd643a",
@@ -27058,14 +27018,6 @@
     "evidence_total_mib": 128,
     "delays": {},
     "feed_stale_days": 30
-   },
-   "edges": {
-    "min_firmware": [
-     {
-      "target": "UCGF",
-      "min": "6.0.17"
-     }
-    ]
    }
   },
   "version": "521d34322ebd643a",
@@ -28712,14 +28664,6 @@
     "evidence_total_mib": 128,
     "delays": {},
     "feed_stale_days": 30
-   },
-   "edges": {
-    "min_firmware": [
-     {
-      "target": "UCGF",
-      "min": "6.0.17"
-     }
-    ]
    }
   },
   "version": "9ca5feff8391d5e2",

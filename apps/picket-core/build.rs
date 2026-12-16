@@ -1,7 +1,7 @@
 //! picket-core's build script:
 //!
-//! 1. Compiles `packaging/firmware.json` into picket-core (edge-unifi.md §1, core.md §11:
-//!    `edges.min_firmware`). The build fails when the file can't be read or isn't a non-empty
+//! 1. Compiles `packaging/firmware.json`, the oldest UniFi OS this release supports per device
+//!    model, into picket-core. The build fails when the file can't be read or isn't a non-empty
 //!    array of `{"target": "<model>", "min": "<x.y.z>"}` objects: there is no fallback policy.
 //! 2. Compiles the release public keys from `PICKET_RELEASE_PUB` / `PICKET_RELEASE_PUB_FILE` into
 //!    `$OUT_DIR/release_keys.rs` (core.md §11).
@@ -50,7 +50,7 @@ fn main() {
 fn fail_firmware(src: &Path, problem: &str) -> ! {
     eprintln!(
         "error: picket-core's build.rs: {}: {problem}\n\
-         It holds the minimum UniFi OS version per edge target (edges.min_firmware), compiled into \
+         It holds the minimum UniFi OS version per edge target, compiled into \
          picket-core and picket-edge-update, as a non-empty JSON array such as\n  \
          [{{\"target\": \"UCGF\", \"min\": \"6.0.17\"}}]",
         src.display()

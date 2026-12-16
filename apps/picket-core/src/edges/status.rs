@@ -636,7 +636,7 @@ pub fn firmware_problem(firmware: Option<&str>, mins: &[crate::settings::Firmwar
 
 async fn firmware_check(state: &AppState, edge: &crate::config::model::EdgeDef, hello: Option<&HelloInfo>) {
     let Some(h) = hello else { return };
-    let mins = state.settings().edges.effective_min_firmware();
+    let mins = crate::settings::compiled_min_firmware();
     let problem = firmware_problem(h.firmware.as_deref(), &mins);
     let fw = h.firmware.clone().unwrap_or_default();
     let spec = RaiseSpec::new(

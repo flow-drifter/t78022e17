@@ -82,7 +82,6 @@ const PAGES: [string, string | RegExp][] = [
   ["/settings?tab=dnssec", "Settings"],
   ["/settings?tab=feeds", "Settings"],
   ["/settings?tab=alerts", "Settings"],
-  ["/settings?tab=edges", "Settings"],
   // Their old addresses, tabs of Settings.
   ["/settings?tab=secrets", "Secrets"],
   ["/settings?tab=export", "Settings"],

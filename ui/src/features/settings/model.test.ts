@@ -144,12 +144,6 @@ describe("the page's own checks keep core's bounds (settings.rs `validate`)", ()
     expect(problems({ "web.session_lifetime": "31d" })).toHaveProperty(["web.session_lifetime"]);
   });
 
-  it("takes a UniFi OS version with a leading v, as core does (`parse_firmware_version`)", () => {
-    expect(problems({ "edges.min_firmware": [{ target: "UCGF", min: "v6.0.17" }, { target: "UDM", min: "5" }] })).toEqual({});
-    for (const min of ["6.x", "", "6..1", "six"]) expect(problems({ "edges.min_firmware": [{ target: "UCGF", min }] }), min).toHaveProperty(["edges.min_firmware"]);
-    expect(problems({ "edges.min_firmware": [{ target: "", min: "6.0" }] })).toHaveProperty(["edges.min_firmware"]);
-  });
-
   it("takes only IP addresses written out as this server's extra addresses, not ranges (`normalize_web_addresses`)", () => {
     expect(problems({ "web.addresses": ["192.168.1.10", "fd00::10"] })).toEqual({});
     expect(problems({ "web.addresses": ["192.168.1.0/24"] })["web.addresses"]).toBe("Every entry must be one IP address, written out; a range is not accepted here. Not an address: 192.168.1.0/24.");
