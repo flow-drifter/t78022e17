@@ -10273,7 +10273,7 @@
         "type": "object"
       },
       "LogTotals": {
-        "description": "`GET logs/totals`: how many records the filters match, by decision (A-31).",
+        "description": "`GET logs/totals`: how many records the filters match, by decision and over time.",
         "properties": {
           "by_decision": {
             "additionalProperties": {
@@ -10292,6 +10292,28 @@
             "description": "The range counted: from (clamped to the retention window, or moved to the oldest hour\ncounted) and to.",
             "type": "string"
           },
+          "most": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/MostOf"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Null unless asked for (`most`)."
+          },
+          "over_time": {
+            "description": "The records of each decision in steps of `step_s`: at most about a hundred.",
+            "items": {
+              "$ref": "#/components/schemas/Line"
+            },
+            "type": "array"
+          },
+          "step_s": {
+            "format": "int64",
+            "type": "integer"
+          },
           "to": {
             "type": "string"
           },
@@ -10306,7 +10328,9 @@
           "by_decision",
           "complete",
           "from",
-          "to"
+          "to",
+          "over_time",
+          "step_s"
         ],
         "type": "object"
       },
@@ -12725,6 +12749,37 @@
           "$ref": "#/components/schemas/ModuleInfo"
         },
         "type": "array"
+      },
+      "MostOf": {
+        "description": "The names and devices with the most of the records counted, ten of each.",
+        "properties": {
+          "blocked_names": {
+            "description": "By the records that were blocked.",
+            "items": {
+              "$ref": "#/components/schemas/TopItem"
+            },
+            "type": "array"
+          },
+          "devices": {
+            "description": "By the device's MAC, else the source address.",
+            "items": {
+              "$ref": "#/components/schemas/TopItem"
+            },
+            "type": "array"
+          },
+          "names": {
+            "items": {
+              "$ref": "#/components/schemas/TopItem"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "names",
+          "blocked_names",
+          "devices"
+        ],
+        "type": "object"
       },
       "NamedState": {
         "enum": [
@@ -31704,6 +31759,15 @@
                 "substring"
               ],
               "type": "string"
+            }
+          },
+          {
+            "description": "Also the names and devices with the most of them.",
+            "in": "query",
+            "name": "most",
+            "required": false,
+            "schema": {
+              "type": "boolean"
             }
           },
           {

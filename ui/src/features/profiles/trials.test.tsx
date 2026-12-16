@@ -129,20 +129,20 @@ describe("a trial's results", () => {
     expect(screen.getByText(`2 devices would have been affected in this time range. ${TRIAL_DEVICE_ROWS}`)).toBeInTheDocument();
   });
 
-  it("shows a seen device's name for an address key, with the address, and nothing to open for one no controller lists or a record without either", async () => {
+  it("names a device as UniFi does, and has nothing to open for an address, for one no controller lists or for a record without either", async () => {
     core(undefined, [
       results({ ...RESULTS, total: 4, devices: [{ key: "192.0.2.11", count: 1 }, { key: "02:aa:bb:cc:dd:02", id: "c-02", count: 1 }, { key: "02:aa:bb:cc:dd:03", count: 1 }, { key: "", count: 1 }] }),
-      { method: "GET", path: "/devices", body: { items: [{ key: "192.0.2.11", addresses: ["192.0.2.11"], macs: [], queries: 4, ptr: "printer.lan" }], truncated: false } },
+      { method: "GET", path: "/unifi/known-devices", body: [{ id: "c-02", edge: "e1", mac: "02:aa:bb:cc:dd:02", name: "Printer", unifi_device: false }] },
     ]);
     renderApp(TRIAL);
     const devices = await screen.findByRole("table", { name: "Devices it would have affected" }, T);
-    const named = await within(devices).findByText("printer.lan", undefined, T);
-    expect(named.closest("a")).toBeNull();
-    expect(named.closest("td")).toHaveTextContent("Source address 192.0.2.11: the edges did not identify the device");
+    const address = await within(devices).findByText("192.0.2.11", undefined, T);
+    expect(address.closest("a")).toBeNull();
+    expect(address.closest("td")).toHaveTextContent("Source address: the edges did not identify the device");
     // A MAC address has an address's letters: it is never taken for one.
-    const mac = within(devices).getByRole("link", { name: "02:aa:bb:cc:dd:02" });
+    const mac = await within(devices).findByRole("link", { name: "Printer" }, T);
     expect(mac.closest("td")).not.toHaveTextContent("Source address");
-    expect(new URL(within(devices).getByRole("link", { name: "All queries of 02:aa:bb:cc:dd:02 under this profile" }).getAttribute("href")!, "http://x").searchParams.get("device")).toBe("c-02");
+    expect(new URL(within(devices).getByRole("link", { name: "All queries of Printer under this profile" }).getAttribute("href")!, "http://x").searchParams.get("device")).toBe("c-02");
     // One no controller lists has neither a page nor a query filter.
     expect(within(within(devices).getByText("02:aa:bb:cc:dd:03").closest("tr") as HTMLElement).queryByRole("link")).toBeNull();
     const none = within(devices).getByText("No device or source address recorded").closest("tr") as HTMLElement;
@@ -196,7 +196,7 @@ describe("a trial's results", () => {
   });
 
   it("marks the device the reader came from, and says the trial is the whole profile's", async () => {
-    core();
+    core(undefined, [{ method: "GET", path: "/unifi/known-devices", body: [{ id: "c-tablet", edge: "e1", mac: "02:aa:bb:cc:dd:01", name: "tablet", unifi_device: false }] }]);
     renderApp(`${TRIAL}?device=c-tablet`);
     expect(await screen.findByText("You came here from the device tablet", undefined, T)).toBeInTheDocument();
     expect(screen.getByText(/A trial, and enforcing it, cover the whole profile, not this device alone\./)).toBeInTheDocument();

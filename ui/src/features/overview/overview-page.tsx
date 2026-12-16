@@ -25,6 +25,7 @@ import { areaOfAlert } from "@/features/alerts/kinds";
 import { busiestAreaSearch } from "@/features/alerts/search";
 import { useAttention } from "@/features/attention/attention";
 import { DeviceLink } from "@/features/devices/link";
+import { DeviceName } from "@/features/devices/names";
 import { sourceAddressOf } from "@/features/devices/mac";
 import { formatCompact, formatNumber, formatPercent } from "@/lib/format";
 import { escapeControl } from "@/lib/text";
@@ -359,8 +360,8 @@ function TopPanel({ kind, title, inv }: { kind: "blocked" | "allowed" | "clients
           {q.data.items.map((it) => (
             <li key={it.key} className="flex items-center justify-between gap-2">
               {kind === "clients" ? (
-                <DeviceLink id={it.id} address={sourceAddressOf(it.key)} search={inv.linkSearch()} className="min-w-0 truncate font-mono text-small underline underline-offset-2">
-                  <SafeText>{it.key}</SafeText>
+                <DeviceLink id={it.id} address={sourceAddressOf(it.key)} search={inv.linkSearch()} className="min-w-0 truncate text-small underline underline-offset-2">
+                  <DeviceName mac={it.key} edge={inv.edge} />
                 </DeviceLink>
               ) : (
                 <Link to="/queries" search={{ ...inv.linkSearch(), name: it.key, match: "exact", decision: kind === "blocked" ? "block" : "allow" } as never} className="min-w-0 truncate font-mono text-small underline underline-offset-2">

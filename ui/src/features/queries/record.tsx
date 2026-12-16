@@ -18,6 +18,7 @@ import { formatInstant, zoneLabel } from "@/lib/time-range";
 import { cn } from "@/lib/utils";
 import { Attribution, Checks, DecisionBadge, Lookups, RecordFlags, Reply, UpstreamAnswer, UpstreamText, WouldBlocks, fetchDetail, reasonText, type LogDetail } from "./evidence";
 import { SinceThen, WhyProfile } from "./context";
+import { DeviceName, useDeviceNames } from "@/features/devices/names";
 import { isIpAddress } from "@/features/network/addresses";
 import { fetchExplain, outcomeText } from "./explain";
 import { NameRuleButton } from "./name-rule";
@@ -163,6 +164,7 @@ function AnswerSource({ r }: { readonly r: LogDetail }) {
 
 /** One query record: the decision and why, what was true at the time, what today's lists say, then the evidence. */
 export function RecordView({ id }: { id: string }) {
+  const nameOf = useDeviceNames();
   const [zone] = useZone();
   const timingWatch = React.useRef<{ id: string; deadline: number; firstUpdate: number } | null>(null);
   const q = useQuery({
@@ -274,7 +276,7 @@ export function RecordView({ id }: { id: string }) {
             )}
             {r.device && (
               <PairBadge k="Device" {...(r.device_id ? { to: "/devices/$id", params: { id: r.device_id } } : { to: "/queries", search: { source: r.source_addr } })}>
-                {r.device}
+                {nameOf(r.device, r.edge)}
               </PairBadge>
             )}
             <PairBadge k="Edge" to="/edges/$edgeId" params={{ edgeId: r.edge }}>
@@ -294,7 +296,7 @@ export function RecordView({ id }: { id: string }) {
               ["Decision", <span className="flex flex-wrap items-center gap-1">{label(DECISION, r.decision)} <Mono>{escapeControl(r.rcode)}</Mono></span>],
               ["Technical reason", reasonText(r.reason) ? <SafeText mono>{reasonText(r.reason)}</SafeText> : "—"],
               ["Source address", <SafeText mono>{r.source_addr}</SafeText>],
-              ["Device", r.device ? <SafeText>{r.device}</SafeText> : <span className="text-muted-foreground">Not identified: only the source address is known</span>],
+              ["Device", r.device ? <span><DeviceName mac={r.device} edge={r.edge} /> <SafeText mono className="text-muted-foreground">{nameOf(r.device, r.edge) === r.device ? "" : r.device}</SafeText></span> : <span className="text-muted-foreground">Not identified: only the source address is known</span>],
               ["Profile", r.profile ? <SafeText mono>{r.profile}</SafeText> : <span className="text-muted-foreground">None applied</span>],
               ["Edge", <SafeText>{r.edge}</SafeText>],
               [

@@ -78,7 +78,8 @@ export function TimeSeriesChart({
   /** Horizontal limits drawn across the chart (e.g. the unit's MemoryHigh and MemoryMax). */
   refLines?: { y: number; label: string }[];
   specs?: SeriesSpec[];
-  kind?: "line" | "area" | "stacked";
+  /** `bars`: stacked counts, each as wide as the step it covers. */
+  kind?: "line" | "area" | "stacked" | "bars";
   height?: number;
   format?: (v: number) => string;
   ariaLabel: string;
@@ -110,7 +111,7 @@ export function TimeSeriesChart({
   const rows = React.useMemo(() => toRows(drawn.map((d) => d.line)), [drawn]);
   // A stacked series that is zero throughout would be drawn along the top of the series under it
   // and read as their line: it gets no mark, and the legend says it has none in the window.
-  const flat = React.useMemo(() => new Set(kind === "stacked" ? drawn.filter((d) => rows.every((r) => !(r as Record<string, unknown>)[d.key])).map((d) => d.key) : []), [kind, drawn, rows]);
+  const flat = React.useMemo(() => new Set(kind === "stacked" || kind === "bars" ? drawn.filter((d) => rows.every((r) => !(r as Record<string, unknown>)[d.key])).map((d) => d.key) : []), [kind, drawn, rows]);
   const [drag, setDrag] = React.useState<{ a: number; b: number } | null>(null);
   if (!hasData(drawn.map((d) => d.line))) {
     return (
@@ -124,6 +125,9 @@ export function TimeSeriesChart({
   const lastRow = rows[rows.length - 1];
   const span = interval ? (interval.to.getTime() - interval.from.getTime()) / 1000 : firstRow && lastRow && rows.length > 1 ? lastRow.t - firstRow.t : 3600;
   const bucket = bucketSeconds(rows);
+  const bars = kind === "bars";
+  // A bar is drawn from its sample to the next one: the last needs an end.
+  const data = bars && lastRow && bucket !== null ? [...rows, { ...lastRow, t: lastRow.t + bucket }] : rows;
   const at = (e: { activeLabel?: string | number } | null | undefined) => (e?.activeLabel === undefined ? null : Number(e.activeLabel));
   const select = onSelectSpan
     ? {
@@ -146,6 +150,10 @@ export function TimeSeriesChart({
         onMouseLeave: () => setDrag(null),
       }
     : {};
+  const fillOf = (key: string) => {
+    if (flat.has(key)) return 0;
+    return bars ? 0.85 : 0.3;
+  };
   const common = (
     <>
       <CartesianGrid strokeDasharray="3 3" stroke="var(--border)" vertical={false} />
@@ -160,7 +168,7 @@ export function TimeSeriesChart({
         stroke="var(--border)"
         minTickGap={40}
       />
-      <YAxis tickFormatter={(v: number) => format(v)} tick={{ fontSize: "var(--text-caption)", fill: "var(--muted-foreground)" }} stroke="var(--border)" width={56} />
+      <YAxis allowDecimals={!bars} tickFormatter={(v: number) => format(v)} tick={{ fontSize: "var(--text-caption)", fill: "var(--muted-foreground)" }} stroke="var(--border)" width={56} />
       <Tooltip
         labelFormatter={(t) => formatInstant(new Date(Number(t) * 1000), zone)}
         formatter={(v, name) => [v === undefined ? "—" : format(Number(v)), name]}
@@ -195,19 +203,20 @@ export function TimeSeriesChart({
               ))}
             </LineChart>
           ) : (
-            <AreaChart data={rows} margin={{ top: 5, right: 10, bottom: 0, left: 0 }} {...select}>
+            <AreaChart data={data} margin={{ top: 5, right: 10, bottom: 0, left: 0 }} {...select}>
               {common}
               {drawn.map((d) => (
                 <Area
                   key={d.key}
                   dataKey={d.key}
                   name={d.label}
-                  stroke={flat.has(d.key) ? "none" : d.color}
+                  type={bars ? "stepAfter" : "linear"}
+                  stroke={bars || flat.has(d.key) ? "none" : d.color}
                   strokeWidth={1.75}
                   strokeDasharray={d.dash}
                   fill={d.color}
-                  fillOpacity={flat.has(d.key) ? 0 : 0.3}
-                  stackId={kind === "stacked" ? "s" : undefined}
+                  fillOpacity={fillOf(d.key)}
+                  stackId={kind === "area" ? undefined : "s"}
                   connectNulls={false}
                   isAnimationActive={false}
                 />
@@ -221,7 +230,7 @@ export function TimeSeriesChart({
           {drawn.map((d) => (
             <li key={d.key} className={flat.has(d.key) ? "flex items-center gap-1.5 text-muted-foreground" : "flex items-center gap-1.5"}>
               <svg width="22" height="8" aria-hidden className="shrink-0">
-                <line x1="0" y1="4" x2="22" y2="4" stroke={d.color} strokeWidth="2.5" strokeDasharray={d.dash} />
+                <line x1="0" y1="4" x2="22" y2="4" stroke={d.color} strokeWidth="2.5" strokeDasharray={bars ? undefined : d.dash} />
               </svg>
               {d.label}
               {flat.has(d.key) && " (none)"}
@@ -231,7 +240,7 @@ export function TimeSeriesChart({
       )}
       <BoundaryLegend boundaries={boundaries} format={format} />
       <figcaption className="mt-1.5 text-caption text-muted-foreground" data-slot="chart-caption">
-        {bucket !== null && `Each point covers ${spanText(bucket)}. `}Times in {zoneLabel(zone, interval?.to)}.{onSelectSpan ? ` ${selectHint}` : ""}
+        {bucket !== null && `Each ${bars ? "bar" : "point"} covers ${spanText(bucket)}. `}Times in {zoneLabel(zone, interval?.to)}.{onSelectSpan ? ` ${selectHint}` : ""}
       </figcaption>
       <details className="mt-1 text-caption" data-slot="chart-table">
         <summary className="w-fit cursor-pointer text-muted-foreground hover:text-foreground">Show these figures as a table</summary>

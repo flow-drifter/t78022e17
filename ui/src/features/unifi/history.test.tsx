@@ -78,7 +78,8 @@ it.each([
   const { calls } = mockApi([{ path: `/logs/${recordId(2)}`, body }]);
   renderApp(`/queries/${recordId(2)}`);
   expect(await screen.findByText(new RegExp(reason))).toBeVisible();
-  expect(calls.some((c) => c.path.startsWith("/unifi/"))).toBe(false);
+  // Only the devices' names are read besides.
+  expect(calls.filter((c) => c.path.startsWith("/unifi/")).map((c) => c.path)).toEqual(["/unifi/known-devices"]);
 });
 
 it("compares the saved port only with a report for this edge and site from the configured controller", async () => {

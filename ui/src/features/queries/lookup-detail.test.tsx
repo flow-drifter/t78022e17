@@ -24,7 +24,7 @@ describe("a record's lookups as core sends them", () => {
   it("shows a lookup's score and time of 0, and no detail for null", async () => {
     const rec = recordDetail(9);
     const lookups = rec.lookups as Rec[];
-    mockApi([{ method: "GET", path: /^\/logs\/[^/]+$/, body: { ...rec, lookups: [{ ...lookups[0], provider: "q0", score: 0, ms: 0, detail: null }] } }]);
+    mockApi([{ method: "GET", path: /^\/logs\/(?!totals)[^/]+$/, body: { ...rec, lookups: [{ ...lookups[0], provider: "q0", score: 0, ms: 0, detail: null }] } }]);
     renderApp("/queries");
     const table = await screen.findByRole("table", { name: "Queries" }, T);
     act(() => (within(table).getAllByText("lookup.example")[0] as HTMLElement).click());

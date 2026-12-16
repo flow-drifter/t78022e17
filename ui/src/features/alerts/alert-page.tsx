@@ -19,6 +19,7 @@ import { client, unwrap } from "@/api/http";
 import type { Alert } from "@/api/types";
 import { alertEffect } from "@/features/attention/attention";
 import { DeviceLink, DeviceQueries } from "@/features/devices/link";
+import { DeviceName } from "@/features/devices/names";
 import { NameRuleButton } from "@/features/queries/name-rule";
 import { formatNumber, formatTime } from "@/lib/format";
 import { ALERT_AREA } from "@/lib/terms";
@@ -95,7 +96,7 @@ function Request({ alert: a, deviceId }: Readonly<{ alert: Alert; deviceId: stri
       "Device",
       <span className="flex flex-wrap items-baseline gap-x-3">
         <DeviceLink id={deviceId} search={scope} className={link}>
-          <SafeText>{device}</SafeText>
+          <DeviceName mac={device} edge={text(d.edge) ?? a.edge} />
         </DeviceLink>
         <DeviceQueries id={deviceId} address={text(d.source_addr)} search={scope} className={`text-small ${link}`}>
           {scope.from ? "View surrounding queries" : "Its queries"}

@@ -3,7 +3,7 @@
 // feeds) and lets them travel to the edges over a few seconds, the way a real save is
 // built, published and applied. Everything else is answered from core's captured fixtures.
 import type { BundleDef, LogRecord } from "../src/api/types";
-import type { components, Protection, Reach } from "../src/api/schema";
+import type { components, LogTotals, Protection, Reach } from "../src/api/schema";
 import { diagnostics } from "./diagnostics";
 import { withInvestigate } from "./investigate";
 import { withNetwork } from "./network";
@@ -251,13 +251,13 @@ function decisionLines(records: LogRecord[], q: URLSearchParams, now: number) {
   };
 }
 
-function searchLogs(s: DemoState, q: URLSearchParams) {
+function matching(s: DemoState, q: URLSearchParams) {
   const from = q.get("from");
   const to = q.get("to");
   const qname = q.get("qname")?.toLowerCase().replace(/\.$/, "");
   const match = q.get("match") ?? "suffix";
   const mac = deviceMacOf(s, q.get("device"));
-  const filtered = s.logs.filter((r) => {
+  return s.logs.filter((r) => {
     if (from && r.ts < from) return false;
     if (to && r.ts >= to) return false;
     if (q.get("edge") && r.edge !== q.get("edge")) return false;
@@ -272,7 +272,34 @@ function searchLogs(s: DemoState, q: URLSearchParams) {
     }
     return true;
   });
-  return pageByKey(filtered, q, logCursorKey);
+}
+
+const searchLogs = (s: DemoState, q: URLSearchParams) => pageByKey(matching(s, q), q, logCursorKey);
+
+/** `GET logs/totals`: the same records, counted by decision, over time and (asked for) by name and device. */
+function totalsOf(s: DemoState, q: URLSearchParams, now: number): LogTotals {
+  const records = matching(s, q);
+  const from = Date.parse(q.get("from") ?? iso(now - 3 * DAY));
+  const to = Date.parse(q.get("to") ?? iso(now));
+  const step_s = [60, 120, 300, 600, 900, 1800, 3600].find((x) => x * 100_000 >= to - from) ?? 3600;
+  const at = (ms: number) => Math.floor(ms / 1000 / step_s);
+  const by_decision: LogTotals["by_decision"] = {};
+  const over_time = ["allow", "block", "refused", "rewrite", "servfail"].map((decision) => {
+    const mine = records.filter((r) => r.decision === decision);
+    by_decision[decision] = mine.length;
+    const points: [number, number][] = Array.from({ length: at(to) - at(from) + 1 }, (_, i) => [(at(from) + i) * step_s, 0]);
+    for (const r of mine) {
+      const point = points[at(Date.parse(r.ts)) - at(from)];
+      if (point) point[1] += 1;
+    }
+    return { name: "decisions", labels: { decision }, edge: null, points };
+  });
+  const most = q.get("most") === "true" ? {
+    names: top(records, (r) => r.qname),
+    blocked_names: top(records.filter((r) => r.decision === "block"), (r) => r.qname),
+    devices: top(records, (r) => r.device ?? r.source_addr).map((t) => ({ ...t, id: deviceIdOf(s, t.key) })),
+  } : null;
+  return { total: records.length, by_decision, complete: true, from: iso(from), to: iso(to), over_time, step_s, most };
 }
 
 const DAY = 86_400_000;
@@ -464,6 +491,7 @@ function rest(s: DemoState, method: string, rawPath: string, q: URLSearchParams,
       if (seg[2] === "safety-findings") return ok({ alerts: [], counts: { warn: 0, allow: 0, complete: true }, findings: page([]) });
     }
     if (path === "/logs") return ok(searchLogs(s, q));
+    if (path === "/logs/totals") return ok(totalsOf(s, q, now));
     if (seg[0] === "logs" && seg.length === 2) {
       const r = s.logs.find((x) => x.id === seg[1]);
       return r ? ok(detailOf(s, r)) : notFound("record");

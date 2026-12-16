@@ -22,7 +22,7 @@ describe("a lookup's detail is a JSON object in the record view too", () => {
     const rec = recordDetail(9);
     const lookups = rec.lookups as Rec[];
     const detail = { server: "9.9.9.9", note: "<img src=x onerror=alert(1)>", nested: { list: ["a\u0007b"] } };
-    mockApi([{ method: "GET", path: /^\/logs\/[^/]+$/, body: { ...rec, lookups: [{ ...lookups[0], detail }, { ...lookups[0], provider: "q8", detail: null }] } }]);
+    mockApi([{ method: "GET", path: /^\/logs\/(?!totals)[^/]+$/, body: { ...rec, lookups: [{ ...lookups[0], detail }, { ...lookups[0], provider: "q8", detail: null }] } }]);
     renderApp("/queries");
     const table = await screen.findByRole("table", { name: "Queries" }, T);
     await user.click((await within(table).findAllByText("lookup.example", undefined, T))[0]!);
