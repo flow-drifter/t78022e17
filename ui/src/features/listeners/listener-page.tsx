@@ -81,7 +81,7 @@ export const LABELS = {
 };
 
 // Core names a problem by its path; these fields are a part of one, or hold it under another name.
-const PATHS: Partial<Record<keyof ListenerValues, string>> = {
+export const PATHS: Partial<Record<keyof ListenerValues, string>> = {
   where: "bind",
   ip: "bind",
   port: "bind",

@@ -34,9 +34,24 @@ describe("what is found", () => {
     expect(limit?.fits?.({ provider: null })).toBe(false);
   });
 
+  it("leaves out what an object cannot show: another protocol's settings, an upstream a preset builds", () => {
+    const fits = (entity: string, path: string, object: object) => FOUND_SETTINGS.find((s) => s.holder?.entity === entity && s.path === path)?.fits?.(object);
+    expect(fits("listeners", "udp_payload", { proto: "dns" })).toBe(true);
+    expect(fits("listeners", "udp_payload", { proto: "doh" })).toBe(false);
+    expect(fits("listeners", "api", { proto: "dot" })).toBe(false);
+    expect(fits("listeners", "name", { proto: "dot" })).toBe(true);
+    expect(fits("upstreams", "ip", { owner: null })).toBe(true);
+    expect(fits("upstreams", "ip", { owner: "quad9" })).toBe(false);
+  });
+
+  it("finds a listener's setting by core's path and focuses it by its form's", () => {
+    expect(findSettings("idle_timeout_ms")[0]).toMatchObject({ label: "Close an idle connection after", path: "idle_timeout_s" });
+    expect(labels("mozilla roots")).toEqual(["Trust Mozilla's roots too"]);
+  });
+
   it("knows a page of an object from a list, a trial or a new one", () => {
     expect(holderAt("/profiles/kids")).toMatchObject({ holder: { one: "profile" }, id: "kids" });
-    expect(holderAt("/unifi-devices/e1/d1")).toMatchObject({ holder: { one: "edge" }, id: "e1" });
+    expect(holderAt("/unifi-devices/e1/d1")).toMatchObject({ holder: { one: "edge" }, id: "e1", device: "d1" });
     for (const p of ["/profiles", "/profiles/kids/trials/b", "/new/profile", "/settings"]) expect(holderAt(p)).toBeNull();
   });
 });
@@ -73,6 +88,18 @@ describe("Find a setting", () => {
     await waitFor(() => expect(screen.getByLabelText("Grace after an answer expires")).toHaveFocus(), T);
     expect(router.state.location.pathname).toBe("/profiles/kids");
     expect(screen.getByText("Unsaved changes")).toBeInTheDocument();
+  });
+
+  it("gives the focus back when it is closed without a choice", async () => {
+    const user = userEvent.setup();
+    core();
+    renderApp("/profiles/kids?tab=settings");
+    const name = await screen.findByLabelText("Name", undefined, T);
+    name.focus();
+    await user.keyboard("{Control>}k{/Control}");
+    await waitFor(() => expect(screen.getByRole("textbox", { name: "Find a setting" })).toHaveFocus(), T);
+    await user.keyboard("{Escape}");
+    await waitFor(() => expect(name).toHaveFocus(), T);
   });
 
   it("says when nothing matches, and when no object has the setting", async () => {

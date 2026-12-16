@@ -4,7 +4,7 @@
 // to keep here.
 import type { LinkProps } from "@tanstack/react-router";
 import type { EntityKind } from "@/api/entities";
-import type { FeedDef } from "@/api/types";
+import type { FeedDef, ListenerDef, UpstreamDef } from "@/api/types";
 import { partOf, type Part } from "@/components/patterns/steps";
 import { BUNDLE_LABELS } from "@/features/bundles/settings";
 import { LABELS as EDGE_LABELS } from "@/features/edges/settings";
@@ -13,12 +13,13 @@ import { PROVIDER_LABELS } from "@/features/feed-providers/settings";
 import { PROVIDER_PARTS } from "@/features/feed-providers/steps";
 import { FEED_LABELS, gateSpecs } from "@/features/feeds/settings";
 import { FEED_PARTS } from "@/features/feeds/steps";
-import { LABELS as LISTENER_LABELS } from "@/features/listeners/listener-page";
+import { LABELS as LISTENER_LABELS, PATHS as LISTENER_PATHS } from "@/features/listeners/listener-page";
 import { LOOKUP_LABELS } from "@/features/lookup-providers/settings";
 import { LOOKUP_PARTS } from "@/features/lookup-providers/steps";
 import { FIELDS } from "@/features/profiles/model";
 import { PROFILE_PARTS } from "@/features/profiles/steps";
 import { SETTINGS, tabLabel } from "@/features/settings/model";
+import { LABELS as TRUST_STORE_LABELS } from "@/features/trust-stores/trust-store-form";
 import { LABELS as GROUP_LABELS } from "@/features/upstreams/group-page";
 import { LABELS as UPSTREAM_LABELS } from "@/features/upstreams/upstream-page";
 import { LABELS as ZONE_LABELS } from "@/features/upstreams/zone-page";
@@ -45,6 +46,8 @@ export interface FoundSetting {
   search: Record<string, string>;
   /** What it does, where the page has it as text. */
   help?: string;
+  /** Core's path, where the form knows the setting by another. */
+  corePath?: string;
   /** Whether one of the holder's objects has it, where not all do. */
   fits?: (object: unknown) => boolean;
 }
@@ -84,6 +87,7 @@ const BUNDLE: Holder = { one: "bundle", many: "Bundles", entity: "bundles", to: 
 const UPSTREAM: Holder = { one: "upstream", many: "Upstreams", entity: "upstreams", to: "/upstreams/$upstreamId", param: "upstreamId" };
 const GROUP: Holder = { one: "upstream group", many: "Upstream groups", entity: "upstream-groups", to: "/upstream-groups/$groupId", param: "groupId" };
 const ZONE: Holder = { one: "forward zone", many: "Forward zones", entity: "forward-zones", to: "/forward-zones/$zoneId", param: "zoneId" };
+const TRUST_STORE: Holder = { one: "trust store", many: "Trust stores", entity: "trust-stores", to: "/trust-stores/$storeId", param: "storeId" };
 const LISTENER: Holder = { one: "listener", many: "Listeners", entity: "listeners", to: "/listeners/$listenerId", param: "listenerId" };
 
 const profileLabels = Object.fromEntries(Object.entries(FIELDS).map(([path, f]) => [path, f.label]));
@@ -95,6 +99,10 @@ function inProfile(path: string): Place {
 /** A manual list has no download to judge, so most gates are not on its page. */
 const hasGate = (path: string) => (feed: unknown) => gateSpecs(feed as FeedDef).some((g) => g.path === path && g.applies?.applies !== false);
 
+/** The listener settings that only some protocols have. */
+const LISTENER_PROTO: Record<string, ListenerDef["proto"][]> = { udp_payload: ["dns"], "tls.managed": ["dot", "doh"], api: ["doh"] };
+const hasProto = (path: string) => (l: unknown) => LISTENER_PROTO[path]?.includes((l as ListenerDef).proto) ?? true;
+
 export const FOUND_SETTINGS: FoundSetting[] = [
   ...of(PROFILE, profileLabels, inProfile),
   ...of(EDGE, EDGE_LABELS, inPart(EDGE_PARTS)),
@@ -102,10 +110,12 @@ export const FOUND_SETTINGS: FoundSetting[] = [
   ...of(FEED_PROVIDER, PROVIDER_LABELS, inPart(PROVIDER_PARTS)),
   ...of(FEED, FEED_LABELS, inPart(FEED_PARTS)).map((s) => ({ ...s, fits: s.path.startsWith("update_gates.") ? hasGate(s.path) : undefined })),
   ...of(BUNDLE, BUNDLE_LABELS, onSettings),
-  ...of(UPSTREAM, UPSTREAM_LABELS, onPage),
+  // One a group's preset builds (`owner`) has no settings of its own.
+  ...of(UPSTREAM, UPSTREAM_LABELS, onPage).map((s) => ({ ...s, fits: (u: unknown) => !(u as UpstreamDef).owner })),
   ...of(GROUP, GROUP_LABELS, onPage),
   ...of(ZONE, ZONE_LABELS, onPage),
-  ...of(LISTENER, LISTENER_LABELS, onPage),
+  ...of(TRUST_STORE, TRUST_STORE_LABELS, onPage),
+  ...of(LISTENER, LISTENER_LABELS, onPage).map((s) => ({ ...s, corePath: LISTENER_PATHS[s.path as keyof typeof LISTENER_PATHS], fits: hasProto(s.path) })),
   ...SETTINGS.map((s): FoundSetting => ({ path: s.key, label: s.label, holder: null, place: tabLabel(s.tab), search: { tab: s.tab }, help: s.help })),
 ];
 
@@ -120,7 +130,7 @@ export function findSettings(typed: string, here?: Holder | null): FoundSetting[
   const want = words(typed);
   if (want.length === 0) return [];
   const score = (s: FoundSetting): number => {
-    const fields = [words(s.label), words(`${s.place ?? ""} ${s.holder?.many ?? "Settings"} ${s.path}`), words(s.help ?? "")];
+    const fields = [words(s.label), words(`${s.place ?? ""} ${s.holder?.many ?? "Settings"} ${s.path} ${s.corePath ?? ""}`), words(s.help ?? "")];
     let worst = 0;
     for (const w of want) {
       const at = fields.findIndex((f) => f.some((x) => x.startsWith(w)));
@@ -135,10 +145,10 @@ export function findSettings(typed: string, here?: Holder | null): FoundSetting[
     .map((x) => x.s);
 }
 
-/** The holder whose object's page is at `pathname`, with the object's id. A gateway's page is its edge's. */
-export function holderAt(pathname: string): { holder: Holder; id: string } | null {
+/** The holder whose object's page is at `pathname`, with the object's id. A UniFi device's page (`device`) is its edge's when it is the gateway the edge runs on. */
+export function holderAt(pathname: string): { holder: Holder; id: string; device?: string } | null {
   const [, area, id, ...rest] = pathname.split("/");
-  if (area === "unifi-devices" && id) return { holder: EDGE, id: decodeURIComponent(id) };
+  if (area === "unifi-devices" && id) return { holder: EDGE, id: decodeURIComponent(id), device: decodeURIComponent(rest[0] ?? "") };
   if (!area || !id || rest.length > 0) return null;
   const holder = FOUND_SETTINGS.find((s) => s.holder?.to?.startsWith(`/${area}/`))?.holder;
   return holder ? { holder, id: decodeURIComponent(id) } : null;

@@ -2,13 +2,15 @@
 // with the cursor on its control. A setting of a kind of object asks which one, unless that
 // kind's page is open already or there is only one.
 import * as React from "react";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useLocation, useNavigate } from "@tanstack/react-router";
 import { ChevronRightIcon } from "lucide-react";
 import { ErrorState, LoadingState } from "@/components/patterns/states";
 import { SafeText } from "@/components/patterns/text";
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
-import { useEdges, useEntities } from "@/api/queries";
+import { qk, useEdges, useEntities } from "@/api/queries";
+import { gateways, reportQuery } from "@/features/unifi/reports";
 import { findSettings, holderAt, type FoundSetting, type Holder } from "./settings";
 
 /** The most results listed: past it, another word narrows them faster than reading. */
@@ -97,23 +99,41 @@ function More({ n, none }: Readonly<{ n: number; none: string }>) {
 export default function FindSettingDialog({ onClose }: Readonly<{ onClose: () => void }>) {
   const navigate = useNavigate();
   const here = holderAt(useLocation({ select: (l) => l.pathname }));
+  const reports = useQuery({ ...reportQuery(true, here?.id), enabled: here?.device !== undefined });
+  const isOpen = here?.device === undefined || gateways(reports.data ?? []).get(here.id)?.id === here.device;
+  // The open object, as its page read it: whether it has a setting.
+  const qc = useQueryClient();
+  const current = here && here.holder.entity !== "edges" ? qc.getQueryData(qk.entity(here.holder.entity, here.id)) : undefined;
   const [typed, setTyped] = React.useState("");
   const [asking, setAsking] = React.useState<(FoundSetting & { holder: Holder }) | null>(null);
   const found = findSettings(typed, here?.holder);
+  // What has the focus when the search opens gets it back, unless a setting is chosen.
+  const [opener] = React.useState(() => document.activeElement as HTMLElement | null);
+  const chosen = React.useRef(false);
   const open = (s: FoundSetting, id?: string) => {
+    chosen.current = true;
     onClose();
     // The page starts at its top, as any other; from there its form scrolls to the setting, which the router's own reset would undo.
     window.scrollTo(0, 0);
-    void navigate({ resetScroll: false, to: s.holder ? s.holder.to : "/settings", params: (s.holder && id !== undefined ? { [s.holder.param]: id } : {}) as never, search: s.search as never, state: { field: s.path } });
+    const to = s.holder ? s.holder.to : "/settings";
+    const params = s.holder && id !== undefined ? { [s.holder.param]: id } : {};
+    // The object that is open stays at its own address: leaving it for another would ask about its draft.
+    const stay = s.holder !== null && s.holder === here?.holder && id === here.id && isOpen;
+    void navigate({ resetScroll: false, to: stay ? "." : to, params: (stay ? true : params) as never, search: s.search as never, state: { field: s.path } });
   };
   const choose = (s: FoundSetting) => {
     if (s.holder === null) open(s);
-    else if (here?.holder === s.holder) open(s, here.id);
+    else if (here?.holder === s.holder && (!current || (s.fits?.(current) ?? true))) open(s, here.id);
     else setAsking({ ...s, holder: s.holder });
   };
   return (
     <Dialog open onOpenChange={(o) => !o && onClose()}>
-      <DialogContent className="top-[10dvh] translate-y-0 sm:max-w-xl" onKeyDown={onArrows} data-slot="find-setting">
+      <DialogContent className="top-[10dvh] translate-y-0 sm:max-w-xl" onKeyDown={onArrows} data-slot="find-setting"
+        onCloseAutoFocus={(e) => {
+          e.preventDefault();
+          if (!chosen.current) opener?.focus();
+        }}
+      >
         <DialogHeader>
           <DialogTitle>{asking ? `${asking.label}: which ${asking.holder.one}?` : "Find a setting"}</DialogTitle>
           <DialogDescription>{asking ? "Each has its own value." : "By its name, where it is, or what it does."}</DialogDescription>
