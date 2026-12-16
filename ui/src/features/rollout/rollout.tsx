@@ -12,6 +12,7 @@ import { formatRelative } from "@/lib/format";
 import { ROLLOUT_REASON, term } from "@/lib/terms";
 import { escapeControl } from "@/lib/text";
 import { FOLLOW_MAX_MS, endFollow, startFollow, useFollow, useFollowClock, type Follow } from "./follow";
+import { EdgeLink } from "@/features/edges/edge-link";
 
 // Where a change is on its way to the edges (DESIGN §6.4), as core states it (API-NEEDS A-3): each
 // edge's status carries its rollout items (published, applied, state and why not), the same items
@@ -75,9 +76,9 @@ export function itemRollout(item: RolloutItem, edge: Pick<FleetEdge, "online" | 
 
 function edgeLink(e: EdgeView) {
   return (
-    <Link to="/edges/$edgeId" params={{ edgeId: e.id ?? "" }} className="underline underline-offset-2">
+    <EdgeLink edge={e.id ?? ""} className="underline underline-offset-2">
       <SafeText>{e.name || e.id}</SafeText>
-    </Link>
+    </EdgeLink>
   );
 }
 

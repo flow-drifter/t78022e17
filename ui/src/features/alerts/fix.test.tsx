@@ -58,18 +58,19 @@ describe("what corrects an alert", () => {
       const { how, places } = fixOf(full(kind), "c-tv");
       expect(how, kind).not.toBe("Check what it is about.");
       expect(places.length, kind).toBeGreaterThan(0);
-      for (const p of places) {
+      for (const place of places) {
+        const p = "edge" in place ? { to: "/unifi-devices/$id", search: place.search } : place;
         expect(Object.keys(router.routesByPath), `${kind}: ${p.to}`).toContain(p.to);
         // A tab the page does not know is dropped from the address, so it would open another one.
-        const validate = router.routesByPath[p.to as "/edges/$edgeId"].options.validateSearch as (s: object) => Record<string, unknown>;
+        const validate = router.routesByPath[p.to as "/unifi-devices/$id"].options.validateSearch as (s: object) => Record<string, unknown>;
         if (p.search?.tab && p.to !== "/settings") expect(validate(p.search).tab, `${kind}: ${p.to}`).toBe(p.search.tab);
       }
     }
   });
 
   it("leaves out what the alert does not name, and gives a kind core adds later the objects it names", () => {
-    expect(fixOf(alert("bundle_over_budget", { bundle: "b1" })).places.map((p) => p.to)).toEqual(["/bundles/$bundleId"]);
-    expect(fixOf(alert("toString", { edge: "e1" })).places.map((p) => p.to)).toEqual(["/edges/$edgeId"]);
+    expect(fixOf(alert("bundle_over_budget", { bundle: "b1" })).places).toMatchObject([{ to: "/bundles/$bundleId" }]);
+    expect(fixOf(alert("toString", { edge: "e1" })).places).toMatchObject([{ edge: "e1" }]);
   });
 });
 

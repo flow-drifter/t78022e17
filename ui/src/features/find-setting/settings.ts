@@ -77,7 +77,8 @@ const onSettings = (): Place => ({ search: { tab: "settings" } });
 const onPage = (): Place => ({ search: {} });
 
 const PROFILE: Holder = { one: "profile", many: "Profiles", entity: "profiles", to: "/profiles/$profileId", param: "profileId" };
-const EDGE: Holder = { one: "edge", many: "Edges", entity: "edges", to: "/edges/$edgeId", param: "edgeId" };
+/** An edge's settings are on its gateway's page, so its id here is its gateway's. */
+const EDGE: Holder = { one: "edge", many: "Edges", entity: "edges", to: "/unifi-devices/$id", param: "id" };
 const FEED: Holder = { one: "feed", many: "Feeds", entity: "feeds", to: "/feeds/$feedId", param: "feedId" };
 const FEED_PROVIDER: Holder = { one: "feed provider", many: "Feed providers", entity: "feed-providers", to: "/feed-providers/$providerId", param: "providerId" };
 const LOOKUP: Holder = { one: "lookup provider", many: "Lookup providers", entity: "lookup-providers", to: "/lookup-providers/$providerId", param: "providerId" };
@@ -137,14 +138,10 @@ export function findSettings(typed: string, here?: Holder | null): FoundSetting[
     .map((x) => x.s);
 }
 
-/**
- * The holder whose object's page is at `pathname`, with the object's id. A UniFi device's page is its edge's when it is
- * the gateway the edge runs on: its address names the device (`device`), not the edge.
- */
-export function holderAt(pathname: string): { holder: Holder; id: string } | { holder: Holder; device: string } | null {
+/** The holder whose object's page is at `pathname`, with the object's id. A UniFi device's page is an edge's only when the device is the edge's gateway. */
+export function holderAt(pathname: string): { holder: Holder; id: string } | null {
   const [, area, id, ...rest] = pathname.split("/");
   if (!area || !id || rest.length > 0) return null;
-  if (area === "unifi-devices") return { holder: EDGE, device: decodeURIComponent(id) };
   const holder = FOUND_SETTINGS.find((s) => s.holder?.to?.startsWith(`/${area}/`))?.holder;
   return holder ? { holder, id: decodeURIComponent(id) } : null;
 }

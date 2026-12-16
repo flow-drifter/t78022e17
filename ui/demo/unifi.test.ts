@@ -37,6 +37,17 @@ describe("UniFi demo", () => {
     expect(get("profile-usage")).toContainEqual(expect.objectContaining({ profile: "default", edges: ["e-home", "e-cabin"] }));
   });
 
+  it("lists a new edge's gateway once its controller is connected, and keeps it when the controller is removed", () => {
+    const { request, get } = demo();
+    const gateway = () => (request("GET", "/edges/e-office").body as { gateway_id: string | null }).gateway_id;
+    expect(gateway()).toBeNull();
+    request("PUT", "/unifi/controllers/e-office", { url: "https://office.example", api_key_secret: "unifi_key" });
+    expect(get("devices?edge=e-office")).toMatchObject([{ id: gateway(), name: "Office gateway", is_gateway: true }]);
+    const id = gateway();
+    request("DELETE", "/unifi/controllers/e-office");
+    expect(gateway()).toBe(id);
+  });
+
   it("previews a change without saving, then updates only the intended clients", () => {
     const { get, request, home, clients } = demo();
     const binding = get<BindingView[]>("bindings").find(b => b.object === ids.main && !b.additional)!;

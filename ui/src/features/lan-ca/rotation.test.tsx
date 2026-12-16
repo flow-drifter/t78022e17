@@ -74,7 +74,7 @@ describe("the current root and a zones change", () => {
     const edges = screen.getByRole("region", { name: "Edge certificates" });
     const row = (await within(edges).findByRole("link", { name: "e1" }, T)).closest("tr")!;
     await waitFor(() => expect(within(row).getByText("Another root")).toBeInTheDocument(), T);
-    expect(within(row).getByRole("link", { name: "e1" })).toHaveAttribute("href", "/edges/e-5fe9fbe4");
+    expect(within(row).getByRole("link", { name: "e1" })).toHaveAttribute("href", "/new/edge/e-5fe9fbe4");
     expect(within(row).getByText(FRESH.lanca.fingerprint)).toBeInTheDocument();
     expect(edges).toHaveTextContent("0 of 1 certificate is from the current root; 1 on another root.");
     // Its own rotation is no change "elsewhere": the draft is based on the new root.

@@ -51,7 +51,7 @@ export interface Consumer {
   to?: LinkProps["to"];
   params?: Record<string, string>;
   /** The page's search, where it opens on a part of the page (a Settings tab). */
-  search?: Record<string, string>;
+  search?: Record<string, unknown>;
   /** What happens to it: "gets another profile". */
   effect?: string;
 }

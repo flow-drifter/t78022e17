@@ -123,7 +123,7 @@ it("an offline edge says its lines can be read only while it is connected, with 
   expect(await screen.findByText("This edge isn't connected: its lines can be read only while it is.")).toBeInTheDocument();
   expect(screen.getByText(/^Offline · last seen /)).toBeInTheDocument();
   expect(screen.getByText("On its SSD")).toBeInTheDocument();
-  expect(screen.getByRole("link", { name: "open the edge" })).toHaveAttribute("href", "/edges/e1");
+  expect(screen.getByRole("link", { name: "open the edge" })).toHaveAttribute("href", "/new/edge/e1");
   expect(screen.queryByRole("list", { name: "Diagnostic lines" })).toBeNull();
   expect(screen.queryByText("No lines match")).toBeNull();
   expect(calls.some((c) => c.path.startsWith("/diagnostics/edges/"))).toBe(false);

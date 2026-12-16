@@ -124,7 +124,7 @@ describe("Overview", () => {
     expect(within(list).getAllByRole("listitem")[0]).toHaveTextContent(/configuration error|Alert 2|disk/i);
     expect(needs).toHaveTextContent("7 items, from 2 open alerts grouped by cause and what waits without an alert. The same list as in the top bar.");
     expect(within(list).getByRole("link", { name: /Open secrets/ })).toHaveAttribute("href", "/secrets");
-    expect(within(list).getByRole("link", { name: /Open edges/ })).toHaveAttribute("href", "/edges");
+    expect(within(list).getByRole("link", { name: /Review/ })).toHaveAttribute("href", "/new/edge");
     expect(within(list).getByRole("link", { name: /Open Status/ })).toHaveAttribute("href", "/system");
     expect(within(list).getAllByRole("link", { name: /Show/ })[0]).toHaveAttribute("href", "/#configuration");
     // Where "Show" leads: the problems themselves, each with its object.
@@ -177,7 +177,7 @@ describe("Overview", () => {
     expect(screen.getByRole("button", { name: "No alert is open; 1 condition is being watched" })).toHaveTextContent("1 watched");
     const edges = await panel("Edges");
     expect(edges).toHaveTextContent("0 of 1 edge online");
-    expect(within(edges).getByRole("link", { name: "Garage" })).toHaveAttribute("href", "/edges/e-cacc845b");
+    expect(within(edges).getByRole("link", { name: "Garage" })).toHaveAttribute("href", "/unifi-devices/gw-cacc845b");
     expect(edges).toHaveTextContent("is offline. It keeps filtering with the configuration it last applied.");
   });
 

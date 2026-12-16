@@ -115,7 +115,7 @@ async fn the_real_edge_converges_reports_and_ships_logs() {
                 .any(|p| p.key == fp)
         })
         .await,
-        "the edge's key shows up under Edges → Pending"
+        "the edge's key shows up as waiting for approval"
     );
     let out = picket_core::edges::approve_pending(
         &c.state.config,

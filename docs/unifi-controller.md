@@ -23,9 +23,9 @@ of that object, including other applications.
    hostname while local DNS is unavailable. Avoid a resolver that depends on
    this integration starting first.
 2. Create an API key with an account that administers Network, and save it in
-   Picket’s secret store. On the edge's page, open the **UniFi** tab, provide the console URL
-   and select the saved key. There is no site to choose: the edge reads the
-   controller's one site.
+   Picket’s secret store. After its name and key, adding an edge asks for the console URL and
+   this API key; the same form is on the **UniFi** tab of the gateway's page afterwards. There is
+   no site to choose: the edge reads the controller's one site.
 
    Picket needs that role to change group membership, tags and DNS redirects.
    A view-only key is refused like a wrong one: the edge reports the condition
@@ -36,9 +36,9 @@ of that object, including other applications.
    independently. After certificate replacement, verify the new fingerprint
    before updating it.
 4. Confirm the reported site, controller status, permissions and last
-   successful read on the edge's **UniFi** tab. Expect DNS to be refused until
-   a valid assignment grants access. Plan this change with local management
-   access available.
+   successful read on the **UniFi** tab of the gateway's page, which opens after the first
+   complete read. Expect DNS to be refused until a valid assignment grants access. Plan this
+   change with local management access available.
 5. In **Networks**, select the edge, assign an ordinary DNS profile and
    preview the effect before saving. Add named profiles only where needed.
    A network without a profile keeps UniFi's own DNS, unfiltered. If only some of

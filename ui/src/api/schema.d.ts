@@ -2845,6 +2845,12 @@ export type EdgeView = {
      */
     firewall?: EdgeFirewall;
     /**
+     * The UniFi controller's ID of the gateway the edge runs on, which addresses the edge's page.
+     * Null until core has a complete read of the edge's controller; kept when the controller's
+     * settings change.
+     */
+    gateway_id?: string | null;
+    /**
      * Stable id (`[a-z0-9-]`); generated when left out.
      */
     id?: string;
@@ -6116,7 +6122,7 @@ export type Pending = {
 };
 
 /**
- * An unknown key that tried to connect (shown under Edges → Pending).
+ * An unknown key that tried to connect (shown under UniFi Devices → Add edge).
  */
 export type PendingEdge = {
     addr?: string | null;

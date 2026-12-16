@@ -21,6 +21,8 @@ import { StatusText } from "@/components/patterns/status";
 import { SafeText } from "@/components/patterns/text";
 import { TimeRangeBar } from "@/components/patterns/time-range";
 import { Skeleton } from "@/components/ui/skeleton";
+import { EdgeLink } from "@/features/edges/edge-link";
+import { EDGES } from "@/features/edges/search";
 import { areaOfAlert } from "@/features/alerts/kinds";
 import { busiestAreaSearch } from "@/features/alerts/search";
 import { useAttention } from "@/features/attention/attention";
@@ -79,7 +81,7 @@ function EdgesNow() {
   const total = fromQuery(edges, (d) => ok(d.length));
   const offline = edges.data?.filter((e) => !e.status?.online) ?? [];
   return (
-    <Panel title="Edges" actions={<Link to="/edges" className="text-small font-medium underline underline-offset-2">All edges</Link>}>
+    <Panel title="Edges" actions={<Link to={EDGES.to} search={EDGES.search} className="text-small font-medium underline underline-offset-2">All edges</Link>}>
       <div className="space-y-1.5 text-body">
         <div>
           <Value value={online} /> of {count(total, "edge", "edges")} online
@@ -90,9 +92,9 @@ function EdgesNow() {
             {offline.slice(0, 5).map((e) => (
               <li key={e.id}>
                 <StatusText tone="attention">
-                  <Link to="/edges/$edgeId" params={{ edgeId: e.id ?? "" }} className="underline underline-offset-2">
+                  <EdgeLink edge={e.id ?? ""} className="underline underline-offset-2">
                     <SafeText>{e.name || e.id || ""}</SafeText>
-                  </Link>{" "}
+                  </EdgeLink>{" "}
                   {e.status?.last_seen ? "is offline. It keeps filtering with the configuration it last applied." : "has never connected to core."}
                 </StatusText>
               </li>

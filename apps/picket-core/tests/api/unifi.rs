@@ -2542,6 +2542,43 @@ async fn a_policy_is_turned_off_whatever_became_of_its_network() {
     );
 }
 
+/// An edge names its gateway from the first complete read that lists one, and keeps it while a
+/// changed controller has not been read. Of two gateways it names a connected one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_edge_keeps_its_gateway_while_its_controller_is_replaced() {
+    let (c, e1, e2) = setup(json!({})).await;
+    let gateway =
+        async |edge: &FakeEdge| get(&c, &format!("/edges/{}", edge.id)).await.1["gateway_id"].clone();
+    assert_eq!(gateway(&e1).await, Value::Null, "no read yet");
+    let at = c.state.clock.now() - jiff::SignedDuration::from_secs(60);
+    let after = |s| at + jiff::SignedDuration::from_secs(s);
+    post_read(&c, &e1, &read("gw-1", at, false, "Tablet")).await;
+    assert_eq!(gateway(&e1).await, Value::Null, "an incomplete read");
+    post_read(&c, &e1, &read("gw-2", after(10), true, "Tablet")).await;
+    assert_eq!(gateway(&e1).await, "d-1");
+    assert_eq!(gateway(&e2).await, Value::Null, "another edge's read");
+
+    connect(&c, &e1, json!({"url": "https://192.168.1.2"})).await;
+    let (_, devices) = get(&c, &format!("/unifi/devices?edge={}", e1.id)).await;
+    assert_eq!(devices, json!([]), "the old controller's inventory is gone");
+    assert_eq!(gateway(&e1).await, "d-1", "its gateway is not");
+
+    // A standby gateway does not take over from the one that is known, until that one is gone.
+    let mut pair = read("gw-3", after(20), true, "Tablet");
+    let mut standby = pair["site"]["devices"][0].clone();
+    standby["id"] = json!("d-0");
+    standby["mac"] = json!("dd:00:00:00:00:00");
+    pair["site"]["devices"].as_array_mut().unwrap().push(standby);
+    post_read(&c, &e1, &pair).await;
+    assert_eq!(gateway(&e1).await, "d-1");
+    pair["read_id"] = json!("gw-4");
+    pair["started_at"] = json!(picket_api::time::format_micros(&after(30)));
+    pair["observed_at"] = pair["started_at"].clone();
+    pair["site"]["devices"][0]["connected"] = json!(false);
+    post_read(&c, &e1, &pair).await;
+    assert_eq!(gateway(&e1).await, "d-0");
+}
+
 /// A MAC the controller lists both as a client and as a UniFi device is found by either ID, and the
 /// next complete read's IDs replace the last one's.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

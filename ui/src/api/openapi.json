@@ -5711,6 +5711,13 @@
             },
             "description": "How long an answer waits for its firewall entries."
           },
+          "gateway_id": {
+            "description": "The UniFi controller's ID of the gateway the edge runs on, which addresses the edge's page.\nNull until core has a complete read of the edge's controller; kept when the controller's\nsettings change.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "id": {
             "default": "",
             "description": "Stable id (`[a-z0-9-]`); generated when left out.",
@@ -13369,7 +13376,7 @@
         "type": "object"
       },
       "PendingEdge": {
-        "description": "An unknown key that tried to connect (shown under Edges → Pending).",
+        "description": "An unknown key that tried to connect (shown under UniFi Devices → Add edge).",
         "properties": {
           "addr": {
             "type": [

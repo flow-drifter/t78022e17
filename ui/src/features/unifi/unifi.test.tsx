@@ -8,7 +8,9 @@ import { renderApp } from "@/test/render";
 
 const T = { timeout: 5000 };
 const scope = { edge: "north" };
-const north = { ...(fixtures as unknown as Record<string, { items: Record<string, unknown>[] }>)["/edges"]!.items[0], id: "north", name: "North" };
+/** The gateway of `north`: the edge's page is the gateway's. */
+const GATEWAY = "665f1c2ab7e4d90012ab3402";
+const north = { ...(fixtures as unknown as Record<string, { items: Record<string, unknown>[] }>)["/edges"]!.items[0], id: "north", name: "North", gateway_id: GATEWAY as string | null };
 const seen = "2026-03-10T12:00:00Z";
 const refused = { ordinary: { refusal: "network_unassigned" }, named: { profiles: [], refusal: "network_unassigned" } };
 const granted = { ordinary: { profile: "kids", selected: "group_profile" }, named: { profiles: ["kids"] } };
@@ -454,8 +456,8 @@ describe("Network paths", () => {
 
 describe("UniFi configuration", () => {
   it("does not fetch a missing controller or expose write actions during first setup", async () => {
-    const { calls } = mockApi([{ path: "/edges", body: { items: [north], next_cursor: null } }]);
-    renderApp("/edges/north/unifi");
+    const { calls } = mockApi([{ path: "/edges", body: { items: [{ ...north, gateway_id: null }], next_cursor: null } }]);
+    renderApp("/new/edge/north");
     expect(await screen.findByRole("button", { name: "Save controller" }, T)).toBeDisabled();
     expect(screen.getByText(/the edge refuses DNS/)).toBeVisible();
     expect(screen.getByLabelText("Refresh interval (seconds)")).toHaveValue(300);
@@ -467,7 +469,7 @@ describe("UniFi configuration", () => {
   it("updates the edge's own controller by name and omits read-only configuration fields", async () => {
     const user = userEvent.setup();
     const { calls } = inventory(false, [{ method: "PUT", path: "/unifi/controllers/north", body: controller() }]);
-    renderApp("/edges/north/unifi");
+    renderApp(`/unifi-devices/${GATEWAY}/unifi`);
     await user.click(await screen.findByRole("button", { name: "Save controller" }, T));
     await waitFor(() => expect(calls.find((c) => c.method === "PUT")).toMatchObject({
       path: "/unifi/controllers/north",
@@ -488,7 +490,7 @@ describe("UniFi configuration", () => {
         site: { freshness: "missing" }, state: "missing",
       }] } },
     ]);
-    renderApp("/edges/north/unifi");
+    renderApp(`/unifi-devices/${GATEWAY}/unifi`);
     expect(await screen.findByText(/supports only single-site controllers/, {}, T)).toBeVisible();
   });
 
@@ -500,7 +502,7 @@ describe("UniFi configuration", () => {
       ...scope, name: "North", controller: controller(), last_read: refused, last_complete_read: null, ready: false,
       site: { freshness: "missing" }, state: "missing",
     }] } }]);
-    renderApp("/edges/north/unifi");
+    renderApp(`/unifi-devices/${GATEWAY}/unifi`);
     expect(await screen.findByText(/the API key can only read/, undefined, T)).toBeVisible();
     expect(screen.getByText(/Replace the API key with a new one of a UniFi admin/)).toBeVisible();
     await user.type(await screen.findByLabelText(/^Console URL/, undefined, T), "/x");
@@ -510,7 +512,7 @@ describe("UniFi configuration", () => {
   it("warns and requires explicit confirmation before replacing a controller", async () => {
     const user = userEvent.setup();
     const { calls } = inventory(false);
-    renderApp("/edges/north/unifi");
+    renderApp(`/unifi-devices/${GATEWAY}/unifi`);
     const url = await screen.findByLabelText("Console URL", {}, T);
     await user.clear(url);
     await user.type(url, "https://replacement.example");
@@ -569,7 +571,7 @@ describe("UniFi configuration", () => {
 
 describe("Site-specific device details", () => {
   const gateway = {
-    generation: "current", edge: scope.edge, id: "665f1c2ab7e4d90012ab3402", name: "Gateway A", model: "Test model", mac: client.uplink.switch_mac, type: "udm", connected: true,
+    generation: "current", edge: scope.edge, id: GATEWAY, name: "Gateway A", model: "Test model", mac: client.uplink.switch_mac, type: "udm", connected: true,
     adoption: "pending", profiles: [], allowed: [], is_gateway: true, ips: ["192.0.2.1"], last_seen: client.last_seen,
     effective: [{ edge: scope.edge, assignment: "r2", ordinary: { refusal: "pending_adoption" }, named: { profiles: [], refusal: "pending_adoption" } }],
   };
@@ -607,31 +609,31 @@ describe("Site-specific device details", () => {
     expect(table.getByText("Gateway A")).toBeVisible();
   });
 
-  it("resolves an edge link with its tab and range even without an assignment", async () => {
+  it("opens the gateway's page without an assignment", async () => {
     inventory(false, [{ path: "/unifi/devices", body: [{ ...gateway, effective: [] }] }]);
-    const { router } = renderApp("/edges/north/access?range=24h");
+    renderApp(`/unifi-devices/${GATEWAY}/access`);
     expect(await screen.findByText("No DNS assignment available", {}, T)).toBeVisible();
-    expect(router.state.location.pathname).toBe(`/unifi-devices/${gateway.id}`);
-    expect(router.state.location.search).toMatchObject({ tab: "access", range: "24h" });
   });
 
-  it("opens the edge when inventory stalls and ignores a late gateway", async () => {
-    let finish!: (rows: typeof gateway[]) => void;
-    const pending = new Promise<typeof gateway[]>(resolve => { finish = resolve; });
-    inventory(false, [{ path: "/unifi/devices", body: () => pending }]);
-    const { router, queryClient } = renderApp("/edges/north/unifi");
-    expect(await screen.findByRole("tab", { name: "UniFi" }, T)).toHaveAttribute("aria-selected", "true");
-    finish([gateway]);
-    await waitFor(() => expect(queryClient.getQueryData(["unifi", "devices", "north"])).toEqual([gateway]));
-    expect(router.state.location.pathname).toBe("/edges/north");
+  it("manages the edge while its inventory stalls", async () => {
+    inventory(false, [{ path: "/unifi/devices", body: () => new Promise(() => {}) }]);
+    renderApp(`/unifi-devices/${GATEWAY}/unifi`);
+    expect(await screen.findByRole("button", { name: "Save controller" }, T)).toBeVisible();
   });
 
-  it("keeps edge management separate when the controller reports two gateways", async () => {
-    inventory(false, [{ path: "/unifi/devices", body: [gateway, { ...other, is_gateway: true }] }]);
-    const { router } = renderApp("/edges/north/unifi");
-    expect(await screen.findByRole("tab", { name: "UniFi" }, T)).toHaveAttribute("aria-selected", "true");
-    expect(router.state.location.pathname).toBe("/edges/north");
-    expect(screen.queryByRole("tab", { name: "DNS access" })).toBeNull();
+  it("takes core's word for which of two gateways is the edge's", async () => {
+    inventory(false, [{ path: "/unifi/devices", body: [{ ...other, is_gateway: true }, gateway] }]);
+    renderApp("/unifi-devices");
+    const table = within(await screen.findByRole("table", { name: "UniFi Devices" }, T));
+    await waitFor(() => expect(table.getByText("Edge").closest("tr")).toHaveTextContent("Gateway A"));
+  });
+
+  it("lists an edge without a gateway row: to finish its setup, or to check its controller", async () => {
+    const edges = [{ ...north, gateway_id: null }, { ...north, id: "south", name: "South", gateway_id: "gw-south" }];
+    inventory(false, [{ path: "/edges", body: { items: edges, next_cursor: null } }, { path: "/unifi/devices", body: [] }]);
+    renderApp("/unifi-devices");
+    expect(await screen.findByRole("link", { name: "Finish setup of North" }, T)).toHaveAttribute("href", "/new/edge/north?tab=unifi");
+    expect(screen.getByRole("link", { name: "Check the UniFi connection of South" })).toHaveAttribute("href", "/unifi-devices/gw-south/unifi");
   });
 
   it("reports the edge's activation after reopening its controller tab", async () => {
@@ -640,7 +642,7 @@ describe("Site-specific device details", () => {
       op: { rename_client: { mac: client.mac, name: "New name" } },
       activation: [{ edge: "north", active: false }],
     }] }]);
-    renderApp("/edges/north/unifi");
+    renderApp(`/unifi-devices/${GATEWAY}/unifi`);
     expect(await screen.findByText("Controller verified", {}, T)).toBeVisible();
     expect(screen.getByText(/Awaiting edge activation/)).toHaveTextContent("north");
     expect(calls.find((c) => c.path === "/unifi/writes")?.query.get("edge")).toBe("north");

@@ -24,14 +24,8 @@ export function parseEdgeSearch(s: Record<string, unknown>): EdgeSearch {
   return { ...range, step: parseStep(s.step), tab: tab === "overview" ? undefined : tab };
 }
 
-/** `/edges`: the edges, or the keys waiting for approval. */
-export interface EdgesSearch {
-  tab?: "waiting";
-}
-
-export function parseEdgesSearch(s: Record<string, unknown>): EdgesSearch {
-  return { tab: s.tab === "waiting" || s.tab === "pending" ? "waiting" : undefined };
-}
+/** The edges' list: their gateways in UniFi Devices. */
+export const EDGES = { label: "UniFi Devices", to: "/unifi-devices", search: { edgesOnly: true } } as const;
 
 /** `/new/edge`: the waiting key to approve, as its `key_path` (the hash in URL-safe base64). */
 export interface NewEdgeSearch {

@@ -19,6 +19,7 @@ import { StaleEntity } from "@/api/errors";
 import type { Composed } from "@/api/queries/entities";
 import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle } from "@/components/ui/alert-dialog";
 import { deepEqual } from "@/lib/merge";
+import { EdgeLink } from "./edge-link";
 import { at, mergeIntents, overlapsOf, sameJson } from "@/features/lists/inherit";
 import { InheritsPanel } from "@/features/lists/live";
 import { EdgeSteps } from "./steps";
@@ -309,13 +310,13 @@ export function EdgeSettings(props: Readonly<{ edge: EdgeView; guard: ReturnType
       </QueryView>
       {/* Without core's view (its intent can't be read: 409), editing waits, but deleting the edge
           needs only the edge itself. */}
-      {resolved.data === undefined && resolved.error ? <DeleteEdgeOnly edge={props.edge} guard={props.guard} onDeleted={props.onDeleted} /> : null}
+      {resolved.data === undefined && resolved.error ? <DeleteEdge edge={props.edge} guard={props.guard} onDeleted={props.onDeleted} /> : null}
     </>
   );
 }
 
-/** Delete edge, alone: while the settings can't be edited, the edge can still be removed. */
-function DeleteEdgeOnly({ edge, guard, onDeleted }: Readonly<{ edge: EdgeView; guard: ReturnType<typeof usePageDraftGuard>; onDeleted: () => void }>) {
+/** Delete edge, alone: during setup, and while the settings can't be edited, the edge can still be removed. */
+export function DeleteEdge({ edge, guard, onDeleted }: Readonly<{ edge: EdgeView; guard: ReturnType<typeof usePageDraftGuard>; onDeleted: () => void }>) {
   const id = edge.id ?? "";
   const remove = useEdgeMutation(() => unwrap(client.DELETE("/api/ui/v1/edges/{id}", { params: { path: { id } } })), { removes: true });
   const out = useOutcome();
@@ -524,7 +525,7 @@ function EdgeSettingsForm({ edge, view, guard, onDeleted }: Readonly<{ edge: Edg
             <p className="text-small">
               {connected ? "This edge reads its own UniFi controller." : "This edge refuses DNS until its UniFi controller is connected."}{" "}
               Set the controller on the edge’s{" "}
-              <Link to="/edges/$edgeId" params={{ edgeId: id }} search={{ tab: "unifi" }} className="underline underline-offset-2">UniFi tab</Link>.
+              <EdgeLink edge={id} at={{ tab: "unifi" }} className="underline underline-offset-2">UniFi tab</EdgeLink>.
             </p>
             {!!v.networks?.length && <div>
               <Button type="button" variant="outline" onClick={() => setClearPolicies(true)}>Clear network policies</Button>

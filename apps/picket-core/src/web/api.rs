@@ -517,6 +517,10 @@ pub struct EdgeView {
     #[serde(flatten)]
     pub edge: EdgeDef,
     pub status: Option<StatusSummary>,
+    /// The UniFi controller's ID of the gateway the edge runs on, which addresses the edge's page.
+    /// Null until core has a complete read of the edge's controller; kept when the controller's
+    /// settings change.
+    pub gateway_id: Option<String>,
 }
 
 async fn edge_views(s: &SharedState) -> ApiResult<Vec<(String, EdgeView)>> {
@@ -534,6 +538,9 @@ async fn edge_views(s: &SharedState) -> ApiResult<Vec<(String, EdgeView)>> {
             (st.edge.clone(), st)
         })
         .collect();
+    let gateways =
+        s.db.read(|c| crate::unifi::store::gateways(c).map_err(crate::error::CoreError::from))
+            .await?;
     Ok(m.edges
         .values()
         .map(|e| {
@@ -542,6 +549,7 @@ async fn edge_views(s: &SharedState) -> ApiResult<Vec<(String, EdgeView)>> {
                 EdgeView {
                     edge: e.clone(),
                     status: statuses.get(&e.id).cloned(),
+                    gateway_id: gateways.get(&e.id).cloned(),
                 },
             )
         })

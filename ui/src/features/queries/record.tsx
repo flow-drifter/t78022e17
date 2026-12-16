@@ -11,6 +11,7 @@ import { PairBadge, PairBadges } from "@/components/patterns/pair-badge";
 import { ModeBadge, StatusBadge, TONE_SURFACE } from "@/components/patterns/status";
 import { Button } from "@/components/ui/button";
 import { errorMessage } from "@/api/errors";
+import { useEdges } from "@/api/queries";
 import { DECISION, FW_SERVFAIL, PROTO, label, term } from "@/lib/terms";
 import { escapeControl } from "@/lib/text";
 import { useZone } from "@/components/patterns/time-range";
@@ -19,6 +20,7 @@ import { cn } from "@/lib/utils";
 import { Attribution, Checks, DecisionBadge, Lookups, RecordFlags, Reply, UpstreamAnswer, UpstreamText, WouldBlocks, fetchDetail, reasonText, type LogDetail } from "./evidence";
 import { SinceThen, WhyProfile } from "./context";
 import { DeviceName, useDeviceNames } from "@/features/devices/names";
+import { edgePlace } from "@/features/edges/edge-link";
 import { isIpAddress } from "@/features/network/addresses";
 import { fetchExplain, outcomeText } from "./explain";
 import { NameRuleButton } from "./name-rule";
@@ -165,6 +167,7 @@ function AnswerSource({ r }: { readonly r: LogDetail }) {
 /** One query record: the decision and why, what was true at the time, what today's lists say, then the evidence. */
 export function RecordView({ id }: { id: string }) {
   const nameOf = useDeviceNames();
+  const edges = useEdges();
   const [zone] = useZone();
   const timingWatch = React.useRef<{ id: string; deadline: number; firstUpdate: number } | null>(null);
   const q = useQuery({
@@ -279,7 +282,7 @@ export function RecordView({ id }: { id: string }) {
                 {nameOf(r.device, r.edge)}
               </PairBadge>
             )}
-            <PairBadge k="Edge" to="/edges/$edgeId" params={{ edgeId: r.edge }}>
+            <PairBadge k="Edge" {...edgePlace(edges.data, r.edge)}>
               {r.edge}
             </PairBadge>
           </PairBadges>

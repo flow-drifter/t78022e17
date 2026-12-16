@@ -22,6 +22,7 @@ import { Input } from "@/components/ui/input";
 import { Skeleton } from "@/components/ui/skeleton";
 import { SECRET_DELIVERY, term } from "@/lib/terms";
 import { SECRET_NAME, secretUsers, type SecretUser } from "@/lib/secret-refs";
+import { EdgeLink } from "@/features/edges/edge-link";
 
 export { SECRET_NAME, secretRefs, secretUsers, type SecretUser } from "@/lib/secret-refs";
 
@@ -56,9 +57,9 @@ function EdgeStates({ edges }: { edges: SecretOnEdge[] }) {
         const revisions = [e.sent_revision ? `sent revision ${e.sent_revision}` : null, e.applied_revision ? `in use: revision ${e.applied_revision}` : null].filter(Boolean).join("; ");
         return (
           <li key={e.edge} className="flex flex-wrap items-center gap-x-2" title={[t.help, revisions].filter(Boolean).join(" ")}>
-            <Link to="/edges/$edgeId" params={{ edgeId: e.edge }} className="underline underline-offset-2">
+            <EdgeLink edge={e.edge} className="underline underline-offset-2">
               <SafeText>{e.name || e.edge}</SafeText>
-            </Link>
+            </EdgeLink>
             <StatusText tone={DELIVERY_TONE[e.state] ?? "neutral"}>{t.label}</StatusText>
             {!e.online && e.state !== "applied" && <span className="text-small text-muted-foreground">offline</span>}
           </li>
@@ -71,7 +72,7 @@ function EdgeStates({ edges }: { edges: SecretOnEdge[] }) {
 function SecretUserLink({ user }: Readonly<{ user: SecretUser }>) {
   const label = <SafeText>{user.label}</SafeText>;
   const className = "underline underline-offset-2";
-  if (user.kind === "UniFi controller") return <Link to="/edges/$edgeId" params={{ edgeId: user.id }} search={{ tab: "unifi" }} className={className}>{label}</Link>;
+  if (user.kind === "UniFi controller") return <EdgeLink edge={user.id} at={{ tab: "unifi" }} className={className}>{label}</EdgeLink>;
   if (user.kind === "Proxy") return <Link to="/proxies" className={className}>{label}</Link>;
   if (user.kind === "SQS queue") return <Link to="/sqs-queues" className={className}>{label}</Link>;
   const to = user.kind === "Feed provider" ? "/feed-providers/$providerId" : "/lookup-providers/$providerId";

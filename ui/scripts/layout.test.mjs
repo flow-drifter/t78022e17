@@ -162,7 +162,7 @@ test("registered pages and their linked tabs share the desktop shell gutters and
     "/bundles/$bundleId": "/bundles/block-common",
     "/client-devices/$id": "/client-devices/5d1c7a40-3b8e-4f26-9a71-6e0b52c4d914",
     "/devices/$id": "/devices/5d1c7a40-3b8e-4f26-9a71-6e0b52c4d918",
-    "/edges/$edgeId": "/edges/e-home",
+    "/new/edge/$edgeId": "/new/edge/e-office",
     "/feed-providers/$providerId": "/feed-providers/hagezi",
     "/feeds/$feedId": "/feeds/manual-block",
     "/forward-zones/$zoneId": "/forward-zones/home-lan",
@@ -180,7 +180,7 @@ test("registered pages and their linked tabs share the desktop shell gutters and
     const { routes } = await import("/src/routes/index.ts");
     return routes.filter(route => route.options.component).map(route => route.options.path);
   });
-  assert.ok(paths.includes("/edges") && paths.includes("/edges/$edgeId"));
+  assert.ok(paths.includes("/new/edge") && paths.includes("/new/edge/$edgeId"));
   const pages = new Set(paths.map(path => {
     const route = path.includes("$") ? detailPages[path] : path;
     assert.ok(route, "Add a demo example for " + path);
@@ -407,7 +407,7 @@ test("presets, a group's preset members and the new-group dialog fit a phone vie
 });
 
 test("a settings page shows its cards beside the open part, and a phone brings the part a tap opens into view", async () => {
-  for (const path of ["/profiles/kids/settings", "/lookup-providers/q9/settings", "/feed-providers/hagezi/settings", "/feeds/manual-block/settings", "/edges/e-home/settings"]) {
+  for (const path of ["/profiles/kids/settings", "/lookup-providers/q9/settings", "/feed-providers/hagezi/settings", "/feeds/manual-block/settings", "/unifi-devices/5d1c7a40-3b8e-4f26-9a71-6e0b52c4d901/settings"]) {
     const page = await browser.newPage({ baseURL, viewport: { width: 1280, height: 900 } });
     await open(page, path);
     const cards = page.locator("[data-slot=step-card]");
@@ -697,7 +697,7 @@ test("desktop object links, numeric columns and primary actions use the same pre
     const heading = table.getByRole("columnheader", { name: "Entries", exact: true });
     assert.equal(await heading.evaluate(el => getComputedStyle(el.closest("table").tBodies[0].rows[0].cells[el.cellIndex]).textAlign), "right");
   }
-  for (const [path, name] of [["/edges", "Add edge"], ["/profiles", "New profile"]]) {
+  for (const [path, name] of [["/unifi-devices", "Add edge"], ["/profiles", "New profile"]]) {
     await open(page, path);
     const action = page.locator("main header").getByRole("link", { name, exact: true });
     assert.equal((await action.boundingBox()).height, 36, name);
@@ -771,7 +771,7 @@ test("phone actions, badges and provider timestamps stay in their own table cell
   for (const width of [320, 390]) {
     await page.setViewportSize({ width, height: 844 });
     for (const [path, name, selector] of [
-      ["/waiting-edges", "Keys waiting for approval", "td a, td code, td button"],
+      ["/new/edge", "Keys waiting for approval", "td a, td code, td button"],
       ["/profiles", "Profiles", 'td [data-tone], td a[aria-label^="Duplicate"]'],
       ["/feed-providers/hagezi/activity", "Provider checks", "td:first-child > span, td [data-tone], td button, tr[data-slot=row-detail] dd"],
     ]) {

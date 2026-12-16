@@ -506,7 +506,7 @@ pub fn normalize_key(key: &str) -> CoreResult<String> {
     Ok(picket_api::ids::fingerprint_from_hash(&hash))
 }
 
-/// Registers an edge by name and key (UI "Edges → Add", `picket-core edges add`).
+/// Registers an edge by name and key (UI "UniFi Devices → Add edge", `picket-core edges add`).
 pub async fn add(config: &ConfigStore, edge: EdgeDef, actor: Actor) -> CoreResult<Outcome> {
     let body = serde_json::to_value(&edge).map_err(anyhow::Error::from)?;
     add_intent(config, body, actor).await

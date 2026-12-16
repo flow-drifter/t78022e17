@@ -11,6 +11,7 @@ import { SafeText } from "@/components/patterns/text";
 import { TimeAgo } from "@/components/patterns/time";
 import { formatTime } from "@/lib/format";
 import { errorMessage } from "@/api/errors";
+import { EdgeLink } from "@/features/edges/edge-link";
 
 export function useScope() {
   const search: { q?: string; edgesOnly?: boolean } = useSearch({ strict: false });
@@ -22,7 +23,7 @@ export function useScope() {
 export function EdgeName({ edge }: { edge: string }) {
   const status = useControllerStatus();
   const name = status.data?.edges.find(item => item.edge === edge)?.name;
-  return <Link className="underline underline-offset-2" to="/edges/$edgeId" params={{ edgeId: edge }}><SafeText>{name || edge}</SafeText></Link>;
+  return <EdgeLink className="underline underline-offset-2" edge={edge}><SafeText>{name || edge}</SafeText></EdgeLink>;
 }
 
 export function useInventoryScope() {
@@ -44,7 +45,7 @@ export function useInventoryScope() {
 /** Why Picket's changes to a controller are off: no recent complete read of it. */
 export const NOT_READY = "Changes are off until Picket has a recent read of this controller.";
 
-export function InventoryHeader({ title, description }: { title: string; description: string }) {
+export function InventoryHeader({ title, description, action }: Readonly<{ title: string; description: string; action?: ReactNode }>) {
   const status = useControllerStatus();
   const edges = status.data?.edges ?? [];
   const ready = edges.filter((e) => e.ready).length;
@@ -53,9 +54,9 @@ export function InventoryHeader({ title, description }: { title: string; descrip
   else if (ready > 0) delivery = "Ready on some edges";
   return (
     <>
-      <PageHeader title={title} description={description} />
+      <PageHeader title={title} description={description} actions={action} />
       {status.error && <p role="alert">Cannot verify controller status. {errorMessage(status.error)}</p>}
-      {status.data && !edges.length && <p>Connect an edge to its UniFi controller (the edge’s UniFi tab) to read networks and devices from its console.</p>}
+      {status.data && !edges.length && <p>No edge reads a UniFi controller yet. <Link to="/new/edge" className="underline underline-offset-2">Add an edge</Link>, or finish setting one up, to read networks and devices from its console.</p>}
       {edges.map((e) => e.last_read?.error && <p key={e.edge} role="alert"><EdgeName edge={e.edge} /> · <SafeText>{e.last_read.error.detail ?? e.last_read.error.code}</SafeText></p>)}
       {!!edges.length && !status.isError && (
         <details className="space-y-2 text-small">

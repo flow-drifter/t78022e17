@@ -7,6 +7,8 @@ import { Panel } from "@/components/patterns/page";
 import { RefetchError } from "@/components/patterns/states";
 import { Button } from "@/components/ui/button";
 import type { Alert, AlertKindView } from "@/api/types";
+import { EdgeLink, type EdgePart } from "@/features/edges/edge-link";
+import type { EdgeTab } from "@/features/edges/search";
 import { deviceFilter } from "@/features/devices/link";
 import { useFeedStatus } from "@/features/feeds/data";
 import { PendingActions } from "@/features/feeds/updates";
@@ -14,7 +16,7 @@ import { LeftBehindMemberships } from "@/features/unifi/left-behind";
 import { escapeControl } from "@/lib/text";
 import { detailsOf, num, text } from "./kinds";
 
-/** A place to act: a page's path with its ids filled in. */
+/** A place to act: a page's path with its ids filled in, or an edge's page. */
 interface Place {
   label: string;
   to: string;
@@ -22,10 +24,15 @@ interface Place {
   search?: Record<string, unknown>;
   hash?: string;
 }
+interface EdgePlace {
+  label: string;
+  edge: string;
+  search: EdgePart;
+}
 interface Fix {
   /** What corrects the cause. */
   how: string;
-  places: (Place | null)[];
+  places: (Place | EdgePlace | null)[];
 }
 type Details = Record<string, unknown>;
 
@@ -34,7 +41,7 @@ const feedProvider = (a: Alert, label: string, search?: Place["search"]): Place 
   a.feed_provider ? { label, to: "/feed-providers/$providerId", params: { providerId: a.feed_provider }, search } : null;
 const bundleOf = (id: string | null, label: string, tab?: string): Place | null => (id ? { label, to: "/bundles/$bundleId", params: { bundleId: id }, search: { tab } } : null);
 const bundle = (a: Alert, label: string, tab?: string) => bundleOf(a.bundle ?? null, label, tab);
-const edge = (a: Alert, label: string, tab?: string, step?: string): Place | null => (a.edge ? { label, to: "/edges/$edgeId", params: { edgeId: a.edge }, search: { tab, step } } : null);
+const edge = (a: Alert, label: string, tab?: EdgeTab, step?: string): EdgePlace | null => (a.edge ? { label, edge: a.edge, search: { tab, step } } : null);
 const edgeLog = (a: Alert): Place => ({ label: "Read its log", to: "/system/diagnostics", search: { edge: a.edge ?? undefined } });
 const lookupProvider = (d: Details, label: string, tab?: string, step?: string): Place | null => {
   const id = text(d.provider);
@@ -184,7 +191,7 @@ const FIX: Record<string, (a: Alert, d: Details, deviceId: string | null) => Fix
 };
 
 /** What corrects an alert's cause and where. A kind core adds later gets the objects it names. */
-export function fixOf(a: Alert, deviceId: string | null = null): { how: string; places: Place[] } {
+export function fixOf(a: Alert, deviceId: string | null = null): { how: string; places: (Place | EdgePlace)[] } {
   const known = Object.hasOwn(FIX, a.kind) ? FIX[a.kind] : undefined;
   const fix = known?.(a, detailsOf(a), deviceId) ?? { how: "Check what it is about.", places: [feed(a, "Open the feed"), bundle(a, "Open the bundle"), feedProvider(a, "Open the provider"), edge(a, "Open the edge")] };
   return { how: fix.how, places: fix.places.filter((p) => p !== null) };
@@ -221,9 +228,15 @@ export function FixPanel({ alert: a, deviceId, kind, onActed }: Readonly<{ alert
           <div className="flex flex-wrap gap-2">
             {fix.places.map((p) => (
               <Button key={p.label} asChild size="sm" variant="outline">
-                <Link to={p.to as never} params={p.params as never} search={(p.search ?? {}) as never} hash={p.hash}>
-                  {p.label} <ArrowRightIcon aria-hidden />
-                </Link>
+                {"edge" in p ? (
+                  <EdgeLink edge={p.edge} at={p.search}>
+                    {p.label} <ArrowRightIcon aria-hidden />
+                  </EdgeLink>
+                ) : (
+                  <Link to={p.to as never} params={p.params as never} search={(p.search ?? {}) as never} hash={p.hash}>
+                    {p.label} <ArrowRightIcon aria-hidden />
+                  </Link>
+                )}
               </Button>
             ))}
           </div>

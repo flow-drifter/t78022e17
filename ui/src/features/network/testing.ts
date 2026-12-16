@@ -13,6 +13,8 @@ export const page = (items: unknown[]) => ({ items, next_cursor: null });
 
 /** The captured edge (`gw <img …>`, UniFi, never connected) and its status. */
 export const EDGE_ID = "e-cacc845b";
+/** Its gateway, whose page is the edge's. */
+export const GATEWAY_ID = "gw-cacc845b";
 export const EDGE: Rec = (fx["/edges"] as { items: Rec[] }).items[0] ?? {};
 export const STATUS = fx[`/edges/${EDGE_ID}/status`] as Rec;
 /** The configuration core names for the captured edge. */
@@ -58,7 +60,7 @@ export function releaseState(running: string | null, offered: string | null, nex
 }
 
 /** A second edge, on Debian. */
-export const EDGE_B = { ...EDGE, id: "e-b", name: "Office", platform: "debian", key: "SHA256:BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB", status: { edge: "e-b", online: true, conditions: [], last_seen: "2026-11-23T10:41:30Z" } };
+export const EDGE_B = { ...EDGE, id: "e-b", gateway_id: "gw-b", name: "Office", platform: "debian", key: "SHA256:BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB", status: { edge: "e-b", online: true, conditions: [], last_seen: "2026-11-23T10:41:30Z" } };
 
 export interface NetworkCore {
   edges: Rec[];
@@ -77,7 +79,7 @@ export function networkCore(start: Partial<NetworkCore> = {}, extra: Route[] = [
   const resolvedOf = (edge: string) => {
     const e = state.edges.find((x) => x.id === edge);
     if (!e) return reply(404, { error: { code: "not_found", message: "no such edge" } });
-    const { status: _status, ...now } = e;
+    const { status: _status, gateway_id: _gateway, ...now } = e;
     const saved = intents.get(edge);
     if (!saved) return edgeView(e);
     let intent = saved.intent;
@@ -101,7 +103,7 @@ export function networkCore(start: Partial<NetworkCore> = {}, extra: Route[] = [
         const edge = id(c);
         const before = state.edges.find((x) => x.id === edge);
         const runs = edgeIntentView({ ...(c.body as Rec), id: edge }).effective;
-        const { status: _status, ...entity } = { ...before, ...runs };
+        const { status: _status, gateway_id: _gateway, ...entity } = { ...before, ...runs };
         intents.set(edge, { intent: { ...(c.body as Rec), id: edge }, entity });
         state.edges = state.edges.map((x) => (x.id === edge ? { ...x, ...entity } : x));
         return { id: edge, entity, warnings: [] };

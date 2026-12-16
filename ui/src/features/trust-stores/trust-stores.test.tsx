@@ -98,7 +98,8 @@ describe("trust store helpers", () => {
 describe("the Trust stores page", () => {
   it("includes each edge's controller that trusts the store in its impact", () => {
     const c = [{ edge: "north", trust_store: "home-ca" }, { edge: "south", trust_store: "lab-ca" }];
-    expect(trustStoreUsers("home-ca", [], [], [], [], c)).toMatchObject([{ kind: "UniFi controller", label: "north", to: "/edges/$edgeId", params: { edgeId: "north" } }]);
+    expect(trustStoreUsers("home-ca", [], [], [], [], c)).toMatchObject([{ kind: "UniFi controller", label: "north", to: "/new/edge/$edgeId", params: { edgeId: "north" }, search: { tab: "unifi" } }]);
+    expect(trustStoreUsers("home-ca", [], [], [], [], c, [{ id: "north", gateway_id: "gw-1" }])).toMatchObject([{ to: "/unifi-devices/$id", params: { id: "gw-1" } }]);
     expect(trustStoreUsers("lab-ca", [], [], [], [], c)).toMatchObject([{ label: "south" }]);
     expect(trustStoreUsers("other-ca", [], [], [], [], c)).toEqual([]);
   });

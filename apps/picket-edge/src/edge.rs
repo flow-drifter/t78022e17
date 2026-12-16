@@ -71,7 +71,7 @@ pub enum CoreState {
     Connected,
     /// Core presented another key (api.md §1 Key change).
     KeyMismatch,
-    /// Core refused this edge's key: approve it under Edges → Pending.
+    /// Core refused this edge's key: approve it under UniFi Devices → Add edge.
     NotApproved,
 }
 

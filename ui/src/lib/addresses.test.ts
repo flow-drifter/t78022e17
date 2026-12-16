@@ -19,12 +19,10 @@ const PAIRS = [
   ["/feed-providers/p1/files?show=all&prefix=a%2Fb%20c%2F", "/feed-providers/p1?tab=files&show=all&prefix=a%2Fb%20c%2F"],
   ["/lookup-providers/q9/activity?window=24h", "/lookup-providers/q9?tab=activity&window=24h"],
   ["/bundles/b1/findings", "/bundles/b1?tab=findings"],
-  ["/edges/e1/unifi", "/edges/e1?tab=unifi"],
   ["/client-devices/d1/activity", "/client-devices/d1?tab=activity"],
   ["/unifi-devices/d1/settings/memory", "/unifi-devices/d1?tab=settings&step=memory"],
   ["/alerts/lists?state=all", "/alerts?tab=lists&state=all"],
   ["/settings/retention", "/settings?tab=retention"],
-  ["/waiting-edges", "/edges?tab=waiting"],
 ] as const;
 
 describe("addresses", () => {
@@ -34,7 +32,7 @@ describe("addresses", () => {
   });
 
   it("leaves every other address as it is", () => {
-    for (const a of ["/", "/profiles", "/profiles/guests", "/profiles/guests/trials/b1", "/profiles/guests/nowhere", "/profiles/guests/history/x", "/profiles/guests/settings/a/b", "/alerts/12", "/edges/waiting", "/queries?edge=e1", "/new/profile"]) {
+    for (const a of ["/", "/profiles", "/profiles/guests", "/profiles/guests/trials/b1", "/profiles/guests/nowhere", "/profiles/guests/history/x", "/profiles/guests/settings/a/b", "/alerts/12", "/new/edge/e1", "/queries?edge=e1", "/new/profile"]) {
       expect(through(addressIn, a), a).toBeUndefined();
       expect(through(addressOut, a), a).toBeUndefined();
     }

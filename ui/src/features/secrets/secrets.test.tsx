@@ -112,7 +112,7 @@ describe("Secrets", () => {
     }] }]);
     renderApp("/secrets");
     const key = within(await row("spare"));
-    expect(await key.findByRole("link", { name: "north" })).toHaveAttribute("href", "/edges/north/unifi");
+    expect(await key.findByRole("link", { name: "north" })).toHaveAttribute("href", "/new/edge/north?tab=unifi");
     expect(key.getByRole("button", { name: "Delete spare" })).toBeDisabled();
   });
 
@@ -267,7 +267,7 @@ describe("Secrets", () => {
     ]);
     renderApp("/secrets");
     const r = await row("probe_key");
-    expect(within(r).getByRole("link", { name: "garage" })).toHaveAttribute("href", "/edges/e-01");
+    expect(within(r).getByRole("link", { name: "garage" })).toHaveAttribute("href", "/new/edge/e-01");
     expect(within(r).getByText("garage").closest("li")).toHaveTextContent("In use");
     expect(within(r).getByText("attic").closest("li")).toHaveTextContent("Not in use yet");
     expect(within(r).getByText("attic").closest("li")).toHaveTextContent("offline");

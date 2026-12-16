@@ -2,7 +2,8 @@
 // store, beside Mozilla's list unless the store turns that off (#73). No store means the public
 // certificate authorities (Mozilla's list) alone.
 import type { Consumer } from "@/components/patterns/impact";
-import type { FeedProviderDef, LookupProviderDef, ProxyDef, TrustStoreDef, UpstreamDef } from "@/api/types";
+import type { EdgeView, FeedProviderDef, LookupProviderDef, ProxyDef, TrustStoreDef, UpstreamDef } from "@/api/types";
+import { edgePlace } from "@/features/edges/edge-link";
 import { parseTime } from "@/lib/format";
 
 /** What "no trust store" means, in words: the picker's default choice. */
@@ -54,12 +55,12 @@ export const effectiveRoots = (store: Pick<TrustStoreDef, "mozilla_roots" | "cer
  * The upstreams and providers that trust a store: core refuses to delete it while any does
  * (config/store.rs, from the references graph), so its page lists them and says so.
  */
-export function trustStoreUsers(id: string, upstreams: UpstreamDef[], feedProviders: FeedProviderDef[], lookupProviders: LookupProviderDef[], proxies: ProxyDef[], controllers: readonly { trust_store?: string | null; edge: string }[] = []): Consumer[] {
+export function trustStoreUsers(id: string, upstreams: UpstreamDef[], feedProviders: FeedProviderDef[], lookupProviders: LookupProviderDef[], proxies: ProxyDef[], controllers: readonly { trust_store?: string | null; edge: string }[] = [], edges: readonly EdgeView[] = []): Consumer[] {
   const label = (x: { name?: string | null; id?: string | null }) => x.name || x.id || "";
   return [
     ...controllers
       .filter((c) => c.trust_store === id)
-      .map((c) => ({ kind: "UniFi controller", label: c.edge, to: "/edges/$edgeId" as const, params: { edgeId: c.edge }, effect: "verifies the controller certificate on its edge" })),
+      .map((c) => ({ kind: "UniFi controller", label: c.edge, ...edgePlace(edges, c.edge, { tab: "unifi" }), effect: "verifies the controller certificate on its edge" })),
     ...upstreams
       .filter((u) => u.trust_store === id)
       .map((u) => ({ kind: "Upstream", label: label(u), to: "/upstreams/$upstreamId" as const, params: { upstreamId: u.id ?? "" }, effect: "checks its resolver's certificate against it" })),

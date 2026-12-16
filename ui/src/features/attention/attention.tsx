@@ -355,9 +355,9 @@ export function attentionFromState(state: { issues?: Issue[]; pending?: PendingE
       effect: "An edge that is not approved gets no configuration and filters nothing. Approve it only if its key matches the one the edge shows.",
       since: pending.map((p) => p.first_seen).sort()[0],
       action: {
-        label: "Open edges",
+        label: "Review",
         link: (c, cls) => (
-          <Link to="/edges" className={cls}>
+          <Link to="/new/edge" className={cls}>
             {c}
           </Link>
         ),

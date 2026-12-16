@@ -417,7 +417,7 @@ const RULES: &[Rule] = &[
         condition: "to_at < ?1",
         window: unifi_window,
     },
-    // Unknown keys that stopped trying (Edges → Pending stays a list of live attempts).
+    // Unknown keys that stopped trying (the list of waiting keys stays one of live attempts).
     Rule {
         table: "edge_pending",
         phase: "Forget stale pending edges",
