@@ -63,13 +63,13 @@ pub struct EdgeConfig {
 }
 
 impl EdgeConfig {
-    /// True when this config needs picket-edge-helper: any UniFi network policy that checks DNS
-    /// or destination access.
+    /// True when this config needs picket-edge-helper: any UniFi network whose DNS is redirected
+    /// or whose destination access is checked.
     pub fn needs_helper(&self) -> bool {
         self.unifi
             .networks
             .iter()
-            .any(crate::unifi_nat::NetworkPolicy::needs_helper)
+            .any(crate::unifi_nat::AppliedNetwork::needs_helper)
     }
 }
 
@@ -932,16 +932,13 @@ impl Default for FirewallConfig {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(default)]
 pub struct UnifiConfig {
-    /// The edge's UniFi networks (#729), by controller id: DNS redirection, IPv6
-    /// DNS and destination access per network, each off unless set.
+    /// The edge's UniFi networks whose DNS is redirected or that have a policy, by controller id.
     #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub networks: Vec<crate::unifi_nat::NetworkPolicy>,
-    /// The edge's own UniFi controller (#729), which core renders from the controller set for
-    /// this edge (`PUT unifi/controllers/{edge}`), never from its settings. The edge's profile
+    pub networks: Vec<crate::unifi_nat::AppliedNetwork>,
+    /// The edge's own UniFi controller (`PUT unifi/controllers/{edge}`). The edge's profile
     /// choice follows the assignment built from its controller's one site (networks, client
     /// groups, device tags). Unset until an operator connects it: the edge then refuses DNS.
     #[serde(skip_serializing_if = "Option::is_none")]
-    #[schemars(skip)]
     pub controller: Option<crate::unifi::ControllerConfig>,
 }
 

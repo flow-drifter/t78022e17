@@ -2486,7 +2486,7 @@
         "type": "object"
       },
       "Capabilities": {
-        "description": "What this controller and key support, found at the read (not assumed from a version).",
+        "description": "What this controller supports, found at the read (not assumed from a version).",
         "properties": {
           "adoption": {
             "default": false,
@@ -2507,11 +2507,6 @@
             "default": false,
             "description": "The site port history timeline is readable.",
             "type": "boolean"
-          },
-          "role": {
-            "$ref": "#/components/schemas/Role2",
-            "default": "unknown",
-            "description": "The key's role on the site read: Picket writes only with an admin's."
           },
           "tags": {
             "default": false,
@@ -3134,7 +3129,7 @@
         "properties": {
           "code": {
             "default": "",
-            "description": "`unreachable`, `timeout`, `tls_untrusted`, `unauthorized` (401), `forbidden` (403),\n`not_found`, `incompatible` (an endpoint answered something this release can't read),\n`truncated` (a list over its bound), `no_secret` (the API key isn't available),\n`multi_site_unsupported` (the controller lists more than one site),\n`not_granted`, `read_only`, `invalid`, `mismatch` (a write's read-back differs),\n`client_known` (a write for a client without a record found one),\n`http_<status>`.",
+            "description": "`unreachable`, `timeout`, `tls_untrusted`, `unauthorized` (401), `forbidden` (403, or a\nkey that can only read),\n`not_found`, `incompatible` (an endpoint answered something this release can't read),\n`truncated` (a list over its bound), `no_secret` (the API key isn't available),\n`multi_site_unsupported` (the controller lists more than one site),\n`not_granted`, `invalid`, `mismatch` (a write's read-back differs),\n`client_known` (a write for a client without a record found one),\n`http_<status>`.",
             "type": "string"
           },
           "detail": {
@@ -4285,7 +4280,7 @@
         "oneOf": [
           {
             "const": "off",
-            "description": "Redirection is off for the network (IPv6 with `reject` reports `reject` instead).",
+            "description": "The network isn't redirected.",
             "type": "string"
           },
           {
@@ -5013,9 +5008,8 @@
             "type": "integer"
           },
           "unifi": {
-            "$ref": "#/components/schemas/UnifiConfig",
-            "default": {},
-            "description": "Per-network DNS redirection and destination access, plus the edge's controller."
+            "$ref": "#/components/schemas/UnifiSettings",
+            "default": {}
           },
           "verdict_budget_mib": {
             "default": 16,
@@ -5346,6 +5340,10 @@
           "name": {
             "type": "string"
           },
+          "ready": {
+            "description": "Picket can change the controller: the last complete read is recent, and no read since found\nmore than one site.",
+            "type": "boolean"
+          },
           "site": {
             "$ref": "#/components/schemas/SiteStatus"
           },
@@ -5362,17 +5360,13 @@
               }
             ],
             "description": "Set while assignment changes wait for a configuration core holds back."
-          },
-          "writes_enabled": {
-            "description": "The last complete read is recent and found a key whose role permits writes, and no read\nsince found more than one site.",
-            "type": "boolean"
           }
         },
         "required": [
           "edge",
           "name",
           "controller",
-          "writes_enabled",
+          "ready",
           "site",
           "state"
         ],
@@ -5747,9 +5741,8 @@
             ]
           },
           "unifi": {
-            "$ref": "#/components/schemas/UnifiConfig",
-            "default": {},
-            "description": "Per-network DNS redirection and destination access, plus the edge's controller."
+            "$ref": "#/components/schemas/UnifiSettings",
+            "default": {}
           },
           "verdict_budget_mib": {
             "default": 16,
@@ -12861,13 +12854,6 @@
               "null"
             ]
           },
-          "matched": {
-            "description": "The rule this result is about when it isn't Picket's own: the matching rule in `check`.",
-            "type": [
-              "string",
-              "null"
-            ]
-          },
           "rule_id": {
             "description": "The controller id of the rule Picket owns under this key.",
             "type": [
@@ -12894,32 +12880,22 @@
         "oneOf": [
           {
             "const": "verified",
-            "description": "`manage`: Picket's rule is in place and a read-back shows exactly the wanted rule.",
+            "description": "Picket's rule is in place and a read-back shows exactly the wanted rule.",
             "type": "string"
           },
           {
             "const": "accepted",
-            "description": "`manage`: the controller accepted a write; its read-back doesn't show it (yet).",
-            "type": "string"
-          },
-          {
-            "const": "present",
-            "description": "`check`: an enabled rule of the controller redirects the network's port-53 traffic to\nthe target. A rule Picket doesn't own is never adopted.",
+            "description": "The controller accepted a write; its read-back doesn't show it (yet).",
             "type": "string"
           },
           {
             "const": "missing",
-            "description": "No rule redirects the network's port-53 traffic to the target.",
+            "description": "The rule isn't created yet: core has still to record its marker.",
             "type": "string"
           },
           {
             "const": "conflict",
             "description": "An administrator's rule also redirects or excludes the network's port-53 traffic\n(`conflicts`): Picket writes nothing, and its own rule, if any, stays.",
-            "type": "string"
-          },
-          {
-            "const": "read_only",
-            "description": "The key's role is read-only: nothing was written.",
             "type": "string"
           },
           {
@@ -12969,7 +12945,7 @@
       },
       "NetworkPolicy": {
         "additionalProperties": false,
-        "description": "One UniFi network's DNS redirection and destination access on an edge.",
+        "description": "One UniFi network's IPv6 DNS and destination access in an edge's settings.",
         "properties": {
           "destination": {
             "$ref": "#/components/schemas/FwMode",
@@ -12978,15 +12954,12 @@
           },
           "ipv6": {
             "$ref": "#/components/schemas/Ipv6Dns",
-            "default": "reject"
+            "default": "reject",
+            "description": "What happens to its IPv6 DNS while the network has a DNS profile."
           },
           "network": {
             "description": "The network's controller id (`_id`): a rename keeps the policy.",
             "type": "string"
-          },
-          "redirect": {
-            "$ref": "#/components/schemas/RedirectMode",
-            "default": "off"
           }
         },
         "required": [
@@ -13007,7 +12980,7 @@
           },
           "policy": {
             "$ref": "#/components/schemas/NetworkPolicy",
-            "description": "The policy; `network` names the network. Every field off removes it. Any other policy is\nconfirmed by this request under the generation: only so does it apply (sending a\nsuspended policy again confirms it again)."
+            "description": "The policy; `network` names the network. The default one (IPv6 DNS rejected, destination\naccess off) removes it. Any other policy is\nconfirmed by this request under the generation: only so does it apply (sending a\nsuspended policy again confirms it again)."
           }
         },
         "required": [
@@ -13018,7 +12991,7 @@
         "type": "object"
       },
       "NetworkStatus": {
-        "description": "One network policy of an edge, as the edge applies it.",
+        "description": "One network of an edge, as the edge applies it.",
         "properties": {
           "destination": {
             "$ref": "#/components/schemas/FwMode",
@@ -13058,8 +13031,8 @@
             "type": "string"
           },
           "redirect": {
-            "$ref": "#/components/schemas/RedirectMode",
-            "default": "off"
+            "default": false,
+            "type": "boolean"
           }
         },
         "type": "object"
@@ -14126,10 +14099,6 @@
       "PolicyRow": {
         "description": "One edge's network, or a network with a rule still to clean up.",
         "properties": {
-          "can_manage": {
-            "description": "Whether `redirect: manage` is possible: a key that may write and a NAT rule\nendpoint the latest read found.",
-            "type": "boolean"
-          },
           "edge": {
             "description": "The edge (for a cleanup row, the edge the rule was made for, which may be\ngone).",
             "type": "string"
@@ -14169,14 +14138,18 @@
           },
           "policy": {
             "$ref": "#/components/schemas/NetworkPolicy",
-            "description": "The policy set (every field off when none is set)."
+            "description": "The policy set (the default one when none is)."
           },
           "reason": {
-            "description": "Why it isn't editable, or what it can't do, when so.",
+            "description": "Why it isn't editable, or why its DNS can't be redirected, when so.",
             "type": [
               "string",
               "null"
             ]
+          },
+          "redirect": {
+            "description": "Whether its port-53 traffic is redirected to Picket: it has a DNS profile in force.",
+            "type": "boolean"
           },
           "status": {
             "anyOf": [
@@ -14187,7 +14160,7 @@
                 "type": "null"
               }
             ],
-            "description": "What the edge last reported of it under its controller generation in force, while that\nreport is of the policy as it applies now (`policy`, or every field off while\nsuspended); none before then, or when its report is of another generation."
+            "description": "What the edge last reported of it under its controller generation in force, while that\nreport is of the network as it applies now (`redirect` and `policy`, or the default one\nwhile suspended); none before then, or when its report is of another generation."
           },
           "status_at": {
             "description": "When that report arrived.",
@@ -14197,7 +14170,7 @@
             ]
           },
           "suspended": {
-            "description": "Why the policy doesn't apply now, when it doesn't: it wasn't confirmed through\n`PUT unifi/network-policies` as it is, under the edge's controller generation in force. The edge applies it off and Picket's rules stay as they are until\na `PUT` of the policy confirms it again.",
+            "description": "Why the policy doesn't apply now, when it doesn't: it wasn't confirmed through\n`PUT unifi/network-policies` as it is, under the edge's controller generation in force. The\nedge applies the default one until a `PUT` of the policy confirms it again.",
             "type": [
               "string",
               "null"
@@ -14208,10 +14181,10 @@
           "edge",
           "network",
           "policy",
+          "redirect",
           "nat",
           "editable",
-          "off_only",
-          "can_manage"
+          "off_only"
         ],
         "type": "object"
       },
@@ -16962,26 +16935,6 @@
         ],
         "type": "object"
       },
-      "RedirectMode": {
-        "description": "How Picket handles a network's port-53 traffic.",
-        "oneOf": [
-          {
-            "const": "off",
-            "description": "Not checked, not changed.",
-            "type": "string"
-          },
-          {
-            "const": "check",
-            "description": "Verified, read-only: the edge proves coverage from the gateway's nat table and reports\nmatching or conflicting controller rules. Nothing is written.",
-            "type": "string"
-          },
-          {
-            "const": "manage",
-            "description": "Verified, and Picket keeps its own network-scoped DNAT rule per family in UniFi.",
-            "type": "string"
-          }
-        ]
-      },
       "RefItem": {
         "description": "The other end of a reference, as `GET references` lists it.",
         "properties": {
@@ -17986,15 +17939,6 @@
             "type": "object"
           }
         ]
-      },
-      "Role2": {
-        "description": "The role the controller grants the API key, read from the site list.",
-        "enum": [
-          "admin",
-          "readonly",
-          "unknown"
-        ],
-        "type": "string"
       },
       "Rollout": {
         "description": "An edge's rollout: every version core names for it.",
@@ -21658,10 +21602,12 @@
         ],
         "type": "object"
       },
-      "UnifiConfig": {
+      "UnifiSettings": {
+        "additionalProperties": false,
+        "description": "An edge's UniFi settings. Its controller and its networks' profiles are set apart\n(`PUT unifi/controllers/{edge}`, `POST unifi/bindings`).",
         "properties": {
           "networks": {
-            "description": "The edge's UniFi networks (#729), by controller id: DNS redirection, IPv6\nDNS and destination access per network, each off unless set.",
+            "description": "IPv6 DNS and destination access per network, by controller id. One with no entry has its\nIPv6 DNS rejected while it has a DNS profile, and its destination access off.",
             "items": {
               "$ref": "#/components/schemas/NetworkPolicy"
             },
@@ -35636,7 +35582,7 @@
                 }
               }
             },
-            "description": "`no_controller` (the edge has none), `no_snapshot`, `object_missing`, `network_disabled` (a disabled or WAN network), `binding_exists`, `needs_network_profile` (an additional profile before the network's own), `has_additional` (a network's own profile removed before its additional ones), `too_many_bindings`, `controller_changed` or `snapshot_changed` (the controller, its snapshot or the edge's bindings changed meanwhile: preview again). Nothing changed. `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again."
+            "description": "`no_controller` (the edge has none), `no_snapshot`, `object_missing`, `network_disabled` (a disabled or WAN network), `binding_exists`, `needs_network_profile` (an additional profile before the network's own), `has_additional` (a network's own profile removed before its additional ones), `too_many_bindings`, `too_many_networks` (an edge redirects at most 64, each with a profile of its own), `controller_changed` or `snapshot_changed` (the controller, its snapshot or the edge's bindings changed meanwhile: preview again). Nothing changed. `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again."
           },
           "422": {
             "content": {
@@ -36106,7 +36052,7 @@
             "description": "Error"
           }
         },
-        "summary": "Every edge's networks (one edge's with edge) with their DNS redirection and destination access policy, what the edge last proved of them, its NAT results and the NAT rules still to clean up; and a row for each network whose rules are left over from a controller or network gone",
+        "summary": "Every edge's networks (one edge's with edge) with whether their DNS is redirected, their IPv6 DNS and destination access policy, what the edge last proved of them, its NAT results and the NAT rules still to clean up; and a row for each network whose rules are left over from a controller or network gone",
         "tags": [
           "unifi"
         ]
@@ -36153,7 +36099,7 @@
                 }
               }
             },
-            "description": "`no_controller`, `controller_changed` (read again), `no_snapshot`, `object_missing` (only off is taken for a network gone from the read), `network_disabled`, `network_routed`, and for manage `read_only` or `unsupported`. Nothing changed. `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again."
+            "description": "`no_controller`, `controller_changed` (read again), `no_snapshot`, `object_missing` (only the default policy is taken for a network gone from the read), `network_disabled`, `network_routed`. Nothing changed. `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again."
           },
           "422": {
             "content": {
@@ -36189,7 +36135,7 @@
             "ui": []
           }
         ],
-        "summary": "Change one network's policy on one edge, as read from GET unifi/network-policies (its controller generation): checked against the edge's latest read and its controller, then saved as an edge change with the usual config checks. Every field off removes the policy. Any other policy is confirmed by this request under the generation: a policy applies only as confirmed here, so one saved any other way, or left from another controller generation, stays suspended (the row's suspended says why) until it is sent here again",
+        "summary": "Change one network's policy on one edge, as read from GET unifi/network-policies (its controller generation): checked against the edge's latest read and its controller, then saved as an edge change with the usual config checks. The default policy (IPv6 DNS rejected, destination access off) removes it. Any other policy is confirmed by this request under the generation: a policy applies only as confirmed here, so one saved any other way, or left from another controller generation, stays suspended (the row's suspended says why) until it is sent here again",
         "tags": [
           "unifi"
         ]
@@ -36572,7 +36518,7 @@
                 }
               }
             },
-            "description": "`no_controller`, `controller_changed` (reload the inventory), `multi_site_unsupported` (the latest read lists more than one site), `read_only` (no complete read found a key that may write), `stale_read` (no recent complete read), `no_snapshot` (none within its maximum age), `unsupported` (the controller lacks client groups or device tags), `not_ready` (Picket hasn't made the profile's group or tag yet), `membership_changed` (the last complete read has a record of the client to remove, or the group no longer lists it), `too_many_writes`, `changed` (the controller changed meanwhile). Nothing changed. `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again."
+            "description": "`no_controller`, `controller_changed` (reload the inventory), `multi_site_unsupported` (the latest read lists more than one site), `stale_read` (no recent complete read), `no_snapshot` (none within its maximum age), `unsupported` (the controller lacks client groups or device tags), `not_ready` (Picket hasn't made the profile's group or tag yet), `membership_changed` (the last complete read has a record of the client to remove, or the group no longer lists it), `too_many_writes`, `changed` (the controller changed meanwhile). Nothing changed. `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again."
           },
           "422": {
             "content": {
@@ -36608,7 +36554,7 @@
             "ui": []
           }
         ],
-        "summary": "Ask an edge to write to its controller: rename a client or UniFi device, set the profiles a client or UniFi device gets of its own (through Picket's groups or tags; other memberships stay), or remove a client without a record from a group that lists it. Needs a recent complete read whose key may write. Answered once queued (202); follow it in GET unifi/writes",
+        "summary": "Ask an edge to write to its controller: rename a client or UniFi device, set the profiles a client or UniFi device gets of its own (through Picket's groups or tags; other memberships stay), or remove a client without a record from a group that lists it. Needs a recent complete read. Answered once queued (202); follow it in GET unifi/writes",
         "tags": [
           "unifi"
         ]

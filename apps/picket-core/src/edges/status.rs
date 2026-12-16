@@ -163,7 +163,6 @@ fn condition_title(c: &Condition, name: &str) -> String {
             "no_secret" | "unauthorized" | "forbidden" => {
                 format!("its UniFi controller refuses the API key, or there is none ({key}): set a new key")
             }
-            "read_only" => "its UniFi API key can only read: set one of an admin, so Picket can write".into(),
             _ => format!("its UniFi controller request failed ({key})"),
         },
         "unifi_assignment_conflict" => match key.split_once(':') {
@@ -182,8 +181,7 @@ fn condition_title(c: &Condition, name: &str) -> String {
                 "a DNS redirect rule Picket created in UniFi is still to be removed, or can't be proven gone"
                     .into()
             }
-            "missing" => "UniFi has no port-53 redirect for a network in check mode".into(),
-            "read_only" => "Picket may not write the UniFi DNS redirect a network needs".into(),
+            "missing" => "a UniFi DNS redirect rule a network needs isn't created yet".into(),
             "unsupported" => "this UniFi controller has no NAT rule endpoint Picket can read".into(),
             _ => format!("a UniFi DNS redirect rule isn't confirmed ({key})"),
         },

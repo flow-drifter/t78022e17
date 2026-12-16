@@ -914,7 +914,7 @@ describe("an edge's settings", () => {
 
   it("retains network policies on unrelated edits", async () => {
     const user = userEvent.setup();
-    const networks = [{ network: "office", redirect: "manage" as const, destination: "monitor" as const }];
+    const networks = [{ network: "office", destination: "monitor" as const }];
     const { calls } = networkCore({ edges: [{ ...EDGE, unifi: { networks } }], statuses: { [EDGE_ID]: edgeStatus() } });
     renderApp(`/edges/${EDGE_ID}?tab=settings`);
     const form = within(await screen.findByRole("form", { name: "Edge settings" }, T));
@@ -1241,13 +1241,13 @@ describe("an edge's settings", () => {
   it("deleting says which listeners lose the edge, then deletes it", async () => {
     const user = userEvent.setup();
     const both = { ...LISTENER, id: "lan-dns", name: "LAN DNS", proto: "dns", bind: "192.168.1.1:53", tls: null, api: false, edges: [EDGE_ID, "e-b"] };
-    const unifi = { networks: [{ network: "lab", redirect: "manage" as const }] };
+    const unifi = { networks: [{ network: "lab", destination: "monitor" as const }] };
     const { calls, state } = networkCore({ edges: [{ ...EDGE, unifi }, EDGE_B], listeners: [LISTENER, both] });
     const { router, queryClient } = renderApp(`/edges/${EDGE_ID}?tab=settings`);
     const form = await screen.findByRole("form", { name: "Edge settings" }, T);
     await user.click(within(form).getByRole("button", { name: "Delete edge" }));
     const dialog = await screen.findByRole("alertdialog", { name: `Delete the edge ${NAME}?` }, T);
-    expect(dialog).toHaveTextContent("Managed redirects can still send DNS to this edge");
+    expect(dialog).toHaveTextContent("Check Networks for outstanding redirect cleanup");
     expect(dialog).toHaveTextContent("Core forgets its key, so the machine can no longer connect");
     const affected = await within(dialog).findByRole("list", { name: "Affected objects" }, T);
     expect(within(affected).getByRole("link", { name: "DoH LAN" }).closest("li")).toHaveTextContent("no edge runs it afterwards");

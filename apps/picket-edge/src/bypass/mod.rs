@@ -3873,7 +3873,7 @@ pub(crate) mod tests {
 
         use picket_api::duration::DurationStr;
         use picket_api::edge_config::{EdgeConfig, FwMode, Profile, TemporaryAllows};
-        use picket_api::unifi_nat::NetworkPolicy;
+        use picket_api::unifi_nat::AppliedNetwork;
 
         let mut profiles = BTreeMap::new();
         profiles.insert(
@@ -3897,7 +3897,7 @@ pub(crate) mod tests {
                     ..Default::default()
                 }),
                 networks: if enforce_br0 {
-                    vec![NetworkPolicy {
+                    vec![AppliedNetwork {
                         network: crate::testkit::NETWORK.into(),
                         destination: FwMode::Enforce,
                         ..Default::default()

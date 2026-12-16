@@ -1235,7 +1235,7 @@ export type CacheSettings = {
 };
 
 /**
- * What this controller and key support, found at the read (not assumed from a version).
+ * What this controller supports, found at the read (not assumed from a version).
  */
 export type Capabilities = {
     /**
@@ -1254,10 +1254,6 @@ export type Capabilities = {
      * The site port history timeline is readable.
      */
     port_history?: boolean;
-    /**
-     * The key's role on the site read: Picket writes only with an admin's.
-     */
-    role?: Role2;
     /**
      * Device tags (`device-tags`) read.
      */
@@ -1577,11 +1573,12 @@ export type ControllerBody = {
  */
 export type ControllerError = {
     /**
-     * `unreachable`, `timeout`, `tls_untrusted`, `unauthorized` (401), `forbidden` (403),
+     * `unreachable`, `timeout`, `tls_untrusted`, `unauthorized` (401), `forbidden` (403, or a
+     * key that can only read),
      * `not_found`, `incompatible` (an endpoint answered something this release can't read),
      * `truncated` (a list over its bound), `no_secret` (the API key isn't available),
      * `multi_site_unsupported` (the controller lists more than one site),
-     * `not_granted`, `read_only`, `invalid`, `mismatch` (a write's read-back differs),
+     * `not_granted`, `invalid`, `mismatch` (a write's read-back differs),
      * `client_known` (a write for a client without a record found one),
      * `http_<status>`.
      */
@@ -2504,10 +2501,7 @@ export type EdgeDef = {
      * Per-edge total of bundle and verdict-set overlays in MiB.
      */
     overlay_budget_mib?: number;
-    /**
-     * Per-network DNS redirection and destination access, plus the edge's controller.
-     */
-    unifi?: UnifiConfig;
+    unifi?: UnifiSettings;
     /**
      * The UI warns when the edge's sync lookup providers' `max_mib` total passes this.
      */
@@ -2661,17 +2655,17 @@ export type EdgeStatus = {
     lease_expires_at?: string | null;
     lease_observed_at?: string | null;
     name: string;
+    /**
+     * Picket can change the controller: the last complete read is recent, and no read since found
+     * more than one site.
+     */
+    ready: boolean;
     site: SiteStatus;
     state: AssignmentState;
     /**
      * Set while assignment changes wait for a configuration core holds back.
      */
     waiting?: AssignmentWaiting | null;
-    /**
-     * The last complete read is recent and found a key whose role permits writes, and no read
-     * since found more than one site.
-     */
-    writes_enabled: boolean;
 };
 
 /**
@@ -2847,10 +2841,7 @@ export type EdgeView = {
      */
     overlay_budget_mib?: number;
     status?: StatusSummary | null;
-    /**
-     * Per-network DNS redirection and destination access, plus the edge's controller.
-     */
-    unifi?: UnifiConfig;
+    unifi?: UnifiSettings;
     /**
      * The UI warns when the edge's sync lookup providers' `max_mib` total passes this.
      */
@@ -5830,10 +5821,6 @@ export type NatResult = {
      */
     marker?: string | null;
     /**
-     * The rule this result is about when it isn't Picket's own: the matching rule in `check`.
-     */
-    matched?: string | null;
-    /**
      * The controller id of the rule Picket owns under this key.
      */
     rule_id?: string | null;
@@ -5847,7 +5834,7 @@ export type NatResult = {
 /**
  * How far an intent got on the controller.
  */
-export type NatState = 'verified' | 'accepted' | 'present' | 'missing' | 'conflict' | 'read_only' | 'unsupported' | 'no_target' | 'failed' | 'cleanup_pending';
+export type NatState = 'verified' | 'accepted' | 'missing' | 'conflict' | 'unsupported' | 'no_target' | 'failed' | 'cleanup_pending';
 
 /**
  * A device sharing the port at the time.
@@ -5862,19 +5849,21 @@ export type Neighbour = {
 };
 
 /**
- * One UniFi network's DNS redirection and destination access on an edge.
+ * One UniFi network's IPv6 DNS and destination access in an edge's settings.
  */
 export type NetworkPolicy = {
     /**
      * Destination access: whether DNS answers open the network's UniFi block.
      */
     destination?: FwMode;
+    /**
+     * What happens to its IPv6 DNS while the network has a DNS profile.
+     */
     ipv6?: Ipv6Dns;
     /**
      * The network's controller id (`_id`): a rename keeps the policy.
      */
     network: string;
-    redirect?: RedirectMode;
 };
 
 /**
@@ -5888,7 +5877,8 @@ export type NetworkPolicyBody = {
      */
     generation: string;
     /**
-     * The policy; `network` names the network. Every field off removes it. Any other policy is
+     * The policy; `network` names the network. The default one (IPv6 DNS rejected, destination
+     * access off) removes it. Any other policy is
      * confirmed by this request under the generation: only so does it apply (sending a
      * suspended policy again confirms it again).
      */
@@ -5896,7 +5886,7 @@ export type NetworkPolicyBody = {
 };
 
 /**
- * One network policy of an edge, as the edge applies it.
+ * One network of an edge, as the edge applies it.
  */
 export type NetworkStatus = {
     destination?: FwMode;
@@ -5914,7 +5904,7 @@ export type NetworkStatus = {
     interface?: string | null;
     ipv6?: Ipv6Dns;
     network?: string;
-    redirect?: RedirectMode;
+    redirect?: boolean;
 };
 
 /**
@@ -6448,11 +6438,6 @@ export type PolicyOption = 'drop' | 'keep';
  */
 export type PolicyRow = {
     /**
-     * Whether `redirect: manage` is possible: a key that may write and a NAT rule
-     * endpoint the latest read found.
-     */
-    can_manage: boolean;
-    /**
      * The edge (for a cleanup row, the edge the rule was made for, which may be
      * gone).
      */
@@ -6485,17 +6470,21 @@ export type PolicyRow = {
      */
     off_only: boolean;
     /**
-     * The policy set (every field off when none is set).
+     * The policy set (the default one when none is).
      */
     policy: NetworkPolicy;
     /**
-     * Why it isn't editable, or what it can't do, when so.
+     * Why it isn't editable, or why its DNS can't be redirected, when so.
      */
     reason?: string | null;
     /**
+     * Whether its port-53 traffic is redirected to Picket: it has a DNS profile in force.
+     */
+    redirect: boolean;
+    /**
      * What the edge last reported of it under its controller generation in force, while that
-     * report is of the policy as it applies now (`policy`, or every field off while
-     * suspended); none before then, or when its report is of another generation.
+     * report is of the network as it applies now (`redirect` and `policy`, or the default one
+     * while suspended); none before then, or when its report is of another generation.
      */
     status?: NetworkStatus | null;
     /**
@@ -6504,8 +6493,8 @@ export type PolicyRow = {
     status_at?: string | null;
     /**
      * Why the policy doesn't apply now, when it doesn't: it wasn't confirmed through
-     * `PUT unifi/network-policies` as it is, under the edge's controller generation in force. The edge applies it off and Picket's rules stay as they are until
-     * a `PUT` of the policy confirms it again.
+     * `PUT unifi/network-policies` as it is, under the edge's controller generation in force. The
+     * edge applies the default one until a `PUT` of the policy confirms it again.
      */
     suspended?: string | null;
 };
@@ -7656,11 +7645,6 @@ export type RecoveryView = {
 };
 
 /**
- * How Picket handles a network's port-53 traffic.
- */
-export type RedirectMode = 'off' | 'check' | 'manage';
-
-/**
  * The other end of a reference, as `GET references` lists it.
  */
 export type RefItem = {
@@ -8098,11 +8082,6 @@ export type RewriteValue = {
 export type Role = 'decisive' | 'also_matched' | {
     overridden: OverriddenBy;
 };
-
-/**
- * The role the controller grants the API key, read from the site list.
- */
-export type Role2 = 'admin' | 'readonly' | 'unknown';
 
 /**
  * An edge's rollout: every version core names for it.
@@ -9674,10 +9653,14 @@ export type UnavailableView = {
     reason: string;
 };
 
-export type UnifiConfig = {
+/**
+ * An edge's UniFi settings. Its controller and its networks' profiles are set apart
+ * (`PUT unifi/controllers/{edge}`, `POST unifi/bindings`).
+ */
+export type UnifiSettings = {
     /**
-     * The edge's UniFi networks (#729), by controller id: DNS redirection, IPv6
-     * DNS and destination access per network, each off unless set.
+     * IPv6 DNS and destination access per network, by controller id. One with no entry has its
+     * IPv6 DNS rejected while it has a DNS profile, and its destination access off.
      */
     networks?: Array<NetworkPolicy>;
 };
@@ -18097,7 +18080,7 @@ export type SaveUnifiBindingsErrors = {
      */
     401: Error;
     /**
-     * `no_controller` (the edge has none), `no_snapshot`, `object_missing`, `network_disabled` (a disabled or WAN network), `binding_exists`, `needs_network_profile` (an additional profile before the network's own), `has_additional` (a network's own profile removed before its additional ones), `too_many_bindings`, `controller_changed` or `snapshot_changed` (the controller, its snapshot or the edge's bindings changed meanwhile: preview again). Nothing changed. `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again.
+     * `no_controller` (the edge has none), `no_snapshot`, `object_missing`, `network_disabled` (a disabled or WAN network), `binding_exists`, `needs_network_profile` (an additional profile before the network's own), `has_additional` (a network's own profile removed before its additional ones), `too_many_bindings`, `too_many_networks` (an edge redirects at most 64, each with a profile of its own), `controller_changed` or `snapshot_changed` (the controller, its snapshot or the edge's bindings changed meanwhile: preview again). Nothing changed. `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again.
      */
     409: Error;
     /**
@@ -18425,7 +18408,7 @@ export type PutUnifiNetworkPolicyErrors = {
      */
     401: Error;
     /**
-     * `no_controller`, `controller_changed` (read again), `no_snapshot`, `object_missing` (only off is taken for a network gone from the read), `network_disabled`, `network_routed`, and for manage `read_only` or `unsupported`. Nothing changed. `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again.
+     * `no_controller`, `controller_changed` (read again), `no_snapshot`, `object_missing` (only the default policy is taken for a network gone from the read), `network_disabled`, `network_routed`. Nothing changed. `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again.
      */
     409: Error;
     /**
@@ -18693,7 +18676,7 @@ export type CreateUnifiWriteErrors = {
      */
     401: Error;
     /**
-     * `no_controller`, `controller_changed` (reload the inventory), `multi_site_unsupported` (the latest read lists more than one site), `read_only` (no complete read found a key that may write), `stale_read` (no recent complete read), `no_snapshot` (none within its maximum age), `unsupported` (the controller lacks client groups or device tags), `not_ready` (Picket hasn't made the profile's group or tag yet), `membership_changed` (the last complete read has a record of the client to remove, or the group no longer lists it), `too_many_writes`, `changed` (the controller changed meanwhile). Nothing changed. `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again.
+     * `no_controller`, `controller_changed` (reload the inventory), `multi_site_unsupported` (the latest read lists more than one site), `stale_read` (no recent complete read), `no_snapshot` (none within its maximum age), `unsupported` (the controller lacks client groups or device tags), `not_ready` (Picket hasn't made the profile's group or tag yet), `membership_changed` (the last complete read has a record of the client to remove, or the group no longer lists it), `too_many_writes`, `changed` (the controller changed meanwhile). Nothing changed. `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again.
      */
     409: Error;
     /**
@@ -19746,7 +19729,6 @@ export interface components {
     RecordContext: RecordContext;
     Recovers: Recovers;
     RecoveryView: RecoveryView;
-    RedirectMode: RedirectMode;
     RefItem: RefItem;
     ReferenceSafetyFindings: ReferenceSafetyFindings;
     ReferenceSafetyFindingsList: ReferenceSafetyFindingsList;
@@ -19778,7 +19760,6 @@ export interface components {
     RewriteAnswer: RewriteAnswer;
     RewriteValue: RewriteValue;
     Role: Role;
-    Role2: Role2;
     Rollout: Rollout;
     RolloutItem: RolloutItem;
     RulePolicy: RulePolicy;
@@ -19849,7 +19830,7 @@ export interface components {
     TypeCounts: TypeCounts;
     UiEventFrame: UiEventFrame;
     UnavailableView: UnavailableView;
-    UnifiConfig: UnifiConfig;
+    UnifiSettings: UnifiSettings;
     UpdateBucket: UpdateBucket;
     UpdateGates: UpdateGates;
     UpdateRecord: UpdateRecord;

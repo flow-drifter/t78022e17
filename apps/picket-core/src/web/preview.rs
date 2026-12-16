@@ -858,6 +858,11 @@ fn evaluate(
                 unifi_controller: crate::unifi::store::controller(c, &b.edge)
                     .map_err(anyhow::Error::from)?
                     .map(|ctl| crate::unifi::controller_config(&ctl, m)),
+                unifi_networks: m
+                    .edges
+                    .get(&b.edge)
+                    .map(|def| crate::unifi::nat::applied(unifi, m, def))
+                    .unwrap_or_default(),
                 ..Default::default()
             };
             let r = crate::edges::render::render(m, &b.edge, &state)
@@ -1271,7 +1276,10 @@ fn evaluate(
             out.sample_returned = None;
         }
     }
-    if p.firewall.add_entries && cfg.needs_helper() && !addresses.is_empty() {
+    // A redirected network needs the helper too, but only destination access needs entries.
+    let mut networks = cfg.unifi.networks.iter();
+    let checked = networks.any(|n| n.destination != picket_api::edge_config::FwMode::Off);
+    if p.firewall.add_entries && checked && !addresses.is_empty() {
         for (address, ttl) in addresses {
             let address = address.to_canonical();
             if picket_api::is_unspecified(address) || address.is_multicast() {

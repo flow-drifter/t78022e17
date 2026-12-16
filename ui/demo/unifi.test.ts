@@ -121,9 +121,9 @@ describe("UniFi demo", () => {
     const read = () => get<PolicyRow[]>("network-policies?edge=e-home").find(n => n.network === ids.main)!;
     expect(read().status?.families?.map(f => f.dns)).toEqual(["redirect", "reject"]);
     const row = read();
-    const change = { ...row, policy: { ...row.policy, redirect: "manage" } };
+    expect(row.nat[0].state).toBe("verified");
+    const change = { ...row, policy: { ...row.policy, destination: "monitor" } };
     expect(request("PUT", "/unifi/network-policies", change).status).toBe(200);
-    expect(read().nat[0].state).toBe("verified");
     request("PUT", "/unifi/controllers/e-home", { ...home().controller, url: "https://other.example" });
     expect(read().suspended).toBeTruthy();
     expect(read().status).toBeNull();

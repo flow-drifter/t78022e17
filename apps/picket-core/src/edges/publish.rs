@@ -655,7 +655,7 @@ impl Publisher {
                 .controller_nat_rules
                 .clone_from(&es.requests.controller_nat_rules);
             let mut config = (*p.config).clone();
-            if super::render::suspend_networks(&mut config, def, es) || manifest != p.manifest {
+            if super::render::withdraw_networks(&mut config, es) || manifest != p.manifest {
                 if let Some(c) = p.with_manifest(manifest, decision.clone(), config) {
                     return Some(c);
                 }
@@ -796,7 +796,7 @@ impl Publisher {
         requests.assignment = unifi_issued.as_ref().map(|i| i.lease.clone());
         requests.controller_authority = crate::unifi::authority(&shared.unifi, def);
         (requests.controller_nat, requests.controller_nat_rules) =
-            crate::unifi::nat::requests(&shared.unifi, def);
+            crate::unifi::nat::requests(&shared.unifi, &shared.model, def);
         Ok(EdgeState {
             lookup_modules: hello.map(|h| h.lookup_modules.clone()),
             bundle_heads,
@@ -811,8 +811,8 @@ impl Publisher {
             lanca_root: Some(shared.lanca_root.clone()),
             unifi_controller,
             unifi_issued,
-            unifi_suspended: crate::unifi::nat::suspended_networks(&shared.unifi, def),
-            dns_cleanup_pending: crate::unifi::nat::cleanup_pending(&shared.unifi, def),
+            unifi_networks: crate::unifi::nat::applied(&shared.unifi, &shared.model, def),
+            dns_cleanup_pending: crate::unifi::nat::cleanup_pending(&shared.unifi, &shared.model, def),
         })
     }
 

@@ -685,8 +685,7 @@ pub mod condition_kind {
     /// The edge's port-53 NAT work on its controller needs attention (#729): key `conflict` (an
     /// administrator's rule also handles the network's port 53), `cleanup_pending` (a rule
     /// Picket created couldn't be removed yet, or can't be proven gone), `failed`, `unverified`
-    /// (accepted, read-back differs), `missing` (check mode found no redirect), `read_only`,
-    /// `unsupported`. Detail `{"keys": [...]}`: the intent keys or rule
+    /// (accepted, read-back differs), `missing` (not created yet), `unsupported`. Detail `{"keys": [...]}`: the intent keys or rule
     /// markers, at most 16.
     pub const UNIFI_NAT: &str = "unifi_nat";
     /// A local external health drop-in file under `/run/picket-health/*.json` reported a failure,

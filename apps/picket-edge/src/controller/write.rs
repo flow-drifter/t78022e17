@@ -1,7 +1,5 @@
 //! Controller writes core asks for: each made once, then read back.
 //!
-//! - A write needs `writes` on in Picket and the admin role on every site read; otherwise it
-//!   fails (`read_only`) without a request to the controller.
 //! - Memberships change by delta: the group (or tag) is read, the one MAC added or removed, and
 //!   the object put back with every other field and member as it was read. A group listed
 //!   twice, or whose member list is missing or holds anything but MACs, is refused with nothing

@@ -27,10 +27,10 @@ of that object, including other applications.
    and select the saved key. There is no site to choose: the edge reads the
    controller's one site.
 
-   Picket needs that role to change group membership, tags and managed
-   redirects. With a view-only key it still reads and filters, reports the
-   condition `unifi_controller` (`read_only`) and changes nothing until you
-   save a key that may.
+   Picket needs that role to change group membership, tags and DNS redirects.
+   A view-only key is refused like a wrong one: the edge reports the condition
+   `unifi_controller` (`forbidden`) and reads nothing until the key's account can
+   administer Network, or you save another key.
 3. Verify the console certificate. Use a trust store for a private CA or a
    SHA-256 fingerprint for a specific certificate. Check the fingerprint
    independently. After certificate replacement, verify the new fingerprint
@@ -41,8 +41,9 @@ of that object, including other applications.
    access available.
 5. In **Networks**, select the edge, assign an ordinary DNS profile and
    preview the effect before saving. Add named profiles only where needed.
-   Leave a network blocked if only some of its clients should use DNS. Give
-   those a profile of their own in **Client Devices**. Do the same in
+   A network without a profile keeps UniFi's own DNS, unfiltered. If only some of
+   its clients should use DNS, give the network a profile that blocks everything
+   and those clients their own in **Client Devices**. Do the same in
    **UniFi Devices** for infrastructure, including the gateway: it has no DNS
    until it has a profile.
 6. Compare the offered revision with the revision the edge reports as applied.
@@ -55,9 +56,9 @@ to that client. A later observation cannot establish an earlier location.
 
 ## Controller changes
 
-Picket sends changes whenever the API key has an admin role on the controller's
-site. If the controller refuses the key, or reports a lesser role, save a new
-key under the same secret. If a read times out or a write is interrupted, inspect the object in
+If the controller refuses the API key, or reports that it can only read, restore the
+account's permissions or save a new key under the same secret. Until then the last complete
+read stays in force, and once it expires the edge refuses DNS. If a read times out or a write is interrupted, inspect the object in
 UniFi and check the next complete read before retrying. Membership changes
 must preserve unrelated groups, and Picket changes only existing clients and
 devices, and only its own groups and tags.
@@ -79,8 +80,7 @@ even when that read reaches Core before the edge reports the write. It is
 active on an edge only while that edge applies the current, unexpired
 assignment from a read that still shows it.
 
-The edge checks the key's role again before each change. A request already
-sent may still finish. Core records the first result the edge reports
+A request already sent may still finish. Core records the first result the edge reports
 for that request, even after it expires. If the API key changes, collection pauses
 until the active configuration and the secret refer to the same key revision.
 

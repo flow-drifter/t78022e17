@@ -5421,7 +5421,7 @@ async fn a_retained_listener_is_bound_again_after_a_restart() {
     let mut cfg = one_upstream(&up, "udp");
     cfg["listeners"] = json!([{"id": "lan-dns", "proto": "dns", "bind": "127.0.0.1:0"}]);
     cfg["unifi"] =
-        json!({"controller": {"generation": "g1"}, "networks": [{"network": "n1", "redirect": "check"}]});
+        json!({"controller": {"generation": "g1"}, "networks": [{"network": "n1", "redirect": true}]});
     core.set_config(&cfg);
     let r = service::start(
         Options {

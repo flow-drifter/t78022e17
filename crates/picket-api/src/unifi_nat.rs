@@ -1,17 +1,17 @@
 //! DNS redirection and destination access per UniFi network (#729).
 //!
-//! The edge's settings name each UniFi network by its controller id
-//! ([`NetworkPolicy`]) and say, independently:
+//! A network with a DNS profile has its port-53 traffic redirected to Picket: the edge keeps one
+//! network-scoped DNAT rule per address family in UniFi, owned by Picket, and its helper
+//! verifies that every query reaches Picket. A network without a profile is left to UniFi.
 //!
-//! - **DNS redirection** ([`RedirectMode`]): `off`, `check` (the edge's helper verifies that every
-//!   port-53 query on the network reaches Picket, and the edge reads its controller's NAT
-//!   rules, writing nothing) or `manage` (the edge also keeps one network-scoped
-//!   port-53 DNAT rule per address family in UniFi, owned by Picket);
+//! The edge's settings name a UniFi network by its controller id ([`NetworkPolicy`]) and say,
+//! independently:
+//!
 //! - **IPv6 DNS** ([`Ipv6Dns`]): redirect it as IPv4 is, or reject it at the gateway, so a client
 //!   can't skip Picket over IPv6;
 //! - **destination access** ([`crate::edge_config::FwMode`]): `off`, `monitor` or `enforce`.
 //!
-//! Every field defaults to off: a network nobody configured is left to UniFi.
+//! Core gives the edge both as one [`AppliedNetwork`] per network.
 //!
 //! Status flows two ways. The edge reports each network's families
 //! ([`NetworkStatus`], heartbeat `unifi_networks`): the interface that carries it (verified
@@ -32,10 +32,13 @@ use crate::unifi::ControllerError;
 
 /// Most network policies one edge carries.
 pub const MAX_NETWORK_POLICIES: usize = crate::edge_limits::FIREWALL_INTERFACES;
-/// Most NAT intents one manifest carries: every redirected family of the edge's own policies.
-pub const MAX_NAT_INTENTS: usize = 256;
-// An edge's policies always fit its manifest: at most two families each.
-const _: () = assert!(2 * MAX_NETWORK_POLICIES <= MAX_NAT_INTENTS);
+/// Most networks of one edge that have a DNS profile of their own, each redirected: what the
+/// helper checks.
+pub const MAX_REDIRECTED_NETWORKS: usize = crate::edge_limits::FIREWALL_INTERFACES;
+/// Most networks an edge's config names: those with a policy and those redirected.
+pub const MAX_APPLIED_NETWORKS: usize = MAX_NETWORK_POLICIES + MAX_REDIRECTED_NETWORKS;
+/// Most NAT intents one manifest carries: at most two families of each redirected network.
+pub const MAX_NAT_INTENTS: usize = 2 * MAX_REDIRECTED_NETWORKS;
 /// Most rules Picket created that one manifest lists ([`NatRule`]), and one report carries.
 pub const MAX_NAT_RULES: usize = 512;
 /// The port DNS clients send to; the only destination port the managed rule matches.
@@ -43,20 +46,6 @@ pub const DNS_PORT: u16 = 53;
 /// The description prefix of a NAT rule Picket creates. A label only: Picket owns a rule by the
 /// id it recorded when it created it, never by its name.
 pub const NAT_DESCRIPTION_PREFIX: &str = "Picket DNS redirect";
-
-/// How Picket handles a network's port-53 traffic.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum RedirectMode {
-    /// Not checked, not changed.
-    #[default]
-    Off,
-    /// Verified, read-only: the edge proves coverage from the gateway's nat table and reports
-    /// matching or conflicting controller rules. Nothing is written.
-    Check,
-    /// Verified, and Picket keeps its own network-scoped DNAT rule per family in UniFi.
-    Manage,
-}
 
 /// What happens to a network's IPv6 DNS while its IPv4 DNS is redirected.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
@@ -70,14 +59,13 @@ pub enum Ipv6Dns {
     Redirect,
 }
 
-/// One UniFi network's DNS redirection and destination access on an edge.
+/// One UniFi network's IPv6 DNS and destination access in an edge's settings.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct NetworkPolicy {
     /// The network's controller id (`_id`): a rename keeps the policy.
     pub network: String,
-    #[serde(default)]
-    pub redirect: RedirectMode,
+    /// What happens to its IPv6 DNS while the network has a DNS profile.
     #[serde(default)]
     pub ipv6: Ipv6Dns,
     /// Destination access: whether DNS answers open the network's UniFi block.
@@ -93,7 +81,6 @@ impl Default for NetworkPolicy {
     fn default() -> Self {
         Self {
             network: String::new(),
-            redirect: RedirectMode::Off,
             ipv6: Ipv6Dns::Reject,
             destination: FwMode::Off,
         }
@@ -101,16 +88,57 @@ impl Default for NetworkPolicy {
 }
 
 impl NetworkPolicy {
-    /// Whether the policy asks anything of the edge's helper.
+    /// Whether it says no more than having no policy does.
+    pub fn is_default(&self) -> bool {
+        self.ipv6 == Ipv6Dns::Reject && self.destination == FwMode::Off
+    }
+}
+
+/// One UniFi network as its edge applies it: what core renders from the network's DNS profile and
+/// the edge's [`NetworkPolicy`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct AppliedNetwork {
+    /// The network's controller id (`_id`).
+    pub network: String,
+    /// Its port-53 traffic goes to Picket: it has a DNS profile.
+    #[serde(default)]
+    pub redirect: bool,
+    #[serde(default)]
+    pub ipv6: Ipv6Dns,
+    #[serde(default = "destination_off")]
+    pub destination: FwMode,
+}
+
+impl Default for AppliedNetwork {
+    fn default() -> Self {
+        NetworkPolicy::default().into()
+    }
+}
+
+impl From<NetworkPolicy> for AppliedNetwork {
+    fn from(p: NetworkPolicy) -> Self {
+        Self {
+            network: p.network,
+            redirect: false,
+            ipv6: p.ipv6,
+            destination: p.destination,
+        }
+    }
+}
+
+impl AppliedNetwork {
+    /// Whether it asks anything of the edge's helper.
     pub fn needs_helper(&self) -> bool {
-        self.redirect != RedirectMode::Off || self.destination != FwMode::Off
+        self.redirect || self.destination != FwMode::Off
     }
 
-    /// The families whose DNS is redirected (IPv4 always; IPv6 when asked for).
+    /// The families whose DNS is redirected: none without a redirect, else IPv4, and IPv6 when
+    /// asked for.
     pub fn redirected(&self) -> &'static [Family] {
-        match self.ipv6 {
-            Ipv6Dns::Reject => &[Family::Ipv4],
-            Ipv6Dns::Redirect => &[Family::Ipv4, Family::Ipv6],
+        match (self.redirect, self.ipv6) {
+            (false, _) => &[],
+            (true, Ipv6Dns::Reject) => &[Family::Ipv4],
+            (true, Ipv6Dns::Redirect) => &[Family::Ipv4, Family::Ipv6],
         }
     }
 }
@@ -156,7 +184,7 @@ impl Family {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum DnsState {
-    /// Redirection is off for the network (IPv6 with `reject` reports `reject` instead).
+    /// The network isn't redirected.
     #[default]
     Off,
     /// Every port-53 query is proven to reach the listener.
@@ -206,7 +234,7 @@ pub struct FamilyStatus {
     pub destination_reason: Option<String>,
 }
 
-/// One network policy of an edge, as the edge applies it.
+/// One network of an edge, as the edge applies it.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(default)]
 pub struct NetworkStatus {
@@ -214,7 +242,7 @@ pub struct NetworkStatus {
     /// The controller generation of the assignment the edge resolved the network from: core
     /// takes a redirect target only from a report under the generation in force.
     pub generation: String,
-    pub redirect: RedirectMode,
+    pub redirect: bool,
     pub ipv6: Ipv6Dns,
     pub destination: FwMode,
     /// The interface carrying the network: the one link holding its gateway address, from a
@@ -231,10 +259,10 @@ pub struct NetworkStatus {
 // `requests.controller_nat_rules`), answered in `applied.controller_nat` and
 // `applied.controller_nat_rules`
 
-/// One NAT rule core asks an edge to keep on its controller (`manage`) or to look for (`check`).
+/// One NAT rule core asks an edge to keep on its controller.
 /// Nothing is removed because an intent is missing: core asks for each removal explicitly
 /// ([`NatRule::remove`]), so a manifest that is cut short or out of date never removes a rule.
-/// Core keeps listing a policy's intents while the edge is unreachable, so an outage
+/// Core keeps listing a network's intents while the edge is unreachable, so an outage
 /// leaves the redirect in place and queries fail closed.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct NatIntent {
@@ -249,8 +277,6 @@ pub struct NatIntent {
     /// The network's `_id`: the rule's ingress.
     pub network: String,
     pub family: Family,
-    /// `check` or `manage`.
-    pub mode: RedirectMode,
     /// Where port-53 traffic goes: the listener the edge proved under this
     /// generation, at one of the network's gateway addresses in the edge's latest read. `None`
     /// while there is none: a rule Picket owns stays as it is, and none is created.
@@ -329,20 +355,15 @@ pub struct NatRule {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum NatState {
-    /// `manage`: Picket's rule is in place and a read-back shows exactly the wanted rule.
+    /// Picket's rule is in place and a read-back shows exactly the wanted rule.
     Verified,
-    /// `manage`: the controller accepted a write; its read-back doesn't show it (yet).
+    /// The controller accepted a write; its read-back doesn't show it (yet).
     Accepted,
-    /// `check`: an enabled rule of the controller redirects the network's port-53 traffic to
-    /// the target. A rule Picket doesn't own is never adopted.
-    Present,
-    /// No rule redirects the network's port-53 traffic to the target.
+    /// The rule isn't created yet: core has still to record its marker.
     Missing,
     /// An administrator's rule also redirects or excludes the network's port-53 traffic
     /// (`conflicts`): Picket writes nothing, and its own rule, if any, stays.
     Conflict,
-    /// The key's role is read-only: nothing was written.
-    ReadOnly,
     /// The controller has no NAT endpoint this release can read.
     Unsupported,
     /// No target yet (no proven listener): nothing created, an owned rule left as it is.
@@ -374,9 +395,6 @@ pub struct NatResult {
     /// The marker of that rule (in its description): what a cleanup is dismissed by.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub marker: Option<String>,
-    /// The rule this result is about when it isn't Picket's own: the matching rule in `check`.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub matched: Option<String>,
     /// Administrators' rules on the same traffic, by id.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub conflicts: Vec<String>,
@@ -390,13 +408,6 @@ pub struct NatResult {
     pub at: i64,
 }
 
-impl NatResult {
-    /// Whether this result shows the controller holding the wanted redirect.
-    pub fn in_place(&self) -> bool {
-        matches!(self.state, NatState::Verified | NatState::Present)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -404,11 +415,13 @@ mod tests {
     #[test]
     fn everything_defaults_to_off() {
         let p: NetworkPolicy = serde_json::from_str(r#"{"network":"n1"}"#).unwrap();
-        assert_eq!(p.redirect, RedirectMode::Off);
         assert_eq!(p.destination, FwMode::Off);
         assert_eq!(p.ipv6, Ipv6Dns::Reject);
-        assert!(!p.needs_helper());
-        assert!(serde_json::from_str::<NetworkPolicy>(r#"{"network":"n1","nat":true}"#).is_err());
+        assert!(p.is_default());
+        let applied = AppliedNetwork::from(p);
+        assert!(!applied.needs_helper());
+        assert!(applied.redirected().is_empty());
+        assert!(serde_json::from_str::<NetworkPolicy>(r#"{"network":"n1","redirect":true}"#).is_err());
     }
 
     #[test]

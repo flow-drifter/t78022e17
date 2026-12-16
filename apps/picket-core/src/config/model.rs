@@ -13,7 +13,7 @@ use std::net::{IpAddr, SocketAddr};
 use picket_api::DurationStr;
 use picket_api::edge_config::{
     CacheSettings, FirewallConfig, GroupStrategy, Limits, ListenerLimits, ListenerProto, ListenerTls,
-    LoggingConfig, LookupSettings, Profile, UnifiConfig, UpstreamProtocol, ZoneFallback,
+    LoggingConfig, LookupSettings, Profile, UpstreamProtocol, ZoneFallback,
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -84,8 +84,7 @@ pub struct EdgeSettings {
     pub verdict_budget_mib: u32,
     /// How long an answer waits for its firewall entries.
     pub firewall: EdgeFirewall,
-    /// Per-network DNS redirection and destination access, plus the edge's controller.
-    pub unifi: UnifiConfig,
+    pub unifi: UnifiSettings,
     pub cache: CacheSettings,
     /// Spool and batch settings; `retention_h` always follows core's `retention.query_logs`.
     pub logging: LoggingConfig,
@@ -100,7 +99,7 @@ impl Default for EdgeSettings {
             overlay_budget_mib: 16,
             verdict_budget_mib: 16,
             firewall: EdgeFirewall::default(),
-            unifi: UnifiConfig::default(),
+            unifi: UnifiSettings::default(),
             cache: CacheSettings::default(),
             logging: LoggingConfig::default(),
             limits: Limits::default(),
@@ -123,6 +122,17 @@ impl Default for EdgeFirewall {
             ack_wait_ms: FirewallConfig::default().ack_wait_ms,
         }
     }
+}
+
+/// An edge's UniFi settings. Its controller and its networks' profiles are set apart
+/// (`PUT unifi/controllers/{edge}`, `POST unifi/bindings`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct UnifiSettings {
+    /// IPv6 DNS and destination access per network, by controller id. One with no entry has its
+    /// IPv6 DNS rejected while it has a DNS profile, and its destination access off.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub networks: Vec<picket_api::unifi_nat::NetworkPolicy>,
 }
 
 /// An unknown key that tried to connect (shown under Edges → Pending).

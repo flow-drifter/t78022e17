@@ -8,6 +8,7 @@ import { Confirm } from "@/components/patterns/confirm";
 import { Panel } from "@/components/patterns/page";
 import { TimeAgo } from "@/components/patterns/time";
 import { isUniFiDevice } from "./reports";
+import { NOT_READY } from "./shared";
 import { AdditionalProfiles, OwnProfile, useProfileOptions } from "./profile-fields";
 import { Field } from "@/components/patterns/field";
 import { SafeText } from "@/components/patterns/text";
@@ -87,7 +88,7 @@ export function ControllerWrite({ body, label, disabled, preview }: {
   });
   const status = result.data?.find((w) => w.id === write.data?.id) ?? write.data;
   const pending = !!status && pendingWrite(status);
-  const blocked = controller?.controller.generation !== body.generation || disabled || (pending && status.state !== "verified") || write.isPending || !controller.writes_enabled || controllers.isError;
+  const blocked = controller?.controller.generation !== body.generation || disabled || (pending && status.state !== "verified") || write.isPending || !controller.ready || controllers.isError;
   React.useEffect(() => {
     if (status?.state === "verified") void qc.invalidateQueries({ queryKey: ["unifi"], predicate: (q) => q.queryKey[1] !== "writes" });
   }, [qc, status?.state, pending]);
@@ -115,7 +116,7 @@ export function AccessEditor({ device: d }: Readonly<{ device: (ClientView | Dev
   const { options, error } = useProfileOptions();
   const status = useControllerStatus();
   const unifi = useEdgeUnifi(d.edge);
-  const writable = unifi?.writes_enabled && !status.error;
+  const ready = unifi?.ready && !status.error;
   const capabilities = unifi?.last_complete_read?.capabilities;
   const supported = infrastructure ? capabilities?.tags : capabilities?.groups;
   const conflict = d.profiles.length > 1;
@@ -138,11 +139,11 @@ export function AccessEditor({ device: d }: Readonly<{ device: (ClientView | Dev
   const name = draft.name.trim();
   return (
     <div className="space-y-4">
-      {!writable && <p className="text-small">Read only. Controller write permission has not been verified.</p>}
-      {writable && !supported && <p className="text-small">The controller did not report this capability.</p>}
+      {!ready && <p className="text-small">{NOT_READY}</p>}
+      {ready && !supported && <p className="text-small">The controller did not report this capability.</p>}
       {error && <p role="alert">{errorMessage(error)}</p>}
       {conflict && <p role="alert">In UniFi it has several profiles: <SafeText>{list(d.profiles)}</SafeText>. Ordinary DNS is refused until it has one.</p>}
-      <fieldset className="space-y-4" disabled={!writable || !supported}>
+      <fieldset className="space-y-4" disabled={!ready || !supported}>
         <OwnProfile value={draft.profile} options={options} onChange={(profile) => setDraft({ ...draft, profile })}
           none={named(null)} help="Used for ordinary DNS and requests that name this profile." />
         <AdditionalProfiles options={options.filter((p) => p.id !== draft.profile).map((p) => ({ ...p, checked: allowed.includes(p.id) }))}
@@ -156,8 +157,8 @@ export function AccessEditor({ device: d }: Readonly<{ device: (ClientView | Dev
           body={{ generation: d.generation, edge: d.edge, op: { set_profiles: { mac: d.mac, profile: draft.profile, allowed } } }} />
       </fieldset>
       <div className="flex flex-wrap items-end gap-2 border-t pt-4">
-        <Field className="grow" label={infrastructure ? "Device name" : "Client alias"}>{(control) => <Input {...control} disabled={!writable} value={draft.name} onChange={(e) => setDraft({ ...draft, name: e.target.value })} />}</Field>
-        <ControllerWrite disabled={!writable || name === saved.name} label="Rename in UniFi"
+        <Field className="grow" label={infrastructure ? "Device name" : "Client alias"}>{(control) => <Input {...control} disabled={!ready} value={draft.name} onChange={(e) => setDraft({ ...draft, name: e.target.value })} />}</Field>
+        <ControllerWrite disabled={!ready || name === saved.name} label="Rename in UniFi"
           preview={<>
             <p><SafeText>{d.name || d.mac}</SafeText> → <SafeText>{name || (infrastructure ? "Remove name" : "Remove alias")}</SafeText></p>
             {infrastructure && <p>The device will briefly re-provision.</p>}

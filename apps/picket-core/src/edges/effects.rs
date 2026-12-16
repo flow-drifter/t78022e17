@@ -52,11 +52,14 @@ pub async fn of(state: &SharedState, before: &Model, after: &Model) -> CoreResul
                 continue;
             }
         };
-        let old = before
-            .edges
-            .contains_key(id)
-            .then(|| crate::edges::render(before, id, &st).ok())
-            .flatten();
+        // The networks come from the model too: the old one's policies and profiles.
+        let old = before.edges.get(id).and_then(|def| {
+            let st = crate::edges::render::EdgeState {
+                unifi_networks: crate::unifi::nat::applied(&shared.unifi, before, def),
+                ..st.clone()
+            };
+            crate::edges::render(before, id, &st).ok()
+        });
         let names_built = builds
             .iter()
             .any(|b| new.manifest.bundles.contains_key(b) || new.missing_heads.contains(b));

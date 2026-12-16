@@ -46,11 +46,10 @@ export function EdgeController({ edge }: Readonly<{ edge: string }>) {
               ? "This controller lists more than one site. Picket supports only single-site controllers, such as a UniFi gateway’s own Network application."
               : current.last_read.error.detail ?? current.last_read.error.code}</SafeText></p>}
             {keyRefused(current?.last_read?.error) && <p role="alert">{NEW_KEY}</p>}
-            {current?.last_complete_read && current.last_complete_read.capabilities.role !== "admin" && <p role="alert">This API key can only read. Replace it with a key of a UniFi admin, so Picket can manage redirects and memberships.</p>}
             {controller && <p className="text-small">Last successful read {current.last_complete_read?.observed_at ? <TimeAgo value={current.last_complete_read.observed_at} /> : "never"}</p>}
             {current?.last_read && <ul className="my-3 grid gap-2 text-small sm:grid-cols-2 lg:grid-cols-3">
               {Object.entries(current.last_read.capabilities).map(([key, value]) => (
-                <li key={key} className="rounded-md bg-muted px-3 py-2"><SafeText className="font-medium capitalize">{key.replaceAll("_", " ")}</SafeText> · {typeof value === "boolean" ? capability(value) : <SafeText>{value}</SafeText>}</li>
+                <li key={key} className="rounded-md bg-muted px-3 py-2"><SafeText className="font-medium capitalize">{key.replaceAll("_", " ")}</SafeText> · {capability(value)}</li>
               ))}
             </ul>}
             {current?.site.id && <p><SafeText>{current.site.desc || current.site.name}</SafeText> · <SafeText mono>{current.site.id}</SafeText> · Inventory {current.site.freshness}</p>}
@@ -126,7 +125,7 @@ function ControllerForm({ edge, initial }: Readonly<{ edge: string; initial?: Co
             </Field>
           </FieldGrid>
           {replaces && (
-            <p className="text-small text-attention-foreground">Check Networks before replacing the connection. Managed redirects can keep sending DNS to an old listener until UniFi removes them.</p>
+            <p className="text-small text-attention-foreground">Check Networks before replacing the connection. Redirects can keep sending DNS to an old listener until UniFi removes them.</p>
           )}
           {!initial && (
             <p className="text-small">This edge refuses DNS until a complete read of the controller succeeds and its assignments are in place.</p>

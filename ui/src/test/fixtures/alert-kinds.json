@@ -1043,7 +1043,7 @@
  {
   "kind": "edge_unifi_nat",
   "title": "UniFi DNS redirect needs attention",
-  "description": "An edge's port-53 NAT work on its controller for a network's DNS redirection didn't reach its goal: an administrator's rule handles the same traffic (Picket writes nothing), a rule Picket owns couldn't be removed yet, a write failed or wasn't confirmed by a read-back, check mode found no redirect, or writes aren't allowed. The key says which; the detail names the intents. A redirect counts as protection only once the network's edge proves it.",
+  "description": "An edge's port-53 NAT work on its controller for a network's DNS redirection didn't reach its goal: an administrator's rule handles the same traffic (Picket writes nothing), a rule Picket owns couldn't be removed yet, or a write failed or wasn't confirmed by a read-back. The key says which; the detail names the intents. A redirect counts as protection only once the network's edge proves it.",
   "area": "health",
   "type": "operational",
   "delay": {

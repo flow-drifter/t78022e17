@@ -4,8 +4,8 @@ use std::collections::BTreeMap;
 
 use jiff::Timestamp;
 use picket_api::unifi::{
-    Capabilities, ControllerError, ControllerWrite, GroupKind, Inventory, ObjectRole, Role, SiteInventory,
-    WriteOp, WriteResult, WriteState, access_names, gives_access,
+    Capabilities, ControllerError, ControllerWrite, GroupKind, Inventory, ObjectRole, SiteInventory, WriteOp,
+    WriteResult, WriteState, access_names, gives_access,
 };
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 
@@ -629,19 +629,11 @@ pub struct ReadRow {
     pub error: Option<ControllerError>,
 }
 
-const READ_COLUMNS: &str = "read_id, edge_id, started_at, observed_at, received_at, complete, version, role,
+const READ_COLUMNS: &str = "read_id, edge_id, started_at, observed_at, received_at, complete, version,
     cap_groups, cap_tags, cap_adoption, cap_port_history, cap_nat, error_code, error_detail";
 
-fn role_str(r: Role) -> &'static str {
-    match r {
-        Role::Admin => "admin",
-        Role::ReadOnly => "readonly",
-        Role::Unknown => "unknown",
-    }
-}
-
 fn read_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<ReadRow> {
-    let code: Option<String> = r.get(13)?;
+    let code: Option<String> = r.get(12)?;
     Ok(ReadRow {
         read_id: r.get(0)?,
         edge: r.get(1)?,
@@ -651,20 +643,15 @@ fn read_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<ReadRow> {
         complete: r.get(5)?,
         version: r.get(6)?,
         capabilities: Capabilities {
-            role: match r.get::<_, String>(7)?.as_str() {
-                "admin" => Role::Admin,
-                "readonly" => Role::ReadOnly,
-                _ => Role::Unknown,
-            },
-            groups: r.get(8)?,
-            tags: r.get(9)?,
-            adoption: r.get(10)?,
-            port_history: r.get(11)?,
-            nat: r.get(12)?,
+            groups: r.get(7)?,
+            tags: r.get(8)?,
+            adoption: r.get(9)?,
+            port_history: r.get(10)?,
+            nat: r.get(11)?,
         },
         error: code.map(|code| ControllerError {
             code,
-            detail: r.get::<_, Option<String>>(14).ok().flatten().unwrap_or_default(),
+            detail: r.get::<_, Option<String>>(13).ok().flatten().unwrap_or_default(),
         }),
     })
 }
@@ -716,7 +703,7 @@ pub fn insert_read(
 ) -> rusqlite::Result<()> {
     let caps = &inv.capabilities;
     tx.execute(
-        &format!("INSERT INTO unifi_reads({READ_COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)"),
+        &format!("INSERT INTO unifi_reads({READ_COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)"),
         params![
             inv.read_id,
             edge,
@@ -725,7 +712,6 @@ pub fn insert_read(
             received_at,
             inv.complete,
             inv.version,
-            role_str(caps.role),
             caps.groups,
             caps.tags,
             caps.adoption,
