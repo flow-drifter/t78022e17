@@ -519,6 +519,8 @@ pub fn prune_flush_lookups(applied: &mut std::collections::BTreeMap<String, Stri
 
 /// Writes `config/<id>.json`, the config's bytes as core served them, if it isn't there. 0600:
 /// it holds no secret value (those travel sealed, apart), but it is the edge's own.
+/// Note: `picket-unifi-guard` reads `state.json` (`configs[0].hash`) and `config/<hash>.json`
+/// (`core_ui`) to auto-discover Picket Core's Web UI URL on UniFi gateways.
 pub fn store_config_file(layout: &DataLayout, hash: &str, canonical: &[u8]) -> Result<()> {
     let dir = layout.config_dir();
     fsutil::create_dir_all_mode(&dir, 0o700)?;
@@ -616,6 +618,7 @@ pub fn load_stored(layout: &DataLayout, state: &State) -> Vec<(StoredConfig, Arc
 }
 
 /// Records the config id as the newest stored version, keeping the last 3.
+/// Note: `picket-unifi-guard` relies on `configs[0].hash` naming the newest `config/<hash>.json`.
 fn push_config(s: &mut State, hash: &str) {
     s.configs.retain(|c| c.hash != hash);
     s.configs.insert(

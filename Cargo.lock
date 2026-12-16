@@ -2836,6 +2836,7 @@ dependencies = [
  "clap",
  "ipnet",
  "picket-unifi",
+ "rustix",
  "rustls",
  "rustls-native-certs",
  "serde",

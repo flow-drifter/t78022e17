@@ -507,6 +507,10 @@ async fn start_opened(
         Ok(n) => tracing::info!(files = n, "removed blob files no row names"),
         Err(e) => tracing::warn!(error = %format!("{e:#}"), "cannot sweep blob files no row names"),
     }
+    // Bind web ports and record Services before the initial edge render so EdgeConfig.core_ui is
+    // populated in a single boot render without starting to serve HTTP requests early.
+    let web_bound = crate::web::bind_services(&state, opts.any_port)
+        .map_err(|e| failed(format!("cannot start the web ports: {e:#}")))?;
     // Before anything that may submit a build (the edges' first render queues compactions): a
     // build that commits finds core's publication in place.
     state
@@ -530,8 +534,7 @@ async fn start_opened(
         .map_err(|e| failed(format!("cannot start async lookups: {e:#}")))?;
     crate::dnssec::start(&state, &opts.feed_http);
 
-    let web = crate::web::start(state.clone(), opts.any_port)
-        .map_err(|e| failed(format!("cannot start the web ports: {e:#}")))?;
+    let web = web_bound.serve(state.clone());
     let (edge, _) = crate::edge_api::start(state.clone(), opts.any_port)
         .map_err(|e| failed(format!("cannot start the edge port: {e:#}")))?;
     let info = RunInfo {

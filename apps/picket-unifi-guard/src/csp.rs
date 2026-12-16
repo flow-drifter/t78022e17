@@ -240,7 +240,12 @@ pub(crate) fn read_existing_file(path: &Path) -> Result<Option<String>> {
     }
 }
 
-pub(crate) fn atomic_write_bytes_0644(path: &Path, content: &[u8]) -> Result<()> {
+pub(crate) fn atomic_write_bytes_with_mode(
+    path: &Path,
+    content: &[u8],
+    mode: u32,
+    owner: Option<(u32, u32)>,
+) -> Result<()> {
     let parent = path
         .parent()
         .with_context(|| format!("path has no parent directory: {}", path.display()))?;
@@ -253,11 +258,19 @@ pub(crate) fn atomic_write_bytes_0644(path: &Path, content: &[u8]) -> Result<()>
         .create_new(true)
         .open(&tmp)
         .with_context(|| format!("cannot create temp file {}", tmp.display()))?;
-    if let Err(err) = file
-        .set_permissions(fs::Permissions::from_mode(0o644)) // NOSONAR: managed host integration files must be readable by nginx/unifi-core/systemd/syslog-ng
-        .and_then(|()| file.write_all(content))
-        .and_then(|()| file.sync_all())
-    {
+    if let Err(err) = (|| -> std::io::Result<()> {
+        file.set_permissions(fs::Permissions::from_mode(mode & 0o777))?;
+        if let Some((uid, gid)) = owner {
+            rustix::fs::fchown(
+                &file,
+                Some(rustix::fs::Uid::from_raw(uid)),
+                Some(rustix::fs::Gid::from_raw(gid)),
+            )
+            .map_err(std::io::Error::from)?;
+        }
+        file.write_all(content)?;
+        file.sync_all()
+    })() {
         drop(file);
         drop(fs::remove_file(&tmp));
         return Err(err).with_context(|| format!("cannot write {}", tmp.display()));
@@ -267,7 +280,15 @@ pub(crate) fn atomic_write_bytes_0644(path: &Path, content: &[u8]) -> Result<()>
         drop(fs::remove_file(&tmp));
         return Err(err).with_context(|| format!("cannot rename {} to {}", tmp.display(), path.display()));
     }
+    if let Ok(dir) = fs::File::open(parent) {
+        drop(dir.sync_all());
+    }
     Ok(())
+}
+
+pub(crate) fn atomic_write_bytes_0644(path: &Path, content: &[u8]) -> Result<()> {
+    // NOSONAR: managed host integration files must be readable by nginx/unifi-core/systemd/syslog-ng
+    atomic_write_bytes_with_mode(path, content, 0o644, None)
 }
 
 pub(crate) fn atomic_write_0644(path: &Path, content: &str) -> Result<()> {

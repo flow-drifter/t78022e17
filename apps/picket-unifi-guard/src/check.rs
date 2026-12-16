@@ -2,7 +2,7 @@ use std::collections::BTreeSet;
 use std::env;
 use std::ffi::OsStr;
 use std::fs;
-use std::io::{ErrorKind, Write as _};
+use std::io::{ErrorKind, Read as _, Write as _};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream, UdpSocket};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::config::{
     DEFAULT_PUBLIC_STATUS_FILE, DEFAULT_STATUS_FILE, GuardConfig, Mode, ProbeTarget, ResolvedUids,
-    iface_pattern_matches, lookup_system_user,
+    iface_pattern_matches, lookup_system_user, validate_picket_ui_url,
 };
 use crate::files::{
     ApplyFilesOptions, ManagedFileControls, ManagedFilePaths, apply_managed_files_with,
@@ -35,6 +35,12 @@ pub const HEALTH_CHECK_NAME: &str = "picket-unifi-guard";
 pub const HEALTH_MAX_AGE_SECS: u64 = 1800;
 pub const DEFAULT_PICKET_EDGE_UNIT_PATH: &str = "/etc/systemd/system/picket-edge.service";
 pub const DEFAULT_PICKET_EDGE_CURRENT_LINK: &str = "/data/picket/bin/current";
+pub const DEFAULT_PICKET_EDGE_CONFIG_PATH: &str = "/data/picket/etc/edge.json";
+pub const DEFAULT_PICKET_EDGE_DATA_DIR: &str = "/data/picket/var";
+
+const MAX_EDGE_JSON_BYTES: u64 = 256 * 1024;
+const MAX_EDGE_STATE_BYTES: u64 = 1024 * 1024;
+const MAX_EDGE_CONFIG_BYTES: u64 = 4 * 1024 * 1024;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct EdgeServiceStatus {
@@ -511,6 +517,212 @@ pub fn detect_picket_edge_status() -> EdgeServiceStatus {
     )
 }
 
+#[derive(Deserialize)]
+struct EdgeLocalConfigSubset {
+    #[serde(default)]
+    data_dir: Option<String>,
+    #[serde(default)]
+    core_url: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct EdgeStateSubset {
+    #[serde(default)]
+    configs: Vec<EdgeStoredConfigSubset>,
+}
+
+#[derive(Deserialize)]
+struct EdgeStoredConfigSubset {
+    #[serde(default)]
+    hash: String,
+}
+
+#[derive(Deserialize)]
+struct EdgeConfigCoreUiSubset {
+    #[serde(default)]
+    core_ui: Option<EdgeCoreUiInfo>,
+}
+
+#[derive(Deserialize)]
+struct EdgeCoreUiInfo {
+    #[serde(default)]
+    scheme: String,
+    #[serde(default)]
+    host: Option<String>,
+    #[serde(default)]
+    port: u16,
+}
+
+fn read_bounded_regular_file(file: fs::File, max_bytes: u64) -> Option<String> {
+    if !file.metadata().ok().is_some_and(|m| m.is_file()) {
+        return None;
+    }
+    let mut buf = Vec::new();
+    file.take(max_bytes + 1).read_to_end(&mut buf).ok()?;
+    if buf.len() as u64 > max_bytes {
+        return None;
+    }
+    String::from_utf8(buf).ok()
+}
+
+fn read_regular_file_nofollow(path: &Path, max_bytes: u64) -> Option<String> {
+    let fd = rustix::fs::open(
+        path,
+        rustix::fs::OFlags::RDONLY
+            | rustix::fs::OFlags::NOFOLLOW
+            | rustix::fs::OFlags::NONBLOCK
+            | rustix::fs::OFlags::CLOEXEC,
+        rustix::fs::Mode::empty(),
+    )
+    .ok()?;
+    read_bounded_regular_file(fs::File::from(fd), max_bytes)
+}
+
+fn read_regular_file_at_nofollow(dir: &rustix::fd::OwnedFd, name: &str, max_bytes: u64) -> Option<String> {
+    let fd = rustix::fs::openat(
+        dir,
+        name,
+        rustix::fs::OFlags::RDONLY
+            | rustix::fs::OFlags::NOFOLLOW
+            | rustix::fs::OFlags::NONBLOCK
+            | rustix::fs::OFlags::CLOEXEC,
+        rustix::fs::Mode::empty(),
+    )
+    .ok()?;
+    read_bounded_regular_file(fs::File::from(fd), max_bytes)
+}
+
+fn extract_url_host(url: &str) -> Option<String> {
+    let (scheme, rest) = url.trim().split_once("://")?;
+    if !scheme.eq_ignore_ascii_case("https") && !scheme.eq_ignore_ascii_case("http") {
+        return None;
+    }
+    let authority = rest.split(['/', '?', '#']).next()?;
+    if authority.is_empty() || authority.contains('@') {
+        return None;
+    }
+    if let Some(after_open) = authority.strip_prefix('[') {
+        let (addr, tail) = after_open.split_once(']')?;
+        if !tail.is_empty() && !tail.starts_with(':') {
+            return None;
+        }
+        return (!addr.is_empty()).then(|| addr.to_string());
+    }
+    let host = match authority.split_once(':') {
+        Some((h, port)) if !port.contains(':') => h,
+        Some(_) => return None,
+        None => authority,
+    };
+    (!host.is_empty()).then(|| host.to_string())
+}
+
+fn is_loopback_or_unspecified(ip: IpAddr) -> bool {
+    match ip.to_canonical() {
+        IpAddr::V4(v4) => v4.is_loopback() || v4 == Ipv4Addr::UNSPECIFIED,
+        IpAddr::V6(v6) => v6.is_loopback() || v6 == Ipv6Addr::UNSPECIFIED,
+    }
+}
+
+fn format_core_ui_url(scheme: &str, host: &str, port: u16) -> Option<String> {
+    let scheme_lc = scheme.trim().to_ascii_lowercase();
+    if !matches!(scheme_lc.as_str(), "https" | "http") || port == 0 {
+        return None;
+    }
+    let trimmed = host.trim().trim_end_matches('.');
+    if trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("localhost")
+        || trimmed
+            .bytes()
+            .any(|b| b <= 0x20 || matches!(b, b'/' | b'?' | b'#' | b'@'))
+    {
+        return None;
+    }
+    let bare = trimmed.trim_matches(['[', ']']);
+    if let Ok(ip) = bare.parse::<IpAddr>()
+        && is_loopback_or_unspecified(ip)
+    {
+        return None;
+    }
+    let host_fmt = if trimmed.contains(':') {
+        bare.parse::<Ipv6Addr>().ok()?;
+        format!("[{bare}]")
+    } else {
+        trimmed.to_string()
+    };
+    let is_default_port = (scheme_lc == "https" && port == 443) || (scheme_lc == "http" && port == 80);
+    let candidate = if is_default_port {
+        format!("{scheme_lc}://{host_fmt}")
+    } else {
+        format!("{scheme_lc}://{host_fmt}:{port}")
+    };
+    validate_picket_ui_url(&candidate).ok().flatten()
+}
+
+pub fn detect_picket_edge_ui_url_with(edge_json_path: &Path, default_data_dir: &Path) -> Option<String> {
+    let edge_json_text = read_regular_file_nofollow(edge_json_path, MAX_EDGE_JSON_BYTES)?;
+    let local: EdgeLocalConfigSubset = serde_json::from_str(&edge_json_text).ok()?;
+    let data_dir = local
+        .data_dir
+        .as_deref()
+        .map(str::trim)
+        .filter(|d| {
+            let p = Path::new(d);
+            !d.is_empty()
+                && p.is_absolute()
+                && !p
+                    .components()
+                    .any(|c| matches!(c, std::path::Component::ParentDir))
+        })
+        .map_or_else(|| default_data_dir.to_path_buf(), PathBuf::from);
+
+    let data_fd = rustix::fs::open(
+        &data_dir,
+        rustix::fs::OFlags::RDONLY
+            | rustix::fs::OFlags::DIRECTORY
+            | rustix::fs::OFlags::NOFOLLOW
+            | rustix::fs::OFlags::CLOEXEC,
+        rustix::fs::Mode::empty(),
+    )
+    .ok()?;
+    let state_text = read_regular_file_at_nofollow(&data_fd, "state.json", MAX_EDGE_STATE_BYTES)?;
+    let state: EdgeStateSubset = serde_json::from_str(&state_text).ok()?;
+    let hash = state.configs.first()?.hash.trim();
+    if hash.is_empty() || hash.len() > 128 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+
+    let config_fd = rustix::fs::openat(
+        &data_fd,
+        "config",
+        rustix::fs::OFlags::RDONLY
+            | rustix::fs::OFlags::DIRECTORY
+            | rustix::fs::OFlags::NOFOLLOW
+            | rustix::fs::OFlags::CLOEXEC,
+        rustix::fs::Mode::empty(),
+    )
+    .ok()?;
+    let cfg_text = read_regular_file_at_nofollow(&config_fd, &format!("{hash}.json"), MAX_EDGE_CONFIG_BYTES)?;
+    let edge_cfg: EdgeConfigCoreUiSubset = serde_json::from_str(&cfg_text).ok()?;
+    let core_ui = edge_cfg.core_ui?;
+
+    let host = core_ui
+        .host
+        .as_deref()
+        .map(str::trim)
+        .filter(|h| !h.is_empty())
+        .map(str::to_owned)
+        .or_else(|| local.core_url.as_deref().and_then(extract_url_host))?;
+
+    format_core_ui_url(&core_ui.scheme, &host, core_ui.port)
+}
+
+pub fn detect_picket_edge_ui_url() -> Option<String> {
+    detect_picket_edge_ui_url_with(
+        Path::new(DEFAULT_PICKET_EDGE_CONFIG_PATH),
+        Path::new(DEFAULT_PICKET_EDGE_DATA_DIR),
+    )
+}
+
 fn atomic_write_json_0644<T: Serialize>(path: &Path, value: &T) -> Result<()> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
@@ -742,6 +954,11 @@ fn persist_status_best_effort(
         return true;
     }
     let edge = detect_picket_edge_status();
+    let picket_ui_url = cfg
+        .console_badge
+        .picket_ui_url
+        .clone()
+        .or_else(|| edge.installed.then(detect_picket_edge_ui_url).flatten());
     match write_status_files_with(
         status_path,
         public_path,
@@ -750,7 +967,7 @@ fn persist_status_best_effort(
         repaired_issues,
         failures,
         Some(edge),
-        cfg.console_badge.picket_ui_url.clone(),
+        picket_ui_url,
     ) {
         Ok(()) => true,
         Err(err) => {
@@ -1726,5 +1943,109 @@ default via fe80::1 dev eth4 table 201 proto ra metric 1024
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn detects_core_ui_url_from_edge_config_and_core_url_fallback() {
+        let tmp = tempfile::tempdir().unwrap();
+        let edge_json = tmp.path().join("etc/edge.json");
+        let data_dir = tmp.path().join("var");
+        let cfg_dir = data_dir.join("config");
+        fs::create_dir_all(edge_json.parent().unwrap()).unwrap();
+        fs::create_dir_all(&cfg_dir).unwrap();
+
+        let hash = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        fs::write(
+            &edge_json,
+            format!(
+                r#"{{"core_url":"https://192.0.2.10:7443","data_dir":"{}"}}"#,
+                data_dir.display()
+            ),
+        )
+        .unwrap();
+        fs::write(
+            data_dir.join("state.json"),
+            format!(r#"{{"configs":[{{"hash":"{hash}","object":"{hash}"}}]}}"#),
+        )
+        .unwrap();
+
+        // No host in core_ui -> combines core_ui scheme+port with edge.json core_url host
+        fs::write(
+            cfg_dir.join(format!("{hash}.json")),
+            r#"{"core_ui":{"scheme":"https","port":8443}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            detect_picket_edge_ui_url_with(&edge_json, &data_dir).as_deref(),
+            Some("https://192.0.2.10:8443")
+        );
+
+        // Explicit host in core_ui + default port 443 -> omits :443
+        fs::write(
+            cfg_dir.join(format!("{hash}.json")),
+            r#"{"core_ui":{"scheme":"https","host":"picket.home.arpa.","port":443}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            detect_picket_edge_ui_url_with(&edge_json, &data_dir).as_deref(),
+            Some("https://picket.home.arpa")
+        );
+
+        // IPv6 host in edge.json core_url with HTTP on port 8080
+        fs::write(
+            &edge_json,
+            format!(
+                r#"{{"core_url":"https://[2001:db8::10]:7443","data_dir":"{}"}}"#,
+                data_dir.display()
+            ),
+        )
+        .unwrap();
+        fs::write(
+            cfg_dir.join(format!("{hash}.json")),
+            r#"{"core_ui":{"scheme":"http","port":8080}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            detect_picket_edge_ui_url_with(&edge_json, &data_dir).as_deref(),
+            Some("http://[2001:db8::10]:8080")
+        );
+
+        // Rejects loopback and unspecified hosts (including IPv4-mapped IPv6)
+        for bad_host in [
+            "127.0.0.1",
+            "::1",
+            "::ffff:127.0.0.1",
+            "0.0.0.0",
+            "::",
+            "::ffff:0.0.0.0",
+            "localhost",
+        ] {
+            assert_eq!(format_core_ui_url("https", bad_host, 8443), None, "{bad_host}");
+        }
+
+        // Rejects non-hex path traversal hash in state.json
+        fs::write(
+            data_dir.join("state.json"),
+            r#"{"configs":[{"hash":"../etc/passwd","object":"x"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(detect_picket_edge_ui_url_with(&edge_json, &data_dir), None);
+
+        // Rejects oversize state.json
+        let oversize = " ".repeat(usize::try_from(MAX_EDGE_STATE_BYTES + 16).unwrap());
+        fs::write(data_dir.join("state.json"), oversize).unwrap();
+        assert_eq!(detect_picket_edge_ui_url_with(&edge_json, &data_dir), None);
+
+        // Rejects symlinked state.json
+        use std::os::unix::fs::symlink;
+        let real_state = tmp.path().join("real-state.json");
+        fs::write(
+            &real_state,
+            format!(r#"{{"configs":[{{"hash":"{hash}","object":"{hash}"}}]}}"#),
+        )
+        .unwrap();
+        fs::remove_file(data_dir.join("state.json")).unwrap();
+        symlink(&real_state, data_dir.join("state.json")).unwrap();
+        assert_eq!(detect_picket_edge_ui_url_with(&edge_json, &data_dir), None);
     }
 }

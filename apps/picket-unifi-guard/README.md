@@ -93,11 +93,16 @@ UniFi's `Gateway IPs` group in sync on DHCP WAN IP or VLAN changes without polli
        installed/active) — never failure details, versions, or URLs.
      - Authenticated `/picket-guard/status.json` (emitted when `/usr/share/unifi-core/http/auth.conf`
        and `check.status_file` exist) serves the full health report behind UniFi OS auth for the
-       top-right status popover, including an optional `Open Picket` link when
-       `console_badge.picket_ui_url` is set.
+       top-right status popover, including an `Open Picket` link auto-discovered from `picket-edge`'s
+       Core-supplied config when `picket-edge` is installed (set `console_badge.picket_ui_url` to
+       override it; leaving it unset or `""` uses auto-discovery).
      - When `console_badge.hide_remote_access_notice` is `true` (default), a CSS rule hides the
        `unifi.ui.com` remote-access promotional box on `/login` while leaving ISP outage notices
-       untouched. Set `"console_badge": { "enabled": false }` to disable.
+       untouched.
+     - To quickly disable or re-enable the web/nginx console injections (status badge and CSP) over
+       SSH for troubleshooting—persisting the setting in `egress.json` and reloading nginx without
+       touching firewall rules—run `picket-unifi-guard console-ui disable` (optional `--badge-only`
+       or `--csp-only`) and `picket-unifi-guard console-ui enable`.
    - **UniFi Core Loopback UI DB (`uidb_loopback`):** when gateway egress is blocked, `unifi-core`
      retries `https://static.ui.com/fingerprint/ui/public.json` roughly every 10.5 seconds because
      its error handler resets the 1-hour throttle window. `uidb_loopback` serves a local mirror

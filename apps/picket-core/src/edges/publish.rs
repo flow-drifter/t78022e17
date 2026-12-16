@@ -809,6 +809,7 @@ impl Publisher {
             requests,
             secrets: shared.secrets.clone(),
             lanca_root: Some(shared.lanca_root.clone()),
+            web_listener: shared.web_listener,
             unifi_controller,
             unifi_issued,
             unifi_networks: crate::unifi::nat::applied(&shared.unifi, &shared.model, def),
@@ -1542,6 +1543,8 @@ pub struct SharedInputs {
     pub release: Option<crate::edges::render::ReleaseInput>,
     /// The LAN CA's current root (`EdgeConfig.lanca_root`, core.md §11).
     pub lanca_root: String,
+    /// The administration port this core run actually bound (`state.services`), for `EdgeConfig.core_ui`.
+    pub web_listener: Option<crate::edges::render::CoreWebListener>,
     /// The UniFi controller, snapshots and bindings (#729).
     pub unifi: crate::unifi::Inputs,
     /// The model the inputs were loaded for (the UniFi assignment reads its profiles).
@@ -1667,6 +1670,13 @@ impl SharedInputs {
             verdict_directories,
             release: state.edges.releases.offer(),
             lanca_root: state.lanca.load().fingerprint(),
+            web_listener: state
+                .services
+                .get()
+                .map(|s| crate::edges::render::CoreWebListener {
+                    admin: std::net::SocketAddr::new(s.admin.ip(), s.admin_ui_port),
+                    tls: s.tls,
+                }),
             unifi,
             model: Arc::new(model.clone()),
         })
