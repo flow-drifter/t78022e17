@@ -599,6 +599,17 @@ describe("Site-specific device details", () => {
     expect(router.state.location.search).toMatchObject({ tab: "access", range: "24h" });
   });
 
+  it("opens the edge when inventory stalls and ignores a late gateway", async () => {
+    let finish!: (rows: typeof gateway[]) => void;
+    const pending = new Promise<typeof gateway[]>(resolve => { finish = resolve; });
+    inventory(false, [{ path: "/unifi/devices", body: () => pending }]);
+    const { router, queryClient } = renderApp("/edges/north?tab=unifi");
+    expect(await screen.findByRole("tab", { name: "UniFi" }, T)).toHaveAttribute("aria-selected", "true");
+    finish([gateway]);
+    await waitFor(() => expect(queryClient.getQueryData(["unifi", "devices", "north"])).toEqual([gateway]));
+    expect(router.state.location.pathname).toBe("/edges/north");
+  });
+
   it("keeps edge management separate when the controller reports two gateways", async () => {
     inventory(false, [{ path: "/unifi/devices", body: [gateway, { ...other, is_gateway: true }] }]);
     const { router } = renderApp("/edges/north?tab=unifi");

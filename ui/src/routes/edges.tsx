@@ -1,4 +1,5 @@
 import { createRoute, lazyRouteComponent, redirect } from "@tanstack/react-router";
+import { withDeadline } from "@/api/session";
 import { gateways, reportQuery } from "@/features/unifi/reports";
 import { parseEdgeSearch, parseEdgesSearch, parseNewEdgeSearch } from "@/features/edges/search";
 import { page, rootRoute } from "./route";
@@ -14,7 +15,9 @@ export const routes = [
     beforeLoad: async ({ context, params: { edgeId }, search, cause }) => {
       // Resolve on entry only. A first controller read must not interrupt an open settings form.
       if (cause === "stay") return;
-      const reports = await context.queryClient.query({ ...reportQuery(true, edgeId), retry: false }).catch(() => []);
+      // Bound navigation only. The shared inventory read can still fill the cache for other pages.
+      const inventory = context.queryClient.query({ ...reportQuery(true, edgeId), retry: false });
+      const reports = await withDeadline(inventory, 1500, () => new Error("Gateway lookup timed out")).catch(() => []);
       const id = gateways(reports).get(edgeId)?.id;
       if (id) redirect({ to: "/unifi-devices/$edgeId/$id", params: { edgeId, id }, search, replace: true, throw: true });
     },
