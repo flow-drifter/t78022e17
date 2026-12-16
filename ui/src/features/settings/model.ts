@@ -96,6 +96,9 @@ export const SETTINGS: SettingDef[] = [
   { key: "edge_api.port", tab: "web", label: "Edge port", help: "The port edges connect to. Edges that are already set up keep using the port they were given: change it only together with them.", control: { kind: "port" }, applies: "restart" },
   { key: "edge_api.bind", tab: "web", label: "Edge API bind address", help: "One local IP address for mutually authenticated edge connections. Leave empty for all addresses. Existing edges must be able to reach this address after restart.", control: { kind: "bind" }, applies: "restart" },
   { key: "edge_dns.port", tab: "web", label: "DNS port on edges", help: "The port every edge answers plain DNS on. Picket’s redirects in UniFi send port 53 there, so devices never use it directly. Changing it interrupts DNS on redirected networks until UniFi applies the new rules, usually a few seconds.", control: { kind: "port" } },
+  { key: "edge_dns.name", tab: "web", label: "Name for encrypted DNS", help: "The name devices use for DNS over HTTPS and TLS. Every edge answers it with its own address on the device's network, so one name works everywhere. It must be under one of the LAN CA's zones. Leave it empty to turn encrypted DNS off, and with it the browser extension's temporary allows.", control: { kind: "custom" } },
+  { key: "edge_dns.doh_port", tab: "web", label: "DNS over HTTPS port on edges", help: "Browsers and the browser extension use it. UniFi OS holds port 443 itself.", control: { kind: "port" } },
+  { key: "edge_dns.dot_port", tab: "web", label: "DNS over TLS port on edges", help: "Most devices only try port 853.", control: { kind: "port" } },
   // Retention
   retention("query_logs", "Query log", "Recorded queries with their attribution and what would have been blocked. Also how long published configurations and what edges could not yet send are kept."),
   retention("metrics", "Charts", "The series behind every chart. A chart cannot look further back than this."),
@@ -399,14 +402,20 @@ export function validate(v: Values): Record<string, string> {
       else if (notUnicast.length > 0) bad[s.key] = `Not an address a server is reached at (unspecified, broadcast or multicast): ${notUnicast.join(", ")}.`;
     }
   }
-  const ports = new Map<number, string>();
-  for (const key of ["web.port", "edge_api.port", "downloads.port", "downloads.http_port", "metrics.port"]) {
-    if (key === "metrics.port" && !v["metrics.enabled"]) continue;
-    const port = v[key];
-    if (!isPort(port)) continue;
-    const first = ports.get(port);
-    if (first) bad[key] = `Port ${port} is already used by ${SETTING[first]?.label}. Choose a different port.`;
-    else ports.set(port, key);
+  const encrypted = typeof v["edge_dns.name"] === "string" && v["edge_dns.name"].trim() !== "";
+  // Core's own ports, and the edges', each set on a machine of its own.
+  for (const keys of [
+    ["web.port", "edge_api.port", "downloads.port", "downloads.http_port", ...(v["metrics.enabled"] ? ["metrics.port"] : [])],
+    ["edge_dns.port", ...(encrypted ? ["edge_dns.dot_port", "edge_dns.doh_port"] : [])],
+  ]) {
+    const ports = new Map<number, string>();
+    for (const key of keys) {
+      const port = v[key];
+      if (!isPort(port)) continue;
+      const first = ports.get(port);
+      if (first) bad[key] = `Port ${port} is already used by ${SETTING[first]?.label}. Choose a different port.`;
+      else ports.set(port, key);
+    }
   }
   if (v["web.tls"] === "file") {
     for (const k of ["web.cert_file", "web.key_file"]) {

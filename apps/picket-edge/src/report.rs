@@ -70,7 +70,6 @@ pub(crate) fn hello_stamped(edge: &Edge) -> (Hello, ReportStamp) {
         mem_total,
         mem_available,
         lookup_modules: edge.dns.lookups.module_ids(),
-        allowed_binds: edge.local.allowed_binds.clone(),
         updates_enabled: edge.local.updates_enabled,
         have: have(edge),
         boot: edge.boot.clone(),

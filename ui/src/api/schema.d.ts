@@ -2552,6 +2552,21 @@ export type EdgeDiagRecord = {
  */
 export type EdgeDnsSettings = {
     /**
+     * The port every edge answers DNS over HTTPS and temporary allow requests on.
+     */
+    doh_port?: number;
+    /**
+     * The port every edge answers DNS over TLS on.
+     */
+    dot_port?: number;
+    /**
+     * The name devices use for encrypted DNS (DoT and DoH), the same on every edge: each answers
+     * it with its own address on the client's network. It must be under `lanca.zones`. Unless
+     * set, it is `dns.` and the first of `lanca.zones`. Empty turns DoT and DoH off, and with
+     * them the browser extension's temporary allows.
+     */
+    name?: string;
+    /**
      * The port every edge answers plain DNS on, over UDP and TCP. Picket's redirects in UniFi
      * send port 53 there. DNS on the redirected networks stops until each edge's redirects name
      * a changed port, usually a few seconds.
@@ -2745,7 +2760,6 @@ export type EdgeStatusView = {
      */
     interfaces: InterfacesView;
     last_seen?: string | null;
-    listeners: Array<ListenerFlag>;
     /**
      * The manifest core serves the edge now: the config, envelope, targets and requests it
      * names (decision record 0131).
@@ -2839,10 +2853,6 @@ export type EdgeView = {
      */
     key?: string;
     limits?: Limits;
-    /**
-     * Listener ids assigned to this edge.
-     */
-    listeners: Array<string>;
     /**
      * Spool and batch settings; `retention_h` always follows core's `retention.query_logs`.
      */
@@ -2959,7 +2969,7 @@ export type Empty = {
 /**
  * The kinds of entity the UI API edits generically.
  */
-export type EntityKind = 'edge' | 'listener' | 'profile' | 'upstream' | 'upstream_group' | 'proxy' | 'sqs_queue' | 'trust_store' | 'forward_zone' | 'feed_provider' | 'feed' | 'bundle' | 'lookup_provider' | 'secret' | 'settings';
+export type EntityKind = 'edge' | 'profile' | 'upstream' | 'upstream_group' | 'proxy' | 'sqs_queue' | 'trust_store' | 'forward_zone' | 'feed_provider' | 'feed' | 'bundle' | 'lookup_provider' | 'secret' | 'settings';
 
 /**
  * One entry of the feed's accepted version (`feed_entries`): as its latest applied
@@ -3876,11 +3886,6 @@ export type FileSelect = {
 };
 
 /**
- * How a listener fits one edge.
- */
-export type FitState = 'ok' | 'problem' | 'unknown';
-
-/**
  * The fleet view.
  */
 export type FleetRollout = {
@@ -4063,7 +4068,6 @@ export type HelloInfo = {
      * The session's peer address.
      */
     addr?: string | null;
-    allowed_binds?: Array<string>;
     arch?: string;
     /**
      * When core received the hello.
@@ -4587,7 +4591,7 @@ export type LancaEventKind = 'rotated';
 
 /**
  * A `lanca_served` event's data: edges' sessions started (a `hello`) or ended, or
- * their reports of the root each managed listener's certificate comes from changed, since the
+ * their reports of the root each TLS listener's certificate comes from changed, since the
  * previous `lanca_served` event (coalesced: at most one a second). Refetch `GET settings`: `lanca.listeners` holds each listener's state (`current`,
  * `other_root`, `none`, `offline`).
  */
@@ -4619,7 +4623,7 @@ export type LancaSettings = {
 
 /**
  * The LAN CA in `GET` and `PUT settings`: its zones and root, and what each
- * assigned managed listener serves.
+ * TLS listener serves.
  */
 export type LancaView = {
     /**
@@ -4642,7 +4646,7 @@ export type LancaView = {
      */
     fingerprint: string;
     /**
-     * Each assigned managed listener's certificate as its edge reports it now (`lanca_served`
+     * Each TLS listener's certificate as its edge reports it now (`lanca_served`
      * UI events tell of changes). Edge certificates only: it says nothing of the devices that
      * trust the root, which each need the current root installed after a rotation. A rotation
      * doesn't wait for these: an offline edge re-issues when it reconnects.
@@ -4744,13 +4748,13 @@ export type ListView = {
 export type ListViewList = Array<ListView>;
 
 /**
- * What an assigned managed listener serves, as its edge reports it now (module docs, Listener
+ * What a TLS listener serves, as its edge reports it now (module docs, Listener
  * certificates).
  */
 export type ListenerCertState = 'current' | 'other_root' | 'none' | 'offline';
 
 /**
- * One assigned managed listener's certificate (`GET settings` `lanca.listeners`).
+ * One TLS listener's certificate (`GET settings` `lanca.listeners`).
  */
 export type ListenerCertView = {
     edge_id: string;
@@ -4764,135 +4768,6 @@ export type ListenerCertView = {
      */
     root?: string | null;
     state: ListenerCertState;
-};
-
-export type ListenerDef = {
-    /**
-     * Also serve the bypass API (DoH listeners).
-     */
-    api?: boolean;
-    /**
-     * `ip:port`, e.g. `[::]:5335` or `192.168.1.1:853`.
-     */
-    bind?: string;
-    /**
-     * The edges it is assigned to.
-     */
-    edges?: Array<string>;
-    id?: string;
-    /**
-     * Interfaces whose traffic it accepts; empty = all.
-     */
-    interfaces?: Array<string>;
-    /**
-     * Addresses clients reach it at; filled from a specific bind when empty.
-     */
-    ips?: Array<string>;
-    limits?: ListenerLimits;
-    name?: string;
-    /**
-     * `dns` (UDP and TCP), `dot` or `doh`.
-     */
-    proto?: ListenerProto;
-    /**
-     * `{"managed": "dns.home.arpa"}` (a LAN-CA certificate) or `{"cert_file", "key_file"}`.
-     */
-    tls?: ListenerTls | null;
-};
-
-/**
- * A page of ListenerDef items (cursor pagination).
- */
-export type ListenerDefPage = {
-    items: Array<ListenerDef>;
-    /**
-     * Pass as `cursor` for the next page; null on the last page.
-     */
-    next_cursor: string | null;
-};
-
-/**
- * How a listener draft fits one edge.
- */
-export type ListenerEdgeFit = {
-    edge: string;
-    /**
-     * How current the interface inventory is that the check used.
-     */
-    inventory: InventoryState;
-    /**
-     * The edge's name; `None` for an id that names no edge.
-     */
-    name?: string | null;
-    problems: Array<ListenerProblem>;
-    state: FitState;
-};
-
-/**
- * A listener checked against one edge (`POST /listener-checks`, `EdgeStatusView.listeners`).
- */
-export type ListenerFit = {
-    /**
-     * The freshness of the inventory the check used.
-     */
-    inventory: InventoryState;
-    problems: Array<ListenerProblem>;
-    state: FitState;
-};
-
-/**
- * A listener assigned to the edge, flagged when its bind isn't in the edge's reported
- * `allowed_binds`, with how it fits the interfaces the edge reports (#125).
- */
-export type ListenerFlag = {
-    /**
-     * `None` until the edge's hello reported `allowed_binds`.
-     */
-    allowed?: boolean | null;
-    bind: string;
-    /**
-     * The check `POST /listener-checks` makes for a draft, without `bind_conflict`: a save
-     * refuses that.
-     */
-    fit: ListenerFit;
-    id: string;
-};
-
-export type ListenerLimits = {
-    idle_timeout_ms?: number;
-    max_connections?: number;
-    udp_payload?: number;
-};
-
-export type ListenerProblem = {
-    code: ProblemCode;
-    /**
-     * What it concerns: the bind, the interface name, the address, or the id of the other
-     * listener (`bind_conflict`).
-     */
-    detail: string;
-};
-
-export type ListenerProto = 'dot' | 'doh' | 'dns';
-
-/**
- * Either a managed certificate (`{"managed": "dns.home.arpa"}`) or files.
- */
-export type ListenerTls = {
-    cert_file?: string | null;
-    key_file?: string | null;
-    /**
-     * The managed TLS name; the edge generates a P-256 key and sends a CSR to core.
-     */
-    managed?: string | null;
-};
-
-/**
- * `POST listener-checks`: one entry per edge the draft is assigned to (every edge when it
- * names none), by edge id.
- */
-export type ListenerValidation = {
-    edges: Array<ListenerEdgeFit>;
 };
 
 /**
@@ -6640,10 +6515,7 @@ export type PreviewResponse = {
 } | {
     source: 'unknown_admission';
 } | {
-    addresses: Array<string>;
-    nodata: boolean;
-    rcode: string;
-    source: 'managed_listener';
+    source: 'edge_name';
 } | {
     addresses: Array<string>;
     rcode: string;
@@ -6766,11 +6638,6 @@ export type Previous = 'version' | 'build' | 'none';
  * What a private-range PTR query that none of the profile's forward zones covers gets.
  */
 export type PrivateReverse = 'nxdomain' | 'upstream';
-
-/**
- * Why a listener doesn't fit an edge.
- */
-export type ProblemCode = 'bind_not_permitted' | 'interface_missing' | 'address_missing' | 'bind_conflict';
 
 /**
  * The colour a profile is shown in wherever it is named. None is a colour a state is shown in
@@ -8755,6 +8622,21 @@ export type SettingsPatch = {
      */
     edge_dns?: {
         /**
+         * The port every edge answers DNS over HTTPS and temporary allow requests on.
+         */
+        doh_port?: number | null;
+        /**
+         * The port every edge answers DNS over TLS on.
+         */
+        dot_port?: number | null;
+        /**
+         * The name devices use for encrypted DNS (DoT and DoH), the same on every edge: each answers
+         * it with its own address on the client's network. It must be under `lanca.zones`. Unless
+         * set, it is `dns.` and the first of `lanca.zones`. Empty turns DoT and DoH off, and with
+         * them the browser extension's temporary allows.
+         */
+        name?: string | null;
+        /**
          * The port every edge answers plain DNS on, over UDP and TCP. Picket's redirects in UniFi
          * send port 53 there. DNS on the redirected networks stops until each edge's redirects name
          * a changed port, usually a few seconds.
@@ -10428,7 +10310,7 @@ export type ListAlertsData = {
         /**
          * An alert kind.
          */
-        kind?: 'dnssec_bogus' | 'upstream_disagrees' | 'category_answered' | 'category_blocked' | 'broad_allow' | 'upstream_invalid_spike' | 'edge_key_mismatch' | 'feed_rules_dropped' | 'feed_redirect_added' | 'ui_auth_failures' | 'edge_offline' | 'edge_update_failed' | 'edge_activation_failed' | 'recovery_unavailable' | 'edge_listener_rejected' | 'edge_listener_failed' | 'edge_upstream_down' | 'edge_spool_evicting' | 'edge_memory_low' | 'edge_fw_set_full' | 'edge_fw_repairs' | 'edge_fw_drift' | 'edge_helper_unreachable' | 'edge_ssd_unavailable' | 'edge_diag_off_ssd' | 'edge_spool_off_ssd' | 'edge_cold_unchecked' | 'edge_crash_loop' | 'edge_panic' | 'edge_redirect_missing' | 'edge_unifi_conflict' | 'edge_fw_layout_unknown' | 'edge_fw_catch_all' | 'edge_helper_disabled' | 'edge_page_file_refetched' | 'edge_tls_version_refused' | 'edge_firmware_unsupported' | 'edge_firmware_check_failed' | 'edge_secrets_unavailable' | 'edge_oom_killed' | 'edge_unifi_assignment' | 'edge_unifi_nat' | 'edge_unifi_controller' | 'edge_unifi_assignment_conflict' | 'unifi_read_failed' | 'unifi_snapshot_stale' | 'unifi_snapshot_expired' | 'unifi_profile_object' | 'unifi_member_without_client' | 'edge_proxy_unreachable' | 'edge_external_health_failed' | 'edge_external_health_repaired' | 'proxy_unreachable' | 'release_invalid' | 'feed_provider_down' | 'feed_down' | 'feed_stale' | 'feed_added' | 'sqs_queue_down' | 'feed_provider_listing_incomplete' | 'feed_limit_reached' | 'feed_held' | 'feed_rebuilt' | 'bundle_build_failed' | 'bundle_over_budget' | 'bundle_cold_share' | 'broad_block' | 'allow_override' | 'bundle_guardrail' | 'safety_finding' | 'lookup_provider_down' | 'lookup_self_test_failed' | 'dnssec_unavailable' | 'lanca_listener_other_root' | 'trust_store_certificate_expiring' | 'trust_store_certificate_expired' | 'attribution_mismatch' | 'attribution_unavailable' | 'wire_mismatch' | 'transition_false_block' | 'transition_false_allow' | 'core_disk_low' | 'alert_evidence_full';
+        kind?: 'dnssec_bogus' | 'upstream_disagrees' | 'category_answered' | 'category_blocked' | 'broad_allow' | 'upstream_invalid_spike' | 'edge_key_mismatch' | 'feed_rules_dropped' | 'feed_redirect_added' | 'ui_auth_failures' | 'edge_offline' | 'edge_update_failed' | 'edge_activation_failed' | 'recovery_unavailable' | 'edge_listener_failed' | 'edge_upstream_down' | 'edge_spool_evicting' | 'edge_memory_low' | 'edge_fw_set_full' | 'edge_fw_repairs' | 'edge_fw_drift' | 'edge_helper_unreachable' | 'edge_ssd_unavailable' | 'edge_diag_off_ssd' | 'edge_spool_off_ssd' | 'edge_cold_unchecked' | 'edge_crash_loop' | 'edge_panic' | 'edge_redirect_missing' | 'edge_unifi_conflict' | 'edge_fw_layout_unknown' | 'edge_fw_catch_all' | 'edge_helper_disabled' | 'edge_page_file_refetched' | 'edge_tls_version_refused' | 'edge_firmware_unsupported' | 'edge_firmware_check_failed' | 'edge_secrets_unavailable' | 'edge_oom_killed' | 'edge_unifi_assignment' | 'edge_unifi_nat' | 'edge_unifi_controller' | 'edge_unifi_assignment_conflict' | 'unifi_read_failed' | 'unifi_snapshot_stale' | 'unifi_snapshot_expired' | 'unifi_profile_object' | 'unifi_member_without_client' | 'edge_proxy_unreachable' | 'edge_external_health_failed' | 'edge_external_health_repaired' | 'proxy_unreachable' | 'release_invalid' | 'feed_provider_down' | 'feed_down' | 'feed_stale' | 'feed_added' | 'sqs_queue_down' | 'feed_provider_listing_incomplete' | 'feed_limit_reached' | 'feed_held' | 'feed_rebuilt' | 'bundle_build_failed' | 'bundle_over_budget' | 'bundle_cold_share' | 'broad_block' | 'allow_override' | 'bundle_guardrail' | 'safety_finding' | 'lookup_provider_down' | 'lookup_self_test_failed' | 'dnssec_unavailable' | 'lanca_listener_other_root' | 'trust_store_certificate_expiring' | 'trust_store_certificate_expired' | 'attribution_mismatch' | 'attribution_unavailable' | 'wire_mismatch' | 'transition_false_block' | 'transition_false_allow' | 'core_disk_low' | 'alert_evidence_full';
         /**
          * Items per page (default 100, 1 to 500; else 400).
          */
@@ -15215,255 +15097,6 @@ export type GetJobsResponses = {
 
 export type GetJobsResponse = GetJobsResponses[keyof GetJobsResponses];
 
-export type CheckListenerData = {
-    body: ListenerDef;
-    headers: {
-        'X-Picket-UI': '1';
-        /**
-         * The dataset the page read (`IdentityInfo.dataset`). When it isn't the one core serves, core refuses the change with 409 (`error.code` `dataset_replaced`) before the handler runs. Left out, no dataset is checked.
-         */
-        'X-Picket-Dataset'?: string;
-    };
-    path?: never;
-    query?: never;
-    url: '/api/ui/v1/listener-checks';
-};
-
-export type CheckListenerErrors = {
-    /**
-     * No current session, by `error.code`: `unauthenticated`: the request carried no session cookie. `session_expired`: its cookie names no current session (signed out, idle or lifetime expiry, a password change, a restart). Neither answer sets a cookie: a `session_expired` may answer a request sent before a sign-in or a password change gave the browser a new one, so only signing out (`DELETE session`) clears it. Sign in again (`POST session`).
-     */
-    401: Error;
-    /**
-     * `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again.
-     */
-    409: Error;
-    /**
-     * `starting`: core is finishing an instance recovery (decision record 0240); nothing changed. Try again in a moment.
-     */
-    503: Error;
-    /**
-     * Error
-     */
-    default: Error;
-};
-
-export type CheckListenerError = CheckListenerErrors[keyof CheckListenerErrors];
-
-export type CheckListenerResponses = {
-    /**
-     * Success
-     */
-    200: ListenerValidation;
-};
-
-export type CheckListenerResponse = CheckListenerResponses[keyof CheckListenerResponses];
-
-export type ListListenersData = {
-    body?: never;
-    path?: never;
-    query?: {
-        /**
-         * The `next_cursor` of the previous page.
-         */
-        cursor?: string;
-        /**
-         * Items per page (default 100, 1 to 500; else 400).
-         */
-        limit?: number;
-    };
-    url: '/api/ui/v1/listeners';
-};
-
-export type ListListenersErrors = {
-    /**
-     * No current session, by `error.code`: `unauthenticated`: the request carried no session cookie. `session_expired`: its cookie names no current session (signed out, idle or lifetime expiry, a password change, a restart). Neither answer sets a cookie: a `session_expired` may answer a request sent before a sign-in or a password change gave the browser a new one, so only signing out (`DELETE session`) clears it. Sign in again (`POST session`).
-     */
-    401: Error;
-    /**
-     * Error
-     */
-    default: Error;
-};
-
-export type ListListenersError = ListListenersErrors[keyof ListListenersErrors];
-
-export type ListListenersResponses = {
-    /**
-     * Success
-     */
-    200: ListenerDefPage;
-};
-
-export type ListListenersResponse = ListListenersResponses[keyof ListListenersResponses];
-
-export type CreateListenersData = {
-    body: ListenerDef;
-    headers: {
-        'X-Picket-UI': '1';
-        /**
-         * The dataset the page read (`IdentityInfo.dataset`). When it isn't the one core serves, core refuses the change with 409 (`error.code` `dataset_replaced`) before the handler runs. Left out, no dataset is checked.
-         */
-        'X-Picket-Dataset'?: string;
-    };
-    path?: never;
-    query?: never;
-    url: '/api/ui/v1/listeners';
-};
-
-export type CreateListenersErrors = {
-    /**
-     * No current session, by `error.code`: `unauthenticated`: the request carried no session cookie. `session_expired`: its cookie names no current session (signed out, idle or lifetime expiry, a password change, a restart). Neither answer sets a cookie: a `session_expired` may answer a request sent before a sign-in or a password change gave the browser a new one, so only signing out (`DELETE session`) clears it. Sign in again (`POST session`).
-     */
-    401: Error;
-    /**
-     * `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again.
-     */
-    409: Error;
-    /**
-     * `starting`: core is finishing an instance recovery (decision record 0240); nothing changed. Try again in a moment.
-     */
-    503: Error;
-    /**
-     * Error
-     */
-    default: Error;
-};
-
-export type CreateListenersError = CreateListenersErrors[keyof CreateListenersErrors];
-
-export type CreateListenersResponses = {
-    /**
-     * Success
-     */
-    201: Outcome;
-};
-
-export type CreateListenersResponse = CreateListenersResponses[keyof CreateListenersResponses];
-
-export type DeleteListenersData = {
-    body?: never;
-    headers: {
-        'X-Picket-UI': '1';
-        /**
-         * The dataset the page read (`IdentityInfo.dataset`). When it isn't the one core serves, core refuses the change with 409 (`error.code` `dataset_replaced`) before the handler runs. Left out, no dataset is checked.
-         */
-        'X-Picket-Dataset'?: string;
-    };
-    path: {
-        id: string;
-    };
-    query?: never;
-    url: '/api/ui/v1/listeners/{id}';
-};
-
-export type DeleteListenersErrors = {
-    /**
-     * No current session, by `error.code`: `unauthenticated`: the request carried no session cookie. `session_expired`: its cookie names no current session (signed out, idle or lifetime expiry, a password change, a restart). Neither answer sets a cookie: a `session_expired` may answer a request sent before a sign-in or a password change gave the browser a new one, so only signing out (`DELETE session`) clears it. Sign in again (`POST session`).
-     */
-    401: Error;
-    /**
-     * `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again.
-     */
-    409: Error;
-    /**
-     * `starting`: core is finishing an instance recovery (decision record 0240); nothing changed. Try again in a moment.
-     */
-    503: Error;
-    /**
-     * Error
-     */
-    default: Error;
-};
-
-export type DeleteListenersError = DeleteListenersErrors[keyof DeleteListenersErrors];
-
-export type DeleteListenersResponses = {
-    /**
-     * Success
-     */
-    200: Outcome;
-};
-
-export type DeleteListenersResponse = DeleteListenersResponses[keyof DeleteListenersResponses];
-
-export type GetListenersData = {
-    body?: never;
-    path: {
-        id: string;
-    };
-    query?: never;
-    url: '/api/ui/v1/listeners/{id}';
-};
-
-export type GetListenersErrors = {
-    /**
-     * No current session, by `error.code`: `unauthenticated`: the request carried no session cookie. `session_expired`: its cookie names no current session (signed out, idle or lifetime expiry, a password change, a restart). Neither answer sets a cookie: a `session_expired` may answer a request sent before a sign-in or a password change gave the browser a new one, so only signing out (`DELETE session`) clears it. Sign in again (`POST session`).
-     */
-    401: Error;
-    /**
-     * Error
-     */
-    default: Error;
-};
-
-export type GetListenersError = GetListenersErrors[keyof GetListenersErrors];
-
-export type GetListenersResponses = {
-    /**
-     * Success
-     */
-    200: ListenerDef;
-};
-
-export type GetListenersResponse = GetListenersResponses[keyof GetListenersResponses];
-
-export type PutListenersData = {
-    body: ListenerDef;
-    headers: {
-        'X-Picket-UI': '1';
-        /**
-         * The dataset the page read (`IdentityInfo.dataset`). When it isn't the one core serves, core refuses the change with 409 (`error.code` `dataset_replaced`) before the handler runs. Left out, no dataset is checked.
-         */
-        'X-Picket-Dataset'?: string;
-    };
-    path: {
-        id: string;
-    };
-    query?: never;
-    url: '/api/ui/v1/listeners/{id}';
-};
-
-export type PutListenersErrors = {
-    /**
-     * No current session, by `error.code`: `unauthenticated`: the request carried no session cookie. `session_expired`: its cookie names no current session (signed out, idle or lifetime expiry, a password change, a restart). Neither answer sets a cookie: a `session_expired` may answer a request sent before a sign-in or a password change gave the browser a new one, so only signing out (`DELETE session`) clears it. Sign in again (`POST session`).
-     */
-    401: Error;
-    /**
-     * `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again.
-     */
-    409: Error;
-    /**
-     * `starting`: core is finishing an instance recovery (decision record 0240); nothing changed. Try again in a moment.
-     */
-    503: Error;
-    /**
-     * Error
-     */
-    default: Error;
-};
-
-export type PutListenersError = PutListenersErrors[keyof PutListenersErrors];
-
-export type PutListenersResponses = {
-    /**
-     * Success
-     */
-    200: Outcome;
-};
-
-export type PutListenersResponse = PutListenersResponses[keyof PutListenersResponses];
-
 export type SearchLogsData = {
     body?: never;
     path?: never;
@@ -16954,7 +16587,7 @@ export type GetReferencesData = {
          * The entity kind (`bundle`, `profile`, `lookup_provider`, …; `settings` with id
          * `settings`).
          */
-        kind: 'edge' | 'listener' | 'profile' | 'upstream' | 'upstream_group' | 'proxy' | 'sqs_queue' | 'trust_store' | 'forward_zone' | 'feed_provider' | 'feed' | 'bundle' | 'lookup_provider' | 'secret' | 'settings';
+        kind: 'edge' | 'profile' | 'upstream' | 'upstream_group' | 'proxy' | 'sqs_queue' | 'trust_store' | 'forward_zone' | 'feed_provider' | 'feed' | 'bundle' | 'lookup_provider' | 'secret' | 'settings';
     };
     url: '/api/ui/v1/references';
 };
@@ -19498,7 +19131,6 @@ export interface components {
     FileBody: FileBody;
     FilePrefix: FilePrefix;
     FileSelect: FileSelect;
-    FitState: FitState;
     FleetRollout: FleetRollout;
     FlushRequest: FlushRequest;
     FormatInfo: FormatInfo;
@@ -19559,16 +19191,6 @@ export interface components {
     ListViewList: ListViewList;
     ListenerCertState: ListenerCertState;
     ListenerCertView: ListenerCertView;
-    ListenerDef: ListenerDef;
-    ListenerDefPage: ListenerDefPage;
-    ListenerEdgeFit: ListenerEdgeFit;
-    ListenerFit: ListenerFit;
-    ListenerFlag: ListenerFlag;
-    ListenerLimits: ListenerLimits;
-    ListenerProblem: ListenerProblem;
-    ListenerProto: ListenerProto;
-    ListenerTls: ListenerTls;
-    ListenerValidation: ListenerValidation;
     ListingPage: ListingPage;
     ListingSummary: ListingSummary;
     ListsSettings: ListsSettings;
@@ -19667,7 +19289,6 @@ export interface components {
     PreviewView: PreviewView;
     Previous: Previous;
     PrivateReverse: PrivateReverse;
-    ProblemCode: ProblemCode;
     ProfileColour: ProfileColour;
     ProfileDef: ProfileDef;
     ProfileDefPage: ProfileDefPage;
@@ -19969,12 +19590,6 @@ export interface operations {
   downloadBackup: { method: "GET"; data: DownloadBackupData; response: DownloadBackupResponse };
   getRecovery: { method: "GET"; data: GetRecoveryData; response: GetRecoveryResponse };
   getJobs: { method: "GET"; data: GetJobsData; response: GetJobsResponse };
-  checkListener: { method: "POST"; data: CheckListenerData; response: CheckListenerResponse };
-  listListeners: { method: "GET"; data: ListListenersData; response: ListListenersResponse };
-  createListeners: { method: "POST"; data: CreateListenersData; response: CreateListenersResponse };
-  deleteListeners: { method: "DELETE"; data: DeleteListenersData; response: DeleteListenersResponse };
-  getListeners: { method: "GET"; data: GetListenersData; response: GetListenersResponse };
-  putListeners: { method: "PUT"; data: PutListenersData; response: PutListenersResponse };
   searchLogs: { method: "GET"; data: SearchLogsData; response: SearchLogsResponse };
   getLogTotals: { method: "GET"; data: GetLogTotalsData; response: GetLogTotalsResponse };
   getLogRecord: { method: "GET"; data: GetLogRecordData; response: GetLogRecordResponse };

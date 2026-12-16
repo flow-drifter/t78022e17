@@ -73,7 +73,7 @@ fn world() -> &'static World {
                                "block_response": {"type": "nxdomain"}},
                 },
                 "forward_zones": {"lan": {"zone": "lan", "group": "none"}},
-                "listeners": [{"id": "x", "proto": "doh", "bind": "127.0.0.1:1", "tls": {"managed": "dns.home.arpa"}, "ips": ["192.168.1.1"]}],
+                "listeners": [{"id": "x", "proto": "doh", "bind": "127.0.0.1:1", "name": "dns.home.arpa"}],
                 "limits": {"client_qps": 100000, "client_inflight": 4096},
             }))
             .unwrap();

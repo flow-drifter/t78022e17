@@ -69,7 +69,7 @@ fn config(up: &FakeUpstream, head: &str, bypass: Value, enforce_ack_ms: Option<u
         "edge": {"id": "e-01", "name": "test-edge"},
         "listeners": [
             {"id": "lan-dns", "proto": "dns", "bind": "127.0.0.1:0"},
-            {"id": "lan-doh", "proto": "doh", "bind": "127.0.0.1:0", "tls": {"managed": SNI}, "api": true},
+            {"id": "lan-doh", "proto": "doh", "bind": "127.0.0.1:0", "name": SNI},
         ],
         "lan": "default",
         "profiles": {"default": {"upstream_group": "g", "block": ["b"], "temporary_allows": bypass,
@@ -99,7 +99,7 @@ struct Env {
 async fn env(bypass: Value, enforce_ack_ms: Option<u32>, socket: Option<PathBuf>) -> Env {
     let up = FakeUpstream::plain(ok_upstream()).await;
     let core = MockCore::start().await;
-    let signer = CsrSigner::new(&[SNI, &format!("*.{SNI}")], &[], (2026, 1, 1));
+    let signer = CsrSigner::new(&[SNI, &format!("*.{SNI}")], (2026, 1, 1));
     core.with(|s| s.csr_signer = Some(signer.clone()));
     let b = build_bundle(
         "b",
@@ -2116,7 +2116,7 @@ async fn response_stage_temp_allow_sets_temp_allowed_on_query_log() {
     })
     .await;
     let core = MockCore::start().await;
-    let signer = CsrSigner::new(&[SNI, &format!("*.{SNI}")], &[], (2026, 1, 1));
+    let signer = CsrSigner::new(&[SNI, &format!("*.{SNI}")], (2026, 1, 1));
     core.with(|s| s.csr_signer = Some(signer.clone()));
     let b = build_bundle("b", &["||blocked.example^"], None);
     let head = publish(&core, &b.head, &b.blobs);

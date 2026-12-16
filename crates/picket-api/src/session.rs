@@ -69,7 +69,6 @@ pub struct Hello {
     /// authorizes a synchronous provider on this edge only for a module listed here; a hello
     /// without the list lists none.
     pub lookup_modules: Vec<String>,
-    pub allowed_binds: Vec<String>,
     pub updates_enabled: bool,
     pub have: Have,
     pub boot: String,
@@ -80,7 +79,7 @@ pub struct Hello {
     pub update: Option<UpdateOutcome>,
     /// For each managed TLS listener that holds a certificate: the `SHA256:` fingerprint
     /// ([`crate::ids::cert_fingerprint`]) of the LAN CA root that signed the certificate it
-    /// serves now. Core shows each assigned managed listener as on the current root, on another,
+    /// serves now. Core shows each TLS listener as on the current root, on another,
     /// or with none from it (core.md §11 `lanca.zones`); it trusts only the current root.
     pub cert_roots: BTreeMap<String, String>,
     /// The network interfaces the edge's kernel lists (#125); `None` from a release that doesn't

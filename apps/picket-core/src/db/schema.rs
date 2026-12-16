@@ -148,9 +148,11 @@ pub struct Schema {
 /// `unifi_network_approvals.redirect` is gone and `unifi_network_status.redirect` is a flag; a key
 /// that can only read is refused, so `unifi_reads.role` is gone; and so is
 /// `unifi_nat_results.matched`.
+/// Version 55: every edge listens alike, by the `edge_dns` settings, so `listeners` and
+/// `listener_edges` are gone.
 pub const CORE: Schema = Schema {
     name: "core.db",
-    version: 54,
+    version: 55,
     sql: CORE_SQL,
 };
 
@@ -576,26 +578,6 @@ CREATE TABLE edge_pending (
     claimed_name TEXT
 ) STRICT;
 CREATE INDEX edge_pending_last_seen ON edge_pending(last_seen);
-
--- ips_json and limits_json carry the EdgeConfig listener fields of the same name (api.md §4).
-CREATE TABLE listeners (
-    id TEXT PRIMARY KEY,
-    name TEXT NOT NULL,
-    proto TEXT NOT NULL,
-    bind TEXT NOT NULL,
-    interfaces_json TEXT NOT NULL DEFAULT '[]',
-    tls_json TEXT,
-    api INTEGER NOT NULL DEFAULT 0,
-    ips_json TEXT NOT NULL DEFAULT '[]',
-    limits_json TEXT NOT NULL DEFAULT '{}'
-) STRICT;
-
-CREATE TABLE listener_edges (
-    listener_id TEXT NOT NULL,
-    edge_id TEXT NOT NULL,
-    PRIMARY KEY (listener_id, edge_id)
-) STRICT, WITHOUT ROWID;
-CREATE INDEX listener_edges_edge ON listener_edges(edge_id);
 
 CREATE TABLE profiles (
     id TEXT PRIMARY KEY,
@@ -1133,7 +1115,7 @@ CREATE TABLE edge_status (
     session_addr TEXT,
     update_result_json TEXT,
     -- hello_json: the last hello's release, architecture, firmware (and when it last changed),
-    -- allowed_binds and boot, so a restarted core renders the release offer before the edge's next
+    -- and boot, so a restarted core renders the release offer before the edge's next
     -- session (core.md §5).
     hello_json TEXT,
     -- interfaces_json: the network interfaces the edge last reported (#125), kept apart from
@@ -2679,8 +2661,6 @@ mod tests {
         "feeds",
         "forward_zones",
         "lanca_roots",
-        "listener_edges",
-        "listeners",
         "log_clamped",
         "log_progress",
         "lookup_answers_counted",

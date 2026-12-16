@@ -130,7 +130,6 @@ const ENTITY_CREATES: Record<string, (id: string) => boolean> = {
   "/bundles": isSlug,
   "/upstreams": isSlug,
   "/upstream-groups": isSlug,
-  "/listeners": isSlug,
   "/forward-zones": isSlug,
 };
 
@@ -360,7 +359,7 @@ function queryLogRetention(lookup?: Lookup): number {
 }
 
 /** A test's core's settings view (`/settings`: the settings, their version and the LAN CA's state). */
-type SettingsLookup = { settings?: { lanca?: { zones?: string[] }; web?: { names?: string[] } }; version?: string; lanca?: { zones?: string[]; fingerprint?: string; clock_synced?: boolean } } | undefined;
+type SettingsLookup = { settings?: { lanca?: { zones?: string[] }; web?: { names?: string[] }; edge_dns?: { name?: string } }; stored?: string[]; version?: string; lanca?: { zones?: string[]; fingerprint?: string; clock_synced?: boolean } } | undefined;
 
 /** The LAN CA's zones of a test's core (the settings' LAN CA view, else `/identity`, else the settings), when the test names them. */
 function lancaZones(lookup?: Lookup): string[] | null {
@@ -392,7 +391,7 @@ const nameUnderZones = (name: string, zones: string[]) => {
  * null, which core takes as left out, or when it isn't a string) naming the current root (`409
  * lanca_root_changed` when the settings' `lanca.fingerprint` is another: a change replaced it, core
  * 07acc1c); then `503` while core's clock isn't synchronised (`lanca.clock_synced` false), and
- * `422` when a managed listener name or `web.names` (the patch's, else the settings') wouldn't be
+ * `422` when a set `edge_dns.name` or `web.names` (the patch's, else the settings') wouldn't be
  * under the new zones. What the listeners serve never holds a rotation up (#160: no previous
  * root is kept, so core's `409 conflict` for one in use is gone). A 409's code comes after its
  * status (`409 lanca_root_changed: …`): a mock answering another code fails (`refusalViolations`).
@@ -440,10 +439,11 @@ function zonesRefusals(body: unknown, lookup: Lookup | undefined, bad: (status: 
     bad(503, "the wall clock isn't synchronised yet");
     return;
   }
-  const listeners = (lookup?.("/listeners") as { items?: { id?: string; tls?: { managed?: string | null } | null }[] } | undefined)?.items ?? [];
+  const patched = (b?.edge_dns as { name?: string } | undefined)?.name;
+  const edges = patched ?? (s?.stored?.includes("edge_dns.name") ? s.settings?.edge_dns?.name : undefined);
   const webNames = (b?.web as { names?: string[] } | undefined)?.names ?? s?.settings?.web?.names ?? [];
   const lost = [
-    ...listeners.filter((l) => l.tls?.managed && !nameUnderZones(l.tls.managed, zones)).map((l) => `${l.tls?.managed} (listener ${l.id})`),
+    ...(edges && !nameUnderZones(edges, zones) ? [`${edges} (edge_dns.name)`] : []),
     ...webNames.filter((n) => !nameUnderZones(n, zones)).map((n) => `${n} (web.names)`),
   ];
   if (lost.length) bad(422, `lanca.zones ${zones.join(", ")} would orphan names in use: ${lost.join(", ")}`);

@@ -740,38 +740,8 @@ fn preview_route(
     if let Some(answer) = special.fixed() {
         return Some(local(answer));
     }
-    // The runtime builds only its first bounds::MAX_LISTENERS listeners.
-    for listener in cfg.listeners.iter().take(picket_api::edge_limits::LISTENERS) {
-        let Some(tls) = &listener.tls else { continue };
-        let managed = tls
-            .managed
-            .as_deref()
-            .and_then(|n| picket_wire::WireName::from_text(n).ok());
-        if managed.as_ref().is_some_and(|n| {
-            !n.as_name().is_root() && (qn == n.as_name() || qn.parent() == Some(n.as_name()))
-        }) {
-            let mut ips: Vec<_> = listener
-                .ips
-                .iter()
-                .take(picket_api::edge_limits::LISTENER_IPS)
-                .map(|ip| ip.to_canonical())
-                .collect();
-            if ips.is_empty()
-                && let Ok(bind) = listener.bind.parse::<std::net::SocketAddr>()
-                && !picket_api::is_unspecified(bind.ip())
-            {
-                ips.push(bind.ip().to_canonical());
-            }
-            let addresses: Vec<_> = ips
-                .into_iter()
-                .filter(|a| (qt == 1 && a.is_ipv4()) || (qt == 28 && a.is_ipv6()))
-                .collect();
-            return Some(PreviewResponse::ManagedListener {
-                nodata: addresses.is_empty(),
-                addresses,
-                rcode: "NOERROR".into(),
-            });
-        }
+    if crate::edges::render::is_edge_name(&cfg.listeners, qn) {
+        return Some(PreviewResponse::EdgeName);
     }
     let private = special.private_route(
         qn,
@@ -1084,10 +1054,7 @@ fn evaluate(
                         .ok()
                         .and_then(|n| preview_route(&cfg, p, n.as_name(), qt));
                     match &route {
-                        Some(
-                            PreviewResponse::Local { addresses: ips, .. }
-                            | PreviewResponse::ManagedListener { addresses: ips, .. },
-                        ) => {
+                        Some(PreviewResponse::Local { addresses: ips, .. }) => {
                             addresses.extend(ips.iter().map(|&ip| (ip, p.ttl.clamp(300))));
                         }
                         _ => {

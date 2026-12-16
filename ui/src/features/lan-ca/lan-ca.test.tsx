@@ -11,7 +11,7 @@ import { mockApi, mutations } from "@/test/mock-api";
 import { renderApp } from "@/test/render";
 import { captureDownloads } from "@/test/downloads";
 import type { SettingsView } from "@/api/types";
-import { browserEffect, pemFingerprint, recoverySteps, rootCertificate, rotationSteps, uncoveredNames, wayBackText, webCertificate } from "./rotation";
+import { browserEffect, edgeRename, pemFingerprint, recoverySteps, rootCertificate, rotationSteps, uncoveredNames, wayBackText, webCertificate } from "./rotation";
 import { bootstrap, FRESH, ROTATING, T, lancaEvent, socket, withWeb, type Rec } from "./testing";
 
 /** A certificate as PEM (its bytes needn't parse: the page takes the fingerprint of what the PEM holds). */
@@ -483,25 +483,34 @@ describe("the new root, fetched and held when the change is made", () => {
   });
 });
 
+/** The edges' name set, so it doesn't follow the zones. */
+const SET: SettingsView = { ...FRESH, stored: [...FRESH.stored, "edge_dns.name"] };
+
 describe("names in use the new zones would not cover", () => {
-  it("finds listeners' LAN CA names and core's own names, and says when this page is open under one", () => {
-    const listeners = [
-      { id: "lan-dot", tls: { managed: "dns.home.arpa" } },
-      { id: "lan-doh", tls: { managed: "doh.lan.example" } },
-      { id: "plain", tls: null },
-    ];
-    expect(uncoveredNames(["home.arpa", "lan.example"], { names: ["picket.home.arpa"] }, listeners, "picket.home.arpa")).toEqual([]);
-    expect(uncoveredNames(["LAN.example."], { names: ["picket.home.arpa", "picket.lan.example"] }, listeners, "Picket.Home.Arpa")).toEqual([
-      { name: "dns.home.arpa", use: "listener", listener: "lan-dot", here: false },
+  it("finds the edges' name when it is set and core's own names, and says when this page is open under one", () => {
+    expect(uncoveredNames(["home.arpa", "lan.example"], { names: ["picket.home.arpa"] }, "dns.home.arpa", "picket.home.arpa")).toEqual([]);
+    expect(uncoveredNames(["LAN.example."], { names: ["picket.home.arpa", "picket.lan.example"] }, "dns.home.arpa", "Picket.Home.Arpa")).toEqual([
+      { name: "dns.home.arpa", use: "edges", here: false },
       { name: "picket.home.arpa", use: "web", here: true },
     ]);
-    // The listeners not known: core's own names are still checked.
-    expect(uncoveredNames(["lan.example"], { names: ["picket.home.arpa"] }, undefined, "192.168.1.2")).toEqual([{ name: "picket.home.arpa", use: "web", here: false }]);
+    expect(uncoveredNames(["lan.example"], { names: ["picket.home.arpa"] }, null, "192.168.1.2")).toEqual([{ name: "picket.home.arpa", use: "web", here: false }]);
+  });
+
+  it("says the edges' name changes with the first zone while it isn't set", async () => {
+    expect(edgeRename(FRESH, ["home.arpa", "lan.example"])).toBeNull();
+    expect(edgeRename(SET, ["lan.example"])).toBeNull();
+    const user = userEvent.setup();
+    mockApi([{ method: "GET", path: "/settings", body: FRESH }]);
+    renderApp("/lan-ca");
+    const zones = await screen.findByLabelText("Zones", undefined, T);
+    await user.type(zones, "lan.example{Enter}");
+    await user.click(within(zones.parentElement!).getByRole("button", { name: /home\.arpa/ }));
+    expect(await screen.findByText(/name for encrypted DNS changes from dns\.home\.arpa to dns\.lan\.example/, undefined, T)).toBeInTheDocument();
   });
 
   it("lists them with where to rename each, and offers no change core would refuse", async () => {
     const user = userEvent.setup();
-    const { calls } = mockApi([{ method: "GET", path: "/settings", body: withWeb(FRESH, { names: ["picket.home.arpa"] }) }]);
+    const { calls } = mockApi([{ method: "GET", path: "/settings", body: withWeb(SET, { names: ["picket.home.arpa"] }) }]);
     renderApp("/lan-ca");
     const zones = await screen.findByLabelText("Zones", undefined, T);
     await user.type(zones, "lan.example{Enter}");
@@ -512,8 +521,8 @@ describe("names in use the new zones would not cover", () => {
     const uncovered = await screen.findByTestId("lanca-uncovered", undefined, T);
     const names = within(within(uncovered).getByRole("list", { name: "Names to move first" })).getAllByRole("listitem");
     expect(names).toHaveLength(2);
-    expect(names[0]).toHaveTextContent("dns.home.arpa: the LAN CA name of listener doh-lan.");
-    expect(within(names[0]!).getByRole("link", { name: "doh-lan" })).toHaveAttribute("href", "/listeners/doh-lan");
+    expect(names[0]).toHaveTextContent("dns.home.arpa: the edges' name for encrypted DNS");
+    expect(within(names[0]!).getByRole("link", { name: "Settings, Web and access" })).toHaveAttribute("href", "/settings/web");
     expect(names[1]).toHaveTextContent("picket.home.arpa: one of core's own names");
     expect(within(names[1]!).getByRole("link", { name: "Settings, Web and access" })).toHaveAttribute("href", "/settings/web");
     expect(uncovered).toHaveTextContent(/add the new zone next to the old one, rename, then remove the old zone/);
@@ -529,24 +538,24 @@ describe("the page", () => {
     mockApi([{ method: "GET", path: "/settings", body: ROTATING }]);
     renderApp("/lan-ca");
     const edges = await screen.findByRole("region", { name: "Edge certificates" }, T);
-    expect(within(edges).getByRole("table", { name: "Listener certificates, by edge" })).toBeInTheDocument();
+    expect(within(edges).getByRole("table", { name: "Certificates, by edge" })).toBeInTheDocument();
     expect(edges).toHaveTextContent(/whether a device trusts the root is not part of it/);
-    // Nothing there holds a change up, and a listener that stays behind has an alert of its own.
+    // Nothing there holds a change up, and an edge that stays behind has an alert of its own.
     expect(edges).toHaveTextContent("Nothing here holds up a zones change.");
     expect(within(edges).getByRole("link", { name: /isn't from the current LAN CA root/ })).toHaveAttribute("href", expect.stringContaining("kind=lanca_listener_other_root"));
     const trust = screen.getByRole("region", { name: "Device trust" });
     expect(trust).toHaveTextContent(/Picket can't see which devices trust the root: that is not known here/);
-    expect(await within(trust).findByRole("link", { name: "dns.home.arpa" }, T)).toHaveAttribute("href", "/listeners/doh-lan");
+    expect(trust).toHaveTextContent("dns.home.arpa: a device that uses it needs the root");
     expect(within(trust).queryByRole("table")).toBeNull();
     // The fingerprint is whole, to compare character by character.
     expect(within(screen.getByRole("region", { name: "Current root" })).getByText(ROTATING.lanca.fingerprint)).toBeInTheDocument();
   });
 
-  it("says so when no listener has a LAN CA certificate, without a table", async () => {
+  it("says so when no edge has a certificate, without a table", async () => {
     mockApi([{ method: "GET", path: "/settings", body: { ...FRESH, lanca: { ...FRESH.lanca, listeners: [] } } }]);
     renderApp("/lan-ca");
     const edges = await screen.findByRole("region", { name: "Edge certificates" }, T);
-    expect(edges).toHaveTextContent("No listener with a LAN CA certificate is assigned to an edge");
+    expect(edges).toHaveTextContent("No edge has a certificate to report");
     expect(within(edges).queryByRole("table")).toBeNull();
   });
 
@@ -584,9 +593,9 @@ describe("the page", () => {
     expect(router.state.location.pathname).toBe("/lan-ca");
   });
 
-  it("is in the sidebar under Network, and the listener form's LAN CA link leads to it", async () => {
+  it("is in the sidebar under Network", async () => {
     mockApi();
-    renderApp("/new/listener");
+    renderApp("/edges");
     const links = await screen.findAllByRole("link", { name: "LAN CA" }, T);
     expect(links.length).toBeGreaterThan(0);
     for (const l of links) expect(l).toHaveAttribute("href", "/lan-ca");

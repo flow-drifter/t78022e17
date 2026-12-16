@@ -3668,7 +3668,7 @@ fn replay_endpoint(
     if special.fixed().is_some() {
         return Ok(EndpointOutcome::IndeterminateEarly("local_zone"));
     }
-    if is_managed_listener_name(&rev.config, qn) {
+    if crate::edges::render::is_edge_name(&rev.config.listeners, qn) {
         return Ok(EndpointOutcome::IndeterminateEarly("managed_name"));
     }
     let covered_by_zone = is_covered_by_forward_zone(&rev.config, profile, qn);
@@ -4349,22 +4349,6 @@ fn chosen_profile<'a>(
         .and_then(|p| cfg.profiles.get_key_value(p))
         .map(|(k, p)| (k.as_str(), p))
         .ok_or("profile_refused")
-}
-
-fn is_managed_listener_name(cfg: &PublishedConfig, name: picket_wire::name::NameRef<'_>) -> bool {
-    for l in &cfg.listeners {
-        let Some(m) = l.tls.as_ref().and_then(|t| t.managed.as_deref()) else {
-            continue;
-        };
-        let Ok(m_wire) = WireName::from_text(m) else {
-            continue;
-        };
-        let m_name = m_wire.as_name();
-        if name == m_name || name.parent().is_some_and(|p| p == m_name) {
-            return true;
-        }
-    }
-    false
 }
 
 fn is_covered_by_forward_zone(

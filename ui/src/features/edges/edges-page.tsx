@@ -12,8 +12,8 @@ import { Mono, SafeText } from "@/components/patterns/text";
 import { TimeAgo } from "@/components/patterns/time";
 import { Button } from "@/components/ui/button";
 import { client, unwrap } from "@/api/http";
-import { useEdgeMutation, useEdges, useEntities, usePendingEdges } from "@/api/queries";
-import type { EdgeView, ListenerDef, PendingEdge } from "@/api/types";
+import { useEdgeMutation, useEdges, usePendingEdges } from "@/api/queries";
+import type { EdgeView, PendingEdge } from "@/api/types";
 import { EDGE_CONDITION, label } from "@/lib/terms";
 import { configRollout, useEdgeStatuses, type EdgeStatuses } from "@/features/rollout/rollout";
 import { CopyValue } from "@/features/network/copy";
@@ -49,7 +49,7 @@ function Configuration({ row }: { row: EdgeRollout | undefined }) {
   );
 }
 
-function Edges({ edges, statuses, listeners }: { edges: EdgeView[]; statuses: EdgeStatuses; listeners: ListenerDef[] | undefined }) {
+function Edges({ edges, statuses }: { edges: EdgeView[]; statuses: EdgeStatuses }) {
   const rollout = configRollout(statuses);
   const columns: Column<EdgeView>[] = [
     {
@@ -98,29 +98,6 @@ function Edges({ edges, statuses, listeners }: { edges: EdgeView[]; statuses: Ed
       },
     },
     { id: "config", header: "Configuration", priority: "detail", from: "sm", cell: (e) => <Configuration row={rollout.find((r) => r.edge === e.id)} /> },
-    {
-      id: "listeners",
-      header: "Listeners",
-      priority: "detail",
-      from: "md",
-      cell: (e) => {
-        const ids = e.listeners;
-        if (ids.length === 0) return <StatusText tone="neutral">Plain DNS only</StatusText>;
-        return (
-          <span>
-            {ids.slice(0, 4).map((id, i) => (
-              <span key={id}>
-                {i > 0 && ", "}
-                <Link to="/listeners/$listenerId" params={{ listenerId: id }} className="hover:underline">
-                  <SafeText>{listeners?.find((l) => l.id === id)?.name || id}</SafeText>
-                </Link>
-              </span>
-            ))}
-            {ids.length > 4 && <span className="text-small text-muted-foreground"> and {ids.length - 4} more</span>}
-          </span>
-        );
-      },
-    },
     {
       id: "version",
       header: "Software",
@@ -225,7 +202,6 @@ function Waiting({ pending }: { pending: PendingEdge[] }) {
 export function EdgesPage() {
   const edges = useEdges();
   const pending = usePendingEdges();
-  const listeners = useEntities("listeners");
   const statuses = useEdgeStatuses();
   const tabs: ObjectTab<(typeof TABS)[number]["id"]>[] = [TABS[0], { ...TABS[1], count: pending.data?.length || undefined }];
   const tab = useTab(tabs);
@@ -240,7 +216,7 @@ export function EdgesPage() {
       {tab === "edges" ? (
         <div {...tabPanelProps("edges")} className="space-y-4 outline-none">
           <QueryView query={edges} what="Edges" rows={4}>
-            {(list) => <Edges edges={list} statuses={statuses} listeners={listeners.data} />}
+            {(list) => <Edges edges={list} statuses={statuses} />}
           </QueryView>
           {(pending.data?.length ?? 0) > 0 && (
             <Explain>

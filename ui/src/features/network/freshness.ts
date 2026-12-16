@@ -1,9 +1,7 @@
 import * as React from "react";
-import { useQueryClient, type Query, type QueryClient } from "@tanstack/react-query";
-import { invalidateFresh } from "@/api/events";
+import { useQueryClient, type QueryClient } from "@tanstack/react-query";
 import { qk } from "@/api/queries";
 import type { EdgeStatusView } from "@/api/types";
-import { inventoryOf } from "./inventory";
 
 /**
  * Core counts an edge, and its interface report, as current for 90 s after it last heard from it
@@ -11,29 +9,15 @@ import { inventoryOf } from "./inventory";
  */
 export const CURRENT_FOR_MS = 90_000;
 
-/**
- * Asks core again for every listener draft's check that names the edge; with `answeredBefore`,
- * only those whose answer is older than that time or still on its way (core may have judged it on
- * an older report). A check being read now is read once more after it lands (`invalidateFresh`):
- * that read may have been sent before the change.
- */
-function recheck(qc: QueryClient, edge: string, answeredBefore?: number) {
-  const older = (q: Query) => answeredBefore === undefined || q.state.fetchStatus === "fetching" || (q.state.dataUpdatedAt > 0 && q.state.dataUpdatedAt < answeredBefore);
-  invalidateFresh(qc, { queryKey: ["listener-check"], predicate: (q) => ((q.queryKey[3] as string[] | undefined)?.includes(edge) ?? true) && older(q) });
-}
-
-/** Reads an edge's status again, and every listener draft's check that names the edge. */
+/** Reads an edge's status again. */
 function readAgain(qc: QueryClient, edge: string) {
   void qc.invalidateQueries({ queryKey: qk.edgeStatus(edge) });
-  invalidateFresh(qc, { queryKey: ["edge-interface-check", edge] });
-  recheck(qc, edge);
 }
 
 /**
  * Reads these edges' statuses again once core would no longer count one as current: its last word
  * plus 90 s. Core sends an event for a heartbeat and for a session's end, not for that moment, so
- * a page left open would otherwise keep calling a report current (and a draft's check keep core's
- * answer from before).
+ * a page left open would otherwise keep calling a report current.
  *
  * The moment is reckoned on the browser's clock, which can differ from core's. So each last word
  * is read again at most twice: at its moment by the browser's clock, and, if core still called it
@@ -81,39 +65,4 @@ export function useReadAgainWhenSilent(statuses: (EdgeStatusView | undefined)[])
     );
     return () => clearTimeout(t);
   }, [words, qc, round]);
-}
-
-/** What of an edge's interface report a listener check depends on: not when it was heard, which every heartbeat moves. */
-export function inventorySignature(status: EdgeStatusView | undefined): string {
-  const inv = inventoryOf(status);
-  if (inv.state === "never" || inv.state === "unread") return inv.state;
-  return JSON.stringify([inv.state, inv.truncated ?? false, (inv.items ?? []).map((i) => [i.name, i.addresses])]);
-}
-
-/**
- * Asks core again for a listener draft's check on an edge whose interface report changed while the
- * form is open: core's answer is read again on a session's start or end (api/events.ts), not on a
- * heartbeat, and a heartbeat can carry a changed report. A heartbeat with the same report asks
- * nothing. The first report read is compared with nothing; a check core answered before that read
- * (the form asks while the statuses are still on their way) is asked again, as it may be of an
- * older report.
- */
-export function useRecheckOnInventoryChange(edges: string[], statuses: Map<string, EdgeStatusView>) {
-  const qc = useQueryClient();
-  const seen = React.useRef(new Map<string, string>());
-  // "edge\tsignature" lines; a signature is JSON, so it holds no raw line break or tab.
-  const text = edges.map((e) => e + "\t" + inventorySignature(statuses.get(e))).join("\n");
-  React.useEffect(() => {
-    for (const line of text.split("\n")) {
-      if (line === "") continue;
-      const edge = line.slice(0, line.indexOf("\t"));
-      const sig = line.slice(line.indexOf("\t") + 1);
-      // A status not read yet is no report: its first reading is the one later ones compare with.
-      if (sig === "unread") continue;
-      const before = seen.current.get(edge);
-      seen.current.set(edge, sig);
-      if (before === undefined) recheck(qc, edge, qc.getQueryState(qk.edgeStatus(edge))?.dataUpdatedAt ?? 0);
-      else if (before !== sig) recheck(qc, edge);
-    }
-  }, [text, qc]);
 }

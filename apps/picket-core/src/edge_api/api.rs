@@ -12,6 +12,7 @@ use axum::extract::State;
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use picket_api::edge_api::{CsrRequest, CsrResponse, ErrorBody};
+use picket_api::edge_config::{DOH_LISTENER, DOT_LISTENER};
 use picket_api::logs::LogsAck;
 
 use super::EdgePeer;
@@ -25,8 +26,8 @@ pub const BODY_DEADLINE: Duration = Duration::from_secs(60);
 /// Largest CSR request body.
 pub const MAX_CSR_BODY: usize = 64 << 10;
 /// CSRs one registration may have admitted per window (signing costs CPU; an edge needs one per
-/// managed listener and renews them after 265 days). One admitted but answered `503` without a
-/// certificate (core couldn't finish it: the listeners or the registration couldn't be read, or
+/// TLS listener and renews them after 265 days). One admitted but answered `503` without a
+/// certificate (core couldn't finish it: the registration couldn't be read, or
 /// its clock stopped being synchronised) is given back to its window, at most
 /// [`CSR_GIVEN_BACK_PER_WINDOW`] times, so a retry after core's own failure doesn't cost the
 /// edge its allowance, and signing stays bounded however often core fails.
@@ -662,39 +663,10 @@ impl CsrLimiter {
     }
 }
 
-/// The names and IPs a managed listener's certificate carries (edge.md §5): the name, `*.name`
-/// (profile ids) and the listener's IPs inside RFC 1918 or ULA, from the listener's config,
-/// never from the CSR.
-pub fn listener_sans(l: &crate::config::model::ListenerDef) -> Option<(Vec<String>, Vec<std::net::IpAddr>)> {
-    let name = l
-        .tls
-        .as_ref()?
-        .managed
-        .as_ref()?
-        .trim_end_matches('.')
-        .to_ascii_lowercase();
-    let mut ips = l.ips.clone();
-    if ips.is_empty()
-        && let Ok(sa) = l.bind.parse::<std::net::SocketAddr>()
-        && !picket_api::is_unspecified(sa.ip())
-    {
-        ips.push(sa.ip());
-    }
-    let mut ips: Vec<std::net::IpAddr> = ips
-        .into_iter()
-        .map(crate::net::canonical_ip)
-        .filter(crate::net::is_lan_ip)
-        .collect();
-    ips.sort();
-    ips.dedup();
-    Some((vec![name.clone(), format!("*.{name}")], ips))
-}
-
 /// `POST /v1/csr` `{csr_pem, listener}` → `{cert_pem, chain_pem, not_after}`, signed by the LAN
-/// CA only for a managed listener assigned to the requesting edge (else `403`), with the subject
-/// and SANs from that listener's config; the CSR supplies only the public key, its signature
-/// checked. A leaf whose names or IPs would cover core's own is refused too, and nothing is signed
-/// while core's wall clock isn't synchronised (`503`). The CSR is bound to the registration its
+/// CA only for the edges' DoT and DoH listeners (else `403`), for their name (`edge_dns.name`) and
+/// its `*.name` (profile ids); the CSR supplies only the public key, its signature checked. Nothing
+/// is signed while core's wall clock isn't synchronised (`503`). The CSR is bound to the registration its
 /// request was pinned to ([`super::PinnedRegistration`], its incarnation): one deleted, replaced
 /// or re-created while the request was pending gets no certificate (`403`; api.md §1 Key change),
 /// checked once the body is in, at admission, and before release, decided on core.db's writer
@@ -811,40 +783,27 @@ async fn admitted(
     deadline: Deadline,
     reservation: &mut Option<Reservation>,
 ) -> Response {
-    // Every wait below ends by `deadline`, so the edge is answered within its wait.
-    let listeners = state.config.model_of(crate::config::EntityKind::Listener);
-    let model = match deadline.within(listeners).await {
-        Some(Ok(m)) => m,
-        Some(Err(_)) => return error(StatusCode::SERVICE_UNAVAILABLE, "unavailable", "retry later"),
-        None => return late_answer(),
-    };
-    let forbidden = || {
-        error(
+    let settings = state.settings();
+    let Some(name) = settings
+        .edge_dns
+        .tls_name()
+        .filter(|_| [DOT_LISTENER, DOH_LISTENER].contains(&req.listener.as_str()))
+    else {
+        return error(
             StatusCode::FORBIDDEN,
             "forbidden",
-            "no managed listener with that id is assigned to this edge",
-        )
+            "the edges have no such listener with a certificate",
+        );
     };
-    let Some(l) = model.listeners.get(&req.listener) else {
-        return forbidden();
-    };
-    if !l.edges.contains(&peer.edge_id) {
-        return forbidden();
-    }
-    let Some((names, ips)) = listener_sans(l) else {
-        return forbidden();
-    };
-    let settings = state.settings();
-    let core_ips: Vec<_> = state
-        .core_ips()
-        .iter()
-        .copied()
-        .chain(settings.web.addresses.iter().filter_map(|a| a.parse().ok()))
-        .collect();
-    if let Some(why) = crate::lanca::edge_leaf_conflict(&names, &ips, &settings.web.names, &core_ips) {
-        tracing::warn!(edge = %peer.edge_id, listener = %req.listener, "CSR refused: {why}");
+    // Checked when it was saved. Again here, as the certificate could pass for core's.
+    if let Some(why) =
+        crate::settings::edge_name_problem(&settings.edge_dns, &settings.lanca.zones, &settings.web.names)
+    {
+        tracing::warn!(edge = %peer.edge_id, "CSR refused: {why}");
         return error(StatusCode::FORBIDDEN, "conflict", why);
     }
+    let names = vec![name.clone(), format!("*.{name}")];
+    // Every wait below ends by `deadline`, so the edge is answered within its wait.
     let lanca = state.lanca.load_full();
     let csr_pem = req.csr_pem;
     let clock = state.clock.clone();
@@ -854,10 +813,10 @@ async fn admitted(
     let unit = reservation.take();
     let signing = tokio::task::spawn_blocking(move || {
         // Again right before the certificate is dated: the clock may have stopped being
-        // synchronised while the listener was looked up.
+        // synchronised since the CSR was admitted.
         let signed = clock
             .synced()
-            .then(|| lanca.sign_leaf(&csr_pem, &names, &ips, crate::lanca::LEAF_VALIDITY, clock.now()));
+            .then(|| lanca.sign_leaf(&csr_pem, &names, &[], crate::lanca::LEAF_VALIDITY, clock.now()));
         (signed, unit)
     });
     // A leaf signed too late is dropped unreleased.

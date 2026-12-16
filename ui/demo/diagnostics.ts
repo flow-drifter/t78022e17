@@ -1,6 +1,6 @@
 // System → Diagnostics: core's own lines and each edge's, for the page's filters, Follow and Load
 // older. Some lines are fixed moments that agree with what the rest of the demo shows (the checks
-// that failed, the listener that can't open); others repeat, so a narrow window has lines too. An
+// that failed, the port that can't open); others repeat, so a narrow window has lines too. An
 // offline edge's lines can't be read, as with core.
 import type { components } from "../src/api/schema";
 import { iso, lastSeenOf, pageByKey, type DemoState } from "./seed";
@@ -61,10 +61,9 @@ const EDGE: Record<Process, Written[]> = {
 /** What one edge writes beside that. */
 const OWN: Record<string, Written[]> = {
   "e-home": [
-    { every: 10, since: 47, severity: "warn", text: "listener home-doh (192.168.1.1:443): address already in use; trying again" },
-    { ago: 47, severity: "error", text: "listener home-doh (192.168.1.1:443) could not be opened: address already in use" },
+    { every: 10, since: 47, severity: "warn", text: "listener doh ([::]:9853): address already in use; trying again" },
+    { ago: 47, severity: "error", text: "listener doh ([::]:9853) could not be opened: address already in use" },
   ],
-  "e-office": [{ ago: 300, severity: "warn", text: "listener office-doh (10.20.0.2:443) isn't in allowed_binds: not opened" }],
 };
 
 /** Where an edge's lines go, as its last heartbeat says: null for an edge core never heard from. */

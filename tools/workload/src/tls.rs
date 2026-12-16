@@ -30,7 +30,7 @@ use tokio_rustls::client::TlsStream;
 use crate::dns::{self, Outcome};
 use crate::load::{QueryGen, Recorded, Sample, TIMEOUT};
 
-/// The TLS name the harness's listeners are managed under (a LAN-CA certificate).
+/// The edges' name for encrypted DNS (core's default, with a LAN-CA certificate).
 pub const TLS_NAME: &str = "dns.home.arpa";
 
 /// What one transport's load produced.

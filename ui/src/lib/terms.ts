@@ -390,11 +390,11 @@ export const PROTO: Terms = {
   doh: { label: "DNS over HTTPS" },
 };
 
-/** What a listener serves (`ListenerDef.proto`). */
-export const LISTENER_PROTO: Terms = {
-  dns: { label: "DNS (UDP and TCP)", help: "Plain DNS, usually on port 53. What every device speaks; queries are not encrypted on the way to the edge." },
-  dot: { label: "DNS over TLS", help: "Encrypted DNS, usually on port 853. The device checks the listener's certificate." },
-  doh: { label: "DNS over HTTPS", help: "Encrypted DNS over HTTPS, usually on port 443. Browsers use it, and it can also serve the temporary-allow endpoint." },
+/** What an edge answers on, by the id it reports (`ListenerCertView.listener`, `listener_failed`'s key). */
+export const EDGE_LISTENER: Terms = {
+  dns: { label: "DNS (UDP and TCP)", help: "Plain DNS. What every device speaks; queries are not encrypted on the way to the edge." },
+  dot: { label: "DNS over TLS", help: "Encrypted DNS, usually on port 853. The device checks the edge's certificate." },
+  doh: { label: "DNS over HTTPS", help: "Encrypted DNS over HTTPS, used by browsers. It also serves temporary allows." },
 };
 
 /** How an edge reaches an upstream (`UpstreamDef.protocol`). */
@@ -426,7 +426,7 @@ export const EDGE_CONDITION: Terms = {
   redirect_missing: { label: "The port-53 redirect is unverified", help: "Some plain DNS queries may bypass filtering in any destination mode. Verify TCP and UDP port 53 on each network, including the configured IPv6 redirect or rejection." },
   helper_unreachable: { label: "The edge's helper is unreachable", help: "DNS filtering continues. The edge cannot change firewall entries until its helper answers again." },
   unifi_conflict: { label: "A UniFi setting conflicts with Picket", help: "A UniFi feature that answers or redirects DNS itself is on, so some queries may not reach this edge." },
-  listener_failed: { label: "A listener failed", help: "The listener is not serving on this edge. Devices that use it get no answers from it." },
+  listener_failed: { label: "A DNS port could not be opened", help: "The edge does not answer on that port. Devices that use it get no answers from it." },
   ssd_unavailable: { label: "The SSD is unavailable", help: "Filtering continues. On-disk bundle data and the larger log spool are not available." },
   memory_low: { label: "Memory is low", help: "Filtering continues, but the edge's host may restart the edge." },
   fw_set_full: { label: "A firewall set is nearly full", help: "New destinations may not be let through for profiles that enforce the destination firewall." },
@@ -475,7 +475,6 @@ export const EDGE_EVENT: Terms = {
   activation_failed: { label: "Could not apply a version", help: "What the edge serves now is in its rollout status: the version it had, or, while it undoes a partly applied version, a mix of both." },
   update_ok: { label: "Software updated" },
   update_failed: { label: "Software update failed", help: "The edge keeps running its previous software version." },
-  listener_rejected: { label: "Refused a listener", help: "The edge's own configuration does not permit the listener's address, so it is not serving it." },
   rules_repaired: { label: "Firewall rules repaired", help: "The edge put back firewall rules that were missing or changed." },
   panic: { label: "Internal error", help: "A task on the edge failed. A query's task answers that query with an error; other tasks restart, or stop the edge if it cannot run without them." },
   page_file_refetched: { label: "Page file could not be verified" },
@@ -567,12 +566,12 @@ export const ROLLOUT_REASON: Terms = {
   unknown: { label: "Not reported", help: "The edge is online and does not run it, and its release does not say why." },
 };
 
-/** What a listener with a LAN CA certificate serves, as its edge reports it now (`ListenerCertState`, #160). `help` is what happens next. */
+/** What an edge's DoT or DoH serves, as the edge reports it now (`ListenerCertState`, #160). `help` is what happens next. */
 export const LISTENER_CERT_STATE: Terms = {
   current: { label: "Current root", help: "Its certificate comes from the current root." },
   other_root: {
     label: "Another root",
-    help: "Its certificate comes from another root: the one before a zones change until its edge re-issues, which an online edge does within moments, or one core never made. Core cannot reach the listener meanwhile.",
+    help: "Its certificate comes from another root: the one before a zones change until its edge re-issues, which an online edge does within moments, or one core never made. Devices that trust the current root refuse it meanwhile.",
   },
   none: { label: "No certificate yet", help: "Its edge reports no certificate for it yet. An online edge asks core for one by itself." },
   offline: { label: "Edge offline", help: "Not known: its edge has no connection to core. When the edge reconnects it gets a certificate from the root that is current at that time." },
@@ -622,8 +621,7 @@ export const ALERT_KIND: Record<string, string> = {
   edge_helper_disabled: "Picket's firewall rules are disabled",
   edge_helper_unreachable: "An edge's helper cannot be reached",
   edge_key_mismatch: "Edge connected with an unexpected key",
-  edge_listener_failed: "Listener failed",
-  edge_listener_rejected: "Edge refused a listener",
+  edge_listener_failed: "Edge can't open a DNS port",
   edge_memory_low: "Edge memory is low",
   edge_offline: "An edge is offline",
   edge_page_file_refetched: "Page file could not be verified",
@@ -668,7 +666,7 @@ export const ALERT_KIND: Record<string, string> = {
   lookup_self_test_failed: "Lookup provider self-test failed",
   recovery_unavailable: "Edge could not restore the previous rules after activation failed",
   release_invalid: "Software release failed verification",
-  lanca_listener_other_root: "A listener's certificate isn't from the current LAN CA root",
+  lanca_listener_other_root: "An edge's certificate isn't from the current LAN CA root",
   ui_auth_failures: "Repeated failed sign-ins",
   upstream_disagrees: "Upstream answer differs from other resolvers",
   upstream_invalid_spike: "Many invalid answers from an upstream",

@@ -1097,7 +1097,6 @@ pub mod event_kind {
     pub const RECOVERY_UNAVAILABLE: &str = "recovery_unavailable";
     pub const UPDATE_OK: &str = "update_ok";
     pub const UPDATE_FAILED: &str = "update_failed";
-    pub const LISTENER_REJECTED: &str = "listener_rejected";
     pub const RULES_REPAIRED: &str = "rules_repaired";
     pub const PANIC: &str = "panic";
     pub const PAGE_FILE_REFETCHED: &str = "page_file_refetched";

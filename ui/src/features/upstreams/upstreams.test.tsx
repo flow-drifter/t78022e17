@@ -12,7 +12,7 @@ import { SYSTEM_GROUP } from "@/test/net-model";
 import { renderApp } from "@/test/render";
 import { clearFollows } from "@/features/rollout/follow";
 import { crosscheckConflicts, encryptedGroupProblem, forwardingGroupProblem, forwardingUpstreams, groupTransport, groupUsers, lookupGroupProblem, upstreamUsers, zoneUsers } from "@/features/network/references";
-import { isIpAddress, isUnspecified, joinBind, nameInZones, parsePort, splitBind } from "@/features/network/addresses";
+import { isIpAddress, isUnspecified, joinBind, nameInZones, parsePort } from "@/features/network/addresses";
 import type { ProfileDef, UpstreamDef } from "@/api/types";
 import { presetItem } from "@/test/helpers";
 
@@ -881,10 +881,7 @@ describe("addresses as core writes them", () => {
     expect([isUnspecified("0.0.0.0"), isUnspecified("::"), isUnspecified("0:0::0"), isUnspecified("::1"), isUnspecified("10.0.0.1")]).toEqual([true, true, true, false, false]);
   });
 
-  it("splits and joins a listener's address and port, IPv6 in brackets", () => {
-    expect(splitBind("192.168.1.1:443")).toEqual({ ip: "192.168.1.1", port: "443" });
-    expect(splitBind("[::]:53")).toEqual({ ip: "::", port: "53" });
-    expect(splitBind("nonsense")).toBeNull();
+  it("joins an address and port, IPv6 in brackets", () => {
     expect(joinBind("::", 53)).toBe("[::]:53");
     expect(joinBind("10.0.0.1", "853")).toBe("10.0.0.1:853");
     expect([parsePort("53"), parsePort("0"), parsePort("65536"), parsePort("44x")]).toEqual([53, null, null, null]);

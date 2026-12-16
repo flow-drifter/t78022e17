@@ -137,12 +137,6 @@ export function mockApi(routes: Route[] = []) {
     if (device !== undefined) return device ? respond(200, device) : respond(404, { error: { code: "not_found", message: "no edge's UniFi controller lists a device with this ID" } });
     const protection = req.method === "GET" ? (protectionAnswer(path, devicesToo) ?? reachAnswer(path, devicesToo)) : undefined;
     if (protection !== undefined) return respond(200, protection);
-    // A listener draft's check by a core whose edges have reported nothing yet (web/api.rs
-    // `validate_listener`): one entry per edge the draft names, nothing known to be wrong.
-    if (req.method === "POST" && path === "/listener-checks") {
-      const edges = [...new Set(((body as { edges?: string[] } | null)?.edges ?? []).filter((e) => typeof e === "string"))].sort();
-      return respond(200, { edges: edges.map((edge) => ({ edge, name: null, state: "unknown", inventory: "never", problems: [] })) });
-    }
     // What needs a person (web/attention.rs), for a core that serves no route of its own for it:
     // nothing on its way to an alert, and the open alerts served here counted exactly.
     if (req.method === "GET" && path === "/attention") {
@@ -248,9 +242,9 @@ export function alertsRoute(alerts: readonly object[] | (() => readonly object[]
   };
 }
 
-/** The calls that change something: exclude GETs, the read-only listener checks, and a draft's view (#12, #70: a lookup provider's, an upstream's, a group's, a feed provider's, a feed's). */
+/** The calls that change something: exclude GETs and a draft's view (#12, #70: a lookup provider's, an upstream's, a group's, a feed provider's, a feed's). */
 export function mutations(calls: Call[]) {
-  return calls.filter((c) => c.method !== "GET" && !(c.method === "POST" && (c.path === "/listener-checks" || c.path === "/feed-drafts/resolve" || c.path === "/profile-drafts/resolve" || c.path === "/edge-drafts/resolve" || /^\/(lookup|download)-modules\/[^/]+\/resolve$/.test(c.path) || /^\/upstream(-group)?-drafts\/resolve$/.test(c.path))));
+  return calls.filter((c) => c.method !== "GET" && !(c.method === "POST" && (c.path === "/feed-drafts/resolve" || c.path === "/profile-drafts/resolve" || c.path === "/edge-drafts/resolve" || /^\/(lookup|download)-modules\/[^/]+\/resolve$/.test(c.path) || /^\/upstream(-group)?-drafts\/resolve$/.test(c.path))));
 }
 
 /**

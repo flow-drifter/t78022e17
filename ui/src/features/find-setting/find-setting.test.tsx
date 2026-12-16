@@ -23,9 +23,9 @@ describe("what is found", () => {
   });
 
   it("puts the settings of the page that is open first among equals", () => {
-    const listener = holderAt("/listeners/l1")?.holder;
-    expect(findSettings("tls name")[0]?.holder?.one).toBe("upstream");
-    expect(findSettings("tls name", listener)[0]?.holder?.one).toBe("listener");
+    const store = holderAt("/trust-stores/s1")?.holder;
+    expect(findSettings("name")[0]?.holder?.one).toBe("profile");
+    expect(findSettings("name", store)[0]?.holder?.one).toBe("trust store");
   });
 
   it("offers a gate that judges downloads only on feeds that have downloads", () => {
@@ -34,18 +34,14 @@ describe("what is found", () => {
     expect(limit?.fits?.({ provider: null })).toBe(false);
   });
 
-  it("leaves out what an object cannot show: another protocol's settings, an upstream a preset builds", () => {
+  it("leaves out what an object cannot show: an upstream a preset builds", () => {
     const fits = (entity: string, path: string, object: object) => FOUND_SETTINGS.find((s) => s.holder?.entity === entity && s.path === path)?.fits?.(object);
-    expect(fits("listeners", "udp_payload", { proto: "dns" })).toBe(true);
-    expect(fits("listeners", "udp_payload", { proto: "doh" })).toBe(false);
-    expect(fits("listeners", "api", { proto: "dot" })).toBe(false);
-    expect(fits("listeners", "name", { proto: "dot" })).toBe(true);
     expect(fits("upstreams", "ip", { owner: null })).toBe(true);
     expect(fits("upstreams", "ip", { owner: "quad9" })).toBe(false);
   });
 
-  it("finds a listener's setting by core's path and focuses it by its form's", () => {
-    expect(findSettings("idle_timeout_ms")[0]).toMatchObject({ label: "Close an idle connection after", path: "idle_timeout_s" });
+  it("finds the edges' DNS ports and name, and a trust store's setting", () => {
+    for (const path of ["edge_dns.name", "edge_dns.port", "edge_dns.dot_port", "edge_dns.doh_port"]) expect(findSettings(path)[0], path).toMatchObject({ path, holder: null, search: { tab: "web" } });
     expect(labels("mozilla roots")).toEqual(["Trust Mozilla's roots too"]);
   });
 

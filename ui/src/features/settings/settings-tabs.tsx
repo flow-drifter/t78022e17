@@ -11,6 +11,7 @@ import { SettingField } from "@/components/patterns/setting-field";
 import { AttentionCallout } from "@/components/patterns/attention";
 import { useNow } from "@/components/patterns/time";
 import { Button } from "@/components/ui/button";
+import { Input } from "@/components/ui/input";
 import { escapeControl } from "@/lib/text";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Switch } from "@/components/ui/switch";
@@ -56,6 +57,8 @@ export function AccessTab({ api }: { api: SettingsFormApi }) {
   const tls = String(api.v["web.tls"]);
   const services = useIdentity().data?.services;
   const lifetime = useLifetimeWarning(api.v["web.session_lifetime"]);
+  const name = api.v["edge_dns.name"];
+  const edgesName = typeof name === "string" ? name : "";
   return (
     <>
       <FormSection title="This page" description="How this page and the API are reached and secured. A wrong value here can cut this browser off: the save asks before it sends such a change.">
@@ -99,6 +102,13 @@ export function AccessTab({ api }: { api: SettingsFormApi }) {
       </FormSection>
       <FormSection title="DNS on edges" description="Applies to every edge. An edge that cannot open the port raises an alert.">
         <Setting api={api} k="edge_dns.port" />
+        <Setting api={api} k="edge_dns.name">
+          {(control) => <Input {...control} className="max-w-xl font-mono" value={edgesName} onChange={(e) => api.set("edge_dns.name", e.target.value)} placeholder="Off" autoComplete="off" spellCheck={false} />}
+        </Setting>
+        <When applies={edgesName.trim() !== ""}>
+          <Setting api={api} k="edge_dns.doh_port" />
+          <Setting api={api} k="edge_dns.dot_port" />
+        </When>
       </FormSection>
     </>
   );

@@ -6,7 +6,7 @@ import { allowedWindows } from "@/components/common/window-picker";
 import { isHyperVMac, isPrivateMac, normalizeMac } from "@/features/devices/mac";
 import { ruleFor, ruleSafe } from "@/features/bundles/append-rule";
 import { importBody, inspectFile, inspectImport, readHeader, topLevelKeys } from "./import-file";
-import { profileEndpoints } from "@/features/profiles/model";
+import { dohUrl, dotName, encryptedDns } from "@/features/network/edge-dns";
 import { parseFeedListSearch, parseListFilterSearch, parseBundleSearch, parseFeedProviderSearch, parseFeedSearch, parseLookupProviderSearch } from "@/features/lists/search";
 
 it("reads bounded feed and provider filters from linked URLs", () => {
@@ -135,15 +135,19 @@ describe("feed imports (api.md §7, feeds.md §4)", () => {
   });
 });
 
-describe("profile endpoints", () => {
-  it("builds DoH URLs and DoT names from assigned listeners", () => {
-    const out = profileEndpoints("kids", [
-      { id: "doh", proto: "doh", bind: "192.168.1.1:443", tls: { managed: "dns.home.arpa" }, edges: ["e1"] },
-      { id: "doh2", proto: "doh", bind: "192.168.1.1:8443", edges: ["e1"] },
-      { id: "dot", proto: "dot", bind: "[::]:853", tls: { managed: "dot.home.arpa" }, edges: ["e1"] },
-      { id: "unassigned", proto: "doh", bind: "10.0.0.1:443", edges: [] },
-    ]);
-    expect(out.map((e) => e.value)).toEqual(["https://dns.home.arpa/dns-query/kids", "https://192.168.1.1:8443/dns-query/kids", "kids.dot.home.arpa"]);
+describe("the edges' encrypted DNS", () => {
+  const dns = (edge_dns: object) => encryptedDns({ edge_dns });
+
+  it("builds DoH URLs and DoT names from the settings", () => {
+    const d = dns({ name: "DNS.home.arpa.", port: 5335, dot_port: 853, doh_port: 9853 })!;
+    expect([dohUrl(d), dohUrl(d, "kids"), dotName(d), dotName(d, "kids")]).toEqual(["https://dns.home.arpa:9853/dns-query", "https://dns.home.arpa:9853/dns-query/kids", "dns.home.arpa", "kids.dns.home.arpa"]);
+    const other = dns({ name: "dns.home.arpa", dot_port: 8853, doh_port: 443 })!;
+    expect([dohUrl(other), dotName(other, "kids")]).toEqual(["https://dns.home.arpa/dns-query", "kids.dns.home.arpa:8853"]);
+  });
+
+  it("has none without a name", () => {
+    expect(dns({ name: " " })).toBeNull();
+    expect(encryptedDns(undefined)).toBeNull();
   });
 });
 

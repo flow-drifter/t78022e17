@@ -52,7 +52,7 @@ use super::{BlockNote, FwAddr, FwRefusal, FwRequest};
 use crate::edge::{ActiveState, Edge};
 use crate::logs::{AnswerSlot, CheckWant, QueryChecks};
 
-/// TTL of the answers the edge makes for names it serves itself (managed listener names, local
+/// TTL of the answers the edge makes for names it serves itself (its own names, local
 /// zones), before the profile's clamp.
 pub const LOCAL_TTL: u32 = 300;
 /// TTL of the RFC 8482 answer to `ANY`, before the profile's clamp.
@@ -126,8 +126,10 @@ pub fn admit_early(
 pub struct Outbound {
     /// `None`: no reply (QR set, an unreadable header, a refused named profile over DoH).
     pub reply: Option<Vec<u8>>,
-    /// A profile named in the DoH path refused the client: HTTP 403 (edge.md §5).
+    /// A profile named in the DoH path refused the client: HTTP 403.
     pub named_refused: bool,
+    /// A DoT client with no profile: its connection is closed ([`super::listeners::stream`]).
+    pub close: bool,
 }
 
 fn transport_of(p: Proto) -> Transport {
@@ -163,7 +165,7 @@ impl ReplyBuf {
             reply: self
                 .write(to, 512, |b| reply::write_rcode(b, to, rc, ede))
                 .map(|(v, _)| v),
-            named_refused: false,
+            ..Default::default()
         }
     }
 
@@ -558,7 +560,8 @@ fn servfail_reply(msg: &[u8], proto: Proto, payload: u16) -> Outbound {
     ReplyBuf::new(Vec::new()).rcode(&to, rcode::SERVFAIL, &[])
 }
 
-/// A disallowed named profile over DoH returns HTTP 403. Other profile refusals get a DNS reply. A
+/// A disallowed named profile over DoH returns HTTP 403, and a DoT client that names none gets its
+/// connection closed. Other profile refusals get a DNS reply. A
 /// `stranger`, a source on no network of the assignment, gets no reason over UDP: its address may
 /// be forged, and a reply longer than its query would amplify what reaches the victim.
 fn profile_refusal(
@@ -571,8 +574,14 @@ fn profile_refusal(
 ) -> Outbound {
     if named && proto == Proto::Doh {
         return Outbound {
-            reply: None,
             named_refused: true,
+            ..Default::default()
+        };
+    }
+    if !named && proto == Proto::Dot {
+        return Outbound {
+            close: true,
+            ..Default::default()
         };
     }
     let ede = if named {
@@ -695,7 +704,7 @@ async fn handle(edge: &Edge, inb: Inbound<'_>, buf: Vec<u8>, delivery: Option<&m
     if inb.internal {
         // edge.md §16: past the listener, the limiter and the profile choice, the test query is
         // for a name the edge answers itself, whatever profile its own address gets.
-        return internal_answer(&rt, &q, &to, &rb);
+        return internal_answer(&rt, &q, &to, &rb, &resolved.edge_ips(edge, inb.local));
     }
     let capture = rt.config.logging.query_waterfall
         && match &choice {
@@ -769,6 +778,8 @@ async fn handle(edge: &Edge, inb: Inbound<'_>, buf: Vec<u8>, delivery: Option<&m
         cold: ColdBudget::new(&edge.dns.cold),
         client: resolved.device.mac.as_ref().map(MacText::new),
         gateway: resolved.gateway,
+        resolved: &resolved,
+        local: inb.local,
     };
     let out = ctx.run(&mut log).await;
     finish(
@@ -781,13 +792,18 @@ async fn handle(edge: &Edge, inb: Inbound<'_>, buf: Vec<u8>, delivery: Option<&m
     out
 }
 
-/// The watchdog's internal query: a managed listener name, or a `home.arpa` name, answered by
+/// The watchdog's internal query: one of the edge's own names, or a `home.arpa` name, answered by
 /// the edge itself.
-fn internal_answer(rt: &DnsRuntime, q: &Query, to: &ReplyTo<'_>, rb: &ReplyBuf) -> Outbound {
-    let qn = q.qname().as_name();
-    if let Some(mn) = rt.managed_answer(qn) {
+fn internal_answer(
+    rt: &DnsRuntime,
+    q: &Query,
+    to: &ReplyTo<'_>,
+    rb: &ReplyBuf,
+    edge_ips: &[IpAddr],
+) -> Outbound {
+    if rt.is_own_name(q.qname().as_name()) {
         let reply = rb
-            .write(to, 512, |b| reply::write_local_answer(b, to, &mn.ips, LOCAL_TTL))
+            .write(to, 512, |b| reply::write_local_answer(b, to, edge_ips, LOCAL_TTL))
             .map(|(v, _)| v);
         return Outbound {
             reply,
@@ -887,9 +903,16 @@ struct Ctx<'a> {
     client: Option<MacText>,
     /// The gateway's own query: its answers never enter client firewall sets.
     gateway: bool,
+    resolved: &'a super::assigned::Resolved,
+    /// The address the query arrived at ([`Inbound::local`]).
+    local: Option<SocketAddr>,
 }
 
 impl<'a> Ctx<'a> {
+    fn edge_ips(&self) -> Vec<IpAddr> {
+        self.resolved.edge_ips(self.edge, self.local)
+    }
+
     fn write_reply(
         &self,
         to: &ReplyTo<'_>,
@@ -955,7 +978,7 @@ impl<'a> Ctx<'a> {
                 }
                 Outbound {
                     reply: Some(v),
-                    named_refused: false,
+                    ..Default::default()
                 }
             }
             None => Outbound::default(),
@@ -968,15 +991,17 @@ impl<'a> Ctx<'a> {
         let to = &self.to;
         let profile = self.profile;
 
+        let local = |log: &mut QLog<'_>, ips: Option<&[IpAddr]>| {
+            let ttl = self.ttl(LOCAL_TTL);
+            let out = self.write_reply(to, 512 + ips.map_or(0, |a| 32 * a.len()), |b| match ips {
+                Some(ips) => reply::write_local_answer(b, to, ips, ttl),
+                None => reply::write_negative(b, to, NegativeKind::Nxdomain, ttl, &[]),
+            });
+            self.local(log, out)
+        };
         match self.rt.route(profile, qn, q.qclass) {
-            NameRoute::Local(ips) => {
-                let ttl = self.ttl(LOCAL_TTL);
-                let out = self.write_reply(to, 512 + ips.map_or(0, |a| 32 * a.len()), |b| match ips {
-                    Some(ips) => reply::write_local_answer(b, to, ips, ttl),
-                    None => reply::write_negative(b, to, NegativeKind::Nxdomain, ttl, &[]),
-                });
-                return self.local(log, out);
-            }
+            NameRoute::Edge => return local(log, Some(&self.edge_ips())),
+            NameRoute::Local(ips) => return local(log, ips),
             NameRoute::Zone(zone, fallback) => {
                 log.pass = Some(PassReason::Forward(Arc::clone(&zone.id)));
                 let got = self.fetch_zone(qn, zone, fallback).await;
@@ -1541,6 +1566,9 @@ impl<'a> Ctx<'a> {
             return self.finish_reply(log, out, true);
         }
         let got = match self.rt.route(self.profile, target, self.q.qclass) {
+            NameRoute::Edge => {
+                return self.local_cname(log, target, Some(&self.edge_ips()), ttl).await;
+            }
             NameRoute::Local(ips) => return self.local_cname(log, target, ips, ttl).await,
             NameRoute::Zone(zone, fallback) => self.fetch_zone(target, zone, fallback).await,
             NameRoute::Default => self.fetch_name(&self.profile.group, target, false).await,
@@ -2162,7 +2190,7 @@ fn test_query(edge: &Edge) -> Option<([u8; 512], usize, u16)> {
         .active()
         .dns
         .as_ref()
-        .and_then(|rt| rt.managed.first().map(|m| m.name.clone()))
+        .and_then(|rt| rt.names.first().cloned())
         .or_else(|| WireName::from_text("picket-watchdog.home.arpa").ok())?;
     let id = picket_wire::upstream::random_query_id();
     let mut buf = [0u8; 512];
@@ -2185,9 +2213,7 @@ fn test_query(edge: &Edge) -> Option<([u8; 512], usize, u16)> {
 /// Whether a `dns` listener works at `to`, the address a port-53 redirect would send a
 /// network's queries to (#729, [`crate::network_dns`]): the internal test query sent there is
 /// answered over UDP and over TCP (never logged, as the watchdog's). Bound alone proves neither,
-/// and an accepted connection doesn't prove the listener admits it: a redirected connection
-/// arrives at `to` as this one does, and the listener's `interfaces` are checked against that
-/// address only after the accept.
+/// and an accepted connection doesn't prove its queries are answered.
 pub async fn probe_listener(edge: &Edge, to: SocketAddr) -> bool {
     let Some((buf, n, id)) = test_query(edge) else {
         return false;

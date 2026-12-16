@@ -22,7 +22,7 @@ const STEPS: Record<string, string[]> = {
     "Download the Brave build and unpack it into a folder that stays put.",
     "Open brave://extensions and turn on Developer mode.",
     "Choose Load unpacked and pick the folder.",
-    "Open the extension's options and enter the address of a DoH listener with the temporary-allows API on.",
+    "Open the extension's options and enter an edge's DoH address. It is on the edge's page, under DNS.",
   ],
   // docs/decisions/0012-unsigned-firefox-extension.md: the build is unsigned (no builds go to
   // Mozilla), so it installs only where signature checks can be turned off, in a profile that holds
@@ -33,7 +33,7 @@ const STEPS: Record<string, string[]> = {
     "In that profile only, open about:config and set xpinstall.signatures.required to false.",
     "Download the Firefox build (an unsigned .xpi) and check its SHA-256.",
     "Open about:addons, choose the gear menu, then Install Add-on From File…, and pick the file. To update, install the newer file the same way.",
-    "Open the extension's options and enter the address of a DoH listener with the temporary-allows API on.",
+    "Open the extension's options and enter an edge's DoH address. It is on the edge's page, under DNS.",
   ],
 };
 

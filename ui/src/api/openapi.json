@@ -5104,6 +5104,27 @@
       "EdgeDnsSettings": {
         "description": "DNS on every edge.",
         "properties": {
+          "doh_port": {
+            "default": 9853,
+            "description": "The port every edge answers DNS over HTTPS and temporary allow requests on.",
+            "format": "uint16",
+            "maximum": 65535,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "dot_port": {
+            "default": 853,
+            "description": "The port every edge answers DNS over TLS on.",
+            "format": "uint16",
+            "maximum": 65535,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "name": {
+            "default": "dns.home.arpa",
+            "description": "The name devices use for encrypted DNS (DoT and DoH), the same on every edge: each answers\nit with its own address on the client's network. It must be under `lanca.zones`. Unless\nset, it is `dns.` and the first of `lanca.zones`. Empty turns DoT and DoH off, and with\nthem the browser extension's temporary allows.",
+            "type": "string"
+          },
           "port": {
             "default": 5335,
             "description": "The port every edge answers plain DNS on, over UDP and TCP. Picket's redirects in UniFi\nsend port 53 there. DNS on the redirected networks stops until each edge's redirects name\na changed port, usually a few seconds.",
@@ -5506,12 +5527,6 @@
               "null"
             ]
           },
-          "listeners": {
-            "items": {
-              "$ref": "#/components/schemas/ListenerFlag"
-            },
-            "type": "array"
-          },
           "manifest": {
             "description": "The manifest core serves the edge now: the config, envelope, targets and requests it\nnames (decision record 0131).",
             "type": [
@@ -5641,7 +5656,6 @@
           "rollout",
           "have",
           "requests",
-          "listeners",
           "interfaces",
           "events"
         ],
@@ -5715,13 +5729,6 @@
               "max_rrset_records": 256
             }
           },
-          "listeners": {
-            "description": "Listener ids assigned to this edge.",
-            "items": {
-              "type": "string"
-            },
-            "type": "array"
-          },
           "logging": {
             "$ref": "#/components/schemas/LoggingConfig",
             "default": {
@@ -5766,9 +5773,6 @@
             "type": "integer"
           }
         },
-        "required": [
-          "listeners"
-        ],
         "type": "object"
       },
       "EdgeViewPage": {
@@ -5912,7 +5916,6 @@
         "description": "The kinds of entity the UI API edits generically.",
         "enum": [
           "edge",
-          "listener",
           "profile",
           "upstream",
           "upstream_group",
@@ -7634,26 +7637,6 @@
         ],
         "type": "object"
       },
-      "FitState": {
-        "description": "How a listener fits one edge.",
-        "oneOf": [
-          {
-            "const": "ok",
-            "description": "Everything that can be checked fits.",
-            "type": "string"
-          },
-          {
-            "const": "problem",
-            "description": "At least one problem is certain.",
-            "type": "string"
-          },
-          {
-            "const": "unknown",
-            "description": "No problem is known, but the edge's interfaces and addresses couldn't all be checked:\nits inventory isn't current (`inventory` says why), or it is cut short and doesn't list\nsomething the listener needs.",
-            "type": "string"
-          }
-        ]
-      },
       "FleetRollout": {
         "description": "The fleet view.",
         "properties": {
@@ -8031,13 +8014,6 @@
               "string",
               "null"
             ]
-          },
-          "allowed_binds": {
-            "default": [],
-            "items": {
-              "type": "string"
-            },
-            "type": "array"
           },
           "arch": {
             "default": "",
@@ -9024,7 +9000,7 @@
         ]
       },
       "LancaServedEvent": {
-        "description": "A `lanca_served` event's data: edges' sessions started (a `hello`) or ended, or\ntheir reports of the root each managed listener's certificate comes from changed, since the\nprevious `lanca_served` event (coalesced: at most one a second). Refetch `GET settings`: `lanca.listeners` holds each listener's state (`current`,\n`other_root`, `none`, `offline`).",
+        "description": "A `lanca_served` event's data: edges' sessions started (a `hello`) or ended, or\ntheir reports of the root each TLS listener's certificate comes from changed, since the\nprevious `lanca_served` event (coalesced: at most one a second). Refetch `GET settings`: `lanca.listeners` holds each listener's state (`current`,\n`other_root`, `none`, `offline`).",
         "properties": {
           "edges": {
             "description": "The edges whose reports or sessions changed, at most 64.",
@@ -9067,7 +9043,7 @@
         "type": "object"
       },
       "LancaView": {
-        "description": "The LAN CA in `GET` and `PUT settings`: its zones and root, and what each\nassigned managed listener serves.",
+        "description": "The LAN CA in `GET` and `PUT settings`: its zones and root, and what each\nTLS listener serves.",
         "properties": {
           "clock_synced": {
             "description": "Whether core's wall clock is synchronised: a rotation is refused (503) until it is, and so\nis every listener certificate request.",
@@ -9089,7 +9065,7 @@
             "type": "string"
           },
           "listeners": {
-            "description": "Each assigned managed listener's certificate as its edge reports it now (`lanca_served`\nUI events tell of changes). Edge certificates only: it says nothing of the devices that\ntrust the root, which each need the current root installed after a rotation. A rotation\ndoesn't wait for these: an offline edge re-issues when it reconnects.",
+            "description": "Each TLS listener's certificate as its edge reports it now (`lanca_served`\nUI events tell of changes). Edge certificates only: it says nothing of the devices that\ntrust the root, which each need the current root installed after a rotation. A rotation\ndoesn't wait for these: an offline edge re-issues when it reconnects.",
             "items": {
               "$ref": "#/components/schemas/ListenerCertView"
             },
@@ -9299,7 +9275,7 @@
         "type": "array"
       },
       "ListenerCertState": {
-        "description": "What an assigned managed listener serves, as its edge reports it now (module docs, Listener\ncertificates).",
+        "description": "What a TLS listener serves, as its edge reports it now (module docs, Listener\ncertificates).",
         "oneOf": [
           {
             "const": "current",
@@ -9324,7 +9300,7 @@
         ]
       },
       "ListenerCertView": {
-        "description": "One assigned managed listener's certificate (`GET settings` `lanca.listeners`).",
+        "description": "One TLS listener's certificate (`GET settings` `lanca.listeners`).",
         "properties": {
           "edge_id": {
             "type": "string"
@@ -9352,285 +9328,6 @@
           "edge_name",
           "listener",
           "state"
-        ],
-        "type": "object"
-      },
-      "ListenerDef": {
-        "properties": {
-          "api": {
-            "default": false,
-            "description": "Also serve the bypass API (DoH listeners).",
-            "type": "boolean"
-          },
-          "bind": {
-            "default": "",
-            "description": "`ip:port`, e.g. `[::]:5335` or `192.168.1.1:853`.",
-            "type": "string"
-          },
-          "edges": {
-            "default": [],
-            "description": "The edges it is assigned to.",
-            "items": {
-              "type": "string"
-            },
-            "type": "array"
-          },
-          "id": {
-            "default": "",
-            "type": "string"
-          },
-          "interfaces": {
-            "default": [],
-            "description": "Interfaces whose traffic it accepts; empty = all.",
-            "items": {
-              "type": "string"
-            },
-            "type": "array"
-          },
-          "ips": {
-            "default": [],
-            "description": "Addresses clients reach it at; filled from a specific bind when empty.",
-            "items": {
-              "format": "ip",
-              "type": "string"
-            },
-            "type": "array"
-          },
-          "limits": {
-            "$ref": "#/components/schemas/ListenerLimits",
-            "default": {
-              "idle_timeout_ms": 10000,
-              "max_connections": 512,
-              "udp_payload": 1232
-            }
-          },
-          "name": {
-            "default": "",
-            "type": "string"
-          },
-          "proto": {
-            "$ref": "#/components/schemas/ListenerProto",
-            "default": "dns",
-            "description": "`dns` (UDP and TCP), `dot` or `doh`."
-          },
-          "tls": {
-            "anyOf": [
-              {
-                "$ref": "#/components/schemas/ListenerTls"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "default": null,
-            "description": "`{\"managed\": \"dns.home.arpa\"}` (a LAN-CA certificate) or `{\"cert_file\", \"key_file\"}`."
-          }
-        },
-        "type": "object"
-      },
-      "ListenerDefPage": {
-        "description": "A page of ListenerDef items (cursor pagination).",
-        "properties": {
-          "items": {
-            "items": {
-              "$ref": "#/components/schemas/ListenerDef"
-            },
-            "type": "array"
-          },
-          "next_cursor": {
-            "description": "Pass as `cursor` for the next page; null on the last page.",
-            "type": [
-              "string",
-              "null"
-            ]
-          }
-        },
-        "required": [
-          "items",
-          "next_cursor"
-        ],
-        "type": "object"
-      },
-      "ListenerEdgeFit": {
-        "description": "How a listener draft fits one edge.",
-        "properties": {
-          "edge": {
-            "type": "string"
-          },
-          "inventory": {
-            "$ref": "#/components/schemas/InventoryState",
-            "description": "How current the interface inventory is that the check used."
-          },
-          "name": {
-            "description": "The edge's name; `None` for an id that names no edge.",
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "problems": {
-            "items": {
-              "$ref": "#/components/schemas/ListenerProblem"
-            },
-            "type": "array"
-          },
-          "state": {
-            "$ref": "#/components/schemas/FitState"
-          }
-        },
-        "required": [
-          "edge",
-          "state",
-          "inventory",
-          "problems"
-        ],
-        "type": "object"
-      },
-      "ListenerFit": {
-        "description": "A listener checked against one edge (`POST /listener-checks`, `EdgeStatusView.listeners`).",
-        "properties": {
-          "inventory": {
-            "$ref": "#/components/schemas/InventoryState",
-            "description": "The freshness of the inventory the check used."
-          },
-          "problems": {
-            "items": {
-              "$ref": "#/components/schemas/ListenerProblem"
-            },
-            "type": "array"
-          },
-          "state": {
-            "$ref": "#/components/schemas/FitState"
-          }
-        },
-        "required": [
-          "state",
-          "inventory",
-          "problems"
-        ],
-        "type": "object"
-      },
-      "ListenerFlag": {
-        "description": "A listener assigned to the edge, flagged when its bind isn't in the edge's reported\n`allowed_binds`, with how it fits the interfaces the edge reports (#125).",
-        "properties": {
-          "allowed": {
-            "description": "`None` until the edge's hello reported `allowed_binds`.",
-            "type": [
-              "boolean",
-              "null"
-            ]
-          },
-          "bind": {
-            "type": "string"
-          },
-          "fit": {
-            "$ref": "#/components/schemas/ListenerFit",
-            "description": "The check `POST /listener-checks` makes for a draft, without `bind_conflict`: a save\nrefuses that."
-          },
-          "id": {
-            "type": "string"
-          }
-        },
-        "required": [
-          "id",
-          "bind",
-          "fit"
-        ],
-        "type": "object"
-      },
-      "ListenerLimits": {
-        "properties": {
-          "idle_timeout_ms": {
-            "default": 10000,
-            "format": "uint32",
-            "minimum": 0,
-            "type": "integer"
-          },
-          "max_connections": {
-            "default": 512,
-            "format": "uint32",
-            "minimum": 0,
-            "type": "integer"
-          },
-          "udp_payload": {
-            "default": 1232,
-            "format": "uint16",
-            "maximum": 65535,
-            "minimum": 0,
-            "type": "integer"
-          }
-        },
-        "type": "object"
-      },
-      "ListenerProblem": {
-        "properties": {
-          "code": {
-            "$ref": "#/components/schemas/ProblemCode"
-          },
-          "detail": {
-            "description": "What it concerns: the bind, the interface name, the address, or the id of the other\nlistener (`bind_conflict`).",
-            "type": "string"
-          }
-        },
-        "required": [
-          "code",
-          "detail"
-        ],
-        "type": "object"
-      },
-      "ListenerProto": {
-        "oneOf": [
-          {
-            "enum": [
-              "dot",
-              "doh"
-            ],
-            "type": "string"
-          },
-          {
-            "const": "dns",
-            "description": "UDP and TCP.",
-            "type": "string"
-          }
-        ]
-      },
-      "ListenerTls": {
-        "description": "Either a managed certificate (`{\"managed\": \"dns.home.arpa\"}`) or files.",
-        "properties": {
-          "cert_file": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "key_file": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "managed": {
-            "description": "The managed TLS name; the edge generates a P-256 key and sends a CSR to core.",
-            "type": [
-              "string",
-              "null"
-            ]
-          }
-        },
-        "type": "object"
-      },
-      "ListenerValidation": {
-        "description": "`POST listener-checks`: one entry per edge the draft is assigned to (every edge when it\nnames none), by edge id.",
-        "properties": {
-          "edges": {
-            "items": {
-              "$ref": "#/components/schemas/ListenerEdgeFit"
-            },
-            "type": "array"
-          }
-        },
-        "required": [
-          "edges"
         ],
         "type": "object"
       },
@@ -14574,30 +14271,15 @@
             "type": "object"
           },
           {
+            "description": "One of the edge's own names (`edge_dns.name` and its `*.name`): answered with the edge's\naddress on the client's network.",
             "properties": {
-              "addresses": {
-                "items": {
-                  "format": "ip",
-                  "type": "string"
-                },
-                "type": "array"
-              },
-              "nodata": {
-                "type": "boolean"
-              },
-              "rcode": {
-                "type": "string"
-              },
               "source": {
-                "const": "managed_listener",
+                "const": "edge_name",
                 "type": "string"
               }
             },
             "required": [
-              "source",
-              "addresses",
-              "rcode",
-              "nodata"
+              "source"
             ],
             "type": "object"
           },
@@ -15053,31 +14735,6 @@
           {
             "const": "upstream",
             "description": "Sent to the profile's upstream group like any other name.",
-            "type": "string"
-          }
-        ]
-      },
-      "ProblemCode": {
-        "description": "Why a listener doesn't fit an edge.",
-        "oneOf": [
-          {
-            "const": "bind_not_permitted",
-            "description": "The edge's `allowed_binds` doesn't permit the listener's `bind`: the edge refuses it.",
-            "type": "string"
-          },
-          {
-            "const": "interface_missing",
-            "description": "An interface the listener names isn't on the edge: the listener accepts nothing from it.",
-            "type": "string"
-          },
-          {
-            "const": "address_missing",
-            "description": "The listener binds a specific address the edge doesn't hold: it can't bind.",
-            "type": "string"
-          },
-          {
-            "const": "bind_conflict",
-            "description": "Another listener on the edge already binds the same port on an overlapping address: the\nsame one in any spelling, or either is a wildcard that covers the other (`::` covers every\naddress, `0.0.0.0` every IPv4 one). Saving this one is refused. Only in a draft's check\n(`POST /listener-checks`).",
             "type": "string"
           }
         ]
@@ -19023,6 +18680,9 @@
           "edge_dns": {
             "$ref": "#/components/schemas/EdgeDnsSettings",
             "default": {
+              "doh_port": 9853,
+              "dot_port": 853,
+              "name": "dns.home.arpa",
               "port": 5335
             }
           },
@@ -19448,6 +19108,51 @@
           "edge_dns": {
             "description": "DNS on every edge.",
             "properties": {
+              "doh_port": {
+                "anyOf": [
+                  {
+                    "default": 9853,
+                    "description": "The port every edge answers DNS over HTTPS and temporary allow requests on.",
+                    "format": "uint16",
+                    "maximum": 65535,
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "The port every edge answers DNS over HTTPS and temporary allow requests on."
+              },
+              "dot_port": {
+                "anyOf": [
+                  {
+                    "default": 853,
+                    "description": "The port every edge answers DNS over TLS on.",
+                    "format": "uint16",
+                    "maximum": 65535,
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "The port every edge answers DNS over TLS on."
+              },
+              "name": {
+                "anyOf": [
+                  {
+                    "default": "dns.home.arpa",
+                    "description": "The name devices use for encrypted DNS (DoT and DoH), the same on every edge: each answers\nit with its own address on the client's network. It must be under `lanca.zones`. Unless\nset, it is `dns.` and the first of `lanca.zones`. Empty turns DoT and DoH off, and with\nthem the browser extension's temporary allows.",
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "The name devices use for encrypted DNS (DoT and DoH), the same on every edge: each answers\nit with its own address on the client's network. It must be under `lanca.zones`. Unless\nset, it is `dns.` and the first of `lanca.zones`. Empty turns DoT and DoH off, and with\nthem the browser extension's temporary allows."
+              },
               "port": {
                 "anyOf": [
                   {
@@ -23351,7 +23056,6 @@
                 "edge_update_failed",
                 "edge_activation_failed",
                 "recovery_unavailable",
-                "edge_listener_rejected",
                 "edge_listener_failed",
                 "edge_upstream_down",
                 "edge_spool_evicting",
@@ -31095,379 +30799,6 @@
         ]
       }
     },
-    "/api/ui/v1/listener-checks": {
-      "post": {
-        "operationId": "checkListener",
-        "parameters": [
-          {
-            "$ref": "#/components/parameters/UiMutationHeader"
-          },
-          {
-            "$ref": "#/components/parameters/DatasetHeader"
-          }
-        ],
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/ListenerDef"
-              }
-            }
-          },
-          "required": true
-        },
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ListenerValidation"
-                }
-              }
-            },
-            "description": "Success"
-          },
-          "401": {
-            "$ref": "#/components/responses/Unauthenticated"
-          },
-          "409": {
-            "$ref": "#/components/responses/DatasetReplaced"
-          },
-          "503": {
-            "$ref": "#/components/responses/Starting"
-          },
-          "default": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            },
-            "description": "Error"
-          }
-        },
-        "security": [
-          {
-            "session": [],
-            "ui": []
-          },
-          {
-            "sessionPlain": [],
-            "ui": []
-          }
-        ],
-        "summary": "Check a listener draft against the interfaces and binds each of its edges reports",
-        "tags": [
-          "listeners"
-        ]
-      }
-    },
-    "/api/ui/v1/listeners": {
-      "get": {
-        "operationId": "listListeners",
-        "parameters": [
-          {
-            "description": "The `next_cursor` of the previous page.",
-            "in": "query",
-            "name": "cursor",
-            "required": false,
-            "schema": {
-              "minLength": 1,
-              "type": "string"
-            }
-          },
-          {
-            "description": "Items per page (default 100, 1 to 500; else 400).",
-            "in": "query",
-            "name": "limit",
-            "required": false,
-            "schema": {
-              "maximum": 500,
-              "minimum": 1,
-              "type": "integer"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ListenerDefPage"
-                }
-              }
-            },
-            "description": "Success"
-          },
-          "401": {
-            "$ref": "#/components/responses/Unauthenticated"
-          },
-          "default": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            },
-            "description": "Error"
-          }
-        },
-        "summary": "List listeners",
-        "tags": [
-          "listeners"
-        ]
-      },
-      "post": {
-        "operationId": "createListeners",
-        "parameters": [
-          {
-            "$ref": "#/components/parameters/UiMutationHeader"
-          },
-          {
-            "$ref": "#/components/parameters/DatasetHeader"
-          }
-        ],
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/ListenerDef"
-              }
-            }
-          },
-          "required": true
-        },
-        "responses": {
-          "201": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Outcome"
-                }
-              }
-            },
-            "description": "Success"
-          },
-          "401": {
-            "$ref": "#/components/responses/Unauthenticated"
-          },
-          "409": {
-            "$ref": "#/components/responses/DatasetReplaced"
-          },
-          "503": {
-            "$ref": "#/components/responses/Starting"
-          },
-          "default": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            },
-            "description": "Error"
-          }
-        },
-        "security": [
-          {
-            "session": [],
-            "ui": []
-          },
-          {
-            "sessionPlain": [],
-            "ui": []
-          }
-        ],
-        "summary": "Create one of the listeners",
-        "tags": [
-          "listeners"
-        ]
-      }
-    },
-    "/api/ui/v1/listeners/{id}": {
-      "delete": {
-        "operationId": "deleteListeners",
-        "parameters": [
-          {
-            "in": "path",
-            "name": "id",
-            "required": true,
-            "schema": {
-              "type": "string"
-            }
-          },
-          {
-            "$ref": "#/components/parameters/UiMutationHeader"
-          },
-          {
-            "$ref": "#/components/parameters/DatasetHeader"
-          }
-        ],
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Outcome"
-                }
-              }
-            },
-            "description": "Success"
-          },
-          "401": {
-            "$ref": "#/components/responses/Unauthenticated"
-          },
-          "409": {
-            "$ref": "#/components/responses/DatasetReplaced"
-          },
-          "503": {
-            "$ref": "#/components/responses/Starting"
-          },
-          "default": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            },
-            "description": "Error"
-          }
-        },
-        "security": [
-          {
-            "session": [],
-            "ui": []
-          },
-          {
-            "sessionPlain": [],
-            "ui": []
-          }
-        ],
-        "summary": "Delete one of the listeners",
-        "tags": [
-          "listeners"
-        ]
-      },
-      "get": {
-        "operationId": "getListeners",
-        "parameters": [
-          {
-            "in": "path",
-            "name": "id",
-            "required": true,
-            "schema": {
-              "type": "string"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ListenerDef"
-                }
-              }
-            },
-            "description": "Success"
-          },
-          "401": {
-            "$ref": "#/components/responses/Unauthenticated"
-          },
-          "default": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            },
-            "description": "Error"
-          }
-        },
-        "summary": "Get one of the listeners",
-        "tags": [
-          "listeners"
-        ]
-      },
-      "put": {
-        "operationId": "putListeners",
-        "parameters": [
-          {
-            "in": "path",
-            "name": "id",
-            "required": true,
-            "schema": {
-              "type": "string"
-            }
-          },
-          {
-            "$ref": "#/components/parameters/UiMutationHeader"
-          },
-          {
-            "$ref": "#/components/parameters/DatasetHeader"
-          }
-        ],
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/ListenerDef"
-              }
-            }
-          },
-          "required": true
-        },
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Outcome"
-                }
-              }
-            },
-            "description": "Success"
-          },
-          "401": {
-            "$ref": "#/components/responses/Unauthenticated"
-          },
-          "409": {
-            "$ref": "#/components/responses/DatasetReplaced"
-          },
-          "503": {
-            "$ref": "#/components/responses/Starting"
-          },
-          "default": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            },
-            "description": "Error"
-          }
-        },
-        "security": [
-          {
-            "session": [],
-            "ui": []
-          },
-          {
-            "sessionPlain": [],
-            "ui": []
-          }
-        ],
-        "summary": "Replace one of the listeners",
-        "tags": [
-          "listeners"
-        ]
-      }
-    },
     "/api/ui/v1/logs": {
       "get": {
         "operationId": "searchLogs",
@@ -33837,7 +33168,6 @@
             "schema": {
               "enum": [
                 "edge",
-                "listener",
                 "profile",
                 "upstream",
                 "upstream_group",

@@ -18,12 +18,12 @@
 //! the release offer and the requests.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::net::SocketAddr;
 
 use picket_api::EdgeConfig;
 use picket_api::edge_config::{
-    DNS_LISTENER, EdgeInfo, InstallNow, Listener, ListenerProto, LookupProviderConfig, LookupTiming,
-    Manifest, MemoryConfig, ReleaseOffer, RevokedAllows, Upstream, UpstreamGroup,
+    DNS_LISTENER, DOH_LISTENER, DOT_LISTENER, EdgeInfo, InstallNow, Listener, ListenerProto,
+    LookupProviderConfig, LookupTiming, Manifest, MemoryConfig, ReleaseOffer, RevokedAllows, Upstream,
+    UpstreamGroup,
 };
 use serde::{Deserialize, Serialize};
 
@@ -429,37 +429,7 @@ pub fn render(model: &Model, edge_id: &str, state: &EdgeState) -> Result<Rendere
         ..EdgeConfig::default()
     };
 
-    // Plain DNS first: redirects go to the first plain listener that fits a network.
-    cfg.listeners.push(Listener {
-        id: DNS_LISTENER.into(),
-        proto: ListenerProto::Dns,
-        bind: format!("[::]:{}", model.settings.edge_dns.port),
-        ..Listener::default()
-    });
-    // Listeners assigned to this edge, by id.
-    for l in model
-        .listeners
-        .values()
-        .filter(|l| l.edges.iter().any(|e| e == edge_id))
-    {
-        let mut ips = l.ips.clone();
-        if ips.is_empty()
-            && let Ok(sa) = l.bind.parse::<SocketAddr>()
-            && !picket_api::is_unspecified(sa.ip())
-        {
-            ips.push(sa.ip()); // filled from a specific bind (api.md §4)
-        }
-        cfg.listeners.push(Listener {
-            id: l.id.clone(),
-            proto: l.proto,
-            bind: l.bind.clone(),
-            interfaces: l.interfaces.clone(),
-            tls: l.tls.clone(),
-            api: l.api,
-            ips,
-            limits: l.limits.clone(),
-        });
-    }
+    cfg.listeners = listeners(&settings.edge_dns);
 
     // Profiles: the edge's fields only (trial bundles and alert settings stay on core).
     let groups = edge_groups(model);
@@ -692,6 +662,39 @@ pub fn keep(
         held.api_key_revision = revision;
     }
     finish(edge, config, targets, state)
+}
+
+/// What every edge listens on: plain DNS, and DoT and DoH while the edges have a name.
+pub fn listeners(dns: &crate::settings::EdgeDnsSettings) -> Vec<Listener> {
+    let listener = |id: &str, proto, port: u16, name: Option<String>| Listener {
+        id: id.into(),
+        proto,
+        bind: format!("[::]:{port}"),
+        name,
+    };
+    let mut out = vec![listener(DNS_LISTENER, ListenerProto::Dns, dns.port, None)];
+    if let name @ Some(_) = dns.tls_name() {
+        out.push(listener(
+            DOT_LISTENER,
+            ListenerProto::Dot,
+            dns.dot_port,
+            name.clone(),
+        ));
+        out.push(listener(DOH_LISTENER, ListenerProto::Doh, dns.doh_port, name));
+    }
+    out
+}
+
+/// Whether the edge answers `name` itself: it is the name of one of its `listeners`, or a direct
+/// child of one (a profile id under it).
+pub fn is_edge_name(listeners: &[Listener], name: picket_wire::NameRef<'_>) -> bool {
+    listeners
+        .iter()
+        .filter_map(|l| picket_wire::WireName::from_text(l.name.as_deref()?).ok())
+        .any(|own| {
+            let own = own.as_name();
+            name == own || name.parent().is_some_and(|p| p == own)
+        })
 }
 
 /// The revision of the secret holding `c`'s API key, when its value can be read now.
@@ -947,7 +950,7 @@ mod tests {
     use super::*;
     use crate::config::model::*;
     use crate::config::system;
-    use picket_api::edge_config::{ListenerProto, LookupAttachment};
+    use picket_api::edge_config::LookupAttachment;
 
     fn model() -> Model {
         let mut m = Model::default();
@@ -1137,45 +1140,6 @@ mod tests {
                 id: "e-02".into(),
                 name: "attic".into(),
                 key: "SHA256:y".into(),
-                ..Default::default()
-            },
-        );
-        m.listeners.insert(
-            "lan-dns".into(),
-            ListenerDef {
-                id: "lan-dns".into(),
-                name: "dns".into(),
-                proto: ListenerProto::Dns,
-                bind: "[::]:5335".into(),
-                interfaces: vec!["br0".into()],
-                edges: vec!["e-01".into()],
-                ..Default::default()
-            },
-        );
-        m.listeners.insert(
-            "lan-doh".into(),
-            ListenerDef {
-                id: "lan-doh".into(),
-                name: "doh".into(),
-                proto: ListenerProto::Doh,
-                bind: "192.168.1.1:9853".into(),
-                tls: Some(picket_api::edge_config::ListenerTls {
-                    managed: Some("dns.home.arpa".into()),
-                    ..Default::default()
-                }),
-                api: true,
-                edges: vec!["e-01".into()],
-                ..Default::default()
-            },
-        );
-        m.listeners.insert(
-            "other".into(),
-            ListenerDef {
-                id: "other".into(),
-                name: "o".into(),
-                proto: ListenerProto::Dns,
-                bind: "10.0.0.1:53".into(),
-                edges: vec!["e-02".into()],
                 ..Default::default()
             },
         );
@@ -1598,25 +1562,39 @@ mod tests {
         assert_eq!(c.edge.id, "e-01");
         // The LAN CA's current root, for the edge's managed certificates (core.md §11).
         assert_eq!(c.lanca_root, state().lanca_root);
+        let listeners = |m: &Model| -> Vec<(String, String, Option<String>)> {
+            let c = render(m, "e-01", &state()).unwrap().config;
+            c.listeners
+                .iter()
+                .map(|l| (l.id.clone(), l.bind.clone(), l.name.clone()))
+                .collect()
+        };
+        let l = |id: &str, bind: &str, name: Option<&str>| (id.into(), bind.into(), name.map(Into::into));
         assert_eq!(
-            c.listeners.iter().map(|l| l.id.as_str()).collect::<Vec<_>>(),
-            vec!["dns", "lan-dns", "lan-doh"]
+            listeners(&model()),
+            [
+                l("dns", "[::]:5335", None),
+                l("dot", "[::]:853", Some("dns.home.arpa")),
+                l("doh", "[::]:9853", Some("dns.home.arpa")),
+            ]
         );
-        // ips filled from a specific bind only.
-        assert_eq!(
-            c.listeners[2].ips,
-            vec!["192.168.1.1".parse::<std::net::IpAddr>().unwrap()]
-        );
-        assert!(c.listeners[1].ips.is_empty());
-        // Every edge's own plain DNS, first: at the port set for all of them.
-        let dns = &c.listeners[0];
-        assert_eq!((dns.proto, dns.bind.as_str()), (ListenerProto::Dns, "[::]:5335"));
         let mut m = model();
-        m.settings.edge_dns.port = 5400;
+        m.settings.edge_dns = crate::settings::EdgeDnsSettings {
+            name: "Resolver.home.arpa.".into(),
+            port: 5400,
+            dot_port: 8853,
+            doh_port: 8443,
+        };
         assert_eq!(
-            render(&m, "e-01", &state()).unwrap().config.listeners[0].bind,
-            "[::]:5400"
+            listeners(&m),
+            [
+                l("dns", "[::]:5400", None),
+                l("dot", "[::]:8853", Some("resolver.home.arpa")),
+                l("doh", "[::]:8443", Some("resolver.home.arpa")),
+            ]
         );
+        m.settings.edge_dns.name.clear();
+        assert_eq!(listeners(&m), [l("dns", "[::]:5400", None)]);
         // Bundles: allow, block, scope; never trial, warn or unreferenced ones.
         let b: Vec<&str> = r.manifest.bundles.keys().map(String::as_str).collect();
         assert_eq!(b, vec!["adult", "allow-common", "block-common", "lookup-exclude"]);
@@ -1658,11 +1636,14 @@ mod tests {
                 .contains("am_rt")
         );
         assert!(r.missing_heads.is_empty() && r.missing_secrets.is_empty());
-        // The other edge: its own listener; no release (no arch).
+        // The other edge: no release (no arch).
         let mut s2 = state();
         s2.running = EdgeRunning::default();
         let r2 = render(&model(), "e-02", &s2).unwrap();
-        assert_eq!(r2.config.listeners.len(), 2);
+        assert_eq!(
+            r2.config.listeners, r.config.listeners,
+            "every edge listens alike"
+        );
         assert!(r2.manifest.release.is_none());
         assert!(render(&model(), "nope", &s2).is_err());
     }

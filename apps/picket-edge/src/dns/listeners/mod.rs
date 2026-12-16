@@ -1,23 +1,21 @@
-//! Listeners (edge.md §5, §16; edge-unifi.md §3): the sockets the active config names, filtered by
-//! `allowed_binds`, rebound at each activation while keeping the sockets of listeners whose bind
-//! address and protocol didn't change.
+//! Listeners: the sockets the active config names, rebound at each activation while keeping the
+//! sockets of listeners whose bind address and protocol didn't change.
 //!
-//! - `dns`: UDP (one `SO_REUSEPORT` socket per worker, `IP_PKTINFO` / `IPV6_RECVPKTINFO` so
-//!   `interfaces` is exact and replies leave from the address the query arrived at) plus TCP
+//! - `dns`: UDP (one `SO_REUSEPORT` socket per worker, `IP_PKTINFO` / `IPV6_RECVPKTINFO` so the
+//!   client's link is known and replies leave from the address the query arrived at) plus TCP
 //!   (RFC 7766 pipelining). `dot`: TCP + TLS, with the SNI profile prefix. `doh`: TCP + TLS,
 //!   hyper with h2 and http/1.1. TLS is 1.3 only; a client offering no TLS 1.3 is refused and
 //!   logged as a `tls_version_refused` event, at most once an hour per listener and client
 //!   ([`handshake`]).
-//! - A listener `allowed_binds` doesn't allow isn't opened and logs a `listener_rejected` event; a
-//!   bind that fails holds `listener_failed` (key: the listener) and is retried. Ports in use are
-//!   reported this way at start (edge-unifi.md §3).
+//! - A bind that fails holds `listener_failed` (key: the listener) and is retried: ports in use
+//!   are reported this way at start.
 //! - **Not an open resolver:** a wildcard listener takes queries from anywhere UniFi's firewall
 //!   lets through. A source on no network of the assignment is refused ([`super::assigned`]).
 //! - The first bind starts the watchdog's internal test query. An update waits for every
 //!   previously working listener before publishing `ready_version`. The query is a loopback
 //!   datagram to the first `dns` listener's UDP socket ([`ListenerManager::self_test_target`]),
-//!   which its receive loop recognises by its source ([`ListenerManager::is_self_test`]) and lets
-//!   through whatever `interfaces` lists. Every receive and accept loop also stamps a liveness
+//!   which its receive loop recognises by its source ([`ListenerManager::is_self_test`]). Every
+//!   receive and accept loop also stamps a liveness
 //!   mark ([`Live`]) five times per `listener_stale`; a mark older than that (a stalled or ended
 //!   loop) fails the test too. An accept loop whose last accept failed for want of descriptors
 //!   or kernel memory ([`out_of_resources`]) doesn't stamp, so lasting exhaustion, the state a
@@ -40,22 +38,18 @@ use arc_swap::ArcSwap;
 use serde::Serialize;
 use tokio::sync::{Notify, watch};
 
-use picket_api::edge_config::{DNS_LISTENER, ListenerProto};
-use picket_api::logs::event_kind;
+use picket_api::edge_config::ListenerProto;
 use picket_api::session::condition_kind;
 
 use super::certs::CertSlot;
 use super::runtime::ListenerSpec;
 use crate::edge::Edge;
-use crate::logs::fields;
 
 /// A listener's state for `status`.
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum ListenerState {
     Bound,
-    /// `allowed_binds` doesn't allow it.
-    Rejected,
     /// The bind failed (retried).
     Failed,
 }
@@ -70,11 +64,28 @@ pub struct ListenerStatus {
     pub state: ListenerState,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub interfaces: Vec<String>,
-    pub api: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tls: Option<serde_json::Value>,
+}
+
+/// What each listener allows its clients.
+#[derive(Clone, Copy, Debug)]
+pub struct Limits {
+    pub max_connections: usize,
+    /// A connection with nothing owed to it is closed after this long.
+    pub idle_timeout: Duration,
+    /// The largest reply sent over UDP.
+    pub udp_payload: u16,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            max_connections: 512,
+            idle_timeout: Duration::from_secs(10),
+            udp_payload: 1232,
+        }
+    }
 }
 
 /// What a listener's tasks read per query or connection: swapped in place when the config
@@ -212,9 +223,8 @@ pub struct ListenerManager {
     /// A redirect's target may be new (a listener bound, a config or assignment in force):
     /// [`crate::network_dns`] probes them now.
     pub probe: Notify,
-    rejected_logged: Mutex<HashSet<(String, String)>>,
     ready_marked: AtomicBool,
-    /// Every listener the config wants (and `allowed_binds` allows) is bound.
+    /// Every listener the config wants is bound.
     all_bound: AtomicBool,
     /// Per-source shares of the stream listeners' connections and DoH bodies.
     pub shares: Arc<share::SourceShares>,
@@ -254,7 +264,6 @@ impl ListenerManager {
             bound: tokio::sync::Mutex::new(HashMap::new()),
             wake: Notify::new(),
             probe: Notify::new(),
-            rejected_logged: Mutex::new(HashSet::new()),
             ready_marked: AtomicBool::new(false),
             all_bound: AtomicBool::new(false),
             shares: share::SourceShares::new(),
@@ -333,7 +342,7 @@ impl ListenerManager {
         self.status.load_full()
     }
 
-    /// The `listeners` firmware self-check (edge-unifi.md §1): every allowed listener is bound.
+    /// The `listeners` firmware self-check: every listener is bound.
     pub fn all_bound(&self) -> bool {
         self.all_bound.load(Relaxed)
     }
@@ -373,11 +382,6 @@ impl ListenerManager {
             .and_then(|s| s.local.clone())
             .unwrap_or_default()
     }
-}
-
-/// Whether `edge.json` lets listener `id` bind `text`. Plain DNS is every edge's own.
-fn allowed(binds: &[String], id: &str, text: &str) -> bool {
-    id == DNS_LISTENER || binds.iter().any(|b| b == "*" || b == text)
 }
 
 fn tls_status(slot: Option<&Arc<CertSlot>>) -> Option<serde_json::Value> {
@@ -457,7 +461,7 @@ fn bind(
                 tcp,
                 Arc::clone(&shared),
                 rx.clone(),
-                stream::Kind::Dot(cfg, slot),
+                stream::Kind::Dot(cfg),
                 live(),
             )?);
         }
@@ -524,19 +528,15 @@ pub async fn reconcile(edge: &Arc<Edge>, required_listeners: u64) -> bool {
         .unwrap_or_default();
     let lanca_root = active.config.as_ref().and_then(|c| c.lanca_root.clone());
     let slots = edge.dns.certs.sync(&desired, lanca_root.as_deref());
-    let binds = &edge.local.allowed_binds;
     let mut bound = mgr.bound.lock().await;
     let mut status = vec![];
     let mut want_ids: HashSet<Arc<str>> = HashSet::new();
 
     // Close what is gone or rebinds elsewhere first, so a moved listener can take its port.
     bound.retain(|id, b| {
-        desired.iter().any(|s| {
-            s.id == *id
-                && s.bind.is_some()
-                && allowed(binds, &s.id, &s.bind_text)
-                && b.spec.load().same_sockets(s)
-        })
+        desired
+            .iter()
+            .any(|s| s.id == *id && s.bind.is_some() && b.spec.load().same_sockets(s))
     });
     let mut retry = false;
     let mut rebound = false;
@@ -550,37 +550,8 @@ pub async fn reconcile(edge: &Arc<Edge>, required_listeners: u64) -> bool {
             local: None,
             state: ListenerState::Bound,
             error: None,
-            interfaces: spec.interfaces.clone(),
-            api: spec.api,
             tls: tls_status(slots.get(&spec.id)),
         };
-        if !allowed(binds, &spec.id, &spec.bind_text) {
-            st.state = ListenerState::Rejected;
-            let key = (spec.id.to_string(), spec.bind_text.clone());
-            let first = mgr
-                .rejected_logged
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .insert(key);
-            if first {
-                tracing::warn!(
-                    "listener {} ({}) isn't in allowed_binds: not opened",
-                    spec.id,
-                    spec.bind_text
-                );
-                edge.logs.event(
-                    event_kind::LISTENER_REJECTED,
-                    fields(&[
-                        ("listener", spec.id.to_string().into()),
-                        ("bind", spec.bind_text.clone().into()),
-                    ]),
-                );
-            }
-            edge.conditions
-                .clear(condition_kind::LISTENER_FAILED, Some(&spec.id));
-            status.push(st);
-            continue;
-        }
         let Some(addr) = spec.bind else {
             st.state = ListenerState::Failed;
             st.error = Some("bind isn't ip:port".into());
@@ -598,12 +569,9 @@ pub async fn reconcile(edge: &Arc<Edge>, required_listeners: u64) -> bool {
             status.push(st);
             continue;
         }
-        // Test edges share a host, so each has plain DNS at an address of its own.
+        // Test edges share a host, so each has addresses of its own.
         #[cfg(feature = "testkit")]
-        let addr = match edge.dns.tuning.dns_bind {
-            Some(at) if *spec.id == *DNS_LISTENER => at,
-            _ => addr,
-        };
+        let addr = edge.dns.tuning.binds.get(&*spec.id).copied().unwrap_or(addr);
         match bind(edge, spec, addr, slots.get(&spec.id).cloned()) {
             Ok(b) => {
                 st.local = Some(b.local.clone());
@@ -644,11 +612,7 @@ pub async fn reconcile(edge: &Arc<Edge>, required_listeners: u64) -> bool {
         .find_map(|s| bound.get(&s.id).and_then(|b| b.local.first().copied()));
     mgr.lives.store(Arc::new(lives));
     mgr.primary_udp.store(Arc::new(primary));
-    let all = !status.is_empty()
-        && status
-            .iter()
-            .all(|s| matches!(s.state, ListenerState::Bound | ListenerState::Rejected))
-        && n_bound > 0;
+    let all = !status.is_empty() && status.iter().all(|s| s.state == ListenerState::Bound) && n_bound > 0;
     mgr.all_bound.store(all, Relaxed);
     mgr.status.store(Arc::new(status));
     if rebound {

@@ -142,7 +142,7 @@ function renderFailure(follow: Follow | null | undefined, edge: string, status: 
 }
 
 /**
- * Each edge's state for the configuration (profiles, clients, listeners, settings). With a
+ * Each edge's state for the configuration (profiles, clients, settings). With a
  * `follow` an edge counts only once core names a configuration newer than the save: the old one
  * says nothing about this change. When the save's `effects` are known, an edge they name blocked
  * stays unconfirmed with the render failure until its status names a configuration rendered at

@@ -1111,7 +1111,7 @@ mod tests {
             }
             checked += usize::from(guarded);
         }
-        assert!(checked > 80, "{checked}");
+        assert!(checked > 70, "{checked}");
         // An operation's own codes for those statuses stay beside the guard's.
         let put = &d["paths"]["/api/ui/v1/settings"]["put"]["responses"]["409"]["description"];
         assert!(put.as_str().unwrap().contains("`settings_changed`"), "{put}");

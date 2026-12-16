@@ -20,7 +20,7 @@ include!(concat!(env!("OUT_DIR"), "/release_keys.rs"));
 
 /// Largest `edge.json` we read.
 const MAX_EDGE_JSON: u64 = 256 << 10;
-/// Most `allowed_binds` / `release_keys` entries.
+/// Most `release_keys` entries.
 const MAX_LIST: usize = 1024;
 
 /// `ssd_dir` in `edge.json`.
@@ -76,8 +76,6 @@ pub struct LocalConfig {
     pub core_url: Option<CoreUrl>,
     /// Pinned SPKI hash of picket-core (`SHA256:…`); `None` until setup confirms it.
     pub core_key: Option<String>,
-    /// `["*"]` (default) or exact `ip:port` strings.
-    pub allowed_binds: Vec<String>,
     pub ssd_dir: SsdSetting,
     pub updates_enabled: bool,
     /// Minisign public keys (base64 lines).
@@ -97,7 +95,6 @@ impl Default for LocalConfig {
         Self {
             core_url: None,
             core_key: None,
-            allowed_binds: vec!["*".into()],
             ssd_dir: SsdSetting::Auto,
             updates_enabled: true,
             release_keys: default_release_keys(),
@@ -105,13 +102,6 @@ impl Default for LocalConfig {
             unifi_webhook: None,
             gateway_origin: Default::default(),
         }
-    }
-}
-
-impl LocalConfig {
-    /// True when `allowed_binds` lets a listener bind `bind` (exact `ip:port` match, edge.md §2).
-    pub fn bind_allowed(&self, bind: &str) -> bool {
-        self.allowed_binds.iter().any(|b| b == "*" || b == bind)
     }
 }
 
@@ -201,7 +191,6 @@ pub fn valid_release_key(k: &str) -> bool {
 struct Raw {
     core_url: Option<String>,
     core_key: Option<String>,
-    allowed_binds: Option<Vec<String>>,
     ssd_dir: Option<PathBuf>,
     updates_enabled: Option<bool>,
     release_keys: Option<Vec<String>>,
@@ -236,20 +225,6 @@ pub fn parse(text: &[u8]) -> Result<LocalConfig> {
             // The pin names core's key, but nothing says where core is (edge.md §3 step 4).
             bail!("edge.json: core_key is set but core_url isn't");
         }
-    }
-    if let Some(b) = raw.allowed_binds {
-        if b.len() > MAX_LIST {
-            bail!("edge.json: allowed_binds has more than {MAX_LIST} entries");
-        }
-        for e in &b {
-            if e != "*" && e.parse::<SocketAddr>().is_err() {
-                bail!(
-                    "edge.json: allowed_binds entry {:?} is neither \"*\" nor ip:port",
-                    crate::diag::cap(e)
-                );
-            }
-        }
-        c.allowed_binds = b;
     }
     if raw.ssd_dir.as_deref() == Some(Path::new(SSD_NONE)) {
         c.ssd_dir = SsdSetting::Off;
@@ -508,13 +483,11 @@ mod tests {
     #[test]
     fn defaults_and_validation() {
         let c = parse(b"{}").unwrap();
-        assert_eq!(c.allowed_binds, vec!["*"]);
         assert!(c.updates_enabled);
         assert_eq!(c.release_keys, default_release_keys());
         for k in &c.release_keys {
             assert!(valid_release_key(k), "{:?}", c.release_keys);
         }
-        assert!(c.bind_allowed("127.0.0.1:5353"));
 
         let c = parse(br#"{"release_keys": ["RWQAAAAAAAAAAA5pMKK7EBOb2uv67gn1XqmH3z7rjtF8/4sRaQSD+CLV"]}"#)
             .unwrap();
@@ -524,16 +497,13 @@ mod tests {
         );
 
         let c = parse(
-            br#"{"allowed_binds": ["[::]:5335", "192.168.1.1:853"], "updates_enabled": false,
+            br#"{"updates_enabled": false,
               "ssd_dir": "/volume1/.picket", "data_dir": "/tmp/x", "future": 1}"#,
         )
         .unwrap();
-        assert!(c.bind_allowed("[::]:5335"));
-        assert!(!c.bind_allowed("0.0.0.0:53"));
         assert!(!c.updates_enabled);
         assert_eq!(c.data_dir.as_deref(), Some(Path::new("/tmp/x")));
 
-        assert!(parse(br#"{"allowed_binds": ["localhost:53"]}"#).is_err());
         assert!(parse(br#"{"core_key": "nope"}"#).is_err());
         let fp = picket_api::ids::fingerprint_spki(b"core");
         let e = parse(format!(r#"{{"core_key": "{fp}"}}"#).as_bytes()).unwrap_err();
@@ -551,11 +521,7 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let p = d.path().join("etc/edge.json");
         std::fs::create_dir_all(p.parent().unwrap()).unwrap();
-        std::fs::write(
-            &p,
-            br#"{"allowed_binds": ["127.0.0.1:5353"], "updates_enabled": false, "x-future": {"a": 1}}"#,
-        )
-        .unwrap();
+        std::fs::write(&p, br#"{"updates_enabled": false, "x-future": {"a": 1}}"#).unwrap();
         std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o640)).unwrap();
         let gid_before = std::fs::metadata(&p).unwrap().gid();
         let url = CoreUrl::parse("https://192.168.1.20:7443").unwrap();

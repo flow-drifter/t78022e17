@@ -132,7 +132,7 @@ shows up in the UI after this step without UI code.
   change to the queue: checks queued, joined, retried, waiting, ended, dropped, stamped) the DNSSEC
   queue;
   `lanca` (a root `rotated`, naming the `previous` root it replaced) the
-  settings and the identity; `lanca_served` (what a managed listener serves may have changed,
+  settings and the identity; `lanca_served` (what an edge's DoT or DoH serves may have changed,
   sessions starting and ending included) the settings. An instance recovery sends no event: it
   restarts core, and a page that finds another `dataset` in core's identity when its socket opens
   again reads everything (as a reconnect or `lagged` does), drops closed editors' cached files,
@@ -153,11 +153,11 @@ shows up in the UI after this step without UI code.
   list and Retry read every loaded page again; after an instance recovery the list starts empty
   (`usePagedList`, `withNewest` in `api/queries/paged.ts`).
 - The LAN CA page shows the current root (fingerprint, zones, when it was made, DER and PEM),
-  **Edge certificates** (each assigned listener with a LAN CA certificate and what it serves now:
+  **Edge certificates** (what each edge's DoT and DoH serve now:
   the current root, another root, no certificate yet, or its edge offline; `lanca.listeners`,
   read again on `lanca_served`) and the zones, editable: a change is a new root, confirmed after
   a warning (trusted again on every device; edges re-issue their certificates by themselves; core
-  drops the old root at once and waits for no edge, #160; the confirmation lists the listeners
+  drops the old root at once and waits for no edge, #160; the confirmation lists those
   that are offline or not on the current root, and offers the change all the same), sent
   as `{lanca: {zones, rotate_from}}`, `rotate_from` the root the draft was edited against (core
   c58ba80 rotates only with it). A dirty draft whose root another change replaced says so (naming
@@ -256,7 +256,7 @@ LAN CA view in core c58ba80's shape), and the wave-5 answers in `src/test/fixtur
 feeds, a block and a trial bundle, a profile, clients, a disabled feed provider, a lookup provider
 and a block by it, records posted through the edge API by two fake edges, devices keyed by a
 former client's name and by the name of an entry without MACs, a session acknowledging a revoke
-and reporting its listener's root, a LAN CA rotation with core's refusals, every kind of `limit`
+and reporting its certificate's root, a LAN CA rotation with core's refusals, every kind of `limit`
 and the backtest's `days` and `k` out of range, a second core whose clock isn't synchronised,
 and the UI events core sent meanwhile, among them a burst of alerts raised and bulk-deleted whose
 `alert` events list only some). The lookup modules, the lookup provider (which names the quad9

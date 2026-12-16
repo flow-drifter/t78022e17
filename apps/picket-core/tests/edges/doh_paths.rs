@@ -1,47 +1,8 @@
-//! Listener binds and paths an edge doesn't allow (core.md §4): flagged binds, and DoH paths stored
-//! before the path rule shown as config issues.
+//! DoH paths an edge doesn't allow, stored before the path rule, are shown as config issues.
 
 use crate::common;
 use common::bundles::{get, put_entity};
-use common::edge::FakeEdge;
-use serde_json::{Value, json};
-
-#[tokio::test(flavor = "multi_thread")]
-async fn binds_an_edge_does_not_allow_are_flagged() {
-    let c = common::start_core(Some(json!({"web": {"tls": "off"}}))).await;
-    let edge = FakeEdge::registered(&c, "e1").await;
-    put_entity(
-        &c,
-        "listeners",
-        "lan-dot",
-        json!({"id": "lan-dot", "name": "lan-dot", "proto": "dot", "bind": "192.168.1.1:853", "tls": {"managed": "dns.home.arpa"}, "edges": [edge.id]}),
-    )
-    .await;
-    let flagged = |v: &Value| {
-        v["items"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|i| i["code"] == json!("bind_not_allowed") && i["id"] == json!("lan-dot"))
-    };
-    let (_, v) = get(&c, "/config/issues").await;
-    assert!(!flagged(&v), "no hello yet: nothing reported");
-    let (mut ws, _) = edge
-        .session(json!({"edge_version": picket_api::VERSION, "arch": "x86_64", "os": "unifi", "kernel": "6",
-                        "firmware": null, "mem_total": 1, "mem_available": 1,
-                        "allowed_binds": ["192.168.1.1:53"], "updates_enabled": true, "boot": "b1", "starts": 1,
-                        "conditions": [], "applied": {}, "have": {}}))
-        .await;
-    assert!(
-        common::edge::eventually(|| async {
-            let (_, v) = get(&c, "/config/issues").await;
-            flagged(&v)
-        })
-        .await,
-        "a bind the edge's allowed_binds doesn't hold is flagged"
-    );
-    let _ = common::edge::closed(&mut ws).await;
-}
+use serde_json::json;
 
 /// edge.md §6: a DoH path an older release stored that today's rule refuses (a query, a dot
 /// segment) is listed in the config issues, by upstream id with the rule, so the owner sees it

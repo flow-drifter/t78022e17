@@ -154,7 +154,7 @@ export function NetworkPolicyEditor({ view, name }: { view: PolicyRow; name: str
       : "Picket does not redirect this network’s port 53: that needs a DNS profile in force. UniFi answers it once any earlier redirect listed below is gone."}</p>
     {(redirect || saved.ipv6 === "redirect") && <PolicyField<NonNullable<NetworkPolicy["ipv6"]>> label="IPv6 DNS" disabled={disabled} value={ipv6}
       options={["reject", "redirect"]} change={(v) => set({ ...policy, ipv6: v })}
-      help="Reject blocks IPv6 port 53 on the edge. Redirect requires a reachable IPv6 listener and a matching rule." />}
+      help="Reject blocks IPv6 port 53 on the edge. Redirect needs the edge reachable over IPv6 and a matching rule." />}
     <PolicyField<NonNullable<NetworkPolicy["destination"]>> label="Destination access" disabled={disabled} value={destination}
       options={["off", "monitor", "enforce"]} change={(v) => set({ ...policy, destination: v })}
       help="Monitor counts misses. Enforce opens destinations temporarily after eligible DNS answers where a UniFi block is verified." />

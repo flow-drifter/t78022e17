@@ -103,7 +103,7 @@ export function QueryPreview({ device = "", edge = "", address = "", profile, pr
   const field = (key: "device" | "address" | "name" | "qtype" | "head", text: string, help?: string) => <Field {...form.field(key)} label={text} help={help}>{(control) => <Input {...control} value={v[key]} onChange={(e) => { form.set(key, e.target.value); setResult(); }} />}</Field>;
   const controls = <>
     <Button type="button" variant="outline" className={compact ? undefined : "mt-2"} onClick={() => { setResult(); setOpen(true); }}>Preview a query</Button>
-    <DetailSheet open={open} onClose={() => setOpen(false)} title="Preview a query" description={profile ? `Through profile ${profile}'s listener endpoint, where the device's assignment permits it.` : "Using the profile chosen for a plain request from the device."}>
+    <DetailSheet open={open} onClose={() => setOpen(false)} title="Preview a query" description={profile ? `Through profile ${profile}'s own DoH or DoT address, where the device's assignment permits it.` : "Using the profile chosen for a plain request from the device."}>
       <FormShell form={form} purpose="preview" label="Preview a query" labels={{ edge: "Edge", device: "Device", name: "Name", qtype: "Query type", head: "Bundle version", sample: "Sample answer" }} saveLabel="Preview query" savingLabel="Evaluating…">
         <FieldGrid>
           <Field {...form.field("edge")} label="Edge">

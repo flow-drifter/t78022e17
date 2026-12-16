@@ -227,7 +227,7 @@ const ALLOWED_NAMES = [
 
 function edge(template: EdgeView, id: string, name: string, online: boolean, lastSeen: number, over: Partial<EdgeView> = {}): DemoEdge {
   return {
-    def: { ...template, id, name, listeners: ["doh-lan"], ...over, status: { conditions: [], edge: id, last_seen: iso(lastSeen), online } } as EdgeView,
+    def: { ...template, id, name, ...over, status: { conditions: [], edge: id, last_seen: iso(lastSeen), online } } as EdgeView,
     online,
     lastSeen,
   };
@@ -411,8 +411,7 @@ export function seed(fixtures: Fixtures, now = Date.now(), consoleIcon?: string)
       edge: edgeId,
       boot: "b-demo",
       seq: i,
-      listener: "doh-lan",
-      proto: edgeId === "e-office" ? "udp" : "doh",
+      ...(edgeId === "e-office" ? { listener: "dns", proto: "udp" } : { listener: "doh", proto: "doh" }),
       source_addr: dev.addresses[0],
       device: dev.key,
       ctag: prof && "picket_" + prof.replaceAll("-", "_"),

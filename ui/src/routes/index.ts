@@ -13,7 +13,6 @@ import * as bundles from "./bundles";
 import * as safetyChecks from "./safety-checks";
 import * as lookupProviders from "./lookup-providers";
 import * as edges from "./edges";
-import * as listeners from "./listeners";
 import * as upstreams from "./upstreams";
 import * as trustStores from "./trust-stores";
 import * as networks from "./networks";
@@ -37,7 +36,6 @@ export const routes = [
   ...safetyChecks.routes,
   ...lookupProviders.routes,
   ...edges.routes,
-  ...listeners.routes,
   ...upstreams.routes,
   ...trustStores.routes,
   ...networks.routes,
@@ -59,7 +57,6 @@ export const navEntries: NavEntry[] = [
   ...bundles.nav,
   ...safetyChecks.nav,
   ...lookupProviders.nav,
-  ...listeners.nav,
   ...upstreams.nav,
   ...trustStores.nav,
   ...networks.nav,

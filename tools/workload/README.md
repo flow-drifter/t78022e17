@@ -72,7 +72,8 @@ test controller (`picket-test-edge controller`) and gives its network the defaul
 - three manual feeds: `bench-hot`, an adblock list in the hot tier; `bench-cold`, a plain list in
   the cold tier; and `bench-allow`, an adblock allow list;
 - a block bundle and an allow bundle over them, attached to the default profile;
-- plain DNS on a 127.0.0.1 port of its own for each edge (`PICKET_TEST_DNS`).
+- plain DNS, DoT and DoH on 127.0.0.1 ports of its own for each edge (`PICKET_TEST_DNS`,
+  `PICKET_TEST_DOT`, `PICKET_TEST_DOH`).
 
 The phases (`src/scenario.rs`):
 
@@ -85,9 +86,8 @@ The phases (`src/scenario.rs`):
    new policy (`import.effective_s`).
 2. **warmup** (not reported), then **steady**: an open-loop query mix at the profile's rate from
    `clients` loopback sources (127.0.0.2, …).
-3. **tls** (`tls` profile): DoT and DoH listeners are added to the edge with `tls: {"managed":
-   "dns.home.arpa"}`. The edge asks core's LAN CA to sign its certificate and opens them. Then
-   the UDP load runs beside `tls_clients` DoT and as many DoH clients, each from its own
+3. **tls** (`tls` profile): the edge's DoT and DoH have had a certificate from core's LAN CA for
+   `dns.home.arpa` since it started. The UDP load runs beside `tls_clients` DoT and as many DoH clients, each from its own
    loopback address (127.0.1.x). Each transport carries `tls_rate_qps` queries a second, one at
    a time per connection, and every connection reconnects after `tls_reconnect_every` queries,
    so handshakes and admission are part of the mix. Figures: `tls.{dot,doh}.*` with

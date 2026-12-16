@@ -1,5 +1,5 @@
-//! LAN CA certificate requests (core.md §11; security.md §2): a CSR signed only for an assigned
-//! managed listener, bound to the registration it was pinned to across key changes, deletions and
+//! LAN CA certificate requests: a CSR signed only for an edge's
+//! DoT or DoH listener, bound to the registration it was pinned to across key changes, deletions and
 //! re-creations, within its allowance, and asked to retry when its registration or release can't be
 //! decided in time.
 
@@ -7,27 +7,10 @@ use super::*;
 use common::hold_writer;
 
 #[tokio::test(flavor = "multi_thread")]
-async fn csr_signs_only_assigned_managed_listeners_with_names_from_core() {
+async fn csr_signs_only_the_edges_tls_listeners_with_names_from_core() {
     let c = common::start_core(plain()).await;
     let a = FakeEdge::registered(&c, "edge-a").await;
     let b = FakeEdge::registered(&c, "edge-b").await;
-    for (id, edge, managed) in [
-        ("lan-dot", &a.id, true),
-        ("plain-dns", &a.id, false),
-        ("b-dot", &b.id, true),
-    ] {
-        let mut body = json!({"id": id, "name": id, "proto": if managed { "dot" } else { "dns" },
-            "bind": if id == "b-dot" { "192.168.1.2:853" } else if managed { "192.168.1.1:853" } else { "192.168.1.1:5336" },
-            "edges": [edge]});
-        if managed {
-            body["tls"] = json!({"managed": if id == "b-dot" { "b.home.arpa" } else { "dns.home.arpa" }});
-        }
-        c.state
-            .config
-            .apply(EntityKind::Listener, Op::Create(body), Actor::cli(), None)
-            .await
-            .unwrap();
-    }
     let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
     let csr = rcgen::CertificateParams::new(vec!["evil.example.com".to_string()])
         .unwrap()
@@ -41,7 +24,7 @@ async fn csr_signs_only_assigned_managed_listeners_with_names_from_core() {
             .json(&json!({"csr_pem": pem, "listener": listener}))
             .send()
     };
-    let r = post(&a, "lan-dot", &csr).await.unwrap();
+    let r = post(&a, "dot", &csr).await.unwrap();
     assert_eq!(r.status(), 200);
     let v: Value = r.json().await.unwrap();
     let pem = v["cert_pem"].as_str().unwrap();
@@ -61,49 +44,52 @@ async fn csr_signs_only_assigned_managed_listeners_with_names_from_core() {
         joined.contains("dns.home.arpa") && joined.contains("*.dns.home.arpa"),
         "{joined}"
     );
-    assert!(
-        joined.contains("192.168.1.1") || joined.contains("[192, 168, 1, 1]"),
-        "{joined}"
-    );
-    assert!(
-        !joined.contains("evil"),
-        "names come from the listener, never the CSR"
-    );
+    assert!(!joined.contains("IPAddress"), "{joined}");
+    assert!(!joined.contains("evil"), "names come from core, never the CSR");
     assert!(v["chain_pem"].as_str().unwrap().contains("BEGIN CERTIFICATE"));
     assert!(v["not_after"].as_str().is_some());
 
-    // Another edge's listener, an unmanaged one, an unknown one: 403.
-    assert_eq!(post(&a, "b-dot", &csr).await.unwrap().status(), 403);
-    assert_eq!(post(&b, "lan-dot", &csr).await.unwrap().status(), 403);
-    assert_eq!(post(&a, "plain-dns", &csr).await.unwrap().status(), 403);
-    assert_eq!(post(&a, "nope", &csr).await.unwrap().status(), 403);
+    // DoH's, and another edge's: the same name, each with a key of its own.
+    assert_eq!(post(&a, "doh", &csr).await.unwrap().status(), 200);
+    assert_eq!(post(&b, "dot", &csr).await.unwrap().status(), 200);
+    // Plain DNS has no certificate, and there is no other listener: 403.
+    for id in ["dns", "nope"] {
+        assert_eq!(post(&a, id, &csr).await.unwrap().status(), 403, "{id}");
+    }
     // A CSR that doesn't parse or verify: 400.
-    assert_eq!(post(&a, "lan-dot", "garbage").await.unwrap().status(), 400);
-    // A leaf that would cover core's own address is refused.
-    c.state
-        .core_ips
-        .store(std::sync::Arc::new(vec!["192.168.1.1".parse().unwrap()]));
-    let r = post(&a, "lan-dot", &csr).await.unwrap();
-    assert_eq!(r.status(), 403);
-    let e: Value = r.json().await.unwrap();
-    assert_eq!(e["error"]["code"], "conflict");
-}
-
-/// A managed (LAN CA) listener `id` named `name` on `edge`.
-async fn managed_listener(c: &common::Core, id: &str, edge: &str, bind: &str, name: &str) {
+    assert_eq!(post(&a, "dot", "garbage").await.unwrap().status(), 400);
+    // A name that would cover core's own is refused, even when it was stored past the checks.
     c.state
         .config
-        .apply(
-            EntityKind::Listener,
-            Op::Create(
-                json!({"id": id, "name": id, "proto": "dot", "bind": bind, "edges": [edge],
-                              "tls": {"managed": name}}),
-            ),
-            Actor::cli(),
-            None,
+        .change_settings(
+            |tx| {
+                tx.execute(
+                    "INSERT INTO settings(key, value_json) VALUES ('web.names', '[\"ui.dns.home.arpa\"]')",
+                    [],
+                )?;
+                Ok(())
+            },
+            |()| true,
         )
         .await
         .unwrap();
+    let r = post(&a, "dot", &csr).await.unwrap();
+    assert_eq!(r.status(), 403);
+    let e: Value = r.json().await.unwrap();
+    assert_eq!(e["error"]["code"], "conflict");
+    // No name: DoT and DoH are off, so there is nothing to sign.
+    c.state
+        .config
+        .patch_settings(
+            json!({"web": {"names": null}, "edge_dns": {"name": ""}}),
+            Actor::cli(),
+        )
+        .await
+        .unwrap();
+    let r = post(&a, "dot", &csr).await.unwrap();
+    assert_eq!(r.status(), 403);
+    let e: Value = r.json().await.unwrap();
+    assert_eq!(e["error"]["code"], "forbidden");
 }
 
 /// A CSR's `POST /v1/csr` body for `listener` (a fresh key).
@@ -173,26 +159,8 @@ fn incarnation(c: &common::Core, edge: &str, key: &str) -> u64 {
         .expect("the edge is registered with the key")
 }
 
-/// Points managed listener `id` at `edge` again (deleting an edge drops it from its listeners).
-async fn assign_listener(c: &common::Core, id: &str, edge: &str, bind: &str, name: &str) {
-    c.state
-        .config
-        .apply(
-            EntityKind::Listener,
-            Op::Update(
-                id.to_string(),
-                json!({"id": id, "name": id, "proto": "dot", "bind": bind, "edges": [edge],
-                       "tls": {"managed": name}}),
-            ),
-            Actor::cli(),
-            None,
-        )
-        .await
-        .unwrap();
-}
-
-/// Deletes edge `id` and adds it again under the same id, name and key, `lan-dot` its listener
-/// again: the same credentials, a new registration.
+/// Deletes edge `id` and adds it again under the same id, name and key: the same credentials, a new
+/// registration.
 async fn re_create(c: &common::Core, id: &str, name: &str, key: &str) {
     let config = &c.state.config;
     config
@@ -214,12 +182,11 @@ async fn re_create(c: &common::Core, id: &str, name: &str, key: &str) {
         )
         .await
         .unwrap();
-    assign_listener(c, "lan-dot", id, "192.168.1.1:853", "dns.home.arpa").await;
 }
 
-/// `e`'s CSR for `lan-dot`.
+/// `e`'s CSR for `dot`.
 async fn post_csr(e: &FakeEdge) -> reqwest::Result<reqwest::Response> {
-    post_csr_for(e, "lan-dot").await
+    post_csr_for(e, "dot").await
 }
 
 /// `e`'s CSR for `listener`.
@@ -280,9 +247,8 @@ async fn a_csr_whose_key_was_replaced_or_edge_deleted_while_its_body_arrived_is_
     let csr = &c.state.edges.csr;
     let per = picket_core::edge_api::api::CSR_PER_WINDOW;
     let a = FakeEdge::registered(&c, "edge-a").await;
-    managed_listener(&c, "lan-dot", &a.id, "192.168.1.1:853", "dns.home.arpa").await;
     let ia = incarnation(&c, &a.id, &a.fingerprint);
-    let body = csr_body("lan-dot").to_string().into_bytes();
+    let body = csr_body("dot").to_string().into_bytes();
     // The key unchanged: signed (the refusal below is the key's alone), and one CSR of the
     // registration's allowance taken.
     let post = pinned_post(&a, &body).await;
@@ -304,8 +270,7 @@ async fn a_csr_whose_key_was_replaced_or_edge_deleted_while_its_body_arrived_is_
 
     // An edge deleted: the same.
     let d = FakeEdge::registered(&c, "edge-d").await;
-    managed_listener(&c, "d-dot", &d.id, "192.168.1.2:853", "d.home.arpa").await;
-    let body = csr_body("d-dot").to_string().into_bytes();
+    let body = csr_body("dot").to_string().into_bytes();
     let post = pinned_post(&d, &body).await;
     c.state
         .config
@@ -318,7 +283,7 @@ async fn a_csr_whose_key_was_replaced_or_edge_deleted_while_its_body_arrived_is_
     // A whole body that isn't a CSR request: 400 while the key holds, 403 once the key was
     // replaced as it arrived. The registration is checked before the body is parsed, not only at
     // admission.
-    let junk = format!("{{\"listener\": \"lan-dot\", \"csr_pem\": \"{}\"", "x".repeat(64)).into_bytes();
+    let junk = format!("{{\"listener\": \"dot\", \"csr_pem\": \"{}\"", "x".repeat(64)).into_bytes();
     let post = pinned_post(&new, &junk).await;
     let r = finish_post(post, &junk).await;
     assert!(r.starts_with("HTTP/1.1 400"), "not a CSR request: {r:?}");
@@ -336,11 +301,10 @@ async fn a_csr_signed_as_its_key_was_replaced_or_edge_deleted_is_not_released() 
     let csr = &c.state.edges.csr;
     let per = picket_core::edge_api::api::CSR_PER_WINDOW;
     let a = FakeEdge::registered(&c, "edge-a").await;
-    managed_listener(&c, "lan-dot", &a.id, "192.168.1.1:853", "dns.home.arpa").await;
     let mut new = FakeEdge::new(&c, "edge-a");
     new.id.clone_from(&a.id);
     let replaced = async { assert!(as_commits(&c, [set_key(&a.id, &new.fingerprint)]).await) };
-    ended(csr_across(&c, &a, "lan-dot", replaced).await).await;
+    ended(csr_across(&c, &a, "dot", replaced).await).await;
     assert_eq!(csr.held(), 0);
     assert_eq!(
         csr.remaining(&a.id, incarnation(&c, &a.id, &new.fingerprint)),
@@ -350,7 +314,7 @@ async fn a_csr_signed_as_its_key_was_replaced_or_edge_deleted_is_not_released() 
     // The new key, its edge deleted while the leaf is signed: refused too.
     let deleted =
         async { assert!(as_commits(&c, [format!("DELETE FROM edges WHERE id = '{}';", a.id)]).await) };
-    ended(csr_across(&c, &new, "lan-dot", deleted).await).await;
+    ended(csr_across(&c, &new, "dot", deleted).await).await;
     assert_eq!(csr.held(), 0);
 }
 
@@ -363,7 +327,6 @@ async fn a_certificate_is_released_only_on_the_registration_core_db_has_committe
     // pins the old key and the incarnations haven't followed.
     let c = common::start_core(plain()).await;
     let a = FakeEdge::registered(&c, "edge-a").await;
-    managed_listener(&c, "lan-dot", &a.id, "192.168.1.1:853", "dns.home.arpa").await;
     let new = FakeEdge::new(&c, "edge-a");
     let change = async {
         let (id, fp) = (a.id.clone(), new.fingerprint.clone());
@@ -388,7 +351,7 @@ async fn a_certificate_is_released_only_on_the_registration_core_db_has_committe
                 .is_some()
         );
     };
-    ended(csr_across(&c, &a, "lan-dot", change).await).await;
+    ended(csr_across(&c, &a, "dot", change).await).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -402,9 +365,8 @@ async fn a_csr_pending_across_a_re_creation_or_a_key_changed_away_and_back_is_no
     let csr = &c.state.edges.csr;
     let per = picket_core::edge_api::api::CSR_PER_WINDOW;
     let a = FakeEdge::registered(&c, "edge-a").await;
-    managed_listener(&c, "lan-dot", &a.id, "192.168.1.1:853", "dns.home.arpa").await;
     let other = FakeEdge::new(&c, "edge-a");
-    let body = csr_body("lan-dot").to_string().into_bytes();
+    let body = csr_body("dot").to_string().into_bytes();
     let mut seen = vec![incarnation(&c, &a.id, &a.fingerprint)];
 
     let post = pinned_post(&a, &body).await;
@@ -422,7 +384,7 @@ async fn a_csr_pending_across_a_re_creation_or_a_key_changed_away_and_back_is_no
         [set_key(&a.id, &other.fingerprint), set_key(&a.id, &a.fingerprint)],
     ] {
         let change = async { assert!(as_commits(&c, commits).await) };
-        ended(csr_across(&c, &a, "lan-dot", change).await).await;
+        ended(csr_across(&c, &a, "dot", change).await).await;
         seen.push(incarnation(&c, &a.id, &a.fingerprint));
     }
     assert!(
@@ -446,7 +408,6 @@ async fn a_re_created_registration_starts_with_a_whole_allowance() {
     let csr = &c.state.edges.csr;
     let per = picket_core::edge_api::api::CSR_PER_WINDOW;
     let a = FakeEdge::registered(&c, "edge-a").await;
-    managed_listener(&c, "lan-dot", &a.id, "192.168.1.1:853", "dns.home.arpa").await;
     for _ in 0..per {
         assert_eq!(post_csr(&a).await.unwrap().status(), 200);
     }
@@ -482,18 +443,17 @@ async fn a_re_created_registration_starts_with_a_whole_allowance() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn edits_that_keep_the_key_keep_the_registration_its_allowance_and_pending_csrs() {
-    // #132: renaming the edge or editing its listener leaves the registration as it is: the same
+    // #132: renaming the edge leaves the registration as it is: the same
     // incarnation, the count kept, and a CSR pending across the edits gets its certificate.
     let c = common::start_core(plain()).await;
     let csr = &c.state.edges.csr;
     let per = picket_core::edge_api::api::CSR_PER_WINDOW;
     let a = FakeEdge::registered(&c, "edge-a").await;
-    managed_listener(&c, "lan-dot", &a.id, "192.168.1.1:853", "dns.home.arpa").await;
     let ia = incarnation(&c, &a.id, &a.fingerprint);
     for _ in 0..5 {
         assert_eq!(post_csr(&a).await.unwrap().status(), 200);
     }
-    let body = csr_body("lan-dot").to_string().into_bytes();
+    let body = csr_body("dot").to_string().into_bytes();
     let post = pinned_post(&a, &body).await;
     let def = picket_core::config::model::EdgeDef {
         id: a.id.clone(),
@@ -511,15 +471,13 @@ async fn edits_that_keep_the_key_keep_the_registration_its_allowance_and_pending
         )
         .await
         .unwrap();
-    assign_listener(&c, "lan-dot", &a.id, "192.168.1.1:853", "dns.home.arpa").await;
-    managed_listener(&c, "other-dot", &a.id, "192.168.1.3:853", "other.home.arpa").await;
     let r = finish_post(post, &body).await;
     assert!(r.starts_with("HTTP/1.1 200"), "{r:?}");
     let renamed = async {
         let sql = format!("UPDATE edges SET name = 'edge-a' WHERE id = '{}';", a.id);
         assert!(as_commits(&c, [sql]).await);
     };
-    assert_eq!(csr_across(&c, &a, "lan-dot", renamed).await.status(), 200);
+    assert_eq!(csr_across(&c, &a, "dot", renamed).await.status(), 200);
     assert_eq!(incarnation(&c, &a.id, &a.fingerprint), ia);
     assert_eq!(csr.remaining(&a.id, ia), per - 7);
 }
@@ -532,7 +490,6 @@ async fn csr_windows_stay_bounded_through_registration_churn() {
     let c = common::start_core(plain()).await;
     let csr = &c.state.edges.csr;
     let a = FakeEdge::registered(&c, "edge-a").await;
-    managed_listener(&c, "lan-dot", &a.id, "192.168.1.1:853", "dns.home.arpa").await;
     let other = FakeEdge::new(&c, "edge-a");
     for round in 0..8 {
         assert_eq!(post_csr(&a).await.unwrap().status(), 200);
@@ -550,7 +507,6 @@ async fn csr_windows_stay_bounded_through_registration_churn() {
         );
         // An edge of its own, added, asking, deleted.
         let e = FakeEdge::registered(&c, &format!("churn-{round}")).await;
-        assign_listener(&c, "lan-dot", &e.id, "192.168.1.1:853", "dns.home.arpa").await;
         assert_eq!(post_csr(&e).await.unwrap().status(), 200);
         assert_eq!(csr.held(), 1);
         c.state
@@ -559,7 +515,6 @@ async fn csr_windows_stay_bounded_through_registration_churn() {
             .await
             .unwrap();
         assert_eq!(csr.held(), 0, "round {round}: the deleted edge's count is gone");
-        assign_listener(&c, "lan-dot", &a.id, "192.168.1.1:853", "dns.home.arpa").await;
     }
 }
 
@@ -826,9 +781,8 @@ async fn a_replaced_keys_csr_admitted_late_spends_none_of_the_new_registrations_
     let csr = &c.state.edges.csr;
     let hub = c.state.edges.hub.clone();
     let a = FakeEdge::registered(&c, "edge-a").await;
-    managed_listener(&c, "lan-dot", &a.id, "192.168.1.1:853", "dns.home.arpa").await;
     let new = FakeEdge::new(&c, "edge-a");
-    let body = csr_body("lan-dot").to_string().into_bytes();
+    let body = csr_body("dot").to_string().into_bytes();
     let post = pinned_post(&a, &body).await;
     let (id, fp) = (a.id.clone(), new.fingerprint.clone());
     c.state
@@ -1050,8 +1004,7 @@ async fn a_csr_whose_registration_cant_be_checked_is_asked_to_retry_and_other_re
     // 403 (the CSR tests above).
     let c = common::start_core(plain()).await;
     let a = FakeEdge::registered(&c, "edge-a").await;
-    managed_listener(&c, "lan-dot", &a.id, "192.168.1.1:853", "dns.home.arpa").await;
-    let body = csr_body("lan-dot").to_string().into_bytes();
+    let body = csr_body("dot").to_string().into_bytes();
     // Connections admitted while core.db can be read (an answer refused before its body was read
     // may close one, so each is used once while it can't).
     let mut for_csr = connect_tls(&a).await;
@@ -1081,15 +1034,14 @@ async fn a_csr_whose_registration_cant_be_checked_after_its_body_or_signing_is_a
     let c = common::start_core(plain()).await;
     let csr = &c.state.edges.csr;
     let a = FakeEdge::registered(&c, "edge-a").await;
-    managed_listener(&c, "lan-dot", &a.id, "192.168.1.1:853", "dns.home.arpa").await;
-    let body = csr_body("lan-dot").to_string().into_bytes();
+    let body = csr_body("dot").to_string().into_bytes();
     let post = pinned_post(&a, &body).await;
     registration_unreadable(&c, true).await;
     asked_to_retry(&finish_post(post, &body).await);
     assert_eq!(csr.held(), 0, "nothing counted");
     registration_unreadable(&c, false).await;
 
-    let r = csr_across(&c, &a, "lan-dot", registration_unreadable(&c, true)).await;
+    let r = csr_across(&c, &a, "dot", registration_unreadable(&c, true)).await;
     assert_eq!(r.status(), 503);
     assert_eq!(r.headers()["retry-after"], "5");
     let v: Value = r.json().await.unwrap();
@@ -1108,11 +1060,10 @@ async fn a_csr_continued_after_its_registration_retired_finds_no_window_and_open
     let csr = &c.state.edges.csr;
     let per = picket_core::edge_api::api::CSR_PER_WINDOW;
     let a = FakeEdge::registered(&c, "edge-a").await;
-    managed_listener(&c, "lan-dot", &a.id, "192.168.1.1:853", "dns.home.arpa").await;
     let ia = incarnation(&c, &a.id, &a.fingerprint);
     assert_eq!(post_csr(&a).await.unwrap().status(), 200);
     assert_eq!(csr.window_of(&a.id), Some(ia));
-    let body = csr_body("lan-dot").to_string().into_bytes();
+    let body = csr_body("dot").to_string().into_bytes();
     let post = pinned_post(&a, &body).await;
     re_create(&c, &a.id, "edge-a", &a.fingerprint).await;
     assert_eq!(csr.window_of(&a.id), None, "retired with the commit");
@@ -1460,7 +1411,6 @@ async fn an_edge_renews_its_certificates_while_another_edges_row_cant_be_read() 
     let hub = c.state.edges.hub.clone();
     let per = picket_core::edge_api::api::CSR_PER_WINDOW;
     let a = FakeEdge::registered(&c, "edge-a").await;
-    managed_listener(&c, "lan-dot", &a.id, "192.168.1.1:853", "dns.home.arpa").await;
     assert_eq!(post_csr(&a).await.unwrap().status(), 200);
     let ia = incarnation(&c, &a.id, &a.fingerprint);
     let key = |n: u32| test_key(0, u64::from(n));
@@ -1485,14 +1435,14 @@ async fn an_edge_renews_its_certificates_while_another_edges_row_cant_be_read() 
 
     // (Other rows still can't be read, so neither commit is followed whole.)
     let re_created = async { assert!(!as_commits(&c, re_created(&a.id)).await) };
-    ended(csr_across(&c, &a, "lan-dot", re_created).await).await;
+    ended(csr_across(&c, &a, "dot", re_created).await).await;
     let now = incarnation(&c, &a.id, &a.fingerprint);
     assert!(now > ia);
     assert_eq!(post_csr(&a).await.unwrap().status(), 200);
     assert_eq!(csr.remaining(&a.id, now), per - 1);
     let commits = [set_key(&a.id, &key(6)), set_key(&a.id, &a.fingerprint)];
     let away_and_back = async { assert!(!as_commits(&c, commits).await) };
-    ended(csr_across(&c, &a, "lan-dot", away_and_back).await).await;
+    ended(csr_across(&c, &a, "dot", away_and_back).await).await;
     assert!(incarnation(&c, &a.id, &a.fingerprint) > now);
     assert_eq!(post_csr(&a).await.unwrap().status(), 200);
 
@@ -1530,7 +1480,6 @@ async fn a_certificate_held_back_by_core_at_the_allowance_limit_leaves_the_allow
     let c = common::start_core(plain()).await;
     let csr = &c.state.edges.csr;
     let a = FakeEdge::registered(&c, "edge-a").await;
-    managed_listener(&c, "lan-dot", &a.id, "192.168.1.1:853", "dns.home.arpa").await;
     let ia = incarnation(&c, &a.id, &a.fingerprint);
     for _ in 1..per {
         assert_eq!(post_csr(&a).await.unwrap().status(), 200);
@@ -1539,7 +1488,7 @@ async fn a_certificate_held_back_by_core_at_the_allowance_limit_leaves_the_allow
     let held_back = |n: usize| {
         let (c, a) = (&c, &a);
         async move {
-            let r = csr_across(c, a, "lan-dot", edges_away(c, true)).await;
+            let r = csr_across(c, a, "dot", edges_away(c, true)).await;
             edges_away(c, false).await;
             assert_eq!(r.status(), 503, "failure {n}");
             assert_eq!(r.headers()["retry-after"], "5");
@@ -1557,14 +1506,13 @@ async fn a_certificate_held_back_by_core_at_the_allowance_limit_leaves_the_allow
 
     // Another edge whose releases keep failing at its limit.
     let b = FakeEdge::registered(&c, "edge-b").await;
-    managed_listener(&c, "b-dot", &b.id, "192.168.1.2:853", "b.home.arpa").await;
     let ib = incarnation(&c, &b.id, &b.fingerprint);
-    let post_b = || post_csr_for(&b, "b-dot");
+    let post_b = || post_csr_for(&b, "dot");
     for _ in 1..per {
         assert_eq!(post_b().await.unwrap().status(), 200);
     }
     for n in 0..=CSR_GIVEN_BACK_PER_WINDOW {
-        let r = csr_across(&c, &b, "b-dot", edges_away(&c, true)).await;
+        let r = csr_across(&c, &b, "dot", edges_away(&c, true)).await;
         edges_away(&c, false).await;
         assert_eq!(r.status(), 503);
         let left = if n < CSR_GIVEN_BACK_PER_WINDOW { 1 } else { 0 };
@@ -1663,10 +1611,8 @@ async fn an_edge_whose_own_key_cant_be_decoded_is_asked_to_retry_while_others_re
     let c = common::start_core(plain()).await;
     let hub = c.state.edges.hub.clone();
     let a = FakeEdge::registered(&c, "edge-a").await;
-    managed_listener(&c, "lan-dot", &a.id, "192.168.1.1:853", "dns.home.arpa").await;
     let b = FakeEdge::registered(&c, "edge-b").await;
-    managed_listener(&c, "b-dot", &b.id, "192.168.1.2:853", "b.home.arpa").await;
-    let body = csr_body("lan-dot").to_string().into_bytes();
+    let body = csr_body("dot").to_string().into_bytes();
     let mut for_csr = connect_tls(&a).await;
     let r = exchange(&mut for_csr, "POST", "/v1/csr", &body).await;
     assert!(r.starts_with("HTTP/1.1 200"), "{r:?}");
@@ -1683,7 +1629,7 @@ async fn an_edge_whose_own_key_cant_be_decoded_is_asked_to_retry_while_others_re
     let r = b
         .http
         .post(b.url("/v1/csr"))
-        .json(&csr_body("b-dot"))
+        .json(&csr_body("dot"))
         .send()
         .await
         .unwrap();
@@ -1708,7 +1654,6 @@ async fn a_csr_held_back_at_the_last_allowance_while_its_key_cant_be_decoded_kee
     let c = common::start_core(plain()).await;
     let csr = &c.state.edges.csr;
     let a = FakeEdge::registered(&c, "edge-a").await;
-    managed_listener(&c, "lan-dot", &a.id, "192.168.1.1:853", "dns.home.arpa").await;
     let ia = incarnation(&c, &a.id, &a.fingerprint);
     for _ in 1..per {
         assert_eq!(post_csr(&a).await.unwrap().status(), 200);
@@ -1728,7 +1673,7 @@ async fn a_csr_held_back_at_the_last_allowance_while_its_key_cant_be_decoded_kee
     let held = async {
         assert!(!as_a_commit(&c, undecodable.clone()).await);
     };
-    retry(csr_across(&c, &a, "lan-dot", held).await);
+    retry(csr_across(&c, &a, "dot", held).await);
     assert_eq!(csr.remaining(&a.id, ia), 1, "given back");
     assert!(as_a_commit(&c, decodable.clone()).await);
     let i2 = incarnation(&c, &a.id, &a.fingerprint);
@@ -1738,7 +1683,7 @@ async fn a_csr_held_back_at_the_last_allowance_while_its_key_cant_be_decoded_kee
     let away_and_back = async {
         assert!(as_commits(&c, [undecodable.clone(), decodable.clone()]).await);
     };
-    retry(csr_across(&c, &a, "lan-dot", away_and_back).await);
+    retry(csr_across(&c, &a, "dot", away_and_back).await);
     let i3 = incarnation(&c, &a.id, &a.fingerprint);
     assert!(i3 > i2);
     assert_eq!(
@@ -1758,8 +1703,7 @@ async fn an_unreadable_name_refuses_ordinary_requests_as_before_and_admits_csr_s
     // judges the edge by its own id and key, which can be read: it is admitted and released.
     let c = common::start_core(plain()).await;
     let a = FakeEdge::registered(&c, "edge-a").await;
-    managed_listener(&c, "lan-dot", &a.id, "192.168.1.1:853", "dns.home.arpa").await;
-    let body = csr_body("lan-dot").to_string().into_bytes();
+    let body = csr_body("dot").to_string().into_bytes();
     let mut for_get = connect_tls(&a).await;
     let r = exchange(&mut for_get, "GET", &a.config_path(), b"").await;
     assert!(
@@ -1827,8 +1771,7 @@ async fn a_csr_whose_row_is_missing_is_asked_to_retry_until_its_deletion_is_know
     let c = common::start_core(plain()).await;
     let csr = &c.state.edges.csr;
     let a = FakeEdge::registered(&c, "edge-a").await;
-    managed_listener(&c, "lan-dot", &a.id, "192.168.1.1:853", "dns.home.arpa").await;
-    let body = csr_body("lan-dot").to_string().into_bytes();
+    let body = csr_body("dot").to_string().into_bytes();
     let id = a.id.clone();
     let id_unreadable = format!("UPDATE edges SET id = CAST(X'FD' AS TEXT) WHERE id = '{id}';");
     let id_readable = format!("UPDATE edges SET id = '{id}' WHERE id = CAST(X'FD' AS TEXT);");
@@ -1862,7 +1805,7 @@ async fn a_csr_whose_row_is_missing_is_asked_to_retry_until_its_deletion_is_know
     let unreadable = async {
         assert!(!as_a_commit(&c, id_unreadable.clone()).await);
     };
-    let r = csr_across(&c, &a, "lan-dot", unreadable).await;
+    let r = csr_across(&c, &a, "dot", unreadable).await;
     assert_eq!(r.status(), 503);
     assert_eq!(r.headers()["retry-after"], "5");
     assert!(as_a_commit(&c, id_readable.clone()).await);
@@ -1893,11 +1836,9 @@ async fn a_stored_key_that_isnt_a_key_is_uncertain_and_keeps_the_edges_count_unt
     let c = common::start_core(plain()).await;
     let csr = &c.state.edges.csr;
     let a = FakeEdge::registered(&c, "edge-a").await;
-    managed_listener(&c, "lan-dot", &a.id, "192.168.1.1:853", "dns.home.arpa").await;
     let b = FakeEdge::registered(&c, "edge-b").await;
-    managed_listener(&c, "b-dot", &b.id, "192.168.1.2:853", "b.home.arpa").await;
     let ia = incarnation(&c, &a.id, &a.fingerprint);
-    let body = csr_body("lan-dot").to_string().into_bytes();
+    let body = csr_body("dot").to_string().into_bytes();
     let mut for_csr = connect_tls(&a).await;
     let mut for_other = connect_tls(&a).await;
     for _ in 0..3 {
@@ -1927,7 +1868,7 @@ async fn a_stored_key_that_isnt_a_key_is_uncertain_and_keeps_the_edges_count_unt
     let r = b
         .http
         .post(b.url("/v1/csr"))
-        .json(&csr_body("b-dot"))
+        .json(&csr_body("dot"))
         .send()
         .await
         .unwrap();
@@ -1962,7 +1903,6 @@ async fn the_give_back_limit_spans_a_renewal_of_the_window() {
     let c = common::start_core(plain()).await;
     let csr = &c.state.edges.csr;
     let a = FakeEdge::registered(&c, "edge-a").await;
-    managed_listener(&c, "lan-dot", &a.id, "192.168.1.1:853", "dns.home.arpa").await;
     for _ in 1..per {
         assert_eq!(post_csr(&a).await.unwrap().status(), 200);
     }
@@ -1971,7 +1911,7 @@ async fn the_give_back_limit_spans_a_renewal_of_the_window() {
     let fail = || {
         let (c, a) = (&c, &a);
         async move {
-            let r = csr_across(c, a, "lan-dot", edges_away(c, true)).await;
+            let r = csr_across(c, a, "dot", edges_away(c, true)).await;
             edges_away(c, false).await;
             assert_eq!(r.status(), 503);
         }
@@ -1986,7 +1926,7 @@ async fn the_give_back_limit_spans_a_renewal_of_the_window() {
         let undecodable = format!("UPDATE edges SET key_sha256 = CAST(X'FE' AS TEXT) WHERE id = '{id}';");
         assert!(as_commits(&c, [undecodable, set_key(&id, &a.fingerprint)]).await);
     };
-    assert_eq!(csr_across(&c, &a, "lan-dot", renewed).await.status(), 503);
+    assert_eq!(csr_across(&c, &a, "dot", renewed).await.status(), 503);
     assert_eq!(left(), 1, "given back across the renewal");
     for _ in before + 1..CSR_GIVEN_BACK_PER_WINDOW {
         fail().await;
@@ -2122,7 +2062,7 @@ async fn let_writer_go(
     c.state.db.write(|_| Ok::<_, anyhow::Error>(())).await.unwrap();
 }
 
-/// Spends all but the last CSR of `a`'s allowance (`lan-dot`); its incarnation.
+/// Spends all but the last CSR of `a`'s allowance (`dot`); its incarnation.
 async fn at_the_last_allowance(c: &common::Core, a: &FakeEdge) -> u64 {
     let per = picket_core::edge_api::api::CSR_PER_WINDOW;
     for _ in 1..per {
@@ -2154,7 +2094,6 @@ async fn a_release_kept_waiting_by_a_busy_writer_is_asked_to_retry_in_time_and_k
     let c = common::start_core(plain()).await;
     let csr = &c.state.edges.csr;
     let a = FakeEdge::registered(&c, "edge-a").await;
-    managed_listener(&c, "lan-dot", &a.id, "192.168.1.1:853", "dns.home.arpa").await;
     let ia = at_the_last_allowance(&c, &a).await;
     for queue_full in [false, true] {
         let (go, held) = hold_writer(&c).await;
@@ -2203,10 +2142,9 @@ async fn a_csr_dropped_while_its_release_waits_gives_the_last_allowance_back() {
     let c = common::start_core(plain()).await;
     let csr = &c.state.edges.csr;
     let a = FakeEdge::registered(&c, "edge-a").await;
-    managed_listener(&c, "lan-dot", &a.id, "192.168.1.1:853", "dns.home.arpa").await;
     let ia = at_the_last_allowance(&c, &a).await;
     let (go, held) = hold_writer(&c).await;
-    let body = csr_body("lan-dot").to_string().into_bytes();
+    let body = csr_body("dot").to_string().into_bytes();
     let queued = c.state.db.pending_writes();
     let asked = tokio::time::Instant::now();
     let headers = "Content-Type: application/json\r\n";
@@ -2255,9 +2193,8 @@ async fn a_csrs_pin_check_stalled_on_core_db_is_asked_to_retry_without_waiting_f
     let csr = &c.state.edges.csr;
     let hub = &c.state.edges.hub;
     let a = FakeEdge::registered(&c, "edge-a").await;
-    managed_listener(&c, "lan-dot", &a.id, "192.168.1.1:853", "dns.home.arpa").await;
     let ia = at_the_last_allowance(&c, &a).await;
-    let body = csr_body("lan-dot").to_string().into_bytes();
+    let body = csr_body("dot").to_string().into_bytes();
     let (mut s, post) = (admitted_tls(&a).await, admitted_tls(&a).await);
     // The writer held as well: the registry's retry would have it vouch for the key again.
     let (go, held) = hold_writer(&c).await;
@@ -2291,11 +2228,10 @@ async fn the_release_deadline_counts_a_csrs_wait_at_its_pin_check() {
     let csr = &c.state.edges.csr;
     let hub = &c.state.edges.hub;
     let a = FakeEdge::registered(&c, "edge-a").await;
-    managed_listener(&c, "lan-dot", &a.id, "192.168.1.1:853", "dns.home.arpa").await;
     let ia = at_the_last_allowance(&c, &a).await;
     let (budget, stall) = (Duration::from_secs(5), Duration::from_secs(3));
     csr.set_release_within(budget);
-    let body = csr_body("lan-dot").to_string().into_bytes();
+    let body = csr_body("dot").to_string().into_bytes();
     let mut s = admitted_tls(&a).await;
     let (go, held) = hold_writer(&c).await;
     let readers = hold_readers(&c).await;
@@ -2331,10 +2267,9 @@ async fn a_csr_whose_budget_ends_before_its_body_is_in_is_asked_to_retry_and_tak
     let csr = &c.state.edges.csr;
     let per = picket_core::edge_api::api::CSR_PER_WINDOW;
     let a = FakeEdge::registered(&c, "edge-a").await;
-    managed_listener(&c, "lan-dot", &a.id, "192.168.1.1:853", "dns.home.arpa").await;
     assert_eq!(post_csr(&a).await.unwrap().status(), 200);
     let ia = incarnation(&c, &a.id, &a.fingerprint);
-    let body = csr_body("lan-dot").to_string().into_bytes();
+    let body = csr_body("dot").to_string().into_bytes();
     csr.set_release_within(Duration::from_millis(300));
     let headers = "Content-Type: application/json\r\n";
     let post = partial_post(&a, "/v1/csr", headers, &body, body.len() / 2).await;

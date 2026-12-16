@@ -24,7 +24,7 @@
 //! results are stored ([`DnssecEvent`]) and `dnssec_queued` when DNSSEC validations or
 //! cross-checks are queued ([`DnssecQueuedEvent`]); `lanca` when the LAN CA's roots change
 //! (`lanca::rotation::LancaEvent`) and `lanca_served` when an edge's session starts or ends, or
-//! its report of the roots its managed listeners serve changes ([`LancaServedEvent`]: the UI sees
+//! its report of the roots its TLS listeners serve changes ([`LancaServedEvent`]: the UI sees
 //! edges re-issue after a rotation, go offline and come back, without polling). All but `lanca`
 //! are coalesced ([`Coalesced`]): each type is sent at most once per
 //! [`COALESCE_GAP`], carrying the counts since its previous event, so a burst costs one event a
@@ -829,7 +829,7 @@ impl DnssecQueuedEvent {
 }
 
 /// A `lanca_served` event's data: edges' sessions started (a `hello`) or ended, or
-/// their reports of the root each managed listener's certificate comes from changed, since the
+/// their reports of the root each TLS listener's certificate comes from changed, since the
 /// previous `lanca_served` event (coalesced: at most one a second). Refetch `GET settings`: `lanca.listeners` holds each listener's state (`current`,
 /// `other_root`, `none`, `offline`).
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, schemars::JsonSchema)]
@@ -1206,7 +1206,7 @@ impl Coalesced {
         self.wake.notify_one();
     }
 
-    /// Notes that `edge`'s session started or ended, or its report of its managed listeners'
+    /// Notes that `edge`'s session started or ended, or its report of its TLS listeners'
     /// roots changed (sent with the next `lanca_served` event).
     pub fn lanca_served(&self, edge: &str) {
         {

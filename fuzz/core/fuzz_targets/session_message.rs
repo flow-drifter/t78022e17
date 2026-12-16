@@ -20,9 +20,8 @@ fuzz_target!(|data: &[u8]| {
                     .values()
                     .all(|r| picket_api::ids::is_cert_fingerprint(r))
             );
-            let info =
+            let _ =
                 picket_core::edges::hub::HelloInfo::from_hello(&h, None, "2026-11-13T12:00:00.000000Z", None);
-            let _ = info.bind_allowed("192.168.1.1:53");
             let _ = picket_core::edges::status::firmware_problem(
                 h.firmware.as_deref(),
                 &picket_core::settings::compiled_min_firmware(),

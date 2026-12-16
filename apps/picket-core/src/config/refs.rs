@@ -6,7 +6,7 @@
 //!
 //! Roles: `core_resolver`, `crosscheck`, `dnssec` (settings: the upstream
 //! groups core's resolver, the cross-check and the DNSSEC audit ask, #11, #72); `verdict_servers` (a `dns`
-//! lookup provider's shared upstream group); `runs_on` (a listener's edges);
+//! lookup provider's shared upstream group);
 //! `profile` (a client's); `allow`, `block`, `trial`, `forward_zone`, `lookup`, `lookup_scope`,
 //! `upstream_group`, `alert_lookup` (a profile's); `member` (a group's upstreams, a
 //! bundle's feeds); `provider` (a feed's); `safety_check` (a feed's or a provider template's
@@ -97,11 +97,6 @@ pub fn edges(m: &Model) -> Vec<Edge> {
         K::UpstreamGroup,
         &s.dnssec.group,
     );
-    for (id, l) in &m.listeners {
-        for e in &l.edges {
-            push(K::Listener, id, "edges", "runs_on", K::Edge, e);
-        }
-    }
     for (id, p) in &m.profiles {
         let ep = &p.edge;
         for b in &ep.allow {
@@ -323,7 +318,6 @@ pub fn name_of(m: &Model, kind: EntityKind, id: &str) -> Option<String> {
     use EntityKind as K;
     match kind {
         K::Edge => m.edges.get(id).map(|e| e.name.clone()),
-        K::Listener => m.listeners.get(id).map(|e| e.name.clone()),
         K::Profile => m.profiles.get(id).map(|e| e.name.clone()),
         K::Upstream => m.upstreams.get(id).map(|e| e.name.clone()),
         K::Proxy => m.proxies.get(id).map(|p| p.name.clone()),

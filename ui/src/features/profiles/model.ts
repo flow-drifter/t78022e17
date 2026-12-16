@@ -5,7 +5,7 @@
 import type { Overridden } from "@/components/patterns/overrides";
 import type { Provenance } from "@/components/patterns/setting-field";
 import type { DataValue } from "@/components/patterns/data-state";
-import type { BundleDef, BundleStatus, ConfigChange, ListenerDef, LookupProviderDef, ProfileDef, ResolvedView } from "@/api/types";
+import type { BundleDef, BundleStatus, ConfigChange, LookupProviderDef, ProfileDef, ResolvedView } from "@/api/types";
 import { formatNumber, parseDuration } from "@/lib/format";
 import { isProfileId, profileIdFromName } from "@/lib/ids";
 import { deepEqual } from "@/lib/merge";
@@ -667,45 +667,6 @@ export function effectiveScope(a: Attachment, provider: LookupProviderDef | unde
     onlyIn: [s?.include_bundles ?? [], a.include_bundles].filter((l) => l.length > 0),
     qtypes: s?.qtypes ?? [],
   };
-}
-
-// ---------------------------------------------------------------------------------------------
-// How devices reach a profile
-
-/** The host clients use for a listener: its managed TLS name, else its first address. */
-function listenerHost(l: ListenerDef): string | null {
-  if (l.tls?.managed) return l.tls.managed;
-  const ip = l.ips?.[0] ?? l.bind?.replace(/:\d+$/, "").replace(/^\[|\]$/g, "");
-  if (!ip || ip === "::" || ip === "0.0.0.0") return null;
-  return ip.includes(":") ? `[${ip}]` : ip;
-}
-
-function port(bind: string | undefined): string | null {
-  const m = /:(\d+)$/.exec(bind ?? "");
-  return m?.[1] ?? null;
-}
-
-export interface ProfileEndpoint {
-  kind: "doh" | "dot";
-  value: string;
-  listener: string;
-}
-
-/** DoH URLs (`/dns-query/<profile id>`) and DoT names (`<profile id>.<tls name>`) of the listeners assigned to an edge. */
-export function profileEndpoints(profileId: string, listeners: ListenerDef[]): ProfileEndpoint[] {
-  const out: ProfileEndpoint[] = [];
-  for (const l of listeners) {
-    if (!(l.edges ?? []).length) continue;
-    const host = listenerHost(l);
-    if (!host) continue;
-    if (l.proto === "doh") {
-      const p = port(l.bind);
-      out.push({ kind: "doh", value: `https://${host}${p && p !== "443" ? `:${p}` : ""}/dns-query/${profileId}`, listener: l.name || l.id || "" });
-    } else if (l.proto === "dot" && l.tls?.managed) {
-      out.push({ kind: "dot", value: `${profileId}.${l.tls.managed}`, listener: l.name || l.id || "" });
-    }
-  }
-  return out;
 }
 
 // ---------------------------------------------------------------------------------------------

@@ -40,7 +40,6 @@ const VOCABULARIES: [string, Record<string, T.Term>][] = [
   ["PolicyOption", T.POLICY_OPTION],
   ["PrivateReverse", T.PRIVATE_REVERSE],
   ["ResponseChecks", T.RESPONSE_CHECKS],
-  ["ListenerProto", T.LISTENER_PROTO],
   ["UpstreamProtocol", T.UPSTREAM_PROTOCOL],
   ["GroupStrategy", T.GROUP_STRATEGY],
   ["ZoneFallback", T.ZONE_FALLBACK],

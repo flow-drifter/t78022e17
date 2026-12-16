@@ -19,7 +19,7 @@ const COPIED: Partial<Record<Provenance["source"], string>> = { override: "Chang
 /**
  * The source of a value in words: Overridden, Inherited from its preset (with
  * the preset's id where it is known), Picket default, Managed by Picket. Never "Not set".
- * `copied` is a value of an object that stores its defaults as a copy (a listener, a bundle's sizing):
+ * `copied` is a value of an object that stores its defaults as a copy (a bundle's sizing):
  * Changed or Default, since it does not follow a later release's default.
  */
 export function ProvenanceTag({ provenance, copied, className }: { provenance: Provenance; copied?: boolean; className?: string }) {

@@ -6,7 +6,7 @@
 //!   renamed into place.
 //! - `POST /v1/logs` with a gzip JSONL body (`Content-Encoding: gzip`): 200 = ack, 400/413 = the
 //!   batch is unreadable (split it), anything else is retried.
-//! - `POST /v1/csr`: managed listener certificates ([`crate::dns::certs`]).
+//! - `POST /v1/csr`: TLS listener certificates ([`crate::dns::certs`]).
 //! - Every call has a timeout, and every reply body an overall deadline as well as an idle one;
 //!   idle HTTP/1.1 connections are reused (at most a few).
 
@@ -537,7 +537,7 @@ impl CoreClient {
         serde_json::from_slice(&body?).map_err(|e| ClientError::Invalid(crate::diag::cap(e)))
     }
 
-    /// `POST /v1/csr`: core signs a managed listener's key (api.md §2 CSR).
+    /// `POST /v1/csr`: core signs a TLS listener's key.
     pub async fn post_csr(&self, req: &CsrRequest) -> Result<CsrResponse, ClientError> {
         let body =
             Bytes::from(serde_json::to_vec(req).map_err(|e| ClientError::Invalid(crate::diag::cap(e)))?);

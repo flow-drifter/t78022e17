@@ -48,15 +48,6 @@ async fn get(c: &common::Core, path: &str) -> (StatusCode, Value) {
     (st, r.json().await.unwrap_or(Value::Null))
 }
 
-async fn put_entity(c: &common::Core, kind: &str, body: Value) {
-    let r = ui(c, Method::POST, &format!("/{kind}"))
-        .json(&body)
-        .send()
-        .await
-        .unwrap();
-    assert!(r.status().is_success(), "{}", r.text().await.unwrap());
-}
-
 /// The UI events of `kinds` until `done` holds for those seen, within 60 s (other events are
 /// skipped).
 async fn events_until(
@@ -160,9 +151,9 @@ async fn start_edge(c: &common::Core, d: &EdgeDirs) -> service::Running {
     .unwrap()
 }
 
-/// The real edge, approved under `name`, with a managed DoH listener (`lan-doh`, `dns.home.arpa`)
-/// on a free loopback port. Returns the edge and its id.
-async fn edge_with_doh(c: &common::Core, d: &EdgeDirs, name: &str) -> (service::Running, String) {
+/// The real edge, approved under `name`, whose DoH listener is on a free
+/// loopback port. Returns the edge and its id.
+async fn approved_edge(c: &common::Core, d: &EdgeDirs, name: &str) -> (service::Running, String) {
     let r = start_edge(c, d).await;
     let fp = r.edge.identity.fingerprint.clone();
     assert!(
@@ -188,59 +179,36 @@ async fn edge_with_doh(c: &common::Core, d: &EdgeDirs, name: &str) -> (service::
     .await
     .unwrap()
     .id;
-    let port = common::free_port();
-    put_entity(
-        c,
-        "listeners",
-        json!({"id": "lan-doh", "name": "lan-doh", "proto": "doh", "bind": format!("127.0.0.1:{port}"),
-               "tls": {"managed": "dns.home.arpa"}, "edges": [id]}),
-    )
-    .await;
     (r, id)
 }
 
-/// True when the real edge's listener `id` is bound on `port`.
-fn listening_on(r: &service::Running, id: &str, port: u16) -> bool {
-    r.edge.dns.listeners.status().iter().any(|s| {
-        s.id == id
-            && s.local
-                .as_ref()
-                .is_some_and(|l| l.iter().any(|a| a.port() == port))
-    })
-}
-
-/// The root that issued the real edge's `lan-doh` certificate.
+/// The root that issued the real edge's `doh` certificate.
 fn edge_root(r: &service::Running) -> Option<String> {
-    r.edge
-        .dns
-        .certs
-        .slot("lan-doh")
-        .and_then(|s| s.info().root.clone())
+    r.edge.dns.certs.slot("doh").and_then(|s| s.info().root.clone())
 }
 
 /// The root that signed the leaf of a pair the edge stored at `path` (key and chain, as
 /// `picket_edge::dns::certs::store_pair` writes it), read the way the edge reads its own.
 fn stored_root(path: &Path) -> Option<String> {
     let dir = tempfile::tempdir().unwrap();
-    std::fs::copy(path, dir.path().join("lan-doh.pem")).ok()?;
-    let (_, chain, _) = picket_edge::dns::certs::load_stored(dir.path(), "lan-doh")?;
+    std::fs::copy(path, dir.path().join("doh.pem")).ok()?;
+    let (_, chain, _) = picket_edge::dns::certs::load_stored(dir.path(), "doh")?;
     let ca = chain.get(1)?;
     Some(picket_api::ids::cert_fingerprint(ca.as_ref()))
 }
 
-/// A LAN client's query over DoH to the real edge's `lan-doh` listener, by IP with the listener's
+/// A LAN client's query over DoH to the real edge's `doh` listener, by IP with the listener's
 /// TLS name, trusting the LAN CA's current root alone (as a device that installed it does). The
 /// listener is reached once the TLS handshake succeeds: what the edge answers after it doesn't
 /// matter here. (Core's own DNSSEC queries no longer go through a listener, #72.)
-async fn lan_client_reaches(state: &SharedState) -> Result<(), String> {
-    let model = state.config.model().await.map_err(|e| e.to_string())?;
-    let bind: std::net::SocketAddr = model
+async fn lan_client_reaches(state: &SharedState, edge: &service::Running) -> Result<(), String> {
+    let bind = *edge
+        .edge
+        .dns
         .listeners
-        .get("lan-doh")
-        .ok_or("no lan-doh listener")?
-        .bind
-        .parse()
-        .map_err(|e| format!("{e}"))?;
+        .local_addrs("doh")
+        .first()
+        .ok_or("the doh listener isn't bound")?;
     let server = DnsServer {
         proxy: None,
         transport: picket_api::edge_config::UpstreamProtocol::Doh,
@@ -354,14 +322,14 @@ async fn a_rotation_reaches_the_real_edge_and_lan_clients_keep_reaching_it() {
     let c = common::start_core(None).await;
     c.state.edges.hub.set_heartbeat_interval(Duration::ZERO);
     let d = edge_dirs();
-    let (edge, id) = edge_with_doh(&c, &d, "ucg").await;
+    let (edge, id) = approved_edge(&c, &d, "ucg").await;
     let old = c.state.lanca.load().fingerprint();
     assert!(
         eventually(|| async { edge_root(&edge).as_deref() == Some(old.as_str()) }).await,
         "the edge serves a certificate from the first root"
     );
-    let reached = eventually(|| async { lan_client_reaches(&c.state).await.is_ok() }).await;
-    assert!(reached, "{:?}", lan_client_reaches(&c.state).await);
+    let reached = eventually(|| async { lan_client_reaches(&c.state, &edge).await.is_ok() }).await;
+    assert!(reached, "{:?}", lan_client_reaches(&c.state, &edge).await);
     // The edge serving the certificate (and a client reaching it) comes before core has the
     // edge's report naming its root: core shows the listener once that report arrives.
     assert!(
@@ -379,7 +347,7 @@ async fn a_rotation_reaches_the_real_edge_and_lan_clients_keep_reaching_it() {
         json!("current"),
         "{before}"
     );
-    assert_eq!(before["lanca"]["listeners"][0]["listener"], json!("lan-doh"));
+    assert_eq!(before["lanca"]["listeners"][0]["listener"], json!("doh"));
     assert_eq!(before["read_only"], json!([]));
     let mut events = c.state.events.subscribe();
 
@@ -431,9 +399,9 @@ async fn a_rotation_reaches_the_real_edge_and_lan_clients_keep_reaching_it() {
         1
     );
     assert!(
-        eventually(|| async { lan_client_reaches(&c.state).await.is_ok() }).await,
+        eventually(|| async { lan_client_reaches(&c.state, &edge).await.is_ok() }).await,
         "{:?}",
-        lan_client_reaches(&c.state).await
+        lan_client_reaches(&c.state, &edge).await
     );
     assert_eq!(
         db_i64(&c.state, "SELECT count(*) FROM lanca_roots").await,
@@ -508,17 +476,17 @@ async fn an_edge_offline_across_two_rotations_goes_straight_to_the_latest_root()
     let c = common::start_core(Some(json!({"web": {"tls": "off"}}))).await;
     c.state.edges.hub.set_heartbeat_interval(Duration::ZERO);
     let d = edge_dirs();
-    let (edge, id) = edge_with_doh(&c, &d, "ucg").await;
+    let (edge, id) = approved_edge(&c, &d, "ucg").await;
     let first = c.state.lanca.load().fingerprint();
     assert!(eventually(|| async { edge_root(&edge).as_deref() == Some(first.as_str()) }).await);
-    assert!(eventually(|| async { lan_client_reaches(&c.state).await.is_ok() }).await);
+    assert!(eventually(|| async { lan_client_reaches(&c.state, &edge).await.is_ok() }).await);
     let state_of = || async {
         let (_, s) = get(&c, "/settings").await;
         s["lanca"]["listeners"]
             .as_array()
             .unwrap()
             .iter()
-            .find(|l| l["edge_id"] == json!(id) && l["listener"] == "lan-doh")
+            .find(|l| l["edge_id"] == json!(id) && l["listener"] == "doh")
             .map(|l| {
                 (
                     l["state"].as_str().unwrap_or_default().to_string(),
@@ -564,33 +532,21 @@ async fn an_edge_offline_across_two_rotations_goes_straight_to_the_latest_root()
     );
 
     // The edge reconnects: it fetches the config naming the latest root and re-issues from it.
-    // (Its listener moves to another port meanwhile: the stopped edge's DNS tasks live on in this
-    // test process.)
-    let port = common::free_port();
-    let r = ui(&c, Method::PUT, "/listeners/lan-doh")
-        .json(
-            &json!({"id": "lan-doh", "name": "lan-doh", "proto": "doh", "bind": format!("127.0.0.1:{port}"),
-                      "tls": {"managed": "dns.home.arpa"}, "edges": [id]}),
-        )
-        .send()
-        .await
-        .unwrap();
-    assert!(r.status().is_success(), "{}", r.text().await.unwrap());
     let edge = start_edge(&c, &d).await;
     assert!(
         eventually(|| async { edge_root(&edge).as_deref() == Some(latest.as_str()) }).await,
         "the reconnected edge re-issues from the latest root"
     );
-    // Straight there: the pair the latest one replaced (the edge keeps it as `lan-doh.prev.pem`,
+    // Straight there: the pair the latest one replaced (the edge keeps it as `doh.prev.pem`,
     // edge.md §5) is the first root's, so the edge installed one certificate after it reconnected
     // and none from the root in between.
     assert_eq!(
-        stored_root(&d.data.join("tls/lan-doh.prev.pem")).as_deref(),
+        stored_root(&d.data.join("tls/doh.prev.pem")).as_deref(),
         Some(first.as_str()),
         "the replaced pair (second: {second})"
     );
     assert_eq!(
-        stored_root(&d.data.join("tls/lan-doh.pem")).as_deref(),
+        stored_root(&d.data.join("tls/doh.pem")).as_deref(),
         Some(latest.as_str())
     );
     assert!(
@@ -599,13 +555,9 @@ async fn an_edge_offline_across_two_rotations_goes_straight_to_the_latest_root()
         state_of().await
     );
     assert!(
-        eventually(|| async { listening_on(&edge, "lan-doh", port) }).await,
-        "the reconnected edge binds its listener's new port"
-    );
-    assert!(
-        eventually(|| async { lan_client_reaches(&c.state).await.is_ok() }).await,
+        eventually(|| async { lan_client_reaches(&c.state, &edge).await.is_ok() }).await,
         "{:?}",
-        lan_client_reaches(&c.state).await
+        lan_client_reaches(&c.state, &edge).await
     );
     edge.shutdown().await;
 }
@@ -617,14 +569,8 @@ async fn an_edge_offline_across_two_rotations_goes_straight_to_the_latest_root()
 #[tokio::test(flavor = "multi_thread")]
 async fn a_refused_rotation_changes_nothing() {
     let c = common::start_core(Some(json!({"web": {"tls": "off", "names": ["core.home.arpa"]}}))).await;
-    let edge = FakeEdge::registered(&c, "e1").await;
-    put_entity(
-        &c,
-        "listeners",
-        json!({"id": "lan-dot", "name": "lan-dot", "proto": "dot", "bind": "192.168.1.1:853",
-               "tls": {"managed": "dns.home.arpa"}, "edges": [edge.id]}),
-    )
-    .await;
+    let (status, body) = put_settings(&c, json!({"edge_dns": {"name": "dns.home.arpa"}})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
     let fp = c.state.lanca.load().fingerprint();
     let journal = db_i64(&c.state, "SELECT count(*) FROM config_changes").await;
     let stale = picket_api::ids::cert_fingerprint(b"an older root");
@@ -635,7 +581,7 @@ async fn a_refused_rotation_changes_nothing() {
             true,
             json!({"lanca": {"zones": ["lan.example"]}, "dnssec": {"max_per_minute": 90}}),
             unprocessable,
-            "dns.home.arpa (listener lan-dot)",
+            "dns.home.arpa (edge_dns.name)",
         ),
         (
             true,
@@ -1010,15 +956,20 @@ async fn a_rotation_outlives_its_caller_and_installs_only_its_own_root() {
 async fn a_certificate_the_edge_never_installs_shows_and_alerts_without_blocking_rotations() {
     let c = common::start_core(Some(json!({"web": {"tls": "off"}}))).await;
     let d = edge_dirs();
-    let (edge, id) = edge_with_doh(&c, &d, "ucg").await;
+    let (edge, id) = approved_edge(&c, &d, "ucg").await;
     let old = c.state.lanca.load().fingerprint();
     assert!(eventually(|| async { edge_root(&edge).as_deref() == Some(old.as_str()) }).await);
-    assert!(eventually(|| async { lan_client_reaches(&c.state).await.is_ok() }).await);
+    assert!(eventually(|| async { lan_client_reaches(&c.state, &edge).await.is_ok() }).await);
     let listener = || async {
         let (_, s) = get(&c, "/settings").await;
         s["lanca"]["listeners"][0].clone()
     };
-    assert!(eventually(|| async { listener().await["state"] == json!("current") }).await);
+    let both_current = || async {
+        let (_, s) = get(&c, "/settings").await;
+        let l = s["lanca"]["listeners"].as_array().unwrap();
+        l.len() == 2 && l.iter().all(|l| l["state"] == "current")
+    };
+    assert!(eventually(both_current).await);
     // No delay for the alert, so the watcher's next round decides.
     let (status, body) = put_settings(
         &c,
@@ -1027,7 +978,7 @@ async fn a_certificate_the_edge_never_installs_shows_and_alerts_without_blocking
     .await;
     assert_eq!(status, StatusCode::OK, "{body}");
     // The edge's certificate store fails (without relying on uid permission checks).
-    let slot = edge.edge.dns.certs.slot("lan-doh").unwrap();
+    let slot = edge.edge.dns.certs.slot("doh").unwrap();
     let error_before = slot.info().last_error.clone();
     let tls = d.data.join("tls");
     std::fs::rename(&tls, d.data.join("tls.saved")).unwrap();
@@ -1054,7 +1005,7 @@ async fn a_certificate_the_edge_never_installs_shows_and_alerts_without_blocking
     assert_eq!(l["edge_id"], json!(id));
     // A client trusting the current root alone can't reach the listener (a certificate error is
     // a connect failure).
-    let err = lan_client_reaches(&c.state).await.unwrap_err();
+    let err = lan_client_reaches(&c.state, &edge).await.unwrap_err();
     assert!(err.starts_with("unreachable"), "{err}");
     // The alert, with the hint about the clock.
     picket_core::edges::status::watch_once(&c.state).await.unwrap();
@@ -1088,8 +1039,8 @@ async fn a_certificate_the_edge_never_installs_shows_and_alerts_without_blocking
     .unwrap();
     std::fs::remove_file(&saved).unwrap();
     assert!(eventually(|| async { edge_root(&edge).as_deref() == Some(newest.as_str()) }).await);
-    assert!(eventually(|| async { listener().await["state"] == json!("current") }).await);
-    assert!(eventually(|| async { lan_client_reaches(&c.state).await.is_ok() }).await);
+    assert!(eventually(both_current).await);
+    assert!(eventually(|| async { lan_client_reaches(&c.state, &edge).await.is_ok() }).await);
     picket_core::edges::status::watch_once(&c.state).await.unwrap();
     let a = c.state.alerts.get_by_key(&key).await.unwrap().unwrap();
     assert_eq!(a.state, picket_core::alerts::AlertState::Resolved);
@@ -1097,8 +1048,8 @@ async fn a_certificate_the_edge_never_installs_shows_and_alerts_without_blocking
 }
 
 /// #160 (module docs of `lanca::rotation`, Listener certificates; api.md §3 `cert_roots`): each
-/// assigned managed listener shows what its edge's last report says, while the edge has a session:
-/// `current`, `other_root` or `none`; an unassigned listener in the report shows nothing; with no
+/// TLS listener shows what its edge's last report says, while the edge has a session:
+/// `current`, `other_root` or `none`; an unknown listener in the report shows nothing; with no
 /// session, `offline` whatever it last reported. Every hello (a reconnect with an unchanged
 /// report too: its listeners were `offline`), a changed report and the end of a session send a
 /// coalesced `lanca_served` event naming the edge; an unchanged heartbeat sends none. Nothing is
@@ -1108,16 +1059,6 @@ async fn a_certificate_the_edge_never_installs_shows_and_alerts_without_blocking
 async fn listener_states_follow_the_live_reports() {
     let c = common::start_core(Some(json!({"web": {"tls": "off"}}))).await;
     let edge = FakeEdge::registered(&c, "e1").await;
-    for (id, name) in [("lan-dot", "dns.home.arpa"), ("lan-doh", "doh.home.arpa")] {
-        put_entity(
-            &c,
-            "listeners",
-            json!({"id": id, "name": id, "proto": if id == "lan-dot" { "dot" } else { "doh" },
-                   "bind": if id == "lan-dot" { "192.168.1.1:853" } else { "192.168.1.1:9853" },
-                   "tls": {"managed": name}, "edges": [edge.id]}),
-        )
-        .await;
-    }
     let old = c.state.lanca.load().fingerprint();
     let states = || async {
         let (_, s) = get(&c, "/settings").await;
@@ -1136,16 +1077,14 @@ async fn listener_states_follow_the_live_reports() {
     let pair = |a: &str, b: &str, x: &str, y: &str| {
         vec![(a.to_string(), b.to_string()), (x.to_string(), y.to_string())]
     };
-    assert_eq!(states().await, pair("lan-doh", "offline", "lan-dot", "offline"));
+    assert_eq!(states().await, pair("doh", "offline", "dot", "offline"));
     // Whatever registering the edge noted goes out before the counting starts.
     c.state.events.flush_coalesced();
     let mut rx = c.state.events.subscribe();
     let mut hello = common::edge::hello("b1");
-    hello["cert_roots"] = json!({"lan-dot": old, "lan-doh": old, "not-assigned": old});
+    hello["cert_roots"] = json!({"dot": old, "doh": old, "unknown": old});
     let (mut ws, _) = edge.session(hello).await;
-    assert!(
-        eventually(|| async { states().await == pair("lan-doh", "current", "lan-dot", "current") }).await
-    );
+    assert!(eventually(|| async { states().await == pair("doh", "current", "dot", "current") }).await);
     // The changes noted so far, sent now: how many this edge's `lanca_served` events report.
     let reported = |rx: &mut tokio::sync::broadcast::Receiver<picket_core::state::UiEvent>| {
         c.state.events.flush_coalesced();
@@ -1166,10 +1105,7 @@ async fn listener_states_follow_the_live_reports() {
     let (status, body) = rotate(&c, json!({"lanca": {"zones": ["home.arpa", "lan.example"]}})).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     let new = body["lanca"]["fingerprint"].as_str().unwrap().to_string();
-    assert_eq!(
-        states().await,
-        pair("lan-doh", "other_root", "lan-dot", "other_root")
-    );
+    assert_eq!(states().await, pair("doh", "other_root", "dot", "other_root"));
     let rotated = |s: &[(String, Value)]| {
         s.iter()
             .any(|(_, e)| e["event"] == "rotated" && e["root"] == json!(new) && e["previous"] == json!(old))
@@ -1178,34 +1114,30 @@ async fn listener_states_follow_the_live_reports() {
 
     // One listener on the new root, the other with no certificate.
     let mut hb = common::edge::heartbeat("b1", Timestamp::now(), 1000, 0);
-    hb["cert_roots"] = json!({"lan-dot": new});
+    hb["cert_roots"] = json!({"dot": new});
     common::edge::send(&mut ws, json!({"type": "heartbeat", "data": hb})).await;
-    assert!(eventually(|| async { states().await == pair("lan-doh", "none", "lan-dot", "current") }).await);
+    assert!(eventually(|| async { states().await == pair("doh", "none", "dot", "current") }).await);
     assert_eq!(reported(&mut rx), 1, "the heartbeat's changed report");
     // The same report again changes nothing. A changed one after it (heartbeats are handled in
     // order) marks when both were handled: the events then report that one change alone.
     common::edge::send(&mut ws, json!({"type": "heartbeat", "data": hb})).await;
     let mut both = common::edge::heartbeat("b1", Timestamp::now(), 1000, 0);
-    both["cert_roots"] = json!({"lan-dot": new, "lan-doh": new});
+    both["cert_roots"] = json!({"dot": new, "doh": new});
     common::edge::send(&mut ws, json!({"type": "heartbeat", "data": both})).await;
-    assert!(
-        eventually(|| async { states().await == pair("lan-doh", "current", "lan-dot", "current") }).await
-    );
+    assert!(eventually(|| async { states().await == pair("doh", "current", "dot", "current") }).await);
     assert_eq!(reported(&mut rx), 1, "an unchanged report sends nothing");
 
     // Offline: whatever it last reported.
     drop(ws);
     assert!(eventually(|| async { c.state.edges.hub.session(&edge.id).is_none() }).await);
-    assert_eq!(states().await, pair("lan-doh", "offline", "lan-dot", "offline"));
+    assert_eq!(states().await, pair("doh", "offline", "dot", "offline"));
     assert_eq!(reported(&mut rx), 1, "the session's end");
 
     // Back after the blip with the same report: offline → current is pushed all the same.
     let mut hello = common::edge::hello("b2");
-    hello["cert_roots"] = json!({"lan-dot": new, "lan-doh": new});
+    hello["cert_roots"] = json!({"dot": new, "doh": new});
     let (_ws, _) = edge.session(hello).await;
-    assert!(
-        eventually(|| async { states().await == pair("lan-doh", "current", "lan-dot", "current") }).await
-    );
+    assert!(eventually(|| async { states().await == pair("doh", "current", "dot", "current") }).await);
     assert_eq!(reported(&mut rx), 1, "a hello with an unchanged report");
     assert_eq!(db_i64(&c.state, "SELECT count(*) FROM lanca_roots").await, 1);
 }
@@ -1218,16 +1150,6 @@ async fn listener_states_follow_the_live_reports() {
 async fn the_listener_alert_follows_the_listeners_that_wait() {
     let c = common::start_core(Some(json!({"web": {"tls": "off"}}))).await;
     let edge = FakeEdge::registered(&c, "e1").await;
-    for (id, name) in [("lan-dot", "dns.home.arpa"), ("lan-doh", "doh.home.arpa")] {
-        put_entity(
-            &c,
-            "listeners",
-            json!({"id": id, "name": id, "proto": if id == "lan-dot" { "dot" } else { "doh" },
-                   "bind": if id == "lan-dot" { "192.168.1.1:853" } else { "192.168.1.1:9853" },
-                   "tls": {"managed": name}, "edges": [edge.id]}),
-        )
-        .await;
-    }
     // No delay, so each watcher round decides.
     let (status, body) = put_settings(
         &c,
@@ -1237,7 +1159,7 @@ async fn the_listener_alert_follows_the_listeners_that_wait() {
     assert_eq!(status, StatusCode::OK, "{body}");
     let old = c.state.lanca.load().fingerprint();
     let mut hello = common::edge::hello("b1");
-    hello["cert_roots"] = json!({"lan-dot": old, "lan-doh": old});
+    hello["cert_roots"] = json!({"dot": old, "doh": old});
     let (mut ws, _) = edge.session(hello).await;
     let (status, body) = rotate(&c, json!({"lanca": {"zones": ["home.arpa", "lan.example"]}})).await;
     assert_eq!(status, StatusCode::OK, "{body}");
@@ -1252,7 +1174,7 @@ async fn the_listener_alert_follows_the_listeners_that_wait() {
             .collect::<Vec<_>>()
     };
     let key = format!("lanca_listener_other_root:{}", edge.id);
-    // Each report, once handled (listeners sort lan-doh, lan-dot), then a watcher round: the
+    // Each report, once handled (listeners sort doh, dot), then a watcher round: the
     // alert's title and the listeners it names.
     let mut report = async |roots: Value, want: [&str; 2]| {
         let mut hb = common::edge::heartbeat("b1", Timestamp::now(), 1000, 0);
@@ -1276,44 +1198,35 @@ async fn the_listener_alert_follows_the_listeners_that_wait() {
             })
             .collect::<Vec<_>>()
     };
-    let a = report(json!({"lan-dot": old, "lan-doh": new}), ["current", "other_root"])
+    let a = report(json!({"dot": old, "doh": new}), ["current", "other_root"])
         .await
         .expect("raised");
     assert_eq!(a.state, picket_core::alerts::AlertState::Open);
-    assert_eq!(named(&a), ["lan-dot=other_root"]);
+    assert_eq!(named(&a), ["dot=other_root"]);
     assert!(a.title.contains("from another LAN CA root"), "{}", a.title);
-    let a = report(
-        json!({"lan-dot": old, "lan-doh": old}),
-        ["other_root", "other_root"],
-    )
-    .await
-    .unwrap();
-    assert_eq!(
-        named(&a),
-        ["lan-doh=other_root", "lan-dot=other_root"],
-        "lan-doh joins"
-    );
+    let a = report(json!({"dot": old, "doh": old}), ["other_root", "other_root"])
+        .await
+        .unwrap();
+    assert_eq!(named(&a), ["doh=other_root", "dot=other_root"], "doh joins");
     let a = report(json!({}), ["none", "none"]).await.unwrap();
-    assert_eq!(named(&a), ["lan-doh=none", "lan-dot=none"]);
+    assert_eq!(named(&a), ["doh=none", "dot=none"]);
     assert!(
         a.title.contains("without a certificate from the LAN CA"),
         "{}",
         a.title
     );
-    let a = report(json!({"lan-dot": new}), ["none", "current"])
-        .await
-        .unwrap();
-    assert_eq!(named(&a), ["lan-doh=none"], "lan-dot recovered");
+    let a = report(json!({"dot": new}), ["none", "current"]).await.unwrap();
+    assert_eq!(named(&a), ["doh=none"], "dot recovered");
     assert_eq!(
         (a.state, a.count),
         (picket_core::alerts::AlertState::Open, 1),
         "followed in place"
     );
-    let a = report(json!({"lan-dot": new, "lan-doh": new}), ["current", "current"])
+    let a = report(json!({"dot": new, "doh": new}), ["current", "current"])
         .await
         .unwrap();
     assert_eq!(a.state, picket_core::alerts::AlertState::Resolved);
-    assert_eq!(named(&a), ["lan-doh=none"], "a resolved alert keeps what it said");
+    assert_eq!(named(&a), ["doh=none"], "a resolved alert keeps what it said");
 }
 
 /// R3 (README §2 Clocks): a rotation dates a new root and certificates, so it waits for a
@@ -1330,13 +1243,6 @@ async fn a_rotation_and_signing_wait_for_a_synchronised_clock() {
     )
     .await;
     let edge = FakeEdge::registered(&c, "e1").await;
-    put_entity(
-        &c,
-        "listeners",
-        json!({"id": "lan-dot", "name": "lan-dot", "proto": "dot", "bind": "192.168.1.1:853",
-               "tls": {"managed": "dns.home.arpa"}, "edges": [edge.id]}),
-    )
-    .await;
     let fp = c.state.lanca.load().fingerprint();
     let (_, s) = get(&c, "/settings").await;
     assert_eq!(s["lanca"]["clock_synced"], json!(false));
@@ -1357,7 +1263,7 @@ async fn a_rotation_and_signing_wait_for_a_synchronised_clock() {
     let post = || {
         edge.http
             .post(edge.url("/v1/csr"))
-            .json(&json!({"csr_pem": csr, "listener": "lan-dot"}))
+            .json(&json!({"csr_pem": csr, "listener": "dot"}))
             .send()
     };
     let r = post().await.unwrap();
@@ -1575,13 +1481,6 @@ async fn csrs_refused_for_the_clock_spend_none_of_the_budget() {
     )
     .await;
     let edge = FakeEdge::registered(&c, "e1").await;
-    put_entity(
-        &c,
-        "listeners",
-        json!({"id": "lan-dot", "name": "lan-dot", "proto": "dot", "bind": "192.168.1.1:853",
-               "tls": {"managed": "dns.home.arpa"}, "edges": [edge.id]}),
-    )
-    .await;
     let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
     let csr = rcgen::CertificateParams::new(Vec::<String>::new())
         .unwrap()
@@ -1592,7 +1491,7 @@ async fn csrs_refused_for_the_clock_spend_none_of_the_budget() {
     let post = || {
         edge.http
             .post(edge.url("/v1/csr"))
-            .json(&json!({"csr_pem": csr, "listener": "lan-dot"}))
+            .json(&json!({"csr_pem": csr, "listener": "dot"}))
             .send()
     };
     for i in 0..picket_core::edge_api::api::CSR_PER_WINDOW + 5 {
@@ -1602,46 +1501,6 @@ async fn csrs_refused_for_the_clock_spend_none_of_the_budget() {
     c.state.clock.pin(true);
     let r = post().await.unwrap();
     assert_eq!(r.status(), StatusCode::OK, "{}", r.text().await.unwrap());
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn csr_refuses_declared_core_address_even_if_conflicting_listener_is_stored() {
-    let c = common::start_core(Some(
-        json!({"web": {"tls": "off", "addresses": ["192.168.55.8"]}}),
-    ))
-    .await;
-    let edge = FakeEdge::registered(&c, "e1").await;
-    put_entity(&c, "listeners", json!({"id": "lan-dot", "name": "lan-dot", "proto": "dot", "bind": "192.168.55.9:853", "tls": {"managed": "dns.home.arpa"}, "edges": [edge.id]})).await;
-    // Simulate stale or externally altered stored configuration; the CSR boundary must still refuse it.
-    c.state
-        .config
-        .change(|tx| {
-            let mut l = picket_core::config::store::load_model(tx)?
-                .listeners
-                .remove("lan-dot")
-                .unwrap();
-            l.ips = vec!["::ffff:192.168.55.8".parse().unwrap()];
-            picket_core::config::store::write_listener(tx, &l)?;
-            Ok(())
-        })
-        .await
-        .unwrap();
-    let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
-    let csr = rcgen::CertificateParams::new(Vec::<String>::new())
-        .unwrap()
-        .serialize_request(&key)
-        .unwrap()
-        .pem()
-        .unwrap();
-    let r = edge
-        .http
-        .post(edge.url("/v1/csr"))
-        .json(&json!({"csr_pem": csr, "listener": "lan-dot"}))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(r.status(), StatusCode::FORBIDDEN);
-    assert_eq!(r.json::<Value>().await.unwrap()["error"]["code"], "conflict");
 }
 
 /// A web certificate signed by the instance's LAN CA as a wrong clock would date it: from

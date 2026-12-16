@@ -1,7 +1,6 @@
 import type { Consumer, Consumers } from "@/components/patterns/impact";
-import type { EdgeView, ForwardZoneDef, ListenerDef, LookupProviderDef, ProfileDef, Settings, UpstreamDef, UpstreamGroupDef } from "@/api/types";
-import { canonicalIp, isUnspecified, splitBind } from "./addresses";
-import { addressOnly, type EdgeInterface } from "./inventory";
+import type { ForwardZoneDef, LookupProviderDef, ProfileDef, Settings, UpstreamDef, UpstreamGroupDef } from "@/api/types";
+import { canonicalIp } from "./addresses";
 
 // What uses a Network object, worked out from the configuration the UI already reads, until core
 // serves references itself (API-NEEDS A-6). Core refuses a delete that would leave one of these
@@ -202,27 +201,6 @@ export function zoneUsers(id: string, profiles: ProfileDef[]): Consumer[] {
   return profiles
     .filter((p) => (p.forward_zones ?? []).includes(id))
     .map((p) => ({ kind: "Profile", label: profileLabel(p), to: "/profiles/$profileId" as const, params: { profileId: p.id ?? "" }, effect: "routes this zone's names through it" }));
-}
-
-/**
- * Listeners assigned to this edge can use an interface by name, by its bind IP, or both.
- * Use host addresses from the report, including IPv6 written differently in a listener.
- */
-export function interfaceUses(it: EdgeInterface, edge: Pick<EdgeView, "id">, listeners: ListenerDef[]): Consumer[] {
-  const addresses = new Set(it.addresses.map((a) => canonicalIp(addressOnly(a))));
-  const uses: Consumer[] = [];
-  for (const l of listeners) {
-    if (!(l.edges ?? []).includes(edge.id ?? "")) continue;
-    const named = (l.interfaces ?? []).includes(it.name);
-    const bindIp = canonicalIp(splitBind(l.bind ?? "")?.ip ?? "");
-    const bound = bindIp !== null && !isUnspecified(bindIp) && addresses.has(bindIp);
-    if (!named && !bound) continue;
-    const effects = [];
-    if (bound) effects.push(`listens on ${l.bind}`);
-    if (named) effects.push("accepts queries from it");
-    uses.push({ kind: "Listener", label: l.name || l.id || "", to: "/listeners/$listenerId", params: { listenerId: l.id ?? "" }, effect: effects.join(" and ") });
-  }
-  return uses;
 }
 
 const PLAIN = new Set(["udp", "tcp"]);

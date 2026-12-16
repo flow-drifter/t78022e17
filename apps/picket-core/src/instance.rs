@@ -178,6 +178,7 @@ fn validate_init_settings(opts: &InitOptions) -> Result<crate::settings::Setting
     }
     if let Some(z) = &opts.lanca_zones {
         settings.lanca.zones = lanca::normalize_zones(z).map_err(|e| fail(format!("--lanca-zones: {e}")))?;
+        settings.edge_dns.name = crate::settings::EdgeDnsSettings::default_name(&settings.lanca.zones);
     }
     let issues = crate::settings::validate(&settings);
     if let Some((k, m)) = issues.first() {
@@ -608,6 +609,20 @@ mod tests {
             data_dir: d.to_path_buf(),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn the_edges_name_follows_the_zones_given_at_init() {
+        let d = tempfile::tempdir().unwrap();
+        let zones = Some(vec!["corp.lan".into()]);
+        init(&InitOptions {
+            lanca_zones: zones,
+            ..opts(d.path())
+        })
+        .unwrap();
+        let c = rusqlite::Connection::open(d.path().join("core.db")).unwrap();
+        let settings = crate::config::store::load_model(&c).unwrap().settings;
+        assert_eq!(settings.edge_dns.name, "dns.corp.lan");
     }
 
     #[test]

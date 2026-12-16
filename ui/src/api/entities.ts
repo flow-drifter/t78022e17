@@ -5,7 +5,6 @@ import type {
   FeedDef,
   FeedProviderDef,
   ForwardZoneDef,
-  ListenerDef,
   LookupProviderDef,
   Outcome,
   Page,
@@ -18,7 +17,6 @@ import type {
 } from "./types";
 
 export interface EntityTypes {
-  listeners: ListenerDef;
   profiles: ProfileDef;
   proxies: ProxyDef;
   "sqs-queues": SqsQueueDef;
@@ -36,7 +34,6 @@ export type EntityKind = keyof EntityTypes;
 
 /** The OpenAPI component of each entity, for schema-driven forms. */
 export const ENTITY_SCHEMA: Record<EntityKind, string> = {
-  listeners: "ListenerDef",
   profiles: "ProfileDef",
   proxies: "ProxyDef",
   "sqs-queues": "SqsQueueDef",
@@ -51,7 +48,6 @@ export const ENTITY_SCHEMA: Record<EntityKind, string> = {
 };
 
 export const ENTITY_LABEL: Record<EntityKind, string> = {
-  listeners: "listener",
   profiles: "profile",
   proxies: "proxy",
   "sqs-queues": "SQS queue",

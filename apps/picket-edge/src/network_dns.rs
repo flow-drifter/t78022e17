@@ -184,7 +184,6 @@ fn dns_listener<'a>(cfg: &'a EdgeConfig, link: &Link, family: Family) -> Option<
         cfg.listeners
             .iter()
             .filter(|l| l.proto == ListenerProto::Dns)
-            .filter(|l| l.interfaces.is_empty() || l.interfaces.contains(&link.interface))
             .filter_map(|l| l.bind.parse::<SocketAddr>().ok().map(|b| (l, b)))
             .filter(|(_, b)| serves(*b, family))
     };
@@ -588,7 +587,6 @@ pub fn warn_stop(edge: &Edge) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use picket_api::edge_config::Listener;
     use picket_api::helper::{DnsCoverage, FwNetwork};
     use picket_api::unifi::NetworkAssignment;
     use std::collections::HashMap;
@@ -620,7 +618,6 @@ mod tests {
             id: "dns".into(),
             proto: ListenerProto::Dns,
             bind: bind.into(),
-            interfaces: vec!["br10".into(), "br20".into()],
             ..Default::default()
         }];
         c
@@ -779,8 +776,6 @@ mod tests {
             local: Some(vec![local.parse().unwrap()]),
             state: ListenerState::Bound,
             error: None,
-            interfaces: vec![],
-            api: false,
             tls: None,
         }
     }
@@ -1002,7 +997,6 @@ mod tests {
             id: "dns6".into(),
             proto: ListenerProto::Dns,
             bind: "[fd10::1]:5300".into(),
-            interfaces: vec!["br10".into()],
             ..Default::default()
         });
         let ing = link10();

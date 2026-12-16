@@ -22,8 +22,7 @@ fuzz_target!(|data: &[u8]| {
     if let Ok(s) = std::str::from_utf8(data) {
         let _ = doh::path_profile(s);
         let _ = doh::get_param(Some(s));
-        let names = vec!["dns.home.arpa".to_owned()];
-        if let Some(p) = stream::profile_prefix(s, &names) {
+        if let Some(p) = stream::profile_prefix(s, "dns.home.arpa") {
             assert!(!p.contains('.') && !p.is_empty());
         }
     }

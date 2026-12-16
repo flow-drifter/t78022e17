@@ -1,10 +1,7 @@
 import type { EdgeStatusView } from "@/api/types";
 
 // An edge's network interfaces as the edge reports them (`EdgeStatusView.interfaces`, #125, #7,
-// API-NEEDS A-13). This module is the one place that reads the inventory, for the pickers, the
-// edge page's list and the addresses offered for a listener's bind.
-// Whether a listener fits an edge is not decided from it here: core checks a draft against the
-// same report (`POST /listener-checks`, features/listeners/checks.ts).
+// API-NEEDS A-13). This module is the one place that reads the inventory.
 
 export interface EdgeInterface {
   name: string;
@@ -81,9 +78,6 @@ export function inventoryOf(status: EdgeStatusView | undefined): Inventory {
   return { state: r.state, ...report };
 }
 
-/** Whether an inventory lists interfaces to choose from and check against. */
-export const hasInventory = (inv: Inventory): inv is Extract<Inventory, { items: EdgeInterface[] }> => inv.state === "ok" || inv.state === "stale";
-
 /**
  * An interface's link in words: up with a carrier (traffic can pass), up without one (no cable or
  * peer), or administratively down. Of an offline edge's report it is what the edge last saw.
@@ -96,11 +90,3 @@ export function linkWords(it: Pick<EdgeInterface, "up" | "carrier">): { tone: "o
   if (it.up === true) return { tone: "neutral", word: "Up" };
   return { tone: "neutral", word: "State not reported" };
 }
-
-/** Linux's rule for an interface name, as core checks it: 1 to 15 visible characters, no slash or colon. */
-export function isInterfaceName(s: string): boolean {
-  return s.length >= 1 && s.length <= 15 && /^[\x21-\x7e]+$/.test(s) && !/[/:]/.test(s);
-}
-
-/** A reported address (`192.168.1.1/24`) without its prefix length. */
-export const addressOnly = (a: string): string => a.replace(/\/\d+$/, "");

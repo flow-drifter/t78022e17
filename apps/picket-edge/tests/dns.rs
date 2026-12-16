@@ -188,7 +188,23 @@ fn one_upstream(u: &FakeUpstream, proto: &str) -> Value {
 }
 
 async fn start(cfg: Value, tweak: impl FnOnce(&mut Tuning)) -> Env {
+    start_with_core(MockCore::start().await, cfg, tweak).await
+}
+
+/// [`start`] with a core that signs certificates for `dns.home.arpa`: also returns its CA, once
+/// `listener` serves one.
+async fn start_tls(cfg: Value, listener: &str, tweak: impl FnOnce(&mut Tuning)) -> (Env, String) {
+    let signer = support::CsrSigner::new(&["dns.home.arpa", "*.dns.home.arpa"], (2026, 11, 1));
+    let ca = signer.ca_cert_pem.clone();
     let core = MockCore::start().await;
+    core.with(|s| s.csr_signer = Some(signer));
+    let env = start_with_core(core, cfg, tweak).await;
+    let certs = &env.edge().dns.certs;
+    assert!(wait_until(T, || certs.slot(listener).is_some_and(|s| s.has_cert())).await);
+    (env, ca)
+}
+
+async fn start_with_core(core: MockCore, cfg: Value, tweak: impl FnOnce(&mut Tuning)) -> Env {
     let d = dirs();
     write_edge_json(&d.config, Some(&core), json!({}));
     let id = core.set_config(&cfg);
@@ -846,7 +862,7 @@ async fn special_names_forward_zones_and_any() {
     );
     cfg["listeners"] = json!([
         {"id": "lan-dns", "proto": "dns", "bind": "127.0.0.1:0"},
-        {"id": "lan-doh", "proto": "doh", "bind": "127.0.0.1:0", "ips": ["192.168.1.1"], "tls": {"managed": "dns.home.arpa"}},
+        {"id": "lan-doh", "proto": "doh", "bind": "127.0.0.1:0", "name": "dns.home.arpa"},
     ]);
     cfg["profiles"]["default"]["forward_zones"] =
         json!(["localdomain", "lan-reverse", "lab", "private", "home", "mdns"]);
@@ -916,12 +932,12 @@ async fn special_names_forward_zones_and_any() {
         assert_eq!(udp_q(addr, &Q::new(name, 1)).await.rcode, 0, "{name}");
         assert_eq!(up.seen().last().unwrap().msg.qname, name);
     }
-    // A managed listener name and *.name answer with the listener's IPs.
+    // The edge's own name and *.name answer with its address on the client's network.
     for n in ["dns.home.arpa", "strict.dns.home.arpa"] {
         let m = udp_q(addr, &Q::new(n, 1)).await;
         assert_eq!(
             m.ips(),
-            vec!["192.168.1.1".parse::<std::net::IpAddr>().unwrap()],
+            vec!["127.255.255.254".parse::<std::net::IpAddr>().unwrap()],
             "{n}"
         );
         assert!(m.aa);
@@ -1208,11 +1224,11 @@ async fn profile_choice_and_refusals_over_dns_dot_and_doh() {
     let up = FakeUpstream::plain(ok_upstream()).await;
     let mut cfg = one_upstream(&up, "udp");
     cfg["logging"]["query_waterfall"] = true.into();
-    let signer = support::CsrSigner::new(&["dns.home.arpa", "*.dns.home.arpa"], &[], (2026, 1, 1));
+    let signer = support::CsrSigner::new(&["dns.home.arpa", "*.dns.home.arpa"], (2026, 1, 1));
     cfg["listeners"] = json!([
         {"id": "lan-dns", "proto": "dns", "bind": "127.0.0.1:0"},
-        {"id": "lan-dot", "proto": "dot", "bind": "127.0.0.1:0", "tls": {"managed": "dns.home.arpa"}},
-        {"id": "lan-doh", "proto": "doh", "bind": "127.0.0.1:0", "tls": {"managed": "dns.home.arpa"}},
+        {"id": "lan-dot", "proto": "dot", "bind": "127.0.0.1:0", "name": "dns.home.arpa"},
+        {"id": "lan-doh", "proto": "doh", "bind": "127.0.0.1:0", "name": "dns.home.arpa"},
     ]);
     cfg["profiles"] = json!({
         "default": {"upstream_group": "g"},
@@ -1222,7 +1238,7 @@ async fn profile_choice_and_refusals_over_dns_dot_and_doh() {
     cfg["lan"] = json!({"profile": "default", "additional": ["strict"]});
     let core = MockCore::start().await;
     core.with(|s| s.csr_signer = Some(signer.clone()));
-    let env = start_with_core(core, cfg.clone()).await;
+    let env = start_with_core(core, cfg.clone(), |_| {}).await;
     set_bundles(
         env.edge(),
         vec![("b", bundle("b", BundlePurpose::Block, &["||blocked.example^"]))],
@@ -1432,15 +1448,15 @@ async fn tls_listeners_speak_only_tls_1_3_and_log_one_refusal_per_client_an_hour
     // edge.md §5 (DoT, DoH and the bypass API: TLS 1.3 only); api.md §5 `tls_version_refused`.
     let up = FakeUpstream::plain(ok_upstream()).await;
     let mut cfg = one_upstream(&up, "udp");
-    let signer = support::CsrSigner::new(&["dns.home.arpa", "*.dns.home.arpa"], &[], (2026, 1, 1));
+    let signer = support::CsrSigner::new(&["dns.home.arpa", "*.dns.home.arpa"], (2026, 1, 1));
     cfg["listeners"] = json!([
         {"id": "lan-dns", "proto": "dns", "bind": "127.0.0.1:0"},
-        {"id": "lan-dot", "proto": "dot", "bind": "127.0.0.1:0", "tls": {"managed": "dns.home.arpa"}},
-        {"id": "lan-doh", "proto": "doh", "bind": "127.0.0.1:0", "api": true, "tls": {"managed": "dns.home.arpa"}},
+        {"id": "lan-dot", "proto": "dot", "bind": "127.0.0.1:0", "name": "dns.home.arpa"},
+        {"id": "lan-doh", "proto": "doh", "bind": "127.0.0.1:0", "name": "dns.home.arpa"},
     ]);
     let core = MockCore::start().await;
     core.with(|s| s.csr_signer = Some(signer.clone()));
-    let env = start_with_core(core, cfg).await;
+    let env = start_with_core(core, cfg, |_| {}).await;
     let edge = Arc::clone(env.edge());
     assert!(
         wait_until(T, || ["lan-dot", "lan-doh"].iter().all(|l| edge
@@ -1561,14 +1577,14 @@ async fn old_hellos_are_reported_and_refusals_key_on_the_device() {
     use picket_edge::neighbours::Change;
     let up = FakeUpstream::plain(ok_upstream()).await;
     let mut cfg = one_upstream(&up, "udp");
-    let signer = support::CsrSigner::new(&["dns.home.arpa", "*.dns.home.arpa"], &[], (2026, 1, 1));
+    let signer = support::CsrSigner::new(&["dns.home.arpa", "*.dns.home.arpa"], (2026, 1, 1));
     cfg["listeners"] = json!([
         {"id": "lan-dns", "proto": "dns", "bind": "127.0.0.1:0"},
-        {"id": "lan-dot", "proto": "dot", "bind": "127.0.0.1:0", "tls": {"managed": "dns.home.arpa"}},
+        {"id": "lan-dot", "proto": "dot", "bind": "127.0.0.1:0", "name": "dns.home.arpa"},
     ]);
     let core = MockCore::start().await;
     core.with(|s| s.csr_signer = Some(signer.clone()));
-    let env = start_with_core(core, cfg).await;
+    let env = start_with_core(core, cfg, |_| {}).await;
     let edge = Arc::clone(env.edge());
     assert!(
         wait_until(T, || edge.dns.certs.slot("lan-dot").is_some_and(|s| s.has_cert())).await,
@@ -1663,46 +1679,24 @@ async fn old_hellos_are_reported_and_refusals_key_on_the_device() {
     env.shutdown().await;
 }
 
-async fn start_with_core(core: MockCore, cfg: Value) -> Env {
-    let d = dirs();
-    write_edge_json(&d.config, Some(&core), json!({}));
-    let id = core.set_config(&cfg);
-    let r = service::start(
-        Options {
-            config: Some(d.config.clone()),
-            data_dir: Some(d.data.clone()),
-            runtime_dir: d.run.clone(),
-        },
-        tuning(&d),
-        |_| {},
-    )
-    .await
-    .unwrap();
-    let edge = Arc::clone(&r.edge);
-    assert!(wait_until(T, || crate::support::live(&edge, id.as_str())).await);
-    assert!(wait_until(T, || !edge.dns.listeners.local_addrs("lan-dns").is_empty()).await);
-    Env { core, _d: d, r }
-}
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn managed_certificates_renew_and_survive_restarts() {
     let up = FakeUpstream::plain(ok_upstream()).await;
     let mut cfg = one_upstream(&up, "udp");
     cfg["listeners"] = json!([
         {"id": "lan-dns", "proto": "dns", "bind": "127.0.0.1:0"},
-        {"id": "lan-dot", "proto": "dot", "bind": "127.0.0.1:0", "ips": ["192.168.1.1"], "tls": {"managed": "dns.home.arpa"}},
+        {"id": "lan-dot", "proto": "dot", "bind": "127.0.0.1:0", "name": "dns.home.arpa"},
     ]);
     // An old leaf (issued in 2020): past its 265 days, so the edge asks again at once.
     let core = MockCore::start().await;
     core.with(|s| {
         s.csr_signer = Some(support::CsrSigner::new(
             &["dns.home.arpa", "*.dns.home.arpa"],
-            &["192.168.1.1"],
             (2020, 1, 1),
         ));
         s.csr_fail = 1;
     });
-    let env = start_with_core(core, cfg).await;
+    let env = start_with_core(core, cfg, |_| {}).await;
     let edge = Arc::clone(env.edge());
     // The first request fails (503) and is retried with backoff.
     assert!(
@@ -1717,7 +1711,6 @@ async fn managed_certificates_renew_and_survive_restarts() {
     env.core.with(|s| {
         s.csr_signer = Some(support::CsrSigner::new(
             &["dns.home.arpa", "*.dns.home.arpa"],
-            &["192.168.1.1"],
             (2026, 11, 1),
         ))
     });
@@ -1744,11 +1737,11 @@ async fn managed_certificates_renew_and_survive_restarts() {
         std::fs::metadata(&key).unwrap().permissions().mode() & 0o777,
         0o600
     );
-    // The listener's IPs change: the SANs no longer match, so a new leaf is requested.
+    // The listener's name changes: the SANs no longer match, so a new leaf is requested.
     let mut cfg2 = one_upstream(&up, "udp");
     cfg2["listeners"] = json!([
         {"id": "lan-dns", "proto": "dns", "bind": "127.0.0.1:0"},
-        {"id": "lan-dot", "proto": "dot", "bind": "127.0.0.1:0", "ips": ["192.168.1.2"], "tls": {"managed": "dns.home.arpa"}},
+        {"id": "lan-dot", "proto": "dot", "bind": "127.0.0.1:0", "name": "other.home.arpa"},
     ]);
     env.set_config(&cfg2).await;
     assert!(wait_until(T, || env.core.with(|s| s.csrs.len()) > n).await);
@@ -1770,9 +1763,9 @@ async fn managed_certificates_follow_the_lanca_root() {
     let up = FakeUpstream::plain(ok_upstream()).await;
     let listeners = json!([
         {"id": "lan-dns", "proto": "dns", "bind": "127.0.0.1:0"},
-        {"id": "lan-dot", "proto": "dot", "bind": "127.0.0.1:0", "ips": ["192.168.1.1"], "tls": {"managed": "dns.home.arpa"}},
+        {"id": "lan-dot", "proto": "dot", "bind": "127.0.0.1:0", "name": "dns.home.arpa"},
     ]);
-    let signer = |d| support::CsrSigner::new(&["dns.home.arpa", "*.dns.home.arpa"], &["192.168.1.1"], d);
+    let signer = |d| support::CsrSigner::new(&["dns.home.arpa", "*.dns.home.arpa"], d);
     let (a, b, c) = (
         signer((2026, 11, 1)),
         signer((2026, 11, 1)),
@@ -1783,7 +1776,7 @@ async fn managed_certificates_follow_the_lanca_root() {
     cfg["lanca_root"] = json!(root_fp(&a));
     let core = MockCore::start().await;
     core.with(|s| s.csr_signer = Some(a.clone()));
-    let env = start_with_core(core, cfg).await;
+    let env = start_with_core(core, cfg, |_| {}).await;
     let edge = Arc::clone(env.edge());
     let root = || edge.dns.certs.slot("lan-dot").unwrap().info().root.clone();
     assert!(wait_until(T, || root() == Some(root_fp(&a))).await);
@@ -2806,7 +2799,7 @@ async fn sync_lookups_block_fail_modes_and_late_answers() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn listeners_rebind_keep_unchanged_sockets_and_report_rejects() {
+async fn listeners_rebind_and_keep_unchanged_sockets() {
     let up = FakeUpstream::plain(ok_upstream()).await;
     let mut cfg = one_upstream(&up, "udp");
     cfg["listeners"] = json!([
@@ -2826,7 +2819,7 @@ async fn listeners_rebind_keep_unchanged_sockets_and_report_rejects() {
     // A config change that drops "other" and keeps "lan-dns": lan-dns keeps its socket.
     let mut c = cfg.clone();
     c["listeners"] = json!([
-        {"id": "lan-dns", "proto": "dns", "bind": "127.0.0.1:0", "limits": {"udp_payload": 1400}},
+        {"id": "lan-dns", "proto": "dns", "bind": "127.0.0.1:0"},
     ]);
     env.set_config(&c).await;
     assert!(wait_until(T, || edge.dns.listeners.status().len() == 1).await);
@@ -2852,7 +2845,7 @@ async fn listeners_rebind_keep_unchanged_sockets_and_report_rejects() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn allowed_binds_reject_and_bind_failures_hold_listener_failed() {
+async fn bind_failures_hold_listener_failed() {
     let up = FakeUpstream::plain(ok_upstream()).await;
     // A DNS listener binds UDP and TCP on its port, so the busy port is held in both: holding
     // only UDP let the retry fail on TCP whenever another test's socket used that TCP port
@@ -2867,86 +2860,16 @@ async fn allowed_binds_reject_and_bind_failures_hold_listener_failed() {
     let mut cfg = one_upstream(&up, "udp");
     cfg["listeners"] = json!([
         {"id": "lan-dns", "proto": "dns", "bind": "127.0.0.1:0"},
-        {"id": "nope", "proto": "dns", "bind": "127.0.0.1:1"},
         {"id": "busy", "proto": "dns", "bind": format!("127.0.0.1:{busy_port}")},
     ]);
-    let core = MockCore::start().await;
-    let d = dirs();
-    write_edge_json(
-        &d.config,
-        Some(&core),
-        json!({"allowed_binds": ["127.0.0.1:0", format!("127.0.0.1:{busy_port}")]}),
-    );
-    let id = core.set_config(&cfg);
-    let r = service::start(
-        Options {
-            config: Some(d.config.clone()),
-            data_dir: Some(d.data.clone()),
-            runtime_dir: d.run.clone(),
-        },
-        tuning(&d),
-        |_| {},
-    )
-    .await
-    .unwrap();
-    let edge = Arc::clone(&r.edge);
-    assert!(wait_until(T, || crate::support::live(&edge, id.as_str())).await);
+    let env = start(cfg, |_| {}).await;
+    let edge = Arc::clone(env.edge());
     let kind = picket_api::session::condition_kind::LISTENER_FAILED;
     assert!(wait_until(T, || edge.conditions.is_set(kind, Some("busy"))).await);
-    assert!(
-        wait_until(T, || core.with(|s| s
-            .logs
-            .iter()
-            .any(|l| l["kind"] == "listener_rejected" && l["listener"] == "nope")))
-        .await
-    );
     // The port frees up: the retry binds it and the condition clears.
     drop(busy);
     assert!(wait_until(T, || !edge.conditions.is_set(kind, Some("busy"))).await);
     assert!(wait_until(T, || edge.dns.listeners.all_bound()).await);
-    r.shutdown().await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn interfaces_drop_udp_from_other_interfaces() {
-    let up = FakeUpstream::plain(ok_upstream()).await;
-    let mut cfg = one_upstream(&up, "udp");
-    cfg["listeners"] = json!([
-        {"id": "lan-dns", "proto": "dns", "bind": "127.0.0.1:0", "interfaces": ["no-such-if0"]},
-    ]);
-    let env = start(cfg, |_| {}).await;
-    assert!(udp(env.dns(), &Q::new("x.example", 1).bytes()).await.is_none());
-    assert!(env.edge().metrics.snapshot().rejected >= 1);
-    assert_eq!(up.count(), 0);
-    env.shutdown().await;
-}
-
-/// A listener probe proves TCP as a redirected client meets it: a listener whose `interfaces`
-/// refuse connections to its address answers the probe's UDP test query (that one is let through
-/// whatever is listed) and accepts the TCP connection, yet isn't proven.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_listener_probe_needs_a_tcp_answer_not_just_a_connection() {
-    let up = FakeUpstream::plain(ok_upstream()).await;
-    let mut cfg = one_upstream(&up, "udp");
-    cfg["listeners"] = json!([
-        {"id": "lan-dns", "proto": "dns", "bind": "127.0.0.1:0", "interfaces": ["no-such-if0"]},
-        {"id": "open", "proto": "dns", "bind": "127.0.0.1:0"},
-    ]);
-    let env = start(cfg, |_| {}).await;
-    let edge = Arc::clone(env.edge());
-    assert!(wait_until(T, || !edge.dns.listeners.local_addrs("open").is_empty()).await);
-    let open = env.addr("open");
-    let mut proven = false;
-    let end = std::time::Instant::now() + T;
-    while !proven && std::time::Instant::now() < end {
-        proven = picket_edge::dns::pipeline::probe_listener(&edge, open).await;
-        if !proven {
-            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-        }
-    }
-    assert!(proven, "the unrestricted listener answers over UDP and TCP");
-    assert!(!picket_edge::dns::pipeline::probe_listener(&edge, env.addr("lan-dns")).await);
-    assert_eq!(up.count(), 0, "the test query is answered by the edge itself");
     env.shutdown().await;
 }
 
@@ -3136,95 +3059,6 @@ fn self_signed(name: &str) -> (String, String) {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn file_certificates_reload_on_change() {
-    let up = FakeUpstream::plain(ok_upstream()).await;
-    let tmp = tempfile::tempdir().unwrap();
-    let (c1, k1) = self_signed("dot.example.lan");
-    let cert = tmp.path().join("cert.pem");
-    let key = tmp.path().join("key.pem");
-    std::fs::write(&cert, &c1).unwrap();
-    std::fs::write(&key, &k1).unwrap();
-    let mut cfg = one_upstream(&up, "udp");
-    cfg["listeners"] = json!([
-        {"id": "lan-dns", "proto": "dns", "bind": "127.0.0.1:0"},
-        {"id": "lan-dot", "proto": "dot", "bind": "127.0.0.1:0",
-         "tls": {"cert_file": cert.to_str().unwrap(), "key_file": key.to_str().unwrap()}},
-    ]);
-    cfg["profiles"]["strict"] = json!({"upstream_group": "g", "block": ["b"]});
-    let env = start(cfg, |_| {}).await;
-    set_bundles(
-        env.edge(),
-        vec![("b", bundle("b", BundlePurpose::Block, &["||blocked.example^"]))],
-    );
-    let edge = Arc::clone(env.edge());
-    assert!(wait_until(T, || edge.dns.certs.slot("lan-dot").is_some_and(|s| s.has_cert())).await);
-    let q = Q::new("blocked.example", 1).bytes();
-    let r = dot(
-        env.addr("lan-dot"),
-        "dot.example.lan",
-        &c1,
-        std::slice::from_ref(&q),
-    )
-    .await
-    .unwrap();
-    assert_eq!(parse(&r[0]).rcode, 0);
-    // The SNI prefix works for a file certificate's names too.
-    let r = dot(
-        env.addr("lan-dot"),
-        "strict.dot.example.lan",
-        &c1,
-        std::slice::from_ref(&q),
-    )
-    .await;
-    // (the certificate doesn't cover strict.dot.example.lan, so a strict client refuses it)
-    assert!(r.is_err() || parse(&r.unwrap()[0]).ede_codes() == vec![15, 4]);
-    // New files: served without a rebind.
-    let (c2, k2) = self_signed("dot.example.lan");
-    tokio::time::sleep(Duration::from_millis(20)).await;
-    std::fs::write(&key, &k2).unwrap();
-    std::fs::write(&cert, &c2).unwrap();
-    let port = env.addr("lan-dot");
-    assert!(
-        wait_until(T, || {
-            let s = edge.dns.certs.slot("lan-dot").unwrap();
-            s.info().last_error.is_none() && s.has_cert()
-        })
-        .await
-    );
-    let mut ok = false;
-    for _ in 0..100 {
-        if let Ok(r) = dot(port, "dot.example.lan", &c2, std::slice::from_ref(&q)).await
-            && !r.is_empty()
-        {
-            ok = true;
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-    assert!(ok, "the new certificate is served");
-    assert_eq!(env.addr("lan-dot"), port, "no rebind");
-    // A broken pair keeps the last good one.
-    std::fs::write(&cert, b"not a certificate").unwrap();
-    assert!(
-        wait_until(T, || edge
-            .dns
-            .certs
-            .slot("lan-dot")
-            .unwrap()
-            .info()
-            .last_error
-            .is_some())
-        .await
-    );
-    assert!(
-        dot(port, "dot.example.lan", &c2, std::slice::from_ref(&q))
-            .await
-            .is_ok()
-    );
-    env.shutdown().await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn http_json_lookups_use_the_edges_http_client_and_resolver() {
     use http_body_util::Full;
     use hyper_util::rt::{TokioExecutor, TokioIo};
@@ -3359,34 +3193,32 @@ async fn doh_and_tcp_listener_edges() {
     let up = FakeUpstream::plain(ok_upstream()).await;
     let mut cfg = one_upstream(&up, "udp");
     cfg["logging"]["query_waterfall"] = true.into();
-    let (c, k) = self_signed("dns.example.lan");
-    let tmp = tempfile::tempdir().unwrap();
-    std::fs::write(tmp.path().join("c.pem"), &c).unwrap();
-    std::fs::write(tmp.path().join("k.pem"), &k).unwrap();
     cfg["listeners"] = json!([
-        {"id": "lan-dns", "proto": "dns", "bind": "127.0.0.1:0", "limits": {"idle_timeout_ms": 1000, "max_connections": 2}},
-        {"id": "lan-doh", "proto": "doh", "bind": "127.0.0.1:0",
-         "tls": {"cert_file": tmp.path().join("c.pem").to_str().unwrap(), "key_file": tmp.path().join("k.pem").to_str().unwrap()}},
+        {"id": "lan-dns", "proto": "dns", "bind": "127.0.0.1:0"},
+        {"id": "lan-doh", "proto": "doh", "bind": "127.0.0.1:0", "name": "dns.home.arpa"},
     ]);
-    let env = start(cfg, |_| {}).await;
+    let (env, c) = start_tls(cfg, "lan-doh", |t| {
+        t.dns.listener_limits.idle_timeout = Duration::from_millis(1000);
+        t.dns.listener_limits.max_connections = 2;
+    })
+    .await;
     let edge = Arc::clone(env.edge());
-    assert!(wait_until(T, || edge.dns.certs.slot("lan-doh").is_some_and(|s| s.has_cert())).await);
     let doh_addr = env.addr("lan-doh");
     let q = Q::new("www.example.com", 1).bytes();
     // GET and POST.
-    let (st, _, body) = doh(doh_addr, "dns.example.lan", &c, "/dns-query", &q, true, &[]).await;
+    let (st, _, body) = doh(doh_addr, "dns.home.arpa", &c, "/dns-query", &q, true, &[]).await;
     assert_eq!(st, 200);
     assert_eq!(parse(&body).rcode, 0);
-    let (st, _, _) = doh(doh_addr, "dns.example.lan", &c, "/dns-query", &q, false, &[]).await;
+    let (st, _, _) = doh(doh_addr, "dns.home.arpa", &c, "/dns-query", &q, false, &[]).await;
     assert_eq!(st, 200);
     let rec = env.q_record("www.example.com").await;
     assert_eq!(env.delivery(&rec).await["outcome"], "http_handoff");
     // Other paths 404; a query with QR set gets no reply (400).
-    let (st, _, _) = doh(doh_addr, "dns.example.lan", &c, "/other", &q, true, &[]).await;
+    let (st, _, _) = doh(doh_addr, "dns.home.arpa", &c, "/other", &q, true, &[]).await;
     assert_eq!(st, 404);
     let mut qr = q.clone();
     qr[2] |= 0x80;
-    let (st, _, _) = doh(doh_addr, "dns.example.lan", &c, "/dns-query", &qr, false, &[]).await;
+    let (st, _, _) = doh(doh_addr, "dns.home.arpa", &c, "/dns-query", &qr, false, &[]).await;
     assert_eq!(st, 400);
     // TCP: at most max_connections; an idle connection is closed.
     let addr = env.dns();
@@ -3553,7 +3385,7 @@ async fn firewall_ensure_covers_every_answer_with_addresses() {
         json!({"up1": plain_upstream(&up, "udp"), "corpdns": plain_upstream(&corp, "udp")}),
     );
     cfg["listeners"] = json!([
-        {"id": "lan-dns", "proto": "dns", "bind": "127.0.0.1:0", "ips": ["192.168.1.2"], "tls": {"managed": "dns.home.arpa"}},
+        {"id": "lan-dns", "proto": "dns", "bind": "127.0.0.1:0", "name": "dns.home.arpa"},
     ]);
     cfg["profiles"]["default"]["forward_zones"] = json!(["corp"]);
     cfg["profiles"]["default"]["allow"] = json!(["ok"]);
@@ -3697,105 +3529,34 @@ async fn a_wildcard_listener_answers_only_known_networks() {
     env.shutdown().await;
 }
 
-/// Issue #601: a listener's `interfaces` admit each query, not only the connection. Once the
-/// interface a TCP connection arrived on is removed from the list, the connection's next query
-/// isn't served and the connection ends.
+/// A DoT client without a profile gets no reply at all: Android's automatic Private DNS would take
+/// even a refusal as proof that the server works. One that names a profile is told why.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn removing_an_interface_ends_its_open_stream_connections() {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+async fn a_dot_client_without_a_profile_is_disconnected() {
     let up = FakeUpstream::plain(ok_upstream()).await;
     let mut cfg = one_upstream(&up, "udp");
-    cfg["listeners"] = json!([
-        {"id": "lan-dns", "proto": "dns", "bind": "127.255.255.254:0", "interfaces": ["lo"]},
-    ]);
-    let env = start(cfg.clone(), |_| {}).await;
-    let edge = Arc::clone(env.edge());
-    let mut s = tokio::net::TcpStream::connect(env.dns()).await.unwrap();
-    let ask = |name: &str| {
-        let q = Q::new(name, 1).bytes();
-        let mut f = u16::try_from(q.len()).unwrap().to_be_bytes().to_vec();
-        f.extend_from_slice(&q);
-        f
-    };
-    s.write_all(&ask("x.example")).await.unwrap();
-    let mut len = [0u8; 2];
-    tokio::time::timeout(T, s.read_exact(&mut len))
-        .await
-        .unwrap()
-        .unwrap();
-    let mut reply = vec![0u8; usize::from(u16::from_be_bytes(len))];
-    s.read_exact(&mut reply).await.unwrap();
-    assert_eq!(parse(&reply).rcode, 0, "served while `lo` is listed");
-
-    cfg["listeners"][0]["interfaces"] = json!(["no-such-if0"]);
-    env.set_config(&cfg).await;
-    assert!(
-        wait_until(T, || {
-            edge.dns
-                .listeners
-                .status()
-                .iter()
-                .any(|l| l.id == "lan-dns" && l.interfaces == ["no-such-if0"])
-        })
-        .await
-    );
-    s.write_all(&ask("y.example")).await.unwrap();
-    // Closed at once (well inside the 10 s idle timeout) and with no reply.
-    let mut b = [0u8; 1];
-    let r = tokio::time::timeout(Duration::from_secs(5), s.read(&mut b)).await;
-    assert!(
-        matches!(r, Ok(Ok(0)) | Ok(Err(_))),
-        "the connection ends without serving the query: {r:?}"
-    );
-    env.shutdown().await;
-}
-
-/// Issue #601: the same for DoH. A request on a connection whose interface left the listener
-/// is refused (403), and the connection is closed.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn removing_an_interface_ends_its_open_doh_connections() {
-    use http_body_util::BodyExt as _;
-    let up = FakeUpstream::plain(ok_upstream()).await;
-    let mut cfg = one_upstream(&up, "udp");
-    let (c, k) = self_signed("dns.example.lan");
-    let tmp = tempfile::tempdir().unwrap();
-    std::fs::write(tmp.path().join("c.pem"), &c).unwrap();
-    std::fs::write(tmp.path().join("k.pem"), &k).unwrap();
     cfg["listeners"] = json!([
         {"id": "lan-dns", "proto": "dns", "bind": "127.0.0.1:0"},
-        {"id": "lan-doh", "proto": "doh", "bind": "127.255.255.254:0", "interfaces": ["lo"],
-         "tls": {"cert_file": tmp.path().join("c.pem").to_str().unwrap(), "key_file": tmp.path().join("k.pem").to_str().unwrap()}},
+        {"id": "lan-dot", "proto": "dot", "bind": "127.0.0.1:0", "name": "dns.home.arpa"},
     ]);
-    let env = start(cfg.clone(), |_| {}).await;
-    let edge = Arc::clone(env.edge());
-    assert!(wait_until(T, || edge.dns.certs.slot("lan-doh").is_some_and(|s| s.has_cert())).await);
-    let q = Q::new("x.example", 1).bytes();
-    let mut s = doh_conn(env.addr("lan-doh"), &c).await;
-    let r = s.send_request(doh_post(Some(q.len()), whole(&q))).await.unwrap();
-    assert_eq!(r.status(), 200);
-    let body = r.into_body().collect().await.unwrap().to_bytes();
-    assert_eq!(parse(&body).rcode, 0, "served while `lo` is listed");
-
-    cfg["listeners"][1]["interfaces"] = json!(["no-such-if0"]);
-    env.set_config(&cfg).await;
-    assert!(
-        wait_until(T, || {
-            edge.dns
-                .listeners
-                .status()
-                .iter()
-                .any(|l| l.id == "lan-doh" && l.interfaces == ["no-such-if0"])
-        })
+    let (env, ca) = start_tls(cfg, "lan-dot", |_| {}).await;
+    let edge = env.edge();
+    let at = env.addr("lan-dot");
+    let ask = async |sni: &str| dot(at, sni, &ca, &[Q::new("x.example", 1).bytes()]).await;
+    assert_eq!(parse(&ask("dns.home.arpa").await.unwrap()[0]).rcode, 0);
+    let mut none = picket_edge::testkit::assignment("default", vec![]);
+    none.networks[0].profile = None;
+    let version = edge.active().config_version.clone().unwrap();
+    picket_edge::testkit::hold(edge, none, &version);
+    let closed = tokio::time::timeout(Duration::from_secs(2), ask("dns.home.arpa"))
         .await
-    );
-    // Refused if the request still gets through before the connection closes.
-    if let Ok(r) = s.send_request(doh_post(Some(q.len()), whole(&q))).await {
-        assert_eq!(r.status(), 403, "not served once `lo` left the listener");
-    }
+        .expect("closed at once");
     assert!(
-        wait_until(Duration::from_secs(5), || s.is_closed()).await,
-        "the connection is closed"
+        closed.as_ref().map_or(true, |r| r.concat().is_empty()),
+        "{closed:?}"
     );
+    let named = ask("default.dns.home.arpa").await.unwrap();
+    assert_eq!(parse(&named[0]).rcode, 5);
     env.shutdown().await;
 }
 
@@ -3872,46 +3633,44 @@ async fn upstream_changes_never_reuse_old_answers() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_torn_certificate_store_still_serves_dot_after_a_restart_without_core() {
     let up = FakeUpstream::plain(ok_upstream()).await;
-    let listeners = |ip: &str| {
+    let listeners = |name: &str| {
         json!([
             {"id": "lan-dns", "proto": "dns", "bind": "127.0.0.1:0"},
-            {"id": "lan-dot", "proto": "dot", "bind": "127.0.0.1:0", "ips": [ip], "tls": {"managed": "dns.home.arpa"}},
+            {"id": "lan-dot", "proto": "dot", "bind": "127.0.0.1:0", "name": name},
         ])
     };
     let mut cfg = one_upstream(&up, "udp");
-    cfg["listeners"] = listeners("192.168.1.1");
+    cfg["listeners"] = listeners("dns.home.arpa");
     let core = MockCore::start().await;
-    let signer =
-        |ip: &str| support::CsrSigner::new(&["dns.home.arpa", "*.dns.home.arpa"], &[ip], (2026, 11, 1));
-    let first = signer("192.168.1.1");
+    let signer = |name: &str| support::CsrSigner::new(&[name, &format!("*.{name}")], (2026, 11, 1));
+    let first = signer("dns.home.arpa");
     let ca = first.ca_cert_pem.clone();
     core.with(|s| s.csr_signer = Some(first));
-    let env = start_with_core(core, cfg.clone()).await;
+    let env = start_with_core(core, cfg.clone(), |_| {}).await;
     let edge = Arc::clone(env.edge());
     assert!(wait_until(T, || edge.dns.certs.slot("lan-dot").is_some_and(|s| s.has_cert())).await);
-    // The listener's IPs change: a second leaf replaces the first, which is kept.
-    let mut second = signer("192.168.1.2");
+    // The listener's name changes: a second leaf replaces the first, which is kept.
+    let mut second = signer("other.home.arpa");
     second.ca_key_pem = env
         .core
         .with(|s| s.csr_signer.as_ref().unwrap().ca_key_pem.clone());
     second.ca_cert_pem = ca.clone();
     env.core.with(|s| s.csr_signer = Some(second));
-    cfg["listeners"] = listeners("192.168.1.2");
+    cfg["listeners"] = listeners("other.home.arpa");
     env.set_config(&cfg).await;
-    let ip2: std::net::IpAddr = "192.168.1.2".parse().unwrap();
     assert!(
         wait_until(T, || edge
             .dns
             .certs
             .slot("lan-dot")
-            .is_some_and(|s| s.info().ip_sans.contains(&ip2)))
+            .is_some_and(|s| s.info().names.contains(&"other.home.arpa".to_owned())))
         .await
     );
     drop(edge);
     let Env { core, _d: d, r } = env;
     r.shutdown().await;
     drop(core);
-    // The current pair is torn. The previous pair holds the first leaf (192.168.1.1).
+    // The current pair is torn. The previous pair holds the first leaf (dns.home.arpa).
     let prev_leaf = rustls_pki_types::CertificateDer::pem_file_iter(d.data.join("tls/lan-dot.prev.pem"))
         .unwrap()
         .next()
@@ -3939,9 +3698,8 @@ async fn a_torn_certificate_store_still_serves_dot_after_a_restart_without_core(
     );
     assert!(wait_until(T, || !edge.dns.listeners.local_addrs("lan-dot").is_empty()).await);
     // ER9: it is the previous certificate, by its SANs and by what the handshake presents.
-    let ip1: std::net::IpAddr = "192.168.1.1".parse().unwrap();
     let info = edge.dns.certs.slot("lan-dot").unwrap().info();
-    assert_eq!(info.ip_sans, vec![ip1], "the previous leaf's SANs: {info:?}");
+    assert!(info.names.contains(&"dns.home.arpa".to_owned()), "{info:?}");
     let dot_addr = edge.dns.listeners.local_addrs("lan-dot")[0];
     let tcp = tokio::net::TcpStream::connect(dot_addr).await.unwrap();
     let tls = tokio_rustls::TlsConnector::from(client_tls(&ca, &[]))
@@ -3989,17 +3747,14 @@ async fn stream_connections_are_capped_per_source_and_trickling_isnt_progress() 
     use picket_edge::dns::listeners::share::PER_SOURCE_CONNECTIONS;
     let up = FakeUpstream::plain(ok_upstream()).await;
     let mut cfg = one_upstream(&up, "udp");
-    let (c, k) = self_signed("dns.example.lan");
-    let tmp = tempfile::tempdir().unwrap();
-    std::fs::write(tmp.path().join("c.pem"), &c).unwrap();
-    std::fs::write(tmp.path().join("k.pem"), &k).unwrap();
     cfg["listeners"] = json!([
-        {"id": "lan-dns", "proto": "dns", "bind": "127.0.0.1:0", "limits": {"idle_timeout_ms": 8000}},
-        {"id": "slow", "proto": "dns", "bind": "127.0.0.1:0", "limits": {"idle_timeout_ms": 1000}},
-        {"id": "lan-dot", "proto": "dot", "bind": "127.0.0.1:0",
-         "tls": {"cert_file": tmp.path().join("c.pem").to_str().unwrap(), "key_file": tmp.path().join("k.pem").to_str().unwrap()}},
+        {"id": "lan-dns", "proto": "dns", "bind": "127.0.0.1:0"},
+        {"id": "lan-dot", "proto": "dot", "bind": "127.0.0.1:0", "name": "dns.home.arpa"},
     ]);
-    let env = start(cfg, |_| {}).await;
+    let (env, _) = start_tls(cfg, "lan-dot", |t| {
+        t.dns.listener_limits.idle_timeout = Duration::from_millis(8000);
+    })
+    .await;
     let edge = Arc::clone(env.edge());
     assert!(wait_until(T, || !edge.dns.listeners.local_addrs("lan-dot").is_empty()).await);
     let shares = Arc::clone(&edge.dns.listeners.shares);
@@ -4032,8 +3787,8 @@ async fn stream_connections_are_capped_per_source_and_trickling_isnt_progress() 
     drop(held);
     assert!(wait_until(T, || shares.connections(&me) == 0).await);
     // Trickling bytes of a frame that never completes isn't progress: closed after the idle
-    // timeout (1 s) although bytes keep arriving.
-    let s = tokio::net::TcpStream::connect(env.addr("slow")).await.unwrap();
+    // timeout (8 s) although bytes keep arriving.
+    let s = tokio::net::TcpStream::connect(env.dns()).await.unwrap();
     let (mut rd, mut wr) = s.into_split();
     let trickle = tokio::spawn(async move {
         use tokio::io::AsyncWriteExt;
@@ -4042,7 +3797,7 @@ async fn stream_connections_are_capped_per_source_and_trickling_isnt_progress() 
             reason = "test mock server/client I/O where peer may disconnect"
         )]
         let _ = wr.write_all(&[0x01, 0x00]).await; // a 256-byte frame...
-        for _ in 0..50 {
+        for _ in 0..150 {
             tokio::time::sleep(Duration::from_millis(100)).await;
             if wr.write_all(&[0]).await.is_err() {
                 return;
@@ -4051,7 +3806,7 @@ async fn stream_connections_are_capped_per_source_and_trickling_isnt_progress() 
     });
     use tokio::io::AsyncReadExt;
     let mut b = [0u8; 16];
-    let r = tokio::time::timeout(Duration::from_secs(4), rd.read(&mut b)).await;
+    let r = tokio::time::timeout(Duration::from_secs(12), rd.read(&mut b)).await;
     assert!(
         matches!(r, Ok(Ok(0)) | Ok(Err(_))),
         "closed while trickling: {r:?}"
@@ -4069,10 +3824,13 @@ async fn a_client_that_never_reads_loses_its_connection() {
     let up = FakeUpstream::plain(ok_upstream()).await;
     let mut cfg = one_upstream(&up, "udp");
     cfg["listeners"] = json!([
-        {"id": "lan-dns", "proto": "dns", "bind": "127.0.0.1:0", "limits": {"idle_timeout_ms": 600000}},
+        {"id": "lan-dns", "proto": "dns", "bind": "127.0.0.1:0"},
     ]);
     cfg["limits"] = json!({"client_qps": 100000, "client_inflight": 4096});
-    let env = start(cfg, |_| {}).await;
+    let env = start(cfg, |t| {
+        t.dns.listener_limits.idle_timeout = Duration::from_millis(600000);
+    })
+    .await;
     let edge = Arc::clone(env.edge());
     let sock = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None).unwrap();
     sock.set_recv_buffer_size(2048).unwrap();
@@ -4122,7 +3880,7 @@ async fn doh_conn(addr: std::net::SocketAddr, ca: &str) -> hyper::client::conn::
     let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
     let tls = tokio_rustls::TlsConnector::from(client_tls(ca, &[b"h2"]))
         .connect(
-            rustls_pki_types::ServerName::try_from("dns.example.lan".to_owned()).unwrap(),
+            rustls_pki_types::ServerName::try_from("dns.home.arpa".to_owned()).unwrap(),
             tcp,
         )
         .await
@@ -4138,7 +3896,7 @@ async fn doh_conn(addr: std::net::SocketAddr, ca: &str) -> hyper::client::conn::
 fn doh_post(len: Option<usize>, body: DohBody) -> http::Request<DohBody> {
     let mut b = http::Request::builder()
         .method("POST")
-        .uri("https://dns.example.lan/dns-query")
+        .uri("https://dns.home.arpa/dns-query")
         .header("content-type", "application/dns-message");
     if let Some(n) = len {
         b = b.header("content-length", n.to_string());
@@ -4170,19 +3928,13 @@ async fn doh_bodies_are_read_after_admission_and_within_the_source_budget() {
     use picket_edge::dns::listeners::share::PER_SOURCE_BODY_BYTES;
     let up = FakeUpstream::plain(ok_upstream()).await;
     let mut cfg = one_upstream(&up, "udp");
-    let (c, k) = self_signed("dns.example.lan");
-    let tmp = tempfile::tempdir().unwrap();
-    std::fs::write(tmp.path().join("c.pem"), &c).unwrap();
-    std::fs::write(tmp.path().join("k.pem"), &k).unwrap();
     cfg["listeners"] = json!([
         {"id": "lan-dns", "proto": "dns", "bind": "127.0.0.1:0"},
-        {"id": "lan-doh", "proto": "doh", "bind": "127.0.0.1:0",
-         "tls": {"cert_file": tmp.path().join("c.pem").to_str().unwrap(), "key_file": tmp.path().join("k.pem").to_str().unwrap()}},
+        {"id": "lan-doh", "proto": "doh", "bind": "127.0.0.1:0", "name": "dns.home.arpa"},
     ]);
     cfg["limits"] = json!({"client_qps": 100000, "client_inflight": 2});
-    let env = start(cfg.clone(), |_| {}).await;
+    let (env, c) = start_tls(cfg.clone(), "lan-doh", |_| {}).await;
     let edge = Arc::clone(env.edge());
-    assert!(wait_until(T, || edge.dns.certs.slot("lan-doh").is_some_and(|s| s.has_cert())).await);
     let addr = env.addr("lan-doh");
     let q = Q::new("www.example.com", 1).bytes();
     // Two bodies still arriving hold the device's two in-flight slots...
@@ -4198,7 +3950,7 @@ async fn doh_bodies_are_read_after_admission_and_within_the_source_budget() {
     let get = http::Request::builder()
         .method("GET")
         .uri(format!(
-            "https://dns.example.lan/dns-query?dns={}",
+            "https://dns.home.arpa/dns-query?dns={}",
             base64::Engine::encode(&base64::engine::general_purpose::URL_SAFE_NO_PAD, &q)
         ))
         .body(whole(&[]))
@@ -4499,7 +4251,7 @@ async fn attempt_queries_go_to_the_transition_replay_whatever_the_query_log() {
 
 /// ER1 (README §2 Bounded; RFC 7766 §6.2.3; edge.md §16): idle expiry is absolute. A connection
 /// with nothing outstanding that made no progress (a complete query read or a reply written) for
-/// `idle_timeout_ms` is closed even when a trickled read is ready at the same moment as the
+/// `idle_timeout` is closed even when a trickled read is ready at the same moment as the
 /// deadline. The runtime's only worker is blocked across the deadline, so the timer and the read
 /// are both ready when it resumes; the trickle comes from plain threads, every 100 ms.
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
@@ -4508,9 +4260,12 @@ async fn idle_expiry_is_absolute_when_a_read_is_ready_at_the_deadline() {
     let up = FakeUpstream::plain(ok_upstream()).await;
     let mut cfg = one_upstream(&up, "udp");
     cfg["listeners"] = json!([
-        {"id": "lan-dns", "proto": "dns", "bind": "127.0.0.1:0", "limits": {"idle_timeout_ms": 1000}},
+        {"id": "lan-dns", "proto": "dns", "bind": "127.0.0.1:0"},
     ]);
-    let env = start(cfg, |_| {}).await;
+    let env = start(cfg, |t| {
+        t.dns.listener_limits.idle_timeout = Duration::from_millis(1000);
+    })
+    .await;
     let addr = env.dns();
     const CONNS: usize = 16;
     let stop = Arc::new(AtomicBool::new(false));
@@ -4677,19 +4432,13 @@ async fn the_firewall_gets_each_addresses_own_ttl() {
 async fn doh_posts_over_the_device_limits_are_refused_without_reading_the_body() {
     let up = FakeUpstream::plain(ok_upstream()).await;
     let mut cfg = one_upstream(&up, "udp");
-    let (c, k) = self_signed("dns.example.lan");
-    let tmp = tempfile::tempdir().unwrap();
-    std::fs::write(tmp.path().join("c.pem"), &c).unwrap();
-    std::fs::write(tmp.path().join("k.pem"), &k).unwrap();
     cfg["listeners"] = json!([
         {"id": "lan-dns", "proto": "dns", "bind": "127.0.0.1:0"},
-        {"id": "lan-doh", "proto": "doh", "bind": "127.0.0.1:0",
-         "tls": {"cert_file": tmp.path().join("c.pem").to_str().unwrap(), "key_file": tmp.path().join("k.pem").to_str().unwrap()}},
+        {"id": "lan-doh", "proto": "doh", "bind": "127.0.0.1:0", "name": "dns.home.arpa"},
     ]);
     cfg["limits"] = json!({"client_qps": 100000, "client_inflight": 1});
-    let env = start(cfg, |_| {}).await;
+    let (env, c) = start_tls(cfg, "lan-doh", |_| {}).await;
     let edge = Arc::clone(env.edge());
-    assert!(wait_until(T, || edge.dns.certs.slot("lan-doh").is_some_and(|s| s.has_cert())).await);
     let mut s = doh_conn(env.addr("lan-doh"), &c).await;
     // The first stalled POST holds the device's only in-flight slot and charges its body.
     let p1 = tokio::spawn(s.send_request(doh_post(Some(100), stalled())));
@@ -4859,18 +4608,13 @@ async fn doh_freshness_never_outlives_the_served_ttls() {
     })
     .await;
     let mut cfg = one_upstream(&up, "udp");
-    let (c, k) = self_signed("dns.example.lan");
-    let tmp = tempfile::tempdir().unwrap();
-    std::fs::write(tmp.path().join("c.pem"), &c).unwrap();
-    std::fs::write(tmp.path().join("k.pem"), &k).unwrap();
     cfg["listeners"] = json!([
         {"id": "lan-dns", "proto": "dns", "bind": "127.0.0.1:0"},
-        {"id": "lan-doh", "proto": "doh", "bind": "127.0.0.1:0",
-         "tls": {"cert_file": tmp.path().join("c.pem").to_str().unwrap(), "key_file": tmp.path().join("k.pem").to_str().unwrap()}},
+        {"id": "lan-doh", "proto": "doh", "bind": "127.0.0.1:0", "name": "dns.home.arpa"},
     ]);
     cfg["profiles"]["default"]["block"] = json!(["rw"]);
     cfg["profiles"]["default"]["block_response"] = json!({"ttl": 600});
-    let env = start(cfg, |_| {}).await;
+    let (env, c) = start_tls(cfg, "lan-doh", |_| {}).await;
     set_bundles(
         env.edge(),
         vec![(
@@ -4882,14 +4626,12 @@ async fn doh_freshness_never_outlives_the_served_ttls() {
             ),
         )],
     );
-    let edge = Arc::clone(env.edge());
-    assert!(wait_until(T, || edge.dns.certs.slot("lan-doh").is_some_and(|s| s.has_cert())).await);
     let doh_addr = env.addr("lan-doh");
     let ask = |name: &str| {
         let q = Q::new(name, 1).bytes();
         let c = c.clone();
         async move {
-            let (st, h, body) = doh(doh_addr, "dns.example.lan", &c, "/dns-query", &q, true, &[]).await;
+            let (st, h, body) = doh(doh_addr, "dns.home.arpa", &c, "/dns-query", &q, true, &[]).await;
             assert_eq!(st, 200);
             (max_age(&h), parse(&body))
         }
@@ -5088,8 +4830,7 @@ async fn self_test_until(edge: &Arc<picket_edge::edge::Edge>, want: bool, within
 }
 
 /// edge.md §16 "Watchdog": the internal test query passes through the primary UDP listener's
-/// socket (a loopback datagram, let through whatever `interfaces` lists, then the limiter and the
-/// profile choice), with no log record; so a listener whose receive loop stalled with its socket
+/// socket (a loopback datagram, then the limiter and the profile choice), with no log record; so a listener whose receive loop stalled with its socket
 /// still open (no "connection refused" to fail fast on) leaves the query unanswered, fails the
 /// test and systemd restarts the edge. Marks go stale only after a minute here, so the
 /// unanswered query is what fails it.
@@ -5097,21 +4838,16 @@ async fn self_test_until(edge: &Arc<picket_edge::edge::Edge>, want: bool, within
 async fn the_watchdog_test_query_goes_through_the_udp_listener() {
     let up = FakeUpstream::plain(ok_upstream()).await;
     let mut cfg = one_upstream(&up, "udp");
-    // A wildcard bind for an interface the loopback datagram doesn't arrive on.
     cfg["listeners"] = json!([
-        {"id": "lan-dns", "proto": "dns", "bind": "0.0.0.0:0", "interfaces": ["picket-test0"]},
+        {"id": "lan-dns", "proto": "dns", "bind": "0.0.0.0:0"},
     ]);
     let env = start(cfg, |t| t.dns.listener_stale = Duration::from_secs(60)).await;
     let edge = Arc::clone(env.edge());
     let port = env.dns().port();
     let local = std::net::SocketAddr::from(([127, 0, 0, 1], port));
     assert!(
-        udp(local, &Q::new("x.example", 1).bytes()).await.is_none(),
-        "a client on another interface is dropped"
-    );
-    assert!(
         self_test_until(&edge, true, T).await,
-        "the test query is let through"
+        "the test query is answered"
     );
     tokio::time::sleep(Duration::from_millis(500)).await;
     assert!(

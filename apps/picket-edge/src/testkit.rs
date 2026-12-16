@@ -5,6 +5,7 @@
 
 use std::net::IpAddr;
 
+use picket_api::edge_config::{DNS_LISTENER, DOH_LISTENER, DOT_LISTENER};
 use picket_api::unifi::{Assignment, NetworkAssignment};
 use picket_unifi::testkit::{KEY, Server, Site};
 use serde_json::{Value, json};
@@ -43,7 +44,7 @@ pub fn link_table(name: &str) -> Table {
 }
 
 /// Puts the edge on the simulated LAN, its clients `127.0.0.1` to `127.0.1.255` and `::1`, and its
-/// built-in DNS on a free port of 127.0.0.1. Storage is the data directory alone.
+/// listeners on free ports of 127.0.0.1. Storage is the data directory alone.
 pub fn simulate(t: &mut Tuning) {
     t.interfaces = Some(Interfaces::simulated(link_table("lo")));
     let neighbours = Neighbours::new();
@@ -58,7 +59,9 @@ pub fn simulate(t: &mut Tuning) {
     neighbours.replace_on(&entries);
     t.neighbours = Some(neighbours);
     t.storage.cold_in_data_dir = true;
-    t.dns.dns_bind = Some((std::net::Ipv4Addr::LOCALHOST, 0).into());
+    t.dns.binds = [DNS_LISTENER, DOT_LISTENER, DOH_LISTENER]
+        .map(|id| (id, (std::net::Ipv4Addr::LOCALHOST, 0).into()))
+        .into();
 }
 
 /// A controller with one site, whose one network has `subnets`: an IPv4 one, then any IPv6 one,

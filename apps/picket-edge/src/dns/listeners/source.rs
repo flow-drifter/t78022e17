@@ -41,7 +41,7 @@ pub fn check(src: SocketAddr, interfaces: &Interfaces) -> Result<(), BadSource> 
 
 /// [`check`] evaluated against a pre-captured interface [`Snapshot`] so callers combining source
 /// validation with another interface lookup observe one consistent generation.
-pub fn check_in(src: SocketAddr, interfaces: &Snapshot) -> Result<(), BadSource> {
+fn check_in(src: SocketAddr, interfaces: &Snapshot) -> Result<(), BadSource> {
     classify(src, |v4| interfaces.is_local_broadcast(v4))
 }
 

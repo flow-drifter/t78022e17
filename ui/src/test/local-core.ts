@@ -160,6 +160,6 @@ export function edgeView(entity: Rec) {
   const overrides = (difference(inherited, served, []) as Rec | undefined) ?? {};
   const v = edgeIntentView({ ...own, ...overrides });
   // What it runs with is what a read of it answers, less what the list adds for display.
-  const { status: _status, listeners: _listeners, ...def } = entity;
+  const { status: _status, ...def } = entity;
   return { ...v, effective: def };
 }

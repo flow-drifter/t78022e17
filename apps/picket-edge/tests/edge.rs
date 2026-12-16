@@ -135,7 +135,7 @@ async fn a_diag_request_is_answered_on_the_session() {
     use picket_api::session::SessionMessage;
     let core = MockCore::start().await;
     let d = dirs();
-    write_edge_json(&d.config, Some(&core), json!({"allowed_binds": ["127.0.0.1:0"]}));
+    write_edge_json(&d.config, Some(&core), json!({}));
     core.set_config(&config_doc(8, None, json!({})));
     let r = start(&d, tuning(&d), |_| {}).await;
     assert!(wait_until(T, || r.edge.session.load().state == CoreState::Connected).await);
@@ -173,7 +173,7 @@ async fn a_diag_request_is_answered_on_the_session() {
 async fn session_hello_welcome_heartbeats_and_changed() {
     let core = MockCore::start().await;
     let d = dirs();
-    write_edge_json(&d.config, Some(&core), json!({"allowed_binds": ["127.0.0.1:0"]}));
+    write_edge_json(&d.config, Some(&core), json!({}));
     let id = core.set_config(&config_doc(8, None, json!({})));
     let r = start(&d, tuning(&d), |_| {}).await;
     let edge = Arc::clone(&r.edge);
@@ -186,7 +186,6 @@ async fn session_hello_welcome_heartbeats_and_changed() {
     assert_eq!(h.edge_version, picket_api::VERSION);
     assert_eq!(h.boot, edge.boot);
     assert_eq!(h.starts, 1, "first start since a session");
-    assert_eq!(h.allowed_binds, vec!["127.0.0.1:0"]);
     assert!(!h.updates_enabled);
     assert_eq!(h.have.release.as_deref(), Some(picket_api::VERSION));
     assert!(!h.arch.is_empty() && !h.kernel.is_empty());
@@ -1144,7 +1143,7 @@ async fn conditions_ride_in_hello_and_heartbeats() {
 async fn development_edge_runs_as_an_ordinary_user_and_status_works() {
     let d = dirs();
     // pipelines.md §9: the developer's own edge.json, no core, no Picket accounts or services.
-    write_edge_json(&d.config, None, json!({"allowed_binds": ["127.0.0.1:5353"]}));
+    write_edge_json(&d.config, None, json!({}));
     let r = start(&d, tuning(&d), |_| {}).await;
     let sock = d.run.join("edge.sock");
     assert_eq!(picket_edge::admin::socket_mode(&sock).unwrap().0, 0o600);

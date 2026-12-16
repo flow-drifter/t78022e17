@@ -128,7 +128,6 @@ pub struct HelloInfo {
     pub mem_total: Option<u64>,
     /// Lookup module IDs available to synchronous providers, as the hello listed them.
     pub lookup_modules: Vec<String>,
-    pub allowed_binds: Vec<String>,
     pub updates_enabled: bool,
     pub boot: String,
     pub starts: u32,
@@ -153,19 +152,12 @@ impl HelloInfo {
             firmware_changed_at,
             mem_total: h.mem_total,
             lookup_modules: h.lookup_modules.clone(),
-            allowed_binds: h.allowed_binds.clone(),
             updates_enabled: h.updates_enabled,
             boot: h.boot.clone(),
             starts: h.starts,
             at: now.to_string(),
             addr,
         }
-    }
-
-    /// True when the edge's `allowed_binds` lets a listener bind `bind` (edge.md §2: exact
-    /// `ip:port` strings, `*` for everything).
-    pub fn bind_allowed(&self, bind: &str) -> bool {
-        self.allowed_binds.iter().any(|b| b == "*" || b == bind)
     }
 }
 
@@ -1113,7 +1105,7 @@ impl Hub {
         live
     }
 
-    /// The root of the certificate `edge` last reported its managed listener `listener` serves
+    /// The root of the certificate `edge` last reported its TLS listener `listener` serves
     /// ([`EdgeLive::cert_roots`]), read in place: the LAN CA's per-listener views and the DNSSEC
     /// validator's choice of listener ask for every listener they consider, so they don't copy
     /// the rest of the edge's live state ([`Hub::live`]) each time.

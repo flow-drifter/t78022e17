@@ -8,7 +8,7 @@
 //!    each feed's run, each bundle's publication and the edge answering by the new policy.
 //! 2. **warmup** (not reported) and **steady**: the open-loop query mix at the profile's rate.
 //! 3. **tls** (profiles with `tls_s`): DoT and DoH clients ([`crate::tls`]) beside the UDP
-//!    load, on listeners with LAN-CA certificates the edge requests from core.
+//!    load, with LAN-CA certificates the edge requests from core.
 //! 4. **churn**: the same load while the hot feed changes `changes` times, one after the other;
 //!    each change is timed stage by stage from core's own timestamps (save, ingest, debounce,
 //!    heavy-lane wait, build, commit, edge config publication, edge apply), per edge when the
@@ -520,8 +520,16 @@ async fn binary(p: &Path) -> Result<Binary> {
     })
 }
 
-fn free_port() -> Result<u16> {
-    Ok(std::net::TcpListener::bind("127.0.0.1:0")?.local_addr()?.port())
+/// `N` different free ports of 127.0.0.1: all are held until the last is assigned.
+fn free_ports<const N: usize>() -> Result<[u16; N]> {
+    let mut held = Vec::with_capacity(N);
+    let mut ports = [0; N];
+    for port in &mut ports {
+        let socket = std::net::TcpListener::bind("127.0.0.1:0")?;
+        *port = socket.local_addr()?.port();
+        held.push(socket);
+    }
+    Ok(ports)
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -789,8 +797,10 @@ struct EdgeProc {
     _run_dir: TempDir,
     /// `--config`, `--data-dir` and `--runtime-dir`.
     common: Vec<String>,
-    /// Its plain-DNS listener.
+    /// Where it answers plain DNS, DoT and DoH.
     dns: SocketAddr,
+    dot: SocketAddr,
+    doh: SocketAddr,
     child: Option<Child>,
     pgid_guard: ProcessGroupGuard,
 }
@@ -832,7 +842,7 @@ struct Instance {
     edges: Vec<EdgeProc>,
     /// The UniFi controller every edge reads.
     controller: Option<Controller>,
-    /// The first edge's id and listener.
+    /// The first edge's id and plain DNS.
     edge_id: String,
     dns: SocketAddr,
     upstream: Upstream,
@@ -1027,16 +1037,7 @@ async fn run_cmd(bin: &Path, args: &[&str]) -> Result<String> {
 /// starts the edges.
 async fn setup(args: &RunArgs, p: &Profile, work: &Path, sampler: &Sampler) -> Result<Instance> {
     let core_dir = work.join("core");
-    // Keep all four sockets reserved until the kernel has assigned distinct ports.
-    let [web, edge_api, downloads, metrics] = {
-        let bind = || std::net::TcpListener::bind("127.0.0.1:0");
-        let sockets = [bind()?, bind()?, bind()?, bind()?];
-        let mut ports = [0; 4];
-        for (port, socket) in ports.iter_mut().zip(&sockets) {
-            *port = socket.local_addr()?.port();
-        }
-        ports
-    };
+    let [web, edge_api, downloads, metrics] = free_ports()?;
     let upstream = Upstream::start(p.upstream_ttl)?;
     let core_dir_s = core_dir.display().to_string();
     let out = run_cmd(
@@ -1116,13 +1117,16 @@ async fn setup(args: &RunArgs, p: &Profile, work: &Path, sampler: &Sampler) -> R
         .await?
         .trim()
         .to_string();
+        let [dns, dot, doh] = free_ports()?.map(|port| SocketAddr::from(([127, 0, 0, 1], port)));
         edges.push(EdgeProc {
             name,
             id,
             dir,
             _run_dir: run_dir,
             common,
-            dns: SocketAddr::from(([127, 0, 0, 1], free_port()?)),
+            dns,
+            dot,
+            doh,
             child: None,
             pgid_guard: ProcessGroupGuard::new(None),
         });
@@ -1156,6 +1160,8 @@ async fn setup(args: &RunArgs, p: &Profile, work: &Path, sampler: &Sampler) -> R
             .args(&edge_args)
             .env("PICKET_CLOCK_SYNCED", "1")
             .env("PICKET_TEST_DNS", e.dns.to_string())
+            .env("PICKET_TEST_DOT", e.dot.to_string())
+            .env("PICKET_TEST_DOH", e.doh.to_string())
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(log_file(&work.join(format!("{}.log", e.name)))?)
@@ -1297,9 +1303,8 @@ async fn configure(inst: &Instance) -> Result<()> {
         // measure REFUSED answers. 100,000 is current core's maximum and stays above
         // the generated rate; the results still report refusals if it ever binds (README).
         let mut edge = a.get(&format!("/edges/{}", e.id)).await?;
-        // The read view adds `listeners` and `status`, which a write refuses.
+        // The read view adds `status`, which a write refuses.
         if let Some(view) = edge.as_object_mut() {
-            view.remove("listeners");
             view.remove("status");
         }
         edge["limits"]["client_qps"] = json!(100_000);
@@ -2075,7 +2080,7 @@ fn transport(l: &tls::TlsLoad) -> TlsTransport {
     }
 }
 
-/// The TLS phase: DoT and DoH listeners with LAN-CA certificates on the first edge, then the
+/// The TLS phase: DoT and DoH on the first edge, once it has its LAN-CA certificates, then the
 /// UDP load and both encrypted loads at once. Returns the UDP load, the encrypted ones, and the
 /// encrypted queries the edge served (it logs those too).
 async fn tls_phase(
@@ -2087,22 +2092,11 @@ async fn tls_phase(
     rate: f64,
     allowed: &str,
 ) -> Result<(load::Recorded, TlsResult, u64)> {
-    let a = &inst.api;
-    let dot = SocketAddr::from(([127, 0, 0, 1], free_port()?));
-    let doh = SocketAddr::from(([127, 0, 0, 1], free_port()?));
-    for (id, proto, bind) in [("bench-dot", "dot", dot), ("bench-doh", "doh", doh)] {
-        a.put_entity(
-            "listeners",
-            id,
-            json!({"id": id, "name": id, "proto": proto, "bind": bind.to_string(),
-                   "tls": {"managed": tls::TLS_NAME}, "edges": [inst.edge_id]}),
-        )
-        .await?;
-    }
+    let (dot, doh) = (inst.edges[0].dot, inst.edges[0].doh);
     let url = format!("https://{doh}/dns-query");
-    // The edge asks core to sign its certificate, then opens both listeners.
+    // The edge asks core to sign its certificates first.
     until(
-        "the edge's DoT and DoH listeners",
+        "the edge's DoT and DoH",
         Duration::from_secs(180),
         Duration::from_millis(250),
         || {
@@ -4212,7 +4206,7 @@ mod tests {
         let work = TempDir(std::env::temp_dir().join(format!(
             "pwl-test-157-{}-{}",
             std::process::id(),
-            free_port().unwrap()
+            free_ports::<1>().unwrap()[0]
         )));
         std::fs::create_dir_all(&work.0).unwrap();
         let sampler = Sampler::start(Duration::from_millis(50));
@@ -4272,7 +4266,7 @@ mod tests {
         let work = TempDir(std::env::temp_dir().join(format!(
             "pwl-test-158-pre-{}-{}",
             std::process::id(),
-            free_port().unwrap()
+            free_ports::<1>().unwrap()[0]
         )));
         std::fs::create_dir_all(&work.0).unwrap();
         let sampler = Sampler::start(Duration::from_millis(50));
@@ -5037,11 +5031,11 @@ mod tests {
                     core_guard: ProcessGroupGuard::new(Some(pg3)),
                     core_target_pid: procstat::proc_start_ticks(pg3).map(|t| (pg3, t)),
                     core_started_at_ms: None,
-                    api: Core::new(free_port().unwrap(), free_port().unwrap(), "test").unwrap(),
+                    api: Core::new(free_ports::<1>().unwrap()[0], free_ports::<1>().unwrap()[0], "test").unwrap(),
                     edges: Vec::new(),
                     controller: None,
                     edge_id: "edge-1".into(),
-                    dns: SocketAddr::from(([127, 0, 0, 1], free_port().unwrap())),
+                    dns: SocketAddr::from(([127, 0, 0, 1], free_ports::<1>().unwrap()[0])),
                     upstream: Upstream::start(60).unwrap(),
                 };
             }
@@ -5071,11 +5065,11 @@ mod tests {
                 core_guard: ProcessGroupGuard::new(Some(pg4)),
                 core_target_pid: procstat::proc_start_ticks(pg4).map(|t| (pg4, t)),
                 core_started_at_ms: None,
-                api: Core::new(free_port().unwrap(), free_port().unwrap(), "test").unwrap(),
+                api: Core::new(free_ports::<1>().unwrap()[0], free_ports::<1>().unwrap()[0], "test").unwrap(),
                 edges: Vec::new(),
                 controller: None,
                 edge_id: "edge-1".into(),
-                dns: SocketAddr::from(([127, 0, 0, 1], free_port().unwrap())),
+                dns: SocketAddr::from(([127, 0, 0, 1], free_ports::<1>().unwrap()[0])),
                 upstream: Upstream::start(60).unwrap(),
             };
             tokio::select! {

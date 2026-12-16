@@ -11,8 +11,8 @@
 //!
 //! 1. Checked before anything changes: the wall clock is synchronised (`503` otherwise: the new
 //!    root and the certificates it signs carry dates, and nothing repairs a root dated in the
-//!    future, README §2 Clocks); every name in use is under the new zones (managed listener names
-//!    and `web.names` must be, core.md §2: `422` naming those the change would orphan); a
+//!    future); every name in use is under the new zones (`edge_dns.name`
+//!    and `web.names` must be: `422` naming those the change would orphan); a
 //!    `base_version` that is no longer the settings' version (`409`); then the whole patch
 //!    against the whole model, as any settings save (`422`). What listeners serve
 //!    doesn't hold a rotation up (#160): an offline edge, or one that can't install its
@@ -48,9 +48,9 @@
 //! HTTPS API, and a `trust_store` pasted with the old root, need the new one too. An online edge
 //! re-issues within moments; an offline one when it reconnects, straight from the root current
 //! then, however many rotations it missed. Each edge reports, in `hello` and every heartbeat, the
-//! root of the certificate each managed listener serves now (`cert_roots`, api.md §3); core keeps
+//! root of the certificate each TLS listener serves now (`cert_roots`); core keeps
 //! the last report in the edge's live state only (`edges::hub::EdgeLive::cert_roots`) and shows
-//! each assigned managed listener as [`ListenerCertState`] (`current`, `other_root`, `none`, or
+//! each TLS listener as [`ListenerCertState`] (`current`, `other_root`, `none`, or
 //! `offline` while its edge has no session): [`listener_certs`]. Every `hello`, a heartbeat that
 //! changes an edge's report, and the end of its session send a coalesced `lanca_served` UI event.
 //! An online listener left on another root, or with no certificate from the LAN CA, raises its
@@ -114,7 +114,7 @@ pub const STEPS: &[Step] = &[
 ];
 
 /// The LAN CA's runtime state: one rotation at a time, one web-certificate issue at a time, and
-/// when each online managed listener was first seen on another root ([`other_root_tick`]).
+/// when each online TLS listener was first seen on another root ([`other_root_tick`]).
 #[derive(Default)]
 pub struct Runtime {
     lock: tokio::sync::Mutex<()>,
@@ -123,10 +123,10 @@ pub struct Runtime {
     /// (`web::managed_web_cert`, `web::refresh_web_cert`), so two issues never interleave their
     /// writes of `lanca/web.{key,crt}`.
     web_cert: Mutex<()>,
-    /// (Edge id, listener id) → since when (monotonic) that online managed listener serves no
+    /// (Edge id, listener id) → since when (monotonic) that online TLS listener serves no
     /// certificate from the current root ([`other_root_tick`]): each listener waits its own
     /// delay. Entries go when the listener's condition clears, it is no longer one of the edge's
-    /// managed listeners, or the edge is deleted ([`forget_deleted_edges`]).
+    /// TLS listeners, or the edge is deleted ([`forget_deleted_edges`]).
     other_root_since: Mutex<crate::clock::Starts<(String, String)>>,
 }
 
@@ -178,7 +178,7 @@ fn current_fingerprint(conn: &Connection) -> Result<Option<String>> {
         .optional()?)
 }
 
-/// What an assigned managed listener serves, as its edge reports it now (module docs, Listener
+/// What a TLS listener serves, as its edge reports it now (module docs, Listener
 /// certificates).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -195,7 +195,7 @@ pub enum ListenerCertState {
     Offline,
 }
 
-/// One assigned managed listener's certificate (`GET settings` `lanca.listeners`).
+/// One TLS listener's certificate (`GET settings` `lanca.listeners`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, JsonSchema)]
 pub struct ListenerCertView {
     pub edge_id: String,
@@ -207,7 +207,7 @@ pub struct ListenerCertView {
     pub root: Option<String>,
 }
 
-/// Each assigned managed listener's certificate state, by edge then listener (module docs). Read
+/// Each TLS listener's certificate state, by edge then listener (module docs). Read
 /// from the edges' live reports: what a listener serves is reported only while its edge has a
 /// session.
 pub fn listener_certs(model: &Model, state: &AppState) -> Vec<ListenerCertView> {
@@ -218,23 +218,17 @@ pub fn listener_certs(model: &Model, state: &AppState) -> Vec<ListenerCertView> 
 fn listener_certs_of(model: &Model, state: &AppState, only: Option<&str>) -> Vec<ListenerCertView> {
     let current = state.lanca.load().fingerprint();
     let mut out = Vec::new();
-    for l in model.listeners.values() {
-        if l.tls.as_ref().and_then(|t| t.managed.as_ref()).is_none() {
-            continue;
-        }
-        for edge in &l.edges {
-            if only.is_some_and(|o| o != edge) {
-                continue;
-            }
-            let Some(def) = model.edges.get(edge) else {
-                continue;
-            };
-            let (cert_state, root) = cert_state(state, edge, &l.id, &current);
+    let tls = crate::edges::render::listeners(&model.settings.edge_dns)
+        .into_iter()
+        .filter(|l| l.name.is_some());
+    for l in tls {
+        for def in model.edges.values().filter(|e| only.is_none_or(|o| o == e.id)) {
+            let (state, root) = cert_state(state, &def.id, &l.id, &current);
             out.push(ListenerCertView {
-                edge_id: edge.clone(),
+                edge_id: def.id.clone(),
                 edge_name: def.name.clone(),
                 listener: l.id.clone(),
-                state: cert_state,
+                state,
                 root,
             });
         }
@@ -284,7 +278,7 @@ fn overdue_listeners(
 }
 
 /// The watcher's check of `edge` (`edges::status::watch_once`): `lanca_listener_other_root` is
-/// raised once one of its online managed listeners has served no certificate from the current
+/// raised once one of its online TLS listeners has served no certificate from the current
 /// root (`other_root` or `none`) for the kind's delay, each listener timed on its own from when it
 /// was first seen so, on the monotonic clock (README §2 Clocks: a wall-clock step doesn't change
 /// it). The alert names the listeners that have waited that long, and follows them while it is
@@ -343,7 +337,7 @@ pub async fn other_root_tick(
             "current_root": current,
             "listeners": listeners,
             "clock_synced": state.clock.synced(),
-            "hint": "Core can't reach these listeners over TLS, and clients that trust the current root reject them. An online edge asks for new certificates within moments of a rotation: check that core's clock is synchronised (core refuses every certificate request with 503 until it is) and the edge's log for a certificate it couldn't request or store.",
+            "hint": "Devices that trust the current root reject this edge's DoT or DoH. An online edge asks for new certificates within moments of a rotation: check that core's clock is synchronised (core refuses every certificate request with 503 until it is) and the edge's log for a certificate it couldn't request or store.",
         }),
     )
     .edge(edge);
@@ -354,7 +348,7 @@ pub async fn other_root_tick(
     Ok(())
 }
 
-/// Notes `edge`'s report of what its managed listeners serve (`cert_roots` in the `hello` and
+/// Notes `edge`'s report of what its TLS listeners serve (`cert_roots` in the `hello` and
 /// every heartbeat of session `sid`, api.md §3) in its live state (module docs, Listener
 /// certificates). A `hello` always sends a coalesced `lanca_served` UI event (its listeners were
 /// `offline` until it, whatever it reports); a heartbeat sends one when its report changes the
@@ -392,17 +386,15 @@ pub fn forget_deleted_edges(state: &AppState, model: &Model) {
         .retain(|(edge, _)| model.edges.contains_key(edge));
 }
 
-/// The names in use that `new`'s zones wouldn't cover: managed listener names and `web.names`
-/// (core.md §2).
-fn orphans(m: &Model, new: &Settings) -> Vec<String> {
+/// The names in use that `new`'s zones wouldn't cover: the edges' (one that isn't set follows the
+/// zones) and `web.names`.
+fn orphans(new: &Settings) -> Vec<String> {
     let zones = &new.lanca.zones;
     let mut out = Vec::new();
-    for l in m.listeners.values() {
-        if let Some(n) = l.tls.as_ref().and_then(|t| t.managed.as_ref())
-            && !name_under_zones(n, zones)
-        {
-            out.push(format!("{n} (listener {})", l.id));
-        }
+    if let Some(n) = new.edge_dns.tls_name()
+        && !name_under_zones(&n, zones)
+    {
+        out.push(format!("{n} (edge_dns.name)"));
     }
     for n in &new.web.names {
         if !name_under_zones(n, zones) {
@@ -429,10 +421,10 @@ fn precheck(
         .settings
         .patched(patch, true)
         .map_err(|e| CoreError::Invalid(format!("{e:#}")))?;
-    let lost = orphans(&before, &new);
+    let lost = orphans(&new);
     if !lost.is_empty() {
         return Err(CoreError::Invalid(format!(
-            "lanca.zones {} would orphan names in use: {}. Managed listener names and web.names must \
+            "lanca.zones {} would orphan names in use: {}. edge_dns.name and web.names must \
              be under lanca.zones: rename them first, or move in two steps: widen \
              lanca.zones to hold both zones, rename, then narrow it (each change is a new root)",
             new.lanca.zones.join(", "),
@@ -855,7 +847,7 @@ fn event(state: &SharedState, event: LancaEventKind, root: &str, previous: &str,
 }
 
 /// The LAN CA in `GET` and `PUT settings`: its zones and root, and what each
-/// assigned managed listener serves.
+/// TLS listener serves.
 #[derive(Clone, Debug, Serialize, JsonSchema)]
 pub struct LancaView {
     /// `lanca.zones`: the zones the current root signs names under.
@@ -871,7 +863,7 @@ pub struct LancaView {
     /// The current root's certificate, PEM: the page that rotates the root takes the new one from
     /// the answer to its change, the administration port serving no download.
     pub pem: String,
-    /// Each assigned managed listener's certificate as its edge reports it now (`lanca_served`
+    /// Each TLS listener's certificate as its edge reports it now (`lanca_served`
     /// UI events tell of changes). Edge certificates only: it says nothing of the devices that
     /// trust the root, which each need the current root installed after a rotation. A rotation
     /// doesn't wait for these: an offline edge re-issues when it reconnects.

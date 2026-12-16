@@ -107,33 +107,35 @@ pub async fn explain(edge: Arc<Edge>, args: Value) -> Result<Value, AdminError> 
     };
     out["profile"] = json!(&*profile.id);
     let n = qn.as_name();
-    match rt.route(&profile, n, picket_wire::types::class::IN) {
-        NameRoute::Local(ips) => {
-            out["decision"] = json!("local");
-            out["why"] = json!(if picket_wire::special::SpecialName::of(n).fixed().is_none()
-                && let Some(m) = rt.managed_answer(n)
-            {
-                format!("managed listener name of {} (answered with its IPs)", m.listener)
-            } else if ips.is_some() {
-                "localhost loopback".into()
-            } else {
-                "the edge answers this name locally with NXDOMAIN".into()
-            });
-            out["rcode"] = json!(if ips.is_some() { "NOERROR" } else { "NXDOMAIN" });
-            out["answers"] = json!(
-                ips.unwrap_or_default()
-                    .iter()
-                    .filter(|a| (qtype == rtype::A && a.is_ipv4()) || (qtype == rtype::AAAA && a.is_ipv6()))
-                    .collect::<Vec<_>>()
-            );
-            return Ok(out);
+    let edge_ips;
+    let local = match rt.route(&profile, n, picket_wire::types::class::IN) {
+        NameRoute::Edge => {
+            edge_ips = r.edge_ips(&edge, None);
+            Some((
+                Some(&edge_ips[..]),
+                "the edge's own name, answered with its address on the client's network",
+            ))
         }
+        NameRoute::Local(Some(ips)) => Some((Some(ips), "localhost loopback")),
+        NameRoute::Local(None) => Some((None, "the edge answers this name locally with NXDOMAIN")),
         NameRoute::Zone(z, fallback) => {
             out["decision"] = json!("forward");
             out["forward_zone"] = json!({"zone": &*z.id, "group": &*z.group, "fallback": if fallback { "default" } else { "none" }});
             return Ok(out);
         }
-        NameRoute::Default => {}
+        NameRoute::Default => None,
+    };
+    if let Some((ips, why)) = local {
+        out["decision"] = json!("local");
+        out["why"] = json!(why);
+        out["rcode"] = json!(if ips.is_some() { "NOERROR" } else { "NXDOMAIN" });
+        out["answers"] = json!(
+            ips.unwrap_or_default()
+                .iter()
+                .filter(|a| (qtype == rtype::A && a.is_ipv4()) || (qtype == rtype::AAAA && a.is_ipv6()))
+                .collect::<Vec<_>>()
+        );
+        return Ok(out);
     }
     let mac = device.mac.as_ref().map(super::assigned::MacText::new);
     let names: Vec<&str> = mac.iter().map(super::assigned::MacText::as_str).collect();

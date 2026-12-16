@@ -7,9 +7,9 @@
 //! changes. The UI lists all current problems from [`validate`].
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::net::{IpAddr, SocketAddr};
+use std::net::IpAddr;
 
-use picket_api::edge_config::{BlockResponseType, ListenerProto, LookupTiming, UpstreamProtocol};
+use picket_api::edge_config::{BlockResponseType, LookupTiming, UpstreamProtocol};
 use picket_api::edge_limits;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -18,7 +18,7 @@ use super::model::*;
 use super::system;
 use jiff::Timestamp;
 
-use crate::lanca::{is_dns_name, is_ldh_label, name_under_zones};
+use crate::lanca::{is_dns_name, is_ldh_label};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "lowercase")]
@@ -100,7 +100,7 @@ pub const MAX_DESCRIPTION: usize = 500;
 pub fn max_entities(kind: EntityKind) -> usize {
     match kind {
         EntityKind::Edge => MAX_ENTITIES,
-        EntityKind::Proxy | EntityKind::Listener | EntityKind::Profile | EntityKind::UpstreamGroup => 256,
+        EntityKind::Proxy | EntityKind::Profile | EntityKind::UpstreamGroup => 256,
         EntityKind::Upstream | EntityKind::Bundle | EntityKind::Secret => 512,
         EntityKind::ForwardZone | EntityKind::Feed => 1024,
         // 256, plus one per feed (1,024): an `http` provider is one URL, so each feed of its
@@ -133,7 +133,6 @@ pub fn too_many(kind: EntityKind) -> Issue {
 
 const ALL_KINDS: &[EntityKind] = &[
     EntityKind::Edge,
-    EntityKind::Listener,
     EntityKind::Profile,
     EntityKind::Upstream,
     EntityKind::Proxy,
@@ -209,10 +208,9 @@ fn size_rules(m: &Model, o: &mut Out) {
         .iter()
         .map(|(id, f)| (id, super::feed_live::stored_of_feed(f)))
         .collect();
-    let parts: [&dyn erased::Json; 18] = [
+    let parts: [&dyn erased::Json; 17] = [
         &m.settings.settings,
         &m.edges,
-        &m.listeners,
         &m.profiles,
         &m.upstreams,
         &m.proxies,
@@ -320,7 +318,6 @@ pub fn preset_issues(m: &Model, kind: EntityKind, id: &str) -> Vec<Issue> {
             .get(id)
             .and_then(|p| super::feed_live::preset_layer(&p.module, p.preset.as_ref()).err()),
         EntityKind::Edge
-        | EntityKind::Listener
         | EntityKind::Profile
         | EntityKind::Proxy
         | EntityKind::SqsQueue
@@ -361,7 +358,6 @@ pub fn credential_issues(m: &Model, kind: EntityKind, id: &str) -> Vec<Issue> {
             }
         }
         EntityKind::Edge
-        | EntityKind::Listener
         | EntityKind::Profile
         | EntityKind::Upstream
         | EntityKind::Proxy
@@ -409,17 +405,8 @@ pub fn change_errors(before: &Model, after: &Model, now: Timestamp) -> Vec<Issue
         || before.lookup_providers != after.lookup_providers
         || before.bundles != after.bundles
         || before.settings.retention.query_logs != after.settings.retention.query_logs;
-    let listeners_changed = before.listeners != after.listeners;
     let affected = after.edges.iter().filter_map(|(id, edge)| {
-        (shared_changed
-            || before.edges.get(id) != Some(edge)
-            || (listeners_changed
-                && !before
-                    .listeners
-                    .values()
-                    .filter(|l| l.edges.contains(id))
-                    .eq(after.listeners.values().filter(|l| l.edges.contains(id)))))
-        .then_some(id.as_str())
+        (shared_changed || before.edges.get(id) != Some(edge)).then_some(id.as_str())
     });
     let after_issues = validate_edges(after, affected, now);
     let failing_before: BTreeSet<&str> = after_issues
@@ -440,7 +427,6 @@ fn validate_edges<'a>(m: &Model, edges: impl IntoIterator<Item = &'a str>, now: 
     size_rules(m, &mut o);
     settings_rules(m, &mut o);
     edge_rules(m, &mut o);
-    listener_rules(m, &mut o);
     profile_rules(m, &mut o);
     upstream_rules(m, &mut o);
     proxy_rules(m, &mut o);
@@ -511,11 +497,6 @@ fn is_zone_name(s: &str) -> bool {
                 && l.bytes()
                     .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
         })
-}
-
-/// An interface name as Linux accepts it: 1–15 bytes, no `/`, whitespace or `:`.
-fn is_ifname(s: &str) -> bool {
-    !s.is_empty() && s.len() <= 15 && s.bytes().all(|b| b.is_ascii_graphic() && b != b'/' && b != b':')
 }
 
 /// An operator name: 1–64 of letters, digits, `.`, `_` and `-` (`cloudflare`, `quad9`, …).
@@ -948,25 +929,6 @@ fn edge_rules(m: &Model, o: &mut Out) {
             s.limits.client_inflight,
             &edge_limits::CLIENT_INFLIGHT,
         );
-        // Every listener assigned to this edge is in its config (`edges::render`).
-        let listeners = m
-            .listeners
-            .values()
-            .filter(|l| l.edges.iter().any(|x| x == id))
-            .count();
-        // The built-in plain DNS listener is one of them.
-        if listeners >= edge_limits::LISTENERS {
-            o.err(
-                e,
-                id,
-                None,
-                "too_many_listeners",
-                format!(
-                    "more than {} listeners are assigned to this edge, the most an edge runs beside its own plain DNS",
-                    edge_limits::LISTENERS - 1
-                ),
-            );
-        }
         let max_rrset = u32::from(picket_wire::answer::MAX_SECTION_RECORDS);
         if s.limits.max_rrset_records > max_rrset {
             o.err(
@@ -998,341 +960,6 @@ fn sync_providers(m: &Model) -> BTreeSet<&str> {
         .filter(|a| a.timing == LookupTiming::BeforeAnswer)
         .map(|a| a.provider.as_str())
         .collect()
-}
-
-fn listener_rules(m: &Model, o: &mut Out) {
-    let e = "listener";
-    let zones = &m.settings.lanca.zones;
-    let core_addresses: HashSet<IpAddr> = m
-        .settings
-        .web
-        .addresses
-        .iter()
-        .filter_map(|a| a.parse().ok())
-        .map(crate::net::canonical_ip)
-        .collect();
-    // The listeners seen so far, by edge and port.
-    let mut binds: BTreeMap<(&str, u16), Vec<(SocketAddr, &ListenerDef)>> = BTreeMap::new();
-    for (id, l) in &m.listeners {
-        check_id(o, e, id);
-        if id == picket_api::edge_config::DNS_LISTENER {
-            o.err(
-                e,
-                id,
-                Some("id"),
-                "reserved_id",
-                format!("{id:?} is every edge's own plain DNS"),
-            );
-        }
-        check_name(o, e, id, &l.name);
-        match l.bind.parse::<SocketAddr>() {
-            Ok(sa) if sa.port() != 0 => {}
-            _ => o.err(
-                e,
-                id,
-                Some("bind"),
-                "bad_bind",
-                format!("{:?} is not ip:port (e.g. [::]:5335 or 192.168.1.1:853)", l.bind),
-            ),
-        }
-        // edge.md §16 "Not an open resolver": a wildcard bind must be restricted by `interfaces`.
-        let wildcard = l
-            .bind
-            .parse::<SocketAddr>()
-            .is_ok_and(|sa| picket_api::is_unspecified(sa.ip()));
-        if wildcard && l.interfaces.is_empty() && !l.edges.is_empty() {
-            o.err(
-                e,
-                id,
-                Some("interfaces"),
-                "open_wildcard",
-                format!(
-                    "{} listens on every address: list the LAN interfaces it serves (e.g. br0), or bind a LAN address (Picket is not an open resolver)",
-                    l.bind
-                ),
-            );
-        }
-        check_edge_len(
-            o,
-            e,
-            id,
-            "interfaces",
-            l.interfaces.len(),
-            edge_limits::LISTENER_INTERFACES,
-        );
-        check_edge_len(o, e, id, "ips", l.ips.len(), edge_limits::LISTENER_IPS);
-        for i in &l.interfaces {
-            if !is_ifname(i) {
-                o.err(
-                    e,
-                    id,
-                    Some("interfaces"),
-                    "bad_interface",
-                    format!("{i:?} is not an interface name"),
-                );
-            }
-        }
-        for ip in &l.ips {
-            if picket_api::is_unspecified(*ip) {
-                o.err(
-                    e,
-                    id,
-                    Some("ips"),
-                    "bad_ip",
-                    "a listener IP can't be unspecified".into(),
-                );
-            }
-        }
-        match (l.proto, &l.tls) {
-            (ListenerProto::Dns, Some(_)) => o.err(
-                e,
-                id,
-                Some("tls"),
-                "tls_on_dns",
-                "a dns listener has no TLS".into(),
-            ),
-            (ListenerProto::Dot | ListenerProto::Doh, None) => o.err(
-                e,
-                id,
-                Some("tls"),
-                "tls_missing",
-                "DoT and DoH listeners need TLS (managed or files)".into(),
-            ),
-            (_, Some(t)) => match (&t.managed, &t.cert_file, &t.key_file) {
-                (Some(name), None, None) => {
-                    // The IP SANs its edge's certificate would carry (`listener_sans`: its `ips`,
-                    // or a specific bind while `ips` is empty, in the LAN ranges) must not cover a
-                    // declared core address; `POST /v1/csr` refuses them too (core.md §2).
-                    let field = if l.ips.is_empty() { "bind" } else { "ips" };
-                    let sans = crate::edge_api::api::listener_sans(l).map(|(_, ips)| ips);
-                    for ip in sans.unwrap_or_default() {
-                        if core_addresses.contains(&ip) {
-                            o.err(
-                                e,
-                                id,
-                                Some(field),
-                                "managed_ip_conflict",
-                                format!("{ip} is one of core's own addresses (web.addresses)"),
-                            );
-                        }
-                    }
-                    // core.md §2: managed listener names must be under lanca.zones.
-                    let n = name.to_ascii_lowercase();
-                    if n.starts_with("*.") || !is_dns_name(&n) {
-                        o.err(
-                            e,
-                            id,
-                            Some("tls.managed"),
-                            "bad_name",
-                            format!("{name:?} is not a DNS name"),
-                        );
-                    } else if !name_under_zones(&n, zones) {
-                        o.err(
-                            e,
-                            id,
-                            Some("tls.managed"),
-                            "outside_lanca_zones",
-                            format!(
-                                "{name:?} is not under lanca.zones ({}); the LAN CA can't sign it",
-                                zones.join(", ")
-                            ),
-                        );
-                    } else if let Some(problem) = managed_name_conflict(&n, zones, &m.settings.web.names) {
-                        o.err(e, id, Some("tls.managed"), "managed_name_conflict", problem);
-                    }
-                }
-                (None, Some(c), Some(k)) => {
-                    if !c.starts_with('/') || !k.starts_with('/') {
-                        o.err(
-                            e,
-                            id,
-                            Some("tls"),
-                            "bad_path",
-                            "cert_file and key_file must be absolute paths on the edge".into(),
-                        );
-                    }
-                }
-                _ => o.err(
-                    e,
-                    id,
-                    Some("tls"),
-                    "bad_tls",
-                    "set either managed, or both cert_file and key_file".into(),
-                ),
-            },
-            (ListenerProto::Dns, None) => {}
-        }
-        if l.api && l.proto != ListenerProto::Doh {
-            o.err(
-                e,
-                id,
-                Some("api"),
-                "api_not_doh",
-                "only DoH listeners serve the bypass API".into(),
-            );
-        }
-        let lim = &l.limits;
-        check_edge_range(
-            o,
-            e,
-            id,
-            "limits.max_connections",
-            lim.max_connections,
-            &edge_limits::LISTENER_MAX_CONNECTIONS,
-        );
-        check_edge_range(
-            o,
-            e,
-            id,
-            "limits.udp_payload",
-            lim.udp_payload,
-            &edge_limits::LISTENER_UDP_PAYLOAD,
-        );
-        check_edge_range(
-            o,
-            e,
-            id,
-            "limits.idle_timeout_ms",
-            lim.idle_timeout_ms,
-            &edge_limits::LISTENER_IDLE_TIMEOUT_MS,
-        );
-        if !l.edges.is_empty()
-            && l.bind_addr()
-                .is_some_and(|a| a.port() == m.settings.edge_dns.port)
-        {
-            o.err(
-                e,
-                id,
-                Some("bind"),
-                "bind_conflict",
-                format!(
-                    "every edge answers plain DNS on port {} (edge_dns.port)",
-                    m.settings.edge_dns.port
-                ),
-            );
-        }
-        for d in dupes(&l.edges) {
-            o.err(
-                e,
-                id,
-                Some("edges"),
-                "duplicate",
-                format!("edge {d:?} is listed twice"),
-            );
-        }
-        for edge in &l.edges {
-            if !m.edges.contains_key(edge) {
-                o.err(e, id, Some("edges"), "unknown_edge", format!("no edge {edge:?}"));
-            } else if let Some(addr) = l.bind_addr() {
-                let earlier = binds.entry((edge.as_str(), addr.port())).or_default();
-                if let Some((bound, other)) = earlier.iter().find(|(a, _)| binds_overlap(*a, addr)) {
-                    let note = if other.bind == l.bind {
-                        String::new()
-                    } else if *bound == addr {
-                        format!(" (the same address as {})", l.bind)
-                    } else {
-                        format!(" (which overlaps {})", l.bind)
-                    };
-                    o.err(
-                        e,
-                        id,
-                        Some("bind"),
-                        "bind_conflict",
-                        format!(
-                            "listener {:?} already binds {}{note} on edge {edge:?}",
-                            other.id, other.bind
-                        ),
-                    );
-                }
-                earlier.push((addr, l));
-            }
-        }
-    }
-    // A bind missing from an edge's reported `allowed_binds` is flagged from the edges' last
-    // hellos ([`allowed_binds`], with the configuration issues).
-}
-
-/// The listener other than `draft` (by id) whose address on `edge` overlaps `draft`'s: what
-/// saving `draft` there would be refused for (`bind_conflict`).
-pub fn bind_conflict<'a>(m: &'a Model, draft: &ListenerDef, edge: &str) -> Option<&'a ListenerDef> {
-    let addr = draft.bind_addr()?;
-    m.listeners.values().find(|l| {
-        l.id != draft.id
-            && l.bind_addr().is_some_and(|a| binds_overlap(a, addr))
-            && l.edges.iter().any(|e| e == edge)
-    })
-}
-
-/// Whether an edge can't open listeners on both addresses ([`ListenerDef::bind_addr`]): they are
-/// the same, or share a port and one is a wildcard that covers the other. The edge opens `::`
-/// dual-stack, so it covers every address; `0.0.0.0` covers the IPv4 ones. The protocols don't
-/// matter: each one opens a TCP socket on its port, without `SO_REUSEPORT`.
-fn binds_overlap(a: SocketAddr, b: SocketAddr) -> bool {
-    let covers =
-        |x: SocketAddr, y: SocketAddr| picket_api::is_unspecified(x.ip()) && (x.is_ipv6() || y.is_ipv4());
-    a == b || (a.port() == b.port() && (covers(a, b) || covers(b, a)))
-}
-
-/// Listeners whose bind an assigned edge's reported `allowed_binds` doesn't hold (core.md §4:
-/// core flags them; the edge also refuses them and reports): warnings, from each edge's last
-/// `hello` (`reported`: edge id → its `allowed_binds`; an edge that never reported is skipped).
-pub fn allowed_binds(m: &Model, reported: &BTreeMap<String, Vec<String>>) -> Vec<Issue> {
-    let mut out = Vec::new();
-    for (id, l) in &m.listeners {
-        for edge in &l.edges {
-            let Some(allowed) = reported.get(edge) else {
-                continue;
-            };
-            if allowed.iter().any(|b| b == "*" || *b == l.bind) {
-                continue;
-            }
-            let name = m
-                .edges
-                .get(edge)
-                .map(|e| e.name.as_str())
-                .unwrap_or(edge.as_str());
-            out.push(Issue {
-                severity: Severity::Warning,
-                entity: "listener".into(),
-                id: id.clone(),
-                field: Some("bind".into()),
-                code: "bind_not_allowed".into(),
-                message: format!(
-                    "edge {name:?} doesn't allow binding {} (its allowed_binds): it won't open this listener",
-                    l.bind
-                ),
-            });
-        }
-    }
-    out
-}
-
-/// Why a managed listener name can't be used: its certificate (SANs `name` and `*.name`, edge.md
-/// §5) would cover a whole zone or one of core's own `web.names`, so the edge holding it could
-/// present a LAN-CA certificate for core's UI. Edges are untrusted (README §2), so the name must
-/// sit strictly under a zone and its wildcard must not reach `web.names`; checked whichever of
-/// the listener and `web.names` changes second.
-fn managed_name_conflict(name: &str, zones: &[String], web_names: &[String]) -> Option<String> {
-    let n = name.trim_end_matches('.').to_ascii_lowercase();
-    if zones
-        .iter()
-        .any(|z| z.trim_end_matches('.').eq_ignore_ascii_case(&n))
-    {
-        return Some(format!(
-            "{name:?} is a lanca zone itself; its certificate's *.{n} would cover every name in the zone, \
-             core's included: use a name under it (e.g. dns.{n})"
-        ));
-    }
-    for w in web_names {
-        let w = w.trim_end_matches('.').to_ascii_lowercase();
-        let covered = w == n || w.split_once('.').is_some_and(|(_, parent)| parent == n);
-        if covered {
-            return Some(format!(
-                "{name:?}'s certificate (with *.{n}) would cover core's own name {w:?} (web.names)"
-            ));
-        }
-    }
-    None
 }
 
 fn profile_rules(m: &Model, o: &mut Out) {
@@ -2577,7 +2204,7 @@ fn edge_object_rules<'a>(m: &Model, edges: impl IntoIterator<Item = &'a str>, o:
                 None,
                 "config_too_large",
                 format!(
-                    "this edge's configuration would be larger than an edge accepts ({} MiB, {} values, less room for core's addresses): remove clients, addresses, tags or listeners",
+                    "this edge's configuration would be larger than an edge accepts ({} MiB, {} values, less room for core's addresses): remove clients, addresses or tags",
                     edge_limits::CONFIG_BYTES >> 20,
                     edge_limits::CONFIG_VALUES
                 ),
@@ -4127,55 +3754,6 @@ mod tests {
             edge.settings.limits.max_rrset_records = v;
             m.edges.insert("e1".into(), edge);
             assert_eq!(issues(&m), usize::from(refused), "{v}");
-        }
-    }
-
-    /// ER6 (edge.md §16 "Not an open resolver"): a listener on a wildcard address with no
-    /// `interfaces` is refused at save time once it is assigned to an edge (the edge would refuse
-    /// to open it); a specific address, `interfaces`, or no edge yet is fine.
-    #[test]
-    fn wildcard_listeners_on_edges_need_interfaces() {
-        let mut m = Model::default();
-        m.edges.insert(
-            "e1".into(),
-            EdgeDef {
-                id: "e1".into(),
-                name: "e1".into(),
-                ..Default::default()
-            },
-        );
-        let open = |m: &Model| {
-            validate(m, Timestamp::now())
-                .into_iter()
-                .filter(|i| i.code == "open_wildcard")
-                .map(|i| (i.id, i.severity, i.field))
-                .collect::<Vec<_>>()
-        };
-        for (bind, interfaces, edges, refused) in [
-            ("[::]:5335", vec![], vec!["e1"], true),
-            ("0.0.0.0:53", vec![], vec!["e1"], true),
-            ("[::ffff:0.0.0.0]:53", vec![], vec!["e1"], true),
-            ("[::]:5335", vec!["br0"], vec!["e1"], false),
-            ("192.168.1.1:53", vec![], vec!["e1"], false),
-            ("[::]:5335", vec![], vec![], false),
-        ] {
-            m.listeners.insert(
-                "l".into(),
-                ListenerDef {
-                    id: "l".into(),
-                    name: "l".into(),
-                    bind: bind.into(),
-                    interfaces: interfaces.into_iter().map(String::from).collect(),
-                    edges: edges.into_iter().map(String::from).collect(),
-                    ..Default::default()
-                },
-            );
-            let want = if refused {
-                vec![("l".to_owned(), Severity::Error, Some("interfaces".to_owned()))]
-            } else {
-                vec![]
-            };
-            assert_eq!(open(&m), want, "{bind}");
         }
     }
 

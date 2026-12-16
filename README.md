@@ -71,8 +71,7 @@ SANs, re-issued as soon as the setting is saved, so a client that trusts the LAN
 client, fetched over a connection you trust and checked against the fingerprint under Settings →
 LAN CA. The LAN CA never signs other addresses: core still accepts them as `Host`, but verified
 HTTPS by such an address needs `web.tls = file` with a certificate that covers it, or access by
-one of `web.names`. Edge listeners with managed certificates can't claim a declared address, and
-core refuses an edge's certificate request that covers one.
+one of `web.names`. Edges' certificates carry no addresses.
 
 ## Isolating Core services
 

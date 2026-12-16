@@ -2,7 +2,7 @@
 //!
 //! - **`hello`:** the edge's release (`edge_boots`: the release each boot reported, so records
 //!   name the release that logged them), architecture and firmware (the release offer, the
-//!   firmware check), `allowed_binds` (flagged listeners), `have`, `applied`, `update` and its
+//!   firmware check), `have`, `applied`, `update` and its
 //!   conditions. A hello counting more than 3 starts since the last session, or more than 3 new
 //!   boots in 10 min, raises `edge_crash_loop`; one from another boot than an open
 //!   `recovery_unavailable`'s resolves it (the restart dropped the pending revert).
@@ -40,9 +40,8 @@
 //!   `edge_crash_loop` resolving after 10 min with no new boot (decided in the resolving
 //!   transaction, so a hello that commits first wins),
 //!   `edge_fw_repairs` (more than 10 `rules_repaired` in 1 h), `edge_firmware_unsupported`
-//!   against the current minimum, `edge_listener_rejected` resolving when the listener no
-//!   longer asks that edge for the bind, and `edge_tls_version_refused` resolving after a day
-//!   without a new refusal ([`TLS_REFUSED_QUIET`]; raised in `logs::ingest`).
+//!   against the current minimum, and `edge_tls_version_refused` resolving after a day without a
+//!   new refusal ([`TLS_REFUSED_QUIET`]; raised in `logs::ingest`).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::net::SocketAddr;
@@ -50,14 +49,14 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use jiff::Timestamp;
-use picket_api::edge_config::DNS_LISTENER;
+use picket_api::edge_config::{DNS_LISTENER, DOH_LISTENER, DOT_LISTENER};
 use picket_api::logs::{BundleVersion, Versions, event_kind};
 use picket_api::session::{Condition, Heartbeat, Hello, UpdateOutcome, condition_kind};
 use rusqlite::{OptionalExtension, Transaction, params};
 use serde::Serialize;
 use serde_json::{Value, json};
 
-use crate::alerts::{AlertFilter, AlertState, Alerts, Changes, RaiseSpec, Severity};
+use crate::alerts::{Alerts, Changes, RaiseSpec, Severity};
 use crate::edges::hub::{EdgeLive, HelloInfo, Registered, SessionInfo, UpdateRecord};
 use crate::error::{CoreError, CoreResult};
 use crate::state::{AppState, SharedState};
@@ -187,18 +186,22 @@ fn condition_title(c: &Condition, name: &str) -> String {
             "unsupported" => "this UniFi controller has no NAT rule endpoint Picket can read".into(),
             _ => format!("a UniFi DNS redirect rule isn't confirmed ({key})"),
         },
-        "listener_failed" if key == DNS_LISTENER => {
+        "listener_failed" => {
+            let what = match key {
+                DOT_LISTENER => "DNS over TLS",
+                DOH_LISTENER => "DNS over HTTPS",
+                _ => "plain DNS",
+            };
             let why = c
                 .detail
                 .as_ref()
                 .and_then(Value::as_str)
                 .unwrap_or("no reason reported");
             format!(
-                "it doesn't answer plain DNS: {}",
+                "it doesn't answer {what}: {}",
                 crate::util::sanitize_for_message(why, 200)
             )
         }
-        "listener_failed" => format!("listener {key} failed"),
         "ssd_unavailable" => "the SSD is unavailable".into(),
         "memory_low" => "memory is low".into(),
         "fw_set_full" => format!("firewall set {key} is nearly full"),
@@ -305,13 +308,24 @@ fn reported_links(c: &Condition, field: &str) -> Vec<String> {
 }
 
 /// Recovery steps for the administrator.
-fn condition_steps(c: &Condition, dns_port: u16) -> Option<String> {
+fn condition_steps(c: &Condition, dns: &crate::settings::EdgeDnsSettings) -> Option<String> {
+    let dns_port = dns.port;
     match c.kind.as_str() {
-        "listener_failed" if c.key.as_deref() == Some(DNS_LISTENER) => Some(format!(
-            "Networks with a DNS profile get no answers from this edge. If another process on the gateway \
-             holds port {dns_port} (ss -ltnup shows it), stop it or set another port for the edges' DNS under \
-             Settings → Access. The edge keeps trying to open the port."
-        )),
+        "listener_failed" => {
+            let (who, port) = match c.key.as_deref() {
+                Some(DOT_LISTENER) => ("Devices that use DNS over TLS", dns.dot_port),
+                Some(DOH_LISTENER) => (
+                    "Browsers that use DNS over HTTPS, and the browser extension,",
+                    dns.doh_port,
+                ),
+                _ => ("Networks with a DNS profile", dns_port),
+            };
+            Some(format!(
+                "{who} get no answers from this edge. If another process on the gateway holds port {port} \
+                 (ss -ltnup shows it), stop it or set another port for the edges' DNS under Settings → Access. \
+                 The edge keeps trying to open the port."
+            ))
+        }
         "redirect_missing" => {
             let family = c.key.as_deref().unwrap_or("ipv4");
             let links = reported_links(c, "interfaces");
@@ -431,7 +445,7 @@ impl ConditionContext {
             }
             let kind = delayed.kind();
             let mut details = json!({"edge": edge, "condition": c.kind, "key": c.key, "since": crate::util::ts(&c.since), "detail": c.detail});
-            if let Some(steps) = condition_steps(c, self.settings.edge_dns.port) {
+            if let Some(steps) = condition_steps(c, &self.settings.edge_dns) {
                 details["steps"] = Value::String(steps);
             }
             let spec = RaiseSpec::new(
@@ -1535,7 +1549,6 @@ pub async fn watch_once(state: &SharedState) -> CoreResult<()> {
             tracing::warn!(edge = %id, error = %e, "edge_tls_version_refused check failed");
         }
         firmware_check(state, def, live.hello.as_ref()).await;
-        resolve_listener_rejections(state, &model, id, live.hello.as_ref(), false).await;
         if let Err(e) = crate::lanca::rotation::other_root_tick(state, &model, id, &def.name).await {
             tracing::warn!(edge = %id, error = %e, "lanca_listener_other_root check failed");
         }
@@ -1836,72 +1849,8 @@ pub async fn fw_repairs_alert(state: &AppState, edge: &str, name: &str, repairs_
     let _ = state.alerts.condition(spec, since, Duration::ZERO, now).await;
 }
 
-/// Resolves `edge_listener_rejected` alerts of `edge` whose listener no longer asks the edge
-/// for that bind (unassigned, or another bind), and, after a completed config activation
-/// (`activated`), those whose bind the edge's `allowed_binds` now admits (core.md §9).
-pub async fn resolve_listener_rejections(
-    state: &AppState,
-    model: &crate::config::Model,
-    edge: &str,
-    hello: Option<&HelloInfo>,
-    after_activation: bool,
-) {
-    let open = state
-        .alerts
-        .list(
-            AlertFilter {
-                kind: Some("edge_listener_rejected".into()),
-                edge: Some(edge.into()),
-                state: Some(AlertState::Open),
-                ..Default::default()
-            },
-            None,
-            200,
-        )
-        .await
-        .unwrap_or_default();
-    for a in open {
-        let listener = a.details["listener"].as_str().unwrap_or_default();
-        let bind = a.details["bind"].as_str();
-        let asks = model
-            .listeners
-            .get(listener)
-            .is_some_and(|l| l.edges.iter().any(|e| e == edge) && bind.is_none_or(|b| b == l.bind));
-        let admitted = after_activation
-            && hello.is_some_and(|h| {
-                model
-                    .listeners
-                    .get(listener)
-                    .is_some_and(|l| h.bind_allowed(&l.bind))
-            });
-        if !asks || admitted {
-            #[expect(clippy::let_underscore_must_use, reason = "best-effort alert state update")]
-            let _ = state
-                .alerts
-                .resolve(
-                    &a.dedupe_key,
-                    Some(json!({"by": if asks { "activation" } else { "listener changed" }})),
-                )
-                .await;
-        }
-    }
-}
-
 // ---------------------------------------------------------------------------------------------
 // The UI's view of one edge
-
-/// A listener assigned to the edge, flagged when its bind isn't in the edge's reported
-/// `allowed_binds`, with how it fits the interfaces the edge reports (#125).
-#[derive(Clone, Debug, Serialize, schemars::JsonSchema)]
-pub struct ListenerFlag {
-    pub id: String,
-    pub bind: String,
-    /// `None` until the edge's hello reported `allowed_binds`.
-    pub allowed: Option<bool>,
-    /// The check `POST /listener-checks` makes for a draft, without `bind_conflict`: a save
-    /// refuses that.
-    pub fit: crate::edges::interfaces::ListenerFit,
-}
 
 /// A version core names in the edge's config object, with its convergence.
 #[derive(Clone, Debug, Serialize, schemars::JsonSchema)]
@@ -2064,7 +2013,6 @@ pub struct EdgeStatusView {
     pub ready_version: Option<String>,
     pub requests: Vec<crate::edges::requests::RequestView>,
     pub update: Option<UpdateRecord>,
-    pub listeners: Vec<ListenerFlag>,
     /// The network interfaces the edge reports, and how current they are.
     pub interfaces: crate::edges::interfaces::InterfacesView,
     pub events: Vec<EventView>,
@@ -2186,17 +2134,6 @@ pub async fn view(state: &SharedState, edge: &str) -> CoreResult<EdgeStatusView>
             }
         })
         .collect();
-    let listeners = model
-        .listeners
-        .values()
-        .filter(|l| l.edges.iter().any(|e| e == edge))
-        .map(|l| ListenerFlag {
-            id: l.id.clone(),
-            bind: l.bind.clone(),
-            allowed: live.hello.as_ref().map(|h| h.bind_allowed(&l.bind)),
-            fit: crate::edges::interfaces::check_listener(l, &live, current),
-        })
-        .collect();
     let (offline_since, alert_after_s) = offline_accounting(state, edge, def.created_at.as_deref(), now);
     Ok(EdgeStatusView {
         edge: edge.to_string(),
@@ -2276,7 +2213,6 @@ pub async fn view(state: &SharedState, edge: &str) -> CoreResult<EdgeStatusView>
         ready_version: live.heartbeat.as_ref().and_then(|h| h.ready_version.clone()),
         requests,
         update: live.update.clone(),
-        listeners,
         interfaces: crate::edges::interfaces::view(&live, current),
         events,
     })
@@ -2358,20 +2294,30 @@ mod tests {
         );
     }
 
+    fn dns(port: u16) -> crate::settings::EdgeDnsSettings {
+        crate::settings::EdgeDnsSettings {
+            port,
+            ..Default::default()
+        }
+    }
+
     #[test]
     fn an_edge_that_cant_open_its_dns_port_says_so() {
-        let c = Condition {
+        let c = |key: &str| Condition {
             kind: "listener_failed".into(),
-            key: Some("dns".into()),
+            key: Some(key.into()),
             since: Timestamp::UNIX_EPOCH,
             detail: Some(json!("bind udp [::]:5335: Address already in use")),
         };
         assert_eq!(
-            condition_title(&c, "gw"),
+            condition_title(&c("dns"), "gw"),
             "Edge gw: it doesn't answer plain DNS: bind udp [::]:5335: Address already in use"
         );
-        let steps = condition_steps(&c, 5335).unwrap();
-        assert!(steps.contains("holds port 5335"), "{steps}");
+        assert!(condition_title(&c("doh"), "gw").contains("doesn't answer DNS over HTTPS"));
+        for (key, port) in [("dns", 5400), ("dot", 853), ("doh", 9853)] {
+            let steps = condition_steps(&c(key), &dns(5400)).unwrap();
+            assert!(steps.contains(&format!("holds port {port}")), "{steps}");
+        }
     }
 
     #[test]
@@ -2387,31 +2333,31 @@ mod tests {
                 "ipv6",
                 Some(json!({"interfaces": ["br0"], "reject_interfaces": ["br0"]})),
             ),
-            5335,
+            &dns(5335),
         )
         .unwrap();
         assert!(reject_only.contains("IPv6 DNS reject on br0"), "{reject_only}");
         assert!(!reject_only.contains("Destination NAT"), "{reject_only}");
         let detail = json!({"interfaces":["br0","br1"], "reject_interfaces":["br0"]});
-        let mixed = condition_steps(&c("ipv6", Some(detail)), 5335).unwrap();
+        let mixed = condition_steps(&c("ipv6", Some(detail)), &dns(5335)).unwrap();
         assert!(
             mixed.contains("reject on br0") && mixed.contains("NAT rule on br1"),
             "{mixed}"
         );
         let s = condition_steps(
             &c("ipv4", Some(json!({"interfaces": ["br0"], "reason": "x"}))),
-            5335,
+            &dns(5335),
         )
         .unwrap();
         assert!(s.contains("couldn't check ipv4 DNS interception"), "{s}");
-        let s = condition_steps(&c("ipv4", Some(json!({"interfaces": ["br0"]}))), 5400).unwrap();
+        let s = condition_steps(&c("ipv4", Some(json!({"interfaces": ["br0"]}))), &dns(5400)).unwrap();
         assert!(s.contains("at port 5400"), "{s}");
         assert!(s.contains("(br0)"), "{s}");
-        let s = condition_steps(&c("ipv4", Some(json!({"interfaces": ["br0"]}))), 5335).unwrap();
+        let s = condition_steps(&c("ipv4", Some(json!({"interfaces": ["br0"]}))), &dns(5335)).unwrap();
         assert!(s.contains("Destination NAT rule"), "{s}");
         assert!(s.contains("(br0)"), "{s}");
         assert!(!s.contains("monitor and off"), "{s}");
-        let no_detail = condition_steps(&c("ipv4", None), 5335).unwrap();
+        let no_detail = condition_steps(&c("ipv4", None), &dns(5335)).unwrap();
         assert!(!no_detail.contains("()"), "{no_detail}");
     }
 

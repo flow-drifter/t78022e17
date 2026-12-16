@@ -1,8 +1,8 @@
 // LAN CA (core.md §11 `lanca.zones`, §12; security.md §2): the current root, which certificates
-// come from it, what each listener with a LAN CA certificate serves as its edge reports it now
+// come from it, what each edge's DoT and DoH serve as it reports them now
 // (`lanca.listeners`, #160), a zones change (a new root: `rotation.ts`), and core's refusals in
-// words. Core keeps no previous root, and what the listeners serve never holds a change up: the
-// page shows it, and names the listeners that are behind before a change is confirmed.
+// words. Core keeps no previous root, and what the edges serve never holds a change up: the
+// page shows it, and names the edges that are behind before a change is confirmed.
 // Everything a zones change needs afterwards is in this module and the shared
 // patterns it imports, so it is loaded before the change: once core's web certificate comes from
 // the new root, this browser may not be able to load another part of the UI.
@@ -21,15 +21,16 @@ import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, 
 import { Button } from "@/components/ui/button";
 import { Label } from "@/components/ui/label";
 import { saveBlob } from "@/api/http";
-import { useIdentity, RotationAnswerLost, useEntities, useRotateLanca, useSettings } from "@/api/queries";
+import { useIdentity, RotationAnswerLost, useRotateLanca, useSettings } from "@/api/queries";
 import { lancaEventOf, useUiEvent } from "@/api/events";
 import { errorMessage } from "@/api/errors";
 import type { LancaEvent, LancaView, ListenerCertState, ListenerCertView, SettingsView } from "@/api/types";
 import { formatTime } from "@/lib/format";
-import { ALERT_KIND, LISTENER_CERT_STATE, label, term } from "@/lib/terms";
+import { ALERT_KIND, EDGE_LISTENER, LISTENER_CERT_STATE, label, term } from "@/lib/terms";
 import { escapeControl } from "@/lib/text";
 import { cn } from "@/lib/utils";
 import { CopyValue, copyText } from "@/features/network/copy";
+import { encryptedDns, type EncryptedDns } from "@/features/network/edge-dns";
 import {
   CLOCK_POLL_MS,
   browserEffect,
@@ -37,6 +38,7 @@ import {
   listenersBehind,
   normalizeZones,
   derFingerprint,
+  edgeRename,
   plainRootUrl,
   recoverySteps,
   replacedRoot,
@@ -137,7 +139,7 @@ export function LanCaPage() {
     <div className="space-y-4">
       <PageHeader
         title="LAN CA"
-        description="Picket's own certificate authority for your network. It signs the certificates of the encrypted listeners (DoT, DoH) on the edges and, unless core has certificate files of its own, core's web certificate, for names under its zones only. A device trusts them once the root is installed on it."
+        description="Picket's own certificate authority for your network. It signs the edges' certificates for encrypted DNS (DoT, DoH) and, unless core has certificate files of its own, core's web certificate, for names under its zones only. A device trusts them once the root is installed on it."
       />
       {q.data === undefined ? (
         q.error ? (
@@ -212,7 +214,7 @@ function CurrentRoot({ ca, web }: { ca: LancaView; web: WebTls }) {
 const CERT_TONE: Record<ListenerCertState, Tone> = { current: "ok", other_root: "attention", none: "attention", offline: "neutral" };
 const CERT_ICON: Partial<Record<ListenerCertState, LucideIcon>> = { offline: CircleHelpIcon };
 
-/** A listener's certificate state in words, with its icon (never colour alone). */
+/** A certificate's state in words, with its icon (never colour alone). */
 function CertState({ state }: { state: ListenerCertState }) {
   return (
     <StatusText tone={CERT_TONE[state]} icon={CERT_ICON[state]}>
@@ -223,24 +225,18 @@ function CertState({ state }: { state: ListenerCertState }) {
 
 const listenerKey = (l: ListenerCertView) => `${l.edge_id}/${l.listener}`;
 
-/** The columns of the listeners' table; `current` is the current root, to say when a listener's root is another one. */
+/** The columns of the certificates' table; `current` is the current root, to say when a certificate's root is another one. */
 const certColumns = (current: string): Column<ListenerCertView>[] => [
   {
     id: "listener",
-    header: "Listener",
+    header: "Edge",
     priority: "primary",
     cell: (l) => (
       <span className="flex flex-col gap-0.5">
-        <Link to="/listeners/$listenerId" params={{ listenerId: l.listener }} className="font-medium underline-offset-2 hover:underline">
-          <SafeText mono>{l.listener}</SafeText>
+        <Link to="/edges/$edgeId" params={{ edgeId: l.edge_id }} className="font-medium underline-offset-2 hover:underline">
+          <SafeText>{l.edge_name || l.edge_id}</SafeText>
         </Link>
-        {/* One listener can be on several edges: the row is the listener on this edge, at every width. */}
-        <span className="text-caption text-muted-foreground">
-          on{" "}
-          <Link to="/edges/$edgeId" params={{ edgeId: l.edge_id }} className="underline underline-offset-2">
-            <SafeText>{l.edge_name || l.edge_id}</SafeText>
-          </Link>
-        </span>
+        <span className="text-caption text-muted-foreground">{label(EDGE_LISTENER, l.listener)}</span>
       </span>
     ),
   },
@@ -270,7 +266,7 @@ const certColumns = (current: string): Column<ListenerCertView>[] => [
 ];
 
 /**
- * The edges' side: what each listener with a LAN CA certificate serves, as its edge reports it
+ * The edges' side: what each edge's DoT and DoH serve, as it reports them
  * now (`lanca.listeners`; core's `lanca_served` event says when to read it again). Apart from
  * what devices trust, which Picket cannot see.
  */
@@ -279,21 +275,21 @@ function EdgeCertificates({ ca }: { ca: LancaView }) {
   return (
     <Panel
       title="Edge certificates"
-      description="Each edge gets its listener certificates from core by itself and reports the root they come from. This is the edges' side only: whether a device trusts the root is not part of it."
+      description="Each edge gets its certificates from core by itself and reports the root they come from. This is the edges' side only: whether a device trusts the root is not part of it."
     >
       <div className="panel-table-group space-y-3">
         <StatusText tone={summary.ok ? "ok" : "attention"}>{summary.text}</StatusText>
         {ca.listeners.length > 0 && (
           <CollectionTable
-            label="Listener certificates, by edge"
+            label="Certificates, by edge"
             columns={certColumns(ca.fingerprint)}
             rows={ca.listeners}
             rowKey={listenerKey}
-            rowLabel={(l) => `More about ${l.listener} on ${l.edge_name || l.edge_id}`}
+            rowLabel={(l) => `More about ${label(EDGE_LISTENER, l.listener)} on ${l.edge_name || l.edge_id}`}
           />
         )}
         <p className="text-small text-muted-foreground">
-          Nothing here holds up a zones change. A listener of an online edge that stays off the current root is raised as the alert{" "}
+          Nothing here holds up a zones change. An online edge that stays off the current root is raised as the alert{" "}
           <Link to="/alerts" search={{ kind: "lanca_listener_other_root", state: "all" }} className="underline underline-offset-2">
             {ALERT_KIND.lanca_listener_other_root}
           </Link>{" "}
@@ -304,15 +300,15 @@ function EdgeCertificates({ ca }: { ca: LancaView }) {
   );
 }
 
-/** The listeners that are behind, as the confirmation of a zones change lists them. */
+/** The certificates that are behind, as the confirmation of a zones change lists them. */
 function BehindList({ listeners }: { listeners: ListenerCertView[] }) {
   return (
     <div className="space-y-1" data-testid="lanca-behind">
       <p className="font-medium">Not on the current root now ({listeners.length}):</p>
-      <ul className="list-disc space-y-0.5 pl-5" aria-label="Listeners not on the current root now">
+      <ul className="list-disc space-y-0.5 pl-5" aria-label="Certificates not from the current root now">
         {listeners.map((l) => (
           <li key={listenerKey(l)}>
-            <Mono>{escapeControl(l.listener)}</Mono> on <SafeText>{l.edge_name || l.edge_id}</SafeText>: {label(LISTENER_CERT_STATE, l.state).toLowerCase()}
+            {label(EDGE_LISTENER, l.listener)} on <SafeText>{l.edge_name || l.edge_id}</SafeText>: {label(LISTENER_CERT_STATE, l.state).toLowerCase()}
           </li>
         ))}
       </ul>
@@ -321,34 +317,21 @@ function BehindList({ listeners }: { listeners: ListenerCertView[] }) {
   );
 }
 
-type ListenerRow = { id?: string; tls?: { managed?: string | null } | null };
-
 /** The devices' side: who has to trust the root. Picket cannot see whether a device does. */
-function DeviceTrust({ web, listeners }: { web: WebTls; listeners: ListenerRow[] | undefined }) {
-  const managed = listeners?.filter((l) => l.tls?.managed);
+function DeviceTrust({ web, dns }: Readonly<{ web: WebTls; dns: EncryptedDns | null }>) {
   const cert = webCertificate(web);
   return (
     <Panel title="Device trust" description="Installing the root is done on each device, by hand or by device management. Picket can't see which devices trust the root: that is not known here.">
       <Facts
         items={[
           [
-            "Listeners with a LAN CA certificate",
-            managed === undefined ? (
-              <span className="text-muted-foreground">Not known: the listeners could not be read.</span>
-            ) : managed.length === 0 ? (
-              "None: no device needs the root for DNS."
-            ) : (
+            "Encrypted DNS",
+            dns ? (
               <span>
-                {managed.map((l, i) => (
-                  <React.Fragment key={l.id}>
-                    {i > 0 && ", "}
-                    <Link to="/listeners/$listenerId" params={{ listenerId: l.id ?? "" }} className="underline underline-offset-2">
-                      <SafeText>{l.tls?.managed}</SafeText>
-                    </Link>
-                  </React.Fragment>
-                ))}
-                . A device that uses one of them needs the root, or it refuses the listener&apos;s certificate.
+                <Mono>{dns.name}</Mono>: a device that uses it needs the root, or it refuses the edge&apos;s certificate.
               </span>
+            ) : (
+              "Off: no device needs the root for DNS."
             ),
           ],
           [
@@ -479,7 +462,7 @@ function NewRoot({ ca, web, from, mine, ref, reload }: { reload: () => Promise<S
         </p>
         <ul className="list-disc space-y-0.5 pl-5">
           {affected && <li>on this browser now: core&apos;s web certificate already comes from the new root, so this page fails on the browser&apos;s next connection to core.</li>}
-          <li>on each device that uses the DoT or DoH listeners: each fails as soon as its edge re-issues its listener certificates, an online edge within moments, an offline one when it reconnects.</li>
+          <li>on each device that uses encrypted DNS: each fails as soon as its edge re-issues its certificates, an online edge within moments, an offline one when it reconnects.</li>
         </ul>
         <div className="space-y-1.5 rounded-md border bg-background/60 p-3" data-testid="lanca-new-root">
           {root.held.state === "fetching" && <output className="block">Fetching the new root from core…</output>}
@@ -494,7 +477,7 @@ function NewRoot({ ca, web, from, mine, ref, reload }: { reload: () => Promise<S
             <WaysBack steps={recovery} label="Ways back in after the change" />
           </>
         )}
-        <p className="text-small">Core no longer trusts the old root. Edge certificates below shows each listener as its edge re-issues from the new one.</p>
+        <p className="text-small">Core no longer trusts the old root. Edge certificates below shows each edge as it re-issues from the new one.</p>
       </Notice>
       <LeaveDialog open={blocker.status === "blocked"} onStay={() => blocker.reset?.()} onLeave={() => blocker.proceed?.()} question={LEAVE_QUESTION[check]} />
     </>
@@ -636,14 +619,15 @@ function UncoveredNames({ names }: { names: Uncovered[] }) {
     <Notice tone="critical" live="polite" testId="lanca-uncovered" title="Names in use that these zones don't cover">
       <ul className="list-disc space-y-0.5 pl-5" aria-label="Names to move first">
         {names.map((n) => (
-          <li key={`${n.use}:${n.listener ?? ""}:${n.name}`}>
+          <li key={`${n.use}:${n.name}`}>
             <Mono>{escapeControl(n.name)}</Mono>:{" "}
-            {n.use === "listener" ? (
+            {n.use === "edges" ? (
               <>
-                the LAN CA name of listener{" "}
-                <Link to="/listeners/$listenerId" params={{ listenerId: n.listener ?? "" }} className="underline underline-offset-2">
-                  <SafeText>{n.listener}</SafeText>
+                the edges&apos; name for encrypted DNS (
+                <Link to="/settings" search={{ tab: "web" }} className="underline underline-offset-2">
+                  Settings, Web and access
                 </Link>
+                )
               </>
             ) : (
               <>
@@ -684,7 +668,7 @@ type Unknown = { why: "unchanged" | "elsewhere" | "unreadable"; from: string; zo
  * (naming the root it replaced when this page got core's `lanca` event), offering Reload or Keep
  * my zones (then the next change is from the current root). No change is offered while core's
  * clock isn't synchronised (core refuses it: `503`), or a name in use would be left uncovered
- * (core's `422`, known here from `web.names` and the listeners). What the listeners serve is not
+ * (core's `422`, known here from the settings). What the edges serve is not
  * a reason (#160): the confirmation lists those not on the current root and goes on. The result
  * is judged by the root core has (`rotationOutcome`): its answer's, or after a lost answer the
  * settings read again, so a committed rotation shows as done even when its answer never came. A
@@ -706,7 +690,6 @@ function LanCa({ view, readAt, reload }: { view: SettingsView; readAt: number; r
   const [unknown, setUnknown] = React.useState<Unknown | null>(null);
   const [reloading, setReloading] = React.useState(false);
   const rotate = useRotateLanca();
-  const listeners = useEntities("listeners");
   const last = useLastLancaEvent();
   const outcome = React.useRef<HTMLDivElement>(null);
   /** Shows a rotation's result; a new or kept root becomes the draft's base, its zones as core keeps them (its normal form). */
@@ -800,13 +783,14 @@ function LanCa({ view, readAt, reload }: { view: SettingsView; readAt: number; r
     const t = window.setTimeout(() => outcome.current?.focus(), 100);
     return () => window.clearTimeout(t);
   }, [resultKey]);
-  const steps = rotationSteps(web);
+  const steps = rotationSteps(web, changed ? edgeRename(view, zones) : null);
   const recovery = recoverySteps(web, ca.download);
   const replaced = replacedRoot(last, ca.fingerprint);
-  // What the confirmation names: the listeners that are not on the current root as it is now.
+  // What the confirmation names: the certificates that are not from the current root as it is now.
   const behind = listenersBehind(ca.listeners);
   // Names in use the draft's zones leave out: core would refuse the change.
-  const uncovered = changed && zones.length > 0 ? uncoveredNames(zones, web, listeners.data, window.location.hostname) : [];
+  const edgesName = view.stored.includes("edge_dns.name") ? (view.settings.edge_dns?.name ?? null) : null;
+  const uncovered = changed && zones.length > 0 ? uncoveredNames(zones, web, edgesName, window.location.hostname) : [];
   const mine = done?.kind === "rotated" && done.fingerprint === ca.fingerprint;
   const isNew = ca.fingerprint !== opened;
   const stale = refusal?.kind === "stale";
@@ -860,8 +844,8 @@ function LanCa({ view, readAt, reload }: { view: SettingsView; readAt: number; r
       )}
       <CurrentRoot ca={ca} web={web} />
       <EdgeCertificates ca={ca} />
-      <DeviceTrust web={web} listeners={listeners.data} />
-      <Panel title="Change the zones" description="The DNS names the LAN CA may sign: the LAN CA names of listeners and core's own names (web.names) must be under them. Changing the zones makes a new root.">
+      <DeviceTrust web={web} dns={encryptedDns(view.settings)} />
+      <Panel title="Change the zones" description="The DNS names the LAN CA may sign: the edges' name and core's own names (web.names) must be under them. Changing the zones makes a new root.">
         <div className="space-y-4">
           {/* Core's own 409 for a replaced root says the same, with its action (below). */}
           {moved && !stale && (

@@ -326,179 +326,52 @@ fn doh_paths_are_sent_as_saved() {
 }
 
 #[test]
-fn managed_names_under_lanca_zones() {
+fn the_edges_name_and_ports() {
     let mut c = Cfg::new();
-    let fp = picket_api::ids::fingerprint_spki(b"e");
-    c.ok(EntityKind::Edge, json!({"id": "e1", "name": "e1", "key": fp}));
-    refused(
-        c.create(
-            EntityKind::Listener,
-            json!({"id": "doh", "name": "doh", "proto": "doh", "bind": "192.168.1.1:9853",
-            "tls": {"managed": "dns.example.com"}, "edges": ["e1"]}),
-        ),
-        "outside_lanca_zones",
-    );
-    c.ok(
-        EntityKind::Listener,
-        json!({"id": "doh", "name": "doh", "proto": "doh", "bind": "192.168.1.1:9853",
-        "tls": {"managed": "dns.home.arpa"}, "api": true, "edges": ["e1"]}),
-    );
+    let dns = |v: Value| json!({"edge_dns": v});
+    let refused = |r: Result<(), CoreError>, why: &str| {
+        let e = format!("{:?}", r.unwrap_err());
+        assert!(e.contains(why), "{why}: {e}");
+    };
+    for (patch, why) in [
+        (json!({"name": "dns.example.com"}), "not under lanca.zones"),
+        (json!({"name": "*.home.arpa"}), "not a DNS name"),
+        // Every edge has a certificate for the name and its *.name: never a whole zone's.
+        (json!({"name": "home.arpa"}), "a lanca zone itself"),
+        (json!({"port": 0}), "can't be 0"),
+        (json!({"dot_port": 5335}), "must differ"),
+        (json!({"doh_port": 853}), "must differ"),
+    ] {
+        refused(c.settings(dns(patch)), why);
+    }
+    c.settings(dns(json!({"name": "resolver.home.arpa"}))).unwrap();
     refused(
         c.settings(json!({"web": {"names": ["core.example.com"]}})),
-        "bad_setting",
+        "not a name under lanca.zones",
     );
+    // Nor one of core's own names, whichever is set second.
     c.settings(json!({"web": {"names": ["core.home.arpa"]}})).unwrap();
-    // Listener shape rules.
     refused(
-        c.create(
-            EntityKind::Listener,
-            json!({"id": "x", "name": "x", "proto": "dns", "bind": "nope"}),
-        ),
-        "bad_bind",
+        c.settings(dns(json!({"name": "core.home.arpa"}))),
+        "cover core's own name",
     );
     refused(
-        c.create(
-            EntityKind::Listener,
-            json!({"id": "y", "name": "y", "proto": "dot", "bind": "[::]:853"}),
-        ),
-        "tls_missing",
+        c.settings(json!({"web": {"names": ["ui.resolver.home.arpa"]}})),
+        "cover core's own name",
     );
-    // Every edge's own plain DNS has this id, and its port on every address.
-    refused(
-        c.create(
-            EntityKind::Listener,
-            json!({"id": "dns", "name": "dns", "proto": "dns", "bind": "192.168.1.1:5400"}),
-        ),
-        "reserved_id",
-    );
-    refused(
-        c.create(
-            EntityKind::Listener,
-            json!({"id": "y", "name": "y", "proto": "dns", "bind": "192.168.1.1:5335", "edges": ["e1"]}),
-        ),
-        "bind_conflict",
-    );
-    refused(
-        c.create(
-            EntityKind::Listener,
-            json!({"id": "z", "name": "z", "proto": "dns", "bind": "[::]:5335", "api": true}),
-        ),
-        "api_not_doh",
-    );
-    refused(
-        c.create(
-            EntityKind::Listener,
-            json!({"id": "w", "name": "w", "proto": "dns", "bind": "192.168.1.1:9853", "edges": ["e1"]}),
-        ),
-        "bind_conflict",
-    );
-    refused(
-        c.create(
-            EntityKind::Listener,
-            json!({"id": "v", "name": "v", "proto": "dns", "bind": "[::]:53", "edges": ["nope"]}),
-        ),
-        "unknown_edge",
-    );
-}
-
-/// Two listeners clash on one edge when they bind the same socket address, however each is
-/// spelled; the spelling itself is kept, as an edge's `allowed_binds` is matched as text.
-#[test]
-fn a_bind_clashes_with_another_spelling_of_its_address() {
-    let mut c = Cfg::new();
-    for e in ["e1", "e2"] {
-        let key = picket_api::ids::fingerprint_spki(e.as_bytes());
-        c.ok(EntityKind::Edge, json!({"id": e, "name": e, "key": key}));
+    for dots in [".", "..", "dns.home.arpa.."] {
+        refused(c.settings(dns(json!({"name": dots}))), "is not a DNS name");
     }
-    let listener = |id: &str, bind: &str, edge: &str| json!({"id": id, "name": id, "proto": "dns", "bind": bind, "interfaces": ["br0"], "edges": [edge]});
-    for (id, saved, other) in [
-        ("any", "[::]:53", "[0:0:0:0:0:0:0:0]:53"),
-        ("any4", "0.0.0.0:54", "[::ffff:0.0.0.0]:54"),
-        ("ula", "[fd00::1]:55", "[fd00:0::1]:55"),
-        ("lan", "[::ffff:192.168.1.1]:56", "192.168.1.1:56"),
-    ] {
-        c.ok(EntityKind::Listener, listener(id, saved, "e1"));
-        let e = c
-            .create(EntityKind::Listener, listener("z", other, "e1"))
-            .unwrap_err();
-        let text = format!("{e:?}");
-        assert!(text.contains("bind_conflict"), "{other}: {text}");
-        assert!(
-            text.contains(&format!("already binds {saved} (the same address as {other})")),
-            "{other}: {text}"
-        );
-        // Saving a listener again, in either spelling, is no clash with itself.
-        for bind in [other, saved] {
-            let o = c
-                .update(EntityKind::Listener, id, listener(id, bind, "e1"))
-                .unwrap();
-            assert_eq!(o.entity.unwrap()["bind"], bind);
-        }
-        // Nor is the same address on another edge, or another port.
-        c.ok(EntityKind::Listener, listener(&format!("{id}-e2"), other, "e2"));
-        c.ok(
-            EntityKind::Listener,
-            listener(&format!("{id}-port"), &format!("{saved}53"), "e1"),
-        );
-    }
-    // One link-local address on two links is two addresses.
-    c.ok(EntityKind::Listener, listener("link2", "[fe80::1%2]:57", "e1"));
-    c.ok(EntityKind::Listener, listener("link3", "[fe80::1%3]:57", "e1"));
-    refused(
-        c.create(EntityKind::Listener, listener("z", "[fe80:0::1%3]:57", "e1")),
-        "bind_conflict",
+    // Without a name there is no DoT or DoH, so their ports don't count.
+    c.settings(dns(json!({"name": "", "dot_port": 5335}))).unwrap();
+    assert_eq!(
+        store::load_model(&c.conn).unwrap().settings.edge_dns.tls_name(),
+        None
     );
-}
-
-/// A wildcard clashes with every address it covers on one edge and port, whichever is saved
-/// first: the edge can't open both.
-#[test]
-fn a_wildcard_bind_clashes_with_the_addresses_it_covers() {
-    let mut c = Cfg::new();
-    for e in ["e1", "e2"] {
-        let key = picket_api::ids::fingerprint_spki(e.as_bytes());
-        c.ok(EntityKind::Edge, json!({"id": e, "name": e, "key": key}));
-    }
-    let listener = |id: &str, bind: &str, edge: &str| json!({"id": id, "name": id, "proto": "dns", "bind": bind, "interfaces": ["br0"], "edges": [edge]});
-    for (n, (a, b, clash)) in common::BIND_PAIRS.into_iter().enumerate() {
-        // The issue is on the listener whose id sorts last: the saved one's sorts first, then last.
-        for (order, (first, second)) in [(a, b), (b, a)].into_iter().enumerate() {
-            for (i, (saved, new)) in [("m", "z"), ("m", "a")].into_iter().enumerate() {
-                let port = 1000 + n * 10 + order * 2 + i;
-                let id = |id: &str| format!("{id}{port}");
-                let (first, second) = (format!("{first}:{port}"), format!("{second}:{port}"));
-                c.ok(EntityKind::Listener, listener(&id(saved), &first, "e1"));
-                // On another edge it is no clash; nor are the other rounds' ports on this one.
-                c.ok(EntityKind::Listener, listener(&id("e2"), &second, "e2"));
-                let r = c.create(EntityKind::Listener, listener(&id(new), &second, "e1"));
-                if !clash {
-                    assert!(r.is_ok(), "{second} beside {first}: {r:?}");
-                    continue;
-                }
-                let text = format!("{:?}", r.unwrap_err());
-                let (other, bound, bind) = if new == "z" {
-                    (id(saved), &first, &second)
-                } else {
-                    (id(new), &second, &first)
-                };
-                assert!(text.contains("bind_conflict"), "{second} beside {first}: {text}");
-                assert!(
-                    text.contains(&format!("already binds {bound} (which overlaps {bind}) on edge"))
-                        && text.contains(&other),
-                    "{second} beside {first}: {text}"
-                );
-                // Nor may the listener on another edge be moved there.
-                refused(
-                    c.update(
-                        EntityKind::Listener,
-                        &id("e2"),
-                        listener(&id("e2"), &second, "e1"),
-                    ),
-                    "bind_conflict",
-                );
-            }
-        }
-    }
+    refused(c.settings(dns(json!({"name": null}))), "must differ");
+    c.settings(dns(json!({"name": null, "dot_port": null}))).unwrap();
+    let name = store::load_model(&c.conn).unwrap().settings.edge_dns.name.clone();
+    assert_eq!(name, "dns.home.arpa");
 }
 
 #[test]
@@ -880,32 +753,6 @@ fn ids_the_api_uses_for_its_own_paths_are_refused() {
     assert_eq!(picket_core::config::validate::RESERVED_IDS, [("edge", "pending")]);
 }
 
-#[test]
-fn listener_limits_are_bounded() {
-    let mut c = Cfg::new();
-    for limits in [
-        json!({"udp_payload": 8192}),
-        json!({"idle_timeout_ms": 500}),
-        json!({"idle_timeout_ms": 7_200_000}),
-        // What an edge runs (#172).
-        json!({"idle_timeout_ms": 600_001}),
-        json!({"max_connections": 65_536}),
-        json!({"max_connections": 0}),
-    ] {
-        refused(
-            c.create(
-                EntityKind::Listener,
-                json!({"id": "l", "name": "l", "proto": "dns", "bind": "[::]:5335", "limits": limits}),
-            ),
-            "range",
-        );
-    }
-    c.ok(
-        EntityKind::Listener,
-        json!({"id": "l", "name": "l", "proto": "dns", "bind": "[::]:5335", "limits": {"udp_payload": 4096, "idle_timeout_ms": 600_000, "max_connections": 65_535}}),
-    );
-}
-
 /// #172: core accepts exactly what an edge runs. A configuration at every bound the edge counts
 /// or ranges in its journal warnings (`limit_warnings`) or checks its logging numbers against
 /// (`logging_problem`), all from `picket_api::edge_limits`, has none of these errors, and the
@@ -934,27 +781,6 @@ fn core_accepts_exactly_what_an_edge_runs() {
                     "batch_max": lim::LOG_BATCH_MAX.end()}}))
             .unwrap(),
         );
-        // One fewer than an edge runs: its own plain DNS is the other.
-        for i in 0..lim::LISTENERS - 1 {
-            let id = format!("l{i:02}");
-            let (ips, ifs) = if i == 0 {
-                (lim::LISTENER_IPS, lim::LISTENER_INTERFACES)
-            } else {
-                (1, 1)
-            };
-            m.listeners.insert(
-                id.clone(),
-                serde_json::from_value(json!({"id": id, "name": id, "proto": "dns",
-                    "bind": format!("192.0.2.1:{}", 5000 + i),
-                    "ips": (0..ips).map(|n| format!("192.0.2.{}", n + 1)).collect::<Vec<_>>(),
-                    "interfaces": (0..ifs).map(|n| format!("br{n}")).collect::<Vec<_>>(),
-                    "limits": {"max_connections": lim::LISTENER_MAX_CONNECTIONS.end(),
-                        "idle_timeout_ms": lim::LISTENER_IDLE_TIMEOUT_MS.end(),
-                        "udp_payload": lim::LISTENER_UDP_PAYLOAD.end()},
-                    "edges": ["e1"]}))
-                .unwrap(),
-            );
-        }
         for i in 0..lim::UPSTREAMS {
             let id = format!("u{i:02}");
             m.upstreams.insert(
@@ -1028,32 +854,7 @@ fn core_accepts_exactly_what_an_edge_runs() {
     };
 
     type Change = fn(&mut Model);
-    let past: [(&str, Option<&str>, &str, Change); 21] = [
-        ("edge", None, "too_many_listeners", |m| {
-            let mut l = m.listeners["l01"].clone();
-            l.id = "l99".into();
-            l.bind = "192.0.2.1:6000".into();
-            m.listeners.insert("l99".into(), l);
-        }),
-        ("listener", Some("ips"), "too_many", |m| {
-            m.listeners
-                .get_mut("l00")
-                .unwrap()
-                .ips
-                .push("192.0.2.250".parse().unwrap());
-        }),
-        ("listener", Some("interfaces"), "too_many", |m| {
-            m.listeners.get_mut("l00").unwrap().interfaces.push("wg0".into());
-        }),
-        ("listener", Some("limits.idle_timeout_ms"), "range", |m| {
-            m.listeners.get_mut("l00").unwrap().limits.idle_timeout_ms += 1;
-        }),
-        ("listener", Some("limits.max_connections"), "range", |m| {
-            m.listeners.get_mut("l00").unwrap().limits.max_connections += 1;
-        }),
-        ("listener", Some("limits.udp_payload"), "range", |m| {
-            m.listeners.get_mut("l00").unwrap().limits.udp_payload += 1;
-        }),
+    let past: [(&str, Option<&str>, &str, Change); 15] = [
         ("profile", Some("ttl"), "range", |m| {
             m.profiles.get_mut("p").unwrap().edge.ttl.max += 1
         }),
@@ -2232,35 +2033,6 @@ fn every_kind_has_a_cap() {
 }
 
 #[test]
-fn managed_listener_names_cannot_cover_core() {
-    // A managed listener's certificate has the name and *.name (edge.md §5). An edge is
-    // untrusted (README §2), so the name can't be a zone (its wildcard covers the whole zone)
-    // or reach core's web.names, in either save order.
-    let mut c = Cfg::new();
-    let fp = picket_api::ids::fingerprint_spki(b"e");
-    c.ok(EntityKind::Edge, json!({"id": "e1", "name": "e1", "key": fp}));
-    let doh = |id: &str, name: &str, port: u16| {
-        json!({"id": id, "name": id, "proto": "doh", "bind": format!("192.168.1.1:{port}"),
-               "tls": {"managed": name}, "edges": ["e1"]})
-    };
-    refused(
-        c.create(EntityKind::Listener, doh("zone", "home.arpa", 9001)),
-        "managed_name_conflict",
-    );
-    c.settings(json!({"web": {"names": ["core.home.arpa"]}})).unwrap();
-    refused(
-        c.create(EntityKind::Listener, doh("same", "core.home.arpa", 9002)),
-        "managed_name_conflict",
-    );
-    c.ok(EntityKind::Listener, doh("ok", "dns.home.arpa", 9003));
-    // web.names under the listener's wildcard: refused second, too.
-    refused(
-        c.settings(json!({"web": {"names": ["core.home.arpa", "ui.dns.home.arpa"]}})),
-        "managed_name_conflict",
-    );
-}
-
-#[test]
 fn stored_literal_credentials_are_masked_and_never_saved_again() {
     // CC1 (c): a credential an older release stored in clear never leaves through the UI API,
     // and a save of its entity that keeps it, or changes it to another literal, is refused even
@@ -2409,53 +2181,6 @@ fn single_file_provider_ids_and_template_names() {
 }
 
 #[test]
-fn declared_core_addresses_and_managed_listeners_conflict_in_either_order() {
-    let mut c = Cfg::new();
-    let listener = |id: &str, bind: &str, ips: Value| {
-        json!({
-            "id": id, "name": id, "proto": "doh", "bind": bind,
-            "tls": {"managed": "dns.home.arpa"}, "ips": ips
-        })
-    };
-    c.settings(json!({"web": {"addresses": ["::ffff:192.168.5.10"]}}))
-        .unwrap();
-    refused(
-        c.create(
-            EntityKind::Listener,
-            listener("explicit", "192.168.5.11:443", json!(["192.168.5.10"])),
-        ),
-        "managed_ip_conflict",
-    );
-    refused(
-        c.create(
-            EntityKind::Listener,
-            listener("bind", "192.168.5.10:443", json!([])),
-        ),
-        "managed_ip_conflict",
-    );
-    // The bind only counts while `ips` is empty: the certificate covers `ips` otherwise.
-    // Addresses outside the LAN ranges never enter an edge certificate, so they don't conflict.
-    c.settings(json!({"web": {"addresses": ["::ffff:192.168.5.10", "203.0.113.5"]}}))
-        .unwrap();
-    c.ok(
-        EntityKind::Listener,
-        listener("public", "192.168.5.13:443", json!(["203.0.113.5"])),
-    );
-    c.ok(
-        EntityKind::Listener,
-        listener("listed", "192.168.5.10:443", json!(["192.168.5.12"])),
-    );
-    c.ok(
-        EntityKind::Listener,
-        listener("ok", "192.168.5.11:443", json!([])),
-    );
-    refused(
-        c.settings(json!({"web": {"addresses": ["::ffff:192.168.5.11"]}})),
-        "managed_ip_conflict",
-    );
-}
-
-#[test]
 fn auto_archives_allow_member_patterns_after_discovery_and_tar_allows_them_at_creation() {
     let mut c = Cfg::new();
     let mut provider = fp("auto-list", "http", json!({"url":"https://lists.example/auto"}));
@@ -2498,22 +2223,6 @@ fn saves_render_only_the_new_models_affected_edges() {
     )
     .unwrap();
     assert_eq!(take_render_count(), 1, "no before-model or warning renders");
-    c.ok(
-        EntityKind::Listener,
-        json!({"id": "lan", "name": "LAN", "bind": "127.0.0.1:5353", "edges": ["e1"]}),
-    );
-    assert_eq!(take_render_count(), 1);
-    c.update(
-        EntityKind::Listener,
-        "lan",
-        json!({"name": "LAN", "bind": "127.0.0.1:5353", "edges": ["e2"]}),
-    )
-    .unwrap();
-    assert_eq!(
-        take_render_count(),
-        2,
-        "both the old and new listener owner change"
-    );
     c.settings(json!({"retention": {"query_logs": "48h"}})).unwrap();
     assert_eq!(
         take_render_count(),

@@ -369,6 +369,10 @@ impl Env {
         if out.named_refused {
             return Heard::Forbidden;
         }
+        if out.close {
+            assert!(out.reply.is_none() && proto == Proto::Dot, "{name}");
+            return Heard::Closed;
+        }
         let m = parse(&out.reply.expect("a reply"));
         if m.rcode == 5 {
             // Over UDP a source on no network gets no reason, so the reply is no longer than its query.
@@ -478,6 +482,8 @@ enum Heard {
     Blocked,
     Refused,
     Forbidden,
+    /// The connection is closed (DoT, no profile named).
+    Closed,
 }
 
 async fn start() -> Env {
@@ -735,7 +741,7 @@ async fn the_assignment_matrix_decides_every_source() {
     assert_eq!(
         env.ask("192.168.10.9", None, Proto::Dot, None, "roamed-tcp.example")
             .await,
-        Refused
+        Closed
     );
     let r = env.record("q", "roamed-tcp.example").await;
     assert_eq!(r["refusal"], "unresolved_identity");
@@ -1815,7 +1821,7 @@ async fn only_a_proven_local_origin_gets_the_gateways_profile() {
         let name = format!("shared-{i}.example");
         assert_eq!(
             env.ask_at(peer, Some(ours), None, proto, None, &name).await,
-            Refused
+            if proto == Proto::Dot { Closed } else { Refused }
         );
         assert_eq!(env.record("q", &name).await["refusal"], "shared_resolver");
     }

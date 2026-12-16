@@ -15,16 +15,6 @@ use std::ops::RangeInclusive;
 
 /// Listeners one edge runs.
 pub const LISTENERS: usize = 64;
-/// Addresses a listener's managed name answers with (`ips`).
-pub const LISTENER_IPS: usize = 32;
-/// Interfaces one listener accepts traffic from.
-pub const LISTENER_INTERFACES: usize = 64;
-/// `limits.max_connections`.
-pub const LISTENER_MAX_CONNECTIONS: RangeInclusive<u32> = 1..=65_535;
-/// `limits.idle_timeout_ms`.
-pub const LISTENER_IDLE_TIMEOUT_MS: RangeInclusive<u32> = 1_000..=600_000;
-/// `limits.udp_payload`.
-pub const LISTENER_UDP_PAYLOAD: RangeInclusive<u16> = 512..=4_096;
 
 // --- Profiles -----------------------------------------------------------------------------------
 

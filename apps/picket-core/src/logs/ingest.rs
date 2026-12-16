@@ -368,7 +368,7 @@ impl Ingest {
         }
 
         // 5. Events, conditions and allows into core.db, with their alert effects.
-        let ctx = OthersCtx::new(state, edge, key, &others, attempts, batch_boots).await;
+        let ctx = OthersCtx::new(state, edge, key, attempts, batch_boots);
         let mut effects = state
             .db
             .write(move |c| store_others(c, &ctx, others))
@@ -1267,10 +1267,6 @@ pub struct OthersCtx {
     hub: Arc<Hub>,
     /// Where the UI's coalesced notes wait (`web::events`).
     coalesced: Arc<crate::web::events::Coalesced>,
-    /// After a completed config activation (core.md §9 `edge_listener_rejected`): per listener,
-    /// whether it still asks this edge for its bind, the bind, and whether the edge's
-    /// `allowed_binds` admits it.
-    listeners: Option<HashMap<String, (bool, String, bool)>>,
     /// Distinct `attempt_id`s of newly stored query records in this batch, their earliest and
     /// latest query timestamps and the transition-only records kept and dropped (#153 §4;
     /// decision record 0043).
@@ -1280,37 +1276,13 @@ pub struct OthersCtx {
 }
 
 impl OthersCtx {
-    async fn new(
+    fn new(
         state: &AppState,
         edge: &str,
         key: &str,
-        records: &[Record],
         stored_attempts: BTreeMap<String, super::transition_check::AttemptQueries>,
         batch_boots: BTreeMap<String, String>,
     ) -> Self {
-        let activates_config = records.iter().any(|r| {
-            matches!(r, Record::Event(e) if e.kind == event_kind::ACTIVATED
-                && !e.fields.contains_key("part")
-                && !e.fields.contains_key("bundle")
-                && !e.fields.contains_key("verdict_set"))
-        });
-        let listeners = if activates_config {
-            let hello = state.edges.hub.live(edge).hello;
-            state.config.model().await.ok().map(|m| {
-                m.listeners
-                    .values()
-                    .map(|l| {
-                        let admitted = hello.as_ref().is_some_and(|h| h.bind_allowed(&l.bind));
-                        (
-                            l.id.clone(),
-                            (l.edges.iter().any(|e| e == edge), l.bind.clone(), admitted),
-                        )
-                    })
-                    .collect()
-            })
-        } else {
-            None
-        };
         Self {
             edge: edge.to_string(),
             key: key.to_string(),
@@ -1319,7 +1291,6 @@ impl OthersCtx {
             clock: state.clock.clone(),
             hub: state.edges.hub.clone(),
             coalesced: state.events.coalesced().clone(),
-            listeners,
             stored_attempts,
             batch_boots,
         }
@@ -1339,7 +1310,6 @@ fn known_event(kind: &str) -> bool {
             | event_kind::RECOVERY_UNAVAILABLE
             | event_kind::UPDATE_OK
             | event_kind::UPDATE_FAILED
-            | event_kind::LISTENER_REJECTED
             | event_kind::RULES_REPAIRED
             | event_kind::PANIC
             | event_kind::PAGE_FILE_REFETCHED
@@ -1587,30 +1557,8 @@ fn store_one(
                             &mut fx.alerts,
                         )?;
                     }
-                    if target.starts_with("config:")
-                        && let Some(listeners) = &ctx.listeners
-                    {
-                        resolve_listener_rejections_in(tx, ctx, listeners, &mut fx.alerts)?;
-                    }
                 }
                 event_kind::RULES_REPAIRED => fx.repairs += 1,
-                event_kind::LISTENER_REJECTED => {
-                    let listener = decode::event_str(e, "listener").unwrap_or_default().to_string();
-                    let bind = decode::event_str(e, "bind").map(str::to_string);
-                    let spec = RaiseSpec::new(
-                        "edge_listener_rejected",
-                        Severity::Warning,
-                        format!("edge_listener_rejected:{edge}:{listener}"),
-                        format!(
-                            "Edge {}: listener {} isn't in the edge's allowed_binds",
-                            ctx.name,
-                            crate::util::sanitize_for_message(&listener, 128)
-                        ),
-                        json!({"edge": edge, "listener": listener, "bind": bind}),
-                    )
-                    .edge(edge);
-                    ctx.alerts.raise_in(tx, &spec, &mut fx.alerts)?;
-                }
                 event_kind::PANIC => {
                     let spec = RaiseSpec::new(
                         "edge_panic",
@@ -2068,43 +2016,6 @@ pub fn resolve_recovery_in(
     let details: serde_json::Value = serde_json::from_str(&details).unwrap_or(serde_json::Value::Null);
     if ends(details["boot"].as_str().unwrap_or_default()) {
         alerts.resolve_in(tx, &key, Some(by), ch)?;
-    }
-    Ok(())
-}
-
-/// Resolves, in `tx`, the edge's `edge_listener_rejected` alerts whose listener no longer asks
-/// it for that bind, or whose bind its `allowed_binds` now admits, after a completed config
-/// activation (core.md §9).
-fn resolve_listener_rejections_in(
-    tx: &Transaction<'_>,
-    ctx: &OthersCtx,
-    listeners: &HashMap<String, (bool, String, bool)>,
-    ch: &mut Changes,
-) -> rusqlite::Result<()> {
-    let open: Vec<(String, String)> = {
-        let mut st = tx.prepare_cached(
-            "SELECT dedupe_key, details_json FROM alerts
-             WHERE kind = 'edge_listener_rejected' AND edge_id = ?1 AND state = 'open'",
-        )?;
-        st.query_map([&ctx.edge], |r| Ok((r.get(0)?, r.get(1)?)))?
-            .collect::<rusqlite::Result<_>>()?
-    };
-    for (key, details) in open {
-        let d: serde_json::Value = serde_json::from_str(&details).unwrap_or_default();
-        let listener = d["listener"].as_str().unwrap_or_default();
-        let bind = d["bind"].as_str();
-        let (asks, admitted) = match listeners.get(listener) {
-            Some((assigned, l_bind, admitted)) => (*assigned && bind.is_none_or(|b| b == l_bind), *admitted),
-            None => (false, false),
-        };
-        if !asks || admitted {
-            ctx.alerts.resolve_in(
-                tx,
-                &key,
-                Some(&json!({"by": if asks { "activation" } else { "listener changed" }})),
-                ch,
-            )?;
-        }
     }
     Ok(())
 }

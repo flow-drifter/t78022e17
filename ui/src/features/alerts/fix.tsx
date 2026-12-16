@@ -40,7 +40,6 @@ const lookupProvider = (d: Details, label: string, tab?: string, step?: string):
   const id = text(d.provider);
   return id ? { label, to: "/lookup-providers/$providerId", params: { providerId: id }, search: { tab, step } } : null;
 };
-const listener = (id: string | null): Place => (id ? { label: "Open the listener", to: "/listeners/$listenerId", params: { listenerId: id } } : { label: "Open listeners", to: "/listeners" });
 const group = (id: string | null): Place => (id ? { label: "Open the upstream group", to: "/upstream-groups/$groupId", params: { groupId: id } } : { label: "Open upstreams", to: "/upstreams" });
 const trustStore = (d: Details): Place => {
   const id = text(d.trust_store);
@@ -72,7 +71,7 @@ const firewall = (a: Alert): Fix => ({ how: "Check the edge's firewall settings,
 const helper = (a: Alert): Fix => ({ how: "Check on the edge's device that Picket's helper is installed, running and enabled.", places: [edge(a, "Open the edge"), edgeLog(a)] });
 const disk = (a: Alert): Fix => ({ how: "Check the disk on the edge's device: that it is attached, has room, and that Picket may write to it.", places: [edge(a, "Open its disk figures", "traffic"), edgeLog(a)] });
 const memory = (a: Alert): Fix => ({ how: "Give Picket's data a smaller memory budget on this edge, or have its profiles use fewer or smaller bundles.", places: [edge(a, "Change its memory budget", "settings", "memory"), { label: "Open bundles", to: "/bundles" }] });
-const listenerFix = (a: Alert, d: Details): Fix => text(d.key) === "dns" ? ({ how: "Find what else on the gateway uses the port, or set another port for DNS on every edge.", places: [settings("Change the DNS port", "web"), edge(a, "Open the edge")] }) : ({ how: "Check the listener's address and port, and that nothing else on the edge's device uses them.", places: [listener(text(d.listener) ?? text(d.key)), edge(a, "Open the edge")] });
+const listenerFix = (a: Alert): Fix => ({ how: "Find what else on the gateway uses the port, or set another port for every edge.", places: [settings("Change the edges' DNS ports", "web"), edge(a, "Open the edge")] });
 const externalHealth = (a: Alert): Fix => ({ how: "Look at the check on the edge's device. What it reported is below, as core recorded it.", places: [edge(a, "Open the edge"), edgeLog(a)] });
 const controller = (a: Alert): Fix => ({ how: "Check the controller's address and certificate, and that its API key is an admin's: one that can only read is refused.", places: [edge(a, "Open its controller settings", "unifi")] });
 const certificate = (_: Alert, d: Details): Fix => ({ how: "Put the certificate's replacement in the trust store and take the old one out.", places: [trustStore(d)] });
@@ -138,7 +137,6 @@ const FIX: Record<string, (a: Alert, d: Details, deviceId: string | null) => Fix
   edge_fw_layout_unknown: trafficRefusal,
   edge_fw_catch_all: trafficRefusal,
   edge_listener_failed: listenerFix,
-  edge_listener_rejected: listenerFix,
   edge_spool_evicting: (a) => ({ how: "Check the edge's connection to core, or let it hold more records.", places: [edge(a, "Change its log delivery", "settings", "logging"), edge(a, "See what waits", "traffic")] }),
   edge_crash_loop: (a) => ({ how: "Read the edge's log for why it stops.", places: [edgeLog(a), edge(a, "Open the edge")] }),
   edge_panic: (a) => ({ how: "This is a fault in Picket. Keep the edge's log for a report, then resolve the alert.", places: [edgeLog(a), edge(a, "Open the edge")] }),

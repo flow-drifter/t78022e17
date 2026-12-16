@@ -109,11 +109,9 @@ pub enum PreviewResponse {
         rcode: String,
     },
     UnknownAdmission,
-    ManagedListener {
-        addresses: Vec<IpAddr>,
-        rcode: String,
-        nodata: bool,
-    },
+    /// One of the edge's own names (`edge_dns.name` and its `*.name`): answered with the edge's
+    /// address on the client's network.
+    EdgeName,
     Local {
         rcode: String,
         addresses: Vec<IpAddr>,
