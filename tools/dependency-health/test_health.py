@@ -241,3 +241,20 @@ exclude (
             run.return_value = subprocess.CompletedProcess([], 1, "", "HTTP 503")
             with self.assertRaises(subprocess.CalledProcessError):
                 upstream.project_status("org/repo")
+
+    @patch("upstream.subprocess.run", return_value=subprocess.CompletedProcess([], 0, "A library"))
+    def test_accepting_a_quiet_project_keeps_its_other_risks(self, run):
+        info = {"archived": False, "pushed_at": days_ago(400)}
+        self.assertEqual(upstream.project_status("org/repo", info), "No push in a year: org/repo")
+        with patch.dict(upstream.ACCEPTED, quiet={"org/repo": "reviewed"}):
+            self.assertIsNone(upstream.project_status("org/repo", info))
+            self.assertEqual(upstream.project_status("org/repo", {"archived": True}), "Archived: org/repo")
+            run.return_value = subprocess.CompletedProcess([], 0, "This library is no longer maintained")
+            self.assertIn("maintenance notice", upstream.project_status("org/repo", info))
+
+    def test_every_accepted_risk_has_a_reason(self):
+        self.assertEqual(set(upstream.ACCEPTED),
+                         {"low-stars", "quiet", "archived", "maintenance-notice", "unmapped", "deprecated"})
+        for entries in upstream.ACCEPTED.values():
+            for name, reason in entries.items():
+                self.assertTrue(reason.strip(), name)
