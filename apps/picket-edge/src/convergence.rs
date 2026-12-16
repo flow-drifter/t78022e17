@@ -1277,7 +1277,7 @@ impl Convergence {
             Err(ClientError::Forbidden) => {
                 if !self.forbidden_logged {
                     tracing::warn!(
-                        "core refuses this edge's config (403): approve key {} on core (Edges → Pending)",
+                        "core refuses this edge's config (403): approve key {} on core (UniFi Devices → Add edge)",
                         self.edge.identity.fingerprint
                     );
                     self.forbidden_logged = true;

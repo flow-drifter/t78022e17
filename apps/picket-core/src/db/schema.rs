@@ -150,9 +150,10 @@ pub struct Schema {
 /// `unifi_nat_results.matched`.
 /// Version 55: every edge listens alike, by the `edge_dns` settings, so `listeners` and
 /// `listener_edges` are gone.
+/// Version 56: an edge's gateway is kept (`unifi_edge_state.gateway_id`).
 pub const CORE: Schema = Schema {
     name: "core.db",
-    version: 55,
+    version: 56,
     sql: CORE_SQL,
 };
 
@@ -2259,7 +2260,9 @@ CREATE TABLE unifi_assignments (
 ) STRICT, WITHOUT ROWID;
 
 -- Per edge: the assignment issued now with the read its lease rests on, and the one
--- the edge last reported applying (`have.assignment`).
+-- the edge last reported applying (`have.assignment`). gateway_id: the controller's id of the
+-- gateway the edge runs on, by the last complete read that listed one. The edge's page has it as
+-- its address, so it outlives the snapshot, which goes when the controller's settings change.
 CREATE TABLE unifi_edge_state (
     edge_id TEXT PRIMARY KEY,
     assignment_id TEXT,
@@ -2267,7 +2270,8 @@ CREATE TABLE unifi_edge_state (
     observed_at TEXT,
     issued_at TEXT,
     applied_id TEXT,
-    applied_at TEXT
+    applied_at TEXT,
+    gateway_id TEXT
 ) STRICT;
 
 -- Per edge, network and family, what the edge last reported of its network policy

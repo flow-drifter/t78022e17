@@ -15,7 +15,6 @@ const PAGES: Record<string, { ids: number; tabs: readonly string[] } | undefined
   feeds: { ids: 1, tabs: [...FEED_TABS, "overview"] },
   "feed-providers": { ids: 1, tabs: PROVIDER_TABS },
   "lookup-providers": { ids: 1, tabs: LOOKUP_TABS },
-  edges: { ids: 1, tabs: EDGE_TABS },
   "client-devices": { ids: 1, tabs: ["activity"] },
   // A gateway's page is its edge's.
   "unifi-devices": { ids: 1, tabs: EDGE_TABS },
@@ -23,9 +22,6 @@ const PAGES: Record<string, { ids: number; tabs: readonly string[] } | undefined
   alerts: { ids: 0, tabs: ["lists", "health"] },
   settings: { ids: 0, tabs: SETTINGS_TABS.map((t) => t.id) },
 };
-
-/** The edges that wait for approval: `/edges/waiting` would be the edge with that id. */
-const WAITING = "/waiting-edges";
 
 const wordsOf = (pathname: string) => pathname.split("/").filter(Boolean);
 
@@ -38,11 +34,6 @@ function withPlace(search: string, place: string[]): string {
 
 /** The address as the routes read it. */
 export function addressIn({ url }: { url: URL }): URL | undefined {
-  if (url.pathname === WAITING) {
-    url.pathname = "/edges";
-    url.search = withPlace(url.search, ["tab=waiting"]);
-    return url;
-  }
   const words = wordsOf(url.pathname);
   const page = PAGES[words[0] ?? ""];
   if (!page) return undefined;
@@ -58,11 +49,6 @@ export function addressIn({ url }: { url: URL }): URL | undefined {
 export function addressOut({ url }: { url: URL }): URL | undefined {
   const tab = url.searchParams.get("tab");
   if (tab === null) return undefined;
-  if (url.pathname === "/edges" && tab === "waiting") {
-    url.pathname = WAITING;
-    url.search = withPlace(url.search, []);
-    return url;
-  }
   const words = wordsOf(url.pathname);
   const page = PAGES[words[0] ?? ""];
   if (words.length !== 1 + (page?.ids ?? 0) || !page?.tabs.includes(tab)) return undefined;

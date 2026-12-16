@@ -95,7 +95,7 @@ const settings = (fixtures as Rec)["/settings"] as { settings: Rec & { crosschec
 /** The pages that chart metrics, each with a panel title to wait for and the routes it needs. */
 const PAGES: { path: string; wait: string; routes?: Route[] }[] = [
   { path: "/", wait: "Upstream health" },
-  { path: "/edges/e-cacc845b?tab=system", wait: "Rejected and refused queries" },
+  { path: "/unifi-devices/gw-cacc845b?tab=system", wait: "Rejected and refused queries" },
   {
     path: "/system",
     wait: "Cross-check queue",

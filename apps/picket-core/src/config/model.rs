@@ -134,7 +134,7 @@ pub struct UnifiSettings {
     pub networks: Vec<picket_api::unifi_nat::NetworkPolicy>,
 }
 
-/// An unknown key that tried to connect (shown under Edges → Pending).
+/// An unknown key that tried to connect (shown under UniFi Devices → Add edge).
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct PendingEdge {
     /// `SHA256:…`

@@ -768,7 +768,7 @@ pub fn snapshot_inventory(c: &Connection, edge: &str) -> rusqlite::Result<Option
     Ok(body.and_then(|b| serde_json::from_str(&b).ok()))
 }
 
-/// Stores `s` as `edge`'s snapshot.
+/// Stores `s` as `edge`'s snapshot, and the gateway it lists as the edge's.
 pub fn put_site(
     tx: &Transaction<'_>,
     edge: &str,
@@ -794,7 +794,40 @@ pub fn put_site(
             body
         ],
     )?;
+    let known = tx
+        .query_row(
+            "SELECT gateway_id FROM unifi_edge_state WHERE edge_id = ?1",
+            [edge],
+            |r| r.get::<_, Option<String>>(0),
+        )
+        .optional()?
+        .flatten();
+    if let Some(id) = gateway_of(s, known.as_deref()) {
+        tx.execute(
+            "INSERT INTO unifi_edge_state(edge_id, gateway_id) VALUES (?1, ?2)
+             ON CONFLICT(edge_id) DO UPDATE SET gateway_id = ?2",
+            [edge, id],
+        )?;
+    }
     Ok(())
+}
+
+/// The gateway an edge runs on, by its controller's lists. Of several (a high-availability pair, a
+/// replaced one still listed), a connected one, then the one `known` so far.
+fn gateway_of<'a>(s: &'a SiteInventory, known: Option<&str>) -> Option<&'a str> {
+    s.devices
+        .iter()
+        .filter(|d| d.is_gateway)
+        .filter_map(|d| Some((d, d.id.as_deref()?)))
+        .min_by_key(|(d, id)| (!d.connected, Some(*id) != known, d.mac.as_str()))
+        .map(|(_, id)| id)
+}
+
+/// Each edge's gateway, by its controller's id.
+pub fn gateways(c: &Connection) -> rusqlite::Result<BTreeMap<String, String>> {
+    c.prepare("SELECT edge_id, gateway_id FROM unifi_edge_state WHERE gateway_id IS NOT NULL")?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect()
 }
 
 /// The capabilities of the read `edge`'s snapshot rests on.

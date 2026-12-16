@@ -3,6 +3,7 @@ import { Link } from "@tanstack/react-router";
 import { SafeText } from "@/components/patterns/text";
 import type { Alert } from "@/api/types";
 import { detailsOf, seenOnSeveralEdges, text, useKindCatalogue } from "./kinds";
+import { EdgeLink } from "@/features/edges/edge-link";
 
 /** Links to the edge, provider, feed or bundle an alert concerns. */
 export function AlertSubjects({ alert: a }: { alert: Alert }) {
@@ -12,9 +13,9 @@ export function AlertSubjects({ alert: a }: { alert: Alert }) {
   const lookupProvider = a.kind === "lookup_self_test_failed" ? text(detailsOf(a).provider) : null;
   if (a.edge)
     parts.push(
-      <Link key="e" to="/edges/$edgeId" params={{ edgeId: a.edge }} className={link}>
+      <EdgeLink key="e" edge={a.edge} className={link}>
         edge <SafeText>{a.edge}</SafeText>
-      </Link>,
+      </EdgeLink>,
     );
   else if (seenOnSeveralEdges(a, kinds.of(a.kind)))
     parts.push(

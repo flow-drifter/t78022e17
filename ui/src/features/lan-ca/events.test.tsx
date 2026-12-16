@@ -115,7 +115,7 @@ describe("what each edge serves", () => {
     const offline = rowOf("TLS", "Cabin");
     expect(within(offline).getByText("Edge offline")).toBeInTheDocument();
     expect(offline).toHaveTextContent(/When the edge reconnects it gets a certificate from the root that is current at that time/);
-    expect(within(offline).getByRole("link", { name: "Cabin" })).toHaveAttribute("href", "/edges/e-cabin");
+    expect(within(offline).getByRole("link", { name: "Cabin" })).toHaveAttribute("href", "/new/edge/e-cabin");
     // The same counts as units.
     expect(listenersBehind(view.lanca.listeners).map((l) => `${l.edge_name} ${l.listener}`)).toEqual(["e1 doh", "Guest dot", "Cabin dot"]);
     expect(servedSummary([])).toMatchObject({ ok: true });

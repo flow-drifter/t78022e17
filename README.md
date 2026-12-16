@@ -181,9 +181,9 @@ you already trust:
 - **`setup --ssd-dir`** sets the edge's SSD directory, or turns the SSD off. On UniFi the edge finds
   the gateway's drive without it ([docs/edge-storage.md](docs/edge-storage.md)).
 - **The edge's key**, as core pins it: `picket-edge key` on the edge (its own console or SSH
-  session) prints it, and `setup` prints it at the end. Add it under Edges → Add, or approve the
-  matching entry under Edges → Pending. A pending entry's name and address are what the
-  connecting device claims, so approve by fingerprint, never by name.
+  session) prints it, and `setup` prints it at the end. Add it under UniFi Devices → Add edge, or
+  approve the matching entry under Waiting for approval there. A waiting entry's name and address
+  are what the connecting device claims, so approve by fingerprint, never by name.
 
 ## Secrets
 

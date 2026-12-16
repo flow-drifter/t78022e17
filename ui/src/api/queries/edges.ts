@@ -60,9 +60,9 @@ export function useEdgeMutation<V>(fn: (v: V) => Promise<unknown>, opts: { remov
   });
 }
 
-/** An edge's settings as core stores them: the edge views add its status, which a save does not send. */
+/** An edge's settings as core stores them: the edge views add its status and its gateway, which a save does not send. */
 export function edgeDef(e: EdgeView): EdgeDef {
-  const { status: _status, ...def } = e;
+  const { status: _status, gateway_id: _gateway, ...def } = e;
   return def;
 }
 

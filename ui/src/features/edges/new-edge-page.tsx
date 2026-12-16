@@ -16,9 +16,8 @@ import { useEdgeMutation, useIdentity, usePendingEdges } from "@/api/queries";
 import type { PendingEdge } from "@/api/types";
 import { CopyValue } from "@/features/network/copy";
 import { KEY_RE } from "./facts";
-import type { NewEdgeSearch } from "./search";
-
-const CRUMB = { label: "Edges", to: "/edges" } as const;
+import { EDGES, type NewEdgeSearch } from "./search";
+import { WaitingKeys } from "./waiting";
 
 /** Core's own fingerprint: what the edge shows during setup, so the person there can compare it too. */
 function CoreIdentity() {
@@ -52,8 +51,8 @@ function AddByKey() {
     save: async (v) => {
       const made = (await add.mutateAsync(v)) as { id?: string };
       guard.allowNext();
-      if (made.id) void navigate({ to: "/edges/$edgeId", params: { edgeId: made.id } });
-      else void navigate({ to: "/edges" });
+      if (made.id) void navigate({ to: "/new/edge/$edgeId", params: { edgeId: made.id } });
+      else void navigate({ to: EDGES.to, search: EDGES.search });
     },
   });
   const v = form.values;
@@ -113,8 +112,8 @@ function Approve({ pending }: { pending: PendingEdge }) {
     save: async (v) => {
       const made = (await approve.mutateAsync(v)) as { id?: string };
       guard.allowNext();
-      if (made.id) void navigate({ to: "/edges/$edgeId", params: { edgeId: made.id } });
-      else void navigate({ to: "/edges" });
+      if (made.id) void navigate({ to: "/new/edge/$edgeId", params: { edgeId: made.id } });
+      else void navigate({ to: EDGES.to, search: EDGES.search });
     },
   });
   const v = form.values;
@@ -204,7 +203,7 @@ export function NewEdgePage() {
       <div className="space-y-4">
         <PageHeader
           title="Approve a waiting key"
-          crumbs={[{ ...CRUMB }, { label: "Waiting for approval", to: "/edges", search: { tab: "waiting" } }, { label: "Approve" }]}
+          crumbs={[EDGES, { label: "New edge", to: "/new/edge" }, { label: "Approve" }]}
           description="A machine running picket-edge tried to connect with this key. Approving it makes that machine an edge."
         />
         <QueryView query={pending} what="The keys waiting for approval" rows={5}>
@@ -216,7 +215,7 @@ export function NewEdgePage() {
                   title="This key is not waiting any more."
                   action={
                     <Button asChild variant="outline" size="sm">
-                      <Link to="/edges" search={{ tab: "waiting" }}>
+                      <Link to="/new/edge">
                         See the keys that are waiting
                       </Link>
                     </Button>
@@ -237,19 +236,16 @@ export function NewEdgePage() {
     <div className="space-y-4">
       <PageHeader
         title="New edge"
-        crumbs={[{ ...CRUMB }, { label: "New edge" }]}
-        description="An edge is a UniFi gateway running picket-edge. It is known to core by its key."
+        crumbs={[EDGES, { label: "New edge" }]}
+        description="An edge is a UniFi gateway running picket-edge. It is known to core by its key. Its UniFi controller is the next step."
       />
       <AddByKey />
       <CoreIdentity />
-      {(pending.data?.length ?? 0) > 0 && (
-        <p className="text-body text-muted-foreground">
-          {pending.data?.length === 1 ? "A key that tried to connect is" : `${pending.data?.length} keys that tried to connect are`} waiting.{" "}
-          <Link to="/edges" search={{ tab: "waiting" }} className="underline underline-offset-2">
-            Review the waiting keys
-          </Link>
-        </p>
-      )}
+      <Panel title="Waiting for approval">
+        <QueryView query={pending} what="The keys waiting for approval" rows={3}>
+          {(list) => <WaitingKeys pending={list} />}
+        </QueryView>
+      </Panel>
     </div>
   );
 }

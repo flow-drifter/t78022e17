@@ -1,5 +1,5 @@
 import * as React from "react";
-import { Link, useNavigate, useSearch } from "@tanstack/react-router";
+import { useNavigate, useSearch } from "@tanstack/react-router";
 import { useQuery } from "@tanstack/react-query";
 import { DownloadIcon, SearchIcon } from "lucide-react";
 import { client, download, unwrap } from "@/api/http";
@@ -17,6 +17,7 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { Switch } from "@/components/ui/switch";
 import { StatusText } from "@/components/patterns/status";
 import { formatTime } from "@/lib/format";
+import { EdgeLink } from "@/features/edges/edge-link";
 import { connectionWords, diagLogWords } from "@/features/edges/facts";
 import { PROCESSES, SEVERITIES, WINDOWS, WINDOW_SECONDS, type DiagnosticsSearch, type EdgeProcess, type Severity } from "./search";
 
@@ -247,9 +248,9 @@ function EdgeSource({ source, search }: Readonly<{ source: Source; search: Diagn
       <EdgeFacts source={source} />
       <p className="mt-3 text-small">
         Core keeps this edge's last heartbeat, its conditions and 72 hours of its events:{" "}
-        <Link to="/edges/$edgeId" params={{ edgeId: source.id }} className="font-medium underline underline-offset-2">
+        <EdgeLink edge={source.id} className="font-medium underline underline-offset-2">
           open the edge
-        </Link>
+        </EdgeLink>
         .
       </p>
     </Panel>

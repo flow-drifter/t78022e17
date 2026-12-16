@@ -28,5 +28,5 @@ export const routes = [
 
 export const nav: NavEntry[] = [
   { group: "protect", order: 10, to: "/client-devices", label: "Client Devices", icon: MonitorSmartphoneIcon, owns: ["/devices/"] },
-  { group: "protect", order: 12, to: "/unifi-devices", label: "UniFi Devices", icon: RouterIcon, owns: ["/edges", "/edges/", "/new/edge"] },
+  { group: "protect", order: 12, to: "/unifi-devices", label: "UniFi Devices", icon: RouterIcon, owns: ["/new/edge"] },
 ];

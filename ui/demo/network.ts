@@ -508,23 +508,28 @@ export function withNetwork(inner: Inner, publish: (s: DemoState, now: number) =
       return ok(settingsView(s, n, before, now));
     }
 
+    // Core stores the name and key and nothing else (#71): every setting inherits from the defaults.
+    const addEdge = (name: string, key: string): Answer => {
+      const id = `e-${hex(key, 8)}`;
+      const intent = { id, name, key };
+      intents(s, "edges").set(id, intent);
+      const runs = edgeIntentView(intent, demoRetentionH(s)).effective as Record<string, unknown>;
+      s.edges.push({ def: { ...runs, created_at: iso(now), status: { conditions: [], edge: id, last_seen: null, online: false, alert_after_s: 300, offline_since: null } } as (typeof s.edges)[number]["def"], online: false, lastSeen: 0 });
+      s.config[id] = { id: hex(`config:${id}`), namedAt: now, activeAt: null };
+      for (const b of s.bundles) b.named[id] = b.head;
+      return { status: 201, body: { id, warnings: [] } };
+    };
+    if (method === "POST" && path === "/edges") {
+      const def = body as { name: string; key: string };
+      return addEdge(def.name, def.key);
+    }
     if (seg[0] === "edges" && seg[1] === "pending" && seg.length >= 3) {
       const i = n.pending.findIndex((p) => p.key_path === seg[2]);
       if (i < 0) return refuse(404, "not_found", "no such pending key");
       const [p] = n.pending.splice(i, 1);
       if (method === "DELETE") return ok({});
       if (method === "POST" && seg[3] === "approve") {
-        const def = body as { name?: string };
-        const id = `e-${hex(p.key, 8)}`;
-        // Core stores what the approval names and nothing else (#71): every setting inherits
-        // from the defaults.
-        const intent = { id, name: def.name ?? "", key: p.key };
-        intents(s, "edges").set(id, intent);
-        const runs = edgeIntentView(intent, demoRetentionH(s)).effective as Record<string, unknown>;
-        s.edges.push({ def: { ...runs, created_at: iso(now), status: { conditions: [], edge: id, last_seen: null, online: false, alert_after_s: 300, offline_since: null } } as (typeof s.edges)[number]["def"], online: false, lastSeen: 0 });
-        s.config[id] = { id: hex(`config:${id}`), namedAt: now, activeAt: null };
-        for (const b of s.bundles) b.named[id] = b.head;
-        return { status: 201, body: { id, warnings: [] } };
+        return addEdge((body as { name?: string }).name ?? "", p.key);
       }
     }
 

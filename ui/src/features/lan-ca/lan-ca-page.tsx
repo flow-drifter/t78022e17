@@ -29,6 +29,7 @@ import { formatTime } from "@/lib/format";
 import { ALERT_KIND, EDGE_LISTENER, LISTENER_CERT_STATE, label, term } from "@/lib/terms";
 import { escapeControl } from "@/lib/text";
 import { cn } from "@/lib/utils";
+import { EdgeLink } from "@/features/edges/edge-link";
 import { CopyValue, copyText } from "@/features/network/copy";
 import { encryptedDns, type EncryptedDns } from "@/features/network/edge-dns";
 import {
@@ -234,9 +235,9 @@ const certColumns = (current: string): Column<ListenerCertView>[] => [
     priority: "primary",
     cell: (l) => (
       <span className="flex flex-col gap-0.5">
-        <Link to="/edges/$edgeId" params={{ edgeId: l.edge_id }} className="font-medium underline-offset-2 hover:underline">
+        <EdgeLink edge={l.edge_id} className="font-medium underline-offset-2 hover:underline">
           <SafeText>{l.edge_name || l.edge_id}</SafeText>
-        </Link>
+        </EdgeLink>
         <span className="text-caption text-muted-foreground">{label(EDGE_LISTENER, l.listener)}</span>
       </span>
     ),

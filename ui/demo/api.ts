@@ -14,7 +14,7 @@ import { demoRetentionH, withRevisions, withSettingsVersion, withSystem } from "
 import { APPLY_MS, LISTED, PUBLISH_MS, hex, iso, lastSeenOf, logCursorKey, pageByKey, settleBuild, startBuild, type DemoBundle, type DemoState } from "./seed";
 import { rolloutFromNamed, rolloutItem } from "../src/test/rollout";
 import { lookupsOf, traceOf } from "./trace";
-import { deviceIdOf, deviceMacOf, uniFi } from "./unifi";
+import { deviceIdOf, deviceMacOf, gatewayOf, uniFi } from "./unifi";
 import { presetLayerOf, resolveLayers } from "../src/test/layers";
 import { intents } from "./intents";
 import { edgeIntentView, edgeView as edgeResolvedView, profileIntentView, profileView } from "../src/test/local-core";
@@ -165,7 +165,7 @@ function edgeStatus(s: DemoState, id: string, template: Record<string, unknown>)
 
 function edgeView(e: DemoState["edges"][number], s: DemoState) {
   // The log retention is core's, as the renderer sends it from the settings (#71).
-  return { ...e.def, logging: { ...e.def.logging, retention_h: demoRetentionH(s) }, status: { conditions: [], edge: e.def.id, last_seen: lastSeenOf(e), online: e.online } };
+  return { ...e.def, logging: { ...e.def.logging, retention_h: demoRetentionH(s) }, status: { conditions: [], edge: e.def.id, last_seen: lastSeenOf(e), online: e.online }, gateway_id: gatewayOf(s, e.def.id) };
 }
 
 function detailOf(s: DemoState, r: LogRecord) {
@@ -442,7 +442,7 @@ function rest(s: DemoState, method: string, rawPath: string, q: URLSearchParams,
       if (!e) return notFound("edge");
       const intent = intents(s, "edges").get(seg[1]);
       const runs = edgeView(e, s) as Record<string, unknown>;
-      const { status: _status, ...def } = runs;
+      const { status: _status, gateway_id: _gateway, ...def } = runs;
       return ok(intent ? { ...edgeIntentView(intent, demoRetentionH(s)), effective: def } : edgeResolvedView(runs));
     }
     if (path === "/profiles") return ok(page(s.profiles));

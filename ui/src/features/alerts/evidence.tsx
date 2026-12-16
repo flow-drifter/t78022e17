@@ -13,6 +13,7 @@ import { StatusBadge, StatusText } from "@/components/patterns/status";
 import { JsonBlock, Mono, SafeText } from "@/components/patterns/text";
 import { Button } from "@/components/ui/button";
 import type { Alert } from "@/api/types";
+import { EdgeLink } from "@/features/edges/edge-link";
 import { DeviceLink, DeviceQueries } from "@/features/devices/link";
 import { DeviceName } from "@/features/devices/names";
 import { DecisionBadge } from "@/features/queries/evidence";
@@ -128,9 +129,9 @@ function CopyDetail({ copy: it, alertId }: { copy: Copy; alertId: number }) {
     ]);
   items.push([
     "Edge",
-    <Link to="/edges/$edgeId" params={{ edgeId: it.edge }} className={link}>
+    <EdgeLink key="edge" edge={it.edge} className={link}>
       <SafeText>{it.edge}</SafeText>
-    </Link>,
+    </EdgeLink>,
   ]);
   if (answers.length) items.push(["Answered with", <SafeText mono>{answers.join(", ")}</SafeText>]);
   return (

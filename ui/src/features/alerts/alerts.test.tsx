@@ -50,8 +50,8 @@ describe("the alert list: outside text, and deleting a selection", () => {
           },
         },
       ]);
-      const { container } = renderApp("/edges");
-      expect(await screen.findByText("gw <img src=x onerror=alert(1)>", undefined, T)).toBeInTheDocument();
+      const { container } = renderApp("/unifi-devices/gw-cacc845b");
+      expect(await screen.findByRole("heading", { name: "gw <img src=x onerror=alert(1)>" }, T)).toBeInTheDocument();
       expect(container.querySelector("img[src='x']")).toBeNull();
       await act(async () => {
         renderApp("/alerts");
