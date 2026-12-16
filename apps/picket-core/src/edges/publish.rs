@@ -812,7 +812,6 @@ impl Publisher {
             unifi_controller,
             unifi_issued,
             unifi_networks: crate::unifi::nat::applied(&shared.unifi, &shared.model, def),
-            dns_cleanup_pending: crate::unifi::nat::cleanup_pending(&shared.unifi, &shared.model, def),
         })
     }
 

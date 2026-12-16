@@ -272,16 +272,6 @@ pub fn applied(inputs: &Inputs, model: &Model, def: &EdgeDef) -> Vec<AppliedNetw
     out.into_values().collect()
 }
 
-/// Keep the edge's old ports until every rule Picket created is either covered by a current check
-/// or gone.
-pub fn cleanup_pending(inputs: &Inputs, model: &Model, def: &EdgeDef) -> bool {
-    let keys: BTreeSet<String> = intents(inputs, model, def).into_iter().map(|i| i.key).collect();
-    inputs
-        .nat_rules
-        .iter()
-        .any(|r| r.owner_edge == def.id && r.live() && !keys.contains(&r.key))
-}
-
 /// The keys whose rules `def` wants: every intent's, and both families' of a network whose profile
 /// doesn't apply now or whose policy is suspended. Its rules stay as they are until an operator
 /// decides, so its DNS fails closed.
@@ -1634,11 +1624,6 @@ mod tests {
                 "unproven",
             ),
         ];
-        assert!(cleanup_pending(&i, &m, &m.edges["a"]));
-        assert!(!cleanup_pending(&i, &m, &m.edges["b"]));
-        i.nat_rules[1].state = "removed".into();
-        assert!(!cleanup_pending(&i, &m, &m.edges["a"]));
-        i.nat_rules[1].state = "owned".into();
         // Only the edge's own rules: the deleted edge's rule isn't on its controller.
         let (_, rules) = requests(&i, &m, &m.edges["a"]);
         let remove: BTreeMap<&str, bool> = rules.iter().map(|r| (r.marker.as_str(), r.remove)).collect();

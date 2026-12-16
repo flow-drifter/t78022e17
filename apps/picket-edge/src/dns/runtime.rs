@@ -266,27 +266,6 @@ fn clamp_u32(v: u32, r: RangeInclusive<u32>) -> u32 {
 }
 
 /// The listener limits, clamped into range.
-/// A `dns` listener kept past its config on a held port, bound again at `at` after a restart
-/// (`listeners::RetainedDns`): plain DNS, default limits.
-pub fn retained_spec(id: &str, bind_text: &str, at: SocketAddr, interfaces: &[String]) -> ListenerSpec {
-    ListenerSpec {
-        id: id.into(),
-        proto: ListenerProto::Dns,
-        bind: Some(at),
-        bind_text: bind_text.to_owned(),
-        interfaces: interfaces
-            .iter()
-            .take(bounds::MAX_LISTENER_INTERFACES)
-            .cloned()
-            .collect(),
-        tls: None,
-        api: false,
-        ips: Vec::new(),
-        limits: sane_limits(&ListenerLimits::default()),
-        managed: None,
-    }
-}
-
 pub fn sane_limits(l: &ListenerLimits) -> ListenerLimits {
     let d = ListenerLimits::default();
     ListenerLimits {

@@ -98,7 +98,7 @@ function Coverage({ view }: { view: PolicyRow }) {
   return <div className="space-y-2 border-t pt-3 text-small">
     <h3 className="font-medium">Last edge and controller checks</h3>
     {!online && <output>{!edge.isError && edge.data?.online === false ? "Edge offline." : "Edge connection unverified."} These results are historical. Redirects can still send DNS to an unavailable listener.</output>}
-    <p>Check the listener and both address families before retiring a port. Firewall rules can remain in place when the listener is down.</p>
+    <p>Firewall rules can remain in place when the listener is down.</p>
     {view.status_at && <p>Last edge report · {formatTime(view.status_at)}</p>}
     {status?.interface && <p>Ingress · <SafeText mono>{status.interface}</SafeText></p>}
     {status?.ingress_reason && <p><SafeText>{status.ingress_reason}</SafeText></p>}

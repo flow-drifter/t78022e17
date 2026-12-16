@@ -12,8 +12,8 @@
 //!   resolution after a start the helper is asked for nothing, so it keeps the rules the edge's
 //!   last run left. A controller location never decides,
 //!   and while no fresh read is at hand the last resolution stays (the jumps and IPv6 reject in
-//!   force stay in force), but it proves nothing: no network is reported verified, no target
-//!   is offered and no held port is released until a fresh read resolves it again.
+//!   force stay in force), but it proves nothing: no network is reported verified and no
+//!   target is offered until a fresh read resolves it again.
 //! - **Helper** ([`apply_parts`]): each resolved network's destination mode becomes its
 //!   interface's [`FwMode`]; each redirected network gets a redirect
 //!   check toward the `dns` listener that serves its interface in each family (one listener
@@ -28,15 +28,6 @@
 //!   the listener's port ([`crate::dns::pipeline::probe_listener`]). Core moves a managed
 //!   redirect to a new listener only once the edge reports it, so a redirect never points at a
 //!   listener that doesn't work yet.
-//! - **Listener replacement** ([`run`]): a redirect's proven port is held
-//!   ([`crate::dns::listeners::ListenerManager::hold_targets`]), so a `dns` listener a new config
-//!   moves keeps serving its old port until every redirected network and family is proven to
-//!   reach its current target: the helper's coverage names the listener the config names now
-//!   (never a proof of an earlier check), and that listener answers there. Until then, ports
-//!   proven now are added to the held ones and none is released. The held endpoints and the
-//!   listeners kept on them are in `state.json`: a restart binds them again. While the helper
-//!   can't be asked, or the interfaces can't be read, nothing is proven and the held endpoints stay
-//!   held.
 //! - **Planned stop** ([`warn_stop`]): a clean stop with managed redirects in place warns that
 //!   those networks' DNS fails until the edge returns. The redirects stay, so queries fail
 //!   closed; `picket-edge-helper dns-bypass on` restores DNS locally without core or the
@@ -497,57 +488,24 @@ pub fn candidates(cfg: &EdgeConfig, ing: &Ingress, listeners: &[ListenerStatus])
     out
 }
 
-/// The redirect endpoints proven now, and whether every redirected network and family is: its
-/// ingress verified by a fresh read, the helper's last report proving its redirect reaches the
-/// listener the config names now ([`redirect_proven`]), and that listener answering at its
-/// target (`probed`). A port only some networks or families are proven to reach is in the set,
-/// with `false`: the ports redirects reached before stay held.
-pub fn proven_redirects(
-    cfg: &EdgeConfig,
-    ing: &Ingress,
-    helper: &HelperConditions,
-    listeners: &[ListenerStatus],
-    probed: &BTreeSet<SocketAddr>,
-) -> (BTreeSet<SocketAddr>, bool) {
-    let mut endpoints = BTreeSet::new();
-    let mut all = !cfg.dns_cleanup_pending;
-    for p in policies(cfg).filter(|p| p.redirect) {
-        let Ok(l) = ing.verified(&p.network) else {
-            all = false;
-            continue;
-        };
-        for f in p.redirected() {
-            match target(cfg, listeners, l, *f) {
-                Some(t) if probed.contains(&t) && redirect_proven(cfg, helper, l, *f) => {
-                    endpoints.insert(t);
-                }
-                _ => all = false,
-            }
-        }
-    }
-    (endpoints, all)
-}
-
 /// How often ingress is re-resolved without a change notice.
 const EVERY: Duration = Duration::from_secs(10);
 
-/// Keeps the helper's networks on the current ingress, and the listener endpoints redirects reach
-/// held until a replacement is proven.
+/// Keeps the helper's networks on the current ingress, and the targets redirects may reach probed.
 pub async fn run(edge: Arc<Edge>) -> anyhow::Result<()> {
     let mut inventory = edge.dns.interfaces.subscribe_complete_inventory();
-    // What the edge held when it stopped: kept until a replacement is proven.
-    let mut held: BTreeSet<SocketAddr> = edge.state.get().dns_held_targets.iter().copied().collect();
     loop {
         tokio::select! {
             // Not `assignment.changed`: that wakes one waiter, the assignment's own task.
             () = tokio::time::sleep(EVERY) => {}
+            () = edge.dns.listeners.rebound.notified() => {}
             r = inventory.changed() => {
                 if r.is_err() {
                     inventory = edge.dns.interfaces.subscribe_complete_inventory();
                 }
             }
         }
-        step(&edge, &mut held).await;
+        step(&edge).await;
     }
 }
 
@@ -557,7 +515,7 @@ pub(crate) fn refresh_ingress(edge: &Edge) {
 }
 
 /// One pass of [`run`].
-pub async fn step(edge: &Arc<Edge>, held: &mut BTreeSet<SocketAddr>) {
+pub async fn step(edge: &Arc<Edge>) {
     refresh_ingress(edge);
     let mut updates = edge.dns.interfaces.subscribe_complete_inventory();
     let active = edge.active();
@@ -586,38 +544,10 @@ pub async fn step(edge: &Arc<Edge>, held: &mut BTreeSet<SocketAddr>) {
     if edge.active().config_version != active.config_version {
         return;
     }
-    // Listener replacement: once every redirect is proven to reach its current target, hold
-    // just those endpoints; until then, add the ones proven now and release nothing.
-    let wants_redirect = policies(cfg).any(|p| p.redirect);
-    if !wants_redirect && held.is_empty() {
-        edge.dns.listeners.set_proven_targets(proven);
-        return;
+    if edge.dns.listeners.set_proven_targets(proven) {
+        // Redirects follow the target core knows, and DNS fails until they do.
+        edge.heartbeat_now.notify_one();
     }
-    let st = edge.fw.state.load();
-    let (endpoints, all) = if st.connected && st.apply_error.is_none() {
-        proven_redirects(
-            cfg,
-            &edge.fw.ingress(),
-            &st.conditions,
-            &edge.dns.listeners.status(),
-            &proven,
-        )
-    } else {
-        (BTreeSet::new(), false)
-    };
-    edge.dns.listeners.set_proven_targets(proven);
-    if !wants_redirect && !cfg.dns_cleanup_pending {
-        held.clear();
-    } else if all {
-        *held = endpoints;
-    } else {
-        held.extend(endpoints);
-    }
-    edge.dns.listeners.hold_targets(held.iter().copied().collect());
-    if edge.dns.listeners.release_unheld().await > 0 {
-        tracing::info!(endpoints = ?held, "the redirect reaches the replacement listener: the old one is closed");
-    }
-    crate::dns::listeners::persist_retained(edge).await;
 }
 
 /// A clean stop: warns when networks' DNS is redirected to this edge by rules Picket manages,
@@ -915,11 +845,6 @@ mod tests {
         assert_eq!(f6.target, None);
         assert_eq!(f6.destination, DestinationState::Unavailable);
         assert!(f6.destination_reason.as_deref().unwrap().contains("source set"));
-        assert_eq!(
-            proven_redirects(&c, &ing, &helper, &l, &BTreeSet::from([target])),
-            (BTreeSet::from([target]), false),
-            "the IPv4 redirect proves the port; IPv6's isn't proven"
-        );
 
         // No helper: nothing proven, whatever its last report said.
         let s = status(
@@ -987,13 +912,11 @@ mod tests {
         );
     }
 
-    /// A dual-stack listener moves from port 53 to 5353. IPv4's redirect reaches the new port,
-    /// IPv6's still the old: port 5353 is proven, but not every family is, so port 53 stays
-    /// held. A coverage report of the earlier check (port 53) never proves the new listener,
-    /// nor does a listener that doesn't answer, nor an ingress the last interface read couldn't
-    /// confirm.
+    /// A dual-stack listener moves from port 53 to 5353. Each family's redirect counts once it
+    /// reaches the new port: a coverage report of the earlier check (port 53) never proves the new
+    /// listener, nor does an ingress the last interface read couldn't confirm.
     #[test]
-    fn a_port_is_released_only_once_every_family_reaches_the_current_listener() {
+    fn a_redirect_counts_only_once_it_reaches_the_current_listener() {
         let c = cfg(
             vec![pol("n10", true, Ipv6Dns::Redirect, FwMode::Off)],
             "[::]:5353",
@@ -1017,10 +940,6 @@ mod tests {
             cov("br10", "ipv4", Some(5353), None),
             cov("br10", "ipv6", Some(53), None),
         ]);
-        assert_eq!(
-            proven_redirects(&c, &ing, &partial, &l, &probed),
-            (BTreeSet::from([t4]), false)
-        );
         let s = status(&c, &ing, &partial, None, &l, &probed);
         assert_eq!(s[0].families[0].dns, DnsState::Redirect);
         assert_eq!(s[0].families[1].dns, DnsState::Missing, "{:?}", s[0].families[1]);
@@ -1031,47 +950,27 @@ mod tests {
                 .unwrap()
                 .contains("current listener")
         );
-        // The proof of the earlier check, both families: nothing proven.
-        let stale = helper(vec![
-            cov("br10", "ipv4", Some(53), None),
-            cov("br10", "ipv6", Some(53), None),
-        ]);
-        assert_eq!(
-            proven_redirects(&c, &ing, &stale, &l, &probed),
-            (BTreeSet::new(), false)
-        );
-        // Both families reach the current listener: proven, unless it doesn't answer.
         let both = helper(vec![
             cov("br10", "ipv4", Some(5353), None),
             cov("br10", "ipv6", Some(5353), None),
         ]);
-        assert_eq!(
-            proven_redirects(&c, &ing, &both, &l, &probed),
-            (probed.clone(), true)
-        );
-        assert!(!proven_redirects(&c, &ing, &both, &l, &BTreeSet::from([t4])).1);
-        // A removed network can still redirect to a different listener.
-        let mut pending = c.clone();
-        pending.dns_cleanup_pending = true;
-        assert!(!proven_redirects(&pending, &ing, &both, &l, &probed).1);
-        pending.unifi.networks.clear();
-        assert!(!proven_redirects(&pending, &ing, &both, &l, &probed).1);
+        let dns = |h: &HelperConditions| {
+            let s = status(&c, &ing, h, None, &l, &probed);
+            (s[0].families[0].dns, s[0].families[1].dns)
+        };
+        assert_eq!(dns(&both), (DnsState::Redirect, DnsState::Redirect));
         // A redirect proven to a specific address isn't one to any of the gateway's.
         let pinned = helper(vec![
             cov("br10", "ipv4", Some(5353), Some("192.168.10.1")),
             cov("br10", "ipv6", Some(5353), None),
         ]);
-        assert!(!proven_redirects(&c, &ing, &pinned, &l, &probed).1);
+        assert_eq!(dns(&pinned), (DnsState::Missing, DnsState::Redirect));
 
         // The last interface read failed: the helper keeps the last resolution, but nothing is
         // proven, reported verified or offered as a target.
         let mut stale_ing = ing.clone();
         stale_ing.stale = true;
         assert_eq!(apply_parts(&c, &stale_ing), apply_parts(&c, &ing));
-        assert_eq!(
-            proven_redirects(&c, &stale_ing, &both, &l, &probed),
-            (BTreeSet::new(), false)
-        );
         assert!(candidates(&c, &stale_ing, &l).is_empty());
         let s = status(&c, &stale_ing, &both, None, &l, &probed);
         assert_eq!(s[0].interface, None);
@@ -1133,10 +1032,6 @@ mod tests {
         let f = &s[0].families;
         assert_eq!((f[0].dns, f[0].target), (DnsState::Redirect, Some(t4)));
         assert_eq!((f[1].dns, f[1].target), (DnsState::Redirect, Some(t6)));
-        assert_eq!(
-            proven_redirects(&c, &ing, &h, &l, &probed),
-            (probed.clone(), true)
-        );
         // IPv6's coverage of IPv4's listener proves nothing for IPv6.
         let wrong = helper(vec![
             cov("br10", "ipv4", Some(53), Some("192.168.10.1")),
@@ -1168,7 +1063,6 @@ mod tests {
                 .unwrap()
                 .contains("no dns listener serves ipv6")
         );
-        assert!(!proven_redirects(&c, &ing, &h, &l, &BTreeSet::from([t4])).1);
 
         // IPv6 rejected: only IPv4 is redirected and targeted.
         let c = cfg(vec![pol("n10", true, Ipv6Dns::Reject, FwMode::Off)], "0.0.0.0:53");
@@ -1184,10 +1078,6 @@ mod tests {
         assert_eq!(
             (s[0].families[1].dns, s[0].families[1].target),
             (DnsState::Reject, None)
-        );
-        assert_eq!(
-            proven_redirects(&c, &ing, &h, &l, &BTreeSet::from([t4])),
-            (BTreeSet::from([t4]), true)
         );
     }
 }
