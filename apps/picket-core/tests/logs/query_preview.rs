@@ -1015,7 +1015,7 @@ async fn sample_grants_use_the_first_scrubbed_duplicate_ttl() {
     let mut p = profile();
     p["ttl"] = json!({"min":0,"max":3600});
     p["firewall"] = json!({"add_entries":true,"grace_s":7,"confirm_before_answer":false});
-    put_entity(&c, "profiles", "preview-profile", p).await;
+    put_entity(&c, "profiles", "preview-profile", p.clone()).await;
     enforce_lan(&c, &edge).await;
     for (qt, ip) in [("A", "192.0.2.90"), ("AAAA", "2001:db8::90")] {
         for (first, duplicate) in [(60, 600), (600, 60)] {
@@ -1025,8 +1025,11 @@ async fn sample_grants_use_the_first_scrubbed_duplicate_ttl() {
                 {"name":"clean.preview.demo","type":qt,"data":ip,"ttl":first},
                 {"name":"clean.preview.demo","type":qt,"data":ip,"ttl":duplicate}
             ]);
+            b["after"] = json!("proposed");
+            b["proposed_change"] = json!({"kind":"profile","id":"preview-profile","op":"put","body":p});
             let r = preview(&c, b).await;
             assert_eq!(r["before"]["outcome"], "answer", "{r}");
+            assert_eq!(r["after"]["grants"], r["before"]["grants"], "{r}");
             let grants = r["before"]["grants"].as_array().unwrap();
             assert_eq!(grants.len(), 1, "{r}");
             assert_eq!(grants[0]["client_ttl"], first, "{r}");

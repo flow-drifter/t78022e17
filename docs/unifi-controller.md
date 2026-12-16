@@ -29,7 +29,8 @@ of that object, including other applications.
 
    Picket needs that role to change group membership, tags and DNS redirects.
    A view-only key is refused like a wrong one: the edge reports the condition
-   `unifi_controller` (`forbidden`) and reads nothing until you save another.
+   `unifi_controller` (`forbidden`) and reads nothing until the key's account can
+   administer Network, or you save another key.
 3. Verify the console certificate. Use a trust store for a private CA or a
    SHA-256 fingerprint for a specific certificate. Check the fingerprint
    independently. After certificate replacement, verify the new fingerprint
@@ -55,9 +56,9 @@ to that client. A later observation cannot establish an earlier location.
 
 ## Controller changes
 
-If the controller refuses the API key, or reports that it can only read, save a new
-key under the same secret. Until then the last complete read stays in force, and once it
-expires the edge refuses DNS. If a read times out or a write is interrupted, inspect the object in
+If the controller refuses the API key, or reports that it can only read, restore the
+account's permissions or save a new key under the same secret. Until then the last complete
+read stays in force, and once it expires the edge refuses DNS. If a read times out or a write is interrupted, inspect the object in
 UniFi and check the next complete read before retrying. Membership changes
 must preserve unrelated groups, and Picket changes only existing clients and
 devices, and only its own groups and tags.

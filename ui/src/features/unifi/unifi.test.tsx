@@ -754,7 +754,7 @@ describe("Network policies", () => {
     renderApp("/networks?edge=north");
     await user.click(await screen.findByRole("button", { name: network.name }, T));
     const editor = within(await screen.findByRole("region", { name: network.name }));
-    expect(await editor.findByText(/does not redirect this network’s port 53 now/)).toBeVisible();
+    expect(await editor.findByText(/does not redirect this network’s port 53/)).toBeVisible();
     expect(editor.getByRole("combobox", { name: "Destination access" })).toBeEnabled();
     expect(editor.queryByRole("combobox", { name: "IPv6 DNS" })).toBeNull();
   });

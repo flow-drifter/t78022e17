@@ -2432,6 +2432,17 @@ async fn a_new_controller_suspends_network_policies_until_confirmed() {
     let rows = policies(&c, &format!("?edge={id2}")).await;
     assert!(suspended(&rows, "lan").is_some());
     assert!(suspended(&rows, "iot").is_none());
+
+    // Saving the edge without IoT's policy says that its configuration changes.
+    let (_, mut def) = get(&c, &format!("/edges/{id2}")).await;
+    for view in ["status", "listeners"] {
+        def.as_object_mut().unwrap().remove(view);
+    }
+    def["unifi"]["networks"] = json!([]);
+    let (st, v) = send_ui(&c, Method::PUT, &format!("/edges/{id2}"), Some(def)).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    assert_eq!(v["effects"]["edges"], json!([id2]), "{v}");
+    assert!(v["effects"]["edge_configs"][&id2].is_string(), "{v}");
 }
 
 /// A policy can always be turned off: of a network gone from the read (success, not 404), one

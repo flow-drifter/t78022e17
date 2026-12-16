@@ -151,7 +151,7 @@ export function NetworkPolicyEditor({ view, name }: { view: PolicyRow; name: str
     {view.reason && <p><SafeText>{view.reason}</SafeText></p>}
     <p className="text-small">{redirect
       ? "This network has a DNS profile, so Picket redirects its port 53 in UniFi. Redirects stay in place during an outage, and stopping the edge interrupts DNS."
-      : "Picket does not redirect this network’s port 53 now, so UniFi answers it. A redirect needs a DNS profile that is in force."}</p>
+      : "Picket does not redirect this network’s port 53: that needs a DNS profile in force. UniFi answers it once any earlier redirect listed below is gone."}</p>
     {(redirect || saved.ipv6 === "redirect") && <PolicyField<NonNullable<NetworkPolicy["ipv6"]>> label="IPv6 DNS" disabled={disabled} value={ipv6}
       options={["reject", "redirect"]} change={(v) => set({ ...policy, ipv6: v })}
       help="Reject blocks IPv6 port 53 on the edge. Redirect requires a reachable IPv6 listener and a matching rule." />}

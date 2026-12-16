@@ -858,6 +858,11 @@ fn evaluate(
                 unifi_controller: crate::unifi::store::controller(c, &b.edge)
                     .map_err(anyhow::Error::from)?
                     .map(|ctl| crate::unifi::controller_config(&ctl, m)),
+                unifi_networks: m
+                    .edges
+                    .get(&b.edge)
+                    .map(|def| crate::unifi::nat::applied(unifi, m, def))
+                    .unwrap_or_default(),
                 ..Default::default()
             };
             let r = crate::edges::render::render(m, &b.edge, &state)
