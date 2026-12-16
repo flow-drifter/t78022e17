@@ -47,6 +47,8 @@ function RecordTime({ ts, zone }: { ts: string; zone: Zone }) {
   return <time dateTime={d.toISOString()}>{formatInstant(d, zone, { date: !today })}</time>;
 }
 
+const deviceOf = (r: LogRecord) => <DeviceName mac={r.device ?? r.source_addr} edge={r.edge} />;
+
 export function QueryLogPage() {
   const search: QueriesSearch = useSearch({ strict: false });
   const navigate = useNavigate();
@@ -112,7 +114,7 @@ export function QueryLogPage() {
       ),
     },
     { id: "time", header: "Time", priority: "detail", from: "sm", className: "text-small whitespace-nowrap tabular-nums", cell: (r) => <RecordTime ts={r.ts} zone={inv.zone} /> },
-    { id: "device", header: "Device", priority: "detail", from: "md", className: "text-small", cell: (r) => <DeviceName mac={r.device ?? r.source_addr} edge={r.edge} /> },
+    { id: "device", header: "Device", priority: "detail", from: "md", className: "text-small", cell: deviceOf },
     { id: "profile", header: "Profile", priority: "detail", from: "lg", className: "text-small", cell: (r) => <SafeText mono>{r.profile}</SafeText> },
     { id: "edge", header: "Edge", priority: "detail", from: "lg", className: "text-small", cell: (r) => <SafeText>{r.edge}</SafeText> },
   ];
