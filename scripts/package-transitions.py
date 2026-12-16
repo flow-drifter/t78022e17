@@ -388,8 +388,7 @@ def connect(edge: str, controller: str) -> None:
     read = until(120, "the edge has read its UniFi controller",
                  lambda: unifi_status(edge).get("site", {}).get("read_id"))
     api("POST", f"/unifi/bindings?read_id={read}",
-        {"upsert": [{"edge": edge, "generation": generation, "kind": "network", "object": c["network"],
-                     "profile": "default"}]})
+        {"upsert": [{"edge": edge, "generation": generation, "object": c["network"], "profile": "default"}]})
 
 
 def unifi_status(edge: str) -> dict:

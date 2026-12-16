@@ -1241,7 +1241,7 @@ async fn assign(inst: &Instance) -> Result<()> {
             reqwest::Method::POST,
             &format!("/unifi/bindings?read_id={read}"),
             &json!({"upsert": [{"edge": e.id, "generation": controller["generation"],
-                    "kind": "network", "object": c["network"], "profile": "default"}]}),
+                    "object": c["network"], "profile": "default"}]}),
         )
         .await?;
     }
