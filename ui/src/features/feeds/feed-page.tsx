@@ -31,6 +31,8 @@ import { EditFrame, marked } from "@/features/lists/edit-frame";
 import { useListsForm, type Inherit } from "@/features/lists/entity-form";
 import { FEED_LAYERS } from "@/features/lists/inherit";
 import { InheritsPanel } from "@/features/lists/live";
+import { Step } from "@/components/patterns/steps";
+import { FeedSteps } from "./steps";
 import { overriddenIn } from "@/features/lists/settings";
 import type { FeedSearch } from "@/features/lists/search";
 import { FeedAdvanced } from "./advanced";
@@ -178,7 +180,7 @@ function useRenameFocus(tab: string, nameId: string) {
   React.useEffect(() => {
     if (!renaming.current || tab !== "settings") return;
     const input = document.getElementById(nameId);
-    if (!(input instanceof HTMLInputElement)) return;
+    if (!(input instanceof HTMLInputElement) || input.closest("[hidden]")) return;
     renaming.current = false;
     input.focus();
     input.select();
@@ -186,9 +188,10 @@ function useRenameFocus(tab: string, nameId: string) {
   });
   return () => {
     renaming.current = true;
-    // Already on Settings: the effect above runs on the render this click causes.
+    // Already in view: the effect above runs on the render this click causes.
     setRenameAsked((n) => n + 1);
-    if (tab !== "settings") void navigate({ to: ".", search: ((prev: Record<string, unknown>) => ({ ...prev, tab: "settings" })) as never });
+    const input = document.getElementById(nameId);
+    if (!input || input.closest("[hidden]")) void navigate({ to: ".", search: ((prev: Record<string, unknown>) => ({ ...prev, tab: "settings", step: "basics" })) as never });
   };
 }
 
@@ -272,6 +275,7 @@ function FeedBody({ feed, view }: Readonly<{ feed: FeedDef; view: ResolvedView }
     },
   });
   followFormat(api);
+  const overridden = overriddenIn(api, { label: feedSettingLabel, say: (p, x) => sayFeed(api.v, p, x) });
   useDomainsFollowFormat(api, format);
   const inv = useInvestigation({ sources: ["metrics"], windowsOnly: true });
   // A provider's feed is read as one of the formats its provider's module writes (core refuses another).
@@ -294,7 +298,7 @@ function FeedBody({ feed, view }: Readonly<{ feed: FeedDef; view: ResolvedView }
         documentTitle={feed.name || id}
         crumbs={[{ label: "Feeds", to: "/feeds" }, { label: <SafeText>{feed.name || id}</SafeText> }]}
         badges={<FeedBadges feed={feed} state={state} />}
-        description={
+        about={
           manual
             ? "A manual list: rules kept in a file on core and edited here. The bundles it is in decide what its entries do."
             : "One file of rules that a feed provider downloads. The bundles it is in decide what its entries do."
@@ -338,12 +342,16 @@ function FeedBody({ feed, view }: Readonly<{ feed: FeedDef; view: ResolvedView }
         impact={<FeedImpact api={api} saved={feed} />}
         fields={
           <>
-            <InheritsPanel view={view} own="This feed" what="feed" onInherit={(keys) => keys.forEach(api.reset)} items={overriddenIn(api, { label: feedSettingLabel, say: (p, x) => sayFeed(api.v, p, x) })} />
-            <FeedBasics api={api} formats={moduleFormats(module)} formatsNote={formatsNote(module)} />
-            <RuleHandling api={api} />
-            <SafetyCheckSetting api={api} />
-            <UpdateGates api={api} />
-            <DeleteFeed feed={feed} api={api} />
+            <InheritsPanel view={view} own="This feed" what="feed" onInherit={(keys) => keys.forEach(api.reset)} items={overridden} />
+            <FeedSteps api={api} overridden={overridden}>
+              <FeedBasics api={api} formats={moduleFormats(module)} formatsNote={formatsNote(module)} />
+              <RuleHandling api={api} />
+              <SafetyCheckSetting api={api} />
+              <UpdateGates api={api} />
+              <Step id="basics">
+                <DeleteFeed feed={feed} api={api} />
+              </Step>
+            </FeedSteps>
           </>
         }
       >

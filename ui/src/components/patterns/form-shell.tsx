@@ -4,6 +4,7 @@ import { Button } from "@/components/ui/button";
 import { ApiError, StaleEntity, errorMessage } from "@/api/errors";
 import { cn } from "@/lib/utils";
 import { useDraft, type usePageDraftGuard } from "./drafts";
+import { focusField } from "./steps";
 
 /**
  * A save that found the object changed since the form was opened: core's 409, or the client's own
@@ -282,7 +283,7 @@ export function FormShell<T>({
                         const el = controlOf(form, field);
                         if (el) {
                           e.preventDefault();
-                          el.focus();
+                          focusField(el);
                         }
                       }}
                     >

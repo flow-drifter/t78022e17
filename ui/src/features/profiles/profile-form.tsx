@@ -10,6 +10,7 @@ import { usePageDraftGuard } from "@/components/patterns/drafts";
 import type { SectionNote } from "@/components/patterns/form";
 import { useFormState, type FormApi } from "@/components/patterns/form-shell";
 import { overrideChanges, type Overridden } from "@/components/patterns/overrides";
+import { focusField } from "@/components/patterns/steps";
 import type { Provenance } from "@/components/patterns/setting-field";
 import { qk, useEntities, useSaveEntity } from "@/api/queries";
 import { StaleEntity } from "@/api/errors";
@@ -80,6 +81,8 @@ export interface ProfileFormApi {
   reset: (path: string) => void;
   /** Problems inside a section, for its head. */
   errorsIn: (section: string) => number;
+  /** What a section holds, for its card: problems, unsaved changes, overridden settings. */
+  marksIn: (section: string) => { errors: number; dirty: boolean; overridden: number };
   /** The settings of a section that are set here, for its collapsed head. */
   notesIn: (paths: string[]) => SectionNote[];
   /** Whether the form shows a control for the field with the profile's choices as they are (model.ts `hiddenWhy`). */
@@ -324,6 +327,11 @@ export function useProfileForm({
     return { id: form.field(path).id, error: (f ? byField.get(f) : undefined) ?? null };
   };
   const errorsIn = (section: string) => [...byField.keys()].filter((f) => FIELDS[f].section === section).length;
+  const overridden = overriddenSettings(v, inherited);
+  const sectionOf = (path: string) => {
+    const f = fieldOf(path);
+    return f ? FIELDS[f].section : null;
+  };
   const dirtyFields = creating ? [] : changedFields(savedValues, v);
   const marks = {
     protection: { dirty: dirtyFields.some((f) => FIELDS[f].tab === "protection"), errors: [...byField.keys()].filter((f) => FIELDS[f].tab === "protection").length },
@@ -338,7 +346,7 @@ export function useProfileForm({
     const el = document.getElementById(wanted.current);
     if (!el) return;
     wanted.current = null;
-    el.focus();
+    focusField(el);
   });
   const onProblemLink = (e: React.MouseEvent) => {
     const link = (e.target as HTMLElement).closest("[data-slot=error-summary] a[href^='#']");
@@ -351,7 +359,7 @@ export function useProfileForm({
     const id = form.field(owner).id;
     const here = document.getElementById(id);
     if (here) {
-      here.focus();
+      focusField(here);
       return;
     }
     // On another tab: open it, and focus the field once it is there.
@@ -400,8 +408,13 @@ export function useProfileForm({
     set,
     field,
     prov: (path) => provenanceOf(path, v, inherited),
-    overridden: overriddenSettings(v, inherited),
+    overridden,
     inherit,
+    marksIn: (section) => ({
+      errors: errorsIn(section),
+      dirty: dirtyFields.some((f) => FIELDS[f].section === section),
+      overridden: overridden.filter((o) => sectionOf(o.key) === section).length,
+    }),
     changes: overrideChanges(overrideMap(start), overrideMap(v)),
     reset: (path) => inherit([path]),
     errorsIn,

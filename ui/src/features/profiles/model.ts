@@ -551,9 +551,11 @@ export function validateProfile(v: ProfileValues, ctx: CheckContext): Record<str
   return out;
 }
 
-/** What core would warn about, said beside the setting before saving. */
+/** What is worth a warning in each section (a field's `section`), said there and marked on its card. */
 export function profileWarnings(v: ProfileValues): Record<string, string> {
   const out: Record<string, string> = {};
+  if (v.block.length === 0 && !v.lookup_providers.some((a) => a.timing === "before_answer")) out.block = "With no block bundle and no lookup asked before answering, this profile blocks nothing.";
+  if (v.trial_bundles.length > 0 && v.query_log !== "all") out.trial = trialCoverage(v.query_log).text;
   if (v.block_response.type === "custom_ip" && v.firewall.add_entries)
     out.blocked = "Blocked answers open no firewall entry. Check that clients can reach the block page locally or through a permanent exception in the network firewall.";
   else if ((v.block_response.ttl ?? 0) > 890) out.blocked = "Edges hold a blocked reply for at most 890 seconds: a longer lifetime is cut to that.";

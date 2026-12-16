@@ -80,7 +80,7 @@ export function TrustStorePage() {
             </PairBadges>
           )
         }
-        description="Certificate authorities trusted by what uses this store, beside the public ones or in their place. A change reaches them at once: edges get the new certificates with their next configuration."
+        about="Certificate authorities trusted by what uses this store, beside the public ones or in their place. A change reaches them at once: edges get the new certificates with their next configuration."
       />
       <Panel title="Used by">
         <UsedBy label="What uses this trust store" consumers={consumers} none={NONE} />

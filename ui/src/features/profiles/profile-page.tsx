@@ -31,6 +31,8 @@ import { ProfileOverview } from "./overview";
 import { useProfileForm, type ProfileFormApi } from "./profile-form";
 import { PROFILES_FOLLOW } from "./profiles-page";
 import { ProtectionFields } from "./protection-fields";
+import { ProfileSteps } from "./steps";
+import { Step } from "@/components/patterns/steps";
 import type { NewProfileSearch } from "./search";
 import { AdvancedFields, BasicsFields } from "./settings-fields";
 
@@ -140,13 +142,20 @@ function ProfileBody({ profile, view }: { profile: ProfileDef; view: ResolvedVie
     <div {...tabPanelProps(tab)} className="space-y-4 outline-none">
       {tab === "overview" && <ProfileOverview profile={profile} dirty={api.form.dirty} />}
       {(tab === "protection" || tab === "settings") && <InheritsPanel view={view} own="This profile" what="profile" items={api.overridden} onInherit={api.inherit} />}
-      {tab === "protection" && <ProtectionFields api={api} />}
-      {tab === "settings" && (
-        <>
-          <BasicsFields api={api} />
-          <AdvancedFields api={api} />
-          <DeleteProfile profile={profile} allowNext={api.guard.allowNext} />
-        </>
+      {(tab === "protection" || tab === "settings") && (
+        <ProfileSteps api={api} tab={tab}>
+          {tab === "protection" ? (
+            <ProtectionFields api={api} />
+          ) : (
+            <>
+              <BasicsFields api={api} />
+              <AdvancedFields api={api} />
+              <Step id="basics">
+                <DeleteProfile profile={profile} allowNext={api.guard.allowNext} />
+              </Step>
+            </>
+          )}
+        </ProfileSteps>
       )}
       {tab === "history" && <ProfileHistory profileId={id} />}
     </div>
@@ -196,7 +205,7 @@ export function ProfilePage() {
             {p?.system && <StatusBadge title="Picket made this profile and needs it. It can be edited in part, not deleted.">System</StatusBadge>}
           </PairBadges>
         }
-        description="Shared profile · Changes apply across all edges that use this profile."
+        about="Shared profile · Changes apply across all edges that use this profile."
         actions={
           <Button asChild variant="outline">
             <Link to="/new/profile" search={{ from: profileId }}>
@@ -205,7 +214,7 @@ export function ProfilePage() {
           </Button>
         }
       />
-      {p && <ProfileAssignments profile={profileId} />}
+      {p && <ProfileAssignments profile={profileId} folded />}
       {/* The profile and where its settings come from are read together: a refresh that fails says so once, and Retry reads both. */}
       <QueryView query={{ data: profile.data, isPending: profile.isPending, error: profile.error ?? (profile.data === undefined ? null : resolved.error), refetch: () => Promise.all([profile.refetch(), resolved.refetch()]) }} what="The profile" rows={8}>
         {(saved) => (

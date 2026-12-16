@@ -34,7 +34,8 @@ function readiness(objects: ProfileObject[]) {
   ].filter(Boolean).join(" ") || "Ready.";
 }
 
-export function ProfileAssignments({ profile }: { profile: string }) {
+/** Where a profile is used. `folded`: one line that opens, for a page about something else. */
+export function ProfileAssignments({ profile, folded }: Readonly<{ profile: string; folded?: boolean }>) {
   const usage = useProfileUsage();
   return (
     <QueryView query={usage} what="Profile assignments">
@@ -46,9 +47,10 @@ export function ProfileAssignments({ profile }: { profile: string }) {
         const devices = deviceCount(members);
         const edges = [...new Set(objects.map((o) => o.edge))];
         if (!isUsed(usage) && !edges.length) return null;
-        return (
-          <Panel title={isUsed(usage) ? `Used on ${edgeCount}` : "UniFi groups and tags"}
-            description={isUsed(usage) ? "Editing this shared profile affects everything below. Change a network, client or UniFi device on its own page." : undefined}>
+        const title = isUsed(usage) ? `Used on ${edgeCount}` : "UniFi groups and tags";
+        const effect = isUsed(usage) ? "Editing this shared profile affects everything below. Change a network, client or UniFi device on its own page." : undefined;
+        const body = (
+          <>
             <ul className="grid gap-2 text-small md:grid-cols-2">
               {bindings.map((b) => <li key={b.id} className="flex items-center gap-3 rounded-md border px-3 py-2">
                 <NetworkIcon className="size-4 shrink-0 text-muted-foreground" aria-hidden />
@@ -72,7 +74,26 @@ export function ProfileAssignments({ profile }: { profile: string }) {
               </ul>
             </details>}
             {edges.map((edge) => <p key={edge} className="mt-3 text-small"><EdgeName edge={edge} /> · UniFi groups and tags: {readiness(objects.filter((o) => o.edge === edge))}</p>)}
-          </Panel>
+          </>
+        );
+        if (!folded) return <Panel title={title} description={effect}>{body}</Panel>;
+        // What still has to happen in UniFi is said without opening it.
+        const waiting = objects.some((o) => o.state !== "ready");
+        const uses = [bindings.length && `${bindings.length} ${bindings.length === 1 ? "network" : "networks"}`, devices && `${devices} ${devices === 1 ? "device" : "devices"}`].filter(Boolean).join(", ");
+        return (
+          <section className="rounded-lg border bg-card text-small">
+            <details>
+              <summary className="cursor-pointer px-3 py-2">
+                <h2 className="inline font-semibold">{title}</h2>
+                {uses && <span className="text-muted-foreground"> · {uses}</span>}
+                {waiting && <span className="text-attention-foreground"> · UniFi groups and tags need a look</span>}
+              </summary>
+              <div className="space-y-2 px-3 pb-3">
+                {effect && <p className="text-muted-foreground">{effect}</p>}
+                {body}
+              </div>
+            </details>
+          </section>
         );
       }}
     </QueryView>

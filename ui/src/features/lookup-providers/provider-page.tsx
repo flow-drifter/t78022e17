@@ -3,7 +3,7 @@
 import * as React from "react";
 import { Link, useNavigate, useParams, useSearch } from "@tanstack/react-router";
 import { useQueryClient } from "@tanstack/react-query";
-import { PencilIcon, RotateCcwIcon, XIcon } from "lucide-react";
+import { RotateCcwIcon } from "lucide-react";
 import { AttentionCallout } from "@/components/patterns/attention";
 import { Field } from "@/components/patterns/field";
 import { FormSection } from "@/components/patterns/form";
@@ -18,7 +18,6 @@ import { LoadingState, QueryView } from "@/components/patterns/states";
 import { StatusBadge } from "@/components/patterns/status";
 import { ObjectTabs, useTab } from "@/components/patterns/tabs";
 import { SafeText } from "@/components/patterns/text";
-import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import { errorMessage } from "@/api/errors";
 import { invalidateConfig, useDeleteEntity, useEntities, useEntity } from "@/api/queries";
@@ -30,18 +29,22 @@ import { defaultValue, type SchemaRoot } from "@/lib/schema";
 import { CATEGORY, LOOKUP_TIMING, label } from "@/lib/terms";
 import { ConfigRollout } from "@/features/rollout/rollout";
 import { DeleteObject, useUses } from "@/features/lists/delete";
-import { EditFrame, LockNote, draftLock, marked } from "@/features/lists/edit-frame";
+import { EditFrame, draftLock, marked } from "@/features/lists/edit-frame";
 import { useListsForm, type Inherit } from "@/features/lists/entity-form";
 import { moduleSettingOf, overriddenIn } from "@/features/lists/settings";
 import { checkNameId } from "@/features/lists/id-field";
 import { LOOKUP_LAYERS, keysOf, overridesOf, presetLayer, presetRefOf, presetTitle, rebase, sameJson, under, type PresetRef } from "@/features/lists/inherit";
-import { ChangePresetDialog, InheritsPanel, PresetParams, RemovePresetDialog, presetOfView, type PresetField } from "@/features/lists/live";
+import { ChangePresetDialog, InheritsPanel, MenuText, PresetMenu, PresetParams, RemovePresetDialog, presetOfView, type PresetField } from "@/features/lists/live";
 import { Choice } from "@/features/network/choice";
 import { PresetOf, presetLayerLink } from "@/features/presets/preset-link";
 import type { NewFromPresetSearch } from "@/features/presets/search";
 import { LookupActivity } from "./activity";
 import { getResolved, lookupFollowKey, profilesAsking, providerWarnings, resetConnection, resolveDraft, useDraftResolved, useLookupModules, useResolvedProvider, type LookupModule, type Network } from "./data";
 import { LookupOverview } from "./overview";
+import { DropdownMenuItem } from "@/components/ui/dropdown-menu";
+import { LookupSteps } from "./steps";
+import { Step } from "@/components/patterns/steps";
+import type { Overridden } from "@/components/patterns/overrides";
 import { LOOKUP_LABELS, LookupBasics, LookupBehaviour, LookupConnection, configWords, sayLookup, validateLookup, type LookupForm } from "./settings";
 
 /** The profiles that ask the provider, as the things a change to it reaches. */
@@ -101,7 +104,7 @@ function presetFields(module: LookupModule | undefined): PresetField[] {
  * the form), and Reset the connection to the preset (saved at once). A preset's changes in a later
  * release reach the provider on their own, so there is nothing to take from it by hand.
  */
-function ProviderInherits({ view, source, api, module, locked }: { view: ResolvedView; /** What the draft inherits now (another preset's view while one is chosen). */ source: ResolvedView; api: LookupForm; module: LookupModule | undefined; /** Why the connection cannot be reset now (the Settings hold a draft). */ locked: string | null }) {
+function ProviderInherits({ view, source, api, module, overridden, locked }: { view: ResolvedView; /** What the draft inherits now (another preset's view while one is chosen). */ source: ResolvedView; api: LookupForm; module: LookupModule | undefined; overridden: Overridden[]; /** Why the connection cannot be reset now (the Settings hold a draft). */ locked: string | null }) {
   const qc = useQueryClient();
   const action = useOutcome();
   const [open, setOpen] = React.useState<"change" | "remove" | null>(null);
@@ -119,13 +122,32 @@ function ProviderInherits({ view, source, api, module, locked }: { view: Resolve
   const fields = presetFields(module);
   const isSet = (p: string) => api.inheritance?.isSet(p) ?? false;
   const intent = api.inheritance?.intent ?? {};
+  const inheritConnection = () =>
+    void action.run({ doing: "Taking the connection's overrides out…", done: `The connection follows the preset ${title} again`, failed: "The connection was not changed" }, async () => {
+      const outcome = await resetConnection(id);
+      invalidateConfig(qc, "lookup-providers");
+      return outcome;
+    });
+  let connectionNote = `Saves at once: the ${connectionCount(inConnection.length)} overridden here go, and the preset's apply. Verdicts already cached stay until they expire; Flush cached verdicts on Overview has every name asked again.`;
+  if (inConnection.length === 0) connectionNote = "Nothing in the connection is overridden.";
+  else if (locked) connectionNote = `${locked}: this saves the provider too.`;
   return (
     <InheritsPanel
       view={source}
       own="This provider"
       what="provider"
-      onInherit={(keys) => keys.forEach(api.reset)} items={overriddenIn(api, { settingOf: (x) => (under(x, "config.servers") ? null : moduleSettingOf(x)), label: settingLabel, say: (x, v) => sayLookup(api.v, x, v) })}
+      onInherit={(keys) => keys.forEach(api.reset)}
+      items={overridden}
       preset={presetLayerLink("lookup", module?.id)}
+      actions={
+        <PresetMenu named={!!draftPreset} onChange={module && module.presets.length > 0 ? () => setOpen("change") : undefined} onRemove={() => setOpen("remove")}>
+          {savedPreset && !changed && (
+            <DropdownMenuItem disabled={action.busy || !!locked || inConnection.length === 0} onSelect={inheritConnection}>
+              <RotateCcwIcon /> <MenuText note={connectionNote}>Inherit the whole connection</MenuText>
+            </DropdownMenuItem>
+          )}
+        </PresetMenu>
+      }
     >
       {view.preset_problem && (
         <AttentionCallout
@@ -138,50 +160,11 @@ function ProviderInherits({ view, source, api, module, locked }: { view: Resolve
           }}
         />
       )}
-      {module && module.presets.length > 0 && (
-        <Button type="button" variant="outline" size="sm" onClick={() => setOpen("change")}>
-          <PencilIcon /> {draftPreset ? "Change preset…" : "Inherit from a preset…"}
-        </Button>
-      )}
-      {draftPreset && (
-        <Button type="button" variant="outline" size="sm" onClick={() => setOpen("remove")}>
-          <XIcon /> Remove preset
-        </Button>
-      )}
-      {savedPreset && !changed && (
-        <Button
-          type="button"
-          variant="outline"
-          size="sm"
-          disabled={action.busy || !!locked || inConnection.length === 0}
-          title={locked ?? undefined}
-          onClick={() =>
-            void action.run(
-              { doing: "Taking the connection's overrides out…", done: `The connection follows the preset ${title} again`, failed: "The connection was not changed" },
-              async () => {
-                const outcome = await resetConnection(id);
-                invalidateConfig(qc, "lookup-providers");
-                return outcome;
-              },
-            )
-          }
-        >
-          <RotateCcwIcon /> Inherit the whole connection
-        </Button>
-      )}
       {changed && (
         <p className="w-full text-small text-muted-foreground" data-slot="preset-note">
           {presetNote(draftPreset)}
         </p>
       )}
-      {savedPreset && !changed && (
-        <p className="w-full text-small text-muted-foreground">
-          {inConnection.length === 0
-            ? `Nothing in the connection is overridden: it is the preset ${title}'s.`
-            : `Inherit the whole connection saves at once: the ${connectionCount(inConnection.length)} overridden here go, and the preset ${title}'s apply. Verdicts already cached stay until they expire; Flush cached verdicts on Overview has every name asked again.`}
-        </p>
-      )}
-      {locked && savedPreset && !changed && <LockNote locked={locked} what="inheriting the whole connection saves this provider too" />}
       <OutcomeNote outcome={action.outcome} onDismiss={action.clear} className="w-full" />
       {open === "change" && module && (
         <ChangePresetDialog
@@ -269,6 +252,7 @@ function ProviderBody({ provider, view, modules, net }: { provider: LookupProvid
   });
   const formPreset = presetRefOf(api.v);
   if (!sameJson(formPreset, preset)) setPreset(formPreset);
+  const overridden = overriddenIn(api, { settingOf: (x) => (under(x, "config.servers") ? null : moduleSettingOf(x)), label: settingLabel, say: (x, v) => sayLookup(api.v, x, v) });
   const inv = useInvestigation({ sources: ["metrics"], windowsOnly: true });
   const tabs = [
     { id: "overview", label: "Overview" },
@@ -309,11 +293,15 @@ function ProviderBody({ provider, view, modules, net }: { provider: LookupProvid
         }
         fields={
           <>
-            <ProviderInherits view={view} source={draft ?? view} api={api} module={module} locked={draftLock(api)} />
-            <LookupBasics api={api} />
-            <LookupConnection api={api} module={module} />
-            <LookupBehaviour api={api} />
-            <DeleteProvider provider={provider} api={api} />
+            <ProviderInherits view={view} source={draft ?? view} api={api} module={module} overridden={overridden} locked={draftLock(api)} />
+            <LookupSteps api={api} overridden={overridden}>
+              <LookupBasics api={api} />
+              <LookupConnection api={api} module={module} />
+              <LookupBehaviour api={api} />
+              <Step id="basics">
+                <DeleteProvider provider={provider} api={api} />
+              </Step>
+            </LookupSteps>
           </>
         }
       >
@@ -359,7 +347,7 @@ export function LookupProviderPage() {
             {warnings.length > 0 && <StatusBadge tone="attention">Unencrypted</StatusBadge>}
           </PairBadges>
         }
-        description="An external service asked whether a name is bad. A profile decides when it is asked: before answering, where it can block, or after answering, where it can only alert."
+        about="An external service asked whether a name is bad. A profile decides when it is asked: before answering, where it can block, or after answering, where it can only alert."
       />
       <QueryView query={provider} what="The lookup provider" rows={8}>
         {(saved) => (

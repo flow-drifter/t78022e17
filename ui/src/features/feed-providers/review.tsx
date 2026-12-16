@@ -70,7 +70,7 @@ export function SkippedFiles({ skipped, provider }: { skipped: Skipped[]; provid
           </section>
         ))}
         <Button asChild variant="outline" size="sm">
-          <Link to="/feed-providers/$providerId" params={{ providerId: provider.id ?? "" }} search={{ tab: "settings" }} hash="files">
+          <Link to="/feed-providers/$providerId" params={{ providerId: provider.id ?? "" }} search={{ tab: "settings", step: "files" }} hash="files">
             Change which files it takes
           </Link>
         </Button>

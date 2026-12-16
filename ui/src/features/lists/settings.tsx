@@ -13,6 +13,7 @@ import { Input } from "@/components/ui/input";
 import { cn } from "@/lib/utils";
 import { Switch } from "@/components/ui/switch";
 import { formatNumber, formatPercent, formatSeconds, parseDuration } from "@/lib/format";
+import { under } from "./inherit";
 import type { ListsFormApi, ListsKind } from "./entity-form";
 
 type Control =
@@ -65,6 +66,11 @@ export function sayValue(spec: Pick<SettingSpec, "control">, value: unknown): st
 export function overriddenIn<K extends ListsKind>(api: ListsFormApi<K>, { settingOf = (p) => p, label, say }: { settingOf?: (path: string) => string | null; label: (path: string) => string; say: (path: string, v: unknown) => string }): Overridden[] {
   const paths = [...new Set((api.inheritance?.overrides ?? []).map(settingOf).filter((p): p is string => p !== null))];
   return overriddenOf(paths.map((p) => ({ key: p, label: label(p), now: say(p, api.get(p)), provenance: api.prov(p, (v) => say(p, v)) })));
+}
+
+/** What a card of the Settings tab says beside its sentence, for the settings at `paths`: `overridden` are the form's (`overriddenIn`). */
+export function marksIn<K extends ListsKind>(api: ListsFormApi<K>, paths: readonly string[], overridden: Overridden[]) {
+  return { errors: api.errorsIn(paths), dirty: api.dirtyIn(paths), overridden: overridden.filter((o) => paths.some((p) => under(o.key, p))).length };
 }
 
 /** The module setting a path of a provider's `config` is in (`config.rules`), or the path itself. */
@@ -174,6 +180,7 @@ export function SettingsSection<K extends ListsKind>({
   description,
   specs,
   advanced,
+  step,
   warning,
   children,
 }: {
@@ -182,6 +189,7 @@ export function SettingsSection<K extends ListsKind>({
   description?: React.ReactNode;
   specs: SettingSpec[];
   advanced?: boolean;
+  step?: string;
   warning?: string | null;
   children?: React.ReactNode;
 }) {
@@ -191,6 +199,7 @@ export function SettingsSection<K extends ListsKind>({
       title={title}
       description={description}
       advanced={advanced}
+      step={step}
       inherits={!!api.inheritance}
       tally={api.tallyIn(live.filter((s) => !s.own).map((s) => s.path))}
       warning={warning}

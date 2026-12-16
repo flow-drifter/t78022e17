@@ -1,6 +1,8 @@
 import * as React from "react";
 import { Link, type LinkProps } from "@tanstack/react-router";
-import { ChevronRightIcon } from "lucide-react";
+import { ChevronRightIcon, InfoIcon } from "lucide-react";
+import { Button } from "@/components/ui/button";
+import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { cn } from "@/lib/utils";
 
 export interface Crumb {
@@ -36,11 +38,12 @@ export function useDocumentTitle(title: string | null | undefined) {
 
 /**
  * A page's head (DESIGN §3): where it is, what it is, one sentence on the concept, and its
- * primary actions. `badges` are the object's defining facts as paired badges.
+ * primary actions. `badges` are the object's defining facts as paired badges, on the line of its name.
  */
 export function PageHeader({
   title,
   description,
+  about,
   crumbs,
   badges,
   actions,
@@ -52,6 +55,8 @@ export function PageHeader({
   documentTitle?: string;
   /** One or two sentences in user wording. On a collection page this explains the concept. */
   description?: React.ReactNode;
+  /** On an object's page, what its kind is: behind a button beside the name, since the page is about this one. */
+  about?: React.ReactNode;
   crumbs?: Crumb[];
   badges?: React.ReactNode;
   actions?: React.ReactNode;
@@ -80,8 +85,24 @@ export function PageHeader({
       )}
       <div className="flex flex-col gap-3 sm:flex-row sm:flex-wrap sm:items-start sm:justify-between">
         <div className="min-w-0 space-y-1.5 sm:flex-[1_1_18rem]">
-          <h1 className="text-title font-semibold tracking-tight break-words">{title}</h1>
-          {badges}
+          <div className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1.5">
+            <div className="flex min-w-0 items-center gap-1.5">
+              <h1 className="min-w-0 text-title font-semibold tracking-tight break-words">{title}</h1>
+              {about && (
+                <Popover>
+                  <PopoverTrigger asChild>
+                    <Button type="button" variant="ghost" size="icon-sm" aria-label="What this is" className="text-muted-foreground">
+                      <InfoIcon />
+                    </Button>
+                  </PopoverTrigger>
+                  <PopoverContent align="start" className="w-80 max-w-[calc(100vw-2rem)] text-body">
+                    {about}
+                  </PopoverContent>
+                </Popover>
+              )}
+            </div>
+            {badges}
+          </div>
           {description && <p className="max-w-3xl text-body text-muted-foreground">{description}</p>}
           {children}
         </div>

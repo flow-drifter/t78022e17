@@ -65,7 +65,7 @@ describe("a trial's results", () => {
     expect(screen.getByRole("button", { name: "Enforce…" })).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Stop trial…" })).toBeInTheDocument();
     expect(screen.getByRole("link", { name: "The bundle's list safety check findings" })).toHaveAttribute("href", "/bundles/block-new?tab=findings");
-    expect(screen.getByRole("link", { name: "The profile's protection" })).toHaveAttribute("href", "/profiles/kids?tab=protection");
+    expect(screen.getByRole("link", { name: "The profile's protection" })).toHaveAttribute("href", "/profiles/kids?tab=protection&step=trial");
   });
 
   it("shows a limit core states that the UI does not already say", async () => {

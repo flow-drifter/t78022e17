@@ -381,7 +381,7 @@ test("presets, a group's preset members and the new-group dialog fit a phone vie
   await open(page, "/upstreams/quad9-ecs");
   await page.getByRole("button", { name: /^Inherit IP address/ }).waitFor();
   await fits("upstream page");
-  await open(page, "/lookup-providers/q9?tab=settings");
+  await open(page, "/lookup-providers/q9?tab=settings&step=connection");
   await page.getByRole("button", { name: "Upstream group", exact: true }).click();
   await page.getByRole("dialog", { name: "Choose an upstream group" }).getByRole("button", { name: "New upstream group" }).click();
   const dialog = page.getByRole("dialog", { name: "New upstream group" });
@@ -407,9 +407,31 @@ test("presets, a group's preset members and the new-group dialog fit a phone vie
   await page.close();
 });
 
+test("a settings page shows its cards beside the open part, and a phone brings the part a tap opens into view", async () => {
+  for (const path of ["/profiles/kids?tab=settings", "/lookup-providers/q9?tab=settings", "/feed-providers/hagezi?tab=settings", "/feeds/manual-block?tab=settings", "/edges/e-home?tab=settings"]) {
+    const page = await browser.newPage({ baseURL, viewport: { width: 1280, height: 900 } });
+    await open(page, path);
+    const cards = page.locator("[data-slot=step-card]");
+    await cards.first().waitFor();
+    const part = page.locator("[data-step]:not([hidden])").first();
+    const nav = await page.locator("nav", { has: cards }).last().boundingBox();
+    const box = await part.boundingBox();
+    assert.ok(box.x >= nav.x + nav.width && Math.abs(box.y - nav.y) < 4, `${path}: the open part is beside the cards`);
+    await page.setViewportSize({ width: 390, height: 800 });
+    assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), `${path}: fits a phone`);
+    await cards.last().click();
+    await page.waitForFunction(() => {
+      const el = document.querySelector("[data-step]:not([hidden])");
+      const top = el?.getBoundingClientRect().top ?? -1;
+      return top >= 0 && top < innerHeight / 2;
+    });
+    await page.close();
+  }
+});
+
 test("the secret picker is a dialog on a desktop and a full-height sheet at phone width, its long list scrolling (#122)", async () => {
   let page = await browser.newPage({ baseURL, viewport: { width: 1280, height: 900 } });
-  await open(page, "/feed-providers/hagezi?tab=settings");
+  await open(page, "/feed-providers/hagezi?tab=settings&step=source");
   await page.getByRole("button", { name: "Change the secret for Token" }).click();
   let dialog = page.getByRole("dialog", { name: "Choose a secret" });
   await dialog.getByRole("button", { name: /^github_token/ }).waitFor();
@@ -418,7 +440,7 @@ test("the secret picker is a dialog on a desktop and a full-height sheet at phon
   assert.ok(await dialog.getByRole("textbox", { name: "Search secrets" }).evaluate(el => el === document.activeElement), "the search box has the focus");
   await page.close();
   page = await browser.newPage({ baseURL, isMobile: true, viewport: { width: 400, height: 800 } });
-  await open(page, "/feed-providers/hagezi?tab=settings");
+  await open(page, "/feed-providers/hagezi?tab=settings&step=source");
   await page.getByRole("button", { name: "Change the secret for Token" }).click();
   dialog = page.getByRole("dialog", { name: "Choose a secret" });
   await dialog.getByRole("button", { name: /^github_token/ }).waitFor();
@@ -914,6 +936,7 @@ test("Protect lists and their editors fit a phone and keep the chosen device in 
   await fits();
   await page.getByRole("tab", { name: "Protection", exact: true }).click();
   await page.getByRole("heading", { name: "Block bundles", exact: true }).waitFor();
+  await page.getByRole("link", { name: /^Blocked replies/ }).click();
   await page.getByRole("combobox", { name: "Blocked reply", exact: true }).waitFor();
   await page.getByRole("heading", { name: "Used on 2 edges" }).waitFor();
   await fits();

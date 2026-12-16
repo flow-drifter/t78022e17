@@ -3,6 +3,7 @@
 // check, so the gates that compare a download with what was there are absent for it.
 import * as React from "react";
 import { Link } from "@tanstack/react-router";
+import { Step } from "@/components/patterns/steps";
 import { FormSection } from "@/components/patterns/form";
 import { Explain } from "@/components/patterns/page";
 import { SettingField } from "@/components/patterns/setting-field";
@@ -86,6 +87,7 @@ export function FeedBasics({
   return (
     <FormSection
       title="Basics"
+      step="basics"
       errors={api.errorsIn(["name", "id", "enabled", "category", "format", "format_options"])}
       inherits={!!api.inheritance}
       tally={api.tallyIn(["format_options.strict_hostnames", ...(v.format === "plain" ? ["format_options.domains_as"] : [])])}
@@ -142,7 +144,7 @@ export function SafetyCheckSetting({ api }: { api: FeedForm }) {
   const blocksIn = bundlesOf(v.id ?? "", bundles.data).filter((b) => (b.purpose ?? "block") === "block");
   const f = api.field("safety_check_against");
   return (
-    <FormSection title="Safety check" description="Where this feed blocks, its entries are compared with reference bundles of names that should not be blocked. A match is a finding to review; it does not stop the block." errors={api.errorsIn(["safety_check_against"])}>
+    <FormSection title="Safety check" step="safety" description="Where this feed blocks, its entries are compared with reference bundles of names that should not be blocked. A match is a finding to review; it does not stop the block." errors={api.errorsIn(["safety_check_against"])}>
       <SettingField
         label="Checked against"
         id={f.id}
@@ -234,17 +236,19 @@ export function gateSpecs(v: FeedDef): SettingSpec[] {
 export function UpdateGates({ api }: { api: FeedForm }) {
   const manual = !api.v.provider;
   return (
-    <div id="update-gates" tabIndex={-1} className="scroll-mt-4 outline-none">
-      <SettingsSection
-        api={api}
-        title="Update gates"
-        description={
-          manual
-            ? "A save is read into entries at once. It is rejected only when too many of its lines cannot be read; the file is stored either way."
-            : "Checks a downloaded update must pass before it replaces the feed's content. When a gate is changed, core judges the feed's newest held or rejected update again with the new values."
-        }
-        specs={gateSpecs(api.v)}
-      />
-    </div>
+    <Step id="gates">
+      <div id="update-gates" tabIndex={-1} className="scroll-mt-4 outline-none">
+        <SettingsSection
+          api={api}
+          title="Update gates"
+          description={
+            manual
+              ? "A save is read into entries at once. It is rejected only when too many of its lines cannot be read; the file is stored either way."
+              : "Checks a downloaded update must pass before it replaces the feed's content. When a gate is changed, core judges the feed's newest held or rejected update again with the new values."
+          }
+          specs={gateSpecs(api.v)}
+        />
+      </div>
+    </Step>
   );
 }

@@ -10,7 +10,7 @@ import userEvent from "@testing-library/user-event";
 import { clearFollows } from "@/features/rollout/follow";
 import { TEST_NOW_RELOADING } from "@/test/contract";
 import { W5, captured } from "@/test/core-w5";
-import { T, entityStore, tab, type Rec } from "@/test/helpers";
+import { T, card, entityStore, presetItem, tab, type Rec } from "@/test/helpers";
 import { lookupCore } from "@/test/lookup-core";
 import { mockApi, mutations, reply, type Call, type Route } from "@/test/mock-api";
 import { netCore } from "@/test/net-core";
@@ -65,7 +65,7 @@ describe("the lookup provider collection", () => {
     const row = within(table).getByRole("link", { name: String(PROVIDER.name) }).closest("tr")!;
     expect(within(row).getByRole("link", { name: String(PROVIDER.name) })).toHaveAttribute("href", "/lookup-providers/q9");
     expect(row).toHaveTextContent("Not run yet");
-    await waitFor(() => expect(within(row).getByRole("link", { name: "default" })).toHaveAttribute("href", "/profiles/default?tab=protection"), T);
+    await waitFor(() => expect(within(row).getByRole("link", { name: "default" })).toHaveAttribute("href", "/profiles/default?tab=protection&step=lookups"), T);
     expect(row).toHaveTextContent("default after answering");
     expect(screen.getByRole("link", { name: /New lookup provider/ })).toHaveAttribute("href", "/new/lookup-provider");
   });
@@ -170,7 +170,7 @@ describe("a lookup provider's overview (status, Test now, Flush)", () => {
     attach(profiles, "before_answer");
     renderApp("/lookup-providers/q9");
     const asked = await screen.findByRole("link", { name: /Before answering for.*default/ }, T);
-    expect(asked).toHaveAttribute("href", "/profiles/default?tab=protection");
+    expect(asked).toHaveAttribute("href", "/profiles/default?tab=protection&step=lookups");
   });
 
   it("runs Test now and keeps the result on the page; shows core's refusal when the module has no self-test", async () => {
@@ -267,8 +267,9 @@ describe("a lookup provider's settings", () => {
     const { calls, providers } = core();
     renderApp("/lookup-providers/q9?tab=settings");
     const form = await screen.findByRole("form", { name: "Edit lookup provider" }, T);
-    await user.click(within(form).getByRole("button", { name: /^Limits/ }));
+    await user.click(card(/^Limits/));
     expect(form).toHaveTextContent("Per provider, on each running edge and on core separately.");
+    await user.click(card(/^When it cannot answer/));
     const wait = within(form).getByLabelText(/^Time to wait before answering/);
     await user.clear(wait);
     await user.type(wait, "90");
@@ -319,12 +320,17 @@ describe("X5: text a control holds that is not in the form's value yet counts as
   it("unparsed JSON stays, out of sight, while another tab shows, is not saved, and Discard changes drops it", async () => {
     const user = userEvent.setup();
     const { calls } = unlisted();
-    renderApp("/lookup-providers/q9?tab=settings");
+    renderApp("/lookup-providers/q9?tab=settings&step=connection");
     await waitFor(() => expect(json()).not.toBeNull(), T);
     expect(json()).toHaveValue(PRETTY);
     fireEvent.change(json()!, { target: { value: BAD } });
     expect(screen.getByText(/^Not valid JSON/)).toBeInTheDocument();
     await waitFor(() => expect(tab(/^Settings/)).toHaveTextContent("unsaved"), T);
+    // Its card says where the text is, with another part open too.
+    await user.click(card(/^Basics/));
+    expect(json()).not.toBeVisible();
+    expect(card(/^Connection/)).toHaveTextContent("Unfinished entry");
+    await user.click(card(/^Connection/));
     await user.click(tab(/^Overview/));
     await waitFor(() => expect(tab(/^Overview/)).toHaveAttribute("aria-selected", "true"), T);
     // Kept, out of sight.
@@ -403,7 +409,7 @@ describe("deleting a lookup provider", () => {
     attach(profiles, "before_answer");
     renderApp("/lookup-providers/q9?tab=settings");
     const why = await screen.findByText(/Core refuses to delete a lookup provider that something still names/, undefined, T);
-    expect(within(why.parentElement!).getByRole("link", { name: "Default" })).toHaveAttribute("href", "/profiles/default?tab=protection");
+    expect(within(why.parentElement!).getByRole("link", { name: "Default" })).toHaveAttribute("href", "/profiles/default?tab=protection&step=lookups");
     expect(why.parentElement!).toHaveTextContent("Profile Default asks it before answering.");
     expect(screen.queryByRole("button", { name: /Delete lookup provider/ })).toBeNull();
     expect(mutations(calls)).toHaveLength(0);
@@ -616,17 +622,17 @@ describe("live defaults: a lookup provider stores what is set here (#12)", () =>
     // Inherited values read muted; each section says what is set here at a glance.
     expect(field(form, /^Time to wait before answering/)).toHaveAttribute("data-live", "inherited");
     expect(within(form).getByText("1 from preset")).toHaveAttribute("data-slot", "section-tally");
-    // A collapsed section names what is set here in it, with its value.
-    const lifetimes = within(form).getByRole("button", { name: /^Verdict lifetimes and memory/ });
-    expect(lifetimes).toHaveTextContent("Overridden: Keep a Block verdict for 3,600 seconds");
-    expect(within(form).getByRole("button", { name: /^Limits/ })).toHaveTextContent("Everything here is inherited.");
-    await user.click(lifetimes);
+    // A card says what is in effect, and how much of it is set here.
+    expect(card(/^Verdict lifetimes and memory/)).toHaveTextContent(/A Block verdict is reused for 60 min.*1 overridden/);
+    expect(card(/^Limits/)).not.toHaveTextContent("overridden");
+    await user.click(card(/^Verdict lifetimes and memory/));
     expect(within(field(form, /^Keep a Block verdict for/)).getByText("Overridden")).toBeInTheDocument();
     // Set here, it is marked, and Reset says what it brings back.
     expect(field(form, /^Keep a Block verdict for/)).toHaveAttribute("data-live", "override");
     expect(within(field(form, /^Keep a Block verdict for/)).getByRole("button", { name: "Inherit Keep a Block verdict for: 86,400 seconds, Picket default" })).toHaveTextContent("Inherit");
     expect(within(field(form, /^Keep a Clean verdict for/)).getByText("Picket default")).toBeInTheDocument();
     // An edit sets that setting here; the save sends it, what was set here already and the managed fields.
+    await user.click(card(/^When it cannot answer/));
     const wait = within(form).getByLabelText(/^Time to wait before answering/);
     await user.clear(wait);
     await user.type(wait, "90");
@@ -636,6 +642,7 @@ describe("live defaults: a lookup provider stores what is set here (#12)", () =>
     expect(mutations(calls)[0]!.body).toEqual({ ...MANAGED, before_answer_timeout_ms: 90, cache: { block_ttl_s: 3600 } });
     await waitFor(() => expect(tab(/^Settings/)).not.toHaveTextContent("unsaved"), T);
     // Reset puts the inherited value back, and the save leaves the setting out: it inherits again.
+    await user.click(card(/^Verdict lifetimes and memory/));
     await user.click(within(form).getByRole("button", { name: /^Inherit Keep a Block verdict for/ }));
     expect(within(form).getByLabelText(/^Keep a Block verdict for/)).toHaveValue("86400");
     expect(within(field(form, /^Keep a Block verdict for/)).getByText("Picket default")).toBeInTheDocument();
@@ -649,7 +656,7 @@ describe("live defaults: a lookup provider stores what is set here (#12)", () =>
   it("sets one module setting here when one is edited, and Reset gives the setting back to the preset", async () => {
     const user = userEvent.setup();
     const { calls } = core();
-    renderApp("/lookup-providers/q9?tab=settings");
+    renderApp("/lookup-providers/q9?tab=settings&step=connection");
     const form = await screen.findByRole("form", { name: "Edit lookup provider" }, T);
     // The self-test's name, inside the module's settings: the form hands over all of them, the save sends that one.
     const testName = within(form).getAllByLabelText("Name")[1]!;
@@ -672,7 +679,7 @@ describe("live defaults: a lookup provider stores what is set here (#12)", () =>
   it("turns the preset's self test off with its switch, as a setting of its own with Reset (null over the preset's)", async () => {
     const user = userEvent.setup();
     const { calls } = core();
-    renderApp("/lookup-providers/q9?tab=settings");
+    renderApp("/lookup-providers/q9?tab=settings&step=connection");
     const form = await screen.findByRole("form", { name: "Edit lookup provider" }, T);
     const toggle = within(form).getByRole("switch", { name: "Self test" });
     expect(toggle).toBeChecked();
@@ -697,26 +704,27 @@ describe("live defaults: a lookup provider stores what is set here (#12)", () =>
     const chain = await screen.findByRole("list", { name: "Where its settings come from" }, T);
     expect(chain).toHaveTextContent(/Picket's defaults\s*Preset: Quad9 \(quad9\)\s*This provider \(3 overridden\)/);
     expect(within(chain).getByRole("link", { name: "Preset: Quad9 (quad9)" })).toHaveAttribute("href", "/lookup-providers?presets=lookup-dns-quad9");
-    expect(document.querySelector("[data-slot=set-here]")).toHaveTextContent("Overridden: Category, Connection: qtype, Connection: self test.");
     const form = screen.getByRole("form", { name: "Edit lookup provider" });
     // `null` is a value set here: the preset's self-test is off.
     expect(origin(form, "config.self_test")).toHaveTextContent(/Overridden.*cron 0 \* \* \* \*, expect block, name isitblocked\.org, from preset Quad9/);
-    const reset = () => screen.getByRole("button", { name: "Inherit the whole connection" });
-    expect(reset()).toBeEnabled();
+    const reset = () => presetItem(user, /^Inherit the whole connection/);
+    expect(await reset()).toHaveTextContent("Saves at once: the 2 connection settings overridden here go");
+    await user.keyboard("{Escape}");
     // Not under a draft: it saves the provider itself.
     await user.clear(name(form));
     await user.type(name(form), "Draft");
-    expect(reset()).toBeDisabled();
-    expect(screen.getByRole("form", { name: "Edit lookup provider" })).toHaveTextContent("Save or discard your settings changes first: inheriting the whole connection saves this provider too.");
+    const locked = await reset();
+    expect(locked).toHaveAttribute("aria-disabled", "true");
+    expect(locked).toHaveTextContent("Save or discard your settings changes first: this saves the provider too.");
+    await user.keyboard("{Escape}");
     await user.click(screen.getByRole("button", { name: "Discard changes" }));
-    await waitFor(() => expect(reset()).toBeEnabled(), T);
-    await user.click(reset());
+    await user.click(await reset());
     expect(await screen.findByText("The connection follows the preset Quad9 again", undefined, T)).toBeInTheDocument();
     // The connection goes but for its group, which is the provider's own; the category set here stays set here.
     expect(mutations(calls).map((c) => [c.method, c.path, c.body])).toEqual([["PUT", "/lookup-providers/q9", { ...MANAGED, category: "privacy" }]]);
     expect(providers.get("q9")?.config).toEqual({ servers: { group: "quad9" } });
-    await waitFor(() => expect(document.querySelector("[data-slot=set-here]")).toHaveTextContent("Overridden: Category."), T);
-    expect(reset()).toBeDisabled();
+    await waitFor(() => expect(screen.getByRole("list", { name: "Where its settings come from" })).toHaveTextContent("This provider (1 overridden)"), T);
+    expect(await reset()).toHaveTextContent("Nothing in the connection is overridden.");
   });
 
   it("says why a preset it names is not applied", async () => {
@@ -729,7 +737,7 @@ describe("live defaults: a lookup provider stores what is set here (#12)", () =>
   it("asks before saving over intents changed elsewhere, and keeps a setting the other admin reset as reset", async () => {
     const user = userEvent.setup();
     const { calls, providers } = core([], [{ ...STORED, limits: { rps: 10 } }]);
-    const { queryClient } = renderApp("/lookup-providers/q9?tab=settings");
+    const { queryClient } = renderApp("/lookup-providers/q9?tab=settings&step=failure");
     const form = await screen.findByRole("form", { name: "Edit lookup provider" }, T);
     const wait = within(form).getByLabelText(/^Time to wait before answering/);
     await user.clear(wait);
@@ -753,7 +761,7 @@ describe("live defaults: the preset, null and what a save checks (#12, PR review
   it("takes an explicit null set elsewhere as a change: a save from before it asks first", async () => {
     const user = userEvent.setup();
     const { calls, providers } = core([], [{ ...STORED, recheck: { max_per_day: null } }]);
-    renderApp("/lookup-providers/q9?tab=settings");
+    renderApp("/lookup-providers/q9?tab=settings&step=failure");
     const form = await screen.findByRole("form", { name: "Edit lookup provider" }, T);
     const wait = within(form).getByLabelText(/^Time to wait before answering/);
     await user.clear(wait);
@@ -779,14 +787,14 @@ describe("live defaults: the preset, null and what a save checks (#12, PR review
     const form = await screen.findByRole("form", { name: "Edit lookup provider" }, T);
     expect(origin(form, "config.qtype")).toHaveTextContent("Inherited from preset Quad9");
     // Change preset…: another preset is previewed through core first; one core cannot build is not taken.
-    await user.click(screen.getByRole("button", { name: "Change preset…" }));
+    await user.click(await presetItem(user, /^Change preset/));
     const change = within(await screen.findByRole("dialog", { name: "Change preset" }, T));
     await user.click(change.getByRole("radio", { name: "Preset: NextDNS (nextdns)" }));
     expect(await change.findByText(/Core cannot apply it: the module has no preset nextdns/, undefined, T)).toBeInTheDocument();
     expect(change.getByRole("button", { name: "Use this preset" })).toBeDisabled();
     await user.click(change.getByRole("button", { name: "Cancel" }));
     // Remove preset: what stops being inherited, from core's view of the draft without it.
-    await user.click(screen.getByRole("button", { name: "Remove preset" }));
+    await user.click(await presetItem(user, /^Remove preset/));
     const remove = within(await screen.findByRole("dialog", { name: "Remove the preset?" }, T));
     const gone = await remove.findByRole("region", { name: "What stops being inherited" }, T);
     await waitFor(() => expect(gone).toHaveTextContent("Connection: rules: 4 entries → none"), T);
@@ -808,7 +816,7 @@ describe("live defaults: the preset, null and what a save checks (#12, PR review
     renderApp("/lookup-providers/q9?tab=settings");
     const banner = (await screen.findByText("The preset gone is not applied", undefined, T)).closest("[data-slot=attention]") as HTMLElement;
     expect(banner).toHaveTextContent("Choose its parameters again, or another preset, with Change preset…, or remove it.");
-    await user.click(screen.getByRole("button", { name: "Remove preset" }));
+    await user.click(await presetItem(user, /^Remove preset/));
     await user.click(within(await screen.findByRole("dialog", { name: "Remove the preset?" }, T)).getByRole("button", { name: "Remove preset" }));
     await waitFor(() => expect(banner).toHaveTextContent("Removed in the draft: save to run without a preset."), T);
     await user.click(save());
@@ -825,7 +833,7 @@ describe("a dns provider's servers: an upstream group, and only that (#11, #12)"
   it("asks for one upstream group, with no server list and no transport, and saves the group by reference", async () => {
     const user = userEvent.setup();
     const { calls } = core();
-    renderApp("/lookup-providers/q9?tab=settings");
+    renderApp("/lookup-providers/q9?tab=settings&step=connection");
     const form = await screen.findByRole("form", { name: "Edit lookup provider" }, T);
     // One picker: no choice of where the questions go, no list, no transport, no ${secret:…} words.
     expect(within(form).queryByRole("group", { name: "Where the questions go" })).toBeNull();
@@ -854,7 +862,7 @@ describe("a dns provider's servers: an upstream group, and only that (#11, #12)"
 
   it("warns with the plain-DNS words when the group is plain, and the provider says it is unencrypted", async () => {
     core([], [{ ...STORED, config: { servers: { group: "home" } } }]);
-    renderApp("/lookup-providers/q9?tab=settings");
+    renderApp("/lookup-providers/q9?tab=settings&step=connection");
     const form = await screen.findByRole("form", { name: "Edit lookup provider" }, T);
     const warning = (await within(form).findByText("This group is plain DNS", undefined, T)).closest("[data-slot=attention]");
     expect(warning).toHaveTextContent(PLAIN);
@@ -865,7 +873,7 @@ describe("a dns provider's servers: an upstream group, and only that (#11, #12)"
   it("makes a new group from the NextDNS group preset for a provider from the NextDNS preset, asking for the profile (#12)", async () => {
     const user = userEvent.setup();
     const { calls } = core([], [{ ...STORED, preset: { id: "nextdns", params: {} } }]);
-    renderApp("/lookup-providers/q9?tab=settings");
+    renderApp("/lookup-providers/q9?tab=settings&step=connection");
     const form = await screen.findByRole("form", { name: "Edit lookup provider" }, T);
     await user.click(await within(form).findByRole("button", { name: "Upstream group" }, T));
     await user.click(within(await screen.findByRole("dialog", { name: "Choose an upstream group" }, T)).getByRole("button", { name: "New upstream group" }));

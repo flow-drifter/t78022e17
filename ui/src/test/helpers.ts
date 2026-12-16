@@ -21,6 +21,15 @@ export const optionsOf = async (user: { click: (el: Element) => Promise<void> },
 /** A tab of an object page by its name. */
 export const tab = (name: RegExp) => screen.getByRole("tab", { name });
 
+/** The card of a settings page that opens one part of it (patterns/steps.tsx), by its title. */
+export const card = (name: RegExp) => screen.getByRole("link", { name });
+
+/** An item of the Preset menu on an object's "Inherits from" line. */
+export async function presetItem(user: { click: (el: Element) => Promise<void> }, name: RegExp) {
+  await user.click(await screen.findByRole("button", { name: "Preset" }, T));
+  return screen.findByRole("menuitem", { name }, T);
+}
+
 /** The statement of what a change does, beside the save bar (patterns/impact.tsx). */
 export const impact = () => document.querySelector("[data-slot=impact]") as HTMLElement;
 

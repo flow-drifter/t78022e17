@@ -73,7 +73,8 @@ Three page kinds, each with a fixed skeleton (`components/patterns/page.tsx`):
 - **Collection** — title, one-sentence description of the concept (first use explains it), a
   primary "create" action, filters, and a table whose first column is the object and whose other
   columns are *state* (what it is doing) rather than configuration.
-- **Object** — breadcrumb, title with paired badges for its defining facts, a **summary band**
+- **Object** — breadcrumb, one line with the title and paired badges for its defining facts (what
+  the kind is, `about`, opens from a button beside the title: the page is about this one), a **summary band**
   (current state, attention, status chain where the object is delivered to edges), then tabs:
   *Overview* first, the object's own relationships next, then *Settings*, then *History*, with
   diagnostics last under *Advanced*.
@@ -321,11 +322,12 @@ How it looks, the same on every page whose settings inherit, Settings included:
   "Overridden" under the name, and Inherit under the control.
 - **Each section's head says where its values come from**, open or closed: "2 overridden · 3 from
   preset · 1 default".
-- **"Inherits from"** (`InheritsPanel`) shows the chain — Picket's defaults → Preset: Quad9
-  (`quad9`) → this group (2 overridden) — with what is overridden, why a named preset is not applied
-  (`preset_problem`), and **Compare overrides** (`patterns/overrides.tsx`): each override beside what
-  it would inherit, with Inherit for one or all of them, as one change of the draft. Where a kind
-  has presets, also **Change preset…** (the presets with their parameters, previewed through core's
+- **"Inherits from"** (`InheritsPanel`) is one line above the settings: the chain — Picket's
+  defaults → Preset: Quad9 (`quad9`) → this group (2 overridden) — and, while there are overrides,
+  **Compare overrides** (`patterns/overrides.tsx`): each override beside what it would inherit, with
+  Inherit for one or all of them, as one change of the draft. More is said under it only when it has
+  to be: why a named preset is not applied (`preset_problem`), what saving a chosen one does. Where a
+  kind has presets, its **Preset** menu (`PresetMenu`) has **Change preset…** (the presets with their parameters, previewed through core's
   draft endpoint before anything is saved, listing each inherited value that changes and which ones
   are overridden and keep their value) and **Remove preset** (confirming what stops being inherited,
   from core's view of the draft without it, and, for a group, that its members go). Both change the
@@ -558,6 +560,26 @@ file entry starts from the module's `default_feed`; the picker starts on that fe
 the module writes it, else on the first it writes. A format already saved that the module does
 not write stays in the list, marked, and core's refusal of it is shown at the format.
 
+**Steps** (`patterns/steps.tsx`). The settings of a profile, a lookup provider, a feed provider, a
+feed and an edge are laid out by what the object does, not as one long form: a card for each part,
+and the open part's settings beside the cards (below them on a narrow page).
+
+- A card says what its part does now, in a sentence of the values in effect, the draft's included
+  ("Asks q9 before answering, for 150 ms at most"). Under it: how many of its settings are
+  overridden, and whether it holds problems, a warning, unsaved changes or text that is not in the
+  form yet. So nothing in a part that is out of sight goes unseen.
+- Where things happen in an order, the cards are drawn in it, with what happens at the same time
+  grouped, and what they lead to at the end. The order is the code's, named at the head of each
+  `features/<area>/steps.tsx`; a change to the pipeline changes the cards.
+- A card is a link (`?step=`), so Back, a reload and a shared link keep the part open. A profile's
+  two editing tabs show the same cards; one of the other tab's opens it there.
+- Every part stays mounted. `focusField` opens the part a field is in before focusing it: the error
+  summary's links use it, and anything else that leads to a field must.
+- Inside a part no section is collapsed. A page that creates an object has no cards: it shows its
+  sections one after the other, the advanced ones collapsed.
+
+Objects with a handful of settings (an upstream, a group, a forward zone) keep one form.
+
 **The form shell** (`patterns/form-shell.tsx`). `useFormState({ initial, validate, save })` holds
 a form's values, what is unsaved, and its errors by field: the form's own checks after the first
 save attempt, and core's (`ApiError.fieldErrors()`, also for a path inside a list such as
@@ -580,7 +602,7 @@ pathname passes, leaving the page still asks. The rules that keep one draft hone
 tabs:
 
 - a tab that holds unsaved changes or problems says so in its label, and a problem's link in the
-  summary switches to its tab and opens the closed section its field is in before focusing it;
+  summary switches to its tab and opens the part its field is in before focusing it;
 - `FormShell` frames the editing tabs always, and the other tabs only while the form has
   something of its own to show (unsaved changes, a save in progress, a conflict, a failure), so
   a read-only tab never carries a lone Save button, and unsaved changes are never out of sight;

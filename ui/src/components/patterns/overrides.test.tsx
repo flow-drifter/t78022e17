@@ -51,7 +51,7 @@ describe("Compare overrides", () => {
     await user.click(within(dialog).getByRole("button", { name: "Inherit all 2" }));
     // Nothing left to compare: the dialog closes, and the draft waits to be saved.
     await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull(), T);
-    expect(screen.getByRole("button", { name: "Compare overrides (0)" })).toBeDisabled();
+    expect(screen.queryByRole("button", { name: /^Compare overrides/ })).toBeNull();
     expect(screen.getByText("Unsaved changes · 3 back to inherited")).toBeInTheDocument();
     expect(mutations(calls)).toHaveLength(0);
     await user.click(screen.getByRole("button", { name: "Save lookup provider" }));

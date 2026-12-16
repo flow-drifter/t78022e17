@@ -20,7 +20,7 @@ import { formatNumber, formatTime } from "@/lib/format";
 import { CATEGORY, LOOKUP_TIMING, label, term } from "@/lib/terms";
 import { escapeControl } from "@/lib/text";
 import { CHANGES_READ, trialCount, useNewestChanges, useTrialCounts } from "./data";
-import { awaitingFirstBuild, effectiveScope, enforceTrial, trialChoices, trialCoverage, trialStart, type Attachment, type LookupTiming } from "./model";
+import { awaitingFirstBuild, effectiveScope, enforceTrial, profileWarnings, trialChoices, trialStart, type Attachment, type LookupTiming } from "./model";
 import { OrderedIdList, type ListChoice } from "./ordered-list";
 import type { ProfileFormApi } from "./profile-form";
 
@@ -156,16 +156,15 @@ export function ProtectionFields({ api }: { api: ProfileFormApi }) {
   const allowChoices: ListChoice[] = all.filter((b) => b.purpose === "allow").map((b) => ({ value: b.id ?? "" }));
   const trials: ListChoice[] = trialChoices(v, all, providers.data ?? []).map((c) => ({ value: c.bundle.id ?? "", blocked: c.blocked }));
   const attachments = new Map(v.lookup_providers.map((a) => [a.provider, a]));
-  const coverage = v.trial_bundles.length > 0 && v.query_log !== "all" ? trialCoverage(v.query_log).text : null;
-  const anySync = v.lookup_providers.some((a) => a.timing === "before_answer");
-  const blocksNothing = v.block.length === 0 && !anySync;
+  const warn = profileWarnings(v);
   return (
     <>
       <FormSection
         title="Block bundles"
         description="Names and addresses in these bundles are blocked for every device that gets this profile."
+        step="block"
         errors={api.errorsIn("block")}
-        warning={blocksNothing ? "With no block bundle and no lookup asked before answering, this profile blocks nothing." : null}
+        warning={warn.block}
       >
         <Field
           label="Block bundles" labelHidden
@@ -196,8 +195,9 @@ export function ProtectionFields({ api }: { api: ProfileFormApi }) {
       <FormSection
         title="Bundles on trial"
         description="A trial observes: core counts the queries a block bundle would have blocked for this profile, and no reply changes. Enforce it when the result looks right."
+        step="trial"
         errors={api.errorsIn("trial")}
-        warning={coverage}
+        warning={warn.trial}
       >
         <Field
           label="Bundles on trial" labelHidden
@@ -264,7 +264,7 @@ export function ProtectionFields({ api }: { api: ProfileFormApi }) {
         </Field>
       </FormSection>
 
-      <FormSection title="Allow bundles" description="Names in these bundles are answered even when a block bundle lists them." errors={api.errorsIn("allow")}>
+      <FormSection title="Allow bundles" description="Names in these bundles are answered even when a block bundle lists them." step="allow" errors={api.errorsIn("allow")}>
         <Field label="Allow bundles" labelHidden help="Checked before the block bundles. Any of them that matches a name allows it, so their order changes no reply." {...api.field("allow")}>
           {(control) => (
             <OrderedIdList
@@ -288,6 +288,7 @@ export function ProtectionFields({ api }: { api: ProfileFormApi }) {
       <FormSection
         title="Lookup providers"
         description="A lookup provider is asked about a name while the device waits, or afterwards. Asked before answering it can block; asked after answering it can only raise an alert."
+        step="lookups"
         errors={api.errorsIn("lookups")}
       >
         <Field label="Lookup providers" labelHidden help="Asked in this order. Each row says when it is asked, whether that can change a reply, and which names it is asked about." {...api.field("lookup_providers")}>

@@ -107,6 +107,7 @@ export function RuleHandling({ api }: { api: FeedForm }) {
   return (
     <FormSection
       title="Which rules it keeps"
+      step="rules"
       description="A change here makes core read the feed's current file again as a new update. It does not download anything."
       errors={api.errorsIn(paths)}
       inherits={!!api.inheritance}

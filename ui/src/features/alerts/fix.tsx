@@ -34,11 +34,11 @@ const feedProvider = (a: Alert, label: string, search?: Place["search"]): Place 
   a.feed_provider ? { label, to: "/feed-providers/$providerId", params: { providerId: a.feed_provider }, search } : null;
 const bundleOf = (id: string | null, label: string, tab?: string): Place | null => (id ? { label, to: "/bundles/$bundleId", params: { bundleId: id }, search: { tab } } : null);
 const bundle = (a: Alert, label: string, tab?: string) => bundleOf(a.bundle ?? null, label, tab);
-const edge = (a: Alert, label: string, tab?: string): Place | null => (a.edge ? { label, to: "/edges/$edgeId", params: { edgeId: a.edge }, search: { tab } } : null);
+const edge = (a: Alert, label: string, tab?: string, step?: string): Place | null => (a.edge ? { label, to: "/edges/$edgeId", params: { edgeId: a.edge }, search: { tab, step } } : null);
 const edgeLog = (a: Alert): Place => ({ label: "Read its log", to: "/system/diagnostics", search: { edge: a.edge ?? undefined } });
-const lookupProvider = (d: Details, label: string, tab?: string): Place | null => {
+const lookupProvider = (d: Details, label: string, tab?: string, step?: string): Place | null => {
   const id = text(d.provider);
-  return id ? { label, to: "/lookup-providers/$providerId", params: { providerId: id }, search: { tab } } : null;
+  return id ? { label, to: "/lookup-providers/$providerId", params: { providerId: id }, search: { tab, step } } : null;
 };
 const listener = (id: string | null): Place => (id ? { label: "Open the listener", to: "/listeners/$listenerId", params: { listenerId: id } } : { label: "Open listeners", to: "/listeners" });
 const group = (id: string | null): Place => (id ? { label: "Open the upstream group", to: "/upstream-groups/$groupId", params: { groupId: id } } : { label: "Open upstreams", to: "/upstreams" });
@@ -60,7 +60,7 @@ const device = (d: Details, id: string | null): Place | null => {
 /** A profile's settings say which of its blocks raise an alert. */
 const alertRules = (d: Details): Place | null => {
   const id = text(d.profile);
-  return id ? { label: "Change what raises an alert", to: "/profiles/$profileId", params: { profileId: id }, search: { tab: "settings" } } : null;
+  return id ? { label: "Change what raises an alert", to: "/profiles/$profileId", params: { profileId: id }, search: { tab: "settings", step: "alerts" } } : null;
 };
 
 const findings = (a: Alert): Fix => ({
@@ -68,10 +68,10 @@ const findings = (a: Alert): Fix => ({
   places: [bundle(a, "Review the findings", "findings"), feed(a, "Open the feed")],
 });
 const trafficRefusal = (a: Alert): Fix => ({ how: "Check what the edge reports about its UniFi setup, and correct it there or in UniFi.", places: [edge(a, "Open its UniFi tab", "unifi"), networks(a)] });
-const firewall = (a: Alert): Fix => ({ how: "Check the edge's firewall settings, and what it reports about its firewall.", places: [edge(a, "Open the edge"), edge(a, "Open its settings", "settings")] });
+const firewall = (a: Alert): Fix => ({ how: "Check the edge's firewall settings, and what it reports about its firewall.", places: [edge(a, "Open the edge"), edge(a, "Open its settings", "settings", "firewall")] });
 const helper = (a: Alert): Fix => ({ how: "Check on the edge's device that Picket's helper is installed, running and enabled.", places: [edge(a, "Open the edge"), edgeLog(a)] });
 const disk = (a: Alert): Fix => ({ how: "Check the disk on the edge's device: that it is attached, has room, and that Picket may write to it.", places: [edge(a, "Open its disk figures", "traffic"), edgeLog(a)] });
-const memory = (a: Alert): Fix => ({ how: "Give Picket's data a smaller memory budget on this edge, or have its profiles use fewer or smaller bundles.", places: [edge(a, "Change its memory budget", "settings"), { label: "Open bundles", to: "/bundles" }] });
+const memory = (a: Alert): Fix => ({ how: "Give Picket's data a smaller memory budget on this edge, or have its profiles use fewer or smaller bundles.", places: [edge(a, "Change its memory budget", "settings", "memory"), { label: "Open bundles", to: "/bundles" }] });
 const listenerFix = (a: Alert, d: Details): Fix => text(d.key) === "dns" ? ({ how: "Find what else on the gateway uses the port, or set another port for DNS on every edge.", places: [settings("Change the DNS port", "web"), edge(a, "Open the edge")] }) : ({ how: "Check the listener's address and port, and that nothing else on the edge's device uses them.", places: [listener(text(d.listener) ?? text(d.key)), edge(a, "Open the edge")] });
 const externalHealth = (a: Alert): Fix => ({ how: "Look at the check on the edge's device. What it reported is below, as core recorded it.", places: [edge(a, "Open the edge"), edgeLog(a)] });
 const controller = (a: Alert): Fix => ({ how: "Check the controller's address and certificate, and that its API key is an admin's: one that can only read is refused.", places: [edge(a, "Open its controller settings", "unifi")] });
@@ -90,25 +90,25 @@ const FIX: Record<string, (a: Alert, d: Details, deviceId: string | null) => Fix
         d.status === "rejected"
           ? "A rejected update cannot be accepted. Change the gate that rejected it, or wait for the next download."
           : "Accept the update if the change is right, or discard it to keep what the feed has.",
-      places: [feed(a, "Review the update", { tab: "updates", update: run === null ? undefined : String(run) }), feed(a, "Change the update gates", { tab: "settings" }, "update-gates")],
+      places: [feed(a, "Review the update", { tab: "updates", update: run === null ? undefined : String(run) }), feed(a, "Change the update gates", { tab: "settings", step: "gates" }, "update-gates")],
     };
   },
-  feed_down: (a) => ({ how: "Check that the feed's address is still right and can be reached from core.", places: [feed(a, "Open its checks", { tab: "advanced" }), feedProvider(a, "Open its provider's settings", { tab: "settings" })] }),
+  feed_down: (a) => ({ how: "Check that the feed's address is still right and can be reached from core.", places: [feed(a, "Open its checks", { tab: "advanced" }), feedProvider(a, "Open its provider's settings", { tab: "settings", step: "source" })] }),
   feed_stale: (a) => ({ how: "Check whether its source is still maintained. Replace or turn off a feed that is not; raise the limit for one that rarely changes.", places: [feed(a, "Open the feed"), settings("Change when a feed counts as stale", "alerts")] }),
-  feed_provider_down: (a) => ({ how: "Check the provider's address and sign-in, and that core can reach it.", places: [feedProvider(a, "Open its settings", { tab: "settings" }), feedProvider(a, "See its checks", { tab: "activity" })] }),
-  feed_provider_listing_incomplete: (a) => ({ how: "Check the provider's address and sign-in, and narrow which files it selects if it lists very many.", places: [feedProvider(a, "Open its settings", { tab: "settings" }), feedProvider(a, "See its checks", { tab: "activity" })] }),
+  feed_provider_down: (a) => ({ how: "Check the provider's address and sign-in, and that core can reach it.", places: [feedProvider(a, "Open its settings", { tab: "settings", step: "source" }), feedProvider(a, "See its checks", { tab: "activity" })] }),
+  feed_provider_listing_incomplete: (a) => ({ how: "Check the provider's address and sign-in, and narrow which files it selects if it lists very many.", places: [feedProvider(a, "Open its settings", { tab: "settings", step: "source" }), feedProvider(a, "See its checks", { tab: "activity" })] }),
   sqs_queue_down: () => ({ how: "Check the queue's address, region and credentials.", places: [{ label: "Open SQS queues", to: "/sqs-queues" }, { label: "Open secrets", to: "/secrets" }] }),
   feed_added: (a) =>
     a.feed
       ? { how: "Put the feed in a bundle to use it, or turn it off.", places: [feedProvider(a, "Review new feeds", { tab: "files", show: "review" }), feed(a, "Open the feed")] }
-      : { how: "Delete feeds of the provider you don't need, or select fewer files.", places: [feedProvider(a, "See the files", { tab: "files", show: "review" }), feedProvider(a, "Change which files it selects", { tab: "settings" })] },
-  feed_limit_reached: (a) => ({ how: "Delete feeds of the provider you don't need, or select fewer files.", places: [feedProvider(a, "See the files", { tab: "files", show: "review" }), feedProvider(a, "Change which files it selects", { tab: "settings" })] }),
-  feed_rules_dropped: (a) => ({ how: "Change the feed's rule handling if the dropped rules should take effect.", places: [feed(a, "Change its rule handling", { tab: "settings" }), feed(a, "See what was dropped", { tab: "updates" })] }),
-  feed_redirect_added: (a) => ({ how: "Check the new redirects. Change the feed's rule handling to leave them out.", places: [feed(a, "See its entries", { tab: "entries" }), feed(a, "Change its rule handling", { tab: "settings" })] }),
+      : { how: "Delete feeds of the provider you don't need, or select fewer files.", places: [feedProvider(a, "See the files", { tab: "files", show: "review" }), feedProvider(a, "Change which files it selects", { tab: "settings", step: "files" })] },
+  feed_limit_reached: (a) => ({ how: "Delete feeds of the provider you don't need, or select fewer files.", places: [feedProvider(a, "See the files", { tab: "files", show: "review" }), feedProvider(a, "Change which files it selects", { tab: "settings", step: "files" })] }),
+  feed_rules_dropped: (a) => ({ how: "Change the feed's rule handling if the dropped rules should take effect.", places: [feed(a, "Change its rule handling", { tab: "settings", step: "rules" }), feed(a, "See what was dropped", { tab: "updates" })] }),
+  feed_redirect_added: (a) => ({ how: "Check the new redirects. Change the feed's rule handling to leave them out.", places: [feed(a, "See its entries", { tab: "entries" }), feed(a, "Change its rule handling", { tab: "settings", step: "rules" })] }),
   feed_rebuilt: (a) => ({ how: "Check that the feed has the entries you expect, and check core's disk: something damaged the stored files.", places: [feed(a, "See the rebuild", { tab: "updates" }), STATUS] }),
 
   bundle_build_failed: (a) => ({ how: "Correct what the build's error names: one of its feeds, its settings, or room on core's disk.", places: [bundle(a, "Open the bundle"), bundle(a, "Open its builds", "advanced")] }),
-  bundle_over_budget: (a) => ({ how: "Make the bundle smaller, or give the edge a larger memory budget.", places: [bundle(a, "Change the bundle's size", "settings"), edge(a, "Change the edge's memory budget", "settings")] }),
+  bundle_over_budget: (a) => ({ how: "Make the bundle smaller, or give the edge a larger memory budget.", places: [bundle(a, "Change the bundle's size", "settings"), edge(a, "Change the edge's memory budget", "settings", "memory")] }),
   bundle_cold_share: (a) => ({ how: "Let more of the bundle be held in memory, if the edges have room.", places: [bundle(a, "Change how it is held", "settings")] }),
   broad_block: findings,
   broad_allow: findings,
@@ -122,8 +122,8 @@ const FIX: Record<string, (a: Alert, d: Details, deviceId: string | null) => Fix
   dnssec_unavailable: (_, d) => ({ how: "Check that core can reach the upstream group the audit asks.", places: [group(text(d.group)), settings("Change the audit's settings", "dnssec")] }),
   upstream_disagrees: () => ({ how: "Check whether the upstream that answered changes answers. Use another one if it does.", places: [{ label: "Open upstreams", to: "/upstreams" }, settings("Change the cross-check", "dnssec")] }),
   upstream_invalid_spike: () => ({ how: "Check the upstreams this edge asks, and use others if they keep failing.", places: [{ label: "Open upstreams", to: "/upstreams" }] }),
-  lookup_provider_down: (_, d) => ({ how: "Check the provider's address, sign-in and limits.", places: [lookupProvider(d, "Open its settings", "settings"), lookupProvider(d, "See its state")] }),
-  lookup_self_test_failed: (_, d) => ({ how: "Check the provider's settings, then run its self-test again.", places: [lookupProvider(d, "Run the self-test"), lookupProvider(d, "Open its settings", "settings")] }),
+  lookup_provider_down: (_, d) => ({ how: "Check the provider's address, sign-in and limits.", places: [lookupProvider(d, "Open its settings", "settings", "connection"), lookupProvider(d, "See its state")] }),
+  lookup_self_test_failed: (_, d) => ({ how: "Check the provider's settings, then run its self-test again.", places: [lookupProvider(d, "Run the self-test"), lookupProvider(d, "Open its settings", "settings", "connection")] }),
 
   edge_offline: (a) => ({ how: "Check that the edge's device is on, that Picket runs on it, and that it can reach core.", places: [edge(a, "Open the edge")] }),
   edge_upstream_down: (a, d) => ({ how: "Check the group's upstreams, and that the edge can reach them.", places: [group(text(d.key)), edge(a, "Open the edge")] }),
@@ -139,10 +139,10 @@ const FIX: Record<string, (a: Alert, d: Details, deviceId: string | null) => Fix
   edge_fw_catch_all: trafficRefusal,
   edge_listener_failed: listenerFix,
   edge_listener_rejected: listenerFix,
-  edge_spool_evicting: (a) => ({ how: "Check the edge's connection to core, or let it hold more records.", places: [edge(a, "Change its log delivery", "settings"), edge(a, "See what waits", "traffic")] }),
+  edge_spool_evicting: (a) => ({ how: "Check the edge's connection to core, or let it hold more records.", places: [edge(a, "Change its log delivery", "settings", "logging"), edge(a, "See what waits", "traffic")] }),
   edge_crash_loop: (a) => ({ how: "Read the edge's log for why it stops.", places: [edgeLog(a), edge(a, "Open the edge")] }),
   edge_panic: (a) => ({ how: "This is a fault in Picket. Keep the edge's log for a report, then resolve the alert.", places: [edgeLog(a), edge(a, "Open the edge")] }),
-  edge_key_mismatch: (a) => ({ how: "If you reinstalled the edge's device, replace its key. Otherwise find the machine that claims its name: its address is below, as core recorded it.", places: [edge(a, "Replace the edge's key", "settings")] }),
+  edge_key_mismatch: (a) => ({ how: "If you reinstalled the edge's device, replace its key. Otherwise find the machine that claims its name: its address is below, as core recorded it.", places: [edge(a, "Replace the edge's key", "settings", "key")] }),
   edge_redirect_missing: (a) => ({ how: "Check the networks' DNS redirection, and the port-53 rules in UniFi.", places: [networks(a)] }),
   edge_helper_disabled: helper,
   edge_helper_unreachable: helper,

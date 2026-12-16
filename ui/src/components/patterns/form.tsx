@@ -2,6 +2,7 @@ import * as React from "react";
 import { ChevronDownIcon, TriangleAlertIcon } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { FieldRows } from "./field";
+import { Step, useInStep } from "./steps";
 
 /**
  * Whether a control applies to the object in front of the user (DESIGN §6.8; #123). A control
@@ -24,27 +25,7 @@ export interface SectionNote {
   value: string;
 }
 
-/**
- * A section of a form (DESIGN §6.3, §6.8). "Basics" sections are always open. An advanced
- * section is collapsed until opened, and while collapsed it lists the settings inside it that
- * differ from the default and flags errors and warnings inside it, so it explains behaviour
- * without being opened. A section with an error opens by itself. Open state is the caller's
- * when given (`open`/`onOpenChange`), so it survives a data refresh.
- */
-export function FormSection({
-  title,
-  description,
-  advanced,
-  notes = [],
-  inherits,
-  tally,
-  errors = 0,
-  warning,
-  open: openProp,
-  onOpenChange,
-  children,
-  className,
-}: {
+interface SectionProps {
   title: string;
   description?: React.ReactNode;
   advanced?: boolean;
@@ -67,8 +48,43 @@ export function FormSection({
   onOpenChange?: (open: boolean) => void;
   children: React.ReactNode;
   className?: string;
-}) {
+}
+
+/**
+ * A section of a form (DESIGN §6.3, §6.8). "Basics" sections are always open. An advanced
+ * section is collapsed until opened, and while collapsed it lists the settings inside it that
+ * differ from the default and flags errors and warnings inside it, so it explains behaviour
+ * without being opened. A section with an error opens by itself. Open state is the caller's
+ * when given (`open`/`onOpenChange`), so it survives a data refresh.
+ */
+export function FormSection({ step, ...section }: SectionProps & { /** The part of the page the section is (`patterns/steps.tsx`): out of sight while another is open. */ step?: string }) {
+  return step === undefined ? (
+    <Section {...section} />
+  ) : (
+    <Step id={step}>
+      <Section {...section} />
+    </Step>
+  );
+}
+
+function Section({
+  title,
+  description,
+  advanced: collapses,
+  notes = [],
+  inherits,
+  tally,
+  errors = 0,
+  warning,
+  open: openProp,
+  onOpenChange,
+  children,
+  className,
+}: SectionProps) {
   const [own, setOwn] = React.useState(false);
+  // The part a reader chose is shown whole: nothing in it waits to be opened.
+  const inStep = useInStep();
+  const advanced = collapses && !inStep;
   const open = !advanced || errors > 0 || (openProp ?? own);
   const setOpen = onOpenChange ?? setOwn;
   const id = React.useId();

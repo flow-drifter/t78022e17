@@ -50,7 +50,7 @@ async function openRename(user: ReturnType<typeof userEvent.setup>) {
 }
 
 describe("renaming a feed from its detail page (issue 96)", () => {
-  it("opens Settings with Name focused and selected, above the rule policy, with what a rename keeps", async () => {
+  it("opens Settings with Name focused and selected, with what a rename keeps", async () => {
     const user = userEvent.setup();
     feedCore(MANUAL);
     renderApp("/feeds/manual-block");
@@ -58,9 +58,6 @@ describe("renaming a feed from its detail page (issue 96)", () => {
     expect(screen.getByRole("tab", { name: "Settings" })).toHaveAttribute("aria-selected", "true");
     expect(name.value).toBe("Manual block");
     expect([name.selectionStart, name.selectionEnd]).toEqual([0, "Manual block".length]);
-    // Name comes before the rule policy switches.
-    const policy = screen.getByRole("heading", { name: "Which rules it keeps" });
-    expect(name.compareDocumentPosition(policy) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
     expect(screen.getByText("Changing the name keeps the feed's id, its source and the bundles it is in.")).toBeInTheDocument();
   });
 

@@ -10,7 +10,7 @@ import { page } from "@/test/helpers";
 import { profileIntentView } from "@/test/local-core";
 import { renderApp } from "@/test/render";
 import { clearFollows } from "@/features/rollout/follow";
-import { DEFAULT, KIDS, T, VALIDATOR, core, impact, puts, tab } from "./testing";
+import { DEFAULT, KIDS, T, VALIDATOR, card, core, impact, puts, tab } from "./testing";
 
 // A followed change is kept across pages: not across tests.
 afterEach(() => clearFollows());
@@ -290,18 +290,20 @@ describe("a profile's page: one draft across its tabs", () => {
     expect(await screen.findByText("This profile blocks nothing", undefined, T)).toBeInTheDocument();
     expect(await screen.findByText("No assignments use this profile", undefined, T)).toBeInTheDocument();
     expect(screen.getByRole("link", { name: "Assign it in Networks" })).toHaveAttribute("href", "/networks");
-    expect(screen.getAllByRole("link", { name: "Open Protection" })[0]).toHaveAttribute("href", "/profiles/spare?tab=protection");
+    expect(screen.getAllByRole("link", { name: "Open Protection" })[0]).toHaveAttribute("href", "/profiles/spare?tab=protection&step=block");
   });
 
   it("keeps a draft when the tab changes, marks the tab, and says what saving does on every tab", async () => {
     const user = userEvent.setup();
     const { calls } = core();
-    renderApp("/profiles/kids?tab=protection");
+    renderApp("/profiles/kids?tab=protection&step=trial");
     await user.click(await screen.findByRole("button", { name: "Enforce block-new" }, T));
+    expect(screen.getByRole("group", { name: "Bundles on trial" })).toHaveTextContent("No bundle is on trial.");
+    expect(card(/^Block bundles/)).toHaveTextContent("Unsaved");
+    await user.click(card(/^Block bundles/));
     // Staged, not saved: the row says what Save will do, and nothing was written.
     const blocks = screen.getByRole("group", { name: "Block bundles" });
     expect(within(blocks).getByRole("link", { name: "block-new" }).closest("li")).toHaveTextContent("Will block after Save (enforced from its trial)");
-    expect(screen.getByRole("group", { name: "Bundles on trial" })).toHaveTextContent("No bundle is on trial.");
     expect(puts(calls)).toHaveLength(0);
     expect(impact()).toHaveTextContent("block-new: from trial to enforcing. Names it matches are blocked for every device that gets this profile.");
     await waitFor(() => expect(impact()).toHaveTextContent("No logged query got it in the last 24 hours."), T);

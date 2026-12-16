@@ -5,14 +5,14 @@
 // providers use them.
 import * as React from "react";
 import { useQuery } from "@tanstack/react-query";
-import { ArrowRightIcon } from "lucide-react";
+import { ArrowRightIcon, ChevronDownIcon, PencilIcon, XIcon } from "lucide-react";
 import { Field } from "@/components/patterns/field";
 import { IdSelect } from "@/components/patterns/select";
 import { CompareOverrides, overriddenOf, type Overridden } from "@/components/patterns/overrides";
-import { Panel } from "@/components/patterns/page";
 import { SchemaForm } from "@/components/schema-form/schema-form";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
+import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
 import { Input } from "@/components/ui/input";
 import { errorMessage } from "@/api/errors";
 import type { ResolvedLayer, ResolvedView } from "@/api/types";
@@ -60,7 +60,7 @@ function layerChip(l: ResolvedLayer, own: string, set: number, preset: (l: Resol
 export function InheritsChain({ chain, own, set, preset }: { chain: ResolvedLayer[]; own: string; set: number; preset?: (l: ResolvedLayer) => React.ReactNode }) {
   const chip = preset ?? ((l: ResolvedLayer) => <PresetName title={l.title || l.id || ""} id={l.id} />);
   return (
-    <ol aria-label="Where its settings come from" className="flex flex-wrap items-center gap-x-1.5 gap-y-1 text-body" data-slot="chain">
+    <ol aria-label="Where its settings come from" className="flex flex-wrap items-center gap-x-1.5 gap-y-1 text-small" data-slot="chain">
       {chain.map((l, i) => (
         <li key={`${l.layer}-${i}`} className="flex items-center gap-1.5">
           {i > 0 && <ArrowRightIcon className="size-3.5 text-muted-foreground" aria-label="then" />}
@@ -72,8 +72,9 @@ export function InheritsChain({ chain, own, set, preset }: { chain: ResolvedLaye
 }
 
 /**
- * "Inherits from" (#12): the chain, what is set here, why a named preset is not applied, and the
- * page's actions on the preset (Change preset…, Remove preset) as `children`.
+ * "Inherits from" (#12), in one line above the settings: the chain, and at its end Compare overrides
+ * while there are any and the page's preset actions (`actions`, a `PresetMenu`). `children` is what
+ * has to be said under it now: why a named preset is not applied, what a chosen one does on save.
  */
 export function InheritsPanel({
   view,
@@ -82,7 +83,7 @@ export function InheritsPanel({
   items,
   onInherit,
   preset,
-  problem,
+  actions,
   children,
 }: {
   /** The view the chain is read from: the saved object's, or the draft's while it names another preset. */
@@ -96,27 +97,68 @@ export function InheritsPanel({
   /** Takes these overrides out of the draft, in one change. */
   onInherit: (keys: string[]) => void;
   preset?: (l: ResolvedLayer) => React.ReactNode;
-  /** Why the preset it names is not applied. */
-  problem?: React.ReactNode;
+  actions?: React.ReactNode;
   children?: React.ReactNode;
 }) {
+  const heading = React.useId();
   return (
-    <Panel
-      title="Inherits from"
-      description={`A later layer wins where it sets a value. What this ${what} inherits follows Picket's releases with no save here; what it overrides stays as it is.`}
-    >
-      <div className="space-y-2">
+    <section aria-labelledby={heading} data-slot="inherits" className="min-w-0 space-y-2 rounded-lg border bg-card px-3 py-2">
+      <div className="flex min-h-8 flex-wrap items-center gap-x-3 gap-y-1.5">
+        <h2 id={heading} className="text-small font-semibold">
+          Inherits from
+        </h2>
         <InheritsChain chain={view.chain} own={own} set={items.length} preset={preset} />
-        <p className="text-small text-muted-foreground" data-slot="set-here">
-          {items.length === 0 ? "Nothing is overridden: every setting is inherited." : `Overridden: ${items.map((i) => i.label).join(", ")}.`}
-        </p>
-        {problem}
-        <div className="flex flex-wrap items-center gap-2 pt-1">
+        <div className="ml-auto flex flex-wrap items-center gap-2">
           <CompareOverrides what={what} items={items} onInherit={onInherit} />
-          {children}
+          {actions}
         </div>
       </div>
-    </Panel>
+      {children}
+    </section>
+  );
+}
+
+/**
+ * The preset actions of "Inherits from": one menu while the object names a preset, else the way to
+ * name one. `children` are further items of the menu.
+ */
+export function PresetMenu({ named, onChange, onRemove, removeBlocked, children }: { named: boolean; onChange?: () => void; onRemove: () => void; /** Why it cannot be removed now. */ removeBlocked?: string | null; children?: React.ReactNode }) {
+  if (!named) {
+    return onChange ? (
+      <Button type="button" variant="outline" size="sm" onClick={onChange}>
+        Inherit from a preset…
+      </Button>
+    ) : null;
+  }
+  return (
+    <DropdownMenu modal={false}>
+      <DropdownMenuTrigger asChild>
+        <Button type="button" variant="outline" size="sm">
+          Preset <ChevronDownIcon />
+        </Button>
+      </DropdownMenuTrigger>
+      <DropdownMenuContent align="end" className="max-w-sm">
+        {onChange && (
+          <DropdownMenuItem onSelect={onChange}>
+            <PencilIcon /> Change preset…
+          </DropdownMenuItem>
+        )}
+        <DropdownMenuItem disabled={!!removeBlocked} onSelect={onRemove}>
+          <XIcon /> <MenuText note={removeBlocked}>Remove preset…</MenuText>
+        </DropdownMenuItem>
+        {children}
+      </DropdownMenuContent>
+    </DropdownMenu>
+  );
+}
+
+/** A menu item's words, with what it does or why it is off under them. */
+export function MenuText({ note, children }: { note?: React.ReactNode; children: React.ReactNode }) {
+  return (
+    <span>
+      {children}
+      {note && <span className="block text-caption text-muted-foreground">{note}</span>}
+    </span>
   );
 }
 

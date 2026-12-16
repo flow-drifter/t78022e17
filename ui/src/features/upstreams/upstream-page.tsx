@@ -4,7 +4,7 @@
 // set here. A group's member (`owner`) is built from the group's preset: read-only here.
 import * as React from "react";
 import { Link, useNavigate, useParams, useSearch } from "@tanstack/react-router";
-import { InfoIcon, PencilIcon, XIcon } from "lucide-react";
+import { InfoIcon } from "lucide-react";
 import { usePageDraftGuard } from "@/components/patterns/drafts";
 import { Field } from "@/components/patterns/field";
 import { FormSection, When } from "@/components/patterns/form";
@@ -17,7 +17,6 @@ import { overrideChanges, type Overridden } from "@/components/patterns/override
 import { InheritAction, ProvenanceTag, SettingField, liveState } from "@/components/patterns/setting-field";
 import { ErrorState, QueryView } from "@/components/patterns/states";
 import { Mono, SafeText } from "@/components/patterns/text";
-import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { StaleEntity } from "@/api/errors";
 import { useDeleteEntity, useEntities, useEntity, useSaveEntity } from "@/api/queries";
@@ -26,7 +25,7 @@ import { UPSTREAM_PROTOCOL, label, options } from "@/lib/terms";
 import { endFollow, followEffects, type Follow } from "@/features/rollout/follow";
 import { ConfigRollout, followConfigChange, useEdgeStatuses } from "@/features/rollout/rollout";
 import { UPSTREAM_LAYERS, isPlain, mergeIntents, presetRefOf, sameJson, storedIntent, type PresetRef } from "@/features/lists/inherit";
-import { ChangePresetDialog, InheritsPanel, PresetParams, RemovePresetDialog, liveFields, paramsProblem, presetOfView, type PresetField, type PresetInfo } from "@/features/lists/live";
+import { ChangePresetDialog, InheritsPanel, PresetMenu, PresetParams, RemovePresetDialog, liveFields, paramsProblem, presetOfView, type PresetField, type PresetInfo } from "@/features/lists/live";
 import { isIpAddress, isUnspecified, joinBind, parsePort } from "@/features/network/addresses";
 import { Choice } from "@/features/network/choice";
 import { IdField, idProblem, useNameAndId } from "@/features/network/id-field";
@@ -285,14 +284,7 @@ function PresetActions({ presets, v, view, source, set, isSet }: { presets: Pres
   const current = presetOfView(source);
   return (
     <>
-      <Button type="button" variant="outline" size="sm" onClick={() => setOpen("change")}>
-        <PencilIcon /> {v.preset ? "Change preset…" : "Inherit from a preset…"}
-      </Button>
-      {v.preset && (
-        <Button type="button" variant="outline" size="sm" onClick={() => setOpen("remove")}>
-          <XIcon /> Remove preset
-        </Button>
-      )}
+      <PresetMenu named={!!v.preset} onChange={() => setOpen("change")} onRemove={() => setOpen("remove")} />
       {open === "change" && (
         <ChangePresetDialog
           heading={v.preset ? "Change preset" : "Inherit from a preset"}
@@ -402,15 +394,13 @@ function UpstreamInherits({ v, view, source, presets, items, onInherit, isSet, s
       items={items}
       onInherit={onInherit}
       preset={presetLayerLink("upstream")}
-      problem={
-        problem ? (
-          <p role="alert" className="text-small text-critical-foreground">
-            Core cannot apply the preset {v.preset?.id}: {problem}. Change its parameters or remove it.
-          </p>
-        ) : null
-      }
+      actions={presets && <PresetActions presets={presets} v={v} view={view} source={source} set={setPreset} isSet={isSet} />}
     >
-      {presets && <PresetActions presets={presets} v={v} view={view} source={source} set={setPreset} isSet={isSet} />}
+      {problem && (
+        <p role="alert" className="text-small text-critical-foreground">
+          Core cannot apply the preset {v.preset?.id}: {problem}. Change its parameters or remove it.
+        </p>
+      )}
       {!sameJson(v.preset, presetRefOf(view.stored)) && (
         <span className="text-small text-muted-foreground" data-slot="preset-note">
           {v.preset ? "Saving makes it inherit from this preset: every field not overridden follows it." : "Saving removes the preset: where nothing is overridden, Picket's defaults apply."}
@@ -727,7 +717,7 @@ export function UpstreamPage() {
             </PairBadges>
           )
         }
-        description="One resolver the edges ask, reached by IP address. Queries go to it through the upstream groups that list it."
+        about="One resolver the edges ask, reached by IP address. Queries go to it through the upstream groups that list it."
       />
       <ConfigRollout followKey={upstreamFollowKey(upstreamId)} title="This upstream's way to the edges" />
       <Panel title="Upstream groups that list it">

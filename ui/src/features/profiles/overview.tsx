@@ -17,8 +17,8 @@ import { useReach } from "./data";
 import { reachLine } from "./impact";
 import { FIELDS, fieldOf, profileEndpoints, valuesOf } from "./model";
 
-const tabLink = (profileId: string, tab: "protection" | "settings") => (children: React.ReactNode, className: string) => (
-  <Link to="/profiles/$profileId" params={{ profileId }} search={{ tab }} className={className}>
+const tabLink = (profileId: string, tab: "protection" | "settings", step: string) => (children: React.ReactNode, className: string) => (
+  <Link to="/profiles/$profileId" params={{ profileId }} search={{ tab, step }} className={className}>
     {children}
   </Link>
 );
@@ -43,7 +43,7 @@ function Attention({ profile }: { profile: ProfileDef }) {
               tone: i.severity === "error" ? "critical" : "attention",
               title: field ? `${FIELDS[field].label}: ${i.message}` : i.message,
               effect: i.severity === "error" ? "Core found this in the saved configuration. Until it is fixed, a change that leaves it in place can be refused." : "Core warns about this. The profile works, but may not do what is meant.",
-              action: field ? { label: `Open ${FIELDS[field].tab === "protection" ? "Protection" : "Settings"}`, link: tabLink(id, FIELDS[field].tab) } : undefined,
+              action: field ? { label: `Open ${FIELDS[field].tab === "protection" ? "Protection" : "Settings"}`, link: tabLink(id, FIELDS[field].tab, FIELDS[field].section) } : undefined,
             }}
           />
         );
@@ -55,7 +55,7 @@ function Attention({ profile }: { profile: ProfileDef }) {
             tone: "attention",
             title: "This profile blocks nothing",
             effect: "It has no block bundle and no lookup asked before answering, so every name its devices ask for is answered.",
-            action: { label: "Open Protection", link: tabLink(id, "protection") },
+            action: { label: "Open Protection", link: tabLink(id, "protection", "block") },
           }}
         />
       )}

@@ -262,7 +262,7 @@ export function GateExplanation({
   const reason = run.error ? escapeControl(run.error) : null;
   const wait = feed?.update_gates?.confirm_after ? formatSeconds(parseDuration(feed.update_gates.confirm_after)) : null;
   const gates = feed?.id ? (
-    <Link to="/feeds/$feedId" params={{ feedId: feed.id }} search={{ tab: "settings" }} hash="update-gates" className="font-medium underline underline-offset-2">
+    <Link to="/feeds/$feedId" params={{ feedId: feed.id }} search={{ tab: "settings", step: "gates" }} hash="update-gates" className="font-medium underline underline-offset-2">
       Change the update gates
     </Link>
   ) : null;
