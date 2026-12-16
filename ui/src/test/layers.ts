@@ -91,7 +91,10 @@ export function presetLayerOf(view: { inherited: Rec; provenance: Record<string,
     const keys = keysOf(path);
     const last = keys.pop() ?? "";
     let in_ = layer;
-    for (const k of keys) in_ = (in_[k] ??= {}) as Rec;
+    for (const k of keys) {
+      in_[k] ??= {};
+      in_ = in_[k] as Rec;
+    }
     in_[last] = at(view.inherited, path);
   }
   return layer;

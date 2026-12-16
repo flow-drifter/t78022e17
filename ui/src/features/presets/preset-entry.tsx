@@ -16,7 +16,7 @@ export const Target = React.createContext<string | undefined>(undefined);
  * One preset's entry, at its anchor: its name, what it is, what uses it, `action` (Use, Install) and,
  * behind Details, `details`. They are drawn once opened: what a preset sets is asked of core.
  */
-export function PresetEntry({ kind, id, title, module, description, badges, usedBy, action, details, children }: { kind: PresetKind; id: string; title: string; module?: string; description: React.ReactNode; badges?: React.ReactNode; usedBy: React.ReactNode; action: React.ReactNode; details: () => React.ReactNode; children?: React.ReactNode }) {
+export function PresetEntry({ kind, id, title, module, description, badges, usedBy, action, details, children }: { kind: PresetKind; id: string; title: string; module?: string; description: React.ReactNode; badges?: React.ReactNode; usedBy: React.ReactNode; action: React.ReactNode; details: React.ReactNode; children?: React.ReactNode }) {
   const anchor = presetAnchor(kind, id, module);
   const wanted = React.useContext(Target) === anchor;
   const [open, setOpen] = React.useState(wanted);
@@ -49,7 +49,7 @@ export function PresetEntry({ kind, id, title, module, description, badges, used
       <button type="button" aria-expanded={open} aria-controls={panel} aria-label={`Details of the preset ${title}`} onClick={() => setOpen(!open)} className="inline-flex items-center gap-1 rounded-sm text-small underline-offset-2 hover:underline">
         <ChevronDownIcon className={cn("size-3.5 transition-transform", open && "rotate-180")} aria-hidden /> Details
       </button>
-      {open && <div id={panel}>{details()}</div>}
+      {open && <div id={panel}>{details}</div>}
     </li>
   );
 }

@@ -220,7 +220,7 @@ export function NewFeedProviderPage() {
           </Link>
         ))}
       </nav>
-      {start === "preset" ? (
+      {start === "preset" && (
         <Panel title="Presets" description="A preset sets up a well-known list in one step: an editable feed provider with its feeds, added to the bundle it names. Installing one again restores what it set up.">
           <FeedPresetInstalls makes="provider" />
           <p className="pt-3 text-small text-muted-foreground">
@@ -231,7 +231,9 @@ export function NewFeedProviderPage() {
             .
           </p>
         </Panel>
-      ) : start === "url" ? <AddUrl /> : modules.data === undefined && !modules.error ? <LoadingState rows={6} /> : <NewProviderForm modules={modules.data} />}
+      )}
+      {start === "url" && <AddUrl />}
+      {start === "module" && (modules.data === undefined && !modules.error ? <LoadingState rows={6} /> : <NewProviderForm modules={modules.data} />)}
       {start === "module" && modules.error && !modules.data ? <Explain>Core's download modules could not be read ({escapeControl(errorMessage(modules.error))}), so the module is typed and its settings are edited as JSON.</Explain> : null}
     </div>
   );

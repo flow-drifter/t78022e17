@@ -121,6 +121,21 @@ describe("the preset picker", () => {
     expect(mutations(calls).map((c) => c.path)).toEqual(["/feed-presets/private-ipv4"]);
   });
 
+  it("still says what an install did, or why it failed, once the picker was closed meanwhile", async () => {
+    const user = userEvent.setup();
+    core();
+    let refuse: (body: Rec) => void = () => undefined;
+    const answer = new Promise<Rec>((resolve) => (refuse = resolve));
+    mockApi([{ method: "POST", path: "/feed-presets/private-ipv4", status: 422, body: () => answer }]);
+    renderApp("/feeds?presets=all");
+    await user.click(within(await entry("feed-private-ipv4")).getByRole("button", { name: /^Install Private IPv4/ }));
+    await user.click(within(screen.getByRole("dialog")).getByRole("button", { name: "Close" }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull(), T);
+    refuse({ error: { code: "invalid", message: "the bundle takes no more feeds" } });
+    await user.click((await screen.findAllByRole("link", { name: "Presets" }, T))[0]!);
+    expect(await within(await entry("feed-private-ipv4")).findByRole("alert", undefined, T)).toHaveTextContent("Not installed: the bundle takes no more feeds");
+  });
+
   it.each([
     ["/upstream-groups/quad9", "Quad9 (quad9)", "/upstreams", "group-quad9", "IP"],
     ["/lookup-providers", "Quad9 (quad9)", "/lookup-providers", "lookup-dns-quad9", "Category: Security"],

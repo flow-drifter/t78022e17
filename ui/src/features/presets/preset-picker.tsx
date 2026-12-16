@@ -219,6 +219,19 @@ function LookupSets({ module, preset }: { module: string; preset: PresetRef }) {
   );
 }
 
+function LookupDetails({ module, p }: { module: string; p: PresetInfo }) {
+  const needs = isPlain(p.params_schema) && ((p.params_schema as SchemaObject).required ?? []).length > 0;
+  return (
+    <Facts
+      items={[
+        ["Module", <Mono key="m">{module}</Mono>],
+        ["Parameters", <Params key="params" schema={p.params_schema} />],
+        ["What it sets", needs ? <p key="sets" className="text-small text-muted-foreground">It needs parameters to build.</p> : <LookupSets key="sets" module={module} preset={{ id: p.id, params: {} }} />],
+      ]}
+    />
+  );
+}
+
 /** The button that starts an object from a preset. */
 const startLabel = (title: string) => `Use the preset ${title}`;
 
@@ -259,7 +272,7 @@ function GroupPresets() {
                       }))}
                   />
                 }
-                details={() => <GroupDetails p={p} />}
+                details={<GroupDetails p={p} />}
               />
             ))}
           </Entries>
@@ -310,7 +323,7 @@ function UpstreamPresets() {
                   </Button>
                 }
                 usedBy={<UsedBy known={upstreams.data !== undefined} items={upstreamUsers(upstreams.data ?? [], p.id)} />}
-                details={() => <UpstreamDetails p={p} />}
+                details={<UpstreamDetails p={p} />}
               />
             ))}
           </Entries>
@@ -359,15 +372,7 @@ function LookupPresets() {
                         }))}
                     />
                   }
-                  details={() => (
-                    <Facts
-                      items={[
-                        ["Module", <Mono key="m">{m.id}</Mono>],
-                        ["Parameters", <Params key="params" schema={p.params_schema} />],
-                        ["What it sets", isPlain(p.params_schema) && ((p.params_schema as SchemaObject).required ?? []).length > 0 ? <p key="sets" className="text-small text-muted-foreground">It needs parameters to build.</p> : <LookupSets key="sets" module={m.id} preset={{ id: p.id, params: {} }} />],
-                      ]}
-                    />
-                  )}
+                  details={<LookupDetails module={m.id} p={p} />}
                 />
               )),
             )}

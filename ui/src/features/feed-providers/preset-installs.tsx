@@ -3,7 +3,7 @@
 // with links to what it made: it can take minutes to complete, longer than a passing message lasts.
 import * as React from "react";
 import { Link } from "@tanstack/react-router";
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useMutation, useMutationState, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Facts } from "@/components/patterns/page";
 import { QueryView } from "@/components/patterns/states";
 import { StatusBadge } from "@/components/patterns/status";
@@ -31,22 +31,21 @@ export const feedLink = (id: string) => (
   </Link>
 );
 
-type InstallResult = { provider?: string | null; feeds: string[]; bundle_added: boolean; pending?: Parameters<typeof presetPendingText>[0] | null; /** When the answer came: a list of presets read later knows more. */ at: number };
+type Installed = { provider?: string | null; feeds: string[]; bundle_added: boolean; pending?: FeedPresetView["pending"]; at: number };
 
-/** What an install did, kept under the preset until the page is left. */
-function InstallOutcome({ r, bundle }: { r: InstallResult | { failed: string }; bundle?: string | null }) {
-  if ("failed" in r)
-    return (
-      <p role="alert" data-slot="install-outcome" className="rounded-md border border-critical/40 bg-critical-surface p-2 text-small text-critical-foreground">
-        Not installed: {r.failed}
-      </p>
-    );
-  const waiting = r.pending?.state === "waiting";
+/** What an install did, in a word or two: done, waiting for its feeds, or why they won't join. */
+function installedWords(pending: FeedPresetView["pending"]): string {
+  if (!pending) return "Installed.";
+  return pending.state === "waiting" ? "Installing: the provider is set up, and its feeds follow." : "Installed, but its feeds are not in the bundle.";
+}
+
+/** What an install did, kept under the preset. */
+function InstallOutcome({ r, pending, bundle }: { r: Installed; /** What still waits, as last read. */ pending: FeedPresetView["pending"]; bundle?: string | null }) {
   return (
-    <div role="status" data-slot="install-outcome" className="space-y-1 rounded-md border bg-muted/40 p-2 text-small">
-      <p className="font-medium">{!r.pending ? "Installed." : waiting ? "Installing: the provider is set up, and its feeds follow." : "Installed, but its feeds are not in the bundle."}</p>
+    <output data-slot="install-outcome" className="block space-y-1 rounded-md border bg-muted/40 p-2 text-small">
+      <span className="block font-medium">{installedWords(pending)}</span>
       {r.feeds.length > 0 && (
-        <p>
+        <span className="block">
           {r.feeds.length === 1 ? "Feed" : "Feeds"}:{" "}
           {r.feeds.map((f, i) => (
             <React.Fragment key={f}>
@@ -61,18 +60,12 @@ function InstallOutcome({ r, bundle }: { r: InstallResult | { failed: string }; 
             </>
           ) : null}
           .
-        </p>
+        </span>
       )}
-      {r.pending && <p>{presetPendingText(r.pending)}</p>}
-      {r.provider && <p>{providerLink(r.provider, "Open the provider")}</p>}
-    </div>
+      {pending && <span className="block">{presetPendingText(pending)}</span>}
+      {r.provider && <span className="block">{providerLink(r.provider, "Open the provider")}</span>}
+    </output>
   );
-}
-
-/** The install's answer, with what still waits taken from the presets once they were read after it. */
-function outcomeOf(r: InstallResult | { failed: string }, pending: InstallResult["pending"], listReadAt: number): InstallResult | { failed: string } {
-  if ("failed" in r) return r;
-  return listReadAt > r.at ? { ...r, pending } : r;
 }
 
 /** What installing a preset makes, in words. */
@@ -151,6 +144,9 @@ function Badges({ p }: { p: FeedPresetView }) {
   return p.installed ? <StatusBadge tone="ok">Installed</StatusBadge> : null;
 }
 
+/** The installs of this session, by which they are found again. */
+const INSTALL = ["feed-preset-install"];
+
 /** The feed presets that make a feed provider, or a manual list (`feed`), each with Install or Restore. */
 export function FeedPresetInstalls({ makes }: { makes: "provider" | "feed" }) {
   const qc = useQueryClient();
@@ -162,16 +158,19 @@ export function FeedPresetInstalls({ makes }: { makes: "provider" | "feed" }) {
     // A preset waiting for its feeds completes with a provider listing: poll until none waits.
     refetchInterval: (q) => (q.state.data?.some((p) => p.pending?.state === "waiting") ? 3000 : false),
   });
-  const [results, setResults] = React.useState<Record<string, InstallResult | { failed: string }>>({});
   const install = useMutation({
-    mutationFn: (id: string) => unwrap(client.POST("/api/ui/v1/feed-presets/{id}", { params: { path: { id } } })),
-    onSuccess: (r, id) => {
-      setResults((prev) => ({ ...prev, [id]: { ...r, at: Date.now() } }));
+    mutationKey: INSTALL,
+    // When the answer came: a list of presets read later knows more about what still waits.
+    mutationFn: async (id: string): Promise<Installed> => ({ ...(await unwrap(client.POST("/api/ui/v1/feed-presets/{id}", { params: { path: { id } } }))), at: Date.now() }),
+    onSuccess: () => {
       invalidateConfig(qc);
       void qc.invalidateQueries({ queryKey: qk.presets });
     },
-    onError: (e, id) => setResults((prev) => ({ ...prev, [id]: { failed: errorMessage(e) } })),
   });
+  // The installs are read from the client, not kept here: closing the picker unmounts it, and an
+  // install that ends (or fails) meanwhile is still said when it opens again.
+  const installs = useMutationState({ filters: { mutationKey: INSTALL }, select: (m) => ({ id: m.state.variables as string, busy: m.state.status === "pending", error: m.state.error, data: m.state.data as Installed | undefined }) });
+  const busy = installs.some((i) => i.busy);
   return (
     <QueryView query={presets} what="The presets" rows={4}>
       {(list) => (
@@ -179,7 +178,8 @@ export function FeedPresetInstalls({ makes }: { makes: "provider" | "feed" }) {
           {list
             .filter((p) => isPlain(p[makes]))
             .map((p) => {
-              const result = results[p.id];
+              const last = installs.filter((i) => i.id === p.id).at(-1);
+              const again = p.installed ? "Restore" : "Install";
               return (
                 <PresetEntry
                   key={p.id}
@@ -199,15 +199,20 @@ export function FeedPresetInstalls({ makes }: { makes: "provider" | "feed" }) {
                     </>
                   }
                   action={
-                    <Button size="sm" variant={p.installed ? "outline" : "default"} disabled={install.isPending} onClick={() => install.mutate(p.id)} aria-label={`${p.installed ? "Restore" : "Install"} ${p.title}`}>
-                      {install.isPending && install.variables === p.id ? "Installing…" : p.installed ? "Restore" : "Install"}
+                    <Button size="sm" variant={p.installed ? "outline" : "default"} disabled={busy} onClick={() => install.mutate(p.id)} aria-label={`${again} ${p.title}`}>
+                      {last?.busy ? "Installing…" : again}
                     </Button>
                   }
                   usedBy={<UsedBy known={providers.data !== undefined && feeds.data !== undefined} items={usersOf(p, providers.data ?? [], feeds.data ?? [])} />}
-                  details={() => <Sets p={p} />}
+                  details={<Sets p={p} />}
                 >
-                  {p.pending && !result && <p className="text-small">{presetPendingText(p.pending)}</p>}
-                  {result && <InstallOutcome r={outcomeOf(result, p.pending ?? null, presets.dataUpdatedAt)} bundle={p.bundle} />}
+                  {p.pending && !last?.data && <p className="text-small">{presetPendingText(p.pending)}</p>}
+                  {last?.error && (
+                    <p role="alert" data-slot="install-outcome" className="rounded-md border border-critical/40 bg-critical-surface p-2 text-small text-critical-foreground">
+                      Not installed: {errorMessage(last.error)}
+                    </p>
+                  )}
+                  {last?.data && <InstallOutcome r={last.data} pending={presets.dataUpdatedAt > last.data.at ? p.pending : last.data.pending} bundle={p.bundle} />}
                 </PresetEntry>
               );
             })}
