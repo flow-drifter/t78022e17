@@ -54,12 +54,13 @@ function inventory(ready: boolean, extra: Route[] = [], waiting: AssignmentWaiti
 const saves = (calls: Call[]) => calls.filter((c) => c.method === "POST" && c.path === "/unifi/bindings");
 
 describe("UniFi assignments", () => {
-  it("keeps reads scoped to the selected edge and shows whether changes are possible separately from activation", async () => {
+  it("lists every edge's devices and shows whether changes are possible separately from activation", async () => {
     const user = userEvent.setup();
     const { calls } = inventory(false);
-    renderApp("/client-devices?edge=north");
+    renderApp("/client-devices");
     const open = await screen.findByRole("button", { name: client.name }, T);
-    expect(calls.find((c) => c.path === "/unifi/clients")?.query.get("edge")).toBe("north");
+    expect(calls.find((c) => c.path === "/unifi/clients")?.query.get("edge")).toBeNull();
+    expect(screen.queryByRole("combobox", { name: "Edge" })).toBeNull();
     expect(screen.getByText("Awaiting activation")).toBeVisible();
     expect(screen.getByText("02:00:00:00:00:02 · Port 3 · Lab bench")).toBeVisible();
     expect(screen.getByText("No network profile")).toBeVisible();
@@ -78,20 +79,30 @@ describe("UniFi assignments", () => {
       ...client, id: "station-" + String(index), name: "Station " + String(index), ips: [], mac: "02:00:00:00:01:" + index.toString(16).padStart(2, "0"),
     }));
     inventory(false, [{ path: "/unifi/clients", body: [...clients, client] }]);
-    const { router } = renderApp("/client-devices?edge=north");
+    const { router } = renderApp("/client-devices");
     expect(await screen.findByRole("button", { name: "Load more" }, T)).toBeVisible();
     expect(screen.queryByRole("button", { name: client.name })).toBeNull();
     await user.type(screen.getByRole("searchbox"), "192.0.2.44{Enter}");
     await user.click(await screen.findByRole("button", { name: client.name }, T));
     expect(await screen.findByRole("region", { name: client.name })).toBeVisible();
-    expect(router.state.location.search).toMatchObject({ edge: scope.edge, q: "192.0.2.44" });
-    expect(router.state.location.href).toBe(`/client-devices/${client.id}?edge=${scope.edge}&q=192.0.2.44`);
+    expect(router.state.location.href).toBe(`/client-devices/${client.id}?q=192.0.2.44`);
   });
 
-  it("opens a device by its ID whatever edge the list was filtered to, and goes back to the filtered list", async () => {
+  it("finds the devices of an edge by its name", async () => {
+    const user = userEvent.setup();
+    inventory(false, [{ path: "/unifi/clients", body: [client, { ...client, id: "c-south", edge: "south", name: "Far away", mac: "02:00:00:00:00:09", effective: [{ ...refused, assignment: "r2", edge: "south" }] }] }]);
+    renderApp("/client-devices");
+    expect(await screen.findByRole("button", { name: "Far away" }, T)).toBeVisible();
+    // As it is shown, not as its ID is written.
+    await user.type(screen.getByRole("searchbox"), "North{Enter}");
+    await waitFor(() => expect(screen.queryByRole("button", { name: "Far away" })).toBeNull());
+    expect(screen.getByRole("button", { name: client.name })).toBeVisible();
+  });
+
+  it("opens a device by its ID alone, and goes back to the list as it was searched", async () => {
     const user = userEvent.setup();
     const { calls } = inventory(false);
-    const { router } = renderApp(`/client-devices/${client.id}?edge=south&q=lab`);
+    const { router } = renderApp(`/client-devices/${client.id}?q=lab`);
     const editor = within(await screen.findByRole("region", { name: client.name }, T));
     expect(calls.some((c) => c.path === "/unifi/clients" && c.query.has("edge"))).toBe(false);
     // The edge has not applied what core offers, so the panel says so rather than "Current access".
@@ -100,14 +111,14 @@ describe("UniFi assignments", () => {
     expect(editor.getByText(/Its edge has not confirmed it yet/)).toBeVisible();
     await user.click(editor.getByRole("button", { name: "Client Devices" }));
     await waitFor(() => expect(router.state.location.pathname).toBe("/client-devices"));
-    expect(router.state.location.search).toMatchObject({ edge: "south", q: "lab" });
+    expect(router.state.location.search).toMatchObject({ q: "lab" });
   });
 
   it("lists a device the controller gave no ID, without a page to open", async () => {
     const user = userEvent.setup();
     const unidentified = { ...client, id: undefined, name: "New arrival", mac: "02:00:00:00:00:05" };
     inventory(false, [{ path: "/unifi/clients", body: [client, unidentified] }]);
-    const { router } = renderApp("/client-devices?edge=north");
+    const { router } = renderApp("/client-devices");
     const name = await screen.findByText("New arrival", {}, T);
     expect(name.closest("tr")).not.toHaveClass("cursor-pointer");
     expect(screen.getByRole("button", { name: client.name }).closest("tr")).toHaveClass("cursor-pointer");
@@ -129,7 +140,7 @@ describe("UniFi assignments", () => {
 
   it("stays on a device's page with a retry when the devices cannot be read", async () => {
     inventory(false, [{ path: "/unifi/clients", status: 500, body: { code: "internal", message: "down" } }]);
-    renderApp(`/client-devices/${client.id}?edge=south`);
+    renderApp(`/client-devices/${client.id}`);
     const page = within(await screen.findByRole("region", { name: client.id }, T));
     expect(await page.findByRole("button", { name: /Retry/ }, T)).toBeVisible();
     expect(screen.queryByRole("combobox", { name: "Edge" })).toBeNull();
@@ -159,7 +170,7 @@ describe("UniFi assignments", () => {
   it("discards a draft when a replacement controller reuses the client and site", async () => {
     const user = userEvent.setup();
     const { calls } = inventory(true);
-    const { queryClient } = renderApp("/client-devices?edge=north");
+    const { queryClient } = renderApp("/client-devices");
     await user.click(await screen.findByRole("button", { name: client.name }, T));
     await user.type(await screen.findByLabelText("Client alias"), " draft");
     await user.click(screen.getByRole("button", { name: "Rename in UniFi" }));
@@ -176,7 +187,7 @@ describe("UniFi assignments", () => {
   it("drops obsolete client edits when the controller reports new values", async () => {
     const user = userEvent.setup();
     const { calls } = inventory(true);
-    const { queryClient } = renderApp("/client-devices?edge=north");
+    const { queryClient } = renderApp("/client-devices");
     await user.click(await screen.findByRole("button", { name: client.name }, T));
     const alias = await screen.findByLabelText("Client alias");
     await user.type(alias, " draft");
@@ -406,21 +417,20 @@ describe("Additional profiles", () => {
 });
 
 describe("Network paths", () => {
-  it("opens a network at its own path and goes back to the filtered list", async () => {
+  it("opens a network at its own path and goes back to the list", async () => {
     const user = userEvent.setup();
     inventory(false);
-    const { router } = renderApp("/networks?edge=north");
+    const { router } = renderApp("/networks");
     await user.click(await screen.findByRole("button", { name: network.name }, T));
     const editor = within(await screen.findByRole("region", { name: network.name }));
-    expect(router.state.location.href).toBe(`/networks/${scope.edge}/${network.id}?edge=${scope.edge}`);
+    expect(router.state.location.href).toBe(`/networks/${scope.edge}/${network.id}`);
     await user.click(editor.getByRole("button", { name: "Networks" }));
     await waitFor(() => expect(router.state.location.pathname).toBe("/networks"));
-    expect(router.state.location.search).toMatchObject({ edge: scope.edge });
   });
 
-  it("reads the edge in a network's path, not the list's filter", async () => {
+  it("reads only the edge in a network's path", async () => {
     const { calls } = inventory(false);
-    renderApp(`/networks/${scope.edge}/${network.id}?edge=south`);
+    renderApp(`/networks/${scope.edge}/${network.id}`);
     expect(await screen.findByRole("region", { name: network.name }, T)).toBeVisible();
     for (const path of ["/unifi/networks", "/unifi/network-policies", "/unifi/bindings"]) {
       expect(calls.find((c) => c.path === path)?.query.get("edge"), path).toBe(scope.edge);
@@ -568,7 +578,7 @@ describe("Site-specific device details", () => {
   it("opens edge management and DNS access on the gateway device", async () => {
     const user = userEvent.setup();
     inventory(false, [{ path: "/unifi/devices", body: [gateway] }]);
-    renderApp("/unifi-devices?edge=north");
+    renderApp("/unifi-devices");
     expect(await screen.findByText("Gateway · Test model · pending", {}, T)).toBeVisible();
     expect(screen.getByText("Pending adoption")).toBeVisible();
     expect(screen.getByText("Activation unconfirmed")).toBeVisible();
@@ -652,7 +662,7 @@ describe("Network policies", () => {
   it("marks the last successful checks as historical when the edge goes offline", async () => {
     const user = userEvent.setup();
     inventory(false, [{ path, body: [view] }, { path: "/edges/north/status", body: { online: false } }]);
-    renderApp("/networks?edge=north");
+    renderApp("/networks");
     await user.click(await screen.findByRole("button", { name: network.name }, T));
     const editor = within(await screen.findByRole("region", { name: network.name }));
     expect(await editor.findByText(/Edge offline. These results are historical/)).toBeVisible();
@@ -663,7 +673,7 @@ describe("Network policies", () => {
   it("shows incomplete coverage even after controller acceptance", async () => {
     const user = userEvent.setup();
     const { calls } = inventory(false, [{ path, body: [{ ...view }] }]);
-    renderApp("/networks?edge=north");
+    renderApp("/networks");
     await user.click(await screen.findByRole("button", { name: network.name }, T));
     const editor = within(await screen.findByRole("region", { name: network.name }));
     expect(await editor.findByText("No IPv6 rule")).toBeVisible();
@@ -671,7 +681,8 @@ describe("Network policies", () => {
     expect(editor.getByText(/Controller · accepted/)).toBeVisible();
     expect(editor.getByText("192.0.2.1:5340")).toBeVisible();
     expect(editor.getByText(/This network has a DNS profile/)).toBeVisible();
-    expect(calls.find((c) => c.path === path)?.query.get("edge")).toBe("north");
+    // Its page reads its own edge's.
+    expect(calls.filter((c) => c.path === path).at(-1)?.query.get("edge")).toBe("north");
     expect(calls.every((c) => c.method === "GET")).toBe(true);
   });
 
@@ -740,7 +751,7 @@ describe("Network policies", () => {
   it("offers only removal for a disabled network with a saved policy", async () => {
     const user = userEvent.setup();
     inventory(true, [{ path, body: [{ ...view, off_only: true, reason: "Network disabled" }] }]);
-    renderApp("/networks?edge=north");
+    renderApp("/networks");
     await user.click(await screen.findByRole("button", { name: network.name }, T));
     const editor = within(await screen.findByRole("region", { name: network.name }));
     expect(await editor.findByRole("button", { name: "Turn off policy" })).toBeEnabled();
@@ -751,7 +762,7 @@ describe("Network policies", () => {
   it("leaves port 53 of a network without a profile to UniFi, with no IPv6 choice", async () => {
     const user = userEvent.setup();
     inventory(true, [{ path, body: [{ ...view, redirect: false, policy: { ...policy, ipv6: "reject" }, status: null, nat: [] }] }]);
-    renderApp("/networks?edge=north");
+    renderApp("/networks");
     await user.click(await screen.findByRole("button", { name: network.name }, T));
     const editor = within(await screen.findByRole("region", { name: network.name }));
     expect(await editor.findByText(/does not redirect this network’s port 53/)).toBeVisible();

@@ -1,4 +1,3 @@
-import { parseInventorySearch } from "@/features/unifi/search";
 import { ShieldCheckIcon } from "lucide-react";
 import { parseNewProfileSearch, parseProfileSearch, parseTrialSearch } from "@/features/profiles/search";
 import type { NavEntry } from "@/nav/types";
@@ -6,7 +5,7 @@ import { moved, page } from "./route";
 
 /** Profiles: what a group of devices gets, and the trials that observe before enforcing. */
 export const routes = [
-  page("/profiles", () => import("@/features/profiles/profiles-page"), "ProfilesPage", parseInventorySearch),
+  page("/profiles", () => import("@/features/profiles/profiles-page"), "ProfilesPage"),
   // Creation never shares a path position with an id: `/profiles/new` is the profile named "new".
   // `?from=` starts the new profile as a copy of another.
   page("/new/profile", () => import("@/features/profiles/profile-page"), "NewProfilePage", parseNewProfileSearch),

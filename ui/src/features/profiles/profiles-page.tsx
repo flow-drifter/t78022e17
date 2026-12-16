@@ -1,5 +1,3 @@
-import { EdgeSelector } from "@/components/patterns/scope";
-import { useScope } from "@/features/unifi/shared";
 import { deviceCount, useProfileUsage } from "@/features/unifi/usage";
 import { Link, useNavigate } from "@tanstack/react-router";
 import { CopyIcon, PlusIcon, ShieldCheckIcon, CircleHelpIcon } from "lucide-react";
@@ -31,7 +29,7 @@ function BundleIds({ ids, none }: { ids: string[]; none: React.ReactNode }) {
   );
 }
 
-function columns(usage: ReturnType<typeof useProfileUsage>["data"], edge?: string): Column<ProfileDef>[] {
+function columns(usage: ReturnType<typeof useProfileUsage>["data"]): Column<ProfileDef>[] {
   return [
     {
       id: "profile",
@@ -59,9 +57,9 @@ function columns(usage: ReturnType<typeof useProfileUsage>["data"], edge?: strin
       cell: (p) => {
         if (!usage) return <span className="text-muted-foreground">Unknown</span>;
         const used = usage.find(u => u.profile === p.id);
-        const rows = used?.bindings.filter(b => !edge || edge === b.edge) ?? [];
-        const members = used?.members.filter(m => !edge || edge === m.edge) ?? [];
-        if (!rows.length && !members.length) return edge ? "None on this edge" : "Unassigned";
+        const rows = used?.bindings ?? [];
+        const members = used?.members ?? [];
+        if (!rows.length && !members.length) return "Unassigned";
         const count = new Set([...rows, ...members].map(b => b.edge)).size;
         const devices = deviceCount(members);
         const inactive = rows.filter(b => b.state !== "active").length;
@@ -80,7 +78,7 @@ function columns(usage: ReturnType<typeof useProfileUsage>["data"], edge?: strin
       cell: (p) => {
         const used = usage?.find(u => u.profile === p.id);
         const rows = [...(used?.bindings ?? []).map(b => ({ edge: b.edge, name: b.name || b.object })), ...(used?.members ?? []).map(m => ({ edge: m.edge, name: m.name || m.mac }))];
-        return <SafeText>{rows.filter(r => !edge || edge === r.edge).map(r => [r.edge, r.name].join(" · ")).join(", ")}</SafeText>;
+        return <SafeText>{rows.map(r => [r.edge, r.name].join(" · ")).join(", ")}</SafeText>;
       },
     },
     { id: "key", header: "Profile ID", priority: "detail", from: "more", cell: p => <SafeText mono>{p.id}</SafeText> },
@@ -136,7 +134,6 @@ function columns(usage: ReturnType<typeof useProfileUsage>["data"], edge?: strin
 export function ProfilesPage() {
   const navigate = useNavigate();
   const profiles = useEntities("profiles");
-  const { edge, change } = useScope();
   const usage = useProfileUsage();
   const create = (
     <Button asChild>
@@ -150,7 +147,7 @@ export function ProfilesPage() {
       <PageHeader
         title="Profiles"
         description="Edit a profile once to update every edge that uses it."
-        actions={<><EdgeSelector className="w-40" value={edge ?? "all"} onChange={(value) => change(value === "all" ? undefined : value)} />{create}</>}
+        actions={create}
       />
       <ConfigRollout followKey={PROFILES_FOLLOW} title="The profile list's way to the edges" />
       <Panel>
@@ -158,7 +155,7 @@ export function ProfilesPage() {
           {(list) => (
             <CollectionTable
               label="Profiles"
-              columns={columns(usage.data, edge)}
+              columns={columns(usage.data)}
               rows={list}
               onRowClick={p => void navigate({ to: "/profiles/$profileId", params: { profileId: p.id ?? "" }, search: {} })}
               rowKey={(p) => p.id ?? ""}
@@ -174,7 +171,6 @@ export function ProfilesPage() {
       </Panel>
       <p className="flex items-start gap-2 text-small text-muted-foreground">
         <CircleHelpIcon className="mt-0.5 size-4 shrink-0" aria-hidden />
-        Select a profile to see all assignments. The edge filter only changes the counts and details in this list.
         Each profile’s colour marks it wherever a device or network shows its profile.
       </p>
       {usage.error && <p role="alert">Profile assignments could not be verified.</p>}

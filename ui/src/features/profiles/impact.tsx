@@ -28,7 +28,7 @@ export function assignmentConsumers(usage: ReturnType<typeof useProfileUsage>, p
   return {
     state: "known",
     items: [
-      ...(row?.bindings ?? []).map((b) => ({ kind: "Network", label: b.name || b.object, to: "/networks" as const, search: { edge: b.edge }, effect })),
+      ...(row?.bindings ?? []).map((b) => ({ kind: "Network", label: b.name || b.object, to: "/networks/$edgeId/$object" as const, params: { edgeId: b.edge, object: b.object }, effect })),
       ...members(row, () => effect),
     ],
   };
@@ -36,7 +36,7 @@ export function assignmentConsumers(usage: ReturnType<typeof useProfileUsage>, p
 
 function members(usage: ProfileUsage | undefined, effect: (m: ProfileMember) => string) {
   return (usage?.members ?? []).map((m) => ({
-    kind: m.kind === "device_tag" ? "UniFi device" : "Client", label: m.name || m.mac, to: memberPage(m), search: { edge: m.edge, q: m.mac }, effect: effect(m),
+    kind: m.kind === "device_tag" ? "UniFi device" : "Client", label: m.name || m.mac, to: memberPage(m), search: { q: m.mac }, effect: effect(m),
   }));
 }
 

@@ -847,7 +847,7 @@ describe("an edge's settings", () => {
     expect(form.queryByLabelText(/UniFi site/)).toBeNull();
     expect(form.getByRole("link", { name: "UniFi tab", hidden: true }).getAttribute("href")).toContain("/unifi");
     expect(form.queryByText("Port-53 redirect check")).toBeNull();
-    expect(form.getByRole("link", { name: "Networks" }).getAttribute("href")).toContain("edge=" + EDGE_ID);
+    expect(form.getByRole("link", { name: "Networks" }).getAttribute("href")).toBe("/networks");
     await user.click(card(/^The edge/));
     await user.type(form.getByLabelText("Name"), " updated");
     await user.click(form.getByRole("button", { name: "Save settings" }));

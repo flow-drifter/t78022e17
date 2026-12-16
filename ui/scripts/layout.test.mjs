@@ -540,7 +540,7 @@ test("the secret picker is a dialog on a desktop and a full-height sheet at phon
   await page.close();
 });
 
-test("a long edge name fits the page header and the expanded Query Log filter grid", async () => {
+test("a long edge name fits the Overview's traffic and the expanded Query Log filter grid", async () => {
   const page = await browser.newPage({ baseURL, viewport: { width: 640, height: 900 } });
   const name = "Building network segment ".repeat(10).trim();
   await page.route("**/api/ui/v1/edges?*", async route => {
@@ -550,11 +550,11 @@ test("a long edge name fits the page header and the expanded Query Log filter gr
     edge.name = name;
     await route.fulfill({ response, json: data });
   });
-  await open(page, "/client-devices?edge=e-home");
+  await open(page, "/?edge=e-home");
   const edge = page.getByRole("combobox", { name: "Edge", exact: true });
   await edge.getByText(name, { exact: true }).waitFor();
   assert.ok(await edge.evaluate(el => {
-    const heading = el.closest("header").querySelector("h1").getBoundingClientRect();
+    const heading = document.querySelector("#traffic-heading").getBoundingClientRect();
     const box = el.getBoundingClientRect();
     // Beside the title, or under it where the two do not fit on one line.
     return (box.left >= heading.right || box.top >= heading.bottom) && box.right <= document.documentElement.clientWidth;

@@ -13,7 +13,7 @@ describe("UniFi inventory links", () => {
   });
 
   it("ignores malformed and oversized URL values", () => {
-    expect(parseInventorySearch({ edge: [], q: {} })).toEqual({ edge: undefined, q: undefined });
-    expect(parseInventorySearch({ edge: "a".repeat(129), q: "q".repeat(129) })).toEqual({ edge: undefined, q: undefined });
+    expect(parseInventorySearch({ q: {} })).toEqual({ q: undefined });
+    expect(parseInventorySearch({ q: "q".repeat(129) })).toEqual({ q: undefined });
   });
 });

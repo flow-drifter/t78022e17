@@ -126,7 +126,7 @@ function DeviceEditor({ d, names, title, close, peers, selectPeer }: Readonly<{
   const others = d.uplink?.switch_mac && d.uplink.port != null ? peers.filter(other =>
     other.edge === d.edge && other.mac !== d.mac &&
     other.uplink?.switch_mac === d.uplink?.switch_mac && other.uplink?.port === d.uplink?.port) : [];
-  const { edge, q, edgesOnly } = useScope();
+  const { q, edgesOnly } = useScope();
   const tab = useTab(TABS);
   const details = <Panel title="Device details" actions={<QueryLogLink device={d} />}>
       <Facts items={[
@@ -149,7 +149,7 @@ function DeviceEditor({ d, names, title, close, peers, selectPeer }: Readonly<{
   const access = <DeviceAccess d={d} />;
   const preview = <QueryPreview device={d.mac} edge={d.edge} />;
   const activity = d.id && <DeviceActivity id={d.id} edge={d.edge} />;
-  if (d.parent) return <EdgePage gateway={{ edge: d.edge, name: nameOf(d), details, access: <div className="space-y-4">{access}{preview}</div>, activity, search: { edge, q, edgesOnly } }} />;
+  if (d.parent) return <EdgePage gateway={{ edge: d.edge, name: nameOf(d), details, access: <div className="space-y-4">{access}{preview}</div>, activity, search: { q, edgesOnly } }} />;
   return <EditorPage title={nameOf(d)} back={title} close={close} description={<>
     <EdgeName edge={d.edge} /> · <Connection device={d} names={names} />
   </>}>
@@ -166,24 +166,22 @@ function DeviceEditor({ d, names, title, close, peers, selectPeer }: Readonly<{
 }
 
 function Inventory({ infrastructure }: { infrastructure: boolean }) {
-  const { edge, q, edgesOnly, change } = useInventoryScope();
+  const { q, edgesOnly, change } = useInventoryScope();
   const { id } = useParams({ strict: false });
   const navigate = useNavigate();
   const list = infrastructure ? "/unifi-devices" : "/client-devices";
-  const close = () => void navigate({ to: list, search: { edge, q, edgesOnly } });
+  const close = () => void navigate({ to: list, search: { q, edgesOnly } });
   // An edge remains manageable even without a controller device ID.
   const show = (d?: Device) => {
     if (d?.parent && !d.id) void navigate({ to: "/edges/$edgeId", params: { edgeId: d.edge } });
-    else if (d?.id) void navigate({ to: `${list}/$id`, params: { id: d.id }, search: { edge, q, edgesOnly } });
+    else if (d?.id) void navigate({ to: `${list}/$id`, params: { id: d.id }, search: { q, edgesOnly } });
   };
   const [limit, setLimit] = useState(100);
-  // A device's address does not name its edge, so its page reads every edge's devices. The list's edge filter
-  // is kept only for going back.
-  const reads = id ? undefined : edge;
-  const names = useNames(reads);
+  // The list has every edge's devices, and a device's address does not name its edge.
+  const names = useNames();
   const status = useControllerStatus();
   const title = infrastructure ? "UniFi Devices" : "Client Devices";
-  const devices = useQuery(reportQuery(infrastructure, reads));
+  const devices = useQuery(reportQuery(infrastructure));
   const rows = useMemo(() => {
     const reports = devices.data ?? [];
     const parents = gateways(reports);
@@ -198,11 +196,12 @@ function Inventory({ infrastructure }: { infrastructure: boolean }) {
   }, [devices.data]);
   const matches = useMemo(() => {
     const query = q?.trim().toLowerCase();
+    const edgeName = new Map(status.data?.edges.map((e) => [e.edge, e.name]));
     const filtered = rows.filter((d) => (!edgesOnly || d.parent) && (!query || [
       d.name, d.mac, networkOf(d, names), locationOf(d, names), ...d.ips ?? [], isUniFiDevice(d) ? d.model : d.hostname,
       d.uplink?.essid, d.uplink?.port_name, d.uplink?.switch_mac, d.uplink?.ap_mac,
       d.uplink?.port != null ? `Port ${d.uplink.port}` : null,
-      d.policy?.ordinary.profile, ...d.policy?.named.profiles ?? [],
+      d.edge, edgeName.get(d.edge), d.policy?.ordinary.profile, ...d.policy?.named.profiles ?? [],
     ].some((field) => field?.toLowerCase().includes(query))));
     const matchingEdges = new Set(filtered.map(d => d.edge));
     const visible = new Set(filtered);
@@ -214,7 +213,7 @@ function Inventory({ infrastructure }: { infrastructure: boolean }) {
       if (d.parent) parents.add(d.edge);
     }
     return { devices, counts, parents };
-  }, [rows, q, names, edgesOnly]);
+  }, [rows, q, names, edgesOnly, status.data]);
   const chosen = (d: Report) => !!id && d.id === id;
   const current = rows.find(chosen) ?? unassigned(devices.data?.find(chosen));
   if (current) return <DeviceEditor key={keyOf(current)} d={current} names={names} title={title} close={close}
@@ -232,15 +231,15 @@ function Inventory({ infrastructure }: { infrastructure: boolean }) {
         event.preventDefault();
         setLimit(100);
         const input = new FormData(event.currentTarget).get("q");
-        if (typeof input === "string") change(edge, input.trim());
+        if (typeof input === "string") change(input.trim());
       }}>
         <Input key={q ?? ""} name="q" type="search" className="max-w-sm" aria-label="Find a device" maxLength={128}
-          defaultValue={q} placeholder="Name, MAC, IP, port or profile" autoComplete="off" spellCheck={false} />
+          defaultValue={q} placeholder="Name, MAC, IP, port, profile or edge" autoComplete="off" spellCheck={false} />
         <Button variant="outline" type="submit">Search</Button>
-        {q && <Button variant="ghost" type="button" onClick={() => change(edge, "")}>Clear search</Button>}
+        {q && <Button variant="ghost" type="button" onClick={() => change("")}>Clear search</Button>}
       {infrastructure && <>
         <Button type="button" variant={edgesOnly ? "default" : "outline"} aria-pressed={!!edgesOnly}
-          onClick={() => void navigate({ to: "/unifi-devices", search: { edge, q, edgesOnly: !edgesOnly || undefined } })}>Edges only</Button>
+          onClick={() => void navigate({ to: "/unifi-devices", search: { q, edgesOnly: !edgesOnly || undefined } })}>Edges only</Button>
         <Button asChild variant="outline" className="sm:ml-auto"><Link to="/edges">Edge status and setup</Link></Button>
       </>}
       </form>
@@ -254,7 +253,7 @@ function Inventory({ infrastructure }: { infrastructure: boolean }) {
                 detail: <>{entry.detail}{d.parent && <GroupHeading embedded edge={d.edge} count={matches.counts.get(d.edge) ?? 1} noun="Device" />}</> };
             },
           }))} open={key => show(matches.devices.find(d => keyOf(d) === key))}
-          empty={rows.length ? <Empty title="No matching devices" /> : <Empty title="No devices reported">Check the selected edge and controller status.</Empty>} />}
+          empty={rows.length ? <Empty title="No matching devices" /> : <Empty title="No devices reported">Check that the edges are connected to their UniFi controllers.</Empty>} />}
       </QueryView>
     </div>
   );
