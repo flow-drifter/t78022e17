@@ -207,9 +207,14 @@ tools and dependencies with npm lifecycle scripts disabled only for relevant cha
   changes, production and development counts and the five largest exclusive trees.
   Exclusive counts include the direct package, peers and optional entries. They measure
   the install graph rather than bundled size.
-- **On main**, compare the whole push with its previous tip. New warnings or blockers
-  open or add a comment to the bot-owned *Dependency health findings on main* issue,
-  following the package reporting workflow. This has no effect on the normal CI job.
+- **Accept** a reviewed warning in `tools/dependency-health/accepted.toml`, with a reason, so
+  neither this check nor the weekly one reports it again. Each entry covers one risk of one project
+  or package: a project accepted for few stars is still reported once it is archived. An entry
+  never unblocks a pull request.
+- **On main**, compare the whole push with its previous tip. New blockers open or add a comment
+  to the bot-owned *Dependency health findings on main* issue. Warnings were already in the pull
+  request's comment, so on main they appear only in the run summary. This has no effect on the
+  normal CI job.
 - **Incomplete analysis** on either event warns and opens or comments on *Dependency
   analysis incomplete* with the available findings. A failed probe alone allows the
   PR to proceed. Confirmed blockers still apply. Only first attempts publish issues.

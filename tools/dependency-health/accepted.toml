@@ -1,0 +1,37 @@
+# Dependency risks we have reviewed and accepted. Each needs a reason.
+#
+# An entry hides one warning from the pull request and weekly reports. It doesn't hide another risk
+# of the same project, and it never lets a pull request add an archived or deprecated dependency.
+# Remove it with the dependency.
+
+# Fewer than 100 GitHub stars, by repository.
+[low-stars]
+"jedisct1/rust-minisign-verify" = "Small signature verifier without dependencies, by the author of minisign"
+"rustls/pki-types" = "The rustls project's shared types, used by every rustls build"
+
+# No push in a year, by repository.
+[quiet]
+"BurntSushi/fst" = "Stable and widely used; on the latest release, no known advisories"
+"c2h5oh/datasize" = "Indirect dependency of the urlfilter oracle, a test tool"
+"fornwall/allocation-counter" = "Used only in tests"
+"neoeinstein/stats_alloc" = "Used only in tests"
+"rushmorem/publicsuffix" = "Stable and widely used; on the latest release, no known advisories"
+
+# The project is archived, by repository.
+[archived]
+"mozilla/webextension-polyfill" = "Final release, no known advisories"
+
+# The README says maintenance has ended, by repository.
+[maintenance-notice]
+
+# No GitHub repository to check, by package.
+[unmapped]
+"@codemirror/commands" = "CodeMirror moved to its author's own host"
+"@codemirror/state" = "CodeMirror moved to its author's own host"
+"@codemirror/view" = "CodeMirror moved to its author's own host"
+"rust-embed" = "Moved to its author's own host"
+
+# npm marks the locked version as deprecated, by package and version.
+[deprecated]
+"eslint 9.39.4" = "Only through addons-linter, a development tool; the extension itself uses ESLint 10"
+"whatwg-encoding 3.1.1" = "Only through addons-linter, a development tool"

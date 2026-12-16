@@ -146,6 +146,30 @@ source = "{}"
         project.assert_called_once_with("org/app")
         self.assertIn("npm app 1: archived org/app", self.result.blocks)
 
+    @patch.dict(upstream.ACCEPTED, {"low-stars": {"org/app": "reviewed"}, "archived": {"org/app": "reviewed"}})
+    @patch("changes.project")
+    @patch("upstream.project_status", return_value=None)
+    @patch("upstream.npm_info", return_value=(None, {"repository": "https://github.com/org/app", "version": "1"}))
+    def test_accepted_stars_hide_only_that_warning(self, _npm, status, project):
+        project.return_value = {"archived": False, "stargazers_count": 44, "pushed_at": "2026-12-14"}
+        changes.inspect_dependency(self.result, "npm", "app", "1", "MIT")
+        self.assertFalse(self.result.warnings)
+        status.return_value = "Check maintenance notice"
+        changes.inspect_dependency(self.result, "npm", "app", "1", "MIT")
+        self.assertEqual(self.result.warnings, {"npm app 1: Check maintenance notice"})
+        project.return_value = {"archived": True}
+        changes.inspect_dependency(self.result, "npm", "app", "1", "MIT")
+        self.assertIn("npm app 1: archived org/app", self.result.blocks)
+
+    @patch.dict(upstream.ACCEPTED, unmapped={"lib": "reviewed"})
+    @patch("upstream.fetch", return_value={"crate": {"max_stable_version": "1"}, "versions": [{"num": "1", "yanked": False}]})
+    @patch("changes.time.sleep")
+    def test_accepted_package_does_not_cover_a_fork(self, _sleep, _fetch):
+        changes.inspect_dependency(self.result, "Cargo", "lib", "1", "", upstream.CRATES_IO)
+        self.assertFalse(self.result.warnings | self.result.errors)
+        changes.inspect_dependency(self.result, "Cargo", "lib", "1", "", "git+https://example.org/lib")
+        self.assertEqual(self.result.warnings, {"Cargo lib 1: verify maintenance manually"})
+
     @patch("upstream.npm_info", side_effect=OSError("unavailable"))
     def test_outage_alone_warns(self, _npm):
         changes.inspect_dependency(self.result, "npm", "pkg", "1", "MIT")

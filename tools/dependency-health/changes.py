@@ -175,7 +175,9 @@ def inspect_dependency(result, kind, name, version, licence, source=""):
     with result.probe(label):
         repo = upstream.github_repo(registry(result, kind, name, version, source))
         if not repo:
-            result.warnings.add(f"{label}: verify maintenance manually")
+            # An entry names the registry package, not a fork of the same name.
+            if source not in ("", upstream.CRATES_IO) or not upstream.accepted("unmapped", name):
+                result.warnings.add(f"{label}: verify maintenance manually")
             return
         info = project(repo)
         if info["archived"]:
@@ -183,7 +185,7 @@ def inspect_dependency(result, kind, name, version, licence, source=""):
             return
         stars = info["stargazers_count"]
         result.notes.add(f"{label}: {repo}, {stars} stars, last push {info['pushed_at'][:10]}")
-        if stars < 100:
+        if stars < 100 and not upstream.accepted("low-stars", repo):
             result.warnings.add(f"{label}: review adoption ({stars} repository stars)")
         status = upstream.project_status(repo, info)
         if status:

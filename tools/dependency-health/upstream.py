@@ -9,11 +9,13 @@ import subprocess
 import time
 import urllib.parse
 
-from report import CARGO_LOCK, GO, NODE_ROOTS, NPM_LOCK, files, go_requirements, npm_roots, public_env, read_json, toml
+from report import (CARGO_LOCK, GO, NODE_ROOTS, NPM_LOCK, TOOLS, files, go_requirements, npm_roots, public_env,
+                    read_json, toml)
 
 
 # Routine releases wait as long as Dependabot's cooldown in .github/dependabot.yml.
 MINIMUM_AGE = timedelta(days=3)
+ACCEPTED = toml(TOOLS / "accepted.toml")
 STABLE = re.compile(r"v?\d+(?:\.\d+)+(?:\+.*)?")
 
 
@@ -31,6 +33,10 @@ def fetch(url):
 
 def github(path):
     return json.loads(subprocess.check_output(["gh", "api", path]))
+
+
+def accepted(risk, name):
+    return name in ACCEPTED[risk]
 
 
 def version(value):
@@ -160,7 +166,7 @@ def npm_packages(repos):
     direct, all_versions = npm_versions()
     with ThreadPoolExecutor(max_workers=5) as pool:
         for (name, locked), pkg in pool.map(npm_info, sorted(all_versions)):
-            if pkg.get("deprecated"):
+            if pkg.get("deprecated") and not accepted("deprecated", f"{name} {locked}"):
                 yield f"npm deprecated: {name} {locked}"
             if (name, locked) in direct:
                 repo = pkg.get("repository", {})
@@ -283,15 +289,16 @@ def project_status(repo, info=None):
     if info is None:
         info = github("repos/" + repo)
     if info["archived"]:
-        return f"Archived: {repo}"
+        return None if accepted("archived", repo) else f"Archived: {repo}"
     readme = subprocess.run(["gh", "api", f"repos/{repo}/readme", "-H", "Accept: application/vnd.github.raw+json"],
                             capture_output=True, text=True)
     if readme.returncode and "HTTP 404" in readme.stderr:
         return f"No README to check: {repo}"
     readme.check_returncode()
-    if NOTICE.search(" ".join(readme.stdout.split())):
+    if NOTICE.search(" ".join(readme.stdout.split())) and not accepted("maintenance-notice", repo):
         return f"Check maintenance notice: https://github.com/{repo}#readme"
-    if date.fromisoformat(info["pushed_at"][:10]) < date.today() - timedelta(days=365):
+    quiet = date.fromisoformat(info["pushed_at"][:10]) < date.today() - timedelta(days=365)
+    if quiet and not accepted("quiet", repo):
         return f"No push in a year: {repo}"
     return None
 
@@ -306,7 +313,7 @@ def weekly():
         repo = github_repo(url)
         if repo:
             projects.add(repo)
-        else:
+        elif not accepted("unmapped", name):
             yield f"Check upstream manually (no GitHub mapping): {name}"
     with ThreadPoolExecutor(max_workers=3) as pool:
         yield from filter(None, pool.map(project_status, sorted(projects)))
