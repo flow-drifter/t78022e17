@@ -11,6 +11,20 @@ import { W5, capturedEvent } from "@/test/core-w5";
 import { qk } from "@/api/queries";
 import { allowStatus } from "./allow-state";
 
+const T = { timeout: 8000 };
+type Rec = Record<string, unknown>;
+const gets = (calls: Call[], path: string) => calls.filter((c) => c.method === "GET" && c.path === path);
+/** The page's event socket. */
+const socket = () => (globalThis.WebSocket as unknown as { instances: { open(): void; emit(data: unknown): void }[] }).instances.at(-1)!;
+
+/** The refresh options a mounted query's observer resolves to now (functions evaluated against the query). */
+function refreshOf(qc: QueryClient, queryKey: QueryKey) {
+  const q = qc.getQueryCache().find({ queryKey, exact: true });
+  const o = q?.observers[0]?.options as { refetchInterval?: unknown; refetchOnWindowFocus?: unknown } | undefined;
+  const val = (v: unknown) => (typeof v === "function" ? (v as (x: unknown) => unknown)(q) : v);
+  return { interval: val(o?.refetchInterval), focus: val(o?.refetchOnWindowFocus) };
+}
+
 const EDGE = "e-5fe9fbe4";
 const DEVICE = "c-tablet";
 const PAGE = `/client-devices/${EDGE}/${DEVICE}`;
@@ -26,17 +40,14 @@ const mockDevice = (routes: Route[] = []) =>
   ]);
 /** Opens the ended allows, which are read only then. */
 async function openEnded(user: ReturnType<typeof userEvent.setup>) {
-  await user.click(await screen.findByText("Ended allows", undefined, { timeout: 8000 }));
-  return screen.findByRole("table", { name: "Ended temporary allows" }, { timeout: 8000 });
+  await user.click(await screen.findByText("Ended allows", undefined, T));
+  return screen.findByRole("table", { name: "Ended temporary allows" }, T);
 }
 // An allow's state is in its column and, for phone width, once more under the allowed name; a
 // stylesheet shows one of the two. These read the column's.
 const COLUMN = { ignore: "script, style, [data-slot='state-under-name'] *" };
 
 describe("temporary allows past their first page: only the first page is read again", () => {
-  const T = { timeout: 8000 };
-  type Rec = Record<string, unknown>;
-  const gets = (calls: Call[], path: string) => calls.filter((c) => c.method === "GET" && c.path === path);
   const coreError = (status: number, code: string, message: string) => reply(status, { error: { code, message } });
 
   /** A response the test holds back and sends when it chooses. */
@@ -174,7 +185,7 @@ describe("temporary allows past their first page: only the first page is read ag
         hold = late;
         const n = active(calls).length;
         await act(() => vi.advanceTimersByTimeAsync(61_000));
-        await waitFor(() => expect(active(calls).length).toBe(n + 1), T);
+        await waitFor(() => expect(active(calls)).toHaveLength(n + 1), T);
         // The allow ends; an event reads every loaded page again while the poll's read is out.
         ended = true;
         act(() => void queryClient.invalidateQueries({ queryKey: qk.tempAllows }));
@@ -269,7 +280,7 @@ describe("temporary allows past their first page: only the first page is read ag
         withNew = true;
         let n = active(calls).length;
         await act(() => vi.advanceTimersByTimeAsync(61_000));
-        await waitFor(() => expect(active(calls).length).toBe(n + 1), T);
+        await waitFor(() => expect(active(calls)).toHaveLength(n + 1), T);
         // Coming back to the page while it's out sends no second one.
         refocus();
         expect(active(calls)).toHaveLength(n + 1);
@@ -366,58 +377,23 @@ describe("temporary allows past their first page: only the first page is read ag
 });
 
 describe("temporary allows read once more when the event socket first opens", () => {
-  const T = { timeout: 8000 };
-  const gets = (calls: Call[], path: string) => calls.filter((c) => c.method === "GET" && c.path === path);
-  const pause = (ms: number) => new Promise((r) => setTimeout(r, ms));
-
-  interface FakeSocket {
-    open(): void;
-    emit(data: unknown): void;
-    onclose: (() => void) | null;
-  }
-  const sockets = () => (globalThis.WebSocket as unknown as { instances: FakeSocket[] }).instances;
-  const socket = () => sockets().at(-1)!;
-
   describe("U1: a view that polls only while the event socket is down reads once more when it first opens (Codex UD1)", () => {
-    /** Opens the socket once the page's reads have landed, and counts each path's reads from then. */
-    async function openAfterReads(calls: Call[], queryClient: QueryClient, paths: string[]) {
-      await waitFor(() => expect(queryClient.isFetching()).toBe(0), T);
-      const before = paths.map((p) => gets(calls, p).length);
-      act(() => socket().open());
-      await pause(300);
-      await waitFor(() => expect(queryClient.isFetching()).toBe(0), T);
-      return paths.map((p, i) => gets(calls, p).length - before[i]!);
-    }
-
     it("the temporary allows: one more read", async () => {
       const { calls } = mockDevice();
       const { queryClient } = renderApp(PAGE);
       await waitFor(() => expect(gets(calls, "/temp-allows").length).toBeGreaterThan(0), T);
-      const lists = new Set(gets(calls, "/temp-allows").map((c) => c.query.toString())).size;
-      expect(await openAfterReads(calls, queryClient, ["/temp-allows"])).toEqual([lists]);
+      await waitFor(() => expect(queryClient.isFetching()).toBe(0), T);
+      const before = gets(calls, "/temp-allows").length;
+      act(() => socket().open());
+      await waitFor(() => expect(gets(calls, "/temp-allows")).toHaveLength(before + 1), T);
+      await new Promise((r) => setTimeout(r, 300));
+      expect(gets(calls, "/temp-allows")).toHaveLength(before + 1);
     });
 
   });
 });
 
 describe("temporary allows poll only while the event socket is down, and keep their rows on an error", () => {
-  const T = { timeout: 8000 };
-  type Rec = Record<string, unknown>;
-
-  interface FakeSocket {
-    open(): void;
-    emit(data: unknown): void;
-  }
-  const socket = () => (globalThis.WebSocket as unknown as { instances: FakeSocket[] }).instances.at(-1)!;
-
-  /** The refresh options a mounted query's observer resolves to now (functions evaluated against the query). */
-  function refreshOf(qc: QueryClient, queryKey: QueryKey) {
-    const q = qc.getQueryCache().find({ queryKey, exact: true });
-    const o = q?.observers[0]?.options as { refetchInterval?: unknown; refetchOnWindowFocus?: unknown } | undefined;
-    const val = (v: unknown) => (typeof v === "function" ? (v as (x: unknown) => unknown)(q) : v);
-    return { interval: val(o?.refetchInterval), focus: val(o?.refetchOnWindowFocus) };
-  }
-
   // Z6 (the trial graph charted every edge's would-blocks with a note) is replaced: core 720be97
   // counts them per edge, so the graph follows the edge selector (ui-cf2.test.tsx, P6).
 
@@ -435,7 +411,6 @@ describe("temporary allows poll only while the event socket is down, and keep th
   });
 
   describe("Z5: paged lists keep their rows on an error", () => {
-
     it("does the same for temporary allows and DNSSEC results: TanStack's refetch of every page is off past one page (G1 reads the first)", async () => {
       const user = userEvent.setup();
       const allow = { ...(W5["/temp-allows?state=active"] as { items: Rec[] }).items[0] };
@@ -460,25 +435,7 @@ describe("temporary allows poll only while the event socket is down, and keep th
 });
 
 describe("temporary allows: core's events, the revoked state, and who an allow is for", () => {
-  const T = { timeout: 8000 };
-  type Rec = Record<string, unknown>;
-  const gets = (calls: Call[], path: string) => calls.filter((c) => c.method === "GET" && c.path === path);
-
-  interface FakeSocket {
-    open(): void;
-    emit(data: unknown): void;
-  }
-  const socket = () => (globalThis.WebSocket as unknown as { instances: FakeSocket[] }).instances.at(-1)!;
-
-  /** The refresh interval a mounted query's observer resolves to now. */
-  function intervalOf(qc: QueryClient, queryKey: QueryKey) {
-    const query = qc.getQueryCache().find({ queryKey, exact: true });
-    const v = (query?.observers[0]?.options as { refetchInterval?: unknown } | undefined)?.refetchInterval;
-    return typeof v === "function" ? (v as (x: unknown) => unknown)(query) : v;
-  }
-
   describe("live temp_allow events, and what still polls", () => {
-
     it("shows a revoke's acknowledgement when core's temp_allow event arrives, with no polling while the socket is open", async () => {
       const user = userEvent.setup();
       let acked = false;
@@ -494,7 +451,7 @@ describe("temporary allows: core's events, the revoked state, and who an allow i
       expect(await within(active).findByText("Revoke requested", COLUMN, T)).toBeInTheDocument();
       await openEnded(user);
       act(() => socket().open());
-      await waitFor(() => expect(intervalOf(queryClient, ["temp-allows", "active", EDGE, DEVICE])).toBe(false), T);
+      await waitFor(() => expect(refreshOf(queryClient, ["temp-allows", "active", EDGE, DEVICE]).interval).toBe(false), T);
       await waitFor(() => expect(queryClient.isFetching()).toBe(0), T);
       const n = gets(calls, "/temp-allows").length;
       acked = true;
@@ -505,7 +462,7 @@ describe("temporary allows: core's events, the revoked state, and who an allow i
       expect(within(row).getByText("Revoked", COLUMN)).toBeInTheDocument();
       expect(await screen.findByText("No temporary allow is in force.", undefined, T)).toBeInTheDocument();
       // Both lists read once each.
-      expect(gets(calls, "/temp-allows").length).toBe(n + 2);
+      expect(gets(calls, "/temp-allows")).toHaveLength(n + 2);
     });
 
   });
@@ -544,10 +501,6 @@ describe("temporary allows: core's events, the revoked state, and who an allow i
 });
 
 describe("temporary allows: core's state filter, the revoke and paging", () => {
-  const T = { timeout: 8000 };
-  type Rec = Record<string, unknown>;
-  const gets = (calls: Call[], path: string) => calls.filter((c) => c.method === "GET" && c.path === path);
-
   describe("temporary allows (GET temp-allows)", () => {
     it("lists the device's active and ended allows by core's state filter, and revokes an active one", async () => {
       const user = userEvent.setup();
@@ -594,9 +547,6 @@ describe("temporary allows: core's state filter, the revoke and paging", () => {
 });
 
 describe("the temporary allows of a device's page", () => {
-  const T = { timeout: 8000 };
-  type Rec = Record<string, unknown>;
-  const gets = (calls: Call[], path: string) => calls.filter((c) => c.method === "GET" && c.path === path);
   const one = (W5["/temp-allows?state=active"] as { items: Rec[] }).items[0]!;
 
   it("shows the profile each name is allowed under; an address's allow has none", async () => {

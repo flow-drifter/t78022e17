@@ -55,16 +55,24 @@ const KIND: Record<string, string> = { dns: "Name", ip: "Address" };
 /** What an allow lets through, in words: a name (a DNS allow) or an address (a firewall allow). */
 const kindWord = (kind: string | null | undefined) => (kind && Object.hasOwn(KIND, kind) ? KIND[kind] : "Target");
 
+/** The time that goes with an allow's state, and what it is the time of. */
+function stateTime(a: TempAllowView): { word: string; at?: string | null } {
+  if (a.revoke_pending) return { word: "requested ", at: a.revoke_requested_at };
+  if (a.state === "active") return { word: "expires ", at: a.expires_at };
+  if (a.state === "revoked") return { word: "confirmed ", at: a.revoke_acked_at };
+  return { word: "", at: a.ended_at };
+}
+
 /** An allow's state in words, with the time that goes with it: when it expires, was requested, confirmed or ended. */
 function AllowState({ allow: a }: Readonly<{ allow: TempAllowView }>) {
   const s = allowStatus(a);
-  const when = a.revoke_pending ? a.revoke_requested_at : a.state === "active" ? a.expires_at : (a.ended_at ?? (a.state === "revoked" ? a.revoke_acked_at : null));
+  const { word, at } = stateTime(a);
   return (
     <span className="flex flex-col gap-0.5" title={s.help}>
       <StatusText tone={s.tone}>{s.label}</StatusText>
       <span className="text-caption text-muted-foreground">
-        {a.revoke_pending ? "requested " : a.state === "active" ? "expires " : a.state === "revoked" ? "confirmed " : ""}
-        <TimeAgo value={when} />
+        {word}
+        <TimeAgo value={at} />
       </span>
     </span>
   );
@@ -102,6 +110,30 @@ const COLUMNS: Column<TempAllowView>[] = [
   { id: "profile", header: "Profile", priority: "status", className: "sm:w-1/4", cell: (a) => <AllowProfile allow={a} /> },
   { id: "state", header: "State", priority: "status", hiddenBelowSm: true, className: "sm:w-1/4", cell: (a) => <AllowState allow={a} /> },
 ];
+
+/** The revoke of an allow in force, confirmed first. One with a revoke pending has none. */
+function revokeColumn(busy: boolean, revoke: (a: TempAllowView) => void): Column<TempAllowView> {
+  return {
+    id: "revoke",
+    header: "Revoke",
+    headerHidden: true,
+    priority: "action",
+    cell: (a) =>
+      a.state === "active" && !a.revoke_pending ? (
+        <Confirm
+          title={`Revoke the allow for ${escapeControl(a.target ?? a.allow_id)}?`}
+          description="It is blocked again for this device as soon as the edge applies the revoke. An edge that is offline applies it when it reconnects; until then the allow stays in force and shows as Revoke requested."
+          confirmLabel="Revoke"
+          destructive
+          onConfirm={() => revoke(a)}
+        >
+          <Button size="sm" variant="outline" disabled={busy} aria-label={`Revoke ${a.target ?? a.allow_id}`}>
+            Revoke
+          </Button>
+        </Confirm>
+      ) : null,
+  };
+}
 
 function AllowList({ state, device, action }: Readonly<{ state: Wanted; device: Device; action?: Column<TempAllowView> }>) {
   const q = useTempAllows(state, device);
@@ -166,27 +198,7 @@ export function DeviceAllows({ device }: Readonly<{ device: Device }>) {
         <AllowList
           state="active"
           device={device}
-          action={{
-            id: "revoke",
-            header: "Revoke",
-            headerHidden: true,
-            priority: "action",
-            // Only an active allow without a revoke pending can be revoked.
-            cell: (a) =>
-              a.state === "active" && !a.revoke_pending ? (
-                <Confirm
-                  title={`Revoke the allow for ${escapeControl(a.target ?? a.allow_id)}?`}
-                  description="It is blocked again for this device as soon as the edge applies the revoke. An edge that is offline applies it when it reconnects; until then the allow stays in force and shows as Revoke requested."
-                  confirmLabel="Revoke"
-                  destructive
-                  onConfirm={() => revoke(a)}
-                >
-                  <Button size="sm" variant="outline" disabled={busy} aria-label={`Revoke ${a.target ?? a.allow_id}`}>
-                    Revoke
-                  </Button>
-                </Confirm>
-              ) : null,
-          }}
+          action={revokeColumn(busy, revoke)}
         />
         <details onToggle={(e) => setEnded(e.currentTarget.open)}>
           <summary className="w-fit cursor-pointer text-small text-muted-foreground">Ended allows</summary>
