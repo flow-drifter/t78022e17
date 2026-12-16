@@ -18,7 +18,6 @@ import { shownAttr, sumSeries } from "@/components/charts/series";
 import { Value, fromQuery, ok, type DataValue } from "@/components/patterns/data-state";
 import { useInvestigation, type Investigation } from "@/components/patterns/investigation";
 import { Figure, PageHeader, Panel } from "@/components/patterns/page";
-import { EdgeSelector } from "@/components/patterns/scope";
 import { ErrorState } from "@/components/patterns/states";
 import { StatusText } from "@/components/patterns/status";
 import { SafeText } from "@/components/patterns/text";
@@ -405,8 +404,8 @@ export function StatusPage() {
   const page = useInvestigation({ sources: ["metrics"], windowsOnly: true });
   const settings = useSettings();
   const core = { ...page, edge: "all" };
-  // Charts of what each edge reports keep one line per edge when every edge is chosen.
-  const perEdge = { ...page, edge: page.edge === "all" ? "each" : page.edge };
+  // Charts of what each edge reports have a line for each edge.
+  const perEdge = { ...page, edge: "each" };
   const crosscheckOn = settings.data?.settings.crosscheck?.enabled === true;
   const queueName = useQueueName();
   return (
@@ -416,12 +415,8 @@ export function StatusPage() {
       <Heading>Work</Heading>
       <Link to="/system/queues" className="text-body underline underline-offset-2">View all queues</Link>
       <JobsNow />
-      <div className="flex flex-wrap items-end justify-between gap-3 pt-2">
-        <h2 className="text-section font-semibold">Over time</h2>
-        <EdgeSelector value={page.edge} onChange={page.setEdge} />
-      </div>
+      <h2 className="pt-2 text-section font-semibold">Over time</h2>
       <TimeRangeBar {...page.bar} />
-      <p className="text-small text-muted-foreground">The edge choice applies to the charts of what edges report (the log pipeline). Core's own charts are core's whichever edge is chosen.</p>
       <Heading>Resources</Heading>
       <div className="grid gap-4 xl:grid-cols-2">
         <MetricPanel headingLevel={3} title="Memory" description="Memory picket-core holds." series={["core_rss"]} investigation={core} format={formatBytes} specs={[{ match: () => true, label: "picket-core" }]} />

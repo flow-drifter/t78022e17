@@ -49,7 +49,7 @@ const settings = (label: string, tab: string): Place => ({ label, to: "/settings
 const PROXIES: Place = { label: "Open proxies", to: "/proxies" };
 const DEVICES: Place = { label: "Open client devices", to: "/client-devices" };
 const STATUS: Place = { label: "Open Status", to: "/system" };
-const networks = (a: Alert): Place => ({ label: "Open networks", to: "/networks", search: { edge: a.edge ?? undefined } });
+const NETWORKS: Place = { label: "Open networks", to: "/networks" };
 /** The alert's device, by the controller's ID core found for it; else the queries of the address it asked from. */
 const device = (d: Details, id: string | null): Place | null => {
   const filter = deviceFilter(id, text(d.source_addr));
@@ -66,7 +66,7 @@ const findings = (a: Alert): Fix => ({
   how: "Review the rules it found. Take out the feed they come from, or change how the bundle takes it, if they should not be there.",
   places: [bundle(a, "Review the findings", "findings"), feed(a, "Open the feed")],
 });
-const trafficRefusal = (a: Alert): Fix => ({ how: "Check what the edge reports about its UniFi setup, and correct it there or in UniFi.", places: [edge(a, "Open its UniFi tab", "unifi"), networks(a)] });
+const trafficRefusal = (a: Alert): Fix => ({ how: "Check what the edge reports about its UniFi setup, and correct it there or in UniFi.", places: [edge(a, "Open its UniFi tab", "unifi"), NETWORKS] });
 const firewall = (a: Alert): Fix => ({ how: "Check the edge's firewall settings, and what it reports about its firewall.", places: [edge(a, "Open the edge"), edge(a, "Open its settings", "settings", "firewall")] });
 const helper = (a: Alert): Fix => ({ how: "Check on the edge's device that Picket's helper is installed, running and enabled.", places: [edge(a, "Open the edge"), edgeLog(a)] });
 const disk = (a: Alert): Fix => ({ how: "Check the disk on the edge's device: that it is attached, has room, and that Picket may write to it.", places: [edge(a, "Open its disk figures", "traffic"), edgeLog(a)] });
@@ -141,7 +141,7 @@ const FIX: Record<string, (a: Alert, d: Details, deviceId: string | null) => Fix
   edge_crash_loop: (a) => ({ how: "Read the edge's log for why it stops.", places: [edgeLog(a), edge(a, "Open the edge")] }),
   edge_panic: (a) => ({ how: "This is a fault in Picket. Keep the edge's log for a report, then resolve the alert.", places: [edgeLog(a), edge(a, "Open the edge")] }),
   edge_key_mismatch: (a) => ({ how: "If you reinstalled the edge's device, replace its key. Otherwise find the machine that claims its name: its address is below, as core recorded it.", places: [edge(a, "Replace the edge's key", "settings", "key")] }),
-  edge_redirect_missing: (a) => ({ how: "Check the networks' DNS redirection, and the port-53 rules in UniFi.", places: [networks(a)] }),
+  edge_redirect_missing: () => ({ how: "Check the networks' DNS redirection, and the port-53 rules in UniFi.", places: [NETWORKS] }),
   edge_helper_disabled: helper,
   edge_helper_unreachable: helper,
   edge_ssd_unavailable: disk,
@@ -159,14 +159,14 @@ const FIX: Record<string, (a: Alert, d: Details, deviceId: string | null) => Fix
   edge_firmware_unsupported: (a) => ({ how: "Update the device's UniFi OS. No update helps if this Picket release does not support the device's model.", places: [edge(a, "Open the edge")] }),
   edge_unifi_assignment: trafficRefusal,
   edge_unifi_conflict: trafficRefusal,
-  edge_unifi_nat: (a) => ({ how: "Correct the rule conflicts the networks show, in UniFi.", places: [networks(a), edge(a, "Open its UniFi tab", "unifi")] }),
-  edge_unifi_assignment_conflict: (a) => ({ how: "Open the device and choose its profile: in UniFi it is in several of Picket’s profile groups or tags.", places: [networks(a), { label: "Open client devices", to: "/client-devices", search: { edge: a.edge ?? undefined } }] }),
+  edge_unifi_nat: (a) => ({ how: "Correct the rule conflicts the networks show, in UniFi.", places: [NETWORKS, edge(a, "Open its UniFi tab", "unifi")] }),
+  edge_unifi_assignment_conflict: (a) => ({ how: "Open the device and choose its profile: in UniFi it is in several of Picket’s profile groups or tags.", places: [NETWORKS, { label: "Open client devices", to: "/client-devices", search: { edge: a.edge ?? undefined } }] }),
   edge_unifi_controller: controller,
   unifi_read_failed: controller,
   unifi_snapshot_stale: controller,
   unifi_snapshot_expired: controller,
   unifi_profile_object: (a) => ({ how: "If it matches no profile, its name is like one of Picket’s but not exactly Picket:Profile: or Picket:Allow: and a profile’s ID, capitals included: rename or delete it in UniFi. Otherwise Picket could not make a change, and the details say why.", places: [{ label: "Open profiles", to: "/profiles" }, edge(a, "Open its UniFi tab", "unifi")] }),
-  unifi_member_without_client: (a) => ({ how: "Remove the device from each group if it should no longer get the group's policy. Resolving this alert changes nothing in UniFi.", places: [networks(a)] }),
+  unifi_member_without_client: () => ({ how: "Remove the device from each group if it should no longer get the group's policy. Resolving this alert changes nothing in UniFi.", places: [NETWORKS] }),
   release_invalid: () => ({ how: "Install core again from a release you trust: the edge release it came with does not pass its check.", places: [STATUS] }),
   lanca_listener_other_root: (a) => ({ how: "Check that core's clock is synchronised and that the edge asks for new certificates.", places: [{ label: "Open the LAN CA", to: "/lan-ca" }, edge(a, "Open the edge")] }),
 

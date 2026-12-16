@@ -59,37 +59,35 @@ function entry(row: Row) {
 }
 
 export function SiteNetworksPage() {
-  const { edge } = useInventoryScope();
+  useInventoryScope();
   const { edgeId, object } = useParams({ strict: false });
   const record = edgeId && object ? inventoryKey(edgeId, object) : undefined;
-  // A network's page reads its own edge; the list's edge filter is kept only for going back.
-  const reads = edgeId ?? edge;
   const navigate = useNavigate();
   const networks = useQuery({
-    queryKey: ["unifi", "networks", reads],
-    queryFn: ({ signal }) => unwrap(client.GET("/api/ui/v1/unifi/networks", { signal, params: { query: { edge: reads } } })),
+    queryKey: ["unifi", "networks", edgeId],
+    queryFn: ({ signal }) => unwrap(client.GET("/api/ui/v1/unifi/networks", { signal, params: { query: { edge: edgeId } } })),
   });
-  const policies = useNetworkPolicies(reads);
+  const policies = useNetworkPolicies(edgeId);
   const policyOf = (r: Row) => policies.data?.find((p) => p.generation === r.generation && p.edge === r.edge && p.network === r.id);
   const status = useControllerStatus();
   const assignments = useQuery({
-    queryKey: ["unifi", "bindings", reads],
-    queryFn: ({ signal }) => unwrap(client.GET("/api/ui/v1/unifi/bindings", { signal, params: { query: { edge: reads } } })),
+    queryKey: ["unifi", "bindings", edgeId],
+    queryFn: ({ signal }) => unwrap(client.GET("/api/ui/v1/unifi/bindings", { signal, params: { query: { edge: edgeId } } })),
   });
   const inactive = assignments.data?.filter((b) => b.state !== "active");
   // Each network is of one edge's controller, with that edge's bindings.
   const rows = (networks.data ?? []).flatMap((n): Row[] => {
     const id = n.id;
-    if (!id || (reads && reads !== n.edge)) return [];
+    if (!id || (edgeId && edgeId !== n.edge)) return [];
     return [{ ...n, id, name: n.name || id }];
   });
   const current = rows.find((row) => keyOf(row) === record);
   const policy = current && !policies.isError ? policyOf(current) : undefined;
   const open = (key: string) => {
     const row = rows.find((r) => keyOf(r) === key);
-    if (row) void navigate({ to: "/networks/$edgeId/$object", params: { edgeId: row.edge, object: row.id }, search: { edge } });
+    if (row) void navigate({ to: "/networks/$edgeId/$object", params: { edgeId: row.edge, object: row.id } });
   };
-  const close = () => void navigate({ to: "/networks", search: { edge } });
+  const close = () => void navigate({ to: "/networks" });
   if (current) return <EditorPage title={current.name} back="Networks" close={close} description={<>
     <EdgeName edge={current.edge} /> · {networkDetail(current, true)}
   </>}>
@@ -100,8 +98,7 @@ export function SiteNetworksPage() {
     {policy && <Panel><NetworkPolicyEditor key={JSON.stringify([policy.generation, keyOf(current), policy.policy, policy.suspended])} view={policy} name={current.name} /></Panel>}
     {policies.error && <p role="alert">Network policies unavailable. {errorMessage(policies.error)}</p>}
   </EditorPage>;
-  // A network's path stays on its page while its edge's list loads or fails, so the page never mixes
-  // the path's edge with the list's filter.
+  // A network's path stays on its page while its edge's list loads or fails.
   if (record) return <EditorPage title={object ?? ""} back="Networks" close={close} description={<EdgeName edge={edgeId ?? ""} />}>
     <QueryView query={networks} what="Networks">
       {() => <NotListed edge={edgeId ?? ""} title="Not listed">This edge lists no network with this ID.</NotListed>}
@@ -110,7 +107,7 @@ export function SiteNetworksPage() {
   return (
     <div className="space-y-4">
       <InventoryHeader title="Networks" description="Picket answers DNS on networks that have a profile. Clients use it unless they are given one of their own. Without a profile, a network’s DNS stays with UniFi and is not filtered." />
-      <WaitingAssignments edge={reads} />
+      <WaitingAssignments />
       {policies.error && <p role="alert">Network policies unavailable. {errorMessage(policies.error)}</p>}
       {!policies.isError && policies.data?.map((p) => (
         <React.Fragment key={inventoryKey(p.edge, p.network)}>

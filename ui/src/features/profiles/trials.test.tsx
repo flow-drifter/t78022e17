@@ -228,7 +228,7 @@ describe("deciding a trial", () => {
     await waitFor(() => expect(dialog).toHaveTextContent("No logged query got it in the last 24 hours."), T);
     // The UniFi assignments that give the profile.
     const affected = await within(dialog).findByRole("list", { name: "Affected objects" }, T);
-    expect(within(affected).getByRole("link", { name: "Office LAN" })).toHaveAttribute("href", "/networks?edge=e-1");
+    expect(within(affected).getByRole("link", { name: "Office LAN" })).toHaveAttribute("href", "/networks/e-1/lan");
     expect(puts(c.calls)).toHaveLength(0);
     await user.click(within(dialog).getByRole("button", { name: "Enforce for the whole profile" }));
     await waitFor(() => expect(puts(c.calls)).toHaveLength(1), T);

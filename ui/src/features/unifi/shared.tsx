@@ -6,19 +6,17 @@ import { useQueryClient } from "@tanstack/react-query";
 import { useControllerStatus } from "@/api/queries";
 import type { EffectiveView } from "@/api/schema";
 import { Empty, PageHeader } from "@/components/patterns/page";
-import { EdgeSelector } from "@/components/patterns/scope";
 import { StatusText } from "@/components/patterns/status";
 import { SafeText } from "@/components/patterns/text";
 import { TimeAgo } from "@/components/patterns/time";
-import { Button } from "@/components/ui/button";
 import { formatTime } from "@/lib/format";
 import { errorMessage } from "@/api/errors";
 
 export function useScope() {
-  const search: { edge?: string; q?: string; edgesOnly?: boolean } = useSearch({ strict: false });
+  const search: { q?: string; edgesOnly?: boolean } = useSearch({ strict: false });
   const navigate = useNavigate();
-  const change = (edge?: string, q = search.q) => void navigate({ to: ".", search: { edge, q: q || undefined, edgesOnly: search.edgesOnly } });
-  return { ...search, change };
+  const change = (q: string) => void navigate({ to: ".", search: { q: q || undefined, edgesOnly: search.edgesOnly } });
+  return { q: search.q, edgesOnly: search.edgesOnly, change };
 }
 
 export function EdgeName({ edge }: { edge: string }) {
@@ -47,21 +45,15 @@ export function useInventoryScope() {
 export const NOT_READY = "Changes are off until Picket has a recent read of this controller.";
 
 export function InventoryHeader({ title, description }: { title: string; description: string }) {
-  const { edge, change } = useScope();
   const status = useControllerStatus();
-  const edges = status.data?.edges.filter((e) => !edge || edge === e.edge) ?? [];
+  const edges = status.data?.edges ?? [];
   const ready = edges.filter((e) => e.ready).length;
   let delivery = "Waiting for a controller read";
   if (ready === edges.length) delivery = "Ready";
   else if (ready > 0) delivery = "Ready on some edges";
   return (
     <>
-      <PageHeader title={title} description={description} actions={
-        <>
-          <EdgeSelector className="w-40" value={edge ?? "all"} onChange={(value) => change(value === "all" ? undefined : value)} />
-          {edge && <Button variant="ghost" asChild><Link to="/edges/$edgeId" params={{ edgeId: edge }} search={{ tab: "unifi" }}>UniFi connection</Link></Button>}
-        </>
-      } />
+      <PageHeader title={title} description={description} />
       {status.error && <p role="alert">Cannot verify controller status. {errorMessage(status.error)}</p>}
       {status.data && !edges.length && <p>Connect an edge to its UniFi controller (the edge’s UniFi tab) to read networks and devices from its console.</p>}
       {edges.map((e) => e.last_read?.error && <p key={e.edge} role="alert"><EdgeName edge={e.edge} /> · <SafeText>{e.last_read.error.detail ?? e.last_read.error.code}</SafeText></p>)}

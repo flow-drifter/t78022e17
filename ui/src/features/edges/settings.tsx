@@ -561,7 +561,7 @@ function EdgeSettingsForm({ edge, view, guard, onDeleted }: Readonly<{ edge: Edg
             {connected && (
               <p className="text-small">
                 Set DNS profiles, IPv6 DNS and destination access per network in{" "}
-                <Link to="/networks" search={{ edge: id }} className="underline underline-offset-2">Networks</Link>.
+                <Link to="/networks" className="underline underline-offset-2">Networks</Link>.
                 Verify removal of DNS redirects before stopping this edge.
               </p>
             )}
