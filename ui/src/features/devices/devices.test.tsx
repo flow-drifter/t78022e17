@@ -36,8 +36,8 @@ describe("a device", () => {
   it("opens at its one page from a record's link, on its activity, keeping the range", async () => {
     const { calls } = core();
     const { router } = renderApp("/devices/c-02?range=6h");
-    const panel = (await screen.findByRole("heading", { name: "What its queries got" }, T)).closest("section") as HTMLElement;
-    await waitFor(() => expect(panel).toHaveTextContent(/p1: \d+ quer(y|ies), last .* through plain-53\. How: network profile\./), T);
+    const panel = (await screen.findByRole("heading", { name: "Profiles used" }, T)).closest("section") as HTMLElement;
+    await waitFor(() => expect(panel).toHaveTextContent(/Kids ?Network profile ?\d+ quer(y|ies) through plain-53, last /), T);
     expect(router.state.location.pathname).toBe(`/client-devices/${EDGE}/c-02`);
     expect(router.state.location.search).toMatchObject({ range: "6h", tab: "activity" });
     expect(screen.getByRole("tab", { name: "Activity" })).toHaveAttribute("aria-selected", "true");
@@ -48,7 +48,7 @@ describe("a device", () => {
     await userEvent.setup().click(screen.getByRole("tab", { name: "Overview" }));
     const details = (await screen.findByRole("heading", { name: "Device details" }, T)).closest("section") as HTMLElement;
     expect(details).toHaveTextContent("02:aa:bb:cc:dd:02");
-    expect(screen.queryByRole("heading", { name: "What its queries got" })).toBeNull();
+    expect(screen.queryByRole("heading", { name: "Profiles used" })).toBeNull();
   });
 
   it("opens a UniFi device in the list that has it", async () => {
@@ -72,7 +72,7 @@ describe("a device", () => {
     renderApp(`/client-devices/${EDGE}/c-tablet`);
     const alias = await screen.findByLabelText("Client alias", undefined, T);
     await user.click(screen.getByRole("tab", { name: "Activity" }));
-    await screen.findByRole("heading", { name: "What its queries got" }, T);
+    await screen.findByRole("heading", { name: "Profiles used" }, T);
     expect(alias).toBeInTheDocument();
     expect(alias).not.toBeVisible();
     await user.click(screen.getByRole("tab", { name: "Overview" }));
@@ -124,8 +124,9 @@ describe("a device", () => {
     core([{ method: "GET", path: "/devices", body: { items: [{ key: mac, id: "c-quiet", mac, macs: [mac], addresses: [], ptr: null, dhcp_name: null, edge: null, last_seen: null, queries: 0, blocked: 0 }], total: 1, complete: true, next_cursor: null } }], [client("c-quiet", mac)]);
     renderApp("/devices/c-quiet");
     expect(await screen.findByRole("heading", { level: 1, name: mac }, T)).toBeInTheDocument();
-    expect(await screen.findByText("Not in the retained query log", undefined, T)).toBeInTheDocument();
-    expect(await screen.findByText(/No logged query from this device is retained in the last/, undefined, T)).toBeInTheDocument();
+    expect(await screen.findByText("No queries logged", undefined, T)).toBeInTheDocument();
+    // Nothing else is there to be empty.
+    expect(screen.queryByRole("heading", { name: "Queries over time" })).toBeNull();
   });
 
   it("shows a device that isn't on the first page of devices, last seen days ago, without reading that page", async () => {
@@ -139,7 +140,7 @@ describe("a device", () => {
     renderApp("/devices/c-old");
     expect(await screen.findByText("192.0.2.12, 192.0.2.99", undefined, T)).toBeInTheDocument();
     expect(screen.getByText(/2\.0 d ago/)).toBeInTheDocument();
-    expect(screen.queryByText("Not in the retained query log")).toBeNull();
+    expect(screen.queryByText("No queries logged")).toBeNull();
     expect(gets(calls, "/devices")).toHaveLength(0);
   });
 });

@@ -97,7 +97,7 @@ describe("UniFi assignments", () => {
     // The edge has not applied what core offers, so the panel says so rather than "Current access".
     expect(editor.getByText("Offered access")).toBeVisible();
     expect(editor.getByText(client.mac)).toBeVisible();
-    expect(editor.getByText(/The edge has not confirmed that it applies it/)).toBeVisible();
+    expect(editor.getByText(/Its edge has not confirmed it yet/)).toBeVisible();
     await user.click(editor.getByRole("button", { name: "Client Devices" }));
     await waitFor(() => expect(router.state.location.pathname).toBe("/client-devices"));
     expect(router.state.location.search).toMatchObject({ edge: "south", q: "lab" });

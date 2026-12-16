@@ -679,7 +679,7 @@ test("desktop object links, numeric columns and primary actions use the same pre
     assert.equal((await action.boundingBox()).height, 36, name);
   }
   for (const [path, title] of [
-    ["/devices/5d1c7a40-3b8e-4f26-9a71-6e0b52c4d918", "Decisions over time"],
+    ["/devices/5d1c7a40-3b8e-4f26-9a71-6e0b52c4d918", "Queries over time"],
     ["/profiles/default/trials/block-social-trial", "Would have blocked over time"],
   ]) {
     await open(page, path);

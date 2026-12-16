@@ -1,23 +1,26 @@
 // A device's Activity tab: what its logged queries asked for, and which profiles they got. Core finds
 // the records by the controller's ID of the device.
 import { useQuery } from "@tanstack/react-query";
-import { AttentionCallout } from "@/components/patterns/attention";
-import { Explain, Facts, Panel } from "@/components/patterns/page";
+import { Empty, Facts, Panel } from "@/components/patterns/page";
 import { LoadingState, RefetchError } from "@/components/patterns/states";
 import { SafeText } from "@/components/patterns/text";
 import { client, unwrap } from "@/api/http";
-import type { components } from "@/api/schema";
 import type { Window } from "@/api/types";
-import { formatNumber, formatRelative, formatSeconds } from "@/lib/format";
+import { formatNumber, formatRelative } from "@/lib/format";
+import { LIVE_TICK_MS } from "@/components/patterns/time-range";
+import { ProfilePill } from "@/features/unifi/listing";
 import { assignmentReason } from "@/features/unifi/reasons";
 import { Activity } from "./activity";
 
 /** The device in all the records its edge sent (`GET /devices/{id}`). */
 function useDevice(id: string, edge: string) {
-  return useQuery({ queryKey: ["devices", id, edge], queryFn: ({ signal }) => unwrap(client.GET("/api/ui/v1/devices/{id}", { params: { path: { id }, query: { edge } }, signal })) });
+  return useQuery({
+    queryKey: ["devices", id, edge],
+    queryFn: ({ signal }) => unwrap(client.GET("/api/ui/v1/devices/{id}", { params: { path: { id }, query: { edge } }, signal })),
+    // Until it has asked for something: its activity reads itself again from then on.
+    refetchInterval: (q) => q.state.data?.queries === 0 && LIVE_TICK_MS,
+  });
 }
-
-type ProtectionAnswer = components["schemas"]["Protection"];
 
 /** What a device's records of the range say of its profiles (`GET /devices/{id}/protection`). */
 function useProtection(id: string, edge: string, window: Window) {
@@ -27,29 +30,29 @@ function useProtection(id: string, edge: string, window: Window) {
   });
 }
 
-/** The profiles the device's logged queries got, and how the edge chose each. */
-function Observed({ answer }: Readonly<{ answer: ProtectionAnswer }>) {
-  if (answer.observed.length === 0) return <Explain>No logged query from this device is retained in the last {formatSeconds((Date.parse(answer.range.to) - Date.parse(answer.range.from)) / 1000)}.</Explain>;
-  return (
-    <div data-slot="observed" className="space-y-1">
-      <ul className="space-y-1 text-body">
-        {answer.observed.map((o) => (
-          <li key={[o.listener, o.profile, o.selected].join("/")}>
-            <SafeText mono>{o.profile ?? "no profile"}</SafeText>: {formatNumber(o.queries)} {o.queries === 1 ? "query" : "queries"}, last {formatRelative(o.last_seen)}, through <SafeText mono>{o.listener}</SafeText>. How: {o.selected ? assignmentReason(o.selected).toLowerCase() : "not recorded"}.
-          </li>
-        ))}
-      </ul>
-      {!answer.complete && <p className="text-small text-muted-foreground">Only the newest 1,000 groups of records were read; older ones are left out.</p>}
-    </div>
-  );
-}
-
-function Got({ id, edge, window }: Readonly<{ id: string; edge: string; window: Window }>) {
+/** Each profile the device's logged queries were answered under, and why the edge chose it. */
+function Profiles({ id, edge, window }: Readonly<{ id: string; edge: string; window: Window }>) {
   const protection = useProtection(id, edge, window);
+  const answer = protection.data;
   return (
-    <Panel title="What its queries got" description="The profile each got in this time range, and how the edge chose it.">
+    <Panel title="Profiles used" description="Which profile this device got in this time range, and why.">
       {protection.error && <RefetchError error={protection.error} onRetry={() => void protection.refetch()} />}
-      {!protection.error && (protection.data ? <Observed answer={protection.data} /> : <LoadingState rows={2} />)}
+      {!protection.error && !answer && <LoadingState rows={2} />}
+      {answer?.observed.length === 0 && <p className="text-small text-muted-foreground">None in this time range.</p>}
+      {!!answer?.observed.length && (
+        <ul className="space-y-2 text-body">
+          {answer.observed.map((o) => (
+            <li key={[o.listener, o.profile, o.selected].join("/")} className="flex flex-wrap items-center gap-x-3 gap-y-1">
+              <ProfilePill id={o.profile} name={o.profile ? undefined : "No profile"} />
+              <span>{o.selected ? assignmentReason(o.selected) : "Reason not recorded"}</span>
+              <span className="text-small text-muted-foreground">
+                {formatNumber(o.queries)} {o.queries === 1 ? "query" : "queries"} through <SafeText mono>{o.listener}</SafeText>, last {formatRelative(o.last_seen)}
+              </span>
+            </li>
+          ))}
+        </ul>
+      )}
+      {answer && !answer.complete && <p className="text-small text-muted-foreground">There is more in this time range than is counted here: its oldest queries are left out.</p>}
     </Panel>
   );
 }
@@ -58,19 +61,18 @@ function Got({ id, edge, window }: Readonly<{ id: string; edge: string; window: 
 export function DeviceActivity({ id, edge }: Readonly<{ id: string; edge: string }>) {
   const device = useDevice(id, edge);
   const seen = device.data;
+  if (seen?.queries === 0)
+    return <Empty title="No queries logged">Nothing this device asked for is in the query log. Its profile&apos;s Query log setting decides which of its queries are kept.</Empty>;
   return (
     <div className="space-y-4">
       {device.error && <RefetchError error={device.error} onRetry={() => void device.refetch()} />}
-      {seen?.queries === 0 && (
-        <AttentionCallout item={{ tone: "info", title: "Not in the retained query log", effect: "No logged query from this device is retained, so there is no activity to show." }} />
-      )}
       <Activity device={id} edge={edge}>
-        {(window) => <Got id={id} edge={edge} window={window} />}
+        {(window) => <Profiles id={id} edge={edge} window={window} />}
       </Activity>
-      {!!seen?.queries && (
+      {seen && (
         <Facts
           items={[
-            ["Asked from", <SafeText key="addresses" mono>{seen.addresses.join(", ") || "—"}</SafeText>],
+            ["Addresses it asked from", <SafeText key="addresses" mono>{seen.addresses.join(", ") || "—"}</SafeText>],
             ["Last query", seen.last_seen ? formatRelative(seen.last_seen) : "—"],
           ]}
         />

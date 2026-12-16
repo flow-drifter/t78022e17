@@ -74,15 +74,15 @@ function Summary({
   return (
     <div className="space-y-4">
       <div className="grid gap-3 sm:grid-cols-3">
-        <Figure label="Queries logged" value={formatCompact(summary.queries)} hint="Only queries the profile's query log keeps are counted." />
+        <Figure label="Queries logged" value={formatCompact(summary.queries)} hint="Only those its profile's Query log setting keeps." />
         <Figure label="Blocked" value={formatCompact(summary.blocked)} />
         <Figure label="Share blocked" value={rate === null ? "—" : formatPercent(rate)} hint={rate === null ? "No queries in this time range" : undefined} />
       </div>
-      <Panel title="Decisions over time">
+      <Panel title="Queries over time">
         <TimeSeriesChart
           lines={summary.decisions}
           kind="stacked"
-          ariaLabel="Decisions over time"
+          ariaLabel="Queries over time"
           specs={[{ match: () => true, label: (l) => label(DECISION, l.labels.decision ?? l.name), color: (l) => DECISION_COLOR[l.labels.decision ?? l.name] }]}
           interval={interval}
           zone={zone}
@@ -119,9 +119,9 @@ export function Activity({ device, edge, children }: Readonly<{ device: string; 
       <TimeRangeBar {...inv.bar} />
       {substituted && (
         <Explain>
-          This summary can only be read for the last hour, 6 hours, 24 hours or 3 days; it shows the last 24 hours. The query list takes any interval:{" "}
+          Activity covers the last hour, 6 hours, 24 hours or 3 days, so this is the last 24 hours. Queries takes any time range:{" "}
           <Link to="/queries" search={{ ...requested, edge, device }} className="underline underline-offset-2">
-            open the queries of the range you chose
+            open the one you chose
           </Link>
           .
         </Explain>
@@ -141,7 +141,7 @@ export function Activity({ device, edge, children }: Readonly<{ device: string; 
       </QueryView>
       <p className="text-small text-muted-foreground">
         <Link to="/queries" search={links} className="underline underline-offset-2">
-          See every query in this range
+          See all its queries in this time range
         </Link>
       </p>
     </div>
