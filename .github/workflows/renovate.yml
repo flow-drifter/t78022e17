@@ -11,6 +11,7 @@ on:
       - .github/renovate.json5
       - .github/workflows/renovate.yml
       - scripts/ci-versions.env
+      - scripts/renovate-image.env
       - scripts/install-ci-tool.sh
 permissions:
   contents: read
@@ -33,7 +34,7 @@ jobs:
 
       - name: Check the configuration
         run: |
-          . scripts/ci-versions.env
+          . scripts/renovate-image.env
           docker run --rm -v "$PWD:/repo:ro" -w /repo "$RENOVATE_IMAGE" renovate-config-validator --strict --no-global .github/renovate.json5
 
       # The `local` platform reads this checkout and changes nothing.
@@ -41,7 +42,7 @@ jobs:
         env:
           GITHUB_COM_TOKEN: ${{ github.token }}
         run: |
-          . scripts/ci-versions.env
+          . scripts/renovate-image.env
           mkdir -m 777 "$RUNNER_TEMP/renovate"
           docker run --rm -v "$PWD:/repo:ro" -w /repo -v "$RUNNER_TEMP/renovate:/out" \
             -e GITHUB_COM_TOKEN -e RENOVATE_DOCKER_MAX_PAGES -e RENOVATE_PLATFORM=local \
@@ -77,6 +78,6 @@ jobs:
           RENOVATE_USERNAME: github-actions[bot]
           RENOVATE_GIT_AUTHOR: github-actions[bot] <41898282+github-actions[bot]@users.noreply.github.com>
         run: |
-          . scripts/ci-versions.env
+          . scripts/renovate-image.env
           docker run --rm -e RENOVATE_TOKEN -e RENOVATE_REPOSITORIES -e RENOVATE_USERNAME -e RENOVATE_GIT_AUTHOR \
             -e RENOVATE_DOCKER_MAX_PAGES -e RENOVATE_ONBOARDING=false -e RENOVATE_REQUIRE_CONFIG=required "$RENOVATE_IMAGE"
