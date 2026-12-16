@@ -30,7 +30,7 @@ import { CopyValue } from "@/features/network/copy";
 import { useReadAgainWhenSilent } from "@/features/network/freshness";
 import { dohUrl, dotName, encryptedDns } from "@/features/network/edge-dns";
 import { InterfaceInventory } from "@/features/network/interface-inventory";
-import { cpuPercent, firewallFill, ratioPercent, spoolAge, swapBackingLabel } from "./charts";
+import { cpuPercent, firewallFill, firewallSetLabel, ratioPercent, spoolAge, swapBackingLabel } from "./charts";
 import { conditionTone, conditionWords, conditionsOf, connectionWords, diagLogWords, eventWords, pendingRequest, releaseNextWords, releaseOf } from "./facts";
 import { EDGES, edgeFollowKey, type EdgeTab } from "./search";
 import { EdgeSettings } from "./settings";
@@ -385,12 +385,12 @@ function Traffic({ edge }: { edge: EdgeView }) {
         />
         <MetricPanel
           title="Firewall set fill"
-          description="How full the set of addresses the firewall lets through is. When it is full, new destinations may not be let through."
+          description="How full each set of addresses the firewall lets through is. When a set is full, new destinations using it may not be let through."
           series={["fw.entries", "fw.max"]}
           investigation={inv}
           transform={firewallFill}
           format={(v) => formatPercent(v, 0)}
-          specs={[{ match: () => true, label: "entries ÷ set size" }]}
+          specs={[{ match: () => true, label: firewallSetLabel }]}
           boundaries={[{ kind: "limit", label: "The set is full", value: 1 }]}
         />
         <MetricPanel

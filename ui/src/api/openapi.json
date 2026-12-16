@@ -11713,14 +11713,16 @@
             "family": "picket_fw_entries",
             "kind": "gauge",
             "labels": [
-              "edge"
+              "edge",
+              "set"
             ]
           },
           "fw.max": {
             "family": "picket_fw_max",
             "kind": "gauge",
             "labels": [
-              "edge"
+              "edge",
+              "set"
             ]
           },
           "fw.mon_rejects": {

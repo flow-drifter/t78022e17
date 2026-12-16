@@ -14,7 +14,7 @@ import { clearFollows } from "@/features/rollout/follow";
 import { edgeView } from "@/test/local-core";
 import { CONFIG, EDGE, EDGE_B, EDGE_ID, GATEWAY_ID, STATUS, edgeStatus, networkCore, page, releaseState } from "@/features/network/testing";
 import { inventoryWords } from "@/features/network/interface-inventory";
-import { cpuPercent, firewallFill, spoolAge } from "./charts";
+import { cpuPercent, firewallFill, firewallSetLabel, spoolAge } from "./charts";
 import { KEY_RE, conditionTone, conditionWords, conditionsOf, connectionWords, detailText, diagLogWords, eventWords, verdictTotal } from "./facts";
 import { parseEdgeSearch, parseNewEdgeSearch } from "./search";
 import { EDGE_LAYERS, edgeProvenance, validateEdge, withoutUnchangedUnifi } from "./settings";
@@ -103,11 +103,20 @@ describe("what an edge's status says, in words", () => {
   });
 
   it("derives the charts' lines: processor share, spool age and firewall set fill", () => {
-    const line = (name: string, points: [number, number | null][]): ChartLine => ({ name, labels: {}, points });
+    const line = (name: string, points: [number, number | null][], labels: Record<string, string> = {}): ChartLine => ({ name, labels, points });
     expect(cpuPercent([line("cpu_ms.edge", [[0, 150], [30, 300]])])[0]!.points).toEqual([[0, 0.5], [30, 1]]);
     expect(spoolAge([line("spool.oldest_ts", [[1000, 400], [1030, 0]])])[0]!.points).toEqual([[1000, 600], [1030, null]]);
-    expect(firewallFill([line("fw.entries", [[0, 50]]), line("fw.max", [[0, 200]])])[0]!.points).toEqual([[0, 0.25]]);
-    expect(firewallFill([line("fw.entries", [[0, 50]])])).toEqual([]);
+    const fills = firewallFill([
+      line("fw.entries", [[0, 0]], { set: "picket-g4" }),
+      line("fw.entries", [[0, 200]], { set: "picket4" }),
+      line("fw.max", [[0, 200]], { set: "picket4" }),
+      line("fw.max", [[0, 200]], { set: "picket-g4" }),
+    ]);
+    expect(fills.map((l) => [l.labels.set, firewallSetLabel(l), l.points])).toEqual([
+      ["picket4", "per-device IPv4", [[0, 1]]],
+      ["picket-g4", "shared IPv4", [[0, 0]]],
+    ]);
+    expect(firewallFill([line("fw.entries", [[0, 50]], { set: "picket4" })])).toEqual([]);
   });
 });
 
@@ -637,45 +646,59 @@ describe("an edge's page", () => {
     expect(text).not.toMatch(/Alert boundary/);
   });
 
-  it("charts host swap split by disk vs. zram alongside zram physical RAM", async () => {
+  async function trafficSeriesLegend(panelTitle: string, bySeries: Record<string, { labels: Record<string, string>; value: number }[]>) {
     const now = Math.floor(Date.now() / 1000);
-    const pt = (v: number): [number, number][] => [
-      [now - 300, v],
-      [now, v],
-    ];
     networkCore({}, [
       {
         method: "GET",
         path: "/metrics",
-        body: (c: Call) => {
-          const asked = (c.query.get("series") ?? "").split(",");
-          const series: ChartLine[] = [];
-          if (asked.includes("host_swap_used")) {
-            series.push({ name: "host_swap_used", labels: { backing: "disk" }, edge: EDGE_ID, points: pt(1_100_000_000) });
-            series.push({ name: "host_swap_used", labels: { backing: "zram" }, edge: EDGE_ID, points: pt(0) });
-          }
-          if (asked.includes("host_swap_size")) {
-            series.push({ name: "host_swap_size", labels: { backing: "disk" }, edge: EDGE_ID, points: pt(2_000_000_000) });
-            series.push({ name: "host_swap_size", labels: { backing: "zram" }, edge: EDGE_ID, points: pt(1_500_000_000) });
-          }
-          if (asked.includes("host_zram_mem_used")) {
-            series.push({ name: "host_zram_mem_used", labels: {}, edge: EDGE_ID, points: pt(12_288) });
-          }
-          return { step_s: 300, series };
-        },
+        body: (c: Call) => ({
+          step_s: 300,
+          series: (c.query.get("series") ?? "")
+            .split(",")
+            .flatMap((name): ChartLine[] =>
+              (bySeries[name] ?? []).map(({ labels, value }) => ({
+                name,
+                labels,
+                edge: EDGE_ID,
+                points: [
+                  [now - 300, value],
+                  [now, value],
+                ],
+              })),
+            ),
+        }),
       },
     ]);
     renderApp(`/unifi-devices/${GATEWAY_ID}/traffic`);
-    const heading = await screen.findByRole("heading", { name: "Swap of the machine" }, T);
+    const heading = await screen.findByRole("heading", { name: panelTitle }, T);
     const panel = heading.closest("section, [data-slot=card]") as HTMLElement;
     const legend = await within(panel).findByRole("list", { name: "Series" }, T);
-    expect(within(legend).getAllByRole("listitem").map((li) => li.textContent)).toEqual([
-      "disk used",
-      "zram used",
-      "disk size",
-      "zram size",
-      "zram RAM",
-    ]);
+    return within(legend).getAllByRole("listitem").map((li) => li.textContent);
+  }
+
+  it("charts host swap split by disk vs. zram alongside zram physical RAM", async () => {
+    const items = await trafficSeriesLegend("Swap of the machine", {
+      host_swap_used: [
+        { labels: { backing: "disk" }, value: 1_100_000_000 },
+        { labels: { backing: "zram" }, value: 0 },
+      ],
+      host_swap_size: [
+        { labels: { backing: "disk" }, value: 2_000_000_000 },
+        { labels: { backing: "zram" }, value: 1_500_000_000 },
+      ],
+      host_zram_mem_used: [{ labels: {}, value: 12_288 }],
+    });
+    expect(items).toEqual(["disk used", "zram used", "disk size", "zram size", "zram RAM"]);
+  });
+
+  it("charts firewall set fill per set rather than diluting across empty sets", async () => {
+    const sets = ["picket4", "picket6", "picket-g4", "picket-g6"];
+    const items = await trafficSeriesLegend("Firewall set fill", {
+      "fw.entries": sets.map((set) => ({ labels: { set }, value: set === "picket4" ? 262_144 : 0 })),
+      "fw.max": sets.map((set) => ({ labels: { set }, value: 262_144 })),
+    });
+    expect(items).toEqual(["per-device IPv4", "per-device IPv6", "shared IPv4", "shared IPv6"]);
   });
 
   it("History says what happened in words, newest first", async () => {

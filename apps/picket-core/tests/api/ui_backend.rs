@@ -1437,3 +1437,127 @@ async fn host_swap_series_have_host_scope_and_split_backings() {
     assert!(ch["series"].as_array().unwrap().is_empty(), "{ch}");
     assert!(ch["boundaries"].as_array().unwrap().is_empty(), "{ch}");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn firewall_set_series_split_by_set_and_bound_per_set() {
+    use common::edge::{heartbeat, hello};
+    let c = core().await;
+    let edge = FakeEdge::registered(&c, "ucg-fw").await;
+    let (mut ws, _) = edge.session(hello("b1")).await;
+    let mut hb = heartbeat("b1", jiff::Timestamp::now(), 3000, 0);
+    hb["fw"] = json!({
+        "sets": {
+            "picket4": {"entries": 262_144u64, "max": 262_144u64},
+            "picket6": {"entries": 0u64, "max": 262_144u64},
+            "picket-g4": {"entries": 0u64, "max": 262_144u64},
+            "picket-g6": {"entries": 0u64, "max": 262_144u64},
+        },
+        "rejects": 5u64,
+        "mon_rejects": 0u64,
+    });
+    common::edge::send(&mut ws, json!({"type": "heartbeat", "data": hb})).await;
+
+    let query = || async {
+        get(
+            &c,
+            &format!("/metrics?series=fw.entries,fw.max&window=1h&edge={}", edge.id),
+        )
+        .await
+    };
+    until("the firewall heartbeat stored", || async {
+        let (_, chart) = query().await;
+        chart["series"]
+            .as_array()
+            .is_some_and(|s| s.iter().any(|l| l["name"] == "fw.entries"))
+    })
+    .await;
+
+    let (st, chart) = query().await;
+    assert_eq!(st, StatusCode::OK, "{chart}");
+    let series = chart["series"].as_array().unwrap();
+    for set in ["picket4", "picket6", "picket-g4", "picket-g6"] {
+        assert!(
+            series
+                .iter()
+                .any(|l| l["name"] == "fw.entries" && l["labels"]["set"] == set),
+            "missing fw.entries for {set}: {chart}"
+        );
+        assert!(
+            series
+                .iter()
+                .any(|l| l["name"] == "fw.max" && l["labels"]["set"] == set),
+            "missing fw.max for {set}: {chart}"
+        );
+    }
+    let last_val = |name: &str, set: &str| {
+        series
+            .iter()
+            .find(|l| l["name"] == name && l["labels"]["set"] == set)
+            .and_then(|l| l["points"].as_array())
+            .and_then(|pts| pts.iter().rev().find_map(|p| p[1].as_f64()))
+    };
+    assert_eq!(last_val("fw.entries", "picket4"), Some(262_144.0));
+    assert_eq!(last_val("fw.entries", "picket6"), Some(0.0));
+    assert_eq!(last_val("fw.max", "picket4"), Some(262_144.0));
+
+    // All four sets share max=262_144: one per-set limit line at 262_144 (never the 4x sum).
+    let limits: Vec<&Value> = chart["boundaries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|b| b["series"] == "fw.entries" && b["kind"] == "limit")
+        .collect();
+    assert_eq!(limits.len(), 1, "{limits:?}");
+    assert_eq!(limits[0]["label"], "Firewall set size");
+    assert_eq!(limits[0]["value"], 262_144.0);
+
+    // Differing set caps on another edge emit one labelled limit per set.
+    let mixed = FakeEdge::registered(&c, "ucg-mixed").await;
+    let (mut ws2, _) = mixed.session(hello("b1")).await;
+    let mut hb2 = heartbeat("b1", jiff::Timestamp::now(), 3000, 0);
+    hb2["fw"] = json!({
+        "sets": {
+            "picket4": {"entries": 100u64, "max": 65_536u64},
+            "picket6": {"entries": 50u64, "max": 262_144u64},
+        },
+        "rejects": 0u64,
+        "mon_rejects": 0u64,
+    });
+    common::edge::send(&mut ws2, json!({"type": "heartbeat", "data": hb2})).await;
+    until("mixed firewall heartbeat stored", || async {
+        let (_, ch) = get(
+            &c,
+            &format!("/metrics?series=fw.entries&window=1h&edge={}", mixed.id),
+        )
+        .await;
+        ch["series"]
+            .as_array()
+            .is_some_and(|s| s.iter().any(|l| l["name"] == "fw.entries"))
+    })
+    .await;
+    let (st, ch) = get(
+        &c,
+        &format!("/metrics?series=fw.entries&window=1h&edge={}", mixed.id),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{ch}");
+    let mixed_limits: Vec<&Value> = ch["boundaries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|b| b["series"] == "fw.entries" && b["kind"] == "limit")
+        .collect();
+    assert_eq!(mixed_limits.len(), 2, "{mixed_limits:?}");
+    assert!(
+        mixed_limits
+            .iter()
+            .any(|b| b["label"] == "Firewall set size (picket4)" && b["value"] == 65_536.0),
+        "{mixed_limits:?}"
+    );
+    assert!(
+        mixed_limits
+            .iter()
+            .any(|b| b["label"] == "Firewall set size (picket6)" && b["value"] == 262_144.0),
+        "{mixed_limits:?}"
+    );
+}

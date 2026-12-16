@@ -61,7 +61,7 @@ describe("the demo's example data", () => {
 
   it("labels the lines of charts that are split by a label", () => {
     const { get } = demo();
-    const split = { convergence_lag_s: "kind", activations_failed: "kind", fw_drift: "kind", fw_servfail: "cause", host_swap_used: "backing", host_swap_size: "backing", "disk.ssd_dir.parts": "part" };
+    const split = { "fw.entries": "set", "fw.max": "set", convergence_lag_s: "kind", activations_failed: "kind", fw_drift: "kind", fw_servfail: "cause", host_swap_used: "backing", host_swap_size: "backing", "disk.ssd_dir.parts": "part" };
     const ofCore = { core_host_swap_used: "backing", core_host_swap_size: "backing", store_bytes: "part", log_dropped: "reason", "logs.dropped": "reason", wire_mismatch: "kind", dnssec_results: "outcome", dnssec_coverage: "class", retro_hits: "feed" };
     for (const [series, scope] of [[split, "&edge=e-home"], [ofCore, ""]] as const)
       for (const [name, label] of Object.entries(series)) {

@@ -107,6 +107,8 @@ const E_KIND: &[&str] = &["edge", "kind"];
 const E_BACKING: &[&str] = &["edge", "backing"];
 /// What holds Picket's bytes on an edge's SSD: `bundles`, `spool`, `verdicts`, `logs` (#248).
 const E_PART: &[&str] = &["edge", "part"];
+/// Timed firewall set name: `picket4`, `picket6`, `picket-g4`, `picket-g6`.
+const E_SET: &[&str] = &["edge", "set"];
 const BACKING: &[&str] = &["backing"];
 const PROVIDER: &[&str] = &["provider"];
 const PROVIDER_RESULT: &[&str] = &["provider", "result"];
@@ -191,8 +193,8 @@ pub const HEARTBEAT_SERIES: &[Series] = &[
     s("host_cpu_count", Gauge, E),
     s("cgroup_mem_limit", Gauge, E),
     s("cgroup_cpu_throttled_ms", Counter, E),
-    s("fw.entries", Gauge, E),
-    s("fw.max", Gauge, E),
+    s("fw.entries", Gauge, E_SET),
+    s("fw.max", Gauge, E_SET),
     s("fw.rejects", Counter, E),
     s("fw.mon_rejects", Counter, E),
 ];

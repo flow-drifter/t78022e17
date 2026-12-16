@@ -39,23 +39,55 @@ export function spoolAge(lines: ChartLine[]): DerivedLine[] {
     }));
 }
 
-/** Firewall set fill: `fw.entries ÷ fw.max` per step. */
+const FW_SET_ORDER = ["picket4", "picket6", "picket-g4", "picket-g6"] as const;
+
+/** Label for a timed firewall set (`fw.entries` / `fw.max`'s `set` label). */
+export const FW_SET_LABELS: Record<string, string> = {
+  picket4: "per-device IPv4",
+  picket6: "per-device IPv6",
+  "picket-g4": "shared IPv4",
+  "picket-g6": "shared IPv6",
+};
+
+export function firewallSetLabel(l: ChartLine): string {
+  const set = l.labels.set;
+  return set ? (FW_SET_LABELS[set] ?? set) : "entries ÷ set size";
+}
+
+function fwSetRank(set: string | undefined): number {
+  const i = FW_SET_ORDER.indexOf(set as (typeof FW_SET_ORDER)[number]);
+  return i === -1 ? FW_SET_ORDER.length : i;
+}
+
+function fwPairKey(l: ChartLine): string {
+  return `${l.edge ?? ""}\0${l.labels.set ?? ""}`;
+}
+
+/** Firewall set fill: `fw.entries ÷ fw.max` per step, one line per set. */
 export function firewallFill(lines: ChartLine[]): DerivedLine[] {
-  const entries = lines.find((l) => l.name === "fw.entries");
-  const max = lines.find((l) => l.name === "fw.max");
-  if (!entries || !max) return [];
-  const maxBy = new Map(max.points.map(([t, v]) => [t, v]));
-  return [
-    {
-      ...entries,
-      name: "fill",
-      sources: [entries.name, max.name],
-      points: entries.points.map(([t, v]) => {
-        const m = maxBy.get(t);
-        return [t, v === null || !m ? null : v / m];
-      }),
-    },
-  ];
+  const maxByKey = new Map<string, ChartLine>();
+  for (const l of lines) {
+    if (l.name === "fw.max") maxByKey.set(fwPairKey(l), l);
+  }
+  return lines
+    .filter((l) => l.name === "fw.entries")
+    .sort((a, b) => fwSetRank(a.labels.set) - fwSetRank(b.labels.set) || (a.labels.set ?? "").localeCompare(b.labels.set ?? ""))
+    .flatMap((entries): DerivedLine[] => {
+      const max = maxByKey.get(fwPairKey(entries));
+      if (!max) return [];
+      const maxBy = new Map(max.points.map(([t, v]) => [t, v]));
+      return [
+        {
+          ...entries,
+          name: "fill",
+          sources: [entries.name, max.name],
+          points: entries.points.map(([t, v]) => {
+            const m = maxBy.get(t);
+            return [t, v === null || !m ? null : v / m];
+          }),
+        },
+      ];
+    });
 }
 
 /** Label for a host swap backing (`disk` or `zram`), used by edge and core swap charts. */

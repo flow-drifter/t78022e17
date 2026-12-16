@@ -147,10 +147,10 @@ pub enum HandOff {
     Later(&'static str),
 }
 
-/// What the edge learns from picket-edge-helper before each heartbeat (api.md §3). All `None`
+/// What the edge learns from picket-edge-helper before each heartbeat. All `None`
 /// without a helper. The foundation turns `cpu_ms` into a counter that survives helper restarts
 /// by adding up the growth it sees per pid.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct HelperSnapshot {
     /// The helper's pid (from `SO_PEERCRED` on its socket).
     pub pid: Option<u32>,

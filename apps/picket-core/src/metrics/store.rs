@@ -338,9 +338,12 @@ pub fn flatten(edge: &str, hb: &Heartbeat) -> Vec<(String, Labels, Value)> {
             h.cgroup_cpu_throttled_us.map(|us| us / 1000),
         );
     }
-    if let Some(fw) = hb.fw {
-        num("fw.entries", &base, Some(fw.entries));
-        num("fw.max", &base, Some(fw.max));
+    if let Some(fw) = &hb.fw {
+        for (set, stats) in &fw.sets {
+            let l = labels(edge, &[("set", set)]);
+            num("fw.entries", &l, Some(stats.entries));
+            num("fw.max", &l, Some(stats.max));
+        }
         num("fw.rejects", &base, Some(fw.rejects));
         num("fw.mon_rejects", &base, Some(fw.mon_rejects));
     }

@@ -277,7 +277,7 @@ fn full_heartbeat(ts: Timestamp) -> Value {
                  "swap_disk_size": next(), "swap_disk_used": next(),
                  "swap_zram_size": next(), "swap_zram_used": next(),
                  "zram_mem_used": next()},
-        "fw": {"entries": next(), "max": next(), "rejects": next(), "mon_rejects": next()},
+        "fw": {"sets": {KEY: {"entries": next(), "max": next()}}, "rejects": next(), "mon_rejects": next()},
         "have": {}, "conditions": [], "applied": {}
     })
 }
@@ -327,6 +327,8 @@ const RENAMED: &[(&str, &str)] = &[
     ("disk.ssd_parts.spool", "disk.ssd_dir.parts"),
     ("disk.ssd_parts.verdicts", "disk.ssd_dir.parts"),
     ("disk.ssd_parts.logs", "disk.ssd_dir.parts"),
+    ("fw.sets.entries", "fw.entries"),
+    ("fw.sets.max", "fw.max"),
 ];
 
 /// Series core works out from two heartbeats, so one heartbeat's flattening doesn't yield them.

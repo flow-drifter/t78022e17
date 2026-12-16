@@ -591,11 +591,19 @@ pub struct SsdParts {
     pub logs: u64,
 }
 
+/// Entry count and capacity of one timed firewall set.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
-pub struct FwStats {
+pub struct FwSetStats {
     pub entries: u64,
     pub max: u64,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FwStats {
+    /// Fill of each timed firewall set, keyed by set name (`picket4`, `picket6`, `picket-g4`, `picket-g6`).
+    pub sets: BTreeMap<String, FwSetStats>,
     pub rejects: u64,
     pub mon_rejects: u64,
 }
