@@ -6,6 +6,9 @@
   minimumReleaseAge: "3 days",
   labels: ["dependencies"],
   semanticCommits: "disabled",
+  // Its token can't set commit statuses. Trying stops the run with "Repository has changed" before
+  // the pull request is opened.
+  statusCheckNames: { minimumReleaseAge: null, artifactError: null },
   // Dependabot reports vulnerabilities.
   vulnerabilityAlerts: { enabled: false },
   prBodyNotes: ["A maintainer has to start the checks with **Approve workflows to run**."],
