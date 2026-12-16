@@ -260,7 +260,7 @@ function Inventory({ infrastructure }: { infrastructure: boolean }) {
       {() => <NotListed title="Device not listed">No edge’s UniFi controller lists a device with this ID now. A controller gives a device it forgot and found again a new ID.</NotListed>}
     </QueryView>
   </EditorPage>;
-  const unlisted = devices.data && edges.data?.filter(e => !rows.some(d => d.parent && d.edge === e.id) &&
+  const unlisted = infrastructure && devices.data && edges.data?.filter(e => !rows.some(d => d.parent && d.edge === e.id) &&
     (!q || [e.name, e.id].some(name => name?.toLowerCase().includes(q.trim().toLowerCase()))));
   return (
     <div className="space-y-4">
@@ -279,7 +279,7 @@ function Inventory({ infrastructure }: { infrastructure: boolean }) {
         <Button type="button" variant={edgesOnly ? "default" : "outline"} aria-pressed={!!edgesOnly}
           onClick={() => void navigate({ to: "/unifi-devices", search: { q, edgesOnly: !edgesOnly || undefined } })}>Edges only</Button>}
       </form>
-      {!!unlisted?.length && <UnlistedEdges edges={unlisted} />}
+      {!!unlisted && unlisted.length > 0 && <UnlistedEdges edges={unlisted} />}
       <QueryView query={devices} what={title} rows={5}>
         {() => <AssignmentList label={title} noun="Device" column="Assigned by"
           more={{ limit, onMore: () => setLimit(limit + 100) }} entries={matches.devices.map(d => ({

@@ -636,6 +636,16 @@ describe("Site-specific device details", () => {
     expect(screen.getByRole("link", { name: "Check the UniFi connection of South" })).toHaveAttribute("href", "/unifi-devices/gw-south/unifi");
   });
 
+  it("leaves the edges without a gateway row to UniFi Devices", async () => {
+    inventory(false, [{ path: "/edges", body: { items: [{ ...north, gateway_id: null }], next_cursor: null } }, { path: "/unifi/devices", body: [] }]);
+    const { router, queryClient } = renderApp("/unifi-devices");
+    expect(await screen.findByRole("link", { name: "Finish setup of North" }, T)).toBeVisible();
+    await act(() => router.navigate({ to: "/client-devices" }));
+    expect(await screen.findByRole("button", { name: client.name }, T)).toBeVisible();
+    expect(queryClient.getQueryData(["edges"])).toBeDefined();
+    expect(screen.queryByRole("link", { name: "Finish setup of North" })).toBeNull();
+  });
+
   it("reports the edge's activation after reopening its controller tab", async () => {
     const { calls } = inventory(true, [{ path: "/unifi/writes", body: [{
       ...scope, id: "write1", state: "verified", requested_at: seen, verified_at: seen,
