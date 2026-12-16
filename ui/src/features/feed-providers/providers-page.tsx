@@ -18,13 +18,14 @@ import { useEntities, useProviderStatuses } from "@/api/queries";
 import type { FeedProviderDef, ProviderStatus } from "@/api/types";
 import { formatNumber } from "@/lib/format";
 import { escapeControl } from "@/lib/text";
-import { PROVIDER_STATE, pendingByProvider, providerState, providerUrl, triggerLabel, type ProviderState } from "./data";
+import { PresetOf } from "@/features/presets/preset-link";
+import { PROVIDER_STATE, pendingByProvider, providerState, providerUrl, triggerLabel, useFeedPresets, type ProviderState } from "./data";
 
 type Row = FeedProviderDef & { st?: ProviderStatus; state: ProviderState | null; pending: number | null };
 
 const RANK: Record<ProviderState, number> = { failing: 0, incomplete: 1, paused: 2, checking: 3, off: 4, ok: 5 };
 
-function columns(reading: boolean): Column<Row>[] {
+function columns(reading: boolean, presets: React.ComponentProps<typeof PresetOf>["presets"]): Column<Row>[] {
   return [
     {
       id: "provider",
@@ -32,7 +33,7 @@ function columns(reading: boolean): Column<Row>[] {
       priority: "primary",
       sort: (a, b) => (a.name || a.id || "").localeCompare(b.name || b.id || ""),
       cell: (p) => (
-        <span className="flex min-w-0 flex-col gap-0.5">
+        <span className="flex min-w-0 flex-col items-start gap-0.5">
           <span className="flex flex-wrap items-center gap-x-2 gap-y-0.5">
             <Link to="/feed-providers/$providerId" params={{ providerId: p.id ?? "" }} className="font-medium underline underline-offset-2">
               <SafeText>{p.name || p.id}</SafeText>
@@ -40,6 +41,7 @@ function columns(reading: boolean): Column<Row>[] {
             {p.system && <StatusBadge>System</StatusBadge>}
           </span>
           <span className="font-mono text-caption text-muted-foreground">{escapeControl(p.id ?? "")}</span>
+          <PresetOf kind="feed" def={p} presets={presets} />
         </span>
       ),
     },
@@ -105,6 +107,7 @@ export function FeedProvidersPage() {
   const statuses = useProviderStatuses();
   const feeds = useEntities("feeds");
   const bundles = useEntities("bundles");
+  const presets = useFeedPresets();
   const { text, inputKey, inputProps } = useListFilter("/feed-providers");
   const byId = React.useMemo(() => new Map((statuses.data ?? []).map((s) => [s.provider, s])), [statuses.data]);
   const pending = React.useMemo(() => (feeds.data && bundles.data ? pendingByProvider(feeds.data, bundles.data) : null), [feeds.data, bundles.data]);
@@ -183,7 +186,7 @@ export function FeedProvidersPage() {
           {() => (
             <CollectionTable
               label="Feed providers"
-              columns={columns(statuses.isPending)}
+              columns={columns(statuses.isPending, presets.data)}
               rows={shown}
               rowKey={(p) => p.id ?? ""}
               rowLabel={(p) => p.name || p.id || ""}

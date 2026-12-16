@@ -5,7 +5,7 @@ import { describe, expect, it } from "vitest";
 import { screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { W5 } from "@/test/core-w5";
-import { T, tab, type Rec } from "@/test/helpers";
+import { T, entityStore, tab, type Rec } from "@/test/helpers";
 import { lookupCore } from "@/test/lookup-core";
 import { mockApi, mutations } from "@/test/mock-api";
 import { netCore } from "@/test/net-core";
@@ -18,7 +18,9 @@ const QUAD9 = { id: "quad9", name: "Quad9", preset: { id: "quad9", params: {} } 
 function core() {
   const net = netCore([ECS], [SYSTEM_GROUP, QUAD9]);
   const providers = lookupCore([(W5["/lookup-providers/q9/resolved"] as { stored: Rec }).stored]);
-  return mockApi([...net.routes, ...providers.routes]);
+  const hagezi = mockApi().fixtures["/feed-providers/hagezi"] as Rec;
+  const feedProviders = entityStore("feed-providers", [{ ...hagezi, preset: { id: "hagezi" } }]);
+  return mockApi([...net.routes, ...providers.routes, ...feedProviders.routes]);
 }
 
 /** A preset's entry on the page, by its anchor (where badges link). */
@@ -104,5 +106,21 @@ describe("the Presets page", () => {
     expect(router.state.location.hash).toBe("group-quad9");
     expect(tab(/^Upstream groups/)).toHaveAttribute("aria-selected", "true");
     await waitFor(() => expect(entry("group-quad9")).not.toBeNull(), T);
+  });
+
+  it.each([
+    ["/lookup-providers", "Quad9 (quad9)", "lookup-dns-quad9", /^Lookup providers/],
+    ["/lookup-providers/q9", "Quad9 (quad9)", "lookup-dns-quad9", /^Lookup providers/],
+    ["/feed-providers", "HaGeZi Threat Intelligence Feeds and Multi ULTIMATE (hagezi)", "feed-hagezi", /^Feed providers/],
+    ["/feed-providers/hagezi", "HaGeZi Threat Intelligence Feeds and Multi ULTIMATE (hagezi)", "feed-hagezi", /^Feed providers/],
+  ])("is where a provider's badge on %s leads, at its preset's entry", async (path, preset, anchor, kind) => {
+    const user = userEvent.setup();
+    core();
+    const { router } = renderApp(path);
+    await user.click(await screen.findByRole("link", { name: `Preset: ${preset}` }, T));
+    await waitFor(() => expect(router.state.location.pathname).toBe("/presets"), T);
+    expect(router.state.location.hash).toBe(anchor);
+    expect(tab(kind)).toHaveAttribute("aria-selected", "true");
+    await waitFor(() => expect(entry(anchor)).not.toBeNull(), T);
   });
 });

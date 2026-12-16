@@ -24,9 +24,10 @@ import { EditFrame, draftLock, marked } from "@/features/lists/edit-frame";
 import { NotSaved, useListsForm, type Inherit } from "@/features/lists/entity-form";
 import { FEED_PROVIDER_LAYERS, presetRefOf, sameJson, type PresetRef } from "@/features/lists/inherit";
 import type { FeedProviderSearch } from "@/features/lists/search";
+import { PresetOf } from "@/features/presets/preset-link";
 import { ProviderActivity } from "./activity";
 import { ProviderAdvanced } from "./advanced";
-import { PROVIDER_STATE, getProviderResolved, moduleDisplay, moduleFacts, pendingReview, providerFollowKey, providerState, triggerLabel, useProviderDraftResolved, useResolvedFeedProvider } from "./data";
+import { PROVIDER_STATE, getProviderResolved, moduleDisplay, moduleFacts, pendingReview, providerFollowKey, providerState, triggerLabel, useFeedPresets, useProviderDraftResolved, useResolvedFeedProvider } from "./data";
 import { ProviderInherits, presetNote } from "./inherits";
 import { FileBrowser, SelectionRules } from "./files";
 import { CheckNowButton, CheckProgress, ProviderOverview, type CheckAsked } from "./overview";
@@ -295,6 +296,7 @@ export function FeedProviderPage() {
   const provider = useEntity("feed-providers", providerId);
   const resolved = useResolvedFeedProvider(providerId);
   const modules = useDownloadModules();
+  const presets = useFeedPresets();
   const statuses = useProviderStatuses();
   // What Check now was asked and came to: shown above the tabs, whichever tab is open.
   const [asked, setAsked] = React.useState<CheckAsked>({ since: null, note: null });
@@ -322,6 +324,7 @@ export function FeedProviderPage() {
                 {p.module}
               </PairBadge>
             )}
+            {p && <PresetOf kind="feed" def={p} presets={presets.data} />}
             {p && <PairBadge k="Checked">{triggerLabel(p.trigger?.kind)}</PairBadge>}
             {p?.system && <StatusBadge>System</StatusBadge>}
             {state && <StatusBadge tone={PROVIDER_STATE[state].tone}>{PROVIDER_STATE[state].label}</StatusBadge>}

@@ -2,6 +2,7 @@
 // Presets page (every preset the release ships, by kind: features/presets/presets-page.tsx).
 import { Link } from "@tanstack/react-router";
 import type { ResolvedLayer } from "@/api/types";
+import { presetRefOf } from "@/features/lists/inherit";
 import { PresetName } from "@/features/lists/live";
 import { cn } from "@/lib/utils";
 
@@ -28,6 +29,13 @@ export function PresetLink({ kind, title, id, module, badge, className }: { kind
       <PresetName title={title} id={id} />
     </Link>
   );
+}
+
+/** The badge of the preset an object names, by its title from core's list (its id while that is read); nothing without one. */
+export function PresetOf({ kind, def, presets, module }: { kind: PresetKind; def: { preset?: unknown }; presets: { id: string; title: string }[] | undefined; module?: string }) {
+  const ref = presetRefOf(def);
+  if (!ref) return null;
+  return <PresetLink kind={kind} module={module} id={ref.id} title={presets?.find((p) => p.id === ref.id)?.title ?? ref.id} badge />;
 }
 
 /** A preset layer of an inherits chain as a link to the preset, for `InheritsPanel`'s `preset`. */

@@ -318,9 +318,14 @@ export function useProviderDraftResolved(module: string | undefined, preset: unk
   });
 }
 
+/** Every feed preset the release ships. */
+export function useFeedPresets() {
+  return useQuery({ queryKey: qk.presets, queryFn: ({ signal }) => unwrap(client.GET("/api/ui/v1/feed-presets", { signal })) });
+}
+
 /** The bundled feed presets a provider of `module` can inherit from: those whose provider is of that module. */
 export function useModulePresets(module: string | undefined) {
-  const presets = useQuery({ queryKey: qk.presets, queryFn: ({ signal }) => unwrap(client.GET("/api/ui/v1/feed-presets", { signal })) });
+  const presets = useFeedPresets();
   return (presets.data ?? [])
     .filter((p) => (p.provider as { module?: unknown } | null | undefined)?.module === module)
     .map((p) => ({ id: p.id, title: p.title, params_schema: {}, help: p.description }));
