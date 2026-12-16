@@ -143,9 +143,10 @@ pub struct Schema {
 /// `alert_device_context.ctags` are gone.
 /// Version 52: groups and tags map by name, so `unifi_bindings` holds networks only;
 /// `unifi_deletions` keeps those of deleted profiles.
+/// Version 53: `temp_allows` keeps the profile a name's allow is for.
 pub const CORE: Schema = Schema {
     name: "core.db",
-    version: 52,
+    version: 53,
     sql: CORE_SQL,
 };
 
@@ -1329,6 +1330,8 @@ CREATE TABLE temp_allows (
     device TEXT,
     kind TEXT,
     target TEXT,
+    -- The profile whose block a `dns` allow lifts; null for an `ip` allow, which has none.
+    profile TEXT,
     created_at TEXT,
     expires_at TEXT,
     ended_at TEXT,

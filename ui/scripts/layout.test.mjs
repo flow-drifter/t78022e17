@@ -446,13 +446,14 @@ test("a long edge name fits the page header and the expanded Query Log filter gr
     edge.name = name;
     await route.fulfill({ response, json: data });
   });
-  await open(page, "/temporary-allows?edge=e-home");
+  await open(page, "/client-devices?edge=e-home");
   const edge = page.getByRole("combobox", { name: "Edge", exact: true });
   await edge.getByText(name, { exact: true }).waitFor();
   assert.ok(await edge.evaluate(el => {
     const heading = el.closest("header").querySelector("h1").getBoundingClientRect();
     const box = el.getBoundingClientRect();
-    return box.left >= heading.right && box.right <= document.documentElement.clientWidth;
+    // Beside the title, or under it where the two do not fit on one line.
+    return (box.left >= heading.right || box.top >= heading.bottom) && box.right <= document.documentElement.clientWidth;
   }));
 
   await page.setViewportSize({ width: 1024, height: 900 });
@@ -863,7 +864,7 @@ test("UniFi demo shows the moved console at its current port and keeps the earli
   const consoleRow = page.getByRole("button", { name: "Kids console", exact: true });
   await consoleRow.click();
   await page.getByText(/Office switch · Port 5 · Living room/).filter({ visible: true }).first().waitFor();
-  const activity = page.getByRole("link", { name: "Activity and temporary allows" });
+  const activity = page.getByRole("link", { name: "Activity", exact: true });
   await activity.waitFor();
   assert.equal(await activity.getAttribute("href"), "/devices/5d1c7a40-3b8e-4f26-9a71-6e0b52c4d917");
   const { items } = await (await page.request.get("/api/ui/v1/alerts")).json();

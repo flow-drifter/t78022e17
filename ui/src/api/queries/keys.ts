@@ -30,7 +30,7 @@ export const qk = {
    * alert's page reads it again for its own alert's events (features/alerts/evidence-data.ts).
    */
   alertEvidence: (id: number | string) => ["alert-evidence", String(id)] as const,
-  /** `GET temp-allows` per state and edge: `[…, state, edge]` (features/temporary-allows). */
+  /** `GET temp-allows` per state, edge and device: `[…, state, edge, device]` (features/temporary-allows). */
   tempAllows: ["temp-allows"] as const,
   /** `GET query-summary`, a device's or a profile's view: `[…, subject, window, edge]` (features/devices/activity.tsx). */
   querySummary: ["query-summary"] as const,

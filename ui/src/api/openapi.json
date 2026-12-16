@@ -20872,6 +20872,13 @@
               "null"
             ]
           },
+          "profile": {
+            "description": "The profile whose block a `dns` allow lifts: it holds under that profile only. Null for an\n`ip` allow, which isn't tied to a profile.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "revoke_acked_at": {
             "type": [
               "string",
@@ -34992,6 +34999,15 @@
             "required": false,
             "schema": {
               "minLength": 1,
+              "type": "string"
+            }
+          },
+          {
+            "description": "One device's allows: the controller's ID of a client or UniFi device (400 when no edge's\ncontroller lists it now).",
+            "in": "query",
+            "name": "device",
+            "required": false,
+            "schema": {
               "type": "string"
             }
           },

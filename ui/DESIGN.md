@@ -35,7 +35,7 @@ tasks, not schema objects. On narrow screens the sidebar becomes a sheet behind 
 | Group | Items | What the person is doing |
 |---|---|---|
 | — | **Overview** | Is everything all right? What needs me? |
-| **Investigate** | Queries · Alerts · Temporary allows · *Check a name* (A-16) | Why did this happen? |
+| **Investigate** | Queries · Alerts · *Check a name* (A-16) | Why did this happen? |
 | **Protect** | Devices · Profiles | Who gets which protection? |
 | **Lists and lookups** | Feed providers · Feeds · Bundles · Safety checks · Lookup providers | What do we block, and where does it come from? |
 | **Network** | Edges · Listeners · Networks · Upstreams · DNSSEC audit · *LAN CA* | Where is it enforced, and how do answers get resolved? |
@@ -163,7 +163,6 @@ Rules:
 | `/queries` | Query log (`?record=` opens a record) | Investigate |
 | `/queries/$recordId` | Query record (standalone) | Investigate |
 | `/alerts`, `/alerts/$alertId` | Alerts (`?tab=` Traffic, Lists, System health; on an alert `?copy=` opens an evidence copy) | Investigate |
-| `/temporary-allows` | Temporary allows (`?edge=` one edge's) | Investigate |
 | `/check` | Check a name (`?name=&qtype=&profile=&client=&address=`; A-16) | Investigate |
 | `/devices` | Seen devices | Protect |
 | `/devices/$id` | Device | Protect |
@@ -179,7 +178,7 @@ Rules:
 | `/listeners`, `/upstreams`, `/lan-ca` | Network objects | Network |
 | `/trust-stores`, `/trust-stores/$storeId` | Trust stores: each store's certificates, first expiry and what uses it; a store's page shows the certificates as core read them, "Used by" and the PEM form (`/new/trust-store` creates one) | Network |
 | `/networks`, `/networks/controller` | Per-edge network, group and tag assignments, previews and controller settings | Protect |
-| `/client-devices`, `/unifi-devices` | UniFi clients and infrastructure, with offered DNS access, current location and read-back status | Protect |
+| `/client-devices`, `/unifi-devices` | UniFi clients and infrastructure, with offered DNS access, current location and read-back status; a client's page lists its temporary allows and revokes them | Protect |
 | `/dnssec` | DNSSEC audit (`?outcome=`, `?result=` opens a result); in the Network group of the navigation | Investigate |
 | `/system`, `/system/queues`, `/system/logs` | Status, queues, application logs | System |
 | `/secrets` | Secrets: which have a value, what uses each, names used but not stored | System |
@@ -1020,7 +1019,7 @@ screenshots use the Playwright installed on the machine and are not a project de
 
 | Area | Owns | Journeys |
 |---|---|---|
-| **Investigate** | Queries, Alerts (areas, evidence), Temporary allows, Check a name, DNSSEC audit results | 1, 7 |
+| **Investigate** | Queries, Alerts (areas, evidence), Temporary allows (on a client's page), Check a name, DNSSEC audit results | 1, 7 |
 | **Protect** | Devices, Clients, Profiles, Trials, impact of protection changes | 2, 5 |
 | **Lists and lookups** | Feed providers (discovery review, activity), Feeds (updates, held/rejected), Bundles, Safety checks, Lookup providers | 3, 4, 9 |
 | **Network** | Edges (interfaces, rollout per edge), Listeners, Upstreams and groups, LAN CA | 8 |
@@ -1126,7 +1125,7 @@ keeps `useWindowState` for the old pages that still import it).
 
 `features/queries/`, `features/check/`, `features/alerts/`, `features/temporary-allows/`,
 `features/dnssec/`; routes in `routes/queries.tsx`, `routes/alerts.tsx`,
-`routes/temporary-allows.tsx`, `routes/dnssec.tsx`. The old `pages/alerts.tsx`,
+`routes/dnssec.tsx`. The old `pages/alerts.tsx`,
 `pages/temporary-allows.tsx` and `pages/dnssec.tsx` are gone.
 
 - **A query record** (§6.11) adds to what the Foundation built: *Since then* lists the bundles the
@@ -1143,7 +1142,7 @@ keeps `useWindowState` for the old pages that still import it).
 - **A device is named by the UniFi controller's ID of it** (`device=`, `/devices/$id`), so no MAC is
   in an address. The filter is a picker over the clients and UniFi devices the edges' controllers
   list, by name or MAC; core finds the MAC the records hold. A source without an ID (no MAC, or a MAC
-  no controller lists) has no device page: an alert, a temporary allow or a trial's device then links
+  no controller lists) has no device page: an alert or a trial's device then links
   to the queries from its address (`source=`) where that is known, and the list says "including any
   attributed to a named device".
 - **Check a name** (`/check`) says what a profile's lists say about a name with today's list
@@ -1206,11 +1205,13 @@ keeps `useWindowState` for the old pages that still import it).
   failure. A lookup provider's "answered" alert says the same above its copies when the profiles
   alerting on the provider do not log every query (`details.evidence_retained`,
   `unrecorded_answers`, A-52), with what would keep it: Query log, All queries.
-- **Temporary allows** says what an allow is, where one is made (the block page or the browser
-  extension: A-26), and that from here one can only be revoked. A revoke is confirmed with the
-  device that loses the allow and when it takes effect; a revoke the edge has not confirmed is
-  "Revoke requested" and stays under "In force". Each state has its own word and time, the
-  same words on a device's page. A revoke core refuses because the allow has ended reads the
+- **Temporary allows** are a panel on the client's page in Client Devices, of a limited height the
+  rows scroll in. It says where an allow is made (the block page or the browser extension: A-26),
+  and lists the ones in force: the name or address, the profile a name is allowed under (an
+  address's allow holds under any), the state, and Revoke. The ended ones are read when they are
+  opened. A revoke is confirmed with when it takes effect; one the edge has not confirmed is
+  "Revoke requested" and stays with those in force. Each state has its own word and time, the
+  same words on the device's activity. A revoke core refuses because the allow has ended reads the
   lists again, so the row is not left "Active" with a Revoke button.
 - **DNSSEC audit** starts with "Now" (whether the audit runs, and the open alerts about failed
   validation), then results in the reader's words with the validator's beside them (Failed

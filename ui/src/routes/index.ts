@@ -5,7 +5,6 @@
 import * as overview from "./overview";
 import * as queries from "./queries";
 import * as alerts from "./alerts";
-import * as temporaryAllows from "./temporary-allows";
 import * as devices from "./devices";
 import * as profiles from "./profiles";
 import * as feedProviders from "./feed-providers";
@@ -31,7 +30,6 @@ export const routes = [
   ...overview.routes,
   ...queries.routes,
   ...alerts.routes,
-  ...temporaryAllows.routes,
   ...devices.routes,
   ...profiles.routes,
   ...feedProviders.routes,
@@ -56,7 +54,6 @@ export const navEntries: NavEntry[] = [
   ...overview.nav,
   ...queries.nav,
   ...alerts.nav,
-  ...temporaryAllows.nav,
   ...devices.nav,
   ...profiles.nav,
   ...feedProviders.nav,

@@ -242,11 +242,15 @@ export function RecordView({ id }: { id: string }) {
       {blocked && (
         <Explain>
           Allow permanently adds an allow rule to a manual list, and names the profiles it reaches first. A temporary allow is made by the device itself, from the block page or the browser extension, where its profile permits it (the
-          profile&apos;s Settings, Temporary allows); the ones in force are under{" "}
-          <Link to="/temporary-allows" className="underline underline-offset-2">
-            Temporary allows
-          </Link>
-          .
+          profile&apos;s Settings, Temporary allows); the ones in force are on{" "}
+          {r.device_id ? (
+            <Link to="/client-devices/$edgeId/$id" params={{ edgeId: r.edge, id: r.device_id }} className="underline underline-offset-2">
+              the device&apos;s page
+            </Link>
+          ) : (
+            "the device's page"
+          )}{" "}
+          in Client Devices.
         </Explain>
       )}
 

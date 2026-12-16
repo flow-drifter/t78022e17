@@ -18,6 +18,7 @@ import { SafeText } from "@/components/patterns/text";
 import { TimeAgo } from "@/components/patterns/time";
 import { DnsAccess, EdgeName, InventoryHeader, NotListed, useInventoryScope, useScope } from "./shared";
 import { AccessEditor } from "./memberships";
+import { DeviceAllows } from "@/features/temporary-allows/device-allows";
 
 import { gateways, isUniFiDevice, locationOf, reportQuery, useNames, type Names, type Report } from "./reports";
 type Device = Report & { edge: string; mac: string; parent?: boolean; policy?: EffectiveView };
@@ -91,7 +92,7 @@ function Activity({ device }: Readonly<{ device: Device }>) {
   if (!device.id) return null;
   return <div className="flex flex-wrap gap-x-4 gap-y-1 text-small font-medium text-primary">
     <Link to="/queries" search={{ device: device.id, edge: device.edge }}>Query log and past locations</Link>
-    <Link to="/devices/$id" params={{ id: device.id }}>Activity and temporary allows</Link>
+    <Link to="/devices/$id" params={{ id: device.id }}>Activity</Link>
   </div>;
 }
 
@@ -144,6 +145,7 @@ function DeviceEditor({ d, names, title, close, peers, selectPeer }: Readonly<{
     <EdgeName edge={d.edge} /> · <Connection device={d} names={names} />
   </>}>
     {access}
+    {!isUniFiDevice(d) && d.id && <DeviceAllows device={{ edge: d.edge, id: d.id }} />}
     {details}
   </EditorPage>;
 }

@@ -149,6 +149,6 @@ describe("a profile's devices", () => {
     const expired = within(allows).getByText("198.51.100.7").closest("li")!;
     expect(within(expired).getByText("Expired")).toBeInTheDocument();
     expect(expired).toHaveTextContent("for 192.0.2.11");
-    expect(within(allows.closest("section") as HTMLElement).getByRole("link", { name: "Temporary allows" })).toHaveAttribute("href", "/temporary-allows");
+    expect(within(allows.closest("section") as HTMLElement).getByRole("link", { name: "Client Devices" })).toHaveAttribute("href", "/client-devices");
   });
 });

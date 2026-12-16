@@ -101,7 +101,7 @@ shows up in the UI after this step without UI code.
   **Add as client** takes the device's own MAC, else its addresses, never a MAC seen at its
   address, and offers a device keyed by a former client's name under that name. The device and
   profile views list their allows with their state, as of each edge's last report (core's summary
-  has no `revoke_pending`: Temporary allows shows a pending revoke); the trial graph follows the
+  has no `revoke_pending`: the device's page in Client Devices shows a pending revoke); the trial graph follows the
   edge selector (core 720be97 counts would-blocks per edge). An alert raised from records of
   several edges (`edge` null where its kind's details show the records had an edge:
   `category_blocked`, `category_answered`, `dnssec_bogus`, `upstream_disagrees`) says "several

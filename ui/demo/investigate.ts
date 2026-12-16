@@ -11,7 +11,7 @@
 // replaced answer and a name in a lookup's scope, so Check a name has each case to show.
 import type { Alert, LogRecord } from "../src/api/types";
 import { attention } from "./attention";
-import { captureQueries, deviceIdOf } from "./unifi";
+import { captureQueries, deviceIdOf, deviceMacOf, mac } from "./unifi";
 import { BUILD_MS, EMMA, KIDS, LISTED, areaOfKind, compareKeyDesc, hex, iso, logCursorKey, observeDemoLogs, pageByKey, startBuild, type DemoBundle, type DemoState } from "./seed";
 import { getEvidencePerAlert, onEvidenceCapChange } from "./system";
 
@@ -43,6 +43,8 @@ interface Allow extends Rec {
   device: string | null;
   kind: "dns" | "ip";
   target: string;
+  /** The profile a name's allow holds under; an address's has none. */
+  profile: string | null;
   created_at: string;
   expires_at: string;
   ended_at: string | null;
@@ -335,13 +337,14 @@ function seedInvestigate(s: DemoState, now: number): Investigate {
   captureQueries(s);
   const history = alertHistory(s);
 
-  const allow = (a: Pick<Allow, "edge" | "allow_id" | "source_addr" | "device" | "kind" | "target" | "state"> & { madeAgo: number; expiresIn: number; endedAgo?: number; ackedAgo?: number }): Allow => ({
+  const allow = (a: Pick<Allow, "edge" | "allow_id" | "source_addr" | "device" | "kind" | "target" | "profile" | "state"> & { madeAgo: number; expiresIn: number; endedAgo?: number; ackedAgo?: number }): Allow => ({
     edge: a.edge,
     allow_id: a.allow_id,
     source_addr: a.source_addr,
     device: a.device,
     kind: a.kind,
     target: a.target,
+    profile: a.profile,
     state: a.state,
     created_at: iso(now - a.madeAgo),
     expires_at: iso(now + a.expiresIn),
@@ -352,13 +355,16 @@ function seedInvestigate(s: DemoState, now: number): Investigate {
   });
   const allows: Allow[] = [
     // The allow the query log's "temporary allow" answers name (demo/seed.ts: a-19).
-    allow({ edge: "e-home", allow_id: "a-19", source_addr: "192.168.1.140", device: EMMA, kind: "dns", target: "videos.example.tv", state: "active", madeAgo: 25 * MIN, expiresIn: 35 * MIN }),
-    allow({ edge: "e-home", allow_id: "a-20", source_addr: "192.168.1.150", device: KIDS, kind: "dns", target: "chat.example.social", state: "active", madeAgo: 8 * MIN, expiresIn: 112 * MIN }),
+    allow({ edge: "e-home", allow_id: "a-19", source_addr: "192.168.1.140", device: EMMA, kind: "dns", target: "videos.example.tv", profile: "kids", state: "active", madeAgo: 25 * MIN, expiresIn: 35 * MIN }),
+    allow({ edge: "e-home", allow_id: "a-20", source_addr: "192.168.1.150", device: KIDS, kind: "dns", target: "chat.example.social", profile: "kids", state: "active", madeAgo: 8 * MIN, expiresIn: 112 * MIN }),
+    // The office workstation's, a name and an address: an address's allow has no profile.
+    allow({ edge: "e-home", allow_id: "a-21", source_addr: "192.0.2.20", device: mac(20), kind: "dns", target: "telemetry.vendor.example", profile: "default", state: "active", madeAgo: 12 * MIN, expiresIn: 48 * MIN }),
+    allow({ edge: "e-home", allow_id: "a-22", source_addr: "192.0.2.20", device: mac(20), kind: "ip", target: "203.0.113.80", profile: null, state: "active", madeAgo: 11 * MIN, expiresIn: 49 * MIN }),
     // On the offline edge: as it last reported. A revoke waits for the edge to come back.
-    allow({ edge: "e-cabin", allow_id: "a-3", source_addr: "192.168.7.12", device: null, kind: "ip", target: "203.0.113.77", state: "active", madeAgo: 4 * HOUR, expiresIn: 4 * HOUR }),
-    allow({ edge: "e-home", allow_id: "a-18", source_addr: "192.168.1.140", device: EMMA, kind: "dns", target: "videos.example.tv", state: "revoked", madeAgo: 5 * HOUR, expiresIn: -4 * HOUR, ackedAgo: 4 * HOUR + 30 * MIN }),
-    allow({ edge: "e-home", allow_id: "a-17", source_addr: "192.168.1.150", device: KIDS, kind: "dns", target: "videos.example.tv", state: "ended", madeAgo: 22 * HOUR, expiresIn: -21 * HOUR, endedAgo: 21 * HOUR }),
-    allow({ edge: "e-office", allow_id: "a-6", source_addr: "10.0.10.31", device: null, kind: "ip", target: "198.51.100.20", state: "expired", madeAgo: 9 * HOUR, expiresIn: -8 * HOUR }),
+    allow({ edge: "e-cabin", allow_id: "a-3", source_addr: "192.168.7.12", device: mac(51), kind: "ip", target: "203.0.113.77", profile: null, state: "active", madeAgo: 4 * HOUR, expiresIn: 4 * HOUR }),
+    allow({ edge: "e-home", allow_id: "a-18", source_addr: "192.168.1.140", device: EMMA, kind: "dns", target: "videos.example.tv", profile: "kids", state: "revoked", madeAgo: 5 * HOUR, expiresIn: -4 * HOUR, ackedAgo: 4 * HOUR + 30 * MIN }),
+    allow({ edge: "e-home", allow_id: "a-17", source_addr: "192.168.1.150", device: KIDS, kind: "dns", target: "videos.example.tv", profile: "kids", state: "ended", madeAgo: 22 * HOUR, expiresIn: -21 * HOUR, endedAgo: 21 * HOUR }),
+    allow({ edge: "e-home", allow_id: "a-16", source_addr: "192.0.2.20", device: mac(20), kind: "ip", target: "198.51.100.20", profile: null, state: "expired", madeAgo: 9 * HOUR, expiresIn: -8 * HOUR, endedAgo: 8 * HOUR }),
   ];
 
   const result = (n: number, name: string, qtype: string, outcome: string, agoMs: number, more: Rec = {}): Rec => ({
@@ -893,8 +899,10 @@ export function withInvestigate(inner: Inner): Inner {
     if (method === "GET" && path === "/temp-allows") {
       const state = q.get("state") ?? "all";
       const edge = q.get("edge");
+      const device = deviceMacOf(s, q.get("device"));
+      if (q.get("device") && !device) return refuse(400, "bad_request", "device: no edge's UniFi controller lists a device with this ID");
       const items = inv.allows
-        .filter((a) => (!edge || a.edge === edge) && (state === "all" || (state === "active" ? a.state === "active" : a.state !== "active")))
+        .filter((a) => (!edge || a.edge === edge) && (!device || a.device === device) && (state === "all" || (state === "active" ? a.state === "active" : a.state !== "active")))
         .map((a) => ({ ...a, device_id: deviceIdOf(s, a.device) }));
       return ok(pageByKey(items, q, (a) => `${a.created_at ?? ""}\u001f${a.edge}\u001f${a.allow_id}`));
     }
