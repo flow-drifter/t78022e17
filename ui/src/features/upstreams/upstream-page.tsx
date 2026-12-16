@@ -58,7 +58,7 @@ interface UpstreamValues {
   autoPort?: boolean;
 }
 
-const LABELS: Record<string, string> = {
+export const LABELS: Record<string, string> = {
   id: "Id",
   name: "Name",
   preset: "Preset",

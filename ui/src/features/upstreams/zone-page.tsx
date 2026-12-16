@@ -35,7 +35,7 @@ interface ZoneValues {
   fallback: Fallback;
 }
 
-const LABELS: Record<string, string> = { id: "Id", zone: "Zone", group: "Upstream group", fallback: "While the group is down" };
+export const LABELS: Record<string, string> = { id: "Id", zone: "Zone", group: "Upstream group", fallback: "While the group is down" };
 
 const valuesOf = (z: ForwardZoneDef | undefined): ZoneValues => ({ id: z?.id ?? "", zone: z?.zone ?? "", group: z?.group ?? "", fallback: z?.fallback ?? "none" });
 

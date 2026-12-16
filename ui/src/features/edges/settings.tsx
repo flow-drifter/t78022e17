@@ -94,7 +94,7 @@ function inheritedText(view: Pick<ResolvedView, "inherited"> | undefined, path: 
   return typeof x === "number" ? String(x) : "";
 }
 
-const LABELS: Record<string, string> = {
+export const LABELS: Record<string, string> = {
   name: "Name",
   key: "Key fingerprint",
   auto_update: "Software updates",

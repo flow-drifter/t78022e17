@@ -68,7 +68,7 @@ interface GroupValues {
   exclude: string[];
 }
 
-const LABELS = {
+export const LABELS = {
   id: "Id",
   name: "Name",
   preset: "Preset",

@@ -63,7 +63,7 @@ interface ListenerValues {
 }
 
 // Field names follow core's, so a problem core names (`bind`, `tls.managed`, `limits`) lands on its field.
-const LABELS = {
+export const LABELS = {
   id: "Id",
   name: "Name",
   proto: "Protocol",

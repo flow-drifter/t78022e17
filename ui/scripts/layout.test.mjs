@@ -429,6 +429,29 @@ test("a settings page shows its cards beside the open part, and a phone brings t
   }
 });
 
+test("Find a setting brings the setting into view, and its button fits the narrowest phone", async () => {
+  const page = await browser.newPage({ baseURL, viewport: { width: 320, height: 700 } });
+  await open(page, "/profiles");
+  assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), "the top bar fits");
+  await page.setViewportSize({ width: 1280, height: 800 });
+  // Far down a page that is open already, and on an edge, whose address leads to its gateway's page.
+  for (const [at, typed, label] of [["/settings?tab=web", "dns port on edges", "DNS port on edges"], ["/", "wait for the firewall", "Wait for the firewall before answering"]]) {
+    await open(page, at);
+    await page.keyboard.press("Control+k");
+    await page.getByRole("textbox", { name: "Find a setting" }).fill(typed);
+    await page.keyboard.press("Enter");
+    const control = page.getByLabel(label).and(page.locator("input"));
+    if (at === "/") await page.getByRole("list", { name: /^Edges with/ }).getByRole("button").first().click();
+    await control.waitFor();
+    await page.waitForFunction(() => {
+      const box = document.activeElement?.tagName === "INPUT" ? document.activeElement.getBoundingClientRect() : null;
+      return box && box.top > 48 && box.bottom < innerHeight - 60;
+    });
+    assert.ok(await control.evaluate(el => el === document.activeElement), `${label} has the focus`);
+  }
+  await page.close();
+});
+
 test("the secret picker is a dialog on a desktop and a full-height sheet at phone width, its long list scrolling (#122)", async () => {
   let page = await browser.newPage({ baseURL, viewport: { width: 1280, height: 900 } });
   await open(page, "/feed-providers/hagezi?tab=settings&step=source");

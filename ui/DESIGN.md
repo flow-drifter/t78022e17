@@ -49,7 +49,12 @@ Items in italics appear when their page exists. Changes from today:
   them shown as their configuration.
 - "Check a name" is under Investigate, not hidden in a bundle tab: checking why a domain is
   blocked is a routine task.
-- The top bar carries the **attention button** (count of items that need a person, §6.5), the
+- The top bar carries **Find a setting** (also Ctrl/⌘ K; `features/find-setting/`): a setting by its
+  name, where it is, or core's path for it, from any page. It opens the setting's page at its part
+  with the cursor on its control, after asking which object where there are several and none of
+  that kind is open. It has no list of its own: it reads the labels the forms use and the parts of
+  `patterns/steps.tsx`, so a setting added to a form's labels is found.
+- The top bar also carries the **attention button** (count of items that need a person, §6.5), the
   **connection indicator**, the theme menu, and, where this browser signed in with a session
   (§3), **Change password** (when the session was checked against Picket's own password) and
   **Sign out**. The connection indicator says in words and with an icon whether core's updates

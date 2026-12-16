@@ -36,6 +36,8 @@ export const SETTINGS_TABS = [
 
 export type SettingsTab = (typeof SETTINGS_TABS)[number]["id"];
 
+export const tabLabel = (id: SettingsTab): string => SETTINGS_TABS.find((t) => t.id === id)?.label ?? id;
+
 /** The tabs whose settings share one draft and one save. The others act on their own. */
 export const FORM_TABS: readonly SettingsTab[] = ["web", "retention", "alerts", "dnssec", "feeds"];
 
