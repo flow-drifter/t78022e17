@@ -41,16 +41,6 @@
       '<path d="M7.14 2.45a1 1 0 0 1 1.72 0l5.6 9.5A1 1 0 0 1 13.6 13.5H2.4a1 1 0 0 1-.86-1.55l5.6-9.5Z" fill="var(--pg-warn)"/>' +
       '<path d="M8 5.8v3.4M8 11.2h.01" stroke="var(--pg-tri-mark)" stroke-width="1.5" stroke-linecap="round"/>' +
       "</svg>";
-    const SHIELD_OK_SVG =
-      '<svg class="ic-shield" viewBox="0 0 16 16" fill="none" aria-hidden="true">' +
-      '<path d="M8 1.5L2.75 3.75V7.7C2.75 11.15 4.98 14.08 8 15C11.02 14.08 13.25 11.15 13.25 7.7V3.75L8 1.5Z" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/>' +
-      '<path d="M5.75 8.1L7.3 9.65L10.45 6.4" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/>' +
-      "</svg>";
-    const SHIELD_WARN_SVG =
-      '<svg class="ic-shield" viewBox="0 0 16 16" fill="none" aria-hidden="true">' +
-      '<path d="M8 1.5L2.75 3.75V7.7C2.75 11.15 4.98 14.08 8 15C11.02 14.08 13.25 11.15 13.25 7.7V3.75L8 1.5Z" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/>' +
-      '<path d="M8 5.2V8.6M8 10.9H8.01" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>' +
-      "</svg>";
 
     let latestData = null;
     let latestIsAuth = false;
@@ -151,11 +141,10 @@
         flex: 0 0 auto;
         display: block;
       }
-      .ic-shield {
+      .login-healthy .ic-fence,
+      .login-trigger .ic-tri {
         width: 14px;
         height: 14px;
-        flex: 0 0 auto;
-        display: block;
       }
 
       /* Login caption */
@@ -247,10 +236,10 @@
         max-width: calc(100vw - 24px);
         padding: 12px 14px;
         border-radius: 8px;
-        border: 1px solid var(--pg-pop-border);
+        border: 0;
         background: var(--pg-pop-bg);
         color: var(--pg-fg);
-        box-shadow: 0 12px 28px rgba(0, 0, 0, 0.22);
+        box-shadow: var(--pg-pop-shadow);
         pointer-events: auto;
         display: none;
         box-sizing: border-box;
@@ -405,8 +394,9 @@
             "--pg-login-muted": "#9aa3b2",
             "--pg-icon": "#9aa3b2",
             "--pg-hover-bg": "rgba(255, 255, 255, 0.08)",
-            "--pg-pop-bg": "#22252b",
-            "--pg-pop-border": "rgba(255, 255, 255, 0.14)",
+            "--pg-pop-bg": "#1c1e21",
+            "--pg-pop-shadow":
+              "0 8px 24px 0 rgba(0, 0, 0, 0.4), 0 0 1px 0 rgba(237, 237, 237, 0.08)",
             "--pg-divider": "rgba(255, 255, 255, 0.09)",
             "--pg-ok-bg": "rgba(55, 190, 95, 0.16)",
             "--pg-ok-fg": "#5ce082",
@@ -424,7 +414,8 @@
             "--pg-icon": "#808893",
             "--pg-hover-bg": "rgba(33, 35, 39, 0.06)",
             "--pg-pop-bg": "#ffffff",
-            "--pg-pop-border": "rgba(33, 35, 39, 0.12)",
+            "--pg-pop-shadow":
+              "0 8px 24px 0 rgba(33, 35, 39, 0.08), 0 0 1px 0 rgba(33, 35, 39, 0.08)",
             "--pg-divider": "rgba(33, 35, 39, 0.08)",
             "--pg-ok-bg": "rgba(56, 204, 101, 0.14)",
             "--pg-ok-fg": "#117a3f",
@@ -576,7 +567,7 @@
     }
 
     function renderPopover(st, headerRect, rightOffset) {
-      popover.style.top = `${Math.round(headerRect.bottom + 8)}px`;
+      popover.style.top = `${Math.round(headerRect.bottom)}px`;
       popover.style.right = `${rightOffset}px`;
       popover.classList.toggle("open", popoverOpen);
       if (!popoverOpen) return;
@@ -837,7 +828,7 @@
             loginTip.classList.remove("open");
             const caption = document.createElement("span");
             caption.className = "login-healthy";
-            caption.innerHTML = SHIELD_OK_SVG;
+            caption.innerHTML = FENCE_SVG;
             const txt = document.createElement("span");
             txt.textContent = `Protected by ${st.name}`;
             caption.appendChild(txt);
@@ -846,7 +837,7 @@
             const btn = document.createElement("button");
             btn.type = "button";
             btn.className = "login-trigger";
-            btn.innerHTML = SHIELD_WARN_SVG;
+            btn.innerHTML = WARN_TRI_SVG;
             const txt = document.createElement("span");
             txt.textContent = `${st.name} needs attention`;
             btn.appendChild(txt);
