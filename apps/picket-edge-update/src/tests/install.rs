@@ -545,6 +545,81 @@ fn a_data_dirs_missing_parents_are_created_0755_and_accepted_again() {
     w.install("1.4.0", false).unwrap();
 }
 
+/// Stock UniFi OS ships `/etc` and `/etc/systemd` as `0775 root:root` with `/etc/systemd/system`
+/// `0755 root:root`. Install accepts that fixed unit-directory hierarchy while keeping symlinks,
+/// world-writable ancestors, non-root groups/owners, a group-writable unit directory, and loose
+/// configurable `data_dir` parents refused before `bin/current` is switched.
+#[test]
+fn unit_dir_accepts_stock_root_group_parents_without_weakening_other_checks() {
+    let set_mode = |w: &World, logical: &str, m: u32| {
+        std::fs::set_permissions(w.real(logical), std::fs::Permissions::from_mode(m)).unwrap();
+    };
+
+    // Stock UniFi OS permissions: /etc and /etc/systemd are 0775 root:root, system is 0755.
+    let w = World::new();
+    set_mode(&w, "/etc", 0o775);
+    set_mode(&w, "/etc/systemd", 0o775);
+    set_mode(&w, "/etc/systemd/system", 0o755);
+    let rep = w.install("1.4.0", false).unwrap();
+    assert!(rep.warnings.is_empty(), "{:?}", rep.warnings);
+    assert_eq!(w.current().as_deref(), Some("1.4.0"));
+    assert!(w.unit_text(EDGE).is_some());
+
+    // Non-root group on a 0775 ancestor is refused.
+    let w = World::new();
+    set_mode(&w, "/etc/systemd", 0o775);
+    w.sys.set_owner("/etc/systemd", 0, PICKET_GID);
+    let e = w.install("1.4.0", false).unwrap_err().to_string();
+    assert!(e.contains("/etc/systemd"), "{e}");
+    assert!(std::fs::symlink_metadata(w.real("/data/picket/bin/current")).is_err());
+
+    // World-writable /etc is refused even when owned by root:root.
+    let w = World::new();
+    set_mode(&w, "/etc", 0o777);
+    let e = w.install("1.4.0", false).unwrap_err().to_string();
+    assert!(e.contains("/etc"), "{e}");
+    assert!(std::fs::symlink_metadata(w.real("/data/picket/bin/current")).is_err());
+
+    // Non-root owner on /etc is refused.
+    let w = World::new();
+    w.sys.set_owner("/etc", PICKET_UID, 0);
+    let e = w.install("1.4.0", false).unwrap_err().to_string();
+    assert!(e.contains("/etc"), "{e}");
+    assert!(std::fs::symlink_metadata(w.real("/data/picket/bin/current")).is_err());
+
+    // `/` and `/etc/systemd/system` must remain strictly root-only (0775 root:root is refused).
+    for strict in ["/", "/etc/systemd/system"] {
+        let w = World::new();
+        set_mode(&w, strict, 0o775);
+        let e = w.install("1.4.0", false).unwrap_err().to_string();
+        assert!(e.contains(strict), "{strict}: {e}");
+        assert!(std::fs::symlink_metadata(w.real("/data/picket/bin/current")).is_err());
+    }
+
+    // Symlink at any component of /etc/systemd/system is refused.
+    for link_path in ["/etc", "/etc/systemd", "/etc/systemd/system"] {
+        let w = World::new();
+        let moved = w.real("/real-target");
+        std::fs::rename(w.real(link_path), &moved).unwrap();
+        std::os::unix::fs::symlink(&moved, w.real(link_path)).unwrap();
+        let e = w.install("1.4.0", false).unwrap_err().to_string();
+        assert!(e.contains(link_path) && e.contains("link"), "{link_path}: {e}");
+        assert!(std::fs::symlink_metadata(w.real("/data/picket/bin/current")).is_err());
+    }
+
+    // Configurable data_dir parents remain strictly checked (0775 root:root is still refused).
+    let w = World::new();
+    std::fs::create_dir_all(w.real("/srv/group-writable")).unwrap();
+    set_mode(&w, "/srv/group-writable", 0o775);
+    set_data_dir(&w, "/srv/group-writable/picket");
+    let e = w.install("1.4.0", false).unwrap_err().to_string();
+    assert!(
+        e.contains("/srv/group-writable can be changed by a user other than root"),
+        "{e}"
+    );
+    assert!(std::fs::symlink_metadata(w.real("/data/picket/bin/current")).is_err());
+}
+
 /// Writes an `edge.json` naming `data_dir`.
 fn set_data_dir(w: &World, data_dir: &str) {
     std::fs::write(

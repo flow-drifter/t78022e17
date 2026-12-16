@@ -663,11 +663,11 @@ impl Worker {
         let store = StateStore(Arc::clone(&self.edge), cfg.clone(), req);
         let out = nat::reconcile(&client, &ctx, &req.nat, &req.nat_rules, &st.unifi_nat, &store).await;
         self.set_nat_condition(&out.results, &out.rules);
-        let new_reservation = out.rules.values().any(|r| {
-            r.state == RuleState::Creating && !st.applied.controller_nat_rules.contains_key(&r.marker)
-        });
+        let nat_changed =
+            picket_api::unifi_nat::nat_results_changed(&st.applied.controller_nat, &out.results)
+                || picket_api::unifi_nat::nat_rules_changed(&st.applied.controller_nat_rules, &out.rules);
         let (results, rules) = (out.results, out.rules);
-        if let Err(e) = self
+        let saved = match self
             .edge
             .state
             .update_async(move |s| {
@@ -676,9 +676,13 @@ impl Worker {
             })
             .await
         {
-            tracing::warn!("writing state.json: {}", crate::diag::cap_chain(&e));
-        }
-        if new_reservation {
+            Ok(()) => true,
+            Err(e) => {
+                tracing::warn!("writing state.json: {}", crate::diag::cap_chain(&e));
+                false
+            }
+        };
+        if saved && nat_changed {
             self.edge.heartbeat_now.notify_one();
         }
         self.nat_seen = Some((req.nat.clone(), req.nat_rules.clone(), req.authority.clone()));

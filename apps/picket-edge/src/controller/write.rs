@@ -35,7 +35,7 @@ use picket_api::unifi::{
     SiteInventory, WriteOp, access_names, gives_access, is_mac, is_object_id,
 };
 
-use picket_unifi::api::{CLIENTS, Legacy, Meta, group_path, groups_path, legacy, tags_path};
+use picket_unifi::api::{CLIENTS, Legacy, Meta, delete_tag_path, group_path, groups_path, legacy, tags_path};
 
 use super::client::{ControllerClient, MAX_SMALL, code, decode, error};
 use super::read::{MAX_LIST_BYTES, MAX_META_BYTES, clean, mac};
@@ -484,6 +484,13 @@ impl Objects<'_> {
         }
     }
 
+    fn delete_path(&self, id: &str) -> String {
+        match self.kind {
+            GroupKind::ClientGroup => group_path(self.site, Some(id)),
+            GroupKind::DeviceTag => delete_tag_path(id),
+        }
+    }
+
     async fn list(&self) -> Result<Vec<Value>, ControllerError> {
         match self.kind {
             GroupKind::ClientGroup => {
@@ -515,7 +522,7 @@ impl Objects<'_> {
 
     /// Deletes `id` and reads the list again.
     async fn remove(&self, gate: &dyn Gate, id: &str) -> Result<Done, ControllerError> {
-        send(self.client, gate, Method::DELETE, &self.path(Some(id)), None).await?;
+        send(self.client, gate, Method::DELETE, &self.delete_path(id), None).await?;
         let after = self.list().await.map(|l| {
             !l.iter()
                 .any(|o| o.get(id_key(self.kind)).and_then(Value::as_str) == Some(id))

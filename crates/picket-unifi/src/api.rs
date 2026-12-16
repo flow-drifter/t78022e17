@@ -31,6 +31,11 @@ pub fn group_path(site: &str, id: Option<&str>) -> String {
 pub fn tags_path(site: &str, id: Option<&str>) -> String {
     v2(site, "device-tags", id)
 }
+/// Deletes a device tag by id (Network 11.1.61 serves `DELETE` without the site segment;
+/// `DELETE /v2/api/site/<site>/device-tags/<id>` returns 405).
+pub fn delete_tag_path(id: &str) -> String {
+    format!("{NETWORK}/v2/api/device-tags/{id}")
+}
 pub fn nat_path(site: &str, id: Option<&str>) -> String {
     v2(site, "nat", id)
 }

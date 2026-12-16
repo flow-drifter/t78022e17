@@ -1,5 +1,5 @@
 use std::fs;
-use std::io::ErrorKind;
+use std::io::{self, ErrorKind, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -1363,7 +1363,11 @@ fn describe_file_state(path: &Path, expected: Option<&str>, check_managed_header
     }
 }
 
-fn print_console_csp_status(cfg: &GuardConfig, paths: ManagedFilePaths<'_>) {
+fn print_console_csp_status(
+    cfg: &GuardConfig,
+    paths: ManagedFilePaths<'_>,
+    out: &mut impl Write,
+) -> io::Result<()> {
     let csp_target = csp_config_path(paths.csp.http_config_dir);
     let csp_mode = if !cfg.console_csp.enabled {
         "disabled"
@@ -1377,10 +1381,19 @@ fn print_console_csp_status(cfg: &GuardConfig, paths: ManagedFilePaths<'_>) {
         .enabled
         .then(|| render_csp_nginx_conf(&cfg.console_csp, paths.csp));
     let csp_state = describe_file_state(&csp_target, csp_expected.as_deref(), false);
-    println!("console_csp ({csp_mode}): {} ({csp_state})", csp_target.display());
+    writeln!(
+        out,
+        "console_csp ({csp_mode}): {} ({csp_state})",
+        csp_target.display()
+    )
 }
 
-fn print_console_badge_status(cfg: &GuardConfig, paths: ManagedFilePaths<'_>, nginx: &dyn NginxControl) {
+fn print_console_badge_status(
+    cfg: &GuardConfig,
+    paths: ManagedFilePaths<'_>,
+    nginx: &dyn NginxControl,
+    out: &mut impl Write,
+) -> io::Result<()> {
     let ui_nginx_target = ui_nginx_config_path(paths.csp.http_config_dir);
     let sub_filter_supported = cfg
         .console_badge
@@ -1396,20 +1409,27 @@ fn print_console_badge_status(cfg: &GuardConfig, paths: ManagedFilePaths<'_>, ng
         (true, Some(false)) => "skipped (nginx lacks http_sub_module)",
         (true, None) => "enabled (nginx module support unknown)",
     };
-    println!("console_badge ({badge_label}):");
-    println!(
+    writeln!(out, "console_badge ({badge_label}):")?;
+    writeln!(
+        out,
         "  nginx snippet: {} ({})",
         ui_nginx_target.display(),
         describe_file_state(&ui_nginx_target, ui_nginx_expected.as_deref(), false)
-    );
-    println!(
+    )?;
+    writeln!(
+        out,
         "  badge script: {} ({})",
         paths.badge_js_path.display(),
         describe_file_state(paths.badge_js_path, badge_js_expected.as_deref(), false)
-    );
+    )
 }
 
-fn print_uidb_status(cfg: &GuardConfig, paths: ManagedFilePaths<'_>, nginx: &dyn NginxControl) {
+fn print_uidb_status(
+    cfg: &GuardConfig,
+    paths: ManagedFilePaths<'_>,
+    nginx: &dyn NginxControl,
+    out: &mut impl Write,
+) -> io::Result<()> {
     let source_path = Path::new(&cfg.uidb_loopback.source_path);
     let source_exists = path_is_file(source_path);
     let seed_exists = path_is_file(paths.uidb_seed_path);
@@ -1426,30 +1446,38 @@ fn print_uidb_status(cfg: &GuardConfig, paths: ManagedFilePaths<'_>, nginx: &dyn
     } else {
         "skipped (no uidb.json)"
     };
-    println!(
+    writeln!(
+        out,
         "uidb_loopback ({uidb_mode}, 127.0.0.1:{}): mirror={} ({})",
         cfg.uidb_loopback.listen_port,
         source_path.display(),
         if source_exists { "present" } else { "missing" }
-    );
-    println!(
+    )?;
+    writeln!(
+        out,
         "  nginx site: {} ({})",
         uidb_nginx_target.display(),
         describe_file_state(&uidb_nginx_target, uidb_nginx_expected.as_deref(), false)
-    );
-    println!(
+    )?;
+    writeln!(
+        out,
         "  unifi-core override: {} ({})",
         uidb_yaml_target.display(),
         describe_file_state(&uidb_yaml_target, uidb_yaml_expected.as_deref(), true)
-    );
-    println!("nginx running: {}", if nginx.is_running() { "yes" } else { "no" });
+    )?;
+    writeln!(
+        out,
+        "nginx running: {}",
+        if nginx.is_running() { "yes" } else { "no" }
+    )
 }
 
 fn print_systemd_log_filters_status(
     cfg: &GuardConfig,
     paths: ManagedFilePaths<'_>,
     systemd: &dyn SystemdControl,
-) {
+    out: &mut impl Write,
+) -> io::Result<()> {
     let systemd_dir_present = path_is_dir(paths.systemd_runtime_dir);
     let systemd_ver = systemd.version().ok();
     let systemd_supported =
@@ -1467,19 +1495,26 @@ fn print_systemd_log_filters_status(
     } else {
         "enabled (systemd version unknown)".to_string()
     };
-    println!("log_filters.systemd ({systemd_label}):");
+    writeln!(out, "log_filters.systemd ({systemd_label}):")?;
     for (unit, template) in SYSTEMD_LOGFILTER_UNITS {
         let target = systemd_logfilter_path(paths.systemd_runtime_dir, unit);
         let expected = (cfg.log_filters.systemd && systemd_supported).then_some(template);
-        println!(
+        writeln!(
+            out,
             "  {unit}: {} ({})",
             target.display(),
             describe_file_state(&target, expected, false)
-        );
+        )?;
     }
+    Ok(())
 }
 
-fn print_syslog_ng_status(cfg: &GuardConfig, paths: ManagedFilePaths<'_>, syslog_ng: &dyn SyslogNgControl) {
+fn print_syslog_ng_status(
+    cfg: &GuardConfig,
+    paths: ManagedFilePaths<'_>,
+    syslog_ng: &dyn SyslogNgControl,
+    out: &mut impl Write,
+) -> io::Result<()> {
     let syslog_target = syslog_ng_filter_path(paths.syslog_ng_conf_d);
     let syslog_expected =
         (cfg.log_filters.syslog_ng && path_is_dir(paths.syslog_ng_conf_d)).then(render_syslog_ng_filter_conf);
@@ -1490,24 +1525,33 @@ fn print_syslog_ng_status(cfg: &GuardConfig, paths: ManagedFilePaths<'_>, syslog
     } else {
         "enabled"
     };
-    println!(
+    writeln!(
+        out,
         "log_filters.syslog_ng ({syslog_label}): {} ({}), active: {}",
         syslog_target.display(),
         describe_file_state(&syslog_target, syslog_expected, false),
         if syslog_ng.is_running() { "yes" } else { "no" }
-    );
+    )
 }
 
-pub fn print_managed_files_status(cfg: &GuardConfig) {
+fn print_managed_files_status_with(
+    cfg: &GuardConfig,
+    paths: ManagedFilePaths<'_>,
+    controls: &ManagedFileControls<'_>,
+    out: &mut impl Write,
+) -> io::Result<()> {
+    writeln!(out, "\n=== Managed UniFi OS Integration Files ===")?;
+    print_console_csp_status(cfg, paths, out)?;
+    print_console_badge_status(cfg, paths, controls.nginx, out)?;
+    print_uidb_status(cfg, paths, controls.nginx, out)?;
+    print_systemd_log_filters_status(cfg, paths, controls.systemd, out)?;
+    print_syslog_ng_status(cfg, paths, controls.syslog_ng, out)
+}
+
+pub fn print_managed_files_status(cfg: &GuardConfig, out: &mut impl Write) -> io::Result<()> {
     with_system_controls(|controls| {
-        let paths = ManagedFilePaths::default();
-        println!("\n=== Managed UniFi OS Integration Files ===");
-        print_console_csp_status(cfg, paths);
-        print_console_badge_status(cfg, paths, controls.nginx);
-        print_uidb_status(cfg, paths, controls.nginx);
-        print_systemd_log_filters_status(cfg, paths, controls.systemd);
-        print_syslog_ng_status(cfg, paths, controls.syslog_ng);
-    });
+        print_managed_files_status_with(cfg, ManagedFilePaths::default(), controls, out)
+    })
 }
 
 #[cfg(test)]
@@ -2677,5 +2721,41 @@ mod tests {
                 .unwrap()
         );
         assert!(!syslog_ng_filter_path(&env.syslog_dir).try_exists().unwrap());
+    }
+
+    #[test]
+    fn managed_files_status_stops_on_write_error_before_subsequent_probes() {
+        struct FailWriter(ErrorKind);
+        impl Write for FailWriter {
+            fn write(&mut self, _buf: &[u8]) -> io::Result<usize> {
+                Err(io::Error::new(self.0, "write failed"))
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let env = TestEnv::new();
+        let cfg = parse_config_str("{}").unwrap();
+        let nginx = FakeNginx::healthy(true);
+        let systemd = FakeSystemd::healthy(254);
+        let syslog_ng = FakeSyslogNg::healthy(true);
+        let controls = ManagedFileControls {
+            nginx: &nginx,
+            systemd: &systemd,
+            syslog_ng: &syslog_ng,
+        };
+
+        let mut broken = FailWriter(ErrorKind::BrokenPipe);
+        let err = print_managed_files_status_with(&cfg, env.paths(), &controls, &mut broken).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::BrokenPipe);
+        assert!(
+            nginx.calls.borrow().is_empty(),
+            "must stop before invoking nginx probes after BrokenPipe"
+        );
+
+        let mut denied = FailWriter(ErrorKind::PermissionDenied);
+        let err = print_managed_files_status_with(&cfg, env.paths(), &controls, &mut denied).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::PermissionDenied);
     }
 }

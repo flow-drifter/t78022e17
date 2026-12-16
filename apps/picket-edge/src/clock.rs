@@ -15,6 +15,9 @@ use std::time::Duration;
 use tokio::sync::watch;
 
 const TIMESYNCD_FLAG: &str = "/run/systemd/timesync/synchronized";
+const SYNCED_POLL: Duration = Duration::from_secs(600);
+const UNSYNCED_FLAG_POLL: Duration = Duration::from_secs(2);
+const UNSYNCED_FULL_POLL_TICKS: u32 = 30;
 
 /// The synchronisation flag, refreshed by [`Clock::run`].
 pub struct Clock {
@@ -76,7 +79,8 @@ impl Clock {
         s
     }
 
-    /// Re-probes every minute until synchronised, then every 10 minutes.
+    /// Probes until synchronised, checking the timesyncd flag every 2 s and running the full
+    /// `timedatectl` probe every 60 s, then re-probes every 10 minutes once synchronised.
     pub async fn run(self: Arc<Self>) -> anyhow::Result<()> {
         if self.pinned {
             return Ok(());
@@ -86,14 +90,33 @@ impl Clock {
             let s = tokio::task::spawn_blocking(move || me.probe_now())
                 .await
                 .unwrap_or(false);
-            tokio::time::sleep(if s {
-                Duration::from_secs(600)
-            } else {
-                Duration::from_secs(60)
-            })
-            .await;
+            if s {
+                tokio::time::sleep(SYNCED_POLL).await;
+                continue;
+            }
+            if wait_for_flag(
+                std::path::Path::new(TIMESYNCD_FLAG),
+                UNSYNCED_FLAG_POLL,
+                UNSYNCED_FULL_POLL_TICKS,
+            )
+            .await
+            {
+                self.set(true);
+            }
         }
     }
+}
+
+/// Polls `path` up to `ticks` times, sleeping `interval` before each check. Returns `true` as soon
+/// as the flag appears, or `false` when the full wait expires without it.
+async fn wait_for_flag(path: &std::path::Path, interval: Duration, ticks: u32) -> bool {
+    for _ in 0..ticks {
+        tokio::time::sleep(interval).await;
+        if matches!(tokio::fs::try_exists(path).await, Ok(true)) {
+            return true;
+        }
+    }
+    false
 }
 
 fn probe() -> bool {
@@ -152,5 +175,25 @@ mod tests {
         c.set(true);
         assert!(rx.has_changed().unwrap());
         assert!(*rx.borrow_and_update() && c.synced() && c.probe_now());
+    }
+
+    #[tokio::test]
+    async fn wait_for_flag_wakes_when_flag_appears_and_times_out_when_absent() {
+        let dir = tempfile::tempdir().unwrap();
+        let flag = dir.path().join("synchronized");
+
+        // Absent flag finishes after the configured ticks.
+        assert!(!wait_for_flag(&flag, Duration::from_millis(5), 3).await);
+
+        // Flag appearing mid-wait wakes early instead of waiting out the full cycle.
+        let writer_path = flag.clone();
+        let writer = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+            tokio::fs::write(&writer_path, b"").await.unwrap();
+        });
+        let started = tokio::time::Instant::now();
+        assert!(wait_for_flag(&flag, Duration::from_millis(10), 200).await);
+        assert!(started.elapsed() < Duration::from_secs(1));
+        writer.await.unwrap();
     }
 }

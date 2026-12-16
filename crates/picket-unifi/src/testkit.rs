@@ -494,6 +494,26 @@ impl State {
         if *method == Method::GET && after_create && std::mem::take(&mut self.fail_read_after_create) {
             return Some(status(500));
         }
+        if *method == Method::DELETE
+            && let Some(id) = path
+                .strip_prefix(NETWORK)
+                .and_then(|p| p.strip_prefix("/v2/api/device-tags/"))
+            && !id.is_empty()
+            && !id.contains('/')
+        {
+            let mut gone = false;
+            for site in &mut self.sites {
+                if let Some(tags) = site.tags.as_mut() {
+                    let n = tags.len();
+                    tags.retain(|x| x["_id"] != id);
+                    if tags.len() < n {
+                        gone = true;
+                        break;
+                    }
+                }
+            }
+            return Some(if gone { (200, None) } else { status(404) });
+        }
         (path.strip_prefix(NETWORK) == Some("/api/self/sites")).then(|| {
             let data: Vec<Value> = self
                 .sites
@@ -572,14 +592,9 @@ impl State {
                 ok(body)
             }
             ("PUT", "device-tags", Some(id)) => site.update_tag(id, &body),
-            ("DELETE", "device-tags", Some(id)) => {
-                let tags = site.tags.as_mut().map(|t| (t.len(), t));
-                let gone = tags.is_some_and(|(n, t)| {
-                    t.retain(|x| x["_id"] != id);
-                    t.len() < n
-                });
-                if gone { (204, None) } else { status(404) }
-            }
+            // Network 11.1.61 serves device-tag deletion at `/v2/api/device-tags/<id>` and
+            // rejects the site-prefixed DELETE route with 405.
+            ("DELETE", "device-tags", Some(_)) => status(405),
             ("DELETE", "network-members-group", Some(id)) => {
                 let n = site.groups.len();
                 site.groups.retain(|g| g["id"] != id);
