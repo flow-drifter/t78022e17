@@ -279,16 +279,19 @@ const DAY = 86_400_000;
 const lastDay = (now: number) => ({ from: iso(now - DAY), to: iso(now), step_s: 3600, retained_from: null, clipped: false, complete: true, incomplete_reason: null });
 
 /** A device's protection: the profiles its retained queries got, and how the edge chose each. */
-function protectionOf(s: DemoState, device: string, now: number): Protection {
+function protectionOf(s: DemoState, device: string, q: URLSearchParams, now: number): Protection {
   const observed: Protection["observed"] = [];
-  for (const r of s.logs) {
-    if (r.device !== device || Date.parse(r.ts) < now - DAY) continue;
+  for (const r of inWindow(s, q, now)) {
+    if (r.device !== device) continue;
     const row = observed.find((o) => o.edge === r.edge && o.listener === r.listener && o.profile === r.profile && o.selected === r.selected);
     if (row) row.queries++;
     else observed.push({ edge: r.edge, listener: r.listener, profile: r.profile, selected: r.selected, queries: 1, last_seen: r.ts });
   }
   return { device, observed, complete: true, range: lastDay(now) };
 }
+
+/** The seen devices, each last seen at its newest record. */
+const devicesOf = (s: DemoState) => s.devices.map((d) => ({ ...d, last_seen: s.logs.reduce<string | null>((last, r) => ((r.device ?? r.source_addr) === d.key && (!last || r.ts > last) ? r.ts : last), null) ?? d.last_seen }));
 
 /** A profile's reach: the devices whose retained queries got it, by how the edge chose it. */
 function reachOf(s: DemoState, profile: string, now: number): Reach {
@@ -420,16 +423,16 @@ function rest(s: DemoState, method: string, rawPath: string, q: URLSearchParams,
     }
     const named = q.get("device");
     if (named && !deviceMacOf(s, named)) return { status: 400, body: { error: { code: "bad_request", message: "device: no edge's UniFi controller lists a device with this ID" } } };
-    if (path === "/devices") return ok({ items: s.devices.map((d) => ({ ...d, id: deviceIdOf(s, d.mac) })), total: s.devices.length, complete: true, next_cursor: null });
+    if (path === "/devices") return ok({ items: devicesOf(s).map((d) => ({ ...d, id: deviceIdOf(s, d.mac) })), total: s.devices.length, complete: true, next_cursor: null });
     if (seg[0] === "devices" && seg.length === 2) {
       const mac = deviceMacOf(s, seg[1]);
       if (!mac) return notFound("device");
-      const seen = s.devices.find((x) => x.key === mac) ?? { key: mac, mac, macs: [mac], addresses: [], queries: 0, blocked: 0 };
+      const seen = devicesOf(s).find((x) => x.key === mac) ?? { key: mac, mac, macs: [mac], addresses: [], queries: 0, blocked: 0 };
       return ok({ ...seen, id: seg[1] });
     }
     if (seg[0] === "devices" && seg[2] === "protection") {
       const mac = deviceMacOf(s, seg[1]);
-      return mac ? ok(protectionOf(s, mac, now)) : notFound("device");
+      return mac ? ok(protectionOf(s, mac, q, now)) : notFound("device");
     }
     if (seg[0] === "profiles" && seg[2] === "reach") return ok(reachOf(s, seg[1], now));
     if (path === "/feeds") return ok(page(s.feeds));

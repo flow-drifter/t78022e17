@@ -107,11 +107,17 @@ function Summary({
         description={
           <>
             {device ? "Those in force at some time in this range, newest first (the newest 50)." : "Its devices' allows in force at some time in this range, newest first (the newest 50)."} States are as of each edge&apos;s last
-            report: an allow whose revoke the edge has not confirmed yet still shows Active here (the
-            device&apos;s page in{" "}
-            <Link to="/client-devices" className="underline underline-offset-2">
-              Client Devices
-            </Link>{" "}
+            report: an allow whose revoke the edge has not confirmed yet still shows Active here (
+            {device ? (
+              "a client's Overview"
+            ) : (
+              <>
+                the device&apos;s page in{" "}
+                <Link to="/client-devices" className="underline underline-offset-2">
+                  Client Devices
+                </Link>
+              </>
+            )}{" "}
             shows it as Revoke requested, and can revoke one).
           </>
         }
@@ -163,21 +169,28 @@ function Summary({
  * range bar offers those windows and has nothing to pause; dragging across the chart opens the
  * queries of exactly that span, which the query list can read.
  */
-export function Activity({ subject, what, children }: { subject: { device: string } | { profile: string }; what: string; children?: (s: QuerySummary, search: Record<string, string | undefined>) => React.ReactNode }) {
+export function Activity({ subject, edge: fixed, what, children }: {
+  subject: { device: string } | { profile: string };
+  /** The one edge the subject is on: there is none to choose. */
+  edge?: string;
+  what: string;
+  children?: (s: QuerySummary, search: Record<string, string | undefined>, window: Window) => React.ReactNode;
+}) {
   const navigate = useNavigate();
   const requested: { from?: string; to?: string; range?: string } = useSearch({ strict: false });
   const inv = useInvestigation({ sources: ["logs"], windowsOnly: true });
-  const q = useQuerySummary(subject, inv.window ?? "24h", inv.edge, inv.refetchInterval);
+  const window = inv.window ?? "24h";
+  const q = useQuerySummary(subject, window, fixed ?? inv.edge, inv.refetchInterval);
   const isDevice = "device" in subject;
   const scope = isDevice ? { device: subject.device } : { profile: subject.profile };
-  const links = inv.linkSearch(scope);
+  const links = inv.linkSearch(fixed ? { ...scope, edge: fixed } : scope);
   // The URL asked for an interval this read cannot answer: say so, and offer the list that can.
   const substituted = (requested.from !== undefined && requested.to !== undefined) || (requested.range !== undefined && requested.range !== inv.window);
   return (
     <div className="space-y-4" data-slot="activity">
       <div className="flex flex-wrap items-start justify-between gap-2">
         <TimeRangeBar {...inv.bar} />
-        <EdgeSelector value={inv.edge} onChange={inv.setEdge} />
+        {!fixed && <EdgeSelector value={inv.edge} onChange={inv.setEdge} />}
       </div>
       {substituted && (
         <Explain>
@@ -198,7 +211,7 @@ export function Activity({ subject, what, children }: { subject: { device: strin
             zone={inv.zone}
             onSelectSpan={(from, to) => void navigate({ to: "/queries", search: { from: toUrlInstant(from), to: toUrlInstant(to), tz: links.tz, edge: links.edge, ...scope } })}
           >
-            {children?.(s, links)}
+            {children?.(s, links, window)}
           </Summary>
         )}
       </QueryView>

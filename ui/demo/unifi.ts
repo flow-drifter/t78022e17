@@ -315,7 +315,7 @@ function readInventory(s: DemoState, resource: string, id: string | undefined, q
     case "devices": return ok(u.stations.filter(inScope).filter(d => isDevice(d) === (resource === "devices")).map(d => ({
       ...d, effective: [access(d, bindings.filter(b => b.edge === d.edge), assignment(u), d.edge)],
     })));
-    case "known-devices": return ok(listed(s).map(d => ({ id: d.id, edge: d.edge, mac: d.mac, name: d.name })));
+    case "known-devices": return ok(listed(s).map(d => ({ id: d.id, edge: d.edge, mac: d.mac, name: d.name, unifi_device: isDevice(d) })));
     default: return refuse("Unavailable in this demo.");
   }
 }

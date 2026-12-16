@@ -270,18 +270,27 @@ async fn devices(
     }))
 }
 
-/// One device as `GET devices` lists it without filters: from every record the log keeps. One the
+/// Which of a device's records count.
+#[derive(Clone, Debug, Default, Deserialize, JsonSchema)]
+pub struct OneDeviceQuery {
+    /// all (default) or an edge id.
+    pub edge: Option<String>,
+}
+
+/// One device as `GET devices` lists it without filters, or with the edge's alone: from every record the log keeps. One the
 /// controller lists and no record names has no counts, addresses or last time.
 async fn device(
     State(s): State<SharedState>,
     ApiPath(id): ApiPath<String>,
+    ApiQuery(q): ApiQuery<OneDeviceQuery>,
 ) -> ApiResult<Json<query::Device>> {
     let mac = device_at(&s, &id).await?;
     let store = s.logs.writer().store().clone();
-    let mut device = tokio::task::spawn_blocking(move || query::device(&store, &mac))
-        .await
-        .map_err(|e| ApiError::from(anyhow::anyhow!("device task: {e}")))?
-        .map_err(map_err)?;
+    let mut device =
+        tokio::task::spawn_blocking(move || query::device(&store, &mac, q.edge.filter(|e| e != "all")))
+            .await
+            .map_err(|e| ApiError::from(anyhow::anyhow!("device task: {e}")))?
+            .map_err(map_err)?;
     device.id = Some(id);
     Ok(Json(device))
 }
@@ -613,6 +622,7 @@ pub fn routes() -> Routes {
                 "One client or UniFi device by its controller's ID, as /devices lists it, from all its retained records (zero counts when none is retained); 404 when no edge's controller lists it now",
                 "logs",
             )
+            .query::<OneDeviceQuery>()
             .ok::<query::Device>(),
             device,
         )

@@ -142,10 +142,11 @@ Edge ◀──serves── Listener        Edge ◀──applies── published
   (`Bundle | block-common` on a feed; `Profile | kids` on a bundle), with the role
   (`block`, `allow`, `trial`, `safety check`, `lookup scope`). From A-6; computed in the UI until
   then.
-- A **device** page shows what its records say of its protection (`GET /devices/{id}/protection`):
-  each profile its queries got, with how the edge chose it (`selected`). It links to where a
-  profile is assigned: Networks, Client Devices and UniFi Devices. It never works out what a
-  device would get now.
+- A **device** has one page, in Client Devices or UniFi Devices. Overview is what it is and gets
+  now: its access, temporary allows, what the controller reports, and Preview a query. Activity is
+  what its records say: its queries over time, the names asked for and blocked, and each profile
+  they got with how the edge chose it (`GET /devices/{id}/protection`). On a gateway, whose page is
+  its edge's, these are the tabs DNS access and Its own queries.
 - A **bundle** page states its purpose and reach: "Blocks for 2 profiles · 14 devices seen in the
   last 72 h", and its delivery as a status chain (§6.4).
 - **Safety checks** and **traffic alerts** are never on the same screen without their origin:
@@ -177,7 +178,7 @@ Rules:
 | `/alerts`, `/alerts/$alertId` | Alerts (Traffic, `/alerts/lists`, `/alerts/health`; on an alert `?copy=` opens an evidence copy) | Investigate |
 | `/check` | Check a name (`?name=&qtype=&profile=&client=&address=`; A-16) | Investigate |
 | `/devices` | Seen devices | Protect |
-| `/devices/$id` | Device | Protect |
+| `/devices/$id` | Opens the device's page, on its Activity: a record names a device by the controller's ID alone | Protect |
 | `/profiles`, `/profiles/$profileId` | Profiles | Protect |
 | `/profiles/$profileId/devices` | A profile's devices and activity | Protect |
 | `/profiles/$profileId/trials/$bundleId` | Trial results | Protect |
@@ -190,7 +191,7 @@ Rules:
 | `/listeners`, `/upstreams`, `/lan-ca` | Network objects | Network |
 | `/trust-stores`, `/trust-stores/$storeId` | Trust stores: each store's certificates, first expiry and what uses it; a store's page shows the certificates as core read them, "Used by" and the PEM form (`/new/trust-store` creates one) | Network |
 | `/networks`, `/networks/controller` | Per-edge network, group and tag assignments, previews and controller settings | Protect |
-| `/client-devices`, `/unifi-devices` | UniFi clients and infrastructure, with offered DNS access, current location and read-back status; a client's page lists its temporary allows and revokes them | Protect |
+| `/client-devices`, `/unifi-devices` | UniFi clients and infrastructure, with offered DNS access, current location and read-back status; a client's page lists its temporary allows and revokes them; a device's activity is at `/client-devices/$edgeId/$id/activity` | Protect |
 | `/dnssec` | DNSSEC audit (`?outcome=`, `?result=` opens a result); in the Network group of the navigation | Investigate |
 | `/system`, `/system/queues`, `/system/logs` | Status, queues, application logs | System |
 | `/secrets` | Secrets: which have a value, what uses each, names used but not stored | System |

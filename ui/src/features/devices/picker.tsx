@@ -11,7 +11,7 @@ import { escapeControl } from "@/lib/text";
 const SHOWN = 100;
 
 /** The clients and UniFi devices the edges' controllers list. */
-function useKnownDevices() {
+export function useKnownDevices() {
   return useQuery({ queryKey: ["unifi", "known-devices"], queryFn: ({ signal }) => unwrap(client.GET("/api/ui/v1/unifi/known-devices", { signal })) });
 }
 
@@ -24,7 +24,7 @@ export function DevicePicker({ id, value, onChange }: Readonly<{ id: string; val
   // An ID no controller lists stays visible as itself, as does any ID until the list is read.
   // Kept between renders: a new object for the same device would put its name back over what is typed.
   const read = known.data !== undefined;
-  const selected = React.useMemo(() => (value ? (devices.find((d) => d.id === value) ?? { id: value, mac: "", edge: "", name: read ? `${value} (not found)` : value }) : null), [devices, value, read]);
+  const selected = React.useMemo(() => (value ? (devices.find((d) => d.id === value) ?? { id: value, mac: "", edge: "", unifi_device: false, name: read ? `${value} (not found)` : value }) : null), [devices, value, read]);
   let none = "No device matches. Use Source address for one no controller lists.";
   if (known.isPending) none = "Reading the devices…";
   if (known.isError) none = "The devices could not be read.";

@@ -20,6 +20,7 @@ const PAIRS = [
   ["/lookup-providers/q9/activity?window=24h", "/lookup-providers/q9?tab=activity&window=24h"],
   ["/bundles/b1/findings", "/bundles/b1?tab=findings"],
   ["/edges/e1/unifi", "/edges/e1?tab=unifi"],
+  ["/client-devices/e1/d1/activity", "/client-devices/e1/d1?tab=activity"],
   ["/unifi-devices/e1/d1/settings/memory", "/unifi-devices/e1/d1?tab=settings&step=memory"],
   ["/alerts/lists?state=all", "/alerts?tab=lists&state=all"],
   ["/settings/retention", "/settings?tab=retention"],

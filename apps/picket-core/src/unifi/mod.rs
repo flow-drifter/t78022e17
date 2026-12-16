@@ -584,6 +584,8 @@ pub struct KnownDevice {
     pub mac: String,
     /// The controller's name for it, else a client's hostname.
     pub name: Option<String>,
+    /// A gateway, switch or access point rather than a client: which of the two lists has its page.
+    pub unifi_device: bool,
 }
 
 /// The clients and devices the edges' snapshots list with an ID now. Pages address a device by its
@@ -607,9 +609,9 @@ impl KnownDevices {
             let clients = inv
                 .clients
                 .iter()
-                .map(|c| (&c.id, &c.mac, c.name.as_ref().or(c.hostname.as_ref())));
-            let devices = inv.devices.iter().map(|d| (&d.id, &d.mac, Some(&d.name)));
-            for (id, mac, name) in clients.chain(devices) {
+                .map(|c| (&c.id, &c.mac, c.name.as_ref().or(c.hostname.as_ref()), false));
+            let devices = inv.devices.iter().map(|d| (&d.id, &d.mac, Some(&d.name), true));
+            for (id, mac, name, unifi_device) in clients.chain(devices) {
                 let Some(id) = id else { continue };
                 known.ids.insert((mac.clone(), edge.clone()), id.clone());
                 known.list.push(KnownDevice {
@@ -617,6 +619,7 @@ impl KnownDevices {
                     edge: edge.clone(),
                     mac: mac.clone(),
                     name: name.filter(|n| !n.is_empty()).cloned(),
+                    unifi_device,
                 });
             }
         }

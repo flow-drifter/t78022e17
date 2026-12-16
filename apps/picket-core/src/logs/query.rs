@@ -1829,11 +1829,12 @@ pub fn devices(store: &LogStore, f: &DeviceFilter) -> Result<(Vec<Device>, bool)
     Ok((items, complete))
 }
 
-/// The device with this MAC, from every record the log keeps: without counts or addresses when
+/// The device with this MAC, from every record the log keeps, or `edge`'s: without counts or addresses when
 /// none names it.
-pub fn device(store: &LogStore, mac: &str) -> Result<Device> {
+pub fn device(store: &LogStore, mac: &str, edge: Option<String>) -> Result<Device> {
     let f = DeviceFilter {
         mac: Some(mac.to_owned()),
+        edge,
         ..Default::default()
     };
     let (mut items, _) = devices(store, &f)?;
