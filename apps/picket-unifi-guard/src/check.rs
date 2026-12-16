@@ -18,9 +18,10 @@ use crate::config::{
     iface_pattern_matches, lookup_system_user, validate_picket_ui_url,
 };
 use crate::files::{
-    ApplyFilesOptions, ManagedFileControls, ManagedFilePaths, apply_managed_files_with,
-    verify_managed_files_with, with_system_controls,
+    ApplyFilesOptions, DEFAULT_SYSTEMD_RUNTIME_DIR, ManagedFileControls, ManagedFilePaths,
+    apply_managed_files_with, verify_managed_files_with, with_system_controls,
 };
+use crate::install::WATCH_UNIT;
 use crate::iptables::{
     TableDump, active_backstop_snat_sources, active_backstop_snat_sources_from_dump, apply_rules,
     detect_local_gateway_ipv4s, verify_applied_rules_with_nat,
@@ -1241,6 +1242,144 @@ fn check_and_repair_managed_files(
     });
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct WatchUnitStatus {
+    pub load_state: String,
+    pub unit_file_state: String,
+    pub active_state: String,
+    pub sub_state: String,
+    pub result: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WatchCheckOutcome {
+    Skipped,
+    Ok,
+    Failed(String),
+}
+
+pub fn parse_watch_unit_status(output: &str) -> WatchUnitStatus {
+    let mut status = WatchUnitStatus::default();
+    for line in output.lines() {
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        let v = value.trim().to_string();
+        match key.trim() {
+            "LoadState" => status.load_state = v,
+            "UnitFileState" => status.unit_file_state = v,
+            "ActiveState" => status.active_state = v,
+            "SubState" => status.sub_state = v,
+            "Result" => status.result = v,
+            _ => {}
+        }
+    }
+    status
+}
+
+pub fn evaluate_watch_unit_status(status: &WatchUnitStatus) -> WatchCheckOutcome {
+    if matches!(status.load_state.as_str(), "not-found" | "masked") {
+        return WatchCheckOutcome::Skipped;
+    }
+    if status.load_state != "loaded" {
+        let load = if status.load_state.is_empty() {
+            "unknown"
+        } else {
+            &status.load_state
+        };
+        return WatchCheckOutcome::Failed(format!("{WATCH_UNIT} failed to load (load_state={load})"));
+    }
+    if status.unit_file_state == "bad" {
+        return WatchCheckOutcome::Failed(format!(
+            "{WATCH_UNIT} has invalid unit file state (unit_file_state=bad)"
+        ));
+    }
+    if !matches!(status.unit_file_state.as_str(), "enabled" | "enabled-runtime") {
+        return WatchCheckOutcome::Skipped;
+    }
+    if status.active_state == "active" && status.sub_state == "running" {
+        return WatchCheckOutcome::Ok;
+    }
+    let result = (!status.result.is_empty() && status.result != "success").then_some(status.result.as_str());
+    if status.active_state == "failed" {
+        let msg = match result {
+            Some(res) => format!("{WATCH_UNIT} is failed (result={res})"),
+            None => format!("{WATCH_UNIT} is failed"),
+        };
+        return WatchCheckOutcome::Failed(msg);
+    }
+    let active = if status.active_state.is_empty() {
+        "unknown"
+    } else {
+        &status.active_state
+    };
+    let state = if status.sub_state.is_empty() {
+        active.to_string()
+    } else {
+        format!("{active}/{}", status.sub_state)
+    };
+    let msg = match result {
+        Some(res) => format!("{WATCH_UNIT} is not running (state={state}, result={res})"),
+        None => format!("{WATCH_UNIT} is not running (state={state})"),
+    };
+    WatchCheckOutcome::Failed(msg)
+}
+
+pub fn check_watch_service_with(
+    cfg: &GuardConfig,
+    systemd_running: bool,
+    query_unit: impl FnOnce() -> std::result::Result<Option<WatchUnitStatus>, String>,
+) -> WatchCheckOutcome {
+    if !cfg.backstop.enabled || !cfg.backstop.gateway_ips.is_empty() || !systemd_running {
+        return WatchCheckOutcome::Skipped;
+    }
+    match query_unit() {
+        Ok(Some(status)) => evaluate_watch_unit_status(&status),
+        Ok(None) => WatchCheckOutcome::Skipped,
+        Err(err) => WatchCheckOutcome::Failed(err),
+    }
+}
+
+fn check_watch_service(cfg: &GuardConfig) -> WatchCheckOutcome {
+    let systemd_running = fs::metadata(DEFAULT_SYSTEMD_RUNTIME_DIR).is_ok_and(|meta| meta.is_dir());
+    check_watch_service_with(cfg, systemd_running, || {
+        let out = match Command::new("systemctl")
+            .args([
+                "show",
+                WATCH_UNIT,
+                "--no-pager",
+                "-p",
+                "LoadState",
+                "-p",
+                "UnitFileState",
+                "-p",
+                "ActiveState",
+                "-p",
+                "SubState",
+                "-p",
+                "Result",
+            ])
+            .stdin(Stdio::null())
+            .output()
+        {
+            Ok(o) => o,
+            Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(err) => return Err(format!("cannot inspect {WATCH_UNIT}: {err}")),
+        };
+        if !out.status.success() {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            return Err(format!(
+                "cannot inspect {WATCH_UNIT} ({}): {}",
+                out.status,
+                stderr.trim()
+            ));
+        }
+        Ok(Some(parse_watch_unit_status(&String::from_utf8_lossy(
+            &out.stdout,
+        ))))
+    })
+}
+
 fn collect_route_failures(cfg: &GuardConfig) -> (Vec<String>, bool) {
     let mut route_failures = Vec::new();
     let v4_default_ifaces = match read_default_route_ifaces(false) {
@@ -1329,6 +1468,7 @@ pub fn run_check(
 
     let (route_failures, has_v6_default) = collect_route_failures(cfg);
     let (targets, outcomes) = run_probe_suite(cfg, probe_uid, probe_gid, has_v6_default);
+    let watch_outcome = check_watch_service(cfg);
 
     if rule_failures.is_empty() {
         println!("chains & hooks: OK");
@@ -1337,9 +1477,17 @@ pub fn run_check(
             println!("chains & hooks: FAIL ({f})");
         }
     }
+    match &watch_outcome {
+        WatchCheckOutcome::Skipped => {}
+        WatchCheckOutcome::Ok => println!("watch service: OK"),
+        WatchCheckOutcome::Failed(f) => println!("watch service: FAIL ({f})"),
+    }
 
     let paired: Vec<(&ProbeTarget, &ProbeOutcome)> = targets.iter().zip(outcomes.iter()).collect();
-    let failures = evaluate_check_results(cfg.mode, &rule_failures, &route_failures, &paired);
+    let mut failures = evaluate_check_results(cfg.mode, &rule_failures, &route_failures, &paired);
+    if let WatchCheckOutcome::Failed(f) = watch_outcome {
+        failures.push(f);
+    }
     let persisted = persist_status_best_effort(cfg, repaired, &repaired_issues, &failures);
 
     if failures.is_empty() {
@@ -2047,5 +2195,171 @@ default via fe80::1 dev eth4 table 201 proto ra metric 1024
         fs::remove_file(data_dir.join("state.json")).unwrap();
         symlink(&real_state, data_dir.join("state.json")).unwrap();
         assert_eq!(detect_picket_edge_ui_url_with(&edge_json, &data_dir), None);
+    }
+
+    #[test]
+    fn parses_and_evaluates_watch_unit_status() {
+        let healthy = parse_watch_unit_status(
+            "LoadState=loaded\nUnitFileState=enabled\nActiveState=active\nSubState=running\nResult=success\n",
+        );
+        assert_eq!(evaluate_watch_unit_status(&healthy), WatchCheckOutcome::Ok);
+
+        let runtime_enabled = WatchUnitStatus {
+            unit_file_state: "enabled-runtime".to_string(),
+            ..healthy.clone()
+        };
+        assert_eq!(
+            evaluate_watch_unit_status(&runtime_enabled),
+            WatchCheckOutcome::Ok
+        );
+
+        // Not installed, masked, or disabled -> skipped without failing check
+        for skipped in [
+            WatchUnitStatus {
+                load_state: "not-found".to_string(),
+                unit_file_state: String::new(),
+                active_state: "inactive".to_string(),
+                sub_state: "dead".to_string(),
+                result: "success".to_string(),
+            },
+            WatchUnitStatus {
+                load_state: "masked".to_string(),
+                unit_file_state: "masked".to_string(),
+                active_state: "inactive".to_string(),
+                sub_state: "dead".to_string(),
+                result: "success".to_string(),
+            },
+            WatchUnitStatus {
+                unit_file_state: "disabled".to_string(),
+                active_state: "inactive".to_string(),
+                sub_state: "dead".to_string(),
+                ..healthy.clone()
+            },
+        ] {
+            assert_eq!(evaluate_watch_unit_status(&skipped), WatchCheckOutcome::Skipped);
+        }
+
+        // Failed after OOM kill or start-limit-hit
+        let oom_failed = WatchUnitStatus {
+            active_state: "failed".to_string(),
+            sub_state: "failed".to_string(),
+            result: "oom-kill".to_string(),
+            ..healthy.clone()
+        };
+        assert_eq!(
+            evaluate_watch_unit_status(&oom_failed),
+            WatchCheckOutcome::Failed(format!("{WATCH_UNIT} is failed (result=oom-kill)"))
+        );
+
+        let limit_failed = WatchUnitStatus {
+            active_state: "failed".to_string(),
+            sub_state: "failed".to_string(),
+            result: "start-limit-hit".to_string(),
+            ..healthy.clone()
+        };
+        assert_eq!(
+            evaluate_watch_unit_status(&limit_failed),
+            WatchCheckOutcome::Failed(format!("{WATCH_UNIT} is failed (result=start-limit-hit)"))
+        );
+
+        // Crash-looping mid-restart
+        let restarting = WatchUnitStatus {
+            active_state: "activating".to_string(),
+            sub_state: "auto-restart".to_string(),
+            result: "exit-code".to_string(),
+            ..healthy.clone()
+        };
+        assert_eq!(
+            evaluate_watch_unit_status(&restarting),
+            WatchCheckOutcome::Failed(format!(
+                "{WATCH_UNIT} is not running (state=activating/auto-restart, result=exit-code)"
+            ))
+        );
+
+        // Enabled but stopped cleanly
+        let stopped = WatchUnitStatus {
+            active_state: "inactive".to_string(),
+            sub_state: "dead".to_string(),
+            result: "success".to_string(),
+            ..healthy.clone()
+        };
+        assert_eq!(
+            evaluate_watch_unit_status(&stopped),
+            WatchCheckOutcome::Failed(format!("{WATCH_UNIT} is not running (state=inactive/dead)"))
+        );
+
+        // Corrupt / unloadable unit file
+        let bad_load = WatchUnitStatus {
+            load_state: "error".to_string(),
+            ..healthy.clone()
+        };
+        assert_eq!(
+            evaluate_watch_unit_status(&bad_load),
+            WatchCheckOutcome::Failed(format!("{WATCH_UNIT} failed to load (load_state=error)"))
+        );
+
+        let bad_unit_file = WatchUnitStatus {
+            unit_file_state: "bad".to_string(),
+            ..healthy
+        };
+        assert_eq!(
+            evaluate_watch_unit_status(&bad_unit_file),
+            WatchCheckOutcome::Failed(format!(
+                "{WATCH_UNIT} has invalid unit file state (unit_file_state=bad)"
+            ))
+        );
+    }
+
+    #[test]
+    fn check_watch_service_skips_when_backstop_inactive_pinned_or_no_systemd() {
+        let base_cfg = crate::config::parse_config_str("{}").unwrap();
+        let failed = WatchUnitStatus {
+            load_state: "loaded".to_string(),
+            unit_file_state: "enabled".to_string(),
+            active_state: "failed".to_string(),
+            sub_state: "failed".to_string(),
+            result: "oom-kill".to_string(),
+        };
+
+        // Backstop enabled + auto-discovered IPs + systemd running -> reports failure
+        assert_eq!(
+            check_watch_service_with(&base_cfg, true, || Ok(Some(failed.clone()))),
+            WatchCheckOutcome::Failed(format!("{WATCH_UNIT} is failed (result=oom-kill)"))
+        );
+
+        // No systemd -> skipped without calling query
+        assert_eq!(
+            check_watch_service_with(&base_cfg, false, || panic!("must not query without systemd")),
+            WatchCheckOutcome::Skipped
+        );
+
+        // Backstop disabled -> skipped
+        let disabled_cfg = crate::config::parse_config_str(r#"{"backstop":{"enabled":false}}"#).unwrap();
+        assert_eq!(
+            check_watch_service_with(&disabled_cfg, true, || panic!(
+                "must not query when backstop disabled"
+            )),
+            WatchCheckOutcome::Skipped
+        );
+
+        // Gateway IPs pinned -> skipped
+        let pinned_cfg =
+            crate::config::parse_config_str(r#"{"backstop":{"gateway_ips":["192.168.1.1"]}}"#).unwrap();
+        assert_eq!(
+            check_watch_service_with(&pinned_cfg, true, || panic!(
+                "must not query when gateway_ips pinned"
+            )),
+            WatchCheckOutcome::Skipped
+        );
+
+        // systemctl error propagates as failure; missing systemctl skips cleanly
+        assert_eq!(
+            check_watch_service_with(&base_cfg, true, || Ok(None)),
+            WatchCheckOutcome::Skipped
+        );
+        assert_eq!(
+            check_watch_service_with(&base_cfg, true, || Err("systemctl failed".to_string())),
+            WatchCheckOutcome::Failed("systemctl failed".to_string())
+        );
     }
 }
