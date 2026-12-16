@@ -1,5 +1,5 @@
 import * as React from "react";
-import { FieldRows, rowClasses } from "@/components/patterns/field";
+import { FieldRows, ROW, STACKED } from "@/components/patterns/field";
 import { cn } from "@/lib/utils";
 
 export interface ChoiceOption<T extends string> {
@@ -44,7 +44,7 @@ export function Choice<T extends string>({
   const helpId = help ? `${field.id}-help` : undefined;
   const errId = field.error ? `${field.id}-error` : undefined;
   const rows = React.useContext(FieldRows);
-  const at = rowClasses(rows, live === "override");
+  const at = rows ? ROW : STACKED;
   const helpText = help && (
     <p id={helpId} className="text-small text-muted-foreground">
       {help}
@@ -52,7 +52,7 @@ export function Choice<T extends string>({
   );
   return (
     // Named by its question, not a fieldset: a legend cannot sit beside its options.
-    <div role="radiogroup" id={field.id} tabIndex={-1} aria-labelledby={`${field.id}-legend`} aria-describedby={[helpId, errId].filter(Boolean).join(" ") || undefined} aria-invalid={field.error ? true : undefined} className={cn(at.row, "outline-none")} data-slot="choice" data-live={live}>
+    <div role="radiogroup" id={field.id} tabIndex={-1} aria-labelledby={`${field.id}-legend`} aria-describedby={[helpId, errId].filter(Boolean).join(" ") || undefined} aria-invalid={field.error ? true : undefined} className={cn(at.row, live === "override" && at.mark, "outline-none")} data-slot="choice" data-live={live}>
       <div className={at.name}>
         <span id={`${field.id}-legend`} className="text-body font-medium">
           {legend}

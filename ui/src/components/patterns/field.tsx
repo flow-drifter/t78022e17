@@ -34,19 +34,21 @@ export function FieldGrid({ children, className }: { children: React.ReactNode; 
  */
 export const FieldRows = React.createContext(false);
 
-/** The mark of an override, at the section's edge beside its row. */
-export const markClass = "before:absolute before:top-4 before:bottom-0 before:-left-4 before:w-[3px] before:bg-primary first:before:top-0";
+/** A field as a row of its section: its frame, its two sides, and the mark of an override at the section's edge. */
+export const ROW = {
+  row: "relative grid min-w-0 gap-x-8 gap-y-1.5 border-t pt-4 first:border-t-0 first:pt-0 @2xl:grid-cols-[13rem_minmax(0,1fr)]",
+  name: "grid min-w-0 content-start gap-0.5",
+  value: "grid min-w-0 max-w-3xl content-start gap-1.5",
+  mark: "before:absolute before:top-4 before:bottom-0 before:-left-4 before:w-[3px] before:bg-primary first:before:top-0",
+};
 
-/** A row's frame and its two sides; `override` marks it at the section's edge. */
-export function rowClasses(rows: boolean, override: boolean) {
-  return rows
-    ? {
-        row: cn("relative grid min-w-0 gap-x-8 gap-y-1.5 border-t pt-4 first:border-t-0 first:pt-0 @2xl:grid-cols-[13rem_minmax(0,1fr)]", override && markClass),
-        name: "grid min-w-0 content-start gap-0.5",
-        value: "grid min-w-0 max-w-3xl content-start gap-1.5",
-      }
-    : { row: cn("grid min-w-0 max-w-3xl gap-1.5", override && "border-l-2 border-primary pl-3"), name: "contents content-start gap-1.5", value: "contents content-start gap-1.5" };
-}
+/** A field outside a form section: its parts under each other. */
+export const STACKED = {
+  row: "grid min-w-0 max-w-3xl gap-1.5",
+  name: "contents content-start gap-1.5",
+  value: "contents content-start gap-1.5",
+  mark: "border-l-2 border-primary pl-3",
+};
 
 /**
  * A labelled control with its help always visible and its error beside it. `children` is a
@@ -93,14 +95,14 @@ export function Field({
   if (error) control["aria-invalid"] = true;
   if (required) control["aria-required"] = true;
   const rows = React.useContext(FieldRows) && !labelHidden;
-  const at = rowClasses(rows, live === "override");
+  const at = rows ? ROW : STACKED;
   const helpText = help && (
     <p id={helpId} className="text-small text-muted-foreground">
       {help}
     </p>
   );
   return (
-    <div data-slot="field" data-invalid={error ? "" : undefined} data-live={live} className={cn(at.row, className)}>
+    <div data-slot="field" data-invalid={error ? "" : undefined} data-live={live} className={cn(at.row, live === "override" && at.mark, className)}>
       <div className={at.name}>
         <div className="flex flex-wrap items-baseline gap-x-3 gap-y-0.5">
           <span>

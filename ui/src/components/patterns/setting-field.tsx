@@ -3,7 +3,7 @@ import { LockIcon } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { PROVENANCE } from "@/lib/terms";
 import { cn } from "@/lib/utils";
-import { Field, FieldRows, markClass, rowClasses, type ControlProps } from "./field";
+import { Field, FieldRows, ROW, STACKED, type ControlProps } from "./field";
 
 /** Where an effective value comes from (terminology §4 "Setting provenance"). */
 export type Provenance =
@@ -82,7 +82,7 @@ export function SettingBlock({ label, path, provenance, onReset, inside = [], wi
   const state = liveState(true, provenance);
   const override = provenance.source === "override";
   return (
-    <div data-live={state} data-path={path} className={cn("space-y-1.5", rows ? cn("relative border-t pt-4 first:border-t-0 first:pt-0", override && markClass) : rowClasses(false, override).row, state === "inherited" && inheritedClass)}>
+    <div data-live={state} data-path={path} className={cn("space-y-1.5", rows ? "relative border-t pt-4 first:border-t-0 first:pt-0" : STACKED.row, override && (rows ? ROW : STACKED).mark, state === "inherited" && inheritedClass)}>
       {/* The block's own controls keep the stacked layout: they are parts of one setting. */}
       <FieldRows value={false}>{children}</FieldRows>
       <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1" data-slot="origin" data-path={path}>
