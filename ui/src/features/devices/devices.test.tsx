@@ -1,5 +1,5 @@
-// Devices: the seen devices, a device's page (what its records say it got, its identity, a query
-// preview, its activity), and a profile's devices. Against core's captured answers (test/core-w5.ts).
+// Devices: the seen devices, a device's one page (its access and a query preview, and its activity:
+// what its records say it asked for and got), and a profile's devices. Against core's captured answers (test/core-w5.ts).
 import { describe, expect, it } from "vitest";
 import { act, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
@@ -16,8 +16,21 @@ const gets = (calls: Call[], path: string) => calls.filter((c) => c.method === "
 const P1 = { ...fx["/profiles"]!.items[0], id: "p1", name: "Kids" };
 const EDGE = "e-cacc845b";
 
-function core(extra: Route[] = []) {
-  return mockApi([...extra, { method: "GET", path: "/profiles", body: { items: [P1, fx["/profiles"]!.items[0]], next_cursor: null } }, { method: "GET", path: "/profiles/p1", body: P1 }]);
+/** A client of the controller's list, by the ID and MAC the records' device has. */
+const client = (id: string, mac: string, name = mac) => ({
+  generation: "current", edge: EDGE, id, mac, name, hostname: name, ips: ["192.0.2.10"], network_id: "net1", active: true, wired: true, last_seen: 1_770_000_000,
+  groups: [], profiles: [], allowed: [], oui: null, effective: [{ edge: EDGE, assignment: "r1", ordinary: { profile: "p1", selected: "network_profile" }, named: { profiles: ["p1"] } }],
+});
+const CLIENTS = [client("c-02", "02:aa:bb:cc:dd:02"), client("c-tablet", "02:aa:bb:cc:dd:01", "tablet")];
+
+function core(extra: Route[] = [], clients = CLIENTS) {
+  return mockApi([
+    ...extra,
+    { method: "GET", path: "/unifi/clients", body: clients },
+    { method: "GET", path: "/unifi/known-devices", body: clients.map(({ id, edge, mac, name }) => ({ id, edge, mac, name, unifi_device: false })) },
+    { method: "GET", path: "/profiles", body: { items: [P1, fx["/profiles"]!.items[0]], next_cursor: null } },
+    { method: "GET", path: "/profiles/p1", body: P1 },
+  ]);
 }
 
 describe("seen devices", () => {
@@ -40,13 +53,50 @@ describe("seen devices", () => {
 });
 
 describe("a device", () => {
-  it("says which profiles its queries got and how, and where they are assigned", async () => {
-    core();
-    renderApp("/devices/c-02");
-    const panel = (await screen.findByRole("heading", { name: "Protection" }, T)).closest("section") as HTMLElement;
+  it("opens at its one page from a record's link, on its activity, keeping the range", async () => {
+    const { calls } = core();
+    const { router } = renderApp("/devices/c-02?range=6h");
+    const panel = (await screen.findByRole("heading", { name: "What its queries got" }, T)).closest("section") as HTMLElement;
     await waitFor(() => expect(panel).toHaveTextContent(/p1: \d+ quer(y|ies), last .* through plain-53\. How: network profile\./), T);
-    for (const [name, to] of [["Networks", "/networks"], ["Client Devices", "/client-devices"], ["UniFi Devices", "/unifi-devices"]] as const)
-      expect(within(panel).getByRole("link", { name }).getAttribute("href")).toMatch(new RegExp(`^${to}`));
+    expect(router.state.location.pathname).toBe(`/client-devices/${EDGE}/c-02`);
+    expect(router.state.location.search).toMatchObject({ range: "6h", tab: "activity" });
+    expect(screen.getByRole("tab", { name: "Activity" })).toHaveAttribute("aria-selected", "true");
+    // A client is one edge's: its page reads that edge's records and offers no other.
+    for (const path of ["/query-summary", "/devices/c-02/protection"]) expect(gets(calls, path).map((c) => [c.query.get("edge"), c.query.get("window")])).toEqual([[EDGE, "6h"]]);
+    expect(screen.queryByRole("combobox", { name: "Edge" })).toBeNull();
+    // What it is and its access are the other tab of the same page.
+    await userEvent.setup().click(screen.getByRole("tab", { name: "Overview" }));
+    const details = (await screen.findByRole("heading", { name: "Device details" }, T)).closest("section") as HTMLElement;
+    expect(details).toHaveTextContent("02:aa:bb:cc:dd:02");
+    expect(screen.queryByRole("heading", { name: "What its queries got" })).toBeNull();
+  });
+
+  it("opens a UniFi device in the list that has it", async () => {
+    const ap = { ...client("d-ap", "02:aa:bb:cc:dd:0a", "Hall access point"), adoption: "adopted", model: "Access point", is_gateway: false, connected: true };
+    core([{ method: "GET", path: "/unifi/devices", body: [ap] }, { method: "GET", path: "/unifi/known-devices", body: [{ id: ap.id, edge: EDGE, mac: ap.mac, name: ap.name, unifi_device: true }] }]);
+    const { router } = renderApp("/devices/d-ap");
+    expect(await screen.findByRole("heading", { level: 1, name: "Hall access point" }, T)).toBeInTheDocument();
+    expect(router.state.location.pathname).toBe(`/unifi-devices/${EDGE}/d-ap`);
+  });
+
+  it("keeps a page, and its activity, while its edge has no assignment", async () => {
+    core([], [{ ...CLIENTS[0]!, effective: [] }]);
+    renderApp(`/client-devices/${EDGE}/c-02`);
+    expect(await screen.findByText("No DNS assignment available", undefined, T)).toBeInTheDocument();
+    expect(screen.getByRole("tab", { name: "Activity" })).toBeInTheDocument();
+  });
+
+  it("keeps its access editor, so what is typed there, while its activity is open", async () => {
+    const user = userEvent.setup();
+    core();
+    renderApp(`/client-devices/${EDGE}/c-tablet`);
+    const alias = await screen.findByLabelText("Client alias", undefined, T);
+    await user.click(screen.getByRole("tab", { name: "Activity" }));
+    await screen.findByRole("heading", { name: "What its queries got" }, T);
+    expect(alias).toBeInTheDocument();
+    expect(alias).not.toBeVisible();
+    await user.click(screen.getByRole("tab", { name: "Overview" }));
+    expect(screen.getByLabelText("Client alias")).toBe(alias);
   });
 
   it("starts a fresh query preview after navigating to another device", async () => {
@@ -58,7 +108,7 @@ describe("a device", () => {
         stages: [], providers: [], sample_returned: null, host_mapping_rewrites: false, grants: [], unknowns: ["First device result"], notes: [],
       },
     } }]);
-    const { router } = renderApp("/devices/c-tablet");
+    const { router } = renderApp(`/client-devices/${EDGE}/c-tablet`);
     await user.click(await screen.findByRole("button", { name: "Preview a query" }, T));
     let dialog = await screen.findByRole("dialog", { name: "Preview a query" });
     await user.click(within(dialog).getByRole("combobox", { name: "Edge" }));
@@ -67,7 +117,7 @@ describe("a device", () => {
     await user.click(within(dialog).getByRole("button", { name: "Preview query" }));
     await within(dialog).findByText("First device result");
     await user.click(within(dialog).getByRole("button", { name: "Close" }));
-    await act(() => router.navigate({ to: "/devices/$id", params: { id: "c-02" } }));
+    await act(() => router.navigate({ to: "/client-devices/$edgeId/$id", params: { edgeId: EDGE, id: "c-02" }, search: {} }));
     await screen.findByRole("heading", { level: 1, name: "02:aa:bb:cc:dd:02" }, T);
     await user.click(screen.getByRole("button", { name: "Preview a query" }));
     dialog = await screen.findByRole("dialog", { name: "Preview a query" });
@@ -91,7 +141,7 @@ describe("a device", () => {
 
   it("says when the device is not in the retained log", async () => {
     const mac = "02:00:00:00:00:99";
-    core([{ method: "GET", path: "/devices", body: { items: [{ key: mac, id: "c-quiet", mac, macs: [mac], addresses: [], ptr: null, dhcp_name: null, edge: null, last_seen: null, queries: 0, blocked: 0 }], total: 1, complete: true, next_cursor: null } }]);
+    core([{ method: "GET", path: "/devices", body: { items: [{ key: mac, id: "c-quiet", mac, macs: [mac], addresses: [], ptr: null, dhcp_name: null, edge: null, last_seen: null, queries: 0, blocked: 0 }], total: 1, complete: true, next_cursor: null } }], [client("c-quiet", mac)]);
     renderApp("/devices/c-quiet");
     expect(await screen.findByRole("heading", { level: 1, name: mac }, T)).toBeInTheDocument();
     expect(await screen.findByText("Not in the retained query log", undefined, T)).toBeInTheDocument();
@@ -105,11 +155,9 @@ describe("a device", () => {
     const { calls } = core([
       { method: "GET", path: "/devices/c-old", body: old },
       { method: "GET", path: /^\/devices\/.*\/protection$/, body: { device: key, observed: [], complete: true, range } },
-    ]);
+    ], [client("c-old", key)]);
     renderApp("/devices/c-old");
-    const identity = (await screen.findByRole("heading", { name: "Identity" }, T)).closest("section") as HTMLElement;
-    expect(identity).toHaveTextContent("192.0.2.12, 192.0.2.99");
-    expect(identity).toHaveTextContent(EDGE);
+    expect(await screen.findByText("192.0.2.12, 192.0.2.99", undefined, T)).toBeInTheDocument();
     expect(screen.getByText(/2\.0 d ago/)).toBeInTheDocument();
     expect(screen.queryByText("Not in the retained query log")).toBeNull();
     expect(gets(calls, "/devices")).toHaveLength(0);

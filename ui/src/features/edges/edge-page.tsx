@@ -41,6 +41,7 @@ import { EdgeController } from "@/features/unifi/controller";
 const TABS = [
   { id: "overview", label: "Overview" },
   { id: "access", label: "DNS access" },
+  { id: "activity", label: "Its own queries" },
   { id: "traffic", label: "Traffic" },
   { id: "settings", label: "Settings" },
   { id: "unifi", label: "UniFi" },
@@ -703,7 +704,7 @@ function Advanced({ edge, status }: { edge: EdgeView; status: EdgeStatusView | u
  * (its measurements over the shared range), Settings, UniFi (its own controller), History and Advanced.
  */
 export function EdgePage({ gateway }: Readonly<{ gateway?: {
-  name: string; details: React.ReactNode; access: React.ReactNode; search: Record<string, unknown>;
+  name: string; details: React.ReactNode; access: React.ReactNode; activity: React.ReactNode; search: Record<string, unknown>;
 } }>) {
   const { edgeId = "" } = useParams({ strict: false });
   const navigate = useNavigate();
@@ -712,7 +713,7 @@ export function EdgePage({ gateway }: Readonly<{ gateway?: {
   // Core sends no event when an edge stops counting as current: its status is read again then.
   useReadAgainWhenSilent([status.data]);
   const listeners = useEntities("listeners");
-  const tabs = gateway ? TABS : TABS.filter(t => t.id !== "access");
+  const tabs = gateway ? TABS : TABS.filter(t => t.id !== "access" && t.id !== "activity");
   const tab = useTab(tabs);
   // The Settings form stays mounted, out of sight, while it holds a draft: another tab is not leaving.
   const guard = usePageDraftGuard({ staysOnPage: true });
@@ -782,6 +783,7 @@ export function EdgePage({ gateway }: Readonly<{ gateway?: {
       {(accessSeen || tab === "access") && (
         <div {...tabPanelProps("access")} hidden={tab !== "access"} className="outline-none">{gateway?.access}</div>
       )}
+      {tab === "activity" && <div {...tabPanelProps("activity")} className="outline-none">{gateway?.activity}</div>}
       {tab === "traffic" && (
         <div {...tabPanelProps("traffic")} className="outline-none">
           <Traffic edge={edge} />

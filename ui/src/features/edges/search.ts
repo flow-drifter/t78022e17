@@ -4,7 +4,7 @@ import { parseInvestigationSearch, searchText, type InvestigationSearch } from "
 // The URL state of the edge pages, apart from the pages so the route file does not pull their
 // code into the first chunk.
 
-export const EDGE_TABS = ["overview", "access", "traffic", "settings", "unifi", "history", "advanced"] as const;
+export const EDGE_TABS = ["overview", "access", "activity", "traffic", "settings", "unifi", "history", "advanced"] as const;
 export type EdgeTab = (typeof EDGE_TABS)[number];
 
 /** The old page's tabs, so its links and bookmarks land on the tab that now holds the content. */

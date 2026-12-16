@@ -16,7 +16,7 @@ const PAGES: [string, string | RegExp][] = [
   ["/new/listener", "New listener"],
   ["/devices", "Devices"],
   ["/profiles/default/devices", /Devices of profile/],
-  ["/devices/c-02", "02:aa:bb:cc:dd:02"],
+  ["/devices/c-02", "c-02"],
   ["/profiles", "Profiles"],
   ["/new/profile", "New profile"],
   ["/profiles/default", "Default"],

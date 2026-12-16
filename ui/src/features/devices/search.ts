@@ -4,3 +4,6 @@ import { parseInvestigationSearch, type InvestigationSearch } from "@/lib/time-r
 export type DeviceSearch = InvestigationSearch;
 
 export const parseDeviceSearch = parseInvestigationSearch;
+
+/** A device's page opens on what it is and its access; its activity is the other tab. */
+export const parseDeviceTab = (s: Record<string, unknown>): { tab?: "activity" } => ({ tab: s.tab === "activity" ? "activity" : undefined });

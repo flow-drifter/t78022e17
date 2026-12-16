@@ -104,6 +104,15 @@ async fn a_device_is_read_by_its_controllers_id_whatever_its_age() {
     assert_eq!(d["addresses"], json!(["192.168.1.51", "192.168.1.50"]), "{d}");
     assert_eq!((d["queries"].as_i64(), d["blocked"].as_i64()), (Some(2), Some(1)));
     assert_eq!(d["last_seen"], json!(ts(old)));
+    let seen_by = d["edge"].as_str().unwrap().to_owned();
+    let (_, there) = get(&c, &format!("/devices/c-old?edge={seen_by}")).await;
+    assert_eq!(there, d, "its edge's records");
+    let (_, elsewhere) = get(&c, "/devices/c-old?edge=e-other").await;
+    assert_eq!(
+        (&elsewhere["queries"], &elsewhere["addresses"]),
+        (&json!(0), &json!([])),
+        "{elsewhere}"
+    );
     let (st, d) = get(&c, "/devices/c-quiet").await;
     assert_eq!(st, StatusCode::OK, "{d}");
     assert_eq!((&d["mac"], &d["queries"]), (&json!(QUIET), &json!(0)), "{d}");

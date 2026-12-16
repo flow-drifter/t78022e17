@@ -8958,12 +8958,17 @@
               "string",
               "null"
             ]
+          },
+          "unifi_device": {
+            "description": "A gateway, switch or access point rather than a client: which of the two lists has its page.",
+            "type": "boolean"
           }
         },
         "required": [
           "id",
           "edge",
-          "mac"
+          "mac",
+          "unifi_device"
         ],
         "type": "object"
       },
@@ -25320,6 +25325,15 @@
             "in": "path",
             "name": "id",
             "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "all (default) or an edge id.",
+            "in": "query",
+            "name": "edge",
+            "required": false,
             "schema": {
               "type": "string"
             }

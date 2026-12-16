@@ -10,7 +10,7 @@ import type { BrowserListView, ProfileDef } from "@/api/types";
 import { formatCompact } from "@/lib/format";
 import { BROWSER_LIST_NOTE, BROWSER_LIST_VARIANTS } from "@/lib/terms";
 import { escapeControl } from "@/lib/text";
-import { ProfileSummary } from "@/features/devices/device-page";
+import { ProfileSummary } from "./summary";
 import { CopyValue } from "./copy";
 import { isUsed, useProfileUsage } from "@/features/unifi/usage";
 import { useReach } from "./data";

@@ -18,6 +18,10 @@ import { SafeText } from "@/components/patterns/text";
 import { TimeAgo } from "@/components/patterns/time";
 import { DnsAccess, EdgeName, InventoryHeader, NotListed, useInventoryScope, useScope } from "./shared";
 import { AccessEditor } from "./memberships";
+import { DeviceActivity } from "@/features/devices/device-activity";
+import { MacBadges } from "@/features/devices/mac";
+import { QueryPreview } from "@/features/preview/query-preview";
+import { ObjectTabs, tabPanelProps, useTab } from "@/components/patterns/tabs";
 import { DeviceAllows } from "@/features/temporary-allows/device-allows";
 
 import { gateways, isUniFiDevice, locationOf, reportQuery, useNames, type Names, type Report } from "./reports";
@@ -28,6 +32,9 @@ const lastSeen = (d: Device) => {
   const time = new Date((d.last_seen ?? 0) * 1000);
   return d.last_seen && Number.isFinite(time.getTime()) ? <TimeAgo value={time.toISOString()} /> : "Unknown";
 };
+
+/** A device of an edge without an assignment: it has no row in the list, but a page, and its activity there. */
+const unassigned = (report?: Report): Device | undefined => (report?.mac ? { ...report, mac: report.mac } : undefined);
 
 export function ClientsPage() {
   return <Inventory infrastructure={false} />;
@@ -88,12 +95,9 @@ function activationWarning(d: Device, status: ReturnType<typeof useControllerSta
   if (status.isError || owner?.state !== "active" || owner.applied !== d.policy?.assignment) return "Activation unconfirmed";
 }
 
-function Activity({ device }: Readonly<{ device: Device }>) {
+function QueryLogLink({ device }: Readonly<{ device: Device }>) {
   if (!device.id) return null;
-  return <div className="flex flex-wrap gap-x-4 gap-y-1 text-small font-medium text-primary">
-    <Link to="/queries" search={{ device: device.id, edge: device.edge }}>Query log and past locations</Link>
-    <Link to="/devices/$id" params={{ id: device.id }}>Activity</Link>
-  </div>;
+  return <Link className="text-small font-medium text-primary" to="/queries" search={{ device: device.id, edge: device.edge }}>Query log and past locations</Link>;
 }
 
 function DeviceAccess({ d }: Readonly<{ d: Device }>) {
@@ -112,6 +116,8 @@ function DeviceAccess({ d }: Readonly<{ d: Device }>) {
     </div>;
 }
 
+const TABS = [{ id: "overview", label: "Overview" }, { id: "activity", label: "Activity" }] as const;
+
 function DeviceEditor({ d, names, title, close, peers, selectPeer }: Readonly<{
   d: Device; names: Names; title: string; close: () => void; peers: Device[]; selectPeer: (peer: Device) => void;
 }>) {
@@ -121,9 +127,10 @@ function DeviceEditor({ d, names, title, close, peers, selectPeer }: Readonly<{
     other.edge === d.edge && other.mac !== d.mac &&
     other.uplink?.switch_mac === d.uplink?.switch_mac && other.uplink?.port === d.uplink?.port) : [];
   const { edge, q, edgesOnly } = useScope();
-  const details = <Panel title="Device details" actions={<Activity device={d} />}>
+  const tab = useTab(TABS);
+  const details = <Panel title="Device details" actions={<QueryLogLink device={d} />}>
       <Facts items={[
-        ["Device identity ($client)", <SafeText key="mac" mono>{d.mac}</SafeText>],
+        ["Device identity ($client)", <span key="mac" className="flex flex-wrap items-center gap-1"><SafeText mono>{d.mac}</SafeText><MacBadges mac={d.mac} /></span>],
         ["Reported addresses", <SafeText key="ips" mono>{d.ips?.join(", ") || "Unknown"}</SafeText>],
         [isUniFiDevice(d) ? "Model" : "Hostname", <SafeText key="host">{isUniFiDevice(d) ? d.model : d.hostname}</SafeText>],
         ["Connected", connectedLabel(connected)],
@@ -140,13 +147,21 @@ function DeviceEditor({ d, names, title, close, peers, selectPeer }: Readonly<{
       </div>}
     </Panel>;
   const access = <DeviceAccess d={d} />;
-  if (d.parent) return <EdgePage gateway={{ name: nameOf(d), details, access, search: { edge, q, edgesOnly } }} />;
+  const preview = <QueryPreview device={d.mac} edge={d.edge} />;
+  const activity = d.id && <DeviceActivity id={d.id} edge={d.edge} />;
+  if (d.parent) return <EdgePage gateway={{ name: nameOf(d), details, access: <div className="space-y-4">{access}{preview}</div>, activity, search: { edge, q, edgesOnly } }} />;
   return <EditorPage title={nameOf(d)} back={title} close={close} description={<>
     <EdgeName edge={d.edge} /> · <Connection device={d} names={names} />
   </>}>
-    {access}
-    {!isUniFiDevice(d) && d.id && <DeviceAllows device={{ edge: d.edge, id: d.id }} />}
-    {details}
+    <ObjectTabs tabs={TABS} value={tab} label="Parts of this device" />
+    {/* Out of sight, not closed: a change of access that is not saved yet stays. */}
+    <div {...tabPanelProps("overview")} hidden={tab !== "overview"} className="space-y-4 outline-none">
+      {access}
+      {!isUniFiDevice(d) && d.id && <DeviceAllows device={{ edge: d.edge, id: d.id }} />}
+      {details}
+      {preview}
+    </div>
+    {tab === "activity" && <div {...tabPanelProps("activity")} className="outline-none">{activity}</div>}
   </EditorPage>;
 }
 
@@ -199,7 +214,8 @@ function Inventory({ infrastructure }: { infrastructure: boolean }) {
     }
     return { devices, counts, parents };
   }, [rows, q, names, edgesOnly]);
-  const current = id ? rows.find((d) => d.edge === edgeId && d.id === id) : undefined;
+  const chosen = (d: Report) => !!id && d.id === id && d.edge === edgeId;
+  const current = rows.find(chosen) ?? unassigned(devices.data?.find(chosen));
   if (current) return <DeviceEditor key={keyOf(current)} d={current} names={names} title={title} close={close}
     peers={rows} selectPeer={show} />;
   // A device's path stays on its page while its edge's list loads or fails, so the page never mixes

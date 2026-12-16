@@ -5,6 +5,7 @@
  "/unifi/profile-usage": [],
  "/unifi/networks": [],
  "/unifi/clients": [],
+ "/unifi/known-devices": [],
  "/unifi/devices": [],
  "/unifi/groups": [],
  "/unifi/writes": [],

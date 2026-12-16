@@ -113,7 +113,7 @@ export function EditorPage({ back, close, title, description, children }: Readon
   back: string; close: () => void; title: string; description: ReactNode; children: ReactNode;
 }>) {
   const region = useRef<HTMLElement>(null);
-  useEffect(() => { region.current?.focus(); }, []);
+  useEffect(() => { region.current?.focus({ preventScroll: true }); }, []);
   return <section ref={region} aria-label={escapeControl(title)} tabIndex={-1} className="space-y-4 outline-none">
     <button type="button" className="flex items-center gap-1 text-small font-medium text-primary" onClick={close}>
       <ArrowLeftIcon className="size-4" aria-hidden />{back}

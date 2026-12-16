@@ -75,7 +75,7 @@ test("side-by-side fields align their labels and controls and stack on phones", 
   const forms = [
     { path: "/sqs-queues", button: "New queue", name: "New SQS queue", pairs: [["Name", "ID"]] },
     { path: "/proxies", button: "New proxy", name: "New proxy", pairs: [["Name", "ID"], ["Protocol", "Proxy address"]] },
-    { path: "/devices/5d1c7a40-3b8e-4f26-9a71-6e0b52c4d917", button: "Preview a query", name: "Preview a query", pairs: [["Edge", "Device"], ["Source address", "Name"], ["Query type", "Compare with"]] },
+    { path: "/client-devices/e-home/5d1c7a40-3b8e-4f26-9a71-6e0b52c4d917", button: "Preview a query", name: "Preview a query", pairs: [["Edge", "Device"], ["Source address", "Name"], ["Query type", "Compare with"]] },
   ];
   for (const width of [1440, 640, 390]) {
     const page = await browser.newPage({ baseURL, isMobile: width === 390, viewport: { width, height: 900 } });
@@ -947,9 +947,9 @@ test("UniFi demo shows the moved console at its current port and keeps the earli
   const consoleRow = page.getByRole("button", { name: "Kids console", exact: true });
   await consoleRow.click();
   await page.getByText(/Office switch · Port 5 · Living room/).filter({ visible: true }).first().waitFor();
-  const activity = page.getByRole("link", { name: "Activity", exact: true });
+  const activity = page.getByRole("tab", { name: "Activity", exact: true });
   await activity.waitFor();
-  assert.equal(await activity.getAttribute("href"), "/devices/5d1c7a40-3b8e-4f26-9a71-6e0b52c4d917");
+  assert.equal(await activity.getAttribute("href"), "/client-devices/e-home/5d1c7a40-3b8e-4f26-9a71-6e0b52c4d917/activity");
   const { items } = await (await page.request.get("/api/ui/v1/alerts")).json();
   const replay = items.find(a => a.kind === "category_answered" && a.details.device === "7c:bb:8a:44:55:66");
   await open(page, "/alerts/" + replay.id);

@@ -2563,6 +2563,13 @@ async fn known_devices_follow_the_snapshot_in_force() {
     for id in ["c-gateway", "d-1"] {
         assert_eq!(mac_of(id).await.as_deref(), Some(GATEWAY), "{id}");
     }
+    let (_, v) = get(&c, "/unifi/known-devices").await;
+    let is_device =
+        |id: &str| v.as_array().unwrap().iter().find(|d| d["id"] == id).unwrap()["unifi_device"].clone();
+    assert_eq!(
+        (is_device("c-gateway"), is_device("d-1")),
+        (json!(false), json!(true))
+    );
     let later = at + jiff::SignedDuration::from_secs(10);
     let mut second = read("known-2", later, true, "Tablet");
     second["site"]["clients"][0]["id"] = json!("c-again");

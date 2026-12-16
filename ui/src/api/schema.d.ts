@@ -4545,6 +4545,10 @@ export type KnownDevice = {
      * The controller's name for it, else a client's hostname.
      */
     name?: string | null;
+    /**
+     * A gateway, switch or access point rather than a client: which of the two lists has its page.
+     */
+    unifi_device: boolean;
 };
 
 /**
@@ -11660,7 +11664,12 @@ export type GetDeviceData = {
     path: {
         id: string;
     };
-    query?: never;
+    query?: {
+        /**
+         * all (default) or an edge id.
+         */
+        edge?: string;
+    };
     url: '/api/ui/v1/devices/{id}';
 };
 
