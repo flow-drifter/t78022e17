@@ -340,8 +340,8 @@ How it looks, the same on every page whose settings inherit, Settings included:
   instead.
 - **The save bar says what a save does to the overrides**: "Unsaved changes · 1 new override · 2
   back to inherited".
-- **Lists say how many settings each object overrides** (core's `GET override-counts`). What is the
-  object's own choice is no override: a `dns` provider's upstream group, a group's own upstreams and
+- **Lists say how many settings each object overrides** (core's `GET override-counts`), but for the
+  Profiles list, which says only what each profile blocks with. What is the object's own choice is no override: a `dns` provider's upstream group, a group's own upstreams and
   the members it leaves out.
 - A preset is always named **"Preset: _title_ (`id`)"**, never "Inherits from _title_" (next to an
   object of the same name that read as one object inheriting from another), and the name links to
