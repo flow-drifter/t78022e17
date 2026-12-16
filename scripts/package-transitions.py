@@ -410,7 +410,8 @@ def policy(edge: str, upstream_port: int, controller: str) -> None:
     api("POST", "/feeds/manual-allow/file/lines", {"lines": [f"||{ALLOWED_NAME}^"]})
     api("POST", "/feeds/manual-block/file/lines", {"lines": [f"||{BLOCKED_NAME}^", f"||{ALLOWED_NAME}^"]})
     e = get(f"/edges/{edge}")
-    e.pop("status", None)
+    for view in ("status", "gateway_id"):
+        e.pop(view, None)
     # Edge settings are flattened into the edge object (EdgeDef `#[serde(flatten)] settings`).
     e["auto_update"] = False
     api("PUT", f"/edges/{edge}", e)

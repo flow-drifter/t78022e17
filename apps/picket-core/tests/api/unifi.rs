@@ -2440,7 +2440,7 @@ async fn a_new_controller_suspends_network_policies_until_confirmed() {
 
     // Saving the edge without IoT's policy says that its configuration changes.
     let (_, mut def) = get(&c, &format!("/edges/{id2}")).await;
-    for view in ["status", "listeners"] {
+    for view in ["status", "gateway_id"] {
         def.as_object_mut().unwrap().remove(view);
     }
     def["unifi"]["networks"] = json!([]);
