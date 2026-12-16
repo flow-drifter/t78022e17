@@ -28,6 +28,8 @@ use crate::DurationStr;
 pub struct EdgeConfig {
     pub edge: EdgeInfo,
     pub listeners: Vec<Listener>,
+    /// Core's own names, which the edge answers itself.
+    pub core: CoreNames,
     pub profiles: BTreeMap<String, Profile>,
     /// What core checks after the answer for profiles whose `query_log` keeps no `q` record of a query
     /// (edge.md §11; decision record 0042): derived by core from what each profile enables, so
@@ -60,6 +62,16 @@ pub struct EdgeConfig {
     /// certificates now. A `lanca.zones` change makes a new root (core.md §11); the edge then
     /// replaces each managed certificate another root issued (edge.md §5). Null: no check.
     pub lanca_root: Option<String>,
+}
+
+/// Core's names and where the LAN reaches it.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(default)]
+pub struct CoreNames {
+    pub names: Vec<String>,
+    /// `web.addresses`, or core's own private addresses: those on one of the edge's UniFi
+    /// networks, or all of them where none is.
+    pub addresses: Vec<std::net::IpAddr>,
 }
 
 impl EdgeConfig {

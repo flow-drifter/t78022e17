@@ -30,6 +30,7 @@ pub mod bounds {
     use picket_api::edge_limits as shared;
 
     pub const MAX_LISTENERS: usize = shared::LISTENERS;
+    pub const MAX_CORE_NAMES: usize = shared::CORE_NAMES;
     pub const MAX_PROFILES: usize = shared::PROFILES;
     pub const MAX_ZONES_PER_PROFILE: usize = shared::PROFILE_FORWARD_ZONES;
     pub const MAX_ATTACHMENTS: usize = shared::PROFILE_SYNC_ATTACHMENTS;
@@ -68,6 +69,12 @@ pub fn limit_warnings(cfg: &EdgeConfig) -> Vec<String> {
         }
     };
     count("listeners".into(), cfg.listeners.len(), bounds::MAX_LISTENERS);
+    count("core names".into(), cfg.core.names.len(), bounds::MAX_CORE_NAMES);
+    count(
+        "core addresses".into(),
+        cfg.core.addresses.len(),
+        bounds::MAX_CORE_NAMES,
+    );
     for (id, p) in &cfg.profiles {
         count(
             format!("profile {id:?} forward_zones"),
@@ -203,6 +210,9 @@ pub struct DnsRuntime {
     pub listeners: Vec<Arc<ListenerSpec>>,
     /// The edge's own names, which it answers itself: its DoT and DoH listeners'.
     pub names: Vec<WireName>,
+    /// Core's names, answered with `core_addresses`.
+    core_names: Vec<WireName>,
+    core_addresses: Vec<std::net::IpAddr>,
     pub limits: Limits,
     pub cache: CacheSettings,
     /// What was skipped while building (for the journal and `status`).
@@ -324,6 +334,8 @@ pub enum NameRoute<'a> {
     /// One of the edge's own names: the addresses the client reaches it at
     /// ([`super::assigned::Resolved::edge_ips`]).
     Edge,
+    /// One of core's names: where the LAN reaches core.
+    Core(&'a [std::net::IpAddr]),
     /// Some addresses (possibly empty) for an existing name, or NXDOMAIN.
     Local(Option<&'a [IpAddr]>),
     /// The selected zone and whether its default fallback is effective.
@@ -434,6 +446,13 @@ impl DnsRuntime {
                 name,
             }));
         }
+        let core_names = cfg
+            .core
+            .names
+            .iter()
+            .take(bounds::MAX_CORE_NAMES)
+            .filter_map(|n| WireName::from_text(n).ok())
+            .collect();
         let limits = Limits {
             client_qps: clamp_u32(cfg.limits.client_qps, bounds::CLIENT_QPS),
             client_inflight: clamp_u32(cfg.limits.client_inflight, bounds::CLIENT_INFLIGHT),
@@ -444,6 +463,14 @@ impl DnsRuntime {
             profiles,
             listeners,
             names,
+            core_names,
+            core_addresses: cfg
+                .core
+                .addresses
+                .iter()
+                .copied()
+                .take(bounds::MAX_CORE_NAMES)
+                .collect(),
             limits,
             cache: sane_cache(&cfg.cache),
             warnings,
@@ -466,6 +493,9 @@ impl DnsRuntime {
         }
         if self.is_own_name(name) {
             return NameRoute::Edge;
+        }
+        if qclass == picket_wire::types::class::IN && self.core_names.iter().any(|n| n.as_name() == name) {
+            return NameRoute::Core(&self.core_addresses);
         }
         let private = special.private_route(
             name,

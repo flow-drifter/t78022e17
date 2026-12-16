@@ -103,7 +103,7 @@ describe("names no list is read for", () => {
     expect(p.decision).toEqual({ kind: "forward", zone: "deep", group: "inside" });
     expect(results(p)).toEqual(["forward_zone:deep=decides", "allow_bundle:a1=skipped", "block_bundle:b1=skipped", "lookup:q9=skipped"]);
     expect(p.could_change.join(" ")).toContain("The edge answers its own name");
-    expect(headline(p, "p1.printers.lan.example", "Kids")).toContain("forward zone deep unless it is the edge's own name");
+    expect(headline(p, "p1.printers.lan.example", "Kids")).toContain("forward zone deep unless it is the edge's own name or core's");
     // A zone the profile does not use is not consulted, and a zone matches by whole labels.
     expect(run({ forward_zones: ["lan"], block: ["b1"] }, { b1: block }, { name: "x.example", zones }).decision.kind).toBe("block");
     expect(run({ forward_zones: ["lan"], block: ["b1"] }, { b1: block }, { name: "wlan.example", zones }).decision.kind).toBe("block");

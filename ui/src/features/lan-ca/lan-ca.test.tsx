@@ -11,7 +11,7 @@ import { mockApi, mutations } from "@/test/mock-api";
 import { renderApp } from "@/test/render";
 import { captureDownloads } from "@/test/downloads";
 import type { SettingsView } from "@/api/types";
-import { browserEffect, edgeRename, pemFingerprint, recoverySteps, rootCertificate, rotationSteps, uncoveredNames, wayBackText, webCertificate } from "./rotation";
+import { browserEffect, coreRename, edgeRename, pemFingerprint, recoverySteps, rootCertificate, rotationSteps, uncoveredNames, wayBackText, webCertificate } from "./rotation";
 import { bootstrap, FRESH, ROTATING, T, lancaEvent, socket, withWeb, type Rec } from "./testing";
 
 /** A certificate as PEM (its bytes needn't parse: the page takes the fingerprint of what the PEM holds). */
@@ -61,6 +61,9 @@ describe("what a zones change does to this browser, by core's web certificate", 
     expect(browserEffect({ tls: "file" })).toMatchObject({ affected: false });
     expect(browserEffect({ tls: "file" }).text).toMatch(/keeps working/);
     expect(browserEffect({ tls: "off" })).toMatchObject({ affected: false });
+    const lost = browserEffect({ tls: "off" }, { from: "picket.home.arpa", to: "picket.lan.example" });
+    expect(lost.affected).toBe(true);
+    expect(lost.text).toMatch(/under picket\.home\.arpa, which core refuses .* by picket\.lan\.example/);
   });
 
   it("the new root can't be installed beforehand, and the steps say so instead of promising a download", () => {
@@ -506,6 +509,14 @@ describe("names in use the new zones would not cover", () => {
     await user.type(zones, "lan.example{Enter}");
     await user.click(within(zones.parentElement!).getByRole("button", { name: /home\.arpa/ }));
     expect(await screen.findByText(/name for encrypted DNS changes from dns\.home\.arpa to dns\.lan\.example/, undefined, T)).toBeInTheDocument();
+  });
+
+  it("says core's own name changes with the first zone while it has none set", () => {
+    expect(coreRename(FRESH, ["home.arpa", "lan.example"])).toBeNull();
+    expect(coreRename(withWeb(FRESH, { names: ["ui.home.arpa"] }), ["lan.example"])).toBeNull();
+    const core = coreRename(withWeb(FRESH, { names: [] }), ["LAN.example."]);
+    expect(core).toEqual({ from: "picket.home.arpa", to: "picket.lan.example" });
+    expect(rotationSteps({ tls: "off" }, null, core).join(" ")).toContain("Core's own name changes from picket.home.arpa to picket.lan.example");
   });
 
   it("lists them with where to rename each, and offers no change core would refuse", async () => {

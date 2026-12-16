@@ -571,6 +571,7 @@ pub async fn preview(
     };
     let unifi = crate::unifi::inputs(&s).await?;
     let entries = s.entries.diagnostic();
+    let core_ips = crate::net::local_lan_ips(&s.core_ips());
     let state = s.clone();
     let store = s.logs.writer().store().clone();
     let out =
@@ -590,6 +591,7 @@ pub async fn preview(
                     &current,
                     proposed.as_ref(),
                     &unifi,
+                    &core_ips,
                     assigned.as_ref(),
                     &served.config_id,
                     &served.config,
@@ -719,6 +721,46 @@ fn place<'a>(
     (network.is_some() || device.is_some()).then_some(Source::Local { network, mac })
 }
 
+/// The firewall entries an answer with `addresses` asks for.
+fn grant(
+    ev: &mut Evaluator<'_>,
+    out: &mut PreviewResult,
+    cfg: &EdgeConfig,
+    p: &picket_api::edge_config::Profile,
+    addresses: Vec<(IpAddr, u32)>,
+) {
+    // A redirected network needs the helper too, but only destination access needs entries.
+    let mut networks = cfg.unifi.networks.iter();
+    let checked = networks.any(|n| n.destination != picket_api::edge_config::FwMode::Off);
+    if p.firewall.add_entries && checked && !addresses.is_empty() {
+        for (address, ttl) in addresses {
+            let address = address.to_canonical();
+            if picket_api::is_unspecified(address) || address.is_multicast() {
+                continue;
+            }
+            let timeout_s = ttl
+                .saturating_add(p.firewall.grace_s)
+                .saturating_add(u32::from(p.firewall.confirm_before_answer))
+                .clamp(1, picket_api::helper::MAX_TIMEOUT_S);
+            if let Some(g) = out.grants.iter_mut().find(|g| g.address == address) {
+                g.client_ttl = g.client_ttl.max(ttl);
+                g.timeout_s = g.timeout_s.max(timeout_s);
+            } else {
+                out.grants.push(GrantPreview {
+                    address,
+                    client_ttl: ttl,
+                    timeout_s,
+                    granularity: p.firewall.granularity,
+                });
+            }
+        }
+        ev.unknown("Firewall requests are conditional on runtime interfaces, exemptions and existing grants; helper refusal or missing confirmation can cause SERVFAIL");
+        if out.sample_returned == Some(true) {
+            out.sample_returned = None;
+        }
+    }
+}
+
 /// Route an IN question without resolving it, including a CNAME rewrite's target.
 fn preview_route(
     cfg: &EdgeConfig,
@@ -742,6 +784,9 @@ fn preview_route(
     }
     if crate::edges::render::is_edge_name(&cfg.listeners, qn) {
         return Some(PreviewResponse::EdgeName);
+    }
+    if crate::edges::render::is_core_name(&cfg.core, qn) {
+        return Some(local(Some(&cfg.core.addresses)));
     }
     let private = special.private_route(
         qn,
@@ -792,6 +837,7 @@ fn evaluate(
     current: &Model,
     proposed: Option<&Model>,
     unifi: &crate::unifi::Inputs,
+    core_ips: &[IpAddr],
     served_assignment: Option<&(AssignmentLease, Assignment)>,
     config_id: &str,
     served: &EdgeConfig,
@@ -807,6 +853,7 @@ fn evaluate(
     let versions = live.versions.as_ref();
     let is_proposed = matches!(policy, PreviewPolicy::Named(PreviewPolicyName::Proposed));
     let mut heads = served_heads.clone();
+    let mut assigned = served_assignment.cloned();
     let (kind, cfg) = match policy {
         PreviewPolicy::Named(PreviewPolicyName::Serving) => (PreviewKind::Serving, served.clone()),
         PreviewPolicy::Named(PreviewPolicyName::Proposed) => {
@@ -814,8 +861,16 @@ fn evaluate(
             for (id, head) in crate::edges::publish::current_bundle_heads(c).map_err(anyhow::Error::from)? {
                 heads.entry(id).or_insert(head);
             }
+            // The assignment core would issue with the change.
+            let issued = m
+                .edges
+                .get(&b.edge)
+                .and_then(|def| crate::unifi::issue(unifi, m, def));
+            assigned = issued.as_ref().map(|i| (i.lease.clone(), i.assignment.clone()));
             let state = crate::edges::render::EdgeState {
                 bundle_heads: heads.clone(),
+                core_ips: core_ips.to_vec(),
+                unifi_issued: issued.map(std::sync::Arc::new),
                 lookup_modules: live
                     .hello
                     .as_ref()
@@ -862,14 +917,6 @@ fn evaluate(
         p.ttl.max = p.ttl.max.min(picket_api::edge_limits::TTL_MAX_S);
         p.ttl.min = p.ttl.min.min(p.ttl.max);
     }
-    // A proposed change gets the assignment core would issue with it.
-    let assigned = if is_proposed {
-        let def = source_model.edges.get(&b.edge);
-        def.and_then(|def| crate::unifi::issue(unifi, source_model, def))
-            .map(|i| (i.lease, i.assignment))
-    } else {
-        served_assignment.cloned()
-    };
     let placed = assigned
         .as_ref()
         .and_then(|(_, a)| place(a, unifi, &b.edge, mac, ip));
@@ -992,6 +1039,13 @@ fn evaluate(
         Some(forward @ PreviewResponse::ForwardZone { .. }) => Some(forward),
         Some(local) => {
             out.outcome = PreviewOutcome::Answer;
+            if let PreviewResponse::Local { addresses, .. } = &local
+                && crate::edges::render::is_core_name(&cfg.core, qn.as_name())
+            {
+                let ttl = p.ttl.clamp(300);
+                let addresses = addresses.iter().map(|&ip| (ip, ttl)).collect();
+                grant(&mut ev, &mut out, &cfg, p, addresses);
+            }
             out.response = local;
             return Ok(ev.finish(out));
         }
@@ -1243,36 +1297,7 @@ fn evaluate(
             out.sample_returned = None;
         }
     }
-    // A redirected network needs the helper too, but only destination access needs entries.
-    let mut networks = cfg.unifi.networks.iter();
-    let checked = networks.any(|n| n.destination != picket_api::edge_config::FwMode::Off);
-    if p.firewall.add_entries && checked && !addresses.is_empty() {
-        for (address, ttl) in addresses {
-            let address = address.to_canonical();
-            if picket_api::is_unspecified(address) || address.is_multicast() {
-                continue;
-            }
-            let timeout_s = ttl
-                .saturating_add(p.firewall.grace_s)
-                .saturating_add(u32::from(p.firewall.confirm_before_answer))
-                .clamp(1, picket_api::helper::MAX_TIMEOUT_S);
-            if let Some(g) = out.grants.iter_mut().find(|g| g.address == address) {
-                g.client_ttl = g.client_ttl.max(ttl);
-                g.timeout_s = g.timeout_s.max(timeout_s);
-            } else {
-                out.grants.push(GrantPreview {
-                    address,
-                    client_ttl: ttl,
-                    timeout_s,
-                    granularity: p.firewall.granularity,
-                });
-            }
-        }
-        ev.unknown("Firewall requests are conditional on runtime interfaces, exemptions and existing grants; helper refusal or missing confirmation can cause SERVFAIL");
-        if out.sample_returned == Some(true) {
-            out.sample_returned = None;
-        }
-    }
+    grant(&mut ev, &mut out, &cfg, p, addresses);
     Ok(ev.finish(out))
 }
 

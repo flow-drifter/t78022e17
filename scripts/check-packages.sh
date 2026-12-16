@@ -886,8 +886,8 @@ api_document() { # base URL
 		grep -q '"openapi"' "$work/openapi.json"
 }
 
-# Core's certificate (#55). Core's web certificate carries its LAN names and addresses, never
-# loopback, where the checks reach it. core_curl (scripts/core-curl.sh) and the API calls of
+# Core's certificate (#55). Core's web certificate carries its names and no address,
+# loopback, where the checks reach it, included. core_curl (scripts/core-curl.sh) and the API calls of
 # package-transitions.py (e2_at) trust only core's LAN CA root, check the certificate against a
 # name it carries, and accept no certificate but core's own. The files are read from core's data
 # directory ($core_data) before every call: never from the network, and current after core

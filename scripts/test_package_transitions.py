@@ -6,7 +6,6 @@ from __future__ import annotations
 
 import http.server
 import importlib.util
-import ipaddress
 import io
 import json
 import os
@@ -90,7 +89,7 @@ CORE_CURL = pathlib.Path(__file__).resolve().parent / "core-curl.sh"
 
 @unittest.skipUnless(shutil.which("openssl"), "needs the openssl command")
 class CoreCertificateTests(unittest.TestCase):
-    """A server on loopback with a certificate for a LAN address only, as core's (#55)."""
+    """A server on loopback with a certificate for a name alone, as core's (#55)."""
 
     @classmethod
     def setUpClass(cls) -> None:
@@ -104,9 +103,9 @@ class CoreCertificateTests(unittest.TestCase):
                 "-subj", f"/CN={name}", "-addext", "basicConstraints=critical,CA:TRUE",
                 "-addext", "keyUsage=critical,keyCertSign,cRLSign", "-addext", "subjectKeyIdentifier=hash",
             )
-        (d / "ext").write_text(_leaf_ext("IP:10.123.0.1,IP:fd00::5"))
+        (d / "ext").write_text(_leaf_ext("DNS:picket.home.arpa"))
         # web: the certificate the server presents; other-web: another leaf from the same root
-        # for the same address, as an edge's listener certificate for core.<zone> could be.
+        # for the same name.
         for name in ("web", "other-web"):
             _openssl(
                 "req", "-new", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes",
@@ -124,9 +123,8 @@ class CoreCertificateTests(unittest.TestCase):
             (d / tls_dir).mkdir()
             shutil.copy(d / "ca.crt", d / tls_dir / "ca.crt")
             shutil.copy(d / leaf, d / tls_dir / "web.crt")
-        # The server's key with other names, for core-curl.sh's choice of name: a DNS name first,
-        # else an IPv4 address, else an IPv6 address.
-        for tls_dir, sans in (("tls-dns", "DNS:core.home.arpa,IP:10.123.0.1"), ("tls-v6", "IP:fd00::5")):
+        # The server's key with another name, and with none.
+        for tls_dir, sans in (("tls-name", "DNS:other.home.arpa"), ("tls-ip", "IP:10.123.0.1")):
             (d / tls_dir).mkdir()
             shutil.copy(d / "ca.crt", d / tls_dir / "ca.crt")
             (d / tls_dir / "ext").write_text(_leaf_ext(sans))
@@ -165,31 +163,31 @@ class CoreCertificateTests(unittest.TestCase):
         cls.server.server_close()
         cls.tmp.cleanup()
 
-    def _env(self, ca: str = "ca.crt", tls_name: str = "10.123.0.1", cert: str = "web.crt") -> dict:
+    def _env(self, ca: str = "ca.crt", tls_name: str = "picket.home.arpa", cert: str = "web.crt") -> dict:
         return {
             "PICKET_E2_CA": str(self.dir / ca),
             "PICKET_E2_TLS_NAME": tls_name,
             "PICKET_E2_CERT": str(self.dir / cert),
         }
 
-    def _open(self, ca: str = "ca.crt", tls_name: str = "10.123.0.1", cert: str = "web.crt") -> dict:
+    def _open(self, ca: str = "ca.crt", tls_name: str = "picket.home.arpa", cert: str = "web.crt") -> dict:
         with mock.patch.dict(os.environ, self._env(ca, tls_name, cert)):
             opener = mod._build_loopback_opener(mod._core_tls())
         with opener.open(self.url, timeout=5) as r:
             return json.loads(r.read())
 
     def test_verifies_the_certificate_against_its_name_on_loopback(self) -> None:
-        got = self._open("ca.crt", "10.123.0.1")
+        got = self._open("ca.crt", "picket.home.arpa")
         self.assertEqual(got["host"], self.url.removeprefix("https://").rstrip("/"))
 
     def test_rejects_a_name_the_certificate_does_not_carry(self) -> None:
-        for name in ("10.123.0.2", "127.0.0.1", "core.home.arpa"):
+        for name in ("10.123.0.1", "127.0.0.1", "other.home.arpa"):
             with self.assertRaises(urllib.error.URLError, msg=name):
                 self._open("ca.crt", name)
 
     def test_rejects_another_root(self) -> None:
         with self.assertRaises(urllib.error.URLError):
-            self._open("other-ca.crt", "10.123.0.1")
+            self._open("other-ca.crt", "picket.home.arpa")
 
     def test_rejects_another_certificate_from_the_same_root_for_the_same_name(self) -> None:
         with self.assertRaises(urllib.error.URLError) as e:
@@ -217,23 +215,16 @@ class CoreCertificateTests(unittest.TestCase):
         env = {"PATH": os.environ.get("PATH", ""), "PICKET_CORE_TLS": str(self.dir / tls_dir)}
         return subprocess.run(["sh", str(CORE_CURL), *args], env=env, capture_output=True, text=True, timeout=30)
 
-    def test_core_curl_picks_a_dns_name_then_ipv4_then_ipv6(self) -> None:
-        for tls_dir, want in (("tls-dns", "core.home.arpa"), ("tls", "10.123.0.1"), ("tls-v6", "fd00::5")):
+    def test_core_curl_checks_the_certificates_name(self) -> None:
+        for tls_dir, code, want in (("tls", 0, "picket.home.arpa"), ("tls-name", 0, "other.home.arpa"), ("tls-ip", 2, "")):
             r = self._core_curl(tls_dir, "--tls-name")
-            self.assertEqual(r.returncode, 0, r.stderr)
-            got = r.stdout.strip()
-            if ":" in want:
-                self.assertEqual(ipaddress.ip_address(got), ipaddress.ip_address(want))
-            else:
-                self.assertEqual(got, want)
+            self.assertEqual((r.returncode, r.stdout.strip()), (code, want), r.stderr)
 
     @unittest.skipUnless(shutil.which("curl"), "needs curl")
     def test_core_curl_verifies_on_loopback_with_its_host(self) -> None:
-        # tls: by IPv4 address; tls-v6: by IPv6 address, which curl writes compressed.
-        for tls_dir in ("tls", "tls-v6"):
-            r = self._core_curl(tls_dir, "-sS", "--max-time", "10", self.url)
-            self.assertEqual(r.returncode, 0, f"{tls_dir}: {r.stderr}")
-            self.assertEqual(json.loads(r.stdout)["host"], self.url.removeprefix("https://").rstrip("/"))
+        r = self._core_curl("tls", "-sS", "--max-time", "10", self.url)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(json.loads(r.stdout)["host"], self.url.removeprefix("https://").rstrip("/"))
 
     @unittest.skipUnless(shutil.which("curl"), "needs curl")
     def test_core_curl_rejects_another_certificate_from_the_same_root(self) -> None:
@@ -242,8 +233,8 @@ class CoreCertificateTests(unittest.TestCase):
 
     @unittest.skipUnless(shutil.which("curl"), "needs curl")
     def test_core_curl_rejects_another_name(self) -> None:
-        # tls-dns: core.home.arpa, which the server's certificate doesn't carry.
-        r = self._core_curl("tls-dns", "-sS", "--max-time", "10", self.url)
+        # tls-name: other.home.arpa, which the server's certificate doesn't carry.
+        r = self._core_curl("tls-name", "-sS", "--max-time", "10", self.url)
         self.assertEqual(r.returncode, 60, r.stderr)  # CURLE_PEER_FAILED_VERIFICATION
 
     def test_core_curl_refuses_insecure_and_other_urls(self) -> None:

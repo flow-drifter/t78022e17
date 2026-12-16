@@ -16,6 +16,7 @@ use std::net::IpAddr;
 
 use anyhow::{Context, Result, anyhow, bail};
 use picket_api::DurationStr;
+use picket_api::edge_limits::CORE_NAMES;
 use rusqlite::Connection;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -119,10 +120,24 @@ pub struct Settings {
     pub alerts: AlertsSettings,
 }
 
+impl Settings {
+    /// Core's own names, for its certificate, its `Host` allowlist and the DNS answers edges give:
+    /// `web.names`, or `picket.` and the first LAN CA zone while none is set.
+    pub fn web_names(&self) -> Vec<String> {
+        let plain = |n: &String| n.trim().trim_end_matches('.').to_ascii_lowercase();
+        let mut names: Vec<String> = self.web.names.iter().map(plain).collect();
+        if names.is_empty() {
+            let zone = self.lanca.zones.first().map_or("home.arpa".into(), plain);
+            names.push(format!("picket.{zone}"));
+        }
+        names
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum WebTls {
-    /// A LAN-CA certificate for `web.names` and core's local and declared IPs in the LAN ranges.
+    /// A certificate from the LAN CA for core's names.
     #[default]
     Managed,
     /// `web.cert_file` and `web.key_file`.
@@ -150,11 +165,11 @@ pub struct WebSettings {
     /// PEM private key for `web.tls = file`.
     #[schemars(extend("x-picket" = {"applies": "restart"}))]
     pub key_file: Option<String>,
-    /// Core's own names, under `lanca.zones`: the web certificate and the `Host` allowlist.
+    /// Core's own names, under `lanca.zones`: in the web certificate and the `Host` allowlist, and
+    /// answered by edges with core's address. Empty: `picket.` and the first zone.
     pub names: Vec<String>,
-    /// Additional reachable IP literals for the Host allowlist. RFC1918/ULA addresses also enter
-    /// the managed certificate; other addresses need a file certificate or a configured DNS name
-    /// for verified HTTPS. This does not change binding or client access.
+    /// Additional reachable IP literals for the Host allowlist. Edges answer core's names with
+    /// them in place of core's own addresses. This does not change binding or client access.
     pub addresses: Vec<String>,
     /// A UI sign-in ends this long after the last request it made, from any open tab (the UI's
     /// live updates don't count): 5m to 7d. Applies at once, to current sessions too.
@@ -907,8 +922,8 @@ fn get_path<'a>(tree: &'a Value, key: &str) -> Option<&'a Value> {
 
 /// Parse exact reachable address literals and normalize IPv4-mapped IPv6 to IPv4.
 pub fn normalize_web_addresses(addresses: &[String]) -> Result<Vec<String>> {
-    if addresses.len() > crate::config::validate::MAX_LIST {
-        bail!("web.addresses has too many entries");
+    if addresses.len() > CORE_NAMES {
+        bail!("web.addresses holds at most {CORE_NAMES}");
     }
     let mut out = Vec::new();
     let mut seen = std::collections::HashSet::new();
@@ -971,8 +986,8 @@ fn check_ports(ports: &[(&str, &str, u16)], err: &mut impl FnMut(&str, String)) 
 }
 
 /// Why the edges can't use `name`: every edge gets a certificate for it and its `*.name`. Edges are
-/// untrusted, so that must not cover a whole zone or one of core's own names (`web.names`): an edge
-/// could then present a LAN CA certificate for core's UI.
+/// untrusted, so that must not cover a whole zone or one of core's own names
+/// ([`Settings::web_names`]): an edge could then present a LAN CA certificate for core's UI.
 pub fn edge_name_problem(dns: &EdgeDnsSettings, zones: &[String], web_names: &[String]) -> Option<String> {
     let name = dns.tls_name()?;
     if name.starts_with("*.") || !crate::lanca::is_dns_name(&name) {
@@ -991,10 +1006,8 @@ pub fn edge_name_problem(dns: &EdgeDnsSettings, zones: &[String], web_names: &[S
         ));
     }
     web_names.iter().find_map(|w| {
-        let w = w.trim_end_matches('.').to_ascii_lowercase();
-        (w == name || w.split_once('.').is_some_and(|(_, parent)| parent == name)).then(|| {
-            format!("{name:?}'s certificate (with *.{name}) would cover core's own name {w:?} (web.names)")
-        })
+        (*w == name || w.split_once('.').is_some_and(|(_, parent)| parent == name))
+            .then(|| format!("{name:?}'s certificate (with *.{name}) would cover core's own name {w:?}"))
     })
 }
 
@@ -1072,6 +1085,20 @@ pub fn validate(s: &Settings) -> Vec<SettingIssue> {
     }
     match crate::lanca::normalize_zones(&s.lanca.zones) {
         Ok(z) => {
+            // `picket.` in front of a zone can pass a name's longest.
+            for n in s
+                .web_names()
+                .iter()
+                .filter(|n| s.web.names.is_empty() && !crate::lanca::is_dns_name(n))
+            {
+                err(
+                    "lanca.zones",
+                    format!("core's name would be {n:?}, which is too long: set web.names"),
+                );
+            }
+            if s.web.names.len() > CORE_NAMES {
+                err("web.names", format!("web.names holds at most {CORE_NAMES}"));
+            }
             for n in &s.web.names {
                 if !crate::lanca::name_under_zones(n, &z) || n.starts_with("*.") {
                     err(
@@ -1080,7 +1107,7 @@ pub fn validate(s: &Settings) -> Vec<SettingIssue> {
                     );
                 }
             }
-            if let Some(problem) = edge_name_problem(&s.edge_dns, &z, &s.web.names) {
+            if let Some(problem) = edge_name_problem(&s.edge_dns, &z, &s.web_names()) {
                 err("edge_dns.name", problem);
             }
         }
@@ -1371,6 +1398,14 @@ mod tests {
         for k in ["web.names", "edge_api.port", "crosscheck.group"] {
             assert!(keys.contains(&k), "{k} in {issues:?}");
         }
+        // A zone `picket.` doesn't fit in front of.
+        let mut s = Settings::default();
+        s.edge_dns.name.clear();
+        s.lanca.zones = vec![format!("{0}.{0}.{0}.{1}", "a".repeat(61), "b".repeat(63))];
+        let issues = validate(&s);
+        assert!(issues.iter().any(|(k, _)| k == "lanca.zones"), "{issues:?}");
+        s.web.names = vec![format!("ui.{}", s.lanca.zones[0])];
+        assert_eq!(validate(&s), []);
     }
 
     #[test]

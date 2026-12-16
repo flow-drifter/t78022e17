@@ -864,6 +864,7 @@ async fn special_names_forward_zones_and_any() {
         {"id": "lan-dns", "proto": "dns", "bind": "127.0.0.1:0"},
         {"id": "lan-doh", "proto": "doh", "bind": "127.0.0.1:0", "name": "dns.home.arpa"},
     ]);
+    cfg["core"] = json!({"names": ["picket.home.arpa"], "addresses": ["192.168.1.5", "fd00::5"]});
     cfg["profiles"]["default"]["forward_zones"] =
         json!(["localdomain", "lan-reverse", "lab", "private", "home", "mdns"]);
     cfg["forward_zones"] = json!({
@@ -942,6 +943,13 @@ async fn special_names_forward_zones_and_any() {
         );
         assert!(m.aa);
     }
+    // Core's name answers with core's addresses; nothing under it does.
+    for (qt, want) in [(1, vec!["192.168.1.5"]), (28, vec!["fd00::5"]), (65, vec![])] {
+        let m = udp_q(addr, &Q::new("Picket.home.arpa", qt)).await;
+        let want: Vec<std::net::IpAddr> = want.iter().map(|a| a.parse().unwrap()).collect();
+        assert_eq!((m.rcode, m.ips()), (0, want), "{qt}");
+    }
+    assert_eq!(udp_q(addr, &Q::new("a.picket.home.arpa", 1)).await.rcode, 3);
     // home.arpa and local names: NXDOMAIN.
     assert_eq!(udp_q(addr, &Q::new("nas.home.arpa", 1)).await.rcode, 3);
     assert_eq!(udp_q(addr, &Q::new("printer.local", 1)).await.rcode, 3);

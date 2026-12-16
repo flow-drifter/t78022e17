@@ -2431,6 +2431,7 @@
   "instance_id": "ae2acedc72d5fa31ce5f5bae0aef5901",
   "services": {
    "downloads": "https://core.example:8444",
+   "root": "https://core.example:8444",
    "downloads_http": null,
    "metrics": null
   },

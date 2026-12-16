@@ -857,7 +857,7 @@ pub struct LancaView {
     pub fingerprint: String,
     /// When the current root was made (at `init`, or by the last `lanca.zones` change).
     pub created_at: Option<String>,
-    /// The current root's download path on the downloads port (`services.downloads` in GET
+    /// The current root's download path on the downloads port (`services.root` in GET
     /// identity; also on `services.downloads_http` when set).
     pub download: String,
     /// The current root's certificate, PEM: the page that rotates the root takes the new one from
@@ -1084,7 +1084,6 @@ mod tests {
         let (leaf, _) = old
             .issue_with_new_key(
                 &["dns.lan".into()],
-                &[],
                 crate::lanca::LEAF_VALIDITY,
                 jiff::Timestamp::now(),
             )

@@ -8191,7 +8191,7 @@
             "type": "string"
           },
           "lanca_download": {
-            "description": "The current root's download path on the downloads port (`services.downloads`; also on\n`services.downloads_http` when set).",
+            "description": "The current root's download path on the downloads port (`services.root`; also on\n`services.downloads_http` when set).",
             "type": "string"
           },
           "lanca_fingerprint": {
@@ -9057,7 +9057,7 @@
             ]
           },
           "download": {
-            "description": "The current root's download path on the downloads port (`services.downloads` in GET\nidentity; also on `services.downloads_http` when set).",
+            "description": "The current root's download path on the downloads port (`services.root` in GET\nidentity; also on `services.downloads_http` when set).",
             "type": "string"
           },
           "fingerprint": {
@@ -18596,7 +18596,7 @@
         "type": "object"
       },
       "ServiceUrls": {
-        "description": "The base URLs of the service ports this run listens on, for the UI to link downloads and the\nmetrics export (`GET identity`). Paths the API gives for downloads (`/lists/…`,\n`/lanca/ca.crt`, `/browser-extension/…`) are relative to `downloads` (lists and the LAN CA\nroot also to `downloads_http`).",
+        "description": "The base URLs of the service ports this run listens on, for the UI to link downloads and the\nmetrics export (`GET identity`). Paths the API gives for downloads (`/lists/…`,\n`/browser-extension/…`) are relative to `downloads`, and `/lanca/ca.crt` to `root` (it and lists\nalso to `downloads_http`).",
         "properties": {
           "downloads": {
             "description": "The configured public HTTPS origin, otherwise the running downloads listener.",
@@ -18614,6 +18614,13 @@
           },
           "metrics": {
             "description": "The metrics export (`…/metrics`), when `metrics.enabled` is set.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "root": {
+            "description": "The same for the LAN CA's root, at the address the browser used: until it trusts the root\nand gets DNS from an edge, it may not find core by name.",
             "type": [
               "string",
               "null"
@@ -19593,7 +19600,7 @@
                 "anyOf": [
                   {
                     "default": [],
-                    "description": "Additional reachable IP literals for the Host allowlist. RFC1918/ULA addresses also enter\nthe managed certificate; other addresses need a file certificate or a configured DNS name\nfor verified HTTPS. This does not change binding or client access.",
+                    "description": "Additional reachable IP literals for the Host allowlist. Edges answer core's names with\nthem in place of core's own addresses. This does not change binding or client access.",
                     "items": {
                       "type": "string"
                     },
@@ -19603,7 +19610,7 @@
                     "type": "null"
                   }
                 ],
-                "description": "Additional reachable IP literals for the Host allowlist. RFC1918/ULA addresses also enter\nthe managed certificate; other addresses need a file certificate or a configured DNS name\nfor verified HTTPS. This does not change binding or client access."
+                "description": "Additional reachable IP literals for the Host allowlist. Edges answer core's names with\nthem in place of core's own addresses. This does not change binding or client access."
               },
               "bind": {
                 "anyOf": [
@@ -19667,7 +19674,7 @@
                 "anyOf": [
                   {
                     "default": [],
-                    "description": "Core's own names, under `lanca.zones`: the web certificate and the `Host` allowlist.",
+                    "description": "Core's own names, under `lanca.zones`: in the web certificate and the `Host` allowlist, and\nanswered by edges with core's address. Empty: `picket.` and the first zone.",
                     "items": {
                       "type": "string"
                     },
@@ -19677,7 +19684,7 @@
                     "type": "null"
                   }
                 ],
-                "description": "Core's own names, under `lanca.zones`: the web certificate and the `Host` allowlist."
+                "description": "Core's own names, under `lanca.zones`: in the web certificate and the `Host` allowlist, and\nanswered by edges with core's address. Empty: `picket.` and the first zone."
               },
               "port": {
                 "anyOf": [
@@ -22151,7 +22158,7 @@
         "properties": {
           "addresses": {
             "default": [],
-            "description": "Additional reachable IP literals for the Host allowlist. RFC1918/ULA addresses also enter\nthe managed certificate; other addresses need a file certificate or a configured DNS name\nfor verified HTTPS. This does not change binding or client access.",
+            "description": "Additional reachable IP literals for the Host allowlist. Edges answer core's names with\nthem in place of core's own addresses. This does not change binding or client access.",
             "items": {
               "type": "string"
             },
@@ -22193,7 +22200,7 @@
           },
           "names": {
             "default": [],
-            "description": "Core's own names, under `lanca.zones`: the web certificate and the `Host` allowlist.",
+            "description": "Core's own names, under `lanca.zones`: in the web certificate and the `Host` allowlist, and\nanswered by edges with core's address. Empty: `picket.` and the first zone.",
             "items": {
               "type": "string"
             },
@@ -22235,7 +22242,7 @@
         "oneOf": [
           {
             "const": "managed",
-            "description": "A LAN-CA certificate for `web.names` and core's local and declared IPs in the LAN ranges.",
+            "description": "A certificate from the LAN CA for core's names.",
             "type": "string"
           },
           {

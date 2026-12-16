@@ -6,7 +6,7 @@
 // `ladder`):
 //
 //   before the ladder   localhost / invalid / onion                  -> fixed local answer
-//                       the edge's own name or its direct child      -> answered by the edge
+//                       the edge's own name or its direct child, core's name -> answered by the edge
 //                       .local / home.arpa / .test without a zone    -> NXDOMAIN
 //                       longest forward zone that is a suffix          -> forwarded; no lists, lookups or answer checks
 //   step 1              a temporary allow of the device                -> not known here (could_change)
@@ -202,7 +202,7 @@ export function previewFromLists(input: PreviewInput, lookups: LookupScope[] = [
   const zone = forwardZoneFor(name, profile, input.forwardZones);
   const localhost = underZone(name, "localhost");
   const reserved = underZone(name, "invalid") || underZone(name, "onion");
-  if (!localhost && !reserved) could.push("The edge answers its own name and its direct children before forward zones, local defaults or lists.");
+  if (!localhost && !reserved) could.push("The edge answers its own name and its direct children, and core's names, before forward zones, local defaults or lists.");
   if (localhost || reserved || (!zone && (isLocalZone(name) || underZone(name, "test")))) {
     steps.push({ step: "special_name", id: name, result: "decides" });
     skipRest("The edge answers this special name itself.");
@@ -337,7 +337,7 @@ export function headline(p: Preview, name: string, profileName: string): string 
       if (p.could_change.length) return `The default answer for ${name} is ${d.answer}.`;
       return `The edge answers ${name} itself with ${d.answer}.`;
     case "forward":
-      return `Profile ${profileName} sends ${name} to the forward zone ${d.zone} unless it is the edge's own name.`;
+      return `Profile ${profileName} sends ${name} to the forward zone ${d.zone} unless it is the edge's own name or core's.`;
     case "allow":
       return `With today's list content, ${lists} allow ${name}: ${d.bundle} matches${first(d.bundle)}, and allow bundles are checked before block bundles.`;
     case "block":

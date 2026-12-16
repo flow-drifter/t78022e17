@@ -3668,7 +3668,9 @@ fn replay_endpoint(
     if special.fixed().is_some() {
         return Ok(EndpointOutcome::IndeterminateEarly("local_zone"));
     }
-    if crate::edges::render::is_edge_name(&rev.config.listeners, qn) {
+    if crate::edges::render::is_edge_name(&rev.config.listeners, qn)
+        || crate::edges::render::is_core_name(&rev.config.core, qn)
+    {
         return Ok(EndpointOutcome::IndeterminateEarly("managed_name"));
     }
     let covered_by_zone = is_covered_by_forward_zone(&rev.config, profile, qn);

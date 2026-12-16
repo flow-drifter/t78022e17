@@ -797,7 +797,7 @@ async fn admitted(
     };
     // Checked when it was saved. Again here, as the certificate could pass for core's.
     if let Some(why) =
-        crate::settings::edge_name_problem(&settings.edge_dns, &settings.lanca.zones, &settings.web.names)
+        crate::settings::edge_name_problem(&settings.edge_dns, &settings.lanca.zones, &settings.web_names())
     {
         tracing::warn!(edge = %peer.edge_id, "CSR refused: {why}");
         return error(StatusCode::FORBIDDEN, "conflict", why);
@@ -805,6 +805,15 @@ async fn admitted(
     let names = vec![name.clone(), format!("*.{name}")];
     // Every wait below ends by `deadline`, so the edge is answered within its wait.
     let lanca = state.lanca.load_full();
+    // A change of zones puts its root in place before its settings: until both are, the name
+    // checked above may have become core's.
+    if !crate::lanca::same_zones(lanca.zones(), &settings.lanca.zones) {
+        return error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "unavailable",
+            "the LAN CA's zones are changing; try again",
+        );
+    }
     let csr_pem = req.csr_pem;
     let clock = state.clock.clone();
     // The CSR's unit stays with the signing: one the CSR stops waiting for (its deadline passed,
@@ -816,7 +825,7 @@ async fn admitted(
         // synchronised since the CSR was admitted.
         let signed = clock
             .synced()
-            .then(|| lanca.sign_leaf(&csr_pem, &names, &[], crate::lanca::LEAF_VALIDITY, clock.now()));
+            .then(|| lanca.sign_leaf(&csr_pem, &names, crate::lanca::LEAF_VALIDITY, clock.now()));
         (signed, unit)
     });
     // A leaf signed too late is dropped unreleased.

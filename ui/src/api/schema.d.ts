@@ -4148,7 +4148,7 @@ export type IdentityInfo = {
     fingerprint: string;
     instance_id: string;
     /**
-     * The current root's download path on the downloads port (`services.downloads`; also on
+     * The current root's download path on the downloads port (`services.root`; also on
      * `services.downloads_http` when set).
      */
     lanca_download: string;
@@ -4636,7 +4636,7 @@ export type LancaView = {
      */
     created_at?: string | null;
     /**
-     * The current root's download path on the downloads port (`services.downloads` in GET
+     * The current root's download path on the downloads port (`services.root` in GET
      * identity; also on `services.downloads_http` when set).
      */
     download: string;
@@ -8460,8 +8460,8 @@ export type SelfTestView = {
 /**
  * The base URLs of the service ports this run listens on, for the UI to link downloads and the
  * metrics export (`GET identity`). Paths the API gives for downloads (`/lists/…`,
- * `/lanca/ca.crt`, `/browser-extension/…`) are relative to `downloads` (lists and the LAN CA
- * root also to `downloads_http`).
+ * `/browser-extension/…`) are relative to `downloads`, and `/lanca/ca.crt` to `root` (it and lists
+ * also to `downloads_http`).
  */
 export type ServiceUrls = {
     /**
@@ -8476,6 +8476,11 @@ export type ServiceUrls = {
      * The metrics export (`…/metrics`), when `metrics.enabled` is set.
      */
     metrics?: string | null;
+    /**
+     * The same for the LAN CA's root, at the address the browser used: until it trusts the root
+     * and gets DNS from an edge, it may not find core by name.
+     */
+    root?: string | null;
 };
 
 /**
@@ -8784,9 +8789,8 @@ export type SettingsPatch = {
     };
     web?: {
         /**
-         * Additional reachable IP literals for the Host allowlist. RFC1918/ULA addresses also enter
-         * the managed certificate; other addresses need a file certificate or a configured DNS name
-         * for verified HTTPS. This does not change binding or client access.
+         * Additional reachable IP literals for the Host allowlist. Edges answer core's names with
+         * them in place of core's own addresses. This does not change binding or client access.
          */
         addresses?: Array<string> | null;
         /**
@@ -8803,7 +8807,8 @@ export type SettingsPatch = {
          */
         key_file?: string | null | null;
         /**
-         * Core's own names, under `lanca.zones`: the web certificate and the `Host` allowlist.
+         * Core's own names, under `lanca.zones`: in the web certificate and the `Host` allowlist, and
+         * answered by edges with core's address. Empty: `picket.` and the first zone.
          */
         names?: Array<string> | null;
         /**
@@ -9962,9 +9967,8 @@ export type WatchedCondition = {
 
 export type WebSettings = {
     /**
-     * Additional reachable IP literals for the Host allowlist. RFC1918/ULA addresses also enter
-     * the managed certificate; other addresses need a file certificate or a configured DNS name
-     * for verified HTTPS. This does not change binding or client access.
+     * Additional reachable IP literals for the Host allowlist. Edges answer core's names with
+     * them in place of core's own addresses. This does not change binding or client access.
      */
     addresses?: Array<string>;
     /**
@@ -9981,7 +9985,8 @@ export type WebSettings = {
      */
     key_file?: string | null;
     /**
-     * Core's own names, under `lanca.zones`: the web certificate and the `Host` allowlist.
+     * Core's own names, under `lanca.zones`: in the web certificate and the `Host` allowlist, and
+     * answered by edges with core's address. Empty: `picket.` and the first zone.
      */
     names?: Array<string>;
     /**

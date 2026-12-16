@@ -18,6 +18,10 @@ pub const LISTENERS: usize = 64;
 
 // --- Profiles -----------------------------------------------------------------------------------
 
+/// Core's names an edge answers, and the addresses it answers them with (`web.names`,
+/// `web.addresses`).
+pub const CORE_NAMES: usize = 32;
+
 /// Profiles in one config (more and the edge refuses the whole config).
 pub const PROFILES: usize = 1_024;
 /// Forward zones one profile lists.

@@ -22,9 +22,9 @@ use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 
 use picket_api::EdgeConfig;
 use picket_api::edge_config::{
-    CoreUi, CoreUiScheme, DNS_LISTENER, DOH_LISTENER, DOT_LISTENER, EdgeInfo, InstallNow, Listener,
-    ListenerProto, LookupProviderConfig, LookupTiming, Manifest, MemoryConfig, ReleaseOffer, RevokedAllows,
-    Upstream, UpstreamGroup,
+    CoreNames, CoreUi, CoreUiScheme, DNS_LISTENER, DOH_LISTENER, DOT_LISTENER, EdgeInfo, InstallNow,
+    Listener, ListenerProto, LookupProviderConfig, LookupTiming, Manifest, MemoryConfig, ReleaseOffer,
+    RevokedAllows, Upstream, UpstreamGroup,
 };
 use serde::{Deserialize, Serialize};
 
@@ -94,6 +94,8 @@ pub fn supports_lookup(reported: Option<&[String]>, module: &str) -> bool {
 pub struct CoreWebListener {
     pub admin: SocketAddr,
     pub tls: bool,
+    /// Its certificate is the LAN CA's, which covers core's names alone.
+    pub managed: bool,
 }
 
 /// Per-edge inputs besides the model.
@@ -118,6 +120,8 @@ pub struct EdgeState {
     pub lanca_root: Option<String>,
     /// The administration port this core run actually bound, for `EdgeConfig.core_ui`.
     pub web_listener: Option<CoreWebListener>,
+    /// Core's own private addresses.
+    pub core_ips: Vec<std::net::IpAddr>,
     /// The edge's own UniFi controller, once it is connected (`crate::unifi::controller_config`).
     pub unifi_controller: Option<picket_api::unifi::ControllerConfig>,
     /// The UniFi assignment issued to the edge now, whose lease is `requests.assignment`.
@@ -178,6 +182,7 @@ impl EdgeState {
                     model.settings.web.port,
                 ),
                 tls: model.settings.web.tls != crate::settings::WebTls::Off,
+                managed: model.settings.web.tls == crate::settings::WebTls::Managed,
             }),
             ..EdgeState::default()
         }
@@ -433,7 +438,13 @@ pub fn log_retention_h(settings: &crate::settings::Settings) -> u32 {
         .max(1)
 }
 
-fn core_ui_of(web: &crate::settings::WebSettings, listener: Option<CoreWebListener>) -> Option<CoreUi> {
+/// `core`: the names this edge answers. With the LAN CA's certificate the link carries the first,
+/// `web.names` or not, as by an address the browser would warn.
+fn core_ui_of(
+    web: &crate::settings::WebSettings,
+    listener: Option<CoreWebListener>,
+    core: &CoreNames,
+) -> Option<CoreUi> {
     let listener = listener?;
     let bind_ip = listener.admin.ip().to_canonical();
     if bind_ip.is_loopback() {
@@ -450,7 +461,8 @@ fn core_ui_of(web: &crate::settings::WebSettings, listener: Option<CoreWebListen
         .iter()
         .map(|s| s.trim().trim_end_matches('.'))
         .find(|s| !s.is_empty())
-        .map(str::to_owned);
+        .map(str::to_owned)
+        .or_else(|| core.names.first().filter(|_| listener.managed).cloned());
     let host = if picket_api::is_unspecified(bind_ip) {
         named_host.or_else(|| {
             web.addresses
@@ -485,12 +497,20 @@ pub fn render(model: &Model, edge_id: &str, state: &EdgeState) -> Result<Rendere
             id: edge.id.clone(),
             name: edge.name.clone(),
         },
-        core_ui: core_ui_of(&settings.web, state.web_listener),
         lanca_root: state.lanca_root.clone(),
         ..EdgeConfig::default()
     };
 
     cfg.listeners = listeners(&settings.edge_dns);
+    let addresses = core_addresses(&settings.web, state);
+    // With no address to give (core on a public one), the names resolve as any other.
+    if !addresses.is_empty() {
+        cfg.core = CoreNames {
+            names: settings.web_names(),
+            addresses,
+        };
+    }
+    cfg.core_ui = core_ui_of(&settings.web, state.web_listener, &cfg.core);
 
     // Profiles: the edge's fields only (trial bundles and alert settings stay on core).
     let groups = edge_groups(model);
@@ -723,6 +743,37 @@ pub fn keep(
         held.api_key_revision = revision;
     }
     finish(edge, config, targets, state)
+}
+
+/// The addresses an edge gives for core's names: `web.addresses`, or those of core's own on one of
+/// the edge's networks (a container bridge's leads nowhere), or all of them where none is.
+fn core_addresses(web: &crate::settings::WebSettings, state: &EdgeState) -> Vec<std::net::IpAddr> {
+    if !web.addresses.is_empty() {
+        return web.addresses.iter().filter_map(|a| a.parse().ok()).collect();
+    }
+    let all = &state.core_ips;
+    let subnets: Vec<ipnet::IpNet> = state
+        .unifi_issued
+        .iter()
+        .flat_map(|i| &i.assignment.networks)
+        .flat_map(|n| n.subnets.iter().filter_map(|s| s.parse().ok()))
+        .collect();
+    let near: Vec<_> = all
+        .iter()
+        .copied()
+        .filter(|ip| subnets.iter().any(|s| s.contains(ip)))
+        .collect();
+    let mut out = if near.is_empty() { all.clone() } else { near };
+    out.truncate(picket_api::edge_limits::CORE_NAMES);
+    out
+}
+
+/// Whether `name` is one of core's, which the edge answers with core's addresses.
+pub fn is_core_name(core: &CoreNames, name: picket_wire::NameRef<'_>) -> bool {
+    core.names
+        .iter()
+        .filter_map(|n| picket_wire::WireName::from_text(n).ok())
+        .any(|n| n.as_name() == name)
 }
 
 /// What every edge listens on: plain DNS, and DoT and DoH while the edges have a name.
@@ -1428,6 +1479,7 @@ mod tests {
         s.web_listener = Some(CoreWebListener {
             admin: "[::]:8443".parse().unwrap(),
             tls: true,
+            managed: true,
         });
         let r = render(&m, "e-01", &s).unwrap();
         assert_eq!(
@@ -1448,13 +1500,16 @@ mod tests {
         s.web_listener = Some(CoreWebListener {
             admin: "127.0.0.1:8443".parse().unwrap(),
             tls: true,
+            managed: true,
         });
         assert_eq!(render(&m, "e-01", &s).unwrap().config.core_ui, None);
 
-        // Specific non-loopback bind prefers bound IP over web.addresses, and web.names over both
+        // Specific non-loopback bind (with a certificate from files) prefers bound IP over
+        // web.addresses, and web.names over both
         s.web_listener = Some(CoreWebListener {
             admin: "192.0.2.5:8443".parse().unwrap(),
             tls: true,
+            managed: false,
         });
         m.settings.web.addresses = vec!["192.0.2.20".into()];
         assert_eq!(
@@ -1473,6 +1528,7 @@ mod tests {
         s.web_listener = Some(CoreWebListener {
             admin: "0.0.0.0:8080".parse().unwrap(),
             tls: false,
+            managed: false,
         });
         m.settings.web.addresses = vec!["127.0.0.1".into(), "::1".into()];
         assert_eq!(render(&m, "e-01", &s).unwrap().config.core_ui.unwrap().host, None);
@@ -1498,6 +1554,20 @@ mod tests {
             })
         );
         assert_ne!(r_named.config_id, r.config_id);
+
+        // With the LAN CA's certificate, core's default name once the edge answers it.
+        m.settings.web.names.clear();
+        m.settings.web.addresses.clear();
+        s.core_ips = vec!["192.168.10.5".parse().unwrap()];
+        for (managed, host) in [(true, Some("picket.home.arpa")), (false, None)] {
+            s.web_listener = Some(CoreWebListener {
+                admin: "[::]:8443".parse().unwrap(),
+                tls: true,
+                managed,
+            });
+            let ui = render(&m, "e-01", &s).unwrap().config.core_ui.unwrap();
+            assert_eq!(ui.host.as_deref(), host);
+        }
     }
 
     /// #66: a routed group takes its proxy to the edge with credential references only (the
@@ -1701,6 +1771,43 @@ mod tests {
     }
 
     #[test]
+    fn core_addresses_prefer_the_edges_networks_unless_declared() {
+        let ips = |a: &[&str]| {
+            a.iter()
+                .map(|a| a.parse().unwrap())
+                .collect::<Vec<std::net::IpAddr>>()
+        };
+        let mut st = state();
+        st.core_ips = ips(&["172.17.0.1", "192.168.10.5"]);
+        let mut web = crate::settings::WebSettings::default();
+        assert_eq!(core_addresses(&web, &st), st.core_ips, "no assignment yet");
+        let on = |subnet: &str| {
+            let network = picket_api::unifi::NetworkAssignment {
+                subnets: vec![subnet.into()],
+                ..Default::default()
+            };
+            Some(std::sync::Arc::new(crate::unifi::Issued {
+                assignment: picket_api::unifi::Assignment {
+                    networks: vec![network],
+                    ..Default::default()
+                },
+                bytes: Vec::new(),
+                lease: Default::default(),
+                read_id: String::new(),
+                observed_at: jiff::Timestamp::UNIX_EPOCH,
+            }))
+        };
+        st.unifi_issued = on("192.168.10.1/24");
+        assert_eq!(core_addresses(&web, &st), ips(&["192.168.10.5"]));
+        // A site reached over a VPN: none is on its networks.
+        st.unifi_issued = on("10.9.0.1/24");
+        assert_eq!(core_addresses(&web, &st), st.core_ips);
+        st.unifi_issued = on("192.168.10.1/24");
+        web.addresses = vec!["172.17.0.1".into(), "192.168.10.5".into()];
+        assert_eq!(core_addresses(&web, &st), st.core_ips, "declared");
+    }
+
+    #[test]
     fn contents() {
         let r = render(&model(), "e-01", &state()).unwrap();
         let c = &r.config;
@@ -1740,6 +1847,15 @@ mod tests {
         );
         m.settings.edge_dns.name.clear();
         assert_eq!(listeners(&m), [l("dns", "[::]:5400", None)]);
+        // Core's names only with an address to give for them.
+        assert_eq!(c.core, CoreNames::default());
+        let mut st = state();
+        st.core_ips = vec!["192.168.10.5".parse().unwrap()];
+        let core = render(&model(), "e-01", &st).unwrap().config.core;
+        assert_eq!(
+            (core.names, core.addresses),
+            (vec!["picket.home.arpa".into()], st.core_ips)
+        );
         // Bundles: allow, block, scope; never trial, warn or unreferenced ones.
         let b: Vec<&str> = r.manifest.bundles.keys().map(String::as_str).collect();
         assert_eq!(b, vec!["adult", "allow-common", "block-common", "lookup-exclude"]);

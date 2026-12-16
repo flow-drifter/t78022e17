@@ -38,6 +38,7 @@ import {
   listenersBehind,
   normalizeZones,
   derFingerprint,
+  coreRename,
   edgeRename,
   plainRootUrl,
   recoverySteps,
@@ -184,12 +185,12 @@ function CurrentRoot({ ca, web }: { ca: LancaView; web: WebTls }) {
             "Download",
             <span className="flex flex-wrap gap-2">
               <Button asChild size="sm" variant="outline">
-                <a href={web?.downloads ? web.downloads + ca.download : undefined} download>
+                <a href={web?.root ? web.root + ca.download : undefined} download>
                   <DownloadIcon /> DER (.crt)
                 </a>
               </Button>
               <Button asChild size="sm" variant="outline">
-                <a href={web?.downloads ? web.downloads + ROOT_PEM : undefined} download>
+                <a href={web?.root ? web.root + ROOT_PEM : undefined} download>
                   <DownloadIcon /> PEM
                 </a>
               </Button>
@@ -582,7 +583,7 @@ function FailedRoot({ why, onRefetch, web }: Readonly<{ web: WebTls; why: string
           Fetch it again
         </Button>
         <Button asChild size="sm" variant="outline">
-          <a href={web?.downloads ? web.downloads + ROOT_PEM : undefined} download>
+          <a href={web?.root ? web.root + ROOT_PEM : undefined} download>
             <DownloadIcon /> Try the download
           </a>
         </Button>
@@ -723,7 +724,9 @@ function LanCa({ view, readAt, reload }: { view: SettingsView; readAt: number; r
   const changed = !sameZones(zones, ca.zones);
   useDraft(!sameZones(draft, base.zones));
   const blocked = rotationBlocked(ca);
-  const effect = browserEffect(web);
+  const renamed = changed ? coreRename(view, zones) : null;
+  // Core takes a name with its trailing dot too.
+  const effect = browserEffect(web, renamed?.from === window.location.hostname.replace(/\.$/, "") ? renamed : null);
   const plainUrl = plainRootUrl(web, ca.download);
   const plainLink = plainUrl && (
     <a href={plainUrl} className="underline underline-offset-2">
@@ -783,7 +786,7 @@ function LanCa({ view, readAt, reload }: { view: SettingsView; readAt: number; r
     const t = window.setTimeout(() => outcome.current?.focus(), 100);
     return () => window.clearTimeout(t);
   }, [resultKey]);
-  const steps = rotationSteps(web, changed ? edgeRename(view, zones) : null);
+  const steps = rotationSteps(web, changed ? edgeRename(view, zones) : null, renamed);
   const recovery = recoverySteps(web, ca.download);
   const replaced = replacedRoot(last, ca.fingerprint);
   // What the confirmation names: the certificates that are not from the current root as it is now.
@@ -831,7 +834,7 @@ function LanCa({ view, readAt, reload }: { view: SettingsView; readAt: number; r
           {unknown.why === "unreadable" && (
             <p>
               Core&apos;s settings can&apos;t be read now either, so whether it made the new root isn&apos;t known.
-              {effect.affected && (
+              {browserEffect(web).affected && (
                 <>
                   {" "}
                   If it did, this browser can&apos;t reach core&apos;s pages until it trusts the new root (core&apos;s web certificate comes from it): accept the browser&apos;s certificate warning once, or{" "}

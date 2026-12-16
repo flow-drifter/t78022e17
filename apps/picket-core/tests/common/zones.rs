@@ -812,7 +812,6 @@ pub async fn doh_server(
     let (issued, key_pem) = lanca
         .issue_with_new_key(
             &[tls_name.to_string()],
-            &[],
             std::time::Duration::from_secs(86_400),
             jiff::Timestamp::now(),
         )
@@ -943,7 +942,6 @@ async fn dot_server_with(
     let (issued, key_pem) = ca
         .issue_with_new_key(
             &[tls_name.to_string()],
-            &[],
             std::time::Duration::from_secs(86_400),
             jiff::Timestamp::now(),
         )
